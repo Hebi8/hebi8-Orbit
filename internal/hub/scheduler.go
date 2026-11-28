@@ -788,6 +788,9 @@ func (s *Server) buildAttemptDispatchFrame(
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
+	if s.fenced.Load() {
+		return false
+	}
 	if att.CancelRequested {
 		return false
 	}
@@ -1043,6 +1046,10 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 	go func() {
 		defer wg.Done()
 		runPass := func() {
+			if !s.enterWrite() {
+				return
+			}
+			defer s.writeGate.RUnlock()
 			now := time.Now().UnixMilli()
 			if _, events, err := s.store.ScanExpiredAttempts(ctx, now); err == nil && len(events) > 0 {
 				s.broker.Broadcast(events...)

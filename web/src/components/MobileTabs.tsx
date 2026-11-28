@@ -1,9 +1,19 @@
 import { Layers, LayoutGrid, Plus } from 'lucide-react';
+import type { SessionMark } from '../lib/format';
 import { navigate, paths, type Route } from '../lib/router';
 import { PAIcon } from './Icons';
+import { StatusMark } from './StatusMark';
 
-/** < 768px: fixed 4-tab bar (总览 / Hebi8 / Artifacts / 新建), aligned with v4 mobile spec. */
-export function MobileTabs({ route, hasUrgent }: { route: Route; hasUrgent: boolean }) {
+/** < 768px: fixed 4-tab bar (总览 / Hebi8 / Artifacts / 新建), aligned with v4.1 mobile spec. */
+export function MobileTabs({
+  route,
+  hasUrgent,
+  hebi8Mark,
+}: {
+  route: Route;
+  hasUrgent: boolean;
+  hebi8Mark?: SessionMark;
+}) {
   const tab =
     route.name === 'home'
       ? 'home'
@@ -14,6 +24,9 @@ export function MobileTabs({ route, hasUrgent }: { route: Route; hasUrgent: bool
           : route.name === 'new'
             ? 'new'
             : '';
+  const visibleHebi8Mark: SessionMark =
+    !hebi8Mark || (tab === 'pa' && hebi8Mark === 'ready') ? null : hebi8Mark;
+
   return (
     <nav className="mtabs" aria-label="主导航">
       <button
@@ -34,6 +47,11 @@ export function MobileTabs({ route, hasUrgent }: { route: Route; hasUrgent: bool
       >
         <PAIcon size={17} />
         Hebi8
+        {visibleHebi8Mark && (
+          <span className="mtab-mark">
+            <StatusMark mark={visibleHebi8Mark} />
+          </span>
+        )}
       </button>
       <button
         type="button"

@@ -4,58 +4,43 @@ import { ArrowLeftRight, SlidersHorizontal } from 'lucide-react';
 import type { MachineView } from '../generated/protocol';
 import { useHubLatency } from '../hooks/useHubLatency';
 import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
-import { cleanMachineName, humanResourceLabel, relTime } from '../lib/format';
+import { cleanMachineName, humanResourceLabel } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths } from '../lib/router';
+import { resolveMachineLatency } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { DeviceRoleIcon } from './DeviceRoleIcon';
 
 const OK_RESOURCE_STATES = new Set(['free', 'available', 'ok', 'idle', 'ready', 'unlocked', 'online']);
 
-function nodeTone(m: MachineView, latency?: number | null): 'good' | 'mid' | 'off' {
-  if (m.status === 'offline' || latency === null) return 'off';
-  if (m.status === 'degraded' || (typeof latency === 'number' && latency >= 60)) return 'mid';
-  return 'good';
-}
-
 function NodeRow({
   m,
-  latency,
   isActiveDuty,
   isLocal,
   onOpen,
 }: {
   m: MachineView;
-  latency?: number | null;
   isActiveDuty: boolean;
   isLocal: boolean;
   onOpen: () => void;
 }) {
   const res = Object.entries(m.resources ?? {});
   const busyRes = res.filter(([, v]) => !OK_RESOURCE_STATES.has((v.state || '').toLowerCase()));
-  const tone = nodeTone(m, latency);
-
-  const rightText =
-    tone === 'off'
-      ? `离线${m.lastSeenAt ? ` · ${relTime(m.lastSeenAt)}` : ''}`
-      : typeof latency === 'number'
-        ? `${latency}ms`
-        : m.status === 'degraded'
-          ? '高延迟'
-          : '在线';
+  const lat = resolveMachineLatency(m);
+  const rightToneClass = lat.hasLatency ? lat.tone : lat.tone === 'off' ? 'off' : 'faint';
 
   return (
-    <div className={`node-row-wrap ${tone === 'off' ? 'is-off' : ''}`}>
+    <div className={`node-row-wrap ${lat.tone === 'off' ? 'is-off' : ''}`}>
       <button
         type="button"
-        className={`node-row ${tone === 'off' ? 'is-off' : ''}`}
+        className={`node-row ${lat.tone === 'off' ? 'is-off' : ''}`}
         onClick={onOpen}
         title={m.runnerVersion ? `${m.machineId} · ${m.runnerVersion} · 点击管理` : `${m.machineId} · 点击管理`}
       >
         <DeviceRoleIcon machine={m} isActiveDuty={isActiveDuty} isCurrentDevice={isLocal} size={13.5} />
         <span className="node-name">{m.displayAlias || cleanMachineName(m)}</span>
-        <span className={`node-right mono ${tone}`}>{rightText}</span>
+        <span className={`node-right mono ${rightToneClass}`}>{lat.label}</span>
       </button>
       {busyRes.length > 0 && (
         <div className="mbusy" style={{ paddingLeft: 22, paddingBottom: 4 }}>
@@ -208,7 +193,6 @@ export function MachinesPopover({
                   <NodeRow
                     key={m.machineId}
                     m={m}
-                    latency={isHubLocal ? latency : undefined}
                     isActiveDuty={activeDutyMachineId ? m.machineId === activeDutyMachineId : isHubLocal}
                     isLocal={!!effectiveLocalId && m.machineId === effectiveLocalId}
                     onOpen={() => {

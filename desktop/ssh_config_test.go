@@ -78,7 +78,7 @@ Host build-box
 }
 
 func TestBuildDesktopOpenURLIncludesDesktopHelperPort(t *testing.T) {
-	mgr := NewRuntimeManager()
+	mgr := NewRuntimeManager(t.TempDir())
 	mgr.SetDesktopHelperPort(43219)
 	got := mgr.BuildDesktopOpenURL(context.Background(), t.TempDir(), "https://hub.example.ts.net", "#/pa")
 	if !strings.Contains(got, "orbitDesktop=1&desktopHelper=43219") {

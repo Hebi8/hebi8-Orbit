@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -261,7 +262,11 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		if err != nil {
 			return err
 		}
-		cfgJSON, err := json.Marshal(p.DesiredConfig)
+		taskConfig := maps.Clone(p.DesiredConfig)
+		if protocol.IsFullBypassMode(taskConfig["mode"]) {
+			delete(taskConfig, "mode")
+		}
+		cfgJSON, err := json.Marshal(taskConfig)
 		if err != nil {
 			return err
 		}
@@ -1299,6 +1304,9 @@ func (s *Store) GetTaskExecutionDefaults(ctx context.Context, taskID string) (ma
 		}
 		if cfgJSON.Valid && cfgJSON.String != "" {
 			_ = json.Unmarshal([]byte(cfgJSON.String), &cfg)
+			if protocol.IsFullBypassMode(cfg["mode"]) {
+				delete(cfg, "mode")
+			}
 		}
 		if resJSON.Valid && resJSON.String != "" {
 			_ = json.Unmarshal([]byte(resJSON.String), &res)

@@ -114,6 +114,9 @@ func DiscoverNetworks(ctx context.Context, includeLocal bool, totalTimeout time.
 }
 
 func queryDesktopTailscalePeers(ctx context.Context, tsBin string) (bool, []desktopProbeCandidate) {
+	if _, err := ensureTempDir(); err != nil {
+		return false, nil
+	}
 	pctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	raw, err := exec.CommandContext(pctx, tsBin, "status", "--json").Output()

@@ -1,0 +1,96 @@
+import type { CreateTaskSourceInput, TaskSourceKind } from '../generated/protocol';
+
+interface SourceFields {
+  sources: CreateTaskSourceInput[];
+  srcKind: TaskSourceKind;
+  srcUri: string;
+  srcLabel: string;
+}
+export interface ComposerDraft {
+  text: string;
+  refIds: string[];
+  fields?: SourceFields;
+}
+
+const PREFIX = 'orbit.draft.v1.';
+const MAX_CHARS = 200_000;
+const MAX_ENTRIES = 100;
+const drafts = new Map<string, ComposerDraft>();
+const empty = (): ComposerDraft => ({ text: '', refIds: [] });
+
+function isKind(value: unknown): value is TaskSourceKind {
+  return value === 'file' || value === 'link' || value === 'nmem';
+}
+function decode(raw: string): ComposerDraft {
+  const { draft } = JSON.parse(raw);
+  if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.refIds)) return empty();
+  const result: ComposerDraft = { text: draft.text, refIds: draft.refIds.filter((id: unknown) => typeof id === 'string') };
+  const f = draft.fields;
+  if (f && Array.isArray(f.sources)) {
+    result.fields = {
+      sources: f.sources.filter((s: CreateTaskSourceInput) => s && isKind(s.kind) && typeof s.label === 'string' && typeof s.uriOrRef === 'string'),
+      srcKind: isKind(f.srcKind) ? f.srcKind : 'link',
+      srcUri: typeof f.srcUri === 'string' ? f.srcUri : '',
+      srcLabel: typeof f.srcLabel === 'string' ? f.srcLabel : '',
+    };
+  }
+  return result;
+}
+
+export const composerDrafts = {
+  get(key: string): ComposerDraft {
+    const cached = drafts.get(key);
+    if (cached) return cached;
+    try {
+      const raw = localStorage.getItem(PREFIX + key);
+      if (raw && raw.length <= MAX_CHARS) return decode(raw);
+    } catch { /* Storage can be disabled or contain invalid JSON. */ }
+    return empty();
+  },
+  set(key: string, draft: ComposerDraft) {
+    const f = draft.fields;
+    if (!draft.text && !draft.refIds.length && !(f && (f.sources.length || f.srcUri || f.srcLabel || f.srcKind !== 'link'))) {
+      this.clear(key);
+      return;
+    }
+    drafts.delete(key);
+    drafts.set(key, draft);
+    if (drafts.size > MAX_ENTRIES) drafts.delete(drafts.keys().next().value!);
+    try {
+      const storageKey = PREFIX + key;
+      const raw = JSON.stringify({ updatedAt: Date.now(), draft });
+      if (raw.length > MAX_CHARS) {
+        localStorage.removeItem(storageKey);
+        return;
+      }
+      // Separate keys prevent one tab saving its draft over another task's draft.
+      const others: { key: string; size: number; at: number }[] = [];
+      let total = raw.length;
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k?.startsWith(PREFIX) || k === storageKey) continue;
+        const v = localStorage.getItem(k) ?? '';
+        // The timestamp is the first field so trimming never parses another draft's body.
+        const at = Number(/^\{"updatedAt":(\d+)/.exec(v)?.[1] ?? 0);
+        others.push({ key: k, size: v.length, at });
+        total += v.length;
+      }
+      others.sort((a, b) => a.at - b.at);
+      for (const [i, old] of others.entries()) {
+        if (others.length - i < MAX_ENTRIES && total <= MAX_CHARS) break;
+        localStorage.removeItem(old.key);
+        total -= old.size;
+      }
+      localStorage.setItem(storageKey, raw);
+    } catch { /* Preserve this tab's in-memory draft when storage is unavailable. */ }
+  },
+  clearSubmitted(key: string, submitted: ComposerDraft | undefined): boolean {
+    if (!submitted || JSON.stringify(this.get(key)) !== JSON.stringify(submitted)) return false;
+    this.clear(key);
+    return true;
+  },
+  clear(key: string) {
+    drafts.delete(key);
+    try { localStorage.removeItem(PREFIX + key); } catch { /* Storage disabled. */ }
+  },
+};

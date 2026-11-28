@@ -4,6 +4,7 @@ package runner
 
 import (
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -36,4 +37,61 @@ func killProcessGroupByID(cmd *exec.Cmd, pgid int) {
 
 func killProcessGroup(cmd *exec.Cmd) {
 	killProcessGroupByID(cmd, processGroupID(cmd))
+}
+
+// managedProcessTree owns a started subprocess and its OS process group on Unix.
+// Terminate is strictly single-shot idempotent and becomes a no-op after Release,
+// preventing repeated signals against a recycled PGID.
+type managedProcessTree struct {
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	pgid       int
+	terminated bool
+	released   bool
+	killFn     func() // optional test seam
+}
+
+func prepareManagedProcessTree(cmd *exec.Cmd) {
+	setProcessGroup(cmd)
+}
+
+func startManagedProcessTree(cmd *exec.Cmd) (*managedProcessTree, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &managedProcessTree{
+		cmd:  cmd,
+		pgid: processGroupID(cmd),
+	}, nil
+}
+
+func (t *managedProcessTree) Terminate() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.terminated || t.released {
+		t.mu.Unlock()
+		return
+	}
+	t.terminated = true
+	cmd := t.cmd
+	pgid := t.pgid
+	killFn := t.killFn
+	t.mu.Unlock()
+
+	if killFn != nil {
+		killFn()
+		return
+	}
+	killProcessGroupByID(cmd, pgid)
+}
+
+func (t *managedProcessTree) Release() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.released = true
+	t.mu.Unlock()
 }

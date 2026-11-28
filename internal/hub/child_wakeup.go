@@ -90,6 +90,10 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		if !s.enterWrite() {
+			return
+		}
+		defer s.writeGate.RUnlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
@@ -113,6 +117,10 @@ func (s *Server) triggerChildNotificationDrainAsync() {
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		if !s.enterWrite() {
+			return
+		}
+		defer s.writeGate.RUnlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		s.ProcessPendingChildNotifications(ctx)

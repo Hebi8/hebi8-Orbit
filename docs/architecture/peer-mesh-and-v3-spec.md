@@ -247,6 +247,20 @@ LocationRuntimeState (仅所在设备自述，不构成配置冲突) {
 2. **瞬间生效**：不需要导出 SQLite、不需要停写、不需要各机重连改 URL——`hub-node` 自动成为默认中继与会话镜像节点；
 3. 若用户想用手机 Safari 看 Orbit，在 `hub-node` 卡片下顺手打开 **「外部接入」**（自动预览并确认 `tailscale serve`，给出扫码地址）。
 
+### 4.4 当前单写 Hub 实现的显式交接（#3b）
+
+第 4.3 节描述 S4 签名账本下的值班排序。当前 Hub 使用单写 SQLite，修改 `PATCH /api/network/settings` 的 `dutyPriority` 只保存顺位。控制台通过独立的、沿用 REST 写鉴权的 `POST /api/network/handover` 发起实际交接。
+
+| 阶段 | 源 Hub | 目标 Runner / Hub |
+|---|---|---|
+| 预检 | 接收 `targetMachineId` 与可选 `dryRun`。目标须为远端在线 full Runner。HTTP 409 的 `blockers[]` 列出活跃任务的 `taskId/title/state`。 | `hub_handover_prepare` 的 inspect 返回目标入口。自定义 HTTPS 反代可沿用目标 hub.yaml 的 hubOrigin；默认回环配置使用目标机私网 Tailscale Serve。 |
+| 围栏与快照 | 停止接收写请求和派单，排空在途写操作，占用唯一的 SQLite 写连接后再次检查任务。执行 `VACUUM INTO`，打包 Hub YAML 注册表、Git 镜像、附件、冻结交付、PA 和 Hebi8 文件。只读查询继续访问独立读池。 | 通过已鉴权 Runner WS RPC 顺序接收 512 KiB 分片。校验整个归档的 SHA-256，在独立 generation 目录内解包，调整 Hub 所有的路径和设备传输角色。 |
+| 待命 | 从源节点探测目标公开入口，核对健康结果中的 handoverId。在线 Runner 持久化待切换的目标，断连重试时可检查该 generation 是否已经提交。 | `hub_handover_activate` 启动独立 h8o-hub，本机健康检查读取 SQLite。待命期间业务入口返回 503，后台调度尚未运行。 |
+| 回滚 | 提交决定前任一步失败，发送 `hub_handover_rollback`，释放源端写连接、恢复派发。 | 停止待命进程并删除该 generation，清理此次创建的 Serve 映射。未收到提交的进程不能对外接单。 |
+| 提交与重连 | 将退休决定原子写入并 fsync 后才允许目标激活。源端广播 `hub.migrated`，携带 `handoverId/targetMachineId/newHubUrl`，随后退出监听。已落盘的提交决定只能向前重放；RPC 回执丢失时使用仅交接双方持有的单代凭据重试。 | 原子发布 `primary-generation` 指针，开始接受业务请求和派单。Runner 持久化 runner.yaml、处理本机客户端配置并重连。桌面壳监听成对凭据的 WS 及配置变更，保留页面片段。 |
+
+Hub 重启先检查本地退休记录，已提交的旧代不会重新打开可写数据库。若网络在提交点之后中断，源端保持围栏直到目标恢复可达。目标启动配置和数据位于专用 generation 中，Runner 的 Outbox、设备工程目录、Agent 登录态继续保存在各自设备。离线且未收到交接意向的设备须更新 Hub 入口。
+
 ---
 
 ## 五、逐页 UI / 交互修正规范（融合全部 17 条 Ryugi 批注与 Lody 输入框习惯）

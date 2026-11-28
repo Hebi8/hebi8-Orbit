@@ -983,6 +983,7 @@ func TestSubmitFollowupAtomicDelegationSentAtomicity(t *testing.T) {
 	_, err = s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
 		TaskID:    sibB.Task.TaskID,
 		Body:      "must rollback on sender error",
+		DesiredConfig: map[string]string{"mode": "auto", "model": "discarded"},
 		Mode:      protocol.FollowupModeQueue,
 		MachineID: "hub-node",
 		Adapter:   protocol.AdapterClaude,
@@ -1004,6 +1005,9 @@ func TestSubmitFollowupAtomicDelegationSentAtomicity(t *testing.T) {
 	tlB, err := s.GetTaskTimeline(ctx, sibB.Task.TaskID, 0, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(tlB.RuntimeConfig) != 0 {
+		t.Fatalf("failed submit changed task preferences: %v", tlB.RuntimeConfig)
 	}
 	if len(tlB.PendingInputs) != 0 {
 		t.Fatalf("expected 0 pending inputs after atomic rollback, got %d", len(tlB.PendingInputs))

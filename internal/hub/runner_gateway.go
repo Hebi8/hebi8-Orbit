@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -26,18 +27,19 @@ type outboundFrame struct {
 }
 
 type runnerConn struct {
-	machineID        string
-	runnerInstanceID string
+	machineID         string
+	runnerInstanceID  string
 	metaMu            sync.RWMutex
 	adapters          []protocol.Adapter
 	hasExplicitReport bool
 	capabilities      []string
-	rpcMu            sync.Mutex
-	pendingRPC       map[string]chan protocol.RunnerRPCResultFrame
-	conn             *websocket.Conn
-	sendCh           chan outboundFrame
-	done             chan struct{}
-	closeOnce        sync.Once
+	rpcMu             sync.Mutex
+	pendingRPC        map[string]chan protocol.RunnerRPCResultFrame
+	conn              *websocket.Conn
+	sendCh            chan outboundFrame
+	done              chan struct{}
+	closeOnce         sync.Once
+	latencyMs         atomic.Int64
 }
 
 func newRunnerConn(machineID, runnerInstanceID string, adapters []protocol.Adapter, capabilities []string, conn *websocket.Conn) *runnerConn {
@@ -207,6 +209,14 @@ func (g *RunnerGateway) get(machineID string) *runnerConn {
 // IsConnected reports whether a runner for machineID currently has an active WS link.
 func (g *RunnerGateway) IsConnected(machineID string) bool {
 	return g.get(machineID) != nil
+}
+
+// Latency returns the latest measured Hub-to-Runner WebSocket round trip.
+func (g *RunnerGateway) Latency(machineID string) int64 {
+	if rc := g.get(machineID); rc != nil {
+		return rc.latencyMs.Load()
+	}
+	return 0
 }
 
 // ActiveRunnerInstanceID returns the live runnerInstanceId for machineID if connected.
@@ -485,6 +495,15 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.enterWrite() {
+		return
+	}
+	setupLocked := true
+	defer func() {
+		if setupLocked {
+			s.writeGate.RUnlock()
+		}
+	}()
 	// 2. Reconcile runner liveness, outbox watermarks, and approval states in a single BEGIN IMMEDIATE tx
 	recRes, err := s.store.ReconcileRunnerHello(r.Context(), hello, s.leaseTTL.Milliseconds())
 	if err != nil {
@@ -552,7 +571,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		ServerTime:          time.Now().UnixMilli(),
 		HeartbeatIntervalMs: s.heartbeatInterval.Milliseconds(),
 		LeaseTtlMs:          s.leaseTTL.Milliseconds(),
-		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1},
+		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1},
 		Config:              cfgPayload,
 		Reconcile:           recRes.Reconcile,
 	}
@@ -608,7 +627,31 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	s.drainPendingQueues(ctx)
 	s.dispatchPendingLeasedForMachine(ctx, hello.MachineID)
 
+	s.writeGate.RUnlock()
+	setupLocked = false
 	// 6. Read loop for runner.heartbeat and attempt.outbox_batch
+	// WebSocket Ping waits for the runner's Pong while the read loop continues to serve frames.
+	go func() {
+		ticker := time.NewTicker(s.heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			start := time.Now()
+			pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err == nil {
+				latency := max(1, time.Since(start).Milliseconds())
+				rc.latencyMs.Store(latency)
+			} else {
+				rc.latencyMs.Store(0)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -619,127 +662,144 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		switch hdr.Type {
-		case protocol.RunnerMsgHeartbeat:
-			var hb protocol.RunnerHeartbeatFrame
-			if err := json.Unmarshal(data, &hb); err != nil {
-				continue
-			}
-			cancelIDs, err := s.store.RenewMachineLeases(
-				ctx,
-				hello.MachineID,
-				hello.RunnerInstanceID,
-				hb.LiveAttemptLeaseTokens,
-				hb.Resources,
-				hb.Adapters,
-				time.Now().UnixMilli(),
-				s.leaseTTL.Milliseconds(),
-			)
-			if err == nil {
-				// B10: Re-deliver attempt.cancel for any live attempt with cancel_requested=1
-				for _, cid := range cancelIDs {
-					if attRec, err := s.store.GetAttemptRecord(ctx, cid); err == nil {
-						_ = rc.sendJSON(protocol.AttemptCancelFrame{
-							Type:       protocol.RunnerMsgAttemptCancel,
-							AttemptID:  attRec.AttemptID,
-							LeaseToken: attRec.LeaseToken,
-						})
-					}
-				}
-			}
-
-		case protocol.RunnerMsgOutboxBatch:
-			var batch protocol.AttemptOutboxBatchFrame
-			if err := json.Unmarshal(data, &batch); err != nil {
-				continue
-			}
-			ingestRes, err := s.store.IngestOutboxBatch(ctx, hello.MachineID, hello.RunnerInstanceID, batch)
-			if err != nil {
-				log.Printf("hub: ingest outbox batch for attempt %s (%s) rejected: %v", batch.AttemptID, hello.MachineID, err)
-				continue
-			}
-			if len(ingestRes.Events) > 0 {
-				s.broker.Broadcast(ingestRes.Events...)
-			}
-			_ = rc.sendJSON(protocol.HubOutboxAckFrame{
-				Type:           protocol.RunnerMsgOutboxAck,
-				AttemptID:      batch.AttemptID,
-				AckedOutboxSeq: ingestRes.AckedOutboxSeq,
-				AcceptedMode:   ingestRes.AcceptedMode,
-			})
-			if ingestRes.AcceptedMode == protocol.OutboxModeActive && len(ingestRes.Events) > 0 {
-				s.notifyChildTaskProgressAsync(ingestRes.Events)
-			}
-
-			// B10: If an active attempt sending outbox frames has persisted cancel_requested=1, re-send cancel.
-			if ingestRes.CancelRequested {
-				_ = rc.sendJSON(protocol.AttemptCancelFrame{
-					Type:       protocol.RunnerMsgAttemptCancel,
-					AttemptID:  batch.AttemptID,
-					LeaseToken: batch.LeaseToken,
-				})
-			}
-
-			// Decoupled Ryugi registration for any delivery carrying .ryugi/artifacts/
-			for _, dlvNotice := range ingestRes.PublishedDeliveries {
-				if len(dlvNotice.RyugiArtifacts) > 0 {
-					dlvID := dlvNotice.DeliveryID
-					s.bgWG.Add(1)
-					go func() {
-						defer s.bgWG.Done()
-						regCtx, cancelReg := context.WithTimeout(context.Background(), 30*time.Second)
-						defer cancelReg()
-						_, _ = s.ryugi.RegisterDelivery(regCtx, dlvID)
-					}()
-				}
-			}
-
-			// B9: Auto-pop next queued input on succeeded OR on steer-triggered cancellation (never human Stop).
-			if ingestRes.AutoConsumeQueue && ingestRes.TaskID != "" {
-				s.consumeAndDispatchNextPendingInput(ctx, ingestRes.TaskID, ingestRes.SteerInputID)
-			}
-
-		case protocol.RunnerMsgAgentsReport:
-			var rep protocol.RunnerAgentsReportFrame
-			if err := json.Unmarshal(data, &rep); err != nil {
-				continue
-			}
-			// Reject stale agent reports produced against an older Hub config revision (#3)
-			if _, curRev, revErr := s.store.GetMachineAgentSettings(ctx, hello.MachineID); revErr == nil && curRev > 0 && rep.ConfigRev < curRev {
-				continue
-			}
-			ready := make([]protocol.Adapter, 0, len(rep.Agents))
-			for _, p := range rep.Agents {
-				if p.State == protocol.AgentStateReady && p.Enabled {
-					ready = append(ready, p.Adapter)
-				}
-			}
-			rc.setAdapters(ready)
-			if ev, err := s.store.SaveMachineAgentProbes(ctx, hello.MachineID, rep.Agents, nil); err == nil && ev != nil {
-				s.broker.Broadcast(*ev)
-			}
-
-		case protocol.RunnerMsgQuotasReport:
-			var rep protocol.RunnerQuotasReportFrame
-			if err := json.Unmarshal(data, &rep); err != nil {
-				continue
-			}
-			if ev, err := s.store.SaveMachineAgentQuotas(ctx, hello.MachineID, rep.Quotas); err == nil && ev != nil {
-				s.broker.Broadcast(*ev)
-			}
-
-		case protocol.RunnerMsgRPCResult:
-			var rpcRes protocol.RunnerRPCResultFrame
-			if err := json.Unmarshal(data, &rpcRes); err != nil {
-				continue
-			}
-			rc.resolveRPC(rpcRes)
-		}
+		s.handleRunnerFrame(ctx, rc, hdr.Type, data)
 	}
 
 	cancel()
 	rc.close(websocket.StatusNormalClosure, "read loop exited")
 	writeWG.Wait()
+}
+
+func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind protocol.RunnerWSMessageType, data []byte) {
+	if kind != protocol.RunnerMsgRPCResult {
+		if !s.enterWrite() {
+			return
+		}
+		defer s.writeGate.RUnlock()
+	}
+	switch kind {
+	case protocol.RunnerMsgHeartbeat:
+		var hb protocol.RunnerHeartbeatFrame
+		if err := json.Unmarshal(data, &hb); err != nil {
+			return
+		}
+		cancelIDs, err := s.store.RenewMachineLeases(
+			ctx,
+			rc.machineID,
+			rc.runnerInstanceID,
+			hb.LiveAttemptLeaseTokens,
+			hb.Resources,
+			hb.Adapters,
+			time.Now().UnixMilli(),
+			s.leaseTTL.Milliseconds(),
+		)
+		if err == nil {
+			// B10: Re-deliver attempt.cancel for any live attempt with cancel_requested=1
+			for _, cid := range cancelIDs {
+				if attRec, err := s.store.GetAttemptRecord(ctx, cid); err == nil {
+					_ = rc.sendJSON(protocol.AttemptCancelFrame{
+						Type:       protocol.RunnerMsgAttemptCancel,
+						AttemptID:  attRec.AttemptID,
+						LeaseToken: attRec.LeaseToken,
+					})
+				}
+			}
+		}
+
+	case protocol.RunnerMsgOutboxBatch:
+		var batch protocol.AttemptOutboxBatchFrame
+		if err := json.Unmarshal(data, &batch); err != nil {
+			return
+		}
+		ingestRes, err := s.store.IngestOutboxBatch(ctx, rc.machineID, rc.runnerInstanceID, batch)
+		if err != nil {
+			log.Printf("hub: ingest outbox batch for attempt %s (%s) rejected: %v", batch.AttemptID, rc.machineID, err)
+			return
+		}
+		if len(ingestRes.Events) > 0 {
+			s.broker.Broadcast(ingestRes.Events...)
+		}
+		_ = rc.sendJSON(protocol.HubOutboxAckFrame{
+			Type:           protocol.RunnerMsgOutboxAck,
+			AttemptID:      batch.AttemptID,
+			AckedOutboxSeq: ingestRes.AckedOutboxSeq,
+			AcceptedMode:   ingestRes.AcceptedMode,
+		})
+		if ingestRes.AcceptedMode == protocol.OutboxModeActive && len(ingestRes.Events) > 0 {
+			s.notifyChildTaskProgressAsync(ingestRes.Events)
+		}
+
+		// B10: If an active attempt sending outbox frames has persisted cancel_requested=1, re-send cancel.
+		if ingestRes.CancelRequested {
+			_ = rc.sendJSON(protocol.AttemptCancelFrame{
+				Type:       protocol.RunnerMsgAttemptCancel,
+				AttemptID:  batch.AttemptID,
+				LeaseToken: batch.LeaseToken,
+			})
+		}
+
+		// Decoupled Ryugi registration for any delivery carrying .ryugi/artifacts/
+		for _, dlvNotice := range ingestRes.PublishedDeliveries {
+			if len(dlvNotice.RyugiArtifacts) > 0 {
+				dlvID := dlvNotice.DeliveryID
+				s.bgWG.Add(1)
+				go func() {
+					defer s.bgWG.Done()
+					regCtx, cancelReg := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancelReg()
+					_, _ = s.ryugi.RegisterDelivery(regCtx, dlvID)
+				}()
+			}
+		}
+
+		// B9: Auto-pop next queued input on succeeded OR on steer-triggered cancellation (never human Stop).
+		if ingestRes.AutoConsumeQueue && ingestRes.TaskID != "" {
+			s.consumeAndDispatchNextPendingInput(ctx, ingestRes.TaskID, ingestRes.SteerInputID)
+		}
+
+	case protocol.RunnerMsgAgentsReport:
+		var rep protocol.RunnerAgentsReportFrame
+		if err := json.Unmarshal(data, &rep); err != nil {
+			return
+		}
+		// Reject stale agent reports produced against an older Hub config revision (#3)
+		if _, curRev, revErr := s.store.GetMachineAgentSettings(ctx, rc.machineID); revErr == nil && curRev > 0 && rep.ConfigRev < curRev {
+			return
+		}
+		ready := make([]protocol.Adapter, 0, len(rep.Agents))
+		for _, p := range rep.Agents {
+			if p.State == protocol.AgentStateReady && p.Enabled {
+				ready = append(ready, p.Adapter)
+			}
+		}
+		rc.setAdapters(ready)
+		if ev, err := s.store.SaveMachineAgentProbes(ctx, rc.machineID, rep.Agents, nil); err == nil && ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+
+	case protocol.RunnerMsgQuotasReport:
+		var rep protocol.RunnerQuotasReportFrame
+		if err := json.Unmarshal(data, &rep); err != nil {
+			return
+		}
+		if ev, err := s.store.SaveMachineAgentQuotas(ctx, rc.machineID, rep.Quotas); err == nil && ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+
+	case protocol.RunnerMsgAgentAuthUpdate:
+		var upd protocol.RunnerAgentAuthUpdateFrame
+		if err := json.Unmarshal(data, &upd); err != nil {
+			return
+		}
+		s.handleRunnerAgentAuthUpdate(ctx, rc.machineID, upd)
+
+	case protocol.RunnerMsgRPCResult:
+		var rpcRes protocol.RunnerRPCResultFrame
+		if err := json.Unmarshal(data, &rpcRes); err != nil {
+			return
+		}
+		rc.resolveRPC(rpcRes)
+	}
 }
 
 func writeRunnerRawJSON(ctx context.Context, conn *websocket.Conn, v any) error {

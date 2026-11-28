@@ -69,6 +69,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "LocationIsolation", Values: toStrings(AllLocationIsolations)},
 		{Name: "Hebi8NodeKind", Values: toStrings(AllHebi8NodeKinds)},
 		{Name: "Hebi8SummaryQuality", Values: toStrings(AllHebi8SummaryQualities)},
+		{Name: "AgentAuthStatus", Values: toStrings(AllAgentAuthStatuses)},
 	}
 }
 
@@ -196,6 +197,11 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(UpdateMachineAgentRequest{}),
 		reflect.TypeOf(MachineAgentActionResponse{}),
 		reflect.TypeOf(MachineQuotasResponse{}),
+		reflect.TypeOf(AgentAuthMethod{}),
+		reflect.TypeOf(AgentAuthSessionView{}),
+		reflect.TypeOf(StartAgentAuthRequest{}),
+		reflect.TypeOf(SubmitAgentAuthInputRequest{}),
+		reflect.TypeOf(AgentAuthSessionResponse{}),
 		reflect.TypeOf(DirEntryView{}),
 		reflect.TypeOf(ListDirsResponse{}),
 		reflect.TypeOf(CheckRepoResponse{}),
@@ -211,6 +217,11 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(PromoteFolderChangesResponse{}),
 		reflect.TypeOf(NetworkSettingsView{}),
 		reflect.TypeOf(UpdateNetworkSettingsRequest{}),
+		reflect.TypeOf(HubHandoverRequest{}),
+		reflect.TypeOf(HandoverBlocker{}),
+		reflect.TypeOf(HubHandoverResponse{}),
+		reflect.TypeOf(HubMigratedFrame{}),
+
 		reflect.TypeOf(TailscaleEnableRequest{}),
 		reflect.TypeOf(TailscaleEnableResponse{}),
 		reflect.TypeOf(TailscaleDisableResponse{}),
@@ -246,6 +257,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(RunnerConfigFrame{}),
 		reflect.TypeOf(RunnerAgentsReportFrame{}),
 		reflect.TypeOf(RunnerQuotasReportFrame{}),
+		reflect.TypeOf(RunnerAgentAuthUpdateFrame{}),
 		reflect.TypeOf(RunnerRPCFrame{}),
 		reflect.TypeOf(RunnerRPCResultFrame{}),
 		reflect.TypeOf(RunnerHelloFrame{}),

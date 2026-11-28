@@ -2,17 +2,20 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/handover"
 	"github.com/Hebi8/hebi8-Orbit/internal/hub"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
@@ -28,6 +31,7 @@ var (
 
 func main() {
 	var (
+		handoverPointer   = flag.String("handover-pointer", "", "standby generation decision file")
 		configDir         = flag.String("config-dir", "~/.config/hebi8-orbit", "directory containing hub.yaml, machines.yaml, projects.yaml")
 		hubConfigPath     = flag.String("hub-config", "", "explicit path to hub.yaml (overrides --config-dir/hub.yaml)")
 		dataDir           = flag.String("data-dir", "", "override data directory (default from hub.yaml or ~/.local/share/hebi8-orbit)")
@@ -51,8 +55,17 @@ func main() {
 	}
 
 	expConfigDir := protocol.ExpandPath(*configDir)
+	if *handoverPointer == "" {
+		pointer := filepath.Join(expConfigDir, handover.Pointer)
+		if raw, e := os.ReadFile(pointer); e == nil {
+			expConfigDir = filepath.Join(string(raw), "config")
+			*handoverPointer = pointer
+		} else if !os.IsNotExist(e) {
+			log.Fatal(e)
+		}
+	}
 	cfgPath := *hubConfigPath
-	if cfgPath == "" {
+	if cfgPath == "" || *handoverPointer != "" {
 		cfgPath = filepath.Join(expConfigDir, "hub.yaml")
 	}
 
@@ -61,7 +74,7 @@ func main() {
 		log.Fatalf("load hub config: %v", err)
 	}
 	cfg.ConfigDir = expConfigDir
-	if *dataDir != "" {
+	if *dataDir != "" && *handoverPointer == "" {
 		cfg.DataDir = *dataDir
 	}
 	if *listenAddr != "" {
@@ -116,6 +129,24 @@ func main() {
 	}
 	defer hubLock.Release()
 
+	if handover.IsRetired(cfg.DataDir) {
+		var decision handover.Decision
+		raw, e := os.ReadFile(filepath.Join(cfg.DataDir, handover.Retired))
+		if e != nil {
+			log.Fatal(e)
+		}
+		if e = json.Unmarshal(raw, &decision); e != nil {
+			log.Fatal(e)
+		}
+		if e = decision.Replay(ctx, cfg.DataDir); e != nil {
+			log.Print(e)
+		}
+		if ctx.Err() == nil {
+			resumeDemotedRunner(cfg.DataDir)
+		}
+		log.Print("primary generation retired")
+		return
+	}
 	if cfg.DevOpen {
 		log.Printf("WARNING: h8o-hub running with --dev-open (development only)")
 	}
@@ -132,10 +163,19 @@ func main() {
 		log.Fatalf("load embedded web fs: %v", err)
 	}
 
+	sourceRunnerDir := expConfigDir
+	if *handoverPointer != "" {
+		raw, e := os.ReadFile(filepath.Join(filepath.Dir(expConfigDir), "runner-directory"))
+		if e != nil {
+			log.Fatal(e)
+		}
+		sourceRunnerDir = string(raw)
+	}
 	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig: cfg,
-		Store:     st,
-		WebFS:     webFS,
+		HubConfig:       cfg,
+		SourceRunnerDir: sourceRunnerDir,
+		Store:           st,
+		WebFS:           webFS,
 	})
 	if err != nil {
 		log.Fatalf("init hub server: %v", err)
@@ -143,19 +183,35 @@ func main() {
 
 	var pollerWG sync.WaitGroup
 	pollerCtx, cancelPoller := context.WithCancel(ctx)
+	discID, err := st.EnsureDiscoveryID(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	gate := handover.Standby{Dir: filepath.Dir(expConfigDir), Pointer: *handoverPointer, DB: st.ReadDB(), DiscoveryID: discID}
 	pollerWG.Add(1)
 	go func() {
 		defer pollerWG.Done()
+		for !gate.Active() {
+			if _, err := os.Stat(filepath.Join(gate.Dir, "discard")); err == nil {
+				stop()
+				return
+			}
+			select {
+			case <-pollerCtx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if cfg.RyugiPollIntervalSeconds > 0 {
+			srv.RyugiBridge().StartPoller(pollerCtx, &pollerWG)
+		}
+		srv.StartMaintenance(pollerCtx, &pollerWG)
 		srv.RyugiBridge().EnsureActiveBindingsRegistered(pollerCtx)
 	}()
-	if cfg.RyugiPollIntervalSeconds > 0 {
-		srv.RyugiBridge().StartPoller(pollerCtx, &pollerWG)
-	}
-	srv.StartMaintenance(pollerCtx, &pollerWG)
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
+		Handler:           gate.Handler(srv.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -169,6 +225,9 @@ func main() {
 	}()
 
 	select {
+	case <-srv.Demoted():
+		resumeDemotedRunner(cfg.DataDir)
+		log.Print("Hub handover complete")
 	case <-ctx.Done():
 		log.Printf("h8o-hub shutting down...")
 	case err := <-errCh:
@@ -188,4 +247,41 @@ func main() {
 		fmt.Fprintf(os.Stderr, "http shutdown error: %v\n", err)
 	}
 	pollerWG.Wait()
+}
+
+// The local Runner normally follows its existing socket. When it was offline,
+// launch it with the durable migrated config. Its usual file lock serializes
+// concurrent service-manager starts.
+func resumeDemotedRunner(dir string) {
+	raw, err := os.ReadFile(filepath.Join(dir, handover.Retired))
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	var d handover.Decision
+	if err = json.Unmarshal(raw, &d); err != nil {
+		log.Print(err)
+		return
+	}
+	if !d.StartRunner {
+		return
+	}
+	bin := "h8o-runner"
+	if exe, e := os.Executable(); e == nil {
+		p := filepath.Join(filepath.Dir(exe), bin)
+		if _, e = os.Stat(p); e == nil {
+			bin = p
+		}
+	}
+	cmd := exec.Command(bin, "--config-dir", d.SourceRunnerDir, "--machine-id", d.SourceMachineID)
+	cmd.Stderr = os.Stderr
+	if err = cmd.Start(); err != nil {
+		log.Printf("start demoted runner: %v", err)
+		return
+	}
+	_ = cmd.Process.Release()
+	d.StartRunner = false
+	if err = d.Save(dir); err != nil {
+		log.Print(err)
+	}
 }

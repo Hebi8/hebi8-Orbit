@@ -150,6 +150,7 @@ func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.Mac
 		if liveCaps := s.runners.Capabilities(mv.MachineID); len(liveCaps) > 0 {
 			mv.RunnerCapabilities = liveCaps
 		}
+		mv.LatencyMs = s.runners.Latency(mv.MachineID)
 
 		settings, _, _ := s.store.GetMachineAgentSettings(ctx, mv.MachineID)
 		mv.Agents = mergeMachineAgents(mv, ym, inYAML, settings)

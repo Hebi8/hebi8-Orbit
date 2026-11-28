@@ -190,8 +190,9 @@ machines:
 }
 
 func TestJoinRemoteRequiresPairingCode(t *testing.T) {
-	mgr := NewRuntimeManager()
-	_, err := mgr.JoinRemote(t.Context(), t.TempDir(), "https://orbit.example.ts.net", true)
+	dir := t.TempDir()
+	mgr := NewRuntimeManager(dir)
+	_, err := mgr.JoinRemote(t.Context(), dir, "https://orbit.example.ts.net", true)
 	if err == nil {
 		t.Fatalf("expected JoinRemote without pairing code to return error")
 	}
@@ -303,7 +304,7 @@ func TestRuntimeManagerSwitchNetworkSavesConfigFirstAndSerializes(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	mgr := NewRuntimeManager()
+	mgr := NewRuntimeManager(dir)
 	prof, err := mgr.SwitchNetwork(t.Context(), dir, remote.ID)
 	if err != nil {
 		t.Fatalf("SwitchNetwork failed: %v", err)
@@ -357,17 +358,20 @@ func TestStartOrAttachLocalFailsWithoutStoppingRemoteRunnerWhenSaveFails(t *test
 	}
 
 	// Register a synthetic managed remote runner entry to assert it is NOT stopped when save fails
-	mgr := NewRuntimeManager()
-	fakeDone := make(chan struct{})
-	mgr.mu.Lock()
-	mgr.procs = append(mgr.procs, &managedProc{name: "h8o-runner-remote", done: fakeDone})
-	mgr.mu.Unlock()
+	mgr := NewRuntimeManager(dir)
+	path := filepath.Join(mgr.pidDir, "h8o-runner-remote.pid")
+	if err := os.MkdirAll(mgr.pidDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("prior owner"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := mgr.SwitchNetwork(t.Context(), dir, "local")
 	if err == nil {
 		t.Fatalf("expected SwitchNetwork('local') to return error when SaveClientConfig fails")
 	}
-	if !mgr.hasManaged("h8o-runner-remote") {
+	if data, err := os.ReadFile(path); err != nil || string(data) != "prior owner" {
 		t.Fatalf("expected existing h8o-runner-remote to remain untouched when SaveClientConfig fails")
 	}
 }

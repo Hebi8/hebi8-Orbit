@@ -284,3 +284,13 @@ func SaveRunnerLocalConfig(path string, cfg RunnerLocalConfig) error {
 	}
 	return os.Rename(tmp, path)
 }
+
+// IsFullBypassMode identifies ACP modes that require per-attempt authorization.
+func IsFullBypassMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "full", "bypass", "bypasspermissions", "agent-full-access", "yolo":
+		return true
+	default:
+		return false
+	}
+}

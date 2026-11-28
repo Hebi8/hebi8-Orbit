@@ -1,4 +1,5 @@
 import type {
+  AgentAuthSessionResponse,
   ApprovalState,
   ApprovalView,
   ArchiveTaskResponse,
@@ -42,6 +43,8 @@ import type {
   Hebi8LineResponse,
   Hebi8MainResponse,
   Hebi8PinResponse,
+  HubHandoverRequest,
+  HubHandoverResponse,
   ListArtifactsResponse,
   ListChildrenResponse,
   ListClientsResponse,
@@ -76,6 +79,8 @@ import type {
   RyugiOpenResponse,
   RyugiSyncResponse,
   SSHCandidatesResponse,
+  StartAgentAuthRequest,
+  SubmitAgentAuthInputRequest,
   TailscaleDisableResponse,
   TailscaleEnableRequest,
   TailscaleEnableResponse,
@@ -92,6 +97,13 @@ import type {
   WSTicketResponse,
   WorkerStreamResponse,
 } from '../generated/protocol';
+import {
+  buildDesktopHelperEndpoint,
+  parseDesktopHelperPort,
+  parseLocalCoreHelperResponse,
+  type HandoverCallResult,
+  type LocalCoreHelperStatus,
+} from './v41';
 
 const DEV_TOKEN_KEY = 'orbit.devToken';
 const CLIENT_TOKEN_KEY = 'orbit.clientToken';
@@ -108,11 +120,14 @@ export function detectAndRememberDesktopShell(): boolean {
       sp.delete('orbitDesktop');
       dirty = true;
     }
+    const isDesktopNow = isDesktopParam || sessionStorage.getItem(DESKTOP_FLAG_KEY) === '1';
     const rawHelperPort = sp.get('desktopHelper');
     if (rawHelperPort !== null) {
-      const port = Number.parseInt(rawHelperPort, 10);
-      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+      const port = isDesktopNow ? parseDesktopHelperPort(rawHelperPort) : null;
+      if (port !== null) {
         sessionStorage.setItem(DESKTOP_HELPER_PORT_KEY, String(port));
+      } else {
+        sessionStorage.removeItem(DESKTOP_HELPER_PORT_KEY);
       }
       sp.delete('desktopHelper');
       dirty = true;
@@ -123,7 +138,7 @@ export function detectAndRememberDesktopShell(): boolean {
       const nextURL = window.location.pathname + (rest ? `?${rest}` : '') + window.location.hash;
       window.history.replaceState(null, '', nextURL);
     }
-    return isDesktopParam || sessionStorage.getItem(DESKTOP_FLAG_KEY) === '1';
+    return isDesktopNow;
   } catch {
     return false;
   }
@@ -131,10 +146,8 @@ export function detectAndRememberDesktopShell(): boolean {
 
 export function getDesktopHelperPort(): number | null {
   try {
-    const raw = sessionStorage.getItem(DESKTOP_HELPER_PORT_KEY);
-    if (!raw) return null;
-    const port = Number.parseInt(raw, 10);
-    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+    if (!isDesktopShell()) return null;
+    return parseDesktopHelperPort(sessionStorage.getItem(DESKTOP_HELPER_PORT_KEY));
   } catch {
     return null;
   }
@@ -749,6 +762,50 @@ export const api = {
     );
   },
 
+  startAgentAuth(
+    machineId: string,
+    adapter: string,
+    req: StartAgentAuthRequest = {},
+  ): Promise<AgentAuthSessionResponse> {
+    return apiFetch<AgentAuthSessionResponse>(
+      `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/auth/start`,
+      { method: 'POST', json: req },
+    );
+  },
+
+  getAgentAuthStatus(
+    machineId: string,
+    adapter: string,
+    sessionId: string,
+  ): Promise<AgentAuthSessionResponse> {
+    return apiFetch<AgentAuthSessionResponse>(
+      `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/auth/${enc(sessionId)}`,
+    );
+  },
+
+  submitAgentAuthInput(
+    machineId: string,
+    adapter: string,
+    sessionId: string,
+    req: SubmitAgentAuthInputRequest,
+  ): Promise<AgentAuthSessionResponse> {
+    return apiFetch<AgentAuthSessionResponse>(
+      `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/auth/${enc(sessionId)}/input`,
+      { method: 'POST', json: req },
+    );
+  },
+
+  cancelAgentAuth(
+    machineId: string,
+    adapter: string,
+    sessionId: string,
+  ): Promise<AgentAuthSessionResponse> {
+    return apiFetch<AgentAuthSessionResponse>(
+      `/api/machines/${enc(machineId)}/agents/${enc(adapter)}/auth/${enc(sessionId)}/cancel`,
+      { method: 'POST', json: {} },
+    );
+  },
+
   updateMachineAgent(
     machineId: string,
     adapter: string,
@@ -961,6 +1018,158 @@ export const api = {
       method: 'POST',
       json: {},
     });
+  },
+
+  async handoverHub(req: HubHandoverRequest): Promise<HandoverCallResult> {
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'X-Orbit-Request': '1',
+    });
+    const clientToken = getStoredClientToken();
+    const devToken = getStoredDevToken();
+    if (clientToken) {
+      headers.set('Authorization', `Bearer ${clientToken}`);
+    } else if (devToken) {
+      headers.set('X-Orbit-Dev-Token', devToken);
+    }
+    let resp: Response;
+    try {
+      resp = await fetch('/api/network/handover', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(req),
+        credentials: 'omit',
+      });
+    } catch (e) {
+      return {
+        ok: false,
+        status: 0,
+        blocked: false,
+        networkError: true,
+        message: errMsg(e),
+      };
+    }
+    let body: Record<string, unknown> | null = null;
+    try {
+      body = (await resp.json()) as Record<string, unknown>;
+    } catch {
+      body = null;
+    }
+    if (resp.ok && body) {
+      return {
+        ok: true,
+        status: resp.status,
+        blocked: false,
+        response: body as unknown as HubHandoverResponse,
+      };
+    }
+    const code = typeof body?.code === 'string' ? body.code : undefined;
+    const reason = typeof body?.reason === 'string' ? body.reason : undefined;
+    const message = typeof body?.message === 'string' ? body.message : undefined;
+    const rollback = typeof body?.rollback === 'boolean' ? body.rollback : undefined;
+    const rawBlockers = Array.isArray(body?.blockers)
+      ? body.blockers
+      : Array.isArray(body?.activeTasks)
+        ? body.activeTasks
+        : undefined;
+    const isBlocked =
+      (resp.status === 409 &&
+        ((rawBlockers && rawBlockers.length > 0) || reason === 'active work')) ||
+      code === 'ERR_HANDOVER_ACTIVE_TASKS';
+    if (isBlocked && body) {
+      const normalizedResp: HubHandoverResponse = {
+        ...(body as unknown as HubHandoverResponse),
+        blockers: rawBlockers as HubHandoverResponse['blockers'],
+      };
+      return {
+        ok: false,
+        status: resp.status,
+        blocked: true,
+        response: normalizedResp,
+        code,
+        message: reason || message || '当前存在运行中任务，暂不可切换主控',
+      };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      blocked: false,
+      rollback,
+      response: body ? (body as unknown as HubHandoverResponse) : undefined,
+      code,
+      message: message || reason || `HTTP ${resp.status}`,
+    };
+  },
+
+  async getDesktopLocalCoreStatus(): Promise<LocalCoreHelperStatus> {
+    const port = getDesktopHelperPort();
+    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-core') : null;
+    if (!url) {
+      throw new Error('当前环境不支持本机核心管理');
+    }
+    const resp = await fetch(url, {
+      headers: { 'X-Orbit-Request': '1' },
+      credentials: 'omit',
+    });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!resp.ok) {
+      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
+    }
+    return parseLocalCoreHelperResponse(data);
+  },
+
+  async stopDesktopLocalCore(): Promise<LocalCoreHelperStatus> {
+    const port = getDesktopHelperPort();
+    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-core/stop') : null;
+    if (!url) {
+      throw new Error('当前环境不支持本机核心管理');
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'X-Orbit-Request': '1' },
+      credentials: 'omit',
+    });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!resp.ok) {
+      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
+    }
+    return parseLocalCoreHelperResponse(data);
+  },
+
+  async startDesktopLocalCore(): Promise<LocalCoreHelperStatus> {
+    const port = getDesktopHelperPort();
+    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-core/start') : null;
+    if (!url) {
+      throw new Error('当前环境不支持本机核心管理');
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'X-Orbit-Request': '1' },
+      credentials: 'omit',
+    });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!resp.ok) {
+      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
+    }
+    return parseLocalCoreHelperResponse(data);
+  },
+
+  async installDesktopCLI(): Promise<LocalCoreHelperStatus> {
+    const port = getDesktopHelperPort();
+    const url = port ? buildDesktopHelperEndpoint(port, '/api/install-cli') : null;
+    if (!url) {
+      throw new Error('当前环境不支持本机 CLI 安装');
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'X-Orbit-Request': '1' },
+      credentials: 'omit',
+    });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!resp.ok) {
+      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
+    }
+    return parseLocalCoreHelperResponse(data);
   },
 };
 

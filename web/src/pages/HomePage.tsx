@@ -16,6 +16,7 @@ import {
   type SessionMark,
 } from '../lib/format';
 import { navigate, paths } from '../lib/router';
+import { filterNonHebi8Inbox, filterNonHebi8Tasks, isHebi8Project } from '../lib/v41';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export function projectName(projects: ProjectView[], pid: string): string {
@@ -44,18 +45,20 @@ interface HomeRowItem {
   updatedAt: number;
 }
 
-function buildHomeRows(
-  boot: BootstrapResponse,
+export function buildHomeRows(
+  boot: Pick<BootstrapResponse, 'activeTasks' | 'openInboxItems'>,
   tasksByProject: Record<string, TaskSummary[]>,
   seenTasks: SeenTaskMap,
 ): HomeRowItem[] {
-  const inboxByTask = indexInboxByTask(boot.openInboxItems);
+  // #8: Strictly exclude Hebi8 (_pa) tasks and inbox items from global Home overview.
+  const nonPAInbox = filterNonHebi8Inbox(boot.openInboxItems);
+  const inboxByTask = indexInboxByTask(nonPAInbox);
 
   // Merge active tasks + loaded per-project tasks so resting "最近" threads also appear cleanly.
   const allById = new Map<string, TaskSummary>();
-  for (const t of boot.activeTasks) allById.set(t.taskId, t);
+  for (const t of filterNonHebi8Tasks(boot.activeTasks)) allById.set(t.taskId, t);
   for (const list of Object.values(tasksByProject)) {
-    for (const t of list) {
+    for (const t of filterNonHebi8Tasks(list)) {
       if (!allById.has(t.taskId)) allById.set(t.taskId, t);
     }
   }
@@ -64,7 +67,7 @@ function buildHomeRows(
   const rows: HomeRowItem[] = [];
 
   for (const t of allTasks) {
-    if (t.parentTaskId) continue;
+    if (t.parentTaskId || isHebi8Project(t.projectId)) continue;
     const inbox = inboxByTask.get(t.taskId) ?? [];
     const mark = rootSessionMark(t, allTasks, inboxByTask, seenTasks);
     seen.add(t.taskId);
@@ -78,9 +81,9 @@ function buildHomeRows(
     });
   }
 
-  // Include any orphan inbox item whose task is not in allTasks.
+  // Include any orphan non-PA inbox item whose task is not in allTasks.
   const orphanByKey = new Map<string, InboxItemView[]>();
-  for (const it of boot.openInboxItems) {
+  for (const it of nonPAInbox) {
     const k = it.taskId || it.inboxId;
     if (seen.has(k)) continue;
     const list = orphanByKey.get(k) ?? [];
@@ -91,6 +94,7 @@ function buildHomeRows(
     const mark = inboxItemsMark(list, seenTasks);
     if (!mark) continue;
     const primary = list[0];
+    if (isHebi8Project(primary.projectId)) continue;
     rows.push({
       key,
       taskId: primary.taskId,
@@ -141,7 +145,11 @@ function HomeRow({ row, projects }: { row: HomeRowItem; projects: ProjectView[] 
  */
 export function HomePage({ boot }: { boot: BootstrapResponse }) {
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
-  const tasksByProject = useManyProjectTasks(boot.projects);
+  const homeProjects = useMemo(
+    () => boot.projects.filter((p) => !isHebi8Project(p.projectId)),
+    [boot.projects],
+  );
+  const tasksByProject = useManyProjectTasks(homeProjects);
   const rows = useMemo(() => buildHomeRows(boot, tasksByProject, seenTasks), [boot, tasksByProject, seenTasks]);
 
   const urgent = rows.filter((r) => r.mark === 'failed' || r.mark === 'needs-you');

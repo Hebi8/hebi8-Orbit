@@ -4,6 +4,7 @@ import { Archive, ChevronRight, Folder, Layers, LayoutGrid, PanelLeftClose, Plus
 import type {
   BootstrapResponse,
   ChildTaskView,
+  Hebi8MainResponse,
   InboxItemView,
   MachineView,
   ProjectView,
@@ -27,6 +28,7 @@ import {
 } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { navigate, paths, type Route } from '../lib/router';
+import { resolveHebi8NavMark } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { BrandMark, BrandWordmark, CaretIcon, DirectLocalIcon, PAIcon } from './Icons';
 import { StatusMark } from './StatusMark';
@@ -360,6 +362,15 @@ export function Sidebar({
   }, [armArchiveTaskId]);
 
   const workspaceName = workspaceNameOverride || boot.workspaceName || 'Home LAN';
+  const cachedHebi8Task = qc.getQueryData<Hebi8MainResponse>(['hebi8-main'])?.task;
+  const hebi8Mark = useMemo(
+    () =>
+      resolveHebi8NavMark(boot, seenTasks, {
+        hebi8MainTask: cachedHebi8Task,
+        isViewingHebi8: route.name === 'pa',
+      }),
+    [boot, seenTasks, cachedHebi8Task, route.name],
+  );
 
   const projects = boot.projects.filter((p) => !isVirtualProject(p.projectId) && !p.archived);
   const scratch = boot.projects.find((p) => p.projectId === SCRATCH_PROJECT_ID);
@@ -478,6 +489,7 @@ export function Sidebar({
           <button type="button" className={`qi ${route.name === 'pa' ? 'on' : ''}`} onClick={() => navigate(paths.hebi8())}>
             <PAIcon />
             <span>Hebi8</span>
+            <StatusMark mark={hebi8Mark} reserveSlot />
           </button>
           <button type="button" className={`qi ${route.name === 'artifacts' ? 'on' : ''}`} onClick={() => navigate(paths.artifacts())}>
             <Layers size={14} strokeWidth={1.6} />

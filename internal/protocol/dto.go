@@ -132,6 +132,7 @@ type MachineView struct {
 	Resources          map[string]ResourceState `json:"resources"`
 	RunnerVersion      string                   `json:"runnerVersion,omitempty"`
 	LastSeenAt         *int64                   `json:"lastSeenAt,omitempty"`
+	LatencyMs          int64                    `json:"latencyMs,omitempty"`
 	UpdatedAt          int64                    `json:"updatedAt"`
 }
 
@@ -632,13 +633,14 @@ type GCPauseResponse struct {
 
 // WSServerMessage is the wire frame sent over /ws/client.
 type WSServerMessage struct {
-	Type          WSMessageType `json:"type"`
-	Events        []EventRecord `json:"events,omitempty"`
-	Event         *EventRecord  `json:"event,omitempty"`
-	ReplayHeadSeq int64         `json:"replayHeadSeq,omitempty"`
-	AttemptIDs    []string      `json:"attemptIds,omitempty"`
-	Seq           int64         `json:"seq,omitempty"`
-	ServerTime    int64         `json:"serverTime,omitempty"`
+	Type          WSMessageType         `json:"type"`
+	Events        []EventRecord         `json:"events,omitempty"`
+	Event         *EventRecord          `json:"event,omitempty"`
+	AgentAuth     *AgentAuthSessionView `json:"agentAuth,omitempty"`
+	ReplayHeadSeq int64                 `json:"replayHeadSeq,omitempty"`
+	AttemptIDs    []string              `json:"attemptIds,omitempty"`
+	Seq           int64                 `json:"seq,omitempty"`
+	ServerTime    int64                 `json:"serverTime,omitempty"`
 }
 
 // WSClientMessage is a control frame sent from a client to Hub over /ws/client.

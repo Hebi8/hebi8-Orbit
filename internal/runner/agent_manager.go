@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,6 +107,20 @@ func (m *AgentManager) ConfigRev() int64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.configRev
+}
+
+// IsAdapterEnabled reports whether adp is currently enabled in Hub dynamic settings (defaults to true).
+func (m *AgentManager) IsAdapterEnabled(adp protocol.Adapter) bool {
+	if m == nil {
+		return true
+	}
+	m.mu.RLock()
+	hubCfg := m.hubConfigs[string(adp)]
+	m.mu.RUnlock()
+	if hubCfg.Enabled != nil {
+		return *hubCfg.Enabled
+	}
+	return true
 }
 
 // ApplyHubConfig stores Hub-pushed sparse agent overrides monotonically (ignoring stale revisions)
@@ -218,7 +233,7 @@ func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter,
 			probe.State = protocol.AgentStateError
 			probe.HintCode = "bin_not_found"
 			probe.Detail = sanitizeOneLine("executable not found: "+explicitMissing, 200)
-		} else if (adp == protocol.AdapterClaude || adp == protocol.AdapterCodex) && probe.MainCLI != "" {
+		} else if adp == protocol.AdapterClaude || adp == protocol.AdapterCodex {
 			probe.State = protocol.AgentStateMissingBridge
 			if m.findInPATH("npm") == "" {
 				probe.HintCode = "missing_npm"
@@ -244,7 +259,11 @@ func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter,
 	if initErr != nil {
 		probe.State = protocol.AgentStateError
 		probe.HintCode = "init_error"
-		probe.Detail = sanitizeOneLine(initErr.Error(), 200)
+		if errors.Is(initErr, errACPSessionNewFailed) {
+			probe.Detail = "ACP session/new 探测失败，请检查登录状态或本机配置"
+		} else {
+			probe.Detail = "ACP 初始化探测失败，请检查桥接程序与本机环境"
+		}
 	} else {
 		probe.BridgeVersion = ver
 		if probe.BridgeVersion == "" {
@@ -432,7 +451,8 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 	instCtx, cancel := context.WithTimeout(ctx, 175*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(instCtx, npmBin, "install", "--prefix", adaptersDir, "--no-audit", "--no-fund", pkg)
+	cmd := exec.CommandContext(instCtx, npmBin, "install", "--prefix", adaptersDir, "--no-global", "--no-audit", "--no-fund", pkg)
+	cmd.Dir = adaptersDir
 	cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -451,7 +471,7 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 	// Re-probe bound to current configRev (respecting any disable received during install)
 	rev := m.ConfigRev()
 	probe := m.probeOneForRev(ctx, adp, rev)
-	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateDisabled {
+	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateNeedsLogin && probe.State != protocol.AgentStateDisabled {
 		return probe, rev, fmt.Errorf("installed %s, but probe reported state=%s (%s)", pkg, probe.State, probe.Detail)
 	}
 	return probe, rev, nil
@@ -604,6 +624,11 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
+var (
+	errACPInitFailed       = errors.New("acp initialize failed")
+	errACPSessionNewFailed = errors.New("acp session/new failed")
+)
+
 func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Adapter, binPath string, args []string, probeSession bool) (string, *cachedAgentCaps, error) {
 	timeout := 12 * time.Second
 	if probeSession {
@@ -617,24 +642,25 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		drvArgs = []string{"acp", "--stdio", "--process-per-session"}
 	}
 	cmd := exec.Command(binPath, drvArgs...)
-	setProcessGroup(cmd)
+	prepareManagedProcessTree(cmd)
 	cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
-	var stderrBuf lockedBuffer
-	cmd.Stderr = &stderrBuf
+	// Discard subprocess stderr during capability probes so raw provider output can never leak into persisted probes or logs.
+	cmd.Stderr = nil
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return "", nil, err
+		return "", nil, errACPInitFailed
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return "", nil, err
+		return "", nil, errACPInitFailed
 	}
-	if err := cmd.Start(); err != nil {
+	tree, err := startManagedProcessTree(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
-		return "", nil, err
+		return "", nil, errACPInitFailed
 	}
 	defer func() {
 		_ = stdin.Close()
@@ -645,13 +671,20 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		}()
 		select {
 		case <-done:
+			tree.Terminate()
 		case <-time.After(1 * time.Second):
-			killProcessGroup(cmd)
+			tree.Terminate()
 			<-done
 		}
+		tree.Release()
 	}()
 
-	conn := acp.NewClientSideConnection(&noopProbeClient{}, stdin, stdout)
+	// Mute acp-go-sdk logger BEFORE a single stdout byte can be read (gatedReader).
+	gate := make(chan struct{})
+	conn := acp.NewClientSideConnection(&noopProbeClient{}, stdin, &gatedReader{gate: gate, r: stdout})
+	conn.SetLogger(slog.New(slog.DiscardHandler))
+	close(gate)
+
 	initResp, err := conn.Initialize(pctx, acp.InitializeRequest{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		ClientCapabilities: acp.ClientCapabilities{
@@ -664,11 +697,7 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		},
 	})
 	if err != nil {
-		stderrLine := lastNonEmptyLine(stderrBuf.String())
-		if stderrLine != "" {
-			return "", nil, fmt.Errorf("%v (%s)", err, stderrLine)
-		}
-		return "", nil, err
+		return "", nil, errACPInitFailed
 	}
 	ver := ""
 	if initResp.AgentInfo != nil && strings.TrimSpace(initResp.AgentInfo.Version) != "" {
@@ -681,7 +710,7 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 
 	tmpDir, err := os.MkdirTemp("", "orbit-acp-probe-*")
 	if err != nil {
-		return ver, nil, fmt.Errorf("create probe temp dir: %w", err)
+		return ver, nil, errACPSessionNewFailed
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -694,15 +723,11 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 			return ver, &cachedAgentCaps{
 				authChecked: true,
 				needsLogin:  true,
-				detail:      "尚未登录，请先在该机器终端完成登录认证",
+				detail:      "尚未登录，请先完成登录认证",
 				cachedAt:    time.Now(),
 			}, nil
 		}
-		stderrLine := lastNonEmptyLine(stderrBuf.String())
-		if stderrLine != "" {
-			return ver, nil, fmt.Errorf("session/new failed: %v (%s)", sErr, stderrLine)
-		}
-		return ver, nil, fmt.Errorf("session/new failed: %w", sErr)
+		return ver, nil, errACPSessionNewFailed
 	}
 
 	caps := extractSessionCapabilities(sessResp)

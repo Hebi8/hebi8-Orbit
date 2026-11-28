@@ -262,6 +262,7 @@ export type WatchAttemptListener = (attemptIds: string[]) => void;
 export interface AttemptWatchRegistry {
   getIds: () => string[];
   retain: (attemptId: string) => () => void;
+  forget: (attemptId: string) => void;
   subscribe: (listener: WatchAttemptListener) => () => void;
 }
 
@@ -270,34 +271,42 @@ export interface AttemptWatchRegistry {
  * (main session, split child drawer, Hebi8, ReviewOverlay).
  */
 export function createAttemptWatchRegistry(): AttemptWatchRegistry {
-  const refCounts = new Map<string, number>();
+  // Positive counts pin visible attempts. Idle entries stay in recency order.
+  const entries = new Map<string, { count: number }>();
   const listeners = new Set<WatchAttemptListener>();
-
-  const getIds = () => [...refCounts.keys()].sort();
+  const getIds = () => [...entries.keys()].sort();
   const notify = () => {
     const ids = getIds();
     for (const fn of listeners) fn(ids);
   };
+  const trim = () => {
+    let changed = false;
+    for (const [id, entry] of entries) {
+      if (entries.size <= 5) break;
+      if (entry.count === 0) changed = entries.delete(id) || changed;
+    }
+    return changed;
+  };
 
   return {
     getIds,
-    retain(attemptId: string) {
-      const id = attemptId.trim();
-      if (!id) return () => {};
-      const prev = refCounts.get(id) ?? 0;
-      refCounts.set(id, prev + 1);
-      if (prev === 0) notify();
-
+    forget(id) {
+      if (entries.delete(id)) notify();
+    },
+    retain(id) {
+      if (!id.trim()) return () => {};
+      const existing = entries.get(id);
+      const entry = existing ?? { count: 0 };
+      entry.count++;
+      entries.delete(id);
+      entries.set(id, entry);
+      if (trim() || !existing) notify();
       let released = false;
       return () => {
-        if (released) return;
+        if (released || entries.get(id) !== entry) return;
         released = true;
-        const cur = refCounts.get(id) ?? 0;
-        if (cur <= 1) {
-          if (refCounts.delete(id)) notify();
-        } else {
-          refCounts.set(id, cur - 1);
-        }
+        entry.count--;
+        if (trim()) notify();
       };
     },
     subscribe(listener: WatchAttemptListener) {

@@ -38,13 +38,14 @@ import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
+import { composerDrafts } from '../lib/drafts';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 interface SourceDraft extends CreateTaskSourceInput {
   key: number;
 }
 
-let srcKey = 0;
+
 
 interface ModeCopy {
   tab: string;
@@ -124,18 +125,25 @@ export function NewThreadPage({
   const [m, setM] = useState<NewMode>(mode ?? (projects.length ? 'project' : 'chat'));
   const [pid, setPid] = useState<string>(projectId ?? projects[0]?.projectId ?? '');
   const [partId, setPartId] = useState<string>('');
-  const [text, setText] = useState('');
+  const [initialDraft] = useState(() => composerDrafts.get('new-thread'));
+  const [text, setText] = useState(initialDraft.text);
   const [machineId, setMachineId] = useState<string>(initialMachineId ?? '');
   const [adapter, setAdapter] = useState<string>(initialAdapter ?? '');
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
   const [permMode, setPermMode] = useState('');
   const [useWorktree, setUseWorktree] = useState(false);
-  const [refIds, setRefIds] = useState<string[]>([]);
-  const [sources, setSources] = useState<SourceDraft[]>([]);
-  const [srcKind, setSrcKind] = useState<TaskSourceKind>('link');
-  const [srcUri, setSrcUri] = useState('');
-  const [srcLabel, setSrcLabel] = useState('');
+  const [refIds, setRefIds] = useState<string[]>(initialDraft.refIds);
+  const [sources, setSources] = useState<SourceDraft[]>(() => {
+    const saved = initialDraft.fields?.sources;
+    return (saved ?? []).map((source, key) => ({ ...source, key }));
+  });
+  const [srcKind, setSrcKind] = useState<TaskSourceKind>(() => initialDraft.fields?.srcKind ?? 'link');
+  const [srcUri, setSrcUri] = useState(() => initialDraft.fields?.srcUri ?? '');
+  const [srcLabel, setSrcLabel] = useState(() => initialDraft.fields?.srcLabel ?? '');
+  useEffect(() => {
+    composerDrafts.set('new-thread', { text, refIds, fields: { sources, srcKind, srcUri, srcLabel } });
+  }, [text, refIds, sources, srcKind, srcUri, srcLabel]);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
@@ -346,6 +354,7 @@ export function NewThreadPage({
   const effectivePermMode = permMode || defaultModeFor(activeProbe, activeAdapterId || 'agy', m === 'pa');
 
   const submit = useMutation({
+    onMutate: () => composerDrafts.get('new-thread'),
     mutationFn: async () => {
       const goal = text.trim();
       if (!machineHasReadyAgent) {
@@ -410,13 +419,15 @@ export function NewThreadPage({
       const res = await api.createTask(pid, req);
       return { kind: 'task' as const, id: res.task.taskId, pid };
     },
-    onSuccess: (r) => {
-      // Clear draft, referenced conversations, and attached reference chips immediately on submit.
-      setText('');
-      setRefIds([]);
-      setSources([]);
-      setSrcUri('');
-      setSrcLabel('');
+    onSuccess: (r, _, submitted) => {
+      if (composerDrafts.clearSubmitted('new-thread', submitted)) {
+        setText('');
+        setRefIds([]);
+        setSources([]);
+        setSrcKind('link');
+        setSrcUri('');
+        setSrcLabel('');
+      }
       setOpenMenu(null);
       setPermMode((cur) => nextModeOverrideAfterSend(cur));
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
@@ -446,7 +457,7 @@ export function NewThreadPage({
   const addDraftSource = () => {
     const uri = srcUri.trim();
     if (!uri) return;
-    setSources((xs) => [...xs, { key: ++srcKey, kind: srcKind, label: srcLabel.trim() || uri, uriOrRef: uri }]);
+    setSources((xs) => [...xs, { key: (xs.at(-1)?.key ?? -1) + 1, kind: srcKind, label: srcLabel.trim() || uri, uriOrRef: uri }]);
     setSrcUri('');
     setSrcLabel('');
     setOpenMenu(null);

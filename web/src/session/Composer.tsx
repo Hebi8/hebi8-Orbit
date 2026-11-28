@@ -17,6 +17,7 @@ import type {
   TaskSummary,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
+import { composerDrafts } from '../lib/drafts';
 import {
   PermAskIcon,
   PermAutoIcon,
@@ -112,9 +113,6 @@ export interface StandaloneComposerProps {
 }
 
 export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
-
-/** Drafts survive session switches (per-task, in-memory). */
-const drafts = new Map<string, string>();
 
 const RING_RADIUS = 5.2;
 const RING_CIRC = 2 * Math.PI * RING_RADIUS;
@@ -817,13 +815,20 @@ function SessionComposer({
   const ime = useImeGuard();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const clearDeselected = useWorkbenchStore((s) => s.clearDeselectedAnnotations);
-  const [text, setText] = useState(() => drafts.get(task.taskId) ?? '');
+  const [text, setText] = useState(() => composerDrafts.get(task.taskId).text);
   const [siteVerified, setSiteVerified] = useState(false);
   const [adapterOverride, setAdapterOverride] = useState<string>('');
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
   const [modeOverride, setModeOverride] = useState<string>('');
-  const [refIds, setRefIds] = useState<string[]>([]);
+  const [refIds, setRefIdsState] = useState<string[]>(() => composerDrafts.get(task.taskId).refIds);
+  const saveText = (value: string) => {
+    composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), text: value });
+  };
+  const setRefIds = (value: string[]) => {
+    composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), refIds: value });
+    setRefIdsState(value);
+  };
   const stash = useRef<string | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const activeTaskIdRef = useRef(task.taskId);
@@ -895,19 +900,19 @@ function SessionComposer({
   );
 
   useEffect(() => {
-    setText(drafts.get(task.taskId) ?? '');
+    setText(composerDrafts.get(task.taskId).text);
     setSiteVerified(false);
     setAdapterOverride('');
     setModelOverride('');
     setEffortOverride('');
     setModeOverride('');
-    setRefIds([]);
+    setRefIdsState(composerDrafts.get(task.taskId).refIds);
   }, [task.taskId, needsVerifyAttemptId]);
 
   useEffect(() => {
     if (!draftInsert) return;
     setText(draftInsert.text);
-    drafts.set(task.taskId, draftInsert.text);
+    saveText(draftInsert.text);
     requestAnimationFrame(() => taRef.current?.focus());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftInsert?.id]);
@@ -945,7 +950,7 @@ function SessionComposer({
 
   const setDraft = (v: string) => {
     setText(v);
-    if (!editing) drafts.set(task.taskId, v);
+    if (!editing) saveText(v);
   };
 
   const refresh = (
@@ -974,7 +979,7 @@ function SessionComposer({
     const restored = stash.current ?? '';
     stash.current = null;
     setText(restored);
-    drafts.set(task.taskId, restored);
+    saveText(restored);
     onEditDone();
   };
 
@@ -1033,15 +1038,16 @@ function SessionComposer({
         verifiedAttemptId: v.verifiedAttemptId,
       });
     },
-    onSuccess: (res, v) => {
+    onMutate: (v) => composerDrafts.get(v.submittedTaskId),
+    onSuccess: (res, v, submitted) => {
       if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
       if (res.pendingInput) remember(`inp:${res.pendingInput.inputId}`, v.message);
       if (res.pendingInput && v.mode === 'queue') toast('将在下一轮发出');
       if (v.mode === 'steer') toast('已打断当前轮，优先执行');
-      drafts.set(v.submittedTaskId, '');
-      if (activeTaskIdRef.current === v.submittedTaskId) {
+      const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
+      if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
         setText('');
-        setRefIds([]);
+        setRefIdsState([]);
         setSiteVerified(false);
         setModeOverride((cur) => nextModeOverrideAfterSend(cur));
       }
@@ -1064,11 +1070,13 @@ function SessionComposer({
         message: v.message || undefined,
         mode: v.mode,
       }),
-    onSuccess: (res, v) => {
+    onMutate: (v) => composerDrafts.get(v.submittedTaskId),
+    onSuccess: (res, v, submitted) => {
       clearDeselected(v.submittedTaskId);
-      drafts.set(v.submittedTaskId, '');
-      if (activeTaskIdRef.current === v.submittedTaskId) {
+      const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
+      if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
         setText('');
+        setRefIdsState([]);
         setSiteVerified(false);
       }
       if (res.attempt) toast(`已连同 ${v.ids.length} 条批注发出`);
@@ -1081,11 +1089,13 @@ function SessionComposer({
   const boardPost = useMutation({
     mutationFn: (v: { submittedTaskId: string; target: string; body: string }) =>
       api.postBoardMessage(v.submittedTaskId, { authorName: 'human', targetMention: v.target, body: v.body }),
-    onSuccess: (msg, v) => {
+    onMutate: (v) => composerDrafts.get(v.submittedTaskId),
+    onSuccess: (msg, v, submitted) => {
       toast(`已发给 @${msg.targetMention ?? ''}`);
-      drafts.set(v.submittedTaskId, '');
-      if (activeTaskIdRef.current === v.submittedTaskId) {
+      const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
+      if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
         setText('');
+        setRefIdsState([]);
       }
       void qc.invalidateQueries({ queryKey: ['task-board', v.submittedTaskId] });
     },
@@ -1297,7 +1307,7 @@ function SessionComposer({
         !editing && !worker && refIds.length > 0 ? (
           <TaskRefChips
             selectedIds={refIds}
-            onRemove={(id) => setRefIds((prev) => prev.filter((x) => x !== id))}
+            onRemove={(id) => setRefIds(refIds.filter((x) => x !== id))}
             projects={projects}
           />
         ) : undefined

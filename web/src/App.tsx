@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { ArrowUpRight, X } from 'lucide-react';
+import type { Hebi8MainResponse } from './generated/protocol';
 import { AddProjectModal } from './components/AddProjectModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DeviceRoleIcon } from './components/DeviceRoleIcon';
@@ -23,6 +25,7 @@ import { cleanMachineName, hasUrgentSession } from './lib/format';
 import { resolveEffectiveLocalMachineId } from './lib/ide';
 import { useImeGuard } from './lib/ime';
 import { navigate, parseHash, paths, replaceHash, useRoute } from './lib/router';
+import { isSafeMigrationOrigin, resolveHebi8NavMark } from './lib/v41';
 import { ArchivedPage } from './pages/ArchivedPage';
 import { ArtifactsPage } from './pages/ArtifactsPage';
 import { HomePage } from './pages/HomePage';
@@ -341,10 +344,14 @@ function JoinHintScreen({ code, scope }: { code: string; scope?: string }) {
 }
 
 export function App() {
+  const qc = useQueryClient();
   const theme = useWorkbenchStore((s) => s.theme);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const cmdkOpen = useWorkbenchStore((s) => s.cmdkOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
+  const seenTasks = useWorkbenchStore((s) => s.seenTasks);
+  const hubMigration = useWorkbenchStore((s) => s.hubMigration);
+  const setHubMigration = useWorkbenchStore((s) => s.setHubMigration);
   const route = useRoute();
   const [addProjectOpen, setAddProjectOpen] = useState(false);
 
@@ -457,12 +464,54 @@ export function App() {
   );
   const primaryName = primaryMachine ? primaryMachine.displayAlias || cleanMachineName(primaryMachine) : primaryDutyId;
   const dutyName = activeDutyMachine ? activeDutyMachine.displayAlias || cleanMachineName(activeDutyMachine) : activeDutyId;
+  const cachedHebi8Task = qc.getQueryData<Hebi8MainResponse>(['hebi8-main'])?.task;
+  const hebi8NavMark = resolveHebi8NavMark(boot, seenTasks, {
+    hebi8MainTask: cachedHebi8Task,
+    isViewingHebi8: route.name === 'pa',
+  });
+  const showMigrationBanner =
+    !!hubMigration &&
+    isSafeMigrationOrigin(hubMigration.newHubUrl) &&
+    typeof window !== 'undefined' &&
+    window.location.origin !== hubMigration.newHubUrl.replace(/\/+$/, '');
+  const migratedTargetUrl = showMigrationBanner
+    ? `${hubMigration.newHubUrl.replace(/\/+$/, '')}/${window.location.hash || '#/'}`
+    : '';
 
   return (
     <>
       <div className={`app ${collapsed ? 'side-collapsed' : ''}`}>
         <Sidebar boot={boot} route={route} onAddProject={() => setAddProjectOpen(true)} />
         <div className="app-stage">
+          {showMigrationBanner && (
+            <div className="route-banner is-info" role="status">
+              <div className="route-banner-left">
+                <span className="ell">
+                  <strong>主控已切换</strong> ·{' '}
+                  {isDesktopShell()
+                    ? `客户端正在自动切换至 ${hubMigration.targetMachineId || hubMigration.newHubUrl}`
+                    : `新主节点地址 ${hubMigration.newHubUrl}`}
+                </span>
+              </div>
+              <div className="route-banner-acts">
+                {!isDesktopShell() && migratedTargetUrl && (
+                  <a className="route-banner-link" href={migratedTargetUrl}>
+                    <span>前往新主控</span>
+                    <ArrowUpRight size={12} strokeWidth={1.8} />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="ib route-banner-close"
+                  title="关闭提示"
+                  aria-label="关闭提示"
+                  onClick={() => setHubMigration(null)}
+                >
+                  <X size={13} strokeWidth={1.8} />
+                </button>
+              </div>
+            </div>
+          )}
           {showFailoverBanner && (
             <div className="route-banner is-warn" role="status">
               <div className="route-banner-left">
@@ -502,7 +551,11 @@ export function App() {
           )}
           {page}
         </div>
-        <MobileTabs route={route} hasUrgent={hasUrgentSession(boot.openInboxItems, boot.activeTasks)} />
+        <MobileTabs
+          route={route}
+          hasUrgent={hasUrgentSession(boot.openInboxItems, boot.activeTasks)}
+          hebi8Mark={hebi8NavMark}
+        />
       </div>
       <ReviewOverlay boot={boot} />
       {cmdkOpen && <CommandPalette boot={boot} />}

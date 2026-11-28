@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -195,7 +196,7 @@ type PendingInputRoute struct {
 	LocationID             string                        `json:"locationId,omitempty"`
 	Isolation              protocol.LocationIsolation    `json:"isolation,omitempty"`
 	RouteExplicit          bool                          `json:"routeExplicit,omitempty"`
-	DesiredConfig          map[string]string             `json:"desiredConfig,omitempty"`
+	DesiredConfig          map[string]string             `json:"desiredConfig"`
 	ExplicitFullPermission bool                          `json:"explicitFullPermission,omitempty"`
 	RequiredResources      []string                      `json:"requiredResources,omitempty"`
 	WorktreePath      string                        `json:"worktreePath,omitempty"`
@@ -638,6 +639,62 @@ func (s *Store) ReorderPendingInputs(ctx context.Context, taskID string, ordered
 	return out, emitted, err
 }
 
+// followupConfigTx records the user's reusable choices when the input is accepted.
+// The returned map is the separate execution snapshot for this input (including
+// turn-only options). Dequeuing it must never rewind a more recent selection.
+func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID, stored string, options map[string]string, explicitFull bool) (map[string]string, error) {
+	var original map[string]string
+	if err := json.Unmarshal([]byte(stored), &original); err != nil {
+		return nil, err
+	}
+	defaults := make(map[string]string, len(original))
+	maps.Copy(defaults, original)
+	// Older tasks could store the initial attempt's full mode as a default.
+	if protocol.IsFullBypassMode(defaults["mode"]) {
+		delete(defaults, "mode")
+	}
+	if model := strings.TrimSpace(options["model"]); model != "" {
+		defaults["model"] = model
+	}
+	mode := strings.TrimSpace(options["mode"])
+	switch strings.ToLower(mode) {
+	case "default", "ask", "auto", "agent", "acceptedits", "accept-edits", "workspace-write", "plan", "read-only", "readonly":
+		defaults["mode"] = mode
+	}
+	effortKeys := [...]string{"thought_level", "effort", "reasoning_effort"}
+	for _, key := range effortKeys {
+		if value := strings.TrimSpace(options[key]); value != "" {
+			for _, alias := range effortKeys {
+				delete(defaults, alias)
+			}
+			defaults[key] = value
+			break
+		}
+	}
+	if !maps.Equal(defaults, original) {
+		raw, err := json.Marshal(defaults)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE tasks SET desired_config_json = ? WHERE task_id = ?", string(raw), taskID); err != nil {
+			return nil, err
+		}
+	}
+	for k, v := range options {
+		switch k {
+		case "model", "thought_level", "effort", "reasoning_effort":
+			// Already applied above, including effort alias normalization.
+		case "mode":
+			if mode != "" && (!protocol.IsFullBypassMode(mode) || explicitFull) {
+				defaults[k] = mode
+			}
+		default:
+			defaults[k] = v // Adapter-specific options apply to this attempt only.
+		}
+	}
+	return defaults, nil
+}
+
 // SubmitFollowupParams defines inputs for atomic busy-vs-idle follow-up handling (B9, B11, S2).
 type SubmitFollowupParams struct {
 	TaskID            string
@@ -840,12 +897,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		if adapter == "" {
 			adapter = protocol.Adapter(prefAdapter)
 		}
-		mergedCfg := map[string]string{}
-		if desiredCfgJSON != "" {
-			_ = json.Unmarshal([]byte(desiredCfgJSON), &mergedCfg)
-		}
-		for k, v := range p.DesiredConfig {
-			mergedCfg[k] = v
+		mergedCfg, err := followupConfigTx(ctx, tx, p.TaskID, desiredCfgJSON, p.DesiredConfig, p.ExplicitFullPermission)
+		if err != nil {
+			return err
 		}
 		reqResources := p.RequiredResources
 		if reqResources == nil {
@@ -1945,12 +1999,9 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		locationID := p.LocationID
 		isolation := p.Isolation
 		routeExplicit := p.RouteExplicit
-		desiredCfg := map[string]string{}
-		if desiredCfgJSON != "" {
-			_ = json.Unmarshal([]byte(desiredCfgJSON), &desiredCfg)
-		}
-		for k, v := range p.DesiredConfig {
-			desiredCfg[k] = v
+		desiredCfg, err := followupConfigTx(ctx, tx, p.TaskID, desiredCfgJSON, p.DesiredConfig, p.ExplicitFullPermission)
+		if err != nil {
+			return err
 		}
 		reqResources := p.RequiredResources
 		if reqResources == nil {
@@ -1991,8 +2042,14 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 				partID = rt.PartID
 				locationID = rt.LocationID
 			}
-			for k, v := range rt.DesiredConfig {
-				desiredCfg[k] = v
+			if rt.DesiredConfig != nil {
+				// The route freezes the submitted choices, even if the queue is reordered.
+				desiredCfg = make(map[string]string, len(rt.DesiredConfig))
+				maps.Copy(desiredCfg, p.DesiredConfig)
+				maps.Copy(desiredCfg, rt.DesiredConfig)
+				if !rt.ExplicitFullPermission && protocol.IsFullBypassMode(desiredCfg["mode"]) {
+					delete(desiredCfg, "mode") // legacy queue snapshot
+				}
 			}
 			if rt.RequiredResources != nil {
 				reqResources = rt.RequiredResources
@@ -2040,7 +2097,7 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		}
 
 		triggerPayload := sanitizeUserPendingPayload(pi.Payload)
-		if rt != nil && rt.ExplicitFullPermission {
+		if (rt != nil && rt.ExplicitFullPermission) || (rt == nil && p.ExplicitFullPermission) {
 			triggerPayload["explicitFullPermission"] = true
 		}
 

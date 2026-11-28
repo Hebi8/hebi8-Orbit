@@ -607,6 +607,7 @@ const (
 	EventTaskChildSpawned        EventKind = "task.child_spawned"
 	EventTaskChildUpdated        EventKind = "task.child_updated"
 	EventDelegationSent          EventKind = "delegation.sent"
+	EventAgentAuthUpdated        EventKind = "agent.auth_updated"
 )
 
 var AllEventKinds = []EventKind{
@@ -659,6 +660,7 @@ var AllEventKinds = []EventKind{
 	EventTaskChildSpawned,
 	EventTaskChildUpdated,
 	EventDelegationSent,
+	EventAgentAuthUpdated,
 }
 
 // IDEScheme defines supported URI schemes for one-click IDE jump.
@@ -684,11 +686,13 @@ func (v IDEScheme) IsValid() bool { return slices.Contains(AllIDESchemes, v) }
 type WSMessageType string
 
 const (
-	WSMessageReplay    WSMessageType = "replay"
-	WSMessageReplayEnd WSMessageType = "replay_end"
-	WSMessageEvent     WSMessageType = "event"
-	WSMessagePing      WSMessageType = "ping"
-	WSMessageWatchAck  WSMessageType = "watch_ack"
+	WSMessageReplay      WSMessageType = "replay"
+	WSMessageReplayEnd   WSMessageType = "replay_end"
+	WSMessageEvent       WSMessageType = "event"
+	WSMessagePing        WSMessageType = "ping"
+	WSMessageWatchAck    WSMessageType = "watch_ack"
+	WSMessageHubMigrated WSMessageType = "hub.migrated"
+	WSMessageAgentAuth   WSMessageType = "agent_auth"
 )
 
 var AllWSMessageTypes = []WSMessageType{
@@ -697,6 +701,8 @@ var AllWSMessageTypes = []WSMessageType{
 	WSMessageEvent,
 	WSMessagePing,
 	WSMessageWatchAck,
+	WSMessageHubMigrated,
+	WSMessageAgentAuth,
 }
 
 // WSClientMessageType identifies client-to-server WebSocket control frame kinds on /ws/client.
@@ -774,6 +780,8 @@ const (
 	RunnerMsgRPC             RunnerWSMessageType = "runner.rpc"
 	RunnerMsgAgentsReport    RunnerWSMessageType = "runner.agents_report"
 	RunnerMsgQuotasReport    RunnerWSMessageType = "runner.quotas_report"
+	RunnerMsgHubMigrated     RunnerWSMessageType = "hub.migrated"
+	RunnerMsgAgentAuthUpdate RunnerWSMessageType = "runner.agent_auth_update"
 	RunnerMsgRPCResult       RunnerWSMessageType = "runner.rpc_result"
 )
 
@@ -792,7 +800,9 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgRPC,
 	RunnerMsgAgentsReport,
 	RunnerMsgQuotasReport,
+	RunnerMsgAgentAuthUpdate,
 	RunnerMsgRPCResult,
+	RunnerMsgHubMigrated,
 }
 
 func (v RunnerWSMessageType) IsValid() bool { return slices.Contains(AllRunnerWSMessageTypes, v) }
@@ -1101,8 +1111,9 @@ const (
 	RunnerCapAgentsV1  = "agents.v1"
 	RunnerCapFSV1      = "fs.v1"
 	RunnerCapBundleV1  = "bundle.v1"
-	RunnerCapFSPlainV1 = "fs.plain.v1"
-	RunnerCapQuotasV1  = "quotas.v1"
+	RunnerCapFSPlainV1   = "fs.plain.v1"
+	RunnerCapQuotasV1    = "quotas.v1"
+	RunnerCapAgentAuthV1 = "agent_auth.v1"
 )
 
 // PinnedBridgePackages defines the exact whitelisted npm packages installed into <dataDir>/acp-adapters.

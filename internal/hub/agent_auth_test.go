@@ -1,0 +1,1045 @@
+package hub_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/hub"
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/runner"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
+)
+
+func newAgentAuthTestHub(t *testing.T) (*hub.Server, *httptest.Server, *store.Store, string) {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runnerToken := "ort_agent_auth_test_token_123456"
+	sum := sha256.Sum256([]byte(runnerToken))
+	tokenHash := "sha256:" + hex.EncodeToString(sum[:])
+
+	machinesYAML := fmt.Sprintf(`schemaVersion: 1
+machines:
+  primary-box:
+    displayName: "primary-box"
+    transport: local_ws
+    tokenHash: %q
+    capabilities: [primary-dev]
+  legacy-box:
+    displayName: "legacy-box"
+    transport: remote_ws
+    tokenHash: %q
+    capabilities: [aux-node]
+  deploy-vps:
+    displayName: "deploy-vps"
+    transport: ssh_outbound
+    capabilities: [deploy-node]
+`, tokenHash, tokenHash)
+	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := protocol.DefaultHubConfig()
+	cfg.ConfigDir = cfgDir
+	cfg.DataDir = dataDir
+	cfg.DevToken = "test-dev-token-secret"
+	cfg.HubOrigin = "https://orbit.example.ts.net"
+	cfg.AllowedTailscaleLogins = []string{"alice@example.com"}
+	cfg.RyugiPollIntervalSeconds = 0
+
+	srv, err := hub.NewServer(ctx, hub.ServerOptions{
+		HubConfig: cfg,
+		Store:     st,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Shutdown()
+		ts.Close()
+	})
+	return srv, ts, st, runnerToken
+}
+
+func connectMockRunnerWS(t *testing.T, ts *httptest.Server, machineID, bearerToken string, caps []string) (*websocket.Conn, context.CancelFunc) {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner?machineId=" + machineID
+	ctx, cancel := context.WithCancel(context.Background())
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": {"Bearer " + bearerToken},
+		},
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("dial runner ws (%s): %v", machineID, err)
+	}
+
+	hello := protocol.RunnerHelloFrame{
+		Type:                     protocol.RunnerMsgHello,
+		ProtocolVersion:          1,
+		MachineID:                machineID,
+		RunnerInstanceID:         "run_mock_" + machineID,
+		RunnerVersion:            "0.3.2",
+		Capabilities:             caps,
+		LiveAttempts:             []protocol.LiveAttemptInfo{},
+		LivePendingApprovalIDs:   []string{},
+		HandledApprovalDecisions: []protocol.HandledApprovalDecision{},
+		Resources:                map[string]protocol.ResourceState{},
+	}
+	raw, _ := json.Marshal(hello)
+	if err := conn.Write(ctx, websocket.MessageText, raw); err != nil {
+		cancel()
+		t.Fatalf("write runner.hello: %v", err)
+	}
+	if _, _, err := conn.Read(ctx); err != nil {
+		cancel()
+		t.Fatalf("read hub.welcome: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = conn.Close(websocket.StatusNormalClosure, "test done")
+	})
+	return conn, cancel
+}
+
+func openTestClientWS(t *testing.T, ts *httptest.Server, devHdrs map[string]string) (chan protocol.WSServerMessage, func()) {
+	t.Helper()
+	wsTicketResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/ws-ticket", nil, devHdrs)
+	if wsTicketResp.StatusCode != http.StatusOK {
+		t.Fatalf("ws-ticket status: %d", wsTicketResp.StatusCode)
+	}
+	var ticket protocol.WSTicketResponse
+	_ = json.NewDecoder(wsTicketResp.Body).Decode(&ticket)
+	wsTicketResp.Body.Close()
+
+	wsCtx, cancelWS := context.WithCancel(context.Background())
+	clientWSURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/client?ticket=" + ticket.Ticket
+	clientConn, _, err := websocket.Dial(wsCtx, clientWSURL, nil)
+	if err != nil {
+		cancelWS()
+		t.Fatalf("dial client ws: %v", err)
+	}
+
+	msgs := make(chan protocol.WSServerMessage, 256)
+	go func() {
+		for {
+			_, raw, rerr := clientConn.Read(wsCtx)
+			if rerr != nil {
+				return
+			}
+			var msg protocol.WSServerMessage
+			if json.Unmarshal(raw, &msg) == nil {
+				msgs <- msg
+			}
+		}
+	}()
+	// Wait until replay_end so live Phase 2 ephemeral channel is active.
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case msg := <-msgs:
+			if msg.Type == protocol.WSMessageReplayEnd {
+				return msgs, func() {
+					cancelWS()
+					_ = clientConn.Close(websocket.StatusNormalClosure, "done")
+				}
+			}
+		case <-timer.C:
+			cancelWS()
+			_ = clientConn.Close(websocket.StatusNormalClosure, "timeout")
+			t.Fatalf("timed out waiting for replay_end")
+		}
+	}
+}
+
+func TestHubAgentAuthGuardsAndValidation(t *testing.T) {
+	_, ts, _, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	// 1. Unauthenticated & Runner bearer token (ort_) -> 401
+	resp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", map[string]any{}, map[string]string{
+		"X-Orbit-Request": "1",
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", map[string]any{}, map[string]string{
+		"Authorization":   "Bearer " + runnerToken,
+		"X-Orbit-Request": "1",
+	})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for runner ort_ token on /api, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 2. Missing X-Orbit-Request CSRF header on POST -> 403
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", map[string]any{}, map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 missing X-Orbit-Request, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 3. PA actor & delegate/runner proxy headers forbidden -> 403 (Important #6)
+	for _, hdrs := range []map[string]string{
+		{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1", "X-Orbit-Actor-Kind": "pa"},
+		{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1", "X-Orbit-Delegate-Token": "del_abc"},
+		{"X-Orbit-Dev-Token": "test-dev-token-secret", "X-Orbit-Request": "1", "X-Orbit-Runner-Instance-Id": "run_abc"},
+	} {
+		resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", map[string]any{}, hdrs)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-human/proxy headers %+v, got %d", hdrs, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// 4. Invalid adapter -> 400
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/ssh_deploy/auth/start", map[string]any{}, devHdrs)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid adapter, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 5. Unknown machine -> 404
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/unknown-box/agents/claude/auth/start", map[string]any{}, devHdrs)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 unknown machine, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 6. ssh_outbound machine -> 400 ERR_UNSUPPORTED_TRANSPORT
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/deploy-vps/agents/claude/auth/start", map[string]any{}, devHdrs)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ssh_outbound machine, got %d", resp.StatusCode)
+	}
+	var apiErr protocol.APIError
+	_ = json.NewDecoder(resp.Body).Decode(&apiErr)
+	resp.Body.Close()
+	if apiErr.Code != "ERR_UNSUPPORTED_TRANSPORT" {
+		t.Fatalf("expected ERR_UNSUPPORTED_TRANSPORT, got %+v", apiErr)
+	}
+
+	// 7. Offline runner -> 503
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", map[string]any{}, devHdrs)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 offline runner, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 8. Legacy runner without agent_auth.v1 -> 501
+	connectMockRunnerWS(t, ts, "legacy-box", runnerToken, []string{protocol.RunnerCapAgentsV1})
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/legacy-box/agents/claude/auth/start", map[string]any{}, devHdrs)
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected 501 missing capability, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 9. Connected runner with capability: reject empty or multiline input
+	connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	resp = doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/auth_123/input", map[string]any{}, devHdrs)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 empty input, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// Important #1: GET status MUST be strictly read-only (never advance Hub cache or swallow subsequent runner push),
+// and concurrent version updates must serialize in strictly ascending order across ephemeral WS & SQLite.
+func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
+	_, ts, st, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	runnerConn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	const sessID = "auth_get_ro_01"
+	rpcDone := make(chan struct{})
+	go func() {
+		defer close(rpcDone)
+		_, raw, err := runnerConn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var req protocol.RunnerRPCFrame
+		if json.Unmarshal(raw, &req) != nil || req.Op != protocol.RunnerRPCAgentAuthStatus {
+			return
+		}
+		// GET returns v2 authorization BEFORE the runner pushes v2 over WS!
+		res := protocol.RunnerRPCResultFrame{
+			Type:      protocol.RunnerMsgRPCResult,
+			RequestID: req.RequestID,
+			OK:        true,
+			Data: map[string]any{
+				"session": protocol.AgentAuthSessionView{
+					SessionID:        sessID,
+					MachineID:        "primary-box",
+					Adapter:          protocol.AdapterCodex,
+					Status:           protocol.AgentAuthAuthorization,
+					Version:          2,
+					SelectedMethodID: "codex_device_auth",
+					AuthorizationURL: "https://auth.openai.com/codex/device",
+					UserCode:         "GETR-2222",
+					UpdatedAt:        time.Now().UnixMilli(),
+				},
+			},
+		}
+		b, _ := json.Marshal(res)
+		_ = runnerConn.Write(context.Background(), websocket.MessageText, b)
+	}()
+
+	getResp := doOnbJSONReq(t, ts, http.MethodGet, "/api/machines/primary-box/agents/codex/auth/"+sessID, nil, devHdrs)
+	<-rpcDone
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status failed: %d", getResp.StatusCode)
+	}
+	getResp.Body.Close()
+
+	// Now Runner pushes v2 (authorization) and v3 (authenticated) — neither may be swallowed by the earlier GET!
+	for _, view := range []protocol.AgentAuthSessionView{
+		{
+			SessionID:        sessID,
+			MachineID:        "primary-box",
+			Adapter:          protocol.AdapterCodex,
+			Status:           protocol.AgentAuthAuthorization,
+			Version:          2,
+			SelectedMethodID: "codex_device_auth",
+			AuthorizationURL: "https://auth.openai.com/codex/device",
+			UserCode:         "GETR-2222",
+			UpdatedAt:        time.Now().UnixMilli(),
+		},
+		{
+			SessionID:        sessID,
+			MachineID:        "primary-box",
+			Adapter:          protocol.AdapterCodex,
+			Status:           protocol.AgentAuthAuthenticated,
+			Version:          3,
+			SelectedMethodID: "codex_device_auth",
+			UpdatedAt:        time.Now().UnixMilli() + 1,
+		},
+	} {
+		upd := protocol.RunnerAgentAuthUpdateFrame{
+			Type:      protocol.RunnerMsgAgentAuthUpdate,
+			MachineID: "primary-box",
+			Session:   view,
+		}
+		b, _ := json.Marshal(upd)
+		if err := runnerConn.Write(context.Background(), websocket.MessageText, b); err != nil {
+			t.Fatalf("write runner update: %v", err)
+		}
+	}
+
+	var gotVersions []int64
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	for len(gotVersions) < 2 {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == sessID {
+				gotVersions = append(gotVersions, msg.AgentAuth.Version)
+			}
+		case <-timer.C:
+			t.Fatalf("expected v2 and v3 ephemeral WS frames (GET must not swallow v2), got versions=%v", gotVersions)
+		}
+	}
+	if gotVersions[0] != 2 || gotVersions[1] != 3 {
+		t.Fatalf("expected strictly ascending versions [2 3], got %v", gotVersions)
+	}
+
+	// Verify SQLite events also recorded [2 3] in strictly ascending order.
+	maxSeq, _ := st.MaxEventSeq(context.Background())
+	events, _ := st.ListEventsPage(context.Background(), 0, maxSeq, 100)
+	var dbVersions []int64
+	for _, ev := range events {
+		if ev.Kind == protocol.EventAgentAuthUpdated && ev.Payload["sessionId"] == sessID {
+			if vf, ok := ev.Payload["version"].(float64); ok {
+				dbVersions = append(dbVersions, int64(vf))
+			}
+		}
+	}
+	if len(dbVersions) != 2 || dbVersions[0] != 2 || dbVersions[1] != 3 {
+		t.Fatalf("expected SQLite versions [2 3], got %v", dbVersions)
+	}
+}
+
+// Important #2: Composite (machineId, adapter, sessionId) isolation prevents cross-machine collision,
+// and RPC responses with mismatched sessionId/adapter/machineId are rejected with 502 ERR_AGENT_AUTH.
+func TestHubAgentAuthCrossMachineIsolationAndRPCIdentityCheck(t *testing.T) {
+	_, ts, _, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	connA, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	connB, _ := connectMockRunnerWS(t, ts, "legacy-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	// 1. Both machines push the exact same sessionId ("auth_shared_01") — neither should overwrite/block the other.
+	const sharedID = "auth_shared_01"
+	for _, item := range []struct {
+		conn *websocket.Conn
+		mid  string
+	}{
+		{connA, "primary-box"},
+		{connB, "legacy-box"},
+	} {
+		upd := protocol.RunnerAgentAuthUpdateFrame{
+			Type:      protocol.RunnerMsgAgentAuthUpdate,
+			MachineID: item.mid,
+			Session: protocol.AgentAuthSessionView{
+				SessionID:        sharedID,
+				MachineID:        item.mid,
+				Adapter:          protocol.AdapterCodex,
+				Status:           protocol.AgentAuthAuthorization,
+				Version:          2,
+				SelectedMethodID: "codex_device_auth",
+				AuthorizationURL: "https://auth.openai.com/codex/device",
+				UserCode:         "ISOL-1234",
+				UpdatedAt:        time.Now().UnixMilli(),
+			},
+		}
+		b, _ := json.Marshal(upd)
+		if err := item.conn.Write(context.Background(), websocket.MessageText, b); err != nil {
+			t.Fatalf("write update for %s: %v", item.mid, err)
+		}
+	}
+
+	seenMachines := map[string]bool{}
+	timer := time.NewTimer(3 * time.Second)
+	for len(seenMachines) < 2 {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == sharedID {
+				seenMachines[msg.AgentAuth.MachineID] = true
+			}
+		case <-timer.C:
+			t.Fatalf("expected both machines to publish independently for same sessionId, saw=%+v", seenMachines)
+		}
+	}
+	timer.Stop()
+
+	// 2. Mismatched RPC response (wrong sessionId / adapter / machineId) must be rejected with 502.
+	for _, badSess := range []protocol.AgentAuthSessionView{
+		{SessionID: "auth_wrong_id", MachineID: "primary-box", Adapter: protocol.AdapterCodex, Status: protocol.AgentAuthStarting, Version: 1},
+		{SessionID: "auth_req_01", MachineID: "primary-box", Adapter: protocol.AdapterClaude, Status: protocol.AgentAuthStarting, Version: 1},
+		{SessionID: "auth_req_01", MachineID: "legacy-box", Adapter: protocol.AdapterCodex, Status: protocol.AgentAuthStarting, Version: 1},
+	} {
+		done := make(chan struct{})
+		bs := badSess
+		go func() {
+			defer close(done)
+			_, raw, err := connA.Read(context.Background())
+			if err != nil {
+				return
+			}
+			var req protocol.RunnerRPCFrame
+			if json.Unmarshal(raw, &req) != nil {
+				return
+			}
+			res := protocol.RunnerRPCResultFrame{
+				Type:      protocol.RunnerMsgRPCResult,
+				RequestID: req.RequestID,
+				OK:        true,
+				Data:      map[string]any{"session": bs},
+			}
+			b, _ := json.Marshal(res)
+			_ = connA.Write(context.Background(), websocket.MessageText, b)
+		}()
+
+		resp := doOnbJSONReq(t, ts, http.MethodGet, "/api/machines/primary-box/agents/codex/auth/auth_req_01", nil, devHdrs)
+		<-done
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 for mismatched RPC identity %+v, got %d", bs, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+}
+
+// Blocker #2 Hub per-method check: console-login accepts platform.claude.com and rejects claude.ai.
+func TestHubAgentAuthEnforcesSelectedMethodURLAllowlist(t *testing.T) {
+	_, ts, _, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	conn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	// 1. console-login with platform.claude.com -> preserved!
+	// 2. console-login with claude.ai (wrong host for console-login) -> stripped!
+	for _, view := range []protocol.AgentAuthSessionView{
+		{
+			SessionID:        "auth_method_01",
+			MachineID:        "primary-box",
+			Adapter:          protocol.AdapterClaude,
+			Status:           protocol.AgentAuthAuthorization,
+			Version:          2,
+			SelectedMethodID: "console-login",
+			AuthorizationURL: "https://platform.claude.com/oauth/authorize?code=true&client_id=demo&response_type=code&state=s1",
+			UpdatedAt:        time.Now().UnixMilli(),
+		},
+		{
+			SessionID:        "auth_method_02",
+			MachineID:        "primary-box",
+			Adapter:          protocol.AdapterClaude,
+			Status:           protocol.AgentAuthAuthorization,
+			Version:          2,
+			SelectedMethodID: "console-login",
+			AuthorizationURL: "https://claude.ai/oauth/authorize?code=true&client_id=demo&response_type=code&state=s2",
+			UpdatedAt:        time.Now().UnixMilli(),
+		},
+	} {
+		b, _ := json.Marshal(protocol.RunnerAgentAuthUpdateFrame{
+			Type:      protocol.RunnerMsgAgentAuthUpdate,
+			MachineID: "primary-box",
+			Session:   view,
+		})
+		if err := conn.Write(context.Background(), websocket.MessageText, b); err != nil {
+			t.Fatalf("write update: %v", err)
+		}
+	}
+
+	got := map[string]string{}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for len(got) < 2 {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil {
+				got[msg.AgentAuth.SessionID] = msg.AgentAuth.AuthorizationURL
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for method allowlist frames: %+v", got)
+		}
+	}
+	if !strings.HasPrefix(got["auth_method_01"], "https://platform.claude.com/oauth/authorize?") {
+		t.Fatalf("expected console-login platform.claude.com URL accepted, got %q", got["auth_method_01"])
+	}
+	if got["auth_method_02"] != "" {
+		t.Fatalf("expected console-login claude.ai URL stripped, got %q", got["auth_method_02"])
+	}
+}
+
+func TestHubAgentAuthEndToEndFlowAndMinimalSQLiteHistory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires unix")
+	}
+
+	srv, ts, st, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	tmp := t.TempDir()
+	codePath := filepath.Join(tmp, "code.txt")
+	scriptPath := filepath.Join(tmp, "mock-claude.sh")
+	const rawSubprocSecret = "RAW_SUBPROC_ECHO_SECRET_556677"
+	if err := os.WriteFile(scriptPath, []byte(fmt.Sprintf(`#!/bin/sh
+printf 'https://claude.ai/oauth/authorize?code=true&client_id=demo&response_type=code&state=hubtest\n'
+printf 'Device code: HUB1-2345\n'
+printf 'Paste the authorization code here:\n'
+read code
+printf '%%s' "$code" > %q
+printf 'done %s\n'
+exit 0
+`, codePath, rawSubprocSecret)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	authMgr := runner.NewAgentAuthManager(runner.AgentAuthManagerConfig{
+		MachineID: "primary-box",
+		Timeout:   15 * time.Second,
+		OnAuthenticated: func(_ context.Context, adp protocol.Adapter) (protocol.AgentProbe, bool) {
+			return protocol.AgentProbe{Adapter: adp, State: protocol.AgentStateReady, Enabled: true}, true
+		},
+		ProbeACPFn: func(context.Context, protocol.Adapter) (runner.ACPAuthHandle, error) {
+			return nil, errors.New("fallback to cli")
+		},
+		ResolveCLILoginFn: func(protocol.Adapter, string) (runner.CLIAuthLaunchSpec, error) {
+			return runner.CLIAuthLaunchSpec{
+				Bin:         scriptPath,
+				AcceptsCode: true,
+				MethodID:    "claude-ai-login",
+			}, nil
+		},
+	})
+
+	r, err := runner.New(context.Background(), runner.Config{
+		MachineID:         "primary-box",
+		HubWSURL:          "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner",
+		HubHTTPURL:        ts.URL,
+		BearerToken:       runnerToken,
+		DataDir:           filepath.Join(tmp, "runner-data"),
+		SupportedAdapters: []protocol.Adapter{protocol.AdapterClaude},
+		AgentManager:      runner.NewAgentManager(runner.AgentManagerConfig{DataDir: filepath.Join(tmp, "runner-data")}),
+		AgentAuth:         authMgr,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	if err := r.Start(runCtx); err != nil {
+		cancelRun()
+		t.Fatalf("runner.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		cancelRun()
+		cctx, cc := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = r.Close(cctx)
+		cc()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.RunnerGateway().HasCapability("primary-box", protocol.RunnerCapAgentAuthV1) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !srv.RunnerGateway().HasCapability("primary-box", protocol.RunnerCapAgentAuthV1) {
+		t.Fatalf("runner failed to connect with agent_auth.v1")
+	}
+
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	startResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/start", protocol.StartAgentAuthRequest{}, devHdrs)
+	if startResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(startResp.Body)
+		startResp.Body.Close()
+		t.Fatalf("start auth failed (%d): %s", startResp.StatusCode, string(b))
+	}
+	var startBody protocol.AgentAuthSessionResponse
+	_ = json.NewDecoder(startResp.Body).Decode(&startBody)
+	startResp.Body.Close()
+	sessID := startBody.Session.SessionID
+
+	waitEphemeralStatus := func(want protocol.AgentAuthStatus) protocol.AgentAuthSessionView {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case msg := <-wsMsgs:
+				if msg.Type == protocol.WSMessageAgentAuth &&
+					msg.AgentAuth != nil &&
+					msg.AgentAuth.SessionID == sessID &&
+					msg.AgentAuth.Status == want {
+					return *msg.AgentAuth
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for ephemeral agent_auth status=%s", want)
+			}
+		}
+	}
+
+	authView := waitEphemeralStatus(protocol.AgentAuthAuthorization)
+	if !strings.HasPrefix(authView.AuthorizationURL, "https://claude.ai/oauth/authorize?") || authView.UserCode != "HUB1-2345" {
+		t.Fatalf("unexpected ephemeral authView: %+v", authView)
+	}
+
+	const secretCode = "super-secret-oauth-code-77777"
+	inResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/claude/auth/"+sessID+"/input", protocol.SubmitAgentAuthInputRequest{
+		Code: secretCode,
+	}, devHdrs)
+	if inResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(inResp.Body)
+		inResp.Body.Close()
+		t.Fatalf("submit input failed (%d): %s", inResp.StatusCode, string(b))
+	}
+	rawInResp, _ := io.ReadAll(inResp.Body)
+	inResp.Body.Close()
+	if strings.Contains(string(rawInResp), secretCode) {
+		t.Fatalf("secret code echoed in HTTP response")
+	}
+
+	waitEphemeralStatus(protocol.AgentAuthAuthenticated)
+
+	maxSeq, _ := st.MaxEventSeq(context.Background())
+	allEvents, err := st.ListEventsPage(context.Background(), 0, maxSeq, 200)
+	if err != nil {
+		t.Fatalf("ListEventsPage: %v", err)
+	}
+	foundAuthEvent := false
+	for _, ev := range allEvents {
+		raw, _ := json.Marshal(ev)
+		s := string(raw)
+		if strings.Contains(s, secretCode) || strings.Contains(s, rawSubprocSecret) {
+			t.Fatalf("secret leaked into persisted SQLite event: %s", s)
+		}
+		if ev.Kind == protocol.EventAgentAuthUpdated && ev.Payload["sessionId"] == sessID {
+			foundAuthEvent = true
+			for _, forbidden := range []string{"authorizationUrl", "userCode", "authMethods", "message", "error", "errorCode"} {
+				if _, exists := ev.Payload[forbidden]; exists {
+					t.Fatalf("persistent SQLite agent.auth_updated must NOT contain %q: %+v", forbidden, ev.Payload)
+				}
+			}
+		}
+	}
+	if !foundAuthEvent {
+		t.Fatalf("expected minimal agent.auth_updated event in SQLite")
+	}
+}
+
+func TestHubAgentAuthMonotonicVersionPreventsStartingRegression(t *testing.T) {
+	_, ts, st, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	runnerConn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	_, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	const sessID = "auth_order_test_01"
+	rpcHandled := make(chan struct{})
+	go func() {
+		defer close(rpcHandled)
+		_, raw, err := runnerConn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var req protocol.RunnerRPCFrame
+		if json.Unmarshal(raw, &req) != nil || req.Op != protocol.RunnerRPCAgentAuthStart {
+			return
+		}
+		now := time.Now().UnixMilli()
+		upd := protocol.RunnerAgentAuthUpdateFrame{
+			Type:      protocol.RunnerMsgAgentAuthUpdate,
+			MachineID: "primary-box",
+			Session: protocol.AgentAuthSessionView{
+				SessionID:        sessID,
+				MachineID:        "primary-box",
+				Adapter:          protocol.AdapterCodex,
+				Status:           protocol.AgentAuthAuthorization,
+				Version:          2,
+				SelectedMethodID: "codex_device_auth",
+				AuthorizationURL: "https://auth.openai.com/codex/device",
+				UserCode:         "ORDR-2222",
+				UpdatedAt:        now,
+			},
+		}
+		bUpd, _ := json.Marshal(upd)
+		_ = runnerConn.Write(context.Background(), websocket.MessageText, bUpd)
+		time.Sleep(60 * time.Millisecond)
+
+		res := protocol.RunnerRPCResultFrame{
+			Type:      protocol.RunnerMsgRPCResult,
+			RequestID: req.RequestID,
+			OK:        true,
+			Data: map[string]any{
+				"session": protocol.AgentAuthSessionView{
+					SessionID: sessID,
+					MachineID: "primary-box",
+					Adapter:   protocol.AdapterCodex,
+					Status:    protocol.AgentAuthStarting,
+					Version:   1,
+					UpdatedAt: now - 10,
+				},
+			},
+		}
+		bRes, _ := json.Marshal(res)
+		_ = runnerConn.Write(context.Background(), websocket.MessageText, bRes)
+	}()
+
+	startResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/machines/primary-box/agents/codex/auth/start", protocol.StartAgentAuthRequest{}, devHdrs)
+	<-rpcHandled
+	if startResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", startResp.StatusCode)
+	}
+	var body protocol.AgentAuthSessionResponse
+	_ = json.NewDecoder(startResp.Body).Decode(&body)
+	startResp.Body.Close()
+
+	if body.Session.Status != protocol.AgentAuthAuthorization || body.Session.Version != 2 {
+		t.Fatalf("expected v2 authorization (no starting regression), got %+v", body.Session)
+	}
+
+	maxSeq, _ := st.MaxEventSeq(context.Background())
+	events, _ := st.ListEventsPage(context.Background(), 0, maxSeq, 100)
+	for _, ev := range events {
+		if ev.Kind == protocol.EventAgentAuthUpdated && ev.Payload["sessionId"] == sessID {
+			if ev.Payload["status"] == string(protocol.AgentAuthStarting) {
+				t.Fatalf("stale starting event must not be recorded after v2 authorization: %+v", ev.Payload)
+			}
+		}
+	}
+}
+
+func TestHubAgentAuthDefenseInDepthSanitizesRunnerPush(t *testing.T) {
+	_, ts, st, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	conn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	const unprefixedLeak = "UNPREFIXED_BUGGY_RUNNER_SECRET_123456"
+	badFrame := protocol.RunnerAgentAuthUpdateFrame{
+		Type:      protocol.RunnerMsgAgentAuthUpdate,
+		MachineID: "spoofed-other-machine",
+		Session: protocol.AgentAuthSessionView{
+			SessionID:        "auth_bad_01",
+			MachineID:        "spoofed-other-machine",
+			Adapter:          protocol.AdapterCodex,
+			Status:           protocol.AgentAuthError,
+			Version:          2,
+			AuthorizationURL: "https://evil.example.com/oauth/authorize",
+			ErrorCode:        "auth_process_failed",
+			Error:            "raw leaked output: " + unprefixedLeak,
+			Message:          "raw leaked msg: " + unprefixedLeak,
+			UpdatedAt:        time.Now().UnixMilli(),
+		},
+	}
+	raw, _ := json.Marshal(badFrame)
+	if err := conn.Write(context.Background(), websocket.MessageText, raw); err != nil {
+		t.Fatalf("write bad frame: %v", err)
+	}
+
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == "auth_bad_01" {
+				v := msg.AgentAuth
+				if v.MachineID != "primary-box" || v.AuthorizationURL != "" || strings.Contains(v.Error+v.Message, unprefixedLeak) {
+					t.Fatalf("failed defense-in-depth sanitization: %+v", v)
+				}
+				maxSeq, _ := st.MaxEventSeq(context.Background())
+				events, _ := st.ListEventsPage(context.Background(), 0, maxSeq, 100)
+				for _, ev := range events {
+					eb, _ := json.Marshal(ev)
+					if strings.Contains(string(eb), unprefixedLeak) {
+						t.Fatalf("raw runner text leaked into SQLite: %s", string(eb))
+					}
+				}
+				return
+			}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for sanitized ephemeral agent_auth frame")
+			}
+		}
+	}
+
+// Fix #4: SQLite persistence failure must NOT advance cached version or swallow a retry of the same version,
+// and persistence must use a request-detached context so HTTP client cancellation cannot drop SQLite history.
+func TestHubAgentAuthPersistFailureDoesNotSwallowRetryAndDetachesRequestContext(t *testing.T) {
+	srv, ts, st, runnerToken := newAgentAuthTestHub(t)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	runnerConn, _ := connectMockRunnerWS(t, ts, "primary-box", runnerToken, []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapAgentAuthV1})
+	wsMsgs, closeWS := openTestClientWS(t, ts, devHdrs)
+	defer closeWS()
+
+	// Part 1: First SQLite persist fails for v2 -> cache is NOT advanced & WS is NOT emitted -> retry of v2 succeeds!
+	var attempts atomic.Int32
+	srv.SetAgentAuthPersistHook(func(ctx context.Context, _ string, view protocol.AgentAuthSessionView) error {
+		if view.SessionID == "auth_retry_01" && view.Version == 2 {
+			if ctx.Err() != nil {
+				return fmt.Errorf("unexpected cancelled persist context: %w", ctx.Err())
+			}
+			if attempts.Add(1) == 1 {
+				return errors.New("simulated transient sqlite busy")
+			}
+		}
+		return nil
+	})
+	defer srv.SetAgentAuthPersistHook(nil)
+
+	frameV2 := protocol.RunnerAgentAuthUpdateFrame{
+		Type:      protocol.RunnerMsgAgentAuthUpdate,
+		MachineID: "primary-box",
+		Session: protocol.AgentAuthSessionView{
+			SessionID:        "auth_retry_01",
+			MachineID:        "primary-box",
+			Adapter:          protocol.AdapterCodex,
+			Status:           protocol.AgentAuthAuthorization,
+			Version:          2,
+			SelectedMethodID: "codex_device_auth",
+			AuthorizationURL: "https://auth.openai.com/codex/device",
+			UserCode:         "RTRY-2222",
+			UpdatedAt:        time.Now().UnixMilli(),
+		},
+	}
+	rawV2, _ := json.Marshal(frameV2)
+
+	// Push #1: hook fails persistence; neither WS nor SQLite should record v2.
+	if err := runnerConn.Write(context.Background(), websocket.MessageText, rawV2); err != nil {
+		t.Fatalf("write push #1: %v", err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	select {
+	case msg := <-wsMsgs:
+		if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == "auth_retry_01" {
+			t.Fatalf("ephemeral WS must NOT emit when SQLite persistence failed: %+v", msg.AgentAuth)
+		}
+	default:
+	}
+
+	// Push #2 (same version=2): must NOT be swallowed; persistence succeeds, WS emits, and SQLite records v2!
+	if err := runnerConn.Write(context.Background(), websocket.MessageText, rawV2); err != nil {
+		t.Fatalf("write push #2: %v", err)
+	}
+	timer := time.NewTimer(3 * time.Second)
+	gotRetry := false
+	for !gotRetry {
+		select {
+		case msg := <-wsMsgs:
+			if msg.Type == protocol.WSMessageAgentAuth && msg.AgentAuth != nil && msg.AgentAuth.SessionID == "auth_retry_01" && msg.AgentAuth.Version == 2 {
+				gotRetry = true
+			}
+		case <-timer.C:
+			t.Fatalf("retry of v2 after persist failure was swallowed (attempts=%d)", attempts.Load())
+		}
+	}
+	timer.Stop()
+
+	maxSeq, _ := st.MaxEventSeq(context.Background())
+	events, _ := st.ListEventsPage(context.Background(), 0, maxSeq, 100)
+	foundV2InDB := false
+	for _, ev := range events {
+		if ev.Kind == protocol.EventAgentAuthUpdated && ev.Payload["sessionId"] == "auth_retry_01" {
+			if vf, ok := ev.Payload["version"].(float64); ok && int64(vf) == 2 {
+				foundV2InDB = true
+			}
+		}
+	}
+	if !foundV2InDB {
+		t.Fatalf("expected v2 persisted in SQLite after retry")
+	}
+
+	// Part 2: HTTP Start request cancels r.Context() right as persist hook enters -> detached persistCtx stays alive!
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	var persistSawLiveCtx atomic.Bool
+	persistDone := make(chan struct{})
+	srv.SetAgentAuthPersistHook(func(ctx context.Context, _ string, view protocol.AgentAuthSessionView) error {
+		if view.SessionID == "auth_cancel_ctx_01" {
+			cancelReq()
+			time.Sleep(40 * time.Millisecond)
+			if ctx.Err() == nil {
+				persistSawLiveCtx.Store(true)
+			}
+			close(persistDone)
+		}
+		return nil
+	})
+
+	rpcDone := make(chan struct{})
+	go func() {
+		defer close(rpcDone)
+		_, raw, err := runnerConn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var req protocol.RunnerRPCFrame
+		if json.Unmarshal(raw, &req) != nil || req.Op != protocol.RunnerRPCAgentAuthStart {
+			return
+		}
+		res := protocol.RunnerRPCResultFrame{
+			Type:      protocol.RunnerMsgRPCResult,
+			RequestID: req.RequestID,
+			OK:        true,
+			Data: map[string]any{
+				"session": protocol.AgentAuthSessionView{
+					SessionID: "auth_cancel_ctx_01",
+					MachineID: "primary-box",
+					Adapter:   protocol.AdapterCodex,
+					Status:    protocol.AgentAuthStarting,
+					Version:   1,
+					UpdatedAt: time.Now().UnixMilli(),
+				},
+			},
+		}
+		b, _ := json.Marshal(res)
+		_ = runnerConn.Write(context.Background(), websocket.MessageText, b)
+	}()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/api/machines/primary-box/agents/codex/auth/start", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	for k, v := range devHdrs {
+		httpReq.Header.Set(k, v)
+	}
+	resp, _ := http.DefaultClient.Do(httpReq)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	<-rpcDone
+	select {
+	case <-persistDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for detached persist hook")
+	}
+	if !persistSawLiveCtx.Load() {
+		t.Fatalf("expected persist context to remain live after HTTP request cancellation")
+	}
+
+	// Confirm the event still landed in SQLite despite cancelled HTTP r.Context().
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		maxSeq, _ = st.MaxEventSeq(context.Background())
+		events, _ = st.ListEventsPage(context.Background(), 0, maxSeq, 100)
+		for _, ev := range events {
+			if ev.Kind == protocol.EventAgentAuthUpdated && ev.Payload["sessionId"] == "auth_cancel_ctx_01" {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected SQLite event persisted despite cancelled HTTP request context")
+}

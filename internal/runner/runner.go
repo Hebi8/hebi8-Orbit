@@ -40,7 +40,9 @@ type ResourceProbeFunc func(ctx context.Context) map[string]protocol.ResourceSta
 
 // Config configures a Runner instance.
 type Config struct {
+	HubLauncher             HubLauncher
 	MachineID               string
+	ConfigDir               string
 	HubWSURL                string
 	HubHTTPURL              string
 	BearerToken             string
@@ -64,6 +66,7 @@ type Config struct {
 	ResourceProbe           ResourceProbeFunc
 	AgentManager            *AgentManager
 	QuotaCollector          *QuotaCollector
+	AgentAuth               *AgentAuthManager
 	ScopedDriverFactory     func(adapter protocol.Adapter, projectEnv map[string]string) (AcpAdapterDriver, error)
 	AllowedBrowseRoots      []string
 	// Test hooks for deterministic R3 crash simulation
@@ -162,7 +165,12 @@ type liveSlotMeta struct {
 
 // Runner is the pure-Go thin ACP runner bridging Hub (/ws/runner) and AcpAdapterDriver(s).
 type Runner struct {
+	primaryMu      sync.Mutex
+	prepared       *preparedHub
 	cfg            Config
+	hubURLMu       sync.RWMutex
+	hubHTTPURL     string
+	hubWSURL       string
 	instanceID     string
 	outbox         *LocalOutbox
 	driver         AcpAdapterDriver
@@ -174,6 +182,7 @@ type Runner struct {
 	supportedAdps  []protocol.Adapter
 	agentMgr       *AgentManager
 	quotaCollector *QuotaCollector
+	agentAuth      *AgentAuthManager
 	quotaRefreshMu sync.Mutex
 	lastPostQuota  time.Time
 	coalescer      *ChunkCoalescer
@@ -307,6 +316,8 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 
 	r := &Runner{
 		cfg:               cfg,
+		hubHTTPURL:        cfg.HubHTTPURL,
+		hubWSURL:          cfg.HubWSURL,
 		instanceID:        "run_" + ulid.Make().String(),
 		outbox:            outbox,
 		driver:            primaryDriver,
@@ -316,6 +327,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		supportedAdps:     append([]protocol.Adapter(nil), cfg.SupportedAdapters...),
 		agentMgr:          cfg.AgentManager,
 		quotaCollector:    qc,
+		agentAuth:         cfg.AgentAuth,
 		httpClient:        &http.Client{Timeout: 30 * time.Second},
 		sessions:          map[string]*sessionSlot{},
 		slotMeta:          map[string]liveSlotMeta{},
@@ -327,6 +339,21 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		reservedByAdapter: map[protocol.Adapter]int{},
 		hbPeriod:          10 * time.Second,
 		outboxWakeCh:      make(chan struct{}, 1),
+	}
+	if r.agentAuth == nil && cfg.AgentManager != nil {
+		r.agentAuth = NewAgentAuthManager(AgentAuthManagerConfig{
+			MachineID:       cfg.MachineID,
+			AgentMgr:        cfg.AgentManager,
+			OnUpdate:        r.sendAgentAuthUpdate,
+			OnAuthenticated: r.reprobeAdapterAfterAuth,
+		})
+	} else if r.agentAuth != nil {
+		if r.agentAuth.cfg.OnUpdate == nil {
+			r.agentAuth.cfg.OnUpdate = r.sendAgentAuthUpdate
+		}
+		if r.agentAuth.cfg.OnAuthenticated == nil && cfg.AgentManager != nil {
+			r.agentAuth.cfg.OnAuthenticated = r.reprobeAdapterAfterAuth
+		}
 	}
 	r.coalescer = NewChunkCoalescer(cfg.ChunkCoalesceWindow, r.flushCoalescedChunk)
 	return r, nil
@@ -496,6 +523,9 @@ func (r *Runner) sweepRetiredDrivers() {
 // Start boots the primary ACP driver (or probes managed adapters lazily), opens the local Unix domain socket,
 // and connects to Hub /ws/runner.
 func (r *Runner) Start(ctx context.Context) error {
+	if err := r.restorePrimary(ctx); err != nil {
+		return fmt.Errorf("restore hosted Hub: %w", err)
+	}
 	r.runCtx, r.runCancel = context.WithCancel(ctx)
 
 	if r.agentMgr != nil {
@@ -530,7 +560,7 @@ func (r *Runner) Start(ctx context.Context) error {
 		r.sockSrv = sockSrv
 	}
 
-	if strings.TrimSpace(r.cfg.HubWSURL) != "" {
+	if strings.TrimSpace(r.currentHubWSURL()) != "" {
 		r.wg.Add(1)
 		go r.wsReconnectLoop()
 	}
@@ -605,6 +635,9 @@ func (r *Runner) Close(ctx context.Context) error {
 		r.runCancel()
 	}
 	r.coalescer.Close()
+	if r.agentAuth != nil {
+		r.agentAuth.Close()
+	}
 
 	// Cancel all active attempts cleanly
 	r.mu.Lock()
@@ -2453,7 +2486,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		return http.StatusForbidden, nil, fmt.Errorf("delegate action %q is forbidden in %s mode", action, effectiveMode)
 	}
 
-	if strings.TrimSpace(r.cfg.HubHTTPURL) == "" {
+	if strings.TrimSpace(r.currentHubHTTPURL()) == "" {
 		return http.StatusServiceUnavailable, nil, errors.New("hub HTTP URL is not configured on runner")
 	}
 
@@ -2561,7 +2594,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	if err != nil {
 		return http.StatusInternalServerError, nil, err
 	}
-	targetURL := strings.TrimRight(r.cfg.HubHTTPURL, "/") + "/api/runner/delegate/" + action
+	targetURL := strings.TrimRight(r.currentHubHTTPURL(), "/") + "/api/runner/delegate/" + action
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(forwarded))
 	if err != nil {
 		return http.StatusInternalServerError, nil, err
@@ -3269,7 +3302,7 @@ func (r *Runner) uploadStagedBlobs(ctx context.Context, blobs []gitops.PackagedB
 	if len(blobs) == 0 {
 		return nil
 	}
-	hubHTTP := strings.TrimRight(strings.TrimSpace(r.cfg.HubHTTPURL), "/")
+	hubHTTP := strings.TrimRight(strings.TrimSpace(r.currentHubHTTPURL()), "/")
 	if hubHTTP == "" {
 		return errors.New("runner HubHTTPURL not configured; cannot upload delivery blobs")
 	}
@@ -3602,7 +3635,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	// AND the mode that actually took effect on the ACP session is a full-bypass mode (never inherited
 	// from old turns or downgraded from full -> auto by the bridge).
 	policyMode := ""
-	if explicitFull && isFullBypassMode(appliedMode) {
+	if explicitFull && protocol.IsFullBypassMode(appliedMode) {
 		policyMode = appliedMode
 	}
 
@@ -3925,15 +3958,6 @@ func (r *Runner) HandleApprovalDecision(dec protocol.ApprovalDecisionPayload) {
 	})
 }
 
-func isFullBypassMode(mode string) bool {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "full", "bypass", "bypasspermissions", "agent-full-access", "yolo":
-		return true
-	default:
-		return false
-	}
-}
-
 func isReadOnlySessionMode(mode string) bool {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "plan", "read-only", "readonly":
@@ -4208,7 +4232,7 @@ func selectAllowPermissionOption(options []acp.PermissionOption) (string, bool) 
 // to the human operator, EXCEPT when the user explicitly authorized full-bypass mode AND that mode
 // actually took effect on the session.
 func defaultPermissionPolicy(_ string, effectiveFullMode string, req acp.RequestPermissionRequest) (string, bool) {
-	if isFullBypassMode(effectiveFullMode) {
+	if protocol.IsFullBypassMode(effectiveFullMode) {
 		return selectAllowPermissionOption(req.Options)
 	}
 	return "", false
@@ -4883,6 +4907,7 @@ func (r *Runner) wsReconnectLoop() {
 		if r.runCtx.Err() != nil {
 			return
 		}
+		r.followPending(r.runCtx)
 		err := r.connectAndServeWS(r.runCtx)
 		if r.runCtx.Err() != nil {
 			return
@@ -4910,7 +4935,7 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	}
 
 	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, r.cfg.HubWSURL, &websocket.DialOptions{HTTPHeader: hdr})
+	conn, _, err := websocket.Dial(dialCtx, r.currentHubWSURL(), &websocket.DialOptions{HTTPHeader: hdr})
 	cancelDial()
 	if err != nil {
 		return err
@@ -4943,6 +4968,10 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 		return fmt.Errorf("expected hub.welcome, got %s", string(rawWelcome))
 	}
 
+	// A non-retired source admits new runner handshakes only after rollback.
+	if err := r.reconcilePrepared(ctx); err != nil {
+		return err
+	}
 	// Register active WS connection + send queue
 	sendCh := make(chan []byte, 256)
 	doneCh := make(chan struct{})
@@ -5109,6 +5138,15 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 			continue
 		}
 		switch hdr.Type {
+		case protocol.RunnerMsgHubMigrated:
+			var f protocol.HubMigratedFrame
+			if json.Unmarshal(data, &f) == nil {
+				if err := r.applyHubMigration(f); err == nil {
+					cancelConn()
+				} else {
+					fmt.Fprintf(os.Stderr, "h8o-runner: hub migration ignored: %v\n", err)
+				}
+			}
 		case protocol.RunnerMsgAttemptDispatch:
 			var f protocol.AttemptDispatchFrame
 			if json.Unmarshal(data, &f) == nil {
@@ -5299,6 +5337,9 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 		caps = append(caps, protocol.RunnerCapQuotasV1)
 		agentQuotas = r.quotaCollector.Snapshot()
 	}
+	if r.agentAuth != nil {
+		caps = append(caps, protocol.RunnerCapAgentAuthV1)
+	}
 
 	return protocol.RunnerHelloFrame{
 		Type:                     protocol.RunnerMsgHello,
@@ -5344,6 +5385,41 @@ func (r *Runner) sendQuotasReport(quotas []protocol.AgentQuotaSnapshot) {
 	})
 }
 
+func (r *Runner) sendAgentAuthUpdate(view protocol.AgentAuthSessionView) {
+	if view.MachineID == "" {
+		view.MachineID = r.cfg.MachineID
+	}
+	_ = r.sendWSJSON(protocol.RunnerAgentAuthUpdateFrame{
+		Type:      protocol.RunnerMsgAgentAuthUpdate,
+		MachineID: r.cfg.MachineID,
+		Session:   view,
+	})
+}
+
+func (r *Runner) reprobeAdapterAfterAuth(ctx context.Context, adp protocol.Adapter) (protocol.AgentProbe, bool) {
+	if r.agentMgr == nil {
+		return protocol.AgentProbe{}, false
+	}
+	// Important #3: Re-probe against the latest ConfigRev; if Hub pushed a config change mid-probe,
+	// re-run against the newer revision so authenticated is never decided from a stale config snapshot.
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return protocol.AgentProbe{}, false
+		}
+		rev := r.agentMgr.ConfigRev()
+		r.agentMgr.ClearCapCache(adp)
+		probe := r.agentMgr.probeOneForRev(ctx, adp, rev)
+		if r.agentMgr.ConfigRev() != rev {
+			continue
+		}
+		probes := r.agentMgr.SnapshotProbes()
+		r.syncDriversFromAgentManager(probes)
+		r.sendAgentsReport(probes, rev)
+		return probe, true
+	}
+	return protocol.AgentProbe{}, false
+}
+
 func (r *Runner) refreshAndReportQuotas(ctx context.Context, force bool) []protocol.AgentQuotaSnapshot {
 	if r.quotaCollector == nil {
 		return nil
@@ -5362,6 +5438,14 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 	}
 
 	switch req.Op {
+	case protocol.RPCHandoverPrepare, protocol.RPCHandoverActivate, protocol.RPCHandoverRollback:
+		data, err := r.primaryRPC(ctx, req)
+		if err != nil {
+			res.Error = err.Error()
+		} else {
+			res.OK = true
+			res.Data = data
+		}
 	case "probe":
 		if r.agentMgr == nil {
 			res.Error = "agent manager not enabled"
@@ -5446,6 +5530,77 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 				res.Error = err.Error()
 			} else {
 				res.OK = true
+			}
+		}
+
+	case protocol.RunnerRPCAgentAuthStart:
+		if r.agentAuth == nil {
+			res.Error = "agent auth not enabled"
+		} else {
+			adpStr, _ := req.Args["adapter"].(string)
+			methodID, _ := req.Args["methodId"].(string)
+			view, err := r.agentAuth.Start(ctx, protocol.Adapter(adpStr), methodID)
+			if err != nil {
+				res.Error = agentAuthRPCErrorMessage(err)
+				res.Data = map[string]any{"errorCode": agentAuthErrorCode(err)}
+			} else {
+				res.OK = true
+				res.Data = map[string]any{"session": view}
+			}
+		}
+
+	case protocol.RunnerRPCAgentAuthStatus:
+		if r.agentAuth == nil {
+			res.Error = "agent auth not enabled"
+		} else {
+			adpStr, _ := req.Args["adapter"].(string)
+			sessionID, _ := req.Args["sessionId"].(string)
+			view, err := r.agentAuth.Status(sessionID, protocol.Adapter(adpStr))
+			if err != nil {
+				res.Error = agentAuthRPCErrorMessage(err)
+				res.Data = map[string]any{"errorCode": agentAuthErrorCode(err)}
+			} else {
+				res.OK = true
+				res.Data = map[string]any{"session": view}
+			}
+		}
+
+	case protocol.RunnerRPCAgentAuthInput:
+		if r.agentAuth == nil {
+			res.Error = "agent auth not enabled"
+		} else {
+			adpStr, _ := req.Args["adapter"].(string)
+			sessionID, _ := req.Args["sessionId"].(string)
+			methodID, _ := req.Args["methodId"].(string)
+			code, _ := req.Args["code"].(string)
+			apiKey, _ := req.Args["apiKey"].(string)
+			view, err := r.agentAuth.SubmitInput(sessionID, protocol.Adapter(adpStr), protocol.SubmitAgentAuthInputRequest{
+				MethodID: methodID,
+				Code:     code,
+				APIKey:   apiKey,
+			})
+			if err != nil {
+				res.Error = agentAuthRPCErrorMessage(err)
+				res.Data = map[string]any{"errorCode": agentAuthErrorCode(err)}
+			} else {
+				res.OK = true
+				res.Data = map[string]any{"session": view}
+			}
+		}
+
+	case protocol.RunnerRPCAgentAuthCancel:
+		if r.agentAuth == nil {
+			res.Error = "agent auth not enabled"
+		} else {
+			adpStr, _ := req.Args["adapter"].(string)
+			sessionID, _ := req.Args["sessionId"].(string)
+			view, err := r.agentAuth.Cancel(sessionID, protocol.Adapter(adpStr))
+			if err != nil {
+				res.Error = agentAuthRPCErrorMessage(err)
+				res.Data = map[string]any{"errorCode": agentAuthErrorCode(err)}
+			} else {
+				res.OK = true
+				res.Data = map[string]any{"session": view}
 			}
 		}
 

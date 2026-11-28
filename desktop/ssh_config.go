@@ -648,6 +648,9 @@ func resolveDesktopViaSSHG(ctx context.Context, cfgPath, alias string) (sshResol
 	if err != nil {
 		return sshResolvedEntry{}, false
 	}
+	if _, err := ensureTempDir(); err != nil {
+		return sshResolvedEntry{}, false
+	}
 	gCtx, cancel := context.WithTimeout(ctx, sshGExecTimeout)
 	defer cancel()
 

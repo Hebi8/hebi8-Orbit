@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,9 @@ func main() {
 		showVersion = flag.Bool("version", false, "print h8o-client version and exit")
 	)
 	flag.Parse()
+	if _, err := ensureTempDir(); err != nil {
+		log.Printf("h8o-client: temporary directory: %v", err)
+	}
 
 	if *showVersion {
 		fmt.Printf("h8o-client %s (commit=%s built=%s)\n", Version, Commit, BuildDate)
@@ -51,8 +56,7 @@ func main() {
 		log.Printf("h8o-client: warning loading config: %v", err)
 	}
 
-	runtimeMgr := NewRuntimeManager()
-	defer runtimeMgr.Shutdown()
+	runtimeMgr := NewRuntimeManager(*configDir)
 
 	var mu sync.RWMutex
 	currentHubURL := cfg.HubURL
@@ -131,6 +135,9 @@ func main() {
 
 	mygo.App.SetName("hebi8/orbit")
 	mygo.App.SetVersion(Version)
+	if runtime.GOOS == "darwin" {
+		mygo.App.OnWindowAllClosed(func() {})
+	}
 
 	var mainWin *mygo.Window
 
@@ -171,7 +178,7 @@ func main() {
 			if ShouldOpenExternally(e.URL, getHubURL(), setupOrigin) {
 				e.PreventDefault()
 				go func(target string) {
-					if err := mygo.Shell.OpenExternal(target); err != nil {
+					if err := openExternal(target); err != nil {
 						log.Printf("h8o-client: open external %s: %v", target, err)
 					}
 				}(e.URL)
@@ -180,7 +187,7 @@ func main() {
 		page.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
 			if strings.TrimSpace(req.URL) != "" {
 				go func(target string) {
-					if err := mygo.Shell.OpenExternal(target); err != nil {
+					if err := openExternal(target); err != nil {
 						log.Printf("h8o-client: open external popup %s: %v", target, err)
 					}
 				}(req.URL)
@@ -199,9 +206,53 @@ func main() {
 		})
 	}
 
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	defer stopWatch()
 	mygo.App.WhenReady(func() {
+		if err := installBundledCLI(); err != nil {
+			log.Printf("h8o-client: CLI link: %v", err)
+		}
+		go watchMigrationFrames(watchCtx, *configDir)
 		mygo.App.SetMenu(buildAppMenu(*configDir, runtimeMgr, getHubURL, setupOrigin, func() *mygo.Window { return mainWin }, openMainWindow))
 		openMainWindow(initialURL)
+		// A local Runner persists hub.migrated in client.yaml. Follow that change
+		// while the WebView is open, preserving the current page fragment.
+		go func() {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-ticker.C:
+				}
+				updated, err := LoadClientConfig(*configDir, *urlFlag)
+				if err != nil || !safeMigrationURL(updated.HubURL) || sameOriginStrings(updated.HubURL, getHubURL()) {
+					continue
+				}
+				if !isOrbitHealthOK(context.Background(), updated.HubURL) {
+					continue
+				}
+				fragment := ""
+				mygo.RunOnMain(func() {
+					if mainWin != nil {
+						if pageURL, err := url.Parse(mainWin.Page().URL()); err == nil && pageURL.Fragment != "" {
+							fragment = "#" + pageURL.Fragment
+						}
+					}
+				})
+				openURL := runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, updated.HubURL, fragment)
+				mygo.RunOnMain(func() {
+					if sameOriginStrings(updated.HubURL, getHubURL()) {
+						return
+					}
+					setHubState(updated.HubURL, updated.Mode)
+					if mainWin != nil {
+						_ = mainWin.Page().LoadURL(openURL)
+					}
+				})
+			}
+		}()
 
 		// Best-effort global shortcut to summon Orbit straight to PA
 		if sc := strings.TrimSpace(cfg.PAShortcut); sc != "" {
@@ -235,6 +286,18 @@ func main() {
 	}
 }
 
+func openExternal(target string) error {
+	tmp, err := ensureTempDir()
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" && strings.HasPrefix(strings.ToLower(target), "zed://") {
+		// LaunchServices launches the receiving app. Pass the repaired environment to it explicitly.
+		return exec.Command("/usr/bin/open", "--env", "TMPDIR="+tmp, target).Run()
+	}
+	return mygo.Shell.OpenExternal(target)
+}
+
 func buildAppMenu(
 	configDir string,
 	runtimeMgr *RuntimeManager,
@@ -252,6 +315,15 @@ func buildAppMenu(
 		openWin(hub + "/" + hash)
 	}
 
+	coreAction := func(label, action string) *mygo.MenuItem {
+		return &mygo.MenuItem{Label: label, Click: func(_ *mygo.MenuItem, w *mygo.Window) {
+			go func() {
+				if err := runtimeMgr.manageLocalCore(configDir, action); err != nil {
+					_, _ = mygo.Dialog.Message(mygo.MessageOptions{Parent: w, Title: label, Message: err.Error()})
+				}
+			}()
+		}}
+	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{
 			Label: "hebi8/orbit",
@@ -268,11 +340,36 @@ func buildAppMenu(
 						if hub := getHubURL(); hub != "" {
 							go func() {
 								u := runtimeMgr.BuildOpenURL(context.Background(), configDir, hub, "")
-								_ = mygo.Shell.OpenExternal(u)
+								if err := openExternal(u); err != nil {
+									log.Printf("h8o-client: open browser: %v", err)
+								}
 							}()
 						}
 					},
 				},
+				{Label: "安装 h8o 命令行工具", Click: func(_ *mygo.MenuItem, w *mygo.Window) {
+					go func() {
+						message := "已安装到 ~/.local/bin/h8o"
+						if err := installBundledCLI(); err != nil {
+							message = err.Error()
+						}
+						_, _ = mygo.Dialog.Message(mygo.MessageOptions{Parent: w, Title: "安装 h8o 命令行工具", Message: message})
+					}()
+				}},
+				{Label: "后台核心状态", Click: func(_ *mygo.MenuItem, w *mygo.Window) {
+					go func() {
+						status := func(name string) string {
+							if runtimeMgr.hasManaged(name) {
+								return "运行中"
+							}
+							return "未托管"
+						}
+						_, _ = mygo.Dialog.Message(mygo.MessageOptions{Parent: w, Title: "本机后台服务", Message: "Hub · " + status("h8o-hub") + "\nRunner · " + status("h8o-runner-local") + "\n远程网络 Runner · " + status("h8o-runner-remote")})
+					}()
+				}},
+				coreAction("启动本机后台服务", "start"),
+				coreAction("重启本机后台服务", "restart"),
+				coreAction("停止本机后台服务", "stop"),
 				mygo.Separator(),
 				{Role: mygo.RoleQuit},
 			},
@@ -421,6 +518,42 @@ func startSetupServer(
 	localSSHHandler := newLocalSSHCandidatesHandler(getHubURL, setupOrigin, SSHMatchOptions{})
 	mux.HandleFunc("GET /api/local-ssh-candidates", localSSHHandler)
 	mux.HandleFunc("OPTIONS /api/local-ssh-candidates", localSSHHandler)
+
+	statusFn := func() LocalCoreHelperResponse {
+		core := runtimeMgr.LocalCoreStatus()
+		cli := checkInstalledCLI()
+		cliVersion := ""
+		if cli.Bundled {
+			cliVersion = Version
+		}
+		return LocalCoreHelperResponse{
+			Running:       core.Running,
+			HubRunning:    core.HubRunning,
+			RunnerRunning: core.RunnerRunning,
+			CLIInstalled:  cli.Installed,
+			CLIPath:       cli.Path,
+			CLIVersion:    cliVersion,
+		}
+	}
+	localCoreStatusHandler := newLocalCoreStatusHandler(getHubURL, setupOrigin, statusFn)
+	mux.HandleFunc("GET /api/local-core", localCoreStatusHandler)
+	mux.HandleFunc("OPTIONS /api/local-core", localCoreStatusHandler)
+
+	localCoreStopHandler := newLocalCoreActionHandler(getHubURL, setupOrigin, "stop", func(action string) error {
+		return runtimeMgr.ManageCore(configDir, action)
+	}, statusFn)
+	mux.HandleFunc("POST /api/local-core/stop", localCoreStopHandler)
+	mux.HandleFunc("OPTIONS /api/local-core/stop", localCoreStopHandler)
+
+	localCoreStartHandler := newLocalCoreActionHandler(getHubURL, setupOrigin, "start", func(action string) error {
+		return runtimeMgr.ManageCore(configDir, action)
+	}, statusFn)
+	mux.HandleFunc("POST /api/local-core/start", localCoreStartHandler)
+	mux.HandleFunc("OPTIONS /api/local-core/start", localCoreStartHandler)
+
+	installCLIHandler := newInstallCLIHandler(getHubURL, setupOrigin, installBundledCLI, statusFn)
+	mux.HandleFunc("POST /api/install-cli", installCLIHandler)
+	mux.HandleFunc("OPTIONS /api/install-cli", installCLIHandler)
 	mux.HandleFunc("POST /api/switch", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !checkSetupOrigin(w, r) {
@@ -573,29 +706,136 @@ func startSetupServer(
 	return "http://" + ln.Addr().String(), cleanup, nil
 }
 
+// LocalCoreHelperResponse is served to the embedded desktop WebView by the loopback desktop helper.
+type LocalCoreHelperResponse struct {
+	Running       bool   `json:"running"`
+	HubRunning    bool   `json:"hubRunning"`
+	RunnerRunning bool   `json:"runnerRunning"`
+	CLIInstalled  bool   `json:"cliInstalled"`
+	CLIPath       string `json:"cliPath,omitempty"`
+	CLIVersion    string `json:"cliVersion,omitempty"`
+}
+
+func checkDesktopHelperOrigin(
+	w http.ResponseWriter,
+	r *http.Request,
+	getHubURL func() string,
+	setupOrigin string,
+	methods string,
+	requireOrbitRequestHeader bool,
+) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	hubURL := ""
+	if getHubURL != nil {
+		hubURL = strings.TrimSpace(getHubURL())
+	}
+	allowed := origin != "" && ((hubURL != "" && sameOriginStrings(origin, hubURL)) || (setupOrigin != "" && sameOriginStrings(origin, setupOrigin)))
+	if !allowed {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden origin"})
+		return false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Vary", "Origin")
+	w.Header().Set("Access-Control-Allow-Methods", methods)
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Orbit-Request")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return false
+	}
+	if requireOrbitRequestHeader && r.Header.Get("X-Orbit-Request") != "1" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "missing X-Orbit-Request header"})
+		return false
+	}
+	return true
+}
+
+func newLocalCoreStatusHandler(
+	getHubURL func() string,
+	setupOrigin string,
+	getStatus func() LocalCoreHelperResponse,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !checkDesktopHelperOrigin(w, r, getHubURL, setupOrigin, "GET, OPTIONS", true) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var res LocalCoreHelperResponse
+		if getStatus != nil {
+			res = getStatus()
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}
+}
+
+func newLocalCoreActionHandler(
+	getHubURL func() string,
+	setupOrigin string,
+	action string,
+	manageFn func(string) error,
+	getStatus func() LocalCoreHelperResponse,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !checkDesktopHelperOrigin(w, r, getHubURL, setupOrigin, "POST, OPTIONS", true) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if manageFn == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "local core manager unavailable"})
+			return
+		}
+		if err := manageFn(action); err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		var res LocalCoreHelperResponse
+		if getStatus != nil {
+			res = getStatus()
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}
+}
+
+func newInstallCLIHandler(
+	getHubURL func() string,
+	setupOrigin string,
+	installFn func() error,
+	getStatus func() LocalCoreHelperResponse,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !checkDesktopHelperOrigin(w, r, getHubURL, setupOrigin, "POST, OPTIONS", true) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if installFn == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "CLI installer unavailable"})
+			return
+		}
+		if err := installFn(); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		var res LocalCoreHelperResponse
+		if getStatus != nil {
+			res = getStatus()
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}
+}
+
 // newLocalSSHCandidatesHandler serves local ~/.ssh/config matching ONLY to the currently
 // connected Orbit Hub origin (or the embedded setupOrigin) via strict Origin + CORS checks,
 // preventing arbitrary websites from probing the user's local SSH config.
 func newLocalSSHCandidatesHandler(getHubURL func() string, setupOrigin string, opts SSHMatchOptions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		hubURL := ""
-		if getHubURL != nil {
-			hubURL = strings.TrimSpace(getHubURL())
-		}
-		allowed := origin != "" && ((hubURL != "" && sameOriginStrings(origin, hubURL)) || (setupOrigin != "" && sameOriginStrings(origin, setupOrigin)))
-		if !allowed {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden origin"})
-			return
-		}
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
+		if !checkDesktopHelperOrigin(w, r, getHubURL, setupOrigin, "GET, OPTIONS", false) {
 			return
 		}
 		q := r.URL.Query()

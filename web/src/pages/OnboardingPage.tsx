@@ -4,12 +4,15 @@ import { ArrowLeftRight, Check, Laptop, Plus, RefreshCw } from 'lucide-react';
 import type { BootstrapResponse, ProjectView } from '../generated/protocol';
 import { AgentList } from '../components/AgentList';
 import { ProjectDirPicker } from '../components/AddProjectModal';
+import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { BrandMark, BrandWordmark } from '../components/Icons';
 import { PairDialog } from '../components/PairDialog';
 import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
 import { SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
+import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { toast } from '../store/useWorkbenchStore';
+import { resolveMachineLatency } from '../lib/v41';
+import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
   const qc = useQueryClient();
@@ -20,6 +23,12 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
   const [probingAll, setProbingAll] = useState(false);
   const autoProbedRef = useRef(false);
   const inDesktop = isDesktopShell();
+  const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const effectiveLocalId = resolveEffectiveLocalMachineId(
+    boot.machines,
+    boot.setup?.currentMachineId || storedLocalId,
+  );
+  const activeDutyId = boot.setup?.activeDutyMachineId || '';
 
   const execMachines = useMemo(
     () => boot.machines.filter((m) => m.transportMode !== 'ssh_outbound'),
@@ -203,7 +212,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
               )}
             </div>
             <p className="muted" style={{ fontSize: 12.5, margin: '6px 0 14px', lineHeight: 1.55 }}>
-              自动探测本机已安装的 Antigravity、Claude Code、Codex，一键补齐缺失的 ACP 适配器并校验登录状态。
+              自动检测本机已就绪的 Agent；未安装项可直接单步一键安装，隔离安装在 Orbit 私有目录，不影响系统原 CLI。
             </p>
             {execMachines.length === 0 ? (
               <div className="onb-empty">
@@ -214,19 +223,30 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
               </div>
             ) : (
               <div className="onb-machines">
-                {execMachines.map((m) => (
-                  <div className="onb-mach-box" key={m.machineId}>
-                    <div className="onb-mach-hd">
-                      <span className={`node-dot ${m.status === 'online' ? 'good' : 'off'}`} />
-                      <b>{m.displayAlias || cleanMachineName(m)}</b>
-                      {m.transportMode === 'local_ws' && <span className="node-local-pill">本机</span>}
-                      <span className="muted" style={{ marginLeft: 'auto', fontSize: 11.5 }}>
-                        {m.status === 'online' ? '在线' : '离线'}
-                      </span>
+                {execMachines.map((m) => {
+                  const lat = resolveMachineLatency(m);
+                  const isLocal = m.transportMode === 'local_ws' || (!!effectiveLocalId && m.machineId === effectiveLocalId);
+                  return (
+                    <div className="onb-mach-box" key={m.machineId}>
+                      <div className="onb-mach-hd">
+                        <DeviceRoleIcon
+                          machine={m}
+                          isActiveDuty={activeDutyId ? m.machineId === activeDutyId : m.transportMode === 'local_ws'}
+                          isCurrentDevice={isLocal}
+                          size={13.5}
+                        />
+                        <b>{m.displayAlias || cleanMachineName(m)}</b>
+                        {isLocal && <span className="node-local-pill">本机</span>}
+                        <span
+                          className={`node-right mono ${lat.hasLatency ? lat.tone : lat.tone === 'off' ? 'off' : 'faint'}`}
+                        >
+                          {lat.label}
+                        </span>
+                      </div>
+                      <AgentList machine={m} />
                     </div>
-                    <AgentList machine={m} />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 

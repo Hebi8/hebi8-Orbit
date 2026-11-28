@@ -3,15 +3,17 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type {
   BootstrapResponse,
   EventRecord,
+  HubMigratedFrame,
   ListChildrenResponse,
   TaskSummary,
   TaskTimelineResponse,
   WSClientMessage,
   WSServerMessage,
 } from '../generated/protocol';
-import { api, getStoredClientToken, getStoredDevToken } from '../lib/api';
+import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '../lib/api';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
-import { useWorkbenchStore } from '../store/useWorkbenchStore';
+import { isSafeMigrationOrigin } from '../lib/v41';
+import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { scheduleAttemptRawCatchup } from './queries';
 
 const strField = (payload: Record<string, unknown> | undefined, key: string): string => {
@@ -185,7 +187,12 @@ export function collectInvalidations(
       add('bootstrap');
       continue;
     }
-    if (kind === 'machine.state_changed' || kind === 'machine.agents_updated' || kind === 'pairing.updated') {
+    if (
+      kind === 'machine.state_changed' ||
+      kind === 'machine.agents_updated' ||
+      kind === 'agent.auth_updated' ||
+      kind === 'pairing.updated'
+    ) {
       add('bootstrap');
       add('machines');
       continue;
@@ -286,7 +293,11 @@ export function collectInvalidations(
 
 function applyInvalidations(queryClient: QueryClient, keys: unknown[][]) {
   for (const key of keys) {
-    void queryClient.invalidateQueries({ queryKey: key });
+    if (key[0] === 'attempt-raw' && typeof key[1] === 'string') {
+      scheduleAttemptRawCatchup(queryClient, key[1]);
+    } else {
+      void queryClient.invalidateQueries({ queryKey: key });
+    }
   }
 }
 
@@ -358,6 +369,9 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
       const rawByAttempt = new Map<string, EventRecord[]>();
       for (const ev of fresh) {
+        if (ev.attemptId && ev.kind === 'attempt.finished') {
+          attemptWatchRegistry.forget(ev.attemptId);
+        }
         if (isStreamableRawACPEvent(ev) && ev.attemptId) {
           const list = rawByAttempt.get(ev.attemptId);
           if (list) list.push(ev);
@@ -439,9 +453,48 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             liveBuffer.length = 0;
             if (needsReconnectCatchup) {
               needsReconnectCatchup = false;
+              useWorkbenchStore.getState().bumpWSReconnectSeq();
               const targetSeq = typeof msg.replayHeadSeq === 'number' ? msg.replayHeadSeq : 0;
-              for (const aid of attemptWatchRegistry.getIds()) {
+              const attempts = new Set(attemptWatchRegistry.getIds());
+              for (const query of queryClient.getQueryCache().findAll({ queryKey: ['attempt-raw'] })) {
+                const aid = query.queryKey[1];
+                if (typeof aid === 'string' && aid) attempts.add(aid);
+              }
+              for (const aid of attempts) {
                 scheduleAttemptRawCatchup(queryClient, aid, targetSeq);
+              }
+            }
+          } else if (msg.type === 'agent_auth' && msg.agentAuth) {
+            useWorkbenchStore.getState().applyAgentAuthSession(msg.agentAuth);
+            if (msg.agentAuth.status === 'authenticated') {
+              void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+              void queryClient.invalidateQueries({ queryKey: ['machines'] });
+            }
+          } else if (msg.type === 'hub.migrated') {
+            const frame = msg as unknown as Partial<HubMigratedFrame>;
+            const newHubUrl = typeof frame.newHubUrl === 'string' ? frame.newHubUrl.trim() : '';
+            const targetMachineId = typeof frame.targetMachineId === 'string' ? frame.targetMachineId.trim() : '';
+            const handoverId = typeof frame.handoverId === 'string' ? frame.handoverId.trim() : '';
+            if (isSafeMigrationOrigin(newHubUrl)) {
+              useWorkbenchStore.getState().setHubMigration({
+                handoverId,
+                targetMachineId,
+                newHubUrl,
+                receivedAt: Date.now(),
+              });
+              void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+              void queryClient.invalidateQueries({ queryKey: ['network-settings'] });
+              void queryClient.invalidateQueries({ queryKey: ['machines'] });
+              if (isDesktopShell()) {
+                toast(`主控已切换至 ${targetMachineId || newHubUrl}，客户端正在自动重连…`);
+              } else {
+                const targetUrl = `${newHubUrl.replace(/\/+$/, '')}/${window.location.hash || '#/'}`;
+                toast(`主控已切换至 ${newHubUrl}`, 'info', {
+                  label: '前往新主控',
+                  onClick: () => {
+                    window.location.assign(targetUrl);
+                  },
+                });
               }
             }
           } else if (msg.type === 'watch_ack') {

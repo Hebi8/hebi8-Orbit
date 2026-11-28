@@ -253,9 +253,10 @@ type clientWSConn struct {
 	clientTokenID string
 	revoked       atomic.Bool
 	closeDone     chan struct{}
+	ephemeralCh   chan protocol.WSServerMessage
 }
 
-func (c *clientWSConn) writeData(msg protocol.WSServerMessage, insideHook func()) error {
+func (c *clientWSConn) writeData(msg any, insideHook func()) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.revoked.Load() {
@@ -322,6 +323,36 @@ func (s *Server) unregisterClientWS(c *clientWSConn) {
 	s.clientWSMu.Lock()
 	delete(s.clientWSConns, c)
 	s.clientWSMu.Unlock()
+}
+
+// broadcastEphemeralWS pushes a non-persistent real-time message (such as live agent_auth
+// progress containing ephemeral OAuth URLs/device codes) to connected client WebSockets
+// without storing it in SQLite history.
+func (s *Server) broadcastEphemeralWS(msg protocol.WSServerMessage) {
+	s.clientWSMu.Lock()
+	targets := make([]*clientWSConn, 0, len(s.clientWSConns))
+	for c := range s.clientWSConns {
+		if !c.revoked.Load() && c.ephemeralCh != nil {
+			targets = append(targets, c)
+		}
+	}
+	s.clientWSMu.Unlock()
+
+	for _, c := range targets {
+		select {
+		case c.ephemeralCh <- msg:
+		default:
+			// Drop oldest queued ephemeral frame if a slow client lags behind.
+			select {
+			case <-c.ephemeralCh:
+			default:
+			}
+			select {
+			case c.ephemeralCh <- msg:
+			default:
+			}
+		}
+	}
 }
 
 func (s *Server) revokeClientTokenSessions(clientTokenID string) {
@@ -448,6 +479,7 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		writeCancel:   writeCancel,
 		clientTokenID: clientTokenID,
 		closeDone:     make(chan struct{}),
+		ephemeralCh:   make(chan protocol.WSServerMessage, 32),
 	}
 	if !s.registerClientWS(ctx, wsEntry) {
 		_ = conn.Close(websocket.StatusPolicyViolation, "client token revoked")
@@ -644,6 +676,13 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 			if err := drainLive(); err != nil {
 				return
 			}
+		case emsg := <-wsEntry.ephemeralCh:
+			if wsEntry.revoked.Load() || ctx.Err() != nil {
+				return
+			}
+			if err := wsEntry.writeData(emsg, nil); err != nil {
+				return
+			}
 		case <-ticker.C:
 			if wsEntry.revoked.Load() || ctx.Err() != nil {
 				return
@@ -658,7 +697,7 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func writeWSJSON(ctx context.Context, conn *websocket.Conn, msg protocol.WSServerMessage) error {
+func writeWSJSON(ctx context.Context, conn *websocket.Conn, msg any) error {
 	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	data, err := json.Marshal(msg)

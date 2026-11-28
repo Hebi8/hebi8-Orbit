@@ -168,6 +168,16 @@ export function PairDialog({
     }
   };
 
+  const copyCode = async () => {
+    if (!codeResp?.code) return;
+    try {
+      await navigator.clipboard.writeText(codeResp.code);
+      toast(`已复制 8 位配对码：${codeResp.code}`);
+    } catch {
+      toast(codeResp.code);
+    }
+  };
+
   const copyCommand = async () => {
     if (!codeResp) return;
     try {
@@ -330,12 +340,59 @@ export function PairDialog({
                 </div>
               )}
 
-              <div className="pair-label">在目标设备运行或粘贴：</div>
-              <div className="pair-cmd-box">
-                <code className="mono ell">{codeResp.joinCommand}</code>
-                <button type="button" className="btn ghost sm" onClick={() => void copyCommand()}>
-                  <Copy size={12} strokeWidth={1.7} /> 复制
-                </button>
+              <div className="pair-meta">
+                {!bindMachineId && role === 'full' ? (
+                  <label className="chk">
+                    <input
+                      type="checkbox"
+                      checked={asRunner}
+                      disabled={creating || claimed}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setAsRunner(next);
+                        regenerate(next, role);
+                      }}
+                    />
+                    <span>同时作为执行节点（可接派本地目录任务）</span>
+                  </label>
+                ) : (
+                  <span className="muted">
+                    {bindMachineId ? `将为 ${bindMachineId} 签发连接凭据` : '受限执行节点凭据'}
+                  </span>
+                )}
+                <span className="mono faint">
+                  {expired ? '已失效' : `剩余 ${formatCountdown(remainingMs)}`}
+                </span>
+              </div>
+
+              {codeResp.code && (
+                <div className="pair-code-panel">
+                  <div className="pair-code-left">
+                    <div className="pair-code-hint">8 位一次性配对码（10 分钟有效）</div>
+                    <div className="pair-code-row">
+                      <span className="pair-code-digits mono">{codeResp.code}</span>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        style={{ marginLeft: 'auto' }}
+                        onClick={() => void copyCode()}
+                      >
+                        <Copy size={12} strokeWidth={1.7} /> 复制配对码
+                      </button>
+                    </div>
+                    <div className="pair-code-sub">在新设备输入此配对码，或执行下方命令一键接入</div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="pair-label" style={{ marginBottom: 5 }}>命令行一键加入</div>
+                <div className="pair-cmd-box">
+                  <code className="mono ell">{codeResp.joinCommand}</code>
+                  <button type="button" className="btn ghost sm" onClick={() => void copyCommand()}>
+                    <Copy size={12} strokeWidth={1.7} /> 复制
+                  </button>
+                </div>
               </div>
 
               {codeResp.fingerprint && (
@@ -351,40 +408,18 @@ export function PairDialog({
                 </div>
               )}
 
-              <div className="pair-meta">
-                {!bindMachineId && role === 'full' ? (
-                  <label className="chk">
-                    <input
-                      type="checkbox"
-                      checked={asRunner}
-                      disabled={creating || claimed}
-                      onChange={(e) => {
-                        const next = e.target.checked;
-                        setAsRunner(next);
-                        regenerate(next, role);
-                      }}
-                    />
-                    <span>同时作为执行节点</span>
-                  </label>
-                ) : (
-                  <span className="muted">
-                    {bindMachineId ? `将为 ${bindMachineId} 签发连接凭据` : '受限执行节点凭据'}
-                  </span>
-                )}
-                <span className="mono muted">
-                  {expired ? '已失效' : `${formatCountdown(remainingMs)} 后失效`}
-                </span>
-              </div>
-
-              <div className="pair-state">
+              <div className="pair-wait-bar">
                 {expired ? (
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    onClick={() => void createCode(asRunner, role)}
-                  >
-                    <RefreshCw size={12} strokeWidth={1.7} /> 重新生成
-                  </button>
+                  <>
+                    <span className="muted">配对码已过期</span>
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => void createCode(asRunner, role)}
+                    >
+                      <RefreshCw size={12} strokeWidth={1.7} /> 重新生成
+                    </button>
+                  </>
                 ) : claimed ? (
                   <span className="ok-t">已认领（{status?.machineId}），正在等待节点上线…</span>
                 ) : (
@@ -394,7 +429,7 @@ export function PairDialog({
                       <span />
                       <span />
                     </span>
-                    等待对方确认并加入
+                    等待目标设备运行加入命令（可核对上方 6 位校验指纹）…
                   </span>
                 )}
               </div>

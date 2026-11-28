@@ -614,6 +614,10 @@ projects:
 | | `PUT/GET /api/blobs/:sha256` | Content-addressed 大文件上传/下载，写入时强制核对流式 SHA-256 |
 | **实时事件流** | `WSS /ws/client?sinceSeq=<snapshotSeq>` | 握手严格校验 `Origin`；回放 `(sinceSeq, replayHeadSeq]` 期间客户端先缓冲实时推送事件，回放结束后按 `seq` 去重有序接续 |
 
+追问被接受时，Hub 在同一写事务内将显式选择的模型、思考档位和普通权限模式合并到任务默认配置。排队输入保留提交时的执行配置，消费旧输入不会覆盖更新的选择。全权模式及其授权标记只属于本次 attempt，后续未指定配置的追问（包括子会话通信）沿用任务上一次的安全配置。
+
+切页后 `attempt-raw` 缓存保留独立的 HTTP 游标；收到 `attempt.*` 或 WebSocket 重连时，对已挂载和未挂载的缓存项都重置补拉标记。主会话、子会话抽屉或整页、Hebi8 每次挂载时刷新 timeline，并从各自的 HTTP 游标继续补拉。前台 live attempt 保持订阅，空余订阅位保留最近查看的 live attempt，总计以五项为目标。新建线程与各会话输入草稿按键保存在内存及有容量上限的本地存储，发送成功后删除。
+
 ### 5.2 Hub ↔ 远程 Thin Runner（WS 长连接、统一有序 Outbox 与状态对账）
 
 **连接方向**：所有局域网 / Tailnet Runner（`hub-node` 本地、`mac-node`、`aux-node`、`laptop-node`）均作为客户端向 `wss://orbit.example.ts.net/ws/runner` 发起长连接（指数退避重连 `1s -> 2s -> 5s -> max 15s`，带抖动）。

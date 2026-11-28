@@ -382,3 +382,14 @@ func probeLegacyBootstrap(ctx context.Context, client *http.Client, base string)
 	}
 	return false
 }
+
+// LocalServeOrigin returns the HTTPS name of this machine for Hub handover.
+func LocalServeOrigin(ctx context.Context) string {
+	_, peers := queryTailscalePeers(ctx, FindTailscaleBin())
+	for _, peer := range peers {
+		if peer.IsSelf {
+			return "https://" + peer.DNSName
+		}
+	}
+	return ""
+}

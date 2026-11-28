@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { IDEScheme } from '../generated/protocol';
+import type { AgentAuthSessionView, IDEScheme } from '../generated/protocol';
 import {
   mergeSeenTaskWatermark,
   parseSeenTaskKey,
@@ -8,6 +8,7 @@ import {
   readSeenTasksFromStorage,
   type SeenTaskEntry,
 } from '../lib/seenStorage';
+import { agentAuthSessionKey, mergeAgentAuthSession } from '../lib/v41';
 
 export type ThemeMode = 'dark' | 'light';
 export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting';
@@ -31,6 +32,13 @@ export interface ToastState {
   text: string;
   tone: 'info' | 'err';
   action?: ToastAction;
+}
+
+export interface HubMigrationNotice {
+  handoverId: string;
+  targetMachineId: string;
+  newHubUrl: string;
+  receivedAt: number;
 }
 
 function readLS(key: string, fallback: string): string {
@@ -94,7 +102,10 @@ interface WorkbenchState {
   reviewRatios: Record<ReviewTab, number>;
   reviewSessionHidden: boolean;
   wsStatus: WSConnectionStatus;
+  wsReconnectSeq: number;
   lastSeq: number;
+  agentAuthSessionsById: Record<string, AgentAuthSessionView>;
+  hubMigration: HubMigrationNotice | null;
   localMachineId: string;
   preferredIDE: IDEScheme;
   sshAliasRev: number;
@@ -121,7 +132,11 @@ interface WorkbenchState {
   setReviewRatio: (tab: ReviewTab, ratio: number) => void;
   setReviewSessionHidden: (hidden: boolean) => void;
   setWSStatus: (status: WSConnectionStatus) => void;
+  bumpWSReconnectSeq: () => void;
   setLastSeq: (seq: number) => void;
+  applyAgentAuthSession: (session: AgentAuthSessionView) => void;
+  clearAgentAuthSession: (machineId: string, adapter: string, sessionId: string) => void;
+  setHubMigration: (notice: HubMigrationNotice | null) => void;
   setLocalMachineId: (machineId: string) => void;
   setPreferredIDE: (scheme: IDEScheme) => void;
   bumpSshAliasRev: () => void;
@@ -158,7 +173,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   reviewSessionHidden: false,
   wsStatus: 'connecting',
+  wsReconnectSeq: 0,
   lastSeq: 0,
+  agentAuthSessionsById: {},
+  hubMigration: null,
   localMachineId: readLS('orbit.localMachineId', ''),
   preferredIDE: (readLS('orbit.preferredIDE', 'cursor') as IDEScheme) || 'cursor',
   sshAliasRev: 0,
@@ -213,7 +231,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   setReviewSessionHidden: (hidden) => set({ reviewSessionHidden: hidden }),
   setWSStatus: (wsStatus) => set({ wsStatus }),
+  bumpWSReconnectSeq: () => set((s) => ({ wsReconnectSeq: s.wsReconnectSeq + 1 })),
   setLastSeq: (lastSeq) => set({ lastSeq }),
+  applyAgentAuthSession: (session) =>
+    set((s) => {
+      if (!session.sessionId) return s;
+      const k = agentAuthSessionKey(session.machineId, session.adapter, session.sessionId);
+      const prev = s.agentAuthSessionsById[k];
+      const merged = mergeAgentAuthSession(prev, session);
+      if (merged === prev) return s;
+      const next = { ...s.agentAuthSessionsById, [k]: merged };
+      // Bound ephemeral in-memory map to recent sessions.
+      const keys = Object.keys(next);
+      if (keys.length > 64) {
+        keys
+          .filter((key) => key !== k)
+          .sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0))
+          .slice(0, keys.length - 64)
+          .forEach((oldKey) => {
+            delete next[oldKey];
+          });
+      }
+      return { agentAuthSessionsById: next };
+    }),
+  clearAgentAuthSession: (machineId, adapter, sessionId) =>
+    set((s) => {
+      if (!sessionId) return s;
+      const k = agentAuthSessionKey(machineId, adapter, sessionId);
+      if (!s.agentAuthSessionsById[k]) return s;
+      const next = { ...s.agentAuthSessionsById };
+      delete next[k];
+      return { agentAuthSessionsById: next };
+    }),
+  setHubMigration: (hubMigration) => set({ hubMigration }),
   setLocalMachineId: (machineId) => {
     writeLS('orbit.localMachineId', machineId);
     set({ localMachineId: machineId });

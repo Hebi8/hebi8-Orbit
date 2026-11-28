@@ -722,7 +722,7 @@ func TestExplicitFullPermissionNotInheritedAcrossFollowup(t *testing.T) {
 		t.Fatalf("expected turn 1 dispatch ExplicitFullPermission=true")
 	}
 
-	// Mark turn 1 done, then follow up WITHOUT ExplicitFullPermission (even though task DB still has desired_config_json mode=bypassPermissions!)
+	// Mark the authorized attempt done, then send a followup with no overrides.
 	_, _ = st.WriteDB().ExecContext(ctx, `UPDATE attempts SET state = 'succeeded', finished_at = 1700000000000 WHERE attempt_id = ?`, created.Attempt.AttemptID)
 	_, _ = st.WriteDB().ExecContext(ctx, `UPDATE tasks SET active_attempt_id = NULL, state = 'in_review' WHERE task_id = ?`, created.Task.TaskID)
 
@@ -740,8 +740,8 @@ func TestExplicitFullPermissionNotInheritedAcrossFollowup(t *testing.T) {
 	}
 	var disp2 protocol.AttemptDispatchFrame
 	_ = json.Unmarshal(raw2, &disp2)
-	if disp2.ExplicitFullPermission {
-		t.Fatalf("turn 2 MUST NOT inherit ExplicitFullPermission=true from turn 1!")
+	if disp2.ExplicitFullPermission || protocol.IsFullBypassMode(disp2.DesiredConfig["mode"]) {
+		t.Fatalf("turn 2 inherited full permission: explicit=%v mode=%q", disp2.ExplicitFullPermission, disp2.DesiredConfig["mode"])
 	}
 }
 

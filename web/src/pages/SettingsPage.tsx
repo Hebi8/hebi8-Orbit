@@ -3,21 +3,27 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeftRight,
   ArrowUp,
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
   Copy,
   Folder,
   Globe,
   GripVertical,
+  Hand,
   Laptop,
   LogOut,
   MonitorSmartphone,
   Plus,
   Radar,
+  RefreshCw,
   Server,
   Sparkles,
+  Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   BootstrapResponse,
@@ -32,12 +38,30 @@ import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { MoonIcon, SunIcon } from '../components/Icons';
 import { PageHeader } from '../components/PageHeader';
 import { PairDialog } from '../components/PairDialog';
-import { useClientDevices, useNetworkSettings } from '../hooks/queries';
-import { api, errMsg, isDesktopShell, openDesktopSetup, setStoredClientToken } from '../lib/api';
+import { StatusMark } from '../components/StatusMark';
+import { useClientDevices, useDesktopLocalCore, useNetworkSettings } from '../hooks/queries';
+import {
+  api,
+  errMsg,
+  getDesktopHelperPort,
+  isDesktopShell,
+  openDesktopSetup,
+  setStoredClientToken,
+} from '../lib/api';
 import { cleanMachineName, relTime } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths } from '../lib/router';
+import {
+  applyHubMigrationToHandover,
+  isSafeMigrationOrigin,
+  mapHandoverResultToState,
+  reconcileHandoverState,
+  resolveActualHubMachine,
+  resolveMachineLatency,
+  type HandoverUIState,
+  type LocalCoreHelperStatus,
+} from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export function SettingsPage({
@@ -50,17 +74,22 @@ export function SettingsPage({
   const qc = useQueryClient();
   const netQ = useNetworkSettings(true);
   const clientsQ = useClientDevices(true);
+  const inDesktop = isDesktopShell();
+  const desktopHelperPort = inDesktop ? getDesktopHelperPort() : null;
+  const localCoreQ = useDesktopLocalCore(inDesktop && desktopHelperPort !== null);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
+  const hubMigration = useWorkbenchStore((s) => s.hubMigration);
   const theme = useWorkbenchStore((s) => s.theme);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
-  const inDesktop = isDesktopShell();
 
   const net = netQ.data;
   const workspaceName = net?.workspaceName || boot.workspaceName || 'Home LAN';
   const discoveryId = net?.discoveryId || boot.setup?.discoveryId || '';
   const dutyPriority = net?.dutyPriority ?? boot.setup?.dutyPriority ?? [];
   const activeDutyId = net?.activeDutyMachineId || boot.setup?.activeDutyMachineId || '';
+  const actualHubMachine = resolveActualHubMachine(boot.machines);
+  const actualHubMachineId = actualHubMachine?.machineId || '';
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
     boot.setup?.currentMachineId || storedLocalId,
@@ -70,11 +99,46 @@ export function SettingsPage({
   const [nameDraft, setNameDraft] = useState(workspaceName);
   const [savingName, setSavingName] = useState(false);
   const [savingDuty, setSavingDuty] = useState(false);
+  const [handover, setHandover] = useState<HandoverUIState | null>(null);
+  const [handoverBusy, setHandoverBusy] = useState(false);
+  const [armStopCore, setArmStopCore] = useState(false);
+  const [coreBusy, setCoreBusy] = useState<'stop' | 'start' | null>(null);
+  const [cliInstalling, setCliInstalling] = useState(false);
   const [optimisticDutyOrder, setOptimisticDutyOrder] = useState<string[] | null>(null);
   const [draggingDutyId, setDraggingDutyId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; edge: 'before' | 'after' } | null>(null);
   const draggingDutyRef = useRef<string | null>(null);
   const ime = useImeGuard();
+
+  // If WS hub.migrated arrives while transferring or after an uncertain/commit_pending response,
+  // converge the matching handover panel immediately to `completed`.
+  useEffect(() => {
+    if (!hubMigration || !handover) return;
+    const next = applyHubMigrationToHandover(handover, hubMigration);
+    if (next && next !== handover) {
+      setHandoverBusy(false);
+      setHandover(next);
+    }
+  }, [hubMigration, handover]);
+
+  // Outside click / Escape disarms 2-step local core stop confirmation.
+  useEffect(() => {
+    if (!armStopCore) return;
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el?.closest('[data-arm-stop-core="1"]')) return;
+      setArmStopCore(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setArmStopCore(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [armStopCore]);
 
   const consumedInitialRef = useRef<string | null>(
     initialMachineId && boot.machines.some((m) => m.machineId === initialMachineId) ? initialMachineId : null,
@@ -218,12 +282,90 @@ export function SettingsPage({
     await saveDutyOrder(next);
   };
 
+  const openHandoverConfirm = (targetMachineId: string) => {
+    if (handoverBusy) return;
+    const fromId = actualHubMachineId;
+    if (!fromId || fromId === targetMachineId) return;
+    setHandover({
+      phase: 'confirm',
+      fromMachineId: fromId,
+      targetMachineId,
+    });
+  };
+
+  /** Runs strictly `dryRun: true` preflight check; when ready, returns to `confirm` without executing handover. */
+  const runHandoverPreflight = async (fromMachineId: string, targetMachineId: string) => {
+    if (handoverBusy) return;
+    setHandoverBusy(true);
+    try {
+      const preflight = await api.handoverHub({ targetMachineId, dryRun: true });
+      const nextState = mapHandoverResultToState({ fromMachineId, targetMachineId }, preflight, {
+        dryRun: true,
+      });
+      setHandover((cur) => reconcileHandoverState(cur, nextState));
+    } finally {
+      setHandoverBusy(false);
+    }
+  };
+
+  /** Executes the real primary handover (`dryRun: false`) ONLY after explicit user confirmation. */
+  const executeHandover = async (fromMachineId: string, targetMachineId: string) => {
+    if (handoverBusy) return;
+    setHandoverBusy(true);
+    setHandover((cur) =>
+      reconcileHandoverState(cur, {
+        phase: 'transferring',
+        fromMachineId,
+        targetMachineId,
+        newHubUrl: cur?.targetMachineId === targetMachineId ? cur.newHubUrl : undefined,
+      }),
+    );
+    try {
+      const res = await api.handoverHub({ targetMachineId, dryRun: false });
+      const nextState = mapHandoverResultToState({ fromMachineId, targetMachineId }, res);
+      setHandover((cur) => reconcileHandoverState(cur, nextState));
+      if (nextState.phase === 'completed') {
+        refreshAll();
+      }
+    } finally {
+      setHandoverBusy(false);
+    }
+  };
+
+  const handleLocalCoreToggle = async (action: 'stop' | 'start') => {
+    setArmStopCore(false);
+    setCoreBusy(action);
+    try {
+      const next: LocalCoreHelperStatus =
+        action === 'stop' ? await api.stopDesktopLocalCore() : await api.startDesktopLocalCore();
+      qc.setQueryData<LocalCoreHelperStatus>(['desktop-local-core'], next);
+      toast(action === 'stop' ? '已停用本机后台核心' : '已启动本机后台核心');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setCoreBusy(null);
+    }
+  };
+
+  const handleInstallDesktopCLI = async () => {
+    setCliInstalling(true);
+    try {
+      const next = await api.installDesktopCLI();
+      qc.setQueryData<LocalCoreHelperStatus>(['desktop-local-core'], next);
+      toast(next.cliPath ? `已安装 h8o 至 ${next.cliPath}` : '已安装 h8o 命令行工具');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setCliInstalling(false);
+    }
+  };
+
   const handleDutyDrop = (targetId: string, edge: 'before' | 'after', transferredId?: string) => {
     const dragId = draggingDutyRef.current || transferredId || '';
     draggingDutyRef.current = null;
     setDraggingDutyId(null);
     setDropTarget(null);
-    if (!dragId || dragId === targetId || savingDuty) return;
+    if (!dragId || dragId === targetId || savingDuty || handover?.phase === 'transferring') return;
     const currentOrder = dutyMachines.map((m) => m.machineId);
     if (!currentOrder.includes(dragId) || !currentOrder.includes(targetId)) return;
     const without = currentOrder.filter((id) => id !== dragId);
@@ -232,6 +374,24 @@ export function SettingsPage({
     const insertIdx = edge === 'before' ? targetIdx : targetIdx + 1;
     without.splice(insertIdx, 0, dragId);
     if (without.every((id, i) => id === currentOrder[i])) return;
+
+    // Dragging an online full standby node into index 0 initiates controlled primary handover
+    // against the machine actually hosting the current Hub (`local_ws`).
+    const draggedMachine = machineMap.get(dragId);
+    if (
+      insertIdx === 0 &&
+      draggedMachine &&
+      draggedMachine.role === 'full' &&
+      draggedMachine.status === 'online' &&
+      draggedMachine.transportMode !== 'local_ws' &&
+      draggedMachine.transportMode !== 'ssh_outbound' &&
+      actualHubMachineId &&
+      dragId !== actualHubMachineId
+    ) {
+      openHandoverConfirm(dragId);
+      return;
+    }
+
     void saveDutyOrder(without);
   };
 
@@ -474,16 +634,28 @@ export function SettingsPage({
                 <div className="set-v">
                   <div className="duty-list">
                     {dutyMachines.map((m, idx) => {
-                      const isDuty = m.machineId === activeDutyId;
-                      const isTakeover = isFailoverActive && isDuty;
+                      const isActualHub = Boolean(actualHubMachineId && m.machineId === actualHubMachineId);
+                      const isDuty = isActualHub;
+                      const isTakeover = isFailoverActive && isActualHub;
                       const online = m.status === 'online';
                       const label = m.displayAlias || cleanMachineName(m);
-                      const canDrag = dutyMachines.length > 1 && !savingDuty;
+                      const hoLocked = handover?.phase === 'transferring';
+                      const canDrag = dutyMachines.length > 1 && !savingDuty && !hoLocked;
                       const isDragging = draggingDutyId === m.machineId;
                       const dropEdge = dropTarget?.id === m.machineId ? dropTarget.edge : null;
+                      const lat = resolveMachineLatency(m, { offlineRelative: false });
+                      const latToneClass = lat.hasLatency ? lat.tone : lat.tone === 'off' ? 'off' : 'faint';
+                      const canHandover =
+                        Boolean(actualHubMachineId) &&
+                        online &&
+                        !isActualHub &&
+                        m.role === 'full' &&
+                        m.transportMode !== 'local_ws' &&
+                        m.transportMode !== 'ssh_outbound';
+                      const isTarget = handover?.targetMachineId === m.machineId && hoLocked;
                       return (
                         <div
-                          className={`duty-row ${isTakeover ? 'is-takeover' : isDuty ? 'is-active-duty' : ''} ${canDrag ? 'is-draggable' : ''} ${isDragging ? 'is-dragging' : ''} ${dropEdge === 'before' ? 'is-drop-before' : dropEdge === 'after' ? 'is-drop-after' : ''}`}
+                          className={`duty-row ${isTakeover ? 'is-takeover' : isDuty ? 'is-active-duty' : ''} ${canDrag ? 'is-draggable' : ''} ${hoLocked ? 'is-locked' : ''} ${isDragging ? 'is-dragging' : ''} ${dropEdge === 'before' ? 'is-drop-before' : dropEdge === 'after' ? 'is-drop-after' : ''}`}
                           key={m.machineId}
                           draggable={canDrag}
                           onDragStart={(e) => {
@@ -537,28 +709,357 @@ export function SettingsPage({
                             <span className="duty-takeover">当前接管</span>
                           ) : isDuty ? (
                             <span className="duty-cur">当前主控</span>
-                          ) : !online ? (
-                            <span className="faint" style={{ fontSize: 11 }}>
-                              离线
-                            </span>
                           ) : null}
                           <span className="duty-right">
-                            {idx > 0 && (
+                            <span className={`duty-lat mono ${latToneClass}`}>{lat.label}</span>
+                            {canHandover ? (
                               <button
                                 type="button"
                                 className="btn ghost sm"
                                 draggable={false}
-                                disabled={savingDuty}
+                                disabled={savingDuty || hoLocked || handoverBusy}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={() => openHandoverConfirm(m.machineId)}
+                              >
+                                {isTarget ? '切换中…' : '设为主控'}
+                              </button>
+                            ) : idx > 0 ? (
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                draggable={false}
+                                disabled={savingDuty || hoLocked}
                                 onMouseDown={(e) => e.stopPropagation()}
                                 onClick={() => void pinDutyMachine(m.machineId)}
                               >
                                 <ArrowUp size={11.5} strokeWidth={1.8} /> 置顶
                               </button>
-                            )}
+                            ) : null}
                           </span>
                         </div>
                       );
                     })}
+
+                    {!actualHubMachineId && !handover && (
+                      <div
+                        className="faint"
+                        style={{ fontSize: 11.5, padding: '8px 12px', borderTop: '1px solid var(--line)' }}
+                      >
+                        当前主控身份未确认，暂不支持切换
+                      </div>
+                    )}
+
+                    {handover && (() => {
+                      const fromM = machineMap.get(handover.fromMachineId);
+                      const targetM = machineMap.get(handover.targetMachineId);
+                      const fromName = fromM ? fromM.displayAlias || cleanMachineName(fromM) : handover.fromMachineId || '原主控';
+                      const targetName = targetM ? targetM.displayAlias || cleanMachineName(targetM) : handover.targetMachineId || '目标节点';
+
+                      if (handover.phase === 'confirm') {
+                        return (
+                          <div className="handover-panel is-confirm" role="region" aria-label="确认切换主控">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <span>将主控交接至 {targetName}？</span>
+                                  <span className="handover-route mono">
+                                    {fromName} → {targetName}
+                                  </span>
+                                </div>
+                                <div className="handover-desc">
+                                  {handover.preflightPassed
+                                    ? `预检已通过（无活跃阻塞任务）。确认后将安全快照迁移主库至 ${targetName} 并自动重连在线节点。`
+                                    : `将安全快照迁移主库至 ${targetName} 并自动重连全部在线节点；交接期间短暂暂停新任务派发（约 2–5 秒）。`}
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  disabled={handoverBusy}
+                                  onClick={() => setHandover(null)}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn pri sm"
+                                  disabled={handoverBusy}
+                                  onClick={() => void executeHandover(handover.fromMachineId, handover.targetMachineId)}
+                                >
+                                  {handoverBusy ? '切换中…' : '确认切换'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'blocked') {
+                        const blockers = handover.blockers ?? [];
+                        return (
+                          <div className="handover-panel is-blocked" role="region" aria-label="活跃任务阻断">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <Hand size={13.5} strokeWidth={1.9} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                                  <span>
+                                    {blockers.length > 0
+                                      ? `当前有 ${blockers.length} 个运行中任务，暂不可切换主控`
+                                      : '当前存在活跃任务，暂不可切换主控'}
+                                  </span>
+                                </div>
+                                <div className="handover-desc">
+                                  为确保零脑裂与零状态丢失，请等待以下活跃回合结束或手动停止后再重新预检（不支持强制切换）：
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button type="button" className="btn ghost sm" onClick={() => setHandover(null)}>
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  disabled={handoverBusy}
+                                  onClick={() =>
+                                    void runHandoverPreflight(handover.fromMachineId, handover.targetMachineId)
+                                  }
+                                >
+                                  <RefreshCw size={11.5} strokeWidth={1.7} className={handoverBusy ? 'spin-ico' : ''} />
+                                  <span>{handoverBusy ? '预检中…' : '重新预检'}</span>
+                                </button>
+                              </div>
+                            </div>
+                            {blockers.length > 0 && (
+                              <div className="handover-block-list">
+                                {blockers.map((b) => (
+                                  <div className="handover-block-row" key={b.taskId}>
+                                    <StatusMark mark="running" />
+                                    <span className="ell">{b.title || b.taskId}</span>
+                                    <span className="handover-block-meta mono">{b.state}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'transferring') {
+                        return (
+                          <div className="handover-panel is-transferring" role="status" aria-label="正在交接主控">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <StatusMark mark="running" />
+                                  <span>正在执行主控交接（快照校验 · 目标接管 · 全网切址）…</span>
+                                  <span className="handover-route mono">
+                                    {fromName} → {targetName}
+                                  </span>
+                                </div>
+                                <div className="handover-desc">
+                                  顺位已锁定，等待服务端完成快照迁移与目标主控激活，请勿重复操作。
+                                </div>
+                              </div>
+                            </div>
+                            <div className="handover-indeterminate" aria-hidden="true">
+                              <span className="handover-indeterminate-bar" />
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'busy') {
+                        return (
+                          <div className="handover-panel is-blocked" role="status">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <Hand size={13.5} strokeWidth={1.9} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                                  <span>已有主控切换正在进行中</span>
+                                </div>
+                                <div className="handover-desc">
+                                  {handover.errorDetail || '请等待当前交接完成后再刷新状态，避免并发操作。'}
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button type="button" className="btn ghost sm" onClick={() => setHandover(null)}>
+                                  关闭
+                                </button>
+                                <button type="button" className="btn ghost sm" onClick={refreshAll}>
+                                  <RefreshCw size={11.5} strokeWidth={1.7} /> 刷新状态
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'rejected') {
+                        return (
+                          <div className="handover-panel is-blocked" role="alert">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <CircleAlert size={13.5} strokeWidth={2} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                                  <span>预检未通过，未进入主控交接</span>
+                                </div>
+                                <div className="handover-desc">
+                                  {handover.errorDetail || `目标节点 ${targetName} 当前不符合主控切换条件，原主控 ${fromName} 未受影响。`}
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button type="button" className="btn ghost sm" onClick={() => setHandover(null)}>
+                                  关闭
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  disabled={handoverBusy}
+                                  onClick={() =>
+                                    void runHandoverPreflight(handover.fromMachineId, handover.targetMachineId)
+                                  }
+                                >
+                                  <RefreshCw size={11.5} strokeWidth={1.7} /> 重新预检
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'rolled_back') {
+                        return (
+                          <div className="handover-panel is-rollback" role="alert">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <CircleAlert size={13.5} strokeWidth={2} style={{ color: 'var(--bad)', flexShrink: 0 }} />
+                                  <span>主控交接未完成，已安全回滚至 {fromName}</span>
+                                </div>
+                                <div className="handover-desc">
+                                  {handover.errorDetail || `目标节点 ${targetName} 激活未通过。原主控已恢复写入，现有连接未受影响。`}
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button type="button" className="btn ghost sm" onClick={() => setHandover(null)}>
+                                  关闭
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  disabled={handoverBusy}
+                                  onClick={() =>
+                                    void runHandoverPreflight(handover.fromMachineId, handover.targetMachineId)
+                                  }
+                                >
+                                  {handoverBusy ? '预检中…' : '重新预检'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'commit_pending') {
+                        return (
+                          <div className="handover-panel is-rollback" role="alert">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <CircleAlert size={13.5} strokeWidth={2} style={{ color: 'var(--bad)', flexShrink: 0 }} />
+                                  <span>交接提交状态待确认（源主控可能已封锁写入）</span>
+                                </div>
+                                <div className="handover-desc">
+                                  {handover.errorDetail ||
+                                    `请检查目标节点 ${targetName} 是否已接管服务，勿假定原主控 ${fromName} 已回滚。`}
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button type="button" className="btn ghost sm" onClick={() => setHandover(null)}>
+                                  关闭
+                                </button>
+                                <button type="button" className="btn ghost sm" onClick={refreshAll}>
+                                  <RefreshCw size={11.5} strokeWidth={1.7} /> 刷新状态
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (handover.phase === 'unknown') {
+                        return (
+                          <div className="handover-panel is-blocked" role="alert">
+                            <div className="handover-top">
+                              <div>
+                                <div className="handover-title">
+                                  <CircleAlert size={13.5} strokeWidth={2} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                                  <span>连接中断，交接结果未知</span>
+                                </div>
+                                <div className="handover-desc">
+                                  {handover.errorDetail ||
+                                    `无法确认交接是否已在 ${targetName} 生效，请刷新页面或检查目标节点状态（切勿假定已回滚）。`}
+                                </div>
+                              </div>
+                              <div className="handover-acts">
+                                <button type="button" className="btn ghost sm" onClick={() => setHandover(null)}>
+                                  关闭
+                                </button>
+                                <button type="button" className="btn ghost sm" onClick={refreshAll}>
+                                  <RefreshCw size={11.5} strokeWidth={1.7} /> 刷新状态
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      const nextUrl =
+                        handover.newHubUrl && isSafeMigrationOrigin(handover.newHubUrl)
+                          ? `${handover.newHubUrl.replace(/\/+$/, '')}/${typeof window !== 'undefined' ? window.location.hash || '#/' : '#/'}`
+                          : '';
+
+                      return (
+                        <div className="handover-panel is-completed" role="status">
+                          <div className="handover-top">
+                            <div>
+                              <div className="handover-title">
+                                <Check size={14} strokeWidth={2.2} className="ok-t" />
+                                <span>主控已切换至 {targetName}</span>
+                              </div>
+                              <div className="handover-desc">
+                                {handover.newHubUrl ? (
+                                  <>
+                                    新主节点地址 <code className="mono">{handover.newHubUrl}</code>
+                                    {inDesktop ? ' · 桌面端正在自动平滑重连' : ' · 请前往新主节点继续使用'}
+                                  </>
+                                ) : (
+                                  `在线节点已自动重连；原主控 ${fromName} 已转入热备顺位。`
+                                )}
+                              </div>
+                            </div>
+                            <div className="handover-acts">
+                              {!inDesktop && nextUrl && (
+                                <a className="btn pri sm" href={nextUrl}>
+                                  <span>前往新主控</span>
+                                  <ArrowUpRight size={12} strokeWidth={1.8} />
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                className="ib"
+                                title="关闭提示"
+                                aria-label="关闭提示"
+                                onClick={() => setHandover(null)}
+                              >
+                                <X size={13} strokeWidth={1.8} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -784,11 +1285,12 @@ export function SettingsPage({
               {boot.machines.map((m) => {
                 const isExec = m.transportMode !== 'ssh_outbound';
                 const expanded = expandedMachine === m.machineId;
-                const online = m.status === 'online';
+                const lat = resolveMachineLatency(m);
+                const latToneClass = lat.hasLatency ? lat.tone : lat.tone === 'off' ? 'off' : 'faint';
                 const readyAgents = (m.agents ?? []).filter((a) => a.state === 'ready' && a.enabled);
                 const needsPair = isExec && !m.hasCredentials;
                 const label = m.displayAlias || cleanMachineName(m);
-                const isDuty = m.machineId === activeDutyId;
+                const isDuty = Boolean(actualHubMachineId && m.machineId === actualHubMachineId);
                 const isCurrent = !!effectiveLocalId && m.machineId === effectiveLocalId;
                 const curRole: MachineRole =
                   m.role === 'worker' || !isExec ? 'worker' : 'full';
@@ -850,8 +1352,8 @@ export function SettingsPage({
                           </button>
                         )}
 
-                        <span className="muted mono" style={{ fontSize: 11.5 }}>
-                          {online ? '在线' : m.lastSeenAt ? `离线 · ${relTime(m.lastSeenAt)}` : '离线'}
+                        <span className={`node-right mono ${latToneClass}`} style={{ fontSize: 11.5 }}>
+                          {lat.label}
                         </span>
 
                         <span className="muted" aria-hidden="true">
@@ -1036,6 +1538,115 @@ export function SettingsPage({
               })}
             </div>
           </section>
+
+          {/* Section 3: 本机核心与 CLI（仅桌面端 desktopHelper 可用时展示） */}
+          {inDesktop && desktopHelperPort !== null && localCoreQ.data && (
+            <section className="set-sec">
+              <div className="set-hd">
+                <h2>本机核心与 CLI</h2>
+              </div>
+              <div className="local-core-card">
+                <div className="local-core-row">
+                  <div className="local-core-meta">
+                    <div className="local-core-title">本机后台核心</div>
+                    <div className="local-core-sub">
+                      {localCoreQ.data.running
+                        ? [
+                            localCoreQ.data.hubRunning ? 'Hub 运行中' : null,
+                            localCoreQ.data.runnerRunning ? 'Runner 运行中' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || '后台常驻中'
+                        : '已停用'}
+                    </div>
+                  </div>
+                  <div className="local-core-acts">
+                    <span className={`local-core-status ${localCoreQ.data.running ? 'ok-t' : 'faint'}`}>
+                      {localCoreQ.data.running ? '运行中' : '已停用'}
+                    </span>
+                    {localCoreQ.data.running ? (
+                      armStopCore ? (
+                        <button
+                          type="button"
+                          data-arm-stop-core="1"
+                          className="btn sm set-mach-rm-confirm"
+                          disabled={coreBusy !== null}
+                          onClick={() => void handleLocalCoreToggle('stop')}
+                        >
+                          {coreBusy === 'stop' ? '停用中…' : '确认停用'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-arm-stop-core="1"
+                          className="btn ghost sm bad-t"
+                          disabled={coreBusy !== null}
+                          onClick={() => setArmStopCore(true)}
+                        >
+                          停用核心
+                        </button>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={coreBusy !== null}
+                        onClick={() => void handleLocalCoreToggle('start')}
+                      >
+                        {coreBusy === 'start' ? '启动中…' : '启动核心'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="local-core-row">
+                  <div className="local-core-meta">
+                    <div className="local-core-title">
+                      命令行工具（<span className="mono">h8o</span>）
+                    </div>
+                    <div className="local-core-sub mono">
+                      {localCoreQ.data.cliInstalled
+                        ? [
+                            localCoreQ.data.cliPath || '~/.local/bin/h8o',
+                            localCoreQ.data.cliVersion ? `v${localCoreQ.data.cliVersion.replace(/^v/i, '')}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : '未安装至 PATH（~/.local/bin/h8o）'}
+                    </div>
+                  </div>
+                  <div className="local-core-acts">
+                    {localCoreQ.data.cliInstalled ? (
+                      <>
+                        <span className="local-core-cli-ok ok-t">
+                          <span>已安装</span>
+                          <Check size={12.5} strokeWidth={2.2} />
+                        </span>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() => void copyValue('h8o doctor', '检查命令')}
+                        >
+                          <Copy size={11.5} strokeWidth={1.7} />
+                          <span className="mono">h8o doctor</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={cliInstalling}
+                        onClick={() => void handleInstallDesktopCLI()}
+                      >
+                        <Terminal size={12} strokeWidth={1.7} />
+                        <span>{cliInstalling ? '安装中…' : '安装 CLI'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
         </div>
       </div>
 

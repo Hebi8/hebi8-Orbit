@@ -203,6 +203,7 @@ func main() {
 
 	r, err := runner.New(ctx, runner.Config{
 		MachineID:        mid,
+		ConfigDir:        expCfgDir,
 		HubWSURL:         wsURL,
 		HubHTTPURL:       httpURL,
 		BearerToken:      bearer,

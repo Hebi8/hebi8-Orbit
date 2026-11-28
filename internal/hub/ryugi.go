@@ -93,16 +93,18 @@ func setEnvVar(env []string, key, val string) []string {
 // RyugiBridge manages frozen snapshot registration and single-flight annotation polling
 // with strict SQLite-commit-before-receipt-ack semantics.
 type RyugiBridge struct {
-	store        *store.Store
-	broker       *EventBroker
-	runner       RyugiRunner
-	dataDir      string
-	host         string
-	urlHost      string
-	port         int
-	publicOrigin string
-	pollInterval time.Duration
-	isPausedFn   func() bool
+	isHandoverFenced func() bool
+	registrationMu   sync.RWMutex
+	store            *store.Store
+	broker           *EventBroker
+	runner           RyugiRunner
+	dataDir          string
+	host             string
+	urlHost          string
+	port             int
+	publicOrigin     string
+	pollInterval     time.Duration
+	isPausedFn       func() bool
 
 	mu          sync.Mutex
 	inFlight    map[string]*singleFlightEntry
@@ -317,6 +319,11 @@ type ryugiChangesData struct {
 // .ryugi/artifacts/<type>/<slug> with the Ryugi sidecar. Coalesces concurrent registrations
 // for the same deliveryID (singleflight) so concurrent open/self-heal requests share one start pass.
 func (b *RyugiBridge) RegisterDelivery(ctx context.Context, deliveryID string) ([]protocol.RyugiBindingView, error) {
+	b.registrationMu.RLock()
+	defer b.registrationMu.RUnlock()
+	if b.isHandoverFenced != nil && b.isHandoverFenced() {
+		return nil, ErrSyncPaused
+	}
 	b.regFlightMu.Lock()
 	if existing, ok := b.regFlight[deliveryID]; ok {
 		b.regFlightMu.Unlock()

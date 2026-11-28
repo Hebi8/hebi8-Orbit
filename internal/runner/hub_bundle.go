@@ -76,7 +76,7 @@ func (r *Runner) pushDeliveryRefOrBundle(ctx context.Context, projectID, repoRoo
 	if !isHubBundleMirror(mirrorBarePath) {
 		return gitops.PushDeliveryRef(ctx, repoRoot, mirrorBarePath, deliveryID, headSHA)
 	}
-	hubHTTP := strings.TrimRight(strings.TrimSpace(r.cfg.HubHTTPURL), "/")
+	hubHTTP := strings.TrimRight(strings.TrimSpace(r.currentHubHTTPURL()), "/")
 	if hubHTTP == "" {
 		return errors.New("runner HubHTTPURL not configured; cannot upload delivery bundle")
 	}
@@ -170,7 +170,7 @@ func (r *Runner) pushDeliveryRefOrBundle(ctx context.Context, projectID, repoRoo
 // downloadInputDeliveryBundle fetches an input delivery git bundle from Hub into a temporary file
 // so PrepareWorktree can fetch refs/orbit/deliveries/<deliveryId> on a remote_ws machine.
 func (r *Runner) downloadInputDeliveryBundle(ctx context.Context, projectID, deliveryID string) (bundlePath string, cleanup func(), err error) {
-	hubHTTP := strings.TrimRight(strings.TrimSpace(r.cfg.HubHTTPURL), "/")
+	hubHTTP := strings.TrimRight(strings.TrimSpace(r.currentHubHTTPURL()), "/")
 	if hubHTTP == "" {
 		return "", func() {}, errors.New("runner HubHTTPURL not configured; cannot download input delivery bundle")
 	}

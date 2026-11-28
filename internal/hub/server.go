@@ -16,12 +16,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/oklog/ulid/v2"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
+	"github.com/Hebi8/hebi8-Orbit/internal/handover"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/sshcfg"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
@@ -31,6 +33,7 @@ var sha256Regex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // ServerOptions configures an orbit-hub Server instance.
 type ServerOptions struct {
+	SourceRunnerDir     string
 	HubConfig           protocol.HubConfig
 	Store               *store.Store
 	WebFS               fs.FS
@@ -42,6 +45,12 @@ type ServerOptions struct {
 
 // Server serves the Orbit REST API, client/runner WebSockets, blob storage, and embedded SPA.
 type Server struct {
+	sourceRunnerDir   string
+	lifeCtx           context.Context
+	writeGate         sync.RWMutex
+	fenced            atomic.Bool
+	handoverMu        sync.Mutex
+	demoted           chan struct{}
 	mu                sync.RWMutex
 	registryRefreshMu sync.Mutex
 	yamlFileMu        sync.Mutex
@@ -88,6 +97,7 @@ type Server struct {
 	clientLastTouch map[string]time.Time
 
 	pairLimiter *pairingRateLimiter
+	agentAuth   *agentAuthHubStore
 
 	store   *store.Store
 	broker  *EventBroker
@@ -110,6 +120,9 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 	cfg.DataDir = protocol.ExpandPath(cfg.DataDir)
 	cfg.ConfigDir = protocol.ExpandPath(cfg.ConfigDir)
 	cfg.RyugiServerHome = protocol.ExpandPath(cfg.RyugiServerHome)
+	if handover.IsRetired(cfg.DataDir) {
+		return nil, fmt.Errorf("Hub generation retired")
+	}
 
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "git"), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir data git dir: %w", err)
@@ -154,7 +167,13 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		maintInterval = 5 * time.Second
 	}
 
+	if opts.SourceRunnerDir == "" {
+		opts.SourceRunnerDir = cfg.ConfigDir
+	}
 	s := &Server{
+		sourceRunnerDir:     opts.SourceRunnerDir,
+		lifeCtx:             ctx,
+		demoted:             make(chan struct{}),
 		hubCfg:              cfg,
 		yamlProjects:        protocol.ProjectsConfig{SchemaVersion: 1, Projects: map[string]protocol.ProjectConfig{}},
 		yamlMachines:        protocol.MachinesConfig{SchemaVersion: 1, Machines: map[string]protocol.MachineConfig{}},
@@ -165,6 +184,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		maintenanceInterval: maintInterval,
 		handoffCodes:        map[string]authHandoffEntry{},
 		pairLimiter:         newPairingRateLimiter(),
+		agentAuth:           newAgentAuthHubStore(),
 		deliveryLocks:       newDeliveryLocker(),
 		store:               opts.Store,
 		broker:              broker,
@@ -185,6 +205,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		DeliveryLocks: s.deliveryLocks,
 	})
 
+	s.ryugi.isHandoverFenced = s.fenced.Load
 	// Best-effort initial config load if projects.yaml / machines.yaml exist in configDir
 	if cfg.ConfigDir != "" {
 		if _, err := s.ReloadConfig(ctx); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -345,7 +366,7 @@ func (s *Server) ReloadConfig(ctx context.Context) (protocol.ReloadConfigRespons
 
 func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.securityHeadersMiddleware)
+	r.Use(s.securityHeadersMiddleware, s.fenceRequests)
 
 	// Unauthenticated lightweight health probe (exposes only opaque discoveryId — never projects/tasks/names)
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
@@ -413,6 +434,10 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/machines/{machineId}/quotas/refresh", s.handleRefreshMachineQuotas)
 		api.Post("/machines/{machineId}/agents/{adapter}/test", s.handleTestMachineAgent)
 		api.Post("/machines/{machineId}/agents/{adapter}/install", s.handleInstallMachineAgent)
+		api.Post("/machines/{machineId}/agents/{adapter}/auth/start", s.handleStartAgentAuth)
+		api.Get("/machines/{machineId}/agents/{adapter}/auth/{sessionId}", s.handleGetAgentAuthStatus)
+		api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/input", s.handleSubmitAgentAuthInput)
+		api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel", s.handleCancelAgentAuth)
 		api.Patch("/machines/{machineId}/agents/{adapter}", s.handleUpdateMachineAgent)
 		api.Get("/machines/{machineId}/dirs", s.handleListMachineDirs)
 		api.Get("/machines/{machineId}/ssh-candidates", s.handleGetMachineSSHCandidates)
@@ -432,6 +457,7 @@ func (s *Server) buildRouter() http.Handler {
 
 		api.Get("/network/settings", s.handleGetNetworkSettings)
 		api.Patch("/network/settings", s.handleUpdateNetworkSettings)
+		api.Post("/network/handover", s.handleHubHandover)
 		api.Get("/network/discover", s.handleDiscoverNetwork)
 		api.Post("/network/discover", s.handleDiscoverNetwork)
 		api.Post("/network/tailscale-enable", s.handleTailscaleEnable)
@@ -1261,6 +1287,9 @@ func (s *Server) handleGCPause(w http.ResponseWriter, r *http.Request) {
 
 // IsGCPaused reports whether the maintenance GC lock is currently active.
 func (s *Server) IsGCPaused() bool {
+	if s.fenced.Load() {
+		return true
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.gcPaused {

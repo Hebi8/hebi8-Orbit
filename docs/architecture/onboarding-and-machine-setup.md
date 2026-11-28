@@ -20,6 +20,8 @@
 | 配置改完热生效、不重启进程 | SQLite 动态表 + `runner.config` WS 帧热应用（惰性启停驱动，存量任务不受影响） |
 | 失败可重试、凭据与原文不进共享状态 | `AgentProbe` 只带脱敏摘要与 `hintCode`，绝不透传 token 或授权 URL |
 
+`claude` / `codex` 主 CLI 缺席不阻止私有 ACP 桥安装：只要本机有 `npm`，Runner 即可将固定版本桥装入 `<dataDir>/acp-adapters`，不改系统 bin 或全局配置。缺桥时 `hintCode=missing_bridge` 表示可安装，`hintCode=missing_npm` 表示先安装 npm。Hub 对在线 Runner 的 WebSocket 定期 Ping/Pong，测得的往返毫秒数仅在连接存活且测量成功后通过 `MachineView.latencyMs` 返回；离线或未测量时省略。
+
 ### 明确砍掉（保持 Orbit 轻量纯 Go 单二进制定位）
 
 - E2EE / TLS-PSK 密钥交接（传输加密由本机 loopback 与 Tailscale Serve 负责；后续对等网阶段见 [peer-mesh-and-v3-spec.md](./peer-mesh-and-v3-spec.md) 的 mTLS 设计）
@@ -54,7 +56,7 @@
 - **Desktop 首启（`desktop/setup.html`）两张卡**：
   1. **就在这台机器用（默认推荐）**：
      - 附着优先：先探 `127.0.0.1:<port>/api/health` 与单实例文件锁 `hub.lock`，若本机已有 Orbit Hub 运行（如用户级 systemd 服务）则直接附着不另起进程；
-     - 否则自动执行幂等初始化（生成 `hub.yaml` + 本机 `local_ws` 机器与 `runner.token`）并托管拉起本机 `h8o-hub` + `h8o-runner`（`Setpgid` 进程组 + `--parent-pid` 看门狗 + `flock` 防双开）；
+     - 否则自动执行幂等初始化（生成 `hub.yaml` + 本机 `local_ws` 机器与 `runner.token`）并拉起本机常驻 `h8o-hub` + `h8o-runner`（独立进程组 + `flock` 防双开）；关闭客户端窗口或 `Cmd+Q` 后 Core 继续运行。客户端通过私有 PID 文件和进程启动标识恢复管理，菜单可查看、启动、停止及重启服务。macOS 关闭最后一个窗口后可从 Dock 重新打开；首启补齐 `~/.local/bin/h8o` 指向应用内 CLI 的软链，已有其他命令时保留原文件；
      - Desktop 用 `devToken` 调用 `POST /api/auth/handoff` 换取 30 秒一次性 `code`，加载 `http://127.0.0.1:<port>/#/auth/<code>`；SPA 换取 `ock_` 客户端 Token 存入 `localStorage` 并 `replaceState` 抹掉 hash 中的 `code`，全程免填 URL 与 Token。
   2. **配对加入其他网络**：
      - 单个输入框智能识别三种输入：`h8o join https://<hub> K7QM-2XPA` 整行、`https://<hub>/#/join/K7QM-2XPA` 链接、或纯 Hub 地址；
@@ -81,15 +83,38 @@
 - **Runner 探测管线**：
   - 启动时抓取登录 shell `PATH`（`$SHELL -lic 'printf %s "$PATH"'`，3s 超时，解决 LaunchAgent/systemd 缺 fnm/nvm/homebrew 路径问题）；
   - 按优先级查找桥接二进制：`CLI flag → 本地 machines.yaml → Hub 下发配置 → <dataDir>/acp-adapters/node_modules/.bin → PATH`；
-  - 判定状态：`disabled` / `not_installed` / `missing_bridge`（主 CLI `claude`/`codex` 存在但缺 ACP 桥接） / `error`（ACP `initialize` 失败） / `ready`（`initialize` 成功）；`needs_login` 由主动测试或真实 attempt 鉴权报错触发；
+  - 判定状态：`disabled` / `not_installed` / `missing_bridge`（缺少 Claude/Codex ACP 桥接） / `error`（ACP `initialize` 失败） / `ready`（`initialize` 成功）；`needs_login` 由探测、主动测试或真实 attempt 鉴权报错触发；
   - `runner.hello` 与 `runner.agents_report` 上报完整 `[]AgentProbe`；Hub 下发 `runner.config` 热更新驱动配置，下发 `runner.rpc`（`probe | test_agent | install_bridge | list_dirs | check_repo`）接收 `runner.rpc_result`。
 - **管理 REST API**：
   - `GET /api/machines`、`PATCH /api/machines/{id}`、`DELETE /api/machines/{id}`
   - `POST /api/machines/{id}/agents/probe`、`POST /api/machines/{id}/agents/{adapter}/test`、`POST /api/machines/{id}/agents/{adapter}/install`、`PATCH /api/machines/{id}/agents/{adapter}`
+  - 内置 Agent 登录认证流（能力位 `agent_auth.v1`）：
+    - `POST /api/machines/{machineId}/agents/{adapter}/auth/start`（可选 `methodId`）
+    - `GET /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}`
+    - `POST /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}/input`（提交 `methodId` / `code` / `apiKey`）
+    - `POST /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel`
   - `GET /api/machines/{id}/dirs?path=...`（限定 `$HOME` 子树、防 symlink 越界、最多 500 目录项，标出 `isGitRepo`）
   - `GET/PATCH /api/network/settings`、`POST /api/network/tailscale-enable`
   - `POST /api/projects`（经在线机器 `check_repo` 校验后动态注册 `source='ui'` 项目，自动建 bare mirror）、`DELETE /api/projects/{id}`（仅限 `source='ui'`）
   - `POST /api/onboarding/complete`
+
+### 内置 Agent 登录认证协议与安全边界（`agent_auth.v1`）
+
+为了免去切换远端终端手工敲登录命令的摩擦，Orbit 在 Hub ↔ Runner 控制面上提供纯 Go（`CGO_ENABLED=0`）内置交互登录流，覆盖 `claude`、`codex`、`agy` 三个受管会话适配器：
+
+1. **状态机、单调版本与协议契约（单真源 `internal/protocol/agent_auth.go`）**：
+   - 会话状态 `AgentAuthStatus`：`starting` → `auth_methods`（可选） → `authorization` / `input_required` → `authenticated` | `cancelled` | `error`；每次状态推进携带严格单调递增的 `version` 与当前 `selectedMethodId`。Hub 按 `(machineId, adapter, sessionId)` 复合键隔离缓存并在同一串行发布入口内完成版本比较、缓存更新、非持久化 WS 入队与 SQLite 落盘，防止晚到响应覆盖较新状态或并发乱序；`GET .../auth/{sessionId}` 严格只读，绝不静默推进缓存吞掉后续 Runner 推送。
+   - 控制面 RPC（`runner.rpc`）：`agent_auth_start`、`agent_auth_status`、`agent_auth_input`、`agent_auth_cancel`，所有响应均强制核对返回的 `machineId`、`adapter`、`sessionId` 与请求一致；异步进度推送帧：`runner.agent_auth_update`。
+   - **实时与持久化分离**：活跃会话的完整 UI 视图（含 `authorizationUrl`、`userCode`、`authMethods`）仅保存在内存态，并通过非持久化的 `/ws/client` 实时帧（`type="agent_auth"`）与 `GET .../auth/{sessionId}` 返回；SQLite 历史 `events` 表中的 `agent.auth_updated` 仅持久化最小非敏感元数据（`sessionId`、`machineId`、`adapter`、`status`、`version`、`updatedAt`），绝不落盘授权链接、设备码或诊断原文。
+2. **Runner 双路径执行引擎（`internal/runner/agent_auth.go`）**：
+   - **单机单适配器原子串行与进程树清理**：启动前先检查该 `adapter` 当前是否已启用（已禁用直接拒绝，绝不回退 CLI）；同一台机器的同一个 `adapter` 同时仅允许 1 个活跃登录会话；新会话启动前先取消并等待旧会话在宽限期内退出（超时仍未退出则返回冲突错误，绝不双开）；进程登记与取消/超时/`Close()` 共享原子锁，且无论正常退出还是取消都在回收前对所拥有的进程组做最终清理，防止后代进程残留。Unix 下通过 `Setpgid` + 负 PGID 信号回收进程组；Windows 下通过纯 Go Job Object（`CreateJobObject` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `AssignProcessToJobObject` + `TerminateJobObject`，不可用时带 3s 超时回退 `taskkill /T /F /PID` 与 `Process.Kill`）终止进程树。
+   - **路径一（ACP 原生 & 受控 Terminal 认证探测）**：认证专用 ACP 连接与 `AgentManager` 重探 ACP 连接均在读取任何字节前即静音 SDK logger（`gatedReader` + `slog.DiscardHandler`），并声明 `auth.terminal=true` 以同时发现原生 `agent` 与受控 `terminal` 认证方式；对 `claude-agent-acp@0.112.0` 的 `terminal` 方式直接使用已解析的私有桥接二进制执行 `--cli auth login`（无全局 `claude` CLI 也可完整登录）；对 Codex 的 API Key 选项直接映射为 `input_required` 并走私有 `.bin/codex`（回退 PATH）的 `codex login --with-api-key` + `stdin` 喂入，不直接调用无环境变量必失败的 ACP `authenticate`。
+   - **路径二（受控 CLI / OAuth 设备码回退流）**：当 ACP 未返回可用认证方式时，回退至受控 CLI 登录入口：`codex login --device-auth` / `--with-api-key`、`claude auth login --claudeai` / `--console`（无全局 `claude` 时自动回退私有桥 `claude-agent-acp --cli auth login ...`）、`agy acp --login`；增量剥离 ANSI/VT 控制符并解析结构化 `authorizationUrl`、`userCode`、`expiresInSeconds` 与 `acceptsCode`。
+   - **重探确认驱动 `authenticated`**：认证进程正常退出或 ACP 认证完成后，Runner 自动清空该适配器能力缓存并按最新 `ConfigRev` 调用 `AgentManager` 重探（若探测期间配置版本漂移则自动按新版本重探）并上报 `runner.agents_report`；**仅当最新配置版本下的重探实际确认 `probe.State == ready` 时**才发布 `authenticated` 状态，重探回调缺失、配置禁用、仍为 `needs_login` 或探测出错均返回受控错误码（`auth_adapter_disabled` / `auth_reprobe_needs_login` / `auth_reprobe_failed`）。
+3. **安全与脱敏红线**：
+   - **单用户人工专属准入边界**：Orbit 为单用户工作台，`/api` 路由严格要求已配对客户端令牌（`Bearer ock_...`）或本机直连 loopback 令牌（`ort_` Runner 令牌与 Unix socket delegate 令牌无法通过 `/api` 鉴权）；在此基础上，所有 `/api/machines/{id}/agents/{adapter}/auth*` 接口要求常规 CSRF 写保护（`X-Orbit-Request: 1` + 精确 `Origin`），并在服务端显式校验 `actorKind == human`、拒绝任何 `pa:`/`runner:`/`agent:`/`system:` 上下文及 delegate/runner 代理请求头，同时拒绝 `ssh_outbound` 机器、离线 Runner、缺少 `agent_auth.v1` 能力的旧 Runner 及非法 `adapter`。
+   - **共享严格 URL 白名单（`protocol.ValidateAgentAuthURL`）**：Runner 与 Hub 共用同一套按 `adapter` + `selectedMethodId` 精确限定的 scheme、host+默认端口、精确 path、**允许 query 键白名单**与嵌套 `redirect_uri` 回调白名单（例如 Claude 订阅 `claude.ai/oauth/authorize`、Claude Console `platform.claude.com/oauth/authorize`、Codex `auth.openai.com/codex/device` & `/oauth/authorize`、Antigravity `accounts.google.com/o/oauth2/auth` & `/o/oauth2/v2/auth`，以及受控 loopback 回调）；非白名单参数、开放重定向、URL/query 解析失败、存在 `#fragment`、带 userinfo 或非常规端口均立即拒绝。
+   - **零外部原文与零凭据留痕**：子进程 stdout/stderr 原始输出、ACP 原始报错文本（包括登录后自动重探产生的 `AgentProbe.Detail`）以及用户提交的 `apiKey` / `code` 严禁写入日志、REST 错误、SQLite `events`/`machines.agents_json`、WS 帧或 `AgentAuthSessionView`；对外统一只输出 Orbit 定义的受控 `errorCode` 与固定中文文案。
 
 ### 阶段四：顺滑衔接「开始使用」
 

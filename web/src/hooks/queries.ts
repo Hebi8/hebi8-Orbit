@@ -33,6 +33,16 @@ export function useClientDevices(enabled = true) {
   });
 }
 
+export function useDesktopLocalCore(enabled = true) {
+  return useQuery({
+    queryKey: ['desktop-local-core'],
+    queryFn: api.getDesktopLocalCoreStatus,
+    enabled,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
 export function useAllTasks(opts?: {
   limit?: number;
   excludeProject?: string;
@@ -182,6 +192,7 @@ export function useTimeline(taskId: string | undefined) {
   return useQuery({
     queryKey: ['task-timeline', taskId],
     queryFn: () => api.getTaskTimeline(taskId!),
+    staleTime: 0,
     enabled: !!taskId,
   });
 }
@@ -259,7 +270,7 @@ export function useHebi8Main(enabled = true) {
     queryKey: ['hebi8-main'],
     queryFn: api.getHebi8Main,
     enabled,
-    staleTime: 5_000,
+    staleTime: 0,
   });
 }
 
@@ -302,7 +313,7 @@ export function getAttemptRawSyncController(qc: QueryClient): AttemptRawSyncCont
 export function scheduleAttemptRawCatchup(qc: QueryClient, attemptId: string, targetSeq = 0) {
   if (!attemptId) return;
   getAttemptRawSyncController(qc).markNeedsCatchup(attemptId, targetSeq);
-  void qc.invalidateQueries({ queryKey: ['attempt-raw', attemptId], exact: true, refetchType: 'active' });
+  void qc.invalidateQueries({ queryKey: ['attempt-raw', attemptId], exact: true, refetchType: 'active' }, { cancelRefetch: false });
 }
 
 /**
@@ -321,24 +332,31 @@ export function useAttemptRaw(attemptId: string | undefined, opts: { enabled: bo
   const boundSync = getBoundAttemptRawSync(qc);
 
   useEffect(() => {
-    if (!watching || !attemptId) return;
-    return attemptWatchRegistry.retain(attemptId);
-  }, [watching, attemptId]);
+    if (!attemptId || !opts.enabled) return;
+    const release = watching ? attemptWatchRegistry.retain(attemptId) : undefined;
+    if (!watching) attemptWatchRegistry.forget(attemptId);
+    return () => {
+      release?.();
+      boundSync.controller.markNeedsCatchup(attemptId);
+    };
+  }, [attemptId, opts.enabled, watching, boundSync]);
 
   return useQuery({
-    queryKey: ['attempt-raw', attemptId],
     enabled: !!attemptId && opts.enabled,
+    refetchInterval: watching && wsStatus !== 'live' ? 2000 : false,
+    queryKey: ['attempt-raw', attemptId],
     queryFn: async () => {
       const id = attemptId!;
       const res = await boundSync.fetchAndMergePass(id, (aid, afterSeq, limit) => api.getAttemptRaw(aid, afterSeq, limit));
       if (res.needsMore) {
         window.setTimeout(() => {
-          void qc.invalidateQueries({ queryKey: ['attempt-raw', id], exact: true, refetchType: 'active' });
+          void qc.invalidateQueries({ queryKey: ['attempt-raw', id], exact: true, refetchType: 'active' }, { cancelRefetch: false });
         }, 0);
       }
       return res.merged;
     },
-    refetchInterval: watching && wsStatus !== 'live' ? 2000 : false,
-    staleTime: opts.live || !boundSync.controller.isCaughtUp(attemptId) ? 0 : 60_000,
+    // An observer changing keys must refresh even a nonempty, recently completed turn.
+    staleTime: 0,
+    refetchOnMount: 'always',
   });
 }

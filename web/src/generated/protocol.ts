@@ -84,19 +84,19 @@ export type InboxCategory = (typeof InboxCategoryValues)[number];
 export const InboxStateValues = ["open", "resolved", "dismissed"] as const;
 export type InboxState = (typeof InboxStateValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const IDESchemeValues = ["cursor", "vscode", "zed", "antigravity"] as const;
 export type IDEScheme = (typeof IDESchemeValues)[number];
 
-export const WSMessageTypeValues = ["replay", "replay_end", "event", "ping", "watch_ack"] as const;
+export const WSMessageTypeValues = ["replay", "replay_end", "event", "ping", "watch_ack", "hub.migrated", "agent_auth"] as const;
 export type WSMessageType = (typeof WSMessageTypeValues)[number];
 
 export const WSClientMessageTypeValues = ["watch_attempts"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
-export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.rpc_result"] as const;
+export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.agent_auth_update", "runner.rpc_result", "hub.migrated"] as const;
 export type RunnerWSMessageType = (typeof RunnerWSMessageTypeValues)[number];
 
 export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack"] as const;
@@ -149,6 +149,9 @@ export type Hebi8NodeKind = (typeof Hebi8NodeKindValues)[number];
 
 export const Hebi8SummaryQualityValues = ["written", "fallback"] as const;
 export type Hebi8SummaryQuality = (typeof Hebi8SummaryQualityValues)[number];
+
+export const AgentAuthStatusValues = ["starting", "auth_methods", "authorization", "input_required", "authenticated", "cancelled", "error"] as const;
+export type AgentAuthStatus = (typeof AgentAuthStatusValues)[number];
 
 export interface APIError {
   code: string;
@@ -325,6 +328,7 @@ export interface MachineView {
   resources: Record<string, ResourceState>;
   runnerVersion?: string;
   lastSeenAt?: number | null;
+  latencyMs?: number;
   updatedAt: number;
 }
 
@@ -935,6 +939,7 @@ export interface WSServerMessage {
   type: WSMessageType;
   events?: EventRecord[];
   event?: EventRecord | null;
+  agentAuth?: AgentAuthSessionView | null;
   replayHeadSeq?: number;
   attemptIds?: string[];
   seq?: number;
@@ -1354,6 +1359,45 @@ export interface MachineQuotasResponse {
   agentQuotas: AgentQuotaSnapshot[];
 }
 
+export interface AgentAuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+  kind?: string;
+}
+
+export interface AgentAuthSessionView {
+  sessionId: string;
+  machineId: string;
+  adapter: Adapter;
+  status: AgentAuthStatus;
+  version: number;
+  selectedMethodId?: string;
+  authMethods?: AgentAuthMethod[];
+  authorizationUrl?: string;
+  userCode?: string;
+  acceptsCode?: boolean;
+  expiresInSeconds?: number;
+  message?: string;
+  errorCode?: string;
+  error?: string;
+  updatedAt: number;
+}
+
+export interface StartAgentAuthRequest {
+  methodId?: string;
+}
+
+export interface SubmitAgentAuthInputRequest {
+  methodId?: string;
+  code?: string;
+  apiKey?: string;
+}
+
+export interface AgentAuthSessionResponse {
+  session: AgentAuthSessionView;
+}
+
 export interface DirEntryView {
   name: string;
   path: string;
@@ -1469,6 +1513,33 @@ export interface UpdateNetworkSettingsRequest {
   workspaceName?: string | null;
   dutyPriority?: string[];
   externalGatewayEnabled?: boolean | null;
+}
+
+export interface HubHandoverRequest {
+  targetMachineId: string;
+  dryRun?: boolean;
+}
+
+export interface HandoverBlocker {
+  taskId: string;
+  title: string;
+  state: string;
+}
+
+export interface HubHandoverResponse {
+  ready: boolean;
+  targetMachineId: string;
+  handoverId?: string;
+  newHubUrl?: string;
+  reason?: string;
+  blockers?: HandoverBlocker[];
+}
+
+export interface HubMigratedFrame {
+  type: RunnerWSMessageType;
+  handoverId: string;
+  targetMachineId: string;
+  newHubUrl: string;
 }
 
 export interface TailscaleEnableRequest {
@@ -1724,6 +1795,12 @@ export interface RunnerQuotasReportFrame {
   type: RunnerWSMessageType;
   machineId: string;
   quotas: AgentQuotaSnapshot[];
+}
+
+export interface RunnerAgentAuthUpdateFrame {
+  type: RunnerWSMessageType;
+  machineId: string;
+  session: AgentAuthSessionView;
 }
 
 export interface RunnerRPCFrame {

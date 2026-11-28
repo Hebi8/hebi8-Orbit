@@ -9,6 +9,6 @@ require (
 
 require (
 	github.com/ebitengine/purego v0.11.1 // indirect
-	golang.org/x/net v0.59.0 // indirect
+	golang.org/x/net v0.59.0
 	golang.org/x/text v0.43.0 // indirect
 )

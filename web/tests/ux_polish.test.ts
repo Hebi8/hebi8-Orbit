@@ -536,6 +536,9 @@ test('attemptStream deduplicates events, tracks ref-counted watch sets, and buil
   rel1();
   rel2();
   rel3();
+  assert.deepEqual(reg.getIds(), ['att_a', 'att_b']);
+  reg.forget('att_a');
+  reg.forget('att_b');
   unsub();
 
   assert.deepEqual(observed, [['att_a'], ['att_a', 'att_b'], ['att_b'], []]);

@@ -25,10 +25,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type managedProc struct {
-	name string
-	cmd  *exec.Cmd
-	done chan struct{}
+// The identity pairs the PID with its OS start time to reject recycled PIDs.
+type managedPID struct {
+	PID      int    `json:"pid"`
+	Identity string `json:"identity"`
 }
 
 // RuntimeManager manages optional local h8o-hub / h8o-runner child processes
@@ -36,12 +36,15 @@ type managedProc struct {
 type RuntimeManager struct {
 	mu                sync.Mutex
 	switchMu          sync.Mutex
-	procs             []*managedProc
+	pidDir            string
 	desktopHelperPort int
 }
 
-func NewRuntimeManager() *RuntimeManager {
-	return &RuntimeManager{}
+func NewRuntimeManager(configDir string) *RuntimeManager {
+	if configDir == "" {
+		configDir = defaultConfigDir()
+	}
+	return &RuntimeManager{pidDir: filepath.Join(expandHome(configDir), "desktop-core")}
 }
 
 // SetDesktopHelperPort records the local loopback setup/helper server port so BuildDesktopOpenURL
@@ -59,56 +62,94 @@ func (m *RuntimeManager) DesktopHelperPort() int {
 	return m.desktopHelperPort
 }
 
-// Shutdown terminates all desktop-managed child processes cleanly (never touching external services).
-func (m *RuntimeManager) Shutdown() {
-	m.mu.Lock()
-	procs := m.procs
-	m.procs = nil
-	m.mu.Unlock()
-	for i := len(procs) - 1; i >= 0; i-- {
-		p := procs[i]
-		log.Printf("h8o-client: stopping managed %s", p.name)
-		stopChildProcess(p.cmd, p.done)
+func (m *RuntimeManager) readPID(name string) (managedPID, error) {
+	var rec managedPID
+	raw, err := os.ReadFile(filepath.Join(m.pidDir, name+".pid"))
+	if err != nil {
+		return rec, err
 	}
+	if err = json.Unmarshal(raw, &rec); err != nil {
+		return rec, err
+	}
+	if rec.PID <= 1 || rec.Identity == "" {
+		return rec, fmt.Errorf("invalid PID record for %s", name)
+	}
+	return rec, nil
 }
 
 func (m *RuntimeManager) hasManaged(name string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, p := range m.procs {
-		if p.name != name {
-			continue
-		}
-		select {
-		case <-p.done:
-			continue
-		default:
-			return true
-		}
+	rec, err := m.readPID(name)
+	if err != nil {
+		return false
 	}
-	return false
+	identity, err := processIdentity(rec.PID)
+	return err == nil && identity == rec.Identity
 }
 
-func (m *RuntimeManager) stopManaged(name string) {
-	m.mu.Lock()
-	var keep []*managedProc
-	var toStop []*managedProc
-	for _, p := range m.procs {
-		if p.name == name {
-			toStop = append(toStop, p)
-		} else {
-			keep = append(keep, p)
-		}
+// Serialize PID-file transitions across client instances, including a client reopening
+// while a previous instance is finishing a menu action.
+func (m *RuntimeManager) lockService(name string) (*os.File, error) {
+	if err := os.MkdirAll(m.pidDir, 0700); err != nil {
+		return nil, err
 	}
-	m.procs = keep
-	m.mu.Unlock()
-	for _, p := range toStop {
-		log.Printf("h8o-client: stopping managed %s", p.name)
-		stopChildProcess(p.cmd, p.done)
+	return lockCoreFile(filepath.Join(m.pidDir, name+".lock"))
+}
+
+func (m *RuntimeManager) stopManaged(name string) error {
+	lock, err := m.lockService(name)
+	if err != nil {
+		return err
 	}
+	defer lock.Close()
+	rec, err := m.readPID(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = stopDetachedPID(rec); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(m.pidDir, name+".pid"))
+}
+
+func (m *RuntimeManager) recordPID(name string, pid int) error {
+	identity, err := processIdentity(pid)
+	if err != nil {
+		return err
+	}
+	if identity == "" {
+		return fmt.Errorf("%s exited before registration", name)
+	}
+	if err := os.MkdirAll(m.pidDir, 0700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(m.pidDir, name+"-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(managedPID{PID: pid, Identity: identity})
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), filepath.Join(m.pidDir, name+".pid"))
 }
 
 func (m *RuntimeManager) startManaged(name, binPath string, args []string, logPath string) error {
+	lock, err := m.lockService(name)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if m.hasManaged(name) {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return err
 	}
@@ -117,33 +158,81 @@ func (m *RuntimeManager) startManaged(name, binPath string, args []string, logPa
 		return err
 	}
 
-	fullArgs := append([]string(nil), args...)
-	fullArgs = append(fullArgs, "--parent-pid", strconv.Itoa(os.Getpid()))
-
-	cmd := exec.Command(binPath, fullArgs...)
-	setChildProcGroup(cmd)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-
-	// Ensure common user bin directories are on PATH for child discovery
-	cmd.Env = buildDesktopChildEnv(filepath.Dir(binPath))
-
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
+	defer logFile.Close()
+	if _, err := ensureTempDir(); err != nil {
 		return err
 	}
-	_ = logFile.Close()
-
-	done := make(chan struct{})
-	go func() {
+	cmd := exec.Command(binPath, args...)
+	setChildProcGroup(cmd)
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	cmd.Env = buildDesktopChildEnv(filepath.Dir(binPath))
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if err := m.recordPID(name, cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		close(done)
-	}()
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
 
-	m.mu.Lock()
-	m.procs = append(m.procs, &managedProc{name: name, cmd: cmd, done: done})
-	m.mu.Unlock()
 	return nil
+}
+
+// LocalCoreRuntimeState summarizes the managed local background Core processes.
+type LocalCoreRuntimeState struct {
+	Running       bool `json:"running"`
+	HubRunning    bool `json:"hubRunning"`
+	RunnerRunning bool `json:"runnerRunning"`
+}
+
+// LocalCoreStatus reports whether the desktop-managed local Hub and/or Runner processes are running.
+func (m *RuntimeManager) LocalCoreStatus() LocalCoreRuntimeState {
+	if m == nil {
+		return LocalCoreRuntimeState{}
+	}
+	hubRunning := m.hasManaged("h8o-hub")
+	runnerRunning := m.hasManaged("h8o-runner-local") || m.hasManaged("h8o-runner-remote")
+	return LocalCoreRuntimeState{
+		Running:       hubRunning || runnerRunning,
+		HubRunning:    hubRunning,
+		RunnerRunning: runnerRunning,
+	}
+}
+
+// ManageCore starts, restarts, or stops the local background Core services.
+func (m *RuntimeManager) ManageCore(configDir, action string) error {
+	return m.manageLocalCore(configDir, action)
+}
+
+// Manage the local workspace's core independently of the selected client network.
+func (m *RuntimeManager) manageLocalCore(configDir, action string) error {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	localWasRunning := m.hasManaged("h8o-hub") || m.hasManaged("h8o-runner-local")
+	if action == "stop" || action == "restart" {
+		for _, name := range []string{"h8o-runner-local", "h8o-runner-remote", "h8o-hub"} {
+			if err := m.stopManaged(name); err != nil {
+				return err
+			}
+		}
+	}
+	if action == "stop" {
+		return nil
+	}
+	cfg, err := LoadClientConfig(configDir, "")
+	if err != nil {
+		return err
+	}
+	if cfg.Mode == "remote" && cfg.RunLocalRunner {
+		if err := m.EnsureRemoteRunner(configDir); err != nil {
+			return err
+		}
+	}
+	if action == "start" || cfg.Mode != "remote" || !cfg.RunLocalRunner || localWasRunning {
+		_, _, _, err = m.startOrAttachLocalLocked(context.Background(), configDir, false)
+	}
+	return err
 }
 
 // LocateBinary searches bundled hebi8-Orbit.app/Contents/Resources/bin, sibling dir, ~/.local/bin, Homebrew, and PATH.
@@ -226,10 +315,10 @@ func buildDesktopChildEnv(binDir string) []string {
 func (m *RuntimeManager) StartOrAttachLocal(ctx context.Context, configDir string) (hubURL, machineID string, attached bool, err error) {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
-	return m.startOrAttachLocalLocked(ctx, configDir)
+	return m.startOrAttachLocalLocked(ctx, configDir, true)
 }
 
-func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir string) (hubURL, machineID string, attached bool, err error) {
+func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir string, activate bool) (hubURL, machineID string, attached bool, err error) {
 	if configDir == "" {
 		configDir = defaultConfigDir()
 	}
@@ -292,6 +381,10 @@ func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir
 		}
 	}
 
+	if !activate {
+		return hubURL, machineID, attached, m.ensureLocalRunner(expCfgDir, dataDir, machineID)
+	}
+
 	// Persist client.yaml in local mode FIRST (preserving all saved remote networks) so a save error
 	// fails cleanly without stopping the previously running remote runner or leaving state inconsistent.
 	existingCfg, _ := LoadClientConfig(expCfgDir, "")
@@ -313,7 +406,9 @@ func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir
 	}
 
 	// Start local runner if not already managed and no local socket is active
-	m.stopManaged("h8o-runner-remote")
+	if err := m.stopManaged("h8o-runner-remote"); err != nil {
+		return "", "", false, err
+	}
 	if err := m.ensureLocalRunner(expCfgDir, dataDir, machineID); err != nil {
 		log.Printf("h8o-client: warning starting local runner: %v", err)
 	}
@@ -387,7 +482,7 @@ func (m *RuntimeManager) switchNetworkLocked(ctx context.Context, configDir, net
 	}
 	expCfgDir := expandHome(configDir)
 	if networkID == "local" {
-		hubURL, _, _, err := m.startOrAttachLocalLocked(ctx, expCfgDir)
+		hubURL, _, _, err := m.startOrAttachLocalLocked(ctx, expCfgDir, true)
 		if err != nil {
 			return NetworkProfile{}, err
 		}
@@ -418,7 +513,9 @@ func (m *RuntimeManager) switchNetworkLocked(ctx context.Context, configDir, net
 	if err := SaveClientConfig(expCfgDir, cfg); err != nil {
 		return NetworkProfile{}, err
 	}
-	m.stopManaged("h8o-runner-remote")
+	if err := m.stopManaged("h8o-runner-remote"); err != nil {
+		return NetworkProfile{}, err
+	}
 	if prof.RunLocalRunner {
 		rDir := prof.RunnerConfigDir
 		if rDir == "" {
@@ -449,7 +546,9 @@ func (m *RuntimeManager) RemoveNetwork(configDir, networkID string) (ClientConfi
 		return cfg, err
 	}
 	if wasActive {
-		m.stopManaged("h8o-runner-remote")
+		if err := m.stopManaged("h8o-runner-remote"); err != nil {
+			return cfg, err
+		}
 		if cfg.Mode == "remote" && cfg.RunLocalRunner && cfg.ActiveNetworkID != "" {
 			if rErr := m.EnsureRemoteRunner(expCfgDir); rErr != nil {
 				log.Printf("h8o-client: warning restoring remote runner after network removal: %v", rErr)
@@ -520,7 +619,9 @@ func (m *RuntimeManager) joinRemote(ctx context.Context, configDir, rawInput str
 		if err := SaveClientConfig(expCfgDir, existingCfg); err != nil {
 			return JoinResult{}, err
 		}
-		m.stopManaged("h8o-runner-remote")
+		if err := m.stopManaged("h8o-runner-remote"); err != nil {
+			return JoinResult{}, err
+		}
 		return JoinResult{HubURL: hubURL, ClientConnected: true}, nil
 	}
 
@@ -610,7 +711,9 @@ func (m *RuntimeManager) joinRemote(ctx context.Context, configDir, rawInput str
 
 	// Always stop any previous remote runner when switching/joining a new remote network,
 	// even if the new network is client-only (runRunner == false).
-	m.stopManaged("h8o-runner-remote")
+	if err := m.stopManaged("h8o-runner-remote"); err != nil {
+		return res, err
+	}
 
 	if runRunner {
 		// Isolate remote runner credentials/config so local workspace runner.token is never overwritten!

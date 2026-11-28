@@ -350,17 +350,19 @@ export function sessionMarkHint(m: SessionMark): string {
   }
 }
 
-/** Mobile tab dot lights up ONLY for urgent human intervention (`failed` or `needs-you`). */
+/** Mobile Home tab dot lights up ONLY for urgent non-Hebi8 human intervention (`failed` or `needs-you`). */
 export function hasUrgentSession(
   inboxItems: readonly InboxItemView[],
   activeTasks: readonly TaskSummary[],
 ): boolean {
-  const byTask = indexInboxByTask(inboxItems);
+  const nonPAInbox = inboxItems.filter((it) => it.projectId !== PA_PROJECT_ID);
+  const byTask = indexInboxByTask(nonPAInbox);
   for (const t of activeTasks) {
+    if (t.projectId === PA_PROJECT_ID) continue;
     const m = sessionMark(t, byTask.get(t.taskId));
     if (m === 'failed' || m === 'needs-you') return true;
   }
-  for (const it of inboxItems) {
+  for (const it of nonPAInbox) {
     if (it.category === 'approval_pending' || it.category === 'task_blocked' || it.category === 'memory_conflict') {
       return true;
     }
