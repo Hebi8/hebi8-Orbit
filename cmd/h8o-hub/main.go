@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/hub"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 	"github.com/Hebi8/hebi8-Orbit/web"
 )
 
@@ -47,11 +49,20 @@ func main() {
 		parentPID         = flag.Int("parent-pid", 0, "optional parent PID to watch; exits cleanly if parent disappears")
 		showVersion       = flag.Bool("version", false, "print h8o-hub version and exit")
 	)
+	restartDelay := flag.Duration("update-restart-delay", 0, "internal update restart delay")
 	flag.Parse()
+	if *restartDelay > 0 {
+		time.Sleep(*restartDelay)
+	}
 
 	if *showVersion {
 		fmt.Printf("h8o-hub %s (commit=%s built=%s)\n", Version, Commit, BuildDate)
 		return
+	}
+
+	origExe, exeErr := updater.ResolveExecutable("")
+	if exeErr != nil {
+		origExe, _ = os.Executable()
 	}
 
 	expConfigDir := protocol.ExpandPath(*configDir)
@@ -114,6 +125,7 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	var updateRestart atomic.Bool
 	defer stop()
 
 	if *parentPID > 0 {
@@ -142,7 +154,7 @@ func main() {
 			log.Print(e)
 		}
 		if ctx.Err() == nil {
-			resumeDemotedRunner(cfg.DataDir)
+			resumeDemotedRunner(cfg.DataDir, origExe)
 		}
 		log.Print("primary generation retired")
 		return
@@ -156,7 +168,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("open sqlite store %s: %v", dbPath, err)
 	}
-	defer st.Close()
+	var closeStoreOnce sync.Once
+	closeStore := func() {
+		closeStoreOnce.Do(func() { _ = st.Close() })
+	}
+	defer closeStore()
 
 	webFS, err := web.DistFS()
 	if err != nil {
@@ -173,6 +189,9 @@ func main() {
 	}
 	srv, err := hub.NewServer(ctx, hub.ServerOptions{
 		HubConfig:       cfg,
+		HubVersion:      Version,
+		Executable:      origExe,
+		Restart:         func() { updateRestart.Store(true); stop() },
 		SourceRunnerDir: sourceRunnerDir,
 		Store:           st,
 		WebFS:           webFS,
@@ -226,7 +245,7 @@ func main() {
 
 	select {
 	case <-srv.Demoted():
-		resumeDemotedRunner(cfg.DataDir)
+		resumeDemotedRunner(cfg.DataDir, origExe)
 		log.Print("Hub handover complete")
 	case <-ctx.Done():
 		log.Printf("h8o-hub shutting down...")
@@ -242,17 +261,24 @@ func main() {
 	cancelPoller()
 	srv.Shutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "http shutdown error: %v\n", err)
 	}
+	cancel()
 	pollerWG.Wait()
+	closeStore()
+	hubLock.Release()
+	if updateRestart.Load() {
+		if code := updater.RestartUpdatedProcess(origExe, os.Args[1:]); code != 0 {
+			os.Exit(code)
+		}
+	}
 }
 
 // The local Runner normally follows its existing socket. When it was offline,
 // launch it with the durable migrated config. Its usual file lock serializes
 // concurrent service-manager starts.
-func resumeDemotedRunner(dir string) {
+func resumeDemotedRunner(dir, origExe string) {
 	raw, err := os.ReadFile(filepath.Join(dir, handover.Retired))
 	if err != nil {
 		log.Print(err)
@@ -267,9 +293,9 @@ func resumeDemotedRunner(dir string) {
 		return
 	}
 	bin := "h8o-runner"
-	if exe, e := os.Executable(); e == nil {
-		p := filepath.Join(filepath.Dir(exe), bin)
-		if _, e = os.Stat(p); e == nil {
+	if origExe != "" {
+		p := filepath.Join(filepath.Dir(origExe), bin)
+		if _, e := os.Stat(p); e == nil {
 			bin = p
 		}
 	}

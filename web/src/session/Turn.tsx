@@ -49,7 +49,7 @@ import {
 } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { buildSegments, lastLiveStep } from '../lib/segments';
+import { buildSegments, lastLiveStep, mergeTurnSegmentEvents } from '../lib/segments';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Segments } from './Segments';
 
@@ -510,13 +510,16 @@ export function Turn({
   const live = isAttemptLive(attempt.state);
   // Every turn loads its raw ACP events once so historical turns' final prose is NEVER hidden or folded away.
   const raw = useAttemptRaw(attempt.attemptId, { enabled: true, live });
-  const segs = useMemo(() => buildSegments(raw.data ?? []), [raw.data]);
+  const segs = useMemo(
+    () => buildSegments(mergeTurnSegmentEvents(raw.data, tl.events, attempt.attemptId)),
+    [raw.data, tl.events, attempt.attemptId],
+  );
   const prompt = usePromptFor(attempt, tl);
   const openReview = useWorkbenchStore((s) => s.openReview);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
 
   const approvals = tl.approvals
-    .filter((a) => a.attemptId === attempt.attemptId)
+    .filter((a) => a.attemptId === attempt.attemptId && a.state === 'pending')
     .sort((a, b) => a.createdAt - b.createdAt);
   const deliveryIdx = attempt.outputDeliveryId
     ? tl.deliveries.findIndex((d) => d.deliveryId === attempt.outputDeliveryId)
@@ -965,7 +968,7 @@ export function Turn({
           </details>
         ))}
 
-      {live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && (
+      {live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
         <div className="it running">
           <span className="spin" />
           <span className="shim ell">{attemptStateLabel(attempt.state)}</span>

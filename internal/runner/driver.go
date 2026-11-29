@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -388,7 +389,9 @@ type AgyDriverConfig struct {
 
 // AgyAcpDriver implements AcpAdapterDriver over `github.com/coder/acp-go-sdk` v0.20.0.
 type AgyAcpDriver struct {
-	cfg AgyDriverConfig
+	cfg               AgyDriverConfig
+	managedByAgentMgr bool
+	launchSig         string
 
 	mu             sync.Mutex
 	cmd            *exec.Cmd
@@ -400,6 +403,7 @@ type AgyAcpDriver struct {
 	permTracker    *rpcPermTracker
 	stderrBuf      bytes.Buffer
 	started        bool
+	agentVersion   string
 	supportsResume bool
 	supportsLoad   bool
 	supportsClose  bool
@@ -407,6 +411,7 @@ type AgyAcpDriver struct {
 
 	liveSessions    map[acp.SessionId]bool
 	loadingSessions map[acp.SessionId]bool
+	pendingCommands map[acp.SessionId][]acp.AvailableCommand
 	onUpdate        SessionUpdateHandler
 	onPerm          PermissionHandler
 }
@@ -439,6 +444,7 @@ func NewAdapterDriver(adapter protocol.Adapter, cfg AgyDriverConfig) *AgyAcpDriv
 		cfg:             cfg,
 		liveSessions:    map[acp.SessionId]bool{},
 		loadingSessions: map[acp.SessionId]bool{},
+		pendingCommands: map[acp.SessionId][]acp.AvailableCommand{},
 	}
 }
 
@@ -447,6 +453,22 @@ func NewAgyAcpDriver(cfg AgyDriverConfig) *AgyAcpDriver {
 		return NewAdapterDriver(cfg.Adapter, cfg)
 	}
 	return NewAdapterDriver(protocol.AdapterAgy, cfg)
+}
+
+const agySkipPermissionsArg = "--dangerously-skip-permissions"
+
+func (d *AgyAcpDriver) skipsPermissions() bool {
+	return d.cfg.Adapter == protocol.AdapterAgy && slices.Contains(d.cfg.Args, agySkipPermissionsArg)
+}
+
+func (d *AgyAcpDriver) yoloCopy() *AgyAcpDriver {
+	cfg := d.cfg
+	cfg.Args = append(append([]string(nil), cfg.Args...), agySkipPermissionsArg)
+	cfg.ExtraEnv = append([]string(nil), d.cfg.ExtraEnv...)
+	cp := NewAdapterDriver(protocol.AdapterAgy, cfg)
+	cp.managedByAgentMgr = d.managedByAgentMgr
+	cp.launchSig = d.launchSig
+	return cp
 }
 
 // NewStreamAcpDriver constructs an AgyAcpDriver bound to pre-existing peerInput/peerOutput streams
@@ -480,6 +502,7 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	} else {
 		cmd = exec.Command(d.cfg.Bin, d.cfg.Args...)
 		setProcessGroup(cmd)
+		cmd.WaitDelay = 300 * time.Millisecond
 		cmd.Env = d.buildEnv()
 		cmd.Stderr = &d.stderrBuf
 
@@ -525,8 +548,10 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	})
 	if err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
 		if cmd != nil {
 			killProcessGroup(cmd)
+			_ = cmd.Wait()
 		}
 		return fmt.Errorf("acp initialize: %w (stderr=%s)", err, strings.TrimSpace(d.stderrBuf.String()))
 	}
@@ -536,6 +561,9 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	d.stdin = stdin
 	d.stdout = stdout
 	d.started = true
+	if initResp.AgentInfo != nil {
+		d.agentVersion = strings.TrimSpace(initResp.AgentInfo.Version)
+	}
 	d.supportsResume = initResp.AgentCapabilities.SessionCapabilities.Resume != nil
 	d.supportsLoad = initResp.AgentCapabilities.LoadSession
 	d.supportsClose = initResp.AgentCapabilities.SessionCapabilities.Close != nil
@@ -595,6 +623,7 @@ func (d *AgyAcpDriver) Close(ctx context.Context) error {
 	stdin := d.stdin
 	d.started = false
 	d.liveSessions = map[acp.SessionId]bool{}
+	d.pendingCommands = map[acp.SessionId][]acp.AvailableCommand{}
 	d.mu.Unlock()
 
 	// Best-effort close all live worker sessions before shutting down frontend process
@@ -799,6 +828,7 @@ func (d *AgyAcpDriver) CloseSession(ctx context.Context, sid acp.SessionId) erro
 	_, err = conn.CloseSession(ctx, acp.CloseSessionRequest{SessionId: sid})
 	d.mu.Lock()
 	delete(d.liveSessions, sid)
+	delete(d.pendingCommands, sid)
 	d.mu.Unlock()
 	return err
 }
@@ -856,11 +886,27 @@ func (b *acpClientBridge) SessionUpdate(ctx context.Context, params acp.SessionN
 	b.driver.mu.Lock()
 	loading := b.driver.loadingSessions[params.SessionId]
 	handler := b.driver.onUpdate
+	if update := params.Update.AvailableCommandsUpdate; update != nil {
+		if loading || handler == nil {
+			b.driver.pendingCommands[params.SessionId] = append([]acp.AvailableCommand(nil), update.AvailableCommands...)
+		} else {
+			delete(b.driver.pendingCommands, params.SessionId)
+		}
+	}
 	b.driver.mu.Unlock()
 	if loading || handler == nil {
 		return nil
 	}
 	return handler(ctx, params)
+}
+
+// TakePendingCommands returns the latest update received before Runner bound the session owner.
+func (d *AgyAcpDriver) TakePendingCommands(sid acp.SessionId) ([]acp.AvailableCommand, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	commands, ok := d.pendingCommands[sid]
+	delete(d.pendingCommands, sid)
+	return commands, ok
 }
 
 func (b *acpClientBridge) RequestPermission(ctx context.Context, params acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {

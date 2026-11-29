@@ -5,6 +5,7 @@ import { Check, ChevronDown, MessageSquare, Pencil, RefreshCw } from 'lucide-rea
 import type {
   AgentModeOption,
   AgentProbe,
+  AgentSlashCommand,
   AnnotationView,
   BoardMemberCursor,
   ContextUsage,
@@ -42,6 +43,7 @@ import {
   probeEfforts,
   probeModels,
   probeModes,
+  resolveModeSelection,
   type PermissionIconKind,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
@@ -50,6 +52,8 @@ import { useImeGuard } from '../lib/ime';
 import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
+import { shouldHideRolloverCommand } from './rolloverHelpers';
 
 export type ComposerIndicatorMode = 'context' | 'quota';
 
@@ -64,6 +68,8 @@ export interface SessionComposerProps {
   openAnnotations?: AnnotationView[];
   runtimeConfig?: Record<string, string>;
   contextUsage?: ContextUsage | null;
+  commands?: AgentSlashCommand[];
+  commandsAdapter?: string;
   indicatorMode?: ComposerIndicatorMode;
   machines?: MachineView[];
   projects?: ProjectView[];
@@ -470,6 +476,7 @@ interface ComposerViewProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   onChange: (value: string) => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+  isImeKeyEvent: (e: React.KeyboardEvent<HTMLTextAreaElement>) => boolean;
   onKeyUp?: () => void;
   onInput?: (e: React.FormEvent<HTMLTextAreaElement>) => void;
   onCompositionStart?: () => void;
@@ -488,6 +495,8 @@ interface ComposerViewProps {
   effectiveAdapter: SessionAdapter | '';
   onAdapterChange: (adapter: SessionAdapter) => void;
   activeProbe?: AgentProbe;
+  commands?: AgentSlashCommand[];
+  hideRolloverCommand?: boolean;
   effectiveModel: string;
   modelChoices: readonly string[];
   onModelChange: (model: string) => void;
@@ -522,6 +531,7 @@ function ComposerView({
   textareaRef,
   onChange,
   onKeyDown,
+  isImeKeyEvent,
   onKeyUp,
   onInput,
   onCompositionStart,
@@ -540,6 +550,8 @@ function ComposerView({
   effectiveAdapter,
   onAdapterChange,
   activeProbe,
+  commands,
+  hideRolloverCommand = false,
   effectiveModel,
   modelChoices,
   onModelChange,
@@ -553,6 +565,45 @@ function ComposerView({
   contextUsage,
   actionSlot,
 }: ComposerViewProps) {
+  const [slashSelected, setSlashSelected] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
+  const slashEnabled = !workerLabel;
+  const slashMatches = slashEnabled
+    ? matchingSlashCommands(value, commands ?? activeProbe?.commands ?? [], { hideRollover: hideRolloverCommand })
+    : [];
+  const showSlash = slashEnabled && slashDismissed !== value && slashMatches.length > 0;
+  const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;
+  useEffect(() => {
+    setSlashSelected((current) =>
+      slashMatches.length === 0 ? 0 : Math.min(current, slashMatches.length - 1),
+    );
+  }, [slashMatches.length]);
+  const selectSlash = (command: AgentSlashCommand) => {
+    onChange(`/${command.name} `);
+    setSlashDismissed(`/${command.name} `);
+    setSlashSelected(0);
+    textareaRef.current?.focus();
+  };
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeKeyEvent(e)) return;
+    if (showSlash) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashSelected((current) => {
+          const base = Math.min(current, slashMatches.length - 1);
+          return (base + (e.key === 'ArrowDown' ? 1 : -1) + slashMatches.length) % slashMatches.length;
+        });
+        return;
+      }
+      if (e.key === 'Escape') { e.preventDefault(); setSlashDismissed(value); return; }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey)) {
+        e.preventDefault();
+        selectSlash(slashMatches[clampedSlashSelected]);
+        return;
+      }
+    }
+    onKeyDown(e);
+  };
   const agentDisplay = effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : '无可用 Agent';
   const modelDisplay = effectiveModel || activeProbe?.defaultModel || '默认模型';
   const effortDisplay = effectiveEffort ? effortLabel(effectiveEffort) : '默认';
@@ -563,6 +614,8 @@ function ComposerView({
       {attachRow}
       {chipsRow}
 
+      {showSlash && <SlashCommandMenu commands={slashMatches} selected={clampedSlashSelected} adapter={effectiveAdapter} onSelect={selectSlash} />}
+
       <textarea
         ref={textareaRef}
         className={standalone ? 'composer-ta-standalone' : 'composer-ta-dock'}
@@ -570,11 +623,11 @@ function ComposerView({
         rows={1}
         autoFocus={autoFocus}
         placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => { setSlashSelected(0); setSlashDismissed(null); onChange(e.target.value); }}
         onInput={onInput}
         onCompositionStart={onCompositionStart}
         onCompositionEnd={onCompositionEnd}
-        onKeyDown={onKeyDown}
+        onKeyDown={handleKeyDown}
         onKeyUp={onKeyUp}
         aria-label="输入"
       />
@@ -734,6 +787,7 @@ function StandaloneComposer(props: StandaloneComposerProps) {
   return (
     <ComposerView
       standalone
+      hideRolloverCommand
       topSlot={props.topSlot}
       chipsRow={
         <>
@@ -756,6 +810,7 @@ function StandaloneComposer(props: StandaloneComposerProps) {
       onCompositionStart={ime.onCompositionStart}
       onCompositionEnd={ime.onCompositionEnd}
       onKeyUp={ime.onKeyUp}
+      isImeKeyEvent={ime.isImeEnter}
       onKeyDown={(e) => {
         if (ime.isImeEnter(e)) return;
         if (e.key === 'Enter' && !e.shiftKey) {
@@ -800,6 +855,8 @@ function SessionComposer({
   openAnnotations = [],
   runtimeConfig,
   contextUsage,
+  commands,
+  commandsAdapter,
   indicatorMode = 'context',
   machines = [],
   projects = [],
@@ -873,17 +930,23 @@ function SessionComposer({
     [machines, machineId, effectiveAdapter],
   );
 
-  const effectiveModel = modelOverride || runtimeConfig?.model || activeProbe?.defaultModel || '';
+  const persistedSameAdapter = effectiveAdapter === taskAdapter;
+  const persistedMode =
+    persistedSameAdapter && !(effectiveAdapter !== 'agy' && isFullBypassMode(runtimeConfig?.mode))
+      ? (runtimeConfig?.mode ?? '')
+      : '';
+  const effectiveModel =
+    modelOverride || (persistedSameAdapter ? runtimeConfig?.model : '') || activeProbe?.defaultModel || '';
   const effectiveEffort =
     effortOverride ||
-    runtimeConfig?.thought_level ||
-    runtimeConfig?.effort ||
-    runtimeConfig?.reasoning_effort ||
+    (persistedSameAdapter
+      ? runtimeConfig?.thought_level || runtimeConfig?.effort || runtimeConfig?.reasoning_effort
+      : '') ||
     activeProbe?.defaultEffort ||
     '';
   const effectiveMode =
     modeOverride ||
-    runtimeConfig?.mode ||
+    persistedMode ||
     defaultModeFor(activeProbe, effectiveAdapter, isPA);
 
   const modelChoices = useMemo(
@@ -1042,14 +1105,15 @@ function SessionComposer({
     onSuccess: (res, v, submitted) => {
       if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
       if (res.pendingInput) remember(`inp:${res.pendingInput.inputId}`, v.message);
-      if (res.pendingInput && v.mode === 'queue') toast('将在下一轮发出');
-      if (v.mode === 'steer') toast('已打断当前轮，优先执行');
+      const isRolloverSwitch = res.rollover?.status === 'switching';
+      if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) toast('将在下一轮发出');
+      if (v.mode === 'steer' && !res.rollover) toast('已打断当前轮，优先执行');
       const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
       if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
         setText('');
         setRefIdsState([]);
         setSiteVerified(false);
-        setModeOverride((cur) => nextModeOverrideAfterSend(cur));
+        setModeOverride((cur) => nextModeOverrideAfterSend(cur, effectiveAdapter));
       }
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
     },
@@ -1320,6 +1384,7 @@ function SessionComposer({
       onCompositionStart={ime.onCompositionStart}
       onCompositionEnd={ime.onCompositionEnd}
       onKeyUp={ime.onKeyUp}
+      isImeKeyEvent={ime.isImeEnter}
       onKeyDown={(e) => {
         if (ime.isImeEnter(e)) return;
         if (e.key === 'Escape' && editing) {
@@ -1356,6 +1421,14 @@ function SessionComposer({
         setModeOverride('');
       }}
       activeProbe={activeProbe}
+      commands={effectiveAdapter === (commandsAdapter || taskAdapter) ? commands : undefined}
+      hideRolloverCommand={shouldHideRolloverCommand({
+        isPA,
+        projectId: task.projectId,
+        preferredAdapter: task.preferredAdapter,
+        effectiveAdapter,
+        archivedAt: task.archivedAt,
+      })}
       effectiveModel={effectiveModel}
       modelChoices={modelChoices}
       onModelChange={setModelOverride}
@@ -1364,7 +1437,9 @@ function SessionComposer({
       onEffortChange={setEffortOverride}
       effectiveMode={effectiveMode}
       modeChoices={modeChoices}
-      onModeChange={setModeOverride}
+      onModeChange={(next) =>
+        setModeOverride(resolveModeSelection(next, persistedMode, activeProbe, effectiveAdapter))
+      }
       indicatorMode={indicatorMode}
       contextUsage={contextUsage}
       actionSlot={renderActionSlot()}

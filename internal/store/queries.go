@@ -650,18 +650,27 @@ func (s *Store) GetTaskTimeline(ctx context.Context, taskID string, beforeSeq in
 		if err := tx.QueryRowContext(ctx, `SELECT desired_config_json FROM tasks WHERE task_id = ?`, taskID).Scan(&cfgRaw); err == nil && cfgRaw.Valid && cfgRaw.String != "" {
 			var m map[string]string
 			if json.Unmarshal([]byte(cfgRaw.String), &m) == nil && len(m) > 0 {
-				resp.RuntimeConfig = m
+				if protocol.IsFullBypassMode(m["mode"]) {
+					if protocol.IsAgyYoloMode(resp.Task.PreferredAdapter, m["mode"]) {
+						m["mode"] = "yolo"
+					} else {
+						delete(m, "mode")
+					}
+				}
+				if len(m) > 0 {
+					resp.RuntimeConfig = m
+				}
 			}
 		}
 
-		// Attempts
+		// Attempts (hide internal rollover :seal / :renew attempts from user-visible timeline turns)
 		aRows, err := tx.QueryContext(ctx, `
 			SELECT attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
 			       part_id, location_id, isolation, folder_changes_json, token_usage_json,
 			       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
 			       state, completion_source, error_code, error_detail, started_at, finished_at
 			FROM attempts
-			WHERE task_id = ?
+			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 			ORDER BY attempt_no ASC
 		`, taskID)
 		if err != nil {
@@ -892,6 +901,33 @@ func (s *Store) GetTaskTimeline(ctx context.Context, taskID string, beforeSeq in
 		// Real ACP context window usage scoped to the task's latest live session.
 		if cu, cuErr := loadTaskLatestContextUsageTx(ctx, tx, taskID); cuErr == nil && cu != nil {
 			resp.ContextUsage = cu
+		}
+		// Linear session rollover summary & full-history run list (independent of 500-event page cap).
+		if ro, roErr := loadTaskRolloverSummaryTx(ctx, tx, taskID); roErr == nil && ro != nil {
+			resp.Rollover = ro
+		}
+		if runs, runErr := loadTaskRolloverRunsTx(ctx, tx, taskID); runErr == nil && len(runs) > 0 {
+			resp.RolloverRuns = runs
+		}
+		// Command discovery must survive timeline pagination and raw-event filtering.
+		var commandsRaw string
+		commandAdapter := resp.Task.PreferredAdapter
+		if len(resp.Attempts) > 0 && resp.Attempts[len(resp.Attempts)-1].Adapter != "" {
+			commandAdapter = resp.Attempts[len(resp.Attempts)-1].Adapter
+		}
+		if commandAdapter == "" {
+			commandAdapter = protocol.AdapterAgy
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM events WHERE task_id = ? AND kind = ? AND actor_id = ? ORDER BY seq DESC LIMIT 1`, taskID, protocol.EventACPCommandsUpdate, commandAdapter).Scan(&commandsRaw); err == nil {
+			var payload struct {
+				Commands []protocol.AgentSlashCommand `json:"commands"`
+			}
+			if json.Unmarshal([]byte(commandsRaw), &payload) == nil {
+				if payload.Commands == nil {
+					payload.Commands = []protocol.AgentSlashCommand{}
+				}
+				resp.Commands = &payload.Commands
+			}
 		}
 		return nil
 	})
@@ -2836,14 +2872,14 @@ func (s *Store) ListEventsPageWithWatched(
 		args = append(args, upToSeq)
 	}
 	if len(watchedAttemptIDs) == 0 {
-		b.WriteString(` AND (visibility != 'raw_acp' OR kind = 'acp.usage')`)
+		b.WriteString(` AND (visibility != 'raw_acp' OR kind IN ('acp.usage', 'acp.commands_update'))`)
 	} else {
 		placeholders := make([]string, len(watchedAttemptIDs))
 		for i, aid := range watchedAttemptIDs {
 			placeholders[i] = "?"
 			args = append(args, aid)
 		}
-		b.WriteString(` AND (visibility != 'raw_acp' OR kind = 'acp.usage' OR (visibility = 'raw_acp' AND attempt_id IN (`)
+		b.WriteString(` AND (visibility != 'raw_acp' OR kind IN ('acp.usage', 'acp.commands_update') OR (visibility = 'raw_acp' AND attempt_id IN (`)
 		b.WriteString(strings.Join(placeholders, ","))
 		b.WriteString(`) AND kind IN ('acp.message_batch', 'acp.thought_batch', 'acp.tool_call', 'acp.tool_call_update')))`)
 	}

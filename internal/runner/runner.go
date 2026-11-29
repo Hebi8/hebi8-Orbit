@@ -50,7 +50,9 @@ type Config struct {
 	OutboxDBPath            string
 	SocketPath              string
 	OrbitBinPath            string
+	Executable              string
 	RunnerVersion           string
+	Restart                 func()
 	SupportedAdapters       []protocol.Adapter
 	MaxLiveWorkers          int
 	Driver                  AcpAdapterDriver
@@ -79,6 +81,7 @@ type sessionSlot struct {
 	adapter              protocol.Adapter
 	driver               AcpAdapterDriver
 	scopedDriver         bool
+	driverSig            string
 	projectEnvHash       string
 	providerSessionID    acp.SessionId
 	sessionOpts          []acp.SessionConfigOption
@@ -114,10 +117,10 @@ type pendingApprovalHandle struct {
 }
 
 type attemptContext struct {
-	mu                      sync.Mutex
-	dispatch                protocol.AttemptDispatchFrame
-	slot                    *sessionSlot
-	driver                  AcpAdapterDriver
+	mu                       sync.Mutex
+	dispatch                 protocol.AttemptDispatchFrame
+	slot                     *sessionSlot
+	driver                   AcpAdapterDriver
 	worktreePath             string
 	baseSHA                  string
 	beforeFolderSnap         *gitops.FolderSnapshot
@@ -125,34 +128,38 @@ type attemptContext struct {
 	concurrentInPlaceOverlap bool
 	performedNonReadOnlyTool bool
 	state                    protocol.AttemptState
-	resumeState             protocol.ResumeState
+	resumeState              protocol.ResumeState
 	providerSessionID        acp.SessionId
 	appliedMode              string
 	promptReturned           bool
-	inFlightPrompts         int
-	lastStopReason          acp.StopReason
-	promptDoneCh            chan struct{}
-	promptDoneOnce          sync.Once
-	hasDelivery             bool
+	inFlightPrompts          int
+	lastStopReason           acp.StopReason
+	usageUpdated             bool
+	commandsMu               sync.Mutex
+	liveCommandsSeen         bool
+	promptDoneCh             chan struct{}
+	promptDoneOnce           sync.Once
+	hasDelivery              bool
 	lastDeliveredFingerprint string
-	finalRequested          bool
-	explicitFinalDeliveryID string
-	finalizing              bool
-	finalized               bool
-	heldResources           []string
-	reservedWorker          bool
-	reservedWorkerAdapter   protocol.Adapter
-	tracker                 *ActiveSwarmTracker
-	pendingApprovals        map[string]*pendingApprovalHandle
-	ackPendingWG            sync.WaitGroup
-	boardQueue              []protocol.BoardMessageDispatchFrame
-	boardDelivered          map[string]bool
-	boardQueuedIDs          map[string]bool
-	boardDraining           bool
-	swarmIdleTimeout        time.Duration
-	swarmIdleTimer          *time.Timer
-	cancelFn                context.CancelFunc
-	doneCh                  chan struct{}
+	finalRequested           bool
+	explicitFinalDeliveryID  string
+	finalizing               bool
+	finalized                bool
+	rolloverPermDenied       bool
+	heldResources            []string
+	reservedWorker           bool
+	reservedWorkerAdapter    protocol.Adapter
+	tracker                  *ActiveSwarmTracker
+	pendingApprovals         map[string]*pendingApprovalHandle
+	ackPendingWG             sync.WaitGroup
+	boardQueue               []protocol.BoardMessageDispatchFrame
+	boardDelivered           map[string]bool
+	boardQueuedIDs           map[string]bool
+	boardDraining            bool
+	swarmIdleTimeout         time.Duration
+	swarmIdleTimer           *time.Timer
+	cancelFn                 context.CancelFunc
+	doneCh                   chan struct{}
 }
 
 type liveSlotMeta struct {
@@ -177,8 +184,12 @@ type Runner struct {
 	drivers        map[protocol.Adapter]AcpAdapterDriver
 	driverBins     map[protocol.Adapter]string
 	retiredDrivers []AcpAdapterDriver
-	driverMu       sync.Mutex
-	driverStarted  map[protocol.Adapter]bool
+	driverMu                   sync.Mutex
+	driverStarted              map[protocol.Adapter]bool
+	agyYoloDriver              AcpAdapterDriver
+	agyYoloStarted             bool
+	onBeforeSweepIdleCloseHook func() // optional test seam for deterministic sweep idle-close race testing
+	onBeforeSweepCloseHook     func() // optional test seam for deterministic sweep race testing
 	supportedAdps  []protocol.Adapter
 	agentMgr       *AgentManager
 	quotaCollector *QuotaCollector
@@ -195,11 +206,13 @@ type Runner struct {
 	slotMeta          map[string]liveSlotMeta
 	attempts          map[string]*attemptContext
 	sessionOwner      map[acp.SessionId]string
+	usageBySession    map[acp.SessionId]int64
+	pendingCommands   map[acp.SessionId][]acp.AvailableCommand
 	delegateTokens    map[string]*delegateTokenEntry
-	resourceLocks     map[string]string                   // resourceName -> attemptID
+	resourceLocks     map[string]string                     // resourceName -> attemptID
 	inPlaceActive     map[string]map[string]*attemptContext // canonical in-place dir -> attemptID -> attemptContext
-	cancelledAttempts map[string]bool                     // B10: attemptID cancelled before/during dispatch
-	reservedWorkers   int               // S1: atomic hard-cap reservation for global MaxLiveWorkers
+	cancelledAttempts map[string]bool                       // B10: attemptID cancelled before/during dispatch
+	reservedWorkers   int                                   // S1: atomic hard-cap reservation for global MaxLiveWorkers
 	reservedByAdapter map[protocol.Adapter]int
 
 	connMu   sync.Mutex
@@ -262,6 +275,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 	if cfg.RunnerVersion == "" {
 		cfg.RunnerVersion = "0.2.0"
 	}
+	cfg.Executable = resolveRunnerExecutable(cfg.Executable)
 	if cfg.ConfigApplyTimeout <= 0 {
 		cfg.ConfigApplyTimeout = 10 * time.Second
 	}
@@ -333,6 +347,8 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		slotMeta:          map[string]liveSlotMeta{},
 		attempts:          map[string]*attemptContext{},
 		sessionOwner:      map[acp.SessionId]string{},
+		usageBySession:    map[acp.SessionId]int64{},
+		pendingCommands:   map[acp.SessionId][]acp.AvailableCommand{},
 		delegateTokens:    map[string]*delegateTokenEntry{},
 		resourceLocks:     map[string]string{},
 		cancelledAttempts: map[string]bool{},
@@ -398,28 +414,371 @@ func (r *Runner) driverFor(adapter protocol.Adapter) (AcpAdapterDriver, error) {
 	return nil, fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
 }
 
+func (r *Runner) driverForSession(adapter protocol.Adapter, sid acp.SessionId) (AcpAdapterDriver, error) {
+	if sid != "" {
+		r.driverMu.Lock()
+		var candidates []AcpAdapterDriver
+		if adapter == protocol.AdapterAgy && r.agyYoloDriver != nil {
+			candidates = append(candidates, r.agyYoloDriver)
+		}
+		for _, drv := range r.retiredDrivers {
+			if drv != nil {
+				candidates = append(candidates, drv)
+			}
+		}
+		r.driverMu.Unlock()
+		for _, drv := range candidates {
+			if drv.IsSessionLiveInMemory(sid) {
+				return drv, nil
+			}
+		}
+	}
+	return r.driverFor(adapter)
+}
+
+func isAgentManagerDriver(drv AcpAdapterDriver) bool {
+	d, ok := drv.(*AgyAcpDriver)
+	return ok && d != nil && d.managedByAgentMgr
+}
+
+func driverBinPath(drv AcpAdapterDriver, sig string) string {
+	if d, ok := drv.(*AgyAcpDriver); ok && d != nil && strings.TrimSpace(d.cfg.Bin) != "" {
+		return d.cfg.Bin
+	}
+	if sig != "" {
+		if idx := strings.IndexByte(sig, 0); idx > 0 {
+			return sig[:idx]
+		}
+	}
+	return ""
+}
+
+func extractForkExecTarget(lowMsg string) (string, bool) {
+	const marker = "fork/exec "
+	idx := strings.Index(lowMsg, marker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := lowMsg[idx+len(marker):]
+	if sep := strings.Index(rest, ": "); sep >= 0 {
+		rest = rest[:sep]
+	} else if sep := strings.IndexAny(rest, "\r\n\"'}"); sep >= 0 {
+		rest = rest[:sep]
+	}
+	target := strings.TrimSpace(strings.Trim(rest, `"'`))
+	if target == "" {
+		return "", false
+	}
+	return target, true
+}
+
+func targetMatchesAdapterExecutable(lowTarget, binPath string, allowBasenameMatch bool) bool {
+	if lowTarget == "" {
+		return false
+	}
+	if strings.Contains(lowTarget, "(deleted)") {
+		return true
+	}
+	if binPath == "" {
+		return false
+	}
+	candidates := []string{filepath.Clean(binPath)}
+	if target, err := filepath.EvalSymlinks(binPath); err == nil && target != "" && target != candidates[0] {
+		candidates = append(candidates, target)
+	}
+	cleanTarget := strings.TrimSpace(strings.TrimSuffix(lowTarget, "(deleted)"))
+	targetBase := strings.ToLower(filepath.Base(cleanTarget))
+	for _, cand := range candidates {
+		lowCand := strings.ToLower(cand)
+		if lowCand == "" {
+			continue
+		}
+		if cleanTarget == lowCand || strings.HasPrefix(cleanTarget, lowCand+".") {
+			return true
+		}
+		if allowBasenameMatch {
+			candBase := strings.ToLower(filepath.Base(lowCand))
+			if candBase != "" && (targetBase == candBase || strings.HasPrefix(targetBase, candBase+".")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isStaleExecutableSessionError reports whether an ACP session open/resume/load error
+// clearly indicates a long-lived upstream ACP binary failed to spawn a worker because its
+// own executable was atomically replaced/unlinked on disk (avoiding unrelated tool/hook ENOENTs).
+func isStaleExecutableSessionError(err error, binPath string) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	hasMissing := strings.Contains(msg, "no such file or directory") ||
+		strings.Contains(msg, "(deleted)") ||
+		strings.Contains(msg, "enoent") ||
+		strings.Contains(msg, "cannot find the file")
+	hasStartingWorker := strings.Contains(msg, "starting worker")
+	if target, hasForkExec := extractForkExecTarget(msg); hasForkExec {
+		if !hasMissing {
+			return false
+		}
+		return targetMatchesAdapterExecutable(target, binPath, hasStartingWorker)
+	}
+	if hasStartingWorker {
+		return hasMissing || strings.Contains(msg, "deleted")
+	}
+	return false
+}
+
+func (r *Runner) driverSigLocked(adapter protocol.Adapter, drv AcpAdapterDriver) string {
+	if sig := r.driverBins[adapter]; sig != "" {
+		return sig
+	}
+	if d, ok := drv.(*AgyAcpDriver); ok && d != nil && d.launchSig != "" {
+		return d.launchSig
+	}
+	return ""
+}
+
+// refreshDriverIfStaleLocked checks whether the adapter's current on-disk launch signature
+// changed vs the recorded/managed driver signature. When changed, it smoothly retires the
+// old standard (and for agy, YOLO) driver and swaps in a freshly built driver without
+// starting it yet. Caller must hold r.driverMu.
+func (r *Runner) refreshDriverIfStaleLocked(adapter protocol.Adapter) bool {
+	if r.agentMgr == nil {
+		return false
+	}
+	curDrv := r.drivers[adapter]
+	if curDrv == nil {
+		return false
+	}
+	existingSig, hasSig := r.driverBins[adapter]
+	managed := hasSig && existingSig != ""
+	if !managed {
+		if d, ok := curDrv.(*AgyAcpDriver); ok && d != nil && d.managedByAgentMgr {
+			managed = true
+			existingSig = d.launchSig
+		}
+	}
+	if !managed {
+		return false
+	}
+	curSig, ok := r.agentMgr.DriverSignatureFor(adapter)
+	if !ok || curSig == "" {
+		return false
+	}
+	if curSig == existingSig {
+		if !hasSig {
+			r.driverBins[adapter] = existingSig
+		}
+		return false
+	}
+	newDrv, newSig, built := r.agentMgr.BuildDriverFor(adapter)
+	if !built || newDrv == nil || newSig == "" || newSig == existingSig {
+		return false
+	}
+	retired := false
+	if adapter == protocol.AdapterAgy {
+		if r.retireAgyYoloLocked() {
+			retired = true
+		}
+	}
+	if r.driverStarted[adapter] {
+		r.retiredDrivers = append(r.retiredDrivers, curDrv)
+		retired = true
+	}
+	r.drivers[adapter] = newDrv
+	r.driverBins[adapter] = newSig
+	delete(r.driverStarted, adapter)
+	return retired
+}
+
 func (r *Runner) ensureDriverStarted(ctx context.Context, adapter protocol.Adapter) (AcpAdapterDriver, error) {
+	drv, _, _, err := r.ensureDriverStartedInternal(ctx, adapter, true)
+	return drv, err
+}
+
+func (r *Runner) ensureDriverStartedInternal(ctx context.Context, adapter protocol.Adapter, sweep bool) (drv AcpAdapterDriver, sig string, retired bool, err error) {
 	if adapter == "" {
 		adapter = protocol.AdapterAgy
 	}
 	r.driverMu.Lock()
-	defer r.driverMu.Unlock()
-	drv, ok := r.drivers[adapter]
-	if !ok || drv == nil {
-		return nil, fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
+	defer func() {
+		r.driverMu.Unlock()
+		if sweep && retired {
+			r.sweepRetiredDrivers()
+		}
+	}()
+	if r.drivers[adapter] == nil {
+		return nil, "", false, fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
+	}
+	retired = r.refreshDriverIfStaleLocked(adapter)
+	drv = r.drivers[adapter]
+	sig = r.driverSigLocked(adapter, drv)
+	if adapter == protocol.AdapterAgy && agyDriverSkipsPermissions(drv) {
+		return nil, "", retired, errors.New("standard agy driver must not start with skip-permissions flag")
 	}
 	if r.driverStarted[adapter] {
-		return drv, nil
+		return drv, sig, retired, nil
 	}
 	startCtx := r.runCtx
 	if startCtx == nil {
 		startCtx = ctx
 	}
 	if err := drv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
-		return nil, fmt.Errorf("start %s acp driver: %w", adapter, err)
+		return nil, "", retired, fmt.Errorf("start %s acp driver: %w", adapter, err)
 	}
 	r.driverStarted[adapter] = true
-	return drv, nil
+	return drv, sig, retired, nil
+}
+
+func (r *Runner) ensureAgyYoloDriverStarted(ctx context.Context) (AcpAdapterDriver, error) {
+	drv, _, _, err := r.ensureAgyYoloDriverStartedInternal(ctx, true)
+	return drv, err
+}
+
+func (r *Runner) ensureAgyYoloDriverStartedInternal(ctx context.Context, sweep bool) (drv AcpAdapterDriver, sig string, retired bool, err error) {
+	r.driverMu.Lock()
+	defer func() {
+		r.driverMu.Unlock()
+		if sweep && retired {
+			r.sweepRetiredDrivers()
+		}
+	}()
+	if r.drivers[protocol.AdapterAgy] == nil {
+		return nil, "", false, fmt.Errorf("adapter %q is not configured or disabled on runner %s", protocol.AdapterAgy, r.cfg.MachineID)
+	}
+	retired = r.refreshDriverIfStaleLocked(protocol.AdapterAgy)
+	created := false
+	if r.agyYoloDriver == nil {
+		base, ok := r.drivers[protocol.AdapterAgy].(*AgyAcpDriver)
+		if !ok || base.skipsPermissions() {
+			return nil, "", retired, errors.New("standard agy driver is unavailable for YOLO isolation")
+		}
+		r.agyYoloDriver = base.yoloCopy()
+		created = true
+	}
+	if !r.agyYoloStarted {
+		startCtx := r.runCtx
+		if startCtx == nil {
+			startCtx = ctx
+		}
+		if err := r.agyYoloDriver.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+			if created {
+				r.agyYoloDriver = nil
+			}
+			return nil, "", retired, fmt.Errorf("start agy YOLO acp driver: %w", err)
+		}
+		r.agyYoloStarted = true
+	}
+	sig = r.driverSigLocked(protocol.AdapterAgy, r.agyYoloDriver)
+	return r.agyYoloDriver, sig, retired, nil
+}
+
+// replaceStaleSharedDriverNoSweep retires staleDrv (if it is still active), builds a fresh
+// driver from r.agentMgr, and starts it. Caller holds slot.mu and MUST sweep retired drivers
+// after unlocking slot.mu.
+func (r *Runner) replaceStaleSharedDriverNoSweep(ctx context.Context, adapter protocol.Adapter, wantsAgyYolo bool, staleDrv AcpAdapterDriver) (drv AcpAdapterDriver, sig string, retired bool, err error) {
+	if adapter == "" {
+		adapter = protocol.AdapterAgy
+	}
+	if r.agentMgr == nil {
+		return nil, "", false, errors.New("agent manager unavailable for driver rebuild")
+	}
+	r.driverMu.Lock()
+	defer r.driverMu.Unlock()
+
+	if wantsAgyYolo {
+		if r.agyYoloDriver == staleDrv {
+			newBase, newSig, built := r.agentMgr.BuildDriverFor(protocol.AdapterAgy)
+			if !built || newBase == nil {
+				return nil, "", false, fmt.Errorf("adapter %q is not configured or disabled on runner %s", protocol.AdapterAgy, r.cfg.MachineID)
+			}
+			if r.retireAgyYoloLocked() {
+				retired = true
+			}
+			if oldStd := r.drivers[protocol.AdapterAgy]; oldStd != nil && r.driverStarted[protocol.AdapterAgy] {
+				r.retiredDrivers = append(r.retiredDrivers, oldStd)
+				retired = true
+			}
+			r.drivers[protocol.AdapterAgy] = newBase
+			r.driverBins[protocol.AdapterAgy] = newSig
+			delete(r.driverStarted, protocol.AdapterAgy)
+		} else if r.refreshDriverIfStaleLocked(protocol.AdapterAgy) {
+			retired = true
+		}
+
+		if r.drivers[protocol.AdapterAgy] == nil {
+			return nil, "", retired, fmt.Errorf("adapter %q is not configured or disabled on runner %s", protocol.AdapterAgy, r.cfg.MachineID)
+		}
+		created := false
+		if r.agyYoloDriver == nil {
+			base, ok := r.drivers[protocol.AdapterAgy].(*AgyAcpDriver)
+			if !ok || base.skipsPermissions() {
+				return nil, "", retired, errors.New("standard agy driver is unavailable for YOLO isolation")
+			}
+			r.agyYoloDriver = base.yoloCopy()
+			created = true
+		}
+		if !r.agyYoloStarted {
+			startCtx := r.runCtx
+			if startCtx == nil {
+				startCtx = ctx
+			}
+			if err := r.agyYoloDriver.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+				if created {
+					r.agyYoloDriver = nil
+				}
+				return nil, "", retired, fmt.Errorf("start agy YOLO acp driver: %w", err)
+			}
+			r.agyYoloStarted = true
+		}
+		return r.agyYoloDriver, r.driverSigLocked(protocol.AdapterAgy, r.agyYoloDriver), retired, nil
+	}
+
+	if r.drivers[adapter] == staleDrv {
+		newDrv, newSig, built := r.agentMgr.BuildDriverFor(adapter)
+		if !built || newDrv == nil {
+			return nil, "", false, fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
+		}
+		if adapter == protocol.AdapterAgy {
+			if r.retireAgyYoloLocked() {
+				retired = true
+			}
+		}
+		if r.driverStarted[adapter] && staleDrv != nil {
+			r.retiredDrivers = append(r.retiredDrivers, staleDrv)
+			retired = true
+		}
+		r.drivers[adapter] = newDrv
+		r.driverBins[adapter] = newSig
+		delete(r.driverStarted, adapter)
+	} else if r.refreshDriverIfStaleLocked(adapter) {
+		retired = true
+	}
+
+	curDrv := r.drivers[adapter]
+	if curDrv == nil {
+		return nil, "", retired, fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
+	}
+	if adapter == protocol.AdapterAgy && agyDriverSkipsPermissions(curDrv) {
+		return nil, "", retired, errors.New("standard agy driver must not start with skip-permissions flag")
+	}
+	if !r.driverStarted[adapter] {
+		startCtx := r.runCtx
+		if startCtx == nil {
+			startCtx = ctx
+		}
+		if err := curDrv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+			return nil, "", retired, fmt.Errorf("start %s acp driver: %w", adapter, err)
+		}
+		r.driverStarted[adapter] = true
+	}
+	return curDrv, r.driverSigLocked(adapter, curDrv), retired, nil
 }
 
 // syncDriversFromAgentManager refreshes configured drivers and ready adapters from AgentManager probes
@@ -432,6 +791,41 @@ func (r *Runner) syncDriversFromAgentManager(probes []protocol.AgentProbe) {
 	r.driverMu.Lock()
 	for _, p := range probes {
 		if !p.Enabled || p.State != protocol.AgentStateReady {
+			// Guard against transient ENOENT during periodic ProbeAllWithRev (e.g. mid-atomic-update):
+			// if the adapter is enabled, already has an active driver with a recorded signature, and the
+			// executable is back on disk now, keep (same sig) or rotate (new sig) instead of wiping it.
+			transientMissing := p.Enabled &&
+				(p.State == protocol.AgentStateNotInstalled || p.HintCode == "bin_not_found" || p.State == protocol.AgentStateMissingBridge) &&
+				r.drivers[p.Adapter] != nil &&
+				r.driverBins[p.Adapter] != ""
+			if transientMissing {
+				if curSig, ok := r.agentMgr.DriverSignatureFor(p.Adapter); ok && curSig != "" {
+					ready = append(ready, p.Adapter)
+					if curSig == r.driverBins[p.Adapter] {
+						continue
+					}
+					if drv, sig, built := r.agentMgr.BuildDriverFor(p.Adapter); built && drv != nil && sig != "" {
+						if sig == r.driverBins[p.Adapter] {
+							continue
+						}
+						if p.Adapter == protocol.AdapterAgy {
+							r.retireAgyYoloLocked()
+						}
+						if oldDrv := r.drivers[p.Adapter]; oldDrv != nil && r.driverStarted[p.Adapter] {
+							r.retiredDrivers = append(r.retiredDrivers, oldDrv)
+						}
+						r.drivers[p.Adapter] = drv
+						r.driverBins[p.Adapter] = sig
+						delete(r.driverStarted, p.Adapter)
+						continue
+					}
+					continue
+				}
+			}
+
+			if p.Adapter == protocol.AdapterAgy {
+				r.retireAgyYoloLocked()
+			}
 			// Refuse future dispatches for disabled/unready adapters while leaving in-flight sessions undisturbed.
 			if oldDrv := r.drivers[p.Adapter]; oldDrv != nil && r.driverStarted[p.Adapter] {
 				r.retiredDrivers = append(r.retiredDrivers, oldDrv)
@@ -445,6 +839,9 @@ func (r *Runner) syncDriversFromAgentManager(probes []protocol.AgentProbe) {
 		if drv, sig, ok := r.agentMgr.BuildDriverFor(p.Adapter); ok {
 			if existingSig, has := r.driverBins[p.Adapter]; has && existingSig == sig && r.drivers[p.Adapter] != nil {
 				continue
+			}
+			if p.Adapter == protocol.AdapterAgy {
+				r.retireAgyYoloLocked()
 			}
 			if oldDrv := r.drivers[p.Adapter]; oldDrv != nil && r.driverStarted[p.Adapter] {
 				r.retiredDrivers = append(r.retiredDrivers, oldDrv)
@@ -460,18 +857,93 @@ func (r *Runner) syncDriversFromAgentManager(probes []protocol.AgentProbe) {
 	r.sweepRetiredDrivers()
 }
 
+func (r *Runner) retireAgyYoloLocked() bool {
+	retired := false
+	if r.agyYoloStarted && r.agyYoloDriver != nil {
+		r.retiredDrivers = append(r.retiredDrivers, r.agyYoloDriver)
+		retired = true
+	}
+	r.agyYoloDriver = nil
+	r.agyYoloStarted = false
+	return retired
+}
+
 func (r *Runner) sweepRetiredDrivers() {
 	r.driverMu.Lock()
-	hasRetired := len(r.retiredDrivers) > 0
-	r.driverMu.Unlock()
-	if !hasRetired {
+	if len(r.retiredDrivers) == 0 {
+		r.driverMu.Unlock()
 		return
+	}
+	retiredSet := make(map[AcpAdapterDriver]bool, len(r.retiredDrivers))
+	for _, drv := range r.retiredDrivers {
+		if drv != nil {
+			retiredSet[drv] = true
+		}
+	}
+	r.driverMu.Unlock()
+
+	// Close any idle live sessions still pinned to a retired driver (standard or YOLO)
+	// before checking active usage so replaced drivers don't stay alive indefinitely.
+	// Never close a session while any unfinalized attempt still owns it (including the
+	// post-prompt window before swarm_monitoring or finalization completes).
+	r.mu.Lock()
+	sessions := make([]*sessionSlot, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		sessions = append(sessions, s)
+	}
+	activeAttempts := make([]*attemptContext, 0, len(r.attempts))
+	for _, a := range r.attempts {
+		activeAttempts = append(activeAttempts, a)
+	}
+	r.mu.Unlock()
+
+	busySessions := map[string]bool{}
+	for _, a := range activeAttempts {
+		a.mu.Lock()
+		active := !a.finalized
+		wbID := a.dispatch.WBSessionID
+		if wbID == "" && a.slot != nil {
+			wbID = a.slot.wbSessionID
+		}
+		a.mu.Unlock()
+		if active && wbID != "" {
+			busySessions[wbID] = true
+		}
+	}
+
+	type idleRetiredCandidate struct {
+		wbSessionID string
+		driver      AcpAdapterDriver
+		sid         acp.SessionId
+	}
+	var idleRetired []idleRetiredCandidate
+	for _, s := range sessions {
+		if busySessions[s.wbSessionID] {
+			continue
+		}
+		s.mu.Lock()
+		if s.driver != nil && retiredSet[s.driver] && !s.inFlightPrompt && s.runtimeState == protocol.SessionLive && s.providerSessionID != "" {
+			idleRetired = append(idleRetired, idleRetiredCandidate{
+				wbSessionID: s.wbSessionID,
+				driver:      s.driver,
+				sid:         s.providerSessionID,
+			})
+		}
+		s.mu.Unlock()
+	}
+	if r.onBeforeSweepIdleCloseHook != nil {
+		r.onBeforeSweepIdleCloseHook()
+	}
+	for _, cand := range idleRetired {
+		cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = r.closeSessionSafelyForExpected(cctx, cand.wbSessionID, cand.driver, cand.sid, false)
+		cancel()
 	}
 
 	// Snapshot sessions & attempts under r.mu, then inspect slot/attempt locks OUTSIDE r.mu
 	// to strictly preserve lock ordering (slot.mu / att.mu -> r.mu) and avoid ABBA deadlocks.
 	r.mu.Lock()
-	sessions := make([]*sessionSlot, 0, len(r.sessions))
+	sessions = make([]*sessionSlot, 0, len(r.sessions))
 	for _, s := range r.sessions {
 		sessions = append(sessions, s)
 	}
@@ -497,6 +969,10 @@ func (r *Runner) sweepRetiredDrivers() {
 		a.mu.Unlock()
 	}
 
+	if r.onBeforeSweepCloseHook != nil {
+		r.onBeforeSweepCloseHook()
+	}
+
 	r.driverMu.Lock()
 	var toClose []AcpAdapterDriver
 	keep := r.retiredDrivers[:0]
@@ -504,7 +980,10 @@ func (r *Runner) sweepRetiredDrivers() {
 		if drv == nil {
 			continue
 		}
-		if inUse[drv] {
+		// Only evaluate drivers that were already retired BEFORE inUse was snapshotted;
+		// keep any drivers appended concurrently for the next sweep so an active newly-retired
+		// driver is never closed against a stale inUse snapshot.
+		if !retiredSet[drv] || inUse[drv] {
 			keep = append(keep, drv)
 		} else {
 			toClose = append(toClose, drv)
@@ -580,6 +1059,12 @@ func (r *Runner) closeAllDrivers(ctx context.Context) error {
 	r.driverMu.Lock()
 	toClose := make([]AcpAdapterDriver, 0, len(r.driverStarted))
 	seen := map[AcpAdapterDriver]bool{}
+	if r.agyYoloStarted && r.agyYoloDriver != nil {
+		seen[r.agyYoloDriver] = true
+		toClose = append(toClose, r.agyYoloDriver)
+	}
+	r.agyYoloDriver = nil
+	r.agyYoloStarted = false
 	for adp, started := range r.driverStarted {
 		if !started {
 			continue
@@ -615,6 +1100,7 @@ func (r *Runner) closeAllDrivers(ctx context.Context) error {
 			}
 			slot.driver = nil
 			slot.scopedDriver = false
+			slot.driverSig = ""
 			slot.projectEnvHash = ""
 		}
 		slot.mu.Unlock()
@@ -806,6 +1292,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	})
 
 	// 2. Acquire explicitly configured exclusive machine resources atomically in lexicographical order
+	isInternalRollover := dispatch.TriggerKind.IsInternalRollover()
 	isInPlace := dispatch.IsPlainFolder || dispatch.Isolation == protocol.IsolationInPlace
 	reqResources := append([]string(nil), dispatch.RequiredResources...)
 	if len(reqResources) > 0 {
@@ -880,7 +1367,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		return
 	}
 	var beforeSnap *gitops.FolderSnapshot
-	if isInPlace {
+	if isInPlace && !isInternalRollover {
 		r.registerInPlaceAttempt(att, worktreePath)
 		defer r.unregisterInPlaceAttempt(att)
 		if snap, snapErr := gitops.CaptureFolderSnapshot(worktreePath); snapErr == nil {
@@ -898,6 +1385,11 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if wbSessionID == "" {
 		wbSessionID = "ses_" + dispatch.AttemptID
 	}
+	if dispatch.ForceNewProviderSession {
+		// Detach/close any existing session on wbSessionID BEFORE worker slot reservation
+		// so MaxLiveWorkers==1 does not deadlock against the session being replaced.
+		_, _ = r.CloseSessionSafely(ctx, wbSessionID)
+	}
 	// S1: Atomically enforce effective MaxLiveWorkers hard cap (per-agent setting or runner config).
 	if r.effectiveMaxLiveWorkers(dispatch.Adapter) > 0 {
 		if err := r.reserveLiveWorkerSlot(ctx, att, wbSessionID); err != nil {
@@ -912,12 +1404,14 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	slot := r.getOrCreateSessionSlot(wbSessionID)
 
 	slot.mu.Lock()
-	sid, promptText, err := r.ensureSessionReadyLocked(ctx, att, slot)
+	sid, promptText, needsRetiredSweep, restoreThoughtOptID, restoreThoughtOptVal, err := r.ensureSessionReadyLocked(ctx, att, slot)
 	if err != nil {
 		slot.runtimeState = protocol.SessionDead
 		slot.orbitMCPAttached = false
 		r.revokeSessionDelegateTokenLocked(slot)
+		r.syncSlotMetaLocked(slot)
 		slot.mu.Unlock()
+		r.sweepRetiredDrivers()
 		r.releaseWorkerReservation(att)
 		errCode := "SESSION_PREPARE_FAILED"
 		if strings.Contains(err.Error(), "CONFIG_APPLY_FAILED") {
@@ -949,9 +1443,28 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	att.providerSessionID = sid
 	att.inFlightPrompts++
 	att.promptReturned = false
+	att.usageUpdated = false
+	drv := att.driver
 	att.mu.Unlock()
 
+	// Drain any commands buffered during LoadSession before checking r.pendingCommands and binding sessionOwner.
+	var startupCmds []acp.AvailableCommand
+	hasStartupCmds := false
+	if source, ok := drv.(interface {
+		TakePendingCommands(acp.SessionId) ([]acp.AvailableCommand, bool)
+	}); ok {
+		if cmds, found := source.TakePendingCommands(sid); found {
+			startupCmds = cmds
+			hasStartupCmds = true
+		}
+	}
+
 	r.mu.Lock()
+	if pending, ok := r.pendingCommands[sid]; ok {
+		startupCmds = pending
+		hasStartupCmds = true
+		delete(r.pendingCommands, sid)
+	}
 	r.sessionOwner[sid] = dispatch.AttemptID
 	r.slotMeta[wbSessionID] = liveSlotMeta{
 		adapter:    slot.adapter,
@@ -962,6 +1475,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 	r.mu.Unlock()
 	slot.mu.Unlock()
+	if needsRetiredSweep {
+		r.sweepRetiredDrivers()
+	}
 	// Session is now live and counted under slotMeta -> release pre-creation reservation
 	r.releaseWorkerReservation(att)
 
@@ -973,19 +1489,63 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		"baseSha":           baseSHA,
 	})
 
-	att.mu.Lock()
-	drv := att.driver
-	att.mu.Unlock()
+	if hasStartupCmds {
+		att.commandsMu.Lock()
+		if !att.liveCommandsSeen {
+			r.emitCommandsUpdateLocked(dispatch.AttemptID, dispatch.LeaseToken, dispatch.Adapter, startupCmds)
+		}
+		att.commandsMu.Unlock()
+	}
 	var drvErr error
 	if drv == nil {
-		drv, drvErr = r.driverFor(dispatch.Adapter)
+		drv, drvErr = r.driverForSession(dispatch.Adapter, sid)
 	}
 	var promptResp acp.PromptResponse
 	var promptErr error
+	explicitCompact := !isInternalRollover && isExplicitCompactPrompt(dispatch.Prompt)
+	r.mu.Lock()
+	usedBefore, hasUsedBefore := r.usageBySession[sid]
+	r.mu.Unlock()
 	if drvErr != nil {
 		promptErr = drvErr
 	} else {
 		promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
+		if restoreThoughtOptID != "" && restoreThoughtOptVal != "" && r.runCtx.Err() == nil {
+			rctx, rcancel := context.WithTimeout(r.runCtx, r.cfg.ConfigApplyTimeout)
+			if resp, rErr := drv.SetConfigOption(rctx, sid, restoreThoughtOptID, restoreThoughtOptVal); rErr == nil && len(resp.ConfigOptions) > 0 {
+				slot.mu.Lock()
+				if slot.providerSessionID == sid {
+					slot.sessionOpts = resp.ConfigOptions
+				}
+				slot.mu.Unlock()
+			}
+			rcancel()
+		}
+	}
+	if explicitCompact {
+		completed := promptErr == nil && (promptResp.StopReason == acp.StopReasonEndTurn || promptResp.StopReason == "")
+		status, summary := "completed", "上下文压缩已完成"
+		if !completed {
+			status, summary = "failed", "上下文压缩未完成"
+		}
+		payload := map[string]any{"status": status, "summary": summary, "adapter": string(dispatch.Adapter)}
+		if hasUsedBefore {
+			payload["usedBefore"] = usedBefore
+		}
+		r.mu.Lock()
+		usedAfter, hasUsedAfter := r.usageBySession[sid]
+		r.mu.Unlock()
+		att.mu.Lock()
+		usageUpdated := att.usageUpdated
+		att.mu.Unlock()
+		if hasUsedAfter && usageUpdated {
+			payload["usedAfter"] = usedAfter
+		}
+		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		_, _ = r.enqueueOutbox(r.runCtx, dispatch.AttemptID, dispatch.LeaseToken, protocol.OutboxFrameEvents, map[string]any{
+			"kind": string(protocol.EventACPCompactDone), "visibility": string(protocol.VisibilityTimeline),
+			"actorKind": string(protocol.ActorAgent), "actorId": string(dispatch.Adapter), "payload": payload,
+		})
 	}
 
 	// B2: Only clear slot.inFlightPrompt if THIS attempt still owns the in-flight prompt!
@@ -1012,6 +1572,21 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	att.promptDoneOnce.Do(func() { close(att.promptDoneCh) })
 
 	if alreadyFinal {
+		return
+	}
+
+	// P1 #8: Hidden internal rollover turns MUST fail cleanly if they attempted to request tool permission,
+	// even if the ACP driver swallowed cancellation and returned end_turn.
+	att.mu.Lock()
+	rolloverPermDenied := att.rolloverPermDenied
+	att.mu.Unlock()
+	if rolloverPermDenied {
+		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
+			"state":       string(protocol.AttemptFailed),
+			"errorCode":   "ROLLOVER_PERMISSION_DENIED",
+			"errorDetail": "internal rollover turn requested tool permission; aborted for safe fallback",
+		})
 		return
 	}
 
@@ -1120,7 +1695,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 
 	// 6. Spike Boundary #1: Check if native Swarm workers are still active after end_turn
-	if att.tracker.HasActiveWorkers() {
+	if !isInternalRollover && att.tracker.HasActiveWorkers() {
 		r.setAttemptState(att, protocol.AttemptSwarmMonitoring, map[string]any{
 			"state":         string(protocol.AttemptSwarmMonitoring),
 			"activeWorkers": att.tracker.ActiveWorkerNames(),
@@ -1142,7 +1717,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	// a checkpoint delivery whenever files changed vs baseSHA — including follow-up edits made
 	// AFTER an earlier mid-turn `orbit deliver`. Never treat worktree check failures as clean!
 	autoDeliveryID := ""
-	if !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != "" {
+	if !isInternalRollover && !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != "" {
 		if hasPendingFinal, err := r.outbox.HasUnemittedFinalDelivery(ctx, dispatch.AttemptID); err == nil && hasPendingFinal {
 			go r.retryPendingDeliveries(r.runCtx)
 			<-ctx.Done()
@@ -1280,7 +1855,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if autoDeliveryID != "" {
 		payload["deliveryId"] = autoDeliveryID
 	}
-	if isInPlace {
+	if !isInternalRollover && isInPlace {
 		att.mu.Lock()
 		bSnap := att.beforeFolderSnap
 		wt := att.worktreePath
@@ -1352,6 +1927,7 @@ func (r *Runner) isolateAndCloseSession(slot *sessionSlot, sid acp.SessionId) {
 		isScoped = slot.scopedDriver
 		slot.driver = nil
 		slot.scopedDriver = false
+		slot.driverSig = ""
 		slot.projectEnvHash = ""
 		slot.sessionOpts = nil
 		slot.sessionModes = nil
@@ -1363,9 +1939,12 @@ func (r *Runner) isolateAndCloseSession(slot *sessionSlot, sid acp.SessionId) {
 		slot.mu.Unlock()
 	}
 	if sid != "" {
+		r.mu.Lock()
+		delete(r.pendingCommands, sid)
+		r.mu.Unlock()
 		drv := pinnedDrv
 		if drv == nil {
-			drv, _ = r.driverFor(adapter)
+			drv, _ = r.driverForSession(adapter, sid)
 		}
 		if drv != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1534,9 +2113,12 @@ func (r *Runner) reserveLiveWorkerSlot(ctx context.Context, att *attemptContext,
 
 // ensureSessionReadyLocked implements Spike Boundary #2 verbatim:
 // - Hard check: reuse requires same machine, same adapter, unlocked slot, and expectedSessionCwd == worktreePath.
+// - On ForceNewProviderSession: detach/close any existing session on slot and force a fresh NewSession.
 // - On cold restore: ResumeSession (0 replay) -> LoadSession (swallow replay) -> NewSession.
 // - IRON LAW: Always calls SetConfigOption per desired option with 10s timeout and verifies currentValue!
-func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptContext, slot *sessionSlot) (acp.SessionId, string, error) {
+// - TemporaryThoughtLevel applies for this attempt only without mutating DesiredConfig, returning optional
+//   (restoreThoughtOptID, restoreThoughtOptVal) to restore after Prompt returns.
+func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptContext, slot *sessionSlot) (acp.SessionId, string, bool, string, string, error) {
 	d := att.dispatch
 	adapter := d.Adapter
 	if adapter == "" {
@@ -1552,10 +2134,21 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		expectedSID = slot.providerSessionID
 		expectedCWD = slot.cwd
 	}
+	if d.ForceNewProviderSession {
+		expectedSID = ""
+		expectedCWD = ""
+	}
 
 	desiredEnvHash := hashProjectEnv(d.ProjectEnv)
+	wantsAgyYolo := protocol.IsAgyYoloMode(adapter, d.DesiredConfig["mode"])
+	if wantsAgyYolo && !d.ExplicitFullPermission {
+		return "", "", false, "", "", errors.New("agy YOLO requires explicit full permission for this turn")
+	}
+	oldAgyYolo := agyDriverSkipsPermissions(slot.driver)
+	modeChanged := adapter == protocol.AdapterAgy && slot.driver != nil && oldAgyYolo != wantsAgyYolo
 	sameAdapter := slot.adapter == "" || slot.adapter == adapter
-	canReuse := !slot.locked &&
+	canReuse := !d.ForceNewProviderSession &&
+		!slot.locked &&
 		sameAdapter &&
 		expectedSID != "" &&
 		expectedCWD != "" &&
@@ -1563,18 +2156,34 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 
 	envChanged := slot.driver != nil && slot.projectEnvHash != desiredEnvHash
 	adapterChanged := slot.driver != nil && slot.adapter != "" && slot.adapter != adapter
-	needReplaceScoped := slot.scopedDriver && slot.driver != nil && (!canReuse || envChanged)
-	if envChanged || adapterChanged || needReplaceScoped {
-		oldDrv := slot.driver
-		oldScoped := slot.scopedDriver
-		oldSID := slot.providerSessionID
+	existingScopedSig := slot.driverSig
+	if existingScopedSig == "" {
+		if d, ok := slot.driver.(*AgyAcpDriver); ok && d != nil {
+			existingScopedSig = d.launchSig
+		}
+	}
+	scopedBinChanged := false
+	if slot.scopedDriver && slot.driver != nil && r.agentMgr != nil && r.cfg.ScopedDriverFactory == nil && existingScopedSig != "" {
+		if curSig, ok := r.agentMgr.DriverSignatureFor(adapter); ok && curSig != existingScopedSig {
+			scopedBinChanged = true
+		}
+	}
+	needReplaceScoped := slot.scopedDriver && slot.driver != nil && (!canReuse || envChanged || modeChanged || scopedBinChanged)
+	needsRetiredSweep := false
+	detachOldDriver := func(oldDrv AcpAdapterDriver, oldScoped bool, oldSID acp.SessionId) {
 		slot.driver = nil
 		slot.scopedDriver = false
+		slot.driverSig = ""
 		slot.projectEnvHash = ""
 		slot.providerSessionID = ""
 		slot.sessionOpts = nil
 		slot.sessionModes = nil
 		r.revokeSessionDelegateTokenLocked(slot)
+		if oldSID != "" {
+			r.mu.Lock()
+			delete(r.pendingCommands, oldSID)
+			r.mu.Unlock()
+		}
 		if oldSID != "" && oldDrv != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = oldDrv.CloseSession(cctx, oldSID)
@@ -1585,49 +2194,105 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			_ = oldDrv.Close(cctx)
 			cancel()
 		}
+		if !oldScoped && oldDrv != nil {
+			needsRetiredSweep = true
+		}
+	}
+	if envChanged || adapterChanged || needReplaceScoped || modeChanged || (d.ForceNewProviderSession && (slot.driver != nil || slot.providerSessionID != "")) {
+		detachOldDriver(slot.driver, slot.scopedDriver, slot.providerSessionID)
+	}
+	if d.ForceNewProviderSession {
+		slot.locked = false
 	}
 
-	var drv AcpAdapterDriver
-	var err error
-	createdScoped := false
-	if canReuse && !envChanged && slot.driver != nil && slot.scopedDriver {
-		drv = slot.driver
-	} else if len(d.ProjectEnv) > 0 && (r.cfg.ScopedDriverFactory != nil || r.agentMgr != nil) {
-		var scopedDrv AcpAdapterDriver
+	prevDrv := slot.driver
+	prevScoped := slot.scopedDriver
+	prevSID := slot.providerSessionID
+
+	buildAndStartScopedDriver := func() (AcpAdapterDriver, string, error) {
+		var (
+			scopedDrv AcpAdapterDriver
+			scopedSig string
+			bErr      error
+		)
 		if r.cfg.ScopedDriverFactory != nil {
-			scopedDrv, err = r.cfg.ScopedDriverFactory(adapter, d.ProjectEnv)
-			if err != nil {
-				return "", "", fmt.Errorf("build %s acp driver with project env: %w", adapter, err)
+			scopedDrv, bErr = r.cfg.ScopedDriverFactory(adapter, d.ProjectEnv)
+			if bErr != nil {
+				return nil, "", fmt.Errorf("build %s acp driver with project env: %w", adapter, bErr)
 			}
 		} else {
 			var ok bool
-			scopedDrv, _, ok = r.agentMgr.BuildDriverWithEnvFor(adapter, d.ProjectEnv)
+			scopedDrv, scopedSig, ok = r.agentMgr.BuildDriverWithEnvFor(adapter, d.ProjectEnv)
 			if !ok || scopedDrv == nil {
-				return "", "", fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
+				return nil, "", fmt.Errorf("adapter %q is not configured or disabled on runner %s", adapter, r.cfg.MachineID)
 			}
+		}
+		if adapter == protocol.AdapterAgy && agyDriverSkipsPermissions(scopedDrv) {
+			return nil, "", errors.New("standard agy scoped driver must not start with skip-permissions flag")
+		}
+		if wantsAgyYolo {
+			base, ok := scopedDrv.(*AgyAcpDriver)
+			if !ok || base.skipsPermissions() {
+				return nil, "", errors.New("standard agy scoped driver is unavailable for YOLO isolation")
+			}
+			scopedDrv = base.yoloCopy()
 		}
 		startCtx := r.runCtx
 		if startCtx == nil {
 			startCtx = ctx
 		}
-		if err := scopedDrv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+		if sErr := scopedDrv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); sErr != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = scopedDrv.Close(cctx)
 			cancel()
-			return "", "", fmt.Errorf("start %s acp driver with project env: %w", adapter, err)
+			return nil, "", fmt.Errorf("start %s acp driver with project env: %w", adapter, sErr)
+		}
+		return scopedDrv, scopedSig, nil
+	}
+
+	var drv AcpAdapterDriver
+	var usedSig string
+	var err error
+	usingScoped := false
+	createdScoped := false
+	if canReuse && !envChanged && slot.driver != nil && slot.scopedDriver {
+		drv = slot.driver
+		usedSig = existingScopedSig
+		usingScoped = true
+	} else if len(d.ProjectEnv) > 0 && (r.cfg.ScopedDriverFactory != nil || r.agentMgr != nil) {
+		scopedDrv, scopedSig, bErr := buildAndStartScopedDriver()
+		if bErr != nil {
+			return "", "", needsRetiredSweep, "", "", bErr
 		}
 		drv = scopedDrv
+		usedSig = scopedSig
 		slot.scopedDriver = true
+		slot.driverSig = scopedSig
+		usingScoped = true
 		createdScoped = true
 	} else {
-		drv, err = r.ensureDriverStarted(ctx, adapter)
+		var retired bool
+		if wantsAgyYolo {
+			drv, usedSig, retired, err = r.ensureAgyYoloDriverStartedInternal(ctx, false)
+		} else {
+			drv, usedSig, retired, err = r.ensureDriverStartedInternal(ctx, adapter, false)
+		}
+		if retired {
+			needsRetiredSweep = true
+		}
 		if err != nil {
-			return "", "", err
+			return "", "", needsRetiredSweep, "", "", err
+		}
+		// If config-rev reload or binary refresh replaced the shared standard or YOLO driver while
+		// this slot still pointed to the retired driver, close the old session cleanly before binding to the new driver.
+		if prevDrv != nil && prevDrv != drv {
+			detachOldDriver(prevDrv, prevScoped, prevSID)
 		}
 		if canReuse && !envChanged && slot.driver != nil && slot.driver == drv {
 			drv = slot.driver
 		}
 		slot.scopedDriver = false
+		slot.driverSig = ""
 	}
 	slot.driver = drv
 	slot.projectEnvHash = desiredEnvHash
@@ -1641,6 +2306,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		}
 		slot.driver = nil
 		slot.scopedDriver = false
+		slot.driverSig = ""
 		slot.projectEnvHash = ""
 		slot.sessionOpts = nil
 		slot.sessionModes = nil
@@ -1655,6 +2321,9 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 
 	promptText := d.Prompt
+	if d.Adapter == protocol.AdapterAgy && !d.TriggerKind.IsInternalRollover() {
+		promptText = withBareCompactFocus(promptText)
+	}
 	prependContract := false
 
 	reusingLiveInMemory := canReuse && !envChanged && drv.IsSessionLiveInMemory(expectedSID)
@@ -1675,24 +2344,139 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		return WithSessionMCPAttachReport(WithSessionMCPServers(ctx, mcpServers), &mcpAttached)
 	}
 
+	retriedStaleDriver := false
+	shouldRebuildForStale := func(opErr error) bool {
+		if retriedStaleDriver || opErr == nil || r.agentMgr == nil {
+			return false
+		}
+		if ctx.Err() != nil || errors.Is(opErr, context.Canceled) {
+			return false
+		}
+		if usingScoped && r.cfg.ScopedDriverFactory != nil {
+			return false
+		}
+		if usedSig == "" && !isAgentManagerDriver(drv) {
+			return false
+		}
+		curSig, ok := r.agentMgr.DriverSignatureFor(adapter)
+		if !ok || curSig == "" {
+			return false
+		}
+		if usedSig != "" && curSig != usedSig {
+			return true
+		}
+		return isStaleExecutableSessionError(opErr, driverBinPath(drv, usedSig))
+	}
+
+	rebuildStaleDriver := func() error {
+		retriedStaleDriver = true
+		r.revokeSessionDelegateTokenLocked(slot)
+		slot.sessionOpts = nil
+		slot.sessionModes = nil
+
+		staleDrv := drv
+		if usingScoped {
+			slot.driver = nil
+			slot.scopedDriver = false
+			slot.driverSig = ""
+			slot.projectEnvHash = ""
+			att.mu.Lock()
+			if att.driver == staleDrv {
+				att.driver = nil
+			}
+			att.mu.Unlock()
+			drv = nil
+			usedSig = ""
+			createdScoped = false
+			if staleDrv != nil {
+				cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = staleDrv.Close(cctx)
+				cancel()
+			}
+			newDrv, newSig, bErr := buildAndStartScopedDriver()
+			if bErr != nil {
+				return bErr
+			}
+			drv = newDrv
+			usedSig = newSig
+			createdScoped = true
+			slot.driver = drv
+			slot.scopedDriver = true
+			slot.driverSig = newSig
+			slot.projectEnvHash = desiredEnvHash
+			att.mu.Lock()
+			att.driver = drv
+			att.mu.Unlock()
+			return nil
+		}
+
+		needsRetiredSweep = true
+		newDrv, newSig, _, rErr := r.replaceStaleSharedDriverNoSweep(ctx, adapter, wantsAgyYolo, staleDrv)
+		if rErr != nil {
+			slot.driver = nil
+			slot.driverSig = ""
+			att.mu.Lock()
+			if att.driver == staleDrv {
+				att.driver = nil
+			}
+			att.mu.Unlock()
+			drv = nil
+			usedSig = ""
+			return rErr
+		}
+		drv = newDrv
+		usedSig = newSig
+		slot.driver = drv
+		slot.scopedDriver = false
+		slot.driverSig = ""
+		slot.projectEnvHash = desiredEnvHash
+		att.mu.Lock()
+		att.driver = drv
+		att.mu.Unlock()
+		return nil
+	}
+
+	openNewSession := func() (acp.NewSessionResponse, error) {
+		for {
+			prependContract = false
+			sysAppend := d.SystemPromptAppend
+			if !drv.SupportsMetaSystemPrompt() && sysAppend != "" {
+				prependContract = true
+				sysAppend = ""
+			}
+			sessionCtx := prepareFreshSessionMCP()
+			resp, opErr := drv.NewSession(sessionCtx, worktreePath, sysAppend)
+			if opErr == nil {
+				return resp, nil
+			}
+			r.revokeSessionDelegateTokenLocked(slot)
+			if !shouldRebuildForStale(opErr) {
+				return resp, opErr
+			}
+			if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
+				return resp, fmt.Errorf("%w (stale driver rebuild failed: %v)", opErr, rebuildErr)
+			}
+		}
+	}
+
 	var sid acp.SessionId
 	sessionOpts := slot.sessionOpts
 	sessionModes := slot.sessionModes
 	openedSession := false
+	// P1 #6: Warm rollover :seal MUST run against the existing live/resumable providerSessionId;
+	// NEVER silently open a brand-new empty ACP session for a warm seal!
+	if d.TriggerKind == protocol.TriggerRolloverSeal && (!canReuse || expectedSID == "") {
+		cleanupNewScoped()
+		return "", "", needsRetiredSweep, "", "", errors.New("WARM_SEAL_SESSION_UNAVAILABLE: warm rollover seal requires an existing resumable provider session")
+	}
 	switch {
 	case !canReuse:
 		openedSession = true
-		sysAppend := d.SystemPromptAppend
-		if !drv.SupportsMetaSystemPrompt() && sysAppend != "" {
-			prependContract = true
-			sysAppend = ""
-		}
-		sessionCtx := prepareFreshSessionMCP()
-		resp, err := drv.NewSession(sessionCtx, worktreePath, sysAppend)
+		resp, err := openNewSession()
 		if err != nil {
 			r.revokeSessionDelegateTokenLocked(slot)
 			cleanupNewScoped()
-			return "", "", fmt.Errorf("new session (%s): %w", adapter, err)
+			return "", "", needsRetiredSweep, "", "", fmt.Errorf("new session (%s): %w", adapter, err)
 		}
 		sid = resp.SessionId
 		sessionOpts = resp.ConfigOptions
@@ -1701,29 +2485,75 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	case !reusingLiveInMemory:
 		openedSession = true
 		resumed := false
-		if drv.SupportsResume() {
-			sessionCtx := prepareFreshSessionMCP()
-			if resp, err := drv.ResumeSession(sessionCtx, expectedSID, worktreePath); err == nil {
-				sid = expectedSID
-				sessionOpts = resp.ConfigOptions
-				sessionModes = resp.Modes
-				resumed = true
-			} else {
-				r.revokeSessionDelegateTokenLocked(slot)
+		var lastResumeErr error
+		for {
+			prependContract = false
+			lastResumeErr = nil
+			rebuiltForStale := false
+			if drv.SupportsResume() {
+				sessionCtx := prepareFreshSessionMCP()
+				if resp, err := drv.ResumeSession(sessionCtx, expectedSID, worktreePath); err == nil {
+					sid = expectedSID
+					sessionOpts = resp.ConfigOptions
+					sessionModes = resp.Modes
+					resumed = true
+					break
+				} else {
+					r.revokeSessionDelegateTokenLocked(slot)
+					lastResumeErr = err
+					if shouldRebuildForStale(err) {
+						if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
+							cleanupNewScoped()
+							if d.TriggerKind == protocol.TriggerRolloverSeal {
+								return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed: %v)", err, rebuildErr)
+							}
+							return "", "", needsRetiredSweep, "", "", fmt.Errorf("resume session (%s): %w (stale driver rebuild failed: %v)", adapter, err, rebuildErr)
+						}
+						rebuiltForStale = true
+					}
+				}
 			}
-		}
-		if !resumed && drv.SupportsLoad() {
-			sessionCtx := prepareFreshSessionMCP()
-			if resp, err := drv.LoadSession(sessionCtx, expectedSID, worktreePath); err == nil {
-				sid = expectedSID
-				sessionOpts = resp.ConfigOptions
-				sessionModes = resp.Modes
-				resumed = true
-			} else {
-				r.revokeSessionDelegateTokenLocked(slot)
+			if rebuiltForStale {
+				continue
 			}
-		}
-		if !resumed {
+			if !resumed && drv.SupportsLoad() {
+				sessionCtx := prepareFreshSessionMCP()
+				if resp, err := drv.LoadSession(sessionCtx, expectedSID, worktreePath); err == nil {
+					sid = expectedSID
+					sessionOpts = resp.ConfigOptions
+					sessionModes = resp.Modes
+					resumed = true
+					break
+				} else {
+					r.revokeSessionDelegateTokenLocked(slot)
+					lastResumeErr = err
+					if shouldRebuildForStale(err) {
+						if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
+							cleanupNewScoped()
+							if d.TriggerKind == protocol.TriggerRolloverSeal {
+								return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed: %v)", err, rebuildErr)
+							}
+							return "", "", needsRetiredSweep, "", "", fmt.Errorf("load session (%s): %w (stale driver rebuild failed: %v)", adapter, err, rebuildErr)
+						}
+						rebuiltForStale = true
+					}
+				}
+			}
+			if rebuiltForStale {
+				continue
+			}
+
+			if d.TriggerKind == protocol.TriggerRolloverSeal {
+				r.revokeSessionDelegateTokenLocked(slot)
+				cleanupNewScoped()
+				return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: failed to resume or load provider session %s for warm rollover seal", expectedSID)
+			}
+			if retriedStaleDriver && isStaleExecutableSessionError(lastResumeErr, driverBinPath(drv, usedSig)) {
+				r.revokeSessionDelegateTokenLocked(slot)
+				cleanupNewScoped()
+				return "", "", needsRetiredSweep, "", "", fmt.Errorf("resume session (%s): %w", adapter, lastResumeErr)
+			}
+
 			sysAppend := d.SystemPromptAppend
 			if !drv.SupportsMetaSystemPrompt() && sysAppend != "" {
 				prependContract = true
@@ -1731,14 +2561,24 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			}
 			sessionCtx := prepareFreshSessionMCP()
 			resp, err := drv.NewSession(sessionCtx, worktreePath, sysAppend)
-			if err != nil {
-				r.revokeSessionDelegateTokenLocked(slot)
-				cleanupNewScoped()
-				return "", "", fmt.Errorf("fallback new session (%s): %w", adapter, err)
+			if err == nil {
+				sid = resp.SessionId
+				sessionOpts = resp.ConfigOptions
+				sessionModes = resp.Modes
+				break
 			}
-			sid = resp.SessionId
-			sessionOpts = resp.ConfigOptions
-			sessionModes = resp.Modes
+			r.revokeSessionDelegateTokenLocked(slot)
+			if shouldRebuildForStale(err) {
+				if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
+					cleanupNewScoped()
+					return "", "", needsRetiredSweep, "", "", fmt.Errorf("fallback new session (%s): %w (stale driver rebuild failed: %v)", adapter, err, rebuildErr)
+				}
+				// Rebuilt fresh driver during cold-recovery fallback: attempt ResumeSession/LoadSession
+				// for expectedSID on the fresh driver FIRST before falling back to NewSession.
+				continue
+			}
+			cleanupNewScoped()
+			return "", "", needsRetiredSweep, "", "", fmt.Errorf("fallback new session (%s): %w", adapter, err)
 		}
 
 	default:
@@ -1762,8 +2602,25 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	slot.sessionOpts = sessionOpts
 	slot.sessionModes = sessionModes
 
+	tempThought := strings.TrimSpace(d.TemporaryThoughtLevel)
+	desiredForApply := d.DesiredConfig
+	var savedDesiredThoughtKey, savedDesiredThoughtVal string
+	if tempThought != "" && len(d.DesiredConfig) > 0 {
+		desiredForApply = make(map[string]string, len(d.DesiredConfig))
+		for k, v := range d.DesiredConfig {
+			if k == "thought_level" || k == "effort" || k == "reasoning_effort" {
+				if strings.TrimSpace(v) != "" && savedDesiredThoughtVal == "" {
+					savedDesiredThoughtKey = k
+					savedDesiredThoughtVal = strings.TrimSpace(v)
+				}
+				continue
+			}
+			desiredForApply[k] = v
+		}
+	}
+
 	// IRON LAW: Re-apply and strictly verify every desired config option before sending prompt
-	updatedOpts, appliedMode, err := r.applyAndVerifyConfig(ctx, drv, sid, d.DesiredConfig, sessionOpts, sessionModes)
+	updatedOpts, appliedMode, err := r.applyAndVerifyConfig(ctx, drv, sid, desiredForApply, sessionOpts, sessionModes)
 	if err != nil {
 		// S1: Close the leaked ACP session (and any newly created project-scoped driver) on config failure,
 		// and unconditionally revoke the session delegate token.
@@ -1773,11 +2630,22 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		_ = drv.CloseSession(cctx, sid)
 		cancel()
 		cleanupNewScoped()
-		return "", "", fmt.Errorf("CONFIG_APPLY_FAILED: %w", err)
+		return "", "", needsRetiredSweep, "", "", fmt.Errorf("CONFIG_APPLY_FAILED: %w", err)
 	}
 	if len(updatedOpts) > 0 {
 		slot.sessionOpts = updatedOpts
+		sessionOpts = updatedOpts
 	}
+
+	var restoreThoughtOptID, restoreThoughtOptVal string
+	if tempThought != "" {
+		var tmpOpts []acp.SessionConfigOption
+		tmpOpts, restoreThoughtOptID, restoreThoughtOptVal = r.applyTemporaryThoughtLevel(ctx, drv, sid, tempThought, savedDesiredThoughtKey, savedDesiredThoughtVal, sessionOpts)
+		if len(tmpOpts) > 0 {
+			slot.sessionOpts = tmpOpts
+		}
+	}
+
 	slot.appliedMode = appliedMode
 	att.mu.Lock()
 	att.appliedMode = appliedMode
@@ -1786,7 +2654,96 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	if prependContract && strings.TrimSpace(d.SystemPromptAppend) != "" {
 		promptText = "<orbit_contract>\n" + d.SystemPromptAppend + "\n</orbit_contract>\n\n" + promptText
 	}
-	return sid, promptText, nil
+	return sid, promptText, needsRetiredSweep, restoreThoughtOptID, restoreThoughtOptVal, nil
+}
+
+// applyTemporaryThoughtLevel best-effort lowers the thought/effort config option for a single
+// internal attempt (e.g. rollover :seal / :renew) without mutating DesiredConfig or failing
+// adapters that do not advertise a thought-level option.
+func (r *Runner) applyTemporaryThoughtLevel(
+	ctx context.Context,
+	drv AcpAdapterDriver,
+	sid acp.SessionId,
+	tempLevel string,
+	savedDesiredKey string,
+	savedDesiredVal string,
+	currentOpts []acp.SessionConfigOption,
+) ([]acp.SessionConfigOption, string, string) {
+	tempLevel = strings.TrimSpace(tempLevel)
+	if tempLevel == "" {
+		return currentOpts, "", ""
+	}
+	lookupKey := savedDesiredKey
+	if lookupKey == "" {
+		lookupKey = "thought_level"
+	}
+	matched, resolvedID, resolvedVal := resolveConfigOptionTarget(currentOpts, lookupKey, tempLevel)
+	if len(currentOpts) > 0 && matched == nil {
+		// Adapter explicitly advertised options without any thought-level/effort option: skip cleanly.
+		return currentOpts, "", ""
+	}
+	prevVal := ""
+	if matched != nil {
+		prevVal = strings.TrimSpace(string(matched.CurrentValue))
+		allowed := collectSelectOptionValues(matched.Options)
+		if len(allowed) > 0 && !slices.Contains(allowed, resolvedVal) {
+			candidates := []string{tempLevel, "low", "minimal", "none", "off", "fast"}
+			picked := ""
+			for _, cand := range candidates {
+				for _, av := range allowed {
+					if strings.EqualFold(strings.TrimSpace(av), cand) {
+						picked = av
+						break
+					}
+				}
+				if picked != "" {
+					break
+				}
+			}
+			if picked == "" {
+				picked = allowed[0]
+			}
+			resolvedVal = picked
+		}
+	}
+	restoreVal := savedDesiredVal
+	if restoreVal != "" && matched != nil {
+		_, _, restoreVal = resolveConfigOptionTarget(currentOpts, lookupKey, restoreVal)
+	}
+	if restoreVal == "" {
+		restoreVal = prevVal
+	}
+	if resolvedVal == "" || (prevVal != "" && resolvedVal == prevVal) {
+		return currentOpts, "", ""
+	}
+	optCtx, cancel := context.WithTimeout(ctx, r.cfg.ConfigApplyTimeout)
+	resp, err := drv.SetConfigOption(optCtx, sid, resolvedID, resolvedVal)
+	cancel()
+	if err != nil {
+		return currentOpts, "", ""
+	}
+	nextOpts := currentOpts
+	if len(resp.ConfigOptions) > 0 {
+		nextOpts = resp.ConfigOptions
+	}
+	if restoreVal == resolvedVal {
+		return nextOpts, "", ""
+	}
+	return nextOpts, resolvedID, restoreVal
+}
+
+const bareCompactFocus = "Keep: hard constraints, confirmed invariants/baselines that must not regress, role boundaries, key decisions, and current next steps. Reply with one short confirmation line once compaction completes."
+
+func isExplicitCompactPrompt(prompt string) bool {
+	fields := strings.Fields(prompt)
+	return len(fields) > 0 && fields[0] == "/compact"
+}
+
+func withBareCompactFocus(prompt string) string {
+	if strings.TrimSpace(prompt) == "/compact" {
+		return "/compact " + bareCompactFocus
+	}
+	return prompt
 }
 
 func hashProjectEnv(env map[string]string) string {
@@ -1831,6 +2788,25 @@ func currentSessionMode(opts []acp.SessionConfigOption, modes *acp.SessionModeSt
 	return ""
 }
 
+func agyModeForAgent(drv AcpAdapterDriver, key, value string) string {
+	if agyDriverSkipsPermissions(drv) && key == "mode" && strings.EqualFold(strings.TrimSpace(value), "yolo") {
+		return "default"
+	}
+	return value
+}
+
+func agyPresentedMode(drv AcpAdapterDriver, desired, actual string) string {
+	if agyDriverSkipsPermissions(drv) && strings.EqualFold(strings.TrimSpace(desired), "yolo") && (actual == "default" || actual == "") {
+		return "yolo"
+	}
+	return actual
+}
+
+func agyDriverSkipsPermissions(drv AcpAdapterDriver) bool {
+	agy, ok := drv.(interface{ skipsPermissions() bool })
+	return ok && agy.skipsPermissions()
+}
+
 func (r *Runner) applyAndVerifyConfig(
 	ctx context.Context,
 	drv AcpAdapterDriver,
@@ -1854,6 +2830,7 @@ func (r *Runner) applyAndVerifyConfig(
 	currentOpts := sessionOpts
 	for _, k := range keys {
 		want := strings.TrimSpace(desired[k])
+		want = agyModeForAgent(drv, k, want)
 		matched, resolvedID, resolvedVal := resolveConfigOptionTarget(currentOpts, k, want)
 
 		// Legacy ACP native Modes fallback (session/set_mode) when mode is not advertised in configOptions
@@ -1898,6 +2875,7 @@ func (r *Runner) applyAndVerifyConfig(
 	if cur := currentSessionMode(currentOpts, sessionModes); cur != "" {
 		appliedMode = cur
 	}
+	appliedMode = agyPresentedMode(drv, desired["mode"], appliedMode)
 	return currentOpts, appliedMode, nil
 }
 
@@ -2039,6 +3017,14 @@ func verifyConfigOptionApplied(opts []acp.SessionConfigOption, configID, want st
 // CloseSessionSafely acquires the wbSessionId single-flight mutex, checks all 4 safety conditions,
 // marks runtime_state='closing' inside the lock, and invokes CloseSession before releasing.
 func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bool, error) {
+	return r.closeSessionSafelyInternal(ctx, wbSessionID, true)
+}
+
+func (r *Runner) closeSessionSafelyInternal(ctx context.Context, wbSessionID string, sweep bool) (bool, error) {
+	return r.closeSessionSafelyForExpected(ctx, wbSessionID, nil, "", sweep)
+}
+
+func (r *Runner) closeSessionSafelyForExpected(ctx context.Context, wbSessionID string, expectedDrv AcpAdapterDriver, expectedSID acp.SessionId, sweep bool) (bool, error) {
 	r.mu.Lock()
 	slot, ok := r.sessions[wbSessionID]
 	r.mu.Unlock()
@@ -2052,6 +3038,12 @@ func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bo
 	if slot.inFlightPrompt {
 		return false, nil
 	}
+	if expectedDrv != nil && slot.driver != expectedDrv {
+		return false, nil
+	}
+	if expectedSID != "" && slot.providerSessionID != expectedSID {
+		return false, nil
+	}
 	if slot.providerSessionID == "" || slot.runtimeState == protocol.SessionIdleClosed || slot.runtimeState == protocol.SessionDead {
 		slot.orbitMCPAttached = false
 		r.revokeSessionDelegateTokenLocked(slot)
@@ -2059,6 +3051,7 @@ func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bo
 			drv := slot.driver
 			slot.driver = nil
 			slot.scopedDriver = false
+			slot.driverSig = ""
 			slot.projectEnvHash = ""
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = drv.Close(cctx)
@@ -2067,7 +3060,9 @@ func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bo
 		return false, nil
 	}
 
-	// Verify owning attempt (if any) is neither swarm_monitoring nor holding pending approvals
+	// Verify owning attempt (if any) has already finalized before closing the session
+	// (protects in-flight prompts, the post-prompt transition before swarm_monitoring,
+	// active swarm_monitoring, and pending approvals).
 	r.mu.Lock()
 	ownerAttemptID := r.sessionOwner[slot.providerSessionID]
 	var ownerAtt *attemptContext
@@ -2078,7 +3073,7 @@ func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bo
 
 	if ownerAtt != nil {
 		ownerAtt.mu.Lock()
-		unsafe := !ownerAtt.finalized && (ownerAtt.state == protocol.AttemptSwarmMonitoring || len(ownerAtt.pendingApprovals) > 0)
+		unsafe := !ownerAtt.finalized
 		ownerAtt.mu.Unlock()
 		if unsafe {
 			return false, nil
@@ -2092,18 +3087,23 @@ func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bo
 	r.revokeSessionDelegateTokenLocked(slot)
 	drv := slot.driver
 	isScoped := slot.scopedDriver
+	sid := slot.providerSessionID
 	slot.driver = nil
 	slot.scopedDriver = false
+	slot.driverSig = ""
+	r.mu.Lock()
+	delete(r.pendingCommands, sid)
+	r.mu.Unlock()
 	if drv == nil {
 		var err error
-		drv, err = r.driverFor(slot.adapter)
+		drv, err = r.driverForSession(slot.adapter, sid)
 		if err != nil {
 			slot.runtimeState = protocol.SessionDead
 			r.syncSlotMetaLocked(slot)
 			return false, err
 		}
 	}
-	err := drv.CloseSession(ctx, slot.providerSessionID)
+	err := drv.CloseSession(ctx, sid)
 	if isScoped {
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = drv.Close(cctx)
@@ -2112,12 +3112,16 @@ func (r *Runner) CloseSessionSafely(ctx context.Context, wbSessionID string) (bo
 	if err != nil {
 		slot.runtimeState = protocol.SessionDead
 		r.syncSlotMetaLocked(slot)
-		go r.sweepRetiredDrivers()
+		if sweep {
+			go r.sweepRetiredDrivers()
+		}
 		return false, err
 	}
 	slot.runtimeState = protocol.SessionIdleClosed
 	r.syncSlotMetaLocked(slot)
-	go r.sweepRetiredDrivers()
+	if sweep {
+		go r.sweepRetiredDrivers()
+	}
 	return true, nil
 }
 
@@ -2722,7 +3726,7 @@ func (r *Runner) HandleCancel(frame protocol.AttemptCancelFrame) {
 			slot.mu.Unlock()
 		}
 		if drv == nil {
-			drv, _ = r.driverFor(att.dispatch.Adapter)
+			drv, _ = r.driverForSession(att.dispatch.Adapter, sid)
 		}
 		if drv != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -3437,10 +4441,17 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	r.mu.Lock()
 	attemptID := r.sessionOwner[note.SessionId]
 	att := r.attempts[attemptID]
-	r.mu.Unlock()
 	if att == nil {
+		if note.Update.AvailableCommandsUpdate != nil {
+			if r.pendingCommands == nil {
+				r.pendingCommands = map[acp.SessionId][]acp.AvailableCommand{}
+			}
+			r.pendingCommands[note.SessionId] = append([]acp.AvailableCommand(nil), note.Update.AvailableCommandsUpdate.AvailableCommands...)
+		}
+		r.mu.Unlock()
 		return nil
 	}
+	r.mu.Unlock()
 
 	att.mu.Lock()
 	if att.finalized {
@@ -3538,6 +4549,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	case u.CurrentModeUpdate != nil:
 		newMode := strings.TrimSpace(string(u.CurrentModeUpdate.CurrentModeId))
 		att.mu.Lock()
+		newMode = agyPresentedMode(att.driver, att.dispatch.DesiredConfig["mode"], newMode)
 		att.appliedMode = newMode
 		slot := att.slot
 		att.mu.Unlock()
@@ -3553,6 +4565,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	case u.ConfigOptionUpdate != nil:
 		newMode := currentSessionMode(u.ConfigOptionUpdate.ConfigOptions, nil)
 		att.mu.Lock()
+		newMode = agyPresentedMode(att.driver, att.dispatch.DesiredConfig["mode"], newMode)
 		slot := att.slot
 		att.mu.Unlock()
 		effectiveMode := newMode
@@ -3570,6 +4583,15 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		att.mu.Unlock()
 
 	case u.UsageUpdate != nil:
+		att.mu.Lock()
+		att.usageUpdated = true
+		att.mu.Unlock()
+		r.mu.Lock()
+		if r.usageBySession == nil {
+			r.usageBySession = map[acp.SessionId]int64{}
+		}
+		r.usageBySession[note.SessionId] = u.UsageUpdate.Used
+		r.mu.Unlock()
 		r.coalescer.FlushAttempt(attemptID)
 		kind := protocol.EventACPUsage
 		if unsolicited {
@@ -3586,8 +4608,23 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 				"unsolicited": unsolicited,
 			},
 		})
+	case u.AvailableCommandsUpdate != nil:
+		att.commandsMu.Lock()
+		att.liveCommandsSeen = true
+		r.emitCommandsUpdateLocked(attemptID, leaseToken, att.dispatch.Adapter, u.AvailableCommandsUpdate.AvailableCommands)
+		att.commandsMu.Unlock()
 	}
 	return nil
+}
+
+func (r *Runner) emitCommandsUpdateLocked(attemptID, leaseToken string, adapter protocol.Adapter, raw []acp.AvailableCommand) {
+	r.coalescer.FlushAttempt(attemptID)
+	commands := ensureAdapterSlashCommands(adapter, agentSlashCommands(raw))
+	_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
+		"kind": string(protocol.EventACPCommandsUpdate), "visibility": string(protocol.VisibilityRawACP),
+		"actorKind": string(protocol.ActorAgent), "actorId": string(adapter),
+		"payload": map[string]any{"commands": commands},
+	})
 }
 
 func (r *Runner) emitSwarmProjections(attemptID, leaseToken string, proj SwarmProjection) {
@@ -3618,7 +4655,34 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	leaseToken := att.dispatch.LeaseToken
 	baseSHA := att.baseSHA
 	slot := att.slot
+	isInternalRollover := att.dispatch.TriggerKind.IsInternalRollover()
+	cancelFn := att.cancelFn
+	if isInternalRollover {
+		att.rolloverPermDenied = true
+	}
 	att.mu.Unlock()
+
+	// P1 #8: Hidden internal rollover turns (:seal / :renew) must NEVER invoke tools requiring permission,
+	// NEVER auto-allow writes, and NEVER emit OutboxFrameApprovalRequest / user inbox cards.
+	if isInternalRollover {
+		r.coalescer.FlushAttempt(attemptID)
+		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
+			"kind":       string(protocol.EventApprovalConsumed),
+			"visibility": string(protocol.VisibilityAudit),
+			"actorKind":  string(protocol.ActorRunner),
+			"actorId":    r.cfg.MachineID,
+			"payload": map[string]any{
+				"rolloverPermissionDenied": true,
+				"toolCallId":               string(req.ToolCall.ToolCallId),
+			},
+		})
+		if cancelFn != nil {
+			cancelFn()
+		}
+		return acp.RequestPermissionResponse{
+			Outcome: acp.NewRequestPermissionOutcomeCancelled(),
+		}, nil
+	}
 
 	hasOrbitMCP := false
 	orbitMCPServerName := ""
@@ -4581,6 +5645,7 @@ func (r *Runner) completeInMemoryFinalize(att *attemptContext, terminalState pro
 	if cancelFn != nil {
 		cancelFn()
 	}
+	r.sweepRetiredDrivers()
 
 	if r.quotaCollector != nil && r.runCtx != nil && r.runCtx.Err() == nil {
 		r.quotaRefreshMu.Lock()
@@ -4715,7 +5780,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			slot.mu.Unlock()
 		}
 		if drv == nil {
-			drv, err = r.driverFor(att.dispatch.Adapter)
+			drv, err = r.driverForSession(att.dispatch.Adapter, sid)
 		}
 		if err == nil && drv != nil {
 			resp, err = drv.Prompt(pctx, sid, msgText)
@@ -5328,6 +6393,9 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	var agentQuotas []protocol.AgentQuotaSnapshot
 	var configRev int64
 	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1}
+	if r.inAppBundle() {
+		caps = append(caps, protocol.RunnerCapAppBundle)
+	}
 	if r.agentMgr != nil {
 		caps = append(caps, protocol.RunnerCapAgentsV1)
 		agentProbes = r.agentMgr.SnapshotProbes()
@@ -5446,6 +6514,10 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 			res.OK = true
 			res.Data = data
 		}
+	case "self_update":
+		if err := r.selfUpdate(ctx, req.Args); err != nil { res.Error = err.Error() } else { res.OK = true; res.Data = map[string]any{"accepted": true} }
+	case "self_update_restart":
+		res.OK = true
 	case "probe":
 		if r.agentMgr == nil {
 			res.Error = "agent manager not enabled"
@@ -5665,7 +6737,7 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 		res.Error = fmt.Sprintf("unknown rpc op %q", req.Op)
 	}
 
-	_ = r.sendWSJSON(res)
+	if err := r.sendWSJSON(res); err == nil && req.Op == "self_update_restart" && res.OK { r.scheduleUpdateRestart() }
 }
 
 func (r *Runner) effectiveBrowseRoots(args map[string]any) []string {

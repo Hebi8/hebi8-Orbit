@@ -567,7 +567,7 @@ func (s *Store) ListTaskAttemptsFullPrompts(ctx context.Context, taskID string, 
 		sb.WriteString(`
 			SELECT attempt_id, attempt_no, trigger_kind, state, trigger_payload_json, started_at, finished_at
 			FROM attempts
-			WHERE task_id = ?
+			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 		`)
 		args := []any{taskID}
 		if minAttemptNo > 0 {

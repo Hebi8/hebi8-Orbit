@@ -11,6 +11,8 @@
 - 不塞重型编排 MCP 工具池（保住 `agy` 20k eager 工具预算），不阉割单机原厂 `invoke_subagent` / `swarm`；
 - 本地自带持久化 SQLite Outbox（`ncruces/go-sqlite3`），断网不丢结果、重连按连续水位幂等补交。
 
+`agy` 的 YOLO 是 Orbit 提供的会话权限选项，不是 agy 原生 ACP 模式。Runner 为普通与 YOLO 各保留独立的 agy 进程；YOLO 进程带 `--dangerously-skip-permissions`，切换时关闭旧进程中的会话并在目标进程恢复。发送给 agy 的 ACP 模式为 `default`，Orbit 对外保留 `yolo`，包括后续模型与思考等级更新。用户在 agy 会话中选中 YOLO 后，后续轮次沿用该选择，直到手动切换；其他适配器的绕过权限模式仍按单轮授权处理。
+
 ### 1.1 Attempt 执行状态机（与 SQLite DDL 单源一致）
 
 所有状态值与 [data-model-and-contracts.md](./data-model-and-contracts.md) 中的 `attempts.state` 严格一一对应（由 Go `internal/protocol` 统一定义，通过 `make gen-types` 同步生成前端 TS 类型）：
@@ -331,3 +333,6 @@ sequenceDiagram
    5. **Hub 崩溃 / SSH 断连后的无歧义恢复**：Hub 重启扫描到存在 `adapter = 'ssh_deploy'` 且 `state = 'running'` 的未终结部署 Attempt 时，**不再依赖重新消费审批**，直接按 `deploy_phase` 恢复：
       - 若停在 `pushing`：幂等重推并续跑（或未切换直接标记 `needs_verification`）；
       - 若停在 `switching` / `verifying`：先正向 SSH 跑双条件探针（**运行中版本 + 健康检查**）：两项均匹配 `head_sha` 才补标 `succeeded`；版本匹配但健康检查失败标 `failed`；版本仍为旧值或 SSH 不通则转 **`needs_verification`** 挂收件箱，由人一眼看清现状再决定重审或回滚。
+
+### ACP slash command discovery
+Runner captures `available_commands_update` during the capability probe and live sessions. Probed commands appear on `AgentProbe.commands`; live changes are raw `acp.commands_update` events with `{ "commands": [{ "name", "description", "inputHint", "source": "acp" }] }`. The timeline also returns the latest command list independently of raw event pagination. Explicit `/compact` completion emits attempt-scoped raw `acp.compact_done` with `status`, `summary`, optional `usedBefore` and `usedAfter`, and `adapter`.

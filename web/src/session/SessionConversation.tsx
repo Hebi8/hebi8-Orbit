@@ -20,6 +20,7 @@ import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Composer } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
+import { resolveSessionRolloverDividers, RolloverDivider, type RolloverDividerItem } from './RolloverDivider';
 import { Turn } from './Turn';
 import { WorkerStream } from './WorkerStream';
 
@@ -291,6 +292,23 @@ export function SessionConversation({
     return { foldDividersByAttemptId: byId, orphanFoldDividers: orphans };
   }, [tl.events, tl.attempts]);
 
+  const { rolloverBeforeAttemptId, tailRollovers } = useMemo(() => {
+    const items = resolveSessionRolloverDividers(tl.rolloverRuns, tl.events);
+    const before = new Map<string, RolloverDividerItem[]>();
+    const tail: RolloverDividerItem[] = [];
+    for (const item of items) {
+      const nextAtt = tl.attempts.find((a) => a.startedAt > item.anchorCreatedAt);
+      if (nextAtt) {
+        const list = before.get(nextAtt.attemptId) ?? [];
+        list.push(item);
+        before.set(nextAtt.attemptId, list);
+      } else {
+        tail.push(item);
+      }
+    }
+    return { rolloverBeforeAttemptId: before, tailRollovers: tail };
+  }, [tl.rolloverRuns, tl.events, tl.attempts]);
+
   return (
     <MdLinkProvider
       machineId={sessionFileCtx.machineId}
@@ -326,8 +344,12 @@ export function SessionConversation({
               )}
               {tl.attempts.map((a, i) => {
                 const dividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
+                const beforeRollovers = rolloverBeforeAttemptId.get(a.attemptId) ?? [];
                 return (
                   <Fragment key={a.attemptId}>
+                    {beforeRollovers.map((item) => (
+                      <RolloverDivider key={item.runId} item={item} />
+                    ))}
                     <Turn
                       attempt={a}
                       index={i}
@@ -354,6 +376,9 @@ export function SessionConversation({
               })}
               {orphanFoldDividers.map((div) => (
                 <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
+              ))}
+              {tailRollovers.map((item) => (
+                <RolloverDivider key={item.runId} item={item} />
               ))}
               <QueueBubbles
                 taskId={taskId}
@@ -392,6 +417,8 @@ export function SessionConversation({
           openAnnotations={openAnnotations}
           runtimeConfig={tl.runtimeConfig}
           contextUsage={tl.contextUsage}
+          commands={tl.commands ?? undefined}
+          commandsAdapter={lastAttempt?.adapter || task.preferredAdapter}
           indicatorMode="context"
           machines={boot?.machines}
           projects={boot?.projects}

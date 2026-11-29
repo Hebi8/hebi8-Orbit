@@ -69,6 +69,9 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		if ev.TaskID == "" || !isChildUpdateTriggerEvent(ev.Kind) {
 			continue
 		}
+		if ev.Visibility == protocol.VisibilityAudit {
+			continue
+		}
 		if late, ok := ev.Payload["late_arrival"].(bool); ok && late {
 			continue
 		}

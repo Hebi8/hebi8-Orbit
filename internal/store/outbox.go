@@ -26,17 +26,18 @@ type PublishedDeliveryNotice struct {
 
 // IngestOutboxResult reports the strictly contiguous watermark and side-effects for Hub dispatch.
 type IngestOutboxResult struct {
-	AckedOutboxSeq      int64
-	AcceptedMode        protocol.OutboxAcceptedMode
-	TaskID              string
-	AttemptSucceeded    bool
-	TerminalAttemptID   string
-	TerminalState       protocol.AttemptState
-	AutoConsumeQueue    bool
-	SteerInputID        string
-	CancelRequested     bool
-	PublishedDeliveries []PublishedDeliveryNotice
-	Events              []protocol.EventRecord
+	AckedOutboxSeq         int64
+	AcceptedMode           protocol.OutboxAcceptedMode
+	TaskID                 string
+	AttemptSucceeded       bool
+	TerminalAttemptID      string
+	TerminalState          protocol.AttemptState
+	TerminalAttemptTrigger protocol.TriggerKind
+	AutoConsumeQueue       bool
+	SteerInputID           string
+	CancelRequested        bool
+	PublishedDeliveries    []PublishedDeliveryNotice
+	Events                 []protocol.EventRecord
 }
 
 // IngestOutboxBatch processes an ordered attempt.outbox_batch inside a single BEGIN IMMEDIATE transaction.
@@ -133,7 +134,7 @@ func (s *Store) IngestOutboxBatch(
 		} else {
 			res.AcceptedMode = protocol.OutboxModeActive
 		}
-		res.CancelRequested = att.CancelRequested && protocol.IsActiveAttemptState(att.State)
+		res.CancelRequested = res.CancelRequested || (att.CancelRequested && protocol.IsActiveAttemptState(att.State))
 
 		if acked != att.LastAckedOutbox || (runnerInstanceID != "" && att.RunnerInstanceID == "" && initiallyActive) {
 			if initiallyActive && runnerInstanceID != "" {
@@ -361,6 +362,10 @@ func applyActiveOutboxItemTx(
 			if streamID == "" {
 				streamID = "task:" + att.TaskID
 			}
+			vis := sub.Visibility
+			if att.TriggerKind.IsInternalRollover() && sub.Kind != protocol.EventSessionRollover && vis != protocol.VisibilityRawACP {
+				vis = protocol.VisibilityAudit
+			}
 			ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 				EventID:    subID,
 				StreamID:   streamID,
@@ -370,7 +375,7 @@ func applyActiveOutboxItemTx(
 				ActorKind:  sub.ActorKind,
 				ActorID:    sub.ActorID,
 				Kind:       sub.Kind,
-				Visibility: sub.Visibility,
+				Visibility: vis,
 				Payload:    sub.Payload,
 				CreatedAt:  sub.CreatedAt,
 			})
@@ -387,6 +392,9 @@ func applyActiveOutboxItemTx(
 		return applyStateFrameTx(ctx, tx, att, item, ts, res)
 
 	case protocol.OutboxFrameApprovalRequest:
+		if att.TriggerKind.IsInternalRollover() {
+			return rejectInternalRolloverApprovalTx(ctx, tx, att, item, ts, res)
+		}
 		return createApprovalTx(ctx, tx, *att, runnerInstanceID, item.Payload, ts, &res.Events)
 
 	case protocol.OutboxFrameApprovalAck:
@@ -480,6 +488,90 @@ func applyActiveOutboxItemTx(
 	}
 }
 
+// rejectInternalRolloverApprovalTx enforces defense-in-depth so hidden rollover :seal/:renew
+// attempts NEVER create user-visible approvals, inbox cards, waiting_approval states, or parent notices.
+func rejectInternalRolloverApprovalTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	att *AttemptRecord,
+	item protocol.OutboxItem,
+	ts int64,
+	res *IngestOutboxResult,
+) error {
+	const errCode = "ROLLOVER_PERMISSION_DENIED"
+	const errDetail = "internal rollover turn requested permission; aborted for safe fallback"
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE attempts
+		SET state = 'failed',
+		    error_code = ?,
+		    error_detail = ?,
+		    cancel_requested = 1,
+		    cancel_reason_kind = COALESCE(NULLIF(cancel_reason_kind, ''), 'system'),
+		    finished_at = ?
+		WHERE attempt_id = ?
+	`, errCode, errDetail, ts, att.AttemptID); err != nil {
+		return err
+	}
+	att.State = protocol.AttemptFailed
+	att.ErrorCode = errCode
+	att.ErrorDetail = errDetail
+	att.CancelRequested = true
+	if strings.TrimSpace(att.CancelReasonKind) == "" {
+		att.CancelReasonKind = "system"
+	}
+
+	if att.TriggerKind == protocol.TriggerRolloverSeal {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET active_attempt_id = NULL
+			WHERE task_id = ? AND active_attempt_id = ?
+		`, att.TaskID, att.AttemptID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
+			WHERE task_id = ? AND active_attempt_id = ?
+		`, att.TaskID, att.AttemptID); err != nil {
+			return err
+		}
+	}
+	if err := recordRolloverAttemptTerminalTx(ctx, tx, *att, protocol.AttemptFailed, errCode, errDetail, ts); err != nil {
+		return err
+	}
+	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+		return err
+	}
+	res.TerminalAttemptID = att.AttemptID
+	res.TerminalState = protocol.AttemptFailed
+	res.TerminalAttemptTrigger = att.TriggerKind
+	res.CancelRequested = true
+
+	ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
+		EventID:    item.EventID + ":rollover_perm_denied",
+		StreamID:   "task:" + att.TaskID,
+		ProjectID:  att.ProjectID,
+		TaskID:     att.TaskID,
+		AttemptID:  att.AttemptID,
+		ActorKind:  protocol.ActorSystem,
+		ActorID:    "rollover",
+		Kind:       protocol.EventAttemptFinished,
+		Visibility: protocol.VisibilityAudit,
+		Payload: map[string]any{
+			"state":       protocol.AttemptFailed,
+			"errorCode":   errCode,
+			"errorDetail": errDetail,
+		},
+		CreatedAt: ts,
+	})
+	if err != nil {
+		return err
+	}
+	if inserted {
+		res.Events = append(res.Events, ev)
+	}
+	return nil
+}
+
 func applyStateFrameTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -512,6 +604,7 @@ func applyStateFrameTx(
 	// - Unresolved tool approval rejections require verification rather than clean success.
 	//   Routine non-zero shell exit codes (e.g. grep/ls/test returning exit code 1) are recorded in telemetry
 	//   but do NOT block clean end_turn completion or lock the session.
+	isInternalRollover := att.TriggerKind.IsInternalRollover()
 	if newState == protocol.AttemptSucceeded {
 		if stopReason != "" && stopReason != "end_turn" {
 			newState = protocol.AttemptFailed
@@ -521,7 +614,7 @@ func applyStateFrameTx(
 			if errDetail == "" {
 				errDetail = fmt.Sprintf("agent stopped with %s", stopReason)
 			}
-		} else {
+		} else if !isInternalRollover {
 			var queuedAnnCount int
 			_ = tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM annotations
@@ -547,6 +640,14 @@ func applyStateFrameTx(
 					errDetail = "本轮存在未解决的工具审批拒绝，请人工核对后再决定是否续跑"
 				}
 			}
+		} else if unresolvedRejected > 0 {
+			newState = protocol.AttemptFailed
+			if errCode == "" {
+				errCode = "ROLLOVER_TOOL_REJECTED"
+			}
+			if errDetail == "" {
+				errDetail = "rollover internal turn had rejected tool call"
+			}
 		}
 	}
 
@@ -557,7 +658,7 @@ func applyStateFrameTx(
 		}
 	}
 	var folderChangesVal any
-	if fc, ok := item.Payload["folderChanges"]; ok && fc != nil {
+	if fc, ok := item.Payload["folderChanges"]; ok && fc != nil && !isInternalRollover {
 		if b, err := json.Marshal(fc); err == nil {
 			folderChangesVal = string(b)
 		}
@@ -566,11 +667,9 @@ func applyStateFrameTx(
 	// Update agent_sessions metadata when provided
 	if att.WBSessionID != "" {
 		sessState := protocol.SessionLive
-		if newState == protocol.AttemptNeedsVerification || sessionLocked {
-			sessState = protocol.SessionDead
-		}
 		lockInt := 0
-		if sessionLocked || newState == protocol.AttemptNeedsVerification {
+		if att.TriggerKind != protocol.TriggerRolloverSeal && (newState == protocol.AttemptNeedsVerification || sessionLocked) {
+			sessState = protocol.SessionDead
 			lockInt = 1
 		}
 		_, err := tx.ExecContext(ctx, `
@@ -631,185 +730,239 @@ func applyStateFrameTx(
 	}
 
 	var revertedDeliveryIDs []string
-	// Project onto tasks, annotations, and inbox_items inside the SAME transaction
-	switch newState {
-	case protocol.AttemptPreparing, protocol.AttemptRunning, protocol.AttemptSwarmMonitoring:
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET state = 'running', waiting_reason = NULL, version = version + 1, updated_at = ?
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, ts, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
-			WHERE inbox_id = ? AND state = 'open'
-		`, ts, ts, "inb:blk:"+att.AttemptID)
-
-	case protocol.AttemptWaitingResource:
-		reason := waitingReason
-		if reason == "" {
-			reason = "等待执行机独占资源就绪"
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET state = 'waiting_resource', waiting_reason = ?, version = version + 1, updated_at = ?
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, reason, ts, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-		if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "等待物理资源", reason, 2, ts); err != nil {
-			return err
-		}
-
-	case protocol.AttemptWaitingApproval:
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET state = 'waiting_approval', version = version + 1, updated_at = ?
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, ts, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-
-	case protocol.AttemptSucceeded:
-		res.AttemptSucceeded = true
-		res.AutoConsumeQueue = true
-		hubNow := time.Now().UnixMilli()
-		// B9: Persist pending_queue_drain=1 inside the terminal transaction so Hub restarts
-		// between Outbox commit and queue consumption still deterministically drain the queue.
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL,
-			    pending_queue_drain = 1, pending_steer_input_id = NULL,
-			    version = version + 1, ready_version = ready_version + 1, updated_at = MAX(?, updated_at + 1)
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, hubNow, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
-			WHERE inbox_id = ? AND state = 'open'
-		`, hubNow, hubNow, "inb:blk:"+att.AttemptID)
-
-		// B1: ONLY mark queued annotations addressed when a verified output delivery exists.
-		if att.OutputDeliveryID != "" {
-			affectedDeliveryIDs, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID)
-			if err != nil {
+	if isInternalRollover {
+		// Hidden rollover attempts (:seal / :renew) must NEVER increment ready_version (unread),
+		// create inbox cards, notify parent sessions, or auto-drain queues before Hub commits
+		// rollover state transitions.
+		if isTerminal {
+			if newState == protocol.AttemptSucceeded {
+				res.AttemptSucceeded = true
+			}
+			if newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
+				res.SteerInputID = att.SteerInputID
+			}
+			if att.TriggerKind == protocol.TriggerRolloverSeal {
+				drainFlag := 0
+				var steerVal any
+				if att.CancelReasonKind == "steer" {
+					drainFlag = 1
+					if att.SteerInputID != "" {
+						steerVal = att.SteerInputID
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks
+					SET active_attempt_id = NULL,
+					    pending_queue_drain = CASE WHEN ? = 1 THEN 1 ELSE pending_queue_drain END,
+					    pending_steer_input_id = COALESCE(?, pending_steer_input_id)
+					WHERE task_id = ? AND active_attempt_id = ?
+				`, drainFlag, steerVal, att.TaskID, att.AttemptID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks
+					SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
+					WHERE task_id = ? AND active_attempt_id = ?
+				`, att.TaskID, att.AttemptID); err != nil {
+					return err
+				}
+			}
+			if err := recordRolloverAttemptTerminalTx(ctx, tx, *att, newState, errCode, errDetail, ts); err != nil {
 				return err
 			}
-			updRes, err := tx.ExecContext(ctx, `
-				UPDATE annotations
-				SET status = 'addressed', resolution_delivery_id = ?, resolved_at = ?
-				WHERE triggered_attempt_id = ? AND status = 'queued'
-			`, att.OutputDeliveryID, ts, att.AttemptID)
-			if err != nil {
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
 				return err
 			}
-			if n, _ := updRes.RowsAffected(); n > 0 {
-				evAnn, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
-					EventID:    item.EventID + ":ann",
-					StreamID:   "task:" + att.TaskID,
-					ProjectID:  att.ProjectID,
-					TaskID:     att.TaskID,
-					AttemptID:  att.AttemptID,
-					ActorKind:  protocol.ActorRunner,
-					ActorID:    att.MachineID,
-					Kind:       protocol.EventAnnotationAddressed,
-					Visibility: protocol.VisibilityTimeline,
-					Payload: map[string]any{
-						"count":                n,
-						"resolutionDeliveryId": att.OutputDeliveryID,
-						"deliveryIds":          affectedDeliveryIDs,
-					},
-					CreatedAt: ts,
-				})
+		} else if att.TriggerKind == protocol.TriggerRolloverRenew {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'running', waiting_reason = NULL
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+		}
+	} else {
+		// Project onto tasks, annotations, and inbox_items inside the SAME transaction
+		switch newState {
+		case protocol.AttemptPreparing, protocol.AttemptRunning, protocol.AttemptSwarmMonitoring:
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'running', waiting_reason = NULL, version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, ts, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
+				WHERE inbox_id = ? AND state = 'open'
+			`, ts, ts, "inb:blk:"+att.AttemptID)
+
+		case protocol.AttemptWaitingResource:
+			reason := waitingReason
+			if reason == "" {
+				reason = "等待执行机独占资源就绪"
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'waiting_resource', waiting_reason = ?, version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, reason, ts, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "等待物理资源", reason, 2, ts); err != nil {
+				return err
+			}
+
+		case protocol.AttemptWaitingApproval:
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'waiting_approval', version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, ts, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+
+		case protocol.AttemptSucceeded:
+			res.AttemptSucceeded = true
+			res.AutoConsumeQueue = true
+			hubNow := time.Now().UnixMilli()
+			// B9: Persist pending_queue_drain=1 inside the terminal transaction so Hub restarts
+			// between Outbox commit and queue consumption still deterministically drain the queue.
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL,
+				    pending_queue_drain = 1, pending_steer_input_id = NULL,
+				    version = version + 1, ready_version = ready_version + 1, updated_at = MAX(?, updated_at + 1)
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, hubNow, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
+				WHERE inbox_id = ? AND state = 'open'
+			`, hubNow, hubNow, "inb:blk:"+att.AttemptID)
+
+			// B1: ONLY mark queued annotations addressed when a verified output delivery exists.
+			if att.OutputDeliveryID != "" {
+				affectedDeliveryIDs, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID)
 				if err != nil {
 					return err
 				}
-				if inserted {
-					res.Events = append(res.Events, evAnn)
+				updRes, err := tx.ExecContext(ctx, `
+					UPDATE annotations
+					SET status = 'addressed', resolution_delivery_id = ?, resolved_at = ?
+					WHERE triggered_attempt_id = ? AND status = 'queued'
+				`, att.OutputDeliveryID, ts, att.AttemptID)
+				if err != nil {
+					return err
+				}
+				if n, _ := updRes.RowsAffected(); n > 0 {
+					evAnn, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
+						EventID:    item.EventID + ":ann",
+						StreamID:   "task:" + att.TaskID,
+						ProjectID:  att.ProjectID,
+						TaskID:     att.TaskID,
+						AttemptID:  att.AttemptID,
+						ActorKind:  protocol.ActorRunner,
+						ActorID:    att.MachineID,
+						Kind:       protocol.EventAnnotationAddressed,
+						Visibility: protocol.VisibilityTimeline,
+						Payload: map[string]any{
+							"count":                n,
+							"resolutionDeliveryId": att.OutputDeliveryID,
+							"deliveryIds":          affectedDeliveryIDs,
+						},
+						CreatedAt: ts,
+					})
+					if err != nil {
+						return err
+					}
+					if inserted {
+						res.Events = append(res.Events, evAnn)
+					}
 				}
 			}
-		}
 
-	case protocol.AttemptNeedsVerification:
-		reason := errDetail
-		if reason == "" {
-			reason = waitingReason
-		}
-		if reason == "" {
-			reason = "运行静默超时或状态未知，请人工核对时间线与现场后再决定是否重跑"
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = 'in_review', active_attempt_id = NULL, waiting_reason = ?,
-			    pending_queue_drain = 0, pending_steer_input_id = NULL,
-			    version = version + 1, updated_at = ?
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, reason, ts, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-		if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "待核对现场 · 需要人工确认", reason, 1, ts); err != nil {
-			return err
-		}
-
-	case protocol.AttemptFailed, protocol.AttemptExpired:
-		reason := errDetail
-		if reason == "" {
-			reason = errCode
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = 'failed', active_attempt_id = NULL, waiting_reason = ?,
-			    pending_queue_drain = 0, pending_steer_input_id = NULL,
-			    version = version + 1, updated_at = ?
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, reason, ts, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-		if ids, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID); err == nil && len(ids) > 0 {
-			revertedDeliveryIDs = ids
-		}
-		if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
-			return err
-		}
-		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
-			return err
-		}
-		if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "任务执行失败", reason, 2, ts); err != nil {
-			return err
-		}
-
-	case protocol.AttemptCancelled:
-		drainFlag := 0
-		var steerVal any
-		if att.CancelReasonKind == "steer" {
-			res.AutoConsumeQueue = true
-			res.SteerInputID = att.SteerInputID
-			drainFlag = 1
-			if att.SteerInputID != "" {
-				steerVal = att.SteerInputID
+		case protocol.AttemptNeedsVerification:
+			reason := errDetail
+			if reason == "" {
+				reason = waitingReason
 			}
+			if reason == "" {
+				reason = "运行静默超时或状态未知，请人工核对时间线与现场后再决定是否重跑"
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET state = 'in_review', active_attempt_id = NULL, waiting_reason = ?,
+				    pending_queue_drain = 0, pending_steer_input_id = NULL,
+				    version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, reason, ts, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "待核对现场 · 需要人工确认", reason, 1, ts); err != nil {
+				return err
+			}
+
+		case protocol.AttemptFailed, protocol.AttemptExpired:
+			reason := errDetail
+			if reason == "" {
+				reason = errCode
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET state = 'failed', active_attempt_id = NULL, waiting_reason = ?,
+				    pending_queue_drain = 0, pending_steer_input_id = NULL,
+				    version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, reason, ts, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+			if ids, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID); err == nil && len(ids) > 0 {
+				revertedDeliveryIDs = ids
+			}
+			if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
+				return err
+			}
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+				return err
+			}
+			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "任务执行失败", reason, 2, ts); err != nil {
+				return err
+			}
+
+		case protocol.AttemptCancelled:
+			drainFlag := 0
+			var steerVal any
+			if att.CancelReasonKind == "steer" {
+				res.AutoConsumeQueue = true
+				res.SteerInputID = att.SteerInputID
+				drainFlag = 1
+				if att.SteerInputID != "" {
+					steerVal = att.SteerInputID
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET state = 'cancelled', active_attempt_id = NULL, waiting_reason = NULL,
+				    pending_queue_drain = ?, pending_steer_input_id = ?,
+				    version = version + 1, updated_at = ?
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, drainFlag, steerVal, ts, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+			if ids, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID); err == nil && len(ids) > 0 {
+				revertedDeliveryIDs = ids
+			}
+			if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
+				return err
+			}
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+				return err
+			}
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
+				WHERE inbox_id = ? AND state = 'open'
+			`, ts, ts, "inb:blk:"+att.AttemptID)
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = 'cancelled', active_attempt_id = NULL, waiting_reason = NULL,
-			    pending_queue_drain = ?, pending_steer_input_id = ?,
-			    version = version + 1, updated_at = ?
-			WHERE task_id = ? AND active_attempt_id = ?
-		`, drainFlag, steerVal, ts, att.TaskID, att.AttemptID); err != nil {
-			return err
-		}
-		if ids, err := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID); err == nil && len(ids) > 0 {
-			revertedDeliveryIDs = ids
-		}
-		if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
-			return err
-		}
-		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
-			return err
-		}
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
-			WHERE inbox_id = ? AND state = 'open'
-		`, ts, ts, "inb:blk:"+att.AttemptID)
 	}
 
 	evKind := protocol.EventAttemptStateChanged
@@ -817,13 +970,19 @@ func applyStateFrameTx(
 	if isTerminal {
 		res.TerminalAttemptID = att.AttemptID
 		res.TerminalState = newState
+		res.TerminalAttemptTrigger = att.TriggerKind
 		evKind = protocol.EventAttemptFinished
-		if newState == protocol.AttemptNeedsVerification || newState == protocol.AttemptFailed || newState == protocol.AttemptExpired {
-			evVis = protocol.VisibilityInbox
+		if !isInternalRollover {
+			if newState == protocol.AttemptNeedsVerification || newState == protocol.AttemptFailed || newState == protocol.AttemptExpired {
+				evVis = protocol.VisibilityInbox
+			}
+			if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, ts); err != nil {
+				return err
+			}
 		}
-		if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, ts); err != nil {
-			return err
-		}
+	}
+	if isInternalRollover {
+		evVis = protocol.VisibilityAudit
 	}
 	evPayload := cloneMap(item.Payload)
 	evPayload["state"] = newState

@@ -19,6 +19,9 @@ func toStrings[T ~string](vals []T) []string {
 // ExportedEnums returns the canonical ordered list of all protocol enums.
 func ExportedEnums() []EnumDef {
 	return []EnumDef{
+		{Name: "NodeUpdateKind", Values: toStrings(AllNodeUpdateKinds)},
+		{Name: "UpdateTarget", Values: toStrings(AllUpdateTargets)},
+		{Name: "NodeUpdateState", Values: toStrings(AllNodeUpdateStates)},
 		{Name: "TransportMode", Values: toStrings(AllTransportModes)},
 		{Name: "MachineStatus", Values: toStrings(AllMachineStatuses)},
 		{Name: "Adapter", Values: toStrings(AllAdapters)},
@@ -48,6 +51,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "InboxCategory", Values: toStrings(AllInboxCategories)},
 		{Name: "InboxState", Values: toStrings(AllInboxStates)},
 		{Name: "EventKind", Values: toStrings(AllEventKinds)},
+		{Name: "AgentSlashCommandSource", Values: toStrings(AllAgentSlashCommandSources)},
 		{Name: "IDEScheme", Values: toStrings(AllIDESchemes)},
 		{Name: "WSMessageType", Values: toStrings(AllWSMessageTypes)},
 		{Name: "WSClientMessageType", Values: toStrings(AllWSClientMessageTypes)},
@@ -70,6 +74,8 @@ func ExportedEnums() []EnumDef {
 		{Name: "Hebi8NodeKind", Values: toStrings(AllHebi8NodeKinds)},
 		{Name: "Hebi8SummaryQuality", Values: toStrings(AllHebi8SummaryQualities)},
 		{Name: "AgentAuthStatus", Values: toStrings(AllAgentAuthStatuses)},
+		{Name: "SessionRolloverTrigger", Values: toStrings(AllSessionRolloverTriggers)},
+		{Name: "SessionRolloverStatus", Values: toStrings(AllSessionRolloverStatuses)},
 	}
 }
 
@@ -88,10 +94,12 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(ProjectView{}),
 		reflect.TypeOf(AgentTestResult{}),
 		reflect.TypeOf(AgentModeOption{}),
+		reflect.TypeOf(AgentSlashCommand{}),
 		reflect.TypeOf(QuotaWindow{}),
 		reflect.TypeOf(AgentQuotaSnapshot{}),
 		reflect.TypeOf(AgentProbe{}),
 		reflect.TypeOf(MachineView{}),
+		reflect.TypeOf(ReleaseAsset{}), reflect.TypeOf(ReleaseInfo{}), reflect.TypeOf(NodeUpdateStatus{}), reflect.TypeOf(UpdateConfig{}), reflect.TypeOf(FleetUpdateJobStatus{}), reflect.TypeOf(FleetUpdateStatusResponse{}), reflect.TypeOf(TriggerUpdateRequest{}), reflect.TypeOf(TriggerUpdateResponse{}), reflect.TypeOf(DesktopUpdateStatus{}), reflect.TypeOf(RunnerUpdateProgressFrame{}),
 		reflect.TypeOf(SetupStatusView{}),
 		reflect.TypeOf(InboxItemView{}),
 		reflect.TypeOf(PAFocusPointer{}),
@@ -114,6 +122,10 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(ChildTaskView{}),
 		reflect.TypeOf(TokenUsage{}),
 		reflect.TypeOf(ContextUsage{}),
+		reflect.TypeOf(SessionRolloverConfig{}),
+		reflect.TypeOf(SessionRolloverEventPayload{}),
+		reflect.TypeOf(TaskRolloverSummary{}),
+		reflect.TypeOf(SessionRolloverRunView{}),
 		reflect.TypeOf(AttemptView{}),
 		reflect.TypeOf(TaskSummary{}),
 		reflect.TypeOf(ListTasksResponse{}),

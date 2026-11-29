@@ -203,16 +203,18 @@ type PendingInputRoute struct {
 	BaseSHA           string                        `json:"baseSha,omitempty"`
 	InputDeliveryID   string                        `json:"inputDeliveryId,omitempty"`
 	AnchorCapability  string                        `json:"anchorCapability,omitempty"`
-	Anchor            *protocol.ProjectAnchorConfig `json:"anchor,omitempty"`
-	ForceNewSession   bool                          `json:"forceNewSession,omitempty"`
-	TriggerKind       protocol.TriggerKind          `json:"triggerKind,omitempty"`
-	ActorKind         protocol.ActorKind            `json:"actorKind,omitempty"`
-	ActorID           string                        `json:"actorId,omitempty"`
+	Anchor                 *protocol.ProjectAnchorConfig `json:"anchor,omitempty"`
+	ForceNewSession        bool                          `json:"forceNewSession,omitempty"`
+	PreserveWorktree       bool                          `json:"preserveWorktree,omitempty"`
+	RolloverFallbackHeader string                        `json:"rolloverFallbackHeader,omitempty"`
+	TriggerKind            protocol.TriggerKind          `json:"triggerKind,omitempty"`
+	ActorKind              protocol.ActorKind            `json:"actorKind,omitempty"`
+	ActorID                string                        `json:"actorId,omitempty"`
 }
 
 var reservedQueuePayloadKeys = map[string]bool{
-	"machineId":         true,
-	"adapter":           true,
+	"machineId":              true,
+	"adapter":                true,
 	"partId":                 true,
 	"locationId":             true,
 	"isolation":              true,
@@ -220,14 +222,16 @@ var reservedQueuePayloadKeys = map[string]bool{
 	"desiredConfig":          true,
 	"explicitFullPermission": true,
 	"requiredResources":      true,
-	"worktreePath":      true,
-	"baseSha":           true,
-	"inputDeliveryId":   true,
-	"anchorCapability":  true,
-	"anchor":            true,
-	"forceNewSession":   true,
-	"actorKind":         true,
-	"actorId":           true,
+	"worktreePath":           true,
+	"baseSha":                true,
+	"inputDeliveryId":        true,
+	"anchorCapability":       true,
+	"anchor":                 true,
+	"forceNewSession":        true,
+	"preserveWorktree":       true,
+	"rolloverFallbackHeader": true,
+	"actorKind":              true,
+	"actorId":                true,
 }
 
 func sanitizeUserPendingPayload(in map[string]any) map[string]any {
@@ -642,16 +646,25 @@ func (s *Store) ReorderPendingInputs(ctx context.Context, taskID string, ordered
 // followupConfigTx records the user's reusable choices when the input is accepted.
 // The returned map is the separate execution snapshot for this input (including
 // turn-only options). Dequeuing it must never rewind a more recent selection.
-func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID, stored string, options map[string]string, explicitFull bool) (map[string]string, error) {
-	var original map[string]string
-	if err := json.Unmarshal([]byte(stored), &original); err != nil {
-		return nil, err
+func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID string, prevAdapter protocol.Adapter, stored string, options map[string]string, adapter protocol.Adapter, explicitFull bool) (map[string]string, error) {
+	original := map[string]string{}
+	if strings.TrimSpace(stored) != "" {
+		if err := json.Unmarshal([]byte(stored), &original); err != nil {
+			return nil, err
+		}
 	}
+	adapterChanged := adapter != "" && prevAdapter != "" && adapter != prevAdapter
 	defaults := make(map[string]string, len(original))
-	maps.Copy(defaults, original)
-	// Older tasks could store the initial attempt's full mode as a default.
-	if protocol.IsFullBypassMode(defaults["mode"]) {
-		delete(defaults, "mode")
+	if !adapterChanged {
+		maps.Copy(defaults, original)
+		// Older tasks could store the initial attempt's full mode as a default.
+		if protocol.IsFullBypassMode(defaults["mode"]) {
+			if protocol.IsAgyYoloMode(adapter, defaults["mode"]) {
+				defaults["mode"] = "yolo"
+			} else {
+				delete(defaults, "mode")
+			}
+		}
 	}
 	if model := strings.TrimSpace(options["model"]); model != "" {
 		defaults["model"] = model
@@ -660,6 +673,10 @@ func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID, stored string, op
 	switch strings.ToLower(mode) {
 	case "default", "ask", "auto", "agent", "acceptedits", "accept-edits", "workspace-write", "plan", "read-only", "readonly":
 		defaults["mode"] = mode
+	case "yolo":
+		if adapter == protocol.AdapterAgy && explicitFull {
+			defaults["mode"] = "yolo"
+		}
 	}
 	effortKeys := [...]string{"thought_level", "effort", "reasoning_effort"}
 	for _, key := range effortKeys {
@@ -671,13 +688,19 @@ func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID, stored string, op
 			break
 		}
 	}
-	if !maps.Equal(defaults, original) {
+	if !maps.Equal(defaults, original) || adapterChanged {
 		raw, err := json.Marshal(defaults)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE tasks SET desired_config_json = ? WHERE task_id = ?", string(raw), taskID); err != nil {
-			return nil, err
+		if adapterChanged {
+			if _, err := tx.ExecContext(ctx, "UPDATE tasks SET preferred_adapter = ?, desired_config_json = ? WHERE task_id = ?", string(adapter), string(raw), taskID); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, "UPDATE tasks SET desired_config_json = ? WHERE task_id = ?", string(raw), taskID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for k, v := range options {
@@ -686,7 +709,11 @@ func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID, stored string, op
 			// Already applied above, including effort alias normalization.
 		case "mode":
 			if mode != "" && (!protocol.IsFullBypassMode(mode) || explicitFull) {
-				defaults[k] = mode
+				if protocol.IsAgyYoloMode(adapter, mode) {
+					defaults[k] = "yolo"
+				} else {
+					defaults[k] = mode
+				}
 			}
 		default:
 			defaults[k] = v // Adapter-specific options apply to this attempt only.
@@ -893,11 +920,12 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			return fmt.Errorf("%w: task %s", ErrTaskArchived, p.TaskID)
 		}
 
+		prevAdapter := protocol.Adapter(prefAdapter)
 		adapter := p.Adapter
 		if adapter == "" {
-			adapter = protocol.Adapter(prefAdapter)
+			adapter = prevAdapter
 		}
-		mergedCfg, err := followupConfigTx(ctx, tx, p.TaskID, desiredCfgJSON, p.DesiredConfig, p.ExplicitFullPermission)
+		mergedCfg, err := followupConfigTx(ctx, tx, p.TaskID, prevAdapter, desiredCfgJSON, p.DesiredConfig, adapter, p.ExplicitFullPermission)
 		if err != nil {
 			return err
 		}
@@ -925,7 +953,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			Isolation:              p.Isolation,
 			RouteExplicit:          p.RouteExplicit,
 			DesiredConfig:          mergedCfg,
-			ExplicitFullPermission: p.ExplicitFullPermission,
+			ExplicitFullPermission: p.ExplicitFullPermission || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]),
 			RequiredResources: reqResources,
 			WorktreePath:      p.WorktreePath,
 			BaseSHA:           p.BaseSHA,
@@ -948,12 +976,137 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				return err
 			}
 
-			if p.Mode == protocol.FollowupModeSteer {
+			// Proactive auto :seal preemption: if a normal user message arrives while a background
+			// auto rollover_seal is in flight, preempt it cleanly so the user never waits behind it.
+			preemptAutoSeal := false
+			var autoSealPayload map[string]any
+			if actRec.TriggerKind == protocol.TriggerRolloverSeal && actRec.TriggerPayloadJSON != "" {
+				if json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &autoSealPayload) == nil {
+					if protocol.SessionRolloverTrigger(stringField(autoSealPayload, "rolloverTrigger")) == protocol.RolloverTriggerAuto {
+						preemptAutoSeal = true
+					}
+				}
+			}
+
+			if p.Mode == protocol.FollowupModeSteer || preemptAutoSeal {
 				// If the active attempt was never dispatched to any runner instance yet, cancel it immediately
 				// and fall through to create the new attempt directly!
 				if actRec.State == protocol.AttemptLeased && actRec.RunnerInstanceID == "" {
-					if err := cancelAttemptTx(ctx, tx, actRec, p.ActorID, "steered by user before dispatch", now, &res.Events); err != nil {
+					cancelReason := "steered by user before dispatch"
+					if preemptAutoSeal {
+						cancelReason = "preempted by user message"
+					}
+					if err := cancelAttemptTx(ctx, tx, actRec, p.ActorID, cancelReason, now, &res.Events); err != nil {
 						return err
+					}
+					if actRec.TriggerKind == protocol.TriggerRolloverSeal {
+						var sealPayload map[string]any
+						if actRec.TriggerPayloadJSON != "" {
+							_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &sealPayload)
+						}
+						runID := stringField(sealPayload, "rolloverRunId")
+						trig := protocol.SessionRolloverTrigger(stringField(sealPayload, "rolloverTrigger"))
+						if !trig.IsValid() {
+							trig = protocol.RolloverTriggerAuto
+						}
+						targetGen := int(int64Field(sealPayload, "rolloverTargetGen"))
+						targetNodeID := stringField(sealPayload, "rolloverTargetNodeId")
+						var usedBefore *int64
+						if ub := int64Field(sealPayload, "rolloverUsedBefore"); ub > 0 {
+							usedBefore = &ub
+						}
+						if st, stErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); stErr == nil {
+							if st.ActiveRunID == "" || st.ActiveRunID == runID {
+								st.ActiveRunID = ""
+								st.ActivePhase = RolloverPhaseNone
+								st.ActiveAttemptID = ""
+								st.PendingSettlement = nil
+								_ = saveTaskRolloverStateTx(ctx, tx, st, now)
+							}
+						}
+						reason := "steered_by_user"
+						if preemptAutoSeal {
+							reason = "preempted_by_user"
+						}
+						if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
+							RunID:      runID,
+							Trigger:    trig,
+							Status:     protocol.RolloverStatusInterrupted,
+							Generation: targetGen,
+							NodeID:     targetNodeID,
+							UsedBefore: usedBefore,
+							Reason:     reason,
+						}, now); evErr == nil {
+							res.Events = append(res.Events, evInt)
+						}
+					} else if actRec.TriggerKind == protocol.TriggerRolloverRenew {
+						var renewPayload map[string]any
+						if actRec.TriggerPayloadJSON != "" {
+							_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &renewPayload)
+						}
+						runID := stringField(renewPayload, "rolloverRunId")
+						trig := protocol.SessionRolloverTrigger(stringField(renewPayload, "rolloverTrigger"))
+						if !trig.IsValid() {
+							trig = protocol.RolloverTriggerManual
+						}
+						targetGen := int(int64Field(renewPayload, "rolloverTargetGen"))
+						targetNodeID := stringField(renewPayload, "rolloverTargetNodeId")
+						var usedBefore *int64
+						if ub := int64Field(renewPayload, "rolloverUsedBefore"); ub > 0 {
+							usedBefore = &ub
+						}
+						fallbackHeader := ""
+						if st, stErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); stErr == nil {
+							if st.PendingSwitch != nil {
+								fallbackHeader = strings.TrimSpace(st.PendingSwitch.FallbackHeader)
+								if runID == "" {
+									runID = st.PendingSwitch.RunID
+								}
+								if st.PendingSwitch.Trigger.IsValid() {
+									trig = st.PendingSwitch.Trigger
+								}
+								if targetGen <= 0 {
+									targetGen = st.PendingSwitch.TargetGeneration
+								}
+								if targetNodeID == "" {
+									targetNodeID = st.PendingSwitch.TargetNodeID
+								}
+								if usedBefore == nil && st.PendingSwitch.UsedBefore > 0 {
+									v := st.PendingSwitch.UsedBefore
+									usedBefore = &v
+								}
+							}
+							st.ActiveRunID = ""
+							st.ActivePhase = RolloverPhaseNone
+							st.ActiveAttemptID = ""
+							st.PendingSettlement = nil
+							st.PendingSwitch = nil
+							_ = saveTaskRolloverStateTx(ctx, tx, st, now)
+						}
+						_, _ = tx.ExecContext(ctx, `
+							UPDATE agent_sessions
+							SET locked = 1, runtime_state = 'dead', provider_session_id = NULL,
+							    closed_at = COALESCE(closed_at, ?), last_activity_at = ?
+							WHERE task_id = ?
+						`, now, now, p.TaskID)
+						if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
+							RunID:      runID,
+							Trigger:    trig,
+							Status:     protocol.RolloverStatusInterrupted,
+							Generation: targetGen,
+							NodeID:     targetNodeID,
+							UsedBefore: usedBefore,
+							Reason:     "steered_by_user",
+						}, now); evErr == nil {
+							res.Events = append(res.Events, evInt)
+						}
+						// Carry ForceNewSession + preserveWorktree + compact fallback brief onto the steered turn!
+						p.Mode = protocol.FollowupModeForkNewSession
+						userPayload["forceNewProviderSession"] = true
+						userPayload["preserveWorktree"] = true
+						if fallbackHeader != "" {
+							userPayload["rolloverFallbackHeader"] = fallbackHeader
+						}
 					}
 					activeAtt.Valid = false
 					activeAtt.String = ""
@@ -977,12 +1130,15 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, now, now); err != nil {
 						return err
 					}
-					// B9: Persist explicit steer cancellation intent on the active attempt.
+					// B9: Persist explicit steer cancellation intent on the active attempt (and rollover state if internal).
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE attempts
 						SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
 						WHERE attempt_id = ?
 					`, inputID, actRec.AttemptID); err != nil {
+						return err
+					}
+					if err := recordRolloverCancelIntentTx(ctx, tx, p.TaskID, actRec, "steer", inputID, now); err != nil {
 						return err
 					}
 					actRec.CancelRequested = true
@@ -1130,6 +1286,121 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			}
 		}
 
+		// P0 #2 Rollover Settlement & PendingSwitch Barrier:
+		// 1. If a rollover run or PendingSettlement is unsettled while active_attempt_id is NULL, enqueue safely.
+		// 2. If PendingSwitch is staged (e.g. seal committed AFTER Hub's pre-check and BEFORE this tx),
+		//    NEVER bypass lazy :renew by creating a direct gen1 attempt:
+		//    - For direct interactive followups, return ErrRolloverPendingSwitch so Hub immediately enters lazy :renew.
+		//    - For non-interactive followups (PA idemp / child notif / delegate), enqueue with pending_queue_drain=1
+		//      so queue drain triggers lazy :renew cleanly.
+		if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
+			return roErr
+		} else {
+			eligibleForPendingSwitch := projectID != protocol.PAProjectID &&
+				protocol.SessionAdapter(adapter).IsValid() &&
+				p.Mode != protocol.FollowupModeForkNewSession &&
+				roSt.PendingSwitch != nil
+			interactiveDirect := p.PAIdempotency == nil && p.ChildNotification == nil && p.RunnerParentGuard == nil && p.DelegationSent == nil
+			if roSt.ActiveRunID == "" && roSt.PendingSettlement == nil && eligibleForPendingSwitch && interactiveDirect {
+				return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
+			}
+			if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil || eligibleForPendingSwitch {
+				var pos int
+				if p.Mode == protocol.FollowupModeSteer {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE task_pending_inputs SET position = position + 1, updated_at = ?
+						WHERE task_id = ? AND state = 'queued'
+					`, now, p.TaskID); err != nil {
+						return err
+					}
+					pos = 1
+				} else {
+					if err := tx.QueryRowContext(ctx, `
+						SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
+					`, p.TaskID).Scan(&pos); err != nil {
+						return err
+					}
+				}
+				payloadBytes, err := json.Marshal(userPayload)
+				if err != nil {
+					return err
+				}
+				inputID := newID("inp")
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO task_pending_inputs (
+						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
+					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
+				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks SET pending_queue_drain = 1
+					WHERE task_id = ? AND active_attempt_id IS NULL
+				`, p.TaskID); err != nil {
+					return err
+				}
+				ev, err := insertEventTx(ctx, tx, eventInsert{
+					StreamID:   "task:" + p.TaskID,
+					ProjectID:  projectID,
+					TaskID:     p.TaskID,
+					ActorKind:  p.ActorKind,
+					ActorID:    p.ActorID,
+					Kind:       protocol.EventQueueUpdated,
+					Visibility: protocol.VisibilityTimeline,
+					Payload: map[string]any{
+						"action":  "enqueued",
+						"inputId": inputID,
+						"kind":    protocol.PendingInputFollowup,
+						"source":  p.Source,
+					},
+					CreatedAt: now,
+				})
+				if err != nil {
+					return err
+				}
+				res.Events = append(res.Events, ev)
+				res.PendingInput = &protocol.PendingInput{
+					InputID:   inputID,
+					TaskID:    p.TaskID,
+					ProjectID: projectID,
+					Kind:      protocol.PendingInputFollowup,
+					Source:    p.Source,
+					Body:      p.Body,
+					Payload:   userPayload,
+					Position:  pos,
+					State:     protocol.PendingInputQueued,
+					CreatedAt: now,
+					UpdatedAt: now,
+				}
+				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
+				if err != nil {
+					return err
+				}
+				if err := markChildNotificationDeliveredTx(); err != nil {
+					return err
+				}
+				if err := recordDelegationSentTx(); err != nil {
+					return err
+				}
+				if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
+					receipt := protocol.PAActionResult{
+						Action:  p.PAIdempotency.Action,
+						Status:  "ok",
+						Summary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
+						Data: map[string]any{
+							"taskId":  p.TaskID,
+							"mode":    p.Mode,
+							"inputId": inputID,
+						},
+					}
+					if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}
+
 		// Task is idle -> resolve latest delivery NOW and enforce B11 needs_verification gate before creating Attempt
 		inputDlv := p.InputDeliveryID
 		if inputDlv == "" && latestDlv.Valid {
@@ -1156,7 +1427,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			}
 		}
 
-		if p.ExplicitFullPermission {
+		if p.ExplicitFullPermission || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]) {
 			userPayload["explicitFullPermission"] = true
 		}
 
@@ -1324,6 +1595,105 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 				if err := cancelAttemptTx(ctx, tx, actRec, actorID, "steered before dispatch", now, &events); err != nil {
 					return err
 				}
+				if actRec.TriggerKind == protocol.TriggerRolloverSeal {
+					var sealPayload map[string]any
+					if actRec.TriggerPayloadJSON != "" {
+						_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &sealPayload)
+					}
+					runID := stringField(sealPayload, "rolloverRunId")
+					trig := protocol.SessionRolloverTrigger(stringField(sealPayload, "rolloverTrigger"))
+					if !trig.IsValid() {
+						trig = protocol.RolloverTriggerAuto
+					}
+					targetGen := int(int64Field(sealPayload, "rolloverTargetGen"))
+					targetNodeID := stringField(sealPayload, "rolloverTargetNodeId")
+					var usedBefore *int64
+					if ub := int64Field(sealPayload, "rolloverUsedBefore"); ub > 0 {
+						usedBefore = &ub
+					}
+					if st, stErr := loadTaskRolloverStateTx(ctx, tx, taskID); stErr == nil {
+						if st.ActiveRunID == "" || st.ActiveRunID == runID {
+							st.ActiveRunID = ""
+							st.ActivePhase = RolloverPhaseNone
+							st.ActiveAttemptID = ""
+							st.PendingSettlement = nil
+							_ = saveTaskRolloverStateTx(ctx, tx, st, now)
+						}
+					}
+					if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, taskID, "", protocol.SessionRolloverEventPayload{
+						RunID:      runID,
+						Trigger:    trig,
+						Status:     protocol.RolloverStatusInterrupted,
+						Generation: targetGen,
+						NodeID:     targetNodeID,
+						UsedBefore: usedBefore,
+						Reason:     "steered_by_user",
+					}, now); evErr == nil {
+						events = append(events, evInt)
+					}
+				} else if actRec.TriggerKind == protocol.TriggerRolloverRenew {
+					var renewPayload map[string]any
+					if actRec.TriggerPayloadJSON != "" {
+						_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &renewPayload)
+					}
+					runID := stringField(renewPayload, "rolloverRunId")
+					trig := protocol.SessionRolloverTrigger(stringField(renewPayload, "rolloverTrigger"))
+					if !trig.IsValid() {
+						trig = protocol.RolloverTriggerManual
+					}
+					targetGen := int(int64Field(renewPayload, "rolloverTargetGen"))
+					targetNodeID := stringField(renewPayload, "rolloverTargetNodeId")
+					var usedBefore *int64
+					if ub := int64Field(renewPayload, "rolloverUsedBefore"); ub > 0 {
+						usedBefore = &ub
+					}
+					fallbackHeader := ""
+					if st, stErr := loadTaskRolloverStateTx(ctx, tx, taskID); stErr == nil {
+						if st.PendingSwitch != nil {
+							fallbackHeader = strings.TrimSpace(st.PendingSwitch.FallbackHeader)
+							if runID == "" {
+								runID = st.PendingSwitch.RunID
+							}
+							if st.PendingSwitch.Trigger.IsValid() {
+								trig = st.PendingSwitch.Trigger
+							}
+							if targetGen <= 0 {
+								targetGen = st.PendingSwitch.TargetGeneration
+							}
+							if targetNodeID == "" {
+								targetNodeID = st.PendingSwitch.TargetNodeID
+							}
+							if usedBefore == nil && st.PendingSwitch.UsedBefore > 0 {
+								v := st.PendingSwitch.UsedBefore
+								usedBefore = &v
+							}
+						}
+						st.ActiveRunID = ""
+						st.ActivePhase = RolloverPhaseNone
+						st.ActiveAttemptID = ""
+						st.PendingSettlement = nil
+						st.PendingSwitch = nil
+						_ = saveTaskRolloverStateTx(ctx, tx, st, now)
+					}
+					_, _ = tx.ExecContext(ctx, `
+						UPDATE agent_sessions
+						SET locked = 1, runtime_state = 'dead', provider_session_id = NULL,
+						    closed_at = COALESCE(closed_at, ?), last_activity_at = ?
+						WHERE task_id = ?
+					`, now, now, taskID)
+					attachRolloverFallbackToQueuedInputTx(ctx, tx, taskID, inputID, fallbackHeader, now)
+					if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, taskID, "", protocol.SessionRolloverEventPayload{
+						RunID:      runID,
+						Trigger:    trig,
+						Status:     protocol.RolloverStatusInterrupted,
+						Generation: targetGen,
+						NodeID:     targetNodeID,
+						UsedBefore: usedBefore,
+						Reason:     "steered_by_user",
+					}, now); evErr == nil {
+						events = append(events, evInt)
+					}
+				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE tasks SET pending_queue_drain = 1, pending_steer_input_id = ?
 					WHERE task_id = ?
@@ -1336,6 +1706,9 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 					SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
 					WHERE attempt_id = ?
 				`, inputID, actRec.AttemptID); err != nil {
+					return err
+				}
+				if err := recordRolloverCancelIntentTx(ctx, tx, taskID, actRec, "steer", inputID, now); err != nil {
 					return err
 				}
 				actRec.CancelRequested = true
@@ -1517,16 +1890,41 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			source = protocol.PendingSourceDiffDrawer
 		}
 
+		prevAdapter := protocol.Adapter(prefAdapter)
 		adapter := p.Adapter
 		if adapter == "" {
-			adapter = protocol.Adapter(prefAdapter)
+			adapter = prevAdapter
 		}
 		desiredCfg := map[string]string{}
-		if desiredCfgJSON != "" {
+		if desiredCfgJSON != "" && (prevAdapter == "" || adapter == prevAdapter) {
 			_ = json.Unmarshal([]byte(desiredCfgJSON), &desiredCfg)
+			if protocol.IsFullBypassMode(desiredCfg["mode"]) {
+				if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+					desiredCfg["mode"] = "yolo"
+				} else {
+					delete(desiredCfg, "mode")
+				}
+			}
 		}
 		for k, v := range p.DesiredConfig {
-			desiredCfg[k] = v
+			trimmed := strings.TrimSpace(v)
+			if k == "mode" {
+				if trimmed == "" {
+					continue
+				}
+				if protocol.IsFullBypassMode(trimmed) && !p.ExplicitFullPermission && !protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+					continue
+				}
+				if protocol.IsAgyYoloMode(adapter, trimmed) {
+					trimmed = "yolo"
+				}
+				desiredCfg[k] = trimmed
+			} else if trimmed != "" {
+				desiredCfg[k] = v
+			}
+		}
+		if protocol.IsFullBypassMode(desiredCfg["mode"]) && !p.ExplicitFullPermission && !protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+			delete(desiredCfg, "mode")
 		}
 		reqResources := p.RequiredResources
 		if reqResources == nil {
@@ -1540,33 +1938,51 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			inputDlv = latestDlv.String
 		}
 
+		explicitFull := p.ExplicitFullPermission || protocol.IsAgyYoloMode(adapter, desiredCfg["mode"])
 		payload := map[string]any{
 			"annotationIds": uniqueIDs,
 			"deliveryIds":   deliveryIDs,
 			"prompt":        prompt,
 			"message":       p.Message,
 		}
+		if explicitFull {
+			payload["explicitFullPermission"] = true
+		}
 		annRoute := &PendingInputRoute{
-			MachineID:         p.MachineID,
-			Adapter:           adapter,
-			DesiredConfig:     desiredCfg,
-			RequiredResources: reqResources,
-			WorktreePath:      p.WorktreePath,
-			BaseSHA:           p.BaseSHA,
-			InputDeliveryID:   inputDlv,
-			AnchorCapability:  p.AnchorCapability,
-			Anchor:            p.Anchor,
-			ForceNewSession:   p.ForceNewSession,
-			ActorKind:         protocol.ActorHuman,
-			ActorID:           p.ActorID,
+			MachineID:              p.MachineID,
+			Adapter:                adapter,
+			DesiredConfig:          desiredCfg,
+			ExplicitFullPermission: explicitFull,
+			RequiredResources:      reqResources,
+			WorktreePath:           p.WorktreePath,
+			BaseSHA:                p.BaseSHA,
+			InputDeliveryID:        inputDlv,
+			AnchorCapability:       p.AnchorCapability,
+			Anchor:                 p.Anchor,
+			ForceNewSession:        p.ForceNewSession,
+			ActorKind:              protocol.ActorHuman,
+			ActorID:                p.ActorID,
 		}
 		annRouteVal, err := marshalPendingInputRoute(annRoute)
 		if err != nil {
 			return err
 		}
 
-		if activeAtt.Valid && activeAtt.String != "" {
-			// Task currently running / swarm_monitoring -> queue into task_pending_inputs
+		roUnsettled := false
+		if !activeAtt.Valid || activeAtt.String == "" {
+			if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
+				return roErr
+			} else if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
+				roUnsettled = true
+			} else if !p.ForceNewSession && roSt.PendingSwitch != nil && projectID != protocol.PAProjectID && protocol.SessionAdapter(adapter).IsValid() {
+				// P0 #2: Seal committed pendingSwitch right after Hub's pre-check; abort cleanly
+				// (SQLite rolls back open->queued annotation update) so Hub enters lazy :renew!
+				return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
+			}
+		}
+
+		if (activeAtt.Valid && activeAtt.String != "") || roUnsettled {
+			// Task currently running / swarm_monitoring / unsettled rollover -> queue into task_pending_inputs
 			var nextPos int
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
@@ -1589,6 +2005,14 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			`, inputID, p.TaskID, projectID, string(source), bodySummary, string(payloadBytes), annRouteVal, nextPos, now, now)
 			if err != nil {
 				return err
+			}
+			if roUnsettled {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks SET pending_queue_drain = 1
+					WHERE task_id = ? AND active_attempt_id IS NULL
+				`, p.TaskID); err != nil {
+					return err
+				}
 			}
 			ev, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + p.TaskID,
@@ -1934,6 +2358,14 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			return nil
 		}
 
+		// P0 #2 Rollover Settlement Barrier: wait until active rollover / PendingSettlement settles
+		// before consuming queued inputs (leaving pending_queue_drain intact).
+		if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
+			return roErr
+		} else if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
+			return nil
+		}
+
 		// B11: NEVER auto-consume pending queue when previous attempt requires human site verification!
 		if _, err := checkNeedsVerificationTx(ctx, tx, p.TaskID, false, ""); err != nil {
 			if errors.Is(err, ErrVerificationRequired) {
@@ -1992,6 +2424,7 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		}
 
 		// NEW-1: Read routing overrides STRICTLY from server-written route_json, NEVER from user-editable payload_json!
+		// Dequeuing a queued item MUST NEVER mutate tasks.desired_config_json / preferred_adapter (never rewind newer defaults).
 		rt := parsePendingInputRoute(routeRaw)
 		machineID := p.MachineID
 		adapter := p.Adapter
@@ -1999,10 +2432,6 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		locationID := p.LocationID
 		isolation := p.Isolation
 		routeExplicit := p.RouteExplicit
-		desiredCfg, err := followupConfigTx(ctx, tx, p.TaskID, desiredCfgJSON, p.DesiredConfig, p.ExplicitFullPermission)
-		if err != nil {
-			return err
-		}
 		reqResources := p.RequiredResources
 		if reqResources == nil {
 			reqResources = []string{}
@@ -2042,15 +2471,6 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 				partID = rt.PartID
 				locationID = rt.LocationID
 			}
-			if rt.DesiredConfig != nil {
-				// The route freezes the submitted choices, even if the queue is reordered.
-				desiredCfg = make(map[string]string, len(rt.DesiredConfig))
-				maps.Copy(desiredCfg, p.DesiredConfig)
-				maps.Copy(desiredCfg, rt.DesiredConfig)
-				if !rt.ExplicitFullPermission && protocol.IsFullBypassMode(desiredCfg["mode"]) {
-					delete(desiredCfg, "mode") // legacy queue snapshot
-				}
-			}
 			if rt.RequiredResources != nil {
 				reqResources = rt.RequiredResources
 			}
@@ -2080,6 +2500,48 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		if adapter == "" {
 			adapter = protocol.Adapter(prefAdapter)
 		}
+
+		desiredCfg := map[string]string{}
+		if rt != nil && rt.DesiredConfig != nil {
+			// The route freezes the submitted choices, even if the queue is reordered.
+			maps.Copy(desiredCfg, p.DesiredConfig)
+			maps.Copy(desiredCfg, rt.DesiredConfig)
+			if protocol.IsFullBypassMode(desiredCfg["mode"]) {
+				if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+					desiredCfg["mode"] = "yolo"
+				} else if !rt.ExplicitFullPermission {
+					delete(desiredCfg, "mode") // legacy queue snapshot
+				}
+			}
+		} else {
+			if desiredCfgJSON != "" && (prefAdapter == "" || adapter == protocol.Adapter(prefAdapter)) {
+				_ = json.Unmarshal([]byte(desiredCfgJSON), &desiredCfg)
+				if protocol.IsFullBypassMode(desiredCfg["mode"]) {
+					if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+						desiredCfg["mode"] = "yolo"
+					} else {
+						delete(desiredCfg, "mode")
+					}
+				}
+			}
+			for k, v := range p.DesiredConfig {
+				trimmed := strings.TrimSpace(v)
+				if k == "mode" {
+					if trimmed == "" {
+						continue
+					}
+					if protocol.IsFullBypassMode(trimmed) && !p.ExplicitFullPermission && !protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+						continue
+					}
+					if protocol.IsAgyYoloMode(adapter, trimmed) {
+						trimmed = "yolo"
+					}
+					desiredCfg[k] = trimmed
+				} else if trimmed != "" {
+					desiredCfg[k] = v
+				}
+			}
+		}
 		// NEW-2: Normal queued followups leave rt.InputDeliveryID empty so latest formal delivery (e.g. D2) is resolved HERE!
 		if inputDlv == "" && latestDlv.Valid {
 			inputDlv = latestDlv.String
@@ -2097,8 +2559,16 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		}
 
 		triggerPayload := sanitizeUserPendingPayload(pi.Payload)
-		if (rt != nil && rt.ExplicitFullPermission) || (rt == nil && p.ExplicitFullPermission) {
+		if (rt != nil && rt.ExplicitFullPermission) || (rt == nil && p.ExplicitFullPermission) || protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
 			triggerPayload["explicitFullPermission"] = true
+		}
+		if rt != nil && rt.PreserveWorktree {
+			triggerPayload["preserveWorktree"] = true
+		}
+		if rt != nil && strings.TrimSpace(rt.RolloverFallbackHeader) != "" {
+			triggerPayload["rolloverFallbackHeader"] = strings.TrimSpace(rt.RolloverFallbackHeader)
+			triggerPayload["forceNewProviderSession"] = true
+			forceNewSession = true
 		}
 
 		att, evAtt, err := createAttemptInTx(ctx, tx, createAttemptTxParams{

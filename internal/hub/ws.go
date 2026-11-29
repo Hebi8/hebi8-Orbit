@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	wsPageSize            = 50
-	maxWatchedAttempts    = 64
-	clientWSMaxReadBytes  = 64 << 10
+	wsPageSize           = 50
+	maxWatchedAttempts   = 64
+	clientWSMaxReadBytes = 64 << 10
 )
 
 var errWSRevoked = errors.New("client websocket revoked")
@@ -189,19 +189,22 @@ func isWatchableRawACPEvent(ev protocol.EventRecord) bool {
 		protocol.EventACPThoughtBatch,
 		protocol.EventACPToolCall,
 		protocol.EventACPToolCallUpdate,
-		protocol.EventACPUsage:
+		protocol.EventACPUsage,
+		protocol.EventACPCommandsUpdate:
 		return true
 	default:
 		return false
 	}
 }
 
-// Broadcast notifies connected subscribers when any non-raw event (or live acp.usage update) was committed,
+// Broadcast notifies connected subscribers when any non-raw event (or live acp.usage / acp.commands_update) was committed,
 // and selectively wakes clients watching a specific attemptId when raw_acp streaming events arrive.
 func (b *EventBroker) Broadcast(events ...protocol.EventRecord) {
 	var watchedAttemptIDs map[string]struct{}
 	for _, ev := range events {
-		if ev.Visibility != protocol.VisibilityRawACP || ev.Kind == protocol.EventACPUsage {
+		if ev.Visibility != protocol.VisibilityRawACP ||
+			ev.Kind == protocol.EventACPUsage ||
+			ev.Kind == protocol.EventACPCommandsUpdate {
 			b.Notify()
 			return
 		}
@@ -227,21 +230,27 @@ func (b *EventBroker) Broadcast(events ...protocol.EventRecord) {
 	}
 }
 
-// projectWSEvent converts raw acp.usage records into lightweight non-raw notifications for client WS.
+// projectWSEvent converts raw acp.usage / acp.commands_update records into lightweight non-raw notifications for client WS.
 func projectWSEvent(ev protocol.EventRecord) protocol.EventRecord {
-	if ev.Kind != protocol.EventACPUsage {
+	switch ev.Kind {
+	case protocol.EventACPUsage:
+		slim := make(map[string]any, 2)
+		if v, ok := ev.Payload["used"]; ok {
+			slim["used"] = v
+		}
+		if v, ok := ev.Payload["size"]; ok {
+			slim["size"] = v
+		}
+		ev.Visibility = protocol.VisibilityTimeline
+		ev.Payload = slim
+		return ev
+	case protocol.EventACPCommandsUpdate:
+		ev.Visibility = protocol.VisibilityTimeline
+		ev.Payload = map[string]any{}
+		return ev
+	default:
 		return ev
 	}
-	slim := make(map[string]any, 2)
-	if v, ok := ev.Payload["used"]; ok {
-		slim["used"] = v
-	}
-	if v, ok := ev.Payload["size"]; ok {
-		slim["size"] = v
-	}
-	ev.Visibility = protocol.VisibilityTimeline
-	ev.Payload = slim
-	return ev
 }
 
 type clientWSConn struct {

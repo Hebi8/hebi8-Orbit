@@ -170,6 +170,8 @@ const (
 	TriggerWorkspaceImport TriggerKind = "workspace_import"
 	TriggerManualImport    TriggerKind = "manual_import"
 	TriggerChildResult     TriggerKind = "child_result"
+	TriggerRolloverSeal    TriggerKind = "rollover_seal"
+	TriggerRolloverRenew   TriggerKind = "rollover_renew"
 )
 
 var AllTriggerKinds = []TriggerKind{
@@ -181,9 +183,16 @@ var AllTriggerKinds = []TriggerKind{
 	TriggerWorkspaceImport,
 	TriggerManualImport,
 	TriggerChildResult,
+	TriggerRolloverSeal,
+	TriggerRolloverRenew,
 }
 
 func (v TriggerKind) IsValid() bool { return slices.Contains(AllTriggerKinds, v) }
+
+// IsInternalRollover reports whether the trigger belongs to a hidden rollover :seal or :renew turn.
+func (v TriggerKind) IsInternalRollover() bool {
+	return v == TriggerRolloverSeal || v == TriggerRolloverRenew
+}
 
 // DeployPhase tracks resumable SSH deployment phases.
 type DeployPhase string
@@ -557,6 +566,15 @@ func (v InboxState) IsValid() bool { return slices.Contains(AllInboxStates, v) }
 // EventKind enumerates canonical event types stored in events.kind.
 type EventKind string
 
+type AgentSlashCommandSource string
+
+const (
+	SlashCommandSourceACP   AgentSlashCommandSource = "acp"
+	SlashCommandSourceOrbit AgentSlashCommandSource = "orbit"
+)
+
+var AllAgentSlashCommandSources = []AgentSlashCommandSource{SlashCommandSourceACP, SlashCommandSourceOrbit}
+
 const (
 	EventTaskCreated             EventKind = "task.created"
 	EventTaskStateChanged        EventKind = "task.state_changed"
@@ -589,6 +607,9 @@ const (
 	EventACPToolCallUpdate       EventKind = "acp.tool_call_update"
 	EventACPUnsolicitedUpdate    EventKind = "acp.unsolicited_update"
 	EventACPUsage                EventKind = "acp.usage"
+	EventACPCommandsUpdate       EventKind = "acp.commands_update"
+	EventACPCompactDone          EventKind = "acp.compact_done"
+	EventSessionRollover         EventKind = "session.rollover"
 	EventPATurn                  EventKind = "pa.turn"
 	EventPAActionExecuted        EventKind = "pa.action_executed"
 	EventPAThreadCreated         EventKind = "pa.thread_created"
@@ -642,6 +663,9 @@ var AllEventKinds = []EventKind{
 	EventACPToolCallUpdate,
 	EventACPUnsolicitedUpdate,
 	EventACPUsage,
+	EventACPCommandsUpdate,
+	EventACPCompactDone,
+	EventSessionRollover,
 	EventPATurn,
 	EventPAActionExecuted,
 	EventPAThreadCreated,
@@ -693,6 +717,7 @@ const (
 	WSMessageWatchAck    WSMessageType = "watch_ack"
 	WSMessageHubMigrated WSMessageType = "hub.migrated"
 	WSMessageAgentAuth   WSMessageType = "agent_auth"
+	WSMessageUpdatesChanged WSMessageType = "updates.changed"
 )
 
 var AllWSMessageTypes = []WSMessageType{
@@ -703,6 +728,7 @@ var AllWSMessageTypes = []WSMessageType{
 	WSMessageWatchAck,
 	WSMessageHubMigrated,
 	WSMessageAgentAuth,
+	WSMessageUpdatesChanged,
 }
 
 // WSClientMessageType identifies client-to-server WebSocket control frame kinds on /ws/client.
@@ -783,6 +809,7 @@ const (
 	RunnerMsgHubMigrated     RunnerWSMessageType = "hub.migrated"
 	RunnerMsgAgentAuthUpdate RunnerWSMessageType = "runner.agent_auth_update"
 	RunnerMsgRPCResult       RunnerWSMessageType = "runner.rpc_result"
+	RunnerMsgUpdateProgress RunnerWSMessageType = "runner.update_progress"
 )
 
 var AllRunnerWSMessageTypes = []RunnerWSMessageType{
@@ -802,6 +829,7 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgQuotasReport,
 	RunnerMsgAgentAuthUpdate,
 	RunnerMsgRPCResult,
+	RunnerMsgUpdateProgress,
 	RunnerMsgHubMigrated,
 }
 
@@ -1108,12 +1136,13 @@ func (v LocationIsolation) IsValid() bool { return slices.Contains(AllLocationIs
 
 // Runner control-plane capability flags negotiated in runner.hello / hub.welcome.
 const (
-	RunnerCapAgentsV1  = "agents.v1"
-	RunnerCapFSV1      = "fs.v1"
-	RunnerCapBundleV1  = "bundle.v1"
+	RunnerCapAgentsV1    = "agents.v1"
+	RunnerCapFSV1        = "fs.v1"
+	RunnerCapBundleV1    = "bundle.v1"
 	RunnerCapFSPlainV1   = "fs.plain.v1"
 	RunnerCapQuotasV1    = "quotas.v1"
 	RunnerCapAgentAuthV1 = "agent_auth.v1"
+	RunnerCapAppBundle = "app_bundle"
 )
 
 // PinnedBridgePackages defines the exact whitelisted npm packages installed into <dataDir>/acp-adapters.

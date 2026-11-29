@@ -33,6 +33,9 @@ var sha256Regex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // ServerOptions configures an orbit-hub Server instance.
 type ServerOptions struct {
+	HubVersion          string
+	Executable          string
+	Restart             func()
 	SourceRunnerDir     string
 	HubConfig           protocol.HubConfig
 	Store               *store.Store
@@ -45,6 +48,7 @@ type ServerOptions struct {
 
 // Server serves the Orbit REST API, client/runner WebSockets, blob storage, and embedded SPA.
 type Server struct {
+	updates           *updateManager
 	sourceRunnerDir   string
 	lifeCtx           context.Context
 	writeGate         sync.RWMutex
@@ -222,6 +226,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		return nil, err
 	}
 
+	s.initUpdates(opts.HubVersion, opts.Executable, opts.Restart)
 	s.router = s.buildRouter()
 	// Retry any pending frozen delivery directory cleanups recorded in SQLite from prior runs.
 	s.retryPendingDeliveryCleanups(ctx)
@@ -278,6 +283,17 @@ func (s *Server) getHebi8BeforeCommitHook() func() error {
 
 // Shutdown closes active runner/client WebSocket connections and waits for background tasks.
 func (s *Server) Shutdown() {
+	if s.updates != nil {
+		s.updates.mu.Lock()
+		s.updates.stopped = true
+		s.updates.stopOnce.Do(func() {
+			if s.updates.stopCancel != nil {
+				s.updates.stopCancel()
+			}
+			close(s.updates.stop)
+		})
+		s.updates.mu.Unlock()
+	}
 	s.closeAllClientWS()
 	s.runners.CloseAll()
 	s.bgWG.Wait()
@@ -415,6 +431,12 @@ func (s *Server) buildRouter() http.Handler {
 	r.Route("/api", func(api chi.Router) {
 		api.Use(s.authMiddleware)
 
+		api.Get("/v1/updates/status", s.handleUpdateStatus)
+		api.Post("/v1/updates/check", s.handleUpdateCheck)
+		api.Put("/v1/updates/config", s.handleUpdateConfig)
+		api.Post("/v1/updates/apply", s.handleUpdateApply)
+		api.Get("/v1/settings/rollover", s.handleGetRolloverSettings)
+		api.Put("/v1/settings/rollover", s.handleUpdateRolloverSettings)
 		api.Post("/ws-ticket", s.handleCreateWSTicket)
 		api.Post("/auth/handoff", s.handleCreateAuthHandoff)
 		api.Post("/auth/logout", s.handleLogoutClient)

@@ -43,6 +43,56 @@ export function useDesktopLocalCore(enabled = true) {
   });
 }
 
+function isActiveUpdatePhase(state?: string | null): boolean {
+  return (
+    state === 'checking' ||
+    state === 'downloading' ||
+    state === 'verifying' ||
+    state === 'installing' ||
+    state === 'restarting'
+  );
+}
+
+export function useFleetUpdates(enabled = true) {
+  return useQuery({
+    queryKey: ['fleet-updates'],
+    queryFn: api.getFleetUpdateStatus,
+    enabled,
+    staleTime: 15_000,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data) return false;
+      if (isActiveUpdatePhase(data.fleetJob?.state)) return 3_000;
+      if ((data.nodes ?? []).some((n) => isActiveUpdatePhase(n.state))) return 3_000;
+      return false;
+    },
+  });
+}
+
+export function useDesktopLocalUpdate(enabled = true, forcePoll = false) {
+  return useQuery({
+    queryKey: ['desktop-local-update'],
+    queryFn: api.getDesktopUpdateStatus,
+    enabled,
+    staleTime: 5_000,
+    retry: false,
+    refetchInterval: (query) => {
+      if (forcePoll) return 1_000;
+      return isActiveUpdatePhase(query.state.data?.state) ? 1_000 : false;
+    },
+  });
+}
+
+export function useRolloverSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['rollover-settings'],
+    queryFn: api.getRolloverSettings,
+    enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
 export function useAllTasks(opts?: {
   limit?: number;
   excludeProject?: string;

@@ -101,8 +101,10 @@
 - **右侧会话栏关闭键改 `×`**：取消语义模糊的「全屏会话」按钮，改为直观的 `×` 关闭图标，点击直接退出分栏返回全宽会话。
 - **行内批注全宽自适应**：代码区行内 Review 评论卡片与回复输入框适应代码区全宽（取消左侧大缩进）。
 
-### 5. 全站单块过程折叠与历史正文永不隐藏（参考 Lody）
-- **单轮单一折叠块**：全站（桌面端各会话、子会话抽屉、完整子会话页、Hebi8 及移动端）单轮内的全部思考过程与工具调用步骤收拢为单一 **`过程 · 思考与 N 步调用`** 折叠块，不再拆成多个零散折叠条刷屏。
+### 5. 按正文分段的过程折叠与历史正文永不隐藏（参考 Lody Option C/A）
+- **按时间顺序分段**：相邻思考与工具调用组成一个过程组；中途正文在原位完整可见，并切断前后过程组。完成的组折叠为 `思考与 N 步调用` 等低刺激摘要。
+- **流式过程组**：末尾活动组保持固定首排状态、工具计数和耗时；第二排展示最新完整有效思考段落，跳过 agy 占位句与未闭合 Markdown 标题。展开时直接进入单层时间顺序目录，思考按段落展开，连续已完成读取合并为一行。
+- **反馈与降噪**：`acp.compact_done` 和会话 rollover 在时间线中显示中性反馈；工具失败不在过程摘要或步骤行显示红色错误标记；已处理审批不附在回答末尾，只保留待处理审批卡。
 - **多轮正文永久可见**：多轮对话中每一轮的正式正文回复**永久直接保留可见**，发起下一轮对话绝不把前文折起或隐藏。
 
 ---
@@ -241,7 +243,7 @@
   - `web/src/pages/OnboardingPage.tsx` & `web/src/components/AgentList.tsx`：**去两步化单步隔离 `一键安装`**（配私有目录说明、安装中态、安装后未登录直达登录引导 + 重新检测、离线禁用态）与引导页本机实时延迟展示。
   - `web/src/components/MachinesPopover.tsx`：**全节点真实 RTT 分档展示（`<60ms` 绿 / `>=60ms` 琥珀 / 探测中 `在线` / 离线相对时间）**与本地托管核心极淡常驻提示。
   - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：全站统一 `[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层 + 空态 `disabled` 发送键 + 分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
-  - `web/src/session/SessionPage.tsx`、`web/src/session/RightCard.tsx`、`web/src/session/ChildSessionDrawer.tsx`、`web/src/session/SubsessionStrip.tsx`、`web/src/session/Turn.tsx`、`web/src/components/IdeOpenButton.tsx`、`web/src/components/FolderChangesCard.tsx`：顶栏去重、可折叠紧凑 `RightCard`、IDE 铅笔原位编辑、全宽通透普通文件夹变更条、单块过程折叠 + 保留历史正文、单层子会话抽屉与 `↗ / ↵` 极简通信轨。
+  - `web/src/session/SessionPage.tsx`、`web/src/session/RightCard.tsx`、`web/src/session/ChildSessionDrawer.tsx`、`web/src/session/SubsessionStrip.tsx`、`web/src/session/Turn.tsx`、`web/src/components/IdeOpenButton.tsx`、`web/src/components/FolderChangesCard.tsx`：顶栏去重、可折叠紧凑 `RightCard`、IDE 铅笔原位编辑、全宽通透普通文件夹变更条、按正文分段过程折叠 + 保留历史正文、单层子会话抽屉与 `↗ / ↵` 极简通信轨。
   - `web/src/windows/ReviewOverlay.tsx` & `web/src/windows/CodeReviewPane.tsx`：统一/分栏 Diff + 高亮、`Checkpoint` 发送前撤销、`×` 关闭键、全宽行内批注卡片。
   - `web/src/pages/PAPage.tsx` & `web/src/components/Hebi8LineDrawer.tsx`：PA 暂不挂子会话、独立跨目录提示卡片、顶栏单一树形图标、底部按需快速汇总建议条、`HEAD` 置顶 Git-Tree。
   - `web/src/pages/ProjectPage.tsx`、`web/src/components/DirBrowseModal.tsx`、`web/src/pages/SettingsPage.tsx`：去冗余默认隔离策略、Part/路径独立编辑删除、Codex 风格目录选择器、主控顺位左侧简洁拖拽手柄调序 + **全节点真实 RTT + 主控交接五态受控面板（轻确认/活跃任务阻断/三步交接/失败回滚/完成落位）**、全量非本机离线/YAML/SSH 设备展开管理与两步删除、**底部极简「本机核心与 CLI」区块（后台常驻停启 + `h8o` 一键安装）**、故障横幅 `×` 关闭。
@@ -255,3 +257,20 @@
 ## 九、后续待办（未纳入本轮定稿）
 
 - **全局留白与呼吸感微调（缓解局部紧凑压迫感）**：本轮优先收口了结构、交互与状态语义定稿，全站字号/行距/区块留白的整体呼吸感调优留待下一轮专项视觉打磨处理。
+
+### ACP 斜杠命令与显式压缩反馈
+- Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令，按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。
+- `rollover` 仅在可切换的既有普通会话中展示（新建线程、Hebi8/PA、`ssh_deploy`、已归档会话自动隐藏）；命令提示不改变既有 Composer 底栏与分屏等高规则。
+- 用户显式发送 `/compact` 且 ACP 正常结束时，即使没有正文，也显示一条简短完成反馈；失败则显示失败反馈。仅 `agy` 的纯 `/compact` 附加默认保留重点指令。
+
+### 线状会话节点切换分隔线（RolloverDivider）
+- 会话时间线按 `runId` 合并同一切换周期的状态更新，在对应回合位置展示一条低刺激细线分隔行（`sealing` / `sealed` / `switching` / `done` 含 `第 N 代` 与 `A → B` token 变化 / `failed`）；被用户新消息抢占的自动封存（`interrupted`）完全静默不留噪音。
+- 历史分隔线通过 `TaskTimelineResponse.RolloverRuns` 独立返回，不受普通时间线 500 条事件分页影响。
+
+### 设置页五区结构与全网更新面板（v4.2）
+- 设置页（`设置`）采用桌面端左侧二级导航（`>= 780px`）+ 移动端顶部横向标签（`< 780px`），划分为 5 个清晰分区：
+  1. **常规与外观**：工作区名称、网络 ID 复制、深/浅色主题、桌面端切换网络与登出；
+  2. **网络与主控**：主控顺位拖拽与九态交接面板、Tailscale 外部接入、网络发现、已登录客户端设备；
+  3. **机器与 Agent**：支持 `?machine=` 深链定位展开（离开时清参数不回弹）、显示名/角色/SSH 别名、`AgentList`、目录白名单与两步移除；
+  4. **会话与连续性**：自动节点切换（Linear Session Rollover）开关与 6 项精确阈值配置（与后端边界一致），以及推理过程展示概览；
+  5. **版本与更新**：GitHub Releases 自动检查设置、发行说明、统一设备版本列表（本机桌面端 `.app`/`h8o-client` + 主控 Hub + 全网 Runner）、单机更新与两步确认全网一键更新（先非主控 Runner、后主控 Hub），以及桌面端底部的「本机核心与 CLI」。

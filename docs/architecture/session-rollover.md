@@ -1,0 +1,49 @@
+# 线状会话节点切换（Linear Session Rollover）架构契约
+
+本文档记录 `hebi8-Orbit` 普通主会话与子会话（不含已采用 Git-Tree 折叠模型的 Hebi8/PA 及 `ssh_deploy`）的底层 ACP 多会话无缝衔接机制。
+
+## 1. 核心目标
+
+在不依赖单一 ACP 适配器原生 `/compact` 稳定性的前提下，把多个底层 ACP 会话按线性代际（generation `1 → 2 → …`）抽象到同一条 Orbit Session（Task）时间线上：
+
+- 对用户而言仍是一条连续对话，历史回合正文永久保留；
+- 保留原生 `/compact` 对照（其中 `agy` 裸 `/compact` 自动附加保留重点指令，并在零正文输出时写出可见的 `acp.compact_done` 反馈）；
+- 底层通过 **形态 B 懒切换（Form B Lazy Switch）** 完成 `:seal`（封存交接）与 `:renew`（新节点承接），所有内部 `:seal`/`:renew` 回合对正文流、未读蓝点、Inbox、子任务列表及父会话唤醒完全隐藏，时间线只展示一条低刺激的 `session.rollover` 分隔行。
+
+## 2. 阈值与配置契约
+
+全局配置通过 SQLite 持久化，并由 `GET/PUT /api/v1/settings/rollover`（单写事务原子读-合并-校验-写）管理，对应协议 DTO `SessionRolloverConfig`：
+
+| 字段 | 默认值 | 校验边界 | 说明 |
+|---|---|---|---|
+| `enabled` | `true` | `bool` | 是否启用回合末主动自动切换 |
+| `minTokens` | `300000` | `[0, 5000000]` | 中/大上下文窗口的下限（`0` 表示不设下限） |
+| `maxTokens` | `350000` | `[minTokens, 5000000]` | 绝对上下文上限（窗口大小未知时亦作为兜底阈值） |
+| `windowRatio` | `0.40` | `[0.05, 0.95]` | 上下文窗口占比目标 |
+| `maxWindowRatio` | `0.75` | `[windowRatio, 0.98]` | 小窗口上限保护，避免 200K 窗口永远无法触达下限 |
+| `minDeltaTokens` | `80000` | `[0, 5000000]` | 距上次切换的最小净增量防抖 |
+
+有效阈值公式：
+- 已知 `size > 0`：`threshold = min(clamp(floor(size * windowRatio), minTokens, maxTokens), floor(size * maxWindowRatio))`
+- 未知 `size == 0` 且 `used > 0`：退回 `maxTokens`（若 `maxTokens == 0` 则不触发自动切换）
+- 满足 `used >= threshold` 且 `(used - lastRolloverUsedTokens) >= minDeltaTokens` 时触发自动封存。
+
+## 3. 状态机与硬不变量
+
+per-task 状态表 `task_rollover_state` 维护 `generation`、`active_run_id`、`active_phase`、`active_attempt_id`、`pending_switch_json`、`pending_settlement_json`、`degraded_by_native_compact`、`cancel_intent_kind` / `cancel_steer_input_id` 与 token 峰值/基线：
+
+1. **手动 `/rollover [hint]`**：在 Hub `handleFollowupTask` 本地拦截，不作为普通消息发给 Agent；PA/Hebi8 与 `ssh_deploy` 明确拒绝（且前端菜单隐藏 `/rollover`）。
+2. **Warm `:seal` 与冷降级（Cold Fallback）**：
+   - 仅当存在有效 `providerSessionId` 且 `!degraded_by_native_compact` 时执行隐藏 `rollover_seal`（带 `TemporaryThoughtLevel: "low"` 且 Runner 严格要求复用原 `providerSessionId`，不可恢复时绝不新建空会话冒充 warm seal）；
+   - 同批 `acp.usage` 按 outbox 顺序逐条检查陡降（>35% 且 >40K）或收到显式 `/compact` 时标记 `degraded_by_native_compact = true`，后续封存直接走单事务原子提交的冷文本交接包（`<= 22,500` 字符）；
+   - 若封存期间已有排队消息，提交 `sealed` 时同事务设置 `pending_queue_drain = 1`，避免 Hub 重启导致队列滞留。
+3. **自动封存抢占与原子结算**：
+   - 用户在自动 `:seal` 期间发送新消息时，原子取消该自动 `:seal`（记录静默 `interrupted`）并立即处理用户消息；已取消/清空的 `runId` 严禁被派发失败回调复活为 `sealed`；
+   - 终态落库时与清理 `tasks.active_attempt_id` 在同一 `BEGIN IMMEDIATE` 事务中写入 `pending_settlement_json`，并由 CAS 守卫防止孤儿恢复或并发追问抢跑。
+4. **Form B 懒 `:renew` 与工作树延续**：
+   - 下条正常追问或批注进入写事务时若检测到 `pending_switch_json` 非空，强制进入 `:renew` 路径，绝不绕过切换直接跑在旧 `gen1`；
+   - `:renew` 以 `ForceNewProviderSession: true` + `ReuseWorktree: true` 在同一校验过的 worktree/CWD（保留已验证的原始 `base_sha`，即便源分支推进或工作区有未提交修改也不误报 `ERR_WORKTREE_DIRTY` / `ERR_WORKTREE_SHA_MISMATCH`）开启全新 ACP 会话并注入交接上下文；跨机路由则不复用旧机绝对路径，按目标机 anchor 重建；
+   - 内部 `:seal`/`:renew` 遇权限请求时直接中止走兜底，不创建审批卡/Inbox 项；若用户在 `:renew` 期间显式点击 `Stop`，持久化取消意图优先于迟到的 `succeeded` 帧，保留队列不误发暂存消息；
+   - `:renew` 失败时仍带兜底交接摘要继续执行用户消息，确保会话永不卡死。
+5. **时间线持久分隔线**：
+   - `session.rollover` 事件按 `visibility = "timeline"` 持久化，`TaskTimelineResponse.RolloverRuns` 独立于 500 条普通事件分页返回全历史 run 的锚点与终态，前端 `RolloverDivider` 按 `runId` 去重并隐藏静默取消的自动尝试。

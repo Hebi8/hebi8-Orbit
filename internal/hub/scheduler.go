@@ -600,6 +600,10 @@ func (s *Server) buildAttemptDispatchFrame(
 	prompt := strings.TrimSpace(promptOverride)
 	usedOverride := prompt != ""
 	explicitFullPermission := false
+	forceNewProviderSession := att.TriggerKind == protocol.TriggerRolloverRenew
+	preserveWorktree := att.TriggerKind == protocol.TriggerRolloverRenew
+	temporaryThoughtLevel := ""
+	rolloverFallbackHeader := ""
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
@@ -616,6 +620,18 @@ func (s *Server) buildAttemptDispatchFrame(
 			if ef, ok := tp["explicitFullPermission"].(bool); ok && ef {
 				explicitFullPermission = true
 			}
+			if fn, ok := tp["forceNewProviderSession"].(bool); ok && fn {
+				forceNewProviderSession = true
+			}
+			if pw, ok := tp["preserveWorktree"].(bool); ok && pw {
+				preserveWorktree = true
+			}
+			if tl, ok := tp["temporaryThoughtLevel"].(string); ok && strings.TrimSpace(tl) != "" {
+				temporaryThoughtLevel = strings.TrimSpace(tl)
+			}
+			if fh, ok := tp["rolloverFallbackHeader"].(string); ok && strings.TrimSpace(fh) != "" {
+				rolloverFallbackHeader = strings.TrimSpace(fh)
+			}
 		}
 	}
 	if prompt == "" {
@@ -623,12 +639,15 @@ func (s *Server) buildAttemptDispatchFrame(
 			prompt = task.Goal
 		}
 	}
-	if !usedOverride && (len(att.RefTasks) > 0 || proj.ProjectID == protocol.PAProjectID) {
+	if !att.TriggerKind.IsInternalRollover() && !usedOverride && (len(att.RefTasks) > 0 || proj.ProjectID == protocol.PAProjectID) {
 		decorated, decErr := s.decorateAttemptPromptForAttempt(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
 			return protocol.AttemptDispatchFrame{}, decErr
 		}
 		prompt = decorated
+	}
+	if rolloverFallbackHeader != "" && !att.TriggerKind.IsInternalRollover() {
+		prompt = rolloverFallbackHeader + "\n\n" + prompt
 	}
 
 	var inputDlv *protocol.InputDeliveryRef
@@ -645,10 +664,17 @@ func (s *Server) buildAttemptDispatchFrame(
 
 	expectedCWD := att.SessionCWD
 	provSID := att.ProviderSessionID
-	if att.SessionLocked {
-		// Never reuse a session locked after needs_verification / swarm_idle_timeout
+	reuseWorktree := false
+	if att.SessionLocked || forceNewProviderSession {
+		// Never reuse a session locked after needs_verification / swarm_idle_timeout or forced rollover switch
 		provSID = ""
 		expectedCWD = ""
+	}
+	// P0 #1: Preserve dirty worktree continuity on same-machine rollover :renew / fallback followup
+	// while keeping ProviderSessionID="" and ForceNewProviderSession=true so ACP opens a brand-new session.
+	if forceNewProviderSession && preserveWorktree && strings.TrimSpace(att.WorktreePath) != "" {
+		expectedCWD = strings.TrimSpace(att.WorktreePath)
+		reuseWorktree = true
 	}
 
 	// S2: Prefer the anchor frozen on the AttemptRecord at creation time when available.
@@ -757,33 +783,37 @@ func (s *Server) buildAttemptDispatchFrame(
 	}
 
 	return protocol.AttemptDispatchFrame{
-		Type:               protocol.RunnerMsgAttemptDispatch,
-		AttemptID:          att.AttemptID,
-		TaskID:             att.TaskID,
-		ProjectID:          att.ProjectID,
-		LeaseToken:         att.LeaseToken,
-		Adapter:            att.Adapter,
-		WBSessionID:        att.WBSessionID,
-		ProviderSessionID:  provSID,
-		ExpectedSessionCWD: expectedCWD,
-		RepoPath:           repoPath,
-		RepoIdentity:       repoIdentity,
-		LocationID:         att.LocationID,
-		Isolation:          isolation,
-		IsPlainFolder:      isPlainFolder,
-		WorktreeRoot:       worktreeRoot,
-		WorktreePath:       worktreePath,
-		MirrorBarePath:     mirrorBarePath,
-		BaseSHA:            att.BaseSHA,
-		DefaultBranch:          proj.DefaultBranch,
-		DesiredConfig:          att.DesiredConfig,
-		ExplicitFullPermission: explicitFullPermission,
-		ProjectEnv:             projectEnv,
-		SystemPromptAppend: buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole),
-		InputDelivery:      inputDlv,
-		Prompt:             prompt,
-		RequiredResources:  att.RequiredResources,
-		SwarmIdleTimeoutMs: swarmIdleTimeoutMs,
+		Type:                    protocol.RunnerMsgAttemptDispatch,
+		AttemptID:               att.AttemptID,
+		TaskID:                  att.TaskID,
+		ProjectID:               att.ProjectID,
+		LeaseToken:              att.LeaseToken,
+		Adapter:                 att.Adapter,
+		TriggerKind:             att.TriggerKind,
+		WBSessionID:             att.WBSessionID,
+		ProviderSessionID:       provSID,
+		ExpectedSessionCWD:      expectedCWD,
+		ForceNewProviderSession: forceNewProviderSession,
+		ReuseWorktree:           reuseWorktree,
+		TemporaryThoughtLevel:   temporaryThoughtLevel,
+		RepoPath:                repoPath,
+		RepoIdentity:            repoIdentity,
+		LocationID:              att.LocationID,
+		Isolation:               isolation,
+		IsPlainFolder:           isPlainFolder,
+		WorktreeRoot:            worktreeRoot,
+		WorktreePath:            worktreePath,
+		MirrorBarePath:          mirrorBarePath,
+		BaseSHA:                 att.BaseSHA,
+		DefaultBranch:           proj.DefaultBranch,
+		DesiredConfig:           att.DesiredConfig,
+		ExplicitFullPermission:  explicitFullPermission,
+		ProjectEnv:              projectEnv,
+		SystemPromptAppend:      buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole),
+		InputDelivery:           inputDlv,
+		Prompt:                  prompt,
+		RequiredResources:       att.RequiredResources,
+		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
 	}, nil
 }
 
@@ -888,22 +918,23 @@ func (s *Server) reconcileTaskQueueAfterEdit(ctx context.Context, taskID string)
 	}
 }
 
-func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID, preferredInputID string) {
+func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID, preferredInputID string) bool {
+	s.settlePendingRolloverForTask(ctx, taskID)
 	task, err := s.store.GetTask(ctx, taskID)
 	if err != nil {
-		return
+		return false
 	}
 	proj, err := s.store.GetProject(ctx, task.ProjectID)
 	if err != nil {
-		return
+		return false
 	}
 	headPI, headRoute, err := s.store.PeekNextPendingInput(ctx, taskID, preferredInputID)
 	if err != nil {
-		return
+		return false
 	}
 	if headPI == nil {
 		_ = s.store.ClearPendingQueueDrain(ctx, taskID)
-		return
+		return false
 	}
 
 	taskPartID, taskLocationID, _ := s.store.GetTaskLocationTarget(ctx, taskID)
@@ -964,7 +995,7 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 		if ev, bErr := s.store.RecordPendingQueueBlocked(ctx, taskID, headPI.InputID, reason); bErr == nil && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
-		return
+		return false
 	}
 
 	effectiveIsolation := route.Isolation
@@ -976,6 +1007,12 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 		a := route.Anchor
 		anchorPtr = &a
 	}
+
+	// Form B lazy :renew before consuming queued user input if a pendingSwitch is staged on this idle task.
+	if s.maybeStartLazyRolloverRenewForQueue(ctx, task, route, effectiveIsolation, anchorPtr, headPI, headRoute) {
+		return true
+	}
+
 	_, att, events, err := s.store.ConsumeNextPendingInput(ctx, store.ConsumeNextPendingInputParams{
 		TaskID:           taskID,
 		PreferredInputID: preferredInputID,
@@ -1024,15 +1061,16 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 				s.broker.Broadcast(*ev)
 			}
 		}
-		return
+		return false
 	}
 	if att == nil {
-		return
+		return false
 	}
 	if len(events) > 0 {
 		s.broker.Broadcast(events...)
 	}
 	s.dispatchAttemptRecord(ctx, *att, "", 0)
+	return true
 }
 
 // StartMaintenance launches the background lease expiration, approval expiry (B7),
@@ -1055,6 +1093,8 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 				s.broker.Broadcast(events...)
 				s.notifyChildTaskProgressAsync(events)
 			}
+			// Recover any orphaned rollover :seal/:renew runs left behind after lease expiry or restart.
+			s.recoverOrphanedRolloverRuns(ctx)
 			// B7: Proactively expire timed-out pending approvals even without human click, and unblock runners.
 			if notices, events, err := s.store.ScanExpiredApprovals(ctx, now); err == nil {
 				if len(events) > 0 {

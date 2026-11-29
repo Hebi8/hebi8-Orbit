@@ -1,0 +1,394 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type desktopRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f desktopRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDesktopAppZipDryRun(t *testing.T) {
+	var b bytes.Buffer
+	zw := zip.NewWriter(&b)
+	for _, name := range []string{"Contents/Info.plist", "Contents/MacOS/h8o-client", "Contents/Resources/bin/h8o-hub", "Contents/Resources/bin/h8o-runner", "Contents/Resources/bin/h8o"} {
+		w, e := zw.Create("hebi8-Orbit.app/" + name)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, _ = w.Write([]byte("fixture"))
+	}
+	_ = zw.Close()
+	dir := t.TempDir()
+	path, e := extractDesktopZip(b.Bytes(), dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = os.Stat(filepath.Join(path, "Contents/MacOS/h8o-client")); e != nil {
+		t.Fatal(e)
+	}
+	var bad bytes.Buffer
+	z := zip.NewWriter(&bad)
+	w, _ := z.Create("../escape")
+	_, _ = w.Write([]byte("bad"))
+	_ = z.Close()
+	if _, e = extractDesktopZip(bad.Bytes(), t.TempDir()); e == nil {
+		t.Fatal("accepted ZipSlip")
+	}
+}
+
+func TestDesktopAppSwapDryRunRemovesBackupAndRollsBack(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "Orbit.app")
+	stageDir := filepath.Join(root, ".h8o-desktop-test")
+	staged := filepath.Join(stageDir, "hebi8-Orbit.app")
+	for p, body := range map[string]string{
+		filepath.Join(target, "Contents", "marker"): "old",
+		filepath.Join(staged, "Contents", "marker"): "new",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := swapDesktopBundle(target, staged); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(target, "Contents", "marker"))
+	if err != nil || string(got) != "new" {
+		t.Fatalf("target marker = %q %v", got, err)
+	}
+	if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("expected %s.bak to be removed after swap, stat err=%v", target, err)
+	}
+
+	// Rollback when staged path does not exist.
+	if err := swapDesktopBundle(target, filepath.Join(stageDir, "missing.app")); err == nil {
+		t.Fatal("expected swap with missing staged bundle to fail")
+	}
+	got, err = os.ReadFile(filepath.Join(target, "Contents", "marker"))
+	if err != nil || string(got) != "new" {
+		t.Fatalf("rollback failed: target marker = %q %v", got, err)
+	}
+}
+
+func TestDesktopURLAllowlistAndRedirects(t *testing.T) {
+	valid := "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-linux-amd64.tar.gz"
+	if !trustedDesktopURL(valid) {
+		t.Fatalf("rejected valid URL %q", valid)
+	}
+	badURLs := []string{
+		"https://github.com/Hebi8/hebi8-Orbit/releases/download/../../../../attacker/evil/releases/download/v1.0.0/h8o-client-v1.0.0-linux-amd64.tar.gz",
+		"https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/%2e%2e/evil.tar.gz",
+		"https://release-assets.githubusercontent.com/anything/h8o-client-v0.4.0-linux-amd64.tar.gz",
+		"https://objects.githubusercontent.com/anything/h8o-client-v0.4.0-linux-amd64.tar.gz",
+		"https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-linux-amd64.tar.gz?x=1",
+		"https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-linux-amd64.tar.gz#f",
+		"https://user:@github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-linux-amd64.tar.gz",
+		"https://github.com:443/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-linux-amd64.tar.gz",
+		"http://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-linux-amd64.tar.gz",
+	}
+	for _, u := range badURLs {
+		if trustedDesktopURL(u) {
+			t.Errorf("accepted untrusted initial desktop URL %q", u)
+		}
+	}
+
+	// Verify downloadDesktop enforces CheckRedirect allowlist.
+	for _, tc := range []struct {
+		name       string
+		redirectTo string
+		wantOK     bool
+	}{
+		{"release-assets ok", "https://release-assets.githubusercontent.com/dl/1?jwt=abc", true},
+		{"objects ok", "https://objects.githubusercontent.com/dl/1?sig=xyz", true},
+		{"evil host blocked", "https://evil.example.com/client.tar.gz", false},
+		{"http downgrade blocked", "http://release-assets.githubusercontent.com/dl/1", false},
+		{"port blocked", "https://release-assets.githubusercontent.com:8443/dl/1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			redirected := false
+			hc := &http.Client{Transport: desktopRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if !redirected {
+					redirected = true
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": []string{tc.redirectTo}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("payload")),
+					Request:    req,
+				}, nil
+			})}
+			got, err := downloadDesktop(context.Background(), hc, valid)
+			if tc.wantOK && (err != nil || string(got) != "payload") {
+				t.Fatalf("expected success, got %q err=%v", got, err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatalf("expected redirect to %q to fail", tc.redirectTo)
+			}
+		})
+	}
+}
+
+func TestDesktopApplyVerifiesSHA256SUMSAndCleansOuterStageDir(t *testing.T) {
+	assetName := "h8o-client-v0.4.0-linux-amd64.tar.gz"
+	assetURL := "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/" + assetName
+	sumsURL := "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/SHA256SUMS.txt"
+
+	// Build a valid gzip-tar archive missing h8o-client so extraction fails AFTER SHA256SUMS verification.
+	var badArchive bytes.Buffer
+	gz := gzip.NewWriter(&badArchive)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "other.txt", Mode: 0o644, Size: 2})
+	_, _ = tw.Write([]byte("hi"))
+	_ = tw.Close()
+	_ = gz.Close()
+	archiveBytes := badArchive.Bytes()
+	sum := sha256.Sum256(archiveBytes)
+	realSHA := hex.EncodeToString(sum[:])
+
+	root := t.TempDir()
+	exePath := filepath.Join(root, "h8o-client")
+	_ = os.WriteFile(exePath, []byte("old-client"), 0o755)
+
+	// 1) Caller passes mismatched SHA256 vs SHA256SUMS.txt -> must reject and set failed.
+	sumsBody := realSHA + "  " + assetName + "\n"
+	hc := &http.Client{Transport: desktopRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case sumsURL:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sumsBody)), Header: http.Header{}, Request: req}, nil
+		case assetURL:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archiveBytes)), Header: http.Header{}, Request: req}, nil
+		default:
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: req}, nil
+		}
+	})}
+	u := newDesktopUpdaterFor(exePath, "linux", "amd64", hc, nil)
+	if _, err := u.startApply(desktopUpdateRequest{
+		Version:   "v0.4.0",
+		AssetURL:  assetURL,
+		AssetName: assetName,
+		SHA256:    strings.Repeat("0", 64),
+	}); err != nil {
+		t.Fatalf("startApply failed unexpectedly: %v", err)
+	}
+	u.wg.Wait()
+	st := u.snapshot()
+	if st.State != "failed" || !strings.Contains(st.Detail, "differs from release checksums") {
+		t.Fatalf("expected failed mismatch against SHA256SUMS.txt, got %+v", st)
+	}
+
+	// 2) Caller omits SHA256 -> SHA256SUMS.txt still verifies digest; extraction fails and cleans outer stageDir & sets failed.
+	if _, err := u.startApply(desktopUpdateRequest{
+		Version:   "v0.4.0",
+		AssetURL:  assetURL,
+		AssetName: assetName,
+	}); err != nil {
+		t.Fatalf("startApply without caller sha256 failed: %v", err)
+	}
+	u.wg.Wait()
+	st = u.snapshot()
+	if st.State != "failed" || !strings.Contains(st.Detail, "client binary missing") {
+		t.Fatalf("expected failed state after extract error, got %+v", st)
+	}
+	entries, _ := os.ReadDir(root)
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), ".h8o-desktop-") {
+			t.Fatalf("outer stageDir leaked on error: %s", ent.Name())
+		}
+	}
+}
+
+func TestDesktopLocalUpdateHandlerAsync202And409AndJSONErrors(t *testing.T) {
+	assetName := "h8o-client-v0.4.0-linux-amd64.tar.gz"
+	assetURL := "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/" + assetName
+
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 1)
+	hc := &http.Client{Transport: desktopRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		select {
+		case startedCh <- struct{}{}:
+		default:
+		}
+		<-blockCh
+		return &http.Response{StatusCode: 500, Status: "500 Internal Server Error", Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: req}, nil
+	})}
+
+	exePath := filepath.Join(t.TempDir(), "h8o-client")
+	_ = os.WriteFile(exePath, []byte("old-client"), 0o755)
+	u := newDesktopUpdaterFor(exePath, "linux", "amd64", hc, nil)
+	origin := "http://127.0.0.1:4310"
+	handler := newLocalUpdateHandler(func() string { return origin }, origin, u)
+
+	doPost := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/local-update/apply", strings.NewReader(body))
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+
+	// Bad JSON must return 400 JSON (not plain text).
+	recBad := doPost("{not-json")
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("bad JSON status = %d, want 400", recBad.Code)
+	}
+	var errPayload map[string]string
+	if err := json.Unmarshal(recBad.Body.Bytes(), &errPayload); err != nil || errPayload["error"] == "" {
+		t.Fatalf("bad JSON did not return JSON error: %q", recBad.Body.String())
+	}
+
+	// Valid request must return 202 immediately without blocking on download.
+	validBody, _ := json.Marshal(desktopUpdateRequest{
+		Version:   "v0.4.0",
+		AssetURL:  assetURL,
+		AssetName: assetName,
+	})
+	recOK := doPost(string(validBody))
+	if recOK.Code != http.StatusAccepted {
+		t.Fatalf("valid apply status = %d, want 202 body=%s", recOK.Code, recOK.Body.String())
+	}
+	<-startedCh
+
+	// Concurrent request while busy must return 409 Conflict JSON.
+	recBusy := doPost(string(validBody))
+	if recBusy.Code != http.StatusConflict {
+		t.Fatalf("busy apply status = %d, want 409 body=%s", recBusy.Code, recBusy.Body.String())
+	}
+	errPayload = nil
+	if err := json.Unmarshal(recBusy.Body.Bytes(), &errPayload); err != nil || errPayload["error"] == "" {
+		t.Fatalf("409 response not JSON: %q", recBusy.Body.String())
+	}
+
+	close(blockCh)
+	u.wg.Wait()
+	st := u.snapshot()
+	if st.State != "failed" || st.Detail == "" {
+		t.Fatalf("expected failed transition after background error, got %+v", st)
+	}
+}
+
+func TestExtractDesktopBinaryZipGuards(t *testing.T) {
+	// Directory named h8o-client.exe/ must be skipped while extracting the real file.
+	var good bytes.Buffer
+	zw := zip.NewWriter(&good)
+	_, _ = zw.Create("pkg/h8o-client.exe/")
+	w, _ := zw.Create("pkg/nested/h8o-client.exe")
+	_, _ = w.Write([]byte("win-binary"))
+	_ = zw.Close()
+
+	gotPath, err := extractDesktopBinaryZip(good.Bytes(), t.TempDir())
+	if err != nil {
+		t.Fatalf("extractDesktopBinaryZip failed: %v", err)
+	}
+	b, _ := os.ReadFile(gotPath)
+	if string(b) != "win-binary" {
+		t.Fatalf("extracted = %q, want win-binary", b)
+	}
+
+	// Traversal must be rejected.
+	var bad bytes.Buffer
+	zw2 := zip.NewWriter(&bad)
+	w2, _ := zw2.Create("../h8o-client.exe")
+	_, _ = w2.Write([]byte("evil"))
+	_ = zw2.Close()
+	if _, err := extractDesktopBinaryZip(bad.Bytes(), t.TempDir()); err == nil {
+		t.Fatal("accepted ZipSlip traversal in extractDesktopBinaryZip")
+	}
+}
+
+func TestDesktopBusyHeldThroughRestartingReturns409(t *testing.T) {
+	assetName := "h8o-client-v0.4.0-linux-amd64.tar.gz"
+	assetURL := "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/" + assetName
+	sumsURL := "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/SHA256SUMS.txt"
+
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gz)
+	binBody := []byte("new-desktop-client")
+	_ = tw.WriteHeader(&tar.Header{Name: "h8o-client-v0.4.0-linux-amd64/h8o-client", Mode: 0o755, Size: int64(len(binBody))})
+	_, _ = tw.Write(binBody)
+	_ = tw.Close()
+	_ = gz.Close()
+	archiveBytes := archive.Bytes()
+	sum := sha256.Sum256(archiveBytes)
+	sha := hex.EncodeToString(sum[:])
+
+	hc := &http.Client{Transport: desktopRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case sumsURL:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sha + "  " + assetName + "\n")), Header: http.Header{}, Request: req}, nil
+		case assetURL:
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(archiveBytes)), Header: http.Header{}, Request: req}, nil
+		default:
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: req}, nil
+		}
+	})}
+
+	exePath := filepath.Join(t.TempDir(), "h8o-client")
+	_ = os.WriteFile(exePath, []byte("old-client"), 0o755)
+	exitCalled := make(chan struct{})
+	u := newDesktopUpdaterFor(exePath, "linux", "amd64", hc, func() { close(exitCalled) })
+	u.startHelper = func(helperPath string, _ []string) error {
+		_ = os.Remove(helperPath)
+		return nil
+	}
+
+	origin := "http://127.0.0.1:4310"
+	handler := newLocalUpdateHandler(func() string { return origin }, origin, u)
+	body, _ := json.Marshal(desktopUpdateRequest{
+		Version:   "v0.4.0",
+		AssetURL:  assetURL,
+		AssetName: assetName,
+		SHA256:    sha,
+	})
+	doPost := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/local-update/apply", bytes.NewReader(body))
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+
+	rec1 := doPost()
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("first apply status = %d, want 202 body=%s", rec1.Code, rec1.Body.String())
+	}
+	u.wg.Wait()
+	if st := u.snapshot(); st.State != "restarting" {
+		t.Fatalf("expected restarting state after helper launch, got %+v", st)
+	}
+
+	// Second apply during restarting MUST return 409 Conflict instead of racing on install target.
+	rec2 := doPost()
+	if rec2.Code != http.StatusConflict {
+		t.Fatalf("second apply during restarting status = %d, want 409 body=%s", rec2.Code, rec2.Body.String())
+	}
+	<-exitCalled
+}

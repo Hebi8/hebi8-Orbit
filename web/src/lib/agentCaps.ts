@@ -38,8 +38,35 @@ export function classifyPermissionMode(modeId: string | undefined | null): Permi
  * reset to '' after sending so the next plain follow-up never silently re-sends explicitFullPermission.
  * Non-bypass modes (e.g. auto, plan) are preserved for smooth UX.
  */
-export function nextModeOverrideAfterSend(currentMode: string): string {
+export function nextModeOverrideAfterSend(currentMode: string, adapter?: SessionAdapter | string): string {
+  if (adapter === 'agy' && currentMode.trim().toLowerCase() === 'yolo') return 'yolo';
   return isFullBypassMode(currentMode) ? '' : currentMode;
+}
+
+/**
+ * Resolves a permission-mode choice inside an active session.
+ * Clicking `默认 (Default)` passes `''`; when a persisted mode (especially `agy` YOLO)
+ * is stored on the task, emit an explicit safe default mode so `effectiveMode` and the
+ * outgoing followup payload actually exit YOLO instead of falling back to `runtimeConfig.mode`.
+ */
+export function resolveModeSelection(
+  nextMode: string,
+  persistedMode: string | undefined,
+  activeProbe: AgentProbe | undefined,
+  adapter?: SessionAdapter | string,
+): string {
+  if (nextMode !== '') return nextMode;
+  const persisted = (persistedMode ?? '').trim();
+  if (!persisted) return '';
+  const probeDef = activeProbe?.defaultMode?.trim() ?? '';
+  const safeDef = probeDef && !isFullBypassMode(probeDef) ? probeDef : 'default';
+  if (isFullBypassMode(persisted) || (adapter === 'agy' && persisted.toLowerCase() === 'yolo')) {
+    return safeDef;
+  }
+  if (probeDef && !isFullBypassMode(probeDef) && probeDef !== persisted) {
+    return probeDef;
+  }
+  return '';
 }
 
 export function findAgentProbe(

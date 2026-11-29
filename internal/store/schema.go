@@ -615,3 +615,28 @@ CREATE TABLE IF NOT EXISTS project_dismissed_suggestions (
 		protocol.SQLInClause(protocol.AllLocationIsolations),
 	)
 }
+
+// BuildRolloverSchemaDDL constructs the additive linear session rollover state table.
+func BuildRolloverSchemaDDL() string {
+	return `
+CREATE TABLE IF NOT EXISTS task_rollover_state (
+  task_id                    TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  generation                 INTEGER NOT NULL DEFAULT 1,
+  active_node_id             TEXT NOT NULL DEFAULT '',
+  last_rollover_used_tokens  INTEGER NOT NULL DEFAULT 0,
+  peak_used_tokens           INTEGER NOT NULL DEFAULT 0,
+  degraded_by_native_compact INTEGER NOT NULL DEFAULT 0,
+  active_run_id              TEXT NOT NULL DEFAULT '',
+  active_phase               TEXT NOT NULL DEFAULT '',
+  active_attempt_id          TEXT NOT NULL DEFAULT '',
+  pending_settlement_json    TEXT NOT NULL DEFAULT '',
+  cancel_intent_kind         TEXT NOT NULL DEFAULT '',
+  cancel_steer_input_id      TEXT NOT NULL DEFAULT '',
+  pending_switch_json        TEXT NOT NULL DEFAULT '',
+  state_card_json            TEXT NOT NULL DEFAULT '',
+  spine_json                 TEXT NOT NULL DEFAULT '[]',
+  last_sealed_attempt_no     INTEGER NOT NULL DEFAULT 0,
+  updated_at                 INTEGER NOT NULL DEFAULT 0
+);
+`
+}

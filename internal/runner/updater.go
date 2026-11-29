@@ -1,0 +1,133 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
+)
+
+func resolveRunnerExecutable(exe string) string {
+	if exe != "" {
+		if realPath, err := filepath.EvalSymlinks(exe); err == nil {
+			return filepath.Clean(realPath)
+		}
+		return filepath.Clean(exe)
+	}
+	if realPath, err := updater.ResolveExecutable(""); err == nil {
+		return realPath
+	}
+	raw, _ := os.Executable()
+	return raw
+}
+
+func (r *Runner) inAppBundle() bool {
+	return updater.InAppBundle(r.cfg.Executable)
+}
+
+func (r *Runner) selfUpdate(ctx context.Context, args map[string]any) error {
+	return r.selfUpdateWithClient(ctx, nil, "", updater.DefaultRepo, args)
+}
+
+func (r *Runner) selfUpdateWithClient(ctx context.Context, httpClient *http.Client, baseURL, repo string, args map[string]any) error {
+	assetURL, _ := args["assetUrl"].(string)
+	sumsURL, _ := args["checksumsUrl"].(string)
+	name, _ := args["assetName"].(string)
+	sha, _ := args["sha256"].(string)
+	version, _ := args["version"].(string)
+	skipHub, _ := args["skipHub"].(bool)
+
+	if !updater.TrustedReleaseURLForBase(assetURL, baseURL, repo) || !updater.TrustedReleaseURLForBase(sumsURL, baseURL, repo) {
+		return errors.New("untrusted update URL")
+	}
+	if name == "" || sha == "" {
+		return errors.New("missing asset name or SHA256")
+	}
+	uAsset, err := url.Parse(assetURL)
+	if err != nil {
+		return errors.New("untrusted update URL")
+	}
+	uSums, err := url.Parse(sumsURL)
+	if err != nil {
+		return errors.New("untrusted update URL")
+	}
+	if path.Base(uSums.Path) != "SHA256SUMS.txt" || path.Base(uAsset.Path) != name {
+		return errors.New("update URL filename mismatch")
+	}
+	assetTag := path.Base(path.Dir(uAsset.Path))
+	sumsTag := path.Base(path.Dir(uSums.Path))
+	if assetTag != sumsTag || (version != "" && assetTag != version) {
+		return errors.New("update URL release tag mismatch")
+	}
+
+	report := func(state protocol.NodeUpdateState) {
+		_ = r.sendWSJSON(protocol.RunnerUpdateProgressFrame{Type: protocol.RunnerMsgUpdateProgress, Version: version, State: state})
+	}
+	client := &updater.Client{HTTP: httpClient, BaseURL: baseURL, Repo: repo}
+	report(protocol.UpdateDownloading)
+	sums, err := client.Download(ctx, sumsURL)
+	if err != nil {
+		return err
+	}
+	expected, err := updater.ChecksumFor(sums, name)
+	if err != nil {
+		return err
+	}
+	data, err := client.Download(ctx, assetURL)
+	if err != nil {
+		return err
+	}
+	report(protocol.UpdateVerifying)
+	if err := updater.Verify(data, expected); err != nil {
+		return err
+	}
+	if !strings.EqualFold(expected, sha) {
+		return errors.New("requested SHA256 differs from release checksums")
+	}
+	exe := r.cfg.Executable
+	if exe == "" {
+		var resolveErr error
+		exe, resolveErr = updater.ResolveExecutable("")
+		if resolveErr != nil {
+			return resolveErr
+		}
+	}
+	if updater.InAppBundle(exe) {
+		return errors.New("update the macOS app bundle through the desktop helper")
+	}
+	dir := filepath.Dir(exe)
+	if filepath.Base(exe) != "h8o-runner" {
+		return fmt.Errorf("runner executable %q cannot self-update", filepath.Base(exe))
+	}
+	names := []string{"h8o-runner"}
+	candidates := []string{"h8o"}
+	if !skipHub {
+		candidates = append(candidates, "h8o-hub")
+	}
+	for _, bin := range candidates {
+		if info, statErr := os.Lstat(filepath.Join(dir, bin)); statErr == nil && info.Mode().IsRegular() {
+			names = append(names, bin)
+		}
+	}
+	report(protocol.UpdateInstalling)
+	if err := updater.InstallBinaries(data, name, dir, names...); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *Runner) scheduleUpdateRestart() {
+	if r.cfg.Restart == nil {
+		return
+	}
+	go func() { time.Sleep(300 * time.Millisecond); r.cfg.Restart() }()
+}

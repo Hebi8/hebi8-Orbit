@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { EventRecord } from '../src/generated/protocol.ts';
+import { buildSegments, groupReadSteps, mergeTurnSegmentEvents } from '../src/lib/segments.ts';
+import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
+
+function ev(seq: number, kind: string, payload: Record<string, unknown> = {}): EventRecord {
+  return { seq, eventId: `e${seq}`, streamId: 's', actorKind: 'agent', actorId: 'a', kind: kind as EventRecord['kind'], visibility: 'raw_acp', payload, createdAt: seq * 1000 };
+}
+
+test('agy starter and blank paragraphs are removed, latest valid streaming thought stays stable', () => {
+  assert.deepEqual(thoughtParagraphs("I'm thinking through how to approach this.\n\n\nFirst line\nsecond line\n\n  \nLast paragraph"), ['First line\nsecond line', 'Last paragraph']);
+  assert.equal(validThoughtParagraph('**Unclosed heading'), null);
+  assert.equal(latestThoughtParagraph("First thought\n\nI'm thinking through how to approach this.\n\n**Unclosed heading"), 'First thought');
+  assert.equal(latestThoughtParagraph('One line\nsecond line'), 'One line\nsecond line');
+  assert.equal(latestThoughtParagraph('**Heading**\n[details](https://example.com/doc)'), 'Heading\ndetails');
+  assert.equal(thoughtExcerpt('**Heading\nmore prose'), 'Heading');
+});
+
+test('prose stays in chronological position and tool updates keep original step position', () => {
+  const segs = buildSegments([
+    ev(7, 'acp.tool_call_update', { toolCallId: 't1', status: 'failed' }),
+    ev(1, 'acp.thought_batch', { text: 'First thought\n\n\nSecond thought' }),
+    ev(2, 'acp.tool_call', { toolCallId: 't1', name: 'read', title: 'a.txt', status: 'in_progress' }),
+    ev(3, 'acp.message_batch', { text: 'Progress note' }),
+    ev(4, 'acp.thought_batch', { text: "I'm thinking through how to approach this.\n\nAfter note" }),
+    ev(5, 'acp.tool_call', { toolCallId: 't2', name: 'read', title: 'b.txt', status: 'completed' }),
+    ev(6, 'acp.message_batch', { text: 'Final prose' }),
+  ]);
+  assert.deepEqual(segs.map((s) => s.kind), ['work', 'msg', 'work', 'msg']);
+  if (segs[0].kind === 'work') {
+    assert.deepEqual(segs[0].items.map((s) => s.kind), ['thought', 'thought', 'tool']);
+    assert.equal(segs[0].items[2].kind === 'tool' && segs[0].items[2].step.status, 'failed');
+  }
+  assert.equal(segs[1].kind === 'msg' && segs[1].text, 'Progress note');
+});
+
+test('completed adjacent reads cluster; a thought or running read breaks cluster', () => {
+  const segs = buildSegments([
+    ev(1, 'acp.tool_call', { toolCallId: 'r1', name: 'read', title: 'a', status: 'completed' }),
+    ev(2, 'acp.tool_call', { toolCallId: 'r2', name: 'read', title: 'b', status: 'completed' }),
+    ev(3, 'acp.thought_batch', { text: 'Then decide' }),
+    ev(4, 'acp.tool_call', { toolCallId: 'r3', name: 'read', title: 'c', status: 'in_progress' }),
+  ]);
+  if (segs[0].kind !== 'work') throw Error('missing work');
+  assert.deepEqual(groupReadSteps(segs[0].items).map((row) => row.kind), ['read_group', 'thought', 'tool']);
+});
+
+test('compact and rollover events become quiet chronological segments', () => {
+  const segs = buildSegments([
+    ev(1, 'acp.message_batch', { text: 'Before' }),
+    ev(2, 'acp.compact_done', { status: 'completed', summary: 'Reduced', usedBefore: 120000, usedAfter: 28000 }),
+    ev(3, 'session_context_rollover', { generation: 2, usedBefore: 90000, usedAfter: 12000 }),
+  ]);
+  assert.deepEqual(segs.map((s) => s.kind), ['msg', 'compact', 'rollover']);
+  if (segs[1].kind === 'compact') assert.deepEqual([segs[1].status, segs[1].usedBefore, segs[1].usedAfter], ['completed', 120000, 28000]);
+});
+
+test('partial agy starter keeps a stable live work key and whitespace prose does not split it', () => {
+  const first = ev(1, 'acp.thought_batch', { text: "I'm thinking through how to approach thi" });
+  const second = ev(2, 'acp.thought_batch', { text: 's.' });
+  const third = ev(3, 'acp.message_batch', { text: '  \n' });
+  const fourth = ev(4, 'acp.thought_batch', { text: '\n\nReal thought' });
+  for (const events of [[first], [first, second], [first, second, third], [first, second, third, fourth]]) {
+    const segs = buildSegments(events);
+    assert.deepEqual(segs.map((seg) => seg.kind), ['work']);
+    assert.equal(segs[0].key, 'w1');
+  }
+  const seg = buildSegments([first, second, third, fourth])[0];
+  if (seg.kind === 'work') assert.deepEqual(seg.items.map((item) => item.kind === 'thought' && item.text), ['Real thought']);
+});
+
+test('mergeTurnSegmentEvents uses O(1) fast-path when empty and Set dedupes timeline compact/rollover markers', () => {
+  const raw = [
+    ev(1, 'acp.message_batch', { text: 'Before' }),
+    ev(2, 'acp.message_batch', { text: 'After' }),
+  ];
+  const unrelatedTl: EventRecord[] = [
+    { ...ev(3, 'attempt.started'), visibility: 'timeline', attemptId: 'att-1' },
+    { ...ev(4, 'acp.compact_done', { status: 'completed' }), visibility: 'timeline', attemptId: 'att-other' },
+  ];
+  // Fast-path returns exact same array reference when no matching timeline events exist.
+  const fast = mergeTurnSegmentEvents(raw, unrelatedTl, 'att-1');
+  assert.equal(fast, raw);
+
+  const matchingTl: EventRecord[] = [
+    { ...ev(2, 'acp.compact_done', { status: 'completed', summary: 'Dup seq' }), visibility: 'timeline', attemptId: 'att-1' },
+    { ...ev(5, 'acp.compact_done', { status: 'completed', summary: 'Compacted' }), visibility: 'timeline', attemptId: 'att-1' },
+    { ...ev(6, 'session.rollover', { generation: 2 }), visibility: 'timeline', attemptId: 'att-1' },
+  ];
+  const merged = mergeTurnSegmentEvents(raw, matchingTl, 'att-1');
+  assert.deepEqual(merged.map((e) => [e.seq, e.kind]), [
+    [1, 'acp.message_batch'],
+    [2, 'acp.message_batch'],
+    [5, 'acp.compact_done'],
+    [6, 'session.rollover'],
+  ]);
+});

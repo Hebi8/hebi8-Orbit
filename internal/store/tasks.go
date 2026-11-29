@@ -262,8 +262,12 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		if err != nil {
 			return err
 		}
-		taskConfig := maps.Clone(p.DesiredConfig)
-		if protocol.IsFullBypassMode(taskConfig["mode"]) {
+		attemptConfig := maps.Clone(p.DesiredConfig)
+		if protocol.IsAgyYoloMode(p.Adapter, attemptConfig["mode"]) {
+			attemptConfig["mode"] = "yolo"
+		}
+		taskConfig := maps.Clone(attemptConfig)
+		if protocol.IsFullBypassMode(taskConfig["mode"]) && !(protocol.IsAgyYoloMode(p.Adapter, taskConfig["mode"]) && p.TriggerPayload["explicitFullPermission"] == true) {
 			delete(taskConfig, "mode")
 		}
 		cfgJSON, err := json.Marshal(taskConfig)
@@ -380,7 +384,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				WorktreePath:      p.WorktreePath,
 				BaseSHA:           p.BaseSHA,
 				InputDeliveryID:   p.InputDeliveryID,
-				DesiredConfig:     p.DesiredConfig,
+				DesiredConfig:     attemptConfig,
 				RequiredResources: p.RequiredResources,
 				Anchor:            p.Anchor,
 				AnchorCapability:  p.AnchorCapability,
@@ -545,6 +549,12 @@ func (s *Store) BindScratchTaskToProject(ctx context.Context, taskID, targetProj
 		`, nextCapability, now, taskID); err != nil {
 			return err
 		}
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE task_rollover_state
+			SET pending_switch_json = '', active_run_id = '', active_phase = '', active_attempt_id = '',
+			    pending_settlement_json = '', cancel_intent_kind = '', cancel_steer_input_id = '', updated_at = ?
+			WHERE task_id = ?
+		`, now, taskID)
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,
@@ -608,7 +618,8 @@ type CreateNextAttemptParams struct {
 func checkNeedsVerificationTx(ctx context.Context, tx *sql.Tx, taskID string, verifiedSite bool, verifiedAttemptID string) (*AttemptRecord, error) {
 	var lastAttemptID string
 	err := tx.QueryRowContext(ctx, `
-		SELECT attempt_id FROM attempts WHERE task_id = ?
+		SELECT attempt_id FROM attempts
+		WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 		ORDER BY attempt_no DESC LIMIT 1
 	`, taskID).Scan(&lastAttemptID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -682,10 +693,19 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 		if adapter == "" {
 			adapter = protocol.Adapter(prefAdapter)
 		}
-		desiredCfg := p.DesiredConfig
+		desiredCfg := maps.Clone(p.DesiredConfig)
 		if len(desiredCfg) == 0 && desiredCfgJSON.Valid {
 			desiredCfg = map[string]string{}
 			_ = json.Unmarshal([]byte(desiredCfgJSON.String), &desiredCfg)
+			if protocol.IsFullBypassMode(desiredCfg["mode"]) {
+				if protocol.Adapter(prefAdapter) == protocol.AdapterAgy && protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+					desiredCfg["mode"] = "yolo"
+				} else {
+					delete(desiredCfg, "mode")
+				}
+			}
+		} else if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+			desiredCfg["mode"] = "yolo"
 		}
 		reqResources := p.RequiredResources
 		if reqResources == nil {
@@ -701,6 +721,9 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 
 		prompt := p.Prompt
 		triggerPayload := cloneMap(p.TriggerPayload)
+		if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+			triggerPayload["explicitFullPermission"] = true
+		}
 		if lastAtt != nil && p.TriggerKind == protocol.TriggerRetry && lastAtt.TriggerPayloadJSON != "" {
 			var prevPayload map[string]any
 			if err := json.Unmarshal([]byte(lastAtt.TriggerPayloadJSON), &prevPayload); err == nil {
@@ -937,6 +960,35 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		}
 		anchorVal = string(ab)
 	}
+	// When forcing a new provider session (e.g. rollover :renew or fallback), preserve the prior
+	// worktree/CWD strictly within the same (machine, location, part) when requested and atomically
+	// lock & clear provider_session_id on all prior agent_sessions for this task so stale resume IDs
+	// can never pull back to an old ACP session (Lody Hard Trap #1).
+	if p.ForceNewSession {
+		if p.TriggerKind == protocol.TriggerRolloverRenew || boolField(p.TriggerPayload, "preserveWorktree") {
+			if strings.TrimSpace(p.WorktreePath) == "" {
+				wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID)
+				p.WorktreePath = wt
+				if strings.TrimSpace(p.BaseSHA) == "" && base != "" {
+					p.BaseSHA = base
+				}
+			} else if strings.TrimSpace(p.BaseSHA) == "" {
+				p.BaseSHA = lookupWorktreeBaseSHATx(ctx, tx, p.TaskID, machineID, p.WorktreePath)
+			}
+			if strings.TrimSpace(p.WorktreePath) == "" {
+				delete(p.TriggerPayload, "preserveWorktree")
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agent_sessions
+			SET locked = 1, runtime_state = 'dead', provider_session_id = NULL,
+			    closed_at = COALESCE(closed_at, ?), last_activity_at = ?
+			WHERE task_id = ? AND (locked = 0 OR runtime_state != 'dead' OR provider_session_id IS NOT NULL)
+		`, p.Now, p.Now, p.TaskID); err != nil {
+			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("lock prior agent_sessions for force new session: %w", err)
+		}
+	}
+
 	payloadBytes, err := json.Marshal(p.TriggerPayload)
 	if err != nil {
 		return AttemptRecord{}, protocol.EventRecord{}, err
@@ -957,7 +1009,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 				SELECT wb_session_id, provider_session_id, cwd, runtime_state, locked
 				FROM agent_sessions
 				WHERE task_id = ? AND machine_id = ? AND adapter = ?
-				ORDER BY created_at DESC LIMIT 1
+				ORDER BY created_at DESC, rowid DESC LIMIT 1
 			`, p.TaskID, machineID, string(p.Adapter)).Scan(&sid, &provSID, &cwd, &rstate, &locked)
 			if err == nil && locked == 0 && rstate != string(protocol.SessionDead) {
 				if p.WorktreePath == "" || cwd == p.WorktreePath {
@@ -992,10 +1044,20 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	leaseExpiresAt := p.Now + p.LeaseTTLMs
 
 	var worktreeVal, baseSHAVal, inputDlvVal any
-	if p.WorktreePath != "" {
-		worktreeVal = p.WorktreePath
-	} else if sessionCWD != "" {
-		worktreeVal = sessionCWD
+	effectiveWT := strings.TrimSpace(p.WorktreePath)
+	if effectiveWT == "" {
+		effectiveWT = strings.TrimSpace(sessionCWD)
+	}
+	if effectiveWT != "" {
+		worktreeVal = effectiveWT
+		// P0 #1: When reusing an existing worktree on the same machine without an explicit BaseSHA
+		// or InputDeliveryID (e.g. post-renew held followup or warm seal after source branch advances),
+		// preserve the verified base_sha recorded when that worktree was created.
+		if strings.TrimSpace(p.BaseSHA) == "" && strings.TrimSpace(p.InputDeliveryID) == "" {
+			if inheritedBase := lookupWorktreeBaseSHATx(ctx, tx, p.TaskID, machineID, effectiveWT); inheritedBase != "" {
+				p.BaseSHA = inheritedBase
+			}
+		}
 	}
 	if p.BaseSHA != "" {
 		baseSHAVal = p.BaseSHA
@@ -1060,11 +1122,26 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("insert attempt: %w", err)
 	}
 
-	_, err = tx.ExecContext(ctx, `
-		UPDATE tasks
-		SET state = 'queued', active_attempt_id = ?, waiting_reason = NULL, version = version + 1, updated_at = ?
-		WHERE task_id = ?
-	`, attemptID, p.Now, p.TaskID)
+	if p.TriggerKind == protocol.TriggerRolloverSeal {
+		// Background :seal must stay visually quiet (keep task state and updated_at untouched).
+		_, err = tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET active_attempt_id = ?
+			WHERE task_id = ?
+		`, attemptID, p.TaskID)
+	} else if p.TriggerKind == protocol.TriggerRolloverRenew {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET state = 'running', active_attempt_id = ?, waiting_reason = NULL, version = version + 1, updated_at = ?
+			WHERE task_id = ?
+		`, attemptID, p.Now, p.TaskID)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET state = 'queued', active_attempt_id = ?, waiting_reason = NULL, version = version + 1, updated_at = ?
+			WHERE task_id = ?
+		`, attemptID, p.Now, p.TaskID)
+	}
 	if err != nil {
 		return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("update task active_attempt_id: %w", err)
 	}
@@ -1082,6 +1159,10 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	if rel, ok := p.TriggerPayload["delegatedRelation"].(string); ok && strings.TrimSpace(rel) != "" {
 		attStartedPayload["delegatedRelation"] = strings.TrimSpace(rel)
 	}
+	evVis := protocol.VisibilityTimeline
+	if p.TriggerKind.IsInternalRollover() {
+		evVis = protocol.VisibilityAudit
+	}
 	ev, err := insertEventTx(ctx, tx, eventInsert{
 		StreamID:   "task:" + p.TaskID,
 		ProjectID:  p.ProjectID,
@@ -1090,7 +1171,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		ActorKind:  p.ActorKind,
 		ActorID:    p.ActorID,
 		Kind:       protocol.EventAttemptStarted,
-		Visibility: protocol.VisibilityTimeline,
+		Visibility: evVis,
 		Payload:    attStartedPayload,
 		CreatedAt:  p.Now,
 	})
@@ -1293,9 +1374,10 @@ func (s *Store) GetTaskExecutionDefaults(ctx context.Context, taskID string) (ma
 	res := []string{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var cfgJSON, resJSON sql.NullString
+		var adapter string
 		err := tx.QueryRowContext(ctx, `
-			SELECT desired_config_json, required_resources FROM tasks WHERE task_id = ?
-		`, taskID).Scan(&cfgJSON, &resJSON)
+			SELECT desired_config_json, required_resources, preferred_adapter FROM tasks WHERE task_id = ?
+		`, taskID).Scan(&cfgJSON, &resJSON, &adapter)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 		}
@@ -1305,7 +1387,11 @@ func (s *Store) GetTaskExecutionDefaults(ctx context.Context, taskID string) (ma
 		if cfgJSON.Valid && cfgJSON.String != "" {
 			_ = json.Unmarshal([]byte(cfgJSON.String), &cfg)
 			if protocol.IsFullBypassMode(cfg["mode"]) {
-				delete(cfg, "mode")
+				if protocol.IsAgyYoloMode(protocol.Adapter(adapter), cfg["mode"]) {
+					cfg["mode"] = "yolo"
+				} else {
+					delete(cfg, "mode")
+				}
 			}
 		}
 		if resJSON.Valid && resJSON.String != "" {
@@ -1356,12 +1442,13 @@ func (s *Store) ListLeasedAttemptsForMachine(ctx context.Context, machineID stri
 	return out, err
 }
 
-// ListAttemptRawEvents returns raw_acp (and attempt-scoped) events lazily for one attempt.
+// ListAttemptRawEvents returns raw_acp (plus attempt-scoped durable compact/rollover timeline) events lazily for one attempt.
 func (s *Store) ListAttemptRawEvents(ctx context.Context, attemptID string, afterSeq int64, limit int) ([]protocol.EventRecord, error) {
 	return s.ListAttemptRawEventsByKinds(ctx, attemptID, nil, afterSeq, limit)
 }
 
-// ListAttemptRawEventsByKinds returns raw_acp events for one attempt, optionally filtered to specific event kinds.
+// ListAttemptRawEventsByKinds returns raw_acp (plus attempt-scoped durable compact/rollover timeline) events
+// for one attempt, optionally filtered to specific event kinds.
 func (s *Store) ListAttemptRawEventsByKinds(ctx context.Context, attemptID string, kinds []protocol.EventKind, afterSeq int64, limit int) ([]protocol.EventRecord, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 500
@@ -1379,7 +1466,9 @@ func (s *Store) ListAttemptRawEventsByKinds(ctx context.Context, attemptID strin
 			SELECT seq, event_id, stream_id, project_id, task_id, attempt_id,
 			       actor_kind, actor_id, kind, visibility, payload_json, created_at
 			FROM events
-			WHERE attempt_id = ? AND visibility = 'raw_acp' AND seq > ?`
+			WHERE attempt_id = ?
+			  AND (visibility = 'raw_acp' OR (visibility = 'timeline' AND kind IN ('acp.compact_done', 'session.rollover', 'session_context_rollover')))
+			  AND seq > ?`
 		args := []any{attemptID, afterSeq}
 		if len(kinds) > 0 {
 			placeholders := make([]string, len(kinds))
@@ -1452,6 +1541,47 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 			WHERE attempt_id = ? AND state = 'leased'
 		`, errorCode, errorDetail, now, att.AttemptID); err != nil {
 			return err
+		}
+		if att.TriggerKind.IsInternalRollover() {
+			if att.TriggerKind == protocol.TriggerRolloverSeal {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks SET active_attempt_id = NULL
+					WHERE task_id = ? AND active_attempt_id = ?
+				`, att.TaskID, att.AttemptID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
+					WHERE task_id = ? AND active_attempt_id = ?
+				`, att.TaskID, att.AttemptID); err != nil {
+					return err
+				}
+			}
+			if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptFailed, errorCode, errorDetail, now); err != nil {
+				return err
+			}
+			ev1, err := insertEventTx(ctx, tx, eventInsert{
+				StreamID:   "task:" + att.TaskID,
+				ProjectID:  att.ProjectID,
+				TaskID:     att.TaskID,
+				AttemptID:  att.AttemptID,
+				ActorKind:  protocol.ActorSystem,
+				ActorID:    "hub",
+				Kind:       protocol.EventAttemptFinished,
+				Visibility: protocol.VisibilityAudit,
+				Payload: map[string]any{
+					"state":       protocol.AttemptFailed,
+					"errorCode":   errorCode,
+					"errorDetail": errorDetail,
+				},
+				CreatedAt: now,
+			})
+			if err != nil {
+				return err
+			}
+			events = append(events, ev1)
+			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
@@ -1587,11 +1717,27 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 			`, att.AttemptID); err != nil {
 				return err
 			}
+			if err := recordRolloverCancelIntentTx(ctx, tx, taskID, att, "human", "", now); err != nil {
+				return err
+			}
 			res.Attempt.CancelRequested = true
 			res.Attempt.CancelReasonKind = "human"
 			res.Attempt.SteerInputID = ""
 			res.NeedsRunnerSend = true
 		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE attempts
+				SET cancel_requested = 1,
+				    cancel_reason_kind = 'human',
+				    steer_input_id = NULL
+				WHERE attempt_id = ?
+			`, att.AttemptID); err != nil {
+				return err
+			}
+			att.CancelRequested = true
+			att.CancelReasonKind = "human"
+			att.SteerInputID = ""
+			res.Attempt = att
 			if err := cancelAttemptTx(ctx, tx, att, actorID, reason, now, &res.Events); err != nil {
 				return err
 			}
@@ -1625,6 +1771,49 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 		WHERE attempt_id = ?
 	`, reason, now, att.AttemptID); err != nil {
 		return err
+	}
+	if att.TriggerKind.IsInternalRollover() {
+		if att.TriggerKind == protocol.TriggerRolloverSeal {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET active_attempt_id = NULL
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+		}
+		if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptCancelled, "CANCELLED", reason, now); err != nil {
+			return err
+		}
+		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now); err != nil {
+			return err
+		}
+		ev1, err := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + att.TaskID,
+			ProjectID:  att.ProjectID,
+			TaskID:     att.TaskID,
+			AttemptID:  att.AttemptID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    actorID,
+			Kind:       protocol.EventAttemptFinished,
+			Visibility: protocol.VisibilityAudit,
+			Payload: map[string]any{
+				"state":  protocol.AttemptCancelled,
+				"reason": reason,
+			},
+			CreatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		*events = append(*events, ev1)
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
@@ -1737,6 +1926,48 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 		return err
 	}
 	att.State = newAttState
+
+	if att.TriggerKind.IsInternalRollover() {
+		if att.TriggerKind == protocol.TriggerRolloverSeal {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET active_attempt_id = NULL
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
+				WHERE task_id = ? AND active_attempt_id = ?
+			`, att.TaskID, att.AttemptID); err != nil {
+				return err
+			}
+		}
+		if err := recordRolloverAttemptTerminalTx(ctx, tx, *att, newAttState, errCode, reason, nowMs); err != nil {
+			return err
+		}
+		ev, err := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + att.TaskID,
+			ProjectID:  att.ProjectID,
+			TaskID:     att.TaskID,
+			AttemptID:  att.AttemptID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    actorID,
+			Kind:       protocol.EventAttemptFinished,
+			Visibility: protocol.VisibilityAudit,
+			Payload: map[string]any{
+				"state":     newAttState,
+				"errorCode": errCode,
+				"reason":    reason,
+			},
+			CreatedAt: nowMs,
+		})
+		if err != nil {
+			return err
+		}
+		*events = append(*events, ev)
+		return nil
+	}
 
 	var revertedDeliveryIDs []string
 	if !hasUncertain {
@@ -2180,11 +2411,27 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 			`, att.AttemptID); err != nil {
 				return err
 			}
+			if err := recordRolloverCancelIntentTx(ctx, tx, taskID, att, "human", "", now); err != nil {
+				return err
+			}
 			res.Attempt.CancelRequested = true
 			res.Attempt.CancelReasonKind = "human"
 			res.Attempt.SteerInputID = ""
 			res.NeedsRunnerSend = true
 		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE attempts
+				SET cancel_requested = 1,
+				    cancel_reason_kind = 'human',
+				    steer_input_id = NULL
+				WHERE attempt_id = ?
+			`, att.AttemptID); err != nil {
+				return err
+			}
+			att.CancelRequested = true
+			att.CancelReasonKind = "human"
+			att.SteerInputID = ""
+			res.Attempt = att
 			if err := cancelAttemptTx(ctx, tx, att, actorID, reason, now, &res.Events); err != nil {
 				return err
 			}
@@ -2610,6 +2857,11 @@ func (s *Store) DeleteTask(ctx context.Context, taskID, actorID string) (string,
 		// 12. events
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM events WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete events: %w", err)
+		}
+
+		// 12b. task_rollover_state
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_rollover_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
+			return fmt.Errorf("delete task_rollover_state: %w", err)
 		}
 
 		// 13. subtasks (deepest first) -> target task

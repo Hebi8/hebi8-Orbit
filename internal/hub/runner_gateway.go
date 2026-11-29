@@ -28,6 +28,8 @@ type outboundFrame struct {
 
 type runnerConn struct {
 	machineID         string
+	goos              string
+	arch              string
 	runnerInstanceID  string
 	metaMu            sync.RWMutex
 	adapters          []protocol.Adapter
@@ -207,6 +209,13 @@ func (g *RunnerGateway) get(machineID string) *runnerConn {
 }
 
 // IsConnected reports whether a runner for machineID currently has an active WS link.
+func (g *RunnerGateway) Platform(machineID string) (string, string) {
+	if rc := g.get(machineID); rc != nil {
+		return rc.goos, rc.arch
+	}
+	return "", ""
+}
+
 func (g *RunnerGateway) IsConnected(machineID string) bool {
 	return g.get(machineID) != nil
 }
@@ -529,6 +538,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		initialAdapters = ready
 	}
 	rc := newRunnerConn(hello.MachineID, hello.RunnerInstanceID, initialAdapters, hello.Capabilities, conn)
+	rc.goos, rc.arch = hello.OS, hello.Arch
 	if prev := s.runners.register(rc); prev != nil && prev != rc {
 		prev.close(websocket.StatusGoingAway, "replaced by newer runner connection")
 	}
@@ -678,6 +688,16 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		defer s.writeGate.RUnlock()
 	}
 	switch kind {
+	case protocol.RunnerMsgUpdateProgress:
+		var progress protocol.RunnerUpdateProgressFrame
+		if json.Unmarshal(data, &progress) == nil && (progress.State == protocol.UpdateDownloading || progress.State == protocol.UpdateVerifying || progress.State == protocol.UpdateInstalling) {
+			s.updates.mu.Lock()
+			active := s.updates.running && s.updates.job != nil && s.updates.job.Version == progress.Version
+			s.updates.mu.Unlock()
+			if active {
+				s.setUpdateNode(rc.machineID, progress.State, progress.Detail, progress.Version)
+			}
+		}
 	case protocol.RunnerMsgHeartbeat:
 		var hb protocol.RunnerHeartbeatFrame
 		if err := json.Unmarshal(data, &hb); err != nil {
@@ -752,10 +772,9 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			}
 		}
 
-		// B9: Auto-pop next queued input on succeeded OR on steer-triggered cancellation (never human Stop).
-		if ingestRes.AutoConsumeQueue && ingestRes.TaskID != "" {
-			s.consumeAndDispatchNextPendingInput(ctx, ingestRes.TaskID, ingestRes.SteerInputID)
-		}
+		// Linear session rollover hooks (usage/compact tracking, hidden :seal/:renew completion,
+		// B9 auto queue drain, and proactive end-of-turn auto-rollover).
+		s.onOutboxBatchRolloverHooks(ctx, batch.AttemptID, ingestRes)
 
 	case protocol.RunnerMsgAgentsReport:
 		var rep protocol.RunnerAgentsReportFrame

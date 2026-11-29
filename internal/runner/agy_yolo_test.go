@@ -1,0 +1,373 @@
+package runner
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+)
+
+type agyYoloStubDriver struct {
+	*stubAdapterDriver
+	skip           bool
+	closedSessions int
+	closedDriver   int
+}
+
+func (d *agyYoloStubDriver) skipsPermissions() bool { return d.skip }
+func (d *agyYoloStubDriver) CloseSession(ctx context.Context, sid acp.SessionId) error {
+	d.closedSessions++
+	return d.stubAdapterDriver.CloseSession(ctx, sid)
+}
+func (d *agyYoloStubDriver) Close(ctx context.Context) error {
+	d.closedDriver++
+	return d.stubAdapterDriver.Close(ctx)
+}
+
+func TestAgyYoloProbeSynthesis(t *testing.T) {
+	base := []protocol.AgentModeOption{{ID: "default", Name: "Default"}}
+	got := modesForAdapter(protocol.AdapterAgy, base)
+	if len(got) != 2 || got[1].ID != "yolo" || got[1].Name != "YOLO" || got[1].Description == "" {
+		t.Fatalf("agy modes: %+v", got)
+	}
+	if len(base) != 1 || len(modesForAdapter(protocol.AdapterAgy, got)) != 2 {
+		t.Fatal("probe synthesis mutated input or duplicated YOLO")
+	}
+	if len(modesForAdapter(protocol.AdapterClaude, base)) != 1 {
+		t.Fatal("non-agy probe received YOLO")
+	}
+	// Do NOT synthesize a lone yolo when agy returns no modes or lacks a default mode.
+	if empty := modesForAdapter(protocol.AdapterAgy, nil); len(empty) != 0 {
+		t.Fatalf("expected empty modes when agy returns none, got %+v", empty)
+	}
+	noDefault := []protocol.AgentModeOption{{ID: "plan", Name: "Plan"}}
+	if gotNoDef := modesForAdapter(protocol.AdapterAgy, noDefault); len(gotNoDef) != 1 || gotNoDef[0].ID != "plan" {
+		t.Fatalf("expected no lone yolo when agy lacks default mode, got %+v", gotNoDef)
+	}
+}
+
+func TestAgyYoloDriverIsolationAndModeProjection(t *testing.T) {
+	standard := NewAdapterDriver(protocol.AdapterAgy, AgyDriverConfig{Args: []string{"acp", "--stdio", "--process-per-session"}})
+	yolo := standard.yoloCopy()
+	if standard.skipsPermissions() || !yolo.skipsPermissions() || slices.Contains(standard.cfg.Args, agySkipPermissionsArg) || !slices.Contains(yolo.cfg.Args, agySkipPermissionsArg) {
+		t.Fatalf("driver args leaked: standard=%v yolo=%v", standard.cfg.Args, yolo.cfg.Args)
+	}
+	for _, tc := range []struct {
+		driver                   AcpAdapterDriver
+		desired, sent, presented string
+	}{
+		{standard, "default", "default", "default"},
+		{yolo, "yolo", "default", "yolo"},
+		{standard, "default", "default", "default"},
+	} {
+		if got := agyModeForAgent(tc.driver, "mode", tc.desired); got != tc.sent {
+			t.Fatalf("sent %q, want %q", got, tc.sent)
+		}
+		if got := agyPresentedMode(tc.driver, tc.desired, "default"); got != tc.presented {
+			t.Fatalf("presented %q, want %q", got, tc.presented)
+		}
+	}
+	// A full configOptions snapshot from model or effort updates reports agy's raw default.
+	for _, key := range []string{"model", "thought_level"} {
+		if agyModeForAgent(yolo, key, "high") != "high" || agyPresentedMode(yolo, "yolo", "default") != "yolo" || agyPresentedMode(yolo, "yolo", "") != "yolo" {
+			t.Fatalf("%s update clobbered YOLO", key)
+		}
+	}
+}
+
+func TestAgyYoloSwitchesDriversAcrossTurns(t *testing.T) {
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+	catEffort := acp.SessionConfigOptionCategoryThoughtLevel
+	newStub := func(skip bool) *agyYoloStubDriver {
+		return &agyYoloStubDriver{stubAdapterDriver: &stubAdapterDriver{sessionOpts: []acp.SessionConfigOption{
+			makeSelectOpt("mode", catMode, "default", "default", "auto"),
+			makeSelectOpt("model", acp.SessionConfigOptionCategoryModel, "model-a", "model-a", "model-b"),
+			makeSelectOpt("thought_level", catEffort, "medium", "medium", "high"),
+		}}, skip: skip}
+	}
+	standard, yolo := newStub(false), newStub(true)
+	r, err := New(ctx, Config{MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", Drivers: map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: standard}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.agyYoloDriver = yolo
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+	turns := []struct {
+		id, mode string
+		cfg      map[string]string
+		full     bool
+	}{
+		{"normal", "default", map[string]string{"mode": "default"}, false},
+		{"on", "yolo", map[string]string{"mode": "yolo"}, true},
+		{"model", "yolo", map[string]string{"mode": "yolo", "model": "model-b"}, true},
+		{"effort", "yolo", map[string]string{"mode": "yolo", "thought_level": "high"}, true},
+		{"off", "default", map[string]string{"mode": "default"}, false},
+	}
+	for _, turn := range turns {
+		id := "att_" + turn.id
+		r.HandleDispatch(protocol.AttemptDispatchFrame{AttemptID: id, TaskID: "tsk_agy_switch", ProjectID: protocol.ScratchProjectID, WBSessionID: "ses_agy_switch", LeaseToken: "tok_" + turn.id, Adapter: protocol.AdapterAgy, Prompt: turn.id, DesiredConfig: turn.cfg, ExplicitFullPermission: turn.full})
+		if err := r.WaitAttemptDone(ctx, id); err != nil {
+			t.Fatalf("%s: %v", turn.id, err)
+		}
+		r.mu.Lock()
+		att := r.attempts[id]
+		r.mu.Unlock()
+		att.mu.Lock()
+		got := att.appliedMode
+		att.mu.Unlock()
+		if got != turn.mode {
+			t.Fatalf("%s mode=%q, want %q", turn.id, got, turn.mode)
+		}
+	}
+	if len(standard.prompts) != 2 || len(yolo.prompts) != 3 || standard.closedSessions == 0 || yolo.closedSessions == 0 {
+		t.Fatalf("driver switch: standard prompts=%v closes=%d, yolo prompts=%v closes=%d", standard.prompts, standard.closedSessions, yolo.prompts, yolo.closedSessions)
+	}
+	for _, call := range yolo.setConfigCalls {
+		if call.id == "mode" && call.val != "default" {
+			t.Fatalf("sent agy native mode %q", call.val)
+		}
+	}
+}
+
+func TestAgyYoloNormalizedModeAndRetiredDriverCleanup(t *testing.T) {
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+	newStub := func(skip bool) *agyYoloStubDriver {
+		return &agyYoloStubDriver{stubAdapterDriver: &stubAdapterDriver{sessionOpts: []acp.SessionConfigOption{
+			makeSelectOpt("mode", catMode, "default", "default", "auto"),
+		}}, skip: skip}
+	}
+	standard1, yolo1 := newStub(false), newStub(true)
+	r, err := New(ctx, Config{
+		MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none",
+		Drivers: map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: standard1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.agyYoloDriver = yolo1
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: standard agy session; Turn 2: YOLO session with unnormalized " YOLO " mode.
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: "att_std_1", TaskID: "tsk_std", ProjectID: protocol.ScratchProjectID,
+		WBSessionID: "ses_std", LeaseToken: "tok_std_1", Adapter: protocol.AdapterAgy,
+		Prompt: "normal", DesiredConfig: map[string]string{"mode": "default"},
+	})
+	if err := r.WaitAttemptDone(ctx, "att_std_1"); err != nil {
+		t.Fatal(err)
+	}
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: "att_yolo_1", TaskID: "tsk_yolo", ProjectID: protocol.ScratchProjectID,
+		WBSessionID: "ses_yolo", LeaseToken: "tok_yolo_1", Adapter: protocol.AdapterAgy,
+		Prompt: "yolo", DesiredConfig: map[string]string{"mode": " YOLO "}, ExplicitFullPermission: true,
+	})
+	if err := r.WaitAttemptDone(ctx, "att_yolo_1"); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	attYolo := r.attempts["att_yolo_1"]
+	r.mu.Unlock()
+	attYolo.mu.Lock()
+	applied := attYolo.appliedMode
+	attYolo.mu.Unlock()
+	if applied != "yolo" {
+		t.Fatalf("expected normalized appliedMode=\"yolo\", got %q", applied)
+	}
+
+	// Simulate config-rev reload retiring BOTH standard1 and yolo1 while their sessions are idle.
+	standard2, yolo2 := newStub(false), newStub(true)
+	r.driverMu.Lock()
+	r.retireAgyYoloLocked()
+	r.retiredDrivers = append(r.retiredDrivers, standard1)
+	r.drivers[protocol.AdapterAgy] = standard2
+	delete(r.driverStarted, protocol.AdapterAgy)
+	r.agyYoloDriver = yolo2
+	r.driverMu.Unlock()
+
+	r.sweepRetiredDrivers()
+
+	if standard1.closedSessions == 0 || standard1.closedDriver == 0 {
+		t.Fatalf("expected retired standard driver session+driver closed, got sessions=%d driver=%d", standard1.closedSessions, standard1.closedDriver)
+	}
+	if yolo1.closedSessions == 0 || yolo1.closedDriver == 0 {
+		t.Fatalf("expected retired YOLO driver session+driver closed, got sessions=%d driver=%d", yolo1.closedSessions, yolo1.closedDriver)
+	}
+
+	// Run turns on the replacement drivers, then verify Runner.Close closes BOTH standard2 and yolo2.
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: "att_std_2", TaskID: "tsk_std", ProjectID: protocol.ScratchProjectID,
+		WBSessionID: "ses_std", LeaseToken: "tok_std_2", Adapter: protocol.AdapterAgy,
+		Prompt: "normal 2", DesiredConfig: map[string]string{"mode": "default"},
+	})
+	if err := r.WaitAttemptDone(ctx, "att_std_2"); err != nil {
+		t.Fatal(err)
+	}
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: "att_yolo_2", TaskID: "tsk_yolo", ProjectID: protocol.ScratchProjectID,
+		WBSessionID: "ses_yolo", LeaseToken: "tok_yolo_2", Adapter: protocol.AdapterAgy,
+		Prompt: "yolo 2", DesiredConfig: map[string]string{"mode": "yolo"}, ExplicitFullPermission: true,
+	})
+	if err := r.WaitAttemptDone(ctx, "att_yolo_2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify CloseSessionSafely closes the YOLO session on yolo2 (not standard2).
+	if closed, err := r.CloseSessionSafely(ctx, "ses_yolo"); err != nil || !closed {
+		t.Fatalf("CloseSessionSafely(ses_yolo) failed: closed=%v err=%v", closed, err)
+	}
+	if yolo2.closedSessions == 0 {
+		t.Fatal("expected CloseSessionSafely to call CloseSession on yolo2")
+	}
+
+	if err := r.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if standard2.closedDriver == 0 || yolo2.closedDriver == 0 {
+		t.Fatalf("expected shutdown to close both standard2 (%d) and yolo2 (%d)", standard2.closedDriver, yolo2.closedDriver)
+	}
+}
+
+func TestAgyYoloRetiredDriverClosesAfterInFlightAttemptCompletes(t *testing.T) {
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+	newStub := func(skip bool) *agyYoloStubDriver {
+		return &agyYoloStubDriver{stubAdapterDriver: &stubAdapterDriver{sessionOpts: []acp.SessionConfigOption{
+			makeSelectOpt("mode", catMode, "default", "default", "auto"),
+		}}, skip: skip}
+	}
+	standard1, yolo1 := newStub(false), newStub(true)
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	yolo1.onPrompt = func(_ context.Context, _ acp.SessionId, _, _ string) (acp.PromptResponse, error) {
+		close(startedCh)
+		<-releaseCh
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+	r, err := New(ctx, Config{
+		MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none",
+		Drivers: map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: standard1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.agyYoloDriver = yolo1
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: "att_inflight_yolo", TaskID: "tsk_inflight", ProjectID: protocol.ScratchProjectID,
+		WBSessionID: "ses_inflight", LeaseToken: "tok_inflight", Adapter: protocol.AdapterAgy,
+		Prompt: "hold", DesiredConfig: map[string]string{"mode": "yolo"}, ExplicitFullPermission: true,
+	})
+	<-startedCh
+
+	// Retire yolo1 while the attempt is in flight -> must NOT close yolo1 yet.
+	r.driverMu.Lock()
+	r.retireAgyYoloLocked()
+	r.agyYoloDriver = newStub(true)
+	r.driverMu.Unlock()
+	r.sweepRetiredDrivers()
+
+	if yolo1.closedDriver != 0 || yolo1.closedSessions != 0 {
+		t.Fatalf("retired yolo1 closed prematurely while in-flight: sessions=%d driver=%d", yolo1.closedSessions, yolo1.closedDriver)
+	}
+
+	// Finish attempt -> completeInMemoryFinalize must close session & retired yolo1 driver cleanly.
+	close(releaseCh)
+	if err := r.WaitAttemptDone(ctx, "att_inflight_yolo"); err != nil {
+		t.Fatal(err)
+	}
+	if yolo1.closedSessions == 0 || yolo1.closedDriver == 0 {
+		t.Fatalf("retired yolo1 leaked after attempt finished: sessions=%d driver=%d", yolo1.closedSessions, yolo1.closedDriver)
+	}
+}
+
+func TestSweepRetiredDriversDoesNotCloseSessionBeforeSwarmMonitoringOrFinalize(t *testing.T) {
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+	newStub := func(skip bool) *agyYoloStubDriver {
+		return &agyYoloStubDriver{stubAdapterDriver: &stubAdapterDriver{sessionOpts: []acp.SessionConfigOption{
+			makeSelectOpt("mode", catMode, "default", "default", "auto"),
+		}}, skip: skip}
+	}
+	standard1, yolo1 := newStub(false), newStub(true)
+	r, err := New(ctx, Config{
+		MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none",
+		Drivers: map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: standard1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.agyYoloDriver = yolo1
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	// Construct the exact post-prompt window: inFlightPrompt has cleared, state is still AttemptRunning
+	// (before entering AttemptSwarmMonitoring), owner attempt is not yet finalized, and yolo1 was retired.
+	sid := acp.SessionId("sid_pre_swarm")
+	slot := r.getOrCreateSessionSlot("ses_pre_swarm")
+	slot.mu.Lock()
+	slot.adapter = protocol.AdapterAgy
+	slot.driver = yolo1
+	slot.providerSessionID = sid
+	slot.runtimeState = protocol.SessionLive
+	slot.inFlightPrompt = false
+	slot.mu.Unlock()
+
+	att := &attemptContext{
+		dispatch: protocol.AttemptDispatchFrame{
+			AttemptID:   "att_pre_swarm",
+			TaskID:      "tsk_pre_swarm",
+			WBSessionID: "ses_pre_swarm",
+			Adapter:     protocol.AdapterAgy,
+		},
+		slot:              slot,
+		driver:            yolo1,
+		state:             protocol.AttemptRunning,
+		providerSessionID: sid,
+		promptReturned:    true,
+		finalized:         false,
+		pendingApprovals:  map[string]*pendingApprovalHandle{},
+		doneCh:            make(chan struct{}),
+	}
+
+	r.mu.Lock()
+	r.attempts[att.dispatch.AttemptID] = att
+	r.sessionOwner[sid] = att.dispatch.AttemptID
+	r.mu.Unlock()
+
+	r.driverMu.Lock()
+	r.agyYoloStarted = true
+	r.retireAgyYoloLocked()
+	r.agyYoloDriver = newStub(true)
+	r.driverMu.Unlock()
+
+	// Both sweepRetiredDrivers AND direct CloseSessionSafely must keep the session open while owner attempt is active.
+	r.sweepRetiredDrivers()
+	if closed, err := r.CloseSessionSafely(ctx, "ses_pre_swarm"); err != nil || closed {
+		t.Fatalf("CloseSessionSafely closed session prematurely during post-prompt window: closed=%v err=%v", closed, err)
+	}
+	if yolo1.closedSessions != 0 || yolo1.closedDriver != 0 {
+		t.Fatalf("retired yolo1 closed during post-prompt window before swarm_monitoring: sessions=%d driver=%d", yolo1.closedSessions, yolo1.closedDriver)
+	}
+
+	// Once the attempt completes finalization, completeInMemoryFinalize must close both the session and retired driver.
+	r.completeInMemoryFinalize(att, protocol.AttemptSucceeded)
+	if yolo1.closedSessions == 0 || yolo1.closedDriver == 0 {
+		t.Fatalf("retired yolo1 did not close after completeInMemoryFinalize: sessions=%d driver=%d", yolo1.closedSessions, yolo1.closedDriver)
+	}
+}

@@ -33,27 +33,36 @@ type AgentModeOption struct {
 	Description string `json:"description,omitempty"`
 }
 
+// AgentSlashCommand is a command advertised by ACP or supplied by Orbit.
+type AgentSlashCommand struct {
+	Name        string                  `json:"name"`
+	Description string                  `json:"description,omitempty"`
+	InputHint   string                  `json:"inputHint,omitempty"`
+	Source      AgentSlashCommandSource `json:"source,omitempty"`
+}
+
 // AgentProbe captures the probed runtime status and metadata of one ACP adapter on a machine.
 type AgentProbe struct {
-	Adapter        Adapter           `json:"adapter"`
-	State          AgentState        `json:"state"`
-	Enabled        bool              `json:"enabled"`
-	BridgeBin      string            `json:"bridgeBin,omitempty"`
-	BridgeVersion  string            `json:"bridgeVersion,omitempty"`
-	MainCLI        string            `json:"mainCli,omitempty"`
-	Source         string            `json:"source,omitempty"` // flag | file | settings | managed | path | none
-	HintCode       string            `json:"hintCode,omitempty"`
-	Detail         string            `json:"detail,omitempty"`
-	DefaultModel   string            `json:"defaultModel,omitempty"`
-	Models         []string          `json:"models,omitempty"`
-	DefaultMode    string            `json:"defaultMode,omitempty"`
-	Modes          []AgentModeOption `json:"modes,omitempty"`
-	ModeViaLegacy  bool              `json:"modeViaLegacy,omitempty"`
-	DefaultEffort  string            `json:"defaultEffort,omitempty"`
-	Efforts        []string          `json:"efforts,omitempty"`
-	AuthChecked    bool              `json:"authChecked,omitempty"`
-	MaxLiveWorkers int               `json:"maxLiveWorkers,omitempty"`
-	LockedFields   []string          `json:"lockedFields,omitempty"`
+	Adapter        Adapter             `json:"adapter"`
+	State          AgentState          `json:"state"`
+	Enabled        bool                `json:"enabled"`
+	BridgeBin      string              `json:"bridgeBin,omitempty"`
+	BridgeVersion  string              `json:"bridgeVersion,omitempty"`
+	MainCLI        string              `json:"mainCli,omitempty"`
+	Source         string              `json:"source,omitempty"` // flag | file | settings | managed | path | none
+	HintCode       string              `json:"hintCode,omitempty"`
+	Detail         string              `json:"detail,omitempty"`
+	DefaultModel   string              `json:"defaultModel,omitempty"`
+	Models         []string            `json:"models,omitempty"`
+	DefaultMode    string              `json:"defaultMode,omitempty"`
+	Modes          []AgentModeOption   `json:"modes,omitempty"`
+	Commands       []AgentSlashCommand `json:"commands,omitempty"`
+	ModeViaLegacy  bool                `json:"modeViaLegacy,omitempty"`
+	DefaultEffort  string              `json:"defaultEffort,omitempty"`
+	Efforts        []string            `json:"efforts,omitempty"`
+	AuthChecked    bool                `json:"authChecked,omitempty"`
+	MaxLiveWorkers int                 `json:"maxLiveWorkers,omitempty"`
+	LockedFields   []string            `json:"lockedFields,omitempty"`
 	LastTest       *AgentTestResult    `json:"lastTest,omitempty"`
 	Quota          *AgentQuotaSnapshot `json:"quota,omitempty"`
 	ProbedAt       int64               `json:"probedAt,omitempty"`
@@ -175,33 +184,37 @@ type InputDeliveryRef struct {
 
 // AttemptDispatchFrame instructs a Runner to execute an Attempt in an isolated worktree or in-place folder.
 type AttemptDispatchFrame struct {
-	Type               RunnerWSMessageType `json:"type"`
-	AttemptID          string              `json:"attemptId"`
-	TaskID             string              `json:"taskId"`
-	ProjectID          string              `json:"projectId"`
-	LeaseToken         string              `json:"leaseToken"`
-	Adapter            Adapter             `json:"adapter"`
-	WBSessionID        string              `json:"wbSessionId"`
-	ProviderSessionID  string              `json:"providerSessionId,omitempty"`
-	ExpectedSessionCWD string              `json:"expectedSessionCwd,omitempty"`
-	LocationID         string              `json:"locationId,omitempty"`
-	Isolation          LocationIsolation   `json:"isolation,omitempty"`
-	IsPlainFolder      bool                `json:"isPlainFolder,omitempty"`
-	RepoPath           string              `json:"repoPath,omitempty"`
-	WorktreeRoot       string              `json:"worktreeRoot,omitempty"`
-	WorktreePath       string              `json:"worktreePath,omitempty"`
-	MirrorBarePath     string              `json:"mirrorBarePath,omitempty"`
-	RepoIdentity       string              `json:"repoIdentity,omitempty"`
-	BaseSHA            string              `json:"baseSha,omitempty"`
-	DefaultBranch      string              `json:"defaultBranch,omitempty"`
-	DesiredConfig          map[string]string   `json:"desiredConfig,omitempty"`
-	ExplicitFullPermission bool                `json:"explicitFullPermission,omitempty"`
-	ProjectEnv             map[string]string   `json:"projectEnv,omitempty"`
-	SystemPromptAppend string              `json:"systemPromptAppend,omitempty"`
-	InputDelivery      *InputDeliveryRef   `json:"inputDelivery,omitempty"`
-	Prompt             string              `json:"prompt"`
-	RequiredResources  []string            `json:"requiredResources,omitempty"`
-	SwarmIdleTimeoutMs int64               `json:"swarmIdleTimeoutMs,omitempty"`
+	Type                   RunnerWSMessageType `json:"type"`
+	AttemptID              string              `json:"attemptId"`
+	TaskID                 string              `json:"taskId"`
+	ProjectID              string              `json:"projectId"`
+	LeaseToken             string              `json:"leaseToken"`
+	Adapter                Adapter             `json:"adapter"`
+	WBSessionID            string              `json:"wbSessionId"`
+	ProviderSessionID      string              `json:"providerSessionId,omitempty"`
+	ExpectedSessionCWD     string              `json:"expectedSessionCwd,omitempty"`
+	LocationID             string              `json:"locationId,omitempty"`
+	Isolation              LocationIsolation   `json:"isolation,omitempty"`
+	IsPlainFolder          bool                `json:"isPlainFolder,omitempty"`
+	RepoPath               string              `json:"repoPath,omitempty"`
+	WorktreeRoot           string              `json:"worktreeRoot,omitempty"`
+	WorktreePath           string              `json:"worktreePath,omitempty"`
+	MirrorBarePath         string              `json:"mirrorBarePath,omitempty"`
+	RepoIdentity           string              `json:"repoIdentity,omitempty"`
+	BaseSHA                string              `json:"baseSha,omitempty"`
+	DefaultBranch          string              `json:"defaultBranch,omitempty"`
+	DesiredConfig           map[string]string   `json:"desiredConfig,omitempty"`
+	ExplicitFullPermission  bool                `json:"explicitFullPermission,omitempty"`
+	ForceNewProviderSession bool                `json:"forceNewProviderSession,omitempty"`
+	ReuseWorktree           bool                `json:"reuseWorktree,omitempty"`
+	TemporaryThoughtLevel   string              `json:"temporaryThoughtLevel,omitempty"`
+	TriggerKind             TriggerKind         `json:"triggerKind,omitempty"`
+	ProjectEnv              map[string]string   `json:"projectEnv,omitempty"`
+	SystemPromptAppend     string              `json:"systemPromptAppend,omitempty"`
+	InputDelivery          *InputDeliveryRef   `json:"inputDelivery,omitempty"`
+	Prompt                 string              `json:"prompt"`
+	RequiredResources      []string            `json:"requiredResources,omitempty"`
+	SwarmIdleTimeoutMs     int64               `json:"swarmIdleTimeoutMs,omitempty"`
 }
 
 // AttemptCancelFrame instructs a Runner to cancel an active Attempt.

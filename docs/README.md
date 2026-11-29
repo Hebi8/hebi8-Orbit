@@ -9,6 +9,8 @@
 | [overview-and-stack.md](architecture/overview-and-stack.md) | 系统总览、网络拓扑、四界单真源（4A）、纯 Go (`CGO_ENABLED=0`) + `mygo` 桌面壳技术栈、内置子会话 MCP/CLI 与仓库结构 |
 | [data-model-and-contracts.md](architecture/data-model-and-contracts.md) | SQLite WAL Schema（三类生命周期拆表、复合外键、部分唯一索引）、防 GC 与配套备份、YAML 注册表、REST/WS 与统一有序 Outbox 契约 |
 | [acp-runner-and-cross-machine.md](architecture/acp-runner-and-cross-machine.md) | 薄 ACP Runner 状态机、5 条 ACP Spike 硬边界、三适配器隔离层、零污染跨机 Git Checkpoint、Ryugi Sidecar 桥接、独占资源闸门与正向 SSH 部署协议 |
+| [session-rollover.md](architecture/session-rollover.md) | 线状会话节点切换（Linear Session Rollover）：形态 B 懒切换（`:seal`/`:renew`）、冷降级、阈值公式、抢占与原子结算、工作树延续及 `GET/PUT /api/v1/settings/rollover` 契约 |
+| [fleet-update.md](architecture/fleet-update.md) | GitHub Releases 自动检查、全网 Runner/HUB 更新顺序、桌面端本地替换与重启契约 |
 | [onboarding-and-machine-setup.md](architecture/onboarding-and-machine-setup.md) | 零门槛本机起跑、一次性配对码与动态注册、每机 Agent 自动探测/装桥/热配置、CLI (`h8o`) 与 `hebi8-Orbit.app` 收口 |
 | [peer-mesh-and-v3-spec.md](architecture/peer-mesh-and-v3-spec.md) | 当前 SQLite 主节点交接（#3b）与 v3（Route X）去中心对等网（签名账本 + 确定性值班节点）、3 层 Project 模型（`Project → Part → Location`）、普通文件夹原位执行与对应 UI/交互规范（与 `ux/` 互为补充） |
 

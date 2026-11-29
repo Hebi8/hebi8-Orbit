@@ -139,7 +139,11 @@ func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 		sameSessionReuse := strings.TrimSpace(dispatch.ProviderSessionID) != "" &&
 			strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
 			canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree)
-		if sameSessionReuse && dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "" {
+		worktreeContinuation := sameSessionReuse ||
+			(dispatch.ReuseWorktree &&
+				strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
+				canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree))
+		if worktreeContinuation && dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "" {
 			matchesTree, err := worktreeMatchesCommitTree(ctx, absWorktree, gitSource, dispatch.InputDelivery.HeadSHA)
 			if err != nil {
 				return "", "", fmt.Errorf("ERR_WORKTREE_TREE_VERIFY: %w", err)
@@ -229,11 +233,16 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 	sameSessionReuse := strings.TrimSpace(dispatch.ProviderSessionID) != "" &&
 		strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
 		canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree)
+	worktreeContinuation := sameSessionReuse ||
+		(dispatch.ReuseWorktree &&
+			strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
+			canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree))
 
 	headMatches := wtHEAD == baseSHA
-	if !headMatches && sameSessionReuse && dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "" {
+	if !headMatches && worktreeContinuation && dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "" {
 		// PackageCheckpoint commits onto a temporary index without moving worktree HEAD,
-		// so on same-session Turn 2..N the worktree HEAD remains an ancestor of InputDelivery.HeadSHA.
+		// so on same-session Turn 2..N or rollover worktree continuation the worktree HEAD
+		// remains an ancestor of InputDelivery.HeadSHA.
 		if _, err := runGitCmd(ctx, gitSource, "merge-base", "--is-ancestor", wtHEAD, dispatch.InputDelivery.HeadSHA); err == nil {
 			headMatches = true
 		}
@@ -242,7 +251,7 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 		return fmt.Errorf("ERR_WORKTREE_SHA_MISMATCH: existing worktree %s HEAD=%s does not match expected base=%s", absWorktree, wtHEAD, baseSHA)
 	}
 
-	if !sameSessionReuse {
+	if !worktreeContinuation {
 		statusOut, err := runGitCmdTrim(ctx, absWorktree, "status", "--porcelain")
 		if err != nil {
 			return fmt.Errorf("ERR_WORKTREE_STATUS: %w", err)

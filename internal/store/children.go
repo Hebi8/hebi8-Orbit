@@ -82,9 +82,15 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		SELECT t.task_id, t.project_id, COALESCE(p.display_name, ''), t.parent_task_id,
 		       t.delegated_by_attempt_id, t.delegated_role,
 		       t.title, t.goal, t.state, t.preferred_adapter,
-		       t.desired_config_json, t.active_attempt_id, t.latest_delivery_id,
+		       t.desired_config_json,
+		       CASE WHEN EXISTS (
+		           SELECT 1 FROM attempts aa
+		           WHERE aa.attempt_id = t.active_attempt_id
+		             AND aa.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		       ) THEN t.active_attempt_id ELSE NULL END AS active_attempt_id,
+		       t.latest_delivery_id,
 		       (SELECT COUNT(*) FROM deliveries dl WHERE dl.task_id = t.task_id) AS dlv_count,
-		       (SELECT COUNT(*) FROM attempts att WHERE att.task_id = t.task_id) AS att_count,
+		       (SELECT COUNT(*) FROM attempts att WHERE att.task_id = t.task_id AND att.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')) AS att_count,
 		       (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id = t.task_id AND ap.state = 'pending') AS open_approvals,
 		       t.version, t.ready_version, t.created_at, t.updated_at, t.archived_at
 		FROM tasks t
@@ -154,12 +160,12 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 	for i := range children {
 		c := &children[i]
 
-		// Latest attempt metadata (machineId, model, errorDetail, folderChanges)
+		// Latest visible attempt metadata (machineId, model, errorDetail, folderChanges)
 		var latestAttID, machID, attCfgJSON, errDetail, folderChangesJSON sql.NullString
 		attErr := tx.QueryRowContext(ctx, `
 			SELECT attempt_id, machine_id, desired_config_json, error_detail, folder_changes_json
 			FROM attempts
-			WHERE task_id = ?
+			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 			ORDER BY attempt_no DESC
 			LIMIT 1
 		`, c.TaskID).Scan(&latestAttID, &machID, &attCfgJSON, &errDetail, &folderChangesJSON)
@@ -224,10 +230,14 @@ func extractModelFromConfigJSON(raw string) string {
 func loadChildCurrentStepTx(ctx context.Context, tx *sql.Tx, taskID string) string {
 	var kind, payloadJSON string
 	err := tx.QueryRowContext(ctx, `
-		SELECT kind, payload_json
-		FROM events
-		WHERE task_id = ? AND kind IN (?, ?)
-		ORDER BY seq DESC
+		SELECT e.kind, e.payload_json
+		FROM events e
+		LEFT JOIN attempts a ON a.attempt_id = e.attempt_id
+		WHERE e.task_id = ?
+		  AND e.kind IN (?, ?)
+		  AND e.visibility != 'audit'
+		  AND (a.trigger_kind IS NULL OR a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew'))
+		ORDER BY e.seq DESC
 		LIMIT 1
 	`, taskID, string(protocol.EventACPToolCall), string(protocol.EventAttemptStateChanged)).Scan(&kind, &payloadJSON)
 	if err != nil {
@@ -347,7 +357,7 @@ func (s *Store) GetTaskTranscript(ctx context.Context, taskID string, limit int)
 			SELECT attempt_id, attempt_no, trigger_kind, trigger_payload_json, state,
 			       error_detail, output_delivery_id, folder_changes_json, started_at, finished_at
 			FROM attempts
-			WHERE task_id = ?
+			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 			ORDER BY attempt_no DESC
 			LIMIT ?
 		`, taskID, limit)
@@ -1139,7 +1149,10 @@ func applyMigrationV7Atomic(ctx context.Context, db *sql.DB) (retErr error) {
 	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attempts'`).Scan(&createSQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	needsAttemptsRebuild := createSQL.Valid && !strings.Contains(createSQL.String, "'"+string(protocol.TriggerChildResult)+"'")
+	needsAttemptsRebuild := createSQL.Valid &&
+		(!strings.Contains(createSQL.String, "'"+string(protocol.TriggerChildResult)+"'") ||
+			!strings.Contains(createSQL.String, "'"+string(protocol.TriggerRolloverSeal)+"'") ||
+			!strings.Contains(createSQL.String, "'"+string(protocol.TriggerRolloverRenew)+"'"))
 
 	// Check whether child_parent_notifications exists and whether it needs schema upgrade to notif_seq/next_retry_at.
 	var notifDDL sql.NullString

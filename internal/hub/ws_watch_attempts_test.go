@@ -716,3 +716,105 @@ func TestStore_MonotonicTaskVersionWatermarkAdvancesAcrossSkewedRunnerClocks(t *
 		t.Fatalf("expected PromoteAttemptFolderDelivery to strictly advance UpdatedAt past %d, got %d", updatedBeforeArchive, kidsAfterPromote[0].UpdatedAt)
 	}
 }
+
+func TestClientWS_CommandsUpdateAndTimelineCompactBroadcastWithoutWatch(t *testing.T) {
+	_, st, ts, runnerToken := setupSubsessionHub(t)
+	ctx := context.Background()
+
+	runnerWSURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
+	runnerConn := dialTestRunnerWS(t, ctx, runnerWSURL, "hub-node", "ri_cmds_broadcast", runnerToken)
+	defer runnerConn.CloseNow()
+
+	task, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "demo-app",
+		Title:         "Commands Broadcast Task",
+		Goal:          "Discover live slash commands",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreateAttempt: true,
+		LeaseTTLMs:    60000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSeq, err := st.MaxEventSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsubscribed client (never sends watch_attempts).
+	clientConn := dialClientWSAtSeq(t, ctx, ts.URL, headSeq)
+	defer clientConn.CloseNow()
+
+	now := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  task.Attempt.AttemptID,
+		LeaseToken: task.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "ev_live_cmds_ws",
+				FrameType: protocol.OutboxFrameEvents,
+				TS:        now,
+				Payload: map[string]any{
+					"kind":       string(protocol.EventACPCommandsUpdate),
+					"visibility": string(protocol.VisibilityRawACP),
+					"actorKind":  string(protocol.ActorAgent),
+					"actorId":    string(protocol.AdapterAgy),
+					"payload": map[string]any{
+						"commands": []map[string]any{{"name": "compact", "source": "acp"}},
+					},
+				},
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "ev_compact_done_ws",
+				FrameType: protocol.OutboxFrameEvents,
+				TS:        now + 1,
+				Payload: map[string]any{
+					"kind":       string(protocol.EventACPCompactDone),
+					"visibility": string(protocol.VisibilityTimeline),
+					"actorKind":  string(protocol.ActorAgent),
+					"actorId":    string(protocol.AdapterAgy),
+					"payload":    map[string]any{"status": "completed", "summary": "done"},
+				},
+			},
+		},
+	})
+
+	var sawCmd, sawCompact bool
+	for !(sawCmd && sawCompact) {
+		rctx, rcancel := context.WithTimeout(ctx, 4*time.Second)
+		_, data, err := clientConn.Read(rctx)
+		rcancel()
+		if err != nil {
+			t.Fatalf("clientConn read failed (sawCmd=%v sawCompact=%v): %v", sawCmd, sawCompact, err)
+		}
+		var msg protocol.WSServerMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type != protocol.WSMessageEvent || msg.Event == nil {
+			continue
+		}
+		switch msg.Event.Kind {
+		case protocol.EventACPCommandsUpdate:
+			if msg.Event.Visibility != protocol.VisibilityTimeline {
+				t.Fatalf("expected projected timeline visibility for acp.commands_update, got %s", msg.Event.Visibility)
+			}
+			if len(msg.Event.Payload) != 0 {
+				t.Fatalf("expected slim empty payload for projected acp.commands_update, got %+v", msg.Event.Payload)
+			}
+			sawCmd = true
+		case protocol.EventACPCompactDone:
+			if msg.Event.Visibility != protocol.VisibilityTimeline {
+				t.Fatalf("expected timeline visibility for acp.compact_done, got %s", msg.Event.Visibility)
+			}
+			if msg.Event.AttemptID != task.Attempt.AttemptID {
+				t.Fatalf("expected attemptId %s on acp.compact_done, got %s", task.Attempt.AttemptID, msg.Event.AttemptID)
+			}
+			sawCompact = true
+		}
+	}
+}

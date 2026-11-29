@@ -1,0 +1,909 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
+)
+
+const maxUpdatePollBackoff = 6 * time.Hour
+
+type updateManager struct {
+	mu                sync.Mutex
+	checkMu           sync.Mutex
+	stopOnce          sync.Once
+	stopped           bool
+	stopCtx           context.Context
+	stopCancel        context.CancelFunc
+	client            updater.Client
+	config            protocol.UpdateConfig
+	latest            *protocol.ReleaseInfo
+	job               *protocol.FleetUpdateJobStatus
+	nodes             map[string]protocol.NodeUpdateStatus
+	version           string
+	executable        string
+	restart           func()
+	stop              chan struct{}
+	configChanged     chan struct{}
+	running           bool
+	reconnectTimeout  time.Duration
+	reconnectInterval time.Duration
+}
+
+func resolveHubExecutable(exe string) string {
+	if exe != "" {
+		if realPath, err := filepath.EvalSymlinks(exe); err == nil {
+			return filepath.Clean(realPath)
+		}
+		return filepath.Clean(exe)
+	}
+	if realPath, err := updater.ResolveExecutable(""); err == nil {
+		return realPath
+	}
+	raw, _ := os.Executable()
+	return raw
+}
+
+func (s *Server) initUpdates(version, executable string, restart func()) {
+	cfg := protocol.UpdateConfig{AutoCheck: true, CheckIntervalMinutes: 30, Repo: updater.DefaultRepo, Channel: "stable"}
+	if raw, ok, e := s.store.GetHubSetting(s.lifeCtx, "update_config"); e == nil && ok {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	if cfg.CheckIntervalMinutes < 1 {
+		cfg.CheckIntervalMinutes = 30
+	}
+	if cfg.Repo == "" {
+		cfg.Repo = updater.DefaultRepo
+	}
+	stopCtx, stopCancel := context.WithCancel(s.lifeCtx)
+	u := &updateManager{
+		stopCtx:           stopCtx,
+		stopCancel:        stopCancel,
+		config:            cfg,
+		client:            updater.Client{Repo: cfg.Repo},
+		nodes:             map[string]protocol.NodeUpdateStatus{},
+		version:           version,
+		executable:        resolveHubExecutable(executable),
+		restart:           restart,
+		stop:              make(chan struct{}),
+		configChanged:     make(chan struct{}, 1),
+		reconnectTimeout:  90 * time.Second,
+		reconnectInterval: 2 * time.Second,
+	}
+	s.updates = u
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		s.updatePoller()
+	}()
+}
+
+func nextPollDelay(base time.Duration, consecutiveErrors int, err error) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Minute
+	}
+	if err == nil || consecutiveErrors <= 0 {
+		return base
+	}
+	shift := consecutiveErrors
+	if shift > 4 {
+		shift = 4
+	}
+	delay := base << shift
+	if delay > maxUpdatePollBackoff || delay < base {
+		delay = maxUpdatePollBackoff
+	}
+	var fe *updater.FetchError
+	if errors.As(err, &fe) && fe.RetryAfter > delay {
+		delay = fe.RetryAfter
+		if delay > maxUpdatePollBackoff {
+			delay = maxUpdatePollBackoff
+		}
+	}
+	return delay
+}
+
+func (s *Server) updatePoller() {
+	u := s.updates
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	consecutiveErrors := 0
+	for {
+		select {
+		case <-u.stopCtx.Done():
+			return
+		case <-u.configChanged:
+			consecutiveErrors = 0
+			u.mu.Lock()
+			cfg := u.config
+			u.mu.Unlock()
+			timer.Reset(time.Duration(cfg.CheckIntervalMinutes) * time.Minute)
+		case <-timer.C:
+			u.mu.Lock()
+			cfg := u.config
+			u.mu.Unlock()
+			base := time.Duration(cfg.CheckIntervalMinutes) * time.Minute
+			delay := base
+			if cfg.AutoCheck {
+				ctx, cancel := context.WithTimeout(u.stopCtx, 20*time.Second)
+				err := s.fetchUpdate(ctx)
+				cancel()
+				if err != nil {
+					consecutiveErrors++
+					delay = nextPollDelay(base, consecutiveErrors, err)
+				} else {
+					consecutiveErrors = 0
+				}
+			} else {
+				consecutiveErrors = 0
+			}
+			timer.Reset(delay)
+		}
+	}
+}
+
+func (s *Server) fetchUpdate(ctx context.Context) error {
+	u := s.updates
+	u.checkMu.Lock()
+	defer u.checkMu.Unlock()
+	rel, err := u.client.Latest(ctx)
+	if err == nil {
+		if rel.ChecksumsURL == "" {
+			err = errors.New("release checksum manifest missing")
+		} else if !u.client.TrustedReleaseURL(rel.ChecksumsURL) {
+			err = errors.New("untrusted release checksums URL")
+		} else {
+			var sums []byte
+			sums, err = u.client.Download(ctx, rel.ChecksumsURL)
+			if err == nil {
+				for i := range rel.Assets {
+					if rel.Assets[i].Name == "SHA256SUMS.txt" {
+						continue
+					}
+					rel.Assets[i].SHA256, err = updater.ChecksumFor(sums, rel.Assets[i].Name)
+					if err != nil {
+						break
+					}
+				}
+			}
+		}
+	}
+	u.mu.Lock()
+	if err != nil {
+		if u.latest != nil && u.latest.Tag != "" {
+			prev := updater.CloneReleaseInfo(u.latest)
+			prev.CheckedAt = time.Now().UnixMilli()
+			prev.Error = err.Error()
+			u.latest = prev
+		} else {
+			u.latest = &protocol.ReleaseInfo{CheckedAt: time.Now().UnixMilli(), Error: err.Error()}
+		}
+	} else {
+		prevTag := ""
+		if u.latest != nil {
+			prevTag = u.latest.Tag
+		}
+		rel.Error = ""
+		u.latest = updater.CloneReleaseInfo(rel)
+		if prevTag != "" && prevTag != rel.Tag && !u.running {
+			u.nodes = map[string]protocol.NodeUpdateStatus{}
+		}
+	}
+	u.mu.Unlock()
+	s.publishUpdates()
+	return err
+}
+
+func isUpToDate(current string, latest *protocol.ReleaseInfo) bool {
+	if latest == nil || latest.Tag == "" {
+		return false
+	}
+	cmp, ok := updater.CompareVersion(current, latest.Tag)
+	return ok && cmp >= 0
+}
+
+func isUpdateAvailable(current string, latest *protocol.ReleaseInfo) bool {
+	if latest == nil || latest.Tag == "" {
+		return false
+	}
+	return !isUpToDate(current, latest)
+}
+
+func applyStoredNodeState(n *protocol.NodeUpdateStatus, old protocol.NodeUpdateStatus, tag string) bool {
+	if tag != "" && old.TargetVersion != "" && old.TargetVersion != tag {
+		return false
+	}
+	if old.State == protocol.UpdateUnsupported && n.CanSelfUpdate {
+		return false
+	}
+	if old.State == protocol.UpdateUpToDate && (!n.CanSelfUpdate || n.UpdateAvailable) {
+		return false
+	}
+	n.State = old.State
+	n.Detail = old.Detail
+	n.TargetVersion = old.TargetVersion
+	n.UpdatedAt = old.UpdatedAt
+	return true
+}
+
+func (s *Server) hubInAppBundle() bool {
+	if s.updates == nil {
+		return false
+	}
+	return updater.InAppBundle(s.updates.executable)
+}
+
+func (s *Server) hubUnsupportedReason() string {
+	if s.hubInAppBundle() {
+		return "managed by macOS app bundle; update through the desktop helper"
+	}
+	if runtime.GOOS == "windows" {
+		return "Windows Hub self-update is unsupported"
+	}
+	if !updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH) {
+		return fmt.Sprintf("unsupported Hub platform %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	return "Hub self-update unsupported"
+}
+
+func (s *Server) nodeUnsupportedReason(n protocol.NodeUpdateStatus) string {
+	if n.IsPrimaryHub {
+		return s.hubUnsupportedReason()
+	}
+	if !n.Online {
+		return "runner offline"
+	}
+	if s.runners.HasCapability(n.MachineID, protocol.RunnerCapAppBundle) {
+		return "managed by macOS app bundle; update through the desktop helper"
+	}
+	if n.OS == "windows" {
+		return "Windows runner self-update is unsupported"
+	}
+	if n.Arch == "" {
+		return "runner architecture unknown"
+	}
+	if !updater.SupportedCorePlatform(n.OS, n.Arch) {
+		return fmt.Sprintf("unsupported platform %s/%s", n.OS, n.Arch)
+	}
+	return "self-update unsupported"
+}
+
+func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusResponse {
+	u := s.updates
+	u.mu.Lock()
+	cfg := u.config
+	latest := updater.CloneReleaseInfo(u.latest)
+	var job *protocol.FleetUpdateJobStatus
+	if u.job != nil {
+		cp := *u.job
+		job = &cp
+	}
+	states := make(map[string]protocol.NodeUpdateStatus, len(u.nodes))
+	for k, v := range u.nodes {
+		states[k] = v
+	}
+	exePath := u.executable
+	u.mu.Unlock()
+
+	boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
+	nodes := []protocol.NodeUpdateStatus{}
+	bundledHub := updater.InAppBundle(exePath)
+	hubCan := !bundledHub && runtime.GOOS != "windows" && updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH)
+	tag := latestTag(latest)
+	hasLatest := tag != ""
+	var staleNodeIDs []string
+
+	hubMachine := "hub-node"
+	if local, e := protocol.LoadRunnerLocalConfig(filepath.Join(s.sourceRunnerDir, "runner.yaml")); e == nil && local.MachineID != "" {
+		hubMachine = local.MachineID
+	}
+	if err == nil {
+		if hubMachine == "hub-node" {
+			for _, m := range boot.Machines {
+				if m.TransportMode == protocol.TransportLocalWS {
+					hubMachine = m.MachineID
+					break
+				}
+			}
+		}
+		for _, m := range boot.Machines {
+			goos, arch := s.runners.Platform(m.MachineID)
+			if goos == "" {
+				goos = m.OS
+			}
+			primary := m.MachineID == hubMachine
+			if primary {
+				goos, arch = runtime.GOOS, runtime.GOARCH
+			}
+			current := m.RunnerVersion
+			if primary {
+				current = u.version
+			}
+			upToDate := isUpToDate(current, latest)
+			available := hasLatest && !upToDate
+			can := hubCan
+			if !primary {
+				can = s.runners.IsConnected(m.MachineID) &&
+					!s.runners.HasCapability(m.MachineID, protocol.RunnerCapAppBundle) &&
+					goos != "windows" &&
+					updater.SupportedCorePlatform(goos, arch)
+			}
+			state := protocol.UpdateIdle
+			if !can {
+				state = protocol.UpdateUnsupported
+			} else if upToDate {
+				state = protocol.UpdateUpToDate
+			}
+			n := protocol.NodeUpdateStatus{
+				MachineID:       m.MachineID,
+				DisplayName:     m.DisplayName,
+				Kind:            protocol.UpdateKindRunner,
+				CurrentVersion:  current,
+				OS:              goos,
+				Arch:            arch,
+				Online:          primary || s.runners.IsConnected(m.MachineID),
+				UpdateAvailable: available,
+				CanSelfUpdate:   can,
+				State:           state,
+				UpdatedAt:       m.UpdatedAt,
+				IsPrimaryHub:    primary,
+			}
+			if primary {
+				n.Kind = protocol.UpdateKindHub
+			}
+			if old, ok := states[m.MachineID]; ok {
+				if !applyStoredNodeState(&n, old, tag) {
+					staleNodeIDs = append(staleNodeIDs, m.MachineID)
+				}
+			}
+			nodes = append(nodes, n)
+		}
+	}
+	foundHub := false
+	for _, n := range nodes {
+		if n.IsPrimaryHub {
+			foundHub = true
+			break
+		}
+	}
+	if !foundHub {
+		upToDate := isUpToDate(u.version, latest)
+		available := hasLatest && !upToDate
+		state := protocol.UpdateIdle
+		if !hubCan {
+			state = protocol.UpdateUnsupported
+		} else if upToDate {
+			state = protocol.UpdateUpToDate
+		}
+		n := protocol.NodeUpdateStatus{
+			MachineID:       hubMachine,
+			DisplayName:     "Hub",
+			Kind:            protocol.UpdateKindHub,
+			CurrentVersion:  u.version,
+			OS:              runtime.GOOS,
+			Arch:            runtime.GOARCH,
+			Online:          true,
+			UpdateAvailable: available,
+			CanSelfUpdate:   hubCan,
+			State:           state,
+			UpdatedAt:       time.Now().UnixMilli(),
+			IsPrimaryHub:    true,
+		}
+		if old, ok := states[hubMachine]; ok {
+			if !applyStoredNodeState(&n, old, tag) {
+				staleNodeIDs = append(staleNodeIDs, hubMachine)
+			}
+		}
+		nodes = append(nodes, n)
+	}
+	if len(staleNodeIDs) > 0 {
+		u.mu.Lock()
+		if !u.running {
+			for _, id := range staleNodeIDs {
+				if cur, ok := u.nodes[id]; ok {
+					if prev, had := states[id]; had && cur == prev {
+						delete(u.nodes, id)
+					}
+				}
+			}
+		}
+		u.mu.Unlock()
+	}
+	return protocol.FleetUpdateStatusResponse{
+		HubVersion: u.version,
+		HubOS:      runtime.GOOS,
+		HubArch:    runtime.GOARCH,
+		Latest:     latest,
+		Config:     cfg,
+		Nodes:      nodes,
+		FleetJob:   job,
+	}
+}
+
+func latestTag(r *protocol.ReleaseInfo) string {
+	if r == nil {
+		return ""
+	}
+	return r.Tag
+}
+
+func (s *Server) publishUpdates() {
+	st := s.updateStatus(context.Background())
+	s.broadcastEphemeralWS(protocol.WSServerMessage{Type: protocol.WSMessageUpdatesChanged, Updates: &st})
+}
+
+func (s *Server) setUpdateNode(id string, state protocol.NodeUpdateState, detail, version string) {
+	u := s.updates
+	u.mu.Lock()
+	u.nodes[id] = protocol.NodeUpdateStatus{MachineID: id, State: state, Detail: detail, TargetVersion: version, UpdatedAt: time.Now().UnixMilli()}
+	if u.job != nil {
+		u.job.UpdatedAt = time.Now().UnixMilli()
+	}
+	u.mu.Unlock()
+	s.publishUpdates()
+}
+
+func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.updateStatus(r.Context()))
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	if err := s.fetchUpdate(ctx); err != nil {
+		writeAPIError(w, 502, "ERR_UPDATE_CHECK", err.Error())
+		return
+	}
+	writeJSON(w, 200, s.updateStatus(r.Context()))
+}
+
+func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	var patch struct {
+		AutoCheck            *bool   `json:"autoCheck"`
+		CheckIntervalMinutes *int    `json:"checkIntervalMinutes"`
+		Channel              *string `json:"channel"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&patch); err != nil {
+		writeAPIError(w, 400, "ERR_INVALID_JSON", err.Error())
+		return
+	}
+	u := s.updates
+	u.mu.Lock()
+	cfg := u.config
+	if patch.AutoCheck != nil {
+		cfg.AutoCheck = *patch.AutoCheck
+	}
+	if patch.CheckIntervalMinutes != nil {
+		cfg.CheckIntervalMinutes = *patch.CheckIntervalMinutes
+	}
+	if patch.Channel != nil {
+		cfg.Channel = *patch.Channel
+	}
+	u.mu.Unlock()
+	if cfg.CheckIntervalMinutes < 1 || cfg.CheckIntervalMinutes > 1440 || cfg.Channel != "stable" {
+		writeAPIError(w, 400, "ERR_UPDATE_CONFIG", "invalid update config")
+		return
+	}
+	if err := s.store.SetHubSetting(r.Context(), "update_config", cfg); err != nil {
+		writeAPIError(w, 500, "ERR_UPDATE_CONFIG", err.Error())
+		return
+	}
+	u.mu.Lock()
+	u.config = cfg
+	u.mu.Unlock()
+	select {
+	case u.configChanged <- struct{}{}:
+	default:
+	}
+	s.publishUpdates()
+	writeJSON(w, 200, cfg)
+}
+
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	var req protocol.TriggerUpdateRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeAPIError(w, 400, "ERR_INVALID_JSON", err.Error())
+		return
+	}
+	u := s.updates
+	u.mu.Lock()
+	if u.stopped || s.lifeCtx.Err() != nil {
+		u.mu.Unlock()
+		writeAPIError(w, 503, "ERR_SHUTTING_DOWN", "hub is shutting down")
+		return
+	}
+	if u.running {
+		u.mu.Unlock()
+		writeAPIError(w, 409, "ERR_UPDATE_RUNNING", "fleet update already running")
+		return
+	}
+	rel := updater.CloneReleaseInfo(u.latest)
+	if rel == nil || rel.Tag == "" || rel.ChecksumsURL == "" || !u.client.TrustedReleaseURL(rel.ChecksumsURL) {
+		u.mu.Unlock()
+		writeAPIError(w, 400, "ERR_UPDATE_RELEASE", "check release first")
+		return
+	}
+	if req.Version != "" && req.Version != rel.Tag && req.Version != rel.Version {
+		u.mu.Unlock()
+		writeAPIError(w, 400, "ERR_UPDATE_VERSION", "requested version is not latest release")
+		return
+	}
+	if req.Target != protocol.UpdateTargetAll && req.Target != protocol.UpdateTargetHub && req.Target != protocol.UpdateTargetMachine || req.Target == protocol.UpdateTargetMachine && req.MachineID == "" {
+		u.mu.Unlock()
+		writeAPIError(w, 400, "ERR_UPDATE_TARGET", "invalid target")
+		return
+	}
+	now := time.Now().UnixMilli()
+	job := &protocol.FleetUpdateJobStatus{
+		ID:        fmt.Sprintf("upd_%d", time.Now().UnixNano()),
+		Target:    req.Target,
+		Version:   rel.Tag,
+		State:     protocol.UpdateChecking,
+		StartedAt: now,
+		UpdatedAt: now,
+	}
+	u.running = true
+	u.job = job
+	responseJob := *job
+	s.bgWG.Add(1)
+	u.mu.Unlock()
+
+	s.publishUpdates()
+	go func() {
+		defer s.bgWG.Done()
+		s.runFleetUpdate(req, rel)
+	}()
+	writeJSON(w, 202, protocol.TriggerUpdateResponse{Job: responseJob})
+}
+
+func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol.ReleaseInfo) {
+	u := s.updates
+	ctx, cancel := context.WithTimeout(u.stopCtx, 15*time.Minute)
+	defer cancel()
+	defer func() {
+		u.mu.Lock()
+		u.running = false
+		if u.job != nil {
+			u.job.UpdatedAt = time.Now().UnixMilli()
+			if u.job.State != protocol.UpdateRestarting && u.job.State != protocol.UpdateFailed {
+				u.job.State = protocol.UpdateSucceeded
+			}
+		}
+		u.mu.Unlock()
+		s.publishUpdates()
+	}()
+
+	st := s.updateStatus(ctx)
+	var primary string
+	var primaryNode *protocol.NodeUpdateStatus
+	for _, n := range st.Nodes {
+		if n.IsPrimaryHub {
+			primary = n.MachineID
+			cp := n
+			primaryNode = &cp
+			break
+		}
+	}
+	primaryRunnerVersion := ""
+	if primary != "" {
+		if boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines()); err == nil {
+			for _, m := range boot.Machines {
+				if m.MachineID == primary {
+					primaryRunnerVersion = m.RunnerVersion
+					break
+				}
+			}
+		}
+	}
+
+	var targets []protocol.NodeUpdateStatus
+	for _, n := range st.Nodes {
+		if n.IsPrimaryHub {
+			continue
+		}
+		if req.Target == protocol.UpdateTargetMachine {
+			if req.MachineID == n.MachineID {
+				targets = append(targets, n)
+			}
+			continue
+		}
+		if req.Target == protocol.UpdateTargetAll {
+			if !n.Online || !n.CanSelfUpdate || s.runners.HasCapability(n.MachineID, protocol.RunnerCapAppBundle) {
+				s.setUpdateNode(n.MachineID, protocol.UpdateUnsupported, s.nodeUnsupportedReason(n), rel.Tag)
+				continue
+			}
+			targets = append(targets, n)
+		}
+	}
+	if req.Target == protocol.UpdateTargetMachine && len(targets) == 0 {
+		s.failUpdateJob("machine not found or is primary Hub")
+		return
+	}
+
+	var finishHub func()
+	if req.Target == protocol.UpdateTargetAll || req.Target == protocol.UpdateTargetHub {
+		finishHub = func() {
+			if s.hubInAppBundle() || runtime.GOOS == "windows" || !updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH) {
+				detail := s.hubUnsupportedReason()
+				s.setUpdateNode(primary, protocol.UpdateUnsupported, detail, rel.Tag)
+				if req.Target == protocol.UpdateTargetHub {
+					s.failUpdateJob(detail)
+				}
+				return
+			}
+			skipRunner := false
+			if primaryNode != nil && s.runners.IsConnected(primary) {
+				if s.runners.HasCapability(primary, protocol.RunnerCapAppBundle) {
+					// Primary Runner is managed by a signed .app bundle while Hub is standalone:
+					// skip the bundled Runner and proceed to update standalone Hub only.
+					skipRunner = true
+				} else {
+					s.updateRunner(ctx, *primaryNode, rel, true, primaryRunnerVersion)
+					u.mu.Lock()
+					result := u.nodes[primary]
+					if result.State == protocol.UpdateFailed || result.State == protocol.UpdateUnsupported {
+						u.job.State = protocol.UpdateFailed
+						u.job.Detail = "primary runner could not update"
+						u.mu.Unlock()
+						s.publishUpdates()
+						return
+					}
+					u.mu.Unlock()
+					skipRunner = true
+				}
+			}
+			s.updateHub(ctx, primary, rel, skipRunner)
+		}
+	}
+
+	runFleetOrdered(ctx, targets, func(n protocol.NodeUpdateStatus) {
+		s.updateRunner(ctx, n, rel, false, n.CurrentVersion)
+	}, finishHub)
+
+	u.mu.Lock()
+	if u.job.State != protocol.UpdateFailed {
+		for _, n := range targets {
+			if result, ok := u.nodes[n.MachineID]; ok && (result.State == protocol.UpdateFailed || result.State == protocol.UpdateUnsupported) {
+				u.job.Detail = "one or more runners could not update"
+				u.job.State = protocol.UpdateFailed
+				break
+			}
+		}
+	}
+	u.mu.Unlock()
+}
+
+func runFleetOrdered(ctx context.Context, nodes []protocol.NodeUpdateStatus, updateRunner func(protocol.NodeUpdateStatus), updateHub func()) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+	for _, n := range nodes {
+		n := n
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			updateRunner(n)
+		}()
+	}
+	wg.Wait()
+	if updateHub != nil {
+		updateHub()
+	}
+}
+
+func (s *Server) failUpdateJob(detail string) {
+	u := s.updates
+	u.mu.Lock()
+	if u.job != nil {
+		u.job.State = protocol.UpdateFailed
+		u.job.Detail = detail
+		u.job.UpdatedAt = time.Now().UnixMilli()
+	}
+	u.mu.Unlock()
+	s.publishUpdates()
+}
+
+func (s *Server) updateRunner(ctx context.Context, n protocol.NodeUpdateStatus, rel *protocol.ReleaseInfo, skipHub bool, runnerVersion string) {
+	u := s.updates
+	id := n.MachineID
+	if cmp, ok := updater.CompareVersion(runnerVersion, rel.Tag); ok && cmp >= 0 {
+		s.setUpdateNode(id, protocol.UpdateUpToDate, "", rel.Tag)
+		return
+	}
+	if !n.Online || !n.CanSelfUpdate || s.runners.HasCapability(id, protocol.RunnerCapAppBundle) {
+		s.setUpdateNode(id, protocol.UpdateUnsupported, s.nodeUnsupportedReason(n), rel.Tag)
+		return
+	}
+	asset, err := updater.SelectAsset(rel, "core", n.OS, n.Arch)
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateUnsupported, err.Error(), rel.Tag)
+		return
+	}
+	if !u.client.TrustedReleaseURL(rel.ChecksumsURL) || !u.client.TrustedReleaseURL(asset.URL) {
+		s.setUpdateNode(id, protocol.UpdateFailed, "untrusted update URL", rel.Tag)
+		return
+	}
+	oldInstanceID := s.runners.ActiveRunnerInstanceID(id)
+	s.setUpdateNode(id, protocol.UpdateDownloading, "", rel.Tag)
+	sums, err := u.client.Download(ctx, rel.ChecksumsURL)
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		return
+	}
+	sha, err := updater.ChecksumFor(sums, asset.Name)
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		return
+	}
+	if asset.SHA256 != "" && !strings.EqualFold(sha, asset.SHA256) {
+		s.setUpdateNode(id, protocol.UpdateFailed, "release checksum changed during update", rel.Tag)
+		return
+	}
+	rpcArgs := map[string]any{
+		"version":      rel.Tag,
+		"assetUrl":     asset.URL,
+		"checksumsUrl": rel.ChecksumsURL,
+		"sha256":       sha,
+		"assetName":    asset.Name,
+		"skipHub":      skipHub,
+	}
+	res, err := s.runners.CallRPC(ctx, id, "self_update", rpcArgs, 4*time.Minute)
+	if err == nil && !res.OK {
+		err = errors.New(res.Error)
+	}
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		return
+	}
+	restartAck, err := s.runners.CallRPC(ctx, id, "self_update_restart", nil, 15*time.Second)
+	if err == nil && !restartAck.OK {
+		err = errors.New(restartAck.Error)
+	}
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		return
+	}
+	s.setUpdateNode(id, protocol.UpdateRestarting, "waiting for runner reconnect", rel.Tag)
+	reconnectTimeout := u.reconnectTimeout
+	if reconnectTimeout <= 0 {
+		reconnectTimeout = 90 * time.Second
+	}
+	reconnectInterval := u.reconnectInterval
+	if reconnectInterval <= 0 {
+		reconnectInterval = 2 * time.Second
+	}
+	deadline := time.NewTimer(reconnectTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(reconnectInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.setUpdateNode(id, protocol.UpdateFailed, ctx.Err().Error(), rel.Tag)
+			return
+		case <-deadline.C:
+			s.setUpdateNode(id, protocol.UpdateFailed, "runner did not reconnect with new version", rel.Tag)
+			return
+		case <-tick.C:
+			curInstanceID := s.runners.ActiveRunnerInstanceID(id)
+			if curInstanceID == "" || (oldInstanceID != "" && curInstanceID == oldInstanceID) {
+				continue
+			}
+			boot, e := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
+			if e == nil {
+				for _, m := range boot.Machines {
+					if m.MachineID == id {
+						if cmp, ok := updater.CompareVersion(m.RunnerVersion, rel.Tag); ok && cmp >= 0 {
+							s.setUpdateNode(id, protocol.UpdateSucceeded, "", rel.Tag)
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) updateHub(ctx context.Context, id string, rel *protocol.ReleaseInfo, skipRunner bool) {
+	u := s.updates
+	if cmp, ok := updater.CompareVersion(u.version, rel.Tag); ok && cmp >= 0 {
+		s.setUpdateNode(id, protocol.UpdateUpToDate, "", rel.Tag)
+		return
+	}
+	exe := u.executable
+	if updater.InAppBundle(exe) {
+		detail := s.hubUnsupportedReason()
+		s.setUpdateNode(id, protocol.UpdateUnsupported, detail, rel.Tag)
+		s.failUpdateJob(detail)
+		return
+	}
+	asset, err := updater.SelectAsset(rel, "core", runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		s.failUpdateJob(err.Error())
+		return
+	}
+	if !u.client.TrustedReleaseURL(rel.ChecksumsURL) || !u.client.TrustedReleaseURL(asset.URL) {
+		s.setUpdateNode(id, protocol.UpdateFailed, "untrusted update URL", rel.Tag)
+		s.failUpdateJob("untrusted update URL")
+		return
+	}
+	s.setUpdateNode(id, protocol.UpdateDownloading, "", rel.Tag)
+	sums, err := u.client.Download(ctx, rel.ChecksumsURL)
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		s.failUpdateJob(err.Error())
+		return
+	}
+	expected, err := updater.ChecksumFor(sums, asset.Name)
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		s.failUpdateJob(err.Error())
+		return
+	}
+	data, err := u.client.Download(ctx, asset.URL)
+	if err == nil {
+		s.setUpdateNode(id, protocol.UpdateVerifying, "", rel.Tag)
+		err = updater.Verify(data, expected)
+	}
+	if err == nil && asset.SHA256 != "" && !strings.EqualFold(expected, asset.SHA256) {
+		err = errors.New("release checksum changed during update")
+	}
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		s.failUpdateJob(err.Error())
+		return
+	}
+	s.setUpdateNode(id, protocol.UpdateInstalling, "", rel.Tag)
+	if exe == "" {
+		err = errors.New("Hub executable path unavailable")
+	} else if filepath.Base(exe) != "h8o-hub" {
+		err = errors.New("Hub executable path is not h8o-hub")
+	}
+	if err == nil {
+		dir := filepath.Dir(exe)
+		names := []string{"h8o-hub"}
+		candidates := []string{"h8o"}
+		if !skipRunner {
+			candidates = append(candidates, "h8o-runner")
+		}
+		for _, name := range candidates {
+			if info, e := os.Lstat(filepath.Join(dir, name)); e == nil && info.Mode().IsRegular() {
+				names = append(names, name)
+			}
+		}
+		err = updater.InstallBinaries(data, asset.Name, dir, names...)
+	}
+	if err != nil {
+		s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+		s.failUpdateJob(err.Error())
+		return
+	}
+	s.setUpdateNode(id, protocol.UpdateRestarting, "", rel.Tag)
+	u.mu.Lock()
+	if u.job != nil && u.job.State != protocol.UpdateFailed {
+		u.job.State = protocol.UpdateRestarting
+	}
+	u.mu.Unlock()
+	s.publishUpdates()
+	if u.restart != nil {
+		time.Sleep(300 * time.Millisecond)
+		u.restart()
+	}
+}

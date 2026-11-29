@@ -9,11 +9,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
 
 // Version metadata injected via -ldflags at release time.
@@ -41,11 +43,20 @@ func main() {
 		parentPID   = flag.Int("parent-pid", 0, "optional parent PID to watch; exits cleanly if parent disappears")
 		showVersion = flag.Bool("version", false, "print h8o-runner version and exit")
 	)
+	restartDelay := flag.Duration("update-restart-delay", 0, "internal update restart delay")
 	flag.Parse()
+	if *restartDelay > 0 {
+		time.Sleep(*restartDelay)
+	}
 
 	if *showVersion {
 		fmt.Printf("h8o-runner %s (commit=%s built=%s)\n", Version, Commit, BuildDate)
 		return
+	}
+
+	origExe, exeErr := updater.ResolveExecutable("")
+	if exeErr != nil {
+		origExe, _ = os.Executable()
 	}
 
 	expCfgDir := protocol.ExpandPath(*configDir)
@@ -142,10 +153,8 @@ func main() {
 	sock = protocol.ExpandPath(sock)
 
 	binDir := strings.TrimSpace(*h8oBinDir)
-	if binDir == "" {
-		if exe, err := os.Executable(); err == nil {
-			binDir = filepath.Dir(exe)
-		}
+	if binDir == "" && origExe != "" {
+		binDir = filepath.Dir(origExe)
 	}
 
 	binOverrides := map[protocol.Adapter]string{
@@ -177,6 +186,7 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	var updateRestart atomic.Bool
 	defer stop()
 
 	if *parentPID > 0 {
@@ -209,7 +219,9 @@ func main() {
 		BearerToken:      bearer,
 		DataDir:          expDataDir,
 		SocketPath:       sock,
+		Executable:       origExe,
 		RunnerVersion:    Version,
+		Restart:          func() { updateRestart.Store(true); stop() },
 		AgentManager:     agentMgr,
 		MaxLiveWorkers:   maxLiveWorkers,
 		IdleCloseSeconds: idleSec,
@@ -232,8 +244,14 @@ func main() {
 	<-ctx.Done()
 	log.Printf("h8o-runner shutting down...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if err := r.Close(shutCtx); err != nil {
 		log.Printf("h8o-runner shutdown error: %v", err)
+	}
+	cancel()
+	runnerLock.Release()
+	if updateRestart.Load() {
+		if code := updater.RestartUpdatedProcess(origExe, os.Args[1:]); code != 0 {
+			os.Exit(code)
+		}
 	}
 }

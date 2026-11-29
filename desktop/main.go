@@ -35,6 +35,12 @@ var setupHTML []byte
 var appIconPNG []byte
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--update-helper" {
+		if err := runDesktopUpdateHelper(os.Args[2:]); err != nil {
+			log.Print(err)
+		}
+		return
+	}
 	var (
 		urlFlag     = flag.String("url", "", "Hub URL override (e.g. https://orbit.example.ts.net)")
 		configDir   = flag.String("config-dir", "", "hebi8/orbit config directory (default ~/.config/hebi8-orbit)")
@@ -535,6 +541,17 @@ func startSetupServer(
 			CLIVersion:    cliVersion,
 		}
 	}
+	updateHelper := newDesktopUpdater(func() {
+		if err := runtimeMgr.ManageCore(configDir, "stop"); err != nil {
+			log.Printf("desktop update: stop managed core: %v", err)
+		}
+		os.Exit(0)
+	})
+	localUpdateHandler := newLocalUpdateHandler(getHubURL, setupOrigin, updateHelper)
+	mux.HandleFunc("GET /api/local-update/status", localUpdateHandler)
+	mux.HandleFunc("OPTIONS /api/local-update/status", localUpdateHandler)
+	mux.HandleFunc("POST /api/local-update/apply", localUpdateHandler)
+	mux.HandleFunc("OPTIONS /api/local-update/apply", localUpdateHandler)
 	localCoreStatusHandler := newLocalCoreStatusHandler(getHubURL, setupOrigin, statusFn)
 	mux.HandleFunc("GET /api/local-core", localCoreStatusHandler)
 	mux.HandleFunc("OPTIONS /api/local-core", localCoreStatusHandler)

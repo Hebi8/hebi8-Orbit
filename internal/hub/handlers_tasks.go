@@ -294,6 +294,12 @@ func (s *Server) createTaskInternalWithGuards(
 			desiredCfg[k] = v
 		}
 	}
+	if protocol.IsAgyYoloMode(route.Adapter, desiredCfg["mode"]) {
+		desiredCfg["mode"] = "yolo"
+		if !req.ExplicitFullPermission {
+			return resp, nil, http.StatusBadRequest, "ERR_YOLO_REQUIRES_CONFIRMATION", errors.New("agy YOLO requires explicitFullPermission")
+		}
+	}
 
 	triggerKind := protocol.TriggerInitial
 	baseSHA := ""
@@ -709,6 +715,15 @@ func (s *Server) followupTaskInternalWithTrigger(
 		return resp, nil, st, code, err
 	}
 	effectiveIsolation := route.Isolation
+	if protocol.IsAgyYoloMode(route.Adapter, req.Config["mode"]) && !req.ExplicitFullPermission {
+		defaults, _, err := s.store.GetTaskExecutionDefaults(ctx, taskID)
+		if err != nil {
+			return resp, nil, http.StatusInternalServerError, "ERR_TASK_LOOKUP", err
+		}
+		if task.PreferredAdapter != protocol.AdapterAgy || !protocol.IsAgyYoloMode(route.Adapter, defaults["mode"]) {
+			return resp, nil, http.StatusBadRequest, "ERR_YOLO_REQUIRES_CONFIRMATION", errors.New("agy YOLO requires explicitFullPermission")
+		}
+	}
 	if prevIsolation != "" && !route.IsPlainFolder {
 		effectiveIsolation = prevIsolation
 	}
@@ -729,6 +744,16 @@ func (s *Server) followupTaskInternalWithTrigger(
 	if route.HasAnchor {
 		a := route.Anchor
 		anchorPtr = &a
+	}
+
+	// Local intercept for manual /rollover [hint] command before normal prompt dispatch.
+	if triggerKind == protocol.TriggerFollowup && paIdemp == nil && childNotif == nil && runnerGuard == nil {
+		if matched, hint := parseRolloverCommand(req.Message); matched {
+			roResp, roStatus, roCode, roErr := s.handleManualRolloverFollowup(
+				ctx, task, proj, route, effectiveIsolation, anchorPtr, req, mode, hint,
+			)
+			return roResp, nil, roStatus, roCode, roErr
+		}
 	}
 
 	// fork_new_session while task has an active attempt creates a linked child task immediately
@@ -761,6 +786,11 @@ func (s *Server) followupTaskInternalWithTrigger(
 				forkCfg[k] = v
 			}
 		}
+		if protocol.IsAgyYoloMode(route.Adapter, forkCfg["mode"]) {
+			forkCfg["mode"] = "yolo"
+		} else if protocol.IsFullBypassMode(forkCfg["mode"]) && !req.ExplicitFullPermission {
+			delete(forkCfg, "mode")
+		}
 		forkResources := req.RequiredResources
 		if forkResources == nil {
 			forkResources = append([]string(nil), parentRes...)
@@ -777,7 +807,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 			"prompt":           req.Message,
 			"forkedFromTaskId": task.TaskID,
 		}
-		if req.ExplicitFullPermission {
+		if req.ExplicitFullPermission || protocol.IsAgyYoloMode(route.Adapter, forkCfg["mode"]) {
 			forkTriggerPayload["explicitFullPermission"] = true
 		}
 		if len(refMetas) > 0 {
@@ -854,13 +884,13 @@ func (s *Server) followupTaskInternalWithTrigger(
 	} else if actorKind == protocol.ActorPA {
 		src = protocol.PendingSourcePA
 	}
-	subRes, err := s.store.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
-		TaskID:            taskID,
-		Body:              req.Message,
-		Mode:              mode,
-		Source:            src,
-		MachineID:         route.MachineID,
-		Adapter:           route.Adapter,
+	submitParams := store.SubmitFollowupParams{
+		TaskID:                 taskID,
+		Body:                   req.Message,
+		Mode:                   mode,
+		Source:                 src,
+		MachineID:              route.MachineID,
+		Adapter:                route.Adapter,
 		PartID:                 route.PartID,
 		LocationID:             route.LocationID,
 		Isolation:              effectiveIsolation,
@@ -868,20 +898,49 @@ func (s *Server) followupTaskInternalWithTrigger(
 		DesiredConfig:          req.Config,
 		ExplicitFullPermission: req.ExplicitFullPermission,
 		RequiredResources:      req.RequiredResources,
-		Anchor:            anchorPtr,
-		AnchorCapability:  route.Capability,
-		VerifiedSite:      req.VerifiedSite,
-		VerifiedAttemptID: strings.TrimSpace(req.VerifiedAttemptID),
-		LeaseTTLMs:        s.leaseTTL.Milliseconds(),
-		TriggerKind:       triggerKind,
-		ActorKind:         actorKind,
-		ActorID:           actorID,
-		PayloadExtra:      effPayloadExtra,
-		PAIdempotency:     paIdemp,
-		ChildNotification: childNotif,
-		RunnerParentGuard: runnerGuard,
-		DelegationSent:    delegationSent,
-	})
+		Anchor:                 anchorPtr,
+		AnchorCapability:       route.Capability,
+		VerifiedSite:           req.VerifiedSite,
+		VerifiedAttemptID:      strings.TrimSpace(req.VerifiedAttemptID),
+		LeaseTTLMs:             s.leaseTTL.Milliseconds(),
+		TriggerKind:            triggerKind,
+		ActorKind:              actorKind,
+		ActorID:                actorID,
+		PayloadExtra:           effPayloadExtra,
+		PAIdempotency:          paIdemp,
+		ChildNotification:      childNotif,
+		RunnerParentGuard:      runnerGuard,
+		DelegationSent:         delegationSent,
+	}
+
+	// Form B lazy :renew on next normal user turn when a rollover pendingSwitch is staged on an idle task.
+	if s.settlePendingRolloverForTask(ctx, task.TaskID) {
+		if refreshed, rErr := s.store.GetTask(ctx, task.TaskID); rErr == nil {
+			task = refreshed
+		}
+	}
+	if paIdemp == nil && childNotif == nil && runnerGuard == nil && delegationSent == nil && mode != protocol.FollowupModeForkNewSession {
+		if renewResp, handled, rStatus, rCode, rErr := s.maybeStartLazyRolloverRenewForFollowup(
+			ctx, task, route, effectiveIsolation, routeExplicit, anchorPtr, submitParams,
+		); handled {
+			return renewResp, nil, rStatus, rCode, rErr
+		}
+	}
+
+	subRes, err := s.store.SubmitFollowupAtomic(ctx, submitParams)
+	if errors.Is(err, store.ErrRolloverPendingSwitch) {
+		// P0 #2: Seal committed pendingSwitch right between pre-check and SubmitFollowupAtomic;
+		// deterministically enter Form B lazy :renew (or retry if another caller started :renew first).
+		if refreshed, rErr := s.store.GetTask(ctx, task.TaskID); rErr == nil {
+			task = refreshed
+		}
+		if renewResp, handled, rStatus, rCode, rErr := s.maybeStartLazyRolloverRenewForFollowup(
+			ctx, task, route, effectiveIsolation, routeExplicit, anchorPtr, submitParams,
+		); handled {
+			return renewResp, nil, rStatus, rCode, rErr
+		}
+		subRes, err = s.store.SubmitFollowupAtomic(ctx, submitParams)
+	}
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
 	}
@@ -1013,6 +1072,9 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 	if len(res.Events) > 0 {
 		s.broker.Broadcast(res.Events...)
 		s.notifyChildTaskProgressAsync(res.Events)
+	}
+	if res.CancelledNow && res.Attempt.TriggerKind.IsInternalRollover() {
+		s.settlePendingRolloverForTask(ctx, taskID)
 	}
 
 	cancelSent := false
@@ -1359,7 +1421,7 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 		anchorPtr = &a
 	}
 
-	res, err := s.store.DispatchAnnotations(r.Context(), store.DispatchAnnotationsParams{
+	dispParams := store.DispatchAnnotationsParams{
 		TaskID:            taskID,
 		AnnotationIDs:     req.AnnotationIDs,
 		Message:           req.Message,
@@ -1372,7 +1434,43 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 		VerifiedAttemptID: strings.TrimSpace(req.VerifiedAttemptID),
 		LeaseTTLMs:        s.leaseTTL.Milliseconds(),
 		ActorID:           actorFromContext(r.Context()),
-	})
+	}
+
+	if s.settlePendingRolloverForTask(r.Context(), taskID) {
+		if refreshed, rErr := s.store.GetTask(r.Context(), taskID); rErr == nil {
+			task = refreshed
+		}
+	}
+	if renewResp, handled, rStatus, rCode, rErr := s.maybeStartLazyRolloverRenewForAnnotations(
+		r.Context(), task, route, anchorPtr, dispParams,
+	); handled {
+		if rErr != nil {
+			writeAPIError(w, rStatus, rCode, rErr.Error())
+			return
+		}
+		writeJSON(w, rStatus, renewResp)
+		return
+	}
+
+	res, err := s.store.DispatchAnnotations(r.Context(), dispParams)
+	if errors.Is(err, store.ErrRolloverPendingSwitch) {
+		// P0 #2: Seal committed pendingSwitch right between pre-check and DispatchAnnotations;
+		// deterministically enter Form B lazy :renew (or retry if another caller started :renew first).
+		if refreshed, rErr := s.store.GetTask(r.Context(), taskID); rErr == nil {
+			task = refreshed
+		}
+		if renewResp, handled, rStatus, rCode, rErr := s.maybeStartLazyRolloverRenewForAnnotations(
+			r.Context(), task, route, anchorPtr, dispParams,
+		); handled {
+			if rErr != nil {
+				writeAPIError(w, rStatus, rCode, rErr.Error())
+				return
+			}
+			writeJSON(w, rStatus, renewResp)
+			return
+		}
+		res, err = s.store.DispatchAnnotations(r.Context(), dispParams)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return

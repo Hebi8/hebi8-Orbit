@@ -34,6 +34,7 @@ var (
 	ErrPANoSubsessions        = errors.New("PA/Hebi8 sessions cannot spawn sub-sessions")
 	ErrCheckpointLocked       = errors.New("delivery review checkpoint is locked after a subsequent message")
 	ErrRepoIdentityConflict   = errors.New("repo identity conflict")
+	ErrRolloverPendingSwitch  = errors.New("task has staged rollover pending switch awaiting renew")
 )
 
 // Store manages the single-writer SQLite WAL pool and a separate read-only query pool.
@@ -462,6 +463,35 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
+	// Idempotently ensure task_rollover_state exists on both fresh and existing DBs.
+	if _, err := tx.ExecContext(ctx, BuildRolloverSchemaDDL()); err != nil {
+		return fmt.Errorf("ensure task_rollover_state table: %w", err)
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "state_card_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "spine_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "last_sealed_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "active_phase", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "active_attempt_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "pending_settlement_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "cancel_intent_kind", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "cancel_steer_input_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+
 	// Idempotently ensure the built-in virtual _scratch project exists on every startup.
 	if err := ensureScratchProjectTx(ctx, tx, now); err != nil {
 		return err
@@ -761,7 +791,10 @@ func backupBeforeV7Migration(ctx context.Context, db *sql.DB, absPath string) er
 	}
 	var attSQL sql.NullString
 	_ = db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='attempts'`).Scan(&attSQL)
-	needsAttemptsRebuild := attSQL.Valid && !strings.Contains(attSQL.String, "'"+string(protocol.TriggerChildResult)+"'")
+	needsAttemptsRebuild := attSQL.Valid &&
+		(!strings.Contains(attSQL.String, "'"+string(protocol.TriggerChildResult)+"'") ||
+			!strings.Contains(attSQL.String, "'"+string(protocol.TriggerRolloverSeal)+"'") ||
+			!strings.Contains(attSQL.String, "'"+string(protocol.TriggerRolloverRenew)+"'"))
 	if hasV7 > 0 && !needsAttemptsRebuild {
 		return nil
 	}

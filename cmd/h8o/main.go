@@ -73,6 +73,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 
 	switch args[0] {
+	case "update":
+		return runUpdate(ctx,args[1:],stdout)
+	case "__update-helper":
+		return runCLIUpdateHelper(args[1:])
 	case "up":
 		return runUp(ctx, args[1:], stdout, stderr)
 	case "pair":
@@ -147,6 +151,7 @@ func printUsage(w io.Writer) {
   h8o deliver --resume <deliveryId> [--hub <url>] [--mirror <path>]
   h8o doctor [--hub <url>] [--json]
   h8o open [--hub <url>]
+  h8o update                                                Update this CLI from a verified GitHub Release
   h8o version
 
 Environment variables:

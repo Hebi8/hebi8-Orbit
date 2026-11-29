@@ -382,32 +382,32 @@ type ContextUsage struct {
 
 // AttemptView represents one execution attempt of a task.
 type AttemptView struct {
-	AttemptID        string                `json:"attemptId"`
-	TaskID           string                `json:"taskId"`
-	ProjectID        string                `json:"projectId"`
-	AttemptNo        int                   `json:"attemptNo"`
-	MachineID        string                `json:"machineId"`
-	Adapter          Adapter               `json:"adapter"`
-	PartID           string                `json:"partId,omitempty"`
-	LocationID       string                `json:"locationId,omitempty"`
-	Isolation        LocationIsolation     `json:"isolation,omitempty"`
-	TriggerKind      TriggerKind           `json:"triggerKind"`
+	AttemptID           string                `json:"attemptId"`
+	TaskID              string                `json:"taskId"`
+	ProjectID           string                `json:"projectId"`
+	AttemptNo           int                   `json:"attemptNo"`
+	MachineID           string                `json:"machineId"`
+	Adapter             Adapter               `json:"adapter"`
+	PartID              string                `json:"partId,omitempty"`
+	LocationID          string                `json:"locationId,omitempty"`
+	Isolation           LocationIsolation     `json:"isolation,omitempty"`
+	TriggerKind         TriggerKind           `json:"triggerKind"`
 	PromptText          string                `json:"promptText,omitempty"`
 	RefTasks            []ReferencedTaskMeta  `json:"refTasks,omitempty"`
 	ChildResult         *ChildResultMeta      `json:"childResult,omitempty"`
 	DelegatedFromTaskID string                `json:"delegatedFromTaskId,omitempty"`
 	DelegatedRelation   string                `json:"delegatedRelation,omitempty"`
 	WorktreePath        string                `json:"worktreePath,omitempty"`
-	BaseSHA          string                `json:"baseSha,omitempty"`
-	OutputDeliveryID string                `json:"outputDeliveryId,omitempty"`
-	FolderChanges    *FolderChangesSummary `json:"folderChanges,omitempty"`
-	TokenUsage       *TokenUsage           `json:"tokenUsage,omitempty"`
-	State            AttemptState          `json:"state"`
-	CompletionSource *CompletionSource     `json:"completionSource,omitempty"`
-	ErrorCode        string                `json:"errorCode,omitempty"`
-	ErrorDetail      string                `json:"errorDetail,omitempty"`
-	StartedAt        int64                 `json:"startedAt"`
-	FinishedAt       *int64                `json:"finishedAt,omitempty"`
+	BaseSHA             string                `json:"baseSha,omitempty"`
+	OutputDeliveryID    string                `json:"outputDeliveryId,omitempty"`
+	FolderChanges       *FolderChangesSummary `json:"folderChanges,omitempty"`
+	TokenUsage          *TokenUsage           `json:"tokenUsage,omitempty"`
+	State               AttemptState          `json:"state"`
+	CompletionSource    *CompletionSource     `json:"completionSource,omitempty"`
+	ErrorCode           string                `json:"errorCode,omitempty"`
+	ErrorDetail         string                `json:"errorDetail,omitempty"`
+	StartedAt           int64                 `json:"startedAt"`
+	FinishedAt          *int64                `json:"finishedAt,omitempty"`
 }
 
 // TaskSummary represents a logical task in list & timeline headers.
@@ -467,21 +467,24 @@ type EventRecord struct {
 
 // TaskTimelineResponse powers the center workbench timeline pane.
 type TaskTimelineResponse struct {
-	Task            TaskSummary         `json:"task"`
-	RuntimeConfig   map[string]string   `json:"runtimeConfig,omitempty"`
-	ContextUsage    *ContextUsage       `json:"contextUsage,omitempty"`
-	ParentSummary   *ParentTaskRef      `json:"parentSummary,omitempty"`
-	Children        []ChildTaskView     `json:"children,omitempty"`
-	SiblingChildren []ChildTaskView     `json:"siblingChildren,omitempty"`
-	Attempts        []AttemptView       `json:"attempts"`
-	Deliveries      []DeliveryView      `json:"deliveries"`
-	Annotations     []AnnotationView    `json:"annotations"`
-	PendingInputs   []PendingInput      `json:"pendingInputs"`
-	Approvals       []ApprovalView      `json:"approvals"`
-	Sources           []TaskSource        `json:"sources"`
-	BoardMembers      []BoardMemberCursor `json:"boardMembers"`
-	BoardMessageCount int                 `json:"boardMessageCount,omitempty"`
-	Events            []EventRecord       `json:"events"`
+	Task              TaskSummary          `json:"task"`
+	RuntimeConfig     map[string]string    `json:"runtimeConfig,omitempty"`
+	ContextUsage      *ContextUsage            `json:"contextUsage,omitempty"`
+	Rollover          *TaskRolloverSummary     `json:"rollover,omitempty"`
+	RolloverRuns      []SessionRolloverRunView `json:"rolloverRuns,omitempty"`
+	Commands          *[]AgentSlashCommand     `json:"commands,omitempty"`
+	ParentSummary     *ParentTaskRef       `json:"parentSummary,omitempty"`
+	Children          []ChildTaskView      `json:"children,omitempty"`
+	SiblingChildren   []ChildTaskView      `json:"siblingChildren,omitempty"`
+	Attempts          []AttemptView        `json:"attempts"`
+	Deliveries        []DeliveryView       `json:"deliveries"`
+	Annotations       []AnnotationView     `json:"annotations"`
+	PendingInputs     []PendingInput       `json:"pendingInputs"`
+	Approvals         []ApprovalView       `json:"approvals"`
+	Sources           []TaskSource         `json:"sources"`
+	BoardMembers      []BoardMemberCursor  `json:"boardMembers"`
+	BoardMessageCount int                  `json:"boardMessageCount,omitempty"`
+	Events            []EventRecord        `json:"events"`
 }
 
 // DiffFileStat summarizes one changed file in a delivery diff.
@@ -637,6 +640,7 @@ type WSServerMessage struct {
 	Events        []EventRecord         `json:"events,omitempty"`
 	Event         *EventRecord          `json:"event,omitempty"`
 	AgentAuth     *AgentAuthSessionView `json:"agentAuth,omitempty"`
+	Updates *FleetUpdateStatusResponse `json:"updates,omitempty"`
 	ReplayHeadSeq int64                 `json:"replayHeadSeq,omitempty"`
 	AttemptIDs    []string              `json:"attemptIds,omitempty"`
 	Seq           int64                 `json:"seq,omitempty"`
@@ -737,30 +741,30 @@ type ApprovalOption struct {
 
 // ApprovalView represents an approval record in the strict delivery/crash-window state machine.
 type ApprovalView struct {
-	ApprovalID       string              `json:"approvalId"`
-	ProjectID        string              `json:"projectId"`
-	TaskID           string              `json:"taskId"`
-	AttemptID        string              `json:"attemptId"`
-	Kind             ApprovalKind        `json:"kind"`
-	ActionName       string              `json:"actionName"`
-	TargetEnv        string              `json:"targetEnv"`
-	InputSHA         string              `json:"inputSha"`
-	Payload          map[string]any      `json:"payload"`
-	PayloadSHA256    string              `json:"payloadSha256"`
-	ACPRPCID         string              `json:"acpRpcId,omitempty"`
-	RunnerInstanceID string              `json:"runnerInstanceId,omitempty"`
-	Options          []ApprovalOption    `json:"options"`
-	RequestedBy      ApprovalRequestedBy `json:"requestedBy"`
+	ApprovalID        string              `json:"approvalId"`
+	ProjectID         string              `json:"projectId"`
+	TaskID            string              `json:"taskId"`
+	AttemptID         string              `json:"attemptId"`
+	Kind              ApprovalKind        `json:"kind"`
+	ActionName        string              `json:"actionName"`
+	TargetEnv         string              `json:"targetEnv"`
+	InputSHA          string              `json:"inputSha"`
+	Payload           map[string]any      `json:"payload"`
+	PayloadSHA256     string              `json:"payloadSha256"`
+	ACPRPCID          string              `json:"acpRpcId,omitempty"`
+	RunnerInstanceID  string              `json:"runnerInstanceId,omitempty"`
+	Options           []ApprovalOption    `json:"options"`
+	RequestedBy       ApprovalRequestedBy `json:"requestedBy"`
 	State             ApprovalState       `json:"state"`
 	DeliveryAttempted bool                `json:"deliveryAttempted,omitempty"`
 	DecisionID        string              `json:"decisionId,omitempty"`
-	SelectedOptionID string              `json:"selectedOptionId,omitempty"`
-	DecidedBy        *ApprovalDecidedBy  `json:"decidedBy,omitempty"`
-	DecisionNote     string              `json:"decisionNote,omitempty"`
-	ExpiresAt        int64               `json:"expiresAt"`
-	CreatedAt        int64               `json:"createdAt"`
-	DecidedAt        *int64              `json:"decidedAt,omitempty"`
-	ConsumedAt       *int64              `json:"consumedAt,omitempty"`
+	SelectedOptionID  string              `json:"selectedOptionId,omitempty"`
+	DecidedBy         *ApprovalDecidedBy  `json:"decidedBy,omitempty"`
+	DecisionNote      string              `json:"decisionNote,omitempty"`
+	ExpiresAt         int64               `json:"expiresAt"`
+	CreatedAt         int64               `json:"createdAt"`
+	DecidedAt         *int64              `json:"decidedAt,omitempty"`
+	ConsumedAt        *int64              `json:"consumedAt,omitempty"`
 }
 
 // PAFocusPointer references a pinned project, task, or delivery tracked by the global PA.
@@ -819,21 +823,21 @@ type PABriefRequest struct {
 
 // PABriefResponse is returned by POST /api/pa/brief (<1s stateless event/inbox/task aggregation).
 type PABriefResponse struct {
-	GeneratedAt           int64           `json:"generatedAt"`
-	SnapshotSeq           int64           `json:"snapshotSeq"`
-	SinceHours            int             `json:"sinceHours"`
-	ProjectID             string          `json:"projectId,omitempty"`
-	Summary               string          `json:"summary"`
+	GeneratedAt              int64           `json:"generatedAt"`
+	SnapshotSeq              int64           `json:"snapshotSeq"`
+	SinceHours               int             `json:"sinceHours"`
+	ProjectID                string          `json:"projectId,omitempty"`
+	Summary                  string          `json:"summary"`
 	OpenInboxCount           int             `json:"openInboxCount"`
 	TotalActiveTaskCount     int             `json:"totalActiveTaskCount,omitempty"`
 	TotalBlockedTaskCount    int             `json:"totalBlockedTaskCount,omitempty"`
 	TotalRecentDeliveryCount int             `json:"totalRecentDeliveryCount,omitempty"`
 	OpenInboxItems           []InboxItemView `json:"openInboxItems"`
-	ActiveTasks           []TaskSummary   `json:"activeTasks"`
-	BlockedTasks          []TaskSummary   `json:"blockedTasks"`
-	RecentDeliveries      []DeliveryView  `json:"recentDeliveries"`
-	Machines              []MachineView   `json:"machines"`
-	RecentEvents          []EventRecord   `json:"recentEvents"`
+	ActiveTasks              []TaskSummary   `json:"activeTasks"`
+	BlockedTasks             []TaskSummary   `json:"blockedTasks"`
+	RecentDeliveries         []DeliveryView  `json:"recentDeliveries"`
+	Machines                 []MachineView   `json:"machines"`
+	RecentEvents             []EventRecord   `json:"recentEvents"`
 }
 
 // WSTicketResponse returns a short-lived single-use ticket for browser /ws/client handshakes.
@@ -962,12 +966,13 @@ type FollowupTaskRequest struct {
 
 // FollowupTaskResponse reports whether the follow-up was queued, steered, dispatched, or forked.
 type FollowupTaskResponse struct {
-	Mode         FollowupMode  `json:"mode"`
-	Task         TaskSummary   `json:"task"`
-	Attempt      *AttemptView  `json:"attempt,omitempty"`
-	PendingInput *PendingInput `json:"pendingInput,omitempty"`
-	ForkedTaskID string        `json:"forkedTaskId,omitempty"`
-	Dispatched   bool          `json:"dispatched"`
+	Mode         FollowupMode         `json:"mode"`
+	Task         TaskSummary          `json:"task"`
+	Attempt      *AttemptView         `json:"attempt,omitempty"`
+	PendingInput *PendingInput        `json:"pendingInput,omitempty"`
+	Rollover     *TaskRolloverSummary `json:"rollover,omitempty"`
+	ForkedTaskID string               `json:"forkedTaskId,omitempty"`
+	Dispatched   bool                 `json:"dispatched"`
 }
 
 // RetryTaskRequest retries a failed/expired/waiting_resource/needs_verification task.

@@ -1,5 +1,10 @@
 import type {
   AgentAuthSessionResponse,
+  FleetUpdateStatusResponse,
+  TriggerUpdateRequest,
+  TriggerUpdateResponse,
+  UpdateConfig,
+  DesktopUpdateStatus,
   ApprovalState,
   ApprovalView,
   ArchiveTaskResponse,
@@ -79,6 +84,7 @@ import type {
   RyugiOpenResponse,
   RyugiSyncResponse,
   SSHCandidatesResponse,
+  SessionRolloverConfig,
   StartAgentAuthRequest,
   SubmitAgentAuthInputRequest,
   TailscaleDisableResponse,
@@ -276,6 +282,37 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
 const enc = encodeURIComponent;
 
 export const api = {
+  getFleetUpdateStatus(): Promise<FleetUpdateStatusResponse> {
+    return apiFetch<FleetUpdateStatusResponse>('/api/v1/updates/status');
+  },
+  checkFleetUpdate(): Promise<FleetUpdateStatusResponse> {
+    return apiFetch<FleetUpdateStatusResponse>('/api/v1/updates/check', { method: 'POST', json: {} });
+  },
+  configureFleetUpdate(config: Partial<Pick<UpdateConfig, 'autoCheck' | 'checkIntervalMinutes' | 'channel'>>): Promise<UpdateConfig> {
+    return apiFetch<UpdateConfig>('/api/v1/updates/config', { method: 'PUT', json: config });
+  },
+  applyFleetUpdate(request: TriggerUpdateRequest): Promise<TriggerUpdateResponse> {
+    return apiFetch<TriggerUpdateResponse>('/api/v1/updates/apply', { method: 'POST', json: request });
+  },
+  async getDesktopUpdateStatus(): Promise<DesktopUpdateStatus> {
+    const port = getDesktopHelperPort();
+    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-update/status') : null;
+    if (!url) throw new Error('当前环境不支持桌面端更新');
+    const resp = await fetch(url, { headers: { 'X-Orbit-Request': '1' }, credentials: 'omit' });
+    const data = await resp.json() as DesktopUpdateStatus & { error?: string };
+    if (!resp.ok) throw new ApiError(resp.status, '', data.error || `HTTP ${resp.status}`);
+    return data;
+  },
+  async applyDesktopUpdate(request: { version: string; assetUrl: string; sha256: string; assetName: string }): Promise<DesktopUpdateStatus> {
+    const port = getDesktopHelperPort();
+    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-update/apply') : null;
+    if (!url) throw new Error('当前环境不支持桌面端更新');
+    const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Orbit-Request': '1' }, body: JSON.stringify(request), credentials: 'omit' });
+    const data = await resp.json() as DesktopUpdateStatus & { error?: string };
+    if (!resp.ok) throw new ApiError(resp.status, '', data.error || `HTTP ${resp.status}`);
+    return data;
+  },
+
   createWSTicket(): Promise<WSTicketResponse> {
     return apiFetch<WSTicketResponse>('/api/ws-ticket', { method: 'POST', json: {} });
   },
@@ -1171,7 +1208,20 @@ export const api = {
     }
     return parseLocalCoreHelperResponse(data);
   },
+
+  getRolloverSettings(): Promise<SessionRolloverConfig> {
+    return apiFetch<SessionRolloverConfig>('/api/v1/settings/rollover');
+  },
+
+  updateRolloverSettings(req: Partial<SessionRolloverConfig>): Promise<SessionRolloverConfig> {
+    return apiFetch<SessionRolloverConfig>('/api/v1/settings/rollover', {
+      method: 'PUT',
+      json: req,
+    });
+  },
 };
+
+export type { SessionRolloverConfig };
 
 export function makeIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {

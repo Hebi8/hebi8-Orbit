@@ -232,7 +232,7 @@ export function collectInvalidations(
       continue;
     }
     if (kind.startsWith('acp.')) {
-      if (kind === 'acp.usage') {
+      if (kind === 'acp.usage' || kind === 'acp.commands_update' || kind === 'acp.compact_done') {
         add('task-timeline', tid);
       } else if (!isStreamableRawACPEvent(ev)) {
         add('attempt-raw', aid);
@@ -240,6 +240,10 @@ export function collectInvalidations(
       if (strField(p, 'workerName') || !isStreamableRawACPEvent(ev)) {
         add('worker-stream', tid);
       }
+      continue;
+    }
+    if (kind === 'session.rollover' || (kind as string) === 'session_context_rollover') {
+      add('task-timeline', tid);
       continue;
     }
     if (kind === 'queue.updated') {
@@ -464,6 +468,8 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
                 scheduleAttemptRawCatchup(queryClient, aid, targetSeq);
               }
             }
+          } else if (msg.type === 'updates.changed') {
+            void queryClient.invalidateQueries({ queryKey: ['fleet-updates'] });
           } else if (msg.type === 'agent_auth' && msg.agentAuth) {
             useWorkbenchStore.getState().applyAgentAuthSession(msg.agentAuth);
             if (msg.agentAuth.status === 'authenticated') {

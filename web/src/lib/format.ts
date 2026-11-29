@@ -412,6 +412,8 @@ export function triggerLabel(k: TriggerKind): string {
     workspace_import: '导入工作区',
     manual_import: '手动导入',
     child_result: '子会话回传',
+    rollover_seal: '会话交接整理',
+    rollover_renew: '会话节点切换',
   };
   return m[k] ?? k;
 }

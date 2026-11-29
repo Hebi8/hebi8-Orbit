@@ -522,9 +522,10 @@ test('attemptStream deduplicates events, tracks ref-counted watch sets, and buil
   const segs = buildSegments(m2);
   assert.equal(segs.length, 2);
   if (segs[0].kind === 'msg') assert.equal(segs[0].text, 'Hello world');
-  if (segs[1].kind === 'tools') {
-    assert.equal(segs[1].steps.length, 1);
-    assert.equal(segs[1].steps[0].status, 'completed');
+  if (segs[1].kind === 'work') {
+    assert.equal(segs[1].items.length, 1);
+    const item = segs[1].items[0];
+    if (item.kind === 'tool') assert.equal(item.step.status, 'completed');
   }
 
   const reg = createAttemptWatchRegistry();

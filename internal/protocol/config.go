@@ -294,3 +294,8 @@ func IsFullBypassMode(mode string) bool {
 		return false
 	}
 }
+
+// IsAgyYoloMode reports whether adapter + mode selects Antigravity's persistent YOLO mode.
+func IsAgyYoloMode(adapter Adapter, mode string) bool {
+	return adapter == AdapterAgy && strings.EqualFold(strings.TrimSpace(mode), "yolo")
+}

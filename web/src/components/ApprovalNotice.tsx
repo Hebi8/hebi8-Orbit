@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { ApprovalView } from '../generated/protocol';
 import { api, errMsg } from '../lib/api';
-import { approvalPreview, approvalStateLabel, hhmm } from '../lib/format';
+import { approvalPreview } from '../lib/format';
 import { toast } from '../store/useWorkbenchStore';
 
 function isAllowKind(kind: string, label: string): boolean {
@@ -62,18 +62,7 @@ export function ApprovalButtons({ approval, big }: { approval: ApprovalView; big
 
 /** Left-2px-rule approval notice used inline in the Session timeline. */
 export function ApprovalNotice({ approval }: { approval: ApprovalView }) {
-  if (approval.state !== 'pending') {
-    return (
-      <div className="nt resolved">
-        <div className="nt-h">
-          <span>{approvalStateLabel(approval.state)}</span>
-          <span>·</span>
-          <span className="ell">{approval.actionName}</span>
-          {approval.decidedAt ? <span>· {hhmm(approval.decidedAt)}</span> : null}
-        </div>
-      </div>
-    );
-  }
+  if (approval.state !== 'pending') return null;
   const cmd = approvalPreview(approval.payload);
   return (
     <div className="nt ap">

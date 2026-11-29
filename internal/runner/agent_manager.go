@@ -32,6 +32,7 @@ type AgentManagerConfig struct {
 }
 
 type cachedAgentCaps struct {
+	commands      []protocol.AgentSlashCommand
 	models        []string
 	defaultModel  string
 	modes         []protocol.AgentModeOption
@@ -196,6 +197,11 @@ func (m *AgentManager) ProbeOne(ctx context.Context, adp protocol.Adapter) proto
 }
 
 func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter, expectedRev int64) protocol.AgentProbe {
+	probe, _, _ := m.probeOneForRevWithKey(ctx, adp, expectedRev)
+	return probe
+}
+
+func (m *AgentManager) probeOneForRevWithKey(ctx context.Context, adp protocol.Adapter, expectedRev int64) (protocol.AgentProbe, string, bool) {
 	now := time.Now().UnixMilli()
 	m.mu.RLock()
 	hubCfg := m.hubConfigs[string(adp)]
@@ -223,7 +229,7 @@ func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter,
 		probe.State = protocol.AgentStateDisabled
 		probe.Source = "settings"
 		m.storeProbeIfRev(adp, probe, expectedRev)
-		return probe
+		return probe, "", false
 	}
 
 	binPath, args, source, explicitMissing := m.resolveBridgeBinary(adp, hubCfg)
@@ -245,15 +251,21 @@ func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter,
 			probe.HintCode = "not_installed"
 		}
 		m.storeProbeIfRev(adp, probe, expectedRev)
-		return probe
+		return probe, "", false
 	}
 
 	probe.BridgeBin = binPath
-	capKey := string(adp) + "\x00" + binPath + "\x00" + strings.Join(args, "\x00")
-	m.mu.RLock()
-	cached, hasCached := m.capCache[capKey]
-	m.mu.RUnlock()
-	useCache := hasCached && !cached.needsLogin && time.Since(cached.cachedAt) < 10*time.Minute
+	capKey, hasCapKey := capabilityCacheKey(adp, binPath, args)
+	var (
+		cached    cachedAgentCaps
+		hasCached bool
+	)
+	if hasCapKey {
+		m.mu.RLock()
+		cached, hasCached = m.capCache[capKey]
+		m.mu.RUnlock()
+	}
+	useCache := hasCapKey && hasCached && !cached.needsLogin && time.Since(cached.cachedAt) < 10*time.Minute
 
 	ver, freshCaps, initErr := m.probeACPCapabilities(ctx, adp, binPath, args, !useCache)
 	if initErr != nil {
@@ -272,16 +284,21 @@ func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter,
 		var effCaps *cachedAgentCaps
 		if freshCaps != nil {
 			effCaps = freshCaps
-			m.mu.Lock()
-			m.capCache[capKey] = *freshCaps
-			m.mu.Unlock()
+			if hasCapKey {
+				m.mu.Lock()
+				m.capCache[capKey] = *freshCaps
+				m.mu.Unlock()
+			}
 		} else if useCache {
 			c := cached
 			effCaps = &c
 		}
 		if effCaps != nil {
 			probe.Models = append([]string(nil), effCaps.models...)
-			probe.Modes = append([]protocol.AgentModeOption(nil), effCaps.modes...)
+			probe.Commands = append([]protocol.AgentSlashCommand(nil), effCaps.commands...)
+			if !effCaps.needsLogin {
+				probe.Modes = modesForAdapter(adp, effCaps.modes)
+			}
 			probe.DefaultMode = effCaps.defaultMode
 			probe.ModeViaLegacy = effCaps.modeViaLegacy
 			probe.Efforts = append([]string(nil), effCaps.efforts...)
@@ -303,7 +320,7 @@ func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter,
 	}
 
 	m.storeProbeIfRev(adp, probe, expectedRev)
-	return probe
+	return probe, capKey, hasCapKey
 }
 
 // TestAgent runs an active ACP initialize + session/new connectivity & auth check in a temp directory,
@@ -315,13 +332,14 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	m.mu.RUnlock()
 	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
 	if binPath != "" {
-		capKey := string(adp) + "\x00" + binPath + "\x00" + strings.Join(args, "\x00")
-		m.mu.Lock()
-		delete(m.capCache, capKey)
-		m.mu.Unlock()
+		if initKey, ok := capabilityCacheKey(adp, binPath, args); ok {
+			m.mu.Lock()
+			delete(m.capCache, initKey)
+			m.mu.Unlock()
+		}
 	}
 
-	probe := m.probeOneForRev(ctx, adp, startRev)
+	probe, probedCapKey, hasProbedCapKey := m.probeOneForRevWithKey(ctx, adp, startRev)
 	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateNeedsLogin {
 		return probe, startRev, fmt.Errorf("agent %s is not ready (%s)", adp, probe.State)
 	}
@@ -336,17 +354,40 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	testCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
+	// Re-resolve and fingerprint the binary right before launching the active test driver so we detect
+	// any in-place replacement that occurred after probeOneForRevWithKey.
+	if resolvedBin, resolvedArgs, _, _ := m.resolveBridgeBinary(adp, hubCfg); resolvedBin != "" {
+		binPath = resolvedBin
+		args = resolvedArgs
+	}
+	capKey, hasCapKey := capabilityCacheKey(adp, binPath, args)
+	sameBinaryAsProbe := hasCapKey && hasProbedCapKey && capKey == probedCapKey
+
+	cmdCollector := &commandProbeClient{updates: make(chan struct{}, 1)}
 	drv := m.buildDriver(adp, binPath, args, nil)
-	err = drv.Start(testCtx, func(context.Context, acp.SessionNotification) error { return nil },
+	err = drv.Start(testCtx, cmdCollector.SessionUpdate,
 		func(context.Context, acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		})
 	var caps cachedAgentCaps
+	var drvVersion string
 	if err == nil {
+		drv.mu.Lock()
+		drvVersion = drv.agentVersion
+		drv.mu.Unlock()
 		var sessResp acp.NewSessionResponse
 		sessResp, err = drv.NewSession(testCtx, tmpDir, "")
 		if err == nil {
 			caps = extractSessionCapabilities(sessResp)
+			if sameBinaryAsProbe {
+				// The active test's short session is only for auth/config when the binary did not change;
+				// retain commands from the preceding capability probe.
+				caps.commands = append([]protocol.AgentSlashCommand(nil), probe.Commands...)
+			} else {
+				// Binary changed between probe and active test: collect commands directly from the new binary
+				// so v1 probe.Commands never pollute v2's capability cache.
+				caps.commands = ensureAdapterSlashCommands(adp, cmdCollector.awaitSnapshot(testCtx))
+			}
 			caps.authChecked = true
 			caps.cachedAt = time.Now()
 			_ = drv.CloseSession(testCtx, sessResp.SessionId)
@@ -356,7 +397,6 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	latencyMs := time.Since(start).Milliseconds()
 
 	now := time.Now().UnixMilli()
-	capKey := string(adp) + "\x00" + binPath + "\x00" + strings.Join(args, "\x00")
 	if err != nil {
 		detail := sanitizeOneLine(err.Error(), 200)
 		isAuth := looksLikeAuthError(err.Error())
@@ -374,9 +414,11 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 			probe.State = protocol.AgentStateNeedsLogin
 			probe.HintCode = "needs_login"
 			probe.Detail = detail
-			m.mu.Lock()
-			m.capCache[capKey] = cachedAgentCaps{authChecked: true, needsLogin: true, detail: detail, cachedAt: time.Now()}
-			m.mu.Unlock()
+			if hasCapKey {
+				m.mu.Lock()
+				m.capCache[capKey] = cachedAgentCaps{authChecked: true, needsLogin: true, detail: detail, cachedAt: time.Now()}
+				m.mu.Unlock()
+			}
 		} else {
 			probe.State = protocol.AgentStateError
 			probe.HintCode = "test_error"
@@ -390,8 +432,16 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	probe.State = protocol.AgentStateReady
 	probe.HintCode = ""
 	probe.Detail = ""
+	if !sameBinaryAsProbe {
+		probe.BridgeBin = binPath
+		probe.BridgeVersion = drvVersion
+		if probe.BridgeVersion == "" {
+			probe.BridgeVersion = m.readManagedPackageVersion(adp)
+		}
+	}
 	probe.Models = append([]string(nil), caps.models...)
-	probe.Modes = append([]protocol.AgentModeOption(nil), caps.modes...)
+	probe.Commands = append([]protocol.AgentSlashCommand(nil), caps.commands...)
+	probe.Modes = modesForAdapter(adp, caps.modes)
 	probe.DefaultMode = caps.defaultMode
 	probe.ModeViaLegacy = caps.modeViaLegacy
 	probe.Efforts = append([]string(nil), caps.efforts...)
@@ -408,9 +458,12 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 		LatencyMs: latencyMs,
 	}
 	probe.ProbedAt = now
-	m.mu.Lock()
-	m.capCache[capKey] = caps
-	m.mu.Unlock()
+	afterCapKey, hasAfterCapKey := capabilityCacheKey(adp, binPath, args)
+	if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
+		m.mu.Lock()
+		m.capCache[capKey] = caps
+		m.mu.Unlock()
+	}
 	m.storeProbeIfRev(adp, probe, startRev)
 	return probe, startRev, nil
 }
@@ -477,14 +530,58 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 	return probe, rev, nil
 }
 
+func driverLaunchSignature(binPath string, args []string) (string, bool) {
+	fp, ok := executableFingerprint(binPath)
+	if !ok {
+		return "", false
+	}
+	return binPath + "\x00" + fp + "\x00" + strings.Join(args, "\x00"), true
+}
+
+func capabilityCacheKey(adp protocol.Adapter, binPath string, args []string) (string, bool) {
+	sig, ok := driverLaunchSignature(binPath, args)
+	if !ok {
+		return "", false
+	}
+	return string(adp) + "\x00" + sig, true
+}
+
+// DriverSignatureFor computes the current on-disk launch signature (bin path, file identity
+// fingerprint, and launch args) for adp without spawning any subprocesses.
+func (m *AgentManager) DriverSignatureFor(adp protocol.Adapter) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if adp == "" {
+		adp = protocol.AdapterAgy
+	}
+	m.mu.RLock()
+	hubCfg := m.hubConfigs[string(adp)]
+	m.mu.RUnlock()
+	if hubCfg.Enabled != nil && !*hubCfg.Enabled {
+		return "", false
+	}
+	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
+	if binPath == "" {
+		return "", false
+	}
+	return driverLaunchSignature(binPath, args)
+}
+
 // BuildDriverFor constructs an AgyAcpDriver for adp using the currently resolved executable and settings,
-// returning the driver along with a full launch signature (bin + args) for change detection.
+// returning the driver along with a full launch signature (bin + executable fingerprint + args) for change detection.
 func (m *AgentManager) BuildDriverFor(adp protocol.Adapter) (*AgyAcpDriver, string, bool) {
 	return m.BuildDriverWithEnvFor(adp, nil)
 }
 
 // BuildDriverWithEnvFor constructs an AgyAcpDriver with optional per-project environment overrides.
 func (m *AgentManager) BuildDriverWithEnvFor(adp protocol.Adapter, projectEnv map[string]string) (*AgyAcpDriver, string, bool) {
+	if m == nil {
+		return nil, "", false
+	}
+	if adp == "" {
+		adp = protocol.AdapterAgy
+	}
 	m.mu.RLock()
 	hubCfg := m.hubConfigs[string(adp)]
 	m.mu.RUnlock()
@@ -495,8 +592,13 @@ func (m *AgentManager) BuildDriverWithEnvFor(adp protocol.Adapter, projectEnv ma
 	if binPath == "" {
 		return nil, "", false
 	}
-	sig := binPath + "\x00" + strings.Join(args, "\x00")
-	return m.buildDriver(adp, binPath, args, projectEnv), sig, true
+	sig, ok := driverLaunchSignature(binPath, args)
+	if !ok {
+		return nil, "", false
+	}
+	drv := m.buildDriver(adp, binPath, args, projectEnv)
+	drv.launchSig = sig
+	return drv, sig, true
 }
 
 func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []string, projectEnv map[string]string) *AgyAcpDriver {
@@ -506,7 +608,7 @@ func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []
 			extraEnv = append(extraEnv, key+"="+v)
 		}
 	}
-	return NewAdapterDriver(adp, AgyDriverConfig{
+	drv := NewAdapterDriver(adp, AgyDriverConfig{
 		Adapter:       adp,
 		Bin:           binPath,
 		Args:          args,
@@ -515,6 +617,8 @@ func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []
 		RunnerVersion: m.cfg.RunnerVersion,
 		ExtraEnv:      extraEnv,
 	})
+	drv.managedByAgentMgr = true
+	return drv
 }
 
 func (m *AgentManager) effectiveMaxWorkers(adp protocol.Adapter, hubCfg protocol.RunnerAgentConfig) int {
@@ -681,7 +785,8 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 
 	// Mute acp-go-sdk logger BEFORE a single stdout byte can be read (gatedReader).
 	gate := make(chan struct{})
-	conn := acp.NewClientSideConnection(&noopProbeClient{}, stdin, &gatedReader{gate: gate, r: stdout})
+	probeClient := &commandProbeClient{updates: make(chan struct{}, 1)}
+	conn := acp.NewClientSideConnection(probeClient, stdin, &gatedReader{gate: gate, r: stdout})
 	conn.SetLogger(slog.New(slog.DiscardHandler))
 	close(gate)
 
@@ -731,6 +836,7 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 	}
 
 	caps := extractSessionCapabilities(sessResp)
+	caps.commands = ensureAdapterSlashCommands(adp, probeClient.awaitSnapshot(pctx))
 	caps.authChecked = true
 	caps.cachedAt = time.Now()
 	if initResp.AgentCapabilities.SessionCapabilities.Close != nil {
@@ -1002,37 +1108,131 @@ func extractSessionCapabilities(resp acp.NewSessionResponse) cachedAgentCaps {
 	return out
 }
 
-// noopProbeClient implements minimal acp.Client for lightweight initialize probes.
-type noopProbeClient struct{}
-
-func (*noopProbeClient) SessionUpdate(context.Context, acp.SessionNotification) error { return nil }
-func (*noopProbeClient) RequestPermission(context.Context, acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
-	return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+func modesForAdapter(adapter protocol.Adapter, modes []protocol.AgentModeOption) []protocol.AgentModeOption {
+	out := append([]protocol.AgentModeOption(nil), modes...)
+	if adapter != protocol.AdapterAgy || len(out) == 0 {
+		return out
+	}
+	hasDefault := false
+	for _, mode := range out {
+		id := strings.ToLower(strings.TrimSpace(mode.ID))
+		if id == "yolo" {
+			return out
+		}
+		if id == "default" {
+			hasDefault = true
+		}
+	}
+	if !hasDefault {
+		return out
+	}
+	out = append(out, protocol.AgentModeOption{ID: "yolo", Name: "YOLO", Description: "Skip agy permission prompts for this session. Switching modes restarts the agent."})
+	return out
 }
-func (*noopProbeClient) CompleteElicitation(context.Context, acp.CompleteElicitationNotification) error {
+
+type commandProbeClient struct {
+	mu       sync.Mutex
+	commands []protocol.AgentSlashCommand
+	updates  chan struct{}
+}
+
+func (c *commandProbeClient) SessionUpdate(_ context.Context, note acp.SessionNotification) error {
+	if update := note.Update.AvailableCommandsUpdate; update != nil {
+		c.mu.Lock()
+		c.commands = agentSlashCommands(update.AvailableCommands)
+		c.mu.Unlock()
+		select {
+		case c.updates <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
-func (*noopProbeClient) CreateElicitation(context.Context, acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
+func (c *commandProbeClient) snapshot() []protocol.AgentSlashCommand {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]protocol.AgentSlashCommand(nil), c.commands...)
+}
+func (c *commandProbeClient) awaitSnapshot(ctx context.Context) []protocol.AgentSlashCommand {
+	if commands := c.snapshot(); len(commands) > 0 {
+		return commands
+	}
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-c.updates:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return c.snapshot()
+}
+func (c *commandProbeClient) RequestPermission(context.Context, acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+}
+func (*commandProbeClient) CompleteElicitation(context.Context, acp.CompleteElicitationNotification) error {
+	return nil
+}
+func (*commandProbeClient) CreateElicitation(context.Context, acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
 	return acp.CreateElicitationResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) ReadTextFile(context.Context, acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
+func (*commandProbeClient) ReadTextFile(context.Context, acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
 	return acp.ReadTextFileResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) WriteTextFile(context.Context, acp.WriteTextFileRequest) (acp.WriteTextFileResponse, error) {
+func (*commandProbeClient) WriteTextFile(context.Context, acp.WriteTextFileRequest) (acp.WriteTextFileResponse, error) {
 	return acp.WriteTextFileResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) CreateTerminal(context.Context, acp.CreateTerminalRequest) (acp.CreateTerminalResponse, error) {
+func (*commandProbeClient) CreateTerminal(context.Context, acp.CreateTerminalRequest) (acp.CreateTerminalResponse, error) {
 	return acp.CreateTerminalResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) KillTerminal(context.Context, acp.KillTerminalRequest) (acp.KillTerminalResponse, error) {
+func (*commandProbeClient) KillTerminal(context.Context, acp.KillTerminalRequest) (acp.KillTerminalResponse, error) {
 	return acp.KillTerminalResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) TerminalOutput(context.Context, acp.TerminalOutputRequest) (acp.TerminalOutputResponse, error) {
+func (*commandProbeClient) TerminalOutput(context.Context, acp.TerminalOutputRequest) (acp.TerminalOutputResponse, error) {
 	return acp.TerminalOutputResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) ReleaseTerminal(context.Context, acp.ReleaseTerminalRequest) (acp.ReleaseTerminalResponse, error) {
+func (*commandProbeClient) ReleaseTerminal(context.Context, acp.ReleaseTerminalRequest) (acp.ReleaseTerminalResponse, error) {
 	return acp.ReleaseTerminalResponse{}, errors.New("not supported")
 }
-func (*noopProbeClient) WaitForTerminalExit(context.Context, acp.WaitForTerminalExitRequest) (acp.WaitForTerminalExitResponse, error) {
+func (*commandProbeClient) WaitForTerminalExit(context.Context, acp.WaitForTerminalExitRequest) (acp.WaitForTerminalExitResponse, error) {
 	return acp.WaitForTerminalExitResponse{}, errors.New("not supported")
+}
+
+// agentSlashCommands maps ACP's unstructured input hint into the public protocol.
+func agentSlashCommands(commands []acp.AvailableCommand) []protocol.AgentSlashCommand {
+	out := make([]protocol.AgentSlashCommand, 0, len(commands))
+	for _, command := range commands {
+		name := strings.TrimPrefix(strings.TrimSpace(command.Name), "/")
+		if name == "" {
+			continue
+		}
+		item := protocol.AgentSlashCommand{Name: name, Description: command.Description, Source: protocol.SlashCommandSourceACP}
+		if command.Input != nil && command.Input.Unstructured != nil {
+			item.InputHint = command.Input.Unstructured.Hint
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func ensureAdapterSlashCommands(adp protocol.Adapter, commands []protocol.AgentSlashCommand) []protocol.AgentSlashCommand {
+	out := make([]protocol.AgentSlashCommand, len(commands))
+	copy(out, commands)
+	if adp == protocol.AdapterAgy && !hasSlashCommand(out, "compact") {
+		out = append(out, protocol.AgentSlashCommand{
+			Name:        "compact",
+			Description: "压缩当前对话上下文",
+			InputHint:   "[保留重点]",
+			Source:      protocol.SlashCommandSourceACP,
+		})
+	}
+	return out
+}
+
+func hasSlashCommand(commands []protocol.AgentSlashCommand, name string) bool {
+	for _, command := range commands {
+		if strings.EqualFold(strings.TrimSpace(command.Name), name) {
+			return true
+		}
+	}
+	return false
 }
