@@ -51,6 +51,9 @@ jobs:
       - name: Run Go vet & race tests (core + CLI)
         run: make test
 
+      - name: Run Go vet & race tests (h8o-busd)
+        run: make test-bus
+
       - name: Cross-compile server & CLI (linux/amd64, darwin/arm64)
         run: make build-all
 

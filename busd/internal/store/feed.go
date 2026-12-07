@@ -106,6 +106,14 @@ func upsertSubscriptionTx(
 	if err != nil {
 		return model.Subscription{}, err
 	}
+	if cursorSeq != nil && *cursorSeq >= 0 {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM subscription_consumed_items
+			WHERE mailbox_id = ? AND topic_id = ? AND item_seq <= ?
+		`, mailboxID, topicID, finalCursor); err != nil {
+			return model.Subscription{}, err
+		}
+	}
 
 	var tKind, tTitle string
 	_ = tx.QueryRowContext(ctx, `SELECT kind, title FROM topics WHERE topic_id = ?`, topicID).Scan(&tKind, &tTitle)
@@ -133,10 +141,16 @@ func (s *Store) DeleteSubscription(ctx context.Context, req model.DeleteSubscrip
 	}
 	now := s.nowMs()
 	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE subscriptions SET active = 0, updated_at = ?
 			WHERE mailbox_id = ? AND topic_id = ?
-		`, now, mailboxID, topicID)
+		`, now, mailboxID, topicID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			DELETE FROM subscription_consumed_items
+			WHERE mailbox_id = ? AND topic_id = ?
+		`, mailboxID, topicID)
 		return err
 	})
 }
@@ -152,7 +166,13 @@ func (s *Store) ListSubscriptions(ctx context.Context, mailboxID string, include
 		q := `
 			SELECT s.mailbox_id, s.topic_id, t.kind, t.title, s.cursor_seq,
 			       s.wake_mode, s.wake_filter, s.active, s.created_at, s.updated_at,
-			       (SELECT COUNT(*) FROM feed_items f WHERE f.topic_id = s.topic_id AND f.item_seq > s.cursor_seq) AS unread_cnt
+			       (SELECT COUNT(*) FROM feed_items f
+			        WHERE f.topic_id = s.topic_id
+			          AND f.item_seq > s.cursor_seq
+			          AND NOT EXISTS (
+			              SELECT 1 FROM subscription_consumed_items c
+			              WHERE c.mailbox_id = s.mailbox_id AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+			          )) AS unread_cnt
 			FROM subscriptions s
 			JOIN topics t ON t.topic_id = s.topic_id
 			WHERE s.mailbox_id = ?
@@ -553,6 +573,10 @@ func (s *Store) PullNews(ctx context.Context, req model.PullNewsRequest) (model.
 				FROM feed_items f
 				JOIN subscriptions s ON s.topic_id = f.topic_id
 				WHERE s.mailbox_id = ? AND s.topic_id = ? AND s.active = 1 AND f.item_seq > s.cursor_seq
+				  AND NOT EXISTS (
+				      SELECT 1 FROM subscription_consumed_items c
+				      WHERE c.mailbox_id = s.mailbox_id AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+				  )
 				ORDER BY f.item_seq ASC
 				LIMIT ?
 			`, mailboxID, topicID, limit)
@@ -563,6 +587,10 @@ func (s *Store) PullNews(ctx context.Context, req model.PullNewsRequest) (model.
 				FROM feed_items f
 				JOIN subscriptions s ON s.topic_id = f.topic_id
 				WHERE s.mailbox_id = ? AND s.active = 1 AND f.item_seq > s.cursor_seq
+				  AND NOT EXISTS (
+				      SELECT 1 FROM subscription_consumed_items c
+				      WHERE c.mailbox_id = s.mailbox_id AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+				  )
 				ORDER BY f.item_seq ASC
 				LIMIT ?
 			`, mailboxID, limit)
@@ -625,6 +653,16 @@ func (s *Store) PullNews(ctx context.Context, req model.PullNewsRequest) (model.
 			`, maxSeq, maxSeq, now, mailboxID, tid); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM subscription_consumed_items
+				WHERE mailbox_id = ? AND topic_id = ? AND item_seq <= ?
+			`, mailboxID, tid, maxSeq); err != nil {
+				return err
+			}
+			// Fold any contiguous already-consumed items immediately following maxSeq into cursor_seq.
+			if err := advanceSubscriptionCursorTx(ctx, tx, mailboxID, tid, now); err != nil {
+				return err
+			}
 		}
 		if len(maxByTopic) > 0 {
 			_, nextHost, err := skipConsumedPendingTicketsTx(ctx, tx, mailboxID, now)
@@ -645,6 +683,79 @@ func (s *Store) PullNews(ctx context.Context, req model.PullNewsRequest) (model.
 		s.wakeSignals.Notify(notifyHostID)
 	}
 	return resp, nil
+}
+
+// advanceSubscriptionCursorTx advances subscriptions.cursor_seq across any contiguous
+// prefix of items in subscription_consumed_items that precede the earliest still-unconsumed
+// feed_item for (mailboxID, topicID), pruning all consumed entries <= the new cursor_seq.
+func advanceSubscriptionCursorTx(ctx context.Context, tx *sql.Tx, mailboxID, topicID string, now int64) error {
+	var curSeq int64
+	var active int
+	err := tx.QueryRowContext(ctx, `
+		SELECT cursor_seq, active FROM subscriptions WHERE mailbox_id = ? AND topic_id = ?
+	`, mailboxID, topicID).Scan(&curSeq, &active)
+	if errors.Is(err, sql.ErrNoRows) || active == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Clean any stale rows already at or below cursor_seq.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM subscription_consumed_items
+		WHERE mailbox_id = ? AND topic_id = ? AND item_seq <= ?
+	`, mailboxID, topicID, curSeq); err != nil {
+		return err
+	}
+
+	var minUnconsumed sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT MIN(f.item_seq)
+		FROM feed_items f
+		WHERE f.topic_id = ?
+		  AND f.item_seq > ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM subscription_consumed_items c
+		      WHERE c.mailbox_id = ? AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+		  )
+	`, topicID, curSeq, mailboxID).Scan(&minUnconsumed); err != nil {
+		return err
+	}
+
+	var maxAdvance sql.NullInt64
+	if minUnconsumed.Valid {
+		err = tx.QueryRowContext(ctx, `
+			SELECT MAX(item_seq)
+			FROM subscription_consumed_items
+			WHERE mailbox_id = ? AND topic_id = ? AND item_seq > ? AND item_seq < ?
+		`, mailboxID, topicID, curSeq, minUnconsumed.Int64).Scan(&maxAdvance)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT MAX(item_seq)
+			FROM subscription_consumed_items
+			WHERE mailbox_id = ? AND topic_id = ? AND item_seq > ?
+		`, mailboxID, topicID, curSeq).Scan(&maxAdvance)
+	}
+	if err != nil {
+		return err
+	}
+	if !maxAdvance.Valid || maxAdvance.Int64 <= curSeq {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE subscriptions
+		SET cursor_seq = ?, updated_at = ?
+		WHERE mailbox_id = ? AND topic_id = ? AND active = 1 AND cursor_seq < ?
+	`, maxAdvance.Int64, now, mailboxID, topicID, maxAdvance.Int64); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		DELETE FROM subscription_consumed_items
+		WHERE mailbox_id = ? AND topic_id = ? AND item_seq <= ?
+	`, mailboxID, topicID, maxAdvance.Int64)
+	return err
 }
 
 func loadCursorsTx(ctx context.Context, tx *sql.Tx, mailboxID, topicID string, out map[string]int64) error {

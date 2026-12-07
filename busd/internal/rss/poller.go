@@ -25,6 +25,22 @@ type Poller struct {
 	store      *store.Store
 	httpClient *http.Client
 	userAgent  string
+	fenceMu    sync.RWMutex
+	fenceCheck func() bool
+}
+
+// SetFenceCheck installs a callback that pauses RSS polling while busd is fenced for handover.
+func (p *Poller) SetFenceCheck(fn func() bool) {
+	p.fenceMu.Lock()
+	p.fenceCheck = fn
+	p.fenceMu.Unlock()
+}
+
+func (p *Poller) isFenced() bool {
+	p.fenceMu.RLock()
+	fn := p.fenceCheck
+	p.fenceMu.RUnlock()
+	return fn != nil && fn()
 }
 
 type PollerOption func(*Poller)
@@ -66,11 +82,26 @@ func (p *Poller) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if p.isFenced() {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-p.store.RSSNotify():
+				timer.Stop()
+			case <-timer.C:
+			}
+			continue
+		}
 		sources, err := p.store.ListDueRSSSources(ctx)
 		if err == nil {
 			for _, src := range sources {
 				if ctx.Err() != nil {
 					return
+				}
+				if p.isFenced() {
+					break
 				}
 				_ = p.pollSource(ctx, src)
 			}

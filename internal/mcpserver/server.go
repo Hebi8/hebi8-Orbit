@@ -58,7 +58,8 @@ func (b *SocketBackend) CallDelegate(ctx context.Context, action string, payload
 	if strings.TrimSpace(b.SockPath) == "" {
 		return nil, errors.New("ORBIT_RUNNER_SOCK is not set")
 	}
-	if strings.TrimSpace(b.DelegateToken) == "" {
+	tok := strings.TrimSpace(b.DelegateToken)
+	if tok == "" && action != "bus-hook-check" {
 		return nil, errors.New("ORBIT_DELEGATE_TOKEN is not set")
 	}
 	if payload == nil {
@@ -73,14 +74,16 @@ func (b *SocketBackend) CallDelegate(ctx context.Context, action string, payload
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Orbit-Delegate-Token", b.DelegateToken)
+	if tok != "" {
+		req.Header.Set("X-Orbit-Delegate-Token", tok)
+	}
 
 	resp, err := b.HTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("call runner socket /delegate/%s: %w", action, err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +139,8 @@ type mcpToolDef struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-// ToolDefinitions returns the strict 5-tool catalog exposed by h8o mcp-serve.
+// ToolDefinitions returns the built-in 12-tool catalog exposed by h8o mcp-serve
+// (7 Orbit sub-session/board tools + 5 Session Bus tools).
 func ToolDefinitions() []mcpToolDef {
 	return []mcpToolDef{
 		{
@@ -229,6 +233,87 @@ func ToolDefinitions() []mcpToolDef {
 					"target_mention": map[string]any{"type": "string", "description": "Optional @mention targeting a sibling title/taskId or @parent"},
 				},
 				"required": []string{"body"},
+			},
+		},
+		{
+			Name:        "bus_say",
+			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, or another session's taskId (tsk_...) for async mailbox delivery.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", or session taskId (e.g. tsk_...)"},
+					"body":            map[string]any{"type": "string", "description": "Message body"},
+					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
+					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
+					"idempotency_key": map[string]any{"type": "string", "description": "Optional deduplication key for safe retries"},
+				},
+				"required": []string{"to", "body"},
+			},
+		},
+		{
+			Name:        "bus_read",
+			Description: "Read unread (or recent) direct messages addressed to this session mailbox, atomically marking returned unread messages as read and consuming any matching queued user follow-ups in-turn.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"limit":        map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)"},
+					"include_read": map[string]any{"type": "boolean", "description": "Include already-read recent messages (default false)"},
+				},
+			},
+		},
+		{
+			Name:        "bus_news",
+			Description: "Pull incremental subscribed feed items (RSS, shared topics, webhooks, timer digests) newer than this session's cursor. Advances cursors atomically unless peek=true.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"topic_id": map[string]any{"type": "string", "description": "Optional topic_id filter (empty pulls all subscribed topics)"},
+					"limit":    map[string]any{"type": "integer", "description": "Max items to return (default 30, max 100)"},
+					"peek":     map[string]any{"type": "boolean", "description": "Preview without advancing cursor_seq (default false)"},
+				},
+			},
+		},
+		{
+			Name:        "bus_subscribe",
+			Description: "Manage this session's topic subscriptions, register an RSS/Atom feed source, or publish an item to a topic. Defaults to wake_mode=\"never\" (accumulate into bus_news without empty wakes).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "unsubscribe", "add_rss", "post_topic"}, "description": "Subscription or topic operation"},
+					"topic_id":          map[string]any{"type": "string", "description": "Topic ID (e.g. webhook:ci, board:group1)"},
+					"feed_url":          map[string]any{"type": "string", "description": "RSS 2.0 or Atom 1.0 URL (for add_rss)"},
+					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS polling interval in seconds (>= 60, default 900)"},
+					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior on new items (default never)"},
+					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important filter when wake_mode=match"},
+					"title":             map[string]any{"type": "string", "description": "Item or source title"},
+					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
+					"dedup_key":         map[string]any{"type": "string", "description": "Optional deduplication key (for post_topic)"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "bus_schedule",
+			Description: "Create, list, or cancel scheduled reminders bound to this session's lifecycle. One-shot timers self-complete on fire; active schedules auto-cancel when this session archives or cancels.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Schedule operation"},
+					"schedule_id":  map[string]any{"type": "string", "description": "Schedule ID (for cancel)"},
+					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Delivery target kind (default direct)"},
+					"target_id":    map[string]any{"type": "string", "description": "Target taskId, @parent, or topic_id (defaults to current session for direct)"},
+					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (for create)"},
+					"delay_sec":    map[string]any{"type": "integer", "description": "Relative delay in seconds (for once)"},
+					"run_at":       map[string]any{"type": "string", "description": "Absolute RFC3339 timestamp (for once)"},
+					"interval_sec": map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval)"},
+					"cron_expr":    map[string]any{"type": "string", "description": "5-field cron expression: min hour dom month dow (for cron)"},
+					"timezone":     map[string]any{"type": "string", "description": "IANA timezone name (default UTC)"},
+					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
+					"title":        map[string]any{"type": "string", "description": "Optional reminder title"},
+					"body":         map[string]any{"type": "string", "description": "Reminder message body"},
+					"max_runs":     map[string]any{"type": "integer", "description": "Optional max executions for recurring schedules"},
+				},
+				"required": []string{"action"},
 			},
 		},
 	}
@@ -491,6 +576,138 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v := strArg(args, "target_mention", "targetMention", "target"); v != "" {
 			payload["targetMention"] = v
+		}
+
+	case "bus_say":
+		to := strArg(args, "to")
+		body := strArg(args, "body")
+		if to == "" || body == "" {
+			return "to and body are required", true
+		}
+		action = "bus-say"
+		payload = map[string]any{
+			"to":   to,
+			"body": body,
+		}
+		if v := strArg(args, "reply_to", "replyTo"); v != "" {
+			payload["reply_to"] = v
+		}
+		if v := strArg(args, "priority"); v != "" {
+			payload["priority"] = v
+		}
+		if v := strArg(args, "idempotency_key", "idempotencyKey"); v != "" {
+			payload["idempotency_key"] = v
+		}
+
+	case "bus_read":
+		action = "bus-read"
+		payload = map[string]any{}
+		if n, ok := intArg(args, "limit"); ok && n > 0 {
+			payload["limit"] = n
+		}
+		if v, ok := boolArg(args, "include_read", "includeRead"); ok {
+			payload["include_read"] = v
+		}
+
+	case "bus_news":
+		action = "bus-news"
+		payload = map[string]any{}
+		if v := strArg(args, "topic_id", "topicId"); v != "" {
+			payload["topic_id"] = v
+		}
+		if n, ok := intArg(args, "limit"); ok && n > 0 {
+			payload["limit"] = n
+		}
+		if v, ok := boolArg(args, "peek"); ok {
+			payload["peek"] = v
+		}
+
+	case "bus_subscribe":
+		act := strArg(args, "action")
+		if act == "" {
+			return "action is required", true
+		}
+		action = "bus-subscribe"
+		payload = map[string]any{"action": act}
+		if v := strArg(args, "topic_id", "topicId"); v != "" {
+			payload["topic_id"] = v
+		}
+		if v := strArg(args, "topic_kind", "topicKind"); v != "" {
+			payload["topic_kind"] = v
+		}
+		if v := strArg(args, "feed_url", "feedUrl"); v != "" {
+			payload["feed_url"] = v
+		}
+		if n, ok := intArg(args, "poll_interval_sec", "pollIntervalSec"); ok && n > 0 {
+			payload["poll_interval_sec"] = n
+		}
+		if v := strArg(args, "wake_mode", "wakeMode"); v != "" {
+			payload["wake_mode"] = v
+		}
+		if v := strArg(args, "wake_filter", "wakeFilter"); v != "" {
+			payload["wake_filter"] = v
+		}
+		if v := strArg(args, "title"); v != "" {
+			payload["title"] = v
+		}
+		if v := strArg(args, "summary"); v != "" {
+			payload["summary"] = v
+		}
+		if v := strArg(args, "url"); v != "" {
+			payload["url"] = v
+		}
+		if v := strArg(args, "severity"); v != "" {
+			payload["severity"] = v
+		}
+		if v := strArg(args, "dedup_key", "dedupKey"); v != "" {
+			payload["dedup_key"] = v
+		}
+
+	case "bus_schedule":
+		act := strArg(args, "action")
+		if act == "" {
+			return "action is required", true
+		}
+		action = "bus-schedule"
+		payload = map[string]any{"action": act}
+		if v := strArg(args, "schedule_id", "scheduleId"); v != "" {
+			payload["schedule_id"] = v
+		}
+		if v := strArg(args, "target_kind", "targetKind"); v != "" {
+			payload["target_kind"] = v
+		}
+		if v := strArg(args, "target_id", "targetId"); v != "" {
+			payload["target_id"] = v
+		}
+		if v := strArg(args, "rule_kind", "ruleKind"); v != "" {
+			payload["rule_kind"] = v
+		}
+		if n, ok := intArg(args, "delay_sec", "delaySec"); ok {
+			payload["delay_sec"] = n
+		}
+		if v := strArg(args, "run_at", "runAt"); v != "" {
+			payload["run_at"] = v
+		}
+		if n, ok := intArg(args, "interval_sec", "intervalSec"); ok && n > 0 {
+			payload["interval_sec"] = n
+		}
+		if v := strArg(args, "cron_expr", "cronExpr"); v != "" {
+			payload["cron_expr"] = v
+		}
+		if v := strArg(args, "timezone"); v != "" {
+			payload["timezone"] = v
+		}
+		if v := strArg(args, "priority"); v != "" {
+			payload["priority"] = v
+		}
+		if v := strArg(args, "title"); v != "" {
+			payload["title"] = v
+		}
+		if v := strArg(args, "body"); v != "" {
+			payload["body"] = v
+		}
+		if n, ok := intArg(args, "max_runs", "maxRuns"); ok && n > 0 {
+			payload["max_runs"] = n
 		}
 
 	default:

@@ -475,3 +475,56 @@ func TestInstallRollsBackEarlierBinary(t *testing.T) {
 		t.Fatalf("first binary not rolled back: %q %v", b, err)
 	}
 }
+
+func TestArchiveContainsBinaryAndInstallNewCompanion(t *testing.T) {
+	legacyAsset := tarAsset(map[string]string{
+		"release/h8o-hub":    "new-hub",
+		"release/h8o-runner": "new-runner",
+	})
+	if ArchiveContainsBinary(legacyAsset, "release.tar.gz", "h8o-busd") {
+		t.Fatal("expected legacy archive not to report h8o-busd")
+	}
+
+	modernAsset := tarAsset(map[string]string{
+		"release/h8o-hub":    "new-hub",
+		"release/h8o-runner": "new-runner",
+		"release/h8o-busd":   "new-busd",
+	})
+	if !ArchiveContainsBinary(modernAsset, "release.tar.gz", "h8o-busd") {
+		t.Fatal("expected modern archive to report h8o-busd")
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "h8o-hub"), []byte("old-hub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// h8o-busd does not exist yet (first upgrade from legacy install).
+	if err := InstallBinaries(modernAsset, "release.tar.gz", dir, "h8o-hub", "h8o-busd"); err != nil {
+		t.Fatalf("InstallBinaries failed when installing new companion h8o-busd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "h8o-hub")); err != nil || string(b) != "new-hub" {
+		t.Fatalf("h8o-hub = %q err=%v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "h8o-busd")); err != nil || string(b) != "new-busd" {
+		t.Fatalf("h8o-busd = %q err=%v", b, err)
+	}
+
+	// Verify rollback removes newly created h8o-busd if a subsequent replacement fails.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "h8o-runner"), []byte("old-runner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	blockingBackup := filepath.Join(dir2, "h8o-runner.bak")
+	if err := os.Mkdir(blockingBackup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blockingBackup, "block"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallBinaries(modernAsset, "release.tar.gz", dir2, "h8o-busd", "h8o-runner"); err == nil {
+		t.Fatal("expected failure when h8o-runner replacement fails")
+	}
+	if _, err := os.Lstat(filepath.Join(dir2, "h8o-busd")); !os.IsNotExist(err) {
+		t.Fatalf("expected newly installed h8o-busd to be removed on rollback, got err=%v", err)
+	}
+}

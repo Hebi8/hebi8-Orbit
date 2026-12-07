@@ -46,6 +46,11 @@ func main() {
 		ryugiPort         = flag.Int("ryugi-port", -1, "override ryugi server port (0 = default)")
 		ryugiPublicOrigin = flag.String("ryugi-public-origin", "", "override public origin for ryugi Open URLs")
 		ryugiPollSec      = flag.Int("ryugi-poll-seconds", -1, "override ryugi polling interval seconds (0 disables background poller)")
+		busBin            = flag.String("bus-bin", "", "override h8o-busd executable path")
+		busSocket         = flag.String("bus-socket", "", "connect to an external h8o-busd Unix domain socket")
+		busURL            = flag.String("bus-url", "", "connect to an external h8o-busd HTTP base URL")
+		busToken          = flag.String("bus-token", "", "Bearer token for external h8o-busd")
+		disableBus        = flag.Bool("disable-bus", false, "disable automatic h8o-busd sidecar hosting")
 		parentPID         = flag.Int("parent-pid", 0, "optional parent PID to watch; exits cleanly if parent disappears")
 		showVersion       = flag.Bool("version", false, "print h8o-hub version and exit")
 	)
@@ -115,9 +120,26 @@ func main() {
 	if *ryugiPollSec >= 0 {
 		cfg.RyugiPollIntervalSeconds = *ryugiPollSec
 	}
+	if *busBin != "" {
+		cfg.BusBin = *busBin
+	}
+	if *busSocket != "" {
+		cfg.BusSocketPath = *busSocket
+	}
+	if *busURL != "" {
+		cfg.BusHTTPURL = *busURL
+	}
+	if *busToken != "" {
+		cfg.BusHTTPToken = *busToken
+	}
+	if *disableBus {
+		cfg.DisableAutoBus = true
+	}
 
 	cfg.DataDir = protocol.ExpandPath(cfg.DataDir)
 	cfg.RyugiServerHome = protocol.ExpandPath(cfg.RyugiServerHome)
+	cfg.BusBin = protocol.ExpandPath(cfg.BusBin)
+	cfg.BusSocketPath = protocol.ExpandPath(cfg.BusSocketPath)
 
 	// Unconditionally enforce loopback-only listenAddr (even when --dev-open is set)
 	if err := hub.ValidateListenAddr(cfg); err != nil {
@@ -195,6 +217,11 @@ func main() {
 		SourceRunnerDir: sourceRunnerDir,
 		Store:           st,
 		WebFS:           webFS,
+		BusBin:          cfg.BusBin,
+		BusSocketPath:   cfg.BusSocketPath,
+		BusHTTPURL:      cfg.BusHTTPURL,
+		BusHTTPToken:    cfg.BusHTTPToken,
+		DisableAutoBus:  cfg.DisableAutoBus,
 	})
 	if err != nil {
 		log.Fatalf("init hub server: %v", err)

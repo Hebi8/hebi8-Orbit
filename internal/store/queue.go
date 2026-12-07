@@ -766,6 +766,7 @@ type SubmitFollowupResult struct {
 	Events                     []protocol.EventRecord
 	NotificationAlreadyHandled bool
 	NotificationSkipped        bool
+	BusWakeAlreadyDelivered    bool
 }
 
 // SubmitFollowupAtomic eliminates the check-vs-enqueue race (B9) by checking active_attempt_id,
@@ -821,6 +822,16 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		} else if found {
 			res.ReplayedReceipt = prevReceipt
 			return nil
+		}
+
+		busWakeTicketID := stringField(p.PayloadExtra, "busWakeTicketId")
+		if busWakeTicketID != "" {
+			if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, busWakeTicketID); wErr != nil {
+				return wErr
+			} else if delivered {
+				res.BusWakeAlreadyDelivered = true
+				return nil
+			}
 		}
 
 		// P1 #5: When delivering a durable child_parent_notification, verify status='pending' AND parent task state
@@ -1202,6 +1213,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 							return err
 						}
 					}
+					if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, "", now); err != nil {
+						return err
+					}
 					return nil
 				}
 			} else {
@@ -1281,6 +1295,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
 						return err
 					}
+				}
+				if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, "", now); err != nil {
+					return err
 				}
 				return nil
 			}
@@ -1397,6 +1414,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						return err
 					}
 				}
+				if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, "", now); err != nil {
+					return err
+				}
 				return nil
 			}
 		}
@@ -1508,6 +1528,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
 				return err
 			}
+		}
+		if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, att.AttemptID, now); err != nil {
+			return err
 		}
 		return nil
 	})

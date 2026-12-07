@@ -12,11 +12,27 @@ const maxIdleWait = 30 * time.Second
 
 // Runner executes due once/interval/cron schedules stored in Store without busy polling.
 type Runner struct {
-	store *store.Store
+	store      *store.Store
+	fenceMu    sync.RWMutex
+	fenceCheck func() bool
 }
 
 func New(st *store.Store) *Runner {
 	return &Runner{store: st}
+}
+
+// SetFenceCheck installs a callback that pauses schedule firing while busd is fenced for handover.
+func (r *Runner) SetFenceCheck(fn func() bool) {
+	r.fenceMu.Lock()
+	r.fenceCheck = fn
+	r.fenceMu.Unlock()
+}
+
+func (r *Runner) isFenced() bool {
+	r.fenceMu.RLock()
+	fn := r.fenceCheck
+	r.fenceMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // Start launches the background scheduler loop tracked by wg until ctx is cancelled.
@@ -34,6 +50,18 @@ func (r *Runner) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		if r.isFenced() {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-r.store.ScheduleNotify():
+				timer.Stop()
+			case <-timer.C:
+			}
+			continue
 		}
 		_, _ = r.store.FireDueSchedules(ctx)
 

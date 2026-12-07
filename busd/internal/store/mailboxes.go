@@ -199,6 +199,11 @@ func (s *Store) UpsertMailbox(ctx context.Context, req model.UpsertMailboxReques
 			if n, _ := resSubs.RowsAffected(); n > 0 {
 				resp.DeactivatedSubs = int(n)
 			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM subscription_consumed_items WHERE mailbox_id = ?
+			`, mb.MailboxID); err != nil {
+				return err
+			}
 
 			resWakes, err := tx.ExecContext(ctx, `
 				UPDATE wake_tickets

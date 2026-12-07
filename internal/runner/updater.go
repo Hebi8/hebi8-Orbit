@@ -118,6 +118,9 @@ func (r *Runner) selfUpdateWithClient(ctx context.Context, httpClient *http.Clie
 			names = append(names, bin)
 		}
 	}
+	if updater.ArchiveContainsBinary(data, name, "h8o-busd") {
+		names = append(names, "h8o-busd")
+	}
 	report(protocol.UpdateInstalling)
 	if err := updater.InstallBinaries(data, name, dir, names...); err != nil {
 		return err

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install hebi8/orbit binaries (`h8o`, plus optional `h8o-hub` & `h8o-runner`) from GitHub Releases.
+# Install hebi8/orbit binaries (`h8o`, plus optional `h8o-hub`, `h8o-runner` & `h8o-busd`) from GitHub Releases.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Hebi8/hebi8-Orbit/main/scripts/install.sh | bash
 #   curl -fsSL ... | bash -s -- --all --version v0.3.0
@@ -59,6 +59,9 @@ install_bin h8o
 if [[ "$INSTALL_ALL" -eq 1 ]]; then
   install_bin h8o-hub
   install_bin h8o-runner
+  if [[ -f "${STAGE}/h8o-busd" ]]; then
+    install_bin h8o-busd
+  fi
 fi
 
 echo "Done! Run 'h8o version' and 'h8o doctor' to verify."

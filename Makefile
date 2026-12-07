@@ -24,6 +24,7 @@ build: build-web
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/h8o-hub ./cmd/h8o-hub
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/h8o-runner ./cmd/h8o-runner
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/h8o ./cmd/h8o
+	cd busd && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/h8o-busd ./cmd/h8o-busd
 
 build-desktop:
 	@mkdir -p $(BIN_DIR)

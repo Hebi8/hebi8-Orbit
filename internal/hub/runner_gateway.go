@@ -637,6 +637,22 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	s.drainPendingQueues(ctx)
 	s.dispatchPendingLeasedForMachine(ctx, hello.MachineID)
 
+	// Synchronize busd presence for every task whose active attempt changed/terminated during ReconcileRunnerHello.
+	var reconciledTaskIDs []string
+	for _, ev := range recRes.Events {
+		if ev.TaskID != "" {
+			reconciledTaskIDs = append(reconciledTaskIDs, ev.TaskID)
+		}
+	}
+	for _, notice := range recRes.SteerTasksToConsume {
+		if notice.TaskID != "" {
+			reconciledTaskIDs = append(reconciledTaskIDs, notice.TaskID)
+		}
+	}
+	if len(reconciledTaskIDs) > 0 {
+		s.syncBusTaskTreeFromStore(ctx, reconciledTaskIDs)
+	}
+
 	s.writeGate.RUnlock()
 	setupLocked = false
 	// 6. Read loop for runner.heartbeat and attempt.outbox_batch
@@ -762,13 +778,11 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		for _, dlvNotice := range ingestRes.PublishedDeliveries {
 			if len(dlvNotice.RyugiArtifacts) > 0 {
 				dlvID := dlvNotice.DeliveryID
-				s.bgWG.Add(1)
-				go func() {
-					defer s.bgWG.Done()
+				s.startBG(func() {
 					regCtx, cancelReg := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cancelReg()
 					_, _ = s.ryugi.RegisterDelivery(regCtx, dlvID)
-				}()
+				})
 			}
 		}
 

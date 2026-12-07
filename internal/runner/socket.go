@@ -98,9 +98,8 @@ func startLocalSocketServer(
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
-	for _, action := range []string{"spawn", "list", "send", "read", "cancel", "board-read", "board-post"} {
-		act := action
-		mux.HandleFunc("/delegate/"+act, func(w http.ResponseWriter, r *http.Request) {
+	handleDelegateAction := func(act string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
@@ -111,7 +110,7 @@ func startLocalSocketServer(
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "delegation not enabled"})
 				return
 			}
-			rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+			rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "read body failed: " + err.Error()})
@@ -136,8 +135,17 @@ func startLocalSocketServer(
 			}
 			w.WriteHeader(status)
 			_, _ = w.Write(respBody)
-		})
+		}
 	}
+
+	for _, action := range []string{
+		"spawn", "list", "send", "read", "cancel", "board-read", "board-post",
+		"bus-say", "bus-read", "bus-news", "bus-subscribe", "bus-schedule", "bus-hook-check",
+	} {
+		mux.HandleFunc("/delegate/"+action, handleDelegateAction(action))
+	}
+	// Read-only PostToolUse hook probe endpoint (supports tokenless CWD/TaskID resolution).
+	mux.HandleFunc("/bus/hook-check", handleDelegateAction("bus-hook-check"))
 
 	srv := &http.Server{
 		Handler:           mux,

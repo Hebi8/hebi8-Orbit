@@ -1,0 +1,290 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestBusCLI_SocketAndHubRouting(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "h8ocli*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
+
+	var mu sync.Mutex
+	var lastSockAction string
+	var lastSockBody map[string]any
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	})
+	sockMux := http.NewServeMux()
+	for _, act := range []string{"bus-say", "bus-read", "bus-news", "bus-subscribe", "bus-schedule", "bus-hook-check"} {
+		a := act
+		sockMux.HandleFunc("/delegate/"+a, func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Orbit-Delegate-Token") != "tok-bus-cli" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastSockAction = a
+			lastSockBody = body
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"via": "socket", "action": a})
+		})
+	}
+	sockSrv := &http.Server{Handler: sockMux}
+	go func() { _ = sockSrv.Serve(ln) }()
+	t.Cleanup(func() { _ = sockSrv.Close() })
+
+	var lastHubPath string
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastHubPath = r.Method + " " + r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"via": "hub", "path": r.URL.Path})
+	}))
+	defer hubSrv.Close()
+
+	// 1. Inside Runner session (ORBIT_RUNNER_SOCK + ORBIT_DELEGATE_TOKEN) -> routes via Runner Socket.
+	t.Setenv("ORBIT_RUNNER_SOCK", sockPath)
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "tok-bus-cli")
+
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--body", "mid-turn hello"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say (socket) failed: %v stderr=%s", err, errBuf.String())
+	}
+	var sockResp map[string]any
+	if err := json.Unmarshal(out.Bytes(), &sockResp); err != nil || sockResp["via"] != "socket" {
+		t.Fatalf("expected socket response, got: %s", out.String())
+	}
+	mu.Lock()
+	if lastSockAction != "bus-say" || lastSockBody["to"] != "user" || lastSockBody["body"] != "mid-turn hello" {
+		t.Fatalf("unexpected socket call: action=%q body=%+v", lastSockAction, lastSockBody)
+	}
+	mu.Unlock()
+
+	// 2. Explicit --hub overrides socket mode and calls Hub REST /api/v1/bus/*.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "status", "--hub", hubSrv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus status failed: %v stderr=%s", err, errBuf.String())
+	}
+	var hubResp map[string]any
+	if err := json.Unmarshal(out.Bytes(), &hubResp); err != nil || hubResp["via"] != "hub" {
+		t.Fatalf("expected hub response, got: %s", out.String())
+	}
+	mu.Lock()
+	if lastHubPath != "GET /api/v1/bus/status" {
+		t.Fatalf("unexpected hub path: %q", lastHubPath)
+	}
+	mu.Unlock()
+
+	// 3. Outside Runner session -> routes via Hub REST.
+	t.Setenv("ORBIT_RUNNER_SOCK", "")
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "ingest", "--hub", hubSrv.URL, "--topic", "webhook:ci", "--title", "green"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus ingest failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	if lastHubPath != "POST /api/v1/bus/ingest" {
+		t.Fatalf("unexpected hub ingest path: %q", lastHubPath)
+	}
+	mu.Unlock()
+}
+
+func TestBusCLI_HookCheckFailOpenAndFormats(t *testing.T) {
+	// 1. Missing env -> exit nil + 0 bytes stdout.
+	t.Setenv("ORBIT_RUNNER_SOCK", "")
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"bus", "hook-check"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected nil error without env, got: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected 0 stdout bytes without env, got %q", out.String())
+	}
+
+	// 2. Non-existent socket -> fail-open (exit nil + 0 bytes stdout).
+	t.Setenv("ORBIT_RUNNER_SOCK", filepath.Join(t.TempDir(), "missing.sock"))
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "tok")
+	out.Reset()
+	if err := run(context.Background(), []string{"bus", "hook-check"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected nil error on missing socket, got: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected 0 stdout bytes on missing socket, got %q", out.String())
+	}
+
+	// 3. Slow socket (>250ms) -> hard-timeout <= 150ms fail-open!
+	sockDir, err := os.MkdirTemp("", "h8ocli*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "h.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	})
+
+	var mu sync.Mutex
+	mode := "slow"
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		m := mode
+		mu.Unlock()
+		switch m {
+		case "slow":
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case "none":
+			_ = json.NewEncoder(w).Encode(map[string]any{"should_remind": false, "unread_count": 0})
+		case "remind":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"should_remind": true,
+				"unread_count":  2,
+				"reminder":      "You have 2 unread bus message(s). Call bus_read.",
+			})
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	t.Setenv("ORBIT_RUNNER_SOCK", sockPath)
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "tok")
+
+	start := time.Now()
+	out.Reset()
+	if err := run(context.Background(), []string{"bus", "hook-check", "--timeout", "5s"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected fail-open nil error on slow socket, got: %v", err)
+	}
+	elapsed := time.Since(start)
+	if out.Len() != 0 {
+		t.Fatalf("expected 0 stdout bytes on timeout, got %q", out.String())
+	}
+	if elapsed > 350*time.Millisecond {
+		t.Fatalf("expected <=150ms clamped timeout, took %v", elapsed)
+	}
+
+	// 4. should_remind=false -> 0 bytes stdout.
+	mu.Lock()
+	mode = "none"
+	mu.Unlock()
+	out.Reset()
+	if err := run(context.Background(), []string{"bus", "hook-check"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected 0 stdout bytes when should_remind=false, got %q", out.String())
+	}
+
+	// 5. should_remind=true in text and claude-hook formats.
+	mu.Lock()
+	mode = "remind"
+	mu.Unlock()
+	out.Reset()
+	if err := run(context.Background(), []string{"bus", "hook-check", "--format", "text"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != "You have 2 unread bus message(s). Call bus_read." {
+		t.Fatalf("unexpected text reminder: %q", out.String())
+	}
+
+	out.Reset()
+	if err := run(context.Background(), []string{"bus", "hook-check", "--format", "claude-hook"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	var hookJSON struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &hookJSON); err != nil {
+		t.Fatalf("decode claude-hook JSON: %v (raw=%q)", err, out.String())
+	}
+	if hookJSON.HookSpecificOutput.HookEventName != "PostToolUse" || hookJSON.HookSpecificOutput.AdditionalContext != "You have 2 unread bus message(s). Call bus_read." {
+		t.Fatalf("unexpected claude-hook payload: %+v", hookJSON)
+	}
+
+	// 6. Tokenless PostToolUse hook-check (ORBIT_RUNNER_SOCK set, ORBIT_DELEGATE_TOKEN empty)
+	//    MUST send cwd to Runner Socket and output reminder cleanly.
+	var gotCWD string
+	var gotTok string
+	cwdSockDir, err := os.MkdirTemp("", "h8ohook*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(cwdSockDir) })
+	cwdSock := filepath.Join(cwdSockDir, "h.sock")
+	cwdLn, err := net.Listen("unix", cwdSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cwdLn.Close()
+		_ = os.Remove(cwdSock)
+	})
+	cwdSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		gotTok = r.Header.Get("X-Orbit-Delegate-Token")
+		gotCWD, _ = body["cwd"].(string)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"should_remind": true,
+			"unread_count":  1,
+			"reminder":      "tokenless hook reminder",
+		})
+	})}
+	go func() { _ = cwdSrv.Serve(cwdLn) }()
+	t.Cleanup(func() { _ = cwdSrv.Close() })
+
+	t.Setenv("ORBIT_RUNNER_SOCK", cwdSock)
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	out.Reset()
+	if err := run(context.Background(), []string{"bus", "hook-check", "--format", "text"}, &out, &errBuf); err != nil {
+		t.Fatalf("tokenless hook-check failed: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "tokenless hook reminder" {
+		t.Fatalf("expected tokenless hook reminder, got %q", out.String())
+	}
+	mu.Lock()
+	if gotTok != "" || gotCWD == "" {
+		t.Fatalf("expected empty delegate token and non-empty cwd, got tok=%q cwd=%q", gotTok, gotCWD)
+	}
+	mu.Unlock()
+}

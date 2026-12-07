@@ -50,6 +50,11 @@ func Configure(ctx context.Context, dir, id, origin string, local protocol.HubCo
 	cfg.RyugiPublicOrigin = local.RyugiPublicOrigin
 	cfg.DevOpen = local.DevOpen
 	cfg.DevToken = local.DevToken
+	cfg.BusBin = local.BusBin
+	cfg.BusSocketPath = local.BusSocketPath
+	cfg.BusHTTPURL = local.BusHTTPURL
+	cfg.BusHTTPToken = local.BusHTTPToken
+	cfg.DisableAutoBus = local.DisableAutoBus
 	if err = writeYAML(path, cfg); err != nil {
 		return err
 	}

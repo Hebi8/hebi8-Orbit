@@ -144,6 +144,13 @@ func (s *Server) failUndispatchedAttemptDetached(reqCtx context.Context, attempt
 	if len(failEvents) > 0 {
 		s.broker.Broadcast(failEvents...)
 		s.notifyChildTaskProgressAsync(failEvents)
+		seenTasks := map[string]bool{}
+		for _, ev := range failEvents {
+			if ev.TaskID != "" && !seenTasks[ev.TaskID] {
+				seenTasks[ev.TaskID] = true
+				s.syncBusTaskPresenceFromStore(failCtx, ev.TaskID)
+			}
+		}
 	}
 	return nil
 }
@@ -419,6 +426,9 @@ func (s *Server) createTaskInternalWithGuards(
 	if len(res.Events) > 0 {
 		s.broker.Broadcast(res.Events...)
 		s.notifyChildTaskProgressAsync(res.Events)
+	}
+	if res.Created {
+		s.syncBusTaskPresenceFromStore(ctx, res.Task.TaskID)
 	}
 
 	dispatched := false
@@ -962,7 +972,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 	if err != nil {
 		return resp, nil, http.StatusInternalServerError, "ERR_FOLLOWUP", err
 	}
-	if subRes.NotificationAlreadyHandled || subRes.NotificationSkipped {
+	if subRes.NotificationAlreadyHandled || subRes.NotificationSkipped || subRes.BusWakeAlreadyDelivered {
 		return resp, nil, http.StatusOK, "", nil
 	}
 	if subRes.ReplayedReceipt != nil {
@@ -979,6 +989,9 @@ func (s *Server) followupTaskInternalWithTrigger(
 	// If steer targeted a live dispatched attempt, send attempt.cancel immediately
 	// (persisted cancel_requested=1 + steer_input_id ensures retry & auto-consume on cancel even if send fails).
 	if subRes.ActiveToCancel != nil {
+		if subRes.PendingInput != nil {
+			s.ackPendingInputMirrorAsync(taskID, subRes.PendingInput.InputID)
+		}
 		_ = s.runners.CancelAttempt(subRes.ActiveToCancel.MachineID, protocol.AttemptCancelFrame{
 			AttemptID:  subRes.ActiveToCancel.AttemptID,
 			LeaseToken: subRes.ActiveToCancel.LeaseToken,
@@ -992,6 +1005,15 @@ func (s *Server) followupTaskInternalWithTrigger(
 	}
 
 	if subRes.PendingInput != nil {
+		if mode == protocol.FollowupModeQueue &&
+			!routeExplicit &&
+			req.Adapter == "" &&
+			len(req.Config) == 0 &&
+			len(req.RequiredResources) == 0 &&
+			len(req.ReferencedTaskIDs) == 0 &&
+			triggerKind == protocol.TriggerFollowup {
+			s.mirrorPendingInputToBus(ctx, subRes.Task, *subRes.PendingInput, actorKind, actorID)
+		}
 		resp = protocol.FollowupTaskResponse{
 			Mode:         mode,
 			Task:         subRes.Task,
@@ -1003,6 +1025,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 	dispatched := false
 	var attView *protocol.AttemptView
 	if subRes.Attempt != nil {
+		s.syncBusTaskPresenceFromStore(ctx, subRes.Task.TaskID)
 		effectivePrompt, decErr := s.decorateAttemptPromptForAttempt(ctx, *subRes.Attempt, req.Message, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build fold opening for attempt %s: %v", subRes.Attempt.AttemptID, decErr)
@@ -1075,6 +1098,8 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 	}
 	if res.CancelledNow && res.Attempt.TriggerKind.IsInternalRollover() {
 		s.settlePendingRolloverForTask(ctx, taskID)
+	} else if res.CancelledNow {
+		s.syncBusTaskPresenceFromStore(ctx, taskID)
 	}
 
 	cancelSent := false
@@ -1194,6 +1219,7 @@ func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 	if req.VerifiedSite {
 		s.triggerChildNotificationDrainAsync()
 	}
+	s.syncBusTaskPresenceFromStore(r.Context(), updatedTask.TaskID)
 	dispatched := s.dispatchAttemptRecord(r.Context(), att, "", 0)
 	writeJSON(w, http.StatusCreated, protocol.RetryTaskResponse{
 		Task:       updatedTask,
@@ -1263,6 +1289,11 @@ func (s *Server) handleEnqueueInput(w http.ResponseWriter, r *http.Request) {
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	if pi.Kind == protocol.PendingInputFollowup {
+		if task, tErr := s.store.GetTask(r.Context(), taskID); tErr == nil && task.ActiveAttemptID != "" {
+			s.mirrorPendingInputToBus(r.Context(), task, pi, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
+		}
+	}
 	writeJSON(w, http.StatusCreated, pi)
 }
 
@@ -1312,6 +1343,7 @@ func (s *Server) handleDeleteQueueInput(w http.ResponseWriter, r *http.Request) 
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.ackPendingInputMirrorAsync(taskID, inputID)
 	s.reconcileTaskQueueAfterEdit(r.Context(), taskID)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "inputId": inputID})
 }
@@ -1335,6 +1367,7 @@ func (s *Server) handleSteerQueueInput(w http.ResponseWriter, r *http.Request) {
 	if len(events) > 0 {
 		s.broker.Broadcast(events...)
 	}
+	s.ackPendingInputMirrorAsync(taskID, inputID)
 
 	if activeToCancel != nil {
 		_ = s.runners.CancelAttempt(activeToCancel.MachineID, protocol.AttemptCancelFrame{
@@ -1499,6 +1532,9 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 	if len(res.Events) > 0 {
 		s.broker.Broadcast(res.Events...)
 		s.notifyChildTaskProgressAsync(res.Events)
+	}
+	if res.Attempt != nil {
+		s.syncBusTaskPresenceFromStore(r.Context(), taskID)
 	}
 	if req.VerifiedSite {
 		s.triggerChildNotificationDrainAsync()
@@ -1822,6 +1858,8 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 			}
 			if !cancelRes.CancelledNow {
 				cancelRequestedPending = true
+			} else {
+				s.syncBusTaskPresenceFromStore(r.Context(), taskID)
 			}
 		} else if errors.Is(cErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", cErr.Error())
@@ -1835,7 +1873,7 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	task, ev, err := s.store.ArchiveTask(r.Context(), taskID, actorID)
+	task, affectedIDs, ev, err := s.store.ArchiveTaskWithTree(r.Context(), taskID, actorID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -1859,12 +1897,13 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.syncBusTaskTreeFromStore(r.Context(), affectedIDs)
 	writeJSON(w, http.StatusOK, protocol.ArchiveTaskResponse{Task: task})
 }
 
 func (s *Server) handleUnarchiveTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
-	task, ev, err := s.store.UnarchiveTask(r.Context(), taskID, actorFromContext(r.Context()))
+	task, affectedIDs, ev, err := s.store.UnarchiveTaskWithTree(r.Context(), taskID, actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -1876,12 +1915,13 @@ func (s *Server) handleUnarchiveTask(w http.ResponseWriter, r *http.Request) {
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.syncBusTaskTreeFromStore(r.Context(), affectedIDs)
 	writeJSON(w, http.StatusOK, protocol.ArchiveTaskResponse{Task: task})
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
-	projectID, deliveryIDs, ev, err := s.store.DeleteTask(r.Context(), taskID, actorFromContext(r.Context()))
+	projectID, deliveryIDs, deletedIDs, ev, err := s.store.DeleteTaskWithTree(r.Context(), taskID, actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -1908,6 +1948,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.syncBusTaskTreeFromStore(r.Context(), deletedIDs)
 	writeJSON(w, http.StatusOK, protocol.DeleteTaskResponse{
 		TaskID:    taskID,
 		ProjectID: projectID,

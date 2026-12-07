@@ -268,6 +268,8 @@ type ReadMessagesRequest struct {
 	MailboxID   string `json:"mailbox_id"`
 	Limit       int    `json:"limit,omitempty"`
 	IncludeRead bool   `json:"include_read,omitempty"`
+	Peek        bool   `json:"peek,omitempty"`
+	AfterSeq    int64  `json:"after_seq,omitempty"`
 }
 
 type ReadMessagesResponse struct {
@@ -275,6 +277,17 @@ type ReadMessagesResponse struct {
 	MarkedRead      int             `json:"marked_read"`
 	SkippedTickets  int             `json:"skipped_tickets"`
 	RemainingUnread int             `json:"remaining_unread"`
+}
+
+type AckMessagesRequest struct {
+	MailboxID       string   `json:"mailbox_id"`
+	MsgIDs          []string `json:"msg_ids,omitempty"`
+	IdempotencyKeys []string `json:"idempotency_keys,omitempty"`
+}
+
+type AckMessagesResponse struct {
+	MarkedRead     int `json:"marked_read"`
+	SkippedTickets int `json:"skipped_tickets"`
 }
 
 type HookCheckResponse struct {
@@ -443,10 +456,25 @@ type ClaimWakeResponse struct {
 	Tickets []WakeTicket `json:"tickets"`
 }
 
-type AckWakeRequest struct {
+type InspectWakeRequest struct {
 	TicketID   string `json:"ticket_id"`
 	LeaseOwner string `json:"lease_owner,omitempty"`
 	LeaseSeq   int64  `json:"lease_seq"`
+}
+
+type InspectWakeResponse struct {
+	Ticket    WakeTicket      `json:"ticket"`
+	Messages  []DirectMessage `json:"messages"`
+	FeedItems []FeedItem      `json:"feed_items"`
+}
+
+type AckWakeRequest struct {
+	TicketID         string   `json:"ticket_id"`
+	LeaseOwner       string   `json:"lease_owner,omitempty"`
+	LeaseSeq         int64    `json:"lease_seq"`
+	ConsumeItems     bool     `json:"consume_items,omitempty"`
+	ConsumedMsgIDs   []string `json:"consumed_msg_ids,omitempty"`
+	ConsumedFeedSeqs []int64  `json:"consumed_feed_seqs,omitempty"`
 }
 
 type AckWakeResponse struct {
@@ -465,11 +493,31 @@ type NackWakeResponse struct {
 	Ticket WakeTicket `json:"ticket"`
 }
 
+type SnapshotRequest struct {
+	DestPath string `json:"dest_path,omitempty"`
+}
+
+type SnapshotResponse struct {
+	DestPath string `json:"dest_path"`
+	Bytes    int64  `json:"bytes"`
+}
+
+type FenceRequest struct {
+	Fenced bool `json:"fenced"`
+}
+
+type FenceResponse struct {
+	Fenced bool `json:"fenced"`
+}
+
 type HealthResponse struct {
-	Status string `json:"status"`
-	DBRW   string `json:"db_rw"`
-	DBRO   string `json:"db_ro"`
-	Error  string `json:"error,omitempty"`
+	Status     string `json:"status"`
+	DBRW       string `json:"db_rw"`
+	DBRO       string `json:"db_ro"`
+	PID        int    `json:"pid,omitempty"`
+	InstanceID string `json:"instance_id,omitempty"`
+	Fenced     bool   `json:"fenced,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // Validation helpers.

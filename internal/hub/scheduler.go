@@ -581,6 +581,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 			"- Use the shared Board (`orbit_board_read` / `orbit_board_post`) to share context, decisions, and progress with all direct child sessions.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; do not poll in a loop."
 	}
+	base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
 		return base + "\n\nProject Instructions:\n" + custom
 	}
@@ -873,6 +874,7 @@ func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRec
 	}); err != nil {
 		return false
 	}
+	s.syncBusTaskPresenceFromStore(ctx, att.TaskID)
 	return true
 }
 
@@ -1069,13 +1071,29 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 	if len(events) > 0 {
 		s.broker.Broadcast(events...)
 	}
+	consumedInputID := headPI.InputID
+	for _, ev := range events {
+		if ev.Kind == protocol.EventQueueUpdated && ev.Payload != nil {
+			if id, _ := ev.Payload["inputId"].(string); strings.TrimSpace(id) != "" {
+				consumedInputID = strings.TrimSpace(id)
+				break
+			}
+		}
+	}
+	s.ackPendingInputMirrorAsync(taskID, consumedInputID)
+	s.syncBusTaskPresenceFromStore(ctx, taskID)
 	s.dispatchAttemptRecord(ctx, *att, "", 0)
 	return true
 }
 
 // StartMaintenance launches the background lease expiration, approval expiry (B7),
-// and durable queue-drain recovery (B9) scanner goroutine.
+// durable queue-drain recovery (B9), and co-located session bus daemon (strictly after Standby Gate).
 func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
+	if s.bus != nil {
+		if err := s.bus.Start(ctx); err != nil {
+			log.Printf("hub bus: failed to start session bus bridge: %v", err)
+		}
+	}
 	interval := s.maintenanceInterval
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -1092,6 +1110,13 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 			if _, events, err := s.store.ScanExpiredAttempts(ctx, now); err == nil && len(events) > 0 {
 				s.broker.Broadcast(events...)
 				s.notifyChildTaskProgressAsync(events)
+				seenExpiredTasks := map[string]bool{}
+				for _, ev := range events {
+					if ev.TaskID != "" && !seenExpiredTasks[ev.TaskID] {
+						seenExpiredTasks[ev.TaskID] = true
+						s.syncBusTaskPresenceFromStore(ctx, ev.TaskID)
+					}
+				}
 			}
 			// Recover any orphaned rollover :seal/:renew runs left behind after lease expiry or restart.
 			s.recoverOrphanedRolloverRuns(ctx)

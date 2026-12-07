@@ -28,6 +28,11 @@ type HubConfig struct {
 	RyugiPollIntervalSeconds int      `yaml:"ryugiPollIntervalSeconds" json:"ryugiPollIntervalSeconds"`
 	DevOpen                  bool     `yaml:"devOpen" json:"devOpen"`
 	DevToken                 string   `yaml:"devToken" json:"devToken"`
+	BusBin                   string   `yaml:"busBin,omitempty" json:"busBin,omitempty"`
+	BusSocketPath            string   `yaml:"busSocketPath,omitempty" json:"busSocketPath,omitempty"`
+	BusHTTPURL               string   `yaml:"busHttpUrl,omitempty" json:"busHttpUrl,omitempty"`
+	BusHTTPToken             string   `yaml:"busHttpToken,omitempty" json:"busHttpToken,omitempty"`
+	DisableAutoBus           bool     `yaml:"disableAutoBus,omitempty" json:"disableAutoBus,omitempty"`
 }
 
 // DefaultHubConfig returns sensible local defaults matching standard XDG paths.

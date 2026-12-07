@@ -163,17 +163,20 @@ h8o-busd hook-check --format claude-hook  # Claude/兼容 Hook JSON：无未读�
 
 本地 Unix Socket（免 Token 或校验本地 UID/Token）与 TCP HTTP（强制 `Authorization: Bearer <token>`，常量时间比对 `subtle.ConstantTimeCompare`）共享同一套 `/v1/*` 路由：
 
-- `GET /v1/healthz`：真探活——执行 `SELECT 1` 校验 SQLite 读写池健康（吸取外部守护进程「库卡死但 `healthz` 仍返 `200`」的根因教训，库异常时必须返回 `503`）。
+- `GET /v1/healthz`：真探活——执行 `SELECT 1` 校验 SQLite 读写池健康（吸取外部守护进程「库卡死但 `healthz` 仍返 `200`」的根因教训，库异常时必须返回 `503`），并返回当前进程 `pid` 与启动参数 `--instance-id` 传入的 `instance_id`。
 - `POST /v1/mailboxes/upsert`、`GET /v1/mailboxes/list`：注册/更新信箱元数据、唤醒策略与生命周期（`active` / `archived` / `cancelled`），以及只读列举信箱（支持 `host_id` / `lifecycle` 过滤）。
 - `POST /v1/mailboxes/presence`：宿主上报会话 `running` / `idle` / `detached` 状态切换（含 `running|detached -> idle` 未覆盖未读自动转唤醒票据）。
-- `POST /v1/messages/say`、`POST /v1/messages/read`：直达消息收发（`read` 含单页 `2 MiB` 字节预算分页，仅将实际返回的条目置 `read`）。
+- `POST /v1/messages/say`、`POST /v1/messages/read`：直达消息收发（`read` 含单页 `2 MiB` 字节预算分页，仅将实际返回的条目置 `read`；支持 `peek: true` 只读检视未读消息）。
 - `GET /v1/hook/check?mailbox_id=...`：极速未读探针（在冷却允许时原子更新 `last_reminded_at` 与 `notified_count`；支持 `peek=1` 只读查询）。
 - `POST /v1/news/pull`、`POST /v1/subscriptions/upsert`、`POST /v1/subscriptions/delete`、`GET /v1/subscriptions/list`：订阅管理、只读列举与增量游标拉取（`pull` 含单页 `2 MiB` 字节预算分页，仅对实际返回的条目推进游标）。
 - `POST /v1/events/ingest`：统一外部事件/Webhook 投递口（支持投向 `topic_id` 带 `dedup_key` 去重，或直投 `to_mailbox_id` 带 `idempotency_key`）。
 - `POST /v1/rss/upsert`、`GET /v1/rss/list`、`POST /v1/rss/poll-now`：RSS 2.0 / Atom 1.0 源管理与手动触发抓取。
 - `POST /v1/schedules/create`、`GET /v1/schedules/list`、`POST /v1/schedules/cancel`：定时与 Cron 管理。
 - `POST /v1/wake/claim`、`GET /v1/wake/list`：宿主正向认领到期队头 `wake_tickets`（支持 `wait_ms <= 30000` 长轮询，每次成功认领原子返回递增 `lease_seq`）及只读队列查询。
-- `POST /v1/wake/ack`、`POST /v1/wake/nack`：强制校验 `state = 'leased'`、`lease_seq`（`<= 0` 返 `400`）与 `lease_owner`（不匹配返 `409`），确认完成或带退避延迟归还（已全部消费的票据直接置 `skipped`）。
+- `POST /v1/wake/inspect`：校验有效租约（`state='leased'`、`lease_seq` 与 `lease_owner`）后，**零状态修改**只读返回该票据 `msg_ids_json` 中当前仍为 `unread` 的全部直达消息与 `feed_seqs_json` 中当前仍未消费（`item_seq > cursor_seq` 且不在 `subscription_consumed_items` 中、且订阅 `active=1`）的 feed 条目。
+- `POST /v1/wake/ack`、`POST /v1/wake/nack`：强制校验 `state = 'leased'`、`lease_seq`（`<= 0` 返 `400`）与 `lease_owner`（不匹配返 `409`）；`ack` 支持 `consume_items: true`（或显式子集 `consumed_msg_ids`/`consumed_feed_seqs`）在同一写事务内原子标已读并记录 `subscription_consumed_items`，仅沿连续已消费前缀推进 `subscriptions.cursor_seq`（不吞同主题更早的普通未读条目）；`nack` 带退避延迟归还（已全部消费的票据直接置 `skipped`）。
+- `POST /v1/messages/ack`：按 `msg_ids` 或 `idempotency_keys` 精确标读指定直达消息并顺手清理已全消费的待唤醒票据。
+- `POST /v1/admin/fence` 与 `GET /v1/admin/snapshot`（兼容 `POST /v1/admin/snapshot`）：`fence` 在主备交接快照期间冻结所有写接口（返回 `503`）并暂停后台定时/RSS 轮询；`GET /v1/admin/snapshot` 在单写者连接上执行 `VACUUM INTO` 临时文件并将一致性 SQLite 快照字节直接流式传回调用方（本地 Socket 与异机 `--bus-url` 通用）后立即清理临时文件。
 
 ---
 
@@ -181,21 +184,34 @@ h8o-busd hook-check --format claude-hook  # Claude/兼容 Hook JSON：无未读�
 
 ### 6.1 与 `h8o-hub` / `h8o-runner` 的分阶段平滑集成（零退化基线）
 
-1. **阶段一（当前落地：独立 Module 就位，零侵入 `v0.3.3` 主干）**：
-   - 全部实现收敛在独立目录 `busd/`（`github.com/Hebi8/hebi8-Orbit/busd`），产出单二进制 `bin/h8o-busd`；
-   - 不改动 `cmd/h8o-hub`、`cmd/h8o-runner`、`internal/*` 及 `web/*` 现有代码，确保 `v0.3.3` 所有状态机、Rollover、自更新与 UI v4 零回归；任何本地或跨机 Agent 会话可直接挂载 `h8o-busd mcp-serve` 与 `h8o-busd hook-check` 独立使用。
-2. **阶段二（Hub 宿主桥接与存量队列收敛）**：
-   - `h8o up` 与 `desktop/` 本地托管器按需拉起同机 `h8o-busd`；
-   - `h8o-hub` 启动一条后台 `WakeClaimLoop(host_id="orbit-hub")`，在 Task 创建/归档/取消与 Attempt 开始/结束时同步 `mailboxes` 状态，收到 `wake_ticket` 后复用既有 `followupTaskWithTrigger` 派发新一轮；
-   - 远端 `h8o-runner` 通过现有本机 Unix Socket 代理将 `hook-check` / `mcp-serve` 请求复用 Runner->Hub WSS 隧道转发（零新增开放端口）；
-   - 待稳定运行后，可将现行专用的 `child_parent_notifications`（[child_wakeup.go](../../internal/hub/child_wakeup.go)）与任务组共享 `board` 平滑收敛为 `busd` 的直达信箱与 `board:<root_task_id>` 主题。
+1. **阶段一（已落地：独立 Module 就位）**：
+   - 全部守护进程实现收敛在独立目录 `busd/`（`github.com/Hebi8/hebi8-Orbit/busd`），产出单二进制 `bin/h8o-busd`；与主仓库 `go.mod` 双向保持零 Go package import 耦合。
+2. **阶段二（当前已落地：Hub 宿主桥接、跨机零端口暴露与排队去重闭环）**：
+   - **同机 Sidecar 自动托管、父进程看护与崩溃重启隔离**：
+     - `h8o-busd up --parent-pid <pid> --instance-id <id>` 看护父进程（Unix 每 `2s` `syscall.Kill(pid, 0)` + 直接父进程变更检测；Windows 一次性 `OpenProcess(SYNCHRONIZE, ...)` 持有同一进程内核句柄 `WaitForSingleObject` 等待，彻底消除 PID 复用误判），防止宿主被 `SIGKILL` 时残留孤儿 `h8o-busd`；
+     - `h8o-hub` 通过 [bus_bridge.go](../../internal/hub/bus_bridge.go) 严格在 Standby Gate（`gate.Active()`）放行后的 `Server.StartMaintenance` 中自动托管同目录 `h8o-busd`（支持 `--bus-bin` / `--bus-socket` / `--bus-url` / `--bus-token` / `--disable-bus` 启动参数与 `hub.yaml` 对应字段）：Unix 走 `<DataDir>/busd/busd.sock`，Windows 走 loopback 随机端口 + Bearer Token，日志落 `<DataDir>/logs/busd.log`；托管拉起前清理/等待旧崩溃残留 Socket 并校验 `/v1/healthz` 的 `instance_id` 精确匹配新实例；主备 Hub 交接进入围栏时同步调用 `POST /v1/admin/fence` 冻结源端 `busd` 写入，再经 `GET /v1/admin/snapshot` 流式拉回一致的 `data/busd/bus.db` 纳入交接包（支持异机 `--bus-url`）；若交接失败回滚则同步解围栏，`WakeClaimLoop` 暂停而非退出协程立即自动恢复；`Server.Shutdown()`（含正常退出、主备降级 `Demoted` 与自更新重启）中优雅停止 `WakeClaimLoop` 并 `SIGTERM`（3s 后兜底 `Kill`）回收子进程。
+   - **跨机零端口暴露接入（`Runner Socket <-> Hub <-> busd`）**：
+     - `h8o-runner` 本机 Unix Socket 暴露 `/delegate/bus-{say,read,news,subscribe,schedule,hook-check}` 及只读别名 `/bus/hook-check`（请求上限 `4 MiB`，响应读取上限 `32 MiB`）：有 `X-Orbit-Delegate-Token` 时复用活跃 Attempt 强校验并注入权威 `callerTaskId`/`callerAttemptId`；真实 Agent `PostToolUse` Hook 子进程仅继承 `ORBIT_RUNNER_SOCK` 无 `ORBIT_DELEGATE_TOKEN` 时，`h8o bus hook-check` 自动携带 `cwd`（及可选 `ORBIT_TASK_ID`），由 Runner 在内存中按工作目录最长前缀严格匹配唯一活跃 Attempt（无匹配或歧义静默返空）；
+     - `plan` 等只读模式下放行 `bus-read`、`bus-news`、`bus-hook-check` 以及 `bus-subscribe`/`bus-schedule` 的 `action="list"`，拒绝其余写操作（`403`）；
+     - `h8o mcp-serve`（[internal/mcpserver](../../internal/mcpserver/server.go)）扩展至 **12 个工具**（既有 7 个 `orbit_*` 子会话/共享消息板工具 + 5 个 `bus_*` 工具），并在 Runner 的 `orbitBuiltinMCPTools` 中自动免弹窗放行（`bus_read` / `bus_news` 标为只读）；
+     - 除 `bus_read` 外，会话经 `/api/runner/delegate/*` 调用任何 `orbit_*` 或 `bus_*` 工具成功返回时，若调用方信箱经 Orbit Store 核对后存在有效未读直达消息，Hub 自动在顶层 JSON 附带 `"unread_direct"` 与 `"unread_hint"`；Hook 预览与提醒跨页扫描（`after_seq`）并立即精确标读清理已撤回/已派发的陈旧 `pending_input:*` 镜像（防超过 100 条撤回镜像遮蔽后续真实消息），同时实时取用编辑后的最新正文；
+     - Hub 认证路由暴露 `/api/v1/bus/{status,say,read,news,subscribe,ingest,rss,schedule}`，终端 CLI 新增 `h8o bus` 子命令组（会话内自动走本机 Runner Socket，会话外自动走 Hub REST；`h8o bus hook-check` 硬钳制 `<= 150ms` Fail-Open，`exit 0` + `0` 字节 stdout）。
+   - **会话生命周期同步、中途发言与排队去重闭环**：
+     - Orbit Task `tsk_...` 统一映射 `busd` 信箱 `task:<taskID>`（`host_kind="orbit"`, `host_id="orbit-hub"`），所有状态跃迁出口（含派发、终态、`ReconcileRunnerHello` 重连对账、Rollover `:seal`/`:renew` 全结算路径）统一通过按 `taskID` 串行化的 `BusBridge.SyncTaskFromStore` 从 SQLite 权威同步，彻底杜绝快速结束 Attempt 竞态回写卡死；父会话归档/恢复/删除同步级联整棵子会话树所有信箱；
+     - `bus_say(to="user")` 不进 `busd` 队列，直接向当前活跃 Attempt 写入 `EventACPMessageBatch`（`visibility="raw_acp"`, `source="bus_say"`）并广播；`bus_say(to="@parent" | "tsk_...")` 校验目标存在且未归档后投递 `busd` 并在发送方时间线写入 `EventDelegationSent`；
+     - 运行中会话收到普通文本排队追问（无 `steer` / 路由 / 模型 / 引用覆写）时，同步向 `busd` 投递镜像消息（`idempotency_key: "pending_input:" + inputID`, `meta: {"pending_input_id": inputID}`）：其唯一作用是让运行中回合通过 `hook-check` / `bus_read` 提前感知并消费排队输入（`ConsumePendingInputInTurn` 强校验当前 Attempt 活跃、未设置 `cancel_requested`、且未被 `tasks`/`attempts`/`task_rollover_state` 绑定为 Steer 目标）；用户删除/Steer 或原生队列消费派发排队项时，Hub 异步调用 `POST /v1/messages/ack` 精确标读对应 `pending_input:<inputID>` 镜像；**`WakeClaimLoop` 永不使用 `pending_input:*` 镜像发起 `followup`**（一律跳过并在 `AckWake(consume_items=true)` 中顺手清理），彻底消灭原生队列与 `WakeClaimLoop` 的双跑竞态；
+     - `WakeClaimLoop(host_id="orbit-hub")` 按 `taskID` 持有与 `bus_read` 共用的互斥锁，认领到期唤醒票后先调只读 `/v1/wake/inspect` 精确拉取本票真实直达消息与未消费 feed 条目（若已全部消费或仅含 `pending_input:*` 镜像则直接 `AckWake(consume_items=true)` 不发空唤醒；若目标 Task 刚启动活跃 Attempt 则同步 `presence="running"` 并 `NackWake` 留给活跃回合处理），再携带绑定到新 `attemptID` 的 `bus_wake:<ticket_id>` 原子幂等凭据调用 `followupTaskWithTrigger`（若未派发前因 `ERR_HEBI8_OPENING` 等失败走 `FailUndispatchedAttempt`，同一写事务回滚删除该 `bus_wake` 凭据确保 `NackWake` 后可重试），**仅在提交成功（2xx）后**调用 `AckWake(consume_items=true)` 原子标已读并按连续前缀推进订阅游标，提交失败则 `NackWake` 保持消息与游标完整无损。
+   - 后续演进：待稳定运行后，可将现行专用的 `child_parent_notifications`（[child_wakeup.go](../../internal/hub/child_wakeup.go)）与任务组共享 `board` 平滑收敛为 `busd` 的直达信箱与 `board:<root_task_id>` 主题。
 
 ### 6.2 构建、跨平台发布与 Fleet 自更新联动
 
-- **构建联动（阶段一已落地）**：根目录 [Makefile](../../Makefile) 提供独立非侵入目标 `build-bus`（`CGO_ENABLED=0` 静态构建）、`test-bus`（在宿主 Go 竞态检测下运行 `go vet ./... && go test -race -count=1 ./...`），并在 `build-all` 中跨平台静态产出 `linux-amd64/h8o-busd`、`darwin-arm64/h8o-busd` 与 `windows-amd64/h8o-busd.exe`。
-- **生命周期与自更新分阶段边界**：
-  - **阶段一（当前已实现）**：启动时一次性解析 `os.Executable()` + `filepath.EvalSymlinks` 固化真实二进制路径；收到退出信号（`SIGINT`/`SIGTERM`）时按严格顺序取消根请求 `ctx` -> 关闭监听（`UnixListener.Close()` 自动单次 unlink 套接字）-> 排空后台调度器/RSS 轮询器与全部在途 HTTP Handler `WaitGroup` -> 关闭 SQLite WAL，确保绝不残留孤儿句柄或损坏 WAL。
-  - **阶段二（接入 Fleet 自更新协议时补齐）**：与 [fleet-update.md](./fleet-update.md) 联动的自更新重启契约（包括 Linux `systemd` 下 `INVOCATION_ID != ""` 退出码 `75` 触发 `Restart=on-failure`、macOS `launchd` 退出码 `0` 及交互式自重启）将在阶段二随 Hub/Runner 宿主托管一并接入。
+- **构建、CI 与发布（阶段二已全链路打通）**：
+  - 根目录 [Makefile](../../Makefile) 的 `build`、`build-bus`、`build-all` 均以 `CGO_ENABLED=0` 静态构建 `h8o-busd`；`test-bus` 纳入 [ci.yml](../../.github/workflows/ci.yml) 与 [release.yml](../../.github/workflows/release.yml) 验证门禁；
+  - [release.yml](../../.github/workflows/release.yml) 在 Unix Release 归档（`linux/darwin × amd64/arm64`）与 [scripts/package-mac-app.sh](../../scripts/package-mac-app.sh) 在 macOS `hebi8-Orbit.app/Contents/Resources/bin/h8o-busd` 中同步打包并签名 `h8o-busd`。
+- **Fleet 自更新联动（阶段二已落地）**：
+  - `h8o-busd` 启动时固化 canonical 可执行文件路径，收到 `SIGTERM` / `SIGINT` 或父进程消失后有序关闭监听、排空在途请求并安全关库；
+  - [internal/updater/updater.go](../../internal/updater/updater.go) 提供 `ArchiveContainsBinary` 与支持首次增量安装新伴随二进制的原子 `InstallBinaries`（失败回滚时同步清理新建文件）；
+  - `h8o-hub`（[internal/hub/updater.go](../../internal/hub/updater.go)）与 `h8o-runner`（[internal/runner/updater.go](../../internal/runner/updater.go)）在 `self_update` 检测到新版发布包包含 `h8o-busd` 时自动将其原子替换/安装到同目录，随 `h8o-hub` 重启无缝切至新版 `h8o-busd`；同时在正式版 `h8o-hub` 首次跨代升级启动且同目录缺少 `h8o-busd` 时提供后台 SHA-256 校验自愈补装并自动拉起 `BusBridge`；[scripts/install.sh](../../scripts/install.sh) `--all` 同步安装 `h8o-busd`。对不含 `h8o-busd` 的旧归档或单测归档则向后兼容跳过。
 
 ### 6.3 与规划中「Orbit 内嵌 Terminal」的正交分工
 

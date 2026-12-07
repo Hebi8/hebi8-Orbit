@@ -44,6 +44,12 @@ echo "==> Building pure-Go desktop client + bundled runtime (darwin/arm64, versi
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/Resources/bin/h8o-hub" ./cmd/h8o-hub
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/Resources/bin/h8o-runner" ./cmd/h8o-runner
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/Resources/bin/h8o" ./cmd/h8o
+BUSD_OUT="${APP_DIR}/Contents/Resources/bin/h8o-busd"
+[[ "$BUSD_OUT" != /* ]] && BUSD_OUT="../${BUSD_OUT}"
+(
+  cd busd
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "$BUSD_OUT" ./cmd/h8o-busd
+)
 cp "assets/icons/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
@@ -125,6 +131,7 @@ if [[ -n "${APPLE_CERTIFICATE_P12:-}" ]]; then
     "${APP_DIR}/Contents/Resources/bin/h8o-hub" \
     "${APP_DIR}/Contents/Resources/bin/h8o-runner" \
     "${APP_DIR}/Contents/Resources/bin/h8o" \
+    "${APP_DIR}/Contents/Resources/bin/h8o-busd" \
     "${APP_DIR}/Contents/MacOS/h8o-client"; do
     codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" "$bin"
   done

@@ -3381,6 +3381,130 @@ type hubDelegateBoardPostPayload struct {
 	TargetMention   string `json:"targetMention,omitempty"`
 }
 
+type localDelegateBusSayInput struct {
+	To             string `json:"to"`
+	Body           string `json:"body"`
+	ReplyTo        string `json:"reply_to,omitempty"`
+	Priority       string `json:"priority,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
+type hubDelegateBusSayPayload struct {
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	To              string `json:"to"`
+	Body            string `json:"body"`
+	ReplyTo         string `json:"reply_to,omitempty"`
+	Priority        string `json:"priority,omitempty"`
+	IdempotencyKey  string `json:"idempotency_key,omitempty"`
+}
+
+type localDelegateBusReadInput struct {
+	Limit       int  `json:"limit,omitempty"`
+	IncludeRead bool `json:"include_read,omitempty"`
+}
+
+type hubDelegateBusReadPayload struct {
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	Limit           int    `json:"limit,omitempty"`
+	IncludeRead     bool   `json:"include_read,omitempty"`
+}
+
+type localDelegateBusNewsInput struct {
+	TopicID string `json:"topic_id,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+	Peek    bool   `json:"peek,omitempty"`
+}
+
+type hubDelegateBusNewsPayload struct {
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	TopicID         string `json:"topic_id,omitempty"`
+	Limit           int    `json:"limit,omitempty"`
+	Peek            bool   `json:"peek,omitempty"`
+}
+
+type localDelegateBusSubscribeInput struct {
+	Action          string `json:"action"`
+	TopicID         string `json:"topic_id,omitempty"`
+	TopicKind       string `json:"topic_kind,omitempty"`
+	FeedURL         string `json:"feed_url,omitempty"`
+	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
+	WakeMode        string `json:"wake_mode,omitempty"`
+	WakeFilter      string `json:"wake_filter,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	URL             string `json:"url,omitempty"`
+	Severity        string `json:"severity,omitempty"`
+	DedupKey        string `json:"dedup_key,omitempty"`
+}
+
+type hubDelegateBusSubscribePayload struct {
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	Action          string `json:"action"`
+	TopicID         string `json:"topic_id,omitempty"`
+	TopicKind       string `json:"topic_kind,omitempty"`
+	FeedURL         string `json:"feed_url,omitempty"`
+	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
+	WakeMode        string `json:"wake_mode,omitempty"`
+	WakeFilter      string `json:"wake_filter,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	URL             string `json:"url,omitempty"`
+	Severity        string `json:"severity,omitempty"`
+	DedupKey        string `json:"dedup_key,omitempty"`
+}
+
+type localDelegateBusScheduleInput struct {
+	Action      string `json:"action"`
+	ScheduleID  string `json:"schedule_id,omitempty"`
+	TargetKind  string `json:"target_kind,omitempty"`
+	TargetID    string `json:"target_id,omitempty"`
+	RuleKind    string `json:"rule_kind,omitempty"`
+	DelaySec    *int   `json:"delay_sec,omitempty"`
+	RunAt       string `json:"run_at,omitempty"`
+	IntervalSec *int   `json:"interval_sec,omitempty"`
+	CronExpr    string `json:"cron_expr,omitempty"`
+	Timezone    string `json:"timezone,omitempty"`
+	Priority    string `json:"priority,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Body        string `json:"body,omitempty"`
+	MaxRuns     int    `json:"max_runs,omitempty"`
+}
+
+type hubDelegateBusSchedulePayload struct {
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	Action          string `json:"action"`
+	ScheduleID      string `json:"schedule_id,omitempty"`
+	TargetKind      string `json:"target_kind,omitempty"`
+	TargetID        string `json:"target_id,omitempty"`
+	RuleKind        string `json:"rule_kind,omitempty"`
+	DelaySec        *int   `json:"delay_sec,omitempty"`
+	RunAt           string `json:"run_at,omitempty"`
+	IntervalSec     *int   `json:"interval_sec,omitempty"`
+	CronExpr        string `json:"cron_expr,omitempty"`
+	Timezone        string `json:"timezone,omitempty"`
+	Priority        string `json:"priority,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Body            string `json:"body,omitempty"`
+	MaxRuns         int    `json:"max_runs,omitempty"`
+}
+
+type localDelegateBusHookCheckInput struct {
+	Peek   bool   `json:"peek,omitempty"`
+	CWD    string `json:"cwd,omitempty"`
+	TaskID string `json:"taskId,omitempty"`
+}
+
+type hubDelegateBusHookCheckPayload struct {
+	CallerTaskID    string `json:"callerTaskId"`
+	CallerAttemptID string `json:"callerAttemptId"`
+	Peek            bool   `json:"peek,omitempty"`
+}
+
 func decodeStrictLocalDelegateJSON(rawBody []byte, dst any) error {
 	trimmed := bytes.TrimSpace(rawBody)
 	if len(trimmed) == 0 {
@@ -3441,6 +3565,11 @@ func rejectDuplicateTopLevelJSONKeys(raw []byte) error {
 func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken string, rawBody []byte) (int, []byte, error) {
 	delegateToken = strings.TrimSpace(delegateToken)
 	if delegateToken == "" {
+		// Allow read-only PostToolUse hook probe without X-Orbit-Delegate-Token by matching
+		// the caller's working directory (or ORBIT_TASK_ID) to a unique active attempt in Runner memory.
+		if action == "bus-hook-check" {
+			return r.handleTokenlessBusHookCheck(ctx, rawBody)
+		}
 		return http.StatusUnauthorized, nil, errors.New("missing X-Orbit-Delegate-Token")
 	}
 	r.mu.Lock()
@@ -3486,7 +3615,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	if effectiveMode == "" {
 		effectiveMode = desiredMode
 	}
-	if (action == "spawn" || action == "send" || action == "cancel" || action == "board-post") && isReadOnlySessionMode(effectiveMode) {
+	if (action == "spawn" || action == "send" || action == "cancel" || action == "board-post" || action == "bus-say") && isReadOnlySessionMode(effectiveMode) {
 		return http.StatusForbidden, nil, fmt.Errorf("delegate action %q is forbidden in %s mode", action, effectiveMode)
 	}
 
@@ -3590,6 +3719,103 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			Body:            in.Body,
 			TargetMention:   in.TargetMention,
 		}
+	case "bus-say":
+		var in localDelegateBusSayInput
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-say JSON: %w", err)
+		}
+		upstreamPayload = hubDelegateBusSayPayload{
+			CallerTaskID:    snap.TaskID,
+			CallerAttemptID: snap.AttemptID,
+			To:              in.To,
+			Body:            in.Body,
+			ReplyTo:         in.ReplyTo,
+			Priority:        in.Priority,
+			IdempotencyKey:  in.IdempotencyKey,
+		}
+	case "bus-read":
+		var in localDelegateBusReadInput
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-read JSON: %w", err)
+		}
+		upstreamPayload = hubDelegateBusReadPayload{
+			CallerTaskID:    snap.TaskID,
+			CallerAttemptID: snap.AttemptID,
+			Limit:           in.Limit,
+			IncludeRead:     in.IncludeRead,
+		}
+	case "bus-news":
+		var in localDelegateBusNewsInput
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-news JSON: %w", err)
+		}
+		upstreamPayload = hubDelegateBusNewsPayload{
+			CallerTaskID:    snap.TaskID,
+			CallerAttemptID: snap.AttemptID,
+			TopicID:         in.TopicID,
+			Limit:           in.Limit,
+			Peek:            in.Peek,
+		}
+	case "bus-subscribe":
+		var in localDelegateBusSubscribeInput
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-subscribe JSON: %w", err)
+		}
+		if isReadOnlySessionMode(effectiveMode) && strings.TrimSpace(in.Action) != "list" {
+			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q (action=%q) is forbidden in %s mode", action, in.Action, effectiveMode)
+		}
+		upstreamPayload = hubDelegateBusSubscribePayload{
+			CallerTaskID:    snap.TaskID,
+			CallerAttemptID: snap.AttemptID,
+			Action:          in.Action,
+			TopicID:         in.TopicID,
+			TopicKind:       in.TopicKind,
+			FeedURL:         in.FeedURL,
+			PollIntervalSec: in.PollIntervalSec,
+			WakeMode:        in.WakeMode,
+			WakeFilter:      in.WakeFilter,
+			Title:           in.Title,
+			Summary:         in.Summary,
+			URL:             in.URL,
+			Severity:        in.Severity,
+			DedupKey:        in.DedupKey,
+		}
+	case "bus-schedule":
+		var in localDelegateBusScheduleInput
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-schedule JSON: %w", err)
+		}
+		if isReadOnlySessionMode(effectiveMode) && strings.TrimSpace(in.Action) != "list" {
+			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q (action=%q) is forbidden in %s mode", action, in.Action, effectiveMode)
+		}
+		upstreamPayload = hubDelegateBusSchedulePayload{
+			CallerTaskID:    snap.TaskID,
+			CallerAttemptID: snap.AttemptID,
+			Action:          in.Action,
+			ScheduleID:      in.ScheduleID,
+			TargetKind:      in.TargetKind,
+			TargetID:        in.TargetID,
+			RuleKind:        in.RuleKind,
+			DelaySec:        in.DelaySec,
+			RunAt:           in.RunAt,
+			IntervalSec:     in.IntervalSec,
+			CronExpr:        in.CronExpr,
+			Timezone:        in.Timezone,
+			Priority:        in.Priority,
+			Title:           in.Title,
+			Body:            in.Body,
+			MaxRuns:         in.MaxRuns,
+		}
+	case "bus-hook-check":
+		var in localDelegateBusHookCheckInput
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-hook-check JSON: %w", err)
+		}
+		upstreamPayload = hubDelegateBusHookCheckPayload{
+			CallerTaskID:    snap.TaskID,
+			CallerAttemptID: snap.AttemptID,
+			Peek:            in.Peek,
+		}
 	default:
 		return http.StatusNotFound, nil, fmt.Errorf("unknown delegate action %q", action)
 	}
@@ -3614,11 +3840,138 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		return http.StatusBadGateway, nil, fmt.Errorf("forward delegate %s to hub: %w", action, err)
 	}
 	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return http.StatusBadGateway, nil, fmt.Errorf("read hub delegate response: %w", err)
 	}
 	return resp.StatusCode, respBytes, nil
+}
+
+// handleTokenlessBusHookCheck serves read-only PostToolUse unread probes spawned inside
+// agent subprocesses that inherit ORBIT_RUNNER_SOCK but not MCP-scoped ORBIT_DELEGATE_TOKEN.
+// Matches a unique active attempt by worktree CWD (longest prefix, rejecting ambiguity) or taskId.
+// Fails open with empty should_remind=false when no unique active attempt matches.
+func (r *Runner) handleTokenlessBusHookCheck(ctx context.Context, rawBody []byte) (int, []byte, error) {
+	var in localDelegateBusHookCheckInput
+	if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+		return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-hook-check JSON: %w", err)
+	}
+	emptyResp := []byte(`{"should_remind":false,"unread_count":0}`)
+
+	if strings.TrimSpace(r.currentHubHTTPURL()) == "" {
+		return http.StatusOK, emptyResp, nil
+	}
+	taskID, attemptID, ok := r.findUniqueActiveAttemptForHookCheck(in.CWD, in.TaskID)
+	if !ok {
+		return http.StatusOK, emptyResp, nil
+	}
+	forwarded, err := json.Marshal(hubDelegateBusHookCheckPayload{
+		CallerTaskID:    taskID,
+		CallerAttemptID: attemptID,
+		Peek:            in.Peek,
+	})
+	if err != nil {
+		return http.StatusInternalServerError, nil, err
+	}
+	targetURL := strings.TrimRight(r.currentHubHTTPURL(), "/") + "/api/runner/delegate/bus-hook-check"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(forwarded))
+	if err != nil {
+		return http.StatusInternalServerError, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Orbit-Machine-Id", r.cfg.MachineID)
+	if tok := strings.TrimSpace(r.cfg.BearerToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return http.StatusBadGateway, nil, fmt.Errorf("forward tokenless bus-hook-check to hub: %w", err)
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return http.StatusBadGateway, nil, fmt.Errorf("read hub bus-hook-check response: %w", err)
+	}
+	return resp.StatusCode, respBytes, nil
+}
+
+func (r *Runner) findUniqueActiveAttemptForHookCheck(rawCWD, rawTaskID string) (taskID, attemptID string, ok bool) {
+	type activeInfo struct {
+		taskID    string
+		attemptID string
+		wt        string
+	}
+	r.mu.Lock()
+	var active []activeInfo
+	for _, a := range r.attempts {
+		a.mu.Lock()
+		isActive := !a.finalized && slices.Contains(protocol.ActiveAttemptStates, a.state)
+		wt := a.worktreePath
+		tid := a.dispatch.TaskID
+		aid := a.dispatch.AttemptID
+		a.mu.Unlock()
+		if !isActive || tid == "" || aid == "" {
+			continue
+		}
+		active = append(active, activeInfo{taskID: tid, attemptID: aid, wt: wt})
+	}
+	r.mu.Unlock()
+
+	if len(active) == 0 {
+		return "", "", false
+	}
+
+	reqTaskID := strings.TrimSpace(rawTaskID)
+	if reqTaskID != "" {
+		var matched *activeInfo
+		for i := range active {
+			if active[i].taskID == reqTaskID {
+				if matched != nil {
+					return "", "", false // ambiguous
+				}
+				matched = &active[i]
+			}
+		}
+		if matched != nil {
+			return matched.taskID, matched.attemptID, true
+		}
+	}
+
+	cwd := strings.TrimSpace(rawCWD)
+	if cwd == "" {
+		return "", "", false
+	}
+	if realCWD, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = realCWD
+	}
+	cwd = filepath.Clean(cwd)
+
+	var best *activeInfo
+	bestLen := -1
+	ambiguous := false
+	for i := range active {
+		wt := strings.TrimSpace(active[i].wt)
+		if wt == "" {
+			continue
+		}
+		if realWT, err := filepath.EvalSymlinks(wt); err == nil {
+			wt = realWT
+		}
+		wt = filepath.Clean(wt)
+		if cwd == wt || strings.HasPrefix(cwd, wt+string(filepath.Separator)) {
+			if len(wt) > bestLen {
+				best = &active[i]
+				bestLen = len(wt)
+				ambiguous = false
+			} else if len(wt) == bestLen {
+				ambiguous = true
+			}
+		}
+	}
+	if best == nil || ambiguous {
+		return "", "", false
+	}
+	return best.taskID, best.attemptID, true
 }
 
 func (r *Runner) armSwarmIdleTimer(att *attemptContext, slot *sessionSlot) {
@@ -5221,10 +5574,19 @@ var orbitBuiltinMCPTools = map[string]bool{
 	"orbit_cancel_child":  true,
 	"orbit_board_read":    true,
 	"orbit_board_post":    true,
+	"bus_say":             true,
+	"bus_read":            true,
+	"bus_news":            true,
+	"bus_subscribe":       true,
+	"bus_schedule":        true,
 }
 
 func isReadOnlyOrbitMCPTool(canonical string) bool {
-	return canonical == "orbit_list_children" || canonical == "orbit_read_child" || canonical == "orbit_board_read"
+	return canonical == "orbit_list_children" ||
+		canonical == "orbit_read_child" ||
+		canonical == "orbit_board_read" ||
+		canonical == "bus_read" ||
+		canonical == "bus_news"
 }
 
 // matchOrbitBuiltinMCPTool recognizes ONLY Orbit's 5 first-party stdio MCP delegation tools

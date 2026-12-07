@@ -94,6 +94,13 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_topic_active
 CREATE INDEX IF NOT EXISTS idx_subscriptions_mailbox_active
 	ON subscriptions(mailbox_id, active);
 
+CREATE TABLE IF NOT EXISTS subscription_consumed_items (
+	mailbox_id TEXT NOT NULL,
+	topic_id   TEXT NOT NULL,
+	item_seq   INTEGER NOT NULL,
+	PRIMARY KEY (mailbox_id, topic_id, item_seq)
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
 	schedule_id      TEXT PRIMARY KEY,
 	owner_mailbox_id TEXT,

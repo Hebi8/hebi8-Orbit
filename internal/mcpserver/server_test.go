@@ -34,7 +34,10 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	})
 
 	mux := http.NewServeMux()
-	for _, action := range []string{"spawn", "list", "send", "read", "cancel", "board-read", "board-post"} {
+	for _, action := range []string{
+		"spawn", "list", "send", "read", "cancel", "board-read", "board-post",
+		"bus-say", "bus-read", "bus-news", "bus-subscribe", "bus-schedule",
+	} {
 		act := action
 		mux.HandleFunc("/delegate/"+act, func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("X-Orbit-Delegate-Token") != "tok-secret-123" {
@@ -75,7 +78,12 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"orbit_cancel_child","arguments":{"child_task_id":"tsk_c1","reason":"done"}}}`,
 		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"orbit_board_read","arguments":{"limit":25,"before_seq":100}}}`,
 		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"orbit_board_post","arguments":{"body":"API contract ready","target_mention":"@parent"}}}`,
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Progress update","priority":"urgent","idempotency_key":"k1"}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":15,"include_read":true}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"webhook:ci","limit":10,"peek":true}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"bus_subscribe","arguments":{"action":"subscribe","topic_id":"webhook:ci","wake_mode":"match","wake_filter":"failed"}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"bus_schedule","arguments":{"action":"create","rule_kind":"once","delay_sec":30,"body":"Check deploy"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{}}}`,
 	}
 
 	var stdoutBuf bytes.Buffer
@@ -85,9 +93,9 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(stdoutBuf.String()), "\n")
-	// 12 requests minus 1 notification = 11 responses
-	if len(lines) != 11 {
-		t.Fatalf("expected 11 JSON-RPC responses, got %d:\n%s", len(lines), stdoutBuf.String())
+	// 17 requests minus 1 notification = 16 responses
+	if len(lines) != 16 {
+		t.Fatalf("expected 16 JSON-RPC responses, got %d:\n%s", len(lines), stdoutBuf.String())
 	}
 
 	// Verify initialize (id=1)
@@ -99,7 +107,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		t.Fatalf("bad initialize response: %s", lines[0])
 	}
 
-	// Verify tools/list (id=3) has strictly 7 tools (5 child delegation + 2 shared board tools)
+	// Verify tools/list (id=3) has 12 tools (7 Orbit sub-session/board + 5 Session Bus tools)
 	var listResp struct {
 		ID     int `json:"id"`
 		Result struct {
@@ -109,8 +117,8 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[2]), &listResp); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 7 {
-		t.Fatalf("expected strictly 7 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 12 {
+		t.Fatalf("expected 12 tools, got %d", len(listResp.Result.Tools))
 	}
 	wantNames := []string{
 		"orbit_spawn_child",
@@ -120,6 +128,11 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		"orbit_cancel_child",
 		"orbit_board_read",
 		"orbit_board_post",
+		"bus_say",
+		"bus_read",
+		"bus_news",
+		"bus_subscribe",
+		"bus_schedule",
 	}
 	for i, w := range wantNames {
 		if listResp.Result.Tools[i].Name != w {
@@ -162,16 +175,31 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if seenCalls["board-post"]["body"] != "API contract ready" || seenCalls["board-post"]["targetMention"] != "@parent" {
 		t.Fatalf("unexpected board-post call payload: %+v", seenCalls["board-post"])
 	}
+	if seenCalls["bus-say"]["to"] != "user" || seenCalls["bus-say"]["body"] != "Progress update" || seenCalls["bus-say"]["priority"] != "urgent" {
+		t.Fatalf("unexpected bus-say call payload: %+v", seenCalls["bus-say"])
+	}
+	if seenCalls["bus-read"]["limit"] != float64(15) || seenCalls["bus-read"]["include_read"] != true {
+		t.Fatalf("unexpected bus-read call payload: %+v", seenCalls["bus-read"])
+	}
+	if seenCalls["bus-news"]["topic_id"] != "webhook:ci" || seenCalls["bus-news"]["limit"] != float64(10) || seenCalls["bus-news"]["peek"] != true {
+		t.Fatalf("unexpected bus-news call payload: %+v", seenCalls["bus-news"])
+	}
+	if seenCalls["bus-subscribe"]["action"] != "subscribe" || seenCalls["bus-subscribe"]["topic_id"] != "webhook:ci" || seenCalls["bus-subscribe"]["wake_mode"] != "match" {
+		t.Fatalf("unexpected bus-subscribe call payload: %+v", seenCalls["bus-subscribe"])
+	}
+	if seenCalls["bus-schedule"]["action"] != "create" || seenCalls["bus-schedule"]["rule_kind"] != "once" || seenCalls["bus-schedule"]["delay_sec"] != float64(30) {
+		t.Fatalf("unexpected bus-schedule call payload: %+v", seenCalls["bus-schedule"])
+	}
 
-	// Verify id=11 (missing goal) returned isError=true without crashing
+	// Verify id=16 (missing goal) returned isError=true without crashing
 	var errToolResp struct {
 		ID     int `json:"id"`
 		Result struct {
 			IsError bool `json:"isError"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[10]), &errToolResp); err != nil || !errToolResp.Result.IsError {
-		t.Fatalf("expected isError=true for missing goal, got: %s", lines[10])
+	if err := json.Unmarshal([]byte(lines[15]), &errToolResp); err != nil || !errToolResp.Result.IsError {
+		t.Fatalf("expected isError=true for missing goal, got: %s", lines[15])
 	}
 }
 

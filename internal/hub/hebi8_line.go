@@ -611,6 +611,7 @@ func (s *Server) ensureHebi8MainTask(ctx context.Context) (protocol.TaskSummary,
 	}
 	if ev != nil {
 		s.broker.Broadcast(*ev)
+		s.syncBusTaskPresenceFromStore(ctx, task.TaskID)
 	}
 	return task, nil
 }

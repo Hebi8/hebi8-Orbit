@@ -184,13 +184,11 @@ func (s *Server) maybeTouchClientToken(tokenID string) {
 	s.clientLastTouch[tokenID] = now
 	s.clientTouchMu.Unlock()
 
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.startBG(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.store.TouchClientTokenLastUsed(ctx, tokenID)
-	}()
+	})
 }
 
 func (s *Server) authenticate(r *http.Request) (string, authKind, string, string, bool) {

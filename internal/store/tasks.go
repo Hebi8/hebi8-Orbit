@@ -1542,6 +1542,9 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		`, errorCode, errorDetail, now, att.AttemptID); err != nil {
 			return err
 		}
+		if err := deleteBusWakeReceiptsForAttemptTx(ctx, tx, att.AttemptID); err != nil {
+			return err
+		}
 		if att.TriggerKind.IsInternalRollover() {
 			if att.TriggerKind == protocol.TriggerRolloverSeal {
 				if _, err := tx.ExecContext(ctx, `
@@ -2447,7 +2450,15 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 // dismissing open inbox items, deactivating ryugi_bindings, and emitting task.archived.
 // Returns ErrTaskActive if the task or any subtask currently has an active attempt.
 func (s *Store) ArchiveTask(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, *protocol.EventRecord, error) {
+	task, _, ev, err := s.ArchiveTaskWithTree(ctx, taskID, actorID)
+	return task, ev, err
+}
+
+// ArchiveTaskWithTree archives a task and its entire descendant tree in one transaction,
+// also returning all affected task IDs (parent + descendants) for downstream sidecar sync.
+func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, []string, *protocol.EventRecord, error) {
 	var out protocol.TaskSummary
+	var affectedIDs []string
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
 	if actorID == "" {
@@ -2469,6 +2480,7 @@ func (s *Store) ArchiveTask(ctx context.Context, taskID, actorID string) (protoc
 		if err != nil {
 			return err
 		}
+		affectedIDs = allIDs
 		ph := sqlPlaceholders(len(allIDs))
 		idArgs := toAnySlice(allIDs)
 
@@ -2551,13 +2563,21 @@ func (s *Store) ArchiveTask(ctx context.Context, taskID, actorID string) (protoc
 		out = task
 		return nil
 	})
-	return out, emitted, err
+	return out, affectedIDs, emitted, err
 }
 
 // UnarchiveTask restores an archived task and its subtasks, reactivating ryugi_bindings
 // whose frozen_project_dir still exists on disk, and emits task.unarchived.
 func (s *Store) UnarchiveTask(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, *protocol.EventRecord, error) {
+	task, _, ev, err := s.UnarchiveTaskWithTree(ctx, taskID, actorID)
+	return task, ev, err
+}
+
+// UnarchiveTaskWithTree restores an archived task and its entire descendant tree in one transaction,
+// also returning all affected task IDs for downstream sidecar sync.
+func (s *Store) UnarchiveTaskWithTree(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, []string, *protocol.EventRecord, error) {
 	var out protocol.TaskSummary
+	var affectedIDs []string
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
 	if actorID == "" {
@@ -2577,6 +2597,7 @@ func (s *Store) UnarchiveTask(ctx context.Context, taskID, actorID string) (prot
 		if err != nil {
 			return err
 		}
+		affectedIDs = allIDs
 		ph := sqlPlaceholders(len(allIDs))
 		idArgs := toAnySlice(allIDs)
 
@@ -2646,7 +2667,7 @@ func (s *Store) UnarchiveTask(ctx context.Context, taskID, actorID string) (prot
 		out = task
 		return nil
 	})
-	return out, emitted, err
+	return out, affectedIDs, emitted, err
 }
 
 // DeleteTask permanently deletes a task and all its subtasks across all 12 dependent child tables
@@ -2654,8 +2675,16 @@ func (s *Store) UnarchiveTask(ctx context.Context, taskID, actorID string) (prot
 // a deduplicated list of deleted deliveryIDs (so Hub cleans up only under its own dataDir/deliveries/),
 // and the emitted task.deleted event. Symmetrically decrements delivery_blobs.ref_count for removed deliveries.
 func (s *Store) DeleteTask(ctx context.Context, taskID, actorID string) (string, []string, *protocol.EventRecord, error) {
+	projID, dlvIDs, _, ev, err := s.DeleteTaskWithTree(ctx, taskID, actorID)
+	return projID, dlvIDs, ev, err
+}
+
+// DeleteTaskWithTree permanently deletes a task and its descendant tree in one transaction,
+// also returning all deleted task IDs (parent + descendants) for downstream sidecar sync.
+func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) (string, []string, []string, *protocol.EventRecord, error) {
 	var projectID string
 	var deliveryIDs []string
+	var deletedIDs []string
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
 	if actorID == "" {
@@ -2674,6 +2703,7 @@ func (s *Store) DeleteTask(ctx context.Context, taskID, actorID string) (string,
 		if err != nil {
 			return err
 		}
+		deletedIDs = allIDs
 		ph := sqlPlaceholders(len(allIDs))
 		idArgs := toAnySlice(allIDs)
 
@@ -2892,5 +2922,5 @@ func (s *Store) DeleteTask(ctx context.Context, taskID, actorID string) (string,
 		emitted = &ev
 		return nil
 	})
-	return projectID, deliveryIDs, emitted, err
+	return projectID, deliveryIDs, deletedIDs, emitted, err
 }

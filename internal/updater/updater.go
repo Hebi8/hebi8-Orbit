@@ -749,6 +749,58 @@ func addEntry(entries map[string][]byte, name string, r io.Reader, size int64) e
 	return nil
 }
 
+// ArchiveContainsBinary reports whether a verified .tar.gz or .zip release archive
+// contains a regular file whose base name matches binName.
+func ArchiveContainsBinary(data []byte, assetName, binName string) bool {
+	binName = strings.TrimSpace(binName)
+	if binName == "" || len(data) == 0 {
+		return false
+	}
+	if strings.HasSuffix(assetName, ".tar.gz") {
+		gz, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return false
+		}
+		defer gz.Close()
+		tr := tar.NewReader(gz)
+		for {
+			h, err := tr.Next()
+			if err != nil {
+				return false
+			}
+			if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+				continue
+			}
+			clean := filepath.Clean(filepath.FromSlash(h.Name))
+			if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if filepath.Base(clean) == binName {
+				return true
+			}
+		}
+	}
+	if strings.HasSuffix(assetName, ".zip") {
+		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return false
+		}
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			clean := filepath.Clean(filepath.FromSlash(f.Name))
+			if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if filepath.Base(clean) == binName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func InstallBinaries(data []byte, assetName, dir string, names ...string) error {
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -766,8 +818,9 @@ func InstallBinaries(data []byte, assetName, dir string, names ...string) error 
 		return e
 	}
 	type binary struct {
-		path string
-		data []byte
+		path    string
+		data    []byte
+		existed bool
 	}
 	var binaries []binary
 	for _, name := range names {
@@ -786,27 +839,61 @@ func InstallBinaries(data []byte, assetName, dir string, names ...string) error 
 			return e
 		}
 		targetPath := filepath.Join(realDir, name)
+		existed := true
 		info, err := os.Lstat(targetPath)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			existed = false
+		} else if err != nil {
 			return err
-		}
-		if !info.Mode().IsRegular() {
+		} else if !info.Mode().IsRegular() {
 			return fmt.Errorf("installed binary %s is not a regular file", name)
 		}
-		binaries = append(binaries, binary{targetPath, b})
+		binaries = append(binaries, binary{path: targetPath, data: b, existed: existed})
 	}
-	var installed []string
+	var installed []binary
 	for _, item := range binaries {
-		if err := Replace(item.path, item.data); err != nil {
-			for i := len(installed) - 1; i >= 0; i-- {
-				_ = os.Remove(installed[i])
-				_ = os.Rename(installed[i]+".bak", installed[i])
-			}
-			return err
+		var opErr error
+		if item.existed {
+			opErr = Replace(item.path, item.data)
+		} else {
+			opErr = installNewBinary(item.path, item.data)
 		}
-		installed = append(installed, item.path)
+		if opErr != nil {
+			for i := len(installed) - 1; i >= 0; i-- {
+				_ = os.Remove(installed[i].path)
+				if installed[i].existed {
+					_ = os.Rename(installed[i].path+".bak", installed[i].path)
+				}
+			}
+			return opErr
+		}
+		installed = append(installed, item)
 	}
 	return nil
+}
+
+func installNewBinary(targetPath string, data []byte) error {
+	tmp, e := os.CreateTemp(filepath.Dir(targetPath), ".h8o-new-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(tmp.Name())
+	if e = tmp.Chmod(0o755); e != nil {
+		tmp.Close()
+		return e
+	}
+	if _, e = tmp.Write(data); e != nil {
+		tmp.Close()
+		return e
+	}
+	if e = tmp.Sync(); e != nil {
+		tmp.Close()
+		return e
+	}
+	if e = tmp.Close(); e != nil {
+		return e
+	}
+	return os.Rename(tmp.Name(), targetPath)
 }
 
 func Replace(targetPath string, data []byte) error {

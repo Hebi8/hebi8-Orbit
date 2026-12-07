@@ -1,0 +1,1803 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
+)
+
+const (
+	busOrbitHostKind     = "orbit"
+	busOrbitHostID       = "orbit-hub"
+	busMaxResponseBytes  = 32 << 20
+	busHealthWaitTimeout = 5 * time.Second
+	busStopGraceTimeout  = 3 * time.Second
+	busClaimWaitMs       = int64(20000)
+	busClaimLeaseMs      = int64(30000)
+)
+
+var (
+	errBusUnavailable = errors.New("session bus daemon is not enabled or unavailable")
+)
+
+// busAPIError wraps a non-2xx JSON error returned by h8o-busd.
+type busAPIError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *busAPIError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("busd HTTP %d", e.StatusCode)
+}
+
+// --- Standalone h8o-busd REST DTOs (zero Go import coupling with busd/) ---
+
+type busHealthResponse struct {
+	Status     string `json:"status"`
+	DBRW       string `json:"db_rw"`
+	DBRO       string `json:"db_ro"`
+	PID        int    `json:"pid,omitempty"`
+	InstanceID string `json:"instance_id,omitempty"`
+	Fenced     bool   `json:"fenced,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type busMailbox struct {
+	MailboxID        string `json:"mailbox_id"`
+	Title            string `json:"title"`
+	HostKind         string `json:"host_kind"`
+	HostID           string `json:"host_id"`
+	MachineID        string `json:"machine_id"`
+	Presence         string `json:"presence"`
+	Lifecycle        string `json:"lifecycle"`
+	WakePolicy       string `json:"wake_policy"`
+	DebounceMs       int64  `json:"debounce_ms"`
+	RemindCooldownMs int64  `json:"remind_cooldown_ms"`
+	LastRemindedAt   int64  `json:"last_reminded_at"`
+	CreatedAt        int64  `json:"created_at"`
+	UpdatedAt        int64  `json:"updated_at"`
+	ClosedAt         *int64 `json:"closed_at,omitempty"`
+}
+
+type busUpsertMailboxRequest struct {
+	MailboxID        string  `json:"mailbox_id"`
+	Title            *string `json:"title,omitempty"`
+	HostKind         *string `json:"host_kind,omitempty"`
+	HostID           *string `json:"host_id,omitempty"`
+	MachineID        *string `json:"machine_id,omitempty"`
+	Presence         *string `json:"presence,omitempty"`
+	Lifecycle        *string `json:"lifecycle,omitempty"`
+	WakePolicy       *string `json:"wake_policy,omitempty"`
+	DebounceMs       *int64  `json:"debounce_ms,omitempty"`
+	RemindCooldownMs *int64  `json:"remind_cooldown_ms,omitempty"`
+}
+
+type busUpsertMailboxResponse struct {
+	Mailbox            busMailbox `json:"mailbox"`
+	CancelledSchedules int        `json:"cancelled_schedules,omitempty"`
+	DeactivatedSubs    int        `json:"deactivated_subscriptions,omitempty"`
+	SkippedTickets     int        `json:"skipped_tickets,omitempty"`
+}
+
+type busUpdatePresenceRequest struct {
+	MailboxID string `json:"mailbox_id"`
+	Presence  string `json:"presence"`
+}
+
+type busDirectMessage struct {
+	MsgSeq         int64           `json:"msg_seq"`
+	MsgID          string          `json:"msg_id"`
+	ToMailboxID    string          `json:"to_mailbox_id"`
+	FromMailboxID  string          `json:"from_mailbox_id"`
+	ReplyToMsgID   string          `json:"reply_to_msg_id,omitempty"`
+	Priority       string          `json:"priority"`
+	Body           string          `json:"body"`
+	Meta           json.RawMessage `json:"meta,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	State          string          `json:"state"`
+	NotifiedCount  int             `json:"notified_count"`
+	LastNotifiedAt int64           `json:"last_notified_at"`
+	CreatedAt      int64           `json:"created_at"`
+	ReadAt         *int64          `json:"read_at,omitempty"`
+}
+
+type busSayRequest struct {
+	ToMailboxID    string          `json:"to_mailbox_id"`
+	FromMailboxID  string          `json:"from_mailbox_id"`
+	ReplyToMsgID   string          `json:"reply_to_msg_id,omitempty"`
+	Priority       string          `json:"priority,omitempty"`
+	Body           string          `json:"body"`
+	Meta           json.RawMessage `json:"meta,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+}
+
+type busSayResponse struct {
+	Message      busDirectMessage `json:"message"`
+	Deduplicated bool             `json:"deduplicated"`
+	WakeTicketID string           `json:"wake_ticket_id,omitempty"`
+}
+
+type busReadMessagesRequest struct {
+	MailboxID   string `json:"mailbox_id"`
+	Limit       int    `json:"limit,omitempty"`
+	IncludeRead bool   `json:"include_read,omitempty"`
+	Peek        bool   `json:"peek,omitempty"`
+	AfterSeq    int64  `json:"after_seq,omitempty"`
+}
+
+type busReadMessagesResponse struct {
+	Messages        []busDirectMessage `json:"messages"`
+	MarkedRead      int                `json:"marked_read"`
+	SkippedTickets  int                `json:"skipped_tickets"`
+	RemainingUnread int                `json:"remaining_unread"`
+}
+
+type busAckMessagesRequest struct {
+	MailboxID       string   `json:"mailbox_id"`
+	MsgIDs          []string `json:"msg_ids,omitempty"`
+	IdempotencyKeys []string `json:"idempotency_keys,omitempty"`
+}
+
+type busAckMessagesResponse struct {
+	MarkedRead     int `json:"marked_read"`
+	SkippedTickets int `json:"skipped_tickets"`
+}
+
+type busHookCheckResponse struct {
+	MailboxID      string `json:"mailbox_id"`
+	UnreadCount    int    `json:"unread_count"`
+	NewUnreadCount int    `json:"new_unread_count"`
+	UrgentCount    int    `json:"urgent_count"`
+	ShouldRemind   bool   `json:"should_remind"`
+	LatestFrom     string `json:"latest_from,omitempty"`
+	LatestPreview  string `json:"latest_preview,omitempty"`
+	Reminder       string `json:"reminder,omitempty"`
+}
+
+type busFeedItem struct {
+	ItemSeq     int64           `json:"item_seq"`
+	ItemID      string          `json:"item_id"`
+	TopicID     string          `json:"topic_id"`
+	DedupKey    string          `json:"dedup_key"`
+	Title       string          `json:"title"`
+	Summary     string          `json:"summary"`
+	URL         string          `json:"url,omitempty"`
+	Severity    string          `json:"severity"`
+	Payload     json.RawMessage `json:"payload,omitempty"`
+	PublishedAt int64           `json:"published_at"`
+	CreatedAt   int64           `json:"created_at"`
+}
+
+type busPullNewsRequest struct {
+	MailboxID string `json:"mailbox_id"`
+	TopicID   string `json:"topic_id,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Peek      bool   `json:"peek,omitempty"`
+}
+
+type busPullNewsResponse struct {
+	Items   []busFeedItem    `json:"items"`
+	Cursors map[string]int64 `json:"cursors"`
+}
+
+type busUpsertSubscriptionRequest struct {
+	MailboxID        string `json:"mailbox_id"`
+	TopicID          string `json:"topic_id"`
+	TopicKind        string `json:"topic_kind,omitempty"`
+	TopicTitle       string `json:"topic_title,omitempty"`
+	TopicDescription string `json:"topic_description,omitempty"`
+	WakeMode         string `json:"wake_mode,omitempty"`
+	WakeFilter       string `json:"wake_filter,omitempty"`
+	CursorSeq        *int64 `json:"cursor_seq,omitempty"`
+	Active           *bool  `json:"active,omitempty"`
+}
+
+type busDeleteSubscriptionRequest struct {
+	MailboxID string `json:"mailbox_id"`
+	TopicID   string `json:"topic_id"`
+}
+
+type busIngestEventRequest struct {
+	TopicID        string          `json:"topic_id,omitempty"`
+	TopicKind      string          `json:"topic_kind,omitempty"`
+	TopicTitle     string          `json:"topic_title,omitempty"`
+	DedupKey       string          `json:"dedup_key,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	Summary        string          `json:"summary,omitempty"`
+	URL            string          `json:"url,omitempty"`
+	Severity       string          `json:"severity,omitempty"`
+	Payload        json.RawMessage `json:"payload,omitempty"`
+	PublishedAt    int64           `json:"published_at,omitempty"`
+	ToMailboxID    string          `json:"to_mailbox_id,omitempty"`
+	FromMailboxID  string          `json:"from_mailbox_id,omitempty"`
+	ReplyToMsgID   string          `json:"reply_to_msg_id,omitempty"`
+	Priority       string          `json:"priority,omitempty"`
+	Body           string          `json:"body,omitempty"`
+	Meta           json.RawMessage `json:"meta,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+}
+
+type busUpsertRSSSourceRequest struct {
+	SourceID           string `json:"source_id,omitempty"`
+	FeedURL            string `json:"feed_url"`
+	Title              string `json:"title,omitempty"`
+	PollIntervalSec    int    `json:"poll_interval_sec,omitempty"`
+	Enabled            *bool  `json:"enabled,omitempty"`
+	SubscribeMailboxID string `json:"subscribe_mailbox_id,omitempty"`
+	WakeMode           string `json:"wake_mode,omitempty"`
+	WakeFilter         string `json:"wake_filter,omitempty"`
+}
+
+type busCreateScheduleRequest struct {
+	ScheduleID     string          `json:"schedule_id,omitempty"`
+	OwnerMailboxID string          `json:"owner_mailbox_id,omitempty"`
+	TargetKind     string          `json:"target_kind"`
+	TargetID       string          `json:"target_id"`
+	RuleKind       string          `json:"rule_kind"`
+	DelaySec       *int            `json:"delay_sec,omitempty"`
+	RunAtMs        *int64          `json:"run_at_ms,omitempty"`
+	RunAt          string          `json:"run_at,omitempty"`
+	IntervalSec    *int            `json:"interval_sec,omitempty"`
+	CronExpr       string          `json:"cron_expr,omitempty"`
+	Timezone       string          `json:"timezone,omitempty"`
+	Priority       string          `json:"priority,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	Body           string          `json:"body,omitempty"`
+	Meta           json.RawMessage `json:"meta,omitempty"`
+	MaxRuns        int             `json:"max_runs,omitempty"`
+}
+
+type busCancelScheduleRequest struct {
+	ScheduleID     string `json:"schedule_id"`
+	OwnerMailboxID string `json:"owner_mailbox_id,omitempty"`
+}
+
+type busWakeTicket struct {
+	TicketSeq     int64    `json:"ticket_seq"`
+	TicketID      string   `json:"ticket_id"`
+	HostID        string   `json:"host_id"`
+	MailboxID     string   `json:"mailbox_id"`
+	Reason        string   `json:"reason"`
+	Priority      string   `json:"priority"`
+	Summary       string   `json:"summary"`
+	MsgIDs        []string `json:"msg_ids"`
+	FeedSeqs      []int64  `json:"feed_seqs"`
+	State         string   `json:"state"`
+	LeaseOwner    string   `json:"lease_owner,omitempty"`
+	LeaseUntilMs  int64    `json:"lease_until_ms,omitempty"`
+	LeaseSeq      int64    `json:"lease_seq"`
+	Attempts      int      `json:"attempts"`
+	AvailableAtMs int64    `json:"available_at_ms"`
+	LastError     string   `json:"last_error,omitempty"`
+	CreatedAt     int64    `json:"created_at"`
+	UpdatedAt     int64    `json:"updated_at"`
+}
+
+type busClaimWakeRequest struct {
+	HostID     string `json:"host_id"`
+	LeaseOwner string `json:"lease_owner"`
+	Limit      int    `json:"limit,omitempty"`
+	LeaseMs    int64  `json:"lease_ms,omitempty"`
+	WaitMs     int64  `json:"wait_ms,omitempty"`
+}
+
+type busClaimWakeResponse struct {
+	Tickets []busWakeTicket `json:"tickets"`
+}
+
+type busInspectWakeRequest struct {
+	TicketID   string `json:"ticket_id"`
+	LeaseOwner string `json:"lease_owner,omitempty"`
+	LeaseSeq   int64  `json:"lease_seq"`
+}
+
+type busInspectWakeResponse struct {
+	Ticket    busWakeTicket      `json:"ticket"`
+	Messages  []busDirectMessage `json:"messages"`
+	FeedItems []busFeedItem      `json:"feed_items"`
+}
+
+type busAckWakeRequest struct {
+	TicketID         string   `json:"ticket_id"`
+	LeaseOwner       string   `json:"lease_owner,omitempty"`
+	LeaseSeq         int64    `json:"lease_seq"`
+	ConsumeItems     bool     `json:"consume_items,omitempty"`
+	ConsumedMsgIDs   []string `json:"consumed_msg_ids,omitempty"`
+	ConsumedFeedSeqs []int64  `json:"consumed_feed_seqs,omitempty"`
+}
+
+type busNackWakeRequest struct {
+	TicketID     string `json:"ticket_id"`
+	LeaseOwner   string `json:"lease_owner,omitempty"`
+	LeaseSeq     int64  `json:"lease_seq"`
+	Error        string `json:"error,omitempty"`
+	RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
+}
+
+type busFenceRequest struct {
+	Fenced bool `json:"fenced"`
+}
+
+type busFenceResponse struct {
+	Fenced bool `json:"fenced"`
+}
+
+type busSnapshotRequest struct {
+	DestPath string `json:"dest_path,omitempty"`
+}
+
+type busSnapshotResponse struct {
+	DestPath string `json:"dest_path"`
+	Bytes    int64  `json:"bytes"`
+}
+
+// BusBridgeConfig configures Hub's sidecar hosting and HTTP/Unix client for h8o-busd.
+type BusBridgeConfig struct {
+	DataDir        string
+	Executable     string
+	BusBin         string
+	BusSocketPath  string
+	BusHTTPURL     string
+	BusHTTPToken   string
+	DisableAutoBus bool
+}
+
+// BusBridge manages the co-located h8o-busd daemon lifecycle (when auto-hosted),
+// talks to h8o-busd over Unix socket or loopback HTTP REST, and runs Hub's WakeClaimLoop.
+type BusBridge struct {
+	server *Server
+	cfg    BusBridgeConfig
+
+	mu          sync.RWMutex
+	started     bool
+	stopped     bool
+	enabled     bool
+	managed     bool
+	socketPath  string
+	baseURL     string
+	token       string
+	httpClient  *http.Client
+	claimClient *http.Client
+	cmd        *exec.Cmd
+	procDone   chan struct{}
+	procPID    int
+	pidFile    string
+	instanceID string
+	loopCancel context.CancelFunc
+	loopWG     sync.WaitGroup
+
+	selfHealOnce sync.Once
+
+	// Strict lock ordering: taskMailboxLocks (outer: WakeClaimLoop delivery & bus_read)
+	// MUST always be acquired before taskSyncLocks (inner: SyncTaskFromStore & mirroring).
+	taskMailboxMu    sync.Mutex
+	taskMailboxLocks map[string]*sync.Mutex
+
+	taskSyncMu    sync.Mutex
+	taskSyncLocks map[string]*sync.Mutex
+}
+
+func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
+	return &BusBridge{
+		server:           s,
+		cfg:              cfg,
+		taskMailboxLocks: map[string]*sync.Mutex{},
+		taskSyncLocks:    map[string]*sync.Mutex{},
+	}
+}
+
+// Enabled reports whether the Hub currently has an active h8o-busd connection.
+func (b *BusBridge) Enabled() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.enabled && !b.stopped
+}
+
+// Status returns diagnostic state for GET /api/v1/bus/status.
+func (b *BusBridge) Status(ctx context.Context) map[string]any {
+	if b == nil {
+		return map[string]any{"enabled": false}
+	}
+	b.mu.RLock()
+	enabled := b.enabled && !b.stopped
+	managed := b.managed
+	sock := b.socketPath
+	httpURL := ""
+	if sock == "" {
+		httpURL = b.baseURL
+	}
+	pid := b.procPID
+	b.mu.RUnlock()
+
+	out := map[string]any{
+		"enabled": enabled,
+		"managed": managed,
+		"host_id": busOrbitHostID,
+	}
+	if sock != "" {
+		out["socket_path"] = sock
+	}
+	if httpURL != "" {
+		out["http_url"] = httpURL
+	}
+	if pid > 0 {
+		out["pid"] = pid
+	}
+	if enabled {
+		h, err := b.Healthz(ctx)
+		if err != nil {
+			out["healthy"] = false
+			out["error"] = err.Error()
+		} else {
+			out["healthy"] = h.Status == "ok"
+			out["health"] = h
+		}
+	}
+	return out
+}
+
+// Start connects to an external h8o-busd or launches a managed sidecar h8o-busd,
+// syncs all unarchived Orbit tasks, and starts WakeClaimLoop.
+// MUST be called strictly after Standby Gate passes (inside StartMaintenance).
+func (b *BusBridge) Start(parentCtx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	if b.started || b.stopped {
+		b.mu.Unlock()
+		return nil
+	}
+	b.started = true
+	b.mu.Unlock()
+
+	extSock := strings.TrimSpace(protocol.ExpandPath(b.cfg.BusSocketPath))
+	extURL := strings.TrimSpace(b.cfg.BusHTTPURL)
+	extToken := strings.TrimSpace(b.cfg.BusHTTPToken)
+
+	var (
+		sockPath           string
+		baseURL            string
+		token              string
+		managed            bool
+		cmd                *exec.Cmd
+		procDone           chan struct{}
+		procPID            int
+		pidFile            string
+		expectedInstanceID string
+	)
+
+	switch {
+	case extSock != "" || extURL != "":
+		sockPath = extSock
+		baseURL = strings.TrimRight(extURL, "/")
+		token = extToken
+		httpCli, claimCli, resolvedBase := buildBusHTTPClients(sockPath, baseURL)
+		b.mu.Lock()
+		if b.stopped {
+			b.mu.Unlock()
+			return nil
+		}
+		b.socketPath = sockPath
+		b.baseURL = resolvedBase
+		b.token = token
+		b.httpClient = httpCli
+		b.claimClient = claimCli
+		b.managed = false
+		b.mu.Unlock()
+
+		waitCtx, waitCancel := context.WithTimeout(parentCtx, busHealthWaitTimeout)
+		err := b.waitReady(waitCtx, nil, "")
+		waitCancel()
+		if err != nil {
+			b.mu.Lock()
+			b.started = false
+			b.enabled = false
+			b.mu.Unlock()
+			return err
+		}
+
+	case b.cfg.DisableAutoBus:
+		return nil
+
+	default:
+		binPath, explicit := b.resolveBusBinary()
+		if binPath == "" {
+			// Silent no-op for unit tests where Executable/BusBin are unset.
+			return nil
+		}
+		fi, err := os.Stat(binPath)
+		if err != nil || fi.IsDir() {
+			if explicit {
+				b.mu.Lock()
+				b.started = false
+				b.mu.Unlock()
+				return fmt.Errorf("configured h8o-busd binary not found at %s", binPath)
+			}
+			b.mu.Lock()
+			b.started = false
+			b.mu.Unlock()
+			log.Printf("hub bus: sibling h8o-busd not found at %s; session bus disabled", binPath)
+			b.maybeScheduleCompanionSelfHeal(parentCtx)
+			return nil
+		}
+
+		busDir := filepath.Join(b.cfg.DataDir, "busd")
+		logsDir := filepath.Join(b.cfg.DataDir, "logs")
+		if err := os.MkdirAll(busDir, 0o700); err != nil {
+			b.mu.Lock()
+			b.started = false
+			b.mu.Unlock()
+			return fmt.Errorf("mkdir busd dir: %w", err)
+		}
+		if err := os.MkdirAll(logsDir, 0o755); err != nil {
+			b.mu.Lock()
+			b.started = false
+			b.mu.Unlock()
+			return fmt.Errorf("mkdir busd logs dir: %w", err)
+		}
+
+		pidFile = filepath.Join(busDir, "busd.pid")
+		var launchErr error
+		sockPath, baseURL, token, cmd, procDone, procPID, expectedInstanceID, launchErr = b.launchManagedBusd(parentCtx, binPath, busDir, logsDir, pidFile)
+		if launchErr != nil {
+			b.mu.Lock()
+			b.started = false
+			b.cmd = nil
+			b.procDone = nil
+			b.procPID = 0
+			b.pidFile = ""
+			b.instanceID = ""
+			b.enabled = false
+			b.mu.Unlock()
+			return launchErr
+		}
+		managed = true
+	}
+
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		if managed && cmd != nil {
+			terminateBusProcess(cmd, procDone)
+			removePIDFileIfMatches(pidFile, procPID)
+		}
+		return nil
+	}
+	b.enabled = true
+	loopCtx, loopCancel := context.WithCancel(parentCtx)
+	b.loopCancel = loopCancel
+	b.loopWG.Add(1)
+	b.mu.Unlock()
+
+	// Initial mailbox state sync for all unarchived Orbit tasks.
+	syncCtx, syncCancel := context.WithTimeout(loopCtx, 10*time.Second)
+	b.syncAllUnarchivedTasks(syncCtx)
+	syncCancel()
+
+	// Launch WakeClaimLoop(host_id="orbit-hub").
+	go func() {
+		defer b.loopWG.Done()
+		b.runWakeClaimLoop(loopCtx)
+	}()
+
+	log.Printf("hub bus: connected to h8o-busd (managed=%v socket=%q url=%q pid=%d instance_id=%q)", managed, sockPath, baseURL, procPID, expectedInstanceID)
+	return nil
+}
+
+func (b *BusBridge) launchManagedBusd(parentCtx context.Context, binPath, busDir, logsDir, pidFile string) (
+	sockPath, baseURL, token string,
+	cmd *exec.Cmd,
+	procDone chan struct{},
+	procPID int,
+	instanceID string,
+	err error,
+) {
+	dbPath := filepath.Join(busDir, "bus.db")
+	logPath := filepath.Join(logsDir, "busd.log")
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if parentCtx.Err() != nil {
+			return "", "", "", nil, nil, 0, "", parentCtx.Err()
+		}
+		b.mu.RLock()
+		stopped := b.stopped
+		b.mu.RUnlock()
+		if stopped {
+			return "", "", "", nil, nil, 0, "", nil
+		}
+
+		sockPath = ""
+		baseURL = ""
+		token = ""
+		instanceID = "bus_" + ulid.Make().String()
+
+		args := []string{
+			"up",
+			"--db", dbPath,
+			"--parent-pid", strconv.Itoa(os.Getpid()),
+			"--instance-id", instanceID,
+		}
+		if busSupportsUnixSocket() {
+			sockPath = filepath.Join(busDir, "busd.sock")
+			waitLimit := 3 * time.Second
+			if attempt > 0 {
+				waitLimit = 1500 * time.Millisecond
+			}
+			waitOrReleaseStaleManagedSocket(parentCtx, sockPath, pidFile, waitLimit)
+			args = append(args, "--socket", sockPath)
+		} else {
+			listenAddr, aErr := allocateLoopbackAddr()
+			if aErr != nil {
+				return "", "", "", nil, nil, 0, "", fmt.Errorf("allocate loopback port for h8o-busd: %w", aErr)
+			}
+			tok, tErr := randomHexToken(16)
+			if tErr != nil {
+				return "", "", "", nil, nil, 0, "", fmt.Errorf("generate h8o-busd token: %w", tErr)
+			}
+			baseURL = "http://" + listenAddr
+			token = tok
+			args = append(args, "--socket=", "--http-listen", listenAddr, "--http-token", tok)
+		}
+
+		logFile, oErr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if oErr != nil {
+			return "", "", "", nil, nil, 0, "", fmt.Errorf("open busd log %s: %w", logPath, oErr)
+		}
+
+		cmd = exec.Command(binPath, args...)
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if sErr := cmd.Start(); sErr != nil {
+			_ = logFile.Close()
+			return "", "", "", nil, nil, 0, "", fmt.Errorf("start h8o-busd (%s): %w", binPath, sErr)
+		}
+		_ = logFile.Close()
+		procPID = cmd.Process.Pid
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(procPID)+"\n"), 0o600)
+		procDone = make(chan struct{})
+		go func(c *exec.Cmd, done chan struct{}) {
+			_ = c.Wait()
+			close(done)
+		}(cmd, procDone)
+
+		httpCli, claimCli, resolvedBase := buildBusHTTPClients(sockPath, baseURL)
+		b.mu.Lock()
+		if b.stopped {
+			b.mu.Unlock()
+			terminateBusProcess(cmd, procDone)
+			removePIDFileIfMatches(pidFile, procPID)
+			return "", "", "", nil, nil, 0, "", nil
+		}
+		b.socketPath = sockPath
+		b.baseURL = resolvedBase
+		b.token = token
+		b.httpClient = httpCli
+		b.claimClient = claimCli
+		b.managed = true
+		b.cmd = cmd
+		b.procDone = procDone
+		b.procPID = procPID
+		b.pidFile = pidFile
+		b.instanceID = instanceID
+		b.mu.Unlock()
+
+		waitCtx, waitCancel := context.WithTimeout(parentCtx, busHealthWaitTimeout)
+		waitErr := b.waitReady(waitCtx, procDone, instanceID)
+		waitCancel()
+		if waitErr == nil {
+			return sockPath, baseURL, token, cmd, procDone, procPID, instanceID, nil
+		}
+
+		terminateBusProcess(cmd, procDone)
+		removePIDFileIfMatches(pidFile, procPID)
+		err = waitErr
+
+		// Retry once if the child exited prematurely (e.g., transient socket/port release race after a crash-restart).
+		if attempt == 0 && parentCtx.Err() == nil {
+			select {
+			case <-procDone:
+				continue
+			default:
+			}
+		}
+		return "", "", "", nil, nil, 0, "", err
+	}
+	return "", "", "", nil, nil, 0, "", err
+}
+
+func waitOrReleaseStaleManagedSocket(ctx context.Context, sockPath, pidFile string, maxWait time.Duration) {
+	if sockPath == "" {
+		return
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 150*time.Millisecond)
+	if err != nil {
+		return
+	}
+	_ = conn.Close()
+
+	// Probe /v1/healthz on the existing socket to identify the lingering managed busd PID.
+	stalePID := 0
+	probeCli, _, probeBase := buildBusHTTPClients(sockPath, "")
+	probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	if req, rErr := http.NewRequestWithContext(probeCtx, http.MethodGet, probeBase+"/v1/healthz", nil); rErr == nil {
+		if resp, dErr := probeCli.Do(req); dErr == nil {
+			var h busHealthResponse
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h)
+			_ = resp.Body.Close()
+			if h.PID > 0 && h.PID != os.Getpid() {
+				stalePID = h.PID
+			}
+		}
+	}
+	cancel()
+	if stalePID == 0 {
+		if recorded := readPIDFile(pidFile); recorded > 0 && recorded != os.Getpid() {
+			stalePID = recorded
+		}
+	}
+	if stalePID > 0 {
+		_ = signalBusPIDGraceful(stalePID)
+	}
+
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return
+		}
+		c, dErr := net.DialTimeout("unix", sockPath, 100*time.Millisecond)
+		if dErr != nil {
+			return
+		}
+		_ = c.Close()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func readPIDFile(path string) int {
+	if path == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+func removePIDFileIfMatches(path string, expectedPID int) {
+	if path == "" || expectedPID <= 0 {
+		return
+	}
+	if readPIDFile(path) == expectedPID {
+		_ = os.Remove(path)
+	}
+}
+
+func (b *BusBridge) maybeScheduleCompanionSelfHeal(parentCtx context.Context) {
+	if b == nil || b.server == nil || b.server.updates == nil {
+		return
+	}
+	b.selfHealOnce.Do(func() {
+		b.server.startBG(func() {
+			healCtx, cancel := context.WithTimeout(parentCtx, 60*time.Second)
+			defer cancel()
+			installed, err := b.server.selfHealBusBinary(healCtx)
+			if err != nil {
+				log.Printf("hub bus: companion h8o-busd self-heal skipped: %v", err)
+				return
+			}
+			if !installed || parentCtx.Err() != nil {
+				return
+			}
+			b.mu.RLock()
+			stopped := b.stopped
+			b.mu.RUnlock()
+			if stopped {
+				return
+			}
+			if startErr := b.Start(parentCtx); startErr != nil {
+				log.Printf("hub bus: failed starting self-healed h8o-busd: %v", startErr)
+			}
+		})
+	})
+}
+
+// Stop cancels WakeClaimLoop, waits for it to exit, and gracefully terminates the managed h8o-busd sidecar.
+func (b *BusBridge) Stop() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return
+	}
+	b.stopped = true
+	b.enabled = false
+	cancel := b.loopCancel
+	cmd := b.cmd
+	procDone := b.procDone
+	procPID := b.procPID
+	pidFile := b.pidFile
+	managed := b.managed
+	b.cmd = nil
+	b.procDone = nil
+	b.procPID = 0
+	b.pidFile = ""
+	b.instanceID = ""
+	b.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	b.loopWG.Wait()
+
+	if managed && cmd != nil {
+		terminateBusProcess(cmd, procDone)
+		removePIDFileIfMatches(pidFile, procPID)
+	}
+}
+
+func terminateBusProcess(cmd *exec.Cmd, procDone <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = signalBusGraceful(cmd.Process)
+	if procDone == nil {
+		return
+	}
+	select {
+	case <-procDone:
+		return
+	case <-time.After(busStopGraceTimeout):
+		_ = cmd.Process.Kill()
+		<-procDone
+	}
+}
+
+func (b *BusBridge) resolveBusBinary() (path string, explicit bool) {
+	if v := strings.TrimSpace(b.cfg.BusBin); v != "" {
+		return protocol.ExpandPath(v), true
+	}
+	if v := strings.TrimSpace(os.Getenv("ORBIT_BUSD_BIN")); v != "" {
+		return protocol.ExpandPath(v), true
+	}
+	if exe := strings.TrimSpace(b.cfg.Executable); exe != "" {
+		return filepath.Join(filepath.Dir(exe), busBinaryName()), false
+	}
+	return "", false
+}
+
+func buildBusHTTPClients(sockPath, baseURL string) (*http.Client, *http.Client, string) {
+	var transport *http.Transport
+	resolvedBase := strings.TrimRight(baseURL, "/")
+	if sockPath != "" {
+		resolvedBase = "http://busd.local"
+		dialer := &net.Dialer{Timeout: 3 * time.Second}
+		transport = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "unix", sockPath)
+			},
+			MaxIdleConns:        16,
+			IdleConnTimeout:     60 * time.Second,
+			DisableCompression:  false,
+			ForceAttemptHTTP2:   false,
+		}
+	} else {
+		transport = &http.Transport{
+			MaxIdleConns:    16,
+			IdleConnTimeout: 60 * time.Second,
+		}
+	}
+	httpCli := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+	}
+	claimCli := &http.Client{
+		Transport: transport,
+		Timeout:   35 * time.Second,
+	}
+	return httpCli, claimCli, resolvedBase
+}
+
+func allocateLoopbackAddr() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr, nil
+}
+
+func randomHexToken(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (b *BusBridge) waitReady(ctx context.Context, procDone <-chan struct{}, expectedInstanceID string) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		h, err := b.Healthz(ctx)
+		if err == nil && h.Status == "ok" {
+			if expectedInstanceID == "" || h.InstanceID == expectedInstanceID {
+				return nil
+			}
+			lastErr = fmt.Errorf("stale h8o-busd instance_id %q (waiting for %q)", h.InstanceID, expectedInstanceID)
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("h8o-busd did not become healthy within %s: %w", busHealthWaitTimeout, lastErr)
+			}
+			return fmt.Errorf("h8o-busd did not become healthy within %s: %w", busHealthWaitTimeout, ctx.Err())
+		case <-procDone:
+			return fmt.Errorf("h8o-busd exited prematurely during startup (last probe err: %v)", lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (b *BusBridge) doJSON(ctx context.Context, cli *http.Client, method, endpoint string, reqBody any, out any) error {
+	b.mu.RLock()
+	baseURL := b.baseURL
+	token := b.token
+	if cli == nil {
+		cli = b.httpClient
+	}
+	b.mu.RUnlock()
+	if cli == nil || baseURL == "" {
+		return errBusUnavailable
+	}
+
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+endpoint, bodyReader)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, busMaxResponseBytes))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errPayload struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &errPayload)
+		msg := strings.TrimSpace(errPayload.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(data))
+		}
+		return &busAPIError{StatusCode: resp.StatusCode, Message: msg}
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode busd response %s: %w", endpoint, err)
+		}
+	}
+	return nil
+}
+
+func (b *BusBridge) doRawJSON(ctx context.Context, method, endpoint string, reqBody any) (int, []byte, error) {
+	b.mu.RLock()
+	baseURL := b.baseURL
+	token := b.token
+	cli := b.httpClient
+	b.mu.RUnlock()
+	if cli == nil || baseURL == "" {
+		return http.StatusServiceUnavailable, nil, errBusUnavailable
+	}
+
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return http.StatusBadRequest, nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+endpoint, bodyReader)
+	if err != nil {
+		return http.StatusInternalServerError, nil, err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, busMaxResponseBytes))
+	if err != nil {
+		return http.StatusBadGateway, nil, err
+	}
+	return resp.StatusCode, data, nil
+}
+
+// --- Typed busd Client Calls ---
+
+func (b *BusBridge) Healthz(ctx context.Context) (busHealthResponse, error) {
+	var resp busHealthResponse
+	err := b.doJSON(ctx, nil, http.MethodGet, "/v1/healthz", nil, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) UpsertMailbox(ctx context.Context, req busUpsertMailboxRequest) (busUpsertMailboxResponse, error) {
+	var resp busUpsertMailboxResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/mailboxes/upsert", req, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) UpdatePresence(ctx context.Context, mailboxID, presence string) error {
+	return b.doJSON(ctx, nil, http.MethodPost, "/v1/mailboxes/presence", busUpdatePresenceRequest{
+		MailboxID: mailboxID,
+		Presence:  presence,
+	}, nil)
+}
+
+func (b *BusBridge) Say(ctx context.Context, req busSayRequest) (busSayResponse, error) {
+	var resp busSayResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/say", req, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) ReadMessages(ctx context.Context, mailboxID string, limit int, includeRead bool) (busReadMessagesResponse, error) {
+	var resp busReadMessagesResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/read", busReadMessagesRequest{
+		MailboxID:   mailboxID,
+		Limit:       limit,
+		IncludeRead: includeRead,
+	}, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) PeekUnreadMessages(ctx context.Context, mailboxID string, limit int) (busReadMessagesResponse, error) {
+	return b.PeekUnreadMessagesAfter(ctx, mailboxID, limit, 0)
+}
+
+func (b *BusBridge) PeekUnreadMessagesAfter(ctx context.Context, mailboxID string, limit int, afterSeq int64) (busReadMessagesResponse, error) {
+	var resp busReadMessagesResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/read", busReadMessagesRequest{
+		MailboxID: mailboxID,
+		Limit:     limit,
+		Peek:      true,
+		AfterSeq:  afterSeq,
+	}, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) AckMessages(ctx context.Context, mailboxID string, msgIDs, idemKeys []string) (busAckMessagesResponse, error) {
+	var resp busAckMessagesResponse
+	if len(msgIDs) == 0 && len(idemKeys) == 0 {
+		return resp, nil
+	}
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/ack", busAckMessagesRequest{
+		MailboxID:       mailboxID,
+		MsgIDs:          msgIDs,
+		IdempotencyKeys: idemKeys,
+	}, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) HookCheck(ctx context.Context, mailboxID string, peek bool) (busHookCheckResponse, error) {
+	q := url.Values{}
+	q.Set("mailbox_id", mailboxID)
+	if peek {
+		q.Set("peek", "1")
+	}
+	var resp busHookCheckResponse
+	err := b.doJSON(ctx, nil, http.MethodGet, "/v1/hook/check?"+q.Encode(), nil, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) PullNews(ctx context.Context, req busPullNewsRequest) (busPullNewsResponse, error) {
+	var resp busPullNewsResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/news/pull", req, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) ClaimWake(ctx context.Context, req busClaimWakeRequest) (busClaimWakeResponse, error) {
+	b.mu.RLock()
+	cli := b.claimClient
+	b.mu.RUnlock()
+	var resp busClaimWakeResponse
+	err := b.doJSON(ctx, cli, http.MethodPost, "/v1/wake/claim", req, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) InspectWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64) (busInspectWakeResponse, error) {
+	var resp busInspectWakeResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/inspect", busInspectWakeRequest{
+		TicketID:   ticketID,
+		LeaseOwner: leaseOwner,
+		LeaseSeq:   leaseSeq,
+	}, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) AckWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64, consumeItems bool) error {
+	return b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/ack", busAckWakeRequest{
+		TicketID:     ticketID,
+		LeaseOwner:   leaseOwner,
+		LeaseSeq:     leaseSeq,
+		ConsumeItems: consumeItems,
+	}, nil)
+}
+
+func (b *BusBridge) NackWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64, errMsg string, retryAfterMs int64) error {
+	return b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/nack", busNackWakeRequest{
+		TicketID:     ticketID,
+		LeaseOwner:   leaseOwner,
+		LeaseSeq:     leaseSeq,
+		Error:        errMsg,
+		RetryAfterMs: retryAfterMs,
+	}, nil)
+}
+
+// SetFence toggles handover write-fencing on busd via POST /v1/admin/fence.
+func (b *BusBridge) SetFence(ctx context.Context, fenced bool) error {
+	if !b.Enabled() {
+		return nil
+	}
+	var resp busFenceResponse
+	return b.doJSON(ctx, nil, http.MethodPost, "/v1/admin/fence", busFenceRequest{
+		Fenced: fenced,
+	}, &resp)
+}
+
+// SnapshotTo streams a consistent standalone SQLite snapshot of busd's bus.db via
+// GET /v1/admin/snapshot (supporting both local Unix socket and remote --bus-url) and
+// writes it atomically to destPath. Returns (false, nil) if busd is not enabled.
+func (b *BusBridge) SnapshotTo(ctx context.Context, destPath string) (bool, error) {
+	if !b.Enabled() {
+		return false, nil
+	}
+	b.mu.RLock()
+	baseURL := b.baseURL
+	token := b.token
+	cli := b.httpClient
+	b.mu.RUnlock()
+	if cli == nil || baseURL == "" {
+		return false, errBusUnavailable
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/admin/snapshot", nil)
+	if err != nil {
+		return false, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(raw))
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
+			msg = apiErr.Error
+		}
+		return false, &busAPIError{StatusCode: resp.StatusCode, Message: msg}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return false, err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".bus-snap-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		_ = tmpFile.Close()
+		return false, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return false, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return false, err
+	}
+	cleanupTmp = false
+	return true, nil
+}
+
+// --- Orbit Task Mailbox Helpers & Lifecycle Sync ---
+
+func taskMailboxID(taskID string) string {
+	taskID = strings.TrimSpace(taskID)
+	if strings.HasPrefix(taskID, "task:") {
+		return taskID
+	}
+	return "task:" + taskID
+}
+
+func parseTaskMailboxID(mailboxID string) (string, bool) {
+	v := strings.TrimSpace(mailboxID)
+	if strings.HasPrefix(v, "task:") {
+		id := strings.TrimSpace(strings.TrimPrefix(v, "task:"))
+		return id, id != ""
+	}
+	if strings.HasPrefix(v, "tsk_") {
+		return v, true
+	}
+	return "", false
+}
+
+func busStrPtr(v string) *string { return &v }
+
+func (b *BusBridge) syncAllUnarchivedTasks(ctx context.Context) {
+	if !b.Enabled() || b.server == nil {
+		return
+	}
+	tasks, err := b.server.store.ListUnarchivedTasksForBus(ctx)
+	if err != nil {
+		log.Printf("hub bus: failed listing unarchived tasks for initial sync: %v", err)
+		return
+	}
+	for _, t := range tasks {
+		lifecycle := "active"
+		if t.State == protocol.TaskStateCancelled {
+			lifecycle = "cancelled"
+		}
+		presence := "idle"
+		if t.ActiveAttemptID != "" {
+			presence = "running"
+		}
+		title := t.Title
+		_, err := b.UpsertMailbox(ctx, busUpsertMailboxRequest{
+			MailboxID: taskMailboxID(t.TaskID),
+			Title:     &title,
+			HostKind:  busStrPtr(busOrbitHostKind),
+			HostID:    busStrPtr(busOrbitHostID),
+			Lifecycle: &lifecycle,
+			Presence:  &presence,
+		})
+		if err != nil {
+			log.Printf("hub bus: initial sync mailbox %s failed: %v", t.TaskID, err)
+		}
+	}
+}
+
+// ensureBusTaskMailboxLocked guarantees task:<taskID> exists in h8o-busd bound to
+// host_id="orbit-hub" with authoritative lifecycle and presence from Orbit Store.
+// Callers MUST hold b.lockTaskSync(task.TaskID) and pass a freshly queried TaskSummary.
+func (s *Server) ensureBusTaskMailboxLocked(ctx context.Context, task protocol.TaskSummary) error {
+	if !s.bus.Enabled() {
+		return nil
+	}
+	lifecycle := "active"
+	if task.ArchivedAt != nil {
+		lifecycle = "archived"
+	} else if task.State == protocol.TaskStateCancelled {
+		lifecycle = "cancelled"
+	}
+	presence := "idle"
+	if task.ActiveAttemptID != "" {
+		presence = "running"
+	}
+	title := strings.TrimSpace(task.Title)
+	if title == "" {
+		title = strings.TrimSpace(strings.Split(task.Goal, "\n")[0])
+	}
+	if title == "" {
+		title = task.TaskID
+	}
+	_, err := s.bus.UpsertMailbox(ctx, busUpsertMailboxRequest{
+		MailboxID: taskMailboxID(task.TaskID),
+		Title:     &title,
+		HostKind:  busStrPtr(busOrbitHostKind),
+		HostID:    busStrPtr(busOrbitHostID),
+		Lifecycle: &lifecycle,
+		Presence:  &presence,
+	})
+	return err
+}
+
+// lockTaskMailbox acquires the outer per-task mutex serializing WakeClaimLoop ticket
+// delivery against concurrent bus_read calls on the same task mailbox.
+func (b *BusBridge) lockTaskMailbox(taskID string) func() {
+	b.taskMailboxMu.Lock()
+	mu, ok := b.taskMailboxLocks[taskID]
+	if !ok {
+		mu = &sync.Mutex{}
+		b.taskMailboxLocks[taskID] = mu
+	}
+	b.taskMailboxMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (b *BusBridge) lockTaskSync(taskID string) func() {
+	b.taskSyncMu.Lock()
+	mu, ok := b.taskSyncLocks[taskID]
+	if !ok {
+		mu = &sync.Mutex{}
+		b.taskSyncLocks[taskID] = mu
+	}
+	b.taskSyncMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// SyncTaskFromStoreErr serializes mailbox state synchronization per taskID and reads the
+// latest authoritative task state from Orbit SQLite so fast-finishing attempts can never
+// be overwritten by an out-of-order "running" update.
+func (b *BusBridge) SyncTaskFromStoreErr(ctx context.Context, taskID string) error {
+	taskID = strings.TrimSpace(taskID)
+	if !b.Enabled() || b.server == nil || taskID == "" {
+		return nil
+	}
+	unlock := b.lockTaskSync(taskID)
+	defer unlock()
+	if !b.Enabled() {
+		return nil
+	}
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	task, err := b.server.store.GetTask(syncCtx, taskID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_, uErr := b.UpsertMailbox(syncCtx, busUpsertMailboxRequest{
+				MailboxID: taskMailboxID(taskID),
+				HostKind:  busStrPtr(busOrbitHostKind),
+				HostID:    busStrPtr(busOrbitHostID),
+				Lifecycle: busStrPtr("archived"),
+				Presence:  busStrPtr("idle"),
+			})
+			return uErr
+		}
+		return err
+	}
+	return b.server.ensureBusTaskMailboxLocked(syncCtx, task)
+}
+
+// SyncTaskFromStore serializes mailbox state synchronization per taskID and logs errors.
+func (b *BusBridge) SyncTaskFromStore(ctx context.Context, taskID string) {
+	if err := b.SyncTaskFromStoreErr(ctx, taskID); err != nil {
+		log.Printf("hub bus: sync task %s from store error: %v", strings.TrimSpace(taskID), err)
+	}
+}
+
+// syncBusTaskPresenceFromStore reloads task state from SQLite (serialized per taskID)
+// and updates busd mailbox presence/lifecycle.
+func (s *Server) syncBusTaskPresenceFromStore(ctx context.Context, taskID string) {
+	if s.bus == nil {
+		return
+	}
+	s.bus.SyncTaskFromStore(ctx, taskID)
+}
+
+// syncBusTaskTreeFromStore synchronizes a parent task and all affected child tasks to busd.
+func (s *Server) syncBusTaskTreeFromStore(ctx context.Context, taskIDs []string) {
+	if s.bus == nil || !s.bus.Enabled() {
+		return
+	}
+	seen := make(map[string]struct{}, len(taskIDs))
+	for _, id := range taskIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		s.bus.SyncTaskFromStore(ctx, id)
+	}
+}
+
+// mirrorPendingInputToBus mirrors a plain queued followup onto the running task's busd mailbox
+// so the active turn can discover and consume it mid-flight via bus_read / hook-check / unread piggyback.
+func (s *Server) mirrorPendingInputToBus(ctx context.Context, task protocol.TaskSummary, pi protocol.PendingInput, actorKind protocol.ActorKind, actorID string) {
+	if !s.bus.Enabled() {
+		return
+	}
+	if pi.Kind != protocol.PendingInputFollowup || strings.TrimSpace(pi.Body) == "" {
+		return
+	}
+	if strings.HasPrefix(strings.TrimSpace(actorID), "bus:") {
+		return
+	}
+	mCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
+	// Serialize with presence sync and verify from Orbit Store that the task is still actively running
+	// before mirroring, so we never overwrite an already-idle mailbox with stale "running".
+	unlock := s.bus.lockTaskSync(task.TaskID)
+	defer unlock()
+	if !s.bus.Enabled() {
+		return
+	}
+	liveTask, err := s.store.GetTask(mCtx, task.TaskID)
+	if err != nil || liveTask.ArchivedAt != nil {
+		return
+	}
+	if err := s.ensureBusTaskMailboxLocked(mCtx, liveTask); err != nil {
+		log.Printf("hub bus: mirror pending input ensure mailbox %s failed: %v", task.TaskID, err)
+		return
+	}
+	if strings.TrimSpace(liveTask.ActiveAttemptID) == "" {
+		return
+	}
+
+	fromMailbox := "user"
+	switch actorKind {
+	case protocol.ActorPA:
+		fromMailbox = "pa"
+	case protocol.ActorSystem:
+		fromMailbox = "system"
+	case protocol.ActorAgent:
+		if trimmed := strings.TrimSpace(actorID); trimmed != "" {
+			fromMailbox = trimmed
+		} else {
+			fromMailbox = "agent"
+		}
+	}
+
+	metaRaw, _ := json.Marshal(map[string]any{
+		"pending_input_id": pi.InputID,
+	})
+	if _, err := s.bus.Say(mCtx, busSayRequest{
+		ToMailboxID:    taskMailboxID(task.TaskID),
+		FromMailboxID:  fromMailbox,
+		Priority:       "normal",
+		Body:           pi.Body,
+		Meta:           metaRaw,
+		IdempotencyKey: "pending_input:" + pi.InputID,
+	}); err != nil {
+		log.Printf("hub bus: mirror pending input %s on task %s failed: %v", pi.InputID, task.TaskID, err)
+	}
+}
+
+// ackPendingInputMirrorAsync best-effort marks a deleted, steered, or natively-dispatched
+// pending_input mirror message as read in busd so stale mirrors do not accumulate.
+func (s *Server) ackPendingInputMirrorAsync(taskID, inputID string) {
+	taskID = strings.TrimSpace(taskID)
+	inputID = strings.TrimSpace(inputID)
+	if !s.bus.Enabled() || taskID == "" || inputID == "" {
+		return
+	}
+	s.startBG(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = s.bus.AckMessages(ctx, taskMailboxID(taskID), nil, []string{"pending_input:" + inputID})
+	})
+}
+
+// --- WakeClaimLoop ---
+
+func (b *BusBridge) runWakeClaimLoop(ctx context.Context) {
+	leaseOwner := "orbit-hub:" + ulid.Make().String()
+	backoff := 200 * time.Millisecond
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if b.server.fenced.Load() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+			continue
+		}
+		resp, err := b.ClaimWake(ctx, busClaimWakeRequest{
+			HostID:     busOrbitHostID,
+			LeaseOwner: leaseOwner,
+			Limit:      10,
+			LeaseMs:    busClaimLeaseMs,
+			WaitMs:     busClaimWaitMs,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+			continue
+		}
+		backoff = 200 * time.Millisecond
+		for _, tk := range resp.Tickets {
+			for b.server.fenced.Load() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			b.processWakeTicket(ctx, leaseOwner, tk)
+		}
+	}
+}
+
+func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk busWakeTicket) {
+	if !b.server.enterWrite() {
+		return
+	}
+	defer b.server.writeGate.RUnlock()
+
+	taskID, ok := parseTaskMailboxID(tk.MailboxID)
+	if !ok {
+		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+		return
+	}
+
+	// Serialize WakeClaimLoop delivery with bus_read on the same task mailbox so a direct
+	// message can never be both inspected/delivered by WakeClaimLoop and consumed by bus_read.
+	unlockMailbox := b.lockTaskMailbox(taskID)
+	defer unlockMailbox()
+
+	// Crash-recovery idempotency guard: if this ticket was already durably committed to Orbit Store
+	// before a prior crash (prior to AckWake), finalize AckWake(consume_items=true) without double delivery.
+	if delivered, dErr := b.server.store.HasBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
+		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, dErr.Error(), 3000)
+		return
+	} else if delivered {
+		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+		return
+	}
+
+	task, err := b.server.store.GetTask(ctx, taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		b.SyncTaskFromStore(ctx, taskID)
+		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+		return
+	}
+	if err != nil {
+		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, err.Error(), 5000)
+		return
+	}
+	if task.ArchivedAt != nil || task.State == protocol.TaskStateCancelled {
+		b.SyncTaskFromStore(ctx, taskID)
+		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+		return
+	}
+
+	// Strictly read-only per-ticket inspection (zero state mutation on busd!).
+	inspected, iErr := b.InspectWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq)
+	if iErr != nil {
+		var apiErr *busAPIError
+		if errors.As(iErr, &apiErr) && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
+			return
+		}
+		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, iErr.Error(), 3000)
+		return
+	}
+
+	prompt, hasContent := b.buildWakePromptReadOnly(tk, inspected)
+	if !hasContent {
+		// All items referenced by this ticket (including timer MsgIDs already read by an active turn,
+		// or pending_input:* mirrors which belong strictly to Orbit's native queue) require no wake.
+		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+		return
+	}
+
+	// If an active attempt just started on this task while the wake ticket was in flight,
+	// do NOT enqueue a redundant followup (which could double-deliver if the active attempt
+	// reads the same direct message via bus_read). Sync presence="running" and NackWake so
+	// the running attempt can consume via bus_read or turn-end presence sync will re-evaluate.
+	if strings.TrimSpace(task.ActiveAttemptID) != "" {
+		b.SyncTaskFromStore(ctx, taskID)
+		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, "task has active attempt", 3000)
+		return
+	}
+
+	// Pre-check verification barrier before delivering.
+	if needsVerify, vErr := b.server.store.TaskNeedsVerification(ctx, taskID); vErr == nil && needsVerify {
+		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, "task requires verification before wakeup", 10000)
+		return
+	}
+
+	_, status, code, fErr := b.server.followupTaskWithTrigger(
+		ctx,
+		taskID,
+		protocol.FollowupTaskRequest{
+			Message: prompt,
+			Mode:    protocol.FollowupModeQueue,
+		},
+		protocol.TriggerFollowup,
+		protocol.ActorSystem,
+		"bus:"+tk.Reason,
+		map[string]any{
+			"busWakeTicketId": tk.TicketID,
+			"busWakeReason":   tk.Reason,
+		},
+		nil,
+	)
+	if fErr != nil {
+		if status == http.StatusNotFound || code == "ERR_TASK_NOT_FOUND" || code == "ERR_TASK_ARCHIVED" {
+			b.SyncTaskFromStore(ctx, taskID)
+			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+			return
+		}
+		retryMs := int64(5000)
+		if code == "ERR_VERIFICATION_REQUIRED" {
+			retryMs = 10000
+		}
+		// Direct messages remain unread and feed cursors/consumed items remain untouched on NackWake!
+		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, fErr.Error(), retryMs)
+		return
+	}
+
+	// Only AFTER followupTaskWithTrigger has durably committed to Orbit Store:
+	// atomically ack the ticket AND mark its msg_ids read + record/advance its feed_seqs.
+	_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+}
+
+func (b *BusBridge) buildWakePromptReadOnly(
+	tk busWakeTicket,
+	inspected busInspectWakeResponse,
+) (prompt string, hasContent bool) {
+	validMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
+	for _, m := range inspected.Messages {
+		// pending_input:* mirrors exist solely so a RUNNING turn can discover queued user
+		// inputs via hook-check/bus_read; idle tasks are served by Orbit's native queue.
+		// Never wake a task from a pending_input:* mirror (AckWake will mark it read).
+		if extractPendingInputIDFromMeta(m.Meta) != "" {
+			continue
+		}
+		validMsgs = append(validMsgs, m)
+	}
+
+	feedItems := inspected.FeedItems
+	if len(validMsgs) == 0 && len(feedItems) == 0 {
+		// If this ticket originally carried msg_ids or feed_seqs (including timer tickets whose
+		// direct message was already read mid-turn, or tickets containing only pending_input mirrors),
+		// NEVER fall back to tk.Summary.
+		if len(tk.MsgIDs) > 0 || len(tk.FeedSeqs) > 0 || strings.TrimSpace(tk.Summary) == "" {
+			return "", false
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[Bus Wakeup · %s]", tk.Reason)
+	if tk.Priority == "urgent" {
+		sb.WriteString(" [URGENT]")
+	}
+	sb.WriteString("\n")
+
+	if len(validMsgs) > 0 {
+		sb.WriteString("\nDirect messages:\n")
+		for _, m := range validMsgs {
+			fromLabel := strings.TrimSpace(m.FromMailboxID)
+			if fromLabel == "" {
+				fromLabel = "unknown"
+			}
+			prioTag := ""
+			if m.Priority == "urgent" {
+				prioTag = " [urgent]"
+			}
+			fmt.Fprintf(&sb, "- from %s%s (msg_id=%s): %s\n", fromLabel, prioTag, m.MsgID, strings.TrimSpace(m.Body))
+		}
+	}
+
+	if len(feedItems) > 0 {
+		sb.WriteString("\nSubscribed feed alerts:\n")
+		for _, item := range feedItems {
+			fmt.Fprintf(&sb, "- [%s][%s] %s", item.TopicID, item.Severity, strings.TrimSpace(item.Title))
+			if s := strings.TrimSpace(item.Summary); s != "" {
+				fmt.Fprintf(&sb, " — %s", s)
+			}
+			if u := strings.TrimSpace(item.URL); u != "" {
+				fmt.Fprintf(&sb, " (%s)", u)
+			}
+			sb.WriteString("\n")
+		}
+	}
+
+	if len(validMsgs) == 0 && len(feedItems) == 0 && strings.TrimSpace(tk.Summary) != "" {
+		sb.WriteString("\n" + strings.TrimSpace(tk.Summary) + "\n")
+	}
+
+	return strings.TrimSpace(sb.String()), true
+}
+
+func extractPendingInputIDFromMeta(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ""
+	}
+	if v, ok := meta["pending_input_id"].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}

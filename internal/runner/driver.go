@@ -589,8 +589,12 @@ func supportsAntigravityMetaSystemPrompt(adapter protocol.Adapter, meta any) boo
 
 func (d *AgyAcpDriver) buildEnv() []string {
 	env := os.Environ()
-	if d.cfg.RunnerSock != "" {
-		env = setEnvVar(env, "ORBIT_RUNNER_SOCK", d.cfg.RunnerSock)
+	if d.cfg.RunnerSock != "" && d.cfg.RunnerSock != "none" {
+		sockPath := d.cfg.RunnerSock
+		if absSock, err := filepath.Abs(sockPath); err == nil {
+			sockPath = absSock
+		}
+		env = setEnvVar(env, "ORBIT_RUNNER_SOCK", sockPath)
 	}
 	if d.cfg.OrbitBinDir != "" {
 		curPath := os.Getenv("PATH")

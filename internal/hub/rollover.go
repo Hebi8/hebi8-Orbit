@@ -827,6 +827,9 @@ func (s *Server) maybeStartLazyRolloverRenewForFollowup(
 			return resp, true, http.StatusInternalServerError, "ERR_ROLLOVER_RENEW", err
 		}
 	}
+	if renewRes.BusWakeAlreadyDelivered {
+		return resp, true, http.StatusOK, "", nil
+	}
 	if !renewRes.Started {
 		return resp, false, 0, "", nil
 	}
@@ -896,6 +899,9 @@ func (s *Server) maybeStartLazyRolloverRenewForAnnotations(
 		default:
 			return resp, true, http.StatusInternalServerError, "ERR_ROLLOVER_RENEW", err
 		}
+	}
+	if renewRes.BusWakeAlreadyDelivered {
+		return resp, true, http.StatusOK, "", nil
 	}
 	if !renewRes.Started {
 		return resp, false, 0, "", nil
@@ -1041,12 +1047,17 @@ func (s *Server) settlePendingRolloverForTask(ctx context.Context, taskID string
 	})
 }
 
-func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.RolloverSettlementCandidate) bool {
+func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.RolloverSettlementCandidate) (settled bool) {
 	st := cand.State
 	taskID := st.TaskID
 	if taskID == "" || (st.ActiveRunID == "" && st.PendingSettlement == nil) {
 		return false
 	}
+	defer func() {
+		if settled {
+			s.syncBusTaskPresenceFromStore(ctx, taskID)
+		}
+	}()
 
 	// Build authoritative settlement record from PendingSettlement or terminal AttemptRecord.
 	var ps *store.RolloverPendingSettlement
@@ -1369,6 +1380,7 @@ func (s *Server) onOutboxBatchRolloverHooks(ctx context.Context, batchAttemptID 
 	// 2. Hidden rollover attempt finished -> settle idempotently via unified state machine.
 	if ingestRes.TerminalAttemptTrigger.IsInternalRollover() && ingestRes.TerminalAttemptID != "" {
 		s.settlePendingRolloverForTask(ctx, ingestRes.TaskID)
+		s.syncBusTaskPresenceFromStore(ctx, ingestRes.TaskID)
 		return
 	}
 
@@ -1378,8 +1390,11 @@ func (s *Server) onOutboxBatchRolloverHooks(ctx context.Context, batchAttemptID 
 	if ingestRes.AutoConsumeQueue {
 		consumed = s.consumeAndDispatchNextPendingInput(ctx, ingestRes.TaskID, ingestRes.SteerInputID)
 	}
-	if !consumed && ingestRes.TerminalAttemptID != "" && ingestRes.TerminalState == protocol.AttemptSucceeded {
-		s.maybeTriggerAutoRollover(ctx, ingestRes.TaskID, ingestRes.TerminalAttemptID)
+	if !consumed && ingestRes.TerminalAttemptID != "" {
+		s.syncBusTaskPresenceFromStore(ctx, ingestRes.TaskID)
+		if ingestRes.TerminalState == protocol.AttemptSucceeded {
+			s.maybeTriggerAutoRollover(ctx, ingestRes.TaskID, ingestRes.TerminalAttemptID)
+		}
 	}
 }
 

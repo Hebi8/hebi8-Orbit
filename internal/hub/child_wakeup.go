@@ -90,9 +90,7 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		return
 	}
 
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.startBG(func() {
 		if !s.enterWrite() {
 			return
 		}
@@ -111,15 +109,13 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		if triggerDrain {
 			s.ProcessPendingChildNotifications(ctx)
 		}
-	}()
+	})
 }
 
 // triggerChildNotificationDrainAsync schedules a background drain of durable pending child notifications
 // (e.g., immediately after a parent task's needs_verification block is cleared via verifiedSite=true).
 func (s *Server) triggerChildNotificationDrainAsync() {
-	s.bgWG.Add(1)
-	go func() {
-		defer s.bgWG.Done()
+	s.startBG(func() {
 		if !s.enterWrite() {
 			return
 		}
@@ -127,7 +123,7 @@ func (s *Server) triggerChildNotificationDrainAsync() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		s.ProcessPendingChildNotifications(ctx)
-	}()
+	})
 }
 
 // ProcessPendingChildNotifications serially consumes durable pending rows from child_parent_notifications

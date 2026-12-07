@@ -18,7 +18,9 @@ import (
 )
 
 // Bundle runs on the reserved single writer after intake has drained.
-func Bundle(ctx context.Context, writer *sql.Conn, cfg protocol.HubConfig, tmp string) (string, string, error) {
+// An optional pre-snapshotted busd SQLite path may be passed via extraBusDB; if omitted,
+// Bundle automatically snapshots <DataDir>/busd/bus.db when present on disk.
+func Bundle(ctx context.Context, writer *sql.Conn, cfg protocol.HubConfig, tmp string, extraBusDB ...string) (string, string, error) {
 	db := filepath.Join(tmp, "orbit.sqlite")
 	if _, err := writer.ExecContext(ctx, "VACUUM INTO ?", db); err != nil {
 		return "", "", err
@@ -71,6 +73,25 @@ func Bundle(ctx context.Context, writer *sql.Conn, cfg protocol.HubConfig, tmp s
 	}
 	if err = add("data/orbit.sqlite", db); err != nil {
 		return "", "", err
+	}
+	busSnapPath := ""
+	if len(extraBusDB) > 0 {
+		busSnapPath = strings.TrimSpace(extraBusDB[0])
+	}
+	if busSnapPath == "" && strings.TrimSpace(cfg.DataDir) != "" {
+		coldBusDB := filepath.Join(cfg.DataDir, "busd", "bus.db")
+		if fi, statErr := os.Stat(coldBusDB); statErr == nil && fi.Mode().IsRegular() {
+			snapTarget := filepath.Join(tmp, "bus.db")
+			if err = snapshotColdSQLite(ctx, coldBusDB, snapTarget); err != nil {
+				return "", "", fmt.Errorf("snapshot busd database: %w", err)
+			}
+			busSnapPath = snapTarget
+		}
+	}
+	if busSnapPath != "" {
+		if err = add("data/busd/bus.db", busSnapPath); err != nil {
+			return "", "", err
+		}
 	}
 	for _, dir := range []string{"git", "blobs", "deliveries", "hebi8-line", "pa", "scratch"} {
 		p := filepath.Join(cfg.DataDir, dir)
@@ -229,4 +250,18 @@ func syncPath(path string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+func snapshotColdSQLite(ctx context.Context, srcPath, dstPath string) error {
+	db, err := sql.Open("sqlite3", srcPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", dstPath); err != nil {
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return nil
 }

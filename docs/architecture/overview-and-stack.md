@@ -2,7 +2,7 @@
 
 - **项目名称与仓库**：用户可见品牌 **`hebi8/orbit`**（CLI `h8o`），Apache-2.0 开源仓库 **`Hebi8/hebi8-Orbit`**。
 - **定位**：单用户自用的多机 Agent **Project 交付与审阅工作台**。
-- **核心技术栈**：**100% 纯 Go (`CGO_ENABLED=0`) 核心 + 轻量 React Web/PWA + `egoist/mygo` 极薄桌面壳**，底层 100% 合规复用上游标准 ACP（`github.com/coder/acp-go-sdk`），并内建轻量 5 工具子会话 stdio MCP（`h8o mcp-serve`）与配套 CLI（`h8o child` / `h8o deliver`）。
+- **核心技术栈**：**100% 纯 Go (`CGO_ENABLED=0`) 核心 + 轻量 React Web/PWA + `egoist/mygo` 极薄桌面壳**，底层 100% 合规复用上游标准 ACP（`github.com/coder/acp-go-sdk`），同机托管独立异步会话信箱守护进程 `h8o-busd`（`busd/`），并内建轻量 12 工具 stdio MCP（`h8o mcp-serve`：7 个子会话/消息板工具 + 5 个会话总线工具）与配套 CLI（`h8o child` / `h8o bus` / `h8o deliver`）。
 - **核心原则**：以逻辑项目为中心隐藏机器切换、以不可变交付物与批注闭环为重心、底层 100% 合规复用上游标准 ACP、彻底脱离重型外部编排依赖。
 
 ---
@@ -36,7 +36,8 @@ flowchart TB
 
     subgraph HubNode["hub-node（唯一协调中枢 · 127.0.0.1 监听）"]
         TS["Tailscale Serve (HTTPS TLS 终结 & Origin 隔离)\n:443 -> h8o-hub UI/API/WS/Git\n:8443 -> Ryugi 主服务 (:27319)\n:8444 -> Ryugi Artboard (:27329)"]
-        Hub["h8o-hub (纯 Go 单二进制 · embed.FS 前端)\n• 单写 SQLite WAL (ncruces/go-sqlite3)\n• YAML + SQLite 动态注册表 & 配对认证\n• Git Smart HTTP Mirror & 冻结交付目录\n• RyugiBridge (活跃绑定单飞轮询 + 自愈)\n• SshDeployExecutor (正向 SSH -> deploy-vps)\n• Hebi8 / PA Runtime & 子会话唤醒调度"]
+        Hub["h8o-hub (纯 Go 单二进制 · embed.FS 前端)\n• 单写 SQLite WAL (ncruces/go-sqlite3)\n• YAML + SQLite 动态注册表 & 配对认证\n• Git Smart HTTP Mirror & 冻结交付目录\n• RyugiBridge (活跃绑定单飞轮询 + 自愈)\n• BusBridge (托管同机 h8o-busd + WakeClaimLoop)\n• SshDeployExecutor (正向 SSH -> deploy-vps)\n• Hebi8 / PA Runtime & 子会话唤醒调度"]
+        Busd["h8o-busd Sidecar (独立 Go Module · busd/)\n(Unix Socket / Loopback HTTP · 单写 SQLite WAL)\n• 直达信箱 · RSS/Webhook 订阅流 · 定时/Cron · 唤醒租约"]
         Ryugi["ryugi-artifacts Sidecar\n(黑盒闭源 · 只读交付快照 + 可写 .state)"]
         LocalRunner["hub-node h8o-runner (纯 Go · acp-go-sdk)\n(agy / claude-agent-acp / codex-acp)\n+ Unix Socket 代理内置子会话 MCP/CLI"]
         Nmem["可选跨项目记忆服务 (偏好与机器坑)"]
@@ -55,6 +56,7 @@ flowchart TB
     Mobile <-->|"HTTPS / WSS"| TS
     TS --> Hub
     TS --> Ryugi
+    Hub <-->|"Unix Socket / Loopback HTTP\n(托管生命周期 + 正向 WakeClaimLoop)"| Busd
     Hub <-->|"ryugi.cli/v1 JSON CLI\n(活跃绑定单飞轮询 + 手动同步)"| Ryugi
     Hub <-->|"本地 WSS"| LocalRunner
     Hub <-->|"出站 WSS + Git Smart HTTP"| MacRunner
@@ -82,7 +84,7 @@ flowchart TB
 2. **不整 fork `hebi8` 内核**：保留 Orbit 轻量单用户工作台定位，仅吸收其 Fold-Rollover 折叠长记忆线理念到 `internal/hub/hebi8_line.go`。
 3. **不向底层 Agent 注入重型通用 MCP 工具池**：
    - 保护各上游 Agent 的工具预算（例如 `agy` 的 eager 工具预算上限）；
-   - 仅通过 `h8o mcp-serve` 向需要子会话编排的会话暴露 **精确 5 个轻量 stdio MCP 工具**（经本机 Runner Unix Domain Socket + `X-Orbit-Delegate-Token` 鉴权），并同步提供零 token 开销的 `h8o child` / `h8o deliver` CLI。
+   - 仅通过 `h8o mcp-serve` 向会话暴露 **12 个轻量 stdio MCP 工具**（7 个子会话/共享消息板 `orbit_*` + 5 个会话总线 `bus_*`，经本机 Runner Unix Domain Socket + `X-Orbit-Delegate-Token` 鉴权并由 Hub 跨机代理，零新增暴露端口），并同步提供零 token 开销的 `h8o child` / `h8o bus` / `h8o deliver` CLI。
 4. **不做外部重型消息队列（Redis / NATS / Kafka）**：个人多机规模下由单写 SQLite WAL + Runner 本地有序 SQLite Outbox 补交即可完备解决。
 5. **不重写设计稿画布引擎**：设计稿对比、文档批注、HTML bench、verify report 全部黑盒复用 `ryugi-artifacts`；代码审阅用 Web 侧轻量 Diff（`react-diff-view` + `shiki`）+ 一键跳 IDE。
 
@@ -115,7 +117,7 @@ flowchart TB
 | **HTTP / WS 网关** | 标准库 `net/http` + **`go-chi/chi/v5`** + **`coder/websocket`** | `net/http/cgi` 挂载 `git-http-backend` 做受控 Git Smart HTTP；`embed.FS` 将 `web/dist` 打入 `h8o-hub` 单二进制 |
 | **SQLite 引擎** | **`ncruces/go-sqlite3` (`v0.38.0+`, MIT)** | 纯 Go 无 CGO（WASM 运行官方 SQLite C 源码）；支持 `_txlock=immediate` 强制 `BEGIN IMMEDIATE` 与在线一致热备 |
 | **ACP 协议栈** | **`github.com/coder/acp-go-sdk` (`v0.20.0+`)** + `agy acp --stdio --process-per-session` + `@agentclientprotocol/claude-agent-acp` + `@agentclientprotocol/codex-acp` | 100% 上游标准 ACP，支持跨适配器动态 `configOptions` 映射与热配置 |
-| **子会话编排通道** | 内置 `internal/mcpserver`（`h8o mcp-serve` 5 工具 stdio MCP）+ `h8o child` CLI + Runner Unix Domain Socket | 轻量可控，不引入重型第三方 MCP 工具池，兼顾 Agent 原生工具调用与 CLI 降级能力 |
+| **子会话与会话总线通道** | 内置 `internal/mcpserver`（`h8o mcp-serve` 12 工具 stdio MCP）+ `h8o child` / `h8o bus` CLI + Runner Unix Domain Socket + 同机 `h8o-busd` Sidecar | 轻量可控，不引入重型第三方 MCP 工具池，兼顾运行中伪全双工通信、跨机零端口代理与休眠事件唤醒 |
 | **设计稿 / 文档审阅画布** | **`ryugi-artifacts` 黑盒 Sidecar** | 闭源黑盒运行，由 `internal/hub/ryugi.go` 调 `ryugi.cli/v1` (`--format json`) 桥接与自愈，绝不 fork 其源码 |
 | **Web 前端** | **React 19 + Vite 6 + TypeScript + Tailwind CSS v4 + TanStack Query v5 + Zustand + `react-diff-view` + `shiki`** | 浏览器 / 移动端 PWA / `mygo` WebView 共享同一套 SPA，构建产物嵌入 `h8o-hub` |
 | **原生桌面壳** | **`desktop/` (`egoist/mygo`, WebView 模式)** | 独立 Go 模块（`desktop/go.mod`），内建首启引导页（`setup.html`）、托管本机 Hub/Runner、SSH Config 解析与原生 IDE 深链跳转 |
@@ -143,19 +145,20 @@ flowchart TB
 ```text
 hebi8-Orbit/
 ├── go.mod                          # Go 1.27.3+ (acp-go-sdk, ncruces/go-sqlite3, coder/websocket, chi)
-├── Makefile                        # gen-types, build-web, build, build-desktop, build-all, test, test-desktop, check-privacy
+├── Makefile                        # gen-types, build-web, build, build-bus, build-desktop, build-all, test, test-bus, test-desktop, check-privacy
 ├── AGENTS.md                       # 工程约束、命令、文档归档与 Ryugi 双向对齐规范（CLAUDE.md 软链指向此处）
+├── busd/                           # 独立 Go 模块（busd/go.mod）：h8o-busd 异步会话信箱、RSS/Webhook 订阅流、定时/Cron 与唤醒队列（零耦合主模块）
 ├── cmd/
-│   ├── h8o-hub/                    # 中心中枢单二进制（embed.FS 嵌入 web/dist）
+│   ├── h8o-hub/                    # 中心中枢单二进制（embed.FS 嵌入 web/dist，自动托管同机 h8o-busd）
 │   ├── h8o-runner/                 # 跨机薄 ACP Runner 单二进制
-│   ├── h8o/                        # 终端 CLI（up/pair/join/discover/agents/machines/projects/service/init/tasks/child/mcp-serve/deliver/approvals/hebi8/artifacts/brief/status/doctor/open）
+│   ├── h8o/                        # 终端 CLI（up/pair/join/discover/agents/machines/projects/service/init/tasks/child/bus/mcp-serve/deliver/approvals/hebi8/artifacts/brief/status/doctor/open）
 │   └── gen-ts/                     # Go 协议类型 -> web/src/generated/protocol.ts 代码生成器
 ├── internal/
 │   ├── protocol/                   # 唯一状态机枚举、DTO、WS/API 帧与配置定义（go generate 入口）
-│   ├── store/                      # ncruces/go-sqlite3 WAL、schema 迁移、tasks/children/hebi8/v3_projects/onboarding/outbox/queue/approvals
-│   ├── hub/                        # HTTP/WS 网关、调度器、子会话唤醒 (child_wakeup)、Hebi8 Fold-Rollover 线、配对认证、Git Smart HTTP、RyugiBridge、SSH 配置与部署
+│   ├── store/                      # ncruces/go-sqlite3 WAL、schema 迁移、tasks/children/bus/hebi8/v3_projects/onboarding/outbox/queue/approvals
+│   ├── hub/                        # HTTP/WS 网关、调度器、子会话唤醒 (child_wakeup)、BusBridge (托管 h8o-busd + WakeClaimLoop)、Hebi8 Fold-Rollover 线、配对认证、Git Smart HTTP、RyugiBridge、SSH 配置与部署
 │   ├── runner/                     # ACP 驱动 (agy/claude/codex)、每会话串行锁、Swarm 观测、本地 Outbox、Worktree、Agent 自动探测/装桥、Unix Socket 代理
-│   ├── mcpserver/                  # 内置 5 工具子会话 stdio MCP Server（转发至本地 Runner Unix Socket）
+│   ├── mcpserver/                  # 内置 12 工具 stdio MCP Server（7 orbit_* + 5 bus_*，转发至本地 Runner Unix Socket）
 │   ├── gitops/                     # 零污染临时索引打包、双基线 Diff、普通文件夹轻量快照、裸仓库镜像与目录浏览
 │   ├── discovery/                  # Tailscale / LAN 手动发现与探测
 │   └── sshcfg/                     # SSH Config 解析与主机别名映射
@@ -172,5 +175,5 @@ hebi8-Orbit/
 └── docs/                           # 全部架构设计、UX 规格与历史归档（见 docs/README.md）
 ```
 
-> **为什么同时保留 `h8o` CLI 与轻量 5 工具 `h8o mcp-serve`？**
-> 遵循不向底层 Agent 注入重型编排 MCP 工具池的原则：日常交付与状态查询通过零冷启动的 `h8o deliver` / `h8o child` CLI 完成；一等子会话编排仅暴露精确 5 个面向本地 Runner Unix Socket 的 stdio MCP 工具（`spawn / list / inspect / message / cancel` 语义），既不撑爆 `agy` 等适配器的 eager 工具预算，又能让不支持原生子会话或需要跨机派发的 Agent 顺畅编排一等子会话。
+> **为什么同时保留 `h8o` CLI 与轻量 12 工具 `h8o mcp-serve`？**
+> 遵循不向底层 Agent 注入重型编排 MCP 工具池的原则：日常交付与状态查询通过零冷启动的 `h8o deliver` / `h8o child` / `h8o bus` CLI 完成；内置 `h8o mcp-serve` 仅暴露 12 个紧凑工具（7 个面向子会话与共享消息板的 `orbit_*` 工具 + 5 个面向异步信箱/订阅流/定时的 `bus_*` 工具），全部经本地 Runner Unix Socket + `X-Orbit-Delegate-Token` 转发至 Hub，既不撑爆 `agy` 等适配器的 eager 工具预算，又能让不支持原生子会话或需要跨机协作与运行中伪全双工通信的 Agent 零配置顺畅工作。

@@ -313,7 +313,7 @@ func (s *Server) handleRunnerDelegateSpawn(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, status, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, resp)
 }
 
 func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +358,7 @@ func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request
 			}
 			peers = append(peers, sib)
 		}
-		writeJSON(w, http.StatusOK, runnerDelegateListResponse{
+		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, runnerDelegateListResponse{
 			ParentTaskID: callerTask.ParentTaskID,
 			Scope:        "siblings",
 			Children:     peers,
@@ -414,7 +414,7 @@ func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, out)
 }
 
 func (s *Server) verifyDirectChildScope(ctx context.Context, parentTaskID, childTaskID string) (int, string, error) {
@@ -514,7 +514,7 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, status, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, resp)
 }
 
 func (s *Server) handleRunnerDelegateRead(w http.ResponseWriter, r *http.Request) {
@@ -541,7 +541,7 @@ func (s *Server) handleRunnerDelegateRead(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusInternalServerError, "ERR_TASK_TRANSCRIPT", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, resp)
 }
 
 func (s *Server) handleRunnerDelegateCancel(w http.ResponseWriter, r *http.Request) {
@@ -573,7 +573,7 @@ func (s *Server) handleRunnerDelegateCancel(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, status, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, resp)
 }
 
 func (s *Server) handleRunnerDelegateBoardRead(w http.ResponseWriter, r *http.Request) {
@@ -601,7 +601,7 @@ func (s *Server) handleRunnerDelegateBoardRead(w http.ResponseWriter, r *http.Re
 		writeAPIError(w, http.StatusInternalServerError, "ERR_BOARD_GET", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, board)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, board)
 }
 
 func (s *Server) handleRunnerDelegateBoardPost(w http.ResponseWriter, r *http.Request) {
@@ -638,5 +638,5 @@ func (s *Server) handleRunnerDelegateBoardPost(w http.ResponseWriter, r *http.Re
 		s.broker.Broadcast(*ev)
 		s.deliverBoardMessageMentions(r.Context(), msg.TaskID, &msg, strings.TrimSpace(req.ParentTaskID), protocol.ActorAgent, "agent:"+runnerMachineID)
 	}
-	writeJSON(w, http.StatusCreated, msg)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusCreated, req.ParentTaskID, msg)
 }

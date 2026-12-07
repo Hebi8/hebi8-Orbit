@@ -175,8 +175,10 @@ func estimateDirectMessageBytes(m model.DirectMessage) int {
 }
 
 // ReadDirectMessages reads direct messages for mailbox_id subject to both limit and
-// MaxPagePayloadBytes, atomically marks ONLY the returned page's unread messages as read,
-// and skips any pending wake tickets whose direct + feed payloads are now completely consumed.
+// MaxPagePayloadBytes. When req.Peek is false, atomically marks ONLY the returned page's
+// unread messages as read and skips any pending wake tickets whose direct + feed payloads
+// are now completely consumed. When req.Peek is true, executes read-only on the RO pool
+// without mutating message states or wake tickets.
 func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRequest) (model.ReadMessagesResponse, error) {
 	mailboxID := strings.TrimSpace(req.MailboxID)
 	if mailboxID == "" {
@@ -190,11 +192,7 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 		limit = 100
 	}
 
-	var resp model.ReadMessagesResponse
-	var notifyHostID string
-	now := s.nowMs()
-
-	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	queryPage := func(tx *sql.Tx) ([]model.DirectMessage, error) {
 		var rows *sql.Rows
 		var err error
 		if req.IncludeRead {
@@ -207,6 +205,16 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 				ORDER BY msg_seq DESC
 				LIMIT ?
 			`, mailboxID, limit)
+		} else if req.AfterSeq > 0 {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT msg_seq, msg_id, to_mailbox_id, from_mailbox_id, reply_to_msg_id,
+				       priority, body, meta_json, idempotency_key, state,
+				       notified_count, last_notified_at, created_at, read_at
+				FROM direct_messages
+				WHERE to_mailbox_id = ? AND state = 'unread' AND msg_seq > ?
+				ORDER BY msg_seq ASC
+				LIMIT ?
+			`, mailboxID, req.AfterSeq, limit)
 		} else {
 			rows, err = tx.QueryContext(ctx, `
 				SELECT msg_seq, msg_id, to_mailbox_id, from_mailbox_id, reply_to_msg_id,
@@ -219,7 +227,7 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 			`, mailboxID, limit)
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		var msgs []model.DirectMessage
@@ -228,7 +236,7 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 			m, err := scanDirectMessage(rows)
 			if err != nil {
 				rows.Close()
-				return err
+				return nil, err
 			}
 			est := estimateDirectMessageBytes(m)
 			if len(msgs) > 0 && totalBytes+est > MaxPagePayloadBytes {
@@ -239,7 +247,7 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		rows.Close()
 
@@ -248,6 +256,41 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 			for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
 				msgs[i], msgs[j] = msgs[j], msgs[i]
 			}
+		}
+		if msgs == nil {
+			msgs = []model.DirectMessage{}
+		}
+		return msgs, nil
+	}
+
+	var resp model.ReadMessagesResponse
+	if req.Peek {
+		err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+			msgs, err := queryPage(tx)
+			if err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM direct_messages WHERE to_mailbox_id = ? AND state = 'unread'
+			`, mailboxID).Scan(&resp.RemainingUnread); err != nil {
+				return err
+			}
+			resp.Messages = msgs
+			return nil
+		})
+		if err != nil {
+			return model.ReadMessagesResponse{}, err
+		}
+		return resp, nil
+	}
+
+	var notifyHostID string
+	now := s.nowMs()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		msgs, err := queryPage(tx)
+		if err != nil {
+			return err
 		}
 
 		// Mark ONLY the returned page's unread messages as read.
@@ -291,14 +334,80 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 			return err
 		}
 
-		if msgs == nil {
-			msgs = []model.DirectMessage{}
-		}
 		resp.Messages = msgs
 		return nil
 	})
 	if err != nil {
 		return model.ReadMessagesResponse{}, err
+	}
+	if notifyHostID != "" {
+		s.wakeSignals.Notify(notifyHostID)
+	}
+	return resp, nil
+}
+
+// AckDirectMessages marks specific unread direct messages for mailbox_id as read,
+// selected by msg_ids and/or idempotency_keys, and skips any pending wake tickets
+// whose referenced items are now completely consumed.
+func (s *Store) AckDirectMessages(ctx context.Context, req model.AckMessagesRequest) (model.AckMessagesResponse, error) {
+	mailboxID := strings.TrimSpace(req.MailboxID)
+	if mailboxID == "" {
+		return model.AckMessagesResponse{}, fmt.Errorf("%w: mailbox_id is required", ErrInvalidInput)
+	}
+	msgIDs := make([]string, 0, len(req.MsgIDs))
+	for _, id := range req.MsgIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			msgIDs = append(msgIDs, id)
+		}
+	}
+	idemKeys := make([]string, 0, len(req.IdempotencyKeys))
+	for _, k := range req.IdempotencyKeys {
+		if k = strings.TrimSpace(k); k != "" {
+			idemKeys = append(idemKeys, k)
+		}
+	}
+	if len(msgIDs) == 0 && len(idemKeys) == 0 {
+		return model.AckMessagesResponse{}, nil
+	}
+
+	var resp model.AckMessagesResponse
+	var notifyHostID string
+	now := s.nowMs()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var conds []string
+		args := []any{now, mailboxID}
+		if len(msgIDs) > 0 {
+			ph, a := inClauseArgs(msgIDs)
+			conds = append(conds, "msg_id IN ("+ph+")")
+			args = append(args, a...)
+		}
+		if len(idemKeys) > 0 {
+			ph, a := inClauseArgs(idemKeys)
+			conds = append(conds, "idempotency_key IN ("+ph+")")
+			args = append(args, a...)
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE direct_messages
+			SET state = 'read', read_at = ?
+			WHERE to_mailbox_id = ? AND state = 'unread' AND (`+strings.Join(conds, " OR ")+`)
+		`, args...)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			resp.MarkedRead = int(n)
+			skipped, nextHost, sErr := skipConsumedPendingTicketsTx(ctx, tx, mailboxID, now)
+			if sErr != nil {
+				return sErr
+			}
+			resp.SkippedTickets = skipped
+			notifyHostID = nextHost
+		}
+		return nil
+	})
+	if err != nil {
+		return model.AckMessagesResponse{}, err
 	}
 	if notifyHostID != "" {
 		s.wakeSignals.Notify(notifyHostID)

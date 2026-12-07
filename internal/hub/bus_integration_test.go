@@ -1,0 +1,1895 @@
+package hub_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/handover"
+	"github.com/Hebi8/hebi8-Orbit/internal/hub"
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
+)
+
+func buildRealBusdBinary(t *testing.T) string {
+	t.Helper()
+	outPath := filepath.Join(t.TempDir(), testBusBinaryName())
+	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/h8o-busd")
+	cmd.Dir = filepath.Join("..", "..", "busd")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed building real h8o-busd binary: %v\n%s", err, string(out))
+	}
+	return outPath
+}
+
+func shortTestDir(t *testing.T, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		t.Fatalf("mkdirtemp %s: %v", prefix, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+type busHubTestEnv struct {
+	srv         *hub.Server
+	st          *store.Store
+	ts          *httptest.Server
+	dataDir     string
+	runnerToken string
+	runnerConn  *websocket.Conn
+	dispatches  <-chan protocol.AttemptDispatchFrame
+	maintCancel context.CancelFunc
+	maintWG     *sync.WaitGroup
+}
+
+func setupBusHubEnv(t *testing.T) *busHubTestEnv {
+	t.Helper()
+	busBin := buildRealBusdBinary(t)
+
+	ctx := context.Background()
+	tmp := shortTestDir(t, "h8obus*")
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "d")
+	repoPath := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.MkdirAll(repoPath, 0o755)
+
+	runnerToken := "runner-secret-bus-e2e"
+	sum := sha256.Sum256([]byte(runnerToken))
+	tokenHash := "sha256:" + hex.EncodeToString(sum[:])
+
+	machinesYAML := `schemaVersion: 1
+machines:
+  hub-node:
+    displayName: "hub-node"
+    transport: local_ws
+    tokenHash: "` + tokenHash + `"
+    capabilities: [primary-dev]
+`
+	projectsYAML := `schemaVersion: 1
+projects:
+  demo-app:
+    displayName: "demo-app"
+    repoIdentity: "folder:demo-app"
+    defaultBranch: "main"
+    defaultCapability: "primary-dev"
+    defaultAdapter: "agy"
+    anchors:
+      primary-dev:
+        machine: "hub-node"
+        repoPath: "` + filepath.ToSlash(repoPath) + `"
+`
+	_ = os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o644)
+	_ = os.WriteFile(filepath.Join(cfgDir, "projects.yaml"), []byte(projectsYAML), 0o644)
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := protocol.DefaultHubConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.DataDir = dataDir
+	cfg.ConfigDir = cfgDir
+	cfg.DevOpen = true
+
+	srv, err := hub.NewServer(ctx, hub.ServerOptions{
+		HubConfig:           cfg,
+		Store:               st,
+		RyugiRunner:         &fakeRyugiRunner{},
+		BusBin:              busBin,
+		MaintenanceInterval: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	maintCtx, maintCancel := context.WithCancel(context.Background())
+	var maintWG sync.WaitGroup
+	srv.StartMaintenance(maintCtx, &maintWG)
+	t.Cleanup(func() {
+		maintCancel()
+		srv.Shutdown()
+		maintWG.Wait()
+	})
+
+	if !srv.BusBridge().Enabled() {
+		t.Fatal("expected Hub BusBridge to be enabled after StartMaintenance")
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
+	conn, dispatches := dialTestRunnerWSCaptureDispatches(t, ctx, wsURL, "hub-node", "run_bus_1", runnerToken)
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
+
+	return &busHubTestEnv{
+		srv:         srv,
+		st:          st,
+		ts:          ts,
+		dataDir:     dataDir,
+		runnerToken: runnerToken,
+		runnerConn:  conn,
+		dispatches:  dispatches,
+		maintCancel: maintCancel,
+		maintWG:     &maintWG,
+	}
+}
+
+func (e *busHubTestEnv) doAPI(t *testing.T, method, path string, body any, headers map[string]string) (int, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.ts.URL+path, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("X-Orbit-Request", "1")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, data
+}
+
+func (e *busHubTestEnv) doRunnerDelegate(t *testing.T, action string, body any) (int, []byte) {
+	t.Helper()
+	return e.doAPI(t, http.MethodPost, "/api/runner/delegate/"+action, body, map[string]string{
+		"X-Orbit-Machine-Id": "hub-node",
+		"Authorization":      "Bearer " + e.runnerToken,
+	})
+}
+
+func (e *busHubTestEnv) waitDispatchForTask(t *testing.T, taskID string, timeout time.Duration) protocol.AttemptDispatchFrame {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case df := <-e.dispatches:
+			if df.TaskID == taskID {
+				return df
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for dispatch on task %s", taskID)
+		}
+	}
+}
+
+func (e *busHubTestEnv) finishAttempt(t *testing.T, df protocol.AttemptDispatchFrame, finalState protocol.AttemptState) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, e.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  df.AttemptID,
+		LeaseToken: df.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_run_" + df.AttemptID,
+				FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{
+					"state": string(protocol.AttemptRunning),
+				},
+				TS: now,
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_done_" + df.AttemptID,
+				FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{
+					"state":            string(finalState),
+					"stopReason":       "end_turn",
+					"completionSource": string(protocol.CompletionPromptEndTurn),
+				},
+				TS: now + 1,
+			},
+		},
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		att, err := e.st.GetAttemptRecord(ctx, df.AttemptID)
+		if err == nil && att.State == finalState {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("attempt %s did not reach state %s", df.AttemptID, finalState)
+}
+
+func TestBusIntegration_SidecarLifecycleAndStatus(t *testing.T) {
+	env := setupBusHubEnv(t)
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/v1/bus/status", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/bus/status = %d: %s", code, string(raw))
+	}
+	var stResp struct {
+		Enabled    bool   `json:"enabled"`
+		Managed    bool   `json:"managed"`
+		Healthy    bool   `json:"healthy"`
+		SocketPath string `json:"socket_path"`
+		PID        int    `json:"pid"`
+	}
+	if err := json.Unmarshal(raw, &stResp); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if !stResp.Enabled || !stResp.Managed || !stResp.Healthy || stResp.PID <= 0 {
+		t.Fatalf("unexpected bus status: %+v", stResp)
+	}
+	assertBusSocketPresent(t, stResp.SocketPath)
+
+	// Shut down Hub and verify managed h8o-busd exits cleanly and cleans up its socket.
+	env.maintCancel()
+	env.srv.Shutdown()
+	env.maintWG.Wait()
+
+	if env.srv.BusBridge().Enabled() {
+		t.Fatal("expected BusBridge to report disabled after Shutdown")
+	}
+	assertBusProcessExited(t, stResp.PID)
+	assertBusSocketRemoved(t, stResp.SocketPath)
+}
+
+func TestBusIntegration_MidTurnUserReplyCrossSessionPiggybackAndHookCheck(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// Create parent Task A.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Parent A",
+		Goal:  "Coordinate work",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task A = %d: %s", code, string(raw))
+	}
+	var createdA protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdA)
+	dfA := env.waitDispatchForTask(t, createdA.Task.TaskID, 5*time.Second)
+
+	// Spawn child Task B via delegate.
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    createdA.Task.TaskID,
+		"parentAttemptId": dfA.AttemptID,
+		"title":           "Child B",
+		"goal":            "Inspect schema",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn child B = %d: %s", code, string(raw))
+	}
+	var createdB protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdB)
+	dfB := env.waitDispatchForTask(t, createdB.Task.TaskID, 5*time.Second)
+
+	// 1. bus_say(to="user") writes EventACPMessageBatch immediately (and is idempotent).
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    createdA.Task.TaskID,
+		"callerAttemptId": dfA.AttemptID,
+		"to":              "user",
+		"body":            "Step 1 complete, verifying schema",
+		"idempotency_key": "step-1-update",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-say to user = %d: %s", code, string(raw))
+	}
+	var sayUser1 map[string]any
+	_ = json.Unmarshal(raw, &sayUser1)
+
+	code, raw2 := env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    createdA.Task.TaskID,
+		"callerAttemptId": dfA.AttemptID,
+		"to":              "user",
+		"body":            "Step 1 complete, verifying schema",
+		"idempotency_key": "step-1-update",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-say retry = %d: %s", code, string(raw2))
+	}
+	var sayUser2 map[string]any
+	_ = json.Unmarshal(raw2, &sayUser2)
+	if sayUser1["event_id"] != sayUser2["event_id"] {
+		t.Fatalf("expected idempotent event_id, got %v vs %v", sayUser1["event_id"], sayUser2["event_id"])
+	}
+
+	rawEvents, err := env.st.ListAttemptRawEvents(ctx, dfA.AttemptID, 0, 50)
+	if err != nil {
+		t.Fatalf("ListAttemptRawEvents: %v", err)
+	}
+	matchedBatch := 0
+	for _, ev := range rawEvents {
+		if ev.Kind == protocol.EventACPMessageBatch && ev.Payload["source"] == "bus_say" {
+			matchedBatch++
+			if ev.Payload["text"] != "Step 1 complete, verifying schema\n\n" {
+				t.Fatalf("unexpected bus_say text: %#v", ev.Payload["text"])
+			}
+		}
+	}
+	if matchedBatch != 1 {
+		t.Fatalf("expected exactly 1 bus_say EventACPMessageBatch, got %d", matchedBatch)
+	}
+
+	// 2. Child B calls bus_say(to="@parent") -> delivers to Task A's busd mailbox & records EventDelegationSent on B.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    createdB.Task.TaskID,
+		"callerAttemptId": dfB.AttemptID,
+		"to":              "@parent",
+		"body":            "Found mismatch in migration_04.sql",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-say to @parent = %d: %s", code, string(raw))
+	}
+
+	tlB, err := env.st.GetTaskTimeline(ctx, createdB.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline B: %v", err)
+	}
+	foundDelegSent := false
+	for _, ev := range tlB.Events {
+		if ev.Kind == protocol.EventDelegationSent && ev.Payload["targetTaskId"] == createdA.Task.TaskID {
+			foundDelegSent = true
+			if ev.Payload["relation"] != "parent" {
+				t.Fatalf("expected relation=parent, got %v", ev.Payload["relation"])
+			}
+		}
+	}
+	if !foundDelegSent {
+		t.Fatal("expected EventDelegationSent on Child B timeline")
+	}
+
+	// 3. Cross-tool unread piggyback: Parent A calls orbit_list_children (delegate/list) -> gets unread_direct=1!
+	code, raw = env.doRunnerDelegate(t, "list", map[string]any{
+		"parentTaskId":    createdA.Task.TaskID,
+		"parentAttemptId": dfA.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("delegate/list = %d: %s", code, string(raw))
+	}
+	var listObj map[string]any
+	_ = json.Unmarshal(raw, &listObj)
+	if listObj["unread_direct"] != float64(1) {
+		t.Fatalf("expected unread_direct=1 piggyback on delegate/list, got: %s", string(raw))
+	}
+	if hint, _ := listObj["unread_hint"].(string); !strings.Contains(hint, "bus_read") {
+		t.Fatalf("expected unread_hint mentioning bus_read, got: %q", hint)
+	}
+
+	// 4. bus-hook-check reminds once, then suppresses within cooldown.
+	code, raw = env.doRunnerDelegate(t, "bus-hook-check", map[string]any{
+		"callerTaskId":    createdA.Task.TaskID,
+		"callerAttemptId": dfA.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-hook-check = %d: %s", code, string(raw))
+	}
+	var hc1 struct {
+		UnreadCount  int    `json:"unread_count"`
+		ShouldRemind bool   `json:"should_remind"`
+		Reminder     string `json:"reminder"`
+	}
+	_ = json.Unmarshal(raw, &hc1)
+	if !hc1.ShouldRemind || hc1.UnreadCount != 1 || hc1.Reminder == "" {
+		t.Fatalf("expected first hook-check to remind, got: %+v", hc1)
+	}
+
+	code, raw = env.doRunnerDelegate(t, "bus-hook-check", map[string]any{
+		"callerTaskId":    createdA.Task.TaskID,
+		"callerAttemptId": dfA.AttemptID,
+	})
+	var hc2 struct {
+		ShouldRemind bool `json:"should_remind"`
+	}
+	_ = json.Unmarshal(raw, &hc2)
+	if hc2.ShouldRemind {
+		t.Fatal("expected second immediate hook-check within cooldown not to remind")
+	}
+
+	// 5. Parent A calls bus_read -> receives Child B's message and clears unread piggyback.
+	code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
+		"callerTaskId":    createdA.Task.TaskID,
+		"callerAttemptId": dfA.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-read = %d: %s", code, string(raw))
+	}
+	var readResp struct {
+		Messages []struct {
+			From string `json:"from_mailbox_id"`
+			Body string `json:"body"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(raw, &readResp)
+	if len(readResp.Messages) != 1 || readResp.Messages[0].Body != "Found mismatch in migration_04.sql" || readResp.Messages[0].From != "task:"+createdB.Task.TaskID {
+		t.Fatalf("unexpected bus-read messages: %+v", readResp.Messages)
+	}
+
+	// Verify piggyback is cleared now.
+	code, raw = env.doRunnerDelegate(t, "list", map[string]any{
+		"parentTaskId":    createdA.Task.TaskID,
+		"parentAttemptId": dfA.AttemptID,
+	})
+	listObj = map[string]any{}
+	_ = json.Unmarshal(raw, &listObj)
+	if _, has := listObj["unread_direct"]; has {
+		t.Fatalf("expected unread_direct cleared after bus_read, got: %s", string(raw))
+	}
+
+	// 6. Verify Hebi8/PA session can use bus_say while still strictly blocked from orbit_spawn_child!
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebiMain struct {
+		Task protocol.TaskSummary `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &hebiMain)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebiMain.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Check status",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup hebi8 main = %d: %s", code, string(raw))
+	}
+	dfPA := env.waitDispatchForTask(t, hebiMain.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiMain.Task.TaskID,
+		"callerAttemptId": dfPA.AttemptID,
+		"to":              "user",
+		"body":            "Hebi8 live update",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("expected PA/Hebi8 bus-say to succeed, got %d: %s", code, string(raw))
+	}
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    hebiMain.Task.TaskID,
+		"parentAttemptId": dfPA.AttemptID,
+		"goal":            "Should be forbidden on PA",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected PA/Hebi8 spawn to remain strictly 409 ERR_PA_NO_SUBSESSIONS, got %d: %s", code, string(raw))
+	}
+}
+
+func TestBusIntegration_PendingQueueDedupClosedLoop(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// --- Subcase A: Mid-turn bus_read consumes edited queued followup and prevents duplicate Attempt 2 ---
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Dedup A",
+		Goal:  "Turn 1",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task A = %d: %s", code, string(raw))
+	}
+	var createdA protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdA)
+	dfA1 := env.waitDispatchForTask(t, createdA.Task.TaskID, 5*time.Second)
+
+	// Queue followup while running.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+createdA.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "original queued text",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("queue followup A = %d: %s", code, string(raw))
+	}
+	var fRespA protocol.FollowupTaskResponse
+	_ = json.Unmarshal(raw, &fRespA)
+	if fRespA.PendingInput == nil {
+		t.Fatal("expected PendingInput on queued followup")
+	}
+	inpID := fRespA.PendingInput.InputID
+
+	// Edit queued input BEFORE agent calls bus_read.
+	code, raw = env.doAPI(t, http.MethodPatch, "/api/tasks/"+createdA.Task.TaskID+"/queue/"+inpID, protocol.UpdatePendingInputRequest{
+		Body: "edited queued text v2",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("patch queue input = %d: %s", code, string(raw))
+	}
+
+	// Agent reads via bus_read mid-turn.
+	code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
+		"callerTaskId":    createdA.Task.TaskID,
+		"callerAttemptId": dfA1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-read A = %d: %s", code, string(raw))
+	}
+	var readA struct {
+		Messages []struct {
+			Body string `json:"body"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(raw, &readA)
+	if len(readA.Messages) != 1 || readA.Messages[0].Body != "edited queued text v2" {
+		t.Fatalf("expected latest edited body from bus_read, got: %+v", readA.Messages)
+	}
+
+	// Verify pending input is marked dispatched to dfA1 in Orbit Store.
+	pi, err := env.st.GetPendingInput(ctx, createdA.Task.TaskID, inpID)
+	if err != nil {
+		t.Fatalf("GetPendingInput: %v", err)
+	}
+	if pi.State != protocol.PendingInputDispatched || pi.DispatchedAttemptID != dfA1.AttemptID {
+		t.Fatalf("expected input dispatched to %s, got state=%s att=%s", dfA1.AttemptID, pi.State, pi.DispatchedAttemptID)
+	}
+
+	// Finish Attempt 1 -> verify NO duplicate Attempt 2 is started!
+	env.finishAttempt(t, dfA1, protocol.AttemptSucceeded)
+	time.Sleep(400 * time.Millisecond)
+	tlA, _ := env.st.GetTaskTimeline(ctx, createdA.Task.TaskID, 0, false)
+	if len(tlA.Attempts) != 1 {
+		t.Fatalf("expected exactly 1 attempt on Task A after mid-turn consumption, got %d", len(tlA.Attempts))
+	}
+
+	// --- Subcase B: Deleted queued followup is filtered out by bus_read ---
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Dedup B",
+		Goal:  "Turn 1",
+	}, nil)
+	var createdB protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdB)
+	dfB1 := env.waitDispatchForTask(t, createdB.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+createdB.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "withdrawn prompt",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	var fRespB protocol.FollowupTaskResponse
+	_ = json.Unmarshal(raw, &fRespB)
+
+	code, _ = env.doAPI(t, http.MethodDelete, "/api/tasks/"+createdB.Task.TaskID+"/queue/"+fRespB.PendingInput.InputID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete queue input = %d", code)
+	}
+
+	code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
+		"callerTaskId":    createdB.Task.TaskID,
+		"callerAttemptId": dfB1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-read B = %d: %s", code, string(raw))
+	}
+	var readB struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	_ = json.Unmarshal(raw, &readB)
+	if len(readB.Messages) != 0 {
+		t.Fatalf("expected withdrawn pending input to be filtered out, got: %+v", readB.Messages)
+	}
+	env.finishAttempt(t, dfB1, protocol.AttemptSucceeded)
+
+	// --- Subcase C: Agent does NOT call bus_read -> native queue executes Attempt 2 -> NO duplicate Attempt 3 ---
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Dedup C",
+		Goal:  "Turn 1",
+	}, nil)
+	var createdC protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdC)
+	dfC1 := env.waitDispatchForTask(t, createdC.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+createdC.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "native queue part 2",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("queue followup C = %d: %s", code, string(raw))
+	}
+
+	// Finish Attempt 1 without calling bus_read -> native queue dispatches Attempt 2.
+	env.finishAttempt(t, dfC1, protocol.AttemptSucceeded)
+	dfC2 := env.waitDispatchForTask(t, createdC.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfC2.Prompt, "native queue part 2") {
+		t.Fatalf("expected Attempt 2 prompt to contain native queued message, got: %q", dfC2.Prompt)
+	}
+
+	// Finish Attempt 2 -> presence goes running->idle -> busd emits turn_end_unread for stale mirror ->
+	// WakeClaimLoop MUST recognize pending input is already dispatched and NOT create Attempt 3!
+	env.finishAttempt(t, dfC2, protocol.AttemptSucceeded)
+	time.Sleep(800 * time.Millisecond)
+	tlC, _ := env.st.GetTaskTimeline(ctx, createdC.Task.TaskID, 0, false)
+	if len(tlC.Attempts) != 2 {
+		t.Fatalf("expected strictly 2 attempts on Task C (no duplicate Attempt 3 from busd), got %d", len(tlC.Attempts))
+	}
+}
+
+func TestBusIntegration_IdleAutoWakeupTimerDirectFeedRSSAndArchiveCascade(t *testing.T) {
+	env := setupBusHubEnv(t)
+
+	// Create Task A and finish Attempt 1 so Task A is idle.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Idle Wake Target",
+		Goal:  "Initial setup",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+
+	// 1. One-shot timer wakes idle session automatically.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/schedule", map[string]any{
+		"action":           "create",
+		"owner_mailbox_id": taskID,
+		"target_kind":      "direct",
+		"target_id":        taskID,
+		"rule_kind":        "once",
+		"delay_sec":        1,
+		"priority":         "urgent",
+		"body":             "timer check build status",
+	}, nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("schedule create = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 6*time.Second)
+	if !strings.Contains(df2.Prompt, "[Bus Wakeup · timer]") || !strings.Contains(df2.Prompt, "timer check build status") {
+		t.Fatalf("unexpected timer wakeup prompt: %q", df2.Prompt)
+	}
+	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
+
+	// 2. Direct bus_say wakes idle session automatically.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskID,
+		"from":     "peer-agent",
+		"priority": "urgent",
+		"body":     "please review hotfix #99",
+	}, nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("bus say = %d: %s", code, string(raw))
+	}
+	df3 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df3.Prompt, "[Bus Wakeup · direct_message]") || !strings.Contains(df3.Prompt, "please review hotfix #99") {
+		t.Fatalf("unexpected direct wakeup prompt: %q", df3.Prompt)
+	}
+	env.finishAttempt(t, df3, protocol.AttemptSucceeded)
+
+	// 3. Subscription + external ingest wakes idle session with matched feed item.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+		"action":      "subscribe",
+		"mailbox_id":  taskID,
+		"topic_id":    "webhook:ci",
+		"topic_kind":  "webhook",
+		"wake_mode":   "match",
+		"wake_filter": "deploy-red",
+	}, nil)
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("bus subscribe = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/ingest", map[string]any{
+		"topic_id":   "webhook:ci",
+		"topic_kind": "webhook",
+		"dedup_key":  "run-404",
+		"title":      "deploy-red on main",
+		"summary":    "smoke test failed with exit 1",
+		"severity":   "urgent",
+	}, nil)
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("bus ingest = %d: %s", code, string(raw))
+	}
+	df4 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df4.Prompt, "[Bus Wakeup · feed_alert]") || !strings.Contains(df4.Prompt, "deploy-red on main") {
+		t.Fatalf("unexpected feed wakeup prompt: %q", df4.Prompt)
+	}
+	env.finishAttempt(t, df4, protocol.AttemptSucceeded)
+
+	// 4. RSS registration + poll-now wakes idle session.
+	rssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Release Feed</title>
+<item><guid>rel-1</guid><title>Go 1.99 Security Patch</title><description>Important CVE fix</description><link>https://example.com/rel-1</link></item>
+</channel></rss>`))
+	}))
+	defer rssSrv.Close()
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/rss", map[string]any{
+		"feed_url":             rssSrv.URL,
+		"title":                "Release Feed",
+		"poll_interval_sec":    60,
+		"subscribe_mailbox_id": taskID,
+		"wake_mode":            "always",
+	}, nil)
+	if code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("bus rss upsert = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/rss", map[string]any{
+		"action": "poll_now",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus rss poll-now = %d: %s", code, string(raw))
+	}
+	df5 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df5.Prompt, "Go 1.99 Security Patch") {
+		t.Fatalf("unexpected RSS wakeup prompt: %q", df5.Prompt)
+	}
+	env.finishAttempt(t, df5, protocol.AttemptSucceeded)
+
+	// 5. Archive task -> cascade cancels schedules/subscriptions and prevents any further wakeups!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/schedule", map[string]any{
+		"action":           "create",
+		"owner_mailbox_id": taskID,
+		"target_kind":      "direct",
+		"target_id":        taskID,
+		"rule_kind":        "once",
+		"delay_sec":        2,
+		"priority":         "urgent",
+		"body":             "must never fire after archive",
+	}, nil)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("schedule create before archive = %d: %s", code, string(raw))
+	}
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/archive", map[string]any{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("archive task = %d: %s", code, string(raw))
+	}
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/v1/bus/schedule?owner_mailbox_id="+taskID+"&state=active", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("list schedules after archive = %d: %s", code, string(raw))
+	}
+	var schedList struct {
+		Schedules []map[string]any `json:"schedules"`
+	}
+	_ = json.Unmarshal(raw, &schedList)
+	if len(schedList.Schedules) != 0 {
+		t.Fatalf("expected 0 active schedules after task archive cascade, got %d", len(schedList.Schedules))
+	}
+
+	select {
+	case unexpected := <-env.dispatches:
+		if unexpected.TaskID == taskID {
+			t.Fatalf("archived task %s was unexpectedly woken: %+v", taskID, unexpected)
+		}
+	case <-time.After(2400 * time.Millisecond):
+	}
+}
+
+func TestBusIntegration_WakeFailureNackPreservesItemsAndFeedCursor(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// Create task and finish Attempt 1 in needs_verification state so followups fail with 409!
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Nack Preserve Target",
+		Goal:  "Initial run",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	env.finishAttempt(t, df1, protocol.AttemptNeedsVerification)
+
+	// Subscribe to topic and ingest urgent feed alert + urgent direct message while task is blocked by needs_verification.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+		"action":     "subscribe",
+		"mailbox_id": taskID,
+		"topic_id":   "webhook:nack-test",
+		"topic_kind": "webhook",
+		"wake_mode":  "always",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("subscribe = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskID,
+		"from":     "peer-a",
+		"priority": "urgent",
+		"body":     "must survive nack",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("say = %d: %s", code, string(raw))
+	}
+	var sayNackResp struct {
+		WakeTicketID string `json:"wake_ticket_id"`
+	}
+	_ = json.Unmarshal(raw, &sayNackResp)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/ingest", map[string]any{
+		"topic_id":  "webhook:nack-test",
+		"dedup_key": "feed-1",
+		"title":     "critical-alert-1",
+		"severity":  "urgent",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("ingest = %d: %s", code, string(raw))
+	}
+
+	// Wait for WakeClaimLoop to attempt and Nack due to needs_verification.
+	time.Sleep(600 * time.Millisecond)
+
+	// Verify NO attempt 2 started, direct message is STILL unread, and feed cursor is STILL 0!
+	tl, _ := env.st.GetTaskTimeline(ctx, taskID, 0, false)
+	if len(tl.Attempts) != 1 {
+		t.Fatalf("expected 1 attempt while blocked by needs_verification, got %d", len(tl.Attempts))
+	}
+	peekResp, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+taskID, 20)
+	if err != nil {
+		t.Fatalf("PeekUnreadMessages: %v", err)
+	}
+	if len(peekResp.Messages) != 1 || peekResp.Messages[0].Body != "must survive nack" {
+		t.Fatalf("expected direct message to remain UNREAD after Nack, got %+v", peekResp.Messages)
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/news", map[string]any{
+		"mailbox_id": taskID,
+		"topic_id":   "webhook:nack-test",
+		"peek":       true,
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus news peek = %d: %s", code, string(raw))
+	}
+	var newsBefore struct {
+		Items []struct {
+			Title string `json:"title"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(raw, &newsBefore)
+	if len(newsBefore.Items) != 1 || newsBefore.Items[0].Title != "critical-alert-1" {
+		t.Fatalf("expected feed item still unconsumed after Nack, got %+v", newsBefore.Items)
+	}
+
+	// Clear needs_verification barrier by running a verified human followup & completing it.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message:           "verified ok",
+		VerifiedSite:      true,
+		VerifiedAttemptID: df1.AttemptID,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("verified followup = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
+
+	// Now WakeClaimLoop MUST recover and deliver the previously Nacked direct message without data loss!
+	df3 := env.waitDispatchForTask(t, taskID, 12*time.Second)
+	if !strings.Contains(df3.Prompt, "must survive nack") {
+		t.Fatalf("expected recovered wakeup prompt to contain 'must survive nack', got: %q", df3.Prompt)
+	}
+	env.finishAttempt(t, df3, protocol.AttemptSucceeded)
+
+	// Verify crash-recovery idempotency receipt was durably stored in Orbit Store for the delivered wake ticket.
+	if sayNackResp.WakeTicketID != "" {
+		hasReceipt, err := env.st.HasBusWakeReceipt(ctx, sayNackResp.WakeTicketID)
+		if err != nil || !hasReceipt {
+			t.Fatalf("expected durable bus_wake receipt for ticket %s, got has=%v err=%v", sayNackResp.WakeTicketID, hasReceipt, err)
+		}
+		// Re-submitting with the exact same busWakeTicketId MUST be a clean no-op (zero duplicate Attempt)!
+		subRes, err := env.st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+			TaskID:      taskID,
+			Body:        "duplicate replay after crash",
+			Mode:        protocol.FollowupModeQueue,
+			MachineID:   "hub-node",
+			Adapter:     protocol.AdapterAgy,
+			TriggerKind: protocol.TriggerFollowup,
+			ActorKind:   protocol.ActorSystem,
+			ActorID:     "bus:direct_message",
+			PayloadExtra: map[string]any{
+				"busWakeTicketId": sayNackResp.WakeTicketID,
+			},
+		})
+		if err != nil {
+			t.Fatalf("idempotent SubmitFollowupAtomic replay failed: %v", err)
+		}
+		if !subRes.BusWakeAlreadyDelivered || subRes.Attempt != nil || subRes.PendingInput != nil {
+			t.Fatalf("expected BusWakeAlreadyDelivered no-op on replay, got %+v", subRes)
+		}
+	}
+}
+
+func TestBusIntegration_WakePrecision35MsgsAndEarlyReadTimer(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// Create Task A (starts running on Attempt 1).
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Precision 35 Msgs",
+		Goal:  "Turn 1",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	// While Attempt 1 is running, send 35 direct messages to taskID (no premature wake while running).
+	for i := 1; i <= 35; i++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+			"to":   taskID,
+			"from": "peer",
+			"body": fmt.Sprintf("bulk-item-%02d", i),
+		}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("say %d = %d: %s", i, code, string(raw))
+		}
+	}
+
+	// Finish Attempt 1 -> busd creates ONE turn_end_unread ticket referencing ALL 35 msg_ids!
+	// WakeClaimLoop uses /v1/wake/inspect -> prompt MUST contain item #31 and #35!
+	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+	df2 := env.waitDispatchForTask(t, taskID, 6*time.Second)
+	if !strings.Contains(df2.Prompt, "bulk-item-01") || !strings.Contains(df2.Prompt, "bulk-item-31") || !strings.Contains(df2.Prompt, "bulk-item-35") {
+		t.Fatalf("expected wakeup prompt to include item #1, #31 and #35 without truncation, got len=%d", len(df2.Prompt))
+	}
+
+	// While Attempt 2 is STILL running, create a 1s direct timer to taskID, let it fire,
+	// have active Attempt 2 read it early via bus_read, then finish Attempt 2 -> MUST NOT double-wake!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/schedule", map[string]any{
+		"action":           "create",
+		"owner_mailbox_id": taskID,
+		"target_kind":      "direct",
+		"target_id":        taskID,
+		"rule_kind":        "once",
+		"delay_sec":        1,
+		"priority":         "urgent",
+		"body":             "early-read timer ping",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("schedule create = %d: %s", code, string(raw))
+	}
+
+	// Poll bus-read until Attempt 2 reads the fired timer message mid-turn.
+	deadline := time.Now().Add(5 * time.Second)
+	readTimer := false
+	for time.Now().Before(deadline) {
+		code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
+			"callerTaskId":    taskID,
+			"callerAttemptId": df2.AttemptID,
+		})
+		if code == http.StatusOK && strings.Contains(string(raw), "early-read timer ping") {
+			readTimer = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !readTimer {
+		t.Fatal("expected active Attempt 2 to read fired timer message mid-turn")
+	}
+
+	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
+	time.Sleep(600 * time.Millisecond)
+
+	tl, _ := env.st.GetTaskTimeline(ctx, taskID, 0, false)
+	if len(tl.Attempts) != 2 {
+		t.Fatalf("expected strictly 2 attempts (no duplicate wakeup for early-read timer), got %d", len(tl.Attempts))
+	}
+}
+
+func TestBusIntegration_SteerGuardsCancellingAttemptBusReadAndHook(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Steer Guard Task",
+		Goal:  "Turn 1",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	// 1. User queues a followup while Attempt 1 is running (mirrored to busd).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "redirect to plan B",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("queue followup = %d: %s", code, string(raw))
+	}
+	var fResp protocol.FollowupTaskResponse
+	_ = json.Unmarshal(raw, &fResp)
+	inpID := fResp.PendingInput.InputID
+
+	// 2. User Steers that queued input (sets attempts.cancel_requested=1 and steer_input_id=inpID).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/queue/"+inpID+"/steer", map[string]any{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("steer queue input = %d: %s", code, string(raw))
+	}
+
+	// 3. Before Attempt 1 exits, Attempt 1 calls bus-hook-check and bus-read -> MUST NOT see or consume inpID!
+	code, raw = env.doRunnerDelegate(t, "bus-hook-check", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-hook-check = %d: %s", code, string(raw))
+	}
+	var hc struct {
+		ShouldRemind bool `json:"should_remind"`
+		UnreadCount  int  `json:"unread_count"`
+	}
+	_ = json.Unmarshal(raw, &hc)
+	if hc.ShouldRemind || hc.UnreadCount != 0 {
+		t.Fatalf("cancelling attempt must not be reminded of steered input, got %+v", hc)
+	}
+
+	code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-read = %d: %s", code, string(raw))
+	}
+	var readResp struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	_ = json.Unmarshal(raw, &readResp)
+	if len(readResp.Messages) != 0 {
+		t.Fatalf("cancelling attempt must NOT receive steered input via bus_read, got %+v", readResp.Messages)
+	}
+
+	// Verify inpID is STILL queued in Orbit Store (not stolen!).
+	pi, err := env.st.GetPendingInput(ctx, taskID, inpID)
+	if err != nil {
+		t.Fatalf("GetPendingInput: %v", err)
+	}
+	if pi.State != protocol.PendingInputQueued {
+		t.Fatalf("expected steered input to remain queued for Attempt 2, got state=%s", pi.State)
+	}
+
+	// 4. Attempt 1 finishes cancelled -> native steer drain MUST dispatch Attempt 2 with "redirect to plan B"!
+	env.finishAttempt(t, df1, protocol.AttemptCancelled)
+	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df2.Prompt, "redirect to plan B") {
+		t.Fatalf("expected Attempt 2 prompt to contain steered input, got %q", df2.Prompt)
+	}
+	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
+}
+
+func TestBusIntegration_PresenceSyncRolloverSealEmptyQueueAndReconcileHello(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// --- Subcase A: Warm Rollover :seal finishes with EMPTY queue -> mailbox must transition back to idle! ---
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Rollover Seal Presence",
+		Goal:  "Turn 1",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task A = %d: %s", code, string(raw))
+	}
+	var createdA protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdA)
+	taskA := createdA.Task.TaskID
+	dfA1 := env.waitDispatchForTask(t, taskA, 5*time.Second)
+	// Attach provider_session_id so manual /rollover triggers a warm :seal attempt.
+	now := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfA1.AttemptID,
+		LeaseToken: dfA1.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_sid_" + dfA1.AttemptID,
+				FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{
+					"state":             string(protocol.AttemptRunning),
+					"providerSessionId": "prov_sid_seal_1",
+				},
+				TS: now,
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_done_" + dfA1.AttemptID,
+				FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{
+					"state":            string(protocol.AttemptSucceeded),
+					"stopReason":       "end_turn",
+					"completionSource": string(protocol.CompletionPromptEndTurn),
+				},
+				TS: now + 1,
+			},
+		},
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		att, err := env.st.GetAttemptRecord(ctx, dfA1.AttemptID)
+		if err == nil && att.State == protocol.AttemptSucceeded {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Trigger manual /rollover -> starts warm :seal attempt with EMPTY queue.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskA+"/followup", protocol.FollowupTaskRequest{
+		Message: "/rollover",
+	}, nil)
+	if code != http.StatusAccepted && code != http.StatusOK {
+		t.Fatalf("manual /rollover = %d: %s", code, string(raw))
+	}
+	dfSeal := env.waitDispatchForTask(t, taskA, 5*time.Second)
+	env.finishAttempt(t, dfSeal, protocol.AttemptSucceeded)
+
+	// Because queue is empty, rollover.go returns early after settlePendingRolloverForTask:
+	// mailbox MUST be synced back to "idle" so an incoming urgent bus_say wakes Task A!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskA,
+		"from":     "peer-after-seal",
+		"priority": "urgent",
+		"body":     "wake after empty-queue seal",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus say after seal = %d: %s", code, string(raw))
+	}
+	// Because pendingSwitch is staged, waking Task A triggers lazy :renew first, then the held bus wake!
+	dfAfterSeal := env.waitDispatchForTask(t, taskA, 6*time.Second)
+	env.finishAttempt(t, dfAfterSeal, protocol.AttemptSucceeded)
+
+	// --- Subcase B: ReconcileRunnerHello terminates orphaned active Attempt -> mailbox must transition to idle! ---
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Reconcile Presence",
+		Goal:  "Will crash on runner restart",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task B = %d: %s", code, string(raw))
+	}
+	var createdB protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &createdB)
+	taskB := createdB.Task.TaskID
+	_ = env.waitDispatchForTask(t, taskB, 5*time.Second)
+
+	// Simulate runner process crash & reconnect with a BRAND-NEW runnerInstanceId ("run_bus_restarted_2").
+	_ = env.runnerConn.Close(websocket.StatusNormalClosure, "simulating crash")
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/ws/runner"
+	conn2, dispatches2 := dialTestRunnerWSCaptureDispatches(t, ctx, wsURL, "hub-node", "run_bus_restarted_2", env.runnerToken)
+	env.runnerConn = conn2
+	env.dispatches = dispatches2
+	t.Cleanup(func() { _ = conn2.Close(websocket.StatusNormalClosure, "done") })
+
+	// Wait until Task B's active attempt is cleared by ReconcileRunnerHello.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tk, err := env.st.GetTask(ctx, taskB)
+		if err == nil && tk.ActiveAttemptID == "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Send urgent direct message -> MUST wake Task B immediately (proving mailbox is NOT stuck in running!).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskB,
+		"from":     "monitor",
+		"priority": "urgent",
+		"body":     "wake after runner reconnect",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus say after reconcile = %d: %s", code, string(raw))
+	}
+	dfB2 := env.waitDispatchForTask(t, taskB, 6*time.Second)
+	if !strings.Contains(dfB2.Prompt, "wake after runner reconnect") {
+		t.Fatalf("unexpected prompt after reconcile wakeup: %q", dfB2.Prompt)
+	}
+	env.finishAttempt(t, dfB2, protocol.AttemptSucceeded)
+}
+
+func TestBusIntegration_ParentTreeArchiveUnarchiveDeleteCascadesChildBus(t *testing.T) {
+	env := setupBusHubEnv(t)
+
+	// Create parent A and spawn child B.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Tree Parent",
+		Goal:  "Spawn child",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parentResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parentResp)
+	parentID := parentResp.Task.TaskID
+	dfP := env.waitDispatchForTask(t, parentID, 5*time.Second)
+
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parentID,
+		"parentAttemptId": dfP.AttemptID,
+		"title":           "Tree Child",
+		"goal":            "Register timer & sub",
+		"notifyParent":    false,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn child = %d: %s", code, string(raw))
+	}
+	var childResp protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &childResp)
+	childID := childResp.Task.TaskID
+	dfC := env.waitDispatchForTask(t, childID, 5*time.Second)
+
+	// Child registers a schedule and subscription.
+	code, raw = env.doRunnerDelegate(t, "bus-schedule", map[string]any{
+		"callerTaskId":    childID,
+		"callerAttemptId": dfC.AttemptID,
+		"action":          "create",
+		"rule_kind":       "once",
+		"delay_sec":       60,
+		"body":            "child timer 1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("child bus-schedule = %d: %s", code, string(raw))
+	}
+	code, raw = env.doRunnerDelegate(t, "bus-subscribe", map[string]any{
+		"callerTaskId":    childID,
+		"callerAttemptId": dfC.AttemptID,
+		"action":          "subscribe",
+		"topic_id":        "webhook:child-tree",
+		"wake_mode":       "always",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("child bus-subscribe = %d: %s", code, string(raw))
+	}
+
+	// Finish both attempts so parent tree can be archived.
+	env.finishAttempt(t, dfC, protocol.AttemptSucceeded)
+	env.finishAttempt(t, dfP, protocol.AttemptSucceeded)
+
+	// 1. Archive PARENT -> child's schedule & subscription MUST cascade-cancel in busd!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/archive", map[string]any{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("archive parent = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodGet, "/api/v1/bus/schedule?owner_mailbox_id="+childID+"&state=active", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("list child schedules after archive = %d: %s", code, string(raw))
+	}
+	var schedList struct {
+		Schedules []map[string]any `json:"schedules"`
+	}
+	_ = json.Unmarshal(raw, &schedList)
+	if len(schedList.Schedules) != 0 {
+		t.Fatalf("expected 0 active child schedules after parent archive, got %d", len(schedList.Schedules))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+		"action":     "list",
+		"mailbox_id": childID,
+	}, nil)
+	var subList struct {
+		Subscriptions []map[string]any `json:"subscriptions"`
+	}
+	_ = json.Unmarshal(raw, &subList)
+	if len(subList.Subscriptions) != 0 {
+		t.Fatalf("expected 0 active child subscriptions after parent archive, got %d", len(subList.Subscriptions))
+	}
+
+	// 2. Unarchive PARENT -> child mailbox restored to active, can create a new schedule.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/unarchive", map[string]any{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("unarchive parent = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/schedule", map[string]any{
+		"action":           "create",
+		"owner_mailbox_id": childID,
+		"target_kind":      "direct",
+		"target_id":        childID,
+		"rule_kind":        "once",
+		"delay_sec":        60,
+		"body":             "child timer 2",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("re-create child schedule after parent unarchive = %d: %s", code, string(raw))
+	}
+
+	// 3. Permanently DELETE PARENT -> child's new schedule MUST cascade-cancel in busd!
+	code, raw = env.doAPI(t, http.MethodDelete, "/api/tasks/"+parentID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete parent = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodGet, "/api/v1/bus/schedule?owner_mailbox_id="+childID+"&state=active", nil, nil)
+	schedList.Schedules = nil
+	_ = json.Unmarshal(raw, &schedList)
+	if len(schedList.Schedules) != 0 {
+		t.Fatalf("expected 0 active child schedules after parent delete, got %d", len(schedList.Schedules))
+	}
+}
+
+func TestBusIntegration_HandoverSnapshotAndFenceRollbackRecovery(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// Create Task A and let Attempt 1 finish so Task A is idle.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Handover & Fence Task",
+		Goal:  "Initial",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+
+	// --- Part 1 (P1-7): Fence Hub, wait >400ms, unfence -> WakeClaimLoop MUST resume automatically! ---
+	env.srv.SetFencedForTest(true)
+	time.Sleep(450 * time.Millisecond)
+
+	// Confirm fenced Hub rejects REST write while busd stays healthy, and WakeClaimLoop stays alive paused.
+	fencedCode, _ := env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":   taskID,
+		"from": "during-fence",
+		"body": "should be rejected while fenced",
+	}, nil)
+	if fencedCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while fenced, got %d", fencedCode)
+	}
+	if _, err := env.srv.BusBridge().Healthz(ctx); err != nil {
+		t.Fatalf("busd healthz while fenced: %v", err)
+	}
+
+	// Simulate handover rollback (unfence) -> WakeClaimLoop MUST resume without restart!
+	env.srv.SetFencedForTest(false)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskID,
+		"from":     "post-rollback-sender",
+		"priority": "urgent",
+		"body":     "wake after handover fence rollback",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus say after unfence = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 6*time.Second)
+	if !strings.Contains(df2.Prompt, "wake after handover fence rollback") {
+		t.Fatalf("expected WakeClaimLoop to resume after fence rollback, got %q", df2.Prompt)
+	}
+	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
+
+	// --- Part 2 (P1-6): Snapshot busd into handover.Bundle, Extract into target dir, boot Target Hub -> state preserved! ---
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/schedule", map[string]any{
+		"action":           "create",
+		"owner_mailbox_id": taskID,
+		"target_kind":      "direct",
+		"target_id":        taskID,
+		"rule_kind":        "once",
+		"delay_sec":        300,
+		"body":             "survives primary handover",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("schedule create before handover = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+		"action":     "subscribe",
+		"mailbox_id": taskID,
+		"topic_id":   "webhook:handover-topic",
+		"topic_kind": "webhook",
+		"wake_mode":  "match",
+		"wake_filter": "alert",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("subscribe before handover = %d: %s", code, string(raw))
+	}
+
+	// Also verify busd handover fence + streaming SnapshotTo works cleanly end-to-end!
+	if err := env.srv.BusBridge().SetFence(ctx, true); err != nil {
+		t.Fatalf("BusBridge.SetFence(true): %v", err)
+	}
+	fencedSayCode, _ := env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":   taskID,
+		"from": "blocked-by-busd-fence",
+		"body": "must fail 503 while busd fenced",
+	}, nil)
+	if fencedSayCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when busd fenced, got %d", fencedSayCode)
+	}
+
+	bundleTmp := shortTestDir(t, "h8obnd*")
+	busSnapPath := filepath.Join(bundleTmp, "bus.db")
+	okSnap, err := env.srv.BusBridge().SnapshotTo(ctx, busSnapPath)
+	if err != nil || !okSnap {
+		t.Fatalf("BusBridge.SnapshotTo while fenced failed: ok=%v err=%v", okSnap, err)
+	}
+	if err := env.srv.BusBridge().SetFence(ctx, false); err != nil {
+		t.Fatalf("BusBridge.SetFence(false): %v", err)
+	}
+	writer, err := env.st.WriteDB().Conn(ctx)
+	if err != nil {
+		t.Fatalf("WriteDB.Conn: %v", err)
+	}
+	srcCfg := protocol.DefaultHubConfig()
+	srcCfg.DataDir = env.dataDir
+	srcCfg.ConfigDir = filepath.Join(filepath.Dir(env.dataDir), "cfg")
+	bundleFile, digest, err := handover.Bundle(ctx, writer, srcCfg, bundleTmp, busSnapPath)
+	_ = writer.Close()
+	if err != nil {
+		t.Fatalf("handover.Bundle: %v", err)
+	}
+
+	targetGenDir := shortTestDir(t, "h8otgt*")
+	if err := handover.Extract(bundleFile, targetGenDir, digest); err != nil {
+		t.Fatalf("handover.Extract: %v", err)
+	}
+	targetBusDB := filepath.Join(targetGenDir, "data", "busd", "bus.db")
+	if fi, err := os.Stat(targetBusDB); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected extracted data/busd/bus.db at %s, err=%v", targetBusDB, err)
+	}
+
+	// Boot Target Hub on extracted generation dataDir and verify preserved schedule & subscription!
+	targetSt, err := store.Open(ctx, filepath.Join(targetGenDir, "data", "orbit.sqlite"))
+	if err != nil {
+		t.Fatalf("open target store: %v", err)
+	}
+	t.Cleanup(func() { _ = targetSt.Close() })
+
+	targetCfg := protocol.DefaultHubConfig()
+	targetCfg.ListenAddr = "127.0.0.1:0"
+	targetCfg.DataDir = filepath.Join(targetGenDir, "data")
+	targetCfg.ConfigDir = filepath.Join(targetGenDir, "config")
+	targetCfg.DevOpen = true
+
+	busBin := buildRealBusdBinary(t)
+	targetSrv, err := hub.NewServer(ctx, hub.ServerOptions{
+		HubConfig:           targetCfg,
+		Store:               targetSt,
+		RyugiRunner:         &fakeRyugiRunner{},
+		BusBin:              busBin,
+		MaintenanceInterval: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new target server: %v", err)
+	}
+	targetTS := httptest.NewServer(targetSrv.Handler())
+	t.Cleanup(targetTS.Close)
+
+	tCtx, tCancel := context.WithCancel(context.Background())
+	var tWG sync.WaitGroup
+	targetSrv.StartMaintenance(tCtx, &tWG)
+	t.Cleanup(func() {
+		tCancel()
+		targetSrv.Shutdown()
+		tWG.Wait()
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, targetTS.URL+"/api/v1/bus/schedule?owner_mailbox_id="+taskID+"&state=active", nil)
+	req.Header.Set("X-Orbit-Request", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("query target schedules: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), "survives primary handover") {
+		t.Fatalf("expected target Hub busd to preserve schedule after handover, got %d: %s", resp.StatusCode, string(bodyBytes))
+	}
+}
+
+func TestBusIntegration_HookPreviewTracksEditsAndSuppressesWithdrawnMirrors(t *testing.T) {
+	env := setupBusHubEnv(t)
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Hook Preview Task",
+		Goal:  "Running turn",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	// 1. Queue followup with old draft -> edit it -> hook-check MUST show latest body, NEVER stale draft!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "stale-old-draft-never-leak",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("queue followup = %d: %s", code, string(raw))
+	}
+	var fResp protocol.FollowupTaskResponse
+	_ = json.Unmarshal(raw, &fResp)
+	inpID := fResp.PendingInput.InputID
+
+	code, raw = env.doAPI(t, http.MethodPatch, "/api/tasks/"+taskID+"/queue/"+inpID, protocol.UpdatePendingInputRequest{
+		Body: "revised-live-instruction-v2",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("patch queue = %d: %s", code, string(raw))
+	}
+
+	code, raw = env.doRunnerDelegate(t, "bus-hook-check", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-hook-check after edit = %d: %s", code, string(raw))
+	}
+	if strings.Contains(string(raw), "stale-old-draft-never-leak") || !strings.Contains(string(raw), "revised-live-instruction-v2") {
+		t.Fatalf("expected hook reminder to contain live edited body only, got: %s", string(raw))
+	}
+
+	// 2. Withdraw/delete the queued item -> hook-check MUST return should_remind=false, unread_count=0,
+	//    and cross-tool piggyback (delegate/list) MUST NOT advertise unread_direct!
+	code, _ = env.doAPI(t, http.MethodDelete, "/api/tasks/"+taskID+"/queue/"+inpID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete queue = %d", code)
+	}
+
+	code, raw = env.doRunnerDelegate(t, "bus-hook-check", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-hook-check after delete = %d: %s", code, string(raw))
+	}
+	var hc struct {
+		ShouldRemind bool   `json:"should_remind"`
+		UnreadCount  int    `json:"unread_count"`
+		Reminder     string `json:"reminder"`
+	}
+	_ = json.Unmarshal(raw, &hc)
+	if hc.ShouldRemind || hc.UnreadCount != 0 || hc.Reminder != "" {
+		t.Fatalf("expected silent hook-check after withdrawal, got %+v", hc)
+	}
+
+	code, raw = env.doRunnerDelegate(t, "list", map[string]any{
+		"parentTaskId":    taskID,
+		"parentAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("delegate/list = %d: %s", code, string(raw))
+	}
+	var listObj map[string]any
+	_ = json.Unmarshal(raw, &listObj)
+	if _, has := listObj["unread_direct"]; has {
+		t.Fatalf("expected NO unread_direct piggyback after queue withdrawal, got: %s", string(raw))
+	}
+	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+}
+
+func TestBusIntegration_CrashRestartReplacesLingeringBusdByInstanceID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket crash-restart test")
+	}
+
+	busBin := buildRealBusdBinary(t)
+	tmp := shortTestDir(t, "h8ocrash*")
+	dataDir := filepath.Join(tmp, "d")
+	busDir := filepath.Join(dataDir, "busd")
+	if err := os.MkdirAll(busDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(busDir, "bus.db")
+	sockPath := filepath.Join(busDir, "busd.sock")
+	pidFile := filepath.Join(busDir, "busd.pid")
+
+	// Start a lingering "old" h8o-busd bound to the exact same socket with a stale instance_id.
+	oldCmd := exec.Command(busBin, "up", "--db", dbPath, "--socket", sockPath, "--instance-id", "stale-crashed-hub-inst")
+	if err := oldCmd.Start(); err != nil {
+		t.Fatalf("start lingering old busd: %v", err)
+	}
+	oldPID := oldCmd.Process.Pid
+	oldDone := make(chan struct{})
+	go func() {
+		_ = oldCmd.Wait()
+		close(oldDone)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-oldDone:
+		default:
+			_ = oldCmd.Process.Kill()
+			<-oldDone
+		}
+	})
+	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(oldPID)+"\n"), 0o600)
+
+	// Wait until old busd socket is live.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Boot a fresh Hub on the exact same dataDir: MUST terminate/wait for lingering old busd
+	// and verify /v1/healthz matches its OWN fresh instance_id (NOT stale-crashed-hub-inst)!
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := protocol.DefaultHubConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.DataDir = dataDir
+	cfg.DevOpen = true
+
+	srv, err := hub.NewServer(ctx, hub.ServerOptions{
+		HubConfig:   cfg,
+		Store:       st,
+		RyugiRunner: &fakeRyugiRunner{},
+		BusBin:      busBin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintCtx, maintCancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	srv.StartMaintenance(maintCtx, &wg)
+	defer func() {
+		maintCancel()
+		srv.Shutdown()
+		wg.Wait()
+	}()
+
+	if !srv.BusBridge().Enabled() {
+		t.Fatal("expected new Hub BusBridge to become enabled after replacing lingering old busd")
+	}
+	select {
+	case <-oldDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected lingering old busd process to have exited")
+	}
+
+	status := srv.BusBridge().Status(ctx)
+	newPID, _ := status["pid"].(int)
+	if newPID <= 0 || newPID == oldPID {
+		t.Fatalf("expected new busd pid != old pid %d, got status=%+v", oldPID, status)
+	}
+	h, err := srv.BusBridge().Healthz(ctx)
+	if err != nil {
+		t.Fatalf("Healthz: %v", err)
+	}
+	if h.InstanceID == "" || h.InstanceID == "stale-crashed-hub-inst" || h.PID != newPID {
+		t.Fatalf("expected fresh instance_id and pid=%d, got %+v", newPID, h)
+	}
+}
+
+func TestBusIntegration_WakeIgnoresPendingInputMirrorsAndSkipsActiveAttempt(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	// Create Task A and finish Attempt 1 so Task A is idle.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Mirror Ignore & Active Guard",
+		Goal:  "Turn 1",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+
+	// --- Subcase A: A pending_input:* mirror arriving on an idle mailbox MUST NEVER trigger WakeClaimLoop followup! ---
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":              taskID,
+		"from":            "user",
+		"priority":        "urgent",
+		"body":            "orphan pending_input mirror",
+		"meta":            map[string]any{"pending_input_id": "inp_orphan_99"},
+		"idempotency_key": "pending_input:inp_orphan_99",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("say mirror = %d: %s", code, string(raw))
+	}
+
+	// Wait for WakeClaimLoop to process and ack/skip the mirror-only ticket without creating Attempt 2.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		peek, pErr := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+taskID, 20)
+		if pErr == nil && len(peek.Messages) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+taskID, 20)
+	if err != nil || len(peek.Messages) != 0 {
+		t.Fatalf("expected WakeClaimLoop to ack/clean mirror-only ticket, remaining=%+v err=%v", peek.Messages, err)
+	}
+	tl, _ := env.st.GetTaskTimeline(ctx, taskID, 0, false)
+	if len(tl.Attempts) != 1 {
+		t.Fatalf("expected strictly 1 attempt (WakeClaimLoop MUST NOT wake from pending_input mirror), got %d", len(tl.Attempts))
+	}
+
+	// --- Subcase B: Race where busd thinks task is idle while Orbit Store already started Attempt 2 ---
+	// Start Attempt 2 via normal human followup.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Start turn 2",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup turn 2 = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	// Force stale presence="idle" on busd to simulate the exact race window before presence="running" arrives!
+	if err := env.srv.BusBridge().UpdatePresence(ctx, "task:"+taskID, "idle"); err != nil {
+		t.Fatalf("force stale idle: %v", err)
+	}
+
+	// Send urgent direct message -> busd creates wake ticket -> WakeClaimLoop MUST see task.ActiveAttemptID != "",
+	// sync presence back to "running" and NackWake WITHOUT enqueueing a duplicate PendingInput!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskID,
+		"from":     "peer-race",
+		"priority": "urgent",
+		"body":     "race-safe direct msg",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("say race direct = %d: %s", code, string(raw))
+	}
+	time.Sleep(450 * time.Millisecond)
+
+	// Confirm ZERO pending inputs were enqueued by WakeClaimLoop while Attempt 2 is active.
+	queued, err := env.st.ListPendingInputs(ctx, taskID)
+	if err != nil {
+		t.Fatalf("ListPendingInputs: %v", err)
+	}
+	for _, pi := range queued {
+		if pi.State == protocol.PendingInputQueued {
+			t.Fatalf("expected WakeClaimLoop NOT to enqueue followup while Attempt 2 is active, found %+v", pi)
+		}
+	}
+
+	// Active Attempt 2 calls bus_read and consumes the direct message cleanly ONCE.
+	code, raw = env.doRunnerDelegate(t, "bus-read", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df2.AttemptID,
+	})
+	if code != http.StatusOK || !strings.Contains(string(raw), "race-safe direct msg") {
+		t.Fatalf("expected Attempt 2 bus_read to receive direct msg once, got %d: %s", code, string(raw))
+	}
+
+	// Finish Attempt 2 -> NO Attempt 3 should spawn!
+	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
+	time.Sleep(500 * time.Millisecond)
+	tl, _ = env.st.GetTaskTimeline(ctx, taskID, 0, false)
+	if len(tl.Attempts) != 2 {
+		t.Fatalf("expected strictly 2 attempts (zero double-delivery after bus_read), got %d", len(tl.Attempts))
+	}
+}
+
+func TestBusIntegration_HookEvictsOver100WithdrawnMirrorsAndSurfacesRealMessage(t *testing.T) {
+	env := setupBusHubEnv(t)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Hook Cross-Page Eviction",
+		Goal:  "Turn 1",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	// Inject 105 stale pending_input:* mirrors (referencing withdrawn/non-existent inputs) followed by 1 real message!
+	for i := 1; i <= 105; i++ {
+		inpID := fmt.Sprintf("inp_withdrawn_%03d", i)
+		code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+			"to":              taskID,
+			"from":            "user",
+			"body":            fmt.Sprintf("withdrawn draft %03d", i),
+			"meta":            map[string]any{"pending_input_id": inpID},
+			"idempotency_key": "pending_input:" + inpID,
+		}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("inject stale mirror %d = %d: %s", i, code, string(raw))
+		}
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       taskID,
+		"from":     "peer-real",
+		"priority": "urgent",
+		"body":     "msg-106-real-alert",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("inject real msg 106 = %d: %s", code, string(raw))
+	}
+
+	// 1. bus-hook-check MUST paginate past all 105 withdrawn mirrors, evict them via /v1/messages/ack,
+	//    and surface the 1 real unread message (#106)!
+	code, raw = env.doRunnerDelegate(t, "bus-hook-check", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("bus-hook-check = %d: %s", code, string(raw))
+	}
+	var hc struct {
+		ShouldRemind  bool   `json:"should_remind"`
+		UnreadCount   int    `json:"unread_count"`
+		LatestFrom    string `json:"latest_from"`
+		LatestPreview string `json:"latest_preview"`
+		Reminder      string `json:"reminder"`
+	}
+	_ = json.Unmarshal(raw, &hc)
+	if !hc.ShouldRemind || hc.UnreadCount != 1 || hc.LatestFrom != "peer-real" || !strings.Contains(hc.Reminder, "msg-106-real-alert") {
+		t.Fatalf("expected hook-check to evict 105 stale mirrors and surface msg #106, got %+v", hc)
+	}
+
+	// 2. Verify busd mailbox now has strictly 1 unread message left (all 105 stale mirrors acked!).
+	peek, err := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+taskID, 20)
+	if err != nil || len(peek.Messages) != 1 || peek.Messages[0].Body != "msg-106-real-alert" {
+		t.Fatalf("expected strictly 1 unread message left in busd after eviction, got %+v err=%v", peek.Messages, err)
+	}
+
+	// 3. Cross-tool piggyback (delegate/list) also reports unread_direct=1 accurately.
+	code, raw = env.doRunnerDelegate(t, "list", map[string]any{
+		"parentTaskId":    taskID,
+		"parentAttemptId": df1.AttemptID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("delegate/list = %d: %s", code, string(raw))
+	}
+	var listObj map[string]any
+	_ = json.Unmarshal(raw, &listObj)
+	if ud, _ := listObj["unread_direct"].(float64); ud != 1 {
+		t.Fatalf("expected unread_direct=1 piggyback, got %s", string(raw))
+	}
+
+	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+}

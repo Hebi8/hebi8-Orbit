@@ -888,6 +888,9 @@ func (s *Server) updateHub(ctx context.Context, id string, rel *protocol.Release
 				names = append(names, name)
 			}
 		}
+		if updater.ArchiveContainsBinary(data, asset.Name, "h8o-busd") {
+			names = append(names, "h8o-busd")
+		}
 		err = updater.InstallBinaries(data, asset.Name, dir, names...)
 	}
 	if err != nil {
@@ -906,4 +909,67 @@ func (s *Server) updateHub(ctx context.Context, id string, rel *protocol.Release
 		time.Sleep(300 * time.Millisecond)
 		u.restart()
 	}
+}
+
+// selfHealBusBinary performs a one-time verified companion install of h8o-busd when a standalone
+// release build of h8o-hub (e.g. right after first cross-generation Fleet self-update from an
+// older Hub that did not know about h8o-busd) starts without a sibling h8o-busd binary.
+func (s *Server) selfHealBusBinary(ctx context.Context) (bool, error) {
+	if s.updates == nil {
+		return false, nil
+	}
+	u := s.updates
+	u.mu.Lock()
+	exe := u.executable
+	ver := strings.TrimSpace(u.version)
+	repo := strings.TrimSpace(u.config.Repo)
+	httpClient := u.client.HTTP
+	baseURL := strings.TrimSpace(u.client.BaseURL)
+	stopped := u.stopped
+	u.mu.Unlock()
+
+	if stopped || exe == "" || updater.InAppBundle(exe) || filepath.Base(exe) != "h8o-hub" {
+		return false, nil
+	}
+	if runtime.GOOS == "windows" || !updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH) {
+		return false, nil
+	}
+	if !strings.HasPrefix(ver, "v") || strings.Contains(strings.ToLower(ver), "dev") || !updater.ValidReleaseTag(ver) {
+		return false, nil
+	}
+	dir := filepath.Dir(exe)
+	target := filepath.Join(dir, busBinaryName())
+	if fi, err := os.Stat(target); err == nil && !fi.IsDir() {
+		return false, nil
+	}
+	if repo == "" {
+		repo = updater.DefaultRepo
+	}
+	assetName := updater.AssetName("core", ver, runtime.GOOS, runtime.GOARCH)
+	if assetName == "" {
+		return false, nil
+	}
+	base := "https://github.com"
+	if baseURL != "" {
+		base = strings.TrimRight(baseURL, "/")
+	}
+	checksumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", base, repo, ver)
+	assetURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", base, repo, ver, assetName)
+
+	cli := updater.Client{
+		HTTP:    httpClient,
+		BaseURL: baseURL,
+		Repo:    repo,
+	}
+	data, _, err := cli.DownloadVerified(ctx, assetURL, checksumsURL, assetName)
+	if err != nil {
+		return false, err
+	}
+	if !updater.ArchiveContainsBinary(data, assetName, "h8o-busd") {
+		return false, fmt.Errorf("release archive %s does not contain h8o-busd", assetName)
+	}
+	if err := updater.InstallBinaries(data, assetName, dir, "h8o-busd"); err != nil {
+		return false, err
+	}
+	return true, nil
 }

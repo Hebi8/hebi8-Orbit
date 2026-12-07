@@ -1,0 +1,807 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/mcpserver"
+)
+
+const (
+	busHookMaxTimeout     = 150 * time.Millisecond
+	busHookDefaultTimeout = 120 * time.Millisecond
+)
+
+func runBus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printBusUsage(stdout)
+		return nil
+	}
+	switch args[0] {
+	case "status":
+		return runBusStatus(ctx, args[1:], stdout, stderr)
+	case "say":
+		return runBusSay(ctx, args[1:], stdout, stderr)
+	case "read":
+		return runBusRead(ctx, args[1:], stdout, stderr)
+	case "news":
+		return runBusNews(ctx, args[1:], stdout, stderr)
+	case "subscribe", "sub":
+		return runBusSubscribe(ctx, args[1:], stdout, stderr)
+	case "ingest":
+		return runBusIngest(ctx, args[1:], stdout, stderr)
+	case "rss":
+		return runBusRSS(ctx, args[1:], stdout, stderr)
+	case "schedule", "sched":
+		return runBusSchedule(ctx, args[1:], stdout, stderr)
+	case "hook-check":
+		return runBusHookCheck(ctx, args[1:], stdout, stderr)
+	default:
+		printBusUsage(stderr)
+		return fmt.Errorf("unknown bus subcommand %q", args[0])
+	}
+}
+
+func printBusUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage:
+  h8o bus status [--hub <url>] [--json]
+  h8o bus say --to <user|@parent|taskId> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--idempotency-key <k>] [--json]
+  h8o bus read [--mailbox <id>] [--limit 20] [--include-read] [--json]
+  h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
+  h8o bus subscribe <list|subscribe|unsubscribe|add_rss|post_topic> [flags]
+  h8o bus ingest (--topic <id> --title "..." [--summary "..."] | --to <taskId> --body "...") [flags]
+  h8o bus rss <upsert|list|poll-now> [flags]
+  h8o bus schedule <create|list|cancel> [flags]
+  h8o bus hook-check [--format text|claude-hook] [--timeout 120ms] [--peek]`)
+}
+
+type busCommonFlags struct {
+	hubURL    *string
+	token     *string
+	configDir *string
+	dataDir   *string
+	jsonOut   *bool
+}
+
+func registerBusCommonFlags(fs *flag.FlagSet) busCommonFlags {
+	return busCommonFlags{
+		hubURL:    fs.String("hub", "", "h8o-hub base URL (forces Hub REST mode)"),
+		token:     fs.String("token", "", "optional X-Orbit-Dev-Token / client token"),
+		configDir: fs.String("config-dir", "", "orbit config directory"),
+		dataDir:   fs.String("data-dir", "", "orbit data directory"),
+		jsonOut:   fs.Bool("json", false, "output JSON"),
+	}
+}
+
+func (f busCommonFlags) canUseSocket() (sockPath, delegateToken string, ok bool) {
+	if strings.TrimSpace(*f.hubURL) != "" {
+		return "", "", false
+	}
+	return useDelegateSocket("")
+}
+
+func (f busCommonFlags) hubClient() *hubClient {
+	return newHubClient(*f.configDir, *f.dataDir, *f.hubURL, *f.token)
+}
+
+func runBusStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	raw, err := cf.hubClient().doJSON(ctx, http.MethodGet, "/api/v1/bus/status", nil)
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
+func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus say", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	to := fs.String("to", "", "target: user, @parent, or taskId")
+	from := fs.String("from", "", "optional sender mailbox (Hub REST mode only)")
+	body := fs.String("body", "", "message body (or pass as positional args)")
+	replyTo := fs.String("reply-to", "", "optional msg_id being replied to")
+	priority := fs.String("priority", "", "normal|urgent")
+	idem := fs.String("idempotency-key", "", "optional deduplication key")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	msgBody := strings.TrimSpace(*body)
+	if msgBody == "" && fs.NArg() > 0 {
+		msgBody = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	target := strings.TrimSpace(*to)
+	if target == "" || msgBody == "" {
+		return errors.New("--to and --body are required")
+	}
+
+	var raw []byte
+	var err error
+	if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*from) == "" {
+		payload := map[string]any{
+			"to":   target,
+			"body": msgBody,
+		}
+		if v := strings.TrimSpace(*replyTo); v != "" {
+			payload["reply_to"] = v
+		}
+		if v := strings.TrimSpace(*priority); v != "" {
+			payload["priority"] = v
+		}
+		if v := strings.TrimSpace(*idem); v != "" {
+			payload["idempotency_key"] = v
+		}
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-say", payload)
+	} else {
+		payload := map[string]any{
+			"to":   target,
+			"body": msgBody,
+		}
+		if v := strings.TrimSpace(*from); v != "" {
+			payload["from"] = v
+		}
+		if v := strings.TrimSpace(*replyTo); v != "" {
+			payload["reply_to"] = v
+		}
+		if v := strings.TrimSpace(*priority); v != "" {
+			payload["priority"] = v
+		}
+		if v := strings.TrimSpace(*idem); v != "" {
+			payload["idempotency_key"] = v
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/say", payload)
+	}
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
+func runBusRead(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus read", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	mailbox := fs.String("mailbox", "", "mailbox_id or taskId (Hub REST mode)")
+	taskID := fs.String("task", "", "alias for --mailbox")
+	limit := fs.Int("limit", 20, "max messages")
+	includeRead := fs.Bool("include-read", false, "include already-read recent messages")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	mb := strings.TrimSpace(*mailbox)
+	if mb == "" {
+		mb = strings.TrimSpace(*taskID)
+	}
+
+	var raw []byte
+	var err error
+	if sock, tok, ok := cf.canUseSocket(); ok && mb == "" {
+		payload := map[string]any{
+			"limit":        *limit,
+			"include_read": *includeRead,
+		}
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-read", payload)
+	} else {
+		if mb == "" {
+			mb = strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
+		}
+		if mb == "" {
+			return errors.New("--mailbox (or --task) is required outside an Orbit session")
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/read", map[string]any{
+			"mailbox_id":   mb,
+			"limit":        *limit,
+			"include_read": *includeRead,
+		})
+	}
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
+func runBusNews(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus news", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	mailbox := fs.String("mailbox", "", "mailbox_id or taskId (Hub REST mode)")
+	taskID := fs.String("task", "", "alias for --mailbox")
+	topic := fs.String("topic", "", "optional topic_id filter")
+	limit := fs.Int("limit", 30, "max items")
+	peek := fs.Bool("peek", false, "do not advance subscription cursors")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	mb := strings.TrimSpace(*mailbox)
+	if mb == "" {
+		mb = strings.TrimSpace(*taskID)
+	}
+
+	var raw []byte
+	var err error
+	if sock, tok, ok := cf.canUseSocket(); ok && mb == "" {
+		payload := map[string]any{
+			"limit": *limit,
+			"peek":  *peek,
+		}
+		if v := strings.TrimSpace(*topic); v != "" {
+			payload["topic_id"] = v
+		}
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-news", payload)
+	} else {
+		if mb == "" {
+			mb = strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
+		}
+		if mb == "" {
+			return errors.New("--mailbox (or --task) is required outside an Orbit session")
+		}
+		payload := map[string]any{
+			"mailbox_id": mb,
+			"limit":      *limit,
+			"peek":       *peek,
+		}
+		if v := strings.TrimSpace(*topic); v != "" {
+			payload["topic_id"] = v
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/news", payload)
+	}
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
+func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	action := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.TrimSpace(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "upsert":
+		action = "subscribe"
+	case "delete":
+		action = "unsubscribe"
+	case "add-rss":
+		action = "add_rss"
+	case "post-topic":
+		action = "post_topic"
+	}
+
+	fs := flag.NewFlagSet("bus subscribe", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	mailbox := fs.String("mailbox", "", "mailbox_id or taskId (Hub REST mode)")
+	taskID := fs.String("task", "", "alias for --mailbox")
+	topic := fs.String("topic", "", "topic_id")
+	topicKind := fs.String("topic-kind", "", "rss|board|webhook|timer|custom")
+	feedURL := fs.String("feed-url", "", "RSS/Atom feed URL (for add_rss)")
+	pollSec := fs.Int("poll-interval-sec", 0, "RSS poll interval seconds (>= 60)")
+	wakeMode := fs.String("wake-mode", "", "never|match|always")
+	wakeFilter := fs.String("wake-filter", "", "keyword or severity:urgent|important")
+	title := fs.String("title", "", "title")
+	summary := fs.String("summary", "", "summary (for post_topic)")
+	eventURL := fs.String("url", "", "optional item URL (for post_topic)")
+	severity := fs.String("severity", "", "info|important|urgent (for post_topic)")
+	dedupKey := fs.String("dedup-key", "", "dedup_key (for post_topic)")
+	includeInactive := fs.Bool("include-inactive", false, "include inactive subscriptions (list in Hub REST mode)")
+	if err := parseFlagsPermuted(fs, rest); err != nil {
+		return err
+	}
+
+	mb := strings.TrimSpace(*mailbox)
+	if mb == "" {
+		mb = strings.TrimSpace(*taskID)
+	}
+
+	payload := map[string]any{
+		"action": action,
+	}
+	if v := strings.TrimSpace(*topic); v != "" {
+		payload["topic_id"] = v
+	}
+	if v := strings.TrimSpace(*topicKind); v != "" {
+		payload["topic_kind"] = v
+	}
+	if v := strings.TrimSpace(*feedURL); v != "" {
+		payload["feed_url"] = v
+	}
+	if *pollSec > 0 {
+		payload["poll_interval_sec"] = *pollSec
+	}
+	if v := strings.TrimSpace(*wakeMode); v != "" {
+		payload["wake_mode"] = v
+	}
+	if v := strings.TrimSpace(*wakeFilter); v != "" {
+		payload["wake_filter"] = v
+	}
+	if v := strings.TrimSpace(*title); v != "" {
+		payload["title"] = v
+	}
+	if v := strings.TrimSpace(*summary); v != "" {
+		payload["summary"] = v
+	}
+	if v := strings.TrimSpace(*eventURL); v != "" {
+		payload["url"] = v
+	}
+	if v := strings.TrimSpace(*severity); v != "" {
+		payload["severity"] = v
+	}
+	if v := strings.TrimSpace(*dedupKey); v != "" {
+		payload["dedup_key"] = v
+	}
+
+	var raw []byte
+	var err error
+	if sock, tok, ok := cf.canUseSocket(); ok && mb == "" {
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-subscribe", payload)
+	} else {
+		if mb == "" {
+			mb = strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
+		}
+		if mb != "" {
+			payload["mailbox_id"] = mb
+		}
+		if *includeInactive {
+			payload["include_inactive"] = true
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/subscribe", payload)
+	}
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
+func runBusIngest(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus ingest", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	topic := fs.String("topic", "", "target topic_id")
+	topicKind := fs.String("topic-kind", "", "rss|board|webhook|timer|custom")
+	dedupKey := fs.String("dedup-key", "", "topic dedup_key")
+	title := fs.String("title", "", "event title")
+	summary := fs.String("summary", "", "event summary")
+	eventURL := fs.String("event-url", "", "event URL")
+	severity := fs.String("severity", "", "info|important|urgent")
+	to := fs.String("to", "", "direct target mailbox_id or taskId")
+	from := fs.String("from", "webhook", "direct sender label")
+	priority := fs.String("priority", "", "normal|urgent")
+	body := fs.String("body", "", "direct message body")
+	idem := fs.String("idempotency-key", "", "direct message idempotency_key")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+
+	var raw []byte
+	var err error
+	if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*to) == "" && strings.TrimSpace(*topic) != "" {
+		payload := map[string]any{
+			"action":   "post_topic",
+			"topic_id": strings.TrimSpace(*topic),
+		}
+		if v := strings.TrimSpace(*topicKind); v != "" {
+			payload["topic_kind"] = v
+		}
+		if v := strings.TrimSpace(*dedupKey); v != "" {
+			payload["dedup_key"] = v
+		}
+		if v := strings.TrimSpace(*title); v != "" {
+			payload["title"] = v
+		}
+		if v := strings.TrimSpace(*summary); v != "" {
+			payload["summary"] = v
+		}
+		if v := strings.TrimSpace(*eventURL); v != "" {
+			payload["url"] = v
+		}
+		if v := strings.TrimSpace(*severity); v != "" {
+			payload["severity"] = v
+		}
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-subscribe", payload)
+	} else {
+		payload := map[string]any{}
+		if v := strings.TrimSpace(*topic); v != "" {
+			payload["topic_id"] = v
+		}
+		if v := strings.TrimSpace(*topicKind); v != "" {
+			payload["topic_kind"] = v
+		}
+		if v := strings.TrimSpace(*dedupKey); v != "" {
+			payload["dedup_key"] = v
+		}
+		if v := strings.TrimSpace(*title); v != "" {
+			payload["title"] = v
+		}
+		if v := strings.TrimSpace(*summary); v != "" {
+			payload["summary"] = v
+		}
+		if v := strings.TrimSpace(*eventURL); v != "" {
+			payload["url"] = v
+		}
+		if v := strings.TrimSpace(*severity); v != "" {
+			payload["severity"] = v
+		}
+		if v := strings.TrimSpace(*to); v != "" {
+			payload["to_mailbox_id"] = v
+			payload["from_mailbox_id"] = strings.TrimSpace(*from)
+		}
+		if v := strings.TrimSpace(*priority); v != "" {
+			payload["priority"] = v
+		}
+		if v := strings.TrimSpace(*body); v != "" {
+			payload["body"] = v
+		}
+		if v := strings.TrimSpace(*idem); v != "" {
+			payload["idempotency_key"] = v
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/ingest", payload)
+	}
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
+func runBusRSS(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.TrimSpace(args[0])
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("bus rss list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		enabledOnly := fs.Bool("enabled-only", false, "list only enabled RSS sources")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		ep := "/api/v1/bus/rss"
+		if *enabledOnly {
+			ep += "?enabled_only=1"
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodGet, ep, nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "poll-now", "poll_now":
+		fs := flag.NewFlagSet("bus rss poll-now", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source-id", "", "optional source_id")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/rss", map[string]any{
+			"action":    "poll_now",
+			"source_id": strings.TrimSpace(*sourceID),
+		})
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "upsert", "add":
+		fs := flag.NewFlagSet("bus rss upsert", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source-id", "", "optional source_id")
+		feedURL := fs.String("feed-url", "", "RSS 2.0 / Atom 1.0 feed URL")
+		title := fs.String("title", "", "optional source title")
+		pollSec := fs.Int("poll-interval-sec", 0, "poll interval seconds (>= 60)")
+		subscribeMB := fs.String("subscribe", "", "optional mailbox_id or taskId to auto-subscribe")
+		wakeMode := fs.String("wake-mode", "", "never|match|always")
+		wakeFilter := fs.String("wake-filter", "", "wake_filter for subscribed mailbox")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*feedURL) == "" {
+			return errors.New("--feed-url is required")
+		}
+		var raw []byte
+		var err error
+		if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*subscribeMB) == "" && strings.TrimSpace(*sourceID) == "" {
+			payload := map[string]any{
+				"action":   "add_rss",
+				"feed_url": strings.TrimSpace(*feedURL),
+			}
+			if v := strings.TrimSpace(*title); v != "" {
+				payload["title"] = v
+			}
+			if *pollSec > 0 {
+				payload["poll_interval_sec"] = *pollSec
+			}
+			if v := strings.TrimSpace(*wakeMode); v != "" {
+				payload["wake_mode"] = v
+			}
+			if v := strings.TrimSpace(*wakeFilter); v != "" {
+				payload["wake_filter"] = v
+			}
+			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-subscribe", payload)
+		} else {
+			payload := map[string]any{
+				"feed_url": strings.TrimSpace(*feedURL),
+			}
+			if v := strings.TrimSpace(*sourceID); v != "" {
+				payload["source_id"] = v
+			}
+			if v := strings.TrimSpace(*title); v != "" {
+				payload["title"] = v
+			}
+			if *pollSec > 0 {
+				payload["poll_interval_sec"] = *pollSec
+			}
+			if v := strings.TrimSpace(*subscribeMB); v != "" {
+				payload["subscribe_mailbox_id"] = v
+			}
+			if v := strings.TrimSpace(*wakeMode); v != "" {
+				payload["wake_mode"] = v
+			}
+			if v := strings.TrimSpace(*wakeFilter); v != "" {
+				payload["wake_filter"] = v
+			}
+			raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/rss", payload)
+		}
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	default:
+		return fmt.Errorf("unknown rss subcommand %q (expected upsert|list|poll-now)", sub)
+	}
+}
+
+func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.TrimSpace(args[0])
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("bus schedule list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		owner := fs.String("owner", "", "filter owner_mailbox_id or taskId")
+		targetID := fs.String("target-id", "", "filter target_id")
+		state := fs.String("state", "active", "active|completed|cancelled|all")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		var raw []byte
+		var err error
+		if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*owner) == "" && strings.TrimSpace(*targetID) == "" && strings.TrimSpace(*state) == "active" {
+			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-schedule", map[string]any{
+				"action": "list",
+			})
+		} else {
+			q := url.Values{}
+			if v := strings.TrimSpace(*owner); v != "" {
+				q.Set("owner_mailbox_id", v)
+			}
+			if v := strings.TrimSpace(*targetID); v != "" {
+				q.Set("target_id", v)
+			}
+			if v := strings.TrimSpace(*state); v != "" {
+				q.Set("state", v)
+			}
+			ep := "/api/v1/bus/schedule"
+			if enc := q.Encode(); enc != "" {
+				ep += "?" + enc
+			}
+			raw, err = cf.hubClient().doJSON(ctx, http.MethodGet, ep, nil)
+		}
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "create":
+		fs := flag.NewFlagSet("bus schedule create", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		owner := fs.String("owner", "", "owner mailbox_id or taskId (Hub REST mode)")
+		targetKind := fs.String("target-kind", "direct", "direct|topic")
+		targetID := fs.String("target-id", "", "target mailbox_id, taskId, @parent, or topic_id")
+		ruleKind := fs.String("rule-kind", "once", "once|interval|cron")
+		delaySec := fs.Int("delay-sec", -1, "delay seconds (for once)")
+		runAt := fs.String("run-at", "", "RFC3339 timestamp (for once)")
+		intervalSec := fs.Int("interval-sec", 0, "repeat seconds (for interval)")
+		cronExpr := fs.String("cron", "", "5-field cron expression")
+		tz := fs.String("timezone", "UTC", "IANA timezone")
+		priority := fs.String("priority", "", "normal|urgent")
+		title := fs.String("title", "", "reminder title")
+		body := fs.String("body", "", "reminder body")
+		maxRuns := fs.Int("max-runs", 0, "max executions (0 = unlimited for recurring)")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"action":      "create",
+			"target_kind": strings.TrimSpace(*targetKind),
+			"rule_kind":   strings.TrimSpace(*ruleKind),
+			"timezone":    strings.TrimSpace(*tz),
+		}
+		if v := strings.TrimSpace(*targetID); v != "" {
+			payload["target_id"] = v
+		}
+		if *delaySec >= 0 {
+			payload["delay_sec"] = *delaySec
+		}
+		if v := strings.TrimSpace(*runAt); v != "" {
+			payload["run_at"] = v
+		}
+		if *intervalSec > 0 {
+			payload["interval_sec"] = *intervalSec
+		}
+		if v := strings.TrimSpace(*cronExpr); v != "" {
+			payload["cron_expr"] = v
+		}
+		if v := strings.TrimSpace(*priority); v != "" {
+			payload["priority"] = v
+		}
+		if v := strings.TrimSpace(*title); v != "" {
+			payload["title"] = v
+		}
+		if v := strings.TrimSpace(*body); v != "" {
+			payload["body"] = v
+		}
+		if *maxRuns > 0 {
+			payload["max_runs"] = *maxRuns
+		}
+		var raw []byte
+		var err error
+		if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*owner) == "" {
+			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-schedule", payload)
+		} else {
+			if v := strings.TrimSpace(*owner); v != "" {
+				payload["owner_mailbox_id"] = v
+			} else if envTask := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID")); envTask != "" {
+				payload["owner_mailbox_id"] = envTask
+			}
+			raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/schedule", payload)
+		}
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "cancel":
+		fs := flag.NewFlagSet("bus schedule cancel", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		id := fs.String("id", "", "schedule_id")
+		owner := fs.String("owner", "", "optional owner_mailbox_id")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		schedID := strings.TrimSpace(*id)
+		if schedID == "" && fs.NArg() > 0 {
+			schedID = strings.TrimSpace(fs.Arg(0))
+		}
+		if schedID == "" {
+			return errors.New("--id <scheduleId> is required")
+		}
+		var raw []byte
+		var err error
+		if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*owner) == "" {
+			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-schedule", map[string]any{
+				"action":      "cancel",
+				"schedule_id": schedID,
+			})
+		} else {
+			payload := map[string]any{
+				"action":      "cancel",
+				"schedule_id": schedID,
+			}
+			if v := strings.TrimSpace(*owner); v != "" {
+				payload["owner_mailbox_id"] = v
+			}
+			raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/schedule", payload)
+		}
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	default:
+		return fmt.Errorf("unknown schedule subcommand %q (expected create|list|cancel)", sub)
+	}
+}
+
+// runBusHookCheck implements the <=150ms strict fail-open unread probe via Runner Socket.
+// Contract: on missing env, transport error, timeout, no unread, or cooldown -> writes 0 bytes to stdout and returns nil (exit 0).
+func runBusHookCheck(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus hook-check", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	format := fs.String("format", "text", "output format: text or claude-hook")
+	peek := fs.Bool("peek", false, "do not update remind cooldown")
+	timeout := fs.Duration("timeout", busHookDefaultTimeout, "hard fail-open timeout (clamped <=150ms)")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return nil
+	}
+
+	sock := strings.TrimSpace(os.Getenv("ORBIT_RUNNER_SOCK"))
+	if sock == "" || sock == "none" {
+		return nil
+	}
+	tok := strings.TrimSpace(os.Getenv("ORBIT_DELEGATE_TOKEN"))
+
+	effTimeout := *timeout
+	if effTimeout <= 0 || effTimeout > busHookMaxTimeout {
+		effTimeout = busHookMaxTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, effTimeout)
+	defer cancel()
+
+	payload := map[string]any{
+		"peek": *peek,
+	}
+	if tok == "" {
+		if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
+			payload["cwd"] = cwd
+		}
+		if tid := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID")); tid != "" {
+			payload["taskId"] = tid
+		}
+	}
+
+	backend := mcpserver.NewSocketBackend(sock, tok)
+	backend.HTTPClient.Timeout = effTimeout
+	raw, err := backend.CallDelegate(probeCtx, "bus-hook-check", payload)
+	if err != nil {
+		return nil
+	}
+
+	var checkResp struct {
+		ShouldRemind bool   `json:"should_remind"`
+		Reminder     string `json:"reminder"`
+	}
+	if err := json.Unmarshal(raw, &checkResp); err != nil {
+		return nil
+	}
+	reminder := strings.TrimSpace(checkResp.Reminder)
+	if !checkResp.ShouldRemind || reminder == "" {
+		return nil
+	}
+
+	if strings.EqualFold(strings.TrimSpace(*format), "claude-hook") {
+		out, err := json.Marshal(map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":     "PostToolUse",
+				"additionalContext": reminder,
+			},
+		})
+		if err != nil {
+			return nil
+		}
+		_, _ = stdout.Write(append(out, '\n'))
+		return nil
+	}
+	_, _ = fmt.Fprintln(stdout, reminder)
+	return nil
+}

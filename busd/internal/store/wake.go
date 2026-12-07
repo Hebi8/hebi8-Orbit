@@ -206,6 +206,10 @@ func isTicketConsumedTx(ctx context.Context, tx *sql.Tx, t model.WakeTicket) (bo
 			  AND s.active = 1
 			  AND f.item_seq IN (`+strings.Join(placeholders, ",")+`)
 			  AND f.item_seq > s.cursor_seq
+			  AND NOT EXISTS (
+			      SELECT 1 FROM subscription_consumed_items c
+			      WHERE c.mailbox_id = s.mailbox_id AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+			  )
 		`, args...).Scan(&unconsumedFeed); err != nil {
 			return false, err
 		}
@@ -456,8 +460,122 @@ func (s *Store) ClaimWakeTickets(ctx context.Context, req model.ClaimWakeRequest
 	return claimed, nil
 }
 
+// InspectWakeTicket performs a strictly read-only inspection of a leased wake ticket,
+// validating state='leased', lease_seq equality, and lease_owner match, and returning
+// ONLY the ticket's still-unread direct messages (msg_ids_json) and still-unconsumed
+// active subscription feed items (feed_seqs_json with item_seq > cursor_seq).
+func (s *Store) InspectWakeTicket(ctx context.Context, req model.InspectWakeRequest) (model.InspectWakeResponse, error) {
+	ticketID := strings.TrimSpace(req.TicketID)
+	if ticketID == "" {
+		return model.InspectWakeResponse{}, fmt.Errorf("%w: ticket_id is required", ErrInvalidInput)
+	}
+	if req.LeaseSeq <= 0 {
+		return model.InspectWakeResponse{}, fmt.Errorf("%w: lease_seq must be > 0", ErrInvalidInput)
+	}
+	owner := strings.TrimSpace(req.LeaseOwner)
+
+	resp := model.InspectWakeResponse{
+		Messages:  []model.DirectMessage{},
+		FeedItems: []model.FeedItem{},
+	}
+
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		t, found, err := getWakeTicketTx(ctx, tx, ticketID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: wake ticket %q", ErrNotFound, ticketID)
+		}
+		if t.State != model.WakeStateLeased {
+			return fmt.Errorf("%w: wake ticket %q is in state %q, expected leased", ErrConflict, ticketID, t.State)
+		}
+		if t.LeaseSeq != req.LeaseSeq {
+			return fmt.Errorf("%w: wake ticket %q lease_seq mismatch (got %d, current %d)", ErrConflict, ticketID, req.LeaseSeq, t.LeaseSeq)
+		}
+		if t.LeaseOwner != "" && owner != t.LeaseOwner {
+			return fmt.Errorf("%w: wake ticket %q leased by %q, not %q", ErrConflict, ticketID, t.LeaseOwner, owner)
+		}
+		resp.Ticket = t
+
+		if len(t.MsgIDs) > 0 {
+			placeholders, args := inClauseArgs(t.MsgIDs)
+			queryArgs := append([]any{t.MailboxID}, args...)
+			rows, err := tx.QueryContext(ctx, `
+				SELECT msg_seq, msg_id, to_mailbox_id, from_mailbox_id, reply_to_msg_id,
+				       priority, body, meta_json, idempotency_key, state,
+				       notified_count, last_notified_at, created_at, read_at
+				FROM direct_messages
+				WHERE to_mailbox_id = ? AND state = 'unread' AND msg_id IN (`+placeholders+`)
+				ORDER BY msg_seq ASC
+			`, queryArgs...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				m, err := scanDirectMessage(rows)
+				if err != nil {
+					rows.Close()
+					return err
+				}
+				resp.Messages = append(resp.Messages, m)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+
+		if len(t.FeedSeqs) > 0 {
+			placeholders, args := int64InClauseArgs(t.FeedSeqs)
+			queryArgs := append([]any{t.MailboxID}, args...)
+			rows, err := tx.QueryContext(ctx, `
+				SELECT f.item_seq, f.item_id, f.topic_id, f.dedup_key, f.title, f.summary,
+				       f.url, f.severity, f.payload_json, f.published_at, f.created_at
+				FROM feed_items f
+				JOIN subscriptions s ON s.topic_id = f.topic_id
+				WHERE s.mailbox_id = ?
+				  AND s.active = 1
+				  AND f.item_seq IN (`+placeholders+`)
+				  AND f.item_seq > s.cursor_seq
+				  AND NOT EXISTS (
+				      SELECT 1 FROM subscription_consumed_items c
+				      WHERE c.mailbox_id = s.mailbox_id AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+				  )
+				ORDER BY f.item_seq ASC
+			`, queryArgs...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				it, err := scanFeedItem(rows)
+				if err != nil {
+					rows.Close()
+					return err
+				}
+				resp.FeedItems = append(resp.FeedItems, it)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+
+		return nil
+	})
+	if err != nil {
+		return model.InspectWakeResponse{}, err
+	}
+	return resp, nil
+}
+
 // AckWakeTicket marks a leased wake ticket as acked after verifying state='leased',
 // lease_seq equality (ABA guard), and lease_owner match.
+// When ConsumeItems (or ConsumedMsgIDs / ConsumedFeedSeqs) is set, atomically marks ONLY
+// the referenced ticket direct messages read and advances subscription cursor_seq to
+// MAX(cursor_seq, ticket_feed_seq) inside the same write transaction.
 func (s *Store) AckWakeTicket(ctx context.Context, req model.AckWakeRequest) (model.WakeTicket, error) {
 	ticketID := strings.TrimSpace(req.TicketID)
 	if ticketID == "" {
@@ -490,6 +608,92 @@ func (s *Store) AckWakeTicket(ctx context.Context, req model.AckWakeRequest) (mo
 			return fmt.Errorf("%w: wake ticket %q leased by %q, not %q", ErrConflict, ticketID, t.LeaseOwner, owner)
 		}
 
+		var msgIDsToConsume []string
+		if len(req.ConsumedMsgIDs) > 0 {
+			msgIDsToConsume = intersectStrings(t.MsgIDs, req.ConsumedMsgIDs)
+		} else if req.ConsumeItems {
+			msgIDsToConsume = t.MsgIDs
+		}
+
+		var feedSeqsToConsume []int64
+		if len(req.ConsumedFeedSeqs) > 0 {
+			feedSeqsToConsume = intersectInt64s(t.FeedSeqs, req.ConsumedFeedSeqs)
+		} else if req.ConsumeItems {
+			feedSeqsToConsume = t.FeedSeqs
+		}
+
+		consumedAny := false
+		if len(msgIDsToConsume) > 0 {
+			placeholders, args := inClauseArgs(msgIDsToConsume)
+			updateArgs := append([]any{now, t.MailboxID}, args...)
+			res, err := tx.ExecContext(ctx, `
+				UPDATE direct_messages
+				SET state = 'read', read_at = ?
+				WHERE to_mailbox_id = ? AND state = 'unread' AND msg_id IN (`+placeholders+`)
+			`, updateArgs...)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				consumedAny = true
+			}
+		}
+
+		if len(feedSeqsToConsume) > 0 {
+			placeholders, args := int64InClauseArgs(feedSeqsToConsume)
+			queryArgs := append([]any{t.MailboxID}, args...)
+			rows, err := tx.QueryContext(ctx, `
+				SELECT f.topic_id, f.item_seq
+				FROM feed_items f
+				JOIN subscriptions s ON s.topic_id = f.topic_id
+				WHERE s.mailbox_id = ?
+				  AND s.active = 1
+				  AND f.item_seq IN (`+placeholders+`)
+				  AND f.item_seq > s.cursor_seq
+			`, queryArgs...)
+			if err != nil {
+				return err
+			}
+			type topicSeq struct {
+				topicID string
+				seq     int64
+			}
+			var toConsume []topicSeq
+			affectedTopics := make(map[string]struct{})
+			for rows.Next() {
+				var ts topicSeq
+				if err := rows.Scan(&ts.topicID, &ts.seq); err != nil {
+					rows.Close()
+					return err
+				}
+				toConsume = append(toConsume, ts)
+				affectedTopics[ts.topicID] = struct{}{}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+
+			for _, ts := range toConsume {
+				res, err := tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO subscription_consumed_items (mailbox_id, topic_id, item_seq)
+					VALUES (?, ?, ?)
+				`, t.MailboxID, ts.topicID, ts.seq)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					consumedAny = true
+				}
+			}
+			for topicID := range affectedTopics {
+				if err := advanceSubscriptionCursorTx(ctx, tx, t.MailboxID, topicID, now); err != nil {
+					return err
+				}
+			}
+		}
+
 		t.State = model.WakeStateAcked
 		t.UpdatedAt = now
 		if _, err := tx.ExecContext(ctx, `
@@ -498,6 +702,12 @@ func (s *Store) AckWakeTicket(ctx context.Context, req model.AckWakeRequest) (mo
 			WHERE ticket_id = ? AND state = 'leased' AND lease_seq = ?
 		`, now, ticketID, req.LeaseSeq); err != nil {
 			return err
+		}
+
+		if consumedAny {
+			if _, _, err := skipConsumedPendingTicketsTx(ctx, tx, t.MailboxID, now); err != nil {
+				return err
+			}
 		}
 
 		notifyHostID, err = nextPendingHeadHostTx(ctx, tx, t.MailboxID)
@@ -802,6 +1012,58 @@ func mergeUniqueInt64s(base, add []int64) []int64 {
 			seen[v] = struct{}{}
 			out = append(out, v)
 		}
+	}
+	return out
+}
+
+func int64InClauseArgs(vals []int64) (string, []any) {
+	placeholders := make([]string, len(vals))
+	args := make([]any, len(vals))
+	for i, v := range vals {
+		placeholders[i] = "?"
+		args[i] = v
+	}
+	return strings.Join(placeholders, ","), args
+}
+
+func intersectStrings(allowed, requested []string) []string {
+	allowSet := make(map[string]struct{}, len(allowed))
+	for _, s := range allowed {
+		if s != "" {
+			allowSet[s] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(requested))
+	out := make([]string, 0, len(requested))
+	for _, s := range requested {
+		if _, ok := allowSet[s]; !ok {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func intersectInt64s(allowed, requested []int64) []int64 {
+	allowSet := make(map[int64]struct{}, len(allowed))
+	for _, v := range allowed {
+		allowSet[v] = struct{}{}
+	}
+	seen := make(map[int64]struct{}, len(requested))
+	out := make([]int64, 0, len(requested))
+	for _, v := range requested {
+		if _, ok := allowSet[v]; !ok {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
 	}
 	return out
 }

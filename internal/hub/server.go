@@ -44,6 +44,11 @@ type ServerOptions struct {
 	HeartbeatInterval   time.Duration
 	LeaseTTL            time.Duration
 	MaintenanceInterval time.Duration
+	BusBin              string
+	BusSocketPath       string
+	BusHTTPURL          string
+	BusHTTPToken        string
+	DisableAutoBus      bool
 }
 
 // Server serves the Orbit REST API, client/runner WebSockets, blob storage, and embedded SPA.
@@ -107,9 +112,12 @@ type Server struct {
 	broker  *EventBroker
 	runners *RunnerGateway
 	ryugi   *RyugiBridge
-	webFS   fs.FS
-	router  http.Handler
-	bgWG    sync.WaitGroup
+	bus     *BusBridge
+	webFS     fs.FS
+	router    http.Handler
+	bgMu      sync.Mutex
+	bgStopped bool
+	bgWG      sync.WaitGroup
 }
 
 // NewServer creates and wires a new orbit-hub Server.
@@ -210,6 +218,31 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 	})
 
 	s.ryugi.isHandoverFenced = s.fenced.Load
+	busBin := opts.BusBin
+	if busBin == "" {
+		busBin = cfg.BusBin
+	}
+	busSock := opts.BusSocketPath
+	if busSock == "" {
+		busSock = cfg.BusSocketPath
+	}
+	busURL := opts.BusHTTPURL
+	if busURL == "" {
+		busURL = cfg.BusHTTPURL
+	}
+	busToken := opts.BusHTTPToken
+	if busToken == "" {
+		busToken = cfg.BusHTTPToken
+	}
+	s.bus = newBusBridge(s, BusBridgeConfig{
+		DataDir:        cfg.DataDir,
+		Executable:     opts.Executable,
+		BusBin:         busBin,
+		BusSocketPath:  busSock,
+		BusHTTPURL:     busURL,
+		BusHTTPToken:   busToken,
+		DisableAutoBus: opts.DisableAutoBus || cfg.DisableAutoBus,
+	})
 	// Best-effort initial config load if projects.yaml / machines.yaml exist in configDir
 	if cfg.ConfigDir != "" {
 		if _, err := s.ReloadConfig(ctx); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -255,6 +288,9 @@ func (s *Server) Handler() http.Handler { return s.router }
 // RyugiBridge returns the underlying RyugiBridge (for poller lifecycle & tests).
 func (s *Server) RyugiBridge() *RyugiBridge { return s.ryugi }
 
+// BusBridge returns the Hub's session bus bridge (for status & tests).
+func (s *Server) BusBridge() *BusBridge { return s.bus }
+
 // EventBroker returns the WebSocket event broker.
 func (s *Server) EventBroker() *EventBroker { return s.broker }
 
@@ -281,6 +317,21 @@ func (s *Server) getHebi8BeforeCommitHook() func() error {
 	return s.hebi8BeforeCommitHook
 }
 
+func (s *Server) startBG(fn func()) bool {
+	s.bgMu.Lock()
+	if s.bgStopped {
+		s.bgMu.Unlock()
+		return false
+	}
+	s.bgWG.Add(1)
+	s.bgMu.Unlock()
+	go func() {
+		defer s.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
 // Shutdown closes active runner/client WebSocket connections and waits for background tasks.
 func (s *Server) Shutdown() {
 	if s.updates != nil {
@@ -294,8 +345,14 @@ func (s *Server) Shutdown() {
 		})
 		s.updates.mu.Unlock()
 	}
+	if s.bus != nil {
+		s.bus.Stop()
+	}
 	s.closeAllClientWS()
 	s.runners.CloseAll()
+	s.bgMu.Lock()
+	s.bgStopped = true
+	s.bgMu.Unlock()
 	s.bgWG.Wait()
 }
 
@@ -425,6 +482,12 @@ func (s *Server) buildRouter() http.Handler {
 		rr.Post("/delegate/cancel", s.handleRunnerDelegateCancel)
 		rr.Post("/delegate/board-read", s.handleRunnerDelegateBoardRead)
 		rr.Post("/delegate/board-post", s.handleRunnerDelegateBoardPost)
+		rr.Post("/delegate/bus-say", s.handleRunnerDelegateBusSay)
+		rr.Post("/delegate/bus-read", s.handleRunnerDelegateBusRead)
+		rr.Post("/delegate/bus-news", s.handleRunnerDelegateBusNews)
+		rr.Post("/delegate/bus-subscribe", s.handleRunnerDelegateBusSubscribe)
+		rr.Post("/delegate/bus-schedule", s.handleRunnerDelegateBusSchedule)
+		rr.Post("/delegate/bus-hook-check", s.handleRunnerDelegateBusHookCheck)
 	})
 
 	// Authenticated REST API
@@ -437,6 +500,17 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/v1/updates/apply", s.handleUpdateApply)
 		api.Get("/v1/settings/rollover", s.handleGetRolloverSettings)
 		api.Put("/v1/settings/rollover", s.handleUpdateRolloverSettings)
+
+		api.Get("/v1/bus/status", s.handleBusStatus)
+		api.Post("/v1/bus/say", s.handleBusSay)
+		api.Post("/v1/bus/read", s.handleBusRead)
+		api.Post("/v1/bus/news", s.handleBusNews)
+		api.Post("/v1/bus/subscribe", s.handleBusSubscribe)
+		api.Post("/v1/bus/ingest", s.handleBusIngest)
+		api.Post("/v1/bus/rss", s.handleBusRSSPost)
+		api.Get("/v1/bus/rss", s.handleBusRSSList)
+		api.Post("/v1/bus/schedule", s.handleBusSchedulePost)
+		api.Get("/v1/bus/schedule", s.handleBusScheduleList)
 		api.Post("/ws-ticket", s.handleCreateWSTicket)
 		api.Post("/auth/handoff", s.handleCreateAuthHandoff)
 		api.Post("/auth/logout", s.handleLogoutClient)

@@ -9,8 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/busd/internal/model"
@@ -28,6 +32,7 @@ type Options struct {
 	SocketToken    string
 	HTTPListen     string
 	HTTPToken      string
+	InstanceID     string
 	RSSPoller      *rss.Poller
 	Scheduler      *scheduler.Runner
 	DisableBgLoops bool
@@ -44,6 +49,11 @@ type Server struct {
 	opts        Options
 	shutdownCh  chan struct{}
 	shutdownOne sync.Once
+
+	fenced    atomic.Bool
+	writeGate sync.RWMutex
+	fenceMu   sync.Mutex
+	fenceCh   chan struct{}
 
 	runCancel context.CancelFunc
 	bgCancel  context.CancelFunc
@@ -74,9 +84,57 @@ func New(opts Options) *Server {
 		mux:        http.NewServeMux(),
 		opts:       opts,
 		shutdownCh: make(chan struct{}),
+		fenceCh:    make(chan struct{}),
 	}
+	s.sched.SetFenceCheck(s.IsFenced)
+	s.poller.SetFenceCheck(s.IsFenced)
 	s.registerRoutes()
 	return s
+}
+
+// IsFenced reports whether busd is currently fenced for handover snapshot.
+func (s *Server) IsFenced() bool {
+	return s.fenced.Load()
+}
+
+func (s *Server) fenceWaitCh() <-chan struct{} {
+	s.fenceMu.Lock()
+	ch := s.fenceCh
+	s.fenceMu.Unlock()
+	return ch
+}
+
+// SetFenced toggles handover write-fencing on busd. When fenced=true, all in-flight
+// HTTP writes drain before returning, background scheduler/RSS loops pause, and any
+// long-polling wake claims wake up immediately with 503.
+func (s *Server) SetFenced(fenced bool) {
+	if fenced {
+		s.fenced.Store(true)
+		s.fenceMu.Lock()
+		close(s.fenceCh)
+		s.fenceCh = make(chan struct{})
+		s.fenceMu.Unlock()
+		s.writeGate.Lock()
+		s.writeGate.Unlock()
+		return
+	}
+	s.fenced.Store(false)
+	s.store.NotifyScheduleChanged()
+	s.store.NotifyRSSChanged()
+}
+
+func (s *Server) enterWrite(w http.ResponseWriter) bool {
+	if s.fenced.Load() {
+		writeJSONError(w, http.StatusServiceUnavailable, "busd fenced for handover")
+		return false
+	}
+	s.writeGate.RLock()
+	if s.fenced.Load() {
+		s.writeGate.RUnlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "busd fenced for handover")
+		return false
+	}
+	return true
 }
 
 func (s *Server) registerRoutes() {
@@ -88,6 +146,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("POST /v1/messages/say", s.handleSay)
 	s.mux.HandleFunc("POST /v1/messages/read", s.handleReadMessages)
+	s.mux.HandleFunc("POST /v1/messages/ack", s.handleAckMessages)
 	s.mux.HandleFunc("GET /v1/hook/check", s.handleHookCheck)
 
 	s.mux.HandleFunc("POST /v1/news/pull", s.handlePullNews)
@@ -107,8 +166,13 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("POST /v1/wake/claim", s.handleWakeClaim)
 	s.mux.HandleFunc("GET /v1/wake/list", s.handleWakeList)
+	s.mux.HandleFunc("POST /v1/wake/inspect", s.handleWakeInspect)
 	s.mux.HandleFunc("POST /v1/wake/ack", s.handleWakeAck)
 	s.mux.HandleFunc("POST /v1/wake/nack", s.handleWakeNack)
+
+	s.mux.HandleFunc("POST /v1/admin/fence", s.handleAdminFence)
+	s.mux.HandleFunc("GET /v1/admin/snapshot", s.handleAdminSnapshotStream)
+	s.mux.HandleFunc("POST /v1/admin/snapshot", s.handleAdminSnapshot)
 }
 
 // Handler returns the HTTP handler suitable for local Unix socket transport
@@ -289,21 +353,30 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.store.HealthCheck(ctx); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, model.HealthResponse{
-			Status: "error",
-			DBRW:   "error",
-			DBRO:   "error",
-			Error:  err.Error(),
+			Status:     "error",
+			DBRW:       "error",
+			DBRO:       "error",
+			PID:        os.Getpid(),
+			InstanceID: s.opts.InstanceID,
+			Error:      err.Error(),
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, model.HealthResponse{
-		Status: "ok",
-		DBRW:   "ok",
-		DBRO:   "ok",
+		Status:     "ok",
+		DBRW:       "ok",
+		DBRO:       "ok",
+		PID:        os.Getpid(),
+		InstanceID: s.opts.InstanceID,
+		Fenced:     s.fenced.Load(),
 	})
 }
 
 func (s *Server) handleUpsertMailbox(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.UpsertMailboxRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -327,6 +400,10 @@ func (s *Server) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdatePresence(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.UpdatePresenceRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -340,6 +417,10 @@ func (s *Server) handleUpdatePresence(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSay(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.SayRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -357,7 +438,30 @@ func (s *Server) handleReadMessages(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
+	if !req.Peek {
+		if !s.enterWrite(w) {
+			return
+		}
+		defer s.writeGate.RUnlock()
+	}
 	resp, err := s.store.ReadDirectMessages(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAckMessages(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
+	var req model.AckMessagesRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.AckDirectMessages(r.Context(), req)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -369,6 +473,12 @@ func (s *Server) handleHookCheck(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	mailboxID := strings.TrimSpace(q.Get("mailbox_id"))
 	peek := q.Get("peek") == "1" || strings.EqualFold(q.Get("peek"), "true")
+	if !peek {
+		if !s.enterWrite(w) {
+			return
+		}
+		defer s.writeGate.RUnlock()
+	}
 	resp, err := s.store.HookCheck(r.Context(), mailboxID, peek)
 	if err != nil {
 		writeStoreError(w, err)
@@ -382,6 +492,12 @@ func (s *Server) handlePullNews(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
+	if !req.Peek {
+		if !s.enterWrite(w) {
+			return
+		}
+		defer s.writeGate.RUnlock()
+	}
 	resp, err := s.store.PullNews(r.Context(), req)
 	if err != nil {
 		writeStoreError(w, err)
@@ -391,6 +507,10 @@ func (s *Server) handlePullNews(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpsertSubscription(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.UpsertSubscriptionRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -404,6 +524,10 @@ func (s *Server) handleUpsertSubscription(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.DeleteSubscriptionRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -428,6 +552,10 @@ func (s *Server) handleListSubscriptions(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.IngestEventRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -441,6 +569,10 @@ func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpsertRSS(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.UpsertRSSSourceRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -464,6 +596,10 @@ func (s *Server) handleListRSS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePollRSSNow(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.PollRSSRequest
 	if r.ContentLength != 0 {
 		if !decodeJSONBody(w, r, &req) {
@@ -479,6 +615,10 @@ func (s *Server) handlePollRSSNow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.CreateScheduleRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -502,6 +642,10 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.CancelScheduleRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -515,6 +659,10 @@ func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWakeClaim(w http.ResponseWriter, r *http.Request) {
+	if s.fenced.Load() {
+		writeJSONError(w, http.StatusServiceUnavailable, "busd fenced for handover")
+		return
+	}
 	var req model.ClaimWakeRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -535,10 +683,15 @@ func (s *Server) handleWakeClaim(w http.ResponseWriter, r *http.Request) {
 	retriedZeroGap := false
 
 	for {
+		fenceCh := s.fenceWaitCh()
+		if !s.enterWrite(w) {
+			return
+		}
 		// Subscribe BEFORE querying SQLite so concurrent commits are never missed.
 		notifyCh := s.store.WakeSignals().WaitCh(req.HostID)
 
 		tickets, err := s.store.ClaimWakeTickets(r.Context(), req)
+		s.writeGate.RUnlock()
 		if err != nil {
 			writeStoreError(w, err)
 			return
@@ -557,8 +710,6 @@ func (s *Server) handleWakeClaim(w http.ResponseWriter, r *http.Request) {
 		if earliestMs, found, err := s.store.EarliestPendingWakeAt(r.Context(), req.HostID); err == nil && found {
 			untilEarliest := time.Until(time.UnixMilli(earliestMs))
 			if untilEarliest <= 0 {
-				// Allow at most one immediate re-check for a ticket that crossed its boundary
-				// between ClaimWakeTickets and EarliestPendingWakeAt; never spin at 1ms.
 				if !retriedZeroGap {
 					retriedZeroGap = true
 					continue
@@ -582,13 +733,21 @@ func (s *Server) handleWakeClaim(w http.ResponseWriter, r *http.Request) {
 			timer.Stop()
 			writeJSON(w, http.StatusOK, model.ClaimWakeResponse{Tickets: []model.WakeTicket{}})
 			return
+		case <-fenceCh:
+			timer.Stop()
+			writeJSONError(w, http.StatusServiceUnavailable, "busd fenced for handover")
+			return
 		case <-notifyCh:
 			timer.Stop()
 			retriedZeroGap = false
 		case <-timer.C:
 			retriedZeroGap = false
 			if !time.Now().Before(deadline) {
+				if !s.enterWrite(w) {
+					return
+				}
 				finalTickets, fErr := s.store.ClaimWakeTickets(r.Context(), req)
+				s.writeGate.RUnlock()
 				if fErr != nil {
 					writeStoreError(w, fErr)
 					return
@@ -610,7 +769,24 @@ func (s *Server) handleWakeList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tickets": list})
 }
 
+func (s *Server) handleWakeInspect(w http.ResponseWriter, r *http.Request) {
+	var req model.InspectWakeRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.InspectWakeTicket(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleWakeAck(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.AckWakeRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -624,6 +800,10 @@ func (s *Server) handleWakeAck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWakeNack(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
 	var req model.NackWakeRequest
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -634,6 +814,79 @@ func (s *Server) handleWakeNack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, model.NackWakeResponse{Ticket: t})
+}
+
+func (s *Server) handleAdminFence(w http.ResponseWriter, r *http.Request) {
+	var req model.FenceRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	s.SetFenced(req.Fenced)
+	writeJSON(w, http.StatusOK, model.FenceResponse{Fenced: s.IsFenced()})
+}
+
+func (s *Server) handleAdminSnapshotStream(w http.ResponseWriter, r *http.Request) {
+	s.streamSQLiteSnapshot(w, r)
+}
+
+func (s *Server) handleAdminSnapshot(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if len(raw) > maxRequestBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	var req model.SnapshotRequest
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+	}
+	if strings.TrimSpace(req.DestPath) == "" {
+		s.streamSQLiteSnapshot(w, r)
+		return
+	}
+	n, err := s.store.Snapshot(r.Context(), req.DestPath)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.SnapshotResponse{
+		DestPath: req.DestPath,
+		Bytes:    n,
+	})
+}
+
+func (s *Server) streamSQLiteSnapshot(w http.ResponseWriter, r *http.Request) {
+	tmpDir, err := os.MkdirTemp("", "h8o-busd-snap-*")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "create snapshot temp dir: "+err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	snapPath := filepath.Join(tmpDir, "bus.db")
+	n, err := s.store.Snapshot(r.Context(), snapPath)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	f, err := os.Open(snapPath)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "open snapshot file: "+err.Error())
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }
 
 // --- JSON & Error Helpers ---

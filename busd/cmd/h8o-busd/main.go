@@ -134,8 +134,13 @@ func cmdUp(args []string) error {
 	sockToken := fs.String("socket-token", "", "optional Bearer token required on Unix socket")
 	httpListen := fs.String("http-listen", "", "optional TCP HTTP listen address (e.g. 127.0.0.1:4320)")
 	httpToken := fs.String("http-token", strings.TrimSpace(os.Getenv(client.EnvBusToken)), "Bearer token required for TCP HTTP listener")
+	parentPID := fs.Int("parent-pid", 0, "optional parent PID to monitor; gracefully exit when gone (0 disables)")
+	instanceID := fs.String("instance-id", "", "optional unique instance identifier reported on /v1/healthz")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *parentPID < 0 {
+		return fmt.Errorf("invalid --parent-pid %d", *parentPID)
 	}
 
 	// Resolve canonical executable path once at startup (fleet-update contract).
@@ -147,8 +152,10 @@ func cmdUp(args []string) error {
 		return errors.New("specify --socket (Unix) and/or --http-listen with --http-token")
 	}
 
-	ctx, stop := notifyShutdownContext(context.Background())
+	sigCtx, stop := notifyShutdownContext(context.Background())
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
 	st, err := store.Open(ctx, expDB)
 	if err != nil {
@@ -166,18 +173,26 @@ func cmdUp(args []string) error {
 		SocketToken: strings.TrimSpace(*sockToken),
 		HTTPListen:  strings.TrimSpace(*httpListen),
 		HTTPToken:   strings.TrimSpace(*httpToken),
+		InstanceID:  strings.TrimSpace(*instanceID),
 	})
 	if err := srv.Start(ctx); err != nil {
 		return err
 	}
 
-	log.Printf("h8o-busd %s started (exe=%s db=%s socket=%q http=%q)", Version, origExe, st.Path(), srv.SocketPath(), srv.TCPAddr())
+	if *parentPID > 0 {
+		startParentWatchdog(ctx, *parentPID, 2*time.Second, func() {
+			log.Printf("h8o-busd: parent pid %d no longer alive; shutting down", *parentPID)
+			cancel()
+		})
+	}
+
+	log.Printf("h8o-busd %s started (exe=%s db=%s socket=%q http=%q parent_pid=%d instance_id=%q)", Version, origExe, st.Path(), srv.SocketPath(), srv.TCPAddr(), *parentPID, strings.TrimSpace(*instanceID))
 
 	<-ctx.Done()
 	log.Printf("h8o-busd shutting down...")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return err
 	}

@@ -160,11 +160,24 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 	s.ryugi.registrationMu.Lock()
 	s.ryugi.registrationMu.Unlock()
 	committed := false
+	busFenced := false
 	defer func() {
 		if !committed {
+			if busFenced && s.bus != nil {
+				unfenceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.bus.SetFence(unfenceCtx, false)
+				cancel()
+			}
 			s.fenced.Store(false)
 		}
 	}()
+	if s.bus != nil && s.bus.Enabled() {
+		if fErr := s.bus.SetFence(ctx, true); fErr != nil {
+			writeAPIError(w, 500, "ERR_HANDOVER_SNAPSHOT", fmt.Sprintf("fence session bus: %v", fErr))
+			return
+		}
+		busFenced = true
+	}
 	writer, err := s.store.WriteDB().Conn(ctx)
 	if err != nil {
 		writeAPIError(w, 500, "ERR_HANDOVER_SNAPSHOT", err.Error())
@@ -187,7 +200,19 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer os.RemoveAll(tmp)
-	file, digest, err := handover.Bundle(ctx, writer, s.hubConfigSnapshot(), tmp)
+	var busSnapPath string
+	if s.bus != nil {
+		candidate := filepath.Join(tmp, "bus.db")
+		ok, bErr := s.bus.SnapshotTo(ctx, candidate)
+		if bErr != nil {
+			writeAPIError(w, 500, "ERR_HANDOVER_SNAPSHOT", fmt.Sprintf("snapshot session bus: %v", bErr))
+			return
+		}
+		if ok {
+			busSnapPath = candidate
+		}
+	}
+	file, digest, err := handover.Bundle(ctx, writer, s.hubConfigSnapshot(), tmp, busSnapPath)
 	if err != nil {
 		writeAPIError(w, 500, "ERR_HANDOVER_SNAPSHOT", err.Error())
 		return
@@ -279,6 +304,9 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 	}
 	committed = true
 	// The durable decision precedes target writes. Lost acknowledgements cannot un-fence this generation.
+	if s.bus != nil {
+		s.bus.Stop()
+	}
 	_ = s.store.WriteDB().Close()
 	_, err = call(context.Background(), protocol.RPCHandoverActivate, "commit", nil)
 	if err != nil {

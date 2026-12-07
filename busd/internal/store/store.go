@@ -270,9 +270,11 @@ func (s *Store) Close() error {
 func (s *Store) Path() string                 { return s.path }
 func (s *Store) WriteDB() *sql.DB             { return s.rw }
 func (s *Store) ReadDB() *sql.DB              { return s.ro }
-func (s *Store) WakeSignals() *WakeSignalHub  { return s.wakeSignals }
+func (s *Store) WakeSignals() *WakeSignalHub     { return s.wakeSignals }
 func (s *Store) ScheduleNotify() <-chan struct{} { return s.schedNotify }
 func (s *Store) RSSNotify() <-chan struct{}      { return s.rssNotify }
+func (s *Store) NotifyScheduleChanged()          { s.notifyScheduleChanged() }
+func (s *Store) NotifyRSSChanged()               { s.notifyRSSChanged() }
 
 func (s *Store) notifyScheduleChanged() {
 	s.schedNotifyMu.Lock()
@@ -331,6 +333,37 @@ func (s *Store) HealthCheck(ctx context.Context) error {
 		return fmt.Errorf("ro pool unexpected probe value: %d", roOne)
 	}
 	return nil
+}
+
+// Snapshot writes a consistent, standalone, WAL-free SQLite snapshot to destPath via VACUUM INTO.
+// Executing directly on the single-writer pool (MaxOpenConns=1) serializes cleanly with concurrent writers.
+func (s *Store) Snapshot(ctx context.Context, destPath string) (int64, error) {
+	destPath = strings.TrimSpace(destPath)
+	if destPath == "" {
+		return 0, fmt.Errorf("%w: dest_path is required", ErrInvalidInput)
+	}
+	absDest, err := filepath.Abs(destPath)
+	if err != nil {
+		return 0, fmt.Errorf("%w: resolve dest_path: %v", ErrInvalidInput, err)
+	}
+	if absDest == s.path {
+		return 0, fmt.Errorf("%w: dest_path must differ from live db path", ErrInvalidInput)
+	}
+	if err := os.MkdirAll(filepath.Dir(absDest), 0o700); err != nil {
+		return 0, fmt.Errorf("create snapshot parent dir: %w", err)
+	}
+	if err := os.Remove(absDest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("remove existing snapshot target: %w", err)
+	}
+	if _, err := s.rw.ExecContext(ctx, `VACUUM INTO ?`, absDest); err != nil {
+		_ = os.Remove(absDest)
+		return 0, fmt.Errorf("vacuum into snapshot: %w", err)
+	}
+	fi, err := os.Stat(absDest)
+	if err != nil {
+		return 0, err
+	}
+	return fi.Size(), nil
 }
 
 // WithWriteTx runs fn inside a single-writer BEGIN IMMEDIATE transaction.

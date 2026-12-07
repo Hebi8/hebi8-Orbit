@@ -1762,8 +1762,9 @@ type StartRolloverRenewParams struct {
 // StartRolloverRenewResult returns the hidden :renew attempt, held PendingInput (if newly inserted),
 // locked prior agent sessions to close on runners, and all emitted events.
 type StartRolloverRenewResult struct {
-	Started        bool
-	Task           protocol.TaskSummary
+	Started                 bool
+	BusWakeAlreadyDelivered bool
+	Task                    protocol.TaskSummary
 	RenewAttempt   *AttemptRecord
 	HeldInput      *protocol.PendingInput
 	QueuedAnnCount int
@@ -1786,6 +1787,18 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var busWakeTicketID string
+		if p.HoldFollowup != nil {
+			busWakeTicketID = stringField(p.HoldFollowup.PayloadExtra, "busWakeTicketId")
+			if busWakeTicketID != "" {
+				if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, busWakeTicketID); wErr != nil {
+					return wErr
+				} else if delivered {
+					res.BusWakeAlreadyDelivered = true
+					return nil
+				}
+			}
+		}
 		var projectID, prefAdapter, desiredCfgJSON, reqResJSON string
 		var activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
@@ -2282,6 +2295,15 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 
 		task, err := loadTaskSummaryTx(ctx, tx, p.TaskID)
 		if err != nil {
+			return err
+		}
+		receiptAttID := att.AttemptID
+		if res.HeldInput != nil {
+			// When the wakeup body is durably held in task_pending_inputs, failing :renew
+			// before dispatch leaves the held input queued; do not roll back the receipt.
+			receiptAttID = ""
+		}
+		if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, receiptAttID, now); err != nil {
 			return err
 		}
 		res.Started = true

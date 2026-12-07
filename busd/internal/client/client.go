@@ -250,6 +250,12 @@ func (c *Client) ReadMessages(ctx context.Context, req model.ReadMessagesRequest
 	return out, err
 }
 
+func (c *Client) AckMessages(ctx context.Context, req model.AckMessagesRequest) (model.AckMessagesResponse, error) {
+	var out model.AckMessagesResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/messages/ack", req, &out)
+	return out, err
+}
+
 func (c *Client) HookCheck(ctx context.Context, mailboxID string, peek bool) (model.HookCheckResponse, error) {
 	if strings.TrimSpace(mailboxID) == "" {
 		return model.HookCheckResponse{}, errors.New("mailbox_id is required")
@@ -379,6 +385,12 @@ func (c *Client) ListWake(ctx context.Context, hostID, mailboxID, state string) 
 	return out.Tickets, err
 }
 
+func (c *Client) InspectWake(ctx context.Context, req model.InspectWakeRequest) (model.InspectWakeResponse, error) {
+	var out model.InspectWakeResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/wake/inspect", req, &out)
+	return out, err
+}
+
 func (c *Client) AckWake(ctx context.Context, req model.AckWakeRequest) (model.AckWakeResponse, error) {
 	var out model.AckWakeResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/wake/ack", req, &out)
@@ -389,4 +401,36 @@ func (c *Client) NackWake(ctx context.Context, req model.NackWakeRequest) (model
 	var out model.NackWakeResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/wake/nack", req, &out)
 	return out, err
+}
+
+func (c *Client) Snapshot(ctx context.Context, destPath string) (model.SnapshotResponse, error) {
+	var out model.SnapshotResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/snapshot", model.SnapshotRequest{DestPath: destPath}, &out)
+	return out, err
+}
+
+func (c *Client) SetFence(ctx context.Context, fenced bool) (model.FenceResponse, error) {
+	var out model.FenceResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/fence", model.FenceRequest{Fenced: fenced}, &out)
+	return out, err
+}
+
+func (c *Client) DownloadSnapshot(ctx context.Context, dst io.Writer) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/admin/snapshot", nil)
+	if err != nil {
+		return 0, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
+	}
+	return io.Copy(dst, resp.Body)
 }
