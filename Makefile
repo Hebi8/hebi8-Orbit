@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: all gen-types build-web build build-desktop build-all test test-desktop check-privacy clean
+.PHONY: all gen-types build-web build build-desktop build-bus build-all test test-desktop test-bus check-privacy clean
 
 GO ?= go
 PNPM ?= pnpm
@@ -29,6 +29,10 @@ build-desktop:
 	@mkdir -p $(BIN_DIR)
 	cd desktop && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/h8o-client .
 
+build-bus:
+	@mkdir -p $(BIN_DIR)
+	cd busd && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/h8o-busd ./cmd/h8o-busd
+
 build-all: build-web
 	@mkdir -p $(BIN_DIR)/linux-amd64 $(BIN_DIR)/darwin-arm64 $(BIN_DIR)/windows-amd64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/linux-amd64/h8o-hub ./cmd/h8o-hub
@@ -40,6 +44,9 @@ build-all: build-web
 	cd desktop && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/linux-amd64/h8o-client .
 	cd desktop && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/darwin-arm64/h8o-client .
 	cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS) -H=windowsgui" -o ../$(BIN_DIR)/windows-amd64/h8o-client.exe .
+	cd busd && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/linux-amd64/h8o-busd ./cmd/h8o-busd
+	cd busd && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/darwin-arm64/h8o-busd ./cmd/h8o-busd
+	cd busd && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/windows-amd64/h8o-busd.exe ./cmd/h8o-busd
 
 test:
 	$(GO) vet ./...
@@ -47,6 +54,9 @@ test:
 
 test-desktop:
 	cd desktop && $(GO) vet ./... && $(GO) test -race -count=1 ./...
+
+test-bus:
+	cd busd && $(GO) vet ./... && $(GO) test -race -count=1 ./...
 
 check-privacy:
 	@bash scripts/check-privacy.sh

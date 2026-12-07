@@ -1,0 +1,688 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/busd/internal/model"
+	"github.com/Hebi8/hebi8-Orbit/busd/internal/rss"
+	"github.com/Hebi8/hebi8-Orbit/busd/internal/scheduler"
+	"github.com/Hebi8/hebi8-Orbit/busd/internal/store"
+)
+
+const maxRequestBodyBytes = 4 << 20
+
+// Options configures the busd daemon server.
+type Options struct {
+	Store          *store.Store
+	SocketPath     string
+	SocketToken    string
+	HTTPListen     string
+	HTTPToken      string
+	RSSPoller      *rss.Poller
+	Scheduler      *scheduler.Runner
+	DisableBgLoops bool
+}
+
+// Server exposes the /v1/* REST contract over Unix domain socket and/or TCP HTTP,
+// and coordinates graceful draining of listeners, active HTTP handlers, long-poll claims,
+// background workers, and SQLite.
+type Server struct {
+	store       *store.Store
+	poller      *rss.Poller
+	sched       *scheduler.Runner
+	mux         *http.ServeMux
+	opts        Options
+	shutdownCh  chan struct{}
+	shutdownOne sync.Once
+
+	runCancel context.CancelFunc
+	bgCancel  context.CancelFunc
+	bgWG      sync.WaitGroup
+	handlerWG sync.WaitGroup
+
+	unixLn   net.Listener
+	unixSrv  *http.Server
+	tcpLn    net.Listener
+	tcpSrv   *http.Server
+	sockPath string
+}
+
+// New creates a new busd Server wired to opts.Store.
+func New(opts Options) *Server {
+	poller := opts.RSSPoller
+	if poller == nil {
+		poller = rss.NewPoller(opts.Store)
+	}
+	sched := opts.Scheduler
+	if sched == nil {
+		sched = scheduler.New(opts.Store)
+	}
+	s := &Server{
+		store:      opts.Store,
+		poller:     poller,
+		sched:      sched,
+		mux:        http.NewServeMux(),
+		opts:       opts,
+		shutdownCh: make(chan struct{}),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /v1/healthz", s.handleHealthz)
+
+	s.mux.HandleFunc("POST /v1/mailboxes/upsert", s.handleUpsertMailbox)
+	s.mux.HandleFunc("GET /v1/mailboxes/list", s.handleListMailboxes)
+	s.mux.HandleFunc("POST /v1/mailboxes/presence", s.handleUpdatePresence)
+
+	s.mux.HandleFunc("POST /v1/messages/say", s.handleSay)
+	s.mux.HandleFunc("POST /v1/messages/read", s.handleReadMessages)
+	s.mux.HandleFunc("GET /v1/hook/check", s.handleHookCheck)
+
+	s.mux.HandleFunc("POST /v1/news/pull", s.handlePullNews)
+	s.mux.HandleFunc("POST /v1/subscriptions/upsert", s.handleUpsertSubscription)
+	s.mux.HandleFunc("POST /v1/subscriptions/delete", s.handleDeleteSubscription)
+	s.mux.HandleFunc("GET /v1/subscriptions/list", s.handleListSubscriptions)
+
+	s.mux.HandleFunc("POST /v1/events/ingest", s.handleIngestEvent)
+
+	s.mux.HandleFunc("POST /v1/rss/upsert", s.handleUpsertRSS)
+	s.mux.HandleFunc("GET /v1/rss/list", s.handleListRSS)
+	s.mux.HandleFunc("POST /v1/rss/poll-now", s.handlePollRSSNow)
+
+	s.mux.HandleFunc("POST /v1/schedules/create", s.handleCreateSchedule)
+	s.mux.HandleFunc("GET /v1/schedules/list", s.handleListSchedules)
+	s.mux.HandleFunc("POST /v1/schedules/cancel", s.handleCancelSchedule)
+
+	s.mux.HandleFunc("POST /v1/wake/claim", s.handleWakeClaim)
+	s.mux.HandleFunc("GET /v1/wake/list", s.handleWakeList)
+	s.mux.HandleFunc("POST /v1/wake/ack", s.handleWakeAck)
+	s.mux.HandleFunc("POST /v1/wake/nack", s.handleWakeNack)
+}
+
+// Handler returns the HTTP handler suitable for local Unix socket transport
+// (optionally gated by opts.SocketToken if configured).
+func (s *Server) Handler() http.Handler {
+	if s.opts.SocketToken != "" {
+		return BearerAuthMiddleware(s.opts.SocketToken, s.mux)
+	}
+	return s.mux
+}
+
+// TCPHandler returns the HTTP handler for TCP listeners, strictly enforcing
+// constant-time Authorization: Bearer <token> validation.
+func (s *Server) TCPHandler(token string) http.Handler {
+	return BearerAuthMiddleware(token, s.mux)
+}
+
+// BearerAuthMiddleware enforces constant-time Authorization: Bearer <token> checks.
+func BearerAuthMiddleware(token string, next http.Handler) http.Handler {
+	expected := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(expected) == 0 {
+			writeJSONError(w, http.StatusUnauthorized, "bearer token not configured")
+			return
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "bearer "
+		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="h8o-busd"`)
+			writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
+			return
+		}
+		provided := []byte(strings.TrimSpace(auth[len(prefix):]))
+		if subtle.ConstantTimeCompare(provided, expected) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="h8o-busd"`)
+			writeJSONError(w, http.StatusUnauthorized, "invalid bearer token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// trackHandlers increments handlerWG for the duration of each HTTP request so Shutdown
+// never returns while any handler may still be accessing Store.
+func (s *Server) trackHandlers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handlerWG.Add(1)
+		defer s.handlerWG.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Start opens configured listeners (Unix socket and/or TCP HTTP) and launches
+// the background scheduler and RSS poller loops.
+func (s *Server) Start(ctx context.Context) error {
+	sockPath := strings.TrimSpace(s.opts.SocketPath)
+	httpAddr := strings.TrimSpace(s.opts.HTTPListen)
+	if sockPath == "" && httpAddr == "" {
+		return errors.New("at least one of socket path or http listen address is required")
+	}
+	if httpAddr != "" && strings.TrimSpace(s.opts.HTTPToken) == "" {
+		return errors.New("http-token (or ORBIT_BUS_TOKEN) is required when http-listen is enabled")
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	baseCtxFn := func(net.Listener) context.Context { return runCtx }
+
+	if sockPath != "" {
+		ln, err := listenUnixSocket(sockPath)
+		if err != nil {
+			runCancel()
+			return err
+		}
+		s.unixLn = ln
+		s.sockPath = sockPath
+		s.unixSrv = &http.Server{
+			Handler:           s.trackHandlers(s.Handler()),
+			BaseContext:       baseCtxFn,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	if httpAddr != "" {
+		ln, err := net.Listen("tcp", httpAddr)
+		if err != nil {
+			runCancel()
+			if s.unixLn != nil {
+				_ = s.unixLn.Close()
+			}
+			return fmt.Errorf("listen tcp %s: %w", httpAddr, err)
+		}
+		s.tcpLn = ln
+		s.tcpSrv = &http.Server{
+			Handler:           s.trackHandlers(s.TCPHandler(s.opts.HTTPToken)),
+			BaseContext:       baseCtxFn,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	s.runCancel = runCancel
+	bgCtx, bgCancel := context.WithCancel(runCtx)
+	s.bgCancel = bgCancel
+
+	if !s.opts.DisableBgLoops {
+		s.sched.Start(bgCtx, &s.bgWG)
+		s.poller.Start(bgCtx, &s.bgWG)
+	}
+
+	if s.unixSrv != nil {
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			_ = s.unixSrv.Serve(s.unixLn)
+		}()
+	}
+	if s.tcpSrv != nil {
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			_ = s.tcpSrv.Serve(s.tcpLn)
+		}()
+	}
+	return nil
+}
+
+// TCPAddr returns the bound TCP address if HTTP listener is active.
+func (s *Server) TCPAddr() string {
+	if s.tcpLn == nil {
+		return ""
+	}
+	return s.tcpLn.Addr().String()
+}
+
+// SocketPath returns the active Unix socket path if bound.
+func (s *Server) SocketPath() string {
+	return s.sockPath
+}
+
+// Shutdown cancels in-flight HTTP request contexts first, closes listeners (letting
+// UnixListener.Close unlink its own socket once without a racy second os.Remove),
+// drains background loops and ALL active HTTP handlers via WaitGroups, and only then
+// returns so the caller can safely close SQLite.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.shutdownOne.Do(func() {
+		close(s.shutdownCh)
+	})
+	if s.runCancel != nil {
+		s.runCancel()
+	}
+
+	var errs []error
+	if s.unixSrv != nil {
+		if err := s.unixSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = s.unixSrv.Close()
+			errs = append(errs, fmt.Errorf("shutdown unix server: %w", err))
+		}
+	}
+	if s.tcpSrv != nil {
+		if err := s.tcpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = s.tcpSrv.Close()
+			errs = append(errs, fmt.Errorf("shutdown tcp server: %w", err))
+		}
+	}
+
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
+	s.handlerWG.Wait()
+	return errors.Join(errs...)
+}
+
+// --- Handlers ---
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	if err := s.store.HealthCheck(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, model.HealthResponse{
+			Status: "error",
+			DBRW:   "error",
+			DBRO:   "error",
+			Error:  err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, model.HealthResponse{
+		Status: "ok",
+		DBRW:   "ok",
+		DBRO:   "ok",
+	})
+}
+
+func (s *Server) handleUpsertMailbox(w http.ResponseWriter, r *http.Request) {
+	var req model.UpsertMailboxRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.UpsertMailbox(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	list, err := s.store.ListMailboxes(r.Context(), q.Get("host_id"), q.Get("lifecycle"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mailboxes": list})
+}
+
+func (s *Server) handleUpdatePresence(w http.ResponseWriter, r *http.Request) {
+	var req model.UpdatePresenceRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.UpdatePresence(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSay(w http.ResponseWriter, r *http.Request) {
+	var req model.SayRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.SendDirectMessage(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleReadMessages(w http.ResponseWriter, r *http.Request) {
+	var req model.ReadMessagesRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.ReadDirectMessages(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleHookCheck(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	mailboxID := strings.TrimSpace(q.Get("mailbox_id"))
+	peek := q.Get("peek") == "1" || strings.EqualFold(q.Get("peek"), "true")
+	resp, err := s.store.HookCheck(r.Context(), mailboxID, peek)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePullNews(w http.ResponseWriter, r *http.Request) {
+	var req model.PullNewsRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.PullNews(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleUpsertSubscription(w http.ResponseWriter, r *http.Request) {
+	var req model.UpsertSubscriptionRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	sub, err := s.store.UpsertSubscription(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.UpsertSubscriptionResponse{Subscription: sub})
+}
+
+func (s *Server) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
+	var req model.DeleteSubscriptionRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if err := s.store.DeleteSubscription(r.Context(), req); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	mailboxID := strings.TrimSpace(q.Get("mailbox_id"))
+	includeInactive := q.Get("include_inactive") == "1" || strings.EqualFold(q.Get("include_inactive"), "true")
+	subs, err := s.store.ListSubscriptions(r.Context(), mailboxID, includeInactive)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.ListSubscriptionsResponse{Subscriptions: subs})
+}
+
+func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
+	var req model.IngestEventRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.IngestEvent(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleUpsertRSS(w http.ResponseWriter, r *http.Request) {
+	var req model.UpsertRSSSourceRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.UpsertRSSSource(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListRSS(w http.ResponseWriter, r *http.Request) {
+	enabledOnly := r.URL.Query().Get("enabled_only") == "1" || strings.EqualFold(r.URL.Query().Get("enabled_only"), "true")
+	sources, err := s.store.ListRSSSources(r.Context(), enabledOnly)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.ListRSSSourcesResponse{Sources: sources})
+}
+
+func (s *Server) handlePollRSSNow(w http.ResponseWriter, r *http.Request) {
+	var req model.PollRSSRequest
+	if r.ContentLength != 0 {
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+	}
+	results, err := s.poller.PollNow(r.Context(), req.SourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.PollRSSResponse{Results: results})
+}
+
+func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var req model.CreateScheduleRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	sc, err := s.store.CreateSchedule(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.CreateScheduleResponse{Schedule: sc})
+}
+
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	list, err := s.store.ListSchedules(r.Context(), q.Get("owner_mailbox_id"), q.Get("target_id"), q.Get("state"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.ListSchedulesResponse{Schedules: list})
+}
+
+func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
+	var req model.CancelScheduleRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	sc, err := s.store.CancelSchedule(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.CancelScheduleResponse{Schedule: sc})
+}
+
+func (s *Server) handleWakeClaim(w http.ResponseWriter, r *http.Request) {
+	var req model.ClaimWakeRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.HostID) == "" || strings.TrimSpace(req.LeaseOwner) == "" {
+		writeJSONError(w, http.StatusBadRequest, "host_id and lease_owner are required")
+		return
+	}
+
+	waitMs := req.WaitMs
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs > model.MaxClaimWaitMs {
+		waitMs = model.MaxClaimWaitMs
+	}
+	deadline := time.Now().Add(time.Duration(waitMs) * time.Millisecond)
+	retriedZeroGap := false
+
+	for {
+		// Subscribe BEFORE querying SQLite so concurrent commits are never missed.
+		notifyCh := s.store.WakeSignals().WaitCh(req.HostID)
+
+		tickets, err := s.store.ClaimWakeTickets(r.Context(), req)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if len(tickets) > 0 || waitMs == 0 {
+			writeJSON(w, http.StatusOK, model.ClaimWakeResponse{Tickets: tickets})
+			return
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			writeJSON(w, http.StatusOK, model.ClaimWakeResponse{Tickets: []model.WakeTicket{}})
+			return
+		}
+
+		if earliestMs, found, err := s.store.EarliestPendingWakeAt(r.Context(), req.HostID); err == nil && found {
+			untilEarliest := time.Until(time.UnixMilli(earliestMs))
+			if untilEarliest <= 0 {
+				// Allow at most one immediate re-check for a ticket that crossed its boundary
+				// between ClaimWakeTickets and EarliestPendingWakeAt; never spin at 1ms.
+				if !retriedZeroGap {
+					retriedZeroGap = true
+					continue
+				}
+			} else {
+				retriedZeroGap = false
+				if untilEarliest < remaining {
+					remaining = untilEarliest
+				}
+			}
+		} else {
+			retriedZeroGap = false
+		}
+
+		timer := time.NewTimer(remaining)
+		select {
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-s.shutdownCh:
+			timer.Stop()
+			writeJSON(w, http.StatusOK, model.ClaimWakeResponse{Tickets: []model.WakeTicket{}})
+			return
+		case <-notifyCh:
+			timer.Stop()
+			retriedZeroGap = false
+		case <-timer.C:
+			retriedZeroGap = false
+			if !time.Now().Before(deadline) {
+				finalTickets, fErr := s.store.ClaimWakeTickets(r.Context(), req)
+				if fErr != nil {
+					writeStoreError(w, fErr)
+					return
+				}
+				writeJSON(w, http.StatusOK, model.ClaimWakeResponse{Tickets: finalTickets})
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleWakeList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	list, err := s.store.ListWakeTickets(r.Context(), q.Get("host_id"), q.Get("mailbox_id"), q.Get("state"), 100)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tickets": list})
+}
+
+func (s *Server) handleWakeAck(w http.ResponseWriter, r *http.Request) {
+	var req model.AckWakeRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	t, err := s.store.AckWakeTicket(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.AckWakeResponse{Ticket: t})
+}
+
+func (s *Server) handleWakeNack(w http.ResponseWriter, r *http.Request) {
+	var req model.NackWakeRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	t, err := s.store.NackWakeTicket(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.NackWakeResponse{Ticket: t})
+}
+
+// --- JSON & Error Helpers ---
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return false
+	}
+	if len(raw) > maxRequestBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return false
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "empty request body")
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrInvalidInput):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, store.ErrForbidden):
+		writeJSONError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrMailboxClosed):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
+}

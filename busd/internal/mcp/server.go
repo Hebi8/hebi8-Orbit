@@ -1,0 +1,687 @@
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/busd/internal/client"
+	"github.com/Hebi8/hebi8-Orbit/busd/internal/model"
+)
+
+const (
+	defaultProtocolVersion = "2024-11-05"
+	serverName             = "h8o-busd"
+	serverVersion          = "0.1.0"
+	maxHeaderBytes         = 16 * 1024
+	maxFrameBytes          = 4 * 1024 * 1024
+)
+
+// Server implements a lightweight JSON-RPC 2.0 stdio MCP server exposing strictly
+// 5 busd tools bound to a single caller mailbox_id.
+type Server struct {
+	client    *client.Client
+	mailboxID string
+	stderr    io.Writer
+}
+
+// New creates a new busd stdio MCP server bound to mailboxID.
+func New(cli *client.Client, mailboxID string, stderr io.Writer) (*Server, error) {
+	id := strings.TrimSpace(mailboxID)
+	if id == "" {
+		return nil, errors.New("ORBIT_BUS_MAILBOX (or --mailbox) is required for mcp-serve")
+	}
+	if cli == nil {
+		return nil, errors.New("busd client is required")
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return &Server{
+		client:    cli,
+		mailboxID: id,
+		stderr:    stderr,
+	}, nil
+}
+
+type jsonRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type jsonRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type jsonRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *jsonRPCError   `json:"error,omitempty"`
+}
+
+// ToolDef describes an MCP tool entry returned by tools/list.
+type ToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// ToolDefinitions returns the strict 5-tool catalog specified in
+// docs/architecture/session-bus-daemon.md Section 4.2.
+func ToolDefinitions() []ToolDef {
+	return []ToolDef{
+		{
+			Name:        "bus_say",
+			Description: "Send a direct message to another session mailbox or \"user\" without ending your turn. Sender identity is bound automatically. Leave reply_to empty for normal sequential replies; only set it when answering an older message or multiple messages separately.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"to":              map[string]any{"type": "string", "description": "Target mailbox_id or \"user\""},
+					"body":            map[string]any{"type": "string", "description": "Message body"},
+					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
+					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
+					"idempotency_key": map[string]any{"type": "string", "description": "Optional deduplication key for safe retries"},
+				},
+				"required": []string{"to", "body"},
+			},
+		},
+		{
+			Name:        "bus_read",
+			Description: "Read unread (or recent) direct messages addressed to this session mailbox, atomically marking returned unread messages as read and cancelling superseded pending wake tickets.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"limit":        map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)"},
+					"include_read": map[string]any{"type": "boolean", "description": "Include already-read recent messages (default false)"},
+				},
+			},
+		},
+		{
+			Name:        "bus_news",
+			Description: "Pull incremental feed items (RSS, shared board, webhooks, timer digests) newer than this mailbox's subscription cursor_seq. Advances cursors atomically unless peek=true.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"topic_id": map[string]any{"type": "string", "description": "Optional topic_id filter (empty pulls all subscribed topics)"},
+					"limit":    map[string]any{"type": "integer", "description": "Max items to return (default 30, max 100)"},
+					"peek":     map[string]any{"type": "boolean", "description": "Preview without advancing cursor_seq (default false)"},
+				},
+			},
+		},
+		{
+			Name:        "bus_subscribe",
+			Description: "Manage this mailbox's topic subscriptions, register an RSS/Atom feed source, or publish an item to a shared topic. Defaults to wake_mode=\"never\" (accumulate into bus_news without empty wakes).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "unsubscribe", "add_rss", "post_topic"}, "description": "Subscription or topic operation"},
+					"topic_id":          map[string]any{"type": "string", "description": "Topic ID (e.g. board:group1, webhook:ci)"},
+					"feed_url":          map[string]any{"type": "string", "description": "RSS 2.0 or Atom 1.0 URL (for add_rss)"},
+					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS polling interval in seconds (>= 60, default 900)"},
+					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior on new items (default never)"},
+					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important filter when wake_mode=match"},
+					"title":             map[string]any{"type": "string", "description": "Item or source title"},
+					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
+					"dedup_key":         map[string]any{"type": "string", "description": "Optional deduplication key (for post_topic)"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "bus_schedule",
+			Description: "Create, list, or cancel scheduled reminders bound to this mailbox's lifecycle. One-shot timers self-complete atomically on fire; active schedules auto-cancel when this mailbox closes.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Schedule operation"},
+					"schedule_id":  map[string]any{"type": "string", "description": "Schedule ID (for cancel)"},
+					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Delivery target kind (default direct)"},
+					"target_id":    map[string]any{"type": "string", "description": "Target mailbox_id or topic_id (defaults to current mailbox for direct)"},
+					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (for create)"},
+					"delay_sec":    map[string]any{"type": "integer", "description": "Relative delay in seconds (for once)"},
+					"run_at":       map[string]any{"type": "string", "description": "Absolute RFC3339 timestamp (for once)"},
+					"interval_sec": map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval)"},
+					"cron_expr":    map[string]any{"type": "string", "description": "5-field cron expression: min hour dom month dow (for cron)"},
+					"timezone":     map[string]any{"type": "string", "description": "IANA timezone name (default UTC)"},
+					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
+					"title":        map[string]any{"type": "string", "description": "Optional reminder title"},
+					"body":         map[string]any{"type": "string", "description": "Reminder message body"},
+				},
+				"required": []string{"action"},
+			},
+		},
+	}
+}
+
+type frameResult struct {
+	payload []byte
+	framed  bool
+	err     error
+}
+
+// ServeStdio reads JSON-RPC 2.0 MCP frames from r and writes responses to w until EOF or ctx cancellation.
+// Supports both standard newline-delimited JSON and Content-Length framing.
+// Reading runs in a dedicated goroutine; when ctx cancels, ServeStdio interrupts r (via read deadline
+// or Close when supported) and waits for the reader goroutine when unblocked so no goroutine leaks.
+func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	framesCh := make(chan frameResult)
+	readerDone := make(chan struct{})
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	go func() {
+		defer close(readerDone)
+		br := bufio.NewReaderSize(r, 1<<20)
+		for {
+			payload, framed, err := readFrame(br)
+			select {
+			case framesCh <- frameResult{payload: payload, framed: framed, err: err}:
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	interruptReader := func() {
+		unblocked := false
+		if rd, ok := r.(interface{ SetReadDeadline(time.Time) error }); ok {
+			if rd.SetReadDeadline(time.Now()) == nil {
+				unblocked = true
+			}
+		}
+		if !unblocked {
+			if c, ok := r.(io.Closer); ok {
+				if c.Close() == nil {
+					unblocked = true
+				}
+			}
+		}
+		if unblocked {
+			<-readerDone
+		}
+	}
+
+	for {
+		var fr frameResult
+		select {
+		case <-ctx.Done():
+			interruptReader()
+			return nil
+		case fr = <-framesCh:
+		}
+		if errors.Is(fr.err, io.EOF) {
+			return nil
+		}
+		if fr.err != nil {
+			fmt.Fprintf(s.stderr, "h8o-busd mcp-serve: read frame error: %v\n", fr.err)
+			return fr.err
+		}
+		if len(bytes.TrimSpace(fr.payload)) == 0 {
+			continue
+		}
+
+		var req jsonRPCRequest
+		if err := json.Unmarshal(fr.payload, &req); err != nil {
+			resp := jsonRPCResponse{
+				JSONRPC: "2.0",
+				Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + err.Error()},
+			}
+			if wErr := writeFrame(w, resp, fr.framed); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+
+		resp, hasResp := s.handleRequest(ctx, req)
+		if !hasResp {
+			continue
+		}
+		if err := writeFrame(w, resp, fr.framed); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) (jsonRPCResponse, bool) {
+	isNotification := len(bytes.TrimSpace(req.ID)) == 0 || bytes.Equal(bytes.TrimSpace(req.ID), []byte("null"))
+
+	switch req.Method {
+	case "initialize":
+		protoVer := defaultProtocolVersion
+		if len(req.Params) > 0 {
+			var p struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.ProtocolVersion) != "" {
+				protoVer = strings.TrimSpace(p.ProtocolVersion)
+			}
+		}
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": protoVer,
+				"capabilities": map[string]any{
+					"tools": map[string]any{},
+				},
+				"serverInfo": map[string]any{
+					"name":    serverName,
+					"version": serverVersion,
+				},
+			},
+		}, true
+
+	case "notifications/initialized", "initialized", "notifications/cancelled":
+		return jsonRPCResponse{}, false
+
+	case "ping":
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{},
+		}, !isNotification
+
+	case "tools/list":
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"tools": ToolDefinitions(),
+			},
+		}, true
+
+	case "tools/call":
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &jsonRPCError{Code: -32602, Message: "invalid params: " + err.Error()},
+			}, true
+		}
+		text, isErr := s.executeTool(ctx, params.Name, params.Arguments)
+		result := map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": text},
+			},
+		}
+		if isErr {
+			result["isError"] = true
+		}
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  result,
+		}, true
+
+	default:
+		if isNotification {
+			return jsonRPCResponse{}, false
+		}
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &jsonRPCError{Code: -32601, Message: "method not found: " + req.Method},
+		}, true
+	}
+}
+
+func (s *Server) executeTool(ctx context.Context, name string, args map[string]any) (string, bool) {
+	if args == nil {
+		args = map[string]any{}
+	}
+
+	var (
+		resObj    any
+		err       error
+		piggyback = true
+	)
+
+	switch name {
+	case "bus_say":
+		to := strArg(args, "to")
+		body := strArg(args, "body")
+		if to == "" || body == "" {
+			return "to and body are required", true
+		}
+		// Caller identity is strictly bound to s.mailboxID; any spoofed from field is ignored.
+		resObj, err = s.client.Say(ctx, model.SayRequest{
+			ToMailboxID:    to,
+			FromMailboxID:  s.mailboxID,
+			ReplyToMsgID:   strArg(args, "reply_to"),
+			Priority:       strArg(args, "priority"),
+			Body:           body,
+			IdempotencyKey: strArg(args, "idempotency_key"),
+		})
+
+	case "bus_read":
+		piggyback = false
+		limit, _ := intArg(args, "limit")
+		includeRead, _ := boolArg(args, "include_read")
+		resObj, err = s.client.ReadMessages(ctx, model.ReadMessagesRequest{
+			MailboxID:   s.mailboxID,
+			Limit:       limit,
+			IncludeRead: includeRead,
+		})
+
+	case "bus_news":
+		limit, _ := intArg(args, "limit")
+		peek, _ := boolArg(args, "peek")
+		resObj, err = s.client.PullNews(ctx, model.PullNewsRequest{
+			MailboxID: s.mailboxID,
+			TopicID:   strArg(args, "topic_id"),
+			Limit:     limit,
+			Peek:      peek,
+		})
+
+	case "bus_subscribe":
+		resObj, err = s.execSubscribe(ctx, args)
+
+	case "bus_schedule":
+		resObj, err = s.execSchedule(ctx, args)
+
+	default:
+		return fmt.Sprintf("unknown tool %q", name), true
+	}
+
+	if err != nil {
+		fmt.Fprintf(s.stderr, "h8o-busd mcp-serve: tool %s error: %v\n", name, err)
+		return err.Error(), true
+	}
+
+	raw, err := json.Marshal(resObj)
+	if err != nil {
+		return err.Error(), true
+	}
+
+	if piggyback {
+		if check, hErr := s.client.HookCheck(ctx, s.mailboxID, true); hErr == nil && check.UnreadCount > 0 {
+			var obj map[string]any
+			if json.Unmarshal(raw, &obj) == nil && obj != nil {
+				obj["unread_direct"] = check.UnreadCount
+				obj["unread_hint"] = fmt.Sprintf("You have %d unread direct message(s); call bus_read to inspect.", check.UnreadCount)
+				if enriched, mErr := json.Marshal(obj); mErr == nil {
+					raw = enriched
+				}
+			}
+		}
+	}
+
+	return string(raw), false
+}
+
+func (s *Server) execSubscribe(ctx context.Context, args map[string]any) (any, error) {
+	action := strArg(args, "action")
+	switch action {
+	case "list":
+		return s.client.ListSubscriptions(ctx, s.mailboxID, false)
+
+	case "subscribe":
+		topicID := strArg(args, "topic_id")
+		if topicID == "" {
+			return nil, errors.New("topic_id is required for action=subscribe")
+		}
+		active := true
+		return s.client.UpsertSubscription(ctx, model.UpsertSubscriptionRequest{
+			MailboxID:  s.mailboxID,
+			TopicID:    topicID,
+			TopicTitle: strArg(args, "title"),
+			WakeMode:   strArg(args, "wake_mode"),
+			WakeFilter: strArg(args, "wake_filter"),
+			Active:     &active,
+		})
+
+	case "unsubscribe":
+		topicID := strArg(args, "topic_id")
+		if topicID == "" {
+			return nil, errors.New("topic_id is required for action=unsubscribe")
+		}
+		if err := s.client.DeleteSubscription(ctx, model.DeleteSubscriptionRequest{
+			MailboxID: s.mailboxID,
+			TopicID:   topicID,
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "topic_id": topicID}, nil
+
+	case "add_rss":
+		feedURL := strArg(args, "feed_url")
+		if feedURL == "" {
+			return nil, errors.New("feed_url is required for action=add_rss")
+		}
+		pollSec, _ := intArg(args, "poll_interval_sec")
+		return s.client.UpsertRSSSource(ctx, model.UpsertRSSSourceRequest{
+			FeedURL:            feedURL,
+			Title:              strArg(args, "title"),
+			PollIntervalSec:    pollSec,
+			SubscribeMailboxID: s.mailboxID,
+			WakeMode:           strArg(args, "wake_mode"),
+			WakeFilter:         strArg(args, "wake_filter"),
+		})
+
+	case "post_topic":
+		topicID := strArg(args, "topic_id")
+		title := strArg(args, "title")
+		summary := strArg(args, "summary")
+		if topicID == "" {
+			return nil, errors.New("topic_id is required for action=post_topic")
+		}
+		if title == "" && summary == "" {
+			return nil, errors.New("title or summary is required for action=post_topic")
+		}
+		payload, _ := json.Marshal(map[string]any{"author_mailbox_id": s.mailboxID})
+		return s.client.IngestEvent(ctx, model.IngestEventRequest{
+			TopicID:  topicID,
+			DedupKey: strArg(args, "dedup_key"),
+			Title:    title,
+			Summary:  summary,
+			Payload:  payload,
+		})
+
+	default:
+		return nil, fmt.Errorf("invalid bus_subscribe action %q", action)
+	}
+}
+
+func (s *Server) execSchedule(ctx context.Context, args map[string]any) (any, error) {
+	action := strArg(args, "action")
+	switch action {
+	case "list":
+		return s.client.ListSchedules(ctx, s.mailboxID, "", "active")
+
+	case "cancel":
+		scheduleID := strArg(args, "schedule_id")
+		if scheduleID == "" {
+			return nil, errors.New("schedule_id is required for action=cancel")
+		}
+		return s.client.CancelSchedule(ctx, model.CancelScheduleRequest{
+			ScheduleID:     scheduleID,
+			OwnerMailboxID: s.mailboxID,
+		})
+
+	case "create":
+		targetKind := strArg(args, "target_kind")
+		if targetKind == "" {
+			targetKind = model.TargetKindDirect
+		}
+		targetID := strArg(args, "target_id")
+		if targetID == "" && targetKind == model.TargetKindDirect {
+			targetID = s.mailboxID
+		}
+		req := model.CreateScheduleRequest{
+			OwnerMailboxID: s.mailboxID,
+			TargetKind:     targetKind,
+			TargetID:       targetID,
+			RuleKind:       strArg(args, "rule_kind"),
+			RunAt:          strArg(args, "run_at"),
+			CronExpr:       strArg(args, "cron_expr"),
+			Timezone:       strArg(args, "timezone"),
+			Priority:       strArg(args, "priority"),
+			Title:          strArg(args, "title"),
+			Body:           strArg(args, "body"),
+		}
+		if v, ok := intArg(args, "delay_sec"); ok {
+			req.DelaySec = &v
+		}
+		if v, ok := intArg(args, "interval_sec"); ok {
+			req.IntervalSec = &v
+		}
+		return s.client.CreateSchedule(ctx, req)
+
+	default:
+		return nil, fmt.Errorf("invalid bus_schedule action %q", action)
+	}
+}
+
+func strArg(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func boolArg(m map[string]any, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		if v, ok := m[k].(bool); ok {
+			return v, true
+		}
+	}
+	return false, false
+}
+
+func intArg(m map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case float64:
+			return int(v), true
+		case int:
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func readLineBounded(br *bufio.Reader, maxBytes int) (string, bool, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", false, fmt.Errorf("input line exceeds maximum size of %d bytes", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return string(buf), false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(buf) == 0 {
+				return "", true, io.EOF
+			}
+			return string(buf), true, nil
+		}
+		return "", false, err
+	}
+}
+
+func readFrame(br *bufio.Reader) ([]byte, bool, error) {
+	for {
+		line, hitEOF, err := readLineBounded(br, maxFrameBytes)
+		if err != nil {
+			return nil, false, err
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if hitEOF {
+				return nil, false, io.EOF
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			return []byte(trimmed), false, nil
+		}
+		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
+			headerBytes := len(line)
+			if headerBytes > maxHeaderBytes {
+				return nil, true, fmt.Errorf("MCP headers exceed maximum size of %d bytes", maxHeaderBytes)
+			}
+			lengthStr := strings.TrimSpace(trimmed[len("content-length:"):])
+			n, convErr := strconv.Atoi(lengthStr)
+			if convErr != nil || n <= 0 || n > maxFrameBytes {
+				return nil, true, fmt.Errorf("invalid Content-Length %q (allowed 1..%d)", lengthStr, maxFrameBytes)
+			}
+			if hitEOF {
+				return nil, true, io.ErrUnexpectedEOF
+			}
+			for {
+				remainingHeader := maxHeaderBytes - headerBytes
+				if remainingHeader <= 0 {
+					return nil, true, fmt.Errorf("MCP headers exceed maximum size of %d bytes", maxHeaderBytes)
+				}
+				hLine, hEOF, hErr := readLineBounded(br, remainingHeader)
+				if hErr != nil {
+					if errors.Is(hErr, io.EOF) {
+						return nil, true, io.ErrUnexpectedEOF
+					}
+					return nil, true, hErr
+				}
+				headerBytes += len(hLine)
+				if strings.TrimSpace(hLine) == "" {
+					break
+				}
+				if hEOF {
+					return nil, true, io.ErrUnexpectedEOF
+				}
+			}
+			buf := make([]byte, n)
+			if _, rErr := io.ReadFull(br, buf); rErr != nil {
+				if errors.Is(rErr, io.EOF) {
+					return nil, true, io.ErrUnexpectedEOF
+				}
+				return nil, true, rErr
+			}
+			return buf, true, nil
+		}
+		if hitEOF {
+			return []byte(trimmed), false, nil
+		}
+	}
+}
+
+func writeFrame(w io.Writer, resp jsonRPCResponse, contentLengthFramed bool) error {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if contentLengthFramed {
+		if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(data)); err != nil {
+			return err
+		}
+		_, err = w.Write(data)
+		return err
+	}
+	_, err = w.Write(append(data, '\n'))
+	return err
+}
