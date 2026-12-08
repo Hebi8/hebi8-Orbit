@@ -296,12 +296,18 @@ func TestRunner_Wave1PlanModeAllowsSendListQueueOnly(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "r.sock")
 
+	fakeOrbitBin := filepath.Join(tmp, "h8o")
+	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	r, err := runner.New(ctx, runner.Config{
-		MachineID:  "hub-node",
-		HubHTTPURL: hubSrv.URL,
-		DataDir:    tmp,
-		SocketPath: sockPath,
-		Driver:     drv,
+		MachineID:    "hub-node",
+		HubHTTPURL:   hubSrv.URL,
+		DataDir:      tmp,
+		SocketPath:   sockPath,
+		OrbitBinPath: fakeOrbitBin,
+		Driver:       drv,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -446,12 +452,17 @@ func TestRunner_AstraR1_RetryIdempotencyTargetSpoolDedupAndPromptNotDelivered(t 
 	sockPath := filepath.Join(sockDir, "r.sock")
 
 	outboxPath := filepath.Join(tmp, "runner-outbox.sqlite")
+	fakeOrbitBin := filepath.Join(tmp, "h8o")
+	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	r, err := runner.New(ctx, runner.Config{
 		MachineID:    "hub-node",
 		HubHTTPURL:   hubSrv.URL,
 		DataDir:      tmp,
 		OutboxDBPath: outboxPath,
 		SocketPath:   sockPath,
+		OrbitBinPath: fakeOrbitBin,
 		Driver:       drv,
 	})
 	if err != nil {
@@ -626,6 +637,11 @@ func TestRunner_Wave1R2_SendWithdrawReplaceNoAutoRetry(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 
+	fakeOrbitBin := filepath.Join(tmp, "h8o")
+	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	r, err := runner.New(ctx, runner.Config{
 		MachineID:    "aux-node",
 		HubHTTPURL:   hubSrv.URL,
@@ -633,6 +649,7 @@ func TestRunner_Wave1R2_SendWithdrawReplaceNoAutoRetry(t *testing.T) {
 		DataDir:      tmp,
 		OutboxDBPath: filepath.Join(tmp, "runner-outbox.sqlite"),
 		SocketPath:   filepath.Join(sockDir, "r.sock"),
+		OrbitBinPath: fakeOrbitBin,
 		Driver:       drv,
 	})
 	if err != nil {
