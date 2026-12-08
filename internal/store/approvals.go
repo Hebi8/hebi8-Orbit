@@ -305,6 +305,9 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			`, ap.TaskID); err != nil {
 				return err
 			}
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, ap.TaskID, now); err != nil {
+				return err
+			}
 		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
@@ -735,11 +738,15 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 
 			if hasUncertain {
 				reason := "批准期间 Runner 重启，工具可能已执行，请核对现场后再决定是否重跑"
+				wave2SettledVal := 0
+				if att.TriggerKind.IsInternalRollover() {
+					wave2SettledVal = 1
+				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, finished_at = ?
+					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, finished_at = ?, wave2_settled = ?
 					WHERE attempt_id = ?
-				`, reason, now, aid); err != nil {
+				`, reason, now, wave2SettledVal, aid); err != nil {
 					return err
 				}
 				if att.WBSessionID != "" {
@@ -778,13 +785,22 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					return err
 				}
 				res.Events = append(res.Events, ev)
+				if !att.TriggerKind.IsInternalRollover() {
+					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "待核对现场: "+reason); err != nil {
+						return err
+					}
+				}
 			} else {
 				reason := "Runner 进程重启，挂起尝试已确定过期，可安全重跑"
+				wave2SettledVal := 0
+				if att.TriggerKind.IsInternalRollover() {
+					wave2SettledVal = 1
+				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET state = 'expired', error_code = 'RUNNER_RESTARTED', error_detail = ?, finished_at = ?
+					SET state = 'expired', error_code = 'RUNNER_RESTARTED', error_detail = ?, finished_at = ?, wave2_settled = ?
 					WHERE attempt_id = ?
-				`, reason, now, aid); err != nil {
+				`, reason, now, wave2SettledVal, aid); err != nil {
 					return err
 				}
 				if err := releaseQueuedAnnotationsTx(ctx, tx, aid); err != nil {
@@ -823,6 +839,11 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					return err
 				}
 				res.Events = append(res.Events, ev)
+				if !att.TriggerKind.IsInternalRollover() {
+					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "执行过期: "+reason); err != nil {
+						return err
+					}
+				}
 			}
 		}
 
@@ -1003,6 +1024,9 @@ func createApprovalTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, runner
 		return err
 	}
 	*events = append(*events, ev)
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, fmt.Sprintf("等待审批: %s（%s）", actionName, targetEnv)); err != nil {
+		return err
+	}
 	return nil
 }
 

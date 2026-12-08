@@ -13,7 +13,7 @@
 | [fleet-update.md](architecture/fleet-update.md) | GitHub Releases 自动检查、全网 Runner/HUB 更新顺序、桌面端本地替换与重启契约 |
 | [onboarding-and-machine-setup.md](architecture/onboarding-and-machine-setup.md) | 零门槛本机起跑、一次性配对码与动态注册、每机 Agent 自动探测/装桥/热配置、CLI (`h8o`) 与 `hebi8-Orbit.app` 收口 |
 | [peer-mesh-and-v3-spec.md](architecture/peer-mesh-and-v3-spec.md) | 当前 SQLite 主节点交接（#3b）与 v3（Route X）去中心对等网（签名账本 + 确定性值班节点）、3 层 Project 模型（`Project → Part → Location`）、普通文件夹原位执行与对应 UI/交互规范（与 `ux/` 互为补充） |
-| [session-bus-daemon.md](architecture/session-bus-daemon.md) | 独立子模块 `busd/`（`h8o-busd`）异步会话信箱与事件唤醒守护进程契约：`say / read` 伪全双工直达信箱、`news` 游标订阅流、定时/RSS/Webhook 接入、`<1ms` Hook 探针、5 工具 stdio MCP、兼容单向隔离的 `WakeDriver` 正向租约认领与规划中内嵌 Terminal 的正交分工 |
+| [session-bus-daemon.md](architecture/session-bus-daemon.md) | 独立子模块 `busd/`（`h8o-busd`）与 Wave 1–3 编排契约：`say / read` 伪全双工、`news` 游标订阅、`<1ms` Hook、跨适配器增量上下文与断网补传、受控唤醒有向图（`wakeup_edges` / Fan-in Barrier / `@root` 紧急环）、Hub 托管 `Worker ⇄ Reviewer` 门闩、`WakeGate` / `spawn:<projectId>` / HMAC Webhook、`Hebi8` 隐式参与零空醒 Inbox 与全表无损主备交接 |
 
 ## 当前有效 UX 规格（`ux/`）
 

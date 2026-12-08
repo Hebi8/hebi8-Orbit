@@ -1907,6 +1907,37 @@ export interface Hebi8PinResponse {
   pins: string[];
 }
 
+export interface Hebi8InboxItem {
+  taskId: string;
+  projectId: string;
+  title: string;
+  isChild: boolean;
+  parentTaskId?: string;
+  state: TaskState;
+  latestDeliveryId?: string;
+  lastSummary: string;
+  lastEventSeq: number;
+  hebi8AckSeq: number;
+  lastHumanAt: number;
+}
+
+export interface Hebi8InboxResponse {
+  items: Hebi8InboxItem[];
+  maxEventSeq: number;
+  unreadCount: number;
+}
+
+export interface Hebi8InboxAckRequest {
+  upToSeq?: number;
+  taskIds?: string[];
+}
+
+export interface Hebi8InboxAckResponse {
+  ackedCount: number;
+  upToSeq?: number;
+  unreadCount: number;
+}
+
 export interface SSHCandidate {
   alias: string;
   hostName?: string;

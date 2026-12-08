@@ -544,11 +544,17 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "attempts", "prompt_dispatched", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "wave2_settled", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {
 		return fmt.Errorf("ensure workspace_presence table: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, BuildWave2SchemaDDL()); err != nil {
 		return fmt.Errorf("ensure wave2 tables: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, BuildWave3SchemaDDL()); err != nil {
+		return fmt.Errorf("ensure wave3 tables: %w", err)
 	}
 	if err := ensureColumnTx(ctx, tx, "wakeup_edges", "payload_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
@@ -560,6 +566,12 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "task_review_gates", "pending_step", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "revise_input_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "revise_attempt_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	var rgDDL sql.NullString
@@ -577,15 +589,19 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 				current_round        INTEGER NOT NULL DEFAULT 0,
 				state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated', 'cancelled')),
 				pending_step         TEXT NOT NULL DEFAULT '',
+				revise_input_id      TEXT NOT NULL DEFAULT '',
+				revise_attempt_id    TEXT NOT NULL DEFAULT '',
 				last_verdict_summary TEXT NOT NULL DEFAULT '',
 				updated_at           INTEGER NOT NULL
 			);
 			INSERT INTO task_review_gates_v2_rebuild (
 				worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
-				rubric, max_rounds, current_round, state, pending_step, last_verdict_summary, updated_at
+				rubric, max_rounds, current_round, state, pending_step, revise_input_id, revise_attempt_id,
+				last_verdict_summary, updated_at
 			)
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
-			       rubric, max_rounds, current_round, state, pending_step, last_verdict_summary, updated_at
+			       rubric, max_rounds, current_round, state, pending_step, revise_input_id, revise_attempt_id,
+			       last_verdict_summary, updated_at
 			FROM task_review_gates;
 			DROP TABLE task_review_gates;
 			ALTER TABLE task_review_gates_v2_rebuild RENAME TO task_review_gates;
@@ -595,6 +611,38 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 				ON task_review_gates(reviewer_task_id) WHERE reviewer_task_id != '';
 		`); err != nil {
 			return fmt.Errorf("upgrade task_review_gates check constraint: %w", err)
+		}
+	}
+	var cpnDDL sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'child_parent_notifications'`).Scan(&cpnDDL); err == nil && cpnDDL.Valid && strings.Contains(cpnDDL.String, "REFERENCES attempts") {
+		if _, err := tx.ExecContext(ctx, `
+			DROP TABLE IF EXISTS child_parent_notifications_w3_rebuild;
+			CREATE TABLE child_parent_notifications_w3_rebuild (
+				notif_seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+				child_attempt_id TEXT NOT NULL UNIQUE,
+				child_task_id    TEXT NOT NULL REFERENCES tasks(task_id),
+				parent_task_id   TEXT NOT NULL REFERENCES tasks(task_id),
+				child_state      TEXT NOT NULL,
+				status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'skipped')),
+				retry_count      INTEGER NOT NULL DEFAULT 0,
+				next_retry_at    INTEGER NOT NULL DEFAULT 0,
+				last_error       TEXT,
+				created_at       INTEGER NOT NULL,
+				delivered_at     INTEGER
+			);
+			INSERT INTO child_parent_notifications_w3_rebuild (
+				notif_seq, child_attempt_id, child_task_id, parent_task_id, child_state,
+				status, retry_count, next_retry_at, last_error, created_at, delivered_at
+			)
+			SELECT notif_seq, child_attempt_id, child_task_id, parent_task_id, child_state,
+			       status, retry_count, next_retry_at, last_error, created_at, delivered_at
+			FROM child_parent_notifications;
+			DROP TABLE child_parent_notifications;
+			ALTER TABLE child_parent_notifications_w3_rebuild RENAME TO child_parent_notifications;
+			CREATE INDEX IF NOT EXISTS idx_child_parent_notif_pending
+				ON child_parent_notifications(status, next_retry_at, notif_seq);
+		`); err != nil {
+			return fmt.Errorf("relax child_parent_notifications attempt fk: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -607,6 +655,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		CREATE INDEX IF NOT EXISTS idx_wake_gates_undelivered
 			ON wake_gates(state, bus_delivered)
 			WHERE state = 'triggered' AND bus_delivered = 0;
+		CREATE INDEX IF NOT EXISTS idx_attempts_wave2_unsettled
+			ON attempts(wave2_settled, finished_at)
+			WHERE wave2_settled = 0;
 	`); err != nil {
 		return fmt.Errorf("ensure wave2 recovery indexes: %w", err)
 	}

@@ -1627,6 +1627,41 @@ type Hebi8PinResponse struct {
 	Pins   []string `json:"pins"`
 }
 
+// Hebi8InboxItem describes one human-participated non-_pa session tracked for Hebi8 digesting.
+type Hebi8InboxItem struct {
+	TaskID           string    `json:"taskId"`
+	ProjectID        string    `json:"projectId"`
+	Title            string    `json:"title"`
+	IsChild          bool      `json:"isChild"`
+	ParentTaskID     string    `json:"parentTaskId,omitempty"`
+	State            TaskState `json:"state"`
+	LatestDeliveryID string    `json:"latestDeliveryId,omitempty"`
+	LastSummary      string    `json:"lastSummary"`
+	LastEventSeq     int64     `json:"lastEventSeq"`
+	Hebi8AckSeq      int64     `json:"hebi8AckSeq"`
+	LastHumanAt      int64     `json:"lastHumanAt"`
+}
+
+// Hebi8InboxResponse is returned by GET /api/hebi8/inbox.
+type Hebi8InboxResponse struct {
+	Items       []Hebi8InboxItem `json:"items"`
+	MaxEventSeq int64            `json:"maxEventSeq"`
+	UnreadCount int              `json:"unreadCount"`
+}
+
+// Hebi8InboxAckRequest acknowledges pending Hebi8 participated inbox items up to upToSeq and/or for taskIds.
+type Hebi8InboxAckRequest struct {
+	UpToSeq int64    `json:"upToSeq,omitempty"`
+	TaskIDs []string `json:"taskIds,omitempty"`
+}
+
+// Hebi8InboxAckResponse is returned by POST /api/hebi8/inbox/ack.
+type Hebi8InboxAckResponse struct {
+	AckedCount  int   `json:"ackedCount"`
+	UpToSeq     int64 `json:"upToSeq,omitempty"`
+	UnreadCount int   `json:"unreadCount"`
+}
+
 // SSHCandidate describes one matched entry from the client's local ~/.ssh/config.
 type SSHCandidate struct {
 	Alias       string `json:"alias"`

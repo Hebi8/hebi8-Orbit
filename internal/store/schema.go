@@ -452,7 +452,7 @@ func BuildMigrationV7DDL() string {
 	return `
 CREATE TABLE IF NOT EXISTS child_parent_notifications (
   notif_seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-  child_attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(attempt_id),
+  child_attempt_id TEXT NOT NULL UNIQUE,
   child_task_id    TEXT NOT NULL REFERENCES tasks(task_id),
   parent_task_id   TEXT NOT NULL REFERENCES tasks(task_id),
   child_state      TEXT NOT NULL,
@@ -686,9 +686,6 @@ CREATE INDEX IF NOT EXISTS idx_wakeup_edges_from_state
   ON wakeup_edges(from_task_id, state, kind);
 CREATE INDEX IF NOT EXISTS idx_wakeup_edges_to_state
   ON wakeup_edges(to_task_id, state, kind);
-CREATE INDEX IF NOT EXISTS idx_wakeup_edges_undelivered
-  ON wakeup_edges(kind, state, bus_delivered)
-  WHERE kind = 'delegation' AND state = 'fired' AND bus_delivered = 0;
 
 CREATE TABLE IF NOT EXISTS task_review_gates (
   worker_task_id       TEXT PRIMARY KEY,
@@ -701,6 +698,8 @@ CREATE TABLE IF NOT EXISTS task_review_gates (
   current_round        INTEGER NOT NULL DEFAULT 0,
   state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated', 'cancelled')),
   pending_step         TEXT NOT NULL DEFAULT '',
+  revise_input_id      TEXT NOT NULL DEFAULT '',
+  revise_attempt_id    TEXT NOT NULL DEFAULT '',
   last_verdict_summary TEXT NOT NULL DEFAULT '',
   updated_at           INTEGER NOT NULL
 );
@@ -709,8 +708,6 @@ CREATE INDEX IF NOT EXISTS idx_task_review_gates_parent
   ON task_review_gates(parent_task_id, state);
 CREATE INDEX IF NOT EXISTS idx_task_review_gates_reviewer
   ON task_review_gates(reviewer_task_id) WHERE reviewer_task_id != '';
-CREATE INDEX IF NOT EXISTS idx_task_review_gates_pending_step
-  ON task_review_gates(pending_step, state) WHERE pending_step != '';
 
 CREATE TABLE IF NOT EXISTS wake_gates (
   gate_id                  TEXT PRIMARY KEY,
@@ -730,9 +727,6 @@ CREATE TABLE IF NOT EXISTS wake_gates (
 
 CREATE INDEX IF NOT EXISTS idx_wake_gates_state
   ON wake_gates(state, created_at ASC);
-CREATE INDEX IF NOT EXISTS idx_wake_gates_undelivered
-  ON wake_gates(state, bus_delivered)
-  WHERE state = 'triggered' AND bus_delivered = 0;
 
 CREATE TABLE IF NOT EXISTS webhook_sources (
   source_id      TEXT PRIMARY KEY,
@@ -745,5 +739,24 @@ CREATE TABLE IF NOT EXISTS webhook_sources (
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL
 );
+`
+}
+
+// BuildWave3SchemaDDL constructs the Wave 3 Hebi8 implicit human-participation inbox table.
+func BuildWave3SchemaDDL() string {
+	return `
+CREATE TABLE IF NOT EXISTS human_participated_tasks (
+  task_id        TEXT PRIMARY KEY,
+  project_id     TEXT NOT NULL,
+  is_child       INTEGER NOT NULL DEFAULT 0,
+  last_human_at  INTEGER NOT NULL,
+  last_event_seq INTEGER NOT NULL DEFAULT 0,
+  last_summary   TEXT NOT NULL DEFAULT '',
+  hebi8_ack_seq  INTEGER NOT NULL DEFAULT 0,
+  active         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_human_participated_unread
+  ON human_participated_tasks(active, last_event_seq, hebi8_ack_seq);
 `
 }

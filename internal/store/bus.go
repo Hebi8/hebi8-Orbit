@@ -458,6 +458,9 @@ func (s *Store) ConsumePendingInputInTurn(ctx context.Context, taskID, inputID, 
 		if n == 0 {
 			return nil
 		}
+		if err := syncReviewGateReviseAttemptOnCreateTx(ctx, tx, taskID, inputID, attemptID, now); err != nil {
+			return err
+		}
 
 		var remaining int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'`, taskID).Scan(&remaining); err != nil {

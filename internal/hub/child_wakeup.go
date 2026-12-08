@@ -71,7 +71,12 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 	seenTerminal := map[string]bool{}
 	triggerDrain := false
 
+	var hebi8MirrorEvents []protocol.EventRecord
+
 	for _, ev := range events {
+		if isHebi8InboxMirrorEvent(ev) {
+			hebi8MirrorEvents = append(hebi8MirrorEvents, ev)
+		}
 		if ev.TaskID == "" || !isChildUpdateTriggerEvent(ev.Kind) {
 			continue
 		}
@@ -111,7 +116,7 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		}
 	}
 
-	if len(updateTargets) == 0 && len(terminalEvents) == 0 && !triggerDrain {
+	if len(updateTargets) == 0 && len(terminalEvents) == 0 && len(hebi8MirrorEvents) == 0 && !triggerDrain {
 		return
 	}
 
@@ -132,15 +137,11 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		}
 
 		for _, tev := range terminalEvents {
-			if tev.State == protocol.AttemptCancelled && tev.AttemptID != "" {
-				if isCont, err := s.store.IsAttemptCancelledForContinuation(ctx, tev.TaskID, tev.AttemptID); err == nil && isCont {
-					continue
-				}
-			}
-			s.handleReviewGateOnAttemptFinished(ctx, tev)
-			s.handlePipelineEdgesOnAttemptFinished(ctx, tev)
-			s.handleDelegationEdgesOnAttemptFinished(ctx, tev)
-			s.signalWakeGateFact(ctx, fmt.Sprintf("task:%s=%s", tev.TaskID, tev.State), fmt.Sprintf("attempt %s ended with %s", tev.AttemptID, tev.State))
+			s.orchestrateWave2OnTerminal(ctx, tev)
+		}
+
+		if len(hebi8MirrorEvents) > 0 {
+			s.mirrorHebi8ParticipatedEventsToBus(ctx, hebi8MirrorEvents)
 		}
 
 		if triggerDrain || len(terminalEvents) > 0 {

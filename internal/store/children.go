@@ -514,24 +514,42 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 
 	var stateStr string
 	var errDetail, outDlv, fcJSON sql.NullString
+	isSyntheticStartupFail := false
 	if err := tx.QueryRowContext(ctx, `
 		SELECT attempt_id, state, error_detail, output_delivery_id, folder_changes_json
 		FROM attempts WHERE attempt_id = ? AND task_id = ?
 	`, attemptID, childTaskID).Scan(&out.AttemptID, &stateStr, &errDetail, &outDlv, &fcJSON); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) && strings.HasPrefix(attemptID, PipelineStartFailedNotifPrefix) {
+			var taskWaitReason sql.NullString
+			if tErr := tx.QueryRowContext(ctx, `SELECT waiting_reason FROM tasks WHERE task_id = ?`, childTaskID).Scan(&taskWaitReason); tErr != nil {
+				return out, tErr
+			}
+			isSyntheticStartupFail = true
+			out.AttemptID = attemptID
+			out.AttemptState = protocol.AttemptFailed
+			if taskWaitReason.Valid && strings.TrimSpace(taskWaitReason.String) != "" {
+				out.ErrorDetail = strings.TrimSpace(taskWaitReason.String)
+			} else {
+				out.ErrorDetail = "downstream pipeline child failed to start"
+			}
+		} else if errors.Is(err, sql.ErrNoRows) {
 			return out, fmt.Errorf("%w: attempt %s", ErrNotFound, attemptID)
+		} else {
+			return out, err
 		}
-		return out, err
-	}
-	out.AttemptState = protocol.AttemptState(stateStr)
-	if errDetail.Valid {
-		out.ErrorDetail = errDetail.String
-	}
-	if outDlv.Valid {
-		out.DeliveryID = outDlv.String
+	} else {
+		out.AttemptState = protocol.AttemptState(stateStr)
+		if errDetail.Valid {
+			out.ErrorDetail = errDetail.String
+		}
+		if outDlv.Valid {
+			out.DeliveryID = outDlv.String
+		}
 	}
 
-	out.Reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, transcriptReplyMaxRunes)
+	if !isSyntheticStartupFail {
+		out.Reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, transcriptReplyMaxRunes)
+	}
 	if out.DeliveryID != "" {
 		var dlvSummary, manifestJSON string
 		if err := tx.QueryRowContext(ctx, `SELECT summary, manifest_json FROM deliveries WHERE delivery_id = ?`, out.DeliveryID).Scan(&dlvSummary, &manifestJSON); err == nil {
@@ -1460,7 +1478,7 @@ func applyMigrationV7Atomic(ctx context.Context, db *sql.DB) (retErr error) {
 			DROP TABLE IF EXISTS child_parent_notifications_v7_new;
 			CREATE TABLE child_parent_notifications_v7_new (
 				notif_seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-				child_attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(attempt_id),
+				child_attempt_id TEXT NOT NULL UNIQUE,
 				child_task_id    TEXT NOT NULL REFERENCES tasks(task_id),
 				parent_task_id   TEXT NOT NULL REFERENCES tasks(task_id),
 				child_state      TEXT NOT NULL,
@@ -1597,6 +1615,7 @@ CREATE TABLE attempts_v7_rebuild (
   isolation           TEXT,
   folder_changes_json TEXT,
   prompt_dispatched   INTEGER NOT NULL DEFAULT 0,
+  wave2_settled       INTEGER NOT NULL DEFAULT 1,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
   UNIQUE (attempt_id, task_id, project_id)

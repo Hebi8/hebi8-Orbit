@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1290,6 +1291,258 @@ func (s *Server) handleHebi8Pin(w http.ResponseWriter, r *http.Request) {
 		Pinned: req.Pinned,
 		Pins:   pins,
 	})
+}
+
+func (s *Server) handleHebi8Inbox(w http.ResponseWriter, r *http.Request) {
+	showAll := r.URL.Query().Get("all") == "1" || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("all")), "true")
+	resp, err := s.store.ListHebi8Inbox(r.Context(), !showAll)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_INBOX", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleHebi8InboxAck(w http.ResponseWriter, r *http.Request) {
+	var req protocol.Hebi8InboxAckRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	resp, err := s.store.AckHebi8Inbox(r.Context(), req)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_INBOX_ACK", err.Error())
+		return
+	}
+	if s.bus != nil && s.bus.Enabled() && len(req.TaskIDs) == 0 {
+		s.advanceHebi8BusInboxCursor(r.Context(), req.UpToSeq)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) stageHebi8InboxAck(attemptID string, ackSeq int64) {
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" || ackSeq <= 0 {
+		return
+	}
+	s.hebi8InboxAckMu.Lock()
+	if s.hebi8InboxAckByAttempt == nil {
+		s.hebi8InboxAckByAttempt = map[string]int64{}
+	}
+	if prev := s.hebi8InboxAckByAttempt[attemptID]; ackSeq > prev {
+		s.hebi8InboxAckByAttempt[attemptID] = ackSeq
+	}
+	s.hebi8InboxAckMu.Unlock()
+}
+
+func (s *Server) discardHebi8InboxAck(attemptID string) {
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return
+	}
+	s.hebi8InboxAckMu.Lock()
+	delete(s.hebi8InboxAckByAttempt, attemptID)
+	s.hebi8InboxAckMu.Unlock()
+}
+
+func (s *Server) confirmHebi8InboxAck(ctx context.Context, attemptID string) {
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return
+	}
+	s.hebi8InboxAckMu.Lock()
+	ackSeq := s.hebi8InboxAckByAttempt[attemptID]
+	delete(s.hebi8InboxAckByAttempt, attemptID)
+	s.hebi8InboxAckMu.Unlock()
+	if ackSeq <= 0 {
+		return
+	}
+	if _, err := s.store.AckHebi8InboxUpToSeq(ctx, ackSeq); err != nil {
+		log.Printf("hub hebi8: AckHebi8InboxUpToSeq(%d) on attempt %s failed: %v", ackSeq, attemptID, err)
+		return
+	}
+	if s.bus != nil && s.bus.Enabled() {
+		s.advanceHebi8BusInboxCursor(ctx, ackSeq)
+	}
+}
+
+func (s *Server) ensureHebi8BusInboxSubscription(ctx context.Context) (string, error) {
+	if s.bus == nil || !s.bus.Enabled() {
+		return "", nil
+	}
+	hebi8TaskID, err := s.store.GetHebi8MainTaskID(ctx)
+	if err != nil {
+		return "", err
+	}
+	if hebi8TaskID == "" {
+		mainTask, mErr := s.ensureHebi8MainTask(ctx)
+		if mErr != nil {
+			return "", mErr
+		}
+		hebi8TaskID = mainTask.TaskID
+	}
+	if err := s.bus.SyncTaskFromStoreErr(ctx, hebi8TaskID); err != nil {
+		return "", err
+	}
+	mb := taskMailboxID(hebi8TaskID)
+	activeTrue := true
+	if err := s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
+		MailboxID:       mb,
+		TopicID:         busHebi8InboxTopicID,
+		TopicKind:       "custom",
+		TopicTitle:      "Hebi8 Participated Tasks Inbox",
+		WakeMode:        "never",
+		Active:          &activeTrue,
+		CreateIfMissing: true,
+	}, nil); err != nil {
+		return "", err
+	}
+	return mb, nil
+}
+
+func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) {
+	if s.bus == nil || !s.bus.Enabled() {
+		return
+	}
+	mb, err := s.ensureHebi8BusInboxSubscription(ctx)
+	if err != nil || mb == "" {
+		return
+	}
+	if upToSeq <= 0 {
+		_, _ = s.bus.PullNews(ctx, busPullNewsRequest{
+			MailboxID: mb,
+			TopicID:   busHebi8InboxTopicID,
+			Limit:     200,
+			Peek:      false,
+		})
+		return
+	}
+	news, err := s.bus.PullNews(ctx, busPullNewsRequest{
+		MailboxID: mb,
+		TopicID:   busHebi8InboxTopicID,
+		Limit:     200,
+		Peek:      true,
+	})
+	if err != nil || len(news.Items) == 0 {
+		return
+	}
+	var maxConsumedItemSeq int64
+	for _, it := range news.Items {
+		var p struct {
+			EventSeq int64 `json:"event_seq"`
+		}
+		if len(it.Payload) > 0 && json.Unmarshal(it.Payload, &p) == nil && p.EventSeq > upToSeq {
+			break
+		}
+		if it.ItemSeq > maxConsumedItemSeq {
+			maxConsumedItemSeq = it.ItemSeq
+		}
+	}
+	if maxConsumedItemSeq <= 0 {
+		return
+	}
+	activeTrue := true
+	_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
+		MailboxID:       mb,
+		TopicID:         busHebi8InboxTopicID,
+		TopicKind:       "custom",
+		TopicTitle:      "Hebi8 Participated Tasks Inbox",
+		WakeMode:        "never",
+		CursorSeq:       &maxConsumedItemSeq,
+		Active:          &activeTrue,
+		CreateIfMissing: false,
+	}, nil)
+}
+
+func isHebi8InboxMirrorEvent(ev protocol.EventRecord) bool {
+	if ev.TaskID == "" || ev.ProjectID == protocol.PAProjectID || ev.Visibility == protocol.VisibilityAudit {
+		return false
+	}
+	if late, ok := ev.Payload["late_arrival"].(bool); ok && late {
+		return false
+	}
+	switch ev.Kind {
+	case protocol.EventAttemptFinished:
+		if kind, ok := ev.Payload["cancelReasonKind"].(string); ok && kind == "steer" {
+			return false
+		}
+		return true
+	case protocol.EventDeliveryPublished, protocol.EventApprovalRequested, protocol.EventTaskCancelled:
+		return true
+	case protocol.EventAttemptStateChanged:
+		return extractEventAttemptState(ev.Payload) == protocol.AttemptWaitingResource
+	case protocol.EventTaskStateChanged:
+		if st, ok := ev.Payload["state"].(protocol.TaskState); ok {
+			return st == protocol.TaskStateFailed || st == protocol.TaskStateWaitingResource
+		}
+		if st, ok := ev.Payload["state"].(string); ok {
+			return st == string(protocol.TaskStateFailed) || st == string(protocol.TaskStateWaitingResource)
+		}
+		return false
+	case protocol.EventQueueUpdated:
+		act, _ := ev.Payload["action"].(string)
+		return act == "dispatch_blocked"
+	default:
+		return false
+	}
+}
+
+func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events []protocol.EventRecord) {
+	if s.bus == nil || !s.bus.Enabled() || len(events) == 0 {
+		return
+	}
+	ensuredSub := false
+	for _, ev := range events {
+		if !isHebi8InboxMirrorEvent(ev) {
+			continue
+		}
+		item, found, err := s.store.GetHumanParticipatedTask(ctx, ev.TaskID)
+		if err != nil || !found {
+			continue
+		}
+		if !ensuredSub {
+			if _, sErr := s.ensureHebi8BusInboxSubscription(ctx); sErr != nil {
+				log.Printf("hub hebi8: ensure bus inbox subscription failed: %v", sErr)
+				return
+			}
+			ensuredSub = true
+		}
+		sev := "info"
+		if item.State == protocol.TaskStateWaitingApproval || item.State == protocol.TaskStateWaitingResource || item.State == protocol.TaskStateFailed {
+			sev = "urgent"
+		}
+		scopeLabel := "顶层"
+		if item.IsChild {
+			scopeLabel = "参与子会话"
+		}
+		title := fmt.Sprintf("[%s · %s] %s", scopeLabel, item.State, strings.TrimSpace(item.Title))
+		summary := strings.TrimSpace(item.LastSummary)
+		if summary == "" {
+			summary = fmt.Sprintf("事件 %s (state=%s)", ev.Kind, item.State)
+		}
+		payloadBytes, _ := json.Marshal(map[string]any{
+			"task_id":            item.TaskID,
+			"project_id":         item.ProjectID,
+			"is_child":           item.IsChild,
+			"parent_task_id":     item.ParentTaskID,
+			"state":              item.State,
+			"latest_delivery_id": item.LatestDeliveryID,
+			"event_seq":          ev.Seq,
+			"event_kind":         ev.Kind,
+		})
+		_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
+			TopicID:      busHebi8InboxTopicID,
+			TopicKind:    "custom",
+			TopicTitle:   "Hebi8 Participated Tasks Inbox",
+			DedupKey:     fmt.Sprintf("h8inbox:%s:%d", ev.TaskID, ev.Seq),
+			Title:        title,
+			Summary:      summary,
+			URL:          "#/t/" + item.TaskID,
+			Severity:     sev,
+			Payload:      payloadBytes,
+			SuppressWake: true,
+		}, nil)
+	}
 }
 
 // buildHebi8FoldOpeningForAttempt builds the deterministic 6-part Fold-Rollover opening when

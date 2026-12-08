@@ -475,3 +475,68 @@ func TestCLIWave2_TasksWatchChildReviewGateAndBusGatesWebhooks(t *testing.T) {
 		t.Fatalf("expected webhook ci-hook deleted")
 	}
 }
+
+func TestCLICommands_Hebi8Inbox(t *testing.T) {
+	ctx := context.Background()
+	var gotAck protocol.Hebi8InboxAckRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/hebi8/inbox", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.Hebi8InboxResponse{
+			UnreadCount: 2,
+			MaxEventSeq: 42,
+			Items: []protocol.Hebi8InboxItem{
+				{
+					TaskID:           "tsk_top_1",
+					ProjectID:        "demo-app",
+					Title:            "Top Task",
+					IsChild:          false,
+					State:            protocol.TaskStateWaitingApproval,
+					LastSummary:      "Waiting for approval",
+					LastEventSeq:     41,
+					LatestDeliveryID: "dlv_1",
+				},
+				{
+					TaskID:       "tsk_child_1",
+					ProjectID:    "demo-app",
+					Title:        "Child Task",
+					IsChild:      true,
+					ParentTaskID: "tsk_top_1",
+					State:        protocol.TaskStateInReview,
+					LastSummary:  "Finished revision",
+					LastEventSeq: 42,
+				},
+			},
+		})
+	})
+	mux.HandleFunc("POST /api/hebi8/inbox/ack", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotAck)
+		_ = json.NewEncoder(w).Encode(protocol.Hebi8InboxAckResponse{
+			AckedCount:  2,
+			UnreadCount: 0,
+		})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	var out, errBuf bytes.Buffer
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o hebi8 inbox failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "tsk_top_1") || !strings.Contains(out.String(), "tsk_child_1") {
+		t.Fatalf("unexpected hebi8 inbox output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o hebi8 inbox --ack failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if gotAck.UpToSeq != 42 {
+		t.Fatalf("expected ack upToSeq=42, got %+v", gotAck)
+	}
+	if !strings.Contains(out.String(), "Acknowledged 2") {
+		t.Fatalf("unexpected hebi8 inbox --ack output:\n%s", out.String())
+	}
+}

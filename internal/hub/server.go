@@ -106,6 +106,9 @@ type Server struct {
 	clientTouchMu   sync.Mutex
 	clientLastTouch map[string]time.Time
 
+	hebi8InboxAckMu        sync.Mutex
+	hebi8InboxAckByAttempt map[string]int64
+
 	pairLimiter *pairingRateLimiter
 	agentAuth   *agentAuthHubStore
 
@@ -194,9 +197,10 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		machines:            protocol.MachinesConfig{SchemaVersion: 1, Machines: map[string]protocol.MachineConfig{}},
 		heartbeatInterval:   hbInterval,
 		leaseTTL:            leaseTTL,
-		maintenanceInterval: maintInterval,
-		handoffCodes:        map[string]authHandoffEntry{},
-		pairLimiter:         newPairingRateLimiter(),
+		maintenanceInterval:    maintInterval,
+		handoffCodes:           map[string]authHandoffEntry{},
+		hebi8InboxAckByAttempt: map[string]int64{},
+		pairLimiter:            newPairingRateLimiter(),
 		agentAuth:           newAgentAuthHubStore(),
 		deliveryLocks:       newDeliveryLocker(),
 		store:               opts.Store,
@@ -625,6 +629,8 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/hebi8/line", s.handleHebi8Line)
 		api.Get("/hebi8/line/{nodeId}/expand", s.handleHebi8Expand)
 		api.Post("/hebi8/line/{nodeId}/pin", s.handleHebi8Pin)
+		api.Get("/hebi8/inbox", s.handleHebi8Inbox)
+		api.Post("/hebi8/inbox/ack", s.handleHebi8InboxAck)
 
 		api.Post("/deliveries/manual-import", s.handleManualImport)
 		api.Get("/artifacts", s.handleListGlobalArtifacts)

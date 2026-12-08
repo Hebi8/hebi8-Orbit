@@ -662,6 +662,18 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		}
 		res.Events = append(res.Events, evTask)
 
+		// Implicitly enroll human-created non-_pa top-level sessions (and direct human REST child sessions)
+		// into Hebi8's participated inbox; pure agent-spawned background children stay excluded.
+		if p.ProjectID != protocol.PAProjectID && p.RunnerParentGuard == nil && p.ReviewGateBind == nil && isHumanCreatedBy(p.CreatedBy) {
+			isTopHuman := p.ParentTaskID == "" && (p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
+			isDirectHumanChild := p.ParentTaskID != "" && p.ActorKind == protocol.ActorHuman
+			if isTopHuman || isDirectHumanChild {
+				if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+					return err
+				}
+			}
+		}
+
 		if effectiveCreateAttempt {
 			att, evAtt, err := createAttemptInTx(ctx, tx, createAttemptTxParams{
 				TaskID:            taskID,
@@ -848,6 +860,7 @@ func (s *Store) BindScratchTaskToProject(ctx context.Context, taskID, targetProj
 			"task_sources",
 			"board_messages",
 			"board_members",
+			"human_participated_tasks",
 			"events",
 		}
 		for _, tbl := range tables {
@@ -1905,11 +1918,15 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		if att.State != protocol.AttemptLeased || att.RunnerInstanceID != "" {
 			return nil
 		}
+		wave2SettledVal := 0
+		if att.TriggerKind.IsInternalRollover() {
+			wave2SettledVal = 1
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE attempts
-			SET state = 'failed', error_code = ?, error_detail = ?, finished_at = ?
+			SET state = 'failed', error_code = ?, error_detail = ?, finished_at = ?, wave2_settled = ?
 			WHERE attempt_id = ? AND state = 'leased'
-		`, errorCode, errorDetail, now, att.AttemptID); err != nil {
+		`, errorCode, errorDetail, now, wave2SettledVal, att.AttemptID); err != nil {
 			return err
 		}
 		if err := deleteBusWakeReceiptsForAttemptTx(ctx, tx, att.AttemptID); err != nil {
@@ -1997,6 +2014,9 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 			CreatedAt:  now,
 		})
 		if err != nil {
+			return err
+		}
+		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev1.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptFailed, errorDetail)); err != nil {
 			return err
 		}
 		ev2, err := insertEventTx(ctx, tx, eventInsert{
@@ -2104,6 +2124,9 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 						return err
 					}
 					res.Events = append(res.Events, evCancel)
+					if err := touchHumanParticipatedEventTx(ctx, tx, taskID, evCancel.Seq, "已取消: "+cancelReason); err != nil {
+						return err
+					}
 					escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{taskID}, false, cancelReason, now)
 					if err != nil {
 						return err
@@ -2112,7 +2135,7 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 						return err
 					}
 					seeds := append([]string{taskID}, escalatedWorkers...)
-					cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, taskID, cancelReason, now)
+					cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, taskID, cancelReason, now, true)
 					if err != nil {
 						return err
 					}
@@ -2213,11 +2236,15 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 }
 
 func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, error) {
+	wave2SettledVal := 0
+	if att.TriggerKind.IsInternalRollover() || att.CancelReasonKind == "steer" {
+		wave2SettledVal = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
-		SET state = 'cancelled', error_code = 'CANCELLED', error_detail = ?, finished_at = ?
+		SET state = 'cancelled', error_code = 'CANCELLED', error_detail = ?, finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
-	`, reason, now, att.AttemptID); err != nil {
+	`, reason, now, wave2SettledVal, att.AttemptID); err != nil {
 		return nil, err
 	}
 	if att.PromptDispatched && att.WBSessionID != "" {
@@ -2346,7 +2373,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		return nil, err
 	}
 	seeds := append([]string{att.TaskID}, escalatedWorkers...)
-	cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, reason, now)
+	cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, reason, now, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2370,6 +2397,9 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 	}
 	*events = append(*events, ev2)
 	*events = append(*events, cascadeEvs...)
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev2.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptCancelled, reason)); err != nil {
+		return nil, err
+	}
 	return dedupeStrings(append(seeds, cascadedIDs...)), nil
 }
 
@@ -2406,11 +2436,15 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 		}
 	}
 
+	wave2SettledVal := 0
+	if att.TriggerKind.IsInternalRollover() {
+		wave2SettledVal = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
-		SET state = ?, error_code = ?, error_detail = ?, finished_at = ?
+		SET state = ?, error_code = ?, error_detail = ?, finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
-	`, string(newAttState), errCode, reason, nowMs, att.AttemptID); err != nil {
+	`, string(newAttState), errCode, reason, nowMs, wave2SettledVal, att.AttemptID); err != nil {
 		return err
 	}
 	att.State = newAttState
@@ -2537,6 +2571,9 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 		return err
 	}
 	*events = append(*events, ev)
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newAttState, reason)); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -3044,6 +3081,27 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 			return fmt.Errorf("archive tasks: %w", err)
 		}
 
+		// If archiving an unstarted queued pipeline task whose active incoming pipeline edge will be
+		// cancelled below, atomically transition it to 'cancelled' (preserving updated_at) so a later
+		// Unarchive cannot leave a zombie queued task with no incoming edge wedging parent Barriers.
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE tasks
+			SET state = 'cancelled',
+			    waiting_reason = COALESCE(NULLIF(waiting_reason, ''), 'archived before pipeline start'),
+			    pending_queue_drain = 0,
+			    pending_steer_input_id = NULL
+			WHERE task_id IN (%s)
+			  AND state = 'queued'
+			  AND (active_attempt_id IS NULL OR active_attempt_id = '')
+			  AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = tasks.task_id)
+			  AND EXISTS (
+				SELECT 1 FROM wakeup_edges e
+				WHERE e.to_task_id = tasks.task_id AND e.kind = 'pipeline' AND e.state = 'active'
+			  )
+		`, ph), idArgs...); err != nil {
+			return fmt.Errorf("cancel unstarted queued pipeline tasks on archive: %w", err)
+		}
+
 		if _, err := tx.ExecContext(ctx,
 			fmt.Sprintf(`UPDATE inbox_items SET state = 'dismissed', resolved_at = ?, updated_at = ? WHERE task_id IN (%s) AND state = 'open'`, ph),
 			append([]any{now, now}, idArgs...)...,
@@ -3058,6 +3116,13 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 			return fmt.Errorf("deactivate ryugi_bindings: %w", err)
 		}
 
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE human_participated_tasks SET active = 0 WHERE task_id IN (%s)`, ph),
+			idArgs...,
+		); err != nil {
+			return fmt.Errorf("deactivate human_participated_tasks: %w", err)
+		}
+
 		escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, allIDs, true, "task archived", now)
 		if err != nil {
 			return fmt.Errorf("settle review gates on archive: %w", err)
@@ -3065,7 +3130,7 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		cascadeSeeds := append(append([]string(nil), allIDs...), escalatedWorkers...)
 		cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(
 			ctx, tx, cascadeSeeds, taskID,
-			fmt.Sprintf("predecessor task %s archived", taskID), now,
+			fmt.Sprintf("predecessor task %s archived", taskID), now, false,
 		)
 		if err != nil {
 			return fmt.Errorf("cascade pipeline on archive: %w", err)
@@ -3156,6 +3221,12 @@ func (s *Store) UnarchiveTaskWithTree(ctx context.Context, taskID, actorID strin
 			idArgs...,
 		); err != nil {
 			return fmt.Errorf("unarchive tasks: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE human_participated_tasks SET active = 1 WHERE task_id IN (%s)`, ph),
+			idArgs...,
+		); err != nil {
+			return fmt.Errorf("reactivate human_participated_tasks: %w", err)
 		}
 
 		// Reactivate ryugi_bindings whose frozen directory still exists on disk.
@@ -3445,6 +3516,9 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM events WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete events: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM human_participated_tasks WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
+			return fmt.Errorf("delete human_participated_tasks: %w", err)
+		}
 
 		// 12b. Settle paired review gates & downstream pipeline sibling chains BEFORE removing edges/gates.
 		escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, allIDs, true, "task deleted", now)
@@ -3454,7 +3528,7 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		cascadeSeeds := append(append([]string(nil), allIDs...), escalatedWorkers...)
 		dsCancelledIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(
 			ctx, tx, cascadeSeeds, taskID,
-			fmt.Sprintf("predecessor task %s deleted", taskID), now,
+			fmt.Sprintf("predecessor task %s deleted", taskID), now, false,
 		)
 		if err != nil {
 			return fmt.Errorf("cascade pipeline on delete: %w", err)

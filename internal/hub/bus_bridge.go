@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,9 +41,10 @@ const (
 	maxWakeMessageInlineRunes = 1600
 	maxWakeTicketTotalRunes   = 8000
 	maxSpawnGoalBytes         = 64 * 1024
-	busPresenceTopicID        = "workspace:presence"
-	busAnnouncementsTopicID   = "workspace:announcements"
+	busPresenceTopicID         = "workspace:presence"
+	busAnnouncementsTopicID    = "workspace:announcements"
 	busAnnouncementsTopTopicID = "workspace:announcements:top"
+	busHebi8InboxTopicID       = "hebi8:inbox"
 )
 
 var (
@@ -2430,6 +2432,36 @@ func isPermanentSpawnTaskError(status int, code string) bool {
 	}
 }
 
+func (b *BusBridge) boundSpawnGoalWithBlob(ctx context.Context, fullGoal string) (string, error) {
+	fullGoal = strings.TrimSpace(fullGoal)
+	if len(fullGoal) <= maxSpawnGoalBytes {
+		return fullGoal, nil
+	}
+	raw := []byte(fullGoal)
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+
+	cfg := b.server.hubConfigSnapshot()
+	destPath := filepath.Join(cfg.DataDir, "blobs", digest[0:2], digest[2:4], digest)
+	if err := writeFileAtomic(destPath, raw, 0o644); err != nil {
+		return "", fmt.Errorf("persist oversized spawn payload blob: %w", err)
+	}
+	if err := b.server.store.PutBlobRecord(ctx, digest, int64(len(raw)), destPath); err != nil {
+		return "", fmt.Errorf("record oversized spawn payload blob: %w", err)
+	}
+
+	trailer := fmt.Sprintf(
+		"\n\n[Truncated at 64 KiB; full untruncated payload (%d bytes) saved to %s (blob sha256=%s, endpoint=/api/blobs/%s). Read the full file before executing tail instructions.]",
+		len(raw), destPath, digest, digest,
+	)
+	prefixBudget := maxSpawnGoalBytes - len(trailer)
+	if prefixBudget < 256 {
+		prefixBudget = 256
+	}
+	prefix := truncateUTF8Bytes(fullGoal, prefixBudget)
+	return prefix + trailer, nil
+}
+
 func buildSpawnDirectMessageGoal(tk busWakeTicket, m busDirectMessage, spawnCfg spawnMailboxConfig) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[Bus Spawn · %s]", tk.Reason)
@@ -2454,7 +2486,7 @@ func buildSpawnDirectMessageGoal(tk busWakeTicket, m busDirectMessage, spawnCfg 
 		sb.WriteString("\n")
 		sb.WriteString(body)
 	}
-	return truncateUTF8Bytes(sb.String(), maxSpawnGoalBytes)
+	return strings.TrimSpace(sb.String())
 }
 
 func buildSpawnFeedItemGoal(tk busWakeTicket, item busFeedItem) string {
@@ -2469,7 +2501,7 @@ func buildSpawnFeedItemGoal(tk busWakeTicket, item busFeedItem) string {
 	if u := strings.TrimSpace(item.URL); u != "" {
 		fmt.Fprintf(&sb, "\nURL: %s\n", u)
 	}
-	return truncateUTF8Bytes(sb.String(), maxSpawnGoalBytes)
+	return strings.TrimSpace(sb.String())
 }
 
 func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner string, tk busWakeTicket, projectID string) {
@@ -2519,7 +2551,11 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, nil, nil, false)
 			return
 		}
-		goal := truncateUTF8Bytes(fmt.Sprintf("[Bus Spawn · %s]\n\n%s", tk.Reason, strings.TrimSpace(tk.Summary)), maxSpawnGoalBytes)
+		goal, gErr := b.boundSpawnGoalWithBlob(ctx, fmt.Sprintf("[Bus Spawn · %s]\n\n%s", tk.Reason, strings.TrimSpace(tk.Summary)))
+		if gErr != nil {
+			_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, gErr.Error(), 5000)
+			return
+		}
 		_, _, status, code, cErr := b.server.createTaskInternalFull(
 			ctx,
 			projectID,
@@ -2565,7 +2601,11 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 			continue
 		}
 
-		goal := buildSpawnDirectMessageGoal(tk, m, spawnCfg)
+		goal, gErr := b.boundSpawnGoalWithBlob(ctx, buildSpawnDirectMessageGoal(tk, m, spawnCfg))
+		if gErr != nil {
+			handleTransient(gErr.Error())
+			return
+		}
 		createReq := protocol.CreateTaskRequest{
 			Title:              spawnCfg.Title,
 			Goal:               goal,
@@ -2605,7 +2645,11 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 	}
 
 	for _, item := range feedItems {
-		goal := buildSpawnFeedItemGoal(tk, item)
+		goal, gErr := b.boundSpawnGoalWithBlob(ctx, buildSpawnFeedItemGoal(tk, item))
+		if gErr != nil {
+			handleTransient(gErr.Error())
+			return
+		}
 		createReq := protocol.CreateTaskRequest{
 			Title:          strings.TrimSpace(item.Title),
 			Goal:           goal,

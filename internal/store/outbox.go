@@ -735,8 +735,12 @@ func applyStateFrameTx(
 	}
 
 	var finishedAtVal any
+	setWave2Unsettled := 0
 	if isTerminal {
 		finishedAtVal = ts
+		if !isInternalRollover && !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
+			setWave2Unsettled = 1
+		}
 	}
 	var compSrcVal, errCodeVal, errDetailVal, resumeStateVal any
 	if compSrc != "" && protocol.CompletionSource(compSrc).IsValid() {
@@ -764,9 +768,10 @@ func applyStateFrameTx(
 		    resume_state = COALESCE(?, resume_state),
 		    token_usage_json = COALESCE(?, token_usage_json),
 		    folder_changes_json = COALESCE(?, folder_changes_json),
-		    finished_at = COALESCE(?, finished_at)
+		    finished_at = COALESCE(?, finished_at),
+		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END
 		WHERE attempt_id = ?
-	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, setWave2Unsettled, att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState
@@ -1025,7 +1030,7 @@ func applyStateFrameTx(
 					return err
 				}
 				seeds := append([]string{att.TaskID}, escalatedWorkers...)
-				_, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, cancelReason, ts)
+				_, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, cancelReason, ts, true)
 				if err != nil {
 					return err
 				}
@@ -1088,6 +1093,28 @@ func applyStateFrameTx(
 	}
 	if inserted {
 		res.Events = append(res.Events, ev)
+		if !isInternalRollover {
+			if isTerminal && !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
+				detail := errDetail
+				if detail == "" {
+					detail = waitingReason
+				}
+				if detail == "" {
+					detail = errCode
+				}
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail)); err != nil {
+					return err
+				}
+			} else if newState == protocol.AttemptWaitingResource {
+				reason := waitingReason
+				if reason == "" {
+					reason = "等待执行机独占资源就绪"
+				}
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "等待资源: "+reason); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -1371,6 +1398,13 @@ func applyDeliveryPublishedFrameTx(
 	}
 	if inserted {
 		res.Events = append(res.Events, ev)
+		dlvSummary := fmt.Sprintf("交付 %s（%d 文件 +%d -%d）", deliveryID, verifiedManifest.FilesChanged, verifiedManifest.Insertions, verifiedManifest.Deletions)
+		if s := compactOneLineSummary(summary, 200); s != "" {
+			dlvSummary += ": " + s
+		}
+		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, dlvSummary); err != nil {
+			return err
+		}
 	}
 	return nil
 }

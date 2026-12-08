@@ -840,7 +840,13 @@ func (s *Store) PostBoardMessage(ctx context.Context, taskID, authorName, target
 		var err error
 		scopedExtKey := scopeBoardExternalKey(taskID, externalKey)
 		msg, emitted, err = insertBoardMessageTx(ctx, tx, taskID, projectID, authorName, strings.TrimSpace(targetMention), body, scopedExtKey, now)
-		return err
+		if err != nil {
+			return err
+		}
+		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+			return err
+		}
+		return nil
 	})
 	return msg, emitted, err
 }

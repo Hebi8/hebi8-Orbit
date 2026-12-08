@@ -122,6 +122,7 @@ projects:
 	if err != nil {
 		t.Fatalf("dial runner ws: %v", err)
 	}
+	conn.SetReadLimit(16 << 20)
 	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
 	sendRunnerJSON(t, ctx, conn, protocol.RunnerHelloFrame{
 		Type:             protocol.RunnerMsgHello,

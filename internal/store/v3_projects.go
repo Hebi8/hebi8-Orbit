@@ -1556,7 +1556,14 @@ func (s *Store) PromoteAttemptFolderDelivery(
 			},
 			CreatedAt: now,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		promSum := fmt.Sprintf("已归档工作区快照 %s", dlvID)
+		if s := compactOneLineSummary(summary, 200); s != "" {
+			promSum += ": " + s
+		}
+		return touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, promSum)
 	})
 	if err != nil {
 		return dlv, ev, err

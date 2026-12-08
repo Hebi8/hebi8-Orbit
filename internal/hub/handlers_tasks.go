@@ -134,6 +134,7 @@ func (s *Server) retryPendingDeliveryCleanups(ctx context.Context) {
 }
 
 func (s *Server) failUndispatchedAttemptDetached(reqCtx context.Context, attemptID, errorCode, errorDetail string) error {
+	s.discardHebi8InboxAck(attemptID)
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 5*time.Second)
 	defer cancel()
 	failEvents, err := s.store.FailUndispatchedAttempt(failCtx, attemptID, errorCode, errorDetail)
@@ -496,7 +497,7 @@ func (s *Server) createTaskInternalWithReviewGate(
 		if strings.TrimSpace(res.AttemptPrompt) != "" {
 			promptForAttempt = res.AttemptPrompt
 		}
-		effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *res.Attempt, promptForAttempt, refMetas)
+		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, *res.Attempt, promptForAttempt, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build prompt opening for attempt %s: %v", res.Attempt.AttemptID, decErr)
 			if failErr := s.failUndispatchedAttemptDetached(ctx, res.Attempt.AttemptID, "ERR_HEBI8_OPENING", decErr.Error()); failErr != nil {
@@ -505,10 +506,11 @@ func (s *Server) createTaskInternalWithReviewGate(
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
 		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *res.Attempt, attemptDispatchMeta{
-			promptOverride:     effectivePrompt,
+			promptOverride:     dec.prompt,
 			promptPreDecorated: true,
-			hasHebi8Opening:    hasOpening,
-			presenceSeenAt:     presenceSeenAt,
+			hasHebi8Opening:    dec.hasHebi8Opening,
+			presenceSeenAt:     dec.presenceSeenAt,
+			hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
 			swarmIdleTimeoutMs: req.SwarmIdleTimeoutMs,
 		})
 	}
@@ -957,15 +959,16 @@ func (s *Server) followupTaskInternalWithReviewGate(
 		dispatched := false
 		var attView *protocol.AttemptView
 		if forkRes.Attempt != nil {
-			effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *forkRes.Attempt, req.Message, refMetas)
+			dec, decErr := s.decorateAttemptPromptWithMeta(ctx, *forkRes.Attempt, req.Message, refMetas)
 			if decErr != nil {
-				effectivePrompt = s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
+				dec.prompt = s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
 			}
 			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *forkRes.Attempt, attemptDispatchMeta{
-				promptOverride:     effectivePrompt,
+				promptOverride:     dec.prompt,
 				promptPreDecorated: true,
-				hasHebi8Opening:    hasOpening,
-				presenceSeenAt:     presenceSeenAt,
+				hasHebi8Opening:    dec.hasHebi8Opening,
+				presenceSeenAt:     dec.presenceSeenAt,
+				hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
 			})
 			v := forkRes.Attempt.AttemptView
 			attView = &v
@@ -1137,7 +1140,7 @@ func (s *Server) followupTaskInternalWithReviewGate(
 	var attView *protocol.AttemptView
 	if subRes.Attempt != nil {
 		s.syncBusTaskPresenceFromStore(ctx, subRes.Task.TaskID)
-		effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *subRes.Attempt, req.Message, refMetas)
+		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, *subRes.Attempt, req.Message, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build fold opening for attempt %s: %v", subRes.Attempt.AttemptID, decErr)
 			if failErr := s.failUndispatchedAttemptDetached(ctx, subRes.Attempt.AttemptID, "ERR_HEBI8_OPENING", decErr.Error()); failErr != nil {
@@ -1146,10 +1149,11 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
 		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *subRes.Attempt, attemptDispatchMeta{
-			promptOverride:     effectivePrompt,
+			promptOverride:     dec.prompt,
 			promptPreDecorated: true,
-			hasHebi8Opening:    hasOpening,
-			presenceSeenAt:     presenceSeenAt,
+			hasHebi8Opening:    dec.hasHebi8Opening,
+			presenceSeenAt:     dec.presenceSeenAt,
+			hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
 		})
 		v := subRes.Attempt.AttemptView
 		attView = &v

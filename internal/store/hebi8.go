@@ -130,7 +130,8 @@ func isHebi8MainTaskTx(ctx context.Context, tx *sql.Tx, taskID string) (bool, er
 }
 
 // GetHebi8ActivitySummary returns the latest Hebi8 attempt timestamp (nil if none yet)
-// and the count of non-archived, non-PA top-level tasks updated since that timestamp.
+// and the count of non-archived, non-PA human-participated sessions with undigested progress
+// (unioned with legacy active top-level sessions not yet enrolled in human_participated_tasks).
 func (s *Store) GetHebi8ActivitySummary(ctx context.Context, hebi8TaskID string) (*int64, int, error) {
 	var lastTurnAt *int64
 	var updatedCount int
@@ -150,15 +151,375 @@ func (s *Store) GetHebi8ActivitySummary(ctx context.Context, hebi8TaskID string)
 			since = v
 		}
 		return tx.QueryRowContext(ctx, `
-			SELECT COUNT(*)
-			FROM tasks
-			WHERE archived_at IS NULL
-			  AND project_id != ?
-			  AND (parent_task_id IS NULL OR parent_task_id = '')
-			  AND updated_at > ?
-		`, protocol.PAProjectID, since).Scan(&updatedCount)
+			SELECT COUNT(*) FROM (
+				SELECT h.task_id
+				FROM human_participated_tasks h
+				JOIN tasks t ON t.task_id = h.task_id
+				WHERE h.active = 1
+				  AND t.archived_at IS NULL
+				  AND t.project_id != ?
+				  AND (
+					h.last_event_seq > h.hebi8_ack_seq
+					OR (h.last_event_seq = 0 AND h.is_child = 0 AND t.updated_at > ?)
+				  )
+				UNION
+				SELECT t.task_id
+				FROM tasks t
+				WHERE t.archived_at IS NULL
+				  AND t.project_id != ?
+				  AND (t.parent_task_id IS NULL OR t.parent_task_id = '')
+				  AND t.updated_at > ?
+				  AND NOT EXISTS (SELECT 1 FROM human_participated_tasks h WHERE h.task_id = t.task_id)
+			)
+		`, protocol.PAProjectID, since, protocol.PAProjectID, since).Scan(&updatedCount)
 	})
 	return lastTurnAt, updatedCount, err
+}
+
+func isHumanCreatedBy(cb protocol.TaskCreatedBy) bool {
+	switch cb {
+	case "", protocol.TaskCreatedByHuman, protocol.TaskCreatedByCLI, protocol.TaskCreatedByTemplate, protocol.TaskCreatedByAnnotation:
+		return true
+	default:
+		return false
+	}
+}
+
+func compactOneLineSummary(raw string, maxRunes int) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if maxRunes <= 0 {
+		maxRunes = 320
+	}
+	return truncateRunes(s, maxRunes)
+}
+
+// upsertHumanParticipatedTaskTx idempotently registers any non-_pa task that a human directly
+// created or interacted with (top-level or child session) into human_participated_tasks.
+func upsertHumanParticipatedTaskTx(ctx context.Context, tx *sql.Tx, taskID string, now int64) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
+	var projectID string
+	var parentID sql.NullString
+	var archivedAt sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT project_id, parent_task_id, archived_at
+		FROM tasks WHERE task_id = ?
+	`, taskID).Scan(&projectID, &parentID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if projectID == protocol.PAProjectID {
+		return nil
+	}
+	isChild := 0
+	if parentID.Valid && strings.TrimSpace(parentID.String) != "" {
+		isChild = 1
+	}
+	active := 1
+	if archivedAt.Valid {
+		active = 0
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO human_participated_tasks (
+			task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active
+		) VALUES (?, ?, ?, ?, 0, '', 0, ?)
+		ON CONFLICT(task_id) DO UPDATE SET
+			project_id = excluded.project_id,
+			is_child = excluded.is_child,
+			last_human_at = MAX(human_participated_tasks.last_human_at, excluded.last_human_at),
+			active = excluded.active
+	`, taskID, projectID, isChild, now, active)
+	return err
+}
+
+// touchHumanParticipatedEventTx advances last_event_seq and compact summary ONLY for tasks
+// already enrolled in human_participated_tasks (never auto-enrolls untouched background children).
+func touchHumanParticipatedEventTx(ctx context.Context, tx *sql.Tx, taskID string, evSeq int64, summary string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || evSeq <= 0 {
+		return nil
+	}
+	sum := compactOneLineSummary(summary, 320)
+	_, err := tx.ExecContext(ctx, `
+		UPDATE human_participated_tasks
+		SET last_event_seq = MAX(last_event_seq, ?),
+		    last_summary = CASE WHEN ? != '' THEN ? ELSE last_summary END
+		WHERE task_id = ?
+	`, evSeq, sum, sum, taskID)
+	return err
+}
+
+func buildAttemptFinishedParticipatedSummaryTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, newState protocol.AttemptState, detail string) string {
+	detail = compactOneLineSummary(detail, 240)
+	switch newState {
+	case protocol.AttemptSucceeded:
+		if reply := compactOneLineSummary(loadAttemptAssistantReplyTx(ctx, tx, att.AttemptID, 220), 220); reply != "" {
+			return reply
+		}
+		if att.OutputDeliveryID != "" {
+			var dlvSummary string
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(summary, '') FROM deliveries WHERE delivery_id = ?`, att.OutputDeliveryID).Scan(&dlvSummary); err == nil {
+				if s := compactOneLineSummary(dlvSummary, 220); s != "" {
+					return fmt.Sprintf("交付 %s: %s", att.OutputDeliveryID, s)
+				}
+			}
+			return fmt.Sprintf("已完成并发布交付 %s", att.OutputDeliveryID)
+		}
+		return "已完成本轮执行"
+	case protocol.AttemptNeedsVerification:
+		if detail != "" {
+			return "待核对现场: " + detail
+		}
+		return "待人工核对现场"
+	case protocol.AttemptFailed, protocol.AttemptExpired:
+		if detail != "" {
+			return "执行失败: " + detail
+		}
+		return "执行失败"
+	case protocol.AttemptCancelled:
+		if detail != "" {
+			return "已取消: " + detail
+		}
+		return "已取消"
+	default:
+		return detail
+	}
+}
+
+func hebi8InboxStatePriority(st protocol.TaskState, latestDeliveryID string) int {
+	switch st {
+	case protocol.TaskStateWaitingApproval, protocol.TaskStateWaitingResource, protocol.TaskStateFailed:
+		return 0
+	case protocol.TaskStateInReview:
+		if strings.TrimSpace(latestDeliveryID) != "" {
+			return 1
+		}
+		return 2
+	case protocol.TaskStateDone, protocol.TaskStateRunning, protocol.TaskStateQueued, protocol.TaskStateCancelled:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// GetHumanParticipatedTask returns the participation record for taskID if enrolled and active.
+func (s *Store) GetHumanParticipatedTask(ctx context.Context, taskID string) (protocol.Hebi8InboxItem, bool, error) {
+	var out protocol.Hebi8InboxItem
+	var found bool
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return out, false, nil
+	}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var isChildInt int
+		var parentID, latestDlv sql.NullString
+		var stateStr string
+		err := tx.QueryRowContext(ctx, `
+			SELECT h.task_id, h.project_id, t.title, h.is_child, t.parent_task_id,
+			       t.state, t.latest_delivery_id, h.last_summary, h.last_event_seq,
+			       h.hebi8_ack_seq, h.last_human_at
+			FROM human_participated_tasks h
+			JOIN tasks t ON t.task_id = h.task_id
+			WHERE h.task_id = ? AND h.active = 1 AND t.archived_at IS NULL AND t.project_id != ?
+		`, taskID, protocol.PAProjectID).Scan(
+			&out.TaskID, &out.ProjectID, &out.Title, &isChildInt, &parentID,
+			&stateStr, &latestDlv, &out.LastSummary, &out.LastEventSeq,
+			&out.Hebi8AckSeq, &out.LastHumanAt,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out.IsChild = isChildInt != 0
+		if parentID.Valid {
+			out.ParentTaskID = strings.TrimSpace(parentID.String)
+		}
+		out.State = protocol.TaskState(stateStr)
+		if latestDlv.Valid {
+			out.LatestDeliveryID = strings.TrimSpace(latestDlv.String)
+		}
+		found = true
+		return nil
+	})
+	return out, found, err
+}
+
+// ListHebi8Inbox returns active human-participated non-_pa sessions sorted by urgency
+// (waiting_approval/waiting_resource/failed > in_review with delivery > in_review > done/running).
+// When unreadOnly is true, returns only items with last_event_seq > hebi8_ack_seq.
+func (s *Store) ListHebi8Inbox(ctx context.Context, unreadOnly bool) (protocol.Hebi8InboxResponse, error) {
+	resp := protocol.Hebi8InboxResponse{
+		Items: []protocol.Hebi8InboxItem{},
+	}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		whereExtra := ""
+		if unreadOnly {
+			whereExtra = " AND h.last_event_seq > h.hebi8_ack_seq"
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT h.task_id, h.project_id, t.title, h.is_child, t.parent_task_id,
+			       t.state, t.latest_delivery_id, h.last_summary, h.last_event_seq,
+			       h.hebi8_ack_seq, h.last_human_at
+			FROM human_participated_tasks h
+			JOIN tasks t ON t.task_id = h.task_id
+			WHERE h.active = 1
+			  AND t.archived_at IS NULL
+			  AND t.project_id != ?`+whereExtra+`
+			ORDER BY
+				CASE
+					WHEN t.state IN ('waiting_approval', 'waiting_resource', 'failed') THEN 0
+					WHEN t.state = 'in_review' AND COALESCE(t.latest_delivery_id, '') != '' THEN 1
+					WHEN t.state = 'in_review' THEN 2
+					ELSE 3
+				END ASC,
+				h.last_event_seq DESC,
+				h.last_human_at DESC
+		`, protocol.PAProjectID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var it protocol.Hebi8InboxItem
+			var isChildInt int
+			var parentID, latestDlv sql.NullString
+			var stateStr string
+			if err := rows.Scan(
+				&it.TaskID, &it.ProjectID, &it.Title, &isChildInt, &parentID,
+				&stateStr, &latestDlv, &it.LastSummary, &it.LastEventSeq,
+				&it.Hebi8AckSeq, &it.LastHumanAt,
+			); err != nil {
+				return err
+			}
+			it.IsChild = isChildInt != 0
+			if parentID.Valid {
+				it.ParentTaskID = strings.TrimSpace(parentID.String)
+			}
+			it.State = protocol.TaskState(stateStr)
+			if latestDlv.Valid {
+				it.LatestDeliveryID = strings.TrimSpace(latestDlv.String)
+			}
+			if it.LastEventSeq > resp.MaxEventSeq {
+				resp.MaxEventSeq = it.LastEventSeq
+			}
+			if it.LastEventSeq > it.Hebi8AckSeq {
+				resp.UnreadCount++
+			}
+			resp.Items = append(resp.Items, it)
+		}
+		return rows.Err()
+	})
+	return resp, err
+}
+
+// AckHebi8Inbox atomically advances hebi8_ack_seq for participated tasks up to req.UpToSeq
+// (using MIN(last_event_seq, upToSeq) so concurrent H+1 events are never swallowed) and/or
+// for explicit req.TaskIDs. When both UpToSeq <= 0 and TaskIDs are empty, acks all unread rows.
+func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckRequest) (protocol.Hebi8InboxAckResponse, error) {
+	var resp protocol.Hebi8InboxAckResponse
+	resp.UpToSeq = req.UpToSeq
+
+	var cleanTaskIDs []string
+	for _, raw := range req.TaskIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			cleanTaskIDs = append(cleanTaskIDs, id)
+		}
+	}
+	cleanTaskIDs = dedupeStrings(cleanTaskIDs)
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var totalAcked int64
+		if len(cleanTaskIDs) > 0 {
+			ph := sqlPlaceholders(len(cleanTaskIDs))
+			if req.UpToSeq > 0 {
+				args := make([]any, 0, len(cleanTaskIDs)+2)
+				args = append(args, req.UpToSeq, req.UpToSeq)
+				args = append(args, toAnySlice(cleanTaskIDs)...)
+				r, err := tx.ExecContext(ctx, fmt.Sprintf(`
+					UPDATE human_participated_tasks
+					SET hebi8_ack_seq = MAX(hebi8_ack_seq, MIN(last_event_seq, ?))
+					WHERE active = 1
+					  AND last_event_seq > hebi8_ack_seq
+					  AND hebi8_ack_seq < ?
+					  AND task_id IN (%s)
+				`, ph), args...)
+				if err != nil {
+					return err
+				}
+				n, _ := r.RowsAffected()
+				totalAcked += n
+			} else {
+				args := toAnySlice(cleanTaskIDs)
+				r, err := tx.ExecContext(ctx, fmt.Sprintf(`
+					UPDATE human_participated_tasks
+					SET hebi8_ack_seq = last_event_seq
+					WHERE active = 1
+					  AND last_event_seq > hebi8_ack_seq
+					  AND task_id IN (%s)
+				`, ph), args...)
+				if err != nil {
+					return err
+				}
+				n, _ := r.RowsAffected()
+				totalAcked += n
+			}
+		} else if req.UpToSeq > 0 {
+			r, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET hebi8_ack_seq = MAX(hebi8_ack_seq, MIN(last_event_seq, ?))
+				WHERE active = 1
+				  AND last_event_seq > hebi8_ack_seq
+				  AND hebi8_ack_seq < ?
+			`, req.UpToSeq, req.UpToSeq)
+			if err != nil {
+				return err
+			}
+			n, _ := r.RowsAffected()
+			totalAcked += n
+		} else {
+			r, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET hebi8_ack_seq = last_event_seq
+				WHERE active = 1
+				  AND last_event_seq > hebi8_ack_seq
+			`)
+			if err != nil {
+				return err
+			}
+			n, _ := r.RowsAffected()
+			totalAcked += n
+		}
+
+		resp.AckedCount = int(totalAcked)
+		return tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM human_participated_tasks h
+			JOIN tasks t ON t.task_id = h.task_id
+			WHERE h.active = 1
+			  AND t.archived_at IS NULL
+			  AND t.project_id != ?
+			  AND h.last_event_seq > h.hebi8_ack_seq
+		`, protocol.PAProjectID).Scan(&resp.UnreadCount)
+	})
+	return resp, err
+}
+
+// AckHebi8InboxUpToSeq atomically advances hebi8_ack_seq up to upToSeq while preserving any
+// concurrent events with seq > upToSeq for the next turn.
+func (s *Store) AckHebi8InboxUpToSeq(ctx context.Context, upToSeq int64) (protocol.Hebi8InboxAckResponse, error) {
+	if upToSeq <= 0 {
+		return protocol.Hebi8InboxAckResponse{}, nil
+	}
+	return s.AckHebi8Inbox(ctx, protocol.Hebi8InboxAckRequest{UpToSeq: upToSeq})
 }
 
 // GetHebi8MainTaskID returns the persisted main Hebi8 task ID if configured.

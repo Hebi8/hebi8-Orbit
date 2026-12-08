@@ -1705,6 +1705,13 @@ func (s *Store) CreateManualImportDelivery(ctx context.Context, p ManualImportPa
 			return err
 		}
 		res.Events = append(res.Events, evPub)
+		manualSum := fmt.Sprintf("手动导入交付 %s", p.DeliveryID)
+		if s := compactOneLineSummary(p.Summary, 200); s != "" {
+			manualSum += ": " + s
+		}
+		if err := touchHumanParticipatedEventTx(ctx, tx, taskID, evPub.Seq, manualSum); err != nil {
+			return err
+		}
 
 		// Upsert deterministic delivery_review inbox item in the SAME transaction
 		inboxID := "inb:dlv:" + p.DeliveryID

@@ -849,11 +849,14 @@ func runHebi8(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			return runHebi8Expand(ctx, args[1:], stdout, stderr)
 		case "pin":
 			return runHebi8Pin(ctx, args[1:], stdout, stderr)
+		case "inbox":
+			return runHebi8Inbox(ctx, args[1:], stdout, stderr)
 		case "line", "tree", "list", "ls":
 			return runHebi8Line(ctx, args[1:], stdout, stderr)
 		case "-h", "--help", "help":
 			fmt.Fprintln(stdout, `Usage:
   h8o hebi8 [--ref <taskId>] [--adapter <adp>] [--model <m>] [--no-wait] [--json] "<message>"
+  h8o hebi8 inbox [--ack] [--all] [--up-to-seq <seq>] [--task <taskId>] [--json]
   h8o hebi8 fold [--title "..."] [--summary "..."] [--tags "a,b"] [--json]
   h8o hebi8 line [--json]
   h8o hebi8 expand <nodeId> [--offset 0] [--limit 20] [--json]
@@ -1048,6 +1051,96 @@ func runHebi8Pin(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		fmt.Fprintf(stdout, "Pinned %s (total pins: %d)\n", resp.NodeID, len(resp.Pins))
 	} else {
 		fmt.Fprintf(stdout, "Unpinned %s (total pins: %d)\n", resp.NodeID, len(resp.Pins))
+	}
+	return nil
+}
+
+func runHebi8Inbox(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("hebi8 inbox", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		ackFlag    = fs.Bool("ack", false, "acknowledge pending participated inbox items up to the snapshot watermark")
+		allFlag    = fs.Bool("all", false, "include already acknowledged participated sessions")
+		upToSeq    = fs.Int64("up-to-seq", 0, "optional upper event seq when acknowledging with --ack")
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+		taskFlags  repeatedStringFlag
+	)
+	fs.Var(&taskFlags, "task", "specific taskId(s) to acknowledge with --ack (repeatable or comma-separated)")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	path := "/api/hebi8/inbox"
+	if *allFlag {
+		path += "?all=1"
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	var inboxResp protocol.Hebi8InboxResponse
+	if err := json.Unmarshal(raw, &inboxResp); err != nil {
+		return err
+	}
+
+	var ackResp *protocol.Hebi8InboxAckResponse
+	if *ackFlag {
+		ackReq := protocol.Hebi8InboxAckRequest{
+			UpToSeq: *upToSeq,
+			TaskIDs: []string(taskFlags),
+		}
+		if ackReq.UpToSeq == 0 && len(ackReq.TaskIDs) == 0 && inboxResp.MaxEventSeq > 0 {
+			ackReq.UpToSeq = inboxResp.MaxEventSeq
+		}
+		ackRaw, aErr := c.doJSON(ctx, http.MethodPost, "/api/hebi8/inbox/ack", ackReq)
+		if aErr != nil {
+			return aErr
+		}
+		var ar protocol.Hebi8InboxAckResponse
+		if err := json.Unmarshal(ackRaw, &ar); err != nil {
+			return err
+		}
+		ackResp = &ar
+		if *jsonOut {
+			combined, mErr := json.Marshal(map[string]any{
+				"inbox": inboxResp,
+				"ack":   ar,
+			})
+			if mErr != nil {
+				return mErr
+			}
+			return writeRawJSON(stdout, combined)
+		}
+	}
+
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+
+	if len(inboxResp.Items) == 0 {
+		fmt.Fprintln(stdout, "Hebi8 participated inbox: 0 unread items.")
+	} else {
+		fmt.Fprintf(stdout, "Hebi8 participated inbox (%d items, %d unread, max_seq=%d):\n", len(inboxResp.Items), inboxResp.UnreadCount, inboxResp.MaxEventSeq)
+		for _, it := range inboxResp.Items {
+			scope := "top"
+			if it.IsChild {
+				scope = "child"
+			}
+			dlv := ""
+			if it.LatestDeliveryID != "" {
+				dlv = " dlv=" + it.LatestDeliveryID
+			}
+			fmt.Fprintf(stdout, "  - [%s|%s|%s%s] %s (%s) seq=%d/%d: %s\n",
+				scope, it.ProjectID, it.State, dlv, it.Title, it.TaskID, it.LastEventSeq, it.Hebi8AckSeq, strings.TrimSpace(it.LastSummary))
+		}
+	}
+	if ackResp != nil {
+		fmt.Fprintf(stdout, "Acknowledged %d item(s) (upToSeq=%d, remaining unread=%d).\n", ackResp.AckedCount, ackResp.UpToSeq, ackResp.UnreadCount)
 	}
 	return nil
 }

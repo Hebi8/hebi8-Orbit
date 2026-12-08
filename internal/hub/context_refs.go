@@ -11,11 +11,19 @@ import (
 )
 
 const (
-	maxReferencedTasks        = 8
-	maxTotalRefContextRune    = 24000
-	maxPerTaskRefRune         = 6000
-	maxCrossAdapterDeltaRunes = 6000
+	maxReferencedTasks            = 8
+	maxTotalRefContextRune        = 24000
+	maxPerTaskRefRune             = 6000
+	maxCrossAdapterDeltaRunes     = 6000
+	maxHebi8ParticipatedInboxRune = 2400
 )
+
+type attemptDecorationResult struct {
+	prompt           string
+	presenceSeenAt   int64
+	hasHebi8Opening  bool
+	hebi8InboxAckSeq int64
+}
 
 func (s *Server) resolveReferencedTaskMetas(ctx context.Context, taskIDs []string, excludeTaskID string) []protocol.ReferencedTaskMeta {
 	if len(taskIDs) == 0 {
@@ -98,8 +106,8 @@ func (s *Server) decorateAttemptPromptForAttempt(
 	rawPrompt string,
 	refs []protocol.ReferencedTaskMeta,
 ) (string, error) {
-	prompt, _, _, err := s.decorateAttemptPromptWithMeta(ctx, att, rawPrompt, refs)
-	return prompt, err
+	dec, err := s.decorateAttemptPromptWithMeta(ctx, att, rawPrompt, refs)
+	return dec.prompt, err
 }
 
 func (s *Server) decorateAttemptPromptWithMeta(
@@ -107,18 +115,18 @@ func (s *Server) decorateAttemptPromptWithMeta(
 	att store.AttemptRecord,
 	rawPrompt string,
 	refs []protocol.ReferencedTaskMeta,
-) (string, int64, bool, error) {
+) (attemptDecorationResult, error) {
+	var res attemptDecorationResult
 	var parts []string
-	var seenPresenceAt int64
-	hasHebi8Opening := false
-	if !att.TriggerKind.IsInternalRollover() && !strings.HasPrefix(strings.TrimSpace(rawPrompt), "/") {
+	isSlashCmd := strings.HasPrefix(strings.TrimSpace(rawPrompt), "/")
+	if !att.TriggerKind.IsInternalRollover() && !isSlashCmd {
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {
 				wm := presence.UpdatedAt
 				if wm <= 0 {
 					wm = 1
 				}
-				seenPresenceAt = wm
+				res.presenceSeenAt = wm
 				if s.bus == nil || !s.bus.hasSessionSeenPresence(att.WBSessionID, att.TaskID, wm) {
 					parts = append(parts, line)
 				}
@@ -128,14 +136,20 @@ func (s *Server) decorateAttemptPromptWithMeta(
 	if att.ProjectID == protocol.PAProjectID {
 		opening, ok, err := s.buildHebi8FoldOpeningForAttempt(ctx, att)
 		if err != nil {
-			return "", 0, false, err
+			return res, err
 		}
 		if ok && opening != "" {
 			parts = append(parts, opening)
-			hasHebi8Opening = true
+			res.hasHebi8Opening = true
 		} else if att.AttemptNo == 1 {
 			if ws := s.buildPAWorkspaceSnapshot(ctx); ws != "" {
 				parts = append(parts, ws)
+			}
+		}
+		if !att.TriggerKind.IsInternalRollover() && !isSlashCmd {
+			if inboxBlock, ackSeq := s.buildHebi8ParticipatedInboxBlock(ctx); inboxBlock != "" {
+				parts = append(parts, inboxBlock)
+				res.hebi8InboxAckSeq = ackSeq
 			}
 		}
 	}
@@ -145,10 +159,83 @@ func (s *Server) decorateAttemptPromptWithMeta(
 		}
 	}
 	if len(parts) == 0 {
-		return rawPrompt, seenPresenceAt, hasHebi8Opening, nil
+		res.prompt = rawPrompt
+		return res, nil
 	}
 	parts = append(parts, rawPrompt)
-	return strings.Join(parts, "\n\n"), seenPresenceAt, hasHebi8Opening, nil
+	res.prompt = strings.Join(parts, "\n\n")
+	return res, nil
+}
+
+func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, int64) {
+	inbox, err := s.store.ListHebi8Inbox(ctx, true)
+	if err != nil || len(inbox.Items) == 0 {
+		return "", 0
+	}
+	ackSeq := inbox.MaxEventSeq
+	header := fmt.Sprintf("<hebi8_participated_inbox unread=\"%d\" max_seq=\"%d\">\n"+
+		"以下为你近期亲自参与过的会话产生的最新未消化进展（纯后台子会话已过滤）：\n",
+		len(inbox.Items), ackSeq)
+	footer := "</hebi8_participated_inbox>"
+	const reserveOverflow = 64
+
+	var lines []string
+	used := len([]rune(header)) + len([]rune(footer)) + reserveOverflow
+	omitted := 0
+
+	for idx, it := range inbox.Items {
+		scopeTag := "顶层"
+		if it.IsChild {
+			scopeTag = "参与子会话"
+		}
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			title = it.TaskID
+		}
+		title = trimMetadataSnippet(title, 48)
+		metaParts := []string{scopeTag, it.ProjectID, string(it.State)}
+		if it.LatestDeliveryID != "" {
+			metaParts = append(metaParts, "delivery="+it.LatestDeliveryID)
+		}
+		summary := trimMetadataSnippet(strings.Join(strings.Fields(strings.TrimSpace(it.LastSummary)), " "), 140)
+		var line string
+		if summary != "" {
+			line = fmt.Sprintf("- [%s] [%s](#/t/%s): %s\n", strings.Join(metaParts, " · "), title, it.TaskID, summary)
+		} else {
+			line = fmt.Sprintf("- [%s] [%s](#/t/%s)\n", strings.Join(metaParts, " · "), title, it.TaskID)
+		}
+		rLen := len([]rune(line))
+		if len(lines) > 0 && used+rLen > maxHebi8ParticipatedInboxRune {
+			omitted = len(inbox.Items) - idx
+			break
+		}
+		lines = append(lines, line)
+		used += rLen
+	}
+
+	var out strings.Builder
+	out.WriteString(header)
+	for _, l := range lines {
+		out.WriteString(l)
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&out, "... 另有 %d 条待消化进展未展开，可运行 `h8o hebi8 inbox` 查看全部。\n", omitted)
+	}
+	out.WriteString(footer)
+
+	rendered := out.String()
+	if len([]rune(rendered)) > maxHebi8ParticipatedInboxRune {
+		innerLimit := maxHebi8ParticipatedInboxRune - len([]rune(footer)) - 1
+		if innerLimit < 60 {
+			innerLimit = 60
+		}
+		body := strings.TrimSuffix(rendered, footer)
+		rendered = trimRunesMiddle(body, innerLimit) + "\n" + footer
+		if r := []rune(rendered); len(r) > maxHebi8ParticipatedInboxRune {
+			rendered = string(r[:maxHebi8ParticipatedInboxRune])
+		}
+	}
+	return rendered, ackSeq
 }
 
 func (s *Server) buildPAWorkspaceSnapshot(ctx context.Context) string {

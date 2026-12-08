@@ -256,6 +256,10 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(Hebi8ExpandResponse{}),
 		reflect.TypeOf(Hebi8PinRequest{}),
 		reflect.TypeOf(Hebi8PinResponse{}),
+		reflect.TypeOf(Hebi8InboxItem{}),
+		reflect.TypeOf(Hebi8InboxResponse{}),
+		reflect.TypeOf(Hebi8InboxAckRequest{}),
+		reflect.TypeOf(Hebi8InboxAckResponse{}),
 		// SSH config, archive/delete & Ryugi preview DTOs
 		reflect.TypeOf(SSHCandidate{}),
 		reflect.TypeOf(SSHCandidatesResponse{}),

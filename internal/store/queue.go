@@ -336,6 +336,11 @@ func (s *Store) EnqueuePendingInput(
 		if err != nil {
 			return fmt.Errorf("insert pending input: %w", err)
 		}
+		if source == protocol.PendingSourceHuman {
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+				return err
+			}
+		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,
@@ -422,6 +427,9 @@ func (s *Store) UpdatePendingInput(ctx context.Context, taskID, inputID, body st
 			UPDATE task_pending_inputs SET body = ?, payload_json = ?, updated_at = ?
 			WHERE input_id = ?
 		`, cur.Body, string(payloadBytes), now, inputID); err != nil {
+			return err
+		}
+		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 			return err
 		}
 
@@ -868,21 +876,36 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			}
 		}
 
-		clearReviewGateStepTx := func() error {
+		clearReviewGateStepTx := func(reviseInputID, reviseAttemptID string) error {
 			if p.ReviewGateStepClear == nil {
 				return nil
 			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE task_review_gates
-				SET pending_step = '', updated_at = ?
-				WHERE worker_task_id = ? AND state = ? AND current_round = ? AND pending_step = ?
-			`, now,
-				strings.TrimSpace(p.ReviewGateStepClear.WorkerTaskID),
-				p.ReviewGateStepClear.ExpectedState,
-				p.ReviewGateStepClear.ExpectedRound,
-				p.ReviewGateStepClear.ExpectedPendingStep,
-			); err != nil {
-				return err
+			if p.ReviewGateStepClear.ExpectedPendingStep == "wake_worker_revise" {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE task_review_gates
+					SET pending_step = '', revise_input_id = ?, revise_attempt_id = ?, updated_at = ?
+					WHERE worker_task_id = ? AND state = ? AND current_round = ? AND pending_step = ?
+				`, strings.TrimSpace(reviseInputID), strings.TrimSpace(reviseAttemptID), now,
+					strings.TrimSpace(p.ReviewGateStepClear.WorkerTaskID),
+					p.ReviewGateStepClear.ExpectedState,
+					p.ReviewGateStepClear.ExpectedRound,
+					p.ReviewGateStepClear.ExpectedPendingStep,
+				); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE task_review_gates
+					SET pending_step = '', updated_at = ?
+					WHERE worker_task_id = ? AND state = ? AND current_round = ? AND pending_step = ?
+				`, now,
+					strings.TrimSpace(p.ReviewGateStepClear.WorkerTaskID),
+					p.ReviewGateStepClear.ExpectedState,
+					p.ReviewGateStepClear.ExpectedRound,
+					p.ReviewGateStepClear.ExpectedPendingStep,
+				); err != nil {
+					return err
+				}
 			}
 			if skipAttID := strings.TrimSpace(p.ReviewGateStepClear.SkipWorkerAttemptNotif); skipAttID != "" {
 				if _, err := tx.ExecContext(ctx, `
@@ -1029,6 +1052,12 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				`, hopVal, traceVal, p.TaskID); err != nil {
 					return err
 				}
+			}
+		}
+		if p.RunnerParentGuard == nil && p.ChildNotification == nil && p.ReviewGateStepClear == nil &&
+			(p.ActorKind == protocol.ActorHuman || (p.ActorKind == "" && p.Source == protocol.PendingSourceHuman)) {
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+				return err
 			}
 		}
 
@@ -1306,7 +1335,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						UpdatedAt: now,
 					}
 					res.ActiveToCancel = &actRec
-					if err := clearReviewGateStepTx(); err != nil {
+					if err := clearReviewGateStepTx(inputID, ""); err != nil {
 						return err
 					}
 					if err := recordDelegationSentTx(); err != nil {
@@ -1394,7 +1423,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				if err != nil {
 					return err
 				}
-				if err := clearReviewGateStepTx(); err != nil {
+				if err := clearReviewGateStepTx(inputID, ""); err != nil {
 					return err
 				}
 				if err := markChildNotificationDeliveredTx(); err != nil {
@@ -1499,7 +1528,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				if err != nil {
 					return err
 				}
-				if err := clearReviewGateStepTx(); err != nil {
+				if err := clearReviewGateStepTx(inputID, ""); err != nil {
 					return err
 				}
 				if err := markChildNotificationDeliveredTx(); err != nil {
@@ -1620,7 +1649,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				if err != nil {
 					return err
 				}
-				if err := clearReviewGateStepTx(); err != nil {
+				if err := clearReviewGateStepTx(inputID, ""); err != nil {
 					return err
 				}
 				if err := markChildNotificationDeliveredTx(); err != nil {
@@ -1738,8 +1767,13 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		if err != nil {
 			return err
 		}
-		if err := clearReviewGateStepTx(); err != nil {
+		if err := clearReviewGateStepTx("", att.AttemptID); err != nil {
 			return err
+		}
+		if p.ReviewGateStepClear == nil {
+			if err := syncReviewGateReviseAttemptOnCreateTx(ctx, tx, p.TaskID, "", att.AttemptID, now); err != nil {
+				return err
+			}
 		}
 		if err := markChildNotificationDeliveredTx(); err != nil {
 			return err
@@ -1799,6 +1833,9 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
 		`, newTraceID(), taskID); err != nil {
+			return err
+		}
+		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 			return err
 		}
 
@@ -2316,6 +2353,9 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 				return err
 			}
 			res.Events = append(res.Events, ev)
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+				return err
+			}
 			res.PendingInput = &protocol.PendingInput{
 				InputID:   inputID,
 				TaskID:    p.TaskID,
@@ -2399,6 +2439,9 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			CreatedAt: now,
 		})
 		if err != nil {
+			return err
+		}
+		if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 			return err
 		}
 
@@ -2520,6 +2563,9 @@ func (s *Store) RecordPendingQueueBlocked(ctx context.Context, taskID, inputID, 
 			CreatedAt: now,
 		})
 		if err != nil {
+			return err
+		}
+		if err := touchHumanParticipatedEventTx(ctx, tx, taskID, ev.Seq, "排队受阻: "+reason); err != nil {
 			return err
 		}
 		emitted = &ev
@@ -2900,6 +2946,9 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			SET state = 'dispatched', dispatched_attempt_id = ?, updated_at = ?
 			WHERE input_id = ?
 		`, att.AttemptID, now, pi.InputID); err != nil {
+			return err
+		}
+		if err := syncReviewGateReviseAttemptOnCreateTx(ctx, tx, p.TaskID, pi.InputID, att.AttemptID, now); err != nil {
 			return err
 		}
 

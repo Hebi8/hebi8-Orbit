@@ -593,6 +593,7 @@ type attemptDispatchMeta struct {
 	promptPreDecorated bool
 	hasHebi8Opening    bool
 	presenceSeenAt     int64
+	hebi8InboxAckSeq   int64
 	swarmIdleTimeoutMs int64
 }
 
@@ -606,7 +607,7 @@ func (s *Server) buildAttemptDispatchFrame(
 	parentTaskID string,
 	delegatedRole string,
 ) (protocol.AttemptDispatchFrame, error) {
-	frame, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
+	frame, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
 		promptOverride:     promptOverride,
 		swarmIdleTimeoutMs: swarmIdleTimeoutMs,
 	}, parentTaskID, delegatedRole)
@@ -621,7 +622,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	meta attemptDispatchMeta,
 	parentTaskID string,
 	delegatedRole string,
-) (protocol.AttemptDispatchFrame, int64, error) {
+) (protocol.AttemptDispatchFrame, int64, int64, error) {
 	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
 	swarmIdleTimeoutMs := meta.swarmIdleTimeoutMs
@@ -632,6 +633,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	rolloverFallbackHeader := ""
 	hasHebi8Opening := meta.hasHebi8Opening
 	seenPresenceAt := meta.presenceSeenAt
+	hebi8InboxAckSeq := meta.hebi8InboxAckSeq
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
@@ -671,16 +673,19 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
-		decorated, pSeenAt, openedHebi8, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
+		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
-			return protocol.AttemptDispatchFrame{}, 0, decErr
+			return protocol.AttemptDispatchFrame{}, 0, 0, decErr
 		}
-		prompt = decorated
-		if pSeenAt > seenPresenceAt {
-			seenPresenceAt = pSeenAt
+		prompt = dec.prompt
+		if dec.presenceSeenAt > seenPresenceAt {
+			seenPresenceAt = dec.presenceSeenAt
 		}
-		if openedHebi8 {
+		if dec.hasHebi8Opening {
 			hasHebi8Opening = true
+		}
+		if dec.hebi8InboxAckSeq > hebi8InboxAckSeq {
+			hebi8InboxAckSeq = dec.hebi8InboxAckSeq
 		}
 	}
 	if !att.TriggerKind.IsInternalRollover() &&
@@ -871,7 +876,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		Prompt:                  prompt,
 		RequiredResources:       att.RequiredResources,
 		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
-	}, seenPresenceAt, nil
+	}, seenPresenceAt, hebi8InboxAckSeq, nil
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
@@ -914,7 +919,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		anchor = route.Anchor
 	}
-	frame, seenPresenceAt, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
+	frame, seenPresenceAt, hebi8InboxAckSeq, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		log.Printf("hub scheduler: aborting dispatch for attempt %s due to prompt/opening build error: %v", att.AttemptID, err)
 		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, "ERR_HEBI8_OPENING", err.Error()); failErr != nil {
@@ -936,6 +941,9 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		return nil
 	}); err != nil {
 		return false
+	}
+	if hebi8InboxAckSeq > 0 {
+		s.stageHebi8InboxAck(att.AttemptID, hebi8InboxAckSeq)
 	}
 	if s.bus != nil {
 		s.bus.bindAttemptSession(att.AttemptID, att.WBSessionID, att.TaskID)

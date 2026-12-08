@@ -220,19 +220,46 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
 - **交互式字节流平面（Terminal PTY Plane）**：由目标机器上的 `h8o-runner` 直接在当前会话隔离 `worktree_path` / 普通文件夹 `cwd` 下分配原生 PTY，经 Runner <-> Hub 二进制 WS 通道低延迟透传至前端按需展开的底部抽屉（默认收起，不挤占现行 v4 对话区、`RightCard` 与分屏子会话布局）。用于人手即时敲命令、跑单测、看实时日志。
 - **异步事件平面（`busd` Event Plane）**：用户在内嵌 Terminal 中启动的长耗时脚本、后台 dev server 监控或 Git hook，可通过一行 `h8o-busd say --to task:<id> "..."` 或 `h8o-busd ingest --topic ...` 将结构化结果投回会话信箱或 `news` 流——让「人手终端操作」与「Agent 异步感知唤醒」自然闭环。
 
-### 6.4 Wave 2 编排层：受控唤醒有向图、Fan-in Barrier、Review Gate 与外部门闩接入
+### 6.4 Wave 1–3 生产能力全景（已全量落地）
 
+在阶段二基础桥接之上，Orbit 已完成 Wave 1–3 全链路生产化收口（纯 Go `CGO_ENABLED=0`，SQLite 单写者 WAL + `BEGIN IMMEDIATE`，保持 `h8o mcp-serve` 严格 **12 个内置工具** 与 v4 前端布局零退化）：
+
+#### Wave 1：防环、信封、跨适配器增量上下文与断网补传
+- **不可伪造信封与 Hop-TTL 熔断**：所有经 Hub 代理进入 `busd` 的消息均由 Hub 权威注入 `meta.orbit_envelope`（`tier`、`role`、`project_id`、`trace_id`、`auto_hop_count`），Agent 无法伪造；`WakeClaimLoop` 在 `auto_hop_count >= 5` 时熔断拦截并将消息标记 `no_wake=true`（保留 `unread` 供人工核查，写入 `bus.alert` 事件），人类直发操作重置跳数为 `0`；单票反复 `nack` 超限后进入死信（`state='failed'`）解除队头阻塞。
+- **跨适配器 `<cross_adapter_delta>`**：同一 Task 切换底层执行器（如 `agy` → `codex` / `claude`）时，仅增量注入上次切换后新增的可见轮次与交付摘要，避免全量回灌烧穿上下文。
+- **静默广播与主人在线状态**：`@all` / `@alls` 扇出默认 `no_wake=true` 静默落箱（显式 `wake: true` 受目标数与权限门禁约束）；`workspace_presence` 表维护全局在线态（`online` / `busy` / `away` / `sleeping`），经 `GET/PUT /api/v1/bus/presence` 管理，并同步向 `workspace:presence` 主题写入零唤醒保留事件。
+- **Claim Check 按需拉全文与 Runner 断网补传**：单条直达消息超过 `1600` runes 或单票超过 `8000` runes 时，自动折叠并附带 `bus_read(msg_id=...)` 指针（支持按 `msg_id` 精确读全文且不误伤其余未读）；跨机 `h8o-runner` 侧内置 SQLite `bus_spool` 断网缓冲队列，Hub 断联恢复后按 `idempotency_key` 幂等补发，零消息丢失。
+
+#### Wave 2：受控唤醒有向图、Fan-in Barrier、Review Gate 与外部门闩
 - **受控单向唤醒有向图（`wakeup_edges`）与 `@root` 紧急直通环**：
   - `tasks` 表记录 `root_task_id`、`settle_policy`、`barrier_group`、`after_task_id`；`Hebi8` (`_pa`) 创建顶层项目会话时通过 `delegatedByTaskId` + `notifyUpstream: true` 登记 `kind='delegation'` 边（保持 `parent_task_id=""` 严守 v4 不变式），终态原子触发 1 次上游唤醒。
   - Agent 间直达消息与定时唤醒严格校验有向白名单（本人、`Hebi8`、直属父子、同父兄弟、或 `wakeup_edges` 中的有效边），越权跨任务返回 `403 ERR_WAKEUP_PATH_FORBIDDEN`。
   - 叶子子会话遇阻可用 `to="@root"` + `priority="urgent"` 0ms 穿透门闩直达 `root_task_id`（非叶子返回 `400 ERR_ROOT_LOOP_LEAF_ONLY`，非 `urgent` 返回 `400 ERR_ROOT_LOOP_REQUIRES_URGENT`），并自动幂等激活 `kind='root_return'` 双向边构成根⇄叶闭环；存在未解锁 `review_gate` 或活跃下游 `pipeline` 边时，普通优先级 `@parent` 消息自动附带 `no_wake=true` 静默落箱。
-  - 子会话支持 `after_task_id` 串行流水线（前置成功且门闩通过后压住前置单条父唤醒并携带交付物启动下游；前置失败/取消/升级时级联取消未启动的下游）。
+  - 子会话支持 `after_task_id` 串行/扇出流水线（前置成功且门闩通过后压住前置单条父唤醒并携带交付物启动下游；前置失败/取消/升级时级联取消未启动的下游）。
+  - **关键状态机护栏（R2 收口）**：
+    - `attempts.wave2_settled`（终态原子置 `0`，全部 Wave 2 编排持久化后置 `1`）由 `RecoverPendingWave2Work` 启动及巡检幂等补跑，彻底消除终态提交后进程重启的丢失窗口；
+    - 人类 Steer 换轮过渡窗口（`active_attempt_id != ''`、`pending_steer_input_id != ''` 或 `pending_queue_drain == 1`）内严禁级联取消下游流水线任务；
+    - 归档尚未启动（`state='queued'`、0 次 Attempt）且含有效 `pipeline` 入边的任务时，同事务将其置为 `cancelled`，防止后续 `Unarchive` 留下无入边僵尸任务卡死 Barrier；
+    - 扇出流水线（`A -> B` 且 `A -> C`）单个下游启动失败时，在失败写事务内为该下游自身写入持久化 `child_parent_notifications`（`pipeline_start_failed:<childTaskID>`），独立上报父会话且耐受 `needs_verification` 延迟投递；
+    - 增量迁移列索引（`bus_delivered`、`pending_step`、`wave2_settled`）严格在 `ensureColumnTx` / 表结构迁移完成后创建，保障旧库平滑零报错升级。
 - **同批并行子会话 Fan-in Barrier**：
   - Agent 派发子会话默认 `settle_policy="barrier"`（`barrier_group` 默认为派发回合 `delegated_by_attempt_id`），人手 REST 默认 `immediate`。
   - `ProcessPendingChildNotifications` 在全部同组兄弟收敛或任一兄弟失败/需核对/审查升级时，将已就绪子会话结果合并为单条 `TriggerChildResult` 回传并在同一写事务内原子确认整批 `child_parent_notifications`。
 - **Hub 托管 `Worker ⇄ Reviewer` 有界门闩环（`task_review_gates`）**：
   - 子会话可声明 `reviewGate`（`adapter`/`model`/`effort`/`rubric`/`maxRounds`，默认 2 轮、上限 3 轮），由 Hub 状态机在同父下派生/复用深度为 1 的兄弟 `reviewer`（`notify_parent=false`），通过 `<review_verdict status="approved|changes_requested">` 驱动零父唤醒自修订、通过解锁（发 `review:<workerTaskId>=approved` 事实信号）或超轮熔断升级。
+  - `task_review_gates` 通过 `pending_step`、`revise_input_id` 与 `revise_attempt_id` 精确绑定第 2+ 轮修订对应的预期输入/Attempt（在排队消费、回合内 `bus_read` 销队或 Steer 接替时同步更新），避免被修订入队前已在跑的旧人工追问 Attempt 抢先消耗审查轮次。
 - **`spawn:<projectId>`、`WakeGate` 与 HMAC Webhook 接入**：
-  - `WakeClaimLoop` 原生处理虚拟信箱 `spawn:<projectId>`，按 `idempotencyKey="bus_wake:<ticketId>"` 原子创建全新顶层项目会话（严禁 `ssh_deploy`）。
+  - `WakeClaimLoop` 原生处理虚拟信箱 `spawn:<projectId>`，按 `idempotencyKey="bus_wake:<ticketId>:m:<msgId>"`（或 `:f:<itemSeq>`）逐条原子创建全新顶层项目会话（严禁 `ssh_deploy`）；当正文超过 `64 KiB` 时，先将 100% 未截断原文持久化到 `<DataDir>/blobs/<aa>/<bb>/<sha256>` 并登记 `delivery_blobs`，在截断到 `64 KiB` 的 `Goal` 尾部显式附上磁盘路径与 `/api/blobs/<sha256>` 指针，零静默丢尾。
   - `wake_gates` 支持多事实联合门闩（`task:<taskId>=<state>`、`review:<workerTaskId>=approved`、手动/事件/Webhook 信号）与 `not_during_presence` 联动，人回在线（`PUT /api/v1/bus/presence`）时自动重估触发。
   - `POST /api/hooks/{source}` 提供免会话 Cookie 的窄入口 Webhook，强校验 `X-Orbit-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256（`401 ERR_WEBHOOK_SIGNATURE`，body 上限 `2 MiB`），支持 `inbox`（零唤醒写主题 + 游标积攒）与 `immediate`（直达目标会话或 `spawn:<projectId>`），管理接口 `GET /api/v1/bus/webhooks` 永不回显明文密钥。
+
+#### Wave 3：`Hebi8` 人类隐式参与订阅 Inbox 与全表无损主备交接
+- **隐式参与登记（`human_participated_tasks`）与零空醒原则**：
+  - 凡人类亲自参与过的非 `_pa` 会话——包括① 人类创建的全部顶层会话；② 人类亲自回复 / 排队 / 编辑排队 / Steer / 审批 / 批注 / 消息板发言过的任意子会话（`parent_task_id != ""`）——在同一写事务内自动幂等登记进 `human_participated_tasks`；由父 Agent 自主派生且人类从未亲自交互过的纯后台子会话不自动塞入，保持高信噪比。
+  - 全程严守 **`wake_mode = "never"`**：已登记任务产生关键跃迁（`attempt.finished`、`delivery.published`、`approval.requested`、`task.blocked`、`task.cancelled`）时原子推进 `last_event_seq` 与紧凑 `last_summary`，并在 `BusBridge` 启用时以 `suppress_wake: true` 镜像写入 `busd` 主题 `hebi8:inbox`（自动为 `Hebi8` 主信箱维护 `wake_mode="never"` 订阅），**0 空醒、0 偷跑额度**；任务归档/恢复/删除同步维护 `active` 与行清理。
+- **API、CLI 与低开销 `<hebi8_participated_inbox>` 注入**：
+  - `GetHebi8ActivitySummary` 直接融合 `human_participated_tasks` 未消化计数（兼容存量库），无缝驱动前端既有「快速汇总」按需建议条（0 前端布局改动），且严守 `Hebi8` 永不挂载子会话（`parent_task_id == ""`）。
+  - 提供认证接口 `GET /api/hebi8/inbox`（`?all=1` 可含已确认项，按需审批 > 阻塞/失败 > 待核对 > 运行中 > 待评审排序）、`POST /api/hebi8/inbox/ack`（支持 `upToSeq` / `taskIds`）与终端命令 `h8o hebi8 inbox [--ack] [--all] [--up-to-seq <seq>] [--task <id>] [--json]`。
+  - 人类在 `Hebi8` 发起非 rollover / 非斜杠对话时，`decorateAttemptPromptWithMeta` 增量注入硬上限 `<= 2400` runes 的 `<hebi8_participated_inbox>` 摘要（超额附带 `h8o hebi8 inbox` 提示），**仅在该 `Hebi8` Attempt 实际进入 `running`（或直接 `succeeded`）时**原子将水位确认至 `MIN(last_event_seq, H)` 并同步推进 `busd` `hebi8:inbox` 游标；若并发产生 `H+1` 新事件，或该回合未跑起前失败，未读状态完整保留绝不误吞。
+- **全表无损主备交接核验（`internal/handover`）**：
+  - `handover.Bundle`（`VACUUM INTO` `orbit.sqlite` + 围栏冻结流式拉取 `busd/bus.db` + `blobs/` 等目录）→ `handover.Extract` → `handover.Configure`（自动重定位 `delivery_blobs.storage_path` 等路径并保留 `busBin` 等本地运行配置）→ 目标 Hub `store.Open` + `StartMaintenance` 全链路无损保留全部 6 张 Wave 1–3 表（`workspace_presence`、`wakeup_edges`、`task_review_gates`、`wake_gates`、`webhook_sources`、`human_participated_tasks`）及 `bus.db`（`no_wake` 消息、`schedules`、`subscriptions`），并在目标 Hub 启动后自动恢复投递未完成的 `wakeup_edges`、`wake_gates` 与未结算 `attempts`。
