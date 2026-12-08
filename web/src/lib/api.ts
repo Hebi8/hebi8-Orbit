@@ -59,6 +59,7 @@ import type {
   MachineAgentActionResponse,
   MachineQuotasResponse,
   MachineView,
+  RefreshMachineQuotasRequest,
   NetworkDiscoverResponse,
   NetworkSettingsView,
   PABriefRequest,
@@ -778,10 +779,13 @@ export const api = {
     });
   },
 
-  refreshMachineQuotas(machineId: string): Promise<MachineQuotasResponse> {
+  refreshMachineQuotas(
+    machineId: string,
+    body: RefreshMachineQuotasRequest = {},
+  ): Promise<MachineQuotasResponse> {
     return apiFetch<MachineQuotasResponse>(`/api/machines/${enc(machineId)}/quotas/refresh`, {
       method: 'POST',
-      json: {},
+      json: body,
     });
   },
 

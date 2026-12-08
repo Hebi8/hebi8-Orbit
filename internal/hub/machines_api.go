@@ -467,8 +467,11 @@ func (s *Server) handleProbeMachineAgents(w http.ResponseWriter, r *http.Request
 	}
 	quotas := decodeQuotasFromRPC(res.Data)
 	if len(quotas) > 0 {
-		if ev, err := s.store.SaveMachineAgentQuotas(r.Context(), machineID, quotas); err == nil && ev != nil {
-			s.broker.Broadcast(*ev)
+		if merged, ev, err := s.store.SaveMachineAgentQuotas(r.Context(), machineID, quotas); err == nil {
+			quotas = merged
+			if ev != nil {
+				s.broker.Broadcast(*ev)
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, protocol.MachineAgentActionResponse{
@@ -487,6 +490,18 @@ func (s *Server) handleRefreshMachineQuotas(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusNotFound, "ERR_MACHINE_NOT_FOUND", "machine not found")
 		return
 	}
+	var req protocol.RefreshMachineQuotasRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+			return
+		}
+	}
+	adp := protocol.Adapter(strings.TrimSpace(string(req.Adapter)))
+	if adp != "" && !protocol.SessionAdapter(adp).IsValid() {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ADAPTER", "unsupported adapter")
+		return
+	}
 	if !s.runners.IsConnected(machineID) {
 		writeAPIError(w, http.StatusServiceUnavailable, "ERR_MACHINE_OFFLINE", "machine runner is not connected")
 		return
@@ -495,7 +510,15 @@ func (s *Server) handleRefreshMachineQuotas(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusNotImplemented, "ERR_CAPABILITY_UNSUPPORTED", "runner version does not support quota probing")
 		return
 	}
-	res, err := s.runners.CallRPC(r.Context(), machineID, "probe_quotas", map[string]any{"force": true}, 25*time.Second)
+	force := true
+	if req.Force != nil {
+		force = *req.Force
+	}
+	rpcArgs := map[string]any{"force": force}
+	if adp != "" {
+		rpcArgs["adapter"] = string(adp)
+	}
+	res, err := s.runners.CallRPC(r.Context(), machineID, "probe_quotas", rpcArgs, 25*time.Second)
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_RPC", err.Error())
 		return
@@ -508,8 +531,11 @@ func (s *Server) handleRefreshMachineQuotas(w http.ResponseWriter, r *http.Reque
 	if quotas == nil {
 		quotas = []protocol.AgentQuotaSnapshot{}
 	}
-	if ev, err := s.store.SaveMachineAgentQuotas(r.Context(), machineID, quotas); err == nil && ev != nil {
-		s.broker.Broadcast(*ev)
+	if merged, ev, err := s.store.SaveMachineAgentQuotas(r.Context(), machineID, quotas); err == nil {
+		quotas = merged
+		if ev != nil {
+			s.broker.Broadcast(*ev)
+		}
 	}
 	writeJSON(w, http.StatusOK, protocol.MachineQuotasResponse{
 		MachineID:   machineID,

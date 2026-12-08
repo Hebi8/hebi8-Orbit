@@ -1270,6 +1270,12 @@ type MachineAgentActionResponse struct {
 	AgentQuotas []AgentQuotaSnapshot `json:"agentQuotas,omitempty"`
 }
 
+// RefreshMachineQuotasRequest optionally scopes a quota refresh to a single session adapter and/or force flag.
+type RefreshMachineQuotasRequest struct {
+	Adapter SessionAdapter `json:"adapter,omitempty"`
+	Force   *bool          `json:"force,omitempty"`
+}
+
 // MachineQuotasResponse is returned by POST /api/machines/{machineId}/quotas/refresh.
 type MachineQuotasResponse struct {
 	MachineID   string               `json:"machineId"`

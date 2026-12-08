@@ -14,6 +14,7 @@ import type {
   PendingInput,
   ProjectView,
   QuotaWindow,
+  RefreshMachineQuotasRequest,
   SessionAdapter,
   TaskSummary,
 } from '../generated/protocol';
@@ -282,7 +283,17 @@ function LodyTelemetryControl({
   const [refreshingQuota, setRefreshingQuota] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const lastAutoRefreshKeyRef = useRef<string | null>(null);
   const close = useCallback(() => setOpen(false), []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const popStyle = useAnchoredPopover({
     open,
@@ -301,19 +312,56 @@ function LodyTelemetryControl({
     [machines, machineId, adapter, model],
   );
 
-  const handleRefreshQuota = async () => {
-    if (!quota.machineId || !quota.machineOnline || !quota.canRefresh || refreshingQuota) return;
-    setRefreshingQuota(true);
-    try {
-      await api.refreshMachineQuotas(quota.machineId);
-      void qc.invalidateQueries({ queryKey: ['bootstrap'] });
-      void qc.invalidateQueries({ queryKey: ['machines'] });
-    } catch (e) {
-      toast(errMsg(e), 'err');
-    } finally {
-      setRefreshingQuota(false);
+  const targetAdapter = useMemo<SessionAdapter | ''>(() => {
+    const cand = (quota.adapter || adapter || '').trim();
+    return (SessionAdapterValues as readonly string[]).includes(cand) ? (cand as SessionAdapter) : '';
+  }, [adapter, quota.adapter]);
+
+  const runRefreshQuota = useCallback(
+    async (silent: boolean) => {
+      if (!quota.machineId || !quota.machineOnline || !quota.canRefresh) return;
+      const reqKey = `${quota.machineId}:${targetAdapter || '*'}`;
+      if (inFlightKeysRef.current.has(reqKey)) return;
+      inFlightKeysRef.current.add(reqKey);
+      if (mountedRef.current) {
+        setRefreshingQuota(true);
+      }
+      try {
+        const body: RefreshMachineQuotasRequest = targetAdapter ? { adapter: targetAdapter } : {};
+        await api.refreshMachineQuotas(quota.machineId, body);
+        void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+        void qc.invalidateQueries({ queryKey: ['machines'] });
+      } catch (e) {
+        if (!silent) {
+          toast(errMsg(e), 'err');
+        }
+      } finally {
+        inFlightKeysRef.current.delete(reqKey);
+        if (mountedRef.current) {
+          setRefreshingQuota(inFlightKeysRef.current.size > 0);
+        }
+      }
+    },
+    [qc, quota.canRefresh, quota.machineId, quota.machineOnline, targetAdapter],
+  );
+
+  useEffect(() => {
+    if (!open) {
+      lastAutoRefreshKeyRef.current = null;
+      return;
     }
-  };
+    if (!targetAdapter || !quota.machineId || !quota.machineOnline || !quota.canRefresh) {
+      return;
+    }
+    const autoKey = `${quota.machineId}:${targetAdapter}`;
+    if (lastAutoRefreshKeyRef.current === autoKey) {
+      return;
+    }
+    lastAutoRefreshKeyRef.current = autoKey;
+    void runRefreshQuota(true);
+  }, [open, quota.canRefresh, quota.machineId, quota.machineOnline, runRefreshQuota, targetAdapter]);
+
+  const handleRefreshQuota = () => runRefreshQuota(false);
 
   const hasContext = !!contextUsage && contextUsage.size > 0;
   const ctxPct = hasContext

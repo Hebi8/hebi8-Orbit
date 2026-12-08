@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -191,12 +192,13 @@ type Runner struct {
 	onBeforeSweepIdleCloseHook func() // optional test seam for deterministic sweep idle-close race testing
 	onBeforeSweepCloseHook     func() // optional test seam for deterministic sweep race testing
 	supportedAdps  []protocol.Adapter
-	agentMgr       *AgentManager
-	quotaCollector *QuotaCollector
-	agentAuth      *AgentAuthManager
-	quotaRefreshMu sync.Mutex
-	lastPostQuota  time.Time
-	coalescer      *ChunkCoalescer
+	agentMgr               *AgentManager
+	quotaCollector         *QuotaCollector
+	agentAuth              *AgentAuthManager
+	quotaRefreshMu         sync.Mutex
+	initialQuotaOnce       sync.Once
+	lastPostQuotaByAdapter map[protocol.Adapter]time.Time
+	coalescer              *ChunkCoalescer
 	sockSrv        *localSocketServer
 	httpClient     *http.Client
 	deliverMu      sync.Mutex
@@ -215,11 +217,12 @@ type Runner struct {
 	reservedWorkers   int                                   // S1: atomic hard-cap reservation for global MaxLiveWorkers
 	reservedByAdapter map[protocol.Adapter]int
 
-	connMu   sync.Mutex
-	wsConn   *websocket.Conn
-	wsSendCh chan []byte
-	wsDone   chan struct{}
-	hbPeriod time.Duration
+	connMu             sync.Mutex
+	wsConn             *websocket.Conn
+	wsSendCh           chan []byte
+	wsDone             chan struct{}
+	hbPeriod           time.Duration
+	lastReportedProbes []protocol.AgentProbe
 
 	outboxWakeCh chan struct{}
 	runCtx       context.Context
@@ -339,10 +342,11 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		driverBins:        map[protocol.Adapter]string{},
 		driverStarted:     map[protocol.Adapter]bool{},
 		supportedAdps:     append([]protocol.Adapter(nil), cfg.SupportedAdapters...),
-		agentMgr:          cfg.AgentManager,
-		quotaCollector:    qc,
-		agentAuth:         cfg.AgentAuth,
-		httpClient:        &http.Client{Timeout: 30 * time.Second},
+		agentMgr:               cfg.AgentManager,
+		quotaCollector:         qc,
+		agentAuth:              cfg.AgentAuth,
+		lastPostQuotaByAdapter: map[protocol.Adapter]time.Time{},
+		httpClient:             &http.Client{Timeout: 30 * time.Second},
 		sessions:          map[string]*sessionSlot{},
 		slotMeta:          map[string]liveSlotMeta{},
 		attempts:          map[string]*attemptContext{},
@@ -6010,21 +6014,24 @@ func (r *Runner) completeInMemoryFinalize(att *attemptContext, terminalState pro
 	r.sweepRetiredDrivers()
 
 	if r.quotaCollector != nil && r.runCtx != nil && r.runCtx.Err() == nil {
-		r.quotaRefreshMu.Lock()
-		now := time.Now()
-		shouldRefresh := now.Sub(r.lastPostQuota) >= 30*time.Second
-		if shouldRefresh {
-			r.lastPostQuota = now
-		}
-		r.quotaRefreshMu.Unlock()
-		if shouldRefresh {
-			r.wg.Add(1)
-			go func() {
-				defer r.wg.Done()
-				qctx, qcancel := context.WithTimeout(r.runCtx, 20*time.Second)
-				defer qcancel()
-				r.refreshAndReportQuotas(qctx, true)
-			}()
+		adp := att.dispatch.Adapter
+		if slices.Contains(protocol.Phase1ImplementedSessionAdapters, adp) {
+			r.quotaRefreshMu.Lock()
+			now := time.Now()
+			shouldRefresh := now.Sub(r.lastPostQuotaByAdapter[adp]) >= 30*time.Second
+			if shouldRefresh {
+				r.lastPostQuotaByAdapter[adp] = now
+			}
+			r.quotaRefreshMu.Unlock()
+			if shouldRefresh {
+				r.wg.Add(1)
+				go func(target protocol.Adapter) {
+					defer r.wg.Done()
+					qctx, qcancel := context.WithTimeout(r.runCtx, 20*time.Second)
+					defer qcancel()
+					r.refreshAndReportAdapterQuota(qctx, target, true)
+				}(adp)
+			}
 		}
 	}
 }
@@ -6406,6 +6413,7 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	r.wsConn = conn
 	r.wsSendCh = sendCh
 	r.wsDone = doneCh
+	r.lastReportedProbes = append([]protocol.AgentProbe(nil), hello.AgentProbes...)
 	if welcome.HeartbeatIntervalMs > 0 {
 		r.hbPeriod = time.Duration(welcome.HeartbeatIntervalMs) * time.Millisecond
 	}
@@ -6417,6 +6425,7 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 			r.wsConn = nil
 			r.wsSendCh = nil
 			r.wsDone = nil
+			r.lastReportedProbes = nil
 		}
 		r.connMu.Unlock()
 		close(doneCh)
@@ -6488,34 +6497,35 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 					}
 					if probes, rev, fresh := r.agentMgr.ProbeAllWithRev(connCtx); fresh {
 						r.syncDriversFromAgentManager(probes)
-						r.sendAgentsReport(probes, rev)
+						_ = r.sendAgentsReport(probes, rev)
 					}
 				case <-ticker.C:
 					if probes, rev, fresh := r.agentMgr.ProbeAllWithRev(connCtx); fresh {
 						r.syncDriversFromAgentManager(probes)
-						r.sendAgentsReport(probes, rev)
+						if !probesSemanticallyEqual(r.getLastReportedProbes(), probes) {
+							_ = r.sendAgentsReport(probes, rev)
+						}
 					}
 				}
 			}
 		}()
 	}
 	if r.quotaCollector != nil {
-		ioWG.Add(1)
-		go func() {
-			defer ioWG.Done()
-			// Non-blocking startup quota collection + periodic refresh every 3 minutes.
-			r.refreshAndReportQuotas(connCtx, false)
-			ticker := time.NewTicker(3 * time.Minute)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-connCtx.Done():
-					return
-				case <-ticker.C:
-					r.refreshAndReportQuotas(connCtx, true)
-				}
-			}
-		}()
+		if curQuotas := r.quotaCollector.Snapshot(); len(curQuotas) > 0 && !reflect.DeepEqual(curQuotas, hello.AgentQuotas) {
+			r.sendQuotasReport(curQuotas)
+		}
+		if r.runCtx != nil && r.runCtx.Err() == nil {
+			r.initialQuotaOnce.Do(func() {
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					// Collect baseline quotas once under the Runner lifetime context so WS flaps never abort or repeat startup spawns.
+					qctx, qcancel := context.WithTimeout(r.runCtx, 25*time.Second)
+					defer qcancel()
+					r.refreshAndReportQuotas(qctx, false)
+				}()
+			})
+		}
 	}
 	// Write pump
 	ioWG.Add(1)
@@ -6792,16 +6802,28 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	}
 }
 
-func (r *Runner) sendAgentsReport(probes []protocol.AgentProbe, configRev int64) {
+func (r *Runner) getLastReportedProbes() []protocol.AgentProbe {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	return append([]protocol.AgentProbe(nil), r.lastReportedProbes...)
+}
+
+func (r *Runner) sendAgentsReport(probes []protocol.AgentProbe, configRev int64) error {
 	if r.agentMgr == nil {
-		return
+		return nil
 	}
-	_ = r.sendWSJSON(protocol.RunnerAgentsReportFrame{
+	err := r.sendWSJSON(protocol.RunnerAgentsReportFrame{
 		Type:      protocol.RunnerMsgAgentsReport,
 		MachineID: r.cfg.MachineID,
 		ConfigRev: configRev,
 		Agents:    probes,
 	})
+	if err == nil {
+		r.connMu.Lock()
+		r.lastReportedProbes = append([]protocol.AgentProbe(nil), probes...)
+		r.connMu.Unlock()
+	}
+	return err
 }
 
 func (r *Runner) sendQuotasReport(quotas []protocol.AgentQuotaSnapshot) {
@@ -6830,24 +6852,37 @@ func (r *Runner) reprobeAdapterAfterAuth(ctx context.Context, adp protocol.Adapt
 	if r.agentMgr == nil {
 		return protocol.AgentProbe{}, false
 	}
-	// Important #3: Re-probe against the latest ConfigRev; if Hub pushed a config change mid-probe,
-	// re-run against the newer revision so authenticated is never decided from a stale config snapshot.
+	// Re-probe against an exact (ConfigRev, cacheEpoch); if Hub pushed a config change or a concurrent
+	// manual probe invalidated the epoch mid-probe, retry so auth is never decided from a stale snapshot.
 	for attempt := 0; attempt < 3; attempt++ {
 		if ctx.Err() != nil {
 			return protocol.AgentProbe{}, false
 		}
-		rev := r.agentMgr.ConfigRev()
-		r.agentMgr.ClearCapCache(adp)
-		probe := r.agentMgr.probeOneForRev(ctx, adp, rev)
-		if r.agentMgr.ConfigRev() != rev {
+		probe, rev, committed := r.agentMgr.ReprobeOneFresh(ctx, adp)
+		if !committed || r.agentMgr.ConfigRev() != rev {
 			continue
 		}
 		probes := r.agentMgr.SnapshotProbes()
 		r.syncDriversFromAgentManager(probes)
-		r.sendAgentsReport(probes, rev)
+		_ = r.sendAgentsReport(probes, rev)
 		return probe, true
 	}
 	return protocol.AgentProbe{}, false
+}
+
+func probesSemanticallyEqual(a, b []protocol.AgentProbe) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		x.ProbedAt = 0
+		y.ProbedAt = 0
+		if !reflect.DeepEqual(x, y) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Runner) refreshAndReportQuotas(ctx context.Context, force bool) []protocol.AgentQuotaSnapshot {
@@ -6856,6 +6891,18 @@ func (r *Runner) refreshAndReportQuotas(ctx context.Context, force bool) []proto
 	}
 	quotas := r.quotaCollector.CollectAll(ctx, protocol.Phase1ImplementedSessionAdapters, force)
 	if ctx.Err() == nil && len(quotas) > 0 {
+		r.sendQuotasReport(quotas)
+	}
+	return quotas
+}
+
+func (r *Runner) refreshAndReportAdapterQuota(ctx context.Context, adp protocol.Adapter, force bool) []protocol.AgentQuotaSnapshot {
+	if r.quotaCollector == nil {
+		return nil
+	}
+	snap := r.quotaCollector.CollectOne(ctx, adp, force)
+	quotas := []protocol.AgentQuotaSnapshot{snap}
+	if ctx.Err() == nil {
 		r.sendQuotasReport(quotas)
 	}
 	return quotas
@@ -6884,6 +6931,7 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 		if r.agentMgr == nil {
 			res.Error = "agent manager not enabled"
 		} else {
+			r.agentMgr.ClearAllCapCache()
 			probes, rev, fresh := r.agentMgr.ProbeAllWithRev(ctx)
 			if fresh {
 				r.syncDriversFromAgentManager(probes)
@@ -6915,13 +6963,24 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 		if v, ok := req.Args["force"].(bool); ok {
 			force = v
 		}
+		adpRaw, _ := req.Args["adapter"].(string)
+		adp := protocol.Adapter(strings.TrimSpace(adpRaw))
+		if adp != "" && !slices.Contains(protocol.Phase1ImplementedSessionAdapters, adp) {
+			res.Error = fmt.Sprintf("unsupported adapter %q", adp)
+			break
+		}
 		if r.quotaCollector == nil {
 			res.OK = true
 			res.Data = map[string]any{"agentQuotas": []protocol.AgentQuotaSnapshot{}}
 		} else {
 			// Return fresh snapshots directly in the RPC response; Hub persists & broadcasts once
 			// without a redundant runner.quotas_report push.
-			quotas := r.quotaCollector.CollectAll(ctx, protocol.Phase1ImplementedSessionAdapters, force)
+			var quotas []protocol.AgentQuotaSnapshot
+			if adp != "" {
+				quotas = []protocol.AgentQuotaSnapshot{r.quotaCollector.CollectOne(ctx, adp, force)}
+			} else {
+				quotas = r.quotaCollector.CollectAll(ctx, protocol.Phase1ImplementedSessionAdapters, force)
+			}
 			if quotas == nil {
 				quotas = []protocol.AgentQuotaSnapshot{}
 			}

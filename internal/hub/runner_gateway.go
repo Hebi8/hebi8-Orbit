@@ -815,7 +815,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		if err := json.Unmarshal(data, &rep); err != nil {
 			return
 		}
-		if ev, err := s.store.SaveMachineAgentQuotas(ctx, rc.machineID, rep.Quotas); err == nil && ev != nil {
+		if _, ev, err := s.store.SaveMachineAgentQuotas(ctx, rc.machineID, rep.Quotas); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
 

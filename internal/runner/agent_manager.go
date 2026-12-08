@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -29,9 +30,13 @@ type AgentManagerConfig struct {
 	RunnerVersion string
 	FlagBins      map[protocol.Adapter]string
 	FileConfigs   map[protocol.Adapter]protocol.AdapterConfig
+	NowFn         func() time.Time
 }
 
 type cachedAgentCaps struct {
+	state         protocol.AgentState
+	hintCode      string
+	bridgeVersion string
 	commands      []protocol.AgentSlashCommand
 	models        []string
 	defaultModel  string
@@ -43,7 +48,7 @@ type cachedAgentCaps struct {
 	authChecked   bool
 	needsLogin    bool
 	detail        string
-	cachedAt      time.Time
+	probedAt      int64
 }
 
 // AgentManager discovers, probes, tests, installs pinned bridges for, and constructs ACP drivers.
@@ -56,6 +61,7 @@ type AgentManager struct {
 	hubConfigs map[string]protocol.RunnerAgentConfig
 	probes     map[protocol.Adapter]protocol.AgentProbe
 	capCache   map[string]cachedAgentCaps
+	cacheEpoch map[protocol.Adapter]uint64
 	installMu  sync.Mutex
 }
 
@@ -80,6 +86,7 @@ func NewAgentManager(cfg AgentManagerConfig) *AgentManager {
 		hubConfigs: map[string]protocol.RunnerAgentConfig{},
 		probes:     map[protocol.Adapter]protocol.AgentProbe{},
 		capCache:   map[string]cachedAgentCaps{},
+		cacheEpoch: map[protocol.Adapter]uint64{},
 	}
 }
 
@@ -139,6 +146,13 @@ func (m *AgentManager) ApplyHubConfig(cfg protocol.RunnerConfigPayload) (bool, i
 	for k, v := range cfg.Agents {
 		next[k] = v
 	}
+	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
+		oldCfg := m.hubConfigs[string(adp)]
+		newCfg := next[string(adp)]
+		if !reflect.DeepEqual(oldCfg, newCfg) {
+			m.clearAdapterCapCacheLocked(adp)
+		}
+	}
 	m.hubConfigs = next
 	return true, m.configRev
 }
@@ -170,39 +184,164 @@ func (m *AgentManager) ProbeAll(ctx context.Context) []protocol.AgentProbe {
 	return probes
 }
 
-// ProbeAllWithRev probes all adapters bound to the current configRev; if a newer configRev
-// supersedes this run before completion, stale results are discarded and fresh=false is returned.
+// ProbeAllWithRev probes all adapters bound to the current configRev and per-adapter cache epochs;
+// if configRev or any adapter's cache epoch advances before all probes finish, stale batch results
+// are discarded and fresh=false is returned.
 func (m *AgentManager) ProbeAllWithRev(ctx context.Context) (probes []protocol.AgentProbe, probedRev int64, fresh bool) {
-	probedRev = m.ConfigRev()
 	adapters := protocol.Phase1ImplementedSessionAdapters
+	startEpochs := make([]uint64, len(adapters))
+	m.mu.RLock()
+	probedRev = m.configRev
+	for i, adp := range adapters {
+		startEpochs[i] = m.cacheEpoch[adp]
+	}
+	m.mu.RUnlock()
+
 	results := make([]protocol.AgentProbe, len(adapters))
+	committed := make([]bool, len(adapters))
 	var wg sync.WaitGroup
 	for i, adp := range adapters {
 		wg.Add(1)
-		go func(idx int, a protocol.Adapter) {
+		go func(idx int, a protocol.Adapter, ep uint64) {
 			defer wg.Done()
-			results[idx] = m.probeOneForRev(ctx, a, probedRev)
-		}(i, adp)
+			p, _, _, ok := m.probeOneForRevWithEpoch(ctx, a, probedRev, ep)
+			results[idx] = p
+			committed[idx] = ok
+		}(i, adp, startEpochs[i])
 	}
 	wg.Wait()
-	if ctx.Err() != nil || m.ConfigRev() != probedRev {
+	if ctx.Err() != nil {
+		return nil, probedRev, false
+	}
+	m.mu.RLock()
+	valid := m.configRev == probedRev
+	if valid {
+		for i, adp := range adapters {
+			if !committed[i] || m.cacheEpoch[adp] != startEpochs[i] {
+				valid = false
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if !valid {
 		return nil, probedRev, false
 	}
 	return results, probedRev, true
 }
 
-// ProbeOne inspects one adapter: enabled state, binary resolution, main CLI presence, and ACP initialize.
+// ProbeOne runs an explicit live single-adapter probe (clearing any cached probe result for adp first).
 func (m *AgentManager) ProbeOne(ctx context.Context, adp protocol.Adapter) protocol.AgentProbe {
-	return m.probeOneForRev(ctx, adp, m.ConfigRev())
+	p, _, _ := m.ReprobeOneFresh(ctx, adp)
+	return p
+}
+
+// ReprobeOneFresh atomically invalidates adp's cache, runs a live probe bound to that exact (configRev, cacheEpoch),
+// and reports committed=true only if neither configRev nor adp's cacheEpoch was superseded mid-probe.
+func (m *AgentManager) ReprobeOneFresh(ctx context.Context, adp protocol.Adapter) (protocol.AgentProbe, int64, bool) {
+	m.mu.Lock()
+	m.clearAdapterCapCacheLocked(adp)
+	rev := m.configRev
+	ep := m.cacheEpoch[adp]
+	m.mu.Unlock()
+	p, _, _, committed := m.probeOneForRevWithEpoch(ctx, adp, rev, ep)
+	return p, rev, committed
 }
 
 func (m *AgentManager) probeOneForRev(ctx context.Context, adp protocol.Adapter, expectedRev int64) protocol.AgentProbe {
-	probe, _, _ := m.probeOneForRevWithKey(ctx, adp, expectedRev)
+	m.mu.RLock()
+	ep := m.cacheEpoch[adp]
+	m.mu.RUnlock()
+	probe, _, _, _ := m.probeOneForRevWithEpoch(ctx, adp, expectedRev, ep)
 	return probe
 }
 
+func (m *AgentManager) now() time.Time {
+	if m != nil && m.cfg.NowFn != nil {
+		return m.cfg.NowFn()
+	}
+	return time.Now()
+}
+
+func cloneCachedAgentCaps(in cachedAgentCaps) cachedAgentCaps {
+	out := in
+	out.commands = append([]protocol.AgentSlashCommand(nil), in.commands...)
+	out.models = append([]string(nil), in.models...)
+	out.modes = append([]protocol.AgentModeOption(nil), in.modes...)
+	out.efforts = append([]string(nil), in.efforts...)
+	return out
+}
+
+func applyCachedCapsToProbe(adp protocol.Adapter, probe *protocol.AgentProbe, caps cachedAgentCaps) {
+	probe.BridgeVersion = caps.bridgeVersion
+	probe.Models = append([]string(nil), caps.models...)
+	probe.Commands = append([]protocol.AgentSlashCommand(nil), caps.commands...)
+	state := caps.state
+	if state == "" {
+		if caps.needsLogin {
+			state = protocol.AgentStateNeedsLogin
+		} else {
+			state = protocol.AgentStateReady
+		}
+	}
+	if state == protocol.AgentStateReady && !caps.needsLogin {
+		probe.Modes = modesForAdapter(adp, caps.modes)
+	}
+	probe.DefaultMode = caps.defaultMode
+	probe.ModeViaLegacy = caps.modeViaLegacy
+	probe.Efforts = append([]string(nil), caps.efforts...)
+	probe.DefaultEffort = caps.defaultEffort
+	probe.AuthChecked = caps.authChecked
+	if probe.DefaultModel == "" && caps.defaultModel != "" {
+		probe.DefaultModel = caps.defaultModel
+	}
+	probe.State = state
+	probe.HintCode = caps.hintCode
+	probe.Detail = caps.detail
+	if caps.probedAt > 0 {
+		probe.ProbedAt = caps.probedAt
+	}
+}
+
+func (m *AgentManager) clearAdapterCapCacheLocked(adp protocol.Adapter) {
+	if m.cacheEpoch == nil {
+		m.cacheEpoch = map[protocol.Adapter]uint64{}
+	}
+	m.cacheEpoch[adp]++
+	prefix := string(adp) + "\x00"
+	for k := range m.capCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.capCache, k)
+		}
+	}
+}
+
+func (m *AgentManager) storeCachedCapsLocked(adp protocol.Adapter, capKey string, expectedEpoch uint64, caps cachedAgentCaps) {
+	if m.cacheEpoch[adp] != expectedEpoch {
+		return
+	}
+	if m.capCache == nil {
+		m.capCache = map[string]cachedAgentCaps{}
+	}
+	prefix := string(adp) + "\x00"
+	for k := range m.capCache {
+		if k != capKey && strings.HasPrefix(k, prefix) {
+			delete(m.capCache, k)
+		}
+	}
+	m.capCache[capKey] = cloneCachedAgentCaps(caps)
+}
+
 func (m *AgentManager) probeOneForRevWithKey(ctx context.Context, adp protocol.Adapter, expectedRev int64) (protocol.AgentProbe, string, bool) {
-	now := time.Now().UnixMilli()
+	m.mu.RLock()
+	startEpoch := m.cacheEpoch[adp]
+	m.mu.RUnlock()
+	p, k, ok, _ := m.probeOneForRevWithEpoch(ctx, adp, expectedRev, startEpoch)
+	return p, k, ok
+}
+
+func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol.Adapter, expectedRev int64, startEpoch uint64) (protocol.AgentProbe, string, bool, bool) {
+	now := m.now().UnixMilli()
 	m.mu.RLock()
 	hubCfg := m.hubConfigs[string(adp)]
 	prev := m.probes[adp]
@@ -228,8 +367,8 @@ func (m *AgentManager) probeOneForRevWithKey(ctx context.Context, adp protocol.A
 	if !enabled {
 		probe.State = protocol.AgentStateDisabled
 		probe.Source = "settings"
-		m.storeProbeIfRev(adp, probe, expectedRev)
-		return probe, "", false
+		probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
+		return probe, "", false, committed
 	}
 
 	binPath, args, source, explicitMissing := m.resolveBridgeBinary(adp, hubCfg)
@@ -250,24 +389,25 @@ func (m *AgentManager) probeOneForRevWithKey(ctx context.Context, adp protocol.A
 			probe.State = protocol.AgentStateNotInstalled
 			probe.HintCode = "not_installed"
 		}
-		m.storeProbeIfRev(adp, probe, expectedRev)
-		return probe, "", false
+		probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
+		return probe, "", false, committed
 	}
 
 	probe.BridgeBin = binPath
-	capKey, hasCapKey := capabilityCacheKey(adp, binPath, args)
-	var (
-		cached    cachedAgentCaps
-		hasCached bool
-	)
+	capKey, hasCapKey := probeCacheKey(adp, probe.MainCLI, binPath, args)
 	if hasCapKey {
 		m.mu.RLock()
-		cached, hasCached = m.capCache[capKey]
+		cached, hasCached := m.capCache[capKey]
+		sameEpoch := m.cacheEpoch[adp] == startEpoch
 		m.mu.RUnlock()
+		if hasCached && sameEpoch {
+			applyCachedCapsToProbe(adp, &probe, cached)
+			probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
+			return probe, capKey, hasCapKey, committed
+		}
 	}
-	useCache := hasCapKey && hasCached && !cached.needsLogin && time.Since(cached.cachedAt) < 10*time.Minute
 
-	ver, freshCaps, initErr := m.probeACPCapabilities(ctx, adp, binPath, args, !useCache)
+	ver, freshCaps, initErr := m.probeACPCapabilities(ctx, adp, binPath, args)
 	if initErr != nil {
 		probe.State = protocol.AgentStateError
 		probe.HintCode = "init_error"
@@ -276,70 +416,48 @@ func (m *AgentManager) probeOneForRevWithKey(ctx context.Context, adp protocol.A
 		} else {
 			probe.Detail = "ACP 初始化探测失败，请检查桥接程序与本机环境"
 		}
+		// Do not cache transient init_error across periodic sweeps so temporary startup timeouts self-heal.
 	} else {
-		probe.BridgeVersion = ver
-		if probe.BridgeVersion == "" {
-			probe.BridgeVersion = m.readManagedPackageVersion(adp)
+		bridgeVer := ver
+		if bridgeVer == "" {
+			bridgeVer = m.readManagedPackageVersion(adp)
 		}
-		var effCaps *cachedAgentCaps
+		var effCaps cachedAgentCaps
 		if freshCaps != nil {
-			effCaps = freshCaps
-			if hasCapKey {
-				m.mu.Lock()
-				m.capCache[capKey] = *freshCaps
-				m.mu.Unlock()
-			}
-		} else if useCache {
-			c := cached
-			effCaps = &c
+			effCaps = *freshCaps
 		}
-		if effCaps != nil {
-			probe.Models = append([]string(nil), effCaps.models...)
-			probe.Commands = append([]protocol.AgentSlashCommand(nil), effCaps.commands...)
-			if !effCaps.needsLogin {
-				probe.Modes = modesForAdapter(adp, effCaps.modes)
-			}
-			probe.DefaultMode = effCaps.defaultMode
-			probe.ModeViaLegacy = effCaps.modeViaLegacy
-			probe.Efforts = append([]string(nil), effCaps.efforts...)
-			probe.DefaultEffort = effCaps.defaultEffort
-			probe.AuthChecked = effCaps.authChecked
-			if probe.DefaultModel == "" && effCaps.defaultModel != "" {
-				probe.DefaultModel = effCaps.defaultModel
-			}
-			if effCaps.needsLogin {
-				probe.State = protocol.AgentStateNeedsLogin
-				probe.HintCode = "needs_login"
-				probe.Detail = effCaps.detail
-			} else {
-				probe.State = protocol.AgentStateReady
-			}
+		effCaps.bridgeVersion = bridgeVer
+		effCaps.probedAt = now
+		if effCaps.needsLogin {
+			effCaps.state = protocol.AgentStateNeedsLogin
+			effCaps.hintCode = "needs_login"
 		} else {
-			probe.State = protocol.AgentStateReady
+			effCaps.state = protocol.AgentStateReady
+			effCaps.hintCode = ""
 		}
+		if hasCapKey && ctx.Err() == nil {
+			m.mu.Lock()
+			m.storeCachedCapsLocked(adp, capKey, startEpoch, effCaps)
+			m.mu.Unlock()
+		}
+		applyCachedCapsToProbe(adp, &probe, effCaps)
 	}
 
-	m.storeProbeIfRev(adp, probe, expectedRev)
-	return probe, capKey, hasCapKey
+	probe, committed := m.storeProbeIfRevAndEpoch(adp, probe, expectedRev, startEpoch)
+	return probe, capKey, hasCapKey, committed
 }
 
 // TestAgent runs an active ACP initialize + session/new connectivity & auth check in a temp directory,
 // bound to the configRev observed at start so concurrent disable/config changes are never overwritten.
 func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (protocol.AgentProbe, int64, error) {
-	startRev := m.ConfigRev()
-	m.mu.RLock()
+	m.mu.Lock()
+	m.clearAdapterCapCacheLocked(adp)
+	startRev := m.configRev
 	hubCfg := m.hubConfigs[string(adp)]
-	m.mu.RUnlock()
-	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
-	if binPath != "" {
-		if initKey, ok := capabilityCacheKey(adp, binPath, args); ok {
-			m.mu.Lock()
-			delete(m.capCache, initKey)
-			m.mu.Unlock()
-		}
-	}
+	startEpoch := m.cacheEpoch[adp]
+	m.mu.Unlock()
 
-	probe, probedCapKey, hasProbedCapKey := m.probeOneForRevWithKey(ctx, adp, startRev)
+	probe, probedCapKey, hasProbedCapKey, _ := m.probeOneForRevWithEpoch(ctx, adp, startRev, startEpoch)
 	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateNeedsLogin {
 		return probe, startRev, fmt.Errorf("agent %s is not ready (%s)", adp, probe.State)
 	}
@@ -356,11 +474,12 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 
 	// Re-resolve and fingerprint the binary right before launching the active test driver so we detect
 	// any in-place replacement that occurred after probeOneForRevWithKey.
-	if resolvedBin, resolvedArgs, _, _ := m.resolveBridgeBinary(adp, hubCfg); resolvedBin != "" {
-		binPath = resolvedBin
-		args = resolvedArgs
+	binPath, args, _, _ := m.resolveBridgeBinary(adp, hubCfg)
+	if binPath == "" {
+		binPath = probe.BridgeBin
 	}
-	capKey, hasCapKey := capabilityCacheKey(adp, binPath, args)
+	mainCLI := m.findInPATH(defaultMainCLIBin(adp))
+	capKey, hasCapKey := probeCacheKey(adp, mainCLI, binPath, args)
 	sameBinaryAsProbe := hasCapKey && hasProbedCapKey && capKey == probedCapKey
 
 	cmdCollector := &commandProbeClient{updates: make(chan struct{}, 1)}
@@ -389,19 +508,26 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 				caps.commands = ensureAdapterSlashCommands(adp, cmdCollector.awaitSnapshot(testCtx))
 			}
 			caps.authChecked = true
-			caps.cachedAt = time.Now()
 			_ = drv.CloseSession(testCtx, sessResp.SessionId)
 		}
 		_ = drv.Close(context.Background())
 	}
 	latencyMs := time.Since(start).Milliseconds()
 
-	now := time.Now().UnixMilli()
+	now := m.now().UnixMilli()
 	if err != nil {
 		detail := sanitizeOneLine(err.Error(), 200)
 		isAuth := looksLikeAuthError(err.Error())
 		if isAuth {
 			detail = "尚未登录，请先在该机器终端完成登录认证"
+		}
+		if !sameBinaryAsProbe {
+			probe.BridgeBin = binPath
+			probe.MainCLI = mainCLI
+			probe.BridgeVersion = drvVersion
+			if probe.BridgeVersion == "" {
+				probe.BridgeVersion = m.readManagedPackageVersion(adp)
+			}
 		}
 		probe.LastTest = &protocol.AgentTestResult{
 			OK:        false,
@@ -416,7 +542,15 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 			probe.Detail = detail
 			if hasCapKey {
 				m.mu.Lock()
-				m.capCache[capKey] = cachedAgentCaps{authChecked: true, needsLogin: true, detail: detail, cachedAt: time.Now()}
+				m.storeCachedCapsLocked(adp, capKey, startEpoch, cachedAgentCaps{
+					state:         protocol.AgentStateNeedsLogin,
+					hintCode:      "needs_login",
+					bridgeVersion: probe.BridgeVersion,
+					authChecked:   true,
+					needsLogin:    true,
+					detail:        detail,
+					probedAt:      now,
+				})
 				m.mu.Unlock()
 			}
 		} else {
@@ -425,7 +559,7 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 			probe.Detail = detail
 		}
 		probe.ProbedAt = now
-		m.storeProbeIfRev(adp, probe, startRev)
+		probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
 		return probe, startRev, errors.New(detail)
 	}
 
@@ -434,6 +568,7 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	probe.Detail = ""
 	if !sameBinaryAsProbe {
 		probe.BridgeBin = binPath
+		probe.MainCLI = mainCLI
 		probe.BridgeVersion = drvVersion
 		if probe.BridgeVersion == "" {
 			probe.BridgeVersion = m.readManagedPackageVersion(adp)
@@ -458,13 +593,18 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 		LatencyMs: latencyMs,
 	}
 	probe.ProbedAt = now
-	afterCapKey, hasAfterCapKey := capabilityCacheKey(adp, binPath, args)
+	caps.state = protocol.AgentStateReady
+	caps.hintCode = ""
+	caps.detail = ""
+	caps.bridgeVersion = probe.BridgeVersion
+	caps.probedAt = now
+	afterCapKey, hasAfterCapKey := probeCacheKey(adp, m.findInPATH(defaultMainCLIBin(adp)), binPath, args)
 	if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
 		m.mu.Lock()
-		m.capCache[capKey] = caps
+		m.storeCachedCapsLocked(adp, capKey, startEpoch, caps)
 		m.mu.Unlock()
 	}
-	m.storeProbeIfRev(adp, probe, startRev)
+	probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, startRev, startEpoch)
 	return probe, startRev, nil
 }
 
@@ -512,18 +652,21 @@ func (m *AgentManager) InstallBridge(ctx context.Context, adp protocol.Adapter) 
 	cmd.Stderr = &outBuf
 
 	if err := cmd.Run(); err != nil {
-		rev := m.ConfigRev()
-		probe := m.probeOneForRev(ctx, adp, rev)
+		m.mu.Lock()
+		m.clearAdapterCapCacheLocked(adp)
+		rev := m.configRev
+		ep := m.cacheEpoch[adp]
+		m.mu.Unlock()
+		probe, _, _, _ := m.probeOneForRevWithEpoch(ctx, adp, rev, ep)
 		probe.State = protocol.AgentStateError
 		probe.HintCode = "install_error"
 		probe.Detail = sanitizeOneLine(fmt.Sprintf("npm install failed: %v (%s)", err, lastNonEmptyLine(outBuf.String())), 200)
-		m.storeProbeIfRev(adp, probe, rev)
+		probe, _ = m.storeProbeIfRevAndEpoch(adp, probe, rev, ep)
 		return probe, rev, errors.New(probe.Detail)
 	}
 
 	// Re-probe bound to current configRev (respecting any disable received during install)
-	rev := m.ConfigRev()
-	probe := m.probeOneForRev(ctx, adp, rev)
+	probe, rev, _ := m.ReprobeOneFresh(ctx, adp)
 	if probe.State != protocol.AgentStateReady && probe.State != protocol.AgentStateNeedsLogin && probe.State != protocol.AgentStateDisabled {
 		return probe, rev, fmt.Errorf("installed %s, but probe reported state=%s (%s)", pkg, probe.State, probe.Detail)
 	}
@@ -544,6 +687,24 @@ func capabilityCacheKey(adp protocol.Adapter, binPath string, args []string) (st
 		return "", false
 	}
 	return string(adp) + "\x00" + sig, true
+}
+
+func probeCacheKey(adp protocol.Adapter, mainCLI, binPath string, args []string) (string, bool) {
+	capKey, ok := capabilityCacheKey(adp, binPath, args)
+	if !ok {
+		return "", false
+	}
+	mainSig := ""
+	if mainCLI != "" {
+		if mainCLI == binPath {
+			mainSig = "same"
+		} else if fp, ok := executableFingerprint(mainCLI); ok {
+			mainSig = mainCLI + "\x00" + fp
+		} else {
+			mainSig = mainCLI
+		}
+	}
+	return capKey + "\x00main=" + mainSig, true
 }
 
 // DriverSignatureFor computes the current on-disk launch signature (bin path, file identity
@@ -733,12 +894,8 @@ var (
 	errACPSessionNewFailed = errors.New("acp session/new failed")
 )
 
-func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Adapter, binPath string, args []string, probeSession bool) (string, *cachedAgentCaps, error) {
-	timeout := 12 * time.Second
-	if probeSession {
-		timeout = 22 * time.Second
-	}
-	pctx, cancel := context.WithTimeout(ctx, timeout)
+func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Adapter, binPath string, args []string) (string, *cachedAgentCaps, error) {
+	pctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 
 	drvArgs := args
@@ -809,10 +966,6 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		ver = strings.TrimSpace(initResp.AgentInfo.Version)
 	}
 
-	if !probeSession {
-		return ver, nil, nil
-	}
-
 	tmpDir, err := os.MkdirTemp("", "orbit-acp-probe-*")
 	if err != nil {
 		return ver, nil, errACPSessionNewFailed
@@ -829,7 +982,6 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 				authChecked: true,
 				needsLogin:  true,
 				detail:      "尚未登录，请先完成登录认证",
-				cachedAt:    time.Now(),
 			}, nil
 		}
 		return ver, nil, errACPSessionNewFailed
@@ -838,7 +990,6 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 	caps := extractSessionCapabilities(sessResp)
 	caps.commands = ensureAdapterSlashCommands(adp, probeClient.awaitSnapshot(pctx))
 	caps.authChecked = true
-	caps.cachedAt = time.Now()
 	if initResp.AgentCapabilities.SessionCapabilities.Close != nil {
 		cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, _ = conn.CloseSession(cctx, acp.CloseSessionRequest{SessionId: sessResp.SessionId})
@@ -882,6 +1033,19 @@ func (m *AgentManager) storeProbeIfRev(adp protocol.Adapter, p protocol.AgentPro
 		m.probes[adp] = p
 	}
 	m.mu.Unlock()
+}
+
+func (m *AgentManager) storeProbeIfRevAndEpoch(adp protocol.Adapter, p protocol.AgentProbe, expectedRev int64, expectedEpoch uint64) (protocol.AgentProbe, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.configRev == expectedRev && m.cacheEpoch[adp] == expectedEpoch {
+		m.probes[adp] = p
+		return p, true
+	}
+	if cur, ok := m.probes[adp]; ok {
+		return cur, false
+	}
+	return p, false
 }
 
 func defaultBridgeBin(adp protocol.Adapter) string {

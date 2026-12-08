@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1862,16 +1863,34 @@ func safeAuthMethodDesc(ptr *string, maxRunes int) string {
 	return safeAuthMethodLabel(*ptr, "", maxRunes)
 }
 
-// ClearCapCache clears the cached ACP probe capabilities for adp so the next ProbeOne runs fresh.
+// ClearCapCache clears the cached ACP probe capabilities for adp and advances its cache epoch so any
+// earlier in-flight probe cannot repopulate stale pre-invalidation state.
 func (m *AgentManager) ClearCapCache(adp protocol.Adapter) {
 	if m == nil {
 		return
 	}
-	prefix := string(adp) + "\x00"
 	m.mu.Lock()
-	for k := range m.capCache {
-		if strings.HasPrefix(k, prefix) {
-			delete(m.capCache, k)
+	m.clearAdapterCapCacheLocked(adp)
+	m.mu.Unlock()
+}
+
+// ClearAllCapCache clears all cached ACP probe results and advances every adapter's cache epoch so the
+// next ProbeAllWithRev runs live subprocess checks and ignores stale in-flight probes.
+func (m *AgentManager) ClearAllCapCache() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	clear(m.capCache)
+	if m.cacheEpoch == nil {
+		m.cacheEpoch = map[protocol.Adapter]uint64{}
+	}
+	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
+		m.cacheEpoch[adp]++
+	}
+	for adp := range m.cacheEpoch {
+		if !slices.Contains(protocol.Phase1ImplementedSessionAdapters, adp) {
+			m.cacheEpoch[adp]++
 		}
 	}
 	m.mu.Unlock()

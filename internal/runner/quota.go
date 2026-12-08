@@ -162,7 +162,9 @@ func (c *QuotaCollector) CollectOne(ctx context.Context, adp protocol.Adapter, f
 	}
 
 	c.mu.Lock()
-	c.cache[adp] = cloneQuotaSnapshot(snap)
+	if ctx.Err() == nil {
+		c.cache[adp] = cloneQuotaSnapshot(snap)
+	}
 	call.snap = snap
 	delete(c.inFlight, adp)
 	close(call.done)

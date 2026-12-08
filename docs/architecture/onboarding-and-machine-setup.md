@@ -84,7 +84,7 @@
   - 启动时抓取登录 shell `PATH`（`$SHELL -lic 'printf %s "$PATH"'`，3s 超时，解决 LaunchAgent/systemd 缺 fnm/nvm/homebrew 路径问题）；
   - 按优先级查找桥接二进制：`CLI flag → 本地 machines.yaml → Hub 下发配置 → <dataDir>/acp-adapters/node_modules/.bin → PATH`；
   - 判定状态：`disabled` / `not_installed` / `missing_bridge`（缺少 Claude/Codex ACP 桥接） / `error`（ACP `initialize` 失败） / `ready`（`initialize` 成功）；`needs_login` 由探测、主动测试或真实 attempt 鉴权报错触发；
-  - `runner.hello` 与 `runner.agents_report` 上报完整 `[]AgentProbe`；Hub 下发 `runner.config` 热更新驱动配置，下发 `runner.rpc`（`probe | test_agent | install_bridge | list_dirs | check_repo`）接收 `runner.rpc_result`。
+  - `runner.hello` 与 `runner.agents_report` 上报完整 `[]AgentProbe`（后台巡检按主 CLI 与桥接二进制 `stat` 指纹懒复用 `ready`/`needs_login` 缓存、零额外子进程，仅在指纹或配置变更、显式 `probe`/`test_agent`/`install_bridge` 或登录完成后触发实机子进程探测；Agent 额度同样不在 Runner 后台周期轮询，仅在进程首启基线、对应 Adapter 回合结束及用户打开额度详情浮层/手动刷新 `POST /api/machines/{id}/quotas/refresh` 时按 Adapter 懒采集并按 `FetchedAt` 单调合并）；Hub 下发 `runner.config` 热更新驱动配置，下发 `runner.rpc`（`probe | probe_quotas | test_agent | install_bridge | list_dirs | check_repo`）接收 `runner.rpc_result`。
 - **管理 REST API**：
   - `GET /api/machines`、`PATCH /api/machines/{id}`、`DELETE /api/machines/{id}`
   - `POST /api/machines/{id}/agents/probe`、`POST /api/machines/{id}/agents/{adapter}/test`、`POST /api/machines/{id}/agents/{adapter}/install`、`PATCH /api/machines/{id}/agents/{adapter}`

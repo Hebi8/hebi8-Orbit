@@ -1518,6 +1518,11 @@ export interface MachineAgentActionResponse {
   agentQuotas?: AgentQuotaSnapshot[];
 }
 
+export interface RefreshMachineQuotasRequest {
+  adapter?: SessionAdapter;
+  force?: boolean | null;
+}
+
 export interface MachineQuotasResponse {
   machineId: string;
   agentQuotas: AgentQuotaSnapshot[];

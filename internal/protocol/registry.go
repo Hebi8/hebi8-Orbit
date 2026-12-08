@@ -208,6 +208,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(UpdateMachineRequest{}),
 		reflect.TypeOf(UpdateMachineAgentRequest{}),
 		reflect.TypeOf(MachineAgentActionResponse{}),
+		reflect.TypeOf(RefreshMachineQuotasRequest{}),
 		reflect.TypeOf(MachineQuotasResponse{}),
 		reflect.TypeOf(AgentAuthMethod{}),
 		reflect.TypeOf(AgentAuthSessionView{}),

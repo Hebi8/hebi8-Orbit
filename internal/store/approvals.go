@@ -414,12 +414,6 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			agentsVal = string(b)
 		}
 	}
-	var quotasVal any
-	if len(hello.AgentQuotas) > 0 {
-		if b, err := json.Marshal(hello.AgentQuotas); err == nil {
-			quotasVal = string(b)
-		}
-	}
 	var capsVal any
 	if len(hello.Capabilities) > 0 {
 		if b, err := json.Marshal(hello.Capabilities); err == nil {
@@ -429,12 +423,21 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 
 	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		// 1. Update machine status -> online
-		var prevStatus string
-		if err := tx.QueryRowContext(ctx, `SELECT status FROM machines WHERE machine_id = ?`, hello.MachineID).Scan(&prevStatus); err != nil {
+		var prevStatus, existingQuotasRaw string
+		if err := tx.QueryRowContext(ctx, `SELECT status, agent_quotas_json FROM machines WHERE machine_id = ?`, hello.MachineID).Scan(&prevStatus, &existingQuotasRaw); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("%w: machine %s", ErrNotFound, hello.MachineID)
 			}
 			return err
+		}
+		var quotasVal any
+		if len(hello.AgentQuotas) > 0 {
+			var existingQuotas []protocol.AgentQuotaSnapshot
+			_ = json.Unmarshal([]byte(existingQuotasRaw), &existingQuotas)
+			mergedQuotas := mergeAgentQuotaSnapshots(existingQuotas, hello.AgentQuotas)
+			if b, err := json.Marshal(mergedQuotas); err == nil {
+				quotasVal = string(b)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE machines

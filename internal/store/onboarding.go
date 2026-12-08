@@ -1240,28 +1240,71 @@ func (s *Store) RemoveMachine(ctx context.Context, machineID, actorID string) (p
 	return ev, revokedClientIDs, err
 }
 
-// SaveMachineAgentQuotas persists the latest real agent quota snapshots reported by a Runner.
-func (s *Store) SaveMachineAgentQuotas(ctx context.Context, machineID string, quotas []protocol.AgentQuotaSnapshot) (*protocol.EventRecord, error) {
+func mergeAgentQuotaSnapshots(existing, incoming []protocol.AgentQuotaSnapshot) []protocol.AgentQuotaSnapshot {
+	byAdapter := make(map[protocol.Adapter]protocol.AgentQuotaSnapshot, len(existing)+len(incoming))
+	for _, q := range existing {
+		if q.Adapter != "" {
+			byAdapter[q.Adapter] = q
+		}
+	}
+	for _, q := range incoming {
+		if q.Adapter == "" {
+			continue
+		}
+		if prev, hasPrev := byAdapter[q.Adapter]; hasPrev && prev.FetchedAt > q.FetchedAt {
+			continue
+		}
+		byAdapter[q.Adapter] = q
+	}
+	merged := make([]protocol.AgentQuotaSnapshot, 0, len(byAdapter))
+	for _, adp := range protocol.Phase1ImplementedSessionAdapters {
+		if q, ok := byAdapter[adp]; ok {
+			merged = append(merged, q)
+			delete(byAdapter, adp)
+		}
+	}
+	if len(byAdapter) > 0 {
+		extraKeys := make([]string, 0, len(byAdapter))
+		for adp := range byAdapter {
+			extraKeys = append(extraKeys, string(adp))
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			merged = append(merged, byAdapter[protocol.Adapter(k)])
+		}
+	}
+	return merged
+}
+
+// SaveMachineAgentQuotas merges and persists the latest real agent quota snapshots reported by a Runner,
+// preserving cached snapshots for sibling adapters not included in a partial refresh.
+func (s *Store) SaveMachineAgentQuotas(ctx context.Context, machineID string, quotas []protocol.AgentQuotaSnapshot) ([]protocol.AgentQuotaSnapshot, *protocol.EventRecord, error) {
 	now := time.Now().UnixMilli()
-	if quotas == nil {
-		quotas = []protocol.AgentQuotaSnapshot{}
-	}
-	quotasJSON, err := json.Marshal(quotas)
-	if err != nil {
-		return nil, err
-	}
-	var emitted *protocol.EventRecord
-	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE machines
-			SET agent_quotas_json = ?, updated_at = ?
-			WHERE machine_id = ?
-		`, string(quotasJSON), now, machineID)
+	var (
+		merged  []protocol.AgentQuotaSnapshot
+		emitted *protocol.EventRecord
+	)
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var existingRaw string
+		if err := tx.QueryRowContext(ctx, `SELECT agent_quotas_json FROM machines WHERE machine_id = ?`, machineID).Scan(&existingRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: machine %s", ErrNotFound, machineID)
+			}
+			return err
+		}
+		var existing []protocol.AgentQuotaSnapshot
+		_ = json.Unmarshal([]byte(existingRaw), &existing)
+		merged = mergeAgentQuotaSnapshots(existing, quotas)
+		quotasJSON, err := json.Marshal(merged)
 		if err != nil {
 			return err
 		}
-		if aff, _ := res.RowsAffected(); aff == 0 {
-			return fmt.Errorf("%w: machine %s", ErrNotFound, machineID)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE machines
+			SET agent_quotas_json = ?, updated_at = ?
+			WHERE machine_id = ?
+		`, string(quotasJSON), now, machineID); err != nil {
+			return err
 		}
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "global",
@@ -1281,7 +1324,10 @@ func (s *Store) SaveMachineAgentQuotas(ctx context.Context, machineID string, qu
 		emitted = &ev
 		return nil
 	})
-	return emitted, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return merged, emitted, nil
 }
 
 // GetMachineAgentQuotas returns the persisted AgentQuotaSnapshot slice for one machine.
