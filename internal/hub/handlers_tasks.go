@@ -1472,6 +1472,7 @@ func (s *Server) handleDeleteQueueInput(w http.ResponseWriter, r *http.Request) 
 	}
 	s.ackPendingInputMirror(r.Context(), taskID, inputID)
 	s.reconcileTaskQueueAfterEdit(r.Context(), taskID)
+	s.triggerChildNotificationDrainAsync()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "inputId": inputID})
 }
 

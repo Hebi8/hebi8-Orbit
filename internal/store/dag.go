@@ -666,16 +666,18 @@ func cancelDownstreamPipelineTasksTx(
 	if enforceActiveGuard {
 		filtered := make([]string, 0, len(rawSeeds))
 		for _, id := range rawSeeds {
-			var activeAtt, pendingSteer sql.NullString
+			var activeAtt, pendingSteer, gateState sql.NullString
 			var pendingDrain int
 			qErr := tx.QueryRowContext(ctx, `
-				SELECT active_attempt_id, pending_steer_input_id, pending_queue_drain
-				FROM tasks WHERE task_id = ?
-			`, id).Scan(&activeAtt, &pendingSteer, &pendingDrain)
+				SELECT t.active_attempt_id, t.pending_steer_input_id, t.pending_queue_drain,
+				       (SELECT g.state FROM task_review_gates g WHERE g.worker_task_id = t.task_id)
+				FROM tasks t WHERE t.task_id = ?
+			`, id).Scan(&activeAtt, &pendingSteer, &pendingDrain, &gateState)
 			if qErr == nil {
-				if (activeAtt.Valid && strings.TrimSpace(activeAtt.String) != "") ||
+				isEscalatedGate := gateState.Valid && strings.TrimSpace(gateState.String) == "escalated"
+				if !isEscalatedGate && ((activeAtt.Valid && strings.TrimSpace(activeAtt.String) != "") ||
 					(pendingSteer.Valid && strings.TrimSpace(pendingSteer.String) != "") ||
-					pendingDrain != 0 {
+					pendingDrain != 0) {
 					continue
 				}
 			} else if !errors.Is(qErr, sql.ErrNoRows) {

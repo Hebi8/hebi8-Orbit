@@ -1115,8 +1115,9 @@ func runHebi8Inbox(ctx context.Context, args []string, stdout, stderr io.Writer)
 		}
 
 		// Empty snapshot protection: never send an unbounded POST /api/hebi8/inbox/ack
-		// when no matching unread items exist unless the user explicitly passed --all or --up-to-seq.
-		if targetUnreadCount == 0 && !*allFlag && *upToSeq <= 0 {
+		// when no matching unread items exist in the fetched snapshot unless the user
+		// explicitly requested a workspace-wide --all (with no --task filter) or explicit --up-to-seq.
+		if targetUnreadCount == 0 && *upToSeq <= 0 && (!*allFlag || len(cleanTasks) > 0) {
 			if *jsonOut {
 				combined, mErr := json.Marshal(map[string]any{
 					"inbox": inboxResp,

@@ -493,6 +493,9 @@ func (s *Store) DeletePendingInput(ctx context.Context, taskID, inputID, actorID
 		`, now, inputID); err != nil {
 			return err
 		}
+		if err := settleReviewGateOnWithdrawnInputTx(ctx, tx, taskID, inputID, now); err != nil {
+			return err
+		}
 
 		// If this queued item held open->queued annotations, release them back to open
 		var affectedDeliveryIDs []string
@@ -3200,6 +3203,9 @@ func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerP
 		`, now, inputID); err != nil {
 			return err
 		}
+		if err := settleReviewGateOnWithdrawnInputTx(ctx, tx, targetTaskID, inputID, now); err != nil {
+			return err
+		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + targetTaskID,
@@ -3223,6 +3229,64 @@ func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerP
 		return nil
 	})
 	return emitted, err
+}
+
+func settleReviewGateOnWithdrawnInputTx(ctx context.Context, tx *sql.Tx, taskID, inputID string, now int64) error {
+	taskID = strings.TrimSpace(taskID)
+	inputID = strings.TrimSpace(inputID)
+	if taskID == "" || inputID == "" {
+		return nil
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE task_review_gates
+		SET state = 'escalated',
+		    pending_step = '',
+		    revise_input_id = '',
+		    revise_attempt_id = '',
+		    last_verdict_summary = CASE
+		        WHEN last_verdict_summary != '' THEN last_verdict_summary || ' [revision input withdrawn]'
+		        ELSE 'revision input withdrawn'
+		    END,
+		    updated_at = ?
+		WHERE worker_task_id = ? AND state = 'revising' AND revise_input_id = ?
+	`, now, taskID, inputID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	var pendingNotifCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM child_parent_notifications
+		WHERE child_task_id = ? AND status = 'pending'
+	`, taskID).Scan(&pendingNotifCount); err != nil {
+		return err
+	}
+	if pendingNotifCount == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE child_parent_notifications
+			SET status = 'pending',
+			    retry_count = 0,
+			    next_retry_at = 0,
+			    last_error = NULL,
+			    delivered_at = NULL
+			WHERE notif_seq = (
+				SELECT notif_seq FROM child_parent_notifications
+				WHERE child_task_id = ?
+				  AND status = 'skipped'
+				  AND last_error = 'superseded by review revision round'
+				ORDER BY notif_seq DESC
+				LIMIT 1
+			)
+		`, taskID); err != nil {
+			return err
+		}
+	}
+	_ = resetChildTaskNotificationBackoffTx(ctx, tx, taskID)
+	_, _, err = cancelDownstreamPipelineTasksTx(ctx, tx, []string{taskID}, taskID, "review gate revision input withdrawn", now, false)
+	return err
 }
 
 // ReplaceDelegatePendingInput atomically replaces the body of a queued pending input on

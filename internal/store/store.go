@@ -751,6 +751,82 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	} else if hptErr != nil {
 		return fmt.Errorf("check human_participated_tasks backfill marker: %w", hptErr)
 	}
+
+	// v2 backfill: also enroll existing non-_pa child sessions that had direct human interactions
+	// (e.g. human saved an annotation, decided an approval, sent/queued a followup, or posted on board).
+	var hptV2Marker string
+	hptV2Err := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'wave3_human_participated_backfill_v2'`).Scan(&hptV2Marker)
+	if errors.Is(hptV2Err, sql.ErrNoRows) {
+		var lastHebi8Turn sql.NullInt64
+		_ = tx.QueryRowContext(ctx, `
+			SELECT MAX(COALESCE(finished_at, started_at))
+			FROM attempts
+			WHERE project_id = ?
+		`, protocol.PAProjectID).Scan(&lastHebi8Turn)
+		hebi8Since := int64(0)
+		if lastHebi8Turn.Valid && lastHebi8Turn.Int64 > 0 {
+			hebi8Since = lastHebi8Turn.Int64
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO human_participated_tasks (
+				task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active
+			)
+			SELECT
+				t.task_id,
+				t.project_id,
+				CASE WHEN COALESCE(t.parent_task_id, '') != '' THEN 1 ELSE 0 END,
+				COALESCE(t.updated_at, t.created_at),
+				COALESCE((
+					SELECT MAX(e.seq) FROM events e
+					WHERE e.task_id = t.task_id
+					  AND e.visibility != 'audit'
+					  AND e.kind IN ('attempt.finished', 'delivery.published', 'approval.requested', 'task.cancelled', 'task.blocked')
+				), 0),
+				'',
+				CASE WHEN ? > 0 THEN
+					COALESCE((
+						SELECT MAX(e.seq) FROM events e
+						WHERE e.task_id = t.task_id
+						  AND e.visibility != 'audit'
+						  AND e.kind IN ('attempt.finished', 'delivery.published', 'approval.requested', 'task.cancelled', 'task.blocked')
+						  AND e.created_at <= ?
+					), 0)
+				ELSE 0 END,
+				CASE WHEN t.archived_at IS NULL THEN 1 ELSE 0 END
+			FROM tasks t
+			WHERE t.project_id != ?
+			  AND COALESCE(t.parent_task_id, '') != ''
+			  AND (
+				EXISTS (
+					SELECT 1 FROM events e
+					WHERE e.task_id = t.task_id
+					  AND e.actor_kind = 'human'
+				)
+				OR EXISTS (
+					SELECT 1 FROM annotations a
+					WHERE a.task_id = t.task_id
+				)
+				OR EXISTS (
+					SELECT 1 FROM approvals ap
+					WHERE ap.task_id = t.task_id AND ap.decided_by = 'human'
+				)
+				OR EXISTS (
+					SELECT 1 FROM task_pending_inputs pi
+					WHERE pi.task_id = t.task_id AND pi.source = 'human'
+				)
+			  )
+		`, hebi8Since, hebi8Since, protocol.PAProjectID); err != nil {
+			return fmt.Errorf("backfill human_participated_tasks v2: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO hub_settings (key, value_json, updated_at)
+			VALUES ('wave3_human_participated_backfill_v2', 'true', ?)
+		`, time.Now().UnixMilli()); err != nil {
+			return fmt.Errorf("record human_participated_tasks backfill v2 marker: %w", err)
+		}
+	} else if hptV2Err != nil {
+		return fmt.Errorf("check human_participated_tasks backfill v2 marker: %w", hptV2Err)
+	}
 	return tx.Commit()
 }
 

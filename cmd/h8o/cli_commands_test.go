@@ -644,4 +644,15 @@ func TestCLICommands_Hebi8InboxAckSafety(t *testing.T) {
 	if postCount != 0 {
 		t.Fatalf("expected 0 POST calls when --task has no matching unread item in snapshot, got %d (req=%+v)", postCount, gotAck)
 	}
+
+	// 6. --ack --all --task tsk_unmatched (0 matching unread even with --all flag) MUST ALSO NOT send POST!
+	postCount = 0
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack", "--all", "--task", "tsk_unmatched"}, &out, &errBuf); err != nil {
+		t.Fatalf("--ack --all --task unmatched failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if postCount != 0 {
+		t.Fatalf("expected 0 POST calls when --all --task has 0 matching unread items, got %d (req=%+v)", postCount, gotAck)
+	}
 }

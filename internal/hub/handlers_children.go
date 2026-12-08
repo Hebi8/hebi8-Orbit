@@ -571,6 +571,7 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 		}
 		s.ackPendingInputMirror(r.Context(), childTaskID, inputID)
 		s.reconcileTaskQueueAfterEdit(r.Context(), childTaskID)
+		s.triggerChildNotificationDrainAsync()
 		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, map[string]any{
 			"action":      "withdraw",
 			"childTaskId": childTaskID,

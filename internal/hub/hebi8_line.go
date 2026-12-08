@@ -1318,16 +1318,8 @@ func (s *Server) handleHebi8InboxAck(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_INBOX_ACK", err.Error())
 		return
 	}
-	if s.bus != nil && s.bus.Enabled() {
-		if len(req.TaskIDs) == 0 {
-			if req.UpToSeq > 0 {
-				s.advanceHebi8BusInboxCursor(r.Context(), req.UpToSeq)
-			} else if req.All {
-				s.advanceHebi8BusInboxCursor(r.Context(), 0)
-			}
-		} else if resp.UnreadCount == 0 && req.UpToSeq > 0 {
-			s.advanceHebi8BusInboxCursor(r.Context(), req.UpToSeq)
-		}
+	if s.bus != nil && s.bus.Enabled() && resp.UpToSeq > 0 {
+		s.advanceHebi8BusInboxCursor(r.Context(), resp.UpToSeq)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
