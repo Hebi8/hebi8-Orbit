@@ -369,6 +369,7 @@ func (s *Server) createTaskInternalWithGuards(
 		NotifyParentOnFinish: req.NotifyParent,
 		Title:                req.Title,
 		Goal:                req.Goal,
+		Tags:                req.Tags,
 		RequiredCapability:  route.Capability,
 		RequiredResources:   req.RequiredResources,
 		Adapter:             route.Adapter,
@@ -893,6 +894,8 @@ func (s *Server) followupTaskInternalWithTrigger(
 		src = protocol.PendingSourceSystem
 	} else if actorKind == protocol.ActorPA {
 		src = protocol.PendingSourcePA
+	} else if actorKind == protocol.ActorAgent {
+		src = protocol.PendingSourceAgent
 	}
 	submitParams := store.SubmitFollowupParams{
 		TaskID:                 taskID,
@@ -989,7 +992,9 @@ func (s *Server) followupTaskInternalWithTrigger(
 	// If steer targeted a live dispatched attempt, send attempt.cancel immediately
 	// (persisted cancel_requested=1 + steer_input_id ensures retry & auto-consume on cancel even if send fails).
 	if subRes.ActiveToCancel != nil {
+		pendingID := ""
 		if subRes.PendingInput != nil {
+			pendingID = subRes.PendingInput.InputID
 			s.ackPendingInputMirrorAsync(taskID, subRes.PendingInput.InputID)
 		}
 		_ = s.runners.CancelAttempt(subRes.ActiveToCancel.MachineID, protocol.AttemptCancelFrame{
@@ -997,9 +1002,10 @@ func (s *Server) followupTaskInternalWithTrigger(
 			LeaseToken: subRes.ActiveToCancel.LeaseToken,
 		})
 		resp = protocol.FollowupTaskResponse{
-			Mode:         mode,
-			Task:         subRes.Task,
-			PendingInput: subRes.PendingInput,
+			Mode:           mode,
+			Task:           subRes.Task,
+			PendingInput:   subRes.PendingInput,
+			PendingInputID: pendingID,
 		}
 		return resp, nil, http.StatusAccepted, "", nil
 	}
@@ -1015,9 +1021,10 @@ func (s *Server) followupTaskInternalWithTrigger(
 			s.mirrorPendingInputToBus(ctx, subRes.Task, *subRes.PendingInput, actorKind, actorID)
 		}
 		resp = protocol.FollowupTaskResponse{
-			Mode:         mode,
-			Task:         subRes.Task,
-			PendingInput: subRes.PendingInput,
+			Mode:           mode,
+			Task:           subRes.Task,
+			PendingInput:   subRes.PendingInput,
+			PendingInputID: subRes.PendingInput.InputID,
 		}
 		return resp, nil, http.StatusAccepted, "", nil
 	}
@@ -1321,6 +1328,7 @@ func (s *Server) handleUpdateQueueInput(w http.ResponseWriter, r *http.Request) 
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
+	s.refreshPendingInputMirror(r.Context(), taskID, pi, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
 	writeJSON(w, http.StatusOK, pi)
 }
 
@@ -1343,7 +1351,7 @@ func (s *Server) handleDeleteQueueInput(w http.ResponseWriter, r *http.Request) 
 	if ev != nil {
 		s.broker.Broadcast(*ev)
 	}
-	s.ackPendingInputMirrorAsync(taskID, inputID)
+	s.ackPendingInputMirror(r.Context(), taskID, inputID)
 	s.reconcileTaskQueueAfterEdit(r.Context(), taskID)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "inputId": inputID})
 }

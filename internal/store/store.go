@@ -121,6 +121,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("apply v7 migration: %w", err)
 	}
 
+	if err := applyPostV7Schema(ctx, rw); err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("apply post-v7 schema: %w", err)
+	}
+
 	roDSN := buildFileURI(absPath, map[string]string{
 		"mode": "ro",
 	}, []string{
@@ -500,6 +505,36 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 	return tx.Commit()
 }
 
+// applyPostV7Schema applies additive columns and tables introduced after v7 so a rolled-back
+// v6->v7 migration never mutates legacy pre-v7 tables before v7 commits.
+func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := ensureColumnTx(ctx, tx, "tasks", "tags_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "auto_hop_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "trace_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "agent_sessions", "last_synced_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "prompt_dispatched", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {
+		return fmt.Errorf("ensure workspace_presence table: %w", err)
+	}
+	return tx.Commit()
+}
+
 func ensureColumnTx(ctx context.Context, tx *sql.Tx, table, column, colDef string) error {
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
@@ -691,6 +726,10 @@ func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 
 func newID(prefix string) string {
 	return prefix + "_" + ulid.Make().String()
+}
+
+func newTraceID() string {
+	return ulid.Make().String()
 }
 
 // backupBeforeV5Migration takes a consistent VACUUM INTO hot backup once before applying v5

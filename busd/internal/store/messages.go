@@ -91,6 +91,10 @@ func sendDirectMessageTx(
 
 	msgID := newULID()
 	metaStr := model.NormalizeJSONObject(req.Meta)
+	noWake := req.NoWake || isNoWakeMeta(metaStr)
+	if noWake {
+		metaStr = ensureNoWakeMeta(metaStr)
+	}
 	var idemArg any
 	if req.IdempotencyKey != "" {
 		idemArg = req.IdempotencyKey
@@ -129,8 +133,8 @@ func sendDirectMessageTx(
 	var wakeTicketID string
 	var notifyHostID string
 
-	// Only create wake ticket when mailbox is active, idle, and wake_policy allows.
-	if mb.Lifecycle == model.LifecycleActive && mb.Presence == model.PresenceIdle {
+	// Only create wake ticket when mailbox is active, idle, wake_policy allows, and message is not silent (no_wake).
+	if !noWake && mb.Lifecycle == model.LifecycleActive && mb.Presence == model.PresenceIdle {
 		allowed := mb.WakePolicy == model.WakePolicyAuto ||
 			(mb.WakePolicy == model.WakePolicyUrgentOnly && req.Priority == model.PriorityUrgent)
 		if allowed {
@@ -583,6 +587,31 @@ func formatDirectWakeSummary(count int, from, body string) string {
 		return fmt.Sprintf("direct message from %s: %s", from, preview)
 	}
 	return fmt.Sprintf("%d unread direct messages (latest from %s: %s)", count, from, preview)
+}
+
+func isNoWakeMeta(metaJSON string) bool {
+	if strings.TrimSpace(metaJSON) == "" || strings.TrimSpace(metaJSON) == "{}" {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(metaJSON), &m); err != nil {
+		return false
+	}
+	v, ok := m["no_wake"].(bool)
+	return ok && v
+}
+
+func ensureNoWakeMeta(metaJSON string) string {
+	m := map[string]any{}
+	if strings.TrimSpace(metaJSON) != "" && strings.TrimSpace(metaJSON) != "{}" {
+		_ = json.Unmarshal([]byte(metaJSON), &m)
+	}
+	m["no_wake"] = true
+	b, err := json.Marshal(m)
+	if err != nil {
+		return `{"no_wake":true}`
+	}
+	return string(b)
 }
 
 func formatHookReminder(unread, urgent int, latestFrom, latestPreview string) string {

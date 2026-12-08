@@ -578,6 +578,7 @@ var AllAgentSlashCommandSources = []AgentSlashCommandSource{SlashCommandSourceAC
 const (
 	EventTaskCreated             EventKind = "task.created"
 	EventTaskStateChanged        EventKind = "task.state_changed"
+	EventTaskBlocked             EventKind = "task.blocked"
 	EventTaskCancelled           EventKind = "task.cancelled"
 	EventTaskArchived            EventKind = "task.archived"
 	EventTaskUnarchived          EventKind = "task.unarchived"
@@ -634,6 +635,7 @@ const (
 var AllEventKinds = []EventKind{
 	EventTaskCreated,
 	EventTaskStateChanged,
+	EventTaskBlocked,
 	EventTaskCancelled,
 	EventTaskArchived,
 	EventTaskUnarchived,
@@ -900,6 +902,7 @@ const (
 	PendingSourceDiffDrawer PendingInputSource = "diff_drawer"
 	PendingSourceRyugi      PendingInputSource = "ryugi"
 	PendingSourcePA         PendingInputSource = "pa"
+	PendingSourceAgent      PendingInputSource = "agent"
 	PendingSourceSystem     PendingInputSource = "system"
 )
 
@@ -908,6 +911,7 @@ var AllPendingInputSources = []PendingInputSource{
 	PendingSourceDiffDrawer,
 	PendingSourceRyugi,
 	PendingSourcePA,
+	PendingSourceAgent,
 	PendingSourceSystem,
 }
 
@@ -1154,6 +1158,64 @@ var PinnedBridgePackages = map[Adapter]string{
 // IsActiveAttemptState reports whether st holds task/session exclusivity.
 func IsActiveAttemptState(st AttemptState) bool {
 	return slices.Contains(ActiveAttemptStates, st)
+}
+
+// WorkspacePresenceStatus tracks the retained global owner presence state.
+type WorkspacePresenceStatus string
+
+const (
+	WorkspacePresenceOnline   WorkspacePresenceStatus = "online"
+	WorkspacePresenceSleeping WorkspacePresenceStatus = "sleeping"
+	WorkspacePresenceAway     WorkspacePresenceStatus = "away"
+	WorkspacePresenceFocus    WorkspacePresenceStatus = "focus"
+)
+
+var AllWorkspacePresenceStatuses = []WorkspacePresenceStatus{
+	WorkspacePresenceOnline,
+	WorkspacePresenceSleeping,
+	WorkspacePresenceAway,
+	WorkspacePresenceFocus,
+}
+
+func (v WorkspacePresenceStatus) IsValid() bool {
+	return slices.Contains(AllWorkspacePresenceStatuses, v)
+}
+
+const (
+	MaxTaskTagCount = 16
+	MaxTaskTagRunes = 48
+)
+
+// NormalizeTaskTags trims, bounds (<=48 runes), deduplicates (case-insensitively),
+// and caps task tags at 16 entries.
+func NormalizeTaskTags(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		t := strings.TrimSpace(item)
+		if t == "" {
+			continue
+		}
+		if runes := []rune(t); len(runes) > MaxTaskTagRunes {
+			t = string(runes[:MaxTaskTagRunes])
+		}
+		key := strings.ToLower(t)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, t)
+		if len(out) >= MaxTaskTagCount {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SQLInClause formats a typed string enum slice as a SQL IN list: 'a', 'b', 'c'.

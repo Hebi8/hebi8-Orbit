@@ -451,6 +451,7 @@ export function sourceLabel(s: PendingInputSource): string {
     diff_drawer: '批注',
     ryugi: '批注',
     pa: 'Hebi8',
+    agent: '协作',
     system: '系统',
   };
   return m[s] ?? s;

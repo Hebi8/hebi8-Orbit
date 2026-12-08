@@ -74,6 +74,7 @@ const (
 	DefaultLeaseMs          int64 = 30000
 	MaxClaimWaitMs          int64 = 30000
 	MaxBackoffMs            int64 = 60000
+	MaxWakeAttempts         int   = 5
 )
 
 // Mailbox represents a session or actor endpoint on the bus.
@@ -256,6 +257,7 @@ type SayRequest struct {
 	Body           string          `json:"body"`
 	Meta           json.RawMessage `json:"meta,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	NoWake         bool            `json:"no_wake,omitempty"`
 }
 
 type SayResponse struct {
@@ -410,6 +412,7 @@ type PollRSSResponse struct {
 
 type CreateScheduleRequest struct {
 	ScheduleID     string          `json:"schedule_id,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	OwnerMailboxID string          `json:"owner_mailbox_id,omitempty"`
 	TargetKind     string          `json:"target_kind"`
 	TargetID       string          `json:"target_id"`

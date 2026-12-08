@@ -28,13 +28,18 @@ import (
 )
 
 const (
-	busOrbitHostKind     = "orbit"
-	busOrbitHostID       = "orbit-hub"
-	busMaxResponseBytes  = 32 << 20
-	busHealthWaitTimeout = 5 * time.Second
-	busStopGraceTimeout  = 3 * time.Second
-	busClaimWaitMs       = int64(20000)
-	busClaimLeaseMs      = int64(30000)
+	busOrbitHostKind          = "orbit"
+	busOrbitHostID            = "orbit-hub"
+	busMaxResponseBytes       = 32 << 20
+	busHealthWaitTimeout      = 5 * time.Second
+	busStopGraceTimeout       = 3 * time.Second
+	busClaimWaitMs            = int64(20000)
+	busClaimLeaseMs           = int64(30000)
+	maxAutoWakeHops           = 5
+	maxWakeMessageInlineRunes = 1600
+	maxWakeTicketTotalRunes   = 8000
+	busPresenceTopicID        = "workspace:presence"
+	busAnnouncementsTopicID   = "workspace:announcements"
 )
 
 var (
@@ -133,6 +138,22 @@ type busSayRequest struct {
 	Body           string          `json:"body"`
 	Meta           json.RawMessage `json:"meta,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	NoWake         bool            `json:"no_wake,omitempty"`
+}
+
+// busMessageEnvelope is the authoritative, Hub-injected sender & causal metadata stored under meta_json.envelope.
+type busMessageEnvelope struct {
+	ProjectID        string   `json:"project_id,omitempty"`
+	ProjectName      string   `json:"project_name,omitempty"`
+	SenderTaskID     string   `json:"sender_task_id,omitempty"`
+	SenderTitle      string   `json:"sender_title,omitempty"`
+	SenderRole       string   `json:"sender_role,omitempty"`
+	ParentTaskID     string   `json:"parent_task_id,omitempty"`
+	Tier             string   `json:"tier"`
+	Tags             []string `json:"tags,omitempty"`
+	LatestDeliveryID string   `json:"latest_delivery_id,omitempty"`
+	TraceID          string   `json:"trace_id"`
+	AutoHopCount     int      `json:"auto_hop_count"`
 }
 
 type busSayResponse struct {
@@ -254,6 +275,7 @@ type busUpsertRSSSourceRequest struct {
 
 type busCreateScheduleRequest struct {
 	ScheduleID     string          `json:"schedule_id,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	OwnerMailboxID string          `json:"owner_mailbox_id,omitempty"`
 	TargetKind     string          `json:"target_kind"`
 	TargetID       string          `json:"target_id"`
@@ -338,6 +360,10 @@ type busNackWakeRequest struct {
 	RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
 }
 
+type busNackWakeResponse struct {
+	Ticket busWakeTicket `json:"ticket"`
+}
+
 type busFenceRequest struct {
 	Fenced bool `json:"fenced"`
 }
@@ -399,15 +425,71 @@ type BusBridge struct {
 
 	taskSyncMu    sync.Mutex
 	taskSyncLocks map[string]*sync.Mutex
+
+	presenceRemindedMu        sync.Mutex
+	presenceRemindedByAttempt map[string]int64
 }
 
 func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
 	return &BusBridge{
-		server:           s,
-		cfg:              cfg,
-		taskMailboxLocks: map[string]*sync.Mutex{},
-		taskSyncLocks:    map[string]*sync.Mutex{},
+		server:                    s,
+		cfg:                       cfg,
+		taskMailboxLocks:          map[string]*sync.Mutex{},
+		taskSyncLocks:             map[string]*sync.Mutex{},
+		presenceRemindedByAttempt: map[string]int64{},
 	}
+}
+
+func (b *BusBridge) markPresenceReminded(attemptID string, updatedAt int64) {
+	if b == nil {
+		return
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" || updatedAt <= 0 {
+		return
+	}
+	b.presenceRemindedMu.Lock()
+	if b.presenceRemindedByAttempt == nil {
+		b.presenceRemindedByAttempt = map[string]int64{}
+	}
+	if len(b.presenceRemindedByAttempt) > 2048 {
+		b.presenceRemindedByAttempt = map[string]int64{}
+	}
+	if updatedAt > b.presenceRemindedByAttempt[attemptID] {
+		b.presenceRemindedByAttempt[attemptID] = updatedAt
+	}
+	b.presenceRemindedMu.Unlock()
+}
+
+func (b *BusBridge) claimPresenceReminder(attemptID string, p protocol.WorkspacePresence) (string, bool) {
+	if b == nil || p.Status == "" || p.Status == protocol.WorkspacePresenceOnline {
+		return "", false
+	}
+	line := formatWorkspacePresenceLine(p)
+	if line == "" {
+		return "", false
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return "", false
+	}
+	b.presenceRemindedMu.Lock()
+	defer b.presenceRemindedMu.Unlock()
+	if b.presenceRemindedByAttempt == nil {
+		b.presenceRemindedByAttempt = map[string]int64{}
+	}
+	if prev := b.presenceRemindedByAttempt[attemptID]; prev >= p.UpdatedAt && p.UpdatedAt > 0 {
+		return "", false
+	}
+	if len(b.presenceRemindedByAttempt) > 2048 {
+		b.presenceRemindedByAttempt = map[string]int64{}
+	}
+	watermark := p.UpdatedAt
+	if watermark <= 0 {
+		watermark = 1
+	}
+	b.presenceRemindedByAttempt[attemptID] = watermark
+	return line, true
 }
 
 // Enabled reports whether the Hub currently has an active h8o-busd connection.
@@ -1192,14 +1274,16 @@ func (b *BusBridge) AckWake(ctx context.Context, ticketID, leaseOwner string, le
 	}, nil)
 }
 
-func (b *BusBridge) NackWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64, errMsg string, retryAfterMs int64) error {
-	return b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/nack", busNackWakeRequest{
+func (b *BusBridge) NackWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64, errMsg string, retryAfterMs int64) (busWakeTicket, error) {
+	var resp busNackWakeResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/nack", busNackWakeRequest{
 		TicketID:     ticketID,
 		LeaseOwner:   leaseOwner,
 		LeaseSeq:     leaseSeq,
 		Error:        errMsg,
 		RetryAfterMs: retryAfterMs,
-	}, nil)
+	}, &resp)
+	return resp.Ticket, err
 }
 
 // SetFence toggles handover write-fencing on busd via POST /v1/admin/fence.
@@ -1474,6 +1558,10 @@ func (s *Server) syncBusTaskTreeFromStore(ctx context.Context, taskIDs []string)
 // mirrorPendingInputToBus mirrors a plain queued followup onto the running task's busd mailbox
 // so the active turn can discover and consume it mid-flight via bus_read / hook-check / unread piggyback.
 func (s *Server) mirrorPendingInputToBus(ctx context.Context, task protocol.TaskSummary, pi protocol.PendingInput, actorKind protocol.ActorKind, actorID string) {
+	s.mirrorPendingInputToBusWithKey(ctx, task, pi, actorKind, actorID, "pending_input:"+pi.InputID)
+}
+
+func (s *Server) mirrorPendingInputToBusWithKey(ctx context.Context, task protocol.TaskSummary, pi protocol.PendingInput, actorKind protocol.ActorKind, actorID, idemKey string) {
 	if !s.bus.Enabled() {
 		return
 	}
@@ -1506,32 +1594,85 @@ func (s *Server) mirrorPendingInputToBus(ctx context.Context, task protocol.Task
 	}
 
 	fromMailbox := "user"
-	switch actorKind {
-	case protocol.ActorPA:
-		fromMailbox = "pa"
-	case protocol.ActorSystem:
-		fromMailbox = "system"
-	case protocol.ActorAgent:
-		if trimmed := strings.TrimSpace(actorID); trimmed != "" {
-			fromMailbox = trimmed
-		} else {
-			fromMailbox = "agent"
+	var env busMessageEnvelope
+	if actorKind == protocol.ActorAgent {
+		if delegatedFrom, _ := pi.Payload["delegatedFromTaskId"].(string); strings.TrimSpace(delegatedFrom) != "" {
+			if senderTask, sErr := s.store.GetTask(mCtx, strings.TrimSpace(delegatedFrom)); sErr == nil {
+				fromMailbox = taskMailboxID(senderTask.TaskID)
+				env = s.buildAuthoritativeTaskEnvelope(mCtx, senderTask, false)
+			}
 		}
+		if env.Tier == "" {
+			if trimmed := strings.TrimSpace(actorID); trimmed != "" {
+				fromMailbox = trimmed
+			} else {
+				fromMailbox = "agent"
+			}
+			env = s.buildAuthoritativeActorEnvelope(protocol.ActorAgent)
+		}
+	} else {
+		switch actorKind {
+		case protocol.ActorPA:
+			fromMailbox = "pa"
+		case protocol.ActorSystem:
+			fromMailbox = "system"
+		}
+		env = s.buildAuthoritativeActorEnvelope(actorKind)
 	}
 
-	metaRaw, _ := json.Marshal(map[string]any{
+	metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, map[string]any{
 		"pending_input_id": pi.InputID,
 	})
+	if strings.TrimSpace(idemKey) == "" {
+		idemKey = "pending_input:" + pi.InputID
+	}
 	if _, err := s.bus.Say(mCtx, busSayRequest{
 		ToMailboxID:    taskMailboxID(task.TaskID),
 		FromMailboxID:  fromMailbox,
 		Priority:       "normal",
 		Body:           pi.Body,
 		Meta:           metaRaw,
-		IdempotencyKey: "pending_input:" + pi.InputID,
+		IdempotencyKey: idemKey,
 	}); err != nil {
 		log.Printf("hub bus: mirror pending input %s on task %s failed: %v", pi.InputID, task.TaskID, err)
 	}
+}
+
+// ackPendingInputMirror synchronously marks all unread pending_input mirror messages for inputID
+// on taskID as read in busd so withdrawn/replaced/dispatched inputs never linger as stale mirrors.
+func (s *Server) ackPendingInputMirror(ctx context.Context, taskID, inputID string) {
+	taskID = strings.TrimSpace(taskID)
+	inputID = strings.TrimSpace(inputID)
+	if !s.bus.Enabled() || taskID == "" || inputID == "" {
+		return
+	}
+	aCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
+	unlock := s.bus.lockTaskSync(taskID)
+	defer unlock()
+	if !s.bus.Enabled() {
+		return
+	}
+	mb := taskMailboxID(taskID)
+	var matchMsgIDs []string
+	var afterSeq int64
+	for page := 0; page < 20; page++ {
+		peekResp, err := s.bus.PeekUnreadMessagesAfter(aCtx, mb, 100, afterSeq)
+		if err != nil || len(peekResp.Messages) == 0 {
+			break
+		}
+		for _, m := range peekResp.Messages {
+			if extractPendingInputIDFromMeta(m.Meta) == inputID {
+				matchMsgIDs = append(matchMsgIDs, m.MsgID)
+			}
+		}
+		afterSeq = peekResp.Messages[len(peekResp.Messages)-1].MsgSeq
+		if len(peekResp.Messages) < 100 {
+			break
+		}
+	}
+	_, _ = s.bus.AckMessages(aCtx, mb, matchMsgIDs, []string{"pending_input:" + inputID})
 }
 
 // ackPendingInputMirrorAsync best-effort marks a deleted, steered, or natively-dispatched
@@ -1543,10 +1684,21 @@ func (s *Server) ackPendingInputMirrorAsync(taskID, inputID string) {
 		return
 	}
 	s.startBG(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = s.bus.AckMessages(ctx, taskMailboxID(taskID), nil, []string{"pending_input:" + inputID})
+		s.ackPendingInputMirror(context.Background(), taskID, inputID)
 	})
+}
+
+// refreshPendingInputMirror replaces any stale busd mirror for pi.InputID with an up-to-date
+// mirror containing the newly edited body (if taskID still has an active attempt).
+func (s *Server) refreshPendingInputMirror(ctx context.Context, taskID string, pi protocol.PendingInput, actorKind protocol.ActorKind, actorID string) {
+	if !s.bus.Enabled() || pi.Kind != protocol.PendingInputFollowup {
+		return
+	}
+	s.ackPendingInputMirror(ctx, taskID, pi.InputID)
+	if task, err := s.store.GetTask(ctx, taskID); err == nil && strings.TrimSpace(task.ActiveAttemptID) != "" {
+		idemKey := fmt.Sprintf("pending_input:%s:v%d", pi.InputID, pi.UpdatedAt)
+		s.mirrorPendingInputToBusWithKey(ctx, task, pi, actorKind, actorID, idemKey)
+	}
 }
 
 // --- WakeClaimLoop ---
@@ -1606,6 +1758,30 @@ func (b *BusBridge) runWakeClaimLoop(ctx context.Context) {
 	}
 }
 
+func (b *BusBridge) nackWakeWithAlert(ctx context.Context, taskID string, tk busWakeTicket, leaseOwner, errMsg string, retryAfterMs int64) {
+	nacked, nErr := b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, errMsg, retryAfterMs)
+	if nErr != nil {
+		return
+	}
+	if nacked.State == "failed" {
+		alertTitle := "唤醒消息进入死信队列"
+		alertSummary := fmt.Sprintf(
+			"唤醒票 %s（原因=%s，重试 %d 次失败）已隔离为死信（failed），后续消息已自动解除队头阻塞。最后错误：%s",
+			tk.TicketID, tk.Reason, nacked.Attempts, strings.TrimSpace(nacked.LastError),
+		)
+		if ev, aErr := b.server.store.RecordTaskBusAlert(ctx, taskID, "dlq:"+tk.TicketID, alertTitle, alertSummary, map[string]any{
+			"reason":    "wake_ticket_dead_letter",
+			"ticketId":  tk.TicketID,
+			"mailboxId": tk.MailboxID,
+			"attempts":  nacked.Attempts,
+			"msgIds":    tk.MsgIDs,
+			"lastError": nacked.LastError,
+		}); aErr == nil {
+			b.server.broker.Broadcast(ev)
+		}
+	}
+}
+
 func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk busWakeTicket) {
 	if !b.server.enterWrite() {
 		return
@@ -1626,7 +1802,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	// Crash-recovery idempotency guard: if this ticket was already durably committed to Orbit Store
 	// before a prior crash (prior to AckWake), finalize AckWake(consume_items=true) without double delivery.
 	if delivered, dErr := b.server.store.HasBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
-		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, dErr.Error(), 3000)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, dErr.Error(), 3000)
 		return
 	} else if delivered {
 		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
@@ -1640,7 +1816,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		return
 	}
 	if err != nil {
-		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, err.Error(), 5000)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, err.Error(), 5000)
 		return
 	}
 	if task.ArchivedAt != nil || task.State == protocol.TaskStateCancelled {
@@ -1656,14 +1832,82 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		if errors.As(iErr, &apiErr) && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
 			return
 		}
-		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, iErr.Error(), 3000)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, iErr.Error(), 3000)
 		return
+	}
+
+	// Hop-TTL physical circuit breaker: block any automatic agent chain reaching auto_hop_count >= 5.
+	allowedMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
+	blockedMsgs := make([]busDirectMessage, 0)
+	maxAllowedHop := 0
+	hasHumanMsg := false
+	traceID := ""
+	for _, m := range inspected.Messages {
+		if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
+			continue
+		}
+		env, hasEnv := parseBusMessageEnvelope(m.Meta)
+		if hasEnv && env.AutoHopCount >= maxAutoWakeHops {
+			blockedMsgs = append(blockedMsgs, m)
+			continue
+		}
+		allowedMsgs = append(allowedMsgs, m)
+		if hasEnv {
+			if env.Tier == "human" || env.AutoHopCount == 0 {
+				hasHumanMsg = true
+			} else if env.AutoHopCount > maxAllowedHop {
+				maxAllowedHop = env.AutoHopCount
+			}
+			if strings.TrimSpace(env.TraceID) != "" {
+				traceID = strings.TrimSpace(env.TraceID)
+			}
+		}
+	}
+	if len(blockedMsgs) > 0 {
+		senders := make([]string, 0, len(blockedMsgs))
+		blockedIDs := make([]string, 0, len(blockedMsgs))
+		blockedTrace := ""
+		maxBlockedHop := maxAutoWakeHops
+		for _, bm := range blockedMsgs {
+			senders = append(senders, formatBusSenderLabel(bm.FromMailboxID, bm.Meta))
+			blockedIDs = append(blockedIDs, bm.MsgID)
+			if env, ok := parseBusMessageEnvelope(bm.Meta); ok {
+				if env.AutoHopCount > maxBlockedHop {
+					maxBlockedHop = env.AutoHopCount
+				}
+				if blockedTrace == "" && env.TraceID != "" {
+					blockedTrace = env.TraceID
+				}
+			}
+		}
+		alertTitle := "自动唤醒跳数熔断（Hop-TTL）"
+		alertSummary := fmt.Sprintf(
+			"已拦截自动唤醒（auto_hop_count=%d >= 上限 %d，trace=%s），来源：%s。请人工介入核查或发送消息重置链路。",
+			maxBlockedHop, maxAutoWakeHops, blockedTrace, strings.Join(senders, "; "),
+		)
+		if ev, aErr := b.server.store.RecordTaskBusAlert(ctx, taskID, "hop:"+taskID+":"+blockedMsgs[0].MsgID, alertTitle, alertSummary, map[string]any{
+			"reason":       "hop_ttl_circuit_breaker",
+			"ticketId":     tk.TicketID,
+			"autoHopCount": maxBlockedHop,
+			"maxHops":      maxAutoWakeHops,
+			"traceId":      blockedTrace,
+			"msgIds":       blockedIDs,
+			"senders":      senders,
+		}); aErr == nil {
+			b.server.broker.Broadcast(ev)
+		}
+		if len(allowedMsgs) == 0 && len(inspected.FeedItems) == 0 {
+			// Physically block wakeup without calling followupTaskWithTrigger.
+			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+			return
+		}
+		inspected.Messages = allowedMsgs
 	}
 
 	prompt, hasContent := b.buildWakePromptReadOnly(tk, inspected)
 	if !hasContent {
 		// All items referenced by this ticket (including timer MsgIDs already read by an active turn,
-		// or pending_input:* mirrors which belong strictly to Orbit's native queue) require no wake.
+		// or pending_input:* mirrors / no_wake messages) require no wake.
 		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
 		return
 	}
@@ -1674,14 +1918,27 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	// the running attempt can consume via bus_read or turn-end presence sync will re-evaluate.
 	if strings.TrimSpace(task.ActiveAttemptID) != "" {
 		b.SyncTaskFromStore(ctx, taskID)
-		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, "task has active attempt", 3000)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, "task has active attempt", 3000)
 		return
 	}
 
 	// Pre-check verification barrier before delivering.
 	if needsVerify, vErr := b.server.store.TaskNeedsVerification(ctx, taskID); vErr == nil && needsVerify {
-		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, "task requires verification before wakeup", 10000)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, "task requires verification before wakeup", 10000)
 		return
+	}
+
+	nextHop := maxAllowedHop
+	if hasHumanMsg {
+		nextHop = 0
+	}
+	extraPayload := map[string]any{
+		"busWakeTicketId":     tk.TicketID,
+		"busWakeReason":       tk.Reason,
+		"busWakeAutoHopCount": nextHop,
+	}
+	if traceID != "" {
+		extraPayload["busWakeTraceId"] = traceID
 	}
 
 	_, status, code, fErr := b.server.followupTaskWithTrigger(
@@ -1694,10 +1951,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		protocol.TriggerFollowup,
 		protocol.ActorSystem,
 		"bus:"+tk.Reason,
-		map[string]any{
-			"busWakeTicketId": tk.TicketID,
-			"busWakeReason":   tk.Reason,
-		},
+		extraPayload,
 		nil,
 	)
 	if fErr != nil {
@@ -1711,13 +1965,20 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			retryMs = 10000
 		}
 		// Direct messages remain unread and feed cursors/consumed items remain untouched on NackWake!
-		_ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, fErr.Error(), retryMs)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, fErr.Error(), retryMs)
 		return
 	}
 
 	// Only AFTER followupTaskWithTrigger has durably committed to Orbit Store:
 	// atomically ack the ticket AND mark its msg_ids read + record/advance its feed_seqs.
 	_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+}
+
+func formatClaimCheckTrailer(msgID string, totalRunes int, pointer string) string {
+	if strings.TrimSpace(pointer) != "" {
+		return fmt.Sprintf("[Claim Check · 原文共 %d 字未丢失: 调 bus_read(include_read=true) 查看 msg_id=%s，关联指针=%s]", totalRunes, msgID, strings.TrimSpace(pointer))
+	}
+	return fmt.Sprintf("[Claim Check · 原文共 %d 字未丢失: 调 bus_read(include_read=true) 查看 msg_id=%s]", totalRunes, msgID)
 }
 
 func (b *BusBridge) buildWakePromptReadOnly(
@@ -1727,9 +1988,9 @@ func (b *BusBridge) buildWakePromptReadOnly(
 	validMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
 	for _, m := range inspected.Messages {
 		// pending_input:* mirrors exist solely so a RUNNING turn can discover queued user
-		// inputs via hook-check/bus_read; idle tasks are served by Orbit's native queue.
-		// Never wake a task from a pending_input:* mirror (AckWake will mark it read).
-		if extractPendingInputIDFromMeta(m.Meta) != "" {
+		// inputs via hook-check/bus_read; no_wake messages are silent broadcasts.
+		// Never wake a task from either.
+		if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
 			continue
 		}
 		validMsgs = append(validMsgs, m)
@@ -1751,41 +2012,97 @@ func (b *BusBridge) buildWakePromptReadOnly(
 		sb.WriteString(" [URGENT]")
 	}
 	sb.WriteString("\n")
+	usedRunes := len([]rune(sb.String()))
 
 	if len(validMsgs) > 0 {
-		sb.WriteString("\nDirect messages:\n")
-		for _, m := range validMsgs {
-			fromLabel := strings.TrimSpace(m.FromMailboxID)
-			if fromLabel == "" {
-				fromLabel = "unknown"
-			}
+		sectionHdr := "\nDirect messages:\n"
+		sb.WriteString(sectionHdr)
+		usedRunes += len([]rune(sectionHdr))
+
+		for idx, m := range validMsgs {
+			fromLabel := formatBusSenderLabel(m.FromMailboxID, m.Meta)
 			prioTag := ""
 			if m.Priority == "urgent" {
 				prioTag = " [urgent]"
 			}
-			fmt.Fprintf(&sb, "- from %s%s (msg_id=%s): %s\n", fromLabel, prioTag, m.MsgID, strings.TrimSpace(m.Body))
+			pointer := formatBusClaimCheckPointer(m.Meta)
+			fullBody := strings.TrimSpace(m.Body)
+			bodyRunes := []rune(fullBody)
+			totalBodyRunes := len(bodyRunes)
+
+			// Reserve enough budget so any remaining messages still get their compact Claim Check line.
+			remainingCount := len(validMsgs) - idx - 1
+			reserve := remainingCount * 220
+			if len(feedItems) > 0 {
+				reserve += 400
+			}
+			avail := maxWakeTicketTotalRunes - usedRunes - reserve
+
+			prefix := fmt.Sprintf("- from %s%s (msg_id=%s): ", fromLabel, prioTag, m.MsgID)
+			prefixRunes := len([]rune(prefix))
+			claimTrailer := formatClaimCheckTrailer(m.MsgID, totalBodyRunes, pointer)
+			trailerRunes := len([]rune(claimTrailer))
+
+			var entry string
+			inlineCap := maxWakeMessageInlineRunes
+			if avail-prefixRunes-trailerRunes-16 < inlineCap {
+				inlineCap = avail - prefixRunes - trailerRunes - 16
+			}
+			if totalBodyRunes <= maxWakeMessageInlineRunes && prefixRunes+totalBodyRunes+len([]rune(pointer))+32 <= avail {
+				if explicitRef := formatExplicitClaimCheckHint(m.Meta); explicitRef != "" {
+					entry = fmt.Sprintf("%s%s [%s]\n", prefix, fullBody, explicitRef)
+				} else {
+					entry = fmt.Sprintf("%s%s\n", prefix, fullBody)
+				}
+			} else if inlineCap >= 120 {
+				preview := string(bodyRunes[:inlineCap])
+				entry = fmt.Sprintf("%s%s…\n  %s\n", prefix, strings.TrimSpace(preview), claimTrailer)
+			} else {
+				// Tight ticket budget: still emit full structured Claim Check without silently dropping the message.
+				entry = fmt.Sprintf("%s%s\n", prefix, claimTrailer)
+			}
+			sb.WriteString(entry)
+			usedRunes += len([]rune(entry))
 		}
 	}
 
 	if len(feedItems) > 0 {
-		sb.WriteString("\nSubscribed feed alerts:\n")
-		for _, item := range feedItems {
-			fmt.Fprintf(&sb, "- [%s][%s] %s", item.TopicID, item.Severity, strings.TrimSpace(item.Title))
-			if s := strings.TrimSpace(item.Summary); s != "" {
-				fmt.Fprintf(&sb, " — %s", s)
+		sectionHdr := "\nSubscribed feed alerts:\n"
+		if usedRunes+len([]rune(sectionHdr))+80 <= maxWakeTicketTotalRunes {
+			sb.WriteString(sectionHdr)
+			usedRunes += len([]rune(sectionHdr))
+			for idx, item := range feedItems {
+				var lineSB strings.Builder
+				fmt.Fprintf(&lineSB, "- [%s][%s] %s", item.TopicID, item.Severity, strings.TrimSpace(item.Title))
+				if sum := strings.TrimSpace(item.Summary); sum != "" {
+					fmt.Fprintf(&lineSB, " — %s", truncateBusPreview(sum, 240))
+				}
+				if u := strings.TrimSpace(item.URL); u != "" {
+					fmt.Fprintf(&lineSB, " (%s)", u)
+				}
+				lineSB.WriteString("\n")
+				line := lineSB.String()
+				lineRunes := len([]rune(line))
+				if usedRunes+lineRunes > maxWakeTicketTotalRunes-120 {
+					fmt.Fprintf(&sb, "- [Claim Check · 另有 %d 条订阅动态未内联: 调 bus_news 查看]\n", len(feedItems)-idx)
+					break
+				}
+				sb.WriteString(line)
+				usedRunes += lineRunes
 			}
-			if u := strings.TrimSpace(item.URL); u != "" {
-				fmt.Fprintf(&sb, " (%s)", u)
-			}
-			sb.WriteString("\n")
 		}
 	}
 
 	if len(validMsgs) == 0 && len(feedItems) == 0 && strings.TrimSpace(tk.Summary) != "" {
-		sb.WriteString("\n" + strings.TrimSpace(tk.Summary) + "\n")
+		sb.WriteString("\n" + truncateBusPreview(strings.TrimSpace(tk.Summary), maxWakeMessageInlineRunes) + "\n")
 	}
 
-	return strings.TrimSpace(sb.String()), true
+	out := strings.TrimSpace(sb.String())
+	if r := []rune(out); len(r) > maxWakeTicketTotalRunes {
+		// Hard invariant safety net: never exceed maxWakeTicketTotalRunes.
+		out = string(r[:maxWakeTicketTotalRunes])
+	}
+	return out, true
 }
 
 func extractPendingInputIDFromMeta(raw json.RawMessage) string {
@@ -1800,4 +2117,219 @@ func extractPendingInputIDFromMeta(raw json.RawMessage) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+func isNoWakeMetaRaw(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return false
+	}
+	v, ok := meta["no_wake"].(bool)
+	return ok && v
+}
+
+func parseBusMessageEnvelope(raw json.RawMessage) (*busMessageEnvelope, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var wrapper struct {
+		Envelope *busMessageEnvelope `json:"envelope"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil || wrapper.Envelope == nil {
+		return nil, false
+	}
+	return wrapper.Envelope, true
+}
+
+func mergeAuthoritativeBusMeta(callerMeta json.RawMessage, env busMessageEnvelope, claimCheck map[string]any, extra map[string]any) json.RawMessage {
+	obj := map[string]any{}
+	if len(callerMeta) > 0 {
+		_ = json.Unmarshal(callerMeta, &obj)
+	}
+	for k, v := range extra {
+		obj[k] = v
+	}
+	if len(claimCheck) > 0 {
+		obj["claim_check"] = claimCheck
+	}
+	// Unconditionally overwrite "envelope" so callers can NEVER forge sender identity, project, role, tier, or hop count.
+	obj["envelope"] = env
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
+
+func (s *Server) resolveBusProjectName(ctx context.Context, projectID string) string {
+	switch projectID {
+	case protocol.PAProjectID:
+		return "Hebi8"
+	case protocol.ScratchProjectID:
+		return "Chat"
+	}
+	if proj, err := s.store.GetProject(ctx, projectID); err == nil && strings.TrimSpace(proj.DisplayName) != "" {
+		return strings.TrimSpace(proj.DisplayName)
+	}
+	return projectID
+}
+
+func (s *Server) buildAuthoritativeTaskEnvelope(ctx context.Context, task protocol.TaskSummary, incrementHop bool) busMessageEnvelope {
+	tier := "top_session"
+	switch {
+	case task.ProjectID == protocol.PAProjectID:
+		tier = "hebi8"
+	case strings.TrimSpace(task.ParentTaskID) != "":
+		tier = "leaf_worker"
+	}
+	hop := 0
+	traceID := ""
+	if bctx, err := s.store.GetTaskBusContext(ctx, task.TaskID); err == nil {
+		hop = bctx.AutoHopCount
+		traceID = strings.TrimSpace(bctx.TraceID)
+	}
+	if incrementHop {
+		hop++
+	}
+	if traceID == "" {
+		traceID = ulid.Make().String()
+	}
+	title := strings.TrimSpace(task.Title)
+	if title == "" {
+		title = strings.TrimSpace(strings.Split(task.Goal, "\n")[0])
+	}
+	return busMessageEnvelope{
+		ProjectID:        task.ProjectID,
+		ProjectName:      s.resolveBusProjectName(ctx, task.ProjectID),
+		SenderTaskID:     task.TaskID,
+		SenderTitle:      title,
+		SenderRole:       strings.TrimSpace(task.DelegatedRole),
+		ParentTaskID:     strings.TrimSpace(task.ParentTaskID),
+		Tier:             tier,
+		Tags:             task.Tags,
+		LatestDeliveryID: strings.TrimSpace(task.LatestDeliveryID),
+		TraceID:          traceID,
+		AutoHopCount:     hop,
+	}
+}
+
+func (s *Server) buildAuthoritativeActorEnvelope(actorKind protocol.ActorKind) busMessageEnvelope {
+	tier := "human"
+	switch actorKind {
+	case protocol.ActorPA:
+		tier = "hebi8"
+	case protocol.ActorSystem, protocol.ActorRunner:
+		tier = "system"
+	case protocol.ActorAgent:
+		tier = "top_session"
+	}
+	return busMessageEnvelope{
+		Tier:         tier,
+		TraceID:      ulid.Make().String(),
+		AutoHopCount: 0,
+	}
+}
+
+func formatBusSenderLabel(fromMailboxID string, raw json.RawMessage) string {
+	base := strings.TrimSpace(fromMailboxID)
+	if base == "" {
+		base = "unknown"
+	}
+	env, ok := parseBusMessageEnvelope(raw)
+	if !ok {
+		return base
+	}
+	var headParts []string
+	projLabel := strings.TrimSpace(env.ProjectName)
+	if projLabel == "" {
+		projLabel = strings.TrimSpace(env.ProjectID)
+	}
+	if projLabel == "" && env.Tier != "" {
+		projLabel = env.Tier
+	}
+	if projLabel != "" {
+		headParts = append(headParts, projLabel)
+	}
+	if role := strings.TrimSpace(env.SenderRole); role != "" {
+		headParts = append(headParts, "role="+role)
+	} else if env.Tier == "leaf_worker" {
+		headParts = append(headParts, "worker")
+	}
+	ctxText := strings.Join(headParts, " / ")
+	if title := strings.TrimSpace(env.SenderTitle); title != "" {
+		shortTitle := truncateBusPreview(title, 48)
+		if ctxText != "" {
+			ctxText += fmt.Sprintf(" · %q", shortTitle)
+		} else {
+			ctxText = fmt.Sprintf("%q", shortTitle)
+		}
+	}
+	if ctxText == "" {
+		return base
+	}
+	return fmt.Sprintf("%s [%s]", base, ctxText)
+}
+
+func parseBusClaimCheckMap(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var wrapper struct {
+		ClaimCheck map[string]any `json:"claim_check"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err != nil || len(wrapper.ClaimCheck) == 0 {
+		return nil
+	}
+	return wrapper.ClaimCheck
+}
+
+func formatBusClaimCheckPointer(raw json.RawMessage) string {
+	cc := parseBusClaimCheckMap(raw)
+	var parts []string
+	if cc != nil {
+		for _, k := range []string{"delivery_id", "blob_sha256", "artifact_path", "ref", "uri", "attempt_ref"} {
+			if v, ok := cc[k].(string); ok && strings.TrimSpace(v) != "" {
+				parts = append(parts, k+"="+strings.TrimSpace(v))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		if env, ok := parseBusMessageEnvelope(raw); ok && env.SenderTaskID != "" {
+			if env.LatestDeliveryID != "" {
+				parts = append(parts, "delivery_id="+env.LatestDeliveryID)
+			}
+			parts = append(parts, "task=orbit://task/"+env.SenderTaskID)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatExplicitClaimCheckHint(raw json.RawMessage) string {
+	cc := parseBusClaimCheckMap(raw)
+	if cc == nil {
+		return ""
+	}
+	var parts []string
+	for _, k := range []string{"delivery_id", "blob_sha256", "artifact_path", "ref", "uri"} {
+		if v, ok := cc[k].(string); ok && strings.TrimSpace(v) != "" {
+			parts = append(parts, k+"="+strings.TrimSpace(v))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Claim Check: " + strings.Join(parts, ", ")
+}
+
+func formatWorkspacePresenceLine(p protocol.WorkspacePresence) string {
+	if p.Status == "" || p.Status == protocol.WorkspacePresenceOnline {
+		return ""
+	}
+	if note := strings.TrimSpace(p.Note); note != "" {
+		return fmt.Sprintf("[Owner Presence: %s — %s]", p.Status, note)
+	}
+	return fmt.Sprintf("[Owner Presence: %s]", p.Status)
 }

@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   parent_task_id      TEXT REFERENCES tasks(task_id),
   title               TEXT NOT NULL,
   goal                TEXT NOT NULL,
+  tags_json           TEXT NOT NULL DEFAULT '[]',
+  auto_hop_count      INTEGER NOT NULL DEFAULT 0,
+  trace_id            TEXT NOT NULL DEFAULT '',
   required_capability TEXT NOT NULL,
   required_resources  TEXT NOT NULL DEFAULT '[]',
   preferred_adapter   TEXT NOT NULL DEFAULT 'agy' CHECK (preferred_adapter IN (%s)),
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   desired_config_json TEXT NOT NULL,
   system_prompt_hash  TEXT,
   runtime_state       TEXT NOT NULL CHECK (runtime_state IN (%s)),
+  last_synced_attempt_no INTEGER NOT NULL DEFAULT 0,
   worker_pid          INTEGER,
   last_activity_at    INTEGER NOT NULL,
   created_at          INTEGER NOT NULL,
@@ -639,4 +643,18 @@ CREATE TABLE IF NOT EXISTS task_rollover_state (
   updated_at                 INTEGER NOT NULL DEFAULT 0
 );
 `
+}
+
+// BuildWorkspacePresenceSchemaDDL constructs the retained global owner presence table.
+func BuildWorkspacePresenceSchemaDDL() string {
+	return fmt.Sprintf(`
+CREATE TABLE IF NOT EXISTS workspace_presence (
+  id         TEXT PRIMARY KEY DEFAULT 'default',
+  status     TEXT NOT NULL DEFAULT 'online' CHECK (status IN (%s)),
+  note       TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO workspace_presence (id, status, note, updated_at)
+VALUES ('default', 'online', '', 0);
+`, protocol.SQLInClause(protocol.AllWorkspacePresenceStatuses))
 }

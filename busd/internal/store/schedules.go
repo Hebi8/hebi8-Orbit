@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -124,12 +126,26 @@ func (s *Store) CreateSchedule(ctx context.Context, req model.CreateScheduleRequ
 
 	schedID := strings.TrimSpace(req.ScheduleID)
 	if schedID == "" {
-		schedID = "sched_" + newULID()
+		if idem := strings.TrimSpace(req.IdempotencyKey); idem != "" {
+			sum := sha256.Sum256([]byte(ownerID + "\x00" + targetKind + "\x00" + targetID + "\x00" + idem))
+			schedID = "sched_" + hex.EncodeToString(sum[:12])
+		} else {
+			schedID = "sched_" + newULID()
+		}
 	}
 	metaStr := model.NormalizeJSONObject(req.Meta)
 
 	var created model.Schedule
 	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if existing, found, err := getScheduleTx(ctx, tx, schedID); err != nil {
+			return err
+		} else if found {
+			if existing.OwnerMailboxID == ownerID && existing.TargetKind == targetKind && existing.TargetID == targetID {
+				created = existing
+				return nil
+			}
+			return fmt.Errorf("%w: schedule_id %q already exists for another target", ErrConflict, schedID)
+		}
 		if ownerID != "" {
 			mb, found, err := getMailboxTx(ctx, tx, ownerID)
 			if err != nil {

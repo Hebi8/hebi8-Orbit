@@ -124,17 +124,22 @@ func runTasks(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return runTasksCancel(ctx, args[1:], stdout, stderr)
 	case "retry":
 		return runTasksRetry(ctx, args[1:], stdout, stderr)
+	case "queue":
+		return runTasksQueue(ctx, args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		fmt.Fprintln(stdout, `Usage:
   h8o tasks [list] [--project <id>] [--json]
-  h8o tasks new (--project <id> | --chat) --goal "..." [--title "..."] [--parent <taskId>] [--role "..."] [--machine <id>] [--worktree[=true|false]] [--adapter agy|claude|codex] [--model <m>] [--effort <lvl>] [--mode <mode>] [--capability <cap>] [--dirty] [--json]
+  h8o tasks new (--project <id> | --chat) --goal "..." [--title "..."] [--tag <tag>] [--parent <taskId>] [--role "..."] [--machine <id>] [--worktree[=true|false]] [--adapter agy|claude|codex] [--model <m>] [--effort <lvl>] [--mode <mode>] [--capability <cap>] [--dirty] [--json]
   h8o tasks show <taskId> [--json]
   h8o tasks followup <taskId> --message "..." [--mode queue|steer|fork_new_session] [--adapter <adp>] [--model <m>] [--json]
+  h8o tasks queue list <taskId> [--json]
+  h8o tasks queue withdraw <taskId> <inputId> [--json]
+  h8o tasks queue replace <taskId> <inputId> --message "..." [--json]
   h8o tasks cancel <taskId> [--reason "..."]
   h8o tasks retry <taskId> [--verified-site]`)
 		return nil
 	default:
-		return fmt.Errorf("unknown tasks subcommand %q (try: list, new, show, followup, cancel, retry)", args[0])
+		return fmt.Errorf("unknown tasks subcommand %q (try: list, new, show, followup, queue, cancel, retry)", args[0])
 	}
 }
 
@@ -239,6 +244,18 @@ func (f *optionalBoolFlag) Ptr() *bool {
 	return &v
 }
 
+type repeatableStringFlag []string
+
+func (f *repeatableStringFlag) String() string { return strings.Join(*f, ",") }
+func (f *repeatableStringFlag) Set(s string) error {
+	for _, part := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			*f = append(*f, t)
+		}
+	}
+	return nil
+}
+
 func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("tasks new", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -262,8 +279,10 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
 		jsonOut    = fs.Bool("json", false, "output JSON")
 		worktree   optionalBoolFlag
+		tags       repeatableStringFlag
 	)
 	fs.Var(&worktree, "worktree", "override Git worktree isolation (true|false)")
+	fs.Var(&tags, "tag", "optional task tag (repeatable or comma-separated)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -286,6 +305,7 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	req := protocol.CreateTaskRequest{
 		Title:                strings.TrimSpace(*title),
 		Goal:                 goalText,
+		Tags:                 []string(tags),
 		ParentTaskID:         strings.TrimSpace(*parentID),
 		DelegatedRole:        strings.TrimSpace(*role),
 		MachineID:            strings.TrimSpace(*machineID),
@@ -507,6 +527,138 @@ func runTasksRetry(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return writeRawJSON(stdout, raw)
 	}
 	fmt.Fprintf(stdout, "Retry initiated for task %s\n", taskID)
+	return nil
+}
+
+func runTasksQueue(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprintln(stdout, `Usage:
+  h8o tasks queue list <taskId> [--json]
+  h8o tasks queue withdraw <taskId> <inputId> [--json]
+  h8o tasks queue replace <taskId> <inputId> --message "..." [--json]`)
+		return nil
+	}
+	switch args[0] {
+	case "list", "ls":
+		return runTasksQueueList(ctx, args[1:], stdout, stderr)
+	case "withdraw", "rm", "delete", "cancel":
+		return runTasksQueueWithdraw(ctx, args[1:], stdout, stderr)
+	case "replace", "edit", "update":
+		return runTasksQueueReplace(ctx, args[1:], stdout, stderr)
+	default:
+		return fmt.Errorf("unknown tasks queue subcommand %q (try: list, withdraw, replace)", args[0])
+	}
+}
+
+func runTasksQueueList(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("tasks queue list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o tasks queue list <taskId>")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/queue", nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	var resp struct {
+		Items []protocol.PendingInput `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	if len(resp.Items) == 0 {
+		fmt.Fprintln(stdout, "(queue empty)")
+		return nil
+	}
+	for _, it := range resp.Items {
+		preview := strings.ReplaceAll(strings.TrimSpace(it.Body), "\n", " ")
+		fmt.Fprintf(stdout, "#%-2d  %-30s  %-8s  %-10s  %s\n", it.Position, it.InputID, it.Source, it.Kind, preview)
+	}
+	return nil
+}
+
+func runTasksQueueWithdraw(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("tasks queue withdraw", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("usage: h8o tasks queue withdraw <taskId> <inputId>")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	inputID := strings.TrimSpace(fs.Arg(1))
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodDelete, "/api/tasks/"+url.PathEscape(taskID)+"/queue/"+url.PathEscape(inputID), nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	fmt.Fprintf(stdout, "Withdrawn queued input %s from task %s\n", inputID, taskID)
+	return nil
+}
+
+func runTasksQueueReplace(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("tasks queue replace", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		message    = fs.String("message", "", "replacement queued message body")
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("usage: h8o tasks queue replace <taskId> <inputId> --message \"...\"")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	inputID := strings.TrimSpace(fs.Arg(1))
+	msg := strings.TrimSpace(*message)
+	if msg == "" && fs.NArg() > 2 {
+		msg = strings.TrimSpace(strings.Join(fs.Args()[2:], " "))
+	}
+	if msg == "" {
+		return fmt.Errorf("--message is required")
+	}
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodPatch, "/api/tasks/"+url.PathEscape(taskID)+"/queue/"+url.PathEscape(inputID), protocol.UpdatePendingInputRequest{
+		Body: msg,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	fmt.Fprintf(stdout, "Replaced queued input %s on task %s\n", inputID, taskID)
 	return nil
 }
 

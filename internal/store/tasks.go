@@ -17,11 +17,13 @@ import (
 // AttemptRecord extends AttemptView with internal scheduling & lease fields.
 type AttemptRecord struct {
 	protocol.AttemptView
-	WBSessionID        string
-	ProviderSessionID  string
-	SessionCWD         string
-	SessionLocked      bool
-	InputDeliveryID    string
+	WBSessionID                string
+	ProviderSessionID          string
+	SessionCWD                 string
+	SessionLocked              bool
+	SessionLastSyncedAttemptNo int
+	PromptDispatched           bool
+	InputDeliveryID            string
 	TriggerPayloadJSON string
 	DesiredConfig      map[string]string
 	RequiredResources  []string
@@ -54,9 +56,10 @@ type AgentSessionRecord struct {
 	ProviderSessionID string
 	CWD               string
 	DesiredConfigJSON string
-	RuntimeState      protocol.SessionRuntimeState
-	Locked            bool
-	LastActivityAt    int64
+	RuntimeState        protocol.SessionRuntimeState
+	Locked              bool
+	LastSyncedAttemptNo int
+	LastActivityAt      int64
 	CreatedAt         int64
 }
 
@@ -69,6 +72,7 @@ type CreateTaskParams struct {
 	NotifyParentOnFinish *bool
 	Title                string
 	Goal                 string
+	Tags                 []string
 	RequiredCapability   string
 	RequiredResources    []string
 	Adapter              protocol.Adapter
@@ -297,20 +301,39 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		if p.NotifyParentOnFinish != nil && !*p.NotifyParentOnFinish {
 			notifyParent = 0
 		}
+		normTags := protocol.NormalizeTaskTags(p.Tags)
+		tagsJSON := "[]"
+		if len(normTags) > 0 {
+			if tb, mErr := json.Marshal(normTags); mErr == nil {
+				tagsJSON = string(tb)
+			}
+		}
+		initialHopCount := 0
+		initialTraceID := newTraceID()
+		if p.ActorKind != protocol.ActorHuman && p.ParentTaskID != "" {
+			var parentHop int
+			var parentTrace string
+			if qErr := tx.QueryRowContext(ctx, `SELECT auto_hop_count, trace_id FROM tasks WHERE task_id = ?`, p.ParentTaskID).Scan(&parentHop, &parentTrace); qErr == nil {
+				initialHopCount = parentHop
+				if strings.TrimSpace(parentTrace) != "" {
+					initialTraceID = strings.TrimSpace(parentTrace)
+				}
+			}
+		}
 
 		taskID := newID("tsk")
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO tasks (
 				task_id, project_id, parent_task_id, delegated_by_attempt_id, delegated_role,
 				notify_parent_on_finish, delegation_depth,
-				title, goal,
+				title, goal, tags_json, auto_hop_count, trace_id,
 				required_capability, required_resources, preferred_adapter, desired_config_json,
 				part_id, location_id,
 				state, created_by, idempotency_key, version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?)
 		`, taskID, p.ProjectID, parentVal, delegatedByVal, delegatedRoleVal,
 			notifyParent, delegationDepth,
-			title, p.Goal,
+			title, p.Goal, tagsJSON, initialHopCount, initialTraceID,
 			p.RequiredCapability, string(reqResJSON), string(p.Adapter), string(cfgJSON),
 			partVal, locVal,
 			string(p.CreatedBy), idempVal, now, now)
@@ -759,6 +782,13 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 				WHERE inbox_id = ? AND state = 'open'
 			`, now, now, "inb:blk:"+lastAtt.AttemptID)
 		}
+		if p.ActorKind == protocol.ActorHuman {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+			`, newTraceID(), p.TaskID); err != nil {
+				return err
+			}
+		}
 
 		createdAtt, evAtt, err := createAttemptInTx(ctx, tx, createAttemptTxParams{
 			TaskID:            p.TaskID,
@@ -999,18 +1029,19 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	var wbSessionID string
 	var providerSessionID string
 	var sessionCWD string
+	var sessionLastSynced int
 	if protocol.SessionAdapter(p.Adapter).IsValid() {
 		reused := false
 		if !p.ForceNewSession {
 			var sid, cwd, rstate string
 			var provSID sql.NullString
-			var locked int
+			var locked, lastSynced int
 			err := tx.QueryRowContext(ctx, `
-				SELECT wb_session_id, provider_session_id, cwd, runtime_state, locked
+				SELECT wb_session_id, provider_session_id, cwd, runtime_state, locked, last_synced_attempt_no
 				FROM agent_sessions
 				WHERE task_id = ? AND machine_id = ? AND adapter = ?
 				ORDER BY created_at DESC, rowid DESC LIMIT 1
-			`, p.TaskID, machineID, string(p.Adapter)).Scan(&sid, &provSID, &cwd, &rstate, &locked)
+			`, p.TaskID, machineID, string(p.Adapter)).Scan(&sid, &provSID, &cwd, &rstate, &locked, &lastSynced)
 			if err == nil && locked == 0 && rstate != string(protocol.SessionDead) {
 				if p.WorktreePath == "" || cwd == p.WorktreePath {
 					wbSessionID = sid
@@ -1018,6 +1049,25 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 						providerSessionID = provSID.String
 					}
 					sessionCWD = cwd
+					sessionLastSynced = lastSynced
+					// Legacy smooth compat: if an existing session already has a provider_session_id
+					// from before last_synced_attempt_no existed, backfill its baseline watermark so its
+					// own prior turns are never re-injected as cross-adapter delta.
+					if providerSessionID != "" && sessionLastSynced == 0 {
+						var legacyMax int
+						if qErr := tx.QueryRowContext(ctx, `
+							SELECT COALESCE(MAX(attempt_no), 0)
+							FROM attempts
+							WHERE wb_session_id = ? AND state IN ('succeeded', 'needs_verification')
+						`, wbSessionID).Scan(&legacyMax); qErr == nil && legacyMax > 0 {
+							sessionLastSynced = legacyMax
+							_, _ = tx.ExecContext(ctx, `
+								UPDATE agent_sessions
+								SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
+								WHERE wb_session_id = ?
+							`, legacyMax, wbSessionID)
+						}
+					}
 					reused = true
 				}
 			}
@@ -1028,8 +1078,8 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			_, err := tx.ExecContext(ctx, `
 				INSERT INTO agent_sessions (
 					wb_session_id, task_id, project_id, machine_id, adapter,
-					cwd, desired_config_json, runtime_state, locked, last_activity_at, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', 0, ?, ?)
+					cwd, desired_config_json, runtime_state, locked, last_synced_attempt_no, last_activity_at, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', 0, 0, ?, ?)
 			`, wbSessionID, p.TaskID, p.ProjectID, machineID, string(p.Adapter),
 				sessionCWD, string(cfgBytes), p.Now, p.Now)
 			if err != nil {
@@ -1185,6 +1235,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	}
 	att.ProviderSessionID = providerSessionID
 	att.SessionCWD = sessionCWD
+	att.SessionLastSyncedAttemptNo = sessionLastSynced
 	att.DesiredConfig = p.DesiredConfig
 	return att, ev, nil
 }
@@ -1229,8 +1280,8 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var cancelReasonKind, steerInputID sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
-	var sessLocked sql.NullInt64
-	var cancelRequested int
+	var sessLocked, sessLastSynced sql.NullInt64
+	var cancelRequested, promptDispatched int
 	var finishedAt sql.NullInt64
 
 	err := tx.QueryRowContext(ctx, `
@@ -1239,11 +1290,11 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.wb_session_id, a.trigger_kind, a.trigger_payload_json, a.worktree_path,
 		       a.input_delivery_id, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
-		       a.last_acked_outbox, a.runner_instance_id, a.error_code, a.error_detail,
+		       a.last_acked_outbox, a.prompt_dispatched, a.runner_instance_id, a.error_code, a.error_detail,
 		       a.started_at, a.finished_at,
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id,
 		       a.desired_config_json, a.required_resources_json, a.anchor_json,
-		       s.provider_session_id, s.cwd, s.locked,
+		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no,
 		       t.desired_config_json, t.required_resources
 		FROM attempts a
 		LEFT JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
@@ -1255,11 +1306,11 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&wbSessID, &trigger, &a.TriggerPayloadJSON, &worktree,
 		&inputDlv, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
-		&a.LastAckedOutbox, &runnerInst, &errCode, &errDetail,
+		&a.LastAckedOutbox, &promptDispatched, &runnerInst, &errCode, &errDetail,
 		&a.StartedAt, &finishedAt,
 		&cancelRequested, &cancelReasonKind, &steerInputID,
 		&attCfgJSON, &attReqResJSON, &attAnchorJSON,
-		&provSID, &sessCWD, &sessLocked,
+		&provSID, &sessCWD, &sessLocked, &sessLastSynced,
 		&taskCfgJSON, &taskReqResJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1342,8 +1393,12 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	if sessCWD.Valid {
 		a.SessionCWD = sessCWD.String
 	}
+	a.PromptDispatched = promptDispatched != 0
 	if sessLocked.Valid {
 		a.SessionLocked = sessLocked.Int64 != 0
+	}
+	if sessLastSynced.Valid {
+		a.SessionLastSyncedAttemptNo = int(sessLastSynced.Int64)
 	}
 	a.DesiredConfig = map[string]string{}
 	if attCfgJSON.Valid && attCfgJSON.String != "" {
@@ -1775,6 +1830,15 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 	`, reason, now, att.AttemptID); err != nil {
 		return err
 	}
+	if att.PromptDispatched && att.WBSessionID != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agent_sessions
+			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
+			WHERE wb_session_id = ?
+		`, att.AttemptNo, att.WBSessionID); err != nil {
+			return err
+		}
+	}
 	if att.TriggerKind.IsInternalRollover() {
 		if att.TriggerKind == protocol.TriggerRolloverSeal {
 			if _, err := tx.ExecContext(ctx, `
@@ -1929,6 +1993,15 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 		return err
 	}
 	att.State = newAttState
+	if (att.PromptDispatched || newAttState == protocol.AttemptNeedsVerification) && att.WBSessionID != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agent_sessions
+			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
+			WHERE wb_session_id = ?
+		`, att.AttemptNo, att.WBSessionID); err != nil {
+			return err
+		}
+	}
 
 	if att.TriggerKind.IsInternalRollover() {
 		if att.TriggerKind == protocol.TriggerRolloverSeal {
@@ -2923,4 +2996,179 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		return nil
 	})
 	return projectID, deliveryIDs, deletedIDs, emitted, err
+}
+
+// CrossAdapterDeltaTurn summarizes one terminal turn produced by another ACP session
+// on the same task that the target agent_session has not yet observed.
+type CrossAdapterDeltaTurn struct {
+	AttemptID        string
+	AttemptNo        int
+	Adapter          protocol.Adapter
+	State            protocol.AttemptState
+	PromptText       string
+	ReplyText        string
+	ErrorDetail      string
+	OutputDeliveryID string
+	DeliverySummary  string
+	FilesChanged     int
+	Insertions       int
+	Deletions        int
+	FolderChanges    *protocol.FolderChangesSummary
+}
+
+// ListCrossAdapterDeltaTurns returns terminal valid turns on att.TaskID that occurred
+// strictly after the target agent_session's last_synced_attempt_no watermark and before
+// att.AttemptNo, executed outside att.WBSessionID, ordered by attempt_no ASC.
+func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecord) ([]CrossAdapterDeltaTurn, int, error) {
+	if strings.TrimSpace(att.TaskID) == "" || strings.TrimSpace(att.WBSessionID) == "" || att.AttemptNo <= 1 {
+		return nil, 0, nil
+	}
+	var out []CrossAdapterDeltaTurn
+	var syncedWatermark int
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var provSID sql.NullString
+		var lastSynced int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT provider_session_id, last_synced_attempt_no
+			FROM agent_sessions
+			WHERE wb_session_id = ?
+		`, att.WBSessionID).Scan(&provSID, &lastSynced); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		syncedWatermark = lastSynced
+		// Legacy smooth compat: if an existing session already has a provider_session_id
+		// and last_synced_attempt_no == 0, derive baseline from its own prior completed turns.
+		if provSID.Valid && strings.TrimSpace(provSID.String) != "" && syncedWatermark == 0 {
+			var legacyMax int
+			if qErr := tx.QueryRowContext(ctx, `
+				SELECT COALESCE(MAX(attempt_no), 0)
+				FROM attempts
+				WHERE wb_session_id = ? AND attempt_id != ? AND state IN ('succeeded', 'needs_verification')
+			`, att.WBSessionID, att.AttemptID).Scan(&legacyMax); qErr != nil {
+				return qErr
+			}
+			syncedWatermark = legacyMax
+		}
+
+		var taskGoal string
+		_ = tx.QueryRowContext(ctx, `SELECT goal FROM tasks WHERE task_id = ?`, att.TaskID).Scan(&taskGoal)
+
+		rows, err := tx.QueryContext(ctx, `
+			SELECT a.attempt_id, a.attempt_no, a.adapter, a.state,
+			       a.trigger_payload_json, a.error_detail, a.output_delivery_id, a.folder_changes_json,
+			       d.summary, d.manifest_json
+			FROM attempts a
+			LEFT JOIN deliveries d ON d.delivery_id = a.output_delivery_id
+			WHERE a.task_id = ?
+			  AND a.attempt_no > ?
+			  AND a.attempt_no < ?
+			  AND (a.wb_session_id IS NULL OR a.wb_session_id != ?)
+			  AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND (
+				a.state IN ('succeeded', 'needs_verification')
+				OR (a.state IN ('failed', 'cancelled', 'expired') AND (a.prompt_dispatched = 1 OR a.output_delivery_id IS NOT NULL))
+			  )
+			ORDER BY a.attempt_no ASC
+		`, att.TaskID, syncedWatermark, att.AttemptNo, att.WBSessionID)
+		if err != nil {
+			return err
+		}
+		type rawRow struct {
+			turn            CrossAdapterDeltaTurn
+			triggerPayload  string
+			folderChanges   sql.NullString
+			manifestJSON    sql.NullString
+		}
+		var rawRows []rawRow
+		for rows.Next() {
+			var rr rawRow
+			var adapterStr, stateStr string
+			var errDetail, outDlv, dlvSummary sql.NullString
+			if err := rows.Scan(
+				&rr.turn.AttemptID, &rr.turn.AttemptNo, &adapterStr, &stateStr,
+				&rr.triggerPayload, &errDetail, &outDlv, &rr.folderChanges,
+				&dlvSummary, &rr.manifestJSON,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			rr.turn.Adapter = protocol.Adapter(adapterStr)
+			rr.turn.State = protocol.AttemptState(stateStr)
+			if errDetail.Valid {
+				rr.turn.ErrorDetail = errDetail.String
+			}
+			if outDlv.Valid {
+				rr.turn.OutputDeliveryID = outDlv.String
+			}
+			if dlvSummary.Valid {
+				rr.turn.DeliverySummary = dlvSummary.String
+			}
+			rawRows = append(rawRows, rr)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		for _, rr := range rawRows {
+			t := rr.turn
+			t.PromptText = strings.TrimSpace(extractBoundedPromptText(rr.triggerPayload))
+			if t.PromptText == "" && t.AttemptNo == 1 {
+				t.PromptText = strings.TrimSpace(taskGoal)
+			}
+			if rr.manifestJSON.Valid && strings.TrimSpace(rr.manifestJSON.String) != "" {
+				var m protocol.DeliveryManifest
+				if json.Unmarshal([]byte(rr.manifestJSON.String), &m) == nil {
+					t.FilesChanged = m.FilesChanged
+					t.Insertions = m.Insertions
+					t.Deletions = m.Deletions
+				}
+			}
+			if rr.folderChanges.Valid && strings.TrimSpace(rr.folderChanges.String) != "" {
+				var fc protocol.FolderChangesSummary
+				if json.Unmarshal([]byte(rr.folderChanges.String), &fc) == nil {
+					t.FolderChanges = &fc
+				}
+			}
+
+			// Collect assistant reply text from acp.message_batch events for this attempt.
+			evRows, evErr := tx.QueryContext(ctx, `
+				SELECT payload_json
+				FROM events
+				WHERE attempt_id = ? AND kind = 'acp.message_batch'
+				ORDER BY seq ASC
+				LIMIT 2000
+			`, t.AttemptID)
+			if evErr != nil {
+				return evErr
+			}
+			var replySB strings.Builder
+			for evRows.Next() {
+				var pJSON string
+				if err := evRows.Scan(&pJSON); err != nil {
+					evRows.Close()
+					return err
+				}
+				var payload map[string]any
+				if json.Unmarshal([]byte(pJSON), &payload) == nil {
+					if txt, ok := payload["text"].(string); ok && txt != "" {
+						replySB.WriteString(txt)
+					}
+				}
+			}
+			if err := evRows.Err(); err != nil {
+				evRows.Close()
+				return err
+			}
+			evRows.Close()
+			t.ReplyText = strings.TrimSpace(replySB.String())
+			out = append(out, t)
+		}
+		return nil
+	})
+	return out, syncedWatermark, err
 }

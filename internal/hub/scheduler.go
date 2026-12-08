@@ -605,6 +605,7 @@ func (s *Server) buildAttemptDispatchFrame(
 	preserveWorktree := att.TriggerKind == protocol.TriggerRolloverRenew
 	temporaryThoughtLevel := ""
 	rolloverFallbackHeader := ""
+	hasHebi8Opening := false
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
@@ -633,6 +634,9 @@ func (s *Server) buildAttemptDispatchFrame(
 			if fh, ok := tp["rolloverFallbackHeader"].(string); ok && strings.TrimSpace(fh) != "" {
 				rolloverFallbackHeader = strings.TrimSpace(fh)
 			}
+			if gen, ok := tp["hebi8OpeningGeneration"].(float64); ok && gen > 0 {
+				hasHebi8Opening = true
+			}
 		}
 	}
 	if prompt == "" {
@@ -646,6 +650,18 @@ func (s *Server) buildAttemptDispatchFrame(
 			return protocol.AttemptDispatchFrame{}, decErr
 		}
 		prompt = decorated
+	}
+	if !att.TriggerKind.IsInternalRollover() &&
+		!forceNewProviderSession &&
+		rolloverFallbackHeader == "" &&
+		!hasHebi8Opening &&
+		!strings.Contains(prompt, "<hebi8_fold_opening") &&
+		!strings.Contains(prompt, "<cross_adapter_delta") &&
+		att.WBSessionID != "" &&
+		att.AttemptNo > 1 {
+		if delta := s.buildCrossAdapterDeltaBlock(ctx, att); delta != "" {
+			prompt = delta + "\n\n" + prompt
+		}
 	}
 	if rolloverFallbackHeader != "" && !att.TriggerKind.IsInternalRollover() {
 		prompt = rolloverFallbackHeader + "\n\n" + prompt
@@ -783,6 +799,18 @@ func (s *Server) buildAttemptDispatchFrame(
 		}
 	}
 
+	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole)
+	if !att.TriggerKind.IsInternalRollover() {
+		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
+			if line := formatWorkspacePresenceLine(presence); line != "" {
+				sysPromptAppend += "\n\n" + line
+				if s.bus != nil {
+					s.bus.markPresenceReminded(att.AttemptID, presence.UpdatedAt)
+				}
+			}
+		}
+	}
+
 	return protocol.AttemptDispatchFrame{
 		Type:                    protocol.RunnerMsgAttemptDispatch,
 		AttemptID:               att.AttemptID,
@@ -810,7 +838,7 @@ func (s *Server) buildAttemptDispatchFrame(
 		DesiredConfig:           att.DesiredConfig,
 		ExplicitFullPermission:  explicitFullPermission,
 		ProjectEnv:              projectEnv,
-		SystemPromptAppend:      buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole),
+		SystemPromptAppend:      sysPromptAppend,
 		InputDelivery:           inputDlv,
 		Prompt:                  prompt,
 		RequiredResources:       att.RequiredResources,

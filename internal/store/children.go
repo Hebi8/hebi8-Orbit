@@ -1391,6 +1391,7 @@ CREATE TABLE attempts_v7_rebuild (
   location_id         TEXT,
   isolation           TEXT,
   folder_changes_json TEXT,
+  prompt_dispatched   INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
   UNIQUE (attempt_id, task_id, project_id)

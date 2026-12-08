@@ -793,6 +793,36 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 			return nil
 		}
 
+		// Dead-letter isolation: once attempts reaches MaxWakeAttempts (5), mark the ticket
+		// permanently 'failed' so poison pills never block this mailbox's subsequent tickets.
+		if t.Attempts >= model.MaxWakeAttempts {
+			t.State = model.WakeStateFailed
+			t.LeaseOwner = ""
+			t.LeaseUntilMs = 0
+			t.LastError = strings.TrimSpace(req.Error)
+			if t.LastError == "" {
+				t.LastError = "max_attempts_exceeded"
+			}
+			t.UpdatedAt = now
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wake_tickets
+				SET state = 'failed',
+				    lease_owner = '',
+				    lease_until_ms = 0,
+				    last_error = ?,
+				    updated_at = ?
+				WHERE ticket_id = ? AND state = 'leased' AND lease_seq = ?
+			`, t.LastError, t.UpdatedAt, ticketID, req.LeaseSeq); err != nil {
+				return err
+			}
+			notifyHostID, err = nextPendingHeadHostTx(ctx, tx, t.MailboxID)
+			if err != nil {
+				return err
+			}
+			ticket = t
+			return nil
+		}
+
 		delayMs := ComputeNackBackoffMs(t.Attempts, req.RetryAfterMs)
 		t.State = model.WakeStatePending
 		t.LeaseOwner = ""

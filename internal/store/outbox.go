@@ -349,7 +349,11 @@ func applyActiveOutboxItemTx(
 	switch item.FrameType {
 	case protocol.OutboxFrameEvents:
 		subEvents := extractSubEvents(item)
+		sawMessageBatch := false
 		for idx, sub := range subEvents {
+			if sub.Kind == protocol.EventACPMessageBatch {
+				sawMessageBatch = true
+			}
 			subID := sub.EventID
 			if subID == "" {
 				if len(subEvents) == 1 && item.EventID != "" {
@@ -385,6 +389,14 @@ func applyActiveOutboxItemTx(
 			if inserted {
 				res.Events = append(res.Events, ev)
 			}
+		}
+		if sawMessageBatch && !att.PromptDispatched {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE attempts SET prompt_dispatched = 1 WHERE attempt_id = ? AND prompt_dispatched = 0
+			`, att.AttemptID); err != nil {
+				return err
+			}
+			att.PromptDispatched = true
 		}
 		return nil
 
@@ -664,7 +676,20 @@ func applyStateFrameTx(
 		}
 	}
 
-	// Update agent_sessions metadata when provided
+	isTerminal := !protocol.IsActiveAttemptState(newState)
+	promptDispatched := att.PromptDispatched ||
+		newState == protocol.AttemptRunning ||
+		newState == protocol.AttemptSwarmMonitoring ||
+		newState == protocol.AttemptWaitingApproval ||
+		newState == protocol.AttemptSucceeded ||
+		newState == protocol.AttemptNeedsVerification
+	promptDispatchedInt := 0
+	if promptDispatched {
+		promptDispatchedInt = 1
+	}
+
+	// Update agent_sessions metadata when provided, and advance last_synced_attempt_no atomically
+	// when a prompt-dispatched attempt reaches terminal state.
 	if att.WBSessionID != "" {
 		sessState := protocol.SessionLive
 		lockInt := 0
@@ -672,21 +697,28 @@ func applyStateFrameTx(
 			sessState = protocol.SessionDead
 			lockInt = 1
 		}
+		advanceSyncInt := 0
+		if isTerminal && promptDispatched {
+			advanceSyncInt = 1
+		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
 			SET provider_session_id = COALESCE(NULLIF(?, ''), provider_session_id),
 			    cwd = COALESCE(NULLIF(?, ''), cwd),
 			    runtime_state = ?,
 			    locked = CASE WHEN ? = 1 THEN 1 ELSE locked END,
+			    last_synced_attempt_no = CASE WHEN ? = 1 THEN MAX(last_synced_attempt_no, ?) ELSE last_synced_attempt_no END,
 			    last_activity_at = ?
 			WHERE wb_session_id = ?
-		`, provSID, worktree, string(sessState), lockInt, ts, att.WBSessionID)
+		`, provSID, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, ts, att.WBSessionID)
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}
+		if advanceSyncInt == 1 && att.AttemptNo > att.SessionLastSyncedAttemptNo {
+			att.SessionLastSyncedAttemptNo = att.AttemptNo
+		}
 	}
 
-	isTerminal := !protocol.IsActiveAttemptState(newState)
 	var finishedAtVal any
 	if isTerminal {
 		finishedAtVal = ts
@@ -708,6 +740,7 @@ func applyStateFrameTx(
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = ?,
+		    prompt_dispatched = CASE WHEN ? = 1 THEN 1 ELSE prompt_dispatched END,
 		    worktree_path = COALESCE(NULLIF(?, ''), worktree_path),
 		    base_sha = COALESCE(NULLIF(?, ''), base_sha),
 		    completion_source = COALESCE(?, completion_source),
@@ -718,10 +751,11 @@ func applyStateFrameTx(
 		    folder_changes_json = COALESCE(?, folder_changes_json),
 		    finished_at = COALESCE(?, finished_at)
 		WHERE attempt_id = ?
-	`, string(newState), worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, att.AttemptID); err != nil {
+	`, string(newState), promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState
+	att.PromptDispatched = promptDispatched
 	if worktree != "" {
 		att.WorktreePath = worktree
 	}

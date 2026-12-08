@@ -43,6 +43,8 @@ func runBus(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runBusRSS(ctx, args[1:], stdout, stderr)
 	case "schedule", "sched":
 		return runBusSchedule(ctx, args[1:], stdout, stderr)
+	case "presence":
+		return runBusPresence(ctx, args[1:], stdout, stderr)
 	case "hook-check":
 		return runBusHookCheck(ctx, args[1:], stdout, stderr)
 	default:
@@ -54,7 +56,8 @@ func runBus(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 func printBusUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
   h8o bus status [--hub <url>] [--json]
-  h8o bus say --to <user|@parent|taskId> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--idempotency-key <k>] [--json]
+  h8o bus presence [online|sleeping|away|focus] [--note "..."] [--hub <url>] [--json]
+  h8o bus say --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
   h8o bus read [--mailbox <id>] [--limit 20] [--include-read] [--json]
   h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
   h8o bus subscribe <list|subscribe|unsubscribe|add_rss|post_topic> [flags]
@@ -107,16 +110,51 @@ func runBusStatus(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return writeRawJSON(stdout, raw)
 }
 
+func runBusPresence(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("bus presence", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cf := registerBusCommonFlags(fs)
+	note := fs.String("note", "", "optional owner presence note")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 && strings.TrimSpace(*note) == "" {
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodGet, "/api/v1/bus/presence", nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+	}
+	if fs.NArg() == 0 {
+		return errors.New("status is required when setting --note (online|sleeping|away|focus)")
+	}
+	status := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	noteVal := strings.TrimSpace(*note)
+	if noteVal == "" && fs.NArg() > 1 {
+		noteVal = strings.TrimSpace(strings.Join(fs.Args()[1:], " "))
+	}
+	raw, err := cf.hubClient().doJSON(ctx, http.MethodPut, "/api/v1/bus/presence", map[string]any{
+		"status": status,
+		"note":   noteVal,
+	})
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
+}
+
 func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("bus say", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cf := registerBusCommonFlags(fs)
-	to := fs.String("to", "", "target: user, @parent, or taskId")
+	to := fs.String("to", "", "target: user, @parent, taskId, or fanout selector (@all|@alls|@proj:<id>|@tag:<tag>)")
 	from := fs.String("from", "", "optional sender mailbox (Hub REST mode only)")
 	body := fs.String("body", "", "message body (or pass as positional args)")
 	replyTo := fs.String("reply-to", "", "optional msg_id being replied to")
 	priority := fs.String("priority", "", "normal|urgent")
 	idem := fs.String("idempotency-key", "", "optional deduplication key")
+	wake := fs.Bool("wake", false, "wake idle sessions when using fanout selectors (default false)")
+	claimCheck := fs.String("claim-check", "", "optional Claim Check pointer (JSON object or ref/URI string)")
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
@@ -127,6 +165,17 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	target := strings.TrimSpace(*to)
 	if target == "" || msgBody == "" {
 		return errors.New("--to and --body are required")
+	}
+
+	var claimCheckObj map[string]any
+	if rawCC := strings.TrimSpace(*claimCheck); rawCC != "" {
+		if strings.HasPrefix(rawCC, "{") {
+			if err := json.Unmarshal([]byte(rawCC), &claimCheckObj); err != nil {
+				return fmt.Errorf("invalid --claim-check JSON: %w", err)
+			}
+		} else {
+			claimCheckObj = map[string]any{"ref": rawCC}
+		}
 	}
 
 	var raw []byte
@@ -145,6 +194,12 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if v := strings.TrimSpace(*idem); v != "" {
 			payload["idempotency_key"] = v
 		}
+		if *wake {
+			payload["wake"] = true
+		}
+		if len(claimCheckObj) > 0 {
+			payload["claim_check"] = claimCheckObj
+		}
 		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-say", payload)
 	} else {
 		payload := map[string]any{
@@ -162,6 +217,12 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 		if v := strings.TrimSpace(*idem); v != "" {
 			payload["idempotency_key"] = v
+		}
+		if *wake {
+			payload["wake"] = true
+		}
+		if len(claimCheckObj) > 0 {
+			payload["claim_check"] = claimCheckObj
 		}
 		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/say", payload)
 	}

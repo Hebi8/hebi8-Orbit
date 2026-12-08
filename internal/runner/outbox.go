@@ -137,6 +137,21 @@ CREATE TABLE IF NOT EXISTS cancelled_attempts (
   lease_token TEXT NOT NULL DEFAULT '',
   created_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bus_spool (
+  spool_seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+  spool_id        TEXT NOT NULL UNIQUE,
+  action          TEXT NOT NULL,
+  task_id         TEXT NOT NULL,
+  attempt_id      TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  payload_json    TEXT NOT NULL,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT NOT NULL DEFAULT '',
+  created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bus_spool_task ON bus_spool(task_id, spool_seq ASC);
 `
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		_ = db.Close()
@@ -227,6 +242,38 @@ func (o *LocalOutbox) Enqueue(
 		TS:        now,
 	}
 	return item, nil
+}
+
+// EnqueueIdempotent inserts an outbox item unless eventID already exists in outbox_items,
+// in which case it returns the existing item with deduplicated=true without failing.
+func (o *LocalOutbox) EnqueueIdempotent(
+	ctx context.Context,
+	attemptID, leaseToken, eventID string,
+	frameType protocol.OutboxFrameType,
+	payload map[string]any,
+) (protocol.OutboxItem, bool, error) {
+	if strings.TrimSpace(eventID) != "" {
+		var existing protocol.OutboxItem
+		var fType, payloadJSON string
+		err := o.db.QueryRowContext(ctx, `
+			SELECT outbox_seq, event_id, frame_type, payload_json, ts
+			FROM outbox_items WHERE event_id = ?
+		`, eventID).Scan(&existing.OutboxSeq, &existing.EventID, &fType, &payloadJSON, &existing.TS)
+		if err == nil {
+			existing.FrameType = protocol.OutboxFrameType(fType)
+			existing.Payload = map[string]any{}
+			_ = json.Unmarshal([]byte(payloadJSON), &existing.Payload)
+			return existing, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return protocol.OutboxItem{}, false, err
+		}
+	}
+	item, err := o.Enqueue(ctx, attemptID, leaseToken, eventID, frameType, payload)
+	if err != nil {
+		return protocol.OutboxItem{}, false, err
+	}
+	return item, false, nil
 }
 
 // AttemptOutboxSummary identifies an attempt that currently has unacked items waiting to flush.
@@ -660,4 +707,130 @@ func (o *LocalOutbox) HasUnemittedFinalDelivery(ctx context.Context, attemptID s
 		return false, err
 	}
 	return cnt > 0, nil
+}
+
+// BusSpoolItem represents a locally persisted outbound bus delegate write awaiting Hub reconnection.
+type BusSpoolItem struct {
+	SpoolSeq       int64
+	SpoolID        string
+	Action         string
+	TaskID         string
+	AttemptID      string
+	IdempotencyKey string
+	PayloadJSON    string
+	Attempts       int
+	LastError      string
+	CreatedAt      int64
+}
+
+// EnqueueBusSpool atomically persists an idempotent outbound bus write in bus_spool.
+// If an entry with the same idempotency_key already exists, the existing row is returned.
+func (o *LocalOutbox) EnqueueBusSpool(ctx context.Context, item BusSpoolItem) (BusSpoolItem, error) {
+	item.SpoolID = strings.TrimSpace(item.SpoolID)
+	item.Action = strings.TrimSpace(item.Action)
+	item.TaskID = strings.TrimSpace(item.TaskID)
+	item.AttemptID = strings.TrimSpace(item.AttemptID)
+	item.IdempotencyKey = strings.TrimSpace(item.IdempotencyKey)
+	if item.SpoolID == "" || item.Action == "" || item.IdempotencyKey == "" || strings.TrimSpace(item.PayloadJSON) == "" {
+		return BusSpoolItem{}, errors.New("spool_id, action, idempotency_key, and payload_json are required")
+	}
+	if item.CreatedAt <= 0 {
+		item.CreatedAt = time.Now().UnixMilli()
+	}
+
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return BusSpoolItem{}, err
+	}
+	defer tx.Rollback()
+
+	var existing BusSpoolItem
+	err = tx.QueryRowContext(ctx, `
+		SELECT spool_seq, spool_id, action, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at
+		FROM bus_spool WHERE idempotency_key = ?
+	`, item.IdempotencyKey).Scan(
+		&existing.SpoolSeq, &existing.SpoolID, &existing.Action, &existing.TaskID, &existing.AttemptID,
+		&existing.IdempotencyKey, &existing.PayloadJSON, &existing.Attempts, &existing.LastError, &existing.CreatedAt,
+	)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return BusSpoolItem{}, err
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO bus_spool (spool_id, action, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 0, '', ?)
+	`, item.SpoolID, item.Action, item.TaskID, item.AttemptID, item.IdempotencyKey, item.PayloadJSON, item.CreatedAt)
+	if err != nil {
+		return BusSpoolItem{}, fmt.Errorf("insert bus_spool: %w", err)
+	}
+	seq, _ := res.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return BusSpoolItem{}, err
+	}
+	item.SpoolSeq = seq
+	return item, nil
+}
+
+// ListBusSpool returns up to limit spooled items in strict FIFO (spool_seq ASC) order.
+func (o *LocalOutbox) ListBusSpool(ctx context.Context, limit int) ([]BusSpoolItem, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := o.db.QueryContext(ctx, `
+		SELECT spool_seq, spool_id, action, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at
+		FROM bus_spool
+		ORDER BY spool_seq ASC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BusSpoolItem
+	for rows.Next() {
+		var it BusSpoolItem
+		if err := rows.Scan(
+			&it.SpoolSeq, &it.SpoolID, &it.Action, &it.TaskID, &it.AttemptID,
+			&it.IdempotencyKey, &it.PayloadJSON, &it.Attempts, &it.LastError, &it.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// DeleteBusSpool removes a delivered or deterministically rejected spool entry.
+func (o *LocalOutbox) DeleteBusSpool(ctx context.Context, spoolID string) error {
+	if strings.TrimSpace(spoolID) == "" {
+		return nil
+	}
+	_, err := o.db.ExecContext(ctx, `DELETE FROM bus_spool WHERE spool_id = ?`, strings.TrimSpace(spoolID))
+	return err
+}
+
+// RecordBusSpoolAttemptError increments attempts and records the latest transient error string.
+func (o *LocalOutbox) RecordBusSpoolAttemptError(ctx context.Context, spoolID, lastErr string) error {
+	if strings.TrimSpace(spoolID) == "" {
+		return nil
+	}
+	if len(lastErr) > 512 {
+		lastErr = lastErr[:512]
+	}
+	_, err := o.db.ExecContext(ctx, `
+		UPDATE bus_spool SET attempts = attempts + 1, last_error = ? WHERE spool_id = ?
+	`, lastErr, strings.TrimSpace(spoolID))
+	return err
+}
+
+// CountBusSpool returns the number of pending rows currently persisted in bus_spool.
+func (o *LocalOutbox) CountBusSpool(ctx context.Context) (int, error) {
+	var cnt int
+	if err := o.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bus_spool`).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
 }

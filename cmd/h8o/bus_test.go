@@ -288,3 +288,113 @@ func TestBusCLI_HookCheckFailOpenAndFormats(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestWave1CLI_BusPresenceFanoutAndTasksQueue(t *testing.T) {
+	var mu sync.Mutex
+	type reqRec struct {
+		Method string
+		Path   string
+		Body   map[string]any
+	}
+	var seen []reqRec
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		seen = append(seen, reqRec{Method: r.Method, Path: r.URL.Path, Body: body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/bus/presence":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "online", "note": "", "updatedAt": 100})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/bus/presence":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": body["status"], "note": body["note"], "updatedAt": 200})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/bus/say":
+			_ = json.NewEncoder(w).Encode(map[string]any{"fanout": true, "selector": body["to"], "wake": body["wake"]})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/tasks/tsk_1/queue":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"inputId": "inp_1", "taskId": "tsk_1", "position": 1, "source": "human", "kind": "followup", "body": "next step"},
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/tasks/tsk_1/queue/inp_1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "inputId": "inp_1"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/tasks/tsk_1/queue/inp_2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"inputId": "inp_2", "body": body["body"]})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hubSrv.Close()
+
+	t.Setenv("ORBIT_RUNNER_SOCK", "")
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+
+	var out, errBuf bytes.Buffer
+	// 1. GET presence
+	if err := run(context.Background(), []string{"bus", "presence", "--hub", hubSrv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("bus presence get failed: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"online"`) {
+		t.Fatalf("expected online presence JSON, got %s", out.String())
+	}
+
+	// 2. PUT presence
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "presence", "sleeping", "--note", "quiet hours", "--hub", hubSrv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("bus presence set failed: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"sleeping"`) || !strings.Contains(out.String(), `"quiet hours"`) {
+		t.Fatalf("unexpected presence set output: %s", out.String())
+	}
+
+	// 3. bus say with --wake and --claim-check
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--hub", hubSrv.URL, "--to", "@all", "--body", "release freeze", "--wake", "--claim-check", `{"delivery_id":"dlv_9"}`}, &out, &errBuf); err != nil {
+		t.Fatalf("bus say fanout failed: %v stderr=%s", err, errBuf.String())
+	}
+
+	// 4. tasks queue list / withdraw / replace
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"tasks", "queue", "list", "tsk_1", "--hub", hubSrv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("tasks queue list failed: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "inp_1") || !strings.Contains(out.String(), "next step") {
+		t.Fatalf("unexpected queue list output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"tasks", "queue", "withdraw", "tsk_1", "inp_1", "--hub", hubSrv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("tasks queue withdraw failed: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Withdrawn queued input inp_1") {
+		t.Fatalf("unexpected withdraw output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"tasks", "queue", "replace", "tsk_1", "inp_2", "--message", "revised task", "--hub", hubSrv.URL}, &out, &errBuf); err != nil {
+		t.Fatalf("tasks queue replace failed: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Replaced queued input inp_2") {
+		t.Fatalf("unexpected replace output: %s", out.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 6 {
+		t.Fatalf("expected 6 hub requests, got %d: %+v", len(seen), seen)
+	}
+	cc, _ := seen[2].Body["claim_check"].(map[string]any)
+	if seen[2].Body["wake"] != true || cc["delivery_id"] != "dlv_9" {
+		t.Fatalf("unexpected bus say payload: %+v", seen[2].Body)
+	}
+	if seen[5].Method != http.MethodPatch || seen[5].Body["body"] != "revised task" {
+		t.Fatalf("unexpected replace payload: %+v", seen[5])
+	}
+}

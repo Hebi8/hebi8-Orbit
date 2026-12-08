@@ -51,7 +51,7 @@ export type PendingInputKind = (typeof PendingInputKindValues)[number];
 export const PendingInputStateValues = ["queued", "dispatched", "cancelled"] as const;
 export type PendingInputState = (typeof PendingInputStateValues)[number];
 
-export const PendingInputSourceValues = ["human", "diff_drawer", "ryugi", "pa", "system"] as const;
+export const PendingInputSourceValues = ["human", "diff_drawer", "ryugi", "pa", "agent", "system"] as const;
 export type PendingInputSource = (typeof PendingInputSourceValues)[number];
 
 export const FollowupModeValues = ["queue", "steer", "fork_new_session"] as const;
@@ -93,7 +93,7 @@ export type InboxCategory = (typeof InboxCategoryValues)[number];
 export const InboxStateValues = ["open", "resolved", "dismissed"] as const;
 export type InboxState = (typeof InboxStateValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "session.rollover", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "session.rollover", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -170,6 +170,9 @@ export type SessionRolloverTrigger = (typeof SessionRolloverTriggerValues)[numbe
 
 export const SessionRolloverStatusValues = ["sealing", "sealed", "switching", "done", "failed", "interrupted"] as const;
 export type SessionRolloverStatus = (typeof SessionRolloverStatusValues)[number];
+
+export const WorkspacePresenceStatusValues = ["online", "sleeping", "away", "focus"] as const;
+export type WorkspacePresenceStatus = (typeof WorkspacePresenceStatusValues)[number];
 
 export interface APIError {
   code: string;
@@ -798,6 +801,7 @@ export interface TaskSummary {
   pendingChildApprovals?: number;
   title: string;
   goal: string;
+  tags?: string[];
   requiredCapability: string;
   preferredAdapter: Adapter;
   state: TaskState;
@@ -1151,6 +1155,7 @@ export interface CreateTaskSourceInput {
 export interface CreateTaskRequest {
   title?: string;
   goal: string;
+  tags?: string[];
   parentTaskId?: string;
   delegatedByAttemptId?: string;
   delegatedRole?: string;
@@ -1175,6 +1180,7 @@ export interface CreateChildTaskRequest {
   title?: string;
   role?: string;
   goal: string;
+  tags?: string[];
   projectId?: string;
   machineId?: string;
   partId?: string;
@@ -1255,6 +1261,7 @@ export interface FollowupTaskResponse {
   task: TaskSummary;
   attempt?: AttemptView | null;
   pendingInput?: PendingInput | null;
+  pendingInputId?: string;
   rollover?: TaskRolloverSummary | null;
   forkedTaskId?: string;
   dispatched: boolean;
@@ -1918,6 +1925,17 @@ export interface RyugiArtifactContentResponse {
   filename: string;
   locator: string;
   text: string;
+}
+
+export interface WorkspacePresence {
+  status: WorkspacePresenceStatus;
+  note?: string;
+  updatedAt: number;
+}
+
+export interface UpdateWorkspacePresenceRequest {
+  status: WorkspacePresenceStatus;
+  note?: string;
 }
 
 export interface LiveAttemptInfo {

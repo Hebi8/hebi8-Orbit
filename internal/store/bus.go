@@ -443,3 +443,293 @@ func (s *Store) TaskNeedsVerification(ctx context.Context, taskID string) (bool,
 	})
 	return needs, err
 }
+
+// GetWorkspacePresence loads the retained global owner presence state (defaults to "online").
+func (s *Store) GetWorkspacePresence(ctx context.Context) (protocol.WorkspacePresence, error) {
+	out := protocol.WorkspacePresence{
+		Status: protocol.WorkspacePresenceOnline,
+	}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var statusStr, note string
+		var updatedAt int64
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT status, note, updated_at
+			FROM workspace_presence
+			WHERE id = 'default'
+		`).Scan(&statusStr, &note, &updatedAt)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		st := protocol.WorkspacePresenceStatus(statusStr)
+		if !st.IsValid() {
+			st = protocol.WorkspacePresenceOnline
+		}
+		out = protocol.WorkspacePresence{
+			Status:    st,
+			Note:      note,
+			UpdatedAt: updatedAt,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// SetWorkspacePresence updates the retained global owner presence state atomically.
+func (s *Store) SetWorkspacePresence(ctx context.Context, status protocol.WorkspacePresenceStatus, note string) (protocol.WorkspacePresence, error) {
+	status = protocol.WorkspacePresenceStatus(strings.ToLower(strings.TrimSpace(string(status))))
+	if !status.IsValid() {
+		return protocol.WorkspacePresence{}, fmt.Errorf("%w: invalid workspace presence status %q (expected online|sleeping|away|focus)", ErrInvalidInput, status)
+	}
+	note = strings.TrimSpace(note)
+	if runes := []rune(note); len(runes) > 400 {
+		note = string(runes[:400])
+	}
+	now := time.Now().UnixMilli()
+	var out protocol.WorkspacePresence
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var prevUpdated int64
+		_ = tx.QueryRowContext(ctx, `SELECT updated_at FROM workspace_presence WHERE id = 'default'`).Scan(&prevUpdated)
+		if now <= prevUpdated {
+			now = prevUpdated + 1
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO workspace_presence (id, status, note, updated_at)
+			VALUES ('default', ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				status = excluded.status,
+				note = excluded.note,
+				updated_at = excluded.updated_at
+		`, string(status), note, now); err != nil {
+			return err
+		}
+		out = protocol.WorkspacePresence{
+			Status:    status,
+			Note:      note,
+			UpdatedAt: now,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// TaskBusContext holds authoritative Hop-TTL and trace lineage fields for a task.
+type TaskBusContext struct {
+	AutoHopCount int
+	TraceID      string
+}
+
+// GetTaskBusContext returns the current auto_hop_count and trace_id of taskID.
+func (s *Store) GetTaskBusContext(ctx context.Context, taskID string) (TaskBusContext, error) {
+	var out TaskBusContext
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT auto_hop_count, trace_id FROM tasks WHERE task_id = ?
+		`, strings.TrimSpace(taskID)).Scan(&out.AutoHopCount, &out.TraceID)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		}
+		return qErr
+	})
+	return out, err
+}
+
+// RaiseTaskAutoHopCount monotonically raises tasks.auto_hop_count (and sets trace_id if provided)
+// when an active turn reads an incoming agent bus message with a higher hop count.
+func (s *Store) RaiseTaskAutoHopCount(ctx context.Context, taskID string, hopCount int, traceID string) error {
+	taskID = strings.TrimSpace(taskID)
+	traceID = strings.TrimSpace(traceID)
+	if taskID == "" || hopCount <= 0 {
+		return nil
+	}
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET auto_hop_count = MAX(auto_hop_count, ?),
+			    trace_id = CASE WHEN ? != '' THEN ? ELSE trace_id END
+			WHERE task_id = ?
+		`, hopCount, traceID, traceID, taskID)
+		return err
+	})
+}
+
+// ListBusFanoutTasks resolves hierarchical bus fanout selectors:
+//   - "@all": all unarchived, non-cancelled, non-_pa top-level sessions
+//   - "@alls": all unarchived, non-cancelled, non-_pa top-level + child worker sessions
+//   - "@proj:<projectId>": active top-level sessions under <projectId>
+//   - "@proj:<projectId>:alls": active top-level + child sessions under <projectId>
+//   - "@tag:<tag>": active sessions whose tags_json contains <tag> (case-insensitive)
+func (s *Store) ListBusFanoutTasks(ctx context.Context, selector, excludeTaskID string) ([]protocol.TaskSummary, error) {
+	sel := strings.TrimSpace(selector)
+	excludeTaskID = strings.TrimSpace(excludeTaskID)
+	var out []protocol.TaskSummary
+
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var (
+			query string
+			args  []any
+			tag   string
+		)
+		switch {
+		case sel == "@all":
+			query = taskSummarySelectSQL + `
+				WHERE t.archived_at IS NULL
+				  AND t.state != 'cancelled'
+				  AND t.project_id != ?
+				  AND (t.parent_task_id IS NULL OR t.parent_task_id = '')
+				ORDER BY t.updated_at DESC
+			`
+			args = []any{protocol.PAProjectID}
+
+		case sel == "@alls":
+			query = taskSummarySelectSQL + `
+				WHERE t.archived_at IS NULL
+				  AND t.state != 'cancelled'
+				  AND t.project_id != ?
+				ORDER BY t.updated_at DESC
+			`
+			args = []any{protocol.PAProjectID}
+
+		case strings.HasPrefix(sel, "@proj:"):
+			rest := strings.TrimSpace(strings.TrimPrefix(sel, "@proj:"))
+			includeChildren := false
+			if strings.HasSuffix(rest, ":alls") {
+				includeChildren = true
+				rest = strings.TrimSpace(strings.TrimSuffix(rest, ":alls"))
+			}
+			if rest == "" {
+				return fmt.Errorf("%w: empty project selector %q", ErrInvalidInput, sel)
+			}
+			if includeChildren {
+				query = taskSummarySelectSQL + `
+					WHERE t.archived_at IS NULL
+					  AND t.state != 'cancelled'
+					  AND t.project_id = ?
+					ORDER BY t.updated_at DESC
+				`
+			} else {
+				query = taskSummarySelectSQL + `
+					WHERE t.archived_at IS NULL
+					  AND t.state != 'cancelled'
+					  AND t.project_id = ?
+					  AND (t.parent_task_id IS NULL OR t.parent_task_id = '')
+					ORDER BY t.updated_at DESC
+				`
+			}
+			args = []any{rest}
+
+		case strings.HasPrefix(sel, "@tag:"):
+			tag = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(sel, "@tag:")))
+			if tag == "" {
+				return fmt.Errorf("%w: empty tag selector %q", ErrInvalidInput, sel)
+			}
+			query = taskSummarySelectSQL + `
+				WHERE t.archived_at IS NULL
+				  AND t.state != 'cancelled'
+				  AND t.tags_json != '[]'
+				ORDER BY t.updated_at DESC
+			`
+
+		default:
+			return fmt.Errorf("%w: unsupported fanout selector %q", ErrInvalidInput, sel)
+		}
+
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			ts, err := scanTaskSummary(rows)
+			if err != nil {
+				return err
+			}
+			if excludeTaskID != "" && ts.TaskID == excludeTaskID {
+				continue
+			}
+			if tag != "" {
+				matched := false
+				for _, t := range ts.Tags {
+					if strings.ToLower(strings.TrimSpace(t)) == tag {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			out = append(out, ts)
+		}
+		return rows.Err()
+	})
+	if out == nil {
+		out = []protocol.TaskSummary{}
+	}
+	return out, err
+}
+
+// RecordTaskBusAlert durably writes an observable EventTaskBlocked event and an open
+// blocked inbox card for bus safety alerts (Hop-TTL circuit breaker or dead-letter wake tickets).
+func (s *Store) RecordTaskBusAlert(ctx context.Context, taskID, alertKey, title, summary string, payload map[string]any) (protocol.EventRecord, error) {
+	var ev protocol.EventRecord
+	taskID = strings.TrimSpace(taskID)
+	alertKey = strings.TrimSpace(alertKey)
+	if taskID == "" {
+		return ev, fmt.Errorf("%w: taskID is required", ErrInvalidInput)
+	}
+	if alertKey == "" {
+		alertKey = newID("busalert")
+	}
+	now := time.Now().UnixMilli()
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var projectID string
+		if qErr := tx.QueryRowContext(ctx, `SELECT project_id FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+			}
+			return qErr
+		}
+		inboxID := "inb:bus:" + alertKey
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO inbox_items (
+				inbox_id, project_id, task_id, category, ref_id, title, summary, priority, state, created_at, updated_at
+			) VALUES (?, ?, ?, 'task_blocked', ?, ?, ?, 1, 'open', ?, ?)
+			ON CONFLICT(inbox_id) DO UPDATE SET
+				title = excluded.title,
+				summary = excluded.summary,
+				priority = excluded.priority,
+				state = 'open',
+				resolved_at = NULL,
+				updated_at = excluded.updated_at
+		`, inboxID, projectID, taskID, alertKey, title, summary, now, now); err != nil {
+			return err
+		}
+
+		evPayload := cloneMap(payload)
+		evPayload["title"] = title
+		evPayload["summary"] = summary
+		evPayload["alertKey"] = alertKey
+		evPayload["inboxId"] = inboxID
+		rec, _, err := insertEventIdempotentTx(ctx, tx, eventInsert{
+			EventID:    "evt_busalert_" + alertKey,
+			StreamID:   "task:" + taskID,
+			ProjectID:  projectID,
+			TaskID:     taskID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "bus-bridge",
+			Kind:       protocol.EventTaskBlocked,
+			Visibility: protocol.VisibilityInbox,
+			Payload:    evPayload,
+			CreatedAt:  now,
+		})
+		if err != nil {
+			return err
+		}
+		ev = rec
+		return nil
+	})
+	return ev, err
+}

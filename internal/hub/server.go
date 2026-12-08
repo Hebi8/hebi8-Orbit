@@ -502,6 +502,8 @@ func (s *Server) buildRouter() http.Handler {
 		api.Put("/v1/settings/rollover", s.handleUpdateRolloverSettings)
 
 		api.Get("/v1/bus/status", s.handleBusStatus)
+		api.Get("/v1/bus/presence", s.handleBusGetPresence)
+		api.Put("/v1/bus/presence", s.handleBusSetPresence)
 		api.Post("/v1/bus/say", s.handleBusSay)
 		api.Post("/v1/bus/read", s.handleBusRead)
 		api.Post("/v1/bus/news", s.handleBusNews)

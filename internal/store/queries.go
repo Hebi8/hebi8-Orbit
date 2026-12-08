@@ -506,7 +506,7 @@ const taskSummarySelectSQL = `
 		       (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL) AS child_count,
 		       (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ct.state IN ('queued', 'waiting_resource', 'running', 'waiting_approval')) AS active_child_count,
 		       (SELECT COUNT(*) FROM approvals ap JOIN tasks ct ON ct.task_id = ap.task_id WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ap.state = 'pending') AS pending_child_approvals,
-		       t.title, t.goal,
+		       t.title, t.goal, t.tags_json,
 		       t.required_capability, t.preferred_adapter, t.state, t.waiting_reason,
 		       t.active_attempt_id, a.state, t.latest_delivery_id, d.head_sha,
 		       (SELECT COUNT(*) FROM annotations an WHERE an.task_id = t.task_id AND an.status = 'open') AS open_ann,
@@ -567,14 +567,14 @@ func (s *Store) ListProjectTasks(ctx context.Context, projectID string, archived
 
 func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSummary, error) {
 	var ts protocol.TaskSummary
-	var parentID, delegatedByAtt, delegatedRole, waitingReason, activeAttID, activeAttState, latestDlvID, latestHead sql.NullString
+	var parentID, delegatedByAtt, delegatedRole, tagsJSON, waitingReason, activeAttID, activeAttState, latestDlvID, latestHead sql.NullString
 	var archivedAt sql.NullInt64
 	var adapter, state, createdBy string
 	if err := scanner.Scan(
 		&ts.TaskID, &ts.ProjectID, &parentID,
 		&delegatedByAtt, &delegatedRole,
 		&ts.ChildCount, &ts.ActiveChildCount, &ts.PendingChildApprovals,
-		&ts.Title, &ts.Goal,
+		&ts.Title, &ts.Goal, &tagsJSON,
 		&ts.RequiredCapability, &adapter, &state, &waitingReason,
 		&activeAttID, &activeAttState, &latestDlvID, &latestHead,
 		&ts.OpenAnnotationCount, &ts.DeliveryCount,
@@ -594,6 +594,12 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 	}
 	if delegatedRole.Valid {
 		ts.DelegatedRole = delegatedRole.String
+	}
+	if tagsJSON.Valid && strings.TrimSpace(tagsJSON.String) != "" && strings.TrimSpace(tagsJSON.String) != "[]" {
+		var parsed []string
+		if json.Unmarshal([]byte(tagsJSON.String), &parsed) == nil {
+			ts.Tags = protocol.NormalizeTaskTags(parsed)
+		}
 	}
 	if waitingReason.Valid {
 		ts.WaitingReason = waitingReason.String

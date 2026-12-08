@@ -347,7 +347,7 @@ func ensureTurnEndUnreadWakeTx(ctx context.Context, tx *sql.Tx, mb model.Mailbox
 	openRows.Close()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT msg_id, priority, from_mailbox_id, body
+		SELECT msg_id, priority, from_mailbox_id, body, meta_json
 		FROM direct_messages
 		WHERE to_mailbox_id = ? AND state = 'unread'
 		ORDER BY msg_seq ASC
@@ -359,12 +359,15 @@ func ensureTurnEndUnreadWakeTx(ctx context.Context, tx *sql.Tx, mb model.Mailbox
 	var hasUrgent bool
 	var lastFrom, lastBody string
 	for rows.Next() {
-		var mid, prio, from, body string
-		if err := rows.Scan(&mid, &prio, &from, &body); err != nil {
+		var mid, prio, from, body, metaJSON string
+		if err := rows.Scan(&mid, &prio, &from, &body, &metaJSON); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		if _, alreadyCovered := covered[mid]; alreadyCovered {
+			continue
+		}
+		if isNoWakeMeta(metaJSON) {
 			continue
 		}
 		uncoveredIDs = append(uncoveredIDs, mid)

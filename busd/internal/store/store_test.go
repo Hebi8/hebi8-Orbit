@@ -300,8 +300,17 @@ func TestInvariant3_HeadOfLineIsolationLeaseAndBackoff(t *testing.T) {
 		t.Fatalf("ack task:b: %v", err)
 	}
 
-	// NACK task:a ticket 1 -> verify exponential backoff: 1s, 2s, 4s, ..., 60s cap & caller retry_after_ms.
-	expectedBackoffs := []int64{1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000}
+	// Verify full ComputeNackBackoffMs exponential curve: 1s, 2s, 4s, ..., 60s cap.
+	for att, exp := range []int64{1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000} {
+		if got := ComputeNackBackoffMs(att+1, 0); got != exp {
+			t.Fatalf("ComputeNackBackoffMs(%d, 0) = %d, want %d", att+1, got, exp)
+		}
+	}
+
+	// NACK task:a ticket 1 for attempts 1..4 -> verify exponential backoff (1s, 2s, 4s, 8s)
+	// and Per-Mailbox HoL isolation, then attempt 5 transitions to dead-letter ('failed')
+	// and immediately releases task:a's secondary ticket!
+	expectedBackoffs := []int64{1000, 2000, 4000, 8000}
 	tidA := claimed1[0].TicketID
 	curLeaseSeq := claimed1[0].LeaseSeq
 	for i, exp := range expectedBackoffs {
@@ -323,6 +332,9 @@ func TestInvariant3_HeadOfLineIsolationLeaseAndBackoff(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d nack: %v", i, err)
 		}
+		if nacked.State != model.WakeStatePending {
+			t.Fatalf("iter %d: expected pending state, got %s", i, nacked.State)
+		}
 		gotDelay := nacked.AvailableAtMs - nowBefore
 		if gotDelay != exp {
 			t.Fatalf("iter %d (attempts=%d): expected backoff %dms, got %dms", i, nacked.Attempts, exp, gotDelay)
@@ -340,10 +352,31 @@ func TestInvariant3_HeadOfLineIsolationLeaseAndBackoff(t *testing.T) {
 		clock.Add(exp)
 	}
 
-	// Test caller retry_after_ms minimum override + expired lease reclaim.
+	// 5th attempt NACK -> dead-letter ('failed') and immediately release task:a's secondary ticket!
+	cFifth, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 10, LeaseMs: 5000})
+	if err != nil || len(cFifth) != 1 || cFifth[0].TicketID != tidA || cFifth[0].Attempts != model.MaxWakeAttempts {
+		t.Fatalf("expected 5th claim of %s (attempts=%d), got %+v (err=%v)", tidA, model.MaxWakeAttempts, cFifth, err)
+	}
+	dlq, err := st.NackWakeTicket(ctx, model.NackWakeRequest{
+		TicketID:   tidA,
+		LeaseOwner: "hub-1",
+		LeaseSeq:   cFifth[0].LeaseSeq,
+		Error:      "poison_pill_failure",
+	})
+	if err != nil {
+		t.Fatalf("5th nack dead-letter: %v", err)
+	}
+	if dlq.State != model.WakeStateFailed {
+		t.Fatalf("expected ticket %s to enter dead-letter state='failed' at attempts=%d, got %s", tidA, dlq.Attempts, dlq.State)
+	}
+	if dlq.LastError != "poison_pill_failure" {
+		t.Fatalf("expected dead-letter last_error preserved, got %q", dlq.LastError)
+	}
+
+	// Secondary ticket on task:a MUST now be immediately claimable without HoL deadlock!
 	reclaimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 10, LeaseMs: 2000})
-	if err != nil || len(reclaimed) != 1 {
-		t.Fatalf("claim for retry_after test: %+v err=%v", reclaimed, err)
+	if err != nil || len(reclaimed) != 1 || reclaimed[0].TicketID == tidA || reclaimed[0].MailboxID != "task:a" {
+		t.Fatalf("expected secondary ticket on task:a released after dead-letter, got %+v (err=%v)", reclaimed, err)
 	}
 	nowBefore := clock.Load()
 	nackedCustom, err := st.NackWakeTicket(ctx, model.NackWakeRequest{
@@ -366,6 +399,74 @@ func TestInvariant3_HeadOfLineIsolationLeaseAndBackoff(t *testing.T) {
 	cStolen, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-2", Limit: 10, LeaseMs: 5000})
 	if err != nil || len(cStolen) != 1 || cStolen[0].TicketID != cExp[0].TicketID || cStolen[0].LeaseOwner != "hub-2" {
 		t.Fatalf("expected expired lease reclaim by hub-2, got %+v (err=%v)", cStolen, err)
+	}
+}
+
+func TestNoWakeDirectMessagesAndIdempotentScheduleCreate(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	_, _ = st.UpsertMailbox(ctx, model.UpsertMailboxRequest{
+		MailboxID:  "task:silent",
+		HostID:     strPtr("orbit-hub"),
+		Presence:   strPtr(model.PresenceIdle),
+		DebounceMs: int64Ptr(0),
+	})
+	// 1. Silent direct message (NoWake=true) on idle mailbox creates NO wake ticket.
+	sayRes, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID:   "task:silent",
+		FromMailboxID: "user",
+		Body:          "broadcast announcement",
+		NoWake:        true,
+	})
+	if err != nil {
+		t.Fatalf("send no_wake direct message: %v", err)
+	}
+	if sayRes.WakeTicketID != "" {
+		t.Fatalf("expected empty wake_ticket_id for no_wake message, got %q", sayRes.WakeTicketID)
+	}
+	claimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 10})
+	if err != nil || len(claimed) != 0 {
+		t.Fatalf("expected 0 wake tickets for no_wake message, got %+v err=%v", claimed, err)
+	}
+
+	// 2. Running -> idle transition must NOT create turn_end_unread wake ticket for no_wake messages.
+	_, _ = st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:silent", Presence: model.PresenceRunning})
+	updRes, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:silent", Presence: model.PresenceIdle})
+	if err != nil {
+		t.Fatalf("update presence idle: %v", err)
+	}
+	if updRes.WakeTicket != nil {
+		t.Fatalf("expected nil turn_end_unread wake ticket when only no_wake unread exists, got %+v", updRes.WakeTicket)
+	}
+
+	// 3. CreateSchedule idempotency via IdempotencyKey.
+	s1, err := st.CreateSchedule(ctx, model.CreateScheduleRequest{
+		OwnerMailboxID: "task:silent",
+		IdempotencyKey: "spool:spl_01",
+		TargetKind:     model.TargetKindDirect,
+		TargetID:       "task:silent",
+		RuleKind:       model.RuleKindOnce,
+		DelaySec:       intPtr(60),
+		Body:           "check status",
+	})
+	if err != nil {
+		t.Fatalf("create schedule 1: %v", err)
+	}
+	s2, err := st.CreateSchedule(ctx, model.CreateScheduleRequest{
+		OwnerMailboxID: "task:silent",
+		IdempotencyKey: "spool:spl_01",
+		TargetKind:     model.TargetKindDirect,
+		TargetID:       "task:silent",
+		RuleKind:       model.RuleKindOnce,
+		DelaySec:       intPtr(60),
+		Body:           "check status",
+	})
+	if err != nil {
+		t.Fatalf("create schedule 2 (replay): %v", err)
+	}
+	if s1.ScheduleID != s2.ScheduleID {
+		t.Fatalf("expected idempotent schedule replay to return same ID, got %s vs %s", s1.ScheduleID, s2.ScheduleID)
 	}
 }
 

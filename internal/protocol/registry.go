@@ -76,6 +76,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "AgentAuthStatus", Values: toStrings(AllAgentAuthStatuses)},
 		{Name: "SessionRolloverTrigger", Values: toStrings(AllSessionRolloverTriggers)},
 		{Name: "SessionRolloverStatus", Values: toStrings(AllSessionRolloverStatuses)},
+		{Name: "WorkspacePresenceStatus", Values: toStrings(AllWorkspacePresenceStatuses)},
 	}
 }
 
@@ -262,6 +263,8 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(DeleteTaskResponse{}),
 		reflect.TypeOf(RyugiOpenResponse{}),
 		reflect.TypeOf(RyugiArtifactContentResponse{}),
+		reflect.TypeOf(WorkspacePresence{}),
+		reflect.TypeOf(UpdateWorkspacePresenceRequest{}),
 		// Runner WS frames
 		reflect.TypeOf(LiveAttemptInfo{}),
 		reflect.TypeOf(HandledApprovalDecision{}),

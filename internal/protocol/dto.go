@@ -422,6 +422,7 @@ type TaskSummary struct {
 	PendingChildApprovals int           `json:"pendingChildApprovals,omitempty"`
 	Title                 string        `json:"title"`
 	Goal                  string        `json:"goal"`
+	Tags                  []string      `json:"tags,omitempty"`
 	RequiredCapability    string        `json:"requiredCapability"`
 	PreferredAdapter      Adapter       `json:"preferredAdapter"`
 	State                 TaskState     `json:"state"`
@@ -857,6 +858,7 @@ type CreateTaskSourceInput struct {
 type CreateTaskRequest struct {
 	Title                  string                  `json:"title,omitempty"`
 	Goal                   string                  `json:"goal"`
+	Tags                   []string                `json:"tags,omitempty"`
 	ParentTaskID           string                  `json:"parentTaskId,omitempty"`
 	DelegatedByAttemptID   string                  `json:"delegatedByAttemptId,omitempty"`
 	DelegatedRole          string                  `json:"delegatedRole,omitempty"`
@@ -882,6 +884,7 @@ type CreateChildTaskRequest struct {
 	Title                string            `json:"title,omitempty"`
 	Role                 string            `json:"role,omitempty"`
 	Goal                 string            `json:"goal"`
+	Tags                 []string          `json:"tags,omitempty"`
 	ProjectID            string            `json:"projectId,omitempty"`
 	MachineID            string            `json:"machineId,omitempty"`
 	PartID               string            `json:"partId,omitempty"`
@@ -966,13 +969,14 @@ type FollowupTaskRequest struct {
 
 // FollowupTaskResponse reports whether the follow-up was queued, steered, dispatched, or forked.
 type FollowupTaskResponse struct {
-	Mode         FollowupMode         `json:"mode"`
-	Task         TaskSummary          `json:"task"`
-	Attempt      *AttemptView         `json:"attempt,omitempty"`
-	PendingInput *PendingInput        `json:"pendingInput,omitempty"`
-	Rollover     *TaskRolloverSummary `json:"rollover,omitempty"`
-	ForkedTaskID string               `json:"forkedTaskId,omitempty"`
-	Dispatched   bool                 `json:"dispatched"`
+	Mode           FollowupMode         `json:"mode"`
+	Task           TaskSummary          `json:"task"`
+	Attempt        *AttemptView         `json:"attempt,omitempty"`
+	PendingInput   *PendingInput        `json:"pendingInput,omitempty"`
+	PendingInputID string               `json:"pendingInputId,omitempty"`
+	Rollover       *TaskRolloverSummary `json:"rollover,omitempty"`
+	ForkedTaskID   string               `json:"forkedTaskId,omitempty"`
+	Dispatched     bool                 `json:"dispatched"`
 }
 
 // RetryTaskRequest retries a failed/expired/waiting_resource/needs_verification task.
@@ -1647,4 +1651,17 @@ type RyugiArtifactContentResponse struct {
 	Filename    string `json:"filename"`
 	Locator     string `json:"locator"`
 	Text        string `json:"text"`
+}
+
+// WorkspacePresence describes the retained global owner presence state (online|sleeping|away|focus).
+type WorkspacePresence struct {
+	Status    WorkspacePresenceStatus `json:"status"`
+	Note      string                  `json:"note,omitempty"`
+	UpdatedAt int64                   `json:"updatedAt"`
+}
+
+// UpdateWorkspacePresenceRequest updates the retained global owner presence state.
+type UpdateWorkspacePresenceRequest struct {
+	Status WorkspacePresenceStatus `json:"status"`
+	Note   string                  `json:"note,omitempty"`
 }

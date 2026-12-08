@@ -931,6 +931,33 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			return fmt.Errorf("%w: task %s", ErrTaskArchived, p.TaskID)
 		}
 
+		// Hop-TTL & causal trace tracking:
+		// Human follow-up/steer resets auto_hop_count=0 and starts a fresh trace_id;
+		// Bus wakeup follow-up carries forward the envelope's auto_hop_count and trace_id.
+		if p.ActorKind == protocol.ActorHuman {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+			`, newTraceID(), p.TaskID); err != nil {
+				return err
+			}
+		} else if p.PayloadExtra != nil {
+			if _, hasHop := p.PayloadExtra["busWakeAutoHopCount"]; hasHop {
+				hopVal := int(int64Field(p.PayloadExtra, "busWakeAutoHopCount"))
+				if hopVal < 0 {
+					hopVal = 0
+				}
+				traceVal := stringField(p.PayloadExtra, "busWakeTraceId")
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks
+					SET auto_hop_count = ?,
+					    trace_id = COALESCE(NULLIF(?, ''), trace_id)
+					WHERE task_id = ?
+				`, hopVal, traceVal, p.TaskID); err != nil {
+					return err
+				}
+			}
+		}
+
 		prevAdapter := protocol.Adapter(prefAdapter)
 		adapter := p.Adapter
 		if adapter == "" {
@@ -1561,6 +1588,11 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 		}
 		if archivedAt.Valid {
 			return fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+		`, newTraceID(), taskID); err != nil {
+			return err
 		}
 
 		rows, err := tx.QueryContext(ctx, `
@@ -2469,8 +2501,13 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		anchor := p.Anchor
 		forceNewSession := false
 		actorKind := protocol.ActorHuman
-		if pi.Source == protocol.PendingSourcePA {
+		switch pi.Source {
+		case protocol.PendingSourcePA:
 			actorKind = protocol.ActorPA
+		case protocol.PendingSourceAgent:
+			actorKind = protocol.ActorAgent
+		case protocol.PendingSourceSystem:
+			actorKind = protocol.ActorSystem
 		}
 
 		if rt != nil {
@@ -2741,6 +2778,266 @@ func dedupeStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+func isHumanProtectedPendingInput(pi protocol.PendingInput, rt *PendingInputRoute) bool {
+	switch pi.Source {
+	case protocol.PendingSourceHuman, protocol.PendingSourceDiffDrawer, protocol.PendingSourceRyugi:
+		return true
+	}
+	if rt != nil && rt.ActorKind == protocol.ActorHuman {
+		return true
+	}
+	return false
+}
+
+// ListDelegatePendingInputs returns queued pending inputs on targetTaskID visible to caller
+// under strict parent/sibling delegate scope:
+//   - Parent on direct child: all queued inputs.
+//   - Sibling on peer child: only queued inputs originally enqueued by caller (delegatedFromTaskId == callerTaskID).
+func (s *Store) ListDelegatePendingInputs(ctx context.Context, guard *RunnerParentControlGuard, targetTaskID string) ([]protocol.PendingInput, error) {
+	if guard == nil {
+		return nil, fmt.Errorf("%w: runner guard is required", ErrForbidden)
+	}
+	targetTaskID = strings.TrimSpace(targetTaskID)
+	out := []protocol.PendingInput{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
+			return err
+		}
+		isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		if err != nil {
+			return err
+		}
+		isSibling := false
+		if !isParent {
+			isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+			if err != nil {
+				return err
+			}
+		}
+		if !isParent && !isSibling {
+			return fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+			FROM task_pending_inputs
+			WHERE task_id = ? AND state = 'queued'
+			ORDER BY position ASC, created_at ASC
+		`, targetTaskID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			pi, err := scanPendingInput(rows)
+			if err != nil {
+				return err
+			}
+			if isSibling && stringField(pi.Payload, "delegatedFromTaskId") != strings.TrimSpace(guard.ParentTaskID) {
+				continue
+			}
+			out = append(out, pi)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// WithdrawDelegatePendingInput atomically cancels a queued pending input on targetTaskID
+// subject to strict parent/sibling authorization and human-input protection.
+func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerParentControlGuard, targetTaskID, inputID, actorID string) (*protocol.EventRecord, error) {
+	if guard == nil {
+		return nil, fmt.Errorf("%w: runner guard is required", ErrForbidden)
+	}
+	targetTaskID = strings.TrimSpace(targetTaskID)
+	inputID = strings.TrimSpace(inputID)
+	if targetTaskID == "" || inputID == "" {
+		return nil, fmt.Errorf("%w: childTaskId and inputId are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "agent"
+	}
+	var emitted *protocol.EventRecord
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
+			return err
+		}
+		isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		if err != nil {
+			return err
+		}
+		isSibling := false
+		if !isParent {
+			isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+			if err != nil {
+				return err
+			}
+		}
+		if !isParent && !isSibling {
+			return fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
+		}
+
+		row := tx.QueryRowContext(ctx, `
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
+			FROM task_pending_inputs
+			WHERE input_id = ? AND task_id = ?
+		`, inputID, targetTaskID)
+		cur, routeRaw, err := scanPendingInputWithRoute(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: pending input %s", ErrNotFound, inputID)
+		}
+		if err != nil {
+			return err
+		}
+		rt := parsePendingInputRoute(routeRaw)
+		if isHumanProtectedPendingInput(cur, rt) {
+			return fmt.Errorf("%w: agents cannot withdraw human-queued input %s", ErrForbidden, inputID)
+		}
+		if isSibling && stringField(cur.Payload, "delegatedFromTaskId") != strings.TrimSpace(guard.ParentTaskID) {
+			return fmt.Errorf("%w: sibling session %s can only withdraw inputs it queued itself", ErrForbidden, guard.ParentTaskID)
+		}
+		if cur.State != protocol.PendingInputQueued {
+			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_pending_inputs SET state = 'cancelled', updated_at = ?
+			WHERE input_id = ?
+		`, now, inputID); err != nil {
+			return err
+		}
+
+		ev, err := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + targetTaskID,
+			ProjectID:  cur.ProjectID,
+			TaskID:     targetTaskID,
+			ActorKind:  protocol.ActorAgent,
+			ActorID:    actorID,
+			Kind:       protocol.EventQueueUpdated,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"action":              "cancelled",
+				"inputId":             inputID,
+				"delegatedFromTaskId": strings.TrimSpace(guard.ParentTaskID),
+			},
+			CreatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		emitted = &ev
+		return nil
+	})
+	return emitted, err
+}
+
+// ReplaceDelegatePendingInput atomically replaces the body of a queued pending input on
+// targetTaskID subject to strict parent/sibling authorization and human-input protection.
+func (s *Store) ReplaceDelegatePendingInput(ctx context.Context, guard *RunnerParentControlGuard, targetTaskID, inputID, newBody, actorID string) (protocol.PendingInput, *protocol.EventRecord, error) {
+	var out protocol.PendingInput
+	if guard == nil {
+		return out, nil, fmt.Errorf("%w: runner guard is required", ErrForbidden)
+	}
+	targetTaskID = strings.TrimSpace(targetTaskID)
+	inputID = strings.TrimSpace(inputID)
+	newBody = strings.TrimSpace(newBody)
+	if targetTaskID == "" || inputID == "" || newBody == "" {
+		return out, nil, fmt.Errorf("%w: childTaskId, inputId, and message are required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "agent"
+	}
+	var emitted *protocol.EventRecord
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
+			return err
+		}
+		isParent, err := isDirectChildTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+		if err != nil {
+			return err
+		}
+		isSibling := false
+		if !isParent {
+			isSibling, err = isSiblingTaskTx(ctx, tx, guard.ParentTaskID, targetTaskID)
+			if err != nil {
+				return err
+			}
+		}
+		if !isParent && !isSibling {
+			return fmt.Errorf("%w: task %s is neither a direct child nor a sibling of %s", ErrForbidden, targetTaskID, guard.ParentTaskID)
+		}
+
+		row := tx.QueryRowContext(ctx, `
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
+			FROM task_pending_inputs
+			WHERE input_id = ? AND task_id = ?
+		`, inputID, targetTaskID)
+		cur, routeRaw, err := scanPendingInputWithRoute(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: pending input %s", ErrNotFound, inputID)
+		}
+		if err != nil {
+			return err
+		}
+		rt := parsePendingInputRoute(routeRaw)
+		if isHumanProtectedPendingInput(cur, rt) {
+			return fmt.Errorf("%w: agents cannot modify human-queued input %s", ErrForbidden, inputID)
+		}
+		if isSibling && stringField(cur.Payload, "delegatedFromTaskId") != strings.TrimSpace(guard.ParentTaskID) {
+			return fmt.Errorf("%w: sibling session %s can only replace inputs it queued itself", ErrForbidden, guard.ParentTaskID)
+		}
+		if cur.State != protocol.PendingInputQueued {
+			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
+		}
+
+		merged := cur.Payload
+		if merged == nil {
+			merged = map[string]any{}
+		}
+		cur.Body = newBody
+		merged["prompt"] = newBody
+		payloadBytes, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_pending_inputs SET body = ?, payload_json = ?, updated_at = ?
+			WHERE input_id = ?
+		`, cur.Body, string(payloadBytes), now, inputID); err != nil {
+			return err
+		}
+
+		ev, err := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + targetTaskID,
+			ProjectID:  cur.ProjectID,
+			TaskID:     targetTaskID,
+			ActorKind:  protocol.ActorAgent,
+			ActorID:    actorID,
+			Kind:       protocol.EventQueueUpdated,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"action":              "updated",
+				"inputId":             inputID,
+				"delegatedFromTaskId": strings.TrimSpace(guard.ParentTaskID),
+			},
+			CreatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		emitted = &ev
+		cur.Payload = merged
+		cur.UpdatedAt = now
+		out = cur
+		return nil
+	})
+	return out, emitted, err
 }
 
 func extractStringSlice(m map[string]any, key string) []string {

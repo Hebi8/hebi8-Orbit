@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	maxReferencedTasks     = 8
-	maxTotalRefContextRune = 24000
-	maxPerTaskRefRune      = 6000
+	maxReferencedTasks        = 8
+	maxTotalRefContextRune    = 24000
+	maxPerTaskRefRune         = 6000
+	maxCrossAdapterDeltaRunes = 6000
 )
 
 func (s *Server) resolveReferencedTaskMetas(ctx context.Context, taskIDs []string, excludeTaskID string) []protocol.ReferencedTaskMeta {
@@ -379,4 +380,95 @@ func trimRunesMiddle(s string, limit int) string {
 		return string(runes[:limit-1]) + "…"
 	}
 	return string(runes[:head]) + "\n...[omitted]...\n" + string(runes[len(runes)-tail:])
+}
+
+// buildCrossAdapterDeltaBlock formats missed terminal turns produced by other ACP sessions
+// on the same task into a compact <cross_adapter_delta> block strictly bounded to <= 6000 runes.
+func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord) string {
+	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)
+	if err != nil || len(turns) == 0 {
+		return ""
+	}
+
+	turnBlocks := make([]string, 0, len(turns))
+	for _, t := range turns {
+		var tb strings.Builder
+		fmt.Fprintf(&tb, "<turn attempt_no=\"%d\" adapter=\"%s\" state=\"%s\" attempt_id=\"%s\">\n",
+			t.AttemptNo, t.Adapter, t.State, t.AttemptID)
+		if p := strings.TrimSpace(t.PromptText); p != "" {
+			fmt.Fprintf(&tb, "User: %s\n", trimRunesMiddle(p, 500))
+		}
+		if r := strings.TrimSpace(t.ReplyText); r != "" {
+			fmt.Fprintf(&tb, "Assistant: %s\n", trimRunesMiddle(r, 1200))
+		} else if t.ErrorDetail != "" {
+			fmt.Fprintf(&tb, "Status Detail: %s\n", trimRunesMiddle(t.ErrorDetail, 300))
+		}
+		if t.OutputDeliveryID != "" {
+			dlvSummary := strings.TrimSpace(t.DeliverySummary)
+			if dlvSummary == "" {
+				dlvSummary = "code changes delivered"
+			}
+			fmt.Fprintf(&tb, "Delivery: %s (%d files, +%d/-%d) [claim_check: delivery_id=%s, ref=orbit://task/%s/attempt/%s]\n",
+				trimRunesMiddle(dlvSummary, 160), t.FilesChanged, t.Insertions, t.Deletions,
+				t.OutputDeliveryID, att.TaskID, t.AttemptID)
+		} else if t.FolderChanges != nil && len(t.FolderChanges.Files) > 0 {
+			var paths []string
+			for i, f := range t.FolderChanges.Files {
+				if i >= 10 {
+					paths = append(paths, fmt.Sprintf("...+%d more", len(t.FolderChanges.Files)-10))
+					break
+				}
+				paths = append(paths, f.Kind+":"+f.Path)
+			}
+			fmt.Fprintf(&tb, "Folder Changes (%d files): %s [claim_check: ref=orbit://task/%s/attempt/%s]\n",
+				len(t.FolderChanges.Files), strings.Join(paths, ", "), att.TaskID, t.AttemptID)
+		}
+		tb.WriteString("</turn>\n")
+		turnBlocks = append(turnBlocks, tb.String())
+	}
+
+	header := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\">\n"+
+		"Context delta from other model/adapter turn(s) in this same conversation since your session's last turn:\n",
+		att.TaskID, watermark, att.Adapter)
+	footer := "</cross_adapter_delta>"
+	overhead := len([]rune(header)) + len([]rune(footer)) + 120
+
+	// Keep the most recent turns that fit inside maxCrossAdapterDeltaRunes in chronological order.
+	selected := make([]string, 0, len(turnBlocks))
+	used := overhead
+	for i := len(turnBlocks) - 1; i >= 0; i-- {
+		rLen := len([]rune(turnBlocks[i]))
+		if len(selected) > 0 && used+rLen > maxCrossAdapterDeltaRunes {
+			break
+		}
+		selected = append(selected, turnBlocks[i])
+		used += rLen
+	}
+	slices.Reverse(selected)
+
+	omitted := len(turnBlocks) - len(selected)
+	var out strings.Builder
+	out.WriteString(header)
+	if omitted > 0 {
+		fmt.Fprintf(&out, "(... %d earlier turn(s) omitted; inspect orbit://task/%s for full history ...)\n", omitted, att.TaskID)
+	}
+	for _, blk := range selected {
+		out.WriteString(blk)
+	}
+	out.WriteString(footer)
+
+	rendered := out.String()
+	if len([]rune(rendered)) > maxCrossAdapterDeltaRunes {
+		// Strictly cap total block runes while preserving closing tag.
+		innerLimit := maxCrossAdapterDeltaRunes - len([]rune(footer)) - 1
+		if innerLimit < 60 {
+			innerLimit = 60
+		}
+		body := strings.TrimSuffix(rendered, footer)
+		rendered = trimRunesMiddle(body, innerLimit) + "\n" + footer
+		if r := []rune(rendered); len(r) > maxCrossAdapterDeltaRunes {
+			rendered = string(r[:maxCrossAdapterDeltaRunes])
+		}
+	}
+	return rendered
 }

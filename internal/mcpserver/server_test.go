@@ -279,3 +279,66 @@ func TestMCPServer_FrameBoundsAndUnexpectedEOF(t *testing.T) {
 		}
 	})
 }
+
+type captureBackend struct {
+	mu      sync.Mutex
+	calls   []struct{ Action string; Payload map[string]any }
+}
+
+func (c *captureBackend) CallDelegate(_ context.Context, action string, payload map[string]any) ([]byte, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, struct{ Action string; Payload map[string]any }{Action: action, Payload: payload})
+	c.mu.Unlock()
+	return json.Marshal(map[string]any{"ok": true, "action": action, "payload": payload})
+}
+
+func TestMCPServer_Wave1QueueControlsAndBusSayExtensions(t *testing.T) {
+	if got := len(ToolDefinitions()); got != 12 {
+		t.Fatalf("MCP tool budget invariant violated: got %d tools, want strictly 12", got)
+	}
+	cb := &captureBackend{}
+	srv := New(cb, &bytes.Buffer{})
+
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","action":"list_queue"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","action":"withdraw","input_id":"inp_1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","action":"replace","input_id":"inp_2","message":"Updated instructions"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","action":"withdraw"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@all","body":"Heads up","wake":true,"claim_check":{"delivery_id":"dlv_1","artifact_path":"docs/spec.md"}}}}`,
+	}
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(strings.Join(reqs, "\n")+"\n"), &out); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d: %s", len(lines), out.String())
+	}
+
+	// id=4 (missing input_id on withdraw) must return isError=true without hitting backend.
+	var errResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &errResp); err != nil || !errResp.Result.IsError {
+		t.Fatalf("expected isError=true for missing input_id, got %s", lines[3])
+	}
+
+	if len(cb.calls) != 4 {
+		t.Fatalf("expected 4 backend calls, got %d", len(cb.calls))
+	}
+	if cb.calls[0].Action != "send" || cb.calls[0].Payload["action"] != "list_queue" || cb.calls[0].Payload["childTaskId"] != "tsk_c1" {
+		t.Fatalf("unexpected list_queue call: %+v", cb.calls[0])
+	}
+	if cb.calls[1].Action != "send" || cb.calls[1].Payload["action"] != "withdraw" || cb.calls[1].Payload["inputId"] != "inp_1" {
+		t.Fatalf("unexpected withdraw call: %+v", cb.calls[1])
+	}
+	if cb.calls[2].Action != "send" || cb.calls[2].Payload["action"] != "replace" || cb.calls[2].Payload["inputId"] != "inp_2" || cb.calls[2].Payload["message"] != "Updated instructions" {
+		t.Fatalf("unexpected replace call: %+v", cb.calls[2])
+	}
+	cc, _ := cb.calls[3].Payload["claim_check"].(map[string]any)
+	if cb.calls[3].Action != "bus-say" || cb.calls[3].Payload["wake"] != true || cc["delivery_id"] != "dlv_1" {
+		t.Fatalf("unexpected bus-say call: %+v", cb.calls[3])
+	}
+}

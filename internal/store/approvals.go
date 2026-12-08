@@ -299,6 +299,13 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 		`, now, now, "inb:apr:"+ap.ApprovalID); err != nil {
 			return err
 		}
+		if p.DecidedBy == protocol.ApprovalDecidedByHuman {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET auto_hop_count = 0 WHERE task_id = ?
+			`, ap.TaskID); err != nil {
+				return err
+			}
+		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + ap.TaskID,

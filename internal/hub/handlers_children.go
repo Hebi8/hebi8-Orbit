@@ -82,6 +82,7 @@ func (s *Server) createChildTaskInternalWithGuard(
 	createReq := protocol.CreateTaskRequest{
 		Title:                strings.TrimSpace(req.Title),
 		Goal:                 req.Goal,
+		Tags:                 req.Tags,
 		ParentTaskID:         parentTaskID,
 		DelegatedByAttemptID: strings.TrimSpace(req.DelegatedByAttemptID),
 		DelegatedRole:        strings.TrimSpace(req.Role),
@@ -202,6 +203,8 @@ type runnerDelegateSendRequest struct {
 	ParentTaskID    string                `json:"parentTaskId"`
 	ParentAttemptID string                `json:"parentAttemptId"`
 	ChildTaskID     string                `json:"childTaskId"`
+	Action          string                `json:"action,omitempty"`
+	InputID         string                `json:"inputId,omitempty"`
 	Message         string                `json:"message"`
 	Mode            protocol.FollowupMode `json:"mode,omitempty"`
 }
@@ -313,7 +316,7 @@ func (s *Server) handleRunnerDelegateSpawn(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, status, code, err.Error())
 		return
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, req.ParentAttemptID, resp)
 }
 
 func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +361,7 @@ func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request
 			}
 			peers = append(peers, sib)
 		}
-		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, runnerDelegateListResponse{
+		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, runnerDelegateListResponse{
 			ParentTaskID: callerTask.ParentTaskID,
 			Scope:        "siblings",
 			Children:     peers,
@@ -414,7 +417,7 @@ func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, out)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, out)
 }
 
 func (s *Server) verifyDirectChildScope(ctx context.Context, parentTaskID, childTaskID string) (int, string, error) {
@@ -472,13 +475,9 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, st, code, err.Error())
 		return
 	}
-	mode := req.Mode
-	if mode == "" {
-		mode = protocol.FollowupModeQueue
-	}
-	if mode != protocol.FollowupModeQueue && mode != protocol.FollowupModeSteer {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MODE", "mode must be queue or steer")
-		return
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "send"
 	}
 	guard := &store.RunnerParentControlGuard{
 		MachineID:       runnerMachineID,
@@ -486,35 +485,152 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 		ParentAttemptID: strings.TrimSpace(req.ParentAttemptID),
 		AllowSibling:    true,
 	}
-	resp, status, code, err := s.followupTaskWithRunnerGuard(
-		r.Context(),
-		strings.TrimSpace(req.ChildTaskID),
-		protocol.FollowupTaskRequest{
-			Message: req.Message,
-			Mode:    mode,
-		},
-		protocol.ActorAgent,
-		"agent:"+runnerMachineID,
-		map[string]any{
-			"delegatedFromTaskId": strings.TrimSpace(req.ParentTaskID),
-			"delegatedRelation":   relation,
-		},
-		guard,
-		&store.RecordDelegationSentParams{
-			SenderTaskID:    strings.TrimSpace(req.ParentTaskID),
-			SenderAttemptID: strings.TrimSpace(req.ParentAttemptID),
-			TargetTaskID:    strings.TrimSpace(req.ChildTaskID),
-			Relation:        relation,
-			Mode:            mode,
-			Summary:         strings.TrimSpace(req.Message),
-			ActorID:         "agent:" + runnerMachineID,
-		},
-	)
-	if err != nil {
-		writeAPIError(w, status, code, err.Error())
+	childTaskID := strings.TrimSpace(req.ChildTaskID)
+	actorID := "agent:" + runnerMachineID
+
+	switch action {
+	case "list_queue":
+		items, err := s.store.ListDelegatePendingInputs(r.Context(), guard, childTaskID)
+		if errors.Is(err, store.ErrForbidden) {
+			writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+			return
+		}
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_QUEUE_LIST", err.Error())
+			return
+		}
+		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, map[string]any{
+			"action":      "list_queue",
+			"childTaskId": childTaskID,
+			"relation":    relation,
+			"items":       items,
+		})
+		return
+
+	case "withdraw":
+		inputID := strings.TrimSpace(req.InputID)
+		ev, err := s.store.WithdrawDelegatePendingInput(r.Context(), guard, childTaskID, inputID, actorID)
+		if errors.Is(err, store.ErrForbidden) {
+			writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeAPIError(w, http.StatusConflict, "ERR_CONFLICT", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+			return
+		}
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_QUEUE_WITHDRAW", err.Error())
+			return
+		}
+		if ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+		s.ackPendingInputMirror(r.Context(), childTaskID, inputID)
+		s.reconcileTaskQueueAfterEdit(r.Context(), childTaskID)
+		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, map[string]any{
+			"action":      "withdraw",
+			"childTaskId": childTaskID,
+			"inputId":     inputID,
+			"withdrawn":   true,
+		})
+		return
+
+	case "replace":
+		inputID := strings.TrimSpace(req.InputID)
+		pi, ev, err := s.store.ReplaceDelegatePendingInput(r.Context(), guard, childTaskID, inputID, strings.TrimSpace(req.Message), actorID)
+		if errors.Is(err, store.ErrForbidden) {
+			writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrConflict) {
+			writeAPIError(w, http.StatusConflict, "ERR_CONFLICT", err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+			return
+		}
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_QUEUE_REPLACE", err.Error())
+			return
+		}
+		if ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+		s.refreshPendingInputMirror(r.Context(), childTaskID, pi, protocol.ActorAgent, actorID)
+		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, map[string]any{
+			"action":         "replace",
+			"childTaskId":    childTaskID,
+			"inputId":        pi.InputID,
+			"pendingInputId": pi.InputID,
+			"pendingInput":   pi,
+		})
+		return
+
+	case "send":
+		mode := req.Mode
+		if mode == "" {
+			mode = protocol.FollowupModeQueue
+		}
+		if mode != protocol.FollowupModeQueue && mode != protocol.FollowupModeSteer {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MODE", "mode must be queue or steer")
+			return
+		}
+		resp, status, code, err := s.followupTaskWithRunnerGuard(
+			r.Context(),
+			childTaskID,
+			protocol.FollowupTaskRequest{
+				Message: req.Message,
+				Mode:    mode,
+			},
+			protocol.ActorAgent,
+			actorID,
+			map[string]any{
+				"delegatedFromTaskId": strings.TrimSpace(req.ParentTaskID),
+				"delegatedRelation":   relation,
+			},
+			guard,
+			&store.RecordDelegationSentParams{
+				SenderTaskID:    strings.TrimSpace(req.ParentTaskID),
+				SenderAttemptID: strings.TrimSpace(req.ParentAttemptID),
+				TargetTaskID:    childTaskID,
+				Relation:        relation,
+				Mode:            mode,
+				Summary:         strings.TrimSpace(req.Message),
+				ActorID:         actorID,
+			},
+		)
+		if err != nil {
+			writeAPIError(w, status, code, err.Error())
+			return
+		}
+		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, req.ParentAttemptID, resp)
+		return
+
+	default:
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ACTION", "action must be send, list_queue, withdraw, or replace")
 		return
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, resp)
 }
 
 func (s *Server) handleRunnerDelegateRead(w http.ResponseWriter, r *http.Request) {
@@ -541,7 +657,7 @@ func (s *Server) handleRunnerDelegateRead(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusInternalServerError, "ERR_TASK_TRANSCRIPT", err.Error())
 		return
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, resp)
 }
 
 func (s *Server) handleRunnerDelegateCancel(w http.ResponseWriter, r *http.Request) {
@@ -573,7 +689,7 @@ func (s *Server) handleRunnerDelegateCancel(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, status, code, err.Error())
 		return
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, resp)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, req.ParentAttemptID, resp)
 }
 
 func (s *Server) handleRunnerDelegateBoardRead(w http.ResponseWriter, r *http.Request) {
@@ -601,7 +717,7 @@ func (s *Server) handleRunnerDelegateBoardRead(w http.ResponseWriter, r *http.Re
 		writeAPIError(w, http.StatusInternalServerError, "ERR_BOARD_GET", err.Error())
 		return
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, board)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.ParentTaskID, req.ParentAttemptID, board)
 }
 
 func (s *Server) handleRunnerDelegateBoardPost(w http.ResponseWriter, r *http.Request) {
@@ -638,5 +754,5 @@ func (s *Server) handleRunnerDelegateBoardPost(w http.ResponseWriter, r *http.Re
 		s.broker.Broadcast(*ev)
 		s.deliverBoardMessageMentions(r.Context(), msg.TaskID, &msg, strings.TrimSpace(req.ParentTaskID), protocol.ActorAgent, "agent:"+runnerMachineID)
 	}
-	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusCreated, req.ParentTaskID, msg)
+	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusCreated, req.ParentTaskID, req.ParentAttemptID, msg)
 }

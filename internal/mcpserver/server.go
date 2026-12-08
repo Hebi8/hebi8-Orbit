@@ -160,6 +160,7 @@ func ToolDefinitions() []mcpToolDef {
 					"mode":          map[string]any{"type": "string", "description": "Optional permission mode (ask|auto|full)"},
 					"use_worktree":  map[string]any{"type": "boolean", "description": "Override Git worktree isolation"},
 					"notify_parent": map[string]any{"type": "boolean", "description": "Auto-report completion to parent (default true)"},
+					"tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing tags for this child session"},
 				},
 				"required": []string{"goal"},
 			},
@@ -177,15 +178,17 @@ func ToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "orbit_send_child",
-			Description: "Send a follow-up message to a child session (from its parent) or a same-parent sibling session (from a peer child); queue behind active turn or steer immediately.",
+			Description: "Send a follow-up message to a child session (from its parent) or a same-parent sibling session (from a peer child), or manage its queued pending inputs (action: send | list_queue | withdraw | replace).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"child_task_id": map[string]any{"type": "string", "description": "Target child or same-parent sibling task ID"},
-					"message":       map[string]any{"type": "string", "description": "Instruction to send"},
-					"mode":          map[string]any{"type": "string", "enum": []string{"queue", "steer"}, "description": "Delivery mode (default queue)"},
+					"action":        map[string]any{"type": "string", "enum": []string{"send", "list_queue", "withdraw", "replace"}, "description": "Operation to perform (default send)"},
+					"input_id":      map[string]any{"type": "string", "description": "Queued pending input ID (required for action=withdraw or action=replace)"},
+					"message":       map[string]any{"type": "string", "description": "Instruction to send (required for action=send or action=replace)"},
+					"mode":          map[string]any{"type": "string", "enum": []string{"queue", "steer"}, "description": "Delivery mode for action=send (default queue)"},
 				},
-				"required": []string{"child_task_id", "message"},
+				"required": []string{"child_task_id"},
 			},
 		},
 		{
@@ -237,15 +240,17 @@ func ToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "bus_say",
-			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, or another session's taskId (tsk_...) for async mailbox delivery.",
+			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, another session's taskId (tsk_...), or fanout selectors (@all/@alls/@proj:<id>/@tag:<tag>; global fanout is Hebi8-only and defaults to wake=false silent delivery).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", or session taskId (e.g. tsk_...)"},
+					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", session taskId (tsk_...), or fanout selector (@all, @alls, @proj:<id>, @proj:<id>:alls, @tag:<tag>)"},
 					"body":            map[string]any{"type": "string", "description": "Message body"},
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
 					"idempotency_key": map[string]any{"type": "string", "description": "Optional deduplication key for safe retries"},
+					"wake":            map[string]any{"type": "boolean", "description": "For fanout selectors, whether to wake idle sessions (default false = silent delivery)"},
+					"claim_check":     map[string]any{"type": "object", "description": "Optional structured Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri) preserved when wake prompt is compacted"},
 				},
 				"required": []string{"to", "body"},
 			},
@@ -503,6 +508,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		if v, ok := boolArg(args, "notify_parent", "notifyParent"); ok {
 			payload["notifyParent"] = v
 		}
+		if tags := strSliceArg(args, "tags"); len(tags) > 0 {
+			payload["tags"] = tags
+		}
 
 	case "orbit_list_children":
 		action = "list"
@@ -516,17 +524,46 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 
 	case "orbit_send_child":
 		childID := strArg(args, "child_task_id", "childTaskId")
-		msg := strArg(args, "message")
-		if childID == "" || msg == "" {
-			return "child_task_id and message are required", true
+		if childID == "" {
+			return "child_task_id is required", true
+		}
+		subAction := strings.ToLower(strArg(args, "action"))
+		if subAction == "" {
+			subAction = "send"
 		}
 		action = "send"
 		payload = map[string]any{
 			"childTaskId": childID,
-			"message":     msg,
+			"action":      subAction,
 		}
-		if v := strArg(args, "mode"); v != "" {
-			payload["mode"] = v
+		switch subAction {
+		case "send":
+			msg := strArg(args, "message")
+			if msg == "" {
+				return "child_task_id and message are required", true
+			}
+			payload["message"] = msg
+			if v := strArg(args, "mode"); v != "" {
+				payload["mode"] = v
+			}
+		case "list_queue":
+			// No extra fields required.
+		case "withdraw":
+			inputID := strArg(args, "input_id", "inputId")
+			if inputID == "" {
+				return "input_id is required for action=withdraw", true
+			}
+			payload["inputId"] = inputID
+		case "replace":
+			inputID := strArg(args, "input_id", "inputId")
+			msg := strArg(args, "message")
+			if inputID == "" || msg == "" {
+				return "input_id and message are required for action=replace", true
+			}
+			payload["inputId"] = inputID
+			payload["message"] = msg
+		default:
+			return "action must be send, list_queue, withdraw, or replace", true
 		}
 
 	case "orbit_read_child":
@@ -597,6 +634,12 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v := strArg(args, "idempotency_key", "idempotencyKey"); v != "" {
 			payload["idempotency_key"] = v
+		}
+		if v, ok := boolArg(args, "wake"); ok {
+			payload["wake"] = v
+		}
+		if cc := claimCheckArg(args, "claim_check", "claimCheck"); len(cc) > 0 {
+			payload["claim_check"] = cc
 		}
 
 	case "bus_read":
@@ -709,6 +752,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		if n, ok := intArg(args, "max_runs", "maxRuns"); ok && n > 0 {
 			payload["max_runs"] = n
 		}
+		if v := strArg(args, "idempotency_key", "idempotencyKey"); v != "" {
+			payload["idempotency_key"] = v
+		}
 
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
@@ -750,6 +796,68 @@ func intArg(m map[string]any, keys ...string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func strSliceArg(m map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case []string:
+			var out []string
+			for _, s := range v {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		case []any:
+			var out []string
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					if t := strings.TrimSpace(s); t != "" {
+						out = append(out, t)
+					}
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func claimCheckArg(m map[string]any, keys ...string) map[string]any {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case map[string]any:
+			if len(v) > 0 {
+				return v
+			}
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "{") {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(trimmed), &parsed) == nil && len(parsed) > 0 {
+					return parsed
+				}
+			}
+			return map[string]any{"ref": trimmed}
+		}
+	}
+	return nil
 }
 
 func readLineBounded(br *bufio.Reader, maxBytes int) (string, bool, error) {
