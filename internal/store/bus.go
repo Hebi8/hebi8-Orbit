@@ -938,7 +938,7 @@ func (s *Store) RecordTaskBusAlert(ctx context.Context, taskID, alertKey, title,
 		evPayload["summary"] = summary
 		evPayload["alertKey"] = alertKey
 		evPayload["inboxId"] = inboxID
-		rec, _, err := insertEventIdempotentTx(ctx, tx, eventInsert{
+		rec, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 			EventID:    "evt_busalert_" + alertKey,
 			StreamID:   "task:" + taskID,
 			ProjectID:  projectID,
@@ -952,6 +952,15 @@ func (s *Store) RecordTaskBusAlert(ctx context.Context, taskID, alertKey, title,
 		})
 		if err != nil {
 			return err
+		}
+		if inserted {
+			alertSum := title
+			if s := compactOneLineSummary(summary, 200); s != "" {
+				alertSum = title + ": " + s
+			}
+			if err := touchHumanParticipatedEventTx(ctx, tx, taskID, rec.Seq, alertSum); err != nil {
+				return err
+			}
 		}
 		ev = rec
 		return nil

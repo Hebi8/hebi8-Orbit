@@ -278,91 +278,110 @@ func (s *Store) SignalWakeGateFact(ctx context.Context, fact, evidence string) (
 	if fact == "" {
 		return 0, nil, fmt.Errorf("%w: fact is required", ErrInvalidInput)
 	}
-	evidence = truncateRunes(strings.TrimSpace(evidence), 500)
 	now := time.Now().UnixMilli()
 
 	var updated int
 	var triggered []WakeGateRecord
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		currentPresence := protocol.WorkspacePresenceOnline
-		var presStr string
-		if qErr := tx.QueryRowContext(ctx, `SELECT status FROM workspace_presence WHERE id = 'default'`).Scan(&presStr); qErr == nil && presStr != "" {
-			currentPresence = protocol.WorkspacePresenceStatus(presStr)
-		}
-
-		rows, err := tx.QueryContext(ctx, `
-			SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-			       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
-			FROM wake_gates
-			WHERE state = 'armed'
-			ORDER BY created_at ASC
-		`)
-		if err != nil {
-			return err
-		}
-		var armed []WakeGateRecord
-		for rows.Next() {
-			g, err := scanWakeGateRow(rows)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			armed = append(armed, g)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-
-		for _, g := range armed {
-			if !slices.Contains(g.RequiredFacts, fact) {
-				continue
-			}
-			if g.SatisfiedFacts == nil {
-				g.SatisfiedFacts = map[string]string{}
-			}
-			evVal := evidence
-			if evVal == "" {
-				evVal = "ok"
-			}
-			g.SatisfiedFacts[fact] = evVal
-			satJSON, err := json.Marshal(g.SatisfiedFacts)
-			if err != nil {
-				return err
-			}
-			updated++
-
-			shouldTrigger := wakeGateFactsAllSatisfied(g.RequiredFacts, g.SatisfiedFacts) &&
-				!wakeGateBlockedByPresence(g.NotDuringPresence, currentPresence)
-			if shouldTrigger {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE wake_gates
-					SET satisfied_facts_json = ?, state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
-					WHERE gate_id = ? AND state = 'armed'
-				`, string(satJSON), now, now, g.GateID); err != nil {
-					return err
-				}
-				g.State = "triggered"
-				g.BusDelivered = false
-				g.UpdatedAt = now
-				v := now
-				g.TriggeredAt = &v
-				triggered = append(triggered, g)
-			} else {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE wake_gates
-					SET satisfied_facts_json = ?, updated_at = ?
-					WHERE gate_id = ? AND state = 'armed'
-				`, string(satJSON), now, g.GateID); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		var txErr error
+		updated, triggered, txErr = signalWakeGateFactTx(ctx, tx, fact, evidence, now)
+		return txErr
 	})
 	return updated, triggered, err
+}
+
+// signalWakeGateFactTx records a satisfied fact inside an existing BEGIN IMMEDIATE write tx,
+// atomically transitioning any newly-satisfied armed wake_gates to state='triggered' with
+// bus_delivered=0 so startup/maintenance recovery guarantees delivery across crashes.
+func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string, now int64) (int, []WakeGateRecord, error) {
+	fact = strings.TrimSpace(fact)
+	if fact == "" {
+		return 0, nil, nil
+	}
+	evidence = truncateRunes(strings.TrimSpace(evidence), 500)
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
+
+	currentPresence := protocol.WorkspacePresenceOnline
+	var presStr string
+	if qErr := tx.QueryRowContext(ctx, `SELECT status FROM workspace_presence WHERE id = 'default'`).Scan(&presStr); qErr == nil && presStr != "" {
+		currentPresence = protocol.WorkspacePresenceStatus(presStr)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
+		       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
+		FROM wake_gates
+		WHERE state = 'armed'
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return 0, nil, err
+	}
+	var armed []WakeGateRecord
+	for rows.Next() {
+		g, err := scanWakeGateRow(rows)
+		if err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		armed = append(armed, g)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, nil, err
+	}
+	rows.Close()
+
+	var updated int
+	var triggered []WakeGateRecord
+	for _, g := range armed {
+		if !slices.Contains(g.RequiredFacts, fact) {
+			continue
+		}
+		if g.SatisfiedFacts == nil {
+			g.SatisfiedFacts = map[string]string{}
+		}
+		evVal := evidence
+		if evVal == "" {
+			evVal = "ok"
+		}
+		g.SatisfiedFacts[fact] = evVal
+		satJSON, err := json.Marshal(g.SatisfiedFacts)
+		if err != nil {
+			return 0, nil, err
+		}
+		updated++
+
+		shouldTrigger := wakeGateFactsAllSatisfied(g.RequiredFacts, g.SatisfiedFacts) &&
+			!wakeGateBlockedByPresence(g.NotDuringPresence, currentPresence)
+		if shouldTrigger {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wake_gates
+				SET satisfied_facts_json = ?, state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
+				WHERE gate_id = ? AND state = 'armed'
+			`, string(satJSON), now, now, g.GateID); err != nil {
+				return 0, nil, err
+			}
+			g.State = "triggered"
+			g.BusDelivered = false
+			g.UpdatedAt = now
+			v := now
+			g.TriggeredAt = &v
+			triggered = append(triggered, g)
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wake_gates
+				SET satisfied_facts_json = ?, updated_at = ?
+				WHERE gate_id = ? AND state = 'armed'
+			`, string(satJSON), now, g.GateID); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	return updated, triggered, nil
 }
 
 // EvaluateArmedWakeGatesForPresence re-evaluates all armed wake_gates after workspace presence

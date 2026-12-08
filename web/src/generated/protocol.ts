@@ -1930,6 +1930,7 @@ export interface Hebi8InboxResponse {
 export interface Hebi8InboxAckRequest {
   upToSeq?: number;
   taskIds?: string[];
+  all?: boolean;
 }
 
 export interface Hebi8InboxAckResponse {

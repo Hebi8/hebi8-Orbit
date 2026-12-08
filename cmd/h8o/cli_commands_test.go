@@ -540,3 +540,108 @@ func TestCLICommands_Hebi8Inbox(t *testing.T) {
 		t.Fatalf("unexpected hebi8 inbox --ack output:\n%s", out.String())
 	}
 }
+
+func TestCLICommands_Hebi8InboxAckSafety(t *testing.T) {
+	ctx := context.Background()
+	var (
+		inboxResp protocol.Hebi8InboxResponse
+		postCount int
+		gotAck    protocol.Hebi8InboxAckRequest
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/hebi8/inbox", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(inboxResp)
+	})
+	mux.HandleFunc("POST /api/hebi8/inbox/ack", func(w http.ResponseWriter, r *http.Request) {
+		postCount++
+		gotAck = protocol.Hebi8InboxAckRequest{}
+		_ = json.NewDecoder(r.Body).Decode(&gotAck)
+		_ = json.NewEncoder(w).Encode(protocol.Hebi8InboxAckResponse{
+			AckedCount:  1,
+			UpToSeq:     gotAck.UpToSeq,
+			UnreadCount: 0,
+		})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. Empty GET snapshot with --ack (no --all / --up-to-seq) MUST NOT send POST /api/hebi8/inbox/ack!
+	inboxResp = protocol.Hebi8InboxResponse{
+		Items:       []protocol.Hebi8InboxItem{},
+		MaxEventSeq: 0,
+		UnreadCount: 0,
+	}
+	var out, errBuf bytes.Buffer
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack"}, &out, &errBuf); err != nil {
+		t.Fatalf("empty snapshot --ack failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if postCount != 0 {
+		t.Fatalf("expected 0 POST calls on empty snapshot --ack, got %d (last=%+v)", postCount, gotAck)
+	}
+
+	// 2. Empty snapshot with --ack --json ALSO MUST NOT send POST.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack", "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("empty snapshot --ack --json failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if postCount != 0 {
+		t.Fatalf("expected 0 POST calls on empty snapshot --ack --json, got %d", postCount)
+	}
+
+	// 3. Explicit --ack --all on empty snapshot sends POST with All=true.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack", "--all"}, &out, &errBuf); err != nil {
+		t.Fatalf("empty snapshot --ack --all failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if postCount != 1 || !gotAck.All || gotAck.UpToSeq != 0 || len(gotAck.TaskIDs) != 0 {
+		t.Fatalf("expected explicit --ack --all to POST {all:true}, got postCount=%d req=%+v", postCount, gotAck)
+	}
+
+	// 4. --ack --task tsk_top_1 without --up-to-seq MUST carry tsk_top_1's exact snapshot lastEventSeq (41, NOT 0 or 55)!
+	postCount = 0
+	inboxResp = protocol.Hebi8InboxResponse{
+		UnreadCount: 2,
+		MaxEventSeq: 55,
+		Items: []protocol.Hebi8InboxItem{
+			{
+				TaskID:       "tsk_top_1",
+				ProjectID:    "demo-app",
+				Title:        "Top 1",
+				State:        protocol.TaskStateInReview,
+				LastEventSeq: 41,
+				Hebi8AckSeq:  0,
+			},
+			{
+				TaskID:       "tsk_top_2",
+				ProjectID:    "demo-app",
+				Title:        "Top 2",
+				State:        protocol.TaskStateInReview,
+				LastEventSeq: 55,
+				Hebi8AckSeq:  0,
+			},
+		},
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack", "--task", "tsk_top_1"}, &out, &errBuf); err != nil {
+		t.Fatalf("--ack --task tsk_top_1 failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if postCount != 1 || gotAck.UpToSeq != 41 || len(gotAck.TaskIDs) != 1 || gotAck.TaskIDs[0] != "tsk_top_1" {
+		t.Fatalf("expected --ack --task tsk_top_1 to bound upToSeq=41, got postCount=%d req=%+v", postCount, gotAck)
+	}
+
+	// 5. --ack --task tsk_not_in_snapshot (0 matching unread) MUST NOT send POST!
+	postCount = 0
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"hebi8", "inbox", "--hub", ts.URL, "--ack", "--task", "tsk_unmatched"}, &out, &errBuf); err != nil {
+		t.Fatalf("--ack --task unmatched failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if postCount != 0 {
+		t.Fatalf("expected 0 POST calls when --task has no matching unread item in snapshot, got %d (req=%+v)", postCount, gotAck)
+	}
+}

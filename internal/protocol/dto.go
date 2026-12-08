@@ -1650,9 +1650,11 @@ type Hebi8InboxResponse struct {
 }
 
 // Hebi8InboxAckRequest acknowledges pending Hebi8 participated inbox items up to upToSeq and/or for taskIds.
+// Unbounded full-inbox ack requires All=true when UpToSeq<=0 and TaskIDs is empty.
 type Hebi8InboxAckRequest struct {
 	UpToSeq int64    `json:"upToSeq,omitempty"`
 	TaskIDs []string `json:"taskIds,omitempty"`
+	All     bool     `json:"all,omitempty"`
 }
 
 // Hebi8InboxAckResponse is returned by POST /api/hebi8/inbox/ack.

@@ -1091,7 +1091,8 @@ projects:
 		return rec
 	}
 
-	// Create 2 active top-level tasks, 1 child task, and 1 archived top-level task
+	// Create 2 active top-level tasks, 1 untouched child task, and 1 archived top-level task.
+	// Advance participated progress events on t1, t2, and tArch (before archiving tArch).
 	t1, err := st.CreateTask(ctx, store.CreateTaskParams{ProjectID: "demo-app", Title: "Top 1", Goal: "g1", MachineID: "hub-node"})
 	if err != nil {
 		t.Fatal(err)
@@ -1100,7 +1101,7 @@ projects:
 	if err != nil {
 		t.Fatal(err)
 	}
-	child1, err := st.CreateTask(ctx, store.CreateTaskParams{ProjectID: "demo-app", ParentTaskID: t1.Task.TaskID, Title: "Child 1", Goal: "gc", MachineID: "hub-node"})
+	child1, err := st.CreateTask(ctx, store.CreateTaskParams{ProjectID: "demo-app", ParentTaskID: t1.Task.TaskID, Title: "Child 1", Goal: "gc", MachineID: "hub-node", ActorKind: protocol.ActorAgent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1108,11 +1109,26 @@ projects:
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, upd := range []struct {
+		id  string
+		seq int64
+		sum string
+	}{
+		{t1.Task.TaskID, 10, "done 1"},
+		{t2.Task.TaskID, 11, "done 2"},
+		{tArch.Task.TaskID, 12, "done arch"},
+	} {
+		if _, err := st.WriteDB().ExecContext(ctx, `
+			UPDATE human_participated_tasks SET last_event_seq = ?, last_summary = ? WHERE task_id = ?
+		`, upd.seq, upd.sum, upd.id); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, _, err := st.ArchiveTask(ctx, tArch.Task.TaskID, "human"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Before any Hebi8 turn: updatedTopLevelTaskCount == 2 (excludes child1 & tArch), pendingTurns == 0
+	// Before any Hebi8 turn: updatedTopLevelTaskCount == 2 (excludes untouched child1 & archived tArch), pendingTurns == 0
 	rec := doReq(http.MethodGet, "/api/hebi8/main", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/hebi8/main failed: %d %s", rec.Code, rec.Body.String())
@@ -1130,7 +1146,7 @@ projects:
 		t.Fatalf("expected 400 ERR_NOTHING_TO_FOLD on empty fold, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Seed 1 completed Hebi8 turn with finished_at AFTER t1/t2 updates -> pending=1, updatedTopLevelTaskCount=0
+	// Seed 1 completed Hebi8 turn and ack the digested inbox items -> pending=1, updatedTopLevelTaskCount=0
 	turnFinish := time.Now().UnixMilli() + 500
 	if _, err := st.WriteDB().ExecContext(ctx, `
 		INSERT INTO attempts (
@@ -1138,6 +1154,9 @@ projects:
 			trigger_kind, trigger_payload_json, state, lease_token, lease_expires_at, started_at, finished_at
 		) VALUES ('att_h_1', ?, ?, 1, 'hub-node', 'agy', 'followup', '{"prompt":"汇总一下"}', 'succeeded', 'lt', ?, ?, ?)
 	`, main0.Task.TaskID, protocol.PAProjectID, turnFinish+60000, turnFinish-10, turnFinish); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AckHebi8Inbox(ctx, protocol.Hebi8InboxAckRequest{UpToSeq: 12}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1148,11 +1167,11 @@ projects:
 		t.Fatalf("unexpected hebi8/main after 1 turn: %+v", main1)
 	}
 
-	// Updating child1 MUST NOT increment updatedTopLevelTaskCount; updating t2 increments it to 1
+	// Updating untouched child1 MUST NOT increment updatedTopLevelTaskCount; advancing t2's event seq increments it to 1
 	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, turnFinish+100, child1.Task.TaskID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, turnFinish+200, t2.Task.TaskID); err != nil {
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE human_participated_tasks SET last_event_seq = 20 WHERE task_id = ?`, t2.Task.TaskID); err != nil {
 		t.Fatal(err)
 	}
 	rec = doReq(http.MethodGet, "/api/hebi8/main", nil)

@@ -1090,31 +1090,77 @@ func runHebi8Inbox(ctx context.Context, args []string, stdout, stderr io.Writer)
 
 	var ackResp *protocol.Hebi8InboxAckResponse
 	if *ackFlag {
-		ackReq := protocol.Hebi8InboxAckRequest{
-			UpToSeq: *upToSeq,
-			TaskIDs: []string(taskFlags),
-		}
-		if ackReq.UpToSeq == 0 && len(ackReq.TaskIDs) == 0 && inboxResp.MaxEventSeq > 0 {
-			ackReq.UpToSeq = inboxResp.MaxEventSeq
-		}
-		ackRaw, aErr := c.doJSON(ctx, http.MethodPost, "/api/hebi8/inbox/ack", ackReq)
-		if aErr != nil {
-			return aErr
-		}
-		var ar protocol.Hebi8InboxAckResponse
-		if err := json.Unmarshal(ackRaw, &ar); err != nil {
-			return err
-		}
-		ackResp = &ar
-		if *jsonOut {
-			combined, mErr := json.Marshal(map[string]any{
-				"inbox": inboxResp,
-				"ack":   ar,
-			})
-			if mErr != nil {
-				return mErr
+		var cleanTasks []string
+		taskSet := map[string]bool{}
+		for _, raw := range taskFlags {
+			if id := strings.TrimSpace(raw); id != "" && !taskSet[id] {
+				taskSet[id] = true
+				cleanTasks = append(cleanTasks, id)
 			}
-			return writeRawJSON(stdout, combined)
+		}
+
+		var targetUnreadMaxSeq int64
+		targetUnreadCount := 0
+		for _, it := range inboxResp.Items {
+			if it.LastEventSeq <= it.Hebi8AckSeq {
+				continue
+			}
+			if len(cleanTasks) > 0 && !taskSet[it.TaskID] {
+				continue
+			}
+			targetUnreadCount++
+			if it.LastEventSeq > targetUnreadMaxSeq {
+				targetUnreadMaxSeq = it.LastEventSeq
+			}
+		}
+
+		// Empty snapshot protection: never send an unbounded POST /api/hebi8/inbox/ack
+		// when no matching unread items exist unless the user explicitly passed --all or --up-to-seq.
+		if targetUnreadCount == 0 && !*allFlag && *upToSeq <= 0 {
+			if *jsonOut {
+				combined, mErr := json.Marshal(map[string]any{
+					"inbox": inboxResp,
+					"ack": protocol.Hebi8InboxAckResponse{
+						AckedCount:  0,
+						UnreadCount: inboxResp.UnreadCount,
+					},
+				})
+				if mErr != nil {
+					return mErr
+				}
+				return writeRawJSON(stdout, combined)
+			}
+		} else {
+			ackReq := protocol.Hebi8InboxAckRequest{
+				UpToSeq: *upToSeq,
+				TaskIDs: cleanTasks,
+			}
+			if ackReq.UpToSeq <= 0 {
+				if targetUnreadMaxSeq > 0 {
+					ackReq.UpToSeq = targetUnreadMaxSeq
+				} else if *allFlag && len(cleanTasks) == 0 {
+					ackReq.All = true
+				}
+			}
+			ackRaw, aErr := c.doJSON(ctx, http.MethodPost, "/api/hebi8/inbox/ack", ackReq)
+			if aErr != nil {
+				return aErr
+			}
+			var ar protocol.Hebi8InboxAckResponse
+			if err := json.Unmarshal(ackRaw, &ar); err != nil {
+				return err
+			}
+			ackResp = &ar
+			if *jsonOut {
+				combined, mErr := json.Marshal(map[string]any{
+					"inbox": inboxResp,
+					"ack":   ar,
+				})
+				if mErr != nil {
+					return mErr
+				}
+				return writeRawJSON(stdout, combined)
+			}
 		}
 	}
 

@@ -233,6 +233,9 @@ var reservedQueuePayloadKeys = map[string]bool{
 	"rolloverFallbackHeader": true,
 	"actorKind":              true,
 	"actorId":                true,
+	"initiatorActorKind":     true,
+	"initiatorActorId":       true,
+	"initiatorSource":        true,
 }
 
 func sanitizeUserPendingPayload(in map[string]any) map[string]any {
@@ -2900,6 +2903,10 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		}
 
 		triggerPayload := sanitizeUserPendingPayload(pi.Payload)
+		triggerPayload["initiatorActorKind"] = string(actorKind)
+		if pi.Source != "" {
+			triggerPayload["initiatorSource"] = string(pi.Source)
+		}
 		if (rt != nil && rt.ExplicitFullPermission) || (rt == nil && p.ExplicitFullPermission) || protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
 			triggerPayload["explicitFullPermission"] = true
 		}

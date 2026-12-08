@@ -1310,60 +1310,26 @@ func (s *Server) handleHebi8InboxAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.store.AckHebi8Inbox(r.Context(), req)
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_INBOX_ACK", err.Error())
 		return
 	}
-	if s.bus != nil && s.bus.Enabled() && len(req.TaskIDs) == 0 {
-		s.advanceHebi8BusInboxCursor(r.Context(), req.UpToSeq)
+	if s.bus != nil && s.bus.Enabled() {
+		if len(req.TaskIDs) == 0 {
+			if req.UpToSeq > 0 {
+				s.advanceHebi8BusInboxCursor(r.Context(), req.UpToSeq)
+			} else if req.All {
+				s.advanceHebi8BusInboxCursor(r.Context(), 0)
+			}
+		} else if resp.UnreadCount == 0 && req.UpToSeq > 0 {
+			s.advanceHebi8BusInboxCursor(r.Context(), req.UpToSeq)
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) stageHebi8InboxAck(attemptID string, ackSeq int64) {
-	attemptID = strings.TrimSpace(attemptID)
-	if attemptID == "" || ackSeq <= 0 {
-		return
-	}
-	s.hebi8InboxAckMu.Lock()
-	if s.hebi8InboxAckByAttempt == nil {
-		s.hebi8InboxAckByAttempt = map[string]int64{}
-	}
-	if prev := s.hebi8InboxAckByAttempt[attemptID]; ackSeq > prev {
-		s.hebi8InboxAckByAttempt[attemptID] = ackSeq
-	}
-	s.hebi8InboxAckMu.Unlock()
-}
-
-func (s *Server) discardHebi8InboxAck(attemptID string) {
-	attemptID = strings.TrimSpace(attemptID)
-	if attemptID == "" {
-		return
-	}
-	s.hebi8InboxAckMu.Lock()
-	delete(s.hebi8InboxAckByAttempt, attemptID)
-	s.hebi8InboxAckMu.Unlock()
-}
-
-func (s *Server) confirmHebi8InboxAck(ctx context.Context, attemptID string) {
-	attemptID = strings.TrimSpace(attemptID)
-	if attemptID == "" {
-		return
-	}
-	s.hebi8InboxAckMu.Lock()
-	ackSeq := s.hebi8InboxAckByAttempt[attemptID]
-	delete(s.hebi8InboxAckByAttempt, attemptID)
-	s.hebi8InboxAckMu.Unlock()
-	if ackSeq <= 0 {
-		return
-	}
-	if _, err := s.store.AckHebi8InboxUpToSeq(ctx, ackSeq); err != nil {
-		log.Printf("hub hebi8: AckHebi8InboxUpToSeq(%d) on attempt %s failed: %v", ackSeq, attemptID, err)
-		return
-	}
-	if s.bus != nil && s.bus.Enabled() {
-		s.advanceHebi8BusInboxCursor(ctx, ackSeq)
-	}
 }
 
 func (s *Server) ensureHebi8BusInboxSubscription(ctx context.Context) (string, error) {
@@ -1404,54 +1370,89 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 	if s.bus == nil || !s.bus.Enabled() {
 		return
 	}
+	s.hebi8BusCursorMu.Lock()
+	defer s.hebi8BusCursorMu.Unlock()
+
 	mb, err := s.ensureHebi8BusInboxSubscription(ctx)
 	if err != nil || mb == "" {
 		return
 	}
+	const (
+		pageLimit = 100
+		maxPages  = 1000
+	)
 	if upToSeq <= 0 {
-		_, _ = s.bus.PullNews(ctx, busPullNewsRequest{
+		for range maxPages {
+			if ctx.Err() != nil {
+				return
+			}
+			news, err := s.bus.PullNews(ctx, busPullNewsRequest{
+				MailboxID: mb,
+				TopicID:   busHebi8InboxTopicID,
+				Limit:     pageLimit,
+				Peek:      false,
+			})
+			if err != nil || len(news.Items) == 0 {
+				return
+			}
+		}
+		return
+	}
+
+	var lastCursor int64
+	for range maxPages {
+		if ctx.Err() != nil {
+			return
+		}
+		news, err := s.bus.PullNews(ctx, busPullNewsRequest{
 			MailboxID: mb,
 			TopicID:   busHebi8InboxTopicID,
-			Limit:     200,
-			Peek:      false,
+			Limit:     pageLimit,
+			Peek:      true,
 		})
-		return
-	}
-	news, err := s.bus.PullNews(ctx, busPullNewsRequest{
-		MailboxID: mb,
-		TopicID:   busHebi8InboxTopicID,
-		Limit:     200,
-		Peek:      true,
-	})
-	if err != nil || len(news.Items) == 0 {
-		return
-	}
-	var maxConsumedItemSeq int64
-	for _, it := range news.Items {
-		var p struct {
-			EventSeq int64 `json:"event_seq"`
+		if err != nil || len(news.Items) == 0 {
+			return
 		}
-		if len(it.Payload) > 0 && json.Unmarshal(it.Payload, &p) == nil && p.EventSeq > upToSeq {
-			break
+		existingCursor := news.Cursors[busHebi8InboxTopicID]
+		if existingCursor > lastCursor {
+			lastCursor = existingCursor
 		}
-		if it.ItemSeq > maxConsumedItemSeq {
-			maxConsumedItemSeq = it.ItemSeq
+
+		var maxConsumedItemSeq int64
+		hitBoundary := false
+		for _, it := range news.Items {
+			var p struct {
+				EventSeq int64 `json:"event_seq"`
+			}
+			if len(it.Payload) > 0 && json.Unmarshal(it.Payload, &p) == nil && p.EventSeq > upToSeq {
+				hitBoundary = true
+				break
+			}
+			if it.ItemSeq > maxConsumedItemSeq {
+				maxConsumedItemSeq = it.ItemSeq
+			}
+		}
+		if maxConsumedItemSeq <= lastCursor {
+			return
+		}
+		activeTrue := true
+		if err := s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
+			MailboxID:       mb,
+			TopicID:         busHebi8InboxTopicID,
+			TopicKind:       "custom",
+			TopicTitle:      "Hebi8 Participated Tasks Inbox",
+			WakeMode:        "never",
+			CursorSeq:       &maxConsumedItemSeq,
+			Active:          &activeTrue,
+			CreateIfMissing: false,
+		}, nil); err != nil {
+			return
+		}
+		lastCursor = maxConsumedItemSeq
+		if hitBoundary {
+			return
 		}
 	}
-	if maxConsumedItemSeq <= 0 {
-		return
-	}
-	activeTrue := true
-	_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-		MailboxID:       mb,
-		TopicID:         busHebi8InboxTopicID,
-		TopicKind:       "custom",
-		TopicTitle:      "Hebi8 Participated Tasks Inbox",
-		WakeMode:        "never",
-		CursorSeq:       &maxConsumedItemSeq,
-		Active:          &activeTrue,
-		CreateIfMissing: false,
-	}, nil)
 }
 
 func isHebi8InboxMirrorEvent(ev protocol.EventRecord) bool {
@@ -1467,7 +1468,7 @@ func isHebi8InboxMirrorEvent(ev protocol.EventRecord) bool {
 			return false
 		}
 		return true
-	case protocol.EventDeliveryPublished, protocol.EventApprovalRequested, protocol.EventTaskCancelled:
+	case protocol.EventDeliveryPublished, protocol.EventApprovalRequested, protocol.EventTaskCancelled, protocol.EventTaskBlocked:
 		return true
 	case protocol.EventAttemptStateChanged:
 		return extractEventAttemptState(ev.Payload) == protocol.AttemptWaitingResource

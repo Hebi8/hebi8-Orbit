@@ -37,6 +37,7 @@ type IngestOutboxResult struct {
 	AutoConsumeQueue       bool
 	SteerInputID           string
 	CancelRequested        bool
+	Hebi8InboxAckedBusSeq  int64
 	PublishedDeliveries    []PublishedDeliveryNotice
 	Events                 []protocol.EventRecord
 }
@@ -756,6 +757,30 @@ func applyStateFrameTx(
 		resumeStateVal = resumeState
 	}
 
+	// Atomically acknowledge persisted Hebi8 shown-inbox watermarks inside this SAME BEGIN IMMEDIATE
+	// write transaction on the attempt's first transition into running or succeeded (and clear without
+	// acknowledging if the attempt terminates in a non-succeeded state before ever entering running).
+	clearHebi8InboxAck := 0
+	if !isInternalRollover && strings.TrimSpace(att.Hebi8InboxAckJSON) != "" {
+		if newState == protocol.AttemptRunning || newState == protocol.AttemptSucceeded {
+			var shownSeqs map[string]int64
+			if uErr := json.Unmarshal([]byte(att.Hebi8InboxAckJSON), &shownSeqs); uErr == nil && len(shownSeqs) > 0 {
+				busSeq, ackErr := ackHebi8InboxShownMapTx(ctx, tx, shownSeqs)
+				if ackErr != nil {
+					return fmt.Errorf("ack hebi8 inbox on attempt %s: %w", att.AttemptID, ackErr)
+				}
+				if busSeq > res.Hebi8InboxAckedBusSeq {
+					res.Hebi8InboxAckedBusSeq = busSeq
+				}
+			}
+			clearHebi8InboxAck = 1
+			att.Hebi8InboxAckJSON = ""
+		} else if isTerminal {
+			clearHebi8InboxAck = 1
+			att.Hebi8InboxAckJSON = ""
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = ?,
@@ -769,9 +794,10 @@ func applyStateFrameTx(
 		    token_usage_json = COALESCE(?, token_usage_json),
 		    folder_changes_json = COALESCE(?, folder_changes_json),
 		    finished_at = COALESCE(?, finished_at),
-		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END
+		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END,
+		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END
 		WHERE attempt_id = ?
-	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, setWave2Unsettled, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, setWave2Unsettled, clearHebi8InboxAck, att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState

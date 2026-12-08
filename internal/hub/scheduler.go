@@ -589,12 +589,12 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 }
 
 type attemptDispatchMeta struct {
-	promptOverride     string
-	promptPreDecorated bool
-	hasHebi8Opening    bool
-	presenceSeenAt     int64
-	hebi8InboxAckSeq   int64
-	swarmIdleTimeoutMs int64
+	promptOverride      string
+	promptPreDecorated  bool
+	hasHebi8Opening     bool
+	presenceSeenAt      int64
+	hebi8InboxShownSeqs map[string]int64
+	swarmIdleTimeoutMs  int64
 }
 
 func (s *Server) buildAttemptDispatchFrame(
@@ -622,7 +622,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	meta attemptDispatchMeta,
 	parentTaskID string,
 	delegatedRole string,
-) (protocol.AttemptDispatchFrame, int64, int64, error) {
+) (protocol.AttemptDispatchFrame, int64, map[string]int64, error) {
 	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
 	swarmIdleTimeoutMs := meta.swarmIdleTimeoutMs
@@ -633,7 +633,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	rolloverFallbackHeader := ""
 	hasHebi8Opening := meta.hasHebi8Opening
 	seenPresenceAt := meta.presenceSeenAt
-	hebi8InboxAckSeq := meta.hebi8InboxAckSeq
+	hebi8InboxShownSeqs := meta.hebi8InboxShownSeqs
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
@@ -675,7 +675,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
-			return protocol.AttemptDispatchFrame{}, 0, 0, decErr
+			return protocol.AttemptDispatchFrame{}, 0, nil, decErr
 		}
 		prompt = dec.prompt
 		if dec.presenceSeenAt > seenPresenceAt {
@@ -684,8 +684,8 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		if dec.hasHebi8Opening {
 			hasHebi8Opening = true
 		}
-		if dec.hebi8InboxAckSeq > hebi8InboxAckSeq {
-			hebi8InboxAckSeq = dec.hebi8InboxAckSeq
+		if len(dec.hebi8InboxShownSeqs) > 0 {
+			hebi8InboxShownSeqs = dec.hebi8InboxShownSeqs
 		}
 	}
 	if !att.TriggerKind.IsInternalRollover() &&
@@ -876,7 +876,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		Prompt:                  prompt,
 		RequiredResources:       att.RequiredResources,
 		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
-	}, seenPresenceAt, hebi8InboxAckSeq, nil
+	}, seenPresenceAt, hebi8InboxShownSeqs, nil
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
@@ -919,7 +919,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		anchor = route.Anchor
 	}
-	frame, seenPresenceAt, hebi8InboxAckSeq, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
+	frame, seenPresenceAt, hebi8InboxShownSeqs, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		log.Printf("hub scheduler: aborting dispatch for attempt %s due to prompt/opening build error: %v", att.AttemptID, err)
 		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, "ERR_HEBI8_OPENING", err.Error()); failErr != nil {
@@ -927,11 +927,12 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		return false
 	}
-	// B10: Atomically bind runner_instance_id INSIDE the serialized runner write pump right before
-	// writing attempt.dispatch (only if still leased & !cancel_requested), so any concurrent cancel
-	// either aborts dispatch before it ever touches the wire, or is strictly ordered AFTER dispatch.
+	// B10 + Wave 3: Atomically bind runner_instance_id AND persist hebi8InboxShownSeqs to SQLite
+	// INSIDE the serialized runner write pump right BEFORE writing attempt.dispatch to the wire,
+	// so any concurrent cancel aborts cleanly AND the very first running/succeeded outbox commit
+	// atomically acknowledges ONLY the exact shown items even across Hub crashes/restarts.
 	if _, err := s.runners.DispatchAttemptWithHook(att.MachineID, frame, func(activeInstID string) error {
-		bound, err := s.store.TryBindAttemptDispatched(ctx, att.AttemptID, activeInstID)
+		bound, err := s.store.TryBindAttemptDispatchedWithInboxAck(ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs)
 		if err != nil {
 			return err
 		}
@@ -941,9 +942,6 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		return nil
 	}); err != nil {
 		return false
-	}
-	if hebi8InboxAckSeq > 0 {
-		s.stageHebi8InboxAck(att.AttemptID, hebi8InboxAckSeq)
 	}
 	if s.bus != nil {
 		s.bus.bindAttemptSession(att.AttemptID, att.WBSessionID, att.TaskID)
@@ -1073,6 +1071,7 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 		reason := fmt.Sprintf("排队输入无法出队：%v", routeErr)
 		if ev, bErr := s.store.RecordPendingQueueBlocked(ctx, taskID, headPI.InputID, reason); bErr == nil && ev != nil {
 			s.broker.Broadcast(*ev)
+			s.mirrorHebi8ParticipatedEventsToBus(ctx, []protocol.EventRecord{*ev})
 		}
 		return false
 	}
@@ -1138,6 +1137,7 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 			reason := fmt.Sprintf("排队输入无法出队：%v", err)
 			if ev, bErr := s.store.RecordPendingQueueBlocked(ctx, taskID, headPI.InputID, reason); bErr == nil && ev != nil {
 				s.broker.Broadcast(*ev)
+				s.mirrorHebi8ParticipatedEventsToBus(ctx, []protocol.EventRecord{*ev})
 			}
 		}
 		return false

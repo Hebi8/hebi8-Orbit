@@ -762,10 +762,8 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			AcceptedMode:   ingestRes.AcceptedMode,
 		})
 		if ingestRes.AcceptedMode == protocol.OutboxModeActive {
-			if ingestRes.EnteredRunning || ingestRes.TerminalState == protocol.AttemptSucceeded {
-				s.confirmHebi8InboxAck(ctx, batch.AttemptID)
-			} else if ingestRes.TerminalAttemptID != "" {
-				s.discardHebi8InboxAck(ingestRes.TerminalAttemptID)
+			if ingestRes.Hebi8InboxAckedBusSeq > 0 && s.bus != nil && s.bus.Enabled() {
+				s.advanceHebi8BusInboxCursor(ctx, ingestRes.Hebi8InboxAckedBusSeq)
 			}
 			if s.bus != nil {
 				if ingestRes.EnteredRunning {

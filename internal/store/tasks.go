@@ -39,6 +39,7 @@ type AttemptRecord struct {
 	CancelRequested    bool
 	CancelReasonKind   string
 	SteerInputID       string
+	Hebi8InboxAckJSON  string
 }
 
 type storedAttemptAnchor struct {
@@ -1203,6 +1204,12 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	if p.TriggerPayload == nil {
 		p.TriggerPayload = map[string]any{}
 	}
+	if _, ok := p.TriggerPayload["initiatorActorKind"]; !ok && p.ActorKind != "" {
+		p.TriggerPayload["initiatorActorKind"] = string(p.ActorKind)
+	}
+	if _, ok := p.TriggerPayload["initiatorActorId"]; !ok && strings.TrimSpace(p.ActorID) != "" {
+		p.TriggerPayload["initiatorActorId"] = strings.TrimSpace(p.ActorID)
+	}
 	if p.Prompt != "" {
 		if _, ok := p.TriggerPayload["prompt"]; !ok {
 			p.TriggerPayload["prompt"] = p.Prompt
@@ -1604,7 +1611,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var partID, locationID, isolation, folderChangesJSON sql.NullString
 	var wbSessID, worktree, inputDlv, baseSHA, outDlv, compSrc, errCode, errDetail sql.NullString
 	var runnerInst, resumeState, targetEnv, deployPhase sql.NullString
-	var cancelReasonKind, steerInputID sql.NullString
+	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
 	var sessLocked, sessLastSynced sql.NullInt64
@@ -1619,7 +1626,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
 		       a.last_acked_outbox, a.prompt_dispatched, a.runner_instance_id, a.error_code, a.error_detail,
 		       a.started_at, a.finished_at,
-		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id,
+		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
 		       a.desired_config_json, a.required_resources_json, a.anchor_json,
 		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no,
 		       t.desired_config_json, t.required_resources
@@ -1635,7 +1642,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
 		&a.LastAckedOutbox, &promptDispatched, &runnerInst, &errCode, &errDetail,
 		&a.StartedAt, &finishedAt,
-		&cancelRequested, &cancelReasonKind, &steerInputID,
+		&cancelRequested, &cancelReasonKind, &steerInputID, &hebi8InboxAckJSON,
 		&attCfgJSON, &attReqResJSON, &attAnchorJSON,
 		&provSID, &sessCWD, &sessLocked, &sessLastSynced,
 		&taskCfgJSON, &taskReqResJSON,
@@ -1672,6 +1679,9 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	if steerInputID.Valid {
 		a.SteerInputID = steerInputID.String
+	}
+	if hebi8InboxAckJSON.Valid {
+		a.Hebi8InboxAckJSON = hebi8InboxAckJSON.String
 	}
 	if wbSessID.Valid {
 		a.WBSessionID = wbSessID.String
@@ -2741,14 +2751,43 @@ func (s *Store) SetMachineStatus(ctx context.Context, machineID string, status p
 // TryBindAttemptDispatched atomically binds a leased, non-cancel-requested attempt to
 // runnerInstanceID right before sending attempt.dispatch. Returns true only if bound.
 func (s *Store) TryBindAttemptDispatched(ctx context.Context, attemptID, runnerInstanceID string) (bool, error) {
+	return s.TryBindAttemptDispatchedWithInboxAck(ctx, attemptID, runnerInstanceID, nil)
+}
+
+// TryBindAttemptDispatchedWithInboxAck atomically binds runnerInstanceID AND durably persists
+// the exact Hebi8 shown-inbox watermark map (taskId -> shownEventSeq) onto attempts BEFORE
+// attempt.dispatch is written to the wire, so crash recovery and first running/succeeded
+// outbox commits atomically acknowledge only the exact shown items inside ONE write tx.
+func (s *Store) TryBindAttemptDispatchedWithInboxAck(
+	ctx context.Context,
+	attemptID, runnerInstanceID string,
+	hebi8InboxShownSeqs map[string]int64,
+) (bool, error) {
+	ackJSON := ""
+	if len(hebi8InboxShownSeqs) > 0 {
+		clean := make(map[string]int64, len(hebi8InboxShownSeqs))
+		for k, v := range hebi8InboxShownSeqs {
+			k = strings.TrimSpace(k)
+			if k != "" && v > 0 {
+				clean[k] = v
+			}
+		}
+		if len(clean) > 0 {
+			b, err := json.Marshal(clean)
+			if err != nil {
+				return false, err
+			}
+			ackJSON = string(b)
+		}
+	}
 	var bound bool
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE attempts
-			SET runner_instance_id = ?
+			SET runner_instance_id = ?, hebi8_inbox_ack_json = ?
 			WHERE attempt_id = ? AND state = 'leased' AND cancel_requested = 0
 			  AND (runner_instance_id IS NULL OR runner_instance_id = '')
-		`, runnerInstanceID, attemptID)
+		`, runnerInstanceID, ackJSON, attemptID)
 		if err != nil {
 			return err
 		}

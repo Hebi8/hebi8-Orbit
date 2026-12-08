@@ -121,9 +121,13 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		}
 		if ev.State != protocol.AttemptSucceeded {
 			reason := fmt.Sprintf("worker %s attempt %s ended with %s", ev.TaskID, ev.AttemptID, ev.State)
-			if _, _, mErr := s.store.MarkReviewGateEscalated(ctx, ev.TaskID, reason); mErr != nil {
-				log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", ev.TaskID, mErr)
+			_, transitioned, mErr := s.store.MarkReviewGateEscalatedForWorkerAttempt(ctx, ev.TaskID, ev.AttemptID, reason)
+			if mErr != nil {
+				log.Printf("hub dag: MarkReviewGateEscalatedForWorkerAttempt(%s, %s) failed: %v", ev.TaskID, ev.AttemptID, mErr)
 				return false
+			}
+			if !transitioned {
+				return true
 			}
 			s.cancelDownstreamPipeline(ctx, ev.TaskID, reason)
 			s.triggerChildNotificationDrainAsync()
@@ -148,7 +152,22 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		log.Printf("hub dag: GetReviewGateByReviewer(%s) failed: %v", ev.TaskID, err)
 		return false
 	}
-	if !found || gate.State != "in_review" {
+	if !found {
+		return true
+	}
+	if gate.State == "approved" {
+		// Idempotent replay safety (wave2_settled = 0): if state='approved' was already persisted
+		// (e.g. pre-fix DB or crash between DB commit and settling), ensure the review:<worker>=approved
+		// WakeGate fact is signaled before wave2_settled advances to 1.
+		if ev.State == protocol.AttemptSucceeded {
+			if _, _, fErr := s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), gate.LastVerdictSummary); fErr != nil {
+				log.Printf("hub dag: replay signalWakeGateFact(review:%s=approved) failed: %v", gate.WorkerTaskID, fErr)
+				return false
+			}
+		}
+		return true
+	}
+	if gate.State != "in_review" {
 		return true
 	}
 
@@ -176,15 +195,24 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 	}
 
 	if verdict == "approved" {
-		_, transitioned, mErr := s.store.MarkReviewGateApproved(ctx, gate.WorkerTaskID, detail)
+		_, transitioned, triggeredGates, mErr := s.store.MarkReviewGateApproved(ctx, gate.WorkerTaskID, detail)
 		if mErr != nil {
 			log.Printf("hub dag: MarkReviewGateApproved(%s) failed: %v", gate.WorkerTaskID, mErr)
 			return false
 		}
+		for _, wg := range triggeredGates {
+			s.deliverTriggeredWakeGate(ctx, wg)
+		}
 		if !transitioned {
+			// Concurrent/replayed approval: idempotently ensure the review fact is signaled.
+			if gNow, okNow, gErr := s.store.GetReviewGateByWorker(ctx, gate.WorkerTaskID); gErr == nil && okNow && gNow.State == "approved" {
+				if _, _, fErr := s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), detail); fErr != nil {
+					log.Printf("hub dag: replay signalWakeGateFact(review:%s=approved) failed: %v", gate.WorkerTaskID, fErr)
+					return false
+				}
+			}
 			return true
 		}
-		_, _, _ = s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), detail)
 		if workerAttID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID); aErr == nil && hasAtt {
 			s.advancePipelineEdgesForTask(ctx, gate.WorkerTaskID, workerAttID)
 		}
@@ -451,6 +479,15 @@ func (s *Server) handlePipelineEdgesOnAttemptFinished(ctx context.Context, ev te
 	if ev.State == protocol.AttemptSucceeded {
 		return s.advancePipelineEdgesForTask(ctx, ev.TaskID, ev.AttemptID)
 	}
+	if gate, found, gErr := s.store.GetReviewGateByWorker(ctx, ev.TaskID); gErr != nil {
+		log.Printf("hub dag: GetReviewGateByWorker(%s) for pipeline failed: %v", ev.TaskID, gErr)
+		return false
+	} else if found && (gate.State == "active" || gate.State == "in_review" || gate.State == "revising") {
+		// While a review gate remains locked, it owns escalation and downstream cancellation
+		// (prevents an unrelated in-flight human follow-up failure from cancelling downstream
+		// while a queued revision round has not yet executed).
+		return true
+	}
 	return s.cancelDownstreamPipeline(ctx, ev.TaskID, fmt.Sprintf("predecessor %s ended with %s", ev.TaskID, ev.State))
 }
 
@@ -641,12 +678,12 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 		return nil
 	}
 	s.dispatchAttemptRecordWithMeta(ctx, *startRes.Attempt, attemptDispatchMeta{
-		promptOverride:     dec.prompt,
-		promptPreDecorated: true,
-		hasHebi8Opening:    dec.hasHebi8Opening,
-		presenceSeenAt:     dec.presenceSeenAt,
-		hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
-		swarmIdleTimeoutMs: snap.SwarmIdleTimeoutMs,
+		promptOverride:      dec.prompt,
+		promptPreDecorated:  true,
+		hasHebi8Opening:     dec.hasHebi8Opening,
+		presenceSeenAt:      dec.presenceSeenAt,
+		hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
+		swarmIdleTimeoutMs:  snap.SwarmIdleTimeoutMs,
 	})
 	return nil
 }

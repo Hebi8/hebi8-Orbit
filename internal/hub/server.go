@@ -106,8 +106,7 @@ type Server struct {
 	clientTouchMu   sync.Mutex
 	clientLastTouch map[string]time.Time
 
-	hebi8InboxAckMu        sync.Mutex
-	hebi8InboxAckByAttempt map[string]int64
+	hebi8BusCursorMu sync.Mutex
 
 	pairLimiter *pairingRateLimiter
 	agentAuth   *agentAuthHubStore
@@ -199,7 +198,6 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		leaseTTL:            leaseTTL,
 		maintenanceInterval:    maintInterval,
 		handoffCodes:           map[string]authHandoffEntry{},
-		hebi8InboxAckByAttempt: map[string]int64{},
 		pairLimiter:            newPairingRateLimiter(),
 		agentAuth:           newAgentAuthHubStore(),
 		deliveryLocks:       newDeliveryLocker(),
@@ -944,8 +942,11 @@ func (s *Server) handleManualImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast committed delivery events immediately
+	// Broadcast committed delivery events immediately and mirror participated updates to Hebi8 bus inbox.
 	s.broker.Broadcast(res.Events...)
+	if len(res.Events) > 0 {
+		s.notifyChildTaskProgressAsync(res.Events)
+	}
 
 	// Decoupled idempotent Ryugi frozen snapshot export & registration (never tears down committed code delivery!)
 	resp := protocol.ManualImportResponse{

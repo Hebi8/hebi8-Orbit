@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -19,10 +20,10 @@ const (
 )
 
 type attemptDecorationResult struct {
-	prompt           string
-	presenceSeenAt   int64
-	hasHebi8Opening  bool
-	hebi8InboxAckSeq int64
+	prompt              string
+	presenceSeenAt      int64
+	hasHebi8Opening     bool
+	hebi8InboxShownSeqs map[string]int64
 }
 
 func (s *Server) resolveReferencedTaskMetas(ctx context.Context, taskIDs []string, excludeTaskID string) []protocol.ReferencedTaskMeta {
@@ -146,10 +147,10 @@ func (s *Server) decorateAttemptPromptWithMeta(
 				parts = append(parts, ws)
 			}
 		}
-		if !att.TriggerKind.IsInternalRollover() && !isSlashCmd {
-			if inboxBlock, ackSeq := s.buildHebi8ParticipatedInboxBlock(ctx); inboxBlock != "" {
+		if isHumanInitiatedHebi8Attempt(att, rawPrompt) {
+			if inboxBlock, shownSeqs := s.buildHebi8ParticipatedInboxBlock(ctx); inboxBlock != "" {
 				parts = append(parts, inboxBlock)
-				res.hebi8InboxAckSeq = ackSeq
+				res.hebi8InboxShownSeqs = shownSeqs
 			}
 		}
 	}
@@ -167,20 +168,67 @@ func (s *Server) decorateAttemptPromptWithMeta(
 	return res, nil
 }
 
-func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, int64) {
+// isHumanInitiatedHebi8Attempt reports whether att is a genuine human-initiated Hebi8 turn
+// eligible for automatic <hebi8_participated_inbox> injection and auto-acknowledgement.
+// Excludes bus:/system wakeups (timers, schedules, wake gates, agent mail), child_result,
+// internal rollover turns (:seal/:renew), and leading '/' slash commands.
+func isHumanInitiatedHebi8Attempt(att store.AttemptRecord, rawPrompt string) bool {
+	if att.ProjectID != protocol.PAProjectID {
+		return false
+	}
+	if att.TriggerKind.IsInternalRollover() || att.TriggerKind == protocol.TriggerChildResult {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(rawPrompt), "/") {
+		return false
+	}
+	if strings.TrimSpace(att.TriggerPayloadJSON) == "" {
+		return att.TriggerKind == protocol.TriggerInitial ||
+			att.TriggerKind == protocol.TriggerFollowup ||
+			att.TriggerKind == protocol.TriggerRetry
+	}
+	var tp map[string]any
+	if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err != nil || tp == nil {
+		return false
+	}
+	if v, _ := tp["busWakeTicketId"].(string); strings.TrimSpace(v) != "" {
+		return false
+	}
+	if v, _ := tp["busWakeReason"].(string); strings.TrimSpace(v) != "" {
+		return false
+	}
+	if actorID, _ := tp["initiatorActorId"].(string); strings.HasPrefix(strings.TrimSpace(actorID), "bus:") {
+		return false
+	}
+	if src, _ := tp["initiatorSource"].(string); strings.TrimSpace(src) != "" && strings.TrimSpace(src) != string(protocol.PendingSourceHuman) {
+		return false
+	}
+	actorKind, _ := tp["initiatorActorKind"].(string)
+	actorKind = strings.TrimSpace(actorKind)
+	if actorKind == "" {
+		return att.TriggerKind == protocol.TriggerInitial ||
+			att.TriggerKind == protocol.TriggerFollowup ||
+			att.TriggerKind == protocol.TriggerRetry
+	}
+	return actorKind == string(protocol.ActorHuman)
+}
+
+func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, map[string]int64) {
 	inbox, err := s.store.ListHebi8Inbox(ctx, true)
 	if err != nil || len(inbox.Items) == 0 {
-		return "", 0
+		return "", nil
 	}
-	ackSeq := inbox.MaxEventSeq
-	header := fmt.Sprintf("<hebi8_participated_inbox unread=\"%d\" max_seq=\"%d\">\n"+
-		"以下为你近期亲自参与过的会话产生的最新未消化进展（纯后台子会话已过滤）：\n",
-		len(inbox.Items), ackSeq)
 	footer := "</hebi8_participated_inbox>"
-	const reserveOverflow = 64
+	const reserveOverflow = 80
+	// Pre-compute max header budget so appended lines never get mid-truncated.
+	headerProbe := fmt.Sprintf("<hebi8_participated_inbox unread=\"%d\" shown=\"%d\" max_seq=\"%d\">\n"+
+		"以下为你近期亲自参与过的会话产生的最新未消化进展（纯后台子会话已过滤）：\n",
+		len(inbox.Items), len(inbox.Items), inbox.MaxEventSeq)
 
 	var lines []string
-	used := len([]rune(header)) + len([]rune(footer)) + reserveOverflow
+	shownSeqs := map[string]int64{}
+	var shownMaxSeq int64
+	used := len([]rune(headerProbe)) + len([]rune(footer)) + reserveOverflow
 	omitted := 0
 
 	for idx, it := range inbox.Items {
@@ -211,7 +259,17 @@ func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, 
 		}
 		lines = append(lines, line)
 		used += rLen
+		if it.TaskID != "" && it.LastEventSeq > 0 {
+			shownSeqs[it.TaskID] = it.LastEventSeq
+			if it.LastEventSeq > shownMaxSeq {
+				shownMaxSeq = it.LastEventSeq
+			}
+		}
 	}
+
+	header := fmt.Sprintf("<hebi8_participated_inbox unread=\"%d\" shown=\"%d\" max_seq=\"%d\">\n"+
+		"以下为你近期亲自参与过的会话产生的最新未消化进展（纯后台子会话已过滤）：\n",
+		len(inbox.Items), len(lines), shownMaxSeq)
 
 	var out strings.Builder
 	out.WriteString(header)
@@ -235,7 +293,7 @@ func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, 
 			rendered = string(r[:maxHebi8ParticipatedInboxRune])
 		}
 	}
-	return rendered, ackSeq
+	return rendered, shownSeqs
 }
 
 func (s *Server) buildPAWorkspaceSnapshot(ctx context.Context) string {

@@ -134,7 +134,6 @@ func (s *Server) retryPendingDeliveryCleanups(ctx context.Context) {
 }
 
 func (s *Server) failUndispatchedAttemptDetached(reqCtx context.Context, attemptID, errorCode, errorDetail string) error {
-	s.discardHebi8InboxAck(attemptID)
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 5*time.Second)
 	defer cancel()
 	failEvents, err := s.store.FailUndispatchedAttempt(failCtx, attemptID, errorCode, errorDetail)
@@ -506,12 +505,12 @@ func (s *Server) createTaskInternalWithReviewGate(
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
 		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *res.Attempt, attemptDispatchMeta{
-			promptOverride:     dec.prompt,
-			promptPreDecorated: true,
-			hasHebi8Opening:    dec.hasHebi8Opening,
-			presenceSeenAt:     dec.presenceSeenAt,
-			hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
-			swarmIdleTimeoutMs: req.SwarmIdleTimeoutMs,
+			promptOverride:      dec.prompt,
+			promptPreDecorated:  true,
+			hasHebi8Opening:     dec.hasHebi8Opening,
+			presenceSeenAt:      dec.presenceSeenAt,
+			hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
+			swarmIdleTimeoutMs:  req.SwarmIdleTimeoutMs,
 		})
 	}
 
@@ -964,11 +963,11 @@ func (s *Server) followupTaskInternalWithReviewGate(
 				dec.prompt = s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
 			}
 			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *forkRes.Attempt, attemptDispatchMeta{
-				promptOverride:     dec.prompt,
-				promptPreDecorated: true,
-				hasHebi8Opening:    dec.hasHebi8Opening,
-				presenceSeenAt:     dec.presenceSeenAt,
-				hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
+				promptOverride:      dec.prompt,
+				promptPreDecorated:  true,
+				hasHebi8Opening:     dec.hasHebi8Opening,
+				presenceSeenAt:      dec.presenceSeenAt,
+				hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
 			})
 			v := forkRes.Attempt.AttemptView
 			attView = &v
@@ -1149,11 +1148,11 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
 		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *subRes.Attempt, attemptDispatchMeta{
-			promptOverride:     dec.prompt,
-			promptPreDecorated: true,
-			hasHebi8Opening:    dec.hasHebi8Opening,
-			presenceSeenAt:     dec.presenceSeenAt,
-			hebi8InboxAckSeq:   dec.hebi8InboxAckSeq,
+			promptOverride:      dec.prompt,
+			promptPreDecorated:  true,
+			hasHebi8Opening:     dec.hasHebi8Opening,
+			presenceSeenAt:      dec.presenceSeenAt,
+			hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
 		})
 		v := subRes.Attempt.AttemptView
 		attView = &v

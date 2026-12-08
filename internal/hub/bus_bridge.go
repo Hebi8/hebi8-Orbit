@@ -2050,8 +2050,9 @@ func (b *BusBridge) nackWakeWithAlert(ctx context.Context, taskID string, tk bus
 			"attempts":  nacked.Attempts,
 			"msgIds":    tk.MsgIDs,
 			"lastError": nacked.LastError,
-		}); aErr == nil {
+		}); aErr == nil && ev.Seq > 0 {
 			b.server.broker.Broadcast(ev)
+			b.server.mirrorHebi8ParticipatedEventsToBus(ctx, []protocol.EventRecord{ev})
 		}
 	}
 }
@@ -2176,8 +2177,9 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			"traceId":      blockedTrace,
 			"msgIds":       blockedIDs,
 			"senders":      senders,
-		}); aErr == nil {
+		}); aErr == nil && ev.Seq > 0 {
 			b.server.broker.Broadcast(ev)
+			b.server.mirrorHebi8ParticipatedEventsToBus(ctx, []protocol.EventRecord{ev})
 		}
 		// Mark blocked messages no_wake=true while keeping state='unread' so humans or manual
 		// bus_read can inspect them, yet subsequent running->idle never re-tickets them in a loop.

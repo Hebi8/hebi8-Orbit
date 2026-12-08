@@ -1705,6 +1705,9 @@ func (s *Store) CreateManualImportDelivery(ctx context.Context, p ManualImportPa
 			return err
 		}
 		res.Events = append(res.Events, evPub)
+		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+			return err
+		}
 		manualSum := fmt.Sprintf("手动导入交付 %s", p.DeliveryID)
 		if s := compactOneLineSummary(p.Summary, 200); s != "" {
 			manualSum += ": " + s
@@ -2017,6 +2020,11 @@ func (s *Store) CreateAnnotation(ctx context.Context, p CreateAnnotationParams) 
 		})
 		if err != nil {
 			return err
+		}
+		if actorKind == protocol.ActorHuman {
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+				return err
+			}
 		}
 
 		out = protocol.AnnotationView{

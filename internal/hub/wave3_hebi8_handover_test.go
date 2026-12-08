@@ -1464,3 +1464,907 @@ func TestWave3_HandoverFullTableLosslessAndRecovery(t *testing.T) {
 		return eErr == nil && gErr == nil && len(eRem) == 0 && len(gRem) == 0
 	})
 }
+
+// TestWave3_R1_1_MarkReviewGateApprovedAtomicWakeGateFactAndReplay verifies:
+//   - MarkReviewGateApproved commits state='approved' AND signals review:<worker>=approved
+//     (transitioning matching armed wake_gates to triggered with bus_delivered=0) in ONE tx.
+//   - wave2_settled=0 replay also idempotently ensures review:<worker>=approved is signaled
+//     even if state='approved' was already persisted prior to crash/restart.
+func TestWave3_R1_1_MarkReviewGateApprovedAtomicWakeGateFactAndReplay(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	// Pause background maintenance so we can inspect exact pre-delivery SQLite state atomically.
+	env.maintCancel()
+	env.maintWG.Wait()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Atomic Gate Parent",
+		Goal:    "Coordinate",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfParent := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Atomic Gate Worker",
+		"goal":            "Build feature",
+		"adapter":         "agy",
+		"reviewGate": map[string]any{
+			"adapter":   "agy",
+			"maxRounds": 2,
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn worker = %d: %s", code, string(raw))
+	}
+	var worker protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &worker)
+	dfW := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+	env.finishAttempt(t, dfParent, protocol.AttemptSucceeded)
+
+	// Arm a WakeGate waiting strictly on review:<worker>=approved.
+	wg1, err := env.st.CreateWakeGate(ctx, store.CreateWakeGateParams{
+		TargetMailbox: "task:" + parent.Task.TaskID,
+		Title:         "Atomic Review Approved Gate",
+		RequiredFacts: []string{"review:" + worker.Task.TaskID + "=approved"},
+		WakePrompt:    "Review gate approved atomically",
+	})
+	if err != nil {
+		t.Fatalf("CreateWakeGate wg1: %v", err)
+	}
+
+	// Move gate to in_review via Worker attempt #1 finishing.
+	finishAttemptWithReply(t, env, dfW, "prov-w-atom", "Worker done", protocol.AttemptSucceeded)
+	var reviewerID string
+	waitForCondition(t, 5*time.Second, "reviewer spawned", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		if ok && g.State == "in_review" && g.ReviewerTaskID != "" {
+			reviewerID = g.ReviewerTaskID
+			return true
+		}
+		return false
+	})
+	dfRev := col.waitTask(t, reviewerID, 5*time.Second)
+
+	// Part A: Call store.MarkReviewGateApproved directly — WITHOUT calling Hub's signalWakeGateFact —
+	// and verify wg1 is ALREADY triggered with bus_delivered=0 in the exact same SQLite commit!
+	gateAfter, transitioned, triggered, err := env.st.MarkReviewGateApproved(ctx, worker.Task.TaskID, "Approved cleanly")
+	if err != nil || !transitioned || gateAfter.State != "approved" {
+		t.Fatalf("MarkReviewGateApproved failed: gate=%+v transitioned=%v err=%v", gateAfter, transitioned, err)
+	}
+	if len(triggered) != 1 || triggered[0].GateID != wg1.GateID || triggered[0].BusDelivered {
+		t.Fatalf("expected wg1 triggered with bus_delivered=false in same tx, got %+v", triggered)
+	}
+	undeliv, err := env.st.ListUndeliveredTriggeredWakeGates(ctx)
+	if err != nil || len(undeliv) != 1 || undeliv[0].GateID != wg1.GateID || undeliv[0].SatisfiedFacts["review:"+worker.Task.TaskID+"=approved"] == "" {
+		t.Fatalf("expected wg1 durably persisted as triggered+undelivered in SQLite, got %+v err=%v", undeliv, err)
+	}
+
+	// Part B: Simulate a pre-fix crash where state='approved' was already committed, an armed WakeGate
+	// still awaits review:<worker>=approved, and the reviewer's succeeded attempt still has wave2_settled=0.
+	wg2, err := env.st.CreateWakeGate(ctx, store.CreateWakeGateParams{
+		TargetMailbox: "task:" + parent.Task.TaskID,
+		Title:         "Replay Review Approved Gate",
+		RequiredFacts: []string{"review:" + worker.Task.TaskID + "=approved"},
+		WakePrompt:    "Review gate approval replayed",
+	})
+	if err != nil {
+		t.Fatalf("CreateWakeGate wg2: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 0 WHERE attempt_id = ?
+	`, time.Now().UnixMilli(), dfRev.AttemptID); err != nil {
+		t.Fatalf("seed unsettled reviewer attempt: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?
+	`, reviewerID); err != nil {
+		t.Fatalf("seed reviewer task idle: %v", err)
+	}
+
+	// Running RecoverPendingWave2Work MUST both deliver wg1 AND idempotently trigger+deliver wg2,
+	// and settle wave2_settled=1 on dfRev.
+	env.srv.RecoverPendingWave2Work(ctx)
+
+	waitForCondition(t, 5*time.Second, "both wg1 and wg2 triggered and bus_delivered=1", func() bool {
+		var st1, st2 string
+		var bd1, bd2, settled int
+		e1 := env.st.ReadDB().QueryRowContext(ctx, `SELECT state, bus_delivered FROM wake_gates WHERE gate_id = ?`, wg1.GateID).Scan(&st1, &bd1)
+		e2 := env.st.ReadDB().QueryRowContext(ctx, `SELECT state, bus_delivered FROM wake_gates WHERE gate_id = ?`, wg2.GateID).Scan(&st2, &bd2)
+		e3 := env.st.ReadDB().QueryRowContext(ctx, `SELECT wave2_settled FROM attempts WHERE attempt_id = ?`, dfRev.AttemptID).Scan(&settled)
+		return e1 == nil && e2 == nil && e3 == nil && st1 == "triggered" && bd1 == 1 && st2 == "triggered" && bd2 == 1 && settled == 1
+	})
+}
+
+// TestWave3_R1_2_ReviewGateRevisingIdentityOnFailureAndSteer verifies:
+//   - While gate is in 'revising' with revise_input_id queued behind an older in-flight human attempt,
+//     the older attempt ENDING IN FAILED MUST NOT escalate the review gate or cancel downstream pipeline.
+//   - Unrelated attempt IDs MUST NOT advance BeginReviewGateRound either.
+//   - Once the revision attempt starts and is superseded by human Steer, revise_attempt_id hands off
+//     to the Steer attempt, whose completion advances Round 2 cleanly (and whose failure DOES escalate).
+func TestWave3_R1_2_ReviewGateRevisingIdentityOnFailureAndSteer(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Revise Identity Parent",
+		Goal:    "Coordinate worker + downstream",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfParent := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Worker Guarded",
+		"goal":            "Implement core",
+		"adapter":         "agy",
+		"reviewGate": map[string]any{
+			"adapter":   "agy",
+			"maxRounds": 2,
+			"rubric":    "strict checks",
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn worker = %d: %s", code, string(raw))
+	}
+	var worker protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &worker)
+	dfW1 := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+
+	// Attach downstream pipeline child waiting on worker approval.
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Downstream Pipeline Child",
+		"goal":            "Run after worker approved",
+		"adapter":         "agy",
+		"afterTaskId":     worker.Task.TaskID,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn downstream = %d: %s", code, string(raw))
+	}
+	var downstream protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &downstream)
+	env.finishAttempt(t, dfParent, protocol.AttemptSucceeded)
+
+	// Worker #1 succeeds -> Reviewer R1 spawns.
+	finishAttemptWithReply(t, env, dfW1, "prov-w1-id", "Initial work", protocol.AttemptSucceeded)
+	var reviewerID string
+	waitForCondition(t, 5*time.Second, "reviewer spawned", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		if ok && g.State == "in_review" && g.ReviewerTaskID != "" {
+			reviewerID = g.ReviewerTaskID
+			return true
+		}
+		return false
+	})
+	dfR1 := col.waitTask(t, reviewerID, 5*time.Second)
+
+	// Human sends an unrelated followup to Worker while Reviewer is running -> dfWHuman is in flight.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+worker.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Quick unrelated question",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("human followup = %d: %s", code, string(raw))
+	}
+	dfWHuman := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+	sendAttemptRunningOnly(t, env, dfWHuman, 1)
+
+	// Reviewer rejects Round 1 -> gate enters 'revising' with revise_input_id queued behind dfWHuman!
+	finishAttemptWithReply(t, env, dfR1, "prov-r1-id", "Fix edge case.\n<review_verdict status=\"changes_requested\">Fix edge case</review_verdict>", protocol.AttemptSucceeded)
+	var reviseInputID string
+	waitForCondition(t, 5*time.Second, "gate revising with queued revise_input_id", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		if ok && g.State == "revising" && g.PendingStep == "" && g.ReviseInputID != "" && g.ReviseAttemptID == "" {
+			reviseInputID = g.ReviseInputID
+			return true
+		}
+		return false
+	})
+
+	// Now the OLD human followup FAILS!
+	// Gate MUST NOT escalate and downstream pipeline child MUST NOT be cancelled!
+	finishRunningAttemptWithReply(t, env, dfWHuman, 2, "transient failure on unrelated question", protocol.AttemptFailed)
+
+	waitForCondition(t, 5*time.Second, "dfWHuman settled without escalating gate", func() bool {
+		var settled int
+		err := env.st.ReadDB().QueryRowContext(ctx, `SELECT wave2_settled FROM attempts WHERE attempt_id = ?`, dfWHuman.AttemptID).Scan(&settled)
+		return err == nil && settled == 1
+	})
+	env.srv.RecoverPendingWave2Work(ctx)
+
+	gAfterHumanFail, ok, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+	if err != nil || !ok || gAfterHumanFail.State != "revising" || gAfterHumanFail.ReviseInputID != reviseInputID {
+		t.Fatalf("expected gate to stay revising with revise_input_id=%s after unrelated failure, got %+v err=%v", reviseInputID, gAfterHumanFail, err)
+	}
+	downAfterHumanFail, err := env.st.GetTask(ctx, downstream.Task.TaskID)
+	if err != nil || downAfterHumanFail.State != protocol.TaskStateQueued {
+		t.Fatalf("expected downstream pipeline child to remain queued after unrelated worker failure, got %+v err=%v", downAfterHumanFail, err)
+	}
+
+	// Verify BeginReviewGateRound rejects dfWHuman and any arbitrary attempt ID while revise_input_id is queued.
+	if _, tr, err := env.st.BeginReviewGateRound(ctx, worker.Task.TaskID, dfWHuman.AttemptID); err != nil || tr {
+		t.Fatalf("expected BeginReviewGateRound to reject unrelated attempt while revising queued, tr=%v err=%v", tr, err)
+	}
+
+	// Promote queued revise_input_id so the real revision attempt starts.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+worker.Task.TaskID+"/queue/"+reviseInputID+"/steer", map[string]any{}, nil)
+	if code != http.StatusOK && code != http.StatusAccepted {
+		t.Fatalf("steer revise_input_id = %d: %s", code, string(raw))
+	}
+	dfWRevise := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+	sendAttemptRunningOnly(t, env, dfWRevise, 1)
+
+	waitForCondition(t, 5*time.Second, "gate bound to dfWRevise", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		return ok && g.State == "revising" && g.ReviseAttemptID == dfWRevise.AttemptID && g.ReviseInputID == ""
+	})
+
+	// Unrelated attempt ID MUST be rejected by both BeginReviewGateRound and MarkReviewGateEscalatedForWorkerAttempt.
+	if _, tr, err := env.st.BeginReviewGateRound(ctx, worker.Task.TaskID, dfWHuman.AttemptID); err != nil || tr {
+		t.Fatalf("expected BeginReviewGateRound to reject non-bound attempt, tr=%v err=%v", tr, err)
+	}
+	if _, tr, err := env.st.MarkReviewGateEscalatedForWorkerAttempt(ctx, worker.Task.TaskID, dfWHuman.AttemptID, "stale"); err != nil || tr {
+		t.Fatalf("expected MarkReviewGateEscalatedForWorkerAttempt to reject non-bound attempt, tr=%v err=%v", tr, err)
+	}
+
+	// Human Steers dfWRevise -> dfWRevise cancels with steer, replacement dfWSteer inherits revise_attempt_id!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+worker.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Also cover nil slice in the revision fix",
+		Mode:    protocol.FollowupModeSteer,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("steer dfWRevise = %d: %s", code, string(raw))
+	}
+	finishRunningAttemptWithReply(t, env, dfWRevise, 2, "cancelled for steer", protocol.AttemptCancelled)
+	dfWSteer := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+
+	waitForCondition(t, 5*time.Second, "revise_attempt_id transferred to dfWSteer", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		return ok && g.State == "revising" && g.ReviseAttemptID == dfWSteer.AttemptID
+	})
+
+	// Bound Steer replacement succeeds -> Reviewer R2 wakes -> approves -> Downstream starts!
+	finishAttemptWithReply(t, env, dfWSteer, "prov-w-steer", "Fixed edge case and nil slice", protocol.AttemptSucceeded)
+	dfR2 := col.waitTask(t, reviewerID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfR2, "prov-r2-id", "LGTM\n<review_verdict status=\"approved\">Clean fix</review_verdict>", protocol.AttemptSucceeded)
+
+	dfDown := col.waitTask(t, downstream.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfDown.Prompt, worker.Task.TaskID) {
+		t.Fatalf("expected downstream pipeline child started after Round 2 approval, got: %s", dfDown.Prompt)
+	}
+
+	// Verify that when the BOUND revise_attempt_id DOES fail, gate DOES escalate and downstream IS cancelled.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Revise Fail Parent",
+		Goal:    "Parent 2",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent 2 = %d: %s", code, string(raw))
+	}
+	var parent2 protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent2)
+	dfP2 := col.waitTask(t, parent2.Task.TaskID, 5*time.Second)
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent2.Task.TaskID,
+		"parentAttemptId": dfP2.AttemptID,
+		"title":           "Worker Bound Fail",
+		"goal":            "Build v2",
+		"adapter":         "agy",
+		"reviewGate": map[string]any{
+			"adapter":   "agy",
+			"maxRounds": 2,
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn worker2 = %d: %s", code, string(raw))
+	}
+	var worker2 protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &worker2)
+	dfW2Init := col.waitTask(t, worker2.Task.TaskID, 5*time.Second)
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent2.Task.TaskID,
+		"parentAttemptId": dfP2.AttemptID,
+		"title":           "Downstream 2",
+		"goal":            "After worker2",
+		"adapter":         "agy",
+		"afterTaskId":     worker2.Task.TaskID,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn down2 = %d: %s", code, string(raw))
+	}
+	var down2 protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &down2)
+	env.finishAttempt(t, dfP2, protocol.AttemptSucceeded)
+
+	finishAttemptWithReply(t, env, dfW2Init, "prov-w2-1", "Done v1", protocol.AttemptSucceeded)
+	var rev2ID string
+	waitForCondition(t, 5*time.Second, "reviewer2 spawned", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker2.Task.TaskID)
+		if ok && g.State == "in_review" && g.ReviewerTaskID != "" {
+			rev2ID = g.ReviewerTaskID
+			return true
+		}
+		return false
+	})
+	dfRev2 := col.waitTask(t, rev2ID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfRev2, "prov-rev2", "<review_verdict status=\"changes_requested\">Fix crash</review_verdict>", protocol.AttemptSucceeded)
+	dfW2Revise := col.waitTask(t, worker2.Task.TaskID, 5*time.Second)
+	waitForCondition(t, 5*time.Second, "worker2 gate bound to dfW2Revise", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker2.Task.TaskID)
+		return ok && g.State == "revising" && g.ReviseAttemptID == dfW2Revise.AttemptID
+	})
+
+	finishAttemptWithReply(t, env, dfW2Revise, "prov-w2-fail", "revision crashed", protocol.AttemptFailed)
+	waitForCondition(t, 5*time.Second, "worker2 gate escalated and down2 cancelled", func() bool {
+		g, ok, _ := env.st.GetReviewGateByWorker(ctx, worker2.Task.TaskID)
+		d2, dErr := env.st.GetTask(ctx, down2.Task.TaskID)
+		return ok && g.State == "escalated" && dErr == nil && d2.State == protocol.TaskStateCancelled
+	})
+}
+
+// TestWave3_R1_3_And_4_Hebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe verifies:
+//   - System / bus: wakeups and '/' slash commands on Hebi8 NEVER inject or auto-ack <hebi8_participated_inbox>.
+//   - When >2400 runes fold tail items, ONLY the exact shown taskId->seq map is persisted to
+//     attempts.hebi8_inbox_ack_json BEFORE dispatch and atomically acknowledged inside IngestOutboxBatch's
+//     first running/succeeded BEGIN IMMEDIATE tx (surviving Hub crash/restart with zero in-memory reliance).
+//   - Folded/omitted items remain unread for h8o hebi8 inbox and the next human Hebi8 turn.
+//   - A human Hebi8 attempt failing BEFORE entering running clears hebi8_inbox_ack_json WITHOUT acking.
+func TestWave3_R1_3_And_4_Hebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebi8Main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &hebi8Main)
+	hebi8TaskID := hebi8Main.Task.TaskID
+
+	// Seed 28 unread participated tasks so <hebi8_participated_inbox> hits the 2400-rune fold cap.
+	const totalBulk = 28
+	allBulkIDs := make([]string, 0, totalBulk)
+	now := time.Now().UnixMilli()
+	for i := 0; i < totalBulk; i++ {
+		tid := fmt.Sprintf("tsk_fold_%02d", i)
+		allBulkIDs = append(allBulkIDs, tid)
+		if _, err := env.st.WriteDB().ExecContext(ctx, `
+			INSERT INTO tasks (task_id, project_id, title, goal, required_capability, required_resources, preferred_adapter, desired_config_json, state, created_by, version, created_at, updated_at)
+			VALUES (?, 'demo-app', ?, 'g', 'primary-dev', '[]', 'agy', '{}', 'in_review', 'human', 1, ?, ?)
+		`, tid, fmt.Sprintf("Folded Inbox Task Number %02d With Detailed Context", i), now, now); err != nil {
+			t.Fatalf("seed task %s: %v", tid, err)
+		}
+		if _, err := env.st.WriteDB().ExecContext(ctx, `
+			INSERT INTO human_participated_tasks (task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active)
+			VALUES (?, 'demo-app', 0, ?, ?, ?, 0, 1)
+		`, tid, now, int64(5000+i), strings.Repeat("详细进度报告摘要内容-", 16)); err != nil {
+			t.Fatalf("seed hpt %s: %v", tid, err)
+		}
+	}
+
+	// 1. Bus/system wakeup on Hebi8 MUST NOT inject <hebi8_participated_inbox> or auto-ack any items!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       "task:" + hebi8TaskID,
+		"priority": "urgent",
+		"body":     "Scheduled system status check",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus say to hebi8 = %d: %s", code, string(raw))
+	}
+	dfBusWake := col.waitTask(t, hebi8TaskID, 8*time.Second)
+	if strings.Contains(dfBusWake.Prompt, "<hebi8_participated_inbox") {
+		t.Fatalf("bus wakeup on Hebi8 MUST NOT inject <hebi8_participated_inbox>, got:\n%s", dfBusWake.Prompt)
+	}
+	var busAckJSON string
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfBusWake.AttemptID).Scan(&busAckJSON); err != nil || busAckJSON != "" {
+		t.Fatalf("expected empty hebi8_inbox_ack_json on bus wakeup attempt, got %q err=%v", busAckJSON, err)
+	}
+	finishAttemptWithReply(t, env, dfBusWake, "prov-h-bus", "System check done", protocol.AttemptSucceeded)
+	inboxAfterBus, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || inboxAfterBus.UnreadCount != totalBulk {
+		t.Fatalf("expected all %d inbox items untouched after bus wakeup, got %d err=%v", totalBulk, inboxAfterBus.UnreadCount, err)
+	}
+
+	// 2. Leading '/' slash command on Hebi8 MUST NOT inject or auto-ack inbox items.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "/status",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("slash command followup = %d: %s", code, string(raw))
+	}
+	dfSlash := col.waitTask(t, hebi8TaskID, 5*time.Second)
+	if strings.Contains(dfSlash.Prompt, "<hebi8_participated_inbox") {
+		t.Fatalf("slash command MUST NOT inject <hebi8_participated_inbox>")
+	}
+	finishAttemptWithReply(t, env, dfSlash, "prov-h-slash", "OK", protocol.AttemptSucceeded)
+	inboxAfterSlash, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || inboxAfterSlash.UnreadCount != totalBulk {
+		t.Fatalf("expected all %d inbox items untouched after slash command, got %d err=%v", totalBulk, inboxAfterSlash.UnreadCount, err)
+	}
+
+	// 3. Human Hebi8 turn that FAILS before ever entering running MUST clear hebi8_inbox_ack_json WITHOUT acking!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "第一次人工汇总（派发后立刻失败）",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("human followup pre-running fail = %d: %s", code, string(raw))
+	}
+	dfHumanFail := col.waitTask(t, hebi8TaskID, 5*time.Second)
+	var persistedFailAck string
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfHumanFail.AttemptID).Scan(&persistedFailAck); err != nil || persistedFailAck == "" {
+		t.Fatalf("expected non-empty persisted hebi8_inbox_ack_json BEFORE running, got %q err=%v", persistedFailAck, err)
+	}
+	// Fail directly from leased without ever sending running!
+	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "run-test", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  dfHumanFail.AttemptID,
+		LeaseToken: dfHumanFail.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "evt_fail_before_run",
+			FrameType: protocol.OutboxFrameState,
+			Payload:   map[string]any{"state": string(protocol.AttemptFailed), "errorDetail": "crash before start"},
+			TS:        time.Now().UnixMilli(),
+		}},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch pre-run fail: %v", err)
+	}
+	inboxAfterPreRunFail, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || inboxAfterPreRunFail.UnreadCount != totalBulk {
+		t.Fatalf("expected all %d items still unread after pre-running failure, got %d err=%v", totalBulk, inboxAfterPreRunFail.UnreadCount, err)
+	}
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfHumanFail.AttemptID).Scan(&persistedFailAck); err != nil || persistedFailAck != "" {
+		t.Fatalf("expected hebi8_inbox_ack_json cleared on terminal non-succeeded failure, got %q err=%v", persistedFailAck, err)
+	}
+
+	// 4. Human Hebi8 turn: verify exact shown map persisted BEFORE running, atomic ack on IngestOutboxBatch
+	//    (directly via store.IngestOutboxBatch without Hub memory!), and folded items preserved unread!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "汇总我最近参与的任务",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("human followup = %d: %s", code, string(raw))
+	}
+	dfHuman := col.waitTask(t, hebi8TaskID, 5*time.Second)
+
+	sIdx := strings.Index(dfHuman.Prompt, "<hebi8_participated_inbox")
+	eIdx := strings.Index(dfHuman.Prompt, "</hebi8_participated_inbox>")
+	if sIdx < 0 || eIdx < 0 {
+		t.Fatalf("expected <hebi8_participated_inbox> in human Hebi8 prompt")
+	}
+	block := dfHuman.Prompt[sIdx : eIdx+len("</hebi8_participated_inbox>")]
+	if rLen := utf8.RuneCountInString(block); rLen > 2400 {
+		t.Fatalf("inbox block exceeded 2400 runes: %d", rLen)
+	}
+
+	shownIDs := map[string]bool{}
+	omittedIDs := map[string]bool{}
+	for _, tid := range allBulkIDs {
+		if strings.Contains(block, tid) {
+			shownIDs[tid] = true
+		} else {
+			omittedIDs[tid] = true
+		}
+	}
+	if len(shownIDs) == 0 || len(omittedIDs) == 0 {
+		t.Fatalf("expected partial folding under 2400-rune cap; shown=%d omitted=%d", len(shownIDs), len(omittedIDs))
+	}
+
+	// Verify persisted attempts.hebi8_inbox_ack_json matches ONLY shownIDs BEFORE running!
+	var persistedAckRaw string
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfHuman.AttemptID).Scan(&persistedAckRaw); err != nil {
+		t.Fatalf("query persisted hebi8_inbox_ack_json: %v", err)
+	}
+	var persistedMap map[string]int64
+	if err := json.Unmarshal([]byte(persistedAckRaw), &persistedMap); err != nil {
+		t.Fatalf("decode persisted hebi8_inbox_ack_json %q: %v", persistedAckRaw, err)
+	}
+	if len(persistedMap) != len(shownIDs) {
+		t.Fatalf("expected persisted ack map len=%d matching shownIDs, got %d (%v)", len(shownIDs), len(persistedMap), persistedMap)
+	}
+	for tid := range omittedIDs {
+		if _, leaked := persistedMap[tid]; leaked {
+			t.Fatalf("folded omitted task %s MUST NOT be in persisted hebi8_inbox_ack_json", tid)
+		}
+	}
+
+	// Simulate crash-safe atomic ack directly at the Store layer (zero Hub in-memory map needed!)
+	// when first running outbox frame arrives.
+	ingRes, err := env.st.IngestOutboxBatch(ctx, "hub-node", "run-restarted", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  dfHuman.AttemptID,
+		LeaseToken: dfHuman.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "evt_human_run_atomic",
+			FrameType: protocol.OutboxFrameState,
+			Payload:   map[string]any{"state": string(protocol.AttemptRunning)},
+			TS:        time.Now().UnixMilli(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("store.IngestOutboxBatch running: %v", err)
+	}
+	if !ingRes.EnteredRunning {
+		t.Fatalf("expected EnteredRunning=true")
+	}
+
+	// Immediately verify SQLite cleared attempts.hebi8_inbox_ack_json AND left ONLY omittedIDs unread!
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfHuman.AttemptID).Scan(&persistedAckRaw); err != nil || persistedAckRaw != "" {
+		t.Fatalf("expected hebi8_inbox_ack_json cleared atomically on running, got %q err=%v", persistedAckRaw, err)
+	}
+	inboxAfterRun, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil {
+		t.Fatalf("ListHebi8Inbox after running: %v", err)
+	}
+	if inboxAfterRun.UnreadCount != len(omittedIDs) || len(inboxAfterRun.Items) != len(omittedIDs) {
+		t.Fatalf("expected exactly %d folded omitted items still unread, got %d", len(omittedIDs), inboxAfterRun.UnreadCount)
+	}
+	for _, it := range inboxAfterRun.Items {
+		if !omittedIDs[it.TaskID] {
+			t.Fatalf("expected already-shown item %s to be acknowledged, but still unread", it.TaskID)
+		}
+	}
+
+	// Finish first human turn, then send a second human turn -> MUST display previously omitted items and NOT repeat shown ones!
+	finishRunningAttemptWithReply(t, env, dfHuman, 2, "第一批已汇总。", protocol.AttemptSucceeded)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "继续汇总剩余项",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("second human followup = %d: %s", code, string(raw))
+	}
+	dfHuman2 := col.waitTask(t, hebi8TaskID, 5*time.Second)
+	for tid := range shownIDs {
+		if strings.Contains(dfHuman2.Prompt, tid) {
+			t.Fatalf("already-acknowledged item %s MUST NOT be repeated in second turn", tid)
+		}
+	}
+	sawOmittedInSecond := false
+	for tid := range omittedIDs {
+		if strings.Contains(dfHuman2.Prompt, tid) {
+			sawOmittedInSecond = true
+			break
+		}
+	}
+	if !sawOmittedInSecond {
+		t.Fatalf("expected previously folded omitted items to appear in second human turn, got:\n%s", dfHuman2.Prompt)
+	}
+
+	// Server-side empty ack safety check (Item 7): POST /api/hebi8/inbox/ack with {} MUST be rejected with 400!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/inbox/ack", protocol.Hebi8InboxAckRequest{}, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty unbounded POST /api/hebi8/inbox/ack, got %d: %s", code, string(raw))
+	}
+}
+
+// TestWave3_R1_5_ParticipationEntriesAndSingleSourceActivitySummary verifies:
+//   - CreateManualImportDelivery and human CreateAnnotation enroll tasks in human_participated_tasks.
+//   - Pure background spawn:<projectId> top-level tasks do NOT pollute GetHebi8ActivitySummary
+//     (updatedTopLevelTaskCount) OR ListHebi8Inbox (strict single source of truth).
+//   - Startup one-time backfill enrolls legacy human-created top-level tasks while excluding bus:spawn:* tasks.
+func TestWave3_R1_5_ParticipationEntriesAndSingleSourceActivitySummary(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebi8Main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &hebi8Main)
+
+	// 1. Pure background spawn:<projectId> task -> finishes cleanly, MUST NOT appear in /api/hebi8/inbox OR /api/hebi8/main count!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       "spawn:demo-app",
+		"priority": "urgent",
+		"body":     "Background scheduled maintenance job",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bus say spawn:demo-app = %d: %s", code, string(raw))
+	}
+	dfSpawn := col.waitFor(t, 8*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.ProjectID == "demo-app" && strings.Contains(df.Prompt, "Background scheduled maintenance job")
+	}, "spawn task dispatch")
+	finishAttemptWithReply(t, env, dfSpawn, "prov-spawn", "Background job done", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var inboxSpawn protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &inboxSpawn)
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	var mainSpawn protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &mainSpawn)
+	if inboxSpawn.UnreadCount != 0 || mainSpawn.UpdatedTopLevelTaskCount != 0 {
+		t.Fatalf("pure background spawn task MUST NOT pollute inbox (%d) or activity summary (%d)",
+			inboxSpawn.UnreadCount, mainSpawn.UpdatedTopLevelTaskCount)
+	}
+
+	// 2. ManualImportDelivery enrolls its task in human_participated_tasks AND advances unread count to 1 in BOTH endpoints!
+	impRes, err := env.st.CreateManualImportDelivery(ctx, store.ManualImportParams{
+		DeliveryID:      "dlv_r1_manual_1",
+		ProjectID:       "demo-app",
+		Title:           "Manual Imported Patch",
+		Summary:         "Imported hotfix patch",
+		SourceMachineID: "hub-node",
+		RepoIdentity:    "demo-app",
+		BaseSHA:         "1111111111111111111111111111111111111111",
+		HeadSHA:         "2222222222222222222222222222222222222222",
+		GitRef:          "refs/orbit/deliveries/dlv_r1_manual_1",
+		Kind:            protocol.DeliveryCodeDiff,
+		ActorID:         "human",
+	})
+	if err != nil {
+		t.Fatalf("CreateManualImportDelivery: %v", err)
+	}
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var inboxAfterManual protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &inboxAfterManual)
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	var mainAfterManual protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &mainAfterManual)
+	if inboxAfterManual.UnreadCount != 1 || mainAfterManual.UpdatedTopLevelTaskCount != 1 || inboxAfterManual.Items[0].TaskID != impRes.Task.TaskID {
+		t.Fatalf("expected manual import task %s enrolled & unread=1 in both inbox (%+v) and main (%d)",
+			impRes.Task.TaskID, inboxAfterManual, mainAfterManual.UpdatedTopLevelTaskCount)
+	}
+
+	// 3. Human CreateAnnotation on a pure background task's delivery enrolls that task in human_participated_tasks!
+	// Seed a delivery directly on the background spawn task dfSpawn.TaskID (currently NOT enrolled).
+	if _, foundBefore, err := env.st.GetHumanParticipatedTask(ctx, dfSpawn.TaskID); err != nil || foundBefore {
+		t.Fatalf("expected spawn task not enrolled before human annotation, found=%v err=%v", foundBefore, err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO deliveries (
+			delivery_id, project_id, task_id, attempt_id, source_machine_id,
+			repo_identity, base_sha, head_sha, git_ref, kind, summary,
+			manifest_json, verified_machines_json, ryugi_sync_state, late_arrival, pinned, created_at
+		) VALUES ('dlv_bg_spawn_1', 'demo-app', ?, ?, 'hub-node', 'demo-app', 'aaa', 'bbb', 'refs/orbit/deliveries/dlv_bg_spawn_1', 'code_diff', 'bg dlv', '{}', '{}', 'none', 0, 1, ?)
+	`, dfSpawn.TaskID, dfSpawn.AttemptID, now); err != nil {
+		t.Fatalf("seed delivery on spawn task: %v", err)
+	}
+	if _, _, _, err := env.st.CreateAnnotation(ctx, store.CreateAnnotationParams{
+		DeliveryID: "dlv_bg_spawn_1",
+		Source:     protocol.AnnotationSourceDiffDrawer,
+		Anchor:     protocol.AnnotationAnchor{Path: "main.go", StartLine: 1, EndLine: 1},
+		Body:       "Please tighten error check here",
+		ActorID:    "human",
+	}); err != nil {
+		t.Fatalf("CreateAnnotation: %v", err)
+	}
+	if _, foundAfter, err := env.st.GetHumanParticipatedTask(ctx, dfSpawn.TaskID); err != nil || !foundAfter {
+		t.Fatalf("expected spawn task enrolled in human_participated_tasks after human CreateAnnotation, found=%v err=%v", foundAfter, err)
+	}
+
+	// 4. Verify startup one-time backfill enrolls legacy human tasks and excludes legacy bus:spawn tasks.
+	migDir := shortTestDir(t, "h8ow3bf*")
+	migDB := filepath.Join(migDir, "orbit.sqlite")
+	st1, err := store.Open(ctx, migDB)
+	if err != nil {
+		t.Fatalf("open mig db: %v", err)
+	}
+	seedStmts := []struct {
+		q    string
+		args []any
+	}{
+		{
+			`INSERT INTO projects (project_id, display_name, repo_identity, default_branch, mirror_bare_path, config_json, archived, updated_at) VALUES ('demo-app', 'Demo', 'demo-app', 'main', '', '{}', 0, ?)`,
+			[]any{now},
+		},
+		{`DELETE FROM hub_settings WHERE key = 'wave3_human_participated_backfill_v1'`, nil},
+		{`DELETE FROM human_participated_tasks`, nil},
+		{
+			`INSERT INTO tasks (task_id, project_id, title, goal, required_capability, required_resources, preferred_adapter, desired_config_json, state, created_by, version, created_at, updated_at) VALUES ('tsk_leg_human', 'demo-app', 'Legacy Human', 'g', 'primary-dev', '[]', 'agy', '{}', 'in_review', 'human', 1, ?, ?)`,
+			[]any{now, now},
+		},
+		{
+			`INSERT INTO events (event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at) VALUES ('evt_lh_1', 'task:tsk_leg_human', 'demo-app', 'tsk_leg_human', 'human', 'human', 'task.created', 'timeline', '{}', ?)`,
+			[]any{now},
+		},
+		{
+			`INSERT INTO events (event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at) VALUES ('evt_lh_2', 'task:tsk_leg_human', 'demo-app', 'tsk_leg_human', 'runner', 'hub-node', 'attempt.finished', 'timeline', '{"state":"succeeded"}', ?)`,
+			[]any{now + 1},
+		},
+		{
+			`INSERT INTO tasks (task_id, project_id, title, goal, required_capability, required_resources, preferred_adapter, desired_config_json, state, created_by, version, created_at, updated_at) VALUES ('tsk_leg_spawn', 'demo-app', 'Legacy Spawn', 'g', 'primary-dev', '[]', 'agy', '{}', 'in_review', 'human', 1, ?, ?)`,
+			[]any{now, now},
+		},
+		{
+			`INSERT INTO events (event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at) VALUES ('evt_ls_1', 'task:tsk_leg_spawn', 'demo-app', 'tsk_leg_spawn', 'system', 'bus:spawn:direct_message', 'task.created', 'timeline', '{}', ?)`,
+			[]any{now},
+		},
+		{
+			`INSERT INTO events (event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at) VALUES ('evt_ls_2', 'task:tsk_leg_spawn', 'demo-app', 'tsk_leg_spawn', 'runner', 'hub-node', 'attempt.finished', 'timeline', '{"state":"succeeded"}', ?)`,
+			[]any{now + 1},
+		},
+	}
+	for _, st := range seedStmts {
+		if _, err := st1.WriteDB().ExecContext(ctx, st.q, st.args...); err != nil {
+			t.Fatalf("seed legacy backfill stmt %q: %v", st.q, err)
+		}
+	}
+	_ = st1.Close()
+
+	st2, err := store.Open(ctx, migDB)
+	if err != nil {
+		t.Fatalf("reopen mig db: %v", err)
+	}
+	defer st2.Close()
+
+	migInbox, err := st2.ListHebi8Inbox(ctx, true)
+	if err != nil {
+		t.Fatalf("ListHebi8Inbox after backfill: %v", err)
+	}
+	_, migCount, err := st2.GetHebi8ActivitySummary(ctx, "tsk_hebi8_none")
+	if err != nil {
+		t.Fatalf("GetHebi8ActivitySummary after backfill: %v", err)
+	}
+	if migInbox.UnreadCount != 1 || migCount != 1 || len(migInbox.Items) != 1 || migInbox.Items[0].TaskID != "tsk_leg_human" {
+		t.Fatalf("expected ONLY tsk_leg_human backfilled (excluding tsk_leg_spawn), inbox=%+v summaryCount=%d", migInbox, migCount)
+	}
+}
+
+// TestWave3_R1_6_QueueBlockedMirrorAndBusdCursorMultiPageCatchup verifies:
+//   - Route-blocked queued input events emitted by scheduler.go are mirrored to busd hebi8:inbox.
+//   - Advancing Hebi8's busd hebi8:inbox cursor paginates across >100 items up to target event_seq
+//     without swallowing newer items with event_seq > target.
+func TestWave3_R1_6_QueueBlockedMirrorAndBusdCursorMultiPageCatchup(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebi8Main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &hebi8Main)
+	hebi8MB := "task:" + hebi8Main.Task.TaskID
+
+	// Part A: Create human task running attempt #1, enqueue a follow-up pinned to an invalid/removed machine
+	// so queue drain hits RecordPendingQueueBlocked -> MUST mirror to busd hebi8:inbox!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Queue Blocked Task",
+		Goal:    "Run turn 1",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var qTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &qTask)
+	dfQ1 := col.waitTask(t, qTask.Task.TaskID, 5*time.Second)
+	sendAttemptRunningOnly(t, env, dfQ1, 1)
+
+	// Queue followup and poison its route_json to an unknown machine so consumeAndDispatchNextPendingInput blocks.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+qTask.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Followup on missing machine",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("queue followup = %d: %s", code, string(raw))
+	}
+	var qResp protocol.FollowupTaskResponse
+	_ = json.Unmarshal(raw, &qResp)
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		UPDATE task_pending_inputs SET route_json = '{"machineId":"ghost-machine-missing"}' WHERE input_id = ?
+	`, qResp.PendingInputID); err != nil {
+		t.Fatalf("poison pending input route: %v", err)
+	}
+
+	// Finish turn 1 -> auto queue drain hits route error -> RecordPendingQueueBlocked + busd hebi8:inbox mirror!
+	finishRunningAttemptWithReply(t, env, dfQ1, 2, "Turn 1 done", protocol.AttemptSucceeded)
+
+	waitForCondition(t, 5*time.Second, "queue blocked event mirrored to busd hebi8:inbox", func() bool {
+		c, r := env.doAPI(t, http.MethodPost, "/api/v1/bus/news", map[string]any{
+			"mailbox_id": hebi8MB,
+			"topic_id":   "hebi8:inbox",
+			"limit":      50,
+			"peek":       true,
+		}, nil)
+		if c != http.StatusOK {
+			return false
+		}
+		var nr struct {
+			Items []struct {
+				Payload map[string]any `json:"payload"`
+			} `json:"items"`
+		}
+		if json.Unmarshal(r, &nr) != nil {
+			return false
+		}
+		for _, it := range nr.Items {
+			if it.Payload["task_id"] == qTask.Task.TaskID && it.Payload["event_kind"] == string(protocol.EventQueueUpdated) {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Part B: Drain existing items via --all ack, then ingest 135 items (>100 single-page cap)
+	// with event_seq 10001..10135 into busd hebi8:inbox, ack upToSeq=10125, and verify
+	// ALL 125 items across 2 pages are consumed while ALL 10 items (10126..10135) remain untouched!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/inbox/ack", protocol.Hebi8InboxAckRequest{All: true}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("reset ack all = %d: %s", code, string(raw))
+	}
+	for i := 1; i <= 135; i++ {
+		evSeq := int64(10000 + i)
+		code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/ingest", map[string]any{
+			"topic_id":      "hebi8:inbox",
+			"topic_kind":    "custom",
+			"topic_title":   "Hebi8 Participated Tasks Inbox",
+			"dedup_key":     fmt.Sprintf("r1_6_bulk_%d", evSeq),
+			"title":         fmt.Sprintf("Bulk event %d", i),
+			"summary":       fmt.Sprintf("Summary %d", i),
+			"severity":      "info",
+			"suppress_wake": true,
+			"payload": map[string]any{
+				"task_id":   qTask.Task.TaskID,
+				"event_seq": evSeq,
+			},
+		}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("ingest item %d = %d: %s", i, code, string(raw))
+		}
+	}
+
+	// Advance cursor up to event_seq=10125 via POST /api/hebi8/inbox/ack (crosses the 100-item page boundary!).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/inbox/ack", protocol.Hebi8InboxAckRequest{
+		UpToSeq: 10125,
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/hebi8/inbox/ack upToSeq=10125 = %d: %s", code, string(raw))
+	}
+
+	// Peek remaining items in busd hebi8:inbox -> MUST be strictly 10 items: 10126..10135!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/news", map[string]any{
+		"mailbox_id": hebi8MB,
+		"topic_id":   "hebi8:inbox",
+		"limit":      100,
+		"peek":       true,
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/v1/bus/news peek = %d: %s", code, string(raw))
+	}
+	var remResp struct {
+		Items []struct {
+			Payload struct {
+				EventSeq int64 `json:"event_seq"`
+			} `json:"payload"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &remResp); err != nil {
+		t.Fatalf("decode bus news: %v", err)
+	}
+	if len(remResp.Items) != 10 {
+		t.Fatalf("expected exactly 10 remaining items (10126..10135) after multi-page catchup, got %d", len(remResp.Items))
+	}
+	for idx, it := range remResp.Items {
+		want := int64(10126 + idx)
+		if it.Payload.EventSeq != want {
+			t.Fatalf("remaining item[%d] expected event_seq=%d, got %d", idx, want, it.Payload.EventSeq)
+		}
+	}
+}

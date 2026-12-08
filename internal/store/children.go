@@ -1616,6 +1616,7 @@ CREATE TABLE attempts_v7_rebuild (
   folder_changes_json TEXT,
   prompt_dispatched   INTEGER NOT NULL DEFAULT 0,
   wave2_settled       INTEGER NOT NULL DEFAULT 1,
+  hebi8_inbox_ack_json TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
   UNIQUE (attempt_id, task_id, project_id)

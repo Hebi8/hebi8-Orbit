@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -130,8 +131,9 @@ func isHebi8MainTaskTx(ctx context.Context, tx *sql.Tx, taskID string) (bool, er
 }
 
 // GetHebi8ActivitySummary returns the latest Hebi8 attempt timestamp (nil if none yet)
-// and the count of non-archived, non-PA human-participated sessions with undigested progress
-// (unioned with legacy active top-level sessions not yet enrolled in human_participated_tasks).
+// and the count of non-archived, non-PA human-participated sessions with undigested progress,
+// strictly sharing the same human_participated_tasks & last_event_seq > hebi8_ack_seq predicate
+// as ListHebi8Inbox so the UI suggestion bar and Hebi8 Inbox never diverge.
 func (s *Store) GetHebi8ActivitySummary(ctx context.Context, hebi8TaskID string) (*int64, int, error) {
 	var lastTurnAt *int64
 	var updatedCount int
@@ -144,34 +146,19 @@ func (s *Store) GetHebi8ActivitySummary(ctx context.Context, hebi8TaskID string)
 		`, hebi8TaskID).Scan(&lastTurn); err != nil {
 			return err
 		}
-		var since int64
 		if lastTurn.Valid && lastTurn.Int64 > 0 {
 			v := lastTurn.Int64
 			lastTurnAt = &v
-			since = v
 		}
 		return tx.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM (
-				SELECT h.task_id
-				FROM human_participated_tasks h
-				JOIN tasks t ON t.task_id = h.task_id
-				WHERE h.active = 1
-				  AND t.archived_at IS NULL
-				  AND t.project_id != ?
-				  AND (
-					h.last_event_seq > h.hebi8_ack_seq
-					OR (h.last_event_seq = 0 AND h.is_child = 0 AND t.updated_at > ?)
-				  )
-				UNION
-				SELECT t.task_id
-				FROM tasks t
-				WHERE t.archived_at IS NULL
-				  AND t.project_id != ?
-				  AND (t.parent_task_id IS NULL OR t.parent_task_id = '')
-				  AND t.updated_at > ?
-				  AND NOT EXISTS (SELECT 1 FROM human_participated_tasks h WHERE h.task_id = t.task_id)
-			)
-		`, protocol.PAProjectID, since, protocol.PAProjectID, since).Scan(&updatedCount)
+			SELECT COUNT(*)
+			FROM human_participated_tasks h
+			JOIN tasks t ON t.task_id = h.task_id
+			WHERE h.active = 1
+			  AND t.archived_at IS NULL
+			  AND t.project_id != ?
+			  AND h.last_event_seq > h.hebi8_ack_seq
+		`, protocol.PAProjectID).Scan(&updatedCount)
 	})
 	return lastTurnAt, updatedCount, err
 }
@@ -421,9 +408,79 @@ func (s *Store) ListHebi8Inbox(ctx context.Context, unreadOnly bool) (protocol.H
 	return resp, err
 }
 
+// ackHebi8InboxShownMapTx atomically advances hebi8_ack_seq ONLY for the exact (taskId -> shownSeq)
+// items rendered into a Hebi8 attempt's <hebi8_participated_inbox> block (using MIN(last_event_seq, shownSeq)
+// so concurrent H+1 updates and budget-folded omitted tasks remain unread).
+// Returns the highest safe contiguous event_seq watermark that busd's hebi8:inbox cursor may advance to
+// without skipping any still-unread participated task's events.
+func ackHebi8InboxShownMapTx(ctx context.Context, tx *sql.Tx, shown map[string]int64) (int64, error) {
+	if len(shown) == 0 {
+		return 0, nil
+	}
+	ids := make([]string, 0, len(shown))
+	for rawID, seq := range shown {
+		id := strings.TrimSpace(rawID)
+		if id != "" && seq > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	sort.Strings(ids)
+	var maxAcked int64
+	for _, taskID := range ids {
+		seq := shown[taskID]
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE human_participated_tasks
+			SET hebi8_ack_seq = MAX(hebi8_ack_seq, MIN(last_event_seq, ?))
+			WHERE task_id = ?
+			  AND active = 1
+			  AND last_event_seq > hebi8_ack_seq
+			  AND hebi8_ack_seq < ?
+		`, seq, taskID, seq); err != nil {
+			return 0, err
+		}
+		if seq > maxAcked {
+			maxAcked = seq
+		}
+	}
+	if maxAcked <= 0 {
+		return 0, nil
+	}
+	// Determine the safe contiguous watermark for busd's hebi8:inbox cursor:
+	// if any active non-archived participated task still has unread events (last_event_seq > hebi8_ack_seq),
+	// cap the bus cursor at the minimum hebi8_ack_seq across remaining unread tasks so neither concurrent
+	// H+1 updates nor budget-folded omitted tasks are ever skipped in busd.
+	var unreadCount int
+	var minUnreadAck sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), MIN(h.hebi8_ack_seq)
+		FROM human_participated_tasks h
+		JOIN tasks t ON t.task_id = h.task_id
+		WHERE h.active = 1
+		  AND t.archived_at IS NULL
+		  AND t.project_id != ?
+		  AND h.last_event_seq > h.hebi8_ack_seq
+	`, protocol.PAProjectID).Scan(&unreadCount, &minUnreadAck); err != nil {
+		return 0, err
+	}
+	if unreadCount == 0 {
+		return maxAcked, nil
+	}
+	if minUnreadAck.Valid && minUnreadAck.Int64 > 0 && minUnreadAck.Int64 < maxAcked {
+		return minUnreadAck.Int64, nil
+	}
+	if !minUnreadAck.Valid || minUnreadAck.Int64 <= 0 {
+		return 0, nil
+	}
+	return maxAcked, nil
+}
+
 // AckHebi8Inbox atomically advances hebi8_ack_seq for participated tasks up to req.UpToSeq
 // (using MIN(last_event_seq, upToSeq) so concurrent H+1 events are never swallowed) and/or
-// for explicit req.TaskIDs. When both UpToSeq <= 0 and TaskIDs are empty, acks all unread rows.
+// for explicit req.TaskIDs. Unbounded full-inbox ack requires req.All == true when both
+// UpToSeq <= 0 and TaskIDs are empty.
 func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckRequest) (protocol.Hebi8InboxAckResponse, error) {
 	var resp protocol.Hebi8InboxAckResponse
 	resp.UpToSeq = req.UpToSeq
@@ -435,6 +492,10 @@ func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckReq
 		}
 	}
 	cleanTaskIDs = dedupeStrings(cleanTaskIDs)
+
+	if req.UpToSeq <= 0 && len(cleanTaskIDs) == 0 && !req.All {
+		return resp, fmt.Errorf("%w: upToSeq > 0, taskIds, or all=true is required", ErrInvalidInput)
+	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var totalAcked int64
