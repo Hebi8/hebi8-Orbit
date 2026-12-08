@@ -751,10 +751,11 @@ type SubmitFollowupParams struct {
 	ActorKind         protocol.ActorKind
 	ActorID           string
 	PayloadExtra      map[string]any
-	PAIdempotency     *PAActionIdempotencySpec
-	ChildNotification *ChildNotificationDelivery
-	RunnerParentGuard *RunnerParentControlGuard
-	DelegationSent    *RecordDelegationSentParams
+	PAIdempotency       *PAActionIdempotencySpec
+	ChildNotification   *ChildNotificationDelivery
+	RunnerParentGuard   *RunnerParentControlGuard
+	DelegationSent      *RecordDelegationSentParams
+	ReviewGateStepClear *ReviewGateStepClearSpec
 }
 
 // SubmitFollowupResult reports whether the follow-up started an Attempt directly, queued while busy,
@@ -769,6 +770,7 @@ type SubmitFollowupResult struct {
 	NotificationAlreadyHandled bool
 	NotificationSkipped        bool
 	BusWakeAlreadyDelivered    bool
+	ReviewGateAlreadyHandled   bool
 }
 
 // SubmitFollowupAtomic eliminates the check-vs-enqueue race (B9) by checking active_attempt_id,
@@ -842,6 +844,56 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				res.BusWakeAlreadyDelivered = true
 				return nil
 			}
+		}
+
+		if p.ReviewGateStepClear != nil {
+			var rgState, rgPendingStep string
+			var rgRound int
+			if gErr := tx.QueryRowContext(ctx, `
+				SELECT state, current_round, pending_step
+				FROM task_review_gates
+				WHERE worker_task_id = ?
+			`, strings.TrimSpace(p.ReviewGateStepClear.WorkerTaskID)).Scan(&rgState, &rgRound, &rgPendingStep); gErr != nil {
+				if errors.Is(gErr, sql.ErrNoRows) {
+					res.ReviewGateAlreadyHandled = true
+					return nil
+				}
+				return gErr
+			}
+			if rgState != p.ReviewGateStepClear.ExpectedState ||
+				rgRound != p.ReviewGateStepClear.ExpectedRound ||
+				rgPendingStep != p.ReviewGateStepClear.ExpectedPendingStep {
+				res.ReviewGateAlreadyHandled = true
+				return nil
+			}
+		}
+
+		clearReviewGateStepTx := func() error {
+			if p.ReviewGateStepClear == nil {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET pending_step = '', updated_at = ?
+				WHERE worker_task_id = ? AND state = ? AND current_round = ? AND pending_step = ?
+			`, now,
+				strings.TrimSpace(p.ReviewGateStepClear.WorkerTaskID),
+				p.ReviewGateStepClear.ExpectedState,
+				p.ReviewGateStepClear.ExpectedRound,
+				p.ReviewGateStepClear.ExpectedPendingStep,
+			); err != nil {
+				return err
+			}
+			if skipAttID := strings.TrimSpace(p.ReviewGateStepClear.SkipWorkerAttemptNotif); skipAttID != "" {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE child_parent_notifications
+					SET status = 'skipped', last_error = 'superseded by review revision round', delivered_at = ?
+					WHERE child_attempt_id = ? AND status = 'pending'
+				`, now, skipAttID); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 
 		// P1 #5: When delivering durable child_parent_notifications (single or fan-in barrier batch),
@@ -1061,6 +1113,16 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					if preemptAutoSeal {
 						cancelReason = "preempted by user message"
 					}
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE attempts
+						SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = NULL
+						WHERE attempt_id = ?
+					`, actRec.AttemptID); err != nil {
+						return err
+					}
+					actRec.CancelRequested = true
+					actRec.CancelReasonKind = "steer"
+					actRec.SteerInputID = ""
 					if err := cancelAttemptTx(ctx, tx, actRec, p.ActorID, cancelReason, now, &res.Events); err != nil {
 						return err
 					}
@@ -1244,6 +1306,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						UpdatedAt: now,
 					}
 					res.ActiveToCancel = &actRec
+					if err := clearReviewGateStepTx(); err != nil {
+						return err
+					}
 					if err := recordDelegationSentTx(); err != nil {
 						return err
 					}
@@ -1329,6 +1394,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				if err != nil {
 					return err
 				}
+				if err := clearReviewGateStepTx(); err != nil {
+					return err
+				}
 				if err := markChildNotificationDeliveredTx(); err != nil {
 					return err
 				}
@@ -1340,6 +1408,111 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						Action:  p.PAIdempotency.Action,
 						Status:  "ok",
 						Summary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
+						Data: map[string]any{
+							"taskId":  p.TaskID,
+							"mode":    p.Mode,
+							"inputId": inputID,
+						},
+					}
+					if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
+						return err
+					}
+				}
+				if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
+					return err
+				}
+				return nil
+			}
+		}
+
+		// Pipeline wait barrier: if this task is queued waiting on an active predecessor pipeline edge
+		// (after_task_id), NEVER jump ahead and create an attempt early; queue the follow-up so it
+		// drains cleanly in order after the predecessor unlocks and runs attempt #1.
+		if protocol.TaskState(taskStateStr) == protocol.TaskStateQueued {
+			waitingOnPipeline, wErr := hasActiveIncomingPipelineEdgeTx(ctx, tx, p.TaskID)
+			if wErr != nil {
+				return wErr
+			}
+			if waitingOnPipeline {
+				var pos int
+				if p.Mode == protocol.FollowupModeSteer {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE task_pending_inputs SET position = position + 1, updated_at = ?
+						WHERE task_id = ? AND state = 'queued'
+					`, now, p.TaskID); err != nil {
+						return err
+					}
+					pos = 1
+				} else {
+					if err := tx.QueryRowContext(ctx, `
+						SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
+					`, p.TaskID).Scan(&pos); err != nil {
+						return err
+					}
+				}
+				payloadBytes, err := json.Marshal(userPayload)
+				if err != nil {
+					return err
+				}
+				inputID := newID("inp")
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO task_pending_inputs (
+						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
+					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
+				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
+					return err
+				}
+				ev, err := insertEventTx(ctx, tx, eventInsert{
+					StreamID:   "task:" + p.TaskID,
+					ProjectID:  projectID,
+					TaskID:     p.TaskID,
+					ActorKind:  p.ActorKind,
+					ActorID:    p.ActorID,
+					Kind:       protocol.EventQueueUpdated,
+					Visibility: protocol.VisibilityTimeline,
+					Payload: map[string]any{
+						"action":  "enqueued",
+						"inputId": inputID,
+						"kind":    protocol.PendingInputFollowup,
+						"source":  p.Source,
+					},
+					CreatedAt: now,
+				})
+				if err != nil {
+					return err
+				}
+				res.Events = append(res.Events, ev)
+				res.PendingInput = &protocol.PendingInput{
+					InputID:   inputID,
+					TaskID:    p.TaskID,
+					ProjectID: projectID,
+					Kind:      protocol.PendingInputFollowup,
+					Source:    p.Source,
+					Body:      p.Body,
+					Payload:   userPayload,
+					Position:  pos,
+					State:     protocol.PendingInputQueued,
+					CreatedAt: now,
+					UpdatedAt: now,
+				}
+				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
+				if err != nil {
+					return err
+				}
+				if err := clearReviewGateStepTx(); err != nil {
+					return err
+				}
+				if err := markChildNotificationDeliveredTx(); err != nil {
+					return err
+				}
+				if err := recordDelegationSentTx(); err != nil {
+					return err
+				}
+				if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
+					receipt := protocol.PAActionResult{
+						Action:  p.PAIdempotency.Action,
+						Status:  "ok",
+						Summary: fmt.Sprintf("已向等待前置流水线的任务 %s 排队追问", p.TaskID),
 						Data: map[string]any{
 							"taskId":  p.TaskID,
 							"mode":    p.Mode,
@@ -1371,7 +1544,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				protocol.SessionAdapter(adapter).IsValid() &&
 				p.Mode != protocol.FollowupModeForkNewSession &&
 				roSt.PendingSwitch != nil
-			interactiveDirect := p.PAIdempotency == nil && p.ChildNotification == nil && p.RunnerParentGuard == nil && p.DelegationSent == nil
+			interactiveDirect := p.PAIdempotency == nil && p.ChildNotification == nil && p.RunnerParentGuard == nil && p.DelegationSent == nil && p.ReviewGateStepClear == nil
 			if roSt.ActiveRunID == "" && roSt.PendingSettlement == nil && eligibleForPendingSwitch && interactiveDirect {
 				return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
 			}
@@ -1445,6 +1618,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				}
 				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
 				if err != nil {
+					return err
+				}
+				if err := clearReviewGateStepTx(); err != nil {
 					return err
 				}
 				if err := markChildNotificationDeliveredTx(); err != nil {
@@ -1562,6 +1738,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		if err != nil {
 			return err
 		}
+		if err := clearReviewGateStepTx(); err != nil {
+			return err
+		}
 		if err := markChildNotificationDeliveredTx(); err != nil {
 			return err
 		}
@@ -1675,6 +1854,16 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 				return err
 			}
 			if actRec.State == protocol.AttemptLeased && actRec.RunnerInstanceID == "" {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE attempts
+					SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
+					WHERE attempt_id = ?
+				`, inputID, actRec.AttemptID); err != nil {
+					return err
+				}
+				actRec.CancelRequested = true
+				actRec.CancelReasonKind = "steer"
+				actRec.SteerInputID = inputID
 				if err := cancelAttemptTx(ctx, tx, actRec, actorID, "steered before dispatch", now, &events); err != nil {
 					return err
 				}
@@ -1871,14 +2060,14 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var projectID string
+		var projectID, taskStateStr string
 		var activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
 		var prefAdapter, desiredCfgJSON, reqResJSON string
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
+			SELECT project_id, state, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &taskStateStr, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
 		}
@@ -2052,20 +2241,30 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 		}
 
 		roUnsettled := false
+		waitingOnPipeline := false
 		if !activeAtt.Valid || activeAtt.String == "" {
-			if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
-				return roErr
-			} else if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
-				roUnsettled = true
-			} else if !p.ForceNewSession && roSt.PendingSwitch != nil && projectID != protocol.PAProjectID && protocol.SessionAdapter(adapter).IsValid() {
-				// P0 #2: Seal committed pendingSwitch right after Hub's pre-check; abort cleanly
-				// (SQLite rolls back open->queued annotation update) so Hub enters lazy :renew!
-				return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
+			if protocol.TaskState(taskStateStr) == protocol.TaskStateQueued {
+				var wErr error
+				waitingOnPipeline, wErr = hasActiveIncomingPipelineEdgeTx(ctx, tx, p.TaskID)
+				if wErr != nil {
+					return wErr
+				}
+			}
+			if !waitingOnPipeline {
+				if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
+					return roErr
+				} else if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
+					roUnsettled = true
+				} else if !p.ForceNewSession && roSt.PendingSwitch != nil && projectID != protocol.PAProjectID && protocol.SessionAdapter(adapter).IsValid() {
+					// P0 #2: Seal committed pendingSwitch right after Hub's pre-check; abort cleanly
+					// (SQLite rolls back open->queued annotation update) so Hub enters lazy :renew!
+					return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
+				}
 			}
 		}
 
-		if (activeAtt.Valid && activeAtt.String != "") || roUnsettled {
-			// Task currently running / swarm_monitoring / unsettled rollover -> queue into task_pending_inputs
+		if (activeAtt.Valid && activeAtt.String != "") || roUnsettled || waitingOnPipeline {
+			// Task currently running / swarm_monitoring / unsettled rollover / waiting on pipeline -> queue into task_pending_inputs
 			var nextPos int
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
@@ -2089,7 +2288,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			if err != nil {
 				return err
 			}
-			if roUnsettled {
+			if roUnsettled && !waitingOnPipeline {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE tasks SET pending_queue_drain = 1
 					WHERE task_id = ? AND active_attempt_id IS NULL
@@ -2420,13 +2619,13 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var projectID, prefAdapter, desiredCfgJSON, reqResJSON string
+		var projectID, taskStateStr, prefAdapter, desiredCfgJSON, reqResJSON string
 		var activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
+			SELECT project_id, state, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &taskStateStr, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
 		}
@@ -2439,6 +2638,14 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		}
 		if activeAtt.Valid && activeAtt.String != "" {
 			return nil
+		}
+		if protocol.TaskState(taskStateStr) == protocol.TaskStateQueued {
+			if waitingPipe, wErr := hasActiveIncomingPipelineEdgeTx(ctx, tx, p.TaskID); wErr != nil {
+				return wErr
+			} else if waitingPipe {
+				_, _ = tx.ExecContext(ctx, `UPDATE tasks SET pending_queue_drain = 0, pending_steer_input_id = NULL WHERE task_id = ?`, p.TaskID)
+				return nil
+			}
 		}
 
 		// P0 #2 Rollover Settlement Barrier: wait until active rollover / PendingSettlement settles

@@ -22,8 +22,133 @@ type WakeupEdgeRecord struct {
 	ForwardDelivery bool   `json:"forward_delivery"`
 	PayloadJSON     string `json:"payload_json,omitempty"`
 	State           string `json:"state"`
+	BusDelivered    bool   `json:"bus_delivered"`
 	CreatedAt       int64  `json:"created_at"`
 	FiredAt         *int64 `json:"fired_at,omitempty"`
+}
+
+// ReviewGateBindSpec atomically binds a newly created Reviewer task to its Worker's review gate
+// and clears pending_step inside the same SQLite write transaction BEFORE WS dispatch.
+type ReviewGateBindSpec struct {
+	WorkerTaskID  string
+	ExpectedRound int
+}
+
+// ReviewGateStepClearSpec atomically clears task_review_gates.pending_step inside SubmitFollowupAtomic
+// once the reviewer wake-up or worker revision follow-up has been durably persisted.
+type ReviewGateStepClearSpec struct {
+	WorkerTaskID           string
+	ExpectedState          string
+	ExpectedRound          int
+	ExpectedPendingStep    string
+	SkipWorkerAttemptNotif string
+}
+
+// BuildPipelineHandoffPrompt formats the uniform predecessor handoff summary shared by both
+// the queued pipeline path and the already-succeeded fast path. When crossProject is true,
+// the predecessor's deliveryId is embedded as a text reference only (never checked out as Git baseline).
+func BuildPipelineHandoffPrompt(childGoal string, predCtx ChildResultContext, crossProject bool) string {
+	var sb strings.Builder
+	title := strings.TrimSpace(predCtx.ChildTitle)
+	if title == "" {
+		title = predCtx.ChildTaskID
+	}
+	sb.WriteString(fmt.Sprintf("[上游串行子任务已完成: %s (%s)]\n", title, predCtx.ChildTaskID))
+	if crossProject && strings.TrimSpace(predCtx.ChildProjectID) != "" {
+		sb.WriteString(fmt.Sprintf("- 上游项目: %s（跨项目流水线，未自动检出上游 Git Checkpoint）\n", predCtx.ChildProjectID))
+	}
+	if predCtx.DeliveryID != "" {
+		if crossProject {
+			sb.WriteString(fmt.Sprintf("- 上游交付引用（仅作参考，非当前项目 Git 基线）: %s", predCtx.DeliveryID))
+		} else {
+			sb.WriteString(fmt.Sprintf("- 上游交付基线 (已自动检出为工作区基线): %s", predCtx.DeliveryID))
+		}
+		if predCtx.FilesChanged > 0 {
+			sb.WriteString(fmt.Sprintf(" (%d files, +%d/-%d)", predCtx.FilesChanged, predCtx.Insertions, predCtx.Deletions))
+		}
+		sb.WriteString("\n")
+	}
+	if predCtx.DeliverySummary != "" {
+		sb.WriteString("- 变更摘要: " + truncateRunes(predCtx.DeliverySummary, 800) + "\n")
+	}
+	if predCtx.Reply != "" {
+		sb.WriteString("- 上游结论摘要:\n" + truncateRunes(predCtx.Reply, 3000) + "\n")
+	}
+	sb.WriteString("\n---\n当前阶段任务目标:\n")
+	sb.WriteString(strings.TrimSpace(childGoal))
+	return sb.String()
+}
+
+func hasActiveIncomingPipelineEdgeTx(ctx context.Context, tx *sql.Tx, taskID string) (bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false, nil
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM wakeup_edges
+		WHERE to_task_id = ? AND kind = 'pipeline' AND state = 'active'
+	`, taskID).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// IsAttemptCancelledForContinuation reports whether attemptID on taskID ended in cancellation
+// as part of a Steer or queue continuation (rather than a terminal user/system cancellation).
+func (s *Store) IsAttemptCancelledForContinuation(ctx context.Context, taskID, attemptID string) (bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if taskID == "" || attemptID == "" {
+		return false, nil
+	}
+	var isCont bool
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var attNo int
+		var cancelKind sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT attempt_no, cancel_reason_kind FROM attempts WHERE attempt_id = ? AND task_id = ?
+		`, attemptID, taskID).Scan(&attNo, &cancelKind); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if cancelKind.Valid && strings.TrimSpace(cancelKind.String) == "steer" {
+			isCont = true
+			return nil
+		}
+		var activeAtt, pendingSteer sql.NullString
+		var pendingDrain int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT active_attempt_id, pending_steer_input_id, pending_queue_drain
+			FROM tasks WHERE task_id = ?
+		`, taskID).Scan(&activeAtt, &pendingSteer, &pendingDrain); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if (activeAtt.Valid && activeAtt.String != "" && activeAtt.String != attemptID) ||
+			(pendingSteer.Valid && strings.TrimSpace(pendingSteer.String) != "") ||
+			pendingDrain != 0 {
+			isCont = true
+			return nil
+		}
+		var newerCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM attempts
+			WHERE task_id = ? AND attempt_no > ?
+			  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		`, taskID, attNo).Scan(&newerCount); err != nil {
+			return err
+		}
+		if newerCount > 0 {
+			isCont = true
+		}
+		return nil
+	})
+	return isCont, err
 }
 
 // EnsureActiveWakeupEdge idempotently ensures an active wakeup_edges row exists for (from, to, kind).
@@ -51,19 +176,20 @@ func (s *Store) EnsureActiveWakeupEdge(
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var fwd int
+		var fwd, busDeliv int
 		var firedAt sql.NullInt64
 		qErr := tx.QueryRowContext(ctx, `
-			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, created_at, fired_at
+			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at, fired_at
 			FROM wakeup_edges
 			WHERE from_task_id = ? AND to_task_id = ? AND kind = ? AND state = 'active'
 			ORDER BY created_at ASC LIMIT 1
 		`, fromTaskID, toTaskID, kind).Scan(
 			&out.EdgeID, &out.FromTaskID, &out.ToTaskID, &out.Kind, &out.Policy,
-			&fwd, &out.PayloadJSON, &out.State, &out.CreatedAt, &firedAt,
+			&fwd, &out.PayloadJSON, &out.State, &busDeliv, &out.CreatedAt, &firedAt,
 		)
 		if qErr == nil {
 			out.ForwardDelivery = fwd != 0
+			out.BusDelivered = busDeliv != 0
 			if firedAt.Valid {
 				v := firedAt.Int64
 				out.FiredAt = &v
@@ -154,17 +280,23 @@ func (s *Store) TaskHasLockedParentBypassGate(ctx context.Context, taskID string
 }
 
 // FireActiveDelegationEdgesForTask atomically transitions active kind='delegation' wakeup_edges
-// originating at taskID to state='fired' and returns the fired edges.
-func (s *Store) FireActiveDelegationEdgesForTask(ctx context.Context, taskID string) ([]WakeupEdgeRecord, error) {
+// originating at taskID to state='fired' with bus_delivered=0 and persists the terminal attempt
+// context in payload_json so bus delivery is crash-recoverable via StartMaintenance.
+func (s *Store) FireActiveDelegationEdgesForTask(ctx context.Context, taskID, attemptID string, terminalState protocol.AttemptState) ([]WakeupEdgeRecord, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return nil, nil
 	}
 	now := time.Now().UnixMilli()
+	payloadBytes, _ := json.Marshal(map[string]string{
+		"attemptId":     strings.TrimSpace(attemptID),
+		"terminalState": string(terminalState),
+	})
+	payloadJSON := string(payloadBytes)
 	var fired []WakeupEdgeRecord
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, created_at
+			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at
 			FROM wakeup_edges
 			WHERE from_task_id = ? AND kind = 'delegation' AND state = 'active'
 			ORDER BY created_at ASC
@@ -174,12 +306,13 @@ func (s *Store) FireActiveDelegationEdgesForTask(ctx context.Context, taskID str
 		}
 		for rows.Next() {
 			var e WakeupEdgeRecord
-			var fwd int
-			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &e.CreatedAt); err != nil {
+			var fwd, busDeliv int
+			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &busDeliv, &e.CreatedAt); err != nil {
 				rows.Close()
 				return err
 			}
 			e.ForwardDelivery = fwd != 0
+			e.BusDelivered = busDeliv != 0
 			fired = append(fired, e)
 		}
 		if err := rows.Err(); err != nil {
@@ -190,12 +323,14 @@ func (s *Store) FireActiveDelegationEdgesForTask(ctx context.Context, taskID str
 
 		for i := range fired {
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE wakeup_edges SET state = 'fired', fired_at = ?
+				UPDATE wakeup_edges SET state = 'fired', fired_at = ?, bus_delivered = 0, payload_json = ?
 				WHERE edge_id = ? AND state = 'active'
-			`, now, fired[i].EdgeID); err != nil {
+			`, now, payloadJSON, fired[i].EdgeID); err != nil {
 				return err
 			}
 			fired[i].State = "fired"
+			fired[i].BusDelivered = false
+			fired[i].PayloadJSON = payloadJSON
 			v := now
 			fired[i].FiredAt = &v
 		}
@@ -204,16 +339,66 @@ func (s *Store) FireActiveDelegationEdgesForTask(ctx context.Context, taskID str
 	return fired, err
 }
 
-// FireActivePipelineEdgesForTask atomically fires active kind='pipeline' edges originating at fromTaskID,
+// ListUndeliveredFiredDelegationEdges returns fired delegation edges whose bus delivery has not yet been acknowledged.
+func (s *Store) ListUndeliveredFiredDelegationEdges(ctx context.Context) ([]WakeupEdgeRecord, error) {
+	out := []WakeupEdgeRecord{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at, fired_at
+			FROM wakeup_edges
+			WHERE kind = 'delegation' AND state = 'fired' AND bus_delivered = 0
+			ORDER BY fired_at ASC, created_at ASC
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var e WakeupEdgeRecord
+			var fwd, busDeliv int
+			var firedAt sql.NullInt64
+			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &busDeliv, &e.CreatedAt, &firedAt); err != nil {
+				return err
+			}
+			e.ForwardDelivery = fwd != 0
+			e.BusDelivered = busDeliv != 0
+			if firedAt.Valid {
+				v := firedAt.Int64
+				e.FiredAt = &v
+			}
+			out = append(out, e)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// MarkWakeupEdgeBusDelivered marks a fired wakeup_edge as delivered (or permanently settled) to busd.
+func (s *Store) MarkWakeupEdgeBusDelivered(ctx context.Context, edgeID string) error {
+	edgeID = strings.TrimSpace(edgeID)
+	if edgeID == "" {
+		return nil
+	}
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE wakeup_edges SET bus_delivered = 1
+			WHERE edge_id = ? AND state = 'fired'
+		`, edgeID)
+		return err
+	})
+}
+
+// ListActivePipelineEdgesForTask returns active kind='pipeline' edges originating at fromTaskID,
 // provided fromTaskID does NOT currently have a locked review_gate ('active'|'in_review'|'revising').
-func (s *Store) FireActivePipelineEdgesForTask(ctx context.Context, fromTaskID string) ([]WakeupEdgeRecord, error) {
+// Unlike pre-firing, edges stay 'active' until StartQueuedPipelineChild or FailQueuedPipelineChild
+// settles them atomically with the downstream task state.
+func (s *Store) ListActivePipelineEdgesForTask(ctx context.Context, fromTaskID string) ([]WakeupEdgeRecord, error) {
 	fromTaskID = strings.TrimSpace(fromTaskID)
 	if fromTaskID == "" {
 		return nil, nil
 	}
-	now := time.Now().UnixMilli()
-	var fired []WakeupEdgeRecord
-	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	var out []WakeupEdgeRecord
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var lockedGates int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM task_review_gates
@@ -226,7 +411,7 @@ func (s *Store) FireActivePipelineEdgesForTask(ctx context.Context, fromTaskID s
 		}
 
 		rows, err := tx.QueryContext(ctx, `
-			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, created_at
+			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at
 			FROM wakeup_edges
 			WHERE from_task_id = ? AND kind = 'pipeline' AND state = 'active'
 			ORDER BY created_at ASC
@@ -234,15 +419,57 @@ func (s *Store) FireActivePipelineEdgesForTask(ctx context.Context, fromTaskID s
 		if err != nil {
 			return err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var e WakeupEdgeRecord
-			var fwd int
-			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &e.CreatedAt); err != nil {
+			var fwd, busDeliv int
+			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &busDeliv, &e.CreatedAt); err != nil {
+				return err
+			}
+			e.ForwardDelivery = fwd != 0
+			e.BusDelivered = busDeliv != 0
+			out = append(out, e)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// PipelineEdgeRecoveryItem describes an active pipeline edge eligible for startup/maintenance recovery.
+type PipelineEdgeRecoveryItem struct {
+	Edge          WakeupEdgeRecord
+	PredAttemptID string
+	NeedsAdvance  bool
+	NeedsCancel   bool
+	CancelReason  string
+}
+
+// ListPendingPipelineEdgesForRecovery scans active kind='pipeline' edges whose predecessor has already
+// reached a terminal/settled state (succeeded without locked review gate -> advance; failed/cancelled/
+// archived/missing/escalated -> cancel) so Hub recovery can finish interrupted handoffs.
+func (s *Store) ListPendingPipelineEdgesForRecovery(ctx context.Context) ([]PipelineEdgeRecoveryItem, error) {
+	var out []PipelineEdgeRecoveryItem
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at
+			FROM wakeup_edges
+			WHERE kind = 'pipeline' AND state = 'active'
+			ORDER BY created_at ASC
+		`)
+		if err != nil {
+			return err
+		}
+		var edges []WakeupEdgeRecord
+		for rows.Next() {
+			var e WakeupEdgeRecord
+			var fwd, busDeliv int
+			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &busDeliv, &e.CreatedAt); err != nil {
 				rows.Close()
 				return err
 			}
 			e.ForwardDelivery = fwd != 0
-			fired = append(fired, e)
+			e.BusDelivered = busDeliv != 0
+			edges = append(edges, e)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
@@ -250,20 +477,69 @@ func (s *Store) FireActivePipelineEdgesForTask(ctx context.Context, fromTaskID s
 		}
 		rows.Close()
 
-		for i := range fired {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE wakeup_edges SET state = 'fired', fired_at = ?
-				WHERE edge_id = ? AND state = 'active'
-			`, now, fired[i].EdgeID); err != nil {
-				return err
+		for _, e := range edges {
+			var predState string
+			var predActiveAtt sql.NullString
+			var predArchived sql.NullInt64
+			qErr := tx.QueryRowContext(ctx, `
+				SELECT state, active_attempt_id, archived_at
+				FROM tasks WHERE task_id = ?
+			`, e.FromTaskID).Scan(&predState, &predActiveAtt, &predArchived)
+			if errors.Is(qErr, sql.ErrNoRows) || predArchived.Valid {
+				out = append(out, PipelineEdgeRecoveryItem{
+					Edge:         e,
+					NeedsCancel:  true,
+					CancelReason: fmt.Sprintf("predecessor task %s missing or archived", e.FromTaskID),
+				})
+				continue
 			}
-			fired[i].State = "fired"
-			v := now
-			fired[i].FiredAt = &v
+			if qErr != nil {
+				return qErr
+			}
+
+			var lastAttID, lastAttState string
+			_ = tx.QueryRowContext(ctx, `
+				SELECT attempt_id, state FROM attempts
+				WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				ORDER BY attempt_no DESC LIMIT 1
+			`, e.FromTaskID).Scan(&lastAttID, &lastAttState)
+
+			var gateState string
+			_ = tx.QueryRowContext(ctx, `
+				SELECT state FROM task_review_gates WHERE worker_task_id = ?
+			`, e.FromTaskID).Scan(&gateState)
+
+			if predState == string(protocol.TaskStateFailed) ||
+				predState == string(protocol.TaskStateCancelled) ||
+				gateState == "escalated" ||
+				gateState == "cancelled" ||
+				((!predActiveAtt.Valid || predActiveAtt.String == "") &&
+					(lastAttState == string(protocol.AttemptFailed) ||
+						lastAttState == string(protocol.AttemptCancelled) ||
+						lastAttState == string(protocol.AttemptExpired) ||
+						lastAttState == string(protocol.AttemptNeedsVerification))) {
+				out = append(out, PipelineEdgeRecoveryItem{
+					Edge:         e,
+					NeedsCancel:  true,
+					CancelReason: fmt.Sprintf("predecessor task %s did not succeed cleanly", e.FromTaskID),
+				})
+				continue
+			}
+
+			gateLocked := gateState == "active" || gateState == "in_review" || gateState == "revising"
+			if (!predActiveAtt.Valid || predActiveAtt.String == "") &&
+				lastAttState == string(protocol.AttemptSucceeded) &&
+				!gateLocked {
+				out = append(out, PipelineEdgeRecoveryItem{
+					Edge:          e,
+					PredAttemptID: lastAttID,
+					NeedsAdvance:  true,
+				})
+			}
 		}
 		return nil
 	})
-	return fired, err
+	return out, err
 }
 
 // CancelDownstreamPipelineTasks cancels all active downstream kind='pipeline' edges reachable from
@@ -281,48 +557,95 @@ func (s *Store) CancelDownstreamPipelineTasks(ctx context.Context, failedTaskID,
 	var events []protocol.EventRecord
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		queue := []string{failedTaskID}
-		visited := map[string]bool{failedTaskID: true}
+		var txErr error
+		cancelledIDs, events, txErr = cancelDownstreamPipelineTasksTx(ctx, tx, []string{failedTaskID}, failedTaskID, reason, now)
+		return txErr
+	})
+	return cancelledIDs, events, err
+}
 
-		for len(queue) > 0 {
-			curr := queue[0]
-			queue = queue[1:]
+// cancelDownstreamPipelineTasksTx atomically settles incoming pipeline edges to seedTaskIDs and
+// recursively cancels every active downstream pipeline chain (edge + queued child + its unfinished
+// review_gate + pending child_parent_notifications) inside an existing write tx.
+func cancelDownstreamPipelineTasksTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	seedTaskIDs []string,
+	actorTaskID, reason string,
+	now int64,
+) ([]string, []protocol.EventRecord, error) {
+	seeds := dedupeStrings(seedTaskIDs)
+	if len(seeds) == 0 {
+		return nil, nil, nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = fmt.Sprintf("predecessor task %s failed or cancelled", actorTaskID)
+	}
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
 
-			rows, err := tx.QueryContext(ctx, `
-				SELECT edge_id, to_task_id
-				FROM wakeup_edges
-				WHERE from_task_id = ? AND kind = 'pipeline' AND state = 'active'
-			`, curr)
-			if err != nil {
-				return err
-			}
-			type edgeTarget struct {
-				edgeID string
-				toID   string
-			}
-			var targets []edgeTarget
-			for rows.Next() {
-				var et edgeTarget
-				if err := rows.Scan(&et.edgeID, &et.toID); err != nil {
-					rows.Close()
-					return err
-				}
-				targets = append(targets, et)
-			}
-			if err := rows.Err(); err != nil {
+	// Cancel active incoming pipeline edges targeting any seed task.
+	ph := sqlPlaceholders(len(seeds))
+	inArgs := append([]any{now}, toAnySlice(seeds)...)
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
+		WHERE to_task_id IN (%s) AND kind = 'pipeline' AND state = 'active'
+	`, ph), inArgs...); err != nil {
+		return nil, nil, err
+	}
+
+	seedSet := make(map[string]bool, len(seeds))
+	visited := make(map[string]bool, len(seeds))
+	queue := make([]string, 0, len(seeds))
+	for _, id := range seeds {
+		seedSet[id] = true
+		visited[id] = true
+		queue = append(queue, id)
+	}
+
+	var cancelledIDs []string
+	var events []protocol.EventRecord
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+
+		rows, err := tx.QueryContext(ctx, `
+			SELECT edge_id, to_task_id
+			FROM wakeup_edges
+			WHERE from_task_id = ? AND kind = 'pipeline' AND state = 'active'
+		`, curr)
+		if err != nil {
+			return nil, nil, err
+		}
+		type edgeTarget struct {
+			edgeID string
+			toID   string
+		}
+		var targets []edgeTarget
+		for rows.Next() {
+			var et edgeTarget
+			if err := rows.Scan(&et.edgeID, &et.toID); err != nil {
 				rows.Close()
-				return err
+				return nil, nil, err
 			}
+			targets = append(targets, et)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
+			return nil, nil, err
+		}
+		rows.Close()
 
-			for _, et := range targets {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
-					WHERE edge_id = ? AND state = 'active'
-				`, now, et.edgeID); err != nil {
-					return err
-				}
+		for _, et := range targets {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
+				WHERE edge_id = ? AND state = 'active'
+			`, now, et.edgeID); err != nil {
+				return nil, nil, err
+			}
 
+			if !seedSet[et.toID] {
 				var projectID, stateStr string
 				var activeAtt sql.NullString
 				var archivedAt sql.NullInt64
@@ -333,45 +656,193 @@ func (s *Store) CancelDownstreamPipelineTasks(ctx context.Context, failedTaskID,
 				if qErr == nil && !archivedAt.Valid && stateStr == string(protocol.TaskStateQueued) && (!activeAtt.Valid || activeAtt.String == "") {
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE tasks
-						SET state = 'cancelled', waiting_reason = ?, version = version + 1, updated_at = ?
+						SET state = 'cancelled', waiting_reason = ?, pending_queue_drain = 0, pending_steer_input_id = NULL,
+						    version = version + 1, updated_at = ?
 						WHERE task_id = ? AND state = 'queued' AND active_attempt_id IS NULL
 					`, reason, now, et.toID); err != nil {
-						return err
+						return nil, nil, err
+					}
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE task_review_gates
+						SET state = 'cancelled', pending_step = '', last_verdict_summary = ?, updated_at = ?
+						WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
+					`, truncateRunes(reason, 2000), now, et.toID); err != nil {
+						return nil, nil, err
+					}
+					if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{et.toID}, "", reason, now); err != nil {
+						return nil, nil, err
 					}
 					ev, err := insertEventTx(ctx, tx, eventInsert{
 						StreamID:   "task:" + et.toID,
 						ProjectID:  projectID,
 						TaskID:     et.toID,
 						ActorKind:  protocol.ActorSystem,
-						ActorID:    "pipeline:" + failedTaskID,
+						ActorID:    "pipeline:" + actorTaskID,
 						Kind:       protocol.EventTaskCancelled,
 						Visibility: protocol.VisibilityTimeline,
 						Payload: map[string]any{
 							"reason":            reason,
-							"predecessorTaskId": failedTaskID,
+							"predecessorTaskId": actorTaskID,
 						},
 						CreatedAt: now,
 					})
 					if err != nil {
-						return err
+						return nil, nil, err
 					}
 					events = append(events, ev)
 					cancelledIDs = append(cancelledIDs, et.toID)
 				}
+			}
 
-				if !visited[et.toID] {
-					visited[et.toID] = true
-					queue = append(queue, et.toID)
-				}
+			if !visited[et.toID] {
+				visited[et.toID] = true
+				queue = append(queue, et.toID)
 			}
 		}
-		return nil
-	})
-	return cancelledIDs, events, err
+	}
+	return cancelledIDs, events, nil
+}
+
+// closeReviewGatesOnTasksRemovedTx updates task_review_gates when taskIDs are cancelled, archived,
+// or deleted. Workers (and parents when includeParent=true) transition unfinished gates to 'cancelled';
+// if a paired Reviewer is removed while the gate is 'active'/'revising', reviewer_task_id is cleared
+// so the next round spawns a fresh Reviewer without bypassing review; if 'in_review', the gate is
+// escalated, its worker's parent notification backoff is cleared, and the escalated worker IDs are
+// returned so callers can cascade-cancel their downstream pipelines.
+func closeReviewGatesOnTasksRemovedTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	taskIDs []string,
+	includeParent bool,
+	reason string,
+	now int64,
+) ([]string, error) {
+	ids := dedupeStrings(taskIDs)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
+	reason = truncateRunes(strings.TrimSpace(reason), 2000)
+	ph := sqlPlaceholders(len(ids))
+	idArgs := toAnySlice(ids)
+
+	// 1. Cancel unfinished gates owned by removed workers (or removed parents).
+	if includeParent {
+		args := make([]any, 0, len(ids)*2+2)
+		args = append(args, reason, now)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE task_review_gates
+			SET state = 'cancelled', pending_step = '', last_verdict_summary = ?, updated_at = ?
+			WHERE (worker_task_id IN (%s) OR parent_task_id IN (%s))
+			  AND state IN ('active', 'in_review', 'revising')
+		`, ph, ph), args...); err != nil {
+			return nil, err
+		}
+	} else {
+		args := make([]any, 0, len(ids)+2)
+		args = append(args, reason, now)
+		args = append(args, idArgs...)
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE task_review_gates
+			SET state = 'cancelled', pending_step = '', last_verdict_summary = ?, updated_at = ?
+			WHERE worker_task_id IN (%s)
+			  AND state IN ('active', 'in_review', 'revising')
+		`, ph), args...); err != nil {
+			return nil, err
+		}
+	}
+
+	// 2. Handle gates where one of the removed tasks was the paired Reviewer (worker still alive).
+	var reviewerRows *sql.Rows
+	var err error
+	if includeParent {
+		args := make([]any, 0, len(ids)*3)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		reviewerRows, err = tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT worker_task_id, state
+			FROM task_review_gates
+			WHERE reviewer_task_id IN (%s)
+			  AND worker_task_id NOT IN (%s)
+			  AND parent_task_id NOT IN (%s)
+			  AND state IN ('active', 'in_review', 'revising')
+		`, ph, ph, ph), args...)
+	} else {
+		args := make([]any, 0, len(ids)*2)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		reviewerRows, err = tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT worker_task_id, state
+			FROM task_review_gates
+			WHERE reviewer_task_id IN (%s)
+			  AND worker_task_id NOT IN (%s)
+			  AND state IN ('active', 'in_review', 'revising')
+		`, ph, ph), args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	type revGateRef struct {
+		workerID string
+		state    string
+	}
+	var affected []revGateRef
+	for reviewerRows.Next() {
+		var r revGateRef
+		if err := reviewerRows.Scan(&r.workerID, &r.state); err != nil {
+			reviewerRows.Close()
+			return nil, err
+		}
+		affected = append(affected, r)
+	}
+	if err := reviewerRows.Err(); err != nil {
+		reviewerRows.Close()
+		return nil, err
+	}
+	reviewerRows.Close()
+
+	var escalatedWorkers []string
+	for _, r := range affected {
+		if r.state == "in_review" {
+			escSummary := reason
+			if escSummary == "" {
+				escSummary = "reviewer task was cancelled, archived, or deleted during review"
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET state = 'escalated', pending_step = '', reviewer_task_id = '',
+				    last_verdict_summary = ?, updated_at = ?
+				WHERE worker_task_id = ? AND state = 'in_review'
+			`, escSummary, now, r.workerID); err != nil {
+				return nil, err
+			}
+			if err := resetChildTaskNotificationBackoffTx(ctx, tx, r.workerID); err != nil {
+				return nil, err
+			}
+			escalatedWorkers = append(escalatedWorkers, r.workerID)
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET reviewer_task_id = '', updated_at = ?
+				WHERE worker_task_id = ? AND state IN ('active', 'revising')
+			`, now, r.workerID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return escalatedWorkers, nil
 }
 
 // StartQueuedPipelineChildParams configures starting a queued downstream pipeline child task.
 type StartQueuedPipelineChildParams struct {
+	EdgeID           string
+	PredTaskID       string
+	PredAttemptID    string
 	TaskID           string
 	MachineID        string
 	Adapter          protocol.Adapter
@@ -398,7 +869,8 @@ type StartQueuedPipelineChildResult struct {
 }
 
 // StartQueuedPipelineChild atomically creates attempt #1 for a queued pipeline child task that has
-// no active attempt and no prior attempts.
+// no active attempt and no prior attempts, marks the pipeline edge 'fired', and skips the
+// predecessor's pending parent notification in ONE BEGIN IMMEDIATE transaction.
 func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipelineChildParams) (StartQueuedPipelineChildResult, error) {
 	var res StartQueuedPipelineChildResult
 	now := time.Now().UnixMilli()
@@ -408,8 +880,35 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 	if p.ActorID == "" {
 		p.ActorID = "pipeline"
 	}
+	edgeID := strings.TrimSpace(p.EdgeID)
+	predTaskID := strings.TrimSpace(p.PredTaskID)
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if edgeID != "" {
+			var edgeState string
+			if err := tx.QueryRowContext(ctx, `SELECT state FROM wakeup_edges WHERE edge_id = ?`, edgeID).Scan(&edgeState); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			if edgeState != "active" {
+				return nil
+			}
+		}
+		if predTaskID != "" {
+			var lockedGates int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM task_review_gates
+				WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
+			`, predTaskID).Scan(&lockedGates); err != nil {
+				return err
+			}
+			if lockedGates > 0 {
+				return nil
+			}
+		}
+
 		var projectID, stateStr, prefAdapter, desiredCfgJSON, reqResJSON string
 		var activeAtt, partID, locID sql.NullString
 		var archivedAt sql.NullInt64
@@ -422,11 +921,21 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 			&reqResJSON, &partID, &locID, &archivedAt,
 		); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
+				if edgeID != "" {
+					_, _ = tx.ExecContext(ctx, `UPDATE wakeup_edges SET state = 'cancelled', fired_at = ? WHERE edge_id = ? AND state = 'active'`, now, edgeID)
+				}
+				return nil
 			}
 			return err
 		}
 		if archivedAt.Valid || stateStr != string(protocol.TaskStateQueued) || (activeAtt.Valid && activeAtt.String != "") {
+			if edgeID != "" {
+				settleState := "cancelled"
+				if !archivedAt.Valid && activeAtt.Valid && activeAtt.String != "" {
+					settleState = "fired"
+				}
+				_, _ = tx.ExecContext(ctx, `UPDATE wakeup_edges SET state = ?, fired_at = ? WHERE edge_id = ? AND state = 'active'`, settleState, now, edgeID)
+			}
 			return nil
 		}
 		var existingAtts int
@@ -434,6 +943,9 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 			return err
 		}
 		if existingAtts > 0 {
+			if edgeID != "" {
+				_, _ = tx.ExecContext(ctx, `UPDATE wakeup_edges SET state = 'fired', fired_at = ? WHERE edge_id = ? AND state = 'active'`, now, edgeID)
+			}
 			return nil
 		}
 
@@ -490,6 +1002,23 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 		if err != nil {
 			return err
 		}
+		if edgeID != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wakeup_edges SET state = 'fired', fired_at = ?
+				WHERE edge_id = ? AND state = 'active'
+			`, now, edgeID); err != nil {
+				return err
+			}
+		}
+		if predTaskID != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE child_parent_notifications
+				SET status = 'skipped', last_error = ?, delivered_at = ?
+				WHERE child_task_id = ? AND status = 'pending'
+			`, fmt.Sprintf("handed off to downstream pipeline task %s", p.TaskID), now, predTaskID); err != nil {
+				return err
+			}
+		}
 		task, err := loadTaskSummaryTx(ctx, tx, p.TaskID)
 		if err != nil {
 			return err
@@ -498,6 +1027,134 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 		res.Task = task
 		res.Attempt = &att
 		res.Events = append(res.Events, evAtt)
+		return nil
+	})
+	return res, err
+}
+
+// FailQueuedPipelineChildResult summarizes atomic failure settlement of an unstarted pipeline child.
+type FailQueuedPipelineChildResult struct {
+	Transitioned           bool
+	ParentTaskID           string
+	NotifyParent           bool
+	PredHasPendingNotif    bool
+	CancelledDownstreamIDs []string
+	Events                 []protocol.EventRecord
+}
+
+// FailQueuedPipelineChild atomically settles a queued downstream pipeline child that cannot be
+// started (e.g. route failure / forbidden adapter): cancels the incoming pipeline edge, marks B
+// as failed, escalates B's review gate, cascades B's downstream pipeline chain, and unblocks
+// parent notification so B is never stranded in queued without an attempt.
+func (s *Store) FailQueuedPipelineChild(ctx context.Context, edgeID, predTaskID, childTaskID, reason string) (FailQueuedPipelineChildResult, error) {
+	var res FailQueuedPipelineChildResult
+	edgeID = strings.TrimSpace(edgeID)
+	predTaskID = strings.TrimSpace(predTaskID)
+	childTaskID = strings.TrimSpace(childTaskID)
+	reason = truncateRunes(strings.TrimSpace(reason), 1000)
+	if reason == "" {
+		reason = "downstream pipeline child failed to start"
+	}
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if edgeID != "" {
+			var edgeState string
+			if err := tx.QueryRowContext(ctx, `SELECT state FROM wakeup_edges WHERE edge_id = ?`, edgeID).Scan(&edgeState); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			if edgeState != "active" {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
+				WHERE edge_id = ? AND state = 'active'
+			`, now, edgeID); err != nil {
+				return err
+			}
+		}
+
+		var projectID, stateStr string
+		var parentID, activeAtt sql.NullString
+		var archivedAt sql.NullInt64
+		var notifyParent int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT project_id, parent_task_id, notify_parent_on_finish, state, active_attempt_id, archived_at
+			FROM tasks WHERE task_id = ?
+		`, childTaskID).Scan(&projectID, &parentID, &notifyParent, &stateStr, &activeAtt, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if parentID.Valid {
+			res.ParentTaskID = strings.TrimSpace(parentID.String)
+		}
+		res.NotifyParent = notifyParent != 0
+
+		if !archivedAt.Valid && stateStr == string(protocol.TaskStateQueued) && (!activeAtt.Valid || activeAtt.String == "") {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET state = 'failed', waiting_reason = ?, pending_queue_drain = 0, pending_steer_input_id = NULL,
+				    version = version + 1, updated_at = ?
+				WHERE task_id = ? AND state = 'queued' AND active_attempt_id IS NULL
+			`, reason, now, childTaskID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET state = 'escalated', pending_step = '', last_verdict_summary = ?, updated_at = ?
+				WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
+			`, reason, now, childTaskID); err != nil {
+				return err
+			}
+			evFail, err := insertEventTx(ctx, tx, eventInsert{
+				StreamID:   "task:" + childTaskID,
+				ProjectID:  projectID,
+				TaskID:     childTaskID,
+				ActorKind:  protocol.ActorSystem,
+				ActorID:    "pipeline:" + predTaskID,
+				Kind:       protocol.EventTaskStateChanged,
+				Visibility: protocol.VisibilityTimeline,
+				Payload: map[string]any{
+					"state":  protocol.TaskStateFailed,
+					"reason": reason,
+				},
+				CreatedAt: now,
+			})
+			if err != nil {
+				return err
+			}
+			res.Events = append(res.Events, evFail)
+
+			cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(
+				ctx, tx, []string{childTaskID}, childTaskID,
+				fmt.Sprintf("predecessor task %s failed to start: %s", childTaskID, reason), now,
+			)
+			if err != nil {
+				return err
+			}
+			res.CancelledDownstreamIDs = cascadedIDs
+			res.Events = append(res.Events, cascadeEvs...)
+			res.Transitioned = true
+		}
+
+		if predTaskID != "" {
+			var pendingCount int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM child_parent_notifications
+				WHERE child_task_id = ? AND status = 'pending'
+			`, predTaskID).Scan(&pendingCount); err != nil {
+				return err
+			}
+			res.PredHasPendingNotif = pendingCount > 0
+			if res.PredHasPendingNotif {
+				_ = resetChildTaskNotificationBackoffTx(ctx, tx, predTaskID)
+			}
+		}
 		return nil
 	})
 	return res, err
@@ -664,6 +1321,7 @@ type TaskReviewGateRecord struct {
 	MaxRounds          int              `json:"max_rounds"`
 	CurrentRound       int              `json:"current_round"`
 	State              string           `json:"state"`
+	PendingStep        string           `json:"pending_step,omitempty"`
 	LastVerdictSummary string           `json:"last_verdict_summary,omitempty"`
 	UpdatedAt          int64            `json:"updated_at"`
 }
@@ -674,7 +1332,7 @@ func scanReviewGateRow(scanner interface{ Scan(...any) error }) (TaskReviewGateR
 	err := scanner.Scan(
 		&g.WorkerTaskID, &g.ParentTaskID, &g.ReviewerTaskID, &adp,
 		&g.DesiredConfigJSON, &g.Rubric, &g.MaxRounds, &g.CurrentRound,
-		&g.State, &g.LastVerdictSummary, &g.UpdatedAt,
+		&g.State, &g.PendingStep, &g.LastVerdictSummary, &g.UpdatedAt,
 	)
 	if err != nil {
 		return g, err
@@ -691,7 +1349,7 @@ func (s *Store) GetReviewGateByWorker(ctx context.Context, workerTaskID string) 
 		row := tx.QueryRowContext(ctx, `
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
 			       desired_config_json, rubric, max_rounds, current_round,
-			       state, last_verdict_summary, updated_at
+			       state, pending_step, last_verdict_summary, updated_at
 			FROM task_review_gates
 			WHERE worker_task_id = ?
 		`, strings.TrimSpace(workerTaskID))
@@ -721,7 +1379,7 @@ func (s *Store) GetReviewGateByReviewer(ctx context.Context, reviewerTaskID stri
 		row := tx.QueryRowContext(ctx, `
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
 			       desired_config_json, rubric, max_rounds, current_round,
-			       state, last_verdict_summary, updated_at
+			       state, pending_step, last_verdict_summary, updated_at
 			FROM task_review_gates
 			WHERE reviewer_task_id = ?
 			LIMIT 1
@@ -740,8 +1398,37 @@ func (s *Store) GetReviewGateByReviewer(ctx context.Context, reviewerTaskID stri
 	return out, found, err
 }
 
-// BeginReviewGateRound atomically transitions a worker's review gate from active/revising to in_review
-// and increments current_round. Returns (gate, transitioned, err).
+// ListPendingStepReviewGates returns active in_review/revising gates whose next attempt
+// creation was interrupted before completion (pending_step != '').
+func (s *Store) ListPendingStepReviewGates(ctx context.Context) ([]TaskReviewGateRecord, error) {
+	out := []TaskReviewGateRecord{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
+			       desired_config_json, rubric, max_rounds, current_round,
+			       state, pending_step, last_verdict_summary, updated_at
+			FROM task_review_gates
+			WHERE pending_step != '' AND state IN ('in_review', 'revising')
+			ORDER BY updated_at ASC
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			g, err := scanReviewGateRow(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, g)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// BeginReviewGateRound atomically transitions a worker's review gate from active/revising to in_review,
+// increments current_round, and records pending_step='spawn_or_wake_reviewer' for crash recovery.
 func (s *Store) BeginReviewGateRound(ctx context.Context, workerTaskID string) (TaskReviewGateRecord, bool, error) {
 	var out TaskReviewGateRecord
 	var transitioned bool
@@ -749,7 +1436,8 @@ func (s *Store) BeginReviewGateRound(ctx context.Context, workerTaskID string) (
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE task_review_gates
-			SET state = 'in_review', current_round = current_round + 1, updated_at = ?
+			SET state = 'in_review', current_round = current_round + 1,
+			    pending_step = 'spawn_or_wake_reviewer', updated_at = ?
 			WHERE worker_task_id = ? AND state IN ('active', 'revising')
 		`, now, strings.TrimSpace(workerTaskID))
 		if err != nil {
@@ -765,7 +1453,7 @@ func (s *Store) BeginReviewGateRound(ctx context.Context, workerTaskID string) (
 		row := tx.QueryRowContext(ctx, `
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
 			       desired_config_json, rubric, max_rounds, current_round,
-			       state, last_verdict_summary, updated_at
+			       state, pending_step, last_verdict_summary, updated_at
 			FROM task_review_gates WHERE worker_task_id = ?
 		`, strings.TrimSpace(workerTaskID))
 		g, err := scanReviewGateRow(row)
@@ -792,22 +1480,43 @@ func (s *Store) BindReviewGateReviewer(ctx context.Context, workerTaskID, review
 	})
 }
 
-// MarkReviewGateApproved atomically transitions workerTaskID's review gate from in_review to approved.
-func (s *Store) MarkReviewGateApproved(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, error) {
-	return s.transitionReviewGate(ctx, workerTaskID, []string{"in_review"}, "approved", verdictSummary)
+// ClearReviewGateReviewer clears a stale reviewer_task_id on workerTaskID's review gate
+// (for example when a previously bound Reviewer was archived or deleted before the next round).
+func (s *Store) ClearReviewGateReviewer(ctx context.Context, workerTaskID string) error {
+	now := time.Now().UnixMilli()
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE task_review_gates
+			SET reviewer_task_id = '', updated_at = ?
+			WHERE worker_task_id = ?
+		`, now, strings.TrimSpace(workerTaskID))
+		return err
+	})
 }
 
-// MarkReviewGateRevising atomically transitions workerTaskID's review gate from in_review to revising.
+// MarkReviewGateApproved atomically transitions workerTaskID's review gate from in_review to approved.
+func (s *Store) MarkReviewGateApproved(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, error) {
+	return s.transitionReviewGate(ctx, workerTaskID, []string{"in_review"}, "approved", "", verdictSummary, true)
+}
+
+// MarkReviewGateRevising atomically transitions workerTaskID's review gate from in_review to revising
+// and records pending_step='wake_worker_revise' for crash recovery.
 func (s *Store) MarkReviewGateRevising(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, error) {
-	return s.transitionReviewGate(ctx, workerTaskID, []string{"in_review"}, "revising", verdictSummary)
+	return s.transitionReviewGate(ctx, workerTaskID, []string{"in_review"}, "revising", "wake_worker_revise", verdictSummary, false)
 }
 
 // MarkReviewGateEscalated atomically transitions workerTaskID's review gate from any active state to escalated.
 func (s *Store) MarkReviewGateEscalated(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, error) {
-	return s.transitionReviewGate(ctx, workerTaskID, []string{"active", "in_review", "revising"}, "escalated", verdictSummary)
+	return s.transitionReviewGate(ctx, workerTaskID, []string{"active", "in_review", "revising"}, "escalated", "", verdictSummary, true)
 }
 
-func (s *Store) transitionReviewGate(ctx context.Context, workerTaskID string, fromStates []string, toState, verdictSummary string) (TaskReviewGateRecord, bool, error) {
+func (s *Store) transitionReviewGate(
+	ctx context.Context,
+	workerTaskID string,
+	fromStates []string,
+	toState, pendingStep, verdictSummary string,
+	resetNotifBackoff bool,
+) (TaskReviewGateRecord, bool, error) {
 	var out TaskReviewGateRecord
 	var transitioned bool
 	now := time.Now().UnixMilli()
@@ -815,8 +1524,8 @@ func (s *Store) transitionReviewGate(ctx context.Context, workerTaskID string, f
 	verdictSummary = truncateRunes(verdictSummary, 2000)
 
 	placeholders := make([]string, len(fromStates))
-	args := make([]any, 0, len(fromStates)+4)
-	args = append(args, toState, verdictSummary, now, workerTaskID)
+	args := make([]any, 0, len(fromStates)+5)
+	args = append(args, toState, pendingStep, verdictSummary, now, workerTaskID)
 	for i, st := range fromStates {
 		placeholders[i] = "?"
 		args = append(args, st)
@@ -825,7 +1534,7 @@ func (s *Store) transitionReviewGate(ctx context.Context, workerTaskID string, f
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, fmt.Sprintf(`
 			UPDATE task_review_gates
-			SET state = ?, last_verdict_summary = ?, updated_at = ?
+			SET state = ?, pending_step = ?, last_verdict_summary = ?, updated_at = ?
 			WHERE worker_task_id = ? AND state IN (%s)
 		`, strings.Join(placeholders, ",")), args...)
 		if err != nil {
@@ -838,10 +1547,13 @@ func (s *Store) transitionReviewGate(ctx context.Context, workerTaskID string, f
 		if n == 0 {
 			return nil
 		}
+		if resetNotifBackoff {
+			_ = resetChildTaskNotificationBackoffTx(ctx, tx, workerTaskID)
+		}
 		row := tx.QueryRowContext(ctx, `
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
 			       desired_config_json, rubric, max_rounds, current_round,
-			       state, last_verdict_summary, updated_at
+			       state, pending_step, last_verdict_summary, updated_at
 			FROM task_review_gates WHERE worker_task_id = ?
 		`, workerTaskID)
 		g, err := scanReviewGateRow(row)

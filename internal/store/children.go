@@ -40,10 +40,11 @@ type ChildResultContext struct {
 	FilesChanged         int
 	Insertions           int
 	Deletions            int
-	ReviewGateState      string
-	ReviewerTaskID       string
-	ReviewRound          int
-	ReviewVerdictSummary string
+	ReviewGateState       string
+	ReviewerTaskID        string
+	ReviewRound           int
+	ReviewVerdictSummary  string
+	FailedDownstreamNotes []string
 }
 
 func truncateRunes(s string, max int) string {
@@ -266,7 +267,7 @@ func loadChildCurrentStepTx(ctx context.Context, tx *sql.Tx, taskID string) stri
 	return ""
 }
 
-func loadAttemptAssistantReplyTx(ctx context.Context, tx *sql.Tx, attemptID string, maxRunes int) string {
+func loadAttemptAssistantReplyFullTx(ctx context.Context, tx *sql.Tx, attemptID string) string {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT payload_json
 		FROM events
@@ -295,7 +296,11 @@ func loadAttemptAssistantReplyTx(ctx context.Context, tx *sql.Tx, attemptID stri
 			sb.WriteString(text)
 		}
 	}
-	return truncateRunes(sb.String(), maxRunes)
+	return strings.TrimSpace(sb.String())
+}
+
+func loadAttemptAssistantReplyTx(ctx context.Context, tx *sql.Tx, attemptID string, maxRunes int) string {
+	return truncateRunes(loadAttemptAssistantReplyFullTx(ctx, tx, attemptID), maxRunes)
 }
 
 func loadParentTaskRefTx(ctx context.Context, tx *sql.Tx, parentTaskID string) (*protocol.ParentTaskRef, error) {
@@ -481,77 +486,119 @@ func countAttemptDistinctToolsTx(ctx context.Context, tx *sql.Tx, attemptID stri
 func (s *Store) GetAttemptChildResultContext(ctx context.Context, childTaskID, attemptID string) (ChildResultContext, error) {
 	var out ChildResultContext
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		var parentID, role sql.NullString
-		if err := tx.QueryRowContext(ctx, `
-			SELECT task_id, parent_task_id, project_id, title, delegated_role
-			FROM tasks WHERE task_id = ?
-		`, childTaskID).Scan(&out.ChildTaskID, &parentID, &out.ChildProjectID, &out.ChildTitle, &role); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: task %s", ErrNotFound, childTaskID)
-			}
-			return err
-		}
-		if parentID.Valid {
-			out.ParentTaskID = parentID.String
-		}
-		if role.Valid {
-			out.ChildRole = role.String
-		}
-
-		var stateStr string
-		var errDetail, outDlv, fcJSON sql.NullString
-		if err := tx.QueryRowContext(ctx, `
-			SELECT attempt_id, state, error_detail, output_delivery_id, folder_changes_json
-			FROM attempts WHERE attempt_id = ? AND task_id = ?
-		`, attemptID, childTaskID).Scan(&out.AttemptID, &stateStr, &errDetail, &outDlv, &fcJSON); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: attempt %s", ErrNotFound, attemptID)
-			}
-			return err
-		}
-		out.AttemptState = protocol.AttemptState(stateStr)
-		if errDetail.Valid {
-			out.ErrorDetail = errDetail.String
-		}
-		if outDlv.Valid {
-			out.DeliveryID = outDlv.String
-		}
-
-		out.Reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, transcriptReplyMaxRunes)
-		if out.DeliveryID != "" {
-			var dlvSummary, manifestJSON string
-			if err := tx.QueryRowContext(ctx, `SELECT summary, manifest_json FROM deliveries WHERE delivery_id = ?`, out.DeliveryID).Scan(&dlvSummary, &manifestJSON); err == nil {
-				out.DeliverySummary = strings.TrimSpace(dlvSummary)
-				var m protocol.DeliveryManifest
-				if json.Unmarshal([]byte(manifestJSON), &m) == nil {
-					out.FilesChanged = m.FilesChanged
-					out.Insertions = m.Insertions
-					out.Deletions = m.Deletions
-				}
-			}
-		} else if fcJSON.Valid && strings.TrimSpace(fcJSON.String) != "" {
-			var fc protocol.FolderChangesSummary
-			if json.Unmarshal([]byte(fcJSON.String), &fc) == nil && len(fc.Files) > 0 {
-				out.FilesChanged = len(fc.Files)
-				out.Insertions = fc.TotalAdds
-				out.Deletions = fc.TotalDels
-			}
-		}
-		var rgState, rgReviewer, rgVerdict string
-		var rgRound int
-		if gErr := tx.QueryRowContext(ctx, `
-			SELECT state, reviewer_task_id, current_round, last_verdict_summary
-			FROM task_review_gates
-			WHERE worker_task_id = ?
-		`, childTaskID).Scan(&rgState, &rgReviewer, &rgRound, &rgVerdict); gErr == nil {
-			out.ReviewGateState = rgState
-			out.ReviewerTaskID = rgReviewer
-			out.ReviewRound = rgRound
-			out.ReviewVerdictSummary = rgVerdict
-		}
-		return nil
+		var err error
+		out, err = loadAttemptChildResultContextTx(ctx, tx, childTaskID, attemptID)
+		return err
 	})
 	return out, err
+}
+
+func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskID, attemptID string) (ChildResultContext, error) {
+	var out ChildResultContext
+	var parentID, role sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT task_id, parent_task_id, project_id, title, delegated_role
+		FROM tasks WHERE task_id = ?
+	`, childTaskID).Scan(&out.ChildTaskID, &parentID, &out.ChildProjectID, &out.ChildTitle, &role); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, fmt.Errorf("%w: task %s", ErrNotFound, childTaskID)
+		}
+		return out, err
+	}
+	if parentID.Valid {
+		out.ParentTaskID = parentID.String
+	}
+	if role.Valid {
+		out.ChildRole = role.String
+	}
+
+	var stateStr string
+	var errDetail, outDlv, fcJSON sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT attempt_id, state, error_detail, output_delivery_id, folder_changes_json
+		FROM attempts WHERE attempt_id = ? AND task_id = ?
+	`, attemptID, childTaskID).Scan(&out.AttemptID, &stateStr, &errDetail, &outDlv, &fcJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, fmt.Errorf("%w: attempt %s", ErrNotFound, attemptID)
+		}
+		return out, err
+	}
+	out.AttemptState = protocol.AttemptState(stateStr)
+	if errDetail.Valid {
+		out.ErrorDetail = errDetail.String
+	}
+	if outDlv.Valid {
+		out.DeliveryID = outDlv.String
+	}
+
+	out.Reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, transcriptReplyMaxRunes)
+	if out.DeliveryID != "" {
+		var dlvSummary, manifestJSON string
+		if err := tx.QueryRowContext(ctx, `SELECT summary, manifest_json FROM deliveries WHERE delivery_id = ?`, out.DeliveryID).Scan(&dlvSummary, &manifestJSON); err == nil {
+			out.DeliverySummary = strings.TrimSpace(dlvSummary)
+			var m protocol.DeliveryManifest
+			if json.Unmarshal([]byte(manifestJSON), &m) == nil {
+				out.FilesChanged = m.FilesChanged
+				out.Insertions = m.Insertions
+				out.Deletions = m.Deletions
+			}
+		}
+	} else if fcJSON.Valid && strings.TrimSpace(fcJSON.String) != "" {
+		var fc protocol.FolderChangesSummary
+		if json.Unmarshal([]byte(fcJSON.String), &fc) == nil && len(fc.Files) > 0 {
+			out.FilesChanged = len(fc.Files)
+			out.Insertions = fc.TotalAdds
+			out.Deletions = fc.TotalDels
+		}
+	}
+	var rgState, rgReviewer, rgVerdict string
+	var rgRound int
+	if gErr := tx.QueryRowContext(ctx, `
+		SELECT state, reviewer_task_id, current_round, last_verdict_summary
+		FROM task_review_gates
+		WHERE worker_task_id = ?
+	`, childTaskID).Scan(&rgState, &rgReviewer, &rgRound, &rgVerdict); gErr == nil {
+		out.ReviewGateState = rgState
+		out.ReviewerTaskID = rgReviewer
+		out.ReviewRound = rgRound
+		out.ReviewVerdictSummary = rgVerdict
+	}
+
+	dsRows, dsErr := tx.QueryContext(ctx, `
+		SELECT task_id, title, COALESCE(waiting_reason, '')
+		FROM tasks
+		WHERE after_task_id = ?
+		  AND state = 'failed'
+		  AND (active_attempt_id IS NULL OR active_attempt_id = '')
+		  AND archived_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.task_id = tasks.task_id)
+		ORDER BY created_at ASC
+	`, childTaskID)
+	if dsErr == nil {
+		for dsRows.Next() {
+			var dsID, dsTitle, dsReason string
+			if err := dsRows.Scan(&dsID, &dsTitle, &dsReason); err != nil {
+				break
+			}
+			dsReason = strings.TrimSpace(dsReason)
+			if dsReason == "" {
+				dsReason = "routing or startup failed"
+			}
+			out.FailedDownstreamNotes = append(out.FailedDownstreamNotes, fmt.Sprintf("下游串行任务 %s（%s）未能启动：%s", dsID, dsTitle, dsReason))
+		}
+		dsRows.Close()
+	}
+	return out, nil
+}
+
+// GetAttemptFullAssistantReply returns the complete untruncated assistant reply text emitted on attemptID.
+func (s *Store) GetAttemptFullAssistantReply(ctx context.Context, attemptID string) (string, error) {
+	var reply string
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		reply = loadAttemptAssistantReplyFullTx(ctx, tx, attemptID)
+		return nil
+	})
+	return reply, err
 }
 
 // GetAttemptAssistantReply returns the bounded assistant reply text emitted on attemptID.
@@ -1109,36 +1156,89 @@ func (s *Store) MarkChildParentNotificationsSkippedByTask(ctx context.Context, c
 // and applies bounded exponential backoff (2s -> 4s -> 8s -> 16s -> 30s) so blocked parents do not
 // spin or starve other parents.
 func (s *Store) RecordChildParentNotificationError(ctx context.Context, childAttemptID, errMsg string, nowMs int64) error {
+	return s.RecordChildParentNotificationsError(ctx, []string{childAttemptID}, errMsg, nowMs)
+}
+
+// RecordChildParentNotificationsError applies bounded exponential backoff atomically to every
+// pending child_parent_notifications row in childAttemptIDs (used for barrier batch deferral).
+func (s *Store) RecordChildParentNotificationsError(ctx context.Context, childAttemptIDs []string, errMsg string, nowMs int64) error {
+	ids := dedupeStrings(childAttemptIDs)
+	if len(ids) == 0 {
+		return nil
+	}
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
+	boundedErr := truncateRunes(errMsg, 500)
 	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var retryCount int
-		err := tx.QueryRowContext(ctx, `
-			SELECT retry_count FROM child_parent_notifications
-			WHERE child_attempt_id = ? AND status = 'pending'
-		`, childAttemptID).Scan(&retryCount)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+		for _, childAttemptID := range ids {
+			var retryCount int
+			err := tx.QueryRowContext(ctx, `
+				SELECT retry_count FROM child_parent_notifications
+				WHERE child_attempt_id = ? AND status = 'pending'
+			`, childAttemptID).Scan(&retryCount)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			nextRetryCount := retryCount + 1
+			delayMs := int64(2000)
+			for i := 1; i < nextRetryCount && delayMs < 30000; i++ {
+				delayMs *= 2
+			}
+			if delayMs > 30000 {
+				delayMs = 30000
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE child_parent_notifications
+				SET retry_count = ?, next_retry_at = ?, last_error = ?
+				WHERE child_attempt_id = ? AND status = 'pending'
+			`, nextRetryCount, nowMs+delayMs, boundedErr, childAttemptID); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
-		}
-		nextRetryCount := retryCount + 1
-		delayMs := int64(2000)
-		for i := 1; i < nextRetryCount && delayMs < 30000; i++ {
-			delayMs *= 2
-		}
-		if delayMs > 30000 {
-			delayMs = 30000
-		}
-		_, err = tx.ExecContext(ctx, `
-			UPDATE child_parent_notifications
-			SET retry_count = ?, next_retry_at = ?, last_error = ?
-			WHERE child_attempt_id = ? AND status = 'pending'
-		`, nextRetryCount, nowMs+delayMs, truncateRunes(errMsg, 500), childAttemptID)
-		return err
+		return nil
 	})
+}
+
+func skipChildParentNotificationsForTasksTx(ctx context.Context, tx *sql.Tx, taskIDs []string, excludeAttemptID, reason string, now int64) error {
+	ids := dedupeStrings(taskIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	ph := sqlPlaceholders(len(ids))
+	idArgs := toAnySlice(ids)
+	args := make([]any, 0, len(ids)*2+3)
+	args = append(args, reason, now)
+	args = append(args, idArgs...)
+	args = append(args, idArgs...)
+	exclClause := ""
+	if strings.TrimSpace(excludeAttemptID) != "" {
+		exclClause = " AND child_attempt_id != ?"
+		args = append(args, strings.TrimSpace(excludeAttemptID))
+	}
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE child_parent_notifications
+		SET status = 'skipped', last_error = ?, delivered_at = ?
+		WHERE status = 'pending'
+		  AND (child_task_id IN (%s) OR parent_task_id IN (%s))%s
+	`, ph, ph, exclClause), args...)
+	return err
+}
+
+func resetChildTaskNotificationBackoffTx(ctx context.Context, tx *sql.Tx, childTaskID string) error {
+	childTaskID = strings.TrimSpace(childTaskID)
+	if childTaskID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE child_parent_notifications
+		SET next_retry_at = 0
+		WHERE child_task_id = ? AND status = 'pending' AND next_retry_at > 0
+	`, childTaskID)
+	return err
 }
 
 func resetParentChildNotificationBackoffTx(ctx context.Context, tx *sql.Tx, parentTaskID string) error {

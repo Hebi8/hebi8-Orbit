@@ -85,6 +85,7 @@ type Server struct {
 	hebi8Mu                      sync.Mutex
 	hebi8BeforeCommitHook        func() error
 	childNotifMu                 sync.Mutex
+	dagMu                        sync.Mutex
 	deliveryLocks                *deliveryLocker
 	testHookMu                   sync.Mutex
 	removeFrozenDirFn            func(string) error

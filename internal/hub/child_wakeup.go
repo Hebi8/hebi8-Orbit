@@ -98,9 +98,7 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 				}
 			}
 		} else if ev.Kind == protocol.EventTaskCancelled {
-			if ev.AttemptID != "" {
-				triggerDrain = true
-			}
+			triggerDrain = true
 			key := ev.TaskID + ":" + ev.AttemptID + ":cancelled"
 			if !seenTerminal[key] {
 				seenTerminal[key] = true
@@ -134,6 +132,11 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		}
 
 		for _, tev := range terminalEvents {
+			if tev.State == protocol.AttemptCancelled && tev.AttemptID != "" {
+				if isCont, err := s.store.IsAttemptCancelledForContinuation(ctx, tev.TaskID, tev.AttemptID); err == nil && isCont {
+					continue
+				}
+			}
 			s.handleReviewGateOnAttemptFinished(ctx, tev)
 			s.handlePipelineEdgesOnAttemptFinished(ctx, tev)
 			s.handleDelegationEdgesOnAttemptFinished(ctx, tev)
@@ -249,6 +252,11 @@ func (s *Server) deliverOneChildNotification(
 	if err != nil {
 		_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, err.Error(), nowMs)
 		return childNotifDeferredError
+	}
+	if childTask.ArchivedAt != nil {
+		_ = s.store.MarkChildParentNotificationSkipped(ctx, item.ChildAttemptID, "child task archived")
+		handledAttempts[item.ChildAttemptID] = true
+		return childNotifDone
 	}
 
 	// Hold silently while this child has an unfinished review_gate or active outgoing pipeline edge.
@@ -403,7 +411,7 @@ func (s *Server) deliverBarrierBatchNotification(
 			}
 			return childNotifDone
 		}
-		_ = s.store.RecordChildParentNotificationError(ctx, attemptIDs[0], fErr.Error(), nowMs)
+		_ = s.store.RecordChildParentNotificationsError(ctx, attemptIDs, fErr.Error(), nowMs)
 		log.Printf("hub: deliver barrier batch (%s, %d items) -> parent %s deferred for retry (%s): %v", barrierGroup, len(attemptIDs), parentTaskID, code, fErr)
 		return childNotifDeferredError
 	}
@@ -474,6 +482,12 @@ func formatChildResultWakeMessage(rc store.ChildResultContext) string {
 	if strings.TrimSpace(rc.ReviewVerdictSummary) != "" && (rc.ReviewGateState == "approved" || rc.ReviewGateState == "escalated") {
 		fmt.Fprintf(&b, "- 审查意见: %s\n", truncateWakeSummary(rc.ReviewVerdictSummary, 800))
 	}
+	if len(rc.FailedDownstreamNotes) > 0 {
+		b.WriteString("- 下游串行流水线异常:\n")
+		for _, note := range rc.FailedDownstreamNotes {
+			fmt.Fprintf(&b, "  - %s\n", note)
+		}
+	}
 	reply := strings.TrimSpace(rc.Reply)
 	if reply == "" {
 		reply = strings.TrimSpace(rc.DeliverySummary)
@@ -515,6 +529,11 @@ func formatMergedBarrierWakeMessage(barrierGroup string, eval store.BarrierGroup
 		}
 		if strings.TrimSpace(rc.ReviewVerdictSummary) != "" && (rc.ReviewGateState == "approved" || rc.ReviewGateState == "escalated") {
 			fmt.Fprintf(&b, "- 审查意见: %s\n", truncateWakeSummary(rc.ReviewVerdictSummary, 400))
+		}
+		if len(rc.FailedDownstreamNotes) > 0 {
+			for _, note := range rc.FailedDownstreamNotes {
+				fmt.Fprintf(&b, "- 下游异常: %s\n", note)
+			}
 		}
 		reply := strings.TrimSpace(rc.Reply)
 		if reply == "" {

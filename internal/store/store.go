@@ -553,6 +553,63 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "wakeup_edges", "payload_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "wakeup_edges", "bus_delivered", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "wake_gates", "bus_delivered", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "pending_step", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	var rgDDL sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_review_gates'`).Scan(&rgDDL); err == nil && rgDDL.Valid && !strings.Contains(rgDDL.String, "'cancelled'") {
+		if _, err := tx.ExecContext(ctx, `
+			DROP TABLE IF EXISTS task_review_gates_v2_rebuild;
+			CREATE TABLE task_review_gates_v2_rebuild (
+				worker_task_id       TEXT PRIMARY KEY,
+				parent_task_id       TEXT NOT NULL,
+				reviewer_task_id     TEXT NOT NULL DEFAULT '',
+				adapter              TEXT NOT NULL,
+				desired_config_json  TEXT NOT NULL,
+				rubric               TEXT NOT NULL DEFAULT '',
+				max_rounds           INTEGER NOT NULL DEFAULT 2,
+				current_round        INTEGER NOT NULL DEFAULT 0,
+				state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated', 'cancelled')),
+				pending_step         TEXT NOT NULL DEFAULT '',
+				last_verdict_summary TEXT NOT NULL DEFAULT '',
+				updated_at           INTEGER NOT NULL
+			);
+			INSERT INTO task_review_gates_v2_rebuild (
+				worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
+				rubric, max_rounds, current_round, state, pending_step, last_verdict_summary, updated_at
+			)
+			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
+			       rubric, max_rounds, current_round, state, pending_step, last_verdict_summary, updated_at
+			FROM task_review_gates;
+			DROP TABLE task_review_gates;
+			ALTER TABLE task_review_gates_v2_rebuild RENAME TO task_review_gates;
+			CREATE INDEX IF NOT EXISTS idx_task_review_gates_parent
+				ON task_review_gates(parent_task_id, state);
+			CREATE INDEX IF NOT EXISTS idx_task_review_gates_reviewer
+				ON task_review_gates(reviewer_task_id) WHERE reviewer_task_id != '';
+		`); err != nil {
+			return fmt.Errorf("upgrade task_review_gates check constraint: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_wakeup_edges_undelivered
+			ON wakeup_edges(kind, state, bus_delivered)
+			WHERE kind = 'delegation' AND state = 'fired' AND bus_delivered = 0;
+		CREATE INDEX IF NOT EXISTS idx_task_review_gates_pending_step
+			ON task_review_gates(pending_step, state)
+			WHERE pending_step != '';
+		CREATE INDEX IF NOT EXISTS idx_wake_gates_undelivered
+			ON wake_gates(state, bus_delivered)
+			WHERE state = 'triggered' AND bus_delivered = 0;
+	`); err != nil {
+		return fmt.Errorf("ensure wave2 recovery indexes: %w", err)
+	}
 	var backfillMarker string
 	bfErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'post_v7_prompt_dispatched_backfill_v1'`).Scan(&backfillMarker)
 	if errors.Is(bfErr, sql.ErrNoRows) {

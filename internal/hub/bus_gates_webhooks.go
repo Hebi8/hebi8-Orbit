@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -54,10 +55,49 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 	if !s.bus.Enabled() {
 		return
 	}
-	targetMB, _, _, err := s.ensureRestBusMailboxIfTask(ctx, gate.TargetMailbox)
-	if err != nil || strings.TrimSpace(targetMB) == "" {
-		log.Printf("hub wake_gate: target mailbox %q unavailable for gate %s: %v", gate.TargetMailbox, gate.GateID, err)
+	rawTarget := strings.TrimSpace(gate.TargetMailbox)
+	if rawTarget == "" {
+		_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
 		return
+	}
+
+	var targetMB string
+	if taskID, isTask := parseTaskMailboxID(rawTarget); isTask {
+		t, err := s.store.GetTask(ctx, taskID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && (t.ArchivedAt != nil || t.State == protocol.TaskStateCancelled)) {
+			_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			return
+		}
+		if err != nil {
+			return
+		}
+		if err := s.bus.SyncTaskFromStoreErr(ctx, t.TaskID); err != nil {
+			log.Printf("hub wake_gate: sync task mailbox %s for gate %s failed (will retry): %v", t.TaskID, gate.GateID, err)
+			return
+		}
+		targetMB = taskMailboxID(t.TaskID)
+	} else if projID, isSpawn := parseSpawnMailboxID(rawTarget); isSpawn {
+		if projID == protocol.PAProjectID {
+			_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			return
+		}
+		if _, pErr := s.store.GetProject(ctx, projID); errors.Is(pErr, store.ErrNotFound) {
+			_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			return
+		} else if pErr != nil {
+			return
+		}
+		if _, st, _, sErr := s.ensureBusSpawnMailbox(ctx, projID); sErr != nil {
+			if st == http.StatusNotFound || st == http.StatusConflict || st == http.StatusBadRequest {
+				_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			} else {
+				log.Printf("hub wake_gate: ensure spawn mailbox %s for gate %s failed (will retry): %v", projID, gate.GateID, sErr)
+			}
+			return
+		}
+		targetMB = spawnMailboxID(projID)
+	} else {
+		targetMB = rawTarget
 	}
 
 	var sb strings.Builder
@@ -104,7 +144,28 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 		Meta:           metaRaw,
 		IdempotencyKey: "wake_gate:" + gate.GateID,
 	}); err != nil {
-		log.Printf("hub wake_gate: deliver gate %s -> %s failed: %v", gate.GateID, targetMB, err)
+		log.Printf("hub wake_gate: deliver gate %s -> %s failed (will retry): %v", gate.GateID, targetMB, err)
+		return
+	}
+	_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+}
+
+func (s *Server) retryUndeliveredWakeGates(ctx context.Context) {
+	if !s.bus.Enabled() {
+		return
+	}
+	gates, err := s.store.ListUndeliveredTriggeredWakeGates(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("hub wake_gate: ListUndeliveredTriggeredWakeGates failed: %v", err)
+		}
+		return
+	}
+	for _, g := range gates {
+		if ctx.Err() != nil {
+			return
+		}
+		s.deliverTriggeredWakeGate(ctx, g)
 	}
 }
 
@@ -371,6 +432,8 @@ func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, webhookMaxBodyBytes+1))
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_BODY", "failed to read webhook body")

@@ -1210,6 +1210,8 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 			}
 			// B9: Recover any durable pending_queue_drain tasks across Hub restarts.
 			s.drainPendingQueues(ctx)
+			// Recover interrupted Wave 2 pipeline handoffs, review-gate steps, and undelivered busd wakeups.
+			s.RecoverPendingWave2Work(ctx)
 			// P1 #5: Recover & retry any durable pending child_parent_notifications across restarts / transient errors.
 			s.ProcessPendingChildNotifications(ctx)
 		}

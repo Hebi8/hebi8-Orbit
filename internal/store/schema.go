@@ -677,6 +677,7 @@ CREATE TABLE IF NOT EXISTS wakeup_edges (
   forward_delivery INTEGER NOT NULL DEFAULT 0,
   payload_json     TEXT NOT NULL DEFAULT '{}',
   state            TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'fired', 'cancelled')),
+  bus_delivered    INTEGER NOT NULL DEFAULT 0,
   created_at       INTEGER NOT NULL,
   fired_at         INTEGER
 );
@@ -685,6 +686,9 @@ CREATE INDEX IF NOT EXISTS idx_wakeup_edges_from_state
   ON wakeup_edges(from_task_id, state, kind);
 CREATE INDEX IF NOT EXISTS idx_wakeup_edges_to_state
   ON wakeup_edges(to_task_id, state, kind);
+CREATE INDEX IF NOT EXISTS idx_wakeup_edges_undelivered
+  ON wakeup_edges(kind, state, bus_delivered)
+  WHERE kind = 'delegation' AND state = 'fired' AND bus_delivered = 0;
 
 CREATE TABLE IF NOT EXISTS task_review_gates (
   worker_task_id       TEXT PRIMARY KEY,
@@ -695,7 +699,8 @@ CREATE TABLE IF NOT EXISTS task_review_gates (
   rubric               TEXT NOT NULL DEFAULT '',
   max_rounds           INTEGER NOT NULL DEFAULT 2,
   current_round        INTEGER NOT NULL DEFAULT 0,
-  state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated')),
+  state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated', 'cancelled')),
+  pending_step         TEXT NOT NULL DEFAULT '',
   last_verdict_summary TEXT NOT NULL DEFAULT '',
   updated_at           INTEGER NOT NULL
 );
@@ -704,6 +709,8 @@ CREATE INDEX IF NOT EXISTS idx_task_review_gates_parent
   ON task_review_gates(parent_task_id, state);
 CREATE INDEX IF NOT EXISTS idx_task_review_gates_reviewer
   ON task_review_gates(reviewer_task_id) WHERE reviewer_task_id != '';
+CREATE INDEX IF NOT EXISTS idx_task_review_gates_pending_step
+  ON task_review_gates(pending_step, state) WHERE pending_step != '';
 
 CREATE TABLE IF NOT EXISTS wake_gates (
   gate_id                  TEXT PRIMARY KEY,
@@ -715,6 +722,7 @@ CREATE TABLE IF NOT EXISTS wake_gates (
   wake_prompt              TEXT NOT NULL,
   meta_json                TEXT NOT NULL DEFAULT '{}',
   state                    TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'triggered', 'cancelled')),
+  bus_delivered            INTEGER NOT NULL DEFAULT 0,
   created_at               INTEGER NOT NULL,
   updated_at               INTEGER NOT NULL,
   triggered_at             INTEGER
@@ -722,6 +730,9 @@ CREATE TABLE IF NOT EXISTS wake_gates (
 
 CREATE INDEX IF NOT EXISTS idx_wake_gates_state
   ON wake_gates(state, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_wake_gates_undelivered
+  ON wake_gates(state, bus_delivered)
+  WHERE state = 'triggered' AND bus_delivered = 0;
 
 CREATE TABLE IF NOT EXISTS webhook_sources (
   source_id      TEXT PRIMARY KEY,

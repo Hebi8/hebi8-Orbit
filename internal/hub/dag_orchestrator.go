@@ -43,7 +43,7 @@ func parseReviewVerdict(reply string) (status string, detail string, ok bool) {
 	last := matches[len(matches)-1]
 	status = strings.ToLower(strings.TrimSpace(last[1]))
 	if len(last) > 2 {
-		detail = strings.TrimSpace(last[2])
+		detail = truncateWakeSummary(strings.TrimSpace(last[2]), 1200)
 	}
 	if detail == "" {
 		stripped := strings.TrimSpace(reviewVerdictTagRe.ReplaceAllString(reply, ""))
@@ -58,6 +58,11 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 	if strings.TrimSpace(ev.TaskID) == "" {
 		return
 	}
+	if ev.State == protocol.AttemptCancelled && ev.AttemptID != "" {
+		if isCont, err := s.store.IsAttemptCancelledForContinuation(ctx, ev.TaskID, ev.AttemptID); err == nil && isCont {
+			return
+		}
+	}
 
 	// Branch 1: Finished task is a Worker governed by a review_gate.
 	if gate, found, err := s.store.GetReviewGateByWorker(ctx, ev.TaskID); err == nil && found {
@@ -68,6 +73,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 			reason := fmt.Sprintf("worker %s attempt %s ended with %s", ev.TaskID, ev.AttemptID, ev.State)
 			_, _, _ = s.store.MarkReviewGateEscalated(ctx, ev.TaskID, reason)
 			s.cancelDownstreamPipeline(ctx, ev.TaskID, reason)
+			s.triggerChildNotificationDrainAsync()
 			return
 		}
 
@@ -79,87 +85,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		if !transitioned {
 			return
 		}
-
-		workerTask, err := s.store.GetTask(ctx, ev.TaskID)
-		if err != nil {
-			_, _, _ = s.store.MarkReviewGateEscalated(ctx, ev.TaskID, fmt.Sprintf("load worker task failed: %v", err))
-			s.cancelDownstreamPipeline(ctx, ev.TaskID, "review gate worker lookup failed")
-			return
-		}
-		resCtx, err := s.store.GetAttemptChildResultContext(ctx, ev.TaskID, ev.AttemptID)
-		if err != nil {
-			_, _, _ = s.store.MarkReviewGateEscalated(ctx, ev.TaskID, fmt.Sprintf("load worker result failed: %v", err))
-			s.cancelDownstreamPipeline(ctx, ev.TaskID, "review gate worker result lookup failed")
-			return
-		}
-
-		reviewPrompt := buildReviewGateReviewerPrompt(workerTask, resCtx, updatedGate)
-		revCfg := map[string]string{}
-		if strings.TrimSpace(updatedGate.DesiredConfigJSON) != "" {
-			_ = json.Unmarshal([]byte(updatedGate.DesiredConfigJSON), &revCfg)
-		}
-
-		if strings.TrimSpace(updatedGate.ReviewerTaskID) == "" {
-			notifyFalse := false
-			revReq := protocol.CreateTaskRequest{
-				Title:           fmt.Sprintf("Review · %s", truncateWakeSummary(workerTask.Title, 48)),
-				Goal:            reviewPrompt,
-				ParentTaskID:    updatedGate.ParentTaskID,
-				DelegatedRole:   "reviewer",
-				NotifyParent:    &notifyFalse,
-				SettlePolicy:    "immediate",
-				Adapter:         updatedGate.Adapter,
-				Config:          revCfg,
-				InputDeliveryID: resCtx.DeliveryID,
-				IdempotencyKey:  fmt.Sprintf("revgate:%s:r1", updatedGate.WorkerTaskID),
-			}
-			revResp, _, _, _, cErr := s.createTaskInternalWithGuards(
-				ctx,
-				workerTask.ProjectID,
-				revReq,
-				protocol.ActorSystem,
-				"review_gate:"+updatedGate.WorkerTaskID,
-				"",
-				nil,
-				nil,
-			)
-			if cErr != nil {
-				reason := fmt.Sprintf("failed to spawn reviewer: %v", cErr)
-				log.Printf("hub dag: review gate %s spawn reviewer failed: %v", updatedGate.WorkerTaskID, cErr)
-				_, _, _ = s.store.MarkReviewGateEscalated(ctx, updatedGate.WorkerTaskID, reason)
-				s.cancelDownstreamPipeline(ctx, updatedGate.WorkerTaskID, reason)
-				return
-			}
-			if bErr := s.store.BindReviewGateReviewer(ctx, updatedGate.WorkerTaskID, revResp.Task.TaskID); bErr != nil {
-				log.Printf("hub dag: bind reviewer %s -> worker %s failed: %v", revResp.Task.TaskID, updatedGate.WorkerTaskID, bErr)
-			}
-			return
-		}
-
-		// Round 2+: reuse the existing sibling Reviewer session.
-		_, _, _, fErr := s.followupTaskWithTrigger(
-			ctx,
-			updatedGate.ReviewerTaskID,
-			protocol.FollowupTaskRequest{
-				Message: reviewPrompt,
-				Mode:    protocol.FollowupModeQueue,
-			},
-			protocol.TriggerFollowup,
-			protocol.ActorSystem,
-			"review_gate:"+updatedGate.WorkerTaskID,
-			map[string]any{
-				"reviewInputDeliveryId":  resCtx.DeliveryID,
-				"reviewGateWorkerTaskId": updatedGate.WorkerTaskID,
-				"reviewGateRound":        updatedGate.CurrentRound,
-			},
-			nil,
-		)
-		if fErr != nil {
-			reason := fmt.Sprintf("failed to send round %d to reviewer %s: %v", updatedGate.CurrentRound, updatedGate.ReviewerTaskID, fErr)
-			log.Printf("hub dag: review gate %s followup reviewer failed: %v", updatedGate.WorkerTaskID, fErr)
-			_, _, _ = s.store.MarkReviewGateEscalated(ctx, updatedGate.WorkerTaskID, reason)
-			s.cancelDownstreamPipeline(ctx, updatedGate.WorkerTaskID, reason)
-		}
+		s.executeReviewGatePendingStep(ctx, updatedGate)
 		return
 	}
 
@@ -173,14 +99,17 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		reason := fmt.Sprintf("reviewer %s attempt %s ended with %s", gate.ReviewerTaskID, ev.AttemptID, ev.State)
 		_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
 		s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+		s.triggerChildNotificationDrainAsync()
 		return
 	}
 
-	reply, _ := s.store.GetAttemptAssistantReply(ctx, ev.AttemptID, 4000)
-	verdict, detail, ok := parseReviewVerdict(reply)
+	// Scan the FULL untruncated final assistant reply so trailing <review_verdict> tags in long
+	// reports (>4000 runes) are never clipped before verdict extraction.
+	fullReply, _ := s.store.GetAttemptFullAssistantReply(ctx, ev.AttemptID)
+	verdict, detail, ok := parseReviewVerdict(fullReply)
 	if !ok {
 		verdict = "changes_requested"
-		detail = strings.TrimSpace(reply)
+		detail = truncateWakeSummary(strings.TrimSpace(fullReply), 1200)
 		if detail == "" {
 			detail = "Reviewer 未输出 <review_verdict status=\"approved|changes_requested\"> 裁决标签"
 		}
@@ -195,43 +124,17 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		if workerAttID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID); aErr == nil && hasAtt {
 			s.advancePipelineEdgesForTask(ctx, gate.WorkerTaskID, workerAttID)
 		}
+		s.triggerChildNotificationDrainAsync()
 		return
 	}
 
 	// Verdict is changes_requested: loop back to Worker if below max_rounds, else escalate circuit breaker.
 	if gate.CurrentRound < gate.MaxRounds {
-		prevWorkerAttID, _, _, _ := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID)
 		updatedGate, transitioned, mErr := s.store.MarkReviewGateRevising(ctx, gate.WorkerTaskID, detail)
 		if mErr != nil || !transitioned {
 			return
 		}
-		revisionPrompt := buildReviewGateRevisionPrompt(updatedGate, detail)
-		_, _, _, fErr := s.followupTaskWithTrigger(
-			ctx,
-			updatedGate.WorkerTaskID,
-			protocol.FollowupTaskRequest{
-				Message: revisionPrompt,
-				Mode:    protocol.FollowupModeQueue,
-			},
-			protocol.TriggerFollowup,
-			protocol.ActorSystem,
-			"review_gate:"+updatedGate.ReviewerTaskID,
-			map[string]any{
-				"reviewGateReviewerTaskId": updatedGate.ReviewerTaskID,
-				"reviewGateRound":          updatedGate.CurrentRound,
-			},
-			nil,
-		)
-		if fErr != nil {
-			reason := fmt.Sprintf("failed to dispatch revision round to worker %s: %v", updatedGate.WorkerTaskID, fErr)
-			log.Printf("hub dag: review gate %s revision followup failed: %v", updatedGate.WorkerTaskID, fErr)
-			_, _, _ = s.store.MarkReviewGateEscalated(ctx, updatedGate.WorkerTaskID, reason)
-			s.cancelDownstreamPipeline(ctx, updatedGate.WorkerTaskID, reason)
-			return
-		}
-		if prevWorkerAttID != "" {
-			_ = s.store.MarkChildParentNotificationSkipped(ctx, prevWorkerAttID, fmt.Sprintf("review_gate round %d changes_requested; worker revising", updatedGate.CurrentRound))
-		}
+		s.executeReviewGatePendingStep(ctx, updatedGate)
 		return
 	}
 
@@ -241,6 +144,181 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		return
 	}
 	s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, fmt.Sprintf("review gate escalated after %d round(s): %s", gate.CurrentRound, truncateWakeSummary(detail, 240)))
+	s.triggerChildNotificationDrainAsync()
+}
+
+// executeReviewGatePendingStep executes and clears a durable review_gate pending_step
+// ('spawn_or_wake_reviewer' or 'wake_worker_revise'). Called both immediately after state
+// transitions and by StartMaintenance crash recovery.
+func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store.TaskReviewGateRecord) {
+	s.dagMu.Lock()
+	defer s.dagMu.Unlock()
+
+	gate, found, err := s.store.GetReviewGateByWorker(ctx, initial.WorkerTaskID)
+	if err != nil || !found || strings.TrimSpace(gate.PendingStep) == "" {
+		return
+	}
+
+	switch {
+	case gate.State == "in_review" && gate.PendingStep == "spawn_or_wake_reviewer":
+		workerTask, wErr := s.store.GetTask(ctx, gate.WorkerTaskID)
+		if wErr != nil || workerTask.ArchivedAt != nil || workerTask.State == protocol.TaskStateCancelled {
+			reason := fmt.Sprintf("worker task %s unavailable during review step", gate.WorkerTaskID)
+			if wErr != nil {
+				reason = fmt.Sprintf("load worker task failed: %v", wErr)
+			}
+			_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+			return
+		}
+		workerAttID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID)
+		if aErr != nil || !hasAtt {
+			reason := fmt.Sprintf("worker %s has no succeeded attempt for review round %d", gate.WorkerTaskID, gate.CurrentRound)
+			_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+			return
+		}
+		resCtx, rErr := s.store.GetAttemptChildResultContext(ctx, gate.WorkerTaskID, workerAttID)
+		if rErr != nil {
+			reason := fmt.Sprintf("load worker result failed: %v", rErr)
+			_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+			return
+		}
+
+		reviewPrompt := buildReviewGateReviewerPrompt(workerTask, resCtx, gate)
+		revCfg := map[string]string{}
+		if strings.TrimSpace(gate.DesiredConfigJSON) != "" {
+			_ = json.Unmarshal([]byte(gate.DesiredConfigJSON), &revCfg)
+		}
+
+		// If a previously bound Reviewer was archived, deleted, or cancelled while the worker was
+		// revising, clear reviewer_task_id so we spawn a fresh Reviewer instead of failing or skipping review.
+		reviewerID := strings.TrimSpace(gate.ReviewerTaskID)
+		if reviewerID != "" {
+			revTask, rtErr := s.store.GetTask(ctx, reviewerID)
+			if rtErr != nil || revTask.ArchivedAt != nil || revTask.State == protocol.TaskStateCancelled {
+				_ = s.store.ClearReviewGateReviewer(ctx, gate.WorkerTaskID)
+				reviewerID = ""
+			}
+		}
+
+		if reviewerID == "" {
+			notifyFalse := false
+			revReq := protocol.CreateTaskRequest{
+				Title:           fmt.Sprintf("Review · %s", truncateWakeSummary(workerTask.Title, 48)),
+				Goal:            reviewPrompt,
+				ParentTaskID:    gate.ParentTaskID,
+				DelegatedRole:   "reviewer",
+				NotifyParent:    &notifyFalse,
+				SettlePolicy:    "immediate",
+				Adapter:         gate.Adapter,
+				Config:          revCfg,
+				InputDeliveryID: resCtx.DeliveryID,
+				IdempotencyKey:  fmt.Sprintf("revgate:%s:r%d", gate.WorkerTaskID, gate.CurrentRound),
+			}
+			// Bind reviewer_task_id and clear pending_step atomically INSIDE store.CreateTask BEFORE
+			// attempt.dispatch is sent to the Runner, eliminating the fast-finishing reviewer race.
+			_, _, _, _, cErr := s.createTaskInternalWithReviewGate(
+				ctx,
+				workerTask.ProjectID,
+				revReq,
+				protocol.ActorSystem,
+				"review_gate:"+gate.WorkerTaskID,
+				"",
+				nil,
+				nil,
+				nil,
+				&store.ReviewGateBindSpec{
+					WorkerTaskID:  gate.WorkerTaskID,
+					ExpectedRound: gate.CurrentRound,
+				},
+			)
+			if cErr != nil {
+				reason := fmt.Sprintf("failed to spawn reviewer: %v", cErr)
+				log.Printf("hub dag: review gate %s spawn reviewer failed: %v", gate.WorkerTaskID, cErr)
+				_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+				s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+				s.triggerChildNotificationDrainAsync()
+			}
+			return
+		}
+
+		// Round 2+: reuse the existing live sibling Reviewer session and clear pending_step atomically.
+		_, _, _, _, fErr := s.followupTaskInternalWithReviewGate(
+			ctx,
+			reviewerID,
+			protocol.FollowupTaskRequest{
+				Message: reviewPrompt,
+				Mode:    protocol.FollowupModeQueue,
+			},
+			protocol.TriggerFollowup,
+			protocol.ActorSystem,
+			"review_gate:"+gate.WorkerTaskID,
+			map[string]any{
+				"reviewInputDeliveryId":  resCtx.DeliveryID,
+				"reviewGateWorkerTaskId": gate.WorkerTaskID,
+				"reviewGateRound":        gate.CurrentRound,
+			},
+			nil,
+			nil,
+			nil,
+			nil,
+			&store.ReviewGateStepClearSpec{
+				WorkerTaskID:        gate.WorkerTaskID,
+				ExpectedState:       "in_review",
+				ExpectedRound:       gate.CurrentRound,
+				ExpectedPendingStep: "spawn_or_wake_reviewer",
+			},
+		)
+		if fErr != nil {
+			reason := fmt.Sprintf("failed to send round %d to reviewer %s: %v", gate.CurrentRound, reviewerID, fErr)
+			log.Printf("hub dag: review gate %s followup reviewer failed: %v", gate.WorkerTaskID, fErr)
+			_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+		}
+
+	case gate.State == "revising" && gate.PendingStep == "wake_worker_revise":
+		prevWorkerAttID, _, _, _ := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID)
+		revisionPrompt := buildReviewGateRevisionPrompt(gate, gate.LastVerdictSummary)
+		_, _, _, _, fErr := s.followupTaskInternalWithReviewGate(
+			ctx,
+			gate.WorkerTaskID,
+			protocol.FollowupTaskRequest{
+				Message: revisionPrompt,
+				Mode:    protocol.FollowupModeQueue,
+			},
+			protocol.TriggerFollowup,
+			protocol.ActorSystem,
+			"review_gate:"+gate.ReviewerTaskID,
+			map[string]any{
+				"reviewGateReviewerTaskId": gate.ReviewerTaskID,
+				"reviewGateRound":          gate.CurrentRound,
+			},
+			nil,
+			nil,
+			nil,
+			nil,
+			&store.ReviewGateStepClearSpec{
+				WorkerTaskID:           gate.WorkerTaskID,
+				ExpectedState:          "revising",
+				ExpectedRound:          gate.CurrentRound,
+				ExpectedPendingStep:    "wake_worker_revise",
+				SkipWorkerAttemptNotif: prevWorkerAttID,
+			},
+		)
+		if fErr != nil {
+			reason := fmt.Sprintf("failed to dispatch revision round to worker %s: %v", gate.WorkerTaskID, fErr)
+			log.Printf("hub dag: review gate %s revision followup failed: %v", gate.WorkerTaskID, fErr)
+			_, _, _ = s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+		}
+	}
 }
 
 func buildReviewGateReviewerPrompt(workerTask protocol.TaskSummary, resCtx store.ChildResultContext, gate store.TaskReviewGateRecord) string {
@@ -288,6 +366,11 @@ func (s *Server) handlePipelineEdgesOnAttemptFinished(ctx context.Context, ev te
 	if strings.TrimSpace(ev.TaskID) == "" {
 		return
 	}
+	if ev.State == protocol.AttemptCancelled && ev.AttemptID != "" {
+		if isCont, err := s.store.IsAttemptCancelledForContinuation(ctx, ev.TaskID, ev.AttemptID); err == nil && isCont {
+			return
+		}
+	}
 	if ev.State == protocol.AttemptSucceeded {
 		s.advancePipelineEdgesForTask(ctx, ev.TaskID, ev.AttemptID)
 		return
@@ -296,29 +379,80 @@ func (s *Server) handlePipelineEdgesOnAttemptFinished(ctx context.Context, ev te
 }
 
 func (s *Server) advancePipelineEdgesForTask(ctx context.Context, predTaskID, predAttemptID string) {
-	edges, err := s.store.FireActivePipelineEdgesForTask(ctx, predTaskID)
+	s.dagMu.Lock()
+	defer s.dagMu.Unlock()
+
+	edges, err := s.store.ListActivePipelineEdgesForTask(ctx, predTaskID)
 	if err != nil {
-		log.Printf("hub dag: FireActivePipelineEdgesForTask(%s) failed: %v", predTaskID, err)
+		log.Printf("hub dag: ListActivePipelineEdgesForTask(%s) failed: %v", predTaskID, err)
 		return
 	}
 	if len(edges) == 0 {
 		return
 	}
 
-	// Suppress predecessor's standalone parent notification since downstream pipeline child(ren) now own continuation.
-	if predAttemptID != "" {
-		_ = s.store.MarkChildParentNotificationSkipped(ctx, predAttemptID, "forwarded to downstream pipeline child")
-	} else {
-		_ = s.store.MarkChildParentNotificationsSkippedByTask(ctx, predTaskID, "forwarded to downstream pipeline child")
+	if strings.TrimSpace(predAttemptID) == "" {
+		if attID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, predTaskID); aErr == nil && hasAtt {
+			predAttemptID = attID
+		}
+	}
+	predCtx, _ := s.store.GetAttemptChildResultContext(ctx, predTaskID, predAttemptID)
+	if predCtx.ChildTaskID == "" {
+		predCtx.ChildTaskID = predTaskID
+		if pt, pErr := s.store.GetTask(ctx, predTaskID); pErr == nil {
+			predCtx.ChildProjectID = pt.ProjectID
+			predCtx.ChildTitle = pt.Title
+			predCtx.DeliveryID = pt.LatestDeliveryID
+		}
 	}
 
-	predCtx, _ := s.store.GetAttemptChildResultContext(ctx, predTaskID, predAttemptID)
 	for _, edge := range edges {
 		if err := s.startQueuedPipelineChild(ctx, edge, predCtx); err != nil {
 			log.Printf("hub dag: startQueuedPipelineChild(%s -> %s) failed: %v", edge.FromTaskID, edge.ToTaskID, err)
-			s.cancelDownstreamPipeline(ctx, edge.ToTaskID, fmt.Sprintf("failed to launch downstream child: %v", err))
+			s.failQueuedPipelineChild(ctx, edge, err.Error())
 		}
 	}
+}
+
+func (s *Server) failQueuedPipelineChild(ctx context.Context, edge store.WakeupEdgeRecord, reason string) {
+	failRes, err := s.store.FailQueuedPipelineChild(ctx, edge.EdgeID, edge.FromTaskID, edge.ToTaskID, reason)
+	if err != nil {
+		log.Printf("hub dag: FailQueuedPipelineChild(%s -> %s) failed: %v", edge.FromTaskID, edge.ToTaskID, err)
+		return
+	}
+	if len(failRes.Events) > 0 {
+		s.broker.Broadcast(failRes.Events...)
+	}
+	affected := append([]string{edge.ToTaskID}, failRes.CancelledDownstreamIDs...)
+	for _, cid := range affected {
+		if evUpd, uErr := s.store.EmitTaskChildUpdated(ctx, cid, ""); uErr == nil && evUpd != nil {
+			s.broker.Broadcast(*evUpd)
+		}
+		s.syncBusTaskPresenceFromStore(ctx, cid)
+	}
+	// If predecessor's pending parent notification was already consumed/skipped (e.g. another fan-out sibling
+	// started first), wake the parent directly so this startup failure is never dropped silently.
+	if !failRes.PredHasPendingNotif && failRes.Transitioned && failRes.ParentTaskID != "" && failRes.NotifyParent {
+		msg := fmt.Sprintf("[Orbit 子会话异常] 下游串行子任务 %s（前置 %s）未能启动：%s", edge.ToTaskID, edge.FromTaskID, strings.TrimSpace(reason))
+		_, _, _, _ = s.followupTaskWithTrigger(
+			ctx,
+			failRes.ParentTaskID,
+			protocol.FollowupTaskRequest{
+				Message: msg,
+				Mode:    protocol.FollowupModeQueue,
+			},
+			protocol.TriggerChildResult,
+			protocol.ActorSystem,
+			"pipeline:"+edge.ToTaskID,
+			map[string]any{
+				"pipelineFailedChildTaskId": edge.ToTaskID,
+				"pipelinePredTaskId":        edge.FromTaskID,
+				"pipelineError":             strings.TrimSpace(reason),
+			},
+			nil,
+		)
+	}
+	s.triggerChildNotificationDrainAsync()
 }
 
 func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.WakeupEdgeRecord, predCtx store.ChildResultContext) error {
@@ -327,6 +461,12 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 		return err
 	}
 	if childTask.ArchivedAt != nil || childTask.State != protocol.TaskStateQueued {
+		// Child already settled; reconcile stale edge cleanly via StartQueuedPipelineChild guard.
+		_, _ = s.store.StartQueuedPipelineChild(ctx, store.StartQueuedPipelineChildParams{
+			EdgeID:     edge.EdgeID,
+			PredTaskID: edge.FromTaskID,
+			TaskID:     edge.ToTaskID,
+		})
 		return nil
 	}
 	proj, err := s.store.GetProject(ctx, childTask.ProjectID)
@@ -356,15 +496,20 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	if err := enforceChildNoDeployGuard(childTask.ParentTaskID, route); err != nil {
 		return err
 	}
+	if _, _, err := s.validateAdapterSupport(route); err != nil {
+		return err
+	}
 	effIso := route.Isolation
 	if snap.Isolation != "" && !route.IsPlainFolder {
 		effIso = snap.Isolation
 	}
 
 	desiredCfg, _ := s.store.GetTaskDesiredConfigMap(ctx, childTask.TaskID)
-	handoffPrompt := buildPipelineHandoffPrompt(childTask.Goal, predCtx)
+	sameProject := strings.TrimSpace(predCtx.ChildProjectID) != "" &&
+		strings.TrimSpace(predCtx.ChildProjectID) == strings.TrimSpace(childTask.ProjectID)
+	handoffPrompt := store.BuildPipelineHandoffPrompt(childTask.Goal, predCtx, !sameProject)
 	inputDlvID := ""
-	if edge.ForwardDelivery && strings.TrimSpace(predCtx.DeliveryID) != "" {
+	if edge.ForwardDelivery && sameProject && strings.TrimSpace(predCtx.DeliveryID) != "" {
 		inputDlvID = strings.TrimSpace(predCtx.DeliveryID)
 	}
 
@@ -373,6 +518,12 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 		"pipelineFromTask":  edge.FromTaskID,
 		"pipelineEdgeId":    edge.EdgeID,
 		"pipelineFromState": predCtx.AttemptState,
+	}
+	if !sameProject {
+		triggerPayload["pipelineCrossProject"] = true
+	}
+	if strings.TrimSpace(predCtx.DeliveryID) != "" {
+		triggerPayload["pipelineFromDeliveryId"] = strings.TrimSpace(predCtx.DeliveryID)
 	}
 	if inputDlvID != "" {
 		triggerPayload["pipelineDeliveryId"] = inputDlvID
@@ -391,6 +542,9 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	}
 
 	startRes, err := s.store.StartQueuedPipelineChild(ctx, store.StartQueuedPipelineChildParams{
+		EdgeID:           edge.EdgeID,
+		PredTaskID:       edge.FromTaskID,
+		PredAttemptID:    predCtx.AttemptID,
 		TaskID:           childTask.TaskID,
 		MachineID:        route.MachineID,
 		Adapter:          route.Adapter,
@@ -425,7 +579,7 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *startRes.Attempt, handoffPrompt, nil)
 	if decErr != nil {
 		_ = s.failUndispatchedAttemptDetached(ctx, startRes.Attempt.AttemptID, "ERR_PIPELINE_PROMPT", decErr.Error())
-		return decErr
+		return nil
 	}
 	s.dispatchAttemptRecordWithMeta(ctx, *startRes.Attempt, attemptDispatchMeta{
 		promptOverride:     effectivePrompt,
@@ -435,28 +589,6 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 		swarmIdleTimeoutMs: snap.SwarmIdleTimeoutMs,
 	})
 	return nil
-}
-
-func buildPipelineHandoffPrompt(childGoal string, predCtx store.ChildResultContext) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Orbit 流水线前置阶段已完成 · %s (%s)]\n", predCtx.ChildTitle, predCtx.ChildTaskID)
-	if predCtx.DeliveryID != "" {
-		fmt.Fprintf(&b, "- 前置交付: `%s` (%d files, +%d -%d)\n", predCtx.DeliveryID, predCtx.FilesChanged, predCtx.Insertions, predCtx.Deletions)
-	}
-	if predCtx.ReviewGateState == "approved" {
-		fmt.Fprintf(&b, "- Review Gate: APPROVED by %s (round %d)\n", predCtx.ReviewerTaskID, predCtx.ReviewRound)
-	}
-	summary := strings.TrimSpace(predCtx.Reply)
-	if summary == "" {
-		summary = strings.TrimSpace(predCtx.DeliverySummary)
-	}
-	if summary != "" {
-		fmt.Fprintf(&b, "- 前置结论摘要:\n%s\n", truncateWakeSummary(summary, 1600))
-	}
-	fmt.Fprintf(&b, "- 完整上下文指针: `orbit_read_child(child_task_id=%q)`\n\n", predCtx.ChildTaskID)
-	b.WriteString("## 当前阶段任务目标\n")
-	b.WriteString(strings.TrimSpace(childGoal))
-	return b.String()
 }
 
 func (s *Server) cancelDownstreamPipeline(ctx context.Context, failedTaskID, reason string) {
@@ -474,29 +606,78 @@ func (s *Server) cancelDownstreamPipeline(ctx context.Context, failedTaskID, rea
 		}
 		s.syncBusTaskPresenceFromStore(ctx, cid)
 	}
+	if len(cancelledIDs) > 0 {
+		s.triggerChildNotificationDrainAsync()
+	}
 }
 
 func (s *Server) handleDelegationEdgesOnAttemptFinished(ctx context.Context, ev terminalAttemptEvent) {
 	if strings.TrimSpace(ev.TaskID) == "" {
 		return
 	}
-	edges, err := s.store.FireActiveDelegationEdgesForTask(ctx, ev.TaskID)
+	if ev.State == protocol.AttemptCancelled && ev.AttemptID != "" {
+		if isCont, err := s.store.IsAttemptCancelledForContinuation(ctx, ev.TaskID, ev.AttemptID); err == nil && isCont {
+			return
+		}
+	}
+	edges, err := s.store.FireActiveDelegationEdgesForTask(ctx, ev.TaskID, ev.AttemptID, ev.State)
 	if err != nil {
 		log.Printf("hub dag: FireActiveDelegationEdgesForTask(%s) failed: %v", ev.TaskID, err)
 		return
 	}
-	if len(edges) == 0 || !s.bus.Enabled() {
+	for _, edge := range edges {
+		s.deliverFiredDelegationEdge(ctx, edge)
+	}
+}
+
+func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.WakeupEdgeRecord) {
+	if !s.bus.Enabled() {
+		return
+	}
+	var edgeMeta struct {
+		AttemptID     string                `json:"attemptId"`
+		TerminalState protocol.AttemptState `json:"terminalState"`
+	}
+	if strings.TrimSpace(edge.PayloadJSON) != "" {
+		_ = json.Unmarshal([]byte(edge.PayloadJSON), &edgeMeta)
+	}
+
+	fromTask, fErr := s.store.GetTask(ctx, edge.FromTaskID)
+	if errors.Is(fErr, store.ErrNotFound) {
+		_ = s.store.MarkWakeupEdgeBusDelivered(ctx, edge.EdgeID)
+		return
+	}
+	if fErr != nil {
+		return
+	}
+	toTask, tErr := s.store.GetTask(ctx, edge.ToTaskID)
+	if errors.Is(tErr, store.ErrNotFound) || (tErr == nil && (toTask.ArchivedAt != nil || toTask.State == protocol.TaskStateCancelled)) {
+		_ = s.store.MarkWakeupEdgeBusDelivered(ctx, edge.EdgeID)
+		return
+	}
+	if tErr != nil {
 		return
 	}
 
-	fromTask, err := s.store.GetTask(ctx, ev.TaskID)
-	if err != nil {
-		return
+	attID := strings.TrimSpace(edgeMeta.AttemptID)
+	termState := edgeMeta.TerminalState
+	if attID == "" {
+		if latestAtt, _, ok, _ := s.store.GetLatestSucceededAttemptForTask(ctx, fromTask.TaskID); ok {
+			attID = latestAtt
+		}
 	}
-	resCtx, _ := s.store.GetAttemptChildResultContext(ctx, ev.TaskID, ev.AttemptID)
+	if termState == "" {
+		termState = protocol.AttemptState(fromTask.State)
+	}
+
+	var resCtx store.ChildResultContext
+	if attID != "" {
+		resCtx, _ = s.store.GetAttemptChildResultContext(ctx, fromTask.TaskID, attID)
+	}
 	env := s.buildAuthoritativeTaskEnvelope(ctx, fromTask, true)
-	claimCheck := map[string]any{
-		"attempt_ref": fmt.Sprintf("orbit://task/%s/attempt/%s", fromTask.TaskID, ev.AttemptID),
+	claimCheck := map[string]any{}
+	if attID != "" {
+		claimCheck["attempt_ref"] = fmt.Sprintf("orbit://task/%s/attempt/%s", fromTask.TaskID, attID)
 	}
 	dlvID := strings.TrimSpace(resCtx.DeliveryID)
 	if dlvID == "" {
@@ -509,7 +690,7 @@ func (s *Server) handleDelegationEdgesOnAttemptFinished(ctx context.Context, ev 
 	var body strings.Builder
 	fmt.Fprintf(&body, "[Orbit 委派任务已完成] %s (%s)\n", fromTask.Title, fromTask.TaskID)
 	fmt.Fprintf(&body, "- 项目: %s\n", fromTask.ProjectID)
-	fmt.Fprintf(&body, "- 终态: %s\n", ev.State)
+	fmt.Fprintf(&body, "- 终态: %s\n", termState)
 	if dlvID != "" {
 		fmt.Fprintf(&body, "- 交付: %s (%d files, +%d -%d)\n", dlvID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
 	}
@@ -525,29 +706,98 @@ func (s *Server) handleDelegationEdgesOnAttemptFinished(ctx context.Context, ev 
 	}
 
 	metaRaw := mergeAuthoritativeBusMeta(nil, env, claimCheck, map[string]any{
-		"delegation_terminal_state": string(ev.State),
+		"delegation_terminal_state": string(termState),
 		"delegated_task_id":         fromTask.TaskID,
 	})
-	_ = s.bus.SyncTaskFromStoreErr(ctx, fromTask.TaskID)
+	if err := s.bus.SyncTaskFromStoreErr(ctx, fromTask.TaskID); err != nil {
+		log.Printf("hub dag: sync delegation source %s failed: %v", fromTask.TaskID, err)
+		return
+	}
+	if err := s.bus.SyncTaskFromStoreErr(ctx, toTask.TaskID); err != nil {
+		log.Printf("hub dag: sync delegation target %s failed: %v", toTask.TaskID, err)
+		return
+	}
+	if _, err := s.bus.Say(ctx, busSayRequest{
+		ToMailboxID:    taskMailboxID(toTask.TaskID),
+		FromMailboxID:  taskMailboxID(fromTask.TaskID),
+		Priority:       "normal",
+		Body:           body.String(),
+		Meta:           metaRaw,
+		IdempotencyKey: "delegation_edge:" + edge.EdgeID,
+	}); err != nil {
+		log.Printf("hub dag: delegation wakeup %s -> %s failed: %v", edge.FromTaskID, edge.ToTaskID, err)
+		return
+	}
+	_ = s.store.MarkWakeupEdgeBusDelivered(ctx, edge.EdgeID)
+}
 
-	for _, edge := range edges {
-		toTask, tErr := s.store.GetTask(ctx, edge.ToTaskID)
-		if errors.Is(tErr, store.ErrNotFound) || tErr != nil || toTask.ArchivedAt != nil || toTask.State == protocol.TaskStateCancelled {
+// RecoverPendingWave2Work runs startup and periodic maintenance recovery for:
+// 1. Active pipeline edges whose predecessor already reached terminal state (advance or cascade-cancel)
+// 2. Review gates whose next reviewer/worker attempt was interrupted before creation (pending_step != '')
+// 3. Fired top-level delegation edges whose busd delivery failed or was interrupted (bus_delivered = 0)
+// 4. Triggered WakeGates whose busd delivery failed or was interrupted (bus_delivered = 0)
+func (s *Server) RecoverPendingWave2Work(ctx context.Context) {
+	s.recoverPendingPipelineEdges(ctx)
+	s.recoverPendingReviewGates(ctx)
+	s.retryUndeliveredDelegationEdges(ctx)
+	s.retryUndeliveredWakeGates(ctx)
+}
+
+func (s *Server) recoverPendingPipelineEdges(ctx context.Context) {
+	items, err := s.store.ListPendingPipelineEdgesForRecovery(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("hub dag: ListPendingPipelineEdgesForRecovery failed: %v", err)
+		}
+		return
+	}
+	handledPred := map[string]bool{}
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		if it.NeedsCancel {
+			s.cancelDownstreamPipeline(ctx, it.Edge.FromTaskID, it.CancelReason)
 			continue
 		}
-		if err := s.bus.SyncTaskFromStoreErr(ctx, toTask.TaskID); err != nil {
-			log.Printf("hub dag: sync delegation target %s failed: %v", toTask.TaskID, err)
-			continue
+		if it.NeedsAdvance && !handledPred[it.Edge.FromTaskID] {
+			handledPred[it.Edge.FromTaskID] = true
+			s.advancePipelineEdgesForTask(ctx, it.Edge.FromTaskID, it.PredAttemptID)
 		}
-		if _, err := s.bus.Say(ctx, busSayRequest{
-			ToMailboxID:    taskMailboxID(toTask.TaskID),
-			FromMailboxID:  taskMailboxID(fromTask.TaskID),
-			Priority:       "normal",
-			Body:           body.String(),
-			Meta:           metaRaw,
-			IdempotencyKey: "delegation_edge:" + edge.EdgeID,
-		}); err != nil {
-			log.Printf("hub dag: delegation wakeup %s -> %s failed: %v", edge.FromTaskID, edge.ToTaskID, err)
+	}
+}
+
+func (s *Server) recoverPendingReviewGates(ctx context.Context) {
+	gates, err := s.store.ListPendingStepReviewGates(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("hub dag: ListPendingStepReviewGates failed: %v", err)
 		}
+		return
+	}
+	for _, g := range gates {
+		if ctx.Err() != nil {
+			return
+		}
+		s.executeReviewGatePendingStep(ctx, g)
+	}
+}
+
+func (s *Server) retryUndeliveredDelegationEdges(ctx context.Context) {
+	if !s.bus.Enabled() {
+		return
+	}
+	edges, err := s.store.ListUndeliveredFiredDelegationEdges(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("hub dag: ListUndeliveredFiredDelegationEdges failed: %v", err)
+		}
+		return
+	}
+	for _, e := range edges {
+		if ctx.Err() != nil {
+			return
+		}
+		s.deliverFiredDelegationEdge(ctx, e)
 	}
 }

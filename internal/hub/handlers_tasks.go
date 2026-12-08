@@ -231,6 +231,21 @@ func (s *Server) createTaskInternalFull(
 	runnerGuard *store.RunnerParentControlGuard,
 	busWakeReceipt *store.BusWakeReceipt,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.createTaskInternalWithReviewGate(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, nil)
+}
+
+func (s *Server) createTaskInternalWithReviewGate(
+	ctx context.Context,
+	projectID string,
+	req protocol.CreateTaskRequest,
+	actorKind protocol.ActorKind,
+	actorID string,
+	idempHeader string,
+	paIdemp *store.PAActionIdempotencySpec,
+	runnerGuard *store.RunnerParentControlGuard,
+	busWakeReceipt *store.BusWakeReceipt,
+	reviewGateBind *store.ReviewGateBindSpec,
+) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.CreateTaskResponse
 	req.Goal = strings.TrimSpace(req.Goal)
 	if req.Goal == "" {
@@ -434,6 +449,7 @@ func (s *Server) createTaskInternalFull(
 		PAIdempotency:        paIdemp,
 		RunnerParentGuard:    runnerGuard,
 		BusWakeReceipt:       busWakeReceipt,
+		ReviewGateBind:       reviewGateBind,
 	})
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
@@ -462,6 +478,9 @@ func (s *Server) createTaskInternalFull(
 	if res.ReplayedReceipt != nil {
 		return resp, res.ReplayedReceipt, http.StatusOK, "", nil
 	}
+	if res.ReviewGateAlreadyHandled {
+		return resp, nil, http.StatusOK, "", nil
+	}
 
 	if len(res.Events) > 0 {
 		s.broker.Broadcast(res.Events...)
@@ -473,7 +492,11 @@ func (s *Server) createTaskInternalFull(
 
 	dispatched := false
 	if res.Created && res.Attempt != nil {
-		effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *res.Attempt, req.Goal, refMetas)
+		promptForAttempt := req.Goal
+		if strings.TrimSpace(res.AttemptPrompt) != "" {
+			promptForAttempt = res.AttemptPrompt
+		}
+		effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *res.Attempt, promptForAttempt, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build prompt opening for attempt %s: %v", res.Attempt.AttemptID, decErr)
 			if failErr := s.failUndispatchedAttemptDetached(ctx, res.Attempt.AttemptID, "ERR_HEBI8_OPENING", decErr.Error()); failErr != nil {
@@ -672,6 +695,23 @@ func (s *Server) followupTaskInternalWithTrigger(
 	childNotif *store.ChildNotificationDelivery,
 	runnerGuard *store.RunnerParentControlGuard,
 	delegationSent *store.RecordDelegationSentParams,
+) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.followupTaskInternalWithReviewGate(ctx, taskID, req, triggerKind, actorKind, actorID, payloadExtra, paIdemp, childNotif, runnerGuard, delegationSent, nil)
+}
+
+func (s *Server) followupTaskInternalWithReviewGate(
+	ctx context.Context,
+	taskID string,
+	req protocol.FollowupTaskRequest,
+	triggerKind protocol.TriggerKind,
+	actorKind protocol.ActorKind,
+	actorID string,
+	payloadExtra map[string]any,
+	paIdemp *store.PAActionIdempotencySpec,
+	childNotif *store.ChildNotificationDelivery,
+	runnerGuard *store.RunnerParentControlGuard,
+	delegationSent *store.RecordDelegationSentParams,
+	reviewGateClear *store.ReviewGateStepClearSpec,
 ) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.FollowupTaskResponse
 	req.Message = strings.TrimSpace(req.Message)
@@ -993,6 +1033,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 		ChildNotification:      childNotif,
 		RunnerParentGuard:      runnerGuard,
 		DelegationSent:         delegationSent,
+		ReviewGateStepClear:    reviewGateClear,
 	}
 
 	// Form B lazy :renew on next normal user turn when a rollover pendingSwitch is staged on an idle task.
@@ -1001,7 +1042,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 			task = refreshed
 		}
 	}
-	if paIdemp == nil && childNotif == nil && runnerGuard == nil && delegationSent == nil && mode != protocol.FollowupModeForkNewSession {
+	if paIdemp == nil && childNotif == nil && runnerGuard == nil && delegationSent == nil && reviewGateClear == nil && mode != protocol.FollowupModeForkNewSession {
 		if renewResp, handled, rStatus, rCode, rErr := s.maybeStartLazyRolloverRenewForFollowup(
 			ctx, task, route, effectiveIsolation, routeExplicit, anchorPtr, submitParams,
 		); handled {
@@ -1044,7 +1085,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 	if err != nil {
 		return resp, nil, http.StatusInternalServerError, "ERR_FOLLOWUP", err
 	}
-	if subRes.NotificationAlreadyHandled || subRes.NotificationSkipped || subRes.BusWakeAlreadyDelivered {
+	if subRes.NotificationAlreadyHandled || subRes.NotificationSkipped || subRes.BusWakeAlreadyDelivered || subRes.ReviewGateAlreadyHandled {
 		return resp, nil, http.StatusOK, "", nil
 	}
 	if subRes.ReplayedReceipt != nil {
@@ -1174,7 +1215,12 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 	if res.CancelledNow && res.Attempt.TriggerKind.IsInternalRollover() {
 		s.settlePendingRolloverForTask(ctx, taskID)
 	} else if res.CancelledNow {
-		s.syncBusTaskPresenceFromStore(ctx, taskID)
+		syncIDs := res.AffectedTaskIDs
+		if len(syncIDs) == 0 {
+			syncIDs = []string{taskID}
+		}
+		s.syncBusTaskTreeFromStore(ctx, syncIDs)
+		s.triggerChildNotificationDrainAsync()
 	}
 
 	cancelSent := false
@@ -1937,7 +1983,12 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 			if !cancelRes.CancelledNow {
 				cancelRequestedPending = true
 			} else {
-				s.syncBusTaskPresenceFromStore(r.Context(), taskID)
+				syncIDs := cancelRes.AffectedTaskIDs
+				if len(syncIDs) == 0 {
+					syncIDs = []string{taskID}
+				}
+				s.syncBusTaskTreeFromStore(r.Context(), syncIDs)
+				s.triggerChildNotificationDrainAsync()
 			}
 		} else if errors.Is(cErr, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", cErr.Error())
@@ -1951,7 +2002,7 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	task, affectedIDs, ev, err := s.store.ArchiveTaskWithTree(r.Context(), taskID, actorID)
+	task, affectedIDs, events, err := s.store.ArchiveTaskWithTree(r.Context(), taskID, actorID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -1972,10 +2023,12 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_ARCHIVE_TASK", err.Error())
 		return
 	}
-	if ev != nil {
-		s.broker.Broadcast(*ev)
+	if len(events) > 0 {
+		s.broker.Broadcast(events...)
+		s.notifyChildTaskProgressAsync(events)
 	}
 	s.syncBusTaskTreeFromStore(r.Context(), affectedIDs)
+	s.triggerChildNotificationDrainAsync()
 	writeJSON(w, http.StatusOK, protocol.ArchiveTaskResponse{Task: task})
 }
 
@@ -1999,7 +2052,7 @@ func (s *Server) handleUnarchiveTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
-	projectID, deliveryIDs, deletedIDs, ev, err := s.store.DeleteTaskWithTree(r.Context(), taskID, actorFromContext(r.Context()))
+	projectID, deliveryIDs, deletedIDs, cascadedIDs, events, err := s.store.DeleteTaskWithTree(r.Context(), taskID, actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -2023,10 +2076,13 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	defer cleanCancel()
 	s.retryPendingDeliveryCleanups(cleanCtx)
 	_ = deliveryIDs
-	if ev != nil {
-		s.broker.Broadcast(*ev)
+	if len(events) > 0 {
+		s.broker.Broadcast(events...)
+		s.notifyChildTaskProgressAsync(events)
 	}
-	s.syncBusTaskTreeFromStore(r.Context(), deletedIDs)
+	syncIDs := append(append([]string(nil), deletedIDs...), cascadedIDs...)
+	s.syncBusTaskTreeFromStore(r.Context(), syncIDs)
+	s.triggerChildNotificationDrainAsync()
 	writeJSON(w, http.StatusOK, protocol.DeleteTaskResponse{
 		TaskID:    taskID,
 		ProjectID: projectID,

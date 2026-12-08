@@ -24,6 +24,7 @@ type WakeGateRecord struct {
 	WakePrompt        string            `json:"wake_prompt"`
 	Meta              json.RawMessage   `json:"meta,omitempty"`
 	State             string            `json:"state"`
+	BusDelivered      bool              `json:"bus_delivered"`
 	CreatedAt         int64             `json:"created_at"`
 	UpdatedAt         int64             `json:"updated_at"`
 	TriggeredAt       *int64            `json:"triggered_at,omitempty"`
@@ -42,15 +43,17 @@ type CreateWakeGateParams struct {
 func scanWakeGateRow(scanner interface{ Scan(...any) error }) (WakeGateRecord, error) {
 	var g WakeGateRecord
 	var reqJSON, satJSON, presJSON, metaJSON string
+	var busDeliv int
 	var trigAt sql.NullInt64
 	if err := scanner.Scan(
 		&g.GateID, &g.TargetMailbox, &g.Title,
 		&reqJSON, &satJSON, &presJSON,
-		&g.WakePrompt, &metaJSON, &g.State,
+		&g.WakePrompt, &metaJSON, &g.State, &busDeliv,
 		&g.CreatedAt, &g.UpdatedAt, &trigAt,
 	); err != nil {
 		return g, err
 	}
+	g.BusDelivered = busDeliv != 0
 	_ = json.Unmarshal([]byte(reqJSON), &g.RequiredFacts)
 	if g.RequiredFacts == nil {
 		g.RequiredFacts = []string{}
@@ -204,13 +207,13 @@ func (s *Store) ListWakeGates(ctx context.Context, stateFilter string) ([]WakeGa
 		if stateFilter != "" {
 			rows, err = tx.QueryContext(ctx, `
 				SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-				       not_during_presence_json, wake_prompt, meta_json, state, created_at, updated_at, triggered_at
+				       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
 				FROM wake_gates WHERE state = ? ORDER BY created_at DESC
 			`, stateFilter)
 		} else {
 			rows, err = tx.QueryContext(ctx, `
 				SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-				       not_during_presence_json, wake_prompt, meta_json, state, created_at, updated_at, triggered_at
+				       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
 				FROM wake_gates ORDER BY created_at DESC
 			`)
 		}
@@ -241,7 +244,7 @@ func (s *Store) CancelWakeGate(ctx context.Context, gateID string) (WakeGateReco
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		row := tx.QueryRowContext(ctx, `
 			SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-			       not_during_presence_json, wake_prompt, meta_json, state, created_at, updated_at, triggered_at
+			       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
 			FROM wake_gates WHERE gate_id = ?
 		`, gateID)
 		g, err := scanWakeGateRow(row)
@@ -290,7 +293,7 @@ func (s *Store) SignalWakeGateFact(ctx context.Context, fact, evidence string) (
 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-			       not_during_presence_json, wake_prompt, meta_json, state, created_at, updated_at, triggered_at
+			       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
 			FROM wake_gates
 			WHERE state = 'armed'
 			ORDER BY created_at ASC
@@ -336,12 +339,13 @@ func (s *Store) SignalWakeGateFact(ctx context.Context, fact, evidence string) (
 			if shouldTrigger {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE wake_gates
-					SET satisfied_facts_json = ?, state = 'triggered', updated_at = ?, triggered_at = ?
+					SET satisfied_facts_json = ?, state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
 					WHERE gate_id = ? AND state = 'armed'
 				`, string(satJSON), now, now, g.GateID); err != nil {
 					return err
 				}
 				g.State = "triggered"
+				g.BusDelivered = false
 				g.UpdatedAt = now
 				v := now
 				g.TriggeredAt = &v
@@ -370,7 +374,7 @@ func (s *Store) EvaluateArmedWakeGatesForPresence(ctx context.Context, currentSt
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
-			       not_during_presence_json, wake_prompt, meta_json, state, created_at, updated_at, triggered_at
+			       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
 			FROM wake_gates
 			WHERE state = 'armed'
 			ORDER BY created_at ASC
@@ -402,7 +406,7 @@ func (s *Store) EvaluateArmedWakeGatesForPresence(ctx context.Context, currentSt
 			}
 			res, err := tx.ExecContext(ctx, `
 				UPDATE wake_gates
-				SET state = 'triggered', updated_at = ?, triggered_at = ?
+				SET state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
 				WHERE gate_id = ? AND state = 'armed'
 			`, now, now, g.GateID)
 			if err != nil {
@@ -410,6 +414,7 @@ func (s *Store) EvaluateArmedWakeGatesForPresence(ctx context.Context, currentSt
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				g.State = "triggered"
+				g.BusDelivered = false
 				g.UpdatedAt = now
 				v := now
 				g.TriggeredAt = &v
@@ -419,6 +424,49 @@ func (s *Store) EvaluateArmedWakeGatesForPresence(ctx context.Context, currentSt
 		return nil
 	})
 	return triggered, err
+}
+
+// ListUndeliveredTriggeredWakeGates returns triggered wake gates whose bus delivery has not yet been acknowledged.
+func (s *Store) ListUndeliveredTriggeredWakeGates(ctx context.Context) ([]WakeGateRecord, error) {
+	out := []WakeGateRecord{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
+			       not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
+			FROM wake_gates
+			WHERE state = 'triggered' AND bus_delivered = 0
+			ORDER BY triggered_at ASC, created_at ASC
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			g, err := scanWakeGateRow(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, g)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// MarkWakeGateBusDelivered marks a triggered wake gate as delivered (or permanently settled) to busd.
+func (s *Store) MarkWakeGateBusDelivered(ctx context.Context, gateID string) error {
+	gateID = strings.TrimSpace(gateID)
+	if gateID == "" {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE wake_gates SET bus_delivered = 1, updated_at = ?
+			WHERE gate_id = ? AND state = 'triggered'
+		`, now, gateID)
+		return err
+	})
 }
 
 // WebhookSourceRecord represents a configured HMAC-verified webhook ingress in webhook_sources.

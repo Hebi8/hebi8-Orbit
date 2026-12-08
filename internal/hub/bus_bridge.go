@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oklog/ulid/v2"
 
@@ -38,6 +39,7 @@ const (
 	maxAutoWakeHops           = 5
 	maxWakeMessageInlineRunes = 1600
 	maxWakeTicketTotalRunes   = 8000
+	maxSpawnGoalBytes         = 64 * 1024
 	busPresenceTopicID        = "workspace:presence"
 	busAnnouncementsTopicID   = "workspace:announcements"
 	busAnnouncementsTopTopicID = "workspace:announcements:top"
@@ -2403,11 +2405,78 @@ func extractSpawnConfigFromMeta(raw json.RawMessage) spawnMailboxConfig {
 	return cfg
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s[:maxBytes])
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
+}
+
+func isPermanentSpawnTaskError(status int, code string) bool {
+	if status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusBadRequest {
+		return true
+	}
+	switch code {
+	case "ERR_DEPLOY_FORBIDDEN", "ERR_PROJECT_NOT_FOUND", "ERR_INVALID_ADAPTER",
+		"ERR_EMPTY_GOAL", "ERR_ROUTE_FAILED", "ERR_INVALID_INPUT", "ERR_YOLO_REQUIRES_CONFIRMATION":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildSpawnDirectMessageGoal(tk busWakeTicket, m busDirectMessage, spawnCfg spawnMailboxConfig) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[Bus Spawn · %s]", tk.Reason)
+	if m.Priority == "urgent" || tk.Priority == "urgent" {
+		sb.WriteString(" [URGENT]")
+	}
+	sb.WriteString("\n")
+	fromLabel := formatBusSenderLabel(m.FromMailboxID, m.Meta)
+	fmt.Fprintf(&sb, "From: %s (msg_id=%s)\n", fromLabel, m.MsgID)
+	if explicitRef := formatExplicitClaimCheckHint(m.Meta); explicitRef != "" {
+		fmt.Fprintf(&sb, "%s\n", explicitRef)
+	}
+	body := strings.TrimSpace(m.Body)
+	if spawnCfg.Goal != "" && !strings.Contains(body, spawnCfg.Goal) {
+		sb.WriteString("\n")
+		sb.WriteString(strings.TrimSpace(spawnCfg.Goal))
+		if body != "" {
+			sb.WriteString("\n\n")
+			sb.WriteString(body)
+		}
+	} else if body != "" {
+		sb.WriteString("\n")
+		sb.WriteString(body)
+	}
+	return truncateUTF8Bytes(sb.String(), maxSpawnGoalBytes)
+}
+
+func buildSpawnFeedItemGoal(tk busWakeTicket, item busFeedItem) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[Bus Spawn · %s]\n", tk.Reason)
+	fmt.Fprintf(&sb, "[%s][%s] %s\n", item.TopicID, item.Severity, strings.TrimSpace(item.Title))
+	if sum := strings.TrimSpace(item.Summary); sum != "" {
+		sb.WriteString("\n")
+		sb.WriteString(sum)
+		sb.WriteString("\n")
+	}
+	if u := strings.TrimSpace(item.URL); u != "" {
+		fmt.Fprintf(&sb, "\nURL: %s\n", u)
+	}
+	return truncateUTF8Bytes(sb.String(), maxSpawnGoalBytes)
+}
+
 func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner string, tk busWakeTicket, projectID string) {
 	unlockMailbox := b.lockTaskMailbox("spawn:" + projectID)
 	defer unlockMailbox()
 
-	// Crash-recovery idempotency guard.
+	// Legacy whole-ticket crash-recovery guard (per-item spawn now uses tasks.idempotency_key).
 	if receipt, delivered, dErr := b.server.store.GetBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
 		_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, dErr.Error(), 3000)
 		return
@@ -2435,79 +2504,137 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 		return
 	}
 
-	built := b.buildWakePromptReadOnly(tk, inspected)
-	if !built.HasContent {
+	validMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
+	for _, m := range inspected.Messages {
+		if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
+			continue
+		}
+		validMsgs = append(validMsgs, m)
+	}
+	feedItems := inspected.FeedItems
+
+	if len(validMsgs) == 0 && len(feedItems) == 0 {
+		// Fallback only when a synthetic ticket carries Summary with no msg_ids/feed_seqs.
+		if len(tk.MsgIDs) > 0 || len(tk.FeedSeqs) > 0 || strings.TrimSpace(tk.Summary) == "" {
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, nil, nil, false)
+			return
+		}
+		goal := truncateUTF8Bytes(fmt.Sprintf("[Bus Spawn · %s]\n\n%s", tk.Reason, strings.TrimSpace(tk.Summary)), maxSpawnGoalBytes)
+		_, _, status, code, cErr := b.server.createTaskInternalFull(
+			ctx,
+			projectID,
+			protocol.CreateTaskRequest{
+				Goal:           goal,
+				IdempotencyKey: "bus_wake:" + tk.TicketID,
+			},
+			protocol.ActorSystem,
+			"bus:spawn:"+tk.Reason,
+			"",
+			nil,
+			nil,
+			nil,
+		)
+		if cErr != nil && !isPermanentSpawnTaskError(status, code) {
+			_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cErr.Error(), 5000)
+			return
+		}
 		_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, nil, nil, false)
 		return
 	}
 
-	var spawnCfg spawnMailboxConfig
-	for _, m := range inspected.Messages {
-		if isNoWakeMetaRaw(m.Meta) {
-			continue
-		}
-		spawnCfg = extractSpawnConfigFromMeta(m.Meta)
-		break
-	}
-
-	// Hard guard: scheduled/event spawn:<projectId> can NEVER bypass human deploy approval via ssh_deploy.
-	if spawnCfg.Adapter == protocol.AdapterSSHDeploy {
-		log.Printf("hub bus: rejected spawn:%s ticket %s attempting ssh_deploy", projectID, tk.TicketID)
-		_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, built.IncludedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
-		return
-	}
-
-	goal := built.Prompt
-	if spawnCfg.Goal != "" && !strings.Contains(goal, spawnCfg.Goal) {
-		goal = spawnCfg.Goal + "\n\n" + goal
-	}
-	createReq := protocol.CreateTaskRequest{
-		Title:              spawnCfg.Title,
-		Goal:               goal,
-		Tags:               spawnCfg.Tags,
-		DelegatedByTaskID:  spawnCfg.DelegatedByTaskID,
-		NotifyUpstream:     spawnCfg.NotifyUpstream,
-		MachineID:          spawnCfg.MachineID,
-		PartID:             spawnCfg.PartID,
-		LocationID:         spawnCfg.LocationID,
-		UseWorktree:        spawnCfg.UseWorktree,
-		RequiredCapability: spawnCfg.RequiredCapability,
-		Adapter:            spawnCfg.Adapter,
-		Config:             spawnCfg.Config,
-		IdempotencyKey:     "bus_wake:" + tk.TicketID,
-	}
-	rcpt := store.BusWakeReceipt{
-		TicketID:         tk.TicketID,
-		TaskID:           "spawn:" + projectID,
-		ConsumedMsgIDs:   built.IncludedMsgIDs,
-		ConsumedFeedSeqs: built.IncludedFeedSeqs,
-		HasExplicitSet:   true,
-		RequeueRemaining: built.HasOverflow,
-	}
-
-	_, _, status, code, cErr := b.server.createTaskInternalFull(
-		ctx,
-		projectID,
-		createReq,
-		protocol.ActorSystem,
-		"bus:spawn:"+tk.Reason,
-		"",
-		nil,
-		nil,
-		&rcpt,
+	var (
+		consumedMsgIDs   []string
+		consumedFeedSeqs []int64
 	)
-	if cErr != nil {
-		if status == http.StatusForbidden || status == http.StatusNotFound ||
-			code == "ERR_DEPLOY_FORBIDDEN" || code == "ERR_PROJECT_NOT_FOUND" || code == "ERR_INVALID_ADAPTER" {
-			log.Printf("hub bus: spawn:%s ticket %s permanently rejected (%d %s): %v", projectID, tk.TicketID, status, code, cErr)
-			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, built.IncludedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+	handleTransient := func(errMsg string) {
+		if len(consumedMsgIDs) > 0 || len(consumedFeedSeqs) > 0 {
+			// Atomically consume already-spawned items and requeue only the remaining unconsumed tail.
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, consumedMsgIDs, consumedFeedSeqs, true)
 			return
 		}
-		_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cErr.Error(), 5000)
-		return
+		_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, errMsg, 5000)
 	}
 
-	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, built.IncludedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+	for _, m := range validMsgs {
+		spawnCfg := extractSpawnConfigFromMeta(m.Meta)
+		// Hard guard: scheduled/event spawn:<projectId> can NEVER bypass human deploy approval via ssh_deploy.
+		// Reject only this illegal message and continue processing remaining valid items in the same ticket.
+		if spawnCfg.Adapter == protocol.AdapterSSHDeploy {
+			log.Printf("hub bus: rejected spawn:%s msg %s in ticket %s attempting ssh_deploy", projectID, m.MsgID, tk.TicketID)
+			consumedMsgIDs = append(consumedMsgIDs, m.MsgID)
+			continue
+		}
+
+		goal := buildSpawnDirectMessageGoal(tk, m, spawnCfg)
+		createReq := protocol.CreateTaskRequest{
+			Title:              spawnCfg.Title,
+			Goal:               goal,
+			Tags:               spawnCfg.Tags,
+			DelegatedByTaskID:  spawnCfg.DelegatedByTaskID,
+			NotifyUpstream:     spawnCfg.NotifyUpstream,
+			MachineID:          spawnCfg.MachineID,
+			PartID:             spawnCfg.PartID,
+			LocationID:         spawnCfg.LocationID,
+			UseWorktree:        spawnCfg.UseWorktree,
+			RequiredCapability: spawnCfg.RequiredCapability,
+			Adapter:            spawnCfg.Adapter,
+			Config:             spawnCfg.Config,
+			IdempotencyKey:     fmt.Sprintf("bus_wake:%s:m:%s", tk.TicketID, m.MsgID),
+		}
+		_, _, status, code, cErr := b.server.createTaskInternalFull(
+			ctx,
+			projectID,
+			createReq,
+			protocol.ActorSystem,
+			"bus:spawn:"+tk.Reason,
+			"",
+			nil,
+			nil,
+			nil,
+		)
+		if cErr != nil {
+			if isPermanentSpawnTaskError(status, code) {
+				log.Printf("hub bus: spawn:%s msg %s in ticket %s permanently rejected (%d %s): %v", projectID, m.MsgID, tk.TicketID, status, code, cErr)
+				consumedMsgIDs = append(consumedMsgIDs, m.MsgID)
+				continue
+			}
+			handleTransient(cErr.Error())
+			return
+		}
+		consumedMsgIDs = append(consumedMsgIDs, m.MsgID)
+	}
+
+	for _, item := range feedItems {
+		goal := buildSpawnFeedItemGoal(tk, item)
+		createReq := protocol.CreateTaskRequest{
+			Title:          strings.TrimSpace(item.Title),
+			Goal:           goal,
+			IdempotencyKey: fmt.Sprintf("bus_wake:%s:f:%d", tk.TicketID, item.ItemSeq),
+		}
+		_, _, status, code, cErr := b.server.createTaskInternalFull(
+			ctx,
+			projectID,
+			createReq,
+			protocol.ActorSystem,
+			"bus:spawn:"+tk.Reason,
+			"",
+			nil,
+			nil,
+			nil,
+		)
+		if cErr != nil {
+			if isPermanentSpawnTaskError(status, code) {
+				log.Printf("hub bus: spawn:%s feed item %d in ticket %s permanently rejected (%d %s): %v", projectID, item.ItemSeq, tk.TicketID, status, code, cErr)
+				consumedFeedSeqs = append(consumedFeedSeqs, item.ItemSeq)
+				continue
+			}
+			handleTransient(cErr.Error())
+			return
+		}
+		consumedFeedSeqs = append(consumedFeedSeqs, item.ItemSeq)
+	}
+
+	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, consumedMsgIDs, consumedFeedSeqs, false)
 }
 
 type wakePromptBuildResult struct {

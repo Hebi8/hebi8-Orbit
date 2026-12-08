@@ -292,11 +292,10 @@ func (s *Server) resolveDelegateBusTarget(ctx context.Context, callerTask protoc
 		}
 		isRootLoop = true
 		if rootID := strings.TrimSpace(callerTask.RootTaskID); rootID != "" {
-			if rootTask, rErr := s.store.GetTask(ctx, rootID); rErr == nil && rootTask.ArchivedAt == nil {
-				return rootTask, true, http.StatusOK, "", nil
-			}
+			targetTaskID = rootID
+		} else {
+			targetTaskID = strings.TrimSpace(callerTask.ParentTaskID)
 		}
-		targetTaskID = strings.TrimSpace(callerTask.ParentTaskID)
 	case to == "@parent":
 		if strings.TrimSpace(callerTask.ParentTaskID) == "" {
 			return protocol.TaskSummary{}, false, http.StatusBadRequest, "ERR_NO_PARENT", errors.New("current session has no parent task for @parent")
@@ -319,6 +318,9 @@ func (s *Server) resolveDelegateBusTarget(ctx context.Context, callerTask protoc
 	}
 	if targetTask.ArchivedAt != nil {
 		return protocol.TaskSummary{}, false, http.StatusConflict, "ERR_TASK_ARCHIVED", fmt.Errorf("target task %s is archived", targetTaskID)
+	}
+	if isRootLoop && targetTask.State == protocol.TaskStateCancelled {
+		return protocol.TaskSummary{}, false, http.StatusConflict, "ERR_TASK_CANCELLED", fmt.Errorf("root task %s is cancelled", targetTaskID)
 	}
 
 	if !isRootLoop {

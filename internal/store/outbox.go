@@ -981,7 +981,8 @@ func applyStateFrameTx(
 		case protocol.AttemptCancelled:
 			drainFlag := 0
 			var steerVal any
-			if att.CancelReasonKind == "steer" {
+			isSteer := att.CancelReasonKind == "steer"
+			if isSteer {
 				res.AutoConsumeQueue = true
 				res.SteerInputID = att.SteerInputID
 				drainFlag = 1
@@ -1011,6 +1012,25 @@ func applyStateFrameTx(
 				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
 				WHERE inbox_id = ? AND state = 'open'
 			`, ts, ts, "inb:blk:"+att.AttemptID)
+			if !isSteer {
+				cancelReason := strings.TrimSpace(errDetail)
+				if cancelReason == "" {
+					cancelReason = "attempt cancelled"
+				}
+				if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{att.TaskID}, att.AttemptID, "superseded by cancellation", ts); err != nil {
+					return err
+				}
+				escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{att.TaskID}, false, cancelReason, ts)
+				if err != nil {
+					return err
+				}
+				seeds := append([]string{att.TaskID}, escalatedWorkers...)
+				_, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, cancelReason, ts)
+				if err != nil {
+					return err
+				}
+				res.Events = append(res.Events, cascadeEvs...)
+			}
 		}
 	}
 
@@ -1025,8 +1045,10 @@ func applyStateFrameTx(
 			if newState == protocol.AttemptNeedsVerification || newState == protocol.AttemptFailed || newState == protocol.AttemptExpired {
 				evVis = protocol.VisibilityInbox
 			}
-			if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, ts); err != nil {
-				return err
+			if !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
+				if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, ts); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1035,6 +1057,9 @@ func applyStateFrameTx(
 	}
 	evPayload := cloneMap(item.Payload)
 	evPayload["state"] = newState
+	if newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
+		evPayload["cancelReasonKind"] = "steer"
+	}
 	if errCode != "" {
 		evPayload["errorCode"] = errCode
 	}

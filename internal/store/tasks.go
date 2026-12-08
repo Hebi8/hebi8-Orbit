@@ -108,17 +108,20 @@ type CreateTaskParams struct {
 	PAIdempotency        *PAActionIdempotencySpec
 	RunnerParentGuard    *RunnerParentControlGuard
 	BusWakeReceipt       *BusWakeReceipt
+	ReviewGateBind       *ReviewGateBindSpec
 }
 
 // CreateTaskResult returns created (or idempotently found) entities and events.
 type CreateTaskResult struct {
-	Task                    protocol.TaskSummary
-	Attempt                 *AttemptRecord
-	Sources                 []protocol.TaskSource
-	Created                 bool
-	BusWakeAlreadyDelivered bool
-	ReplayedReceipt         *protocol.PAActionResult
-	Events                  []protocol.EventRecord
+	Task                     protocol.TaskSummary
+	Attempt                  *AttemptRecord
+	AttemptPrompt            string
+	Sources                  []protocol.TaskSource
+	Created                  bool
+	BusWakeAlreadyDelivered  bool
+	ReviewGateAlreadyHandled bool
+	ReplayedReceipt          *protocol.PAActionResult
+	Events                   []protocol.EventRecord
 }
 
 // CreateTask atomically inserts a new Task (including _scratch), optional TaskSources,
@@ -171,6 +174,26 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			return nil
 		}
 
+		if p.ReviewGateBind != nil {
+			var rgState, rgPendingStep string
+			var rgRound int
+			if gErr := tx.QueryRowContext(ctx, `
+				SELECT state, current_round, pending_step
+				FROM task_review_gates
+				WHERE worker_task_id = ?
+			`, strings.TrimSpace(p.ReviewGateBind.WorkerTaskID)).Scan(&rgState, &rgRound, &rgPendingStep); gErr != nil {
+				if errors.Is(gErr, sql.ErrNoRows) {
+					res.ReviewGateAlreadyHandled = true
+					return nil
+				}
+				return gErr
+			}
+			if rgState != "in_review" || rgRound != p.ReviewGateBind.ExpectedRound || rgPendingStep != "spawn_or_wake_reviewer" {
+				res.ReviewGateAlreadyHandled = true
+				return nil
+			}
+		}
+
 		if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
 			if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, p.BusWakeReceipt.TicketID); wErr != nil {
 				return wErr
@@ -220,6 +243,15 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				}
 				srcs, _ := listTaskSourcesTx(ctx, tx, existingTaskID)
 				res.Sources = srcs
+				if p.ReviewGateBind != nil {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE task_review_gates
+						SET reviewer_task_id = ?, pending_step = '', updated_at = ?
+						WHERE worker_task_id = ? AND state = 'in_review' AND current_round = ?
+					`, existingTaskID, now, strings.TrimSpace(p.ReviewGateBind.WorkerTaskID), p.ReviewGateBind.ExpectedRound); err != nil {
+						return fmt.Errorf("bind review gate reviewer on idempotency hit: %w", err)
+					}
+				}
 				if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
 					rcpt := *p.BusWakeReceipt
 					if rcpt.TaskID == "" {
@@ -254,7 +286,13 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		afterTaskID := strings.TrimSpace(p.AfterTaskID)
 		effectiveCreateAttempt := p.CreateAttempt
 		effectiveInputDeliveryID := strings.TrimSpace(p.InputDeliveryID)
+		effectiveAttemptPrompt := p.Prompt
+		if strings.TrimSpace(effectiveAttemptPrompt) == "" {
+			effectiveAttemptPrompt = p.Goal
+		}
+		effectiveTriggerPayload := cloneMap(p.TriggerPayload)
 		insertPipelineEdgeState := ""
+		predFastPathTaskID := ""
 		delegationDepth := 0
 
 		if settlePolicy != "" && settlePolicy != "immediate" && settlePolicy != "barrier" {
@@ -324,12 +362,13 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			}
 
 			if afterTaskID != "" {
+				var predProjectID string
 				var predParent, predState, predActiveAtt, predLatestDlv sql.NullString
 				var predArchived sql.NullInt64
 				if err := tx.QueryRowContext(ctx, `
-					SELECT parent_task_id, state, active_attempt_id, latest_delivery_id, archived_at
+					SELECT project_id, parent_task_id, state, active_attempt_id, latest_delivery_id, archived_at
 					FROM tasks WHERE task_id = ?
-				`, afterTaskID).Scan(&predParent, &predState, &predActiveAtt, &predLatestDlv, &predArchived); err != nil {
+				`, afterTaskID).Scan(&predProjectID, &predParent, &predState, &predActiveAtt, &predLatestDlv, &predArchived); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						return fmt.Errorf("%w: afterTaskId %s not found", ErrNotFound, afterTaskID)
 					}
@@ -341,12 +380,12 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				if !predParent.Valid || strings.TrimSpace(predParent.String) != p.ParentTaskID {
 					return fmt.Errorf("%w: afterTaskId %s must be a sibling child under the same parent %s", ErrInvalidInput, afterTaskID, p.ParentTaskID)
 				}
-				var predLastAttState string
+				var predLastAttID, predLastAttState string
 				_ = tx.QueryRowContext(ctx, `
-					SELECT state FROM attempts
+					SELECT attempt_id, state FROM attempts
 					WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 					ORDER BY attempt_no DESC LIMIT 1
-				`, afterTaskID).Scan(&predLastAttState)
+				`, afterTaskID).Scan(&predLastAttID, &predLastAttState)
 				var predGateState string
 				_ = tx.QueryRowContext(ctx, `
 					SELECT state FROM task_review_gates WHERE worker_task_id = ?
@@ -358,7 +397,8 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 					predLastAttState == string(protocol.AttemptCancelled) ||
 					predLastAttState == string(protocol.AttemptExpired) ||
 					predLastAttState == string(protocol.AttemptNeedsVerification) ||
-					predGateState == "escalated" {
+					predGateState == "escalated" ||
+					predGateState == "cancelled" {
 					return fmt.Errorf("%w: afterTaskId %s already ended without clean success", ErrInvalidInput, afterTaskID)
 				}
 				predGateLocked := predGateState == "active" || predGateState == "in_review" || predGateState == "revising"
@@ -367,8 +407,35 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 					!predGateLocked
 				if predAlreadySucceeded {
 					insertPipelineEdgeState = "fired"
-					if effectiveInputDeliveryID == "" && predLatestDlv.Valid && strings.TrimSpace(predLatestDlv.String) != "" {
-						effectiveInputDeliveryID = strings.TrimSpace(predLatestDlv.String)
+					predFastPathTaskID = afterTaskID
+					sameProject := strings.TrimSpace(predProjectID) != "" && strings.TrimSpace(predProjectID) == strings.TrimSpace(p.ProjectID)
+					var predCtx ChildResultContext
+					if predLastAttID != "" {
+						if loaded, lErr := loadAttemptChildResultContextTx(ctx, tx, afterTaskID, predLastAttID); lErr == nil {
+							predCtx = loaded
+						}
+					}
+					if predCtx.ChildTaskID == "" {
+						predCtx.ChildTaskID = afterTaskID
+						predCtx.ChildProjectID = predProjectID
+					}
+					if predCtx.DeliveryID == "" && predLatestDlv.Valid && strings.TrimSpace(predLatestDlv.String) != "" {
+						predCtx.DeliveryID = strings.TrimSpace(predLatestDlv.String)
+					}
+					if effectiveInputDeliveryID == "" && sameProject && predCtx.DeliveryID != "" {
+						effectiveInputDeliveryID = predCtx.DeliveryID
+					}
+					effectiveAttemptPrompt = BuildPipelineHandoffPrompt(effectiveAttemptPrompt, predCtx, !sameProject)
+					effectiveTriggerPayload["prompt"] = effectiveAttemptPrompt
+					effectiveTriggerPayload["pipelineFromTaskId"] = afterTaskID
+					if predLastAttID != "" {
+						effectiveTriggerPayload["pipelineFromAttemptId"] = predLastAttID
+					}
+					if !sameProject {
+						effectiveTriggerPayload["pipelineCrossProject"] = true
+					}
+					if predCtx.DeliveryID != "" {
+						effectiveTriggerPayload["pipelineFromDeliveryId"] = predCtx.DeliveryID
 					}
 				} else {
 					insertPipelineEdgeState = "active"
@@ -606,8 +673,8 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				Isolation:         p.Isolation,
 				RouteExplicit:     p.RouteExplicit,
 				TriggerKind:       p.TriggerKind,
-				TriggerPayload:    p.TriggerPayload,
-				Prompt:            p.Prompt,
+				TriggerPayload:    effectiveTriggerPayload,
+				Prompt:            effectiveAttemptPrompt,
 				WorktreePath:      p.WorktreePath,
 				BaseSHA:           p.BaseSHA,
 				InputDeliveryID:   effectiveInputDeliveryID,
@@ -625,7 +692,24 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				return err
 			}
 			res.Attempt = &att
+			res.AttemptPrompt = effectiveAttemptPrompt
 			res.Events = append(res.Events, evAtt)
+		}
+		if predFastPathTaskID != "" {
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE child_parent_notifications
+				SET status = 'skipped', last_error = ?, delivered_at = ?
+				WHERE child_task_id = ? AND status = 'pending'
+			`, fmt.Sprintf("handed off to downstream pipeline task %s", taskID), now, predFastPathTaskID)
+		}
+		if p.ReviewGateBind != nil {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET reviewer_task_id = ?, pending_step = '', updated_at = ?
+				WHERE worker_task_id = ? AND state = 'in_review' AND current_round = ?
+			`, taskID, now, strings.TrimSpace(p.ReviewGateBind.WorkerTaskID), p.ReviewGateBind.ExpectedRound); err != nil {
+				return fmt.Errorf("bind review gate reviewer: %w", err)
+			}
 		}
 
 		task, err := loadTaskSummaryTx(ctx, tx, taskID)
@@ -898,14 +982,14 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var projectID, taskGoal string
+		var projectID, taskGoal, taskStateStr string
 		var activeAttID, latestDlvID, desiredCfgJSON, reqResJSON sql.NullString
 		var archivedAt sql.NullInt64
 		var prefAdapter string
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, goal, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
+			SELECT project_id, state, goal, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &taskGoal, &activeAttID, &latestDlvID, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &taskStateStr, &taskGoal, &activeAttID, &latestDlvID, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
 		}
@@ -917,6 +1001,13 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 		}
 		if activeAttID.Valid && activeAttID.String != "" {
 			return fmt.Errorf("%w: task %s already has active attempt %s", ErrConflict, p.TaskID, activeAttID.String)
+		}
+		if protocol.TaskState(taskStateStr) == protocol.TaskStateQueued {
+			if waitingPipe, wErr := hasActiveIncomingPipelineEdgeTx(ctx, tx, p.TaskID); wErr != nil {
+				return wErr
+			} else if waitingPipe {
+				return fmt.Errorf("%w: task %s is waiting on an active predecessor pipeline task", ErrConflict, p.TaskID)
+			}
 		}
 
 		// B11: Unified needs_verification gate across ALL continuation entry points
@@ -1782,6 +1873,7 @@ type CancelTaskResult struct {
 	Attempt         AttemptRecord
 	CancelledNow    bool
 	NeedsRunnerSend bool
+	AffectedTaskIDs []string
 	ReplayedReceipt *protocol.PAActionResult
 	Events          []protocol.EventRecord
 }
@@ -1967,8 +2059,9 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 		}
 
 		var activeAttID sql.NullString
-		var projectID string
-		err := tx.QueryRowContext(ctx, `SELECT project_id, active_attempt_id FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &activeAttID)
+		var archivedAt sql.NullInt64
+		var projectID, taskStateStr string
+		err := tx.QueryRowContext(ctx, `SELECT project_id, state, active_attempt_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &taskStateStr, &activeAttID, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 		}
@@ -1976,6 +2069,73 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 			return err
 		}
 		if !activeAttID.Valid || activeAttID.String == "" {
+			if !archivedAt.Valid && protocol.TaskState(taskStateStr) == protocol.TaskStateQueued {
+				waitingPipe, wErr := hasActiveIncomingPipelineEdgeTx(ctx, tx, taskID)
+				if wErr != nil {
+					return wErr
+				}
+				if waitingPipe {
+					cancelReason := strings.TrimSpace(reason)
+					if cancelReason == "" {
+						cancelReason = "cancelled while waiting on predecessor pipeline task"
+					}
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE tasks
+						SET state = 'cancelled', waiting_reason = ?, pending_queue_drain = 0, pending_steer_input_id = NULL,
+						    version = version + 1, updated_at = ?
+						WHERE task_id = ? AND state = 'queued' AND active_attempt_id IS NULL
+					`, cancelReason, now, taskID); err != nil {
+						return err
+					}
+					evCancel, err := insertEventTx(ctx, tx, eventInsert{
+						StreamID:   "task:" + taskID,
+						ProjectID:  projectID,
+						TaskID:     taskID,
+						ActorKind:  protocol.ActorHuman,
+						ActorID:    actorID,
+						Kind:       protocol.EventTaskCancelled,
+						Visibility: protocol.VisibilityTimeline,
+						Payload: map[string]any{
+							"reason": cancelReason,
+						},
+						CreatedAt: now,
+					})
+					if err != nil {
+						return err
+					}
+					res.Events = append(res.Events, evCancel)
+					escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{taskID}, false, cancelReason, now)
+					if err != nil {
+						return err
+					}
+					if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{taskID}, "", cancelReason, now); err != nil {
+						return err
+					}
+					seeds := append([]string{taskID}, escalatedWorkers...)
+					cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, taskID, cancelReason, now)
+					if err != nil {
+						return err
+					}
+					res.Events = append(res.Events, cascadeEvs...)
+					res.AffectedTaskIDs = dedupeStrings(append(seeds, cascadedIDs...))
+					res.CancelledNow = true
+					res.NeedsRunnerSend = false
+					if idemp != nil && strings.TrimSpace(idemp.Key) != "" {
+						receipt := protocol.PAActionResult{
+							Action:  idemp.Action,
+							Status:  "ok",
+							Summary: fmt.Sprintf("已取消等待前置流水线的任务 %s", taskID),
+							Data: map[string]any{
+								"taskId": taskID,
+							},
+						}
+						if err := savePAActionReceiptTx(ctx, tx, idemp, receipt, now); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+			}
 			return fmt.Errorf("%w: task %s has no active attempt", ErrConflict, taskID)
 		}
 
@@ -2019,9 +2179,11 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 			att.CancelReasonKind = "human"
 			att.SteerInputID = ""
 			res.Attempt = att
-			if err := cancelAttemptTx(ctx, tx, att, actorID, reason, now, &res.Events); err != nil {
+			affected, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
+			if err != nil {
 				return err
 			}
+			res.AffectedTaskIDs = affected
 			res.CancelledNow = true
 			res.NeedsRunnerSend = !neverDispatched
 		}
@@ -2046,12 +2208,17 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 }
 
 func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) error {
+	_, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, events)
+	return err
+}
+
+func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, error) {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = 'cancelled', error_code = 'CANCELLED', error_detail = ?, finished_at = ?
 		WHERE attempt_id = ?
 	`, reason, now, att.AttemptID); err != nil {
-		return err
+		return nil, err
 	}
 	if att.PromptDispatched && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
@@ -2059,7 +2226,7 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
 			WHERE wb_session_id = ?
 		`, att.AttemptNo, att.WBSessionID); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if att.TriggerKind.IsInternalRollover() {
@@ -2068,21 +2235,21 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 				UPDATE tasks SET active_attempt_id = NULL
 				WHERE task_id = ? AND active_attempt_id = ?
 			`, att.TaskID, att.AttemptID); err != nil {
-				return err
+				return nil, err
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
 				WHERE task_id = ? AND active_attempt_id = ?
 			`, att.TaskID, att.AttemptID); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptCancelled, "CANCELLED", reason, now); err != nil {
-			return err
+			return nil, err
 		}
 		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now); err != nil {
-			return err
+			return nil, err
 		}
 		ev1, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + att.TaskID,
@@ -2100,40 +2267,48 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 			CreatedAt: now,
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		*events = append(*events, ev1)
-		return nil
+		return []string{att.TaskID}, nil
+	}
+
+	isSteer := att.CancelReasonKind == "steer"
+	drainFlag := 0
+	var steerVal any
+	if isSteer && att.SteerInputID != "" {
+		drainFlag = 1
+		steerVal = att.SteerInputID
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
 		SET state = 'cancelled', active_attempt_id = NULL, waiting_reason = NULL,
-		    pending_queue_drain = 0, pending_steer_input_id = NULL,
+		    pending_queue_drain = ?, pending_steer_input_id = ?,
 		    version = version + 1, updated_at = ?
 		WHERE task_id = ? AND active_attempt_id = ?
-	`, now, att.TaskID, att.AttemptID); err != nil {
-		return err
+	`, drainFlag, steerVal, now, att.TaskID, att.AttemptID); err != nil {
+		return nil, err
 	}
 	// Release any queued annotations tied to this attempt back to 'open' and report affected deliveries (S6)
 	revertedDeliveryIDs, _ := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID)
 	if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
-		return err
+		return nil, err
 	}
 	// Expire any pending approvals on this attempt & resolve their inbox cards
 	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now); err != nil {
-		return err
+		return nil, err
 	}
 	_, _ = tx.ExecContext(ctx, `
 		UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
 		WHERE inbox_id = ? AND state = 'open'
 	`, now, now, "inb:blk:"+att.AttemptID)
-	if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, protocol.AttemptCancelled, now); err != nil {
-		return err
-	}
 
 	ev1Payload := map[string]any{
 		"state":  protocol.AttemptCancelled,
 		"reason": reason,
+	}
+	if isSteer {
+		ev1Payload["cancelReasonKind"] = "steer"
 	}
 	if len(revertedDeliveryIDs) > 0 {
 		ev1Payload["revertedDeliveryIds"] = revertedDeliveryIDs
@@ -2152,8 +2327,30 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 		CreatedAt:  now,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
+	*events = append(*events, ev1)
+
+	if isSteer {
+		return []string{att.TaskID}, nil
+	}
+
+	if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{att.TaskID}, att.AttemptID, "superseded by cancellation", now); err != nil {
+		return nil, err
+	}
+	if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, protocol.AttemptCancelled, now); err != nil {
+		return nil, err
+	}
+	escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{att.TaskID}, false, reason, now)
+	if err != nil {
+		return nil, err
+	}
+	seeds := append([]string{att.TaskID}, escalatedWorkers...)
+	cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, reason, now)
+	if err != nil {
+		return nil, err
+	}
+
 	ev2, err := insertEventTx(ctx, tx, eventInsert{
 		StreamID:   "task:" + att.TaskID,
 		ProjectID:  att.ProjectID,
@@ -2169,10 +2366,11 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 		CreatedAt: now,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	*events = append(*events, ev1, ev2)
-	return nil
+	*events = append(*events, ev2)
+	*events = append(*events, cascadeEvs...)
+	return dedupeStrings(append(seeds, cascadedIDs...)), nil
 }
 
 // expireAttemptInTx transitions an active attempt whose lease has expired inside an existing write tx.
@@ -2752,9 +2950,11 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 			att.CancelReasonKind = "human"
 			att.SteerInputID = ""
 			res.Attempt = att
-			if err := cancelAttemptTx(ctx, tx, att, actorID, reason, now, &res.Events); err != nil {
+			affected, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
+			if err != nil {
 				return err
 			}
+			res.AffectedTaskIDs = affected
 			res.CancelledNow = true
 			res.NeedsRunnerSend = false
 		}
@@ -2767,16 +2967,22 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 // dismissing open inbox items, deactivating ryugi_bindings, and emitting task.archived.
 // Returns ErrTaskActive if the task or any subtask currently has an active attempt.
 func (s *Store) ArchiveTask(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, *protocol.EventRecord, error) {
-	task, _, ev, err := s.ArchiveTaskWithTree(ctx, taskID, actorID)
+	task, _, events, err := s.ArchiveTaskWithTree(ctx, taskID, actorID)
+	var ev *protocol.EventRecord
+	if len(events) > 0 {
+		e := events[0]
+		ev = &e
+	}
 	return task, ev, err
 }
 
 // ArchiveTaskWithTree archives a task and its entire descendant tree in one transaction,
-// also returning all affected task IDs (parent + descendants) for downstream sidecar sync.
-func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, []string, *protocol.EventRecord, error) {
+// closing unfinished review gates, cascading downstream queued pipeline siblings, skipping
+// stale pending parent notifications, and returning all affected task IDs and events.
+func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string) (protocol.TaskSummary, []string, []protocol.EventRecord, error) {
 	var out protocol.TaskSummary
 	var affectedIDs []string
-	var emitted *protocol.EventRecord
+	var events []protocol.EventRecord
 	now := time.Now().UnixMilli()
 	if actorID == "" {
 		actorID = "human"
@@ -2797,7 +3003,6 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		if err != nil {
 			return err
 		}
-		affectedIDs = allIDs
 		ph := sqlPlaceholders(len(allIDs))
 		idArgs := toAnySlice(allIDs)
 
@@ -2853,6 +3058,34 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 			return fmt.Errorf("deactivate ryugi_bindings: %w", err)
 		}
 
+		escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, allIDs, true, "task archived", now)
+		if err != nil {
+			return fmt.Errorf("settle review gates on archive: %w", err)
+		}
+		cascadeSeeds := append(append([]string(nil), allIDs...), escalatedWorkers...)
+		cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(
+			ctx, tx, cascadeSeeds, taskID,
+			fmt.Sprintf("predecessor task %s archived", taskID), now,
+		)
+		if err != nil {
+			return fmt.Errorf("cascade pipeline on archive: %w", err)
+		}
+		edgeArgs := make([]any, 0, len(allIDs)*2+1)
+		edgeArgs = append(edgeArgs, now)
+		edgeArgs = append(edgeArgs, idArgs...)
+		edgeArgs = append(edgeArgs, idArgs...)
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
+			WHERE state = 'active' AND (from_task_id IN (%s) OR to_task_id IN (%s))
+		`, ph, ph), edgeArgs...); err != nil {
+			return fmt.Errorf("cancel wakeup_edges on archive: %w", err)
+		}
+		if err := skipChildParentNotificationsForTasksTx(ctx, tx, allIDs, "", "task archived", now); err != nil {
+			return fmt.Errorf("skip child_parent_notifications on archive: %w", err)
+		}
+
+		affectedIDs = dedupeStrings(append(cascadeSeeds, cascadedIDs...))
+
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,
 			ProjectID:  projectID,
@@ -2871,7 +3104,7 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		if err != nil {
 			return err
 		}
-		emitted = &ev
+		events = append([]protocol.EventRecord{ev}, cascadeEvs...)
 
 		task, err := loadTaskSummaryTx(ctx, tx, taskID)
 		if err != nil {
@@ -2880,7 +3113,7 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		out = task
 		return nil
 	})
-	return out, affectedIDs, emitted, err
+	return out, affectedIDs, events, err
 }
 
 // UnarchiveTask restores an archived task and its subtasks, reactivating ryugi_bindings
@@ -2992,17 +3225,24 @@ func (s *Store) UnarchiveTaskWithTree(ctx context.Context, taskID, actorID strin
 // a deduplicated list of deleted deliveryIDs (so Hub cleans up only under its own dataDir/deliveries/),
 // and the emitted task.deleted event. Symmetrically decrements delivery_blobs.ref_count for removed deliveries.
 func (s *Store) DeleteTask(ctx context.Context, taskID, actorID string) (string, []string, *protocol.EventRecord, error) {
-	projID, dlvIDs, _, ev, err := s.DeleteTaskWithTree(ctx, taskID, actorID)
+	projID, dlvIDs, _, _, events, err := s.DeleteTaskWithTree(ctx, taskID, actorID)
+	var ev *protocol.EventRecord
+	if len(events) > 0 {
+		e := events[0]
+		ev = &e
+	}
 	return projID, dlvIDs, ev, err
 }
 
 // DeleteTaskWithTree permanently deletes a task and its descendant tree in one transaction,
-// also returning all deleted task IDs (parent + descendants) for downstream sidecar sync.
-func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) (string, []string, []string, *protocol.EventRecord, error) {
+// settling paired review gates, cascading downstream queued pipeline siblings, cancelling
+// armed wake_gates targeting deleted tasks, and returning all deleted/cascaded IDs and events.
+func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) (string, []string, []string, []string, []protocol.EventRecord, error) {
 	var projectID string
 	var deliveryIDs []string
 	var deletedIDs []string
-	var emitted *protocol.EventRecord
+	var cascadedIDs []string
+	var events []protocol.EventRecord
 	now := time.Now().UnixMilli()
 	if actorID == "" {
 		actorID = "human"
@@ -3206,15 +3446,46 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 			return fmt.Errorf("delete events: %w", err)
 		}
 
-		// 12b. task_rollover_state, wakeup_edges, task_review_gates
+		// 12b. Settle paired review gates & downstream pipeline sibling chains BEFORE removing edges/gates.
+		escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, allIDs, true, "task deleted", now)
+		if err != nil {
+			return fmt.Errorf("settle review gates on delete: %w", err)
+		}
+		cascadeSeeds := append(append([]string(nil), allIDs...), escalatedWorkers...)
+		dsCancelledIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(
+			ctx, tx, cascadeSeeds, taskID,
+			fmt.Sprintf("predecessor task %s deleted", taskID), now,
+		)
+		if err != nil {
+			return fmt.Errorf("cascade pipeline on delete: %w", err)
+		}
+		cascadedIDs = dedupeStrings(append(append([]string(nil), dsCancelledIDs...), escalatedWorkers...))
+
+		// Cancel any armed wake_gates whose target_mailbox points to a deleted task.
+		mbArgs := make([]any, 0, len(allIDs)+1)
+		mbArgs = append(mbArgs, now)
+		for _, id := range allIDs {
+			mbArgs = append(mbArgs, "task:"+id)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE wake_gates SET state = 'cancelled', updated_at = ?
+			WHERE state = 'armed' AND target_mailbox IN (%s)
+		`, ph), mbArgs...); err != nil {
+			return fmt.Errorf("cancel wake_gates targeting deleted tasks: %w", err)
+		}
+
+		// task_rollover_state, wakeup_edges, task_review_gates
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_rollover_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete task_rollover_state: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM wakeup_edges WHERE from_task_id IN (%s) OR to_task_id IN (%s)`, ph, ph), append(append([]any(nil), idArgs...), idArgs...)...); err != nil {
 			return fmt.Errorf("delete wakeup_edges: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_review_gates WHERE worker_task_id IN (%s) OR parent_task_id IN (%s) OR reviewer_task_id IN (%s)`, ph, ph, ph), append(append(append([]any(nil), idArgs...), idArgs...), idArgs...)...); err != nil {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_review_gates WHERE worker_task_id IN (%s) OR parent_task_id IN (%s)`, ph, ph), append(append([]any(nil), idArgs...), idArgs...)...); err != nil {
 			return fmt.Errorf("delete task_review_gates: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE task_review_gates SET reviewer_task_id = '', updated_at = ? WHERE reviewer_task_id IN (%s)`, ph), append([]any{now}, idArgs...)...); err != nil {
+			return fmt.Errorf("clear dangling reviewer_task_id in task_review_gates: %w", err)
 		}
 
 		// 13. subtasks (deepest first) -> target task
@@ -3242,10 +3513,10 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		if err != nil {
 			return err
 		}
-		emitted = &ev
+		events = append([]protocol.EventRecord{ev}, cascadeEvs...)
 		return nil
 	})
-	return projectID, deliveryIDs, deletedIDs, emitted, err
+	return projectID, deliveryIDs, deletedIDs, cascadedIDs, events, err
 }
 
 // CrossAdapterDeltaTurn summarizes one terminal turn produced by another ACP session

@@ -1256,3 +1256,745 @@ func TestWave2_SpawnMailboxMultiConditionWakeGateAndHMACWebhooks(t *testing.T) {
 	}
 	finishAttemptWithReply(t, env, dfWHSpawned, "prov_wh_1", "triaged", protocol.AttemptSucceeded)
 }
+
+func TestWave2R1_LongReviewVerdictSteerAndReviewerDelete(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "R1 Review Parent",
+		Goal:  "Manage reviewed workers",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfP1 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfP1, "prov_r1p", "parent idle", protocol.AttemptSucceeded)
+
+	// 1. Long Reviewer report (>4500 runes) with trailing <review_verdict status="approved"/>
+	//    AND verify reviewer_task_id is already bound in SQLite BEFORE attempt.dispatch reaches Runner!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Long Verdict Worker",
+		Role:         "backend",
+		Goal:         "Implement parser",
+		SettlePolicy: "immediate",
+		ReviewGate: &protocol.ReviewGateSpec{
+			Adapter:   protocol.AdapterAgy,
+			Rubric:    "Zero panics on malformed inputs",
+			MaxRounds: 2,
+		},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create worker 1 = %d: %s", code, string(raw))
+	}
+	var w1 protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &w1)
+	dfW1 := col.waitTask(t, w1.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfW1, "prov_r1w1", "parser ready", protocol.AttemptSucceeded)
+
+	dfRev1 := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.TaskID != parent.Task.TaskID && df.TaskID != w1.Task.TaskID
+	}, "reviewer 1 round 1")
+	gateBeforeFinish, found, err := env.st.GetReviewGateByWorker(ctx, w1.Task.TaskID)
+	if err != nil || !found {
+		t.Fatalf("GetReviewGateByWorker: found=%v err=%v", found, err)
+	}
+	if gateBeforeFinish.ReviewerTaskID != dfRev1.TaskID || gateBeforeFinish.PendingStep != "" {
+		t.Fatalf("expected reviewer_task_id=%s bound and pending_step cleared BEFORE dispatch, got reviewer=%q pending=%q",
+			dfRev1.TaskID, gateBeforeFinish.ReviewerTaskID, gateBeforeFinish.PendingStep)
+	}
+
+	longPrefix := strings.Repeat("详细的逐行静态与动态审查报告正文内容。", 260) // > 4600 runes
+	if len([]rune(longPrefix)) <= 4500 {
+		t.Fatalf("expected longPrefix > 4500 runes, got %d", len([]rune(longPrefix)))
+	}
+	longApprovalReply := longPrefix + "\n<review_verdict status=\"approved\"/>"
+	finishAttemptWithReply(t, env, dfRev1, "prov_r1rev1", longApprovalReply, protocol.AttemptSucceeded)
+
+	dfPApproved := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	wantBadge := fmt.Sprintf("[Review Gate: APPROVED by %s (round 1)]", dfRev1.TaskID)
+	if !strings.Contains(dfPApproved.Prompt, wantBadge) {
+		t.Fatalf("expected long >4500-rune report with trailing approved tag to approve gate (%q), got:\n%s", wantBadge, dfPApproved.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfPApproved, "prov_r1p", "accepted", protocol.AttemptSucceeded)
+
+	// 2. Human Steer (mode="steer") during Worker Round 2 MUST NOT escalate review gate;
+	//    replacement attempt succeeds and proceeds to Reviewer Round 2 approval!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Steered Worker",
+		Role:         "backend",
+		Goal:         "Implement rate limiter",
+		SettlePolicy: "immediate",
+		ReviewGate: &protocol.ReviewGateSpec{
+			Adapter:   protocol.AdapterAgy,
+			Rubric:    "Must handle burst & empty key",
+			MaxRounds: 2,
+		},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create worker 2 = %d: %s", code, string(raw))
+	}
+	var w2 protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &w2)
+	dfW2R1 := col.waitTask(t, w2.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfW2R1, "prov_r1w2", "v1 rate limiter", protocol.AttemptSucceeded)
+
+	dfRev2R1 := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.TaskID != parent.Task.TaskID && df.TaskID != w2.Task.TaskID && df.TaskID != dfRev1.TaskID
+	}, "reviewer 2 round 1")
+	rev2ID := dfRev2R1.TaskID
+	finishAttemptWithReply(t, env, dfRev2R1, "prov_r1rev2",
+		"<review_verdict status=\"changes_requested\">Handle empty bucket key</review_verdict>",
+		protocol.AttemptSucceeded)
+
+	dfW2R2 := col.waitTask(t, w2.Task.TaskID, 5*time.Second)
+	// Transition Round 2 attempt into AttemptRunning so Steer uses the live-attempt cancel path.
+	now := time.Now().UnixMilli()
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfW2R2.AttemptID,
+		LeaseToken: dfW2R2.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "evt_run_" + dfW2R2.AttemptID,
+			FrameType: protocol.OutboxFrameState,
+			Payload:   map[string]any{"state": string(protocol.AttemptRunning)},
+			TS:        now,
+		}},
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		att, err := env.st.GetAttemptRecord(ctx, dfW2R2.AttemptID)
+		if err == nil && att.State == protocol.AttemptRunning {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Human sends Steer on Worker Round 2!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+w2.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Also add burst cap telemetry",
+		Mode:    protocol.FollowupModeSteer,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("steer worker round 2 = %d: %s", code, string(raw))
+	}
+	// Runner acknowledges cancellation of dfW2R2.
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  dfW2R2.AttemptID,
+		LeaseToken: dfW2R2.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2,
+			EventID:   "evt_steer_cancel_" + dfW2R2.AttemptID,
+			FrameType: protocol.OutboxFrameState,
+			Payload:   map[string]any{"state": string(protocol.AttemptCancelled), "errorDetail": "steered"},
+			TS:        now + 10,
+		}},
+	})
+
+	// Hub MUST NOT escalate review gate; it auto-dispatches steered replacement attempt on Worker W2!
+	dfW2R2Steered := col.waitTask(t, w2.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfW2R2Steered.Prompt, "Also add burst cap telemetry") {
+		t.Fatalf("expected steered replacement attempt prompt, got:\n%s", dfW2R2Steered.Prompt)
+	}
+	col.assertNoTask(t, parent.Task.TaskID, 300*time.Millisecond)
+	gateMidSteer, found, err := env.st.GetReviewGateByWorker(ctx, w2.Task.TaskID)
+	if err != nil || !found || gateMidSteer.State != "revising" {
+		t.Fatalf("expected review gate to stay revising across human steer, got found=%v state=%q err=%v", found, gateMidSteer.State, err)
+	}
+
+	// 3. Delete idle Reviewer rev2ID while gate is 'revising' -> gate MUST NOT be deleted or bypassed;
+	//    when Worker finishes Round 2, Hub spawns a FRESH Reviewer rev2Replacement!
+	code, raw = env.doAPI(t, http.MethodDelete, "/api/tasks/"+rev2ID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete idle reviewer during revising = %d: %s", code, string(raw))
+	}
+	gateAfterDel, found, err := env.st.GetReviewGateByWorker(ctx, w2.Task.TaskID)
+	if err != nil || !found || gateAfterDel.State != "revising" || gateAfterDel.ReviewerTaskID != "" {
+		t.Fatalf("expected review gate preserved in revising with empty reviewer_task_id after reviewer delete, got found=%v gate=%+v err=%v", found, gateAfterDel, err)
+	}
+
+	finishAttemptWithReply(t, env, dfW2R2Steered, "prov_r1w2", "Added empty key guard & burst cap telemetry", protocol.AttemptSucceeded)
+	dfRev2Replacement := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.TaskID != parent.Task.TaskID && df.TaskID != w2.Task.TaskID && df.TaskID != rev2ID && df.TaskID != dfRev1.TaskID
+	}, "replacement reviewer round 2")
+	if dfRev2Replacement.TaskID == rev2ID {
+		t.Fatalf("expected brand-new replacement reviewer after deleting %s", rev2ID)
+	}
+	finishAttemptWithReply(t, env, dfRev2Replacement, "prov_r1rev2b",
+		"<review_verdict status=\"approved\">Steered revision & replacement reviewer approved</review_verdict>",
+		protocol.AttemptSucceeded)
+
+	dfP2Approved := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	wantBadge2 := fmt.Sprintf("[Review Gate: APPROVED by %s (round 2)]", dfRev2Replacement.TaskID)
+	if !strings.Contains(dfP2Approved.Prompt, wantBadge2) {
+		t.Fatalf("expected parent prompt with %q, got:\n%s", wantBadge2, dfP2Approved.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfP2Approved, "prov_r1p", "done", protocol.AttemptSucceeded)
+
+	// 4. Reviewer archived/deleted while gate is 'in_review' -> MUST explicitly escalate gate and wake parent!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Worker InReview Archive",
+		Role:         "backend",
+		Goal:         "Implement billing webhook",
+		SettlePolicy: "immediate",
+		ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 2},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create worker 3 = %d: %s", code, string(raw))
+	}
+	var w3 protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &w3)
+	dfW3 := col.waitTask(t, w3.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfW3, "prov_r1w3", "billing webhook v1", protocol.AttemptSucceeded)
+
+	dfRev3 := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.TaskID != parent.Task.TaskID && df.TaskID != w3.Task.TaskID &&
+			df.TaskID != dfRev1.TaskID && df.TaskID != rev2ID && df.TaskID != dfRev2Replacement.TaskID
+	}, "reviewer 3 round 1")
+	// Cancel Reviewer 3 -> must escalate gate and immediately unlock parent!
+	finishAttemptWithReply(t, env, dfRev3, "prov_r1rev3", "cancelled by human", protocol.AttemptCancelled)
+	dfP3Escalated := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfP3Escalated.Prompt, "[Review Gate: ESCALATED") {
+		t.Fatalf("expected parent prompt with ESCALATED badge after cancelling reviewer in_review, got:\n%s", dfP3Escalated.Prompt)
+	}
+	gate3, found3, _ := env.st.GetReviewGateByWorker(ctx, w3.Task.TaskID)
+	if !found3 || gate3.State != "escalated" {
+		t.Fatalf("expected gate3 state=escalated, got found=%v state=%q", found3, gate3.State)
+	}
+	finishAttemptWithReply(t, env, dfP3Escalated, "prov_r1p", "acked escalation", protocol.AttemptSucceeded)
+}
+
+func TestWave2R1_QueuedPipelineFollowupCancelArchiveDeleteAndFastPath(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Pipeline Lifecycle Parent",
+		Goal:  "Test pipeline lifecycle",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfP1 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfP1, "prov_plp", "idle", protocol.AttemptSucceeded)
+
+	// 1. Create A -> B (with ReviewGate) -> C inside Barrier group "grp-pipe-cancel".
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Pipe A",
+		Goal:         "Run stage A",
+		SettlePolicy: "barrier",
+		BarrierGroup: "grp-pipe-cancel",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create A = %d: %s", code, string(raw))
+	}
+	var taskA protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &taskA)
+	dfA := col.waitTask(t, taskA.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Pipe B",
+		Goal:         "Run stage B",
+		SettlePolicy: "barrier",
+		BarrierGroup: "grp-pipe-cancel",
+		AfterTaskID:  taskA.Task.TaskID,
+		ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 2},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create B = %d: %s", code, string(raw))
+	}
+	var taskB protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &taskB)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Pipe C",
+		Goal:         "Run stage C",
+		SettlePolicy: "barrier",
+		BarrierGroup: "grp-pipe-cancel",
+		AfterTaskID:  taskB.Task.TaskID,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create C = %d: %s", code, string(raw))
+	}
+	var taskC protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &taskC)
+
+	// Followup to waiting queued task B MUST enqueue into task_pending_inputs (202), NEVER jump ahead!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskB.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Remember to emit metrics",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted queuing followup on waiting queued pipeline task B, got %d: %s", code, string(raw))
+	}
+	col.assertNoTask(t, taskB.Task.TaskID, 250*time.Millisecond)
+	bNow, _ := env.st.GetTask(ctx, taskB.Task.TaskID)
+	if bNow.State != protocol.TaskStateQueued || bNow.ActiveAttemptID != "" {
+		t.Fatalf("expected B to remain queued without active attempt, got state=%s active=%q", bNow.State, bNow.ActiveAttemptID)
+	}
+
+	// Direct CancelTask on waiting queued task B MUST succeed (200), close B's review gate, and cascade-cancel C!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskB.Task.TaskID+"/cancel", protocol.CancelTaskRequest{
+		Reason: "skip stage B",
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 OK cancelling waiting queued task B, got %d: %s", code, string(raw))
+	}
+	bAfter, _ := env.st.GetTask(ctx, taskB.Task.TaskID)
+	cAfter, _ := env.st.GetTask(ctx, taskC.Task.TaskID)
+	if bAfter.State != protocol.TaskStateCancelled || cAfter.State != protocol.TaskStateCancelled {
+		t.Fatalf("expected B and C both cancelled, got B=%s C=%s", bAfter.State, cAfter.State)
+	}
+	gateB, foundB, _ := env.st.GetReviewGateByWorker(ctx, taskB.Task.TaskID)
+	if !foundB || gateB.State != "cancelled" {
+		t.Fatalf("expected B's review gate closed to cancelled, got found=%v state=%q", foundB, gateB.State)
+	}
+
+	// Finish A -> B MUST NOT launch, and Barrier MUST immediately release and wake Parent with A's result!
+	finishAttemptWithReply(t, env, dfA, "prov_pla", "STAGE_A_ONLY_RESULT", protocol.AttemptSucceeded)
+	col.assertNoTask(t, taskB.Task.TaskID, 250*time.Millisecond)
+	dfP2 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfP2.Prompt, "STAGE_A_ONLY_RESULT") {
+		t.Fatalf("expected barrier to release immediately after A succeeded with cancelled B/C, got:\n%s", dfP2.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfP2, "prov_plp", "acked", protocol.AttemptSucceeded)
+
+	// 2. Archive middle sibling Y in X -> Y -> Z (Barrier) cascades Z; Delete middle sibling Y2 cancels Z2 AND armed wake_gate!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Mid X",
+		Goal:         "Run X",
+		SettlePolicy: "barrier",
+		BarrierGroup: "grp-mid-arch",
+	}, nil)
+	var taskX protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &taskX)
+	dfX := col.waitTask(t, taskX.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Mid Y",
+		Goal:         "Run Y",
+		SettlePolicy: "barrier",
+		BarrierGroup: "grp-mid-arch",
+		AfterTaskID:  taskX.Task.TaskID,
+	}, nil)
+	var taskY protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &taskY)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Mid Z",
+		Goal:         "Run Z",
+		SettlePolicy: "barrier",
+		BarrierGroup: "grp-mid-arch",
+		AfterTaskID:  taskY.Task.TaskID,
+	}, nil)
+	var taskZ protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &taskZ)
+
+	// Arm a wake_gate targeting taskY, then archive Y -> Z cancelled; then delete Y -> wake_gate cancelled!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/gates", map[string]any{
+		"target_mailbox": taskY.Task.TaskID,
+		"title":          "Gate for Y",
+		"required_facts": []string{"external:never"},
+		"wake_prompt":    "should cancel on delete",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create wake_gate for Y = %d: %s", code, string(raw))
+	}
+	var yGate store.WakeGateRecord
+	_ = json.Unmarshal(raw, &yGate)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskY.Task.TaskID+"/archive", protocol.ArchiveTaskRequest{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("archive middle sibling Y = %d: %s", code, string(raw))
+	}
+	zAfterArch, _ := env.st.GetTask(ctx, taskZ.Task.TaskID)
+	if zAfterArch.State != protocol.TaskStateCancelled {
+		t.Fatalf("expected downstream sibling Z cancelled on archiving Y, got %s", zAfterArch.State)
+	}
+	code, raw = env.doAPI(t, http.MethodDelete, "/api/tasks/"+taskY.Task.TaskID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete middle sibling Y = %d: %s", code, string(raw))
+	}
+	cancelledGates, _ := env.st.ListWakeGates(ctx, "cancelled")
+	foundCancelledGate := false
+	for _, g := range cancelledGates {
+		if g.GateID == yGate.GateID {
+			foundCancelledGate = true
+			break
+		}
+	}
+	if !foundCancelledGate {
+		t.Fatalf("expected DeleteTaskWithTree to cancel armed wake_gate %s targeting deleted task %s", yGate.GateID, taskY.Task.TaskID)
+	}
+	finishAttemptWithReply(t, env, dfX, "prov_plx", "STAGE_X_DONE_UNBLOCKED", protocol.AttemptSucceeded)
+	dfP3 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfP3.Prompt, "STAGE_X_DONE_UNBLOCKED") {
+		t.Fatalf("expected parent barrier released after X finished, got:\n%s", dfP3.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfP3, "prov_plp", "acked x", protocol.AttemptSucceeded)
+
+	// 3. Fast path (predecessor already succeeded as pure-text research with NO delivery):
+	//    downstream child MUST receive predecessor's text conclusion summary!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Research Fast",
+		Goal:         "Investigate caching options",
+		SettlePolicy: "immediate",
+	}, nil)
+	var resFast protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &resFast)
+	dfResFast := col.waitTask(t, resFast.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfResFast, "prov_rf", "PURE_TEXT_RESEARCH_CONCLUSION_42", protocol.AttemptSucceeded)
+	dfP4 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfP4, "prov_plp", "spawn impl next", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Impl Fast",
+		Goal:         "Implement recommended cache",
+		SettlePolicy: "immediate",
+		AfterTaskID:  resFast.Task.TaskID,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create fast-path child = %d: %s", code, string(raw))
+	}
+	var implFast protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &implFast)
+	dfImplFast := col.waitTask(t, implFast.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfImplFast.Prompt, "PURE_TEXT_RESEARCH_CONCLUSION_42") || !strings.Contains(dfImplFast.Prompt, "Implement recommended cache") {
+		t.Fatalf("expected fast-path pipeline child prompt to preserve predecessor pure-text summary, got:\n%s", dfImplFast.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfImplFast, "prov_if", "done", protocol.AttemptSucceeded)
+}
+
+func TestWave2R1_CrossProjectPipelineCheckpointIsolation(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Cross-Project Parent",
+		Goal:  "Coordinate demo-app -> billing-app pipeline",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfP1 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfP1, "prov_xpp", "idle", protocol.AttemptSucceeded)
+
+	// Stage A in demo-app
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		ProjectID:    "demo-app",
+		Title:        "Demo API Stage",
+		Goal:         "Update demo-app schema",
+		SettlePolicy: "immediate",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create demo stage = %d: %s", code, string(raw))
+	}
+	var demoChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &demoChild)
+	dfDemo := col.waitTask(t, demoChild.Task.TaskID, 5*time.Second)
+
+	// Queued Stage B in billing-app (DIFFERENT project!) with after_task_id = demoChild
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		ProjectID:    "billing-app",
+		Title:        "Billing Consumer Queued",
+		Goal:         "Consume demo schema in billing-app",
+		SettlePolicy: "immediate",
+		AfterTaskID:  demoChild.Task.TaskID,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create cross-project queued stage = %d: %s", code, string(raw))
+	}
+	var billingQueued protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &billingQueued)
+
+	// Register a formal delivery on demoChild's attempt in demo-app before completing it.
+	const demoDeliveryID = "dlv_demo_cross_001"
+	now := time.Now().UnixMilli()
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO deliveries (
+			delivery_id, project_id, task_id, attempt_id, source_machine_id, repo_identity,
+			base_sha, head_sha, git_ref, kind, summary, manifest_json, created_at
+		) VALUES (?, 'demo-app', ?, ?, 'hub-node', 'folder:demo-app', 'aaa111', 'bbb222', 'refs/deliveries/dlv_demo_cross_001', 'code_diff', 'Added /v2/invoice endpoint', '{"filesChanged":2,"insertions":40,"deletions":5}', ?)
+	`, demoDeliveryID, demoChild.Task.TaskID, dfDemo.AttemptID, now); err != nil {
+		t.Fatalf("insert demo delivery: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE attempts SET output_delivery_id = ? WHERE attempt_id = ?`, demoDeliveryID, dfDemo.AttemptID); err != nil {
+		t.Fatalf("bind attempt output_delivery_id: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE tasks SET latest_delivery_id = ? WHERE task_id = ?`, demoDeliveryID, demoChild.Task.TaskID); err != nil {
+		t.Fatalf("bind task latest_delivery_id: %v", err)
+	}
+
+	finishAttemptWithReply(t, env, dfDemo, "prov_demo", "DEMO_SCHEMA_READY_V2", protocol.AttemptSucceeded)
+
+	// Queued billing-app child MUST NOT receive demo-app's delivery ID in InputDeliveryID,
+	// while its handoff prompt MUST include both DEMO_SCHEMA_READY_V2 and dlv_demo_cross_001!
+	dfBillingQ := col.waitTask(t, billingQueued.Task.TaskID, 5*time.Second)
+	attBillingQ, _ := env.st.GetAttemptRecord(ctx, dfBillingQ.AttemptID)
+	if dfBillingQ.InputDelivery != nil || attBillingQ.InputDeliveryID != "" {
+		t.Fatalf("cross-project pipeline MUST NOT set InputDelivery to predecessor project's delivery, got frame=%+v db=%q", dfBillingQ.InputDelivery, attBillingQ.InputDeliveryID)
+	}
+	if !strings.Contains(dfBillingQ.Prompt, "DEMO_SCHEMA_READY_V2") || !strings.Contains(dfBillingQ.Prompt, demoDeliveryID) {
+		t.Fatalf("expected cross-project queued handoff prompt to include summary & delivery ref, got:\n%s", dfBillingQ.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfBillingQ, "prov_billq", "billing queued done", protocol.AttemptSucceeded)
+
+	// Fast-path Stage C in billing-app after demoChild already succeeded:
+	// MUST ALSO keep InputDelivery == nil / InputDeliveryID == "" while preserving summary & delivery ref in prompt!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		ProjectID:    "billing-app",
+		Title:        "Billing Consumer Fast",
+		Goal:         "Fast path cross-project follow-on",
+		SettlePolicy: "immediate",
+		AfterTaskID:  demoChild.Task.TaskID,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create cross-project fast stage = %d: %s", code, string(raw))
+	}
+	var billingFast protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &billingFast)
+	dfBillingF := col.waitTask(t, billingFast.Task.TaskID, 5*time.Second)
+	attBillingF, _ := env.st.GetAttemptRecord(ctx, dfBillingF.AttemptID)
+	if dfBillingF.InputDelivery != nil || attBillingF.InputDeliveryID != "" {
+		t.Fatalf("cross-project fast-path pipeline MUST NOT set InputDelivery, got frame=%+v db=%q", dfBillingF.InputDelivery, attBillingF.InputDeliveryID)
+	}
+	if !strings.Contains(dfBillingF.Prompt, "DEMO_SCHEMA_READY_V2") || !strings.Contains(dfBillingF.Prompt, demoDeliveryID) {
+		t.Fatalf("expected cross-project fast-path handoff prompt to include summary & delivery ref, got:\n%s", dfBillingF.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfBillingF, "prov_billf", "billing fast done", protocol.AttemptSucceeded)
+}
+
+func TestWave2R1_SpawnCoalescedPerItemIsolationAndFullBody(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	// Send 1 illegal ssh_deploy message + 1 legal >2500-char message back-to-back to spawn:demo-app
+	// so busd coalesces BOTH into a SINGLE wake ticket!
+	longBody := strings.Repeat("DETAILED_SPAWN_REQUIREMENT_BLOCK_", 80) + "UNIQUE_END_MARKER_2600"
+	if len([]rune(longBody)) <= 2500 {
+		t.Fatalf("expected longBody > 2500 runes, got %d", len([]rune(longBody)))
+	}
+
+	beforeTasks, _ := env.st.ListProjectTasks(ctx, "demo-app")
+
+	code1, raw1 := env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       "spawn:demo-app",
+		"priority": "normal",
+		"body":     "Illegal deploy attempt inside coalesced spawn ticket",
+		"meta":     map[string]any{"adapter": "ssh_deploy", "title": "Illegal Deploy"},
+	}, nil)
+	if code1 != http.StatusOK {
+		t.Fatalf("say #1 (illegal ssh_deploy) = %d: %s", code1, string(raw1))
+	}
+	code2, raw2 := env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
+		"to":       "spawn:demo-app",
+		"priority": "normal",
+		"body":     longBody,
+		"meta":     map[string]any{"title": "Legal Long Spawn"},
+	}, nil)
+	if code2 != http.StatusOK {
+		t.Fatalf("say #2 (legal >2500 chars) = %d: %s", code2, string(raw2))
+	}
+
+	var resp1, resp2 struct {
+		WakeTicketID string `json:"wake_ticket_id"`
+	}
+	_ = json.Unmarshal(raw1, &resp1)
+	_ = json.Unmarshal(raw2, &resp2)
+	if resp1.WakeTicketID == "" || resp1.WakeTicketID != resp2.WakeTicketID {
+		t.Fatalf("expected both messages to coalesce into ONE wake ticket, got tk1=%q tk2=%q", resp1.WakeTicketID, resp2.WakeTicketID)
+	}
+
+	// Wait for the legal spawned task to dispatch (coalesce window is 2s, give 8s timeout).
+	dfLegal := col.waitFor(t, 8*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.ProjectID == "demo-app" && strings.Contains(df.Prompt, "DETAILED_SPAWN_REQUIREMENT_BLOCK_")
+	}, "legal long spawn task from coalesced ticket")
+
+	// Verify full untruncated body arrived with tail marker AND NO Claim Check bus_read truncation!
+	if !strings.Contains(dfLegal.Prompt, "UNIQUE_END_MARKER_2600") {
+		t.Fatalf("expected full untruncated >2500-char body with tail marker in spawned task Goal, got len=%d:\n%s", len(dfLegal.Prompt), dfLegal.Prompt)
+	}
+	if strings.Contains(dfLegal.Prompt, "Claim Check") || strings.Contains(dfLegal.Prompt, "bus_read(msg_id=") {
+		t.Fatalf("spawn:<projectId> MUST NOT truncate with Claim Check bus_read trailer, got:\n%s", dfLegal.Prompt)
+	}
+
+	// Verify strictly 1 new task was created (the illegal ssh_deploy item was rejected without swallowing the legal item).
+	afterTasks, _ := env.st.ListProjectTasks(ctx, "demo-app")
+	if len(afterTasks) != len(beforeTasks)+1 {
+		t.Fatalf("expected exactly 1 new task (illegal skipped, legal spawned), before=%d after=%d", len(beforeTasks), len(afterTasks))
+	}
+	legalTask, err := env.st.GetTask(ctx, dfLegal.TaskID)
+	if err != nil || legalTask.Title != "Legal Long Spawn" {
+		t.Fatalf("expected spawned task title='Legal Long Spawn', got task=%+v err=%v", legalTask, err)
+	}
+	finishAttemptWithReply(t, env, dfLegal, "prov_sp_legal", "done", protocol.AttemptSucceeded)
+}
+
+func TestWave2R1_RootErrorNoFallbackAndBusDeliveredRecovery(t *testing.T) {
+	env := setupWave1Env(t)
+	col := newWave2Collector(env)
+	ctx := context.Background()
+
+	// 1. Create Root task R -> delegated top-level Project task P -> leaf child L (L.RootTaskID == R, L.ParentTaskID == P).
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Root Coordinator",
+		Goal:  "Root work",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create root = %d: %s", code, string(raw))
+	}
+	var rootTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &rootTask)
+	dfRoot := col.waitTask(t, rootTask.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/billing-app/tasks", protocol.CreateTaskRequest{
+		Title:             "Middle Project Task",
+		Goal:              "Middle work",
+		DelegatedByTaskID: rootTask.Task.TaskID,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create middle task = %d: %s", code, string(raw))
+	}
+	var midTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &midTask)
+	dfMid := col.waitTask(t, midTask.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfMid, "prov_mid", "middle idle", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+midTask.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Leaf Worker",
+		Goal:         "Leaf work",
+		SettlePolicy: "immediate",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create leaf = %d: %s", code, string(raw))
+	}
+	var leafTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &leafTask)
+	if leafTask.Task.RootTaskID != rootTask.Task.TaskID || leafTask.Task.ParentTaskID != midTask.Task.TaskID {
+		t.Fatalf("expected leaf root=%s parent=%s, got root=%q parent=%q", rootTask.Task.TaskID, midTask.Task.TaskID, leafTask.Task.RootTaskID, leafTask.Task.ParentTaskID)
+	}
+	dfLeaf := col.waitTask(t, leafTask.Task.TaskID, 5*time.Second)
+
+	// Cancel Root task R (send AttemptCancelled via Outbox) -> @root MUST return 409 ERR_TASK_CANCELLED,
+	// MUST NOT silently fall back to midTask, and MUST NOT create any root_return edge!
+	finishAttemptWithReply(t, env, dfRoot, "prov_root", "cancelled", protocol.AttemptCancelled)
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    leafTask.Task.TaskID,
+		"callerAttemptId": dfLeaf.AttemptID,
+		"to":              "@root",
+		"priority":        "urgent",
+		"body":            "SOS while root cancelled",
+	})
+	if code != http.StatusConflict || !strings.Contains(string(raw), "ERR_TASK_CANCELLED") {
+		t.Fatalf("expected 409 ERR_TASK_CANCELLED for @root on cancelled root, got %d: %s", code, string(raw))
+	}
+	col.assertNoTask(t, midTask.Task.TaskID, 250*time.Millisecond)
+	var rootReturnCount int
+	_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM wakeup_edges WHERE kind = 'root_return' AND to_task_id = ?`, leafTask.Task.TaskID).Scan(&rootReturnCount)
+	if rootReturnCount != 0 {
+		t.Fatalf("expected 0 root_return edges when @root failed on cancelled root, got %d", rootReturnCount)
+	}
+
+	// Archive Root task R -> @root MUST return 409 ERR_TASK_ARCHIVED, no fallback to midTask, 0 root_return edges!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+rootTask.Task.TaskID+"/archive", protocol.ArchiveTaskRequest{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("archive root = %d: %s", code, string(raw))
+	}
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    leafTask.Task.TaskID,
+		"callerAttemptId": dfLeaf.AttemptID,
+		"to":              "@root",
+		"priority":        "urgent",
+		"body":            "SOS while root archived",
+	})
+	if code != http.StatusConflict || !strings.Contains(string(raw), "ERR_TASK_ARCHIVED") {
+		t.Fatalf("expected 409 ERR_TASK_ARCHIVED for @root on archived root, got %d: %s", code, string(raw))
+	}
+	col.assertNoTask(t, midTask.Task.TaskID, 250*time.Millisecond)
+	_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM wakeup_edges WHERE kind = 'root_return' AND to_task_id = ?`, leafTask.Task.TaskID).Scan(&rootReturnCount)
+	if rootReturnCount != 0 {
+		t.Fatalf("expected 0 root_return edges when @root failed on archived root, got %d", rootReturnCount)
+	}
+	finishAttemptWithReply(t, env, dfLeaf, "prov_leaf", "leaf done", protocol.AttemptSucceeded)
+	dfMidChild := col.waitTask(t, midTask.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfMidChild, "prov_mid", "mid done", protocol.AttemptSucceeded)
+
+	// 2. Crash/disconnect recovery for WakeGate (bus_delivered=0) and top-level delegation edge (bus_delivered=0):
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Recovery Target WG",
+		Goal:  "Stand by for wake gate recovery",
+	}, nil)
+	var targetWG protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &targetWG)
+	dfTargetWG := col.waitTask(t, targetWG.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfTargetWG, "prov_twg", "idle", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/billing-app/tasks", protocol.CreateTaskRequest{
+		Title: "Recovery Target Deleg",
+		Goal:  "Stand by for delegation recovery",
+	}, nil)
+	var targetDeleg protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &targetDeleg)
+	dfTargetDeleg := col.waitTask(t, targetDeleg.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfTargetDeleg, "prov_tdel", "idle", protocol.AttemptSucceeded)
+
+	// Insert synthetic already-triggered WakeGate (bus_delivered=0) & already-fired delegation edge (bus_delivered=0)
+	// simulating Hub crash right after SQLite commit before bus.Say succeeded.
+	now := time.Now().UnixMilli()
+	const wgID = "wgt_recover_test_01"
+	const edgID = "edg_recover_test_01"
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO wake_gates (
+			gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
+			not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at
+		) VALUES (?, ?, 'Recovered Gate', '["f:ok"]', '{"f:ok":"done"}', '[]', 'RECOVERED_WAKE_GATE_PAYLOAD', '{}', 'triggered', 0, ?, ?, ?)
+	`, wgID, "task:"+targetWG.Task.TaskID, now, now, now); err != nil {
+		t.Fatalf("insert undelivered wake_gate: %v", err)
+	}
+	payloadJSON := fmt.Sprintf(`{"attemptId":%q,"terminalState":"succeeded"}`, dfMidChild.AttemptID)
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO wakeup_edges (
+			edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at, fired_at
+		) VALUES (?, ?, ?, 'delegation', 'on_terminal_once', 1, ?, 'fired', 0, ?, ?)
+	`, edgID, midTask.Task.TaskID, targetDeleg.Task.TaskID, payloadJSON, now, now); err != nil {
+		t.Fatalf("insert undelivered delegation edge: %v", err)
+	}
+
+	env.srv.RecoverPendingWave2Work(ctx)
+
+	dfWGWoke := col.waitTask(t, targetWG.Task.TaskID, 6*time.Second)
+	if !strings.Contains(dfWGWoke.Prompt, "RECOVERED_WAKE_GATE_PAYLOAD") {
+		t.Fatalf("expected WakeGate recovery wakeup, got:\n%s", dfWGWoke.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfWGWoke, "prov_twg", "wg handled", protocol.AttemptSucceeded)
+
+	dfDelegWoke := col.waitTask(t, targetDeleg.Task.TaskID, 6*time.Second)
+	if !strings.Contains(dfDelegWoke.Prompt, "Orbit 委派任务已完成") || !strings.Contains(dfDelegWoke.Prompt, midTask.Task.TaskID) {
+		t.Fatalf("expected delegation edge recovery wakeup, got:\n%s", dfDelegWoke.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfDelegWoke, "prov_tdel", "deleg handled", protocol.AttemptSucceeded)
+
+	var wgDelivered, edgDelivered int
+	_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT bus_delivered FROM wake_gates WHERE gate_id = ?`, wgID).Scan(&wgDelivered)
+	_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT bus_delivered FROM wakeup_edges WHERE edge_id = ?`, edgID).Scan(&edgDelivered)
+	if wgDelivered != 1 || edgDelivered != 1 {
+		t.Fatalf("expected bus_delivered=1 for both recovered records, got wg=%d edg=%d", wgDelivered, edgDelivered)
+	}
+
+	// Running recovery a second time MUST NOT deliver duplicates!
+	env.srv.RecoverPendingWave2Work(ctx)
+	col.assertNoTask(t, targetWG.Task.TaskID, 300*time.Millisecond)
+	col.assertNoTask(t, targetDeleg.Task.TaskID, 300*time.Millisecond)
+}
