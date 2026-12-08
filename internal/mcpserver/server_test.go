@@ -71,7 +71,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Build parser","title":"Parser","role":"backend","project_id":"demo-app","adapter":"codex","model":"gpt-x","use_worktree":true,"notify_parent":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Build parser","title":"Parser","role":"backend","project_id":"demo-app","adapter":"codex","model":"gpt-x","use_worktree":true,"notify_parent":true,"settle_policy":"barrier","barrier_group":"grp-1","after_task_id":"tsk_prev","review_gate":{"adapter":"claude","model":"opus","effort":"high","rubric":"Strict tests","max_rounds":2}}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"orbit_list_children","arguments":{"include_targets":true}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","message":"Add tests","mode":"steer"}}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"orbit_read_child","arguments":{"child_task_id":"tsk_c1","limit":5}}}`,
@@ -156,6 +156,13 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	defer mu.Unlock()
 	if seenCalls["spawn"]["goal"] != "Build parser" || seenCalls["spawn"]["projectId"] != "demo-app" || seenCalls["spawn"]["role"] != "backend" {
 		t.Fatalf("unexpected spawn call payload: %+v", seenCalls["spawn"])
+	}
+	if seenCalls["spawn"]["settlePolicy"] != "barrier" || seenCalls["spawn"]["barrierGroup"] != "grp-1" || seenCalls["spawn"]["afterTaskId"] != "tsk_prev" {
+		t.Fatalf("unexpected wave2 spawn orchestration fields: %+v", seenCalls["spawn"])
+	}
+	rg, _ := seenCalls["spawn"]["reviewGate"].(map[string]any)
+	if rg == nil || rg["adapter"] != "claude" || rg["model"] != "opus" || rg["rubric"] != "Strict tests" || rg["maxRounds"] != float64(2) {
+		t.Fatalf("unexpected wave2 reviewGate mapping: %+v", seenCalls["spawn"]["reviewGate"])
 	}
 	if seenCalls["list"]["includeTargets"] != true {
 		t.Fatalf("unexpected list call payload: %+v", seenCalls["list"])

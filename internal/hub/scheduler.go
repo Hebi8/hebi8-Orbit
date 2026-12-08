@@ -684,6 +684,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 	if !att.TriggerKind.IsInternalRollover() &&
+		!strings.HasPrefix(strings.TrimSpace(prompt), "/") &&
 		!forceNewProviderSession &&
 		rolloverFallbackHeader == "" &&
 		!hasHebi8Opening &&
@@ -939,7 +940,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 	if s.bus != nil {
 		s.bus.bindAttemptSession(att.AttemptID, att.WBSessionID, att.TaskID)
 		if seenPresenceAt > 0 {
-			s.bus.markSessionPresenceReminded(att.WBSessionID, att.TaskID, att.AttemptID, seenPresenceAt)
+			s.bus.stageAttemptPresenceReminder(att.WBSessionID, att.TaskID, att.AttemptID, seenPresenceAt)
 		}
 	}
 	s.syncBusTaskPresenceFromStore(ctx, att.TaskID)

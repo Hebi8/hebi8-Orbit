@@ -844,40 +844,60 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			}
 		}
 
-		// P1 #5: When delivering a durable child_parent_notification, verify status='pending' AND parent task state
-		// inside this SAME BEGIN IMMEDIATE transaction so concurrent cancellation/archival never restarts the parent
+		// P1 #5: When delivering durable child_parent_notifications (single or fan-in barrier batch),
+		// verify at least one target row is still status='pending' AND parent task state inside this
+		// SAME BEGIN IMMEDIATE transaction so concurrent cancellation/archival never restarts the parent
 		// and delivery is never confirmed unless the parent enqueue/attempt commits atomically.
-		var notifChildAttemptID string
-		if p.ChildNotification != nil && strings.TrimSpace(p.ChildNotification.ChildAttemptID) != "" {
-			notifChildAttemptID = strings.TrimSpace(p.ChildNotification.ChildAttemptID)
-			var notifStatus string
-			nErr := tx.QueryRowContext(ctx, `
-				SELECT status FROM child_parent_notifications WHERE child_attempt_id = ?
-			`, notifChildAttemptID).Scan(&notifStatus)
-			if errors.Is(nErr, sql.ErrNoRows) || (nErr == nil && notifStatus != "pending") {
+		var notifChildAttemptIDs []string
+		if ids := p.ChildNotification.AttemptIDs(); len(ids) > 0 {
+			for _, cid := range ids {
+				var notifStatus string
+				nErr := tx.QueryRowContext(ctx, `
+					SELECT status FROM child_parent_notifications WHERE child_attempt_id = ?
+				`, cid).Scan(&notifStatus)
+				if errors.Is(nErr, sql.ErrNoRows) {
+					continue
+				}
+				if nErr != nil {
+					return nErr
+				}
+				if notifStatus == "pending" {
+					notifChildAttemptIDs = append(notifChildAttemptIDs, cid)
+				}
+			}
+			if len(notifChildAttemptIDs) == 0 {
 				res.NotificationAlreadyHandled = true
 				return nil
-			}
-			if nErr != nil {
-				return nErr
 			}
 		}
 
 		markChildNotificationDeliveredTx := func() error {
-			if notifChildAttemptID == "" {
-				return nil
+			for _, cid := range notifChildAttemptIDs {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE child_parent_notifications
+					SET status = 'delivered', delivered_at = ?, last_error = NULL
+					WHERE child_attempt_id = ? AND status = 'pending'
+				`, now, cid); err != nil {
+					return err
+				}
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE tasks SET parent_notified_attempt_id = ?
+					WHERE task_id = (SELECT child_task_id FROM child_parent_notifications WHERE child_attempt_id = ?)
+				`, cid, cid)
 			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE child_parent_notifications
-				SET status = 'delivered', delivered_at = ?, last_error = NULL
-				WHERE child_attempt_id = ? AND status = 'pending'
-			`, now, notifChildAttemptID); err != nil {
-				return err
+			return nil
+		}
+
+		markChildNotificationsSkippedTx := func(reason string) error {
+			for _, cid := range notifChildAttemptIDs {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE child_parent_notifications
+					SET status = 'skipped', last_error = ?, delivered_at = ?
+					WHERE child_attempt_id = ? AND status = 'pending'
+				`, reason, now, cid); err != nil {
+					return err
+				}
 			}
-			_, _ = tx.ExecContext(ctx, `
-				UPDATE tasks SET parent_notified_attempt_id = ?
-				WHERE task_id = (SELECT child_task_id FROM child_parent_notifications WHERE child_attempt_id = ?)
-			`, notifChildAttemptID, notifChildAttemptID)
 			return nil
 		}
 
@@ -908,12 +928,8 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			FROM tasks WHERE task_id = ?
 		`, p.TaskID).Scan(&projectID, &taskStateStr, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
-			if notifChildAttemptID != "" {
-				_, _ = tx.ExecContext(ctx, `
-					UPDATE child_parent_notifications
-					SET status = 'skipped', last_error = 'parent task deleted', delivered_at = ?
-					WHERE child_attempt_id = ? AND status = 'pending'
-				`, now, notifChildAttemptID)
+			if len(notifChildAttemptIDs) > 0 {
+				_ = markChildNotificationsSkippedTx("parent task deleted")
 				res.NotificationSkipped = true
 				return nil
 			}
@@ -922,16 +938,12 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		if err != nil {
 			return err
 		}
-		if notifChildAttemptID != "" && (archivedAt.Valid || protocol.TaskState(taskStateStr) == protocol.TaskStateCancelled) {
+		if len(notifChildAttemptIDs) > 0 && (archivedAt.Valid || protocol.TaskState(taskStateStr) == protocol.TaskStateCancelled) {
 			reason := "parent task cancelled"
 			if archivedAt.Valid {
 				reason = "parent task archived"
 			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE child_parent_notifications
-				SET status = 'skipped', last_error = ?, delivered_at = ?
-				WHERE child_attempt_id = ? AND status = 'pending'
-			`, reason, now, notifChildAttemptID); err != nil {
+			if err := markChildNotificationsSkippedTx(reason); err != nil {
 				return err
 			}
 			res.NotificationSkipped = true

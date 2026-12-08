@@ -219,3 +219,20 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
 
 - **交互式字节流平面（Terminal PTY Plane）**：由目标机器上的 `h8o-runner` 直接在当前会话隔离 `worktree_path` / 普通文件夹 `cwd` 下分配原生 PTY，经 Runner <-> Hub 二进制 WS 通道低延迟透传至前端按需展开的底部抽屉（默认收起，不挤占现行 v4 对话区、`RightCard` 与分屏子会话布局）。用于人手即时敲命令、跑单测、看实时日志。
 - **异步事件平面（`busd` Event Plane）**：用户在内嵌 Terminal 中启动的长耗时脚本、后台 dev server 监控或 Git hook，可通过一行 `h8o-busd say --to task:<id> "..."` 或 `h8o-busd ingest --topic ...` 将结构化结果投回会话信箱或 `news` 流——让「人手终端操作」与「Agent 异步感知唤醒」自然闭环。
+
+### 6.4 Wave 2 编排层：受控唤醒有向图、Fan-in Barrier、Review Gate 与外部门闩接入
+
+- **受控单向唤醒有向图（`wakeup_edges`）与 `@root` 紧急直通环**：
+  - `tasks` 表记录 `root_task_id`、`settle_policy`、`barrier_group`、`after_task_id`；`Hebi8` (`_pa`) 创建顶层项目会话时通过 `delegatedByTaskId` + `notifyUpstream: true` 登记 `kind='delegation'` 边（保持 `parent_task_id=""` 严守 v4 不变式），终态原子触发 1 次上游唤醒。
+  - Agent 间直达消息与定时唤醒严格校验有向白名单（本人、`Hebi8`、直属父子、同父兄弟、或 `wakeup_edges` 中的有效边），越权跨任务返回 `403 ERR_WAKEUP_PATH_FORBIDDEN`。
+  - 叶子子会话遇阻可用 `to="@root"` + `priority="urgent"` 0ms 穿透门闩直达 `root_task_id`（非叶子返回 `400 ERR_ROOT_LOOP_LEAF_ONLY`，非 `urgent` 返回 `400 ERR_ROOT_LOOP_REQUIRES_URGENT`），并自动幂等激活 `kind='root_return'` 双向边构成根⇄叶闭环；存在未解锁 `review_gate` 或活跃下游 `pipeline` 边时，普通优先级 `@parent` 消息自动附带 `no_wake=true` 静默落箱。
+  - 子会话支持 `after_task_id` 串行流水线（前置成功且门闩通过后压住前置单条父唤醒并携带交付物启动下游；前置失败/取消/升级时级联取消未启动的下游）。
+- **同批并行子会话 Fan-in Barrier**：
+  - Agent 派发子会话默认 `settle_policy="barrier"`（`barrier_group` 默认为派发回合 `delegated_by_attempt_id`），人手 REST 默认 `immediate`。
+  - `ProcessPendingChildNotifications` 在全部同组兄弟收敛或任一兄弟失败/需核对/审查升级时，将已就绪子会话结果合并为单条 `TriggerChildResult` 回传并在同一写事务内原子确认整批 `child_parent_notifications`。
+- **Hub 托管 `Worker ⇄ Reviewer` 有界门闩环（`task_review_gates`）**：
+  - 子会话可声明 `reviewGate`（`adapter`/`model`/`effort`/`rubric`/`maxRounds`，默认 2 轮、上限 3 轮），由 Hub 状态机在同父下派生/复用深度为 1 的兄弟 `reviewer`（`notify_parent=false`），通过 `<review_verdict status="approved|changes_requested">` 驱动零父唤醒自修订、通过解锁（发 `review:<workerTaskId>=approved` 事实信号）或超轮熔断升级。
+- **`spawn:<projectId>`、`WakeGate` 与 HMAC Webhook 接入**：
+  - `WakeClaimLoop` 原生处理虚拟信箱 `spawn:<projectId>`，按 `idempotencyKey="bus_wake:<ticketId>"` 原子创建全新顶层项目会话（严禁 `ssh_deploy`）。
+  - `wake_gates` 支持多事实联合门闩（`task:<taskId>=<state>`、`review:<workerTaskId>=approved`、手动/事件/Webhook 信号）与 `not_during_presence` 联动，人回在线（`PUT /api/v1/bus/presence`）时自动重估触发。
+  - `POST /api/hooks/{source}` 提供免会话 Cookie 的窄入口 Webhook，强校验 `X-Orbit-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256（`401 ERR_WEBHOOK_SIGNATURE`，body 上限 `2 MiB`），支持 `inbox`（零唤醒写主题 + 游标积攒）与 `immediate`（直达目标会话或 `spawn:<projectId>`），管理接口 `GET /api/v1/bus/webhooks` 永不回显明文密钥。

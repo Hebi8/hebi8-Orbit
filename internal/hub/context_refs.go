@@ -111,7 +111,7 @@ func (s *Server) decorateAttemptPromptWithMeta(
 	var parts []string
 	var seenPresenceAt int64
 	hasHebi8Opening := false
-	if !att.TriggerKind.IsInternalRollover() {
+	if !att.TriggerKind.IsInternalRollover() && !strings.HasPrefix(strings.TrimSpace(rawPrompt), "/") {
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {
 				wm := presence.UpdatedAt

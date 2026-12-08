@@ -316,9 +316,12 @@ type ChildResultMeta struct {
 	Summary        string       `json:"summary,omitempty"`
 	ErrorDetail    string       `json:"errorDetail,omitempty"`
 	DeliveryID     string       `json:"deliveryId,omitempty"`
-	FilesChanged   int          `json:"filesChanged,omitempty"`
-	Insertions     int          `json:"insertions,omitempty"`
-	Deletions      int          `json:"deletions,omitempty"`
+	FilesChanged    int          `json:"filesChanged,omitempty"`
+	Insertions      int          `json:"insertions,omitempty"`
+	Deletions       int          `json:"deletions,omitempty"`
+	ReviewGateState string       `json:"reviewGateState,omitempty"`
+	ReviewerTaskID  string       `json:"reviewerTaskId,omitempty"`
+	ReviewRound     int          `json:"reviewRound,omitempty"`
 }
 
 // ParentTaskRef summarizes a child task's parent session for breadcrumb and navigation UI.
@@ -415,6 +418,10 @@ type TaskSummary struct {
 	TaskID                string        `json:"taskId"`
 	ProjectID             string        `json:"projectId"`
 	ParentTaskID          string        `json:"parentTaskId,omitempty"`
+	RootTaskID            string        `json:"rootTaskId,omitempty"`
+	SettlePolicy          string        `json:"settlePolicy,omitempty"`
+	BarrierGroup          string        `json:"barrierGroup,omitempty"`
+	AfterTaskID           string        `json:"afterTaskId,omitempty"`
 	DelegatedByAttemptID  string        `json:"delegatedByAttemptId,omitempty"`
 	DelegatedRole         string        `json:"delegatedRole,omitempty"`
 	ChildCount            int           `json:"childCount,omitempty"`
@@ -854,12 +861,28 @@ type CreateTaskSourceInput struct {
 	URIOrRef string         `json:"uriOrRef"`
 }
 
+// ReviewGateSpec configures a Hub-managed Worker <-> Reviewer bounded revision loop (max depth = 1).
+type ReviewGateSpec struct {
+	Adapter   Adapter `json:"adapter,omitempty"`
+	Model     string  `json:"model,omitempty"`
+	Effort    string  `json:"effort,omitempty"`
+	Rubric    string  `json:"rubric,omitempty"`
+	MaxRounds int     `json:"maxRounds,omitempty"`
+}
+
 // CreateTaskRequest creates a new task under a real project or virtual _scratch/_pa project.
 type CreateTaskRequest struct {
 	Title                  string                  `json:"title,omitempty"`
 	Goal                   string                  `json:"goal"`
 	Tags                   []string                `json:"tags,omitempty"`
 	ParentTaskID           string                  `json:"parentTaskId,omitempty"`
+	DelegatedByTaskID      string                  `json:"delegatedByTaskId,omitempty"`
+	NotifyUpstream         bool                    `json:"notifyUpstream,omitempty"`
+	SettlePolicy           string                  `json:"settlePolicy,omitempty"`
+	BarrierGroup           string                  `json:"barrierGroup,omitempty"`
+	AfterTaskID            string                  `json:"afterTaskId,omitempty"`
+	InputDeliveryID        string                  `json:"inputDeliveryId,omitempty"`
+	ReviewGate             *ReviewGateSpec         `json:"reviewGate,omitempty"`
 	DelegatedByAttemptID   string                  `json:"delegatedByAttemptId,omitempty"`
 	DelegatedRole          string                  `json:"delegatedRole,omitempty"`
 	NotifyParent           *bool                   `json:"notifyParent,omitempty"`
@@ -895,6 +918,10 @@ type CreateChildTaskRequest struct {
 	Config               map[string]string `json:"config,omitempty"`
 	DelegatedByAttemptID string            `json:"delegatedByAttemptId,omitempty"`
 	NotifyParent         *bool             `json:"notifyParent,omitempty"`
+	SettlePolicy         string            `json:"settlePolicy,omitempty"`
+	BarrierGroup         string            `json:"barrierGroup,omitempty"`
+	AfterTaskID          string            `json:"afterTaskId,omitempty"`
+	ReviewGate           *ReviewGateSpec   `json:"reviewGate,omitempty"`
 	IdempotencyKey       string            `json:"idempotencyKey,omitempty"`
 }
 

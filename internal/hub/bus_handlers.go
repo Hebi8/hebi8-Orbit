@@ -119,6 +119,13 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 		if len(peekResp.Messages) == 0 {
 			break
 		}
+		pageCandidateIDs := make([]string, 0, len(peekResp.Messages))
+		for _, m := range peekResp.Messages {
+			if extractPendingInputIDFromMeta(m.Meta) == "" {
+				pageCandidateIDs = append(pageCandidateIDs, m.MsgID)
+			}
+		}
+		deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(ctx, callerTaskID, pageCandidateIDs)
 		for _, m := range peekResp.Messages {
 			if pendingID := extractPendingInputIDFromMeta(m.Meta); pendingID != "" {
 				eligible, terminal, liveBody, iErr := s.store.InspectPendingInputForHook(ctx, callerTaskID, pendingID, callerAttemptID)
@@ -130,6 +137,9 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 					continue
 				}
 				m.Body = liveBody
+			} else if deliveredByWake[m.MsgID] {
+				staleMsgIDs = append(staleMsgIDs, m.MsgID)
+				continue
 			}
 			effectiveCount++
 			if m.NotifiedCount == 0 {
@@ -243,36 +253,84 @@ func writeBusUpstreamError(w http.ResponseWriter, err error) {
 	writeAPIError(w, http.StatusBadGateway, "ERR_BUS_UPSTREAM", err.Error())
 }
 
-// resolveDelegateBusTarget resolves a caller-supplied target ("@parent", "tsk_...", "task:tsk_...")
-// to an authoritative unarchived Orbit TaskSummary.
-func (s *Server) resolveDelegateBusTarget(ctx context.Context, callerTask protocol.TaskSummary, rawTo string) (protocol.TaskSummary, int, string, error) {
+// checkDelegateBusPathAllowed enforces Wave 2 directed-graph wakeup isolation for agent-to-agent
+// bus_say / bus_schedule calls: allowed only for self, Hebi8 (_pa), direct parent/child, same-parent
+// sibling, or an active directed/bidirectional edge in wakeup_edges.
+func (s *Server) checkDelegateBusPathAllowed(ctx context.Context, callerTask, targetTask protocol.TaskSummary) (bool, error) {
+	if callerTask.TaskID == targetTask.TaskID {
+		return true, nil
+	}
+	if callerTask.ProjectID == protocol.PAProjectID {
+		return true, nil
+	}
+	if callerTask.ParentTaskID != "" && callerTask.ParentTaskID == targetTask.TaskID {
+		return true, nil
+	}
+	if targetTask.ParentTaskID != "" && targetTask.ParentTaskID == callerTask.TaskID {
+		return true, nil
+	}
+	if callerTask.ParentTaskID != "" && callerTask.ParentTaskID == targetTask.ParentTaskID {
+		return true, nil
+	}
+	return s.store.HasActiveWakeupPath(ctx, callerTask.TaskID, targetTask.TaskID)
+}
+
+// resolveDelegateBusTarget resolves a caller-supplied target ("@root", "@parent", "tsk_...", "task:tsk_...")
+// to an authoritative unarchived Orbit TaskSummary while enforcing Wave 2 directed wakeup graph access control.
+func (s *Server) resolveDelegateBusTarget(ctx context.Context, callerTask protocol.TaskSummary, rawTo, priority string) (protocol.TaskSummary, bool, int, string, error) {
 	to := strings.TrimSpace(rawTo)
 	var targetTaskID string
+	isRootLoop := false
+
 	switch {
+	case to == "@root":
+		if strings.TrimSpace(callerTask.ParentTaskID) == "" {
+			return protocol.TaskSummary{}, false, http.StatusBadRequest, "ERR_ROOT_LOOP_LEAF_ONLY", errors.New("@root emergency loop is restricted to leaf child sessions")
+		}
+		if !strings.EqualFold(strings.TrimSpace(priority), "urgent") {
+			return protocol.TaskSummary{}, false, http.StatusBadRequest, "ERR_ROOT_LOOP_REQUIRES_URGENT", errors.New("@root emergency loop requires priority=\"urgent\"")
+		}
+		isRootLoop = true
+		if rootID := strings.TrimSpace(callerTask.RootTaskID); rootID != "" {
+			if rootTask, rErr := s.store.GetTask(ctx, rootID); rErr == nil && rootTask.ArchivedAt == nil {
+				return rootTask, true, http.StatusOK, "", nil
+			}
+		}
+		targetTaskID = strings.TrimSpace(callerTask.ParentTaskID)
 	case to == "@parent":
 		if strings.TrimSpace(callerTask.ParentTaskID) == "" {
-			return protocol.TaskSummary{}, http.StatusBadRequest, "ERR_NO_PARENT", errors.New("current session has no parent task for @parent")
+			return protocol.TaskSummary{}, false, http.StatusBadRequest, "ERR_NO_PARENT", errors.New("current session has no parent task for @parent")
 		}
 		targetTaskID = strings.TrimSpace(callerTask.ParentTaskID)
 	default:
 		id, ok := parseTaskMailboxID(to)
 		if !ok {
-			return protocol.TaskSummary{}, http.StatusBadRequest, "ERR_INVALID_TARGET", fmt.Errorf("invalid target %q (expected \"user\", \"@parent\", or task ID)", to)
+			return protocol.TaskSummary{}, false, http.StatusBadRequest, "ERR_INVALID_TARGET", fmt.Errorf("invalid target %q (expected \"user\", \"@parent\", \"@root\", or task ID)", to)
 		}
 		targetTaskID = id
 	}
 
 	targetTask, err := s.store.GetTask(ctx, targetTaskID)
 	if errors.Is(err, store.ErrNotFound) {
-		return protocol.TaskSummary{}, http.StatusNotFound, "ERR_TASK_NOT_FOUND", fmt.Errorf("target task %s not found", targetTaskID)
+		return protocol.TaskSummary{}, false, http.StatusNotFound, "ERR_TASK_NOT_FOUND", fmt.Errorf("target task %s not found", targetTaskID)
 	}
 	if err != nil {
-		return protocol.TaskSummary{}, http.StatusInternalServerError, "ERR_TASK_LOOKUP", err
+		return protocol.TaskSummary{}, false, http.StatusInternalServerError, "ERR_TASK_LOOKUP", err
 	}
 	if targetTask.ArchivedAt != nil {
-		return protocol.TaskSummary{}, http.StatusConflict, "ERR_TASK_ARCHIVED", fmt.Errorf("target task %s is archived", targetTaskID)
+		return protocol.TaskSummary{}, false, http.StatusConflict, "ERR_TASK_ARCHIVED", fmt.Errorf("target task %s is archived", targetTaskID)
 	}
-	return targetTask, http.StatusOK, "", nil
+
+	if !isRootLoop {
+		allowed, pErr := s.checkDelegateBusPathAllowed(ctx, callerTask, targetTask)
+		if pErr != nil {
+			return protocol.TaskSummary{}, false, http.StatusInternalServerError, "ERR_WAKEUP_PATH_CHECK", pErr
+		}
+		if !allowed {
+			return protocol.TaskSummary{}, false, http.StatusForbidden, "ERR_WAKEUP_PATH_FORBIDDEN", fmt.Errorf("no authorized directed wakeup path from %s to %s", callerTask.TaskID, targetTask.TaskID)
+		}
+	}
+	return targetTask, isRootLoop, http.StatusOK, "", nil
 }
 
 func inferBusRelation(callerTask, targetTask protocol.TaskSummary) string {
@@ -388,13 +446,22 @@ func (s *Server) executeBusFanout(
 		targetIDs = append(targetIDs, t.TaskID)
 	}
 
-	// Only workspace-wide @all / @alls silent broadcasts publish onto the shared workspace:announcements
-	// feed (with suppress_wake=true). Project-scoped (@proj:*) and tag-scoped (@tag:*) silent broadcasts
-	// stay strictly isolated as no_wake direct messages on matched recipient mailboxes only.
+	// Only workspace-wide @all / @alls silent broadcasts publish onto shared announcements feeds
+	// (with suppress_wake=true): @all writes workspace:announcements:top (preventing child sessions
+	// from reading top-level-only announcements via bus_news) and @alls writes workspace:announcements.
+	// Project-scoped (@proj:*) and tag-scoped (@tag:*) silent broadcasts stay strictly isolated as
+	// no_wake direct messages on matched recipient mailboxes only.
 	isWorkspaceWide := selector == "@all" || selector == "@alls"
 	announcementTopic := ""
+	announcementTitle := ""
 	if !wake && isWorkspaceWide {
-		announcementTopic = busAnnouncementsTopicID
+		if selector == "@all" {
+			announcementTopic = busAnnouncementsTopTopicID
+			announcementTitle = "Workspace Announcements (Top-Level)"
+		} else {
+			announcementTopic = busAnnouncementsTopicID
+			announcementTitle = "Workspace Announcements"
+		}
 		dedup := strings.TrimSpace(idempotencyKey)
 		if dedup == "" {
 			dedup = fmt.Sprintf("fanout:%s:%s", selector, env.TraceID)
@@ -410,9 +477,9 @@ func (s *Server) executeBusFanout(
 			sev = "urgent"
 		}
 		_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
-			TopicID:      busAnnouncementsTopicID,
+			TopicID:      announcementTopic,
 			TopicKind:    "custom",
-			TopicTitle:   "Workspace Announcements",
+			TopicTitle:   announcementTitle,
 			DedupKey:     dedup,
 			Title:        fmt.Sprintf("Broadcast (%s)", selector),
 			Summary:      body,
@@ -434,16 +501,17 @@ func (s *Server) executeBusFanout(
 		}
 		mb := taskMailboxID(target.TaskID)
 		running := strings.TrimSpace(target.ActiveAttemptID) != ""
-		if !wake && isWorkspaceWide && !running {
+		if !wake && isWorkspaceWide && !running && announcementTopic != "" {
 			// Ensure idle targets of workspace-wide @all/@alls broadcasts can also inspect
-			// workspace:announcements via bus_news without empty wakes.
+			// the matching announcements topic via bus_news without overwriting existing subscription config.
 			_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-				MailboxID:  mb,
-				TopicID:    busAnnouncementsTopicID,
-				TopicKind:  "custom",
-				TopicTitle: "Workspace Announcements",
-				WakeMode:   "never",
-				Active:     &activeTrue,
+				MailboxID:       mb,
+				TopicID:         announcementTopic,
+				TopicKind:       "custom",
+				TopicTitle:      announcementTitle,
+				WakeMode:        "never",
+				Active:          &activeTrue,
+				CreateIfMissing: true,
 			}, nil)
 		}
 		targetIdem := ""
@@ -625,8 +693,8 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Case 3: "@parent" or "tsk_..." / "task:tsk_..."
-	targetTask, st, code, err := s.resolveDelegateBusTarget(r.Context(), callerTask, req.To)
+	// Case 3: "@root", "@parent", or "tsk_..." / "task:tsk_..."
+	targetTask, isRootLoop, st, code, err := s.resolveDelegateBusTarget(r.Context(), callerTask, req.To, req.Priority)
 	if err != nil {
 		writeAPIError(w, st, code, err.Error())
 		return
@@ -641,15 +709,41 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	metaRaw := mergeAuthoritativeBusMeta(req.Meta, env, claimCheck, nil)
+	effPriority := strings.TrimSpace(req.Priority)
+	noWake := false
+	extraMeta := map[string]any{}
+
+	if isRootLoop {
+		effPriority = "urgent"
+		// Automatically activate bidirectional root_return edge so Root/Hebi8 can reply directly to this leaf.
+		if _, eErr := s.store.EnsureActiveWakeupEdge(
+			r.Context(), targetTask.TaskID, callerTask.TaskID,
+			"root_return", "bidirectional", false, "{}",
+		); eErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_WAKEUP_EDGE", eErr.Error())
+			return
+		}
+		extraMeta["root_loop"] = true
+		extraMeta["leaf_task_id"] = callerTask.TaskID
+	} else if callerTask.ParentTaskID != "" && targetTask.TaskID == callerTask.ParentTaskID && !strings.EqualFold(effPriority, "urgent") {
+		// While a leaf has an unlocked review_gate or active outgoing pipeline edge, normal progress
+		// messages to @parent land silently (no_wake=true); only urgent messages bypass the gate.
+		if locked, lErr := s.store.TaskHasLockedParentBypassGate(r.Context(), callerTask.TaskID); lErr == nil && locked {
+			noWake = true
+			extraMeta["no_wake"] = true
+		}
+	}
+
+	metaRaw := mergeAuthoritativeBusMeta(req.Meta, env, claimCheck, extraMeta)
 	sayResp, err := s.bus.Say(r.Context(), busSayRequest{
 		ToMailboxID:    taskMailboxID(targetTask.TaskID),
 		FromMailboxID:  taskMailboxID(callerTask.TaskID),
 		ReplyToMsgID:   strings.TrimSpace(req.ReplyTo),
-		Priority:       strings.TrimSpace(req.Priority),
+		Priority:       effPriority,
 		Body:           req.Body,
 		Meta:           metaRaw,
 		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		NoWake:         noWake,
 	})
 	if err != nil {
 		writeBusUpstreamError(w, err)
@@ -658,11 +752,15 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 
 	// Record outbound communication rail on sender timeline.
 	if targetTask.TaskID != callerTask.TaskID && !sayResp.Deduplicated {
+		rel := inferBusRelation(callerTask, targetTask)
+		if isRootLoop {
+			rel = "root"
+		}
 		if ev, rErr := s.store.RecordDelegationSent(r.Context(), store.RecordDelegationSentParams{
 			SenderTaskID:    callerTask.TaskID,
 			SenderAttemptID: req.CallerAttemptID,
 			TargetTaskID:    targetTask.TaskID,
-			Relation:        inferBusRelation(callerTask, targetTask),
+			Relation:        rel,
 			Mode:            protocol.FollowupModeQueue,
 			Summary:         req.Body,
 			ActorID:         "agent:" + runnerMachineID,
@@ -712,14 +810,37 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Reconcile pending_input_id mirrors against authoritative Orbit Store task_pending_inputs,
-	// and carry forward Hop-TTL watermarks from any newly read agent direct messages.
+	// suppress duplicate unread delivery of messages already committed in bus_wake receipts,
+	// and carry forward Hop-TTL watermarks strictly from newly unread->read messages (resp.MarkedReadIDs).
+	markedReadSet := make(map[string]bool, len(resp.MarkedReadIDs))
+	for _, id := range resp.MarkedReadIDs {
+		markedReadSet[id] = true
+	}
+	candidateIDs := make([]string, 0, len(resp.Messages))
+	for _, msg := range resp.Messages {
+		if extractPendingInputIDFromMeta(msg.Meta) == "" {
+			candidateIDs = append(candidateIDs, msg.MsgID)
+		}
+	}
+	deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.CallerTaskID, candidateIDs)
+
 	filtered := make([]busDirectMessage, 0, len(resp.Messages))
 	maxReadHop := 0
 	readTraceID := ""
 	for _, msg := range resp.Messages {
 		pendingID := extractPendingInputIDFromMeta(msg.Meta)
 		if pendingID == "" {
-			if !req.IncludeRead || resp.MarkedRead > 0 {
+			if deliveredByWake[msg.MsgID] {
+				// Message was already delivered via WakeClaimLoop receipt (AckWakeSubset may have
+				// failed transiently). Drop from default unread reads; still allow explicit
+				// include_read or msg_id Claim Check lookups without re-raising auto_hop_count.
+				if !req.IncludeRead && reqMsgID == "" {
+					continue
+				}
+				filtered = append(filtered, msg)
+				continue
+			}
+			if markedReadSet[msg.MsgID] {
 				if env, ok := parseBusMessageEnvelope(msg.Meta); ok && env.AutoHopCount > maxReadHop {
 					maxReadHop = env.AutoHopCount
 					if env.TraceID != "" {
@@ -951,23 +1072,24 @@ func (s *Server) handleRunnerDelegateBusSubscribe(w http.ResponseWriter, r *http
 }
 
 type runnerDelegateBusScheduleRequest struct {
-	CallerTaskID    string `json:"callerTaskId"`
-	CallerAttemptID string `json:"callerAttemptId"`
-	Action          string `json:"action"`
-	ScheduleID      string `json:"schedule_id,omitempty"`
-	IdempotencyKey  string `json:"idempotency_key,omitempty"`
-	TargetKind      string `json:"target_kind,omitempty"`
-	TargetID        string `json:"target_id,omitempty"`
-	RuleKind        string `json:"rule_kind,omitempty"`
-	DelaySec        *int   `json:"delay_sec,omitempty"`
-	RunAt           string `json:"run_at,omitempty"`
-	IntervalSec     *int   `json:"interval_sec,omitempty"`
-	CronExpr        string `json:"cron_expr,omitempty"`
-	Timezone        string `json:"timezone,omitempty"`
-	Priority        string `json:"priority,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Body            string `json:"body,omitempty"`
-	MaxRuns         int    `json:"max_runs,omitempty"`
+	CallerTaskID    string          `json:"callerTaskId"`
+	CallerAttemptID string          `json:"callerAttemptId"`
+	Action          string          `json:"action"`
+	ScheduleID      string          `json:"schedule_id,omitempty"`
+	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
+	TargetKind      string          `json:"target_kind,omitempty"`
+	TargetID        string          `json:"target_id,omitempty"`
+	RuleKind        string          `json:"rule_kind,omitempty"`
+	DelaySec        *int            `json:"delay_sec,omitempty"`
+	RunAt           string          `json:"run_at,omitempty"`
+	IntervalSec     *int            `json:"interval_sec,omitempty"`
+	CronExpr        string          `json:"cron_expr,omitempty"`
+	Timezone        string          `json:"timezone,omitempty"`
+	Priority        string          `json:"priority,omitempty"`
+	Title           string          `json:"title,omitempty"`
+	Body            string          `json:"body,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	MaxRuns         int             `json:"max_runs,omitempty"`
 }
 
 func (s *Server) handleRunnerDelegateBusSchedule(w http.ResponseWriter, r *http.Request) {
@@ -1039,8 +1161,18 @@ func (s *Server) handleRunnerDelegateBusSchedule(w http.ResponseWriter, r *http.
 		if targetKind == "direct" {
 			if targetID == "" {
 				targetID = mailboxID
+			} else if projID, isSpawn := parseSpawnMailboxID(targetID); isSpawn {
+				if strings.TrimSpace(callerTask.ParentTaskID) != "" {
+					writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", "child sessions cannot schedule spawn:<projectId>")
+					return
+				}
+				if _, st, code, sErr := s.ensureBusSpawnMailbox(r.Context(), projID); sErr != nil {
+					writeAPIError(w, st, code, sErr.Error())
+					return
+				}
+				targetID = spawnMailboxID(projID)
 			} else if targetID != "user" {
-				targetTask, st, code, tErr := s.resolveDelegateBusTarget(r.Context(), callerTask, targetID)
+				targetTask, _, st, code, tErr := s.resolveDelegateBusTarget(r.Context(), callerTask, targetID, req.Priority)
 				if tErr != nil {
 					writeAPIError(w, st, code, tErr.Error())
 					return
@@ -1059,7 +1191,7 @@ func (s *Server) handleRunnerDelegateBusSchedule(w http.ResponseWriter, r *http.
 			if strings.TrimSpace(callerTask.LatestDeliveryID) != "" {
 				claimCheck["delivery_id"] = strings.TrimSpace(callerTask.LatestDeliveryID)
 			}
-			metaRaw = mergeAuthoritativeBusMeta(nil, env, claimCheck, nil)
+			metaRaw = mergeAuthoritativeBusMeta(req.Meta, env, claimCheck, nil)
 		}
 		var resp map[string]any
 		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/schedules/create", busCreateScheduleRequest{
@@ -1133,6 +1265,12 @@ func (s *Server) ensureRestBusMailboxIfTask(ctx context.Context, rawID string) (
 	trimmed := strings.TrimSpace(rawID)
 	if trimmed == "" {
 		return "", http.StatusOK, "", nil
+	}
+	if projID, isSpawn := parseSpawnMailboxID(trimmed); isSpawn {
+		if _, st, code, err := s.ensureBusSpawnMailbox(ctx, projID); err != nil {
+			return "", st, code, err
+		}
+		return spawnMailboxID(projID), http.StatusOK, "", nil
 	}
 	if taskID, isTask := parseTaskMailboxID(trimmed); isTask {
 		task, err := s.store.GetTask(ctx, taskID)
@@ -1308,6 +1446,8 @@ func (s *Server) handleBusSetPresence(w http.ResponseWriter, r *http.Request) {
 			SuppressWake: true,
 		}, nil)
 	}
+	// Re-evaluate armed multi-condition wake_gates whenever owner presence transitions (e.g. sleeping -> online).
+	_, _ = s.evaluateWakeGatesForPresence(r.Context(), presence.Status)
 	writeJSON(w, http.StatusOK, presence)
 }
 
@@ -1504,7 +1644,11 @@ func (s *Server) handleBusIngest(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "ERR_BUS_UNAVAILABLE", errBusUnavailable.Error())
 		return
 	}
-	var req busIngestEventRequest
+	var req struct {
+		busIngestEventRequest
+		Fact         string `json:"fact,omitempty"`
+		FactEvidence string `json:"fact_evidence,omitempty"`
+	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
@@ -1519,7 +1663,20 @@ func (s *Server) handleBusIngest(w http.ResponseWriter, r *http.Request) {
 		env := s.buildAuthoritativeActorEnvelope(actorKindFromContext(r.Context()))
 		req.Meta = mergeAuthoritativeBusMeta(req.Meta, env, nil, nil)
 	}
-	status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/events/ingest", req)
+	status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/events/ingest", req.busIngestEventRequest)
+	if err == nil && status >= 200 && status < 300 && strings.TrimSpace(req.Fact) != "" {
+		evText := strings.TrimSpace(req.FactEvidence)
+		if evText == "" {
+			evText = strings.TrimSpace(req.Summary)
+		}
+		if evText == "" {
+			evText = strings.TrimSpace(req.Title)
+		}
+		if evText == "" {
+			evText = strings.TrimSpace(req.Body)
+		}
+		_, _, _ = s.signalWakeGateFact(r.Context(), req.Fact, evText)
+	}
 	s.proxyBusRawResponse(w, status, data, err)
 }
 

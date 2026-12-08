@@ -48,7 +48,7 @@ func (s *Store) UpsertSubscription(ctx context.Context, req model.UpsertSubscrip
 			return fmt.Errorf("%w: cannot subscribe closed mailbox %q", ErrMailboxClosed, mailboxID)
 		}
 		var subErr error
-		sub, subErr = upsertSubscriptionTx(ctx, tx, mailboxID, topicID, topicKind, req.TopicTitle, req.TopicDescription, wakeMode, req.WakeFilter, req.CursorSeq, req.Active, now)
+		sub, subErr = upsertSubscriptionTx(ctx, tx, mailboxID, topicID, topicKind, req.TopicTitle, req.TopicDescription, wakeMode, req.WakeFilter, req.CursorSeq, req.Active, req.CreateIfMissing, now)
 		return subErr
 	})
 	return sub, err
@@ -60,6 +60,7 @@ func upsertSubscriptionTx(
 	mailboxID, topicID, topicKind, topicTitle, topicDesc, wakeMode, wakeFilter string,
 	cursorSeq *int64,
 	activePtr *bool,
+	createIfMissing bool,
 	now int64,
 ) (model.Subscription, error) {
 	if err := ensureTopicTx(ctx, tx, topicID, topicKind, topicTitle, topicDesc, now); err != nil {
@@ -72,13 +73,34 @@ func upsertSubscriptionTx(
 	}
 
 	var existingCursor int64
-	var existingCreated int64
+	var existingWakeMode, existingWakeFilter string
+	var existingActiveInt int
+	var existingCreated, existingUpdated int64
 	err := tx.QueryRowContext(ctx, `
-		SELECT cursor_seq, created_at FROM subscriptions WHERE mailbox_id = ? AND topic_id = ?
-	`, mailboxID, topicID).Scan(&existingCursor, &existingCreated)
+		SELECT cursor_seq, wake_mode, wake_filter, active, created_at, updated_at
+		FROM subscriptions
+		WHERE mailbox_id = ? AND topic_id = ?
+	`, mailboxID, topicID).Scan(&existingCursor, &existingWakeMode, &existingWakeFilter, &existingActiveInt, &existingCreated, &existingUpdated)
 	found := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return model.Subscription{}, err
+	}
+
+	if found && createIfMissing {
+		var tKind, tTitle string
+		_ = tx.QueryRowContext(ctx, `SELECT kind, title FROM topics WHERE topic_id = ?`, topicID).Scan(&tKind, &tTitle)
+		return model.Subscription{
+			MailboxID:  mailboxID,
+			TopicID:    topicID,
+			TopicKind:  tKind,
+			TopicTitle: tTitle,
+			CursorSeq:  existingCursor,
+			WakeMode:   existingWakeMode,
+			WakeFilter: existingWakeFilter,
+			Active:     existingActiveInt != 0,
+			CreatedAt:  existingCreated,
+			UpdatedAt:  existingUpdated,
+		}, nil
 	}
 
 	finalCursor := existingCursor

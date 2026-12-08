@@ -154,7 +154,7 @@ func (s *Store) UpsertRSSSource(ctx context.Context, req model.UpsertRSSSourceRe
 			if mb.Lifecycle != model.LifecycleActive {
 				return fmt.Errorf("%w: mailbox %q is closed", ErrMailboxClosed, subMailbox)
 			}
-			sub, err := upsertSubscriptionTx(ctx, tx, subMailbox, resp.Source.TopicID, model.TopicKindRSS, resp.Source.Title, feedURL, wakeMode, req.WakeFilter, nil, nil, now)
+			sub, err := upsertSubscriptionTx(ctx, tx, subMailbox, resp.Source.TopicID, model.TopicKindRSS, resp.Source.Title, feedURL, wakeMode, req.WakeFilter, nil, nil, false, now)
 			if err != nil {
 				return err
 			}

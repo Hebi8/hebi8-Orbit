@@ -71,9 +71,17 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		model      = fs.String("model", "", "optional model override")
 		effort     = fs.String("effort", "", "optional thought_level override")
 		mode       = fs.String("mode", "", "optional permission mode override")
-		capability = fs.String("capability", "", "optional required capability")
-		noNotify   = fs.Bool("no-notify", false, "disable automatic parent notification on finish")
-		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		capability     = fs.String("capability", "", "optional required capability")
+		noNotify       = fs.Bool("no-notify", false, "disable automatic parent notification on finish")
+		settlePolicy   = fs.String("settle-policy", "", "parent wake policy: immediate | barrier")
+		barrierGroup   = fs.String("barrier-group", "", "fan-in barrier group name")
+		afterTaskID    = fs.String("after", "", "predecessor sibling child task ID for serial pipeline")
+		reviewAdapter  = fs.String("review-adapter", "", "enable review_gate with Reviewer adapter (agy|claude|codex)")
+		reviewModel    = fs.String("review-model", "", "review_gate Reviewer model")
+		reviewEffort   = fs.String("review-effort", "", "review_gate Reviewer effort level")
+		reviewRubric   = fs.String("review-rubric", "", "review_gate explicit review rubric")
+		reviewMaxRound = fs.Int("review-max-rounds", 0, "review_gate max revision rounds (default 2, max 3)")
+		hubURLFlag     = fs.String("hub", "", "h8o-hub base URL")
 		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token / client token")
 		configDir  = fs.String("config-dir", "", "orbit config directory")
 		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
@@ -110,6 +118,18 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		notifyPtr = &f
 	}
 
+	var reviewGate *protocol.ReviewGateSpec
+	if strings.TrimSpace(*reviewAdapter) != "" || strings.TrimSpace(*reviewModel) != "" ||
+		strings.TrimSpace(*reviewEffort) != "" || strings.TrimSpace(*reviewRubric) != "" || *reviewMaxRound > 0 {
+		reviewGate = &protocol.ReviewGateSpec{
+			Adapter:   protocol.Adapter(strings.TrimSpace(*reviewAdapter)),
+			Model:     strings.TrimSpace(*reviewModel),
+			Effort:    strings.TrimSpace(*reviewEffort),
+			Rubric:    strings.TrimSpace(*reviewRubric),
+			MaxRounds: *reviewMaxRound,
+		}
+	}
+
 	var raw []byte
 	var err error
 	if sock, tok, ok := useDelegateSocket(*hubURLFlag); ok && strings.TrimSpace(*parentID) == "" {
@@ -143,6 +163,18 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		if notifyPtr != nil {
 			payload["notifyParent"] = *notifyPtr
 		}
+		if v := strings.TrimSpace(*settlePolicy); v != "" {
+			payload["settlePolicy"] = v
+		}
+		if v := strings.TrimSpace(*barrierGroup); v != "" {
+			payload["barrierGroup"] = v
+		}
+		if v := strings.TrimSpace(*afterTaskID); v != "" {
+			payload["afterTaskId"] = v
+		}
+		if reviewGate != nil {
+			payload["reviewGate"] = reviewGate
+		}
 		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "spawn", payload)
 	} else {
 		pid := strings.TrimSpace(*parentID)
@@ -162,6 +194,10 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 			RequiredCapability: strings.TrimSpace(*capability),
 			Config:             cfg,
 			NotifyParent:       notifyPtr,
+			SettlePolicy:       strings.TrimSpace(*settlePolicy),
+			BarrierGroup:       strings.TrimSpace(*barrierGroup),
+			AfterTaskID:        strings.TrimSpace(*afterTaskID),
+			ReviewGate:         reviewGate,
 		}
 		if adp := strings.TrimSpace(*adapter); adp != "" {
 			req.Adapter = protocol.Adapter(adp)

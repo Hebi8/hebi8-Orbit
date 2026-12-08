@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   tags_json           TEXT NOT NULL DEFAULT '[]',
   auto_hop_count      INTEGER NOT NULL DEFAULT 0,
   trace_id            TEXT NOT NULL DEFAULT '',
+  delta_floor_attempt_no INTEGER NOT NULL DEFAULT 0,
+  root_task_id        TEXT NOT NULL DEFAULT '',
+  settle_policy       TEXT NOT NULL DEFAULT '',
+  barrier_group       TEXT NOT NULL DEFAULT '',
+  after_task_id       TEXT NOT NULL DEFAULT '',
   required_capability TEXT NOT NULL,
   required_resources  TEXT NOT NULL DEFAULT '[]',
   preferred_adapter   TEXT NOT NULL DEFAULT 'agy' CHECK (preferred_adapter IN (%s)),
@@ -657,4 +662,77 @@ CREATE TABLE IF NOT EXISTS workspace_presence (
 INSERT OR IGNORE INTO workspace_presence (id, status, note, updated_at)
 VALUES ('default', 'online', '', 0);
 `, protocol.SQLInClause(protocol.AllWorkspacePresenceStatuses))
+}
+
+// BuildWave2SchemaDDL constructs the Wave 2 DAG wakeup edges, review gates,
+// multi-condition wake gates, and HMAC webhook sources tables.
+func BuildWave2SchemaDDL() string {
+	return `
+CREATE TABLE IF NOT EXISTS wakeup_edges (
+  edge_id          TEXT PRIMARY KEY,
+  from_task_id     TEXT NOT NULL,
+  to_task_id       TEXT NOT NULL,
+  kind             TEXT NOT NULL CHECK (kind IN ('delegation', 'pipeline', 'root_return', 'custom')),
+  policy           TEXT NOT NULL CHECK (policy IN ('on_succeeded_once', 'on_terminal_once', 'bidirectional')),
+  forward_delivery INTEGER NOT NULL DEFAULT 0,
+  payload_json     TEXT NOT NULL DEFAULT '{}',
+  state            TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'fired', 'cancelled')),
+  created_at       INTEGER NOT NULL,
+  fired_at         INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_wakeup_edges_from_state
+  ON wakeup_edges(from_task_id, state, kind);
+CREATE INDEX IF NOT EXISTS idx_wakeup_edges_to_state
+  ON wakeup_edges(to_task_id, state, kind);
+
+CREATE TABLE IF NOT EXISTS task_review_gates (
+  worker_task_id       TEXT PRIMARY KEY,
+  parent_task_id       TEXT NOT NULL,
+  reviewer_task_id     TEXT NOT NULL DEFAULT '',
+  adapter              TEXT NOT NULL,
+  desired_config_json  TEXT NOT NULL,
+  rubric               TEXT NOT NULL DEFAULT '',
+  max_rounds           INTEGER NOT NULL DEFAULT 2,
+  current_round        INTEGER NOT NULL DEFAULT 0,
+  state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated')),
+  last_verdict_summary TEXT NOT NULL DEFAULT '',
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_review_gates_parent
+  ON task_review_gates(parent_task_id, state);
+CREATE INDEX IF NOT EXISTS idx_task_review_gates_reviewer
+  ON task_review_gates(reviewer_task_id) WHERE reviewer_task_id != '';
+
+CREATE TABLE IF NOT EXISTS wake_gates (
+  gate_id                  TEXT PRIMARY KEY,
+  target_mailbox           TEXT NOT NULL,
+  title                    TEXT NOT NULL,
+  required_facts_json      TEXT NOT NULL,
+  satisfied_facts_json     TEXT NOT NULL DEFAULT '{}',
+  not_during_presence_json TEXT NOT NULL DEFAULT '[]',
+  wake_prompt              TEXT NOT NULL,
+  meta_json                TEXT NOT NULL DEFAULT '{}',
+  state                    TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'triggered', 'cancelled')),
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL,
+  triggered_at             INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_wake_gates_state
+  ON wake_gates(state, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS webhook_sources (
+  source_id      TEXT PRIMARY KEY,
+  secret_hmac    TEXT NOT NULL,
+  mode           TEXT NOT NULL CHECK (mode IN ('immediate', 'inbox')),
+  target_mailbox TEXT NOT NULL DEFAULT '',
+  topic_id       TEXT NOT NULL DEFAULT '',
+  fact_template  TEXT NOT NULL DEFAULT '',
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+`
 }

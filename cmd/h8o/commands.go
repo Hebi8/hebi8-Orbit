@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -265,6 +266,8 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		goal       = fs.String("goal", "", "task goal / initial prompt (or pass as positional args)")
 		title      = fs.String("title", "", "optional task title")
 		parentID   = fs.String("parent", "", "optional parent task ID (creates a delegated child session)")
+		fromTaskID = fs.String("from-task", "", "optional upstream delegating task ID (sets root_task_id without attaching as child)")
+		watch      = fs.Bool("watch", false, "notify --from-task once when this top-level task finishes")
 		machineID  = fs.String("machine", "", "optional target machine ID")
 		role       = fs.String("role", "", "optional delegated role label")
 		adapter    = fs.String("adapter", "", "agent adapter: agy | claude | codex")
@@ -302,11 +305,17 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return fmt.Errorf("--goal is required")
 	}
 
+	delegBy := strings.TrimSpace(*fromTaskID)
+	if *watch && delegBy == "" {
+		delegBy = strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
+	}
 	req := protocol.CreateTaskRequest{
 		Title:                strings.TrimSpace(*title),
 		Goal:                 goalText,
 		Tags:                 []string(tags),
 		ParentTaskID:         strings.TrimSpace(*parentID),
+		DelegatedByTaskID:    delegBy,
+		NotifyUpstream:       *watch,
 		DelegatedRole:        strings.TrimSpace(*role),
 		MachineID:            strings.TrimSpace(*machineID),
 		UseWorktree:          worktree.Ptr(),
@@ -344,7 +353,7 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	fmt.Fprintf(stdout, "Created task %s (project=%s state=%s adapter=%s)\n",
 		resp.Task.TaskID, resp.Task.ProjectID, resp.Task.State, resp.Task.PreferredAdapter)
-	if resp.Attempt.AttemptID != "" {
+	if resp.Attempt != nil && resp.Attempt.AttemptID != "" {
 		fmt.Fprintf(stdout, "  Attempt: %s (machine=%s)\n", resp.Attempt.AttemptID, resp.Attempt.MachineID)
 	}
 	fmt.Fprintf(stdout, "  URL:     %s/#/t/%s\n", c.baseURL, resp.Task.TaskID)

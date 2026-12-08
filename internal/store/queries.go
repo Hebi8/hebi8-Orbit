@@ -502,6 +502,7 @@ func (s *Store) GetProject(ctx context.Context, projectID string) (protocol.Proj
 
 const taskSummarySelectSQL = `
 		SELECT t.task_id, t.project_id, t.parent_task_id,
+		       t.root_task_id, t.settle_policy, t.barrier_group, t.after_task_id,
 		       t.delegated_by_attempt_id, t.delegated_role,
 		       (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL) AS child_count,
 		       (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ct.state IN ('queued', 'waiting_resource', 'running', 'waiting_approval')) AS active_child_count,
@@ -567,11 +568,12 @@ func (s *Store) ListProjectTasks(ctx context.Context, projectID string, archived
 
 func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSummary, error) {
 	var ts protocol.TaskSummary
-	var parentID, delegatedByAtt, delegatedRole, tagsJSON, waitingReason, activeAttID, activeAttState, latestDlvID, latestHead sql.NullString
+	var parentID, rootID, settlePolicy, barrierGroup, afterID, delegatedByAtt, delegatedRole, tagsJSON, waitingReason, activeAttID, activeAttState, latestDlvID, latestHead sql.NullString
 	var archivedAt sql.NullInt64
 	var adapter, state, createdBy string
 	if err := scanner.Scan(
 		&ts.TaskID, &ts.ProjectID, &parentID,
+		&rootID, &settlePolicy, &barrierGroup, &afterID,
 		&delegatedByAtt, &delegatedRole,
 		&ts.ChildCount, &ts.ActiveChildCount, &ts.PendingChildApprovals,
 		&ts.Title, &ts.Goal, &tagsJSON,
@@ -588,6 +590,18 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 	ts.CreatedBy = protocol.TaskCreatedBy(createdBy)
 	if parentID.Valid {
 		ts.ParentTaskID = parentID.String
+	}
+	if rootID.Valid {
+		ts.RootTaskID = rootID.String
+	}
+	if settlePolicy.Valid {
+		ts.SettlePolicy = settlePolicy.String
+	}
+	if barrierGroup.Valid {
+		ts.BarrierGroup = barrierGroup.String
+	}
+	if afterID.Valid {
+		ts.AfterTaskID = afterID.String
 	}
 	if delegatedByAtt.Valid {
 		ts.DelegatedByAttemptID = delegatedByAtt.String

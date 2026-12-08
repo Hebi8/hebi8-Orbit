@@ -1691,3 +1691,74 @@ func TestAstraR1_SuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing
 		t.Fatalf("exact msg_id lookup failed beyond 100-msg window: len=%d err=%v", len(exact.Messages), err)
 	}
 }
+
+func TestWave1R2_MarkedReadIDsAndCreateIfMissingSubscription(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	_, err := st.UpsertMailbox(ctx, model.UpsertMailboxRequest{
+		MailboxID: "task:r2",
+		HostID:    strPtr("orbit-hub"),
+		Presence:  strPtr(model.PresenceRunning),
+	})
+	if err != nil {
+		t.Fatalf("upsert mailbox: %v", err)
+	}
+	s1, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID:   "task:r2",
+		FromMailboxID: "task:sender",
+		Body:          "first unread",
+	})
+	if err != nil {
+		t.Fatalf("send s1: %v", err)
+	}
+
+	// First read marks s1 unread -> read and reports s1.MsgID in MarkedReadIDs.
+	r1, err := st.ReadDirectMessages(ctx, model.ReadMessagesRequest{MailboxID: "task:r2"})
+	if err != nil {
+		t.Fatalf("read 1: %v", err)
+	}
+	if r1.MarkedRead != 1 || len(r1.MarkedReadIDs) != 1 || r1.MarkedReadIDs[0] != s1.Message.MsgID {
+		t.Fatalf("expected MarkedReadIDs=[%s], got marked=%d ids=%v", s1.Message.MsgID, r1.MarkedRead, r1.MarkedReadIDs)
+	}
+
+	// Re-reading historical message via include_read or exact msg_id MUST return empty MarkedReadIDs!
+	r2, err := st.ReadDirectMessages(ctx, model.ReadMessagesRequest{MailboxID: "task:r2", IncludeRead: true})
+	if err != nil {
+		t.Fatalf("read 2: %v", err)
+	}
+	if r2.MarkedRead != 0 || len(r2.MarkedReadIDs) != 0 {
+		t.Fatalf("expected empty MarkedReadIDs on already-read messages, got marked=%d ids=%v", r2.MarkedRead, r2.MarkedReadIDs)
+	}
+	r3, err := st.ReadDirectMessages(ctx, model.ReadMessagesRequest{MailboxID: "task:r2", MsgID: s1.Message.MsgID})
+	if err != nil {
+		t.Fatalf("read 3: %v", err)
+	}
+	if r3.MarkedRead != 0 || len(r3.MarkedReadIDs) != 0 || len(r3.Messages) != 1 {
+		t.Fatalf("expected exact read without MarkedReadIDs, got marked=%d ids=%v len=%d", r3.MarkedRead, r3.MarkedReadIDs, len(r3.Messages))
+	}
+
+	// CreateIfMissing preserves existing subscription wake_mode / wake_filter / cursor_seq.
+	sub1, err := st.UpsertSubscription(ctx, model.UpsertSubscriptionRequest{
+		MailboxID:  "task:r2",
+		TopicID:    "workspace:announcements:top",
+		WakeMode:   model.WakeModeMatch,
+		WakeFilter: "urgent-only",
+	})
+	if err != nil {
+		t.Fatalf("upsert sub1: %v", err)
+	}
+	sub2, err := st.UpsertSubscription(ctx, model.UpsertSubscriptionRequest{
+		MailboxID:       "task:r2",
+		TopicID:         "workspace:announcements:top",
+		WakeMode:        model.WakeModeNever,
+		WakeFilter:      "",
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatalf("upsert sub2 create_if_missing: %v", err)
+	}
+	if sub2.WakeMode != sub1.WakeMode || sub2.WakeFilter != "urgent-only" {
+		t.Fatalf("CreateIfMissing must preserve existing subscription config, got %+v", sub2)
+	}
+}

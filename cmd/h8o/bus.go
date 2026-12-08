@@ -43,6 +43,10 @@ func runBus(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runBusRSS(ctx, args[1:], stdout, stderr)
 	case "schedule", "sched":
 		return runBusSchedule(ctx, args[1:], stdout, stderr)
+	case "gate", "gates":
+		return runBusGate(ctx, args[1:], stdout, stderr)
+	case "webhook", "webhooks":
+		return runBusWebhook(ctx, args[1:], stdout, stderr)
 	case "presence":
 		return runBusPresence(ctx, args[1:], stdout, stderr)
 	case "hook-check":
@@ -64,6 +68,8 @@ func printBusUsage(w io.Writer) {
   h8o bus ingest (--topic <id> --title "..." [--summary "..."] | --to <taskId> --body "...") [flags]
   h8o bus rss <upsert|list|poll-now> [flags]
   h8o bus schedule <create|list|cancel> [flags]
+  h8o bus gate <create|list|signal|cancel> [flags]
+  h8o bus webhook <upsert|list|delete> [flags]
   h8o bus hook-check [--format text|claude-hook] [--timeout 120ms] [--peek]`)
 }
 
@@ -453,6 +459,8 @@ func runBusIngest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	priority := fs.String("priority", "", "normal|urgent")
 	body := fs.String("body", "", "direct message body")
 	idem := fs.String("idempotency-key", "", "direct message idempotency_key")
+	fact := fs.String("fact", "", "optional WakeGate fact to signal after ingest")
+	factEvidence := fs.String("fact-evidence", "", "optional evidence string for --fact")
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
@@ -518,6 +526,12 @@ func runBusIngest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		if v := strings.TrimSpace(*idem); v != "" {
 			payload["idempotency_key"] = v
+		}
+		if v := strings.TrimSpace(*fact); v != "" {
+			payload["fact"] = v
+		}
+		if v := strings.TrimSpace(*factEvidence); v != "" {
+			payload["fact_evidence"] = v
 		}
 		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/ingest", payload)
 	}
@@ -705,6 +719,7 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		priority := fs.String("priority", "", "normal|urgent")
 		title := fs.String("title", "", "reminder title")
 		body := fs.String("body", "", "reminder body")
+		metaStr := fs.String("meta", "", "optional JSON metadata object (e.g. spawn config)")
 		maxRuns := fs.Int("max-runs", 0, "max executions (0 = unlimited for recurring)")
 		if err := parseFlagsPermuted(fs, rest); err != nil {
 			return err
@@ -738,6 +753,13 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if v := strings.TrimSpace(*body); v != "" {
 			payload["body"] = v
+		}
+		if v := strings.TrimSpace(*metaStr); v != "" {
+			var metaObj map[string]any
+			if err := json.Unmarshal([]byte(v), &metaObj); err != nil {
+				return fmt.Errorf("invalid --meta JSON: %w", err)
+			}
+			payload["meta"] = metaObj
 		}
 		if *maxRuns > 0 {
 			payload["max_runs"] = *maxRuns
@@ -799,6 +821,203 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	default:
 		return fmt.Errorf("unknown schedule subcommand %q (expected create|list|cancel)", sub)
+	}
+}
+
+func runBusGate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.TrimSpace(args[0])
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("bus gate list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		state := fs.String("state", "", "armed|triggered|cancelled|all")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		ep := "/api/v1/bus/gates"
+		if v := strings.TrimSpace(*state); v != "" {
+			ep += "?state=" + url.QueryEscape(v)
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodGet, ep, nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "create":
+		fs := flag.NewFlagSet("bus gate create", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		target := fs.String("target", "", "target mailbox (task:<id>, tsk_..., or spawn:<projectId>)")
+		title := fs.String("title", "", "gate title")
+		prompt := fs.String("prompt", "", "wake prompt delivered when gate unlocks")
+		metaStr := fs.String("meta", "", "optional JSON metadata object")
+		var facts repeatableStringFlag
+		var notDuring repeatableStringFlag
+		fs.Var(&facts, "fact", "required fact (repeatable or comma-separated)")
+		fs.Var(&notDuring, "not-during", "blocked owner presence statuses (repeatable or comma-separated, e.g. sleeping,away)")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*target) == "" || strings.TrimSpace(*prompt) == "" || len(facts) == 0 {
+			return errors.New("--target, --prompt, and at least one --fact are required")
+		}
+		payload := map[string]any{
+			"target_mailbox":      strings.TrimSpace(*target),
+			"title":               strings.TrimSpace(*title),
+			"required_facts":      []string(facts),
+			"not_during_presence": []string(notDuring),
+			"wake_prompt":         strings.TrimSpace(*prompt),
+		}
+		if v := strings.TrimSpace(*metaStr); v != "" {
+			var metaObj map[string]any
+			if err := json.Unmarshal([]byte(v), &metaObj); err != nil {
+				return fmt.Errorf("invalid --meta JSON: %w", err)
+			}
+			payload["meta"] = metaObj
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/gates", payload)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "signal":
+		fs := flag.NewFlagSet("bus gate signal", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		fact := fs.String("fact", "", "fact identifier to satisfy")
+		evidence := fs.String("evidence", "", "optional evidence summary")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		f := strings.TrimSpace(*fact)
+		if f == "" && fs.NArg() > 0 {
+			f = strings.TrimSpace(fs.Arg(0))
+		}
+		if f == "" {
+			return errors.New("--fact is required")
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/gates/signal", map[string]any{
+			"fact":     f,
+			"evidence": strings.TrimSpace(*evidence),
+		})
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "cancel":
+		fs := flag.NewFlagSet("bus gate cancel", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		id := fs.String("id", "", "gate_id")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		gid := strings.TrimSpace(*id)
+		if gid == "" && fs.NArg() > 0 {
+			gid = strings.TrimSpace(fs.Arg(0))
+		}
+		if gid == "" {
+			return errors.New("--id <gateId> is required")
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodDelete, "/api/v1/bus/gates/"+url.PathEscape(gid), nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	default:
+		return fmt.Errorf("unknown gate subcommand %q (expected create|list|signal|cancel)", sub)
+	}
+}
+
+func runBusWebhook(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.TrimSpace(args[0])
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("bus webhook list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodGet, "/api/v1/bus/webhooks", nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "upsert", "add":
+		fs := flag.NewFlagSet("bus webhook upsert", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source", "", "webhook source_id (URL path /api/hooks/<source>)")
+		secret := fs.String("secret", "", "HMAC-SHA256 shared secret")
+		mode := fs.String("mode", "inbox", "inbox | immediate")
+		target := fs.String("target", "", "target_mailbox (required for mode=immediate; supports task:<id> or spawn:<projectId>)")
+		topic := fs.String("topic", "", "topic_id for mode=inbox (default webhook:<source>)")
+		factTmpl := fs.String("fact-template", "", "optional WakeGate fact template (supports {{source}}, {{event}}, {{action}}, {{status}}, {{fact}})")
+		disabled := fs.Bool("disabled", false, "create/update webhook source in disabled state")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*sourceID) == "" {
+			return errors.New("--source is required")
+		}
+		enabled := !*disabled
+		payload := map[string]any{
+			"source_id":      strings.TrimSpace(*sourceID),
+			"secret_hmac":    strings.TrimSpace(*secret),
+			"mode":           strings.TrimSpace(*mode),
+			"target_mailbox": strings.TrimSpace(*target),
+			"topic_id":       strings.TrimSpace(*topic),
+			"fact_template":  strings.TrimSpace(*factTmpl),
+			"enabled":        enabled,
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/webhooks", payload)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "delete", "rm":
+		fs := flag.NewFlagSet("bus webhook delete", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source", "", "webhook source_id")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		sid := strings.TrimSpace(*sourceID)
+		if sid == "" && fs.NArg() > 0 {
+			sid = strings.TrimSpace(fs.Arg(0))
+		}
+		if sid == "" {
+			return errors.New("--source <sourceId> is required")
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodDelete, "/api/v1/bus/webhooks/"+url.PathEscape(sid), nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	default:
+		return fmt.Errorf("unknown webhook subcommand %q (expected upsert|list|delete)", sub)
 	}
 }
 

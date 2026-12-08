@@ -161,6 +161,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(PABriefResponse{}),
 		reflect.TypeOf(WSTicketResponse{}),
 		reflect.TypeOf(CreateTaskSourceInput{}),
+		reflect.TypeOf(ReviewGateSpec{}),
 		reflect.TypeOf(CreateTaskRequest{}),
 		reflect.TypeOf(CreateChildTaskRequest{}),
 		reflect.TypeOf(ListChildrenResponse{}),

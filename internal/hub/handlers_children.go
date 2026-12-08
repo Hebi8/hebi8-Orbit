@@ -81,12 +81,37 @@ func (s *Server) createChildTaskInternalWithGuard(
 		}
 	}
 
+	settlePolicy := strings.TrimSpace(req.SettlePolicy)
+	barrierGroup := strings.TrimSpace(req.BarrierGroup)
+	delegatedByAtt := strings.TrimSpace(req.DelegatedByAttemptID)
+	if settlePolicy == "" {
+		if delegatedByAtt != "" {
+			settlePolicy = "barrier"
+			if barrierGroup == "" {
+				barrierGroup = delegatedByAtt
+			}
+		} else {
+			settlePolicy = "immediate"
+		}
+	}
+	if settlePolicy == "barrier" && barrierGroup == "" {
+		if delegatedByAtt != "" {
+			barrierGroup = delegatedByAtt
+		} else {
+			barrierGroup = "default"
+		}
+	}
+
 	createReq := protocol.CreateTaskRequest{
 		Title:                strings.TrimSpace(req.Title),
 		Goal:                 req.Goal,
 		Tags:                 req.Tags,
 		ParentTaskID:         parentTaskID,
-		DelegatedByAttemptID: strings.TrimSpace(req.DelegatedByAttemptID),
+		SettlePolicy:         settlePolicy,
+		BarrierGroup:         barrierGroup,
+		AfterTaskID:          strings.TrimSpace(req.AfterTaskID),
+		ReviewGate:           req.ReviewGate,
+		DelegatedByAttemptID: delegatedByAtt,
 		DelegatedRole:        strings.TrimSpace(req.Role),
 		NotifyParent:         req.NotifyParent,
 		MachineID:            strings.TrimSpace(req.MachineID),

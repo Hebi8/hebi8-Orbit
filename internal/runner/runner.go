@@ -134,6 +134,7 @@ type attemptContext struct {
 	providerSessionID        acp.SessionId
 	appliedMode              string
 	promptReturned           bool
+	promptSent               bool
 	inFlightPrompts          int
 	lastStopReason           acp.StopReason
 	usageUpdated             bool
@@ -1520,6 +1521,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if drvErr != nil {
 		promptErr = drvErr
 	} else {
+		att.mu.Lock()
+		att.promptSent = true
+		att.mu.Unlock()
 		promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
 		if restoreThoughtOptID != "" && restoreThoughtOptVal != "" && r.runCtx.Err() == nil {
 			rctx, rcancel := context.WithTimeout(r.runCtx, r.cfg.ConfigApplyTimeout)
@@ -3300,20 +3304,24 @@ func (r *Runner) buildOrbitMCPServers(d protocol.AttemptDispatchFrame, delegateT
 // Deliberately omit parentTaskId / parentAttemptId / delegatedByAttemptId so DisallowUnknownFields
 // rejects any caller attempt to inject or shadow authoritative session identity (including case variants).
 type localDelegateSpawnInput struct {
-	Title              string            `json:"title,omitempty"`
-	Goal               string            `json:"goal"`
-	Tags               []string          `json:"tags,omitempty"`
-	Role               string            `json:"role,omitempty"`
-	ProjectID          string            `json:"projectId,omitempty"`
-	MachineID          string            `json:"machineId,omitempty"`
-	PartID             string            `json:"partId,omitempty"`
-	LocationID         string            `json:"locationId,omitempty"`
-	UseWorktree        *bool             `json:"useWorktree,omitempty"`
-	RequiredCapability string            `json:"requiredCapability,omitempty"`
-	Adapter            protocol.Adapter  `json:"adapter,omitempty"`
-	Config             map[string]string `json:"config,omitempty"`
-	NotifyParent       *bool             `json:"notifyParent,omitempty"`
-	IdempotencyKey     string            `json:"idempotencyKey,omitempty"`
+	Title              string                   `json:"title,omitempty"`
+	Goal               string                   `json:"goal"`
+	Tags               []string                 `json:"tags,omitempty"`
+	Role               string                   `json:"role,omitempty"`
+	ProjectID          string                   `json:"projectId,omitempty"`
+	MachineID          string                   `json:"machineId,omitempty"`
+	PartID             string                   `json:"partId,omitempty"`
+	LocationID         string                   `json:"locationId,omitempty"`
+	UseWorktree        *bool                    `json:"useWorktree,omitempty"`
+	RequiredCapability string                   `json:"requiredCapability,omitempty"`
+	Adapter            protocol.Adapter         `json:"adapter,omitempty"`
+	Config             map[string]string        `json:"config,omitempty"`
+	NotifyParent       *bool                    `json:"notifyParent,omitempty"`
+	SettlePolicy       string                   `json:"settlePolicy,omitempty"`
+	BarrierGroup       string                   `json:"barrierGroup,omitempty"`
+	AfterTaskID        string                   `json:"afterTaskId,omitempty"`
+	ReviewGate         *protocol.ReviewGateSpec `json:"reviewGate,omitempty"`
+	IdempotencyKey     string                   `json:"idempotencyKey,omitempty"`
 }
 
 type localDelegateListInput struct {
@@ -3491,41 +3499,43 @@ type hubDelegateBusSubscribePayload struct {
 }
 
 type localDelegateBusScheduleInput struct {
-	Action         string `json:"action"`
-	ScheduleID     string `json:"schedule_id,omitempty"`
-	TargetKind     string `json:"target_kind,omitempty"`
-	TargetID       string `json:"target_id,omitempty"`
-	RuleKind       string `json:"rule_kind,omitempty"`
-	DelaySec       *int   `json:"delay_sec,omitempty"`
-	RunAt          string `json:"run_at,omitempty"`
-	IntervalSec    *int   `json:"interval_sec,omitempty"`
-	CronExpr       string `json:"cron_expr,omitempty"`
-	Timezone       string `json:"timezone,omitempty"`
-	Priority       string `json:"priority,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Body           string `json:"body,omitempty"`
-	MaxRuns        int    `json:"max_runs,omitempty"`
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Action         string          `json:"action"`
+	ScheduleID     string          `json:"schedule_id,omitempty"`
+	TargetKind     string          `json:"target_kind,omitempty"`
+	TargetID       string          `json:"target_id,omitempty"`
+	RuleKind       string          `json:"rule_kind,omitempty"`
+	DelaySec       *int            `json:"delay_sec,omitempty"`
+	RunAt          string          `json:"run_at,omitempty"`
+	IntervalSec    *int            `json:"interval_sec,omitempty"`
+	CronExpr       string          `json:"cron_expr,omitempty"`
+	Timezone       string          `json:"timezone,omitempty"`
+	Priority       string          `json:"priority,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	Body           string          `json:"body,omitempty"`
+	Meta           json.RawMessage `json:"meta,omitempty"`
+	MaxRuns        int             `json:"max_runs,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 }
 
 type hubDelegateBusSchedulePayload struct {
-	CallerTaskID    string `json:"callerTaskId"`
-	CallerAttemptID string `json:"callerAttemptId"`
-	Action          string `json:"action"`
-	ScheduleID      string `json:"schedule_id,omitempty"`
-	TargetKind      string `json:"target_kind,omitempty"`
-	TargetID        string `json:"target_id,omitempty"`
-	RuleKind        string `json:"rule_kind,omitempty"`
-	DelaySec        *int   `json:"delay_sec,omitempty"`
-	RunAt           string `json:"run_at,omitempty"`
-	IntervalSec     *int   `json:"interval_sec,omitempty"`
-	CronExpr        string `json:"cron_expr,omitempty"`
-	Timezone        string `json:"timezone,omitempty"`
-	Priority        string `json:"priority,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Body            string `json:"body,omitempty"`
-	MaxRuns         int    `json:"max_runs,omitempty"`
-	IdempotencyKey  string `json:"idempotency_key,omitempty"`
+	CallerTaskID    string          `json:"callerTaskId"`
+	CallerAttemptID string          `json:"callerAttemptId"`
+	Action          string          `json:"action"`
+	ScheduleID      string          `json:"schedule_id,omitempty"`
+	TargetKind      string          `json:"target_kind,omitempty"`
+	TargetID        string          `json:"target_id,omitempty"`
+	RuleKind        string          `json:"rule_kind,omitempty"`
+	DelaySec        *int            `json:"delay_sec,omitempty"`
+	RunAt           string          `json:"run_at,omitempty"`
+	IntervalSec     *int            `json:"interval_sec,omitempty"`
+	CronExpr        string          `json:"cron_expr,omitempty"`
+	Timezone        string          `json:"timezone,omitempty"`
+	Priority        string          `json:"priority,omitempty"`
+	Title           string          `json:"title,omitempty"`
+	Body            string          `json:"body,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	MaxRuns         int             `json:"max_runs,omitempty"`
+	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
 }
 
 type localDelegateBusHookCheckInput struct {
@@ -3704,6 +3714,10 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				Adapter:              in.Adapter,
 				Config:               in.Config,
 				NotifyParent:         in.NotifyParent,
+				SettlePolicy:         in.SettlePolicy,
+				BarrierGroup:         in.BarrierGroup,
+				AfterTaskID:          in.AfterTaskID,
+				ReviewGate:           in.ReviewGate,
 				IdempotencyKey:       idemKey,
 			},
 		}
@@ -3736,6 +3750,10 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				sendIdem = "dlg_send_" + ulid.Make().String()
 			}
 			delegateIdempKey = sendIdem
+		} else if subAct == "withdraw" || subAct == "replace" {
+			// Single-attempt delivery: avoid blind automatic retries overwriting concurrent edits
+			// if the original HTTP response was dropped after Hub committed.
+			noAutoRetry = true
 		}
 		upstreamPayload = hubDelegateSendPayload{
 			ParentTaskID:    snap.TaskID,
@@ -3963,6 +3981,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			Priority:        in.Priority,
 			Title:           in.Title,
 			Body:            in.Body,
+			Meta:            in.Meta,
 			MaxRuns:         in.MaxRuns,
 			IdempotencyKey:  idemKey,
 		}
@@ -6382,7 +6401,21 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	att.finalizing = true
 	attemptID := att.dispatch.AttemptID
 	leaseToken := att.dispatch.LeaseToken
+	promptNeverSent := !att.promptSent && !att.receivedOutputFrame && !att.hasDelivery
 	att.mu.Unlock()
+
+	if promptNeverSent && (terminalState == protocol.AttemptFailed || terminalState == protocol.AttemptCancelled) {
+		if payload == nil {
+			payload = map[string]any{"state": string(terminalState)}
+		} else {
+			cloned := make(map[string]any, len(payload)+1)
+			for k, v := range payload {
+				cloned[k] = v
+			}
+			payload = cloned
+		}
+		payload["promptNotDelivered"] = true
+	}
 
 	r.coalescer.FlushAttempt(attemptID)
 	if _, err := r.enqueueOutbox(context.Background(), attemptID, leaseToken, protocol.OutboxFrameState, payload); err != nil {

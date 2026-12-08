@@ -603,6 +603,54 @@ func (s *Store) HasBusWakeReceipt(ctx context.Context, ticketID string) (bool, e
 	return found, err
 }
 
+// FindBusWakeDeliveredMsgIDs checks pa_action_receipts(action='bus_wake') for taskID and
+// returns the subset of candidateMsgIDs that were already durably delivered via a wake prompt
+// (guarding against transient AckWakeSubset failures causing active turns to double-read them).
+func (s *Store) FindBusWakeDeliveredMsgIDs(ctx context.Context, taskID string, candidateMsgIDs []string) (map[string]bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || len(candidateMsgIDs) == 0 {
+		return nil, nil
+	}
+	want := make(map[string]struct{}, len(candidateMsgIDs))
+	for _, id := range candidateMsgIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	delivered := map[string]bool{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT result_json
+			FROM pa_action_receipts
+			WHERE action = 'bus_wake' AND json_extract(result_json, '$.taskId') = ?
+		`, taskID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				return err
+			}
+			var rec BusWakeReceipt
+			if json.Unmarshal([]byte(raw), &rec) != nil {
+				continue
+			}
+			for _, mid := range rec.ConsumedMsgIDs {
+				if _, ok := want[mid]; ok {
+					delivered[mid] = true
+				}
+			}
+		}
+		return rows.Err()
+	})
+	return delivered, err
+}
+
 // TaskNeedsVerification reports whether taskID's latest non-rollover attempt is currently
 // in needs_verification state, allowing bus wakeup loops to Nack without consuming messages.
 func (s *Store) TaskNeedsVerification(ctx context.Context, taskID string) (bool, error) {

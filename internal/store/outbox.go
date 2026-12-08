@@ -29,6 +29,7 @@ type IngestOutboxResult struct {
 	AckedOutboxSeq         int64
 	AcceptedMode           protocol.OutboxAcceptedMode
 	TaskID                 string
+	EnteredRunning         bool
 	AttemptSucceeded       bool
 	TerminalAttemptID      string
 	TerminalState          protocol.AttemptState
@@ -677,8 +678,11 @@ func applyStateFrameTx(
 	}
 
 	isTerminal := !protocol.IsActiveAttemptState(newState)
+	if !isInternalRollover && newState == protocol.AttemptRunning {
+		res.EnteredRunning = true
+	}
 	promptNotDelivered := isTerminal &&
-		newState == protocol.AttemptFailed &&
+		(newState == protocol.AttemptFailed || newState == protocol.AttemptCancelled) &&
 		boolField(item.Payload, "promptNotDelivered") &&
 		att.OutputDeliveryID == ""
 	promptDispatched := att.PromptDispatched ||

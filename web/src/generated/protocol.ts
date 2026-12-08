@@ -663,6 +663,9 @@ export interface ChildResultMeta {
   filesChanged?: number;
   insertions?: number;
   deletions?: number;
+  reviewGateState?: string;
+  reviewerTaskId?: string;
+  reviewRound?: number;
 }
 
 export interface ParentTaskRef {
@@ -794,6 +797,10 @@ export interface TaskSummary {
   taskId: string;
   projectId: string;
   parentTaskId?: string;
+  rootTaskId?: string;
+  settlePolicy?: string;
+  barrierGroup?: string;
+  afterTaskId?: string;
   delegatedByAttemptId?: string;
   delegatedRole?: string;
   childCount?: number;
@@ -1152,11 +1159,26 @@ export interface CreateTaskSourceInput {
   uriOrRef: string;
 }
 
+export interface ReviewGateSpec {
+  adapter?: Adapter;
+  model?: string;
+  effort?: string;
+  rubric?: string;
+  maxRounds?: number;
+}
+
 export interface CreateTaskRequest {
   title?: string;
   goal: string;
   tags?: string[];
   parentTaskId?: string;
+  delegatedByTaskId?: string;
+  notifyUpstream?: boolean;
+  settlePolicy?: string;
+  barrierGroup?: string;
+  afterTaskId?: string;
+  inputDeliveryId?: string;
+  reviewGate?: ReviewGateSpec | null;
   delegatedByAttemptId?: string;
   delegatedRole?: string;
   notifyParent?: boolean | null;
@@ -1191,6 +1213,10 @@ export interface CreateChildTaskRequest {
   config?: Record<string, string>;
   delegatedByAttemptId?: string;
   notifyParent?: boolean | null;
+  settlePolicy?: string;
+  barrierGroup?: string;
+  afterTaskId?: string;
+  reviewGate?: ReviewGateSpec | null;
   idempotencyKey?: string;
 }
 

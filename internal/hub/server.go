@@ -457,6 +457,9 @@ func (s *Server) buildRouter() http.Handler {
 	r.Post("/api/auth/handoff/claim", s.handleClaimAuthHandoff)
 	r.Post("/api/auth/pair-client", s.handlePairClient)
 
+	// Narrow-ingress external webhook receiver (self-authenticated strictly via per-source HMAC-SHA256)
+	r.Post("/api/hooks/{source}", s.handleIncomingWebhook)
+
 	// WebSocket endpoints handle their own auth prior to upgrade
 	r.Get("/ws/client", s.handleClientWS)
 	r.Get("/ws/runner", s.handleRunnerWS)
@@ -513,6 +516,13 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/v1/bus/rss", s.handleBusRSSList)
 		api.Post("/v1/bus/schedule", s.handleBusSchedulePost)
 		api.Get("/v1/bus/schedule", s.handleBusScheduleList)
+		api.Post("/v1/bus/gates", s.handleBusCreateGate)
+		api.Get("/v1/bus/gates", s.handleBusListGates)
+		api.Post("/v1/bus/gates/signal", s.handleBusSignalGate)
+		api.Delete("/v1/bus/gates/{gateId}", s.handleBusCancelGate)
+		api.Get("/v1/bus/webhooks", s.handleBusListWebhooks)
+		api.Post("/v1/bus/webhooks", s.handleBusUpsertWebhook)
+		api.Delete("/v1/bus/webhooks/{sourceId}", s.handleBusDeleteWebhook)
 		api.Post("/ws-ticket", s.handleCreateWSTicket)
 		api.Post("/auth/handoff", s.handleCreateAuthHandoff)
 		api.Post("/auth/logout", s.handleLogoutClient)

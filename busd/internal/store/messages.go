@@ -331,6 +331,7 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				resp.MarkedRead = int(n)
+				resp.MarkedReadIDs = unreadIDs
 			}
 
 			// Unified consumed-ticket cleanup (Invariant 2 + mixed direct/feed support).

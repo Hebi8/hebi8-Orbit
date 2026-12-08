@@ -523,6 +523,21 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "tasks", "trace_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "delta_floor_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "root_task_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "settle_policy", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "barrier_group", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "after_task_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "agent_sessions", "last_synced_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -531,6 +546,12 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	}
 	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {
 		return fmt.Errorf("ensure workspace_presence table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, BuildWave2SchemaDDL()); err != nil {
+		return fmt.Errorf("ensure wave2 tables: %w", err)
+	}
+	if err := ensureColumnTx(ctx, tx, "wakeup_edges", "payload_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		return err
 	}
 	var backfillMarker string
 	bfErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'post_v7_prompt_dispatched_backfill_v1'`).Scan(&backfillMarker)

@@ -738,6 +738,11 @@ func TestWave1_HopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
 	dfB := env.waitDispatchForTask(t, respB.Task.TaskID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfB, "prov_beta_1", "ready", protocol.AttemptSucceeded)
 
+	// Wave 2 DAG access control: explicitly authorize directed path A -> B for cross-task bus-say.
+	if _, err := env.st.EnsureActiveWakeupEdge(ctx, respA.Task.TaskID, respB.Task.TaskID, "custom", "bidirectional", false, "{}"); err != nil {
+		t.Fatalf("EnsureActiveWakeupEdge A->B: %v", err)
+	}
+
 	// 1. Claim Check anti-truncation: send a 2600-rune message with explicit claim_check -> Task B wakes with <= 8000 rune prompt,
 	//    preview capped around 1600 runes, AND structured Claim Check footer pointing to bus_read(include_read=true) + msg_id + delivery_id!
 	longBody := strings.Repeat("审计报告详细结论与代码引用数据。", 170) // ~2720 runes > 1600
@@ -1095,6 +1100,11 @@ func TestWave1_AstraR1_RealRunnerHubSpoolReplayAfter30MinAndSendIdempotency(t *t
 	dfB := env.waitDispatchForTask(t, taskB.Task.TaskID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfB, "prov_b_1", "idle now", protocol.AttemptSucceeded)
 
+	// Wave 2 DAG access control: explicitly authorize directed path A -> B for spool bus-say replay.
+	if _, err := env.st.EnsureActiveWakeupEdge(ctx, taskA.Task.TaskID, taskB.Task.TaskID, "custom", "bidirectional", false, "{}"); err != nil {
+		t.Fatalf("EnsureActiveWakeupEdge A->B: %v", err)
+	}
+
 	// Backdate Task A's attempt finished_at by 2 hours (> 30 min legacy cutoff).
 	twoHoursAgo := time.Now().Add(-2 * time.Hour).UnixMilli()
 	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE attempts SET finished_at = ? WHERE attempt_id = ?`, twoHoursAgo, dfA.AttemptID); err != nil {
@@ -1307,6 +1317,9 @@ func TestWave1_AstraR1_MixedHopWakeSubsetAckDeferOnlyAndClaimCheckMsgID(t *testi
 	// Keep Task B running briefly so both messages coalesce into a SINGLE turn_end_unread wake ticket!
 
 	// Send 1 blocked (hop=5) message and 1 valid (hop=1) message to running Task B.
+	if _, err := env.st.EnsureActiveWakeupEdge(ctx, taskA.Task.TaskID, taskB.Task.TaskID, "custom", "bidirectional", false, "{}"); err != nil {
+		t.Fatalf("EnsureActiveWakeupEdge A->B: %v", err)
+	}
 	if err := env.st.RaiseTaskAutoHopCount(ctx, taskA.Task.TaskID, 4, "trc_mixed"); err != nil {
 		t.Fatalf("RaiseTaskAutoHopCount: %v", err)
 	}
@@ -1606,6 +1619,9 @@ func TestWave1_AstraR1_SilentFanoutIsolationAndAuthoritativeScheduleEnvelope(t *
 		t.Fatalf("expected authoritative human envelope (hop=0) on REST schedule, got: %s", string(raw))
 	}
 
+	if _, err := env.st.EnsureActiveWakeupEdge(ctx, taskDemo.Task.TaskID, taskBill.Task.TaskID, "custom", "bidirectional", false, "{}"); err != nil {
+		t.Fatalf("EnsureActiveWakeupEdge Demo->Bill: %v", err)
+	}
 	if err := env.st.RaiseTaskAutoHopCount(ctx, taskDemo.Task.TaskID, 2, "trc_sched_1"); err != nil {
 		t.Fatalf("RaiseTaskAutoHopCount: %v", err)
 	}

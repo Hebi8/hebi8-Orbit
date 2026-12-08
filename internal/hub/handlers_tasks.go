@@ -217,6 +217,20 @@ func (s *Server) createTaskInternalWithGuards(
 	paIdemp *store.PAActionIdempotencySpec,
 	runnerGuard *store.RunnerParentControlGuard,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.createTaskInternalFull(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, nil)
+}
+
+func (s *Server) createTaskInternalFull(
+	ctx context.Context,
+	projectID string,
+	req protocol.CreateTaskRequest,
+	actorKind protocol.ActorKind,
+	actorID string,
+	idempHeader string,
+	paIdemp *store.PAActionIdempotencySpec,
+	runnerGuard *store.RunnerParentControlGuard,
+	busWakeReceipt *store.BusWakeReceipt,
+) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.CreateTaskResponse
 	req.Goal = strings.TrimSpace(req.Goal)
 	if req.Goal == "" {
@@ -361,40 +375,65 @@ func (s *Server) createTaskInternalWithGuards(
 		anchorPtr = &a
 	}
 
+	pipelineRoutePayload := ""
+	if strings.TrimSpace(req.AfterTaskID) != "" {
+		if rawPipe, mErr := json.Marshal(pipelineRouteSnapshot{
+			MachineID:              route.MachineID,
+			PartID:                 route.PartID,
+			LocationID:             route.LocationID,
+			Isolation:              route.Isolation,
+			RequiredCapability:     route.Capability,
+			Adapter:                route.Adapter,
+			ExplicitFullPermission: req.ExplicitFullPermission,
+			SwarmIdleTimeoutMs:     req.SwarmIdleTimeoutMs,
+		}); mErr == nil {
+			pipelineRoutePayload = string(rawPipe)
+		}
+	}
+
 	res, err := s.store.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:            projectID,
 		ParentTaskID:         strings.TrimSpace(req.ParentTaskID),
+		DelegatedByTaskID:    strings.TrimSpace(req.DelegatedByTaskID),
+		NotifyUpstream:       req.NotifyUpstream,
+		SettlePolicy:         strings.TrimSpace(req.SettlePolicy),
+		BarrierGroup:         strings.TrimSpace(req.BarrierGroup),
+		AfterTaskID:          strings.TrimSpace(req.AfterTaskID),
+		ReviewGate:           req.ReviewGate,
+		PipelineRoutePayload: pipelineRoutePayload,
 		DelegatedByAttemptID: strings.TrimSpace(req.DelegatedByAttemptID),
 		DelegatedRole:        strings.TrimSpace(req.DelegatedRole),
 		NotifyParentOnFinish: req.NotifyParent,
 		Title:                req.Title,
-		Goal:                req.Goal,
-		Tags:                req.Tags,
-		RequiredCapability:  route.Capability,
-		RequiredResources:   req.RequiredResources,
-		Adapter:             route.Adapter,
-		DesiredConfig:       desiredCfg,
-		CreatedBy:           createdBy,
-		IdempotencyKey:      idempKey,
-		Sources:             req.Sources,
-		MachineID:           route.MachineID,
-		PartID:              route.PartID,
-		LocationID:          route.LocationID,
-		Isolation:           route.Isolation,
-		RouteExplicit:       true,
-		ProjectGitIsolation: desiredProjectIso,
-		Anchor:              anchorPtr,
-		AnchorCapability:    route.Capability,
-		BaseSHA:             baseSHA,
-		Prompt:              req.Goal,
-		TriggerKind:         triggerKind,
-		TriggerPayload:      triggerPayload,
-		CreateAttempt:       createAttempt,
-		LeaseTTLMs:          s.leaseTTL.Milliseconds(),
-		ActorID:             actorID,
-		ActorKind:           actorKind,
-		PAIdempotency:       paIdemp,
-		RunnerParentGuard:   runnerGuard,
+		Goal:                 req.Goal,
+		Tags:                 req.Tags,
+		RequiredCapability:   route.Capability,
+		RequiredResources:    req.RequiredResources,
+		Adapter:              route.Adapter,
+		DesiredConfig:        desiredCfg,
+		CreatedBy:            createdBy,
+		IdempotencyKey:       idempKey,
+		Sources:              req.Sources,
+		MachineID:            route.MachineID,
+		PartID:               route.PartID,
+		LocationID:           route.LocationID,
+		Isolation:            route.Isolation,
+		RouteExplicit:        true,
+		ProjectGitIsolation:  desiredProjectIso,
+		Anchor:               anchorPtr,
+		AnchorCapability:     route.Capability,
+		BaseSHA:              baseSHA,
+		InputDeliveryID:      strings.TrimSpace(req.InputDeliveryID),
+		Prompt:               req.Goal,
+		TriggerKind:          triggerKind,
+		TriggerPayload:       triggerPayload,
+		CreateAttempt:        createAttempt,
+		LeaseTTLMs:           s.leaseTTL.Milliseconds(),
+		ActorID:              actorID,
+		ActorKind:            actorKind,
+		PAIdempotency:        paIdemp,
+		RunnerParentGuard:    runnerGuard,
+		BusWakeReceipt:       busWakeReceipt,
 	})
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
@@ -919,6 +958,12 @@ func (s *Server) followupTaskInternalWithTrigger(
 		len(req.RequiredResources) == 0 &&
 		len(req.ReferencedTaskIDs) == 0 &&
 		triggerKind == protocol.TriggerFollowup
+	inputDeliveryOverride := ""
+	if effPayloadExtra != nil {
+		if v, ok := effPayloadExtra["reviewInputDeliveryId"].(string); ok && strings.TrimSpace(v) != "" {
+			inputDeliveryOverride = strings.TrimSpace(v)
+		}
+	}
 	submitParams := store.SubmitFollowupParams{
 		TaskID:                 taskID,
 		Body:                   req.Message,
@@ -933,6 +978,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 		DesiredConfig:          req.Config,
 		ExplicitFullPermission: req.ExplicitFullPermission,
 		RequiredResources:      req.RequiredResources,
+		InputDeliveryID:        inputDeliveryOverride,
 		Anchor:                 anchorPtr,
 		AnchorCapability:       route.Capability,
 		DisableBusMirror:       !busMirrorEligible,

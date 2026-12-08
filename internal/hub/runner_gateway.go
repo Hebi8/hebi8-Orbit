@@ -761,8 +761,17 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			AckedOutboxSeq: ingestRes.AckedOutboxSeq,
 			AcceptedMode:   ingestRes.AcceptedMode,
 		})
-		if ingestRes.AcceptedMode == protocol.OutboxModeActive && len(ingestRes.Events) > 0 {
-			s.notifyChildTaskProgressAsync(ingestRes.Events)
+		if ingestRes.AcceptedMode == protocol.OutboxModeActive {
+			if s.bus != nil {
+				if ingestRes.EnteredRunning {
+					s.bus.confirmSessionPresenceReminded(batch.AttemptID)
+				} else if ingestRes.TerminalAttemptID != "" {
+					s.bus.discardStagedPresenceReminder(ingestRes.TerminalAttemptID)
+				}
+			}
+			if len(ingestRes.Events) > 0 {
+				s.notifyChildTaskProgressAsync(ingestRes.Events)
+			}
 		}
 
 		// B10: If an active attempt sending outbox frames has persisted cancel_requested=1, re-send cancel.

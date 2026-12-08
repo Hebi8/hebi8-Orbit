@@ -278,6 +278,7 @@ type ReadMessagesRequest struct {
 type ReadMessagesResponse struct {
 	Messages        []DirectMessage `json:"messages"`
 	MarkedRead      int             `json:"marked_read"`
+	MarkedReadIDs   []string        `json:"marked_read_ids,omitempty"`
 	SkippedTickets  int             `json:"skipped_tickets"`
 	RemainingUnread int             `json:"remaining_unread"`
 }
@@ -328,6 +329,7 @@ type UpsertSubscriptionRequest struct {
 	WakeFilter       string `json:"wake_filter,omitempty"`
 	CursorSeq        *int64 `json:"cursor_seq,omitempty"`
 	Active           *bool  `json:"active,omitempty"`
+	CreateIfMissing  bool   `json:"create_if_missing,omitempty"`
 }
 
 type UpsertSubscriptionResponse struct {

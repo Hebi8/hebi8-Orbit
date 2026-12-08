@@ -160,6 +160,20 @@ func ToolDefinitions() []mcpToolDef {
 					"mode":          map[string]any{"type": "string", "description": "Optional permission mode (ask|auto|full)"},
 					"use_worktree":  map[string]any{"type": "boolean", "description": "Override Git worktree isolation"},
 					"notify_parent": map[string]any{"type": "boolean", "description": "Auto-report completion to parent (default true)"},
+					"settle_policy": map[string]any{"type": "string", "enum": []string{"immediate", "barrier"}, "description": "Parent wake policy: barrier (default for agent spawns, merges same-turn siblings) or immediate"},
+					"barrier_group": map[string]any{"type": "string", "description": "Optional fan-in barrier group name (defaults to current parent attempt ID when settle_policy=barrier)"},
+					"after_task_id": map[string]any{"type": "string", "description": "Optional predecessor sibling child task ID for serial pipeline execution"},
+					"review_gate": map[string]any{
+						"type":        "object",
+						"description": "Optional Hub-managed Worker <-> Reviewer bounded revision gate (keeps depth=1)",
+						"properties": map[string]any{
+							"adapter":    map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+							"model":      map[string]any{"type": "string"},
+							"effort":     map[string]any{"type": "string"},
+							"rubric":     map[string]any{"type": "string"},
+							"max_rounds": map[string]any{"type": "integer", "description": "Max Worker <-> Reviewer revision rounds (default 2, max 3)"},
+						},
+					},
 					"tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing tags for this child session"},
 				},
 				"required": []string{"goal"},
@@ -240,11 +254,11 @@ func ToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "bus_say",
-			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, another session's taskId (tsk_...), or fanout selectors (@all/@alls/@proj:<id>/@tag:<tag>; global fanout is Hebi8-only and defaults to wake=false silent delivery).",
+			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, \"@root\" (leaf workers only with priority=\"urgent\" for emergency escalation to root/Hebi8), an authorized session taskId (tsk_...), or fanout selectors (@all/@alls/@proj:<id>/@tag:<tag>; global fanout is Hebi8-only and defaults to wake=false silent delivery).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", session taskId (tsk_...), or fanout selector (@all, @alls, @proj:<id>, @proj:<id>:alls, @tag:<tag>)"},
+					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", \"@root\" (urgent leaf loop), authorized session taskId (tsk_...), or fanout selector (@all, @alls, @proj:<id>, @proj:<id>:alls, @tag:<tag>)"},
 					"body":            map[string]any{"type": "string", "description": "Message body"},
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
@@ -307,7 +321,7 @@ func ToolDefinitions() []mcpToolDef {
 					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Schedule operation"},
 					"schedule_id":  map[string]any{"type": "string", "description": "Schedule ID (for cancel)"},
 					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Delivery target kind (default direct)"},
-					"target_id":    map[string]any{"type": "string", "description": "Target taskId, @parent, or topic_id (defaults to current session for direct)"},
+					"target_id":    map[string]any{"type": "string", "description": "Target taskId, @parent, spawn:<projectId> (top-level only), or topic_id (defaults to current session for direct)"},
 					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (for create)"},
 					"delay_sec":    map[string]any{"type": "integer", "description": "Relative delay in seconds (for once)"},
 					"run_at":       map[string]any{"type": "string", "description": "Absolute RFC3339 timestamp (for once)"},
@@ -317,6 +331,7 @@ func ToolDefinitions() []mcpToolDef {
 					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
 					"title":        map[string]any{"type": "string", "description": "Optional reminder title"},
 					"body":         map[string]any{"type": "string", "description": "Reminder message body"},
+					"meta":         map[string]any{"type": "object", "description": "Optional metadata object (e.g. adapter/model/title/tags/machine_id for spawn:<projectId>)"},
 					"max_runs":     map[string]any{"type": "integer", "description": "Optional max executions for recurring schedules"},
 				},
 				"required": []string{"action"},
@@ -508,6 +523,24 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v, ok := boolArg(args, "notify_parent", "notifyParent"); ok {
 			payload["notifyParent"] = v
+		}
+		if v := strArg(args, "settle_policy", "settlePolicy"); v != "" {
+			payload["settlePolicy"] = v
+		}
+		if v := strArg(args, "barrier_group", "barrierGroup"); v != "" {
+			payload["barrierGroup"] = v
+		}
+		if v := strArg(args, "after_task_id", "afterTaskId"); v != "" {
+			payload["afterTaskId"] = v
+		}
+		if rgRaw, ok := args["review_gate"]; ok && rgRaw != nil {
+			if rgMap, ok := rgRaw.(map[string]any); ok {
+				payload["reviewGate"] = normalizeReviewGateMap(rgMap)
+			}
+		} else if rgRaw, ok := args["reviewGate"]; ok && rgRaw != nil {
+			if rgMap, ok := rgRaw.(map[string]any); ok {
+				payload["reviewGate"] = normalizeReviewGateMap(rgMap)
+			}
 		}
 		if tags := strSliceArg(args, "tags"); len(tags) > 0 {
 			payload["tags"] = tags
@@ -753,6 +786,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		if v := strArg(args, "body"); v != "" {
 			payload["body"] = v
 		}
+		if metaObj, ok := args["meta"].(map[string]any); ok && len(metaObj) > 0 {
+			payload["meta"] = metaObj
+		}
 		if n, ok := intArg(args, "max_runs", "maxRuns"); ok && n > 0 {
 			payload["max_runs"] = n
 		}
@@ -834,6 +870,26 @@ func strSliceArg(m map[string]any, keys ...string) []string {
 		}
 	}
 	return nil
+}
+
+func normalizeReviewGateMap(m map[string]any) map[string]any {
+	out := map[string]any{}
+	if v := strArg(m, "adapter"); v != "" {
+		out["adapter"] = v
+	}
+	if v := strArg(m, "model"); v != "" {
+		out["model"] = v
+	}
+	if v := strArg(m, "effort", "thought_level"); v != "" {
+		out["effort"] = v
+	}
+	if v := strArg(m, "rubric"); v != "" {
+		out["rubric"] = v
+	}
+	if n, ok := intArg(m, "max_rounds", "maxRounds"); ok && n > 0 {
+		out["maxRounds"] = n
+	}
+	return out
 }
 
 func claimCheckArg(m map[string]any, keys ...string) map[string]any {

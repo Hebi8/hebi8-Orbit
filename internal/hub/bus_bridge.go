@@ -40,6 +40,7 @@ const (
 	maxWakeTicketTotalRunes   = 8000
 	busPresenceTopicID        = "workspace:presence"
 	busAnnouncementsTopicID   = "workspace:announcements"
+	busAnnouncementsTopTopicID = "workspace:announcements:top"
 )
 
 var (
@@ -174,6 +175,7 @@ type busReadMessagesRequest struct {
 type busReadMessagesResponse struct {
 	Messages        []busDirectMessage `json:"messages"`
 	MarkedRead      int                `json:"marked_read"`
+	MarkedReadIDs   []string           `json:"marked_read_ids,omitempty"`
 	SkippedTickets  int                `json:"skipped_tickets"`
 	RemainingUnread int                `json:"remaining_unread"`
 }
@@ -238,6 +240,7 @@ type busUpsertSubscriptionRequest struct {
 	WakeFilter       string `json:"wake_filter,omitempty"`
 	CursorSeq        *int64 `json:"cursor_seq,omitempty"`
 	Active           *bool  `json:"active,omitempty"`
+	CreateIfMissing  bool   `json:"create_if_missing,omitempty"`
 }
 
 type busDeleteSubscriptionRequest struct {
@@ -436,6 +439,12 @@ type BusBridge struct {
 	presenceRemindedByAttempt map[string]int64
 	presenceRemindedBySession map[string]int64
 	attemptSessionKey         map[string]string
+	pendingSessionPresence    map[string]stagedPresenceReminder
+}
+
+type stagedPresenceReminder struct {
+	sessionKey string
+	updatedAt  int64
 }
 
 func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
@@ -447,6 +456,7 @@ func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
 		presenceRemindedByAttempt: map[string]int64{},
 		presenceRemindedBySession: map[string]int64{},
 		attemptSessionKey:         map[string]string{},
+		pendingSessionPresence:    map[string]stagedPresenceReminder{},
 	}
 }
 
@@ -491,6 +501,74 @@ func (b *BusBridge) bindAttemptSession(attemptID, wbSessionID, taskID string) {
 		b.attemptSessionKey = map[string]string{}
 	}
 	b.attemptSessionKey[attemptID] = key
+	b.presenceRemindedMu.Unlock()
+}
+
+func (b *BusBridge) stageAttemptPresenceReminder(wbSessionID, taskID, attemptID string, updatedAt int64) {
+	if b == nil || updatedAt <= 0 {
+		return
+	}
+	key := sessionPresenceKey(wbSessionID, taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	b.presenceRemindedMu.Lock()
+	if attemptID != "" {
+		if b.presenceRemindedByAttempt == nil || len(b.presenceRemindedByAttempt) > 2048 {
+			b.presenceRemindedByAttempt = map[string]int64{}
+		}
+		if updatedAt > b.presenceRemindedByAttempt[attemptID] {
+			b.presenceRemindedByAttempt[attemptID] = updatedAt
+		}
+		if key != "" {
+			if b.attemptSessionKey == nil || len(b.attemptSessionKey) > 2048 {
+				b.attemptSessionKey = map[string]string{}
+			}
+			b.attemptSessionKey[attemptID] = key
+			if b.pendingSessionPresence == nil || len(b.pendingSessionPresence) > 2048 {
+				b.pendingSessionPresence = map[string]stagedPresenceReminder{}
+			}
+			b.pendingSessionPresence[attemptID] = stagedPresenceReminder{
+				sessionKey: key,
+				updatedAt:  updatedAt,
+			}
+		}
+	}
+	b.presenceRemindedMu.Unlock()
+}
+
+func (b *BusBridge) confirmSessionPresenceReminded(attemptID string) {
+	if b == nil {
+		return
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return
+	}
+	b.presenceRemindedMu.Lock()
+	staged, ok := b.pendingSessionPresence[attemptID]
+	if ok {
+		delete(b.pendingSessionPresence, attemptID)
+		if staged.sessionKey != "" && staged.updatedAt > 0 {
+			if b.presenceRemindedBySession == nil || len(b.presenceRemindedBySession) > 2048 {
+				b.presenceRemindedBySession = map[string]int64{}
+			}
+			if staged.updatedAt > b.presenceRemindedBySession[staged.sessionKey] {
+				b.presenceRemindedBySession[staged.sessionKey] = staged.updatedAt
+			}
+		}
+	}
+	b.presenceRemindedMu.Unlock()
+}
+
+func (b *BusBridge) discardStagedPresenceReminder(attemptID string) {
+	if b == nil {
+		return
+	}
+	attemptID = strings.TrimSpace(attemptID)
+	if attemptID == "" {
+		return
+	}
+	b.presenceRemindedMu.Lock()
+	delete(b.pendingSessionPresence, attemptID)
 	b.presenceRemindedMu.Unlock()
 }
 
@@ -1515,6 +1593,67 @@ func parseTaskMailboxID(mailboxID string) (string, bool) {
 	return "", false
 }
 
+func spawnMailboxID(projectID string) string {
+	projectID = strings.TrimSpace(projectID)
+	if strings.HasPrefix(projectID, "spawn:") {
+		return projectID
+	}
+	return "spawn:" + projectID
+}
+
+func parseSpawnMailboxID(mailboxID string) (string, bool) {
+	v := strings.TrimSpace(mailboxID)
+	if strings.HasPrefix(v, "spawn:") {
+		id := strings.TrimSpace(strings.TrimPrefix(v, "spawn:"))
+		return id, id != ""
+	}
+	return "", false
+}
+
+// ensureBusSpawnMailbox verifies that projectID exists and is unarchived (and not _pa),
+// and guarantees the virtual spawn:<projectID> mailbox exists in h8o-busd bound to orbit-hub.
+func (s *Server) ensureBusSpawnMailbox(ctx context.Context, projectID string) (protocol.ProjectView, int, string, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return protocol.ProjectView{}, http.StatusBadRequest, "ERR_INVALID_TARGET", errors.New("spawn mailbox requires a projectId")
+	}
+	if projectID == protocol.PAProjectID {
+		return protocol.ProjectView{}, http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("cannot use spawn:%s for Hebi8 singleton project", projectID)
+	}
+	proj, err := s.store.GetProject(ctx, projectID)
+	if errors.Is(err, store.ErrNotFound) {
+		return protocol.ProjectView{}, http.StatusNotFound, "ERR_PROJECT_NOT_FOUND", fmt.Errorf("project %s not found", projectID)
+	}
+	if err != nil {
+		return protocol.ProjectView{}, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err
+	}
+	if proj.Archived {
+		return protocol.ProjectView{}, http.StatusConflict, "ERR_PROJECT_ARCHIVED", fmt.Errorf("project %s is archived", projectID)
+	}
+	if s.bus.Enabled() {
+		title := "Spawn · " + proj.DisplayName
+		if strings.TrimSpace(proj.DisplayName) == "" {
+			title = "Spawn · " + proj.ProjectID
+		}
+		if _, err := s.bus.UpsertMailbox(ctx, busUpsertMailboxRequest{
+			MailboxID: spawnMailboxID(proj.ProjectID),
+			Title:     &title,
+			HostKind:  busStrPtr(busOrbitHostKind),
+			HostID:    busStrPtr(busOrbitHostID),
+			Lifecycle: busStrPtr("active"),
+			Presence:  busStrPtr("idle"),
+		}); err != nil {
+			st := http.StatusBadGateway
+			var apiErr *busAPIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode <= 599 {
+				st = apiErr.StatusCode
+			}
+			return protocol.ProjectView{}, st, "ERR_BUS_UPSTREAM", err
+		}
+	}
+	return proj, http.StatusOK, "", nil
+}
+
 func busStrPtr(v string) *string { return &v }
 
 func (b *BusBridge) syncAllUnarchivedTasks(ctx context.Context) {
@@ -1919,6 +2058,11 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	}
 	defer b.server.writeGate.RUnlock()
 
+	if projectID, isSpawn := parseSpawnMailboxID(tk.MailboxID); isSpawn {
+		b.processSpawnWakeTicket(ctx, leaseOwner, tk, projectID)
+		return
+	}
+
 	taskID, ok := parseTaskMailboxID(tk.MailboxID)
 	if !ok {
 		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
@@ -2151,6 +2295,219 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	// atomically ack the ticket AND consume ONLY the exact subset included in this prompt
 	// (plus terminal pending_input cleanup IDs), requeuing any 8000-rune overflow tail cleanly.
 	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, consumedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+}
+
+type spawnMailboxConfig struct {
+	Title              string
+	Goal               string
+	Adapter            protocol.Adapter
+	Config             map[string]string
+	MachineID          string
+	PartID             string
+	LocationID         string
+	RequiredCapability string
+	UseWorktree        *bool
+	Tags               []string
+	DelegatedByTaskID  string
+	NotifyUpstream     bool
+}
+
+func extractSpawnConfigFromMeta(raw json.RawMessage) spawnMailboxConfig {
+	cfg := spawnMailboxConfig{Config: map[string]string{}}
+	if len(raw) == 0 {
+		return cfg
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+		return cfg
+	}
+	applyMap := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		str := func(keys ...string) string {
+			for _, k := range keys {
+				if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+					return strings.TrimSpace(v)
+				}
+			}
+			return ""
+		}
+		if v := str("title"); v != "" {
+			cfg.Title = v
+		}
+		if v := str("goal"); v != "" {
+			cfg.Goal = v
+		}
+		if v := str("adapter"); v != "" {
+			cfg.Adapter = protocol.Adapter(v)
+		}
+		if v := str("model"); v != "" {
+			cfg.Config["model"] = v
+		}
+		if v := str("effort", "thought_level", "thoughtLevel"); v != "" {
+			cfg.Config["thought_level"] = v
+		}
+		if v := str("mode"); v != "" {
+			cfg.Config["mode"] = v
+		}
+		if cm, ok := m["config"].(map[string]any); ok {
+			for k, val := range cm {
+				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+					cfg.Config[k] = strings.TrimSpace(s)
+				}
+			}
+		}
+		if v := str("machine_id", "machineId"); v != "" {
+			cfg.MachineID = v
+		}
+		if v := str("part_id", "partId"); v != "" {
+			cfg.PartID = v
+		}
+		if v := str("location_id", "locationId"); v != "" {
+			cfg.LocationID = v
+		}
+		if v := str("required_capability", "requiredCapability"); v != "" {
+			cfg.RequiredCapability = v
+		}
+		for _, k := range []string{"use_worktree", "useWorktree"} {
+			if b, ok := m[k].(bool); ok {
+				v := b
+				cfg.UseWorktree = &v
+			}
+		}
+		if rawTags, ok := m["tags"].([]any); ok {
+			tags := make([]string, 0, len(rawTags))
+			for _, item := range rawTags {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					tags = append(tags, strings.TrimSpace(s))
+				}
+			}
+			if len(tags) > 0 {
+				cfg.Tags = tags
+			}
+		}
+		if v := str("delegated_by_task_id", "delegatedByTaskId"); v != "" {
+			cfg.DelegatedByTaskID = v
+		}
+		for _, k := range []string{"notify_upstream", "notifyUpstream"} {
+			if b, ok := m[k].(bool); ok {
+				cfg.NotifyUpstream = b
+			}
+		}
+	}
+	applyMap(root)
+	if nested, ok := root["spawn"].(map[string]any); ok {
+		applyMap(nested)
+	}
+	return cfg
+}
+
+func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner string, tk busWakeTicket, projectID string) {
+	unlockMailbox := b.lockTaskMailbox("spawn:" + projectID)
+	defer unlockMailbox()
+
+	// Crash-recovery idempotency guard.
+	if receipt, delivered, dErr := b.server.store.GetBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
+		_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, dErr.Error(), 3000)
+		return
+	} else if delivered {
+		if receipt.HasExplicitSet {
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, receipt.ConsumedMsgIDs, receipt.ConsumedFeedSeqs, receipt.RequeueRemaining)
+		} else {
+			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+		}
+		return
+	}
+
+	if projectID == protocol.PAProjectID {
+		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+		return
+	}
+
+	inspected, iErr := b.InspectWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq)
+	if iErr != nil {
+		var apiErr *busAPIError
+		if errors.As(iErr, &apiErr) && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
+			return
+		}
+		_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, iErr.Error(), 3000)
+		return
+	}
+
+	built := b.buildWakePromptReadOnly(tk, inspected)
+	if !built.HasContent {
+		_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, nil, nil, false)
+		return
+	}
+
+	var spawnCfg spawnMailboxConfig
+	for _, m := range inspected.Messages {
+		if isNoWakeMetaRaw(m.Meta) {
+			continue
+		}
+		spawnCfg = extractSpawnConfigFromMeta(m.Meta)
+		break
+	}
+
+	// Hard guard: scheduled/event spawn:<projectId> can NEVER bypass human deploy approval via ssh_deploy.
+	if spawnCfg.Adapter == protocol.AdapterSSHDeploy {
+		log.Printf("hub bus: rejected spawn:%s ticket %s attempting ssh_deploy", projectID, tk.TicketID)
+		_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, built.IncludedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+		return
+	}
+
+	goal := built.Prompt
+	if spawnCfg.Goal != "" && !strings.Contains(goal, spawnCfg.Goal) {
+		goal = spawnCfg.Goal + "\n\n" + goal
+	}
+	createReq := protocol.CreateTaskRequest{
+		Title:              spawnCfg.Title,
+		Goal:               goal,
+		Tags:               spawnCfg.Tags,
+		DelegatedByTaskID:  spawnCfg.DelegatedByTaskID,
+		NotifyUpstream:     spawnCfg.NotifyUpstream,
+		MachineID:          spawnCfg.MachineID,
+		PartID:             spawnCfg.PartID,
+		LocationID:         spawnCfg.LocationID,
+		UseWorktree:        spawnCfg.UseWorktree,
+		RequiredCapability: spawnCfg.RequiredCapability,
+		Adapter:            spawnCfg.Adapter,
+		Config:             spawnCfg.Config,
+		IdempotencyKey:     "bus_wake:" + tk.TicketID,
+	}
+	rcpt := store.BusWakeReceipt{
+		TicketID:         tk.TicketID,
+		TaskID:           "spawn:" + projectID,
+		ConsumedMsgIDs:   built.IncludedMsgIDs,
+		ConsumedFeedSeqs: built.IncludedFeedSeqs,
+		HasExplicitSet:   true,
+		RequeueRemaining: built.HasOverflow,
+	}
+
+	_, _, status, code, cErr := b.server.createTaskInternalFull(
+		ctx,
+		projectID,
+		createReq,
+		protocol.ActorSystem,
+		"bus:spawn:"+tk.Reason,
+		"",
+		nil,
+		nil,
+		&rcpt,
+	)
+	if cErr != nil {
+		if status == http.StatusForbidden || status == http.StatusNotFound ||
+			code == "ERR_DEPLOY_FORBIDDEN" || code == "ERR_PROJECT_NOT_FOUND" || code == "ERR_INVALID_ADAPTER" {
+			log.Printf("hub bus: spawn:%s ticket %s permanently rejected (%d %s): %v", projectID, tk.TicketID, status, code, cErr)
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, built.IncludedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+			return
+		}
+		_, _ = b.NackWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cErr.Error(), 5000)
+		return
+	}
+
+	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, built.IncludedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
 }
 
 type wakePromptBuildResult struct {
@@ -2413,6 +2770,9 @@ func mergeAuthoritativeBusMeta(callerMeta json.RawMessage, env busMessageEnvelop
 	obj := map[string]any{}
 	if len(callerMeta) > 0 {
 		_ = json.Unmarshal(callerMeta, &obj)
+	}
+	if obj == nil {
+		obj = map[string]any{}
 	}
 	for k, v := range extra {
 		obj[k] = v

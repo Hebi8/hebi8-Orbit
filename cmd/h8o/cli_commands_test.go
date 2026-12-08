@@ -374,3 +374,104 @@ func TestCLIHebi8MainErrorDoesNotFallbackAndPassesMachine(t *testing.T) {
 		t.Fatalf("P1-7 REGRESSION: expected MachineID=gpu-box, got %q", gotMachine)
 	}
 }
+
+func TestCLIWave2_TasksWatchChildReviewGateAndBusGatesWebhooks(t *testing.T) {
+	ctx := context.Background()
+	var gotTask protocol.CreateTaskRequest
+	var gotChild protocol.CreateChildTaskRequest
+	var gotGateCreate, gotGateSignal, gotWebhookUpsert map[string]any
+	var cancelledGateID, deletedWebhookID string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/projects/demo-app/tasks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotTask)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(protocol.CreateTaskResponse{
+			Task: protocol.TaskSummary{TaskID: "tsk_top_1", ProjectID: "demo-app", RootTaskID: gotTask.DelegatedByTaskID},
+		})
+	})
+	mux.HandleFunc("POST /api/tasks/tsk_top_1/children", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotChild)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(protocol.CreateTaskResponse{
+			Task: protocol.TaskSummary{TaskID: "tsk_child_1", ParentTaskID: "tsk_top_1", ProjectID: "demo-app"},
+		})
+	})
+	mux.HandleFunc("POST /api/v1/bus/gates", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotGateCreate)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"gate_id": "wgt_1", "state": "armed"})
+	})
+	mux.HandleFunc("GET /api/v1/bus/gates", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"gates": []any{}})
+	})
+	mux.HandleFunc("POST /api/v1/bus/gates/signal", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotGateSignal)
+		_ = json.NewEncoder(w).Encode(map[string]any{"updated": 1, "triggered": []any{}})
+	})
+	mux.HandleFunc("DELETE /api/v1/bus/gates/wgt_1", func(w http.ResponseWriter, r *http.Request) {
+		cancelledGateID = "wgt_1"
+		_ = json.NewEncoder(w).Encode(map[string]any{"gate_id": "wgt_1", "state": "cancelled"})
+	})
+	mux.HandleFunc("POST /api/v1/bus/webhooks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotWebhookUpsert)
+		_ = json.NewEncoder(w).Encode(map[string]any{"source_id": "ci-hook", "has_secret": true})
+	})
+	mux.HandleFunc("GET /api/v1/bus/webhooks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"webhooks": []any{}})
+	})
+	mux.HandleFunc("DELETE /api/v1/bus/webhooks/ci-hook", func(w http.ResponseWriter, r *http.Request) {
+		deletedWebhookID = "ci-hook"
+		_ = json.NewEncoder(w).Encode(map[string]any{"source_id": "ci-hook", "deleted": true})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	runCmd := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if err := run(ctx, args, &out, &errBuf); err != nil {
+			t.Fatalf("h8o %v failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return out.String()
+	}
+
+	runCmd("tasks", "create", "--hub", ts.URL, "--project", "demo-app", "--from-task", "tsk_hebi8", "--watch", "--goal", "Build API")
+	if gotTask.DelegatedByTaskID != "tsk_hebi8" || !gotTask.NotifyUpstream {
+		t.Fatalf("unexpected tasks create --from-task --watch payload: %+v", gotTask)
+	}
+
+	runCmd("child", "spawn", "--hub", ts.URL, "--parent", "tsk_top_1",
+		"--settle-policy", "barrier", "--barrier-group", "grp-a", "--after", "tsk_prev",
+		"--review-adapter", "claude", "--review-model", "opus", "--review-effort", "high",
+		"--review-rubric", "Check edge cases", "--review-max-rounds", "2", "--goal", "Write worker")
+	if gotChild.SettlePolicy != "barrier" || gotChild.BarrierGroup != "grp-a" || gotChild.AfterTaskID != "tsk_prev" ||
+		gotChild.ReviewGate == nil || gotChild.ReviewGate.Adapter != protocol.AdapterClaude || gotChild.ReviewGate.Rubric != "Check edge cases" || gotChild.ReviewGate.MaxRounds != 2 {
+		t.Fatalf("unexpected child spawn wave2 payload: %+v", gotChild)
+	}
+
+	runCmd("bus", "gate", "create", "--hub", ts.URL, "--target", "spawn:demo-app", "--title", "Release", "--fact", "f1,f2", "--not-during", "sleeping", "--prompt", "Ship it")
+	if gotGateCreate["target_mailbox"] != "spawn:demo-app" || gotGateCreate["wake_prompt"] != "Ship it" {
+		t.Fatalf("unexpected bus gate create payload: %+v", gotGateCreate)
+	}
+	runCmd("bus", "gate", "list", "--hub", ts.URL, "--state", "armed")
+	runCmd("bus", "gate", "signal", "--hub", ts.URL, "--fact", "f1", "--evidence", "ok")
+	if gotGateSignal["fact"] != "f1" {
+		t.Fatalf("unexpected bus gate signal payload: %+v", gotGateSignal)
+	}
+	runCmd("bus", "gate", "cancel", "--hub", ts.URL, "--id", "wgt_1")
+	if cancelledGateID != "wgt_1" {
+		t.Fatalf("expected gate wgt_1 cancelled")
+	}
+
+	runCmd("bus", "webhook", "upsert", "--hub", ts.URL, "--source", "ci-hook", "--secret", "s3cr3t", "--mode", "inbox", "--fact-template", "ci:{{status}}")
+	if gotWebhookUpsert["source_id"] != "ci-hook" || gotWebhookUpsert["mode"] != "inbox" || gotWebhookUpsert["fact_template"] != "ci:{{status}}" {
+		t.Fatalf("unexpected bus webhook upsert payload: %+v", gotWebhookUpsert)
+	}
+	runCmd("bus", "webhook", "list", "--hub", ts.URL)
+	runCmd("bus", "webhook", "delete", "--hub", ts.URL, "--source", "ci-hook")
+	if deletedWebhookID != "ci-hook" {
+		t.Fatalf("expected webhook ci-hook deleted")
+	}
+}

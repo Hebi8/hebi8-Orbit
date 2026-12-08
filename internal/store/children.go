@@ -26,20 +26,24 @@ const (
 // ChildResultContext holds all structured data extracted for a finished child attempt
 // so Hub can construct an automatic wake-up turn for the parent session.
 type ChildResultContext struct {
-	ChildTaskID    string
-	ParentTaskID   string
-	ChildTitle     string
-	ChildRole      string
-	ChildProjectID string
-	AttemptID      string
-	AttemptState   protocol.AttemptState
-	Reply          string
-	ErrorDetail    string
-	DeliveryID     string
-	DeliverySummary string
-	FilesChanged   int
-	Insertions     int
-	Deletions      int
+	ChildTaskID          string
+	ParentTaskID         string
+	ChildTitle           string
+	ChildRole            string
+	ChildProjectID       string
+	AttemptID            string
+	AttemptState         protocol.AttemptState
+	Reply                string
+	ErrorDetail          string
+	DeliveryID           string
+	DeliverySummary      string
+	FilesChanged         int
+	Insertions           int
+	Deletions            int
+	ReviewGateState      string
+	ReviewerTaskID       string
+	ReviewRound          int
+	ReviewVerdictSummary string
 }
 
 func truncateRunes(s string, max int) string {
@@ -533,9 +537,65 @@ func (s *Store) GetAttemptChildResultContext(ctx context.Context, childTaskID, a
 				out.Deletions = fc.TotalDels
 			}
 		}
+		var rgState, rgReviewer, rgVerdict string
+		var rgRound int
+		if gErr := tx.QueryRowContext(ctx, `
+			SELECT state, reviewer_task_id, current_round, last_verdict_summary
+			FROM task_review_gates
+			WHERE worker_task_id = ?
+		`, childTaskID).Scan(&rgState, &rgReviewer, &rgRound, &rgVerdict); gErr == nil {
+			out.ReviewGateState = rgState
+			out.ReviewerTaskID = rgReviewer
+			out.ReviewRound = rgRound
+			out.ReviewVerdictSummary = rgVerdict
+		}
 		return nil
 	})
 	return out, err
+}
+
+// GetAttemptAssistantReply returns the bounded assistant reply text emitted on attemptID.
+func (s *Store) GetAttemptAssistantReply(ctx context.Context, attemptID string, maxRunes int) (string, error) {
+	if maxRunes <= 0 {
+		maxRunes = transcriptReplyMaxRunes
+	}
+	var reply string
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, maxRunes)
+		return nil
+	})
+	return reply, err
+}
+
+// GetLatestSucceededAttemptForTask returns the latest non-rollover succeeded attempt ID and
+// output delivery ID for taskID (if any).
+func (s *Store) GetLatestSucceededAttemptForTask(ctx context.Context, taskID string) (string, string, bool, error) {
+	var attID, dlvID string
+	var found bool
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var outDlv sql.NullString
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT attempt_id, output_delivery_id
+			FROM attempts
+			WHERE task_id = ?
+			  AND state = 'succeeded'
+			  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			ORDER BY attempt_no DESC
+			LIMIT 1
+		`, taskID).Scan(&attID, &outDlv)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		found = true
+		if outDlv.Valid {
+			dlvID = outDlv.String
+		}
+		return nil
+	})
+	return attID, dlvID, found, err
 }
 
 // ClaimChildParentNotification atomically claims the right to wake childTaskID's parent
@@ -889,10 +949,37 @@ type PendingChildParentNotification struct {
 	CreatedAt      int64
 }
 
-// ChildNotificationDelivery links a parent SubmitFollowupAtomic transaction to a pending
-// child_parent_notifications row so state validation and delivery confirmation happen atomically.
+// ChildNotificationDelivery links a parent SubmitFollowupAtomic transaction to one or more
+// pending child_parent_notifications rows (e.g. a fan-in barrier batch) so state validation
+// and delivery confirmation happen atomically.
 type ChildNotificationDelivery struct {
-	ChildAttemptID string
+	ChildAttemptID  string
+	ChildAttemptIDs []string
+}
+
+// AttemptIDs returns the deduplicated non-empty child attempt IDs carried by this delivery.
+func (d *ChildNotificationDelivery) AttemptIDs() []string {
+	if d == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(d.ChildAttemptIDs)+1)
+	out := make([]string, 0, len(d.ChildAttemptIDs)+1)
+	if id := strings.TrimSpace(d.ChildAttemptID); id != "" {
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, raw := range d.ChildAttemptIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 func isNotifiableChildTerminalState(st protocol.AttemptState) bool {
@@ -996,6 +1083,24 @@ func (s *Store) MarkChildParentNotificationSkipped(ctx context.Context, childAtt
 			SET status = 'skipped', last_error = ?, delivered_at = ?
 			WHERE child_attempt_id = ? AND status = 'pending'
 		`, reason, now, childAttemptID)
+		return err
+	})
+}
+
+// MarkChildParentNotificationsSkippedByTask marks all pending child notifications for childTaskID
+// as skipped (e.g. superseded review_gate round or pipeline handoff to downstream child).
+func (s *Store) MarkChildParentNotificationsSkippedByTask(ctx context.Context, childTaskID, reason string) error {
+	childTaskID = strings.TrimSpace(childTaskID)
+	if childTaskID == "" {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE child_parent_notifications
+			SET status = 'skipped', last_error = ?, delivered_at = ?
+			WHERE child_task_id = ? AND status = 'pending'
+		`, reason, now, childTaskID)
 		return err
 	})
 }

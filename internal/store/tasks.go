@@ -67,6 +67,13 @@ type AgentSessionRecord struct {
 type CreateTaskParams struct {
 	ProjectID            string
 	ParentTaskID         string
+	DelegatedByTaskID    string
+	NotifyUpstream       bool
+	SettlePolicy         string
+	BarrierGroup         string
+	AfterTaskID          string
+	ReviewGate           *protocol.ReviewGateSpec
+	PipelineRoutePayload string
 	DelegatedByAttemptID string
 	DelegatedRole        string
 	NotifyParentOnFinish *bool
@@ -100,16 +107,18 @@ type CreateTaskParams struct {
 	ActorKind            protocol.ActorKind
 	PAIdempotency        *PAActionIdempotencySpec
 	RunnerParentGuard    *RunnerParentControlGuard
+	BusWakeReceipt       *BusWakeReceipt
 }
 
 // CreateTaskResult returns created (or idempotently found) entities and events.
 type CreateTaskResult struct {
-	Task            protocol.TaskSummary
-	Attempt         *AttemptRecord
-	Sources         []protocol.TaskSource
-	Created         bool
-	ReplayedReceipt *protocol.PAActionResult
-	Events          []protocol.EventRecord
+	Task                    protocol.TaskSummary
+	Attempt                 *AttemptRecord
+	Sources                 []protocol.TaskSource
+	Created                 bool
+	BusWakeAlreadyDelivered bool
+	ReplayedReceipt         *protocol.PAActionResult
+	Events                  []protocol.EventRecord
 }
 
 // CreateTask atomically inserts a new Task (including _scratch), optional TaskSources,
@@ -162,6 +171,24 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			return nil
 		}
 
+		if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
+			if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, p.BusWakeReceipt.TicketID); wErr != nil {
+				return wErr
+			} else if delivered {
+				res.BusWakeAlreadyDelivered = true
+				res.Created = false
+				if p.IdempotencyKey != "" {
+					var existingTaskID string
+					if qErr := tx.QueryRowContext(ctx, `SELECT task_id FROM tasks WHERE idempotency_key = ?`, p.IdempotencyKey).Scan(&existingTaskID); qErr == nil {
+						if task, lErr := loadTaskSummaryTx(ctx, tx, existingTaskID); lErr == nil {
+							res.Task = task
+						}
+					}
+				}
+				return nil
+			}
+		}
+
 		// Verify project exists
 		var exists string
 		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM projects WHERE project_id = ? AND archived = 0`, p.ProjectID).Scan(&exists); err != nil {
@@ -193,6 +220,15 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				}
 				srcs, _ := listTaskSourcesTx(ctx, tx, existingTaskID)
 				res.Sources = srcs
+				if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
+					rcpt := *p.BusWakeReceipt
+					if rcpt.TaskID == "" {
+						rcpt.TaskID = existingTaskID
+					}
+					if err := saveBusWakeReceiptTx(ctx, tx, rcpt, now); err != nil {
+						return err
+					}
+				}
 				return nil
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
@@ -212,14 +248,49 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		// Verify parent task exists, is NOT archived, is NOT PA/Hebi8, and satisfies single-layer depth & active-child caps.
 		var parentVal any
 		var parentProjectID string
+		var rootTaskID string
+		settlePolicy := strings.TrimSpace(p.SettlePolicy)
+		barrierGroup := strings.TrimSpace(p.BarrierGroup)
+		afterTaskID := strings.TrimSpace(p.AfterTaskID)
+		effectiveCreateAttempt := p.CreateAttempt
+		effectiveInputDeliveryID := strings.TrimSpace(p.InputDeliveryID)
+		insertPipelineEdgeState := ""
 		delegationDepth := 0
-		if p.ParentTaskID != "" {
-			var parentOfParent sql.NullString
+
+		if settlePolicy != "" && settlePolicy != "immediate" && settlePolicy != "barrier" {
+			return fmt.Errorf("%w: invalid settlePolicy %q (expected immediate or barrier)", ErrInvalidInput, settlePolicy)
+		}
+		if settlePolicy == "barrier" && barrierGroup == "" {
+			barrierGroup = "default"
+		}
+
+		if p.ParentTaskID == "" {
+			if afterTaskID != "" || p.ReviewGate != nil {
+				return fmt.Errorf("%w: afterTaskId and reviewGate are only supported on child tasks", ErrInvalidInput)
+			}
+			if delegBy := strings.TrimSpace(p.DelegatedByTaskID); delegBy != "" {
+				var delegArchived sql.NullInt64
+				if err := tx.QueryRowContext(ctx, `SELECT archived_at FROM tasks WHERE task_id = ?`, delegBy).Scan(&delegArchived); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return fmt.Errorf("%w: delegatedByTaskId %s", ErrNotFound, delegBy)
+					}
+					return err
+				}
+				if delegArchived.Valid {
+					return fmt.Errorf("%w: delegatedByTaskId %s is archived", ErrTaskArchived, delegBy)
+				}
+				rootTaskID = delegBy
+			}
+			if p.NotifyUpstream && rootTaskID == "" {
+				return fmt.Errorf("%w: notifyUpstream requires delegatedByTaskId", ErrInvalidInput)
+			}
+		} else {
+			var parentOfParent, parentRoot sql.NullString
 			var parentArchived sql.NullInt64
 			if err := tx.QueryRowContext(ctx, `
-				SELECT project_id, parent_task_id, archived_at
+				SELECT project_id, parent_task_id, root_task_id, archived_at
 				FROM tasks WHERE task_id = ?
-			`, p.ParentTaskID).Scan(&parentProjectID, &parentOfParent, &parentArchived); err != nil {
+			`, p.ParentTaskID).Scan(&parentProjectID, &parentOfParent, &parentRoot, &parentArchived); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return fmt.Errorf("%w: parent task %s", ErrNotFound, p.ParentTaskID)
 				}
@@ -246,6 +317,98 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				return err
 			}
 			parentVal = p.ParentTaskID
+			if parentRoot.Valid && strings.TrimSpace(parentRoot.String) != "" {
+				rootTaskID = strings.TrimSpace(parentRoot.String)
+			} else {
+				rootTaskID = p.ParentTaskID
+			}
+
+			if afterTaskID != "" {
+				var predParent, predState, predActiveAtt, predLatestDlv sql.NullString
+				var predArchived sql.NullInt64
+				if err := tx.QueryRowContext(ctx, `
+					SELECT parent_task_id, state, active_attempt_id, latest_delivery_id, archived_at
+					FROM tasks WHERE task_id = ?
+				`, afterTaskID).Scan(&predParent, &predState, &predActiveAtt, &predLatestDlv, &predArchived); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return fmt.Errorf("%w: afterTaskId %s not found", ErrNotFound, afterTaskID)
+					}
+					return err
+				}
+				if predArchived.Valid {
+					return fmt.Errorf("%w: afterTaskId %s is archived", ErrTaskArchived, afterTaskID)
+				}
+				if !predParent.Valid || strings.TrimSpace(predParent.String) != p.ParentTaskID {
+					return fmt.Errorf("%w: afterTaskId %s must be a sibling child under the same parent %s", ErrInvalidInput, afterTaskID, p.ParentTaskID)
+				}
+				var predLastAttState string
+				_ = tx.QueryRowContext(ctx, `
+					SELECT state FROM attempts
+					WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+					ORDER BY attempt_no DESC LIMIT 1
+				`, afterTaskID).Scan(&predLastAttState)
+				var predGateState string
+				_ = tx.QueryRowContext(ctx, `
+					SELECT state FROM task_review_gates WHERE worker_task_id = ?
+				`, afterTaskID).Scan(&predGateState)
+
+				if predState.String == string(protocol.TaskStateFailed) ||
+					predState.String == string(protocol.TaskStateCancelled) ||
+					predLastAttState == string(protocol.AttemptFailed) ||
+					predLastAttState == string(protocol.AttemptCancelled) ||
+					predLastAttState == string(protocol.AttemptExpired) ||
+					predLastAttState == string(protocol.AttemptNeedsVerification) ||
+					predGateState == "escalated" {
+					return fmt.Errorf("%w: afterTaskId %s already ended without clean success", ErrInvalidInput, afterTaskID)
+				}
+				predGateLocked := predGateState == "active" || predGateState == "in_review" || predGateState == "revising"
+				predAlreadySucceeded := (!predActiveAtt.Valid || strings.TrimSpace(predActiveAtt.String) == "") &&
+					predLastAttState == string(protocol.AttemptSucceeded) &&
+					!predGateLocked
+				if predAlreadySucceeded {
+					insertPipelineEdgeState = "fired"
+					if effectiveInputDeliveryID == "" && predLatestDlv.Valid && strings.TrimSpace(predLatestDlv.String) != "" {
+						effectiveInputDeliveryID = strings.TrimSpace(predLatestDlv.String)
+					}
+				} else {
+					insertPipelineEdgeState = "active"
+					effectiveCreateAttempt = false
+				}
+			}
+		}
+
+		var reviewGateAdapter protocol.Adapter
+		var reviewGateCfgJSON string
+		var reviewGateRubric string
+		var reviewGateMaxRounds int
+		if p.ReviewGate != nil {
+			reviewGateAdapter = p.ReviewGate.Adapter
+			if reviewGateAdapter == "" {
+				reviewGateAdapter = p.Adapter
+			}
+			if !reviewGateAdapter.IsValid() || reviewGateAdapter == protocol.AdapterSSHDeploy || reviewGateAdapter == protocol.AdapterManual {
+				return fmt.Errorf("%w: invalid reviewGate adapter %q", ErrInvalidInput, reviewGateAdapter)
+			}
+			reviewGateMaxRounds = p.ReviewGate.MaxRounds
+			if reviewGateMaxRounds <= 0 {
+				reviewGateMaxRounds = 2
+			}
+			if reviewGateMaxRounds > 3 {
+				reviewGateMaxRounds = 3
+			}
+			reviewGateRubric = strings.TrimSpace(p.ReviewGate.Rubric)
+			rgCfg := map[string]string{}
+			if m := strings.TrimSpace(p.ReviewGate.Model); m != "" {
+				rgCfg["model"] = m
+			}
+			if ef := strings.TrimSpace(p.ReviewGate.Effort); ef != "" {
+				rgCfg["thought_level"] = ef
+			}
+			b, err := json.Marshal(rgCfg)
+			if err != nil {
+				return err
+			}
+			reviewGateCfgJSON = string(b)
 		}
 
 		title := strings.TrimSpace(p.Title)
@@ -324,14 +487,16 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		taskID := newID("tsk")
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO tasks (
-				task_id, project_id, parent_task_id, delegated_by_attempt_id, delegated_role,
+				task_id, project_id, parent_task_id, root_task_id, settle_policy, barrier_group, after_task_id,
+				delegated_by_attempt_id, delegated_role,
 				notify_parent_on_finish, delegation_depth,
 				title, goal, tags_json, auto_hop_count, trace_id,
 				required_capability, required_resources, preferred_adapter, desired_config_json,
 				part_id, location_id,
 				state, created_by, idempotency_key, version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?)
-		`, taskID, p.ProjectID, parentVal, delegatedByVal, delegatedRoleVal,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?)
+		`, taskID, p.ProjectID, parentVal, rootTaskID, settlePolicy, barrierGroup, afterTaskID,
+			delegatedByVal, delegatedRoleVal,
 			notifyParent, delegationDepth,
 			title, p.Goal, tagsJSON, initialHopCount, initialTraceID,
 			p.RequiredCapability, string(reqResJSON), string(p.Adapter), string(cfgJSON),
@@ -339,6 +504,45 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			string(p.CreatedBy), idempVal, now, now)
 		if err != nil {
 			return fmt.Errorf("insert task: %w", err)
+		}
+
+		if p.ParentTaskID == "" && rootTaskID != "" && p.NotifyUpstream {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO wakeup_edges (
+					edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, created_at
+				) VALUES (?, ?, ?, 'delegation', 'on_terminal_once', 1, '{}', 'active', ?)
+			`, newID("edg"), taskID, rootTaskID, now); err != nil {
+				return fmt.Errorf("insert delegation wakeup edge: %w", err)
+			}
+		}
+
+		if p.ParentTaskID != "" && afterTaskID != "" && insertPipelineEdgeState != "" {
+			pipePayload := strings.TrimSpace(p.PipelineRoutePayload)
+			if pipePayload == "" {
+				pipePayload = "{}"
+			}
+			var firedAtVal any
+			if insertPipelineEdgeState == "fired" {
+				firedAtVal = now
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO wakeup_edges (
+					edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, created_at, fired_at
+				) VALUES (?, ?, ?, 'pipeline', 'on_succeeded_once', 1, ?, ?, ?, ?)
+			`, newID("edg"), afterTaskID, taskID, pipePayload, insertPipelineEdgeState, now, firedAtVal); err != nil {
+				return fmt.Errorf("insert pipeline wakeup edge: %w", err)
+			}
+		}
+
+		if p.ReviewGate != nil {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO task_review_gates (
+					worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
+					rubric, max_rounds, current_round, state, last_verdict_summary, updated_at
+				) VALUES (?, ?, '', ?, ?, ?, ?, 0, 'active', '', ?)
+			`, taskID, p.ParentTaskID, string(reviewGateAdapter), reviewGateCfgJSON, reviewGateRubric, reviewGateMaxRounds, now); err != nil {
+				return fmt.Errorf("insert task_review_gates: %w", err)
+			}
 		}
 
 		// Insert optional initial task_sources
@@ -391,7 +595,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		}
 		res.Events = append(res.Events, evTask)
 
-		if p.CreateAttempt {
+		if effectiveCreateAttempt {
 			att, evAtt, err := createAttemptInTx(ctx, tx, createAttemptTxParams{
 				TaskID:            taskID,
 				ProjectID:         p.ProjectID,
@@ -406,7 +610,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				Prompt:            p.Prompt,
 				WorktreePath:      p.WorktreePath,
 				BaseSHA:           p.BaseSHA,
-				InputDeliveryID:   p.InputDeliveryID,
+				InputDeliveryID:   effectiveInputDeliveryID,
 				DesiredConfig:     attemptConfig,
 				RequiredResources: p.RequiredResources,
 				Anchor:            p.Anchor,
@@ -476,6 +680,15 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				receipt.Data["attemptId"] = res.Attempt.AttemptID
 			}
 			if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
+				return err
+			}
+		}
+		if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
+			rcpt := *p.BusWakeReceipt
+			if rcpt.TaskID == "" {
+				rcpt.TaskID = task.TaskID
+			}
+			if err := saveBusWakeReceiptTx(ctx, tx, rcpt, now); err != nil {
 				return err
 			}
 		}
@@ -1016,6 +1229,23 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			WHERE task_id = ? AND (locked = 0 OR runtime_state != 'dead' OR provider_session_id IS NOT NULL)
 		`, p.Now, p.Now, p.TaskID); err != nil {
 			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("lock prior agent_sessions for force new session: %w", err)
+		}
+		var maxPrevAttemptNo int
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(attempt_no), 0)
+			FROM attempts
+			WHERE task_id = ?
+		`, p.TaskID).Scan(&maxPrevAttemptNo); qErr != nil {
+			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("query max attempt_no for delta floor: %w", qErr)
+		}
+		if maxPrevAttemptNo > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET delta_floor_attempt_no = MAX(delta_floor_attempt_no, ?)
+				WHERE task_id = ?
+			`, maxPrevAttemptNo, p.TaskID); err != nil {
+				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("advance tasks.delta_floor_attempt_no: %w", err)
+			}
 		}
 	}
 
@@ -1986,7 +2216,28 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 		return err
 	}
 	att.State = newAttState
-	if (att.PromptDispatched || newAttState == protocol.AttemptNeedsVerification) && att.WBSessionID != "" {
+	deliveredBeforeExpiry := false
+	if newAttState == protocol.AttemptNeedsVerification {
+		deliveredBeforeExpiry = true
+	} else if att.OutputDeliveryID != "" {
+		deliveredBeforeExpiry = true
+	} else {
+		var hasMsgBatch int
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(SELECT 1 FROM events WHERE attempt_id = ? AND kind = 'acp.message_batch')
+		`, att.AttemptID).Scan(&hasMsgBatch); qErr == nil && hasMsgBatch > 0 {
+			deliveredBeforeExpiry = true
+		}
+	}
+	if !deliveredBeforeExpiry && att.PromptDispatched {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts SET prompt_dispatched = 0 WHERE attempt_id = ?
+		`, att.AttemptID); err != nil {
+			return err
+		}
+		att.PromptDispatched = false
+	}
+	if deliveredBeforeExpiry && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
 			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
@@ -2955,9 +3206,15 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 			return fmt.Errorf("delete events: %w", err)
 		}
 
-		// 12b. task_rollover_state
+		// 12b. task_rollover_state, wakeup_edges, task_review_gates
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_rollover_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete task_rollover_state: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM wakeup_edges WHERE from_task_id IN (%s) OR to_task_id IN (%s)`, ph, ph), append(append([]any(nil), idArgs...), idArgs...)...); err != nil {
+			return fmt.Errorf("delete wakeup_edges: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_review_gates WHERE worker_task_id IN (%s) OR parent_task_id IN (%s) OR reviewer_task_id IN (%s)`, ph, ph, ph), append(append(append([]any(nil), idArgs...), idArgs...), idArgs...)...); err != nil {
+			return fmt.Errorf("delete task_review_gates: %w", err)
 		}
 
 		// 13. subtasks (deepest first) -> target task
@@ -3033,7 +3290,11 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 		syncedWatermark = lastSynced
 
 		var taskGoal string
-		_ = tx.QueryRowContext(ctx, `SELECT goal FROM tasks WHERE task_id = ?`, att.TaskID).Scan(&taskGoal)
+		var deltaFloor int
+		_ = tx.QueryRowContext(ctx, `SELECT goal, COALESCE(delta_floor_attempt_no, 0) FROM tasks WHERE task_id = ?`, att.TaskID).Scan(&taskGoal, &deltaFloor)
+		if deltaFloor > syncedWatermark {
+			syncedWatermark = deltaFloor
+		}
 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT a.attempt_id, a.attempt_no, a.adapter, a.state,
