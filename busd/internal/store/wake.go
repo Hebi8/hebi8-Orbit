@@ -366,6 +366,7 @@ func (s *Store) ClaimWakeTickets(ctx context.Context, req model.ClaimWakeRequest
 				)
 				  AND w.host_id = ?
 				  AND m.lifecycle = 'active'
+				  AND m.presence != 'running'
 				  AND (
 					w.state = 'pending'
 					OR (w.state = 'leased' AND w.lease_until_ms <= ?)
@@ -710,6 +711,124 @@ func (s *Store) AckWakeTicket(ctx context.Context, req model.AckWakeRequest) (mo
 			}
 		}
 
+		if req.RequeueRemaining {
+			var remMsgIDs []string
+			var remFeedSeqs []int64
+			hasUrgent := false
+			lastFrom, lastBody := "", ""
+
+			if len(t.MsgIDs) > 0 {
+				placeholders, args := inClauseArgs(t.MsgIDs)
+				qArgs := append([]any{t.MailboxID}, args...)
+				rows, rErr := tx.QueryContext(ctx, `
+					SELECT msg_id, priority, from_mailbox_id, body, meta_json
+					FROM direct_messages
+					WHERE to_mailbox_id = ? AND state = 'unread' AND msg_id IN (`+placeholders+`)
+					ORDER BY msg_seq ASC
+				`, qArgs...)
+				if rErr != nil {
+					return rErr
+				}
+				for rows.Next() {
+					var mid, prio, from, body, metaJSON string
+					if err := rows.Scan(&mid, &prio, &from, &body, &metaJSON); err != nil {
+						rows.Close()
+						return err
+					}
+					if isNoWakeMeta(metaJSON) {
+						continue
+					}
+					remMsgIDs = append(remMsgIDs, mid)
+					if prio == model.PriorityUrgent {
+						hasUrgent = true
+					}
+					lastFrom = from
+					lastBody = body
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+			}
+
+			var lastFeedTopic, lastFeedLabel string
+			if len(t.FeedSeqs) > 0 {
+				placeholders, args := int64InClauseArgs(t.FeedSeqs)
+				qArgs := append([]any{t.MailboxID}, args...)
+				rows, rErr := tx.QueryContext(ctx, `
+					SELECT f.item_seq, f.severity, f.topic_id, f.title, f.summary
+					FROM feed_items f
+					JOIN subscriptions s ON s.topic_id = f.topic_id
+					WHERE s.mailbox_id = ?
+					  AND s.active = 1
+					  AND f.item_seq IN (`+placeholders+`)
+					  AND f.item_seq > s.cursor_seq
+					  AND NOT EXISTS (
+					      SELECT 1 FROM subscription_consumed_items c
+					      WHERE c.mailbox_id = s.mailbox_id AND c.topic_id = f.topic_id AND c.item_seq = f.item_seq
+					  )
+					ORDER BY f.item_seq ASC
+				`, qArgs...)
+				if rErr != nil {
+					return rErr
+				}
+				for rows.Next() {
+					var seq int64
+					var sev, topicID, title, summary string
+					if err := rows.Scan(&seq, &sev, &topicID, &title, &summary); err != nil {
+						rows.Close()
+						return err
+					}
+					remFeedSeqs = append(remFeedSeqs, seq)
+					if sev == model.SeverityUrgent {
+						hasUrgent = true
+					}
+					lastFeedTopic = topicID
+					lastFeedLabel = title
+					if lastFeedLabel == "" {
+						lastFeedLabel = summary
+					}
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+			}
+
+			if len(remMsgIDs) > 0 || len(remFeedSeqs) > 0 {
+				mb, mbFound, mErr := getMailboxTx(ctx, tx, t.MailboxID)
+				if mErr != nil {
+					return mErr
+				}
+				if mbFound && mb.Lifecycle == model.LifecycleActive && mb.WakePolicy != model.WakePolicyPassive {
+					remPrio := model.PriorityNormal
+					if hasUrgent {
+						remPrio = model.PriorityUrgent
+					}
+					summary := t.Summary
+					if len(remMsgIDs) > 0 {
+						summary = formatDirectWakeSummary(len(remMsgIDs), lastFrom, lastBody)
+					} else if lastFeedTopic != "" {
+						summary = fmt.Sprintf("feed_alert [%s]: %s", lastFeedTopic, truncatePreview(lastFeedLabel, 96))
+					}
+					if _, uErr := upsertPendingWakeTicketTx(ctx, tx, wakeUpsertParams{
+						Mailbox:     mb,
+						Reason:      t.Reason,
+						Priority:    remPrio,
+						Summary:     summary,
+						AddMsgIDs:   remMsgIDs,
+						AddFeedSeqs: remFeedSeqs,
+						Immediate:   true,
+						Now:         now,
+					}); uErr != nil {
+						return uErr
+					}
+				}
+			}
+		}
+
 		notifyHostID, err = nextPendingHeadHostTx(ctx, tx, t.MailboxID)
 		if err != nil {
 			return err
@@ -790,6 +909,43 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 				return err
 			}
 			ticket = t
+			return nil
+		}
+
+		// Defer-only release (e.g. target mailbox has an active attempt or awaits human verification):
+		// roll back the claim attempt increment, return to pending with retry_after_ms delay, and NEVER dead-letter.
+		if req.DeferOnly {
+			delayMs := req.RetryAfterMs
+			if delayMs <= 0 {
+				delayMs = 3000
+			}
+			if delayMs > model.MaxBackoffMs {
+				delayMs = model.MaxBackoffMs
+			}
+			if t.Attempts > 0 {
+				t.Attempts--
+			}
+			t.State = model.WakeStatePending
+			t.LeaseOwner = ""
+			t.LeaseUntilMs = 0
+			t.AvailableAtMs = now + delayMs
+			t.LastError = strings.TrimSpace(req.Error)
+			t.UpdatedAt = now
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE wake_tickets
+				SET state = 'pending',
+				    lease_owner = '',
+				    lease_until_ms = 0,
+				    attempts = ?,
+				    available_at_ms = ?,
+				    last_error = ?,
+				    updated_at = ?
+				WHERE ticket_id = ? AND state = 'leased' AND lease_seq = ?
+			`, t.Attempts, t.AvailableAtMs, t.LastError, t.UpdatedAt, ticketID, req.LeaseSeq); err != nil {
+				return err
+			}
+			ticket = t
+			notifyHostID = t.HostID
 			return nil
 		}
 
@@ -893,6 +1049,7 @@ func (s *Store) EarliestPendingWakeAt(ctx context.Context, hostID string) (int64
 			JOIN mailboxes m ON m.mailbox_id = w.mailbox_id
 			WHERE w.host_id = ?
 			  AND m.lifecycle = 'active'
+			  AND m.presence != 'running'
 			  AND w.ticket_seq = (
 				SELECT MIN(h.ticket_seq)
 				FROM wake_tickets h

@@ -532,6 +532,29 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {
 		return fmt.Errorf("ensure workspace_presence table: %w", err)
 	}
+	var backfillMarker string
+	bfErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'post_v7_prompt_dispatched_backfill_v1'`).Scan(&backfillMarker)
+	if errors.Is(bfErr, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET prompt_dispatched = 1
+			WHERE prompt_dispatched = 0
+			  AND (
+				state IN ('succeeded', 'needs_verification')
+				OR EXISTS (SELECT 1 FROM events e WHERE e.attempt_id = attempts.attempt_id AND e.kind = 'acp.message_batch')
+			  )
+		`); err != nil {
+			return fmt.Errorf("backfill attempts.prompt_dispatched: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO hub_settings (key, value_json, updated_at)
+			VALUES ('post_v7_prompt_dispatched_backfill_v1', 'true', ?)
+		`, time.Now().UnixMilli()); err != nil {
+			return fmt.Errorf("record prompt_dispatched backfill marker: %w", err)
+		}
+	} else if bfErr != nil {
+		return fmt.Errorf("check prompt_dispatched backfill marker: %w", bfErr)
+	}
 	return tx.Commit()
 }
 

@@ -588,6 +588,14 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 	return base
 }
 
+type attemptDispatchMeta struct {
+	promptOverride     string
+	promptPreDecorated bool
+	hasHebi8Opening    bool
+	presenceSeenAt     int64
+	swarmIdleTimeoutMs int64
+}
+
 func (s *Server) buildAttemptDispatchFrame(
 	ctx context.Context,
 	att store.AttemptRecord,
@@ -598,14 +606,32 @@ func (s *Server) buildAttemptDispatchFrame(
 	parentTaskID string,
 	delegatedRole string,
 ) (protocol.AttemptDispatchFrame, error) {
-	prompt := strings.TrimSpace(promptOverride)
+	frame, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
+		promptOverride:     promptOverride,
+		swarmIdleTimeoutMs: swarmIdleTimeoutMs,
+	}, parentTaskID, delegatedRole)
+	return frame, err
+}
+
+func (s *Server) buildAttemptDispatchFrameWithMeta(
+	ctx context.Context,
+	att store.AttemptRecord,
+	proj protocol.ProjectView,
+	anchor protocol.ProjectAnchorConfig,
+	meta attemptDispatchMeta,
+	parentTaskID string,
+	delegatedRole string,
+) (protocol.AttemptDispatchFrame, int64, error) {
+	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
+	swarmIdleTimeoutMs := meta.swarmIdleTimeoutMs
 	explicitFullPermission := false
 	forceNewProviderSession := att.TriggerKind == protocol.TriggerRolloverRenew
 	preserveWorktree := att.TriggerKind == protocol.TriggerRolloverRenew
 	temporaryThoughtLevel := ""
 	rolloverFallbackHeader := ""
-	hasHebi8Opening := false
+	hasHebi8Opening := meta.hasHebi8Opening
+	seenPresenceAt := meta.presenceSeenAt
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
@@ -644,19 +670,23 @@ func (s *Server) buildAttemptDispatchFrame(
 			prompt = task.Goal
 		}
 	}
-	if !att.TriggerKind.IsInternalRollover() && !usedOverride && (len(att.RefTasks) > 0 || proj.ProjectID == protocol.PAProjectID) {
-		decorated, decErr := s.decorateAttemptPromptForAttempt(ctx, att, prompt, att.RefTasks)
+	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
+		decorated, pSeenAt, openedHebi8, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
-			return protocol.AttemptDispatchFrame{}, decErr
+			return protocol.AttemptDispatchFrame{}, 0, decErr
 		}
 		prompt = decorated
+		if pSeenAt > seenPresenceAt {
+			seenPresenceAt = pSeenAt
+		}
+		if openedHebi8 {
+			hasHebi8Opening = true
+		}
 	}
 	if !att.TriggerKind.IsInternalRollover() &&
 		!forceNewProviderSession &&
 		rolloverFallbackHeader == "" &&
 		!hasHebi8Opening &&
-		!strings.Contains(prompt, "<hebi8_fold_opening") &&
-		!strings.Contains(prompt, "<cross_adapter_delta") &&
 		att.WBSessionID != "" &&
 		att.AttemptNo > 1 {
 		if delta := s.buildCrossAdapterDeltaBlock(ctx, att); delta != "" {
@@ -804,9 +834,6 @@ func (s *Server) buildAttemptDispatchFrame(
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {
 				sysPromptAppend += "\n\n" + line
-				if s.bus != nil {
-					s.bus.markPresenceReminded(att.AttemptID, presence.UpdatedAt)
-				}
 			}
 		}
 	}
@@ -843,10 +870,17 @@ func (s *Server) buildAttemptDispatchFrame(
 		Prompt:                  prompt,
 		RequiredResources:       att.RequiredResources,
 		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
-	}, nil
+	}, seenPresenceAt, nil
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
+	return s.dispatchAttemptRecordWithMeta(ctx, att, attemptDispatchMeta{
+		promptOverride:     promptOverride,
+		swarmIdleTimeoutMs: swarmIdleTimeoutMs,
+	})
+}
+
+func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.AttemptRecord, meta attemptDispatchMeta) bool {
 	if s.fenced.Load() {
 		return false
 	}
@@ -879,7 +913,7 @@ func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRec
 		}
 		anchor = route.Anchor
 	}
-	frame, err := s.buildAttemptDispatchFrame(ctx, att, proj, anchor, promptOverride, swarmIdleTimeoutMs, task.ParentTaskID, task.DelegatedRole)
+	frame, seenPresenceAt, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		log.Printf("hub scheduler: aborting dispatch for attempt %s due to prompt/opening build error: %v", att.AttemptID, err)
 		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, "ERR_HEBI8_OPENING", err.Error()); failErr != nil {
@@ -901,6 +935,12 @@ func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRec
 		return nil
 	}); err != nil {
 		return false
+	}
+	if s.bus != nil {
+		s.bus.bindAttemptSession(att.AttemptID, att.WBSessionID, att.TaskID)
+		if seenPresenceAt > 0 {
+			s.bus.markSessionPresenceReminded(att.WBSessionID, att.TaskID, att.AttemptID, seenPresenceAt)
+		}
 	}
 	s.syncBusTaskPresenceFromStore(ctx, att.TaskID)
 	return true

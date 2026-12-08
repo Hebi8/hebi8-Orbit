@@ -1787,9 +1787,17 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var busWakeTicketID string
+		var busWakeReceipt BusWakeReceipt
 		if p.HoldFollowup != nil {
-			busWakeTicketID = stringField(p.HoldFollowup.PayloadExtra, "busWakeTicketId")
+			busWakeTicketID := stringField(p.HoldFollowup.PayloadExtra, "busWakeTicketId")
+			busWakeReceipt = BusWakeReceipt{
+				TicketID:         busWakeTicketID,
+				TaskID:           p.TaskID,
+				ConsumedMsgIDs:   extractStringSlice(p.HoldFollowup.PayloadExtra, "busWakeConsumedMsgIds"),
+				ConsumedFeedSeqs: extractInt64Slice(p.HoldFollowup.PayloadExtra, "busWakeConsumedFeedSeqs"),
+				HasExplicitSet:   boolField(p.HoldFollowup.PayloadExtra, "busWakeHasExplicitSet"),
+				RequeueRemaining: boolField(p.HoldFollowup.PayloadExtra, "busWakeRequeueRemaining"),
+			}
 			if busWakeTicketID != "" {
 				if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, busWakeTicketID); wErr != nil {
 					return wErr
@@ -1897,6 +1905,10 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				}
 			}
 			userPayload := sanitizeUserPendingPayload(fp.PayloadExtra)
+			delete(userPayload, "busWakeConsumedMsgIds")
+			delete(userPayload, "busWakeConsumedFeedSeqs")
+			delete(userPayload, "busWakeHasExplicitSet")
+			delete(userPayload, "busWakeRequeueRemaining")
 			userPayload["prompt"] = fp.Body
 			userPayload["mode"] = fp.Mode
 			queuedRoute := &PendingInputRoute{
@@ -1915,6 +1927,7 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				AnchorCapability:       fp.AnchorCapability,
 				Anchor:                 fp.Anchor,
 				ForceNewSession:        false, // Reuse the brand-new session that :renew opens!
+				DisableBusMirror:       fp.DisableBusMirror,
 				TriggerKind:            fp.TriggerKind,
 				ActorKind:              fp.ActorKind,
 				ActorID:                fp.ActorID,
@@ -2303,7 +2316,8 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 			// before dispatch leaves the held input queued; do not roll back the receipt.
 			receiptAttID = ""
 		}
-		if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, receiptAttID, now); err != nil {
+		busWakeReceipt.AttemptID = receiptAttID
+		if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
 			return err
 		}
 		res.Started = true

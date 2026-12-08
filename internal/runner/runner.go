@@ -137,6 +137,7 @@ type attemptContext struct {
 	inFlightPrompts          int
 	lastStopReason           acp.StopReason
 	usageUpdated             bool
+	receivedOutputFrame      bool
 	commandsMu               sync.Mutex
 	liveCommandsSeen         bool
 	promptDoneCh             chan struct{}
@@ -1618,11 +1619,18 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			})
 			return
 		}
-		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
+		att.mu.Lock()
+		sawOutput := att.receivedOutputFrame || att.hasDelivery
+		att.mu.Unlock()
+		failPayload := map[string]any{
 			"state":       string(protocol.AttemptFailed),
 			"errorCode":   "ACP_PROMPT_FAILED",
 			"errorDetail": promptErr.Error(),
-		})
+		}
+		if !sawOutput {
+			failPayload["promptNotDelivered"] = true
+		}
+		r.finalizeAttemptDurable(att, protocol.AttemptFailed, failPayload)
 		return
 	}
 
@@ -3314,11 +3322,12 @@ type localDelegateListInput struct {
 }
 
 type localDelegateSendInput struct {
-	ChildTaskID string                `json:"childTaskId"`
-	Action      string                `json:"action,omitempty"`
-	InputID     string                `json:"inputId,omitempty"`
-	Message     string                `json:"message"`
-	Mode        protocol.FollowupMode `json:"mode,omitempty"`
+	ChildTaskID    string                `json:"childTaskId"`
+	Action         string                `json:"action,omitempty"`
+	InputID        string                `json:"inputId,omitempty"`
+	Message        string                `json:"message"`
+	Mode           protocol.FollowupMode `json:"mode,omitempty"`
+	IdempotencyKey string                `json:"idempotencyKey,omitempty"`
 }
 
 type localDelegateReadInput struct {
@@ -3364,6 +3373,7 @@ type hubDelegateSendPayload struct {
 	InputID         string                `json:"inputId,omitempty"`
 	Message         string                `json:"message"`
 	Mode            protocol.FollowupMode `json:"mode,omitempty"`
+	IdempotencyKey  string                `json:"idempotencyKey,omitempty"`
 }
 
 type hubDelegateReadPayload struct {
@@ -3421,8 +3431,9 @@ type hubDelegateBusSayPayload struct {
 }
 
 type localDelegateBusReadInput struct {
-	Limit       int  `json:"limit,omitempty"`
-	IncludeRead bool `json:"include_read,omitempty"`
+	Limit       int    `json:"limit,omitempty"`
+	IncludeRead bool   `json:"include_read,omitempty"`
+	MsgID       string `json:"msg_id,omitempty"`
 }
 
 type hubDelegateBusReadPayload struct {
@@ -3430,6 +3441,7 @@ type hubDelegateBusReadPayload struct {
 	CallerAttemptID string `json:"callerAttemptId"`
 	Limit           int    `json:"limit,omitempty"`
 	IncludeRead     bool   `json:"include_read,omitempty"`
+	MsgID           string `json:"msg_id,omitempty"`
 }
 
 type localDelegateBusNewsInput struct {
@@ -3623,6 +3635,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 
 	att.mu.Lock()
 	attActive := !att.finalized && slices.Contains(protocol.ActiveAttemptStates, att.state)
+	if attActive {
+		att.receivedOutputFrame = true
+	}
 	attMode := att.appliedMode
 	desiredMode := att.dispatch.DesiredConfig["mode"]
 	attLeaseToken := att.dispatch.LeaseToken
@@ -3648,14 +3663,17 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	}
 
 	var (
-		upstreamPayload any
-		isBusSayToUser  bool
-		busSayUserBody  string
-		busSayUserIdem  string
-		isSpoolable     bool
-		spoolID         string
-		spoolRowKey     string
-		spoolPayloadKey string
+		upstreamPayload  any
+		delegateIdempKey string
+		noAutoRetry      bool
+		isBusSayToUser   bool
+		busSayUserBody   string
+		busSayUserIdem   string
+		isSpoolable      bool
+		spoolID          string
+		spoolTarget      string
+		spoolRowKey      string
+		spoolPayloadKey  string
 	)
 	switch action {
 	case "spawn":
@@ -3663,6 +3681,11 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate spawn JSON: %w", err)
 		}
+		idemKey := strings.TrimSpace(in.IdempotencyKey)
+		if idemKey == "" {
+			idemKey = "dlg_spawn_" + ulid.Make().String()
+		}
+		delegateIdempKey = idemKey
 		upstreamPayload = hubDelegateSpawnPayload{
 			ParentTaskID:    snap.TaskID,
 			ParentAttemptID: snap.AttemptID,
@@ -3681,7 +3704,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				Adapter:              in.Adapter,
 				Config:               in.Config,
 				NotifyParent:         in.NotifyParent,
-				IdempotencyKey:       in.IdempotencyKey,
+				IdempotencyKey:       idemKey,
 			},
 		}
 	case "list":
@@ -3707,6 +3730,13 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if isReadOnlySessionMode(effectiveMode) && subAct != "list_queue" {
 			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q (action=%q) is forbidden in %s mode", action, subAct, effectiveMode)
 		}
+		sendIdem := strings.TrimSpace(in.IdempotencyKey)
+		if subAct == "send" {
+			if sendIdem == "" {
+				sendIdem = "dlg_send_" + ulid.Make().String()
+			}
+			delegateIdempKey = sendIdem
+		}
 		upstreamPayload = hubDelegateSendPayload{
 			ParentTaskID:    snap.TaskID,
 			ParentAttemptID: snap.AttemptID,
@@ -3715,6 +3745,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			InputID:         in.InputID,
 			Message:         in.Message,
 			Mode:            in.Mode,
+			IdempotencyKey:  sendIdem,
 		}
 	case "read":
 		var in localDelegateReadInput
@@ -3755,6 +3786,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate board-post JSON: %w", err)
 		}
+		delegateIdempKey = "dlg_board_" + ulid.Make().String()
 		upstreamPayload = hubDelegateBoardPostPayload{
 			ParentTaskID:    snap.TaskID,
 			ParentAttemptID: snap.AttemptID,
@@ -3784,7 +3816,8 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				idemKey = "spool:" + spoolID
 			}
 			spoolPayloadKey = idemKey
-			spoolRowKey = "bus-say:" + snap.TaskID + ":" + idemKey
+			spoolTarget = normalizeBusSpoolMailboxTarget(trimmedTo)
+			spoolRowKey = buildBusSpoolDedupKey("bus-say", spoolTarget, snap.TaskID, idemKey)
 		}
 		upstreamPayload = hubDelegateBusSayPayload{
 			CallerTaskID:    snap.TaskID,
@@ -3803,16 +3836,21 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-read JSON: %w", err)
 		}
+		noAutoRetry = true
 		upstreamPayload = hubDelegateBusReadPayload{
 			CallerTaskID:    snap.TaskID,
 			CallerAttemptID: snap.AttemptID,
 			Limit:           in.Limit,
 			IncludeRead:     in.IncludeRead,
+			MsgID:           strings.TrimSpace(in.MsgID),
 		}
 	case "bus-news":
 		var in localDelegateBusNewsInput
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-news JSON: %w", err)
+		}
+		if !in.Peek {
+			noAutoRetry = true
 		}
 		upstreamPayload = hubDelegateBusNewsPayload{
 			CallerTaskID:    snap.TaskID,
@@ -3839,10 +3877,15 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 					dedupKey = "spool:" + spoolID
 				}
 				spoolPayloadKey = dedupKey
-				spoolRowKey = "bus-subscribe:post_topic:" + snap.TaskID + ":" + dedupKey
+				spoolTarget = strings.TrimSpace(in.TopicID)
+				spoolRowKey = buildBusSpoolDedupKey("bus-subscribe:post_topic", spoolTarget, snap.TaskID, dedupKey)
 			} else {
 				spoolPayloadKey = "spool:" + spoolID
-				spoolRowKey = "bus-subscribe:" + subAct + ":" + snap.TaskID + ":" + spoolID
+				spoolTarget = strings.TrimSpace(in.TopicID)
+				if spoolTarget == "" {
+					spoolTarget = strings.TrimSpace(in.FeedURL)
+				}
+				spoolRowKey = buildBusSpoolDedupKey("bus-subscribe:"+subAct, spoolTarget, snap.TaskID, spoolID)
 			}
 		}
 		upstreamPayload = hubDelegateBusSubscribePayload{
@@ -3879,14 +3922,29 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 					idemKey = "spool:" + spoolID
 				}
 				spoolPayloadKey = idemKey
-				spoolRowKey = "bus-schedule:create:" + snap.TaskID + ":" + idemKey
+				tk := strings.TrimSpace(in.TargetKind)
+				if tk == "" {
+					tk = "direct"
+				}
+				tid := strings.TrimSpace(in.TargetID)
+				if tk == "direct" {
+					if tid == "" {
+						tid = "task:" + snap.TaskID
+					} else {
+						tid = normalizeBusSpoolMailboxTarget(tid)
+					}
+				}
+				spoolTarget = tk + ":" + tid
+				spoolRowKey = buildBusSpoolDedupKey("bus-schedule:create", spoolTarget, snap.TaskID, idemKey)
 			} else {
 				spoolPayloadKey = "spool:" + spoolID
-				if sid := strings.TrimSpace(in.ScheduleID); sid != "" {
-					spoolRowKey = "bus-schedule:cancel:" + snap.TaskID + ":" + sid
-				} else {
-					spoolRowKey = "bus-schedule:cancel:" + snap.TaskID + ":" + spoolID
+				sid := strings.TrimSpace(in.ScheduleID)
+				spoolTarget = sid
+				keyPart := sid
+				if keyPart == "" {
+					keyPart = spoolID
 				}
+				spoolRowKey = buildBusSpoolDedupKey("bus-schedule:cancel", spoolTarget, snap.TaskID, keyPart)
 			}
 		}
 		upstreamPayload = hubDelegateBusSchedulePayload{
@@ -3929,7 +3987,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 
 	// Category 0: bus-hook-check must remain strict fail-open without multi-second retries.
 	if action == "bus-hook-check" {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false)
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, "")
 		if postErr != nil {
 			return http.StatusBadGateway, nil, fmt.Errorf("forward delegate %s to hub: %w", action, postErr)
 		}
@@ -3939,7 +3997,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	// Category A: bus-say(to="user") falls back to the attempt's local SQLite outbox with
 	// a deterministic evt_bussay_* ID so Hub reconnect ingestion deduplicates cleanly.
 	if isBusSayToUser {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false)
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, "")
 		if !isTransientDelegateHubFailure(status, postErr) {
 			return status, respBytes, nil
 		}
@@ -3987,7 +4045,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			postErr   error
 		)
 		for attempt := 0; ; attempt++ {
-			status, respBytes, postErr = r.postHubDelegate(ctx, action, forwarded, false)
+			status, respBytes, postErr = r.postHubDelegate(ctx, action, forwarded, false, "")
 			if !isTransientDelegateHubFailure(status, postErr) {
 				return status, respBytes, nil
 			}
@@ -4002,6 +4060,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			stored, sErr := r.outbox.EnqueueBusSpool(context.Background(), BusSpoolItem{
 				SpoolID:        spoolID,
 				Action:         action,
+				Target:         spoolTarget,
 				TaskID:         snap.TaskID,
 				AttemptID:      snap.AttemptID,
 				IdempotencyKey: spoolRowKey,
@@ -4020,11 +4079,22 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		return http.StatusServiceUnavailable, hubUnreachableJSON(), nil
 	}
 
-	// Category C: Global-state reads and cross-session ops retry up to 3 times with short backoff
-	// (~2.1s total) and then return a structured 503 ERR_HUB_UNREACHABLE error.
+	// Stateful-consuming reads (bus-read, bus-news with peek=false) MUST NOT be auto-retried
+	// after dispatch because the first request may have already marked messages read or advanced cursors.
+	if noAutoRetry {
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, delegateIdempKey)
+		if isTransientDelegateHubFailure(status, postErr) {
+			return http.StatusServiceUnavailable, hubUnreachableJSON(), nil
+		}
+		return status, respBytes, nil
+	}
+
+	// Category C: Side-effect-free reads and idempotent/keyed ops (list, read, board-read,
+	// send(list_queue/withdraw/replace/keyed send), board-post, spawn, cancel, bus-news(peek=true))
+	// retry up to 3 times with short backoff (~2.1s total) and then return 503 ERR_HUB_UNREACHABLE.
 	backoffs := r.effectiveDelegateRetryBackoffs()
 	for attempt := 0; ; attempt++ {
-		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false)
+		status, respBytes, postErr := r.postHubDelegate(ctx, action, forwarded, false, delegateIdempKey)
 		if !isTransientDelegateHubFailure(status, postErr) {
 			return status, respBytes, nil
 		}
@@ -4037,7 +4107,25 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	}
 }
 
-func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded []byte, isSpoolReplay bool) (int, []byte, error) {
+func normalizeBusSpoolMailboxTarget(raw string) string {
+	t := strings.TrimSpace(raw)
+	if strings.HasPrefix(t, "tsk_") {
+		return "task:" + t
+	}
+	return t
+}
+
+func buildBusSpoolDedupKey(action, target, taskID, callerKey string) string {
+	raw, _ := json.Marshal([]string{
+		strings.TrimSpace(action),
+		strings.TrimSpace(target),
+		strings.TrimSpace(taskID),
+		strings.TrimSpace(callerKey),
+	})
+	return string(raw)
+}
+
+func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded []byte, isSpoolReplay bool, idempotencyKey string) (int, []byte, error) {
 	baseURL := strings.TrimRight(r.currentHubHTTPURL(), "/")
 	if baseURL == "" {
 		return http.StatusServiceUnavailable, nil, errors.New("hub HTTP URL is not configured on runner")
@@ -4051,6 +4139,9 @@ func (r *Runner) postHubDelegate(ctx context.Context, action string, forwarded [
 	req.Header.Set("X-Orbit-Machine-Id", r.cfg.MachineID)
 	if isSpoolReplay {
 		req.Header.Set("X-Orbit-Spool-Replay", "1")
+	}
+	if idem := strings.TrimSpace(idempotencyKey); idem != "" {
+		req.Header.Set("Idempotency-Key", idem)
 	}
 	if tok := strings.TrimSpace(r.cfg.BearerToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -4146,7 +4237,7 @@ func (r *Runner) DrainBusSpoolOnce(ctx context.Context) error {
 				return ctx.Err()
 			}
 			callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			status, respBytes, postErr := r.postHubDelegate(callCtx, item.Action, []byte(item.PayloadJSON), true)
+			status, respBytes, postErr := r.postHubDelegate(callCtx, item.Action, []byte(item.PayloadJSON), true, "")
 			cancel()
 
 			if postErr != nil {
@@ -5153,16 +5244,25 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	u := note.Update
 	switch {
 	case u.AgentMessageChunk != nil:
+		att.mu.Lock()
+		att.receivedOutputFrame = true
+		att.mu.Unlock()
 		if u.AgentMessageChunk.Content.Text != nil {
 			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPMessageBatch, u.AgentMessageChunk.Content.Text.Text, unsolicited)
 		}
 
 	case u.AgentThoughtChunk != nil:
+		att.mu.Lock()
+		att.receivedOutputFrame = true
+		att.mu.Unlock()
 		if u.AgentThoughtChunk.Content.Text != nil {
 			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPThoughtBatch, u.AgentThoughtChunk.Content.Text.Text, unsolicited)
 		}
 
 	case u.ToolCall != nil:
+		att.mu.Lock()
+		att.receivedOutputFrame = true
+		att.mu.Unlock()
 		// B15: Flush any buffered thought/message chunks strictly BEFORE tool call events!
 		r.coalescer.FlushAttempt(attemptID)
 		proj := att.tracker.ObserveToolCall(u.ToolCall)
@@ -5193,6 +5293,9 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		r.emitSwarmProjections(attemptID, leaseToken, proj)
 
 	case u.ToolCallUpdate != nil:
+		att.mu.Lock()
+		att.receivedOutputFrame = true
+		att.mu.Unlock()
 		r.coalescer.FlushAttempt(attemptID)
 		proj := att.tracker.ObserveToolCallUpdate(u.ToolCallUpdate)
 		evPayload := map[string]any{
@@ -5271,6 +5374,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	case u.UsageUpdate != nil:
 		att.mu.Lock()
 		att.usageUpdated = true
+		att.receivedOutputFrame = true
 		att.mu.Unlock()
 		r.mu.Lock()
 		if r.usageBySession == nil {
@@ -5335,6 +5439,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	}
 
 	att.mu.Lock()
+	att.receivedOutputFrame = true
 	worktreePath := att.worktreePath
 	explicitFull := att.dispatch.ExplicitFullPermission
 	appliedMode := att.appliedMode

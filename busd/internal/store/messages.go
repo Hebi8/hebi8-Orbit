@@ -196,10 +196,20 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 		limit = 100
 	}
 
+	msgID := strings.TrimSpace(req.MsgID)
 	queryPage := func(tx *sql.Tx) ([]model.DirectMessage, error) {
 		var rows *sql.Rows
 		var err error
-		if req.IncludeRead {
+		if msgID != "" {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT msg_seq, msg_id, to_mailbox_id, from_mailbox_id, reply_to_msg_id,
+				       priority, body, meta_json, idempotency_key, state,
+				       notified_count, last_notified_at, created_at, read_at
+				FROM direct_messages
+				WHERE to_mailbox_id = ? AND msg_id = ?
+				LIMIT 1
+			`, mailboxID, msgID)
+		} else if req.IncludeRead {
 			rows, err = tx.QueryContext(ctx, `
 				SELECT msg_seq, msg_id, to_mailbox_id, from_mailbox_id, reply_to_msg_id,
 				       priority, body, meta_json, idempotency_key, state,
@@ -380,6 +390,63 @@ func (s *Store) AckDirectMessages(ctx context.Context, req model.AckMessagesRequ
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var conds []string
+		if req.SuppressWake {
+			args := []any{mailboxID}
+			if len(msgIDs) > 0 {
+				ph, a := inClauseArgs(msgIDs)
+				conds = append(conds, "msg_id IN ("+ph+")")
+				args = append(args, a...)
+			}
+			if len(idemKeys) > 0 {
+				ph, a := inClauseArgs(idemKeys)
+				conds = append(conds, "idempotency_key IN ("+ph+")")
+				args = append(args, a...)
+			}
+			rows, err := tx.QueryContext(ctx, `
+				SELECT msg_id, meta_json
+				FROM direct_messages
+				WHERE to_mailbox_id = ? AND state = 'unread' AND (`+strings.Join(conds, " OR ")+`)
+			`, args...)
+			if err != nil {
+				return err
+			}
+			type suppressTarget struct {
+				msgID    string
+				metaJSON string
+			}
+			var targets []suppressTarget
+			for rows.Next() {
+				var st suppressTarget
+				if err := rows.Scan(&st.msgID, &st.metaJSON); err != nil {
+					rows.Close()
+					return err
+				}
+				if !isNoWakeMeta(st.metaJSON) {
+					targets = append(targets, st)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			for _, st := range targets {
+				updatedMeta := ensureNoWakeMeta(st.metaJSON)
+				res, uErr := tx.ExecContext(ctx, `
+					UPDATE direct_messages
+					SET meta_json = ?
+					WHERE to_mailbox_id = ? AND msg_id = ? AND state = 'unread'
+				`, updatedMeta, mailboxID, st.msgID)
+				if uErr != nil {
+					return uErr
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					resp.Suppressed += int(n)
+				}
+			}
+			return nil
+		}
+
 		args := []any{now, mailboxID}
 		if len(msgIDs) > 0 {
 			ph, a := inClauseArgs(msgIDs)

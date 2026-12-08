@@ -147,22 +147,26 @@ projects:
 		Reason:    "direct_message",
 		MsgIDs:    msgIDs,
 	}
-	prompt, ok := srv.bus.buildWakePromptReadOnly(tkMulti, busInspectWakeResponse{
+	built := srv.bus.buildWakePromptReadOnly(tkMulti, busInspectWakeResponse{
 		Ticket:   tkMulti,
 		Messages: msgs,
 	})
-	if !ok {
-		t.Fatal("expected buildWakePromptReadOnly ok=true")
+	if !built.HasContent {
+		t.Fatal("expected buildWakePromptReadOnly HasContent=true")
 	}
+	prompt := built.Prompt
 	if n := utf8.RuneCountInString(prompt); n > maxWakeTicketTotalRunes {
 		t.Fatalf("expected multi-message wake prompt <= %d runes, got %d", maxWakeTicketTotalRunes, n)
+	}
+	if len(built.IncludedMsgIDs) != len(msgIDs) {
+		t.Fatalf("expected all %d msgs included, got %d", len(msgIDs), len(built.IncludedMsgIDs))
 	}
 	for _, mid := range msgIDs {
 		if !strings.Contains(prompt, mid) {
 			t.Fatalf("expected wake prompt to retain Claim Check for msg_id=%s, got:\n%s", mid, prompt)
 		}
 	}
-	if !strings.Contains(prompt, "bus_read(include_read=true)") || !strings.Contains(prompt, "dlv_batch") {
+	if !strings.Contains(prompt, "bus_read(msg_id=") || !strings.Contains(prompt, "dlv_batch") {
 		t.Fatalf("expected Claim Check instructions and delivery_id pointer, got:\n%s", prompt)
 	}
 
@@ -242,5 +246,65 @@ projects:
 	parsedEnv, ok := parseBusMessageEnvelope(merged)
 	if !ok || parsedEnv.ProjectID != "demo-app" || parsedEnv.Tier != "leaf_worker" || parsedEnv.AutoHopCount != 3 {
 		t.Fatalf("forged envelope survived merge: %+v", parsedEnv)
+	}
+}
+
+func TestWave1Internal_AstraR1_OverflowBudgetPreservesUnshown(t *testing.T) {
+	b := newBusBridge(nil, BusBridgeConfig{})
+
+	// Construct 100 messages (~270 runes each => even compacted Claim Checks exceed 8000 runes) + 2 feed items.
+	msgs := make([]busDirectMessage, 0, 100)
+	msgIDs := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		mid := "msg_ovf_" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+		msgs = append(msgs, busDirectMessage{
+			MsgID:         mid,
+			ToMailboxID:   "task:tsk_ovf",
+			FromMailboxID: "task:tsk_sender",
+			Priority:      "normal",
+			Body:          strings.Repeat("高密度消息内容用于触发预算溢出测试。", 15),
+		})
+		msgIDs = append(msgIDs, mid)
+	}
+	feeds := []busFeedItem{
+		{ItemSeq: 101, TopicID: "webhook:ci", Severity: "urgent", Title: "Build 101 failed"},
+		{ItemSeq: 102, TopicID: "webhook:ci", Severity: "urgent", Title: "Build 102 failed"},
+	}
+	tk := busWakeTicket{
+		TicketID:  "wt_ovf_1",
+		MailboxID: "task:tsk_ovf",
+		Reason:    "direct_message",
+		MsgIDs:    msgIDs,
+		FeedSeqs:  []int64{101, 102},
+	}
+
+	built := b.buildWakePromptReadOnly(tk, busInspectWakeResponse{
+		Ticket:    tk,
+		Messages:  msgs,
+		FeedItems: feeds,
+	})
+	if !built.HasContent || !built.HasOverflow {
+		t.Fatalf("expected HasContent=true and HasOverflow=true, got %+v", built)
+	}
+	if n := utf8.RuneCountInString(built.Prompt); n > maxWakeTicketTotalRunes {
+		t.Fatalf("expected prompt <= %d runes, got %d", maxWakeTicketTotalRunes, n)
+	}
+	if len(built.IncludedMsgIDs) == 0 || len(built.IncludedMsgIDs) >= len(msgs) {
+		t.Fatalf("expected strict subset of included msgs (0 < %d < %d)", len(built.IncludedMsgIDs), len(msgs))
+	}
+	if len(built.IncludedFeedSeqs) != 0 {
+		t.Fatalf("expected 0 feeds marked included when direct messages exhausted budget, got %v", built.IncludedFeedSeqs)
+	}
+	includedSet := map[string]bool{}
+	for _, id := range built.IncludedMsgIDs {
+		includedSet[id] = true
+		if !strings.Contains(built.Prompt, id) {
+			t.Fatalf("included msg_id %s missing from prompt", id)
+		}
+	}
+	for _, id := range msgIDs {
+		if !includedSet[id] && strings.Contains(built.Prompt, id) {
+			t.Fatalf("omitted msg_id %s unexpectedly appeared in prompt", id)
+		}
 	}
 }

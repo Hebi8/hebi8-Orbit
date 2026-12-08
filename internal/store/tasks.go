@@ -1050,24 +1050,6 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 					}
 					sessionCWD = cwd
 					sessionLastSynced = lastSynced
-					// Legacy smooth compat: if an existing session already has a provider_session_id
-					// from before last_synced_attempt_no existed, backfill its baseline watermark so its
-					// own prior turns are never re-injected as cross-adapter delta.
-					if providerSessionID != "" && sessionLastSynced == 0 {
-						var legacyMax int
-						if qErr := tx.QueryRowContext(ctx, `
-							SELECT COALESCE(MAX(attempt_no), 0)
-							FROM attempts
-							WHERE wb_session_id = ? AND state IN ('succeeded', 'needs_verification')
-						`, wbSessionID).Scan(&legacyMax); qErr == nil && legacyMax > 0 {
-							sessionLastSynced = legacyMax
-							_, _ = tx.ExecContext(ctx, `
-								UPDATE agent_sessions
-								SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
-								WHERE wb_session_id = ?
-							`, legacyMax, wbSessionID)
-						}
-					}
 					reused = true
 				}
 			}
@@ -1075,13 +1057,24 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		if !reused {
 			wbSessionID = newID("ses")
 			sessionCWD = p.WorktreePath
+			initLastSynced := 0
+			if p.ForceNewSession {
+				if qErr := tx.QueryRowContext(ctx, `
+					SELECT COALESCE(MAX(attempt_no), 0)
+					FROM attempts
+					WHERE task_id = ?
+				`, p.TaskID).Scan(&initLastSynced); qErr != nil {
+					return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("query max attempt_no for force new session: %w", qErr)
+				}
+			}
+			sessionLastSynced = initLastSynced
 			_, err := tx.ExecContext(ctx, `
 				INSERT INTO agent_sessions (
 					wb_session_id, task_id, project_id, machine_id, adapter,
 					cwd, desired_config_json, runtime_state, locked, last_synced_attempt_no, last_activity_at, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', 0, 0, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', 0, ?, ?, ?)
 			`, wbSessionID, p.TaskID, p.ProjectID, machineID, string(p.Adapter),
-				sessionCWD, string(cfgBytes), p.Now, p.Now)
+				sessionCWD, string(cfgBytes), initLastSynced, p.Now, p.Now)
 			if err != nil {
 				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("insert agent_session: %w", err)
 			}
@@ -3026,32 +3019,18 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 	var out []CrossAdapterDeltaTurn
 	var syncedWatermark int
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		var provSID sql.NullString
 		var lastSynced int
 		if err := tx.QueryRowContext(ctx, `
-			SELECT provider_session_id, last_synced_attempt_no
+			SELECT last_synced_attempt_no
 			FROM agent_sessions
 			WHERE wb_session_id = ?
-		`, att.WBSessionID).Scan(&provSID, &lastSynced); err != nil {
+		`, att.WBSessionID).Scan(&lastSynced); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
 			return err
 		}
 		syncedWatermark = lastSynced
-		// Legacy smooth compat: if an existing session already has a provider_session_id
-		// and last_synced_attempt_no == 0, derive baseline from its own prior completed turns.
-		if provSID.Valid && strings.TrimSpace(provSID.String) != "" && syncedWatermark == 0 {
-			var legacyMax int
-			if qErr := tx.QueryRowContext(ctx, `
-				SELECT COALESCE(MAX(attempt_no), 0)
-				FROM attempts
-				WHERE wb_session_id = ? AND attempt_id != ? AND state IN ('succeeded', 'needs_verification')
-			`, att.WBSessionID, att.AttemptID).Scan(&legacyMax); qErr != nil {
-				return qErr
-			}
-			syncedWatermark = legacyMax
-		}
 
 		var taskGoal string
 		_ = tx.QueryRowContext(ctx, `SELECT goal FROM tasks WHERE task_id = ?`, att.TaskID).Scan(&taskGoal)

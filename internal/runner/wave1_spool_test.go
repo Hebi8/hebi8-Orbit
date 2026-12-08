@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -221,7 +222,7 @@ func TestRunner_Wave1BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing
 		t.Fatalf("expected 5 rows in bus_spool, got %d (err=%v)", cnt, err)
 	}
 
-	// 3. Category C: global-state read (bus-read) retries 3 times (4 total calls) and returns structured 503 ERR_HUB_UNREACHABLE.
+	// 3. Category C: stateful-consuming bus-read MUST NOT blind-retry on Hub failure (single attempt -> 503 ERR_HUB_UNREACHABLE).
 	st, readResp := postSock("bus-read", `{"limit":10}`)
 	if st != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 for bus-read when Hub unreachable, got %d %+v", st, readResp)
@@ -229,8 +230,8 @@ func TestRunner_Wave1BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing
 	if readResp["code"] != "ERR_HUB_UNREACHABLE" || readResp["hub_unreachable"] != true || readResp["retryable"] != true {
 		t.Fatalf("expected structured ERR_HUB_UNREACHABLE payload, got %+v", readResp)
 	}
-	if got := busReadAttempts.Load(); got != 4 {
-		t.Fatalf("expected 1 initial + 3 backoff retries (=4) for bus-read, got %d", got)
+	if got := busReadAttempts.Load(); got != 1 {
+		t.Fatalf("expected single-shot attempt (=1, no blind retry) for stateful bus-read, got %d", got)
 	}
 
 	// 4. Bring Hub back online and drain bus_spool:
@@ -341,5 +342,249 @@ func TestRunner_Wave1PlanModeAllowsSendListQueueOnly(t *testing.T) {
 		if st, _, _ := r.HandleLocalDelegate(ctx, "send", tok, []byte(body)); st != http.StatusForbidden {
 			t.Fatalf("expected 403 for %s in plan mode, got %d", body, st)
 		}
+	}
+}
+
+func TestRunner_AstraR1_RetryIdempotencyTargetSpoolDedupAndPromptNotDelivered(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	var (
+		mu              sync.Mutex
+		busNewsNonPeek  atomic.Int32
+		busNewsPeek     atomic.Int32
+		sendIdemKeys    []string
+		boardIdemKeys   []string
+		spoolReplayHits []map[string]any
+		hubOffline      atomic.Bool
+	)
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/api/runner/delegate/bus-news":
+			if p, _ := body["peek"].(bool); p {
+				n := busNewsPeek.Add(1)
+				if n == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+				return
+			}
+			busNewsNonPeek.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case "/api/runner/delegate/send":
+			mu.Lock()
+			sendIdemKeys = append(sendIdemKeys, r.Header.Get("Idempotency-Key"))
+			attempt := len(sendIdemKeys)
+			mu.Unlock()
+			if attempt == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pendingInputId": "inp_dedup"})
+			return
+		case "/api/runner/delegate/board-post":
+			mu.Lock()
+			boardIdemKeys = append(boardIdemKeys, r.Header.Get("Idempotency-Key"))
+			attempt := len(boardIdemKeys)
+			mu.Unlock()
+			if attempt == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"messageId": "bm_dedup"})
+			return
+		case "/api/runner/delegate/bus-say":
+			if hubOffline.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			mu.Lock()
+			spoolReplayHits = append(spoolReplayHits, body)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			return
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	}))
+	defer hubSrv.Close()
+
+	promptStarted := make(chan struct{})
+	releasePrompt := make(chan struct{})
+	drv := NewFakeAcpDriver()
+	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+		switch promptText {
+		case "active-holder":
+			close(promptStarted)
+			<-releasePrompt
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		case "fail-zero-output":
+			return acp.PromptResponse{}, errors.New("connection dropped before delivery")
+		case "fail-after-output":
+			_ = d.EmitUpdate(pctx, sid, acp.UpdateAgentMessageText("partial reply before crash"))
+			return acp.PromptResponse{}, errors.New("mid-stream disconnect")
+		default:
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		}
+	}
+
+	sockDir, err := os.MkdirTemp("", "h8or1*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
+
+	outboxPath := filepath.Join(tmp, "runner-outbox.sqlite")
+	r, err := runner.New(ctx, runner.Config{
+		MachineID:    "hub-node",
+		HubHTTPURL:   hubSrv.URL,
+		DataDir:      tmp,
+		OutboxDBPath: outboxPath,
+		SocketPath:   sockPath,
+		Driver:       drv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-releasePrompt:
+		default:
+			close(releasePrompt)
+		}
+		_ = r.Close(context.Background())
+	}()
+
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_r1_hold",
+		TaskID:      "tsk_r1_hold",
+		ProjectID:   "demo-app",
+		LeaseToken:  "lease_r1_hold",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_r1_hold",
+		Prompt:      "active-holder",
+	})
+	select {
+	case <-promptStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for holder prompt")
+	}
+	tok := r.DelegateTokenForSession("ses_r1_hold")
+
+	// Fix #2: bus-news(peek=false) MUST NOT retry (single attempt -> 503); bus-news(peek=true) retries and succeeds!
+	if st, _, _ := r.HandleLocalDelegate(ctx, "bus-news", tok, []byte(`{"limit":10}`)); st != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for bus-news(peek=false), got %d", st)
+	}
+	if got := busNewsNonPeek.Load(); got != 1 {
+		t.Fatalf("expected 1 attempt (no blind retry) for stateful bus-news(peek=false), got %d", got)
+	}
+	if st, _, _ := r.HandleLocalDelegate(ctx, "bus-news", tok, []byte(`{"limit":10,"peek":true}`)); st != http.StatusOK {
+		t.Fatalf("expected 200 after retry for bus-news(peek=true), got %d", st)
+	}
+	if got := busNewsPeek.Load(); got != 2 {
+		t.Fatalf("expected 2 attempts for read-only bus-news(peek=true), got %d", got)
+	}
+
+	// Fix #2: send(action="send") and board-post generate and preserve identical Idempotency-Key across retries!
+	if st, _, _ := r.HandleLocalDelegate(ctx, "send", tok, []byte(`{"childTaskId":"tsk_c1","message":"do work","mode":"queue"}`)); st != http.StatusOK {
+		t.Fatalf("expected 200 after retry for delegate send, got %d", st)
+	}
+	if st, _, _ := r.HandleLocalDelegate(ctx, "board-post", tok, []byte(`{"body":"status sync","targetMention":"@all"}`)); st != http.StatusOK {
+		t.Fatalf("expected 200 after retry for delegate board-post, got %d", st)
+	}
+	mu.Lock()
+	if len(sendIdemKeys) != 2 || sendIdemKeys[0] == "" || sendIdemKeys[0] != sendIdemKeys[1] {
+		t.Fatalf("expected identical non-empty Idempotency-Key across send retries, got %+v", sendIdemKeys)
+	}
+	if len(boardIdemKeys) != 2 || boardIdemKeys[0] == "" || boardIdemKeys[0] != boardIdemKeys[1] {
+		t.Fatalf("expected identical non-empty Idempotency-Key across board-post retries, got %+v", boardIdemKeys)
+	}
+	mu.Unlock()
+
+	// Fix #3: Offline bus_spool dedup includes normalized target so same business idempotency_key to tsk_c1 & tsk_c2
+	// keeps 2 separate spool rows, while repeating tsk_c1 / task:tsk_c1 deduplicates!
+	hubOffline.Store(true)
+	st1, raw1, _ := r.HandleLocalDelegate(ctx, "bus-say", tok, []byte(`{"to":"tsk_c1","body":"hello c1","idempotency_key":"biz-shared-key"}`))
+	st2, raw2, _ := r.HandleLocalDelegate(ctx, "bus-say", tok, []byte(`{"to":"tsk_c2","body":"hello c2","idempotency_key":"biz-shared-key"}`))
+	st3, raw3, _ := r.HandleLocalDelegate(ctx, "bus-say", tok, []byte(`{"to":"task:tsk_c1","body":"hello c1 dup","idempotency_key":"biz-shared-key"}`))
+	if st1 != http.StatusOK || st2 != http.StatusOK || st3 != http.StatusOK {
+		t.Fatalf("expected 200 spool responses, got %d/%d/%d (%s / %s / %s)", st1, st2, st3, raw1, raw2, raw3)
+	}
+	ob, err := runner.OpenLocalOutbox(ctx, outboxPath)
+	if err != nil {
+		t.Fatalf("open outbox: %v", err)
+	}
+	defer ob.Close()
+	if cnt, err := ob.CountBusSpool(ctx); err != nil || cnt != 2 {
+		t.Fatalf("expected exactly 2 distinct spool rows for tsk_c1 and tsk_c2 (with task:tsk_c1 deduped), got %d (err=%v)", cnt, err)
+	}
+	hubOffline.Store(false)
+	if err := r.DrainBusSpoolOnce(ctx); err != nil {
+		t.Fatalf("DrainBusSpoolOnce: %v", err)
+	}
+	mu.Lock()
+	if len(spoolReplayHits) != 2 ||
+		spoolReplayHits[0]["to"] != "tsk_c1" || spoolReplayHits[0]["idempotency_key"] != "biz-shared-key" ||
+		spoolReplayHits[1]["to"] != "tsk_c2" || spoolReplayHits[1]["idempotency_key"] != "biz-shared-key" {
+		t.Fatalf("expected both targets replayed with intact business idempotency_key, got %+v", spoolReplayHits)
+	}
+	mu.Unlock()
+
+	// Fix #9 (Runner side): Prompt error with 0 output frames emits promptNotDelivered=true;
+	//                       Prompt error AFTER AgentMessageChunk omits promptNotDelivered!
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_zero_out",
+		TaskID:      "tsk_zero_out",
+		ProjectID:   "demo-app",
+		LeaseToken:  "lease_zero",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_zero_out",
+		Prompt:      "fail-zero-output",
+	})
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_with_out",
+		TaskID:      "tsk_with_out",
+		ProjectID:   "demo-app",
+		LeaseToken:  "lease_with",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_with_out",
+		Prompt:      "fail-after-output",
+	})
+
+	waitFailedFrame := func(attID string) map[string]any {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			_, items, _ := ob.ReadUnacked(ctx, attID, 0, 50)
+			for _, it := range items {
+				if it.FrameType == protocol.OutboxFrameState && it.Payload["state"] == string(protocol.AttemptFailed) {
+					return it.Payload
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for failed state frame for %s", attID)
+		return nil
+	}
+	zeroPayload := waitFailedFrame("att_zero_out")
+	if v, _ := zeroPayload["promptNotDelivered"].(bool); !v {
+		t.Fatalf("expected promptNotDelivered=true when 0 output frames received, got %+v", zeroPayload)
+	}
+	withPayload := waitFailedFrame("att_with_out")
+	if v, _ := withPayload["promptNotDelivered"].(bool); v {
+		t.Fatalf("expected promptNotDelivered absent/false after output frame received, got %+v", withPayload)
 	}
 }

@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -207,6 +209,7 @@ type runnerDelegateSendRequest struct {
 	InputID         string                `json:"inputId,omitempty"`
 	Message         string                `json:"message"`
 	Mode            protocol.FollowupMode `json:"mode,omitempty"`
+	IdempotencyKey  string                `json:"idempotencyKey,omitempty"`
 }
 
 type runnerDelegateReadRequest struct {
@@ -596,7 +599,20 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MODE", "mode must be queue or steer")
 			return
 		}
-		resp, status, code, err := s.followupTaskWithRunnerGuard(
+		idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if idemKey == "" {
+			idemKey = strings.TrimSpace(req.IdempotencyKey)
+		}
+		var sendIdemp *store.PAActionIdempotencySpec
+		if idemKey != "" {
+			paramSum := sha256.Sum256([]byte(childTaskID + "\x00" + string(mode) + "\x00" + strings.TrimSpace(req.Message)))
+			sendIdemp = &store.PAActionIdempotencySpec{
+				Key:       "delegate_send:" + runnerMachineID + ":" + strings.TrimSpace(req.ParentTaskID) + ":" + idemKey,
+				Action:    "delegate_send",
+				ParamHash: hex.EncodeToString(paramSum[:]),
+			}
+		}
+		resp, replayed, status, code, err := s.followupTaskWithRunnerGuard(
 			r.Context(),
 			childTaskID,
 			protocol.FollowupTaskRequest{
@@ -609,6 +625,7 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 				"delegatedFromTaskId": strings.TrimSpace(req.ParentTaskID),
 				"delegatedRelation":   relation,
 			},
+			sendIdemp,
 			guard,
 			&store.RecordDelegationSentParams{
 				SenderTaskID:    strings.TrimSpace(req.ParentTaskID),
@@ -623,6 +640,24 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			writeAPIError(w, status, code, err.Error())
 			return
+		}
+		if replayed != nil {
+			resp = protocol.FollowupTaskResponse{Mode: mode}
+			if taskSummary, tErr := s.store.GetTask(r.Context(), childTaskID); tErr == nil {
+				resp.Task = taskSummary
+			}
+			if inpID, _ := replayed.Data["inputId"].(string); strings.TrimSpace(inpID) != "" {
+				resp.PendingInputID = strings.TrimSpace(inpID)
+				if pi, pErr := s.store.GetPendingInput(r.Context(), childTaskID, resp.PendingInputID); pErr == nil {
+					resp.PendingInput = &pi
+				}
+			}
+			if attID, _ := replayed.Data["attemptId"].(string); strings.TrimSpace(attID) != "" {
+				if attRec, aErr := s.store.GetAttemptRecord(r.Context(), strings.TrimSpace(attID)); aErr == nil {
+					v := attRec.AttemptView
+					resp.Attempt = &v
+				}
+			}
 		}
 		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, status, req.ParentTaskID, req.ParentAttemptID, resp)
 		return

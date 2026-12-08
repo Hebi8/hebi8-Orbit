@@ -168,6 +168,7 @@ type busReadMessagesRequest struct {
 	IncludeRead bool   `json:"include_read,omitempty"`
 	Peek        bool   `json:"peek,omitempty"`
 	AfterSeq    int64  `json:"after_seq,omitempty"`
+	MsgID       string `json:"msg_id,omitempty"`
 }
 
 type busReadMessagesResponse struct {
@@ -181,11 +182,13 @@ type busAckMessagesRequest struct {
 	MailboxID       string   `json:"mailbox_id"`
 	MsgIDs          []string `json:"msg_ids,omitempty"`
 	IdempotencyKeys []string `json:"idempotency_keys,omitempty"`
+	SuppressWake    bool     `json:"suppress_wake,omitempty"`
 }
 
 type busAckMessagesResponse struct {
 	MarkedRead     int `json:"marked_read"`
 	SkippedTickets int `json:"skipped_tickets"`
+	Suppressed     int `json:"suppressed,omitempty"`
 }
 
 type busHookCheckResponse struct {
@@ -253,6 +256,7 @@ type busIngestEventRequest struct {
 	Severity       string          `json:"severity,omitempty"`
 	Payload        json.RawMessage `json:"payload,omitempty"`
 	PublishedAt    int64           `json:"published_at,omitempty"`
+	SuppressWake   bool            `json:"suppress_wake,omitempty"`
 	ToMailboxID    string          `json:"to_mailbox_id,omitempty"`
 	FromMailboxID  string          `json:"from_mailbox_id,omitempty"`
 	ReplyToMsgID   string          `json:"reply_to_msg_id,omitempty"`
@@ -350,6 +354,7 @@ type busAckWakeRequest struct {
 	ConsumeItems     bool     `json:"consume_items,omitempty"`
 	ConsumedMsgIDs   []string `json:"consumed_msg_ids,omitempty"`
 	ConsumedFeedSeqs []int64  `json:"consumed_feed_seqs,omitempty"`
+	RequeueRemaining bool     `json:"requeue_remaining,omitempty"`
 }
 
 type busNackWakeRequest struct {
@@ -358,6 +363,7 @@ type busNackWakeRequest struct {
 	LeaseSeq     int64  `json:"lease_seq"`
 	Error        string `json:"error,omitempty"`
 	RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
+	DeferOnly    bool   `json:"defer_only,omitempty"`
 }
 
 type busNackWakeResponse struct {
@@ -428,6 +434,8 @@ type BusBridge struct {
 
 	presenceRemindedMu        sync.Mutex
 	presenceRemindedByAttempt map[string]int64
+	presenceRemindedBySession map[string]int64
+	attemptSessionKey         map[string]string
 }
 
 func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
@@ -437,28 +445,89 @@ func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
 		taskMailboxLocks:          map[string]*sync.Mutex{},
 		taskSyncLocks:             map[string]*sync.Mutex{},
 		presenceRemindedByAttempt: map[string]int64{},
+		presenceRemindedBySession: map[string]int64{},
+		attemptSessionKey:         map[string]string{},
 	}
 }
 
-func (b *BusBridge) markPresenceReminded(attemptID string, updatedAt int64) {
+func sessionPresenceKey(wbSessionID, taskID string) string {
+	if s := strings.TrimSpace(wbSessionID); s != "" {
+		return "ses:" + s
+	}
+	if t := strings.TrimSpace(taskID); t != "" {
+		return "task:" + t
+	}
+	return ""
+}
+
+func (b *BusBridge) hasSessionSeenPresence(wbSessionID, taskID string, updatedAt int64) bool {
+	if b == nil {
+		return false
+	}
+	key := sessionPresenceKey(wbSessionID, taskID)
+	if key == "" {
+		return false
+	}
+	watermark := updatedAt
+	if watermark <= 0 {
+		watermark = 1
+	}
+	b.presenceRemindedMu.Lock()
+	defer b.presenceRemindedMu.Unlock()
+	return b.presenceRemindedBySession[key] >= watermark
+}
+
+func (b *BusBridge) bindAttemptSession(attemptID, wbSessionID, taskID string) {
 	if b == nil {
 		return
 	}
 	attemptID = strings.TrimSpace(attemptID)
-	if attemptID == "" || updatedAt <= 0 {
+	key := sessionPresenceKey(wbSessionID, taskID)
+	if attemptID == "" || key == "" {
 		return
 	}
 	b.presenceRemindedMu.Lock()
-	if b.presenceRemindedByAttempt == nil {
-		b.presenceRemindedByAttempt = map[string]int64{}
+	if b.attemptSessionKey == nil || len(b.attemptSessionKey) > 2048 {
+		b.attemptSessionKey = map[string]string{}
 	}
-	if len(b.presenceRemindedByAttempt) > 2048 {
-		b.presenceRemindedByAttempt = map[string]int64{}
+	b.attemptSessionKey[attemptID] = key
+	b.presenceRemindedMu.Unlock()
+}
+
+func (b *BusBridge) markSessionPresenceReminded(wbSessionID, taskID, attemptID string, updatedAt int64) {
+	if b == nil || updatedAt <= 0 {
+		return
 	}
-	if updatedAt > b.presenceRemindedByAttempt[attemptID] {
-		b.presenceRemindedByAttempt[attemptID] = updatedAt
+	key := sessionPresenceKey(wbSessionID, taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	b.presenceRemindedMu.Lock()
+	if key != "" {
+		if b.presenceRemindedBySession == nil || len(b.presenceRemindedBySession) > 2048 {
+			b.presenceRemindedBySession = map[string]int64{}
+		}
+		if updatedAt > b.presenceRemindedBySession[key] {
+			b.presenceRemindedBySession[key] = updatedAt
+		}
+		if attemptID != "" {
+			if b.attemptSessionKey == nil || len(b.attemptSessionKey) > 2048 {
+				b.attemptSessionKey = map[string]string{}
+			}
+			b.attemptSessionKey[attemptID] = key
+		}
+	}
+	if attemptID != "" {
+		if b.presenceRemindedByAttempt == nil || len(b.presenceRemindedByAttempt) > 2048 {
+			b.presenceRemindedByAttempt = map[string]int64{}
+		}
+		if updatedAt > b.presenceRemindedByAttempt[attemptID] {
+			b.presenceRemindedByAttempt[attemptID] = updatedAt
+		}
 	}
 	b.presenceRemindedMu.Unlock()
+}
+
+func (b *BusBridge) markPresenceReminded(attemptID string, updatedAt int64) {
+	b.markSessionPresenceReminded("", "", attemptID, updatedAt)
 }
 
 func (b *BusBridge) claimPresenceReminder(attemptID string, p protocol.WorkspacePresence) (string, bool) {
@@ -489,6 +558,14 @@ func (b *BusBridge) claimPresenceReminder(attemptID string, p protocol.Workspace
 		watermark = 1
 	}
 	b.presenceRemindedByAttempt[attemptID] = watermark
+	if key := b.attemptSessionKey[attemptID]; key != "" {
+		if b.presenceRemindedBySession == nil || len(b.presenceRemindedBySession) > 2048 {
+			b.presenceRemindedBySession = map[string]int64{}
+		}
+		if watermark > b.presenceRemindedBySession[key] {
+			b.presenceRemindedBySession[key] = watermark
+		}
+	}
 	return line, true
 }
 
@@ -1191,12 +1268,13 @@ func (b *BusBridge) Say(ctx context.Context, req busSayRequest) (busSayResponse,
 	return resp, err
 }
 
-func (b *BusBridge) ReadMessages(ctx context.Context, mailboxID string, limit int, includeRead bool) (busReadMessagesResponse, error) {
+func (b *BusBridge) ReadMessages(ctx context.Context, mailboxID string, limit int, includeRead bool, msgID string) (busReadMessagesResponse, error) {
 	var resp busReadMessagesResponse
 	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/read", busReadMessagesRequest{
 		MailboxID:   mailboxID,
 		Limit:       limit,
 		IncludeRead: includeRead,
+		MsgID:       strings.TrimSpace(msgID),
 	}, &resp)
 	return resp, err
 }
@@ -1225,6 +1303,19 @@ func (b *BusBridge) AckMessages(ctx context.Context, mailboxID string, msgIDs, i
 		MailboxID:       mailboxID,
 		MsgIDs:          msgIDs,
 		IdempotencyKeys: idemKeys,
+	}, &resp)
+	return resp, err
+}
+
+func (b *BusBridge) SuppressMessagesWake(ctx context.Context, mailboxID string, msgIDs []string) (busAckMessagesResponse, error) {
+	var resp busAckMessagesResponse
+	if len(msgIDs) == 0 {
+		return resp, nil
+	}
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/ack", busAckMessagesRequest{
+		MailboxID:    mailboxID,
+		MsgIDs:       msgIDs,
+		SuppressWake: true,
 	}, &resp)
 	return resp, err
 }
@@ -1274,6 +1365,25 @@ func (b *BusBridge) AckWake(ctx context.Context, ticketID, leaseOwner string, le
 	}, nil)
 }
 
+func (b *BusBridge) AckWakeSubset(
+	ctx context.Context,
+	ticketID, leaseOwner string,
+	leaseSeq int64,
+	consumedMsgIDs []string,
+	consumedFeedSeqs []int64,
+	requeueRemaining bool,
+) error {
+	return b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/ack", busAckWakeRequest{
+		TicketID:         ticketID,
+		LeaseOwner:       leaseOwner,
+		LeaseSeq:         leaseSeq,
+		ConsumeItems:     false,
+		ConsumedMsgIDs:   consumedMsgIDs,
+		ConsumedFeedSeqs: consumedFeedSeqs,
+		RequeueRemaining: requeueRemaining,
+	}, nil)
+}
+
 func (b *BusBridge) NackWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64, errMsg string, retryAfterMs int64) (busWakeTicket, error) {
 	var resp busNackWakeResponse
 	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/nack", busNackWakeRequest{
@@ -1282,6 +1392,19 @@ func (b *BusBridge) NackWake(ctx context.Context, ticketID, leaseOwner string, l
 		LeaseSeq:     leaseSeq,
 		Error:        errMsg,
 		RetryAfterMs: retryAfterMs,
+	}, &resp)
+	return resp.Ticket, err
+}
+
+func (b *BusBridge) DeferWake(ctx context.Context, ticketID, leaseOwner string, leaseSeq int64, reason string, retryAfterMs int64) (busWakeTicket, error) {
+	var resp busNackWakeResponse
+	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/wake/nack", busNackWakeRequest{
+		TicketID:     ticketID,
+		LeaseOwner:   leaseOwner,
+		LeaseSeq:     leaseSeq,
+		Error:        reason,
+		RetryAfterMs: retryAfterMs,
+		DeferOnly:    true,
 	}, &resp)
 	return resp.Ticket, err
 }
@@ -1592,6 +1715,9 @@ func (s *Server) mirrorPendingInputToBusWithKey(ctx context.Context, task protoc
 	if strings.TrimSpace(liveTask.ActiveAttemptID) == "" {
 		return
 	}
+	if eligible, eErr := s.store.IsPendingInputBusMirrorEligible(mCtx, task.TaskID, pi.InputID); eErr != nil || !eligible {
+		return
+	}
 
 	fromMailbox := "user"
 	var env busMessageEnvelope
@@ -1689,12 +1815,17 @@ func (s *Server) ackPendingInputMirrorAsync(taskID, inputID string) {
 }
 
 // refreshPendingInputMirror replaces any stale busd mirror for pi.InputID with an up-to-date
-// mirror containing the newly edited body (if taskID still has an active attempt).
+// mirror containing the newly edited body (if taskID still has an active attempt AND pi remains
+// eligible for bus mirroring without route/adapter/config/refTasks overrides).
 func (s *Server) refreshPendingInputMirror(ctx context.Context, taskID string, pi protocol.PendingInput, actorKind protocol.ActorKind, actorID string) {
 	if !s.bus.Enabled() || pi.Kind != protocol.PendingInputFollowup {
 		return
 	}
 	s.ackPendingInputMirror(ctx, taskID, pi.InputID)
+	eligible, eErr := s.store.IsPendingInputBusMirrorEligible(ctx, taskID, pi.InputID)
+	if eErr != nil || !eligible {
+		return
+	}
 	if task, err := s.store.GetTask(ctx, taskID); err == nil && strings.TrimSpace(task.ActiveAttemptID) != "" {
 		idemKey := fmt.Sprintf("pending_input:%s:v%d", pi.InputID, pi.UpdatedAt)
 		s.mirrorPendingInputToBusWithKey(ctx, task, pi, actorKind, actorID, idemKey)
@@ -1800,12 +1931,16 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	defer unlockMailbox()
 
 	// Crash-recovery idempotency guard: if this ticket was already durably committed to Orbit Store
-	// before a prior crash (prior to AckWake), finalize AckWake(consume_items=true) without double delivery.
-	if delivered, dErr := b.server.store.HasBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
+	// before a prior crash (prior to AckWake), replay the exact saved consumed subset without double delivery.
+	if receipt, delivered, dErr := b.server.store.GetBusWakeReceipt(ctx, tk.TicketID); dErr != nil {
 		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, dErr.Error(), 3000)
 		return
 	} else if delivered {
-		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+		if receipt.HasExplicitSet {
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, receipt.ConsumedMsgIDs, receipt.ConsumedFeedSeqs, receipt.RequeueRemaining)
+		} else {
+			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+		}
 		return
 	}
 
@@ -1836,14 +1971,23 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		return
 	}
 
-	// Hop-TTL physical circuit breaker: block any automatic agent chain reaching auto_hop_count >= 5.
+	// Classify ticket messages:
+	// - terminal pending_input:* mirrors -> cleanupMsgIDs (mark read on ack)
+	// - non-terminal pending_input:* mirrors / already no_wake messages -> skip without consuming
+	// - Hop-TTL >= maxAutoWakeHops -> blockedMsgs (suppress_wake=true while keeping state='unread')
+	// - remaining direct messages -> allowedMsgs
 	allowedMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
 	blockedMsgs := make([]busDirectMessage, 0)
-	maxAllowedHop := 0
-	hasHumanMsg := false
-	traceID := ""
+	cleanupMsgIDs := make([]string, 0)
+	msgByID := make(map[string]busDirectMessage, len(inspected.Messages))
 	for _, m := range inspected.Messages {
-		if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
+		if pendingID := extractPendingInputIDFromMeta(m.Meta); pendingID != "" {
+			if _, terminal, _, pErr := b.server.store.InspectPendingInputForHook(ctx, taskID, pendingID, ""); pErr == nil && terminal {
+				cleanupMsgIDs = append(cleanupMsgIDs, m.MsgID)
+			}
+			continue
+		}
+		if isNoWakeMetaRaw(m.Meta) {
 			continue
 		}
 		env, hasEnv := parseBusMessageEnvelope(m.Meta)
@@ -1852,16 +1996,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			continue
 		}
 		allowedMsgs = append(allowedMsgs, m)
-		if hasEnv {
-			if env.Tier == "human" || env.AutoHopCount == 0 {
-				hasHumanMsg = true
-			} else if env.AutoHopCount > maxAllowedHop {
-				maxAllowedHop = env.AutoHopCount
-			}
-			if strings.TrimSpace(env.TraceID) != "" {
-				traceID = strings.TrimSpace(env.TraceID)
-			}
-		}
+		msgByID[m.MsgID] = m
 	}
 	if len(blockedMsgs) > 0 {
 		senders := make([]string, 0, len(blockedMsgs))
@@ -1896,46 +2031,89 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		}); aErr == nil {
 			b.server.broker.Broadcast(ev)
 		}
-		if len(allowedMsgs) == 0 && len(inspected.FeedItems) == 0 {
-			// Physically block wakeup without calling followupTaskWithTrigger.
-			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+		// Mark blocked messages no_wake=true while keeping state='unread' so humans or manual
+		// bus_read can inspect them, yet subsequent running->idle never re-tickets them in a loop.
+		if _, sErr := b.SuppressMessagesWake(ctx, tk.MailboxID, blockedIDs); sErr != nil {
+			b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, sErr.Error(), 3000)
 			return
 		}
-		inspected.Messages = allowedMsgs
+		if len(allowedMsgs) == 0 && len(inspected.FeedItems) == 0 {
+			// Physically block wakeup without calling followupTaskWithTrigger; only ack terminal pending_input cleanup IDs.
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cleanupMsgIDs, nil, false)
+			return
+		}
 	}
+	inspected.Messages = allowedMsgs
 
-	prompt, hasContent := b.buildWakePromptReadOnly(tk, inspected)
-	if !hasContent {
-		// All items referenced by this ticket (including timer MsgIDs already read by an active turn,
-		// or pending_input:* mirrors / no_wake messages) require no wake.
-		_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+	built := b.buildWakePromptReadOnly(tk, inspected)
+	if !built.HasContent {
+		// All items referenced by this ticket require no wake; only mark terminal pending_input cleanup IDs read.
+		_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cleanupMsgIDs, nil, false)
 		return
 	}
 
 	// If an active attempt just started on this task while the wake ticket was in flight,
-	// do NOT enqueue a redundant followup (which could double-deliver if the active attempt
-	// reads the same direct message via bus_read). Sync presence="running" and NackWake so
-	// the running attempt can consume via bus_read or turn-end presence sync will re-evaluate.
+	// sync presence="running" and defer (defer_only=true, NEVER incrementing attempts or dead-lettering).
 	if strings.TrimSpace(task.ActiveAttemptID) != "" {
 		b.SyncTaskFromStore(ctx, taskID)
-		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, "task has active attempt", 3000)
+		_, _ = b.DeferWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, "task has active attempt", 3000)
 		return
 	}
 
-	// Pre-check verification barrier before delivering.
+	// Pre-check verification barrier before delivering; defer cleanly without burning DLQ attempts.
 	if needsVerify, vErr := b.server.store.TaskNeedsVerification(ctx, taskID); vErr == nil && needsVerify {
-		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, "task requires verification before wakeup", 10000)
+		_, _ = b.DeferWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, "task requires verification before wakeup", 10000)
 		return
 	}
 
+	// Compute Hop-TTL & trace lineage strictly from messages actually included in this prompt.
+	maxAllowedHop := 0
+	hasHumanMsg := false
+	traceID := ""
+	for _, mid := range built.IncludedMsgIDs {
+		m, ok := msgByID[mid]
+		if !ok {
+			continue
+		}
+		if env, hasEnv := parseBusMessageEnvelope(m.Meta); hasEnv {
+			if env.Tier == "human" || env.AutoHopCount == 0 {
+				hasHumanMsg = true
+			} else if env.AutoHopCount > maxAllowedHop {
+				maxAllowedHop = env.AutoHopCount
+			}
+			if strings.TrimSpace(env.TraceID) != "" {
+				traceID = strings.TrimSpace(env.TraceID)
+			}
+		}
+	}
 	nextHop := maxAllowedHop
 	if hasHumanMsg {
 		nextHop = 0
 	}
+
+	consumedMsgIDs := make([]string, 0, len(built.IncludedMsgIDs)+len(cleanupMsgIDs))
+	seenConsumed := make(map[string]struct{}, len(built.IncludedMsgIDs)+len(cleanupMsgIDs))
+	for _, id := range built.IncludedMsgIDs {
+		if _, dup := seenConsumed[id]; !dup {
+			seenConsumed[id] = struct{}{}
+			consumedMsgIDs = append(consumedMsgIDs, id)
+		}
+	}
+	for _, id := range cleanupMsgIDs {
+		if _, dup := seenConsumed[id]; !dup {
+			seenConsumed[id] = struct{}{}
+			consumedMsgIDs = append(consumedMsgIDs, id)
+		}
+	}
+
 	extraPayload := map[string]any{
-		"busWakeTicketId":     tk.TicketID,
-		"busWakeReason":       tk.Reason,
-		"busWakeAutoHopCount": nextHop,
+		"busWakeTicketId":         tk.TicketID,
+		"busWakeReason":           tk.Reason,
+		"busWakeAutoHopCount":     nextHop,
+		"busWakeConsumedMsgIds":   consumedMsgIDs,
+		"busWakeConsumedFeedSeqs": built.IncludedFeedSeqs,
+		"busWakeHasExplicitSet":   true,
+		"busWakeRequeueRemaining": built.HasOverflow,
 	}
 	if traceID != "" {
 		extraPayload["busWakeTraceId"] = traceID
@@ -1945,7 +2123,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		ctx,
 		taskID,
 		protocol.FollowupTaskRequest{
-			Message: prompt,
+			Message: built.Prompt,
 			Mode:    protocol.FollowupModeQueue,
 		},
 		protocol.TriggerFollowup,
@@ -1960,35 +2138,44 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
 			return
 		}
-		retryMs := int64(5000)
 		if code == "ERR_VERIFICATION_REQUIRED" {
-			retryMs = 10000
+			_, _ = b.DeferWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, fErr.Error(), 10000)
+			return
 		}
 		// Direct messages remain unread and feed cursors/consumed items remain untouched on NackWake!
-		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, fErr.Error(), retryMs)
+		b.nackWakeWithAlert(ctx, taskID, tk, leaseOwner, fErr.Error(), 5000)
 		return
 	}
 
 	// Only AFTER followupTaskWithTrigger has durably committed to Orbit Store:
-	// atomically ack the ticket AND mark its msg_ids read + record/advance its feed_seqs.
-	_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, true)
+	// atomically ack the ticket AND consume ONLY the exact subset included in this prompt
+	// (plus terminal pending_input cleanup IDs), requeuing any 8000-rune overflow tail cleanly.
+	_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, consumedMsgIDs, built.IncludedFeedSeqs, built.HasOverflow)
+}
+
+type wakePromptBuildResult struct {
+	Prompt           string
+	IncludedMsgIDs   []string
+	IncludedFeedSeqs []int64
+	HasOverflow      bool
+	HasContent       bool
 }
 
 func formatClaimCheckTrailer(msgID string, totalRunes int, pointer string) string {
 	if strings.TrimSpace(pointer) != "" {
-		return fmt.Sprintf("[Claim Check · 原文共 %d 字未丢失: 调 bus_read(include_read=true) 查看 msg_id=%s，关联指针=%s]", totalRunes, msgID, strings.TrimSpace(pointer))
+		return fmt.Sprintf("[Claim Check · 原文共 %d 字未丢失: 调 bus_read(msg_id=%q) 取回全文，关联指针=%s]", totalRunes, msgID, strings.TrimSpace(pointer))
 	}
-	return fmt.Sprintf("[Claim Check · 原文共 %d 字未丢失: 调 bus_read(include_read=true) 查看 msg_id=%s]", totalRunes, msgID)
+	return fmt.Sprintf("[Claim Check · 原文共 %d 字未丢失: 调 bus_read(msg_id=%q) 取回全文]", totalRunes, msgID)
 }
 
 func (b *BusBridge) buildWakePromptReadOnly(
 	tk busWakeTicket,
 	inspected busInspectWakeResponse,
-) (prompt string, hasContent bool) {
+) wakePromptBuildResult {
 	validMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
 	for _, m := range inspected.Messages {
 		// pending_input:* mirrors exist solely so a RUNNING turn can discover queued user
-		// inputs via hook-check/bus_read; no_wake messages are silent broadcasts.
+		// inputs via hook-check/bus_read; no_wake messages are silent broadcasts or Hop-TTL suppressed.
 		// Never wake a task from either.
 		if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
 			continue
@@ -2002,9 +2189,11 @@ func (b *BusBridge) buildWakePromptReadOnly(
 		// direct message was already read mid-turn, or tickets containing only pending_input mirrors),
 		// NEVER fall back to tk.Summary.
 		if len(tk.MsgIDs) > 0 || len(tk.FeedSeqs) > 0 || strings.TrimSpace(tk.Summary) == "" {
-			return "", false
+			return wakePromptBuildResult{}
 		}
 	}
+
+	const overflowNoticeReserve = 120
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[Bus Wakeup · %s]", tk.Reason)
@@ -2013,6 +2202,12 @@ func (b *BusBridge) buildWakePromptReadOnly(
 	}
 	sb.WriteString("\n")
 	usedRunes := len([]rune(sb.String()))
+
+	var (
+		includedMsgIDs   []string
+		includedFeedSeqs []int64
+		hasOverflow      bool
+	)
 
 	if len(validMsgs) > 0 {
 		sectionHdr := "\nDirect messages:\n"
@@ -2030,7 +2225,7 @@ func (b *BusBridge) buildWakePromptReadOnly(
 			bodyRunes := []rune(fullBody)
 			totalBodyRunes := len(bodyRunes)
 
-			// Reserve enough budget so any remaining messages still get their compact Claim Check line.
+			// Reserve budget so subsequent messages still get compact Claim Check entries.
 			remainingCount := len(validMsgs) - idx - 1
 			reserve := remainingCount * 220
 			if len(feedItems) > 0 {
@@ -2055,41 +2250,106 @@ func (b *BusBridge) buildWakePromptReadOnly(
 					entry = fmt.Sprintf("%s%s\n", prefix, fullBody)
 				}
 			} else if inlineCap >= 120 {
+				if inlineCap > totalBodyRunes {
+					inlineCap = totalBodyRunes
+				}
 				preview := string(bodyRunes[:inlineCap])
 				entry = fmt.Sprintf("%s%s…\n  %s\n", prefix, strings.TrimSpace(preview), claimTrailer)
 			} else {
-				// Tight ticket budget: still emit full structured Claim Check without silently dropping the message.
 				entry = fmt.Sprintf("%s%s\n", prefix, claimTrailer)
 			}
+			entryRunes := len([]rune(entry))
+
+			tailReserve := 0
+			if remainingCount > 0 || len(feedItems) > 0 {
+				tailReserve = overflowNoticeReserve
+			}
+			if usedRunes+entryRunes > maxWakeTicketTotalRunes-tailReserve {
+				compactEntry := fmt.Sprintf("%s%s\n", prefix, claimTrailer)
+				compactRunes := len([]rune(compactEntry))
+				if compactRunes < entryRunes && usedRunes+compactRunes <= maxWakeTicketTotalRunes-tailReserve {
+					entry = compactEntry
+					entryRunes = compactRunes
+				} else if len(includedMsgIDs) == 0 {
+					shortPrefix := fmt.Sprintf("- from %s%s (msg_id=%s): ", truncateBusPreview(fromLabel, 48), prioTag, m.MsgID)
+					shortTrailer := formatClaimCheckTrailer(m.MsgID, totalBodyRunes, truncateBusPreview(pointer, 96))
+					entry = fmt.Sprintf("%s%s\n", shortPrefix, shortTrailer)
+					entryRunes = len([]rune(entry))
+				} else {
+					// Budget exhausted: stop here and leave remaining validMsgs unconsumed for the next wake ticket!
+					hasOverflow = true
+					notice := fmt.Sprintf("- [另有 %d 条未读消息超出本次预算，将由下一张唤醒票继续投递或调 bus_read 查看]\n", len(validMsgs)-idx)
+					if usedRunes+len([]rune(notice)) <= maxWakeTicketTotalRunes {
+						sb.WriteString(notice)
+						usedRunes += len([]rune(notice))
+					}
+					break
+				}
+			}
 			sb.WriteString(entry)
-			usedRunes += len([]rune(entry))
+			usedRunes += entryRunes
+			includedMsgIDs = append(includedMsgIDs, m.MsgID)
 		}
 	}
 
 	if len(feedItems) > 0 {
 		sectionHdr := "\nSubscribed feed alerts:\n"
-		if usedRunes+len([]rune(sectionHdr))+80 <= maxWakeTicketTotalRunes {
-			sb.WriteString(sectionHdr)
-			usedRunes += len([]rune(sectionHdr))
-			for idx, item := range feedItems {
-				var lineSB strings.Builder
-				fmt.Fprintf(&lineSB, "- [%s][%s] %s", item.TopicID, item.Severity, strings.TrimSpace(item.Title))
-				if sum := strings.TrimSpace(item.Summary); sum != "" {
-					fmt.Fprintf(&lineSB, " — %s", truncateBusPreview(sum, 240))
-				}
-				if u := strings.TrimSpace(item.URL); u != "" {
-					fmt.Fprintf(&lineSB, " (%s)", u)
-				}
-				lineSB.WriteString("\n")
-				line := lineSB.String()
-				lineRunes := len([]rune(line))
-				if usedRunes+lineRunes > maxWakeTicketTotalRunes-120 {
-					fmt.Fprintf(&sb, "- [Claim Check · 另有 %d 条订阅动态未内联: 调 bus_news 查看]\n", len(feedItems)-idx)
-					break
-				}
-				sb.WriteString(line)
-				usedRunes += lineRunes
+		hdrRunes := len([]rune(sectionHdr))
+		sectionWritten := false
+		for idx, item := range feedItems {
+			var lineSB strings.Builder
+			fmt.Fprintf(&lineSB, "- [%s][%s] %s", item.TopicID, item.Severity, strings.TrimSpace(item.Title))
+			if sum := strings.TrimSpace(item.Summary); sum != "" {
+				fmt.Fprintf(&lineSB, " — %s", truncateBusPreview(sum, 240))
 			}
+			if u := strings.TrimSpace(item.URL); u != "" {
+				fmt.Fprintf(&lineSB, " (%s)", u)
+			}
+			lineSB.WriteString("\n")
+			line := lineSB.String()
+			lineRunes := len([]rune(line))
+
+			needHdr := 0
+			if !sectionWritten {
+				needHdr = hdrRunes
+			}
+			tailReserve := 0
+			if idx < len(feedItems)-1 {
+				tailReserve = overflowNoticeReserve
+			}
+			if usedRunes+needHdr+lineRunes > maxWakeTicketTotalRunes-tailReserve {
+				if len(includedMsgIDs) == 0 && len(includedFeedSeqs) == 0 {
+					shortLine := fmt.Sprintf("- [%s][%s] %s\n", item.TopicID, item.Severity, truncateBusPreview(strings.TrimSpace(item.Title), 120))
+					if !sectionWritten {
+						sb.WriteString(sectionHdr)
+						usedRunes += hdrRunes
+						sectionWritten = true
+					}
+					sb.WriteString(shortLine)
+					usedRunes += len([]rune(shortLine))
+					includedFeedSeqs = append(includedFeedSeqs, item.ItemSeq)
+					continue
+				}
+				hasOverflow = true
+				notice := fmt.Sprintf("- [Claim Check · 另有 %d 条订阅动态超出预算，将由下一张票投递或调 bus_news 查看]\n", len(feedItems)-idx)
+				if sectionWritten && usedRunes+len([]rune(notice)) <= maxWakeTicketTotalRunes {
+					sb.WriteString(notice)
+					usedRunes += len([]rune(notice))
+				} else if !sectionWritten && usedRunes+hdrRunes+len([]rune(notice)) <= maxWakeTicketTotalRunes {
+					sb.WriteString(sectionHdr)
+					sb.WriteString(notice)
+					usedRunes += hdrRunes + len([]rune(notice))
+				}
+				break
+			}
+			if !sectionWritten {
+				sb.WriteString(sectionHdr)
+				usedRunes += hdrRunes
+				sectionWritten = true
+			}
+			sb.WriteString(line)
+			usedRunes += lineRunes
+			includedFeedSeqs = append(includedFeedSeqs, item.ItemSeq)
 		}
 	}
 
@@ -2099,10 +2359,15 @@ func (b *BusBridge) buildWakePromptReadOnly(
 
 	out := strings.TrimSpace(sb.String())
 	if r := []rune(out); len(r) > maxWakeTicketTotalRunes {
-		// Hard invariant safety net: never exceed maxWakeTicketTotalRunes.
 		out = string(r[:maxWakeTicketTotalRunes])
 	}
-	return out, true
+	return wakePromptBuildResult{
+		Prompt:           out,
+		IncludedMsgIDs:   includedMsgIDs,
+		IncludedFeedSeqs: includedFeedSeqs,
+		HasOverflow:      hasOverflow,
+		HasContent:       true,
+	}
 }
 
 func extractPendingInputIDFromMeta(raw json.RawMessage) string {

@@ -88,6 +88,7 @@ func (s *Server) decorateAttemptPrompt(
 }
 
 // decorateAttemptPromptForAttempt decorates the prompt for an attempt, injecting:
+// - A compact single-line Owner Presence notice when non-online and not yet seen by this session;
 // - The deterministic 6-section Hebi8 Fold-Rollover opening on the first fresh-session turn after a fold;
 // - Otherwise the standard workspace snapshot on the very first Hebi8 turn (attemptNo == 1);
 // - Plus any explicitly referenced conversations.
@@ -97,14 +98,41 @@ func (s *Server) decorateAttemptPromptForAttempt(
 	rawPrompt string,
 	refs []protocol.ReferencedTaskMeta,
 ) (string, error) {
+	prompt, _, _, err := s.decorateAttemptPromptWithMeta(ctx, att, rawPrompt, refs)
+	return prompt, err
+}
+
+func (s *Server) decorateAttemptPromptWithMeta(
+	ctx context.Context,
+	att store.AttemptRecord,
+	rawPrompt string,
+	refs []protocol.ReferencedTaskMeta,
+) (string, int64, bool, error) {
 	var parts []string
+	var seenPresenceAt int64
+	hasHebi8Opening := false
+	if !att.TriggerKind.IsInternalRollover() {
+		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
+			if line := formatWorkspacePresenceLine(presence); line != "" {
+				wm := presence.UpdatedAt
+				if wm <= 0 {
+					wm = 1
+				}
+				seenPresenceAt = wm
+				if s.bus == nil || !s.bus.hasSessionSeenPresence(att.WBSessionID, att.TaskID, wm) {
+					parts = append(parts, line)
+				}
+			}
+		}
+	}
 	if att.ProjectID == protocol.PAProjectID {
 		opening, ok, err := s.buildHebi8FoldOpeningForAttempt(ctx, att)
 		if err != nil {
-			return "", err
+			return "", 0, false, err
 		}
 		if ok && opening != "" {
 			parts = append(parts, opening)
+			hasHebi8Opening = true
 		} else if att.AttemptNo == 1 {
 			if ws := s.buildPAWorkspaceSnapshot(ctx); ws != "" {
 				parts = append(parts, ws)
@@ -117,10 +145,10 @@ func (s *Server) decorateAttemptPromptForAttempt(
 		}
 	}
 	if len(parts) == 0 {
-		return rawPrompt, nil
+		return rawPrompt, seenPresenceAt, hasHebi8Opening, nil
 	}
 	parts = append(parts, rawPrompt)
-	return strings.Join(parts, "\n\n"), nil
+	return strings.Join(parts, "\n\n"), seenPresenceAt, hasHebi8Opening, nil
 }
 
 func (s *Server) buildPAWorkspaceSnapshot(ctx context.Context) string {

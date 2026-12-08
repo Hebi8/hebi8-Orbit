@@ -207,6 +207,7 @@ type PendingInputRoute struct {
 	ForceNewSession        bool                          `json:"forceNewSession,omitempty"`
 	PreserveWorktree       bool                          `json:"preserveWorktree,omitempty"`
 	RolloverFallbackHeader string                        `json:"rolloverFallbackHeader,omitempty"`
+	DisableBusMirror       bool                          `json:"disableBusMirror,omitempty"`
 	TriggerKind            protocol.TriggerKind          `json:"triggerKind,omitempty"`
 	ActorKind              protocol.ActorKind            `json:"actorKind,omitempty"`
 	ActorID                string                        `json:"actorId,omitempty"`
@@ -742,6 +743,7 @@ type SubmitFollowupParams struct {
 	RequiredResources      []string
 	Anchor            *protocol.ProjectAnchorConfig
 	AnchorCapability  string
+	DisableBusMirror  bool
 	VerifiedSite      bool
 	VerifiedAttemptID string
 	LeaseTTLMs        int64
@@ -825,6 +827,14 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		}
 
 		busWakeTicketID := stringField(p.PayloadExtra, "busWakeTicketId")
+		busWakeReceipt := BusWakeReceipt{
+			TicketID:         busWakeTicketID,
+			TaskID:           p.TaskID,
+			ConsumedMsgIDs:   extractStringSlice(p.PayloadExtra, "busWakeConsumedMsgIds"),
+			ConsumedFeedSeqs: extractInt64Slice(p.PayloadExtra, "busWakeConsumedFeedSeqs"),
+			HasExplicitSet:   boolField(p.PayloadExtra, "busWakeHasExplicitSet"),
+			RequeueRemaining: boolField(p.PayloadExtra, "busWakeRequeueRemaining"),
+		}
 		if busWakeTicketID != "" {
 			if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, busWakeTicketID); wErr != nil {
 				return wErr
@@ -977,6 +987,10 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 
 		// User-visible payload holds prompt/mode/board metadata only; server-validated routing lives in route_json (NEW-1).
 		userPayload := sanitizeUserPendingPayload(p.PayloadExtra)
+		delete(userPayload, "busWakeConsumedMsgIds")
+		delete(userPayload, "busWakeConsumedFeedSeqs")
+		delete(userPayload, "busWakeHasExplicitSet")
+		delete(userPayload, "busWakeRequeueRemaining")
 		userPayload["prompt"] = p.Body
 		userPayload["mode"] = p.Mode
 
@@ -999,6 +1013,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			AnchorCapability:  p.AnchorCapability,
 			Anchor:            p.Anchor,
 			ForceNewSession:   p.Mode == protocol.FollowupModeForkNewSession,
+			DisableBusMirror:  p.DisableBusMirror,
 			TriggerKind:       p.TriggerKind,
 			ActorKind:         p.ActorKind,
 			ActorID:           p.ActorID,
@@ -1240,7 +1255,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 							return err
 						}
 					}
-					if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, "", now); err != nil {
+					if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
 						return err
 					}
 					return nil
@@ -1323,7 +1338,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						return err
 					}
 				}
-				if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, "", now); err != nil {
+				if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
 					return err
 				}
 				return nil
@@ -1441,7 +1456,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						return err
 					}
 				}
-				if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, "", now); err != nil {
+				if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
 					return err
 				}
 				return nil
@@ -1556,7 +1571,8 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				return err
 			}
 		}
-		if err := saveBusWakeReceiptTx(ctx, tx, busWakeTicketID, p.TaskID, att.AttemptID, now); err != nil {
+		busWakeReceipt.AttemptID = att.AttemptID
+		if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
 			return err
 		}
 		return nil
@@ -3053,6 +3069,38 @@ func extractStringSlice(m map[string]any, key string) []string {
 		for _, item := range v {
 			if s, ok := item.(string); ok && s != "" {
 				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractInt64Slice(m map[string]any, key string) []int64 {
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []int64:
+		return v
+	case []int:
+		out := make([]int64, 0, len(v))
+		for _, n := range v {
+			out = append(out, int64(n))
+		}
+		return out
+	case []any:
+		out := make([]int64, 0, len(v))
+		for _, item := range v {
+			switch n := item.(type) {
+			case int64:
+				out = append(out, n)
+			case int:
+				out = append(out, int64(n))
+			case float64:
+				out = append(out, int64(n))
 			}
 		}
 		return out

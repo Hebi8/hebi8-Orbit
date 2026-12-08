@@ -221,13 +221,19 @@ func (s *Store) UpsertMailbox(ctx context.Context, req model.UpsertMailboxReques
 				resp.SkippedTickets = int(n)
 			}
 		} else if found && (prevPresence == model.PresenceRunning || prevPresence == model.PresenceDetached) && mb.Presence == model.PresenceIdle {
-			// Also uphold Invariant 1 if caller transitioned presence via UpsertMailbox.
+			// Also uphold Invariant 1 if caller transitioned presence via UpsertMailbox,
+			// and wake long-polling claimers if a pre-existing pending ticket (e.g. feed_alert)
+			// was held back while presence == 'running'.
 			ticket, err := ensureTurnEndUnreadWakeTx(ctx, tx, mb, now)
 			if err != nil {
 				return err
 			}
 			if ticket != nil {
 				notifyHosts = append(notifyHosts, mb.HostID)
+			} else if nextHost, hErr := nextPendingHeadHostTx(ctx, tx, mb.MailboxID); hErr != nil {
+				return hErr
+			} else if nextHost != "" {
+				notifyHosts = append(notifyHosts, nextHost)
 			}
 		}
 
@@ -291,6 +297,10 @@ func (s *Store) UpdatePresence(ctx context.Context, req model.UpdatePresenceRequ
 			if ticket != nil {
 				resp.WakeTicket = ticket
 				notifyHostID = mb.HostID
+			} else if nextHost, hErr := nextPendingHeadHostTx(ctx, tx, mb.MailboxID); hErr != nil {
+				return hErr
+			} else if nextHost != "" {
+				notifyHostID = nextHost
 			}
 		}
 

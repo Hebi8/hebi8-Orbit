@@ -257,12 +257,13 @@ func ToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "bus_read",
-			Description: "Read unread (or recent) direct messages addressed to this session mailbox, atomically marking returned unread messages as read and consuming any matching queued user follow-ups in-turn.",
+			Description: "Read unread (or recent) direct messages addressed to this session mailbox, or fetch one exact message by msg_id (for Claim Check full-body retrieval regardless of read state or 100-message window). Atomically marks returned unread messages as read and consumes any matching queued user follow-ups in-turn.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"limit":        map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)"},
 					"include_read": map[string]any{"type": "boolean", "description": "Include already-read recent messages (default false)"},
+					"msg_id":       map[string]any{"type": "string", "description": "Optional exact message ID to retrieve its complete body (bypasses read state and 100-message pagination window)"},
 				},
 			},
 		},
@@ -650,6 +651,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v, ok := boolArg(args, "include_read", "includeRead"); ok {
 			payload["include_read"] = v
+		}
+		if v := strArg(args, "msg_id", "msgId"); v != "" {
+			payload["msg_id"] = v
 		}
 
 	case "bus_news":

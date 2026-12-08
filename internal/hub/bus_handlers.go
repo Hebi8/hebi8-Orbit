@@ -165,7 +165,8 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 		return emptyResp, nil
 	}
 
-	latestFrom := formatBusSenderLabel(latest.FromMailboxID, latest.Meta)
+	latestFromID := latest.FromMailboxID
+	latestFromLabel := formatBusSenderLabel(latest.FromMailboxID, latest.Meta)
 	latestPreview := truncateBusPreview(latest.Body, 80)
 
 	if peek {
@@ -174,7 +175,7 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 			UnreadCount:    effectiveCount,
 			NewUnreadCount: newUnread,
 			UrgentCount:    urgentCount,
-			LatestFrom:     latestFrom,
+			LatestFrom:     latestFromID,
 			LatestPreview:  latestPreview,
 		}, nil
 	}
@@ -187,9 +188,9 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 	resp.NewUnreadCount = newUnread
 	resp.UrgentCount = urgentCount
 	if resp.ShouldRemind {
-		resp.LatestFrom = latestFrom
+		resp.LatestFrom = latestFromID
 		resp.LatestPreview = latestPreview
-		resp.Reminder = formatBusHookReminder(effectiveCount, urgentCount, latestFrom, latestPreview)
+		resp.Reminder = formatBusHookReminder(effectiveCount, urgentCount, latestFromLabel, latestPreview)
 	} else {
 		resp.LatestFrom = ""
 		resp.LatestPreview = ""
@@ -352,9 +353,6 @@ func (s *Server) verifyRunnerBusSpoolControl(ctx context.Context, runnerMachineI
 	if att.TaskID != callerTaskID || att.MachineID != runnerMachineID {
 		return http.StatusForbidden, "ERR_FORBIDDEN", errors.New("callerAttemptId does not match callerTaskId and runner machine")
 	}
-	if att.FinishedAt != nil && time.Now().UnixMilli()-*att.FinishedAt > (30*time.Minute).Milliseconds() {
-		return http.StatusForbidden, "ERR_FORBIDDEN", fmt.Errorf("callerAttemptId %s spool replay window expired", callerAttemptID)
-	}
 	return http.StatusOK, "", nil
 }
 
@@ -390,8 +388,12 @@ func (s *Server) executeBusFanout(
 		targetIDs = append(targetIDs, t.TaskID)
 	}
 
+	// Only workspace-wide @all / @alls silent broadcasts publish onto the shared workspace:announcements
+	// feed (with suppress_wake=true). Project-scoped (@proj:*) and tag-scoped (@tag:*) silent broadcasts
+	// stay strictly isolated as no_wake direct messages on matched recipient mailboxes only.
+	isWorkspaceWide := selector == "@all" || selector == "@alls"
 	announcementTopic := ""
-	if !wake {
+	if !wake && isWorkspaceWide {
 		announcementTopic = busAnnouncementsTopicID
 		dedup := strings.TrimSpace(idempotencyKey)
 		if dedup == "" {
@@ -408,14 +410,15 @@ func (s *Server) executeBusFanout(
 			sev = "urgent"
 		}
 		_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
-			TopicID:    busAnnouncementsTopicID,
-			TopicKind:  "custom",
-			TopicTitle: "Workspace Announcements",
-			DedupKey:   dedup,
-			Title:      fmt.Sprintf("Broadcast (%s)", selector),
-			Summary:    body,
-			Severity:   sev,
-			Payload:    annPayload,
+			TopicID:      busAnnouncementsTopicID,
+			TopicKind:    "custom",
+			TopicTitle:   "Workspace Announcements",
+			DedupKey:     dedup,
+			Title:        fmt.Sprintf("Broadcast (%s)", selector),
+			Summary:      body,
+			Severity:     sev,
+			Payload:      annPayload,
+			SuppressWake: true,
 		}, nil)
 	}
 
@@ -431,8 +434,9 @@ func (s *Server) executeBusFanout(
 		}
 		mb := taskMailboxID(target.TaskID)
 		running := strings.TrimSpace(target.ActiveAttemptID) != ""
-		if !wake && !running {
-			// Ensure idle targets can also inspect workspace:announcements via bus_news without empty wakes.
+		if !wake && isWorkspaceWide && !running {
+			// Ensure idle targets of workspace-wide @all/@alls broadcasts can also inspect
+			// workspace:announcements via bus_news without empty wakes.
 			_ = s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
 				MailboxID:  mb,
 				TopicID:    busAnnouncementsTopicID,
@@ -675,6 +679,7 @@ type runnerDelegateBusReadRequest struct {
 	CallerAttemptID string `json:"callerAttemptId"`
 	Limit           int    `json:"limit,omitempty"`
 	IncludeRead     bool   `json:"include_read,omitempty"`
+	MsgID           string `json:"msg_id,omitempty"`
 }
 
 func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Request) {
@@ -699,7 +704,8 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	unlockMailbox := s.bus.lockTaskMailbox(req.CallerTaskID)
 	defer unlockMailbox()
 
-	resp, err := s.bus.ReadMessages(r.Context(), taskMailboxID(req.CallerTaskID), req.Limit, req.IncludeRead)
+	reqMsgID := strings.TrimSpace(req.MsgID)
+	resp, err := s.bus.ReadMessages(r.Context(), taskMailboxID(req.CallerTaskID), req.Limit, req.IncludeRead, reqMsgID)
 	if err != nil {
 		writeBusUpstreamError(w, err)
 		return
@@ -713,7 +719,7 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	for _, msg := range resp.Messages {
 		pendingID := extractPendingInputIDFromMeta(msg.Meta)
 		if pendingID == "" {
-			if !req.IncludeRead {
+			if !req.IncludeRead || resp.MarkedRead > 0 {
 				if env, ok := parseBusMessageEnvelope(msg.Meta); ok && env.AutoHopCount > maxReadHop {
 					maxReadHop = env.AutoHopCount
 					if env.TraceID != "" {
@@ -737,9 +743,9 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 			filtered = append(filtered, msg)
 			continue
 		}
-		// Not currently queued: if include_read was requested and it was genuinely dispatched before, keep latest body;
-		// if deleted/cancelled/withdrawn (or already natively dispatched on an unread fetch), drop it.
-		if req.IncludeRead {
+		// Not currently queued: if include_read or exact msg_id lookup was requested and it was genuinely
+		// dispatched before, keep latest body; if deleted/cancelled/withdrawn, drop it.
+		if req.IncludeRead || reqMsgID != "" {
 			if pi, gErr := s.store.GetPendingInput(r.Context(), req.CallerTaskID, pendingID); gErr == nil && pi.State == protocol.PendingInputDispatched {
 				msg.Body = pi.Body
 				filtered = append(filtered, msg)
@@ -1029,6 +1035,7 @@ func (s *Server) handleRunnerDelegateBusSchedule(w http.ResponseWriter, r *http.
 			targetKind = "direct"
 		}
 		targetID := strings.TrimSpace(req.TargetID)
+		var metaRaw json.RawMessage
 		if targetKind == "direct" {
 			if targetID == "" {
 				targetID = mailboxID
@@ -1044,6 +1051,15 @@ func (s *Server) handleRunnerDelegateBusSchedule(w http.ResponseWriter, r *http.
 				}
 				targetID = taskMailboxID(targetTask.TaskID)
 			}
+			// Inject authoritative sender envelope & hop lineage on agent-created direct schedules.
+			env := s.buildAuthoritativeTaskEnvelope(r.Context(), callerTask, true)
+			claimCheck := map[string]any{
+				"attempt_ref": fmt.Sprintf("orbit://task/%s/attempt/%s", callerTask.TaskID, req.CallerAttemptID),
+			}
+			if strings.TrimSpace(callerTask.LatestDeliveryID) != "" {
+				claimCheck["delivery_id"] = strings.TrimSpace(callerTask.LatestDeliveryID)
+			}
+			metaRaw = mergeAuthoritativeBusMeta(nil, env, claimCheck, nil)
 		}
 		var resp map[string]any
 		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/schedules/create", busCreateScheduleRequest{
@@ -1061,6 +1077,7 @@ func (s *Server) handleRunnerDelegateBusSchedule(w http.ResponseWriter, r *http.
 			Priority:       strings.TrimSpace(req.Priority),
 			Title:          strings.TrimSpace(req.Title),
 			Body:           req.Body,
+			Meta:           metaRaw,
 			MaxRuns:        req.MaxRuns,
 		}, &resp); err != nil {
 			writeBusUpstreamError(w, err)
@@ -1280,14 +1297,15 @@ func (s *Server) handleBusSetPresence(w http.ResponseWriter, r *http.Request) {
 	if s.bus.Enabled() && presence.Status != protocol.WorkspacePresenceOnline {
 		payloadRaw, _ := json.Marshal(presence)
 		_ = s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
-			TopicID:    busPresenceTopicID,
-			TopicKind:  "custom",
-			TopicTitle: "Workspace Presence",
-			DedupKey:   fmt.Sprintf("presence:%d:%s", presence.UpdatedAt, presence.Status),
-			Title:      fmt.Sprintf("Owner Presence: %s", presence.Status),
-			Summary:    presence.Note,
-			Severity:   "info",
-			Payload:    payloadRaw,
+			TopicID:      busPresenceTopicID,
+			TopicKind:    "custom",
+			TopicTitle:   "Workspace Presence",
+			DedupKey:     fmt.Sprintf("presence:%d:%s", presence.UpdatedAt, presence.Status),
+			Title:        fmt.Sprintf("Owner Presence: %s", presence.Status),
+			Summary:      presence.Note,
+			Severity:     "info",
+			Payload:      payloadRaw,
+			SuppressWake: true,
 		}, nil)
 	}
 	writeJSON(w, http.StatusOK, presence)
@@ -1303,6 +1321,7 @@ func (s *Server) handleBusRead(w http.ResponseWriter, r *http.Request) {
 		TaskID      string `json:"task_id"`
 		Limit       int    `json:"limit,omitempty"`
 		IncludeRead bool   `json:"include_read,omitempty"`
+		MsgID       string `json:"msg_id,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
@@ -1326,6 +1345,7 @@ func (s *Server) handleBusRead(w http.ResponseWriter, r *http.Request) {
 		MailboxID:   mb,
 		Limit:       req.Limit,
 		IncludeRead: req.IncludeRead,
+		MsgID:       strings.TrimSpace(req.MsgID),
 	})
 	s.proxyBusRawResponse(w, status, data, err)
 }
@@ -1617,6 +1637,7 @@ func (s *Server) handleBusSchedulePost(w http.ResponseWriter, r *http.Request) {
 		targetKind = "direct"
 	}
 	targetID := strings.TrimSpace(req.TargetID)
+	metaRaw := req.Meta
 	if targetKind == "direct" {
 		if targetID == "" {
 			targetID = ownerResolved
@@ -1627,6 +1648,22 @@ func (s *Server) handleBusSchedulePost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		targetID = resolved
+
+		var env busMessageEnvelope
+		actorKind := actorKindFromContext(r.Context())
+		if tid, isTask := parseTaskMailboxID(ownerResolved); isTask {
+			if ownerTask, gErr := s.store.GetTask(r.Context(), tid); gErr == nil {
+				env = s.buildAuthoritativeTaskEnvelope(r.Context(), ownerTask, false)
+				if actorKind == protocol.ActorHuman {
+					env.AutoHopCount = 0
+				}
+			} else {
+				env = s.buildAuthoritativeActorEnvelope(actorKind)
+			}
+		} else {
+			env = s.buildAuthoritativeActorEnvelope(actorKind)
+		}
+		metaRaw = mergeAuthoritativeBusMeta(req.Meta, env, nil, nil)
 	}
 
 	status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/schedules/create", busCreateScheduleRequest{
@@ -1644,7 +1681,7 @@ func (s *Server) handleBusSchedulePost(w http.ResponseWriter, r *http.Request) {
 		Priority:       strings.TrimSpace(req.Priority),
 		Title:          strings.TrimSpace(req.Title),
 		Body:           req.Body,
-		Meta:           req.Meta,
+		Meta:           metaRaw,
 		MaxRuns:        req.MaxRuns,
 	})
 	s.proxyBusRawResponse(w, status, data, err)

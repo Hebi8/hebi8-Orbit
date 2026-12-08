@@ -1452,3 +1452,242 @@ func TestP1_9_ByteBudgetPaginationDirectAndNews(t *testing.T) {
 		t.Fatalf("expected 0 remaining news items, got %d err=%v", len(nEmpty.Items), err)
 	}
 }
+
+func TestAstraR1_SuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing.T) {
+	ctx := context.Background()
+	st, clk := openTestStore(t)
+
+	// 1. Setup idle mailbox and subscribe to an announcement topic with wake_mode=always.
+	_, err := st.UpsertMailbox(ctx, model.UpsertMailboxRequest{
+		MailboxID:  "task:r1",
+		HostID:     strPtr("orbit-hub"),
+		Presence:   strPtr(model.PresenceIdle),
+		DebounceMs: int64Ptr(0),
+	})
+	if err != nil {
+		t.Fatalf("upsert mailbox: %v", err)
+	}
+	if _, err := st.UpsertSubscription(ctx, model.UpsertSubscriptionRequest{
+		MailboxID: "task:r1",
+		TopicID:   "workspace:announcements",
+		WakeMode:  model.WakeModeAlways,
+	}); err != nil {
+		t.Fatalf("subscribe announcements: %v", err)
+	}
+
+	// Fix #7: IngestFeedItem with SuppressWake=true MUST NOT emit a wake ticket even for wake_mode=always.
+	item, dedup, wakes, err := st.IngestFeedItem(ctx, FeedItemInput{
+		TopicID:      "workspace:announcements",
+		DedupKey:     "silent-ann-1",
+		Title:        "Silent Announcement",
+		Summary:      "No wakeup expected",
+		Severity:     model.SeverityUrgent,
+		SuppressWake: true,
+	})
+	if err != nil || dedup || item.ItemSeq <= 0 || len(wakes) != 0 {
+		t.Fatalf("expected silent feed item with 0 wakes, got item=%+v dedup=%v wakes=%v err=%v", item, dedup, wakes, err)
+	}
+	// PullNews still sees the feed item cleanly.
+	news, err := st.PullNews(ctx, model.PullNewsRequest{MailboxID: "task:r1", TopicID: "workspace:announcements", Peek: true})
+	if err != nil || len(news.Items) != 1 || news.Items[0].Title != "Silent Announcement" {
+		t.Fatalf("expected PullNews to return silent announcement, got %+v err=%v", news, err)
+	}
+
+	// Fix #4: SuppressWake marks meta.no_wake=true while keeping state='unread', and running->idle MUST NOT re-ticket it.
+	sayBlocked, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID:   "task:r1",
+		FromMailboxID: "task:peer",
+		Body:          "hop-ttl blocked message",
+	})
+	if err != nil {
+		t.Fatalf("send blocked msg: %v", err)
+	}
+	claimed, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4})
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim initial wake: %+v err=%v", claimed, err)
+	}
+	ackSup, err := st.AckDirectMessages(ctx, model.AckMessagesRequest{
+		MailboxID:    "task:r1",
+		MsgIDs:       []string{sayBlocked.Message.MsgID},
+		SuppressWake: true,
+	})
+	if err != nil || ackSup.Suppressed != 1 || ackSup.MarkedRead != 0 {
+		t.Fatalf("expected Suppressed=1 MarkedRead=0, got %+v err=%v", ackSup, err)
+	}
+	if _, err := st.AckWakeTicket(ctx, model.AckWakeRequest{
+		TicketID:       claimed[0].TicketID,
+		LeaseOwner:     "hub-1",
+		LeaseSeq:       claimed[0].LeaseSeq,
+		ConsumeItems:   false,
+		ConsumedMsgIDs: []string{},
+	}); err != nil {
+		t.Fatalf("ack wake empty subset: %v", err)
+	}
+	// Transition running -> idle: suppressed message stays unread yet MUST NOT generate turn_end_unread wake!
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:r1", Presence: model.PresenceRunning}); err != nil {
+		t.Fatalf("set running: %v", err)
+	}
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:r1", Presence: model.PresenceIdle}); err != nil {
+		t.Fatalf("set idle: %v", err)
+	}
+	pendingAfter, err := st.ListWakeTickets(ctx, "orbit-hub", "task:r1", model.WakeStatePending, 10)
+	if err != nil || len(pendingAfter) != 0 {
+		t.Fatalf("expected 0 pending wakes after running->idle for no_wake msg, got %+v err=%v", pendingAfter, err)
+	}
+	// Message MUST still be unread and inspectable via ReadDirectMessages!
+	peeked, err := st.ReadDirectMessages(ctx, model.ReadMessagesRequest{MailboxID: "task:r1", Peek: true})
+	if err != nil || len(peeked.Messages) != 1 || peeked.Messages[0].MsgID != sayBlocked.Message.MsgID || peeked.Messages[0].State != model.MessageStateUnread {
+		t.Fatalf("expected blocked msg still unread, got %+v err=%v", peeked, err)
+	}
+	// Cleanly read it before next sub-test.
+	_, _ = st.ReadDirectMessages(ctx, model.ReadMessagesRequest{MailboxID: "task:r1"})
+
+	// Fix #5: ClaimWake skips presence='running' AND EarliestPendingWakeAt skips it; running->idle wakes pending feed_alert;
+	//         DeferOnly Nack NEVER increments attempts or transitions to dead-letter 'failed' even across 8 defers.
+	if _, err := st.UpsertSubscription(ctx, model.UpsertSubscriptionRequest{
+		MailboxID: "task:r1",
+		TopicID:   "webhook:alerts",
+		WakeMode:  model.WakeModeAlways,
+	}); err != nil {
+		t.Fatalf("subscribe webhook:alerts: %v", err)
+	}
+	// Emit feed_alert while idle, then flip mailbox to running before it is claimed (the exact race where
+	// a user starts a long turn while a feed_alert ticket is pending/debouncing).
+	_, _, feedWakes, err := st.IngestFeedItem(ctx, FeedItemInput{
+		TopicID:  "webhook:alerts",
+		DedupKey: "alert-1",
+		Title:    "CI broken",
+		Severity: model.SeverityUrgent,
+	})
+	if err != nil || len(feedWakes) != 1 {
+		t.Fatalf("expected 1 feed_alert wake ticket, got %v err=%v", feedWakes, err)
+	}
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:r1", Presence: model.PresenceRunning}); err != nil {
+		t.Fatalf("set running after feed alert: %v", err)
+	}
+	whileRunning, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4})
+	if err != nil || len(whileRunning) != 0 {
+		t.Fatalf("expected ClaimWakeTickets to skip running mailbox, got %+v err=%v", whileRunning, err)
+	}
+	if earliest, ok, err := st.EarliestPendingWakeAt(ctx, "orbit-hub"); err != nil || ok || earliest != 0 {
+		t.Fatalf("expected EarliestPendingWakeAt=(0,false) while mailbox running, got (%d,%v) err=%v", earliest, ok, err)
+	}
+	// Transition running -> idle -> ticket becomes immediately claimable.
+	if _, err := st.UpdatePresence(ctx, model.UpdatePresenceRequest{MailboxID: "task:r1", Presence: model.PresenceIdle}); err != nil {
+		t.Fatalf("set idle: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		got, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4})
+		if err != nil || len(got) != 1 {
+			t.Fatalf("defer iter %d claim failed: %+v err=%v", i, got, err)
+		}
+		nackRes, err := st.NackWakeTicket(ctx, model.NackWakeRequest{
+			TicketID:     got[0].TicketID,
+			LeaseOwner:   "hub-1",
+			LeaseSeq:     got[0].LeaseSeq,
+			Error:        "needs_verification",
+			RetryAfterMs: 1000,
+			DeferOnly:    true,
+		})
+		if err != nil {
+			t.Fatalf("defer iter %d nack failed: %v", i, err)
+		}
+		if nackRes.State != model.WakeStatePending || nackRes.Attempts != 0 {
+			t.Fatalf("defer iter %d must keep pending and attempts=0, got state=%s attempts=%d", i, nackRes.State, nackRes.Attempts)
+		}
+		clk.Add(1500)
+	}
+	// Now verify genuine errors STILL dead-letter at model.MaxWakeAttempts (=5).
+	for i := 1; i <= model.MaxWakeAttempts; i++ {
+		got, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4})
+		if err != nil || len(got) != 1 {
+			t.Fatalf("real fail iter %d claim failed: %+v err=%v", i, got, err)
+		}
+		nackRes, err := st.NackWakeTicket(ctx, model.NackWakeRequest{
+			TicketID:     got[0].TicketID,
+			LeaseOwner:   "hub-1",
+			LeaseSeq:     got[0].LeaseSeq,
+			Error:        "real delivery error",
+			RetryAfterMs: 500,
+		})
+		if err != nil {
+			t.Fatalf("real fail iter %d nack failed: %v", i, err)
+		}
+		wantState := model.WakeStatePending
+		if i == model.MaxWakeAttempts {
+			wantState = model.WakeStateFailed
+		}
+		if nackRes.State != wantState || nackRes.Attempts != i {
+			t.Fatalf("real fail iter %d: got state=%s attempts=%d, want %s/%d", i, nackRes.State, nackRes.Attempts, wantState, i)
+		}
+		if nackRes.AvailableAtMs > clk.Load() {
+			clk.Store(nackRes.AvailableAtMs + 1)
+		} else {
+			clk.Add(1000)
+		}
+	}
+
+	// Fix #6: Exact MsgID lookup retrieves full body even after >100 newer messages, AND AckWakeTicket
+	//         with explicit subset + RequeueRemaining=true preserves unconsumed messages onto a new pending ticket.
+	longOriginal := "FULL_CLAIM_CHECK_BODY:" + strings.Repeat("Z", 3200)
+	sLong, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID:   "task:r1",
+		FromMailboxID: "task:peer",
+		Body:          longOriginal,
+	})
+	if err != nil {
+		t.Fatalf("send long msg: %v", err)
+	}
+	sOverflow, err := st.SendDirectMessage(ctx, model.SayRequest{
+		ToMailboxID:   "task:r1",
+		FromMailboxID: "task:peer",
+		Body:          "overflow-tail-message",
+	})
+	if err != nil {
+		t.Fatalf("send overflow msg: %v", err)
+	}
+	gotSubset, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4})
+	if err != nil || len(gotSubset) != 1 || len(gotSubset[0].MsgIDs) != 2 {
+		t.Fatalf("expected 1 coalesced ticket with 2 msgs, got %+v err=%v", gotSubset, err)
+	}
+	// Ack ONLY sLong with RequeueRemaining=true -> sOverflow MUST stay unread AND get requeued!
+	if _, err := st.AckWakeTicket(ctx, model.AckWakeRequest{
+		TicketID:         gotSubset[0].TicketID,
+		LeaseOwner:       "hub-1",
+		LeaseSeq:         gotSubset[0].LeaseSeq,
+		ConsumedMsgIDs:   []string{sLong.Message.MsgID},
+		RequeueRemaining: true,
+	}); err != nil {
+		t.Fatalf("ack subset with requeue: %v", err)
+	}
+	requeued, err := st.ClaimWakeTickets(ctx, model.ClaimWakeRequest{HostID: "orbit-hub", LeaseOwner: "hub-1", Limit: 4})
+	if err != nil || len(requeued) != 1 || len(requeued[0].MsgIDs) != 1 || requeued[0].MsgIDs[0] != sOverflow.Message.MsgID {
+		t.Fatalf("expected requeued ticket containing only sOverflow, got %+v err=%v", requeued, err)
+	}
+	_, _ = st.AckWakeTicket(ctx, model.AckWakeRequest{
+		TicketID:       requeued[0].TicketID,
+		LeaseOwner:     "hub-1",
+		LeaseSeq:       requeued[0].LeaseSeq,
+		ConsumedMsgIDs: []string{sOverflow.Message.MsgID},
+	})
+
+	// Push 115 newer messages so sLong falls outside the 100-message include_read window.
+	for i := 0; i < 115; i++ {
+		_, err := st.SendDirectMessage(ctx, model.SayRequest{
+			ToMailboxID:   "task:r1",
+			FromMailboxID: "task:peer",
+			Body:          fmt.Sprintf("newer-%03d", i),
+			NoWake:        true,
+		})
+		if err != nil {
+			t.Fatalf("send newer %d: %v", i, err)
+		}
+	}
+	exact, err := st.ReadDirectMessages(ctx, model.ReadMessagesRequest{
+		MailboxID: "task:r1",
+		MsgID:     sLong.Message.MsgID,
+	})
+	if err != nil || len(exact.Messages) != 1 || exact.Messages[0].MsgID != sLong.Message.MsgID || exact.Messages[0].Body != longOriginal {
+		t.Fatalf("exact msg_id lookup failed beyond 100-msg window: len=%d err=%v", len(exact.Messages), err)
+	}
+}

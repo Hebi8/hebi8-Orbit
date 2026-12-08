@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS bus_spool (
   spool_seq       INTEGER PRIMARY KEY AUTOINCREMENT,
   spool_id        TEXT NOT NULL UNIQUE,
   action          TEXT NOT NULL,
+  target          TEXT NOT NULL DEFAULT '',
   task_id         TEXT NOT NULL,
   attempt_id      TEXT NOT NULL,
   idempotency_key TEXT NOT NULL UNIQUE,
@@ -164,6 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_bus_spool_task ON bus_spool(task_id, spool_seq AS
 		`ALTER TABLE pending_deliveries ADD COLUMN terminal_state TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE pending_deliveries ADD COLUMN terminal_error_code TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE pending_deliveries ADD COLUMN terminal_error_detail TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE bus_spool ADD COLUMN target TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.ExecContext(ctx, alter); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			_ = db.Close()
@@ -714,6 +716,7 @@ type BusSpoolItem struct {
 	SpoolSeq       int64
 	SpoolID        string
 	Action         string
+	Target         string
 	TaskID         string
 	AttemptID      string
 	IdempotencyKey string
@@ -724,10 +727,11 @@ type BusSpoolItem struct {
 }
 
 // EnqueueBusSpool atomically persists an idempotent outbound bus write in bus_spool.
-// If an entry with the same idempotency_key already exists, the existing row is returned.
+// If an entry with the same composite dedup key (idempotency_key) already exists, the existing row is returned.
 func (o *LocalOutbox) EnqueueBusSpool(ctx context.Context, item BusSpoolItem) (BusSpoolItem, error) {
 	item.SpoolID = strings.TrimSpace(item.SpoolID)
 	item.Action = strings.TrimSpace(item.Action)
+	item.Target = strings.TrimSpace(item.Target)
 	item.TaskID = strings.TrimSpace(item.TaskID)
 	item.AttemptID = strings.TrimSpace(item.AttemptID)
 	item.IdempotencyKey = strings.TrimSpace(item.IdempotencyKey)
@@ -746,10 +750,10 @@ func (o *LocalOutbox) EnqueueBusSpool(ctx context.Context, item BusSpoolItem) (B
 
 	var existing BusSpoolItem
 	err = tx.QueryRowContext(ctx, `
-		SELECT spool_seq, spool_id, action, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at
+		SELECT spool_seq, spool_id, action, target, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at
 		FROM bus_spool WHERE idempotency_key = ?
 	`, item.IdempotencyKey).Scan(
-		&existing.SpoolSeq, &existing.SpoolID, &existing.Action, &existing.TaskID, &existing.AttemptID,
+		&existing.SpoolSeq, &existing.SpoolID, &existing.Action, &existing.Target, &existing.TaskID, &existing.AttemptID,
 		&existing.IdempotencyKey, &existing.PayloadJSON, &existing.Attempts, &existing.LastError, &existing.CreatedAt,
 	)
 	if err == nil {
@@ -760,9 +764,9 @@ func (o *LocalOutbox) EnqueueBusSpool(ctx context.Context, item BusSpoolItem) (B
 	}
 
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO bus_spool (spool_id, action, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 0, '', ?)
-	`, item.SpoolID, item.Action, item.TaskID, item.AttemptID, item.IdempotencyKey, item.PayloadJSON, item.CreatedAt)
+		INSERT INTO bus_spool (spool_id, action, target, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 0, '', ?)
+	`, item.SpoolID, item.Action, item.Target, item.TaskID, item.AttemptID, item.IdempotencyKey, item.PayloadJSON, item.CreatedAt)
 	if err != nil {
 		return BusSpoolItem{}, fmt.Errorf("insert bus_spool: %w", err)
 	}
@@ -780,7 +784,7 @@ func (o *LocalOutbox) ListBusSpool(ctx context.Context, limit int) ([]BusSpoolIt
 		limit = 100
 	}
 	rows, err := o.db.QueryContext(ctx, `
-		SELECT spool_seq, spool_id, action, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at
+		SELECT spool_seq, spool_id, action, target, task_id, attempt_id, idempotency_key, payload_json, attempts, last_error, created_at
 		FROM bus_spool
 		ORDER BY spool_seq ASC
 		LIMIT ?
@@ -793,7 +797,7 @@ func (o *LocalOutbox) ListBusSpool(ctx context.Context, limit int) ([]BusSpoolIt
 	for rows.Next() {
 		var it BusSpoolItem
 		if err := rows.Scan(
-			&it.SpoolSeq, &it.SpoolID, &it.Action, &it.TaskID, &it.AttemptID,
+			&it.SpoolSeq, &it.SpoolID, &it.Action, &it.Target, &it.TaskID, &it.AttemptID,
 			&it.IdempotencyKey, &it.PayloadJSON, &it.Attempts, &it.LastError, &it.CreatedAt,
 		); err != nil {
 			return nil, err

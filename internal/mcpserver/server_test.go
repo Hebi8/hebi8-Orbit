@@ -79,7 +79,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"orbit_board_read","arguments":{"limit":25,"before_seq":100}}}`,
 		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"orbit_board_post","arguments":{"body":"API contract ready","target_mention":"@parent"}}}`,
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Progress update","priority":"urgent","idempotency_key":"k1"}}}`,
-		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":15,"include_read":true}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":15,"include_read":true,"msg_id":"msg_claim_42"}}}`,
 		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"webhook:ci","limit":10,"peek":true}}}`,
 		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"bus_subscribe","arguments":{"action":"subscribe","topic_id":"webhook:ci","wake_mode":"match","wake_filter":"failed"}}}`,
 		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"bus_schedule","arguments":{"action":"create","rule_kind":"once","delay_sec":30,"body":"Check deploy"}}}`,
@@ -178,7 +178,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if seenCalls["bus-say"]["to"] != "user" || seenCalls["bus-say"]["body"] != "Progress update" || seenCalls["bus-say"]["priority"] != "urgent" {
 		t.Fatalf("unexpected bus-say call payload: %+v", seenCalls["bus-say"])
 	}
-	if seenCalls["bus-read"]["limit"] != float64(15) || seenCalls["bus-read"]["include_read"] != true {
+	if seenCalls["bus-read"]["limit"] != float64(15) || seenCalls["bus-read"]["include_read"] != true || seenCalls["bus-read"]["msg_id"] != "msg_claim_42" {
 		t.Fatalf("unexpected bus-read call payload: %+v", seenCalls["bus-read"])
 	}
 	if seenCalls["bus-news"]["topic_id"] != "webhook:ci" || seenCalls["bus-news"]["limit"] != float64(10) || seenCalls["bus-news"]["peek"] != true {

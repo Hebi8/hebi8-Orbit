@@ -434,7 +434,7 @@ func (s *Server) createTaskInternalWithGuards(
 
 	dispatched := false
 	if res.Created && res.Attempt != nil {
-		effectivePrompt, decErr := s.decorateAttemptPromptForAttempt(ctx, *res.Attempt, req.Goal, refMetas)
+		effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *res.Attempt, req.Goal, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build prompt opening for attempt %s: %v", res.Attempt.AttemptID, decErr)
 			if failErr := s.failUndispatchedAttemptDetached(ctx, res.Attempt.AttemptID, "ERR_HEBI8_OPENING", decErr.Error()); failErr != nil {
@@ -442,7 +442,13 @@ func (s *Server) createTaskInternalWithGuards(
 			}
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
-		dispatched = s.dispatchAttemptRecord(ctx, *res.Attempt, effectivePrompt, req.SwarmIdleTimeoutMs)
+		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *res.Attempt, attemptDispatchMeta{
+			promptOverride:     effectivePrompt,
+			promptPreDecorated: true,
+			hasHebi8Opening:    hasOpening,
+			presenceSeenAt:     presenceSeenAt,
+			swarmIdleTimeoutMs: req.SwarmIdleTimeoutMs,
+		})
 	}
 
 	var attView *protocol.AttemptView
@@ -582,11 +588,11 @@ func (s *Server) followupTaskWithRunnerGuard(
 	actorKind protocol.ActorKind,
 	actorID string,
 	payloadExtra map[string]any,
+	idemp *store.PAActionIdempotencySpec,
 	runnerGuard *store.RunnerParentControlGuard,
 	delegationSent *store.RecordDelegationSentParams,
-) (protocol.FollowupTaskResponse, int, string, error) {
-	resp, _, status, code, err := s.followupTaskInternalWithTrigger(ctx, taskID, req, protocol.TriggerFollowup, actorKind, actorID, payloadExtra, nil, nil, runnerGuard, delegationSent)
-	return resp, status, code, err
+) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.followupTaskInternalWithTrigger(ctx, taskID, req, protocol.TriggerFollowup, actorKind, actorID, payloadExtra, idemp, nil, runnerGuard, delegationSent)
 }
 
 func (s *Server) followupTaskWithTrigger(
@@ -872,8 +878,16 @@ func (s *Server) followupTaskInternalWithTrigger(
 		dispatched := false
 		var attView *protocol.AttemptView
 		if forkRes.Attempt != nil {
-			effectivePrompt := s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
-			dispatched = s.dispatchAttemptRecord(ctx, *forkRes.Attempt, effectivePrompt, 0)
+			effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *forkRes.Attempt, req.Message, refMetas)
+			if decErr != nil {
+				effectivePrompt = s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
+			}
+			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *forkRes.Attempt, attemptDispatchMeta{
+				promptOverride:     effectivePrompt,
+				promptPreDecorated: true,
+				hasHebi8Opening:    hasOpening,
+				presenceSeenAt:     presenceSeenAt,
+			})
 			v := forkRes.Attempt.AttemptView
 			attView = &v
 		}
@@ -897,6 +911,14 @@ func (s *Server) followupTaskInternalWithTrigger(
 	} else if actorKind == protocol.ActorAgent {
 		src = protocol.PendingSourceAgent
 	}
+	busMirrorEligible := mode == protocol.FollowupModeQueue &&
+		!routeExplicit &&
+		req.Adapter == "" &&
+		len(req.Config) == 0 &&
+		!req.ExplicitFullPermission &&
+		len(req.RequiredResources) == 0 &&
+		len(req.ReferencedTaskIDs) == 0 &&
+		triggerKind == protocol.TriggerFollowup
 	submitParams := store.SubmitFollowupParams{
 		TaskID:                 taskID,
 		Body:                   req.Message,
@@ -913,6 +935,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 		RequiredResources:      req.RequiredResources,
 		Anchor:                 anchorPtr,
 		AnchorCapability:       route.Capability,
+		DisableBusMirror:       !busMirrorEligible,
 		VerifiedSite:           req.VerifiedSite,
 		VerifiedAttemptID:      strings.TrimSpace(req.VerifiedAttemptID),
 		LeaseTTLMs:             s.leaseTTL.Milliseconds(),
@@ -1011,13 +1034,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 	}
 
 	if subRes.PendingInput != nil {
-		if mode == protocol.FollowupModeQueue &&
-			!routeExplicit &&
-			req.Adapter == "" &&
-			len(req.Config) == 0 &&
-			len(req.RequiredResources) == 0 &&
-			len(req.ReferencedTaskIDs) == 0 &&
-			triggerKind == protocol.TriggerFollowup {
+		if busMirrorEligible {
 			s.mirrorPendingInputToBus(ctx, subRes.Task, *subRes.PendingInput, actorKind, actorID)
 		}
 		resp = protocol.FollowupTaskResponse{
@@ -1033,7 +1050,7 @@ func (s *Server) followupTaskInternalWithTrigger(
 	var attView *protocol.AttemptView
 	if subRes.Attempt != nil {
 		s.syncBusTaskPresenceFromStore(ctx, subRes.Task.TaskID)
-		effectivePrompt, decErr := s.decorateAttemptPromptForAttempt(ctx, *subRes.Attempt, req.Message, refMetas)
+		effectivePrompt, presenceSeenAt, hasOpening, decErr := s.decorateAttemptPromptWithMeta(ctx, *subRes.Attempt, req.Message, refMetas)
 		if decErr != nil {
 			log.Printf("hub: failed to build fold opening for attempt %s: %v", subRes.Attempt.AttemptID, decErr)
 			if failErr := s.failUndispatchedAttemptDetached(ctx, subRes.Attempt.AttemptID, "ERR_HEBI8_OPENING", decErr.Error()); failErr != nil {
@@ -1041,7 +1058,12 @@ func (s *Server) followupTaskInternalWithTrigger(
 			}
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
-		dispatched = s.dispatchAttemptRecord(ctx, *subRes.Attempt, effectivePrompt, 0)
+		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *subRes.Attempt, attemptDispatchMeta{
+			promptOverride:     effectivePrompt,
+			promptPreDecorated: true,
+			hasHebi8Opening:    hasOpening,
+			presenceSeenAt:     presenceSeenAt,
+		})
 		v := subRes.Attempt.AttemptView
 		attView = &v
 	}
@@ -1297,8 +1319,10 @@ func (s *Server) handleEnqueueInput(w http.ResponseWriter, r *http.Request) {
 		s.broker.Broadcast(*ev)
 	}
 	if pi.Kind == protocol.PendingInputFollowup {
-		if task, tErr := s.store.GetTask(r.Context(), taskID); tErr == nil && task.ActiveAttemptID != "" {
-			s.mirrorPendingInputToBus(r.Context(), task, pi, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
+		if eligible, eErr := s.store.IsPendingInputBusMirrorEligible(r.Context(), taskID, pi.InputID); eErr == nil && eligible {
+			if task, tErr := s.store.GetTask(r.Context(), taskID); tErr == nil && task.ActiveAttemptID != "" {
+				s.mirrorPendingInputToBus(r.Context(), task, pi, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
+			}
 		}
 	}
 	writeJSON(w, http.StatusCreated, pi)

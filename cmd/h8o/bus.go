@@ -58,7 +58,7 @@ func printBusUsage(w io.Writer) {
   h8o bus status [--hub <url>] [--json]
   h8o bus presence [online|sleeping|away|focus] [--note "..."] [--hub <url>] [--json]
   h8o bus say --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
-  h8o bus read [--mailbox <id>] [--limit 20] [--include-read] [--json]
+  h8o bus read [--mailbox <id>] [--msg-id <msgId>] [--limit 20] [--include-read] [--json]
   h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
   h8o bus subscribe <list|subscribe|unsubscribe|add_rss|post_topic> [flags]
   h8o bus ingest (--topic <id> --title "..." [--summary "..."] | --to <taskId> --body "...") [flags]
@@ -238,6 +238,7 @@ func runBusRead(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	cf := registerBusCommonFlags(fs)
 	mailbox := fs.String("mailbox", "", "mailbox_id or taskId (Hub REST mode)")
 	taskID := fs.String("task", "", "alias for --mailbox")
+	msgID := fs.String("msg-id", "", "exact msg_id to retrieve full original body (Claim Check)")
 	limit := fs.Int("limit", 20, "max messages")
 	includeRead := fs.Bool("include-read", false, "include already-read recent messages")
 	if err := parseFlagsPermuted(fs, args); err != nil {
@@ -255,6 +256,9 @@ func runBusRead(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			"limit":        *limit,
 			"include_read": *includeRead,
 		}
+		if v := strings.TrimSpace(*msgID); v != "" {
+			payload["msg_id"] = v
+		}
 		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-read", payload)
 	} else {
 		if mb == "" {
@@ -263,11 +267,15 @@ func runBusRead(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if mb == "" {
 			return errors.New("--mailbox (or --task) is required outside an Orbit session")
 		}
-		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/read", map[string]any{
+		payload := map[string]any{
 			"mailbox_id":   mb,
 			"limit":        *limit,
 			"include_read": *includeRead,
-		})
+		}
+		if v := strings.TrimSpace(*msgID); v != "" {
+			payload["msg_id"] = v
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/read", payload)
 	}
 	if err != nil {
 		return err

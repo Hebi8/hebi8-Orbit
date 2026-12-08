@@ -236,6 +236,7 @@ func (s *Store) IngestEvent(ctx context.Context, req model.IngestEventRequest) (
 			Body:           body,
 			Meta:           req.Meta,
 			IdempotencyKey: req.IdempotencyKey,
+			NoWake:         req.SuppressWake,
 		})
 		if err != nil {
 			return model.IngestEventResponse{}, err
@@ -253,16 +254,17 @@ func (s *Store) IngestEvent(ctx context.Context, req model.IngestEventRequest) (
 	}
 
 	item, dedup, ticketIDs, err := s.IngestFeedItem(ctx, FeedItemInput{
-		TopicID:     req.TopicID,
-		TopicKind:   req.TopicKind,
-		TopicTitle:  req.TopicTitle,
-		DedupKey:    req.DedupKey,
-		Title:       req.Title,
-		Summary:     req.Summary,
-		URL:         req.URL,
-		Severity:    req.Severity,
-		Payload:     req.Payload,
-		PublishedAt: req.PublishedAt,
+		TopicID:      req.TopicID,
+		TopicKind:    req.TopicKind,
+		TopicTitle:   req.TopicTitle,
+		DedupKey:     req.DedupKey,
+		Title:        req.Title,
+		Summary:      req.Summary,
+		URL:          req.URL,
+		Severity:     req.Severity,
+		Payload:      req.Payload,
+		PublishedAt:  req.PublishedAt,
+		SuppressWake: req.SuppressWake,
 	})
 	if err != nil {
 		return model.IngestEventResponse{}, err
@@ -277,16 +279,17 @@ func (s *Store) IngestEvent(ctx context.Context, req model.IngestEventRequest) (
 
 // FeedItemInput holds fields for ingesting a single topic feed item.
 type FeedItemInput struct {
-	TopicID     string
-	TopicKind   string
-	TopicTitle  string
-	DedupKey    string
-	Title       string
-	Summary     string
-	URL         string
-	Severity    string
-	Payload     json.RawMessage
-	PublishedAt int64
+	TopicID      string
+	TopicKind    string
+	TopicTitle   string
+	DedupKey     string
+	Title        string
+	Summary      string
+	URL          string
+	Severity     string
+	Payload      json.RawMessage
+	PublishedAt  int64
+	SuppressWake bool
 }
 
 // IngestFeedItem idempotently inserts a feed item keyed by UNIQUE(topic_id, dedup_key)
@@ -392,6 +395,10 @@ func ingestFeedItemTx(
 		Payload:     json.RawMessage(payloadStr),
 		PublishedAt: pubAt,
 		CreatedAt:   now,
+	}
+
+	if in.SuppressWake {
+		return item, false, nil, nil, nil
 	}
 
 	// Evaluate active subscribers for wake_mode (never | match | always).

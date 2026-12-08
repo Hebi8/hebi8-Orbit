@@ -677,15 +677,26 @@ func applyStateFrameTx(
 	}
 
 	isTerminal := !protocol.IsActiveAttemptState(newState)
+	promptNotDelivered := isTerminal &&
+		newState == protocol.AttemptFailed &&
+		boolField(item.Payload, "promptNotDelivered") &&
+		att.OutputDeliveryID == ""
 	promptDispatched := att.PromptDispatched ||
 		newState == protocol.AttemptRunning ||
 		newState == protocol.AttemptSwarmMonitoring ||
 		newState == protocol.AttemptWaitingApproval ||
 		newState == protocol.AttemptSucceeded ||
 		newState == protocol.AttemptNeedsVerification
+	if promptNotDelivered {
+		promptDispatched = false
+	}
 	promptDispatchedInt := 0
 	if promptDispatched {
 		promptDispatchedInt = 1
+	}
+	resetPromptDispatchedInt := 0
+	if promptNotDelivered {
+		resetPromptDispatchedInt = 1
 	}
 
 	// Update agent_sessions metadata when provided, and advance last_synced_attempt_no atomically
@@ -740,7 +751,7 @@ func applyStateFrameTx(
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = ?,
-		    prompt_dispatched = CASE WHEN ? = 1 THEN 1 ELSE prompt_dispatched END,
+		    prompt_dispatched = CASE WHEN ? = 1 THEN 0 WHEN ? = 1 THEN 1 ELSE prompt_dispatched END,
 		    worktree_path = COALESCE(NULLIF(?, ''), worktree_path),
 		    base_sha = COALESCE(NULLIF(?, ''), base_sha),
 		    completion_source = COALESCE(?, completion_source),
@@ -751,7 +762,7 @@ func applyStateFrameTx(
 		    folder_changes_json = COALESCE(?, folder_changes_json),
 		    finished_at = COALESCE(?, finished_at)
 		WHERE attempt_id = ?
-	`, string(newState), promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState

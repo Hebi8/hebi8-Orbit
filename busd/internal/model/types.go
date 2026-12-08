@@ -272,6 +272,7 @@ type ReadMessagesRequest struct {
 	IncludeRead bool   `json:"include_read,omitempty"`
 	Peek        bool   `json:"peek,omitempty"`
 	AfterSeq    int64  `json:"after_seq,omitempty"`
+	MsgID       string `json:"msg_id,omitempty"`
 }
 
 type ReadMessagesResponse struct {
@@ -285,11 +286,13 @@ type AckMessagesRequest struct {
 	MailboxID       string   `json:"mailbox_id"`
 	MsgIDs          []string `json:"msg_ids,omitempty"`
 	IdempotencyKeys []string `json:"idempotency_keys,omitempty"`
+	SuppressWake    bool     `json:"suppress_wake,omitempty"`
 }
 
 type AckMessagesResponse struct {
 	MarkedRead     int `json:"marked_read"`
 	SkippedTickets int `json:"skipped_tickets"`
+	Suppressed     int `json:"suppressed,omitempty"`
 }
 
 type HookCheckResponse struct {
@@ -342,16 +345,17 @@ type ListSubscriptionsResponse struct {
 
 type IngestEventRequest struct {
 	// Topic mode fields
-	TopicID     string          `json:"topic_id,omitempty"`
-	TopicKind   string          `json:"topic_kind,omitempty"`
-	TopicTitle  string          `json:"topic_title,omitempty"`
-	DedupKey    string          `json:"dedup_key,omitempty"`
-	Title       string          `json:"title,omitempty"`
-	Summary     string          `json:"summary,omitempty"`
-	URL         string          `json:"url,omitempty"`
-	Severity    string          `json:"severity,omitempty"`
-	Payload     json.RawMessage `json:"payload,omitempty"`
-	PublishedAt int64           `json:"published_at,omitempty"`
+	TopicID      string          `json:"topic_id,omitempty"`
+	TopicKind    string          `json:"topic_kind,omitempty"`
+	TopicTitle   string          `json:"topic_title,omitempty"`
+	DedupKey     string          `json:"dedup_key,omitempty"`
+	Title        string          `json:"title,omitempty"`
+	Summary      string          `json:"summary,omitempty"`
+	URL          string          `json:"url,omitempty"`
+	Severity     string          `json:"severity,omitempty"`
+	Payload      json.RawMessage `json:"payload,omitempty"`
+	PublishedAt  int64           `json:"published_at,omitempty"`
+	SuppressWake bool            `json:"suppress_wake,omitempty"`
 
 	// Direct mode fields
 	ToMailboxID    string          `json:"to_mailbox_id,omitempty"`
@@ -478,6 +482,7 @@ type AckWakeRequest struct {
 	ConsumeItems     bool     `json:"consume_items,omitempty"`
 	ConsumedMsgIDs   []string `json:"consumed_msg_ids,omitempty"`
 	ConsumedFeedSeqs []int64  `json:"consumed_feed_seqs,omitempty"`
+	RequeueRemaining bool     `json:"requeue_remaining,omitempty"`
 }
 
 type AckWakeResponse struct {
@@ -490,6 +495,7 @@ type NackWakeRequest struct {
 	LeaseSeq     int64  `json:"lease_seq"`
 	Error        string `json:"error,omitempty"`
 	RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
+	DeferOnly    bool   `json:"defer_only,omitempty"`
 }
 
 type NackWakeResponse struct {

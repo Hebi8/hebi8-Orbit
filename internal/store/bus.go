@@ -162,9 +162,149 @@ func (s *Store) RecordBusSayToUser(ctx context.Context, taskID, attemptID, actor
 	return ev, err
 }
 
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func stringSlicesEqualAsSet(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	setA := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		if t := strings.TrimSpace(s); t != "" {
+			setA[t] = struct{}{}
+		}
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, s := range b {
+		if t := strings.TrimSpace(s); t != "" {
+			setB[t] = struct{}{}
+		}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for k := range setA {
+		if _, ok := setB[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// isPendingInputStaticallyMirrorBlocked checks whether a pending input carries explicit
+// routing, adapter/config/refTasks, fork_new_session, steer, delivery, or non-followup overrides
+// that MUST never be mirrored onto busd or consumed mid-turn by the active attempt.
+func isPendingInputStaticallyMirrorBlocked(pi protocol.PendingInput, rt *PendingInputRoute) bool {
+	if pi.Kind != protocol.PendingInputFollowup {
+		return true
+	}
+	if pi.Payload != nil {
+		if modeStr, _ := pi.Payload["mode"].(string); modeStr != "" && protocol.FollowupMode(modeStr) != protocol.FollowupModeQueue {
+			return true
+		}
+		if refs, ok := pi.Payload["refTasks"]; ok && refs != nil {
+			switch v := refs.(type) {
+			case []any:
+				if len(v) > 0 {
+					return true
+				}
+			case []protocol.ReferencedTaskMeta:
+				if len(v) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	if rt != nil {
+		if rt.DisableBusMirror || rt.RouteExplicit || rt.ForceNewSession || rt.InputDeliveryID != "" {
+			return true
+		}
+		if rt.TriggerKind != "" && rt.TriggerKind != protocol.TriggerFollowup {
+			return true
+		}
+	}
+	return false
+}
+
+// isPendingInputRouteIncompatibleWithAttempt returns true when rt targets a different machine,
+// adapter, part/location/isolation, desired config, or resource set than activeAtt.
+func isPendingInputRouteIncompatibleWithAttempt(rt *PendingInputRoute, activeAtt *AttemptRecord) bool {
+	if rt == nil || activeAtt == nil {
+		return false
+	}
+	if rt.MachineID != "" && activeAtt.MachineID != "" && rt.MachineID != activeAtt.MachineID {
+		return true
+	}
+	if rt.Adapter != "" && activeAtt.Adapter != "" && rt.Adapter != activeAtt.Adapter {
+		return true
+	}
+	if rt.Isolation != "" && activeAtt.Isolation != "" && rt.Isolation != activeAtt.Isolation {
+		return true
+	}
+	if rt.PartID != "" && activeAtt.PartID != "" && rt.PartID != activeAtt.PartID {
+		return true
+	}
+	if rt.LocationID != "" && activeAtt.LocationID != "" && rt.LocationID != activeAtt.LocationID {
+		return true
+	}
+	if rt.DesiredConfig != nil && !stringMapsEqual(rt.DesiredConfig, activeAtt.DesiredConfig) {
+		return true
+	}
+	if !stringSlicesEqualAsSet(rt.RequiredResources, activeAtt.RequiredResources) {
+		return true
+	}
+	return false
+}
+
+// IsPendingInputBusMirrorEligible reports whether inputID on taskID is currently queued,
+// does not carry route/adapter/config/refTasks overrides, is not bound to a steer cancel,
+// and matches the currently active attempt's execution config so mirroring it onto busd is safe.
+func (s *Store) IsPendingInputBusMirrorEligible(ctx context.Context, taskID, inputID string) (bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	inputID = strings.TrimSpace(inputID)
+	if taskID == "" || inputID == "" {
+		return false, nil
+	}
+	var eligible bool
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var activeAttID, pendingSteerID string
+		var archivedAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(active_attempt_id, ''), COALESCE(pending_steer_input_id, ''), archived_at
+			FROM tasks WHERE task_id = ?
+		`, taskID).Scan(&activeAttID, &pendingSteerID, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if archivedAt.Valid || activeAttID == "" || pendingSteerID == inputID {
+			return nil
+		}
+		_, ok, err := pendingInputConsumableByAttemptTx(ctx, tx, taskID, inputID, activeAttID)
+		if err != nil {
+			return err
+		}
+		eligible = ok
+		return nil
+	})
+	return eligible, err
+}
+
 // pendingInputConsumableByAttemptTx verifies that inputID is still queued and that
 // callerAttemptID is the live, non-cancelling active attempt on taskID and neither
-// tasks, attempts, nor task_rollover_state has bound inputID or callerAttemptID to a Steer/cancel.
+// tasks, attempts, nor task_rollover_state has bound inputID or callerAttemptID to a Steer/cancel,
+// nor does inputID carry route/adapter/config/refTasks overrides incompatible with callerAttemptID.
 func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, inputID, callerAttemptID string) (protocol.PendingInput, bool, error) {
 	if taskID == "" || inputID == "" || callerAttemptID == "" {
 		return protocol.PendingInput{}, false, nil
@@ -184,19 +324,14 @@ func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, 
 		return protocol.PendingInput{}, false, nil
 	}
 
-	var attState, attSteerID string
-	var cancelRequested int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT state, cancel_requested, COALESCE(steer_input_id, '')
-		FROM attempts
-		WHERE attempt_id = ? AND task_id = ?
-	`, callerAttemptID, taskID).Scan(&attState, &cancelRequested, &attSteerID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	actRec, err := loadAttemptRecordTx(ctx, tx, callerAttemptID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 			return protocol.PendingInput{}, false, nil
 		}
 		return protocol.PendingInput{}, false, err
 	}
-	if !slices.Contains(protocol.ActiveAttemptStates, protocol.AttemptState(attState)) || cancelRequested != 0 || attSteerID != "" {
+	if actRec.TaskID != taskID || !slices.Contains(protocol.ActiveAttemptStates, actRec.State) || actRec.CancelRequested || actRec.SteerInputID != "" {
 		return protocol.PendingInput{}, false, nil
 	}
 
@@ -214,11 +349,11 @@ func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, 
 	}
 
 	row := tx.QueryRowContext(ctx, `
-		SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+		SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
 		FROM task_pending_inputs
 		WHERE task_id = ? AND input_id = ?
 	`, taskID, inputID)
-	pi, scanErr := scanPendingInput(row)
+	pi, routeRaw, scanErr := scanPendingInputWithRoute(row)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return protocol.PendingInput{}, false, nil
 	}
@@ -228,14 +363,19 @@ func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, 
 	if pi.State != protocol.PendingInputQueued {
 		return protocol.PendingInput{}, false, nil
 	}
+	rt := parsePendingInputRoute(routeRaw)
+	if isPendingInputStaticallyMirrorBlocked(pi, rt) || isPendingInputRouteIncompatibleWithAttempt(rt, &actRec) {
+		return protocol.PendingInput{}, false, nil
+	}
 	return pi, true, nil
 }
 
 // InspectPendingInputForHook checks read-only whether a mirrored pending input is still
-// eligible to be surfaced to callerAttemptID (still queued, not withdrawn, and not steered
-// away from a cancelling attempt), returning the authoritative live body from Orbit Store.
-// terminal=true indicates the pending input no longer exists or is no longer queued, so
-// callers may permanently acknowledge and clean up the stale mirror message in busd.
+// eligible to be surfaced to callerAttemptID (still queued, not withdrawn, not steered
+// away from a cancelling attempt, and without route/adapter/config/refTasks overrides),
+// returning the authoritative live body from Orbit Store.
+// terminal=true indicates the pending input no longer exists, is no longer queued, or is
+// permanently ineligible for bus mirroring, so callers may clean up the stale mirror in busd.
 func (s *Store) InspectPendingInputForHook(ctx context.Context, taskID, inputID, callerAttemptID string) (eligible bool, terminal bool, latestBody string, err error) {
 	taskID = strings.TrimSpace(taskID)
 	inputID = strings.TrimSpace(inputID)
@@ -245,11 +385,11 @@ func (s *Store) InspectPendingInputForHook(ctx context.Context, taskID, inputID,
 	}
 	err = s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		row := tx.QueryRowContext(ctx, `
-			SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
 			FROM task_pending_inputs
 			WHERE task_id = ? AND input_id = ?
 		`, taskID, inputID)
-		pi, scanErr := scanPendingInput(row)
+		pi, routeRaw, scanErr := scanPendingInputWithRoute(row)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			terminal = true
 			return nil
@@ -258,6 +398,11 @@ func (s *Store) InspectPendingInputForHook(ctx context.Context, taskID, inputID,
 			return scanErr
 		}
 		if pi.State != protocol.PendingInputQueued {
+			terminal = true
+			return nil
+		}
+		rt := parsePendingInputRoute(routeRaw)
+		if isPendingInputStaticallyMirrorBlocked(pi, rt) {
 			terminal = true
 			return nil
 		}
@@ -361,44 +506,65 @@ func (s *Store) ConsumePendingInputInTurn(ctx context.Context, taskID, inputID, 
 	return consumed, latestBody, ev, err
 }
 
+// BusWakeReceipt records the durable delivery receipt for a bus wake ticket, including
+// the exact subset of direct messages and feed items that entered the wakeup prompt so
+// crash-recovery replays the exact same subset AckWake without swallowing unshown items.
+type BusWakeReceipt struct {
+	TicketID         string   `json:"ticketId"`
+	TaskID           string   `json:"taskId"`
+	AttemptID        string   `json:"attemptId,omitempty"`
+	ConsumedMsgIDs   []string `json:"consumedMsgIds,omitempty"`
+	ConsumedFeedSeqs []int64  `json:"consumedFeedSeqs,omitempty"`
+	HasExplicitSet   bool     `json:"hasExplicitSet,omitempty"`
+	RequeueRemaining bool     `json:"requeueRemaining,omitempty"`
+}
+
 func busWakeReceiptKey(ticketID string) string {
 	return "bus_wake:" + strings.TrimSpace(ticketID)
 }
 
-func hasBusWakeReceiptTx(ctx context.Context, tx *sql.Tx, ticketID string) (bool, error) {
+func getBusWakeReceiptTx(ctx context.Context, tx *sql.Tx, ticketID string) (BusWakeReceipt, bool, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if ticketID == "" {
-		return false, nil
+		return BusWakeReceipt{}, false, nil
 	}
-	var one int
-	err := tx.QueryRowContext(ctx, `SELECT 1 FROM pa_action_receipts WHERE idempotency_key = ?`, busWakeReceiptKey(ticketID)).Scan(&one)
+	var resultJSON string
+	err := tx.QueryRowContext(ctx, `SELECT result_json FROM pa_action_receipts WHERE idempotency_key = ?`, busWakeReceiptKey(ticketID)).Scan(&resultJSON)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return BusWakeReceipt{}, false, nil
 	}
 	if err != nil {
-		return false, err
+		return BusWakeReceipt{}, false, err
 	}
-	return true, nil
+	var rec BusWakeReceipt
+	if strings.TrimSpace(resultJSON) != "" {
+		_ = json.Unmarshal([]byte(resultJSON), &rec)
+	}
+	if rec.TicketID == "" {
+		rec.TicketID = ticketID
+	}
+	return rec, true, nil
 }
 
-func saveBusWakeReceiptTx(ctx context.Context, tx *sql.Tx, ticketID, taskID, attemptID string, now int64) error {
-	ticketID = strings.TrimSpace(ticketID)
-	if ticketID == "" {
+func hasBusWakeReceiptTx(ctx context.Context, tx *sql.Tx, ticketID string) (bool, error) {
+	_, found, err := getBusWakeReceiptTx(ctx, tx, ticketID)
+	return found, err
+}
+
+func saveBusWakeReceiptTx(ctx context.Context, tx *sql.Tx, rec BusWakeReceipt, now int64) error {
+	rec.TicketID = strings.TrimSpace(rec.TicketID)
+	if rec.TicketID == "" {
 		return nil
 	}
-	attemptID = strings.TrimSpace(attemptID)
+	rec.AttemptID = strings.TrimSpace(rec.AttemptID)
 	if now == 0 {
 		now = time.Now().UnixMilli()
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"ticketId":  ticketID,
-		"taskId":    taskID,
-		"attemptId": attemptID,
-	})
+	payload, _ := json.Marshal(rec)
 	_, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO pa_action_receipts (idempotency_key, action, param_hash, result_json, created_at)
 		VALUES (?, 'bus_wake', ?, ?, ?)
-	`, busWakeReceiptKey(ticketID), attemptID, string(payload), now)
+	`, busWakeReceiptKey(rec.TicketID), rec.AttemptID, string(payload), now)
 	return err
 }
 
@@ -414,18 +580,26 @@ func deleteBusWakeReceiptsForAttemptTx(ctx context.Context, tx *sql.Tx, attemptI
 	return err
 }
 
-// HasBusWakeReceipt reports whether a bus wake ticket was already durably committed to Orbit Store.
-func (s *Store) HasBusWakeReceipt(ctx context.Context, ticketID string) (bool, error) {
+// GetBusWakeReceipt fetches the persisted wake delivery receipt (including exact consumed subset)
+// for crash-recovery AckWake replay.
+func (s *Store) GetBusWakeReceipt(ctx context.Context, ticketID string) (BusWakeReceipt, bool, error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if ticketID == "" {
-		return false, nil
+		return BusWakeReceipt{}, false, nil
 	}
+	var rec BusWakeReceipt
 	var found bool
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		var hErr error
-		found, hErr = hasBusWakeReceiptTx(ctx, tx, ticketID)
-		return hErr
+		var rErr error
+		rec, found, rErr = getBusWakeReceiptTx(ctx, tx, ticketID)
+		return rErr
 	})
+	return rec, found, err
+}
+
+// HasBusWakeReceipt reports whether a bus wake ticket was already durably committed to Orbit Store.
+func (s *Store) HasBusWakeReceipt(ctx context.Context, ticketID string) (bool, error) {
+	_, found, err := s.GetBusWakeReceipt(ctx, ticketID)
 	return found, err
 }
 
