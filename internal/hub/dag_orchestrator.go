@@ -679,6 +679,7 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	}
 	s.dispatchAttemptRecordWithMeta(ctx, *startRes.Attempt, attemptDispatchMeta{
 		promptOverride:      dec.prompt,
+		rawPrompt:           handoffPrompt,
 		promptPreDecorated:  true,
 		hasHebi8Opening:     dec.hasHebi8Opening,
 		presenceSeenAt:      dec.presenceSeenAt,

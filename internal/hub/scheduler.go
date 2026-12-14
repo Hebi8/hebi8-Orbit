@@ -590,6 +590,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 
 type attemptDispatchMeta struct {
 	promptOverride      string
+	rawPrompt           string
 	promptPreDecorated  bool
 	hasHebi8Opening     bool
 	presenceSeenAt      int64
@@ -625,6 +626,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 ) (protocol.AttemptDispatchFrame, int64, map[string]int64, int64, error) {
 	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
+	undecoratedPrompt := strings.TrimSpace(meta.rawPrompt)
 	swarmIdleTimeoutMs := meta.swarmIdleTimeoutMs
 	explicitFullPermission := false
 	forceNewProviderSession := att.TriggerKind == protocol.TriggerRolloverRenew
@@ -654,9 +656,12 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
-			if prompt == "" {
-				if p, ok := tp["prompt"].(string); ok {
+			if p, ok := tp["prompt"].(string); ok {
+				if prompt == "" {
 					prompt = p
+				}
+				if undecoratedPrompt == "" {
+					undecoratedPrompt = strings.TrimSpace(p)
 				}
 			}
 			if swarmIdleTimeoutMs <= 0 {
@@ -684,9 +689,14 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 	}
-	if prompt == "" {
+	if prompt == "" || (undecoratedPrompt == "" && (meta.promptPreDecorated || usedOverride)) {
 		if task, err := s.store.GetTask(ctx, att.TaskID); err == nil {
-			prompt = task.Goal
+			if prompt == "" {
+				prompt = task.Goal
+			}
+			if undecoratedPrompt == "" {
+				undecoratedPrompt = strings.TrimSpace(task.Goal)
+			}
 		}
 	}
 	// Live Working View rebuild at :renew dispatch time so fresh SQLite decisions, live Git/Bus state,
@@ -704,7 +714,10 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 	rawUserPrompt := prompt
-	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(prompt), "/")
+	if (meta.promptPreDecorated || usedOverride) && undecoratedPrompt != "" && strings.HasSuffix(prompt, undecoratedPrompt) {
+		rawUserPrompt = undecoratedPrompt
+	}
+	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(rawUserPrompt), "/")
 	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
@@ -847,15 +860,39 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		if wvBudget < 200 {
 			wvBudget = 200
 		}
-		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
-			TaskID:             att.TaskID,
-			TargetAdapter:      att.Adapter,
-			Purpose:            "session_fallback",
-			ExcludeAttemptID:   att.AttemptID,
-			ExistingPromptText: fbTail + "\n" + proj.SystemPrompt,
-			MaxTotalUnits:      wvBudget,
-		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-			fallbackFreshPrompt = openTag + strings.TrimSpace(wv.Rendered) + closeTag + "\n\n" + fbTail
+		assembleFB := func(budget int, tail string) string {
+			if budget < 200 {
+				budget = 200
+			}
+			wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
+				TaskID:             att.TaskID,
+				TargetAdapter:      att.Adapter,
+				Purpose:            "session_fallback",
+				ExcludeAttemptID:   att.AttemptID,
+				ExistingPromptText: tail + "\n" + proj.SystemPrompt,
+				MaxTotalUnits:      budget,
+			})
+			if wErr != nil || strings.TrimSpace(wv.Rendered) == "" {
+				return ""
+			}
+			return openTag + strings.TrimSpace(wv.Rendered) + closeTag + "\n\n" + tail
+		}
+		fallbackFreshPrompt = assembleFB(wvBudget, fbTail)
+		if fallbackFreshPrompt != "" {
+			envelope := fallbackFreshPrompt
+			if rawUserPrompt != "" && strings.HasSuffix(fallbackFreshPrompt, rawUserPrompt) {
+				envelope = strings.TrimSuffix(fallbackFreshPrompt, rawUserPrompt)
+			}
+			if excess := EstimateContextUnits(envelope) - WorkingViewMaxTotalUnits; excess > 0 {
+				retryBudget := wvBudget - excess - 4
+				if retryBudget < 600 && rawUserPrompt != "" && fbTail != rawUserPrompt {
+					fbTail = rawUserPrompt
+					retryBudget = WorkingViewMaxTotalUnits - overhead - 4
+				}
+				if shrunk := assembleFB(retryBudget, fbTail); shrunk != "" {
+					fallbackFreshPrompt = shrunk
+				}
+			}
 		}
 	}
 

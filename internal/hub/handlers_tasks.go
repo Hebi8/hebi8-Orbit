@@ -511,6 +511,7 @@ func (s *Server) createTaskInternalWithReviewGate(
 		}
 		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *res.Attempt, attemptDispatchMeta{
 			promptOverride:      dec.prompt,
+			rawPrompt:           promptForAttempt,
 			promptPreDecorated:  true,
 			hasHebi8Opening:     dec.hasHebi8Opening,
 			presenceSeenAt:      dec.presenceSeenAt,
@@ -974,6 +975,7 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			}
 			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *forkRes.Attempt, attemptDispatchMeta{
 				promptOverride:      dec.prompt,
+				rawPrompt:           req.Message,
 				promptPreDecorated:  true,
 				hasHebi8Opening:     dec.hasHebi8Opening,
 				presenceSeenAt:      dec.presenceSeenAt,
@@ -1164,6 +1166,7 @@ func (s *Server) followupTaskInternalWithReviewGate(
 		}
 		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *subRes.Attempt, attemptDispatchMeta{
 			promptOverride:      dec.prompt,
+			rawPrompt:           req.Message,
 			promptPreDecorated:  true,
 			hasHebi8Opening:     dec.hasHebi8Opening,
 			presenceSeenAt:      dec.presenceSeenAt,

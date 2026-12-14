@@ -2073,12 +2073,14 @@ func TestR2_LongBoundaryLineProtectsQuoteAndMiddleCorrectiveVerbatim(t *testing.
 	}
 }
 
-// R2 #8: Resumable Hebi8 turn with 12 unread inbox items (~1,800 units decorated prefix) + heavy
-// <spine_context> MUST keep FallbackFreshPrompt's total prepended envelope before rawUserPrompt <= 5,000 units!
+// R2 #8: Resumable Hebi8 turn via synchronous idle POST /api/tasks/{hebi8Id}/followup
+// (promptPreDecorated=true) with heavy Working View (decisions + verbatim + 1,800-unit <spine_context>)
+// PLUS 12 unread inbox items (~1,800 units decorated prefix) MUST keep FallbackFreshPrompt's total
+// prepended envelope before rawUserPrompt strictly <= 5,000 units!
 func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	env := setupWave1Env(t)
 	heavySpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
-		strings.Repeat("[note] Persistent context entry for budget stress test.\n", 95) +
+		strings.Repeat("[note] Persistent context entry for budget stress test with detailed rationale.\n", 90) +
 		"</spine_context>"
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return heavySpine, false, true
@@ -2092,9 +2094,12 @@ func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	_ = json.Unmarshal(raw, &hebi8Main)
 	hebi8ID := hebi8Main.Task.TaskID
 
-	// Turn 1 establishes resumable provider session on codex
+	// Turn 1 establishes resumable provider session on codex with substantial verified human content
+	// so Working View's unconstrained task + spine size is > 3,800 units.
+	turn1Msg := "建立 Hebi8 可恢复会话并锁定核心交付边界：\n" +
+		strings.Repeat("必须保持零 CGO 纯 Go 构建、不要破坏公共 REST API 契约、并保留完整审计轨迹。", 55)
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
-		Message: "建立 Hebi8 可恢复会话。",
+		Message: turn1Msg,
 		Adapter: protocol.AdapterCodex,
 		Mode:    protocol.FollowupModeQueue,
 	}, nil)
@@ -2102,9 +2107,26 @@ func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 		t.Fatalf("hebi8 turn 1 = %d: %s", code, string(raw))
 	}
 	dfH1 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
-	finishAttemptWithReply(t, env, dfH1, "prov_hebi8_resumable", "已建立。", protocol.AttemptSucceeded)
+	finishAttemptWithReply(t, env, dfH1, "prov_hebi8_resumable", "已建立并记录全部边界。", protocol.AttemptSucceeded)
 
-	// Create 12 participated tasks so Turn 2 carries heavy <hebi8_participated_inbox> prefix!
+	// Record several confirmed decisions so Section 2 is heavily populated as well.
+	for i := 0; i < 8; i++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/context/decisions", protocol.RecordContextDecisionRequest{
+			RuleID: fmt.Sprintf("hebi8.rule.%02d", i+1),
+			Change: protocol.DecisionPreserve,
+			Scope:  protocol.ContextDecisionScope{Task: hebi8ID, Artifact: fmt.Sprintf("module_%02d", i+1)},
+			Effect: protocol.ContextDecisionEffect{
+				Summary:     fmt.Sprintf("Strict invariant #%02d: %s", i+1, strings.Repeat("never regress continuity boundary ", 4)),
+				Requirement: fmt.Sprintf("Enforce invariant #%02d across every fresh instance", i+1),
+			},
+			Authority: protocol.AuthorityConfirmedHuman,
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("record decision %d = %d: %s", i+1, code, string(raw))
+		}
+	}
+
+	// Create 12 participated tasks so synchronous idle Turn 2 carries heavy <hebi8_participated_inbox> prefix!
 	for i := 0; i < 12; i++ {
 		code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
 			Title:   fmt.Sprintf("Inbox Heavy Task #%02d %s", i+1, strings.Repeat("项目进度跟踪", 4)),
@@ -2120,7 +2142,23 @@ func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 		finishAttemptWithReply(t, env, df, fmt.Sprintf("prov_fb_%d", i+1), strings.Repeat("详细结果汇报与代码改动摘要。", 14), protocol.AttemptSucceeded)
 	}
 
-	userMsg := "请继续处理当前工作"
+	// Verify unconstrained Working View is heavy enough (> 3,500 units) that omitting
+	// decoratedPrefixUnits on synchronous idle followup WOULD exceed 5,000 units!
+	unconstrainedWV, wErr := env.srv.AssembleWorkingView(context.Background(), hub.WorkingViewRequest{
+		TaskID:        hebi8ID,
+		TargetAdapter: protocol.AdapterCodex,
+		Purpose:       "session_fallback",
+		MaxTotalUnits: hub.WorkingViewMaxTotalUnits,
+	})
+	if wErr != nil {
+		t.Fatalf("AssembleWorkingView sanity check: %v", wErr)
+	}
+	if unconstrainedWV.TotalUnits < 3400 {
+		t.Fatalf("test setup sanity: expected unconstrained Working View >= 3400 units, got %d", unconstrainedWV.TotalUnits)
+	}
+
+	// Idle synchronous POST /api/tasks/{hebi8Id}/followup (promptPreDecorated=true path).
+	userMsg := "second"
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
 		Message: userMsg,
 		Adapter: protocol.AdapterCodex,
@@ -2130,15 +2168,55 @@ func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 		t.Fatalf("hebi8 turn 2 = %d: %s", code, string(raw))
 	}
 	dfH2 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	if !strings.Contains(dfH2.Prompt, "<hebi8_participated_inbox") {
+		t.Fatalf("expected synchronous idle turn 2 prompt to include <hebi8_participated_inbox>")
+	}
+	inboxStart := strings.Index(dfH2.Prompt, "<hebi8_participated_inbox")
+	inboxPrefixUnits := hub.EstimateContextUnits(strings.TrimSuffix(dfH2.Prompt[inboxStart:], userMsg))
+	if inboxPrefixUnits < 1000 {
+		t.Fatalf("test setup sanity: expected heavy <hebi8_participated_inbox> prefix >= 1000 units, got %d", inboxPrefixUnits)
+	}
+	if unconstrainedWV.TotalUnits+inboxPrefixUnits <= hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("test setup sanity: expected unconstrainedWV(%d) + inboxPrefix(%d) > %d so the test truly catches budget regression",
+			unconstrainedWV.TotalUnits, inboxPrefixUnits, hub.WorkingViewMaxTotalUnits)
+	}
 	if !strings.Contains(dfH2.FallbackFreshPrompt, `<session_recovery_opening`) {
 		t.Fatalf("expected FallbackFreshPrompt on resumable Hebi8 turn 2")
 	}
+	if !strings.HasSuffix(dfH2.FallbackFreshPrompt, userMsg) {
+		t.Fatalf("expected FallbackFreshPrompt to preserve trailing raw user message %q", userMsg)
+	}
 	fbEnvelope := strings.TrimSuffix(dfH2.FallbackFreshPrompt, userMsg)
-	if units := hub.EstimateContextUnits(fbEnvelope); units > hub.WorkingViewMaxTotalUnits {
-		t.Fatalf("R2 #8: FallbackFreshPrompt envelope (including inbox prefix) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
+	fbUnits := hub.EstimateContextUnits(fbEnvelope)
+	t.Logf("R2 #8 sync-idle budget check: unconstrainedWV=%d inboxPrefix=%d actualFallbackEnvelope=%d (limit=%d)",
+		unconstrainedWV.TotalUnits, inboxPrefixUnits, fbUnits, hub.WorkingViewMaxTotalUnits)
+	if fbUnits > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("R2 #8: synchronous idle FallbackFreshPrompt envelope (including inbox prefix) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, fbUnits)
+	}
+	if !strings.Contains(dfH2.FallbackFreshPrompt, "<hebi8_participated_inbox") {
+		t.Fatalf("expected FallbackFreshPrompt to retain <hebi8_participated_inbox> within bounded <= 5,000 envelope")
 	}
 	if strings.Contains(dfH2.FallbackFreshPrompt, "<spine_context") && !strings.Contains(dfH2.FallbackFreshPrompt, "</spine_context>") {
 		t.Fatalf("FallbackFreshPrompt sliced <spine_context> mid-XML")
+	}
+	finishAttemptWithReply(t, env, dfH2, "prov_hebi8_resumable", "继续处理中。", protocol.AttemptSucceeded)
+
+	// Synchronous idle slash command (/compact) must still be recognized cleanly against rawUserPrompt
+	// and must not attach FallbackFreshPrompt or <active_decisions>.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: "/compact",
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("hebi8 slash turn = %d: %s", code, string(raw))
+	}
+	dfSlash := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	if dfSlash.FallbackFreshPrompt != "" {
+		t.Fatalf("expected empty FallbackFreshPrompt on synchronous idle /compact, got %d units", hub.EstimateContextUnits(dfSlash.FallbackFreshPrompt))
+	}
+	if strings.Contains(dfSlash.Prompt, "<active_decisions") {
+		t.Fatalf("expected no <active_decisions> delta on synchronous idle /compact")
 	}
 }
 
