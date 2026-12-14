@@ -156,9 +156,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 
 		actorKind := protocol.ActorHuman
-		// Allow explicit downward privilege scoping for PA-initiated calls (never upward!)
-		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Orbit-Actor-Kind")), "pa") {
+		// Allow explicit downward privilege scoping for non-human callers (never upward!).
+		switch strings.ToLower(strings.TrimSpace(r.Header.Get("X-Orbit-Actor-Kind"))) {
+		case "pa":
 			actorKind = protocol.ActorPA
+		case "agent", "runner":
+			actorKind = protocol.ActorAgent
+		case "system", "schedule":
+			actorKind = protocol.ActorSystem
+		}
+		if actorKind == protocol.ActorHuman && (strings.TrimSpace(r.Header.Get("X-Orbit-Attempt-Id")) != "" || strings.TrimSpace(r.Header.Get("X-Orbit-Runner-Token")) != "") {
+			actorKind = protocol.ActorAgent
 		}
 
 		ctx := withActor(r.Context(), actor, actorKind)

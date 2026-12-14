@@ -1085,6 +1085,7 @@ func (s *Server) handleCreateAnnotation(w http.ResponseWriter, r *http.Request) 
 		ExternalKey:    extKey,
 		Anchor:         req.Anchor,
 		Body:           req.Body,
+		ActorKind:      actorKindFromContext(r.Context()),
 		ActorID:        actorFromContext(r.Context()),
 	})
 	if errors.Is(err, store.ErrNotFound) {

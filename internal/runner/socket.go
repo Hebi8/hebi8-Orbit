@@ -141,6 +141,7 @@ func startLocalSocketServer(
 	for _, action := range []string{
 		"spawn", "list", "send", "read", "cancel", "board-read", "board-post",
 		"bus-say", "bus-read", "bus-news", "bus-subscribe", "bus-schedule", "bus-hook-check",
+		"context-decision",
 	} {
 		mux.HandleFunc("/delegate/"+action, handleDelegateAction(action))
 	}

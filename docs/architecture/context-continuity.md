@@ -39,13 +39,13 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 ### 3.1 初始分层规则
 
 - `hebi8`：`project_id == "_pa"`（采用 Git-Tree 折叠换代，不走线状自动 `:seal`）。
-- `worker`：所有子会话（`parent_task_id != ""`）、委派任务（`delegated_by_task_id != ""`）、Bus 唤醒派生（`bus_spawn`）、定时/事件触发（`schedule_trigger`）、Review Gate（`review_gate`）、PA 非 `_pa` 派发（`pa_dispatch`）或任意非人类创建的任务。
+- `worker`：所有子会话（`parent_task_id != ""`）、委派任务（`delegated_by_attempt_id != ""`）、Bus 唤醒派生（`bus_spawn`）、定时/事件触发（`schedule_trigger`）、Review Gate（`review_gate`）、PA 非 `_pa` 派发（`pa_dispatch`）或任意非人类创建的任务。
 - `interactive`：顶层人类直接创建的任务，或由人类接管晋升后的原 `worker` 任务。
 
 ### 3.2 Worker 策略与原厂压缩观测
 
 - **禁用无条件自动封存**：`maybeTriggerAutoRollover` 仅对 `tier == "interactive"` 生效；`worker` 任务在回合末达到 350K/40% 等用量阈值时**不会**触发后台自动 `:seal`。
-- **压缩观测不触发自动冷切换**：当 `acp.usage` 在同批或跨回合出现陡降（下降 `> 35%` 且 `> 40,000` tokens）时，`RecordTaskUsageSamplesForContinuity` 仅更新 `degraded_by_native_compact = 1` 并向 `events` 写入一条 `acp.compact_detected` 审计观测事件，**绝不**因此自动触发冷封存或重置底层 ACP 会话。
+- **压缩观测不触发自动冷切换**：按底层运行实例（`peak_usage_session_key`）独立跟踪峰值用量；当 `acp.usage` 在同实例内出现陡降（下降 `> 35%` 且 `> 40,000` tokens）时，`RecordTaskUsageSamplesForContinuity` 仅更新 `degraded_by_native_compact = 1` 并向 `events` 写入一条 `acp.compact_detected` 审计观测事件，**绝不**因此自动触发冷封存或重置底层 ACP 会话，且切换全新会话实例不会误报压缩。
 - **手动控制保留**：显式 `/rollover [hint]` 与 Git Checkpoint 在 `interactive` 与 `worker` 上均保持可用。
 
 ### 3.3 人类接管原子晋升（`worker → interactive`）
@@ -72,14 +72,14 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 **Hub 侧权威门控**（忽略客户端声称的 `authority`）：
 
-1. 携带 `quote` 时，Hub 必须核验 `quote.ref` 对应本任务的 `task_context_inputs` 行，且 `rangeBytes` 与 `sha256` 严格命中某条 `trusted = true` 的 `human` 分片；校验失败或指向机器回执分片时一律返回 `403 ERR_FORBIDDEN`。
-2. 经鉴权的人类 API/CLI 操作（`ActorHuman`）可直接确立 `confirmed_human`；通过 Runner 代理口（`POST /api/runner/delegate/context-decision`）提交的 Agent/模型提案若无已校验原话 `quote`，强制降级为 `candidate_unverified`，**不会进入生效规则集**，仅在工作视图第 5 段作为显式 `[UNVERIFIED GAP · NOT ACTIVE]` 缺口提示。
+1. 携带 `quote` 时，Hub 必须核验 `quote.ref` 严格指向目标 `inputId`（且目标记录已派发不可变，拒绝引用未消费的可变队列项），且规范原始 UTF-8 字节范围 `rangeBytes` 与 `sha256` 严格命中某条 `trusted = true` 的 `human` 分片；校验失败或指向机器回执分片时一律返回 `403 ERR_FORBIDDEN`。
+2. 经鉴权的人类 API/CLI 操作（`ActorHuman`）可直接确立 `confirmed_human`；通过 Runner 代理口（`POST /api/runner/delegate/context-decision`）、Runner Outbox 或携带 Runner/Agent 身份的 CLI 提交的提案若无已校验原话 `quote`，强制降级为 `candidate_unverified`，**不会进入生效规则集**且不可 `release` 已确认规则，仅在工作视图第 5 段作为显式 `[UNVERIFIED GAP · NOT ACTIVE]` 缺口提示。
 
 ### 4.2 作用域级 `replaces` 净生效解析（`ResolveContextDecisions`）
 
 - 仅 `confirmed_human` 决策进入 `activeDecisions` 并具备取代（supersede）旧决策的权限；
 - 被取代的旧决策从提示词活跃投影中彻底移除（消除新旧规则在上下文中互相打架），同时完整保留在 `events` 追加历史与 `supersededIds` 中供审计；
-- **作用域保护**：带有条件限定（如 `condition = "mobile"`）的例外规则即使在 `replaces` 中引用了通用基线（`condition = ""` 或 `"desktop"`）或其他规则 ID（如 `review-entry`），也**绝不会**撤销未触及的基线或兄弟规则；同作用域（如 `desktop → desktop`）替换或显式 `release` 才移除对应旧规则。
+- **作用域保护与按 `effectiveFrom` 排序**：解析优先按规范 `effectiveFrom`（已校验来源输入序/回合序）排序，仅在同一生效点下以 `recordedSeq` 破平；隐式取代严格要求四元组 `(task, artifact, condition, ruleId)` 完全匹配，绝不误伤兄弟 `ruleId` 或未触及的通用基线。
 
 ---
 
@@ -92,10 +92,10 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 | 分段 | 上限（units） | 衰减速度 / 真源策略 |
 |---|---:|---|
 | 1. `Current Focus & Immediate Why` | `<= 300` | 慢衰减：最新 `confirmed_human` 的 `set_focus` 或清洗后的任务目标/用户提示 |
-| 2. `Confirmed Active Boundaries & Overrides` | `<= 500` | 慢衰减：仅投影 `ResolveContextDecisions` 净生效规则（附带紧凑 `[replaces=<ids>]` 溯源标记）+ Rollover 锁定不变量（已取代旧规则不出现） |
-| 3. `Pure Human Verbatim` | `<= 700` | 中速衰减：仅从 `task_context_inputs` 读取 `trusted=true` 人类分片；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单句采用**极性安全句边界裁剪**（绝不在「但是/不过/除非/不要/禁止/however/unless/never」等转折否定子句前截断翻转语义） |
-| 4. `Live Working Set` | `<= 750` | 快衰减（旧工具输出归零）：只读重算 SQLite 实时状态（子任务、Review Gate、Wakeup Edge、WakeGate、待审批、Worktree）、本机 50ms 只读 `git --no-optional-locks status`、以及**严格只读 Bus Peek**（`HookCheck(peek=true)` / `PeekUnreadMessages` / `PullNews(Peek=true)`，**零游标推进**） |
-| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | 中速衰减：近期 Delivery 与助手结论、Hebi8 紧凑节点索引、`[UNVERIFIED GAP]` 未确认候选缺口、以及 `h8o hebi8 expand` / `h8o context decisions` / `h8c` 寻址指针 |
+| 2. `Confirmed Active Boundaries & Overrides` | `<= 500` | 慢衰减：仅投影 Hub 确认的 `ResolveContextDecisions` 净生效规则（最新优先装包、内联展示短版已校验人类原话 `— [inputId]: "..."` 与 `[replaces=<ids>]` 溯源，超限时显式提示 `+N omitted active decisions`；绝不混入模型自撰的 `StateCard.LockedInvariants`） |
+| 3. `Pure Human Verbatim` | `<= 700` | 中速衰减：仅从 `task_context_inputs` 读取已派发的 `trusted=true` 人类分片（严格排除未消费队列项）；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单条优先保留结尾限定/纠偏完整句并附显式 `[...bytes X..Y omitted from <inputId>...]` 省略标记 |
+| 4. `Live Working Set` | `<= 750` | 快衰减（旧工具输出归零）：只读重算 SQLite 实时状态（子任务、Review Gate、Wakeup Edge、WakeGate、待审批、Worktree）、优先探测任务实际隔离 Worktree 目录的 50ms 只读 `git --no-optional-locks status`、以及**严格只读 Bus Peek**（`HookCheck(peek=true)` / `PeekUnreadMessages` / `PullNews(Peek=true)`，**零游标推进**） |
+| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | 中速衰减：近期 Delivery 与助手结论、标明 `[Prior segment summary (unverified note)]` 的前段 `StateCard` 备注、Hebi8 紧凑节点索引、`[UNVERIFIED GAP]` 未确认候选缺口、以及 `h8o hebi8 expand` / `h8o context decisions` / `h8c` 寻址指针 |
 | 6. `Entrypoints & Conditions` | `<= 400` | 按角色过滤的高风险边界与入口提示（预算吃紧时最先收缩） |
 | **任务视图小计** | **`<= 3,200`** | 硬上限（按 Sec6→Sec4→Sec5→Sec2→Sec1→Sec3 顺序兜底裁剪，最后保护人类原话） |
 | **可选 `h8s` 主体快照** | **`<= 1,800`**（Interactive/Hebi8）<br>**`<= 550`**（Worker） | 仅在目标适配器未配置原生 SessionStart `h8s` Hook 且原 Prompt 不含 `<spine_context` 时注入；本地热快照优先，CLI 兜底严格 `< 15ms` fail-open；XML 裁剪保证闭合 `</spine_context>` 标签完整 |
@@ -103,9 +103,9 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 ### 5.2 三条新实例路径共享同一底座
 
-1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttempt` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`；`POST /api/hebi8/fold` 在生成 `Hebi8LineNode` 时确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`（并在层级合并 `FoldExcessLevels` 中确定性求并，零热路径 LLM 祖先重写）。
-2. **Interactive 会话 `:renew` 与兜底**：`buildPendingSwitchFromCard` / `buildColdRolloverPendingSwitch` 直接调用 `AssembleWorkingView` 产出 `<session_rollover_handoff ... view="working_view_v1">` 与 `<session_rollover_fallback ... view="working_view_v1">`。
-3. **跨适配器/模型新会话交接**：`buildCrossAdapterDeltaBlock` 在目标适配器首次开新底层 ACP 会话（`ProviderSessionID == "" && SessionLastSyncedAttemptNo == 0`）时调用 `AssembleWorkingView`（并传递 `MinAttemptNo = watermark` 严格隔离 `/reset` 前历史）产出 `<cross_adapter_delta ... view="working_view_v1">`；复用已有活会话时继续按 `<= 6,000` runes 上限增量同步未见回合并附带紧凑 `<active_decisions>`。
+1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 后按实际展示条目 ACK）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`。
+2. **Interactive 会话 `:renew` 与兜底**：在 `:renew` 启动与派发时刻按当前 SQLite 决策与**目标适配器**原生 Hook 去重能力**实时重建** `<session_rollover_handoff ... view="working_view_v1">` 与 `<session_rollover_fallback ... view="working_view_v1">`，全程遵守 `delta_floor_attempt_no`（`/reset` 隔离线）且不做裸字符 XML 截断。
+3. **跨适配器/模型新会话交接与同适配器决策增量**：`buildCrossAdapterDeltaBlock` 在首次开新底层 ACP 会话时调用 `AssembleWorkingView`（严格传递 `/reset` 隔离线）；在复用既有活会话（含同适配器延续）时独立跟踪 `last_synced_decision_seq` 水位、预留独立预算同步 `<active_decisions>`（全部 `release` 时输出显式 `status="empty"` 标记），同时在可恢复派发帧上附带 `fallbackFreshPrompt` 以兜底 Runner `LoadSession -> NewSession` 冷回退。
 
 ---
 

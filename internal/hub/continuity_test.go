@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -814,4 +815,984 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 		t.Fatalf("agy has native hook active; Hebi8 fold opening MUST NOT double-inject <spine_context>:\n%s", dfH2.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfH2, "prov_hebi8_g2", "测试全部通过。", protocol.AttemptSucceeded)
+}
+
+func runGitForHubTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// R1 #1 & #12:
+// - Combined Hebi8 fold opening + 12 unread participated inbox items stays strictly <= 5,000 units
+//   with balanced XML tags and intact confirmed decisions (NO raw 4,000-rune XML slicing!).
+// - Bare pre-prompt running frame and pre-prompt crash leave ALL inbox items unread.
+// - Once driver observes prompt (ACP output event), ONLY items actually displayed in the prompt are ACKed;
+//   budget-omitted items remain unread!
+func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
+	ctx := context.Background()
+	env := setupWave1Env(t)
+
+	// Heavy spine snapshot (~1,800 units on codex) to stress-test combined fold opening + 12 inbox items <= 5,000 units!
+	heavySpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
+		strings.Repeat("[note] Keep architecture minimal and preserve strict budget caps across fold rollovers.\n", 95) +
+		"</spine_context>"
+	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		if adapter == protocol.AdapterCodex {
+			return heavySpine, false, true
+		}
+		return "<spine_context>native</spine_context>", true, true
+	})
+
+	// 1. Initialize Hebi8, run Turn 1, record a confirmed decision, and fold.
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebi8Main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &hebi8Main)
+	hebi8ID := hebi8Main.Task.TaskID
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Hebi8 第一轮：建立核心基线。",
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("hebi8 turn 1 = %d: %s", code, string(raw))
+	}
+	dfH1 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfH1, "prov_h1", "已确认核心基线。", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/decisions", protocol.RecordContextDecisionRequest{
+		RuleID: "keep-xml-intact",
+		Scope:  protocol.ContextDecisionScope{Artifact: "working-view"},
+		Change: protocol.DecisionRestrict,
+		Effect: protocol.ContextDecisionEffect{Summary: "CRITICAL_CONFIRMED_DECISION_MUST_SURVIVE_BUDGET"},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/hebi8/decisions = %d: %s", code, string(raw))
+	}
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/fold", protocol.Hebi8FoldRequest{
+		Title: "Heavy budget fold",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/hebi8/fold = %d: %s", code, string(raw))
+	}
+
+	// 2. Create 12 participated top-level tasks with verbose summaries so combined budget clips the inbox cleanly.
+	taskIDs := make([]string, 0, 12)
+	for i := 0; i < 12; i++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+			Title:   fmt.Sprintf("Participated Task #%02d %s", i+1, strings.Repeat("状态跟踪与进度记录", 4)),
+			Goal:    fmt.Sprintf("Finish participated deliverable #%02d", i+1),
+			Adapter: protocol.AdapterCodex,
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("create task %d = %d: %s", i+1, code, string(raw))
+		}
+		var ct protocol.CreateTaskResponse
+		_ = json.Unmarshal(raw, &ct)
+		taskIDs = append(taskIDs, ct.Task.TaskID)
+		df := env.waitDispatchForTask(t, ct.Task.TaskID, 5*time.Second)
+		longReply := fmt.Sprintf("Task #%02d completed: %s", i+1, strings.Repeat("详细结果汇报包含代码改动与测试验证摘要。", 14))
+		finishAttemptWithReply(t, env, df, fmt.Sprintf("prov_p_%d", i+1), longReply, protocol.AttemptSucceeded)
+	}
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var beforeInbox protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &beforeInbox)
+	if beforeInbox.UnreadCount != 12 {
+		t.Fatalf("expected 12 unread inbox items before Hebi8 turn, got %d", beforeInbox.UnreadCount)
+	}
+
+	// 3. Send post-fold Hebi8 turn on codex (triggers BOTH <hebi8_fold_opening> + <spine_context> + <hebi8_participated_inbox>).
+	userMsg := "汇总当前进展"
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: userMsg,
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("hebi8 post-fold turn = %d: %s", code, string(raw))
+	}
+	dfH2 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+
+	// R1 #12: Total prepended envelope (everything before userMsg) MUST be <= 5,000 units with balanced XML and intact confirmed decision!
+	envelope := strings.TrimSuffix(dfH2.Prompt, userMsg)
+	if units := hub.EstimateContextUnits(envelope); units > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("R1 #12: combined fold opening + inbox exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
+	}
+	if !strings.Contains(dfH2.Prompt, "<hebi8_fold_opening>") || !strings.Contains(dfH2.Prompt, "</hebi8_fold_opening>") {
+		t.Fatalf("expected intact <hebi8_fold_opening>...</hebi8_fold_opening> tags")
+	}
+	if strings.Contains(dfH2.Prompt, "<spine_context") && !strings.Contains(dfH2.Prompt, "</spine_context>") {
+		t.Fatalf("R1 #12: <spine_context> was sliced mid-XML!")
+	}
+	if !strings.Contains(dfH2.Prompt, "CRITICAL_CONFIRMED_DECISION_MUST_SURVIVE_BUDGET") {
+		t.Fatalf("R1 #12: confirmed decision was dropped under heavy inbox/spine pressure")
+	}
+
+	// Count how many of the 12 task IDs were actually displayed inside <hebi8_participated_inbox>.
+	displayed := 0
+	for _, tid := range taskIDs {
+		if strings.Contains(dfH2.Prompt, tid) {
+			displayed++
+		}
+	}
+	if displayed == 0 || displayed >= 12 {
+		t.Fatalf("expected budget-bounded partial inbox display (1..11 of 12), got displayed=%d\nprompt units=%d", displayed, hub.EstimateContextUnits(envelope))
+	}
+
+	// R1 #1: Bare pre-prompt running frame MUST NOT ACK any inbox items!
+	sendAttemptRunningOnly(t, env, dfH2, 1)
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var afterRunning protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &afterRunning)
+	if afterRunning.UnreadCount != 12 {
+		t.Fatalf("R1 #1: bare pre-prompt running frame ACKed inbox early! got unread=%d want=12", afterRunning.UnreadCount)
+	}
+
+	// R1 #1: Pre-prompt crash (failed before drv.Prompt) MUST STILL preserve ALL 12 unread inbox items!
+	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "inst-r1-1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  dfH2.AttemptID,
+		LeaseToken: dfH2.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2,
+			EventID:   "evt_fail_before_prompt_" + dfH2.AttemptID,
+			FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{
+				"state":              string(protocol.AttemptFailed),
+				"errorCode":          "SESSION_PREPARE_FAILED",
+				"errorDetail":        "runner crashed before drv.Prompt",
+				"promptNotDelivered": true,
+			},
+			TS: time.Now().UnixMilli(),
+		}},
+	}); err != nil {
+		t.Fatalf("ingest pre-prompt crash: %v", err)
+	}
+	waitAttemptTerminalLocal(t, env.st, dfH2.AttemptID)
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var afterCrash protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &afterCrash)
+	if afterCrash.UnreadCount != 12 {
+		t.Fatalf("R1 #1: pre-prompt crash dropped unread inbox items! got unread=%d want=12", afterCrash.UnreadCount)
+	}
+
+	// Now retry Hebi8 turn and let driver actually observe the prompt (ACP message batch) ->
+	// ONLY the displayed items are ACKed; budget-omitted items remain unread!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: userMsg,
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("hebi8 retry turn = %d: %s", code, string(raw))
+	}
+	dfH3 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	displayedRetry := 0
+	for _, tid := range taskIDs {
+		if strings.Contains(dfH3.Prompt, tid) {
+			displayedRetry++
+		}
+	}
+	if displayedRetry == 0 || displayedRetry >= 12 {
+		t.Fatalf("expected partial display on retry, got %d/12", displayedRetry)
+	}
+	finishAttemptWithReply(t, env, dfH3, "prov_h3", "收到，已处理展示项。", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var afterObserved protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &afterObserved)
+	wantRemaining := 12 - displayedRetry
+	if afterObserved.UnreadCount != wantRemaining {
+		t.Fatalf("R1 #1: expected ONLY displayed %d items ACKed (remaining=%d), got unread=%d", displayedRetry, wantRemaining, afterObserved.UnreadCount)
+	}
+}
+
+// R1 #2a & #2b:
+// - Continuing same-adapter sessions sync new confirmed decisions via <active_decisions> even with 0 cross-adapter turns.
+// - Unchanged decisions are NOT redundantly re-sent.
+// - Releasing the last active rule emits <active_decisions status="empty" ... released_rules="...">.
+// - Heavy cross-adapter turn history NEVER crowds out <active_decisions> (dedicated reserved budget).
+// - Resumable dispatches bundle FallbackFreshPrompt (<session_recovery_opening ... view="working_view_v1">).
+func TestR1_SameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
+	env := setupWave1Env(t)
+	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		return "", false, false
+	})
+
+	// Turn 1 on agy
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Decision Delta Task",
+		Goal:    "Initial setup on agy",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	finishAttemptWithReply(t, env, df1, "prov_agy_s1", "Turn 1 done.", protocol.AttemptSucceeded)
+
+	// Record confirmed rule-alpha externally via human API
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
+		RuleID: "rule-alpha",
+		Scope:  protocol.ContextDecisionScope{Artifact: "api"},
+		Change: protocol.DecisionRestrict,
+		Effect: protocol.ContextDecisionEffect{Summary: "Never break v1 REST payload"},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("record rule-alpha = %d: %s", code, string(raw))
+	}
+	var decAlpha protocol.ContextDecision
+	_ = json.Unmarshal(raw, &decAlpha)
+
+	// Turn 2 on SAME adapter (agy): MUST sync <active_decisions> AND bundle FallbackFreshPrompt!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Continue on agy step 2",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup 2 = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df2.Prompt, "<active_decisions") || !strings.Contains(df2.Prompt, "Never break v1 REST payload") {
+		t.Fatalf("R1 #2a: same-adapter turn 2 missing <active_decisions> delta:\n%s", df2.Prompt)
+	}
+	if !strings.Contains(df2.FallbackFreshPrompt, `<session_recovery_opening`) ||
+		!strings.Contains(df2.FallbackFreshPrompt, `view="working_view_v1"`) ||
+		!strings.Contains(df2.FallbackFreshPrompt, "Never break v1 REST payload") {
+		t.Fatalf("R1 #2b: resumable dispatch missing FallbackFreshPrompt Working View:\n%s", df2.FallbackFreshPrompt)
+	}
+	finishAttemptWithReply(t, env, df2, "prov_agy_s1", "Turn 2 done.", protocol.AttemptSucceeded)
+
+	// Turn 3 on SAME adapter (agy) with NO decision changes: MUST NOT resend <active_decisions>!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Continue on agy step 3",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup 3 = %d: %s", code, string(raw))
+	}
+	df3 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if strings.Contains(df3.Prompt, "<active_decisions") {
+		t.Fatalf("same-adapter turn 3 should NOT resend unchanged <active_decisions>:\n%s", df3.Prompt)
+	}
+	finishAttemptWithReply(t, env, df3, "prov_agy_s1", "Turn 3 done.", protocol.AttemptSucceeded)
+
+	// Release rule-alpha so active decisions transition to EMPTY!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
+		RuleID:   "rule-alpha",
+		Scope:    protocol.ContextDecisionScope{Artifact: "api"},
+		Change:   protocol.DecisionRelease,
+		Effect:   protocol.ContextDecisionEffect{Summary: "Released v1 lock"},
+		Replaces: []string{decAlpha.ID},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("release rule-alpha = %d: %s", code, string(raw))
+	}
+
+	// Turn 4 on SAME adapter (agy): MUST emit explicit status="empty" cleared marker!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Continue on agy step 4",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup 4 = %d: %s", code, string(raw))
+	}
+	df4 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(df4.Prompt, `<active_decisions status="empty"`) || !strings.Contains(df4.Prompt, `released_rules="rule-alpha"`) {
+		t.Fatalf("R1 #2a: releasing last active rule MUST emit explicit status=\"empty\" marker:\n%s", df4.Prompt)
+	}
+	finishAttemptWithReply(t, env, df4, "prov_agy_s1", "Turn 4 done.", protocol.AttemptSucceeded)
+
+	// Heavy cross-adapter turns on codex + new confirmed rule-beta -> returning to resumed agy MUST NOT crowd out <active_decisions>!
+	for i := 0; i < 4; i++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+			Message: fmt.Sprintf("Codex heavy turn %d: %s", i+1, strings.Repeat("verbose context payload ", 40)),
+			Adapter: protocol.AdapterCodex,
+			Mode:    protocol.FollowupModeQueue,
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("codex turn %d = %d: %s", i+1, code, string(raw))
+		}
+		dfC := env.waitDispatchForTask(t, taskID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfC, "prov_codex_heavy", strings.Repeat("Extensive codex analysis output with code snippets and logs. ", 50), protocol.AttemptSucceeded)
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
+		RuleID: "rule-beta",
+		Scope:  protocol.ContextDecisionScope{Artifact: "db"},
+		Change: protocol.DecisionRestrict,
+		Effect: protocol.ContextDecisionEffect{Summary: "BETA_RESERVED_BUDGET_INVARIANT"},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("record rule-beta = %d: %s", code, string(raw))
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Back to agy after heavy codex turns",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("back to agy = %d: %s", code, string(raw))
+	}
+	dfBack := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(dfBack.Prompt, "<active_decisions") || !strings.Contains(dfBack.Prompt, "BETA_RESERVED_BUDGET_INVARIANT") {
+		t.Fatalf("R1 #2a: heavy cross-adapter turns crowded out <active_decisions>:\n%s", dfBack.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfBack, "prov_agy_s1", "Back on agy.", protocol.AttemptSucceeded)
+}
+
+// R1 #3: Sending a leading slash command (/compact) right after a Hebi8 fold MUST NOT prepend
+// <hebi8_fold_opening> before /compact AND MUST preserve the pending fold opening for the next real turn!
+func TestR1_Hebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
+	env := setupWave1Env(t)
+	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		return "", false, false
+	})
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebi8Main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &hebi8Main)
+	hebi8ID := hebi8Main.Task.TaskID
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Hebi8 第一轮：锁定重要决策。",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("hebi8 turn 1 = %d: %s", code, string(raw))
+	}
+	df1 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	finishAttemptWithReply(t, env, df1, "prov_hs1", "收到。", protocol.AttemptSucceeded)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/fold", protocol.Hebi8FoldRequest{
+		Title: "Slash test fold",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("fold = %d: %s", code, string(raw))
+	}
+
+	// Send /compact immediately after fold -> MUST NOT prepend <hebi8_fold_opening>!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: "/compact",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup /compact = %d: %s", code, string(raw))
+	}
+	dfSlash := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	if !strings.HasPrefix(strings.TrimSpace(dfSlash.Prompt), "/compact") || strings.Contains(dfSlash.Prompt, "<hebi8_fold_opening>") {
+		t.Fatalf("R1 #3: fold opening swallowed /compact slash command:\n%s", dfSlash.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfSlash, "prov_hs1", "Compacted.", protocol.AttemptSucceeded)
+
+	// Next real user turn MUST still receive <hebi8_fold_opening>!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: "现在正式开始下一段工作。",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup real turn = %d: %s", code, string(raw))
+	}
+	dfReal := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	if !strings.Contains(dfReal.Prompt, "<hebi8_fold_opening>") || !strings.Contains(dfReal.Prompt, "锁定重要决策") {
+		t.Fatalf("R1 #3: pending fold opening was consumed by /compact instead of delivered on next real turn:\n%s", dfReal.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfReal, "prov_hs2", "开始工作。", protocol.AttemptSucceeded)
+}
+
+// R1 #5: Authenticated non-human actor (X-Orbit-Actor-Kind: pa) calling /queue (with omitted source),
+// PATCH /queue/{inputId}, or /dispatch-annotations MUST NEVER stamp human_direct or promote worker -> interactive!
+func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
+	ctx := context.Background()
+	_, st, ts, _ := setupSubsessionHub(t)
+
+	// Create parent + child worker
+	parent, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:       "demo-app",
+		Title:           "Parent",
+		Goal:            "Parent goal",
+		MachineID:       "hub-node",
+		Adapter:         protocol.AdapterAgy,
+		ActorKind:       protocol.ActorHuman,
+		InputProvenance: protocol.InputProvenanceHumanDirect,
+	})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	worker, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:       "demo-app",
+		ParentTaskID:    parent.Task.TaskID,
+		Title:           "Worker Child",
+		Goal:            "Automated child task",
+		MachineID:       "hub-node",
+		Adapter:         protocol.AdapterAgy,
+		ActorKind:       protocol.ActorAgent,
+		InputProvenance: protocol.InputProvenanceAgentDelegation,
+		CreateAttempt:   true,
+	})
+	if err != nil || worker.Attempt == nil {
+		t.Fatalf("create worker: %v", err)
+	}
+	workerID := worker.Task.TaskID
+
+	paHeaders := map[string]string{
+		"X-Orbit-Actor-Kind": "pa",
+		"X-Orbit-Actor":      "hebi8-pa",
+	}
+
+	// 1. POST /queue with PA identity and OMITTED source!
+	resp, body := doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+workerID+"/queue", map[string]any{
+		"kind": "followup",
+		"body": "PA queued automated check",
+	}, paHeaders)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("PA POST /queue = %d: %s", resp.StatusCode, string(body))
+	}
+	var pi protocol.PendingInput
+	_ = json.Unmarshal(body, &pi)
+	if pi.Source == protocol.PendingSourceHuman {
+		t.Fatalf("R1 #5: PA /queue with omitted source stamped human source: %+v", pi)
+	}
+
+	// 2. PATCH /queue/{inputId} with PA identity MUST NOT promote worker!
+	resp, body = doJSONReq(t, http.MethodPatch, ts.URL+"/api/tasks/"+workerID+"/queue/"+pi.InputID, map[string]any{
+		"body": "PA edited queued automated check",
+	}, paHeaders)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PA PATCH /queue = %d: %s", resp.StatusCode, string(body))
+	}
+
+	cont, err := st.GetTaskContinuityState(ctx, workerID)
+	if err != nil || cont.Tier != protocol.ContinuityTierWorker {
+		t.Fatalf("R1 #5: PA /queue MUST NOT promote worker -> interactive; got %+v (err=%v)", cont, err)
+	}
+	inputs, err := st.ListTaskContextInputs(ctx, workerID, 10)
+	if err != nil {
+		t.Fatalf("ListTaskContextInputs: %v", err)
+	}
+	for _, inp := range inputs {
+		if inp.HasVerifiedHuman || inp.Provenance == protocol.InputProvenanceHumanDirect {
+			t.Fatalf("R1 #5: PA /queue recorded trusted human provenance: %+v", inp)
+		}
+	}
+
+	// 3. Create annotation + POST /dispatch-annotations with PA identity MUST NOT promote worker or mark trusted human!
+	if _, err := st.WriteDB().ExecContext(ctx, `
+		INSERT INTO deliveries (
+			delivery_id, project_id, task_id, attempt_id, source_machine_id,
+			repo_identity, base_sha, head_sha, git_ref, kind, summary,
+			manifest_json, verified_machines_json, ryugi_sync_state, late_arrival, pinned, created_at
+		) VALUES ('dlv_r1_worker_1', 'demo-app', ?, ?, 'hub-node', 'demo-app', 'abc1234', 'def5678', 'refs/orbit/deliveries/dlv_r1_worker_1', 'code_diff', 'worker diff', '{}', '{}', 'none', 0, 1, ?)
+	`, workerID, worker.Attempt.AttemptID, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("seed delivery on worker: %v", err)
+	}
+	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/deliveries/dlv_r1_worker_1/annotations", protocol.CreateAnnotationRequest{
+		Source: protocol.AnnotationSourceDiffDrawer,
+		Anchor: protocol.AnnotationAnchor{Path: "main.go", StartLine: 1, EndLine: 2},
+		Body:   "PA review note",
+	}, paHeaders)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("PA create annotation = %d: %s", resp.StatusCode, string(body))
+	}
+	var annResp protocol.CreateAnnotationResponse
+	_ = json.Unmarshal(body, &annResp)
+
+	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+workerID+"/dispatch-annotations", protocol.DispatchAnnotationsRequest{
+		AnnotationIDs: []string{annResp.Annotation.AnnotationID},
+		Message:       "PA dispatch note",
+		Mode:          protocol.FollowupModeQueue,
+	}, paHeaders)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		t.Fatalf("PA dispatch-annotations = %d: %s", resp.StatusCode, string(body))
+	}
+
+	contAfter, err := st.GetTaskContinuityState(ctx, workerID)
+	if err != nil || contAfter.Tier != protocol.ContinuityTierWorker {
+		t.Fatalf("R1 #5: PA dispatch-annotations MUST NOT promote worker -> interactive; got %+v (err=%v)", contAfter, err)
+	}
+	inputsAfter, err := st.ListTaskContextInputs(ctx, workerID, 20)
+	if err != nil {
+		t.Fatalf("ListTaskContextInputs after annotations: %v", err)
+	}
+	for _, inp := range inputsAfter {
+		if inp.HasVerifiedHuman || inp.Provenance == protocol.InputProvenanceHumanDirect || inp.Provenance == protocol.InputProvenanceHumanAnnotation {
+			t.Fatalf("R1 #5: PA annotation dispatch stamped trusted human provenance: %+v", inp)
+		}
+	}
+}
+
+// R1 #9 (inline quote), #11 (live rebuild at :renew + StateCard separation), #12 (no raw 4000-rune XML slicing):
+// - Seal on Codex (V2 active + heavy <spine_context> + model-authored LockedInvariants in StateCard).
+// - Record V3 replacing V2 AFTER seal, BEFORE :renew.
+// - Renew targeting AGY (native hook active) -> rebuilt LIVE with V3, NO V2, NO <spine_context>,
+//   inline verified human quote in Section 2, and model LockedInvariants isolated in Section 5 (NOT Section 2)!
+// - Also verify Codex target with heavy <spine_context> keeps intact </spine_context> + confirmed decisions <= 5,000 units.
+func TestR1_LiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
+	ctx := context.Background()
+	env := setupWave1Env(t)
+
+	heavyCodexSpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
+		strings.Repeat("[rule] Persistent memory line that must never be sliced mid-XML.\n", 140) +
+		"</spine_context>"
+	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		if adapter == protocol.AdapterAgy {
+			return "<spine_context>native-agy</spine_context>", true, true
+		}
+		return heavyCodexSpine, false, true
+	})
+
+	// Turn 1 on codex with verified human goal
+	humanGoal := "保留底部导航栏。"
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Live Renew Rebuild",
+		Goal:    humanGoal,
+		Adapter: protocol.AdapterCodex,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	inputs, err := env.st.ListTaskContextInputs(ctx, taskID, 5)
+	if err != nil || len(inputs) != 1 {
+		t.Fatalf("ListTaskContextInputs: len=%d err=%v", len(inputs), err)
+	}
+	inp0 := inputs[0]
+
+	// Record confirmed V2 decision citing exact human quote (via agent delegate)
+	delegateHeaders := map[string]string{
+		"X-Orbit-Machine-Id": "hub-node",
+		"Authorization":      "Bearer " + env.runnerToken,
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/runner/delegate/context-decision", map[string]any{
+		"taskId":    taskID,
+		"attemptId": df1.AttemptID,
+		"decision": protocol.RecordContextDecisionRequest{
+			InputID: inp0.InputID,
+			RuleID:  "bottom-nav",
+			Scope:   protocol.ContextDecisionScope{Artifact: "nav"},
+			Change:  protocol.DecisionPreserve,
+			Effect:  protocol.ContextDecisionEffect{Summary: "STALE_V2_RULE_BEFORE_SEAL"},
+			Quote: &protocol.ContextDecisionQuote{
+				Ref:        "turn/" + inp0.InputID,
+				RangeBytes: []int{0, len(humanGoal)},
+				SHA256:     sha256HexStr(humanGoal),
+			},
+		},
+	}, delegateHeaders)
+	if code != http.StatusCreated {
+		t.Fatalf("record V2 = %d: %s", code, string(raw))
+	}
+	var decV2 protocol.ContextDecision
+	_ = json.Unmarshal(raw, &decV2)
+	finishAttemptWithReply(t, env, df1, "prov_codex_1", "Turn 1 on codex done.", protocol.AttemptSucceeded)
+
+	// Trigger /rollover on codex -> warm seal produces model-authored StateCard.LockedInvariants
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "/rollover",
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("/rollover = %d: %s", code, string(raw))
+	}
+	roSt, _ := env.st.GetTaskRolloverState(ctx, taskID)
+	if roSt.ActiveRunID != "" {
+		dfSeal := env.waitDispatchForTask(t, taskID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfSeal, "prov_codex_1",
+			`{"goalAndPlan":"Continue nav work","lockedInvariants":["MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2"],"oneLiner":"Sealed on codex"}`,
+			protocol.AttemptSucceeded)
+		waitRolloverStatuses(t, env.ts.URL, taskID, []string{"sealing", "sealed"})
+	}
+
+	// Verify Codex Working View right now keeps balanced </spine_context> + V2 + <= 5,000 units (R1 #12)!
+	wvCodex, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
+		TaskID:        taskID,
+		TargetAdapter: protocol.AdapterCodex,
+		Purpose:       "session_rollover",
+	})
+	if err != nil {
+		t.Fatalf("AssembleWorkingView codex: %v", err)
+	}
+	if wvCodex.TotalUnits > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("codex Working View exceeded 5000 units: %d", wvCodex.TotalUnits)
+	}
+	if !strings.Contains(wvCodex.Rendered, "<spine_context") || !strings.Contains(wvCodex.Rendered, "</spine_context>") {
+		t.Fatalf("R1 #12: codex Working View sliced <spine_context> mid-XML")
+	}
+	if !strings.Contains(wvCodex.Rendered, "STALE_V2_RULE_BEFORE_SEAL") {
+		t.Fatalf("expected V2 rule present before V3 replacement")
+	}
+
+	// AFTER seal, BEFORE :renew: record V3 replacing V2 (with quote!)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
+		InputID:  inp0.InputID,
+		RuleID:   "bottom-nav",
+		Scope:    protocol.ContextDecisionScope{Artifact: "nav"},
+		Change:   protocol.DecisionReplace,
+		Effect:   protocol.ContextDecisionEffect{Summary: "LIVE_V3_RULE_AFTER_SEAL"},
+		Replaces: []string{decV2.ID},
+		Quote: &protocol.ContextDecisionQuote{
+			Ref:        "turn/" + inp0.InputID,
+			RangeBytes: []int{0, len(humanGoal)},
+			SHA256:     sha256HexStr(humanGoal),
+		},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("record V3 = %d: %s", code, string(raw))
+	}
+
+	// Send next user turn targeting AGY (native hook active!) -> triggers lazy :renew rebuilt LIVE for AGY!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Continue on agy after seal",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("lazy renew on agy = %d: %s", code, string(raw))
+	}
+	dfRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if dfRenew.TriggerKind != protocol.TriggerRolloverRenew {
+		t.Fatalf("expected TriggerRolloverRenew, got %s", dfRenew.TriggerKind)
+	}
+
+	// R1 #11: Live rebuild checks!
+	if !strings.Contains(dfRenew.Prompt, "LIVE_V3_RULE_AFTER_SEAL") {
+		t.Fatalf("R1 #11: :renew replayed stale frozen prompt instead of live V3:\n%s", dfRenew.Prompt)
+	}
+	if strings.Contains(dfRenew.Prompt, "STALE_V2_RULE_BEFORE_SEAL") {
+		t.Fatalf("R1 #11: stale V2 decision leaked into live-rebuilt :renew:\n%s", dfRenew.Prompt)
+	}
+	if strings.Contains(dfRenew.Prompt, "<spine_context") {
+		t.Fatalf("R1 #11: target adapter AGY has native hook active, :renew MUST NOT inject <spine_context>:\n%s", dfRenew.Prompt)
+	}
+
+	// R1 #9 + #11: Verify Section 2 contains inline human quote AND does NOT contain model-authored StateCard.LockedInvariants!
+	sec2Start := strings.Index(dfRenew.Prompt, "## 2. Confirmed Active Boundaries & Overrides")
+	sec3Start := strings.Index(dfRenew.Prompt, "## 3. Pure Human Verbatim")
+	sec5Start := strings.Index(dfRenew.Prompt, "## 5. Recent Outcomes & Evidence Gaps")
+	if sec2Start < 0 || sec3Start <= sec2Start || sec5Start <= sec3Start {
+		t.Fatalf("missing expected Working View sections in :renew:\n%s", dfRenew.Prompt)
+	}
+	sec2Body := dfRenew.Prompt[sec2Start:sec3Start]
+	sec5Body := dfRenew.Prompt[sec5Start:]
+	if !strings.Contains(sec2Body, fmt.Sprintf("[%s]: %q", inp0.InputID, humanGoal)) {
+		t.Fatalf("R1 #9: Section 2 missing inline verified quote excerpt:\n%s", sec2Body)
+	}
+	if strings.Contains(sec2Body, "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2") {
+		t.Fatalf("R1 #11: model-authored StateCard.LockedInvariants polluted Section 2 Confirmed Active Boundaries:\n%s", sec2Body)
+	}
+	if !strings.Contains(sec5Body, "[Prior segment summary (unverified note)]") || !strings.Contains(sec5Body, "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2") {
+		t.Fatalf("R1 #11: expected prior StateCard summary clearly labeled in Section 5:\n%s", sec5Body)
+	}
+}
+
+// R1 #13:
+// - 11 long active confirmed decisions pack NEWEST-FIRST (11th newest MUST survive!) and emit explicit
+//   "+N omitted active decisions — run h8o context decisions <taskId>" warning.
+// - A single oversized human message ("可以发布……但是绝对禁止发布到生产环境……") keeps the closing
+//   restrictive clauses + explicit "[...bytes X..Y omitted from <inputId>...]" marker!
+func TestR1_NewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.T) {
+	srv, st, _, _ := setupSubsessionHub(t)
+	ctx := context.Background()
+	srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		return "", false, false
+	})
+
+	oversizedHuman := "第一段背景说明：关于本次测试分支我们可以先发布预览版本供内部体验，" +
+		strings.Repeat("这里是一段很长的补充上下文说明用于撑满单条人工输入预算边界测试，讨论常规布局、颜色变量、字体大小与日志输出细节。", 28) +
+		"但是绝对禁止发布到生产环境，必须先等安全复审通过。"
+
+	created, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:       "demo-app",
+		Title:           "Packing Priority Task",
+		Goal:            oversizedHuman,
+		MachineID:       "hub-node",
+		Adapter:         protocol.AdapterAgy,
+		ActorKind:       protocol.ActorHuman,
+		ActorID:         "human",
+		InputProvenance: protocol.InputProvenanceHumanDirect,
+		CreateAttempt:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := created.Task.TaskID
+
+	// Record 11 long confirmed decisions; #11 is newest restrict and MUST survive Section 2 packing!
+	for i := 1; i <= 11; i++ {
+		_, _, err := st.RecordContextDecision(ctx, store.RecordContextDecisionParams{
+			TaskID:              taskID,
+			ActorKind:           protocol.ActorHuman,
+			ActorID:             "human",
+			ExplicitHumanAction: true,
+			Request: protocol.RecordContextDecisionRequest{
+				RuleID: fmt.Sprintf("rule-%02d", i),
+				Scope:  protocol.ContextDecisionScope{Artifact: fmt.Sprintf("module-%02d", i), Condition: "desktop"},
+				Change: protocol.DecisionRestrict,
+				Effect: protocol.ContextDecisionEffect{
+					Summary: fmt.Sprintf("DECISION_%02d: %s", i, strings.Repeat("strict boundary requirement across components and endpoints ", 5)),
+					Why:     "Confirmed explicit user constraint across deployment environments",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RecordContextDecision %d: %v", i, err)
+		}
+	}
+
+	wv, err := srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
+		TaskID:        taskID,
+		TargetAdapter: protocol.AdapterAgy,
+		Purpose:       "inspect",
+	})
+	if err != nil {
+		t.Fatalf("AssembleWorkingView: %v", err)
+	}
+	if wv.TotalUnits > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("Working View exceeded 5000 units: %d", wv.TotalUnits)
+	}
+	for _, sec := range wv.Sections {
+		if sec.Units > sec.Budget {
+			t.Fatalf("section %s exceeded cap: %d > %d", sec.Name, sec.Units, sec.Budget)
+		}
+	}
+
+	sec2Start := strings.Index(wv.Rendered, "## 2. Confirmed Active Boundaries & Overrides")
+	sec3Start := strings.Index(wv.Rendered, "## 3. Pure Human Verbatim")
+	sec4Start := strings.Index(wv.Rendered, "## 4. Live Working Set")
+	if sec2Start < 0 || sec3Start <= sec2Start || sec4Start <= sec3Start {
+		t.Fatalf("missing expected Working View sections:\n%s", wv.Rendered)
+	}
+	sec2Body := wv.Rendered[sec2Start:sec3Start]
+	sec3Body := wv.Rendered[sec3Start:sec4Start]
+
+	if !strings.Contains(sec2Body, "DECISION_11") {
+		t.Fatalf("R1 #13: oldest-first packing dropped newest 11th decision:\n%s", sec2Body)
+	}
+	if !strings.Contains(sec2Body, "omitted active decisions — run `h8o context decisions "+taskID+"`") {
+		t.Fatalf("R1 #13: missing explicit omitted active decisions warning:\n%s", sec2Body)
+	}
+	if !strings.Contains(sec3Body, "禁止发布到生产环境") || !strings.Contains(sec3Body, "安全复审通过") {
+		t.Fatalf("R1 #13: oversized human turn lost closing prohibitive clause:\n%s", sec3Body)
+	}
+	if !strings.Contains(sec3Body, "[...bytes ") || !strings.Contains(sec3Body, "omitted from ") {
+		t.Fatalf("R1 #13: oversized human turn missing explicit byte-range omission marker:\n%s", sec3Body)
+	}
+}
+
+// R1 #14 & Cleanup E:
+// - Complete /reset floor isolation across inspect, cross-adapter handover, :renew, and fold:
+//   pre-reset task.Goal, task.Title, pre-reset decisions, and pre-reset StateCard NEVER leak!
+// - Real isolated git worktree on disk -> Working View reads live branch, HEAD short SHA, and dirty files!
+func TestR1_ResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
+	ctx := context.Background()
+	env := setupWave1Env(t)
+	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		return "", false, false
+	})
+
+	// Create real git repo + isolated worktree on disk (Cleanup E).
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitForHubTest(t, repoDir, "init")
+	runGitForHubTest(t, repoDir, "config", "user.email", "user@example.com")
+	runGitForHubTest(t, repoDir, "config", "user.name", "Orbit Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForHubTest(t, repoDir, "add", "app.go")
+	runGitForHubTest(t, repoDir, "commit", "-m", "initial")
+
+	wtDir := filepath.Join(t.TempDir(), "wt-task")
+	runGitForHubTest(t, repoDir, "worktree", "add", "-b", "orbit/live-wt", wtDir)
+	if err := os.WriteFile(filepath.Join(wtDir, "changed.go"), []byte("package main // dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantSHA := runGitForHubTest(t, wtDir, "rev-parse", "--short=12", "HEAD")
+
+	// 1. Pre-reset task with identifiable pre-reset goal, title, decision, and StateCard.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "PRE_RESET_SECRET_TITLE",
+		Goal:    "PRE_RESET_SECRET_GOAL",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
+		RuleID: "pre-reset-rule",
+		Scope:  protocol.ContextDecisionScope{Artifact: "legacy"},
+		Change: protocol.DecisionRestrict,
+		Effect: protocol.ContextDecisionEffect{Summary: "PRE_RESET_DECISION_SHOULD_NOT_LEAK"},
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("record pre-reset decision = %d: %s", code, string(raw))
+	}
+
+	// Finish Turn 1 while binding our real worktree path onto the task/attempt!
+	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "inst-r1-wt", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  df1.AttemptID,
+		LeaseToken: df1.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1, EventID: "evt_wt_run", FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{"state": string(protocol.AttemptRunning), "providerSessionId": "prov_pre_1", "worktreePath": wtDir},
+				TS:      time.Now().UnixMilli(),
+			},
+			{
+				OutboxSeq: 2, EventID: "evt_wt_msg", FrameType: protocol.OutboxFrameEvents,
+				Payload: map[string]any{
+					"kind": string(protocol.EventACPMessageBatch), "visibility": string(protocol.VisibilityRawACP),
+					"actorKind": string(protocol.ActorAgent), "actorId": "agy",
+					"payload": map[string]any{"text": "PRE_RESET_ASSISTANT_REPLY"},
+				},
+				TS: time.Now().UnixMilli() + 1,
+			},
+			{
+				OutboxSeq: 3, EventID: "evt_wt_done", FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{"state": string(protocol.AttemptSucceeded), "worktreePath": wtDir, "promptObserved": true},
+				TS:      time.Now().UnixMilli() + 2,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("finish turn 1 with worktree: %v", err)
+	}
+	waitAttemptTerminalLocal(t, env.st, df1.AttemptID)
+
+	// Persist a pre-reset rollover StateCard to ensure it NEVER leaks post-reset!
+	preCardJSON := `{"goalAndPlan":"PRE_RESET_STATE_CARD_PLAN","lockedInvariants":["PRE_RESET_STATE_CARD_INV"],"oneLiner":"PRE_RESET_ONE_LINER"}`
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO task_rollover_state (task_id, generation, state_card_json, last_sealed_attempt_no, updated_at)
+		VALUES (?, 1, ?, 1, ?)
+		ON CONFLICT(task_id) DO UPDATE SET state_card_json = excluded.state_card_json, last_sealed_attempt_no = excluded.last_sealed_attempt_no, updated_at = excluded.updated_at
+	`, taskID, preCardJSON, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("seed pre-reset state card: %v", err)
+	}
+
+	// 2. Send /reset (FollowupModeForkNewSession) -> advances delta_floor_attempt_no = 1!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "POST_RESET_FRESH_FOCUS: start completely clean",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeForkNewSession,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("reset followup = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	finishAttemptWithReply(t, env, df2, "prov_post_2", "Post-reset clean reply.", protocol.AttemptSucceeded)
+
+	// 3. Inspect Working View -> MUST isolate pre-reset goal/title/decision/StateCard AND probe real worktree git status!
+	wv, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{
+		TaskID:        taskID,
+		TargetAdapter: protocol.AdapterAgy,
+		Purpose:       "inspect",
+	})
+	if err != nil {
+		t.Fatalf("AssembleWorkingView post-reset: %v", err)
+	}
+	for _, forbidden := range []string{
+		"PRE_RESET_SECRET_GOAL",
+		"PRE_RESET_SECRET_TITLE",
+		"PRE_RESET_DECISION_SHOULD_NOT_LEAK",
+		"PRE_RESET_STATE_CARD_PLAN",
+		"PRE_RESET_STATE_CARD_INV",
+		"PRE_RESET_ASSISTANT_REPLY",
+	} {
+		if strings.Contains(wv.Rendered, forbidden) {
+			t.Fatalf("R1 #14: pre-reset artifact %q leaked into post-reset Working View:\n%s", forbidden, wv.Rendered)
+		}
+	}
+	if !strings.Contains(wv.Rendered, "POST_RESET_FRESH_FOCUS") {
+		t.Fatalf("R1 #14: expected post-reset focus in Working View:\n%s", wv.Rendered)
+	}
+	// Cleanup E assertions: real worktree branch, HEAD SHA prefix, and dirty file!
+	headPrefix := wantSHA
+	if len(headPrefix) > 10 {
+		headPrefix = headPrefix[:10]
+	}
+	for _, wantGit := range []string{"branch=orbit/live-wt", "head=" + headPrefix, "dirty=true", "changed.go"} {
+		if !strings.Contains(wv.Rendered, wantGit) {
+			t.Fatalf("Cleanup E: Working View missing live worktree git fact %q:\n%s", wantGit, wv.Rendered)
+		}
+	}
+
+	// 4. Cross-adapter handover to Codex post-reset -> STILL zero pre-reset leak!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Continue post-reset on codex",
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("post-reset codex = %d: %s", code, string(raw))
+	}
+	dfCodex := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	for _, forbidden := range []string{"PRE_RESET_SECRET_GOAL", "PRE_RESET_SECRET_TITLE", "PRE_RESET_DECISION_SHOULD_NOT_LEAK", "PRE_RESET_STATE_CARD_PLAN"} {
+		if strings.Contains(dfCodex.Prompt, forbidden) {
+			t.Fatalf("R1 #14: pre-reset artifact %q leaked into post-reset cross-adapter handover:\n%s", forbidden, dfCodex.Prompt)
+		}
+	}
+	finishAttemptWithReply(t, env, dfCodex, "prov_codex_post", "Post-reset codex done.", protocol.AttemptSucceeded)
+
+	// 5. /rollover -> :renew post-reset -> STILL zero pre-reset leak!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "/rollover",
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("post-reset /rollover = %d: %s", code, string(raw))
+	}
+	roSt, _ := env.st.GetTaskRolloverState(ctx, taskID)
+	if roSt.ActiveRunID != "" {
+		dfSeal := env.waitDispatchForTask(t, taskID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfSeal, "prov_codex_post", `{"goalAndPlan":"Post-reset clean plan","oneLiner":"Post-reset sealed"}`, protocol.AttemptSucceeded)
+		waitRolloverStatuses(t, env.ts.URL, taskID, []string{"sealing", "sealed"})
+	}
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "After post-reset renew",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("post-reset lazy renew = %d: %s", code, string(raw))
+	}
+	dfRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	for _, forbidden := range []string{"PRE_RESET_SECRET_GOAL", "PRE_RESET_SECRET_TITLE", "PRE_RESET_DECISION_SHOULD_NOT_LEAK", "PRE_RESET_STATE_CARD_PLAN"} {
+		if strings.Contains(dfRenew.Prompt, forbidden) {
+			t.Fatalf("R1 #14: pre-reset artifact %q leaked into post-reset :renew:\n%s", forbidden, dfRenew.Prompt)
+		}
+	}
 }

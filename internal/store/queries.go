@@ -1911,6 +1911,7 @@ type CreateAnnotationParams struct {
 	ExternalKey    string
 	Anchor         protocol.AnnotationAnchor
 	Body           string
+	ActorKind      protocol.ActorKind
 	ActorID        string
 }
 
@@ -1990,15 +1991,18 @@ func (s *Store) CreateAnnotation(ctx context.Context, p CreateAnnotationParams) 
 			return err
 		}
 
-		actorKind := protocol.ActorHuman
+		actorKind := p.ActorKind
+		if actorKind == "" {
+			actorKind = protocol.ActorHuman
+		}
 		actorID := p.ActorID
-		if source == protocol.AnnotationSourceRyugi {
+		if source == protocol.AnnotationSourceRyugi && actorKind == protocol.ActorHuman {
 			actorKind = protocol.ActorRyugi
 			if actorID == "" {
 				actorID = "ryugi-bridge"
 			}
 		} else if actorID == "" {
-			actorID = "human"
+			actorID = string(actorKind)
 		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{

@@ -352,9 +352,17 @@ func applyActiveOutboxItemTx(
 	case protocol.OutboxFrameEvents:
 		subEvents := extractSubEvents(item)
 		sawMessageBatch := false
+		sawPromptOutput := false
 		for idx, sub := range subEvents {
-			if sub.Kind == protocol.EventACPMessageBatch {
+			switch sub.Kind {
+			case protocol.EventACPMessageBatch:
 				sawMessageBatch = true
+				sawPromptOutput = true
+			case protocol.EventACPThoughtBatch,
+				protocol.EventACPToolCall,
+				protocol.EventACPToolCallUpdate,
+				protocol.EventACPUsage:
+				sawPromptOutput = true
 			}
 			subID := sub.EventID
 			if subID == "" {
@@ -363,6 +371,66 @@ func applyActiveOutboxItemTx(
 				} else {
 					subID = fmt.Sprintf("%s:%d", item.EventID, idx)
 				}
+			}
+			// Route agent/runner outbox context.decision events strictly through Hub quote verification
+			// so unquoted claims are always downgraded to candidate_unverified and forged quotes are rejected.
+			if sub.Kind == protocol.EventContextDecision {
+				actorID := strings.TrimSpace(sub.ActorID)
+				if actorID == "" {
+					actorID = "agent:" + string(att.Adapter)
+				}
+				var decReq protocol.RecordContextDecisionRequest
+				decOK := false
+				if rawBytes, mErr := json.Marshal(sub.Payload); mErr == nil {
+					if uErr := json.Unmarshal(rawBytes, &decReq); uErr == nil {
+						decOK = true
+					}
+				}
+				if decOK {
+					_, ev, inserted, decErr := recordContextDecisionTx(ctx, tx, recordContextDecisionTxParams{
+						EventID:             subID,
+						TaskID:              att.TaskID,
+						AttemptID:           att.AttemptID,
+						ActorKind:           protocol.ActorAgent,
+						ActorID:             actorID,
+						ExplicitHumanAction: false,
+						Idempotent:          true,
+						CreatedAt:           sub.CreatedAt,
+						Request:             decReq,
+					})
+					if decErr == nil {
+						if inserted {
+							res.Events = append(res.Events, ev)
+						}
+						continue
+					}
+					// Rejected/forged quote or invalid payload: audit only, never store as context.decision or wedge outbox.
+					evAudit, insertedAudit, aErr := insertEventIdempotentTx(ctx, tx, eventInsert{
+						EventID:    subID + ":rejected",
+						StreamID:   "attempt:" + att.AttemptID,
+						ProjectID:  att.ProjectID,
+						TaskID:     att.TaskID,
+						AttemptID:  att.AttemptID,
+						ActorKind:  protocol.ActorSystem,
+						ActorID:    "outbox-verifier",
+						Kind:       protocol.EventAttemptStateChanged,
+						Visibility: protocol.VisibilityAudit,
+						Payload: map[string]any{
+							"rejected":     true,
+							"rejectedKind": string(protocol.EventContextDecision),
+							"reason":       decErr.Error(),
+						},
+						CreatedAt: ts,
+					})
+					if aErr != nil {
+						return aErr
+					}
+					if insertedAudit {
+						res.Events = append(res.Events, evAudit)
+					}
+					continue
+				}
+				continue
 			}
 			streamID := sub.StreamID
 			if streamID == "" {
@@ -400,6 +468,11 @@ func applyActiveOutboxItemTx(
 			}
 			att.PromptDispatched = true
 		}
+		if sawPromptOutput {
+			if err := ackHebi8InboxForAttemptTx(ctx, tx, att, res); err != nil {
+				return err
+			}
+		}
 		return nil
 
 	case protocol.OutboxFrameState:
@@ -408,6 +481,9 @@ func applyActiveOutboxItemTx(
 	case protocol.OutboxFrameApprovalRequest:
 		if att.TriggerKind.IsInternalRollover() {
 			return rejectInternalRolloverApprovalTx(ctx, tx, att, item, ts, res)
+		}
+		if err := ackHebi8InboxForAttemptTx(ctx, tx, att, res); err != nil {
+			return err
 		}
 		return createApprovalTx(ctx, tx, *att, runnerInstanceID, item.Payload, ts, &res.Events)
 
@@ -500,6 +576,29 @@ func applyActiveOutboxItemTx(
 	default:
 		return nil
 	}
+}
+
+func ackHebi8InboxForAttemptTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, res *IngestOutboxResult) error {
+	if att == nil || att.TriggerKind.IsInternalRollover() || strings.TrimSpace(att.Hebi8InboxAckJSON) == "" {
+		return nil
+	}
+	var shownSeqs map[string]int64
+	if uErr := json.Unmarshal([]byte(att.Hebi8InboxAckJSON), &shownSeqs); uErr == nil && len(shownSeqs) > 0 {
+		busSeq, ackErr := ackHebi8InboxShownMapTx(ctx, tx, shownSeqs)
+		if ackErr != nil {
+			return fmt.Errorf("ack hebi8 inbox on attempt %s: %w", att.AttemptID, ackErr)
+		}
+		if busSeq > res.Hebi8InboxAckedBusSeq {
+			res.Hebi8InboxAckedBusSeq = busSeq
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE attempts SET hebi8_inbox_ack_json = '' WHERE attempt_id = ?
+	`, att.AttemptID); err != nil {
+		return err
+	}
+	att.Hebi8InboxAckJSON = ""
+	return nil
 }
 
 // rejectInternalRolloverApprovalTx enforces defense-in-depth so hidden rollover :seal/:renew
@@ -724,14 +823,20 @@ func applyStateFrameTx(
 			    runtime_state = ?,
 			    locked = CASE WHEN ? = 1 THEN 1 ELSE locked END,
 			    last_synced_attempt_no = CASE WHEN ? = 1 THEN MAX(last_synced_attempt_no, ?) ELSE last_synced_attempt_no END,
+			    last_synced_decision_seq = CASE WHEN ? = 1 THEN MAX(last_synced_decision_seq, ?) ELSE last_synced_decision_seq END,
 			    last_activity_at = ?
 			WHERE wb_session_id = ?
-		`, provSID, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, ts, att.WBSessionID)
+		`, provSID, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}
-		if advanceSyncInt == 1 && att.AttemptNo > att.SessionLastSyncedAttemptNo {
-			att.SessionLastSyncedAttemptNo = att.AttemptNo
+		if advanceSyncInt == 1 {
+			if att.AttemptNo > att.SessionLastSyncedAttemptNo {
+				att.SessionLastSyncedAttemptNo = att.AttemptNo
+			}
+			if att.DispatchedDecisionSeq > att.SessionLastSyncedDecisionSeq {
+				att.SessionLastSyncedDecisionSeq = att.DispatchedDecisionSeq
+			}
 		}
 	}
 
@@ -757,12 +862,15 @@ func applyStateFrameTx(
 		resumeStateVal = resumeState
 	}
 
-	// Atomically acknowledge persisted Hebi8 shown-inbox watermarks inside this SAME BEGIN IMMEDIATE
-	// write transaction on the attempt's first transition into running or succeeded (and clear without
-	// acknowledging if the attempt terminates in a non-succeeded state before ever entering running).
+	// Atomically acknowledge persisted Hebi8 shown-inbox watermarks ONLY once the driver has
+	// actually observed the prompt (explicit promptObserved=true, succeeded completion without
+	// promptNotDelivered, or prior driver ACP output event) — NEVER on bare pre-prompt running!
+	// Clear without acknowledging if the attempt terminates without prompt observation.
 	clearHebi8InboxAck := 0
 	if !isInternalRollover && strings.TrimSpace(att.Hebi8InboxAckJSON) != "" {
-		if newState == protocol.AttemptRunning || newState == protocol.AttemptSucceeded {
+		promptObserved := !promptNotDelivered &&
+			(boolField(item.Payload, "promptObserved") || newState == protocol.AttemptSucceeded)
+		if promptObserved {
 			var shownSeqs map[string]int64
 			if uErr := json.Unmarshal([]byte(att.Hebi8InboxAckJSON), &shownSeqs); uErr == nil && len(shownSeqs) > 0 {
 				busSeq, ackErr := ackHebi8InboxShownMapTx(ctx, tx, shownSeqs)

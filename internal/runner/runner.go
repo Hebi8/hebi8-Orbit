@@ -1697,6 +1697,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			"state":                       string(protocol.AttemptSucceeded),
 			"stopReason":                  string(acp.StopReasonEndTurn),
 			"completionSource":            string(protocol.CompletionExplicitDeliver),
+			"promptObserved":              true,
 			"deliveryId":                  explicitDlvID,
 			"sessionLocked":               sessionLocked,
 			"rejectedToolCount":           rejCount,
@@ -1719,8 +1720,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	// 6. Spike Boundary #1: Check if native Swarm workers are still active after end_turn
 	if !isInternalRollover && att.tracker.HasActiveWorkers() {
 		r.setAttemptState(att, protocol.AttemptSwarmMonitoring, map[string]any{
-			"state":         string(protocol.AttemptSwarmMonitoring),
-			"activeWorkers": att.tracker.ActiveWorkerNames(),
+			"state":          string(protocol.AttemptSwarmMonitoring),
+			"promptObserved": true,
+			"activeWorkers":  att.tracker.ActiveWorkerNames(),
 		})
 		r.armSwarmIdleTimer(att, slot)
 		// Stay alive keeping sessionOwner[sid] bound until explicit `orbit deliver --final`, cancel, or swarm_idle_timeout!
@@ -1789,6 +1791,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 					"state":                       string(protocol.AttemptNeedsVerification),
 					"stopReason":                  string(acp.StopReasonEndTurn),
 					"completionSource":            string(protocol.CompletionPromptEndTurn),
+					"promptObserved":              true,
 					"sessionLocked":               true,
 					"errorCode":                   termErrCode,
 					"errorDetail":                 termErrDetail,
@@ -1802,6 +1805,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 					"state":                       string(protocol.AttemptSucceeded),
 					"stopReason":                  string(acp.StopReasonEndTurn),
 					"completionSource":            string(protocol.CompletionPromptEndTurn),
+					"promptObserved":              true,
 					"rejectedToolCount":           rejCount,
 					"nonZeroExitCount":            nonZeroCount,
 					"unresolvedRejectedToolCount": unresRej,
@@ -1850,6 +1854,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			"state":                       string(protocol.AttemptNeedsVerification),
 			"stopReason":                  string(acp.StopReasonEndTurn),
 			"completionSource":            string(protocol.CompletionPromptEndTurn),
+			"promptObserved":              true,
 			"sessionLocked":               true,
 			"errorCode":                   "UNRESOLVED_TOOL_FAILURE",
 			"errorDetail":                 "本轮存在未解决的工具审批拒绝，请人工核对后再决定是否续跑",
@@ -1869,6 +1874,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		"state":                       string(protocol.AttemptSucceeded),
 		"stopReason":                  string(acp.StopReasonEndTurn),
 		"completionSource":            string(protocol.CompletionPromptEndTurn),
+		"promptObserved":              true,
 		"rejectedToolCount":           rejCount,
 		"nonZeroExitCount":            nonZeroCount,
 		"unresolvedRejectedToolCount": unresRej,
@@ -2503,6 +2509,9 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		sid = resp.SessionId
 		sessionOpts = resp.ConfigOptions
 		sessionModes = resp.Modes
+		if !d.ForceNewProviderSession && expectedSID != "" && strings.TrimSpace(d.FallbackFreshPrompt) != "" {
+			promptText = d.FallbackFreshPrompt
+		}
 
 	case !reusingLiveInMemory:
 		openedSession = true
@@ -2587,6 +2596,11 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 				sid = resp.SessionId
 				sessionOpts = resp.ConfigOptions
 				sessionModes = resp.Modes
+				// Cold recovery fallback (ResumeSession/LoadSession -> NewSession):
+				// upgrade the bare incremental prompt to the Hub-bundled fresh Working View opening.
+				if strings.TrimSpace(d.FallbackFreshPrompt) != "" {
+					promptText = d.FallbackFreshPrompt
+				}
 				break
 			}
 			r.revokeSessionDelegateTokenLocked(slot)
@@ -3994,6 +4008,17 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			CallerTaskID:    snap.TaskID,
 			CallerAttemptID: snap.AttemptID,
 			Peek:            in.Peek,
+		}
+	case "context-decision":
+		var in protocol.RecordContextDecisionRequest
+		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
+			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate context-decision JSON: %w", err)
+		}
+		noAutoRetry = true
+		upstreamPayload = map[string]any{
+			"taskId":    snap.TaskID,
+			"attemptId": snap.AttemptID,
+			"decision":  in,
 		}
 	default:
 		return http.StatusNotFound, nil, fmt.Errorf("unknown delegate action %q", action)

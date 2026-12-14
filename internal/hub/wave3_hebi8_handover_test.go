@@ -1121,15 +1121,43 @@ func TestWave3_Hebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	dfTop2 := col.waitTask(t, tTop.Task.TaskID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfTop2, "prov-top-2", "Concurrent H+1 update landed", protocol.AttemptSucceeded)
 
-	// Now Hebi8 enters running -> atomically acks up to H (clearing T_urgent & C1),
-	// while preserving T_top's concurrent H+1 update as unread!
+	// Bare pre-prompt running frame MUST NOT ack Hebi8 inbox items early (crash before drv.Prompt must not lose inbox!).
 	sendAttemptRunningOnly(t, env, dfHebi8, 1)
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
+	var inboxAfterBareRunning protocol.Hebi8InboxResponse
+	_ = json.Unmarshal(raw, &inboxAfterBareRunning)
+	if inboxAfterBareRunning.UnreadCount != 3 {
+		t.Fatalf("bare pre-prompt running frame MUST NOT ack inbox early; got unread=%d want=3", inboxAfterBareRunning.UnreadCount)
+	}
+
+	// Once the driver actually observes the prompt (ACP output event), Hub atomically acks up to H
+	// (clearing T_urgent & C1) while preserving T_top's concurrent H+1 update as unread!
+	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "inst-w3", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  dfHebi8.AttemptID,
+		LeaseToken: dfHebi8.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2,
+			EventID:   "evt_hebi8_prompt_observed_" + dfHebi8.AttemptID,
+			FrameType: protocol.OutboxFrameEvents,
+			Payload: map[string]any{
+				"kind":       string(protocol.EventACPMessageBatch),
+				"visibility": string(protocol.VisibilityRawACP),
+				"actorKind":  string(protocol.ActorAgent),
+				"actorId":    string(protocol.AdapterAgy),
+				"payload":    map[string]any{"text": "正在整理你的未消化进展…"},
+			},
+			TS: time.Now().UnixMilli(),
+		}},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch prompt observed: %v", err)
+	}
 
 	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
 	var inboxAfterRunning protocol.Hebi8InboxResponse
 	_ = json.Unmarshal(raw, &inboxAfterRunning)
 	if inboxAfterRunning.UnreadCount != 1 || len(inboxAfterRunning.Items) != 1 || inboxAfterRunning.Items[0].TaskID != tTop.Task.TaskID {
-		t.Fatalf("expected ONLY concurrent H+1 update on T_top remaining unread after Hebi8 running, got %+v", inboxAfterRunning)
+		t.Fatalf("expected ONLY concurrent H+1 update on T_top remaining unread after Hebi8 prompt observation, got %+v", inboxAfterRunning)
 	}
 
 	// Explicit POST /api/hebi8/inbox/ack clears the remaining H+1 item -> unreadCount == 0 and /api/hebi8/main count == 0!
@@ -1152,7 +1180,7 @@ func TestWave3_Hebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	}
 
 	// Finish Hebi8 attempt cleanly and verify archive/unarchive sync on human_participated_tasks.active.
-	finishRunningAttemptWithReply(t, env, dfHebi8, 2, "已为你汇总完成。", protocol.AttemptSucceeded)
+	finishRunningAttemptWithReply(t, env, dfHebi8, 3, "已为你汇总完成。", protocol.AttemptSucceeded)
 	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+childC1.Task.TaskID+"/archive", map[string]any{}, nil)
 	if code != http.StatusOK {
 		t.Fatalf("archive C1 = %d", code)
@@ -1989,8 +2017,8 @@ func TestWave3_R1_3_And_4_Hebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t
 		}
 	}
 
-	// Simulate crash-safe atomic ack directly at the Store layer (zero Hub in-memory map needed!)
-	// when first running outbox frame arrives.
+	// Simulate crash-safe atomic ack directly at the Store layer (zero Hub in-memory map needed!):
+	// 1) A bare pre-prompt running state frame MUST NOT ack Hebi8 inbox items yet!
 	ingRes, err := env.st.IngestOutboxBatch(ctx, "hub-node", "run-restarted", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  dfHuman.AttemptID,
 		LeaseToken: dfHuman.LeaseToken,
@@ -2008,14 +2036,40 @@ func TestWave3_R1_3_And_4_Hebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t
 	if !ingRes.EnteredRunning {
 		t.Fatalf("expected EnteredRunning=true")
 	}
+	inboxAfterBareRun, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || inboxAfterBareRun.UnreadCount != totalBulk {
+		t.Fatalf("bare pre-prompt running frame MUST NOT ack Hebi8 inbox early; got unread=%d want=%d err=%v", inboxAfterBareRun.UnreadCount, totalBulk, err)
+	}
+
+	// 2) Once the driver actually observes the prompt (ACP output event or promptObserved=true),
+	//    SQLite atomically clears attempts.hebi8_inbox_ack_json AND leaves ONLY omittedIDs unread!
+	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "run-restarted", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  dfHuman.AttemptID,
+		LeaseToken: dfHuman.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2,
+			EventID:   "evt_human_prompt_observed",
+			FrameType: protocol.OutboxFrameEvents,
+			Payload: map[string]any{
+				"kind":       string(protocol.EventACPMessageBatch),
+				"visibility": string(protocol.VisibilityRawACP),
+				"actorKind":  string(protocol.ActorAgent),
+				"actorId":    string(protocol.AdapterAgy),
+				"payload":    map[string]any{"text": "收到，正在汇总。"},
+			},
+			TS: time.Now().UnixMilli(),
+		}},
+	}); err != nil {
+		t.Fatalf("store.IngestOutboxBatch prompt observed: %v", err)
+	}
 
 	// Immediately verify SQLite cleared attempts.hebi8_inbox_ack_json AND left ONLY omittedIDs unread!
 	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT hebi8_inbox_ack_json FROM attempts WHERE attempt_id = ?`, dfHuman.AttemptID).Scan(&persistedAckRaw); err != nil || persistedAckRaw != "" {
-		t.Fatalf("expected hebi8_inbox_ack_json cleared atomically on running, got %q err=%v", persistedAckRaw, err)
+		t.Fatalf("expected hebi8_inbox_ack_json cleared atomically on prompt observation, got %q err=%v", persistedAckRaw, err)
 	}
 	inboxAfterRun, err := env.st.ListHebi8Inbox(ctx, true)
 	if err != nil {
-		t.Fatalf("ListHebi8Inbox after running: %v", err)
+		t.Fatalf("ListHebi8Inbox after prompt observation: %v", err)
 	}
 	if inboxAfterRun.UnreadCount != len(omittedIDs) || len(inboxAfterRun.Items) != len(omittedIDs) {
 		t.Fatalf("expected exactly %d folded omitted items still unread, got %d", len(omittedIDs), inboxAfterRun.UnreadCount)
@@ -2027,7 +2081,7 @@ func TestWave3_R1_3_And_4_Hebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t
 	}
 
 	// Finish first human turn, then send a second human turn -> MUST display previously omitted items and NOT repeat shown ones!
-	finishRunningAttemptWithReply(t, env, dfHuman, 2, "第一批已汇总。", protocol.AttemptSucceeded)
+	finishRunningAttemptWithReply(t, env, dfHuman, 3, "第一批已汇总。", protocol.AttemptSucceeded)
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "继续汇总剩余项",
 		Mode:    protocol.FollowupModeQueue,

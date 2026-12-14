@@ -1408,7 +1408,7 @@ func (s *Server) handleEnqueueInput(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_EMPTY_BODY", "body is required")
 		return
 	}
-	pi, ev, err := s.store.EnqueuePendingInput(r.Context(), taskID, req.Kind, req.Source, req.Body, req.Payload, actorFromContext(r.Context()))
+	pi, ev, err := s.store.EnqueuePendingInputWithActor(r.Context(), taskID, req.Kind, req.Source, req.Body, req.Payload, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -1446,7 +1446,7 @@ func (s *Server) handleUpdateQueueInput(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
-	pi, ev, err := s.store.UpdatePendingInput(r.Context(), taskID, inputID, strings.TrimSpace(req.Body), req.Payload, actorFromContext(r.Context()))
+	pi, ev, err := s.store.UpdatePendingInputWithActor(r.Context(), taskID, inputID, strings.TrimSpace(req.Body), req.Payload, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
 		return
@@ -1609,6 +1609,7 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 		VerifiedSite:      req.VerifiedSite,
 		VerifiedAttemptID: strings.TrimSpace(req.VerifiedAttemptID),
 		LeaseTTLMs:        s.leaseTTL.Milliseconds(),
+		ActorKind:         actorKindFromContext(r.Context()),
 		ActorID:           actorFromContext(r.Context()),
 	}
 

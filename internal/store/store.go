@@ -541,6 +541,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "agent_sessions", "last_synced_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "agent_sessions", "last_synced_decision_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "attempts", "prompt_dispatched", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -548,6 +551,12 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "attempts", "hebi8_inbox_ack_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "dispatched_decision_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "peak_usage_session_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {

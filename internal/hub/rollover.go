@@ -239,9 +239,20 @@ func parseRolloverSealJSON(raw string, prevCard store.SessionRolloverStateCard, 
 
 func buildColdStateCard(data store.TaskRolloverContextData, hint string) (store.SessionRolloverStateCard, string) {
 	prev := data.State.StateCard
-	goal := strings.TrimSpace(data.Task.Goal)
-	if goal == "" {
-		goal = strings.TrimSpace(data.Task.Title)
+	var goal string
+	if data.DeltaFloorAttemptNo > 0 {
+		// Strict post-reset isolation: derive goal from post-reset turns or user hint only.
+		if len(data.Turns) > 0 {
+			goal = strings.TrimSpace(data.Turns[0].UserPrompt)
+		}
+		if goal == "" {
+			goal = strings.TrimSpace(hint)
+		}
+	} else {
+		goal = strings.TrimSpace(data.Task.Goal)
+		if goal == "" {
+			goal = strings.TrimSpace(data.Task.Title)
+		}
 	}
 	goalAndPlan := prev.GoalAndPlan
 	if goalAndPlan == "" {
@@ -447,6 +458,92 @@ func buildFallbackRolloverHeader(
 	return openTag + truncateRolloverRunes(b.String(), maxBody) + closeTag
 }
 
+func isWorkingViewRolloverSwitch(ps *store.TaskRolloverPendingSwitch) bool {
+	if ps == nil {
+		return false
+	}
+	return ps.CandidateStateCard != nil ||
+		ps.SealedThroughAttNo > 0 ||
+		strings.Contains(ps.HandoffPrompt, `view="working_view_v1"`) ||
+		strings.Contains(ps.FallbackHeader, `view="working_view_v1"`)
+}
+
+// buildLiveRolloverPrompts rebuilds both the :renew handoff prompt and fallback header LIVE
+// from current SQLite decisions, live Git/Bus state, current reset floor, and the TARGET adapter's
+// native <spine_context> hook capability — strictly within <= 5,000 units without raw XML slicing.
+func (s *Server) buildLiveRolloverPrompts(
+	ctx context.Context,
+	taskID string,
+	st store.TaskRolloverState,
+	pending store.TaskRolloverPendingSwitch,
+	targetAdapter protocol.Adapter,
+) (handoffPrompt string, fallbackHeader string, ok bool) {
+	var deltaFloor int
+	if wsSnap, err := s.store.LoadWorkingSetSnapshot(ctx, taskID, "", 0, pending.SealedThroughAttNo); err == nil {
+		deltaFloor = wsSnap.DeltaFloorAttemptNo
+	}
+
+	var cardPtr *store.SessionRolloverStateCard
+	cardPostReset := false
+	if pending.CandidateStateCard != nil {
+		if deltaFloor == 0 || pending.SealedThroughAttNo > deltaFloor {
+			cp := *pending.CandidateStateCard
+			cardPtr = &cp
+			cardPostReset = deltaFloor > 0 && pending.SealedThroughAttNo > deltaFloor
+		}
+	}
+	combinedSpine := append([]store.SessionRolloverSpineItem(nil), st.Spine...)
+	if deltaFloor > 0 && st.LastSealedAttemptNo <= deltaFloor {
+		combinedSpine = nil
+	}
+	if pending.CandidateSpineItem != nil && (deltaFloor == 0 || pending.SealedThroughAttNo > deltaFloor) {
+		combinedSpine = append(combinedSpine, *pending.CandidateSpineItem)
+	}
+
+	effSealMode := pending.SealMode
+	if effSealMode == "" {
+		effSealMode = "warm"
+	}
+	openTag := fmt.Sprintf("<session_rollover_handoff generation=\"%d\" node=\"%s\" mode=\"%s\" view=\"working_view_v1\">\n",
+		pending.TargetGeneration, pending.TargetNodeID, effSealMode)
+	leadIn := "Internalize this compact fresh-instance Working View without repeating it back or running tools yet. Reply ONLY with a single short acknowledgement (e.g. `Ready.`) and wait for the next user message.\n\n"
+	closeTag := "\n</session_rollover_handoff>"
+	handoffOverhead := EstimateContextUnits(openTag) + EstimateContextUnits(leadIn) + EstimateContextUnits(closeTag) + 2
+
+	fbOpen := fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", pending.TargetGeneration)
+	fbLead := "Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
+	fbClose := "\n</session_rollover_fallback>"
+	fbOverhead := EstimateContextUnits(fbOpen) + EstimateContextUnits(fbLead) + EstimateContextUnits(fbClose) + 2
+
+	maxOverhead := handoffOverhead
+	if fbOverhead > maxOverhead {
+		maxOverhead = fbOverhead
+	}
+	wvBudget := WorkingViewMaxTotalUnits - maxOverhead
+	if wvBudget < 400 {
+		wvBudget = 400
+	}
+
+	wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
+		TaskID:                taskID,
+		TargetAdapter:         targetAdapter,
+		Purpose:               "session_renew",
+		MinAttemptNo:          deltaFloor,
+		MaxAttemptNo:          pending.SealedThroughAttNo,
+		UserHint:              pending.UserHint,
+		RolloverCard:          cardPtr,
+		RolloverCardPostReset: cardPostReset,
+		RolloverSpine:         combinedSpine,
+		MaxTotalUnits:         wvBudget,
+		Now:                   time.Now(),
+	})
+	if err != nil || strings.TrimSpace(wv.Rendered) == "" {
+		return "", "", false
+	}
+	rendered := strings.TrimSpace(wv.Rendered)
+	return openTag + leadIn + rendered + closeTag, fbOpen + fbLead + rendered + fbClose, true
+}
+
 func (s *Server) buildPendingSwitchFromCard(
 	ctx context.Context,
 	data store.TaskRolloverContextData,
@@ -462,6 +559,9 @@ func (s *Server) buildPendingSwitchFromCard(
 	targetAdapter protocol.Adapter,
 ) store.TaskRolloverPendingSwitch {
 	windowStart := data.State.LastSealedAttemptNo + 1
+	if data.DeltaFloorAttemptNo >= windowStart {
+		windowStart = data.DeltaFloorAttemptNo + 1
+	}
 	if windowStart < 1 {
 		windowStart = 1
 	}
@@ -486,43 +586,12 @@ func (s *Server) buildPendingSwitchFromCard(
 	combinedSpine = append(combinedSpine, spineItem)
 
 	cardCopy := card
-	var handoffPrompt, fallbackHeader string
-	if wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
-		TaskID:        data.Task.TaskID,
-		TargetAdapter: targetAdapter,
-		Purpose:       "session_renew",
-		MaxAttemptNo:  data.MaxAttemptNo,
-		UserHint:      hint,
-		RolloverCard:  &cardCopy,
-		RolloverSpine: combinedSpine,
-		Now:           time.Now(),
-	}); err == nil && strings.TrimSpace(wv.Rendered) != "" {
-		effSealMode := sealMode
-		if effSealMode == "" {
-			effSealMode = "warm"
-		}
-		openTag := fmt.Sprintf("<session_rollover_handoff generation=\"%d\" node=\"%s\" mode=\"%s\" view=\"working_view_v1\">\n", targetGen, targetNodeID, effSealMode)
-		leadIn := "Internalize this compact fresh-instance Working View without repeating it back or running tools yet. Reply ONLY with a single short acknowledgement (e.g. `Ready.`) and wait for the next user message.\n\n"
-		closeTag := "\n</session_rollover_handoff>"
-		handoffPrompt = openTag + leadIn + strings.TrimSpace(wv.Rendered) + closeTag
-
-		fbOpen := fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", targetGen)
-		fbLead := "Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
-		fbClose := "\n</session_rollover_fallback>"
-		fbMaxBody := rolloverFallbackHeaderMaxRunes - utf8.RuneCountInString(fbOpen) - utf8.RuneCountInString(fbClose)
-		fallbackHeader = fbOpen + truncateRolloverRunes(fbLead+strings.TrimSpace(wv.Rendered), fbMaxBody) + fbClose
-	} else {
-		handoffPrompt = buildBoundedRolloverOpening(data, card, combinedSpine, targetGen, targetNodeID, hint, sealMode)
-		fallbackHeader = buildFallbackRolloverHeader(card, data, targetGen, hint)
-	}
 	spineCopy := spineItem
-	return store.TaskRolloverPendingSwitch{
+	pending := store.TaskRolloverPendingSwitch{
 		RunID:              runID,
 		Trigger:            trigger,
 		TargetGeneration:   targetGen,
 		TargetNodeID:       targetNodeID,
-		HandoffPrompt:      handoffPrompt,
-		FallbackHeader:     fallbackHeader,
 		UsedBefore:         usedBefore,
 		SealMode:           sealMode,
 		UserHint:           hint,
@@ -531,6 +600,14 @@ func (s *Server) buildPendingSwitchFromCard(
 		CandidateSpineItem: &spineCopy,
 		CreatedAt:          time.Now().UnixMilli(),
 	}
+	if hp, fb, ok := s.buildLiveRolloverPrompts(ctx, data.Task.TaskID, data.State, pending, targetAdapter); ok {
+		pending.HandoffPrompt = hp
+		pending.FallbackHeader = fb
+	} else {
+		pending.HandoffPrompt = buildBoundedRolloverOpening(data, card, combinedSpine, targetGen, targetNodeID, hint, sealMode)
+		pending.FallbackHeader = buildFallbackRolloverHeader(card, data, targetGen, hint)
+	}
+	return pending
 }
 
 func (s *Server) buildColdRolloverPendingSwitch(
@@ -829,6 +906,13 @@ func (s *Server) maybeStartLazyRolloverRenewForFollowup(
 		return resp, false, 0, "", nil
 	}
 
+	var liveHandoff, liveFallback string
+	if isWorkingViewRolloverSwitch(st.PendingSwitch) {
+		if hp, fb, ok := s.buildLiveRolloverPrompts(ctx, task.TaskID, st, *st.PendingSwitch, route.Adapter); ok {
+			liveHandoff, liveFallback = hp, fb
+		}
+	}
+
 	renewRes, err := s.store.StartRolloverRenew(ctx, store.StartRolloverRenewParams{
 		TaskID:                 task.TaskID,
 		HoldFollowup:           &holdParams,
@@ -844,6 +928,8 @@ func (s *Server) maybeStartLazyRolloverRenewForFollowup(
 		Anchor:                 anchorPtr,
 		AnchorCapability:       route.Capability,
 		LeaseTTLMs:             s.leaseTTL.Milliseconds(),
+		HandoffPromptOverride:  liveHandoff,
+		FallbackHeaderOverride: liveFallback,
 	})
 	if err != nil {
 		switch {
@@ -902,6 +988,13 @@ func (s *Server) maybeStartLazyRolloverRenewForAnnotations(
 		return resp, false, 0, "", nil
 	}
 
+	var liveHandoff, liveFallback string
+	if isWorkingViewRolloverSwitch(st.PendingSwitch) {
+		if hp, fb, ok := s.buildLiveRolloverPrompts(ctx, task.TaskID, st, *st.PendingSwitch, route.Adapter); ok {
+			liveHandoff, liveFallback = hp, fb
+		}
+	}
+
 	renewRes, err := s.store.StartRolloverRenew(ctx, store.StartRolloverRenewParams{
 		TaskID:                 task.TaskID,
 		HoldAnnotations:        &holdParams,
@@ -915,6 +1008,8 @@ func (s *Server) maybeStartLazyRolloverRenewForAnnotations(
 		Anchor:                 anchorPtr,
 		AnchorCapability:       route.Capability,
 		LeaseTTLMs:             s.leaseTTL.Milliseconds(),
+		HandoffPromptOverride:  liveHandoff,
+		FallbackHeaderOverride: liveFallback,
 	})
 	if err != nil {
 		switch {
@@ -973,6 +1068,13 @@ func (s *Server) maybeStartLazyRolloverRenewForQueue(
 		return false
 	}
 
+	var liveHandoff, liveFallback string
+	if isWorkingViewRolloverSwitch(st.PendingSwitch) {
+		if hp, fb, ok := s.buildLiveRolloverPrompts(ctx, task.TaskID, st, *st.PendingSwitch, route.Adapter); ok {
+			liveHandoff, liveFallback = hp, fb
+		}
+	}
+
 	var desiredCfg map[string]string
 	explicitFull := false
 	var reqRes []string
@@ -995,6 +1097,8 @@ func (s *Server) maybeStartLazyRolloverRenewForQueue(
 		Anchor:                 anchorPtr,
 		AnchorCapability:       route.Capability,
 		LeaseTTLMs:             s.leaseTTL.Milliseconds(),
+		HandoffPromptOverride:  liveHandoff,
+		FallbackHeaderOverride: liveFallback,
 	})
 	if err != nil || !renewRes.Started {
 		return false

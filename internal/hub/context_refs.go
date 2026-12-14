@@ -134,23 +134,64 @@ func (s *Server) decorateAttemptPromptWithMeta(
 			}
 		}
 	}
-	if att.ProjectID == protocol.PAProjectID {
-		opening, ok, err := s.buildHebi8FoldOpeningForAttempt(ctx, att)
+	if att.ProjectID == protocol.PAProjectID && !isSlashCmd {
+		presenceUnits := 0
+		for _, p := range parts {
+			presenceUnits += EstimateContextUnits(p) + 1
+		}
+		isHumanHebi8 := isHumanInitiatedHebi8Attempt(att, rawPrompt)
+		hasUnreadInbox := false
+		if isHumanHebi8 {
+			if inboxProbe, iErr := s.store.ListHebi8Inbox(ctx, true); iErr == nil && len(inboxProbe.Items) > 0 {
+				hasUnreadInbox = true
+			}
+		}
+
+		maxOpeningBudget := WorkingViewMaxTotalUnits - presenceUnits - 2
+		if maxOpeningBudget < 400 {
+			maxOpeningBudget = 400
+		}
+		opening, ok, err := s.buildHebi8FoldOpeningForAttemptWithBudget(ctx, att, maxOpeningBudget)
 		if err != nil {
 			return res, err
 		}
 		if ok && opening != "" {
-			parts = append(parts, opening)
-			res.hasHebi8Opening = true
-		} else if att.AttemptNo == 1 {
-			if ws := s.buildPAWorkspaceSnapshot(ctx); ws != "" {
-				parts = append(parts, ws)
+			// Ensure combined fresh-instance envelope (presence + fold opening + prepended inbox)
+			// stays strictly <= WorkingViewMaxTotalUnits (5,000) without slicing XML blocks!
+			if hasUnreadInbox {
+				remForInbox := WorkingViewMaxTotalUnits - presenceUnits - EstimateContextUnits(opening) - 4
+				if remForInbox < 360 {
+					tightBudget := WorkingViewMaxTotalUnits - presenceUnits - 360 - 4
+					if tightBudget >= 600 {
+						if shrunk, sOk, sErr := s.buildHebi8FoldOpeningForAttemptWithBudget(ctx, att, tightBudget); sErr == nil && sOk && shrunk != "" {
+							opening = shrunk
+						}
+					}
+					remForInbox = WorkingViewMaxTotalUnits - presenceUnits - EstimateContextUnits(opening) - 4
+				}
+				parts = append(parts, opening)
+				res.hasHebi8Opening = true
+				if remForInbox >= 80 {
+					if inboxBlock, shownSeqs := s.buildHebi8ParticipatedInboxBlockWithMaxUnits(ctx, remForInbox); inboxBlock != "" {
+						parts = append(parts, inboxBlock)
+						res.hebi8InboxShownSeqs = shownSeqs
+					}
+				}
+			} else {
+				parts = append(parts, opening)
+				res.hasHebi8Opening = true
 			}
-		}
-		if isHumanInitiatedHebi8Attempt(att, rawPrompt) {
-			if inboxBlock, shownSeqs := s.buildHebi8ParticipatedInboxBlock(ctx); inboxBlock != "" {
-				parts = append(parts, inboxBlock)
-				res.hebi8InboxShownSeqs = shownSeqs
+		} else {
+			if att.AttemptNo == 1 {
+				if ws := s.buildPAWorkspaceSnapshot(ctx); ws != "" {
+					parts = append(parts, ws)
+				}
+			}
+			if isHumanHebi8 {
+				if inboxBlock, shownSeqs := s.buildHebi8ParticipatedInboxBlockWithMaxUnits(ctx, 0); inboxBlock != "" {
+					parts = append(parts, inboxBlock)
+					res.hebi8InboxShownSeqs = shownSeqs
+				}
 			}
 		}
 	}
@@ -214,6 +255,14 @@ func isHumanInitiatedHebi8Attempt(att store.AttemptRecord, rawPrompt string) boo
 }
 
 func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, map[string]int64) {
+	return s.buildHebi8ParticipatedInboxBlockWithMaxUnits(ctx, 0)
+}
+
+// buildHebi8ParticipatedInboxBlockWithMaxUnits formats <hebi8_participated_inbox> bounded by BOTH
+// <= maxHebi8ParticipatedInboxRune (2400 runes) AND <= maxUnits context units (when maxUnits > 0).
+// It drops whole items when budget is reached, NEVER slices mid-XML, and returns shownSeqs ONLY
+// for the exact items actually rendered inside the block so omitted items remain unread.
+func (s *Server) buildHebi8ParticipatedInboxBlockWithMaxUnits(ctx context.Context, maxUnits int) (string, map[string]int64) {
 	inbox, err := s.store.ListHebi8Inbox(ctx, true)
 	if err != nil || len(inbox.Items) == 0 {
 		return "", nil
@@ -224,11 +273,16 @@ func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, 
 	headerProbe := fmt.Sprintf("<hebi8_participated_inbox unread=\"%d\" shown=\"%d\" max_seq=\"%d\">\n"+
 		"以下为你近期亲自参与过的会话产生的最新未消化进展（纯后台子会话已过滤）：\n",
 		len(inbox.Items), len(inbox.Items), inbox.MaxEventSeq)
+	overflowProbe := fmt.Sprintf("... 另有 %d 条待消化进展未展开，可运行 `h8o hebi8 inbox` 查看全部。\n", len(inbox.Items))
 
 	var lines []string
 	shownSeqs := map[string]int64{}
 	var shownMaxSeq int64
-	used := len([]rune(headerProbe)) + len([]rune(footer)) + reserveOverflow
+	usedRunes := len([]rune(headerProbe)) + len([]rune(footer)) + reserveOverflow
+	usedUnits := EstimateContextUnits(headerProbe) + EstimateContextUnits(footer) + EstimateContextUnits(overflowProbe) + 2
+	if maxUnits > 0 && usedUnits >= maxUnits {
+		return "", nil
+	}
 	omitted := 0
 
 	for idx, it := range inbox.Items {
@@ -253,18 +307,25 @@ func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, 
 			line = fmt.Sprintf("- [%s] [%s](#/t/%s)\n", strings.Join(metaParts, " · "), title, it.TaskID)
 		}
 		rLen := len([]rune(line))
-		if len(lines) > 0 && used+rLen > maxHebi8ParticipatedInboxRune {
+		uLen := EstimateContextUnits(line)
+		exceedsRunes := len(lines) > 0 && usedRunes+rLen > maxHebi8ParticipatedInboxRune
+		exceedsUnits := maxUnits > 0 && usedUnits+uLen > maxUnits
+		if exceedsRunes || exceedsUnits {
 			omitted = len(inbox.Items) - idx
 			break
 		}
 		lines = append(lines, line)
-		used += rLen
+		usedRunes += rLen
+		usedUnits += uLen
 		if it.TaskID != "" && it.LastEventSeq > 0 {
 			shownSeqs[it.TaskID] = it.LastEventSeq
 			if it.LastEventSeq > shownMaxSeq {
 				shownMaxSeq = it.LastEventSeq
 			}
 		}
+	}
+	if len(lines) == 0 {
+		return "", nil
 	}
 
 	header := fmt.Sprintf("<hebi8_participated_inbox unread=\"%d\" shown=\"%d\" max_seq=\"%d\">\n"+
@@ -282,16 +343,9 @@ func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, 
 	out.WriteString(footer)
 
 	rendered := out.String()
-	if len([]rune(rendered)) > maxHebi8ParticipatedInboxRune {
-		innerLimit := maxHebi8ParticipatedInboxRune - len([]rune(footer)) - 1
-		if innerLimit < 60 {
-			innerLimit = 60
-		}
-		body := strings.TrimSuffix(rendered, footer)
-		rendered = trimRunesMiddle(body, innerLimit) + "\n" + footer
-		if r := []rune(rendered); len(r) > maxHebi8ParticipatedInboxRune {
-			rendered = string(r[:maxHebi8ParticipatedInboxRune])
-		}
+	// Final safety: if single very long item pushed over rune/unit budget, drop trailing items cleanly rather than slicing XML.
+	if len([]rune(rendered)) > maxHebi8ParticipatedInboxRune || (maxUnits > 0 && EstimateContextUnits(rendered) > maxUnits) {
+		return "", nil
 	}
 	return rendered, shownSeqs
 }
@@ -555,20 +609,90 @@ func trimRunesMiddle(s string, limit int) string {
 	return string(runes[:head]) + "\n...[omitted]...\n" + string(runes[len(runes)-tail:])
 }
 
+func latestConfirmedDecisionSeq(decResp protocol.TaskContextDecisionsResponse) int64 {
+	var maxSeq int64
+	for _, d := range decResp.History {
+		if d.Authority == protocol.AuthorityConfirmedHuman && d.RecordedSeq > maxSeq {
+			maxSeq = d.RecordedSeq
+		}
+	}
+	return maxSeq
+}
+
+// buildActiveDecisionsDeltaBlock formats an <active_decisions> delta block for continuing sessions.
+// When confirmed decisions exist, it packs them newest-first with inline verified human quotes;
+// when the last active decision has been released (net-active is empty while latestSeq > sinceSeq),
+// it emits an explicit status="empty" cleared marker naming the released rules.
+func buildActiveDecisionsDeltaBlock(
+	decResp protocol.TaskContextDecisionsResponse,
+	taskID string,
+	sinceSeq int64,
+	budgetUnits int,
+) (string, int64) {
+	latestSeq := latestConfirmedDecisionSeq(decResp)
+	if len(decResp.ActiveDecisions) > 0 {
+		body := buildWorkingViewSec2Boundaries(decResp.ActiveDecisions, budgetUnits, taskID)
+		if body != "" && body != "(none recorded)" {
+			return fmt.Sprintf("<active_decisions decision_seq=\"%d\">\n%s\n</active_decisions>", latestSeq, body), latestSeq
+		}
+	}
+	if latestSeq > sinceSeq {
+		var releasedRules []string
+		seen := map[string]bool{}
+		for _, d := range decResp.History {
+			if d.Authority != protocol.AuthorityConfirmedHuman || d.RecordedSeq <= sinceSeq {
+				continue
+			}
+			if d.Change == protocol.DecisionRelease && strings.TrimSpace(d.RuleID) != "" && !seen[d.RuleID] {
+				seen[d.RuleID] = true
+				releasedRules = append(releasedRules, d.RuleID)
+			}
+		}
+		attr := ""
+		if len(releasedRules) > 0 {
+			attr = fmt.Sprintf(` released_rules="%s"`, strings.Join(releasedRules, ","))
+		}
+		return fmt.Sprintf(
+			"<active_decisions status=\"empty\" decision_seq=\"%d\"%s>\nAll previously active confirmed decisions have been released; no confirmed restrictions currently apply.\n</active_decisions>",
+			latestSeq, attr,
+		), latestSeq
+	}
+	return "", latestSeq
+}
+
 // buildCrossAdapterDeltaBlock formats missed terminal turns produced by other ACP sessions
-// on the same task into a compact <cross_adapter_delta> block strictly bounded to <= 6000 runes.
+// on the same task into a compact <cross_adapter_delta> block strictly bounded to <= 6000 runes,
+// AND independently syncs same-adapter <active_decisions> deltas (including explicit release-to-empty
+// markers) whenever confirmed decisions changed since this session's last_synced_decision_seq watermark.
 // When starting a brand-new underlying ACP session on a switched adapter (ProviderSessionID == ""
 // and SessionLastSyncedAttemptNo == 0), it renders the Unified Compact Fresh-Instance Working View
-// (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1"> so fresh adapter handovers
-// share the exact same canonical context view as Hebi8 Fold-Rollover and Session :renew.
+// (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1">.
 func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord, existingPromptText string) string {
 	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)
-	if err != nil || len(turns) == 0 {
+	if err != nil {
 		return ""
+	}
+	decResp, decErr := s.store.GetTaskContextDecisions(ctx, att.TaskID)
+	latestDecSeq := int64(0)
+	if decErr == nil {
+		latestDecSeq = latestConfirmedDecisionSeq(decResp)
+	}
+	hasDecisionDelta := decErr == nil && latestDecSeq > att.SessionLastSyncedDecisionSeq
+
+	if len(turns) == 0 {
+		if !hasDecisionDelta {
+			return ""
+		}
+		decBlock, _ := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap)
+		return decBlock
 	}
 
 	isFreshAdapterHandover := strings.TrimSpace(att.ProviderSessionID) == "" && att.SessionLastSyncedAttemptNo == 0 && att.AttemptNo > 1
 	if isFreshAdapterHandover {
+		header := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\" view=\"working_view_v1\">\n",
+			att.TaskID, watermark, att.Adapter)
+		footer := "\n</cross_adapter_delta>"
+		wrapperUnits := EstimateContextUnits(header) + EstimateContextUnits(footer) + 2
 		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
 			TaskID:             att.TaskID,
 			TargetAdapter:      att.Adapter,
@@ -577,11 +701,19 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 			MinAttemptNo:       watermark,
 			ExistingPromptText: existingPromptText,
 			CrossAdapterTurns:  turns,
+			MaxTotalUnits:      WorkingViewMaxTotalUnits - wrapperUnits,
 		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-			header := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\" view=\"working_view_v1\">\n",
-				att.TaskID, watermark, att.Adapter)
-			footer := "\n</cross_adapter_delta>"
 			return header + strings.TrimSpace(wv.Rendered) + footer
+		}
+	}
+
+	// Reserve dedicated budget for <active_decisions> BEFORE packing turn history so heavy
+	// cross-adapter history can never crowd out active confirmed boundaries or release-to-empty markers.
+	decBlock := ""
+	if decErr == nil && (len(decResp.ActiveDecisions) > 0 || hasDecisionDelta) {
+		decBlock, _ = buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, 320)
+		if decBlock != "" {
+			decBlock += "\n"
 		}
 	}
 
@@ -626,14 +758,19 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 		"Context delta from other model/adapter turn(s) in this same conversation since your session's last turn:\n",
 		att.TaskID, watermark, att.Adapter)
 	footer := "</cross_adapter_delta>"
-	overhead := len([]rune(header)) + len([]rune(footer)) + 120
+	decRunes := len([]rune(decBlock))
+	overhead := len([]rune(header)) + len([]rune(footer)) + decRunes + 120
 
-	// Keep the most recent turns that fit inside maxCrossAdapterDeltaRunes in chronological order.
+	// Keep the most recent turns that fit inside maxCrossAdapterDeltaRunes (minus reserved decRunes) in chronological order.
 	selected := make([]string, 0, len(turnBlocks))
 	used := overhead
 	for i := len(turnBlocks) - 1; i >= 0; i-- {
 		rLen := len([]rune(turnBlocks[i]))
-		if len(selected) > 0 && used+rLen > maxCrossAdapterDeltaRunes {
+		if used+rLen > maxCrossAdapterDeltaRunes {
+			if len(selected) == 0 && maxCrossAdapterDeltaRunes-used > 120 {
+				selected = append(selected, trimRunesMiddle(turnBlocks[i], maxCrossAdapterDeltaRunes-used))
+				used = maxCrossAdapterDeltaRunes
+			}
 			break
 		}
 		selected = append(selected, turnBlocks[i])
@@ -650,29 +787,9 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 	for _, blk := range selected {
 		out.WriteString(blk)
 	}
-	if decResp, dErr := s.store.GetTaskContextDecisions(ctx, att.TaskID); dErr == nil && len(decResp.ActiveDecisions) > 0 {
-		decLines := buildWorkingViewSec2Boundaries(decResp.ActiveDecisions, nil)
-		if decLines != "" && decLines != "(none recorded)" {
-			decBlock := "<active_decisions>\n" + trimStringToUnits(decLines, 260, false) + "\n</active_decisions>\n"
-			if len([]rune(out.String()))+len([]rune(decBlock))+len([]rune(footer)) <= maxCrossAdapterDeltaRunes {
-				out.WriteString(decBlock)
-			}
-		}
+	if decBlock != "" {
+		out.WriteString(decBlock)
 	}
 	out.WriteString(footer)
-
-	rendered := out.String()
-	if len([]rune(rendered)) > maxCrossAdapterDeltaRunes {
-		// Strictly cap total block runes while preserving closing tag.
-		innerLimit := maxCrossAdapterDeltaRunes - len([]rune(footer)) - 1
-		if innerLimit < 60 {
-			innerLimit = 60
-		}
-		body := strings.TrimSuffix(rendered, footer)
-		rendered = trimRunesMiddle(body, innerLimit) + "\n" + footer
-		if r := []rune(rendered); len(r) > maxCrossAdapterDeltaRunes {
-			rendered = string(r[:maxCrossAdapterDeltaRunes])
-		}
-	}
-	return rendered
+	return out.String()
 }

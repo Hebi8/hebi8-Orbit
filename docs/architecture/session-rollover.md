@@ -36,8 +36,8 @@ per-task 状态表 `task_rollover_state` 维护 `generation`、`active_run_id`�
 2. **角色分层、Warm `:seal` 与冷降级（Cold Fallback）**：
    - **角色分层与自动封存门控**：回合末主动自动封存（`maybeTriggerAutoRollover`）仅对 `tier == "interactive"` 会话（包括经人类追问/审阅批注/切模型原子晋升的原 Worker）生效；`worker` 会话默认信任原厂压缩，不触发无条件自动 `:seal`（显式 `/rollover [hint]` 仍保持可用）。
    - 仅当存在有效 `providerSessionId` 且 `!degraded_by_native_compact` 时执行隐藏 `rollover_seal`（带 `TemporaryThoughtLevel: "low"` 且 Runner 严格要求复用原 `providerSessionId`，不可恢复时绝不新建空会话冒充 warm seal）；
-   - 同批 `acp.usage` 按 outbox 顺序逐条检查陡降（>35% 且 >40K）或收到显式 `/compact` 时标记 `degraded_by_native_compact = true` 并写入 `acp.compact_detected` 观测事件；**用量骤降仅作为观测遥测，绝不自动触发冷封存或重置底层会话**。仅当后续发生显式 `/rollover` 或 Interactive 会话触及回合末硬阈值时，才走单事务原子提交的冷工作视图交接；
-   - `:renew` 交接包（`<session_rollover_handoff ... view="working_view_v1">`）与兜底头（`<session_rollover_fallback ... view="working_view_v1">`）统一由 [context-continuity.md](context-continuity.md) 的 `AssembleWorkingView` 生成（`<= 3,200` 任务 units + 可选 `h8s` 主体快照，总计 `<= 5,000` units）；
+   - 按底层运行实例（`peak_usage_session_key`）跟踪峰值用量；同实例内 `acp.usage` 按 outbox 顺序逐条检查陡降（>35% 且 >40K）或收到显式 `/compact` 时标记 `degraded_by_native_compact = true` 并写入 `acp.compact_detected` 观测事件；**用量骤降仅作为观测遥测，绝不自动触发冷封存或重置底层会话**。仅当后续发生显式 `/rollover` 或 Interactive 会话触及回合末硬阈值时，才走单事务原子提交的冷工作视图交接；
+   - `:renew` 交接包（`<session_rollover_handoff ... view="working_view_v1">`）与兜底头（`<session_rollover_fallback ... view="working_view_v1">`）均在 `:renew` 启动/派发时刻按实时 SQLite 决策、`/reset` 隔离线与**目标适配器**原生 Hook 去重能力**实时重建**（`<= 3,200` 任务 units + 可选 `h8s` 主体快照，总计 `<= 5,000` units，绝不做裸字符 XML 截断），并将前段 `StateCard` 备注单独隔离在第 5 段；
    - 若封存期间已有排队消息，提交 `sealed` 时同事务设置 `pending_queue_drain = 1`，避免 Hub 重启导致队列滞留。
 3. **自动封存抢占与原子结算**：
    - 用户在自动 `:seal` 期间发送新消息时，原子取消该自动 `:seal`（记录静默 `interrupted`）并立即处理用户消息；已取消/清空的 `runId` 严禁被派发失败回调复活为 `sealed`；

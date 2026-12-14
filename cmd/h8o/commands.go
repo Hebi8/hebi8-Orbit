@@ -60,6 +60,10 @@ func (e *httpStatusError) Error() string {
 }
 
 func (c *hubClient) doJSON(ctx context.Context, method, path string, reqBody any) ([]byte, error) {
+	return c.doJSONWithHeaders(ctx, method, path, reqBody, nil)
+}
+
+func (c *hubClient) doJSONWithHeaders(ctx context.Context, method, path string, reqBody any, extraHeaders map[string]string) ([]byte, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -82,6 +86,11 @@ func (c *hubClient) doJSON(ctx context.Context, method, path string, reqBody any
 		req.Header.Set("Authorization", "Bearer "+c.clientToken)
 	} else if c.devToken != "" {
 		req.Header.Set("X-Orbit-Dev-Token", c.devToken)
+	}
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

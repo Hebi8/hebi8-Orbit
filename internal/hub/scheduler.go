@@ -607,7 +607,7 @@ func (s *Server) buildAttemptDispatchFrame(
 	parentTaskID string,
 	delegatedRole string,
 ) (protocol.AttemptDispatchFrame, error) {
-	frame, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
+	frame, _, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
 		promptOverride:     promptOverride,
 		swarmIdleTimeoutMs: swarmIdleTimeoutMs,
 	}, parentTaskID, delegatedRole)
@@ -622,7 +622,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	meta attemptDispatchMeta,
 	parentTaskID string,
 	delegatedRole string,
-) (protocol.AttemptDispatchFrame, int64, map[string]int64, error) {
+) (protocol.AttemptDispatchFrame, int64, map[string]int64, int64, error) {
 	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
 	swarmIdleTimeoutMs := meta.swarmIdleTimeoutMs
@@ -634,6 +634,10 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	hasHebi8Opening := meta.hasHebi8Opening
 	seenPresenceAt := meta.presenceSeenAt
 	hebi8InboxShownSeqs := meta.hebi8InboxShownSeqs
+	var dispatchedDecisionSeq int64
+	if decResp, dErr := s.store.GetTaskContextDecisions(ctx, att.TaskID); dErr == nil {
+		dispatchedDecisionSeq = latestConfirmedDecisionSeq(decResp)
+	}
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
@@ -672,10 +676,20 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			prompt = task.Goal
 		}
 	}
+	// Live Working View rebuild at :renew dispatch time so fresh SQLite decisions, live Git/Bus state,
+	// reset floor, and target adapter native <spine_context> hook dedup are ALWAYS up to date.
+	if att.TriggerKind == protocol.TriggerRolloverRenew && strings.Contains(prompt, `view="working_view_v1"`) {
+		if roSt, rErr := s.store.GetTaskRolloverState(ctx, att.TaskID); rErr == nil && roSt.PendingSwitch != nil && isWorkingViewRolloverSwitch(roSt.PendingSwitch) {
+			if liveHandoff, _, ok := s.buildLiveRolloverPrompts(ctx, att.TaskID, roSt, *roSt.PendingSwitch, att.Adapter); ok {
+				prompt = liveHandoff
+			}
+		}
+	}
+	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(prompt), "/")
 	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, decErr
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, decErr
 		}
 		prompt = dec.prompt
 		if dec.presenceSeenAt > seenPresenceAt {
@@ -688,18 +702,54 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			hebi8InboxShownSeqs = dec.hebi8InboxShownSeqs
 		}
 	}
+	baseDecoratedPrompt := prompt
 	if !att.TriggerKind.IsInternalRollover() &&
+		!isSlashPrompt &&
 		!strings.HasPrefix(strings.TrimSpace(prompt), "/") &&
 		!forceNewProviderSession &&
 		rolloverFallbackHeader == "" &&
 		!hasHebi8Opening &&
-		att.WBSessionID != "" &&
-		att.AttemptNo > 1 {
-		if delta := s.buildCrossAdapterDeltaBlock(ctx, att, prompt+"\n"+proj.SystemPrompt); delta != "" {
-			prompt = delta + "\n\n" + prompt
+		att.WBSessionID != "" {
+		if att.AttemptNo > 1 {
+			if delta := s.buildCrossAdapterDeltaBlock(ctx, att, prompt+"\n"+proj.SystemPrompt); delta != "" {
+				prompt = delta + "\n\n" + prompt
+			}
+		} else if dispatchedDecisionSeq > att.SessionLastSyncedDecisionSeq {
+			if decResp, dErr := s.store.GetTaskContextDecisions(ctx, att.TaskID); dErr == nil {
+				if decBlock, _ := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap); decBlock != "" {
+					prompt = decBlock + "\n\n" + prompt
+				}
+			}
 		}
 	}
 	if rolloverFallbackHeader != "" && !att.TriggerKind.IsInternalRollover() {
+		if strings.Contains(rolloverFallbackHeader, `view="working_view_v1"`) {
+			if roSt, rErr := s.store.GetTaskRolloverState(ctx, att.TaskID); rErr == nil {
+				if roSt.PendingSwitch != nil && isWorkingViewRolloverSwitch(roSt.PendingSwitch) {
+					if _, liveFB, ok := s.buildLiveRolloverPrompts(ctx, att.TaskID, roSt, *roSt.PendingSwitch, att.Adapter); ok {
+						rolloverFallbackHeader = liveFB
+					}
+				} else {
+					fbOpen := fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", roSt.Generation+1)
+					fbLead := "Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
+					fbClose := "\n</session_rollover_fallback>"
+					fbOverhead := EstimateContextUnits(fbOpen) + EstimateContextUnits(fbLead) + EstimateContextUnits(fbClose) + 2
+					cardCopy := roSt.StateCard
+					if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
+						TaskID:             att.TaskID,
+						TargetAdapter:      att.Adapter,
+						Purpose:            "session_fallback",
+						ExcludeAttemptID:   att.AttemptID,
+						ExistingPromptText: baseDecoratedPrompt + "\n" + proj.SystemPrompt,
+						RolloverCard:       &cardCopy,
+						RolloverSpine:      roSt.Spine,
+						MaxTotalUnits:      WorkingViewMaxTotalUnits - fbOverhead,
+					}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
+						rolloverFallbackHeader = fbOpen + fbLead + strings.TrimSpace(wv.Rendered) + fbClose
+					}
+				}
+			}
+		}
 		prompt = rolloverFallbackHeader + "\n\n" + prompt
 	}
 
@@ -728,6 +778,31 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if forceNewProviderSession && preserveWorktree && strings.TrimSpace(att.WorktreePath) != "" {
 		expectedCWD = strings.TrimSpace(att.WorktreePath)
 		reuseWorktree = true
+	}
+
+	// Bundle a fresh Working View recovery prompt for resumable sessions so if Runner's
+	// ResumeSession/LoadSession fails and falls back to NewSession, it starts with full continuity.
+	fallbackFreshPrompt := ""
+	if provSID != "" &&
+		!att.TriggerKind.IsInternalRollover() &&
+		!isSlashPrompt &&
+		!forceNewProviderSession &&
+		rolloverFallbackHeader == "" &&
+		!hasHebi8Opening &&
+		att.AttemptNo > 1 {
+		openTag := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"resume_fallback\" view=\"working_view_v1\">\n", att.TaskID)
+		closeTag := "\n</session_recovery_opening>"
+		overhead := EstimateContextUnits(openTag) + EstimateContextUnits(closeTag) + 2
+		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
+			TaskID:             att.TaskID,
+			TargetAdapter:      att.Adapter,
+			Purpose:            "session_fallback",
+			ExcludeAttemptID:   att.AttemptID,
+			ExistingPromptText: baseDecoratedPrompt + "\n" + proj.SystemPrompt,
+			MaxTotalUnits:      WorkingViewMaxTotalUnits - overhead,
+		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
+			fallbackFreshPrompt = openTag + strings.TrimSpace(wv.Rendered) + closeTag + "\n\n" + baseDecoratedPrompt
+		}
 	}
 
 	// S2: Prefer the anchor frozen on the AttemptRecord at creation time when available.
@@ -874,9 +949,10 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		SystemPromptAppend:      sysPromptAppend,
 		InputDelivery:           inputDlv,
 		Prompt:                  prompt,
+		FallbackFreshPrompt:     fallbackFreshPrompt,
 		RequiredResources:       att.RequiredResources,
 		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
-	}, seenPresenceAt, hebi8InboxShownSeqs, nil
+	}, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, nil
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
@@ -919,7 +995,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		anchor = route.Anchor
 	}
-	frame, seenPresenceAt, hebi8InboxShownSeqs, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
+	frame, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		log.Printf("hub scheduler: aborting dispatch for attempt %s due to prompt/opening build error: %v", att.AttemptID, err)
 		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, "ERR_HEBI8_OPENING", err.Error()); failErr != nil {
@@ -927,12 +1003,10 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		return false
 	}
-	// B10 + Wave 3: Atomically bind runner_instance_id AND persist hebi8InboxShownSeqs to SQLite
-	// INSIDE the serialized runner write pump right BEFORE writing attempt.dispatch to the wire,
-	// so any concurrent cancel aborts cleanly AND the very first running/succeeded outbox commit
-	// atomically acknowledges ONLY the exact shown items even across Hub crashes/restarts.
+	// B10 + Wave 3: Atomically bind runner_instance_id AND persist hebi8InboxShownSeqs + dispatchedDecisionSeq
+	// to SQLite INSIDE the serialized runner write pump right BEFORE writing attempt.dispatch to the wire.
 	if _, err := s.runners.DispatchAttemptWithHook(att.MachineID, frame, func(activeInstID string) error {
-		bound, err := s.store.TryBindAttemptDispatchedWithInboxAck(ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs)
+		bound, err := s.store.TryBindAttemptDispatchedWithMeta(ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq)
 		if err != nil {
 			return err
 		}

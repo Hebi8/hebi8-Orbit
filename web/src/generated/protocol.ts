@@ -2289,6 +2289,7 @@ export interface AttemptDispatchFrame {
   systemPromptAppend?: string;
   inputDelivery?: InputDeliveryRef | null;
   prompt: string;
+  fallbackFreshPrompt?: string;
   requiredResources?: string[];
   swarmIdleTimeoutMs?: number;
 }

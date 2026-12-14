@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,14 +58,16 @@ type WorkingViewRequest struct {
 	MaxAttemptNo         int
 	ExistingPromptText   string
 	UserHint             string
-	RolloverCard         *store.SessionRolloverStateCard
-	RolloverSpine        []store.SessionRolloverSpineItem
-	Hebi8Nodes           []protocol.Hebi8LineNode
-	Hebi8Summaries       map[string]string
-	Hebi8Pins            []string
-	CrossAdapterTurns    []store.CrossAdapterDeltaTurn
-	Now                  time.Time
-	DisableLocalGitProbe bool
+	RolloverCard          *store.SessionRolloverStateCard
+	RolloverCardPostReset bool
+	RolloverSpine         []store.SessionRolloverSpineItem
+	Hebi8Nodes            []protocol.Hebi8LineNode
+	Hebi8Summaries        map[string]string
+	Hebi8Pins             []string
+	CrossAdapterTurns     []store.CrossAdapterDeltaTurn
+	MaxTotalUnits         int
+	Now                   time.Time
+	DisableLocalGitProbe  bool
 }
 
 // AssembleWorkingView builds the single unified compact fresh-instance Working View (<= 5,000 units:
@@ -91,31 +94,53 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	if err != nil {
 		return resp, err
 	}
+	effMinAttemptNo := req.MinAttemptNo
+	if snap.DeltaFloorAttemptNo > effMinAttemptNo {
+		effMinAttemptNo = snap.DeltaFloorAttemptNo
+	}
 	decResp, err := s.store.GetTaskContextDecisions(ctx, req.TaskID)
 	if err != nil {
 		return resp, err
 	}
-	humanSlices, err := s.store.ListTaskVerifiedHumanSlices(ctx, req.TaskID, req.ExcludeAttemptID, req.MinAttemptNo, req.MaxAttemptNo, 64)
+	activeDecisions := decResp.ActiveDecisions
+	unverifiedGaps := decResp.UnverifiedGaps
+	if effMinAttemptNo > 0 {
+		activeDecisions = s.store.FilterContextDecisionsAfterResetFloor(ctx, req.TaskID, activeDecisions, effMinAttemptNo)
+		unverifiedGaps = s.store.FilterContextDecisionsAfterResetFloor(ctx, req.TaskID, unverifiedGaps, effMinAttemptNo)
+	}
+	humanSlices, err := s.store.ListTaskVerifiedHumanSlices(ctx, req.TaskID, req.ExcludeAttemptID, effMinAttemptNo, req.MaxAttemptNo, 64)
 	if err != nil {
 		return resp, err
 	}
+
+	effCard := req.RolloverCard
+	if effMinAttemptNo > 0 && effCard != nil && !req.RolloverCardPostReset && snap.RolloverState.LastSealedAttemptNo <= effMinAttemptNo {
+		effCard = nil
+	}
+	effReq := req
+	effReq.MinAttemptNo = effMinAttemptNo
+	effReq.RolloverCard = effCard
 
 	targetAdapter := req.TargetAdapter
 	if targetAdapter == "" {
 		targetAdapter = snap.Task.PreferredAdapter
 	}
 
-	// Enrich worktree state optionally via fast local git status (strictly read-only, 50ms timeout).
+	// Enrich worktree state from the task's actual isolated worktree path on disk when it exists
+	// (strictly read-only, 50ms timeout), overriding shared project location metadata.
 	if !req.DisableLocalGitProbe && snap.Worktree.WorktreePath != "" {
 		if info, statErr := os.Stat(snap.Worktree.WorktreePath); statErr == nil && info.IsDir() {
-			if branch, dirtyFiles, ok := probeLocalGitStatusFast(ctx, snap.Worktree.WorktreePath); ok {
+			if branch, headSHA, dirty, ahead, behind, dirtyFiles, ok := probeLocalGitStatusFast(ctx, snap.Worktree.WorktreePath); ok {
 				if branch != "" {
 					snap.Worktree.Branch = branch
 				}
-				if len(dirtyFiles) > 0 {
-					snap.Worktree.Dirty = true
-					snap.Worktree.DirtyFiles = dirtyFiles
+				if headSHA != "" {
+					snap.Worktree.HeadSHA = headSHA
 				}
+				snap.Worktree.Dirty = dirty
+				snap.Worktree.DirtyFiles = dirtyFiles
+				snap.Worktree.Ahead = ahead
+				snap.Worktree.Behind = behind
 			}
 		}
 	}
@@ -126,8 +151,8 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	// Separate active set_focus from active boundary/preserve/restrict/replace rules.
 	var activeFocus *protocol.ContextDecision
 	var activeBoundaries []protocol.ContextDecision
-	for i := range decResp.ActiveDecisions {
-		d := decResp.ActiveDecisions[i]
+	for i := range activeDecisions {
+		d := activeDecisions[i]
 		if d.Change == protocol.DecisionSetFocus {
 			cp := d
 			activeFocus = &cp
@@ -137,19 +162,23 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	}
 
 	// Build each of the 6 sections within its strict unit budget.
-	sec1Body := buildWorkingViewSec1Focus(snap, activeFocus, req.RolloverCard, req.UserHint, req.MinAttemptNo)
+	sec1Body := buildWorkingViewSec1Focus(snap, activeFocus, effCard, humanSlices, req.UserHint, effMinAttemptNo)
 	sec1 := formatCappedSection("## 1. Current Focus & Immediate Why", sec1Body, WorkingViewSec1FocusCap)
 
-	sec2Body := buildWorkingViewSec2Boundaries(activeBoundaries, req.RolloverCard)
-	sec2 := formatCappedSection("## 2. Confirmed Active Boundaries & Overrides", sec2Body, WorkingViewSec2BoundariesCap)
+	const sec2Header = "## 2. Confirmed Active Boundaries & Overrides"
+	sec2Avail := WorkingViewSec2BoundariesCap - EstimateContextUnits(sec2Header+"\n") - 2
+	sec2Body := buildWorkingViewSec2Boundaries(activeBoundaries, sec2Avail, req.TaskID)
+	sec2 := sec2Header + "\n" + sec2Body
 
-	sec3Body := PackHumanVerbatimSlot(humanSlices, WorkingViewSec3VerbatimCap-EstimateContextUnits("## 3. Pure Human Verbatim\n"))
-	sec3 := formatCappedSection("## 3. Pure Human Verbatim", sec3Body, WorkingViewSec3VerbatimCap)
+	const sec3Header = "## 3. Pure Human Verbatim"
+	sec3Avail := WorkingViewSec3VerbatimCap - EstimateContextUnits(sec3Header+"\n") - 2
+	sec3Body := PackHumanVerbatimSlot(humanSlices, sec3Avail)
+	sec3 := sec3Header + "\n" + sec3Body
 
 	sec4Body := buildWorkingViewSec4WorkingSet(snap, busSummary)
 	sec4 := formatCappedSection("## 4. Live Working Set", sec4Body, WorkingViewSec4WorkingSetCap)
 
-	sec5Body := buildWorkingViewSec5OutcomesAndGaps(snap, decResp.UnverifiedGaps, req)
+	sec5Body := buildWorkingViewSec5OutcomesAndGaps(snap, unverifiedGaps, effReq)
 	sec5 := formatCappedSection("## 5. Recent Outcomes & Evidence Gaps", sec5Body, WorkingViewSec5OutcomesCap)
 
 	sec6Body := buildWorkingViewSec6Entrypoints(snap, now)
@@ -183,31 +212,54 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		return strings.Join(parts, "\n\n")
 	}
 
+	effMaxTotal := WorkingViewMaxTotalUnits
+	if req.MaxTotalUnits > 0 && req.MaxTotalUnits < effMaxTotal {
+		effMaxTotal = req.MaxTotalUnits
+	}
+	effTaskMax := WorkingViewMaxTaskSubtotalUnits
+	if effMaxTotal < effTaskMax {
+		effTaskMax = effMaxTotal
+	}
+
 	taskText := joinTaskSections()
-	// Enforce hard task subtotal cap (<= 3,200 units) by trimming lowest-priority sections first:
-	// Sec6 -> Sec4 -> Sec5 -> Sec2 -> Sec1 -> Sec3 (human verbatim protected last!).
-	if EstimateContextUnits(taskText) > WorkingViewMaxTaskSubtotalUnits {
-		shrinkOrder := []int{5, 3, 4, 1, 0, 2}
+	// Enforce hard task subtotal cap (<= effTaskMax) by shrinking/dropping lowest-priority sections first:
+	// Sec6 -> Sec4 -> Sec5 -> Sec1 -> Sec2 -> Sec3 (confirmed boundaries & human verbatim protected last!).
+	if EstimateContextUnits(taskText) > effTaskMax {
+		shrinkOrder := []int{5, 3, 4, 0, 1, 2}
 		for _, idx := range shrinkOrder {
-			excess := EstimateContextUnits(taskText) - WorkingViewMaxTaskSubtotalUnits
+			excess := EstimateContextUnits(taskText) - effTaskMax
 			if excess <= 0 {
 				break
 			}
 			curUnits := EstimateContextUnits(*sections[idx])
 			target := curUnits - excess - 2
-			if target < 80 {
-				target = 80
-			}
-			if idx == 5 && excess >= curUnits {
+			if idx == 5 && target < 60 {
 				*sections[idx] = ""
+			} else if idx == 4 && target < 60 {
+				*sections[idx] = ""
+			} else if idx == 1 {
+				if target < 80 {
+					target = 80
+				}
+				avail := target - EstimateContextUnits(sec2Header+"\n") - 2
+				*sections[idx] = sec2Header + "\n" + buildWorkingViewSec2Boundaries(activeBoundaries, avail, req.TaskID)
+			} else if idx == 2 {
+				if target < 80 {
+					target = 80
+				}
+				avail := target - EstimateContextUnits(sec3Header+"\n") - 2
+				*sections[idx] = sec3Header + "\n" + PackHumanVerbatimSlot(humanSlices, avail)
 			} else {
-				*sections[idx] = trimStringToUnits(*sections[idx], target, idx == 2)
+				if target < 80 {
+					target = 80
+				}
+				*sections[idx] = trimStringToUnits(*sections[idx], target, false)
 			}
 			taskText = joinTaskSections()
 		}
 	}
-	if EstimateContextUnits(taskText) > WorkingViewMaxTaskSubtotalUnits {
-		taskText = trimStringToUnits(taskText, WorkingViewMaxTaskSubtotalUnits, false)
+	if EstimateContextUnits(taskText) > effTaskMax {
+		taskText = trimStringToUnits(taskText, effTaskMax, false)
 	}
 	taskUnits := EstimateContextUnits(taskText)
 
@@ -218,7 +270,7 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		spineCap = WorkingViewSpineWorkerCap
 		spineMode = "worker"
 	}
-	remainingGrandBudget := WorkingViewMaxTotalUnits - taskUnits - 4
+	remainingGrandBudget := effMaxTotal - taskUnits - 4
 	if remainingGrandBudget < spineCap {
 		spineCap = remainingGrandBudget
 	}
@@ -232,13 +284,20 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	if spineIncluded && strings.TrimSpace(spineXML) != "" {
 		finalRendered = strings.TrimSpace(spineXML) + "\n\n" + taskText
 	}
-	if EstimateContextUnits(finalRendered) > WorkingViewMaxTotalUnits {
-		// Re-trim spine first if separator pushed grand total by 1-2 units.
-		allowedSpine := WorkingViewMaxTotalUnits - EstimateContextUnits(taskText) - 2
+	if EstimateContextUnits(finalRendered) > effMaxTotal {
+		// Re-trim or drop <spine_context> cleanly (preserving </spine_context> XML integrity).
+		allowedSpine := effMaxTotal - EstimateContextUnits(taskText) - 2
 		if spineIncluded && allowedSpine > 40 {
 			spineXML = trimSpineContextXML(spineXML, allowedSpine)
-			spineUnits = EstimateContextUnits(spineXML)
-			finalRendered = strings.TrimSpace(spineXML) + "\n\n" + taskText
+			if spineXML != "" {
+				spineUnits = EstimateContextUnits(spineXML)
+				finalRendered = strings.TrimSpace(spineXML) + "\n\n" + taskText
+			} else {
+				spineIncluded = false
+				spineUnits = 0
+				spineSkipReason = "budget_exhausted"
+				finalRendered = taskText
+			}
 		} else {
 			spineIncluded = false
 			spineUnits = 0
@@ -267,7 +326,7 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		TotalUnits:           EstimateContextUnits(finalRendered),
 		TaskUnits:            taskUnits,
 		SubjectUnits:         spineUnits,
-		MaxUnits:             WorkingViewMaxTotalUnits,
+		MaxUnits:             effMaxTotal,
 		SubjectInjected:      spineIncluded,
 		SubjectSkippedReason: spineSkipReason,
 		Sections:             metrics,
@@ -280,6 +339,7 @@ func buildWorkingViewSec1Focus(
 	snap store.WorkingSetSnapshot,
 	activeFocus *protocol.ContextDecision,
 	card *store.SessionRolloverStateCard,
+	humanSlices []store.VerifiedHumanSlice,
 	userHint string,
 	minAttemptNo int,
 ) string {
@@ -291,6 +351,13 @@ func buildWorkingViewSec1Focus(
 		}
 		if summary != "" {
 			line := fmt.Sprintf("Focus [%s]: %s", activeFocus.RuleID, collapseOneLine(summary))
+			if activeFocus.Quote != nil && strings.TrimSpace(activeFocus.Quote.Excerpt) != "" {
+				qRef := activeFocus.InputID
+				if qRef == "" {
+					qRef = "quote"
+				}
+				line += fmt.Sprintf(" — [%s]: %q", qRef, collapseOneLine(trimStringToUnits(activeFocus.Quote.Excerpt, 35, false)))
+			}
 			if strings.TrimSpace(activeFocus.Effect.Why) != "" {
 				line += " — Why: " + collapseOneLine(activeFocus.Effect.Why)
 			}
@@ -300,33 +367,39 @@ func buildWorkingViewSec1Focus(
 	if card != nil && strings.TrimSpace(card.GoalAndPlan) != "" {
 		lines = append(lines, "Plan: "+collapseOneLine(card.GoalAndPlan))
 	}
-	goal := strings.TrimSpace(snap.Task.Goal)
-	// After a session reset (minAttemptNo > 0), omit pre-reset initial task goal so pre-reset history does not leak.
 	if minAttemptNo > 0 {
-		goal = ""
-	}
-	if goal != "" && snap.Continuity.OriginActorKind == protocol.ActorHuman {
-		if parts, hasHuman := store.SplitContextInputParts("goal", goal, protocol.InputProvenanceHumanDirect, protocol.ActorHuman); hasHuman {
-			var clean []string
-			for _, pt := range parts {
-				if pt.Trusted && pt.Kind == protocol.InputPartHuman && strings.TrimSpace(pt.Text) != "" {
-					clean = append(clean, strings.TrimSpace(pt.Text))
+		// Strict post-reset isolation: NEVER fall back to pre-reset task.Goal or auto-derived task.Title.
+		if len(lines) == 0 && len(humanSlices) > 0 {
+			latest := collapseOneLine(humanSlices[len(humanSlices)-1].Text)
+			if latest != "" {
+				lines = append(lines, fmt.Sprintf("Post-reset focus [%s]: %s", humanSlices[len(humanSlices)-1].InputID, trimStringToUnits(latest, 140, false)))
+			}
+		}
+	} else {
+		goal := strings.TrimSpace(snap.Task.Goal)
+		if goal != "" && snap.Continuity.OriginActorKind == protocol.ActorHuman {
+			if parts, hasHuman := store.SplitContextInputParts("goal", goal, protocol.InputProvenanceHumanDirect, protocol.ActorHuman); hasHuman {
+				var clean []string
+				for _, pt := range parts {
+					if pt.Trusted && pt.Kind == protocol.InputPartHuman && strings.TrimSpace(pt.Text) != "" {
+						clean = append(clean, strings.TrimSpace(pt.Text))
+					}
+				}
+				if len(clean) > 0 {
+					goal = strings.Join(clean, " ")
 				}
 			}
-			if len(clean) > 0 {
-				goal = strings.Join(clean, " ")
+		}
+		title := strings.TrimSpace(snap.Task.Title)
+		if goal != "" {
+			if title != "" && title != goal && !strings.Contains(goal, title) {
+				lines = append(lines, fmt.Sprintf("Task: %s — %s", collapseOneLine(title), collapseOneLine(goal)))
+			} else {
+				lines = append(lines, "Goal: "+collapseOneLine(goal))
 			}
+		} else if title != "" {
+			lines = append(lines, "Task: "+collapseOneLine(title))
 		}
-	}
-	title := strings.TrimSpace(snap.Task.Title)
-	if goal != "" {
-		if title != "" && title != goal && !strings.Contains(goal, title) {
-			lines = append(lines, fmt.Sprintf("Task: %s — %s", collapseOneLine(title), collapseOneLine(goal)))
-		} else {
-			lines = append(lines, "Goal: "+collapseOneLine(goal))
-		}
-	} else if title != "" {
-		lines = append(lines, "Task: "+collapseOneLine(title))
 	}
 	if strings.TrimSpace(userHint) != "" {
 		lines = append(lines, "User focus hint: "+collapseOneLine(userHint))
@@ -337,82 +410,176 @@ func buildWorkingViewSec1Focus(
 	return strings.Join(lines, "\n")
 }
 
+func formatConfirmedBoundaryLine(d protocol.ContextDecision) string {
+	scopeParts := []string{d.RuleID}
+	if d.Scope.Artifact != "" {
+		scopeParts = append(scopeParts, "artifact="+d.Scope.Artifact)
+	}
+	if d.Scope.Condition != "" {
+		scopeParts = append(scopeParts, "when="+d.Scope.Condition)
+	}
+	desc := strings.TrimSpace(d.Effect.Summary)
+	if desc == "" {
+		var pieces []string
+		if d.Effect.Requirement != "" {
+			pieces = append(pieces, d.Effect.Requirement)
+		}
+		if d.Effect.Action != "" {
+			pieces = append(pieces, "action="+d.Effect.Action)
+		}
+		if d.Effect.Allowed != nil {
+			if *d.Effect.Allowed {
+				pieces = append(pieces, "allowed=true")
+			} else {
+				pieces = append(pieces, "allowed=false")
+			}
+		}
+		desc = strings.Join(pieces, "; ")
+	}
+	if desc == "" {
+		desc = string(d.Change)
+	}
+	line := fmt.Sprintf("- [%s · %s] %s", d.Change, strings.Join(scopeParts, " · "), collapseOneLine(desc))
+	if d.Quote != nil && strings.TrimSpace(d.Quote.Excerpt) != "" {
+		excerpt := collapseOneLine(trimStringToUnits(d.Quote.Excerpt, 36, false))
+		if d.InputID != "" {
+			line += fmt.Sprintf(" — [%s]: %q", d.InputID, excerpt)
+		} else {
+			line += fmt.Sprintf(" — quote: %q", excerpt)
+		}
+	} else if d.InputID != "" {
+		line += fmt.Sprintf(" [ref=%s]", d.InputID)
+	}
+	if d.Effect.Why != "" {
+		line += " (why: " + collapseOneLine(d.Effect.Why) + ")"
+	}
+	if len(d.Replaces) > 0 {
+		line += " [replaces=" + strings.Join(d.Replaces, ",") + "]"
+	}
+	return line
+}
+
+// buildWorkingViewSec2Boundaries renders ONLY Hub-confirmed active decisions (never model-authored
+// StateCard invariants), packing NEWEST-FIRST within budgetUnits (prioritizing restrict/preserve/newest)
+// with inline verified human quotes and an explicit omission notice when any rules cannot fit.
 func buildWorkingViewSec2Boundaries(
 	activeBoundaries []protocol.ContextDecision,
-	card *store.SessionRolloverStateCard,
+	budgetUnits int,
+	taskID string,
 ) string {
-	var lines []string
-	seen := map[string]bool{}
-
-	for _, d := range activeBoundaries {
-		scopeParts := []string{d.RuleID}
-		if d.Scope.Artifact != "" {
-			scopeParts = append(scopeParts, "artifact="+d.Scope.Artifact)
-		}
-		if d.Scope.Condition != "" {
-			scopeParts = append(scopeParts, "when="+d.Scope.Condition)
-		}
-		desc := strings.TrimSpace(d.Effect.Summary)
-		if desc == "" {
-			var pieces []string
-			if d.Effect.Requirement != "" {
-				pieces = append(pieces, d.Effect.Requirement)
-			}
-			if d.Effect.Action != "" {
-				pieces = append(pieces, "action="+d.Effect.Action)
-			}
-			if d.Effect.Allowed != nil {
-				if *d.Effect.Allowed {
-					pieces = append(pieces, "allowed=true")
-				} else {
-					pieces = append(pieces, "allowed=false")
-				}
-			}
-			desc = strings.Join(pieces, "; ")
-		}
-		if desc == "" {
-			desc = string(d.Change)
-		}
-		line := fmt.Sprintf("- [%s · %s] %s", d.Change, strings.Join(scopeParts, " · "), collapseOneLine(desc))
-		if d.Effect.Why != "" {
-			line += " (why: " + collapseOneLine(d.Effect.Why) + ")"
-		}
-		if len(d.Replaces) > 0 {
-			line += " [replaces=" + strings.Join(d.Replaces, ",") + "]"
-		}
-		if d.InputID != "" {
-			line += fmt.Sprintf(" [ref=%s]", d.InputID)
-		}
-		k := strings.ToLower(line)
-		if !seen[k] {
-			seen[k] = true
-			lines = append(lines, line)
-		}
-	}
-
-	if card != nil {
-		for _, inv := range card.LockedInvariants {
-			inv = collapseOneLine(inv)
-			if inv == "" {
-				continue
-			}
-			k := strings.ToLower(inv)
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			lines = append(lines, "- [invariant] "+inv)
-		}
-	}
-
-	if len(lines) == 0 {
+	if len(activeBoundaries) == 0 {
 		return "(none recorded)"
+	}
+
+	// Deduplicate newest-first while preserving original chronological order indices for final display.
+	type candidate struct {
+		idx      int
+		dec      protocol.ContextDecision
+		line     string
+		units    int
+		priority int // higher = pack earlier: 2=restrict/preserve, 1=set_focus/replace
+	}
+	seen := map[string]bool{}
+	var cands []candidate
+	for i := len(activeBoundaries) - 1; i >= 0; i-- {
+		d := activeBoundaries[i]
+		ln := formatConfirmedBoundaryLine(d)
+		k := strings.ToLower(ln)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		prio := 1
+		if d.Change == protocol.DecisionRestrict || d.Change == protocol.DecisionPreserve {
+			prio = 2
+		}
+		cands = append(cands, candidate{
+			idx:      i,
+			dec:      d,
+			line:     ln,
+			units:    EstimateContextUnits(ln),
+			priority: prio,
+		})
+	}
+	if len(cands) == 0 {
+		return "(none recorded)"
+	}
+	// If no budget cap specified, return all in chronological order.
+	if budgetUnits <= 0 {
+		lines := make([]string, 0, len(cands))
+		for i := len(cands) - 1; i >= 0; i-- {
+			lines = append(lines, cands[i].line)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// Select newest-first! (cands is already ordered newest -> oldest; if priority differs only tie-break
+	// when budget forces dropping older non-restrict rules, still keeping newest rules strictly first.)
+	// Actually iterate strictly newest -> oldest so the latest confirmed restriction/override is ALWAYS kept!
+	warnProbe := fmt.Sprintf("- (+%d omitted active decisions — run `h8o context decisions %s`)", len(cands), taskID)
+	warnReserve := EstimateContextUnits(warnProbe) + 2
+
+	var picked []candidate
+	used := 0
+	omittedCount := 0
+	for pos, c := range cands {
+		sep := 0
+		if len(picked) > 0 {
+			sep = 1
+		}
+		remainingAfter := len(cands) - 1 - pos
+		reserve := 0
+		if remainingAfter > 0 || omittedCount > 0 {
+			reserve = warnReserve
+		}
+		if used+sep+c.units+reserve <= budgetUnits {
+			picked = append(picked, c)
+			used += sep + c.units
+			continue
+		}
+		// If even the single newest rule exceeds budgetUnits, trim only that single line safely while reserving warning if needed.
+		if len(picked) == 0 {
+			maxOne := budgetUnits - reserve
+			if maxOne < 30 {
+				maxOne = budgetUnits
+			}
+			trimmed := keepHeadUnits(c.line, maxOne)
+			c.line = trimmed
+			c.units = EstimateContextUnits(trimmed)
+			picked = append(picked, c)
+			used = c.units
+			continue
+		}
+		omittedCount++
+	}
+
+	// Render picked rules in chronological order (oldest -> newest) so reading flow is clear,
+	// with newest rules guaranteed to be present.
+	for i := 0; i < len(picked)-1; i++ {
+		for j := i + 1; j < len(picked); j++ {
+			if picked[i].idx > picked[j].idx {
+				picked[i], picked[j] = picked[j], picked[i]
+			}
+		}
+	}
+
+	lines := make([]string, 0, len(picked)+1)
+	for _, p := range picked {
+		lines = append(lines, p.line)
+	}
+	omitted := len(cands) - len(picked)
+	if omitted > 0 {
+		cmdHint := "h8o context decisions"
+		if strings.TrimSpace(taskID) != "" {
+			cmdHint += " " + strings.TrimSpace(taskID)
+		}
+		lines = append(lines, fmt.Sprintf("- (+%d omitted active decisions — run `%s`)", omitted, cmdHint))
 	}
 	return strings.Join(lines, "\n")
 }
 
 // PackHumanVerbatimSlot packs verified human-only slices newest-to-oldest into budgetUnits,
-// then renders them in chronological order with [inputId] tags and polarity-safe sentence trimming.
+// then renders them in chronological order with [inputId] tags and closing-clause-preserving trimming.
 // Machine receipts, delegation receipts, bus envelopes, and child_result turns never enter this slot.
 func PackHumanVerbatimSlot(slices []store.VerifiedHumanSlice, budgetUnits int) string {
 	if len(slices) == 0 || budgetUnits <= 20 {
@@ -447,14 +614,14 @@ func PackHumanVerbatimSlot(slices []store.VerifiedHumanSlice, budgetUnits int) s
 			continue
 		}
 
-		// If even the newest human slice exceeds the slot budget, trim it safely preserving polarity
-		// and sentence boundaries so recent reversal/negation constraints are never lost.
+		// If even the newest human slice exceeds the slot budget, trim it keeping the latest/closing
+		// complete clauses with an explicit [...bytes X..Y omitted from <inputId>...] marker.
 		if len(chosenRev) == 0 {
 			availForText := budgetUnits - EstimateContextUnits(prefix) - 1
-			if availForText < 20 {
-				availForText = 20
+			if availForText < 24 {
+				availForText = 24
 			}
-			trimmed := trimPreservingPolarity(clean, availForText)
+			trimmed := trimHumanTurnSafely(sl.InputID, clean, availForText)
 			if trimmed != "" {
 				entryLine := prefix + trimmed
 				chosenRev = append(chosenRev, packedEntry{line: entryLine, units: EstimateContextUnits(entryLine)})
@@ -462,11 +629,11 @@ func PackHumanVerbatimSlot(slices []store.VerifiedHumanSlice, budgetUnits int) s
 			break
 		}
 
-		// Older slice does not fit completely: only include a polarity-safe trimmed slice if
+		// Older slice does not fit completely: only include a closing-safe trimmed slice if
 		// substantial room remains (>= 80 units); otherwise stop to avoid chopping older turns.
 		remForText := budgetUnits - usedUnits - sepUnits - EstimateContextUnits(prefix) - 1
 		if remForText >= 80 {
-			trimmed := trimPreservingPolarity(clean, remForText)
+			trimmed := trimHumanTurnSafely(sl.InputID, clean, remForText)
 			if trimmed != "" {
 				entryLine := prefix + trimmed
 				if usedUnits+sepUnits+EstimateContextUnits(entryLine) <= budgetUnits {
@@ -710,17 +877,29 @@ func buildWorkingViewSec5OutcomesAndGaps(
 		}
 	}
 
-	// 2. Rollover warm-seal open items & generation spine (if provided).
+	// 2. Rollover warm-seal prior segment summary (clearly labeled as unverified model note,
+	//    NEVER promoted into Section 2 Confirmed Active Boundaries).
 	if req.RolloverCard != nil {
 		if strings.TrimSpace(req.RolloverCard.OpenAndNext) != "" {
-			lines = append(lines, "- Next: "+collapseOneLine(trimStringToUnits(req.RolloverCard.OpenAndNext, 120, false)))
+			lines = append(lines, "- [Prior segment summary] Next: "+collapseOneLine(trimStringToUnits(req.RolloverCard.OpenAndNext, 110, false)))
+		}
+		if len(req.RolloverCard.LockedInvariants) > 0 {
+			for i, inv := range req.RolloverCard.LockedInvariants {
+				if i >= 3 {
+					break
+				}
+				inv = collapseOneLine(trimStringToUnits(inv, 65, false))
+				if inv != "" {
+					lines = append(lines, "- [Prior segment summary (unverified note)] "+inv)
+				}
+			}
 		}
 		if len(req.RolloverCard.DecisionsAndDeadEnds) > 0 {
 			for i, d := range req.RolloverCard.DecisionsAndDeadEnds {
 				if i >= 3 {
 					break
 				}
-				lines = append(lines, "- Note: "+collapseOneLine(trimStringToUnits(d, 70, false)))
+				lines = append(lines, "- [Prior segment summary] Note: "+collapseOneLine(trimStringToUnits(d, 70, false)))
 			}
 		}
 	}
@@ -892,10 +1071,75 @@ func containsPolarityMarker(s string) bool {
 	return false
 }
 
-// trimPreservingPolarity trims s to <= maxUnits at complete sentence boundaries while guaranteeing
-// that an adversative/negation/exception tail (e.g. "...但是不要改动移动端") is NEVER severed
-// leaving behind an opposite-polarity prefix!
-func trimPreservingPolarity(s string, maxUnits int) string {
+type sentenceSpan struct {
+	text      string
+	startByte int
+	endByte   int
+}
+
+func splitCompleteSentencesWithOffsets(s string) []sentenceSpan {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []sentenceSpan
+	start := 0
+	for i, r := range s {
+		sz := utf8.RuneLen(r)
+		end := i + sz
+		isEnd := sentenceEndRunes[r]
+		if !isEnd && (r == '.' || r == '!' || r == '?' || r == ';') {
+			if end >= len(s) || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r' {
+				isEnd = true
+			}
+		}
+		if isEnd {
+			segStart, segEnd := trimSpaceByteBounds(s, start, end)
+			if segEnd > segStart {
+				out = append(out, sentenceSpan{text: s[segStart:segEnd], startByte: segStart, endByte: segEnd})
+			}
+			start = end
+		}
+	}
+	if start < len(s) {
+		segStart, segEnd := trimSpaceByteBounds(s, start, len(s))
+		if segEnd > segStart {
+			out = append(out, sentenceSpan{text: s[segStart:segEnd], startByte: segStart, endByte: segEnd})
+		}
+	}
+	return out
+}
+
+func trimSpaceByteBounds(s string, start, end int) (int, int) {
+	for start < end {
+		r, sz := utf8.DecodeRuneInString(s[start:end])
+		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
+			break
+		}
+		start += sz
+	}
+	for end > start {
+		r, sz := utf8.DecodeLastRuneInString(s[start:end])
+		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
+			break
+		}
+		end -= sz
+	}
+	return start, end
+}
+
+func formatOmissionMarker(startByte, endByte int, inputID string) string {
+	if strings.TrimSpace(inputID) == "" {
+		return fmt.Sprintf("[...bytes %d..%d omitted...]", startByte, endByte)
+	}
+	return fmt.Sprintf("[...bytes %d..%d omitted from %s...]", startByte, endByte, strings.TrimSpace(inputID))
+}
+
+// trimHumanTurnSafely trims an oversized human turn to <= maxUnits while NEVER silently
+// prefix-cutting closing corrective/prohibitive clauses:
+//   - Always packs complete sentences from the END backwards first (favoring latest clauses);
+//   - Optionally keeps sentence 0 as opening context when room permits;
+//   - Always inserts an explicit [...bytes X..Y omitted from <inputId>...] marker showing exact omitted byte bounds.
+func trimHumanTurnSafely(inputID, s string, maxUnits int) string {
 	s = strings.TrimSpace(s)
 	if s == "" || maxUnits <= 0 {
 		return ""
@@ -904,94 +1148,97 @@ func trimPreservingPolarity(s string, maxUnits int) string {
 		return s
 	}
 
-	sents := splitCompleteSentences(s)
-	if len(sents) <= 1 {
-		// Single long sentence: if the tail contains a negation/exception marker, keep the tail!
-		if containsPolarityMarker(s) {
-			return keepTailUnits(s, maxUnits)
-		}
-		return keepHeadUnits(s, maxUnits)
-	}
-
-	// Find how many trailing sentences contain critical polarity/exception directives.
-	// Always prefer keeping complete newest/polarity-bearing sentences intact.
-	var prefixPicked []string
-	var suffixPicked []string
-	budget := maxUnits
-
-	// First check if the tail has polarity markers: lock the trailing polarity sentence(s) FIRST.
-	tailHasPolarity := false
-	for i := len(sents) - 1; i >= 0; i-- {
-		if containsPolarityMarker(sents[i]) {
-			tailHasPolarity = true
-			break
-		}
-	}
-
-	if tailHasPolarity {
-		// Pack newest sentences backwards first (always preserving latest polarity clauses!),
-		// then optionally add the first sentence as anchor if room remains.
-		const ellipsisUnits = 2 // "… "
-		used := 0
+	sents := splitCompleteSentencesWithOffsets(s)
+	if len(sents) > 1 {
+		var suffixPicked []sentenceSpan
 		tailStart := len(sents)
+		markerProbe := formatOmissionMarker(0, len(s), inputID) + " "
+		markerUnits := EstimateContextUnits(markerProbe)
+		used := 0
 		for i := len(sents) - 1; i >= 0; i-- {
-			su := EstimateContextUnits(sents[i])
+			su := EstimateContextUnits(sents[i].text)
 			extra := 0
 			if len(suffixPicked) > 0 {
 				extra = 1
 			}
-			if used+extra+su+ellipsisUnits <= budget {
+			if used+extra+su+markerUnits <= maxUnits {
 				suffixPicked = append(suffixPicked, sents[i])
 				used += extra + su
 				tailStart = i
-			} else if len(suffixPicked) == 0 {
-				// Even the last sentence alone exceeds maxUnits -> keep its tail safely.
-				return keepTailUnits(sents[i], maxUnits)
 			} else {
 				break
 			}
 		}
-		// Reverse suffixPicked to chronological order.
-		for i, j := 0, len(suffixPicked)-1; i < j; i, j = i+1, j-1 {
-			suffixPicked[i], suffixPicked[j] = suffixPicked[j], suffixPicked[i]
-		}
-		// If we omitted earlier sentences and sentence 0 fits without breaking polarity, prepend it with "…".
-		if tailStart > 0 {
-			cand := sents[0] + " … " + strings.Join(suffixPicked, " ")
-			if EstimateContextUnits(cand) <= maxUnits {
-				return cand
+		if len(suffixPicked) > 0 {
+			for i, j := 0, len(suffixPicked)-1; i < j; i, j = i+1, j-1 {
+				suffixPicked[i], suffixPicked[j] = suffixPicked[j], suffixPicked[i]
 			}
-			cand2 := "… " + strings.Join(suffixPicked, " ")
+			tailTexts := make([]string, len(suffixPicked))
+			for i, sp := range suffixPicked {
+				tailTexts[i] = sp.text
+			}
+			tailJoined := strings.Join(tailTexts, " ")
+			if tailStart == 0 {
+				if EstimateContextUnits(tailJoined) <= maxUnits {
+					return tailJoined
+				}
+			}
+			// Try keeping sentence 0 + explicit middle omission marker + closing sentences.
+			if tailStart > 1 {
+				midMarker := formatOmissionMarker(sents[0].endByte, sents[tailStart].startByte, inputID)
+				cand := sents[0].text + " " + midMarker + " " + tailJoined
+				if EstimateContextUnits(cand) <= maxUnits {
+					return cand
+				}
+			}
+			// Otherwise keep explicit leading omission marker + closing sentences.
+			leadMarker := formatOmissionMarker(0, sents[tailStart].startByte, inputID)
+			cand2 := leadMarker + " " + tailJoined
 			if EstimateContextUnits(cand2) <= maxUnits {
 				return cand2
 			}
 		}
-		return strings.Join(suffixPicked, " ")
 	}
 
-	// No polarity flip in dropped tail -> pack complete sentences from start safely.
-	used := 0
-	for _, sent := range sents {
-		su := EstimateContextUnits(sent)
-		extra := 0
-		if len(prefixPicked) > 0 {
-			extra = 1
-		}
-		if used+extra+su <= budget-1 {
-			prefixPicked = append(prefixPicked, sent)
-			used += extra + su
-		} else {
-			break
-		}
+	// Single oversized sentence (or closing sentence alone exceeds maxUnits):
+	// keep the closing tail prefixed with an explicit [...bytes 0..cut omitted from <inputId>...] marker.
+	return keepTailUnitsWithMarker(inputID, s, maxUnits)
+}
+
+func keepTailUnitsWithMarker(inputID, s string, maxUnits int) string {
+	if EstimateContextUnits(s) <= maxUnits {
+		return s
 	}
-	if len(prefixPicked) > 0 {
-		joined := strings.Join(prefixPicked, " ")
-		if EstimateContextUnits(joined+" …") <= maxUnits {
-			return joined + " …"
-		}
-		return joined
+	markerProbe := formatOmissionMarker(0, len(s), inputID) + " "
+	availBytes := maxUnits*3 - len(markerProbe) - 3
+	if availBytes < 12 {
+		return keepTailUnits(s, maxUnits)
 	}
-	return keepHeadUnits(sents[0], maxUnits)
+	if availBytes >= len(s) {
+		return s
+	}
+	start := len(s) - availBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	// Prefer advancing slightly to a clean clause boundary inside the first ~25% of the kept window
+	// only if that does NOT drop a polarity marker right at start.
+	marker := formatOmissionMarker(0, start, inputID)
+	res := marker + " " + strings.TrimSpace(s[start:])
+	for EstimateContextUnits(res) > maxUnits && start < len(s) {
+		start++
+		for start < len(s) && !utf8.RuneStart(s[start]) {
+			start++
+		}
+		marker = formatOmissionMarker(0, start, inputID)
+		res = marker + " " + strings.TrimSpace(s[start:])
+	}
+	return res
+}
+
+// trimPreservingPolarity trims s to <= maxUnits preserving closing clauses with explicit omission markers.
+func trimPreservingPolarity(s string, maxUnits int) string {
+	return trimHumanTurnSafely("", s, maxUnits)
 }
 
 func keepHeadUnits(s string, maxUnits int) string {
@@ -1087,7 +1334,10 @@ func trimStringToUnits(s string, maxUnits int, preservePolarity bool) string {
 
 // --- Fast Local Read-Only Git Probe ---
 
-func probeLocalGitStatusFast(ctx context.Context, dir string) (branch string, dirtyFiles []string, ok bool) {
+var gitAheadRe = regexp.MustCompile(`ahead (\d+)`)
+var gitBehindRe = regexp.MustCompile(`behind (\d+)`)
+
+func probeLocalGitStatusFast(ctx context.Context, dir string) (branch, headSHA string, dirty bool, ahead, behind int, dirtyFiles []string, ok bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, gitStatusTimeout)
 	defer cancel()
 
@@ -1097,22 +1347,33 @@ func probeLocalGitStatusFast(ctx context.Context, dir string) (branch string, di
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
-		return "", nil, false
+		return "", "", false, 0, 0, nil, false
 	}
 	lines := strings.Split(strings.TrimRight(stdout.String(), "\r\n"), "\n")
 	for _, ln := range lines {
 		if strings.HasPrefix(ln, "## ") {
 			head := strings.TrimPrefix(ln, "## ")
+			if m := gitAheadRe.FindStringSubmatch(head); len(m) == 2 {
+				ahead, _ = strconv.Atoi(m[1])
+			}
+			if m := gitBehindRe.FindStringSubmatch(head); len(m) == 2 {
+				behind, _ = strconv.Atoi(m[1])
+			}
 			if idx := strings.Index(head, "..."); idx > 0 {
+				head = head[:idx]
+			} else if idx := strings.Index(head, " ["); idx > 0 {
 				head = head[:idx]
 			}
 			head = strings.TrimSpace(head)
-			if head != "" && !strings.HasPrefix(head, "HEAD (no branch)") {
+			if head != "" && !strings.HasPrefix(head, "HEAD (no branch)") && !strings.HasPrefix(head, "No commits yet on ") {
 				branch = head
+			} else if strings.HasPrefix(head, "No commits yet on ") {
+				branch = strings.TrimSpace(strings.TrimPrefix(head, "No commits yet on "))
 			}
 			continue
 		}
 		if len(ln) >= 4 {
+			dirty = true
 			if len(dirtyFiles) < 6 {
 				code := strings.TrimSpace(ln[:2])
 				path := strings.TrimSpace(ln[3:])
@@ -1122,7 +1383,16 @@ func probeLocalGitStatusFast(ctx context.Context, dir string) (branch string, di
 			}
 		}
 	}
-	return branch, dirtyFiles, true
+
+	revCmd := exec.CommandContext(probeCtx, "git", "--no-optional-locks", "rev-parse", "--short=12", "HEAD")
+	revCmd.Dir = dir
+	revCmd.WaitDelay = 10 * time.Millisecond
+	var revOut bytes.Buffer
+	revCmd.Stdout = &revOut
+	if revCmd.Run() == nil {
+		headSHA = strings.TrimSpace(revOut.String())
+	}
+	return branch, headSHA, dirty, ahead, behind, dirtyFiles, true
 }
 
 // --- Optional h8s Subject Snapshot Provider (<15ms fail-open, zero duplicate <spine_context>) ---

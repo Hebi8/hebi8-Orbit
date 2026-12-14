@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -257,6 +258,7 @@ func SplitContextInputParts(
 
 	// Pass 1: Detect all XML-tagged machine blocks with exact matching close tags (or self-closing tags).
 	pos := scanFrom
+	var xmlSpans []byteSpan
 	for pos < len(rawBody) {
 		lt := strings.IndexByte(rawBody[pos:], '<')
 		if lt < 0 {
@@ -264,6 +266,7 @@ func SplitContextInputParts(
 		}
 		tagStart := pos + lt
 		if span, matched := matchXMLMachineBlock(rawBody, tagStart); matched {
+			xmlSpans = append(xmlSpans, span)
 			machineSpans = append(machineSpans, span)
 			pos = span.end
 			continue
@@ -271,20 +274,13 @@ func SplitContextInputParts(
 		pos = tagStart + 1
 	}
 
-	// Pass 2: Within gaps outside XML machine blocks, detect line-anchored bracketed machine/receipt blocks.
+	// Pass 2: Scan line-anchored bracketed machine/receipt blocks across the full region while
+	// preserving machine-envelope parser state across nested XML spans (e.g. <review_quote> inside
+	// a child-session report so trailing machine conclusions after </review_quote> stay machine).
 	allMachine := make([]byteSpan, 0, len(machineSpans)+2)
-	cursor := scanFrom
-	for _, ms := range machineSpans {
-		if ms.start > cursor {
-			allMachine = append(allMachine, scanLineAnchoredMachineSpans(rawBody, cursor, ms.start)...)
-		}
-		allMachine = append(allMachine, ms)
-		if ms.end > cursor {
-			cursor = ms.end
-		}
-	}
-	if cursor < len(rawBody) {
-		allMachine = append(allMachine, scanLineAnchoredMachineSpans(rawBody, cursor, len(rawBody))...)
+	allMachine = append(allMachine, machineSpans...)
+	if scanFrom < len(rawBody) {
+		allMachine = append(allMachine, scanLineAnchoredMachineSpans(rawBody, scanFrom, len(rawBody), xmlSpans)...)
 	}
 
 	// Normalize & merge overlapping spans cleanly in byte order.
@@ -393,7 +389,37 @@ func matchXMLMachineBlock(s string, start int) (byteSpan, bool) {
 	return byteSpan{}, false
 }
 
-func scanLineAnchoredMachineSpans(s string, regionStart, regionEnd int) []byteSpan {
+func findXMLSpanCoveringLine(xmlSpans []byteSpan, lineStart, lineEnd int) (byteSpan, bool) {
+	for _, sp := range xmlSpans {
+		if sp.start >= lineEnd {
+			break
+		}
+		if sp.end > lineStart {
+			return sp, true
+		}
+	}
+	return byteSpan{}, false
+}
+
+func advancePastXMLSpanLine(s string, xmlEnd, regionEnd int) int {
+	if xmlEnd >= regionEnd {
+		return regionEnd
+	}
+	// If the remainder of the line after </tag> is only whitespace, advance past the newline too.
+	nl := strings.IndexByte(s[xmlEnd:regionEnd], '\n')
+	if nl < 0 {
+		if strings.TrimSpace(s[xmlEnd:regionEnd]) == "" {
+			return regionEnd
+		}
+		return xmlEnd
+	}
+	if strings.TrimSpace(s[xmlEnd:xmlEnd+nl]) == "" {
+		return xmlEnd + nl + 1
+	}
+	return xmlEnd
+}
+
+func scanLineAnchoredMachineSpans(s string, regionStart, regionEnd int, xmlSpans []byteSpan) []byteSpan {
 	if regionEnd <= regionStart {
 		return nil
 	}
@@ -408,6 +434,13 @@ func scanLineAnchoredMachineSpans(s string, regionStart, regionEnd int) []byteSp
 		} else {
 			lineEnd = pos + lineEnd
 			nextPos = lineEnd + 1
+		}
+		// Outside an active bracket block: skip over any XML machine block intact.
+		if sp, hit := findXMLSpanCoveringLine(xmlSpans, pos, lineEnd); hit {
+			if sp.start <= pos || strings.TrimSpace(s[pos:sp.start]) == "" {
+				pos = advancePastXMLSpanLine(s, sp.end, regionEnd)
+				continue
+			}
 		}
 		line := strings.TrimSpace(s[pos:lineEnd])
 		// Inline board mention prefix "[Board @target] <human body>" can appear at byte 0 OR after leading deltas.
@@ -438,10 +471,35 @@ func scanLineAnchoredMachineSpans(s string, regionStart, regionEnd int) []byteSp
 				lEnd = cur + lEnd
 				nPos = lEnd + 1
 			}
+			// Handle nested XML machine blocks (e.g. <review_quote> inside [Orbit 子会话回传]).
+			if sp, hit := findXMLSpanCoveringLine(xmlSpans, cur, lEnd); hit {
+				if matchedDef.stopAfterHeader {
+					// Leading header ends cleanly before a standalone XML block.
+					if sp.start > cur && strings.TrimSpace(s[cur:sp.start]) == "" {
+						cur = sp.start
+					}
+					break
+				}
+				// Trailing delegation/review receipt: absorb the nested XML block and continue
+				// scanning inside the SAME machine envelope so trailing machine lines stay machine!
+				adv := advancePastXMLSpanLine(s, sp.end, regionEnd)
+				if adv > blockEnd {
+					blockEnd = adv
+				}
+				cur = adv
+				continue
+			}
 			curLine := strings.TrimSpace(s[cur:lEnd])
 			// If another recognized bracket header starts here, end current block before it.
 			if _, nextHeader := matchBracketHeaderLine(curLine); nextHeader {
 				break
+			}
+			// For leading system/bus/schedule headers (e.g. "[System Delta]\n保留入口。"),
+			// stop immediately before the first non-metadata line (even with no blank separator).
+			if matchedDef.stopAfterHeader && curLine != "" {
+				if !isMachineMetadataContinuation(curLine) {
+					break
+				}
 			}
 			if curLine == "" {
 				// Look ahead to the next non-empty line to decide whether the machine block continues.
@@ -531,48 +589,31 @@ func isMachineMetadataContinuation(trimmedLine string) bool {
 	return false
 }
 
-func splitAnnotationBatchParts(inputID, rawBody string) ([]protocol.ContextInputPart, bool) {
-	const headerPrefix = "请逐条处理以下审阅批注"
-	if !strings.HasPrefix(strings.TrimSpace(rawBody), headerPrefix) {
-		return nil, false
-	}
-	var humanSpans []byteSpan
-	// Extract optional "补充说明: ..." line
-	if idx := strings.Index(rawBody, "\n补充说明: "); idx >= 0 {
-		valStart := idx + len("\n补充说明: ")
-		valEnd := strings.IndexByte(rawBody[valStart:], '\n')
-		if valEnd < 0 {
-			valEnd = len(rawBody)
-		} else {
-			valEnd = valStart + valEnd
-		}
-		if s, e := trimByteRange(rawBody, valStart, valEnd); e > s {
-			humanSpans = append(humanSpans, byteSpan{start: s, end: e, kind: protocol.InputPartHuman})
-		}
-	}
-	// Extract every "   批注: ..." body up to the next "\n\nN. [" or EOF.
-	search := 0
-	const marker = "\n   批注: "
-	for search < len(rawBody) {
-		rel := strings.Index(rawBody[search:], marker)
+func findAnnotationItemHeader(rawBody string, searchFrom int, itemNo int) int {
+	needle := fmt.Sprintf("\n\n%d. [", itemNo)
+	pos := searchFrom
+	for pos < len(rawBody) {
+		rel := strings.Index(rawBody[pos:], needle)
 		if rel < 0 {
-			break
+			return -1
 		}
-		valStart := search + rel + len(marker)
-		valEnd := len(rawBody)
-		if nextIdx := strings.Index(rawBody[valStart:], "\n\n"); nextIdx >= 0 {
-			valEnd = valStart + nextIdx
+		cand := pos + rel
+		afterPrefix := cand + len(needle)
+		lineEndRel := strings.IndexByte(rawBody[afterPrefix:], '\n')
+		if lineEndRel >= 0 {
+			headerLine := rawBody[afterPrefix : afterPrefix+lineEndRel]
+			afterLine := afterPrefix + lineEndRel
+			if strings.Contains(headerLine, "]") && strings.HasPrefix(rawBody[afterLine:], "\n   批注: ") {
+				return cand
+			}
 		}
-		if s, e := trimByteRange(rawBody, valStart, valEnd); e > s {
-			humanSpans = append(humanSpans, byteSpan{start: s, end: e, kind: protocol.InputPartHuman})
-		}
-		search = valEnd
+		pos = cand + 2
 	}
-	if len(humanSpans) == 0 {
-		return nil, false
-	}
-	sort.Slice(humanSpans, func(i, j int) bool { return humanSpans[i].start < humanSpans[j].start })
+	return -1
+}
 
+func buildPartsFromExplicitHumanSpans(inputID, rawBody string, humanSpans []byteSpan, wrapperKind protocol.InputPartKind) []protocol.ContextInputPart {
+	sort.Slice(humanSpans, func(i, j int) bool { return humanSpans[i].start < humanSpans[j].start })
 	parts := make([]protocol.ContextInputPart, 0, len(humanSpans)*2+1)
 	kindCounts := map[protocol.InputPartKind]int{}
 	appendPart := func(kind protocol.InputPartKind, rawStart, rawEnd int, trusted bool) {
@@ -596,15 +637,85 @@ func splitAnnotationBatchParts(inputID, rawBody string) ([]protocol.ContextInput
 	cur := 0
 	for _, hs := range humanSpans {
 		if hs.start > cur {
-			appendPart(protocol.InputPartAnnotationContext, cur, hs.start, false)
+			appendPart(wrapperKind, cur, hs.start, false)
 		}
 		appendPart(protocol.InputPartHuman, hs.start, hs.end, true)
-		cur = hs.end
+		if hs.end > cur {
+			cur = hs.end
+		}
 	}
 	if cur < len(rawBody) {
-		appendPart(protocol.InputPartAnnotationContext, cur, len(rawBody), false)
+		appendPart(wrapperKind, cur, len(rawBody), false)
 	}
-	return parts, true
+	return parts
+}
+
+func splitAnnotationBatchParts(inputID, rawBody string) ([]protocol.ContextInputPart, bool) {
+	const headerPrefix = "请逐条处理以下审阅批注"
+	if !strings.HasPrefix(strings.TrimSpace(rawBody), headerPrefix) {
+		return nil, false
+	}
+	var humanSpans []byteSpan
+
+	firstItemIdx := findAnnotationItemHeader(rawBody, 0, 1)
+
+	// Extract optional "补充说明: ..." block preserving multi-line paragraphs & blank lines
+	// up to item #1 ("\n\n1. [...]") or EOF.
+	if idx := strings.Index(rawBody, "\n补充说明: "); idx >= 0 && (firstItemIdx < 0 || idx < firstItemIdx) {
+		valStart := idx + len("\n补充说明: ")
+		valEnd := len(rawBody)
+		if firstItemIdx >= 0 && firstItemIdx >= valStart {
+			valEnd = firstItemIdx
+		}
+		if s, e := trimByteRange(rawBody, valStart, valEnd); e > s {
+			humanSpans = append(humanSpans, byteSpan{start: s, end: e, kind: protocol.InputPartHuman})
+		}
+	}
+
+	// Extract every numbered item's "   批注: ..." body preserving multi-line paragraphs & blank lines
+	// up to the next numbered item header ("\n\n<N+1>. [...]") or EOF.
+	const marker = "\n   批注: "
+	if firstItemIdx >= 0 {
+		itemIdx := firstItemIdx
+		itemNo := 1
+		for itemIdx >= 0 && itemIdx < len(rawBody) {
+			nextItemIdx := findAnnotationItemHeader(rawBody, itemIdx+2, itemNo+1)
+			itemEnd := len(rawBody)
+			if nextItemIdx >= 0 {
+				itemEnd = nextItemIdx
+			}
+			if rel := strings.Index(rawBody[itemIdx:itemEnd], marker); rel >= 0 {
+				valStart := itemIdx + rel + len(marker)
+				if s, e := trimByteRange(rawBody, valStart, itemEnd); e > s {
+					humanSpans = append(humanSpans, byteSpan{start: s, end: e, kind: protocol.InputPartHuman})
+				}
+			}
+			itemIdx = nextItemIdx
+			itemNo++
+		}
+	} else {
+		// Fallback for unnumbered legacy annotation text: scan marker occurrences up to next marker.
+		search := 0
+		for search < len(rawBody) {
+			rel := strings.Index(rawBody[search:], marker)
+			if rel < 0 {
+				break
+			}
+			valStart := search + rel + len(marker)
+			valEnd := len(rawBody)
+			if nextRel := strings.Index(rawBody[valStart:], marker); nextRel >= 0 {
+				valEnd = valStart + nextRel
+			}
+			if s, e := trimByteRange(rawBody, valStart, valEnd); e > s {
+				humanSpans = append(humanSpans, byteSpan{start: s, end: e, kind: protocol.InputPartHuman})
+			}
+			search = valEnd
+		}
+	}
+	if len(humanSpans) == 0 {
+		return nil, false
+	}
+	return buildPartsFromExplicitHumanSpans(inputID, rawBody, humanSpans, protocol.InputPartAnnotationContext), true
 }
 
 func trimByteRange(s string, start, end int) (int, int) {
@@ -633,35 +744,143 @@ func trimByteRange(s string, start, end int) (int, int) {
 
 // --- Per-task continuity state & atomic promotion ---
 
+func isNonHumanActorIDPrefix(actorID string) bool {
+	aid := strings.ToLower(strings.TrimSpace(actorID))
+	for _, p := range []string{"bus:", "schedule:", "agent:", "review_gate:", "pa:", "system:", "cron:", "timer:", "webhook:"} {
+		if strings.HasPrefix(aid, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultContinuityViewForTaskTx(ctx context.Context, tx *sql.Tx, taskID string) (protocol.TaskContinuityView, error) {
-	var projectID, createdBy string
-	var parentID sql.NullString
+	var projectID, createdBy, parentID, delegatedByAttID string
 	var createdAt int64
 	err := tx.QueryRowContext(ctx, `
-		SELECT project_id, parent_task_id, created_by, created_at
+		SELECT project_id, COALESCE(parent_task_id, ''), COALESCE(delegated_by_attempt_id, ''), created_by, created_at
 		FROM tasks WHERE task_id = ?
-	`, taskID).Scan(&projectID, &parentID, &createdBy, &createdAt)
+	`, taskID).Scan(&projectID, &parentID, &delegatedByAttID, &createdBy, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.TaskContinuityView{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
 	if err != nil {
 		return protocol.TaskContinuityView{}, err
 	}
+
+	// Inspect task.created event and initial attempt payload (if present) so pre-upgrade
+	// bus:spawn:*, schedule:*, agent:*, and PA-created tasks never falsely recover as human_direct.
+	var evActorKindStr, evActorID string
+	evErr := tx.QueryRowContext(ctx, `
+		SELECT actor_kind, actor_id
+		FROM events
+		WHERE task_id = ? AND kind = 'task.created'
+		ORDER BY seq ASC
+		LIMIT 1
+	`, taskID).Scan(&evActorKindStr, &evActorID)
+	if evErr != nil && !errors.Is(evErr, sql.ErrNoRows) {
+		return protocol.TaskContinuityView{}, evErr
+	}
+
+	var initAttemptID, initTPJSON string
+	tpErr := tx.QueryRowContext(ctx, `
+		SELECT attempt_id, trigger_payload_json
+		FROM attempts
+		WHERE task_id = ? AND attempt_no = 1
+		LIMIT 1
+	`, taskID).Scan(&initAttemptID, &initTPJSON)
+	if tpErr != nil && !errors.Is(tpErr, sql.ErrNoRows) {
+		return protocol.TaskContinuityView{}, tpErr
+	}
+	var initTP map[string]any
+	if strings.TrimSpace(initTPJSON) != "" {
+		_ = json.Unmarshal([]byte(initTPJSON), &initTP)
+	}
+
+	var hasBusWake int
+	if strings.TrimSpace(initAttemptID) != "" {
+		bwErr := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(SELECT 1 FROM pa_action_receipts WHERE action = 'bus_wake' AND param_hash = ?)
+		`, initAttemptID).Scan(&hasBusWake)
+		if bwErr != nil && !errors.Is(bwErr, sql.ErrNoRows) {
+			return protocol.TaskContinuityView{}, bwErr
+		}
+	}
+
 	tier := protocol.ContinuityTierInteractive
 	prov := protocol.InputProvenanceHumanDirect
 	actorKind := protocol.ActorHuman
+	actorID := strings.TrimSpace(evActorID)
+
 	if projectID == protocol.PAProjectID {
 		tier = protocol.ContinuityTierHebi8
-	} else if (parentID.Valid && strings.TrimSpace(parentID.String) != "") || protocol.TaskCreatedBy(createdBy) == protocol.TaskCreatedByPA {
+		if actorID == "" {
+			actorID = "human"
+		}
+	} else if strings.TrimSpace(parentID) != "" || strings.TrimSpace(delegatedByAttID) != "" {
 		tier = protocol.ContinuityTierWorker
-		prov = protocol.InputProvenanceAgentDelegation
-		actorKind = protocol.ActorAgent
+		if protocol.ActorKind(evActorKindStr) == protocol.ActorPA || protocol.TaskCreatedBy(createdBy) == protocol.TaskCreatedByPA {
+			actorKind = protocol.ActorPA
+			prov = protocol.InputProvenancePADispatch
+		} else {
+			actorKind = protocol.ActorAgent
+			prov = protocol.InputProvenanceAgentDelegation
+		}
+	} else {
+		// Top-level non-Hebi8 task: derive real actor/provenance from task.created + initial attempt + created_by.
+		effActorKind := protocol.ActorKind(strings.TrimSpace(evActorKindStr))
+		if effActorKind == "" {
+			if initAK := strings.TrimSpace(stringField(initTP, "initiatorActorKind")); initAK != "" {
+				effActorKind = protocol.ActorKind(initAK)
+			}
+		}
+		if actorID == "" {
+			actorID = strings.TrimSpace(stringField(initTP, "initiatorActorId"))
+		}
+		initSrc := strings.TrimSpace(stringField(initTP, "initiatorSource"))
+
+		switch {
+		case protocol.TaskCreatedBy(createdBy) == protocol.TaskCreatedByPA || effActorKind == protocol.ActorPA || initSrc == string(protocol.PendingSourcePA):
+			tier = protocol.ContinuityTierWorker
+			actorKind = protocol.ActorPA
+			prov = protocol.InputProvenancePADispatch
+		case effActorKind == protocol.ActorAgent || initSrc == string(protocol.PendingSourceAgent):
+			tier = protocol.ContinuityTierWorker
+			actorKind = protocol.ActorAgent
+			prov = protocol.InputProvenanceAgentDelegation
+		case (effActorKind != "" && effActorKind != protocol.ActorHuman) ||
+			isNonHumanActorIDPrefix(actorID) ||
+			hasBusWake > 0 ||
+			initSrc == string(protocol.PendingSourceSystem) ||
+			stringField(initTP, "busWakeTicketId") != "" ||
+			stringField(initTP, "busWakeReason") != "":
+			tier = protocol.ContinuityTierWorker
+			actorKind = effActorKind
+			if actorKind == "" || actorKind == protocol.ActorHuman {
+				actorKind = protocol.ActorSystem
+			}
+			prov = InferInputProvenance(actorKind, actorID, protocol.TriggerInitial, initTP, false, false, false, hasBusWake > 0)
+			if prov.IsTrustedHuman() {
+				prov = protocol.InputProvenanceSystem
+			}
+		case protocol.TaskCreatedBy(createdBy) != protocol.TaskCreatedByHuman &&
+			protocol.TaskCreatedBy(createdBy) != protocol.TaskCreatedByCLI &&
+			protocol.TaskCreatedBy(createdBy) != protocol.TaskCreatedByTemplate &&
+			protocol.TaskCreatedBy(createdBy) != protocol.TaskCreatedByAnnotation:
+			// Unknown legacy origin: never default to verified human_direct.
+			tier = protocol.ContinuityTierWorker
+			actorKind = protocol.ActorSystem
+			prov = protocol.InputProvenanceSystem
+		}
+	}
+	if actorID == "" {
+		actorID = string(actorKind)
 	}
 	return protocol.TaskContinuityView{
 		TaskID:           taskID,
 		Tier:             tier,
 		OriginActorKind:  actorKind,
-		OriginActorID:    string(actorKind),
+		OriginActorID:    actorID,
 		OriginProvenance: prov,
 		PolicyRev:        1,
 		RuntimeEpoch:     1,
@@ -804,15 +1023,16 @@ func (s *Store) GetTaskContinuityState(ctx context.Context, taskID string) (prot
 // --- Attributed Context Inputs ---
 
 type recordContextInputTxParams struct {
-	InputID       string
-	TaskID        string
-	AttemptID     string
-	ActorKind     protocol.ActorKind
-	ActorID       string
-	Provenance    protocol.InputProvenanceKind
-	RawBody       string
-	CreatedAt     int64
-	MaybeExisting bool
+	InputID            string
+	TaskID             string
+	AttemptID          string
+	ActorKind          protocol.ActorKind
+	ActorID            string
+	Provenance         protocol.InputProvenanceKind
+	RawBody            string
+	ExplicitHumanSpans []byteSpan
+	CreatedAt          int64
+	MaybeExisting      bool
 }
 
 func recordContextInputTx(ctx context.Context, tx *sql.Tx, p recordContextInputTxParams) (protocol.ContextInputRecord, error) {
@@ -863,7 +1083,23 @@ func recordContextInputTx(ctx context.Context, tx *sql.Tx, p recordContextInputT
 		}
 	}
 
-	parts, hasHuman := SplitContextInputParts(inputID, p.RawBody, p.Provenance, p.ActorKind)
+	var parts []protocol.ContextInputPart
+	var hasHuman bool
+	if len(p.ExplicitHumanSpans) > 0 && p.ActorKind == protocol.ActorHuman && p.Provenance.IsTrustedHuman() {
+		wrapperKind := protocol.InputPartSystemDelta
+		if p.Provenance == protocol.InputProvenanceHumanAnnotation {
+			wrapperKind = protocol.InputPartAnnotationContext
+		}
+		parts = buildPartsFromExplicitHumanSpans(inputID, p.RawBody, p.ExplicitHumanSpans, wrapperKind)
+		for _, pt := range parts {
+			if pt.Trusted && pt.Kind == protocol.InputPartHuman && strings.TrimSpace(pt.Text) != "" {
+				hasHuman = true
+				break
+			}
+		}
+	} else {
+		parts, hasHuman = SplitContextInputParts(inputID, p.RawBody, p.Provenance, p.ActorKind)
+	}
 	partsBytes, err := json.Marshal(parts)
 	if err != nil {
 		return rec, err
@@ -1074,6 +1310,9 @@ func (s *Store) ListTaskVerifiedHumanSlices(
 	var merged []orderedSlice
 
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		// Strictly exclude unconsumed/undispatched mutable queue rows in task_pending_inputs
+		// so future queued items never leak into an earlier attempt's Working View verbatim slot,
+		// while still preserving immutable initial task goals (not in task_pending_inputs).
 		rows, err := tx.QueryContext(ctx, `
 			SELECT i.input_id, i.attempt_id, i.turn_no, i.parts_json, i.created_at, COALESCE(a.attempt_no, 0)
 			FROM task_context_inputs i
@@ -1081,7 +1320,12 @@ func (s *Store) ListTaskVerifiedHumanSlices(
 			WHERE i.task_id = ?
 			  AND i.has_verified_human = 1
 			  AND i.actor_kind = 'human'
-			ORDER BY i.turn_no DESC, i.created_at DESC
+			  AND NOT EXISTS (
+			      SELECT 1 FROM task_pending_inputs p
+			      WHERE p.input_id = i.input_id
+			        AND (p.state != 'dispatched' OR i.attempt_id = '')
+			  )
+			ORDER BY COALESCE(a.attempt_no, i.turn_no) DESC, i.turn_no DESC, i.created_at DESC
 			LIMIT ?
 		`, taskID, limit*2)
 		if err != nil {
@@ -1109,10 +1353,13 @@ func (s *Store) ListTaskVerifiedHumanSlices(
 			if effNo <= 0 {
 				effNo = r.turnNo
 			}
+			if effNo <= 0 {
+				continue
+			}
 			if minAttemptNo > 0 && effNo <= minAttemptNo {
 				continue
 			}
-			if maxAttemptNo > 0 && r.attemptNo > maxAttemptNo {
+			if maxAttemptNo > 0 && effNo > maxAttemptNo {
 				continue
 			}
 			fetched = append(fetched, r)
@@ -1153,12 +1400,21 @@ func (s *Store) ListTaskVerifiedHumanSlices(
 
 		// Per-attempt legacy fallback: any pre-migration historical attempt that does NOT have
 		// a task_context_inputs row yet (even if newer turns already wrote to task_context_inputs)
-		// is split cleanly so human turns survive upgrades while machine/child_result turns never enter.
-		var taskParentID, taskDelegatedBy string
-		_ = tx.QueryRowContext(ctx, `
-			SELECT COALESCE(parent_task_id, ''), COALESCE(delegated_by_task_id, '')
+		// is split cleanly so human turns survive upgrades while machine/child_result/bus turns never enter.
+		var taskParentID, taskDelegatedByAttID string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(parent_task_id, ''), COALESCE(delegated_by_attempt_id, '')
 			FROM tasks WHERE task_id = ?
-		`, taskID).Scan(&taskParentID, &taskDelegatedBy)
+		`, taskID).Scan(&taskParentID, &taskDelegatedByAttID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+			}
+			return err
+		}
+		originCont, originErr := loadTaskContinuityStateTx(ctx, tx, taskID)
+		if originErr != nil {
+			return originErr
+		}
 
 		aRows, qErr := tx.QueryContext(ctx, `
 			SELECT a.attempt_id, a.attempt_no, a.trigger_kind, a.trigger_payload_json, a.started_at
@@ -1187,25 +1443,43 @@ func (s *Store) ListTaskVerifiedHumanSlices(
 			if excludeAttemptID != "" && attID == excludeAttemptID {
 				continue
 			}
-			if trig == string(protocol.TriggerInitial) && (strings.TrimSpace(taskParentID) != "" || strings.TrimSpace(taskDelegatedBy) != "") {
-				continue
+			if trig == string(protocol.TriggerInitial) {
+				if strings.TrimSpace(taskParentID) != "" ||
+					strings.TrimSpace(taskDelegatedByAttID) != "" ||
+					originCont.OriginActorKind != protocol.ActorHuman ||
+					!originCont.OriginProvenance.IsTrustedHuman() {
+					continue
+				}
 			}
 			var tp map[string]any
 			_ = json.Unmarshal([]byte(tpJSON), &tp)
 			initActor := strings.TrimSpace(stringField(tp, "initiatorActorKind"))
 			initActorID := strings.TrimSpace(stringField(tp, "initiatorActorId"))
+			initSource := strings.TrimSpace(stringField(tp, "initiatorSource"))
 			if initActor != "" && initActor != string(protocol.ActorHuman) {
 				continue
 			}
-			if strings.HasPrefix(initActorID, "bus:") || strings.HasPrefix(initActorID, "review_gate:") || stringField(tp, "busWakeTicketId") != "" {
+			if isNonHumanActorIDPrefix(initActorID) ||
+				stringField(tp, "busWakeTicketId") != "" ||
+				stringField(tp, "busWakeReason") != "" {
+				continue
+			}
+			if initSource != "" &&
+				initSource != string(protocol.PendingSourceHuman) &&
+				initSource != string(protocol.PendingSourceDiffDrawer) &&
+				initSource != string(protocol.PendingSourceRyugi) {
 				continue
 			}
 			prompt := strings.TrimSpace(extractFullPromptText(tpJSON))
 			if prompt == "" {
 				continue
 			}
+			legacyProv := protocol.InputProvenanceHumanDirect
+			if trig == string(protocol.TriggerAnnotationBatch) {
+				legacyProv = protocol.InputProvenanceHumanAnnotation
+			}
 			legacyInputID := fmt.Sprintf("att_%d", attNo)
-			parts, hasHuman := SplitContextInputParts(legacyInputID, prompt, protocol.InputProvenanceHumanDirect, protocol.ActorHuman)
+			parts, hasHuman := SplitContextInputParts(legacyInputID, prompt, legacyProv, protocol.ActorHuman)
 			if !hasHuman {
 				continue
 			}
@@ -1267,26 +1541,55 @@ type RecordContextDecisionParams struct {
 	Request             protocol.RecordContextDecisionRequest
 }
 
+type recordContextDecisionTxParams struct {
+	EventID             string
+	TaskID              string
+	AttemptID           string
+	ActorKind           protocol.ActorKind
+	ActorID             string
+	ExplicitHumanAction bool
+	Idempotent          bool
+	CreatedAt           int64
+	Request             protocol.RecordContextDecisionRequest
+}
+
 // RecordContextDecision validates, verifies human quote/authority strictly on the Hub,
 // and appends an immutable context.decision event to the existing events table.
 func (s *Store) RecordContextDecision(ctx context.Context, p RecordContextDecisionParams) (protocol.ContextDecision, protocol.EventRecord, error) {
 	var dec protocol.ContextDecision
 	var ev protocol.EventRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var rErr error
+		dec, ev, _, rErr = recordContextDecisionTx(ctx, tx, recordContextDecisionTxParams{
+			TaskID:              p.TaskID,
+			ActorKind:           p.ActorKind,
+			ActorID:             p.ActorID,
+			ExplicitHumanAction: p.ExplicitHumanAction,
+			Request:             p.Request,
+		})
+		return rErr
+	})
+	return dec, ev, err
+}
+
+func recordContextDecisionTx(ctx context.Context, tx *sql.Tx, p recordContextDecisionTxParams) (protocol.ContextDecision, protocol.EventRecord, bool, error) {
+	var dec protocol.ContextDecision
+	var ev protocol.EventRecord
 
 	taskID := strings.TrimSpace(p.TaskID)
 	if taskID == "" {
-		return dec, ev, fmt.Errorf("%w: taskId is required", ErrInvalidInput)
+		return dec, ev, false, fmt.Errorf("%w: taskId is required", ErrInvalidInput)
 	}
 	req := p.Request
 	if !req.Change.IsValid() {
-		return dec, ev, fmt.Errorf("%w: invalid decision change %q", ErrInvalidInput, req.Change)
+		return dec, ev, false, fmt.Errorf("%w: invalid decision change %q", ErrInvalidInput, req.Change)
 	}
 	ruleID := strings.TrimSpace(req.RuleID)
 	if ruleID == "" {
 		if req.Change == protocol.DecisionSetFocus {
 			ruleID = "focus"
 		} else {
-			return dec, ev, fmt.Errorf("%w: ruleId is required", ErrInvalidInput)
+			return dec, ev, false, fmt.Errorf("%w: ruleId is required", ErrInvalidInput)
 		}
 	}
 	if p.ActorKind == "" {
@@ -1313,174 +1616,234 @@ func (s *Store) RecordContextDecision(ctx context.Context, p RecordContextDecisi
 		Why:         strings.TrimSpace(req.Effect.Why),
 	}
 	replaces := dedupeStrings(req.Replaces)
-	now := time.Now().UnixMilli()
+	now := p.CreatedAt
+	if now <= 0 {
+		now = time.Now().UnixMilli()
+	}
 
-	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var projectID string
-		var archivedAt sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT project_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &archivedAt); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
-			}
-			return err
+	var projectID string
+	var archivedAt sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT project_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &archivedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return dec, ev, false, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 		}
-		if archivedAt.Valid {
-			return fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
-		}
+		return dec, ev, false, err
+	}
+	if archivedAt.Valid {
+		return dec, ev, false, fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
+	}
 
-		// Verify all replaced decision IDs exist within THIS task's append-only event stream.
-		for _, oldID := range replaces {
-			var foundID string
-			qErr := tx.QueryRowContext(ctx, `
-				SELECT event_id FROM events
-				WHERE task_id = ? AND kind = ? AND event_id = ?
-			`, taskID, string(protocol.EventContextDecision), oldID).Scan(&foundID)
-			if errors.Is(qErr, sql.ErrNoRows) {
-				return fmt.Errorf("%w: replaced decision %q not found on task %s", ErrInvalidInput, oldID, taskID)
-			}
-			if qErr != nil {
-				return qErr
-			}
+	// Verify all replaced decision IDs exist within THIS task's append-only event stream.
+	for _, oldID := range replaces {
+		var foundID string
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT event_id FROM events
+			WHERE task_id = ? AND kind = ? AND event_id = ?
+		`, taskID, string(protocol.EventContextDecision), oldID).Scan(&foundID)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return dec, ev, false, fmt.Errorf("%w: replaced decision %q not found on task %s", ErrInvalidInput, oldID, taskID)
 		}
-
-		// Hub-enforced authority verification (client-supplied Authority NEVER grants confirmed_human!).
-		inputID := strings.TrimSpace(req.InputID)
-		partID := strings.TrimSpace(req.PartID)
-		var verifiedQuote *protocol.ContextDecisionQuote
-		authority := protocol.AuthorityCandidateUnverified
-
-		if req.Quote != nil {
-			qInputID := inputID
-			if qInputID == "" {
-				qInputID = parseInputIDFromQuoteRef(req.Quote.Ref)
-			}
-			if qInputID == "" {
-				return fmt.Errorf("%w: quote.ref must reference a valid inputId", ErrInvalidInput)
-			}
-			matchedPart, vq, vErr := verifyHumanQuoteTx(ctx, tx, taskID, qInputID, partID, *req.Quote)
-			if vErr != nil {
-				return vErr
-			}
-			inputID = qInputID
-			partID = matchedPart.PartID
-			verifiedQuote = &vq
-			if req.Authority != protocol.AuthorityCandidateUnverified {
-				authority = protocol.AuthorityConfirmedHuman
-			}
-		} else if p.ExplicitHumanAction && p.ActorKind == protocol.ActorHuman {
-			if inputID != "" {
-				inp, iErr := loadContextInputByIDTx(ctx, tx, taskID, inputID)
-				if iErr != nil {
-					return iErr
-				}
-				if inp.ActorKind != protocol.ActorHuman || !inp.HasVerifiedHuman {
-					return fmt.Errorf("%w: input %s does not contain verified human content", ErrForbidden, inputID)
-				}
-				var matched *protocol.ContextInputPart
-				for i := range inp.Parts {
-					pt := &inp.Parts[i]
-					if !pt.Trusted || pt.Kind != protocol.InputPartHuman {
-						continue
-					}
-					if partID == "" || pt.PartID == partID {
-						matched = pt
-						break
-					}
-				}
-				if matched == nil {
-					return fmt.Errorf("%w: no verified human part found on input %s", ErrForbidden, inputID)
-				}
-				partID = matched.PartID
-				verifiedQuote = &protocol.ContextDecisionQuote{
-					Ref:        "turn/" + inputID,
-					RangeBytes: []int{0, len(matched.Text)},
-					SHA256:     matched.SHA256,
-					Excerpt:    truncateRunes(matched.Text, 240),
-				}
-			}
-			if req.Authority != protocol.AuthorityCandidateUnverified {
-				authority = protocol.AuthorityConfirmedHuman
-			}
-		} else {
-			// Model/agent/system proposal without a verified human quote ALWAYS stays candidate_unverified.
-			authority = protocol.AuthorityCandidateUnverified
+		if qErr != nil {
+			return dec, ev, false, qErr
 		}
+	}
 
-		effectiveFrom := strings.TrimSpace(req.EffectiveFrom)
-		if effectiveFrom == "" && inputID != "" {
-			effectiveFrom = inputID
-		}
+	// Hub-enforced authority verification (client-supplied Authority NEVER grants confirmed_human!).
+	inputID := strings.TrimSpace(req.InputID)
+	partID := strings.TrimSpace(req.PartID)
+	var verifiedQuote *protocol.ContextDecisionQuote
+	authority := protocol.AuthorityCandidateUnverified
 
-		decID := newID("dec")
-		payload := map[string]any{
-			"id":        decID,
-			"ruleId":    ruleID,
-			"scope":     scope,
-			"change":    req.Change,
-			"effect":    effect,
-			"authority": authority,
+	if req.Quote != nil {
+		refInputID, refPartHint := parseQuoteRef(req.Quote.Ref)
+		if strings.TrimSpace(req.Quote.Ref) != "" && refInputID == "" {
+			return dec, ev, false, fmt.Errorf("%w: quote.ref %q must reference a valid inputId", ErrForbidden, req.Quote.Ref)
 		}
+		if inputID != "" && refInputID != "" && refInputID != inputID {
+			return dec, ev, false, fmt.Errorf("%w: quote.ref %q references input %q, does not match inputId %q", ErrForbidden, req.Quote.Ref, refInputID, inputID)
+		}
+		qInputID := inputID
+		if qInputID == "" {
+			qInputID = refInputID
+		}
+		if qInputID == "" {
+			return dec, ev, false, fmt.Errorf("%w: quote.ref must reference a valid inputId", ErrInvalidInput)
+		}
+		matchedPart, vq, vErr := verifyHumanQuoteTx(ctx, tx, taskID, qInputID, partID, refPartHint, *req.Quote)
+		if vErr != nil {
+			return dec, ev, false, vErr
+		}
+		inputID = qInputID
+		partID = matchedPart.PartID
+		verifiedQuote = &vq
+		if req.Authority != protocol.AuthorityCandidateUnverified {
+			authority = protocol.AuthorityConfirmedHuman
+		}
+	} else if p.ExplicitHumanAction && p.ActorKind == protocol.ActorHuman {
 		if inputID != "" {
-			payload["inputId"] = inputID
+			inp, iErr := loadContextInputByIDTx(ctx, tx, taskID, inputID)
+			if iErr != nil {
+				return dec, ev, false, iErr
+			}
+			if mutable, mErr := isUnconsumedMutablePendingInputTx(ctx, tx, inputID, inp.AttemptID); mErr != nil {
+				return dec, ev, false, mErr
+			} else if mutable {
+				return dec, ev, false, fmt.Errorf("%w: input %s is an unconsumed mutable queue item and cannot back a confirmed decision until dispatched", ErrForbidden, inputID)
+			}
+			if inp.ActorKind != protocol.ActorHuman || !inp.HasVerifiedHuman {
+				return dec, ev, false, fmt.Errorf("%w: input %s does not contain verified human content", ErrForbidden, inputID)
+			}
+			var matched *protocol.ContextInputPart
+			for i := range inp.Parts {
+				pt := &inp.Parts[i]
+				if !pt.Trusted || pt.Kind != protocol.InputPartHuman {
+					continue
+				}
+				if partID == "" || pt.PartID == partID {
+					matched = pt
+					break
+				}
+			}
+			if matched == nil {
+				return dec, ev, false, fmt.Errorf("%w: no verified human part found on input %s", ErrForbidden, inputID)
+			}
+			partID = matched.PartID
+			verifiedQuote = &protocol.ContextDecisionQuote{
+				Ref:        "turn/" + inputID,
+				RangeBytes: []int{matched.StartByte, matched.EndByte},
+				SHA256:     matched.SHA256,
+				Excerpt:    truncateRunes(matched.Text, 240),
+			}
 		}
-		if partID != "" {
-			payload["partId"] = partID
+		if req.Authority != protocol.AuthorityCandidateUnverified {
+			authority = protocol.AuthorityConfirmedHuman
 		}
-		if len(replaces) > 0 {
-			payload["replaces"] = replaces
-		}
-		if verifiedQuote != nil {
-			payload["quote"] = verifiedQuote
-		}
-		if effectiveFrom != "" {
-			payload["effectiveFrom"] = effectiveFrom
-		}
+	} else {
+		// Model/agent/system proposal without a verified human quote ALWAYS stays candidate_unverified.
+		authority = protocol.AuthorityCandidateUnverified
+	}
 
-		insertedEv, err := insertEventTx(ctx, tx, eventInsert{
-			EventID:    decID,
-			StreamID:   "task:" + taskID,
-			ProjectID:  projectID,
-			TaskID:     taskID,
-			ActorKind:  p.ActorKind,
-			ActorID:    strings.TrimSpace(p.ActorID),
-			Kind:       protocol.EventContextDecision,
-			Visibility: protocol.VisibilityAudit,
-			Payload:    payload,
-			CreatedAt:  now,
-		})
-		if err != nil {
-			return err
-		}
-		ev = insertedEv
-		dec = protocol.ContextDecision{
-			ID:            decID,
-			TaskID:        taskID,
-			InputID:       inputID,
-			PartID:        partID,
-			RuleID:        ruleID,
-			Scope:         scope,
-			Change:        req.Change,
-			Effect:        effect,
-			Replaces:      replaces,
-			Quote:         verifiedQuote,
-			EffectiveFrom: effectiveFrom,
-			RecordedSeq:   insertedEv.Seq,
-			Authority:     authority,
-			CreatedAt:     now,
-		}
-		return nil
-	})
-	return dec, ev, err
+	effectiveFrom := strings.TrimSpace(req.EffectiveFrom)
+	if effectiveFrom == "" && inputID != "" {
+		effectiveFrom = inputID
+	}
+
+	decID := strings.TrimSpace(p.EventID)
+	if decID == "" {
+		decID = newID("dec")
+	}
+	payload := map[string]any{
+		"id":        decID,
+		"ruleId":    ruleID,
+		"scope":     scope,
+		"change":    req.Change,
+		"effect":    effect,
+		"authority": authority,
+	}
+	if inputID != "" {
+		payload["inputId"] = inputID
+	}
+	if partID != "" {
+		payload["partId"] = partID
+	}
+	if len(replaces) > 0 {
+		payload["replaces"] = replaces
+	}
+	if verifiedQuote != nil {
+		payload["quote"] = verifiedQuote
+	}
+	if effectiveFrom != "" {
+		payload["effectiveFrom"] = effectiveFrom
+	}
+
+	evIns := eventInsert{
+		EventID:    decID,
+		StreamID:   "task:" + taskID,
+		ProjectID:  projectID,
+		TaskID:     taskID,
+		AttemptID:  strings.TrimSpace(p.AttemptID),
+		ActorKind:  p.ActorKind,
+		ActorID:    strings.TrimSpace(p.ActorID),
+		Kind:       protocol.EventContextDecision,
+		Visibility: protocol.VisibilityAudit,
+		Payload:    payload,
+		CreatedAt:  now,
+	}
+	var insertedEv protocol.EventRecord
+	var inserted bool
+	var err error
+	if p.Idempotent {
+		insertedEv, inserted, err = insertEventIdempotentTx(ctx, tx, evIns)
+	} else {
+		insertedEv, err = insertEventTx(ctx, tx, evIns)
+		inserted = err == nil
+	}
+	if err != nil {
+		return dec, ev, false, err
+	}
+	ev = insertedEv
+	dec = protocol.ContextDecision{
+		ID:            decID,
+		TaskID:        taskID,
+		InputID:       inputID,
+		PartID:        partID,
+		RuleID:        ruleID,
+		Scope:         scope,
+		Change:        req.Change,
+		Effect:        effect,
+		Replaces:      replaces,
+		Quote:         verifiedQuote,
+		EffectiveFrom: effectiveFrom,
+		RecordedSeq:   insertedEv.Seq,
+		Authority:     authority,
+		CreatedAt:     now,
+	}
+	return dec, ev, inserted, nil
 }
 
-func parseInputIDFromQuoteRef(ref string) string {
+func parseQuoteRef(ref string) (inputID string, partHint string) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return ""
+		return "", ""
 	}
 	ref = strings.TrimPrefix(ref, "turn/")
 	ref = strings.TrimPrefix(ref, "input/")
-	return strings.TrimSpace(ref)
+	if hash := strings.IndexByte(ref, '#'); hash >= 0 {
+		partHint = strings.TrimSpace(ref[hash+1:])
+		ref = ref[:hash]
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.ContainsAny(ref, "/ \t\n\r") {
+		return "", ""
+	}
+	return ref, partHint
+}
+
+func partMatchesHint(pt protocol.ContextInputPart, idx int, hint string) bool {
+	if hint == "" {
+		return true
+	}
+	if pt.PartID == hint || strconv.Itoa(idx) == hint {
+		return true
+	}
+	return strings.HasSuffix(pt.PartID, "/"+hint)
+}
+
+func isUnconsumedMutablePendingInputTx(ctx context.Context, tx *sql.Tx, inputID, attemptID string) (bool, error) {
+	if strings.TrimSpace(attemptID) != "" {
+		return false, nil
+	}
+	var exists int
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM task_pending_inputs
+			WHERE input_id = ? AND state != 'dispatched'
+		)
+	`, inputID).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists > 0, nil
 }
 
 func verifyHumanQuoteTx(
@@ -1489,6 +1852,7 @@ func verifyHumanQuoteTx(
 	taskID string,
 	inputID string,
 	partID string,
+	refPartHint string,
 	quote protocol.ContextDecisionQuote,
 ) (protocol.ContextInputPart, protocol.ContextDecisionQuote, error) {
 	inp, err := loadContextInputByIDTx(ctx, tx, taskID, inputID)
@@ -1497,6 +1861,12 @@ func verifyHumanQuoteTx(
 			return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, fmt.Errorf("%w: quoted input %s not found in task %s", ErrForbidden, inputID, taskID)
 		}
 		return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, err
+	}
+	// Reject quoting unconsumed mutable queue items until they are bound/dispatched to an immutable attempt.
+	if mutable, mErr := isUnconsumedMutablePendingInputTx(ctx, tx, inputID, inp.AttemptID); mErr != nil {
+		return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, mErr
+	} else if mutable {
+		return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, fmt.Errorf("%w: quoted input %s is an unconsumed mutable queue item and cannot back a confirmed decision until dispatched", ErrForbidden, inputID)
 	}
 	if inp.ActorKind != protocol.ActorHuman || !inp.HasVerifiedHuman {
 		return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, fmt.Errorf("%w: quoted input %s is not verified human provenance (actor=%s provenance=%s)", ErrForbidden, inputID, inp.ActorKind, inp.Provenance)
@@ -1530,51 +1900,46 @@ func verifyHumanQuoteTx(
 		return sub, true
 	}
 
-	// 1. Check exact part-relative range against specified (or any) Trusted human part.
-	for _, pt := range inp.Parts {
+	canonicalRef := "turn/" + inputID
+	if refPartHint != "" {
+		canonicalRef = canonicalRef + "#" + refPartHint
+	}
+
+	// Verify against specified (or any) Trusted human part, standardizing stored rangeBytes on canonical
+	// raw input UTF-8 byte offsets [rawStart, rawEnd). Supports both canonical raw offsets (matching
+	// `h8o context inputs`) and part-relative [0, len(pt.Text)] offsets even when partID is specified.
+	for idx, pt := range inp.Parts {
 		if partID != "" && pt.PartID != partID {
 			continue
 		}
+		if refPartHint != "" && !partMatchesHint(pt, idx, refPartHint) {
+			continue
+		}
 		if !pt.Trusted || pt.Kind != protocol.InputPartHuman {
-			if partID != "" {
-				return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, fmt.Errorf("%w: part %s is not a verified human slice (kind=%s)", ErrForbidden, partID, pt.Kind)
+			if partID != "" || refPartHint != "" {
+				return protocol.ContextInputPart{}, protocol.ContextDecisionQuote{}, fmt.Errorf("%w: part %s is not a verified human slice (kind=%s)", ErrForbidden, pt.PartID, pt.Kind)
 			}
 			continue
 		}
-		if sub, ok := verifySlice(pt.Text, start, end); ok {
-			ref := strings.TrimSpace(quote.Ref)
-			if ref == "" {
-				ref = "turn/" + inputID
+		// 1. Canonical raw input byte offsets strictly contained inside this Trusted human part.
+		if start >= pt.StartByte && end <= pt.EndByte && end <= len(inp.RawBody) {
+			if sub, ok := verifySlice(inp.RawBody, start, end); ok {
+				return pt, protocol.ContextDecisionQuote{
+					Ref:        canonicalRef,
+					RangeBytes: []int{start, end},
+					SHA256:     wantSHA,
+					Excerpt:    truncateRunes(sub, 240),
+				}, nil
 			}
+		}
+		// 2. Part-relative offsets inside pt.Text -> resolve to canonical raw byte offsets.
+		if sub, ok := verifySlice(pt.Text, start, end); ok {
 			return pt, protocol.ContextDecisionQuote{
-				Ref:        ref,
-				RangeBytes: []int{start, end},
+				Ref:        canonicalRef,
+				RangeBytes: []int{pt.StartByte + start, pt.StartByte + end},
 				SHA256:     wantSHA,
 				Excerpt:    truncateRunes(sub, 240),
 			}, nil
-		}
-	}
-
-	// 2. Also support rawBody UTF-8 byte offsets ONLY when strictly contained inside a Trusted human part!
-	if partID == "" && end <= len(inp.RawBody) {
-		for _, pt := range inp.Parts {
-			if !pt.Trusted || pt.Kind != protocol.InputPartHuman {
-				continue
-			}
-			if start >= pt.StartByte && end <= pt.EndByte {
-				if sub, ok := verifySlice(inp.RawBody, start, end); ok {
-					ref := strings.TrimSpace(quote.Ref)
-					if ref == "" {
-						ref = "turn/" + inputID
-					}
-					return pt, protocol.ContextDecisionQuote{
-						Ref:        ref,
-						RangeBytes: []int{start - pt.StartByte, end - pt.StartByte},
-						SHA256:     wantSHA,
-						Excerpt:    truncateRunes(sub, 240),
-					}, nil
-				}
-			}
 		}
 	}
 
@@ -1604,8 +1969,11 @@ func normalizeDecisionScopeKey(d protocol.ContextDecision) decisionScopeKey {
 func canDecisionReplaceTarget(newer, older protocol.ContextDecision) bool {
 	nk := normalizeDecisionScopeKey(newer)
 	ok := normalizeDecisionScopeKey(older)
-	// Same task & artifact required (or older has empty artifact).
 	if nk.Task != ok.Task {
+		return false
+	}
+	// Never revoke a sibling rule with a different ruleId (e.g. nav/mobile layout vs review)!
+	if nk.RuleID != ok.RuleID {
 		return false
 	}
 	if nk.Artifact != "" && ok.Artifact != "" && nk.Artifact != ok.Artifact {
@@ -1616,14 +1984,101 @@ func canDecisionReplaceTarget(newer, older protocol.ContextDecision) bool {
 	if nk.Condition != "" && nk.Condition != ok.Condition {
 		return false
 	}
-	// If newer has empty condition (global override) and explicitly targets older.ID,
-	// allow replacing only when artifact + ruleId match so unrelated rules (e.g. review-entry) stay safe.
+	// Global override (nk.Condition == "") replacing a scoped condition requires exact artifact match.
 	if nk.Condition == "" && ok.Condition != "" {
-		return nk.Artifact == ok.Artifact && nk.RuleID == ok.RuleID
+		return nk.Artifact == ok.Artifact
 	}
-	// Exact condition match ("" == "", "desktop" == "desktop", "mobile" == "mobile"):
-	// allow explicit replacement when artifact matches (or same ruleId).
-	return nk.Artifact == ok.Artifact || nk.RuleID == ok.RuleID
+	// Exact condition match with matching ruleId and compatible artifact.
+	return nk.Artifact == ok.Artifact || nk.Artifact == "" || ok.Artifact == ""
+}
+
+type decisionInputOrder struct {
+	AttemptNo      int
+	TurnNo         int
+	AnchorEventSeq int64
+	CreatedAt      int64
+}
+
+type decisionEffectiveSortKey struct {
+	AnchorSeq    int64
+	HasNatNum    bool
+	NatPrefix    string
+	NatNum       int64
+	AttemptNo    int
+	TurnNo       int
+	RecordedSeq  int64
+	CreatedAt    int64
+	ID           string
+}
+
+var effectiveFromNaturalRe = regexp.MustCompile(`^(?:turn/|input/)?([A-Za-z_]*?)(\d+)$`)
+
+func buildDecisionSortKey(d protocol.ContextDecision, inputOrders map[string]decisionInputOrder) decisionEffectiveSortKey {
+	k := decisionEffectiveSortKey{
+		AnchorSeq:   d.RecordedSeq,
+		RecordedSeq: d.RecordedSeq,
+		CreatedAt:   d.CreatedAt,
+		ID:          d.ID,
+	}
+	refID := strings.TrimSpace(d.EffectiveFrom)
+	if refID != "" {
+		if parsed, _ := parseQuoteRef(refID); parsed != "" {
+			refID = parsed
+		}
+	}
+	if refID == "" {
+		refID = strings.TrimSpace(d.InputID)
+	}
+	if ord, ok := inputOrders[refID]; ok {
+		k.AttemptNo = ord.AttemptNo
+		k.TurnNo = ord.TurnNo
+		if ord.AnchorEventSeq > 0 {
+			k.AnchorSeq = ord.AnchorEventSeq
+		}
+		return k
+	}
+	if d.InputID != "" {
+		if ord, ok := inputOrders[strings.TrimSpace(d.InputID)]; ok {
+			k.AttemptNo = ord.AttemptNo
+			k.TurnNo = ord.TurnNo
+			if ord.AnchorEventSeq > 0 {
+				k.AnchorSeq = ord.AnchorEventSeq
+			}
+			return k
+		}
+	}
+	if ef := strings.TrimSpace(d.EffectiveFrom); ef != "" {
+		if m := effectiveFromNaturalRe.FindStringSubmatch(ef); len(m) == 3 {
+			if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
+				k.HasNatNum = true
+				k.NatPrefix = strings.ToLower(m[1])
+				k.NatNum = n
+			}
+		}
+	}
+	return k
+}
+
+func decisionSortKeyLess(a, b decisionEffectiveSortKey) bool {
+	if a.HasNatNum && b.HasNatNum && a.NatPrefix == b.NatPrefix && a.NatNum != b.NatNum {
+		return a.NatNum < b.NatNum
+	}
+	if a.AnchorSeq != b.AnchorSeq {
+		return a.AnchorSeq < b.AnchorSeq
+	}
+	if a.AttemptNo != b.AttemptNo && a.AttemptNo > 0 && b.AttemptNo > 0 {
+		return a.AttemptNo < b.AttemptNo
+	}
+	if a.TurnNo != b.TurnNo && a.TurnNo > 0 && b.TurnNo > 0 {
+		return a.TurnNo < b.TurnNo
+	}
+	if a.RecordedSeq != b.RecordedSeq {
+		return a.RecordedSeq < b.RecordedSeq
+	}
+	if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt < b.CreatedAt
+	}
+	return a.ID < b.ID
 }
 
 // ResolveContextDecisions computes the deterministic net-active confirmed decision set,
@@ -1631,24 +2086,36 @@ func canDecisionReplaceTarget(newer, older protocol.ContextDecision) bool {
 //
 // Invariants:
 //   - Only confirmed_human decisions enter ActiveDecisions or supersede prior decisions.
+//   - Decisions are ordered primarily by canonical effectiveFrom order (source input sequence / anchor seq),
+//     using recordedSeq only as tie-breaker so late recording of an older input never overwrites a newer input.
 //   - Superseded decisions are removed from ActiveDecisions (never competing in prompt attention)
 //     while preserved in append-only History for audit/query.
 //   - Scoped exceptions (e.g. condition="mobile") NEVER revoke an untouched baseline
 //     (condition="" or "desktop") or another ruleId (e.g. "review-entry").
 func ResolveContextDecisions(history []protocol.ContextDecision) (active []protocol.ContextDecision, gaps []protocol.ContextDecision, supersededIDs []string) {
-	ordered := make([]protocol.ContextDecision, len(history))
-	copy(ordered, history)
+	return resolveContextDecisionsWithOrder(history, nil)
+}
+
+func resolveContextDecisionsWithOrder(
+	history []protocol.ContextDecision,
+	inputOrders map[string]decisionInputOrder,
+) (active []protocol.ContextDecision, gaps []protocol.ContextDecision, supersededIDs []string) {
+	type indexedDecision struct {
+		dec protocol.ContextDecision
+		key decisionEffectiveSortKey
+	}
+	ordered := make([]indexedDecision, len(history))
+	for i, d := range history {
+		ordered[i] = indexedDecision{
+			dec: d,
+			key: buildDecisionSortKey(d, inputOrders),
+		}
+	}
 	sort.SliceStable(ordered, func(i, j int) bool {
-		if ordered[i].RecordedSeq != ordered[j].RecordedSeq {
-			return ordered[i].RecordedSeq < ordered[j].RecordedSeq
-		}
-		if ordered[i].CreatedAt != ordered[j].CreatedAt {
-			return ordered[i].CreatedAt < ordered[j].CreatedAt
-		}
-		return ordered[i].ID < ordered[j].ID
+		return decisionSortKeyLess(ordered[i].key, ordered[j].key)
 	})
 
-	activeByKey := map[decisionScopeKey]protocol.ContextDecision{}
+	activeByKey := map[decisionScopeKey]indexedDecision{}
 	idToKey := map[string]decisionScopeKey{}
 	supersededSet := map[string]bool{}
 	var supersededOrder []string
@@ -1660,83 +2127,117 @@ func ResolveContextDecisions(history []protocol.ContextDecision) (active []proto
 		supersededOrder = append(supersededOrder, id)
 	}
 
-	latestConfirmedSeqByKey := map[decisionScopeKey]int64{}
-	var rawCandidates []protocol.ContextDecision
+	latestConfirmedByKey := map[decisionScopeKey]decisionEffectiveSortKey{}
+	var rawCandidates []indexedDecision
 
-	for _, d := range ordered {
+	for _, item := range ordered {
+		d := item.dec
 		if d.Authority != protocol.AuthorityConfirmedHuman {
-			rawCandidates = append(rawCandidates, d)
+			rawCandidates = append(rawCandidates, item)
 			continue
 		}
 		dk := normalizeDecisionScopeKey(d)
-		latestConfirmedSeqByKey[dk] = d.RecordedSeq
+		latestConfirmedByKey[dk] = item.key
 
-		// 1. Handle explicit replaces list with strict scope protection.
+		// 1. Handle explicit replaces list with strict scope + ruleId protection.
 		for _, oldID := range d.Replaces {
 			oldKey, exists := idToKey[oldID]
 			if !exists {
 				continue
 			}
 			curOld, stillActive := activeByKey[oldKey]
-			if !stillActive || curOld.ID != oldID {
+			if !stillActive || curOld.dec.ID != oldID {
 				continue
 			}
-			if canDecisionReplaceTarget(d, curOld) {
+			if canDecisionReplaceTarget(d, curOld.dec) {
 				delete(activeByKey, oldKey)
 				markSuperseded(oldID)
 			}
 		}
 
-		// 2. Apply operation on this decision's exact scope key.
+		// 2. Apply operation on this decision's exact 4-tuple scope key.
 		if prev, exists := activeByKey[dk]; exists {
-			markSuperseded(prev.ID)
+			markSuperseded(prev.dec.ID)
 			delete(activeByKey, dk)
 		}
 		if d.Change == protocol.DecisionRelease {
 			// Release removes the rule from active set without installing a replacement command.
 			continue
 		}
-		activeByKey[dk] = d
+		activeByKey[dk] = item
 		idToKey[d.ID] = dk
 	}
 
-	active = make([]protocol.ContextDecision, 0, len(activeByKey))
-	for _, d := range activeByKey {
-		active = append(active, d)
+	activeItems := make([]indexedDecision, 0, len(activeByKey))
+	for _, it := range activeByKey {
+		activeItems = append(activeItems, it)
 	}
-	sort.Slice(active, func(i, j int) bool {
-		if active[i].RecordedSeq != active[j].RecordedSeq {
-			return active[i].RecordedSeq < active[j].RecordedSeq
-		}
-		return active[i].ID < active[j].ID
+	sort.Slice(activeItems, func(i, j int) bool {
+		return decisionSortKeyLess(activeItems[i].key, activeItems[j].key)
 	})
+	active = make([]protocol.ContextDecision, len(activeItems))
+	for i, it := range activeItems {
+		active[i] = it.dec
+	}
 
 	// Keep latest unverified candidate per scope key ONLY if not resolved by a newer confirmed_human decision.
-	gapByKey := map[decisionScopeKey]protocol.ContextDecision{}
+	gapByKey := map[decisionScopeKey]indexedDecision{}
 	for _, c := range rawCandidates {
-		ck := normalizeDecisionScopeKey(c)
-		if confSeq, ok := latestConfirmedSeqByKey[ck]; ok && confSeq > c.RecordedSeq {
+		ck := normalizeDecisionScopeKey(c.dec)
+		if confKey, ok := latestConfirmedByKey[ck]; ok && decisionSortKeyLess(c.key, confKey) {
 			continue
 		}
 		gapByKey[ck] = c
 	}
-	gaps = make([]protocol.ContextDecision, 0, len(gapByKey))
+	gapItems := make([]indexedDecision, 0, len(gapByKey))
 	for _, g := range gapByKey {
-		gaps = append(gaps, g)
+		gapItems = append(gapItems, g)
 	}
-	sort.Slice(gaps, func(i, j int) bool {
-		if gaps[i].RecordedSeq != gaps[j].RecordedSeq {
-			return gaps[i].RecordedSeq < gaps[j].RecordedSeq
-		}
-		return gaps[i].ID < gaps[j].ID
+	sort.Slice(gapItems, func(i, j int) bool {
+		return decisionSortKeyLess(gapItems[i].key, gapItems[j].key)
 	})
+	gaps = make([]protocol.ContextDecision, len(gapItems))
+	for i, g := range gapItems {
+		gaps[i] = g.dec
+	}
 
 	return active, gaps, supersededOrder
 }
 
+func loadTaskDecisionInputOrdersTx(ctx context.Context, tx *sql.Tx, taskID string) (map[string]decisionInputOrder, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT i.input_id,
+		       COALESCE(a.attempt_no, 0),
+		       i.turn_no,
+		       CASE
+		         WHEN i.attempt_id != '' THEN COALESCE((SELECT MIN(e.seq) FROM events e WHERE e.task_id = i.task_id AND e.attempt_id = i.attempt_id), 0)
+		         ELSE COALESCE((SELECT MIN(e.seq) FROM events e WHERE e.task_id = i.task_id AND e.kind = 'task.created'), 0)
+		       END,
+		       i.created_at
+		FROM task_context_inputs i
+		LEFT JOIN attempts a ON a.attempt_id = i.attempt_id
+		WHERE i.task_id = ?
+	`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]decisionInputOrder{}
+	for rows.Next() {
+		var inpID string
+		var ord decisionInputOrder
+		if err := rows.Scan(&inpID, &ord.AttemptNo, &ord.TurnNo, &ord.AnchorEventSeq, &ord.CreatedAt); err != nil {
+			return nil, err
+		}
+		out[inpID] = ord
+	}
+	return out, rows.Err()
+}
+
 func loadTaskContextDecisionsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]protocol.ContextDecision, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT seq, event_id, payload_json, created_at
+		SELECT seq, event_id, actor_kind, payload_json, created_at
 		FROM events
 		WHERE task_id = ? AND kind = ?
 		ORDER BY seq ASC
@@ -1749,8 +2250,8 @@ func loadTaskContextDecisionsTx(ctx context.Context, tx *sql.Tx, taskID string) 
 	var out []protocol.ContextDecision
 	for rows.Next() {
 		var seq, createdAt int64
-		var eventID, raw string
-		if err := rows.Scan(&seq, &eventID, &raw, &createdAt); err != nil {
+		var eventID, actorKindStr, raw string
+		if err := rows.Scan(&seq, &eventID, &actorKindStr, &raw, &createdAt); err != nil {
 			return nil, err
 		}
 		var dec protocol.ContextDecision
@@ -1764,6 +2265,13 @@ func loadTaskContextDecisionsTx(ctx context.Context, tx *sql.Tx, taskID string) 
 		dec.RecordedSeq = seq
 		dec.CreatedAt = createdAt
 		if !dec.Authority.IsValid() {
+			dec.Authority = protocol.AuthorityCandidateUnverified
+		}
+		// Defense-in-depth: a non-human decision event without a verified byte-range/sha256 quote
+		// can NEVER be elevated to confirmed_human on read.
+		if dec.Authority == protocol.AuthorityConfirmedHuman &&
+			protocol.ActorKind(actorKindStr) != protocol.ActorHuman &&
+			(dec.Quote == nil || strings.TrimSpace(dec.Quote.SHA256) == "" || len(dec.Quote.RangeBytes) != 2) {
 			dec.Authority = protocol.AuthorityCandidateUnverified
 		}
 		out = append(out, dec)
@@ -1788,7 +2296,11 @@ func (s *Store) GetTaskContextDecisions(ctx context.Context, taskID string) (pro
 		if err != nil {
 			return err
 		}
-		active, gaps, superseded := ResolveContextDecisions(history)
+		inputOrders, err := loadTaskDecisionInputOrdersTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		active, gaps, superseded := resolveContextDecisionsWithOrder(history, inputOrders)
 		resp.ActiveDecisions = active
 		resp.UnverifiedGaps = gaps
 		resp.History = history
@@ -1796,6 +2308,55 @@ func (s *Store) GetTaskContextDecisions(ctx context.Context, taskID string) (pro
 		return nil
 	})
 	return resp, err
+}
+
+// FilterContextDecisionsAfterResetFloor removes pre-reset decisions anchored strictly at or before
+// minAttemptNo when a session reset floor is active (minAttemptNo > 0), preserving post-reset decisions.
+func (s *Store) FilterContextDecisionsAfterResetFloor(
+	ctx context.Context,
+	taskID string,
+	decisions []protocol.ContextDecision,
+	minAttemptNo int,
+) []protocol.ContextDecision {
+	if minAttemptNo <= 0 || len(decisions) == 0 {
+		return decisions
+	}
+	var floorSeq int64
+	var inputOrders map[string]decisionInputOrder
+	_ = s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(e.seq), 0)
+			FROM events e
+			JOIN attempts a ON a.attempt_id = e.attempt_id
+			WHERE a.task_id = ? AND a.attempt_no <= ?
+		`, taskID, minAttemptNo).Scan(&floorSeq)
+		inputOrders, _ = loadTaskDecisionInputOrdersTx(ctx, tx, taskID)
+		return nil
+	})
+	out := make([]protocol.ContextDecision, 0, len(decisions))
+	for _, d := range decisions {
+		refID := strings.TrimSpace(d.EffectiveFrom)
+		if refID != "" {
+			if parsed, _ := parseQuoteRef(refID); parsed != "" {
+				refID = parsed
+			}
+		}
+		if refID == "" {
+			refID = strings.TrimSpace(d.InputID)
+		}
+		if ord, ok := inputOrders[refID]; ok && ord.AttemptNo > 0 {
+			if ord.AttemptNo <= minAttemptNo {
+				continue
+			}
+			out = append(out, d)
+			continue
+		}
+		if floorSeq > 0 && d.RecordedSeq > 0 && d.RecordedSeq <= floorSeq {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
 // --- Native Compaction Observation Telemetry ---
@@ -1847,7 +2408,47 @@ func (s *Store) RecordTaskUsageSamplesForContinuity(
 		if err != nil {
 			return err
 		}
+		// Track peak acp.usage per runtime instance (runtime_epoch + wb_session_id + provider_session_id)
+		// so switching to a fresh session/adapter never false-triggers degraded_by_native_compact.
+		cont, _ := loadTaskContinuityStateTx(ctx, tx, taskID)
+		var wbSessID, provSessID sql.NullString
+		if strings.TrimSpace(attemptID) != "" {
+			_ = tx.QueryRowContext(ctx, `
+				SELECT a.wb_session_id, s.provider_session_id
+				FROM attempts a
+				LEFT JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
+				WHERE a.attempt_id = ?
+			`, strings.TrimSpace(attemptID)).Scan(&wbSessID, &provSessID)
+		}
+		curEpoch := cont.RuntimeEpoch
+		if curEpoch <= 0 {
+			curEpoch = 1
+		}
+		curWB := strings.TrimSpace(wbSessID.String)
+		curProv := strings.TrimSpace(provSessID.String)
+		curSessionKey := fmt.Sprintf("e%d:%s:%s", curEpoch, curWB, curProv)
+		baseSessionPrefix := fmt.Sprintf("e%d:%s:", curEpoch, curWB)
+
+		sameRuntimeInstance := func(prevKey, nextKey, nextBasePrefix string) bool {
+			if prevKey == "" || prevKey == nextKey {
+				return true
+			}
+			// Allow empty provider_session_id -> bound provider_session_id transition on the SAME (epoch, wb_session_id).
+			if prevKey == nextBasePrefix || nextKey == nextBasePrefix {
+				return strings.HasPrefix(prevKey, nextBasePrefix)
+			}
+			return false
+		}
+
 		changed := false
+		if !sameRuntimeInstance(st.PeakUsageSessionKey, curSessionKey, baseSessionPrefix) {
+			st.PeakUsedTokens = 0
+			st.PeakUsageSessionKey = curSessionKey
+			changed = true
+		} else if st.PeakUsageSessionKey == "" || (st.PeakUsageSessionKey == baseSessionPrefix && curProv != "") {
+			st.PeakUsageSessionKey = curSessionKey
+			changed = true
+		}
 		for _, sm := range filtered {
 			used := sm.Used
 			if st.PeakUsedTokens > 0 && used < st.PeakUsedTokens {
@@ -1978,6 +2579,7 @@ type WorkingSetOutcome struct {
 // WorkingSetSnapshot is a strictly read-only SQLite snapshot for assembling the Working View.
 type WorkingSetSnapshot struct {
 	Task                   protocol.TaskSummary
+	DeltaFloorAttemptNo    int
 	Continuity             protocol.TaskContinuityView
 	RolloverState          TaskRolloverState
 	Children               []WorkingSetChildItem
@@ -2005,6 +2607,11 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 			return err
 		}
 		snap.Task = task
+
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(delta_floor_attempt_no, 0) FROM tasks WHERE task_id = ?`, taskID).Scan(&snap.DeltaFloorAttemptNo)
+		if snap.DeltaFloorAttemptNo > minAttemptNo {
+			minAttemptNo = snap.DeltaFloorAttemptNo
+		}
 
 		cont, err := loadTaskContinuityStateTx(ctx, tx, taskID)
 		if err != nil {
@@ -2153,9 +2760,10 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 			SELECT location_id, worktree_path, base_sha, folder_changes_json
 			FROM attempts
 			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND (? <= 0 OR attempt_no > ?)
 			ORDER BY attempt_no DESC
 			LIMIT 1
-		`, taskID).Scan(&locID, &wtPath, &baseSHA, &folderChangesJSON)
+		`, taskID, minAttemptNo, minAttemptNo).Scan(&locID, &wtPath, &baseSHA, &folderChangesJSON)
 		if wtPath.Valid {
 			snap.Worktree.WorktreePath = strings.TrimSpace(wtPath.String)
 		}
@@ -2164,6 +2772,20 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 		}
 		if baseSHA.Valid {
 			snap.Worktree.HeadSHA = strings.TrimSpace(baseSHA.String)
+		}
+		// Prefer the task's latest delivery HEAD SHA for isolated worktrees before falling back
+		// to the project location's shared repo runtime state.
+		var latestDlvHead sql.NullString
+		if snap.Task.LatestDeliveryID != "" {
+			_ = tx.QueryRowContext(ctx, `
+				SELECT d.head_sha
+				FROM deliveries d
+				JOIN attempts a ON a.attempt_id = d.attempt_id
+				WHERE d.delivery_id = ? AND (? <= 0 OR a.attempt_no > ?)
+			`, snap.Task.LatestDeliveryID, minAttemptNo, minAttemptNo).Scan(&latestDlvHead)
+			if latestDlvHead.Valid && strings.TrimSpace(latestDlvHead.String) != "" {
+				snap.Worktree.HeadSHA = strings.TrimSpace(latestDlvHead.String)
+			}
 		}
 		if locID.Valid && strings.TrimSpace(locID.String) != "" {
 			var branch, headSHA string
@@ -2175,12 +2797,14 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 				WHERE location_id = ?
 			`, strings.TrimSpace(locID.String)).Scan(&branch, &headSHA, &dirty, &ahead, &behind, &checkedAt) == nil {
 				snap.Worktree.Branch = branch
-				if headSHA != "" {
+				if snap.Worktree.HeadSHA == "" && headSHA != "" {
 					snap.Worktree.HeadSHA = headSHA
 				}
-				snap.Worktree.Dirty = dirty != 0
-				snap.Worktree.Ahead = ahead
-				snap.Worktree.Behind = behind
+				if snap.Worktree.WorktreePath == "" {
+					snap.Worktree.Dirty = dirty != 0
+					snap.Worktree.Ahead = ahead
+					snap.Worktree.Behind = behind
+				}
 				snap.Worktree.CheckedAt = checkedAt
 			}
 		}

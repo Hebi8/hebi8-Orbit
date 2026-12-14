@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/mcpserver"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
@@ -146,6 +148,7 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 		replacesFlag  = fs.String("replaces", "", "comma-separated decision IDs superseded by this decision")
 		inputFlag     = fs.String("input", "", "optional source inputId")
 		partFlag      = fs.String("part", "", "optional source partId")
+		refFlag       = fs.String("ref", "", "optional quote ref (defaults to turn/<inputId>)")
 		rangeFlag     = fs.String("range", "", "optional UTF-8 byte range start:end")
 		shaFlag       = fs.String("sha256", "", "optional lowercase SHA-256 hex of quoted slice")
 		hubURLFlag    = fs.String("hub", "", "h8o-hub base URL")
@@ -183,7 +186,7 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 			}
 		}
 	}
-	if strings.TrimSpace(*rangeFlag) != "" || strings.TrimSpace(*shaFlag) != "" {
+	if strings.TrimSpace(*rangeFlag) != "" || strings.TrimSpace(*shaFlag) != "" || strings.TrimSpace(*refFlag) != "" {
 		parts := strings.Split(strings.TrimSpace(*rangeFlag), ":")
 		if len(parts) != 2 {
 			return fmt.Errorf("--range must be formatted as start:end")
@@ -193,8 +196,8 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 		if err1 != nil || err2 != nil {
 			return fmt.Errorf("invalid --range %q", *rangeFlag)
 		}
-		ref := ""
-		if req.InputID != "" {
+		ref := strings.TrimSpace(*refFlag)
+		if ref == "" && req.InputID != "" {
 			ref = "turn/" + req.InputID
 		}
 		req.Quote = &protocol.ContextDecisionQuote{
@@ -203,8 +206,25 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 			SHA256:     strings.TrimSpace(*shaFlag),
 		}
 	}
-	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
-	raw, err := c.doJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(taskID)+"/context/decisions", req)
+
+	var raw []byte
+	var err error
+	envTaskID := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
+	if sock, tok, ok := useDelegateSocket(*hubURLFlag); ok && (envTaskID == "" || envTaskID == taskID) {
+		var payload map[string]any
+		b, mErr := json.Marshal(req)
+		if mErr != nil {
+			return mErr
+		}
+		if uErr := json.Unmarshal(b, &payload); uErr != nil {
+			return uErr
+		}
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "context-decision", payload)
+	} else {
+		c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+		headers := runnerContextDecisionHeaders()
+		raw, err = c.doJSONWithHeaders(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(taskID)+"/context/decisions", req, headers)
+	}
 	if err != nil {
 		return err
 	}
@@ -302,4 +322,33 @@ func runContextWorkingView(ctx context.Context, args []string, stdout, stderr io
 	fmt.Fprintf(stdout, "# Working View (%s | tier=%s | total=%d/%d units | task=%d | subject=%d injected=%v)\n\n%s\n",
 		resp.TaskID, resp.Tier, resp.TotalUnits, resp.MaxUnits, resp.TaskUnits, resp.SubjectUnits, resp.SubjectInjected, resp.Rendered)
 	return nil
+}
+
+// runnerContextDecisionHeaders detects Runner-spawned agent execution env vars
+// (ORBIT_ATTEMPT_ID, ORBIT_RUNNER_SOCK, ORBIT_DELEGATE_TOKEN, ORBIT_TASK_ID, ORBIT_RUNNER_TOKEN,
+// or non-human ORBIT_ACTOR_KIND) and applies downward agent actor scoping so agent CLI
+// calls can never inherit direct human operator ExplicitHumanAction authority.
+func runnerContextDecisionHeaders() map[string]string {
+	attemptID := strings.TrimSpace(os.Getenv("ORBIT_ATTEMPT_ID"))
+	runnerSock := strings.TrimSpace(os.Getenv("ORBIT_RUNNER_SOCK"))
+	delegateTok := strings.TrimSpace(os.Getenv("ORBIT_DELEGATE_TOKEN"))
+	taskID := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
+	runnerTok := strings.TrimSpace(os.Getenv("ORBIT_RUNNER_TOKEN"))
+	actorKind := strings.ToLower(strings.TrimSpace(os.Getenv("ORBIT_ACTOR_KIND")))
+
+	isRunnerAgent := attemptID != "" || runnerSock != "" || delegateTok != "" || taskID != "" || runnerTok != ""
+	if !isRunnerAgent && (actorKind == "" || actorKind == "human") {
+		return nil
+	}
+	headers := map[string]string{}
+	switch actorKind {
+	case "pa", "agent", "system":
+		headers["X-Orbit-Actor-Kind"] = actorKind
+	default:
+		headers["X-Orbit-Actor-Kind"] = string(protocol.ActorAgent)
+	}
+	if attemptID != "" {
+		headers["X-Orbit-Attempt-Id"] = attemptID
+	}
+	return headers
 }

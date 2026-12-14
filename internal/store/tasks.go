@@ -20,9 +20,11 @@ type AttemptRecord struct {
 	WBSessionID                string
 	ProviderSessionID          string
 	SessionCWD                 string
-	SessionLocked              bool
-	SessionLastSyncedAttemptNo int
-	PromptDispatched           bool
+	SessionLocked                bool
+	SessionLastSyncedAttemptNo   int
+	SessionLastSyncedDecisionSeq int64
+	DispatchedDecisionSeq        int64
+	PromptDispatched             bool
 	InputDeliveryID            string
 	TriggerPayloadJSON string
 	DesiredConfig      map[string]string
@@ -1315,7 +1317,9 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 
 	// Atomically consult Hebi8 Fold-Rollover generation state inside this SAME BEGIN IMMEDIATE tx:
 	// ensures no concurrent follow-up/retry/queue-drain can ever reuse a pre-fold session or miss the opening!
-	if p.ProjectID == protocol.PAProjectID {
+	// Leading '/' slash commands (e.g. /compact) MUST NOT trigger or consume the pending fold opening.
+	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(p.Prompt), "/")
+	if p.ProjectID == protocol.PAProjectID && !isSlashPrompt {
 		if isMain, mErr := isHebi8MainTaskTx(ctx, tx, p.TaskID); mErr != nil {
 			return AttemptRecord{}, protocol.EventRecord{}, mErr
 		} else if isMain {
@@ -1324,14 +1328,39 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 				return AttemptRecord{}, protocol.EventRecord{}, stErr
 			}
 			if st.Generation > 0 && st.PendingOpeningGen == st.Generation && nextAttemptNo > st.LastFoldedAttemptNo {
-				var succeededAfter int
-				if err := tx.QueryRowContext(ctx, `
-					SELECT COUNT(*) FROM attempts
+				rows, err := tx.QueryContext(ctx, `
+					SELECT trigger_payload_json FROM attempts
 					WHERE task_id = ? AND attempt_no > ? AND state = 'succeeded'
-				`, p.TaskID, st.LastFoldedAttemptNo).Scan(&succeededAfter); err != nil {
+				`, p.TaskID, st.LastFoldedAttemptNo)
+				if err != nil {
 					return AttemptRecord{}, protocol.EventRecord{}, err
 				}
-				if succeededAfter > 0 {
+				openingDelivered := false
+				for rows.Next() {
+					var tpJSON string
+					if err := rows.Scan(&tpJSON); err != nil {
+						rows.Close()
+						return AttemptRecord{}, protocol.EventRecord{}, err
+					}
+					var tp map[string]any
+					_ = json.Unmarshal([]byte(tpJSON), &tp)
+					if gen, ok := tp["hebi8OpeningGeneration"].(float64); ok && int64(gen) == st.Generation {
+						openingDelivered = true
+						break
+					}
+					if _, hasGen := tp["hebi8OpeningGeneration"]; !hasGen {
+						if pr := strings.TrimSpace(extractFullPromptText(tpJSON)); !strings.HasPrefix(pr, "/") {
+							openingDelivered = true
+							break
+						}
+					}
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return AttemptRecord{}, protocol.EventRecord{}, err
+				}
+				rows.Close()
+				if openingDelivered {
 					st.PendingOpeningGen = 0
 					if err := saveHebi8RolloverStateTx(ctx, tx, st, p.Now); err != nil {
 						return AttemptRecord{}, protocol.EventRecord{}, err
@@ -1400,21 +1429,28 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		`, p.Now, p.Now, p.TaskID); err != nil {
 			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("lock prior agent_sessions for force new session: %w", err)
 		}
-		var maxPrevAttemptNo int
-		if qErr := tx.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(attempt_no), 0)
-			FROM attempts
-			WHERE task_id = ?
-		`, p.TaskID).Scan(&maxPrevAttemptNo); qErr != nil {
-			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("query max attempt_no for delta floor: %w", qErr)
-		}
-		if maxPrevAttemptNo > 0 {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks
-				SET delta_floor_attempt_no = MAX(delta_floor_attempt_no, ?)
+		// Advance tasks.delta_floor_attempt_no ONLY on an explicit user session reset (fork_new_session),
+		// NOT on continuity-preserving fresh-session transitions (:renew, Hebi8 fold opening, or rollover fallback).
+		isContinuityRollover := p.TriggerKind == protocol.TriggerRolloverRenew ||
+			int64Field(p.TriggerPayload, "hebi8OpeningGeneration") > 0 ||
+			strings.TrimSpace(stringField(p.TriggerPayload, "rolloverFallbackHeader")) != ""
+		if !isContinuityRollover {
+			var maxPrevAttemptNo int
+			if qErr := tx.QueryRowContext(ctx, `
+				SELECT COALESCE(MAX(attempt_no), 0)
+				FROM attempts
 				WHERE task_id = ?
-			`, maxPrevAttemptNo, p.TaskID); err != nil {
-				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("advance tasks.delta_floor_attempt_no: %w", err)
+			`, p.TaskID).Scan(&maxPrevAttemptNo); qErr != nil {
+				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("query max attempt_no for delta floor: %w", qErr)
+			}
+			if maxPrevAttemptNo > 0 {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks
+					SET delta_floor_attempt_no = MAX(delta_floor_attempt_no, ?)
+					WHERE task_id = ?
+				`, maxPrevAttemptNo, p.TaskID); err != nil {
+					return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("advance tasks.delta_floor_attempt_no: %w", err)
+				}
 			}
 		}
 	}
@@ -1678,8 +1714,9 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
-	var sessLocked, sessLastSynced sql.NullInt64
+	var sessLocked, sessLastSynced, sessLastDecisionSeq sql.NullInt64
 	var cancelRequested, promptDispatched int
+	var dispatchedDecisionSeq int64
 	var finishedAt sql.NullInt64
 
 	err := tx.QueryRowContext(ctx, `
@@ -1688,11 +1725,11 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.wb_session_id, a.trigger_kind, a.trigger_payload_json, a.worktree_path,
 		       a.input_delivery_id, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
-		       a.last_acked_outbox, a.prompt_dispatched, a.runner_instance_id, a.error_code, a.error_detail,
+		       a.last_acked_outbox, a.prompt_dispatched, a.dispatched_decision_seq, a.runner_instance_id, a.error_code, a.error_detail,
 		       a.started_at, a.finished_at,
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
 		       a.desired_config_json, a.required_resources_json, a.anchor_json,
-		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no,
+		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no, s.last_synced_decision_seq,
 		       t.desired_config_json, t.required_resources
 		FROM attempts a
 		LEFT JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
@@ -1704,11 +1741,11 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&wbSessID, &trigger, &a.TriggerPayloadJSON, &worktree,
 		&inputDlv, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
-		&a.LastAckedOutbox, &promptDispatched, &runnerInst, &errCode, &errDetail,
+		&a.LastAckedOutbox, &promptDispatched, &dispatchedDecisionSeq, &runnerInst, &errCode, &errDetail,
 		&a.StartedAt, &finishedAt,
 		&cancelRequested, &cancelReasonKind, &steerInputID, &hebi8InboxAckJSON,
 		&attCfgJSON, &attReqResJSON, &attAnchorJSON,
-		&provSID, &sessCWD, &sessLocked, &sessLastSynced,
+		&provSID, &sessCWD, &sessLocked, &sessLastSynced, &sessLastDecisionSeq,
 		&taskCfgJSON, &taskReqResJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1795,11 +1832,15 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		a.SessionCWD = sessCWD.String
 	}
 	a.PromptDispatched = promptDispatched != 0
+	a.DispatchedDecisionSeq = dispatchedDecisionSeq
 	if sessLocked.Valid {
 		a.SessionLocked = sessLocked.Int64 != 0
 	}
 	if sessLastSynced.Valid {
 		a.SessionLastSyncedAttemptNo = int(sessLastSynced.Int64)
+	}
+	if sessLastDecisionSeq.Valid {
+		a.SessionLastSyncedDecisionSeq = sessLastDecisionSeq.Int64
 	}
 	a.DesiredConfig = map[string]string{}
 	if attCfgJSON.Valid && attCfgJSON.String != "" {
@@ -2324,9 +2365,10 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 	if att.PromptDispatched && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
-			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
+			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?),
+			    last_synced_decision_seq = MAX(last_synced_decision_seq, ?)
 			WHERE wb_session_id = ?
-		`, att.AttemptNo, att.WBSessionID); err != nil {
+		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
 			return nil, err
 		}
 	}
@@ -2546,9 +2588,10 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 	if deliveredBeforeExpiry && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
-			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?)
+			SET last_synced_attempt_no = MAX(last_synced_attempt_no, ?),
+			    last_synced_decision_seq = MAX(last_synced_decision_seq, ?)
 			WHERE wb_session_id = ?
-		`, att.AttemptNo, att.WBSessionID); err != nil {
+		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
 			return err
 		}
 	}
@@ -2827,6 +2870,18 @@ func (s *Store) TryBindAttemptDispatchedWithInboxAck(
 	attemptID, runnerInstanceID string,
 	hebi8InboxShownSeqs map[string]int64,
 ) (bool, error) {
+	return s.TryBindAttemptDispatchedWithMeta(ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, 0)
+}
+
+// TryBindAttemptDispatchedWithMeta atomically binds runnerInstanceID, persists the exact
+// Hebi8 shown-inbox watermark map (taskId -> shownEventSeq), and records dispatchedDecisionSeq
+// onto attempts BEFORE attempt.dispatch is written to the wire.
+func (s *Store) TryBindAttemptDispatchedWithMeta(
+	ctx context.Context,
+	attemptID, runnerInstanceID string,
+	hebi8InboxShownSeqs map[string]int64,
+	dispatchedDecisionSeq int64,
+) (bool, error) {
 	ackJSON := ""
 	if len(hebi8InboxShownSeqs) > 0 {
 		clean := make(map[string]int64, len(hebi8InboxShownSeqs))
@@ -2848,10 +2903,10 @@ func (s *Store) TryBindAttemptDispatchedWithInboxAck(
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE attempts
-			SET runner_instance_id = ?, hebi8_inbox_ack_json = ?
+			SET runner_instance_id = ?, hebi8_inbox_ack_json = ?, dispatched_decision_seq = ?
 			WHERE attempt_id = ? AND state = 'leased' AND cancel_requested = 0
 			  AND (runner_instance_id IS NULL OR runner_instance_id = '')
-		`, runnerInstanceID, ackJSON, attemptID)
+		`, runnerInstanceID, ackJSON, dispatchedDecisionSeq, attemptID)
 		if err != nil {
 			return err
 		}

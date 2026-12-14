@@ -91,6 +91,7 @@ type TaskRolloverState struct {
 	ActiveNodeID            string                     `json:"activeNodeId"`
 	LastRolloverUsedTokens  int64                      `json:"lastRolloverUsedTokens"`
 	PeakUsedTokens          int64                      `json:"peakUsedTokens"`
+	PeakUsageSessionKey     string                     `json:"peakUsageSessionKey,omitempty"`
 	DegradedByNativeCompact bool                       `json:"degradedByNativeCompact"`
 	ActiveRunID             string                     `json:"activeRunId,omitempty"`
 	ActivePhase             string                     `json:"activePhase,omitempty"`
@@ -218,11 +219,11 @@ func (s *Store) UpdateRolloverConfig(ctx context.Context, patch RolloverConfigPa
 
 func loadTaskRolloverStateTx(ctx context.Context, tx *sql.Tx, taskID string) (TaskRolloverState, error) {
 	st := defaultTaskRolloverState(taskID)
-	var activeNodeID, activeRunID, activePhase, activeAttemptID, pendingSettlementJSON, cancelIntentKind, cancelSteerInputID, pendingJSON, cardJSON, spineJSON string
+	var activeNodeID, peakUsageSessionKey, activeRunID, activePhase, activeAttemptID, pendingSettlementJSON, cancelIntentKind, cancelSteerInputID, pendingJSON, cardJSON, spineJSON string
 	var degradedInt int
 	err := tx.QueryRowContext(ctx, `
 		SELECT generation, active_node_id, last_rollover_used_tokens, peak_used_tokens,
-		       degraded_by_native_compact, active_run_id,
+		       COALESCE(peak_usage_session_key, ''), degraded_by_native_compact, active_run_id,
 		       COALESCE(active_phase, ''), COALESCE(active_attempt_id, ''), COALESCE(pending_settlement_json, ''),
 		       COALESCE(cancel_intent_kind, ''), COALESCE(cancel_steer_input_id, ''),
 		       pending_switch_json, state_card_json, spine_json, last_sealed_attempt_no, updated_at
@@ -230,7 +231,7 @@ func loadTaskRolloverStateTx(ctx context.Context, tx *sql.Tx, taskID string) (Ta
 		WHERE task_id = ?
 	`, taskID).Scan(
 		&st.Generation, &activeNodeID, &st.LastRolloverUsedTokens, &st.PeakUsedTokens,
-		&degradedInt, &activeRunID,
+		&peakUsageSessionKey, &degradedInt, &activeRunID,
 		&activePhase, &activeAttemptID, &pendingSettlementJSON,
 		&cancelIntentKind, &cancelSteerInputID,
 		&pendingJSON, &cardJSON, &spineJSON, &st.LastSealedAttemptNo, &st.UpdatedAt,
@@ -249,6 +250,7 @@ func loadTaskRolloverStateTx(ctx context.Context, tx *sql.Tx, taskID string) (Ta
 	} else {
 		st.ActiveNodeID = protocol.FormatRolloverNodeID(st.Generation)
 	}
+	st.PeakUsageSessionKey = strings.TrimSpace(peakUsageSessionKey)
 	st.DegradedByNativeCompact = degradedInt != 0
 	st.ActiveRunID = strings.TrimSpace(activeRunID)
 	st.ActivePhase = strings.TrimSpace(activePhase)
@@ -347,15 +349,16 @@ func saveTaskRolloverStateTx(ctx context.Context, tx *sql.Tx, st TaskRolloverSta
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO task_rollover_state (
 			task_id, generation, active_node_id, last_rollover_used_tokens, peak_used_tokens,
-			degraded_by_native_compact, active_run_id, active_phase, active_attempt_id,
+			peak_usage_session_key, degraded_by_native_compact, active_run_id, active_phase, active_attempt_id,
 			pending_settlement_json, cancel_intent_kind, cancel_steer_input_id, pending_switch_json,
 			state_card_json, spine_json, last_sealed_attempt_no, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(task_id) DO UPDATE SET
 			generation = excluded.generation,
 			active_node_id = excluded.active_node_id,
 			last_rollover_used_tokens = excluded.last_rollover_used_tokens,
 			peak_used_tokens = excluded.peak_used_tokens,
+			peak_usage_session_key = excluded.peak_usage_session_key,
 			degraded_by_native_compact = excluded.degraded_by_native_compact,
 			active_run_id = excluded.active_run_id,
 			active_phase = excluded.active_phase,
@@ -369,7 +372,7 @@ func saveTaskRolloverStateTx(ctx context.Context, tx *sql.Tx, st TaskRolloverSta
 			last_sealed_attempt_no = excluded.last_sealed_attempt_no,
 			updated_at = excluded.updated_at
 	`, st.TaskID, st.Generation, st.ActiveNodeID, st.LastRolloverUsedTokens, st.PeakUsedTokens,
-		degradedInt, strings.TrimSpace(st.ActiveRunID), strings.TrimSpace(st.ActivePhase), strings.TrimSpace(st.ActiveAttemptID),
+		strings.TrimSpace(st.PeakUsageSessionKey), degradedInt, strings.TrimSpace(st.ActiveRunID), strings.TrimSpace(st.ActivePhase), strings.TrimSpace(st.ActiveAttemptID),
 		pendingSettlementJSON, strings.TrimSpace(st.CancelIntentKind), strings.TrimSpace(st.CancelSteerInputID), pendingJSON,
 		string(cardBytes), string(spineBytes), st.LastSealedAttemptNo, now)
 	return err
@@ -1086,12 +1089,13 @@ type RolloverContextDelivery struct {
 
 // TaskRolloverContextData bundles SQLite timeline facts needed to build bounded rollover handoff briefs.
 type TaskRolloverContextData struct {
-	Task             protocol.TaskSummary
-	State            TaskRolloverState
-	Turns            []RolloverContextTurn
-	LatestDeliveries []RolloverContextDelivery
-	WorktreePath     string
-	MaxAttemptNo     int
+	Task                protocol.TaskSummary
+	DeltaFloorAttemptNo int
+	State               TaskRolloverState
+	Turns               []RolloverContextTurn
+	LatestDeliveries    []RolloverContextDelivery
+	WorktreePath        string
+	MaxAttemptNo        int
 }
 
 // LoadTaskRolloverContext gathers immutable task goal, rollover state, visible turns, and recent deliveries.
@@ -1103,10 +1107,19 @@ func (s *Store) LoadTaskRolloverContext(ctx context.Context, taskID string) (Tas
 			return err
 		}
 		data.Task = task
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(delta_floor_attempt_no, 0) FROM tasks WHERE task_id = ?`, taskID).Scan(&data.DeltaFloorAttemptNo)
 
 		st, err := loadTaskRolloverStateTx(ctx, tx, taskID)
 		if err != nil {
 			return err
+		}
+		if data.DeltaFloorAttemptNo > 0 && st.LastSealedAttemptNo <= data.DeltaFloorAttemptNo {
+			// Pre-reset state card and spine MUST NOT bleed across an explicit session reset floor.
+			st.StateCard = SessionRolloverStateCard{
+				LockedInvariants:     []string{},
+				DecisionsAndDeadEnds: []string{},
+			}
+			st.Spine = []SessionRolloverSpineItem{}
 		}
 		data.State = st
 
@@ -1114,8 +1127,9 @@ func (s *Store) LoadTaskRolloverContext(ctx context.Context, taskID string) (Tas
 			SELECT attempt_id, attempt_no, trigger_kind, state, trigger_payload_json, worktree_path, started_at, finished_at
 			FROM attempts
 			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND (? <= 0 OR attempt_no > ?)
 			ORDER BY attempt_no ASC
-		`, taskID)
+		`, taskID, data.DeltaFloorAttemptNo, data.DeltaFloorAttemptNo)
 		if err != nil {
 			return err
 		}
@@ -1757,6 +1771,8 @@ type StartRolloverRenewParams struct {
 	Anchor                 *protocol.ProjectAnchorConfig
 	AnchorCapability       string
 	LeaseTTLMs             int64
+	HandoffPromptOverride  string
+	FallbackHeaderOverride string
 }
 
 // StartRolloverRenewResult returns the hidden :renew attempt, held PendingInput (if newly inserted),
@@ -2076,9 +2092,29 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 			}
 			anRows.Close()
 
-			prompt := buildAnnotationBatchPrompt(anns, ap.Message)
+			prompt, annHumanSpans := buildAnnotationBatchPromptWithSpans(anns, ap.Message)
+			annActorKind := ap.ActorKind
+			if annActorKind == "" {
+				annActorKind = protocol.ActorHuman
+			}
+			annProv := protocol.InputProvenanceHumanAnnotation
+			if annActorKind != protocol.ActorHuman {
+				annProv = InferInputProvenance(annActorKind, ap.ActorID, protocol.TriggerAnnotationBatch, nil, false, false, false, false)
+				if annProv.IsTrustedHuman() {
+					annProv = protocol.InputProvenanceSystem
+				}
+			}
 			source := protocol.PendingSourceHuman
-			if hasRyugi && !hasDiff {
+			if annActorKind != protocol.ActorHuman {
+				switch annActorKind {
+				case protocol.ActorPA:
+					source = protocol.PendingSourcePA
+				case protocol.ActorAgent:
+					source = protocol.PendingSourceAgent
+				default:
+					source = protocol.PendingSourceSystem
+				}
+			} else if hasRyugi && !hasDiff {
 				source = protocol.PendingSourceRyugi
 			} else if hasDiff {
 				source = protocol.PendingSourceDiffDrawer
@@ -2122,9 +2158,9 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				AnchorCapability:       ap.AnchorCapability,
 				Anchor:                 ap.Anchor,
 				ForceNewSession:        false,
-				ActorKind:              protocol.ActorHuman,
+				ActorKind:              annActorKind,
 				ActorID:                ap.ActorID,
-				InputProvenance:        protocol.InputProvenanceHumanAnnotation,
+				InputProvenance:        annProv,
 			}
 			routeVal, err := marshalPendingInputRoute(annRoute)
 			if err != nil {
@@ -2153,23 +2189,26 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				return err
 			}
 			if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
-				InputID:    heldInputID,
-				TaskID:     p.TaskID,
-				ActorKind:  protocol.ActorHuman,
-				ActorID:    ap.ActorID,
-				Provenance: protocol.InputProvenanceHumanAnnotation,
-				RawBody:    prompt,
-				CreatedAt:  now,
+				InputID:            heldInputID,
+				TaskID:             p.TaskID,
+				ActorKind:          annActorKind,
+				ActorID:            ap.ActorID,
+				Provenance:         annProv,
+				RawBody:            prompt,
+				ExplicitHumanSpans: annHumanSpans,
+				CreatedAt:          now,
 			}); rErr != nil {
 				return rErr
-			} else if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
-				return pErr
+			} else if annActorKind == protocol.ActorHuman && annProv.IsTrustedHuman() && rec.HasVerifiedHuman {
+				if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+					return pErr
+				}
 			}
 			evQ, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + p.TaskID,
 				ProjectID:  projectID,
 				TaskID:     p.TaskID,
-				ActorKind:  protocol.ActorHuman,
+				ActorKind:  annActorKind,
 				ActorID:    ap.ActorID,
 				Kind:       protocol.EventQueueUpdated,
 				Visibility: protocol.VisibilityTimeline,
@@ -2269,6 +2308,19 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 		renewInputDlv := ""
 		if latestDlv.Valid {
 			renewInputDlv = strings.TrimSpace(latestDlv.String)
+		}
+
+		if strings.TrimSpace(p.HandoffPromptOverride) != "" {
+			pending.HandoffPrompt = strings.TrimSpace(p.HandoffPromptOverride)
+			if st.PendingSwitch != nil {
+				st.PendingSwitch.HandoffPrompt = pending.HandoffPrompt
+			}
+		}
+		if strings.TrimSpace(p.FallbackHeaderOverride) != "" {
+			pending.FallbackHeader = strings.TrimSpace(p.FallbackHeaderOverride)
+			if st.PendingSwitch != nil {
+				st.PendingSwitch.FallbackHeader = pending.FallbackHeader
+			}
 		}
 
 		tp := map[string]any{
@@ -2449,6 +2501,7 @@ func (s *Store) CommitRolloverRenewSuccess(
 		st.ActiveNodeID = targetNodeID
 		st.LastRolloverUsedTokens = usedAfterVal
 		st.PeakUsedTokens = usedAfterVal // Hard Trap #6: reset peak to new generation's baseline!
+		st.PeakUsageSessionKey = ""
 		st.DegradedByNativeCompact = false
 		st.ActiveRunID = ""
 		st.ActivePhase = RolloverPhaseNone

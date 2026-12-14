@@ -283,6 +283,22 @@ func (s *Store) EnqueuePendingInput(
 	payload map[string]any,
 	actorID string,
 ) (protocol.PendingInput, *protocol.EventRecord, error) {
+	return s.EnqueuePendingInputWithActor(ctx, taskID, kind, source, body, payload, protocol.ActorHuman, actorID)
+}
+
+// EnqueuePendingInputWithActor enforces Hub-authenticated actorKind so non-human callers
+// (PA, agent, runner, system, schedule) can NEVER stamp human_direct/trusted=true or
+// promote a worker task to interactive, even if source is omitted or spoofed.
+func (s *Store) EnqueuePendingInputWithActor(
+	ctx context.Context,
+	taskID string,
+	kind protocol.PendingInputKind,
+	source protocol.PendingInputSource,
+	body string,
+	payload map[string]any,
+	actorKind protocol.ActorKind,
+	actorID string,
+) (protocol.PendingInput, *protocol.EventRecord, error) {
 	var out protocol.PendingInput
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
@@ -292,6 +308,26 @@ func (s *Store) EnqueuePendingInput(
 	if !kind.IsValid() {
 		return out, nil, fmt.Errorf("%w: invalid pending input kind %q", ErrInvalidInput, kind)
 	}
+	if actorKind == "" {
+		actorKind = protocol.ActorHuman
+	}
+	// Authenticated non-human actor takes precedence over omitted or spoofed human source.
+	if actorKind != protocol.ActorHuman {
+		switch actorKind {
+		case protocol.ActorPA:
+			if source == "" || source == protocol.PendingSourceHuman || source == protocol.PendingSourceDiffDrawer || source == protocol.PendingSourceRyugi {
+				source = protocol.PendingSourcePA
+			}
+		case protocol.ActorAgent:
+			if source == "" || source == protocol.PendingSourceHuman || source == protocol.PendingSourceDiffDrawer || source == protocol.PendingSourceRyugi {
+				source = protocol.PendingSourceAgent
+			}
+		default:
+			if source == "" || source == protocol.PendingSourceHuman || source == protocol.PendingSourceDiffDrawer || source == protocol.PendingSourceRyugi {
+				source = protocol.PendingSourceSystem
+			}
+		}
+	}
 	if source == "" {
 		source = protocol.PendingSourceHuman
 	}
@@ -300,7 +336,38 @@ func (s *Store) EnqueuePendingInput(
 	}
 	payload = sanitizeUserPendingPayload(payload)
 	if actorID == "" {
-		actorID = "human"
+		actorID = string(actorKind)
+	}
+
+	enqActorKind := actorKind
+	enqProv := protocol.InputProvenanceHumanDirect
+	if actorKind != protocol.ActorHuman {
+		switch actorKind {
+		case protocol.ActorPA:
+			enqProv = protocol.InputProvenancePADispatch
+		case protocol.ActorAgent:
+			enqProv = protocol.InputProvenanceAgentDelegation
+		default:
+			enqProv = InferInputProvenance(actorKind, actorID, protocol.TriggerFollowup, payload, false, false, false, false)
+			if enqProv.IsTrustedHuman() {
+				enqProv = protocol.InputProvenanceSystem
+			}
+		}
+	} else {
+		switch source {
+		case protocol.PendingSourcePA:
+			enqActorKind = protocol.ActorPA
+			enqProv = protocol.InputProvenancePADispatch
+		case protocol.PendingSourceAgent:
+			enqActorKind = protocol.ActorAgent
+			enqProv = protocol.InputProvenanceAgentDelegation
+		case protocol.PendingSourceSystem:
+			enqActorKind = protocol.ActorSystem
+			enqProv = protocol.InputProvenanceSystem
+		case protocol.PendingSourceDiffDrawer, protocol.PendingSourceRyugi:
+			enqActorKind = protocol.ActorHuman
+			enqProv = protocol.InputProvenanceHumanAnnotation
+		}
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -330,36 +397,28 @@ func (s *Store) EnqueuePendingInput(
 		if err != nil {
 			return err
 		}
+		routeVal, err := marshalPendingInputRoute(&PendingInputRoute{
+			ActorKind:       enqActorKind,
+			ActorID:         actorID,
+			InputProvenance: enqProv,
+		})
+		if err != nil {
+			return err
+		}
 
 		inputID := newID("inp")
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO task_pending_inputs (
-				input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-		`, inputID, taskID, projectID, string(kind), string(source), body, string(payloadBytes), nextPos, now, now)
+				input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+		`, inputID, taskID, projectID, string(kind), string(source), body, string(payloadBytes), routeVal, nextPos, now, now)
 		if err != nil {
 			return fmt.Errorf("insert pending input: %w", err)
 		}
-		if source == protocol.PendingSourceHuman {
+		if enqActorKind == protocol.ActorHuman && enqProv.IsTrustedHuman() && source == protocol.PendingSourceHuman {
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 				return err
 			}
-		}
-		enqActorKind := protocol.ActorHuman
-		enqProv := protocol.InputProvenanceHumanDirect
-		switch source {
-		case protocol.PendingSourcePA:
-			enqActorKind = protocol.ActorPA
-			enqProv = protocol.InputProvenancePADispatch
-		case protocol.PendingSourceAgent:
-			enqActorKind = protocol.ActorAgent
-			enqProv = protocol.InputProvenanceAgentDelegation
-		case protocol.PendingSourceSystem:
-			enqActorKind = protocol.ActorSystem
-			enqProv = protocol.InputProvenanceSystem
-		case protocol.PendingSourceDiffDrawer, protocol.PendingSourceRyugi:
-			enqActorKind = protocol.ActorHuman
-			enqProv = protocol.InputProvenanceHumanAnnotation
 		}
 		enqBody := body
 		if rawPrompt, ok := payload["prompt"].(string); ok && strings.TrimSpace(rawPrompt) != "" {
@@ -389,7 +448,7 @@ func (s *Store) EnqueuePendingInput(
 			StreamID:   "task:" + taskID,
 			ProjectID:  projectID,
 			TaskID:     taskID,
-			ActorKind:  protocol.ActorHuman,
+			ActorKind:  enqActorKind,
 			ActorID:    actorID,
 			Kind:       protocol.EventQueueUpdated,
 			Visibility: protocol.VisibilityTimeline,
@@ -424,13 +483,22 @@ func (s *Store) EnqueuePendingInput(
 	return out, emitted, err
 }
 
-// UpdatePendingInput edits the body/payload of a still-queued pending input.
+// UpdatePendingInput edits the body/payload of a still-queued pending input as a human caller.
 func (s *Store) UpdatePendingInput(ctx context.Context, taskID, inputID, body string, payload map[string]any, actorID string) (protocol.PendingInput, *protocol.EventRecord, error) {
+	return s.UpdatePendingInputWithActor(ctx, taskID, inputID, body, payload, protocol.ActorHuman, actorID)
+}
+
+// UpdatePendingInputWithActor edits the body/payload of a still-queued pending input while enforcing
+// the Hub-authenticated actorKind so non-human callers never promote worker -> interactive.
+func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID, body string, payload map[string]any, actorKind protocol.ActorKind, actorID string) (protocol.PendingInput, *protocol.EventRecord, error) {
 	var out protocol.PendingInput
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
+	if actorKind == "" {
+		actorKind = protocol.ActorHuman
+	}
 	if actorID == "" {
-		actorID = "human"
+		actorID = string(actorKind)
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -477,18 +545,20 @@ func (s *Store) UpdatePendingInput(ctx context.Context, taskID, inputID, body st
 				return err
 			}
 		}
-		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
-			return err
-		}
-		if _, err := promoteWorkerToInteractiveTx(ctx, tx, taskID, inputID, now); err != nil {
-			return err
+		if actorKind == protocol.ActorHuman {
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+				return err
+			}
+			if _, err := promoteWorkerToInteractiveTx(ctx, tx, taskID, inputID, now); err != nil {
+				return err
+			}
 		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,
 			ProjectID:  cur.ProjectID,
 			TaskID:     taskID,
-			ActorKind:  protocol.ActorHuman,
+			ActorKind:  actorKind,
 			ActorID:    actorID,
 			Kind:       protocol.EventQueueUpdated,
 			Visibility: protocol.VisibilityTimeline,
@@ -2182,6 +2252,7 @@ type DispatchAnnotationsParams struct {
 	VerifiedSite      bool
 	VerifiedAttemptID string
 	LeaseTTLMs        int64
+	ActorKind         protocol.ActorKind
 	ActorID           string
 }
 
@@ -2200,8 +2271,19 @@ type DispatchAnnotationsResult struct {
 func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsParams) (DispatchAnnotationsResult, error) {
 	var res DispatchAnnotationsResult
 	now := time.Now().UnixMilli()
+	effActorKind := p.ActorKind
+	if effActorKind == "" {
+		effActorKind = protocol.ActorHuman
+	}
 	if p.ActorID == "" {
-		p.ActorID = "human"
+		p.ActorID = string(effActorKind)
+	}
+	annProv := protocol.InputProvenanceHumanAnnotation
+	if effActorKind != protocol.ActorHuman {
+		annProv = InferInputProvenance(effActorKind, p.ActorID, protocol.TriggerAnnotationBatch, nil, false, false, false, false)
+		if annProv.IsTrustedHuman() {
+			annProv = protocol.InputProvenanceSystem
+		}
 	}
 
 	uniqueIDs := dedupeStrings(p.AnnotationIDs)
@@ -2304,9 +2386,18 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 		}
 		anRows.Close()
 
-		prompt := buildAnnotationBatchPrompt(anns, p.Message)
+		prompt, annHumanSpans := buildAnnotationBatchPromptWithSpans(anns, p.Message)
 		source := protocol.PendingSourceHuman
-		if hasRyugi && !hasDiff {
+		if effActorKind != protocol.ActorHuman {
+			switch effActorKind {
+			case protocol.ActorPA:
+				source = protocol.PendingSourcePA
+			case protocol.ActorAgent:
+				source = protocol.PendingSourceAgent
+			default:
+				source = protocol.PendingSourceSystem
+			}
+		} else if hasRyugi && !hasDiff {
 			source = protocol.PendingSourceRyugi
 		} else if hasDiff {
 			source = protocol.PendingSourceDiffDrawer
@@ -2382,9 +2473,9 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			AnchorCapability:       p.AnchorCapability,
 			Anchor:                 p.Anchor,
 			ForceNewSession:        p.ForceNewSession,
-			ActorKind:              protocol.ActorHuman,
+			ActorKind:              effActorKind,
 			ActorID:                p.ActorID,
-			InputProvenance:        protocol.InputProvenanceHumanAnnotation,
+			InputProvenance:        annProv,
 		}
 		annRouteVal, err := marshalPendingInputRoute(annRoute)
 		if err != nil {
@@ -2451,7 +2542,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 				StreamID:   "task:" + p.TaskID,
 				ProjectID:  projectID,
 				TaskID:     p.TaskID,
-				ActorKind:  protocol.ActorHuman,
+				ActorKind:  effActorKind,
 				ActorID:    p.ActorID,
 				Kind:       protocol.EventQueueUpdated,
 				Visibility: protocol.VisibilityTimeline,
@@ -2467,21 +2558,26 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 				return err
 			}
 			res.Events = append(res.Events, ev)
-			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
-				return err
+			if effActorKind == protocol.ActorHuman {
+				if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+					return err
+				}
 			}
 			if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
-				InputID:    inputID,
-				TaskID:     p.TaskID,
-				ActorKind:  protocol.ActorHuman,
-				ActorID:    p.ActorID,
-				Provenance: protocol.InputProvenanceHumanAnnotation,
-				RawBody:    prompt,
-				CreatedAt:  now,
+				InputID:            inputID,
+				TaskID:             p.TaskID,
+				ActorKind:          effActorKind,
+				ActorID:            p.ActorID,
+				Provenance:         annProv,
+				RawBody:            prompt,
+				ExplicitHumanSpans: annHumanSpans,
+				CreatedAt:          now,
 			}); rErr != nil {
 				return rErr
-			} else if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
-				return pErr
+			} else if effActorKind == protocol.ActorHuman && annProv.IsTrustedHuman() && rec.HasVerifiedHuman {
+				if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+					return pErr
+				}
 			}
 			res.PendingInput = &protocol.PendingInput{
 				InputID:   inputID,
@@ -2527,7 +2623,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			AnchorCapability:  p.AnchorCapability,
 			ForceNewSession:   p.ForceNewSession,
 			LeaseTTLMs:        p.LeaseTTLMs,
-			ActorKind:         protocol.ActorHuman,
+			ActorKind:         effActorKind,
 			ActorID:           p.ActorID,
 			Now:               now,
 		})
@@ -2553,7 +2649,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			ProjectID:  projectID,
 			TaskID:     p.TaskID,
 			AttemptID:  att.AttemptID,
-			ActorKind:  protocol.ActorHuman,
+			ActorKind:  effActorKind,
 			ActorID:    p.ActorID,
 			Kind:       protocol.EventQueueUpdated,
 			Visibility: protocol.VisibilityTimeline,
@@ -2568,21 +2664,26 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 		if err != nil {
 			return err
 		}
-		if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
-			return err
+		if effActorKind == protocol.ActorHuman {
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+				return err
+			}
 		}
 		if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
-			TaskID:     p.TaskID,
-			AttemptID:  att.AttemptID,
-			ActorKind:  protocol.ActorHuman,
-			ActorID:    p.ActorID,
-			Provenance: protocol.InputProvenanceHumanAnnotation,
-			RawBody:    prompt,
-			CreatedAt:  now,
+			TaskID:             p.TaskID,
+			AttemptID:          att.AttemptID,
+			ActorKind:          effActorKind,
+			ActorID:            p.ActorID,
+			Provenance:         annProv,
+			RawBody:            prompt,
+			ExplicitHumanSpans: annHumanSpans,
+			CreatedAt:          now,
 		}); rErr != nil {
 			return rErr
-		} else if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
-			return pErr
+		} else if effActorKind == protocol.ActorHuman && annProv.IsTrustedHuman() && rec.HasVerifiedHuman {
+			if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+				return pErr
+			}
 		}
 
 		res.Attempt = &att
@@ -3207,10 +3308,21 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 }
 
 func buildAnnotationBatchPrompt(anns []protocol.AnnotationView, extraMessage string) string {
+	prompt, _ := buildAnnotationBatchPromptWithSpans(anns, extraMessage)
+	return prompt
+}
+
+func buildAnnotationBatchPromptWithSpans(anns []protocol.AnnotationView, extraMessage string) (string, []byteSpan) {
 	var b strings.Builder
+	var spans []byteSpan
 	b.WriteString("请逐条处理以下审阅批注，并在完成后运行 `h8o deliver --summary \"...\" --final`：\n")
-	if strings.TrimSpace(extraMessage) != "" {
-		b.WriteString("\n补充说明: " + strings.TrimSpace(extraMessage) + "\n")
+	if msg := strings.TrimSpace(extraMessage); msg != "" {
+		b.WriteString("\n补充说明: ")
+		start := b.Len()
+		b.WriteString(msg)
+		end := b.Len()
+		spans = append(spans, byteSpan{start: start, end: end, kind: protocol.InputPartHuman})
+		b.WriteString("\n")
 	}
 	for i, an := range anns {
 		loc := ""
@@ -3219,9 +3331,16 @@ func buildAnnotationBatchPrompt(anns []protocol.AnnotationView, extraMessage str
 		} else if an.Anchor.Artifact != "" {
 			loc = fmt.Sprintf("%s (%s)", an.Anchor.Artifact, an.Anchor.Section)
 		}
-		fmt.Fprintf(&b, "\n%d. [%s] %s\n   批注: %s\n", i+1, an.Source, loc, an.Body)
+		fmt.Fprintf(&b, "\n%d. [%s] %s\n   批注: ", i+1, an.Source, loc)
+		start := b.Len()
+		b.WriteString(an.Body)
+		end := b.Len()
+		if end > start {
+			spans = append(spans, byteSpan{start: start, end: end, kind: protocol.InputPartHuman})
+		}
+		b.WriteString("\n")
 	}
-	return b.String()
+	return b.String(), spans
 }
 
 func dedupeStrings(in []string) []string {

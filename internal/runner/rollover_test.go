@@ -692,3 +692,89 @@ func TestRunnerPrepareWorktreeSourceBranchAdvancesAToBDuringRollover(t *testing.
 		t.Fatalf("dirty wip.txt not preserved after A->B rollover sequence: err=%v content=%q", err, string(b))
 	}
 }
+
+type failingLoadStubDriver struct {
+	*agyYoloStubDriver
+	resumeCalls int
+	loadCalls   int
+}
+
+func (f *failingLoadStubDriver) SupportsResume() bool { return true }
+func (f *failingLoadStubDriver) SupportsLoad() bool   { return true }
+
+func (f *failingLoadStubDriver) ResumeSession(_ context.Context, _ acp.SessionId, _ string) (acp.ResumeSessionResponse, error) {
+	f.resumeCalls++
+	return acp.ResumeSessionResponse{}, errors.New("provider session resume expired")
+}
+
+func (f *failingLoadStubDriver) LoadSession(_ context.Context, _ acp.SessionId, _ string) (acp.LoadSessionResponse, error) {
+	f.loadCalls++
+	return acp.LoadSessionResponse{}, errors.New("provider session evicted")
+}
+
+// R1 #2b: When LoadSession fails and Runner falls back to NewSession, it MUST send
+// FallbackFreshPrompt (the bundled fresh Working View opening) instead of the bare incremental prompt.
+func TestRunnerLoadSessionFallbackUsesFallbackFreshPrompt(t *testing.T) {
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+
+	var gotPrompts []string
+	base := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("mode", catMode, "default", "default", "auto"),
+			},
+			onPrompt: func(_ context.Context, _ acp.SessionId, _, prompt string) (acp.PromptResponse, error) {
+				gotPrompts = append(gotPrompts, prompt)
+				return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+			},
+		},
+	}
+	drv := &failingLoadStubDriver{agyYoloStubDriver: base}
+
+	r, err := New(ctx, Config{
+		MachineID:      "hub-node",
+		DataDir:        t.TempDir(),
+		SocketPath:     "none",
+		MaxLiveWorkers: 2,
+		Drivers:        map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drv},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	workDir := t.TempDir()
+	fallbackPrompt := "<session_recovery_opening task_id=\"tsk_fb\" reason=\"resume_fallback\" view=\"working_view_v1\">\n## 2. Confirmed Active Boundaries & Overrides\n- [restrict · nav] Keep sidebar\n</session_recovery_opening>\n\ncontinue"
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:           "att_fb_load",
+		TaskID:              "tsk_fb",
+		ProjectID:           "demo-folder",
+		WBSessionID:         "ses_fb_load",
+		ProviderSessionID:   "prov_evicted_1",
+		ExpectedSessionCWD:  workDir,
+		IsPlainFolder:       true,
+		Isolation:           protocol.IsolationInPlace,
+		WorktreePath:        workDir,
+		LeaseToken:          "tok_fb_1",
+		Adapter:             protocol.AdapterAgy,
+		Prompt:              "continue",
+		FallbackFreshPrompt: fallbackPrompt,
+		DesiredConfig:       map[string]string{"mode": "default"},
+	})
+	if err := r.WaitAttemptDone(ctx, "att_fb_load"); err != nil {
+		t.Fatalf("WaitAttemptDone: %v", err)
+	}
+	if drv.loadCalls != 1 {
+		t.Fatalf("expected 1 LoadSession attempt before fallback, got %d", drv.loadCalls)
+	}
+	if drv.newSessions != 1 {
+		t.Fatalf("expected 1 fallback NewSession, got %d", drv.newSessions)
+	}
+	if len(gotPrompts) != 1 || !strings.Contains(gotPrompts[0], "<session_recovery_opening") || !strings.Contains(gotPrompts[0], "Keep sidebar") {
+		t.Fatalf("expected LoadSession -> NewSession fallback to send FallbackFreshPrompt, got %+v", gotPrompts)
+	}
+}

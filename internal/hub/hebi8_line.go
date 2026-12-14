@@ -1585,7 +1585,14 @@ func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events 
 // Propagates errors when required committed node summaries or historical turns cannot be read,
 // so a mutilated opening is never silently dispatched.
 func (s *Server) buildHebi8FoldOpeningForAttempt(ctx context.Context, att store.AttemptRecord) (string, bool, error) {
+	return s.buildHebi8FoldOpeningForAttemptWithBudget(ctx, att, WorkingViewMaxTotalUnits)
+}
+
+func (s *Server) buildHebi8FoldOpeningForAttemptWithBudget(ctx context.Context, att store.AttemptRecord, maxEnvelopeUnits int) (string, bool, error) {
 	if att.ProjectID != protocol.PAProjectID {
+		return "", false, nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(att.PromptText), "/") {
 		return "", false, nil
 	}
 	mainTaskID, err := s.store.GetHebi8MainTaskID(ctx)
@@ -1634,7 +1641,7 @@ func (s *Server) buildHebi8FoldOpeningForAttempt(ctx context.Context, att store.
 			return "", false, fmt.Errorf("collect post-fold turns: %w", tErr)
 		}
 		for _, pt := range postFoldDone {
-			if pt.State == protocol.AttemptSucceeded {
+			if pt.State == protocol.AttemptSucceeded && !strings.HasPrefix(strings.TrimSpace(pt.UserPrompt), "/") {
 				return "", false, nil
 			}
 		}
@@ -1667,22 +1674,49 @@ func (s *Server) buildHebi8FoldOpeningForAttempt(ctx context.Context, att store.
 	}
 	s.hebi8Mu.Unlock()
 
+	var deltaFloor int
+	if wsSnap, sErr := s.store.LoadWorkingSetSnapshot(ctx, att.TaskID, att.AttemptID, 0, lastEndNo); sErr == nil {
+		deltaFloor = wsSnap.DeltaFloorAttemptNo
+	}
+	if deltaFloor > 0 {
+		filteredNodes := make([]protocol.Hebi8LineNode, 0, len(nodes))
+		for _, n := range nodes {
+			if n.AttemptRange != nil && n.AttemptRange.EndAttemptNo > 0 && n.AttemptRange.EndAttemptNo <= deltaFloor {
+				continue
+			}
+			filteredNodes = append(filteredNodes, n)
+		}
+		nodes = filteredNodes
+	}
+
+	const openTag = "<hebi8_fold_opening>\n"
+	const closeTag = "\n</hebi8_fold_opening>"
+	if maxEnvelopeUnits <= 0 || maxEnvelopeUnits > WorkingViewMaxTotalUnits {
+		maxEnvelopeUnits = WorkingViewMaxTotalUnits
+	}
+	wvBudget := maxEnvelopeUnits - EstimateContextUnits(openTag) - EstimateContextUnits(closeTag) - 2
+	if wvBudget < 200 {
+		wvBudget = 200
+	}
+
 	wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
 		TaskID:             att.TaskID,
 		TargetAdapter:      att.Adapter,
 		Purpose:            "hebi8_fold",
 		ExcludeAttemptID:   att.AttemptID,
+		MinAttemptNo:       deltaFloor,
 		MaxAttemptNo:       lastEndNo,
 		ExistingPromptText: att.PromptText,
 		Hebi8Nodes:         nodes,
 		Hebi8Summaries:     summaries,
 		Hebi8Pins:          pins,
+		MaxTotalUnits:      wvBudget,
 		Now:                time.Now(),
 	})
 	if wErr != nil {
 		return "", false, fmt.Errorf("assemble hebi8 fold working view: %w", wErr)
 	}
-	opening := "<hebi8_fold_opening>\n" + strings.TrimSpace(wv.Rendered) + "\n</hebi8_fold_opening>"
+	opening := openTag + strings.TrimSpace(wv.Rendered) + closeTag
 	return opening, true, nil
 }
 

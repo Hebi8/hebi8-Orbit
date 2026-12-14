@@ -213,6 +213,7 @@ type AttemptDispatchFrame struct {
 	SystemPromptAppend     string              `json:"systemPromptAppend,omitempty"`
 	InputDelivery          *InputDeliveryRef   `json:"inputDelivery,omitempty"`
 	Prompt                 string              `json:"prompt"`
+	FallbackFreshPrompt    string              `json:"fallbackFreshPrompt,omitempty"`
 	RequiredResources      []string            `json:"requiredResources,omitempty"`
 	SwarmIdleTimeoutMs     int64               `json:"swarmIdleTimeoutMs,omitempty"`
 }
