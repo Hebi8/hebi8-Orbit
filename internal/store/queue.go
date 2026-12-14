@@ -503,10 +503,10 @@ func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		row := tx.QueryRowContext(ctx, `
-			SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at, dispatched_attempt_id
 			FROM task_pending_inputs WHERE input_id = ? AND task_id = ?
 		`, inputID, taskID)
-		cur, err := scanPendingInput(row)
+		cur, routeRaw, err := scanPendingInputWithRoute(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: pending input %s", ErrNotFound, inputID)
 		}
@@ -517,6 +517,9 @@ func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID
 			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
 		}
 
+		origBody := cur.Body
+		origPrompt := stringField(cur.Payload, "prompt")
+
 		merged := cur.Payload
 		if merged == nil {
 			merged = map[string]any{}
@@ -525,23 +528,56 @@ func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID
 		for k, v := range sanitizeUserPendingPayload(payload) {
 			merged[k] = v
 		}
+		textChanged := false
 		if body != "" {
 			cur.Body = body
 			merged["prompt"] = body
+			textChanged = true
+		} else if pStr, ok := merged["prompt"].(string); ok {
+			trimmedPrompt := strings.TrimSpace(pStr)
+			if trimmedPrompt != "" && (trimmedPrompt != origPrompt || trimmedPrompt != origBody) {
+				cur.Body = trimmedPrompt
+				merged["prompt"] = trimmedPrompt
+				textChanged = true
+			}
 		}
 		payloadBytes, err := json.Marshal(merged)
 		if err != nil {
 			return err
 		}
 
+		// If a non-human editor modifies a queued input's text, downgrade source & stored route_json
+		// so ConsumeNextPendingInput and task_context_inputs never retain human_direct / trusted=true!
+		var routeVal any
+		if routeRaw.Valid && strings.TrimSpace(routeRaw.String) != "" {
+			routeVal = routeRaw.String
+		}
+		if textChanged && actorKind != protocol.ActorHuman {
+			if actorKind == protocol.ActorPA {
+				cur.Source = protocol.PendingSourcePA
+			} else {
+				cur.Source = protocol.PendingSourceSystem
+			}
+			rt := parsePendingInputRoute(routeRaw)
+			if rt == nil {
+				rt = &PendingInputRoute{}
+			}
+			rt.ActorKind = actorKind
+			rt.ActorID = actorID
+			rt.InputProvenance = inferQueueEditorProvenance(actorKind, actorID)
+			if rv, mErr := marshalPendingInputRoute(rt); mErr == nil {
+				routeVal = rv
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE task_pending_inputs SET body = ?, payload_json = ?, updated_at = ?
+			UPDATE task_pending_inputs SET source = ?, body = ?, payload_json = ?, route_json = ?, updated_at = ?
 			WHERE input_id = ?
-		`, cur.Body, string(payloadBytes), now, inputID); err != nil {
+		`, string(cur.Source), cur.Body, string(payloadBytes), routeVal, now, inputID); err != nil {
 			return err
 		}
-		if body != "" {
-			if err := updatePendingContextInputTx(ctx, tx, taskID, inputID, cur.Body); err != nil {
+		if textChanged {
+			if err := updatePendingContextInputTx(ctx, tx, taskID, inputID, cur.Body, actorKind, actorID); err != nil {
 				return err
 			}
 		}
@@ -3654,7 +3690,7 @@ func (s *Store) ReplaceDelegatePendingInput(ctx context.Context, guard *RunnerPa
 			return err
 		}
 		if newBody != "" {
-			if err := updatePendingContextInputTx(ctx, tx, targetTaskID, inputID, cur.Body); err != nil {
+			if err := updatePendingContextInputTx(ctx, tx, targetTaskID, inputID, cur.Body, protocol.ActorAgent, actorID); err != nil {
 				return err
 			}
 		}

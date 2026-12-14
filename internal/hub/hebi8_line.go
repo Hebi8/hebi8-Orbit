@@ -1612,6 +1612,7 @@ func (s *Server) buildHebi8FoldOpeningForAttemptWithBudget(ctx context.Context, 
 	// falling back to DB rollover state for legacy attempts.
 	var stampedGen int64
 	var stampedLastEndNo int
+	var forceNewWithoutOpening bool
 	if strings.TrimSpace(att.TriggerPayloadJSON) != "" {
 		var tp map[string]any
 		if json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp) == nil {
@@ -1621,7 +1622,17 @@ func (s *Server) buildHebi8FoldOpeningForAttemptWithBudget(ctx context.Context, 
 			if v, ok := tp["hebi8LastFoldedAttemptNo"].(float64); ok && v > 0 {
 				stampedLastEndNo = int(v)
 			}
+			if fn, ok := tp["forceNewProviderSession"].(bool); ok && fn && stampedGen == 0 {
+				forceNewWithoutOpening = true
+			}
 		}
+	}
+	// Explicit user reset (fork_new_session) or cleared pending opening MUST NEVER inject <hebi8_fold_opening>.
+	if forceNewWithoutOpening {
+		return "", false, nil
+	}
+	if stampedGen == 0 && dbState.Generation > 0 && dbState.PendingOpeningGen == 0 {
+		return "", false, nil
 	}
 
 	lastEndNo := dbState.LastFoldedAttemptNo

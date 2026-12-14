@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   auto_hop_count      INTEGER NOT NULL DEFAULT 0,
   trace_id            TEXT NOT NULL DEFAULT '',
   delta_floor_attempt_no INTEGER NOT NULL DEFAULT 0,
+  delta_floor_event_seq  INTEGER NOT NULL DEFAULT 0,
   root_task_id        TEXT NOT NULL DEFAULT '',
   settle_policy       TEXT NOT NULL DEFAULT '',
   barrier_group       TEXT NOT NULL DEFAULT '',

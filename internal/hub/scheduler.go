@@ -634,9 +634,22 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	hasHebi8Opening := meta.hasHebi8Opening
 	seenPresenceAt := meta.presenceSeenAt
 	hebi8InboxShownSeqs := meta.hebi8InboxShownSeqs
+	// Only advance dispatchedDecisionSeq when this prompt ACTUALLY displays active decisions
+	// (never on leading '/' slash turns or internal :seal turns!).
 	var dispatchedDecisionSeq int64
-	if decResp, dErr := s.store.GetTaskContextDecisions(ctx, att.TaskID); dErr == nil {
-		dispatchedDecisionSeq = latestConfirmedDecisionSeq(decResp)
+	var postResetDecResp protocol.TaskContextDecisionsResponse
+	postResetDecLoaded := false
+	loadPostResetDecisions := func() (protocol.TaskContextDecisionsResponse, int64) {
+		if !postResetDecLoaded {
+			if decResp, dErr := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, att.TaskID, 0); dErr == nil {
+				postResetDecResp = decResp
+				postResetDecLoaded = true
+			}
+		}
+		if !postResetDecLoaded {
+			return protocol.TaskContextDecisionsResponse{}, 0
+		}
+		return postResetDecResp, latestConfirmedDecisionSeq(postResetDecResp)
 	}
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
@@ -685,6 +698,12 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 	}
+	if att.TriggerKind == protocol.TriggerRolloverRenew {
+		if _, latestSeq := loadPostResetDecisions(); latestSeq > dispatchedDecisionSeq {
+			dispatchedDecisionSeq = latestSeq
+		}
+	}
+	rawUserPrompt := prompt
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(prompt), "/")
 	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
@@ -702,6 +721,11 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			hebi8InboxShownSeqs = dec.hebi8InboxShownSeqs
 		}
 	}
+	if hasHebi8Opening {
+		if _, latestSeq := loadPostResetDecisions(); latestSeq > dispatchedDecisionSeq {
+			dispatchedDecisionSeq = latestSeq
+		}
+	}
 	baseDecoratedPrompt := prompt
 	if !att.TriggerKind.IsInternalRollover() &&
 		!isSlashPrompt &&
@@ -711,13 +735,20 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		!hasHebi8Opening &&
 		att.WBSessionID != "" {
 		if att.AttemptNo > 1 {
-			if delta := s.buildCrossAdapterDeltaBlock(ctx, att, prompt+"\n"+proj.SystemPrompt); delta != "" {
+			if delta, syncedSeq := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, prompt+"\n"+proj.SystemPrompt); delta != "" {
 				prompt = delta + "\n\n" + prompt
+				if syncedSeq > dispatchedDecisionSeq {
+					dispatchedDecisionSeq = syncedSeq
+				}
 			}
-		} else if dispatchedDecisionSeq > att.SessionLastSyncedDecisionSeq {
-			if decResp, dErr := s.store.GetTaskContextDecisions(ctx, att.TaskID); dErr == nil {
-				if decBlock, _ := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap); decBlock != "" {
+		} else {
+			decResp, latestSeq := loadPostResetDecisions()
+			if latestSeq > att.SessionLastSyncedDecisionSeq {
+				if decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap); decBlock != "" {
 					prompt = decBlock + "\n\n" + prompt
+					if syncedSeq > dispatchedDecisionSeq {
+						dispatchedDecisionSeq = syncedSeq
+					}
 				}
 			}
 		}
@@ -750,6 +781,9 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 				}
 			}
 		}
+		if _, latestSeq := loadPostResetDecisions(); latestSeq > dispatchedDecisionSeq {
+			dispatchedDecisionSeq = latestSeq
+		}
 		prompt = rolloverFallbackHeader + "\n\n" + prompt
 	}
 
@@ -781,7 +815,9 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 
 	// Bundle a fresh Working View recovery prompt for resumable sessions so if Runner's
-	// ResumeSession/LoadSession fails and falls back to NewSession, it starts with full continuity.
+	// ResumeSession/LoadSession fails and falls back to NewSession, it starts with full continuity
+	// while keeping the total prepended envelope (recovery opening + decorated prefix before rawUserPrompt)
+	// strictly <= WorkingViewMaxTotalUnits (5,000)!
 	fallbackFreshPrompt := ""
 	if provSID != "" &&
 		!att.TriggerKind.IsInternalRollover() &&
@@ -792,16 +828,34 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		att.AttemptNo > 1 {
 		openTag := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"resume_fallback\" view=\"working_view_v1\">\n", att.TaskID)
 		closeTag := "\n</session_recovery_opening>"
-		overhead := EstimateContextUnits(openTag) + EstimateContextUnits(closeTag) + 2
+		overhead := EstimateContextUnits(openTag) + EstimateContextUnits(closeTag) + 4
+		fbTail := baseDecoratedPrompt
+		decoratedPrefixUnits := 0
+		if rawUserPrompt != "" && strings.HasSuffix(baseDecoratedPrompt, rawUserPrompt) {
+			decoratedPrefixUnits = EstimateContextUnits(strings.TrimSuffix(baseDecoratedPrompt, rawUserPrompt))
+		} else if diff := EstimateContextUnits(baseDecoratedPrompt) - EstimateContextUnits(rawUserPrompt); diff > 0 {
+			decoratedPrefixUnits = diff
+		}
+		wvBudget := WorkingViewMaxTotalUnits - overhead - decoratedPrefixUnits
+		if wvBudget < 600 && rawUserPrompt != "" && fbTail != rawUserPrompt {
+			// If decorated prefix alone crowds out Working View below minimum floor, drop redundant
+			// decorated prefix on cold fallback so Working View fits cleanly inside <= 5,000 units.
+			fbTail = rawUserPrompt
+			decoratedPrefixUnits = 0
+			wvBudget = WorkingViewMaxTotalUnits - overhead
+		}
+		if wvBudget < 200 {
+			wvBudget = 200
+		}
 		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
 			TaskID:             att.TaskID,
 			TargetAdapter:      att.Adapter,
 			Purpose:            "session_fallback",
 			ExcludeAttemptID:   att.AttemptID,
-			ExistingPromptText: baseDecoratedPrompt + "\n" + proj.SystemPrompt,
-			MaxTotalUnits:      WorkingViewMaxTotalUnits - overhead,
+			ExistingPromptText: fbTail + "\n" + proj.SystemPrompt,
+			MaxTotalUnits:      wvBudget,
 		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-			fallbackFreshPrompt = openTag + strings.TrimSpace(wv.Rendered) + closeTag + "\n\n" + baseDecoratedPrompt
+			fallbackFreshPrompt = openTag + strings.TrimSpace(wv.Rendered) + closeTag + "\n\n" + fbTail
 		}
 	}
 

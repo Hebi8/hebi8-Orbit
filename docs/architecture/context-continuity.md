@@ -72,8 +72,8 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 **Hub 侧权威门控**（忽略客户端声称的 `authority`）：
 
-1. 携带 `quote` 时，Hub 必须核验 `quote.ref` 严格指向目标 `inputId`（且目标记录已派发不可变，拒绝引用未消费的可变队列项），且规范原始 UTF-8 字节范围 `rangeBytes` 与 `sha256` 严格命中某条 `trusted = true` 的 `human` 分片；校验失败或指向机器回执分片时一律返回 `403 ERR_FORBIDDEN`。
-2. 经鉴权的人类 API/CLI 操作（`ActorHuman`）可直接确立 `confirmed_human`；通过 Runner 代理口（`POST /api/runner/delegate/context-decision`）、Runner Outbox 或携带 Runner/Agent 身份的 CLI 提交的提案若无已校验原话 `quote`，强制降级为 `candidate_unverified`，**不会进入生效规则集**且不可 `release` 已确认规则，仅在工作视图第 5 段作为显式 `[UNVERIFIED GAP · NOT ACTIVE]` 缺口提示。
+1. 携带 `quote` 时，Hub 必须核验非空 `quote.ref` 严格指向目标 `inputId`（且目标记录已派发不可变，拒绝引用未消费的可变队列项；绑定 `inputId` 的决策强制 `effectiveFrom == inputId`），且规范原始 UTF-8 字节范围 `rangeBytes` 与 `sha256` 严格命中某条 `trusted = true` 的 `human` 分片；校验失败或指向机器回执分片时一律返回 `403 ERR_FORBIDDEN`。
+2. 经鉴权的人类 API/CLI 操作（`ActorHuman`）可直接确立 `confirmed_human`；通过 Runner 代理口（`POST /api/runner/delegate/context-decision`）、Runner Outbox 或携带 Runner/Agent 身份的 CLI 提交的提案若无已校验原话 `quote`，强制降级为 `candidate_unverified`，**不会进入生效规则集**且不可 `release` 已确认规则，仅在工作视图第 5 段作为显式 `[UNVERIFIED GAP · NOT ACTIVE]` 缺口提示；已结束 Attempt 的迟到 Outbox 决策帧（`late_arrival`）一律降级为仅审计的 `candidate_unverified`。
 
 ### 4.2 作用域级 `replaces` 净生效解析（`ResolveContextDecisions`）
 
@@ -103,9 +103,9 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 ### 5.2 三条新实例路径共享同一底座
 
-1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 后按实际展示条目 ACK）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`。
-2. **Interactive 会话 `:renew` 与兜底**：在 `:renew` 启动与派发时刻按当前 SQLite 决策与**目标适配器**原生 Hook 去重能力**实时重建** `<session_rollover_handoff ... view="working_view_v1">` 与 `<session_rollover_fallback ... view="working_view_v1">`，全程遵守 `delta_floor_attempt_no`（`/reset` 隔离线）且不做裸字符 XML 截断。
-3. **跨适配器/模型新会话交接与同适配器决策增量**：`buildCrossAdapterDeltaBlock` 在首次开新底层 ACP 会话时调用 `AssembleWorkingView`（严格传递 `/reset` 隔离线）；在复用既有活会话（含同适配器延续）时独立跟踪 `last_synced_decision_seq` 水位、预留独立预算同步 `<active_decisions>`（全部 `release` 时输出显式 `status="empty"` 标记），同时在可恢复派发帧上附带 `fallbackFreshPrompt` 以兜底 Runner `LoadSession -> NewSession` 冷回退。
+1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 输出/终态后按实际展示条目 ACK，排除预热 `acp.usage`）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息，显式 `/reset`（`fork_new_session`）则清空待投递折叠开场并推进 `delta_floor_attempt_no` / `delta_floor_event_seq`；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`。
+2. **Interactive 会话 `:renew` 与兜底**：在 `:renew` 启动与派发时刻按当前 SQLite 决策与**目标适配器**原生 Hook 去重能力**实时重建** `<session_rollover_handoff ... view="working_view_v1">` 与 `<session_rollover_fallback ... view="working_view_v1">`，全程遵守 `delta_floor_attempt_no` / `delta_floor_event_seq`（含空闲期预置决策隔离）且不做裸字符 XML 截断。
+3. **跨适配器/模型新会话交接与同适配器决策增量**：`buildCrossAdapterDeltaBlockWithMeta` 在首次开新底层 ACP 会话时调用 `AssembleWorkingView`（严格传递 `/reset` 隔离线）；在复用既有活会话（含同适配器延续）时独立跟踪 `last_synced_decision_seq` 水位（仅在实际展示决策的回合推进，跳过 `/` 斜杠命令与内部 `:seal`）、预留独立预算同步 `<active_decisions>`（全部 `release` 时输出显式 `status="empty"` 标记），同时在可恢复派发帧上附带含前置装饰块总预算 `<= 5,000` units 的 `fallbackFreshPrompt` 以兜底 Runner `LoadSession -> NewSession` 冷回退。
 
 ---
 

@@ -292,13 +292,22 @@ func applyLateHistoryItemTx(
 			}
 			subPayload := cloneMap(sub.Payload)
 			subPayload["late_arrival"] = true
+			subActorKind := sub.ActorKind
+			if sub.Kind == protocol.EventContextDecision {
+				// Late outbox decision frames from an already-closed attempt are audit-only
+				// and MUST NEVER mutate active confirmed_human rules.
+				subPayload["authority"] = string(protocol.AuthorityCandidateUnverified)
+				if subActorKind == "" || subActorKind == protocol.ActorHuman {
+					subActorKind = protocol.ActorAgent
+				}
+			}
 			ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 				EventID:    subID,
 				StreamID:   "attempt:" + att.AttemptID,
 				ProjectID:  att.ProjectID,
 				TaskID:     att.TaskID,
 				AttemptID:  att.AttemptID,
-				ActorKind:  sub.ActorKind,
+				ActorKind:  subActorKind,
 				ActorID:    sub.ActorID,
 				Kind:       sub.Kind,
 				Visibility: vis,
@@ -360,8 +369,7 @@ func applyActiveOutboxItemTx(
 				sawPromptOutput = true
 			case protocol.EventACPThoughtBatch,
 				protocol.EventACPToolCall,
-				protocol.EventACPToolCallUpdate,
-				protocol.EventACPUsage:
+				protocol.EventACPToolCallUpdate:
 				sawPromptOutput = true
 			}
 			subID := sub.EventID

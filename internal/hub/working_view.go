@@ -98,16 +98,12 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	if snap.DeltaFloorAttemptNo > effMinAttemptNo {
 		effMinAttemptNo = snap.DeltaFloorAttemptNo
 	}
-	decResp, err := s.store.GetTaskContextDecisions(ctx, req.TaskID)
+	decResp, err := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, req.TaskID, effMinAttemptNo)
 	if err != nil {
 		return resp, err
 	}
 	activeDecisions := decResp.ActiveDecisions
 	unverifiedGaps := decResp.UnverifiedGaps
-	if effMinAttemptNo > 0 {
-		activeDecisions = s.store.FilterContextDecisionsAfterResetFloor(ctx, req.TaskID, activeDecisions, effMinAttemptNo)
-		unverifiedGaps = s.store.FilterContextDecisionsAfterResetFloor(ctx, req.TaskID, unverifiedGaps, effMinAttemptNo)
-	}
 	humanSlices, err := s.store.ListTaskVerifiedHumanSlices(ctx, req.TaskID, req.ExcludeAttemptID, effMinAttemptNo, req.MaxAttemptNo, 64)
 	if err != nil {
 		return resp, err
@@ -410,7 +406,7 @@ func buildWorkingViewSec1Focus(
 	return strings.Join(lines, "\n")
 }
 
-func formatConfirmedBoundaryLine(d protocol.ContextDecision) string {
+func boundaryLineParts(d protocol.ContextDecision) (prefix, desc, quoteSuffix, whySuffix, replacesSuffix string) {
 	scopeParts := []string{d.RuleID}
 	if d.Scope.Artifact != "" {
 		scopeParts = append(scopeParts, "artifact="+d.Scope.Artifact)
@@ -418,7 +414,7 @@ func formatConfirmedBoundaryLine(d protocol.ContextDecision) string {
 	if d.Scope.Condition != "" {
 		scopeParts = append(scopeParts, "when="+d.Scope.Condition)
 	}
-	desc := strings.TrimSpace(d.Effect.Summary)
+	desc = strings.TrimSpace(d.Effect.Summary)
 	if desc == "" {
 		var pieces []string
 		if d.Effect.Requirement != "" {
@@ -439,24 +435,90 @@ func formatConfirmedBoundaryLine(d protocol.ContextDecision) string {
 	if desc == "" {
 		desc = string(d.Change)
 	}
-	line := fmt.Sprintf("- [%s · %s] %s", d.Change, strings.Join(scopeParts, " · "), collapseOneLine(desc))
+	desc = collapseOneLine(desc)
+	prefix = fmt.Sprintf("- [%s · %s] ", d.Change, strings.Join(scopeParts, " · "))
 	if d.Quote != nil && strings.TrimSpace(d.Quote.Excerpt) != "" {
 		excerpt := collapseOneLine(trimStringToUnits(d.Quote.Excerpt, 36, false))
 		if d.InputID != "" {
-			line += fmt.Sprintf(" — [%s]: %q", d.InputID, excerpt)
+			quoteSuffix = fmt.Sprintf(" — [%s]: %q", d.InputID, excerpt)
 		} else {
-			line += fmt.Sprintf(" — quote: %q", excerpt)
+			quoteSuffix = fmt.Sprintf(" — quote: %q", excerpt)
 		}
 	} else if d.InputID != "" {
-		line += fmt.Sprintf(" [ref=%s]", d.InputID)
+		quoteSuffix = fmt.Sprintf(" [ref=%s]", d.InputID)
 	}
 	if d.Effect.Why != "" {
-		line += " (why: " + collapseOneLine(d.Effect.Why) + ")"
+		whySuffix = " (why: " + collapseOneLine(d.Effect.Why) + ")"
 	}
 	if len(d.Replaces) > 0 {
-		line += " [replaces=" + strings.Join(d.Replaces, ",") + "]"
+		replacesSuffix = " [replaces=" + strings.Join(d.Replaces, ",") + "]"
 	}
-	return line
+	return prefix, desc, quoteSuffix, whySuffix, replacesSuffix
+}
+
+func formatConfirmedBoundaryLine(d protocol.ContextDecision) string {
+	prefix, desc, quoteSuffix, whySuffix, replacesSuffix := boundaryLineParts(d)
+	return prefix + desc + quoteSuffix + whySuffix + replacesSuffix
+}
+
+// formatConfirmedBoundaryLineCapped formats a single confirmed boundary line within maxUnits
+// while ALWAYS protecting the verified human quote/inputId suffix, closing prohibitive clauses,
+// and an explicit lookup hint when the summary must be trimmed.
+func formatConfirmedBoundaryLineCapped(d protocol.ContextDecision, maxUnits int, taskID string) string {
+	prefix, desc, quoteSuffix, whySuffix, replacesSuffix := boundaryLineParts(d)
+	full := prefix + desc + quoteSuffix + whySuffix + replacesSuffix
+	if maxUnits <= 0 || EstimateContextUnits(full) <= maxUnits {
+		return full
+	}
+	noWhy := prefix + desc + quoteSuffix + replacesSuffix
+	if EstimateContextUnits(noWhy) <= maxUnits {
+		return noWhy
+	}
+
+	cmdHint := "h8o context decisions"
+	if strings.TrimSpace(taskID) != "" {
+		cmdHint += " " + strings.TrimSpace(taskID)
+	}
+	truncMarker := fmt.Sprintf(" [...run `%s`]", cmdHint)
+
+	// Reserve mandatory prefix + verified quote/inputId suffix + lookup marker first.
+	suffix := truncMarker + quoteSuffix + replacesSuffix
+	if EstimateContextUnits(prefix+suffix)+16 > maxUnits {
+		suffix = truncMarker + quoteSuffix
+	}
+	if EstimateContextUnits(prefix+suffix)+12 > maxUnits && d.Quote != nil && strings.TrimSpace(d.Quote.Excerpt) != "" {
+		shortExcerpt := collapseOneLine(trimStringToUnits(d.Quote.Excerpt, 16, false))
+		if d.InputID != "" {
+			quoteSuffix = fmt.Sprintf(" — [%s]: %q", d.InputID, shortExcerpt)
+		} else {
+			quoteSuffix = fmt.Sprintf(" — quote: %q", shortExcerpt)
+		}
+		suffix = truncMarker + quoteSuffix
+	}
+
+	descBudget := maxUnits - EstimateContextUnits(prefix) - EstimateContextUnits(suffix) - 2
+	if descBudget < 12 {
+		// Ultra-tight budget: still keep prefix + quoteSuffix + truncMarker intact.
+		cand := prefix + strings.TrimSpace(suffix)
+		if EstimateContextUnits(cand) <= maxUnits {
+			return cand
+		}
+		return keepHeadUnits(prefix+quoteSuffix, maxUnits)
+	}
+	trimmedDesc := trimHumanTurnSafely("", desc, descBudget)
+	if trimmedDesc == "" {
+		trimmedDesc = keepTailUnits(desc, descBudget)
+	}
+	cand := prefix + trimmedDesc + suffix
+	for EstimateContextUnits(cand) > maxUnits && descBudget > 10 {
+		descBudget -= 6
+		trimmedDesc = trimHumanTurnSafely("", desc, descBudget)
+		if trimmedDesc == "" {
+			trimmedDesc = keepTailUnits(desc, descBudget)
+		}
+		cand = prefix + trimmedDesc + suffix
+	}
+	return cand
 }
 
 // buildWorkingViewSec2Boundaries renders ONLY Hub-confirmed active decisions (never model-authored
@@ -537,13 +599,14 @@ func buildWorkingViewSec2Boundaries(
 			used += sep + c.units
 			continue
 		}
-		// If even the single newest rule exceeds budgetUnits, trim only that single line safely while reserving warning if needed.
+		// If even the single newest rule exceeds budgetUnits, trim only that single line safely while
+		// preserving the verified human quote/inputId suffix, closing prohibitive clauses, and lookup hint.
 		if len(picked) == 0 {
 			maxOne := budgetUnits - reserve
 			if maxOne < 30 {
 				maxOne = budgetUnits
 			}
-			trimmed := keepHeadUnits(c.line, maxOne)
+			trimmed := formatConfirmedBoundaryLineCapped(c.dec, maxOne, taskID)
 			c.line = trimmed
 			c.units = EstimateContextUnits(trimmed)
 			picked = append(picked, c)
@@ -1134,11 +1197,46 @@ func formatOmissionMarker(startByte, endByte int, inputID string) string {
 	return fmt.Sprintf("[...bytes %d..%d omitted from %s...]", startByte, endByte, strings.TrimSpace(inputID))
 }
 
-// trimHumanTurnSafely trims an oversized human turn to <= maxUnits while NEVER silently
-// prefix-cutting closing corrective/prohibitive clauses:
-//   - Always packs complete sentences from the END backwards first (favoring latest clauses);
-//   - Optionally keeps sentence 0 as opening context when room permits;
-//   - Always inserts an explicit [...bytes X..Y omitted from <inputId>...] marker showing exact omitted byte bounds.
+var humanConstraintCueKeywords = []string{
+	"禁止", "不要", "不得", "不能", "严禁", "切勿", "不准", "不可", "必须", "保留", "但是", "改为", "纠正", "不允许", "除非", "务必",
+	"never", "must not", "do not", "don't", "forbid", "prohibit", "cannot", "can't", "must", "preserve", "however", "except", "only", "unless", "instead",
+}
+
+func hasConstraintOrPolarityCue(sent string) bool {
+	lower := strings.ToLower(sent)
+	for _, kw := range humanConstraintCueKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func renderSelectedSentencesWithMarkers(raw string, sents []sentenceSpan, picked map[int]bool, inputID string) string {
+	var parts []string
+	cursor := 0
+	for i, sp := range sents {
+		if !picked[i] {
+			continue
+		}
+		if sp.startByte > cursor {
+			parts = append(parts, formatOmissionMarker(cursor, sp.startByte, inputID))
+		}
+		parts = append(parts, sp.text)
+		cursor = sp.endByte
+	}
+	if cursor < len(raw) {
+		parts = append(parts, formatOmissionMarker(cursor, len(raw), inputID))
+	}
+	return strings.Join(parts, " ")
+}
+
+// trimHumanTurnSafely trims an oversized human turn to <= maxUnits while NEVER flipping polarity
+// or stitching an isolated earlier permissive sentence across an omitted middle gap:
+//   - Phase 1 reserves budget for the latest corrective/prohibitive/constraint sentences FIRST;
+//   - Phase 2 fills contiguous closing sentences backwards while budget permits, stopping at the
+//     first non-fitting sentence (never jumping across an omitted middle gap to re-stitch sents[0]);
+//   - Every omitted byte span is marked with an explicit [...bytes X..Y omitted from <inputId>...].
 func trimHumanTurnSafely(inputID, s string, maxUnits int) string {
 	s = strings.TrimSpace(s)
 	if s == "" || maxUnits <= 0 {
@@ -1150,52 +1248,62 @@ func trimHumanTurnSafely(inputID, s string, maxUnits int) string {
 
 	sents := splitCompleteSentencesWithOffsets(s)
 	if len(sents) > 1 {
-		var suffixPicked []sentenceSpan
-		tailStart := len(sents)
-		markerProbe := formatOmissionMarker(0, len(s), inputID) + " "
-		markerUnits := EstimateContextUnits(markerProbe)
-		used := 0
-		for i := len(sents) - 1; i >= 0; i-- {
-			su := EstimateContextUnits(sents[i].text)
-			extra := 0
-			if len(suffixPicked) > 0 {
-				extra = 1
+		picked := map[int]bool{}
+		// Phase 1: Reserve latest corrective/prohibitive/constraint sentences first.
+		var cueIdxs []int
+		for i, sp := range sents {
+			if hasConstraintOrPolarityCue(sp.text) {
+				cueIdxs = append(cueIdxs, i)
 			}
-			if used+extra+su+markerUnits <= maxUnits {
-				suffixPicked = append(suffixPicked, sents[i])
-				used += extra + su
-				tailStart = i
-			} else {
+		}
+		for ci := len(cueIdxs) - 1; ci >= 0; ci-- {
+			idx := cueIdxs[ci]
+			picked[idx] = true
+			cand := renderSelectedSentencesWithMarkers(s, sents, picked, inputID)
+			if EstimateContextUnits(cand) > maxUnits {
+				delete(picked, idx)
+			}
+		}
+
+		// Phase 2: Pack contiguous closing sentences backwards without jumping over omitted gaps.
+		for i := len(sents) - 1; i >= 0; i-- {
+			if picked[i] {
+				continue
+			}
+			picked[i] = true
+			cand := renderSelectedSentencesWithMarkers(s, sents, picked, inputID)
+			if EstimateContextUnits(cand) > maxUnits {
+				delete(picked, i)
 				break
 			}
 		}
-		if len(suffixPicked) > 0 {
-			for i, j := 0, len(suffixPicked)-1; i < j; i, j = i+1, j-1 {
-				suffixPicked[i], suffixPicked[j] = suffixPicked[j], suffixPicked[i]
+
+		if len(picked) > 0 {
+			res := renderSelectedSentencesWithMarkers(s, sents, picked, inputID)
+			if EstimateContextUnits(res) <= maxUnits {
+				return res
 			}
-			tailTexts := make([]string, len(suffixPicked))
-			for i, sp := range suffixPicked {
-				tailTexts[i] = sp.text
+		}
+
+		// If the single newest corrective/prohibitive sentence alone exceeds maxUnits,
+		// trim THAT sentence with exact byte-range markers rather than falling back to unrelated filler.
+		if len(cueIdxs) > 0 {
+			sp := sents[cueIdxs[len(cueIdxs)-1]]
+			prefixMarker := ""
+			if sp.startByte > 0 {
+				prefixMarker = formatOmissionMarker(0, sp.startByte, inputID) + " "
 			}
-			tailJoined := strings.Join(tailTexts, " ")
-			if tailStart == 0 {
-				if EstimateContextUnits(tailJoined) <= maxUnits {
-					return tailJoined
-				}
+			suffixMarker := ""
+			if sp.endByte < len(s) {
+				suffixMarker = " " + formatOmissionMarker(sp.endByte, len(s), inputID)
 			}
-			// Try keeping sentence 0 + explicit middle omission marker + closing sentences.
-			if tailStart > 1 {
-				midMarker := formatOmissionMarker(sents[0].endByte, sents[tailStart].startByte, inputID)
-				cand := sents[0].text + " " + midMarker + " " + tailJoined
+			avail := maxUnits - EstimateContextUnits(prefixMarker) - EstimateContextUnits(suffixMarker) - 2
+			if avail >= 16 {
+				trimmedCue := keepTailUnitsWithMarker(inputID, sp.text, avail)
+				cand := prefixMarker + trimmedCue + suffixMarker
 				if EstimateContextUnits(cand) <= maxUnits {
 					return cand
 				}
-			}
-			// Otherwise keep explicit leading omission marker + closing sentences.
-			leadMarker := formatOmissionMarker(0, sents[tailStart].startByte, inputID)
-			cand2 := leadMarker + " " + tailJoined
-			if EstimateContextUnits(cand2) <= maxUnits {
-				return cand2
 			}
 		}
 	}

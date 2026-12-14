@@ -1140,20 +1140,52 @@ func recordContextInputTx(ctx context.Context, tx *sql.Tx, p recordContextInputT
 	}, nil
 }
 
-func updatePendingContextInputTx(ctx context.Context, tx *sql.Tx, taskID, inputID, newBody string) error {
-	var actorKind, prov string
+func inferQueueEditorProvenance(actorKind protocol.ActorKind, actorID string) protocol.InputProvenanceKind {
+	switch actorKind {
+	case protocol.ActorHuman:
+		return protocol.InputProvenanceHumanDirect
+	case protocol.ActorPA:
+		return protocol.InputProvenancePADispatch
+	case protocol.ActorAgent:
+		return protocol.InputProvenanceAgentDelegation
+	default:
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(actorID)), "schedule") {
+			return protocol.InputProvenanceScheduleTrigger
+		}
+		return protocol.InputProvenanceSystem
+	}
+}
+
+func updatePendingContextInputTx(ctx context.Context, tx *sql.Tx, taskID, inputID, newBody string, editorActorKind protocol.ActorKind, editorActorID string) error {
+	var origActorKind, origActorID, origProv string
 	err := tx.QueryRowContext(ctx, `
-		SELECT actor_kind, provenance
+		SELECT actor_kind, actor_id, provenance
 		FROM task_context_inputs
 		WHERE task_id = ? AND input_id = ? AND attempt_id = ''
-	`, taskID, inputID).Scan(&actorKind, &prov)
+	`, taskID, inputID).Scan(&origActorKind, &origActorID, &origProv)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	parts, hasHuman := SplitContextInputParts(inputID, newBody, protocol.InputProvenanceKind(prov), protocol.ActorKind(actorKind))
+	if editorActorKind == "" {
+		editorActorKind = protocol.ActorKind(origActorKind)
+	}
+	if strings.TrimSpace(editorActorID) == "" {
+		editorActorID = origActorID
+		if strings.TrimSpace(editorActorID) == "" {
+			editorActorID = string(editorActorKind)
+		}
+	}
+	effProv := protocol.InputProvenanceKind(origProv)
+	if editorActorKind != protocol.ActorHuman {
+		// Non-human edit of a queued item MUST overwrite provenance & strip human trust.
+		effProv = inferQueueEditorProvenance(editorActorKind, editorActorID)
+	} else if !effProv.IsTrustedHuman() {
+		effProv = protocol.InputProvenanceHumanDirect
+	}
+	parts, hasHuman := SplitContextInputParts(inputID, newBody, effProv, editorActorKind)
 	partsBytes, err := json.Marshal(parts)
 	if err != nil {
 		return err
@@ -1164,9 +1196,9 @@ func updatePendingContextInputTx(ctx context.Context, tx *sql.Tx, taskID, inputI
 	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE task_context_inputs
-		SET raw_body = ?, raw_sha256 = ?, parts_json = ?, has_verified_human = ?
+		SET actor_kind = ?, actor_id = ?, provenance = ?, raw_body = ?, raw_sha256 = ?, parts_json = ?, has_verified_human = ?
 		WHERE task_id = ? AND input_id = ? AND attempt_id = ''
-	`, newBody, sha256Hex(newBody), string(partsBytes), hasHumanInt, taskID, inputID)
+	`, string(editorActorKind), editorActorID, string(effProv), newBody, sha256Hex(newBody), string(partsBytes), hasHumanInt, taskID, inputID)
 	return err
 }
 
@@ -1655,19 +1687,20 @@ func recordContextDecisionTx(ctx context.Context, tx *sql.Tx, p recordContextDec
 	authority := protocol.AuthorityCandidateUnverified
 
 	if req.Quote != nil {
-		refInputID, refPartHint := parseQuoteRef(req.Quote.Ref)
-		if strings.TrimSpace(req.Quote.Ref) != "" && refInputID == "" {
+		rawRef := strings.TrimSpace(req.Quote.Ref)
+		if rawRef == "" {
+			return dec, ev, false, fmt.Errorf("%w: quote.ref is required when quote is provided", ErrForbidden)
+		}
+		refInputID, refPartHint := parseQuoteRef(rawRef)
+		if refInputID == "" {
 			return dec, ev, false, fmt.Errorf("%w: quote.ref %q must reference a valid inputId", ErrForbidden, req.Quote.Ref)
 		}
-		if inputID != "" && refInputID != "" && refInputID != inputID {
+		if inputID != "" && refInputID != inputID {
 			return dec, ev, false, fmt.Errorf("%w: quote.ref %q references input %q, does not match inputId %q", ErrForbidden, req.Quote.Ref, refInputID, inputID)
 		}
 		qInputID := inputID
 		if qInputID == "" {
 			qInputID = refInputID
-		}
-		if qInputID == "" {
-			return dec, ev, false, fmt.Errorf("%w: quote.ref must reference a valid inputId", ErrInvalidInput)
 		}
 		matchedPart, vq, vErr := verifyHumanQuoteTx(ctx, tx, taskID, qInputID, partID, refPartHint, *req.Quote)
 		if vErr != nil {
@@ -1724,8 +1757,17 @@ func recordContextDecisionTx(ctx context.Context, tx *sql.Tx, p recordContextDec
 	}
 
 	effectiveFrom := strings.TrimSpace(req.EffectiveFrom)
-	if effectiveFrom == "" && inputID != "" {
+	if inputID != "" {
+		if effectiveFrom != "" {
+			parsedEF, _ := parseQuoteRef(effectiveFrom)
+			if parsedEF != inputID {
+				return dec, ev, false, fmt.Errorf("%w: effectiveFrom %q must match verified source input %q", ErrForbidden, effectiveFrom, inputID)
+			}
+		}
 		effectiveFrom = inputID
+	} else if authority != protocol.AuthorityConfirmedHuman {
+		// Unquoted non-human candidates without a verified source input cannot claim synthetic effectiveFrom ordering.
+		effectiveFrom = ""
 	}
 
 	decID := strings.TrimSpace(p.EventID)
@@ -1996,26 +2038,34 @@ type decisionInputOrder struct {
 	AttemptNo      int
 	TurnNo         int
 	AnchorEventSeq int64
+	InputRowID     int64
 	CreatedAt      int64
 }
 
 type decisionEffectiveSortKey struct {
-	AnchorSeq    int64
-	HasNatNum    bool
-	NatPrefix    string
-	NatNum       int64
-	AttemptNo    int
-	TurnNo       int
-	RecordedSeq  int64
-	CreatedAt    int64
-	ID           string
+	AnchorSeq   int64
+	AttemptNo   int
+	TurnNo      int
+	InputRowID  int64
+	NatTieBreak int64
+	RecordedSeq int64
+	CreatedAt   int64
+	ID          string
+	// Temporary metadata used strictly before sorting to normalize synthetic natural-number groups.
+	hasNatNum bool
+	natPrefix string
+	natNum    int64
 }
 
 var effectiveFromNaturalRe = regexp.MustCompile(`^(?:turn/|input/)?([A-Za-z_]*?)(\d+)$`)
 
-func buildDecisionSortKey(d protocol.ContextDecision, inputOrders map[string]decisionInputOrder) decisionEffectiveSortKey {
+func buildDecisionSortKey(d protocol.ContextDecision, idx int, inputOrders map[string]decisionInputOrder) decisionEffectiveSortKey {
+	baseSeq := d.RecordedSeq
+	if baseSeq <= 0 {
+		baseSeq = int64(idx + 1)
+	}
 	k := decisionEffectiveSortKey{
-		AnchorSeq:   d.RecordedSeq,
+		AnchorSeq:   baseSeq,
 		RecordedSeq: d.RecordedSeq,
 		CreatedAt:   d.CreatedAt,
 		ID:          d.ID,
@@ -2032,6 +2082,7 @@ func buildDecisionSortKey(d protocol.ContextDecision, inputOrders map[string]dec
 	if ord, ok := inputOrders[refID]; ok {
 		k.AttemptNo = ord.AttemptNo
 		k.TurnNo = ord.TurnNo
+		k.InputRowID = ord.InputRowID
 		if ord.AnchorEventSeq > 0 {
 			k.AnchorSeq = ord.AnchorEventSeq
 		}
@@ -2041,6 +2092,7 @@ func buildDecisionSortKey(d protocol.ContextDecision, inputOrders map[string]dec
 		if ord, ok := inputOrders[strings.TrimSpace(d.InputID)]; ok {
 			k.AttemptNo = ord.AttemptNo
 			k.TurnNo = ord.TurnNo
+			k.InputRowID = ord.InputRowID
 			if ord.AnchorEventSeq > 0 {
 				k.AnchorSeq = ord.AnchorEventSeq
 			}
@@ -2050,27 +2102,32 @@ func buildDecisionSortKey(d protocol.ContextDecision, inputOrders map[string]dec
 	if ef := strings.TrimSpace(d.EffectiveFrom); ef != "" {
 		if m := effectiveFromNaturalRe.FindStringSubmatch(ef); len(m) == 3 {
 			if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-				k.HasNatNum = true
-				k.NatPrefix = strings.ToLower(m[1])
-				k.NatNum = n
+				k.hasNatNum = true
+				k.natPrefix = strings.ToLower(m[1])
+				k.natNum = n
+				k.NatTieBreak = n
 			}
 		}
 	}
 	return k
 }
 
+// decisionSortKeyLess implements a strictly transitive, unconditional lexicographic strict weak ordering.
 func decisionSortKeyLess(a, b decisionEffectiveSortKey) bool {
-	if a.HasNatNum && b.HasNatNum && a.NatPrefix == b.NatPrefix && a.NatNum != b.NatNum {
-		return a.NatNum < b.NatNum
-	}
 	if a.AnchorSeq != b.AnchorSeq {
 		return a.AnchorSeq < b.AnchorSeq
 	}
-	if a.AttemptNo != b.AttemptNo && a.AttemptNo > 0 && b.AttemptNo > 0 {
+	if a.AttemptNo != b.AttemptNo {
 		return a.AttemptNo < b.AttemptNo
 	}
-	if a.TurnNo != b.TurnNo && a.TurnNo > 0 && b.TurnNo > 0 {
+	if a.TurnNo != b.TurnNo {
 		return a.TurnNo < b.TurnNo
+	}
+	if a.InputRowID != b.InputRowID {
+		return a.InputRowID < b.InputRowID
+	}
+	if a.NatTieBreak != b.NatTieBreak {
+		return a.NatTieBreak < b.NatTieBreak
 	}
 	if a.RecordedSeq != b.RecordedSeq {
 		return a.RecordedSeq < b.RecordedSeq
@@ -2105,10 +2162,45 @@ func resolveContextDecisionsWithOrder(
 		key decisionEffectiveSortKey
 	}
 	ordered := make([]indexedDecision, len(history))
+	prefixGroups := map[string][]int{}
 	for i, d := range history {
+		k := buildDecisionSortKey(d, i, inputOrders)
 		ordered[i] = indexedDecision{
 			dec: d,
-			key: buildDecisionSortKey(d, inputOrders),
+			key: k,
+		}
+		if k.hasNatNum {
+			prefixGroups[k.natPrefix] = append(prefixGroups[k.natPrefix], i)
+		}
+	}
+	// Normalize synthetic natural-number EffectiveFrom groups (e.g. u09, u10) onto the sorted
+	// representative AnchorSeqs of that prefix group before sorting, guaranteeing 100% strict
+	// transitivity even when interleaved with unanchored decisions!
+	for _, idxs := range prefixGroups {
+		minSeqByNum := map[int64]int64{}
+		for _, idx := range idxs {
+			k := ordered[idx].key
+			if prev, exists := minSeqByNum[k.natNum]; !exists || k.AnchorSeq < prev {
+				minSeqByNum[k.natNum] = k.AnchorSeq
+			}
+		}
+		if len(minSeqByNum) <= 1 {
+			continue
+		}
+		nums := make([]int64, 0, len(minSeqByNum))
+		repSeqs := make([]int64, 0, len(minSeqByNum))
+		for num, seq := range minSeqByNum {
+			nums = append(nums, num)
+			repSeqs = append(repSeqs, seq)
+		}
+		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+		sort.Slice(repSeqs, func(i, j int) bool { return repSeqs[i] < repSeqs[j] })
+		mapped := make(map[int64]int64, len(nums))
+		for j, num := range nums {
+			mapped[num] = repSeqs[j]
+		}
+		for _, idx := range idxs {
+			ordered[idx].key.AnchorSeq = mapped[ordered[idx].key.natNum]
 		}
 	}
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -2213,6 +2305,7 @@ func loadTaskDecisionInputOrdersTx(ctx context.Context, tx *sql.Tx, taskID strin
 		         WHEN i.attempt_id != '' THEN COALESCE((SELECT MIN(e.seq) FROM events e WHERE e.task_id = i.task_id AND e.attempt_id = i.attempt_id), 0)
 		         ELSE COALESCE((SELECT MIN(e.seq) FROM events e WHERE e.task_id = i.task_id AND e.kind = 'task.created'), 0)
 		       END,
+		       i.rowid,
 		       i.created_at
 		FROM task_context_inputs i
 		LEFT JOIN attempts a ON a.attempt_id = i.attempt_id
@@ -2227,7 +2320,7 @@ func loadTaskDecisionInputOrdersTx(ctx context.Context, tx *sql.Tx, taskID strin
 	for rows.Next() {
 		var inpID string
 		var ord decisionInputOrder
-		if err := rows.Scan(&inpID, &ord.AttemptNo, &ord.TurnNo, &ord.AnchorEventSeq, &ord.CreatedAt); err != nil {
+		if err := rows.Scan(&inpID, &ord.AttemptNo, &ord.TurnNo, &ord.AnchorEventSeq, &ord.InputRowID, &ord.CreatedAt); err != nil {
 			return nil, err
 		}
 		out[inpID] = ord
@@ -2258,6 +2351,10 @@ func loadTaskContextDecisionsTx(ctx context.Context, tx *sql.Tx, taskID string) 
 		if err := json.Unmarshal([]byte(raw), &dec); err != nil {
 			continue
 		}
+		var lateMeta struct {
+			LateArrival bool `json:"late_arrival"`
+		}
+		_ = json.Unmarshal([]byte(raw), &lateMeta)
 		if dec.ID == "" {
 			dec.ID = eventID
 		}
@@ -2267,16 +2364,116 @@ func loadTaskContextDecisionsTx(ctx context.Context, tx *sql.Tx, taskID string) 
 		if !dec.Authority.IsValid() {
 			dec.Authority = protocol.AuthorityCandidateUnverified
 		}
-		// Defense-in-depth: a non-human decision event without a verified byte-range/sha256 quote
-		// can NEVER be elevated to confirmed_human on read.
+		// Defense-in-depth: late_arrival outbox frames and non-human decisions without a verified
+		// quote can NEVER be elevated to confirmed_human on read.
+		if lateMeta.LateArrival {
+			dec.Authority = protocol.AuthorityCandidateUnverified
+		}
 		if dec.Authority == protocol.AuthorityConfirmedHuman &&
 			protocol.ActorKind(actorKindStr) != protocol.ActorHuman &&
-			(dec.Quote == nil || strings.TrimSpace(dec.Quote.SHA256) == "" || len(dec.Quote.RangeBytes) != 2) {
+			(dec.Quote == nil || strings.TrimSpace(dec.Quote.Ref) == "" || strings.TrimSpace(dec.Quote.SHA256) == "" || len(dec.Quote.RangeBytes) != 2) {
 			dec.Authority = protocol.AuthorityCandidateUnverified
 		}
 		out = append(out, dec)
 	}
 	return out, rows.Err()
+}
+
+func filterDecisionSliceAfterResetFloor(
+	decisions []protocol.ContextDecision,
+	effAttemptFloor int,
+	effEventFloor int64,
+	inputOrders map[string]decisionInputOrder,
+) []protocol.ContextDecision {
+	if (effAttemptFloor <= 0 && effEventFloor <= 0) || len(decisions) == 0 {
+		return decisions
+	}
+	out := make([]protocol.ContextDecision, 0, len(decisions))
+	for _, d := range decisions {
+		if effEventFloor > 0 && d.RecordedSeq > 0 && d.RecordedSeq <= effEventFloor {
+			continue
+		}
+		refID := strings.TrimSpace(d.EffectiveFrom)
+		if refID != "" {
+			if parsed, _ := parseQuoteRef(refID); parsed != "" {
+				refID = parsed
+			}
+		}
+		if refID == "" {
+			refID = strings.TrimSpace(d.InputID)
+		}
+		if ord, ok := inputOrders[refID]; ok {
+			if effAttemptFloor > 0 && ord.AttemptNo > 0 && ord.AttemptNo <= effAttemptFloor {
+				continue
+			}
+			if effEventFloor > 0 && ord.AnchorEventSeq > 0 && ord.AnchorEventSeq <= effEventFloor {
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func loadTaskEffectiveResetFloorTx(ctx context.Context, tx *sql.Tx, taskID string, minAttemptNo int) (int, int64) {
+	var dbAttemptFloor int
+	var dbEventFloor int64
+	_ = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(delta_floor_attempt_no, 0), COALESCE(delta_floor_event_seq, 0)
+		FROM tasks WHERE task_id = ?
+	`, taskID).Scan(&dbAttemptFloor, &dbEventFloor)
+	effAttemptFloor := minAttemptNo
+	if dbAttemptFloor > effAttemptFloor {
+		effAttemptFloor = dbAttemptFloor
+	}
+	effEventFloor := dbEventFloor
+	if effAttemptFloor > 0 {
+		var attFloorSeq int64
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(e.seq), 0)
+			FROM events e
+			JOIN attempts a ON a.attempt_id = e.attempt_id
+			WHERE a.task_id = ? AND a.attempt_no <= ?
+		`, taskID, effAttemptFloor).Scan(&attFloorSeq)
+		if attFloorSeq > effEventFloor {
+			effEventFloor = attFloorSeq
+		}
+	}
+	return effAttemptFloor, effEventFloor
+}
+
+// GetTaskContextDecisionsAfterResetFloor returns the post-reset net-active decisions, unverified gaps,
+// superseded IDs, and post-reset history strictly excluding all decisions at or before the task's
+// delta_floor_attempt_no / delta_floor_event_seq (including idle decisions recorded between attempts).
+func (s *Store) GetTaskContextDecisionsAfterResetFloor(ctx context.Context, taskID string, minAttemptNo int) (protocol.TaskContextDecisionsResponse, error) {
+	var resp protocol.TaskContextDecisionsResponse
+	resp.TaskID = taskID
+	resp.ActiveDecisions = []protocol.ContextDecision{}
+	resp.History = []protocol.ContextDecision{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		cont, err := loadTaskContinuityStateTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		resp.Continuity = cont
+		history, err := loadTaskContextDecisionsTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		inputOrders, err := loadTaskDecisionInputOrdersTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		effAttemptFloor, effEventFloor := loadTaskEffectiveResetFloorTx(ctx, tx, taskID, minAttemptNo)
+		filteredHistory := filterDecisionSliceAfterResetFloor(history, effAttemptFloor, effEventFloor, inputOrders)
+		active, gaps, superseded := resolveContextDecisionsWithOrder(filteredHistory, inputOrders)
+		resp.ActiveDecisions = active
+		resp.UnverifiedGaps = gaps
+		resp.History = filteredHistory
+		resp.SupersededIDs = superseded
+		return nil
+	})
+	return resp, err
 }
 
 // GetTaskContextDecisions returns continuity state, net-active decisions, unverified gaps,
@@ -2311,52 +2508,27 @@ func (s *Store) GetTaskContextDecisions(ctx context.Context, taskID string) (pro
 }
 
 // FilterContextDecisionsAfterResetFloor removes pre-reset decisions anchored strictly at or before
-// minAttemptNo when a session reset floor is active (minAttemptNo > 0), preserving post-reset decisions.
+// the task's effective reset floor (delta_floor_attempt_no / delta_floor_event_seq / minAttemptNo).
 func (s *Store) FilterContextDecisionsAfterResetFloor(
 	ctx context.Context,
 	taskID string,
 	decisions []protocol.ContextDecision,
 	minAttemptNo int,
 ) []protocol.ContextDecision {
-	if minAttemptNo <= 0 || len(decisions) == 0 {
+	if len(decisions) == 0 {
 		return decisions
 	}
-	var floorSeq int64
+	var effAttemptFloor int
+	var effEventFloor int64
 	var inputOrders map[string]decisionInputOrder
 	_ = s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		_ = tx.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(e.seq), 0)
-			FROM events e
-			JOIN attempts a ON a.attempt_id = e.attempt_id
-			WHERE a.task_id = ? AND a.attempt_no <= ?
-		`, taskID, minAttemptNo).Scan(&floorSeq)
-		inputOrders, _ = loadTaskDecisionInputOrdersTx(ctx, tx, taskID)
+		effAttemptFloor, effEventFloor = loadTaskEffectiveResetFloorTx(ctx, tx, taskID, minAttemptNo)
+		if effAttemptFloor > 0 || effEventFloor > 0 {
+			inputOrders, _ = loadTaskDecisionInputOrdersTx(ctx, tx, taskID)
+		}
 		return nil
 	})
-	out := make([]protocol.ContextDecision, 0, len(decisions))
-	for _, d := range decisions {
-		refID := strings.TrimSpace(d.EffectiveFrom)
-		if refID != "" {
-			if parsed, _ := parseQuoteRef(refID); parsed != "" {
-				refID = parsed
-			}
-		}
-		if refID == "" {
-			refID = strings.TrimSpace(d.InputID)
-		}
-		if ord, ok := inputOrders[refID]; ok && ord.AttemptNo > 0 {
-			if ord.AttemptNo <= minAttemptNo {
-				continue
-			}
-			out = append(out, d)
-			continue
-		}
-		if floorSeq > 0 && d.RecordedSeq > 0 && d.RecordedSeq <= floorSeq {
-			continue
-		}
-		out = append(out, d)
-	}
-	return out
+	return filterDecisionSliceAfterResetFloor(decisions, effAttemptFloor, effEventFloor, inputOrders)
 }
 
 // --- Native Compaction Observation Telemetry ---
@@ -2580,6 +2752,7 @@ type WorkingSetOutcome struct {
 type WorkingSetSnapshot struct {
 	Task                   protocol.TaskSummary
 	DeltaFloorAttemptNo    int
+	DeltaFloorEventSeq     int64
 	Continuity             protocol.TaskContinuityView
 	RolloverState          TaskRolloverState
 	Children               []WorkingSetChildItem
@@ -2608,7 +2781,7 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 		}
 		snap.Task = task
 
-		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(delta_floor_attempt_no, 0) FROM tasks WHERE task_id = ?`, taskID).Scan(&snap.DeltaFloorAttemptNo)
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(delta_floor_attempt_no, 0), COALESCE(delta_floor_event_seq, 0) FROM tasks WHERE task_id = ?`, taskID).Scan(&snap.DeltaFloorAttemptNo, &snap.DeltaFloorEventSeq)
 		if snap.DeltaFloorAttemptNo > minAttemptNo {
 			minAttemptNo = snap.DeltaFloorAttemptNo
 		}

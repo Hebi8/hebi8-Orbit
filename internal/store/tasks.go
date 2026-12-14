@@ -1315,11 +1315,19 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		return AttemptRecord{}, protocol.EventRecord{}, err
 	}
 
+	// Capture explicit user session reset (fork_new_session) BEFORE checking Hebi8 pending fold opening,
+	// so an explicit reset never inherits a stale pending fold opening and advances both attempt & event reset floors.
+	wasExplicitReset := p.ForceNewSession &&
+		p.TriggerKind != protocol.TriggerRolloverRenew &&
+		strings.TrimSpace(stringField(p.TriggerPayload, "rolloverFallbackHeader")) == "" &&
+		int64Field(p.TriggerPayload, "hebi8OpeningGeneration") == 0
+
 	// Atomically consult Hebi8 Fold-Rollover generation state inside this SAME BEGIN IMMEDIATE tx:
 	// ensures no concurrent follow-up/retry/queue-drain can ever reuse a pre-fold session or miss the opening!
 	// Leading '/' slash commands (e.g. /compact) MUST NOT trigger or consume the pending fold opening.
+	// Explicit resets (fork_new_session) clear any pending fold opening rather than injecting pre-reset history.
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(p.Prompt), "/")
-	if p.ProjectID == protocol.PAProjectID && !isSlashPrompt {
+	if p.ProjectID == protocol.PAProjectID && (wasExplicitReset || !isSlashPrompt) {
 		if isMain, mErr := isHebi8MainTaskTx(ctx, tx, p.TaskID); mErr != nil {
 			return AttemptRecord{}, protocol.EventRecord{}, mErr
 		} else if isMain {
@@ -1327,7 +1335,14 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			if stErr != nil {
 				return AttemptRecord{}, protocol.EventRecord{}, stErr
 			}
-			if st.Generation > 0 && st.PendingOpeningGen == st.Generation && nextAttemptNo > st.LastFoldedAttemptNo {
+			if wasExplicitReset {
+				if st.PendingOpeningGen > 0 {
+					st.PendingOpeningGen = 0
+					if err := saveHebi8RolloverStateTx(ctx, tx, st, p.Now); err != nil {
+						return AttemptRecord{}, protocol.EventRecord{}, err
+					}
+				}
+			} else if st.Generation > 0 && st.PendingOpeningGen == st.Generation && nextAttemptNo > st.LastFoldedAttemptNo {
 				rows, err := tx.QueryContext(ctx, `
 					SELECT trigger_payload_json FROM attempts
 					WHERE task_id = ? AND attempt_no > ? AND state = 'succeeded'
@@ -1429,12 +1444,11 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		`, p.Now, p.Now, p.TaskID); err != nil {
 			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("lock prior agent_sessions for force new session: %w", err)
 		}
-		// Advance tasks.delta_floor_attempt_no ONLY on an explicit user session reset (fork_new_session),
-		// NOT on continuity-preserving fresh-session transitions (:renew, Hebi8 fold opening, or rollover fallback).
-		isContinuityRollover := p.TriggerKind == protocol.TriggerRolloverRenew ||
-			int64Field(p.TriggerPayload, "hebi8OpeningGeneration") > 0 ||
-			strings.TrimSpace(stringField(p.TriggerPayload, "rolloverFallbackHeader")) != ""
-		if !isContinuityRollover {
+		// Advance tasks.delta_floor_attempt_no & delta_floor_event_seq ONLY on an explicit user session reset
+		// (fork_new_session), NOT on continuity-preserving fresh-session transitions (:renew, Hebi8 fold opening,
+		// or rollover fallback). Covers idle task-level decisions recorded between attempts!
+		if wasExplicitReset {
+			p.TriggerPayload["forceNewProviderSession"] = true
 			var maxPrevAttemptNo int
 			if qErr := tx.QueryRowContext(ctx, `
 				SELECT COALESCE(MAX(attempt_no), 0)
@@ -1443,13 +1457,22 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			`, p.TaskID).Scan(&maxPrevAttemptNo); qErr != nil {
 				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("query max attempt_no for delta floor: %w", qErr)
 			}
-			if maxPrevAttemptNo > 0 {
+			var maxPrevEventSeq int64
+			if qErr := tx.QueryRowContext(ctx, `
+				SELECT COALESCE(MAX(seq), 0)
+				FROM events
+				WHERE task_id = ?
+			`, p.TaskID).Scan(&maxPrevEventSeq); qErr != nil {
+				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("query max event seq for delta floor: %w", qErr)
+			}
+			if maxPrevAttemptNo > 0 || maxPrevEventSeq > 0 {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE tasks
-					SET delta_floor_attempt_no = MAX(delta_floor_attempt_no, ?)
+					SET delta_floor_attempt_no = MAX(delta_floor_attempt_no, ?),
+					    delta_floor_event_seq = MAX(delta_floor_event_seq, ?)
 					WHERE task_id = ?
-				`, maxPrevAttemptNo, p.TaskID); err != nil {
-					return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("advance tasks.delta_floor_attempt_no: %w", err)
+				`, maxPrevAttemptNo, maxPrevEventSeq, p.TaskID); err != nil {
+					return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("advance tasks delta floor: %w", err)
 				}
 			}
 		}

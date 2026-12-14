@@ -668,11 +668,16 @@ func buildActiveDecisionsDeltaBlock(
 // and SessionLastSyncedAttemptNo == 0), it renders the Unified Compact Fresh-Instance Working View
 // (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1">.
 func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord, existingPromptText string) string {
+	delta, _ := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, existingPromptText)
+	return delta
+}
+
+func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att store.AttemptRecord, existingPromptText string) (string, int64) {
 	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)
 	if err != nil {
-		return ""
+		return "", 0
 	}
-	decResp, decErr := s.store.GetTaskContextDecisions(ctx, att.TaskID)
+	decResp, decErr := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, att.TaskID, 0)
 	latestDecSeq := int64(0)
 	if decErr == nil {
 		latestDecSeq = latestConfirmedDecisionSeq(decResp)
@@ -681,10 +686,13 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 
 	if len(turns) == 0 {
 		if !hasDecisionDelta {
-			return ""
+			return "", 0
 		}
-		decBlock, _ := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap)
-		return decBlock
+		decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap)
+		if decBlock == "" {
+			return "", 0
+		}
+		return decBlock, syncedSeq
 	}
 
 	isFreshAdapterHandover := strings.TrimSpace(att.ProviderSessionID) == "" && att.SessionLastSyncedAttemptNo == 0 && att.AttemptNo > 1
@@ -703,16 +711,19 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 			CrossAdapterTurns:  turns,
 			MaxTotalUnits:      WorkingViewMaxTotalUnits - wrapperUnits,
 		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-			return header + strings.TrimSpace(wv.Rendered) + footer
+			return header + strings.TrimSpace(wv.Rendered) + footer, latestDecSeq
 		}
 	}
 
 	// Reserve dedicated budget for <active_decisions> BEFORE packing turn history so heavy
 	// cross-adapter history can never crowd out active confirmed boundaries or release-to-empty markers.
 	decBlock := ""
+	syncedDecSeq := int64(0)
 	if decErr == nil && (len(decResp.ActiveDecisions) > 0 || hasDecisionDelta) {
-		decBlock, _ = buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, 320)
+		var seq int64
+		decBlock, seq = buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, 320)
 		if decBlock != "" {
+			syncedDecSeq = seq
 			decBlock += "\n"
 		}
 	}
@@ -791,5 +802,5 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 		out.WriteString(decBlock)
 	}
 	out.WriteString(footer)
-	return out.String()
+	return out.String(), syncedDecSeq
 }

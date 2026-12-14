@@ -526,6 +526,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "tasks", "delta_floor_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "delta_floor_event_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "tasks", "root_task_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
