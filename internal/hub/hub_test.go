@@ -416,6 +416,19 @@ func TestBlobsStreamingSHA256AndAnnotationsIdempotency(t *testing.T) {
 		t.Fatalf("blob GET mismatch: got %q", string(gotBytes))
 	}
 
+	// The SPA's versioned read shares the immutable file and attachment policy.
+	webGet, err := http.Get(ts.URL + "/api/v1/blobs/" + goodHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webBytes, err := io.ReadAll(webGet.Body)
+	webGet.Body.Close()
+	if err != nil || webGet.StatusCode != http.StatusOK || !bytes.Equal(webBytes, payload) ||
+		webGet.Header.Get("ETag") != getResp.Header.Get("ETag") ||
+		webGet.Header.Get("Content-Disposition") != getResp.Header.Get("Content-Disposition") {
+		t.Fatalf("versioned blob GET mismatch: status=%d err=%v", webGet.StatusCode, err)
+	}
+
 	// 3. Create real git commit, push to bare mirror, call manual-import + create annotation with Idempotency-Key
 	repo := t.TempDir()
 	gitEnv := append(os.Environ(),

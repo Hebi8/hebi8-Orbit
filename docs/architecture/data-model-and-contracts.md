@@ -612,6 +612,7 @@ projects:
 | | `POST /api/pa/reset-session` | 手动换新 PA 会话（保留 `focus_pointers_json`） |
 | **Git & Blob** | `ANY /git/:projectId.git/*` | 受 Runner Token 鉴权的 Git Smart HTTP（开启受控 `http.receivepack` + 裸仓库 `pre-receive` 钩子强校验仅允许创建本次获准 `refs/orbit/deliveries/<deliveryId>`，同 SHA 幂等、异 SHA 冲突） |
 | | `PUT/GET /api/blobs/:sha256` | Content-addressed 大文件上传/下载，写入时强制核对流式 SHA-256 |
+| | `GET /api/v1/blobs/:sha256` | Authenticated client read of the same immutable bytes with attachment disposition, range support and a digest ETag. Runner transfers keep the existing endpoint. |
 | **实时事件流** | `WSS /ws/client?sinceSeq=<snapshotSeq>` | 握手严格校验 `Origin`；回放 `(sinceSeq, replayHeadSeq]` 期间客户端先缓冲实时推送事件，回放结束后按 `seq` 去重有序接续 |
 
 追问被接受时，Hub 在同一写事务内将显式选择的模型、思考档位和普通权限模式合并到任务默认配置。排队输入保留提交时的执行配置，消费旧输入不会覆盖更新的选择。全权模式及其授权标记只属于本次 attempt，后续未指定配置的追问（包括子会话通信）沿用任务上一次的安全配置。

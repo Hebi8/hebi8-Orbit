@@ -502,6 +502,7 @@ func (s *Server) buildRouter() http.Handler {
 	r.Route("/api", func(api chi.Router) {
 		api.Use(s.authMiddleware)
 
+		api.Get("/v1/blobs/{sha256}", s.handleGetBlob)
 		api.Get("/v1/updates/status", s.handleUpdateStatus)
 		api.Post("/v1/updates/check", s.handleUpdateCheck)
 		api.Put("/v1/updates/config", s.handleUpdateConfig)
