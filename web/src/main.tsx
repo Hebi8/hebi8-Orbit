@@ -4,12 +4,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import { detectAndRememberDesktopShell } from './lib/api';
 import { isPreview } from './preview/mode';
-import { applyVisualStyles, applyThemeToDocument, useWorkbenchStore } from './store/useWorkbenchStore';
+import { applyThemeToDocument, useWorkbenchStore } from './store/useWorkbenchStore';
 import './index.css';
 
-const { theme, iconStyle, buttonStyle } = useWorkbenchStore.getState();
+const { theme } = useWorkbenchStore.getState();
 applyThemeToDocument(theme);
-applyVisualStyles(iconStyle, buttonStyle);
 document.documentElement.toggleAttribute('data-desktop', detectAndRememberDesktopShell());
 
 const queryClient = new QueryClient({

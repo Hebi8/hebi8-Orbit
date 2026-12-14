@@ -13,9 +13,6 @@
 .preview-pill svg:first-child { color: var(--tryment-steel); }
 .preview-pill[aria-expanded="false"] svg:last-child { transform: rotate(180deg); }
 .preview-pill:hover { color: var(--fg); }
-[data-btn-style="filament"] .preview-pill {
-  border-color: transparent; background: var(--filament) bottom / 100% 1px no-repeat;
-}
 .preview-sheet {
   width: min(390px, 100%); padding: 12px; border-radius: 14px; max-height: calc(100dvh - 125px);
   overflow: auto; display: grid; gap: 10px; animation: rise .15s ease;

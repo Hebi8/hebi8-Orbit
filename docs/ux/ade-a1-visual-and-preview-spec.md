@@ -7,7 +7,7 @@ A1 is the visual layer for the [v4 workbench](subsession-ux-v4-spec.md). Convers
 - Use `mygo.TitleBarHiddenInset` and the native launch colors `light-dark(#f6f8fb, #10141c)`. In the desktop shell, the sidebar clears the native controls vertically. A collapsed header reserves the actual left inset, with a 76px default. Honor the right inset on platforms with right-side controls. Mark empty chrome as draggable and interactive descendants as non-draggable.
 - Dark paper uses `#10141c` across sidebar and stage, silver text `#e7edf6`, lunar steel `#9ab3d4` and a small corona mark `#cf7d66`. Light paper uses `#f5f7fa`, ink `#131822`, steel `#4f6b8a` and corona `#b8644f`. Use the semantic tokens in `web/src/index.css`.
 - Separate sections with whitespace and 1px fading gradients. Keep the 2.5px urgent-row arc, single trailing status slot, 1.5px communication rails and transparent full-width folder change strip. Floating menus, lightboxes and dialogs use legible raised surfaces. The split composer has one continuous top line across the sash.
-- Settings and the preview switcher share the same controls. `data-icon-style` selects `hairline` (default, 1.35px) or `orbital` (double, single or dotted circles for duty, peer and worker). `data-btn-style` selects `ghost-pill` (default, soft translucent primary) or `filament` (short illuminated baseline). The two preferences and theme persist locally.
+- Controls use soft translucent ghost-pill primaries without harsh solid fills or enclosed box borders. `WorkbenchIcon` renders 1.35px orbital phase glyphs (concentric double ring for active duty, single ring for full peer, dotted ring for worker, open rail for folders, and directional horizon for archive/restore). Settings and the preview switcher share the dark/light palette toggle, persisted locally under `orbit.theme`.
 
 ## Clock and rest
 
@@ -47,7 +47,7 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 
 ## Verification
 
-1. Switch both palettes, icon families and button treatments on real pages. Check hidden-inset clearance, collapsed navigation, mobile tabs, overlays, long titles and narrow columns.
+1. Switch both palettes on real pages and confirm orbital phase glyphs and ghost-pill controls across surfaces. Check hidden-inset clearance, collapsed navigation, mobile tabs, overlays, long titles and narrow columns.
 2. Check status aggregation before and after branch expansion. Open a child full page, switch away and confirm that the branch stays open. With a multiline draft or pending annotation on only one side, both dock top and height differences must be 0px.
 3. Exercise the process disclosure, board mentions, SSH pencil, quota popover, split diff comments, Checkpoint undo and Hebi8 fold. Test the directory picker from home, removal of a last location, duty reordering and two-step worker removal.
 4. Force both orbital states, then test actual cutoff and resume. Verify that media stays visible and drafts reappear. Independently test retries, persistence and recovery on the live transport with isolated test data.

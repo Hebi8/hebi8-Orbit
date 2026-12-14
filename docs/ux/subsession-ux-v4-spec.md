@@ -256,7 +256,7 @@
 
 ## 9. Subsequent interaction requirements
 
-A1 defines current spacing, icon families, control treatments and desktop insets. See the [acceptance checklist](./ade-a1-visual-and-preview-spec.md#verification).
+A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments and desktop insets. See the [acceptance checklist](./ade-a1-visual-and-preview-spec.md#verification).
 
 ### ACP 斜杠命令与显式压缩反馈
 - Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令，按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。

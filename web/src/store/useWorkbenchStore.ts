@@ -13,8 +13,6 @@ import { defaultCurfew, isCurfewActive, orbitPhase, type CurfewCutoff, type Orbi
 import { isPreview, workspaceKey } from '../preview/mode';
 
 export type ThemeMode = 'dark' | 'light';
-export type IconStyle = 'hairline' | 'orbital';
-export type ButtonStyle = 'ghost-pill' | 'filament';
 export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting';
 export type ReviewTab = 'code' | 'art';
 
@@ -46,7 +44,7 @@ export interface HubMigrationNotice {
 }
 
 function storageKey(key: string) {
-  return ['orbit.theme', 'orbit.iconStyle', 'orbit.buttonStyle'].includes(key) ? key : workspaceKey(key);
+  return key === 'orbit.theme' ? key : workspaceKey(key);
 }
 
 function readLS(key: string, fallback: string): string {
@@ -99,15 +97,8 @@ export function applyThemeToDocument(mode: ThemeMode) {
 const initialTheme: ThemeMode = readLS('orbit.theme', 'dark') === 'light' ? 'light' : 'dark';
 const initialCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);
 
-export function applyVisualStyles(iconStyle: IconStyle, buttonStyle: ButtonStyle) {
-  document.documentElement.dataset.iconStyle = iconStyle;
-  document.documentElement.dataset.btnStyle = buttonStyle;
-}
-
 interface WorkbenchState {
   theme: ThemeMode;
-  iconStyle: IconStyle;
-  buttonStyle: ButtonStyle;
   curfewCutoff: CurfewCutoff;
   curfewActive: boolean;
   hubLatency: number | null | undefined;
@@ -139,8 +130,6 @@ interface WorkbenchState {
   toast: ToastState | null;
 
   toggleTheme: () => void;
-  setIconStyle: (style: IconStyle) => void;
-  setButtonStyle: (style: ButtonStyle) => void;
   setCurfewCutoff: (cutoff: CurfewCutoff) => void;
   toggleSidebar: () => void;
   setRightCardOpen: (open: boolean) => void;
@@ -183,8 +172,6 @@ let toastSeq = 0;
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   theme: initialTheme,
-  iconStyle: readLS('orbit.iconStyle', '') === 'orbital' ? 'orbital' : 'hairline',
-  buttonStyle: readLS('orbit.buttonStyle', '') === 'filament' ? 'filament' : 'ghost-pill',
   curfewCutoff: initialCutoff,
   curfewActive: isCurfewActive(initialCutoff),
   hubLatency: undefined,
@@ -223,16 +210,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     writeLS('orbit.theme', next);
     applyThemeToDocument(next);
     set({ theme: next });
-  },
-  setIconStyle: (iconStyle) => {
-    writeLS('orbit.iconStyle', iconStyle);
-    applyVisualStyles(iconStyle, get().buttonStyle);
-    set({ iconStyle });
-  },
-  setButtonStyle: (buttonStyle) => {
-    writeLS('orbit.buttonStyle', buttonStyle);
-    applyVisualStyles(get().iconStyle, buttonStyle);
-    set({ buttonStyle });
   },
   setCurfewCutoff: (curfewCutoff) => {
     writeLS('orbit.curfewCutoff', JSON.stringify(curfewCutoff));

@@ -47,8 +47,8 @@ make check-privacy      # REQUIRED before commit; scans index blobs & untracked 
 - Verify UI changes on the real React pages with `pnpm --dir web dev` and `http://127.0.0.1:5173/?preview=1#/`. Use the fixture routes and acceptance checks in [the A1 specification](docs/ux/ade-a1-visual-and-preview-spec.md).
 - Maintain sanitized in-memory fixtures under `web/src/preview/` alongside UI and API changes. The switcher and fixtures load only for the exact `preview=1` search parameter. Preview must never call a live Hub, a desktop helper, or the managed Ryugi sidecar.
 - Hand-written `.ryugi` artboard synchronization is retired. Keep historical artboards untracked. Ryugi content delivery and review remain supported in the workbench.
-- Use the continuous Lunar Umbra canvas, open fading hairlines, restrained controls, and the date-only TrymenT dial. Keep the hidden-inset desktop drag region clear of native controls and all interactive targets.
-- Exercise both palettes, icon and button choices, roaming, and cross-midnight rest. A disconnected link preserves resolved media. Rest retains drafts and reading access while locking work submissions.
+- Use the continuous Lunar Umbra canvas, open fading hairlines, orbital phase glyphs, soft translucent ghost-pill controls, and the date-only TrymenT dial. Keep the hidden-inset desktop drag region clear of native controls and all interactive targets.
+- Exercise both palettes, roaming, and cross-midnight rest. A disconnected link preserves resolved media. Rest retains drafts and reading access while locking work submissions.
 
 ## Core UI and visual invariants
 

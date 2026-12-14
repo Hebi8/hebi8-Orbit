@@ -4043,25 +4043,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .visual-styles { gap: 5px 10px; }
 }
 
-/* Filament actions illuminate a partial baseline without shifting the hit area. */
-[data-btn-style="filament"] :is(.btn, .ib, .hb, .send, .send-icon-btn, .btn-checkpoint, .seg button,
-    .role-seg button, .nt-tab, .art-filter-btn, .proj-scope-seg button, .arch-drop-btn, .dir-mach-tab,
-    .pair-role-opt, .nt-pop-seg button, .ag-auth-method-btn, .route-banner-link, .h8-prompt-send,
-    .h8-git-exp-btn, .attach-chip, .ref-chip, .turn-ref-pill, .nt-ctx-mach, .nt-src-chip,
-    .rt-pill, .ref-trigger, .tel-btn, .perm-icon-btn, .ov-switcher-btn, .nt-ctx-btn, .ide-main, .ide-drop-btn) {
-  border: 0; border-radius: 0; box-shadow: none; background-color: transparent;
-  background-image: linear-gradient(90deg, var(--tick, var(--line2)), transparent);
-  background-position: 12% bottom; background-size: 46% 1px; background-repeat: no-repeat;
-  transition: background-size var(--motion-fast), color var(--motion-fast);
-}
-[data-btn-style="filament"] :is(.btn.pri, .btn-checkpoint, .send-icon-btn.is-ready, .send-icon-btn.is-queue,
-    .seg button.on, .nt-tab.active, .art-filter-btn.active, .proj-scope-seg button.on, .dir-mach-tab.on, .role-seg button.on) {
-  --tick: var(--tryment-steel); color: var(--accent);
-}
-[data-btn-style="filament"] :is(button, a.btn, .rt-pill):hover:not(:disabled) {
-  --tick: var(--accent); background-size: 86% 1px;
-}
-
 /* Authenticated media stays inside the WebView, including the original-size view. */
 .inline-media-open { max-width: 100%; display: block; cursor: zoom-in; }
 .inline-media-cap .mono { margin-right: auto; }

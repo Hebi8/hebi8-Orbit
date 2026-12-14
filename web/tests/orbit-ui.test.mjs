@@ -3,7 +3,9 @@ import { act, createElement, Fragment } from 'react';
 import { createRoot } from 'react-dom/client';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { DeviceRoleIcon } from '../src/components/DeviceRoleIcon';
 import { TrymentClock } from '../src/components/TrymentClock';
+import { WorkbenchIcon } from '../src/components/WorkbenchIcon';
 import { useCurfew } from '../src/hooks/useCurfew';
 import { api } from '../src/lib/api';
 import { composerDrafts } from '../src/lib/drafts';
@@ -124,4 +126,22 @@ test('one disclosure keeps both intermediate and final prose outside the fold', 
   expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['First paragraph', 'Last paragraph']);
   await act(async () => host.querySelector('.proc-summary').click());
   expect(host.querySelector('.proc-body').textContent).toContain('Run checks');
+});
+
+test('orbital phase glyphs encode machine role, folders and archive actions without object icons', async () => {
+  const base = { status: 'online', transportMode: 'ws', os: 'darwin' };
+  await act(async () => root.render(createElement(Fragment, null,
+    createElement(DeviceRoleIcon, { machine: { ...base, machineId: 'duty', role: 'full' }, isActiveDuty: true, isCurrentDevice: true }),
+    createElement(DeviceRoleIcon, { machine: { ...base, machineId: 'peer', role: 'full' } }),
+    createElement(DeviceRoleIcon, { machine: { ...base, machineId: 'worker', role: 'worker' } }),
+    createElement(WorkbenchIcon, { name: 'Folder', size: 13 }),
+    createElement(WorkbenchIcon, { name: 'Archive', size: 13 }),
+  )));
+  const glyphs = host.querySelectorAll('svg.phase-glyph');
+  expect(glyphs).toHaveLength(5);
+  expect(glyphs[0].querySelectorAll('circle')).toHaveLength(2);
+  expect(glyphs[1].querySelectorAll('circle')).toHaveLength(1);
+  expect(glyphs[2].querySelector('circle').getAttribute('stroke-dasharray')).toBe('1.1 3.18');
+  expect(glyphs[3].querySelector('path').getAttribute('d')).toBe('M2 5v10M6 7h12M6 13h8');
+  expect(glyphs[4].querySelectorAll('path')).toHaveLength(2);
 });

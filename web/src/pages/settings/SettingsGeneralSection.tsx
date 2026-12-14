@@ -137,7 +137,12 @@ export function SettingsGeneralSection({
         <div className="set-row">
           <div className="set-k">界面外观</div>
           <div className="set-v">
-            <VisualStyleControls />
+            <div className="set-inline">
+              <VisualStyleControls />
+              <span className="faint" style={{ fontSize: 11.5 }}>
+                也可通过 ⌘K 随时切换
+              </span>
+            </div>
           </div>
         </div>
 
