@@ -1911,6 +1911,13 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 			delete(userPayload, "busWakeRequeueRemaining")
 			userPayload["prompt"] = fp.Body
 			userPayload["mode"] = fp.Mode
+			followupProv := fp.InputProvenance
+			if !followupProv.IsValid() {
+				followupProv = InferInputProvenance(
+					fp.ActorKind, fp.ActorID, fp.TriggerKind, fp.PayloadExtra,
+					fp.RunnerParentGuard != nil, fp.ChildNotification != nil, fp.ReviewGateStepClear != nil, false,
+				)
+			}
 			queuedRoute := &PendingInputRoute{
 				MachineID:              fp.MachineID,
 				Adapter:                adp,
@@ -1931,6 +1938,7 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				TriggerKind:            fp.TriggerKind,
 				ActorKind:              fp.ActorKind,
 				ActorID:                fp.ActorID,
+				InputProvenance:        followupProv,
 			}
 			routeVal, err := marshalPendingInputRoute(queuedRoute)
 			if err != nil {
@@ -1953,6 +1961,23 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, 1, 'queued', ?, ?)
 			`, heldInputID, p.TaskID, projectID, string(fp.Source), fp.Body, string(payloadBytes), routeVal, now, now); err != nil {
 				return err
+			}
+			if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				InputID:    heldInputID,
+				TaskID:     p.TaskID,
+				ActorKind:  fp.ActorKind,
+				ActorID:    fp.ActorID,
+				Provenance: followupProv,
+				RawBody:    fp.Body,
+				CreatedAt:  now,
+			}); rErr != nil {
+				return rErr
+			} else if fp.ActorKind == protocol.ActorHuman && followupProv.IsTrustedHuman() &&
+				fp.RunnerParentGuard == nil && fp.ChildNotification == nil && fp.ReviewGateStepClear == nil &&
+				(rec.HasVerifiedHuman || (fp.Adapter != "" && fp.Adapter != prevAdp) || (fp.DesiredConfig != nil && (strings.TrimSpace(fp.DesiredConfig["model"]) != "" || strings.TrimSpace(fp.DesiredConfig["effort"]) != ""))) {
+				if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+					return pErr
+				}
 			}
 			evQ, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + p.TaskID,
@@ -2099,6 +2124,7 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				ForceNewSession:        false,
 				ActorKind:              protocol.ActorHuman,
 				ActorID:                ap.ActorID,
+				InputProvenance:        protocol.InputProvenanceHumanAnnotation,
 			}
 			routeVal, err := marshalPendingInputRoute(annRoute)
 			if err != nil {
@@ -2125,6 +2151,19 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				) VALUES (?, ?, ?, 'annotation_batch', ?, ?, ?, ?, 1, 'queued', ?, ?)
 			`, heldInputID, p.TaskID, projectID, string(source), bodySummary, string(payloadBytes), routeVal, now, now); err != nil {
 				return err
+			}
+			if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				InputID:    heldInputID,
+				TaskID:     p.TaskID,
+				ActorKind:  protocol.ActorHuman,
+				ActorID:    ap.ActorID,
+				Provenance: protocol.InputProvenanceHumanAnnotation,
+				RawBody:    prompt,
+				CreatedAt:  now,
+			}); rErr != nil {
+				return rErr
+			} else if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+				return pErr
 			}
 			evQ, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + p.TaskID,

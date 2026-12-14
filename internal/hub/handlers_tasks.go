@@ -406,6 +406,10 @@ func (s *Server) createTaskInternalWithReviewGate(
 		}
 	}
 
+	initProv := store.InferInputProvenance(
+		actorKind, actorID, triggerKind, triggerPayload,
+		runnerGuard != nil, false, reviewGateBind != nil, busWakeReceipt != nil,
+	)
 	res, err := s.store.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:            projectID,
 		ParentTaskID:         strings.TrimSpace(req.ParentTaskID),
@@ -446,6 +450,7 @@ func (s *Server) createTaskInternalWithReviewGate(
 		LeaseTTLMs:           s.leaseTTL.Milliseconds(),
 		ActorID:              actorID,
 		ActorKind:            actorKind,
+		InputProvenance:      initProv,
 		PAIdempotency:        paIdemp,
 		RunnerParentGuard:    runnerGuard,
 		BusWakeReceipt:       busWakeReceipt,
@@ -910,6 +915,10 @@ func (s *Server) followupTaskInternalWithReviewGate(
 		if len(refMetas) > 0 {
 			forkTriggerPayload["refTasks"] = refMetas
 		}
+		forkProv := store.InferInputProvenance(
+			actorKind, actorID, protocol.TriggerFollowup, forkTriggerPayload,
+			runnerGuard != nil, childNotif != nil, reviewGateClear != nil, false,
+		)
 		forkRes, err := s.store.CreateTask(ctx, store.CreateTaskParams{
 			ProjectID:          task.ProjectID,
 			ParentTaskID:       task.TaskID,
@@ -935,6 +944,7 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			LeaseTTLMs:         s.leaseTTL.Milliseconds(),
 			ActorID:            actorID,
 			ActorKind:          actorKind,
+			InputProvenance:    forkProv,
 			PAIdempotency:      paIdemp,
 		})
 		if errors.Is(err, store.ErrPANoSubsessions) {
@@ -1006,6 +1016,10 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			inputDeliveryOverride = strings.TrimSpace(v)
 		}
 	}
+	followupProv := store.InferInputProvenance(
+		actorKind, actorID, triggerKind, effPayloadExtra,
+		runnerGuard != nil, childNotif != nil, reviewGateClear != nil, false,
+	)
 	submitParams := store.SubmitFollowupParams{
 		TaskID:                 taskID,
 		Body:                   req.Message,
@@ -1030,6 +1044,7 @@ func (s *Server) followupTaskInternalWithReviewGate(
 		TriggerKind:            triggerKind,
 		ActorKind:              actorKind,
 		ActorID:                actorID,
+		InputProvenance:        followupProv,
 		PayloadExtra:           effPayloadExtra,
 		PAIdempotency:          paIdemp,
 		ChildNotification:      childNotif,

@@ -475,19 +475,27 @@ machines:
 		t.Fatalf("expected brand-new WBSessionID after fold-rollover, still got %q", f3.WBSessionID)
 	}
 	for _, want := range []string{
-		"<hebi8_fold_opening>",
-		"## 1. 根与身份锚点",
-		"## 2. 折叠的历史",
-		"## 3. 最近的节点树",
-		"## 4. 当前工作区快照",
-		"## 5. 最近的原话",
-		"## 6. 这一次",
+		"<hebi8_fold_opening",
+		"## 1. Current Focus & Immediate Why",
+		"## 2. Confirmed Active Boundaries & Overrides",
+		"## 3. Pure Human Verbatim",
+		"## 4. Live Working Set",
+		"## 5. Recent Outcomes & Evidence Gaps",
+		"## 6. Entrypoints & Conditions",
 		"第一轮：请记录方案 A 为最终路线。",
 		"已确认数据库采用 SQLite WAL 模式。",
 		"第三轮：换代后我们继续拆解上线清单。",
 	} {
 		if !strings.Contains(f3.Prompt, want) {
 			t.Fatalf("expected post-fold turn 3 prompt to contain %q, got:\n%s", want, f3.Prompt)
+		}
+	}
+	if startOpen := strings.Index(f3.Prompt, "<hebi8_fold_opening"); startOpen >= 0 {
+		if endOpen := strings.Index(f3.Prompt, "</hebi8_fold_opening>"); endOpen > startOpen {
+			openingBlk := f3.Prompt[startOpen : endOpen+len("</hebi8_fold_opening>")]
+			if units := hub.EstimateContextUnits(openingBlk); units > hub.WorkingViewMaxTotalUnits+20 {
+				t.Fatalf("expected fold opening within compact working view budget, got %d units", units)
+			}
 		}
 	}
 	if strings.Contains(f3.Prompt, "INTERNAL_THOUGHT_NOISE_SHOULD_NOT_LEAK") {

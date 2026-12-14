@@ -557,10 +557,32 @@ func trimRunesMiddle(s string, limit int) string {
 
 // buildCrossAdapterDeltaBlock formats missed terminal turns produced by other ACP sessions
 // on the same task into a compact <cross_adapter_delta> block strictly bounded to <= 6000 runes.
-func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord) string {
+// When starting a brand-new underlying ACP session on a switched adapter (ProviderSessionID == ""
+// and SessionLastSyncedAttemptNo == 0), it renders the Unified Compact Fresh-Instance Working View
+// (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1"> so fresh adapter handovers
+// share the exact same canonical context view as Hebi8 Fold-Rollover and Session :renew.
+func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord, existingPromptText string) string {
 	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)
 	if err != nil || len(turns) == 0 {
 		return ""
+	}
+
+	isFreshAdapterHandover := strings.TrimSpace(att.ProviderSessionID) == "" && att.SessionLastSyncedAttemptNo == 0 && att.AttemptNo > 1
+	if isFreshAdapterHandover {
+		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
+			TaskID:             att.TaskID,
+			TargetAdapter:      att.Adapter,
+			Purpose:            "cross_adapter_handover",
+			ExcludeAttemptID:   att.AttemptID,
+			MinAttemptNo:       watermark,
+			ExistingPromptText: existingPromptText,
+			CrossAdapterTurns:  turns,
+		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
+			header := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\" view=\"working_view_v1\">\n",
+				att.TaskID, watermark, att.Adapter)
+			footer := "\n</cross_adapter_delta>"
+			return header + strings.TrimSpace(wv.Rendered) + footer
+		}
 	}
 
 	turnBlocks := make([]string, 0, len(turns))
@@ -627,6 +649,15 @@ func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.Atte
 	}
 	for _, blk := range selected {
 		out.WriteString(blk)
+	}
+	if decResp, dErr := s.store.GetTaskContextDecisions(ctx, att.TaskID); dErr == nil && len(decResp.ActiveDecisions) > 0 {
+		decLines := buildWorkingViewSec2Boundaries(decResp.ActiveDecisions, nil)
+		if decLines != "" && decLines != "(none recorded)" {
+			decBlock := "<active_decisions>\n" + trimStringToUnits(decLines, 260, false) + "\n</active_decisions>\n"
+			if len([]rune(out.String()))+len([]rune(decBlock))+len([]rune(footer)) <= maxCrossAdapterDeltaRunes {
+				out.WriteString(decBlock)
+			}
+		}
 	}
 	out.WriteString(footer)
 

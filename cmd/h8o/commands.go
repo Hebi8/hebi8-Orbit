@@ -851,6 +851,8 @@ func runHebi8(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			return runHebi8Pin(ctx, args[1:], stdout, stderr)
 		case "inbox":
 			return runHebi8Inbox(ctx, args[1:], stdout, stderr)
+		case "decisions":
+			return runHebi8Decisions(ctx, args[1:], stdout, stderr)
 		case "line", "tree", "list", "ls":
 			return runHebi8Line(ctx, args[1:], stdout, stderr)
 		case "-h", "--help", "help":
@@ -861,6 +863,7 @@ func runHebi8(ctx context.Context, args []string, stdout, stderr io.Writer) erro
   h8o hebi8 line [--json]
   h8o hebi8 expand <nodeId> [--offset 0] [--limit 20] [--json]
   h8o hebi8 pin <nodeId> [--unpin] [--json]
+  h8o hebi8 decisions [--json]
   h8o hebi8 --brief [--json]`)
 			return nil
 		}

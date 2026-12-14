@@ -610,7 +610,9 @@ const (
 	EventACPUsage                EventKind = "acp.usage"
 	EventACPCommandsUpdate       EventKind = "acp.commands_update"
 	EventACPCompactDone          EventKind = "acp.compact_done"
+	EventACPCompactDetected      EventKind = "acp.compact_detected"
 	EventSessionRollover         EventKind = "session.rollover"
+	EventContextDecision         EventKind = "context.decision"
 	EventPATurn                  EventKind = "pa.turn"
 	EventPAActionExecuted        EventKind = "pa.action_executed"
 	EventPAThreadCreated         EventKind = "pa.thread_created"
@@ -667,7 +669,9 @@ var AllEventKinds = []EventKind{
 	EventACPUsage,
 	EventACPCommandsUpdate,
 	EventACPCompactDone,
+	EventACPCompactDetected,
 	EventSessionRollover,
+	EventContextDecision,
 	EventPATurn,
 	EventPAActionExecuted,
 	EventPAThreadCreated,

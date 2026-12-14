@@ -695,7 +695,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		!hasHebi8Opening &&
 		att.WBSessionID != "" &&
 		att.AttemptNo > 1 {
-		if delta := s.buildCrossAdapterDeltaBlock(ctx, att); delta != "" {
+		if delta := s.buildCrossAdapterDeltaBlock(ctx, att, prompt+"\n"+proj.SystemPrompt); delta != "" {
 			prompt = delta + "\n\n" + prompt
 		}
 	}

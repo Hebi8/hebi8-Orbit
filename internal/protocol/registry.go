@@ -77,6 +77,11 @@ func ExportedEnums() []EnumDef {
 		{Name: "SessionRolloverTrigger", Values: toStrings(AllSessionRolloverTriggers)},
 		{Name: "SessionRolloverStatus", Values: toStrings(AllSessionRolloverStatuses)},
 		{Name: "WorkspacePresenceStatus", Values: toStrings(AllWorkspacePresenceStatuses)},
+		{Name: "ContinuityTier", Values: toStrings(AllContinuityTiers)},
+		{Name: "InputPartKind", Values: toStrings(AllInputPartKinds)},
+		{Name: "InputProvenanceKind", Values: toStrings(AllInputProvenanceKinds)},
+		{Name: "ContextDecisionChange", Values: toStrings(AllContextDecisionChanges)},
+		{Name: "ContextDecisionAuthority", Values: toStrings(AllContextDecisionAuthorities)},
 	}
 }
 
@@ -270,6 +275,19 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(RyugiArtifactContentResponse{}),
 		reflect.TypeOf(WorkspacePresence{}),
 		reflect.TypeOf(UpdateWorkspacePresenceRequest{}),
+		// Context Continuity v1 DTOs
+		reflect.TypeOf(ContextInputPart{}),
+		reflect.TypeOf(ContextInputRecord{}),
+		reflect.TypeOf(ContextDecisionScope{}),
+		reflect.TypeOf(ContextDecisionEffect{}),
+		reflect.TypeOf(ContextDecisionQuote{}),
+		reflect.TypeOf(ContextDecision{}),
+		reflect.TypeOf(RecordContextDecisionRequest{}),
+		reflect.TypeOf(TaskContinuityView{}),
+		reflect.TypeOf(TaskContextDecisionsResponse{}),
+		reflect.TypeOf(TaskContextInputsResponse{}),
+		reflect.TypeOf(WorkingViewSectionMetric{}),
+		reflect.TypeOf(WorkingViewResponse{}),
 		// Runner WS frames
 		reflect.TypeOf(LiveAttemptInfo{}),
 		reflect.TypeOf(HandledApprovalDecision{}),

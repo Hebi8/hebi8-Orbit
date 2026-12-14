@@ -211,6 +211,7 @@ type PendingInputRoute struct {
 	TriggerKind            protocol.TriggerKind          `json:"triggerKind,omitempty"`
 	ActorKind              protocol.ActorKind            `json:"actorKind,omitempty"`
 	ActorID                string                        `json:"actorId,omitempty"`
+	InputProvenance        protocol.InputProvenanceKind  `json:"inputProvenance,omitempty"`
 }
 
 var reservedQueuePayloadKeys = map[string]bool{
@@ -344,6 +345,45 @@ func (s *Store) EnqueuePendingInput(
 				return err
 			}
 		}
+		enqActorKind := protocol.ActorHuman
+		enqProv := protocol.InputProvenanceHumanDirect
+		switch source {
+		case protocol.PendingSourcePA:
+			enqActorKind = protocol.ActorPA
+			enqProv = protocol.InputProvenancePADispatch
+		case protocol.PendingSourceAgent:
+			enqActorKind = protocol.ActorAgent
+			enqProv = protocol.InputProvenanceAgentDelegation
+		case protocol.PendingSourceSystem:
+			enqActorKind = protocol.ActorSystem
+			enqProv = protocol.InputProvenanceSystem
+		case protocol.PendingSourceDiffDrawer, protocol.PendingSourceRyugi:
+			enqActorKind = protocol.ActorHuman
+			enqProv = protocol.InputProvenanceHumanAnnotation
+		}
+		enqBody := body
+		if rawPrompt, ok := payload["prompt"].(string); ok && strings.TrimSpace(rawPrompt) != "" {
+			enqBody = rawPrompt
+		}
+		if strings.TrimSpace(enqBody) != "" {
+			rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				InputID:    inputID,
+				TaskID:     taskID,
+				ActorKind:  enqActorKind,
+				ActorID:    actorID,
+				Provenance: enqProv,
+				RawBody:    enqBody,
+				CreatedAt:  now,
+			})
+			if rErr != nil {
+				return rErr
+			}
+			if enqActorKind == protocol.ActorHuman && enqProv.IsTrustedHuman() && rec.HasVerifiedHuman {
+				if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, taskID, rec.InputID, now); pErr != nil {
+					return pErr
+				}
+			}
+		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,
@@ -432,7 +472,15 @@ func (s *Store) UpdatePendingInput(ctx context.Context, taskID, inputID, body st
 		`, cur.Body, string(payloadBytes), now, inputID); err != nil {
 			return err
 		}
+		if body != "" {
+			if err := updatePendingContextInputTx(ctx, tx, taskID, inputID, cur.Body); err != nil {
+				return err
+			}
+		}
 		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+			return err
+		}
+		if _, err := promoteWorkerToInteractiveTx(ctx, tx, taskID, inputID, now); err != nil {
 			return err
 		}
 
@@ -491,6 +539,9 @@ func (s *Store) DeletePendingInput(ctx context.Context, taskID, inputID, actorID
 			UPDATE task_pending_inputs SET state = 'cancelled', updated_at = ?
 			WHERE input_id = ?
 		`, now, inputID); err != nil {
+			return err
+		}
+		if err := deletePendingContextInputTx(ctx, tx, taskID, inputID); err != nil {
 			return err
 		}
 		if err := settleReviewGateOnWithdrawnInputTx(ctx, tx, taskID, inputID, now); err != nil {
@@ -764,6 +815,7 @@ type SubmitFollowupParams struct {
 	TriggerKind       protocol.TriggerKind
 	ActorKind         protocol.ActorKind
 	ActorID           string
+	InputProvenance   protocol.InputProvenanceKind
 	PayloadExtra      map[string]any
 	PAIdempotency       *PAActionIdempotencySpec
 	ChildNotification   *ChildNotificationDelivery
@@ -1093,6 +1145,42 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		userPayload["prompt"] = p.Body
 		userPayload["mode"] = p.Mode
 
+		followupProv := p.InputProvenance
+		if !followupProv.IsValid() {
+			followupProv = InferInputProvenance(
+				p.ActorKind, p.ActorID, p.TriggerKind, p.PayloadExtra,
+				p.RunnerParentGuard != nil, p.ChildNotification != nil, p.ReviewGateStepClear != nil, false,
+			)
+		}
+		hasModelOrAdapterSwitch := (p.Adapter != "" && p.Adapter != prevAdapter) ||
+			(p.DesiredConfig != nil && (strings.TrimSpace(p.DesiredConfig["model"]) != "" || strings.TrimSpace(p.DesiredConfig["effort"]) != ""))
+		recordFollowupContextAndPromoteTx := func(inputID, attemptID string) error {
+			rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				InputID:    inputID,
+				TaskID:     p.TaskID,
+				AttemptID:  attemptID,
+				ActorKind:  p.ActorKind,
+				ActorID:    p.ActorID,
+				Provenance: followupProv,
+				RawBody:    p.Body,
+				CreatedAt:  now,
+			})
+			if rErr != nil {
+				return rErr
+			}
+			isVerifiedHumanDirect := p.ActorKind == protocol.ActorHuman &&
+				followupProv.IsTrustedHuman() &&
+				p.RunnerParentGuard == nil &&
+				p.ChildNotification == nil &&
+				p.ReviewGateStepClear == nil
+			if isVerifiedHumanDirect && (rec.HasVerifiedHuman || hasModelOrAdapterSwitch) {
+				if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+					return pErr
+				}
+			}
+			return nil
+		}
+
 		// NEW-2: When queuing behind an active attempt without an explicitly pinned InputDeliveryID,
 		// leave route.InputDeliveryID empty so ConsumeNextPendingInput resolves the latest formal delivery
 		// AFTER the active attempt completes (avoiding stale D1 freeze when D2 is published!).
@@ -1116,6 +1204,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			TriggerKind:       p.TriggerKind,
 			ActorKind:         p.ActorKind,
 			ActorID:           p.ActorID,
+			InputProvenance:   followupProv,
 		}
 		routeVal, err := marshalPendingInputRoute(queuedRoute)
 		if err != nil {
@@ -1292,6 +1381,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, now, now); err != nil {
 						return err
 					}
+					if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
+						return err
+					}
 					// B9: Persist explicit steer cancellation intent on the active attempt (and rollover state if internal).
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE attempts
@@ -1390,6 +1482,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
 					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
 				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, nextPos, now, now); err != nil {
+					return err
+				}
+				if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
 					return err
 				}
 				ev, err := insertEventTx(ctx, tx, eventInsert{
@@ -1495,6 +1590,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
 					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
 				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
+					return err
+				}
+				if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
 					return err
 				}
 				ev, err := insertEventTx(ctx, tx, eventInsert{
@@ -1610,6 +1708,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
 					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
 				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
+					return err
+				}
+				if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
 					return err
 				}
 				if _, err := tx.ExecContext(ctx, `
@@ -1751,6 +1852,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		}
 		res.Attempt = &att
 		res.Events = append(res.Events, evAtt)
+		if err := recordFollowupContextAndPromoteTx("", att.AttemptID); err != nil {
+			return err
+		}
 
 		// B16: If this followup came from a board @mention, mark that board message consumed now.
 		if bmID := stringField(p.PayloadExtra, "boardMessageId"); bmID != "" {
@@ -1842,6 +1946,9 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 			return err
 		}
 		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+			return err
+		}
+		if _, err := promoteWorkerToInteractiveTx(ctx, tx, taskID, inputID, now); err != nil {
 			return err
 		}
 
@@ -2277,6 +2384,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			ForceNewSession:        p.ForceNewSession,
 			ActorKind:              protocol.ActorHuman,
 			ActorID:                p.ActorID,
+			InputProvenance:        protocol.InputProvenanceHumanAnnotation,
 		}
 		annRouteVal, err := marshalPendingInputRoute(annRoute)
 		if err != nil {
@@ -2361,6 +2469,19 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			res.Events = append(res.Events, ev)
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 				return err
+			}
+			if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				InputID:    inputID,
+				TaskID:     p.TaskID,
+				ActorKind:  protocol.ActorHuman,
+				ActorID:    p.ActorID,
+				Provenance: protocol.InputProvenanceHumanAnnotation,
+				RawBody:    prompt,
+				CreatedAt:  now,
+			}); rErr != nil {
+				return rErr
+			} else if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+				return pErr
 			}
 			res.PendingInput = &protocol.PendingInput{
 				InputID:   inputID,
@@ -2449,6 +2570,19 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 		}
 		if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 			return err
+		}
+		if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+			TaskID:     p.TaskID,
+			AttemptID:  att.AttemptID,
+			ActorKind:  protocol.ActorHuman,
+			ActorID:    p.ActorID,
+			Provenance: protocol.InputProvenanceHumanAnnotation,
+			RawBody:    prompt,
+			CreatedAt:  now,
+		}); rErr != nil {
+			return rErr
+		} else if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+			return pErr
 		}
 
 		res.Attempt = &att
@@ -2958,6 +3092,36 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		`, att.AttemptID, now, pi.InputID); err != nil {
 			return err
 		}
+		consumedProv := protocol.InputProvenanceKind("")
+		consumedActorID := string(actorKind)
+		if rt != nil {
+			consumedProv = rt.InputProvenance
+			if strings.TrimSpace(rt.ActorID) != "" {
+				consumedActorID = rt.ActorID
+			}
+		}
+		if !consumedProv.IsValid() {
+			if pi.Kind == protocol.PendingInputAnnotationBatch && actorKind == protocol.ActorHuman {
+				consumedProv = protocol.InputProvenanceHumanAnnotation
+			} else {
+				consumedProv = InferInputProvenance(actorKind, consumedActorID, triggerKind, triggerPayload, false, false, false, false)
+			}
+		}
+		if strings.TrimSpace(prompt) != "" {
+			if _, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				InputID:       pi.InputID,
+				TaskID:        p.TaskID,
+				AttemptID:     att.AttemptID,
+				ActorKind:     actorKind,
+				ActorID:       consumedActorID,
+				Provenance:    consumedProv,
+				RawBody:       prompt,
+				CreatedAt:     now,
+				MaybeExisting: true,
+			}); rErr != nil {
+				return rErr
+			}
+		}
 		if err := syncReviewGateReviseAttemptOnCreateTx(ctx, tx, p.TaskID, pi.InputID, att.AttemptID, now); err != nil {
 			return err
 		}
@@ -3203,6 +3367,9 @@ func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerP
 		`, now, inputID); err != nil {
 			return err
 		}
+		if err := deletePendingContextInputTx(ctx, tx, targetTaskID, inputID); err != nil {
+			return err
+		}
 		if err := settleReviewGateOnWithdrawnInputTx(ctx, tx, targetTaskID, inputID, now); err != nil {
 			return err
 		}
@@ -3366,6 +3533,11 @@ func (s *Store) ReplaceDelegatePendingInput(ctx context.Context, guard *RunnerPa
 			WHERE input_id = ?
 		`, cur.Body, string(payloadBytes), now, inputID); err != nil {
 			return err
+		}
+		if newBody != "" {
+			if err := updatePendingContextInputTx(ctx, tx, targetTaskID, inputID, cur.Body); err != nil {
+				return err
+			}
 		}
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{

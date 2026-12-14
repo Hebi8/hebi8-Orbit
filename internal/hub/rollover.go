@@ -447,7 +447,8 @@ func buildFallbackRolloverHeader(
 	return openTag + truncateRolloverRunes(b.String(), maxBody) + closeTag
 }
 
-func buildPendingSwitchFromCard(
+func (s *Server) buildPendingSwitchFromCard(
+	ctx context.Context,
 	data store.TaskRolloverContextData,
 	card store.SessionRolloverStateCard,
 	oneLiner string,
@@ -458,6 +459,7 @@ func buildPendingSwitchFromCard(
 	usedBefore int64,
 	hint string,
 	sealMode string,
+	targetAdapter protocol.Adapter,
 ) store.TaskRolloverPendingSwitch {
 	windowStart := data.State.LastSealedAttemptNo + 1
 	if windowStart < 1 {
@@ -482,9 +484,37 @@ func buildPendingSwitchFromCard(
 	}
 	combinedSpine := append([]store.SessionRolloverSpineItem(nil), data.State.Spine...)
 	combinedSpine = append(combinedSpine, spineItem)
-	handoffPrompt := buildBoundedRolloverOpening(data, card, combinedSpine, targetGen, targetNodeID, hint, sealMode)
-	fallbackHeader := buildFallbackRolloverHeader(card, data, targetGen, hint)
+
 	cardCopy := card
+	var handoffPrompt, fallbackHeader string
+	if wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
+		TaskID:        data.Task.TaskID,
+		TargetAdapter: targetAdapter,
+		Purpose:       "session_renew",
+		MaxAttemptNo:  data.MaxAttemptNo,
+		UserHint:      hint,
+		RolloverCard:  &cardCopy,
+		RolloverSpine: combinedSpine,
+		Now:           time.Now(),
+	}); err == nil && strings.TrimSpace(wv.Rendered) != "" {
+		effSealMode := sealMode
+		if effSealMode == "" {
+			effSealMode = "warm"
+		}
+		openTag := fmt.Sprintf("<session_rollover_handoff generation=\"%d\" node=\"%s\" mode=\"%s\" view=\"working_view_v1\">\n", targetGen, targetNodeID, effSealMode)
+		leadIn := "Internalize this compact fresh-instance Working View without repeating it back or running tools yet. Reply ONLY with a single short acknowledgement (e.g. `Ready.`) and wait for the next user message.\n\n"
+		closeTag := "\n</session_rollover_handoff>"
+		handoffPrompt = openTag + leadIn + strings.TrimSpace(wv.Rendered) + closeTag
+
+		fbOpen := fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", targetGen)
+		fbLead := "Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
+		fbClose := "\n</session_rollover_fallback>"
+		fbMaxBody := rolloverFallbackHeaderMaxRunes - utf8.RuneCountInString(fbOpen) - utf8.RuneCountInString(fbClose)
+		fallbackHeader = fbOpen + truncateRolloverRunes(fbLead+strings.TrimSpace(wv.Rendered), fbMaxBody) + fbClose
+	} else {
+		handoffPrompt = buildBoundedRolloverOpening(data, card, combinedSpine, targetGen, targetNodeID, hint, sealMode)
+		fallbackHeader = buildFallbackRolloverHeader(card, data, targetGen, hint)
+	}
 	spineCopy := spineItem
 	return store.TaskRolloverPendingSwitch{
 		RunID:              runID,
@@ -503,7 +533,8 @@ func buildPendingSwitchFromCard(
 	}
 }
 
-func buildColdRolloverPendingSwitch(
+func (s *Server) buildColdRolloverPendingSwitch(
+	ctx context.Context,
 	data store.TaskRolloverContextData,
 	runID string,
 	trigger protocol.SessionRolloverTrigger,
@@ -511,9 +542,10 @@ func buildColdRolloverPendingSwitch(
 	targetNodeID string,
 	usedBefore int64,
 	hint string,
+	targetAdapter protocol.Adapter,
 ) store.TaskRolloverPendingSwitch {
 	card, oneLiner := buildColdStateCard(data, hint)
-	return buildPendingSwitchFromCard(data, card, oneLiner, runID, trigger, targetGen, targetNodeID, usedBefore, hint, "cold")
+	return s.buildPendingSwitchFromCard(ctx, data, card, oneLiner, runID, trigger, targetGen, targetNodeID, usedBefore, hint, "cold", targetAdapter)
 }
 
 func (s *Server) handleManualRolloverFollowup(
@@ -662,7 +694,7 @@ func (s *Server) handleManualRolloverFollowup(
 				s.broker.Broadcast(fEvs...)
 			}
 		}
-		pending := buildColdRolloverPendingSwitch(ctxData, runID, protocol.RolloverTriggerManual, targetGen, targetNodeID, usedBeforeVal, hint)
+		pending := s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, protocol.RolloverTriggerManual, targetGen, targetNodeID, usedBeforeVal, hint, route.Adapter)
 		expAttID := ""
 		if beginRes.Attempt != nil {
 			expAttID = beginRes.Attempt.AttemptID
@@ -690,7 +722,7 @@ func (s *Server) handleManualRolloverFollowup(
 	} else if liveSess == nil || strings.TrimSpace(liveSess.ProviderSessionID) == "" {
 		coldReason = "cold_fallback_no_live_session"
 	}
-	pending := buildColdRolloverPendingSwitch(ctxData, runID, protocol.RolloverTriggerManual, targetGen, targetNodeID, usedBeforeVal, hint)
+	pending := s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, protocol.RolloverTriggerManual, targetGen, targetNodeID, usedBeforeVal, hint, route.Adapter)
 	coldEvs, cErr := s.store.CommitColdRolloverSeal(ctx, store.CommitColdRolloverSealParams{
 		TaskID:     task.TaskID,
 		Pending:    pending,
@@ -1205,20 +1237,20 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 				strings.TrimSpace(att.ProviderSessionID) != "" &&
 				strings.TrimSpace(att.ProviderSessionID) != expectedProvSID
 			if providerMismatch {
-				pending = buildColdRolloverPendingSwitch(ctxData, runID, trigger, targetGen, targetNodeID, usedBefore, userHint)
+				pending = s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, trigger, targetGen, targetNodeID, usedBefore, userHint, att.Adapter)
 				commitReason = "cold_fallback_session_mismatch"
 			} else {
 				replyText, _ := s.store.GetAttemptAssistantText(ctx, ps.AttemptID)
 				if card, oneLiner, ok := parseRolloverSealJSON(replyText, ctxData.State.StateCard, userHint); ok && card != nil {
-					pending = buildPendingSwitchFromCard(ctxData, *card, oneLiner, runID, trigger, targetGen, targetNodeID, usedBefore, userHint, "warm")
+					pending = s.buildPendingSwitchFromCard(ctx, ctxData, *card, oneLiner, runID, trigger, targetGen, targetNodeID, usedBefore, userHint, "warm", att.Adapter)
 				} else {
-					pending = buildColdRolloverPendingSwitch(ctxData, runID, trigger, targetGen, targetNodeID, usedBefore, userHint)
+					pending = s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, trigger, targetGen, targetNodeID, usedBefore, userHint, att.Adapter)
 					commitReason = "cold_fallback_empty_warm_reply"
 				}
 			}
 		} else {
 			// Warm :seal failed/expired/permission-denied -> automatic deterministic Cold Fallback!
-			pending = buildColdRolloverPendingSwitch(ctxData, runID, trigger, targetGen, targetNodeID, usedBefore, userHint)
+			pending = s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, trigger, targetGen, targetNodeID, usedBefore, userHint, att.Adapter)
 			commitReason = "cold_fallback_warm_seal_failed"
 		}
 
@@ -1349,8 +1381,10 @@ func (s *Server) onOutboxBatchRolloverHooks(ctx context.Context, batchAttemptID 
 	}
 
 	// 1. Track native compact & ALL ordered context usage samples on active non-rollover attempts (P1 #5, Hard Trap #3).
+	// Usage drops emit explicit acp.compact_detected telemetry and mark degraded_by_native_compact as observation ONLY;
+	// they NEVER trigger automatic cold-seal or session reset.
 	if ingestRes.AcceptedMode == protocol.OutboxModeActive && len(ingestRes.Events) > 0 {
-		var usageSamples []int64
+		var usageSamples []store.UsageSample
 		sawCompactCompleted := false
 		for _, ev := range ingestRes.Events {
 			switch ev.Kind {
@@ -1360,7 +1394,10 @@ func (s *Server) onOutboxBatchRolloverHooks(ctx context.Context, batchAttemptID 
 				}
 			case protocol.EventACPUsage:
 				if u := extractInt64FromPayload(ev.Payload, "used"); u > 0 {
-					usageSamples = append(usageSamples, u)
+					usageSamples = append(usageSamples, store.UsageSample{
+						Used: u,
+						Size: extractInt64FromPayload(ev.Payload, "size"),
+					})
 				}
 			}
 		}
@@ -1371,7 +1408,10 @@ func (s *Server) onOutboxBatchRolloverHooks(ctx context.Context, batchAttemptID 
 					_ = s.store.MarkTaskDegradedByNativeCompact(ctx, ingestRes.TaskID)
 				}
 				if len(usageSamples) > 0 {
-					_, _ = s.store.RecordTaskUsageSamplesForRollover(ctx, ingestRes.TaskID, usageSamples)
+					_, compactEvs, _ := s.store.RecordTaskUsageSamplesForContinuity(ctx, ingestRes.TaskID, batchAttemptID, usageSamples)
+					if len(compactEvs) > 0 {
+						s.broker.Broadcast(compactEvs...)
+					}
 				}
 			}
 		}
@@ -1423,6 +1463,14 @@ func (s *Server) maybeTriggerAutoRollover(ctx context.Context, taskID, finishedA
 	}
 	task, err := s.store.GetTask(ctx, taskID)
 	if err != nil || !isRolloverEligibleTask(task) {
+		return
+	}
+	// Context Continuity Tiering:
+	// Worker tasks trust native adapter compaction & bounded task scopes — never auto-seal proactively.
+	// Hebi8 uses explicit Git-Tree Fold-Rollover. Only Interactive tasks (including promoted workers)
+	// participate in turn-end ceiling auto-rollover.
+	cont, err := s.store.GetTaskContinuityState(ctx, taskID)
+	if err != nil || cont.Tier != protocol.ContinuityTierInteractive {
 		return
 	}
 	if task.ActiveAttemptID != "" || task.QueuedInputCount > 0 {
@@ -1542,7 +1590,7 @@ func (s *Server) maybeTriggerAutoRollover(ctx context.Context, taskID, finishedA
 				s.broker.Broadcast(fEvs...)
 			}
 		}
-		pending := buildColdRolloverPendingSwitch(ctxData, runID, protocol.RolloverTriggerAuto, targetGen, targetNodeID, usedBeforeVal, "")
+		pending := s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, protocol.RolloverTriggerAuto, targetGen, targetNodeID, usedBeforeVal, "", att.Adapter)
 		if evSealed, cErr := s.store.CommitRolloverSeal(ctx, taskID, pending, expAttID, "cold_fallback_auto_dispatch"); cErr == nil {
 			s.broker.Broadcast(evSealed)
 		}
@@ -1554,7 +1602,7 @@ func (s *Server) maybeTriggerAutoRollover(ctx context.Context, taskID, finishedA
 	if st.DegradedByNativeCompact {
 		coldReason = "cold_fallback_native_compact"
 	}
-	pending := buildColdRolloverPendingSwitch(ctxData, runID, protocol.RolloverTriggerAuto, targetGen, targetNodeID, usedBeforeVal, "")
+	pending := s.buildColdRolloverPendingSwitch(ctx, ctxData, runID, protocol.RolloverTriggerAuto, targetGen, targetNodeID, usedBeforeVal, "", att.Adapter)
 	coldEvs, cErr := s.store.CommitColdRolloverSeal(ctx, store.CommitColdRolloverSealParams{
 		TaskID:                 taskID,
 		Pending:                pending,

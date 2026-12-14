@@ -1,0 +1,305 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+)
+
+func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprintln(stdout, `Usage:
+  h8o context decisions <taskId> [--json]
+  h8o context decide <taskId> --rule <id> --change <set_focus|preserve|restrict|replace|release> [options]
+  h8o context inputs <taskId> [--limit 20] [--json]
+  h8o context view <taskId> [--adapter <agy|claude|codex>] [--json]`)
+		return nil
+	}
+	switch args[0] {
+	case "decisions", "ls", "list":
+		return runContextDecisions(ctx, args[1:], stdout, stderr)
+	case "decide", "record", "add":
+		return runContextDecide(ctx, args[1:], stdout, stderr)
+	case "inputs":
+		return runContextInputs(ctx, args[1:], stdout, stderr)
+	case "view", "working-view":
+		return runContextWorkingView(ctx, args[1:], stdout, stderr)
+	default:
+		return fmt.Errorf("unknown context subcommand %q (expected decisions, decide, inputs, view)", args[0])
+	}
+}
+
+func runContextDecisions(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("context decisions", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o context decisions <taskId> [--json]")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/context/decisions", nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	return printContextDecisionsText(stdout, raw)
+}
+
+func runHebi8Decisions(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("hebi8 decisions", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/hebi8/decisions", nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	return printContextDecisionsText(stdout, raw)
+}
+
+func printContextDecisionsText(stdout io.Writer, raw []byte) error {
+	var resp protocol.TaskContextDecisionsResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Task %s | tier=%s policy_rev=%d runtime_epoch=%d\n",
+		resp.TaskID, resp.Continuity.Tier, resp.Continuity.PolicyRev, resp.Continuity.RuntimeEpoch)
+	if resp.Continuity.PromotedFromTier != "" {
+		fmt.Fprintf(stdout, "  promoted from %s via %s\n", resp.Continuity.PromotedFromTier, resp.Continuity.PromotedByInputID)
+	}
+	fmt.Fprintf(stdout, "\nActive Confirmed Decisions (%d):\n", len(resp.ActiveDecisions))
+	if len(resp.ActiveDecisions) == 0 {
+		fmt.Fprintln(stdout, "  (none)")
+	}
+	for _, d := range resp.ActiveDecisions {
+		scope := d.Scope.Artifact
+		if d.Scope.Condition != "" {
+			if scope != "" {
+				scope += " @ " + d.Scope.Condition
+			} else {
+				scope = d.Scope.Condition
+			}
+		}
+		if scope == "" {
+			scope = "task"
+		}
+		fmt.Fprintf(stdout, "  - [%s] %s (%s | %s): %s", d.ID, d.RuleID, d.Change, scope, d.Effect.Summary)
+		if d.Effect.Why != "" {
+			fmt.Fprintf(stdout, " — %s", d.Effect.Why)
+		}
+		fmt.Fprintln(stdout)
+	}
+	if len(resp.UnverifiedGaps) > 0 {
+		fmt.Fprintf(stdout, "\nUnverified Candidate Gaps (%d):\n", len(resp.UnverifiedGaps))
+		for _, g := range resp.UnverifiedGaps {
+			fmt.Fprintf(stdout, "  - [%s] %s (%s): %s\n", g.ID, g.RuleID, g.Change, g.Effect.Summary)
+		}
+	}
+	if len(resp.SupersededIDs) > 0 {
+		fmt.Fprintf(stdout, "\nSuperseded IDs: %s\n", strings.Join(resp.SupersededIDs, ", "))
+	}
+	return nil
+}
+
+func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("context decide", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		ruleFlag      = fs.String("rule", "", "rule identifier (e.g. nav-layout, review-entry)")
+		changeFlag    = fs.String("change", "", "change kind: set_focus|preserve|restrict|replace|release")
+		artifactFlag  = fs.String("artifact", "", "optional scope artifact")
+		conditionFlag = fs.String("condition", "", "optional scope condition (e.g. mobile, desktop)")
+		summaryFlag   = fs.String("summary", "", "concise decision effect summary")
+		whyFlag       = fs.String("why", "", "one-line rationale")
+		replacesFlag  = fs.String("replaces", "", "comma-separated decision IDs superseded by this decision")
+		inputFlag     = fs.String("input", "", "optional source inputId")
+		partFlag      = fs.String("part", "", "optional source partId")
+		rangeFlag     = fs.String("range", "", "optional UTF-8 byte range start:end")
+		shaFlag       = fs.String("sha256", "", "optional lowercase SHA-256 hex of quoted slice")
+		hubURLFlag    = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag     = fs.String("token", "", "optional auth token")
+		configDir     = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg    = fs.String("data-dir", "", "orbit data directory")
+		jsonOut       = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o context decide <taskId> --rule <id> --change <kind> [--summary ...] [--why ...]")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	req := protocol.RecordContextDecisionRequest{
+		InputID: strings.TrimSpace(*inputFlag),
+		PartID:  strings.TrimSpace(*partFlag),
+		RuleID:  strings.TrimSpace(*ruleFlag),
+		Scope: protocol.ContextDecisionScope{
+			Task:      taskID,
+			Artifact:  strings.TrimSpace(*artifactFlag),
+			Condition: strings.TrimSpace(*conditionFlag),
+		},
+		Change: protocol.ContextDecisionChange(strings.TrimSpace(*changeFlag)),
+		Effect: protocol.ContextDecisionEffect{
+			Summary: strings.TrimSpace(*summaryFlag),
+			Why:     strings.TrimSpace(*whyFlag),
+		},
+	}
+	if rawRep := strings.TrimSpace(*replacesFlag); rawRep != "" {
+		for _, tok := range strings.Split(rawRep, ",") {
+			if id := strings.TrimSpace(tok); id != "" {
+				req.Replaces = append(req.Replaces, id)
+			}
+		}
+	}
+	if strings.TrimSpace(*rangeFlag) != "" || strings.TrimSpace(*shaFlag) != "" {
+		parts := strings.Split(strings.TrimSpace(*rangeFlag), ":")
+		if len(parts) != 2 {
+			return fmt.Errorf("--range must be formatted as start:end")
+		}
+		start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 != nil || err2 != nil {
+			return fmt.Errorf("invalid --range %q", *rangeFlag)
+		}
+		ref := ""
+		if req.InputID != "" {
+			ref = "turn/" + req.InputID
+		}
+		req.Quote = &protocol.ContextDecisionQuote{
+			Ref:        ref,
+			RangeBytes: []int{start, end},
+			SHA256:     strings.TrimSpace(*shaFlag),
+		}
+	}
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(taskID)+"/context/decisions", req)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	var dec protocol.ContextDecision
+	if err := json.Unmarshal(raw, &dec); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Recorded decision %s (rule=%s change=%s authority=%s seq=%d)\n",
+		dec.ID, dec.RuleID, dec.Change, dec.Authority, dec.RecordedSeq)
+	return nil
+}
+
+func runContextInputs(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("context inputs", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		limitFlag  = fs.Int("limit", 20, "max inputs to show")
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o context inputs <taskId> [--limit 20] [--json]")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%s/context/inputs?limit=%d", url.PathEscape(taskID), *limitFlag), nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	var resp protocol.TaskContextInputsResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	for _, inp := range resp.Inputs {
+		fmt.Fprintf(stdout, "[%s] turn=%d actor=%s provenance=%s verified_human=%v parts=%d\n",
+			inp.InputID, inp.TurnNo, inp.ActorKind, inp.Provenance, inp.HasVerifiedHuman, len(inp.Parts))
+		for _, pt := range inp.Parts {
+			fmt.Fprintf(stdout, "  - %s kind=%s trusted=%v bytes=[%d:%d] sha256=%s\n",
+				pt.PartID, pt.Kind, pt.Trusted, pt.StartByte, pt.EndByte, pt.SHA256)
+		}
+	}
+	return nil
+}
+
+func runContextWorkingView(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("context view", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		adapterFlg = fs.String("adapter", "", "target adapter override (agy|claude|codex)")
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o context view <taskId> [--adapter agy] [--json]")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	q := url.Values{}
+	if strings.TrimSpace(*adapterFlg) != "" {
+		q.Set("adapter", strings.TrimSpace(*adapterFlg))
+	}
+	path := "/api/tasks/" + url.PathEscape(taskID) + "/context/working-view"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	var resp protocol.WorkingViewResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "# Working View (%s | tier=%s | total=%d/%d units | task=%d | subject=%d injected=%v)\n\n%s\n",
+		resp.TaskID, resp.Tier, resp.TotalUnits, resp.MaxUnits, resp.TaskUnits, resp.SubjectUnits, resp.SubjectInjected, resp.Rendered)
+	return nil
+}

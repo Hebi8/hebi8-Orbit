@@ -760,3 +760,55 @@ CREATE INDEX IF NOT EXISTS idx_human_participated_unread
   ON human_participated_tasks(active, last_event_seq, hebi8_ack_seq);
 `
 }
+
+// BuildContinuitySchemaDDL constructs the minimal additive Context Continuity v1 tables and partial index:
+// - task_continuity_state: authoritative per-task tiering, origin provenance, policy revision, and promotion metadata.
+// - task_context_inputs: immutable Hub-attributed inputs with split human/machine parts & UTF-8 byte offsets/hashes.
+// - idx_events_task_context_decision: partial index on existing events stream for append-only context.decision lookups.
+func BuildContinuitySchemaDDL() string {
+	return fmt.Sprintf(`
+CREATE TABLE IF NOT EXISTS task_continuity_state (
+  task_id              TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+  tier                 TEXT NOT NULL CHECK (tier IN (%s)),
+  origin_actor_kind    TEXT NOT NULL DEFAULT '',
+  origin_actor_id      TEXT NOT NULL DEFAULT '',
+  origin_provenance    TEXT NOT NULL DEFAULT '',
+  policy_rev           INTEGER NOT NULL DEFAULT 1,
+  runtime_epoch        INTEGER NOT NULL DEFAULT 1,
+  promoted_from_tier   TEXT NOT NULL DEFAULT '',
+  promoted_by_input_id TEXT NOT NULL DEFAULT '',
+  promoted_at          INTEGER,
+  updated_at           INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS task_context_inputs (
+  input_id           TEXT PRIMARY KEY,
+  task_id            TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  attempt_id         TEXT NOT NULL DEFAULT '',
+  turn_no            INTEGER NOT NULL DEFAULT 0,
+  actor_kind         TEXT NOT NULL,
+  actor_id           TEXT NOT NULL,
+  provenance         TEXT NOT NULL,
+  raw_body           TEXT NOT NULL,
+  raw_sha256         TEXT NOT NULL,
+  parts_json         TEXT NOT NULL DEFAULT '[]',
+  has_verified_human INTEGER NOT NULL DEFAULT 0,
+  created_at         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_context_inputs_task_turn
+  ON task_context_inputs(task_id, turn_no DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_task_context_inputs_human
+  ON task_context_inputs(task_id, turn_no DESC, created_at DESC)
+  WHERE has_verified_human = 1;
+
+CREATE INDEX IF NOT EXISTS idx_task_context_inputs_task_attempt
+  ON task_context_inputs(task_id, attempt_id)
+  WHERE attempt_id != '';
+
+CREATE INDEX IF NOT EXISTS idx_events_task_context_decision
+  ON events(task_id, kind, seq)
+  WHERE kind = 'context.decision';
+`, protocol.SQLInClause(protocol.AllContinuityTiers))
+}

@@ -93,7 +93,7 @@ export type InboxCategory = (typeof InboxCategoryValues)[number];
 export const InboxStateValues = ["open", "resolved", "dismissed"] as const;
 export type InboxState = (typeof InboxStateValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "session.rollover", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -173,6 +173,21 @@ export type SessionRolloverStatus = (typeof SessionRolloverStatusValues)[number]
 
 export const WorkspacePresenceStatusValues = ["online", "sleeping", "away", "focus"] as const;
 export type WorkspacePresenceStatus = (typeof WorkspacePresenceStatusValues)[number];
+
+export const ContinuityTierValues = ["hebi8", "interactive", "worker"] as const;
+export type ContinuityTier = (typeof ContinuityTierValues)[number];
+
+export const InputPartKindValues = ["human", "delegation_receipt", "bus_envelope", "system_delta", "schedule_trigger", "annotation_context", "review_quote"] as const;
+export type InputPartKind = (typeof InputPartKindValues)[number];
+
+export const InputProvenanceKindValues = ["human_direct", "human_annotation", "agent_delegation", "child_result", "bus_wake", "bus_spawn", "schedule_trigger", "review_gate", "pa_dispatch", "system"] as const;
+export type InputProvenanceKind = (typeof InputProvenanceKindValues)[number];
+
+export const ContextDecisionChangeValues = ["set_focus", "preserve", "restrict", "replace", "release"] as const;
+export type ContextDecisionChange = (typeof ContextDecisionChangeValues)[number];
+
+export const ContextDecisionAuthorityValues = ["confirmed_human", "candidate_unverified"] as const;
+export type ContextDecisionAuthority = (typeof ContextDecisionAuthorityValues)[number];
 
 export interface APIError {
   code: string;
@@ -1818,6 +1833,10 @@ export interface Hebi8LineNode {
   adapter?: Adapter;
   model?: string;
   summaryQuality: Hebi8SummaryQuality;
+  linkedTaskIds?: string[];
+  linkedDeliveryIds?: string[];
+  humanInputIds?: string[];
+  decisionIds?: string[];
   createdAt: string;
   createdAtMs?: number;
   pinned?: boolean;
@@ -1994,6 +2013,129 @@ export interface WorkspacePresence {
 export interface UpdateWorkspacePresenceRequest {
   status: WorkspacePresenceStatus;
   note?: string;
+}
+
+export interface ContextInputPart {
+  partId: string;
+  kind: InputPartKind;
+  text: string;
+  startByte: number;
+  endByte: number;
+  sha256: string;
+  trusted: boolean;
+}
+
+export interface ContextInputRecord {
+  inputId: string;
+  taskId: string;
+  attemptId?: string;
+  turnNo: number;
+  actorKind: ActorKind;
+  actorId: string;
+  provenance: InputProvenanceKind;
+  rawBody: string;
+  rawSha256: string;
+  parts: ContextInputPart[];
+  hasVerifiedHuman: boolean;
+  createdAt: number;
+}
+
+export interface ContextDecisionScope {
+  task?: string;
+  artifact?: string;
+  condition?: string;
+}
+
+export interface ContextDecisionEffect {
+  requirement?: string;
+  action?: string;
+  allowed?: boolean | null;
+  summary?: string;
+  why?: string;
+}
+
+export interface ContextDecisionQuote {
+  ref: string;
+  rangeBytes?: number[];
+  sha256?: string;
+  excerpt?: string;
+}
+
+export interface ContextDecision {
+  id: string;
+  taskId: string;
+  inputId?: string;
+  partId?: string;
+  ruleId: string;
+  scope: ContextDecisionScope;
+  change: ContextDecisionChange;
+  effect: ContextDecisionEffect;
+  replaces?: string[];
+  quote?: ContextDecisionQuote | null;
+  effectiveFrom?: string;
+  recordedSeq: number;
+  authority: ContextDecisionAuthority;
+  createdAt: number;
+}
+
+export interface RecordContextDecisionRequest {
+  inputId?: string;
+  partId?: string;
+  ruleId: string;
+  scope: ContextDecisionScope;
+  change: ContextDecisionChange;
+  effect: ContextDecisionEffect;
+  replaces?: string[];
+  quote?: ContextDecisionQuote | null;
+  effectiveFrom?: string;
+  authority?: ContextDecisionAuthority;
+}
+
+export interface TaskContinuityView {
+  taskId: string;
+  tier: ContinuityTier;
+  originActorKind?: ActorKind;
+  originActorId?: string;
+  originProvenance?: InputProvenanceKind;
+  policyRev: number;
+  runtimeEpoch: number;
+  promotedFromTier?: ContinuityTier;
+  promotedByInputId?: string;
+  promotedAt?: number | null;
+  updatedAt: number;
+}
+
+export interface TaskContextDecisionsResponse {
+  taskId: string;
+  continuity: TaskContinuityView;
+  activeDecisions: ContextDecision[];
+  unverifiedGaps?: ContextDecision[];
+  history?: ContextDecision[];
+  supersededIds?: string[];
+}
+
+export interface TaskContextInputsResponse {
+  taskId: string;
+  inputs: ContextInputRecord[];
+}
+
+export interface WorkingViewSectionMetric {
+  name: string;
+  units: number;
+  budget: number;
+}
+
+export interface WorkingViewResponse {
+  taskId: string;
+  tier: ContinuityTier;
+  totalUnits: number;
+  taskUnits: number;
+  subjectUnits: number;
+  maxUnits: number;
+  subjectInjected: boolean;
+  subjectSkippedReason?: string;
+  sections: WorkingViewSectionMetric[];
+  rendered: string;
 }
 
 export interface LiveAttemptInfo {

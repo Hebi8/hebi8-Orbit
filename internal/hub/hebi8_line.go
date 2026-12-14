@@ -483,7 +483,12 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 			var fromRFC, toRFC string
 			var covers []string
 			var tags []string
+			var linkedTasks, linkedDeliveries, humanInputs, decisions []string
 			tagSeen := map[string]bool{}
+			taskSeen := map[string]bool{}
+			dlvSeen := map[string]bool{}
+			inpSeen := map[string]bool{}
+			decSeen := map[string]bool{}
 			highestChildLevel := level
 			for _, child := range batch {
 				covers = append(covers, child.ID)
@@ -505,6 +510,30 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 					if tg != "" && !tagSeen[tg] && len(tags) < 12 {
 						tagSeen[tg] = true
 						tags = append(tags, tg)
+					}
+				}
+				for _, id := range child.LinkedTaskIDs {
+					if id = strings.TrimSpace(id); id != "" && !taskSeen[id] && len(linkedTasks) < 32 {
+						taskSeen[id] = true
+						linkedTasks = append(linkedTasks, id)
+					}
+				}
+				for _, id := range child.LinkedDeliveryIDs {
+					if id = strings.TrimSpace(id); id != "" && !dlvSeen[id] && len(linkedDeliveries) < 32 {
+						dlvSeen[id] = true
+						linkedDeliveries = append(linkedDeliveries, id)
+					}
+				}
+				for _, id := range child.HumanInputIDs {
+					if id = strings.TrimSpace(id); id != "" && !inpSeen[id] && len(humanInputs) < 64 {
+						inpSeen[id] = true
+						humanInputs = append(humanInputs, id)
+					}
+				}
+				for _, id := range child.DecisionIDs {
+					if id = strings.TrimSpace(id); id != "" && !decSeen[id] && len(decisions) < 64 {
+						decSeen[id] = true
+						decisions = append(decisions, id)
 					}
 				}
 			}
@@ -529,10 +558,14 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 				CoversFromMs:   fromMs,
 				CoversToMs:     toMs,
 				Covers:         covers,
-				Level:          highestChildLevel + 1,
-				Title:          clampHebi8Title(foldTitle),
-				Tags:           tags,
-				SummaryQuality: protocol.Hebi8SummaryFallback,
+				Level:             highestChildLevel + 1,
+				Title:             clampHebi8Title(foldTitle),
+				Tags:              tags,
+				LinkedTaskIDs:     linkedTasks,
+				LinkedDeliveryIDs: linkedDeliveries,
+				HumanInputIDs:     humanInputs,
+				DecisionIDs:       decisions,
+				SummaryQuality:    protocol.Hebi8SummaryFallback,
 				CreatedAt:      now.UTC().Format(time.RFC3339),
 				CreatedAtMs:    now.UnixMilli(),
 			}
@@ -996,6 +1029,10 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	// Track all files written in this fold call so any DB commit failure cleans them up cleanly.
 	writtenIDs := make([]string, 0, 4)
 
+	linkedTasks, linkedDeliveries, humanInputs, decisions := s.store.CollectHebi8WindowMetadata(
+		ctx, task.TaskID, firstTurn.AttemptNo, lastTurn.AttemptNo,
+	)
+
 	// Step 2: Persist immutable segment node
 	segNode := protocol.Hebi8LineNode{
 		V:            1,
@@ -1013,14 +1050,18 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 			EndAttemptNo:   lastTurn.AttemptNo,
 			TurnCount:      len(turns),
 		},
-		Level:          0,
-		Title:          clampHebi8Title(segTitle),
-		Tags:           segTags,
-		Adapter:        segAdapter,
-		Model:          segModel,
-		SummaryQuality: quality,
-		CreatedAt:      now.UTC().Format(time.RFC3339),
-		CreatedAtMs:    now.UnixMilli(),
+		Level:             0,
+		Title:             clampHebi8Title(segTitle),
+		Tags:              segTags,
+		Adapter:           segAdapter,
+		Model:             segModel,
+		LinkedTaskIDs:     linkedTasks,
+		LinkedDeliveryIDs: linkedDeliveries,
+		HumanInputIDs:     humanInputs,
+		DecisionIDs:       decisions,
+		SummaryQuality:    quality,
+		CreatedAt:         now.UTC().Format(time.RFC3339),
+		CreatedAtMs:       now.UnixMilli(),
 	}
 	if err := line.WriteImmutableNode(segNode, segSummaryMD); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_WRITE_SEGMENT", err.Error())
@@ -1626,61 +1667,22 @@ func (s *Server) buildHebi8FoldOpeningForAttempt(ctx context.Context, att store.
 	}
 	s.hebi8Mu.Unlock()
 
-	// Gather raw turns up through lastEndNo from SQLite for Section 5 (anti-distortion verbatim layer)
-	histTurns, tErr := s.collectTaskRawTurns(ctx, att.TaskID, 1, lastEndNo)
-	if tErr != nil {
-		return "", false, fmt.Errorf("collect hebi8 history turns: %w", tErr)
-	}
-	var recentUserPrompts []string
-	for _, t := range histTurns {
-		if t.TriggerKind == protocol.TriggerChildResult {
-			continue
-		}
-		if p := strings.TrimSpace(t.UserPrompt); p != "" {
-			recentUserPrompts = append(recentUserPrompts, p)
-		}
-	}
-	if len(recentUserPrompts) > 4 {
-		recentUserPrompts = recentUserPrompts[len(recentUserPrompts)-4:]
-	}
-	var tailTurns []protocol.Hebi8RawTurn
-	if len(histTurns) > 2 {
-		tailTurns = histTurns[len(histTurns)-2:]
-	} else {
-		tailTurns = histTurns
-	}
-	// If the last 2 turns are all automatic child_result wakeups, retain the most recent genuine
-	// user turn alongside the latest turn so the verbatim tail still preserves real user Q&A.
-	if len(tailTurns) > 0 {
-		allChildResults := true
-		for _, t := range tailTurns {
-			if t.TriggerKind != protocol.TriggerChildResult {
-				allChildResults = false
-				break
-			}
-		}
-		if allChildResults {
-			for i := len(histTurns) - 1; i >= 0; i-- {
-				if histTurns[i].TriggerKind != protocol.TriggerChildResult {
-					latest := histTurns[len(histTurns)-1]
-					tailTurns = []protocol.Hebi8RawTurn{histTurns[i], latest}
-					break
-				}
-			}
-		}
-	}
-
-	opening := BuildHebi8FoldOpening(Hebi8FoldOpeningInput{
-		WorkspaceName:     s.effectiveWorkspaceName(),
-		Now:               time.Now(),
-		Nodes:             nodes,
-		Summaries:         summaries,
-		Pins:              pins,
-		WorkspaceSnapshot: s.buildPAWorkspaceSnapshot(ctx),
-		RecentUserPrompts: recentUserPrompts,
-		TailTurns:         tailTurns,
-		MaxRunes:          DefaultHebi8OpeningMaxRunes,
+	wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
+		TaskID:             att.TaskID,
+		TargetAdapter:      att.Adapter,
+		Purpose:            "hebi8_fold",
+		ExcludeAttemptID:   att.AttemptID,
+		MaxAttemptNo:       lastEndNo,
+		ExistingPromptText: att.PromptText,
+		Hebi8Nodes:         nodes,
+		Hebi8Summaries:     summaries,
+		Hebi8Pins:          pins,
+		Now:                time.Now(),
 	})
+	if wErr != nil {
+		return "", false, fmt.Errorf("assemble hebi8 fold working view: %w", wErr)
+	}
+	opening := "<hebi8_fold_opening>\n" + strings.TrimSpace(wv.Rendered) + "\n</hebi8_fold_opening>"
 	return opening, true, nil
 }
 

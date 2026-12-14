@@ -1525,10 +1525,14 @@ type Hebi8LineNode struct {
 	Level          int                 `json:"level"`
 	Title          string              `json:"title"`
 	Tags           []string            `json:"tags,omitempty"`
-	Adapter        Adapter             `json:"adapter,omitempty"`
-	Model          string              `json:"model,omitempty"`
-	SummaryQuality Hebi8SummaryQuality `json:"summaryQuality"`
-	CreatedAt      string              `json:"createdAt"`
+	Adapter           Adapter             `json:"adapter,omitempty"`
+	Model             string              `json:"model,omitempty"`
+	SummaryQuality    Hebi8SummaryQuality `json:"summaryQuality"`
+	LinkedTaskIDs     []string            `json:"linkedTaskIds,omitempty"`
+	LinkedDeliveryIDs []string            `json:"linkedDeliveryIds,omitempty"`
+	HumanInputIDs     []string            `json:"humanInputIds,omitempty"`
+	DecisionIDs       []string            `json:"decisionIds,omitempty"`
+	CreatedAt         string              `json:"createdAt"`
 	CreatedAtMs    int64               `json:"createdAtMs,omitempty"`
 	// Computed view fields populated by API responses (never written into immutable node JSON).
 	Pinned     bool   `json:"pinned,omitempty"`

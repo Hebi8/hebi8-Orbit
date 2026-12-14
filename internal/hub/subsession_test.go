@@ -1131,8 +1131,8 @@ func TestSubsession_NoHeadOfLineStarvationAcross65Notifications(t *testing.T) {
 		t.Fatalf("verified followup on Parent A failed (%d): %s", resp.StatusCode, string(body))
 	}
 
-	// Wait for background drain triggered by verifiedSite=true (under -race, 64 serialized SQLite txs take ~6-8s)
-	deadline := time.Now().Add(20 * time.Second)
+	// Wait for background drain triggered by verifiedSite=true (matches child_wakeup 30s drain budget under -race)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		var rem int
 		_ = st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM child_parent_notifications WHERE parent_task_id = ? AND status = 'pending'`, parentA.Task.TaskID).Scan(&rem)
@@ -1354,9 +1354,9 @@ func TestSubsession_Hebi8ExcludesChildResultFromRecentUserPrompts(t *testing.T) 
 		t.Fatalf("post-fold followup failed (%d): %s", resp.StatusCode, string(body))
 	}
 
-	// Inspect the dispatched opening prompt:
-	// - all 4 real user prompts MUST be preserved in Recent User Prompts
-	// - tail turns MUST label child_result as "子会话回传：" (never "用户：[Orbit 子会话回传]") and retain real user turn USER-PROMPT-4!
+	// Inspect the dispatched opening prompt (Unified Working View):
+	// - all 4 real user prompts MUST be preserved in ## 3. Pure Human Verbatim without eviction by child_result turns
+	// - child_result turns MUST NOT enter Pure Human Verbatim or be labeled as user prompts!
 	select {
 	case df := <-dispatches:
 		for _, up := range userPrompts {
@@ -1367,11 +1367,19 @@ func TestSubsession_Hebi8ExcludesChildResultFromRecentUserPrompts(t *testing.T) 
 		if strings.Contains(df.Prompt, "用户：[Orbit 子会话回传]") {
 			t.Fatalf("child_result turn must NOT be labeled as '用户：' in Hebi8 fold opening; got:\n%s", df.Prompt)
 		}
-		if !strings.Contains(df.Prompt, "子会话回传：[Orbit 子会话回传]") {
-			t.Fatalf("expected child_result tail turn to be labeled '子会话回传：' in Hebi8 fold opening; got:\n%s", df.Prompt)
+		sec3Start := strings.Index(df.Prompt, "## 3. Pure Human Verbatim")
+		sec4Start := strings.Index(df.Prompt, "## 4. Live Working Set")
+		if sec3Start < 0 || sec4Start <= sec3Start {
+			t.Fatalf("expected Section 3 (Pure Human Verbatim) in Hebi8 fold opening; got:\n%s", df.Prompt)
 		}
-		if !strings.Contains(df.Prompt, "用户：USER-PROMPT-4") {
-			t.Fatalf("expected verbatim tail to preserve latest real user Q&A ('用户：USER-PROMPT-4'); got:\n%s", df.Prompt)
+		sec3 := df.Prompt[sec3Start:sec4Start]
+		if strings.Contains(sec3, "[Orbit 子会话回传]") {
+			t.Fatalf("child_result receipt must NEVER appear inside Pure Human Verbatim section; got:\n%s", sec3)
+		}
+		for _, up := range userPrompts {
+			if !strings.Contains(sec3, up) {
+				t.Fatalf("expected %q verbatim inside Pure Human Verbatim section; got:\n%s", up, sec3)
+			}
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for post-fold Hebi8 dispatch")

@@ -90,6 +90,7 @@ type Server struct {
 	testHookMu                   sync.Mutex
 	removeFrozenDirFn            func(string) error
 	manualImportBeforeInsertHook func()
+	spineSnapshotHook            spineSnapshotHook
 
 	wsTicketsMu sync.Mutex
 	wsTickets   map[string]wsTicketEntry
@@ -494,6 +495,7 @@ func (s *Server) buildRouter() http.Handler {
 		rr.Post("/delegate/bus-subscribe", s.handleRunnerDelegateBusSubscribe)
 		rr.Post("/delegate/bus-schedule", s.handleRunnerDelegateBusSchedule)
 		rr.Post("/delegate/bus-hook-check", s.handleRunnerDelegateBusHookCheck)
+		rr.Post("/delegate/context-decision", s.handleRunnerDelegateContextDecision)
 	})
 
 	// Authenticated REST API
@@ -610,6 +612,11 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/tasks/{taskId}/sources", s.handleAddTaskSource)
 		api.Delete("/tasks/{taskId}/sources/{sourceId}", s.handleDeleteTaskSource)
 
+		api.Get("/tasks/{taskId}/context/decisions", s.handleGetTaskContextDecisions)
+		api.Post("/tasks/{taskId}/context/decisions", s.handleRecordTaskContextDecision)
+		api.Get("/tasks/{taskId}/context/inputs", s.handleListTaskContextInputs)
+		api.Get("/tasks/{taskId}/context/working-view", s.handleGetTaskWorkingView)
+
 		api.Get("/attempts/{attemptId}/raw", s.handleGetAttemptRaw)
 
 		api.Get("/approvals", s.handleListApprovals)
@@ -629,6 +636,8 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/hebi8/line/{nodeId}/pin", s.handleHebi8Pin)
 		api.Get("/hebi8/inbox", s.handleHebi8Inbox)
 		api.Post("/hebi8/inbox/ack", s.handleHebi8InboxAck)
+		api.Get("/hebi8/decisions", s.handleGetHebi8Decisions)
+		api.Post("/hebi8/decisions", s.handleRecordHebi8Decision)
 
 		api.Post("/deliveries/manual-import", s.handleManualImport)
 		api.Get("/artifacts", s.handleListGlobalArtifacts)

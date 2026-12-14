@@ -116,6 +116,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runApprovals(ctx, args[1:], stdout, stderr)
 	case "hebi8", "pa":
 		return runHebi8(ctx, args[1:], stdout, stderr)
+	case "context", "ctx":
+		return runContext(ctx, args[1:], stdout, stderr)
 	case "artifacts", "artifact":
 		return runArtifacts(ctx, args[1:], stdout, stderr)
 	case "doctor":
@@ -146,7 +148,8 @@ func printUsage(w io.Writer) {
   h8o mcp-serve                                           Run hebi8/orbit stdio MCP server (12 sub-session & bus tools)
   h8o approvals [list|allow|reject] ...
   h8o hebi8 "<message>"                                   Send a turn to the single Hebi8 main conversation (alias: h8o pa)
-  h8o hebi8 [fold|line|expand <nodeId>|pin <nodeId>]      Manage Hebi8 Fold-Rollover context tree
+  h8o hebi8 [fold|line|expand <nodeId>|pin <nodeId>|decisions] Manage Hebi8 Fold-Rollover context tree & decisions
+  h8o context [decisions|decide|inputs|view] <taskId> ...      Inspect & record task context continuity decisions & working view
   h8o artifacts [--project <id>] [--kind <type>] [--json]
   h8o brief [--since-hours 24] [--project <id>] [--json]
   h8o deliver --summary "..." [--final] [--attach <file>...]                               (inside runner worktree via ORBIT_RUNNER_SOCK)

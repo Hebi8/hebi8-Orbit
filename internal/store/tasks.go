@@ -106,6 +106,7 @@ type CreateTaskParams struct {
 	LeaseTTLMs           int64
 	ActorID              string
 	ActorKind            protocol.ActorKind
+	InputProvenance      protocol.InputProvenanceKind
 	PAIdempotency        *PAActionIdempotencySpec
 	RunnerParentGuard    *RunnerParentControlGuard
 	BusWakeReceipt       *BusWakeReceipt
@@ -574,6 +575,18 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			return fmt.Errorf("insert task: %w", err)
 		}
 
+		initProvenance := p.InputProvenance
+		if !initProvenance.IsValid() {
+			initProvenance = InferInputProvenance(
+				p.ActorKind, p.ActorID, p.TriggerKind, effectiveTriggerPayload,
+				p.RunnerParentGuard != nil, false, p.ReviewGateBind != nil, p.BusWakeReceipt != nil,
+			)
+		}
+		initTier := ClassifyInitialContinuityTier(p.ProjectID, p.ParentTaskID, p.DelegatedByTaskID, p.ActorKind, initProvenance)
+		if err := initTaskContinuityStateTx(ctx, tx, taskID, initTier, p.ActorKind, p.ActorID, initProvenance, now); err != nil {
+			return fmt.Errorf("init task_continuity_state: %w", err)
+		}
+
 		if p.ParentTaskID == "" && rootTaskID != "" && p.NotifyUpstream {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO wakeup_edges (
@@ -707,6 +720,28 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			res.Attempt = &att
 			res.AttemptPrompt = effectiveAttemptPrompt
 			res.Events = append(res.Events, evAtt)
+		}
+
+		initialRawBody := p.Goal
+		if strings.TrimSpace(initialRawBody) == "" {
+			initialRawBody = effectiveAttemptPrompt
+		}
+		initialAttemptID := ""
+		if res.Attempt != nil {
+			initialAttemptID = res.Attempt.AttemptID
+		}
+		if strings.TrimSpace(initialRawBody) != "" {
+			if _, err := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				TaskID:     taskID,
+				AttemptID:  initialAttemptID,
+				ActorKind:  p.ActorKind,
+				ActorID:    p.ActorID,
+				Provenance: initProvenance,
+				RawBody:    initialRawBody,
+				CreatedAt:  now,
+			}); err != nil {
+				return err
+			}
 		}
 		if predFastPathTaskID != "" {
 			_, _ = tx.ExecContext(ctx, `
@@ -944,6 +979,7 @@ type CreateNextAttemptParams struct {
 	LeaseTTLMs        int64
 	ActorKind         protocol.ActorKind
 	ActorID           string
+	InputProvenance   protocol.InputProvenanceKind
 }
 
 // checkNeedsVerificationTx enforces B11 across ALL continuation entry points.
@@ -1158,6 +1194,29 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 
 		att = createdAtt
 		events = append(events, evAtt)
+		if strings.TrimSpace(prompt) != "" && p.TriggerKind != protocol.TriggerRetry && !p.TriggerKind.IsInternalRollover() {
+			nextProv := p.InputProvenance
+			if !nextProv.IsValid() {
+				nextProv = InferInputProvenance(p.ActorKind, p.ActorID, p.TriggerKind, triggerPayload, false, false, false, false)
+			}
+			rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
+				TaskID:     p.TaskID,
+				AttemptID:  createdAtt.AttemptID,
+				ActorKind:  p.ActorKind,
+				ActorID:    p.ActorID,
+				Provenance: nextProv,
+				RawBody:    prompt,
+				CreatedAt:  now,
+			})
+			if rErr != nil {
+				return rErr
+			}
+			if p.ActorKind == protocol.ActorHuman && nextProv.IsTrustedHuman() && rec.HasVerifiedHuman {
+				if _, pErr := promoteWorkerToInteractiveTx(ctx, tx, p.TaskID, rec.InputID, now); pErr != nil {
+					return pErr
+				}
+			}
+		}
 
 		task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
 		return err
@@ -1418,6 +1477,11 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 				sessionCWD, string(cfgBytes), initLastSynced, p.Now, p.Now)
 			if err != nil {
 				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("insert agent_session: %w", err)
+			}
+			if nextAttemptNo > 1 {
+				if err := bumpTaskRuntimeEpochTx(ctx, tx, p.TaskID, p.Now); err != nil {
+					return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("bump runtime_epoch: %w", err)
+				}
 			}
 		}
 		wbSessionVal = wbSessionID
@@ -3557,6 +3621,12 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM human_participated_tasks WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete human_participated_tasks: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_context_inputs WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
+			return fmt.Errorf("delete task_context_inputs: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_continuity_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
+			return fmt.Errorf("delete task_continuity_state: %w", err)
 		}
 
 		// 12b. Settle paired review gates & downstream pipeline sibling chains BEFORE removing edges/gates.
