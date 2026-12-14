@@ -1,4 +1,4 @@
-name: Release CLI & Client
+name: hebi8-Orbit · Release CLI & Client
 
 on:
   push:
@@ -114,8 +114,7 @@ jobs:
 
   build-macos-client:
     name: Package macOS Desktop Client (hebi8-Orbit.app + DMG)
-    needs: verify
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64, orbit-mini]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -164,7 +163,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-cli-and-server, build-macos-client]
+    needs: [verify, build-cli-and-server, build-macos-client]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

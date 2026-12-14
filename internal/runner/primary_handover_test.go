@@ -117,7 +117,6 @@ func TestPrimaryHandoverTwoNodes(t *testing.T) {
 	if err = os.WriteFile(clientPath, []byte("mode: local\nhubUrl: "+protocol.DefaultHubConfig().HubOrigin+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	startHandoverTime := time.Now().UnixMilli()
 	failStart.Store(false)
 	if err = os.WriteFile(filepath.Join(env.dataDir, "blobs", "test-attachment"), []byte("transfer probe"), 0600); err != nil {
 		t.Fatal(err)
@@ -126,6 +125,8 @@ func TestPrimaryHandoverTwoNodes(t *testing.T) {
 	if st != 200 || reply.NewHubURL != origin {
 		t.Fatalf("handover %d %s", st, b)
 	}
+	time.Sleep(2 * time.Millisecond)
+	afterHandoverTime := time.Now().UnixMilli()
 	if st, _, _ := post(false); st != 409 {
 		t.Fatalf("demoted source accepted handover %d", st)
 	}
@@ -158,7 +159,7 @@ func TestPrimaryHandoverTwoNodes(t *testing.T) {
 			return false
 		}
 		for _, m := range list.Machines {
-			if m.MachineID == "hub-node" && m.TransportMode == protocol.TransportRemoteWS && m.LastSeenAt != nil && *m.LastSeenAt > startHandoverTime {
+			if m.MachineID == "hub-node" && m.TransportMode == protocol.TransportRemoteWS && m.Status == protocol.MachineOnline && len(m.RunnerCapabilities) > 0 && m.LastSeenAt != nil && *m.LastSeenAt > afterHandoverTime {
 				return true
 			}
 		}

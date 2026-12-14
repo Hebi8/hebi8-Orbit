@@ -1,4 +1,4 @@
-name: CI
+name: hebi8-Orbit · Core & Web CI
 
 on:
   push:
