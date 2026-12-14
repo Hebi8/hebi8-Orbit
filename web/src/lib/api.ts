@@ -675,7 +675,10 @@ export const api = {
       const devToken = getStoredDevToken();
       if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
       else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
-      const resp = await fetch(blobPath(sha256), { headers, credentials: 'omit' });
+      let resp = await fetch(blobPath(sha256), { headers, credentials: 'omit' });
+      if (resp.status === 404) {
+        resp = await fetch(`/api/blobs/${enc(sha256)}`, { headers, credentials: 'omit' });
+      }
       if (!resp.ok) throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
       return resp.blob();
     });

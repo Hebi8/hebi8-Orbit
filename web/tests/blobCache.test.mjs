@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
+import { api } from '../src/lib/api';
 import { blobPath, cachedBlob } from '../src/lib/blobCache';
 
 afterEach(() => {
@@ -72,4 +73,24 @@ test('does not retry or cache a missing or unauthorized object', async () => {
     await expect(cachedBlob('missing-object', load)).rejects.toMatchObject({ status });
     expect(load).toHaveBeenCalledTimes(1);
   }
+});
+
+test('api.fetchBlob falls back to unversioned /api/blobs on pre-upgrade Hubs and caches under canonical key', async () => {
+  const values = new Map();
+  const cache = {
+    match: vi.fn(async (key) => values.get(key)?.clone()),
+    put: vi.fn(async (key, response) => values.set(key, response)),
+  };
+  vi.stubGlobal('caches', { open: vi.fn(async () => cache) });
+  const sha = 'b'.repeat(64);
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response('not found', { status: 404 }))
+    .mockResolvedValueOnce(new Response(new Blob(['legacy-hub-bytes']), { status: 200 }));
+  vi.stubGlobal('fetch', fetchMock);
+  const blob = await api.fetchBlob(sha);
+  expect(await blob.text()).toBe('legacy-hub-bytes');
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(fetchMock.mock.calls[0][0]).toBe(`/api/v1/blobs/${sha}`);
+  expect(fetchMock.mock.calls[1][0]).toBe(`/api/blobs/${sha}`);
+  expect([...values.keys()]).toEqual([`/api/v1/blobs/${sha}`]);
 });
