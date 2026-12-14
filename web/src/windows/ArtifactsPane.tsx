@@ -9,7 +9,7 @@ import { api, errMsg, makeIdempotencyKey } from '../lib/api';
 import type { SessionArtifactItem } from '../lib/artifacts';
 import { artifactShortLabel, basename } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
-import { toast } from '../store/useWorkbenchStore';
+import { useResting, toast } from '../store/useWorkbenchStore';
 
 function openExternal(url: string) {
   window.open(url, '_blank', 'noopener,noreferrer');
@@ -41,10 +41,6 @@ function formatBytes(n?: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fetchBlobText(sha256: string): Promise<string> {
-  return api.fetchBlobText(sha256);
 }
 
 // =====================================================================
@@ -407,6 +403,7 @@ function RyugiInlinePreview({
   onOpenFull: () => void;
   opening: boolean;
 }) {
+  const resting = useResting();
   const loc = content.locator.toLowerCase();
   const ct = content.contentType.toLowerCase();
 
@@ -454,7 +451,7 @@ function RyugiInlinePreview({
       </div>
       <div className="ryugi-preview-body">{body}</div>
       <div className="ryugi-preview-ft">
-        <button type="button" className="btn ghost sm" disabled={opening} onClick={onOpenFull}>
+        <button type="button" className="btn ghost sm" disabled={resting || opening} onClick={onOpenFull}>
           {opening ? '正在启动画布…' : '打开完整可编辑画布'} <ArrowUpRight size={12} strokeWidth={1.7} />
         </button>
       </div>
@@ -487,6 +484,7 @@ export function ArtifactsPane({
 }) {
   const qc = useQueryClient();
   const lastAutoSyncRef = useRef<number>(0);
+  const resting = useResting();
   const [addingNote, setAddingNote] = useState(false);
   const [noteBody, setNoteBody] = useState('');
   const [showRawHtml, setShowRawHtml] = useState(false);
@@ -512,8 +510,11 @@ export function ArtifactsPane({
 
   const blobQ = useQuery({
     queryKey: ['blob-text', activeArt?.blobSha256],
-    queryFn: () => fetchBlobText(activeArt!.blobSha256!),
+    queryFn: () => api.fetchBlobText(activeArt!.blobSha256!),
     enabled: isTextBlob,
+    networkMode: 'always',
+    staleTime: 'static',
+    retry: false,
   });
 
   const activeBinding = useMemo(() => {
@@ -622,7 +623,7 @@ export function ArtifactsPane({
 
   // Auto-sync silently on window focus after returning from external Ryugi canvas
   useEffect(() => {
-    if (!effectiveDeliveryId || !isRyugi || bindings.length === 0) return;
+    if (resting || !effectiveDeliveryId || !isRyugi || bindings.length === 0) return;
     const onFocus = () => {
       if (Date.now() - lastAutoSyncRef.current < 4000 || sync.isPending) return;
       lastAutoSyncRef.current = Date.now();
@@ -631,7 +632,7 @@ export function ArtifactsPane({
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveDeliveryId, isRyugi, bindings.length]);
+  }, [resting, effectiveDeliveryId, isRyugi, bindings.length]);
 
   useEffect(() => {
     setAddingNote(false);
@@ -650,7 +651,7 @@ export function ArtifactsPane({
               type="button"
               className="ib"
               title="同步画布批注"
-              disabled={sync.isPending}
+              disabled={resting || sync.isPending}
               onClick={() => sync.mutate(false)}
             >
               <RefreshCw size={13} strokeWidth={1.6} className={sync.isPending ? 'spinning' : ''} />
@@ -672,6 +673,7 @@ export function ArtifactsPane({
               <button
                 type="button"
                 className="btn ghost"
+                disabled={resting}
                 onClick={() => setAddingNote((v) => !v)}
               >
                 <Plus size={12} strokeWidth={1.8} /> 批注
@@ -709,7 +711,7 @@ export function ArtifactsPane({
               <button
                 type="button"
                 className="btn pri"
-                disabled={openCanvas.isPending}
+                disabled={resting || openCanvas.isPending}
                 onClick={() => openCanvas.mutate(activeBinding.bindingId)}
               >
                 {openCanvas.isPending ? '打开中…' : '打开完整画布'} <ArrowUpRight size={12} strokeWidth={1.7} />
@@ -731,10 +733,10 @@ export function ArtifactsPane({
         {!isRyugi && activeArt && (
           <div className="doc-reader">
             {isTextBlob ? (
-              blobQ.isLoading ? (
+              blobQ.isFetching ? (
                 <div className="empty">读取文档…</div>
               ) : blobQ.isError ? (
-                <div className="empty bad-t">{errMsg(blobQ.error)}</div>
+                <div className="empty">暂未载入文档 <button type="button" className="lk" onClick={() => void blobQ.refetch()}>重试</button></div>
               ) : isHtmlBlob && !showRawHtml ? (
                 <iframe
                   className="ryugi-html-frame"
@@ -773,7 +775,7 @@ export function ArtifactsPane({
         )}
 
         {/* Inline comment composer for document artifacts */}
-        {addingNote && !isRyugi && activeArt && (
+        {!resting && addingNote && !isRyugi && activeArt && (
           <div className="gh-comment-wrap gh-comment-draft" style={{ margin: '12px 0 0' }}>
             <div className="gh-comment-hd">
               <span className="gh-comment-anchor">{activeArt.title}</span>
@@ -838,7 +840,7 @@ export function ArtifactsPane({
                       ) : (
                         <span className="stt">{a.status === 'queued' ? '待发出' : a.status}</span>
                       )}
-                      {a.status === 'open' && (
+                      {!resting && a.status === 'open' && (
                         <button
                           type="button"
                           className="gh-del-btn"

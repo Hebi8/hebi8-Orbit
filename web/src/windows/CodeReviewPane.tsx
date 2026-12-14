@@ -23,7 +23,7 @@ import { ApiError, api, errMsg, makeIdempotencyKey } from '../lib/api';
 import { shortSha } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
 import { tokenizeHunksWithShiki } from '../lib/shikiDiff';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 
@@ -108,6 +108,7 @@ export function CodeReviewPane({
   headerEnd?: ReactNode;
 }) {
   const qc = useQueryClient();
+  const resting = useResting();
   const theme = useWorkbenchStore((s) => s.theme);
   const [file, setFile] = useState('');
   const [viewType, setViewType] = useState<ViewType>('unified');
@@ -331,7 +332,7 @@ export function CodeReviewPane({
         if (ck) keys.add(ck);
       }
     };
-    if (draft && draft.deliveryId === effectiveDeliveryId && draft.path === activeFile) {
+    if (!resting && draft && draft.deliveryId === effectiveDeliveryId && draft.path === activeFile) {
       addRange(draft.side, draft.startLine, draft.endLine);
     }
     for (const a of fileAnns) {
@@ -342,7 +343,7 @@ export function CodeReviewPane({
       if (s > 0) addRange(side, s, Math.max(s, e));
     }
     return [...keys];
-  }, [parsed, draft, effectiveDeliveryId, activeFile, fileAnns, lineIndex]);
+  }, [resting, parsed, draft, effectiveDeliveryId, activeFile, fileAnns, lineIndex]);
 
   // Handle mouseup text selection inside code cells for inline quote commenting (Split & Unified aware)
   const handleCodeMouseUp = () => {
@@ -406,7 +407,7 @@ export function CodeReviewPane({
               ) : (
                 <span className="stt">{a.status === 'queued' ? '待发出' : a.status}</span>
               )}
-              {a.status === 'open' && (
+              {!resting && a.status === 'open' && (
                 <button
                   type="button"
                   className="gh-del-btn"
@@ -426,7 +427,7 @@ export function CodeReviewPane({
       );
     }
 
-    if (draft && draft.deliveryId === effectiveDeliveryId && draft.path === activeFile) {
+    if (!resting && draft && draft.deliveryId === effectiveDeliveryId && draft.path === activeFile) {
       const sideLabel = draft.side === 'old' ? '左侧' : '右侧';
       const locLabel =
         draft.endLine > draft.startLine
@@ -516,7 +517,7 @@ export function CodeReviewPane({
       for (const [k, nodes] of Object.entries(map)) out[k] = <div className="cmrow">{nodes}</div>;
     }
     return out;
-  }, [parsed, fileAnns, draft, body, effectiveDeliveryId, activeFile, create, removeAnn, lineIndex, effectiveViewType, ime.compositionProps, ime.isImeEnter]);
+  }, [resting, parsed, fileAnns, draft, body, effectiveDeliveryId, activeFile, create, removeAnn, lineIndex, effectiveViewType, ime.compositionProps, ime.isImeEnter]);
 
   // For pure-insert / pure-delete lines in Split Diff mode, react-diff-view renders two colSpan=2 cells
   // (one empty, one with widget content). Promote the populated cell to full-width colSpan=4 without
@@ -553,7 +554,7 @@ export function CodeReviewPane({
 
   const renderGutter = ({ change, side, renderDefault }: GutterOptions) => {
     const ln = side === 'old' ? computeOldLineNumber(change) : computeNewLineNumber(change);
-    if (ln <= 0) return renderDefault();
+    if (resting || ln <= 0) return renderDefault();
     return (
       <button
         type="button"
@@ -657,7 +658,7 @@ export function CodeReviewPane({
             <button
               type="button"
               className={`btn-checkpoint ${isCheckpointed ? 'is-checked' : ''} ${isCheckpointLocked || isReviewUnavailable ? 'is-locked' : ''}`}
-              disabled={checkpointBusy || isCheckpointLocked || isReviewUnavailable}
+              disabled={resting || checkpointBusy || isCheckpointLocked || isReviewUnavailable}
               title={
                 detail?.reviewState === 'dismissed'
                   ? '该交付审阅已关闭（任务已归档或已忽略）'
@@ -774,8 +775,8 @@ export function CodeReviewPane({
           </div>
         )}
 
-        <div className="diffpane orbit-diff" ref={diffPaneRef} onMouseUp={handleCodeMouseUp}>
-          {textSel && (
+        <div className="diffpane orbit-diff" ref={diffPaneRef} onMouseUp={resting ? undefined : handleCodeMouseUp}>
+          {!resting && textSel && (
             <button
               type="button"
               className="sel-pop"
@@ -788,7 +789,7 @@ export function CodeReviewPane({
             </button>
           )}
 
-          {dq.isError ? (
+          {dq.isLoadingError ? (
             <div className="empty bad-t">
               载入交付失败：{errMsg(dq.error)}{' '}
               <button type="button" className="btn ghost" onClick={onClose}>

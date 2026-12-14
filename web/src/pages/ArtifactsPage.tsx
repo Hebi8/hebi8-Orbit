@@ -47,16 +47,10 @@ export function ArtifactsPage() {
   return (
     <main className="main">
       <PageHeader>
-        <span className="ttl">Artifacts</span>
+        <h1 className="ttl">Artifacts</h1>
       </PageHeader>
       <div className="page-scroll">
         <div className="page art-page">
-          <div className="home-hd">
-            <div>
-              <h1 className="home-title">Artifacts</h1>
-            </div>
-          </div>
-
           {presentKinds.length > 1 && (
             <div className="art-filters" role="tablist" aria-label="类型筛选">
               {presentKinds.map((k) => (

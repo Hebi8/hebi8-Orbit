@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
-  ArchiveRestore,
   ArrowUpRight,
   Eye,
   EyeOff,
-  Folder,
   GitBranch,
   Lock,
   Pencil,
@@ -14,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type {
   BootstrapResponse,
   DeliveryView,
@@ -46,7 +45,7 @@ import {
 import { buildIDEJump, launchIDE, resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type ProjectTab } from '../lib/router';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 function ThreadRow({ t, mark }: { t: TaskSummary; mark: SessionMark }) {
   return (
@@ -293,7 +292,7 @@ function ProjectSettingsTab({
                     {isGitPart ? (
                       <GitBranch size={13.5} strokeWidth={1.7} className="muted" />
                     ) : (
-                      <Folder size={13.5} strokeWidth={1.6} className="muted" />
+                      <WorkbenchIcon name="Folder" size={13.5} className="muted" />
                     )}
                     <span className="pset-part-name">{part.name}</span>
                     {isGitPart && part.repoIdentity && !part.repoIdentity.startsWith('folder:') && (
@@ -358,7 +357,7 @@ function ProjectSettingsTab({
                                 size={13.5}
                               />
                             ) : (
-                              <Folder size={13} className="muted" />
+                              <WorkbenchIcon name="Folder" size={13} className="muted" />
                             )}
                             <span className="pset-loc-mach">{mLabel}</span>
                             <span className="pset-loc-path mono ell" title={loc.absPath}>
@@ -708,6 +707,7 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
   const qc = useQueryClient();
   const project = boot.projects.find((p) => p.projectId === projectId);
   const [threadScope, setThreadScope] = useState<'active' | 'archived'>('active');
+  const resting = useResting();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const tasksQ = useProjectTasks(projectId, true, 'active');
   const archivedTasksQ = useProjectTasks(projectId, tab === 'threads' && threadScope === 'archived', 'only');
@@ -943,13 +943,13 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
                             归档于 {relTime(t.archivedAt ?? t.updatedAt)}
                           </span>
                         </button>
-                        <div className="arch-row-acts">
+                        <div className="arch-row-acts" inert={resting}>
                           <button
                             type="button"
                             className="btn ghost sm"
                             onClick={() => void handleRestoreArchived(t)}
                           >
-                            <ArchiveRestore size={12.5} strokeWidth={1.6} /> 恢复
+                            <WorkbenchIcon name="ArchiveRestore" size={12.5} /> 恢复
                           </button>
                           {confirming ? (
                             <>

@@ -1,0 +1,196 @@
+import type {
+  AttemptView, BootstrapResponse, ChildTaskView, DeliveryView, EventRecord, Hebi8LineNode,
+  TaskBoardResponse, TaskState, TaskSummary, TaskTimelineResponse,
+} from '../generated/protocol';
+import { diffFile } from './diff';
+import { blobs } from './media';
+
+export const deliveryId = 'lunar-pass';
+export const mainId = 'lunar';
+
+export function previewTimelines(boot: BootstrapResponse, now: number) {
+  const timelines = new Map<string, TaskTimelineResponse>();
+  const raw = new Map<string, EventRecord[]>();
+  let seq = 0;
+
+  function addTask(taskId: string, projectId: string, title: string, goal: string, state: TaskState, minutesAgo = 0) {
+    const updatedAt = now - minutesAgo * 60_000;
+    const task: TaskSummary = {
+      taskId, projectId, title, goal, state, requiredCapability: 'code', preferredAdapter: 'agy',
+      openAnnotationCount: 0, queuedInputCount: 0, deliveryCount: 0, workerCount: 0, version: 3,
+      readyVersion: state === 'in_review' ? 3 : 0, createdBy: 'human', createdAt: updatedAt - 150_000, updatedAt,
+    };
+    const tl: TaskTimelineResponse = {
+      task, attempts: [], deliveries: [], annotations: [], approvals: [], pendingInputs: [], events: [],
+      boardMembers: [], sources: [], runtimeConfig: { model: 'gemini-4-carbon', thought_level: 'high', mode: 'auto' },
+      contextUsage: { used: 68_000, size: 200_000, updatedAt },
+    };
+    timelines.set(taskId, tl);
+    return tl;
+  }
+
+  function turn(tl: TaskTimelineResponse, promptText: string, reply: string, options: Partial<AttemptView> = {}, process = false) {
+    const task = tl.task;
+    const project = boot.projects.find((p) => p.projectId === task.projectId);
+    const part = project?.parts?.[0];
+    const location = part?.locations[0];
+    const attemptNo = tl.attempts.length + 1;
+    const startedAt = task.createdAt + attemptNo * 45_000;
+    const attempt: AttemptView = {
+      attemptId: `${task.taskId}-a${attemptNo}`, attemptNo, taskId: task.taskId, projectId: task.projectId,
+      adapter: task.preferredAdapter, machineId: location?.machineId ?? 'hub-node', partId: part?.partId,
+      locationId: location?.locationId, isolation: location?.isolation, worktreePath: location?.absPath,
+      triggerKind: attemptNo === 1 ? 'initial' : 'followup', state: 'succeeded', promptText, startedAt,
+      finishedAt: startedAt + 17_000, ...options,
+    };
+    tl.attempts.push(attempt);
+    const events: EventRecord[] = [];
+    function event(kind: EventRecord['kind'], payload: EventRecord['payload']) {
+      events.push({
+        seq: ++seq, eventId: `event-${seq}`, streamId: attempt.attemptId, taskId: task.taskId,
+        attemptId: attempt.attemptId, projectId: task.projectId, kind, actorId: 'mac-node', actorKind: 'runner',
+        visibility: 'raw_acp', payload, createdAt: startedAt + events.length * 3_000,
+      });
+    }
+    if (process) {
+      event('acp.thought_batch', { text: '先复现网络切换，再比对两次读取的内容摘要和预览位置。' });
+      for (const [name, title] of [
+        ['read', 'src/connection.ts'], ['read', 'src/media.ts'], ['edit', 'src/connection.ts'], ['shell', 'pnpm test'],
+      ]) event('acp.tool_call', { toolCallId: `step-${seq}`, name, title, status: 'completed' });
+    }
+    if (reply) event('acp.message_batch', { text: reply });
+    raw.set(attempt.attemptId, events);
+    return attempt;
+  }
+
+  const parent = addTask(mainId, 'orbit', '个人 ADE 视觉与无感漫游', '切换网络时，让我能接着读刚才的内容。', 'in_review', 3);
+  const first = turn(parent, parent.task.goal,
+    '我把连接状态移到了右侧的轨道环。连接变慢时，外圈会变成虚线，正文、批注和已打开的图片仍留在原处。');
+  const cache = addTask('cache', 'orbit', 'Blob 不可变本地缓存', '验证媒体在弱网下的表现。', 'done', 5);
+  turn(cache, cache.task.goal, '## 两次读取，只有一次网络请求\n\n按内容摘要找到同一份图片。重连前后，页面使用的对象地址保持不变。\n\n- 首次读取失败可手动重试\n- 已有的图和文档可以离线查看');
+  const layout = addTask('spacing', 'orbit', '分屏输入基线', '缩窄右栏并检查输入区是否齐平。', 'running', 1);
+  const layoutAttempt = turn(layout, layout.task.goal, '正在比对窄窗、多行输入和附带批注时的两侧高度。', { state: 'running', finishedAt: null });
+  layout.task.activeAttemptId = layoutAttempt.attemptId;
+  layout.task.activeAttemptState = 'running';
+  for (const child of [cache, layout]) {
+    child.task.parentTaskId = mainId;
+    child.task.rootTaskId = mainId;
+    child.task.delegatedByAttemptId = first.attemptId;
+    child.task.delegatedRole = child.task.taskId;
+    child.parentSummary = parent.task;
+    child.contextUsage!.used = child === cache ? 38_000 : 25_000;
+  }
+  parent.task.childCount = 2;
+  parent.task.activeChildCount = 1;
+
+  function children(parentTaskId: string, includeArchived = false): ChildTaskView[] {
+    return [...timelines.values()]
+      .filter(({ task }) => task.parentTaskId === parentTaskId && (includeArchived || !task.archivedAt))
+      .map(({ task, attempts }) => ({
+        ...task, parentTaskId, machineId: attempts[0].machineId, model: 'gemini-4-carbon',
+        openApprovalCount: 0, attemptCount: attempts.length,
+      }));
+  }
+
+  const board: TaskBoardResponse = {
+    taskId: mainId, latestSeq: 2, members: [], messages: [
+      { seq: 1, messageId: 'msg-1', taskId: mainId, projectId: 'orbit', authorName: 'human', targetMention: 'all',
+        body: '请各自记录一次断网切换前后的界面变化。', status: 'consumed', createdAt: now - 240_000 },
+      { seq: 2, messageId: 'msg-2', taskId: mainId, projectId: 'orbit', authorName: 'cache',
+        body: '图片命中本地缓存，重连期间没有空白帧。', status: 'posted', createdAt: now - 210_000 },
+    ],
+  };
+  parent.boardMessageCount = board.latestSeq;
+  const second = turn(parent, '', '## 月影下的连续画布\n\n插图和阅读笔记已放在下方。展开原图可以查看细节，设计稿和笔记可以并排审阅。', {
+    triggerKind: 'child_result', outputDeliveryId: deliveryId,
+    childResult: {
+      childTaskId: 'cache', childTitle: cache.task.title, childState: 'succeeded', childRole: 'cache',
+      summary: '**离线回读通过**\n\n同一份图片在两次切换网络后仍可查看。\n\n- 哈希命中\n- 未重复请求',
+    },
+  }, true);
+  const delivery: DeliveryView = {
+    deliveryId, projectId: 'orbit', taskId: mainId, attemptId: second.attemptId, sourceMachineId: 'mac-node',
+    repoIdentity: 'orbit', baseSha: 'b17d034'.padEnd(40, '1'), headSha: 'ea804ac'.padEnd(40, '2'),
+    gitRef: 'refs/heads/design/lunar', kind: 'mixed', summary: '切换网络后继续阅读', ryugiSyncState: 'none',
+    manifest: { filesChanged: 1, insertions: diffFile.insertions, deletions: diffFile.deletions, blobs: blobs.slice(0, 3), worktreePath: second.worktreePath },
+    lateArrival: false, pinned: false, openAnnotations: 0, createdAt: parent.task.updatedAt,
+  };
+  parent.task.latestDeliveryId = deliveryId;
+  parent.task.latestDeliveryHead = delivery.headSha;
+  parent.task.deliveryCount = 1;
+  parent.deliveries.push(delivery);
+
+  const folder = addTask('field', 'notes', '整理沿岸观测手记', '把沿岸观测整理成一篇手记，并把潮位数据单独保留。', 'in_review', 18);
+  turn(folder, folder.task.goal, '## 潮水退去以后\n\n将三次观测按潮位排序，合并了重复的地点描述。手记和原始数据分别保存在当前目录中。', {
+    folderChanges: { totalAdds: 23, totalDels: 6, files: [
+      { path: 'shoreline.md', kind: 'mod', insertions: 15, deletions: 6 },
+      { path: 'tides.csv', kind: 'add', insertions: 8, deletions: 0 },
+    ] },
+  });
+  const approval = addTask('tides', 'atlas', '更新潮汐采样表', '检查并合入本周新增的采样点。', 'waiting_approval', 8);
+  const pending = turn(approval, approval.task.goal, '采样点已核对，等待确认写入汇总表。', { state: 'waiting_approval', finishedAt: null });
+  approval.task.activeAttemptId = pending.attemptId;
+  approval.task.activeAttemptState = 'waiting_approval';
+  approval.approvals.push({
+    approvalId: 'update-atlas', taskId: 'tides', projectId: 'atlas', attemptId: pending.attemptId,
+    kind: 'acp_tool_permission', actionName: '更新汇总表', targetEnv: 'atlas', inputSha: '', payloadSha256: '',
+    payload: { path: 'samples.csv' }, requestedBy: 'agent', state: 'pending', createdAt: now - 480_000,
+    expiresAt: now + 3_600_000, options: [{ id: 'allow', label: '允许一次', kind: 'allow_once' }, { id: 'reject', label: '拒绝', kind: 'reject_once' }],
+  });
+
+  for (const [id, project, title, goal, reply, status, age] of [
+    ['export', 'atlas', '修复海图导出边界', '核对矢量导出后被裁掉的坐标轴。', '已定位到左侧留白不足。', 'failed', 23],
+    ['mapping', 'atlas', '校准海岸线等高线', '比对低潮线与岸线。', '正在核对三个样本区间。', 'running', 12],
+    ['context', 'orbit', '上下文连续性收敛', '整理接续时需要的上下文。', '保留了最近的决策和未完成的验证。', 'done', 95],
+    ['palette', 'notes', '晨昏色板采集', '整理几组蓝灰色的参考。', '浅色纸面和夜间底色已经分开标注。', 'done', 120],
+    ['typography', '_scratch', '衬线数字的选择', '找一组适合表盘的罗马数字。', '衬线体的横竖对比更适合细刻度。', 'done', 184],
+    ['archive', 'orbit', '归档旧版导航草图', '整理上个版本的导航草图。', '已记录四个入口的顺序。', 'done', 1500],
+  ] as const) {
+    const tl = addTask(id, project, title, goal, status, age);
+    const attempt = turn(tl, goal, reply, { state: status === 'done' ? 'succeeded' : status });
+    if (status === 'running') {
+      tl.task.activeAttemptId = attempt.attemptId;
+      tl.task.activeAttemptState = 'running';
+      attempt.finishedAt = null;
+    }
+    if (id === 'palette') {
+      attempt.outputDeliveryId = 'swatches';
+      tl.task.latestDeliveryId = attempt.outputDeliveryId;
+      tl.task.deliveryCount = 1;
+      tl.deliveries.push({
+        ...delivery, deliveryId: attempt.outputDeliveryId, projectId: project, taskId: id, attemptId: attempt.attemptId,
+        kind: 'ryugi_artifact', summary: title, sourceMachineId: attempt.machineId, createdAt: tl.task.updatedAt,
+        repoIdentity: project, headSha: '', baseSha: '', gitRef: '',
+        manifest: { filesChanged: 0, insertions: 0, deletions: 0, blobs: [blobs[3]] },
+      });
+    }
+    if (id === 'archive') tl.task.archivedAt = now - 1_800_000;
+  }
+
+  const pa = addTask('hebi8', '_pa', 'Hebi8 主对话', '今天可以从哪里接着做？', 'in_review', 2);
+  turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。');
+  const line: Hebi8LineNode[] = [];
+  function segment(title: string, summary: string, hours: number, covers?: string[], turns = 1): Hebi8LineNode {
+    const from = now - (hours + 1) * 3_600_000;
+    const to = from + 3_600_000;
+    const start = 1 + line.reduce((n, item) => n + (item.attemptRange?.turnCount ?? 0), 0);
+    const end = start + turns - 1;
+    const node: Hebi8LineNode = {
+      v: 1, id: `node-${line.length + 1}`, kind: covers ? 'fold' : 'segment', level: covers ? 1 : 0, seq: line.length + 1,
+      title, summary, summaryQuality: 'written', covers, coversFromMs: from, coversToMs: to, createdAtMs: to,
+      attemptRange: covers ? undefined : {
+        startAttemptId: `hebi8-a${start}`, endAttemptId: `hebi8-a${end}`,
+        startAttemptNo: start, endAttemptNo: end, turnCount: turns,
+      },
+      coversFrom: new Date(from).toISOString(), coversTo: new Date(to).toISOString(), createdAt: new Date(to).toISOString(),
+    };
+    line.push(node);
+    return node;
+  }
+  const a = segment('目录与设备', '将手记和项目放在不同的工作区。', 30);
+  const b = segment('设计稿审阅', '用全宽模式检查横向设计图。', 26);
+  const merged = segment('跨目录工作流', '用跳转卡片在手记、图稿和代码之间切换。', 24, [a.id, b.id]);
+  a.foldedInto = b.foldedInto = merged.id;
+  segment('输入与审阅', '主会话和分屏共用同一个输入区。', 4);
+  return { timelines, raw, children, board, delivery, parent, pa, line, segment, addTask, turn };
+}

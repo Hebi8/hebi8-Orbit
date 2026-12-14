@@ -28,10 +28,11 @@ import {
 } from '../lib/format';
 import { navigate, paths } from '../lib/router';
 import { useImeGuard } from '../lib/ime';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { workspaceKey } from '../preview/mode';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
-const COLLAPSED_STORAGE_KEY = 'orbit.rightCardCollapsed';
+const COLLAPSED_STORAGE_KEY = workspaceKey('orbit.rightCardCollapsed');
 
 function readCollapsedMap(): Record<string, boolean> {
   try {
@@ -141,6 +142,7 @@ export function RightCard({
   const openReview = useWorkbenchStore((s) => s.openReview);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(readCollapsedMap);
+  const resting = useResting();
   const [adding, setAdding] = useState(false);
   const [kind, setKind] = useState<TaskSourceKind>('link');
   const [label, setLabel] = useState('');
@@ -347,7 +349,7 @@ export function RightCard({
         count={tl.sources.length > 0 ? tl.sources.length : undefined}
         collapsed={!!collapsedMap.workspace}
         onToggle={toggleSec}
-        action={
+        action={!resting && (
           <button
             type="button"
             className="ib fsec-add-btn"
@@ -360,7 +362,7 @@ export function RightCard({
           >
             <Plus size={12} strokeWidth={1.7} />
           </button>
-        }
+        )}
       >
         {workspacePath && (
           <div className="frow is-static" title={workspacePath}>
@@ -387,7 +389,7 @@ export function RightCard({
               type="button"
               className="ib hov"
               title="移除"
-              disabled={delSrc.isPending}
+              disabled={resting || delSrc.isPending}
               onClick={() => delSrc.mutate(s.sourceId)}
             >
               <X size={12} strokeWidth={1.6} />
@@ -395,7 +397,7 @@ export function RightCard({
           </div>
         ))}
 
-        {adding ? (
+        {!resting && adding ? (
           <form
             className="srcform"
             onSubmit={(e) => {
@@ -441,7 +443,7 @@ export function RightCard({
             </div>
           </form>
         ) : (
-          tl.sources.length === 0 && (
+          !resting && tl.sources.length === 0 && (
             <button type="button" className="flink faint" onClick={() => setAdding(true)}>
               <Plus size={11.5} strokeWidth={1.6} /> 添加参考来源
             </button>

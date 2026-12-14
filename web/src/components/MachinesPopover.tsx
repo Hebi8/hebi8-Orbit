@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, SlidersHorizontal } from 'lucide-react';
 import type { MachineView } from '../generated/protocol';
-import { useHubLatency } from '../hooks/useHubLatency';
 import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
 import { cleanMachineName, humanResourceLabel } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
@@ -73,7 +72,7 @@ export function MachinesPopover({
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
-  const latency = useHubLatency();
+  const latency = useWorkbenchStore((s) => s.hubLatency);
 
   const workspaceName = workspaceNameOverride || defaultWorkspaceName || 'Home LAN';
   const [renaming, setRenaming] = useState(false);

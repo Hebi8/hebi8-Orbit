@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Archive, ChevronRight, Folder, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
+import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type {
   BootstrapResponse,
   ChildTaskView,
@@ -11,7 +12,6 @@ import type {
   TaskSummary,
 } from '../generated/protocol';
 import { useManyProjectTasks, useTaskChildren, useTimeline } from '../hooks/queries';
-import { useHubLatency } from '../hooks/useHubLatency';
 import { api, errMsg } from '../lib/api';
 import {
   SCRATCH_PROJECT_ID,
@@ -29,7 +29,7 @@ import {
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { navigate, paths, type Route } from '../lib/router';
 import { resolveHebi8NavMark } from '../lib/v41';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, selectOrbitPhase, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { BrandMark, BrandWordmark, CaretIcon, DirectLocalIcon, PAIcon } from './Icons';
 import { StatusMark } from './StatusMark';
 
@@ -153,6 +153,7 @@ function SidebarThreadItem({
   onArmArchive: () => void;
   onConfirmArchive: () => void;
 }) {
+  const resting = useResting();
   const hasChildren = childCount > 0;
   // Conditional status bleed-through (v4 invariant):
   // Collapsed -> rollup children onto parent row; Expanded -> parent shows its own status only.
@@ -188,7 +189,7 @@ function SidebarThreadItem({
           <span className="tt">{taskTitle(task)}</span>
           <StatusMark mark={displayedMark} />
         </button>
-        {archiveArmed ? (
+        {resting ? null : archiveArmed ? (
           <button
             type="button"
             className="th-arch-btn is-armed"
@@ -200,7 +201,7 @@ function SidebarThreadItem({
               onConfirmArchive();
             }}
           >
-            <Archive size={11} strokeWidth={1.8} />
+            <WorkbenchIcon name="Archive" size={11} />
             <span>确认</span>
           </button>
         ) : (
@@ -215,7 +216,7 @@ function SidebarThreadItem({
               onArmArchive();
             }}
           >
-            <Archive size={11.5} strokeWidth={1.7} />
+            <WorkbenchIcon name="Archive" size={11.5} />
           </button>
         )}
       </div>
@@ -245,9 +246,9 @@ function WorkspaceFooterButton({
   open: boolean;
   onClick: () => void;
 }) {
-  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
+  const phase = useWorkbenchStore(selectOrbitPhase);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
-  const latency = useHubLatency();
+  const latency = useWorkbenchStore((s) => s.hubLatency);
 
   const machines = boot.machines;
   const anyOnline = machines.length === 0 || machines.some((m) => m.status === 'online');
@@ -274,25 +275,13 @@ function WorkspaceFooterButton({
       window.location.hostname === '::1');
   const isDirectLocal =
     !unreachable &&
-    wsStatus !== 'reconnecting' &&
+    phase === 'in-orbit' &&
     (isLoopbackHost || (!!effectiveLocalId && !!hubMachine && effectiveLocalId === hubMachine.machineId));
 
-  const degraded =
-    !unreachable &&
-    (isFailover || wsStatus === 'reconnecting' || (typeof latency === 'number' && latency >= 80));
-
-  const statusText = unreachable
-    ? '离线'
-    : wsStatus === 'reconnecting'
-      ? '重连中'
-      : isDirectLocal
-        ? '直连本机'
-        : typeof latency === 'number'
-          ? `${latency}ms`
-          : '';
-
-  const dotClass = unreachable ? 'off' : degraded ? 'mid' : 'good';
-  const latClass = unreachable ? 'off' : degraded ? 'mid' : 'good';
+  const statusText = phase === 'umbra' ? 'umbra'
+    : phase === 'coasting' || unreachable ? 'coasting'
+    : isDirectLocal ? '直连本机'
+    : typeof latency === 'number' ? `${latency}ms` : '';
 
   return (
     <button
@@ -302,7 +291,11 @@ function WorkspaceFooterButton({
       aria-label={statusText ? `${workspaceName} · ${statusText}` : workspaceName}
       onClick={onClick}
     >
-      <span className={`ws-dot ${dotClass}`} aria-hidden="true" />
+      <svg className="orbit-indicator" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.2" stroke="currentColor" strokeDasharray={phase === 'coasting' ? '2 2' : undefined} />
+        <circle cx="7" cy="1.8" r="1.25" fill="currentColor" />
+        <circle cx="11.4" cy="9.6" r="1.1" fill="currentColor" />
+      </svg>
       <span className="hn ell">{workspaceName}</span>
       {isDirectLocal ? (
         <span
@@ -313,7 +306,7 @@ function WorkspaceFooterButton({
           <DirectLocalIcon size={13} />
         </span>
       ) : (
-        statusText && <span className={`hl mono ${latClass}`}>{statusText}</span>
+        statusText && <span className="hl mono">{statusText}</span>
       )}
     </button>
   );
@@ -469,7 +462,8 @@ export function Sidebar({
   return (
     <aside className="side">
       <div className="side-in">
-        <div className="brand">
+        <div className="window-drag traffic-space" aria-hidden="true" />
+        <div className="brand window-drag">
           <BrandMark />
           <BrandWordmark />
           <div className="brand-acts">
@@ -521,7 +515,7 @@ export function Sidebar({
                     <CaretIcon />
                   </button>
                   <button type="button" className="pname" onClick={() => navigate(paths.project(p.projectId))}>
-                    <Folder size={12.5} strokeWidth={1.7} className="ph-folder-ico" aria-hidden="true" />
+                    <WorkbenchIcon name="Folder" size={12.5} className="ph-folder-ico" />
                     <span className="pn ell">{p.displayName}</span>
                   </button>
                   <button
@@ -641,7 +635,7 @@ export function Sidebar({
             aria-label="已归档会话"
             onClick={() => navigate(paths.archived())}
           >
-            <Archive size={14} strokeWidth={1.6} />
+            <WorkbenchIcon name="Archive" size={14} />
           </button>
         </div>
       </div>

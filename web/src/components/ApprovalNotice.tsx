@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { ApprovalView } from '../generated/protocol';
 import { api, errMsg } from '../lib/api';
 import { approvalPreview } from '../lib/format';
-import { toast } from '../store/useWorkbenchStore';
+import { useResting, toast } from '../store/useWorkbenchStore';
 
 function isAllowKind(kind: string, label: string): boolean {
   const s = `${kind} ${label}`.toLowerCase();
@@ -33,6 +33,7 @@ export function useDecideApproval() {
 
 /** The approval option buttons, honoring the human-only decide contract (expected attempt + payload sha). */
 export function ApprovalButtons({ approval, big }: { approval: ApprovalView; big?: boolean }) {
+  const resting = useResting();
   const decide = useDecideApproval();
   const opts = approval.options.length
     ? approval.options
@@ -49,7 +50,7 @@ export function ApprovalButtons({ approval, big }: { approval: ApprovalView; big
             key={o.id}
             type="button"
             className={`btn ${allow ? 'pri' : ''} ${big ? 'big' : ''}`}
-            disabled={decide.isPending}
+            disabled={resting || decide.isPending}
             onClick={() => decide.mutate({ approval, optionId: o.id })}
           >
             {o.label}

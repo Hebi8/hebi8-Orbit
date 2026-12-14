@@ -1,3 +1,4 @@
+import { isPreview, workspaceKey } from '../preview/mode.ts';
 import type {
   BoardMemberCursor,
   ChildTaskView,
@@ -32,7 +33,7 @@ export const IDE_OPTIONS: { id: IDEScheme; label: string }[] = [
   { id: 'zed', label: 'Zed' },
 ];
 
-const SSH_ALIAS_STORAGE_PREFIX = 'orbit.sshAlias.';
+const SSH_ALIAS_STORAGE_PREFIX = workspaceKey('orbit.sshAlias.');
 
 export function ideLabel(scheme: IDEScheme): string {
   return IDE_OPTIONS.find((x) => x.id === scheme)?.label ?? scheme;
@@ -595,6 +596,7 @@ export function resolveBoardMessageFileContext(params: {
 
 /** Hands a custom-scheme IDE URI to the OS without leaving the SPA. */
 export function launchIDE(uri: string) {
+  if (isPreview) return;
   const a = document.createElement('a');
   a.href = uri;
   a.rel = 'noopener noreferrer';

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, Layers, MessageSquare, X } from 'lucide-react';
+import { ChevronDown, Layers, Maximize2, MessageSquare, Minimize2, X } from 'lucide-react';
 import type { BootstrapResponse } from '../generated/protocol';
 import { DiffIcon } from '../components/Icons';
 import { MdLinkProvider } from '../components/Md';
@@ -26,6 +26,8 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   const review = useWorkbenchStore((s) => s.review);
   const reviewRatios = useWorkbenchStore((s) => s.reviewRatios);
   const setRatio = useWorkbenchStore((s) => s.setReviewRatio);
+  const wide = useWorkbenchStore((s) => s.reviewSessionHidden && s.review?.tab === 'art');
+  const setWide = useWorkbenchStore((s) => s.setReviewSessionHidden);
   const close = useWorkbenchStore((s) => s.closeReview);
   const openReview = useWorkbenchStore((s) => s.openReview);
   const setDelivery = useWorkbenchStore((s) => s.setReviewDelivery);
@@ -218,6 +220,17 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
 
   const leftHeaderEnd = (
     <>
+      {review.tab === 'art' && (
+        <button type="button" className="ib no-mobile" aria-label={wide ? '显示会话' : '全宽预览'}
+          title={wide ? '显示会话' : '全宽预览'} onClick={() => setWide(!wide)}>
+          {wide ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+        </button>
+      )}
+      {wide && (
+        <button type="button" className="ib no-mobile" aria-label="关闭审阅返回会话" onClick={close}>
+          <X size={14} />
+        </button>
+      )}
       <div className="seg only-mobile">
         <button type="button" className={mobilePane === 'artifact' ? 'on' : ''} onClick={() => setMobilePane('artifact')}>
           审阅
@@ -238,7 +251,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
       <section className="rev-dialog" role="dialog" aria-modal="true" aria-label="审阅浮层" data-review-overlay="true">
         <div
           ref={bodyRef}
-          className={`rev-grid mobile-${mobilePane}`}
+          className={`rev-grid mobile-${mobilePane}${wide ? ' session-hidden' : ''}`}
           style={{ gridTemplateColumns: `minmax(360px, ${ratio}fr) 1px minmax(340px, ${100 - ratio}fr)` }}
         >
           {/* Left: Source Review or Artifacts */}

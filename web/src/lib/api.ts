@@ -1,3 +1,7 @@
+import { isPreview, workspaceKey } from '../preview/mode';
+import { blobPath, cachedBlob, saveBlob } from './blobCache';
+import { isCurfewActive } from './orbit';
+import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
   AgentAuthSessionResponse,
   FleetUpdateStatusResponse,
@@ -112,10 +116,10 @@ import {
   type LocalCoreHelperStatus,
 } from './v41';
 
-const DEV_TOKEN_KEY = 'orbit.devToken';
-const CLIENT_TOKEN_KEY = 'orbit.clientToken';
-const DESKTOP_FLAG_KEY = 'orbit.desktopShell';
-const DESKTOP_HELPER_PORT_KEY = 'orbit.desktopHelperPort';
+const DEV_TOKEN_KEY = workspaceKey('orbit.devToken');
+const CLIENT_TOKEN_KEY = workspaceKey('orbit.clientToken');
+const DESKTOP_FLAG_KEY = workspaceKey('orbit.desktopShell');
+const DESKTOP_HELPER_PORT_KEY = workspaceKey('orbit.desktopHelperPort');
 
 export function detectAndRememberDesktopShell(): boolean {
   try {
@@ -153,7 +157,7 @@ export function detectAndRememberDesktopShell(): boolean {
 
 export function getDesktopHelperPort(): number | null {
   try {
-    if (!isDesktopShell()) return null;
+    if (isPreview || !isDesktopShell()) return null;
     return parseDesktopHelperPort(sessionStorage.getItem(DESKTOP_HELPER_PORT_KEY));
   } catch {
     return null;
@@ -169,6 +173,7 @@ export function isDesktopShell(): boolean {
 }
 
 export function openDesktopSetup(target?: { origin?: string; hostName?: string; discoveryId?: string }) {
+  if (isPreview) return;
   const q = new URLSearchParams();
   if (target?.origin) q.set('origin', target.origin);
   if (target?.hostName) q.set('host', target.hostName);
@@ -233,6 +238,14 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
   const headers = new Headers(init.headers);
   const method = (init.method ?? 'GET').toUpperCase();
   const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+
+  // A mutation queued offline may resume after the composer has already closed for the night.
+  if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
+    const { curfewCutoff, previewPhase } = useWorkbenchStore.getState();
+    if (previewPhase === 'umbra' || isCurfewActive(curfewCutoff)) {
+      throw new ApiError(0, 'CURFEW_ACTIVE', '已转入夜间背阳静默 · 明日自动接续');
+    }
+  }
 
   let body: BodyInit | undefined;
   if (json !== undefined) {
@@ -655,29 +668,17 @@ export const api = {
     return res.artifacts ?? [];
   },
 
-  blobUrl(sha256: string): string {
-    const devToken = getStoredDevToken();
-    const base = `/api/blobs/${enc(sha256)}`;
-    return devToken ? `${base}?token=${enc(devToken)}` : base;
-  },
-
-  async fetchBlob(sha256: string): Promise<Blob> {
-    const headers = new Headers();
-    const clientToken = getStoredClientToken();
-    const devToken = getStoredDevToken();
-    if (clientToken) {
-      headers.set('Authorization', `Bearer ${clientToken}`);
-    } else if (devToken) {
-      headers.set('X-Orbit-Dev-Token', devToken);
-    }
-    const resp = await fetch(`/api/blobs/${enc(sha256)}`, {
-      headers,
-      credentials: 'omit',
+  fetchBlob(sha256: string): Promise<Blob> {
+    return cachedBlob(sha256, async () => {
+      const headers = new Headers();
+      const clientToken = getStoredClientToken();
+      const devToken = getStoredDevToken();
+      if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
+      else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
+      const resp = await fetch(blobPath(sha256), { headers, credentials: 'omit' });
+      if (!resp.ok) throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
+      return resp.blob();
     });
-    if (!resp.ok) {
-      throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
-    }
-    return resp.blob();
   },
 
   async fetchBlobText(sha256: string): Promise<string> {
@@ -686,18 +687,7 @@ export const api = {
   },
 
   async downloadBlob(sha256: string, filename: string): Promise<void> {
-    const blob = await api.fetchBlob(sha256);
-    const objUrl = URL.createObjectURL(blob);
-    try {
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = filename || sha256;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } finally {
-      window.setTimeout(() => URL.revokeObjectURL(objUrl), 10_000);
-    }
+    saveBlob(await api.fetchBlob(sha256), filename || sha256);
   },
 
   claimAuthHandoff(code: string): Promise<ClaimAuthHandoffResponse> {
@@ -1008,18 +998,7 @@ export const api = {
     if (!resp.ok) {
       throw new ApiError(resp.status, '', `下载文件失败 (HTTP ${resp.status})`);
     }
-    const blob = await resp.blob();
-    const objUrl = URL.createObjectURL(blob);
-    try {
-      const a = document.createElement('a');
-      a.href = objUrl;
-      a.download = relPath.split('/').pop() || relPath;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } finally {
-      window.setTimeout(() => URL.revokeObjectURL(objUrl), 10_000);
-    }
+    saveBlob(await resp.blob(), relPath.split('/').pop() || relPath);
   },
 
   promoteFolderChanges(taskId: string, attemptId?: string): Promise<PromoteFolderChangesResponse> {

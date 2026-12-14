@@ -1,55 +1,53 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
+import { isPreview } from '../preview/mode';
+import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 const HEALTH_PING_INTERVAL_MS = 15_000;
 
-/**
- * Measures round-trip latency to the connected Orbit Hub (`/api/health`), mirroring
- * Lody LAN fork's `useLanHubLatency`: `undefined` until first probe, `null` when unreachable.
- * Pauses while the browser tab is hidden.
- */
-export function useHubLatency(): number | null | undefined {
-  const [latency, setLatency] = useState<number | null | undefined>(undefined);
-
+/** One visible-tab probe for both the orbit and the workspace popover. */
+export function useHubLatency(enabled: boolean) {
+  const reconnect = useWorkbenchStore((s) => s.wsReconnectSeq);
   useEffect(() => {
-    let active = true;
-    let inflight = false;
-
-    const measure = () => {
-      if (inflight || document.visibilityState === 'hidden') return;
-      inflight = true;
+    if (!enabled || isPreview) return;
+    let pending: AbortController | undefined;
+    const setLatency = (hubLatency: number | null) => useWorkbenchStore.setState({ hubLatency });
+    const cancel = () => {
+      pending?.abort();
+      pending = undefined;
+    };
+    const offline = () => {
+      cancel();
+      setLatency(null);
+    };
+    const measure = async () => {
+      if (pending || document.hidden) return;
+      if (!navigator.onLine) return offline();
+      const request = new AbortController();
+      pending = request;
       const start = performance.now();
-      const ctrl = new AbortController();
-      const timeout = window.setTimeout(() => ctrl.abort(), 5000);
-      fetch('/api/health', { cache: 'no-store', credentials: 'omit', signal: ctrl.signal })
-        .then((res) => {
-          window.clearTimeout(timeout);
-          inflight = false;
-          if (!active) return;
-          if (!res.ok) {
-            setLatency(null);
-            return;
-          }
-          setLatency(Math.max(1, Math.round(performance.now() - start)));
-        })
-        .catch(() => {
-          window.clearTimeout(timeout);
-          inflight = false;
-          if (active) setLatency(null);
-        });
+      const timeout = window.setTimeout(() => request.abort(), 5000);
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store', credentials: 'omit', signal: request.signal });
+        if (pending === request) setLatency(res.ok ? Math.max(1, Math.round(performance.now() - start)) : null);
+      } catch {
+        if (pending === request) setLatency(null);
+      } finally {
+        window.clearTimeout(timeout);
+        if (pending === request) pending = undefined;
+      }
     };
-
-    measure();
+    const onVisibility = () => document.hidden ? cancel() : void measure();
+    void measure();
     const timer = window.setInterval(measure, HEALTH_PING_INTERVAL_MS);
-    const onVis = () => {
-      if (document.visibilityState === 'visible') measure();
-    };
-    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('offline', offline);
+    window.addEventListener('online', measure);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      active = false;
+      cancel();
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('offline', offline);
+      window.removeEventListener('online', measure);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, []);
-
-  return latency;
+  }, [enabled, reconnect]);
 }

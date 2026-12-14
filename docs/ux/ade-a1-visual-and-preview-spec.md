@@ -1,0 +1,54 @@
+# Personal ADE · A1 visual and preview specification
+
+A1 is the visual layer for the [v4 workbench](subsession-ux-v4-spec.md). Conversations, documents and source review share one surface. The product React components are the design reference. The old hand-written Ryugi boards are historical material only.
+
+## Window and surfaces
+
+- Use `mygo.TitleBarHiddenInset` and the native launch colors `light-dark(#f6f8fb, #10141c)`. In the desktop shell, the sidebar clears the native controls vertically. A collapsed header reserves the actual left inset, with a 76px default. Honor the right inset on platforms with right-side controls. Mark empty chrome as draggable and interactive descendants as non-draggable.
+- Dark paper uses `#10141c` across sidebar and stage, silver text `#e7edf6`, lunar steel `#9ab3d4` and a small corona mark `#cf7d66`. Light paper uses `#f5f7fa`, ink `#131822`, steel `#4f6b8a` and corona `#b8644f`. Use the semantic tokens in `web/src/index.css`.
+- Separate sections with whitespace and 1px fading gradients. Keep the 2.5px urgent-row arc, single trailing status slot, 1.5px communication rails and transparent full-width folder change strip. Floating menus, lightboxes and dialogs use legible raised surfaces. The split composer has one continuous top line across the sash.
+- Settings and the preview switcher share the same controls. `data-icon-style` selects `hairline` (default, 1.35px) or `orbital` (double, single or dotted circles for duty, peer and worker). `data-btn-style` selects `ghost-pill` (default, soft translucent primary) or `filament` (short illuminated baseline). The two preferences and theme persist locally.
+
+## Clock and rest
+
+The non-interactive 600-unit SVG sits behind the stage, cropped 180px beyond the right edge at desktop sizes. The outer track has radius 282. The rails at 203 and 218 carry 60 rungs, eleven minor diamonds and a fixed corona diamond at nine o'clock. The twelve Roman numerals rotate by `270 − (h × 30 + m × 0.5)` degrees. The reversed Greek alphabet and origin rotate by `270 + (m × 6 + s × 0.1)`. The date has no digital time or countdown. Hidden documents stop ticking.
+
+| Phase | Trigger | Behavior |
+| --- | --- | --- |
+| In orbit | Normal connection | Continuous track, ORBITAL EPOCH |
+| Coasting | Disconnected WebSocket, unreachable Hub or Hub RTT above 800ms | Dashed 4/6 track, INERTIAL COAST, retain loaded content |
+| Umbra | Local cutoff or preview rest | Stationary dim dial, UMBRA REST, read-only work surfaces |
+
+The local cutoff is opt-in. Settings stores `enabled`, `timeHHMM` (23:30) and `resumeHHMM` (07:30) on the device. Use local civil time, inclusive start and exclusive end. An earlier end crosses midnight and equal endpoints give an empty interval. Re-evaluate on minute boundaries and wake. Rest replaces the composer and its shortcuts with a one-line rail, keeps drafts and allows reading, navigating and downloading. It leaves Hub scheduling and already-running agents alone.
+
+## Immutable media
+
+The web client reads authenticated `GET /api/v1/blobs/<sha256>`. Cache only bytes and their type under the digest path in `orbit-blobs-v1`, with memory storage if CacheStorage is unavailable. Coalesce identical requests, allow three total attempts on transient failures, and offer manual retry. Image object URLs live with their query cache entry. Full-size viewing uses an inline dialog. Downloads use an anchor with a filename. HTML stays sandboxed. The artifact viewer can hide and restore its conversation pane.
+
+## Live preview
+
+Run `pnpm --dir web dev` and open [the preview](http://127.0.0.1:5173/?preview=1#/). No Hub, Runner, desktop helper or Ryugi server is needed. Only the exact search parameter `preview=1` loads the separate fixture bundle before the app mounts. Requests use the in-memory workspace. Unmodelled actions stop locally. Reload resets fixture mutations. Drafts, navigation and curfew settings use separate preview keys. Theme and visual choices are shared with the regular app.
+
+Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phase=coasting` or `&phase=umbra` before the hash to open a specific phase.
+
+| Surface | Fragment |
+| --- | --- |
+| Overview | `#/` |
+| Session, IDE, board and images | `#/t/lunar` |
+| Split, full child and sibling | `#/t/lunar?child=cache`, `#/t/cache`, `#/t/spacing` |
+| Plain folder | `#/t/field` |
+| PNG palette sample | `#/t/palette` |
+| Source Review | `#/t/lunar?review=code` |
+| Artifacts, HTML and Markdown | `#/artifacts`, `#/t/lunar?review=html`, `#/t/lunar?review=doc` |
+| Hebi8 and new thread | `#/hebi8`, `#/new?mode=project&project=orbit` |
+| Settings, offline peer and worker | `#/settings`, `#/settings?machine=aux-node`, `#/settings?machine=deploy-vps` |
+| Projects, parts and locations | `#/projects`, `#/p/orbit?tab=settings` |
+| Archive | `#/archived` |
+
+## Verification
+
+1. Switch both palettes, icon families and button treatments on real pages. Check hidden-inset clearance, collapsed navigation, mobile tabs, overlays, long titles and narrow columns.
+2. Check status aggregation before and after branch expansion. Open a child full page, switch away and confirm that the branch stays open. With a multiline draft or pending annotation on only one side, both dock top and height differences must be 0px.
+3. Exercise the process disclosure, board mentions, SSH pencil, quota popover, split diff comments, Checkpoint undo and Hebi8 fold. Test the directory picker from home, removal of a last location, duty reordering and two-step worker removal.
+4. Force both orbital states, then test actual cutoff and resume. Verify that media stays visible and drafts reappear. Independently test retries, persistence and recovery on the live transport with isolated test data.
+5. Run `pnpm --dir web test`, `pnpm --dir web build`, `make test`, `make test-desktop` and `make check-privacy`.

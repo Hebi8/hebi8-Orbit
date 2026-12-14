@@ -4,7 +4,7 @@ import { ChevronDown, ChevronRight, Eye, FoldVertical, GitBranch, Pin, PinOff, X
 import type { Hebi8LineNode, Hebi8LineSummary } from '../generated/protocol';
 import { useHebi8Expand } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
-import { toast } from '../store/useWorkbenchStore';
+import { useResting, toast } from '../store/useWorkbenchStore';
 import { Md } from './Md';
 
 export const HEBI8_HEAD_NODE_ID = '__head__';
@@ -315,7 +315,8 @@ export function Hebi8LineDrawer({
     onSelectNode(selectedNodeId === id ? null : id);
   };
 
-  const canFoldHead = pendingTurns > 0 && !busy && !folding;
+  const resting = useResting();
+  const canFoldHead = !resting && pendingTurns > 0 && !busy && !folding;
   const foldTitle =
     pendingTurns <= 0
       ? '当前活跃段暂无新增轮次可折叠'
@@ -456,7 +457,7 @@ export function Hebi8LineDrawer({
                 <button
                   type="button"
                   className={`ib ${detailNode.pinned ? 'h8-pin-active' : ''}`}
-                  disabled={pinMut.isPending}
+                  disabled={resting || pinMut.isPending}
                   onClick={() => pinMut.mutate({ nodeId: detailNode.id, pinned: !detailNode.pinned })}
                   title={detailNode.pinned ? '取消钉住' : '钉住此节点（不会被自动合并，上限 8 个）'}
                   aria-label={detailNode.pinned ? '取消钉住' : '钉住此节点'}

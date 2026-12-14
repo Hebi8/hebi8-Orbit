@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronRight, Folder, GitBranch, Pencil, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronRight, GitBranch, Pencil, X } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type { DirEntryView, MachineView, ProjectPartKind } from '../generated/protocol';
 import { ApiError, api, errMsg } from '../lib/api';
 import { cleanMachineName } from '../lib/format';
@@ -703,7 +704,7 @@ export function CodexDirBrowser({
                       {entry.isGitRepo ? (
                         <GitBranch size={13} strokeWidth={1.75} className="ok-t" />
                       ) : (
-                        <Folder size={13} strokeWidth={1.65} />
+                        <WorkbenchIcon name="Folder" size={13} />
                       )}
                     </span>
                     <span className="cdx-name">{entry.name}</span>

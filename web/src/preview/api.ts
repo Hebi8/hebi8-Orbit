@@ -1,0 +1,374 @@
+import type { BoardMessage, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
+import { api } from '../lib/api';
+import { collectSessionArtifacts } from '../lib/artifacts';
+import { saveBlob } from '../lib/blobCache';
+import { diffFile, diffText } from './diff';
+import { media } from './media';
+import { mainId, previewTimelines } from './timelines';
+import { listDirs, previewWorkspace } from './workspace';
+
+type Hub = typeof api;
+type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
+
+/** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
+export function createPreviewApi(now = Date.now()) {
+  const { boot, network, fleet, part, location, project } = previewWorkspace(now);
+  const { timelines, raw, children, board, delivery, parent, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
+  const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
+  const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
+  const getMachine = (id: string) => boot.machines.find((m) => m.machineId === id)!;
+  const allTasks = () => Array.from(timelines.values(), (tl) => tl.task);
+  const allApprovals = () => Array.from(timelines.values()).flatMap((t) => t.approvals);
+  const mediaByHash = new Map(media.map((item) => [item.sha256, item.content]));
+  let nextId = 0;
+  let checkpoint = false;
+  let locked = false;
+  let pendingTurns = 2;
+  let unreadCount = 3;
+  const pins = new Set<string>();
+  const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
+
+  function filterTasks(opts: TaskFilters = {}) {
+    const byProject: Record<string, number> = {};
+    let tasks = allTasks().filter((t) => {
+      if (opts.archived !== 'all' && !!t.archivedAt !== (opts.archived === 'only')) return false;
+      if (opts.topLevelOnly && t.parentTaskId) return false;
+      if (opts.excludeProject === t.projectId) return false;
+      return !opts.q || (t.title + t.goal).toLowerCase().includes(opts.q.toLowerCase());
+    });
+    for (const t of tasks) byProject[t.projectId] = (byProject[t.projectId] ?? 0) + 1;
+    if (opts.projectId) tasks = tasks.filter((t) => t.projectId === opts.projectId);
+    tasks.sort((a, b) => opts.sort === 'title' ? a.title.localeCompare(b.title)
+      : opts.sort === 'archived_at' ? b.archivedAt! - a.archivedAt! : b.updatedAt - a.updatedAt);
+    return structuredClone({ tasks: tasks.slice(0, opts.limit), projectCounts: byProject, totalCount: tasks.length });
+  }
+
+  function archive(id: string, value: boolean) {
+    const task = timelines.get(id)!.task;
+    task.archivedAt = value ? now : null;
+    return structuredClone({ task });
+  }
+
+  function finish(tl: TaskTimelineResponse, state: TaskSummary['state'] = 'done') {
+    tl.task.state = state;
+    tl.task.activeAttemptId = undefined;
+    tl.task.activeAttemptState = null;
+    tl.task.updatedAt = now;
+  }
+
+  function send(id: string, body: string) {
+    const tl = timelines.get(id)!;
+    if (id === mainId && checkpoint) locked = true;
+    if (id === pa.task.taskId) {
+      pendingTurns++;
+      unreadCount = 0;
+    }
+    const attempt = turn(tl, body, '已记录在当前预览会话中。可以继续查看上面的交付和批注。');
+    finish(tl);
+    return structuredClone({ task: tl.task, attempt, dispatched: true });
+  }
+
+  function lineState() {
+    return structuredClone({
+      taskId: pa.task.taskId, nodes: line, pins: [...pins], pendingTurnsSinceLastFold: pendingTurns,
+      pendingCharsSinceLastFold: pendingTurns * 1800,
+      lineSummary: { totalNodes: line.length, segmentCount: line.length - 1, foldCount: 1, pinnedCount: pins.size, maxLevel: 1 },
+    });
+  }
+
+  function review(resolved: boolean) {
+    checkpoint = resolved;
+    return { deliveryId: delivery.deliveryId, inboxId: 'review', inboxState: resolved ? 'resolved' as const : 'open' as const, resolvedAt: resolved ? now : 0 };
+  }
+
+  return {
+    async bootstrap() {
+      boot.activeTasks = allTasks().filter((t) => !t.archivedAt && t.state !== 'done');
+      for (const project of boot.projects) {
+        const tasks = boot.activeTasks.filter((t) => t.projectId === project.projectId);
+        project.activeTaskCount = tasks.length;
+        project.blockedTaskCount = tasks.filter((t) => t.state === 'failed' || t.state === 'waiting_approval').length;
+      }
+      boot.openInboxItems = allApprovals().filter((a) => a.state === 'pending').map((a) => ({
+        inboxId: a.approvalId, projectId: a.projectId, taskId: a.taskId, category: 'approval_pending',
+        refId: a.approvalId, title: a.actionName, summary: '', priority: 1, state: 'open', createdAt: a.createdAt, updatedAt: a.createdAt,
+      }));
+      return structuredClone(boot);
+    },
+    async listTasksWithMeta(opts) { return filterTasks(opts); },
+    async listAllTasks(opts) { return filterTasks(opts).tasks; },
+    async listProjectTasks(projectId, archived) { return filterTasks({ projectId, archived }).tasks; },
+    async getTaskTimeline(id) {
+      const tl = timelines.get(id);
+      if (!tl) throw new Error('此会话不在预览工作区中');
+      const parentId = tl.task.parentTaskId;
+      return structuredClone({ ...tl, children: children(id), siblingChildren: parentId ? children(parentId).filter((c) => c.taskId !== id) : [] });
+    },
+    async listChildren(id, all) { return { parentTaskId: id, children: children(id, all) }; },
+    async getAttemptRaw(attemptId, afterSeq, limit = 500) {
+      return { attemptId, events: raw.get(attemptId)!.filter((e) => e.seq > afterSeq).slice(0, limit) };
+    },
+    async archiveTask(id) { return archive(id, true); },
+    async unarchiveTask(id) { return archive(id, false); },
+    async deleteTask(taskId) {
+      const { projectId } = timelines.get(taskId)!.task;
+      timelines.delete(taskId);
+      return { deleted: true, taskId, projectId };
+    },
+    async createTask(projectId, req) {
+      const taskId = `draft-${++nextId}`;
+      const tl = addTask(taskId, projectId, req.title || req.goal.slice(0, 32), req.goal, 'done');
+      tl.task.preferredAdapter = req.adapter ?? 'agy';
+      tl.runtimeConfig = req.config;
+      return { ...send(taskId, req.goal), created: true };
+    },
+    async followup(id, req) { return { ...send(id, req.message), mode: req.mode ?? 'queue' }; },
+    async retryTask(id) { return send(id, timelines.get(id)!.task.goal); },
+    async cancelTask(taskId) {
+      const tl = timelines.get(taskId)!;
+      finish(tl, 'cancelled');
+      tl.attempts.at(-1)!.state = 'cancelled';
+      return { taskId, cancelSent: true };
+    },
+    async listApprovals(state) { return structuredClone(allApprovals().filter((a) => !state || state === a.state)); },
+    async decideApproval(id, req) {
+      const approval = allApprovals().find((a) => a.approvalId === id)!;
+      approval.state = req.optionId === 'allow' ? 'consumed_allowed' : 'consumed_rejected';
+      const tl = timelines.get(approval.taskId)!;
+      tl.attempts.at(-1)!.state = 'succeeded';
+      finish(tl);
+      return structuredClone({ approval, sentToRunner: false });
+    },
+    async getBoard() { return structuredClone(board); },
+    async postBoardMessage(taskId, input) {
+      const seq = ++board.latestSeq;
+      const message: BoardMessage = { ...input, seq, taskId, projectId: 'orbit', messageId: `msg-${seq}`,
+        authorName: 'human', createdAt: now, status: 'posted' };
+      board.messages.push(message);
+      parent.boardMessageCount = seq;
+      return message;
+    },
+    async addSource(taskId, source) {
+      const tl = timelines.get(taskId)!;
+      const item = { ...source, taskId, projectId: tl.task.projectId, sourceId: `source-${++nextId}`, createdAt: now };
+      tl.sources.push(item);
+      return item;
+    },
+    async deleteSource(id, sourceId) {
+      const tl = timelines.get(id)!;
+      tl.sources = tl.sources.filter((s) => s.sourceId !== sourceId);
+      return { deleted: true };
+    },
+
+    async listGlobalArtifacts() {
+      return collectSessionArtifacts(parent).map((a) => ({
+        ...a, projectId: 'orbit', projectName: getProject('orbit').displayName, taskId: mainId,
+        taskTitle: parent.task.title, updatedAt: a.createdAt,
+      }));
+    },
+    async fetchBlob(sha) {
+      const blob = mediaByHash.get(sha);
+      if (!blob) throw new Error('预览文件不存在');
+      return blob;
+    },
+    async downloadTaskFolderFile(_id, path) {
+      const text = path.endsWith('.csv') ? 'day,level\n1,0.87\n2,1.08\n3,0.92\n' : '# 潮水退去以后\n\n三次观测，潮位先升后降。';
+      saveBlob(new Blob([text], { type: 'text/plain' }), path);
+    },
+    async getDelivery(id) {
+      if (id === 'swatches') {
+        return { delivery: timelines.get('palette')!.deliveries[0], ryugiBindings: [], annotations: [],
+          diffFiles: [], project: getProject('notes') };
+      }
+      return structuredClone({
+        delivery, ryugiBindings: [], annotations: parent.annotations, diffFiles: [diffFile], project: getProject('orbit'),
+        reviewState: checkpoint ? 'resolved' as const : 'open' as const, canUndoReview: checkpoint && !locked,
+      });
+    },
+    async getDeliveryDiff(deliveryId, file) {
+      return { deliveryId, file, baseSha: delivery.baseSha, headSha: delivery.headSha, files: [diffFile], diffText };
+    },
+    async completeDeliveryReview() { return review(true); },
+    async reopenDeliveryReview() { return review(false); },
+    async createAnnotation(deliveryId, req) {
+      const annotation = { ...req, source: req.source ?? 'diff_drawer', annotationId: `note-${++nextId}`, deliveryId, projectId: 'orbit',
+        taskId: mainId, status: 'open' as const, createdAt: now };
+      parent.annotations.push(annotation);
+      return { annotation, created: true };
+    },
+    async deleteAnnotation(annotationId) {
+      parent.annotations = parent.annotations.filter((a) => a.annotationId !== annotationId);
+      return { annotationId, taskId: mainId, deliveryId: delivery.deliveryId, deleted: true };
+    },
+    async dispatchAnnotations(taskId, req) {
+      const { attempt } = send(taskId, req.message || '请按批注修改');
+      attempt.triggerKind = 'annotation_batch';
+      for (const a of parent.annotations.filter((a) => req.annotationIds.includes(a.annotationId))) {
+        a.status = 'queued';
+        a.triggeredAttemptId = attempt.attemptId;
+      }
+      return { taskId, queuedCount: req.annotationIds.length, attempt, dispatched: true };
+    },
+
+    async getHebi8Main() {
+      return { ...lineState(), task: structuredClone(pa.task), updatedTopLevelTaskCount: unreadCount };
+    },
+    async getHebi8Line() { return lineState(); },
+    async expandHebi8Node(id) {
+      const node = line.find((n) => n.id === id)!;
+      const turns = Array.from({ length: node.attemptRange?.turnCount ?? 0 }, (_, i) => {
+        const attemptNo = node.attemptRange!.startAttemptNo + i;
+        return { attemptId: `hebi8-a${attemptNo}`, attemptNo, state: 'succeeded' as const,
+          userPrompt: node.title, assistantReply: node.summary!, startedAt: node.coversFromMs!, finishedAt: node.coversToMs };
+      });
+      return { node, summary: node.summary!, children: line.filter((n) => n.foldedInto === id), turns, totalTurns: turns.length };
+    },
+    async foldHebi8() {
+      const folded = segment('阅读与漫游', '保留当前跨目录工作进度。', 0, undefined, pendingTurns);
+      pendingTurns = 0;
+      return { ...lineState(), segment: folded };
+    },
+    async pinHebi8Node(nodeId, pinned) {
+      if (pinned) pins.add(nodeId); else pins.delete(nodeId);
+      line.find((node) => node.id === nodeId)!.pinned = pinned;
+      return { nodeId, pinned, pins: [...pins] };
+    },
+    async paBrief() {
+      return { generatedAt: now, snapshotSeq: boot.snapshotSeq, sinceHours: 24, summary: '设计稿与手记都可继续审阅。',
+        openInboxCount: boot.openInboxItems.length, openInboxItems: boot.openInboxItems, machines: boot.machines,
+        activeTasks: boot.activeTasks, blockedTasks: [], recentDeliveries: [delivery], recentEvents: [] };
+    },
+
+    async listMachineDirs(id, path) { return listDirs(id, path); },
+    async getMachineSSHCandidates(m) {
+      return { localConfigAvailable: true, recommended: m.machineId, allHosts: ['mac-node', 'aux-node'],
+        candidates: [{ alias: m.machineId, hostName: '192.0.2.18', score: 100, reachable: true, latencyMs: 24 }] };
+    },
+    async getProjectSuggestions(projectId) { return { projectId, suggestions: [] }; },
+    async createProject(input) {
+      const id = input.projectId || `project-${++nextId}`;
+      const name = input.displayName || input.repoPath.split('/').pop()!;
+      const p = project(id, name, [part(id, name, input.allowFolder ? 'folder' : 'git', input.repoPath, input.machineId)]);
+      boot.projects.push(p);
+      return structuredClone({ project: p });
+    },
+    async updateProjectSettings(id, input) {
+      const p = getProject(id);
+      p.displayName = input.displayName ?? p.displayName;
+      p.sharedEnv = input.sharedEnv ?? p.sharedEnv;
+      p.systemPrompt = input.systemPrompt ?? p.systemPrompt;
+      p.defaultAdapter = input.defaultAdapter ?? p.defaultAdapter;
+      return structuredClone({ project: p });
+    },
+    async deleteProject(projectId) {
+      boot.projects = boot.projects.filter((p) => p.projectId !== projectId);
+      for (const t of allTasks()) if (t.projectId === projectId) timelines.delete(t.taskId);
+      return { projectId, removed: true };
+    },
+    async createProjectPart(id, input) {
+      const p = getProject(id);
+      const item = part(id, input.name, input.kind ?? 'git', input.absPath, input.machineId);
+      p.parts!.push(item);
+      return structuredClone({ project: p, part: item });
+    },
+    async updateProjectPart(id, partId, input) {
+      const item = getPart(id, partId);
+      item.name = input.name ?? item.name;
+      item.kind = input.kind ?? item.kind;
+      return structuredClone({ project: getProject(id), part: item });
+    },
+    async deleteProjectPart(id, partId) {
+      const p = getProject(id);
+      p.parts = p.parts!.filter((item) => item.partId !== partId);
+      return structuredClone({ project: p });
+    },
+    async createProjectLocation(id, partId, input) {
+      const item = getPart(id, partId);
+      const loc = location(item, input);
+      if (loc.isDefault) item.locations.forEach((l) => { l.isDefault = false; });
+      item.locations.push(loc);
+      return structuredClone({ project: getProject(id), location: loc });
+    },
+    async updateProjectLocation(id, partId, locId, input) {
+      const item = getPart(id, partId);
+      const loc = item.locations.find((l) => l.locationId === locId)!;
+      if (input.isDefault) item.locations.forEach((l) => { l.isDefault = l === loc; });
+      loc.machineId = input.machineId ?? loc.machineId;
+      loc.absPath = input.absPath ?? loc.absPath;
+      loc.isolation = input.isolation ?? loc.isolation;
+      return structuredClone({ project: getProject(id) });
+    },
+    async deleteProjectLocation(id, partId, locId) {
+      const item = getPart(id, partId);
+      item.locations = item.locations.filter((l) => l.locationId !== locId);
+      if (item.locations.length && !item.locations.some((l) => l.isDefault)) item.locations[0].isDefault = true;
+      return structuredClone({ project: getProject(id) });
+    },
+    async refreshProjectLocations(id) { return structuredClone({ project: getProject(id) }); },
+    async getNetworkSettings() { return structuredClone(network); },
+    async updateNetworkSettings(input) {
+      network.dutyPriority = input.dutyPriority ?? network.dutyPriority;
+      network.workspaceName = input.workspaceName ?? network.workspaceName;
+      boot.workspaceName = network.workspaceName;
+      boot.setup!.dutyPriority = network.dutyPriority;
+      return structuredClone(network);
+    },
+    async discoverNetworks() {
+      return { tailscaleAvailable: false, tailscaleOnline: false, durationMs: 20, scannedPeers: 0, hubs: [] };
+    },
+    async listClients() { return []; },
+    async listMachines() { return structuredClone(boot.machines); },
+    async updateMachine(id, input) {
+      const m = getMachine(id);
+      m.displayAlias = input.displayAlias ?? m.displayAlias;
+      m.sshAlias = input.sshAlias ?? m.sshAlias;
+      m.allowedRoots = input.allowedRoots ?? m.allowedRoots;
+      m.role = input.role ?? m.role;
+      return structuredClone({ machines: boot.machines });
+    },
+    async deleteMachine(machineId) {
+      boot.machines = boot.machines.filter((m) => m.machineId !== machineId);
+      network.dutyPriority = network.dutyPriority!.filter((id) => id !== machineId);
+      boot.setup!.dutyPriority = network.dutyPriority;
+      return { removed: true, machineId };
+    },
+    async refreshMachineQuotas(machineId) {
+      return { machineId, agentQuotas: getMachine(machineId).agentQuotas! };
+    },
+    async probeMachineAgents(machineId) { return { machineId, agents: getMachine(machineId).agents! }; },
+    async testMachineAgent(machineId, adapter) {
+      const agents = getMachine(machineId).agents!;
+      return { machineId, agents, probe: agents.find((a) => a.adapter === adapter) };
+    },
+    async updateMachineAgent(machineId, adapter, input) {
+      const agents = getMachine(machineId).agents!;
+      const probe = agents.find((a) => a.adapter === adapter)!;
+      probe.defaultModel = input.defaultModel ?? probe.defaultModel;
+      probe.enabled = input.enabled ?? probe.enabled;
+      probe.state = probe.enabled ? 'ready' : 'disabled';
+      return structuredClone({ machineId, agents, probe });
+    },
+    async handoverHub({ targetMachineId }) {
+      const blockers = allTasks().filter((t) => t.activeAttemptId).map(({ taskId, title, state }) => ({ taskId, title, state }));
+      return { ok: false, status: 409, blocked: true, response: { ready: false, targetMachineId, blockers } };
+    },
+    async getRolloverSettings() { return { ...rollover }; },
+    async updateRolloverSettings(input) { Object.assign(rollover, input); return { ...rollover }; },
+    async getFleetUpdateStatus() { return structuredClone(fleet); },
+    async checkFleetUpdate() { return structuredClone(fleet); },
+    async configureFleetUpdate(input) { Object.assign(fleet.config, input); return { ...fleet.config }; },
+  } satisfies Partial<Hub>;
+}
+
+/** Replace the whole transport before React mounts. Unmodelled actions cannot reach a Hub or local helper. */
+export function installPreviewApi() {
+  const fixtures: Partial<Hub> = {
+    ...createPreviewApi(),
+    fetchBlobText: api.fetchBlobText,
+    downloadBlob: api.downloadBlob,
+  };
+  const unavailable = async () => { throw new Error('此操作需要连接真实工作区'); };
+  for (const key of Object.keys(api) as (keyof Hub)[]) {
+    Object.assign(api, { [key]: fixtures[key] ?? unavailable });
+  }
+}

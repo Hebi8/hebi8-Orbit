@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Archive, ArchiveRestore, ArrowLeft, Layers, MessageSquare, MoreHorizontal, Trash2 } from 'lucide-react';
+import { ArrowLeft, Layers, MessageSquare, MoreHorizontal, Trash2 } from 'lucide-react';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type { BoardMemberCursor, BootstrapResponse, ChildTaskView } from '../generated/protocol';
 import { CardIcon } from '../components/Icons';
 import { IdeOpenButton } from '../components/IdeOpenButton';
@@ -25,7 +26,8 @@ import {
 } from '../lib/format';
 import { resolveMachineSshAlias, resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths, replaceHash } from '../lib/router';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { workspaceKey } from '../preview/mode';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { BoardPanel } from './BoardPanel';
 import { ChildSessionDrawer } from './ChildSessionDrawer';
 import { RightCard } from './RightCard';
@@ -33,7 +35,7 @@ import { SessionConversation } from './SessionConversation';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 const EMPTY_CHILDREN: ChildTaskView[] = [];
-const SUB_DRAWER_WIDTH_KEY = 'orbit.subDrawerWidth';
+const SUB_DRAWER_WIDTH_KEY = workspaceKey('orbit.subDrawerWidth');
 const SUB_DRAWER_MIN = 340;
 const SUB_DRAWER_NARROW_MIN = 260;
 const SUB_DRAWER_MAIN_MIN = 280;
@@ -50,7 +52,7 @@ function measureNaturalDockHeight(cwrap: HTMLElement | null): number {
     (parseFloat(cs.borderBottomWidth) || 0);
   let total = padBorder;
   for (const child of Array.from(cwrap.children) as HTMLElement[]) {
-    if (child.classList.contains('composer')) {
+    if (child.classList.contains('composer') && !child.classList.contains('rest-rail')) {
       const bcs = getComputedStyle(child);
       const boxPadBorder =
         (parseFloat(bcs.paddingTop) || 0) +
@@ -64,6 +66,8 @@ function measureNaturalDockHeight(cwrap: HTMLElement | null): number {
         const kh = k.getBoundingClientRect().height;
         if (kh > 0) {
           const kcs = getComputedStyle(k);
+          // Floating command menus do not contribute to the dock's flex layout.
+          if (kcs.position === 'absolute' || kcs.position === 'fixed') continue;
           const marginExtra = k.classList.contains('composer-meta-bar')
             ? parseFloat(kcs.marginBottom) || 0
             : (parseFloat(kcs.marginTop) || 0) + (parseFloat(kcs.marginBottom) || 0);
@@ -154,6 +158,7 @@ export function SessionPage({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmDeleteMenu, setConfirmDeleteMenu] = useState(false);
   const [confirmDeleteBanner, setConfirmDeleteBanner] = useState(false);
+  const resting = useResting();
   const [actionBusy, setActionBusy] = useState(false);
   const [activeNativeMemberName, setActiveNativeMemberName] = useState<string | null>(null);
   const [drawerWidth, setDrawerWidth] = useState<number>(readDrawerWidth);
@@ -295,7 +300,7 @@ export function SessionPage({
       const childDock = root.querySelector('.sub-drawer .cwrap') as HTMLElement | null;
       const mainH = measureNaturalDockHeight(mainDock);
       const childH = measureNaturalDockHeight(childDock);
-      const nextVal = `${Math.max(113, mainH, childH)}px`;
+      const nextVal = `${Math.max(resting ? 0 : 113, mainH, childH)}px`;
       if (root.style.getPropertyValue('--composer-dock-h') !== nextVal) {
         root.style.setProperty('--composer-dock-h', nextVal);
       }
@@ -323,7 +328,7 @@ export function SessionPage({
       ro.disconnect();
       root.style.removeProperty('--composer-dock-h');
     };
-  }, [sessEl, childDrawerOpen, taskId, effectiveChildId, activeNativeMember?.memberName]);
+  }, [sessEl, childDrawerOpen, taskId, effectiveChildId, activeNativeMember?.memberName, resting]);
 
   useEffect(() => {
     if (!artMenuOpen && !moreMenuOpen) return;
@@ -420,7 +425,7 @@ export function SessionPage({
     }
   };
 
-  if (tlq.isError) {
+  if (tlq.isLoadingError) {
     return (
       <main className="main">
         <PageHeader>
@@ -766,7 +771,7 @@ export function SessionPage({
             >
               <CardIcon />
             </button>
-            {!effectiveWorker && (
+            {!effectiveWorker && !resting && (
               <div className="relpos" ref={moreMenuRef}>
                 <button
                   type="button"
@@ -791,7 +796,7 @@ export function SessionPage({
                         disabled={actionBusy}
                         onClick={() => void handleUnarchive()}
                       >
-                        <ArchiveRestore size={13} strokeWidth={1.6} />
+                        <WorkbenchIcon name="ArchiveRestore" size={13} />
                         <span>取消归档</span>
                       </button>
                     ) : (
@@ -802,7 +807,7 @@ export function SessionPage({
                         disabled={actionBusy}
                         onClick={() => void handleArchive(false)}
                       >
-                        <Archive size={13} strokeWidth={1.6} />
+                        <WorkbenchIcon name="Archive" size={13} />
                         <span>归档会话</span>
                       </button>
                     )}
@@ -856,16 +861,16 @@ export function SessionPage({
 
       {isArchived && !effectiveWorker && (
         <div className="sess-archived-bar">
-          <Archive size={13} strokeWidth={1.6} className="muted" />
+          <WorkbenchIcon name="Archive" size={13} className="muted" />
           <span>已归档会话{task.archivedAt ? ` · ${relTime(task.archivedAt)}` : ''}</span>
-          <div className="sess-archived-acts">
+          <div className="sess-archived-acts" inert={resting}>
             <button
               type="button"
               className="btn ghost sm"
               disabled={actionBusy}
               onClick={() => void handleUnarchive()}
             >
-              <ArchiveRestore size={12} strokeWidth={1.6} /> 恢复
+              <WorkbenchIcon name="ArchiveRestore" size={12} /> 恢复
             </button>
             {confirmDeleteBanner ? (
               <>

@@ -1,3 +1,4 @@
+import { isPreview } from '../preview/mode';
 import { useEffect, useRef } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type {
@@ -328,6 +329,10 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
   useEffect(() => {
     if (!bootstrapReady || initialSeqRef.current === null) return;
+    if (isPreview) {
+      setWSStatus('live');
+      return;
+    }
 
     if (lastAppliedSeqRef.current < initialSeqRef.current) {
       lastAppliedSeqRef.current = initialSeqRef.current;

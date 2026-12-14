@@ -9,12 +9,14 @@ import { BrandMark, BrandWordmark } from './components/Icons';
 import { MachinesPopover } from './components/MachinesPopover';
 import { MobileTabs } from './components/MobileTabs';
 import { Sidebar } from './components/Sidebar';
+import { TrymentClock } from './components/TrymentClock';
+import { useCurfew } from './hooks/useCurfew';
+import { useHubLatency } from './hooks/useHubLatency';
 import { useBootstrap } from './hooks/queries';
 import { useRealtimeSync } from './hooks/useRealtimeSync';
 import {
   ApiError,
   api,
-  detectAndRememberDesktopShell,
   errMsg,
   isDesktopShell,
   openDesktopSetup,
@@ -360,9 +362,8 @@ export function App() {
   useRealtimeSync(isPublicRoute ? undefined : bootQ.data?.snapshotSeq);
   useGlobalKeys();
 
-  useEffect(() => {
-    detectAndRememberDesktopShell();
-  }, []);
+  useCurfew();
+  useHubLatency(!!bootQ.data);
 
   useEffect(() => applyThemeToDocument(theme), [theme]);
 
@@ -483,8 +484,9 @@ export function App() {
       <div className={`app ${collapsed ? 'side-collapsed' : ''}`}>
         <Sidebar boot={boot} route={route} onAddProject={() => setAddProjectOpen(true)} />
         <div className="app-stage">
+          <TrymentClock />
           {showMigrationBanner && (
-            <div className="route-banner is-info" role="status">
+            <div className="route-banner window-drag is-info" role="status">
               <div className="route-banner-left">
                 <span className="ell">
                   <strong>主控已切换</strong> ·{' '}
@@ -513,7 +515,7 @@ export function App() {
             </div>
           )}
           {showFailoverBanner && (
-            <div className="route-banner is-warn" role="status">
+            <div className="route-banner window-drag is-warn" role="status">
               <div className="route-banner-left">
                 {activeDutyMachine && (
                   <DeviceRoleIcon

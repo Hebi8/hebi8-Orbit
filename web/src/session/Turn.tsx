@@ -1,15 +1,17 @@
-import { useContext, useEffect, useMemo, useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useContext, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUpRight,
   ChevronRight,
   CornerDownLeft,
+  Download,
   FileSpreadsheet,
   FileText,
   Layers,
   Link2,
   Presentation,
   Table,
+  X,
 } from 'lucide-react';
 import type {
   AttemptView,
@@ -50,7 +52,7 @@ import {
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { buildSegments, lastLiveStep, mergeTurnSegmentEvents } from '../lib/segments';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Segments } from './Segments';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
@@ -95,55 +97,62 @@ function stripSystemWakeupBoilerplate(raw?: string): string {
 }
 
 function AuthedInlineImage({ sha256, name }: { sha256: string; name: string }) {
-  const [src, setSrc] = useState<string>('');
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    let objUrl = '';
-    setFailed(false);
-    void api
-      .fetchBlob(sha256)
-      .then((blob) => {
-        if (!active) return;
-        objUrl = URL.createObjectURL(blob);
-        setSrc(objUrl);
-      })
-      .catch(() => {
-        if (active) setFailed(true);
-      });
-    return () => {
-      active = false;
-      if (objUrl) URL.revokeObjectURL(objUrl);
-    };
-  }, [sha256]);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [zoom, setZoom] = useState(false);
+  const svg = name.toLowerCase().endsWith('.svg');
+  const image = useQuery({
+    queryKey: ['blob-image', sha256, svg],
+    queryFn: async () => {
+      const file = await api.fetchBlob(sha256);
+      // The Hub always serves attachments as octet-stream. Decode SVG only as an image.
+      return URL.createObjectURL(svg ? file.slice(0, file.size, 'image/svg+xml') : file);
+    },
+    networkMode: 'always',
+    staleTime: 'static',
+    retry: false,
+  });
+  const src = image.data;
+  const open = () => dialog.current?.showModal();
 
   return (
     <figure className="inline-media-box">
       {src ? (
-        <img src={src} alt={name} className="inline-media-img" loading="lazy" />
+        <button type="button" className="inline-media-open" onClick={open} aria-label={`查看原图 ${name}`}>
+          <img src={src} alt={name} className="inline-media-img" loading="lazy" />
+        </button>
       ) : (
-        <div className="muted" style={{ padding: '12px 14px', fontSize: 12 }}>
-          {failed ? '图片加载失败' : '载入图片…'}
+        <div className="quiet">
+          {image.isFetching ? '载入图片…' : <>暂未载入图片 <button type="button" className="lk" onClick={() => void image.refetch()}>重试</button></>}
         </div>
       )}
       <figcaption className="inline-media-cap">
-        <span className="mono">{name}</span>
-        <button
-          type="button"
-          className="lk"
-          style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer' }}
-          onClick={() => {
-            if (src) {
-              window.open(src, '_blank', 'noopener,noreferrer');
-            } else {
-              void api.downloadBlob(sha256, name).catch((e) => toast(errMsg(e), 'err'));
-            }
-          }}
-        >
-          原图
-        </button>
+        <span className="mono ell">{name}</span>
+        {src && <>
+          <button type="button" className="lk" onClick={open}>原图</button>
+          <a className="lk" href={src} download={name}>下载</a>
+        </>}
       </figcaption>
+      {src && (
+        <dialog
+          ref={dialog}
+          className="media-lightbox"
+          aria-label={name}
+          onClick={(e) => { if (e.target === e.currentTarget) dialog.current?.close(); }}
+          onKeyDown={(e) => e.stopPropagation()}
+          onClose={() => setZoom(false)}
+        >
+          <div className="media-toolbar">
+            <span className="mono ell">{name}</span>
+            <a className="btn" href={src} download={name}><Download size={14} /> 下载</a>
+            <button type="button" className="ib" aria-label="关闭原图" onClick={() => dialog.current?.close()}><X size={15} /></button>
+          </div>
+          <div className="media-scroll" onClick={(e) => { if (e.target === e.currentTarget) dialog.current?.close(); }}>
+            <button type="button" aria-label="原始尺寸" aria-pressed={zoom} onClick={() => setZoom(!zoom)}>
+              <img src={src} alt={name} />
+            </button>
+          </div>
+        </dialog>
+      )}
     </figure>
   );
 }
@@ -215,6 +224,7 @@ function usePromptFor(attempt: AttemptView, tl: TaskTimelineResponse): { text: s
 
 function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; taskId: string; needsVerify: boolean }) {
   const qc = useQueryClient();
+  const resting = useResting();
   const [verified, setVerified] = useState(false);
   const retry = useMutation({
     mutationFn: () =>
@@ -248,7 +258,7 @@ function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; t
             看过了
           </label>
         )}
-        <button type="button" className="btn pri" disabled={retry.isPending || (needsVerify && !verified)} onClick={() => retry.mutate()}>
+        <button type="button" className="btn pri" disabled={resting || retry.isPending || (needsVerify && !verified)} onClick={() => retry.mutate()}>
           重试
         </button>
       </div>
@@ -1003,7 +1013,7 @@ export function Turn({
                 </span>
                 <span className="dlv-info">
                   <span className="dlv-title">{art.title}</span>
-                  <span className="dlv-meta mono">{art.locator}</span>
+                  {art.locator !== art.title && <span className="dlv-meta mono">{art.locator}</span>}
                 </span>
                 <span className="dlv-kind-tag">{artifactShortLabel(art.kind)}</span>
               </button>

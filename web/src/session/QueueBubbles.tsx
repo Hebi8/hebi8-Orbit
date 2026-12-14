@@ -4,7 +4,7 @@ import type { PendingInput } from '../generated/protocol';
 import { SteerIcon } from '../components/Icons';
 import { api, errMsg } from '../lib/api';
 import { sourceLabel } from '../lib/format';
-import { toast } from '../store/useWorkbenchStore';
+import { useResting, toast } from '../store/useWorkbenchStore';
 
 /** Human / Delegated Agent pending inputs rendered at the tail of the conversation. */
 export function QueueBubbles({
@@ -24,6 +24,7 @@ export function QueueBubbles({
   resolveTaskTitle?: (taskId: string) => string;
   onOpenTask?: (taskId: string) => void;
 }) {
+  const resting = useResting();
   const qc = useQueryClient();
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
@@ -87,7 +88,7 @@ export function QueueBubbles({
             <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
             <div className="qb-foot">
               <span className="qb-note">下一轮发出</span>
-              <div className="qacts">
+              <div className="qacts" inert={resting}>
                 <button
                   type="button"
                   className="qa steer"

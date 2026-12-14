@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown, Maximize2, X } from 'lucide-react';
+import { ChevronDown, Maximize2, X } from 'lucide-react';
 import type { BoardMemberCursor, BootstrapResponse, ChildTaskView, IDEScheme, InboxItemView } from '../generated/protocol';
 import { MdLinkProvider } from '../components/Md';
 import { StatusMark } from '../components/StatusMark';
@@ -107,8 +107,8 @@ function SubsessionSwitcher({
         aria-expanded={canSwitch ? open : undefined}
         onClick={() => canSwitch && setOpen((v) => !v)}
       >
-        <StatusMark mark={activeMark} />
         <span className="sub-switcher-ttl">{activeTitle}</span>
+        <StatusMark mark={activeMark} />
         {canSwitch && <ChevronDown size={12} strokeWidth={1.7} className="faint" aria-hidden="true" />}
       </button>
 
@@ -136,12 +136,11 @@ function SubsessionSwitcher({
                     if (!isCurrent) onSelectChild(c.taskId);
                   }}
                 >
-                  <StatusMark mark={mark} reserveSlot />
                   <div className="sub-menu-info">
                     <div className="sub-menu-ttl">{taskTitle(c)}</div>
                     {meta && <div className="sub-menu-meta">{meta}</div>}
                   </div>
-                  {isCurrent && <Check size={12} strokeWidth={2} className="sub-menu-chk" />}
+                  <StatusMark mark={mark} reserveSlot />
                 </button>
               );
             })}
@@ -167,12 +166,11 @@ function SubsessionSwitcher({
                         if (!isCurrent) onSelectNativeMember(m);
                       }}
                     >
-                      <StatusMark mark={mark} reserveSlot />
                       <div className="sub-menu-info">
                         <div className="sub-menu-ttl">@{m.memberName}</div>
                         <div className="sub-menu-meta">{meta}</div>
                       </div>
-                      {isCurrent && <Check size={12} strokeWidth={2} className="sub-menu-chk" />}
+                      <StatusMark mark={mark} reserveSlot />
                     </button>
                   );
                 })}
@@ -405,7 +403,7 @@ export function ChildSessionDrawer({
       </div>
 
       <div className="csd-body">
-        {tlq.isError ? (
+        {tlq.isLoadingError ? (
           <div className="empty">载入子会话失败：{errMsg(tlq.error)}</div>
         ) : !childTl ? (
           <div className="empty">载入子会话…</div>

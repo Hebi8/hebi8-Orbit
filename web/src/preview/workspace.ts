@@ -1,0 +1,115 @@
+import type {
+  AgentProbe, BootstrapResponse, CreateProjectLocationRequest, DirEntryView, FleetUpdateStatusResponse,
+  ListDirsResponse, MachineView, NetworkSettingsView, ProjectPartKind, ProjectPartView, ProjectView,
+} from '../generated/protocol';
+
+const home = '/home/orbit';
+const tree: Record<string, string[]> = {
+  '/': ['home'],
+  '/home': ['orbit'],
+  [home]: ['Documents', 'Projects', 'Studio'],
+  [home + '/Documents']: ['Field Notes', 'Readings'],
+  [home + '/Projects']: ['Orbit', 'TidalAtlas', 'WeatherStation'],
+  [home + '/Projects/Orbit']: ['docs', 'web', 'desktop'],
+  [home + '/Studio']: ['Color', 'Photography'],
+};
+
+export function listDirs(machineId: string, value = '~'): ListDirsResponse {
+  const path = value.replace(/^~(?=\/|$)/, home).replace(/\/+$/, '') || '/';
+  const parentPath = path === '/' ? undefined : path.slice(0, path.lastIndexOf('/')) || '/';
+  if (!tree[path] && !tree[parentPath!]?.includes(path.split('/').pop()!)) throw new Error('目录不存在');
+  const entries = (tree[path] ?? []).map((name): DirEntryView => {
+    const isGitRepo = path === home + '/Projects';
+    return { name, path: (path === '/' ? '' : path) + '/' + name, isGitRepo, branch: isGitRepo ? 'main' : undefined };
+  });
+  return { path, machineId, homePath: home, parentPath, entries };
+}
+
+function agents(now: number): AgentProbe[] {
+  return [
+    { adapter: 'agy' as const, models: ['gemini-4-carbon', 'gemini-4-neon'] },
+    { adapter: 'codex' as const, models: ['gpt-5.5', 'gpt-5.4'] },
+    { adapter: 'claude' as const, models: ['sonnet', 'opus'] },
+  ].map(({ adapter, models }) => ({
+    adapter, models, state: 'ready', enabled: true, defaultModel: models[0], bridgeVersion: '1.2.0',
+    defaultEffort: 'high', efforts: ['low', 'medium', 'high'], defaultMode: 'auto',
+    modes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'YOLO' }],
+    commands: [{ name: 'compact', description: '压缩当前上下文' }, { name: 'review', description: '审阅当前改动' }],
+    quota: { adapter, available: true, fetchedAt: now, windows: [
+      { window: '5h', usedPercent: 14, remainingPercent: 86, resetsAt: now + 7_200_000 },
+      { window: '7d', usedPercent: 29, remainingPercent: 71, resetsAt: now + 259_200_000 },
+    ] },
+  }));
+}
+
+export function previewWorkspace(now: number) {
+  function machine(machineId: string, opts: Partial<MachineView>): MachineView {
+    const probes = agents(now);
+    return {
+      machineId, displayName: machineId, role: 'full', status: 'online', transportMode: 'remote_ws',
+      os: 'linux', capabilities: ['code'], resources: {}, adapters: ['agy', 'codex', 'claude'], agents: probes,
+      agentQuotas: probes.map((a) => a.quota!), allowedRoots: [home], runnerVersion: '0.3.6',
+      source: 'paired', lastSeenAt: now, updatedAt: now, ...opts,
+    };
+  }
+  const machines = [
+    machine('hub-node', { transportMode: 'local_ws', latencyMs: 2, source: 'yaml' }),
+    machine('mac-node', { os: 'darwin', sshAlias: 'mac-node', latencyMs: 24 }),
+    machine('aux-node', { status: 'offline', source: 'yaml', lastSeenAt: now - 7_200_000 }),
+    machine('deploy-vps', { role: 'worker', transportMode: 'ssh_outbound', sshAlias: 'deploy-vps',
+      source: 'yaml', status: 'offline', agents: [], adapters: [], agentQuotas: [], lastSeenAt: now - 900_000 }),
+  ];
+
+  let id = 0;
+  function location(part: ProjectPartView, input: CreateProjectLocationRequest) {
+    return {
+      locationId: `loc-${++id}`, partId: part.partId, machineId: input.machineId, absPath: input.absPath,
+      isDefault: input.isDefault ?? !part.locations.length, createdAt: now, updatedAt: now,
+      isolation: input.isolation ?? (part.kind === 'git' ? 'worktree' : 'in_place'),
+    };
+  }
+
+  function part(projectId: string, name: string, kind: ProjectPartKind, path?: string, machineId = 'mac-node') {
+    const part: ProjectPartView = { projectId, partId: `part-${++id}`, kind, name, sortOrder: id, locations: [] };
+    if (path) part.locations.push(location(part, { machineId, absPath: path }));
+    return part;
+  }
+
+  function project(projectId: string, displayName: string, parts: ProjectPartView[]): ProjectView {
+    const root = parts[0]?.locations[0];
+    return {
+      projectId, displayName, parts, defaultBranch: 'main', repoIdentity: projectId, source: 'ui',
+      defaultCapability: 'code', defaultAdapter: 'agy', mirrorBarePath: '', ideScheme: 'cursor',
+      activeTaskCount: 0, blockedTaskCount: 0, archived: false, updatedAt: now,
+      anchors: root ? { code: { machine: root.machineId, repoPath: root.absPath } } : {},
+    };
+  }
+  const core = part('orbit', 'Orbit', 'git', home + '/Projects/Orbit');
+  core.locations.push(location(core, { machineId: 'hub-node', absPath: home + '/Projects/Orbit' }));
+  const projects = [
+    project('orbit', 'hebi8-Orbit', [core, part('orbit', 'Style studies', 'folder', home + '/Studio/Color')]),
+    project('atlas', 'Tidal Atlas', [part('atlas', 'Atlas', 'git', home + '/Projects/TidalAtlas', 'hub-node')]),
+    project('notes', 'Field Notes', [part('notes', 'Field Notes', 'folder', home + '/Documents/Field Notes', 'hub-node')]),
+    project('_pa', 'Hebi8', []), project('_scratch', '自由对话', []),
+  ];
+  const network: NetworkSettingsView = {
+    workspaceName: 'Lunar Studio', discoveryId: 'orbit-demo', hubOrigin: 'https://orbit.example.ts.net',
+    dutyPriority: ['hub-node', 'mac-node', 'aux-node'], activeDutyMachineId: 'hub-node',
+    externalGatewayCount: 0, externalGatewayEnabled: false, tailscaleAvailable: false, tailscaleShared: false,
+  };
+  const boot: BootstrapResponse = {
+    projects, machines, workspaceName: network.workspaceName, snapshotSeq: 200, activeTasks: [], openInboxItems: [],
+    setup: { ...network, needsOnboarding: false, readyAgents: 6, onlineMachines: 2, currentMachineId: 'hub-node' },
+    paThreads: [], paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: now },
+  };
+  const fleet: FleetUpdateStatusResponse = {
+    hubVersion: '0.3.6', hubOs: 'linux', hubArch: 'arm64', latest: null, fleetJob: null,
+    config: { autoCheck: false, checkIntervalMinutes: 60, repo: 'Hebi8/hebi8-Orbit', channel: 'stable' },
+    nodes: machines.map((m) => ({
+      machineId: m.machineId, displayName: m.displayName, kind: m.machineId === 'hub-node' ? 'hub' : 'runner',
+      currentVersion: '0.3.6', os: m.os!, arch: 'arm64', online: m.status === 'online', updateAvailable: false,
+      canSelfUpdate: false, state: 'idle', updatedAt: now, isPrimaryHub: m.machineId === 'hub-node',
+    })),
+  };
+  return { boot, network, fleet, project, part, location };
+}

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Archive, ArrowUpRight, FolderGit2, Layers, LayoutGrid, MessageSquare, Plus, SlidersHorizontal, SunMoon, Zap } from 'lucide-react';
+import { ArrowUpRight, Layers, LayoutGrid, MessageSquare, Plus, SlidersHorizontal, SunMoon, Zap } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type { BootstrapResponse, PABriefResponse } from '../generated/protocol';
 import { useManyProjectTasks } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
@@ -16,7 +17,7 @@ import {
 } from '../lib/format';
 import { navigate, paths } from '../lib/router';
 import { useImeGuard } from '../lib/ime';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { PAIcon } from './Icons';
 import { BriefView, usePABrief } from './PAViews';
 import { StatusMark } from './StatusMark';
@@ -35,6 +36,7 @@ type Out = { kind: 'brief'; res: PABriefResponse } | null;
 export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
   const qc = useQueryClient();
   const setOpen = useWorkbenchStore((s) => s.setCmdkOpen);
+  const resting = useResting();
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const [q, setQ] = useState('');
@@ -77,7 +79,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
     const match = (s: string) => !k || s.toLowerCase().includes(k);
     const list: Item[] = [];
 
-    if (k) {
+    if (k && !resting) {
       list.push({
         key: 'ask',
         group: 'Hebi8',
@@ -123,7 +125,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       list.push({
         key: `p:${p.projectId}`,
         group: '项目',
-        icon: <FolderGit2 size={14} strokeWidth={1.6} />,
+        icon: <WorkbenchIcon name="FolderGit2" size={14} />,
         label: p.displayName,
         run: () => go(paths.project(p.projectId)),
       });
@@ -135,7 +137,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       { key: 'home', group: '动作', icon: <LayoutGrid size={14} strokeWidth={1.6} />, label: '总览', run: () => go(paths.home()) },
       { key: 'pa', group: '动作', icon: <PAIcon />, label: 'Hebi8', run: () => go(paths.hebi8()) },
       { key: 'artifacts', group: '动作', icon: <Layers size={14} strokeWidth={1.6} />, label: 'Artifacts', run: () => go(paths.artifacts()) },
-      { key: 'archived', group: '动作', icon: <Archive size={14} strokeWidth={1.6} />, label: '已归档会话', run: () => go(paths.archived()) },
+      { key: 'archived', group: '动作', icon: <WorkbenchIcon name="Archive" size={14} />, label: '已归档会话', run: () => go(paths.archived()) },
       { key: 'settings', group: '动作', icon: <SlidersHorizontal size={14} strokeWidth={1.6} />, label: '网络与机器设置', run: () => go(paths.settings()) },
       { key: 'theme', group: '动作', icon: <SunMoon size={14} strokeWidth={1.6} />, label: '切换深 / 浅色', run: () => toggleTheme() },
     ];
@@ -144,7 +146,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
     return list;
     // chat/brief mutate fns are stable per hook instance
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, boot, tasksBy, inboxByTask, seenTasks]);
+  }, [q, boot, tasksBy, inboxByTask, seenTasks, resting]);
 
   useEffect(() => setAct(0), [q]);
   const groups: string[] = [];

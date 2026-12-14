@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Check, Copy, Globe, Laptop, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Globe, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type {
   CreatePairingCodeResponse,
   MachineRole,
@@ -229,7 +230,7 @@ export function PairDialog({
                   regenerate(asRunner, 'full');
                 }}
               >
-                <Laptop size={14} strokeWidth={1.75} />
+                <WorkbenchIcon name="Laptop" size={14} />
                 <div>
                   <div className="pair-role-t">完整设备</div>
                   <div className="pair-role-d">同步配置，可接管主控</div>
@@ -248,7 +249,7 @@ export function PairDialog({
                   regenerate(true, 'worker');
                 }}
               >
-                <Server size={14} strokeWidth={1.75} />
+                <WorkbenchIcon name="Server" size={14} />
                 <div>
                   <div className="pair-role-t">受限节点</div>
                   <div className="pair-role-d">仅执行任务</div>

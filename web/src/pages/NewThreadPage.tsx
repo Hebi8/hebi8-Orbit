@@ -4,12 +4,12 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
-  Folder,
   GitBranch,
   Link2,
   Plus,
   X,
 } from 'lucide-react';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type {
   BootstrapResponse,
   CreateTaskRequest,
@@ -39,7 +39,8 @@ import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
 import { composerDrafts } from '../lib/drafts';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { workspaceKey } from '../preview/mode';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 interface SourceDraft extends CreateTaskSourceInput {
   key: number;
@@ -107,6 +108,7 @@ export function NewThreadPage({
   initialAdapter?: string;
 }) {
   const qc = useQueryClient();
+  const resting = useResting();
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const projects = useMemo(
     () => boot.projects.filter((p) => !isVirtualProject(p.projectId) && !p.archived),
@@ -217,7 +219,7 @@ export function NewThreadPage({
       }
     }
     try {
-      const saved = JSON.parse(localStorage.getItem('orbit.lastPick') || '{}') as Record<
+      const saved = JSON.parse(localStorage.getItem(workspaceKey('orbit.lastPick')) || '{}') as Record<
         string,
         { machineId?: string; adapter?: string }
       >;
@@ -374,9 +376,9 @@ export function NewThreadPage({
 
       try {
         const key = m === 'project' && pid ? pid : m === 'pa' ? PA_PROJECT_ID : SCRATCH_PROJECT_ID;
-        const prev = JSON.parse(localStorage.getItem('orbit.lastPick') || '{}') as Record<string, unknown>;
+        const prev = JSON.parse(localStorage.getItem(workspaceKey('orbit.lastPick')) || '{}') as Record<string, unknown>;
         prev[key] = { machineId: selectedMachine?.machineId, adapter: effectiveAdapter };
-        localStorage.setItem('orbit.lastPick', JSON.stringify(prev));
+        localStorage.setItem(workspaceKey('orbit.lastPick'), JSON.stringify(prev));
       } catch {
         // ignore
       }
@@ -445,6 +447,7 @@ export function NewThreadPage({
   });
 
   const canSend =
+    !resting &&
     !!text.trim() &&
     !submit.isPending &&
     (m !== 'project' || !!pid) &&
@@ -605,7 +608,7 @@ export function NewThreadPage({
 
           <div className="nt-lody-stack" ref={composerWrapRef}>
             {/* Fixed-height context strip kept across all 3 tracks for 0px vertical shift */}
-            <div className="nt-ctx-bar">
+            <div className="nt-ctx-bar" inert={resting}>
               <div className="nt-ctx-left">
                 {m === 'project' && project && (
                   <div className="relpos">
@@ -616,7 +619,7 @@ export function NewThreadPage({
                       aria-label="选择项目与目录"
                     >
                       {isPlainFolder ? (
-                        <Folder size={13} strokeWidth={1.7} className="muted" />
+                        <WorkbenchIcon name="Folder" size={13} className="muted" />
                       ) : (
                         <GitBranch size={13} strokeWidth={1.7} className="muted" />
                       )}
@@ -659,7 +662,7 @@ export function NewThreadPage({
                                       }}
                                     >
                                       {pt.kind === 'folder' ? (
-                                        <Folder size={12.5} strokeWidth={1.6} className="muted" />
+                                        <WorkbenchIcon name="Folder" size={12.5} className="muted" />
                                       ) : (
                                         <GitBranch size={12.5} strokeWidth={1.7} className="muted" />
                                       )}
@@ -691,7 +694,7 @@ export function NewThreadPage({
                               }}
                             >
                               {singleFolder ? (
-                                <Folder size={12.5} strokeWidth={1.6} className="muted" />
+                                <WorkbenchIcon name="Folder" size={12.5} className="muted" />
                               ) : (
                                 <GitBranch size={12.5} strokeWidth={1.7} className="muted" />
                               )}
@@ -833,7 +836,7 @@ export function NewThreadPage({
             />
           </div>
 
-          <div className="nt-starters">
+          <div className="nt-starters" hidden={resting} inert={resting}>
             <div className="nt-starters-lbl">可以这样开场</div>
             <div className="starter-list">
               {copy.starters.map((s) => (

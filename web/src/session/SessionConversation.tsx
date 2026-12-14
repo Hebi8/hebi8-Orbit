@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArchiveRestore } from 'lucide-react';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type {
   BoardMemberCursor,
   BootstrapResponse,
@@ -16,7 +16,7 @@ import { api, errMsg } from '../lib/api';
 import { indexInboxByTask, taskTitle } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Composer } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
@@ -136,6 +136,7 @@ export function SessionConversation({
   onOpenNativeMember?: (member: BoardMemberCursor) => void;
 }) {
   const qc = useQueryClient();
+  const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const [editing, setEditing] = useState<PendingInput | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -399,10 +400,10 @@ export function SessionConversation({
           <button
             type="button"
             className="btn pri sm"
-            disabled={restoreMut.isPending}
+            disabled={resting || restoreMut.isPending}
             onClick={() => restoreMut.mutate()}
           >
-            <ArchiveRestore size={13} strokeWidth={1.7} />
+            <WorkbenchIcon name="ArchiveRestore" size={13} />
             <span>{restoreMut.isPending ? '恢复中…' : '恢复会话'}</span>
           </button>
         </div>

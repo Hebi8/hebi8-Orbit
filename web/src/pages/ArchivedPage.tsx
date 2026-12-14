@@ -1,21 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  ArchiveRestore,
   ArrowDownWideNarrow,
   Check,
   ChevronDown,
-  Folder,
   Search,
   Trash2,
 } from 'lucide-react';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type { BootstrapResponse, TaskSummary } from '../generated/protocol';
 import { PageHeader } from '../components/PageHeader';
 import { useArchivedTasks } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, isVirtualProject, relTime, taskTitle } from '../lib/format';
 import { navigate, paths } from '../lib/router';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 type ArchivedSortKey = 'archived_desc' | 'active_desc' | 'title_asc';
 
@@ -32,6 +31,7 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
   const [projectFilter, setProjectFilter] = useState('');
   const [sortBy, setSortBy] = useState<ArchivedSortKey>('archived_desc');
   const [openMenu, setOpenMenu] = useState<null | 'proj' | 'sort'>(null);
+  const resting = useResting();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
 
@@ -220,7 +220,7 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
                 title="按项目筛选"
                 onClick={() => setOpenMenu((m) => (m === 'proj' ? null : 'proj'))}
               >
-                <Folder size={12.5} strokeWidth={1.6} className="muted" />
+                <WorkbenchIcon name="Folder" size={12.5} className="muted" />
                 <span className="ell">{activeProjOpt.label}</span>
                 <ChevronDown size={11.5} strokeWidth={1.7} className="muted" />
               </button>
@@ -295,7 +295,7 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
 
           {archivedQ.isLoading ? (
             <div className="quiet">载入已归档会话…</div>
-          ) : archivedQ.isError ? (
+          ) : archivedQ.isLoadingError ? (
             <div className="empty bad-t">载入失败：{errMsg(archivedQ.error)}</div>
           ) : tasks.length === 0 ? (
             <div className="quiet-alone">
@@ -321,14 +321,14 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
                       <span className="arch-row-proj">{projLabel}</span>
                       <span className="arch-row-time faint">{timeText}</span>
                     </button>
-                    <div className="arch-row-acts">
+                    <div className="arch-row-acts" inert={resting}>
                       <button
                         type="button"
                         className="btn ghost sm"
                         disabled={restoreMut.isPending}
                         onClick={() => restoreMut.mutate(t)}
                       >
-                        <ArchiveRestore size={12.5} strokeWidth={1.6} /> 恢复
+                        <WorkbenchIcon name="ArchiveRestore" size={12.5} /> 恢复
                       </button>
                       {confirming ? (
                         <>

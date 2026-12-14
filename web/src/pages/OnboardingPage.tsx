@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeftRight, Check, Laptop, Plus, RefreshCw } from 'lucide-react';
+import { ArrowLeftRight, Check, Plus, RefreshCw } from 'lucide-react';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type { BootstrapResponse, ProjectView } from '../generated/protocol';
 import { AgentList } from '../components/AgentList';
 import { ProjectDirPicker } from '../components/AddProjectModal';
@@ -12,6 +13,7 @@ import { SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/f
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { resolveMachineLatency } from '../lib/v41';
+import { workspaceKey } from '../preview/mode';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
@@ -155,9 +157,9 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
       if (chosenPick) {
         try {
           const key = opts.projectId || SCRATCH_PROJECT_ID;
-          const prev = JSON.parse(localStorage.getItem('orbit.lastPick') || '{}') as Record<string, unknown>;
+          const prev = JSON.parse(localStorage.getItem(workspaceKey('orbit.lastPick')) || '{}') as Record<string, unknown>;
           prev[key] = chosenPick;
-          localStorage.setItem('orbit.lastPick', JSON.stringify(prev));
+          localStorage.setItem(workspaceKey('orbit.lastPick'), JSON.stringify(prev));
         } catch {
           // ignore storage errors
         }
@@ -252,7 +254,7 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
 
             <div className="onb-extra" style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
               <button type="button" className="onb-link" onClick={() => setPairOpen(true)}>
-                <Laptop size={13} strokeWidth={1.6} /> 接入其他机器到当前网络
+                <WorkbenchIcon name="Laptop" size={13} /> 接入其他机器到当前网络
               </button>
               {inDesktop && (
                 <button type="button" className="onb-link" onClick={() => openDesktopSetup()}>

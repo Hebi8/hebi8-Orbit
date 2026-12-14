@@ -163,7 +163,8 @@ func main() {
 			Height:          860,
 			MinWidth:        960,
 			MinHeight:       620,
-			BackgroundColor: "light-dark(#fcfcfb, #0f0f11)",
+			TitleBarStyle:   mygo.TitleBarHiddenInset,
+			BackgroundColor: "light-dark(#f6f8fb, #10141c)",
 		})
 		_ = w.SetIcon(appIconPNG)
 		mainWin = w

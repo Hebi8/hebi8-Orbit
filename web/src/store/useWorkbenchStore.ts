@@ -9,8 +9,12 @@ import {
   type SeenTaskEntry,
 } from '../lib/seenStorage';
 import { agentAuthSessionKey, mergeAgentAuthSession } from '../lib/v41';
+import { defaultCurfew, isCurfewActive, orbitPhase, type CurfewCutoff, type OrbitPhase } from '../lib/orbit';
+import { isPreview, workspaceKey } from '../preview/mode';
 
 export type ThemeMode = 'dark' | 'light';
+export type IconStyle = 'hairline' | 'orbital';
+export type ButtonStyle = 'ghost-pill' | 'filament';
 export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting';
 export type ReviewTab = 'code' | 'art';
 
@@ -41,9 +45,13 @@ export interface HubMigrationNotice {
   receivedAt: number;
 }
 
+function storageKey(key: string) {
+  return ['orbit.theme', 'orbit.iconStyle', 'orbit.buttonStyle'].includes(key) ? key : workspaceKey(key);
+}
+
 function readLS(key: string, fallback: string): string {
   try {
-    return localStorage.getItem(key) ?? fallback;
+    return localStorage.getItem(storageKey(key)) ?? fallback;
   } catch {
     return fallback;
   }
@@ -51,7 +59,7 @@ function readLS(key: string, fallback: string): string {
 
 function writeLS(key: string, val: string) {
   try {
-    localStorage.setItem(key, val);
+    localStorage.setItem(storageKey(key), val);
   } catch {
     // storage may be unavailable (private mode); UI state simply won't persist
   }
@@ -59,7 +67,7 @@ function writeLS(key: string, val: string) {
 
 function readJSON<T>(key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = localStorage.getItem(workspaceKey(key));
     return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
     return fallback;
@@ -73,7 +81,7 @@ const REVIEW_RATIO_MAX = 78;
 
 function getBrowserLocalStorage(): Storage | null {
   try {
-    return typeof localStorage !== 'undefined' ? localStorage : null;
+    return !isPreview && typeof localStorage !== 'undefined' ? localStorage : null;
   } catch {
     return null;
   }
@@ -89,9 +97,21 @@ export function applyThemeToDocument(mode: ThemeMode) {
 }
 
 const initialTheme: ThemeMode = readLS('orbit.theme', 'dark') === 'light' ? 'light' : 'dark';
+const initialCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);
+
+export function applyVisualStyles(iconStyle: IconStyle, buttonStyle: ButtonStyle) {
+  document.documentElement.dataset.iconStyle = iconStyle;
+  document.documentElement.dataset.btnStyle = buttonStyle;
+}
 
 interface WorkbenchState {
   theme: ThemeMode;
+  iconStyle: IconStyle;
+  buttonStyle: ButtonStyle;
+  curfewCutoff: CurfewCutoff;
+  curfewActive: boolean;
+  hubLatency: number | null | undefined;
+  previewPhase: OrbitPhase | null;
   sidebarCollapsed: boolean;
   rightCardOpen: boolean;
   boardOpen: boolean;
@@ -119,6 +139,9 @@ interface WorkbenchState {
   toast: ToastState | null;
 
   toggleTheme: () => void;
+  setIconStyle: (style: IconStyle) => void;
+  setButtonStyle: (style: ButtonStyle) => void;
+  setCurfewCutoff: (cutoff: CurfewCutoff) => void;
   toggleSidebar: () => void;
   setRightCardOpen: (open: boolean) => void;
   setBoardOpen: (open: boolean) => void;
@@ -160,6 +183,12 @@ let toastSeq = 0;
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   theme: initialTheme,
+  iconStyle: readLS('orbit.iconStyle', '') === 'orbital' ? 'orbital' : 'hairline',
+  buttonStyle: readLS('orbit.buttonStyle', '') === 'filament' ? 'filament' : 'ghost-pill',
+  curfewCutoff: initialCutoff,
+  curfewActive: isCurfewActive(initialCutoff),
+  hubLatency: undefined,
+  previewPhase: null,
   sidebarCollapsed: readLS('orbit.sidebarCollapsed', '0') === '1',
   rightCardOpen: readLS('orbit.rightCard', '1') !== '0',
   boardOpen: false,
@@ -195,6 +224,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     applyThemeToDocument(next);
     set({ theme: next });
   },
+  setIconStyle: (iconStyle) => {
+    writeLS('orbit.iconStyle', iconStyle);
+    applyVisualStyles(iconStyle, get().buttonStyle);
+    set({ iconStyle });
+  },
+  setButtonStyle: (buttonStyle) => {
+    writeLS('orbit.buttonStyle', buttonStyle);
+    applyVisualStyles(get().iconStyle, buttonStyle);
+    set({ buttonStyle });
+  },
+  setCurfewCutoff: (curfewCutoff) => {
+    writeLS('orbit.curfewCutoff', JSON.stringify(curfewCutoff));
+    set({ curfewCutoff, curfewActive: isCurfewActive(curfewCutoff) });
+  },
   toggleSidebar: () => {
     const next = !get().sidebarCollapsed;
     writeLS('orbit.sidebarCollapsed', next ? '1' : '0');
@@ -219,7 +262,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       cmdkOpen: false,
       machinesOpen: false,
     }),
-  closeReview: () => set({ review: null }),
+  closeReview: () => set({ review: null, reviewSessionHidden: false }),
   setReviewTab: (tab, artifactId) =>
     set((s) => (s.review ? { review: { ...s.review, tab, artifactId } } : s)),
   setReviewDelivery: (deliveryId, artifactId) =>
@@ -360,8 +403,23 @@ export function toast(text: string, tone: 'info' | 'err' = 'info', action?: Toas
   useWorkbenchStore.getState().showToast(text, tone, action);
 }
 
+export function selectOrbitPhase(s: WorkbenchState): OrbitPhase {
+  return orbitPhase(s.curfewActive || s.previewPhase === 'umbra',
+    s.wsStatus === 'reconnecting' || s.previewPhase === 'coasting', s.hubLatency);
+}
+
+export function useResting() {
+  return useWorkbenchStore((s) => selectOrbitPhase(s) === 'umbra');
+}
+
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('storage', (e: StorageEvent) => {
+    if (e.key === workspaceKey('orbit.curfewCutoff')) {
+      const curfewCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);
+      useWorkbenchStore.setState({ curfewCutoff, curfewActive: isCurfewActive(curfewCutoff) });
+      return;
+    }
+    if (isPreview) return;
     const taskId = parseSeenTaskKey(e.key);
     if (!taskId || e.newValue === null) return;
     const rec = parseSeenTaskRecord(e.newValue);

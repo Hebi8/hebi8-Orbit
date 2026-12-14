@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowUpRight, ChevronRight, FolderGit2, MessagesSquare } from 'lucide-react';
+import { ArrowUpRight, ChevronRight, MessagesSquare } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type {
   MachineView,
   PAActionResult,
@@ -61,9 +62,9 @@ export function CrossDirSessionCards({ items }: { items: CrossDirSessionItem[] }
             title={item.hint ? `${item.title} — ${item.hint}` : item.title}
           >
             <div className="h8-cross-top">
-              {item.mark && <StatusMark mark={item.mark} />}
               <span className="h8-cross-ttl">{item.title}</span>
               {dirTag && <span className="h8-cross-dir">{dirTag}</span>}
+              <StatusMark mark={item.mark} />
               {target && <ChevronRight size={13} strokeWidth={1.7} className="h8-cross-chev" aria-hidden="true" />}
             </div>
             {item.hint && <div className="h8-cross-hint">{item.hint}</div>}
@@ -141,7 +142,7 @@ export function ActionCards({
           {plain.map((a, i) => (
             <div key={`${a.action}-${i}`} className="acard" title={a.summary}>
               {a.action.includes('project') ? (
-                <FolderGit2 size={13} strokeWidth={1.6} />
+                <WorkbenchIcon name="FolderGit2" size={13} />
               ) : (
                 <MessagesSquare size={13} strokeWidth={1.6} />
               )}

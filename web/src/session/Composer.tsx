@@ -52,7 +52,7 @@ import { PA_PROJECT_ID, formatTokenCount, isTaskBusy } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
 import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
 import { shouldHideRolloverCommand } from './rolloverHelpers';
 
@@ -613,6 +613,7 @@ function ComposerView({
   contextUsage,
   actionSlot,
 }: ComposerViewProps) {
+  const resting = useResting();
   const [slashSelected, setSlashSelected] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashEnabled = !workerLabel;
@@ -626,6 +627,13 @@ function ComposerView({
       slashMatches.length === 0 ? 0 : Math.min(current, slashMatches.length - 1),
     );
   }, [slashMatches.length]);
+  if (resting) {
+    return (
+      <div className={standalone ? 'composer-standalone-wrap is-resting' : 'cwrap is-resting'}>
+        <div className="composer rest-rail" role="status">已转入夜间背阳静默 · 明日自动接续</div>
+      </div>
+    );
+  }
   const selectSlash = (command: AgentSlashCommand) => {
     onChange(`/${command.name} `);
     setSlashDismissed(`/${command.name} `);
@@ -918,6 +926,7 @@ function SessionComposer({
 }: SessionComposerProps) {
   const qc = useQueryClient();
   const ime = useImeGuard();
+  const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const clearDeselected = useWorkbenchStore((s) => s.clearDeselectedAnnotations);
   const [text, setText] = useState(() => composerDrafts.get(task.taskId).text);
@@ -1043,7 +1052,7 @@ function SessionComposer({
     el.style.height = '30px';
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 30), 140)}px`;
   }, []);
-  useEffect(grow, [text, grow]);
+  useEffect(grow, [text, grow, resting]);
   useEffect(() => {
     const el = taRef.current;
     if (!el) return;
@@ -1057,7 +1066,7 @@ function SessionComposer({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [grow]);
+  }, [grow, resting]);
 
   const setDraft = (v: string) => {
     setText(v);
@@ -1230,7 +1239,7 @@ function SessionComposer({
 
   const submit = (steer: boolean) => {
     const msg = text.trim();
-    if (pending) return;
+    if (resting || pending) return;
     const submittedTaskId = task.taskId;
     const submittedParentId = task.parentTaskId;
     const submittedProjectId = task.projectId;

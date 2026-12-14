@@ -1,4 +1,4 @@
-import { Crown, Laptop, Server } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type { MachineView } from '../generated/protocol';
 
 export interface DeviceRoleIconProps {
@@ -8,14 +8,7 @@ export interface DeviceRoleIconProps {
   size?: number;
 }
 
-/**
- * Semantic colored device role icon (replaces generic dots & stacked pills):
- * - Crown: active primary controller (主控)
- * - Server: restricted worker / deploy target (受限节点)
- * - Laptop: full peer device (完整设备)
- * Color reflects connectivity (green = online, amber = degraded, gray = offline).
- * A subtle 5px accent corner dot indicates the current client device.
- */
+/** Role is encoded by shape, connectivity by luminance and this device by a single accent point. */
 export function DeviceRoleIcon({
   machine,
   isActiveDuty = false,
@@ -32,13 +25,7 @@ export function DeviceRoleIcon({
 
   return (
     <span className={`dev-ico ${toneClass}`} title={title} aria-label={title}>
-      {isActiveDuty ? (
-        <Crown size={size} strokeWidth={1.85} />
-      ) : isWorker ? (
-        <Server size={size} strokeWidth={1.75} />
-      ) : (
-        <Laptop size={size} strokeWidth={1.75} />
-      )}
+      <WorkbenchIcon name={isActiveDuty ? 'Crown' : isWorker ? 'Server' : 'Laptop'} size={size} />
       {isCurrentDevice && <span className="dev-self-dot" aria-hidden="true" />}
     </span>
   );

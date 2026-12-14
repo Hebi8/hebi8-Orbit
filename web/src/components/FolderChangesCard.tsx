@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, Download, Folder } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download } from 'lucide-react';
+import { WorkbenchIcon } from './WorkbenchIcon';
 import type { FolderChangesSummary } from '../generated/protocol';
 import { api, errMsg } from '../lib/api';
 import { toast } from '../store/useWorkbenchStore';
@@ -45,7 +46,7 @@ export function FolderChangesCard({
           aria-expanded={open}
         >
           {open ? <ChevronDown size={13} strokeWidth={1.8} className="muted" /> : <ChevronRight size={13} strokeWidth={1.8} className="muted" />}
-          <Folder size={12.5} strokeWidth={1.7} className="muted" />
+          <WorkbenchIcon name="Folder" size={12.5} className="muted" />
           <span className="fc-title">已修改 {files.length} 个文件</span>
           {(changes.totalAdds > 0 || changes.totalDels > 0) && (
             <span className="fc-delta mono">

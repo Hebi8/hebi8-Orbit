@@ -20,6 +20,7 @@ Read [docs/README.md](docs/README.md) before changing architecture, protocol con
 
 ```sh
 make gen-types          # REQUIRED after editing internal/protocol; updates web/src/generated/protocol.ts
+pnpm --dir web test     # unit and React component tests
 make test               # go vet + go test -race ./... (core + CLI)
 make test-desktop       # go vet + go test -race ./... inside desktop/
 pnpm --dir web build    # tsc -b && vite build (TypeScript check + SPA bundle)
@@ -41,19 +42,20 @@ make check-privacy      # REQUIRED before commit; scans index blobs & untracked 
 - Archive all architecture designs, UX specifications, decision records, and handoffs exclusively under `docs/` using English ASCII filenames (Chinese prose is fine), and register every doc in [docs/README.md](docs/README.md). Never archive Orbit docs into external personal directories.
 - Update the matching spec under `docs/` whenever changing protocol behavior, state machines, or UI/UX structure.
 
-## Ryugi Artboards & PoC Bidirectional Alignment
+## Code-driven workbench preview
 
-- Interactive UX artboards live locally under `.ryugi/artifacts/artboard/` (kept in `.gitignore` — never commit heavy static artboard bundles or private demo fixtures to Git).
-- Use an independent external Ryugi instance for design preview and review; never touch or interfere with Orbit's own managed Ryugi sidecar process.
-- **Incremental edits only**: Never rewrite an existing artboard from scratch or drop previously confirmed features — always build incrementally on top of the latest baseline.
-- **Bidirectional sync**: When changing `web/src/` UI layout or controls, update the active Ryugi artboard to match; when implementing newly approved artboard changes in `web/src/`, preserve pixel and component isomorphism so code and design never drift apart.
+- Verify UI changes on the real React pages with `pnpm --dir web dev` and `http://127.0.0.1:5173/?preview=1#/`. Use the fixture routes and acceptance checks in [the A1 specification](docs/ux/ade-a1-visual-and-preview-spec.md).
+- Maintain sanitized in-memory fixtures under `web/src/preview/` alongside UI and API changes. The switcher and fixtures load only for the exact `preview=1` search parameter. Preview must never call a live Hub, a desktop helper, or the managed Ryugi sidecar.
+- Hand-written `.ryugi` artboard synchronization is retired. Keep historical artboards untracked. Ryugi content delivery and review remain supported in the workbench.
+- Use the continuous Lunar Umbra canvas, open fading hairlines, restrained controls, and the date-only TrymenT dial. Keep the hidden-inset desktop drag region clear of native controls and all interactive targets.
+- Exercise both palettes, icon and button choices, roaming, and cross-midnight rest. A disconnected link preserves resolved media. Rest retains drafts and reading access while locking work submissions.
 
-## Core UI & Visual Invariants (v4 Final)
+## Core UI and visual invariants
 
-All finalized rules live in [subsession-ux-v4-spec.md](docs/ux/subsession-ux-v4-spec.md). Do not regress these invariants:
+The [v4 interaction contract](docs/ux/subsession-ux-v4-spec.md) and [A1 appearance and preview contract](docs/ux/ade-a1-visual-and-preview-spec.md) apply together.
 
 - **Low-stimulus flat language**: Use semantic tokens in `web/src/index.css`. Every list/sidebar row has at most one trailing `StatusMark` slot (`failed > approval > running > ready > resting`; resting is pure blank whitespace). Never render loud colored dots, status pills, literal status text labels, or glowing/blurred shadows (Home urgent rows use `9px` radius + flat `2.5px` solid left arc only).
-- **Navigation & Sidebar hierarchy**: Top primary nav has exactly 4 items (`总览` / `Hebi8` / `Artifacts` / `新建线程`); `已归档` lives at the bottom-left footer (replacing theme toggle; theme toggle stays in Settings & `⌘K`). Project groups use `12px` spacing + `1px` divider + folder icon; child session rows indent `8px`; row hover exposes a direct archive icon with in-place 2-step confirmation (no `···` submenu).
+- **Navigation & Sidebar hierarchy**: Top primary nav has exactly 4 items (`总览` / `Hebi8` / `Artifacts` / `新建线程`); `已归档` lives at the bottom-left footer (replacing theme toggle; theme toggle stays in Settings & `⌘K`). Project groups use `12px` spacing + `1px` fading divider + folder or group glyph; child session rows indent `8px`; row hover exposes a direct archive icon with in-place 2-step confirmation (no `···` submenu).
 - **Unified `Composer` & single Lody indicator**:
   - Every desktop and mobile composer footer MUST keep the exact left-aligned order **`[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]`** (permission is icon-only immediately after `Effort`: gray geometric icons for `Ask`/`Auto`/`Plan`, amber warning icon for `YOLO`/`Full`).
   - Left of the send button uses a **single `14px` ring + percentage badge** (New Thread shows Agent quota; active sessions/sub-sessions/Hebi8 show conversation context; clicking opens an upward popover showing context + `5h`/`7d` quotas and reset times).

@@ -1,3 +1,4 @@
+import { workspaceKey } from '../preview/mode.ts';
 import type { CreateTaskSourceInput, TaskSourceKind } from '../generated/protocol';
 
 interface SourceFields {
@@ -12,7 +13,7 @@ export interface ComposerDraft {
   fields?: SourceFields;
 }
 
-const PREFIX = 'orbit.draft.v1.';
+const PREFIX = workspaceKey('orbit.draft.v1.');
 const MAX_CHARS = 200_000;
 const MAX_ENTRIES = 100;
 const drafts = new Map<string, ComposerDraft>();

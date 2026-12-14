@@ -3,13 +3,11 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Folder,
-  Laptop,
   Plus,
-  Server,
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { MachineRole, MachineView } from '../../generated/protocol';
 import { AgentList, agentDisplayName } from '../../components/AgentList';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
@@ -230,7 +228,7 @@ export function SettingsMachinesSection({
                           onOpenPair(m.machineId);
                         }}
                       >
-                        <Laptop size={12} strokeWidth={1.7} /> 连接这台机器
+                        <WorkbenchIcon name="Laptop" size={12} /> 连接这台机器
                       </button>
                     )}
 
@@ -248,7 +246,7 @@ export function SettingsMachinesSection({
                   <div className="set-mach-body">
                     {isWorker && (
                       <div className="worker-scope-note">
-                        <Server size={13.5} strokeWidth={1.75} className="muted" aria-hidden="true" />
+                        <WorkbenchIcon name="Server" size={13.5} className="muted" />
                         <span>
                           <strong>受限节点权限</strong> · 仅执行显式派发任务，不保存全局历史，且仅限访问下方白名单目录。
                         </span>
@@ -343,7 +341,7 @@ export function SettingsMachinesSection({
                         ) : (
                           (m.allowedRoots ?? []).map((rt) => (
                             <span className="root-chip mono" key={rt}>
-                              <Folder size={11} strokeWidth={1.6} />
+                              <WorkbenchIcon name="Folder" size={11} />
                               <span>{rt}</span>
                               <button
                                 type="button"

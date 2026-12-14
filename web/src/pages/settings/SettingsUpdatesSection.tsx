@@ -8,11 +8,10 @@ import {
   CircleAlert,
   Copy,
   Download,
-  Laptop,
   RefreshCw,
-  Server,
   Terminal,
 } from 'lucide-react';
+import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type {
   BootstrapResponse,
   DesktopUpdateStatus,
@@ -565,7 +564,7 @@ export function SettingsUpdatesSection({
             <div className="upd-row">
               <div className="upd-dev-cell">
                 <span className="upd-dev-ico muted" aria-hidden="true">
-                  <Laptop size={14} strokeWidth={1.7} />
+                  <WorkbenchIcon name="Laptop" size={14} />
                 </span>
                 <div className="upd-dev-meta">
                   <div className="upd-dev-hd">
@@ -677,7 +676,7 @@ export function SettingsUpdatesSection({
                       />
                     ) : (
                       <span className="upd-dev-ico muted" aria-hidden="true">
-                        <Server size={14} strokeWidth={1.7} />
+                        <WorkbenchIcon name="Server" size={14} />
                       </span>
                     )}
                     <div className="upd-dev-meta">

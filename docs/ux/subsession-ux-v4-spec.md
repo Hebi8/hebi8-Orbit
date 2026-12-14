@@ -2,11 +2,11 @@
 
 > **定稿日期**：2026-11-27（v4.1 定稿：2026-11-28）  
 > **覆盖范围**：完整收口 `artboard/orbit-ux-v4` 全部 66 条交互画板审阅结论（总览 / 侧栏 / 已归档 / 全站统一 Composer 与 Lody 微标 / 新建线程 / 会话页与 RightCard / 普通文件夹 / Source Review / 全站单块过程折叠 / 一等子会话 / Hebi8 Git-Tree / 项目设置与网络容灾），并合入 v4.1 体验增量（`#8` Hebi8 移出总览与侧栏未读蓝点、`#1` Agent 单步隔离一键安装与 Orbit 内置登录流、`#3a` 全节点真实延迟、`#3b` 主节点切换受控五态流、`#6+#7` 桌面端后台常驻与 `h8o` CLI 默认已安装态、以及两步配对先 8 位码后 6 位指纹核准）。  
-> **配套本地 Ryugi 画板（`.gitignore` 忽略，独立外部 Ryugi 预览）**：`.ryugi/artifacts/artboard/orbit-ux-v4/canvas.json`  
+> **Live review** — [A1 appearance and preview specification](./ade-a1-visual-and-preview-spec.md) and the [interactive workbench](http://127.0.0.1:5173/?preview=1#/).
 > **前序基线与覆盖关系**：
 > - 本规范承接 [ux-design-spec-v2.md](./ux-design-spec-v2.md) 与 [peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯) 的低刺激视觉基座；**凡与 v2/v3 旧条目存在差异之处，一律以本 v4 / v4.1 最终定稿为准**。
 > - 历史确立背景参考：[ux-subtraction-review.md](../archive/ux-subtraction-review.md)。  
-> **状态**：**全量设计定稿（v4.1 Final）**，作为后续 `web/src/` 工程落地与视觉核验的唯一 UX 依据。
+> **Status** — v4 defines the interaction baseline. A1 supersedes the earlier panel treatments and hand-written preview workflow.
 
 ---
 
@@ -62,7 +62,7 @@
 - **点击向上弹出统一详情浮层**（不被父容器裁切）：同屏清晰展示当前对话上下文（token 占用/上限；新建态为 `0 / 上限 · 新会话`）以及 `5 小时 / 7 天` 各自 Agent 额度与重置时间；点开浮层时按当前选中的在线机器与 Agent 自动懒刷新实时额度（Runner 闲时不跑周期额度轮询）。
 
 ### 3. 分屏主/子 `Composer` 严格等高与同构红线
-- 主对话与右侧子会话分屏抽屉**必须复用同一 `Composer` 组件、背景/边框 Token 层级（`var(--bg)` 底座 + `var(--panel)` 输入盒）、placeholder 规则与纯图标发送/停止/入队按钮**，绝不为主/子对话各造一套异构外观。
+- The main and child sessions share one `Composer`, the same open canvas and top filament, identical placeholders and the same icon-only send, stop and queue controls. A split uses a continuous line across the resize handle. Night rest also keeps both rails aligned.
 - 左右并列分屏时，两侧底部输入区必须**严格等高、顶线水平齐平（`Δtop = 0px`、`Δheight = 0px`）**，中间可拖拽分隔条底部补齐 **`1px` 连续顶线**，左右底栏构成一条完整连续的基准线；抽屉较窄时仅对长标签做单行溢出省略（`text-overflow: ellipsis`），绝不折行撑高。
 
 ---
@@ -101,8 +101,8 @@
 - **右侧会话栏关闭键改 `×`**：取消语义模糊的「全屏会话」按钮，改为直观的 `×` 关闭图标，点击直接退出分栏返回全宽会话。
 - **行内批注全宽自适应**：代码区行内 Review 评论卡片与回复输入框适应代码区全宽（取消左侧大缩进）。
 
-### 5. 按正文分段的过程折叠与历史正文永不隐藏（参考 Lody Option C/A）
-- **按时间顺序分段**：相邻思考与工具调用组成一个过程组；中途正文在原位完整可见，并切断前后过程组。完成的组折叠为 `思考与 N 步调用` 等低刺激摘要。
+### 5. One process disclosure per turn and permanent prose
+- Keep the raw event order and render all prose blocks in order. Collect the reasoning and tool entries for each turn in one expandable chronological list. Its completed summary reads `过程 · 思考与 N 步调用` when both kinds are present.
 - **流式过程组**：末尾活动组保持固定首排状态、工具计数和耗时；第二排展示最新完整有效思考段落，跳过 agy 占位句与未闭合 Markdown 标题。展开时直接进入单层时间顺序目录，思考按段落展开，连续已完成读取合并为一行。
 - **反馈与降噪**：`acp.compact_done` 和会话 rollover 在时间线中显示中性反馈；工具失败不在过程摘要或步骤行显示红色错误标记；已处理审批不附在回答末尾，只保留待处理审批卡。
 - **多轮正文永久可见**：多轮对话中每一轮的正式正文回复**永久直接保留可见**，发起下一轮对话绝不把前文折起或隐藏。
@@ -243,20 +243,20 @@
   - `web/src/pages/OnboardingPage.tsx` & `web/src/components/AgentList.tsx`：**去两步化单步隔离 `一键安装`**（配私有目录说明、安装中态、安装后未登录直达登录引导 + 重新检测、离线禁用态）与引导页本机实时延迟展示。
   - `web/src/components/MachinesPopover.tsx`：**全节点真实 RTT 分档展示（`<60ms` 绿 / `>=60ms` 琥珀 / 探测中 `在线` / 离线相对时间）**与本地托管核心极淡常驻提示。
   - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：全站统一 `[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层 + 空态 `disabled` 发送键 + 分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
-  - `web/src/session/SessionPage.tsx`、`web/src/session/RightCard.tsx`、`web/src/session/ChildSessionDrawer.tsx`、`web/src/session/SubsessionStrip.tsx`、`web/src/session/Turn.tsx`、`web/src/components/IdeOpenButton.tsx`、`web/src/components/FolderChangesCard.tsx`：顶栏去重、可折叠紧凑 `RightCard`、IDE 铅笔原位编辑、全宽通透普通文件夹变更条、按正文分段过程折叠 + 保留历史正文、单层子会话抽屉与 `↗ / ↵` 极简通信轨。
+  - `web/src/session/SessionPage.tsx`, `RightCard.tsx`, `ChildSessionDrawer.tsx`, `Turn.tsx`, `Segments.tsx` and the IDE and folder controls preserve the clean session header, single-level tree, one process disclosure, permanent prose and directional communication rails.
   - `web/src/windows/ReviewOverlay.tsx` & `web/src/windows/CodeReviewPane.tsx`：统一/分栏 Diff + 高亮、`Checkpoint` 发送前撤销、`×` 关闭键、全宽行内批注卡片。
   - `web/src/pages/PAPage.tsx` & `web/src/components/Hebi8LineDrawer.tsx`：PA 暂不挂子会话、独立跨目录提示卡片、顶栏单一树形图标、底部按需快速汇总建议条、`HEAD` 置顶 Git-Tree。
   - `web/src/pages/ProjectPage.tsx`、`web/src/components/DirBrowseModal.tsx`、`web/src/pages/SettingsPage.tsx`：去冗余默认隔离策略、Part/路径独立编辑删除、Codex 风格目录选择器、主控顺位左侧简洁拖拽手柄调序 + **全节点真实 RTT + 主控交接五态受控面板（轻确认/活跃任务阻断/三步交接/失败回滚/完成落位）**、全量非本机离线/YAML/SSH 设备展开管理与两步删除、**底部极简「本机核心与 CLI」区块（后台常驻停启 + `h8o` 一键安装）**、故障横幅 `×` 关闭。
-- **配套本地 Ryugi 画板（`.ryugi/artifacts/artboard/orbit-ux-v4/`）**：
-  - 增量复用既有可交互原型（`proto-desktop` / `proto-mobile`）与既有流程画板（`d-home` / `d-pa` / `d-footer-ide` / `f-net-normal` / `f-net-failover`）；
-  - 增量新增 `f-onboarding-agents`（首次接入单步 Agent 安装）、`f-net-handover`（主控切换受控流 + 后台 Core / `h8o` CLI）、`s-v41-spec`（v4.1 五项增量对照规范板），完整保留既有 23+8+3 张画板与历史 60 条批注。
+- **Live review** — Exercise the production React tree at `?preview=1`. Change fixtures in `web/src/preview/` when the underlying contract changes. The historical external Ryugi mockups are retired.
+- **Window and ambient state** — `mygo.TitleBarHiddenInset` shares a continuous slate or paper surface with the app. A1 separates regions with fading filaments. The TrymenT dial shows a date, shifts to a dashed track during roaming and stops during local rest.
+- **Media and reading** — Keep immutable images stable through reconnects. Open full-resolution images inside the page, use download links to save, and allow wide HTML and document previews. During rest, retain drafts, prior turns and review navigation.
 - **不可破坏的底层能力**：保留一等子会话协议基线（`parent_task_id`、内置 5 工具 stdio MCP `h8o mcp-serve`、`h8o child` CLI、`child_result` 持久异步唤醒、跨机 steer；同时在业务层约束最大层级 = 1）、Hebi8 Fold-Rollover 后端存储、3 层 Project 模型、普通文件夹轻量快照与 SSH Config 解析。
 
 ---
 
-## 九、后续待办（未纳入本轮定稿）
+## 9. Subsequent interaction requirements
 
-- **全局留白与呼吸感微调（缓解局部紧凑压迫感）**：本轮优先收口了结构、交互与状态语义定稿，全站字号/行距/区块留白的整体呼吸感调优留待下一轮专项视觉打磨处理。
+A1 defines current spacing, icon families, control treatments and desktop insets. See the [acceptance checklist](./ade-a1-visual-and-preview-spec.md#verification).
 
 ### ACP 斜杠命令与显式压缩反馈
 - Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令，按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。

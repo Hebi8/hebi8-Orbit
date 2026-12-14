@@ -55,7 +55,7 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
               <span className="proc-timer">{duration}</span>
             </>
           ) : (
-            <><span>{summary}</span>{segment.endedAt > segment.startedAt && <span className="proc-timer">{duration}</span>}</>
+            <><span>过程 · {summary}</span>{segment.endedAt > segment.startedAt && <span className="proc-timer">{duration}</span>}</>
           )}
         </span>
         {live && !open && preview && <span className="proc-preview">{preview}</span>}
@@ -106,12 +106,17 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
 function tokenCount(value: number): string { return value >= 1000 ? `${Math.round(value / 1000)}K` : String(value); }
 function usage(before?: number, after?: number): string { return before !== undefined && after !== undefined ? ` · ${tokenCount(before)} → ${tokenCount(after)}` : ''; }
 
-/** Render each process group at its actual place in the ACP stream. */
+/** Keep prose in order and expose one chronological process disclosure per turn. */
 export function Segments({ segs, live = false }: { segs: Segment[]; live?: boolean; compact?: boolean }) {
-  return <>{segs.map((s, i) => {
+  const process = useMemo(() => {
+    const groups = segs.filter((s) => s.kind === 'work');
+    if (groups.length < 2) return groups[0];
+    return { ...groups[0], items: groups.flatMap((s) => s.items), endedAt: groups[groups.length - 1].endedAt };
+  }, [segs]);
+  return <>{segs.map((s) => {
     switch (s.kind) {
-      case 'work': return s.items.length || (live && i === segs.length - 1)
-        ? <ProcessGroup key={s.key} segment={s} live={live && i === segs.length - 1} />
+      case 'work': return process.key === s.key && (process.items.length > 0 || live)
+        ? <ProcessGroup key={s.key} segment={process} live={live && segs.at(-1)?.kind === 'work'} />
         : null;
       case 'msg': return <div className="it" key={s.key}><Md text={s.text} /></div>;
       case 'compact': return <div className="it dline faint" key={s.key}>{s.status === 'failed' ? '上下文压缩未完成' : '已压缩上下文'}{usage(s.usedBefore, s.usedAfter)}{s.summary && <span> · {s.summary}</span>}</div>;

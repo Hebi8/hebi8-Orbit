@@ -13,7 +13,7 @@ import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { SessionConversation } from '../session/SessionConversation';
 import { SessionPage } from '../session/SessionPage';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 const HEBI8_STARTERS = [
   '帮我汇总当前工作区各项目的最新进展和待处理事项，按优先级排序',
@@ -45,7 +45,7 @@ export function PAPage({
         </main>
       );
     }
-    if (mainQ.isError || (mainTaskId && threadId !== mainTaskId)) {
+    if (mainQ.isLoadingError || (mainTaskId && threadId !== mainTaskId)) {
       return <SessionPage key={threadId} boot={boot} taskId={threadId} />;
     }
   }
@@ -198,7 +198,8 @@ function Hebi8MainView({
     }
   }, [updatedTopLevelCount, dismissedAtCount]);
 
-  const showQuickBrief = updatedTopLevelCount > 0 && dismissedAtCount !== updatedTopLevelCount;
+  const resting = useResting();
+  const showQuickBrief = !resting && updatedTopLevelCount > 0 && dismissedAtCount !== updatedTopLevelCount;
   const quickBriefPrompt = `请帮我快速汇总当前 ${updatedTopLevelCount} 个有更新的顶层会话进展、待确认审批与阻塞项，并按优先级给出接下来的建议。`;
 
   const openFoldNode = (nodeId: string) => {
@@ -220,7 +221,7 @@ function Hebi8MainView({
           <span className="h8-prompt-ico" aria-hidden="true">
             <Zap size={12.5} strokeWidth={1.8} />
           </span>
-          <span>汇总 {updatedTopLevelCount} 个未读会话的新进展与阻塞项</span>
+          <span>快速汇总 {updatedTopLevelCount} 个未读会话的新进展与阻塞项</span>
         </button>
         <button
           type="button"
@@ -267,7 +268,7 @@ function Hebi8MainView({
           </button>
         </div>
       )}
-      <div className="nt-starters">
+      <div className="nt-starters" hidden={resting} inert={resting}>
         <div className="nt-starters-lbl">直接开始</div>
         <div className="starter-list">
           {HEBI8_STARTERS.map((s) => (
@@ -310,11 +311,11 @@ function Hebi8MainView({
         </div>
       </PageHeader>
 
-      {mainQ.isError ? (
+      {mainQ.isLoadingError ? (
         <div className="empty">载入 Hebi8 主对话失败：{errMsg(mainQ.error)}</div>
       ) : !activeTaskId || tlq.isLoading ? (
         <div className="empty">载入 Hebi8 主对话…</div>
-      ) : tlq.isError || !tlq.data ? (
+      ) : tlq.isLoadingError || !tlq.data ? (
         <div className="empty">载入对话时间线失败：{errMsg(tlq.error)}</div>
       ) : (
         <div className="sess">

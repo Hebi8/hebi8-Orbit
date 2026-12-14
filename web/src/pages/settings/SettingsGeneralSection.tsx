@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowLeftRight, Copy, LogOut } from 'lucide-react';
-import { MoonIcon, SunIcon } from '../../components/Icons';
+import { VisualStyleControls } from '../../components/VisualStyleControls';
+import { defaultCurfew } from '../../lib/orbit';
 import { api, errMsg, openDesktopSetup, setStoredClientToken } from '../../lib/api';
 import { useImeGuard } from '../../lib/ime';
 import { toast, useWorkbenchStore } from '../../store/useWorkbenchStore';
@@ -22,8 +23,8 @@ export function SettingsGeneralSection({
   onRefreshAll,
   onCopyValue,
 }: SettingsGeneralSectionProps) {
-  const theme = useWorkbenchStore((s) => s.theme);
-  const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
+  const cutoff = useWorkbenchStore((s) => s.curfewCutoff);
+  const setCutoff = useWorkbenchStore((s) => s.setCurfewCutoff);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
 
   const [editingName, setEditingName] = useState(false);
@@ -136,28 +137,21 @@ export function SettingsGeneralSection({
         <div className="set-row">
           <div className="set-k">界面外观</div>
           <div className="set-v">
-            <div className="set-inline">
-              <div className="seg set-seg" role="group" aria-label="界面外观主题">
-                <button
-                  type="button"
-                  className={theme === 'dark' ? 'on' : ''}
-                  aria-pressed={theme === 'dark'}
-                  onClick={() => theme !== 'dark' && toggleTheme()}
-                >
-                  <MoonIcon size={11.5} /> 深色
-                </button>
-                <button
-                  type="button"
-                  className={theme === 'light' ? 'on' : ''}
-                  aria-pressed={theme === 'light'}
-                  onClick={() => theme !== 'light' && toggleTheme()}
-                >
-                  <SunIcon size={11.5} /> 浅色
-                </button>
-              </div>
-              <span className="faint" style={{ fontSize: 11.5 }}>
-                也可通过 ⌘K 随时切换
-              </span>
+            <VisualStyleControls />
+          </div>
+        </div>
+
+        <div className="set-row">
+          <div className="set-k" id="curfew-label">夜间自动物理隔断</div>
+          <div className="set-v">
+            <div className="set-inline curfew-controls">
+              <button type="button" className={`set-switch ${cutoff.enabled ? 'on' : ''}`} role="switch" aria-labelledby="curfew-label"
+                aria-checked={cutoff.enabled} onClick={() => setCutoff({ ...cutoff, enabled: !cutoff.enabled })}><span className="set-switch-thumb" /></button>
+              <input type="time" aria-label="开始静默" value={cutoff.timeHHMM}
+                onChange={(e) => { if (e.target.value) setCutoff({ ...cutoff, timeHHMM: e.target.value }); }} />
+              <span className="muted">至</span>
+              <input type="time" aria-label="自动接续" value={cutoff.resumeHHMM ?? defaultCurfew.resumeHHMM}
+                onChange={(e) => { if (e.target.value) setCutoff({ ...cutoff, resumeHHMM: e.target.value }); }} />
             </div>
           </div>
         </div>

@@ -85,7 +85,7 @@ export function PageHeader({
   const setCmdk = useWorkbenchStore((s) => s.setCmdkOpen);
 
   const hasBreadcrumb = !!breadcrumb && breadcrumb.length > 0;
-  const headerClass = `thead ${subtitle ? 'thead-session' : ''} ${className ?? ''}`.trim();
+  const headerClass = `thead window-drag ${subtitle ? 'thead-session' : ''} ${className ?? ''}`.trim();
 
   return (
     <header className={headerClass}>

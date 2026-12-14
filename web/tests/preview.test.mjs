@@ -1,0 +1,119 @@
+import { createHash } from 'node:crypto';
+import { expect, test, vi } from 'vitest';
+import { buildSegments } from '../src/lib/segments';
+import { parseHash } from '../src/lib/router';
+import { api } from '../src/lib/api';
+import { previewEnabled } from '../src/preview/mode';
+import { createPreviewApi, installPreviewApi } from '../src/preview/api';
+import { previewPhase, previewReview, routes } from '../src/preview/routes';
+import { media } from '../src/preview/media';
+import { deliveryId, mainId } from '../src/preview/timelines';
+
+const now = Date.UTC(2026, 11, 15, 2, 48);
+
+test('only the exact preview query enables fixtures, with optional phase selection', () => {
+  for (const q of ['', '?preview', '?preview=0', '?preview=true', '?mode=preview', '?a=preview=1']) {
+    expect(previewEnabled(q)).toBe(false);
+  }
+  expect(previewEnabled('?preview=1')).toBe(true);
+  expect(previewEnabled('?other=x&preview=1')).toBe(true);
+  expect(previewPhase('?preview=1&phase=umbra')).toBe('umbra');
+  expect(previewPhase('?preview=1&phase=coasting')).toBe('coasting');
+  expect(previewPhase('?preview=1')).toBe('in-orbit');
+  expect(previewReview('#/t/field?review=code')).toBeNull();
+});
+
+test('each preview shortcut resolves through the real router and a populated fixture', async () => {
+  const mock = createPreviewApi(now);
+  const names = new Set();
+  for (const [, hash] of routes) {
+    const route = parseHash(hash);
+    names.add(route.name);
+    if (route.name === 'session') {
+      const timeline = await mock.getTaskTimeline(route.taskId);
+      expect(timeline.attempts.length).toBeGreaterThan(0);
+      if (route.childId) {
+        expect(timeline.children.map((c) => c.taskId)).toContain(route.childId);
+        const child = await mock.getTaskTimeline(route.childId);
+        expect(child.parentSummary.taskId).toBe(mainId);
+        expect(child.children).toEqual([]);
+      }
+    }
+    if (route.name === 'project') expect((await mock.bootstrap()).projects.find((p) => p.projectId === route.projectId).parts.length).toBe(2);
+  }
+  expect([...names].sort()).toEqual(['artifacts', 'home', 'new', 'pa', 'project', 'session', 'settings']);
+  const tl = await mock.getTaskTimeline(mainId);
+  expect(tl.attempts[1].childResult.childTaskId).toBe('cache');
+  const raw = await mock.getAttemptRaw(tl.attempts[1].attemptId, 0);
+  const segments = buildSegments(raw.events);
+  expect(segments.map((s) => s.kind)).toEqual(['work', 'msg']);
+  expect(segments[0].items.filter((i) => i.kind === 'tool')).toHaveLength(4);
+  expect((await mock.getTaskTimeline('field')).attempts[0].folderChanges.files).toHaveLength(2);
+  const pa = await mock.getHebi8Main();
+  expect(pa.task.projectId).toBe('_pa');
+  expect((await mock.listChildren(pa.task.taskId)).children).toHaveLength(0);
+  expect(pa.pendingTurnsSinceLastFold).toBeGreaterThan(0);
+  await mock.foldHebi8();
+  expect((await mock.getHebi8Main()).pendingTurnsSinceLastFold).toBe(0);
+});
+
+test('content digests, inline artwork, both document routes and diff counts agree', async () => {
+  const mock = createPreviewApi(now);
+  const artifacts = await mock.listGlobalArtifacts();
+  expect(artifacts.map((a) => a.title)).toEqual(['lunar-study.html', 'roaming-notes.md']);
+  for (const item of media) {
+    const file = await mock.fetchBlob(item.sha256);
+    expect(createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex')).toBe(item.sha256);
+  }
+  for (const [i, view] of ['html', 'doc'].entries()) {
+    expect(previewReview('#/t/lunar?review=' + view).artifactId).toBe(artifacts[i].artifactId);
+    expect((await mock.fetchBlob(artifacts[i].blobSha256)).size).toBe(artifacts[i].sizeBytes);
+  }
+  const code = previewReview('#/t/lunar?review=code');
+  expect(code).toEqual({ tab: 'code', taskId: mainId, deliveryId });
+  const diff = await mock.getDeliveryDiff(deliveryId);
+  expect(diff.diffText.match(/^\+(?!\+)/gm)).toHaveLength(42);
+  expect(diff.diffText.match(/^-(?!-)/gm)).toHaveLength(11);
+  expect((await mock.getDelivery()).diffFiles[0]).toMatchObject({ insertions: 42, deletions: 11 });
+});
+
+test('mock writes update later immutable snapshots and stay local to one workspace', async () => {
+  const mock = createPreviewApi(now);
+  const before = await mock.getBoard();
+  await mock.postBoardMessage(mainId, { targetMention: 'all', body: 'Review complete' });
+  expect((await mock.getBoard()).messages).toHaveLength(before.messages.length + 1);
+  expect((await createPreviewApi(now).getBoard()).messages).toHaveLength(before.messages.length);
+  const project = (await mock.bootstrap()).projects[0];
+  const part = project.parts[1];
+  await mock.deleteProjectLocation(project.projectId, part.partId, part.locations[0].locationId);
+  expect((await mock.bootstrap()).projects[0].parts[1].locations).toEqual([]);
+  expect(part.locations).toHaveLength(1);
+  const home = await mock.listMachineDirs('mac-node', '~');
+  expect(home.path).toBe('/home/orbit');
+  expect((await mock.listMachineDirs('mac-node', '~/Projects')).entries[0].isGitRepo).toBe(true);
+  await mock.completeDeliveryReview();
+  expect((await mock.getDelivery()).canUndoReview).toBe(true);
+  await mock.reopenDeliveryReview();
+  expect((await mock.getDelivery()).reviewState).toBe('open');
+  await mock.completeDeliveryReview();
+  await mock.followup(mainId, { message: 'Continue' });
+  expect((await mock.getDelivery()).canUndoReview).toBe(false);
+  await mock.archiveTask('field');
+  expect((await mock.listAllTasks({ archived: 'only' })).map((t) => t.taskId)).toContain('field');
+});
+
+test('even unsupported preview methods cannot call a live Hub or desktop helper', async () => {
+  const network = vi.spyOn(globalThis, 'fetch');
+  const live = { ...api };
+  try {
+    installPreviewApi();
+    expect((await api.bootstrap()).activeTasks.length).toBeGreaterThan(0);
+    expect(await api.fetchBlobText(media[2].sha256)).toContain('移动中的工作台');
+    await expect(api.createWSTicket()).rejects.toThrow();
+    await expect(api.stopDesktopLocalCore()).rejects.toThrow();
+    expect(network).not.toHaveBeenCalled();
+  } finally {
+    Object.assign(api, live);
+    network.mockRestore();
+  }
+});

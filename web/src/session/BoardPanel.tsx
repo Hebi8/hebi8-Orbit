@@ -17,11 +17,9 @@ import { ADAPTER_LABELS } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
 import {
   childSessionMark,
-  childStateLabel,
   cleanMachineName,
   fullTaskTitle,
   hhmm,
-  memberStateLabel,
   taskTitle,
   type SessionMark,
 } from '../lib/format';
@@ -29,7 +27,7 @@ import { resolveManualBoardMention } from '../lib/boardMention';
 import { resolveBoardMessageFileContext } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths } from '../lib/router';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 interface BoardParticipant {
   key: string;
@@ -146,6 +144,7 @@ export function BoardPanel({
   onSelectMember?: (member: BoardMemberCursor) => void;
 }) {
   const qc = useQueryClient();
+  const resting = useResting();
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const ime = useImeGuard();
   const recommendedSshHost = useMdLinkRecommendedSshHost(machineId, machines);
@@ -194,8 +193,7 @@ export function BoardPanel({
       const machName = machineLabelOf(c.machineId || cursor?.machineId);
       const adpRaw = c.preferredAdapter || cursor?.adapter;
       const adpName = adpRaw ? ADAPTER_LABELS[adpRaw] ?? adpRaw : '';
-      const stateText = childStateLabel(c.state, c.openApprovalCount);
-      const meta = [machName, adpName, stateText, c.currentStep || cursor?.currentStep].filter(Boolean).join(' · ');
+      const meta = [machName, adpName, c.currentStep || cursor?.currentStep].filter(Boolean).join(' · ');
 
       list.push({
         key: `child:${c.taskId}`,
@@ -221,7 +219,7 @@ export function BoardPanel({
       const isChildCursor = !!m.workerTaskId;
       const machName = machineLabelOf(m.machineId);
       const adpName = m.adapter ? ADAPTER_LABELS[m.adapter] ?? m.adapter : '';
-      const meta = [machName, adpName, memberStateLabel(m.state), m.currentStep, !isChildCursor ? '内置' : '']
+      const meta = [machName, adpName, m.currentStep, !isChildCursor ? '内置' : '']
         .filter(Boolean)
         .join(' · ');
 
@@ -370,9 +368,6 @@ export function BoardPanel({
               }}
               title={p.kind === 'child' ? '分屏查看并接管该子会话' : '查看该内置成员的投影记录与消息流'}
             >
-              <span className="mem-mark">
-                <StatusMark mark={p.mark} reserveSlot />
-              </span>
               <span className="nm">
                 <span className="ell">{p.label}</span>
                 {p.meta && <span className="host">{p.meta}</span>}
@@ -380,6 +375,7 @@ export function BoardPanel({
               <span className={`cur mono ${p.lastConsumedSeq < latest ? '' : 'faint'}`}>
                 {p.lastConsumedSeq > 0 ? `#${p.lastConsumedSeq}` : '—'}
               </span>
+              <StatusMark mark={p.mark} reserveSlot />
               {latest > 0 && p.lastConsumedSeq > 0 && (
                 <span className="trk">
                   <i style={{ width: `${pct}%` }} />
@@ -438,7 +434,7 @@ export function BoardPanel({
           );
         })}
       </div>
-      <div className="bcomp">
+      <div className="bcomp" hidden={resting} inert={resting}>
         {participants.length > 0 && (
           <div className="bmen" role="group" aria-label="提及对象">
             <button
@@ -492,7 +488,7 @@ export function BoardPanel({
             }}
             aria-label="投递到消息板"
           />
-          <button type="button" className="send" title="投递 ↵" disabled={!text.trim() || post.isPending} onClick={send}>
+          <button type="button" className="send" title="投递 ↵" disabled={resting || !text.trim() || post.isPending} onClick={send}>
             <SendUpIcon size={12} />
           </button>
         </div>
