@@ -575,7 +575,8 @@ func TestHubAgentAuthEndToEndFlowAndMinimalSQLiteHistory(t *testing.T) {
 		"X-Orbit-Request":   "1",
 	}
 
-	tmp := t.TempDir()
+	// The runner appends a directory and its machine-specific Unix socket name.
+	tmp := shortTestDir(t, "h8oauth")
 	codePath := filepath.Join(tmp, "code.txt")
 	scriptPath := filepath.Join(tmp, "mock-claude.sh")
 	const rawSubprocSecret = "RAW_SUBPROC_ECHO_SECRET_556677"

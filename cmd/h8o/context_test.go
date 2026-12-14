@@ -166,7 +166,7 @@ projects:
 	}
 
 	// 3. Inside Runner session with ORBIT_RUNNER_SOCK + ORBIT_DELEGATE_TOKEN -> MUST route via /delegate/context-decision!
-	sockPath := filepath.Join(t.TempDir(), "delegate.sock")
+	sockPath := filepath.Join(t.TempDir(), "d.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)

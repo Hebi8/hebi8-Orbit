@@ -20,9 +20,20 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
 
+// Leave space for the default runner socket name under the macOS Unix path limit.
+func shortRunnerDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "h8orun")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestRunner_PlainFolderAndInPlaceRunConcurrentlyWithoutLocationLock(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := shortRunnerDir(t)
 	sharedDir := filepath.Join(tmp, "plain-folder")
 	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -183,7 +194,7 @@ func TestRunner_ExplicitResourceWaitDeduplicatesEvents(t *testing.T) {
 
 func TestRunner_NonZeroExitSucceedsWhileToolRejectionStillNeedsVerification(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := shortRunnerDir(t)
 
 	drv := NewFakeAcpDriver()
 	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {

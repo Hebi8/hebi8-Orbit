@@ -780,7 +780,7 @@ func TestRunner_DelegateTokenRevokedOnConfigFailureAndCloseError(t *testing.T) {
 
 	// 1. Config apply failure MUST revoke delegate token immediately
 	t.Run("config_failure_revokes_token", func(t *testing.T) {
-		sockPath := filepath.Join(t.TempDir(), "cfgfail.sock")
+		sockPath := filepath.Join(t.TempDir(), "cfg.sock")
 		drv := NewFakeAcpDriver()
 		drv.OnSetConfigOption = func(context.Context, acp.SessionId, string, string) (acp.SetSessionConfigOptionResponse, error) {
 			return acp.SetSessionConfigOptionResponse{}, errors.New("config rejected")
@@ -808,7 +808,7 @@ func TestRunner_DelegateTokenRevokedOnConfigFailureAndCloseError(t *testing.T) {
 
 	// 2. CloseSession error during eviction MUST still revoke delegate token -> 401
 	t.Run("close_session_error_revokes_token", func(t *testing.T) {
-		sockPath := filepath.Join(t.TempDir(), "closeerr.sock")
+		sockPath := filepath.Join(t.TempDir(), "end.sock")
 		drv := NewFakeAcpDriver()
 		drv.OnPrompt = func(context.Context, *FakeAcpDriver, acp.SessionId, string) (acp.PromptResponse, error) {
 			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil

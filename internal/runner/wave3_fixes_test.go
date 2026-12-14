@@ -22,7 +22,7 @@ import (
 
 func TestRunner_ConcurrentInPlaceDoesNotMisattributeToReadOnlyAttempt(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := shortRunnerDir(t)
 	sharedDir := filepath.Join(tmp, "shared-workspace")
 	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -383,7 +383,7 @@ func TestRunner_ProbeQuotasRPCDoesNotSendDuplicateQuotasReport(t *testing.T) {
 	r, err := runner.New(ctx, runner.Config{
 		MachineID:      "hub-node",
 		HubWSURL:       "ws" + strings.TrimPrefix(hubWS.URL, "http"),
-		DataDir:        t.TempDir(),
+		DataDir:        shortRunnerDir(t),
 		Driver:         drv,
 		QuotaCollector: qc,
 	})
