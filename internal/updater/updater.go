@@ -40,9 +40,10 @@ func (e *FetchError) Error() string { return e.Err.Error() }
 func (e *FetchError) Unwrap() error { return e.Err }
 
 type Client struct {
-	HTTP    *http.Client
-	BaseURL string
-	Repo    string
+	HTTP       *http.Client
+	BaseURL    string
+	WebBaseURL string
+	Repo       string
 
 	mu     sync.Mutex
 	etag   string
@@ -61,6 +62,14 @@ func (c *Client) baseURL() string {
 		return strings.TrimRight(c.BaseURL, "/")
 	}
 	return "https://api.github.com"
+}
+
+// An empty override selects the strict GitHub download policy.
+func (c *Client) webBaseOverride() string {
+	if c.WebBaseURL != "" {
+		return c.WebBaseURL
+	}
+	return c.BaseURL
 }
 
 func (c *Client) repo() string {
@@ -123,23 +132,33 @@ func (c *Client) Latest(ctx context.Context) (*protocol.ReleaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotModified {
-		c.mu.Lock()
-		cached := CloneReleaseInfo(c.latest)
-		c.mu.Unlock()
-		if cached != nil {
-			cached.CheckedAt = time.Now().UnixMilli()
-			return cached, nil
-		}
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &FetchError{
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified {
+			c.mu.Lock()
+			cached := CloneReleaseInfo(c.latest)
+			c.mu.Unlock()
+			if cached != nil {
+				cached.CheckedAt = time.Now().UnixMilli()
+				return cached, nil
+			}
+		}
+		fetchErr := &FetchError{
 			StatusCode: resp.StatusCode,
 			RetryAfter: parseRetryAfter(resp, time.Now()),
 			Err:        fmt.Errorf("github releases: %s", resp.Status),
 		}
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			if rel := c.latestFromWeb(ctx); rel != nil {
+				c.mu.Lock()
+				c.latest = CloneReleaseInfo(rel)
+				c.mu.Unlock()
+				return rel, nil
+			}
+		}
+		return nil, fetchErr
 	}
+	defer resp.Body.Close()
 	var raw struct {
 		Tag       string `json:"tag_name"`
 		Published string `json:"published_at"`
@@ -177,6 +196,62 @@ func (c *Client) Latest(ctx context.Context) (*protocol.ReleaseInfo, error) {
 	c.latest = CloneReleaseInfo(out)
 	c.mu.Unlock()
 	return out, nil
+}
+
+// latestFromWeb returns nil on failure so Latest preserves the API's retry hint.
+func (c *Client) latestFromWeb(ctx context.Context) *protocol.ReleaseInfo {
+	base := strings.TrimRight(c.webBaseOverride(), "/")
+	if base == "" {
+		base = "https://github.com"
+	}
+	releases := "/" + c.repo() + "/releases/"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+releases+"latest", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "hebi8-orbit-updater")
+	hc := *c.httpClient()
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil
+	}
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		return nil
+	}
+	// Accept only a root-relative or same-origin tag URL for this repository.
+	location := strings.TrimPrefix(resp.Header.Get("Location"), base)
+	tag, ok := strings.CutPrefix(location, releases+"tag/")
+	if !ok || !ValidReleaseTag(tag) || strings.Contains(tag, "-") {
+		return nil
+	}
+	download := base + releases + "download/" + tag + "/"
+	checksumsURL := download + "SHA256SUMS.txt"
+	sums, err := c.Download(ctx, checksumsURL)
+	if err != nil {
+		return nil
+	}
+	rel := &protocol.ReleaseInfo{
+		Tag:          tag,
+		Version:      strings.TrimPrefix(tag, "v"),
+		HTMLURL:      base + releases + "tag/" + tag,
+		ChecksumsURL: checksumsURL,
+		CheckedAt:    time.Now().UnixMilli(),
+	}
+	for line := range strings.Lines(string(sums)) {
+		name, sha, ok := parseChecksumLine(line)
+		if !ok || !ValidReleaseFilename(name) || name == "SHA256SUMS.txt" {
+			continue
+		}
+		rel.Assets = append(rel.Assets, protocol.ReleaseAsset{Name: name, URL: download + name, SHA256: sha})
+	}
+	if len(rel.Assets) == 0 {
+		return nil
+	}
+	return rel
 }
 
 var (
@@ -498,13 +573,13 @@ func TrustedRedirectURLForBase(raw, baseURL, repo string) bool {
 	return false
 }
 
-// TrustedReleaseURL reports whether raw is a valid initial release URL for this client's repo/baseURL.
+// TrustedReleaseURL reports whether raw is a valid initial release URL for this client's repo and web host.
 func (c *Client) TrustedReleaseURL(raw string) bool {
-	return TrustedReleaseURLForBase(raw, c.BaseURL, c.repo())
+	return TrustedReleaseURLForBase(raw, c.webBaseOverride(), c.repo())
 }
 
 func (c *Client) Download(ctx context.Context, rawURL string) ([]byte, error) {
-	return downloadWithPolicy(ctx, c.HTTP, rawURL, c.BaseURL, c.repo())
+	return downloadWithPolicy(ctx, c.HTTP, rawURL, c.webBaseOverride(), c.repo())
 }
 
 func (c *Client) DownloadVerified(ctx context.Context, assetURL, checksumsURL, name string) ([]byte, string, error) {
@@ -633,11 +708,33 @@ func Verify(data []byte, sha string) error {
 	return nil
 }
 
+func parseChecksumLine(line string) (name, sha string, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) != 2 || !isValidSHA256Hex(fields[0]) {
+		return "", "", false
+	}
+	return strings.TrimPrefix(fields[1], "*"), strings.ToLower(fields[0]), true
+}
+
+// HasAssetChecksums reports whether every release artifact already has a valid digest.
+func HasAssetChecksums(assets []protocol.ReleaseAsset) bool {
+	found := false
+	for _, asset := range assets {
+		if asset.Name == "SHA256SUMS.txt" {
+			continue
+		}
+		if !isValidSHA256Hex(asset.SHA256) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 func ChecksumFor(content []byte, name string) (string, error) {
-	for _, line := range strings.Split(string(content), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name && isValidSHA256Hex(f[0]) {
-			return strings.ToLower(f[0]), nil
+	for line := range strings.Lines(string(content)) {
+		if file, sha, ok := parseChecksumLine(line); ok && file == name {
+			return sha, nil
 		}
 	}
 	return "", fmt.Errorf("checksum missing for %s", name)

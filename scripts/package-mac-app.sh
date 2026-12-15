@@ -164,7 +164,7 @@ fi
 
 package_app_zip() {
   rm -f "$ZIP_PATH"
-  ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
+  ditto -c -k --norsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 }
 
 # Both distribution formats must contain the stapled application.

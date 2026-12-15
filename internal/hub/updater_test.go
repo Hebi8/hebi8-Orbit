@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +85,45 @@ func TestFleetRunnersFinishBeforeHub(t *testing.T) {
 	})
 	if !hubCalled {
 		t.Fatal("hub not called")
+	}
+}
+
+func TestHubFetchDownloadsWebManifestOnce(t *testing.T) {
+	const releases = "/Hebi8/hebi8-Orbit/releases/"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer api.Close()
+	name := updater.AssetName("desktop", "v0.3.8", "darwin", "arm64")
+	sum := sha256.Sum256([]byte("desktop"))
+	sha := hex.EncodeToString(sum[:])
+	var downloads atomic.Int32
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case releases + "latest":
+			http.Redirect(w, r, "http://"+r.Host+releases+"tag/v0.3.8", http.StatusFound)
+		case releases + "download/v0.3.8/SHA256SUMS.txt":
+			downloads.Add(1)
+			_, _ = w.Write([]byte(sha + "  " + name + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer web.Close()
+	srv, st, cancel := newUpdateTestServer(t, "v0.3.7", "", nil)
+	defer func() {
+		cancel()
+		srv.Shutdown()
+		_ = st.Close()
+	}()
+	srv.updates.client = updater.Client{BaseURL: api.URL, WebBaseURL: web.URL + "/", HTTP: api.Client()}
+	if err := srv.fetchUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	latest := srv.updateStatus(context.Background()).Latest
+	asset, err := updater.SelectAsset(latest, "desktop", "darwin", "arm64")
+	if err != nil || asset.SHA256 != sha || downloads.Load() != 1 {
+		t.Fatalf("web release asset=%+v err=%v downloads=%d", asset, err, downloads.Load())
 	}
 }
 

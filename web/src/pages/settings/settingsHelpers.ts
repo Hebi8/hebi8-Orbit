@@ -315,6 +315,10 @@ export interface FleetUpdatesSummary {
   canApplyAllFleet: boolean;
 }
 
+export function checkedReleaseTag(latest?: ReleaseInfo | null): string {
+  return latest && !latest.error ? (latest.tag || latest.version || '').trim() : '';
+}
+
 export function summarizeFleetUpdates(
   fleet?: FleetUpdateStatusResponse | null,
   desktop?: DesktopUpdateStatus | null,
@@ -322,7 +326,7 @@ export function summarizeFleetUpdates(
 ): FleetUpdatesSummary {
   const latest = fleet?.latest ?? null;
   const hasReleaseError = Boolean(latest?.error);
-  const latestTag = latest && !hasReleaseError ? (latest.tag || latest.version || '').trim() : '';
+  const latestTag = checkedReleaseTag(latest);
   const hasCheckedRelease = Boolean(latestTag);
   const nodes = fleet?.nodes ?? [];
 
@@ -566,7 +570,10 @@ export function resolveNodeRowDisplay(
   const unknownVersionLabel = node.currentVersion?.trim() ? '非发布版本' : '版本未知';
 
   if (isAppBundleManagedNode(node)) {
-    if (!summary.hasCheckedRelease || node.updateAvailable) {
+    if (!summary.hasCheckedRelease) {
+      return { kind: 'muted', label: '未检查版本' };
+    }
+    if (node.updateAvailable) {
       return { kind: 'muted', label: node.machineId === localDesktopId ? '随本机桌面端更新' : '由该 Mac 桌面端自更新' };
     }
     if (!hasKnownVersion) {

@@ -12,10 +12,10 @@ import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const version = 'v0.4.0';
+const version = 'v0.3.8';
 const asset = {
-  name: 'h8o-client-v0.4.0-darwin-arm64.zip', size: 1024, sha256: 'a'.repeat(64),
-  url: 'https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/h8o-client-v0.4.0-darwin-arm64.zip',
+  name: `h8o-client-${version}-darwin-arm64.zip`, size: 1024, sha256: 'a'.repeat(64),
+  url: `https://github.com/Hebi8/hebi8-Orbit/releases/download/${version}/h8o-client-${version}-darwin-arm64.zip`,
 };
 const job = { id: 'current', target: 'all', version, state: 'checking', startedAt: 10, updatedAt: 10 };
 const desktop = { os: 'darwin', arch: 'arm64', state: 'idle', currentVersion: '0.3.6', canSelfUpdate: true, updatedAt: 1 };
@@ -72,7 +72,7 @@ beforeEach(async () => {
   boot.openInboxItems = [];
   boot.setup.currentMachineId = 'mac-node';
   fleet = await preview.getFleetUpdateStatus();
-  fleet.latest = { tag: version, version: '0.4.0', assets: [asset] };
+  fleet.latest = { tag: version, version: version.slice(1), assets: [asset] };
   fleet.nodes = fleet.nodes.map((node) => ({ ...node, updateAvailable: node.online }));
   vi.spyOn(api, 'bootstrap').mockResolvedValue(boot);
   vi.spyOn(api, 'listMachines').mockImplementation(preview.listMachines);
@@ -218,6 +218,29 @@ test.each(['success', 'restart', 'failed', 'release changed'])('coordinates a de
   expect(applyDesktop).toHaveBeenCalledTimes(count);
   await tick(6000);
   expect(applyDesktop).toHaveBeenCalledTimes(count);
+});
+
+test.each([
+  ['an empty tag and a fetch error', { tag: '', version: '', error: 'github releases: 403 Forbidden', checkedAt: 123 }],
+  ['a cached tag and a fetch error', { tag: version, error: 'github releases: 403 Forbidden' }],
+  ['a blank release', { tag: ' ', version: '' }],
+])('a restarted Hub with %s uses the approved desktop release once', async (_, latest) => {
+  await open();
+  await confirm();
+  await navigate(paths.home());
+  finishTargets();
+  fleet.fleetJob = null;
+  fleet.latest = latest;
+  const runner = fleet.nodes.find((node) => node.machineId === 'hub-node');
+  runner.currentVersion = 'v0.3.7';
+  await tick(3100);
+  expect(applyDesktop).not.toHaveBeenCalled();
+  runner.currentVersion = version;
+  runner.updateAvailable = true; // Stale availability must be recomputed against the approved version.
+  await tick(3100);
+  await tick(6000);
+  expect(applyDesktop).toHaveBeenCalledExactlyOnceWith({ version, assetName: asset.name, assetUrl: asset.url, sha256: asset.sha256 });
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
 });
 
 test.each(['old', 'unknown', 'offline', 'missing', 'newly online'])(

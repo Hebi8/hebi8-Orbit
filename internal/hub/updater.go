@@ -163,7 +163,7 @@ func (s *Server) fetchUpdate(ctx context.Context) error {
 			err = errors.New("release checksum manifest missing")
 		} else if !u.client.TrustedReleaseURL(rel.ChecksumsURL) {
 			err = errors.New("untrusted release checksums URL")
-		} else {
+		} else if !updater.HasAssetChecksums(rel.Assets) {
 			var sums []byte
 			sums, err = u.client.Download(ctx, rel.ChecksumsURL)
 			if err == nil {

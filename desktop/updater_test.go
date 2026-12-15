@@ -22,11 +22,17 @@ type desktopRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f desktopRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestDesktopAppZipDryRun(t *testing.T) {
+func desktopAppZip(t *testing.T, extra ...string) []byte {
+	t.Helper()
+	const contents = "hebi8-Orbit.app/Contents/"
+	entries := []string{
+		contents + "Info.plist", contents + "MacOS/h8o-client",
+		contents + "Resources/bin/h8o-hub", contents + "Resources/bin/h8o-runner", contents + "Resources/bin/h8o",
+	}
 	var b bytes.Buffer
 	zw := zip.NewWriter(&b)
-	for _, name := range []string{"Contents/Info.plist", "Contents/MacOS/h8o-client", "Contents/Resources/bin/h8o-hub", "Contents/Resources/bin/h8o-runner", "Contents/Resources/bin/h8o"} {
-		header := &zip.FileHeader{Name: "hebi8-Orbit.app/" + name}
+	for _, name := range append(entries, extra...) {
+		header := &zip.FileHeader{Name: name}
 		header.SetMode(0)
 		w, e := zw.CreateHeader(header)
 		if e != nil {
@@ -34,9 +40,42 @@ func TestDesktopAppZipDryRun(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("fixture"))
 	}
-	_ = zw.Close()
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestExtractDesktopZipSkipsAppleDouble(t *testing.T) {
+	const contents = "hebi8-Orbit.app/Contents/"
+	data := desktopAppZip(t,
+		"__MACOSX/"+contents+"metadata",
+		contents+"MacOS/._h8o-client", contents+"._Info.plist",
+		contents+"CodeResources", contents+"_CodeSignature/CodeResources",
+	)
 	dir := t.TempDir()
-	path, e := extractDesktopZip(b.Bytes(), dir)
+	bundle, err := extractDesktopZip(data, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && (entry.Name() == "__MACOSX" || strings.HasPrefix(entry.Name(), "._")) {
+			t.Errorf("unexpected ZIP metadata on disk: %s", path)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Contents/CodeResources", "Contents/_CodeSignature/CodeResources"} {
+		if b, err := os.ReadFile(filepath.Join(bundle, name)); err != nil || string(b) != "fixture" {
+			t.Errorf("missing or damaged signature resource %s: %v", name, err)
+		}
+	}
+}
+
+func TestDesktopAppZipDryRun(t *testing.T) {
+	dir := t.TempDir()
+	path, e := extractDesktopZip(desktopAppZip(t), dir)
 	if e != nil {
 		t.Fatal(e)
 	}

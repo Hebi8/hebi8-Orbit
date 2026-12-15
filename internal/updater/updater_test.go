@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +18,11 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
 func tarAsset(files map[string]string) []byte {
@@ -121,6 +125,134 @@ func TestReleaseClientAndVerifiedInstall(t *testing.T) {
 		info, _ := os.Stat(filepath.Join(dir, n))
 		if info.Mode().Perm() != 0o700 {
 			t.Fatalf("mode %s %o", n, info.Mode().Perm())
+		}
+	}
+}
+
+func TestLatestFallsBackToStableWebRelease(t *testing.T) {
+	const releases = "/Hebi8/hebi8-Orbit/releases/"
+	const download = "https://github.com" + releases + "download/v0.3.8/"
+	core := AssetName("core", "v0.3.8", "linux", "amd64")
+	desktop := AssetName("desktop", "v0.3.8", "darwin", "arm64")
+	sha := strings.Repeat("AB", 32)
+	manifest := strings.Join([]string{
+		sha + "  " + core,
+		"short  invalid.zip",
+		strings.Repeat("z", 64) + "  invalid.tar.gz",
+		sha + "  ../outside.zip",
+		sha + "  bad?name.zip",
+		strings.Repeat("1", 64) + "  " + desktop,
+	}, "\n")
+	c := &Client{etag: `"api-etag"`}
+	rateLimited := true
+	c.HTTP = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := &http.Response{Request: req, Header: http.Header{}, Body: http.NoBody}
+		switch req.URL.String() {
+		case "https://api.github.com/repos" + releases + "latest":
+			if got := req.Header.Get("If-None-Match"); got != `"api-etag"` {
+				t.Fatalf("unexpected API ETag: %q", got)
+			}
+			resp.StatusCode = http.StatusNotModified
+			if rateLimited {
+				resp.StatusCode = http.StatusForbidden
+			}
+		case "https://github.com" + releases + "latest":
+			resp.StatusCode = http.StatusFound
+			resp.Header.Set("Location", releases+"tag/v0.3.8")
+			resp.Header.Set("ETag", `"web-etag"`)
+		case download + "SHA256SUMS.txt":
+			resp.StatusCode = http.StatusOK
+			resp.Body = io.NopCloser(strings.NewReader(manifest))
+		default:
+			t.Fatalf("unexpected request to %s", req.URL)
+		}
+		return resp, nil
+	})}
+	rel, err := c.Latest(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Tag != "v0.3.8" || rel.Version != "0.3.8" || rel.HTMLURL != "https://github.com"+releases+"tag/v0.3.8" ||
+		rel.ChecksumsURL != download+"SHA256SUMS.txt" || rel.CheckedAt == 0 || rel.Error != "" {
+		t.Fatalf("unexpected web release: %+v", rel)
+	}
+	want := []protocol.ReleaseAsset{
+		{Name: core, URL: download + core, SHA256: strings.ToLower(sha)},
+		{Name: desktop, URL: download + desktop, SHA256: strings.Repeat("1", 64)},
+	}
+	if !reflect.DeepEqual(rel.Assets, want) {
+		t.Fatalf("unexpected release assets: %+v", rel.Assets)
+	}
+	rel.Assets[0].SHA256 = "mutated by caller"
+	rateLimited = false
+	cached, err := c.Latest(context.Background())
+	if err != nil || !reflect.DeepEqual(cached.Assets, want) {
+		t.Fatalf("unexpected cached release after 304: release=%+v err=%v", cached, err)
+	}
+}
+
+func TestLatestPreservesRateLimitOnWebFailure(t *testing.T) {
+	const releases = "/Hebi8/hebi8-Orbit/releases/"
+	for _, tc := range []struct {
+		name, location string
+		wantManifest   bool
+	}{
+		{"missing release", "", false},
+		{"prerelease", releases + "tag/v0.3.8-rc.1", false},
+		{"invalid tag", releases + "tag/latest", false},
+		{"other repository", "/other/project/releases/tag/v0.3.8", false},
+		{"other host", "https://example.com" + releases + "tag/v0.3.8", false},
+		{"invalid manifest", releases + "tag/v0.3.8", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var web, manifest atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos" + releases + "latest":
+					w.Header().Set("Retry-After", "120")
+					w.WriteHeader(http.StatusTooManyRequests)
+				case releases + "latest":
+					web.Store(true)
+					if tc.location == "" {
+						http.NotFound(w, r)
+						return
+					}
+					http.Redirect(w, r, tc.location, http.StatusFound)
+				case releases + "download/v0.3.8/SHA256SUMS.txt":
+					manifest.Store(true)
+					_, _ = io.WriteString(w, "bad  asset.zip\n")
+				default:
+					t.Errorf("unexpected request to %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			c := &Client{BaseURL: server.URL + "/", HTTP: server.Client()}
+			rel, err := c.Latest(context.Background())
+			if !web.Load() || manifest.Load() != tc.wantManifest {
+				t.Fatalf("unexpected fallback requests: web=%t manifest=%t", web.Load(), manifest.Load())
+			}
+			var fe *FetchError
+			if rel != nil || !errors.As(err, &fe) || fe.StatusCode != http.StatusTooManyRequests || fe.RetryAfter != 120*time.Second {
+				t.Fatalf("expected original 429 and retry hint, got release=%+v error=%+v", rel, err)
+			}
+		})
+	}
+}
+
+func TestHasAssetChecksumsRequiresEveryArtifact(t *testing.T) {
+	assets := []protocol.ReleaseAsset{
+		{Name: "SHA256SUMS.txt"},
+		{Name: "core.tar.gz", SHA256: strings.Repeat("a", 64)},
+		{Name: "desktop.zip", SHA256: strings.Repeat("b", 64)},
+	}
+	if !HasAssetChecksums(assets) {
+		t.Fatal("the checksum manifest does not need its own digest")
+	}
+	for _, invalid := range []string{"", "short", strings.Repeat("z", 64)} {
+		assets[2].SHA256 = invalid
+		if HasAssetChecksums(assets) {
+			t.Errorf("accepted invalid digest %q", invalid)
 		}
 	}
 }

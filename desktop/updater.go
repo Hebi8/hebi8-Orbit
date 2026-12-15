@@ -303,7 +303,7 @@ func extractDesktopZip(data []byte, stageDir string) (string, error) {
 		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || strings.Contains(clean, ":") || f.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("unsafe desktop ZIP entry %q", f.Name)
 		}
-		if clean == "__MACOSX" || strings.HasPrefix(clean, "__MACOSX"+string(filepath.Separator)) {
+		if clean == "__MACOSX" || strings.HasPrefix(clean, "__MACOSX"+string(filepath.Separator)) || strings.HasPrefix(filepath.Base(clean), "._") {
 			continue
 		}
 		if !strings.HasPrefix(clean, "hebi8-Orbit.app"+string(filepath.Separator)) && clean != "hebi8-Orbit.app" {

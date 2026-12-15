@@ -327,6 +327,20 @@ test('Updates UI never shows misleading 已是最新 on unchecked, queued, .app-
     canSelfUpdate: false,
     state: 'unsupported',
   });
+  const failedCheck = summarizeFleetUpdates(
+    { ...uncheckedFleet, latest: makeRelease({ error: 'github releases: 403 Forbidden' }) },
+    makeDesktop(),
+  );
+  for (const [summary, node] of [
+    [uncheckedSummary, { ...macBundleOutdated, updateAvailable: false }],
+    [failedCheck, macBundleOutdated],
+  ] as const) {
+    for (const desktopId of [macBundleOutdated.machineId, 'aux-node']) {
+      assert.deepEqual(resolveNodeRowDisplay(node, summary, null, desktopId), {
+        kind: 'muted', label: '未检查版本',
+      });
+    }
+  }
   const offlineOutdated = makeNode({
     machineId: 'deploy-vps',
     online: false,

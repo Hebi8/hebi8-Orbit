@@ -4,6 +4,8 @@ A macOS Hub, Runner, or CLI whose canonical path (resolved via `filepath.EvalSym
 
 The Hub checks the latest stable GitHub Release for `Hebi8/hebi8-Orbit` every 30 minutes by default. `UpdateConfig` is stored in SQLite `hub_settings.update_config`; `autoCheck`, interval (1–1440 minutes), and `channel=stable` can be changed through `PUT /api/v1/updates/config`. The release client uses an ETag (deep-copying cached assets on `304`), preserves previously fetched release metadata alongside `error` on transient fetch failures, and backs off polling on errors or rate limits (`Retry-After` / `X-RateLimit-Reset`). Release assets and their SHA-256 values come from the published `SHA256SUMS.txt`. A release missing that manifest or any asset checksum cannot be applied.
 
+On a GitHub REST API `403` or `429`, the client reads the redirect from `https://github.com/<repo>/releases/latest`. It accepts only a stable tag in the same repository on the same origin. It builds the asset list and digests from that tag's `SHA256SUMS.txt` and caches the result without changing the API ETag. The Hub reuses these digests during the check. If the fallback fails, the original API error and retry hint still govern polling.
+
 Download URL validation is split into two strict policies across Hub, Runner, CLI, and Desktop:
 - **Initial release URL**: strictly `https://github.com/Hebi8/hebi8-Orbit/releases/download/<tag>/<filename>` with `path.Clean(u.Path) == u.Path`, strict release-tag regex, exact 6 path segments, and no `..`, percent-encoded traversal, query, fragment, userinfo, or port.
 - **Redirect allowlist (`CheckRedirect`)**: HTTPS-only, no userinfo/port, host in `{github.com (valid release path), release-assets.githubusercontent.com, objects.githubusercontent.com}`. Arbitrary `release-assets.githubusercontent.com` URLs are never accepted as initial URLs.
@@ -38,11 +40,15 @@ After the user confirms a fleet update, the desktop follows this order.
 
 1. With only a desktop asset eligible, submit the verified release directly to the local helper.
 2. With both fleet and desktop work, submit `target=all` for the chosen version. Keep the accepted job ID, approved release and targeted non-primary Runner IDs in the app store across navigation. Poll while the job is pending, including through a Hub restart.
-3. Start the desktop step on the matching job's success, or after a restarted Hub reports a known version at least as new as the target, no active fleet job and no remaining eligible fleet updates. Every targeted Runner must report a known version at least as new as the target. If the restarted Hub has lost its release cache, the client uses the approved release and recomputes availability from each reported version. Stale job IDs cannot trigger installation. A failed job or changed release cancels the queued step. Clear the queued intent before calling the helper so a repeated render cannot submit twice.
+3. Start the desktop step on the matching job's success, or after a restarted Hub reports a known version at least as new as the target, no active fleet job and no remaining eligible fleet updates. Every targeted Runner must report a known version at least as new as the target. If `latest` is missing, has neither a tag nor a version, or carries a transient `error` even with a cached tag, the client uses the approved `rollout.release` and recomputes availability from each reported version. Stale job IDs cannot trigger installation. A failed job or a successful check for a different tag cancels the queued step. Clear the queued intent before calling the helper so a repeated render cannot submit twice.
 
-The helper downloads the ZIP, verifies it, replaces the local application, clears quarantine and relaunches. This flow needs no DMG. ZIP extraction defaults missing permissions to `0644` and restores execute bits for `Contents/MacOS/` and `Contents/Resources/bin/`.
+Until a release check succeeds, Settings shows bundle-managed Runners as unchecked. It names the responsible Mac desktop only when a checked release is available for that Runner.
+
+The helper downloads the ZIP, verifies it, replaces the local application, clears quarantine and relaunches. This flow needs no DMG. ZIP extraction skips `__MACOSX/` and AppleDouble `._*` sidecars from older archives so they cannot add unsealed files to the signed bundle. It defaults missing permissions to `0644` and restores execute bits for `Contents/MacOS/` and `Contents/Resources/bin/`.
 
 ## macOS distribution order
+
+Both ZIP passes use `ditto -c -k --norsrc --keepParent` to omit extended attributes and AppleDouble sidecars. The regular files `Contents/CodeResources` and `Contents/_CodeSignature/CodeResources` remain in the archive when present.
 
 When Developer ID signing and either notary credential set are available, `scripts/package-mac-app.sh` first submits a ZIP of the signed application to the notary service. It staples and validates the application ticket, then recreates the ZIP and stages the already-stapled application for the read-only DMG. It signs, submits, staples and validates the DMG separately. Temporary API-key material lasts through both submissions and is removed on exit, including on failure. Ad-hoc and signing-only builds produce both archives without submitting anything to Apple.
 

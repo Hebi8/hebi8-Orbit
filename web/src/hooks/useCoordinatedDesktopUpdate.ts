@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api, errMsg, getDesktopHelperPort } from '../lib/api';
 import {
-  compareSemver, formatVersionTag, hasKnownSemverVersion, isUpdateStateActive,
+  checkedReleaseTag, compareSemver, formatVersionTag, hasKnownSemverVersion, isUpdateStateActive,
   shouldClearDesktopPending, summarizeFleetUpdates, type MatchedDesktopAsset,
 } from '../pages/settings/settingsHelpers';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -43,9 +43,10 @@ export function useCoordinatedDesktopUpdate() {
 
   useEffect(() => {
     if (!enabled) return;
-    // A restarted Hub loses the in-memory job and release cache. Keep the approved
-    // release for this job only, never silently upgrade to a newly published tag.
-    const current = fleet && rollout && !fleet.latest ? {
+    // A restarted Hub may have no release cache or a failed first check.
+    // Use the approved release only for this rollout until a live check succeeds.
+    const hasLiveRelease = Boolean(checkedReleaseTag(fleet?.latest));
+    const current = fleet && rollout && !hasLiveRelease ? {
       ...fleet,
       latest: rollout.release,
       nodes: fleet.nodes.map((node) => ({
