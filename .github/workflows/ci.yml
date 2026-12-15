@@ -4,10 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_verify:
+        type: boolean
+        default: true
 
+permissions:
+  contents: read
+  actions: read
+
+# A reusable workflow inherits the caller's event and ref. Isolate each release run.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ inputs.release_verify && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' && !inputs.release_verify }}
 
 jobs:
   verify:
@@ -15,22 +26,53 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Privacy hygiene check
         run: make check-privacy
 
+      - name: Check for documentation-only changes
+        id: changes
+        if: ${{ !inputs.release_verify && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          [[ "$BASE_SHA" =~ ^0+$ ]] && exit 0
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || exit 0
+
+          # Check both sides of renames, including code moved into docs/.
+          changed="$RUNNER_TEMP/changed-files"
+          git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" > "$changed"
+          [[ -s "$changed" ]] || exit 0
+          while IFS= read -r -d '' path; do
+            [[ "$path" =~ ^(docs/|[^/]+\.md$) ]] || exit 0
+          done < "$changed"
+
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${BASE_SHA}&status=completed" |
+              jq -e 'any(.workflow_runs[]; .conclusion == "success")' >/dev/null || exit 0
+          fi
+          echo "docs_only=true" >> "$GITHUB_OUTPUT"
+
       - name: Setup Go
+        if: &full steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Setup pnpm
+        if: *full
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
       - name: Setup Node.js
+        if: *full
         uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -38,30 +80,44 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install web dependencies
+        if: *full
         run: pnpm --dir web install --frozen-lockfile
 
       - name: Verify generated protocol TypeScript types are up-to-date
+        if: *full
         run: |
           make gen-types
           git diff --exit-code web/src/generated/protocol.ts
 
-      - name: Build web UI & Go binaries
-        run: make build
+      - name: Run frontend tests
+        if: *full
+        run: pnpm --dir web test
+
+      - name: Build embedded web UI
+        if: *full
+        run: make build-web
 
       - name: Run Go vet & race tests (core + CLI)
+        if: *full
         run: make test
 
       - name: Run Go vet & race tests (h8o-busd)
+        if: *full
         run: make test-bus
 
-      - name: Cross-compile server & CLI (linux/amd64, darwin/arm64)
-        run: make build-all
+      - name: Run Go vet & race tests (desktop)
+        if: *full
+        run: make test-desktop
 
-      - name: Verify Desktop Client tests & 3-OS pure-Go cross-compile
+      - name: Check pure-Go cross-platform builds
+        if: *full
+        env:
+          CGO_ENABLED: '0'
         run: |
-          cd desktop
-          go vet ./...
-          go test -race -count=1 ./...
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o ../bin/linux-amd64/h8o-client .
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -o ../bin/darwin-arm64/h8o-client .
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o ../bin/windows-amd64/h8o-client.exe .
+          GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/...
+          GOOS=darwin GOARCH=arm64 go -C busd build -o /dev/null ./cmd/h8o-busd
+          GOOS=darwin GOARCH=arm64 go -C desktop build -o /dev/null .
+          GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/h8o
+          GOOS=windows GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
+          GOOS=windows GOARCH=amd64 go -C desktop build -o /dev/null .
+          GOOS=linux GOARCH=amd64 go -C desktop build -o /dev/null .

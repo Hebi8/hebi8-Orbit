@@ -7,40 +7,116 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version tag (e.g. v0.2.0)"
-        required: false
-        default: ""
+        description: "Release version tag to publish (e.g. v0.3.7)"
+        required: true
+        type: string
 
 permissions:
   contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Pre-Release Checks
+  gate:
+    name: Verify Release Tag & CI Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      needs_verify: ${{ steps.ci.outputs.needs_verify }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
-      - run: make check-privacy
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - run: pnpm --dir web install --frozen-lockfile
-      - run: make build && make test && make test-bus
-      - run: cd desktop && go vet ./... && go test -race -count=1 ./...
+        if: github.event_name == 'workflow_dispatch'
+
+      - name: Validate release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          VERSION="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            VERSION="$INPUT_TAG"
+          fi
+          if [[ "$VERSION" == *..* || ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Expected a release tag such as v0.3.7 or v0.3.7-rc.1"
+            exit 1
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if response=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}" --silent 2>&1); then
+              echo "::error::Release $VERSION is already published"
+              exit 1
+            elif [[ "$response" != *"HTTP 404"* ]]; then
+              echo "$response" >&2
+              exit 1
+            fi
+
+            # Prefer the peeled commit for annotated tags.
+            ref="refs/tags/$VERSION"
+            tag_sha=$(git ls-remote --tags origin "$ref" "$ref^{}" |
+              awk '{sha = $1} /\^\{\}$/ {exit} END {print sha}')
+            if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $VERSION points to $tag_sha, expected $GITHUB_SHA"
+              exit 1
+            fi
+          fi
+
+          prerelease=false
+          [[ "$VERSION" == *-* ]] && prerelease=true
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Reuse CI for the release commit
+        id: ci
+        shell: bash
+        run: |
+          url="repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20"
+          runs=$(gh api "$url" --jq '.workflow_runs')
+          if [[ "$GITHUB_EVENT_NAME" == push && "$runs" == '[]' ]]; then
+            # A tag push can arrive just before the matching main run is indexed.
+            sleep 5
+            runs=$(gh api "$url" --jq '.workflow_runs')
+          fi
+
+          verified=$(jq -r 'map(select(.status == "completed" and .conclusion == "success"))[0].html_url // empty' <<< "$runs")
+          RUN_ID=$(jq -r 'map(select(.status != "completed"))[0].id // empty' <<< "$runs")
+          if [[ -n "$verified" ]]; then
+            echo "CI passed for $GITHUB_SHA at $verified"
+          elif [[ -n "$RUN_ID" ]]; then
+            gh run watch "$RUN_ID" --exit-status
+          elif [[ "$runs" != '[]' ]]; then
+            echo "::error::CI did not pass for $GITHUB_SHA at $(jq -r '.[0].html_url' <<< "$runs")"
+            exit 1
+          else
+            echo "needs_verify=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "needs_verify=false" >> "$GITHUB_OUTPUT"
+
+  fallback-verify:
+    name: Fallback CI Verification
+    needs: gate
+    if: needs.gate.outputs.needs_verify == 'true'
+    uses: ./.github/workflows/ci.yml
 
   build-cli-and-server:
     name: Build CLI, Hub & Runner
-    needs: verify
+    needs: [gate, fallback-verify]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.gate.result == 'success' &&
+      (needs.fallback-verify.result == 'success' || needs.fallback-verify.result == 'skipped')
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -62,11 +138,8 @@ jobs:
           make build-web
 
       - name: Cross-compile & package CLI / Hub / Runner archives
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          VERSION="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           COMMIT="$(git rev-parse --short HEAD)"
           BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILT}"
@@ -114,21 +187,26 @@ jobs:
 
   build-macos-client:
     name: Package macOS Desktop Client (hebi8-Orbit.app + DMG)
+    needs: [gate, fallback-verify]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.gate.result == 'success' &&
+      (needs.fallback-verify.result == 'success' || needs.fallback-verify.result == 'skipped')
     runs-on: [self-hosted, macOS, ARM64, orbit-mini]
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Build embedded Web workbench (web/dist)
         run: |
@@ -137,7 +215,6 @@ jobs:
 
       - name: Build & package hebi8-Orbit.app + DMG (darwin/arm64)
         env:
-          INPUT_TAG: ${{ inputs.tag }}
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -149,7 +226,6 @@ jobs:
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
-          VERSION="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           COMMIT="$(git rev-parse --short HEAD)"
           BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           bash scripts/package-mac-app.sh "$VERSION" "$COMMIT" "$BUILT" dist/macos
@@ -161,26 +237,57 @@ jobs:
             dist/macos/*.dmg
             dist/macos/*.zip
 
+      - name: Clean up local build outputs
+        if: always()
+        run: rm -rf dist/macos web/dist
+
   publish:
     name: Publish GitHub Release
-    needs: [verify, build-cli-and-server, build-macos-client]
+    needs: [gate, build-cli-and-server, build-macos-client]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.build-cli-and-server.result == 'success' && needs.build-macos-client.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist/all
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify release assets and generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        shell: bash
         run: |
           cd dist/all
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          expected=(
+            "hebi8-orbit-${VERSION}-"{linux,darwin}-{amd64,arm64}.tar.gz
+            "h8o-cli-${VERSION}-windows-amd64.zip"
+            "h8o-client-${VERSION}-linux-amd64.tar.gz"
+            "h8o-client-${VERSION}-windows-amd64.zip"
+            "h8o-client-${VERSION}-darwin-arm64."{dmg,zip}
+          )
+          for file in "${expected[@]}"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Missing or empty release asset $file"
+              exit 1
+            fi
+          done
+          shopt -s dotglob
+          files=(*)
+          if (( ${#files[@]} != ${#expected[@]} )); then
+            echo "::error::Unexpected files in release artifacts"
+            ls -A
+            exit 1
+          fi
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.gate.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.gate.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: dist/all/*
+          fail_on_unmatched_files: true
