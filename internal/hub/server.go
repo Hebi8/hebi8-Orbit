@@ -57,6 +57,7 @@ type Server struct {
 	updates           *updateManager
 	sourceRunnerDir   string
 	lifeCtx           context.Context
+	lifeCancel        context.CancelFunc
 	writeGate         sync.RWMutex
 	fenced            atomic.Bool
 	handoverMu        sync.Mutex
@@ -195,7 +196,6 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 	}
 	s := &Server{
 		sourceRunnerDir:     opts.SourceRunnerDir,
-		lifeCtx:             ctx,
 		demoted:             make(chan struct{}),
 		hubCfg:              cfg,
 		yamlProjects:        protocol.ProjectsConfig{SchemaVersion: 1, Projects: map[string]protocol.ProjectConfig{}},
@@ -270,6 +270,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		return nil, err
 	}
 
+	s.lifeCtx, s.lifeCancel = context.WithCancel(ctx)
 	s.initUpdates(opts.HubVersion, opts.Executable, opts.Restart)
 	s.router = s.buildRouter()
 	// Retry any pending frozen delivery directory cleanups recorded in SQLite from prior runs.
@@ -346,6 +347,7 @@ func (s *Server) startBG(fn func()) bool {
 
 // Shutdown closes active runner/client WebSocket connections and waits for background tasks.
 func (s *Server) Shutdown() {
+	s.lifeCancel()
 	if s.updates != nil {
 		s.updates.mu.Lock()
 		s.updates.stopped = true

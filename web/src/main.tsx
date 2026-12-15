@@ -25,8 +25,8 @@ const queryClient = new QueryClient({
 
 // Keep image URLs valid across timeline remounts until the last cached observer expires.
 queryClient.getQueryCache().subscribe(({ type, query }) => {
-  if (type === 'removed' && query.queryKey[0] === 'blob-image' && typeof query.state.data === 'string') {
-    URL.revokeObjectURL(query.state.data);
+  if (type === 'removed' && query.queryKey[0] === 'blob-image' && Array.isArray(query.state.data)) {
+    for (const url of query.state.data) URL.revokeObjectURL(url);
   }
 });
 

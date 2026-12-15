@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, X } from 'lucide-react';
 import type { Hebi8MainResponse } from './generated/protocol';
@@ -42,7 +42,40 @@ import { SessionPage } from './session/SessionPage';
 import { applyThemeToDocument, toast, useWorkbenchStore } from './store/useWorkbenchStore';
 import { isPreview } from './preview/mode';
 
-const ReviewOverlay = lazy(() => import('./windows/ReviewOverlay').then((m) => ({ default: m.ReviewOverlay })));
+function makeReviewOverlay() {
+  return lazy(() => {
+    // WebKit remembers failed module URLs. Vite adds the hashed preload link on first open.
+    const previous = document.head
+      .querySelector('link[rel="modulepreload"][href^="/assets/ReviewOverlay-"]')?.getAttribute('href');
+    const chunk: Promise<typeof import('./windows/ReviewOverlay')> = previous
+      ? import(/* @vite-ignore */ `${previous}?retry=${Date.now()}`)
+      : import('./windows/ReviewOverlay');
+    return chunk.then((m) => ({ default: m.ReviewOverlay })).catch((err) => {
+      // React.lazy also caches rejections, so the next open needs a fresh wrapper.
+      ReviewOverlay = makeReviewOverlay();
+      throw err;
+    });
+  });
+}
+
+let ReviewOverlay = makeReviewOverlay();
+
+class ReviewOverlayErrorBoundary extends Component<{ children: ReactNode }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch() {
+    useWorkbenchStore.getState().closeReview();
+    toast('载入审阅视图失败，请检查连接或刷新页面', 'err');
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
 
 function useDesktopDownloads() {
   useEffect(() => {
@@ -587,7 +620,11 @@ export function App() {
           hebi8Mark={hebi8NavMark}
         />
       </div>
-      {reviewOpen && <Suspense fallback={null}><ReviewOverlay boot={boot} /></Suspense>}
+      {reviewOpen && (
+        <ReviewOverlayErrorBoundary>
+          <Suspense fallback={null}><ReviewOverlay boot={boot} /></Suspense>
+        </ReviewOverlayErrorBoundary>
+      )}
       {cmdkOpen && <CommandPalette boot={boot} />}
       {machinesOpen && (
         <MachinesPopover

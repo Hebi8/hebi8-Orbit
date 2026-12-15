@@ -24,12 +24,10 @@ test.each(['/api/blobs/', '/api/v1/blobs/'])('recognizes only local digests unde
   expect(safeMdUrlTransform(prefix + 'notes', 'src')).toBe('');
 });
 
-test('Markdown routes both Blob paths through one authenticated image and leaves external images alone', async () => {
-  const file = new Blob(['<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'], {
-    type: 'application/octet-stream',
-  });
+test.each(['application/octet-stream', 'image/svg+xml'])('Markdown separates SVG views from binary downloads for %s', async (type) => {
+  const file = new Blob(['<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'], { type });
   const load = vi.spyOn(api, 'fetchBlob').mockResolvedValue(file);
-  const objectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:orbit');
+  const objectURL = vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => 'blob:' + blob.type);
   const qc = new QueryClient();
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -43,8 +41,18 @@ test('Markdown routes both Blob paths through one authenticated image and leaves
     await act(async () => root.render(h(QueryClientProvider, { client: qc }, h(Md, { text: source }))));
     await vi.waitFor(() => expect(host.querySelectorAll('.inline-media-img')).toHaveLength(3));
     expect(load).toHaveBeenCalledExactlyOnceWith(sha.toLowerCase());
-    expect(objectURL).toHaveBeenCalledTimes(1);
-    expect(objectURL.mock.calls[0][0].type).toBe('image/svg+xml');
+    expect(objectURL).toHaveBeenCalledTimes(2);
+    for (const [blob] of objectURL.mock.calls) {
+      expect(await blob.text()).toBe(await file.text());
+    }
+    for (const scope of [host, document.body]) {
+      const images = scope.querySelectorAll(scope === host ? '.inline-media-img' : '.media-lightbox img');
+      const links = scope.querySelectorAll('a[download]');
+      expect(images).toHaveLength(3);
+      expect(links).toHaveLength(3);
+      for (const el of images) expect(el.getAttribute('src')).toBe('blob:image/svg+xml');
+      for (const link of links) expect(link.getAttribute('href')).toBe('blob:application/octet-stream');
+    }
     expect([...host.querySelectorAll('.inline-media-img')].map((el) => el.alt)).toEqual([
       'Diagram', 'caption', sha.toLowerCase().slice(0, 12),
     ]);

@@ -160,6 +160,58 @@ func TestGzipPassThroughAndFlush(t *testing.T) {
 	}
 }
 
+func TestGzipPreservesWebhookReadDeadline(t *testing.T) {
+	server := httptest.NewServer(gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+			t.Errorf("set webhook read deadline: %v", err)
+		}
+		_, _ = io.WriteString(w, "one")
+		if err := rc.Flush(); err != nil {
+			t.Errorf("flush compressed response: %v", err)
+		}
+		_, _ = io.WriteString(w, "two")
+	})))
+	defer server.Close()
+	resp, err := server.Client().Post(server.URL+"/api/hooks/test", "application/json", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || !resp.Uncompressed || string(body) != "onetwo" {
+		t.Fatalf("unexpected gzip stream: %q, decompressed=%v, err=%v", body, resp.Uncompressed, err)
+	}
+}
+
+func TestShutdownCancelsTailscaleProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX Tailscale fixture")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	bin := filepath.Join(dir, "tailscale")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := newTransportHub(t)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(bin + ".started"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background probe did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	s.Shutdown()
+	if elapsed := time.Since(start); elapsed > 2*time.Second || s.lifeCtx.Err() == nil || t.Context().Err() != nil {
+		t.Fatalf("shutdown took %v, server=%v, parent=%v", elapsed, s.lifeCtx.Err(), t.Context().Err())
+	}
+}
+
 func TestTailscaleBootstrapNeverWaitsForProbe(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX Tailscale fixture")

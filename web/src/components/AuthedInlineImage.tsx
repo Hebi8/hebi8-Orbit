@@ -14,22 +14,26 @@ export function AuthedInlineImage({ sha256, name }: { sha256: string; name: stri
       const file = await api.fetchBlob(sha256);
       // Markdown alt text may carry no filename. The Hub sends attachments as octet-stream,
       // so an SVG needs an image MIME type even when only its digest is known.
-      const isSvg = svg || (file.type === 'application/octet-stream' &&
+      const isSvg = svg || file.type === 'image/svg+xml' || (file.type === 'application/octet-stream' &&
         /<svg[\s/>]/.test(await file.slice(0, 1024).text()));
-      return URL.createObjectURL(isSvg ? file.slice(0, file.size, 'image/svg+xml') : file);
+      // A download link can also be opened as a top-level document. Keep SVG URLs image-only.
+      const download = file.type === 'application/octet-stream' ? file : file.slice(0, file.size, 'application/octet-stream');
+      const urls = [URL.createObjectURL(download)];
+      if (isSvg) urls.push(URL.createObjectURL(file.slice(0, file.size, 'image/svg+xml')));
+      return urls;
     },
     networkMode: 'always',
     staleTime: 'static',
     retry: false,
   });
-  const src = image.data;
+  const [downloadSrc, viewSrc = downloadSrc] = image.data ?? [];
   const open = () => dialog.current?.showModal();
 
   return (
     <span className="inline-media-box">
-      {src ? (
+      {viewSrc ? (
         <button type="button" className="inline-media-open" onClick={open} aria-label={`查看原图 ${name}`}>
-          <img src={src} alt={name} className="inline-media-img" loading="lazy" />
+          <img src={viewSrc} alt={name} className="inline-media-img" loading="lazy" />
         </button>
       ) : (
         <span className="quiet">
@@ -38,12 +42,12 @@ export function AuthedInlineImage({ sha256, name }: { sha256: string; name: stri
       )}
       <span className="inline-media-cap">
         <span className="mono ell">{name}</span>
-        {src && <>
+        {downloadSrc && <>
           <button type="button" className="lk" onClick={open}>原图</button>
-          <a className="lk" href={src} download={name}>下载</a>
+          <a className="lk" href={downloadSrc} download={name}>下载</a>
         </>}
       </span>
-      {src && createPortal(
+      {viewSrc && createPortal(
         <dialog
           ref={dialog}
           className="media-lightbox"
@@ -54,12 +58,12 @@ export function AuthedInlineImage({ sha256, name }: { sha256: string; name: stri
         >
           <div className="media-toolbar">
             <span className="mono ell">{name}</span>
-            <a className="btn" href={src} download={name}><Download size={14} /> 下载</a>
+            <a className="btn" href={downloadSrc} download={name}><Download size={14} /> 下载</a>
             <button type="button" className="ib" aria-label="关闭原图" onClick={() => dialog.current?.close()}><X size={15} /></button>
           </div>
           <div className="media-scroll" onClick={(e) => { if (e.target === e.currentTarget) dialog.current?.close(); }}>
             <button type="button" aria-label="原始尺寸" aria-pressed={zoom} onClick={() => setZoom(!zoom)}>
-              <img src={src} alt={name} />
+              <img src={viewSrc} alt={name} />
             </button>
           </div>
         </dialog>,

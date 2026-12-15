@@ -181,3 +181,46 @@ test('desktop download events offer a reveal action only for completed files', a
   expect(host.querySelector('.toast.err').textContent).toBe('下载失败：disk full');
   expect(host.querySelector('.toast-act')).toBeNull();
 });
+
+test('a rejected review chunk closes only the overlay and a later open retries the import', async () => {
+  http.mockImplementation(async (url) => json(url === '/api/bootstrap' ? boot : { ok: true }));
+  await render();
+  const stage = host.querySelector('.app-stage');
+  expect(stage).not.toBeNull();
+  const open = async () => {
+    await act(async () => store.getState().openReview('code', 'task', 'delivery'));
+    await act(async () => vi.dynamicImportSettled());
+    await tick();
+  };
+  const failedImport = vi.fn(async () => { throw new Error('Review chunk unavailable'); });
+  vi.doMock('../src/windows/ReviewOverlay', failedImport);
+  const preload = document.createElement('link');
+  preload.rel = 'modulepreload';
+  preload.href = '/assets/ReviewOverlay-fixture.js';
+  let retryUrl;
+  try {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await open();
+    report.mockRestore();
+    expect(failedImport).toHaveBeenCalledTimes(1);
+    expect(store.getState().review).toBeNull();
+    expect(host.querySelector('.app-stage')).toBe(stage);
+    expect(host.querySelector('.toast.err').textContent).toBe('载入审阅视图失败，请检查连接或刷新页面');
+
+    // WebKit retains the first failed module URL even after the connection recovers.
+    document.head.appendChild(preload);
+    retryUrl = `${preload.getAttribute('href')}?retry=${Date.now()}`;
+    vi.doMock(retryUrl, () => ({
+      ReviewOverlay: () => h('div', { role: 'dialog' }, 'Review loaded'),
+    }));
+    await open();
+    expect(host.querySelector('[role="dialog"]').textContent).toBe('Review loaded');
+    expect(host.querySelector('.app-stage')).toBe(stage);
+    expect(sockets).toHaveLength(1);
+  } finally {
+    preload.remove();
+    if (retryUrl) vi.doUnmock(retryUrl);
+    vi.doUnmock('../src/windows/ReviewOverlay');
+    await act(async () => store.getState().closeReview());
+  }
+});
