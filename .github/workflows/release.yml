@@ -78,28 +78,38 @@ jobs:
         id: ci
         shell: bash
         run: |
-          url="repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20"
-          runs=$(gh api "$url" --jq '.workflow_runs')
+          # Pull requests test a synthetic merge commit.
+          direct_runs() {
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]'
+          }
+          runs=$(direct_runs)
           if [[ "$GITHUB_EVENT_NAME" == push && "$runs" == '[]' ]]; then
             # A tag push can arrive just before the matching main run is indexed.
             sleep 5
-            runs=$(gh api "$url" --jq '.workflow_runs')
+            runs=$(direct_runs)
           fi
 
           verified=$(jq -r 'map(select(.status == "completed" and .conclusion == "success"))[0].html_url // empty' <<< "$runs")
           RUN_ID=$(jq -r 'map(select(.status != "completed"))[0].id // empty' <<< "$runs")
+          failed=$(jq -r 'map(select(.status == "completed") |
+            select(.conclusion | IN("failure", "timed_out", "startup_failure", "action_required")))[0].html_url // empty' <<< "$runs")
+          needs_verify=false
           if [[ -n "$verified" ]]; then
             echo "CI passed for $GITHUB_SHA at $verified"
           elif [[ -n "$RUN_ID" ]]; then
-            gh run watch "$RUN_ID" --exit-status
-          elif [[ "$runs" != '[]' ]]; then
-            echo "::error::CI did not pass for $GITHUB_SHA at $(jq -r '.[0].html_url' <<< "$runs")"
+            if ! gh run watch "$RUN_ID" --exit-status; then
+              conclusion=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.conclusion')
+              [[ "$conclusion" == cancelled ]] || exit 1
+              needs_verify=true
+            fi
+          elif [[ -n "$failed" ]]; then
+            echo "::error::CI failed for $GITHUB_SHA at $failed"
             exit 1
           else
-            echo "needs_verify=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            needs_verify=true
           fi
-          echo "needs_verify=false" >> "$GITHUB_OUTPUT"
+          echo "needs_verify=$needs_verify" >> "$GITHUB_OUTPUT"
 
   fallback-verify:
     name: Fallback CI Verification
@@ -255,11 +265,11 @@ jobs:
           merge-multiple: true
 
       - name: Verify release assets and generate SHA256SUMS.txt
+        working-directory: dist/all
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         shell: bash
         run: |
-          cd dist/all
           expected=(
             "hebi8-orbit-${VERSION}-"{linux,darwin}-{amd64,arm64}.tar.gz
             "h8o-cli-${VERSION}-windows-amd64.zip"

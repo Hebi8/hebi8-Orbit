@@ -30,8 +30,10 @@ Desktop helper endpoints `GET /api/local-update/status` and `POST /api/local-upd
 
 ## CI verification and release packaging
 
-CI verifies pushes to `main` and pull requests. Use CI's `workflow_dispatch` to run the full suite on any branch. Privacy checks always run. Documentation-only pull requests can skip builds and tests. A documentation-only push to `main` can do so only if CI passed for the previous SHA.
+CI verifies pushes to `main` and pull requests. Use CI's `workflow_dispatch` to run the full suite on any branch. Privacy checks always run. Pull requests can skip builds and tests when only documentation changed since the merge base. A documentation-only push to `main` can do so only if a push or manual CI run passed for the previous SHA.
 
-Push a version tag or select a branch and supply `tag` via the Release workflow's `workflow_dispatch`. Release reuses a successful CI run for the exact commit SHA. Otherwise it waits for one active run, stops if all runs ended without success, or runs full CI if no run exists. Manual releases reject published versions and tags pointing to another commit. Release marks tags such as `v0.3.7-rc.1` as prereleases to keep them out of `/releases/latest` for `channel=stable`.
+Push a version tag or select a branch and supply `tag` via the Release workflow's `workflow_dispatch`. Manual releases reject published versions and tags pointing to another commit. Release marks tags such as `v0.3.7-rc.1` as prereleases to keep them out of `/releases/latest` for `channel=stable`.
+
+Release checks only push and manual CI runs for the exact commit SHA. It reuses a success or waits for one active run. A confirmed failure stops packaging immediately. Release runs full CI if there is no matching run, all matching runs were cancelled or skipped, or the run it was watching was cancelled.
 
 The Linux and macOS jobs package in parallel. Before publishing, Release requires exactly nine nonempty files for the same version (four Unix core archives, the Windows CLI, the Linux and Windows clients, and the macOS DMG and ZIP). It generates one checksum per file in `SHA256SUMS.txt` and publishes the verified set and manifest together.

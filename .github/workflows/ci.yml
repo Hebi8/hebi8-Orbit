@@ -18,7 +18,7 @@ permissions:
 # A reusable workflow inherits the caller's event and ref. Isolate each release run.
 concurrency:
   group: ci-${{ github.event_name }}-${{ inputs.release_verify && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_call' && !inputs.release_verify }}
+  cancel-in-progress: ${{ !inputs.release_verify }}
 
 jobs:
   verify:
@@ -43,10 +43,17 @@ jobs:
         run: |
           [[ "$BASE_SHA" =~ ^0+$ ]] && exit 0
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || exit 0
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || exit 0
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range=("$BASE_SHA...$HEAD_SHA")
+          else
+            range=("$BASE_SHA" "$HEAD_SHA")
+          fi
 
           # Check both sides of renames, including code moved into docs/.
           changed="$RUNNER_TEMP/changed-files"
-          git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" > "$changed"
+          git diff --name-only --no-renames -z "${range[@]}" > "$changed"
           [[ -s "$changed" ]] || exit 0
           while IFS= read -r -d '' path; do
             [[ "$path" =~ ^(docs/|[^/]+\.md$) ]] || exit 0
@@ -54,7 +61,8 @@ jobs:
 
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${BASE_SHA}&status=completed" |
-              jq -e 'any(.workflow_runs[]; .conclusion == "success")' >/dev/null || exit 0
+              jq -e 'any(.workflow_runs[]; (.event == "push" or .event == "workflow_dispatch")
+                and .conclusion == "success")' >/dev/null || exit 0
           fi
           echo "docs_only=true" >> "$GITHUB_OUTPUT"
 
@@ -120,4 +128,6 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/h8o
           GOOS=windows GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
           GOOS=windows GOARCH=amd64 go -C desktop build -o /dev/null .
+          GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/...
+          GOOS=linux GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
           GOOS=linux GOARCH=amd64 go -C desktop build -o /dev/null .
