@@ -931,13 +931,17 @@ type TaskSourceKind string
 const (
 	TaskSourceFile TaskSourceKind = "file"
 	TaskSourceLink TaskSourceKind = "link"
-	TaskSourceNmem TaskSourceKind = "nmem"
+	TaskSourceNmem TaskSourceKind = "nmem" // Read-only historical rows.
+	TaskSourceH8S  TaskSourceKind = "h8s"
+	TaskSourceH8C  TaskSourceKind = "h8c"
 )
 
 var AllTaskSourceKinds = []TaskSourceKind{
 	TaskSourceFile,
 	TaskSourceLink,
 	TaskSourceNmem,
+	TaskSourceH8S,
+	TaskSourceH8C,
 }
 
 func (v TaskSourceKind) IsValid() bool { return slices.Contains(AllTaskSourceKinds, v) }

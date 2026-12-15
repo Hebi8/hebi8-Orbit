@@ -601,6 +601,22 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "task_review_gates", "revise_attempt_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	// SQLite cannot widen a CHECK in place. Keep the copy, swap and index in this transaction.
+	var sourcesDDL string
+	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_sources'`).Scan(&sourcesDDL); err != nil {
+		return err
+	}
+	if !strings.Contains(sourcesDDL, "'h8s'") || !strings.Contains(sourcesDDL, "'h8c'") {
+		if _, err := tx.ExecContext(ctx, taskSourcesTableDDL("task_sources_new")+`
+			INSERT INTO task_sources_new (source_id, task_id, project_id, kind, label, uri_or_ref, created_at)
+			SELECT source_id, task_id, project_id, kind, label, uri_or_ref, created_at FROM task_sources;
+			DROP TABLE task_sources;
+			ALTER TABLE task_sources_new RENAME TO task_sources;
+		`+taskSourcesIndexDDL); err != nil {
+			return fmt.Errorf("upgrade task source anchors: %w", err)
+		}
+	}
+
 	var rgDDL sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_review_gates'`).Scan(&rgDDL); err == nil && rgDDL.Valid && !strings.Contains(rgDDL.String, "'cancelled'") {
 		if _, err := tx.ExecContext(ctx, `

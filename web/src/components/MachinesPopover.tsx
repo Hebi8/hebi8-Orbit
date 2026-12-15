@@ -9,8 +9,9 @@ import { useImeGuard } from '../lib/ime';
 import { navigate, paths } from '../lib/router';
 import { resolveMachineLatency } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { useDesktopLocalUpdate, useFleetUpdates } from '../hooks/queries';
+import { useDesktopLocalUpdate, useFleetUpdates, useVisibleMachines } from '../hooks/queries';
 import { formatVersionTag, summarizeFleetUpdates } from '../pages/settings/settingsHelpers';
+import { RunnerSpool } from './RunnerSpool';
 import { DeviceRoleIcon } from './DeviceRoleIcon';
 import { WorkbenchIcon } from './WorkbenchIcon';
 
@@ -44,6 +45,7 @@ function NodeRow({
         <span className="node-name">{m.displayAlias || cleanMachineName(m)}</span>
         <span className={`node-right mono ${rightToneClass}`}>{lat.label}</span>
       </button>
+      <RunnerSpool machine={m} />
       {busyRes.length > 0 && (
         <div className="mbusy" style={{ paddingLeft: 22, paddingBottom: 4 }}>
           {busyRes.map(([k, v]) => (
@@ -58,7 +60,7 @@ function NodeRow({
 }
 
 export function MachinesPopover({
-  machines,
+  machines: initialMachines,
   hubHost,
   defaultWorkspaceName,
   dutyPriority,
@@ -73,6 +75,7 @@ export function MachinesPopover({
   currentMachineId?: string;
 }) {
   const qc = useQueryClient();
+  const machines = useVisibleMachines(initialMachines);
   const setOpen = useWorkbenchStore((s) => s.setMachinesOpen);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);

@@ -59,6 +59,7 @@ import type {
   ListClientsResponse,
   ListDirsResponse,
   ListMachinesResponse,
+  ListTasksResponse,
   LogoutClientResponse,
   MachineAgentActionResponse,
   MachineQuotasResponse,
@@ -402,6 +403,7 @@ export const api = {
     limit?: number;
     excludeProject?: string;
     projectId?: string;
+    machineId?: string;
     q?: string;
     archived?: 'active' | 'only' | 'all';
     sort?: 'archived_at' | 'updated_at' | 'title';
@@ -415,30 +417,23 @@ export const api = {
     limit?: number;
     excludeProject?: string;
     projectId?: string;
+    machineId?: string;
     q?: string;
     archived?: 'active' | 'only' | 'all';
     sort?: 'archived_at' | 'updated_at' | 'title';
     topLevelOnly?: boolean;
-  }): Promise<{ tasks: TaskSummary[]; projectCounts?: Record<string, number>; totalCount?: number }> {
+  }): Promise<ListTasksResponse> {
     const q = new URLSearchParams();
     if (opts?.limit) q.set('limit', String(opts.limit));
     if (opts?.excludeProject) q.set('excludeProject', opts.excludeProject);
     if (opts?.projectId) q.set('projectId', opts.projectId);
+    if (opts?.machineId) q.set('machineId', opts.machineId);
     if (opts?.q && opts.q.trim()) q.set('q', opts.q.trim());
     if (opts?.archived && opts.archived !== 'active') q.set('archived', opts.archived);
     if (opts?.sort) q.set('sort', opts.sort);
     if (opts?.topLevelOnly) q.set('topLevelOnly', '1');
     const qs = q.toString();
-    const res = await apiFetch<{
-      tasks?: TaskSummary[];
-      projectCounts?: Record<string, number>;
-      totalCount?: number;
-    }>(`/api/tasks${qs ? `?${qs}` : ''}`);
-    return {
-      tasks: res.tasks ?? [],
-      projectCounts: res.projectCounts,
-      totalCount: res.totalCount,
-    };
+    return apiFetch<ListTasksResponse>(`/api/tasks${qs ? `?${qs}` : ''}`);
   },
 
   async listProjectTasks(projectId: string, archived?: 'active' | 'only' | 'all'): Promise<TaskSummary[]> {

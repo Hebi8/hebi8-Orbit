@@ -630,30 +630,12 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 
 		// Insert optional initial task_sources
 		res.Sources = []protocol.TaskSource{}
-		for _, src := range p.Sources {
-			if !src.Kind.IsValid() || strings.TrimSpace(src.URIOrRef) == "" {
-				return fmt.Errorf("%w: invalid source %+v", ErrInvalidInput, src)
-			}
-			label := strings.TrimSpace(src.Label)
-			if label == "" {
-				label = src.URIOrRef
-			}
-			srcID := newID("src")
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO task_sources (source_id, task_id, project_id, kind, label, uri_or_ref, created_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?)
-			`, srcID, taskID, p.ProjectID, string(src.Kind), label, src.URIOrRef, now); err != nil {
+		for _, input := range p.Sources {
+			src, err := insertTaskSourceTx(ctx, tx, taskID, p.ProjectID, input, now)
+			if err != nil {
 				return fmt.Errorf("insert task source: %w", err)
 			}
-			res.Sources = append(res.Sources, protocol.TaskSource{
-				SourceID:  srcID,
-				TaskID:    taskID,
-				ProjectID: p.ProjectID,
-				Kind:      src.Kind,
-				Label:     label,
-				URIOrRef:  src.URIOrRef,
-				CreatedAt: now,
-			})
+			res.Sources = append(res.Sources, src)
 		}
 
 		evTask, err := insertEventTx(ctx, tx, eventInsert{

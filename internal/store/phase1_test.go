@@ -163,7 +163,7 @@ func TestScratchTaskAndBindToRealProject(t *testing.T) {
 		Goal:      "Brainstorm architecture",
 		Adapter:   protocol.AdapterAgy,
 		Sources: []protocol.CreateTaskSourceInput{
-			{Kind: protocol.TaskSourceNmem, Label: "Design note", URIOrRef: "nmem://mem/1"},
+			{Kind: protocol.TaskSourceH8S, Label: "Design note", URIOrRef: "note://design"},
 		},
 		CreateAttempt: false,
 	})

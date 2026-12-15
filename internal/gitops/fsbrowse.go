@@ -74,7 +74,7 @@ func ResolveAllowedPath(rawPath string, allowedRoots []string) (resolvedPath str
 		roots = append(roots, realHome)
 	} else {
 		for _, r := range allowedRoots {
-			exp := protocol.ExpandPath(strings.TrimSpace(r))
+			exp := protocol.ExpandPath(filepath.ToSlash(strings.TrimSpace(r)))
 			if exp == "" {
 				continue
 			}
@@ -89,7 +89,7 @@ func ResolveAllowedPath(rawPath string, allowedRoots []string) (resolvedPath str
 		}
 	}
 
-	target := strings.TrimSpace(rawPath)
+	target := filepath.ToSlash(strings.TrimSpace(rawPath))
 	switch target {
 	case "":
 		if isPathWithinRoots(realHome, roots) {

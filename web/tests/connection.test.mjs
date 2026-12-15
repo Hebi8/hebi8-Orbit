@@ -3,6 +3,7 @@ import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { api } from '../src/lib/api';
 import { MachinesPopover } from '../src/components/MachinesPopover';
 import { useHubLatency } from '../src/hooks/useHubLatency';
 import { useRealtimeSync } from '../src/hooks/useRealtimeSync';
@@ -37,6 +38,7 @@ const render = (view) => act(async () => root.render(h(QueryClientProvider, { cl
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.spyOn(api, 'listMachines').mockResolvedValue([]);
   hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
   vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
   store.setState({ wsStatus: 'live', lastSeq: 0, hubLatency: undefined, wsReconnectSeq: 0 });

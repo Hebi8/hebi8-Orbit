@@ -109,6 +109,16 @@ type AgentQuotaSnapshot struct {
 	Error     string        `json:"error,omitempty"`
 }
 
+// RunnerSpoolView combines the last Runner sample with live Hub approval counts.
+type RunnerSpoolView struct {
+	MachineID              string `json:"machineId"`
+	Connected              bool   `json:"connected"`
+	SampledAt              *int64 `json:"sampledAt,omitempty"`
+	BusSpoolPending        *int   `json:"busSpoolPending,omitempty"`
+	OutboxPending          *int   `json:"outboxPending,omitempty"`
+	UncertainApprovalCount int    `json:"uncertainApprovalCount"`
+}
+
 // MachineView is the runtime view of a registered machine.
 type MachineView struct {
 	MachineID          string                   `json:"machineId"`
@@ -134,6 +144,7 @@ type MachineView struct {
 	RunnerVersion      string                   `json:"runnerVersion,omitempty"`
 	LastSeenAt         *int64                   `json:"lastSeenAt,omitempty"`
 	LatencyMs          int64                    `json:"latencyMs,omitempty"`
+	Spool              *RunnerSpoolView         `json:"spool,omitempty"`
 	UpdatedAt          int64                    `json:"updatedAt"`
 }
 
@@ -470,6 +481,7 @@ type TaskSummary struct {
 type ListTasksResponse struct {
 	Tasks         []TaskSummary  `json:"tasks"`
 	ProjectCounts map[string]int `json:"projectCounts,omitempty"`
+	MachineCounts map[string]int `json:"machineCounts,omitempty"`
 	TotalCount    int            `json:"totalCount,omitempty"`
 }
 
@@ -745,7 +757,7 @@ type WorkerStreamResponse struct {
 	Events                 []EventRecord      `json:"events"`
 }
 
-// TaskSource is a file, link, or nmem reference attached to a session's Sources card.
+// TaskSource is a file, link, or context anchor attached to a session's Sources card.
 type TaskSource struct {
 	SourceID  string         `json:"sourceId"`
 	TaskID    string         `json:"taskId"`

@@ -3,9 +3,17 @@ import type {
   ListDirsResponse, MachineView, NetworkSettingsView, ProjectPartKind, ProjectPartView, ProjectView,
 } from '../generated/protocol';
 
+import { ApiError } from '../lib/api';
+import { absoluteBrowsePath, activeBrowseRoot, browseRoots } from '../lib/browseRoots';
+
 const home = '/home/orbit';
 const tree: Record<string, string[]> = {
-  '/': ['home'],
+  '/': ['home', 'data', 'shared'],
+  '/data': ['repos', 'samples'],
+  '/data/repos': ['demo', 'archive'],
+  '/data/repos/demo': ['docs', 'src'],
+  '/shared': ['writing'],
+  '/shared/writing': ['drafts', 'notes'],
   '/home': ['orbit'],
   [home]: ['Documents', 'Projects', 'Studio'],
   [home + '/Documents']: ['Field Notes', 'Readings'],
@@ -14,12 +22,22 @@ const tree: Record<string, string[]> = {
   [home + '/Studio']: ['Color', 'Photography'],
 };
 
-export function listDirs(machineId: string, value = '~'): ListDirsResponse {
-  const path = value.replace(/^~(?=\/|$)/, home).replace(/\/+$/, '') || '/';
-  const parentPath = path === '/' ? undefined : path.slice(0, path.lastIndexOf('/')) || '/';
-  if (!tree[path] && !tree[parentPath!]?.includes(path.split('/').pop()!)) throw new Error('目录不存在');
+export function listDirs(machine: MachineView, value?: string): ListDirsResponse {
+  if (machine.status !== 'online') throw new ApiError(503, 'ERR_MACHINE_OFFLINE', 'Machine offline');
+  const { machineId } = machine;
+  // This restricted worker has a local AllowedBrowseRoots override.
+  const allowed = machineId === 'worker-node' ? ['/data'] : machine.allowedRoots;
+  const roots = browseRoots(allowed, home, false);
+  const within = (path: string) => !!activeBrowseRoot(roots, path, home, false);
+  const path = absoluteBrowsePath(value || (within(home) ? '~' : roots[0]), home, false);
+  if (!within(path)) throw new ApiError(403, 'ERR_PATH_OUTSIDE_ROOT', 'Outside allowed roots');
+  const parent = path.slice(0, path.lastIndexOf('/')) || '/';
+  const parentPath = path !== parent && within(parent) ? parent : undefined;
+  if (!tree[path] && !tree[parent]?.includes(path.split('/').pop()!)) {
+    throw new ApiError(404, 'ERR_DIR_NOT_FOUND', 'Directory not found');
+  }
   const entries = (tree[path] ?? []).map((name): DirEntryView => {
-    const isGitRepo = path === home + '/Projects';
+    const isGitRepo = path === home + '/Projects' || path === '/data/repos';
     return { name, path: (path === '/' ? '' : path) + '/' + name, isGitRepo, branch: isGitRepo ? 'main' : undefined };
   });
   return { path, machineId, homePath: home, parentPath, entries };
@@ -53,9 +71,21 @@ export function previewWorkspace(now: number, pureHub = false) {
     };
   }
   const machines = [
-    machine('hub-node', { transportMode: pureHub ? 'remote_ws' : 'local_ws', latencyMs: 2, source: 'yaml' }),
-    machine('mac-node', { os: 'darwin', sshAlias: 'mac-node', latencyMs: 24 }),
-    machine('aux-node', { status: 'offline', source: 'yaml', lastSeenAt: now - 7_200_000 }),
+    machine('hub-node', {
+      transportMode: pureHub ? 'remote_ws' : 'local_ws', latencyMs: 2, source: 'yaml', allowedRoots: ['~', '/data'],
+      spool: { machineId: 'hub-node', connected: true, sampledAt: now, outboxPending: 0, busSpoolPending: 0, uncertainApprovalCount: 0 },
+    }),
+    machine('mac-node', {
+      os: 'darwin', sshAlias: 'mac-node', latencyMs: 24, allowedRoots: [],
+      spool: { machineId: 'mac-node', connected: true, sampledAt: now, outboxPending: 3, busSpoolPending: 2, uncertainApprovalCount: 0 },
+    }),
+    machine('aux-node', {
+      status: 'offline', source: 'yaml', lastSeenAt: now - 7_200_000,
+      spool: { machineId: 'aux-node', connected: false, sampledAt: now - 7_200_000, outboxPending: 1, uncertainApprovalCount: 1 },
+    }),
+    machine('worker-node', {
+      role: 'worker', latencyMs: 38, allowedRoots: ['/data'], agents: [], adapters: [], agentQuotas: [],
+    }),
     machine('deploy-vps', { role: 'worker', transportMode: 'ssh_outbound', sshAlias: 'deploy-vps',
       source: 'yaml', status: 'offline', agents: [], adapters: [], agentQuotas: [], lastSeenAt: now - 900_000 }),
   ];
@@ -106,7 +136,7 @@ export function previewWorkspace(now: number, pureHub = false) {
   };
   const boot: BootstrapResponse = {
     projects, machines, workspaceName: network.workspaceName, snapshotSeq: 200, activeTasks: [], openInboxItems: [],
-    setup: { ...network, needsOnboarding: false, readyAgents: 6, onlineMachines: 2, currentMachineId: 'hub-node' },
+    setup: { ...network, needsOnboarding: false, readyAgents: 6, onlineMachines: 3, currentMachineId: 'hub-node' },
     paThreads: [], paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: now },
   };
   const fleet: FleetUpdateStatusResponse = {

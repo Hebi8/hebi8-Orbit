@@ -366,6 +366,21 @@ END;
 	)
 }
 
+func taskSourcesTableDDL(table string) string {
+	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  source_id   TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL,
+  project_id  TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN (%s)),
+  label       TEXT NOT NULL,
+  uri_or_ref  TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id)
+);`, table, protocol.SQLInClause(protocol.AllTaskSourceKinds))
+}
+
+const taskSourcesIndexDDL = `CREATE INDEX IF NOT EXISTS idx_task_sources_task ON task_sources(task_id, created_at ASC);`
+
 // BuildMigrationV2DDL constructs the Phase 1 additive schema tables and indexes
 // using internal/protocol enum sets as the single source of truth.
 func BuildMigrationV2DDL() string {
@@ -394,18 +409,8 @@ CREATE TABLE IF NOT EXISTS pa_messages (
 
 CREATE INDEX IF NOT EXISTS idx_pa_messages_thread ON pa_messages(pa_thread_id, created_at ASC);
 
-CREATE TABLE IF NOT EXISTS task_sources (
-  source_id   TEXT PRIMARY KEY,
-  task_id     TEXT NOT NULL,
-  project_id  TEXT NOT NULL,
-  kind        TEXT NOT NULL CHECK (kind IN (%s)),
-  label       TEXT NOT NULL,
-  uri_or_ref  TEXT NOT NULL,
-  created_at  INTEGER NOT NULL,
-  FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_task_sources_task ON task_sources(task_id, created_at ASC);
+%s
+%s
 
 CREATE TABLE IF NOT EXISTS board_messages (
   seq            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -442,7 +447,8 @@ CREATE INDEX IF NOT EXISTS idx_board_members_task ON board_members(task_id, upda
 `,
 		protocol.SQLInClause(protocol.AllPAThreadStatuses),
 		protocol.SQLInClause(protocol.AllPAMessageRoles),
-		protocol.SQLInClause(protocol.AllTaskSourceKinds),
+		taskSourcesTableDDL("task_sources"),
+		taskSourcesIndexDDL,
 		protocol.SQLInClause(protocol.AllBoardMessageStatuses),
 		protocol.SQLInClause(protocol.AllBoardMemberStates),
 	)

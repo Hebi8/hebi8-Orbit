@@ -13,6 +13,8 @@ import type {
 } from '../generated/protocol';
 import { ArtIcon, DiffIcon, SwarmIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
+import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
+import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
 import { useDelivery } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
@@ -65,8 +67,8 @@ function nativeMemberMark(m: BoardMemberCursor): SessionMark {
 }
 
 function SourceIcon({ kind }: { kind: TaskSourceKind }) {
-  if (kind === 'link') return <Link2 size={12.5} strokeWidth={1.6} className="faint" />;
-  if (kind === 'nmem') return <Brain size={12.5} strokeWidth={1.6} className="faint" />;
+  if (kind === 'link' || kind === 'h8c') return <Link2 size={12.5} strokeWidth={1.6} className="faint" />;
+  if (kind === 'nmem' || kind === 'h8s') return <Brain size={12.5} strokeWidth={1.6} className="faint" />;
   return <FileText size={12.5} strokeWidth={1.6} className="faint" />;
 }
 
@@ -144,7 +146,7 @@ export function RightCard({
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(readCollapsedMap);
   const resting = useResting();
   const [adding, setAdding] = useState(false);
-  const [kind, setKind] = useState<TaskSourceKind>('link');
+  const [kind, setKind] = useState<WritableSourceKind>('link');
   const [label, setLabel] = useState('');
   const [uri, setUri] = useState('');
   const ime = useImeGuard();
@@ -385,15 +387,19 @@ export function RightCard({
             ) : (
               <span className="ell grow">{s.label}</span>
             )}
-            <button
-              type="button"
-              className="ib hov"
-              title="移除"
-              disabled={resting || delSrc.isPending}
-              onClick={() => delSrc.mutate(s.sourceId)}
-            >
-              <X size={12} strokeWidth={1.6} />
-            </button>
+            <SourceCopy source={s} />
+            {s.kind !== 'nmem' && !resting && (
+              <button
+                type="button"
+                className="ib hov"
+                title="移除"
+                aria-label={'移除 ' + s.label}
+                disabled={delSrc.isPending}
+                onClick={() => delSrc.mutate(s.sourceId)}
+              >
+                <X size={12} strokeWidth={1.6} />
+              </button>
+            )}
           </div>
         ))}
 
@@ -402,14 +408,10 @@ export function RightCard({
             className="srcform"
             onSubmit={(e) => {
               e.preventDefault();
-              if (uri.trim()) addSrc.mutate();
+              if (validTaskSource(kind, uri) && !addSrc.isPending) addSrc.mutate();
             }}
           >
-            <select className="field" value={kind} onChange={(e) => setKind(e.target.value as TaskSourceKind)}>
-              <option value="link">链接</option>
-              <option value="file">文件</option>
-              <option value="nmem">nmem 记忆</option>
-            </select>
+            <SourceKindMenu kind={kind} onChange={setKind} />
             <input
               className="field"
               placeholder="标题（可选）"
@@ -423,7 +425,8 @@ export function RightCard({
             />
             <input
               className="field"
-              placeholder={kind === 'link' ? 'https://…' : kind === 'file' ? '仓库内路径' : 'nmem 引用'}
+              aria-label="来源引用"
+              placeholder={sourcePlaceholder(kind)}
               value={uri}
               onChange={(e) => setUri(e.target.value)}
               {...ime.compositionProps}
@@ -437,7 +440,7 @@ export function RightCard({
               <button type="button" className="btn ghost sm" onClick={() => setAdding(false)}>
                 取消
               </button>
-              <button type="submit" className="btn pri sm" disabled={!uri.trim() || addSrc.isPending}>
+              <button type="submit" className="btn pri sm" disabled={!validTaskSource(kind, uri) || addSrc.isPending}>
                 添加
               </button>
             </div>

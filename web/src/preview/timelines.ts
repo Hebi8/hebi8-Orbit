@@ -64,6 +64,11 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   }
 
   const parent = addTask(mainId, 'orbit', '个人 ADE 视觉与无感漫游', '切换网络时，让我能接着读刚才的内容。', 'in_review', 3);
+  parent.sources = [
+    { sourceId: 'decision', projectId: 'orbit', taskId: mainId, kind: 'h8s', label: '漫游时保留已读内容', uriOrRef: 'note://roaming', createdAt: now - 420_000 },
+    { sourceId: 'transcript', projectId: 'orbit', taskId: mainId, kind: 'h8c', label: '双栏对齐讨论', uriOrRef: 'h8c://mac-node/agent:orbit:layout#id42', createdAt: now - 390_000 },
+    { sourceId: 'legacy', projectId: 'orbit', taskId: mainId, kind: 'nmem', label: '早期设计笔记', uriOrRef: 'nmem://mem/design', createdAt: now - 360_000 },
+  ];
   const first = turn(parent, parent.task.goal,
     '我把连接状态移到了右侧的轨道环。连接变慢时，外圈会变成虚线，正文、批注和已打开的图片仍留在原处。');
   const cache = addTask('cache', 'orbit', 'Blob 不可变本地缓存', '验证媒体在弱网下的表现。', 'done', 5);
@@ -161,11 +166,21 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         ...delivery, deliveryId: attempt.outputDeliveryId, projectId: project, taskId: id, attemptId: attempt.attemptId,
         kind: 'ryugi_artifact', summary: title, sourceMachineId: attempt.machineId, createdAt: tl.task.updatedAt,
         repoIdentity: project, headSha: '', baseSha: '', gitRef: '',
-        manifest: { filesChanged: 0, insertions: 0, deletions: 0, blobs: [blobs[3]] },
+        manifest: { filesChanged: 0, insertions: 0, deletions: 0, blobs: [blobs[3], blobs[4]] },
       });
     }
     if (id === 'archive') tl.task.archivedAt = now - 1_800_000;
   }
+
+  const survey = addTask('survey', 'atlas', '潮位采样复核', '比对海图与采样结果。', 'done', 2600);
+  turn(survey, survey.task.goal, '采样结果已整理。', { machineId: 'mac-node' });
+  turn(survey, '再核对一次。', '复核完成。', { machineId: 'hub-node' });
+  survey.task.archivedAt = now - 7_200_000;
+  const log = addTask('daybook', 'notes', '海岸日记', '整理日记。', 'done', 3100);
+  turn(log, log.task.goal, '日记已整理。', { machineId: 'retired-node' });
+  log.task.archivedAt = now - 86_400_000;
+  const draft = addTask('outline', 'notes', '观测提纲', '整理观测提纲。', 'done', 4600);
+  draft.task.archivedAt = now - 172_800_000;
 
   const pa = addTask('hebi8', '_pa', 'Hebi8 主对话', '今天可以从哪里接着做？', 'in_review', 2);
   turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。');

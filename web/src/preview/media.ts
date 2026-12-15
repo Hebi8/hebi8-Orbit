@@ -67,6 +67,7 @@ export const media = [
   { path: 'lunar-study.html', sha256: 'c4744b5bb590cff75c12ee63e421bd76317f1e7b93f7236bab2029f5e4e00e32', content: new Blob([board], { type: 'text/html' }) },
   { path: 'roaming-notes.md', sha256: 'd8b6d61a4b90cc93340e2d544ea62718c75effdfdc54c78d063771900fb06d6c', content: new Blob([notes], { type: 'text/markdown' }) },
   { path: 'lunar-swatches.png', sha256: 'd8f21d27972a65216ca3fae4d90df4f0b7f6c16bb3bf58cde41df20c8c1071a0', content: new Blob([swatches], { type: 'image/png' }) },
+  { path: 'studies/palette-notes.md', sha256: '00517d1ad997526de037ad7cf461ce3fae6aa2fef756fd546ee6bbe2ec9a6740', content: new Blob(['# 晨昏色板\n\n低潮时的海面偏灰蓝，日出后保留一点暖色作为标记。'], { type: 'text/markdown' }) },
 ];
 
 export const blobs: BlobManifestItem[] = media.map(({ path, sha256, content }) => ({ path, sha256, size: content.size }));

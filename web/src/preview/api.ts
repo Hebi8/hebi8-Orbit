@@ -1,5 +1,6 @@
-import type { BoardMessage, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
-import { api } from '../lib/api';
+import type { BoardMessage, CreateTaskSourceInput, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
+import { api, ApiError } from '../lib/api';
+import { validTaskSource } from '../lib/taskSources';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { saveBlob } from '../lib/blobCache';
 import { diffFile, diffText } from './diff';
@@ -34,18 +35,37 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
 
   function filterTasks(opts: TaskFilters = {}) {
-    const byProject: Record<string, number> = {};
-    let tasks = allTasks().filter((t) => {
-      if (opts.archived !== 'all' && !!t.archivedAt !== (opts.archived === 'only')) return false;
+    const projectCounts: Record<string, number> = {};
+    const machineCounts: Record<string, number> = {};
+    const latestMachine = (t: TaskSummary) => timelines.get(t.taskId)!.attempts.at(-1)?.machineId;
+    const all = allTasks().filter((t) => t.projectId !== opts.excludeProject &&
+      (opts.archived === 'all' || !!t.archivedAt === (opts.archived === 'only')));
+    const archived = all.filter((t) => t.archivedAt && !t.parentTaskId);
+    for (const t of archived) {
+      projectCounts[t.projectId] = (projectCounts[t.projectId] ?? 0) + 1;
+      const mid = latestMachine(t);
+      if (mid) machineCounts[mid] = (machineCounts[mid] ?? 0) + 1;
+    }
+    const query = opts.q?.trim().toLowerCase();
+    const tasks = all.filter((t) => {
       if (opts.topLevelOnly && t.parentTaskId) return false;
-      if (opts.excludeProject === t.projectId) return false;
-      return !opts.q || (t.title + t.goal).toLowerCase().includes(opts.q.toLowerCase());
+      if (opts.projectId && opts.projectId !== t.projectId) return false;
+      if (opts.machineId && latestMachine(t) !== opts.machineId) return false;
+      return !query || [t.title, t.goal, t.projectId, getProject(t.projectId).displayName]
+        .some((value) => value.toLowerCase().includes(query));
     });
-    for (const t of tasks) byProject[t.projectId] = (byProject[t.projectId] ?? 0) + 1;
-    if (opts.projectId) tasks = tasks.filter((t) => t.projectId === opts.projectId);
-    tasks.sort((a, b) => opts.sort === 'title' ? a.title.localeCompare(b.title)
-      : opts.sort === 'archived_at' ? b.archivedAt! - a.archivedAt! : b.updatedAt - a.updatedAt);
-    return structuredClone({ tasks: tasks.slice(0, opts.limit), projectCounts: byProject, totalCount: tasks.length });
+    const sort = opts.sort ?? (opts.archived === 'only' ? 'archived_at' : 'updated_at');
+    tasks.sort((a, b) => sort === 'title' ? a.title.localeCompare(b.title)
+      : sort === 'archived_at' ? (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt) : b.updatedAt - a.updatedAt);
+    const meta = opts.archived === 'only' ? { projectCounts, machineCounts, totalCount: archived.length } : {};
+    return structuredClone({ tasks: tasks.slice(0, Math.min(200, opts.limit ?? 80)), ...meta });
+  }
+
+  function taskSource(taskId: string, projectId: string, input: CreateTaskSourceInput) {
+    const uriOrRef = input.uriOrRef.trim();
+    if (!validTaskSource(input.kind, uriOrRef)) throw new ApiError(400, 'ERR_INVALID_INPUT', '来源引用无效');
+    return { taskId, projectId, sourceId: `source-${++nextId}`, createdAt: now,
+      kind: input.kind, label: input.label.trim() || uriOrRef, uriOrRef };
   }
 
   function archive(id: string, value: boolean) {
@@ -61,14 +81,14 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     tl.task.updatedAt = now;
   }
 
-  function send(id: string, body: string) {
+  function send(id: string, body: string, machineId?: string) {
     const tl = timelines.get(id)!;
     if (id === mainId && checkpoint) locked = true;
     if (id === pa.task.taskId) {
       pendingTurns++;
       unreadCount = 0;
     }
-    const attempt = turn(tl, body, '已记录在当前预览会话中。可以继续查看上面的交付和批注。');
+    const attempt = turn(tl, body, '已记录在当前预览会话中。可以继续查看上面的交付和批注。', machineId ? { machineId } : {});
     finish(tl);
     return structuredClone({ task: tl.task, attempt, dispatched: true });
   }
@@ -126,12 +146,14 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async createTask(projectId, req) {
       const taskId = `draft-${++nextId}`;
+      const sources = (req.sources ?? []).map((s) => taskSource(taskId, projectId, s));
       const tl = addTask(taskId, projectId, req.title || req.goal.slice(0, 32), req.goal, 'done');
       tl.task.preferredAdapter = req.adapter ?? 'agy';
       tl.runtimeConfig = req.config;
-      return { ...send(taskId, req.goal), created: true };
+      tl.sources = sources;
+      return { ...send(taskId, req.goal, req.machineId), sources: structuredClone(sources), created: true };
     },
-    async followup(id, req) { return { ...send(id, req.message), mode: req.mode ?? 'queue' }; },
+    async followup(id, req) { return { ...send(id, req.message, req.machineId), mode: req.mode ?? 'queue' }; },
     async retryTask(id) { return send(id, timelines.get(id)!.task.goal); },
     async cancelTask(taskId) {
       const tl = timelines.get(taskId)!;
@@ -159,21 +181,24 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async addSource(taskId, source) {
       const tl = timelines.get(taskId)!;
-      const item = { ...source, taskId, projectId: tl.task.projectId, sourceId: `source-${++nextId}`, createdAt: now };
+      const item = taskSource(taskId, tl.task.projectId, source);
       tl.sources.push(item);
-      return item;
+      return structuredClone(item);
     },
     async deleteSource(id, sourceId) {
       const tl = timelines.get(id)!;
+      if (tl.sources.some((s) => s.sourceId === sourceId && s.kind === 'nmem')) {
+        throw new ApiError(409, 'ERR_SOURCE_READ_ONLY', '历史引用只读');
+      }
       tl.sources = tl.sources.filter((s) => s.sourceId !== sourceId);
       return { deleted: true };
     },
 
     async listGlobalArtifacts() {
-      return collectSessionArtifacts(parent).map((a) => ({
-        ...a, projectId: 'orbit', projectName: getProject('orbit').displayName, taskId: mainId,
-        taskTitle: parent.task.title, updatedAt: a.createdAt,
-      }));
+      return Array.from(timelines.values()).flatMap((tl) => collectSessionArtifacts(tl).map((a) => ({
+        ...a, projectId: tl.task.projectId, projectName: getProject(tl.task.projectId).displayName,
+        taskId: tl.task.taskId, taskTitle: tl.task.title, updatedAt: a.createdAt,
+      }))).sort((a, b) => b.updatedAt - a.updatedAt);
     },
     async fetchBlob(sha) {
       const blob = mediaByHash.get(sha);
@@ -186,8 +211,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async getDelivery(id) {
       if (id === 'swatches') {
-        return { delivery: timelines.get('palette')!.deliveries[0], ryugiBindings: [], annotations: [],
-          diffFiles: [], project: getProject('notes') };
+        const palette = timelines.get('palette')!;
+        return structuredClone({ delivery: palette.deliveries[0], ryugiBindings: [], annotations: palette.annotations,
+          diffFiles: [], project: getProject('notes') });
       }
       return structuredClone({
         delivery, ryugiBindings: [], annotations: parent.annotations, diffFiles: [diffFile], project: getProject('orbit'),
@@ -200,19 +226,21 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async completeDeliveryReview() { return review(true); },
     async reopenDeliveryReview() { return review(false); },
     async createAnnotation(deliveryId, req) {
-      const annotation = { ...req, source: req.source ?? 'diff_drawer', annotationId: `note-${++nextId}`, deliveryId, projectId: 'orbit',
-        taskId: mainId, status: 'open' as const, createdAt: now };
-      parent.annotations.push(annotation);
+      const tl = Array.from(timelines.values()).find((t) => t.task.latestDeliveryId === deliveryId)!;
+      const annotation = { ...req, source: req.source ?? 'diff_drawer', annotationId: `note-${++nextId}`, deliveryId,
+        projectId: tl.task.projectId, taskId: tl.task.taskId, status: 'open' as const, createdAt: now };
+      tl.annotations.push(annotation);
       return { annotation, created: true };
     },
     async deleteAnnotation(annotationId) {
-      parent.annotations = parent.annotations.filter((a) => a.annotationId !== annotationId);
-      return { annotationId, taskId: mainId, deliveryId: delivery.deliveryId, deleted: true };
+      const tl = Array.from(timelines.values()).find((t) => t.annotations.some((a) => a.annotationId === annotationId))!;
+      tl.annotations = tl.annotations.filter((a) => a.annotationId !== annotationId);
+      return { annotationId, taskId: tl.task.taskId, deliveryId: tl.task.latestDeliveryId!, deleted: true };
     },
     async dispatchAnnotations(taskId, req) {
       const { attempt } = send(taskId, req.message || '请按批注修改');
       attempt.triggerKind = 'annotation_batch';
-      for (const a of parent.annotations.filter((a) => req.annotationIds.includes(a.annotationId))) {
+      for (const a of timelines.get(taskId)!.annotations.filter((a) => req.annotationIds.includes(a.annotationId))) {
         a.status = 'queued';
         a.triggeredAttemptId = attempt.attemptId;
       }
@@ -248,7 +276,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         activeTasks: boot.activeTasks, blockedTasks: [], recentDeliveries: [delivery], recentEvents: [] };
     },
 
-    async listMachineDirs(id, path) { return listDirs(id, path); },
+    async listMachineDirs(id, path) { return listDirs(getMachine(id), path); },
     async getMachineSSHCandidates(m) {
       return { localConfigAvailable: true, recommended: m.machineId, allHosts: ['mac-node', 'aux-node'],
         candidates: [{ alias: m.machineId, hostName: '192.0.2.18', score: 100, reachable: true, latencyMs: 24 }] };

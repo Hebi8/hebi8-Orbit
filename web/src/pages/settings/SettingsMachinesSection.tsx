@@ -7,6 +7,8 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { RunnerSpool } from '../../components/RunnerSpool';
+import { useVisibleMachines } from '../../hooks/queries';
 import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { AgentList, agentDisplayName } from '../../components/AgentList';
@@ -33,7 +35,7 @@ export interface SettingsMachinesSectionProps {
 
 export function SettingsMachinesSection({
   hubHost,
-  machines,
+  machines: initialMachines,
   actualHubMachineId,
   effectiveLocalId,
   expandedMachine,
@@ -42,6 +44,7 @@ export function SettingsMachinesSection({
   onOpenPair,
   onRefreshAll,
 }: SettingsMachinesSectionProps) {
+  const machines = useVisibleMachines(initialMachines);
   const [aliasEdits, setAliasEdits] = useState<Record<string, string>>({});
   const [sshAliasEdits, setSshAliasEdits] = useState<Record<string, string>>({});
   const [rootDrafts, setRootDrafts] = useState<Record<string, string>>({});
@@ -248,6 +251,7 @@ export function SettingsMachinesSection({
                   </div>
                 </div>
 
+                <RunnerSpool machine={m} />
                 {expanded && (
                   <div className="set-mach-body">
                     {isWorker && (

@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { ArrowUp, Check, ChevronRight, GitBranch, Pencil, X } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
-import type { DirEntryView, MachineView, ProjectPartKind } from '../generated/protocol';
+import type { BootstrapResponse, DirEntryView, ListDirsResponse, MachineView, ProjectPartKind } from '../generated/protocol';
 import { ApiError, api, errMsg } from '../lib/api';
+import { activeBrowseRoot, browseRoots, candidateBrowseRoot } from '../lib/browseRoots';
+import { paths } from '../lib/router';
+import { selectOrbitPhase, useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { cleanMachineName } from '../lib/format';
 import { createImeGuardController, useImeGuard } from '../lib/ime';
 import { DeviceRoleIcon } from './DeviceRoleIcon';
@@ -13,6 +17,13 @@ export interface CodexDirSelection {
   isGit: boolean;
   branch?: string;
   entryName?: string;
+}
+
+interface OutsideRoot {
+  machineId: string;
+  rawPath: string;
+  code: 'ERR_PATH_OUTSIDE_ROOT';
+  localLimit: boolean;
 }
 
 interface CrumbItem {
@@ -41,46 +52,27 @@ function formatBrowseError(err: unknown): string {
 }
 
 function formatDisplayPath(fullPath: string, homePath: string): string {
-  if (!fullPath) return '~';
-  if (homePath) {
-    const cleanHome = homePath.replace(/\/+$/, '');
-    if (fullPath === cleanHome) return '~';
-    if (fullPath.startsWith(`${cleanHome}/`)) {
-      return `~${fullPath.slice(cleanHome.length)}`;
-    }
+  const windows = /^[a-z]:[\\/]|^\\\\/i.test(fullPath);
+  const path = windows ? fullPath.replaceAll('\\', '/') : fullPath;
+  const home = (windows ? homePath.replaceAll('\\', '/') : homePath).replace(/\/+$/, '');
+  const prefix = path.slice(0, home.length);
+  if (home && (windows ? prefix.toLowerCase() === home.toLowerCase() : prefix === home)) {
+    const rest = path.slice(home.length);
+    if (!rest || rest.startsWith('/')) return '~' + rest;
   }
-  return fullPath;
+  return path;
 }
 
 function buildBreadcrumbs(curPath: string, homePath: string): CrumbItem[] {
-  if (!curPath) return [{ label: '~', path: '~' }];
-  const cleanCur = curPath.length > 1 ? curPath.replace(/\/+$/, '') : curPath;
-  const cleanHome = homePath ? homePath.replace(/\/+$/, '') : '';
-
-  if (cleanHome && (cleanCur === cleanHome || cleanCur.startsWith(`${cleanHome}/`))) {
-    const out: CrumbItem[] = [{ label: '~', path: cleanHome }];
-    const rel = cleanCur.slice(cleanHome.length).replace(/^\/+/, '');
-    if (rel) {
-      let acc = cleanHome;
-      for (const seg of rel.split('/').filter(Boolean)) {
-        acc = `${acc}/${seg}`;
-        out.push({ label: seg, path: acc });
-      }
-    }
-    return out;
+  const path = formatDisplayPath(curPath, homePath);
+  const root = path.match(/^(?:~|[a-z]:\/|\/\/[^/]+\/[^/]+|\/)/i)![0];
+  const crumbs = [{ label: root, path: root }];
+  let target = root;
+  for (const segment of path.slice(root.length).split('/').filter(Boolean)) {
+    target = target.replace(/\/$/, '') + '/' + segment;
+    crumbs.push({ label: segment, path: target });
   }
-
-  if (cleanCur === '/') return [{ label: '/', path: '/' }];
-  if (cleanCur.startsWith('/')) {
-    const out: CrumbItem[] = [{ label: '/', path: '/' }];
-    let acc = '';
-    for (const seg of cleanCur.slice(1).split('/').filter(Boolean)) {
-      acc = `${acc}/${seg}`;
-      out.push({ label: seg, path: acc });
-    }
-    return out;
-  }
-  return [{ label: cleanCur, path: cleanCur }];
+  return crumbs;
 }
 
 /**
@@ -125,6 +117,10 @@ export function CodexDirBrowser({
     [machines],
   );
 
+  const qc = useQueryClient();
+  const resting = useResting();
+  const [denied, setDenied] = useState<OutsideRoot | null>(null);
+  const [authorizing, setAuthorizing] = useState(false);
   const [curPath, setCurPath] = useState('');
   const [homePath, setHomePath] = useState('');
   const [parentPath, setParentPath] = useState('');
@@ -148,79 +144,90 @@ export function CodexDirBrowser({
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const lastClickRef = useRef<{ path: string; at: number }>({ path: '', at: 0 });
   const lastEnteredRef = useRef<{ path: string; at: number }>({ path: '', at: 0 });
-  const appliedInitRef = useRef<string | null>(null);
   const ime = useImeGuard();
+
+  const machine = eligible.find((m) => m.machineId === machineId);
+  const windows = machine?.os === 'windows' || /^[a-z]:[\\/]|^\\\\/i.test(homePath);
+  const roots = browseRoots(machine?.allowedRoots, homePath, windows);
+  const activeRoot = activeBrowseRoot(roots, curPath, homePath, windows);
+  const candidate = denied ? candidateBrowseRoot(denied.rawPath, homePath, windows) : '';
+
+  const cancelPending = useCallback(() => {
+    reqSeqRef.current++;
+    validateSeqRef.current++;
+    setLoading(false);
+    setValidating(false);
+    setAuthorizing(false);
+    setDenied(null);
+    setError('');
+  }, []);
+
+  useLayoutEffect(() => () => {
+    reqSeqRef.current++;
+    validateSeqRef.current++;
+  }, [machineId, initialPath]);
+
+  const showListing = useCallback((res: ListDirsResponse, isGit = false, branch?: string) => {
+    setCurPath(res.path);
+    setHomePath(res.homePath);
+    setParentPath(res.parentPath ?? '');
+    setCurIsGit(isGit);
+    setCurBranch(branch);
+    setEntries(res.entries);
+    setFocusIdx(-1);
+    setEditingPath(false);
+    setPathDraft(formatDisplayPath(res.path, res.homePath));
+    setLoadedMachineId(res.machineId);
+    lastClickRef.current = { path: '', at: 0 };
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, []);
+
+  const reportFailure = useCallback((mid: string, rawPath: string, e: unknown, localLimit = false) => {
+    if (rawPath && e instanceof ApiError && e.code === 'ERR_PATH_OUTSIDE_ROOT') {
+      setDenied({ machineId: mid, rawPath, code: e.code, localLimit });
+      setPathDraft(rawPath);
+      setEditingPath(true);
+    } else {
+      setError(formatBrowseError(e));
+    }
+  }, []);
 
   const loadDir = useCallback(
     async (
       mid: string,
       targetPath?: string,
-      opts?: { knownIsGit?: boolean; knownBranch?: string; fromManualEdit?: boolean; fallbackToHome?: boolean },
-    ): Promise<boolean> => {
-      if (!mid) return false;
-      const seq = ++reqSeqRef.current;
-      validateSeqRef.current += 1;
-      setValidating(false);
+      opts?: { knownIsGit?: boolean; knownBranch?: string; initial?: boolean; afterGrant?: boolean },
+    ) => {
+      if (!mid) return;
+      cancelPending();
+      const seq = reqSeqRef.current;
+      const current = () => seq === reqSeqRef.current && activeMachineRef.current === mid;
       setLoading(true);
-      setError('');
       try {
         const res = await api.listMachineDirs(mid, targetPath);
-        if (seq !== reqSeqRef.current || activeMachineRef.current !== mid) return false;
-        setCurPath(res.path);
-        setHomePath(res.homePath || '');
-        setParentPath(res.parentPath ?? '');
-        setCurIsGit(Boolean(opts?.knownIsGit));
-        setCurBranch(opts?.knownBranch);
-        setEntries(res.entries ?? []);
-        setFocusIdx(-1);
-        setEditingPath(false);
-        setPathDraft(formatDisplayPath(res.path, res.homePath || ''));
-        setLoadedMachineId(mid);
-        lastClickRef.current = { path: '', at: 0 };
-        return true;
+        if (current()) showListing(res, opts?.knownIsGit, opts?.knownBranch);
       } catch (e) {
-        if (seq !== reqSeqRef.current || activeMachineRef.current !== mid) return false;
-        const msg = formatBrowseError(e);
-        if (opts?.fallbackToHome && targetPath) {
-          // If an initialPath no longer exists, load default home/root while keeping the error visible.
+        if (!current()) return;
+        // A missing initial directory can fall back to the default. Keep denied paths editable.
+        if (opts?.initial && !(e instanceof ApiError && e.code === 'ERR_PATH_OUTSIDE_ROOT')) {
           try {
             const fallback = await api.listMachineDirs(mid);
-            if (seq !== reqSeqRef.current || activeMachineRef.current !== mid) return false;
-            setCurPath(fallback.path);
-            setHomePath(fallback.homePath || '');
-            setParentPath(fallback.parentPath ?? '');
-            setCurIsGit(false);
-            setCurBranch(undefined);
-            setEntries(fallback.entries ?? []);
-            setFocusIdx(-1);
-            setPathDraft(formatDisplayPath(fallback.path, fallback.homePath || ''));
-            setLoadedMachineId(mid);
-            setError(msg);
-            return false;
+            if (!current()) return;
+            showListing(fallback);
           } catch {
-            // fall through to primary error
+            if (!current()) return;
           }
         }
-        setError(msg);
-        if (opts?.fromManualEdit) {
-          setEditingPath(true);
-        }
-        return false;
+        reportFailure(mid, targetPath ?? '', e, opts?.afterGrant);
       } finally {
-        if (seq === reqSeqRef.current && activeMachineRef.current === mid) {
-          setLoading(false);
-        }
+        if (current()) setLoading(false);
       }
     },
-    [],
+    [cancelPending, reportFailure, showListing],
   );
 
-  // Load default home (~ / allowed root) or initialPath when machine changes
   useEffect(() => {
     if (!machineId) return;
-    reqSeqRef.current += 1;
-    validateSeqRef.current += 1;
-    setValidating(false);
     setCurPath('');
     setHomePath('');
     setParentPath('');
@@ -230,27 +237,52 @@ export function CodexDirBrowser({
     setFocusIdx(-1);
     setEditingPath(false);
     setLoadedMachineId('');
-    setError('');
-    const initKey = `${machineId}::${initialPath ?? ''}`;
-    const shouldUseInitial =
-      !!initialPath &&
-      machineId === initialMachineRef.current &&
-      appliedInitRef.current !== initKey;
-    if (shouldUseInitial) {
-      appliedInitRef.current = initKey;
-      void loadDir(machineId, initialPath, { fallbackToHome: true });
+    lastEnteredRef.current = { path: '', at: 0 };
+    if (machineId !== initialMachineRef.current) initialMachineRef.current = '';
+    if (initialPath && machineId === initialMachineRef.current) {
+      void loadDir(machineId, initialPath, { initial: true });
     } else {
       void loadDir(machineId);
     }
   }, [machineId, initialPath, loadDir]);
 
+  const authorize = async () => {
+    if (!denied || !candidate || resting || authorizing || denied.localLimit) return;
+    const { machineId: mid, rawPath } = denied;
+    const seq = ++reqSeqRef.current;
+    const current = () => seq === reqSeqRef.current && activeMachineRef.current === mid;
+    setAuthorizing(true);
+    setError('');
+    try {
+      // PATCH replaces the entire list, so merge against a fresh read, never the opening snapshot.
+      const latest = (await api.listMachines()).find((m) => m.machineId === mid);
+      if (!current() || selectOrbitPhase(useWorkbenchStore.getState()) === 'umbra') return;
+      if (!latest || latest.status !== 'online') {
+        setError('目标设备当前离线，无法修改目录白名单');
+        return;
+      }
+      const allowedRoots = browseRoots(latest.allowedRoots, homePath, windows, candidate);
+      const updated = await api.updateMachine(mid, { allowedRoots });
+      if (!current()) return;
+      qc.setQueryData(['machines'], updated.machines);
+      qc.setQueryData<BootstrapResponse>(['bootstrap'], (prev) =>
+        prev && { ...prev, machines: updated.machines });
+      await loadDir(mid, rawPath, { afterGrant: true });
+    } catch (e) {
+      if (current()) setError(formatBrowseError(e));
+    } finally {
+      if (current()) setAuthorizing(false);
+    }
+  };
+
   // Focus & select path input when entering edit mode
   useEffect(() => {
     if (editingPath) {
-      requestAnimationFrame(() => {
+      const frame = requestAnimationFrame(() => {
         pathInputRef.current?.focus();
         pathInputRef.current?.select();
       });
+      return () => cancelAnimationFrame(frame);
     }
   }, [editingPath]);
 
@@ -260,9 +292,7 @@ export function CodexDirBrowser({
     const row = listRef.current?.querySelector<HTMLElement>(`[data-cdx-idx="${focusIdx}"]`);
     if (!row) return;
     row.scrollIntoView({ block: 'nearest' });
-    if (document.activeElement instanceof HTMLElement && listRef.current?.contains(document.activeElement)) {
-      row.querySelector<HTMLButtonElement>('.cdx-row-main')?.focus({ preventScroll: true });
-    }
+    row.querySelector<HTMLButtonElement>('.cdx-row-main')?.focus({ preventScroll: true });
   }, [focusIdx]);
 
   const focusedEntry = focusIdx >= 0 && focusIdx < entries.length ? entries[focusIdx] : null;
@@ -271,7 +301,7 @@ export function CodexDirBrowser({
   const effectiveBranch = focusedEntry ? focusedEntry.branch : curBranch;
   const effectiveEntryName = focusedEntry
     ? focusedEntry.name
-    : effectivePath.split('/').filter(Boolean).pop() || '';
+    : effectivePath.split(windows ? /[\\/]/ : '/').filter(Boolean).pop() || '';
 
   // Notify parent whenever canonical selection changes
   useEffect(() => {
@@ -312,93 +342,51 @@ export function CodexDirBrowser({
 
   const startEditPath = () => {
     if (!machineId || loading) return;
+    cancelPending();
     setEditingPath(true);
-    setPathDraft(formatDisplayPath(curPath, homePath));
-    setError('');
+    setPathDraft(curPath ? formatDisplayPath(curPath, homePath) : roots[0]);
   };
 
   const applyTypedPath = useCallback(async () => {
-    if (!machineId) return;
+    if (!machineId || authorizing || denied || loading || validating) return;
     const raw = pathDraft.trim();
     if (!raw) {
       setEditingPath(false);
       setError('');
       return;
     }
-    await loadDir(machineId, raw, { fromManualEdit: true });
-  }, [machineId, pathDraft, loadDir]);
+    await loadDir(machineId, raw);
+  }, [machineId, pathDraft, loadDir, authorizing, denied, loading, validating]);
 
-  const handleConfirm = useCallback(async () => {
-    if (!machineId || submitting || validating) return;
-    const targetMid = machineId;
-    setError('');
-
-    // If the user is currently editing the path bar with unapplied text, validate it against the backend first.
-    if (editingPath) {
-      const raw = pathDraft.trim();
-      if (!raw) {
-        setError('请输入有效的目录路径');
-        return;
-      }
-      const seq = ++reqSeqRef.current;
-      const vSeq = ++validateSeqRef.current;
-      setValidating(true);
-      try {
-        const res = await api.listMachineDirs(targetMid, raw);
-        // Discard stale response if user switched machines or triggered a newer directory request while validating.
-        if (seq !== reqSeqRef.current || vSeq !== validateSeqRef.current || activeMachineRef.current !== targetMid) return;
-        setCurPath(res.path);
-        setHomePath(res.homePath || '');
-        setParentPath(res.parentPath ?? '');
-        setEntries(res.entries ?? []);
-        setFocusIdx(-1);
-        setEditingPath(false);
-        setLoadedMachineId(targetMid);
-        await onConfirm({
-          machineId: targetMid,
-          absPath: res.path,
-          isGit: false,
-          entryName: res.path.split('/').filter(Boolean).pop() || '',
-        });
-      } catch (e) {
-        if (seq === reqSeqRef.current && vSeq === validateSeqRef.current && activeMachineRef.current === targetMid) {
-          setError(formatBrowseError(e));
-        }
-      } finally {
-        if (vSeq === validateSeqRef.current) {
-          setValidating(false);
-        }
-      }
+  const handleConfirm = async () => {
+    if (!machineId || submitting || validating || loading || authorizing || denied || resting) return;
+    if (!editingPath && loadedMachineId !== machineId) return;
+    const raw = editingPath ? pathDraft.trim() : effectivePath;
+    if (!raw) {
+      setError('请输入有效的目录路径');
       return;
     }
-
-    if (loadedMachineId !== targetMid || !effectivePath) return;
+    const seq = ++reqSeqRef.current;
+    const vSeq = ++validateSeqRef.current;
+    const current = () => seq === reqSeqRef.current && vSeq === validateSeqRef.current && activeMachineRef.current === machineId;
+    setError('');
+    setValidating(true);
     try {
-      await onConfirm({
-        machineId: targetMid,
-        absPath: effectivePath,
-        isGit: effectiveIsGit,
-        branch: effectiveBranch,
-        entryName: effectiveEntryName,
-      });
-    } catch (e) {
-      if (activeMachineRef.current === targetMid) {
-        setError(formatBrowseError(e));
+      if (editingPath) {
+        const res = await api.listMachineDirs(machineId, raw);
+        if (!current()) return;
+        showListing(res);
+        if (selectOrbitPhase(useWorkbenchStore.getState()) === 'umbra') return;
+        await onConfirm({ machineId, absPath: res.path, isGit: false, entryName: res.path.split(windows ? /[\\/]/ : '/').filter(Boolean).pop() });
+      } else {
+        await onConfirm({ machineId, absPath: raw, isGit: effectiveIsGit, branch: effectiveBranch, entryName: effectiveEntryName });
       }
+    } catch (e) {
+      if (current()) reportFailure(machineId, raw, e);
+    } finally {
+      if (current()) setValidating(false);
     }
-  }, [
-    machineId,
-    submitting,
-    validating,
-    editingPath,
-    pathDraft,
-    loadedMachineId,
-    effectivePath,
-    effectiveIsGit,
-    effectiveBranch,
-    effectiveEntryName,
-    onConfirm,
-  ]);
+  };
 
   // Keep latest values in refs for the keyboard listener so we never stale-close or re-bind on every keystroke.
   const entriesRef = useRef(entries);
@@ -438,8 +426,8 @@ export function CodexDirBrowser({
         if (editingPathRef.current) {
           e.preventDefault();
           e.stopPropagation();
+          cancelPending();
           setEditingPath(false);
-          setError('');
           return;
         }
         if (cancelRef.current) {
@@ -512,15 +500,16 @@ export function CodexDirBrowser({
       window.removeEventListener('input', onInput, true);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [keyboardActive]);
+  }, [keyboardActive, cancelPending]);
 
   if (eligible.length === 0) {
     return <div className="muted">当前没有在线的设备，请先启动或连接一台设备。</div>;
   }
 
-  const crumbs = buildBreadcrumbs(curPath, homePath);
-  const displayTarget = formatDisplayPath(effectivePath, homePath);
+  const crumbs = curPath ? buildBreadcrumbs(curPath, homePath) : [{ path: roots[0], label: roots[0] }];
+  const displayTarget = effectivePath ? formatDisplayPath(effectivePath, homePath) : roots[0];
   const canSubmit =
+    !resting && !authorizing && !denied &&
     !submitting &&
     !validating &&
     !loading &&
@@ -536,9 +525,9 @@ export function CodexDirBrowser({
       return;
     }
     lastClickRef.current = { path: entry.path, at: now };
+    cancelPending();
     setFocusIdx(idx);
     setEditingPath(false);
-    setError('');
   };
 
   return (
@@ -554,8 +543,7 @@ export function CodexDirBrowser({
               className={`dir-mach-tab ${machineId === m.machineId ? 'on' : ''}`}
               onClick={() => {
                 if (m.machineId !== machineId) {
-                  reqSeqRef.current += 1;
-                  setValidating(false);
+                  cancelPending();
                   onMachineChange(m.machineId);
                 }
               }}
@@ -567,6 +555,22 @@ export function CodexDirBrowser({
                 size={13}
               />
               <span className="ell">{m.displayAlias || cleanMachineName(m)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {roots.length > 1 && (
+        <div className="cdx-roots" role="group" aria-label="切换根目录">
+          {roots.map((root) => (
+            <button
+              type="button"
+              className="cdx-root mono"
+              key={root}
+              aria-pressed={root === activeRoot}
+              onClick={() => void loadDir(machineId, root)}
+            >
+              {formatDisplayPath(root, homePath) === '~' ? '~' : root}
             </button>
           ))}
         </div>
@@ -594,8 +598,8 @@ export function CodexDirBrowser({
                 placeholder="输入或粘贴路径后回车，例如 ~/dev"
                 aria-label="目录路径"
                 onChange={(e) => {
+                  cancelPending();
                   setPathDraft(e.target.value);
-                  if (error) setError('');
                 }}
                 {...ime.compositionProps}
                 onKeyDown={(e) => {
@@ -607,9 +611,9 @@ export function CodexDirBrowser({
                   } else if (e.key === 'Escape') {
                     e.preventDefault();
                     e.stopPropagation();
+                    cancelPending();
                     setEditingPath(false);
-                    setPathDraft(formatDisplayPath(curPath, homePath));
-                    setError('');
+                    setPathDraft(curPath ? formatDisplayPath(curPath, homePath) : roots[0]);
                   }
                 }}
               />
@@ -618,7 +622,7 @@ export function CodexDirBrowser({
                 className="cdx-edit-btn"
                 title="前往该路径 (Enter)"
                 aria-label="前往该路径"
-                disabled={loading}
+                disabled={loading || validating || authorizing || !!denied}
                 onClick={() => void applyTypedPath()}
               >
                 <Check size={13} strokeWidth={2} />
@@ -635,7 +639,7 @@ export function CodexDirBrowser({
               >
                 {crumbs.map((c, idx) => (
                   <span className="cdx-crumb-seg" key={`${c.path}-${idx}`}>
-                    {idx > 0 && <span className="cdx-crumb-sep">/</span>}
+                    {idx > 0 && !crumbs[idx - 1].label.endsWith('/') && <span className="cdx-crumb-sep">/</span>}
                     <button
                       type="button"
                       className={`cdx-crumb ${idx === crumbs.length - 1 ? 'is-cur' : ''}`}
@@ -666,6 +670,25 @@ export function CodexDirBrowser({
           )}
         </div>
 
+        {denied && (
+          <div className="cdx-grant" role="status">
+            {denied.localLimit ? (
+              <>
+                <span>该设备的 Runner 本地配置仍限制访问此目录。</span>
+                <a className="lk" href={paths.settings(denied.machineId)} onClick={onCancel}>机器设置</a>
+              </>
+            ) : candidate ? (
+              <>
+                <span>将把此目录加入 {machine?.displayAlias || machine?.displayName || machineId} 的访问白名单。</span>
+                <button type="button" className="btn pri sm" disabled={resting || authorizing} onClick={() => void authorize()}>
+                  {authorizing ? '正在授权…' : <>允许访问 {candidate} 并继续</>}
+                </button>
+              </>
+            ) : (
+              <span>路径超出允许范围，请先输入具体目录的绝对路径。</span>
+            )}
+          </div>
+        )}
         {error && (
           <div className="cdx-err" role="alert">
             {error}
@@ -675,6 +698,8 @@ export function CodexDirBrowser({
         <div className="cdx-list" ref={listRef} role="listbox" aria-label="目录列表">
           {loading ? (
             <div className="cdx-empty">正在读取目录…</div>
+          ) : !curPath ? (
+            <div className="cdx-empty">请选择目录</div>
           ) : entries.length === 0 ? (
             <div className="cdx-empty">
               当前目录无下级子目录 · 将直接采用 <span className="mono">{formatDisplayPath(curPath, homePath)}</span>
@@ -732,7 +757,7 @@ export function CodexDirBrowser({
 
         <div className="cdx-foot">
           <span className="cdx-foot-path" title={effectivePath || curPath}>
-            {editingPath ? pathDraft || '~' : displayTarget || '~'}
+            {editingPath ? pathDraft : displayTarget}
           </span>
           <span className="no-mobile">↑↓ 选择 · Enter 进入 · ⌫ 上级</span>
         </div>

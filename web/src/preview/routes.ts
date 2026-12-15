@@ -11,6 +11,7 @@ export const routes = [
   ['普通目录', paths.session('field')],
   ['Source Review', paths.session(mainId) + '?review=code'],
   ['Artifacts', paths.artifacts()],
+  ['已归档', paths.archived()],
   ['Hebi8', paths.hebi8()],
   ['新建', paths.newThread('project', 'orbit')],
   ['设置', paths.settings()],

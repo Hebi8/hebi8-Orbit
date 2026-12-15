@@ -744,6 +744,7 @@ func (s *Server) handleListAllTasks(w http.ResponseWriter, r *http.Request) {
 		Query:          searchQuery,
 		ExcludeProject: excludeProj,
 		ProjectID:      projectID,
+		MachineID:      r.URL.Query().Get("machineId"),
 		ArchivedFilter: archivedFilter,
 		Sort:           sortKey,
 		TopLevelOnly:   topLevelOnly,
@@ -756,6 +757,7 @@ func (s *Server) handleListAllTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"tasks":         res.Tasks,
 			"projectCounts": res.ProjectCounts,
+			"machineCounts": res.MachineCounts,
 			"totalCount":    res.TotalCount,
 		})
 		return

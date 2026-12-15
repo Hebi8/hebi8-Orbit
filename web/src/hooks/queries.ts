@@ -51,8 +51,16 @@ export function useBootstrap(enabled = true) {
   });
 }
 
-export function useMachines(enabled = true) {
-  return useQuery({ queryKey: ['machines'], queryFn: api.listMachines, enabled, staleTime: 60_000 });
+export function useMachines(enabled = true, refetchInterval: number | false = false) {
+  return useQuery({
+    queryKey: ['machines'], queryFn: api.listMachines, enabled,
+    staleTime: refetchInterval || 60_000, refetchInterval,
+  });
+}
+
+// Only the mounted machine list and workspace popover poll. Keep the bootstrap view while offline.
+export function useVisibleMachines(initial: MachineView[]) {
+  return useMachines(true, 15_000).data ?? initial;
 }
 
 export function useNetworkSettings(enabled = true) {
@@ -162,6 +170,7 @@ export function useAllTasks(opts?: {
 
 export function useArchivedTasks(opts?: {
   projectId?: string;
+  machineId?: string;
   q?: string;
   sort?: 'archived_at' | 'updated_at' | 'title';
   limit?: number;
@@ -170,11 +179,12 @@ export function useArchivedTasks(opts?: {
   const trimmedQ = opts?.q?.trim() ?? '';
   const sort = opts?.sort ?? 'archived_at';
   return useQuery({
-    queryKey: ['archived-tasks', opts?.projectId ?? '', sort, opts?.limit ?? 200, trimmedQ],
+    queryKey: ['archived-tasks', opts?.projectId ?? '', opts?.machineId ?? '', sort, opts?.limit ?? 200, trimmedQ],
     queryFn: () =>
       api.listTasksWithMeta({
         limit: opts?.limit ?? 200,
         projectId: opts?.projectId || undefined,
+        machineId: opts?.machineId || undefined,
         q: trimmedQ || undefined,
         archived: 'only',
         sort,

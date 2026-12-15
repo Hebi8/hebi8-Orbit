@@ -1,20 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDownWideNarrow,
-  Check,
-  ChevronDown,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type { BootstrapResponse, TaskSummary } from '../generated/protocol';
+import { ChoiceMenu } from '../components/ChoiceMenu';
 import { PageHeader } from '../components/PageHeader';
 import { useArchivedTasks } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
-import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, isVirtualProject, relTime, taskTitle } from '../lib/format';
+import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject, relTime, taskTitle } from '../lib/format';
 import { navigate, paths } from '../lib/router';
-import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, toast } from '../store/useWorkbenchStore';
 
 type ArchivedSortKey = 'archived_desc' | 'active_desc' | 'title_asc';
 
@@ -30,10 +30,9 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [projectFilter, setProjectFilter] = useState('');
   const [sortBy, setSortBy] = useState<ArchivedSortKey>('archived_desc');
-  const [openMenu, setOpenMenu] = useState<null | 'proj' | 'sort'>(null);
+  const [machineFilter, setMachineFilter] = useState('');
   const resting = useResting();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const toolbarRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedSearch(search.trim()), 150);
@@ -42,39 +41,14 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
 
   const activeSortOpt = SORT_OPTIONS.find((o) => o.id === sortBy) ?? SORT_OPTIONS[0];
 
-  // Server filters by projectId & q and sorts BEFORE LIMIT 200, and returns untruncated top-level projectCounts & totalCount.
+  // Filters apply before LIMIT. The menu counts always cover the full top-level archive.
   const archivedQ = useArchivedTasks({
     projectId: projectFilter || undefined,
+    machineId: machineFilter || undefined,
     q: debouncedSearch || undefined,
     sort: activeSortOpt.serverSort,
     limit: 200,
   });
-
-  useEffect(() => {
-    if (!openMenu) return;
-    const onDown = (e: MouseEvent) => {
-      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing) {
-        if (useWorkbenchStore.getState().cmdkOpen) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        setOpenMenu(null);
-      }
-    };
-    const onDismissAll = () => setOpenMenu(null);
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('orbit:dismiss-popovers', onDismissAll);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('orbit:dismiss-popovers', onDismissAll);
-    };
-  }, [openMenu]);
 
   const projectNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -150,7 +124,18 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
     return opts;
   }, [serverProjectCounts, totalArchivedCount, tasks, boot.projects, projectNames]);
 
-  const activeProjOpt = projectOptions.find((o) => o.id === projectFilter) ?? projectOptions[0];
+  const machineCounts = archivedQ.data?.machineCounts;
+  const machineOptions = useMemo(() => {
+    const names = new Map(boot.machines.map((m) => [m.machineId, m.displayAlias || cleanMachineName(m)]));
+    for (const id of Object.keys(machineCounts ?? {})) {
+      if (!names.has(id)) names.set(id, id);
+    }
+    return [
+      { id: '', label: '全部机器', count: totalArchivedCount },
+      ...Array.from(names, ([id, label]) => ({ id, label, count: machineCounts?.[id] ?? 0 })),
+    ];
+  }, [boot.machines, machineCounts, totalArchivedCount]);
+  const machineName = machineOptions.find((o) => o.id === machineFilter)?.label ?? machineFilter;
 
   const invalidateAll = (projectId?: string) => {
     void qc.invalidateQueries({ queryKey: ['archived-tasks'] });
@@ -198,7 +183,7 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
       </PageHeader>
       <div className="page-scroll">
         <div className="page">
-          <div className="arch-toolbar" ref={toolbarRef}>
+          <div className="arch-toolbar">
             <div className="arch-search-wrap">
               <Search size={13} strokeWidth={1.6} className="faint" />
               <input
@@ -211,87 +196,45 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
               />
             </div>
 
-            <div className="arch-drop-wrap">
-              <button
-                type="button"
-                className={`arch-drop-btn ${openMenu === 'proj' ? 'open' : ''} ${projectFilter ? 'is-filtered' : ''}`}
-                aria-haspopup="menu"
-                aria-expanded={openMenu === 'proj'}
-                title="按项目筛选"
-                onClick={() => setOpenMenu((m) => (m === 'proj' ? null : 'proj'))}
-              >
-                <WorkbenchIcon name="Folder" size={12.5} className="muted" />
-                <span className="ell">{activeProjOpt.label}</span>
-                <ChevronDown size={11.5} strokeWidth={1.7} className="muted" />
-              </button>
-              {openMenu === 'proj' && (
-                <div className="arch-drop-menu" role="menu" aria-label="按项目筛选">
-                  {projectOptions.map((opt) => {
-                    const selected = projectFilter === opt.id;
-                    return (
-                      <button
-                        key={opt.id || 'all'}
-                        type="button"
-                        role="menuitem"
-                        className={`arch-drop-item ${selected ? 'on' : ''}`}
-                        onClick={() => {
-                          setProjectFilter(opt.id);
-                          setOpenMenu(null);
-                        }}
-                      >
-                        <span className="ell">{opt.label}</span>
-                        <span className="arch-drop-cnt">
-                          {opt.count}
-                          {selected && <Check size={11} strokeWidth={2.2} className="ok-t" style={{ marginLeft: 4 }} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="arch-drop-wrap">
-              <button
-                type="button"
-                className={`arch-drop-btn ${openMenu === 'sort' ? 'open' : ''}`}
-                aria-haspopup="menu"
-                aria-expanded={openMenu === 'sort'}
-                title="排序方式"
-                onClick={() => setOpenMenu((m) => (m === 'sort' ? null : 'sort'))}
-              >
-                <ArrowDownWideNarrow size={12.5} strokeWidth={1.6} className="muted" />
-                <span>{activeSortOpt.label}</span>
-                <ChevronDown size={11.5} strokeWidth={1.7} className="muted" />
-              </button>
-              {openMenu === 'sort' && (
-                <div className="arch-drop-menu" role="menu" aria-label="排序方式">
-                  {SORT_OPTIONS.map((opt) => {
-                    const selected = sortBy === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="menuitem"
-                        className={`arch-drop-item ${selected ? 'on' : ''}`}
-                        onClick={() => {
-                          setSortBy(opt.id);
-                          setOpenMenu(null);
-                        }}
-                      >
-                        <span className="ell">{opt.label}</span>
-                        {selected && (
-                          <span className="arch-drop-cnt">
-                            <Check size={11} strokeWidth={2.2} className="ok-t" />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            <ChoiceMenu
+              label="按项目筛选"
+              icon={<WorkbenchIcon name="Folder" size={12.5} className="muted" />}
+              value={projectFilter}
+              options={projectOptions}
+              onChange={setProjectFilter}
+            />
+            <ChoiceMenu
+              label="执行机器"
+              icon={<WorkbenchIcon name="Laptop" size={12.5} className="muted" />}
+              value={machineFilter}
+              options={machineOptions}
+              onChange={setMachineFilter}
+              align="right"
+            />
+            <ChoiceMenu
+              label="排序方式"
+              icon={<ArrowDownWideNarrow size={12.5} strokeWidth={1.6} className="muted" />}
+              value={sortBy}
+              options={SORT_OPTIONS}
+              onChange={setSortBy}
+              align="right"
+            />
           </div>
+
+          {(projectFilter || machineFilter) && (
+            <div className="arch-chips">
+              {projectFilter && (
+                <button type="button" className="btn ghost sm" aria-label="清除项目筛选" onClick={() => setProjectFilter('')}>
+                  <span className="ell">{projectNames.get(projectFilter) ?? projectFilter}</span><X size={12} />
+                </button>
+              )}
+              {machineFilter && (
+                <button type="button" className="btn ghost sm" aria-label="清除机器筛选" onClick={() => setMachineFilter('')}>
+                  <span className="ell">{machineName}</span><X size={12} />
+                </button>
+              )}
+            </div>
+          )}
 
           {archivedQ.isLoading ? (
             <div className="quiet">载入已归档会话…</div>
@@ -299,7 +242,7 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
             <div className="empty bad-t">载入失败：{errMsg(archivedQ.error)}</div>
           ) : tasks.length === 0 ? (
             <div className="quiet-alone">
-              {search || projectFilter ? '没有匹配的已归档会话' : '还没有已归档的会话'}
+              {search || projectFilter || machineFilter ? '没有匹配的已归档会话' : '还没有已归档的会话'}
             </div>
           ) : (
             <div className="arch-list">

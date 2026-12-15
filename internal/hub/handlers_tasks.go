@@ -1967,6 +1967,10 @@ func (s *Server) handleDeleteTaskSource(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
 		return
 	}
+	if errors.Is(err, store.ErrConflict) {
+		writeAPIError(w, http.StatusConflict, "ERR_SOURCE_READ_ONLY", err.Error())
+		return
+	}
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_SOURCES_DELETE", err.Error())
 		return

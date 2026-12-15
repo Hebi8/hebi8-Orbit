@@ -1,5 +1,5 @@
 import { workspaceKey } from '../preview/mode.ts';
-import type { CreateTaskSourceInput, TaskSourceKind } from '../generated/protocol';
+import { TaskSourceKindValues, type CreateTaskSourceInput, type TaskSourceKind } from '../generated/protocol';
 
 interface SourceFields {
   sources: CreateTaskSourceInput[];
@@ -20,8 +20,27 @@ const drafts = new Map<string, ComposerDraft>();
 const empty = (): ComposerDraft => ({ text: '', refIds: [] });
 
 function isKind(value: unknown): value is TaskSourceKind {
-  return value === 'file' || value === 'link' || value === 'nmem';
+  return TaskSourceKindValues.some((kind) => kind === value);
 }
+
+// Older drafts can also have an unfinished legacy reference in the editor.
+// Keep it alongside attached references until the user explicitly replaces or removes it.
+export function restoreSourceFields(fields?: SourceFields) {
+  const sources = [...(fields?.sources ?? [])];
+  if (fields?.srcKind === 'nmem') {
+    if (fields.srcUri || fields.srcLabel) {
+      sources.push({ kind: 'nmem', label: fields.srcLabel || fields.srcUri, uriOrRef: fields.srcUri });
+    }
+    return { sources, srcKind: 'link' as const, srcUri: '', srcLabel: '' };
+  }
+  return {
+    sources,
+    srcKind: fields?.srcKind ?? 'link' as const,
+    srcUri: fields?.srcUri ?? '',
+    srcLabel: fields?.srcLabel ?? '',
+  };
+}
+
 function decode(raw: string): ComposerDraft {
   const { draft } = JSON.parse(raw);
   if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.refIds)) return empty();

@@ -11,7 +11,7 @@ A1 is the visual layer for the [v4 workbench](subsession-ux-v4-spec.md). Convers
 
 ## Clock and rest
 
-The non-interactive 600-unit SVG sits behind the stage, cropped 180px beyond the right edge at desktop sizes. The outer track has radius 282. The rails at 203 and 218 carry 60 rungs, eleven minor diamonds and a fixed corona diamond at nine o'clock. The twelve Roman numerals rotate by `270 − (h × 30 + m × 0.5)` degrees. The reversed Greek alphabet and origin rotate by `270 + (m × 6 + s × 0.1)`. The date has no digital time or countdown. Hidden documents stop ticking.
+The non-interactive 600-unit SVG stays vertically centered behind the stage. Its desktop width is `clamp(500px, min(80vh, 52vw), 1040px)` with 30% of the square beyond the right edge. At widths up to 767px, retain `min(110vw, 82vh)`, a right offset of `-48vw`, and the date inset of 16px. The outer track has radius 282. The rails at 203 and 218 carry 60 rungs, eleven minor diamonds and a fixed corona diamond at nine o'clock. The twelve Roman numerals rotate by `270 − (h × 30 + m × 0.5)` degrees. The reversed Greek alphabet and origin rotate by `270 + (m × 6 + s × 0.1)`. The date has no digital time or countdown. Hidden documents stop ticking.
 
 | Phase | Trigger | Behavior |
 | --- | --- | --- |
@@ -53,6 +53,13 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 The v0.3.7 preview and Wave 1 keep four primary entries. [Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) adds the two fragments above under one desktop entry, in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. See the [two-face preview checks](ade-roadmap-and-pipeline-spec.md#preview) for both phases and the in-memory fixtures.
 
 Use `?preview=1&hub=pure#/settings?section=network` for a standalone controller with an offline first-choice Runner. The controller appears above the priority list and in the machine section without an Agent editor. Its double ring stays on the serving host. Try renaming it, dragging an online full Runner to the top and opening `#/settings?section=updates&check=1`. The preview check reads only fixture data. Omit `hub=pure` for the co-located Hub and Runner.
+
+### Wave 1 preview checks
+
+- From **添加项目**, switch between `~` and `/data` on `hub-node`. On `mac-node`, enter `/data/repos/demo`, grant that directory and verify both roots remain available. On `worker-node`, enter `~/Documents` and follow the settings link after the local Runner limit prevents access.
+- Open **工作区与来源** on `#/t/lunar`. Copy the decision, transcript and historical reference. Only the first two are removable. Attach a new reference here or on `#/new?mode=project&project=orbit`.
+- On `#/artifacts`, select Field Notes and search for `studies/`. On `#/archived`, compare the latest machine for the survey with the removed `retired-node` and the outline with no attempts.
+- The workspace popover and **机器与 Agent** show quiet zero queues on `hub-node`, pending transfers on `mac-node`, an offline partial sample and uncertain approval on `aux-node`, and unreported queues on `worker-node`. The SSH route and standalone controller have no queue row.
 
 ## Verification
 

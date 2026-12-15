@@ -175,13 +175,15 @@ func (rc *runnerConn) close(code websocket.StatusCode, reason string) {
 
 // RunnerGateway tracks live WebSocket sessions for local_ws and remote_ws runners.
 type RunnerGateway struct {
-	mu    sync.RWMutex
-	conns map[string]*runnerConn
+	mu     sync.RWMutex
+	conns  map[string]*runnerConn
+	spools map[string]protocol.RunnerSpoolView
 }
 
 func NewRunnerGateway() *RunnerGateway {
 	return &RunnerGateway{
-		conns: map[string]*runnerConn{},
+		conns:  map[string]*runnerConn{},
+		spools: map[string]protocol.RunnerSpoolView{},
 	}
 }
 
@@ -189,8 +191,44 @@ func (g *RunnerGateway) register(rc *runnerConn) *runnerConn {
 	g.mu.Lock()
 	prev := g.conns[rc.machineID]
 	g.conns[rc.machineID] = rc
+	delete(g.spools, rc.machineID)
 	g.mu.Unlock()
 	return prev
+}
+
+func (g *RunnerGateway) recordSpool(rc *runnerConn, instanceID string, bus, outbox *int) {
+	if instanceID != rc.runnerInstanceID || (bus == nil && outbox == nil) {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.conns[rc.machineID] != rc {
+		return
+	}
+	now := time.Now().UnixMilli()
+	g.spools[rc.machineID] = protocol.RunnerSpoolView{
+		MachineID: rc.machineID, SampledAt: &now, BusSpoolPending: bus, OutboxPending: outbox,
+	}
+}
+
+// Merge the last sample with the current Hub count. Disconnects retain the sample until replacement.
+func (g *RunnerGateway) enrichSpool(mv *protocol.MachineView) {
+	if mv.TransportMode == protocol.TransportSSHOutbound {
+		return
+	}
+	g.mu.RLock()
+	sample, sampled := g.spools[mv.MachineID]
+	connected := g.conns[mv.MachineID] != nil
+	g.mu.RUnlock()
+	if !sampled && mv.Spool == nil {
+		return
+	}
+	if mv.Spool != nil {
+		sample.MachineID = mv.MachineID
+		sample.UncertainApprovalCount = mv.Spool.UncertainApprovalCount
+	}
+	sample.Connected = connected
+	mv.Spool = &sample
 }
 
 func (g *RunnerGateway) unregister(rc *runnerConn) bool {
@@ -543,7 +581,9 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := newRunnerConn(hello.MachineID, hello.RunnerInstanceID, initialAdapters, hello.Capabilities, conn)
 	rc.goos, rc.arch, rc.hostname = hello.OS, hello.Arch, hello.Hostname
-	if prev := s.runners.register(rc); prev != nil && prev != rc {
+	prev := s.runners.register(rc)
+	s.runners.recordSpool(rc, hello.RunnerInstanceID, hello.BusSpoolPending, hello.OutboxPending)
+	if prev != nil && prev != rc {
 		prev.close(websocket.StatusGoingAway, "replaced by newer runner connection")
 	}
 
@@ -722,6 +762,9 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		var hb protocol.RunnerHeartbeatFrame
 		if err := json.Unmarshal(data, &hb); err != nil {
 			return
+		}
+		if hb.MachineID == rc.machineID {
+			s.runners.recordSpool(rc, hb.RunnerInstanceID, hb.BusSpoolPending, hb.OutboxPending)
 		}
 		cancelIDs, err := s.store.RenewMachineLeases(
 			ctx,

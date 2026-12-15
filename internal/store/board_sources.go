@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
@@ -59,22 +61,46 @@ func (s *Store) ListTaskSources(ctx context.Context, taskID string) ([]protocol.
 	return out, err
 }
 
-// AddTaskSource attaches a file/link/nmem source to a task.
+var h8cAnchor = regexp.MustCompile(`^h8c://[^/?#]+/[^/?#]+#id[0-9]+$`)
+
+func insertTaskSourceTx(ctx context.Context, tx *sql.Tx, taskID, projectID string, in protocol.CreateTaskSourceInput, now int64) (protocol.TaskSource, error) {
+	src := protocol.TaskSource{
+		TaskID: taskID, ProjectID: projectID, Kind: in.Kind, CreatedAt: now,
+		Label: strings.TrimSpace(in.Label), URIOrRef: strings.TrimSpace(in.URIOrRef),
+	}
+	if src.URIOrRef == "" {
+		return src, fmt.Errorf("%w: uriOrRef is required", ErrInvalidInput)
+	}
+	switch src.Kind {
+	case protocol.TaskSourceLink, protocol.TaskSourceFile:
+	case protocol.TaskSourceH8S:
+		id := strings.TrimPrefix(src.URIOrRef, "note://")
+		if id == "" || strings.ContainsAny(id, "/?#") || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
+			return src, fmt.Errorf("%w: expected note://<id> or a decision ID", ErrInvalidInput)
+		}
+	case protocol.TaskSourceH8C:
+		if !h8cAnchor.MatchString(src.URIOrRef) || strings.IndexFunc(src.URIOrRef, unicode.IsSpace) >= 0 {
+			return src, fmt.Errorf("%w: expected h8c://<node>/<session_key>#id<msg_id>", ErrInvalidInput)
+		}
+	default:
+		return src, fmt.Errorf("%w: invalid source kind %q", ErrInvalidInput, src.Kind)
+	}
+	if src.Label == "" {
+		src.Label = src.URIOrRef
+	}
+	src.SourceID = newID("src")
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO task_sources (source_id, task_id, project_id, kind, label, uri_or_ref, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, src.SourceID, taskID, projectID, src.Kind, src.Label, src.URIOrRef, now)
+	return src, err
+}
+
+// AddTaskSource attaches a file, link, or context anchor to a task.
 func (s *Store) AddTaskSource(ctx context.Context, taskID string, in protocol.CreateTaskSourceInput, actorID string) (protocol.TaskSource, *protocol.EventRecord, error) {
 	var out protocol.TaskSource
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
-	if !in.Kind.IsValid() {
-		return out, nil, fmt.Errorf("%w: invalid source kind %q", ErrInvalidInput, in.Kind)
-	}
-	uri := strings.TrimSpace(in.URIOrRef)
-	if uri == "" {
-		return out, nil, fmt.Errorf("%w: uriOrRef is required", ErrInvalidInput)
-	}
-	label := strings.TrimSpace(in.Label)
-	if label == "" {
-		label = uri
-	}
 	if actorID == "" {
 		actorID = "human"
 	}
@@ -88,14 +114,10 @@ func (s *Store) AddTaskSource(ctx context.Context, taskID string, in protocol.Cr
 			return err
 		}
 
-		srcID := newID("src")
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO task_sources (source_id, task_id, project_id, kind, label, uri_or_ref, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, srcID, taskID, projectID, string(in.Kind), label, uri, now); err != nil {
+		src, err := insertTaskSourceTx(ctx, tx, taskID, projectID, in, now)
+		if err != nil {
 			return err
 		}
-
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,
 			ProjectID:  projectID,
@@ -105,10 +127,10 @@ func (s *Store) AddTaskSource(ctx context.Context, taskID string, in protocol.Cr
 			Kind:       protocol.EventTaskSourceAdded,
 			Visibility: protocol.VisibilityTimeline,
 			Payload: map[string]any{
-				"sourceId": srcID,
-				"kind":     in.Kind,
-				"label":    label,
-				"uriOrRef": uri,
+				"sourceId": src.SourceID,
+				"kind":     src.Kind,
+				"label":    src.Label,
+				"uriOrRef": src.URIOrRef,
 			},
 			CreatedAt: now,
 		})
@@ -117,15 +139,7 @@ func (s *Store) AddTaskSource(ctx context.Context, taskID string, in protocol.Cr
 		}
 		emitted = &ev
 
-		out = protocol.TaskSource{
-			SourceID:  srcID,
-			TaskID:    taskID,
-			ProjectID: projectID,
-			Kind:      in.Kind,
-			Label:     label,
-			URIOrRef:  uri,
-			CreatedAt: now,
-		}
+		out = src
 		return nil
 	})
 	return out, emitted, err
@@ -141,11 +155,15 @@ func (s *Store) DeleteTaskSource(ctx context.Context, taskID, sourceID, actorID 
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var projectID string
-		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM task_sources WHERE source_id = ? AND task_id = ?`, sourceID, taskID).Scan(&projectID); err != nil {
+		var kind protocol.TaskSourceKind
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, kind FROM task_sources WHERE source_id = ? AND task_id = ?`, sourceID, taskID).Scan(&projectID, &kind); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("%w: source %s", ErrNotFound, sourceID)
 			}
 			return err
+		}
+		if kind == protocol.TaskSourceNmem {
+			return fmt.Errorf("%w: historical sources are read-only", ErrConflict)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM task_sources WHERE source_id = ? AND task_id = ?`, sourceID, taskID); err != nil {
 			return err

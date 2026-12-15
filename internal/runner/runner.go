@@ -7278,6 +7278,7 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 		caps = append(caps, protocol.RunnerCapAgentAuthV1)
 	}
 
+	busPending, outboxPending := r.outbox.sampleSpool(ctx)
 	return protocol.RunnerHelloFrame{
 		Type:                     protocol.RunnerMsgHello,
 		ProtocolVersion:          1,
@@ -7296,6 +7297,8 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 		LivePendingApprovalIDs:   liveApprovals,
 		HandledApprovalDecisions: handled,
 		Resources:                resources,
+		BusSpoolPending:          busPending,
+		OutboxPending:            outboxPending,
 	}
 }
 
@@ -7722,6 +7725,7 @@ func (r *Runner) buildHeartbeat(ctx context.Context) protocol.RunnerHeartbeatFra
 	if r.cfg.ResourceProbe != nil {
 		resources = r.cfg.ResourceProbe(ctx)
 	}
+	busPending, outboxPending := r.outbox.sampleSpool(ctx)
 	return protocol.RunnerHeartbeatFrame{
 		Type:                   protocol.RunnerMsgHeartbeat,
 		MachineID:              r.cfg.MachineID,
@@ -7729,6 +7733,8 @@ func (r *Runner) buildHeartbeat(ctx context.Context) protocol.RunnerHeartbeatFra
 		Adapters:               r.supportedAdapters(),
 		LiveAttemptLeaseTokens: leases,
 		Resources:              resources,
+		BusSpoolPending:        busPending,
+		OutboxPending:          outboxPending,
 	}
 }
 

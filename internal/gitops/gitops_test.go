@@ -570,3 +570,27 @@ func TestBundleHavesOnlyKnownCommitsInPriorityOrder(t *testing.T) {
 		t.Fatalf("unexpected bundle negotiation order or limit: %v", have)
 	}
 }
+
+func TestBrowseNativeHomePathsAndParentBoundary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := filepath.Join(home, "work", "docs")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{filepath.Join("~", "work", "docs")}
+	for _, raw := range []string{filepath.Join("~", "work", "docs"), filepath.Join("work", "docs"), root} {
+		result, err := gitops.ListSubdirs(raw, roots, false)
+		if err != nil || result.Path != resolved || result.ParentPath != "" {
+			t.Fatalf("native path %q escaped its root: %+v %v", raw, result, err)
+		}
+	}
+	if _, _, err := gitops.ResolveAllowedPath("~", roots); !errors.Is(err, gitops.ErrPathOutsideRoot) {
+		t.Fatalf("restricted roots silently allowed home: %v", err)
+	}
+}

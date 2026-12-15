@@ -144,6 +144,8 @@ type RunnerHelloFrame struct {
 	LivePendingApprovalIDs   []string                  `json:"livePendingApprovalIds"`
 	HandledApprovalDecisions []HandledApprovalDecision `json:"handledApprovalDecisions"`
 	Resources                map[string]ResourceState  `json:"resources"`
+	BusSpoolPending          *int                      `json:"busSpoolPending,omitempty"`
+	OutboxPending            *int                      `json:"outboxPending,omitempty"`
 }
 
 // ApprovalDecisionPayload carries a human approval decision (or expiration unblock) to a live runner handle.
@@ -275,6 +277,8 @@ type RunnerHeartbeatFrame struct {
 	LiveAttemptLeaseTokens []LiveAttemptLease       `json:"liveAttemptLeaseTokens"`
 	Resources              map[string]ResourceState `json:"resources"`
 	WorkerRssMb            int                      `json:"workerRssMb"`
+	BusSpoolPending        *int                     `json:"busSpoolPending,omitempty"`
+	OutboxPending          *int                     `json:"outboxPending,omitempty"`
 }
 
 // OutboxItem is one strictly ordered entry in an attempt's local SQLite outbox.

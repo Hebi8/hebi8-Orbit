@@ -17,7 +17,6 @@ import type {
   ProjectLocationView,
   ProjectPartView,
   SessionAdapter,
-  TaskSourceKind,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
@@ -38,7 +37,9 @@ import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
-import { composerDrafts } from '../lib/drafts';
+import { composerDrafts, restoreSourceFields } from '../lib/drafts';
+import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
+import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
 import { workspaceKey } from '../preview/mode';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -136,13 +137,13 @@ export function NewThreadPage({
   const [permMode, setPermMode] = useState('');
   const [useWorktree, setUseWorktree] = useState(false);
   const [refIds, setRefIds] = useState<string[]>(initialDraft.refIds);
-  const [sources, setSources] = useState<SourceDraft[]>(() => {
-    const saved = initialDraft.fields?.sources;
-    return (saved ?? []).map((source, key) => ({ ...source, key }));
-  });
-  const [srcKind, setSrcKind] = useState<TaskSourceKind>(() => initialDraft.fields?.srcKind ?? 'link');
-  const [srcUri, setSrcUri] = useState(() => initialDraft.fields?.srcUri ?? '');
-  const [srcLabel, setSrcLabel] = useState(() => initialDraft.fields?.srcLabel ?? '');
+  const [initialFields] = useState(() => restoreSourceFields(initialDraft.fields));
+  const [sources, setSources] = useState<SourceDraft[]>(() => initialFields.sources.map((source, key) => ({ ...source, key })));
+  const [srcKind, setSrcKind] = useState<WritableSourceKind>(initialFields.srcKind);
+  const [srcUri, setSrcUri] = useState(initialFields.srcUri);
+  const [srcLabel, setSrcLabel] = useState(initialFields.srcLabel);
+  const [replacing, setReplacing] = useState<number | null>(null);
+  const hasLegacy = sources.some((s) => s.kind === 'nmem');
   useEffect(() => {
     composerDrafts.set('new-thread', { text, refIds, fields: { sources, srcKind, srcUri, srcLabel } });
   }, [text, refIds, sources, srcKind, srcUri, srcLabel]);
@@ -169,7 +170,8 @@ export function NewThreadPage({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        if (e.target instanceof Element && e.target.closest('.arch-drop-menu')) return;
         if (useWorkbenchStore.getState().cmdkOpen) return;
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -410,13 +412,11 @@ export function NewThreadPage({
       if (!isPlainFolder) {
         req.useWorktree = useWorktree;
       }
-      const srcs = sources
-        .filter((s) => s.uriOrRef.trim())
-        .map(({ kind, label, uriOrRef }) => ({
-          kind,
-          label: label.trim() || uriOrRef.trim(),
-          uriOrRef: uriOrRef.trim(),
-        }));
+      const srcs = sources.map(({ kind, label, uriOrRef }) => ({
+        kind,
+        label: label.trim() || uriOrRef.trim(),
+        uriOrRef: uriOrRef.trim(),
+      }));
       if (srcs.length) req.sources = srcs;
       const res = await api.createTask(pid, req);
       return { kind: 'task' as const, id: res.task.taskId, pid };
@@ -447,7 +447,7 @@ export function NewThreadPage({
   });
 
   const canSend =
-    !resting &&
+    !resting && !hasLegacy &&
     !!text.trim() &&
     !submit.isPending &&
     (m !== 'project' || !!pid) &&
@@ -459,8 +459,12 @@ export function NewThreadPage({
 
   const addDraftSource = () => {
     const uri = srcUri.trim();
-    if (!uri) return;
-    setSources((xs) => [...xs, { key: (xs.at(-1)?.key ?? -1) + 1, kind: srcKind, label: srcLabel.trim() || uri, uriOrRef: uri }]);
+    if (resting || !validTaskSource(srcKind, uri)) return;
+    const source = { kind: srcKind, label: srcLabel.trim() || uri, uriOrRef: uri };
+    setSources((xs) => replacing === null
+      ? [...xs, { ...source, key: (xs.at(-1)?.key ?? -1) + 1 }]
+      : xs.map((s) => s.key === replacing ? { ...source, key: s.key } : s));
+    setReplacing(null);
     setSrcUri('');
     setSrcLabel('');
     setOpenMenu(null);
@@ -480,31 +484,24 @@ export function NewThreadPage({
         <button
           type="button"
           className={`nt-ico-btn ${openMenu === 'source' ? 'open' : ''}`}
-          title="附加参考（链接 / 文件 / 记忆）"
+          title="附加参考（链接 / 文件 / h8s / h8c）"
           aria-label="附加参考"
           aria-expanded={openMenu === 'source'}
-          onClick={() => setOpenMenu(openMenu === 'source' ? null : 'source')}
+          onClick={() => {
+            setReplacing(null);
+            setOpenMenu(openMenu === 'source' ? null : 'source');
+          }}
         >
           <Plus size={13.5} strokeWidth={1.8} />
         </button>
         {openMenu === 'source' && (
           <div className="nt-pop nt-pop-form" style={{ right: 0, top: 'calc(100% + 6px)' }}>
-            <div className="nt-pop-hd">附加参考资料</div>
-            <div className="nt-pop-seg">
-              {(['link', 'file', 'nmem'] as TaskSourceKind[]).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={srcKind === k ? 'on' : ''}
-                  onClick={() => setSrcKind(k)}
-                >
-                  {k === 'link' ? '链接' : k === 'file' ? '文件' : 'nmem'}
-                </button>
-              ))}
-            </div>
+            <div className="nt-pop-hd">{replacing === null ? '附加参考资料' : '替换旧引用'}</div>
+            <SourceKindMenu kind={srcKind} onChange={setSrcKind} />
             <input
               className="field"
-              placeholder={srcKind === 'link' ? 'https://…' : srcKind === 'file' ? '目录内相对路径' : 'nmem 记忆引用'}
+              aria-label="来源引用"
+              placeholder={sourcePlaceholder(srcKind)}
               value={srcUri}
               onChange={(e) => setSrcUri(e.target.value)}
               {...srcIme.compositionProps}
@@ -527,8 +524,8 @@ export function NewThreadPage({
               <button type="button" className="btn ghost sm" onClick={() => setOpenMenu(null)}>
                 取消
               </button>
-              <button type="button" className="btn pri sm" disabled={!srcUri.trim()} onClick={addDraftSource}>
-                添加
+              <button type="button" className="btn pri sm" disabled={resting || !validTaskSource(srcKind, srcUri)} onClick={addDraftSource}>
+                {replacing === null ? '添加' : '替换'}
               </button>
             </div>
           </div>
@@ -536,17 +533,42 @@ export function NewThreadPage({
       </div>
     ) : undefined;
 
+  const visibleSources = m === 'project' ? sources : sources.filter((s) => s.kind === 'nmem');
   const sourceChips =
-    m === 'project' && sources.length > 0 ? (
+    visibleSources.length > 0 ? (
       <div className="nt-src-chips">
-        {sources.map((s) => (
-          <span className="nt-src-chip" key={s.key}>
+        {visibleSources.map((s) => (
+          <span className="nt-src-chip" key={s.key} title={s.uriOrRef}>
             <Link2 size={11} strokeWidth={1.7} />
-            <span className="ell">{s.label}</span>
+            <span className="ell">{s.label || s.uriOrRef}</span>
+            <SourceCopy source={s} />
+            {s.kind === 'nmem' && (
+              <>
+                <span className="muted" title="移除或重选旧引用后可发送">待处理</span>
+                {m === 'project' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReplacing(s.key);
+                      setSrcKind('h8s');
+                      setSrcLabel(s.label);
+                      setSrcUri('');
+                      setOpenMenu('source');
+                    }}
+                  >重选</button>
+                )}
+              </>
+            )}
             <button
               type="button"
               aria-label={`移除 ${s.label}`}
-              onClick={() => setSources((xs) => xs.filter((x) => x.key !== s.key))}
+              onClick={() => {
+                if (replacing === s.key) {
+                  setReplacing(null);
+                  setOpenMenu(null);
+                }
+                setSources((xs) => xs.filter((x) => x.key !== s.key));
+              }}
             >
               <X size={11} strokeWidth={1.8} />
             </button>

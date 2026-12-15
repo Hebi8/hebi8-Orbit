@@ -105,6 +105,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(QuotaWindow{}),
 		reflect.TypeOf(AgentQuotaSnapshot{}),
 		reflect.TypeOf(AgentProbe{}),
+		reflect.TypeOf(RunnerSpoolView{}),
 		reflect.TypeOf(MachineView{}),
 		reflect.TypeOf(ReleaseAsset{}), reflect.TypeOf(ReleaseInfo{}), reflect.TypeOf(NodeUpdateStatus{}), reflect.TypeOf(UpdateConfig{}), reflect.TypeOf(FleetUpdateJobStatus{}), reflect.TypeOf(FleetUpdateStatusResponse{}), reflect.TypeOf(TriggerUpdateRequest{}), reflect.TypeOf(TriggerUpdateResponse{}), reflect.TypeOf(DesktopUpdateStatus{}), reflect.TypeOf(RunnerUpdateProgressFrame{}),
 		reflect.TypeOf(HubHostView{}),

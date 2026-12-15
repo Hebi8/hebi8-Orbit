@@ -482,7 +482,7 @@ export function App() {
       page = <PAPage boot={boot} threadId={route.threadId} />;
       break;
     case 'artifacts':
-      page = <ArtifactsPage />;
+      page = <ArtifactsPage projects={boot.projects} />;
       break;
     case 'archived':
       page = <ArchivedPage boot={boot} />;

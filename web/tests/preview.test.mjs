@@ -41,7 +41,7 @@ test('each preview shortcut resolves through the real router and a populated fix
     }
     if (route.name === 'project') expect((await mock.bootstrap()).projects.find((p) => p.projectId === route.projectId).parts.length).toBe(2);
   }
-  expect([...names].sort()).toEqual(['artifacts', 'home', 'new', 'pa', 'project', 'session', 'settings']);
+  expect([...names].sort()).toEqual(['archived', 'artifacts', 'home', 'new', 'pa', 'project', 'session', 'settings']);
   const tl = await mock.getTaskTimeline(mainId);
   expect(tl.attempts[1].childResult.childTaskId).toBe('cache');
   const raw = await mock.getAttemptRaw(tl.attempts[1].attemptId, 0);
@@ -60,7 +60,7 @@ test('each preview shortcut resolves through the real router and a populated fix
 test('content digests, inline artwork, both document routes and diff counts agree', async () => {
   const mock = createPreviewApi(now);
   const artifacts = await mock.listGlobalArtifacts();
-  expect(artifacts.map((a) => a.title)).toEqual(['lunar-study.html', 'roaming-notes.md']);
+  expect(artifacts.map((a) => a.title)).toEqual(['lunar-study.html', 'roaming-notes.md', 'palette-notes.md']);
   for (const item of media) {
     const file = await mock.fetchBlob(item.sha256);
     expect(createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex')).toBe(item.sha256);
@@ -141,4 +141,60 @@ test('preview host aliases stay consistent across bootstrap, settings and fleet 
     expect(next.nodes.filter((n) => n.updateAvailable && n.canSelfUpdate)).toHaveLength(0);
     expect(next.nodes.find((n) => n.machineId === 'mac-node').updateAvailable).toBe(true);
   }
+});
+
+test('preview grants, source writes and machine samples stay inside one workspace', async () => {
+  const mock = createPreviewApi(now);
+  const mac = 'mac-node';
+  const outside = '/data/repos/demo';
+  const boot = await mock.bootstrap();
+  const byId = (id) => boot.machines.find((machine) => machine.machineId === id);
+  expect(byId('hub-node').spool).toMatchObject({ connected: true, outboxPending: 0, busSpoolPending: 0 });
+  expect(byId(mac).spool).toMatchObject({ connected: true, outboxPending: 3, busSpoolPending: 2 });
+  expect(byId('aux-node').spool).toMatchObject({ connected: false, uncertainApprovalCount: 1 });
+  expect(byId('worker-node').spool).toBeUndefined();
+  expect(byId('deploy-vps').spool).toBeUndefined();
+  expect((await mock.listMachineDirs('hub-node', '/data')).parentPath).toBeUndefined();
+  await expect(mock.listMachineDirs(mac, outside)).rejects.toMatchObject({ code: 'ERR_PATH_OUTSIDE_ROOT' });
+  await mock.updateMachine(mac, { allowedRoots: ['~', outside] });
+  expect((await mock.listMachineDirs(mac, '/data/repos/other/../demo')).path).toBe(outside);
+  expect((await mock.listMachineDirs(mac, outside)).parentPath).toBeUndefined();
+  await expect(mock.listMachineDirs(mac, '/data')).rejects.toMatchObject({ code: 'ERR_PATH_OUTSIDE_ROOT' });
+  await expect(createPreviewApi(now).listMachineDirs(mac, outside)).rejects.toMatchObject({ code: 'ERR_PATH_OUTSIDE_ROOT' });
+  await mock.updateMachine('worker-node', { allowedRoots: ['/data', '~'] });
+  await expect(mock.listMachineDirs('worker-node', '~')).rejects.toMatchObject({ code: 'ERR_PATH_OUTSIDE_ROOT' });
+  expect((await mock.listMachineDirs('worker-node')).path).toBe('/data');
+
+  const { sources } = await mock.getTaskTimeline(mainId);
+  expect(sources.map((source) => source.kind)).toEqual(['h8s', 'h8c', 'nmem']);
+  await expect(mock.deleteSource(mainId, 'legacy')).rejects.toMatchObject({ code: 'ERR_SOURCE_READ_ONLY' });
+  await expect(mock.addSource(mainId, sources[2])).rejects.toMatchObject({ status: 400 });
+  await expect(mock.createTask('orbit', { goal: 'Legacy', sources })).rejects.toMatchObject({ status: 400 });
+  expect(await mock.listAllTasks({ q: 'Legacy' })).toHaveLength(0);
+  const created = await mock.createTask('orbit', { goal: 'Source', sources: sources.slice(0, 2) });
+  expect((await mock.getTaskTimeline(created.task.taskId)).sources.map((s) => s.uriOrRef)).toEqual(sources.slice(0, 2).map((s) => s.uriOrRef));
+  expect(await mock.addSource(mainId, { kind: 'h8s', label: '', uriOrRef: ' decision_1 ' })).toMatchObject({ label: 'decision_1', uriOrRef: 'decision_1' });
+});
+
+test('preview archived counts precede filters and follow the last execution machine', async () => {
+  const mock = createPreviewApi(now);
+  const query = { archived: 'only', topLevelOnly: true, limit: 1 };
+  const subset = await mock.listTasksWithMeta({ ...query, machineId: 'retired-node', q: 'Field Notes' });
+  expect(subset.tasks.map((t) => t.taskId)).toEqual(['daybook']);
+  expect(subset.totalCount).toBe(4);
+  expect(subset.projectCounts).toEqual({ orbit: 1, atlas: 1, notes: 2 });
+  expect(subset.machineCounts).toEqual({ 'hub-node': 1, 'mac-node': 1, 'retired-node': 1 });
+  await mock.unarchiveTask('survey');
+  expect((await mock.listTasksWithMeta(query)).machineCounts['hub-node']).toBeUndefined();
+  await mock.followup('survey', { message: 'Continue', machineId: 'mac-node' });
+  await mock.archiveTask('survey');
+  expect((await mock.listTasksWithMeta(query)).machineCounts['mac-node']).toBe(2);
+
+  const artifact = (await mock.listGlobalArtifacts()).find((a) => a.projectId === 'notes');
+  expect(artifact.locator).toBe('studies/palette-notes.md');
+  const { annotation } = await mock.createAnnotation(artifact.deliveryId, { anchor: { artifact: artifact.locator }, body: 'Test' });
+  expect((await mock.getDelivery(artifact.deliveryId)).annotations[0].taskId).toBe(artifact.taskId);
+  expect((await mock.listGlobalArtifacts()).find((a) => a.artifactId === artifact.artifactId).openAnnotations).toBe(1);
+  await mock.deleteAnnotation(annotation.annotationId);
+  expect((await mock.getDelivery(artifact.deliveryId)).annotations).toEqual([]);
 });

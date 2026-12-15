@@ -238,8 +238,21 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			SELECT machine_id, transport_mode, status, role, os_name, allowed_roots_json,
 			       capabilities_json, adapters_json, resources_json,
 			       agents_json, agent_quotas_json, display_alias, ssh_alias, runner_caps_json,
-			       runner_version, last_seen_at, updated_at
+			       runner_version, last_seen_at, updated_at, COALESCE(u.uncertain_count, 0)
 			FROM machines
+			LEFT JOIN (
+				SELECT a.machine_id AS runner_id, COUNT(*) AS uncertain_count
+				FROM approvals ap
+				JOIN attempts a ON a.attempt_id = ap.attempt_id
+				JOIN tasks t ON t.task_id = a.task_id
+				WHERE ap.state = 'uncertain' AND t.archived_at IS NULL
+				  AND a.state = 'needs_verification'
+				  AND a.attempt_no = (
+					SELECT MAX(b.attempt_no) FROM attempts b
+					WHERE b.task_id = t.task_id AND b.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  )
+				GROUP BY a.machine_id
+			) u ON u.runner_id = machines.machine_id
 			ORDER BY machine_id ASC
 		`)
 		if err != nil {
@@ -252,11 +265,12 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			var transport, status, roleStr, osName, allowedRootsJSON, capsJSON, adaptersJSON, resJSON, agentsJSON, agentQuotasJSON, displayAlias, runnerCapsJSON string
 			var sshAliasDB, runnerVer sql.NullString
 			var lastSeen sql.NullInt64
+			var uncertainCount int
 			if err := mRows.Scan(
 				&mv.MachineID, &transport, &status, &roleStr, &osName, &allowedRootsJSON,
 				&capsJSON, &adaptersJSON, &resJSON,
 				&agentsJSON, &agentQuotasJSON, &displayAlias, &sshAliasDB, &runnerCapsJSON,
-				&runnerVer, &lastSeen, &mv.UpdatedAt,
+				&runnerVer, &lastSeen, &mv.UpdatedAt, &uncertainCount,
 			); err != nil {
 				return err
 			}
@@ -268,6 +282,9 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 
 			mv.TransportMode = protocol.TransportMode(transport)
 			mv.Status = protocol.MachineStatus(status)
+			if uncertainCount > 0 && mv.TransportMode != protocol.TransportSSHOutbound {
+				mv.Spool = &protocol.RunnerSpoolView{MachineID: mv.MachineID, UncertainApprovalCount: uncertainCount}
+			}
 			if roleStr != "" {
 				mv.Role = protocol.MachineRole(roleStr)
 			} else if mv.TransportMode == protocol.TransportSSHOutbound {
@@ -1081,6 +1098,7 @@ type ListRecentTasksOptions struct {
 	Query          string
 	ExcludeProject string
 	ProjectID      string
+	MachineID      string
 	ArchivedFilter string // "active" | "only" | "all"
 	Sort           string // "archived_at" | "updated_at" | "title"
 	TopLevelOnly   bool
@@ -1090,6 +1108,7 @@ type ListRecentTasksOptions struct {
 type ListRecentTasksResult struct {
 	Tasks         []protocol.TaskSummary
 	ProjectCounts map[string]int
+	MachineCounts map[string]int
 	TotalCount    int
 }
 
@@ -1112,8 +1131,12 @@ func (s *Store) ListRecentTasksFiltered(ctx context.Context, limit int, query, e
 	return res.Tasks, err
 }
 
+// An archived task usually has no active attempt. The last execution can also move machines.
+const latestAttemptMachineSQL = `(SELECT last.machine_id FROM attempts last
+	WHERE last.task_id = t.task_id ORDER BY last.attempt_no DESC LIMIT 1)`
+
 // ListRecentTasksWithMeta filters and sorts tasks in SQL before LIMIT, and when archivedFilter=="only"
-// computes untruncated top-level archived counts per project and totalCount inside the same read transaction.
+// computes untruncated top-level archived counts by project and machine inside the same read transaction.
 func (s *Store) ListRecentTasksWithMeta(ctx context.Context, opts ListRecentTasksOptions) (ListRecentTasksResult, error) {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -1134,6 +1157,7 @@ func (s *Store) ListRecentTasksWithMeta(ctx context.Context, opts ListRecentTask
 	}
 	if isArchivedOnly {
 		res.ProjectCounts = map[string]int{}
+		res.MachineCounts = map[string]int{}
 	}
 
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
@@ -1148,6 +1172,10 @@ func (s *Store) ListRecentTasksWithMeta(ctx context.Context, opts ListRecentTask
 		if projectID != "" {
 			sb.WriteString(` AND t.project_id = ?`)
 			args = append(args, projectID)
+		}
+		if machineID := strings.TrimSpace(opts.MachineID); machineID != "" {
+			sb.WriteString(` AND ` + latestAttemptMachineSQL + ` = ?`)
+			args = append(args, machineID)
 		}
 		if excludeProject != "" {
 			sb.WriteString(` AND t.project_id != ?`)
@@ -1193,32 +1221,35 @@ func (s *Store) ListRecentTasksWithMeta(ctx context.Context, opts ListRecentTask
 
 		if isArchivedOnly {
 			var csb strings.Builder
-			csb.WriteString(`SELECT t.project_id, COUNT(*) FROM tasks t WHERE t.archived_at IS NOT NULL AND (t.parent_task_id IS NULL OR t.parent_task_id = '')`)
+			csb.WriteString(`SELECT t.project_id, ` + latestAttemptMachineSQL + ` AS last_machine_id, COUNT(*)
+				FROM tasks t WHERE t.archived_at IS NOT NULL AND (t.parent_task_id IS NULL OR t.parent_task_id = '')`)
 			cArgs := []any{}
 			if excludeProject != "" {
 				csb.WriteString(` AND t.project_id != ?`)
 				cArgs = append(cArgs, excludeProject)
 			}
-			csb.WriteString(` GROUP BY t.project_id`)
+			csb.WriteString(` GROUP BY t.project_id, last_machine_id`)
 			cRows, err := tx.QueryContext(ctx, csb.String(), cArgs...)
 			if err != nil {
 				return err
 			}
 			defer cRows.Close()
-			total := 0
 			for cRows.Next() {
 				var pid string
+				var machine sql.NullString
 				var cnt int
-				if err := cRows.Scan(&pid, &cnt); err != nil {
+				if err := cRows.Scan(&pid, &machine, &cnt); err != nil {
 					return err
 				}
-				res.ProjectCounts[pid] = cnt
-				total += cnt
+				res.ProjectCounts[pid] += cnt
+				if machine.Valid {
+					res.MachineCounts[machine.String] += cnt
+				}
+				res.TotalCount += cnt
 			}
 			if err := cRows.Err(); err != nil {
 				return err
 			}
-			res.TotalCount = total
 		}
 		return nil
 	})

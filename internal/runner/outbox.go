@@ -838,3 +838,21 @@ func (o *LocalOutbox) CountBusSpool(ctx context.Context) (int, error) {
 	}
 	return cnt, nil
 }
+
+// sampleSpool bounds telemetry work on the single SQLite connection independently of lease renewal.
+func (o *LocalOutbox) sampleSpool(ctx context.Context) (bus, outbox *int) {
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if n, err := o.CountBusSpool(ctx); err == nil {
+		bus = &n
+	}
+	var pending int
+	if err := o.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM outbox_items i
+		JOIN attempt_cursors c ON i.attempt_id = c.attempt_id
+		WHERE i.outbox_seq > c.acked_seq
+	`).Scan(&pending); err == nil {
+		outbox = &pending
+	}
+	return bus, outbox
+}

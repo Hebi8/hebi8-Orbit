@@ -75,6 +75,7 @@ beforeEach(async () => {
   fleet.latest = { tag: version, version: '0.4.0', assets: [asset] };
   fleet.nodes = fleet.nodes.map((node) => ({ ...node, updateAvailable: node.online }));
   vi.spyOn(api, 'bootstrap').mockResolvedValue(boot);
+  vi.spyOn(api, 'listMachines').mockImplementation(preview.listMachines);
   vi.spyOn(api, 'createWSTicket').mockResolvedValue({ ticket: 'fixture' });
   vi.spyOn(api, 'getNetworkSettings').mockImplementation(preview.getNetworkSettings);
   vi.spyOn(api, 'listClients').mockResolvedValue([]);
@@ -131,7 +132,7 @@ test('standalone controller is independent of offline duty order and exposes han
   expect(host.querySelector('.handover-route').textContent).toContain('Lunar Hub');
   expect(host.querySelector('.handover-panel').textContent).toContain('原纯主控节点将自动安全退位并停止写入');
   await click(host.querySelector('.host-row'));
-  expect(host.querySelector('.ws-pop-sub').textContent).toContain('已连接 · 纯主控 + 2/4');
+  expect(host.querySelector('.ws-pop-sub').textContent).toContain('已连接 · 纯主控 + 3/5');
   expect(host.querySelectorAll('.node-list > .node-row:first-child svg.phase-glyph circle')).toHaveLength(2);
   const link = [...host.querySelectorAll('.ws-pop-foot button')].find((b) => b.textContent.includes('可更新至'));
   expect(link.textContent).toContain(version);

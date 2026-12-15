@@ -597,6 +597,8 @@ projects:
 |---|---|---|
 | **总览与收件箱** | `GET /api/bootstrap` | **在单个只读事务内**返回 `projects`、`machines`、`openInboxItems`、`setup` 与同一快照时刻的 `snapshotSeq`，确保后续 WS 衔接无缺口 |
 | **任务管理** | `POST /api/projects/:projectId/tasks` | 必填 `goal`、`requiredCapability?`、`adapter?`、`config?`；支持 `Idempotency-Key`；路由解析后统一做权限护栏（PA 禁入 `ssh_deploy`） |
+| | `GET /api/tasks?archived=only&topLevelOnly=1` | `machineId` 按最大 `attempt_no` 的机器筛选，与项目和搜索一起在排序、200 条上限前生效。顶层归档全量返回 `projectCounts`、`machineCounts`、`totalCount`。无执行记录的任务不计入任一机器。 |
+| | `POST /api/tasks/:taskId/sources` | 与创建任务的 `sources[]` 共用校验，只写 `link`、`file`、`h8s`、`h8c`。[锚点格式与旧库迁移](../ux/ade-roadmap-and-pipeline-spec.md#wave-1) 保留历史 `nmem` 引用，禁止新增或单独删除。 |
 | | `GET /api/projects/:projectId/tasks` | 任务列表（含当前活跃 `attempt` 状态、`waitingReason`、未决批注数） |
 | | `GET /api/tasks/:taskId/timeline?beforeSeq=&includeRaw=0` | 默认仅返 `visibility != 'raw_acp'` 的折叠时间线；点开胶囊按 `attemptId` 懒拉 `raw_acp` |
 | | `POST /api/tasks/:taskId/followup` | 追加指令或切能力继续；若当前 Attempt 仍在 `running`/`swarm_monitoring`，可选 `mode: 'queue' \| 'fork_new_session'`，绝不往活跃旧 session 硬塞 |
@@ -622,6 +624,7 @@ projects:
 #### Startup, transport and client liveness
 
 - `GET /api/bootstrap` omits each agent's `commands`. `GET /api/machines` returns complete catalogs. The composer uses the active timeline's commands when present, otherwise it loads the selected machine and adapter on demand. New Thread preloads the same one-minute query.
+- Visible machine lists refresh every 15 seconds. Bootstrap and the full list share `MachineView.spool` for registered Runners. The Hub combines the latest in-memory sample with the count of uncertain approvals on unarchived tasks whose latest business attempt still needs verification. A connection replacement clears the old sample. Disconnecting retains it with `connected: false`. With neither a sample nor an uncertain approval, omit the field. Queue counts never authorize redelivery.
 - Outside preview, the last successful bootstrap is a display-only snapshot in `orbit.bootSnapshot.v1`. A stored client or development token is required to display it. A 401 or logout removes it. Only a fresh bootstrap can start the WebSocket, redirect to onboarding or set the authenticated machine identity.
 - The Hub negotiates gzip for JSON, text, JavaScript and SVG with `Vary: Accept-Encoding`. WebSocket upgrades, blob and Runner transfers, byte ranges, HEAD, 204, 304 and pre-encoded responses bypass compression. Existing `/assets/` files are immutable for one year. Entry HTML and SPA fallbacks use `no-cache`.
 - On `/ws/client`, a client `{"type":"ping"}` receives a `pong` with `serverTime` in Unix milliseconds. Neither frame advances the event cursor. Every server frame resets the idle timer. The client probes after 30 seconds of silence and reconnects at 40 seconds using the last applied sequence. Network recovery and a return to the foreground interrupt reconnect backoff. An open socket idle for at least 10 seconds gets a probe with a 10-second deadline.
@@ -632,6 +635,8 @@ projects:
 
 #### 握手与状态对账（`runner.hello` / `hub.welcome`）
 
+握手和心跳均可独立省略采样失败的队列项。零值代表实测为空。`outboxPending` 统计高于各 attempt 连续 ACK 水位的行，`busSpoolPending` 统计本机总线待补传行。Hub 只接收当前连接和对应实例的样本，按接收时间记录 `sampledAt`。详见 [Runner 采样契约](../ux/ade-roadmap-and-pipeline-spec.md#runner)。
+
 断线重连后第一帧必须完成**活体对账**，区分「同一进程的 Tailscale 瞬断重连」与「Runner 进程重启」，既补发丢失的审批决定，也准确标出确定过期 vs 崩溃未知窗口：
 
 ```jsonc
@@ -639,6 +644,8 @@ projects:
 {
   "type": "runner.hello",
   "protocolVersion": 1,
+  "outboxPending": 3,
+  "busSpoolPending": 0,
   "machineId": "mac-node",
   "runnerInstanceId": "run_01J...",   // 每次进程启动生成新 UUID；变化即代表进程重启过
   "runnerVersion": "0.2.0",
@@ -681,7 +688,7 @@ projects:
 | Hub → Runner | `approval.decision` | `{ approvalId, decisionId, attemptId, payloadSha256, optionId, decidedBy }` → Runner 按 `decisionId` 幂等去重；核对内存挂起句柄的 `approvalId + payloadSha256` 一致后回写 ACP `session/request_permission` 响应，再通过统一 Outbox 上报 `approval_ack`。若句柄已不在，回报 `approval.stale`。 |
 | Hub → Runner | `session.close` | `{ wbSessionId, providerSessionId }` → 进入该 session 串行队列并关闭空闲 worker。 |
 | Hub → Runner | `runner.config` / `runner.rpc` | 热下发每机 Agent 覆盖配置或按需触发 `probe \| test_agent \| install_bridge \| list_dirs \| check_repo`（详见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)）。 |
-| Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, liveAttemptLeaseTokens[], resources, workerRssMb }`；Hub 仅续延仍处于活跃态且未过期的 `attempts.lease_expires_at`。 |
+| Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`；Hub 仅续延仍处于活跃态且未过期的 `attempts.lease_expires_at`。 |
 | Runner → Hub | `attempt.outbox_batch` | **每 Attempt 唯一有序通道**（统一承载事件、状态变更、审批请求、审批回执、交付发布、消息板帧）：`{ attemptId, leaseToken, items: [{ outboxSeq, eventId, frameType, payload, ts }] }`。 |
 | Hub → Runner | `hub.outbox_ack` | `{ attemptId, ackedOutboxSeq, acceptedMode: 'active' \| 'late_history' }`。Hub 严格按连续序号推进，确认后 Runner 才裁剪本地 Outbox。 |
 

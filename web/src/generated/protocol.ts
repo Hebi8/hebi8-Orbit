@@ -117,7 +117,7 @@ export type OutboxFrameType = (typeof OutboxFrameTypeValues)[number];
 export const OutboxAcceptedModeValues = ["active", "late_history"] as const;
 export type OutboxAcceptedMode = (typeof OutboxAcceptedModeValues)[number];
 
-export const TaskSourceKindValues = ["file", "link", "nmem"] as const;
+export const TaskSourceKindValues = ["file", "link", "nmem", "h8s", "h8c"] as const;
 export type TaskSourceKind = (typeof TaskSourceKindValues)[number];
 
 export const BoardMessageStatusValues = ["posted", "consumed"] as const;
@@ -353,6 +353,15 @@ export interface AgentProbe {
   probedAt?: number;
 }
 
+export interface RunnerSpoolView {
+  machineId: string;
+  connected: boolean;
+  sampledAt?: number | null;
+  busSpoolPending?: number | null;
+  outboxPending?: number | null;
+  uncertainApprovalCount: number;
+}
+
 export interface MachineView {
   machineId: string;
   hostname?: string;
@@ -377,6 +386,7 @@ export interface MachineView {
   runnerVersion?: string;
   lastSeenAt?: number | null;
   latencyMs?: number;
+  spool?: RunnerSpoolView | null;
   updatedAt: number;
 }
 
@@ -865,6 +875,7 @@ export interface TaskSummary {
 export interface ListTasksResponse {
   tasks: TaskSummary[];
   projectCounts?: Record<string, number>;
+  machineCounts?: Record<string, number>;
   totalCount?: number;
 }
 
@@ -2243,6 +2254,8 @@ export interface RunnerHelloFrame {
   livePendingApprovalIds: string[];
   handledApprovalDecisions: HandledApprovalDecision[];
   resources: Record<string, ResourceState>;
+  busSpoolPending?: number | null;
+  outboxPending?: number | null;
 }
 
 export interface ApprovalDecisionPayload {
@@ -2362,6 +2375,8 @@ export interface RunnerHeartbeatFrame {
   liveAttemptLeaseTokens: LiveAttemptLease[];
   resources: Record<string, ResourceState>;
   workerRssMb: number;
+  busSpoolPending?: number | null;
+  outboxPending?: number | null;
 }
 
 export interface OutboxItem {
