@@ -93,7 +93,11 @@ export function createPreviewApi(now = Date.now()) {
         inboxId: a.approvalId, projectId: a.projectId, taskId: a.taskId, category: 'approval_pending',
         refId: a.approvalId, title: a.actionName, summary: '', priority: 1, state: 'open', createdAt: a.createdAt, updatedAt: a.createdAt,
       }));
-      return structuredClone(boot);
+      const snapshot = structuredClone(boot);
+      for (const machine of snapshot.machines) {
+        for (const agent of machine.agents ?? []) delete agent.commands;
+      }
+      return snapshot;
     },
     async listTasksWithMeta(opts) { return filterTasks(opts); },
     async listAllTasks(opts) { return filterTasks(opts).tasks; },

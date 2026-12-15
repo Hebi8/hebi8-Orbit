@@ -80,16 +80,12 @@ func main() {
 		mu.Unlock()
 	}
 
-	// Lightweight loopback server solely for the embedded setup screen.
+	// Loopback setup and desktop helper endpoints.
 	setupOrigin, closeSetupSrv, err := startSetupServer(*configDir, runtimeMgr, getHubURL, func() string {
 		mu.RLock()
 		defer mu.RUnlock()
 		return currentMode
-	}, func(u, mode string) {
-		setHubState(u, mode)
-		cfg.HubURL = u
-		cfg.Mode = mode
-	})
+	}, setHubState)
 	if err != nil {
 		log.Fatalf("h8o-client: start setup server: %v", err)
 	}
@@ -112,27 +108,27 @@ func main() {
 			if !hasRemote {
 				if hubURL, _, _, sErr := runtimeMgr.StartOrAttachLocal(context.Background(), *configDir); sErr == nil && hubURL != "" {
 					setHubState(hubURL, "local")
-					cfg.HubURL = hubURL
-					cfg.Mode = "local"
 					initialURL = runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, getHubURL(), "")
 				} else if sErr != nil {
 					log.Printf("h8o-client: auto-start local hub unavailable (%v); showing setup screen", sErr)
 				}
 			}
-		} else {
-			switch cfg.Mode {
-			case "local":
-				// Always check local Hub & local Runner independently (even if Hub is already attached).
-				if hubURL, _, _, sErr := runtimeMgr.StartOrAttachLocal(context.Background(), *configDir); sErr == nil {
-					setHubState(hubURL, "local")
-					cfg.HubURL = hubURL
-				}
-			case "remote":
-				// Restore managed remote Runner if user opted in ("让这台机器执行任务") during join.
-				if cfg.RunLocalRunner {
+		} else if cfg.Mode == "remote" {
+			initialURL = runtimeMgr.BuildDesktopDirectURL(getHubURL(), "")
+			if cfg.RunLocalRunner {
+				go func() {
+					runtimeMgr.switchMu.Lock()
+					defer runtimeMgr.switchMu.Unlock()
 					if rErr := runtimeMgr.EnsureRemoteRunner(*configDir); rErr != nil {
 						log.Printf("h8o-client: warning restoring remote runner: %v", rErr)
 					}
+				}()
+			}
+		} else {
+			if cfg.Mode == "local" {
+				// Always check local Hub & local Runner independently (even if Hub is already attached).
+				if hubURL, _, _, sErr := runtimeMgr.StartOrAttachLocal(context.Background(), *configDir); sErr == nil {
+					setHubState(hubURL, "local")
 				}
 			}
 			initialURL = runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, getHubURL(), "")
@@ -170,6 +166,19 @@ func main() {
 		mainWin = w
 
 		page := w.Page()
+		notifyDownload := func(d *mygo.Download) {
+			script := desktopDownloadScript(d)
+			mygo.RunOnMain(func() {
+				_, _ = page.Eval(script)
+			})
+		}
+		page.OnWillDownload(func(e *mygo.DownloadEvent) {
+			// Keep mygo's unique Downloads path. An empty path cancels before OnDownloadDone.
+			if e.Path == "" {
+				notifyDownload(&mygo.Download{Path: e.SuggestedName, Err: fmt.Errorf("无法访问下载文件夹")})
+			}
+		})
+		page.OnDownloadDone(notifyDownload)
 		// Hand off IDE deep-links (cursor://, vscode://, zed://, antigravity://) and cross-origin URLs
 		// (e.g. Ryugi :8443 canvases) natively via OS shell with zero browser prompt friction.
 		page.OnWillNavigate(func(e *mygo.NavigateEvent) {
@@ -267,7 +276,7 @@ func main() {
 				hub := getHubURL()
 				target := setupOrigin + "/"
 				if hub != "" {
-					target = hub + "/#/hebi8"
+					target = runtimeMgr.BuildDesktopDirectURL(hub, "#/hebi8")
 				}
 				mygo.App.Focus()
 				openMainWindow(target)
@@ -281,7 +290,7 @@ func main() {
 		if !hasVisibleWindows {
 			hub := getHubURL()
 			if hub != "" {
-				openMainWindow(runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, hub, ""))
+				openMainWindow(runtimeMgr.BuildDesktopDirectURL(hub, ""))
 			} else {
 				openMainWindow(setupOrigin + "/")
 			}
@@ -525,6 +534,13 @@ func startSetupServer(
 	localSSHHandler := newLocalSSHCandidatesHandler(getHubURL, setupOrigin, SSHMatchOptions{})
 	mux.HandleFunc("GET /api/local-ssh-candidates", localSSHHandler)
 	mux.HandleFunc("OPTIONS /api/local-ssh-candidates", localSSHHandler)
+
+	handoff := newLocalAuthHandoffHandler(configDir, getHubURL, setupOrigin)
+	mux.HandleFunc("POST /api/local-auth/handoff", handoff)
+	mux.HandleFunc("OPTIONS /api/local-auth/handoff", handoff)
+	reveal := newDownloadRevealHandler(getHubURL, setupOrigin, mygo.Shell.ShowItemInFolder)
+	mux.HandleFunc("POST /api/local-downloads/reveal", reveal)
+	mux.HandleFunc("OPTIONS /api/local-downloads/reveal", reveal)
 
 	statusFn := func() LocalCoreHelperResponse {
 		core := runtimeMgr.LocalCoreStatus()

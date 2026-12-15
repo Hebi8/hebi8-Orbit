@@ -95,6 +95,7 @@
     - `POST /api/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel`
   - `GET /api/machines/{id}/dirs?path=...`（限定 `$HOME` 子树、防 symlink 越界、最多 500 目录项，标出 `isGitRepo`）
   - `GET/PATCH /api/network/settings`、`POST /api/network/tailscale-enable`
+    - The Hub probes Tailscale in the background at startup. Bootstrap reads the last inspection immediately and schedules one refresh when it is missing or at least 60 seconds old. Without the CLI it uses the saved origin as a display hint. Settings reuses an inspection for 30 seconds. `GET /api/network/settings?refresh=1` and changes to Serve run a synchronous inspection and update the cache.
   - `POST /api/projects`（经在线机器 `check_repo` 校验后动态注册 `source='ui'` 项目，自动建 bare mirror）、`DELETE /api/projects/{id}`（仅限 `source='ui'`）
   - `POST /api/onboarding/complete`
 
@@ -145,3 +146,10 @@
 - **Desktop (`desktop/`)**：
   - `scripts/package-mac-app.sh` 同时打包 `h8o-hub`、`h8o-runner`、`h8o` 到 `hebi8-Orbit.app/Contents/Resources/bin/`，并内置 `assets/icons/AppIcon.icns`，令 `hebi8-Orbit.app` 开箱即用无外置依赖；
   - `desktop/setup.html` 采用干净两卡（使用本机工作区 / 配对加入其他网络），全流程人话文案，无内部术语泄漏。
+
+### Desktop startup and local helpers
+
+- A configured remote workspace opens directly at `/?orbitDesktop=1&desktopHelper=<port>` while its opted-in Runner starts in the background. Activation and the Hebi8 shortcut use the direct URL too. Explicit joins, network switches, local starts, migrations and external browser launches keep the one-use handoff URL.
+- On missing credentials or a bootstrap 401, the WebView can request one automatic handoff per page load. The loopback `POST /api/local-auth/handoff` exchanges the selected profile's credentials with that Hub within four seconds. Only the code reaches the WebView, which claims it through `POST /api/auth/handoff/claim` and stores the returned client token and machine identity.
+- Managed PID records include the OS process identity and the version from `--version`. Before reusing a managed Hub or Runner, the desktop checks the installed binary. A known target version replaces a mismatched or unversioned managed process. A Hub with no matching process identity stays externally managed.
+- WebView downloads keep the unique name chosen by mygo in Downloads. Completion and failure emit `orbit:desktop-download`. The loopback `POST /api/local-downloads/reveal` accepts a clean absolute path to an existing regular file contained in Downloads. Both helper routes enforce the current Hub or setup origin and require `X-Orbit-Request: 1` on POST.

@@ -107,7 +107,12 @@ test('even unsupported preview methods cannot call a live Hub or desktop helper'
   const live = { ...api };
   try {
     installPreviewApi();
-    expect((await api.bootstrap()).activeTasks.length).toBeGreaterThan(0);
+    const snapshot = await api.bootstrap();
+    expect(snapshot.activeTasks.length).toBeGreaterThan(0);
+    expect(snapshot.machines[0].agents[0].commands).toBeUndefined();
+    expect((await api.listMachines())[0].agents[0].commands).toHaveLength(2);
+    await expect(api.requestDesktopAuthHandoff()).rejects.toThrow();
+    await expect(api.revealDesktopDownload('/home/orbit/Downloads/notes.md')).rejects.toThrow();
     expect(await api.fetchBlobText(media[2].sha256)).toContain('移动中的工作台');
     await expect(api.createWSTicket()).rejects.toThrow();
     await expect(api.stopDesktopLocalCore()).rejects.toThrow();

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, X } from 'lucide-react';
 import type { Hebi8MainResponse } from './generated/protocol';
@@ -18,6 +18,7 @@ import {
   ApiError,
   api,
   errMsg,
+  getDesktopHelperPort,
   isDesktopShell,
   openDesktopSetup,
   setStoredClientToken,
@@ -39,7 +40,30 @@ import { ProjectsListPage } from './pages/ProjectsListPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SessionPage } from './session/SessionPage';
 import { applyThemeToDocument, toast, useWorkbenchStore } from './store/useWorkbenchStore';
-import { ReviewOverlay } from './windows/ReviewOverlay';
+import { isPreview } from './preview/mode';
+
+const ReviewOverlay = lazy(() => import('./windows/ReviewOverlay').then((m) => ({ default: m.ReviewOverlay })));
+
+function useDesktopDownloads() {
+  useEffect(() => {
+    if (isPreview || !isDesktopShell()) return;
+    const onDownload = (event: Event) => {
+      const { phase, name, path, error } = (event as CustomEvent<{
+        phase: 'done' | 'error'; name: string; path: string; error: string;
+      }>).detail;
+      if (phase === 'error') {
+        toast(`下载失败：${error}`, 'err');
+        return;
+      }
+      toast(`已下载 ${name}`, 'info', getDesktopHelperPort() === null ? undefined : {
+        label: '在文件夹中显示',
+        onClick: () => void api.revealDesktopDownload(path).catch((err) => toast(errMsg(err), 'err')),
+      });
+    };
+    window.addEventListener('orbit:desktop-download', onDownload);
+    return () => window.removeEventListener('orbit:desktop-download', onDownload);
+  }, []);
+}
 
 function Toast() {
   const t = useWorkbenchStore((s) => s.toast);
@@ -351,6 +375,7 @@ export function App() {
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const cmdkOpen = useWorkbenchStore((s) => s.cmdkOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
+  const reviewOpen = useWorkbenchStore((s) => s.review !== null);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const hubMigration = useWorkbenchStore((s) => s.hubMigration);
   const setHubMigration = useWorkbenchStore((s) => s.setHubMigration);
@@ -359,11 +384,14 @@ export function App() {
 
   const isPublicRoute = route.name === 'auth' || route.name === 'join';
   const bootQ = useBootstrap(!isPublicRoute);
-  useRealtimeSync(isPublicRoute ? undefined : bootQ.data?.snapshotSeq);
+  const unauthorized = bootQ.error instanceof ApiError && bootQ.error.status === 401;
+  const confirmedBoot = isPublicRoute || bootQ.isPlaceholderData || unauthorized ? undefined : bootQ.data;
+  useRealtimeSync(confirmedBoot?.snapshotSeq);
+  useDesktopDownloads();
   useGlobalKeys();
 
   useCurfew();
-  useHubLatency(!!bootQ.data);
+  useHubLatency(!!confirmedBoot);
 
   useEffect(() => applyThemeToDocument(theme), [theme]);
 
@@ -376,18 +404,18 @@ export function App() {
   // Auto-hydrate current client device identity from server-authenticated bootstrap
   // (fixes Mac mini desktop client mistakenly displaying hub's local_ws machine as "本机").
   useEffect(() => {
-    const serverCurrent = boot?.setup?.currentMachineId;
+    const serverCurrent = confirmedBoot?.setup?.currentMachineId;
     if (serverCurrent && serverCurrent !== storedLocalMachineId) {
       setLocalMachineId(serverCurrent);
     }
-  }, [boot?.setup?.currentMachineId, storedLocalMachineId, setLocalMachineId]);
+  }, [confirmedBoot?.setup?.currentMachineId, storedLocalMachineId, setLocalMachineId]);
 
   // Auto-guide first-time workspaces through local agent discovery & setup onboarding.
   useEffect(() => {
-    if (boot?.setup?.needsOnboarding && route.name === 'home') {
+    if (confirmedBoot?.setup?.needsOnboarding && route.name === 'home') {
       replaceHash(paths.onboarding());
     }
-  }, [boot?.setup?.needsOnboarding, route.name]);
+  }, [confirmedBoot?.setup?.needsOnboarding, route.name]);
 
   if (route.name === 'auth') {
     return <AuthHandoffScreen code={route.code} />;
@@ -396,7 +424,7 @@ export function App() {
     return <JoinHintScreen code={route.code} scope={route.scope} />;
   }
 
-  if (!boot) {
+  if (!boot || unauthorized) {
     if (bootQ.isError) return <BootError error={bootQ.error} onRetry={() => void bootQ.refetch()} />;
     return <div className="empty" style={{ marginTop: '30vh' }}>连接中…</div>;
   }
@@ -559,7 +587,7 @@ export function App() {
           hebi8Mark={hebi8NavMark}
         />
       </div>
-      <ReviewOverlay boot={boot} />
+      {reviewOpen && <Suspense fallback={null}><ReviewOverlay boot={boot} /></Suspense>}
       {cmdkOpen && <CommandPalette boot={boot} />}
       {machinesOpen && (
         <MachinesPopover

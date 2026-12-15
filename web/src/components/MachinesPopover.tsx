@@ -97,7 +97,7 @@ export function MachinesPopover({
   const headerTone =
     latency === null || !anyOnline
       ? 'off'
-      : isFailoverActive || (typeof latency === 'number' && latency >= 80)
+      : isFailoverActive || (typeof latency === 'number' && latency > 800)
         ? 'mid'
         : 'good';
 

@@ -523,7 +523,18 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			var cm protocol.WSClientMessage
-			if json.Unmarshal(data, &cm) == nil && cm.Type == protocol.WSClientWatchAttempts {
+			if json.Unmarshal(data, &cm) != nil {
+				continue
+			}
+			switch cm.Type {
+			case protocol.WSClientPing:
+				if err := wsEntry.writeData(protocol.WSServerMessage{
+					Type:       protocol.WSMessagePong,
+					ServerTime: time.Now().UnixMilli(),
+				}, nil); err != nil {
+					return
+				}
+			case protocol.WSClientWatchAttempts:
 				s.broker.SetWatchedAttempts(sub, cm.AttemptIDs)
 			}
 		}

@@ -1,0 +1,275 @@
+package hub
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
+)
+
+func newTransportHub(t *testing.T) *Server {
+	t.Helper()
+	data := t.TempDir()
+	st, err := store.Open(t.Context(), filepath.Join(data, "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	s, err := NewServer(t.Context(), ServerOptions{
+		HubConfig: protocol.HubConfig{
+			DataDir: data, ListenAddr: "127.0.0.1:4310", DevToken: "test",
+			HubOrigin: "https://orbit.example.ts.net",
+		},
+		Store: st,
+		WebFS: fstest.MapFS{
+			"index.html":          {Data: []byte("<html>orbit</html>")},
+			"assets/app-hash.js":  {Data: []byte("const orbit = true;")},
+			"assets/app-hash.css": {Data: []byte("body { margin: 0 }")},
+			"assets/app-hash.svg": {Data: []byte("<svg/>")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Shutdown)
+	return s
+}
+
+func transportRequest(s *Server, method, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "http://127.0.0.1:4310"+path, strings.NewReader(body))
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("Accept-Encoding", "br, gzip")
+	r.Header.Set("X-Orbit-Request", "1")
+	r.Header.Set("X-Orbit-Dev-Token", "test")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func decodedResponse(t *testing.T, w *httptest.ResponseRecorder) []byte {
+	t.Helper()
+	if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "gzip" ||
+		w.Header().Get("Vary") != "Accept-Encoding" || w.Header().Get("Content-Length") != "" {
+		t.Fatalf("unexpected compressed response: %d %v", w.Code, w.Header())
+	}
+	z, err := gzip.NewReader(w.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	body, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestHubCompressionAndAssetCaching(t *testing.T) {
+	s := newTransportHub(t)
+	if !json.Valid(decodedResponse(t, transportRequest(s, "GET", "/api/bootstrap", ""))) {
+		t.Fatal("invalid compressed bootstrap")
+	}
+	for path, content := range map[string]string{
+		"/assets/app-hash.js":  "const orbit = true;",
+		"/assets/app-hash.css": "body { margin: 0 }",
+		"/assets/app-hash.svg": "<svg/>",
+	} {
+		w := transportRequest(s, "GET", path, "")
+		if string(decodedResponse(t, w)) != content || w.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+			t.Fatalf("invalid immutable asset %s: %v", path, w.Header())
+		}
+	}
+	for _, path := range []string{"/", "/index.html", "/deep/link", "/assets/missing.js"} {
+		w := transportRequest(s, "GET", path, "")
+		if string(decodedResponse(t, w)) != "<html>orbit</html>" || w.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatalf("invalid index at %s: %v", path, w.Header())
+		}
+	}
+	const data = "immutable bytes"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
+	if res := transportRequest(s, "PUT", "/api/blobs/"+digest, data); res.Code != 200 {
+		t.Fatalf("upload: %d %s", res.Code, res.Body)
+	}
+	for _, prefix := range []string{"/api/v1/blobs/", "/api/blobs/"} {
+		w := transportRequest(s, "GET", prefix+digest, "")
+		if w.Code != 200 || w.Header().Get("Content-Encoding") != "" || w.Body.String() != data {
+			t.Fatalf("unexpected blob: %d %v", w.Code, w.Header())
+		}
+	}
+}
+
+func TestGzipPassThroughAndFlush(t *testing.T) {
+	for _, tc := range []struct {
+		path, method, accept, upgrade, encoding string
+		status                                  int
+	}{
+		{"/ws/client", "GET", "gzip", "", "", 200},
+		{"/stream", "GET", "gzip", "websocket", "", 200},
+		{"/api/runner/transfer", "GET", "gzip", "", "", 200},
+		{"/api/blobs/hash", "GET", "gzip", "", "", 404},
+		{"/api/v1/blobs/hash", "GET", "gzip", "", "", 404},
+		{"/", "HEAD", "gzip", "", "", 200},
+		{"/", "GET", "gzip;q=0, br", "", "", 200},
+		{"/", "GET", "gzip", "", "br", 200},
+		{"/", "GET", "gzip", "", "", 204},
+		{"/", "GET", "gzip", "", "", 304},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Header.Set("Accept-Encoding", tc.accept)
+		r.Header.Set("Upgrade", tc.upgrade)
+		w := httptest.NewRecorder()
+		gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if tc.encoding != "" {
+				w.Header().Set("Content-Encoding", tc.encoding)
+			}
+			w.WriteHeader(tc.status)
+		})).ServeHTTP(w, r)
+		if w.Code != tc.status || w.Header().Get("Content-Encoding") != tc.encoding || w.Body.Len() != 0 {
+			t.Fatalf("did not pass through %+v: %v", tc, w.Header())
+		}
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Accept-Encoding", "gzip;q=1")
+	gzipMiddleware(http.HandlerFunc(func(out http.ResponseWriter, _ *http.Request) {
+		out.Header().Set("Content-Length", "6")
+		_, _ = io.WriteString(out, "one")
+		out.(http.Flusher).Flush()
+		if !w.Flushed || w.Body.Len() == 0 {
+			t.Fatal("compressed body was not flushed")
+		}
+		_, _ = io.WriteString(out, "two")
+	})).ServeHTTP(w, r)
+	if !bytes.Equal(decodedResponse(t, w), []byte("onetwo")) {
+		t.Fatal("corrupt compressed stream")
+	}
+}
+
+func TestTailscaleBootstrapNeverWaitsForProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX Tailscale fixture")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+cd "$(dirname "$0")"
+case "$1 $2" in
+  "status --json")
+    echo probe >> calls
+    while [ ! -f ready ]; do sleep 0.02; done
+    echo '{"BackendState":"Running","Self":{"DNSName":"orbit.example.ts.net."}}' ;;
+  "serve status")
+    if [ -f enabled ]; then
+      echo '{"Web":{"orbit.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:4310"}}}}}'
+    else
+      echo '{}'
+    fi ;;
+  "serve --bg") touch enabled ;;
+  "serve --https=443") rm -f enabled ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "tailscale"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := newTransportHub(t)
+	count := func() int {
+		data, _ := os.ReadFile(filepath.Join(dir, "calls"))
+		return bytes.Count(data, []byte("probe"))
+	}
+	wait := func(check func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for !check() {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for Tailscale probe")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	wait(func() bool { return count() == 1 })
+	bootstrap := func() protocol.SetupStatusView {
+		t.Helper()
+		var boot protocol.BootstrapResponse
+		if err := json.Unmarshal(decodedResponse(t, transportRequest(s, "GET", "/api/bootstrap", "")), &boot); err != nil {
+			t.Fatal(err)
+		}
+		return *boot.Setup
+	}
+	start := time.Now()
+	for range 3 {
+		if got := bootstrap(); got.TailscaleOrigin != "https://orbit.example.ts.net" || got.TailscaleShared {
+			t.Fatalf("unexpected cold state: %+v", got)
+		}
+	}
+	if time.Since(start) > 2*time.Second || count() != 1 {
+		t.Fatal("bootstrap blocked or started extra CLI probes")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refreshed := func() bool {
+		s.tsCacheMu.Lock()
+		defer s.tsCacheMu.Unlock()
+		return !s.tsRefreshing && !s.tsCachedAt.IsZero()
+	}
+	wait(refreshed)
+	settings := func(suffix string) protocol.NetworkSettingsView {
+		t.Helper()
+		var view protocol.NetworkSettingsView
+		if err := json.Unmarshal(decodedResponse(t, transportRequest(s, "GET", "/api/network/settings"+suffix, "")), &view); err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	if !settings("").TailscaleAvailable || count() != 1 {
+		t.Fatal("settings did not reuse the fresh background result")
+	}
+	settings("?refresh=1")
+	if count() != 2 {
+		t.Fatal("explicit refresh did not run")
+	}
+	age := func(d time.Duration) {
+		s.tsCacheMu.Lock()
+		s.tsCachedAt = time.Now().Add(-d)
+		s.tsCacheMu.Unlock()
+	}
+	age(31 * time.Second)
+	bootstrap()
+	if count() != 2 || !refreshed() {
+		t.Fatal("bootstrap refreshed before the one-minute limit")
+	}
+	settings("")
+	if count() != 3 {
+		t.Fatal("settings did not refresh after 30 seconds")
+	}
+	age(61 * time.Second)
+	bootstrap()
+	wait(refreshed)
+	if count() != 4 {
+		t.Fatal("bootstrap did not refresh expired state")
+	}
+	decodedResponse(t, transportRequest(s, "POST", "/api/network/tailscale-enable", `{"confirm":true}`))
+	if !bootstrap().TailscaleShared || !settings("").TailscaleShared {
+		t.Fatal("enable did not refresh cached state")
+	}
+	decodedResponse(t, transportRequest(s, "POST", "/api/network/tailscale-disable", ""))
+	if bootstrap().TailscaleShared || settings("").TailscaleShared {
+		t.Fatal("disable did not refresh cached state")
+	}
+}

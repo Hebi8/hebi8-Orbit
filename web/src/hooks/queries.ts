@@ -1,7 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { MachineView, ProjectView, TaskSummary } from '../generated/protocol';
-import { api } from '../lib/api';
+import {
+  api, ApiError, getDesktopHelperPort, getStoredClientToken, getStoredDevToken,
+  readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken,
+} from '../lib/api';
+import { isPreview } from '../preview/mode';
 import {
   attemptWatchRegistry,
   bindAttemptRawSyncToQueryClient,
@@ -12,7 +16,43 @@ import { resolveClientLocalMachineId } from '../lib/ide';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export function useBootstrap(enabled = true) {
-  return useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap, enabled, staleTime: 10_000 });
+  const attemptedHandoff = useRef(false);
+  const restoreDesktopAuth = async () => {
+    if (attemptedHandoff.current || getDesktopHelperPort() === null) return false;
+    attemptedHandoff.current = true;
+    try {
+      const { code } = await api.requestDesktopAuthHandoff();
+      const { clientToken, machineId } = await api.claimAuthHandoff(code);
+      setStoredClientToken(clientToken);
+      setStoredDevToken('');
+      if (machineId) useWorkbenchStore.getState().setLocalMachineId(machineId);
+      return true;
+    } catch {
+      // The Hub may allow a direct local connection or require manual pairing.
+      return false;
+    }
+  };
+  return useQuery({
+    queryKey: ['bootstrap'],
+    enabled,
+    staleTime: 10_000,
+    placeholderData: enabled ? readBootSnapshot : undefined,
+    retry: (count, error) => count < 1 && !(error instanceof ApiError && error.status === 401),
+    queryFn: async () => {
+      if (isPreview) return api.bootstrap();
+      if (!getStoredClientToken() && !getStoredDevToken()) await restoreDesktopAuth();
+      const boot = await api.bootstrap().catch(async (error) => {
+        if (!(error instanceof ApiError && error.status === 401) || !await restoreDesktopAuth()) throw error;
+        return api.bootstrap();
+      });
+      saveBootSnapshot(boot);
+      return boot;
+    },
+  });
+}
+
+export function useMachines(enabled = true) {
+  return useQuery({ queryKey: ['machines'], queryFn: api.listMachines, enabled, staleTime: 60_000 });
 }
 
 export function useNetworkSettings(enabled = true) {

@@ -260,7 +260,7 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 			}
 		}
 	}
-	tsAvail, tsShared, tsOrigin, _, _ := s.probeTailscaleState(ctx)
+	ts := s.setupTailscaleState()
 	discID, _ := s.store.EnsureDiscoveryID(ctx)
 	dutyPriority, activeDuty := s.effectiveDutyPriority(ctx, machines)
 	return protocol.SetupStatusView{
@@ -272,9 +272,9 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 		DutyPriority:        dutyPriority,
 		ActiveDutyMachineID: activeDuty,
 		HubOrigin:           s.effectiveHubOrigin(),
-		TailscaleAvailable:  tsAvail,
-		TailscaleShared:     tsShared,
-		TailscaleOrigin:     tsOrigin,
+		TailscaleAvailable:  ts.available,
+		TailscaleShared:     ts.shared,
+		TailscaleOrigin:     ts.origin,
 	}
 }
 
@@ -983,7 +983,7 @@ func sanitizeProjectID(s string) string {
 }
 
 func (s *Server) handleGetNetworkSettings(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.buildNetworkSettingsView(r.Context()))
+	writeJSON(w, http.StatusOK, s.buildNetworkSettingsView(r.Context(), r.URL.Query().Get("refresh") == "1"))
 }
 
 func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Request) {
@@ -1024,7 +1024,7 @@ func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.broker.Broadcast(ev)
-	writeJSON(w, http.StatusOK, s.buildNetworkSettingsView(r.Context()))
+	writeJSON(w, http.StatusOK, s.buildNetworkSettingsView(r.Context(), false))
 }
 
 func formatTailscaleOrigin(dnsName string, port int) string {
@@ -1066,7 +1066,7 @@ func (s *Server) handleTailscaleEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tsState := s.inspectTailscaleServe(r.Context(), tsBin)
+	tsState := s.networkTailscaleState(r.Context(), tsBin, true)
 	if !tsState.available {
 		writeAPIError(w, http.StatusPreconditionFailed, "ERR_TAILSCALE_OFFLINE", "Tailscale 尚未连接，请先登录 Tailscale")
 		return
@@ -1082,7 +1082,7 @@ func (s *Server) handleTailscaleEnable(w http.ResponseWriter, r *http.Request) {
 			Enabled:      true,
 			Origin:       tsState.origin,
 			TargetOrigin: tsState.origin,
-			Settings:     s.buildNetworkSettingsView(r.Context()),
+			Settings:     s.buildNetworkSettingsView(r.Context(), false),
 		})
 		return
 	}
@@ -1114,7 +1114,7 @@ func (s *Server) handleTailscaleEnable(w http.ResponseWriter, r *http.Request) {
 			SuggestedPort:  altPort,
 			ConflictDetail: fmt.Sprintf("%d 端口已被其他 Tailscale 服务占用（%s），请确认改用 %d 端口以保留现有映射", targetPort, occupiedBy, altPort),
 			Command:        altCmd,
-			Settings:       s.buildNetworkSettingsView(r.Context()),
+			Settings:       s.buildNetworkSettingsView(r.Context(), false),
 		})
 		return
 	}
@@ -1129,7 +1129,7 @@ func (s *Server) handleTailscaleEnable(w http.ResponseWriter, r *http.Request) {
 			SuggestedPort:  targetPort,
 			ConflictDetail: tsState.hint,
 			Command:        cmdPreview,
-			Settings:       s.buildNetworkSettingsView(r.Context()),
+			Settings:       s.buildNetworkSettingsView(r.Context(), false),
 		})
 		return
 	}
@@ -1142,7 +1142,7 @@ func (s *Server) handleTailscaleEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _, newOrigin, _, _ := s.probeTailscaleState(r.Context())
+	newOrigin := s.networkTailscaleState(r.Context(), tsBin, true).origin
 	if newOrigin == "" {
 		if dnsName := queryTailscaleSelfDNSName(r.Context(), tsBin); dnsName != "" {
 			newOrigin = formatTailscaleOrigin(dnsName, targetPort)
@@ -1158,14 +1158,14 @@ func (s *Server) handleTailscaleEnable(w http.ResponseWriter, r *http.Request) {
 		Origin:       newOrigin,
 		TargetOrigin: newOrigin,
 		Command:      cmdPreview,
-		Settings:     s.buildNetworkSettingsView(r.Context()),
+		Settings:     s.buildNetworkSettingsView(r.Context(), false),
 	})
 }
 
 func (s *Server) handleTailscaleDisable(w http.ResponseWriter, r *http.Request) {
 	tsBin := findTailscaleBin()
 	if tsBin != "" {
-		tsState := s.inspectTailscaleServe(r.Context(), tsBin)
+		tsState := s.networkTailscaleState(r.Context(), tsBin, true)
 		if tsState.shared && tsState.orbitPort > 0 {
 			execCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 			defer cancel()
@@ -1188,7 +1188,7 @@ func (s *Server) handleTailscaleDisable(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, protocol.TailscaleDisableResponse{
 		Disabled: true,
-		Settings: s.buildNetworkSettingsView(r.Context()),
+		Settings: s.buildNetworkSettingsView(r.Context(), true),
 	})
 }
 
@@ -1207,8 +1207,9 @@ func (s *Server) recordTailscaleSharing(ctx context.Context, origin, actorID str
 	}
 }
 
-func (s *Server) buildNetworkSettingsView(ctx context.Context) protocol.NetworkSettingsView {
-	tsAvail, tsShared, tsOrigin, conflict, conflictDetail := s.probeTailscaleState(ctx)
+func (s *Server) buildNetworkSettingsView(ctx context.Context, refresh bool) protocol.NetworkSettingsView {
+	ts := s.networkTailscaleState(ctx, findTailscaleBin(), refresh)
+	tsShared, tsOrigin := ts.shared, ts.origin
 	s.mu.RLock()
 	dyn := s.dynNet
 	s.mu.RUnlock()
@@ -1240,11 +1241,11 @@ func (s *Server) buildNetworkSettingsView(ctx context.Context) protocol.NetworkS
 		HubOrigin:              s.liveEffectiveHubOrigin(tsShared, tsOrigin),
 		ExtraOrigins:           dyn.ExtraOrigins,
 		ExtraLogins:            dyn.ExtraLogins,
-		TailscaleAvailable:     tsAvail,
+		TailscaleAvailable:     ts.available,
 		TailscaleShared:        tsShared,
 		TailscaleOrigin:        tsOrigin,
-		TailscalePortConflict:  conflict,
-		TailscaleHint:          conflictDetail,
+		TailscalePortConflict:  ts.portConflict(443) || ts.statusErr != nil,
+		TailscaleHint:          ts.hint,
 	}
 }
 
@@ -1377,24 +1378,77 @@ func sameLoopbackProxyTarget(proxyRaw, listenAddr string) bool {
 	return isLoopbackHost(pHost) && isLoopbackHost(tHost)
 }
 
-func (s *Server) inspectTailscaleServe(ctx context.Context, tsBin string) tailscaleServeInspection {
-	res := tailscaleServeInspection{occupiedPorts: map[int]string{}}
-	s.mu.RLock()
-	cfgOrigin := strings.TrimRight(strings.TrimSpace(s.hubCfg.HubOrigin), "/")
-	dynOrigin := strings.TrimRight(strings.TrimSpace(s.dynNet.TailscaleOrigin), "/")
-	listenAddr := strings.TrimSpace(s.hubCfg.ListenAddr)
-	s.mu.RUnlock()
-
+// setupTailscaleState never waits for a CLI probe, including one requested by Settings.
+func (s *Server) setupTailscaleState() tailscaleServeInspection {
+	tsBin := findTailscaleBin()
 	if tsBin == "" {
-		// Fall back to saved origin only as display hint when Tailscale CLI is absent
-		if strings.Contains(cfgOrigin, ".ts.net") {
-			res.origin = cfgOrigin
-		} else if dynOrigin != "" {
-			res.origin = dynOrigin
-		}
-		res.hint = "未安装 Tailscale"
-		return res
+		return s.initialTailscaleState(false)
 	}
+
+	s.tsCacheMu.Lock()
+	cached, at := s.tsCache, s.tsCachedAt
+	if time.Since(at) >= time.Minute && !s.tsRefreshing {
+		s.tsRefreshing = s.startBG(func() {
+			ctx, cancel := context.WithTimeout(s.lifeCtx, 5*time.Second)
+			defer cancel()
+			s.networkTailscaleState(ctx, tsBin, false)
+			s.tsCacheMu.Lock()
+			s.tsRefreshing = false
+			s.tsCacheMu.Unlock()
+		})
+	}
+	s.tsCacheMu.Unlock()
+	if at.IsZero() {
+		return s.initialTailscaleState(true)
+	}
+	return cached
+}
+
+func (s *Server) initialTailscaleState(installed bool) tailscaleServeInspection {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	origin := strings.TrimRight(strings.TrimSpace(s.dynNet.TailscaleOrigin), "/")
+	if cfg := strings.TrimRight(strings.TrimSpace(s.hubCfg.HubOrigin), "/"); strings.Contains(cfg, ".ts.net") {
+		origin = cfg
+	}
+	if !installed {
+		return tailscaleServeInspection{origin: origin, hint: "未安装 Tailscale"}
+	}
+	return tailscaleServeInspection{available: true, shared: s.dynNet.TailscaleShared, origin: origin}
+}
+
+// Serialize probes separately from cache reads. A background probe started before
+// a Serve change must never overwrite the subsequent forced inspection.
+func (s *Server) networkTailscaleState(ctx context.Context, tsBin string, refresh bool) tailscaleServeInspection {
+	fresh := func() (tailscaleServeInspection, bool) {
+		s.tsCacheMu.Lock()
+		defer s.tsCacheMu.Unlock()
+		return s.tsCache, !refresh && tsBin != "" && time.Since(s.tsCachedAt) < 30*time.Second
+	}
+	if cached, ok := fresh(); ok {
+		return cached
+	}
+	s.tsProbeMu.Lock()
+	defer s.tsProbeMu.Unlock()
+	// A concurrent inspection may have completed while we waited for the probe lock.
+	if cached, ok := fresh(); ok {
+		return cached
+	}
+	state := s.inspectTailscaleServe(ctx, tsBin)
+	if ctx.Err() == nil {
+		s.tsCacheMu.Lock()
+		s.tsCache, s.tsCachedAt = state, time.Now()
+		s.tsCacheMu.Unlock()
+	}
+	return state
+}
+
+func (s *Server) inspectTailscaleServe(ctx context.Context, tsBin string) tailscaleServeInspection {
+	if tsBin == "" {
+		return s.initialTailscaleState(false)
+	}
+	res := tailscaleServeInspection{occupiedPorts: map[int]string{}}
+	listenAddr := strings.TrimSpace(s.hubConfigSnapshot().ListenAddr)
 	pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	dnsName := queryTailscaleSelfDNSName(pctx, tsBin)

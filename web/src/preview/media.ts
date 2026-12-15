@@ -41,6 +41,8 @@ const notes = `# 移动中的工作台
 
 从书桌走到列车上，当前段落、批注和图片都留在原处。网络恢复时，只补上刚刚错过的消息。
 
+![lunar-swatches.png](/api/v1/blobs/d8f21d27972a65216ca3fae4d90df4f0b7f6c16bb3bf58cde41df20c8c1071a0)
+
 ## 观察记录
 
 | 场景 | 页面表现 | 验收方法 |
@@ -63,7 +65,7 @@ const swatches = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAgAAAABgCAMAAABcz
 export const media = [
   { path: 'lunar-drift.svg', sha256: '07d71bdc7495d9fb0be3cdf6178a7e26c6bce8021fab4db92a9bf47a02c38e73', content: new Blob([image], { type: 'image/svg+xml' }) },
   { path: 'lunar-study.html', sha256: 'c4744b5bb590cff75c12ee63e421bd76317f1e7b93f7236bab2029f5e4e00e32', content: new Blob([board], { type: 'text/html' }) },
-  { path: 'roaming-notes.md', sha256: '2e7eb2119062951fe8fe4dc5b45b06c7b6acb94b300f2f5f0f11b892ced8332d', content: new Blob([notes], { type: 'text/markdown' }) },
+  { path: 'roaming-notes.md', sha256: 'd8b6d61a4b90cc93340e2d544ea62718c75effdfdc54c78d063771900fb06d6c', content: new Blob([notes], { type: 'text/markdown' }) },
   { path: 'lunar-swatches.png', sha256: 'd8f21d27972a65216ca3fae4d90df4f0b7f6c16bb3bf58cde41df20c8c1071a0', content: new Blob([swatches], { type: 'image/png' }) },
 ];
 

@@ -265,12 +265,30 @@ export function classifyMdHref(href?: string | null): MdHrefKind {
   return 'unsafe';
 }
 
-/** URL sanitizer passed to react-markdown: permits all non-unsafe hrefs, and `https?://` only for non-href attrs (e.g. `src`). */
+/** Only a digest from an Orbit endpoint on this Hub may use authenticated media reads. */
+export function parseOrbitBlobUrl(rawSrc: string, currentOrigin?: string): string | null {
+  if (CONTROL_CHAR_RE.test(rawSrc)) return null;
+  let path = rawSrc.split(/[?#]/, 1)[0];
+  if (!rawSrc.startsWith('/')) {
+    if (!currentOrigin || !/^https?:\/\//i.test(rawSrc)) return null;
+    try {
+      const url = new URL(rawSrc);
+      if (url.origin !== currentOrigin) return null;
+      path = url.pathname;
+    } catch {
+      return null;
+    }
+  }
+  return /^\/api\/(?:v1\/)?blobs\/([0-9a-fA-F]{64})$/.exec(path)?.[1].toLowerCase() ?? null;
+}
+
+/** Keep relative image sources restricted to Orbit blobs. */
 export function safeMdUrlTransform(url: string, key: string): string {
   const trimmed = url.trim();
   if (key === 'href') {
     return classifyMdHref(trimmed) === 'unsafe' ? '' : trimmed;
   }
+  if (key === 'src' && parseOrbitBlobUrl(trimmed)) return trimmed;
   if (!CONTROL_CHAR_RE.test(trimmed) && /^https?:\/\//i.test(trimmed)) return trimmed;
   return '';
 }

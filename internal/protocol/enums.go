@@ -720,6 +720,7 @@ const (
 	WSMessageReplayEnd   WSMessageType = "replay_end"
 	WSMessageEvent       WSMessageType = "event"
 	WSMessagePing        WSMessageType = "ping"
+	WSMessagePong        WSMessageType = "pong"
 	WSMessageWatchAck    WSMessageType = "watch_ack"
 	WSMessageHubMigrated WSMessageType = "hub.migrated"
 	WSMessageAgentAuth   WSMessageType = "agent_auth"
@@ -731,6 +732,7 @@ var AllWSMessageTypes = []WSMessageType{
 	WSMessageReplayEnd,
 	WSMessageEvent,
 	WSMessagePing,
+	WSMessagePong,
 	WSMessageWatchAck,
 	WSMessageHubMigrated,
 	WSMessageAgentAuth,
@@ -742,10 +744,12 @@ type WSClientMessageType string
 
 const (
 	WSClientWatchAttempts WSClientMessageType = "watch_attempts"
+	WSClientPing          WSClientMessageType = "ping"
 )
 
 var AllWSClientMessageTypes = []WSClientMessageType{
 	WSClientWatchAttempts,
+	WSClientPing,
 }
 
 // Built-in virtual project identifiers for project-less free chat and PA sessions.

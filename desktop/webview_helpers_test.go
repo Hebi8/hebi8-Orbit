@@ -1,0 +1,174 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/egoist/mygo"
+)
+
+func TestDirectOpenAndLocalAuthHandoff(t *testing.T) {
+	t.Setenv("ORBIT_CLIENT_TOKEN", "")
+	t.Setenv("ORBIT_DEV_TOKEN", "")
+	t.Setenv("ORBIT_HUB_URL", "")
+	dir := t.TempDir()
+	var calls atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "POST" || r.URL.Path != "/api/auth/handoff" || r.Header.Get("X-Orbit-Request") != "1" {
+			t.Error("unexpected Hub handoff request")
+		}
+		switch {
+		case r.Header.Get("Authorization") == "Bearer client-test" && r.Header.Get("X-Orbit-Dev-Token") == "":
+			_, _ = io.WriteString(w, `{"code":"client-code","expiresAt":123}`)
+		case r.Header.Get("X-Orbit-Dev-Token") == "dev-test":
+			_, _ = io.WriteString(w, `{"code":"dev-code"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer remote.Close()
+	m := NewRuntimeManager(dir)
+	origin, stop, err := startSetupServer(dir, m, func() string { return remote.URL }, func() string { return "remote" }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	cfg := ClientConfig{Mode: "remote", HubURL: remote.URL, ClientToken: "client-test", DevToken: "dev-test"}
+	if err := SaveClientConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	base := remote.URL + "/?orbitDesktop=1&desktopHelper=" + strconv.Itoa(m.DesktopHelperPort())
+	if got := m.BuildDesktopDirectURL(remote.URL+"/", "#/hebi8"); got != base+"#/hebi8" || calls.Load() != 0 {
+		t.Fatalf("unexpected direct open: %s, requests=%d", got, calls.Load())
+	}
+	request := func(path, method, caller string, header bool, want int) string {
+		t.Helper()
+		req, err := http.NewRequest(method, origin+path, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", caller)
+		if header {
+			req.Header.Set("X-Orbit-Request", "1")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want || (method == "POST" && !json.Valid(data)) {
+			t.Fatalf("%s %s: %d %s, %v", method, path, resp.StatusCode, data, err)
+		}
+		if method == "OPTIONS" && (resp.Header.Get("Access-Control-Allow-Origin") != caller || resp.Header.Get("Access-Control-Allow-Methods") != "POST, OPTIONS") {
+			t.Fatal("invalid desktop preflight")
+		}
+		return strings.TrimSpace(string(data))
+	}
+	const auth = "/api/local-auth/handoff"
+	for _, path := range []string{auth, "/api/local-downloads/reveal"} {
+		request(path, "OPTIONS", remote.URL, false, 204)
+		request(path, "POST", "https://other.example.com", true, 403)
+		request(path, "POST", remote.URL, false, 403)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("unauthorized request reached the Hub")
+	}
+	if got := request(auth, "POST", remote.URL, true, 200); got != `{"code":"client-code"}` {
+		t.Fatalf("unexpected helper response %s", got)
+	}
+	if got := m.BuildDesktopOpenURL(t.Context(), dir, remote.URL, ""); got != base+"#/auth/client-code" {
+		t.Fatalf("explicit desktop switch did not use handoff: %s", got)
+	}
+	if got := m.BuildOpenURL(t.Context(), dir, remote.URL, ""); got != remote.URL+"/#/auth/client-code" {
+		t.Fatalf("external browser did not use handoff: %s", got)
+	}
+	cfg.ClientToken = ""
+	if err := SaveClientConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(auth, "POST", remote.URL, true, 200); got != `{"code":"dev-code"}` {
+		t.Fatalf("unexpected dev handoff %s", got)
+	}
+	cfg.DevToken = "expired"
+	if err := SaveClientConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(auth, "POST", remote.URL, true, 401); !strings.Contains(got, "error") {
+		t.Fatal("missing error for rejected handoff")
+	}
+	before := calls.Load()
+	cfg.HubURL = "https://other.example.com"
+	if err := SaveClientConfig(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	request(auth, "POST", remote.URL, true, 401)
+	if calls.Load() != before {
+		t.Fatal("sent another network's credentials")
+	}
+}
+
+func TestDesktopDownloadScriptAndRevealBoundary(t *testing.T) {
+	dir := t.TempDir()
+	downloads := filepath.Join(dir, "Downloads")
+	if err := os.Mkdir(downloads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mygo.App.SetPath(mygo.PathDownloads, downloads)
+	t.Cleanup(func() { mygo.App.SetPath(mygo.PathDownloads, "") })
+	file := filepath.Join(downloads, "orbit (2).png")
+	outside := filepath.Join(dir, "outside.png")
+	for _, path := range []string{file, outside} {
+		if err := os.WriteFile(path, []byte("sample"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(downloads, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	const hub = "https://orbit.example.ts.net"
+	var revealed string
+	handler := newDownloadRevealHandler(func() string { return hub }, "", func(path string) { revealed = path })
+	for _, path := range []string{outside, downloads + "/../outside.png", "relative", downloads, link, filepath.Join(downloads, "missing"), file} {
+		revealed = ""
+		req := httptest.NewRequest("POST", "/api/local-downloads/reveal", strings.NewReader(fmt.Sprintf(`{"path":%q}`, path)))
+		req.Header.Set("Origin", hub)
+		req.Header.Set("X-Orbit-Request", "1")
+		w := httptest.NewRecorder()
+		handler(w, req)
+		if path == file {
+			if w.Code != 200 || revealed != file {
+				t.Fatalf("download not revealed: %d %s", w.Code, revealed)
+			}
+		} else if w.Code != 400 || revealed != "" {
+			t.Fatalf("revealed invalid download %s", path)
+		}
+	}
+	for _, d := range []*mygo.Download{
+		{Path: file},
+		{Path: filepath.Join(downloads, "quoted' \"name\".svg"), Err: errors.New("cannot write\n</script>")},
+	} {
+		js := desktopDownloadScript(d)
+		raw := strings.TrimSuffix(strings.TrimPrefix(js, "window.dispatchEvent(new CustomEvent('orbit:desktop-download', { detail: "), " }))")
+		var detail map[string]string
+		if json.Unmarshal([]byte(raw), &detail) != nil || detail["name"] != filepath.Base(d.Path) || detail["path"] != d.Path || strings.Contains(js, "</script>") {
+			t.Fatalf("invalid escaped download event: %s", js)
+		}
+		if d.Err == nil && (detail["phase"] != "done" || detail["error"] != "") ||
+			d.Err != nil && (detail["phase"] != "error" || detail["error"] != d.Err.Error()) {
+			t.Fatalf("unexpected download phase: %v", detail)
+		}
+	}
+}

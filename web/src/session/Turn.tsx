@@ -1,17 +1,15 @@
-import { useContext, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useContext, useMemo, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUpRight,
   ChevronRight,
   CornerDownLeft,
-  Download,
   FileSpreadsheet,
   FileText,
   Layers,
   Link2,
   Presentation,
   Table,
-  X,
 } from 'lucide-react';
 import type {
   AttemptView,
@@ -23,6 +21,7 @@ import type {
   TaskSummary,
   TaskTimelineResponse,
 } from '../generated/protocol';
+import { AuthedInlineImage } from '../components/AuthedInlineImage';
 import { ApprovalNotice } from '../components/ApprovalNotice';
 import { FolderChangesCard } from '../components/FolderChangesCard';
 import { Md, MdLinkContext, MdLinkProvider } from '../components/Md';
@@ -94,67 +93,6 @@ function stripSystemWakeupBoilerplate(raw?: string): string {
   }
   const body = lines.slice(start).join('\n').trim();
   return body || trimmed;
-}
-
-function AuthedInlineImage({ sha256, name }: { sha256: string; name: string }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [zoom, setZoom] = useState(false);
-  const svg = name.toLowerCase().endsWith('.svg');
-  const image = useQuery({
-    queryKey: ['blob-image', sha256, svg],
-    queryFn: async () => {
-      const file = await api.fetchBlob(sha256);
-      // The Hub always serves attachments as octet-stream. Decode SVG only as an image.
-      return URL.createObjectURL(svg ? file.slice(0, file.size, 'image/svg+xml') : file);
-    },
-    networkMode: 'always',
-    staleTime: 'static',
-    retry: false,
-  });
-  const src = image.data;
-  const open = () => dialog.current?.showModal();
-
-  return (
-    <figure className="inline-media-box">
-      {src ? (
-        <button type="button" className="inline-media-open" onClick={open} aria-label={`查看原图 ${name}`}>
-          <img src={src} alt={name} className="inline-media-img" loading="lazy" />
-        </button>
-      ) : (
-        <div className="quiet">
-          {image.isFetching ? '载入图片…' : <>暂未载入图片 <button type="button" className="lk" onClick={() => void image.refetch()}>重试</button></>}
-        </div>
-      )}
-      <figcaption className="inline-media-cap">
-        <span className="mono ell">{name}</span>
-        {src && <>
-          <button type="button" className="lk" onClick={open}>原图</button>
-          <a className="lk" href={src} download={name}>下载</a>
-        </>}
-      </figcaption>
-      {src && (
-        <dialog
-          ref={dialog}
-          className="media-lightbox"
-          aria-label={name}
-          onClick={(e) => { if (e.target === e.currentTarget) dialog.current?.close(); }}
-          onKeyDown={(e) => e.stopPropagation()}
-          onClose={() => setZoom(false)}
-        >
-          <div className="media-toolbar">
-            <span className="mono ell">{name}</span>
-            <a className="btn" href={src} download={name}><Download size={14} /> 下载</a>
-            <button type="button" className="ib" aria-label="关闭原图" onClick={() => dialog.current?.close()}><X size={15} /></button>
-          </div>
-          <div className="media-scroll" onClick={(e) => { if (e.target === e.currentTarget) dialog.current?.close(); }}>
-            <button type="button" aria-label="原始尺寸" aria-pressed={zoom} onClick={() => setZoom(!zoom)}>
-              <img src={src} alt={name} />
-            </button>
-          </div>
-        </dialog>
-      )}
-    </figure>
-  );
 }
 
 function ArtifactGlyph({ kind }: { kind: string }) {

@@ -118,6 +118,7 @@ import {
 
 const DEV_TOKEN_KEY = workspaceKey('orbit.devToken');
 const CLIENT_TOKEN_KEY = workspaceKey('orbit.clientToken');
+const BOOT_SNAPSHOT_KEY = workspaceKey('orbit.bootSnapshot.v1');
 const DESKTOP_FLAG_KEY = workspaceKey('orbit.desktopShell');
 const DESKTOP_HELPER_PORT_KEY = workspaceKey('orbit.desktopHelperPort');
 
@@ -212,9 +213,35 @@ export function setStoredClientToken(token: string) {
   try {
     const trimmed = token.trim();
     if (trimmed) localStorage.setItem(CLIENT_TOKEN_KEY, trimmed);
-    else localStorage.removeItem(CLIENT_TOKEN_KEY);
+    else {
+      localStorage.removeItem(CLIENT_TOKEN_KEY);
+      saveBootSnapshot(null);
+    }
   } catch {
     // ignore storage errors
+  }
+}
+
+export function readBootSnapshot(): BootstrapResponse | undefined {
+  if (isPreview || !(getStoredClientToken() || getStoredDevToken())) return;
+  try {
+    const raw = localStorage.getItem(BOOT_SNAPSHOT_KEY);
+    if (!raw) return;
+    const boot = JSON.parse(raw) as BootstrapResponse;
+    if (Array.isArray(boot.machines) && Array.isArray(boot.projects) &&
+        Array.isArray(boot.activeTasks) && Array.isArray(boot.openInboxItems)) return boot;
+  } catch {
+    // A missing or unreadable display cache must not block startup.
+  }
+}
+
+export function saveBootSnapshot(boot: BootstrapResponse | null) {
+  if (isPreview) return;
+  try {
+    if (boot) localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(boot));
+    else localStorage.removeItem(BOOT_SNAPSHOT_KEY);
+  } catch {
+    // Storage can be unavailable or full in a WebView.
   }
 }
 
@@ -276,6 +303,7 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
   });
 
   if (!resp.ok) {
+    if (resp.status === 401) saveBootSnapshot(null);
     let message = `HTTP ${resp.status}`;
     let code = '';
     try {
@@ -295,7 +323,42 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
 
 const enc = encodeURIComponent;
 
+async function desktopPost<T>(path: '/api/local-auth/handoff' | '/api/local-downloads/reveal', body: object): Promise<T> {
+  const port = getDesktopHelperPort();
+  const url = port && buildDesktopHelperEndpoint(port, path);
+  if (!url) throw new Error('当前环境不支持桌面端操作');
+  const resp = await fetch(url, {
+    method: 'POST', credentials: 'omit',
+    headers: { 'Content-Type': 'application/json', 'X-Orbit-Request': '1' },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new ApiError(resp.status, '', data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+async function readBlob(path: string, headers: Headers): Promise<Blob> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const resp = await fetch(path, { headers, credentials: 'omit', signal: controller.signal });
+    if (!resp.ok) throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
+    return await resp.blob();
+  } catch (error) {
+    if (controller.signal.aborted) throw new ApiError(408, 'ERR_BLOB_TIMEOUT', '读取文件超时');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const api = {
+  requestDesktopAuthHandoff(): Promise<{ code: string }> {
+    return desktopPost('/api/local-auth/handoff', {});
+  },
+  revealDesktopDownload(path: string): Promise<void> {
+    return desktopPost('/api/local-downloads/reveal', { path });
+  },
   getFleetUpdateStatus(): Promise<FleetUpdateStatusResponse> {
     return apiFetch<FleetUpdateStatusResponse>('/api/v1/updates/status');
   },
@@ -675,12 +738,12 @@ export const api = {
       const devToken = getStoredDevToken();
       if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
       else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
-      let resp = await fetch(blobPath(sha256), { headers, credentials: 'omit' });
-      if (resp.status === 404) {
-        resp = await fetch(`/api/blobs/${enc(sha256)}`, { headers, credentials: 'omit' });
+      try {
+        return await readBlob(blobPath(sha256), headers);
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+        return readBlob(`/api/blobs/${enc(sha256)}`, headers);
       }
-      if (!resp.ok) throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
-      return resp.blob();
     });
   },
 
@@ -722,7 +785,7 @@ export const api = {
     return apiFetch<LogoutClientResponse>('/api/auth/logout', {
       method: 'POST',
       json: {},
-    });
+    }).finally(() => saveBootSnapshot(null));
   },
 
   completeOnboarding(req: CompleteOnboardingRequest = {}): Promise<CompleteOnboardingResponse> {

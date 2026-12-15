@@ -29,6 +29,36 @@ import (
 type managedPID struct {
 	PID      int    `json:"pid"`
 	Identity string `json:"identity"`
+	Version  string `json:"version,omitempty"`
+}
+
+type binaryFingerprint struct {
+	path          string
+	modTime, size int64
+}
+
+var binaryVersions sync.Map
+
+func probeBinaryVersion(binPath string) string {
+	info, err := os.Stat(binPath)
+	if err != nil {
+		return ""
+	}
+	key := binaryFingerprint{binPath, info.ModTime().UnixNano(), info.Size()}
+	if version, ok := binaryVersions.Load(key); ok {
+		return version.(string)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--version")
+	cmd.WaitDelay = 100 * time.Millisecond
+	out, err := cmd.Output()
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) < 2 || (fields[0] != "h8o-hub" && fields[0] != "h8o-runner") {
+		return ""
+	}
+	binaryVersions.Store(key, fields[1])
+	return fields[1]
 }
 
 // RuntimeManager manages optional local h8o-hub / h8o-runner child processes
@@ -96,25 +126,47 @@ func (m *RuntimeManager) lockService(name string) (*os.File, error) {
 }
 
 func (m *RuntimeManager) stopManaged(name string) error {
+	_, err := m.stopManagedExcept(name, "")
+	return err
+}
+
+// Compare the version under the same service lock as the stop. Another desktop
+// instance may already have replaced the process while we probed the binary.
+func (m *RuntimeManager) stopManagedExcept(name, keepVersion string) (bool, error) {
 	lock, err := m.lockService(name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer lock.Close()
 	rec, err := m.readPID(name)
 	if os.IsNotExist(err) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	if keepVersion != "" && rec.Version == keepVersion {
+		return false, nil
 	}
 	if err = stopDetachedPID(rec); err != nil {
-		return err
+		return false, err
 	}
-	return os.Remove(filepath.Join(m.pidDir, name+".pid"))
+	return true, os.Remove(filepath.Join(m.pidDir, name+".pid"))
 }
 
-func (m *RuntimeManager) recordPID(name string, pid int) error {
+func (m *RuntimeManager) stopOutdated(name, binary string) (bool, error) {
+	binPath, err := LocateBinary(binary)
+	if err != nil {
+		return false, nil
+	}
+	version := probeBinaryVersion(binPath)
+	if version == "" {
+		return false, nil
+	}
+	return m.stopManagedExcept(name, version)
+}
+
+func (m *RuntimeManager) recordPID(name string, pid int, version string) error {
 	identity, err := processIdentity(pid)
 	if err != nil {
 		return err
@@ -130,7 +182,7 @@ func (m *RuntimeManager) recordPID(name string, pid int) error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(managedPID{PID: pid, Identity: identity})
+	err = json.NewEncoder(file).Encode(managedPID{PID: pid, Identity: identity, Version: version})
 	closeErr := file.Close()
 	if err != nil {
 		return err
@@ -162,6 +214,7 @@ func (m *RuntimeManager) startManaged(name, binPath string, args []string, logPa
 	if _, err := ensureTempDir(); err != nil {
 		return err
 	}
+	version := probeBinaryVersion(binPath)
 	cmd := exec.Command(binPath, args...)
 	setChildProcGroup(cmd)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -169,7 +222,7 @@ func (m *RuntimeManager) startManaged(name, binPath string, args []string, logPa
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := m.recordPID(name, cmd.Process.Pid); err != nil {
+	if err := m.recordPID(name, cmd.Process.Pid, version); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err
@@ -348,6 +401,11 @@ func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir
 	hubURL = "http://" + strings.TrimPrefix(strings.TrimPrefix(listenAddr, "http://"), "https://")
 	machineID = defaultLocalMachineID(expCfgDir)
 
+	if m.hasManaged("h8o-hub") {
+		if _, err := m.stopOutdated("h8o-hub", "h8o-hub"); err != nil {
+			return "", "", false, err
+		}
+	}
 	if isOrbitHealthOK(ctx, hubURL) {
 		attached = true
 	} else {
@@ -416,14 +474,24 @@ func (m *RuntimeManager) startOrAttachLocalLocked(ctx context.Context, configDir
 }
 
 func (m *RuntimeManager) ensureLocalRunner(expCfgDir, dataDir, machineID string) error {
-	if m.hasManaged("h8o-runner-local") || isSocketAlive(filepath.Join(dataDir, "runner-"+machineID+".sock")) {
+	return m.ensureRunner("h8o-runner-local", dataDir, machineID, []string{"--machine-id", machineID, "--config-dir", expCfgDir})
+}
+
+func (m *RuntimeManager) ensureRunner(name, dataDir, machineID string, args []string) error {
+	if m.hasManaged(name) {
+		replacing, err := m.stopOutdated(name, "h8o-runner")
+		if err != nil || !replacing {
+			return err
+		}
+		// stopDetachedPID waits for exit. A draining socket must not suppress its replacement.
+	} else if machineID != "" && isSocketAlive(filepath.Join(dataDir, "runner-"+machineID+".sock")) {
 		return nil
 	}
 	runnerBin, bErr := LocateBinary("h8o-runner")
 	if bErr != nil {
 		return bErr
 	}
-	return m.startManaged("h8o-runner-local", runnerBin, []string{"--machine-id", machineID, "--config-dir", expCfgDir}, filepath.Join(dataDir, "logs", "runner.log"))
+	return m.startManaged(name, runnerBin, args, filepath.Join(dataDir, "logs", "runner.log"))
 }
 
 // EnsureRemoteRunner starts a managed orbit-runner for the active remote profile
@@ -459,14 +527,7 @@ func (m *RuntimeManager) EnsureRemoteRunnerDir(runnerDir string) error {
 	if dataDir == "" {
 		dataDir = expandHome("~/.local/share/hebi8-orbit")
 	}
-	if m.hasManaged("h8o-runner-remote") || (rc.MachineID != "" && isSocketAlive(filepath.Join(dataDir, "runner-"+rc.MachineID+".sock"))) {
-		return nil
-	}
-	runnerBin, bErr := LocateBinary("h8o-runner")
-	if bErr != nil {
-		return bErr
-	}
-	return m.startManaged("h8o-runner-remote", runnerBin, []string{"--config-dir", runnerDir}, filepath.Join(dataDir, "logs", "runner.log"))
+	return m.ensureRunner("h8o-runner-remote", dataDir, rc.MachineID, []string{"--config-dir", runnerDir})
 }
 
 // SwitchNetwork activates a previously saved network profile (or starts local workspace for "local").
@@ -829,56 +890,76 @@ func (m *RuntimeManager) BuildDesktopOpenURL(ctx context.Context, configDir, hub
 	return m.buildOpenURL(ctx, configDir, hubURL, fallbackHash, true)
 }
 
+// BuildDesktopDirectURL opens the WebView without waiting for a Hub round trip.
+func (m *RuntimeManager) BuildDesktopDirectURL(hubURL, fallbackHash string) string {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" {
+		return ""
+	}
+	base := hubURL + "/?orbitDesktop=1"
+	if port := m.DesktopHelperPort(); port > 0 {
+		base += "&desktopHelper=" + strconv.Itoa(port)
+	}
+	return base + fallbackHash
+}
+
 func (m *RuntimeManager) buildOpenURL(ctx context.Context, configDir, hubURL, fallbackHash string, forDesktop bool) string {
 	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	if hubURL == "" {
 		return ""
 	}
-	querySuffix := ""
+	base := hubURL + "/"
 	if forDesktop {
-		querySuffix = "?orbitDesktop=1"
-		if helperPort := m.DesktopHelperPort(); helperPort > 0 {
-			querySuffix += "&desktopHelper=" + strconv.Itoa(helperPort)
-		}
+		base = m.BuildDesktopDirectURL(hubURL, "")
 	}
-	fallbackURL := hubURL + "/" + querySuffix + fallbackHash
+	code, _, err := requestAuthHandoff(ctx, configDir, hubURL)
+	if err != nil {
+		return base + fallbackHash
+	}
+	return base + "#/auth/" + url.PathEscape(code)
+}
 
-	cfg, _ := LoadClientConfig(configDir, hubURL)
-	if cfg.ClientToken == "" && cfg.DevToken == "" {
-		return fallbackURL
+// Only the one-use code crosses the loopback bridge. Saved credentials stay bound
+// to the selected Hub, including on redirects.
+func requestAuthHandoff(ctx context.Context, configDir, hubURL string) (string, int, error) {
+	cfg, err := LoadClientConfig(configDir, hubURL)
+	if err != nil {
+		return "", http.StatusInternalServerError, fmt.Errorf("cannot read desktop configuration")
 	}
-	if cfg.HubURL != "" && !sameOriginStrings(hubURL, cfg.HubURL) {
-		return fallbackURL
+	if !sameOriginStrings(hubURL, cfg.HubURL) || (cfg.ClientToken == "" && cfg.DevToken == "") {
+		return "", http.StatusUnauthorized, fmt.Errorf("no saved credentials for this Hub")
 	}
-
 	hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(hctx, http.MethodPost, hubURL+"/api/auth/handoff", bytes.NewReader([]byte("{}")))
+	req, err := http.NewRequestWithContext(hctx, http.MethodPost, strings.TrimRight(hubURL, "/")+"/api/auth/handoff", strings.NewReader("{}"))
 	if err != nil {
-		return fallbackURL
+		return "", http.StatusBadRequest, fmt.Errorf("invalid Hub URL")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Orbit-Request", "1")
 	if cfg.ClientToken != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.ClientToken)
-	} else if cfg.DevToken != "" {
+	} else {
 		req.Header.Set("X-Orbit-Dev-Token", cfg.DevToken)
 	}
 	resp, err := originBoundHTTPClient(hubURL, 4*time.Second).Do(req)
 	if err != nil {
-		return fallbackURL
+		if hctx.Err() == context.DeadlineExceeded {
+			return "", http.StatusGatewayTimeout, fmt.Errorf("Hub handoff timed out")
+		}
+		return "", http.StatusBadGateway, fmt.Errorf("cannot reach Hub for handoff")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fallbackURL
+		return "", resp.StatusCode, fmt.Errorf("Hub rejected handoff")
 	}
 	var out struct {
 		Code string `json:"code"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&out) != nil || out.Code == "" {
-		return fallbackURL
+		return "", http.StatusBadGateway, fmt.Errorf("invalid Hub handoff response")
 	}
-	return hubURL + "/" + querySuffix + "#/auth/" + url.PathEscape(out.Code)
+	return out.Code, http.StatusOK, nil
 }
 
 // LocalAgentSummary provides fast lightweight CLI + ACP adapter availability checks for the desktop setup screen.

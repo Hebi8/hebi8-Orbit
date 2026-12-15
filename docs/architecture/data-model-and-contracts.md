@@ -619,6 +619,13 @@ projects:
 
 切页后 `attempt-raw` 缓存保留独立的 HTTP 游标；收到 `attempt.*` 或 WebSocket 重连时，对已挂载和未挂载的缓存项都重置补拉标记。主会话、子会话抽屉或整页、Hebi8 每次挂载时刷新 timeline，并从各自的 HTTP 游标继续补拉。前台 live attempt 保持订阅，空余订阅位保留最近查看的 live attempt，总计以五项为目标。新建线程与各会话输入草稿按键保存在内存及有容量上限的本地存储，发送成功后删除。
 
+#### Startup, transport and client liveness
+
+- `GET /api/bootstrap` omits each agent's `commands`. `GET /api/machines` returns complete catalogs. The composer uses the active timeline's commands when present, otherwise it loads the selected machine and adapter on demand. New Thread preloads the same one-minute query.
+- Outside preview, the last successful bootstrap is a display-only snapshot in `orbit.bootSnapshot.v1`. A stored client or development token is required to display it. A 401 or logout removes it. Only a fresh bootstrap can start the WebSocket, redirect to onboarding or set the authenticated machine identity.
+- The Hub negotiates gzip for JSON, text, JavaScript and SVG with `Vary: Accept-Encoding`. WebSocket upgrades, blob and Runner transfers, byte ranges, HEAD, 204, 304 and pre-encoded responses bypass compression. Existing `/assets/` files are immutable for one year. Entry HTML and SPA fallbacks use `no-cache`.
+- On `/ws/client`, a client `{"type":"ping"}` receives a `pong` with `serverTime` in Unix milliseconds. Neither frame advances the event cursor. Every server frame resets the idle timer. The client probes after 30 seconds of silence and reconnects at 40 seconds using the last applied sequence. Network recovery and a return to the foreground interrupt reconnect backoff. An open socket idle for at least 10 seconds gets a probe with a 10-second deadline.
+
 ### 5.2 Hub ↔ 远程 Thin Runner（WS 长连接、统一有序 Outbox 与状态对账）
 
 **连接方向**：所有局域网 / Tailnet Runner（`hub-node` 本地、`mac-node`、`aux-node`、`laptop-node`）均作为客户端向 `wss://orbit.example.ts.net/ws/runner` 发起长连接（指数退避重连 `1s -> 2s -> 5s -> max 15s`，带抖动）。

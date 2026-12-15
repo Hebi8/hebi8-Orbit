@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -71,6 +72,12 @@ type Server struct {
 	machines          protocol.MachinesConfig
 	dynNet            store.DynamicNetworkSettings
 	sshCfgOpts        sshcfg.MatchOptions
+
+	tsCacheMu    sync.Mutex
+	tsProbeMu    sync.Mutex
+	tsCache      tailscaleServeInspection
+	tsCachedAt   time.Time
+	tsRefreshing bool
 
 	gcPaused    bool
 	gcReason    string
@@ -267,6 +274,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 	s.router = s.buildRouter()
 	// Retry any pending frozen delivery directory cleanups recorded in SQLite from prior runs.
 	s.retryPendingDeliveryCleanups(ctx)
+	s.setupTailscaleState()
 
 	return s, nil
 }
@@ -443,7 +451,7 @@ func (s *Server) ReloadConfig(ctx context.Context) (protocol.ReloadConfigRespons
 
 func (s *Server) buildRouter() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.securityHeadersMiddleware, s.fenceRequests)
+	r.Use(gzipMiddleware, s.securityHeadersMiddleware, s.fenceRequests)
 
 	// Unauthenticated lightweight health probe (exposes only opaque discoveryId — never projects/tasks/names)
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
@@ -671,6 +679,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.WorkspaceName = s.effectiveWorkspaceName()
 	resp.Machines = s.enrichMachineViews(r.Context(), resp.Machines)
+	// Command catalogs are fetched on demand from /api/machines.
+	for _, machine := range resp.Machines {
+		for i := range machine.Agents {
+			machine.Agents[i].Commands = nil
+		}
+	}
 	setup := s.buildSetupStatus(r.Context(), resp.Machines, clientMachineIDFromContext(r.Context()))
 	setup.CurrentClientID = clientTokenIDFromContext(r.Context())
 	resp.Setup = &setup
@@ -1438,26 +1452,28 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reqPath := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
+	reqPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if reqPath == "" || reqPath == "." {
 		reqPath = "index.html"
 	}
 
-	if f, err := s.webFS.Open(reqPath); err == nil {
-		stat, statErr := f.Stat()
-		_ = f.Close()
-		if statErr == nil && !stat.IsDir() {
+	if reqPath != "index.html" {
+		if stat, err := fs.Stat(s.webFS, reqPath); err == nil && !stat.IsDir() {
+			if strings.HasPrefix(reqPath, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
 			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
 			return
 		}
 	}
 
-	// SPA fallback to index.html
+	// Both the entry point and SPA fallbacks must pick up the latest asset hashes.
 	data, err := fs.ReadFile(s.webFS, "index.html")
 	if err != nil {
 		http.Error(w, "frontend bundle not built yet (run pnpm --dir web build)", http.StatusServiceUnavailable)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)

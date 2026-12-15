@@ -102,10 +102,10 @@ export type AgentSlashCommandSource = (typeof AgentSlashCommandSourceValues)[num
 export const IDESchemeValues = ["cursor", "vscode", "zed", "antigravity"] as const;
 export type IDEScheme = (typeof IDESchemeValues)[number];
 
-export const WSMessageTypeValues = ["replay", "replay_end", "event", "ping", "watch_ack", "hub.migrated", "agent_auth", "updates.changed"] as const;
+export const WSMessageTypeValues = ["replay", "replay_end", "event", "ping", "pong", "watch_ack", "hub.migrated", "agent_auth", "updates.changed"] as const;
 export type WSMessageType = (typeof WSMessageTypeValues)[number];
 
-export const WSClientMessageTypeValues = ["watch_attempts"] as const;
+export const WSClientMessageTypeValues = ["watch_attempts", "ping"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
 export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;

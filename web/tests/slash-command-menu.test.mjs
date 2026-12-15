@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { nextModeOverrideAfterSend, resolveModeSelection } from '../src/lib/agentCaps';
+import { api } from '../src/lib/api';
 import { Composer } from '../src/session/Composer';
 import { matchingSlashCommands, SlashCommandMenu } from '../src/session/SlashCommandMenu';
 
@@ -194,4 +195,43 @@ describe('Composer slash suppression, clamping, and persisted agy YOLO exit', ()
       host.remove();
     }
   });
+});
+
+it('loads only the selected machine catalog on slash when the timeline has no commands', async () => {
+  const machine = { ...agyMachine, agents: agyMachine.agents.map((a) => ({ ...a, commands: undefined })) };
+  const catalog = vi.spyOn(api, 'listMachines').mockResolvedValue([
+    { ...machine, machineId: 'aux-node', agents: [{ ...machine.agents[0], commands: [{ name: 'wrong-machine' }] }] },
+    agyMachine,
+  ]);
+  const qc = new QueryClient();
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const render = (commands) => act(async () => root.render(createElement(QueryClientProvider, { client: qc },
+    createElement(Composer, {
+      task: { ...baseTask, taskId: 'catalog-test' }, members: [], editing: null, onEditDone: () => {},
+      machineId: 'hub-node', machines: [machine], commands,
+    }))));
+  const input = (text) => act(async () => {
+    const textarea = host.querySelector('textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, text);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  try {
+    await render(undefined);
+    await input('ordinary text');
+    expect(catalog).not.toHaveBeenCalled();
+    await input('/');
+    await vi.waitFor(() => expect(host.textContent).toContain('/cmd1'));
+    expect(host.textContent).not.toContain('/wrong-machine');
+    await input('text');
+    await input('/');
+    expect(catalog).toHaveBeenCalledTimes(1);
+    await render([{ name: 'timeline-command' }]);
+    expect(host.textContent).toContain('/timeline-command');
+    expect(host.textContent).not.toContain('/cmd1');
+  } finally {
+    await act(async () => root.unmount());
+    qc.clear();
+    catalog.mockRestore();
+  }
 });

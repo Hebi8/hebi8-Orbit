@@ -94,3 +94,25 @@ test('api.fetchBlob falls back to unversioned /api/blobs on pre-upgrade Hubs and
   expect(fetchMock.mock.calls[1][0]).toBe(`/api/blobs/${sha}`);
   expect([...values.keys()]).toEqual([`/api/v1/blobs/${sha}`]);
 });
+
+test.each(['headers', 'body'])('each stalled blob %s read has its own timeout and shares the three-attempt budget', async (stage) => {
+  vi.useFakeTimers();
+  const request = vi.fn(async (_path, { signal }) => {
+    const stall = () => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    if (stage === 'headers') return stall();
+    return { ok: true, blob: stall };
+  });
+  vi.stubGlobal('fetch', request);
+  const sha = (stage === 'headers' ? 'c' : 'd').repeat(64);
+  const first = api.fetchBlob(sha);
+  expect(api.fetchBlob(sha)).toBe(first);
+  const failure = expect(first).rejects.toMatchObject({ status: 408, code: 'ERR_BLOB_TIMEOUT', message: '读取文件超时' });
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(request.mock.calls[0][1].signal.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+  await vi.runAllTimersAsync();
+  await failure;
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(new Set(request.mock.calls.map(([, init]) => init.signal)).size).toBe(3);
+});

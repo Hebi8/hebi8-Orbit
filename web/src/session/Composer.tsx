@@ -19,6 +19,7 @@ import type {
   TaskSummary,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
+import { useMachines } from '../hooks/queries';
 import { composerDrafts } from '../lib/drafts';
 import {
   PermAskIcon,
@@ -617,8 +618,14 @@ function ComposerView({
   const [slashSelected, setSlashSelected] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashEnabled = !workerLabel;
+  const catalog = useMachines(
+    !commands && !activeProbe?.commands?.length && (standalone || (slashEnabled && value.startsWith('/'))),
+  );
+  const probeCommands = activeProbe?.commands?.length
+    ? activeProbe.commands
+    : findAgentProbe(catalog.data, machineId, effectiveAdapter)?.commands;
   const slashMatches = slashEnabled
-    ? matchingSlashCommands(value, commands ?? activeProbe?.commands ?? [], { hideRollover: hideRolloverCommand })
+    ? matchingSlashCommands(value, commands ?? probeCommands ?? [], { hideRollover: hideRolloverCommand })
     : [];
   const showSlash = slashEnabled && slashDismissed !== value && slashMatches.length > 0;
   const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;

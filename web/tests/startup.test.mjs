@@ -1,0 +1,183 @@
+// @vitest-environment happy-dom
+import { act, createElement as h, StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { App } from '../src/App';
+import {
+  api, detectAndRememberDesktopShell, getStoredClientToken, getStoredDevToken,
+  readBootSnapshot, setStoredClientToken, setStoredDevToken,
+} from '../src/lib/api';
+import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const key = 'orbit.bootSnapshot.v1';
+const boot = {
+  workspaceName: 'Fresh workspace', projects: [], machines: [], openInboxItems: [], activeTasks: [],
+  paThreads: [], paState: {}, snapshotSeq: 42, setup: { needsOnboarding: false, currentMachineId: 'mac-node' },
+};
+const cached = {
+  ...boot, workspaceName: 'Saved workspace', snapshotSeq: 999,
+  setup: { needsOnboarding: true, currentMachineId: 'aux-node' },
+};
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+let root, host, qc, sockets, http;
+const render = async () => {
+  await act(async () => root.render(h(StrictMode, null, h(QueryClientProvider, { client: qc }, h(App)))));
+  await tick();
+};
+const tick = () => act(async () => vi.advanceTimersByTimeAsync(10));
+
+function enterDesktop() {
+  window.history.replaceState(null, '', '/?orbitDesktop=1&desktopHelper=4321#/');
+  detectAndRememberDesktopShell();
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  window.history.replaceState(null, '', '/#/');
+  store.setState({ localMachineId: 'hub-node', wsStatus: 'connecting', toast: null });
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  sockets = [];
+  vi.stubGlobal('WebSocket', class {
+    static OPEN = 1;
+    constructor(url) { sockets.push(url); }
+    close() {}
+  });
+  http = vi.fn();
+  vi.stubGlobal('fetch', http);
+  vi.spyOn(api, 'createWSTicket').mockResolvedValue({ ticket: 'short-lived' });
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  qc.clear();
+  host.remove();
+  localStorage.clear();
+  sessionStorage.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+test.each(['client', 'dev'])('renders the %s snapshot without trusting its cursor, onboarding or identity', async (kind) => {
+  if (kind === 'client') setStoredClientToken('client-test');
+  else setStoredDevToken('dev-test');
+  localStorage.setItem(key, JSON.stringify(cached));
+  const pending = Promise.withResolvers();
+  http.mockImplementation(async (url) => url === '/api/bootstrap' ? pending.promise : json({ ok: true }));
+  await render();
+  expect(host.querySelector('.host-row').textContent).toContain(cached.workspaceName);
+  expect(host.querySelector('.app-stage')).not.toBeNull();
+  expect(host.textContent).not.toContain('连接中');
+  expect(location.hash).toBe('#/');
+  expect(store.getState().localMachineId).toBe('hub-node');
+  expect(api.createWSTicket).not.toHaveBeenCalled();
+  expect(sockets).toEqual([]);
+  expect(qc.getQueryData(['bootstrap'])).toBeUndefined();
+  pending.resolve(json(boot));
+  await tick();
+  expect(location.hash).toBe('#/');
+  expect(host.textContent).toContain(boot.workspaceName);
+  expect(store.getState().localMachineId).toBe('mac-node');
+  expect(sockets).toHaveLength(1);
+  expect(sockets[0]).toContain('/ws/client?sinceSeq=42&ticket=short-lived');
+  expect(JSON.parse(localStorage.getItem(key))).toEqual(boot);
+});
+
+test('requires credentials to display a saved workspace and clears it on logout and unauthorized responses', async () => {
+  localStorage.setItem(key, JSON.stringify(cached));
+  expect(readBootSnapshot()).toBeUndefined();
+  setStoredClientToken('client-test');
+  http.mockResolvedValueOnce(json({}));
+  await api.logoutClient();
+  expect(localStorage.getItem(key)).toBeNull();
+  localStorage.setItem(key, JSON.stringify(cached));
+  setStoredClientToken('');
+  expect(localStorage.getItem(key)).toBeNull();
+  setStoredDevToken('expired');
+  localStorage.setItem(key, JSON.stringify(cached));
+  http.mockResolvedValueOnce(json({}, 401));
+  await render();
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(host.querySelector('.auth-gate')).not.toBeNull();
+  expect(http.mock.calls.map(([url]) => url)).toEqual(['/api/auth/logout', '/api/bootstrap']);
+  expect(sockets).toEqual([]);
+});
+
+test.each([false, true])('desktop obtains a code before pairing UI, expired credential=%s', async (expired) => {
+  enterDesktop();
+  if (expired) setStoredDevToken('expired');
+  const helper = 'http://127.0.0.1:4321/api/local-auth/handoff';
+  const calls = [];
+  const pending = Promise.withResolvers();
+  http.mockImplementation(async (url, opts) => {
+    const headers = new Headers(opts.headers);
+    calls.push(url);
+    if (url === helper) return pending.promise;
+    if (url === '/api/auth/handoff/claim') return json({ clientToken: 'client-new', machineId: 'mac-node' });
+    if (url === '/api/bootstrap') {
+      return headers.get('Authorization') === 'Bearer client-new'
+        ? json({ ...boot, setup: {} }) : json({}, 401);
+    }
+    return json({ ok: true });
+  });
+  await render();
+  expect(calls).toEqual(expired ? ['/api/bootstrap', helper] : [helper]);
+  expect(host.querySelector('.auth-gate')).toBeNull();
+  const helperOpts = http.mock.calls.at(-1)[1];
+  expect(helperOpts.method).toBe('POST');
+  expect(helperOpts.headers['X-Orbit-Request']).toBe('1');
+  expect(new Headers(helperOpts.headers).has('Authorization')).toBe(false);
+  expect(new Headers(helperOpts.headers).has('X-Orbit-Dev-Token')).toBe(false);
+  pending.resolve(json({ code: 'temporary' }));
+  await tick();
+  expect(calls.filter((u) => u === helper)).toHaveLength(1);
+  expect(JSON.parse(http.mock.calls.find(([u]) => u === '/api/auth/handoff/claim')[1].body)).toEqual({ code: 'temporary' });
+  expect(getStoredClientToken()).toBe('client-new');
+  expect(getStoredDevToken()).toBe('');
+  expect(store.getState().localMachineId).toBe('mac-node');
+  expect(host.textContent).toContain(boot.workspaceName);
+  expect(sockets).toHaveLength(1);
+});
+
+test('a rejected replacement token cannot cause a desktop authentication loop', async () => {
+  enterDesktop();
+  setStoredClientToken('expired');
+  localStorage.setItem(key, JSON.stringify(cached));
+  const handoff = vi.spyOn(api, 'requestDesktopAuthHandoff').mockResolvedValue({ code: 'once' });
+  const claim = vi.spyOn(api, 'claimAuthHandoff').mockResolvedValue({ clientToken: 'rejected' });
+  http.mockImplementation(async () => json({}, 401));
+  await render();
+  await act(async () => qc.refetchQueries({ queryKey: ['bootstrap'] }));
+  await tick();
+  expect(handoff).toHaveBeenCalledTimes(1);
+  expect(claim).toHaveBeenCalledExactlyOnceWith('once');
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(host.querySelector('.auth-gate')).not.toBeNull();
+  expect(sockets).toEqual([]);
+});
+
+test('desktop download events offer a reveal action only for completed files', async () => {
+  enterDesktop();
+  setStoredClientToken('client-test');
+  http.mockImplementation(async (url) => json(url === '/api/bootstrap' ? boot : { ok: true }));
+  await render();
+  const dispatch = (detail) => act(async () => {
+    window.dispatchEvent(new CustomEvent('orbit:desktop-download', { detail }));
+  });
+  const file = { name: 'report (2).md', path: '/home/orbit/Downloads/report (2).md' };
+  await dispatch({ ...file, phase: 'done' });
+  expect(host.querySelector('.toast').textContent).toContain('已下载 report (2).md');
+  await act(async () => host.querySelector('.toast-act').click());
+  expect(http).toHaveBeenCalledWith('http://127.0.0.1:4321/api/local-downloads/reveal', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ path: file.path }), credentials: 'omit',
+  }));
+  await dispatch({ ...file, phase: 'error', error: 'disk full' });
+  expect(host.querySelector('.toast.err').textContent).toBe('下载失败：disk full');
+  expect(host.querySelector('.toast-act')).toBeNull();
+});

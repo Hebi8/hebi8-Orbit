@@ -21,9 +21,13 @@ The non-interactive 600-unit SVG sits behind the stage, cropped 180px beyond the
 
 The local cutoff is opt-in. Settings stores `enabled`, `timeHHMM` (23:30) and `resumeHHMM` (07:30) on the device. Use local civil time, inclusive start and exclusive end. An earlier end crosses midnight and equal endpoints give an empty interval. Re-evaluate on minute boundaries and wake. Rest replaces the composer and its shortcuts with a one-line rail, keeps drafts and allows reading, navigating and downloading. It leaves Hub scheduling and already-running agents alone.
 
+With saved credentials, show the last workspace snapshot while bootstrap runs. Defer the review overlay and its diff and highlighting bundles until review opens. The dial and workspace header share the median of the last three healthy Hub measurements. While online with a live socket and a healthy baseline, confirm a failure or a sample above 800ms once after 400ms. A second poor result clears the window and takes effect immediately. Per-machine latency still uses the separate 60ms threshold.
+
 ## Immutable media
 
 The web client reads authenticated `GET /api/v1/blobs/<sha256>`. Cache only bytes and their type under the digest path in `orbit-blobs-v1`, with memory storage if CacheStorage is unavailable. Coalesce identical requests, allow three total attempts on transient failures, and offer manual retry. Image object URLs live with their query cache entry. Full-size viewing uses an inline dialog. Downloads use an anchor with a filename. HTML stays sandboxed. The artifact viewer can hide and restore its conversation pane.
+
+Markdown images with a same-origin `/api/blobs/<sha256>` or `/api/v1/blobs/<sha256>` URL share the authenticated viewer and cache with conversation attachments. Other HTTP images use ordinary lazy loading. Each blob request has a 20-second deadline including body transfer. The desktop shows a completion toast with a reveal action when its helper is available, or a quiet error toast on failure.
 
 ## Live preview
 

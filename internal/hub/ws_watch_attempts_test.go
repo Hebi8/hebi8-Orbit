@@ -818,3 +818,21 @@ func TestClientWS_CommandsUpdateAndTimelineCompactBroadcastWithoutWatch(t *testi
 		}
 	}
 }
+
+func TestClientWSPingPong(t *testing.T) {
+	_, _, ts, _ := setupSubsessionHub(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn := dialClientWSAtSeq(t, ctx, ts.URL, 0)
+	defer conn.CloseNow()
+	start := time.Now().UnixMilli()
+	sendClientWSControl(t, ctx, conn, protocol.WSClientMessage{Type: protocol.WSClientPing})
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg protocol.WSServerMessage
+	if err := json.Unmarshal(data, &msg); err != nil || msg.Type != protocol.WSMessagePong || msg.ServerTime < start {
+		t.Fatalf("expected a timestamped pong, got %s", data)
+	}
+}

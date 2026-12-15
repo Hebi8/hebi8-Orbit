@@ -25,8 +25,10 @@ import {
   classifyMdHref,
   findFootnoteTargetInContainer,
   parseMdFileHref,
+  parseOrbitBlobUrl,
   safeMdUrlTransform,
 } from '../lib/markdown';
+import { AuthedInlineImage } from './AuthedInlineImage';
 import { navigate } from '../lib/router';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -34,6 +36,7 @@ export {
   classifyMdHref,
   isFootnoteHref,
   parseMdFileHref,
+  parseOrbitBlobUrl,
   type MdHrefKind,
   type ParsedMdFileHref,
 } from '../lib/markdown';
@@ -382,7 +385,9 @@ const MD_COMPONENTS: Components = {
     return <>{children}</>;
   },
   img({ src, alt, title }) {
-    if (!src) return alt ? <span>{alt}</span> : null;
+    if (!src || typeof src !== 'string') return alt ? <span>{alt}</span> : null;
+    const sha256 = parseOrbitBlobUrl(src, typeof window !== 'undefined' ? window.location.origin : undefined);
+    if (sha256) return <AuthedInlineImage sha256={sha256} name={alt || title || sha256.slice(0, 12)} />;
     return <img src={src} alt={alt ?? ''} title={title} loading="lazy" />;
   },
   pre({ children }) {

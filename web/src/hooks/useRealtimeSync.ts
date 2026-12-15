@@ -324,7 +324,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     initialSeqRef.current = snapshotSeq;
   }
 
-  const bootstrapReady = initialSeqRef.current !== null;
+  const bootstrapReady = snapshotSeq !== undefined;
   const lastAppliedSeqRef = useRef<number>(0);
 
   useEffect(() => {
@@ -342,6 +342,9 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     let cancelled = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
+    let watchdog: number | undefined;
+    let lastFrameAt = 0;
+    let probing = false;
     let backoffMs = 1000;
     let hasConnectedOnce = false;
     let needsReconnectCatchup = false;
@@ -402,12 +405,62 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       setWSStatus('reconnecting');
       const delay = backoffMs;
       backoffMs = Math.min(10000, backoffMs * 2);
-      retryTimer = window.setTimeout(() => void connect(), delay);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void connect();
+      }, delay);
     };
+
+    const disconnect = (socket: WebSocket, expired = false) => {
+      if (ws !== socket) return;
+      window.clearTimeout(watchdog);
+      ws = null;
+      if (hasConnectedOnce) needsReconnectCatchup = true;
+      if (expired) {
+        // A half-open TCP stream may also stall the WebSocket closing handshake.
+        socket.close();
+        void connect();
+      } else {
+        scheduleReconnect();
+      }
+    };
+
+    const probe = (socket: WebSocket, timeout: number) => {
+      if (probing) return;
+      probing = true;
+      window.clearTimeout(watchdog);
+      watchdog = window.setTimeout(checkIdle, timeout);
+      socket.send(JSON.stringify({ type: 'ping' } satisfies WSClientMessage));
+    };
+
+    // Reschedule at the next idle boundary instead of rearming a timer for every streamed token.
+    const checkIdle = () => {
+      if (ws?.readyState !== WebSocket.OPEN) return;
+      const idle = Date.now() - lastFrameAt;
+      if (probing || idle >= 40_000) {
+        disconnect(ws, true);
+      } else if (idle >= 30_000) {
+        probe(ws, 40_000 - idle);
+      } else {
+        watchdog = window.setTimeout(checkIdle, 30_000 - idle);
+      }
+    };
+
+    const resume = () => {
+      if (!ws && retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+        backoffMs = 1000;
+        void connect();
+      } else if (ws?.readyState === WebSocket.OPEN && Date.now() - lastFrameAt >= 10_000) {
+        probe(ws, 10_000);
+      }
+    };
+    const onVisibility = () => { if (!document.hidden) resume(); };
 
     const connect = async () => {
       if (cancelled) return;
-      setWSStatus(backoffMs === 1000 ? 'connecting' : 'reconnecting');
+      setWSStatus(hasConnectedOnce || backoffMs > 1000 ? 'reconnecting' : 'connecting');
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       let qs = `sinceSeq=${lastAppliedSeqRef.current}`;
@@ -438,6 +491,9 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
         if (ws !== socket) return;
         backoffMs = 1000;
         hasConnectedOnce = true;
+        lastFrameAt = Date.now();
+        probing = false;
+        watchdog = window.setTimeout(checkIdle, 30_000);
         setWSStatus('live');
         const watched = attemptWatchRegistry.getIds();
         if (watched.length > 0) {
@@ -446,6 +502,9 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       };
 
       socket.onmessage = (evt) => {
+        if (ws !== socket) return;
+        lastFrameAt = Date.now();
+        probing = false;
         try {
           const msg = JSON.parse(String(evt.data)) as WSServerMessage;
           if (msg.type === 'replay' && msg.events) {
@@ -528,26 +587,23 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
         }
       };
 
-      socket.onclose = () => {
-        if (ws === socket) {
-          ws = null;
-        }
-        if (hasConnectedOnce) {
-          needsReconnectCatchup = true;
-        }
-        scheduleReconnect();
-      };
+      socket.onclose = () => disconnect(socket);
 
       socket.onerror = () => {
         socket.close();
       };
     };
 
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', onVisibility);
     void connect();
 
     return () => {
       cancelled = true;
       unsubWatch();
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearTimeout(watchdog);
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
       }
