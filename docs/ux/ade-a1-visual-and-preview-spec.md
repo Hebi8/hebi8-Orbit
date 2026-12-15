@@ -48,6 +48,9 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 | Settings, offline peer and worker | `#/settings`, `#/settings?machine=aux-node`, `#/settings?machine=deploy-vps` |
 | Projects, parts and locations | `#/projects`, `#/p/orbit?tab=settings` |
 | Archive | `#/archived` |
+| Pipelines · listeners and backplane (Wave 2 target) | `#/pipelines`, `#/pipelines?view=backplane` |
+
+The v0.3.7 preview and Wave 1 keep four primary entries. [Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) adds the two fragments above under one desktop entry, in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. See the [two-face preview checks](ade-roadmap-and-pipeline-spec.md#preview) for both phases and the in-memory fixtures.
 
 Use `?preview=1&hub=pure#/settings?section=network` for a standalone controller with an offline first-choice Runner. The controller appears above the priority list and in the machine section without an Agent editor. Its double ring stays on the serving host. Try renaming it, dragging an online full Runner to the top and opening `#/settings?section=updates&check=1`. The preview check reads only fixture data. Omit `hub=pure` for the co-located Hub and Runner.
 

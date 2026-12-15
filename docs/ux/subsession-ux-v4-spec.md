@@ -19,6 +19,9 @@
 - 延续 v2 紧凑单行标题列表与低刺激行尾单槽 `StatusMark`（`failed > approval > running > ready > resting`，静息纯留白）。
 
 ### 2. 左侧导航栏（Sidebar）
+
+> **版本边界**　下列四项为 v0.3.7 与 Wave 1 基线。[ADE Wave 2 方案 A](ade-roadmap-and-pipeline-spec.md#nav) 上线时，桌面主导航改为「总览 / Hebi8 / Artifacts / 管道 / 新建线程」。管道共用 `#/pipelines` 与 `#/pipelines?view=backplane` 两个视角，移动端保留四个底栏入口。子会话树的方案 A 展收规则不变。
+
 - **顶部主导航精简为 4 项**：`总览` · `Hebi8` · `Artifacts` · `新建线程`（无数字角标）。
 - **`Hebi8` 导航项同构单槽 `StatusMark`（v4.1 · `#8`）**：在不增加任何新导航项与数字角标的前提下，在左侧主导航 `Hebi8` 项右侧放置与普通会话行完全同构的 `14×14` 单槽 `<StatusMark />`（`failed > approval > running > ready 6px 蓝点 > resting 留白`）：
   - 当 Hebi8 在后台完成新回复或存在未读结果时，显示克制的 **`6px` 未读蓝点（`ready`）**；

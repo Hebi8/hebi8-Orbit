@@ -21,6 +21,7 @@
 
 | 文档 | 内容摘要 |
 |---|---|
+| [ade-roadmap-and-pipeline-spec.md](ux/ade-roadmap-and-pipeline-spec.md) | v0.3.7 之后的 ADE Wave 1–3 实施路线，含目录授权与来源锚点、Wave 2 五项导航和「管道与唤醒」双面预览、Hub / busd 只读运行态与管理接口增量、连续性和协作门控。 |
 | [ui-ux-and-pa-interface.md](ux/ui-ux-and-pa-interface.md) | 全局信息架构、5 个一级主页面交互模型、移动端 3-Tab 视图，以及全局 PA 旁路控制口协议与 8 个白名单接口 |
 | [ux-design-spec-v2.md](ux/ux-design-spec-v2.md) | v2 视觉与交互定稿：低刺激单槽 `StatusMark`、对话内嵌附件 / 全局 `Artifacts` / 项目级 `Source Review`（Checkpoint Diff）三类边界、GitHub PR 风格行内评与纯图标 Composer |
 | [ade-a1-visual-and-preview-spec.md](ux/ade-a1-visual-and-preview-spec.md) | Personal ADE appearance and verification. Lunar Umbra, fading filaments, hidden-inset desktop chrome, the TrymenT dial, immutable media, curfew, and live React preview routes. |
