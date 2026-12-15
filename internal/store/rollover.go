@@ -1098,6 +1098,73 @@ type TaskRolloverContextData struct {
 	MaxAttemptNo        int
 }
 
+// SessionRecovery contains only prior work that can be shown to an uninitialized
+// provider. The active attempt and pre-reset history are never evidence of prior work.
+type SessionRecovery struct {
+	DeltaFloorAttemptNo int
+	HasPriorTurn        bool
+	Generation          int
+	Card                *SessionRolloverStateCard
+	Spine               []SessionRolloverSpineItem
+	UserHint            string
+}
+
+func (s *Store) LoadSessionRecovery(ctx context.Context, att AttemptRecord) (SessionRecovery, error) {
+	var rec SessionRecovery
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		// A forced fallback session starts at the preceding :renew attempt number.
+		// Preparing failures never advance that watermark, even across Hub restarts.
+		var renewPayload sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT t.delta_floor_attempt_no, EXISTS (
+				SELECT 1 FROM attempts a
+				WHERE a.task_id = t.task_id AND a.attempt_no > t.delta_floor_attempt_no AND a.attempt_no < ?
+				  AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  AND (a.prompt_dispatched = 1 OR a.output_delivery_id IS NOT NULL)
+			), r.trigger_payload_json
+			FROM tasks t
+			LEFT JOIN attempts r ON r.task_id = t.task_id AND r.attempt_no = ?
+			  AND r.attempt_no > t.delta_floor_attempt_no AND r.trigger_kind = 'rollover_renew'
+			WHERE t.task_id = ?
+		`, att.AttemptNo, att.SessionLastSyncedAttemptNo, att.TaskID).Scan(
+			&rec.DeltaFloorAttemptNo, &rec.HasPriorTurn, &renewPayload,
+		); err != nil {
+			return err
+		}
+		st, err := loadTaskRolloverStateTx(ctx, tx, att.TaskID)
+		if err != nil {
+			return err
+		}
+		if st.LastSealedAttemptNo > rec.DeltaFloorAttemptNo || (rec.DeltaFloorAttemptNo == 0 && len(st.Spine) > 0) {
+			rec.Generation, rec.Card, rec.Spine = st.Generation, &st.StateCard, st.Spine
+		}
+		if renewPayload.Valid {
+			var renew struct {
+				Generation    int                       `json:"rolloverTargetGen"`
+				SealedThrough int                       `json:"rolloverSealedThrough"`
+				Card          *SessionRolloverStateCard `json:"rolloverCard"`
+				SpineItem     *SessionRolloverSpineItem `json:"rolloverSpineItem"`
+				UserHint      string                    `json:"rolloverUserHint"`
+			}
+			if err := json.Unmarshal([]byte(renewPayload.String), &renew); err != nil {
+				return err
+			}
+			if rec.DeltaFloorAttemptNo > 0 && renew.SealedThrough <= rec.DeltaFloorAttemptNo {
+				return nil
+			}
+			rec.Generation, rec.UserHint = renew.Generation, renew.UserHint
+			if renew.Card != nil {
+				rec.Card = renew.Card
+			}
+			if renew.SpineItem != nil {
+				rec.Spine = append(rec.Spine, *renew.SpineItem)
+			}
+		}
+		return nil
+	})
+	return rec, err
+}
+
 // LoadTaskRolloverContext gathers immutable task goal, rollover state, visible turns, and recent deliveries.
 func (s *Store) LoadTaskRolloverContext(ctx context.Context, taskID string) (TaskRolloverContextData, error) {
 	var data TaskRolloverContextData
@@ -1260,12 +1327,12 @@ func (s *Store) BeginRolloverSeal(ctx context.Context, p BeginRolloverSealParams
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var projectID, prefAdapter string
-		var activeAtt sql.NullString
+		var activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, preferred_adapter, active_attempt_id, archived_at
+			SELECT project_id, preferred_adapter, active_attempt_id, archived_at, latest_delivery_id
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &prefAdapter, &activeAtt, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &prefAdapter, &activeAtt, &archivedAt, &latestDlv)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
 		}
@@ -1382,6 +1449,7 @@ func (s *Store) BeginRolloverSeal(ctx context.Context, p BeginRolloverSealParams
 				Prompt:           p.SealPrompt,
 				WorktreePath:     wt,
 				BaseSHA:          baseSHA,
+				InputDeliveryID:  strings.TrimSpace(latestDlv.String),
 				DesiredConfig:    p.DesiredConfig,
 				Anchor:           p.Anchor,
 				AnchorCapability: p.AnchorCapability,
@@ -2333,6 +2401,12 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 			"rolloverTargetNodeId":    pending.TargetNodeID,
 			"rolloverUsedBefore":      pending.UsedBefore,
 			"rolloverHeldInputId":     heldInputID,
+			// Retain the sealed facts for a fresh Working View if :renew fails.
+			// Only successful renewal promotes them to the active generation.
+			"rolloverSealedThrough": pending.SealedThroughAttNo,
+			"rolloverCard":          pending.CandidateStateCard,
+			"rolloverSpineItem":     pending.CandidateSpineItem,
+			"rolloverUserHint":      pending.UserHint,
 		}
 		if worktreePath != "" {
 			tp["preserveWorktree"] = true

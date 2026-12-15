@@ -204,9 +204,11 @@ type Runner struct {
 	initialQuotaOnce       sync.Once
 	lastPostQuotaByAdapter map[protocol.Adapter]time.Time
 	coalescer              *ChunkCoalescer
-	sockSrv        *localSocketServer
-	httpClient     *http.Client
-	deliverMu      sync.Mutex
+
+	sockSrv      *localSocketServer
+	httpClient   *http.Client
+	bundleClient *http.Client
+	deliverMu    sync.Mutex
 
 	mu                sync.Mutex
 	sessions          map[string]*sessionSlot
@@ -356,6 +358,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		agentAuth:              cfg.AgentAuth,
 		lastPostQuotaByAdapter: map[protocol.Adapter]time.Time{},
 		httpClient:             &http.Client{Timeout: 30 * time.Second},
+		bundleClient:           newBundleClient(),
 		sessions:          map[string]*sessionSlot{},
 		slotMeta:          map[string]liveSlotMeta{},
 		attempts:          map[string]*attemptContext{},
@@ -1159,6 +1162,7 @@ func (r *Runner) Close(ctx context.Context) error {
 
 	r.closeActiveWS(websocket.StatusGoingAway, "runner shutting down")
 	r.wg.Wait()
+	r.bundleClient.CloseIdleConnections()
 
 	r.mu.Lock()
 	r.delegateTokens = map[string]*delegateTokenEntry{}
@@ -1352,26 +1356,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 
 	// 3. Prepare isolated worktree and fixed review base SHA
-	worktreeDispatch := dispatch
-	var inputBundleCleanup func()
-	if dispatch.InputDelivery != nil && isHubBundleMirror(dispatch.MirrorBarePath) {
-		pid := hubBundleProjectID(dispatch.MirrorBarePath, dispatch.ProjectID)
-		bPath, clean, bErr := r.downloadInputDeliveryBundle(ctx, pid, dispatch.InputDelivery.DeliveryID)
-		if bErr != nil {
-			r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
-				"state":       string(protocol.AttemptFailed),
-				"errorCode":   "WORKTREE_PREPARE_FAILED",
-				"errorDetail": bErr.Error(),
-			})
-			return
-		}
-		inputBundleCleanup = clean
-		worktreeDispatch.MirrorBarePath = bPath
-	}
-	worktreePath, baseSHA, err := PrepareWorktree(ctx, worktreeDispatch, r.cfg.DataDir)
-	if inputBundleCleanup != nil {
-		inputBundleCleanup()
-	}
+	worktreePath, baseSHA, err := prepareWorktree(ctx, dispatch, r.cfg.DataDir, r.downloadInputDeliveryBundle)
 	if err != nil {
 		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
 			"state":       string(protocol.AttemptFailed),

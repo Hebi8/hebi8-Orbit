@@ -668,14 +668,15 @@ func buildActiveDecisionsDeltaBlock(
 // and SessionLastSyncedAttemptNo == 0), it renders the Unified Compact Fresh-Instance Working View
 // (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1">.
 func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord, existingPromptText string) string {
-	delta, _ := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, existingPromptText)
+	delta, _, _ := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, existingPromptText)
 	return delta
 }
 
-func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att store.AttemptRecord, existingPromptText string) (string, int64) {
+// The final result indicates that this delta already contains a complete fresh-session Working View.
+func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att store.AttemptRecord, existingPromptText string) (string, int64, bool) {
 	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)
 	if err != nil {
-		return "", 0
+		return "", 0, false
 	}
 	decResp, decErr := s.store.GetTaskContextDecisionsAfterResetFloor(ctx, att.TaskID, 0)
 	latestDecSeq := int64(0)
@@ -686,13 +687,13 @@ func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att st
 
 	if len(turns) == 0 {
 		if !hasDecisionDelta {
-			return "", 0
+			return "", 0, false
 		}
 		decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap)
 		if decBlock == "" {
-			return "", 0
+			return "", 0, false
 		}
-		return decBlock, syncedSeq
+		return decBlock, syncedSeq, false
 	}
 
 	isFreshAdapterHandover := strings.TrimSpace(att.ProviderSessionID) == "" && att.SessionLastSyncedAttemptNo == 0 && att.AttemptNo > 1
@@ -711,7 +712,7 @@ func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att st
 			CrossAdapterTurns:  turns,
 			MaxTotalUnits:      WorkingViewMaxTotalUnits - wrapperUnits,
 		}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-			return header + strings.TrimSpace(wv.Rendered) + footer, latestDecSeq
+			return header + strings.TrimSpace(wv.Rendered) + footer, latestDecSeq, true
 		}
 	}
 
@@ -802,5 +803,5 @@ func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att st
 		out.WriteString(decBlock)
 	}
 	out.WriteString(footer)
-	return out.String(), syncedDecSeq
+	return out.String(), syncedDecSeq, false
 }

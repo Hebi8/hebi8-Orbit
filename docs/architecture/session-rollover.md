@@ -36,6 +36,7 @@ per-task 状态表 `task_rollover_state` 维护 `generation`、`active_run_id`�
 2. **角色分层、Warm `:seal` 与冷降级（Cold Fallback）**：
    - **角色分层与自动封存门控**：回合末主动自动封存（`maybeTriggerAutoRollover`）仅对 `tier == "interactive"` 会话（包括经人类追问/审阅批注/切模型原子晋升的原 Worker）生效；`worker` 会话默认信任原厂压缩，不触发无条件自动 `:seal`（显式 `/rollover [hint]` 仍保持可用）。
    - 仅当存在有效 `providerSessionId` 且 `!degraded_by_native_compact` 时执行隐藏 `rollover_seal`（带 `TemporaryThoughtLevel: "low"` 且 Runner 严格要求复用原 `providerSessionId`，不可恢复时绝不新建空会话冒充 warm seal）；
+   - Warm `:seal` 在创建 Attempt 的同一事务中读取 `tasks.latest_delivery_id`。复用工作树时仍记录该机器与目录最近验证的 `base_sha`，检出优先采用冻结交付的 `headSha`。未交付的本地提交只在同仓、同 Git 公共目录、同会话或显式续用工作树且 `HEAD` 为基线后代时接受。已有交付继续核对冻结树，内容漂移时保留原目录，另建干净工作树。
    - 按底层运行实例（`peak_usage_session_key`）跟踪峰值用量；同实例内 `acp.usage` 按 outbox 顺序逐条检查陡降（>35% 且 >40K）或收到显式 `/compact` 时标记 `degraded_by_native_compact = true` 并写入 `acp.compact_detected` 观测事件；**用量骤降仅作为观测遥测，绝不自动触发冷封存或重置底层会话**。仅当后续发生显式 `/rollover` 或 Interactive 会话触及回合末硬阈值时，才走单事务原子提交的冷工作视图交接；
    - `:renew` 交接包（`<session_rollover_handoff ... view="working_view_v1">`）与兜底头（`<session_rollover_fallback ... view="working_view_v1">`）均在 `:renew` 启动/派发时刻按实时 SQLite 决策、`/reset` 隔离线与**目标适配器**原生 Hook 去重能力**实时重建**（`<= 3,200` 任务 units + 可选 `h8s` 主体快照，总计 `<= 5,000` units，绝不做裸字符 XML 截断），并将前段 `StateCard` 备注单独隔离在第 5 段；
    - 若封存期间已有排队消息，提交 `sealed` 时同事务设置 `pending_queue_drain = 1`，避免 Hub 重启导致队列滞留。
@@ -46,6 +47,6 @@ per-task 状态表 `task_rollover_state` 维护 `generation`、`active_run_id`�
    - 下条正常追问或批注进入写事务时若检测到 `pending_switch_json` 非空，强制进入 `:renew` 路径，绝不绕过切换直接跑在旧 `gen1`；
    - `:renew` 以 `ForceNewProviderSession: true` + `ReuseWorktree: true` 在同一校验过的 worktree/CWD（保留已验证的原始 `base_sha`，即便源分支推进或工作区有未提交修改也不误报 `ERR_WORKTREE_DIRTY` / `ERR_WORKTREE_SHA_MISMATCH`）开启全新 ACP 会话并注入交接上下文；跨机路由则不复用旧机绝对路径，按目标机 anchor 重建；
    - 内部 `:seal`/`:renew` 遇权限请求时直接中止走兜底，不创建审批卡/Inbox 项；若用户在 `:renew` 期间显式点击 `Stop`，持久化取消意图优先于迟到的 `succeeded` 帧，保留队列不误发暂存消息；
-   - `:renew` 失败时仍带兜底交接摘要继续执行用户消息，确保会话永不卡死。
+   - `:renew` 失败后清除 `pending_switch_json`，代次保持不变，暂存用户消息携带兜底交接摘要重新派发。隐藏的 `:renew` 记录保留候选卡片、节点摘要、覆盖到的回合和用户提示。若这次派发也在 `preparing` 失败，未绑定 provider 的会话仍可沿用已绑定的工作树。下条正常消息按未推进的会话同步位置找到交接记录，结合最新决策重建开场。绑定 provider 后恢复普通续聊。
 5. **时间线持久分隔线**：
    - `session.rollover` 事件按 `visibility = "timeline"` 持久化，`TaskTimelineResponse.RolloverRuns` 独立于 500 条普通事件分页返回全历史 run 的锚点与终态，前端 `RolloverDivider` 按 `runId` 去重并隐藏静默取消的自动尝试。

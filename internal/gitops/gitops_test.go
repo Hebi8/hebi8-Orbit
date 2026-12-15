@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -551,5 +552,21 @@ func TestListSubdirsDefaultsAndStructuredErrors(t *testing.T) {
 		if code, status := gitops.ClassifyBrowseError(err); code != "ERR_PATH_OUTSIDE_ROOT" || status != 403 {
 			t.Fatalf("unexpected ClassifyBrowseError for %q: code=%q status=%d", outside, code, status)
 		}
+	}
+}
+
+func TestBundleHavesOnlyKnownCommitsInPriorityOrder(t *testing.T) {
+	repo, base := initTestRepo(t)
+	tree := runCmd(t, repo, nil, "git", "rev-parse", "HEAD^{tree}")
+	blob := runCmd(t, repo, nil, "git", "rev-parse", "HEAD:README.md")
+	ids := []string{"HEAD", "--all", tree, blob, strings.Repeat("f", 40), strings.ToUpper(base), base}
+	commits := []string{base}
+	for range 17 {
+		next := runCmd(t, repo, testGitEnv(), "git", "commit-tree", tree, "-p", commits[len(commits)-1], "-m", "History")
+		commits = append(commits, next)
+	}
+	have := gitops.BundleHaves(t.Context(), repo, append(ids, commits...))
+	if !slices.Equal(have, commits[:16]) {
+		t.Fatalf("unexpected bundle negotiation order or limit: %v", have)
 	}
 }

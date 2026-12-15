@@ -1037,7 +1037,7 @@ func TestRound2StoreHardening(t *testing.T) {
 			AttemptID: att1.AttemptID, LeaseToken: att1.LeaseToken,
 			Items: []protocol.OutboxItem{
 				{OutboxSeq: 1, EventID: "n2_d1", FrameType: protocol.OutboxFrameDeliveryPublished, Payload: map[string]any{"deliveryId": "dlv_new2_d1", "baseSha": baseSHA, "headSha": head1, "gitRef": "refs/orbit/deliveries/dlv_new2_d1", "summary": "D1"}},
-				{OutboxSeq: 2, EventID: "n2_s1", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": "succeeded"}},
+				{OutboxSeq: 2, EventID: "n2_s1", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": "succeeded", "worktreePath": workRepo}},
 			},
 		})
 		if err != nil {
@@ -1052,6 +1052,9 @@ func TestRound2StoreHardening(t *testing.T) {
 			t.Fatalf("expected round 2 attempt: %+v err=%v", f2, err)
 		}
 		att2 := f2.Attempt
+		if att2.InputDeliveryID != "dlv_new2_d1" || att2.WorktreePath != workRepo || att2.BaseSHA != baseSHA {
+			t.Fatalf("direct followup lost its worktree base or delivery: %+v", att2)
+		}
 		_ = s.BindAttemptRunnerInstance(ctx, att2.AttemptID, "run_n2")
 
 		// While Round 2 is RUNNING, user queues a normal followup (no pinned delivery)
@@ -1067,7 +1070,7 @@ func TestRound2StoreHardening(t *testing.T) {
 			AttemptID: att2.AttemptID, LeaseToken: att2.LeaseToken,
 			Items: []protocol.OutboxItem{
 				{OutboxSeq: 1, EventID: "n2_d2", FrameType: protocol.OutboxFrameDeliveryPublished, Payload: map[string]any{"deliveryId": "dlv_new2_d2", "baseSha": head1, "headSha": head2, "gitRef": "refs/orbit/deliveries/dlv_new2_d2", "summary": "D2"}},
-				{OutboxSeq: 2, EventID: "n2_s2", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": "succeeded"}},
+				{OutboxSeq: 2, EventID: "n2_s2", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": "succeeded", "baseSha": head1}},
 			},
 		})
 		if err != nil {
@@ -1084,6 +1087,9 @@ func TestRound2StoreHardening(t *testing.T) {
 		})
 		if err != nil || att3 == nil || att3.InputDeliveryID != "dlv_new2_d2" {
 			t.Fatalf("expected round 3 InputDeliveryID=dlv_new2_d2, got %+v err=%v", att3, err)
+		}
+		if att3.WorktreePath != workRepo || att3.BaseSHA != head1 {
+			t.Fatalf("queued followup lost the last verified base: %+v", att3)
 		}
 	})
 

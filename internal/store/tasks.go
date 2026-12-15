@@ -1557,13 +1557,10 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	}
 	if effectiveWT != "" {
 		worktreeVal = effectiveWT
-		// P0 #1: When reusing an existing worktree on the same machine without an explicit BaseSHA
-		// or InputDeliveryID (e.g. post-renew held followup or warm seal after source branch advances),
-		// preserve the verified base_sha recorded when that worktree was created.
-		if strings.TrimSpace(p.BaseSHA) == "" && strings.TrimSpace(p.InputDeliveryID) == "" {
-			if inheritedBase := lookupWorktreeBaseSHATx(ctx, tx, p.TaskID, machineID, effectiveWT); inheritedBase != "" {
-				p.BaseSHA = inheritedBase
-			}
+		// Keep the verified worktree base until Runner reports the actual checkout,
+		// even when a frozen input delivery takes precedence during preparation.
+		if strings.TrimSpace(p.BaseSHA) == "" {
+			p.BaseSHA = lookupWorktreeBaseSHATx(ctx, tx, p.TaskID, machineID, effectiveWT)
 		}
 	}
 	if p.BaseSHA != "" {

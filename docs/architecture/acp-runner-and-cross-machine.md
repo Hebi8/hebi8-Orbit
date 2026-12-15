@@ -241,7 +241,10 @@ HTTP 路由层无法阻止单个 Git packfile 夹带修改多个分支 ref，因
      - 若 `<ref>` 已存在且 `<old> == <new> == ORBIT_EXPECTED_SHA` → 幂等放行；
      - 若 `<ref>` 已存在但指向不同 SHA → **直接拒收（`ERR_DELIVERY_REF_CONFLICT`）**，防止并发覆盖或 SHA 篡改。
 3. **目标机拉取、核验与 worktree 回收**：
-   - 目标机（如 `mac-node`）先 `git fetch --no-tags "$HUB_GIT_URL" "+refs/orbit/deliveries/${DELIVERY_ID}:refs/orbit/remote/${DELIVERY_ID}"`，核验 `git rev-parse` 严格等于 `expectedHeadSha`；
+   - 远端 Runner 收到 `orbit-hub://` 交付时，先校验 `inputDelivery.headSha` 为 40–64 位十六进制对象 ID。在展开后的项目仓库或已有工作树中执行 `git cat-file -e <headSha>^{commit}`，命中就直接使用本机对象，跳过 Bundle GET。普通目录与原位执行不拉取交付包。
+   - 缺少目标提交时，Runner 从本机 `HEAD`、默认分支、可选的 `inputDelivery.reviewBaseSha`（来自 `deliveries.base_sha`）、`attempts.base_sha` 和近期分支、远端与 Orbit 引用中选出最多 16 个不同的已知提交。向 `GET /api/runner/projects/{projectId}/deliveries/{deliveryId}/bundle` 发请求时，每个提交用一个 `have=<sha>` 查询参数。Hub 只检查前 16 项，只排除镜像中确实存在且为目标严格祖先的提交。无公共祖先或增量打包失败时返回全量包。
+   - Bundle GET 与 PUT 使用独立传输客户端，响应头限时 90 秒，每次请求含流式传输限时 5 分钟。`h8o deliver` 等待本地 Runner 时为打包等操作额外预留 1 分钟。GET 遇连接或读流中断、超时、HTTP 408、429 或 5xx 最多重试两次，每次重新写临时文件。取消立即生效。控制请求仍限时 30 秒。
+   - 需要导入时，目标机用 `git fetch --no-tags <bundle-or-mirror> +refs/orbit/deliveries/<id>:refs/orbit/remote/<id>` 拉入同一对象库，核验导入的提交等于 `inputDelivery.headSha`。
    - 若本轮重试发现同 `attemptId` 的 worktree 目录已存在，先校验其 `HEAD` 与干净态复用或重建；下载全部 `manifest.blobs` 并逐个校验 `sha256`，任意缺失立即报错 `DELIVERY_INPUT_INCOMPLETE`；
    - Worktree 仅在「本轮已终态 + 已产出交付 + 无未保存残留」时由定期回收任务执行 `git worktree remove`。
 4. **Hub 发布解耦**：源机通过 Outbox 上报 `delivery_published` → Hub 核对本地 bare mirror 的 ref 与全部 blobs 存在后，事务提交 `deliveries`（`ryugi_sync_state = 'pending'` 若含 `.ryugi/artifacts/`）与 `inbox_items`；随后 **`RyugiBridge` 作为独立幂等作业导出冻结快照并注册**，失败可按 `(deliveryId, locator)` 单独重试，绝不撕裂代码交付。

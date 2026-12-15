@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -182,9 +183,22 @@ func (s *Server) handleGetRunnerDeliveryBundle(w http.ResponseWriter, r *http.Re
 	}
 
 	ref := "refs/orbit/deliveries/" + deliveryID
-	if err := exec.CommandContext(r.Context(), "git", "--git-dir", proj.MirrorBarePath, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Run(); err != nil {
+	ctx := r.Context()
+	mirror := proj.MirrorBarePath
+	target, err := exec.CommandContext(ctx, "git", "--git-dir", mirror, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	if err != nil {
 		writeAPIError(w, http.StatusNotFound, "ERR_DELIVERY_REF_NOT_FOUND", "delivery ref not found in mirror")
 		return
+	}
+	targetSHA := strings.TrimSpace(string(target))
+	have := r.URL.Query()["have"]
+	have = have[:min(len(have), gitops.MaxBundleHaves)]
+	var excludes []string
+	for _, sha := range gitops.BundleHaves(ctx, mirror, have) {
+		// Excluding the target itself would produce an empty bundle.
+		if sha != targetSHA && exec.CommandContext(ctx, "git", "--git-dir", mirror, "merge-base", "--is-ancestor", sha, targetSHA).Run() == nil {
+			excludes = append(excludes, "^"+sha)
+		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "orbit-bundle-out-*")
@@ -195,10 +209,12 @@ func (s *Server) handleGetRunnerDeliveryBundle(w http.ResponseWriter, r *http.Re
 	defer os.RemoveAll(tmpDir)
 	bundlePath := filepath.Join(tmpDir, deliveryID+".bundle")
 
-	out, err := exec.CommandContext(r.Context(), "git", "--git-dir", proj.MirrorBarePath, "bundle", "create", bundlePath, ref).CombinedOutput()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_BUNDLE_CREATE", fmt.Sprintf("bundle create failed: %s", strings.TrimSpace(string(out))))
-		return
+	args := []string{"--git-dir", mirror, "bundle", "create", bundlePath, ref}
+	if len(excludes) == 0 || exec.CommandContext(ctx, "git", append(args, excludes...)...).Run() != nil {
+		if out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput(); err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_BUNDLE_CREATE", fmt.Sprintf("bundle create failed: %s", strings.TrimSpace(string(out))))
+			return
+		}
 	}
 
 	f, err := os.Open(bundlePath)
@@ -209,6 +225,6 @@ func (s *Server) handleGetRunnerDeliveryBundle(w http.ResponseWriter, r *http.Re
 	defer f.Close()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
+	// Send Content-Length so the Runner can recognize and retry a truncated transfer.
+	http.ServeContent(w, r, filepath.Base(bundlePath), time.Time{}, f)
 }

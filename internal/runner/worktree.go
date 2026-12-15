@@ -17,6 +17,12 @@ import (
 // (absWorktreePath, fixedReviewBaseSHA, error).
 // For virtual _scratch tasks (no git repository), creates an isolated scratch directory.
 func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame, dataDir string) (string, string, error) {
+	return prepareWorktree(ctx, dispatch, dataDir, nil)
+}
+
+type bundleDownloader func(ctx context.Context, projectID, deliveryID string, have []string) (string, func(), error)
+
+func prepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame, dataDir string, download bundleDownloader) (string, string, error) {
 	worktreeRoot := strings.TrimSpace(dispatch.WorktreeRoot)
 	if worktreeRoot == "" {
 		if dispatch.ProjectID == protocol.ScratchProjectID {
@@ -64,7 +70,7 @@ func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 	repoPath := protocol.ExpandPath(strings.TrimSpace(dispatch.RepoPath))
 	rawMirror := strings.TrimSpace(dispatch.MirrorBarePath)
 	mirrorPath := ""
-	if rawMirror != "" && !strings.HasPrefix(rawMirror, "orbit-hub://") {
+	if rawMirror != "" && !isHubBundleMirror(rawMirror) {
 		mirrorPath = protocol.ExpandPath(rawMirror)
 	}
 
@@ -72,6 +78,10 @@ func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 	gitSource := repoPath
 	if gitSource == "" {
 		gitSource = mirrorPath
+		if isHubBundleMirror(rawMirror) {
+			// A continuation may have only the existing linked worktree as its local object store.
+			gitSource = absWorktree
+		}
 	}
 
 	// If gitSource defines an origin remote and dispatch declares RepoIdentity, verify they match
@@ -89,24 +99,13 @@ func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 	// Determine fixed review base SHA
 	var baseSHA string
 	switch {
-	case dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "":
-		targetSHA := dispatch.InputDelivery.HeadSHA
-		if mirrorPath != "" && gitSource != mirrorPath {
-			remoteRef := fmt.Sprintf("+%s:refs/orbit/remote/%s", dispatch.InputDelivery.GitRef, dispatch.InputDelivery.DeliveryID)
-			if _, err := runGitCmd(ctx, gitSource, "fetch", "--no-tags", mirrorPath, remoteRef); err != nil {
-				return "", "", fmt.Errorf("fetch input delivery %s: %w", dispatch.InputDelivery.DeliveryID, err)
-			}
-			fetched, err := runGitCmdTrim(ctx, gitSource, "rev-parse", "--verify", "refs/orbit/remote/"+dispatch.InputDelivery.DeliveryID+"^{commit}")
-			if err != nil {
-				return "", "", fmt.Errorf("verify fetched delivery %s: %w", dispatch.InputDelivery.DeliveryID, err)
-			}
-			if fetched != targetSHA {
-				return "", "", fmt.Errorf("ERR_DELIVERY_SHA_MISMATCH: fetched %s != expected %s", fetched, targetSHA)
-			}
-		} else {
-			if _, err := runGitCmd(ctx, gitSource, "cat-file", "-e", targetSHA+"^{commit}"); err != nil {
-				return "", "", fmt.Errorf("input delivery commit %s missing: %w", targetSHA, err)
-			}
+	case dispatch.InputDelivery != nil && strings.TrimSpace(dispatch.InputDelivery.HeadSHA) != "":
+		targetSHA := strings.ToLower(dispatch.InputDelivery.HeadSHA)
+		if !gitops.IsObjectID(targetSHA) {
+			return "", "", fmt.Errorf("invalid input delivery commit ID")
+		}
+		if err := prepareInputDelivery(ctx, dispatch, gitSource, mirrorPath, targetSHA, download); err != nil {
+			return "", "", err
 		}
 		baseSHA = targetSHA
 
@@ -136,15 +135,8 @@ func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 		if err := validateExistingWorktree(ctx, absWorktree, gitSource, baseSHA, dispatch); err != nil {
 			return "", "", err
 		}
-		sameSessionReuse := strings.TrimSpace(dispatch.ProviderSessionID) != "" &&
-			strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
-			canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree)
-		worktreeContinuation := sameSessionReuse ||
-			(dispatch.ReuseWorktree &&
-				strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
-				canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree))
-		if worktreeContinuation && dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "" {
-			matchesTree, err := worktreeMatchesCommitTree(ctx, absWorktree, gitSource, dispatch.InputDelivery.HeadSHA)
+		if continuesWorktree(dispatch, absWorktree) && dispatch.InputDelivery != nil && strings.TrimSpace(dispatch.InputDelivery.HeadSHA) != "" {
+			matchesTree, err := worktreeMatchesCommitTree(ctx, absWorktree, gitSource, baseSHA)
 			if err != nil {
 				return "", "", fmt.Errorf("ERR_WORKTREE_TREE_VERIFY: %w", err)
 			}
@@ -182,6 +174,50 @@ func PrepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 	}
 
 	return absWorktree, baseSHA, nil
+}
+
+func prepareInputDelivery(ctx context.Context, dispatch protocol.AttemptDispatchFrame, gitSource, mirrorPath, targetSHA string, download bundleDownloader) error {
+	dlv := dispatch.InputDelivery
+	if mirrorPath == "" || gitSource == mirrorPath {
+		// Linked worktrees and the source repo share a Git object store. Do not
+		// contact the Hub or a partial clone's promisor remote for local objects.
+		check := exec.CommandContext(ctx, "git", "-C", gitSource, "cat-file", "-e", targetSHA+"^{commit}")
+		check.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		err := check.Run()
+		if err == nil {
+			return nil
+		}
+		if download == nil || !isHubBundleMirror(dispatch.MirrorBarePath) {
+			return fmt.Errorf("input delivery commit %s missing: %w", targetSHA, err)
+		}
+		pid := hubBundleProjectID(dispatch.MirrorBarePath, dispatch.ProjectID)
+		path, cleanup, err := download(ctx, pid, dlv.DeliveryID, inputDeliveryHaves(ctx, gitSource, dispatch))
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		mirrorPath = path
+	}
+
+	localRef := "refs/orbit/remote/" + dlv.DeliveryID
+	refspec := "+" + dlv.GitRef + ":" + localRef
+	if _, err := runGitCmd(ctx, gitSource, "fetch", "--no-tags", mirrorPath, refspec); err != nil {
+		return fmt.Errorf("fetch input delivery %s: %w", dlv.DeliveryID, err)
+	}
+	fetched, err := runGitCmdTrim(ctx, gitSource, "rev-parse", "--verify", localRef+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("verify fetched delivery %s: %w", dlv.DeliveryID, err)
+	}
+	if fetched != targetSHA {
+		return fmt.Errorf("ERR_DELIVERY_SHA_MISMATCH: fetched %s != expected %s", fetched, targetSHA)
+	}
+	return nil
+}
+
+func continuesWorktree(dispatch protocol.AttemptDispatchFrame, path string) bool {
+	return (dispatch.ReuseWorktree || strings.TrimSpace(dispatch.ProviderSessionID) != "") &&
+		strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
+		canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(path)
 }
 
 func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseSHA string, dispatch protocol.AttemptDispatchFrame) error {
@@ -230,22 +266,17 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 		return fmt.Errorf("ERR_WORKTREE_HEAD_INVALID: %w", err)
 	}
 
-	sameSessionReuse := strings.TrimSpace(dispatch.ProviderSessionID) != "" &&
-		strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
-		canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree)
-	worktreeContinuation := sameSessionReuse ||
-		(dispatch.ReuseWorktree &&
-			strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
-			canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(absWorktree))
-
+	worktreeContinuation := continuesWorktree(dispatch, absWorktree)
 	headMatches := wtHEAD == baseSHA
-	if !headMatches && worktreeContinuation && dispatch.InputDelivery != nil && dispatch.InputDelivery.HeadSHA != "" {
-		// PackageCheckpoint commits onto a temporary index without moving worktree HEAD,
-		// so on same-session Turn 2..N or rollover worktree continuation the worktree HEAD
-		// remains an ancestor of InputDelivery.HeadSHA.
-		if _, err := runGitCmd(ctx, gitSource, "merge-base", "--is-ancestor", wtHEAD, dispatch.InputDelivery.HeadSHA); err == nil {
-			headMatches = true
+	if !headMatches && worktreeContinuation && baseSHA != "" {
+		// Local commits can advance HEAD beyond the original base. A frozen checkpoint
+		// can instead be ahead of HEAD because packaging uses a temporary index.
+		ancestor, descendant := baseSHA, wtHEAD
+		if dispatch.InputDelivery != nil && strings.TrimSpace(dispatch.InputDelivery.HeadSHA) != "" {
+			ancestor, descendant = wtHEAD, baseSHA
 		}
+		_, err := runGitCmd(ctx, gitSource, "merge-base", "--is-ancestor", ancestor, descendant)
+		headMatches = err == nil
 	}
 	if !headMatches {
 		return fmt.Errorf("ERR_WORKTREE_SHA_MISMATCH: existing worktree %s HEAD=%s does not match expected base=%s", absWorktree, wtHEAD, baseSHA)

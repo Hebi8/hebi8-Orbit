@@ -858,7 +858,8 @@ func runDeliverViaRunnerSocket(
 
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	client := &http.Client{
-		Timeout: 60 * time.Second,
+		// The socket request stays open through local packaging and the Runner's bundle PUT.
+		Timeout: runner.BundleTransferTimeout + time.Minute,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "unix", sockPath)

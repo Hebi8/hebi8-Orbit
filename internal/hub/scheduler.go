@@ -615,6 +615,44 @@ func (s *Server) buildAttemptDispatchFrame(
 	return frame, err
 }
 
+// Budget the entire opening, including existing decorations, without trimming user text or XML.
+func (s *Server) buildSessionRecoveryPrompt(
+	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, reason string, rec store.SessionRecovery,
+) (string, error) {
+	open := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"%s\" view=\"working_view_v1\">\n", att.TaskID, reason)
+	closeTag := "\n</session_recovery_opening>\n\n"
+	if rec.Generation > 0 {
+		open = fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", rec.Generation) +
+			"Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
+		closeTag = "\n</session_rollover_fallback>\n\n"
+	}
+
+	budget := WorkingViewMaxTotalUnits - EstimateContextUnits(open+closeTag)
+	prefixUnits := EstimateContextUnits(strings.TrimSuffix(decorated, raw))
+	if budget-prefixUnits < 600 {
+		decorated = raw
+	} else {
+		budget -= prefixUnits
+	}
+	wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
+		TaskID:                att.TaskID,
+		TargetAdapter:         att.Adapter,
+		Purpose:               "session_fallback",
+		ExcludeAttemptID:      att.AttemptID,
+		ExistingPromptText:    decorated + "\n" + systemPrompt,
+		MinAttemptNo:          rec.DeltaFloorAttemptNo,
+		UserHint:              rec.UserHint,
+		RolloverCard:          rec.Card,
+		RolloverCardPostReset: rec.DeltaFloorAttemptNo > 0 && rec.Card != nil,
+		RolloverSpine:         rec.Spine,
+		MaxTotalUnits:         budget,
+	})
+	if err != nil {
+		return "", err
+	}
+	return open + strings.TrimSpace(wv.Rendered) + closeTag + decorated, nil
+}
+
 func (s *Server) buildAttemptDispatchFrameWithMeta(
 	ctx context.Context,
 	att store.AttemptRecord,
@@ -739,159 +777,82 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			dispatchedDecisionSeq = latestSeq
 		}
 	}
-	baseDecoratedPrompt := prompt
-	if !att.TriggerKind.IsInternalRollover() &&
-		!isSlashPrompt &&
-		!strings.HasPrefix(strings.TrimSpace(prompt), "/") &&
-		!forceNewProviderSession &&
-		rolloverFallbackHeader == "" &&
-		!hasHebi8Opening &&
-		att.WBSessionID != "" {
-		if att.AttemptNo > 1 {
-			if delta, syncedSeq := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, prompt+"\n"+proj.SystemPrompt); delta != "" {
-				prompt = delta + "\n\n" + prompt
-				if syncedSeq > dispatchedDecisionSeq {
-					dispatchedDecisionSeq = syncedSeq
-				}
-			}
-		} else {
-			decResp, latestSeq := loadPostResetDecisions()
-			if latestSeq > att.SessionLastSyncedDecisionSeq {
-				if decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap); decBlock != "" {
-					prompt = decBlock + "\n\n" + prompt
-					if syncedSeq > dispatchedDecisionSeq {
-						dispatchedDecisionSeq = syncedSeq
-					}
-				}
-			}
-		}
-	}
-	if rolloverFallbackHeader != "" && !att.TriggerKind.IsInternalRollover() {
-		if strings.Contains(rolloverFallbackHeader, `view="working_view_v1"`) {
-			if roSt, rErr := s.store.GetTaskRolloverState(ctx, att.TaskID); rErr == nil {
-				if roSt.PendingSwitch != nil && isWorkingViewRolloverSwitch(roSt.PendingSwitch) {
-					if _, liveFB, ok := s.buildLiveRolloverPrompts(ctx, att.TaskID, roSt, *roSt.PendingSwitch, att.Adapter); ok {
-						rolloverFallbackHeader = liveFB
-					}
-				} else {
-					fbOpen := fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", roSt.Generation+1)
-					fbLead := "Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
-					fbClose := "\n</session_rollover_fallback>"
-					fbOverhead := EstimateContextUnits(fbOpen) + EstimateContextUnits(fbLead) + EstimateContextUnits(fbClose) + 2
-					cardCopy := roSt.StateCard
-					if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
-						TaskID:             att.TaskID,
-						TargetAdapter:      att.Adapter,
-						Purpose:            "session_fallback",
-						ExcludeAttemptID:   att.AttemptID,
-						ExistingPromptText: baseDecoratedPrompt + "\n" + proj.SystemPrompt,
-						RolloverCard:       &cardCopy,
-						RolloverSpine:      roSt.Spine,
-						MaxTotalUnits:      WorkingViewMaxTotalUnits - fbOverhead,
-					}); wErr == nil && strings.TrimSpace(wv.Rendered) != "" {
-						rolloverFallbackHeader = fbOpen + fbLead + strings.TrimSpace(wv.Rendered) + fbClose
-					}
-				}
-			}
-		}
-		if _, latestSeq := loadPostResetDecisions(); latestSeq > dispatchedDecisionSeq {
-			dispatchedDecisionSeq = latestSeq
-		}
-		prompt = rolloverFallbackHeader + "\n\n" + prompt
-	}
-
-	var inputDlv *protocol.InputDeliveryRef
-	if att.InputDeliveryID != "" {
-		if dlv, _, _, _, err := s.store.GetDeliveryDetail(ctx, att.InputDeliveryID); err == nil {
-			inputDlv = &protocol.InputDeliveryRef{
-				DeliveryID: dlv.DeliveryID,
-				GitRef:     dlv.GitRef,
-				HeadSHA:    dlv.HeadSHA,
-				Blobs:      dlv.Manifest.Blobs,
-			}
-		}
-	}
-
-	expectedCWD := att.SessionCWD
-	provSID := att.ProviderSessionID
+	expectedCWD := strings.TrimSpace(att.SessionCWD)
+	provSID := strings.TrimSpace(att.ProviderSessionID)
 	reuseWorktree := false
 	if att.SessionLocked || forceNewProviderSession {
 		// Never reuse a session locked after needs_verification / swarm_idle_timeout or forced rollover switch
 		provSID = ""
 		expectedCWD = ""
 	}
-	// P0 #1: Preserve dirty worktree continuity on same-machine rollover :renew / fallback followup
-	// while keeping ProviderSessionID="" and ForceNewProviderSession=true so ACP opens a brand-new session.
-	if forceNewProviderSession && preserveWorktree && strings.TrimSpace(att.WorktreePath) != "" {
-		expectedCWD = strings.TrimSpace(att.WorktreePath)
+	// A preparing failure can leave the workbench session bound to its worktree
+	// before the provider has allocated an ID. A reset has no such binding.
+	wt := strings.TrimSpace(att.WorktreePath)
+	if wt != "" && (expectedCWD == wt || (forceNewProviderSession && preserveWorktree)) {
+		expectedCWD = wt
 		reuseWorktree = true
 	}
 
-	// Bundle a fresh Working View recovery prompt for resumable sessions so if Runner's
-	// ResumeSession/LoadSession fails and falls back to NewSession, it starts with full continuity
-	// while keeping the total prepended envelope (recovery opening + decorated prefix before rawUserPrompt)
-	// strictly <= WorkingViewMaxTotalUnits (5,000)!
+	baseDecoratedPrompt := prompt
+	canSync := !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !hasHebi8Opening &&
+		!strings.HasPrefix(strings.TrimSpace(prompt), "/") && !forceNewProviderSession &&
+		rolloverFallbackHeader == "" && att.WBSessionID != ""
+	hasHandover := false
+	if canSync {
+		if att.AttemptNo > 1 {
+			delta, syncedSeq, fresh := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, prompt+"\n"+proj.SystemPrompt)
+			hasHandover = fresh
+			if delta != "" {
+				prompt = delta + "\n\n" + prompt
+				dispatchedDecisionSeq = syncedSeq
+			}
+		} else {
+			decResp, latestSeq := loadPostResetDecisions()
+			if latestSeq > att.SessionLastSyncedDecisionSeq {
+				if decBlock, syncedSeq := buildActiveDecisionsDeltaBlock(decResp, att.TaskID, att.SessionLastSyncedDecisionSeq, WorkingViewSec2BoundariesCap); decBlock != "" {
+					prompt = decBlock + "\n\n" + prompt
+					dispatchedDecisionSeq = syncedSeq
+				}
+			}
+		}
+	}
+
 	fallbackFreshPrompt := ""
-	if provSID != "" &&
-		!att.TriggerKind.IsInternalRollover() &&
-		!isSlashPrompt &&
-		!forceNewProviderSession &&
-		rolloverFallbackHeader == "" &&
-		!hasHebi8Opening &&
-		att.AttemptNo > 1 {
-		openTag := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"resume_fallback\" view=\"working_view_v1\">\n", att.TaskID)
-		closeTag := "\n</session_recovery_opening>"
-		overhead := EstimateContextUnits(openTag) + EstimateContextUnits(closeTag) + 4
-		fbTail := baseDecoratedPrompt
-		decoratedPrefixUnits := 0
-		if rawUserPrompt != "" && strings.HasSuffix(baseDecoratedPrompt, rawUserPrompt) {
-			decoratedPrefixUnits = EstimateContextUnits(strings.TrimSuffix(baseDecoratedPrompt, rawUserPrompt))
-		} else if diff := EstimateContextUnits(baseDecoratedPrompt) - EstimateContextUnits(rawUserPrompt); diff > 0 {
-			decoratedPrefixUnits = diff
+	if rolloverFallbackHeader != "" && !att.TriggerKind.IsInternalRollover() {
+		prompt = rolloverFallbackHeader + "\n\n" + baseDecoratedPrompt
+		_, dispatchedDecisionSeq = loadPostResetDecisions()
+	}
+	liveFallback := strings.Contains(rolloverFallbackHeader, `view="working_view_v1"`) && !att.TriggerKind.IsInternalRollover()
+	if canSync && att.AttemptNo > 1 && provSID != "" {
+		// The Runner uses this alternate prompt only when resuming the provider fails.
+		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, "resume_fallback", store.SessionRecovery{})
+	} else if liveFallback || (canSync && att.AttemptNo > 1 && provSID == "" && !hasHandover) {
+		// A preparing failure can consume the held input without opening ACP. Rebuild
+		// the view directly on the next prompt, replacing any standalone decision delta.
+		rec, err := s.store.LoadSessionRecovery(ctx, att)
+		if err != nil {
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, err
 		}
-		wvBudget := WorkingViewMaxTotalUnits - overhead - decoratedPrefixUnits
-		if wvBudget < 600 && rawUserPrompt != "" && fbTail != rawUserPrompt {
-			// If decorated prefix alone crowds out Working View below minimum floor, drop redundant
-			// decorated prefix on cold fallback so Working View fits cleanly inside <= 5,000 units.
-			fbTail = rawUserPrompt
-			decoratedPrefixUnits = 0
-			wvBudget = WorkingViewMaxTotalUnits - overhead
-		}
-		if wvBudget < 200 {
-			wvBudget = 200
-		}
-		assembleFB := func(budget int, tail string) string {
-			if budget < 200 {
-				budget = 200
+		decisions, latestSeq := loadPostResetDecisions()
+		hasHistory := rec.HasPriorTurn || rec.Card != nil || len(rec.Spine) > 0 || len(decisions.History) > 0
+		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && hasHistory {
+			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, "uninitialized_session_recovery", rec)
+			if err != nil {
+				return protocol.AttemptDispatchFrame{}, 0, nil, 0, err
 			}
-			wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
-				TaskID:             att.TaskID,
-				TargetAdapter:      att.Adapter,
-				Purpose:            "session_fallback",
-				ExcludeAttemptID:   att.AttemptID,
-				ExistingPromptText: tail + "\n" + proj.SystemPrompt,
-				MaxTotalUnits:      budget,
-			})
-			if wErr != nil || strings.TrimSpace(wv.Rendered) == "" {
-				return ""
-			}
-			return openTag + strings.TrimSpace(wv.Rendered) + closeTag + "\n\n" + tail
+			dispatchedDecisionSeq = latestSeq
 		}
-		fallbackFreshPrompt = assembleFB(wvBudget, fbTail)
-		if fallbackFreshPrompt != "" {
-			envelope := fallbackFreshPrompt
-			if rawUserPrompt != "" && strings.HasSuffix(fallbackFreshPrompt, rawUserPrompt) {
-				envelope = strings.TrimSuffix(fallbackFreshPrompt, rawUserPrompt)
-			}
-			if excess := EstimateContextUnits(envelope) - WorkingViewMaxTotalUnits; excess > 0 {
-				retryBudget := wvBudget - excess - 4
-				if retryBudget < 600 && rawUserPrompt != "" && fbTail != rawUserPrompt {
-					fbTail = rawUserPrompt
-					retryBudget = WorkingViewMaxTotalUnits - overhead - 4
-				}
-				if shrunk := assembleFB(retryBudget, fbTail); shrunk != "" {
-					fallbackFreshPrompt = shrunk
-				}
+	}
+
+	var inputDlv *protocol.InputDeliveryRef
+	if att.InputDeliveryID != "" {
+		if dlv, _, _, _, err := s.store.GetDeliveryDetail(ctx, att.InputDeliveryID); err == nil {
+			inputDlv = &protocol.InputDeliveryRef{
+				DeliveryID:    dlv.DeliveryID,
+				GitRef:        dlv.GitRef,
+				HeadSHA:       dlv.HeadSHA,
+				ReviewBaseSHA: dlv.BaseSHA,
+				Blobs:         dlv.Manifest.Blobs,
 			}
 		}
 	}

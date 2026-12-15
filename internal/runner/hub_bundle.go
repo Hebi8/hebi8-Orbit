@@ -12,11 +12,27 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
 const orbitHubMirrorPrefix = "orbit-hub://"
+
+// BundleTransferTimeout includes the response body of a single upload or download.
+const BundleTransferTimeout = 5 * time.Minute
+
+func newBundleClient() *http.Client {
+	client := &http.Client{Timeout: BundleTransferTimeout}
+	// Preserve custom RoundTripper routing, including during Hub handover.
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone()
+		transport.ResponseHeaderTimeout = 90 * time.Second
+		client.Transport = transport
+	}
+	return client
+}
 
 // errBundlePermanent marks non-retryable bundle push failures (e.g., 413 too large, 409 SHA conflict)
 // so background retry loops do not spin indefinitely (#8).
@@ -149,7 +165,7 @@ func (r *Runner) pushDeliveryRefOrBundle(ctx context.Context, projectID, repoRoo
 	req.Header.Set("Content-Type", "application/octet-stream")
 	r.setRunnerHTTPAuthHeaders(req)
 
-	resp, err := r.httpClient.Do(req)
+	resp, err := r.bundleClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("upload delivery bundle: %w", err)
 	}
@@ -167,50 +183,73 @@ func (r *Runner) pushDeliveryRefOrBundle(ctx context.Context, projectID, repoRoo
 	return nil
 }
 
-// downloadInputDeliveryBundle fetches an input delivery git bundle from Hub into a temporary file
-// so PrepareWorktree can fetch refs/orbit/deliveries/<deliveryId> on a remote_ws machine.
-func (r *Runner) downloadInputDeliveryBundle(ctx context.Context, projectID, deliveryID string) (bundlePath string, cleanup func(), err error) {
+func inputDeliveryHaves(ctx context.Context, repo string, dispatch protocol.AttemptDispatchFrame) []string {
+	refs := []string{"rev-parse", "--revs-only", "HEAD"}
+	if dispatch.DefaultBranch != "" {
+		refs = append(refs, "refs/heads/"+dispatch.DefaultBranch)
+	}
+	heads, _ := runGitCmdTrim(ctx, repo, refs...)
+	candidates := append(strings.Fields(heads), dispatch.InputDelivery.ReviewBaseSHA, dispatch.BaseSHA)
+	recent, _ := runGitCmdTrim(ctx, repo, "for-each-ref", "--sort=-committerdate",
+		fmt.Sprintf("--count=%d", gitops.MaxBundleHaves), "--format=%(objectname)", "refs/heads", "refs/remotes/origin", "refs/orbit")
+	return gitops.BundleHaves(ctx, repo, append(candidates, strings.Fields(recent)...))
+}
+
+// downloadInputDeliveryBundle retries only the idempotent GET. Each request gets a
+// separate streaming deadline and a new file, never appending to a partial bundle.
+func (r *Runner) downloadInputDeliveryBundle(ctx context.Context, projectID, deliveryID string, have []string) (string, func(), error) {
 	hubHTTP := strings.TrimRight(strings.TrimSpace(r.currentHubHTTPURL()), "/")
 	if hubHTTP == "" {
-		return "", func() {}, errors.New("runner HubHTTPURL not configured; cannot download input delivery bundle")
+		return "", nil, errors.New("runner HubHTTPURL not configured; cannot download input delivery bundle")
 	}
 	endpoint := fmt.Sprintf("%s/api/runner/projects/%s/deliveries/%s/bundle",
 		hubHTTP, url.PathEscape(projectID), url.PathEscape(deliveryID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", func() {}, err
+		return "", nil, err
 	}
+	req.URL.RawQuery = url.Values{"have": have}.Encode()
 	r.setRunnerHTTPAuthHeaders(req)
 
-	resp, err := r.httpClient.Do(req)
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		path, retry, err := r.downloadBundleOnce(req)
+		if err == nil {
+			return path, func() { _ = os.Remove(path) }, nil
+		}
+		if !retry || attempt == 2 {
+			return "", nil, err
+		}
+		if !sleepWithContext(ctx, (100*time.Millisecond)<<attempt) {
+			return "", nil, ctx.Err()
+		}
+	}
+}
+
+func (r *Runner) downloadBundleOnce(req *http.Request) (path string, retry bool, err error) {
+	resp, err := r.bundleClient.Do(req)
 	if err != nil {
-		return "", func() {}, fmt.Errorf("download delivery bundle: %w", err)
+		return "", true, fmt.Errorf("download delivery bundle: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
-		return "", func() {}, fmt.Errorf("download delivery bundle failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		retry = resp.StatusCode/100 == 5 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests
+		return "", retry, fmt.Errorf("download delivery bundle failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
-	tmpDir, err := os.MkdirTemp("", "orbit-runner-in-bundle-*")
+	f, err := os.CreateTemp("", "orbit-runner-in-*.bundle")
 	if err != nil {
-		return "", func() {}, err
+		return "", false, err
 	}
-	clean := func() { _ = os.RemoveAll(tmpDir) }
-	outPath := filepath.Join(tmpDir, deliveryID+".bundle")
-	f, err := os.Create(outPath)
-	if err != nil {
-		clean()
-		return "", func() {}, err
+	_, copyErr := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(f.Name())
+		var fileErr *os.PathError
+		return "", copyErr != nil && !errors.As(copyErr, &fileErr), errors.Join(copyErr, closeErr)
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		_ = f.Close()
-		clean()
-		return "", func() {}, err
-	}
-	if err := f.Close(); err != nil {
-		clean()
-		return "", func() {}, err
-	}
-	return outPath, clean, nil
+	return f.Name(), false, nil
 }

@@ -101,11 +101,12 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 | **可选 `h8s` 主体快照** | **`<= 1,800`**（Interactive/Hebi8）<br>**`<= 550`**（Worker） | 仅在目标适配器未配置原生 SessionStart `h8s` Hook 且原 Prompt 不含 `<spine_context` 时注入；本地热快照优先，CLI 兜底严格 `< 15ms` fail-open；XML 裁剪保证闭合 `</spine_context>` 标签完整 |
 | **总计硬上限** | **`<= 5,000`** | 全场景永不突破 |
 
-### 5.2 三条新实例路径共享同一底座
+### 5.2 新实例路径共享同一底座
 
 1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 输出/终态后按实际展示条目 ACK，排除预热 `acp.usage`）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息，显式 `/reset`（`fork_new_session`）则清空待投递折叠开场并推进 `delta_floor_attempt_no` / `delta_floor_event_seq`；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`。
 2. **Interactive 会话 `:renew` 与兜底**：在 `:renew` 启动与派发时刻按当前 SQLite 决策与**目标适配器**原生 Hook 去重能力**实时重建** `<session_rollover_handoff ... view="working_view_v1">` 与 `<session_rollover_fallback ... view="working_view_v1">`，全程遵守 `delta_floor_attempt_no` / `delta_floor_event_seq`（含空闲期预置决策隔离）且不做裸字符 XML 截断。
 3. **跨适配器/模型新会话交接与同适配器决策增量**：`buildCrossAdapterDeltaBlockWithMeta` 在首次开新底层 ACP 会话时调用 `AssembleWorkingView`（严格传递 `/reset` 隔离线）；在复用既有活会话（含同适配器延续）时独立跟踪 `last_synced_decision_seq` 水位（仅在实际展示决策的回合推进，跳过 `/` 斜杠命令与内部 `:seal`）、预留独立预算同步 `<active_decisions>`（全部 `release` 时输出显式 `status="empty"` 标记），同时在可恢复派发帧上附带含前置装饰块总预算 `<= 5,000` units 的 `fallbackFreshPrompt` 以兜底 Runner `LoadSession -> NewSession` 冷回退。
+4. **未初始化的会话**　在没有 provider ID 的后续普通回合，仅当隔离线后已有执行、交付、决策或有效封卷时，才直接在用户消息前加入工作视图。有封卷时使用 `session_rollover_fallback`，否则使用 `session_recovery_opening` 并标记 `reason="uninitialized_session_recovery"`。完整开场含前置装饰合计不超过 5,000 units。已有跨适配器工作视图或 Hebi8 开场时不重复添加。显式重置、仅准备失败的历史和斜杠命令均不触发此开场。
 
 ---
 

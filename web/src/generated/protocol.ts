@@ -2276,6 +2276,7 @@ export interface InputDeliveryRef {
   deliveryId: string;
   gitRef: string;
   headSha: string;
+  reviewBaseSha?: string;
   blobs?: BlobManifestItem[];
 }
 

@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -1205,5 +1206,96 @@ func TestHubHumanStopDuringRenewNotOverriddenByBufferedSucceededFrame(t *testing
 	queued, err := st.ListPendingInputs(ctx, taskID)
 	if err != nil || len(queued) != 1 || queued[0].Body != "Must NOT run after Stop" {
 		t.Fatalf("expected held message preserved in queue after Stop, got %+v err=%v", queued, err)
+	}
+}
+
+func TestUninitializedSessionRecoveryRespectsResetFloor(t *testing.T) {
+	ctx := t.Context()
+	srv, st, ts, token := setupSubsessionHub(t)
+	srv.SetSpineSnapshotHookForTest(func(context.Context, protocol.Adapter, string, string) (string, bool, bool) {
+		return "", false, false
+	})
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
+	conn, frames := dialRolloverTestRunner(t, ctx, wsURL, "hub-node", "inst_recovery", token)
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+	resp, body := doJSONReq(t, http.MethodPost, ts.URL+"/api/projects/_scratch/tasks", protocol.CreateTaskRequest{
+		Goal: "Pre-reset goal", Adapter: protocol.AdapterAgy,
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task (%d): %s", resp.StatusCode, body)
+	}
+	first := waitDispatch(t, frames.dispatches)
+	follow := func(message string, mode protocol.FollowupMode) protocol.AttemptDispatchFrame {
+		t.Helper()
+		resp, body := doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+first.TaskID+"/followup", protocol.FollowupTaskRequest{
+			Message: message, Mode: mode,
+		}, nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("followup (%d): %s", resp.StatusCode, body)
+		}
+		return waitDispatch(t, frames.dispatches)
+	}
+	failBeforePrompt := func(df protocol.AttemptDispatchFrame) {
+		t.Helper()
+		sendRunnerJSON(t, ctx, conn, protocol.AttemptOutboxBatchFrame{
+			Type: protocol.RunnerMsgOutboxBatch, AttemptID: df.AttemptID, LeaseToken: df.LeaseToken,
+			Items: []protocol.OutboxItem{
+				{OutboxSeq: 1, EventID: df.AttemptID + ":prep", FrameType: protocol.OutboxFrameState,
+					Payload: map[string]any{"state": "preparing"}},
+				{OutboxSeq: 2, EventID: df.AttemptID + ":fail", FrameType: protocol.OutboxFrameState,
+					Payload: map[string]any{"state": "failed", "errorCode": "WORKTREE_PREPARE_FAILED"}},
+			},
+		})
+		waitAttemptTerminalLocal(t, st, df.AttemptID)
+	}
+
+	// A visible turn ran but left no provider ID and no sealed summary.
+	sendOutboxTurnResult(t, ctx, conn, first, "", first.WorktreePath, "Pre-reset outcome", 0, 0, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, st, first.AttemptID)
+	slash := follow("/compact", protocol.FollowupModeQueue)
+	if slash.Prompt != "/compact" || slash.FallbackFreshPrompt != "" {
+		t.Fatalf("slash command received an opening: %q", slash.Prompt)
+	}
+	failBeforePrompt(slash)
+	next := follow("Resume the task", protocol.FollowupModeQueue)
+	if !strings.HasPrefix(next.Prompt, `<session_recovery_opening task_id="`+first.TaskID+`" reason="uninitialized_session_recovery" view="working_view_v1">`) ||
+		!strings.Contains(next.Prompt, "Pre-reset outcome") || !strings.HasSuffix(next.Prompt, "Resume the task") || next.FallbackFreshPrompt != "" {
+		t.Fatalf("expected a direct recovery opening: %q", next.Prompt)
+	}
+	failBeforePrompt(next)
+
+	// A previously committed generation supplies its card and spine until reset.
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO task_rollover_state (task_id, generation, last_sealed_attempt_no, state_card_json, spine_json, updated_at)
+			VALUES (?, 2, 1, '{"openAndNext":"Pre-reset plan"}', '[{"gen":2,"oneLiner":"Pre-reset milestone"}]', ?)
+			ON CONFLICT(task_id) DO UPDATE SET generation = 2, last_sealed_attempt_no = 1,
+				state_card_json = excluded.state_card_json, spine_json = excluded.spine_json
+		`, first.TaskID, time.Now().UnixMilli())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sealed := follow("Recover the sealed plan", protocol.FollowupModeQueue)
+	if !strings.HasPrefix(sealed.Prompt, "<session_rollover_fallback") ||
+		!strings.Contains(sealed.Prompt, "Pre-reset plan") || !strings.Contains(sealed.Prompt, "Pre-reset milestone") {
+		t.Fatalf("committed rollover context missing: %s", sealed.Prompt)
+	}
+	failBeforePrompt(sealed)
+
+	reset := follow("New topic", protocol.FollowupModeForkNewSession)
+	if !reset.ForceNewProviderSession || reset.ReuseWorktree || reset.ExpectedSessionCWD != "" || reset.Prompt != "New topic" {
+		t.Fatalf("reset inherited the previous session: %+v", reset)
+	}
+	failBeforePrompt(reset)
+	clean := follow("First actual post-reset turn", protocol.FollowupModeQueue)
+	if clean.WBSessionID != reset.WBSessionID || clean.Prompt != "First actual post-reset turn" || clean.FallbackFreshPrompt != "" {
+		t.Fatalf("preparing-only history triggered an opening across reset: %q", clean.Prompt)
+	}
+	sendOutboxTurnResult(t, ctx, conn, clean, "", clean.WorktreePath, "New outcome", 0, 0, protocol.AttemptSucceeded)
+	waitAttemptTerminalLocal(t, st, clean.AttemptID)
+	post := follow("Continue", protocol.FollowupModeQueue)
+	if !strings.Contains(post.Prompt, "New outcome") || strings.Contains(post.Prompt, "Pre-reset") {
+		t.Fatalf("recovery ignored reset floor: %s", post.Prompt)
 	}
 }
