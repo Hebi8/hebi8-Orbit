@@ -5,6 +5,7 @@ export type WorkbenchIconName =
   | 'Folder'
   | 'FolderGit2'
   | 'Laptop'
+  | 'Pipelines'
   | 'Server';
 
 type Props = { name: WorkbenchIconName; size: number; className?: string };
@@ -22,7 +23,9 @@ export function WorkbenchIcon({ name, size, className }: Props) {
       strokeLinecap="round"
       strokeWidth="1.35"
     >
-      {name === 'Folder' || name === 'FolderGit2' ? (
+      {name === 'Pipelines' ? (
+        <path d="M6.3 10.65a4.2 4.2 0 1 1 4.15-3.56l-.9 5.82a4.2 4.2 0 1 0 4.15-3.56" />
+      ) : name === 'Folder' || name === 'FolderGit2' ? (
         <path d="M2 5v10M6 7h12M6 13h8" />
       ) : name === 'Archive' || name === 'ArchiveRestore' ? (
         <>

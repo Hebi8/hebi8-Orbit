@@ -1,0 +1,134 @@
+import { useState } from 'react';
+import type { UseQueryResult } from '@tanstack/react-query';
+import { X } from 'lucide-react';
+import { ChoiceMenu } from '../../components/ChoiceMenu';
+import type { WorkspacePresenceStatus } from '../../generated/protocol';
+import { api } from '../../lib/api';
+import type { WakeGate } from '../../lib/bus';
+import { toast } from '../../store/useWorkbenchStore';
+import { AddButton, Confirm, CopyValue, Disclosure, Editor, ErrorLine, Field, QueryNote, Section,
+  SpawnInfo, Timestamp, matches, presenceLabels, priorities, useAction, usePipeline } from './shared';
+import { TaskPicker, WakeTarget, spawnOptions, targetDraft, targetId } from './WakeTarget';
+
+const presets = [
+  { id: 'custom', label: '自定义事实' }, { id: 'task', label: '执行成功' }, { id: 'review', label: '审查通过' },
+] as const;
+
+export function CancelGate({ id }: { id: string }) {
+  const action = useAction('gate:' + id);
+  return <>
+    <Confirm label="取消门闩" confirm="确认取消" disabled={action.disabled} onConfirm={() => {
+      void action.run(() => api.deleteBusGate(id), (gate) => {
+        if (gate.state === 'cancelled') toast('门闩已取消');
+        if (gate.state === 'triggered') toast('门闩已触发，无法取消');
+      });
+    }} />
+    <ErrorLine error={action.error} />
+  </>;
+}
+
+function GateForm({ source, close }: { source?: WakeGate; close: () => void }) {
+  const [title, setTitle] = useState(source?.title ?? '');
+  const [prompt, setPrompt] = useState(source?.wake_prompt ?? '');
+  const [facts, setFacts] = useState(source?.required_facts ?? []);
+  const [preset, setPreset] = useState<typeof presets[number]['id']>('custom');
+  const [fact, setFact] = useState('');
+  const [excluded, setExcluded] = useState<WorkspacePresenceStatus[]>(source?.not_during_presence ?? []);
+  const [target, setTarget] = useState(() => targetDraft(source?.target_mailbox, source?.meta?.spawn));
+  const [priority, setPriority] = useState(source?.meta?.priority ?? 'normal');
+  const action = useAction();
+  const addFact = () => {
+    const value = fact.trim();
+    if (!value) return action.setError(preset === 'custom' ? '请输入事实' : '请选择会话');
+    const key = preset === 'task' ? `task:${value}=succeeded` : preset === 'review' ? `review:${value}=approved` : value;
+    setFacts([...new Set([...facts, key])]);
+    setFact('');
+    action.setError('');
+  };
+  const submit = () => {
+    if (fact.trim()) return action.setError('请先添加正在编辑的事实');
+    if (!facts.length) return action.setError('请至少添加一个条件');
+    if (!targetId(target)) return action.setError('请选择直达目标');
+    if (!prompt.trim()) return action.setError('请填写唤醒提示');
+    const spawn = spawnOptions(target);
+    void action.run(() => api.createBusGate({
+      title: title.trim(), required_facts: facts, target_mailbox: targetId(target), wake_prompt: prompt.trim(),
+      not_during_presence: excluded, meta: { priority, ...(spawn && { spawn }) },
+    }), close);
+  };
+  return <Editor title="新建门闩" action={action} onSubmit={submit} onCancel={close} save="创建门闩">
+    <Field label="标题（可选）" wide>
+      <input aria-label="门闩标题" value={title} onChange={(e) => setTitle(e.target.value)} />
+    </Field>
+    <Field label="全部条件均须满足" wide>
+      <div className="pipe-inline">
+        {facts.map((f) => <button type="button" className="btn pipe-chip" key={f} aria-label={`移除 ${f}`}
+          onClick={() => setFacts(facts.filter((v) => v !== f))}>{f}<X size={12} /></button>)}
+      </div>
+      <ChoiceMenu label="条件预设" value={preset} options={presets} onChange={(id) => { setPreset(id); setFact(''); }} />
+    </Field>
+    {preset === 'custom' ? <Field label="自定义事实" wide>
+      <input aria-label="自定义事实" value={fact} placeholder="ci:build=passed" onChange={(e) => setFact(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') { e.preventDefault(); addFact(); }
+        }} />
+    </Field> : <TaskPicker label={preset === 'review' ? '被审查会话' : '执行会话'} value={fact} onChange={setFact} />}
+    <div className="pipe-inline pipe-wide">
+      <button className="btn" type="button" onClick={addFact}>添加条件</button>
+      <span className="pipe-note">只接收新信号。已发生的事实可到背部管道手动满足。</span>
+    </div>
+    <Field label="以下状态暂缓放行" wide>
+      <div className="pipe-inline">
+        {(['sleeping', 'focus', 'away'] as const).map((id) => <button type="button" key={id}
+          className="btn" aria-pressed={excluded.includes(id)}
+          onClick={() => setExcluded(excluded.includes(id) ? excluded.filter((v) => v !== id) : [...excluded, id])}>
+          {presenceLabels[id]}
+        </button>)}
+      </div>
+    </Field>
+    <WakeTarget value={target} onChange={setTarget} />
+    <Field label="唤醒提示" wide>
+      <textarea aria-label="唤醒提示" rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+    </Field>
+    <Field label="优先级"><ChoiceMenu label="优先级" value={priority} options={priorities} onChange={setPriority} /></Field>
+  </Editor>;
+}
+
+export function Gates({ query, filter, jumpToGate }: {
+  query: UseQueryResult<{ gates: WakeGate[] }>; filter: string; jumpToGate: (id: string) => void;
+}) {
+  const { locked } = usePipeline();
+  const [draft, setDraft] = useState<WakeGate | 'new'>();
+  const gates = query.data?.gates.filter((g) => matches(filter, g.title, g.gate_id, g.state, g.target_mailbox, ...g.required_facts));
+  return (
+    <Section title="联合条件门闩" actions={
+      <AddButton label="新建门闩" open={!!draft} onClick={() => setDraft(draft ? undefined : 'new')} />
+    }>
+      {draft && <GateForm key={draft === 'new' ? draft : draft.gate_id} source={draft === 'new' ? undefined : draft}
+        close={() => setDraft(undefined)} />}
+      <QueryNote query={query} label="门闩" />
+      {gates?.length === 0 && <p className="pipe-note">暂无匹配的门闩</p>}
+      {gates?.map((g) => {
+        const excluded = g.not_during_presence?.map((id) => presenceLabels[id]).join('、');
+        const done = g.required_facts.filter((f) => Object.hasOwn(g.satisfied_facts, f)).length;
+        return (
+          <Disclosure key={g.gate_id} label={g.title} title={`${g.title} → ${g.target_mailbox}`}
+            sub={<>{excluded ? `${excluded}时暂缓` : '不限状态'} · {new Date(g.created_at).toLocaleString('zh-CN')}</>}
+            value={`${done}/${g.required_facts.length} · ${g.state}`}
+            actions={g.state === 'armed' && <CancelGate id={g.gate_id} />}>
+            <CopyValue label="复制门闩 ID" value={g.gate_id} />
+            <p className="mono">{g.required_facts.join(' ∧ ')}</p>
+            <p className="pipe-prose">{g.wake_prompt}</p>
+            <div className="pipe-sub">{g.target_mailbox} · {g.meta?.priority ?? 'normal'} · 创建于 <Timestamp ms={g.created_at} /></div>
+            {g.meta?.spawn && <SpawnInfo config={g.meta.spawn} />}
+            <div className="pipe-inline">
+              {g.state !== 'cancelled' &&
+                <button className="btn" type="button" onClick={() => jumpToGate(g.gate_id)}>查看背部管道 →</button>}
+              <button className="btn" type="button" disabled={locked} onClick={() => setDraft(g)}>复制为新草稿</button>
+            </div>
+          </Disclosure>
+        );
+      })}
+    </Section>
+  );
+}

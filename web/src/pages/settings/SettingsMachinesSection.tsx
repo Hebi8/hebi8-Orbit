@@ -18,7 +18,7 @@ import { cleanMachineName } from '../../lib/format';
 import { useImeGuard } from '../../lib/ime';
 import { navigate, paths } from '../../lib/router';
 import { resolveMachineLatency } from '../../lib/v41';
-import { toast } from '../../store/useWorkbenchStore';
+import { toast, useResting } from '../../store/useWorkbenchStore';
 import { HubHostRow } from './HubHostRow';
 
 export interface SettingsMachinesSectionProps {
@@ -45,6 +45,7 @@ export function SettingsMachinesSection({
   onRefreshAll,
 }: SettingsMachinesSectionProps) {
   const machines = useVisibleMachines(initialMachines);
+  const resting = useResting();
   const [aliasEdits, setAliasEdits] = useState<Record<string, string>>({});
   const [sshAliasEdits, setSshAliasEdits] = useState<Record<string, string>>({});
   const [rootDrafts, setRootDrafts] = useState<Record<string, string>>({});
@@ -104,6 +105,7 @@ export function SettingsMachinesSection({
   };
 
   const addAllowedRoot = async (m: MachineView) => {
+    if (resting) return;
     const raw = (rootDrafts[m.machineId] ?? '').trim();
     if (!raw) return;
     const existing = m.allowedRoots ?? [];
@@ -124,6 +126,7 @@ export function SettingsMachinesSection({
   };
 
   const removeAllowedRoot = async (m: MachineView, target: string) => {
+    if (resting) return;
     const next = (m.allowedRoots ?? []).filter((r) => r !== target);
     try {
       await api.updateMachine(m.machineId, { allowedRoots: next });
@@ -356,6 +359,7 @@ export function SettingsMachinesSection({
                               <button
                                 type="button"
                                 aria-label={`移除 ${rt}`}
+                                disabled={resting}
                                 onClick={() => void removeAllowedRoot(m, rt)}
                               >
                                 ×
@@ -372,6 +376,7 @@ export function SettingsMachinesSection({
                             isWorker ? '添加白名单目录路径（如 /srv/apps）' : '添加允许浏览/扫描的路径（如 ~/dev）'
                           }
                           value={rootDrafts[m.machineId] ?? ''}
+                          disabled={resting}
                           onChange={(e) =>
                             setRootDrafts((d) => ({ ...d, [m.machineId]: e.target.value }))
                           }
@@ -387,7 +392,7 @@ export function SettingsMachinesSection({
                         <button
                           type="button"
                           className="btn ghost sm"
-                          disabled={!(rootDrafts[m.machineId] ?? '').trim()}
+                          disabled={resting || !(rootDrafts[m.machineId] ?? '').trim()}
                           onClick={() => void addAllowedRoot(m)}
                         >
                           <Plus size={12} strokeWidth={1.8} /> 添加

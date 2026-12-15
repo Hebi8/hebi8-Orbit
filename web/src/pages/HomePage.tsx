@@ -2,7 +2,8 @@ import { useMemo, useRef } from 'react';
 import type { BootstrapResponse, InboxItemView, ProjectView, TaskSummary } from '../generated/protocol';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
-import { useManyProjectTasks } from '../hooks/queries';
+import { WorkbenchIcon } from '../components/WorkbenchIcon';
+import { useManyProjectTasks, usePipelineMark } from '../hooks/queries';
 import {
   PA_PROJECT_ID,
   SCRATCH_PROJECT_ID,
@@ -144,6 +145,7 @@ function HomeRow({ row, projects }: { row: HomeRowItem; projects: ProjectView[] 
  * solid left arc for urgent rows (zero blur/glow), and single trailing StatusMark slot.
  */
 export function HomePage({ boot }: { boot: BootstrapResponse }) {
+  const busMark = usePipelineMark(boot);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const homeProjects = useMemo(
     () => boot.projects.filter((p) => !isHebi8Project(p.projectId)),
@@ -166,7 +168,11 @@ export function HomePage({ boot }: { boot: BootstrapResponse }) {
 
   return (
     <main className="main">
-      <PageHeader>
+      <PageHeader className="home-header" right={
+        <button type="button" className="btn only-mobile home-pipelines" onClick={() => navigate(paths.pipelines())}>
+          <WorkbenchIcon name="Pipelines" size={17} />管道<StatusMark mark={busMark} />
+        </button>
+      }>
         <span className="ttl">总览</span>
       </PageHeader>
       <div className="page-scroll">

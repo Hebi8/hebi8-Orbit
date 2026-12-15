@@ -41,7 +41,7 @@ test('each preview shortcut resolves through the real router and a populated fix
     }
     if (route.name === 'project') expect((await mock.bootstrap()).projects.find((p) => p.projectId === route.projectId).parts.length).toBe(2);
   }
-  expect([...names].sort()).toEqual(['archived', 'artifacts', 'home', 'new', 'pa', 'project', 'session', 'settings']);
+  expect([...names].sort()).toEqual(['archived', 'artifacts', 'home', 'new', 'pa', 'pipelines', 'project', 'session', 'settings']);
   const tl = await mock.getTaskTimeline(mainId);
   expect(tl.attempts[1].childResult.childTaskId).toBe('cache');
   const raw = await mock.getAttemptRaw(tl.attempts[1].attemptId, 0);

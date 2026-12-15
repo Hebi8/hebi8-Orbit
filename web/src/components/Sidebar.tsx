@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
@@ -11,7 +11,7 @@ import type {
   ProjectView,
   TaskSummary,
 } from '../generated/protocol';
-import { useManyProjectTasks, useTaskChildren, useTimeline } from '../hooks/queries';
+import { useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import {
   SCRATCH_PROJECT_ID,
@@ -34,6 +34,13 @@ import { BrandMark, BrandWordmark, CaretIcon, DirectLocalIcon, PAIcon } from './
 import { StatusMark } from './StatusMark';
 
 const MAX_THREADS = 8;
+const mobileWidth = '(max-width: 767px)';
+
+function watchMobileWidth(notify: () => void) {
+  const media = window.matchMedia(mobileWidth);
+  media.addEventListener('change', notify);
+  return () => media.removeEventListener('change', notify);
+}
 
 function mainThreads(tasks: TaskSummary[]): TaskSummary[] {
   return tasks.filter((t) => !t.parentTaskId).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -335,6 +342,9 @@ export function Sidebar({
   const setMachinesOpen = useWorkbenchStore((s) => s.setMachinesOpen);
   const setCmdkOpen = useWorkbenchStore((s) => s.setCmdkOpen);
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);
+  const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
+  const mobile = useSyncExternalStore(watchMobileWidth, () => window.matchMedia(mobileWidth).matches, () => false);
+  const busMark = usePipelineMark(boot, route.name !== 'pipelines' && (mobile ? route.name === 'home' : !collapsed));
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
 
   // Reset in-place 2-step archive confirmation when clicking outside or pressing Escape.
@@ -490,6 +500,12 @@ export function Sidebar({
           <button type="button" className={`qi ${route.name === 'artifacts' ? 'on' : ''}`} onClick={() => navigate(paths.artifacts())}>
             <Layers size={14} strokeWidth={1.6} />
             Artifacts
+          </button>
+          <button type="button" className={`qi ${route.name === 'pipelines' ? 'on' : ''}`}
+            aria-current={route.name === 'pipelines' ? 'page' : undefined} onClick={() => navigate(paths.pipelines())}>
+            <WorkbenchIcon name="Pipelines" size={15} />
+            <span>管道</span>
+            <StatusMark mark={busMark} reserveSlot />
           </button>
           <button type="button" className={`qi ${route.name === 'new' ? 'on' : ''}`} onClick={() => navigate(paths.newThread())}>
             <Plus size={14} strokeWidth={1.6} />

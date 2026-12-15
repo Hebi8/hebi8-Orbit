@@ -15,7 +15,7 @@ import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '..
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { scheduleAttemptRawCatchup } from './queries';
+import { BUS_KEY, refreshBus, scheduleAttemptRawCatchup } from './queries';
 
 const strField = (payload: Record<string, unknown> | undefined, key: string): string => {
   const v = payload?.[key];
@@ -84,6 +84,7 @@ export function collectInvalidations(
     const parentTaskId = strField(p, 'parentTaskId') || (tid && resolveParentTaskId ? resolveParentTaskId(tid) : '');
     const kind = ev.kind;
 
+    if (/^(bus|task|attempt|approval|delivery)\./.test(kind)) add(BUS_KEY);
     if (ev.visibility === 'inbox') add('bootstrap');
 
     if (kind === 'task.child_spawned' || kind === 'task.child_updated') {
@@ -348,6 +349,18 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     let backoffMs = 1000;
     let hasConnectedOnce = false;
     let needsReconnectCatchup = false;
+    let busTimer: number | undefined;
+    const queueBusRefresh = () => {
+      if (busTimer !== undefined) return;
+      if (document.hidden) {
+        void refreshBus(queryClient); // Only mark dirty until the observers become visible.
+        return;
+      }
+      busTimer = window.setTimeout(() => {
+        busTimer = undefined;
+        void refreshBus(queryClient);
+      }, 250);
+    };
 
     const sendWatchedAttempts = (attemptIds: string[]) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -395,9 +408,8 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       }
 
       const keys = collectInvalidations(fresh, (taskId) => findCachedParentTaskId(queryClient, taskId));
-      if (keys.length > 0) {
-        applyInvalidations(queryClient, keys);
-      }
+      if (keys.some(([key]) => key === BUS_KEY)) queueBusRefresh();
+      applyInvalidations(queryClient, keys.filter(([key]) => key !== BUS_KEY));
     };
 
     const scheduleReconnect = () => {
@@ -456,7 +468,14 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
         probe(ws, 10_000);
       }
     };
-    const onVisibility = () => { if (!document.hidden) resume(); };
+    const onVisibility = () => {
+      if (!document.hidden) resume();
+      else if (busTimer !== undefined) {
+        window.clearTimeout(busTimer);
+        busTimer = undefined;
+        void refreshBus(queryClient);
+      }
+    };
 
     const connect = async () => {
       if (cancelled) return;
@@ -521,6 +540,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             liveBuffer.length = 0;
             if (needsReconnectCatchup) {
               needsReconnectCatchup = false;
+              queueBusRefresh();
               useWorkbenchStore.getState().bumpWSReconnectSeq();
               const targetSeq = typeof msg.replayHeadSeq === 'number' ? msg.replayHeadSeq : 0;
               const attempts = new Set(attemptWatchRegistry.getIds());
@@ -546,6 +566,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             const targetMachineId = typeof frame.targetMachineId === 'string' ? frame.targetMachineId.trim() : '';
             const handoverId = typeof frame.handoverId === 'string' ? frame.handoverId.trim() : '';
             if (isSafeMigrationOrigin(newHubUrl)) {
+              queueBusRefresh();
               useWorkbenchStore.getState().setHubMigration({
                 handoverId,
                 targetMachineId,
@@ -567,6 +588,8 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
                 });
               }
             }
+          } else if (/^(bus|task|attempt|approval|delivery)\./.test(msg.type)) {
+            queueBusRefresh();
           } else if (msg.type === 'watch_ack') {
             const activeWatched = new Set(attemptWatchRegistry.getIds());
             const ackSeq = typeof msg.seq === 'number' ? msg.seq : 0;
@@ -604,6 +627,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       window.removeEventListener('online', resume);
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearTimeout(watchdog);
+      window.clearTimeout(busTimer);
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
       }

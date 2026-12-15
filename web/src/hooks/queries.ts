@@ -1,11 +1,12 @@
-import { useEffect, useRef } from 'react';
+import { createContext, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import type { MachineView, ProjectView, TaskSummary } from '../generated/protocol';
+import type { BootstrapResponse, BusBackplaneResponse, MachineView, ProjectView, TaskSummary } from '../generated/protocol';
 import {
   api, ApiError, getDesktopHelperPort, getStoredClientToken, getStoredDevToken,
   readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken,
 } from '../lib/api';
-import { isPreview } from '../preview/mode';
+import { isPreview, workspaceKey } from '../preview/mode';
+import { pipelineMark } from '../lib/bus';
 import {
   attemptWatchRegistry,
   bindAttemptRawSyncToQueryClient,
@@ -14,6 +15,97 @@ import {
 } from '../lib/attemptStream';
 import { resolveClientLocalMachineId } from '../lib/ide';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
+
+export const BUS_KEY = workspaceKey('bus');
+// A saved bootstrap snapshot can paint the shell but cannot authorize telemetry.
+export const BusReady = createContext(true);
+export function busScope(boot: BootstrapResponse) {
+  return [BUS_KEY, boot.setup?.discoveryId || boot.workspaceName, boot.setup?.hubOrigin] as const;
+}
+
+function subscribeVisibility(notify: () => void) {
+  document.addEventListener('visibilitychange', notify);
+  return () => document.removeEventListener('visibilitychange', notify);
+}
+
+export function usePageVisible() {
+  return useSyncExternalStore(subscribeVisibility, () => !document.hidden, () => false);
+}
+
+// Hidden observers go inactive. Enabling a stale observer reconciles exactly once on return.
+export function useBusQuery<T>(key: readonly unknown[], read: () => Promise<T>, active: boolean, interval: number | false = 30_000) {
+  const visible = usePageVisible();
+  const ready = useContext(BusReady);
+  return useQuery({
+    queryKey: key, queryFn: read, enabled: ready && active && visible, staleTime: 0, retry: false,
+    refetchInterval: ready && active && visible && interval, refetchOnWindowFocus: false, refetchOnReconnect: false,
+    networkMode: 'always',
+  });
+}
+
+export function refreshBus(qc: QueryClient, boot?: BootstrapResponse) {
+  return qc.invalidateQueries({
+    queryKey: boot ? busScope(boot) : [BUS_KEY],
+    refetchType: document.hidden ? 'none' : 'active',
+  });
+}
+
+export type BackplaneSample = BusBackplaneResponse & { retainedAt?: Record<string, number> };
+
+// Partial daemon failures are HTTP 200. Preserve only previously observed sections and
+// their actual sampling times. Counts absent from this sample remain unknown.
+export function retainBusSections(next: BusBackplaneResponse, previous?: BackplaneSample): BackplaneSample {
+  if (!previous || !next.unavailable.length) return next;
+  const retainedAt: Record<string, number> = {};
+  const merged: BackplaneSample = { ...next, retainedAt };
+  for (const part of ['wakeTickets', 'mailboxes', 'subscriptions', 'recentFeedItems'] as const) {
+    if (!next.unavailable.includes(part)) continue;
+    const time = previous.unavailable.includes(part) ? previous.retainedAt?.[part] : previous.sampledAt;
+    if (time === undefined) continue;
+    retainedAt[part] = time;
+    Object.assign(merged, { [part]: previous[part] });
+  }
+  return merged;
+}
+
+function backplaneKey(boot: BootstrapResponse, includeSettled: boolean) {
+  const options = { includeSettled, feedLimit: 30, ticketLimit: 50 };
+  return { key: [...busScope(boot), 'backplane', options], options };
+}
+
+export function useBusBackplane(boot: BootstrapResponse, active: boolean, fast: boolean, includeSettled = false) {
+  const qc = useQueryClient();
+  const ready = useContext(BusReady);
+  const { key, options } = backplaneKey(boot, includeSettled);
+  const query = useBusQuery(key, async () => {
+    const next = await api.getBusBackplane(options);
+    const previous = qc.getQueryData<BackplaneSample>(key)
+      ?? (includeSettled ? qc.getQueryData<BackplaneSample>(backplaneKey(boot, false).key) : undefined);
+    return retainBusSections(next, previous);
+  }, active, fast ? 5_000 : 60_000);
+  const wasFast = useRef(fast);
+  useEffect(() => {
+    if (ready && active && fast && !wasFast.current && !document.hidden) {
+      void query.refetch({ cancelRefetch: false });
+    }
+    wasFast.current = fast;
+  }, [ready, active, fast, query.refetch]);
+  // The settled sample is a superset. Feed the inactive navigation observer without another GET.
+  useEffect(() => {
+    const sample = query.data;
+    if (!includeSettled || !active || !sample) return;
+    qc.setQueryData<BackplaneSample>(backplaneKey(boot, false).key, (old) =>
+      old && old.sampledAt >= sample.sampledAt ? old : {
+        ...sample, wakeTickets: sample.wakeTickets.filter((t) => t.state !== 'acked' && t.state !== 'skipped'),
+      });
+  }, [active, boot, includeSettled, query.data, qc]);
+  return query;
+}
+
+export function usePipelineMark(boot: BootstrapResponse, active = false) {
+  const query = useBusBackplane(boot, active, false);
+  return pipelineMark(query.data?.counts);
+}
 
 export function useBootstrap(enabled = true) {
   const attemptedHandoff = useRef(false);

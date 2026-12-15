@@ -3,6 +3,14 @@ import { blobPath, cachedBlob, saveBlob } from './blobCache';
 import { isCurfewActive } from './orbit';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
+  GateInput, RSSInput, RSSPollResult, RSSSource, Schedule, ScheduleInput, Subscription,
+  SubscriptionInput, WakeGate, WebhookInput, WebhookSource,
+} from './bus';
+import type {
+  BusBackplaneResponse,
+  BusMessagePeekResponse,
+  WorkspacePresence,
+  UpdateWorkspacePresenceRequest,
   AgentAuthSessionResponse,
   FleetUpdateStatusResponse,
   TriggerUpdateRequest,
@@ -261,18 +269,32 @@ type FetchOptions = Omit<RequestInit, 'body'> & {
   json?: unknown;
 };
 
-async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T> {
+export function workOffline(s: ReturnType<typeof useWorkbenchStore.getState>) {
+  return s.wsStatus === 'reconnecting' || s.hubLatency === null || s.previewPhase === 'coasting';
+}
+
+export function assertWorkWrite(requireOnline = true) {
+  const state = useWorkbenchStore.getState();
+  if (state.previewPhase === 'umbra' || isCurfewActive(state.curfewCutoff)) {
+    throw new ApiError(0, 'CURFEW_ACTIVE', '已转入夜间背阳静默 · 明日自动接续');
+  }
+  if (requireOnline && (workOffline(state) || globalThis.navigator?.onLine === false)) {
+    throw new ApiError(0, 'OFFLINE', '连接已中断，恢复后请重新提交');
+  }
+}
+
+export async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T> {
   const { idempotencyKey, json, ...init } = options;
   const headers = new Headers(init.headers);
   const method = (init.method ?? 'GET').toUpperCase();
   const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
 
-  // A mutation queued offline may resume after the composer has already closed for the night.
-  if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
-    const { curfewCutoff, previewPhase } = useWorkbenchStore.getState();
-    if (previewPhase === 'umbra' || isCurfewActive(curfewCutoff)) {
-      throw new ApiError(0, 'CURFEW_ACTIVE', '已转入夜间背阳静默 · 明日自动接续');
-    }
+  const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
+    && (json as UpdateMachineRequest).allowedRoots !== undefined;
+  if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing)) {
+    assertWorkWrite();
+  } else if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
+    assertWorkWrite(false);
   }
 
   let body: BodyInit | undefined;
@@ -308,10 +330,12 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
     let message = `HTTP ${resp.status}`;
     let code = '';
     try {
-      const errBody = (await resp.json()) as { code?: string; message?: string };
+      const errBody = (await resp.json()) as { code?: string; message?: string; error?: string };
       code = errBody.code ?? '';
-      if (errBody.message) {
-        message = code ? `${code}: ${errBody.message}` : errBody.message;
+      const detail = errBody.message || errBody.error;
+      const secret = (json as WebhookInput | undefined)?.secret_hmac;
+      if (detail && !(secret && detail.includes(secret)) && !/sha256=|signature-256|secret_hmac/i.test(detail)) {
+        message = code ? `${code}: ${detail}` : detail;
       }
     } catch {
       // ignore non-json error bodies
@@ -323,6 +347,18 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
 }
 
 const enc = encodeURIComponent;
+
+const bus = '/api/v1/bus';
+function busQuery(path: string, params: Record<string, string | number | undefined>) {
+  const query = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined) query.set(k, String(v));
+  return `${bus}/${path}${query.size ? '?' + query : ''}`;
+}
+
+export function webhookURL(boot: BootstrapResponse, sourceId: string): string {
+  const hub = boot.setup?.hubOrigin || boot.setup?.hubHost?.hubOrigin || (!isDesktopShell() && location.origin);
+  return hub ? `${new URL(hub).origin}/api/hooks/${enc(sourceId)}` : '';
+}
 
 async function desktopPost<T>(path: '/api/local-auth/handoff' | '/api/local-downloads/reveal', body: object): Promise<T> {
   const port = getDesktopHelperPort();
@@ -354,6 +390,84 @@ async function readBlob(path: string, headers: Headers): Promise<Blob> {
 }
 
 export const api = {
+  getBusBackplane({ includeSettled = false, feedLimit = 30, ticketLimit = 50 }: {
+    includeSettled?: boolean; feedLimit?: number; ticketLimit?: number;
+  } = {}): Promise<BusBackplaneResponse> {
+    return apiFetch(busQuery('backplane', { includeSettled: Number(includeSettled), feedLimit, ticketLimit }));
+  },
+  getBusPresence(): Promise<WorkspacePresence> {
+    return apiFetch(`${bus}/presence`);
+  },
+  updateBusPresence({ status, note }: Required<UpdateWorkspacePresenceRequest>): Promise<WorkspacePresence> {
+    return apiFetch(`${bus}/presence`, { method: 'PUT', json: { status, note } });
+  },
+  listBusWebhooks(): Promise<{ webhooks: WebhookSource[] }> {
+    return apiFetch(`${bus}/webhooks`);
+  },
+  upsertBusWebhook(input: WebhookInput): Promise<WebhookSource> {
+    return apiFetch(`${bus}/webhooks`, { method: 'POST', json: input });
+  },
+  deleteBusWebhook(sourceId: string): Promise<{ source_id: string; deleted: boolean }> {
+    return apiFetch(`${bus}/webhooks/${enc(sourceId)}`, { method: 'DELETE' });
+  },
+  listBusRSS(): Promise<{ sources: RSSSource[] }> {
+    return apiFetch(`${bus}/rss`);
+  },
+  upsertBusRSS({ source_id, feed_url, title, poll_interval_sec, enabled }: RSSInput): Promise<{ source: RSSSource; subscription?: Subscription }> {
+    return apiFetch(`${bus}/rss`, { method: 'POST', json: { action: 'upsert', source_id, feed_url, title, poll_interval_sec, enabled } });
+  },
+  async pollBusRSSNow(sourceId: string): Promise<{ results: RSSPollResult[] }> {
+    // An empty ID would poll every enabled source.
+    if (!sourceId.trim()) throw new ApiError(400, 'ERR_INVALID_INPUT', '请选择来源');
+    return apiFetch(`${bus}/rss`, { method: 'POST', json: { action: 'poll_now', source_id: sourceId } });
+  },
+  deleteBusRSS(sourceId: string): Promise<{ source_id: string; deleted: boolean }> {
+    return apiFetch(`${bus}/rss/${enc(sourceId)}`, { method: 'DELETE' });
+  },
+  listBusSubscriptions({ mailboxId, topicId, includeInactive = false }: {
+    mailboxId?: string; topicId?: string; includeInactive?: boolean;
+  } = {}): Promise<{ subscriptions: Subscription[] }> {
+    return apiFetch(busQuery('subscriptions', { mailbox_id: mailboxId, topic_id: topicId, include_inactive: Number(includeInactive) }));
+  },
+  subscribeBusTopic({ mailbox_id, topic_id, topic_kind, wake_mode, wake_filter }: SubscriptionInput): Promise<{ subscription: Subscription }> {
+    return apiFetch(`${bus}/subscribe`, {
+      method: 'POST', json: { action: 'subscribe', mailbox_id, topic_id, topic_kind, wake_mode, wake_filter },
+    });
+  },
+  unsubscribeBusTopic({ mailbox_id, topic_id }: Pick<SubscriptionInput, 'mailbox_id' | 'topic_id'>): Promise<{ ok: boolean }> {
+    return apiFetch(`${bus}/subscribe`, { method: 'POST', json: { action: 'unsubscribe', mailbox_id, topic_id } });
+  },
+  listBusSchedules({ state, ownerMailboxId, targetId }: {
+    state?: Schedule['state'] | 'all'; ownerMailboxId?: string; targetId?: string;
+  } = {}): Promise<{ schedules: Schedule[] }> {
+    return apiFetch(busQuery('schedule', { state, owner_mailbox_id: ownerMailboxId, target_id: targetId }));
+  },
+  createBusSchedule(input: ScheduleInput): Promise<{ schedule: Schedule }> {
+    return apiFetch(`${bus}/schedule`, { method: 'POST', json: { action: 'create', ...input } });
+  },
+  cancelBusSchedule(scheduleId: string, ownerMailboxId?: string): Promise<{ schedule: Schedule }> {
+    return apiFetch(`${bus}/schedule`, { method: 'POST', json: { action: 'cancel', schedule_id: scheduleId, owner_mailbox_id: ownerMailboxId } });
+  },
+  listBusGates({ state }: { state?: WakeGate['state'] | 'all' } = {}): Promise<{ gates: WakeGate[] }> {
+    return apiFetch(busQuery('gates', { state }));
+  },
+  createBusGate(input: GateInput): Promise<WakeGate> {
+    return apiFetch(`${bus}/gates`, { method: 'POST', json: input });
+  },
+  deleteBusGate(gateId: string): Promise<WakeGate> {
+    return apiFetch(`${bus}/gates/${enc(gateId)}`, { method: 'DELETE' });
+  },
+  async signalBusGate({ fact, evidence }: { fact: string; evidence?: string }): Promise<{
+    fact: string; updated: number; triggered: WakeGate[];
+  }> {
+    if (!fact.trim() || Array.from(evidence ?? '').length > 500) throw new ApiError(400, 'ERR_INVALID_INPUT', '请填写事实，证据最多 500 字');
+    return apiFetch(`${bus}/gates/signal`, { method: 'POST', json: { fact: fact.trim(), evidence } });
+  },
+  peekBusMessages({ mailboxId, afterSeq = 0, limit = 20, msgId }: {
+    mailboxId: string; afterSeq?: number; limit?: number; msgId?: string;
+  }): Promise<BusMessagePeekResponse> {
+    return apiFetch(busQuery('messages/peek', msgId ? { mailboxId, msgId } : { mailboxId, afterSeq, limit }));
+  },
   requestDesktopAuthHandoff(): Promise<{ code: string }> {
     return desktopPost('/api/local-auth/handoff', {});
   },

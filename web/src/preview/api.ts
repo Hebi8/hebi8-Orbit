@@ -1,5 +1,5 @@
 import type { BoardMessage, CreateTaskSourceInput, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { validTaskSource } from '../lib/taskSources';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { saveBlob } from '../lib/blobCache';
@@ -13,7 +13,7 @@ type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
 
 /** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
 export function createPreviewApi(now = Date.now(), pureHub = false) {
-  const { boot, network, fleet, part, location, project } = previewWorkspace(now, pureHub);
+  const { boot, network, fleet, part, location, project, bus } = previewWorkspace(now, pureHub);
   const { timelines, raw, children, board, delivery, parent, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
   const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
   const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
@@ -51,7 +51,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       if (opts.topLevelOnly && t.parentTaskId) return false;
       if (opts.projectId && opts.projectId !== t.projectId) return false;
       if (opts.machineId && latestMachine(t) !== opts.machineId) return false;
-      return !query || [t.title, t.goal, t.projectId, getProject(t.projectId).displayName]
+      return !query || [t.taskId, t.title, t.goal, t.projectId, getProject(t.projectId).displayName]
         .some((value) => value.toLowerCase().includes(query));
     });
     const sort = opts.sort ?? (opts.archived === 'only' ? 'archived_at' : 'updated_at');
@@ -107,6 +107,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   }
 
   return {
+    ...bus(pa.task.taskId, allTasks),
     async bootstrap() {
       boot.activeTasks = allTasks().filter((t) => !t.archivedAt && t.state !== 'done');
       for (const project of boot.projects) {
@@ -357,6 +358,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async listClients() { return []; },
     async listMachines() { return structuredClone(boot.machines); },
     async updateMachine(id, input) {
+      if (input.allowedRoots !== undefined) assertWorkWrite();
       const m = getMachine(id);
       m.displayAlias = input.displayAlias ?? m.displayAlias;
       if (m.transportMode === 'local_ws' && input.displayAlias != null) renameHub(input.displayAlias);
@@ -426,8 +428,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
 
 /** Replace the whole transport before React mounts. Unmodelled actions cannot reach a Hub or local helper. */
 export function installPreviewApi() {
+  const mock = createPreviewApi(Date.now(), typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('hub') === 'pure');
   const fixtures: Partial<Hub> = {
-    ...createPreviewApi(Date.now(), typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('hub') === 'pure'),
+    ...mock,
     fetchBlobText: api.fetchBlobText,
     downloadBlob: api.downloadBlob,
   };
@@ -435,4 +438,5 @@ export function installPreviewApi() {
   for (const key of Object.keys(api) as (keyof Hub)[]) {
     Object.assign(api, { [key]: fixtures[key] ?? unavailable });
   }
+  return mock.setBusPreset;
 }

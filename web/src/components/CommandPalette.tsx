@@ -137,6 +137,8 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
       { key: 'home', group: '动作', icon: <LayoutGrid size={14} strokeWidth={1.6} />, label: '总览', run: () => go(paths.home()) },
       { key: 'pa', group: '动作', icon: <PAIcon />, label: 'Hebi8', run: () => go(paths.hebi8()) },
       { key: 'artifacts', group: '动作', icon: <Layers size={14} strokeWidth={1.6} />, label: 'Artifacts', run: () => go(paths.artifacts()) },
+      { key: 'listeners', group: '动作', icon: <WorkbenchIcon name="Pipelines" size={15} />, label: '管道 · 监听条件', run: () => go(paths.pipelines()) },
+      { key: 'backplane', group: '动作', icon: <WorkbenchIcon name="Pipelines" size={15} />, label: '管道 · 背部运行态', run: () => go(paths.pipelines('backplane')) },
       { key: 'archived', group: '动作', icon: <WorkbenchIcon name="Archive" size={14} />, label: '已归档会话', run: () => go(paths.archived()) },
       { key: 'settings', group: '动作', icon: <SlidersHorizontal size={14} strokeWidth={1.6} />, label: '网络与机器设置', run: () => go(paths.settings()) },
       { key: 'theme', group: '动作', icon: <SunMoon size={14} strokeWidth={1.6} />, label: '切换深 / 浅色', run: () => toggleTheme() },

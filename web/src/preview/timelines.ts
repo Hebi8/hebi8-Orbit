@@ -77,7 +77,11 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   const layoutAttempt = turn(layout, layout.task.goal, '正在比对窄窗、多行输入和附带批注时的两侧高度。', { state: 'running', finishedAt: null });
   layout.task.activeAttemptId = layoutAttempt.attemptId;
   layout.task.activeAttemptState = 'running';
-  for (const child of [cache, layout]) {
+  const reviewer = addTask('reviewer', 'orbit', '缓存交叉审查', '复核离线读取结果。', 'in_review', 4);
+  turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。');
+  const serial = addTask('serial', 'orbit', '串行发布检查', '等待前序审查通过后执行。', 'waiting_resource', 6);
+  turn(serial, serial.task.goal, '已整理发布检查清单。');
+  for (const child of [cache, layout, reviewer, serial]) {
     child.task.parentTaskId = mainId;
     child.task.rootTaskId = mainId;
     child.task.delegatedByAttemptId = first.attemptId;
@@ -85,8 +89,8 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     child.parentSummary = parent.task;
     child.contextUsage!.used = child === cache ? 38_000 : 25_000;
   }
-  parent.task.childCount = 2;
-  parent.task.activeChildCount = 1;
+  parent.task.childCount = 4;
+  parent.task.activeChildCount = 3;
 
   function children(parentTaskId: string, includeArchived = false): ChildTaskView[] {
     return [...timelines.values()]

@@ -13,7 +13,7 @@ import { TrymentClock } from './components/TrymentClock';
 import { useCoordinatedDesktopUpdate } from './hooks/useCoordinatedDesktopUpdate';
 import { useCurfew } from './hooks/useCurfew';
 import { useHubLatency } from './hooks/useHubLatency';
-import { useBootstrap } from './hooks/queries';
+import { BusReady, useBootstrap } from './hooks/queries';
 import { useRealtimeSync } from './hooks/useRealtimeSync';
 import {
   ApiError,
@@ -36,6 +36,7 @@ import { HomePage } from './pages/HomePage';
 import { NewThreadPage } from './pages/NewThreadPage';
 import { OnboardingPage } from './pages/OnboardingPage';
 import { PAPage } from './pages/PAPage';
+import { PipelinesPage } from './pages/PipelinesPage';
 import { ProjectPage } from './pages/ProjectPage';
 import { ProjectsListPage } from './pages/ProjectsListPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -484,6 +485,9 @@ export function App() {
     case 'artifacts':
       page = <ArtifactsPage projects={boot.projects} />;
       break;
+    case 'pipelines':
+      page = <PipelinesPage boot={boot} view={route.view} />;
+      break;
     case 'archived':
       page = <ArchivedPage boot={boot} />;
       break;
@@ -544,7 +548,7 @@ export function App() {
     : '';
 
   return (
-    <>
+    <BusReady.Provider value={!!confirmedBoot}>
       <div className={`app ${collapsed ? 'side-collapsed' : ''}`}>
         <Sidebar boot={boot} route={route} onAddProject={() => setAddProjectOpen(true)} />
         <div className="app-stage">
@@ -648,6 +652,6 @@ export function App() {
         onClose={() => setAddProjectOpen(false)}
       />
       <Toast />
-    </>
+    </BusReady.Provider>
   );
 }

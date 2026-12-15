@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Orbit } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { refreshBus } from '../hooks/queries';
+import { busPresets, type BusPreset } from './busFixtures';
 import { VisualStyleControls } from '../components/VisualStyleControls';
 import type { OrbitPhase } from '../lib/orbit';
 import { navigate, paths, replaceHash } from '../lib/router';
@@ -13,8 +16,15 @@ const phases = [
   ['in-orbit', '在轨日常'], ['coasting', '弱网巡航 Coasting'], ['umbra', '夜间隔断 Umbra'],
 ] as const;
 
+let setBusPreset: (value: BusPreset) => void;
+function currentPreset() {
+  const preset = new URLSearchParams(location.search).get('bus');
+  return busPresets.find(([id]) => id === preset)?.[0] ?? 'failed';
+}
+
 export function installPreview() {
-  installPreviewApi();
+  setBusPreset = installPreviewApi();
+  setBusPreset(currentPreset());
   useWorkbenchStore.setState({
     review: previewReview(location.hash), previewPhase: previewPhase(location.search), hubLatency: 16,
   });
@@ -29,6 +39,8 @@ function setPhase(previewPhase: OrbitPhase) {
 }
 
 export function PreviewSwitcher() {
+  const qc = useQueryClient();
+  const [preset, setPreset] = useState(currentPreset);
   const [open, setOpen] = useState(false);
   const [hash, setHash] = useState(location.hash || paths.home());
   const phase = useWorkbenchStore(selectOrbitPhase);
@@ -82,9 +94,26 @@ export function PreviewSwitcher() {
           </div>
           <div className="preview-phases" role="group" aria-label="轨道状态">
             {phases.map(([id, label]) => (
-              <button key={id} type="button" className="btn" aria-pressed={id === phase} onClick={() => setPhase(id)}>{label}</button>
+              <button key={id} type="button" className="btn" aria-pressed={id === phase} onClick={() => {
+                setPhase(id);
+                void refreshBus(qc);
+              }}>{label}</button>
             ))}
           </div>
+          {hash.startsWith('#/pipelines') && (
+            <div className="preview-phases" role="group" aria-label="总线样本">
+              {busPresets.map(([id, label]) => (
+                <button key={id} type="button" className="btn" aria-pressed={preset === id} onClick={() => {
+                  const url = new URL(location.href);
+                  url.searchParams.set('bus', id);
+                  history.replaceState(null, '', url);
+                  setPreset(id);
+                  setBusPreset(id);
+                  void refreshBus(qc);
+                }}>{label}</button>
+              ))}
+            </div>
+          )}
           <VisualStyleControls />
         </section>
       )}

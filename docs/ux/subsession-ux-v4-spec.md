@@ -13,16 +13,17 @@
 ## 一、总览 Home、左侧栏与已归档页
 
 ### 1. 总览页（Home）
-- **顶栏极简留白**：删除总览顶栏右侧多余的「问 Hebi8」与「新建线程」按钮（左侧导航与 `⌘K` 已完整覆盖，顶栏彻底干净留白）。
+- **顶栏极简留白**，桌面总览顶栏右侧仅保留 `⌘K`，移动端在搜索前提供「管道」入口。两端都不重复放置「问 Hebi8」与「新建线程」按钮。
 - **明确排除 Hebi8（v4.1 · `#8`）**：总览列表（含桌面端与移动端）**明确过滤排除 Hebi8 / PA（`_pa`）线程**，仅展示项目会话与自由对话线程；Hebi8 由独立一级主导航入口承载，避免与常规任务列表重复混杂。
 - **紧要行视觉语义**：紧要/需处理会话行采用 **`9px` 圆角行 + `2.5px` 扁平纯色左侧弧形贴边**（**严禁发光或模糊光晕 box-shadow**），深/浅色模式与移动端保持统一克制扁平风格。
 - 延续 v2 紧凑单行标题列表与低刺激行尾单槽 `StatusMark`（`failed > approval > running > ready > resting`，静息纯留白）。
 
 ### 2. 左侧导航栏（Sidebar）
 
-> **版本边界**　下列四项为 v0.3.7 与 Wave 1 基线。[ADE Wave 2 方案 A](ade-roadmap-and-pipeline-spec.md#nav) 上线时，桌面主导航改为「总览 / Hebi8 / Artifacts / 管道 / 新建线程」。管道共用 `#/pipelines` 与 `#/pipelines?view=backplane` 两个视角，移动端保留四个底栏入口。子会话树的方案 A 展收规则不变。
+> [ADE Wave 2 方案 A](ade-roadmap-and-pipeline-spec.md#nav) 的「管道」共用 `#/pipelines` 与 `#/pipelines?view=backplane` 两个视角，子会话树的方案 A 展收规则不变。
 
-- **顶部主导航精简为 4 项**：`总览` · `Hebi8` · `Artifacts` · `新建线程`（无数字角标）。
+- **桌面主导航固定 5 项**，依次为 `总览` · `Hebi8` · `Artifacts` · `管道` · `新建线程`。「管道」行尾共用 14×14 单槽，优先级为死信或启用的 RSS 连续失败至少三次、未解除的防环告警、留白。其状态独立于任务树。
+- **移动端保留 4 个底栏入口**，依次为 `总览` · `Hebi8` · `Artifacts` · `新建`。总览顶栏搜索前提供「管道」，进入后底栏无选中项，点总览直接返回。
 - **`Hebi8` 导航项同构单槽 `StatusMark`（v4.1 · `#8`）**：在不增加任何新导航项与数字角标的前提下，在左侧主导航 `Hebi8` 项右侧放置与普通会话行完全同构的 `14×14` 单槽 `<StatusMark />`（`failed > approval > running > ready 6px 蓝点 > resting 留白`）：
   - 当 Hebi8 在后台完成新回复或存在未读结果时，显示克制的 **`6px` 未读蓝点（`ready`）**；
   - 点击进入 Hebi8 视图后，自动标记已读并消除蓝点（恢复纯留白 `resting` 态）；
@@ -243,7 +244,7 @@
 ## 八、工程落地映射与不可破坏基线
 
 - **主要前端改造落点（`web/src/`）**：
-  - `web/src/components/Sidebar.tsx` & `web/src/components/MobileTabs.tsx`：4 项顶部导航、**`Hebi8` 导航项行尾单槽 `StatusMark`（未读蓝点与进页消点，移动端底栏同步）**、左下角已归档入口、项目组 `12px` 间距 + `1px` 分隔线 + 文件夹微标 + 会话 `8px` 内缩、行尾两步原地归档、方案 A 展收稳定性与条件状态穿透、左下直连图标。
+  - `web/src/components/Sidebar.tsx` & `web/src/components/MobileTabs.tsx`：桌面 5 项主导航、移动端 4 个底栏入口、**`Hebi8` 导航项行尾单槽 `StatusMark`（未读蓝点与进页消点，移动端底栏同步）**、左下角已归档入口、项目组 `12px` 间距 + `1px` 分隔线 + 文件夹微标 + 会话 `8px` 内缩、行尾两步原地归档、方案 A 展收稳定性与条件状态穿透、左下直连图标。
   - `web/src/pages/HomePage.tsx` & `web/src/pages/ArchivedPage.tsx`：总览顶栏留白 + **明确排除 Hebi8（`_pa`）仅显示项目与自由对话线程** + `9px` 圆角扁平左弧贴边（无光晕）；已归档搜索、项目与执行机器筛选、排序和扁平列表。
   - `web/src/pages/OnboardingPage.tsx` & `web/src/components/AgentList.tsx`：**去两步化单步隔离 `一键安装`**（配私有目录说明、安装中态、安装后未登录直达登录引导 + 重新检测、离线禁用态）与引导页本机实时延迟展示。
   - `web/src/components/MachinesPopover.tsx`：**全节点真实 RTT 分档展示（`<60ms` 绿 / `>=60ms` 琥珀 / 探测中 `在线` / 离线相对时间）**与本地托管核心极淡常驻提示。

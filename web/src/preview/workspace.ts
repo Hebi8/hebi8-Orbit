@@ -5,6 +5,7 @@ import type {
 
 import { ApiError } from '../lib/api';
 import { absoluteBrowsePath, activeBrowseRoot, browseRoots } from '../lib/browseRoots';
+import { previewBus } from './bus';
 
 const home = '/home/orbit';
 const tree: Record<string, string[]> = {
@@ -153,5 +154,5 @@ export function previewWorkspace(now: number, pureHub = false) {
     currentVersion: fleet.hubVersion, os: fleet.hubOs, arch: fleet.hubArch, online: true,
     updateAvailable: false, canSelfUpdate: true, state: 'idle', updatedAt: now,
   });
-  return { boot, network, fleet, project, part, location };
+  return { boot, network, fleet, project, part, location, bus: previewBus(boot, now) };
 }
