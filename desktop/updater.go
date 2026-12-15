@@ -33,9 +33,9 @@ const (
 )
 
 var (
-	errDesktopUpdateBusy       = errors.New("update already running")
-	desktopReleaseTagPattern   = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
-	desktopReleaseFilePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	errDesktopUpdateBusy      = errors.New("update already running")
+	desktopReleaseTagPattern  = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+	desktopReleaseFilePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
 type desktopUpdateStatus struct {
@@ -332,7 +332,15 @@ func extractDesktopZip(data []byte, stageDir string) (string, error) {
 		if err = os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return "", err
 		}
-		if err = os.WriteFile(dst, b, f.Mode().Perm()); err != nil {
+		perm := f.Mode().Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		entry := filepath.ToSlash(clean)
+		if strings.HasPrefix(entry, "hebi8-Orbit.app/Contents/MacOS/") || strings.HasPrefix(entry, "hebi8-Orbit.app/Contents/Resources/bin/") {
+			perm |= 0o111
+		}
+		if err = os.WriteFile(dst, b, perm); err != nil {
 			return "", err
 		}
 	}

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { SETTINGS_SECTIONS, type SettingsSectionId } from '../pages/settings/settingsHelpers.ts';
 
 export type NewMode = 'pa' | 'chat' | 'project';
 export type ProjectTab = 'threads' | 'deliveries' | 'settings';
@@ -13,7 +14,7 @@ export type Route =
   | { name: 'session'; taskId: string; worker?: string; childId?: string }
   | { name: 'projects' }
   | { name: 'onboarding' }
-  | { name: 'settings'; machineId?: string }
+  | { name: 'settings'; machineId?: string; section?: SettingsSectionId; check?: boolean }
   | { name: 'auth'; code: string }
   | { name: 'join'; code: string; scope?: string };
 
@@ -40,8 +41,10 @@ export function parseHash(hash: string): Route {
       return { name: 'home' };
     case 'onboarding':
       return { name: 'onboarding' };
-    case 'settings':
-      return { name: 'settings', machineId: q.get('machine') ?? undefined };
+    case 'settings': {
+      const section = SETTINGS_SECTIONS.find((s) => s.id === q.get('section'))?.id;
+      return { name: 'settings', machineId: q.get('machine') ?? undefined, section, check: section === 'updates' && q.get('check') === '1' };
+    }
     case 'pa':
     case 'hebi8':
       return { name: 'pa', threadId: segs[1], childId: q.get('child') ?? undefined };
@@ -91,6 +94,8 @@ export const paths = {
   home: () => '#/',
   onboarding: () => '#/onboarding',
   settings: (machineId?: string) => (machineId ? `#/settings?machine=${e(machineId)}` : '#/settings'),
+  settingsSection: (section: SettingsSectionId, opts?: { check?: boolean }) =>
+    `#/settings?section=${section}${opts?.check ? '&check=1' : ''}`,
   hebi8: (childId?: string) => (childId ? `#/hebi8?child=${e(childId)}` : '#/hebi8'),
   pa: (threadId?: string, childId?: string) => {
     const base = threadId ? `#/pa/${e(threadId)}` : '#/hebi8';

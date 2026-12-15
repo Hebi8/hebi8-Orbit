@@ -49,6 +49,8 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 | Projects, parts and locations | `#/projects`, `#/p/orbit?tab=settings` |
 | Archive | `#/archived` |
 
+Use `?preview=1&hub=pure#/settings?section=network` for a standalone controller with an offline first-choice Runner. The controller appears above the priority list and in the machine section without an Agent editor. Its double ring stays on the serving host. Try renaming it, dragging an online full Runner to the top and opening `#/settings?section=updates&check=1`. The preview check reads only fixture data. Omit `hub=pure` for the co-located Hub and Runner.
+
 ## Verification
 
 1. Switch both palettes on real pages and confirm orbital phase glyphs and ghost-pill controls across surfaces. Check hidden-inset clearance, collapsed navigation, mobile tabs, overlays, long titles and narrow columns.

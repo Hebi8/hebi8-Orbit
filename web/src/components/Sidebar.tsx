@@ -251,13 +251,15 @@ function WorkspaceFooterButton({
   const latency = useWorkbenchStore((s) => s.hubLatency);
 
   const machines = boot.machines;
-  const anyOnline = machines.length === 0 || machines.some((m) => m.status === 'online');
+  const pureHub = boot.setup?.hubHost?.mode === 'pure_hub';
+  const anyOnline = pureHub || machines.length === 0 || machines.some((m) => m.status === 'online');
   const unreachable = latency === null || !anyOnline;
 
   const primaryDutyId = boot.setup?.dutyPriority?.[0] ?? '';
   const activeDutyId = boot.setup?.activeDutyMachineId ?? '';
   const primaryMachine = primaryDutyId ? machines.find((m) => m.machineId === primaryDutyId) : undefined;
   const isFailover =
+    !pureHub &&
     !!primaryDutyId &&
     !!activeDutyId &&
     primaryDutyId !== activeDutyId &&

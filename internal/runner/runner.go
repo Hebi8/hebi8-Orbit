@@ -27,8 +27,10 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/oklog/ulid/v2"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/discovery"
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
@@ -6890,8 +6892,25 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 		return err
 	}
 	var welcome protocol.HubWelcomeFrame
-	if err := json.Unmarshal(rawWelcome, &welcome); err != nil || welcome.Type != protocol.RunnerMsgHubWelcome {
-		return fmt.Errorf("expected hub.welcome, got %s", string(rawWelcome))
+	if err := json.Unmarshal(rawWelcome, &welcome); err != nil {
+		return err
+	}
+	if welcome.Type == protocol.RunnerMsgRPC {
+		// A fenced source can request only an idempotent confirmation. Never
+		// reconcile or discard a prepared generation on this short-lived link.
+		var req protocol.RunnerRPCFrame
+		if json.Unmarshal(rawWelcome, &req) != nil || req.Op != protocol.RPCHandoverActivate || req.Args["phase"] != "confirm" {
+			return errors.New("unexpected RPC before hub.welcome")
+		}
+		_, err := r.primaryRPC(ctx, req)
+		reply := protocol.RunnerRPCResultFrame{Type: protocol.RunnerMsgRPCResult, RequestID: req.RequestID, OK: err == nil}
+		if err != nil {
+			reply.Error = err.Error()
+		}
+		return wsjson.Write(ctx, conn, reply)
+	}
+	if welcome.Type != protocol.RunnerMsgHubWelcome {
+		return fmt.Errorf("expected hub.welcome, got %s", welcome.Type)
 	}
 
 	// A non-retired source admits new runner handshakes only after rollback.
@@ -7408,6 +7427,12 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 	}
 
 	switch req.Op {
+	case protocol.RPCDiscoverNetwork:
+		id, _ := req.Args["selfDiscoveryId"].(string)
+		origin, _ := req.Args["selfOrigin"].(string)
+		result := discovery.Discover(ctx, discovery.Options{SelfDiscoveryID: id, SelfOrigin: origin, IncludeLocal: true})
+		res.OK = true
+		res.Data = map[string]any{"discovery": result}
 	case protocol.RPCHandoverPrepare, protocol.RPCHandoverActivate, protocol.RPCHandoverRollback:
 		data, err := r.primaryRPC(ctx, req)
 		if err != nil {

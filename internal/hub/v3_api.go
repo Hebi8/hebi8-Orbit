@@ -25,17 +25,10 @@ import (
 
 // effectiveDutyPriority builds the ordered list of full-role machines eligible for primary controller duty
 // and deterministically computes activeDutyMachineId (highest priority online node).
-func (s *Server) effectiveDutyPriority(ctx context.Context, machines []protocol.MachineView) ([]string, string) {
+func (s *Server) effectiveDutyPriority(machines []protocol.MachineView) ([]string, string) {
 	s.mu.RLock()
 	savedOrder := append([]string(nil), s.dynNet.DutyPriority...)
 	s.mu.RUnlock()
-
-	if machines == nil {
-		yamlMachines := s.effectiveYAMLMachines()
-		if boot, err := s.store.Bootstrap(ctx, yamlMachines); err == nil {
-			machines = boot.Machines
-		}
-	}
 
 	fullByID := map[string]protocol.MachineView{}
 	var remaining []protocol.MachineView

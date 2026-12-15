@@ -107,6 +107,8 @@ func Configure(ctx context.Context, dir, id, origin string, local protocol.HubCo
 		}
 	}
 	ns.DutyPriority = order
+	// The old host alias belongs to the retiring machine, not the workspace.
+	ns.HubDisplayAlias = ""
 	ns.TailscaleShared = strings.HasPrefix(origin, "https://")
 	ns.TailscaleOrigin = origin
 	_, err = st.SaveDynamicNetworkSettings(ctx, ns, "handover")

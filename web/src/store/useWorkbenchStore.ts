@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import type { AgentAuthSessionView, IDEScheme } from '../generated/protocol';
+import type { DesktopUpdatePendingState } from '../pages/settings/settingsHelpers';
+import type { AgentAuthSessionView, IDEScheme, ReleaseInfo } from '../generated/protocol';
 import {
   mergeSeenTaskWatermark,
   parseSeenTaskKey,
@@ -97,7 +98,15 @@ export function applyThemeToDocument(mode: ThemeMode) {
 const initialTheme: ThemeMode = readLS('orbit.theme', 'dark') === 'light' ? 'light' : 'dark';
 const initialCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);
 
+export interface PendingDesktopRollout {
+  jobId: string;
+  version: string;
+  release: ReleaseInfo;
+}
+
 interface WorkbenchState {
+  pendingAutoDesktopUpdate: PendingDesktopRollout | null;
+  desktopUpdatePending: DesktopUpdatePendingState | null;
   theme: ThemeMode;
   curfewCutoff: CurfewCutoff;
   curfewActive: boolean;
@@ -171,6 +180,8 @@ interface WorkbenchState {
 let toastSeq = 0;
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
+  pendingAutoDesktopUpdate: null,
+  desktopUpdatePending: null,
   theme: initialTheme,
   curfewCutoff: initialCutoff,
   curfewActive: isCurfewActive(initialCutoff),

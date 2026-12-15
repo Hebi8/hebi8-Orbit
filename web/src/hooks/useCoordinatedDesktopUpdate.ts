@@ -1,0 +1,71 @@
+import { useEffect } from 'react';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { api, errMsg, getDesktopHelperPort } from '../lib/api';
+import {
+  compareSemver, formatVersionTag, hasKnownSemverVersion, isUpdateStateActive,
+  shouldClearDesktopPending, summarizeFleetUpdates, type MatchedDesktopAsset,
+} from '../pages/settings/settingsHelpers';
+import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useDesktopLocalUpdate, useFleetUpdates } from './queries';
+
+export async function applyDesktopRelease(qc: QueryClient, asset: MatchedDesktopAsset, baselineUpdatedAt: number) {
+  // Claim the approved update before the first await, including under StrictMode.
+  useWorkbenchStore.setState({
+    pendingAutoDesktopUpdate: null,
+    desktopUpdatePending: { inFlight: true, awaitingTransition: false, baselineUpdatedAt },
+  });
+  try {
+    const { version, assetName, assetUrl, sha256 } = asset;
+    const next = await api.applyDesktopUpdate({ version, assetName, assetUrl, sha256 });
+    await qc.cancelQueries({ queryKey: ['desktop-local-update'] });
+    qc.setQueryData(['desktop-local-update'], next);
+    useWorkbenchStore.setState({
+      desktopUpdatePending: next.state === 'idle' ? {
+        inFlight: false, awaitingTransition: true, baselineUpdatedAt: Math.max(baselineUpdatedAt, next.updatedAt ?? 0),
+      } : null,
+    });
+    toast(`正在更新桌面端至 ${formatVersionTag(version)}`);
+  } catch (error) {
+    useWorkbenchStore.setState({ desktopUpdatePending: null });
+    toast(errMsg(error), 'err');
+    void qc.invalidateQueries({ queryKey: ['desktop-local-update'] });
+  }
+}
+
+/** Keep the approved job alive across route changes and the Hub restart. */
+export function useCoordinatedDesktopUpdate() {
+  const qc = useQueryClient();
+  const rollout = useWorkbenchStore((s) => s.pendingAutoDesktopUpdate);
+  const pending = useWorkbenchStore((s) => s.desktopUpdatePending);
+  const enabled = !!(rollout || pending) && getDesktopHelperPort() !== null;
+  const fleet = useFleetUpdates(enabled && !!rollout, enabled && !!rollout).data;
+  const desktop = useDesktopLocalUpdate(enabled, enabled).data;
+
+  useEffect(() => {
+    if (!enabled) return;
+    // A restarted Hub loses the in-memory job and release cache. Keep the approved
+    // release for this job only, never silently upgrade to a newly published tag.
+    const current = fleet && rollout && !fleet.latest ? { ...fleet, latest: rollout.release } : fleet;
+    const summary = summarizeFleetUpdates(current, desktop);
+    if (shouldClearDesktopPending(pending, desktop, summary)) {
+      useWorkbenchStore.setState({ desktopUpdatePending: null });
+    }
+    if (!rollout || !fleet || useWorkbenchStore.getState().pendingAutoDesktopUpdate !== rollout) return;
+    const job = fleet.fleetJob;
+    if (job && job.id !== rollout.jobId) return;
+    if (job?.state === 'failed' || (summary.latestTag && summary.latestTag !== rollout.version)) {
+      useWorkbenchStore.setState({ pendingAutoDesktopUpdate: null });
+      toast('全网更新未完成或版本已变化，已取消桌面端自动更新', 'err');
+      return;
+    }
+    const restarted = !job && hasKnownSemverVersion(fleet.hubVersion) &&
+      compareSemver(fleet.hubVersion, rollout.version) >= 0 && summary.updatableFleetNodes.length === 0;
+    if (job?.state !== 'succeeded' && !restarted) return;
+    if (!desktop || !summary.hasCheckedRelease) return;
+    if (isUpdateStateActive(desktop.state) || !summary.desktopUpdateAvailable) {
+      useWorkbenchStore.setState({ pendingAutoDesktopUpdate: null });
+    } else if (summary.desktopCanApply && summary.desktopMatchedAsset) {
+      void applyDesktopRelease(qc, summary.desktopMatchedAsset, desktop.updatedAt);
+    }
+  }, [enabled, rollout, pending, fleet, desktop, qc]);
+}

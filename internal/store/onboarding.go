@@ -20,6 +20,7 @@ import (
 // DynamicNetworkSettings persists Hub-managed sharing and display settings in hub_settings
 // without modifying hub.yaml.
 type DynamicNetworkSettings struct {
+	HubDisplayAlias        string   `json:"hubDisplayAlias,omitempty"`
 	WorkspaceName          string   `json:"workspaceName,omitempty"`
 	DiscoveryID            string   `json:"discoveryId,omitempty"`
 	DutyPriority           []string `json:"dutyPriority,omitempty"`
@@ -319,6 +320,7 @@ func (s *Store) UpdateDynamicNetworkSettings(
 			Visibility: protocol.VisibilityTimeline,
 			Payload: map[string]any{
 				"workspaceName":   cur.WorkspaceName,
+				"hubDisplayAlias": cur.HubDisplayAlias,
 				"tailscaleShared": cur.TailscaleShared,
 				"tailscaleOrigin": cur.TailscaleOrigin,
 			},
@@ -772,9 +774,9 @@ func (s *Store) ClaimPairingCode(ctx context.Context, p ClaimPairingCodeParams) 
 			} else {
 				baseID := ""
 				if p.Machine != nil {
-					baseID = sanitizeMachineID(p.Machine.ProposedID)
+					baseID = SanitizeMachineID(p.Machine.ProposedID)
 					if baseID == "" {
-						baseID = sanitizeMachineID(strings.Split(p.Machine.Hostname, ".")[0])
+						baseID = SanitizeMachineID(strings.Split(p.Machine.Hostname, ".")[0])
 					}
 				}
 				if baseID == "" {
@@ -991,7 +993,8 @@ func allocateUniqueMachineIDTx(ctx context.Context, tx *sql.Tx, base string, yam
 	return fmt.Sprintf("%s-%s", base, newID("n")[2:8]), nil
 }
 
-func sanitizeMachineID(s string) string {
+// SanitizeMachineID applies the same identifier rules to paired machines and standalone Hubs.
+func SanitizeMachineID(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""

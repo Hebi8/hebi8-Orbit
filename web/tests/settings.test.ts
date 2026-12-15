@@ -354,9 +354,14 @@ test('Updates UI never shows misleading 已是最新 on unchecked, queued, .app-
   assert.equal(browserOnlySummary.hasAnyUpdate, true);
   const msg = describeFleetUpdateSummary(browserOnlySummary, null, false).text;
   assert.doesNotMatch(msg, /已是最新/);
-  assert.match(msg, /需本机桌面更新/);
+  assert.match(msg, /由各自的 Mac 桌面端更新/);
   assert.match(msg, /离线待更新/);
-  assert.equal(resolveNodeRowDisplay(macBundleOutdated, browserOnlySummary, null).label, '需本机桌面更新');
+  assert.equal(resolveNodeRowDisplay(macBundleOutdated, browserOnlySummary, null).label, '由该 Mac 桌面端自更新');
+  assert.equal(resolveNodeRowDisplay(macBundleOutdated, browserOnlySummary, null, macBundleOutdated.machineId).label, '随本机桌面端更新');
+  assert.equal(resolveNodeRowDisplay(macBundleOutdated, browserOnlySummary, null, 'aux-node').label, '由该 Mac 桌面端自更新');
+  assert.equal(browserOnlySummary.canApplyAllFleet, false);
+  assert.equal(summarizeFleetUpdates(browserOnlyFleet, makeDesktop()).canApplyAllFleet, true);
+  assert.equal(summarizeFleetUpdates(browserOnlyFleet, makeDesktop({ state: 'installing' })).canApplyAllFleet, false);
   assert.equal(resolveNodeRowDisplay(offlineOutdated, browserOnlySummary, null).label, '离线 · 待更新');
 
   // 3) Active fleet job running: queued outdated Runner shows 等待调度 (never 已是最新).

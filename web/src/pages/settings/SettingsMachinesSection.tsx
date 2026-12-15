@@ -8,7 +8,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { WorkbenchIcon } from '../../components/WorkbenchIcon';
-import type { MachineRole, MachineView } from '../../generated/protocol';
+import type { HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { AgentList, agentDisplayName } from '../../components/AgentList';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
 import { api, errMsg } from '../../lib/api';
@@ -17,8 +17,10 @@ import { useImeGuard } from '../../lib/ime';
 import { navigate, paths } from '../../lib/router';
 import { resolveMachineLatency } from '../../lib/v41';
 import { toast } from '../../store/useWorkbenchStore';
+import { HubHostRow } from './HubHostRow';
 
 export interface SettingsMachinesSectionProps {
+  hubHost?: HubHostView | null;
   machines: MachineView[];
   actualHubMachineId: string;
   effectiveLocalId: string;
@@ -30,6 +32,7 @@ export interface SettingsMachinesSectionProps {
 }
 
 export function SettingsMachinesSection({
+  hubHost,
   machines,
   actualHubMachineId,
   effectiveLocalId,
@@ -163,6 +166,9 @@ export function SettingsMachinesSection({
           </div>
         </div>
 
+        {hubHost?.mode === 'pure_hub' && (
+          <HubHostRow key={hubHost.machineId} host={hubHost} onRefresh={onRefreshAll} />
+        )}
         <div className="set-mach-list">
           {machines.map((m) => {
             const isExec = m.transportMode !== 'ssh_outbound';
@@ -172,7 +178,7 @@ export function SettingsMachinesSection({
             const readyAgents = (m.agents ?? []).filter((a) => a.state === 'ready' && a.enabled);
             const needsPair = isExec && !m.hasCredentials;
             const label = m.displayAlias || cleanMachineName(m);
-            const isDuty = Boolean(actualHubMachineId && m.machineId === actualHubMachineId);
+            const isDuty = hubHost?.mode !== 'pure_hub' && m.machineId === actualHubMachineId;
             const isCurrent = !!effectiveLocalId && m.machineId === effectiveLocalId;
             const curRole: MachineRole =
               m.role === 'worker' || !isExec ? 'worker' : 'full';

@@ -211,11 +211,12 @@ func TestHubUpdateStatusScopingAndAppBundleFallback(t *testing.T) {
 		srv2.Shutdown()
 		_ = st2.Close()
 	}()
+	hubID := srv2.buildHubHostView(nil).MachineID
 	srv2.updates.mu.Lock()
 	srv2.updates.latest = &protocol.ReleaseInfo{Tag: "v0.4.0", Version: "0.4.0"}
 	// Seed a stale succeeded state from an older tag v0.3.9 -> must be ignored when v0.4.0 is latest.
-	srv2.updates.nodes["hub-node"] = protocol.NodeUpdateStatus{
-		MachineID:     "hub-node",
+	srv2.updates.nodes[hubID] = protocol.NodeUpdateStatus{
+		MachineID:     hubID,
 		State:         protocol.UpdateSucceeded,
 		TargetVersion: "v0.3.9",
 	}
@@ -228,8 +229,8 @@ func TestHubUpdateStatusScopingAndAppBundleFallback(t *testing.T) {
 
 	// Seed a stale UpdateUnsupported for v0.4.0 on an eligible node -> must clear to live state.
 	srv2.updates.mu.Lock()
-	srv2.updates.nodes["hub-node"] = protocol.NodeUpdateStatus{
-		MachineID:     "hub-node",
+	srv2.updates.nodes[hubID] = protocol.NodeUpdateStatus{
+		MachineID:     hubID,
 		State:         protocol.UpdateUnsupported,
 		TargetVersion: "v0.4.0",
 	}

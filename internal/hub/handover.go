@@ -9,12 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-
 	"strings"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/handover"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -81,6 +82,7 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, 500, "ERR_HANDOVER_PREFLIGHT", err.Error())
 			return false
 		}
+		localID = ""
 		reply.Reason = "target is not registered"
 		for _, m := range boot.Machines {
 			if m.TransportMode == protocol.TransportLocalWS {
@@ -248,12 +250,9 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		_, err = call(ctx, protocol.RPCHandoverActivate, "start", nil)
 	}
-	if err == nil {
-		err = handover.Probe(ctx, origin, id)
-	}
 	frame := protocol.HubMigratedFrame{Type: protocol.RunnerMsgHubMigrated, HandoverID: id, TargetMachineID: req.TargetMachineID, NewHubURL: origin}
 	token, _ := sealed["clientToken"].(string)
-	decision := handover.Decision{Migration: frame, Capability: key, DesktopToken: token, OldURL: cfg.HubOrigin}
+	decision := handover.Decision{Migration: frame, Capability: key, DesktopToken: token, OldURL: cfg.HubOrigin, RunnerOnly: localID == ""}
 	if err == nil && localID != "" && !s.runners.IsConnected(localID) {
 		decision.StartRunner = true
 		decision.SourceRunnerDir = s.sourceRunnerDir
@@ -310,15 +309,15 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.WriteDB().Close()
 	_, err = call(context.Background(), protocol.RPCHandoverActivate, "commit", nil)
 	if err != nil {
-		// The authenticated Runner link may disappear after activation. Replay the same
-		// decision directly to the generation, including after a source process restart.
-		if e := decision.Replay(s.lifeCtx, s.hubConfigSnapshot().DataDir); e != nil {
-			writeAPIError(w, 503, "ERR_HANDOVER_COMMIT_PENDING", e.Error())
-			return
-		}
-
+		// A lost acknowledgement must never reopen the retired generation.
+		err = s.confirmViaRunners(decision, ids)
 	}
-	if err = decision.Complete(cfg.DataDir); err != nil {
+	if err == nil {
+		err = decision.Complete(cfg.DataDir)
+	} else if !decision.RunnerOnly {
+		err = decision.Replay(s.lifeCtx, cfg.DataDir)
+	}
+	if err != nil {
 		writeAPIError(w, 503, "ERR_HANDOVER_COMMIT_PENDING", err.Error())
 		return
 	}
@@ -327,6 +326,69 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 	reply.HandoverID = id
 	writeJSON(w, 200, reply)
 	close(s.demoted)
+}
+
+// A retired source cannot reconcile a new runner. During confirmation it may
+// accept one control RPC on an authenticated reconnect, without a writable welcome.
+type handoverRelay struct {
+	ctx       context.Context
+	args      map[string]any
+	confirmed chan struct{}
+}
+
+func (s *Server) confirmViaRunners(decision handover.Decision, ids []string) error {
+	ctx, cancel := context.WithTimeout(s.lifeCtx, 3*time.Second)
+	defer cancel()
+	f := decision.Migration
+	relay := &handoverRelay{
+		ctx: ctx, confirmed: make(chan struct{}, 1),
+		args: map[string]any{
+			"phase": "confirm", "handoverId": f.HandoverID, "newHubUrl": f.NewHubURL,
+			"targetMachineId": f.TargetMachineID, "capability": decision.Capability,
+		},
+	}
+	s.commitRelay.Store(relay)
+	defer s.commitRelay.Store(nil)
+	// A slow existing link must not delay an acknowledgement on a reconnect.
+	s.startBG(func() {
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return
+			}
+			res, err := s.runners.CallRPC(ctx, id, protocol.RPCHandoverActivate, relay.args, 3*time.Second)
+			if err == nil && res.OK {
+				relay.acknowledge()
+				return
+			}
+		}
+	})
+	select {
+	case <-relay.confirmed:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("no Runner confirmed the handover: %w", ctx.Err())
+	}
+}
+
+func (r *handoverRelay) acknowledge() {
+	select {
+	case r.confirmed <- struct{}{}:
+	case <-r.ctx.Done():
+	}
+}
+
+func (r *handoverRelay) confirm(conn *websocket.Conn) {
+	req := protocol.RunnerRPCFrame{
+		Type: protocol.RunnerMsgRPC, RequestID: "rpc_" + ulid.Make().String(),
+		Op: protocol.RPCHandoverActivate, Args: r.args,
+	}
+	if err := wsjson.Write(r.ctx, conn, req); err != nil {
+		return
+	}
+	var reply protocol.RunnerRPCResultFrame
+	if err := wsjson.Read(r.ctx, conn, &reply); err == nil && reply.Type == protocol.RunnerMsgRPCResult && reply.RequestID == req.RequestID && reply.OK {
+		r.acknowledge()
+	}
 }
 
 func transferChunks(path string, send func([]byte) error) error {

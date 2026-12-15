@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -147,6 +148,9 @@ func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.Mac
 		}
 
 		// Live WS presence overrides stale DB state if connected
+		if rc := s.runners.get(mv.MachineID); rc != nil {
+			mv.Hostname = rc.hostname
+		}
 		if liveCaps := s.runners.Capabilities(mv.MachineID); len(liveCaps) > 0 {
 			mv.RunnerCapabilities = liveCaps
 		}
@@ -246,6 +250,54 @@ func mergeMachineAgents(
 	return result
 }
 
+// buildHubHostView identifies the serving host independently of duty order or Runner liveness.
+func (s *Server) buildHubHostView(machines []protocol.MachineView) protocol.HubHostView {
+	s.mu.RLock()
+	alias := s.dynNet.HubDisplayAlias
+	s.mu.RUnlock()
+	host := protocol.HubHostView{
+		OS: runtime.GOOS, Arch: runtime.GOARCH, HubOrigin: s.effectiveHubOrigin(),
+		DisplayAlias: alias, CanSelfUpdate: s.hubCanSelfUpdate(),
+	}
+	if s.updates != nil {
+		host.HubVersion = s.updates.version
+	}
+	for _, m := range machines {
+		if m.TransportMode != protocol.TransportLocalWS {
+			continue
+		}
+		host.Mode = protocol.HubHostModeHubRunner
+		host.MachineID, host.DisplayName, host.Hostname = m.MachineID, m.DisplayName, m.Hostname
+		if m.DisplayAlias != "" {
+			host.DisplayAlias = m.DisplayAlias
+		}
+		if rc := s.runners.get(m.MachineID); host.Hostname == "" && rc != nil {
+			host.Hostname = rc.hostname
+		}
+		return host
+	}
+
+	host.Mode = protocol.HubHostModePureHub
+	host.Hostname, _ = os.Hostname()
+	short, _, _ := strings.Cut(strings.TrimSpace(host.Hostname), ".")
+	host.DisplayName = short
+	if host.DisplayName == "" {
+		host.DisplayName = "Hub"
+	}
+	if s.sourceRunnerDir != "" {
+		if local, err := protocol.LoadRunnerLocalConfig(filepath.Join(s.sourceRunnerDir, "runner.yaml")); err == nil {
+			host.MachineID = strings.TrimSpace(local.MachineID)
+		}
+	}
+	if host.MachineID == "" {
+		host.MachineID = store.SanitizeMachineID(short)
+	}
+	if host.MachineID == "" {
+		host.MachineID = "hub-node"
+	}
+	return host
+}
+
 func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.MachineView, currentMachineID string) protocol.SetupStatusView {
 	done, _ := s.store.IsOnboardingDone(ctx)
 	readyAgents := 0
@@ -262,7 +314,8 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 	}
 	ts := s.setupTailscaleState()
 	discID, _ := s.store.EnsureDiscoveryID(ctx)
-	dutyPriority, activeDuty := s.effectiveDutyPriority(ctx, machines)
+	dutyPriority, activeDuty := s.effectiveDutyPriority(machines)
+	host := s.buildHubHostView(machines)
 	return protocol.SetupStatusView{
 		NeedsOnboarding:     !done,
 		ReadyAgents:         readyAgents,
@@ -271,7 +324,8 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 		DiscoveryID:         discID,
 		DutyPriority:        dutyPriority,
 		ActiveDutyMachineID: activeDuty,
-		HubOrigin:           s.effectiveHubOrigin(),
+		HubOrigin:           host.HubOrigin,
+		HubHost:             &host,
 		TailscaleAvailable:  ts.available,
 		TailscaleShared:     ts.shared,
 		TailscaleOrigin:     ts.origin,
@@ -993,6 +1047,9 @@ func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	_, ev, err := s.store.UpdateDynamicNetworkSettings(r.Context(), actorFromContext(r.Context()), func(cur *store.DynamicNetworkSettings) error {
+		if req.HubDisplayAlias != nil {
+			cur.HubDisplayAlias = strings.TrimSpace(*req.HubDisplayAlias)
+		}
 		if req.WorkspaceName != nil {
 			cur.WorkspaceName = strings.TrimSpace(*req.WorkspaceName)
 		}
@@ -1040,6 +1097,30 @@ func formatTailscaleOrigin(dnsName string, port int) string {
 
 func (s *Server) handleDiscoverNetwork(w http.ResponseWriter, r *http.Request) {
 	discID, _ := s.store.EnsureDiscoveryID(r.Context())
+	boot, err := s.store.Bootstrap(r.Context(), s.effectiveYAMLMachines())
+	if err != nil {
+		writeAPIError(w, 500, "ERR_NETWORK_DISCOVERY", err.Error())
+		return
+	}
+	host := s.buildHubHostView(boot.Machines)
+	if host.Mode == protocol.HubHostModePureHub {
+		// Network discovery also probes peer HTTPS endpoints. Keep those requests inside the LAN.
+		priority, _ := s.effectiveDutyPriority(boot.Machines)
+		index := slices.IndexFunc(priority, s.runners.IsConnected)
+		if index < 0 {
+			writeAPIError(w, 503, "ERR_NETWORK_DISCOVERY", "扫描网络需要一台在线的完整执行节点")
+			return
+		}
+		res, err := s.runners.CallRPC(r.Context(), priority[index], protocol.RPCDiscoverNetwork, map[string]any{
+			"selfDiscoveryId": discID, "selfOrigin": host.HubOrigin,
+		}, 8*time.Second)
+		if err != nil || !res.OK {
+			writeAPIError(w, 502, "ERR_NETWORK_DISCOVERY", "执行节点未能完成网络扫描")
+			return
+		}
+		writeJSON(w, http.StatusOK, res.Data["discovery"])
+		return
+	}
 	_, tsShared, tsOrigin, _, _ := s.probeTailscaleState(r.Context())
 	selfOrigin := s.liveEffectiveHubOrigin(tsShared, tsOrigin)
 	res := discovery.Discover(r.Context(), discovery.Options{
@@ -1220,7 +1301,9 @@ func (s *Server) buildNetworkSettingsView(ctx context.Context, refresh bool) pro
 		s.mu.RUnlock()
 	}
 	discID, _ := s.store.EnsureDiscoveryID(ctx)
-	dutyPriority, activeDuty := s.effectiveDutyPriority(ctx, nil)
+	boot, _ := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
+	dutyPriority, activeDuty := s.effectiveDutyPriority(boot.Machines)
+	host := s.buildHubHostView(boot.Machines)
 	gwEnabled := tsShared
 	if dyn.ExternalGatewayEnabled != nil {
 		gwEnabled = *dyn.ExternalGatewayEnabled || tsShared
@@ -1232,6 +1315,7 @@ func (s *Server) buildNetworkSettingsView(ctx context.Context, refresh bool) pro
 		gwCount = 1
 	}
 	return protocol.NetworkSettingsView{
+		HubHost:                &host,
 		WorkspaceName:          s.effectiveWorkspaceName(),
 		DiscoveryID:            discID,
 		DutyPriority:           dutyPriority,

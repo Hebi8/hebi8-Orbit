@@ -147,6 +147,9 @@ export type MachineSource = (typeof MachineSourceValues)[number];
 export const ProjectSourceValues = ["yaml", "ui"] as const;
 export type ProjectSource = (typeof ProjectSourceValues)[number];
 
+export const HubHostModeValues = ["pure_hub", "hub_runner"] as const;
+export type HubHostMode = (typeof HubHostModeValues)[number];
+
 export const MachineRoleValues = ["full", "worker"] as const;
 export type MachineRole = (typeof MachineRoleValues)[number];
 
@@ -352,6 +355,7 @@ export interface AgentProbe {
 
 export interface MachineView {
   machineId: string;
+  hostname?: string;
   displayName: string;
   displayAlias?: string;
   role?: MachineRole;
@@ -467,6 +471,19 @@ export interface RunnerUpdateProgressFrame {
   detail?: string;
 }
 
+export interface HubHostView {
+  machineId: string;
+  displayName: string;
+  displayAlias?: string;
+  hostname?: string;
+  os: string;
+  arch: string;
+  hubVersion?: string;
+  mode: HubHostMode;
+  hubOrigin?: string;
+  canSelfUpdate: boolean;
+}
+
 export interface SetupStatusView {
   needsOnboarding: boolean;
   readyAgents: number;
@@ -480,6 +497,7 @@ export interface SetupStatusView {
   tailscaleAvailable: boolean;
   tailscaleShared: boolean;
   tailscaleOrigin?: string;
+  hubHost?: HubHostView | null;
 }
 
 export interface InboxItemView {
@@ -1724,12 +1742,14 @@ export interface NetworkSettingsView {
   tailscaleOrigin?: string;
   tailscalePortConflict?: boolean;
   tailscaleHint?: string;
+  hubHost?: HubHostView | null;
 }
 
 export interface UpdateNetworkSettingsRequest {
   workspaceName?: string | null;
   dutyPriority?: string[];
   externalGatewayEnabled?: boolean | null;
+  hubDisplayAlias?: string | null;
 }
 
 export interface HubHandoverRequest {

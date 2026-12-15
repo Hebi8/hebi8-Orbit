@@ -17,11 +17,12 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
-// Decision is local-only. Its capability is never included in a broadcast.
+// Decision is stored locally. Only an authenticated confirmation RPC may relay its capability.
 type Decision struct {
 	Migration                        protocol.HubMigratedFrame
 	SourceRunnerDir, SourceMachineID string
 	StartRunner                      bool
+	RunnerOnly                       bool
 	Capability                       string
 	ClientPath, OldURL, DesktopToken string
 }
@@ -59,6 +60,9 @@ func (d Decision) Confirm(ctx context.Context) error {
 	return nil
 }
 func (d Decision) Replay(ctx context.Context, dir string) error {
+	if d.RunnerOnly && d.Capability != "" {
+		return fmt.Errorf("retired pure Hub awaits confirmation over a Runner connection")
+	}
 	for d.Capability != "" {
 		if err := d.Confirm(ctx); err == nil {
 			return d.Complete(dir)

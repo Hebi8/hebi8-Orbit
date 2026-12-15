@@ -112,6 +112,7 @@ type AgentQuotaSnapshot struct {
 // MachineView is the runtime view of a registered machine.
 type MachineView struct {
 	MachineID          string                   `json:"machineId"`
+	Hostname           string                   `json:"hostname,omitempty"`
 	DisplayName        string                   `json:"displayName"`
 	DisplayAlias       string                   `json:"displayAlias,omitempty"`
 	Role               MachineRole              `json:"role,omitempty"`
@@ -136,20 +137,35 @@ type MachineView struct {
 	UpdatedAt          int64                    `json:"updatedAt"`
 }
 
+// HubHostView identifies the serving Hub independently of the execution registry.
+type HubHostView struct {
+	MachineID     string      `json:"machineId"`
+	DisplayName   string      `json:"displayName"`
+	DisplayAlias  string      `json:"displayAlias,omitempty"`
+	Hostname      string      `json:"hostname,omitempty"`
+	OS            string      `json:"os"`
+	Arch          string      `json:"arch"`
+	HubVersion    string      `json:"hubVersion,omitempty"`
+	Mode          HubHostMode `json:"mode"`
+	HubOrigin     string      `json:"hubOrigin,omitempty"`
+	CanSelfUpdate bool        `json:"canSelfUpdate"`
+}
+
 // SetupStatusView summarizes onboarding readiness and sharing status in bootstrap.
 type SetupStatusView struct {
-	NeedsOnboarding     bool     `json:"needsOnboarding"`
-	ReadyAgents         int      `json:"readyAgents"`
-	OnlineMachines      int      `json:"onlineMachines"`
-	CurrentMachineID    string   `json:"currentMachineId,omitempty"`
-	CurrentClientID     string   `json:"currentClientId,omitempty"`
-	DiscoveryID         string   `json:"discoveryId,omitempty"`
-	DutyPriority        []string `json:"dutyPriority,omitempty"`
-	ActiveDutyMachineID string   `json:"activeDutyMachineId,omitempty"`
-	HubOrigin           string   `json:"hubOrigin,omitempty"`
-	TailscaleAvailable  bool     `json:"tailscaleAvailable"`
-	TailscaleShared     bool     `json:"tailscaleShared"`
-	TailscaleOrigin     string   `json:"tailscaleOrigin,omitempty"`
+	NeedsOnboarding     bool         `json:"needsOnboarding"`
+	ReadyAgents         int          `json:"readyAgents"`
+	OnlineMachines      int          `json:"onlineMachines"`
+	CurrentMachineID    string       `json:"currentMachineId,omitempty"`
+	CurrentClientID     string       `json:"currentClientId,omitempty"`
+	DiscoveryID         string       `json:"discoveryId,omitempty"`
+	DutyPriority        []string     `json:"dutyPriority,omitempty"`
+	ActiveDutyMachineID string       `json:"activeDutyMachineId,omitempty"`
+	HubOrigin           string       `json:"hubOrigin,omitempty"`
+	TailscaleAvailable  bool         `json:"tailscaleAvailable"`
+	TailscaleShared     bool         `json:"tailscaleShared"`
+	TailscaleOrigin     string       `json:"tailscaleOrigin,omitempty"`
+	HubHost             *HubHostView `json:"hubHost,omitempty"`
 }
 
 // InboxItemView represents an open or historical low-noise inbox card.
@@ -1422,20 +1438,21 @@ type PromoteFolderChangesResponse struct {
 
 // NetworkSettingsView exposes current workspace name, duty priority, discovery ID, and external gateway status.
 type NetworkSettingsView struct {
-	WorkspaceName          string   `json:"workspaceName"`
-	DiscoveryID            string   `json:"discoveryId,omitempty"`
-	DutyPriority           []string `json:"dutyPriority,omitempty"`
-	ActiveDutyMachineID    string   `json:"activeDutyMachineId,omitempty"`
-	ExternalGatewayEnabled bool     `json:"externalGatewayEnabled"`
-	ExternalGatewayCount   int      `json:"externalGatewayCount"`
-	HubOrigin              string   `json:"hubOrigin"`
-	ExtraOrigins           []string `json:"extraOrigins,omitempty"`
-	ExtraLogins            []string `json:"extraLogins,omitempty"`
-	TailscaleAvailable     bool     `json:"tailscaleAvailable"`
-	TailscaleShared        bool     `json:"tailscaleShared"`
-	TailscaleOrigin        string   `json:"tailscaleOrigin,omitempty"`
-	TailscalePortConflict  bool     `json:"tailscalePortConflict,omitempty"`
-	TailscaleHint          string   `json:"tailscaleHint,omitempty"`
+	WorkspaceName          string       `json:"workspaceName"`
+	DiscoveryID            string       `json:"discoveryId,omitempty"`
+	DutyPriority           []string     `json:"dutyPriority,omitempty"`
+	ActiveDutyMachineID    string       `json:"activeDutyMachineId,omitempty"`
+	ExternalGatewayEnabled bool         `json:"externalGatewayEnabled"`
+	ExternalGatewayCount   int          `json:"externalGatewayCount"`
+	HubOrigin              string       `json:"hubOrigin"`
+	ExtraOrigins           []string     `json:"extraOrigins,omitempty"`
+	ExtraLogins            []string     `json:"extraLogins,omitempty"`
+	TailscaleAvailable     bool         `json:"tailscaleAvailable"`
+	TailscaleShared        bool         `json:"tailscaleShared"`
+	TailscaleOrigin        string       `json:"tailscaleOrigin,omitempty"`
+	TailscalePortConflict  bool         `json:"tailscalePortConflict,omitempty"`
+	TailscaleHint          string       `json:"tailscaleHint,omitempty"`
+	HubHost                *HubHostView `json:"hubHost,omitempty"`
 }
 
 // UpdateNetworkSettingsRequest updates workspace display name, controller priority, and gateway toggle.
@@ -1443,6 +1460,7 @@ type UpdateNetworkSettingsRequest struct {
 	WorkspaceName          *string  `json:"workspaceName,omitempty"`
 	DutyPriority           []string `json:"dutyPriority,omitempty"`
 	ExternalGatewayEnabled *bool    `json:"externalGatewayEnabled,omitempty"`
+	HubDisplayAlias        *string  `json:"hubDisplayAlias,omitempty"`
 }
 
 // TailscaleEnableRequest requests enabling Tailscale Serve multi-machine sharing.

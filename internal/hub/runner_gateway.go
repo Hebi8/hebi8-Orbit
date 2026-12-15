@@ -28,6 +28,7 @@ type outboundFrame struct {
 
 type runnerConn struct {
 	machineID         string
+	hostname          string
 	goos              string
 	arch              string
 	runnerInstanceID  string
@@ -505,6 +506,9 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.enterWrite() {
+		if relay := s.commitRelay.Load(); relay != nil {
+			relay.confirm(conn)
+		}
 		return
 	}
 	setupLocked := true
@@ -538,7 +542,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		initialAdapters = ready
 	}
 	rc := newRunnerConn(hello.MachineID, hello.RunnerInstanceID, initialAdapters, hello.Capabilities, conn)
-	rc.goos, rc.arch = hello.OS, hello.Arch
+	rc.goos, rc.arch, rc.hostname = hello.OS, hello.Arch, hello.Hostname
 	if prev := s.runners.register(rc); prev != nil && prev != rc {
 		prev.close(websocket.StatusGoingAway, "replaced by newer runner connection")
 	}

@@ -30,6 +30,8 @@ func newTransportHub(t *testing.T) *Server {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	s, err := NewServer(t.Context(), ServerOptions{
+		HubVersion:      "v0.3.6",
+		SourceRunnerDir: t.TempDir(),
 		HubConfig: protocol.HubConfig{
 			DataDir: data, ListenAddr: "127.0.0.1:4310", DevToken: "test",
 			HubOrigin: "https://orbit.example.ts.net",

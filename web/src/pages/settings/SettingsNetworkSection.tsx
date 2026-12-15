@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   BootstrapResponse,
+  HubHostView,
   ClientDeviceView,
   MachineView,
   NetworkDiscoverResponse,
@@ -36,9 +37,11 @@ import {
   type HandoverUIState,
 } from '../../lib/v41';
 import { toast } from '../../store/useWorkbenchStore';
+import { HubHostRow } from './HubHostRow';
 
 export interface SettingsNetworkSectionProps {
   boot: BootstrapResponse;
+  hubHost?: HubHostView | null;
   net?: NetworkSettingsView;
   clients: ClientDeviceView[];
   inDesktop: boolean;
@@ -54,6 +57,7 @@ export interface SettingsNetworkSectionProps {
 
 export function SettingsNetworkSection({
   boot,
+  hubHost,
   net,
   clients,
   inDesktop,
@@ -88,7 +92,9 @@ export function SettingsNetworkSection({
     .map((id) => machineMap.get(id))
     .filter((m): m is MachineView => !!m);
   const primaryDutyMachine = dutyMachines[0];
+  const pureHub = hubHost?.mode === 'pure_hub';
   const isFailoverActive =
+    !pureHub &&
     !!primaryDutyMachine &&
     !!activeDutyId &&
     primaryDutyMachine.machineId !== activeDutyId &&
@@ -134,7 +140,7 @@ export function SettingsNetworkSection({
   const openHandoverConfirm = (targetMachineId: string) => {
     if (handoverBusy) return;
     const fromId = actualHubMachineId;
-    if (!fromId || fromId === targetMachineId) return;
+    if (!fromId || (!pureHub && fromId === targetMachineId)) return;
     setHandover({
       phase: 'confirm',
       fromMachineId: fromId,
@@ -197,7 +203,7 @@ export function SettingsNetworkSection({
     if (without.every((id, i) => id === currentOrder[i])) return;
 
     // Dragging an online full standby node into index 0 initiates controlled primary handover
-    // against the machine actually hosting the current Hub (`local_ws`).
+    // against the current Hub, including a standalone controller.
     const draggedMachine = machineMap.get(dragId);
     if (
       insertIdx === 0 &&
@@ -207,7 +213,7 @@ export function SettingsNetworkSection({
       draggedMachine.transportMode !== 'local_ws' &&
       draggedMachine.transportMode !== 'ssh_outbound' &&
       actualHubMachineId &&
-      dragId !== actualHubMachineId
+      (pureHub || dragId !== actualHubMachineId)
     ) {
       openHandoverConfirm(dragId);
       return;
@@ -282,13 +288,14 @@ export function SettingsNetworkSection({
           <h2>网络与主控</h2>
         </div>
 
+        {hubHost && <HubHostRow key={hubHost.machineId} host={hubHost} onRefresh={onRefreshAll} onCopyValue={onCopyValue} />}
         {dutyMachines.length > 0 && (
           <div className="set-row">
             <div className="set-k">主控顺位</div>
             <div className="set-v">
               <div className="duty-list">
                 {dutyMachines.map((m, idx) => {
-                  const isActualHub = Boolean(actualHubMachineId && m.machineId === actualHubMachineId);
+                  const isActualHub = !pureHub && m.machineId === actualHubMachineId;
                   const isDuty = isActualHub;
                   const isTakeover = isFailoverActive && isActualHub;
                   const online = m.status === 'online';
@@ -404,9 +411,10 @@ export function SettingsNetworkSection({
                 )}
 
                 {handover && (() => {
-                  const fromM = machineMap.get(handover.fromMachineId);
+                  const fromM = pureHub ? undefined : machineMap.get(handover.fromMachineId);
                   const targetM = machineMap.get(handover.targetMachineId);
-                  const fromName = fromM ? fromM.displayAlias || cleanMachineName(fromM) : handover.fromMachineId || '原主控';
+                  const fromName = fromM ? fromM.displayAlias || cleanMachineName(fromM)
+                    : hubHost?.displayAlias || hubHost?.displayName || handover.fromMachineId || '原主控';
                   const targetName = targetM ? targetM.displayAlias || cleanMachineName(targetM) : handover.targetMachineId || '目标节点';
 
                   if (handover.phase === 'confirm') {
@@ -425,6 +433,7 @@ export function SettingsNetworkSection({
                                 ? `预检已通过（无活跃阻塞任务）。确认后将安全快照迁移主库至 ${targetName} 并自动重连在线节点。`
                                 : `将安全快照迁移主库至 ${targetName} 并自动重连全部在线节点；交接期间短暂暂停新任务派发（约 2–5 秒）。`}
                             </div>
+                            {pureHub && <div className="handover-desc">交接完成后，原纯主控节点将自动安全退位并停止写入。</div>}
                           </div>
                           <div className="handover-acts">
                             <button
@@ -689,7 +698,7 @@ export function SettingsNetworkSection({
                                 {inDesktop ? ' · 桌面端正在自动平滑重连' : ' · 请前往新主节点继续使用'}
                               </>
                             ) : (
-                              `在线节点已自动重连；原主控 ${fromName} 已转入热备顺位。`
+                              pureHub ? `原纯主控 ${fromName} 已退位并停止写入。` : `在线节点已自动重连；原主控 ${fromName} 已转入热备顺位。`
                             )}
                           </div>
                         </div>

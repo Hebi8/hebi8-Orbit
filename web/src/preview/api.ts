@@ -11,13 +11,18 @@ type Hub = typeof api;
 type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
 
 /** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
-export function createPreviewApi(now = Date.now()) {
-  const { boot, network, fleet, part, location, project } = previewWorkspace(now);
+export function createPreviewApi(now = Date.now(), pureHub = false) {
+  const { boot, network, fleet, part, location, project } = previewWorkspace(now, pureHub);
   const { timelines, raw, children, board, delivery, parent, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
   const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
   const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
   const getMachine = (id: string) => boot.machines.find((m) => m.machineId === id)!;
   const allTasks = () => Array.from(timelines.values(), (tl) => tl.task);
+  const renameHub = (alias: string) => {
+    const host = network.hubHost!;
+    host.displayAlias = alias.trim();
+    fleet.nodes.find((node) => node.isPrimaryHub)!.displayName = host.displayAlias || host.displayName;
+  };
   const allApprovals = () => Array.from(timelines.values()).flatMap((t) => t.approvals);
   const mediaByHash = new Map(media.map((item) => [item.sha256, item.content]));
   let nextId = 0;
@@ -311,6 +316,7 @@ export function createPreviewApi(now = Date.now()) {
     async refreshProjectLocations(id) { return structuredClone({ project: getProject(id) }); },
     async getNetworkSettings() { return structuredClone(network); },
     async updateNetworkSettings(input) {
+      if (input.hubDisplayAlias != null) renameHub(input.hubDisplayAlias);
       network.dutyPriority = input.dutyPriority ?? network.dutyPriority;
       network.workspaceName = input.workspaceName ?? network.workspaceName;
       boot.workspaceName = network.workspaceName;
@@ -325,6 +331,7 @@ export function createPreviewApi(now = Date.now()) {
     async updateMachine(id, input) {
       const m = getMachine(id);
       m.displayAlias = input.displayAlias ?? m.displayAlias;
+      if (m.transportMode === 'local_ws' && input.displayAlias != null) renameHub(input.displayAlias);
       m.sshAlias = input.sshAlias ?? m.sshAlias;
       m.allowedRoots = input.allowedRoots ?? m.allowedRoots;
       m.role = input.role ?? m.role;
@@ -359,7 +366,32 @@ export function createPreviewApi(now = Date.now()) {
     async getRolloverSettings() { return { ...rollover }; },
     async updateRolloverSettings(input) { Object.assign(rollover, input); return { ...rollover }; },
     async getFleetUpdateStatus() { return structuredClone(fleet); },
-    async checkFleetUpdate() { return structuredClone(fleet); },
+    async checkFleetUpdate() {
+      fleet.latest = {
+        tag: 'v0.3.7', version: '0.3.7', publishedAt: new Date(now).toISOString(),
+        checkedAt: now, assets: [], htmlUrl: '', checksumsUrl: '', notes: '改进主控交接与桌面端更新体验。',
+      };
+      for (const node of fleet.nodes) node.updateAvailable = node.currentVersion !== fleet.latest.tag;
+      return structuredClone(fleet);
+    },
+    async applyFleetUpdate({ target, machineId }) {
+      const version = fleet.latest!.tag;
+      for (const node of fleet.nodes) {
+        const selected = target === 'all' || (target === 'hub' ? node.isPrimaryHub : node.machineId === machineId);
+        if (!selected || !node.online || !node.canSelfUpdate) continue;
+        node.currentVersion = version;
+        node.updateAvailable = false;
+        node.state = 'succeeded';
+        if (node.isPrimaryHub) {
+          fleet.hubVersion = version;
+          network.hubHost!.hubVersion = version;
+        }
+        const machine = boot.machines.find((m) => m.machineId === node.machineId);
+        if (machine) machine.runnerVersion = version;
+      }
+      fleet.fleetJob = { id: 'preview-update', target, version, state: 'succeeded', startedAt: now, updatedAt: now };
+      return structuredClone({ job: fleet.fleetJob });
+    },
     async configureFleetUpdate(input) { Object.assign(fleet.config, input); return { ...fleet.config }; },
   } satisfies Partial<Hub>;
 }
@@ -367,7 +399,7 @@ export function createPreviewApi(now = Date.now()) {
 /** Replace the whole transport before React mounts. Unmodelled actions cannot reach a Hub or local helper. */
 export function installPreviewApi() {
   const fixtures: Partial<Hub> = {
-    ...createPreviewApi(),
+    ...createPreviewApi(Date.now(), typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('hub') === 'pure'),
     fetchBlobText: api.fetchBlobText,
     downloadBlob: api.downloadBlob,
   };

@@ -105,6 +105,9 @@ type RunnerQuotasReportFrame struct {
 	Quotas    []AgentQuotaSnapshot `json:"quotas"`
 }
 
+// RPCDiscoverNetwork runs manual discovery on an internal Runner for an isolated Hub.
+const RPCDiscoverNetwork = "discover_network"
+
 // RunnerRPCFrame sends a control-plane RPC request from Hub to a live Runner.
 type RunnerRPCFrame struct {
 	Type      RunnerWSMessageType `json:"type"`

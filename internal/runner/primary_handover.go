@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Hebi8/hebi8-Orbit/internal/store"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/discovery"
 	"github.com/Hebi8/hebi8-Orbit/internal/handover"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -52,6 +52,36 @@ func launchHub(dir, pointer string) (func() error, <-chan struct{}, error) {
 	}, done, nil
 }
 
+func (r *Runner) localHubConfig() (protocol.HubConfig, error) {
+	cfgDir := desktopConfigDir(r.cfg.ConfigDir)
+	path := filepath.Join(cfgDir, "hub.yaml")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		// A Runner paired directly to a remote workspace has no local Hub files.
+		local := protocol.DefaultHubConfig()
+		local.ConfigDir = cfgDir
+		local.DataDir = filepath.Join(r.cfg.DataDir, "hub")
+		return local, nil
+	}
+	return protocol.LoadHubConfig(path)
+}
+
+func (p *preparedHub) waitForOrigin(ctx context.Context, origin string) error {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if handover.Probe(ctx, origin, p.id) == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("standby health at %s: %w", origin, ctx.Err())
+		case <-p.done:
+			return errors.New("standby exited")
+		case <-tick.C:
+		}
+	}
+}
+
 func (r *Runner) primaryRPC(ctx context.Context, req protocol.RunnerRPCFrame) (map[string]any, error) {
 	r.primaryMu.Lock()
 	defer r.primaryMu.Unlock()
@@ -62,25 +92,31 @@ func (r *Runner) primaryRPC(ctx context.Context, req protocol.RunnerRPCFrame) (m
 	if r.cfg.ConfigDir == "" {
 		return nil, fmt.Errorf("runner config directory required")
 	}
-	cfgDir := desktopConfigDir(r.cfg.ConfigDir)
-	local, err := protocol.LoadHubConfig(filepath.Join(cfgDir, "hub.yaml"))
-	if err != nil {
-		return nil, err
-	}
 	phase, _ := req.Args["phase"].(string)
-	if phase == "follow" && req.Op == protocol.RPCHandoverPrepare {
-		url, _ := req.Args["newHubUrl"].(string)
+	follow := phase == "follow" && req.Op == protocol.RPCHandoverPrepare
+	confirm := phase == "confirm" && req.Op == protocol.RPCHandoverActivate
+	if follow || confirm {
+		rawURL, _ := req.Args["newHubUrl"].(string)
 		target, _ := req.Args["targetMachineId"].(string)
-		url, err = protocol.MigrationOrigin(url)
+		origin, err := protocol.MigrationOrigin(rawURL)
 		if err != nil {
 			return nil, err
 		}
-		if err = handover.Probe(ctx, url, id); err != nil {
+		frame := protocol.HubMigratedFrame{Type: protocol.RunnerMsgHubMigrated, HandoverID: id, NewHubURL: origin, TargetMachineID: target}
+		if confirm {
+			key, _ := req.Args["capability"].(string)
+			decision := handover.Decision{Migration: frame, Capability: key}
+			return nil, decision.Confirm(ctx)
+		}
+		if err = handover.Probe(ctx, origin, id); err != nil {
 			return nil, fmt.Errorf("new Hub is unreachable from this runner: %w", err)
 		}
-		frame := protocol.HubMigratedFrame{Type: protocol.RunnerMsgHubMigrated, HandoverID: id, NewHubURL: url, TargetMachineID: target}
 		raw, _ := json.Marshal(frame)
 		return nil, handover.Record(filepath.Join(r.cfg.ConfigDir, "pending-migration"), string(raw))
+	}
+	local, err := r.localHubConfig()
+	if err != nil {
+		return nil, err
 	}
 	p := r.prepared
 	if phase == "inspect" && req.Op == protocol.RPCHandoverPrepare {
@@ -219,40 +255,35 @@ func (r *Runner) primaryRPC(ctx context.Context, req protocol.RunnerRPCFrame) (m
 		}
 		timeout, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		tick := time.NewTicker(100 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-timeout.Done():
-				return nil, fmt.Errorf("standby health: %w", timeout.Err())
-			case <-p.done:
-				return nil, errors.New("standby exited")
-			case <-tick.C:
-				if handover.Probe(timeout, "http://"+local.ListenAddr, id) == nil {
-					if local.HubOrigin == "http://"+protocol.DefaultHubConfig().ListenAddr {
-						plan, e := discovery.PlanHubServe(ctx, local.ListenAddr)
-						if e != nil {
-							return nil, e
-						}
-						if plan.Origin != p.origin {
-							return nil, errors.New("target gateway changed during preparation")
-						}
-						if plan.Create {
-							p.serve = &plan
-							raw, _ := json.Marshal(plan)
-							if err = handover.Record(filepath.Join(dir, "serve-plan"), string(raw)); err != nil {
-								return nil, err
-							}
-							if e = plan.Enable(ctx, local.ListenAddr); e != nil {
-								return nil, e
-							}
-						}
-					}
-
-					return map[string]any{"newHubUrl": p.origin}, nil
+		loopback := "http://" + local.ListenAddr
+		if err = p.waitForOrigin(timeout, loopback); err != nil {
+			return nil, err
+		}
+		if local.HubOrigin == "http://"+protocol.DefaultHubConfig().ListenAddr {
+			plan, e := discovery.PlanHubServe(timeout, local.ListenAddr)
+			if e != nil {
+				return nil, e
+			}
+			if plan.Origin != p.origin {
+				return nil, errors.New("target gateway changed during preparation")
+			}
+			if plan.Create {
+				p.serve = &plan
+				raw, _ := json.Marshal(plan)
+				if err = handover.Record(filepath.Join(dir, "serve-plan"), string(raw)); err != nil {
+					return nil, err
+				}
+				if err = plan.Enable(timeout, local.ListenAddr); err != nil {
+					return nil, err
 				}
 			}
 		}
+		if p.origin != loopback {
+			if err = p.waitForOrigin(timeout, p.origin); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"newHubUrl": p.origin}, nil
 	}
 	return nil, errors.New("unknown handover operation")
 }
@@ -407,7 +438,7 @@ func (r *Runner) reconcilePrepared(ctx context.Context) error {
 		r.prepared = nil
 		return nil
 	}
-	local, e := protocol.LoadHubConfig(filepath.Join(desktopConfigDir(r.cfg.ConfigDir), "hub.yaml"))
+	local, e := r.localHubConfig()
 	if e != nil {
 		return e
 	}

@@ -247,19 +247,26 @@ LocationRuntimeState (仅所在设备自述，不构成配置冲突) {
 2. **瞬间生效**：不需要导出 SQLite、不需要停写、不需要各机重连改 URL——`hub-node` 自动成为默认中继与会话镜像节点；
 3. 若用户想用手机 Safari 看 Orbit，在 `hub-node` 卡片下顺手打开 **「外部接入」**（自动预览并确认 `tailscale serve`，给出扫码地址）。
 
-### 4.4 当前单写 Hub 实现的显式交接（#3b）
+### 4.4 Serving host and explicit primary handover
 
-第 4.3 节描述 S4 签名账本下的值班排序。当前 Hub 使用单写 SQLite，修改 `PATCH /api/network/settings` 的 `dutyPriority` 只保存顺位。控制台通过独立的、沿用 REST 写鉴权的 `POST /api/network/handover` 发起实际交接。
+`GET /api/bootstrap` exposes `setup.hubHost`. `GET /api/network/settings` exposes the same `HubHostView` as `hubHost`. The host reports its machine ID, name and optional alias and hostname, platform, Hub version, origin and self-update capability. Duty order remains a list of eligible execution machines. Changing `dutyPriority` alone never moves the SQLite writer.
 
-| 阶段 | 源 Hub | 目标 Runner / Hub |
-|---|---|---|
-| 预检 | 接收 `targetMachineId` 与可选 `dryRun`。目标须为远端在线 full Runner。HTTP 409 的 `blockers[]` 列出活跃任务的 `taskId/title/state`。 | `hub_handover_prepare` 的 inspect 返回目标入口。自定义 HTTPS 反代可沿用目标 hub.yaml 的 hubOrigin；默认回环配置使用目标机私网 Tailscale Serve。 |
-| 围栏与快照 | 停止接收写请求和派单，排空在途写操作，占用唯一的 SQLite 写连接后再次检查任务。执行 `VACUUM INTO`，打包 Hub YAML 注册表、Git 镜像、附件、冻结交付、PA 和 Hebi8 文件。只读查询继续访问独立读池。 | 通过已鉴权 Runner WS RPC 顺序接收 512 KiB 分片。校验整个归档的 SHA-256，在独立 generation 目录内解包，调整 Hub 所有的路径和设备传输角色。 |
-| 待命 | 从源节点探测目标公开入口，核对健康结果中的 handoverId。在线 Runner 持久化待切换的目标，断连重试时可检查该 generation 是否已经提交。 | `hub_handover_activate` 启动独立 h8o-hub，本机健康检查读取 SQLite。待命期间业务入口返回 503，后台调度尚未运行。 |
-| 回滚 | 提交决定前任一步失败，发送 `hub_handover_rollback`，释放源端写连接、恢复派发。 | 停止待命进程并删除该 generation，清理此次创建的 Serve 映射。未收到提交的进程不能对外接单。 |
-| 提交与重连 | 将退休决定原子写入并 fsync 后才允许目标激活。源端广播 `hub.migrated`，携带 `handoverId/targetMachineId/newHubUrl`，随后退出监听。已落盘的提交决定只能向前重放；RPC 回执丢失时使用仅交接双方持有的单代凭据重试。 | 原子发布 `primary-generation` 指针，开始接受业务请求和派单。Runner 持久化 runner.yaml、处理本机客户端配置并重连。桌面壳监听成对凭据的 WS 及配置变更，保留页面片段。 |
+- In `hub_runner` mode the registered `local_ws` machine supplies the controller identity even while its Runner is offline. Rename it through the machine metadata endpoint.
+- In `pure_hub` mode the server schedules and synchronizes work without offering local execution. Its ID comes from the source Runner directory's `runner.yaml`, then the sanitized short hostname, then `hub-node`. `PATCH /api/network/settings` stores a trimmed `hubDisplayAlias` in the dynamic settings. The alias stays with the retiring host. An offline first-choice Runner does not imply a takeover. Manual peer discovery runs through an online full Runner over its outbound WebSocket.
 
-Hub 重启先检查本地退休记录，已提交的旧代不会重新打开可写数据库。若网络在提交点之后中断，源端保持围栏直到目标恢复可达。目标启动配置和数据位于专用 generation 中，Runner 的 Outbox、设备工程目录、Agent 登录态继续保存在各自设备。离线且未收到交接意向的设备须更新 Hub 入口。
+A human starts handover with authenticated `POST /api/network/handover` and `targetMachineId`. The source uses the existing authenticated Runner connections for the following phases.
+
+| Phase | Source Hub | Target and following Runners |
+| --- | --- | --- |
+| Inspect | Require a connected remote full Runner. Return HTTP 409 with active task blockers. Stop after preflight for `dryRun`. | Resolve the configured HTTPS origin or plan a private Tailscale Serve route. A directly paired Runner can use local defaults without a pre-existing `hub.yaml`. |
+| Fence and snapshot | Block writes and dispatch, drain in-flight work, fence the session bus, reserve the SQLite writer and check blockers again. Use `VACUUM INTO` and transfer the archive in 512 KiB chunks. Reads use the independent pool. | Verify SHA-256, extract into a separate generation, rebase Hub paths and promote the target transport to `local_ws`. The archive includes the registry, mirrors, blobs, frozen deliveries, PA, Hebi8 and the bus snapshot when present. |
+| Start and follow | Await Runner RPC results. The source does not probe the private target address. | The target starts a read-only standby, checks generation-bound loopback health, enables Serve if needed and retries the published origin every 100 ms within the startup deadline. Every connected Runner probes that origin in `follow` and records its pending migration independently of local Hub configuration. |
+| Roll back | Before a durable decision, discard the standby, release the writer and resume dispatch on failure. | Stop the staged process, remove its generation and undo only the Serve route created for this transfer. |
+| Commit | Atomically save and fsync the retirement decision before allowing target writes. Ask the target to commit. On a lost acknowledgement, relay the generation capability through `hub_handover_activate` phase `confirm`. | Publish the `primary-generation` pointer. An authenticated Runner can confirm the same decision idempotently from inside the private network. |
+
+During the brief confirmation window an authenticated reconnect can receive a single `confirm` RPC after `runner.hello` instead of a normal `hub.welcome`. This connection cannot reconcile work, discard the prepared generation or start a new dispatch. A pure source never makes a reverse HTTP connection, including when reading a pending retirement record after restart. If no Runner confirms within the window, the source stays fenced and returns HTTP 503 `ERR_HANDOVER_COMMIT_PENDING`. This outcome requires checking the target generation before any recovery. It does not authorize rollback.
+
+After confirmation the source broadcasts `hub.migrated` with the handover ID, target machine ID and new URL, without the capability, then demotes. Runners persist the new entry point before reconnecting. A Runner that lost the broadcast can follow its pending migration after verifying the target is active. The desktop follows the migration while preserving the page fragment. Runner outboxes, workspace paths and Agent credentials stay on their original devices. Devices offline before the follow phase need their Hub address updated.
 
 ---
 

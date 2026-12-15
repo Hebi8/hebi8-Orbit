@@ -244,6 +244,10 @@ func (s *Server) hubInAppBundle() bool {
 	return updater.InAppBundle(s.updates.executable)
 }
 
+func (s *Server) hubCanSelfUpdate() bool {
+	return !s.hubInAppBundle() && runtime.GOOS != "windows" && updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH)
+}
+
 func (s *Server) hubUnsupportedReason() string {
 	if s.hubInAppBundle() {
 		return "managed by macOS app bundle; update through the desktop helper"
@@ -293,36 +297,28 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 	for k, v := range u.nodes {
 		states[k] = v
 	}
-	exePath := u.executable
 	u.mu.Unlock()
 
 	boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
 	nodes := []protocol.NodeUpdateStatus{}
-	bundledHub := updater.InAppBundle(exePath)
-	hubCan := !bundledHub && runtime.GOOS != "windows" && updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH)
+	host := s.buildHubHostView(boot.Machines)
+	hubCan := host.CanSelfUpdate
+	hubMachine := host.MachineID
+	hubName := host.DisplayAlias
+	if hubName == "" {
+		hubName = host.DisplayName
+	}
 	tag := latestTag(latest)
 	hasLatest := tag != ""
 	var staleNodeIDs []string
 
-	hubMachine := "hub-node"
-	if local, e := protocol.LoadRunnerLocalConfig(filepath.Join(s.sourceRunnerDir, "runner.yaml")); e == nil && local.MachineID != "" {
-		hubMachine = local.MachineID
-	}
 	if err == nil {
-		if hubMachine == "hub-node" {
-			for _, m := range boot.Machines {
-				if m.TransportMode == protocol.TransportLocalWS {
-					hubMachine = m.MachineID
-					break
-				}
-			}
-		}
 		for _, m := range boot.Machines {
 			goos, arch := s.runners.Platform(m.MachineID)
 			if goos == "" {
 				goos = m.OS
 			}
-			primary := m.MachineID == hubMachine
+			primary := host.Mode == protocol.HubHostModeHubRunner && m.MachineID == hubMachine
 			if primary {
 				goos, arch = runtime.GOOS, runtime.GOARCH
 			}
@@ -361,6 +357,7 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 			}
 			if primary {
 				n.Kind = protocol.UpdateKindHub
+				n.DisplayName = hubName
 			}
 			if old, ok := states[m.MachineID]; ok {
 				if !applyStoredNodeState(&n, old, tag) {
@@ -388,7 +385,7 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 		}
 		n := protocol.NodeUpdateStatus{
 			MachineID:       hubMachine,
-			DisplayName:     "Hub",
+			DisplayName:     hubName,
 			Kind:            protocol.UpdateKindHub,
 			CurrentVersion:  u.version,
 			OS:              runtime.GOOS,
@@ -596,10 +593,12 @@ func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol
 		}
 	}
 	primaryRunnerVersion := ""
+	hasPrimaryRunner := false
 	if primary != "" {
 		if boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines()); err == nil {
 			for _, m := range boot.Machines {
-				if m.MachineID == primary {
+				if m.MachineID == primary && m.TransportMode == protocol.TransportLocalWS {
+					hasPrimaryRunner = true
 					primaryRunnerVersion = m.RunnerVersion
 					break
 				}
@@ -634,7 +633,7 @@ func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol
 	var finishHub func()
 	if req.Target == protocol.UpdateTargetAll || req.Target == protocol.UpdateTargetHub {
 		finishHub = func() {
-			if s.hubInAppBundle() || runtime.GOOS == "windows" || !updater.SupportedCorePlatform(runtime.GOOS, runtime.GOARCH) {
+			if !s.hubCanSelfUpdate() {
 				detail := s.hubUnsupportedReason()
 				s.setUpdateNode(primary, protocol.UpdateUnsupported, detail, rel.Tag)
 				if req.Target == protocol.UpdateTargetHub {
@@ -643,7 +642,7 @@ func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol
 				return
 			}
 			skipRunner := false
-			if primaryNode != nil && s.runners.IsConnected(primary) {
+			if hasPrimaryRunner && s.runners.IsConnected(primary) {
 				if s.runners.HasCapability(primary, protocol.RunnerCapAppBundle) {
 					// Primary Runner is managed by a signed .app bundle while Hub is standalone:
 					// skip the bundled Runner and proceed to update standalone Hub only.

@@ -61,6 +61,7 @@ type Server struct {
 	writeGate         sync.RWMutex
 	fenced            atomic.Bool
 	handoverMu        sync.Mutex
+	commitRelay       atomic.Pointer[handoverRelay]
 	demoted           chan struct{}
 	mu                sync.RWMutex
 	registryRefreshMu sync.Mutex

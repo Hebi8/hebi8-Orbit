@@ -1101,6 +1101,18 @@ var AllProjectSources = []ProjectSource{
 
 func (v ProjectSource) IsValid() bool { return slices.Contains(AllProjectSources, v) }
 
+// HubHostMode describes whether the primary Hub also hosts a registered local Runner.
+type HubHostMode string
+
+const (
+	HubHostModePureHub   HubHostMode = "pure_hub"
+	HubHostModeHubRunner HubHostMode = "hub_runner"
+)
+
+var AllHubHostModes = []HubHostMode{HubHostModePureHub, HubHostModeHubRunner}
+
+func (v HubHostMode) IsValid() bool { return slices.Contains(AllHubHostModes, v) }
+
 // MachineRole distinguishes full peer nodes (can take primary controller duty) from restricted workers (e.g. VPS).
 type MachineRole string
 

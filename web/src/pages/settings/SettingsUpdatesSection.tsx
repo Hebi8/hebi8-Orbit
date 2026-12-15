@@ -25,7 +25,8 @@ import { StatusMark } from '../../components/StatusMark';
 import { api, errMsg } from '../../lib/api';
 import { cleanMachineName, relTime } from '../../lib/format';
 import type { LocalCoreHelperStatus } from '../../lib/v41';
-import { toast } from '../../store/useWorkbenchStore';
+import { applyDesktopRelease } from '../../hooks/useCoordinatedDesktopUpdate';
+import { toast, useWorkbenchStore } from '../../store/useWorkbenchStore';
 import {
   UPDATE_CHECK_INTERVAL_OPTIONS,
   describeFleetUpdateSummary,
@@ -50,7 +51,8 @@ export interface SettingsUpdatesSectionProps {
   desktop?: DesktopUpdateStatus;
   desktopLoading: boolean;
   desktopPending: DesktopUpdatePendingState | null;
-  onDesktopPendingChange: (pending: DesktopUpdatePendingState | null) => void;
+  checking: boolean;
+  onCheckUpdates: () => void;
   localCore?: LocalCoreHelperStatus;
   inDesktop: boolean;
   hasDesktopHelper: boolean;
@@ -67,7 +69,8 @@ export function SettingsUpdatesSection({
   desktop,
   desktopLoading,
   desktopPending,
-  onDesktopPendingChange,
+  checking,
+  onCheckUpdates,
   localCore,
   inDesktop,
   hasDesktopHelper,
@@ -77,7 +80,7 @@ export function SettingsUpdatesSection({
 }: SettingsUpdatesSectionProps) {
   const qc = useQueryClient();
 
-  const [checking, setChecking] = useState(false);
+  const queuedDesktop = useWorkbenchStore((s) => s.pendingAutoDesktopUpdate !== null);
   const [savingConfig, setSavingConfig] = useState(false);
   const [armApplyAll, setArmApplyAll] = useState(false);
   const [applyingKey, setApplyingKey] = useState<string | null>(null);
@@ -125,10 +128,11 @@ export function SettingsUpdatesSection({
     };
   }, [armStopCore]);
 
+  const showDesktopRow = inDesktop && hasDesktopHelper;
   const isDesktopPending = desktopPending !== null;
   const summary = useMemo(
-    () => summarizeFleetUpdates(fleet, desktop, { desktopPending: isDesktopPending }),
-    [fleet, desktop, isDesktopPending],
+    () => summarizeFleetUpdates(fleet, showDesktopRow ? desktop : undefined, { desktopPending: isDesktopPending }),
+    [fleet, desktop, showDesktopRow, isDesktopPending],
   );
   const sortedNodes = useMemo(() => sortFleetUpdateNodes(fleet?.nodes ?? []), [fleet?.nodes]);
   const machineById = useMemo(
@@ -141,7 +145,6 @@ export function SettingsUpdatesSection({
   const fleetJob = fleet?.fleetJob ?? null;
   const publishedDate = formatReleaseDate(latest?.publishedAt);
   const releaseHref = latest && isSafeReleaseUrl(latest.htmlUrl) ? latest.htmlUrl : '';
-  const showDesktopRow = inDesktop && hasDesktopHelper;
   const summaryMessage = useMemo(
     () => describeFleetUpdateSummary(summary, latest?.error, showDesktopRow),
     [summary, latest?.error, showDesktopRow],
@@ -165,28 +168,6 @@ export function SettingsUpdatesSection({
     );
   }, [config?.checkIntervalMinutes]);
 
-  const handleCheckUpdates = async () => {
-    if (checking) return;
-    setChecking(true);
-    try {
-      const next = await api.checkFleetUpdate();
-      qc.setQueryData<FleetUpdateStatusResponse>(['fleet-updates'], next);
-      if (showDesktopRow) {
-        void qc.invalidateQueries({ queryKey: ['desktop-local-update'] });
-      }
-      if (next.latest?.tag && !next.latest.error) {
-        toast(`已检查最新版本：${formatVersionTag(next.latest.tag)}`);
-      } else {
-        toast('已完成版本检查');
-      }
-    } catch (e) {
-      toast(errMsg(e), 'err');
-      void qc.invalidateQueries({ queryKey: ['fleet-updates'] });
-    } finally {
-      setChecking(false);
-    }
-  };
-
   const handleUpdateConfig = async (
     patch: Partial<Pick<UpdateConfig, 'autoCheck' | 'checkIntervalMinutes'>>,
   ) => {
@@ -205,12 +186,33 @@ export function SettingsUpdatesSection({
     }
   };
 
+  const handleApplyDesktop = async () => {
+    if (!summary.desktopCanApply || !summary.desktopMatchedAsset || applyingKey !== null || queuedDesktop) return;
+    setApplyingKey('desktop');
+    await applyDesktopRelease(qc, summary.desktopMatchedAsset, desktop?.updatedAt ?? 0);
+    setApplyingKey(null);
+  };
+
+  const canApplyAll = summary.canApplyAllFleet && !queuedDesktop;
   const handleApplyFleetAll = async () => {
-    if (!summary.canApplyAllFleet || applyingKey !== null) return;
+    if (!canApplyAll || applyingKey !== null || !latest) return;
     setArmApplyAll(false);
+    if (!summary.updatableFleetNodes.length) {
+      await handleApplyDesktop();
+      return;
+    }
     setApplyingKey('all');
     try {
-      await api.applyFleetUpdate({ target: 'all', version: summary.latestTag || undefined });
+      const { job } = await api.applyFleetUpdate({ target: 'all', version: summary.latestTag });
+      await qc.cancelQueries({ queryKey: ['fleet-updates'] });
+      qc.setQueryData<FleetUpdateStatusResponse>(['fleet-updates'], (prev) =>
+        prev ? { ...prev, fleetJob: job } : prev,
+      );
+      if (showDesktopRow && summary.desktopCanApply) {
+        useWorkbenchStore.setState({
+          pendingAutoDesktopUpdate: { version: summary.latestTag, jobId: job.id, release: latest },
+        });
+      }
       void qc.invalidateQueries({ queryKey: ['fleet-updates'] });
       toast(`已发起全网更新（${formatVersionTag(summary.latestTag)}）`);
     } catch (e) {
@@ -234,52 +236,6 @@ export function SettingsUpdatesSection({
       toast(`已发起节点更新：${label}`);
     } catch (e) {
       toast(errMsg(e), 'err');
-    } finally {
-      setApplyingKey(null);
-    }
-  };
-
-  const handleApplyDesktop = async () => {
-    if (!summary.desktopCanApply || !summary.desktopMatchedAsset || applyingKey !== null) return;
-    const matched = summary.desktopMatchedAsset;
-    const baselineUpdatedAt = desktop?.updatedAt ?? 0;
-    setApplyingKey('desktop');
-    // Keep `inFlight: true` throughout POST so a stale pre-submit `failed` state on retry
-    // can never prematurely stop 1s status polling.
-    onDesktopPendingChange({
-      inFlight: true,
-      awaitingTransition: false,
-      baselineUpdatedAt,
-    });
-    void qc.invalidateQueries({ queryKey: ['desktop-local-update'] });
-    try {
-      const next = await api.applyDesktopUpdate({
-        version: matched.version,
-        assetUrl: matched.assetUrl,
-        sha256: matched.sha256,
-        assetName: matched.assetName,
-      });
-      qc.setQueryData<DesktopUpdateStatus>(['desktop-local-update'], next);
-      if (
-        isUpdateStateActive(next.state) ||
-        next.state === 'succeeded' ||
-        next.state === 'failed' ||
-        next.state === 'up_to_date' ||
-        next.state === 'unsupported'
-      ) {
-        onDesktopPendingChange(null);
-      } else {
-        onDesktopPendingChange({
-          inFlight: false,
-          awaitingTransition: true,
-          baselineUpdatedAt: Math.max(baselineUpdatedAt, next.updatedAt ?? 0),
-        });
-      }
-      toast(`正在更新桌面端至 ${formatVersionTag(matched.version)}`);
-    } catch (e) {
-      onDesktopPendingChange(null);
-      toast(errMsg(e), 'err');
-      void qc.invalidateQueries({ queryKey: ['desktop-local-update'] });
     } finally {
       setApplyingKey(null);
     }
@@ -323,7 +279,7 @@ export function SettingsUpdatesSection({
     if (summary.updatablePrimaryHub) {
       return '将更新主控 Hub（重启期间连接会短暂中断并自动重连）。';
     }
-    return '先更新非主控节点 → 最后更新主控 Hub。';
+    return '本次只需更新本机桌面端。';
   }, [summary.updatableNonPrimaryCount, summary.updatablePrimaryHub]);
 
   return (
@@ -336,7 +292,7 @@ export function SettingsUpdatesSection({
               type="button"
               className="btn ghost sm"
               disabled={checking || fleetLoading}
-              onClick={() => void handleCheckUpdates()}
+              onClick={onCheckUpdates}
             >
               <RefreshCw size={12} strokeWidth={1.7} className={checking ? 'spin-ico' : ''} />
               <span>{checking ? '检查中…' : '检查更新'}</span>
@@ -345,7 +301,7 @@ export function SettingsUpdatesSection({
               type="button"
               data-arm-fleet-update="1"
               className="btn pri sm"
-              disabled={!summary.canApplyAllFleet || applyingKey !== null}
+              disabled={!canApplyAll || applyingKey !== null}
               onClick={() => setArmApplyAll((v) => !v)}
             >
               <Download size={12} strokeWidth={1.8} />
@@ -402,15 +358,17 @@ export function SettingsUpdatesSection({
           </div>
 
           {/* In-place 2-step confirmation for fleet-wide update */}
-          {armApplyAll && summary.canApplyAllFleet && (
+          {armApplyAll && canApplyAll && (
             <div className="upd-confirm-bar" data-arm-fleet-update="1" role="region" aria-label="确认全网一键更新">
               <div className="upd-confirm-copy">
                 <div className="upd-confirm-title">确认执行全网一键更新？</div>
                 <div className="upd-confirm-desc">
                   {rolloutPlanText}
-                  {showDesktopRow && summary.desktopUpdateAvailable
-                    ? ' 本机桌面端请在下方单独点击「更新桌面端」替换 .app。'
-                    : ''}
+                  {showDesktopRow && summary.desktopCanApply && (
+                    <span>{summary.updatableFleetNodes.length > 0 ? '远端更新完成后，' : ''}
+                      本机将自动下载并替换 .app，清除隔离属性后重新启动，无需 DMG。
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="upd-confirm-acts">
@@ -608,7 +566,9 @@ export function SettingsUpdatesSection({
               </div>
 
               <div className="upd-act-cell">
-                {desktopRowDisplay.kind === 'active' ? (
+                {queuedDesktop ? (
+                  <span className="upd-state-inline muted">等待全网更新完成</span>
+                ) : desktopRowDisplay.kind === 'active' ? (
                   <span className="upd-state-inline muted">
                     <span className="spin" aria-hidden="true" />
                     <span>{desktopRowDisplay.label}</span>
@@ -657,15 +617,16 @@ export function SettingsUpdatesSection({
             </div>
           ) : (
             sortedNodes.map((node) => {
-              const machine = machineById.get(node.machineId);
-              const label = machine
+              const controller = node.isPrimaryHub ? boot.setup?.hubHost : undefined;
+              const machine = controller?.mode === 'pure_hub' ? undefined : machineById.get(node.machineId);
+              const label = controller ? controller.displayAlias || controller.displayName : machine
                 ? machine.displayAlias || cleanMachineName(machine)
                 : node.displayName || node.machineId;
               const targetVer = resolveNodeDisplayTargetVersion(node, summary.latestTag);
-              const rowDisplay = resolveNodeRowDisplay(node, summary, fleetJob);
+              const rowDisplay = resolveNodeRowDisplay(node, summary, fleetJob, showDesktopRow ? effectiveLocalId : undefined);
 
               return (
-                <div className={`upd-row ${!node.online ? 'is-off' : ''}`} key={node.machineId}>
+                <div className={`upd-row ${!node.online ? 'is-off' : ''}`} key={`${node.kind}:${node.machineId}`}>
                   <div className="upd-dev-cell">
                     {machine ? (
                       <DeviceRoleIcon
@@ -676,7 +637,7 @@ export function SettingsUpdatesSection({
                       />
                     ) : (
                       <span className="upd-dev-ico muted" aria-hidden="true">
-                        <WorkbenchIcon name="Server" size={14} />
+                        <WorkbenchIcon name={node.isPrimaryHub ? 'Crown' : 'Server'} size={14} />
                       </span>
                     )}
                     <div className="upd-dev-meta">

@@ -24,6 +24,9 @@
   padding-top: 10px; background: var(--filament) top / 100% 1px no-repeat;
 }
 .preview-sheet .visual-styles { gap: 6px 12px; }
+@media (min-width: 768px) {
+  .ws-pop ~ .preview-switcher { left: 290px; }
+}
 @media (min-width: 1121px) {
   .rev-layer ~ .preview-switcher { bottom: 4px; }
 }

@@ -393,7 +393,7 @@ export function summarizeFleetUpdates(
     totalAvailableCount,
     hasAnyUpdate: totalAvailableCount > 0 || bundleManagedUpdatableCount > 0,
     canApplyAllFleet: Boolean(
-      !fleetJobActive && !anyNodeActive && hasCheckedRelease && updatableFleetNodes.length > 0,
+      !anyActive && hasCheckedRelease && (updatableFleetNodes.length > 0 || desktopCanApply),
     ),
   };
 }
@@ -417,6 +417,7 @@ export function describeFleetUpdateSummary(
     return { tone: 'warn', text: releaseError || '获取最新版本失败' };
   }
   if (summary.anyActive) {
+    if (summary.desktopActive && !summary.fleetJobActive) return { tone: 'muted', text: '正在更新本机桌面端' };
     return { tone: 'muted', text: '正在执行更新（先更新非主控节点 → 最后更新主控 Hub）' };
   }
   if (!summary.hasCheckedRelease) {
@@ -426,7 +427,7 @@ export function describeFleetUpdateSummary(
   const ver = formatVersionTag(summary.latestTag);
   const extras: string[] = [];
   if (summary.bundleManagedUpdatableCount > 0 && !showDesktopRow) {
-    extras.push(`${summary.bundleManagedUpdatableCount} 台需本机桌面更新`);
+    extras.push(`${summary.bundleManagedUpdatableCount} 台由各自的 Mac 桌面端更新`);
   }
   if (summary.outdatedOfflineCount > 0) {
     extras.push(`${summary.outdatedOfflineCount} 台离线待更新`);
@@ -449,7 +450,7 @@ export function describeFleetUpdateSummary(
   if (summary.totalOutdatedCount > 0) {
     const reasons: string[] = [];
     if (summary.bundleManagedUpdatableCount > 0) {
-      reasons.push(`${summary.bundleManagedUpdatableCount} 台需本机桌面更新`);
+      reasons.push(`${summary.bundleManagedUpdatableCount} 台由各自的 Mac 桌面端更新`);
     }
     if (summary.desktopUpdateAvailable && !summary.desktopCanApply) {
       reasons.push('本机桌面端暂无可用安装包');
@@ -550,6 +551,7 @@ export function resolveNodeRowDisplay(
   node: NodeUpdateStatus,
   summary: FleetUpdatesSummary,
   fleetJob?: FleetJobScope | null,
+  localDesktopId?: string,
 ): UpdateRowDisplay {
   if (isUpdateStateActive(node.state)) {
     return { kind: 'active', label: formatUpdateStateLabel(node.state) };
@@ -564,18 +566,11 @@ export function resolveNodeRowDisplay(
   const unknownVersionLabel = node.currentVersion?.trim() ? '非发布版本' : '版本未知';
 
   if (isAppBundleManagedNode(node)) {
-    if (summary.hasCheckedRelease && node.updateAvailable) {
-      return {
-        kind: 'muted',
-        label: '需本机桌面更新',
-        title: '该 macOS 节点运行在签名 .app 包内，请在本机桌面端点击「更新桌面端」完成替换',
-      };
+    if (!summary.hasCheckedRelease || node.updateAvailable) {
+      return { kind: 'muted', label: node.machineId === localDesktopId ? '随本机桌面端更新' : '由该 Mac 桌面端自更新' };
     }
     if (!hasKnownVersion) {
       return { kind: 'muted', label: unknownVersionLabel };
-    }
-    if (!summary.hasCheckedRelease) {
-      return { kind: 'muted', label: '.app 托管' };
     }
     return { kind: 'up_to_date', label: '已是最新' };
   }

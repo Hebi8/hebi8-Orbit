@@ -328,6 +328,10 @@ func buildAppMenu(
 			openWin(setupOrigin + "/")
 			return
 		}
+		if getWin() == nil {
+			openWin(runtimeMgr.BuildDesktopDirectURL(hub, hash))
+			return
+		}
 		openWin(hub + "/" + hash)
 	}
 
@@ -344,6 +348,13 @@ func buildAppMenu(
 		{
 			Label: "hebi8/orbit",
 			Submenu: []*mygo.MenuItem{
+				{
+					Label: "检查更新…",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						navigateHash("#/settings?section=updates&check=1")
+					},
+				},
+				mygo.Separator(),
 				{
 					Label: "切换网络或重新连接…",
 					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {

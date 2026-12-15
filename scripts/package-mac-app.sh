@@ -14,6 +14,7 @@ CLEAN_VER="${VERSION#v}"
 LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILT}"
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 APP_DIR="${OUT_DIR}/hebi8-Orbit.app"
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/bin"
@@ -39,13 +40,12 @@ fi
 echo "==> Building pure-Go desktop client + bundled runtime (darwin/arm64, version=${VERSION})"
 (
   cd desktop
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "../${APP_DIR}/Contents/MacOS/h8o-client" .
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/MacOS/h8o-client" .
 )
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/Resources/bin/h8o-hub" ./cmd/h8o-hub
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/Resources/bin/h8o-runner" ./cmd/h8o-runner
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "${APP_DIR}/Contents/Resources/bin/h8o" ./cmd/h8o
 BUSD_OUT="${APP_DIR}/Contents/Resources/bin/h8o-busd"
-[[ "$BUSD_OUT" != /* ]] && BUSD_OUT="../${BUSD_OUT}"
 (
   cd busd
   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "$BUSD_OUT" ./cmd/h8o-busd
@@ -88,7 +88,11 @@ EOF
 # Signing: Developer ID if secrets present, otherwise clean ad-hoc signing
 KEYCHAIN=""
 TMP_SECRETS=""
+DMG_STAGE=""
 cleanup() {
+  if [[ -n "$DMG_STAGE" ]]; then
+    rm -rf "$DMG_STAGE"
+  fi
   if [[ -n "$KEYCHAIN" ]]; then
     security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
   fi
@@ -145,45 +149,50 @@ fi
 ZIP_PATH="${OUT_DIR}/h8o-client-${VERSION}-darwin-arm64.zip"
 DMG_PATH="${OUT_DIR}/h8o-client-${VERSION}-darwin-arm64.dmg"
 
-DMG_STAGE="$(mktemp -d)"
-cp -R "$APP_DIR" "${DMG_STAGE}/hebi8-Orbit.app"
-ln -s /Applications "${DMG_STAGE}/Applications"
-hdiutil create -volname "hebi8-Orbit" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
-rm -rf "$DMG_STAGE"
-
+NOTARY_ARGS=()
+API_KEY_FILE=""
 if [[ -n "$SIGN_IDENTITY" ]]; then
-  codesign --force --timestamp --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" "$DMG_PATH"
   if [[ -n "${APPLE_API_KEY_P8_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
-    echo "==> Submitting DMG for Apple notarization (App Store Connect API key)"
     API_KEY_FILE="${TMP_SECRETS}/AuthKey_${APPLE_API_KEY_ID}.p8"
     printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$API_KEY_FILE"
     chmod 600 "$API_KEY_FILE"
-    xcrun notarytool submit "$DMG_PATH" \
-      --key "$API_KEY_FILE" \
-      --key-id "$APPLE_API_KEY_ID" \
-      --issuer "$APPLE_API_ISSUER_ID" \
-      --wait
-    rm -f "$API_KEY_FILE"
-    xcrun stapler staple "$DMG_PATH"
-    xcrun stapler staple "$APP_DIR"
-    xcrun stapler validate "$DMG_PATH"
-    xcrun stapler validate "$APP_DIR"
+    NOTARY_ARGS=(--key "$API_KEY_FILE" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
   elif [[ -n "${APPLE_NOTARY_APPLE_ID:-}" && -n "${APPLE_NOTARY_PASSWORD:-}" && -n "${APPLE_NOTARY_TEAM_ID:-}" ]]; then
-    echo "==> Submitting DMG for Apple notarization (Apple ID)"
-    xcrun notarytool submit "$DMG_PATH" \
-      --apple-id "$APPLE_NOTARY_APPLE_ID" \
-      --password "$APPLE_NOTARY_PASSWORD" \
-      --team-id "$APPLE_NOTARY_TEAM_ID" \
-      --wait
-    xcrun stapler staple "$DMG_PATH"
-    xcrun stapler staple "$APP_DIR"
-    xcrun stapler validate "$DMG_PATH"
-    xcrun stapler validate "$APP_DIR"
+    NOTARY_ARGS=(--apple-id "$APPLE_NOTARY_APPLE_ID" --password "$APPLE_NOTARY_PASSWORD" --team-id "$APPLE_NOTARY_TEAM_ID")
   fi
 fi
 
-# Package ZIP after optional notarization/stapling so both DMG and ZIP carry stapled tickets
-ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
+package_app_zip() {
+  rm -f "$ZIP_PATH"
+  ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
+}
+
+# Both distribution formats must contain the stapled application.
+package_app_zip
+if (( ${#NOTARY_ARGS[@]} )); then
+  echo "==> Notarizing the signed application"
+  xcrun notarytool submit "$ZIP_PATH" "${NOTARY_ARGS[@]}" --wait
+  xcrun stapler staple "$APP_DIR"
+  xcrun stapler validate "$APP_DIR"
+  package_app_zip
+fi
+
+DMG_STAGE="$(mktemp -d)"
+ditto "$APP_DIR" "${DMG_STAGE}/hebi8-Orbit.app"
+ln -s /Applications "${DMG_STAGE}/Applications"
+hdiutil create -volname "hebi8-Orbit" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  codesign --force --timestamp --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" "$DMG_PATH"
+fi
+if (( ${#NOTARY_ARGS[@]} )); then
+  echo "==> Notarizing the signed disk image"
+  xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
+  xcrun stapler staple "$DMG_PATH"
+  xcrun stapler validate "$DMG_PATH"
+  if [[ -n "$API_KEY_FILE" ]]; then
+    rm -f "$API_KEY_FILE"
+  fi
+fi
 
 echo "==> Packaged:"
 ls -lh "$ZIP_PATH" "$DMG_PATH"

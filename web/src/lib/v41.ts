@@ -4,6 +4,7 @@ import type {
   BootstrapResponse,
   HandoverBlocker,
   HubHandoverResponse,
+  HubHostView,
   InboxItemView,
   MachineView,
   TaskSummary,
@@ -196,6 +197,10 @@ export function mergeAgentAuthSession(
 /** #3b: Identifies the machine actually hosting the current Hub (`transportMode === 'local_ws'`). */
 export function resolveActualHubMachine(machines: readonly MachineView[]): MachineView | undefined {
   return machines.find((m) => m.transportMode === 'local_ws');
+}
+
+export function resolveHubControllerId(machines: readonly MachineView[], hubHost?: HubHostView | null): string {
+  return resolveActualHubMachine(machines)?.machineId || hubHost?.machineId || '';
 }
 
 /** #3b: Validates a hub migration origin URL (strictly matching desktop `safeMigrationURL` policy). */

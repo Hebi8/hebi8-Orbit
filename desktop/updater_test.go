@@ -26,7 +26,9 @@ func TestDesktopAppZipDryRun(t *testing.T) {
 	var b bytes.Buffer
 	zw := zip.NewWriter(&b)
 	for _, name := range []string{"Contents/Info.plist", "Contents/MacOS/h8o-client", "Contents/Resources/bin/h8o-hub", "Contents/Resources/bin/h8o-runner", "Contents/Resources/bin/h8o"} {
-		w, e := zw.Create("hebi8-Orbit.app/" + name)
+		header := &zip.FileHeader{Name: "hebi8-Orbit.app/" + name}
+		header.SetMode(0)
+		w, e := zw.CreateHeader(header)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -38,8 +40,19 @@ func TestDesktopAppZipDryRun(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = os.Stat(filepath.Join(path, "Contents/MacOS/h8o-client")); e != nil {
-		t.Fatal(e)
+	for entry, want := range map[string]os.FileMode{
+		"Contents/MacOS/h8o-client":         0o755,
+		"Contents/Resources/bin/h8o-hub":    0o755,
+		"Contents/Resources/bin/h8o-runner": 0o755,
+		"Contents/Info.plist":               0o644,
+	} {
+		fi, err := os.Stat(filepath.Join(path, entry))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Fatalf("%s permissions %o, want %o", entry, got, want)
+		}
 	}
 	var bad bytes.Buffer
 	z := zip.NewWriter(&bad)

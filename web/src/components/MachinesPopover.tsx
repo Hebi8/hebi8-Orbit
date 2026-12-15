@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, SlidersHorizontal } from 'lucide-react';
-import type { MachineView } from '../generated/protocol';
+import type { HubHostView, MachineView } from '../generated/protocol';
 import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
 import { cleanMachineName, humanResourceLabel } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
@@ -9,7 +9,10 @@ import { useImeGuard } from '../lib/ime';
 import { navigate, paths } from '../lib/router';
 import { resolveMachineLatency } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useDesktopLocalUpdate, useFleetUpdates } from '../hooks/queries';
+import { formatVersionTag, summarizeFleetUpdates } from '../pages/settings/settingsHelpers';
 import { DeviceRoleIcon } from './DeviceRoleIcon';
+import { WorkbenchIcon } from './WorkbenchIcon';
 
 const OK_RESOURCE_STATES = new Set(['free', 'available', 'ok', 'idle', 'ready', 'unlocked', 'online']);
 
@@ -56,12 +59,14 @@ function NodeRow({
 
 export function MachinesPopover({
   machines,
+  hubHost,
   defaultWorkspaceName,
   dutyPriority,
   activeDutyMachineId,
   currentMachineId,
 }: {
   machines: MachineView[];
+  hubHost?: HubHostView | null;
   defaultWorkspaceName?: string;
   dutyPriority?: string[];
   activeDutyMachineId?: string;
@@ -74,6 +79,11 @@ export function MachinesPopover({
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
   const latency = useWorkbenchStore((s) => s.hubLatency);
 
+  // Observe cached update results without starting network checks from this popover.
+  const fleet = useFleetUpdates(false);
+  const desktop = useDesktopLocalUpdate(false);
+  const summary = summarizeFleetUpdates(fleet.data, isDesktopShell() ? desktop.data : undefined);
+  const pureHub = hubHost?.mode === 'pure_hub';
   const workspaceName = workspaceNameOverride || defaultWorkspaceName || 'Home LAN';
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(workspaceName);
@@ -81,7 +91,7 @@ export function MachinesPopover({
 
   const effectiveLocalId = resolveEffectiveLocalMachineId(machines, currentMachineId || storedLocalId);
   const onlineCount = machines.filter((m) => m.status === 'online').length;
-  const anyOnline = machines.length === 0 || onlineCount > 0;
+  const anyOnline = pureHub || machines.length === 0 || onlineCount > 0;
 
   const primaryDutyId = dutyPriority?.[0] ?? '';
   const primaryMachine = primaryDutyId ? machines.find((m) => m.machineId === primaryDutyId) : undefined;
@@ -89,6 +99,7 @@ export function MachinesPopover({
     ? machines.find((m) => m.machineId === activeDutyMachineId)
     : undefined;
   const isFailoverActive =
+    !pureHub &&
     !!primaryDutyId &&
     !!activeDutyMachineId &&
     primaryDutyId !== activeDutyMachineId &&
@@ -110,7 +121,9 @@ export function MachinesPopover({
       ? '未连接'
       : isFailoverActive
         ? `${primaryName} 离线 · ${dutyName} 接管`
-        : `已连接 · ${onlineCount}/${machines.length} 在线`;
+        : pureHub
+          ? `已连接 · 纯主控 + ${onlineCount}/${machines.length} 节点在线`
+          : `已连接 · ${onlineCount}/${machines.length} 在线`;
 
   const saveName = async () => {
     const trimmed = draftName.trim();
@@ -183,7 +196,17 @@ export function MachinesPopover({
 
           <div className="ws-section-lbl">节点</div>
           <div className="node-list">
-            {machines.length === 0 ? (
+            {pureHub && (
+              <button type="button" className="node-row" onClick={() => {
+                setOpen(false);
+                navigate(paths.settingsSection('network'));
+              }}>
+                <WorkbenchIcon name="Crown" size={13.5} />
+                <span className="node-name">{hubHost.displayAlias || hubHost.displayName}</span>
+                <span className="node-right muted">纯主控{typeof latency === 'number' && ` · ${latency}ms`}</span>
+              </button>
+            )}
+            {machines.length === 0 && !pureHub ? (
               <div className="node-row faint">未检测到节点</div>
             ) : (
               machines.map((m) => {
@@ -192,7 +215,7 @@ export function MachinesPopover({
                   <NodeRow
                     key={m.machineId}
                     m={m}
-                    isActiveDuty={activeDutyMachineId ? m.machineId === activeDutyMachineId : isHubLocal}
+                    isActiveDuty={!pureHub && (activeDutyMachineId ? m.machineId === activeDutyMachineId : isHubLocal)}
                     isLocal={!!effectiveLocalId && m.machineId === effectiveLocalId}
                     onOpen={() => {
                       setOpen(false);
@@ -205,6 +228,14 @@ export function MachinesPopover({
           </div>
 
           <div className="ws-pop-foot">
+            {summary.totalAvailableCount > 0 && (
+              <button type="button" className="ws-settings-btn" onClick={() => {
+                setOpen(false);
+                navigate(paths.settingsSection('updates'));
+              }}>
+                可更新至 {formatVersionTag(summary.latestTag)}
+              </button>
+            )}
             {isDesktopShell() && (
               <button
                 type="button"
@@ -223,7 +254,7 @@ export function MachinesPopover({
               className="ws-settings-btn"
               onClick={() => {
                 setOpen(false);
-                navigate(paths.settings());
+                navigate(paths.settingsSection('network'));
               }}
             >
               <SlidersHorizontal size={12} strokeWidth={1.6} />

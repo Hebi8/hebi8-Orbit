@@ -10,6 +10,7 @@ import { MachinesPopover } from './components/MachinesPopover';
 import { MobileTabs } from './components/MobileTabs';
 import { Sidebar } from './components/Sidebar';
 import { TrymentClock } from './components/TrymentClock';
+import { useCoordinatedDesktopUpdate } from './hooks/useCoordinatedDesktopUpdate';
 import { useCurfew } from './hooks/useCurfew';
 import { useHubLatency } from './hooks/useHubLatency';
 import { useBootstrap } from './hooks/queries';
@@ -421,6 +422,7 @@ export function App() {
   const confirmedBoot = isPublicRoute || bootQ.isPlaceholderData || unauthorized ? undefined : bootQ.data;
   useRealtimeSync(confirmedBoot?.snapshotSeq);
   useDesktopDownloads();
+  useCoordinatedDesktopUpdate();
   useGlobalKeys();
 
   useCurfew();
@@ -474,7 +476,7 @@ export function App() {
   let page;
   switch (route.name) {
     case 'settings':
-      page = <SettingsPage boot={boot} initialMachineId={route.machineId} />;
+      page = <SettingsPage boot={boot} initialMachineId={route.machineId} section={route.section} check={route.check && !!confirmedBoot} />;
       break;
     case 'pa':
       page = <PAPage boot={boot} threadId={route.threadId} />;
@@ -514,6 +516,7 @@ export function App() {
   const primaryMachine = primaryDutyId ? boot.machines.find((m) => m.machineId === primaryDutyId) : undefined;
   const activeDutyMachine = activeDutyId ? boot.machines.find((m) => m.machineId === activeDutyId) : undefined;
   const isFailoverActive =
+    boot.setup?.hubHost?.mode !== 'pure_hub' &&
     !!primaryDutyId &&
     !!activeDutyId &&
     primaryDutyId !== activeDutyId &&
@@ -595,7 +598,7 @@ export function App() {
                   <button
                     type="button"
                     className="route-banner-link no-mobile"
-                    onClick={() => navigate(paths.settings())}
+                    onClick={() => navigate(paths.settingsSection('network'))}
                   >
                     查看网络
                   </button>
@@ -629,6 +632,7 @@ export function App() {
       {machinesOpen && (
         <MachinesPopover
           machines={boot.machines}
+          hubHost={boot.setup?.hubHost}
           defaultWorkspaceName={boot.workspaceName}
           dutyPriority={boot.setup?.dutyPriority}
           activeDutyMachineId={boot.setup?.activeDutyMachineId}

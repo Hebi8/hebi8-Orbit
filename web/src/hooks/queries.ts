@@ -93,13 +93,15 @@ function isActiveUpdatePhase(state?: string | null): boolean {
   );
 }
 
-export function useFleetUpdates(enabled = true) {
+export function useFleetUpdates(enabled = true, forcePoll = false) {
   return useQuery({
     queryKey: ['fleet-updates'],
     queryFn: api.getFleetUpdateStatus,
     enabled,
+    refetchIntervalInBackground: forcePoll,
     staleTime: 15_000,
     refetchInterval: (query) => {
+      if (forcePoll) return 3_000;
       const data = query.state.data;
       if (!data) return false;
       if (isActiveUpdatePhase(data.fleetJob?.state)) return 3_000;

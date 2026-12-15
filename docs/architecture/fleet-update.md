@@ -28,6 +28,24 @@ Desktop helper endpoints `GET /api/local-update/status` and `POST /api/local-upd
 
 `h8o update` resolves symlinks via `filepath.EvalSymlinks`, refuses execution when targeting a binary inside a macOS `.app` bundle, and updates standalone Unix (`h8o`) or Windows (`h8o-cli-<version>-windows-amd64.zip` via detached helper with native OS process wait) installations from verified GitHub Releases.
 
+## Coordinated desktop updates
+
+The primary entry uses the same `HubHostView` identity as setup and network settings. A `pure_hub` is represented independently of execution machines. A `hub_runner` uses its local machine row. A signed application owns the binaries inside it, so each Mac replaces its own bundle. A desktop session identifies its co-located Runner separately from other Macs.
+
+The application menu opens `#/settings?section=updates&check=1`. Settings performs one live fleet check, refreshes the desktop helper status and consumes the query flag. The workspace popover reads cached availability and links directly to the updates section.
+
+After the user confirms a fleet update, the desktop follows this order.
+
+1. With only a desktop asset eligible, submit the verified release directly to the local helper.
+2. With both fleet and desktop work, submit `target=all` for the chosen version. Keep the accepted job ID and approved release in the app store across navigation. Poll while the job is pending, including through a Hub restart.
+3. Start the desktop step on the matching job's success, or after a restarted Hub reports a known version at least as new as the target, no active fleet job and no remaining eligible fleet updates. The original release supplies the matching asset if the restarted Hub has lost its in-memory release cache. Stale job IDs cannot trigger installation. A failed job or changed release cancels the queued step. Clear the queued intent before calling the helper so a repeated render cannot submit twice.
+
+The helper downloads the ZIP, verifies it, replaces the local application, clears quarantine and relaunches. This flow needs no DMG. ZIP extraction defaults missing permissions to `0644` and restores execute bits for `Contents/MacOS/` and `Contents/Resources/bin/`.
+
+## macOS distribution order
+
+When Developer ID signing and either notary credential set are available, `scripts/package-mac-app.sh` first submits a ZIP of the signed application to the notary service. It staples and validates the application ticket, then recreates the ZIP and stages the already-stapled application for the read-only DMG. It signs, submits, staples and validates the DMG separately. Temporary API-key material lasts through both submissions and is removed on exit, including on failure. Ad-hoc and signing-only builds produce both archives without submitting anything to Apple.
+
 ## CI verification and release packaging
 
 Ordinary pushes to `master` check privacy only. The [CI and release runbook](ci-and-release.md) describes how Release verifies the exact commit before packaging and checks all nine assets before generating `SHA256SUMS.txt`. Tags with a suffix such as `-rc.1` produce prereleases, keeping them out of `/releases/latest` for `channel=stable`.

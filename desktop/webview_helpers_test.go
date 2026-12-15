@@ -172,3 +172,33 @@ func TestDesktopDownloadScriptAndRevealBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckUpdatesMenu(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewRuntimeManager(dir)
+	mgr.SetDesktopHelperPort(4321)
+	const setup = "http://127.0.0.1:4321"
+	hub := "https://orbit.example.ts.net"
+	var got string
+	var win *mygo.Window
+	menu := buildAppMenu(dir, mgr, func() string { return hub }, setup, func() *mygo.Window { return win }, func(target string) { got = target })
+	first := menu.Items()[0].Submenu[0]
+	if first.Label != "检查更新…" {
+		t.Fatalf("unexpected first menu item: %q", first.Label)
+	}
+	first.Click(first, win)
+	const route = "#/settings?section=updates&check=1"
+	if got != hub+"/?orbitDesktop=1&desktopHelper=4321"+route {
+		t.Fatalf("cold update route missing helper: %s", got)
+	}
+	win = &mygo.Window{}
+	first.Click(first, win)
+	if got != hub+"/"+route {
+		t.Fatalf("unexpected update route: %s", got)
+	}
+	hub = ""
+	first.Click(first, win)
+	if got != setup+"/" {
+		t.Fatalf("missing setup route: %s", got)
+	}
+}

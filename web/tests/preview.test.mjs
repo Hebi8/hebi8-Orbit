@@ -122,3 +122,23 @@ test('even unsupported preview methods cannot call a live Hub or desktop helper'
     network.mockRestore();
   }
 });
+
+test('preview host aliases stay consistent across bootstrap, settings and fleet status', async () => {
+  for (const pure of [false, true]) {
+    const mock = createPreviewApi(now, pure);
+    const host = (await mock.bootstrap()).setup.hubHost;
+    expect(host.mode).toBe(pure ? 'pure_hub' : 'hub_runner');
+    if (pure) await mock.updateNetworkSettings({ hubDisplayAlias: ' Studio ' });
+    else await mock.updateMachine(host.machineId, { displayAlias: 'Studio' });
+    expect((await mock.bootstrap()).setup.hubHost.displayAlias).toBe('Studio');
+    expect((await mock.getNetworkSettings()).hubHost.displayAlias).toBe('Studio');
+    const fleet = await mock.getFleetUpdateStatus();
+    expect(fleet.nodes.filter((n) => n.isPrimaryHub).map((n) => n.displayName)).toEqual(['Studio']);
+    const checked = await mock.checkFleetUpdate();
+    await mock.applyFleetUpdate({ target: 'all', version: checked.latest.tag });
+    expect((await mock.bootstrap()).setup.hubHost.hubVersion).toBe(checked.latest.tag);
+    const next = await mock.checkFleetUpdate();
+    expect(next.nodes.filter((n) => n.updateAvailable && n.canSelfUpdate)).toHaveLength(0);
+    expect(next.nodes.find((n) => n.machineId === 'mac-node').updateAvailable).toBe(true);
+  }
+});

@@ -42,7 +42,7 @@ function agents(now: number): AgentProbe[] {
   }));
 }
 
-export function previewWorkspace(now: number) {
+export function previewWorkspace(now: number, pureHub = false) {
   function machine(machineId: string, opts: Partial<MachineView>): MachineView {
     const probes = agents(now);
     return {
@@ -53,7 +53,7 @@ export function previewWorkspace(now: number) {
     };
   }
   const machines = [
-    machine('hub-node', { transportMode: 'local_ws', latencyMs: 2, source: 'yaml' }),
+    machine('hub-node', { transportMode: pureHub ? 'remote_ws' : 'local_ws', latencyMs: 2, source: 'yaml' }),
     machine('mac-node', { os: 'darwin', sshAlias: 'mac-node', latencyMs: 24 }),
     machine('aux-node', { status: 'offline', source: 'yaml', lastSeenAt: now - 7_200_000 }),
     machine('deploy-vps', { role: 'worker', transportMode: 'ssh_outbound', sshAlias: 'deploy-vps',
@@ -92,9 +92,16 @@ export function previewWorkspace(now: number) {
     project('notes', 'Field Notes', [part('notes', 'Field Notes', 'folder', home + '/Documents/Field Notes', 'hub-node')]),
     project('_pa', 'Hebi8', []), project('_scratch', '自由对话', []),
   ];
+  const controller = pureHub ? 'pure-hub-node' : 'hub-node';
+  const hubOrigin = 'https://orbit.example.ts.net';
   const network: NetworkSettingsView = {
-    workspaceName: 'Lunar Studio', discoveryId: 'orbit-demo', hubOrigin: 'https://orbit.example.ts.net',
-    dutyPriority: ['hub-node', 'mac-node', 'aux-node'], activeDutyMachineId: 'hub-node',
+    hubHost: {
+      machineId: controller, displayName: pureHub ? 'Lunar Hub' : 'hub-node', hostname: controller,
+      mode: pureHub ? 'pure_hub' : 'hub_runner', os: 'linux', arch: 'arm64', hubVersion: '0.3.6',
+      hubOrigin, canSelfUpdate: true,
+    },
+    workspaceName: 'Lunar Studio', discoveryId: 'orbit-demo', hubOrigin,
+    dutyPriority: pureHub ? ['aux-node', 'hub-node', 'mac-node'] : ['hub-node', 'mac-node', 'aux-node'], activeDutyMachineId: 'hub-node',
     externalGatewayCount: 0, externalGatewayEnabled: false, tailscaleAvailable: false, tailscaleShared: false,
   };
   const boot: BootstrapResponse = {
@@ -106,10 +113,15 @@ export function previewWorkspace(now: number) {
     hubVersion: '0.3.6', hubOs: 'linux', hubArch: 'arm64', latest: null, fleetJob: null,
     config: { autoCheck: false, checkIntervalMinutes: 60, repo: 'Hebi8/hebi8-Orbit', channel: 'stable' },
     nodes: machines.map((m) => ({
-      machineId: m.machineId, displayName: m.displayName, kind: m.machineId === 'hub-node' ? 'hub' : 'runner',
+      machineId: m.machineId, displayName: m.displayName, kind: m.machineId === controller ? 'hub' : 'runner',
       currentVersion: '0.3.6', os: m.os!, arch: 'arm64', online: m.status === 'online', updateAvailable: false,
-      canSelfUpdate: false, state: 'idle', updatedAt: now, isPrimaryHub: m.machineId === 'hub-node',
+      canSelfUpdate: m.os === 'linux' && m.status === 'online', state: 'idle', updatedAt: now, isPrimaryHub: m.machineId === controller,
     })),
   };
+  if (pureHub) fleet.nodes.unshift({
+    machineId: controller, displayName: network.hubHost!.displayName, kind: 'hub', isPrimaryHub: true,
+    currentVersion: fleet.hubVersion, os: fleet.hubOs, arch: fleet.hubArch, online: true,
+    updateAvailable: false, canSelfUpdate: true, state: 'idle', updatedAt: now,
+  });
   return { boot, network, fleet, project, part, location };
 }

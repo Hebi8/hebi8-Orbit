@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Cpu,
   Download,
@@ -17,12 +17,12 @@ import {
   useFleetUpdates,
   useNetworkSettings,
 } from '../hooks/queries';
-import { getDesktopHelperPort, isDesktopShell } from '../lib/api';
+import { api, errMsg, getDesktopHelperPort, isDesktopShell } from '../lib/api';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { paths, replaceHash } from '../lib/router';
 import {
   applyHubMigrationToHandover,
-  resolveActualHubMachine,
+  resolveHubControllerId,
   type HandoverUIState,
 } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -36,9 +36,8 @@ import {
   resolveExpandedMachineOnInit,
   resolveInitialSettingsSection,
   resolveMachineDeepLinkTransition,
-  shouldClearDesktopPending,
+  formatVersionTag,
   summarizeFleetUpdates,
-  type DesktopUpdatePendingState,
   type SettingsSectionId,
 } from './settings/settingsHelpers';
 
@@ -60,9 +59,13 @@ function sectionIcon(id: SettingsSectionId) {
 export function SettingsPage({
   boot,
   initialMachineId,
+  section,
+  check,
 }: {
   boot: BootstrapResponse;
   initialMachineId?: string;
+  section?: SettingsSectionId;
+  check?: boolean;
 }) {
   const qc = useQueryClient();
   const netQ = useNetworkSettings(true);
@@ -72,8 +75,8 @@ export function SettingsPage({
   const hasDesktopHelper = inDesktop && desktopHelperPort !== null;
   const localCoreQ = useDesktopLocalCore(hasDesktopHelper);
   const fleetUpdatesQ = useFleetUpdates(true);
-  const [desktopUpdatePending, setDesktopUpdatePending] = useState<DesktopUpdatePendingState | null>(null);
-  const desktopUpdateQ = useDesktopLocalUpdate(hasDesktopHelper, desktopUpdatePending !== null);
+  const desktopUpdatePending = useWorkbenchStore((s) => s.desktopUpdatePending);
+  const desktopUpdateQ = useDesktopLocalUpdate(hasDesktopHelper);
 
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const hubMigration = useWorkbenchStore((s) => s.hubMigration);
@@ -81,15 +84,21 @@ export function SettingsPage({
   const net = netQ.data;
   const workspaceName = net?.workspaceName || boot.workspaceName || 'Home LAN';
   const discoveryId = net?.discoveryId || boot.setup?.discoveryId || '';
-  const actualHubMachine = resolveActualHubMachine(boot.machines);
-  const actualHubMachineId = actualHubMachine?.machineId || '';
+  const hubHost = net?.hubHost ?? boot.setup?.hubHost;
+  const actualHubMachineId = resolveHubControllerId(boot.machines, hubHost);
+  const fleetHubVersion = fleetUpdatesQ.data?.hubVersion;
+  useEffect(() => {
+    if (!fleetHubVersion || !hubHost?.hubVersion || fleetHubVersion === hubHost.hubVersion) return;
+    void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+    void qc.invalidateQueries({ queryKey: ['network-settings'] });
+  }, [fleetHubVersion, hubHost?.hubVersion, qc]);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
     boot.setup?.currentMachineId || storedLocalId,
   );
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(() =>
-    resolveInitialSettingsSection(initialMachineId, boot.machines),
+    section ?? resolveInitialSettingsSection(initialMachineId, boot.machines),
   );
 
   const consumedInitialRef = useRef<string | null>(
@@ -145,13 +154,31 @@ export function SettingsPage({
     [fleetUpdatesQ.data, desktopUpdateQ.data, desktopUpdatePending],
   );
 
-  // Stop forced desktop polling only after POST has finished and a newer post-submit state arrives
-  // (never cleared prematurely by a stale pre-submit `failed` state during retry).
+  const { mutate: checkUpdates, isPending: checking } = useMutation({
+    mutationFn: api.checkFleetUpdate,
+    onSuccess: async (next) => {
+      await qc.cancelQueries({ queryKey: ['fleet-updates'] });
+      qc.setQueryData(['fleet-updates'], next);
+      toast(next.latest?.tag && !next.latest.error ? `已检查最新版本：${formatVersionTag(next.latest.tag)}` : '已完成版本检查');
+    },
+    onError: (error) => {
+      toast(errMsg(error), 'err');
+      void qc.invalidateQueries({ queryKey: ['fleet-updates'] });
+    },
+    onSettled: () => {
+      if (hasDesktopHelper) void qc.invalidateQueries({ queryKey: ['desktop-local-update'] });
+    },
+  });
+  const consumedCheck = useRef(false);
   useEffect(() => {
-    if (shouldClearDesktopPending(desktopUpdatePending, desktopUpdateQ.data, updateSummary)) {
-      setDesktopUpdatePending(null);
+    if (section) setActiveSection(section);
+    if (!check) consumedCheck.current = false;
+    if (section === 'updates' && check && !consumedCheck.current) {
+      consumedCheck.current = true;
+      replaceHash(paths.settingsSection('updates'));
+      checkUpdates();
     }
-  }, [desktopUpdatePending, desktopUpdateQ.data, updateSummary]);
+  }, [section, check, checkUpdates]);
 
   const refreshAll = () => {
     void qc.invalidateQueries({ queryKey: ['bootstrap'] });
@@ -174,9 +201,7 @@ export function SettingsPage({
 
   const handleSelectSection = (nextSection: SettingsSectionId) => {
     setActiveSection(nextSection);
-    if (nextSection !== 'machines' && initialMachineId) {
-      replaceHash(paths.settings());
-    }
+    replaceHash(paths.settingsSection(nextSection));
   };
 
   const handleToggleMachine = (machineId: string) => {
@@ -248,6 +273,7 @@ export function SettingsPage({
             {activeSection === 'network' && (
               <SettingsNetworkSection
                 boot={boot}
+                hubHost={hubHost}
                 net={net}
                 clients={clientsQ.data ?? []}
                 inDesktop={inDesktop}
@@ -265,6 +291,7 @@ export function SettingsPage({
             {activeSection === 'machines' && (
               <SettingsMachinesSection
                 machines={boot.machines}
+                hubHost={hubHost}
                 actualHubMachineId={actualHubMachineId}
                 effectiveLocalId={effectiveLocalId}
                 expandedMachine={expandedMachine}
@@ -289,7 +316,8 @@ export function SettingsPage({
                 desktop={desktopUpdateQ.data}
                 desktopLoading={desktopUpdateQ.isLoading}
                 desktopPending={desktopUpdatePending}
-                onDesktopPendingChange={setDesktopUpdatePending}
+                checking={checking}
+                onCheckUpdates={checkUpdates}
                 localCore={localCoreQ.data}
                 inDesktop={inDesktop}
                 hasDesktopHelper={hasDesktopHelper}

@@ -274,3 +274,9 @@ A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments 
   3. **机器与 Agent**：支持 `?machine=` 深链定位展开（离开时清参数不回弹）、显示名/角色/SSH 别名、`AgentList`、目录白名单与两步移除；
   4. **会话与连续性**：自动节点切换（Linear Session Rollover）开关与 6 项精确阈值配置（与后端边界一致），以及推理过程展示概览；
   5. **版本与更新**：GitHub Releases 自动检查设置、发行说明、统一设备版本列表（本机桌面端 `.app`/`h8o-client` + 主控 Hub + 全网 Runner）、单机更新与两步确认全网一键更新（先非主控 Runner、后主控 Hub），以及桌面端底部的「本机核心与 CLI」。
+
+### Serving host and update navigation
+
+The workspace menu, Network and Machines use one controller identity. A pure Hub has a separate orbital row with alias editing and a direct handover link. The network view also shows its platform, version and copyable origin. Other online full nodes remain eligible for handover even when no local Runner exists. The confirmation explains that the old pure Hub will stop writing.
+
+Settings accepts `section=general|network|machines|session|updates` in the hash. A native update check uses the one-shot `check=1` flag. The two-step fleet confirmation includes the local application when an eligible desktop asset exists and completes across page changes. See [fleet updates](../architecture/fleet-update.md#coordinated-desktop-updates).
