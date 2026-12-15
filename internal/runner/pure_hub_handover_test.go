@@ -45,6 +45,8 @@ type handoverTransport struct {
 	publicProbes    atomic.Int32
 	followerProbes  atomic.Int32
 	confirms        atomic.Int32
+	allowConfirm    atomic.Bool
+	localProbes     atomic.Int32
 }
 
 // Only the test client and outbound Runner sockets can reach the source. The
@@ -60,6 +62,9 @@ func (n *handoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	target := n.target.Load()
 	if target == nil {
+		if req.URL.Hostname() == "127.0.0.1" {
+			n.localProbes.Add(1)
+		}
 		n.discoveryProbes.Add(1)
 		return nil, errors.New("no other Hub in the fixture")
 	}
@@ -83,7 +88,7 @@ func (n *handoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		if strings.HasPrefix(req.URL.Path, "/api/network/handover/commit/") {
 			n.confirms.Add(1)
-			if n.mode == "pending" {
+			if n.mode == "pending" && !n.allowConfirm.Load() {
 				return nil, errors.New("confirmation unavailable")
 			}
 		}
@@ -206,6 +211,9 @@ esac
 	}
 	if mode == "normal" {
 		res, _ := env.apiReq("GET", "/api/network/discover", nil, nil)
+		if net.localProbes.Load() != 0 {
+			t.Fatal("delegated discovery probed the Runner's loopback")
+		}
 		if res.StatusCode != http.StatusOK || net.discoveryProbes.Load() == 0 {
 			t.Fatal("manual discovery did not run on an internal Runner")
 		}
@@ -215,6 +223,7 @@ esac
 		t.Fatal(err)
 	}
 	defer ws.CloseNow()
+	start := time.Now()
 	res, body = env.apiReq("POST", "/api/network/handover", protocol.HubHandoverRequest{TargetMachineID: "mac-node"}, nil)
 	if !handover.IsRetired(env.dataDir) {
 		t.Fatalf("source not retired: %d %s", res.StatusCode, body)
@@ -233,7 +242,11 @@ esac
 	if mode != "normal" && net.confirms.Load() == 0 {
 		t.Fatal("missing confirmation RPC")
 	}
+	var reply protocol.HubHandoverResponse
 	if mode == "pending" {
+		if time.Since(start) < 15*time.Second {
+			t.Fatal("the HTTP wait ended before the reconnect window")
+		}
 		if res.StatusCode != 503 || !strings.Contains(string(body), "ERR_HANDOVER_COMMIT_PENDING") {
 			t.Fatalf("pending: %d %s", res.StatusCode, body)
 		}
@@ -252,45 +265,46 @@ esac
 			t.Fatal("source demoted before confirmation")
 		default:
 		}
-	} else {
-		var reply protocol.HubHandoverResponse
-		if res.StatusCode != 200 || json.Unmarshal(body, &reply) != nil || !reply.Ready || reply.NewHubURL != "https://orbit.example.ts.net" {
-			t.Fatalf("handover: %d %s", res.StatusCode, body)
+		// The HTTP request has ended. Let the next reconnect acknowledge the
+		// durable decision and finish the same migration without another POST.
+		reply.HandoverID, reply.NewHubURL = d.Migration.HandoverID, d.Migration.NewHubURL
+		net.allowConfirm.Store(true)
+	} else if res.StatusCode != 200 || json.Unmarshal(body, &reply) != nil || !reply.Ready || reply.NewHubURL != "https://orbit.example.ts.net" {
+		t.Fatalf("handover: %d %s", res.StatusCode, body)
+	}
+	select {
+	case <-env.srv.Demoted():
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing demotion")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-		select {
-		case <-env.srv.Demoted():
-		case <-time.After(time.Second):
-			t.Fatal("missing demotion")
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		for {
-			_, data, err := ws.Read(ctx)
-			if err != nil {
-				t.Fatal(err)
+		var frame protocol.HubMigratedFrame
+		if json.Unmarshal(data, &frame) == nil && frame.Type == protocol.RunnerMsgHubMigrated {
+			if frame.HandoverID != reply.HandoverID || strings.Contains(string(data), "capability") {
+				t.Fatal("incorrect broadcast")
 			}
-			var frame protocol.HubMigratedFrame
-			if json.Unmarshal(data, &frame) == nil && frame.Type == protocol.RunnerMsgHubMigrated {
-				if frame.HandoverID != reply.HandoverID || strings.Contains(string(data), "capability") {
-					t.Fatal("incorrect broadcast")
-				}
-				break
-			}
+			break
 		}
-		target := net.target.Load()
-		if !target.gate.Active() {
-			t.Fatal("target not activated")
-		}
-		var alias string
-		if err := target.gate.DB.QueryRow("SELECT COALESCE(json_extract(value_json, '$.hubDisplayAlias'), '') FROM hub_settings WHERE key='network_settings'").Scan(&alias); err != nil || alias != "" {
-			t.Fatalf("retiring host alias carried into new generation: %q, %v", alias, err)
-		}
-		for machine, cfg := range dirs {
-			eventually(t, 5*time.Second, func() bool {
-				c, e := protocol.LoadRunnerLocalConfig(filepath.Join(cfg, "runner.yaml"))
-				return e == nil && c.HubURL == reply.NewHubURL && target.hub.RunnerGateway().IsConnected(machine)
-			}, "runner did not follow: "+machine)
-		}
+	}
+	target := net.target.Load()
+	if !target.gate.Active() {
+		t.Fatal("target not activated")
+	}
+	var alias string
+	if err := target.gate.DB.QueryRow("SELECT COALESCE(json_extract(value_json, '$.hubDisplayAlias'), '') FROM hub_settings WHERE key='network_settings'").Scan(&alias); err != nil || alias != "" {
+		t.Fatalf("retiring host alias carried into new generation: %q, %v", alias, err)
+	}
+	for machine, cfg := range dirs {
+		eventually(t, 5*time.Second, func() bool {
+			c, e := protocol.LoadRunnerLocalConfig(filepath.Join(cfg, "runner.yaml"))
+			return e == nil && c.HubURL == reply.NewHubURL && target.hub.RunnerGateway().IsConnected(machine)
+		}, "runner did not follow: "+machine)
 	}
 	if got := net.sourceDials.Load(); got != 0 {
 		t.Fatalf("source Hub made %d outbound requests", got)

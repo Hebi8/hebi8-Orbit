@@ -45,7 +45,14 @@ export function useCoordinatedDesktopUpdate() {
     if (!enabled) return;
     // A restarted Hub loses the in-memory job and release cache. Keep the approved
     // release for this job only, never silently upgrade to a newly published tag.
-    const current = fleet && rollout && !fleet.latest ? { ...fleet, latest: rollout.release } : fleet;
+    const current = fleet && rollout && !fleet.latest ? {
+      ...fleet,
+      latest: rollout.release,
+      nodes: fleet.nodes.map((node) => ({
+        ...node,
+        updateAvailable: hasKnownSemverVersion(node.currentVersion) && compareSemver(node.currentVersion, rollout.version) < 0,
+      })),
+    } : fleet;
     const summary = summarizeFleetUpdates(current, desktop);
     if (shouldClearDesktopPending(pending, desktop, summary)) {
       useWorkbenchStore.setState({ desktopUpdatePending: null });
@@ -62,6 +69,12 @@ export function useCoordinatedDesktopUpdate() {
       compareSemver(fleet.hubVersion, rollout.version) >= 0 && summary.updatableFleetNodes.length === 0;
     if (job?.state !== 'succeeded' && !restarted) return;
     if (!desktop || !summary.hasCheckedRelease) return;
+    // A missing or offline Runner can disappear from the actionable list during restart.
+    const runnersReady = rollout.runnerIds.every((id) => fleet.nodes.some((node) =>
+      !node.isPrimaryHub && node.machineId === id && hasKnownSemverVersion(node.currentVersion) &&
+      compareSemver(node.currentVersion, rollout.version) >= 0,
+    ));
+    if (!runnersReady) return;
     if (isUpdateStateActive(desktop.state) || !summary.desktopUpdateAvailable) {
       useWorkbenchStore.setState({ pendingAutoDesktopUpdate: null });
     } else if (summary.desktopCanApply && summary.desktopMatchedAsset) {

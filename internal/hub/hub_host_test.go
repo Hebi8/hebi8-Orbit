@@ -57,11 +57,37 @@ func TestHubHostIdentityAndRename(t *testing.T) {
 		{MachineID: "mac-node", DisplayName: "Desktop", Hostname: "mac-node", TransportMode: protocol.TransportLocalWS, Status: protocol.MachineOffline},
 	}
 	if host := s.buildHubHostView(machines); host.Mode != protocol.HubHostModeHubRunner || host.MachineID != "mac-node" ||
-		host.DisplayAlias != "Local fallback" || host.DisplayName != "Desktop" || host.Hostname != "mac-node" {
+		host.DisplayAlias != "" || host.DisplayName != "Desktop" || host.Hostname != "mac-node" {
 		t.Fatalf("local Runner takes precedence over runner.yaml: %+v", host)
 	}
 	machines[1].DisplayAlias = "Studio"
 	if got := s.buildHubHostView(machines).DisplayAlias; got != "Studio" {
 		t.Fatalf("expected local machine alias, got %q", got)
+	}
+	machines[1].DisplayAlias = ""
+	if got := s.buildHubHostView(machines).DisplayAlias; got != "" {
+		t.Fatalf("cleared machine alias resurrected %q", got)
+	}
+}
+
+func TestPureHubAndRunnerHaveIndependentUpdateStates(t *testing.T) {
+	s := newTransportHub(t)
+	const id = "aux-node"
+	if err := protocol.SaveRunnerLocalConfig(filepath.Join(s.sourceRunnerDir, "runner.yaml"), protocol.RunnerLocalConfig{MachineID: id}); err != nil {
+		t.Fatal(err)
+	}
+	machines := protocol.MachinesConfig{SchemaVersion: 1, Machines: map[string]protocol.MachineConfig{
+		id: {Transport: protocol.TransportRemoteWS}, id + "-hub": {Transport: protocol.TransportRemoteWS},
+	}}
+	if err := s.store.SyncRegistry(t.Context(), s.hubCfg.DataDir, protocol.ProjectsConfig{}, machines); err != nil {
+		t.Fatal(err)
+	}
+	s.setUpdateNode(id, protocol.UpdateFailed, "runner failure", "v0.4.0")
+	states := map[string]protocol.NodeUpdateState{}
+	for _, node := range s.updateStatus(t.Context()).Nodes {
+		states[node.MachineID] = node.State
+	}
+	if len(states) != 3 || states[id] != protocol.UpdateFailed || states[id+"-hub-hub"] == protocol.UpdateFailed {
+		t.Fatalf("Hub and Runner update states are not independent: %v", states)
 	}
 }

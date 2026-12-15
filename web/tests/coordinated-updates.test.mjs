@@ -20,6 +20,15 @@ const asset = {
 const job = { id: 'current', target: 'all', version, state: 'checking', startedAt: 10, updatedAt: 10 };
 const desktop = { os: 'darwin', arch: 'arm64', state: 'idle', currentVersion: '0.3.6', canSelfUpdate: true, updatedAt: 1 };
 let qc, host, root, fleet, applyFleet, applyDesktop, check, status, boot;
+const finishTargets = () => {
+  fleet.hubVersion = version;
+  for (const node of fleet.nodes) {
+    if (node.online && node.canSelfUpdate) {
+      node.currentVersion = version;
+      node.updateAvailable = false;
+    }
+  }
+};
 const tick = (ms = 20) => act(async () => vi.advanceTimersByTimeAsync(ms));
 const navigate = async (path) => {
   await act(async () => replaceHash(path));
@@ -162,6 +171,7 @@ test('accepting the fleet POST after leaving settings still arms exactly one des
   await confirm();
   await navigate(paths.home());
   expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+  finishTargets();
   fleet.fleetJob = { ...job, state: 'succeeded' };
   accepted.resolve({ job });
   await tick();
@@ -194,8 +204,9 @@ test.each(['success', 'restart', 'failed', 'release changed'])('coordinates a de
     fleet.hubVersion = 'unknown';
     await tick(3100);
     expect(applyDesktop).not.toHaveBeenCalled();
-    fleet.hubVersion = version;
+    finishTargets();
   } else {
+    if (outcome === 'success') finishTargets();
     fleet.fleetJob = { ...job, state: outcome === 'failed' ? 'failed' : 'succeeded' };
     if (outcome === 'release changed') fleet.latest.tag = 'v0.5.0';
   }
@@ -207,3 +218,29 @@ test.each(['success', 'restart', 'failed', 'release changed'])('coordinates a de
   await tick(6000);
   expect(applyDesktop).toHaveBeenCalledTimes(count);
 });
+
+test.each(['old', 'unknown', 'offline', 'missing', 'newly online'])(
+  'a restarted Hub with no release metadata waits for Runner versions (%s)', async (scenario) => {
+    await open();
+    await confirm();
+    await navigate(paths.home());
+    fleet.fleetJob = null;
+    fleet.latest = null;
+    finishTargets();
+    for (const node of fleet.nodes) node.updateAvailable = false;
+    const target = fleet.nodes.find((n) => n.machineId === (scenario === 'newly online' ? 'aux-node' : 'hub-node'));
+    target.currentVersion = scenario === 'unknown' ? 'unknown' : '0.3.6';
+    target.online = target.canSelfUpdate = scenario !== 'offline';
+    if (scenario === 'missing') fleet.nodes = fleet.nodes.filter((n) => n !== target);
+    await tick(3100);
+    await tick();
+    expect(applyDesktop).not.toHaveBeenCalled();
+    if (scenario === 'missing') fleet.nodes.push(target);
+    target.online = target.canSelfUpdate = true;
+    target.currentVersion = version;
+    await tick(3100);
+    await tick();
+    expect(applyDesktop).toHaveBeenCalledTimes(1);
+    expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+  },
+);

@@ -63,6 +63,7 @@ type Server struct {
 	handoverMu        sync.Mutex
 	commitRelay       atomic.Pointer[handoverRelay]
 	demoted           chan struct{}
+	demoteOnce        sync.Once
 	mu                sync.RWMutex
 	registryRefreshMu sync.Mutex
 	yamlFileMu        sync.Mutex

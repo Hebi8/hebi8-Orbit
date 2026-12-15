@@ -46,7 +46,8 @@ func TestProbeCandidatesDeduplicatesAndPrioritizesRemote(t *testing.T) {
 	cands := []probeCandidate{
 		{hostName: "local", via: "local", baseURL: selfHub.URL},
 		{hostName: "self-ts", dnsName: "self.example.ts.net", via: "tailscale", baseURL: selfHub.URL},
-		{hostName: "devbox", dnsName: "devbox.example.ts.net", via: "tailscale", baseURL: remoteHub.URL},
+		// The delegated scanner's own machine hosts a different Hub.
+		{hostName: "devbox", dnsName: "devbox.example.ts.net", via: "tailscale", baseURL: remoteHub.URL, isSelf: true},
 		{hostName: "other", dnsName: "other.example.ts.net", via: "tailscale", baseURL: nonOrbit.URL},
 	}
 
@@ -59,5 +60,20 @@ func TestProbeCandidatesDeduplicatesAndPrioritizesRemote(t *testing.T) {
 	}
 	if got[1].DiscoveryID != "orb-self99" || !got[1].IsSelf || got[1].Via != "tailscale" {
 		t.Fatalf("expected deduped self hub via tailscale second, got %+v", got[1])
+	}
+	for _, tc := range []struct {
+		id, origin string
+		wantSelf   bool
+	}{
+		{"orb-self99", remoteHub.URL, false},
+		{"", selfHub.URL, false},
+		{"", remoteHub.URL, true},
+		{"ORB-REMOTE1", selfHub.URL, true},
+		{"", "", true},
+	} {
+		hubs := probeCandidates(t.Context(), cands[2:3], time.Second, tc.id, tc.origin)
+		if len(hubs) != 1 || hubs[0].IsSelf != tc.wantSelf {
+			t.Fatalf("identity %+v: got %+v", tc, hubs)
+		}
 	}
 }

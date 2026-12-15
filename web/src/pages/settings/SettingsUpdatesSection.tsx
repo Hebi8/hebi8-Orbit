@@ -210,7 +210,10 @@ export function SettingsUpdatesSection({
       );
       if (showDesktopRow && summary.desktopCanApply) {
         useWorkbenchStore.setState({
-          pendingAutoDesktopUpdate: { version: summary.latestTag, jobId: job.id, release: latest },
+          pendingAutoDesktopUpdate: {
+            version: summary.latestTag, jobId: job.id, release: latest,
+            runnerIds: summary.updatableFleetNodes.filter((n) => !n.isPrimaryHub).map((n) => n.machineId),
+          },
         });
       }
       void qc.invalidateQueries({ queryKey: ['fleet-updates'] });

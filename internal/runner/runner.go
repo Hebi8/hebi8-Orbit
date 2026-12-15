@@ -7430,7 +7430,7 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 	case protocol.RPCDiscoverNetwork:
 		id, _ := req.Args["selfDiscoveryId"].(string)
 		origin, _ := req.Args["selfOrigin"].(string)
-		result := discovery.Discover(ctx, discovery.Options{SelfDiscoveryID: id, SelfOrigin: origin, IncludeLocal: true})
+		result := discovery.Discover(ctx, discovery.Options{SelfDiscoveryID: id, SelfOrigin: origin, IncludeLocal: false})
 		res.OK = true
 		res.Data = map[string]any{"discovery": result}
 	case protocol.RPCHandoverPrepare, protocol.RPCHandoverActivate, protocol.RPCHandoverRollback:

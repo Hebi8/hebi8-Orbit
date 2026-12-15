@@ -252,12 +252,9 @@ func mergeMachineAgents(
 
 // buildHubHostView identifies the serving host independently of duty order or Runner liveness.
 func (s *Server) buildHubHostView(machines []protocol.MachineView) protocol.HubHostView {
-	s.mu.RLock()
-	alias := s.dynNet.HubDisplayAlias
-	s.mu.RUnlock()
 	host := protocol.HubHostView{
 		OS: runtime.GOOS, Arch: runtime.GOARCH, HubOrigin: s.effectiveHubOrigin(),
-		DisplayAlias: alias, CanSelfUpdate: s.hubCanSelfUpdate(),
+		CanSelfUpdate: s.hubCanSelfUpdate(),
 	}
 	if s.updates != nil {
 		host.HubVersion = s.updates.version
@@ -268,9 +265,7 @@ func (s *Server) buildHubHostView(machines []protocol.MachineView) protocol.HubH
 		}
 		host.Mode = protocol.HubHostModeHubRunner
 		host.MachineID, host.DisplayName, host.Hostname = m.MachineID, m.DisplayName, m.Hostname
-		if m.DisplayAlias != "" {
-			host.DisplayAlias = m.DisplayAlias
-		}
+		host.DisplayAlias = m.DisplayAlias
 		if rc := s.runners.get(m.MachineID); host.Hostname == "" && rc != nil {
 			host.Hostname = rc.hostname
 		}
@@ -278,6 +273,9 @@ func (s *Server) buildHubHostView(machines []protocol.MachineView) protocol.HubH
 	}
 
 	host.Mode = protocol.HubHostModePureHub
+	s.mu.RLock()
+	host.DisplayAlias = s.dynNet.HubDisplayAlias
+	s.mu.RUnlock()
 	host.Hostname, _ = os.Hostname()
 	short, _, _ := strings.Cut(strings.TrimSpace(host.Hostname), ".")
 	host.DisplayName = short
@@ -294,6 +292,9 @@ func (s *Server) buildHubHostView(machines []protocol.MachineView) protocol.HubH
 	}
 	if host.MachineID == "" {
 		host.MachineID = "hub-node"
+	}
+	for slices.ContainsFunc(machines, func(m protocol.MachineView) bool { return m.MachineID == host.MachineID }) {
+		host.MachineID += "-hub"
 	}
 	return host
 }

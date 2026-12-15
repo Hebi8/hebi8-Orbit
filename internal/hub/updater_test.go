@@ -420,6 +420,15 @@ func TestHubApplyConcurrencyRaceAndOfflineSkip(t *testing.T) {
 }
 
 func TestHubFinishHubAbortsWhenPrimaryRunnerFails(t *testing.T) {
+	testRunnerFailurePreventsHubRestart(t, protocol.UpdateTargetHub, protocol.TransportLocalWS)
+}
+
+func TestFleetAbortsHubUpdateWhenRemoteRunnerFails(t *testing.T) {
+	testRunnerFailurePreventsHubRestart(t, protocol.UpdateTargetAll, protocol.TransportRemoteWS)
+}
+
+func testRunnerFailurePreventsHubRestart(t *testing.T, target protocol.UpdateTarget, transport protocol.TransportMode) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}
@@ -456,25 +465,26 @@ func TestHubFinishHubAbortsWhenPrimaryRunnerFails(t *testing.T) {
 	if err := st.SyncRegistry(context.Background(), filepath.Dir(dir), protocol.ProjectsConfig{SchemaVersion: 1, Projects: map[string]protocol.ProjectConfig{}}, protocol.MachinesConfig{
 		SchemaVersion: 1,
 		Machines: map[string]protocol.MachineConfig{
-			"hub-node": {DisplayName: "Hub", Transport: protocol.TransportLocalWS},
+			"hub-node": {DisplayName: "Hub", Transport: transport},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Register a mock primary runner connection that fails self_update RPC.
+	// Fail self_update before the Hub binary is touched.
 	rc := newRunnerConn("hub-node", "run_old", nil, nil, nil)
 	rc.goos, rc.arch = runtime.GOOS, runtime.GOARCH
 	srv.runners.register(rc)
 	defer srv.runners.unregister(rc)
 
-	var seenSkipHub bool
+	var called, seenSkipHub bool
 	var rpcMu sync.Mutex
 	go func() {
 		for frame := range rc.sendCh {
 			var req protocol.RunnerRPCFrame
 			if json.Unmarshal(frame.data, &req) == nil && req.Op == "self_update" {
 				rpcMu.Lock()
+				called = true
 				seenSkipHub, _ = req.Args["skipHub"].(bool)
 				rpcMu.Unlock()
 				rc.resolveRPC(protocol.RunnerRPCResultFrame{RequestID: req.RequestID, OK: false, Error: "disk full"})
@@ -493,23 +503,23 @@ func TestHubFinishHubAbortsWhenPrimaryRunnerFails(t *testing.T) {
 	srv.updates.latest = rel
 	srv.updates.mu.Unlock()
 	srv.updates.mu.Lock()
-	srv.updates.job = &protocol.FleetUpdateJobStatus{ID: "upd_primary_fail", Target: protocol.UpdateTargetHub, Version: "v0.4.0", State: protocol.UpdateChecking}
+	srv.updates.job = &protocol.FleetUpdateJobStatus{ID: "upd_runner_fail", Target: target, Version: "v0.4.0", State: protocol.UpdateChecking}
 	srv.updates.running = true
 	srv.updates.mu.Unlock()
 
-	srv.runFleetUpdate(protocol.TriggerUpdateRequest{Target: protocol.UpdateTargetHub}, rel)
+	srv.runFleetUpdate(protocol.TriggerUpdateRequest{Target: target}, rel)
 
 	rpcMu.Lock()
-	gotSkipHub := seenSkipHub
+	gotCall, gotSkipHub := called, seenSkipHub
 	rpcMu.Unlock()
-	if !gotSkipHub {
-		t.Fatal("expected primary runner self_update RPC to pass skipHub=true")
+	if !gotCall || gotSkipHub != (transport == protocol.TransportLocalWS) {
+		t.Fatalf("unexpected Runner update for %s: called=%v, skipHub=%v", transport, gotCall, gotSkipHub)
 	}
 	if restarted {
-		t.Fatal("Hub must NOT restart when primary runner update fails")
+		t.Fatal("Hub restarted despite Runner failure")
 	}
 	if got, _ := os.ReadFile(hubBin); string(got) != "old-hub" {
-		t.Fatalf("Hub binary must remain untouched when primary runner fails: %q", got)
+		t.Fatalf("Hub binary changed after Runner failure: %q", got)
 	}
 	srv.updates.mu.Lock()
 	jobState := srv.updates.job.State

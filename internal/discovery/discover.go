@@ -261,11 +261,11 @@ func probeCandidates(
 
 	// Mark self & deduplicate by discoveryId (preferring Tailscale HTTPS over local loopback) or origin.
 	for i := range results {
-		if selfOriginNorm != "" && strings.EqualFold(strings.TrimRight(results[i].Origin, "/"), selfOriginNorm) {
-			results[i].IsSelf = true
-		}
-		if selfDiscNorm != "" && results[i].DiscoveryID != "" && strings.EqualFold(results[i].DiscoveryID, selfDiscNorm) {
-			results[i].IsSelf = true
+		// A delegated scanner's own Tailscale host may run a different Hub.
+		if selfDiscNorm != "" && results[i].DiscoveryID != "" {
+			results[i].IsSelf = strings.EqualFold(results[i].DiscoveryID, selfDiscNorm)
+		} else if selfOriginNorm != "" {
+			results[i].IsSelf = strings.EqualFold(strings.TrimRight(results[i].Origin, "/"), selfOriginNorm)
 		}
 	}
 

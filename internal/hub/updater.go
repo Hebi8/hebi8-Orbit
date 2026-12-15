@@ -668,22 +668,26 @@ func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol
 
 	runFleetOrdered(ctx, targets, func(n protocol.NodeUpdateStatus) {
 		s.updateRunner(ctx, n, rel, false, n.CurrentVersion)
-	}, finishHub)
-
-	u.mu.Lock()
-	if u.job.State != protocol.UpdateFailed {
+	}, func() {
+		// Check the selected Runners before a Hub restart can erase their job state.
+		u.mu.Lock()
 		for _, n := range targets {
-			if result, ok := u.nodes[n.MachineID]; ok && (result.State == protocol.UpdateFailed || result.State == protocol.UpdateUnsupported) {
+			state := u.nodes[n.MachineID].State
+			if state == protocol.UpdateFailed || state == protocol.UpdateUnsupported {
 				u.job.Detail = "one or more runners could not update"
 				u.job.State = protocol.UpdateFailed
-				break
+				u.mu.Unlock()
+				return
 			}
 		}
-	}
-	u.mu.Unlock()
+		u.mu.Unlock()
+		if finishHub != nil {
+			finishHub()
+		}
+	})
 }
 
-func runFleetOrdered(ctx context.Context, nodes []protocol.NodeUpdateStatus, updateRunner func(protocol.NodeUpdateStatus), updateHub func()) {
+func runFleetOrdered(ctx context.Context, nodes []protocol.NodeUpdateStatus, updateRunner func(protocol.NodeUpdateStatus), afterRunners func()) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 3)
 	for _, n := range nodes {
@@ -701,9 +705,7 @@ func runFleetOrdered(ctx context.Context, nodes []protocol.NodeUpdateStatus, upd
 		}()
 	}
 	wg.Wait()
-	if updateHub != nil {
-		updateHub()
-	}
+	afterRunners()
 }
 
 func (s *Server) failUpdateJob(detail string) {

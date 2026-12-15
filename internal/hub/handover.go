@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/handover"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/oklog/ulid/v2"
@@ -318,75 +321,140 @@ func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {
 		err = decision.Replay(s.lifeCtx, cfg.DataDir)
 	}
 	if err != nil {
+		if decision.RunnerOnly {
+			s.awaitRunnerConfirmation(decision)
+		}
 		writeAPIError(w, 503, "ERR_HANDOVER_COMMIT_PENDING", err.Error())
 		return
 	}
-	s.broadcastMigration(frame)
 	reply.Ready = true
 	reply.HandoverID = id
 	writeJSON(w, 200, reply)
-	close(s.demoted)
+	s.demote(frame)
 }
 
-// A retired source cannot reconcile a new runner. During confirmation it may
-// accept one control RPC on an authenticated reconnect, without a writable welcome.
+func (s *Server) demote(frame protocol.HubMigratedFrame) {
+	s.demoteOnce.Do(func() {
+		s.commitRelay.Store(nil)
+		s.broadcastMigration(frame)
+		close(s.demoted)
+	})
+}
+
+const handoverConfirmWindow = 15 * time.Second
+
+// NewRetiredRelay restores only Runner authentication and the pending confirmation.
+// The retired generation never initializes a router for normal Hub traffic or starts services.
+func NewRetiredRelay(ctx context.Context, cfg protocol.HubConfig, st *store.Store, decision handover.Decision) (*Server, error) {
+	machines, err := protocol.LoadMachinesConfig(filepath.Join(cfg.ConfigDir, "machines.yaml"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	s := &Server{
+		hubCfg: cfg, store: st, yamlMachines: machines,
+		demoted: make(chan struct{}), runners: NewRunnerGateway(),
+	}
+	s.fenced.Store(true)
+	if err := s.refreshEffectiveRegistry(ctx); err != nil {
+		return nil, err
+	}
+	s.lifeCtx, s.lifeCancel = context.WithCancel(ctx)
+	s.awaitRunnerConfirmation(decision)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws/runner", s.handleRunnerWS)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeAPIError(w, http.StatusServiceUnavailable, "ERR_HANDOVER_FENCED", "Hub generation retired")
+	})
+	s.router = mux
+	return s, nil
+}
+
+// Reconnecting Runners may confirm a durable decision even after the HTTP caller leaves.
 type handoverRelay struct {
 	ctx       context.Context
 	args      map[string]any
 	confirmed chan struct{}
 }
 
-func (s *Server) confirmViaRunners(decision handover.Decision, ids []string) error {
-	ctx, cancel := context.WithTimeout(s.lifeCtx, 3*time.Second)
-	defer cancel()
+func (s *Server) installCommitRelay(decision handover.Decision) *handoverRelay {
 	f := decision.Migration
 	relay := &handoverRelay{
-		ctx: ctx, confirmed: make(chan struct{}, 1),
+		ctx: s.lifeCtx, confirmed: make(chan struct{}, 1),
 		args: map[string]any{
 			"phase": "confirm", "handoverId": f.HandoverID, "newHubUrl": f.NewHubURL,
 			"targetMachineId": f.TargetMachineID, "capability": decision.Capability,
 		},
 	}
 	s.commitRelay.Store(relay)
-	defer s.commitRelay.Store(nil)
-	// A slow existing link must not delay an acknowledgement on a reconnect.
-	s.startBG(func() {
-		for _, id := range ids {
-			if ctx.Err() != nil {
-				return
-			}
-			res, err := s.runners.CallRPC(ctx, id, protocol.RPCHandoverActivate, relay.args, 3*time.Second)
+	return relay
+}
+
+func (s *Server) confirmViaRunners(decision handover.Decision, ids []string) error {
+	relay := s.installCommitRelay(decision)
+	ctx, cancel := context.WithTimeout(s.lifeCtx, handoverConfirmWindow)
+	defer cancel()
+	for _, id := range ids {
+		s.startBG(func() {
+			res, err := s.runners.CallRPC(ctx, id, protocol.RPCHandoverActivate, relay.args, handoverConfirmWindow)
 			if err == nil && res.OK {
 				relay.acknowledge()
-				return
 			}
-		}
-	})
+		})
+	}
 	select {
 	case <-relay.confirmed:
 		return nil
 	case <-ctx.Done():
+		if !decision.RunnerOnly {
+			s.commitRelay.Store(nil)
+		}
 		return fmt.Errorf("no Runner confirmed the handover: %w", ctx.Err())
 	}
+}
+
+// The HTTP wait and this worker consume the same buffered acknowledgement in
+// sequence. A confirmation racing the deadline must survive the transition.
+func (s *Server) awaitRunnerConfirmation(decision handover.Decision) {
+	relay := s.commitRelay.Load()
+	if relay == nil {
+		relay = s.installCommitRelay(decision)
+	}
+	s.startBG(func() {
+		for {
+			select {
+			case <-relay.ctx.Done():
+				return
+			case <-relay.confirmed:
+				if err := decision.Complete(s.hubConfigSnapshot().DataDir); err != nil {
+					log.Printf("persist confirmed handover: %v", err)
+					continue
+				}
+				s.demote(decision.Migration)
+				return
+			}
+		}
+	})
 }
 
 func (r *handoverRelay) acknowledge() {
 	select {
 	case r.confirmed <- struct{}{}:
-	case <-r.ctx.Done():
+	default: // Another Runner has already confirmed the same generation.
 	}
 }
 
 func (r *handoverRelay) confirm(conn *websocket.Conn) {
+	ctx, cancel := context.WithTimeout(r.ctx, handoverConfirmWindow)
+	defer cancel()
 	req := protocol.RunnerRPCFrame{
 		Type: protocol.RunnerMsgRPC, RequestID: "rpc_" + ulid.Make().String(),
 		Op: protocol.RPCHandoverActivate, Args: r.args,
 	}
-	if err := wsjson.Write(r.ctx, conn, req); err != nil {
+	if err := wsjson.Write(ctx, conn, req); err != nil {
 		return
 	}
 	var reply protocol.RunnerRPCResultFrame
-	if err := wsjson.Read(r.ctx, conn, &reply); err == nil && reply.Type == protocol.RunnerMsgRPCResult && reply.RequestID == req.RequestID && reply.OK {
+	if err := wsjson.Read(ctx, conn, &reply); err == nil && reply.Type == protocol.RunnerMsgRPCResult && reply.RequestID == req.RequestID && reply.OK {
 		r.acknowledge()
 	}
 }

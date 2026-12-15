@@ -172,6 +172,12 @@ func main() {
 		if e = json.Unmarshal(raw, &decision); e != nil {
 			log.Fatal(e)
 		}
+		if decision.RunnerOnly && decision.Capability != "" {
+			if e = serveRetiredRelay(ctx, cfg, decision); e != nil {
+				log.Fatal(e)
+			}
+			return
+		}
 		if e = decision.Replay(ctx, cfg.DataDir); e != nil {
 			log.Print(e)
 		}
@@ -300,6 +306,31 @@ func main() {
 			os.Exit(code)
 		}
 	}
+}
+
+func serveRetiredRelay(ctx context.Context, cfg protocol.HubConfig, decision handover.Decision) error {
+	st, err := store.OpenReadOnly(ctx, filepath.Join(cfg.DataDir, "orbit.sqlite"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	relay, err := hub.NewRetiredRelay(ctx, cfg, st, decision)
+	if err != nil {
+		return err
+	}
+	defer relay.Shutdown()
+	listener := &http.Server{Addr: cfg.ListenAddr, Handler: relay.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	errCh := make(chan error, 1)
+	go func() { errCh <- listener.ListenAndServe() }()
+	log.Printf("retired Hub awaiting Runner confirmation on %s", cfg.ListenAddr)
+	select {
+	case <-relay.Demoted():
+		log.Print("retired Hub handover confirmed")
+	case <-ctx.Done():
+	case err := <-errCh:
+		return err
+	}
+	return listener.Close()
 }
 
 // The local Runner normally follows its existing socket. When it was offline,

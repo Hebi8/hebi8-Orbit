@@ -102,6 +102,7 @@ export interface PendingDesktopRollout {
   jobId: string;
   version: string;
   release: ReleaseInfo;
+  runnerIds: string[];
 }
 
 interface WorkbenchState {

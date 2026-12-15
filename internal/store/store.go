@@ -126,6 +126,21 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("apply post-v7 schema: %w", err)
 	}
 
+	s, err := OpenReadOnly(ctx, absPath)
+	if err != nil {
+		_ = rw.Close()
+		return nil, err
+	}
+	s.rw = rw
+	return s, nil
+}
+
+// OpenReadOnly opens an existing database without a writer, schema migration or repair.
+func OpenReadOnly(ctx context.Context, dbPath string) (*Store, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
 	roDSN := buildFileURI(absPath, map[string]string{
 		"mode": "ro",
 	}, []string{
@@ -137,7 +152,6 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 
 	ro, err := sql.Open("sqlite3", roDSN)
 	if err != nil {
-		_ = rw.Close()
 		return nil, fmt.Errorf("open read sqlite pool: %w", err)
 	}
 	ro.SetMaxOpenConns(4)
@@ -145,15 +159,10 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 
 	if err := ro.PingContext(ctx); err != nil {
 		_ = ro.Close()
-		_ = rw.Close()
 		return nil, fmt.Errorf("ping read sqlite pool: %w", err)
 	}
 
-	return &Store{
-		path: absPath,
-		rw:   rw,
-		ro:   ro,
-	}, nil
+	return &Store{path: absPath, ro: ro}, nil
 }
 
 func buildFileURI(absPath string, params map[string]string, pragmas []string) string {
