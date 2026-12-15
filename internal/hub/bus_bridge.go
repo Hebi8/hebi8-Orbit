@@ -91,6 +91,7 @@ type busMailbox struct {
 	CreatedAt        int64  `json:"created_at"`
 	UpdatedAt        int64  `json:"updated_at"`
 	ClosedAt         *int64 `json:"closed_at,omitempty"`
+	UnreadDirect     *int   `json:"unread_direct,omitempty"`
 }
 
 type busUpsertMailboxRequest struct {
@@ -232,6 +233,24 @@ type busPullNewsRequest struct {
 type busPullNewsResponse struct {
 	Items   []busFeedItem    `json:"items"`
 	Cursors map[string]int64 `json:"cursors"`
+}
+
+type busSubscription struct {
+	MailboxID  string `json:"mailbox_id"`
+	TopicID    string `json:"topic_id"`
+	TopicKind  string `json:"topic_kind,omitempty"`
+	TopicTitle string `json:"topic_title,omitempty"`
+	CursorSeq  int64  `json:"cursor_seq"`
+	WakeMode   string `json:"wake_mode"`
+	WakeFilter string `json:"wake_filter"`
+	Active     bool   `json:"active"`
+	Unread     int    `json:"unread,omitempty"`
+	CreatedAt  int64  `json:"created_at"`
+	UpdatedAt  int64  `json:"updated_at"`
+}
+
+type busSubscriptionsResponse struct {
+	Subscriptions []busSubscription `json:"subscriptions"`
 }
 
 type busUpsertSubscriptionRequest struct {
@@ -1634,28 +1653,34 @@ func (s *Server) ensureBusSpawnMailbox(ctx context.Context, projectID string) (p
 	if proj.Archived {
 		return protocol.ProjectView{}, http.StatusConflict, "ERR_PROJECT_ARCHIVED", fmt.Errorf("project %s is archived", projectID)
 	}
-	if s.bus.Enabled() {
-		title := "Spawn · " + proj.DisplayName
-		if strings.TrimSpace(proj.DisplayName) == "" {
-			title = "Spawn · " + proj.ProjectID
+	if err := s.registerBusSpawnMailbox(ctx, proj); err != nil {
+		st := http.StatusBadGateway
+		var apiErr *busAPIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode <= 599 {
+			st = apiErr.StatusCode
 		}
-		if _, err := s.bus.UpsertMailbox(ctx, busUpsertMailboxRequest{
-			MailboxID: spawnMailboxID(proj.ProjectID),
-			Title:     &title,
-			HostKind:  busStrPtr(busOrbitHostKind),
-			HostID:    busStrPtr(busOrbitHostID),
-			Lifecycle: busStrPtr("active"),
-			Presence:  busStrPtr("idle"),
-		}); err != nil {
-			st := http.StatusBadGateway
-			var apiErr *busAPIError
-			if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode <= 599 {
-				st = apiErr.StatusCode
-			}
-			return protocol.ProjectView{}, st, "ERR_BUS_UPSTREAM", err
-		}
+		return protocol.ProjectView{}, st, "ERR_BUS_UPSTREAM", err
 	}
 	return proj, http.StatusOK, "", nil
+}
+
+func (s *Server) registerBusSpawnMailbox(ctx context.Context, proj protocol.ProjectView) error {
+	if !s.bus.Enabled() {
+		return nil
+	}
+	title := "Spawn · " + proj.DisplayName
+	if strings.TrimSpace(proj.DisplayName) == "" {
+		title = "Spawn · " + proj.ProjectID
+	}
+	_, err := s.bus.UpsertMailbox(ctx, busUpsertMailboxRequest{
+		MailboxID: spawnMailboxID(proj.ProjectID),
+		Title:     &title,
+		HostKind:  busStrPtr(busOrbitHostKind),
+		HostID:    busStrPtr(busOrbitHostID),
+		Lifecycle: busStrPtr("active"),
+		Presence:  busStrPtr("idle"),
+	})
+	return err
 }
 
 func busStrPtr(v string) *string { return &v }

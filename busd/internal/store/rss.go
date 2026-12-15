@@ -169,6 +169,26 @@ func (s *Store) UpsertRSSSource(ctx context.Context, req model.UpsertRSSSourceRe
 	return resp, nil
 }
 
+// DeleteRSSSource stops polling while retaining the topic and all delivery history.
+func (s *Store) DeleteRSSSource(ctx context.Context, req model.DeleteRSSSourceRequest) (model.DeleteRSSSourceResponse, error) {
+	id := strings.TrimSpace(req.SourceID)
+	if id == "" {
+		return model.DeleteRSSSourceResponse{}, fmt.Errorf("%w: source_id is required", ErrInvalidInput)
+	}
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, "DELETE FROM rss_sources WHERE source_id = ? RETURNING source_id", id).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: rss source %q", ErrNotFound, id)
+		}
+		return err
+	})
+	if err != nil {
+		return model.DeleteRSSSourceResponse{}, err
+	}
+	s.notifyRSSChanged()
+	return model.DeleteRSSSourceResponse{SourceID: id, Deleted: true}, nil
+}
+
 func (s *Store) GetRSSSource(ctx context.Context, sourceID string) (model.RSSSource, error) {
 	var src model.RSSSource
 	var found bool
@@ -293,7 +313,7 @@ func (s *Store) RecordRSSPollNotModified(ctx context.Context, sourceID, expected
 }
 
 // RecordRSSPollSuccess atomically ingests parsed feed items and updates source caching state.
-// Discards stale write-backs if feed_url changed concurrently while the fetch was in-flight.
+// Check for deletion or relocation inside the ingestion transaction before inserting any items.
 func (s *Store) RecordRSSPollSuccess(
 	ctx context.Context,
 	sourceID, expectedFeedURL, feedTitle, etag, lastModified string,
@@ -304,11 +324,8 @@ func (s *Store) RecordRSSPollSuccess(
 
 	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		src, found, err := getRSSSourceByIDTx(ctx, tx, sourceID)
-		if err != nil {
+		if err != nil || !found {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: rss source %q", ErrNotFound, sourceID)
 		}
 		if expectedFeedURL != "" && src.FeedURL != expectedFeedURL {
 			return nil

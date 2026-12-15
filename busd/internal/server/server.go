@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -150,6 +151,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/hook/check", s.handleHookCheck)
 
 	s.mux.HandleFunc("POST /v1/news/pull", s.handlePullNews)
+	s.mux.HandleFunc("GET /v1/topics/recent", s.handleRecentFeedItems)
 	s.mux.HandleFunc("POST /v1/subscriptions/upsert", s.handleUpsertSubscription)
 	s.mux.HandleFunc("POST /v1/subscriptions/delete", s.handleDeleteSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/list", s.handleListSubscriptions)
@@ -157,6 +159,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/events/ingest", s.handleIngestEvent)
 
 	s.mux.HandleFunc("POST /v1/rss/upsert", s.handleUpsertRSS)
+	s.mux.HandleFunc("POST /v1/rss/delete", s.handleDeleteRSS)
 	s.mux.HandleFunc("GET /v1/rss/list", s.handleListRSS)
 	s.mux.HandleFunc("POST /v1/rss/poll-now", s.handlePollRSSNow)
 
@@ -391,7 +394,7 @@ func (s *Server) handleUpsertMailbox(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	list, err := s.store.ListMailboxes(r.Context(), q.Get("host_id"), q.Get("lifecycle"))
+	list, err := s.store.ListMailboxes(r.Context(), q.Get("host_id"), q.Get("lifecycle"), q.Get("stats") == "1")
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -541,14 +544,37 @@ func (s *Server) handleDeleteSubscription(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	mailboxID := strings.TrimSpace(q.Get("mailbox_id"))
-	includeInactive := q.Get("include_inactive") == "1" || strings.EqualFold(q.Get("include_inactive"), "true")
-	subs, err := s.store.ListSubscriptions(r.Context(), mailboxID, includeInactive)
+	var subs []model.Subscription
+	var err error
+	if q.Get("all") == "1" {
+		if q.Has("mailbox_id") || !validListFlag(q, "include_inactive") {
+			writeJSONError(w, http.StatusBadRequest, "all=1 excludes mailbox_id and requires include_inactive to be 0 or 1 when set")
+			return
+		}
+		subs, err = s.store.ListHostSubscriptions(r.Context(), q.Get("host_id"), q.Get("include_inactive") == "1")
+	} else {
+		includeInactive := q.Get("include_inactive") == "1" || strings.EqualFold(q.Get("include_inactive"), "true")
+		subs, err = s.store.ListSubscriptions(r.Context(), q.Get("mailbox_id"), includeInactive)
+	}
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, model.ListSubscriptionsResponse{Subscriptions: subs})
+}
+
+func (s *Server) handleRecentFeedItems(w http.ResponseWriter, r *http.Request) {
+	limit, ok := listLimit(r.URL.Query(), 30, 100)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "limit must be between 1 and 100")
+		return
+	}
+	items, err := s.store.RecentFeedItems(r.Context(), limit)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.RecentFeedItemsResponse{Items: items})
 }
 
 func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
@@ -578,6 +604,23 @@ func (s *Server) handleUpsertRSS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.store.UpsertRSSSource(r.Context(), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteRSS(w http.ResponseWriter, r *http.Request) {
+	if !s.enterWrite(w) {
+		return
+	}
+	defer s.writeGate.RUnlock()
+	var req model.DeleteRSSSourceRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := s.store.DeleteRSSSource(r.Context(), req)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -761,6 +804,20 @@ func (s *Server) handleWakeClaim(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWakeList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if q.Get("view") == "backplane" {
+		limit, ok := listLimit(q, 50, 200)
+		if !ok || q.Has("state") || q.Has("mailbox_id") || !validListFlag(q, "include_settled") {
+			writeJSONError(w, http.StatusBadRequest, "invalid backplane filters, limit or include_settled")
+			return
+		}
+		resp, err := s.store.WakeBackplane(r.Context(), q.Get("host_id"), limit, q.Get("include_settled") == "1")
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	list, err := s.store.ListWakeTickets(r.Context(), q.Get("host_id"), q.Get("mailbox_id"), q.Get("state"), 100)
 	if err != nil {
 		writeStoreError(w, err)
@@ -890,6 +947,18 @@ func (s *Server) streamSQLiteSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- JSON & Error Helpers ---
+
+func listLimit(q url.Values, defaultLimit, maxLimit int) (int, bool) {
+	if !q.Has("limit") {
+		return defaultLimit, true
+	}
+	limit, err := strconv.ParseUint(q.Get("limit"), 10, 32)
+	return int(limit), len(q["limit"]) == 1 && err == nil && limit >= 1 && limit <= uint64(maxLimit)
+}
+
+func validListFlag(q url.Values, key string) bool {
+	return !q.Has(key) || len(q[key]) == 1 && (q.Get(key) == "0" || q.Get(key) == "1")
+}
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	defer r.Body.Close()

@@ -434,7 +434,7 @@ func (s *Store) GetMailbox(ctx context.Context, mailboxID string) (model.Mailbox
 	return mb, nil
 }
 
-func (s *Store) ListMailboxes(ctx context.Context, hostID, lifecycle string) ([]model.Mailbox, error) {
+func (s *Store) ListMailboxes(ctx context.Context, hostID, lifecycle string, stats bool) ([]model.Mailbox, error) {
 	var result []model.Mailbox
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var conds []string
@@ -450,9 +450,12 @@ func (s *Store) ListMailboxes(ctx context.Context, hostID, lifecycle string) ([]
 		q := `
 			SELECT mailbox_id, title, host_kind, host_id, machine_id,
 			       presence, lifecycle, wake_policy, debounce_ms, remind_cooldown_ms,
-			       last_reminded_at, created_at, updated_at, closed_at
-			FROM mailboxes
-		`
+			       last_reminded_at, created_at, updated_at, closed_at`
+		if stats {
+			q += `, (SELECT COUNT(*) FROM direct_messages d
+			          WHERE d.to_mailbox_id = mailboxes.mailbox_id AND d.state = 'unread')`
+		}
+		q += " FROM mailboxes"
 		if len(conds) > 0 {
 			q += " WHERE " + strings.Join(conds, " AND ")
 		}
@@ -463,7 +466,7 @@ func (s *Store) ListMailboxes(ctx context.Context, hostID, lifecycle string) ([]
 		}
 		defer rows.Close()
 		for rows.Next() {
-			mb, err := scanMailbox(rows)
+			mb, err := scanMailbox(rows, stats)
 			if err != nil {
 				return err
 			}
@@ -485,7 +488,7 @@ func getMailboxTx(ctx context.Context, tx *sql.Tx, mailboxID string) (model.Mail
 		FROM mailboxes
 		WHERE mailbox_id = ?
 	`, mailboxID)
-	mb, err := scanMailbox(row)
+	mb, err := scanMailbox(row, false)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Mailbox{}, false, nil
 	}
@@ -541,19 +544,18 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanMailbox(s rowScanner) (model.Mailbox, error) {
+func scanMailbox(s rowScanner, stats bool) (model.Mailbox, error) {
 	var mb model.Mailbox
-	var closedAt sql.NullInt64
-	if err := s.Scan(
+	fields := []any{
 		&mb.MailboxID, &mb.Title, &mb.HostKind, &mb.HostID, &mb.MachineID,
 		&mb.Presence, &mb.Lifecycle, &mb.WakePolicy, &mb.DebounceMs, &mb.RemindCooldownMs,
-		&mb.LastRemindedAt, &mb.CreatedAt, &mb.UpdatedAt, &closedAt,
-	); err != nil {
-		return model.Mailbox{}, err
+		&mb.LastRemindedAt, &mb.CreatedAt, &mb.UpdatedAt, &mb.ClosedAt,
 	}
-	if closedAt.Valid {
-		v := closedAt.Int64
-		mb.ClosedAt = &v
+	if stats {
+		fields = append(fields, &mb.UnreadDirect)
+	}
+	if err := s.Scan(fields...); err != nil {
+		return model.Mailbox{}, err
 	}
 	return mb, nil
 }

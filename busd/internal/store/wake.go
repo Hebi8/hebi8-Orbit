@@ -1067,6 +1067,48 @@ func (s *Store) EarliestPendingWakeAt(ctx context.Context, hostID string) (int64
 	return earliest.Int64, true, nil
 }
 
+const wakeTicketSelect = `
+	SELECT ticket_seq, ticket_id, host_id, mailbox_id, reason, priority, summary,
+	       msg_ids_json, feed_seqs_json, state, lease_owner, lease_until_ms, lease_seq,
+	       attempts, available_at_ms, last_error, created_at, updated_at
+	FROM wake_tickets`
+
+// WakeBackplane samples each state independently from the snapshot used for totals.
+func (s *Store) WakeBackplane(ctx context.Context, hostID string, limit int, includeSettled bool) (model.WakeBackplaneResponse, error) {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" {
+		return model.WakeBackplaneResponse{}, fmt.Errorf("%w: host_id is required", ErrInvalidInput)
+	}
+	out := model.WakeBackplaneResponse{Tickets: []model.WakeTicket{}}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FILTER (WHERE state = 'pending'),
+			       COUNT(*) FILTER (WHERE state = 'leased'),
+			       COUNT(*) FILTER (WHERE state = 'failed')
+			FROM wake_tickets WHERE host_id = ? AND state IN ('pending','leased','failed')`,
+			hostID).Scan(&out.Counts.Pending, &out.Counts.Leased, &out.Counts.Failed); err != nil {
+			return err
+		}
+		groups := []string{
+			"state = 'pending' ORDER BY ticket_seq ASC",
+			"state = 'leased' ORDER BY ticket_seq ASC",
+			"state = 'failed' ORDER BY updated_at DESC, ticket_seq DESC",
+		}
+		if includeSettled {
+			groups = append(groups, "state IN ('acked','skipped') ORDER BY updated_at DESC, ticket_seq DESC")
+		}
+		for _, group := range groups {
+			page, err := queryWakeTicketsTx(ctx, tx, " WHERE host_id = ? AND "+group+" LIMIT ?", hostID, limit)
+			if err != nil {
+				return err
+			}
+			out.Tickets = append(out.Tickets, page...)
+		}
+		return nil
+	})
+	return out, err
+}
+
 // ListWakeTickets lists wake tickets filtered by optional host_id, mailbox_id, and state.
 func (s *Store) ListWakeTickets(ctx context.Context, hostID, mailboxID, state string, limit int) ([]model.WakeTicket, error) {
 	if limit <= 0 {
@@ -1091,45 +1133,38 @@ func (s *Store) ListWakeTickets(ctx context.Context, hostID, mailboxID, state st
 			conds = append(conds, "state = ?")
 			args = append(args, strings.TrimSpace(state))
 		}
-		q := `
-			SELECT ticket_seq, ticket_id, host_id, mailbox_id, reason, priority, summary,
-			       msg_ids_json, feed_seqs_json, state, lease_owner, lease_until_ms, lease_seq,
-			       attempts, available_at_ms, last_error, created_at, updated_at
-			FROM wake_tickets
-		`
+		q := ""
 		if len(conds) > 0 {
 			q += " WHERE " + strings.Join(conds, " AND ")
 		}
 		q += " ORDER BY ticket_seq ASC LIMIT ?"
 		args = append(args, limit)
-		rows, err := tx.QueryContext(ctx, q, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			t, err := scanWakeTicket(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, t)
-		}
-		return rows.Err()
+		var err error
+		out, err = queryWakeTicketsTx(ctx, tx, q, args...)
+		return err
 	})
-	if out == nil {
-		out = []model.WakeTicket{}
-	}
 	return out, err
 }
 
+func queryWakeTicketsTx(ctx context.Context, tx *sql.Tx, clause string, args ...any) ([]model.WakeTicket, error) {
+	rows, err := tx.QueryContext(ctx, wakeTicketSelect+clause, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.WakeTicket{}
+	for rows.Next() {
+		t, err := scanWakeTicket(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 func getWakeTicketTx(ctx context.Context, tx *sql.Tx, ticketID string) (model.WakeTicket, bool, error) {
-	row := tx.QueryRowContext(ctx, `
-		SELECT ticket_seq, ticket_id, host_id, mailbox_id, reason, priority, summary,
-		       msg_ids_json, feed_seqs_json, state, lease_owner, lease_until_ms, lease_seq,
-		       attempts, available_at_ms, last_error, created_at, updated_at
-		FROM wake_tickets
-		WHERE ticket_id = ?
-	`, ticketID)
+	row := tx.QueryRowContext(ctx, wakeTicketSelect+" WHERE ticket_id = ?", ticketID)
 	t, err := scanWakeTicket(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.WakeTicket{}, false, nil

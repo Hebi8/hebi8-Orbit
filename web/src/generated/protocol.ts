@@ -2046,6 +2046,176 @@ export interface UpdateWorkspacePresenceRequest {
   note?: string;
 }
 
+export interface BusBackplaneResponse {
+  sampledAt: number;
+  busStatus: BusBackplaneStatus;
+  presence: WorkspacePresence;
+  counts: BusBackplaneCounts;
+  wakeTickets: BusWakeTicketView[];
+  mailboxes: BusMailboxView[];
+  subscriptions: BusSubscriptionView[];
+  recentFeedItems: BusFeedItemView[];
+  wakeGates: BusWakeGateView[];
+  reviewGates: BusReviewGateView[];
+  barriers: BusBarrierView[];
+  wakeupEdges: BusWakeupEdgeView[];
+  recentAlerts: BusAlertView[];
+  runnerSpools: RunnerSpoolView[];
+  unavailable: string[];
+}
+
+export interface BusBackplaneStatus {
+  enabled: boolean;
+  healthy: boolean;
+  managed: boolean;
+  mode?: string;
+  pid?: number;
+  instanceId?: string;
+  fenced?: boolean | null;
+  error?: string;
+}
+
+export interface BusBackplaneCounts {
+  pending?: number | null;
+  leased?: number | null;
+  failed?: number | null;
+  rssFailing?: number | null;
+  armed: number;
+  openHopAlerts: number;
+}
+
+export interface BusWakeTicketView {
+  ticketId: string;
+  mailboxId: string;
+  taskTitle?: string;
+  projectId?: string;
+  projectTitle?: string;
+  reason: string;
+  priority: string;
+  state: string;
+  attempts: number;
+  availableAtMs: number;
+  leaseUntilMs?: number;
+  lastError?: string;
+  updatedAt: number;
+}
+
+export interface BusMailboxView {
+  mailboxId: string;
+  title: string;
+  machineId?: string;
+  presence: string;
+  wakePolicy: string;
+  unreadDirect: number;
+  activeSubscriptions?: number | null;
+  cursorLag?: number | null;
+}
+
+export interface BusSubscriptionView {
+  mailboxId: string;
+  topicId: string;
+  cursorSeq: number;
+  cursorLag: number;
+  wakeMode: string;
+  wakeFilter: string;
+}
+
+export interface BusFeedItemView {
+  itemSeq: number;
+  topicId: string;
+  severity: string;
+  title: string;
+  publishedAt: number;
+  dedupKey: string;
+}
+
+export interface BusWakeGateView {
+  gateId: string;
+  title: string;
+  targetMailbox: string;
+  requiredFacts: string[];
+  satisfiedFacts: Record<string, string>;
+  notDuringPresence: WorkspacePresenceStatus[];
+  state: string;
+  busDelivered: boolean;
+  triggeredAt?: number | null;
+}
+
+export interface BusReviewGateView {
+  parentTaskId: string;
+  workerTaskId: string;
+  reviewerTaskId?: string;
+  adapter: Adapter;
+  currentRound: number;
+  maxRounds: number;
+  state: string;
+  lastVerdictSummary?: string;
+  updatedAt: number;
+}
+
+export interface BusBarrierView {
+  parentTaskId: string;
+  barrierGroup: string;
+  totalCount: number;
+  inFlightCount: number;
+  inFlightTaskIds: string[];
+  shortCircuit: boolean;
+  ready: boolean;
+}
+
+export interface BusWakeupEdgeView {
+  edgeId: string;
+  fromTaskId: string;
+  toTaskId: string;
+  kind: string;
+  policy: string;
+  forwardDelivery: boolean;
+}
+
+export interface BusAlertView {
+  seq: number;
+  taskId: string;
+  alertKey: string;
+  reason: string;
+  title: string;
+  summary: string;
+  open: boolean;
+  ticketId?: string;
+  autoHopCount?: number;
+  traceId?: string;
+  msgIds: string[];
+  createdAt: number;
+}
+
+export interface BusMessagePeekResponse {
+  messages: BusMessagePeekView[];
+  remainingUnread: number;
+}
+
+export interface BusMessagePeekView {
+  msgSeq: number;
+  msgId: string;
+  fromMailboxId: string;
+  replyToMsgId?: string;
+  body: string;
+  noWake: boolean;
+  state: string;
+  createdAt: number;
+}
+
+export interface BusSpawnOptions {
+  machineId?: string;
+  adapter?: Adapter;
+  model?: string;
+  effort?: string;
+  title?: string;
+  tags?: string[];
+}
+
+export interface WebhookMeta {
+  spawn?: BusSpawnOptions | null;
+}
+
 export interface ContextInputPart {
   partId: string;
   kind: InputPartKind;

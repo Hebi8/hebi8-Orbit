@@ -112,6 +112,21 @@ func (s *Store) SyncRegistry(ctx context.Context, dataDir string, projects proto
 	})
 }
 
+// Shared by machine rows and the bus backplane. Only the latest business attempt can require verification.
+const runnerUncertainApprovalJoin = `LEFT JOIN (
+	SELECT a.machine_id AS runner_id, COUNT(*) AS uncertain_count
+	FROM approvals ap
+	JOIN attempts a ON a.attempt_id = ap.attempt_id
+	JOIN tasks t ON t.task_id = a.task_id
+	WHERE ap.state = 'uncertain' AND t.archived_at IS NULL
+	  AND a.state = 'needs_verification'
+	  AND a.attempt_no = (
+		SELECT MAX(b.attempt_no) FROM attempts b
+		WHERE b.task_id = t.task_id AND b.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+	  )
+	GROUP BY a.machine_id
+) u ON u.runner_id = machines.machine_id`
+
 // Bootstrap returns projects, machines, open inbox items, active tasks, PA threads, PA state,
 // and snapshotSeq from a single consistent read-only SQLite transaction.
 func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.MachineConfig) (protocol.BootstrapResponse, error) {
@@ -240,19 +255,7 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			       agents_json, agent_quotas_json, display_alias, ssh_alias, runner_caps_json,
 			       runner_version, last_seen_at, updated_at, COALESCE(u.uncertain_count, 0)
 			FROM machines
-			LEFT JOIN (
-				SELECT a.machine_id AS runner_id, COUNT(*) AS uncertain_count
-				FROM approvals ap
-				JOIN attempts a ON a.attempt_id = ap.attempt_id
-				JOIN tasks t ON t.task_id = a.task_id
-				WHERE ap.state = 'uncertain' AND t.archived_at IS NULL
-				  AND a.state = 'needs_verification'
-				  AND a.attempt_no = (
-					SELECT MAX(b.attempt_no) FROM attempts b
-					WHERE b.task_id = t.task_id AND b.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
-				  )
-				GROUP BY a.machine_id
-			) u ON u.runner_id = machines.machine_id
+			`+runnerUncertainApprovalJoin+`
 			ORDER BY machine_id ASC
 		`)
 		if err != nil {

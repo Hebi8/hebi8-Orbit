@@ -418,6 +418,15 @@ CREATE TABLE delivery_blobs (
 
 ---
 
+<a id="webhook-spawn-options"></a>
+### 2.6 Webhook spawn options
+
+The Hub creates or migrates `webhook_sources.meta_json TEXT NOT NULL DEFAULT '{}'` in the schema transaction. `GET` and `POST /api/v1/bus/webhooks` expose optional `meta.spawn` with `machineId`, `adapter`, `model`, `effort`, `title` and `tags`. Only an immediate `spawn:<projectId>` target may bind these options. Validation uses an active, non-virtual project and a session route that excludes deployment. Responses expose `has_secret` and omit `secret_hmac`.
+
+Omitting `meta` on the same immediate target retains the binding. Sending `meta:{}`, changing targets or leaving immediate mode clears it. A stored spawn object, including an empty one, takes precedence as a whole over the signed payload. Unconfigured sources keep the signed `payload.spawn` behavior. The Hub always stamps the sender and envelope. See [bus administration](session-bus-daemon.md#51-ade-wave-2-administration) for the read and deletion contracts.
+
+---
+
 ## 3. 防 GC 与配套一致性备份策略
 
 单人自建最昂贵的故障不是中心停机 10 分钟，而是**半成功撕裂**（SQLite 有交付记录但 Git 对象被 GC 删了，或批注还在但快照目录没了）。因此三项状态绑定同一生命周期：

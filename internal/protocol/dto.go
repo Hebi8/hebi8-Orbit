@@ -1763,3 +1763,179 @@ type UpdateWorkspacePresenceRequest struct {
 	Status WorkspacePresenceStatus `json:"status"`
 	Note   string                  `json:"note,omitempty"`
 }
+
+// BusBackplaneResponse combines independent Hub and daemon samples without consuming any items.
+type BusBackplaneResponse struct {
+	SampledAt       int64                 `json:"sampledAt"`
+	BusStatus       BusBackplaneStatus    `json:"busStatus"`
+	Presence        WorkspacePresence     `json:"presence"`
+	Counts          BusBackplaneCounts    `json:"counts"`
+	WakeTickets     []BusWakeTicketView   `json:"wakeTickets"`
+	Mailboxes       []BusMailboxView      `json:"mailboxes"`
+	Subscriptions   []BusSubscriptionView `json:"subscriptions"`
+	RecentFeedItems []BusFeedItemView     `json:"recentFeedItems"`
+	WakeGates       []BusWakeGateView     `json:"wakeGates"`
+	ReviewGates     []BusReviewGateView   `json:"reviewGates"`
+	Barriers        []BusBarrierView      `json:"barriers"`
+	WakeupEdges     []BusWakeupEdgeView   `json:"wakeupEdges"`
+	RecentAlerts    []BusAlertView        `json:"recentAlerts"`
+	RunnerSpools    []RunnerSpoolView     `json:"runnerSpools"`
+	Unavailable     []string              `json:"unavailable"`
+}
+
+// BusBackplaneStatus exposes health without connection details or credentials.
+type BusBackplaneStatus struct {
+	Enabled    bool   `json:"enabled"`
+	Healthy    bool   `json:"healthy"`
+	Managed    bool   `json:"managed"`
+	Mode       string `json:"mode,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	InstanceID string `json:"instanceId,omitempty"`
+	Fenced     *bool  `json:"fenced,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// BusBackplaneCounts omits counts that the daemon could not supply.
+type BusBackplaneCounts struct {
+	Pending       *int `json:"pending,omitempty"`
+	Leased        *int `json:"leased,omitempty"`
+	Failed        *int `json:"failed,omitempty"`
+	RSSFailing    *int `json:"rssFailing,omitempty"`
+	Armed         int  `json:"armed"`
+	OpenHopAlerts int  `json:"openHopAlerts"`
+}
+
+type BusWakeTicketView struct {
+	TicketID      string `json:"ticketId"`
+	MailboxID     string `json:"mailboxId"`
+	TaskTitle     string `json:"taskTitle,omitempty"`
+	ProjectID     string `json:"projectId,omitempty"`
+	ProjectTitle  string `json:"projectTitle,omitempty"`
+	Reason        string `json:"reason"`
+	Priority      string `json:"priority"`
+	State         string `json:"state"`
+	Attempts      int    `json:"attempts"`
+	AvailableAtMs int64  `json:"availableAtMs"`
+	LeaseUntilMs  int64  `json:"leaseUntilMs,omitempty"`
+	LastError     string `json:"lastError,omitempty"`
+	UpdatedAt     int64  `json:"updatedAt"`
+}
+
+type BusMailboxView struct {
+	MailboxID           string `json:"mailboxId"`
+	Title               string `json:"title"`
+	MachineID           string `json:"machineId,omitempty"`
+	Presence            string `json:"presence"`
+	WakePolicy          string `json:"wakePolicy"`
+	UnreadDirect        int    `json:"unreadDirect"`
+	ActiveSubscriptions *int   `json:"activeSubscriptions,omitempty"`
+	CursorLag           *int   `json:"cursorLag,omitempty"`
+}
+
+type BusSubscriptionView struct {
+	MailboxID  string `json:"mailboxId"`
+	TopicID    string `json:"topicId"`
+	CursorSeq  int64  `json:"cursorSeq"`
+	CursorLag  int    `json:"cursorLag"`
+	WakeMode   string `json:"wakeMode"`
+	WakeFilter string `json:"wakeFilter"`
+}
+
+type BusFeedItemView struct {
+	ItemSeq     int64  `json:"itemSeq"`
+	TopicID     string `json:"topicId"`
+	Severity    string `json:"severity"`
+	Title       string `json:"title"`
+	PublishedAt int64  `json:"publishedAt"`
+	DedupKey    string `json:"dedupKey"`
+}
+
+type BusWakeGateView struct {
+	GateID            string                    `json:"gateId"`
+	Title             string                    `json:"title"`
+	TargetMailbox     string                    `json:"targetMailbox"`
+	RequiredFacts     []string                  `json:"requiredFacts"`
+	SatisfiedFacts    map[string]string         `json:"satisfiedFacts"`
+	NotDuringPresence []WorkspacePresenceStatus `json:"notDuringPresence"`
+	State             string                    `json:"state"`
+	BusDelivered      bool                      `json:"busDelivered"`
+	TriggeredAt       *int64                    `json:"triggeredAt,omitempty"`
+}
+
+type BusReviewGateView struct {
+	ParentTaskID       string  `json:"parentTaskId"`
+	WorkerTaskID       string  `json:"workerTaskId"`
+	ReviewerTaskID     string  `json:"reviewerTaskId,omitempty"`
+	Adapter            Adapter `json:"adapter"`
+	CurrentRound       int     `json:"currentRound"`
+	MaxRounds          int     `json:"maxRounds"`
+	State              string  `json:"state"`
+	LastVerdictSummary string  `json:"lastVerdictSummary,omitempty"`
+	UpdatedAt          int64   `json:"updatedAt"`
+}
+
+type BusBarrierView struct {
+	ParentTaskID    string   `json:"parentTaskId"`
+	BarrierGroup    string   `json:"barrierGroup"`
+	TotalCount      int      `json:"totalCount"`
+	InFlightCount   int      `json:"inFlightCount"`
+	InFlightTaskIDs []string `json:"inFlightTaskIds"`
+	ShortCircuit    bool     `json:"shortCircuit"`
+	Ready           bool     `json:"ready"`
+}
+
+type BusWakeupEdgeView struct {
+	EdgeID          string `json:"edgeId"`
+	FromTaskID      string `json:"fromTaskId"`
+	ToTaskID        string `json:"toTaskId"`
+	Kind            string `json:"kind"`
+	Policy          string `json:"policy"`
+	ForwardDelivery bool   `json:"forwardDelivery"`
+}
+
+type BusAlertView struct {
+	Seq          int64    `json:"seq"`
+	TaskID       string   `json:"taskId"`
+	AlertKey     string   `json:"alertKey"`
+	Reason       string   `json:"reason"`
+	Title        string   `json:"title"`
+	Summary      string   `json:"summary"`
+	Open         bool     `json:"open"`
+	TicketID     string   `json:"ticketId,omitempty"`
+	AutoHopCount int      `json:"autoHopCount,omitempty"`
+	TraceID      string   `json:"traceId,omitempty"`
+	MsgIDs       []string `json:"msgIds"`
+	CreatedAt    int64    `json:"createdAt"`
+}
+
+// BusMessagePeekResponse reports the mailbox unread total, independent of the page size.
+type BusMessagePeekResponse struct {
+	Messages        []BusMessagePeekView `json:"messages"`
+	RemainingUnread int                  `json:"remainingUnread"`
+}
+
+type BusMessagePeekView struct {
+	MsgSeq        int64  `json:"msgSeq"`
+	MsgID         string `json:"msgId"`
+	FromMailboxID string `json:"fromMailboxId"`
+	ReplyToMsgID  string `json:"replyToMsgId,omitempty"`
+	Body          string `json:"body"`
+	NoWake        bool   `json:"noWake"`
+	State         string `json:"state"`
+	CreatedAt     int64  `json:"createdAt"`
+}
+
+// BusSpawnOptions configures a new session in the project named by the target mailbox.
+type BusSpawnOptions struct {
+	MachineID string   `json:"machineId,omitempty"`
+	Adapter   Adapter  `json:"adapter,omitempty"`
+	Model     string   `json:"model,omitempty"`
+	Effort    string   `json:"effort,omitempty"`
+	Title     string   `json:"title,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+}
+
+// WebhookMeta contains the non-secret settings supported by webhook sources.
+type WebhookMeta struct {
+	Spawn *BusSpawnOptions `json:"spawn,omitempty"`
+}

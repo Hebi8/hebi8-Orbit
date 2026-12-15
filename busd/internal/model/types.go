@@ -93,6 +93,7 @@ type Mailbox struct {
 	CreatedAt        int64  `json:"created_at"`
 	UpdatedAt        int64  `json:"updated_at"`
 	ClosedAt         *int64 `json:"closed_at,omitempty"`
+	UnreadDirect     *int   `json:"unread_direct,omitempty"`
 }
 
 // DirectMessage is a point-to-point message delivered to a mailbox.
@@ -345,6 +346,20 @@ type ListSubscriptionsResponse struct {
 	Subscriptions []Subscription `json:"subscriptions"`
 }
 
+// RecentFeedItem is a public feed summary independent of subscription cursors.
+type RecentFeedItem struct {
+	ItemSeq     int64  `json:"item_seq"`
+	TopicID     string `json:"topic_id"`
+	Severity    string `json:"severity"`
+	Title       string `json:"title"`
+	PublishedAt int64  `json:"published_at"`
+	DedupKey    string `json:"dedup_key"`
+}
+
+type RecentFeedItemsResponse struct {
+	Items []RecentFeedItem `json:"items"`
+}
+
 type IngestEventRequest struct {
 	// Topic mode fields
 	TopicID      string          `json:"topic_id,omitempty"`
@@ -395,6 +410,15 @@ type UpsertRSSSourceResponse struct {
 
 type ListRSSSourcesResponse struct {
 	Sources []RSSSource `json:"sources"`
+}
+
+type DeleteRSSSourceRequest struct {
+	SourceID string `json:"source_id"`
+}
+
+type DeleteRSSSourceResponse struct {
+	SourceID string `json:"source_id"`
+	Deleted  bool   `json:"deleted"`
 }
 
 type PollRSSRequest struct {
@@ -451,6 +475,17 @@ type CancelScheduleRequest struct {
 
 type CancelScheduleResponse struct {
 	Schedule Schedule `json:"schedule"`
+}
+
+type WakeTicketCounts struct {
+	Pending int `json:"pending"`
+	Leased  int `json:"leased"`
+	Failed  int `json:"failed"`
+}
+
+type WakeBackplaneResponse struct {
+	Tickets []WakeTicket     `json:"tickets"`
+	Counts  WakeTicketCounts `json:"counts"`
 }
 
 type ClaimWakeRequest struct {

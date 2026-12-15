@@ -299,16 +299,45 @@ func (s *Server) handleBusListWebhooks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"webhooks": sources})
 }
 
+// Validate the execution route before registering the mailbox or storing the source.
+func (s *Server) webhookSpawnProject(ctx context.Context, projectID string, meta *protocol.WebhookMeta) (protocol.ProjectView, error) {
+	proj, err := s.store.GetProject(ctx, projectID)
+	if errors.Is(err, store.ErrNotFound) || proj.Archived || protocol.IsVirtualProjectID(projectID) {
+		return proj, fmt.Errorf("%w: spawn requires an active non-virtual project", store.ErrInvalidInput)
+	}
+	if err != nil {
+		return proj, err
+	}
+	var opts protocol.BusSpawnOptions
+	if meta != nil && meta.Spawn != nil {
+		meta.Spawn.MachineID = strings.TrimSpace(meta.Spawn.MachineID)
+		meta.Spawn.Tags = dedupeNonEmptyStrings(meta.Spawn.Tags, 0)
+		opts = *meta.Spawn
+	}
+	route, err := s.resolveExecutionRoute(proj, "", opts.Adapter, opts.MachineID)
+	if err != nil {
+		return proj, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+	}
+	machine := route.MachineCfg
+	if !protocol.IsSessionAdapterImplemented(route.Adapter) || machine.Transport == protocol.TransportSSHOutbound ||
+		(opts.MachineID != "" && !machine.Transport.IsValid()) ||
+		(len(machine.Capabilities) == 1 && machine.Capabilities[0] == "deploy-node") {
+		return proj, fmt.Errorf("%w: spawn requires a session adapter and a non-deploy machine", store.ErrInvalidInput)
+	}
+	return proj, nil
+}
+
 func (s *Server) handleBusUpsertWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SourceID      string `json:"source_id"`
-		SecretHMAC    string `json:"secret_hmac,omitempty"`
-		Secret        string `json:"secret,omitempty"`
-		Mode          string `json:"mode,omitempty"`
-		TargetMailbox string `json:"target_mailbox,omitempty"`
-		TopicID       string `json:"topic_id,omitempty"`
-		FactTemplate  string `json:"fact_template,omitempty"`
-		Enabled       *bool  `json:"enabled,omitempty"`
+		SourceID      string                `json:"source_id"`
+		SecretHMAC    string                `json:"secret_hmac,omitempty"`
+		Secret        string                `json:"secret,omitempty"`
+		Mode          string                `json:"mode,omitempty"`
+		TargetMailbox string                `json:"target_mailbox,omitempty"`
+		TopicID       string                `json:"topic_id,omitempty"`
+		FactTemplate  string                `json:"fact_template,omitempty"`
+		Enabled       *bool                 `json:"enabled,omitempty"`
+		Meta          *protocol.WebhookMeta `json:"meta,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
@@ -319,7 +348,28 @@ func (s *Server) handleBusUpsertWebhook(w http.ResponseWriter, r *http.Request) 
 		secret = strings.TrimSpace(req.Secret)
 	}
 	targetMB := strings.TrimSpace(req.TargetMailbox)
-	if targetMB != "" {
+	spawnTarget := strings.EqualFold(strings.TrimSpace(req.Mode), "immediate") && strings.HasPrefix(targetMB, "spawn:")
+	if req.Meta != nil && req.Meta.Spawn != nil && !spawnTarget {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "meta.spawn requires an immediate spawn target")
+		return
+	}
+	if spawnTarget {
+		projectID, _ := parseSpawnMailboxID(targetMB)
+		proj, err := s.webhookSpawnProject(r.Context(), projectID, req.Meta)
+		if errors.Is(err, store.ErrInvalidInput) {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+			return
+		}
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err.Error())
+			return
+		}
+		if err := s.registerBusSpawnMailbox(r.Context(), proj); err != nil {
+			writeBusUpstreamError(w, err)
+			return
+		}
+		targetMB = spawnMailboxID(proj.ProjectID)
+	} else if targetMB != "" {
 		resolved, st, code, err := s.ensureRestBusMailboxIfTask(r.Context(), targetMB)
 		if err != nil {
 			writeAPIError(w, st, code, err.Error())
@@ -335,6 +385,7 @@ func (s *Server) handleBusUpsertWebhook(w http.ResponseWriter, r *http.Request) 
 		TopicID:       req.TopicID,
 		FactTemplate:  req.FactTemplate,
 		Enabled:       req.Enabled,
+		Meta:          req.Meta,
 	})
 	if errors.Is(err, store.ErrInvalidInput) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
@@ -557,15 +608,13 @@ func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
 			"webhook_source": src.SourceID,
 			"webhook_title":  title,
 		}
-		var callerMeta json.RawMessage
-		if payload != nil {
-			if spawnObj, ok := payload["spawn"]; ok {
-				if rawSpawn, mErr := json.Marshal(map[string]any{"spawn": spawnObj}); mErr == nil {
-					callerMeta = rawSpawn
-				}
-			}
+		// A stored object owns the whole binding, even when it contains no fields.
+		if src.Meta != nil && src.Meta.Spawn != nil {
+			extra["spawn"] = src.Meta.Spawn
+		} else if spawn, ok := payload["spawn"]; ok {
+			extra["spawn"] = spawn
 		}
-		metaRaw := mergeAuthoritativeBusMeta(callerMeta, env, nil, extra)
+		metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, extra)
 		bodyText := fmt.Sprintf("[Webhook · %s] %s\n%s", src.SourceID, title, summary)
 		sayResp, sErr := s.bus.Say(r.Context(), busSayRequest{
 			ToMailboxID:    targetMB,

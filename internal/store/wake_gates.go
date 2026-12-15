@@ -491,16 +491,17 @@ func (s *Store) MarkWakeGateBusDelivered(ctx context.Context, gateID string) err
 // WebhookSourceRecord represents a configured HMAC-verified webhook ingress in webhook_sources.
 // SecretHMAC is intentionally omitted from JSON serialization so GET listings NEVER leak plaintext secrets.
 type WebhookSourceRecord struct {
-	SourceID      string `json:"source_id"`
-	SecretHMAC    string `json:"-"`
-	HasSecret     bool   `json:"has_secret"`
-	Mode          string `json:"mode"`
-	TargetMailbox string `json:"target_mailbox,omitempty"`
-	TopicID       string `json:"topic_id,omitempty"`
-	FactTemplate  string `json:"fact_template,omitempty"`
-	Enabled       bool   `json:"enabled"`
-	CreatedAt     int64  `json:"created_at"`
-	UpdatedAt     int64  `json:"updated_at"`
+	SourceID      string                `json:"source_id"`
+	SecretHMAC    string                `json:"-"`
+	HasSecret     bool                  `json:"has_secret"`
+	Mode          string                `json:"mode"`
+	TargetMailbox string                `json:"target_mailbox,omitempty"`
+	TopicID       string                `json:"topic_id,omitempty"`
+	FactTemplate  string                `json:"fact_template,omitempty"`
+	Meta          *protocol.WebhookMeta `json:"meta,omitempty"`
+	Enabled       bool                  `json:"enabled"`
+	CreatedAt     int64                 `json:"created_at"`
+	UpdatedAt     int64                 `json:"updated_at"`
 }
 
 // UpsertWebhookSourceParams configures creation or update of a webhook source.
@@ -511,17 +512,29 @@ type UpsertWebhookSourceParams struct {
 	TargetMailbox string
 	TopicID       string
 	FactTemplate  string
+	Meta          *protocol.WebhookMeta
 	Enabled       *bool
 }
 
+const webhookSourceColumns = `source_id, secret_hmac, mode, target_mailbox, topic_id,
+	fact_template, meta_json, enabled, created_at, updated_at`
+
 func scanWebhookSourceRow(scanner interface{ Scan(...any) error }) (WebhookSourceRecord, error) {
 	var r WebhookSourceRecord
+	var metaJSON string
 	var enabledInt int
 	if err := scanner.Scan(
 		&r.SourceID, &r.SecretHMAC, &r.Mode, &r.TargetMailbox, &r.TopicID,
-		&r.FactTemplate, &enabledInt, &r.CreatedAt, &r.UpdatedAt,
+		&r.FactTemplate, &metaJSON, &enabledInt, &r.CreatedAt, &r.UpdatedAt,
 	); err != nil {
 		return r, err
+	}
+	var meta protocol.WebhookMeta
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		return r, err
+	}
+	if meta.Spawn != nil {
+		r.Meta = &meta
 	}
 	r.HasSecret = strings.TrimSpace(r.SecretHMAC) != ""
 	r.Enabled = enabledInt != 0
@@ -555,72 +568,51 @@ func (s *Store) UpsertWebhookSource(ctx context.Context, p UpsertWebhookSourcePa
 	if mode == "inbox" && topicID == "" {
 		topicID = "webhook:" + sourceID
 	}
+	projectID, spawn := strings.CutPrefix(targetMB, "spawn:")
+	if p.Meta != nil && p.Meta.Spawn != nil && (mode != "immediate" || !spawn || strings.TrimSpace(projectID) == "") {
+		return out, fmt.Errorf("%w: meta.spawn requires an immediate spawn target", ErrInvalidInput)
+	}
 	enabled := true
 	if p.Enabled != nil {
 		enabled = *p.Enabled
-	}
-	enabledInt := 0
-	if enabled {
-		enabledInt = 1
 	}
 	secret := strings.TrimSpace(p.SecretHMAC)
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var existingSecret string
-		var existingCreatedAt int64
-		qErr := tx.QueryRowContext(ctx, `SELECT secret_hmac, created_at FROM webhook_sources WHERE source_id = ?`, sourceID).Scan(&existingSecret, &existingCreatedAt)
-		if errors.Is(qErr, sql.ErrNoRows) {
+		existing, err := scanWebhookSourceRow(tx.QueryRowContext(ctx,
+			"SELECT "+webhookSourceColumns+" FROM webhook_sources WHERE source_id = ?", sourceID))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if secret == "" {
+			secret = existing.SecretHMAC
 			if secret == "" {
 				return fmt.Errorf("%w: secret_hmac is required when creating webhook source %q", ErrInvalidInput, sourceID)
 			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO webhook_sources (
-					source_id, secret_hmac, mode, target_mailbox, topic_id, fact_template, enabled, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, sourceID, secret, mode, targetMB, topicID, strings.TrimSpace(p.FactTemplate), enabledInt, now, now); err != nil {
+		}
+		// Omission preserves a binding only while editing the same immediate target.
+		meta := p.Meta
+		if meta == nil && mode == "immediate" && existing.Mode == mode && existing.TargetMailbox == targetMB {
+			meta = existing.Meta
+		}
+		metaJSON := "{}"
+		if meta != nil {
+			raw, err := json.Marshal(meta)
+			if err != nil {
 				return err
 			}
-			out = WebhookSourceRecord{
-				SourceID:      sourceID,
-				SecretHMAC:    secret,
-				HasSecret:     true,
-				Mode:          mode,
-				TargetMailbox: targetMB,
-				TopicID:       topicID,
-				FactTemplate:  strings.TrimSpace(p.FactTemplate),
-				Enabled:       enabled,
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}
-			return nil
+			metaJSON = string(raw)
 		}
-		if qErr != nil {
-			return qErr
-		}
-		if secret == "" {
-			secret = existingSecret
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE webhook_sources
-			SET secret_hmac = ?, mode = ?, target_mailbox = ?, topic_id = ?, fact_template = ?, enabled = ?, updated_at = ?
-			WHERE source_id = ?
-		`, secret, mode, targetMB, topicID, strings.TrimSpace(p.FactTemplate), enabledInt, now, sourceID); err != nil {
-			return err
-		}
-		out = WebhookSourceRecord{
-			SourceID:      sourceID,
-			SecretHMAC:    secret,
-			HasSecret:     secret != "",
-			Mode:          mode,
-			TargetMailbox: targetMB,
-			TopicID:       topicID,
-			FactTemplate:  strings.TrimSpace(p.FactTemplate),
-			Enabled:       enabled,
-			CreatedAt:     existingCreatedAt,
-			UpdatedAt:     now,
-		}
-		return nil
+		out, err = scanWebhookSourceRow(tx.QueryRowContext(ctx, `
+			INSERT INTO webhook_sources (`+webhookSourceColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(source_id) DO UPDATE SET
+				secret_hmac = excluded.secret_hmac, mode = excluded.mode, target_mailbox = excluded.target_mailbox,
+				topic_id = excluded.topic_id, fact_template = excluded.fact_template, meta_json = excluded.meta_json,
+				enabled = excluded.enabled, updated_at = excluded.updated_at
+			RETURNING `+webhookSourceColumns,
+			sourceID, secret, mode, targetMB, topicID, strings.TrimSpace(p.FactTemplate), metaJSON, enabled, now, now))
+		return err
 	})
 	return out, err
 }
@@ -630,7 +622,7 @@ func (s *Store) GetWebhookSource(ctx context.Context, sourceID string) (WebhookS
 	var out WebhookSourceRecord
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		row := tx.QueryRowContext(ctx, `
-			SELECT source_id, secret_hmac, mode, target_mailbox, topic_id, fact_template, enabled, created_at, updated_at
+			SELECT `+webhookSourceColumns+`
 			FROM webhook_sources WHERE source_id = ?
 		`, strings.TrimSpace(sourceID))
 		r, err := scanWebhookSourceRow(row)
@@ -651,7 +643,7 @@ func (s *Store) ListWebhookSources(ctx context.Context) ([]WebhookSourceRecord, 
 	out := []WebhookSourceRecord{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT source_id, secret_hmac, mode, target_mailbox, topic_id, fact_template, enabled, created_at, updated_at
+			SELECT `+webhookSourceColumns+`
 			FROM webhook_sources ORDER BY source_id ASC
 		`)
 		if err != nil {

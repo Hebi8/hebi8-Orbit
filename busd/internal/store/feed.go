@@ -183,7 +183,20 @@ func (s *Store) ListSubscriptions(ctx context.Context, mailboxID string, include
 	if id == "" {
 		return nil, fmt.Errorf("%w: mailbox_id is required", ErrInvalidInput)
 	}
-	var subs []model.Subscription
+	return s.listSubscriptions(ctx, id, "", includeInactive)
+}
+
+// ListHostSubscriptions restricts the collection to the host's active mailboxes.
+func (s *Store) ListHostSubscriptions(ctx context.Context, hostID string, includeInactive bool) ([]model.Subscription, error) {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" {
+		return nil, fmt.Errorf("%w: host_id is required", ErrInvalidInput)
+	}
+	return s.listSubscriptions(ctx, "", hostID, includeInactive)
+}
+
+func (s *Store) listSubscriptions(ctx context.Context, mailboxID, hostID string, includeInactive bool) ([]model.Subscription, error) {
+	subs := []model.Subscription{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		q := `
 			SELECT s.mailbox_id, s.topic_id, t.kind, t.title, s.cursor_seq,
@@ -197,12 +210,19 @@ func (s *Store) ListSubscriptions(ctx context.Context, mailboxID string, include
 			          )) AS unread_cnt
 			FROM subscriptions s
 			JOIN topics t ON t.topic_id = s.topic_id
-			WHERE s.mailbox_id = ?
 		`
+		id := mailboxID
+		if hostID != "" {
+			q += ` JOIN mailboxes m ON m.mailbox_id = s.mailbox_id
+			       WHERE m.host_id = ? AND m.lifecycle = 'active'`
+			id = hostID
+		} else {
+			q += " WHERE s.mailbox_id = ?"
+		}
 		if !includeInactive {
 			q += " AND s.active = 1"
 		}
-		q += " ORDER BY s.topic_id ASC"
+		q += " ORDER BY s.mailbox_id ASC, s.topic_id ASC"
 		rows, err := tx.QueryContext(ctx, q, id)
 		if err != nil {
 			return err
@@ -223,10 +243,31 @@ func (s *Store) ListSubscriptions(ctx context.Context, mailboxID string, include
 		}
 		return rows.Err()
 	})
-	if subs == nil {
-		subs = []model.Subscription{}
-	}
 	return subs, err
+}
+
+// RecentFeedItems includes unsubscribed topics and already consumed items.
+func (s *Store) RecentFeedItems(ctx context.Context, limit int) ([]model.RecentFeedItem, error) {
+	items := []model.RecentFeedItem{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT f.item_seq, f.topic_id, f.severity, f.title, f.published_at, f.dedup_key
+			FROM feed_items f JOIN topics t ON f.topic_id = t.topic_id
+			ORDER BY f.item_seq DESC LIMIT ?`, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item model.RecentFeedItem
+			if err := rows.Scan(&item.ItemSeq, &item.TopicID, &item.Severity, &item.Title, &item.PublishedAt, &item.DedupKey); err != nil {
+				return err
+			}
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
+	return items, err
 }
 
 // IngestEvent is the unified external ingress supporting either topic feed items

@@ -180,6 +180,27 @@ h8o-busd hook-check --format claude-hook  # Claude/兼容 Hook JSON：无未读�
 
 ---
 
+### 5.1 ADE Wave 2 administration
+
+The [backplane contract](../ux/ade-roadmap-and-pipeline-spec.md#api) is available through the authenticated Hub API. The browser never connects to the daemon. The Runner delegate and MCP catalogs remain unchanged at 12 tools for Orbit and 5 for standalone busd.
+
+| Hub request under `/api/v1/bus` | Daemon operations and guarantees |
+|---|---|
+| `GET /backplane?includeSettled=0&feedLimit=30&ticketLimit=50` | One health probe and five concurrent reads share a 3 s deadline. The response includes local presence, gates, barriers, active edges, alerts and existing Runner samples. Disabled or unhealthy daemons leave these intact. Failed sections appear in `unavailable` with unknown counts omitted. A Hub database failure returns `500 ERR_BUS_BACKPLANE`. |
+| `GET /messages/peek?mailboxId=…` | Forces `POST /v1/messages/read` with `peek:true`. Page unread messages after `afterSeq` (default 0, `limit` 1–100, default 20), or specify only `msgId` for an exact lookup including read messages. `remainingUnread` counts the entire mailbox. Only this inspection fetches message bodies for the backplane. |
+| `GET /subscriptions` | Uses `GET /v1/subscriptions/list` with `mailbox_id` or `all=1&host_id=orbit-hub` for active mailboxes. `include_inactive=1` includes inactive subscriptions. The Hub filters `topic_id` exactly. No mailbox registration, notification, ACK or cursor movement occurs. |
+| `DELETE /rss/{sourceId}` | Proxies `POST /v1/rss/delete` with `source_id`. Fencing blocks the write. A single transaction removes only the source and notifies the poller after commit. In-flight polls recheck the source inside the ingestion transaction. Topics, items, subscriptions, cursors, sparse consumption and tickets survive. |
+
+The daemon serves the following projections through its read pool, including while fenced.
+
+- `GET /v1/wake/list?view=backplane&host_id=orbit-hub` counts pending, leased and failed tickets before sampling in one transaction. Each group has its own `limit` (1–200, default 50). Pending and leased use FIFO order. Failed tickets and the optional merged `acked`/`skipped` group (`include_settled=1`) use newest update and highest sequence first. The view excludes `state` and `mailbox_id` filters.
+- `GET /v1/mailboxes/list?lifecycle=active&host_id=orbit-hub&stats=1` includes physical `unread_direct` counts, including silent messages and zeroes. Subscription lag excludes individually consumed items beyond the cursor.
+- `GET /v1/topics/recent` returns global summaries by descending item sequence (`limit` 1–100, default 30). `GET /v1/rss/list?enabled_only=1` supplies the count of sources with at least three consecutive failures.
+
+Webhook administration stores [typed spawn options](data-model-and-contracts.md#webhook-spawn-options) in the Hub database. The public HMAC ingress remains `POST /api/hooks/{source}`.
+
+---
+
 ## 6. 与 Orbit 既有机制及规划中内嵌 Terminal 的衔接路线
 
 ### 6.1 与 `h8o-hub` / `h8o-runner` 的分阶段平滑集成（零退化基线）

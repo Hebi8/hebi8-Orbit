@@ -212,23 +212,27 @@ func (g *RunnerGateway) recordSpool(rc *runnerConn, instanceID string, bus, outb
 }
 
 // Merge the last sample with the current Hub count. Disconnects retain the sample until replacement.
+func (g *RunnerGateway) spoolSnapshot(machineID string, uncertain int) (protocol.RunnerSpoolView, bool) {
+	g.mu.RLock()
+	sample, sampled := g.spools[machineID]
+	sample.Connected = g.conns[machineID] != nil
+	g.mu.RUnlock()
+	sample.MachineID = machineID
+	sample.UncertainApprovalCount = uncertain
+	return sample, sampled
+}
+
 func (g *RunnerGateway) enrichSpool(mv *protocol.MachineView) {
 	if mv.TransportMode == protocol.TransportSSHOutbound {
 		return
 	}
-	g.mu.RLock()
-	sample, sampled := g.spools[mv.MachineID]
-	connected := g.conns[mv.MachineID] != nil
-	g.mu.RUnlock()
-	if !sampled && mv.Spool == nil {
-		return
-	}
+	var uncertain int
 	if mv.Spool != nil {
-		sample.MachineID = mv.MachineID
-		sample.UncertainApprovalCount = mv.Spool.UncertainApprovalCount
+		uncertain = mv.Spool.UncertainApprovalCount
 	}
-	sample.Connected = connected
-	mv.Spool = &sample
+	if sample, sampled := g.spoolSnapshot(mv.MachineID, uncertain); sampled || mv.Spool != nil {
+		mv.Spool = &sample
+	}
 }
 
 func (g *RunnerGateway) unregister(rc *runnerConn) bool {
