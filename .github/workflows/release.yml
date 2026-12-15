@@ -80,36 +80,42 @@ jobs:
         run: |
           # Pull requests test a synthetic merge commit.
           direct_runs() {
-            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" \
-              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]'
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" --paginate |
+              jq -cs '[.[].workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]'
           }
           runs=$(direct_runs)
           if [[ "$GITHUB_EVENT_NAME" == push && "$runs" == '[]' ]]; then
-            # A tag push can arrive just before the matching main run is indexed.
+            # A tag push can arrive just before the matching master run is indexed.
             sleep 5
             runs=$(direct_runs)
           fi
+          while active_id=$(jq -er 'first(.[] | select(.status != "completed").id)' <<< "$runs"); do
+            gh run watch "$active_id" || true
+            runs=$(direct_runs)
+          done
 
-          verified=$(jq -r 'map(select(.status == "completed" and .conclusion == "success"))[0].html_url // empty' <<< "$runs")
-          RUN_ID=$(jq -r 'map(select(.status != "completed"))[0].id // empty' <<< "$runs")
-          failed=$(jq -r 'map(select(.status == "completed") |
-            select(.conclusion | IN("failure", "timed_out", "startup_failure", "action_required")))[0].html_url // empty' <<< "$runs")
-          needs_verify=false
-          if [[ -n "$verified" ]]; then
-            echo "CI passed for $GITHUB_SHA at $verified"
-          elif [[ -n "$RUN_ID" ]]; then
-            if ! gh run watch "$RUN_ID" --exit-status; then
-              conclusion=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.conclusion')
-              [[ "$conclusion" == cancelled ]] || exit 1
-              needs_verify=true
+          # A successful workflow can have a skipped build. Require both jobs in one run.
+          failed_url=
+          while read -r id url; do
+            result=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs" | jq -r '
+              .jobs | INDEX(.name) |
+              [.["Privacy Hygiene"].conclusion, .["Build, Test & Cross-Compile"].conclusion] |
+              if all(. == "success") then "verified"
+              elif any(IN("failure", "timed_out", "startup_failure", "action_required")) then "failed"
+              else "unverified" end')
+            if [[ "$result" == verified ]]; then
+              echo "CI passed for $GITHUB_SHA at $url"
+              echo "needs_verify=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [[ "$result" == failed ]]; then
+              failed_url="$url"
             fi
-          elif [[ -n "$failed" ]]; then
-            echo "::error::CI failed for $GITHUB_SHA at $failed"
+          done < <(jq -r '.[] | [.id, .html_url] | @tsv' <<< "$runs")
+          if [[ -n "$failed_url" ]]; then
+            echo "::error::CI failed for $GITHUB_SHA at $failed_url"
             exit 1
-          else
-            needs_verify=true
           fi
-          echo "needs_verify=$needs_verify" >> "$GITHUB_OUTPUT"
+          echo "needs_verify=true" >> "$GITHUB_OUTPUT"
 
   fallback-verify:
     name: Fallback CI Verification

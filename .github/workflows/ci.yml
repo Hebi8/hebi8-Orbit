@@ -2,7 +2,7 @@ name: hebi8-Orbit · Core & Web CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 # A reusable workflow inherits the caller's event and ref. Isolate each release run.
 concurrency:
@@ -21,49 +20,50 @@ concurrency:
   cancel-in-progress: ${{ !inputs.release_verify }}
 
 jobs:
+  privacy:
+    name: Privacy Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make check-privacy
+
   verify:
     name: Build, Test & Cross-Compile
+    needs: privacy
+    if: >-
+      inputs.release_verify ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && (
+        contains(format('{0}', github.event.head_commit.message), '[ci]') ||
+        contains(format('{0}', github.event.head_commit.message), '[test]') ||
+        contains(format('{0}', github.event.head_commit.message), '[verify]')
+      ))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Privacy hygiene check
-        run: make check-privacy
-
       - name: Check for documentation-only changes
         id: changes
-        if: ${{ !inputs.release_verify && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        if: ${{ !inputs.release_verify && github.event_name == 'pull_request' }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
-          [[ "$BASE_SHA" =~ ^0+$ ]] && exit 0
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || exit 0
           git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || exit 0
 
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            range=("$BASE_SHA...$HEAD_SHA")
-          else
-            range=("$BASE_SHA" "$HEAD_SHA")
-          fi
-
           # Check both sides of renames, including code moved into docs/.
           changed="$RUNNER_TEMP/changed-files"
-          git diff --name-only --no-renames -z "${range[@]}" > "$changed"
+          git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$changed"
           [[ -s "$changed" ]] || exit 0
           while IFS= read -r -d '' path; do
             [[ "$path" =~ ^(docs/|[^/]+\.md$) ]] || exit 0
           done < "$changed"
 
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${BASE_SHA}&status=completed" |
-              jq -e 'any(.workflow_runs[]; (.event == "push" or .event == "workflow_dispatch")
-                and .conclusion == "success")' >/dev/null || exit 0
-          fi
           echo "docs_only=true" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go

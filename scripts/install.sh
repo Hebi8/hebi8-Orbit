@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install hebi8/orbit binaries (`h8o`, plus optional `h8o-hub`, `h8o-runner` & `h8o-busd`) from GitHub Releases.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Hebi8/hebi8-Orbit/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Hebi8/hebi8-Orbit/master/scripts/install.sh | bash
 #   curl -fsSL ... | bash -s -- --all --version v0.3.0
 set -euo pipefail
 

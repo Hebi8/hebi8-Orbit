@@ -1,6 +1,6 @@
 # hebi8/orbit (`hebi8-Orbit`)
 
-Single-user, multi-machine agent project delivery and review workbench. Pure Go (`CGO_ENABLED=0`) core (`h8o-hub`, `h8o-runner`, `h8o`), embedded React SPA (`web/`), and thin pure-Go `egoist/mygo` desktop client (`desktop/` -> `h8o-client`). Apache-2.0 public repository (`github.com/Hebi8/hebi8-Orbit`, default branch `main`).
+Single-user, multi-machine agent project delivery and review workbench. Pure Go (`CGO_ENABLED=0`) core (`h8o-hub`, `h8o-runner`, `h8o`), embedded React SPA (`web/`), and thin pure-Go `egoist/mygo` desktop client (`desktop/` -> `h8o-client`). Apache-2.0 public repository (`github.com/Hebi8/hebi8-Orbit`, default branch `master`).
 
 Read [docs/README.md](docs/README.md) before changing architecture, protocol contracts, or UI/UX behavior.
 
@@ -28,6 +28,16 @@ make build              # gen-types + build-web + CGO_ENABLED=0 h8o-hub / h8o-ru
 make build-desktop      # CGO_ENABLED=0 h8o-client
 make check-privacy      # REQUIRED before commit; scans index blobs & untracked files
 ```
+
+## Branch, CI & Release Workflow
+
+Keywords: release, pre-release, verify, tag, package, CI, [ci], [test], [verify], 发版, 发布, 预发布测试, 发版前测试, 打 tag, 跑 CI
+
+- Ordinary pushes to `master` run only `Privacy Hygiene` (about 3 seconds, zero build or test minutes).
+- Full CI runs for a `master` push whose head commit contains `[ci]`, `[test]`, or `[verify]` (case-insensitive), a manual `gh workflow run ci.yml -r <branch>`, a code PR, or the Release workflow's `fallback-verify` job.
+- Never push, tag, or publish a release without explicit user instruction. Once authorized, use `gh workflow run release.yml -r master -f tag=vX.Y.Z` or run `git tag vX.Y.Z && git push origin vX.Y.Z` at the intended commit. A suffix such as `-rc.1` marks a prerelease.
+
+See [docs/architecture/ci-and-release.md](docs/architecture/ci-and-release.md) for the verification gate and [docs/architecture/fleet-update.md](docs/architecture/fleet-update.md) for updater behavior.
 
 ## Engineering & Privacy Rules
 

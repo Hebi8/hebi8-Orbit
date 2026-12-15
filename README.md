@@ -63,8 +63,11 @@ h8o open
 
 ## Releases & CI
 
-- `.github/workflows/ci.yml`: Privacy hygiene check, protocol typegen verification, web build, Go race tests, and cross-OS builds (core + CLI + `mygo` desktop client).
-- `.github/workflows/release.yml`: Triggered on `v*` tags (or manual dispatch) to publish versioned CLI/Hub/Runner archives (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`), Desktop Client (`hebi8-Orbit.app` + `.dmg` + `.zip` on macOS, `.tar.gz` on Linux, `.zip` on Windows), and `SHA256SUMS.txt` to GitHub Releases.
+Ordinary pushes to `master` run only the privacy check. To run full CI, include `[ci]`, `[test]`, or `[verify]` in the head commit message, or run `gh workflow run ci.yml -r master`. Pull requests also run the full suite unless they change only documentation.
+
+Push a version tag or dispatch `release.yml` with a `tag` input. Release reuses a push or manual run only when both the privacy and build jobs passed together for the exact SHA. It blocks on failures and runs full CI for unverified commits. Packaging runs in parallel and publishes nine assets with `SHA256SUMS.txt`.
+
+See the [CI and release runbook](docs/architecture/ci-and-release.md) for commands, prereleases, and supported platforms.
 
 ## Documentation
 
