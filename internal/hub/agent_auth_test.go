@@ -670,7 +670,8 @@ exit 0
 				if msg.Type == protocol.WSMessageAgentAuth &&
 					msg.AgentAuth != nil &&
 					msg.AgentAuth.SessionID == sessID &&
-					msg.AgentAuth.Status == want {
+					msg.AgentAuth.Status == want &&
+					(want != protocol.AgentAuthAuthorization || msg.AgentAuth.UserCode != "") {
 					return *msg.AgentAuth
 				}
 			case <-timer.C:

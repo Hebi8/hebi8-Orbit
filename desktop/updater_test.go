@@ -10,13 +10,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
@@ -141,6 +147,110 @@ func TestDesktopAppSwapDryRunRemovesBackupAndRollsBack(t *testing.T) {
 	if err != nil || string(got) != "new" {
 		t.Fatalf("rollback failed: target marker = %q %v", got, err)
 	}
+}
+
+func TestDesktopApplySignedAppUsesStagedRunner(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires macOS codesign")
+	}
+	const name = "h8o-client-v0.4.0-darwin-arm64.zip"
+	const base = "https://github.com/Hebi8/hebi8-Orbit/releases/download/v0.4.0/"
+	app, err := updater.ExtractAppBundle(desktopAppZip(t), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plist := `<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>h8o-client</string>
+<key>CFBundleIdentifier</key><string>org.example.orbit.test</string>
+<key>CFBundlePackageType</key><string>APPL</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(app, "Contents/Info.plist"), []byte(plist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CGO_ENABLED", "0")
+	client := filepath.Join(app, "Contents/MacOS/h8o-client")
+	runner := filepath.Join(app, "Contents/Resources/bin/h8o-runner")
+	for _, file := range []string{client, runner} {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive := filepath.Join(t.TempDir(), name)
+	pack := exec.Command("ditto", "-c", "-k", "--norsrc", "--keepParent", app, archive)
+	for _, cmd := range []*exec.Cmd{
+		exec.Command("go", "build", "-o", client, "."),
+		exec.Command("go", "build", "-C", "..", "-o", runner, "./cmd/h8o-runner"),
+		exec.Command("codesign", "-f", "-s", "-", "--options", "runtime", runner),
+		exec.Command("codesign", "-f", "-s", "-", "--options", "runtime", app),
+		pack,
+	} {
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", cmd, err, out)
+		}
+	}
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("%x  %s\n", sha256.Sum256(data), name)
+	hc := &http.Client{Transport: desktopRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body io.Reader = bytes.NewReader(data)
+		if req.URL.String() == base+"SHA256SUMS.txt" {
+			body = strings.NewReader(manifest)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+	})}
+
+	// The installed app contains placeholders. Only the staged Runner can perform the swap.
+	root := t.TempDir()
+	target, err := updater.ExtractAppBundle(desktopAppZip(t), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", root)
+	t.Setenv("PATH", root+":/usr/bin:/bin")
+	t.Setenv("OUTPUT", filepath.Join(root, "relaunch"))
+	for _, tool := range []string{"xattr", "open"} {
+		script := "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" \"$@\" >> \"$OUTPUT\"\n"
+		if err := os.WriteFile(filepath.Join(root, tool), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := newDesktopUpdaterFor(filepath.Join(target, "Contents/MacOS/h8o-client"), "darwin", "arm64", hc, nil)
+	target = u.snapshot().BundlePath
+	u.startHelper = func(path string, args []string) error {
+		if !strings.HasPrefix(filepath.Base(path), "h8o-desktop-helper-") || len(args) < 4 ||
+			args[0] != "--desktop-update-helper" || args[1] != strconv.Itoa(os.Getpid()) || args[2] != target ||
+			!slices.Equal(args[4:], os.Args[1:]) {
+			t.Fatalf("unexpected desktop handoff: %s %q", path, args)
+		}
+		// Use a reaped PID so the helper can finish while the test stays alive.
+		args[1] = strconv.Itoa(pack.Process.Pid)
+		args = append(args[:4], "--config-dir", "folder with spaces")
+		if out, err := exec.CommandContext(t.Context(), path, args...).CombinedOutput(); err != nil {
+			t.Fatalf("detached helper: %v: %s", err, out)
+		}
+		for _, p := range []string{path, filepath.Dir(args[3]), target + ".bak"} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Errorf("update left %s: %v", p, err)
+			}
+		}
+		return nil
+	}
+	if err := u.runApply(t.Context(), desktopUpdateRequest{Version: "v0.4.0", AssetName: name, AssetURL: base + name}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("codesign", "--verify", "--deep", "--strict", target).CombinedOutput(); err != nil {
+		t.Fatalf("installed app: %v: %s", err, out)
+	}
+	want := "xattr\n-dr\ncom.apple.quarantine\n" + target + "\nopen\n-n\n" + target + "\n--args\n--config-dir\nfolder with spaces\n"
+	var got []byte
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		got, _ = os.ReadFile(os.Getenv("OUTPUT"))
+		if string(got) == want {
+			return
+		}
+	}
+	t.Fatalf("relaunch got %q, want %q", got, want)
 }
 
 func TestDesktopURLAllowlistAndRedirects(t *testing.T) {

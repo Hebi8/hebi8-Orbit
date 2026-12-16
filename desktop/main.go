@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 	"github.com/egoist/mygo"
 )
 
@@ -36,7 +37,7 @@ var appIconPNG []byte
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--update-helper" {
-		if err := runDesktopUpdateHelper(os.Args[2:]); err != nil {
+		if err := updater.RunDesktopUpdateHelper(os.Args[2:]); err != nil {
 			log.Print(err)
 		}
 		return

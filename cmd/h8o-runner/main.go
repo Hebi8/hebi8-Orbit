@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -26,6 +27,12 @@ var (
 )
 
 func main() {
+	if runtime.GOOS == "darwin" && len(os.Args) > 1 && os.Args[1] == "--desktop-update-helper" {
+		if err := updater.RunDesktopUpdateHelper(os.Args[2:]); err != nil {
+			log.Fatalf("desktop update: %v", err)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--bundle-update-helper" {
 		if err := runner.RunBundleUpdateHelper(); err != nil {
 			log.Fatalf("app bundle update: %v", err)

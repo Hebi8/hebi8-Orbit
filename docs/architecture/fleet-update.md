@@ -43,6 +43,8 @@ The main window uses `PageOptions.TrustedOrigins` with `*` to support setup, net
 
 Desktop helper endpoints `GET /api/local-update/status` and `POST /api/local-update/apply` enforce the same Origin and `X-Orbit-Request: 1` checks as `/api/local-core` and always return JSON errors (`400` invalid input, `409` busy). `POST /api/local-update/apply` validates the request and acquires the busy lock synchronously, returns `202` immediately, and executes download/verification/staging asynchronously on a bounded background context, always recording `state: "failed"` on any error path and cleaning up outer `.h8o-desktop-*` staging directories. Desktop always fetches `SHA256SUMS.txt` for `<version>` from the trusted GitHub release URL and verifies the archive digest against it (and against `sha256` if provided). The detached helper waits for parent exit via native OS APIs (`syscall.Kill` on Unix; `OpenProcess`/`WaitForSingleObject` on Windows), swaps the bundle/binary, removes the `.bak` copy on success, clears macOS quarantine, and relaunches.
 
+For macOS desktop self-updates, the desktop copies the independently signed `Contents/Resources/bin/h8o-runner` from the verified staged app and starts it with `--desktop-update-helper`. The signature of `h8o-client` as `CFBundleExecutable` binds it to the bundle, so macOS `amfid` can kill a detached copy before it starts under Hardened Runtime. Standalone Linux and Windows clients still run their own copy with `--update-helper`.
+
 `h8o update` resolves symlinks via `filepath.EvalSymlinks`, refuses execution when targeting a binary inside a macOS `.app` bundle, and updates standalone Unix (`h8o`) or Windows (`h8o-cli-<version>-windows-amd64.zip` via detached helper with native OS process wait) installations from verified GitHub Releases.
 
 ## Coordinated desktop updates
@@ -60,6 +62,8 @@ After the user confirms **全网一键更新**, the desktop follows this order.
 The native and HTTP desktop paths share one update lock. Both desktop and Runner installers extract the same ZIP, bound total expanded size, reject unsafe paths and links, skip `__MACOSX/` and AppleDouble `._*` sidecars, and restore executable bits in `Contents/MacOS/` and `Contents/Resources/bin/`. They require the client, Hub, Runner, CLI, bus daemon and `Info.plist` and run `codesign --verify --deep --strict` before handing off the staged application. A DMG is unnecessary for subsequent updates.
 
 For the initial rollout, an older app such as v0.3.9 lacks both the bound service and the Runner's bundle staging implementation. Install a build containing these changes once on each such Mac. Updating the remote Hub alone cannot add native code to an already installed application.
+
+An affected v0.3.10 desktop still selects the old helper before the swap. Install a corrected app once or update through an eligible non-primary bundled Runner.
 
 ## macOS distribution order
 

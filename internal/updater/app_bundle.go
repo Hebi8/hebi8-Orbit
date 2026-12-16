@@ -11,7 +11,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // StageAppBundle verifies the extracted code before either updater hands it off for restart.
@@ -142,4 +145,48 @@ func SwapStaged(target, staged string) error {
 	}
 	_ = os.RemoveAll(bak)
 	return nil
+}
+
+// RunDesktopUpdateHelper waits for the desktop to exit, installs the staged update and relaunches it.
+func RunDesktopUpdateHelper(args []string) error {
+	if len(args) < 3 {
+		return errors.New("invalid helper arguments")
+	}
+	pid, err := strconv.Atoi(args[0])
+	if err != nil || pid <= 0 {
+		return errors.New("invalid desktop PID")
+	}
+	target, staged := args[1], args[2]
+	stageDir := filepath.Dir(staged)
+	if !strings.HasPrefix(filepath.Base(stageDir), ".h8o-desktop-") || filepath.Dir(stageDir) != filepath.Dir(target) {
+		return errors.New("invalid update staging path")
+	}
+	if runtime.GOOS != "windows" {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		name := filepath.Base(exe)
+		if !strings.HasPrefix(name, "h8o-desktop-helper-") && !strings.HasPrefix(name, "h8o-update-helper-") {
+			return errors.New("invalid desktop helper executable")
+		}
+		_ = os.Remove(exe)
+	}
+	defer os.RemoveAll(stageDir)
+	if err := waitForProcessExit(pid, 30*time.Second); err != nil {
+		return err
+	}
+	if err := SwapStaged(target, staged); err != nil {
+		return err
+	}
+	if strings.HasSuffix(target, ".app") {
+		_ = exec.Command("xattr", "-dr", "com.apple.quarantine", target).Run()
+		openArgs := []string{"-n", target}
+		if len(args) > 3 {
+			openArgs = append(openArgs, "--args")
+			openArgs = append(openArgs, args[3:]...)
+		}
+		return exec.Command("open", openArgs...).Start()
+	}
+	return exec.Command(target, args[3:]...).Start()
 }

@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -393,15 +392,23 @@ func (u *desktopUpdater) runApply(ctx context.Context, r desktopUpdateRequest) (
 	}
 
 	u.set("installing", "")
+	helperExe := exe
 	helperPattern := "h8o-update-helper-*"
-	if u.goos == "windows" {
+	helperFlag := "--update-helper"
+	switch u.goos {
+	case "darwin":
+		// Hardened Runtime binds h8o-client to its bundle. The staged Runner is signed independently.
+		helperExe = filepath.Join(staged, "Contents/Resources/bin/h8o-runner")
+		helperPattern = "h8o-desktop-helper-*"
+		helperFlag = "--desktop-update-helper"
+	case "windows":
 		helperPattern += ".exe"
 	}
-	helperPath, err := updater.CopyUpdateHelper(exe, helperPattern)
+	helperPath, err := updater.CopyUpdateHelper(helperExe, helperPattern)
 	if err != nil {
 		return err
 	}
-	args := append([]string{"--update-helper", fmt.Sprint(os.Getpid()), target, staged}, os.Args[1:]...)
+	args := append([]string{helperFlag, fmt.Sprint(os.Getpid()), target, staged}, os.Args[1:]...)
 	startHelper := u.startHelper
 	if startHelper == nil {
 		startHelper = func(p string, a []string) error { return exec.Command(p, a...).Start() }
@@ -491,41 +498,6 @@ func extractDesktopBinaryZip(data []byte, stageDir string) (string, error) {
 		return p, os.WriteFile(p, b, 0o755)
 	}
 	return "", errors.New("client binary missing")
-}
-
-func runDesktopUpdateHelper(args []string) error {
-	if len(args) < 3 {
-		return errors.New("invalid helper arguments")
-	}
-	pid, err := strconv.Atoi(args[0])
-	if err != nil || pid <= 0 {
-		return errors.New("invalid desktop PID")
-	}
-	target, staged := args[1], args[2]
-	stageDir := filepath.Dir(staged)
-	if !strings.HasPrefix(filepath.Base(stageDir), ".h8o-desktop-") || filepath.Dir(stageDir) != filepath.Dir(target) {
-		return errors.New("invalid update staging path")
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Remove(os.Args[0])
-	}
-	defer os.RemoveAll(stageDir)
-	if err := waitForProcessExit(pid, 30*time.Second); err != nil {
-		return err
-	}
-	if err := updater.SwapStaged(target, staged); err != nil {
-		return err
-	}
-	if strings.HasSuffix(target, ".app") {
-		_ = exec.Command("xattr", "-dr", "com.apple.quarantine", target).Run()
-		openArgs := []string{"-n", target}
-		if len(args) > 3 {
-			openArgs = append(openArgs, "--args")
-			openArgs = append(openArgs, args[3:]...)
-		}
-		return exec.Command("open", openArgs...).Start()
-	}
-	return exec.Command(target, args[3:]...).Start()
 }
 
 func newLocalUpdateHandler(getHubURL func() string, setupOrigin string, u *desktopUpdater) http.HandlerFunc {
