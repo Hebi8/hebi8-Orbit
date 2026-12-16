@@ -1,9 +1,28 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+function prefetchReviewShell(): Plugin {
+  return {
+    name: 'orbit-prefetch-review-shell',
+    transformIndexHtml: {
+      order: 'post',
+      handler(_html, ctx) {
+        if (!ctx.bundle) return [];
+        return Object.values(ctx.bundle)
+          .filter((item) => item.type === 'chunk' && item.name === 'ReviewOverlay')
+          .map((chunk) => ({
+            tag: 'link',
+            attrs: { rel: 'prefetch', as: 'script', crossorigin: '', href: `/${chunk.fileName}` },
+            injectTo: 'head' as const,
+          }));
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), prefetchReviewShell()],
   server: {
     port: 5173,
     proxy: {

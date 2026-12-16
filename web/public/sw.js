@@ -38,15 +38,20 @@ async function workbenchWindows() {
   return windows.filter((client) => !isPreviewURL(new URL(client.url)));
 }
 
-async function checkShell(source, paths) {
+async function checkShell(source, paths, refresh = false) {
   const cache = await caches.open(SHELL_CACHE);
-  const shell = await cache.match('/');
+  let shell = await cache.match('/');
+  let broadcast = false;
+  if (refresh) {
+    broadcast = await refreshShell(cache, shell?.clone()).catch(() => false);
+    shell = await cache.match('/');
+  }
   if (!shell) return;
   const assets = entryPaths(await shell.text());
   const version = JSON.stringify(assets);
   reported.set(source.id, JSON.stringify(paths.sort()));
   if (reported.get(source.id) !== version) {
-    source.postMessage({ type: UPDATE_MESSAGE, assets });
+    if (!broadcast) source.postMessage({ type: UPDATE_MESSAGE, assets });
     return;
   }
   const retired = await cache.match(RETIRED_ASSETS);
@@ -62,7 +67,7 @@ async function checkShell(source, paths) {
 
 self.addEventListener('message', (event) => {
   if (event.data?.type !== 'ORBIT_SHELL_CHECK' || !event.source || isPreviewURL(new URL(event.source.url))) return;
-  event.waitUntil(checkShell(event.source, event.data.assets));
+  event.waitUntil(checkShell(event.source, event.data.assets, event.data.refresh === true));
 });
 
 async function publishShell(cache, response, previous, openingClientId) {
@@ -91,6 +96,7 @@ async function publishShell(cache, response, previous, openingClientId) {
   for (const client of await workbenchWindows()) {
     client.postMessage({ type: UPDATE_MESSAGE, assets: entries });
   }
+  return true;
 }
 
 function refreshShell(cache, previous, openingClientId) {
@@ -112,13 +118,14 @@ self.addEventListener('install', (event) => {
 async function serve(request, asset, openingClientId) {
   const cache = await caches.open(SHELL_CACHE).catch(() => undefined);
   if (!cache) return { response: await fetch(request) };
-  const cached = await cache.match(asset ? request : '/');
+  const pathname = asset ? new URL(request.url).pathname : '/';
+  const cached = (await cache.match(asset ? request : '/')) ?? (asset ? await cache.match(pathname) : undefined);
   if (cached) {
     return { response: cached, update: asset ? undefined : refreshShell(cache, cached.clone(), openingClientId) };
   }
   const response = await fetch(request);
   if (asset) {
-    return { response, update: isAsset(response) && cache.put(request, response.clone()) };
+    return { response, update: isAsset(response) && cache.put(pathname, response.clone()) };
   }
   return { response, update: publishShell(cache, response.clone()) };
 }

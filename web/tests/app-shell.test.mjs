@@ -30,11 +30,11 @@ function worker() {
     location: { origin }, clients: { matchAll: async () => clients, get: opened },
   };
   runInNewContext(workerSource, { self, caches: { open: async () => cache }, fetch, URL, Response });
-  const check = (client, hash) => {
+  const check = (client, hash, refresh = false) => {
     let task;
     handlers.message({
       source: client, waitUntil: (promise) => { task = promise; },
-      data: { type: 'ORBIT_SHELL_CHECK', assets: ['/assets/app-' + hash + '.js', '/assets/' + hash + '.css'] },
+      data: { type: 'ORBIT_SHELL_CHECK', assets: ['/assets/app-' + hash + '.js', '/assets/' + hash + '.css'], refresh },
     });
     return task;
   };
@@ -176,4 +176,44 @@ test('only caches successful assets, including lazy chunks', async () => {
   await get(url).update;
   expect(await (await get(url).response).text()).toBe(origin + url);
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test('prefetched ReviewOverlay chunk is pre-cached with the shell, survives Hub upgrade before first open, and resolves ?retry= queries', async () => {
+  const htmlWithPrefetch = (hash) => `<html>
+    <script type="module" src="/assets/app-${hash}.js"></script>
+    <link rel="modulepreload" href="/assets/shared.js">
+    <link rel="prefetch" as="script" crossorigin href="/assets/ReviewOverlay-${hash}.js">
+    <link href="/assets/${hash}.css" rel="stylesheet">
+  </html>`;
+  const docWithPrefetch = (hash) => new Response(htmlWithPrefetch(hash), { headers: { 'Content-Type': 'text/html' } });
+  const { install, get, cache, fetch, clients, check } = worker();
+  fetch.mockImplementation(async (req) => String(req.url ?? req).includes('/assets/')
+    ? new Response(String(req.url ?? req))
+    : docWithPrefetch('v1'));
+
+  // 1. Cold install warms ReviewOverlay-v1.js without the user ever opening Source Review.
+  await install();
+  expect(await cache.match('/assets/ReviewOverlay-v1.js')).toBeDefined();
+
+  // 2. Hub upgrades to v2 and deletes all v1 hashes; forced refresh check stages v2 and notifies v1 window.
+  fetch.mockImplementation(async (req) => {
+    const u = String(req.url ?? req);
+    if (!u.includes('/assets/')) return docWithPrefetch('v2');
+    if (u.includes('-v1.')) return new Response('not found', { status: 404 });
+    return new Response(u);
+  });
+  await check(clients[0], 'v1', true);
+  expect(clients[0].postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'ORBIT_SHELL_UPDATED',
+    assets: ['/assets/app-v2.js', '/assets/v2.css'],
+  });
+
+  // 3. Before the v1 window reloads, opening Source Review (and ?retry= cache-busting) still hits v1 from cache!
+  expect((await get('/assets/ReviewOverlay-v1.js', { mode: 'cors' }).response).status).toBe(200);
+  expect((await get('/assets/ReviewOverlay-v1.js?retry=1797450000', { mode: 'cors' }).response).status).toBe(200);
+
+  // 4. Once the window reloads onto v2, retired v1 ReviewOverlay chunk is cleaned up while v2 stays cached.
+  await check(clients[0], 'v2');
+  expect(await cache.match('/assets/ReviewOverlay-v1.js')).toBeUndefined();
+  expect(await cache.match('/assets/ReviewOverlay-v2.js')).toBeDefined();
 });

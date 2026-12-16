@@ -1,13 +1,26 @@
 import { isPreview } from '../preview/mode';
 import { toast } from '../store/useWorkbenchStore';
 
-export function registerAppShell() {
-  if (isPreview || !['http:', 'https:'].includes(window.location.protocol) || !('serviceWorker' in navigator)) return;
-  const workers = navigator.serviceWorker;
-  const assets = [...document.querySelectorAll<HTMLScriptElement | HTMLLinkElement>('script[src], link[rel="stylesheet"][href]')]
+function currentEntryAssets(): string[] {
+  return [...document.querySelectorAll<HTMLScriptElement | HTMLLinkElement>('script[src], link[rel="stylesheet"][href]')]
     .map((el) => new URL('src' in el ? el.src : el.href))
     .filter((url) => url.origin === location.origin && url.pathname.startsWith('/assets/'))
     .map((url) => url.pathname).sort();
+}
+
+export function recheckAppShell() {
+  if (isPreview || !['http:', 'https:'].includes(window.location.protocol) || !('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.controller?.postMessage({
+    type: 'ORBIT_SHELL_CHECK',
+    assets: currentEntryAssets(),
+    refresh: true,
+  });
+}
+
+export function registerAppShell() {
+  if (isPreview || !['http:', 'https:'].includes(window.location.protocol) || !('serviceWorker' in navigator)) return;
+  const workers = navigator.serviceWorker;
+  const assets = currentEntryAssets();
   const check = (worker: ServiceWorker | null) => worker?.postMessage({ type: 'ORBIT_SHELL_CHECK', assets });
   const notified = new Set<string>();
   workers.addEventListener('message', ({ data }) => {

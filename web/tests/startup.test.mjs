@@ -209,7 +209,8 @@ test('a rejected review chunk closes only the overlay and a later open retries t
     expect(failedImport).toHaveBeenCalledTimes(1);
     expect(store.getState().review).toBeNull();
     expect(host.querySelector('.app-stage')).toBe(stage);
-    expect(host.querySelector('.toast.err').textContent).toBe('载入审阅视图失败，请检查连接或刷新页面');
+    expect(host.querySelector('.toast.err > span').textContent).toBe('载入审阅视图失败，请检查连接或刷新页面');
+    expect(host.querySelector('.toast.err .toast-act').textContent).toBe('刷新');
 
     // WebKit retains the first failed module URL even after the connection recovers.
     document.head.appendChild(preload);

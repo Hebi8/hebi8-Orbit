@@ -26,6 +26,7 @@ import {
   setStoredClientToken,
   setStoredDevToken,
 } from './lib/api';
+import { recheckAppShell } from './lib/appShell';
 import { cleanMachineName, hasUrgentSession } from './lib/format';
 import { resolveEffectiveLocalMachineId } from './lib/ide';
 import { useImeGuard } from './lib/ime';
@@ -72,7 +73,11 @@ class ReviewOverlayErrorBoundary extends Component<{ children: ReactNode }> {
 
   componentDidCatch() {
     useWorkbenchStore.getState().closeReview();
-    toast('载入审阅视图失败，请检查连接或刷新页面', 'err');
+    recheckAppShell();
+    toast('载入审阅视图失败，请检查连接或刷新页面', 'err', {
+      label: '刷新',
+      onClick: () => window.location.reload(),
+    });
   }
 
   render() {

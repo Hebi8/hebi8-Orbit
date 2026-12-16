@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest';
-import { registerAppShell } from './appShell';
+import { recheckAppShell, registerAppShell } from './appShell';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 const mode = vi.hoisted(() => ({ isPreview: false, workspaceKey: (key) => key }));
@@ -93,4 +93,18 @@ test('the first uncontrolled document checks the worker when it becomes active',
   ready.resolve({ active });
   await Promise.resolve();
   expect(active.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'ORBIT_SHELL_CHECK', assets: [] });
+});
+
+test('recheckAppShell asks the controlling worker to refresh and verify current entry assets', () => {
+  const head = document.createElement('div');
+  head.innerHTML = `<script src="/assets/app-v1.js"></script><link rel="prefetch" href="/assets/ReviewOverlay-v1.js"><link rel="stylesheet" href="/assets/v1.css">`;
+  vi.spyOn(document, 'querySelectorAll').mockImplementation((selector) => head.querySelectorAll(selector));
+  const controller = { postMessage: vi.fn() };
+  vi.stubGlobal('navigator', { serviceWorker: { controller } });
+  recheckAppShell();
+  expect(controller.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'ORBIT_SHELL_CHECK',
+    assets: ['/assets/app-v1.js', '/assets/v1.css'],
+    refresh: true,
+  });
 });
