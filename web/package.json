@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "node --experimental-strip-types --test tests/*.test.ts && vitest run --globals tests/*.test.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.ts && vitest run --globals tests/*.test.mjs src/*/*.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

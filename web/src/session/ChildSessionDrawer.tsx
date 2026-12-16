@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, Maximize2, X } from 'lucide-react';
 import type { BoardMemberCursor, BootstrapResponse, ChildTaskView, IDEScheme, InboxItemView } from '../generated/protocol';
 import { MdLinkProvider } from '../components/Md';
 import { StatusMark } from '../components/StatusMark';
-import { useMdLinkRecommendedSshHost, useTimeline } from '../hooks/queries';
+import { cachedTaskSummary, useMdLinkRecommendedSshHost, useTimeline } from '../hooks/queries';
 import { ADAPTER_LABELS } from '../lib/agentCaps';
 import { errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
@@ -20,7 +21,7 @@ import {
 import { useAnchoredPopover } from '../lib/popover';
 import { navigate, paths } from '../lib/router';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
-import { SessionConversation } from './SessionConversation';
+import { LoadingConversation, SessionConversation } from './SessionConversation';
 import { WorkerStream } from './WorkerStream';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
@@ -223,6 +224,7 @@ export function ChildSessionDrawer({
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const markTaskSeen = useWorkbenchStore((s) => s.markTaskSeen);
   const tlq = useTimeline(childTaskId);
+  const qc = useQueryClient();
   const childTl = tlq.data;
   const inboxByTask = useMemo(() => indexInboxByTask(boot.openInboxItems), [boot.openInboxItems]);
 
@@ -248,7 +250,7 @@ export function ChildSessionDrawer({
   const childTask = childTl?.task;
   const isMismatchedParent = !!childTl && childTl.task.parentTaskId !== parentTaskId;
   const childReadyWatermark =
-    childTaskId && !isMismatchedParent && (childTask || childSummary)
+    childTaskId && !tlq.isPlaceholderData && !isMismatchedParent && childTask
       ? effectiveReadyWatermark(
           { readyVersion: Math.max(childTask?.readyVersion ?? 0, childSummary?.readyVersion ?? 0) },
           inboxByTask.get(childTaskId),
@@ -339,7 +341,7 @@ export function ChildSessionDrawer({
 
   if (!childTaskId) return null;
 
-  const task = childTl?.task;
+  const task = childTl?.task ?? childSummary ?? cachedTaskSummary(qc, childTaskId, boot);
   const formalDeliveries = (childTl?.deliveries ?? []).filter((d) => !d.lateArrival);
   const codeDeliveries = (childTl?.deliveries ?? []).filter((d) => CODE_KINDS.has(d.kind));
   const formalCodeDeliveries = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind) && d.manifest.filesChanged > 0);
@@ -349,18 +351,18 @@ export function ChildSessionDrawer({
     codeDeliveries[codeDeliveries.length - 1];
 
   const openApprovals =
-    (childTl?.approvals.filter((a) => a.state === 'pending').length ?? childSummary?.openApprovalCount) || 0;
+    childTl?.approvals.filter((a) => a.state === 'pending').length ?? (task && 'openApprovalCount' in task ? task.openApprovalCount : 0);
   const mark = childSessionMark(
     {
       taskId: childTaskId,
-      state: task?.state ?? childSummary?.state ?? 'queued',
+      state: task?.state ?? 'queued',
       openApprovalCount: openApprovals,
       readyVersion: Math.max(task?.readyVersion ?? 0, childSummary?.readyVersion ?? 0),
     },
     inboxByTask.get(childTaskId),
     seenTasks,
   );
-  const title = task ? taskTitle(task) : childSummary ? taskTitle(childSummary) : childTaskId;
+  const title = task ? taskTitle(task) : childTaskId;
 
   return (
     <aside className="sub-drawer" style={{ width }} aria-label={`子会话 ${title}`}>
@@ -406,7 +408,7 @@ export function ChildSessionDrawer({
         {tlq.isLoadingError ? (
           <div className="empty">载入子会话失败：{errMsg(tlq.error)}</div>
         ) : !childTl ? (
-          <div className="empty">载入子会话…</div>
+          task ? <LoadingConversation task={task} boot={boot} inDrawer /> : <div className="empty">载入子会话…</div>
         ) : isMismatchedParent ? (
           <div className="empty" style={{ display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center', padding: 28 }}>
             <div style={{ fontWeight: 500 }}>该会话不属于当前父任务的子会话</div>
@@ -427,6 +429,7 @@ export function ChildSessionDrawer({
             key={childTaskId}
             taskId={childTaskId}
             tl={childTl}
+            displayOnly={tlq.isPlaceholderData}
             boot={boot}
             inDrawer
             siblingChildren={childrenList}

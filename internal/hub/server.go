@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1467,7 +1468,7 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		reqPath = "index.html"
 	}
 
-	if reqPath != "index.html" {
+	if reqPath != "index.html" && reqPath != "sw.js" {
 		if stat, err := fs.Stat(s.webFS, reqPath); err == nil && !stat.IsDir() {
 			if strings.HasPrefix(reqPath, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -1475,18 +1476,18 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
 			return
 		}
+		reqPath = "index.html"
 	}
 
-	// Both the entry point and SPA fallbacks must pick up the latest asset hashes.
-	data, err := fs.ReadFile(s.webFS, "index.html")
+	// Revalidate the shell and worker by content, including SPA fallback routes.
+	data, err := fs.ReadFile(s.webFS, reqPath)
 	if err != nil {
 		http.Error(w, "frontend bundle not built yet (run pnpm --dir web build)", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(data)))
+	http.ServeContent(w, r, reqPath, time.Time{}, bytes.NewReader(data))
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

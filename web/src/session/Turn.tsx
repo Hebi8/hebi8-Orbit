@@ -425,6 +425,7 @@ export function Turn({
   index,
   isLast,
   tl,
+  displayOnly = false,
   compact = false,
   childrenList,
   nativeMembers,
@@ -442,6 +443,7 @@ export function Turn({
   index: number;
   isLast: boolean;
   tl: TaskTimelineResponse;
+  displayOnly?: boolean;
   compact?: boolean;
   childrenList?: ChildTaskView[];
   nativeMembers?: BoardMemberCursor[];
@@ -458,9 +460,10 @@ export function Turn({
   const live = isAttemptLive(attempt.state);
   // Every turn loads its raw ACP events once so historical turns' final prose is NEVER hidden or folded away.
   const raw = useAttemptRaw(attempt.attemptId, { enabled: true, live });
+  const [savedProse] = useState(() => tl.events.filter((e) => e.attemptId === attempt.attemptId && e.kind === 'acp.message_batch'));
   const segs = useMemo(
-    () => buildSegments(mergeTurnSegmentEvents(raw.data, tl.events, attempt.attemptId)),
-    [raw.data, tl.events, attempt.attemptId],
+    () => buildSegments(mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId)),
+    [raw.data, savedProse, tl.events, attempt.attemptId],
   );
   const prompt = usePromptFor(attempt, tl);
   const openReview = useWorkbenchStore((s) => s.openReview);
@@ -844,7 +847,7 @@ export function Turn({
         </div>
       )}
 
-      {raw.isLoading && !raw.data ? (
+      {raw.isLoading && !raw.data && !savedProse.length ? (
         <div className="it running">
           <span className="spin" /> 载入过程…
         </div>
@@ -853,7 +856,7 @@ export function Turn({
       )}
 
       {approvals.map((ap) => (
-        <div className="it" key={ap.approvalId}>
+        <div className="it" key={ap.approvalId} inert={displayOnly}>
           <ApprovalNotice approval={ap} />
         </div>
       ))}
@@ -982,7 +985,7 @@ export function Turn({
         </div>
       )}
 
-      {isLast && taskIdle && (attempt.state === 'needs_verification' || attempt.state === 'failed' || attempt.state === 'expired') && (
+      {!displayOnly && isLast && taskIdle && (attempt.state === 'needs_verification' || attempt.state === 'failed' || attempt.state === 'expired') && (
         <RetryNotice attempt={attempt} taskId={tl.task.taskId} needsVerify={attempt.state === 'needs_verification'} />
       )}
 

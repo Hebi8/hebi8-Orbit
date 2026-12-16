@@ -1176,7 +1176,7 @@ const (
 // PinnedBridgePackages defines the exact whitelisted npm packages installed into <dataDir>/acp-adapters.
 var PinnedBridgePackages = map[Adapter]string{
 	AdapterClaude: "@agentclientprotocol/claude-agent-acp@0.112.0",
-	AdapterCodex:  "@agentclientprotocol/codex-acp@2.12.0",
+	AdapterCodex:  "@agentclientprotocol/codex-acp@2.16.0",
 }
 
 // IsActiveAttemptState reports whether st holds task/session exclusivity.

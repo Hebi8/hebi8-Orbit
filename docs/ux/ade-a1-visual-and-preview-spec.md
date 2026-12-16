@@ -23,6 +23,14 @@ The local cutoff is opt-in. Settings stores `enabled`, `timeHHMM` (23:30) and `r
 
 With saved credentials, show the last workspace snapshot while bootstrap runs. Defer the review overlay and its diff and highlighting bundles until review opens. The dial and workspace header share the median of the last three healthy Hub measurements. While online with a live socket and a healthy baseline, confirm a failure or a sample above 800ms once after 400ms. A second poor result clears the window and takes effect immediately. Per-machine latency still uses the separate 60ms threshold.
 
+### Opening and updating conversations
+
+The first visit warms the app shell. On subsequent launches, show the cached shell immediately and offer **工作台界面已更新** with a **刷新** action after the replacement is ready. Keep the current document open until the user refreshes. Preview never registers the worker or uses display snapshots.
+
+Use the saved Hebi8 task ID to load its main record and timeline in parallel. Show recent threads in Home and the sidebar while the project lists refresh. Hovering or focusing a thread or Hebi8 prefetches content older than 15 seconds. If only a summary is available, show its title, parent breadcrumb when known, status mark and the shared composer. Drafts remain editable while waiting for the timeline. Sending requires confirmed data.
+
+An approval decision immediately hides the pending notice. Confirmed archive removes the row and leaves the active page. Follow-ups clear the submitted draft and echo a temporary message without queue actions. On failure restore the affected approval or thread, and restore the submitted text and references only when the draft is still empty. A late acknowledgment preserves subsequent typing.
+
 ## Immutable media
 
 The web client reads authenticated `GET /api/v1/blobs/<sha256>`. Cache only bytes and their type under the digest path in `orbit-blobs-v1`, with memory storage if CacheStorage is unavailable. Coalesce identical requests, allow three total attempts on transient failures, and offer manual retry. Image object URLs live with their query cache entry. Full-size viewing uses an inline dialog. Downloads use an anchor with a filename. HTML stays sandboxed. The artifact viewer can hide and restore its conversation pane.

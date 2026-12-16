@@ -17,7 +17,14 @@ const PREFIX = workspaceKey('orbit.draft.v1.');
 const MAX_CHARS = 200_000;
 const MAX_ENTRIES = 100;
 const drafts = new Map<string, ComposerDraft>();
-const empty = (): ComposerDraft => ({ text: '', refIds: [] });
+const empty: ComposerDraft = { text: '', refIds: [] };
+const listeners = new Set<(key: string) => void>();
+
+function cacheDraft(key: string, draft: ComposerDraft) {
+  drafts.delete(key);
+  drafts.set(key, draft);
+  if (drafts.size > MAX_ENTRIES) drafts.delete(drafts.keys().next().value!);
+}
 
 function isKind(value: unknown): value is TaskSourceKind {
   return TaskSourceKindValues.some((kind) => kind === value);
@@ -43,7 +50,7 @@ export function restoreSourceFields(fields?: SourceFields) {
 
 function decode(raw: string): ComposerDraft {
   const { draft } = JSON.parse(raw);
-  if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.refIds)) return empty();
+  if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.refIds)) return empty;
   const result: ComposerDraft = { text: draft.text, refIds: draft.refIds.filter((id: unknown) => typeof id === 'string') };
   const f = draft.fields;
   if (f && Array.isArray(f.sources)) {
@@ -58,14 +65,23 @@ function decode(raw: string): ComposerDraft {
 }
 
 export const composerDrafts = {
+  subscribe(key: string, notify: () => void) {
+    const listener = (changed: string) => { if (changed === key) notify(); };
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  },
   get(key: string): ComposerDraft {
     const cached = drafts.get(key);
     if (cached) return cached;
     try {
       const raw = localStorage.getItem(PREFIX + key);
-      if (raw && raw.length <= MAX_CHARS) return decode(raw);
+      if (raw && raw.length <= MAX_CHARS) {
+        const draft = decode(raw);
+        cacheDraft(key, draft);
+        return draft;
+      }
     } catch { /* Storage can be disabled or contain invalid JSON. */ }
-    return empty();
+    return empty;
   },
   set(key: string, draft: ComposerDraft) {
     const f = draft.fields;
@@ -73,9 +89,8 @@ export const composerDrafts = {
       this.clear(key);
       return;
     }
-    drafts.delete(key);
-    drafts.set(key, draft);
-    if (drafts.size > MAX_ENTRIES) drafts.delete(drafts.keys().next().value!);
+    cacheDraft(key, draft);
+    for (const listener of listeners) listener(key);
     try {
       const storageKey = PREFIX + key;
       const raw = JSON.stringify({ updatedAt: Date.now(), draft });
@@ -112,5 +127,6 @@ export const composerDrafts = {
   clear(key: string) {
     drafts.delete(key);
     try { localStorage.removeItem(PREFIX + key); } catch { /* Storage disabled. */ }
+    for (const listener of listeners) listener(key);
   },
 };

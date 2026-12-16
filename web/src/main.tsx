@@ -1,8 +1,9 @@
 import { StrictMode, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import { detectAndRememberDesktopShell } from './lib/api';
+import { registerAppShell } from './lib/appShell';
 import { isPreview } from './preview/mode';
 import { applyThemeToDocument, useWorkbenchStore } from './store/useWorkbenchStore';
 import './index.css';
@@ -10,6 +11,13 @@ import './index.css';
 const { theme } = useWorkbenchStore.getState();
 applyThemeToDocument(theme);
 document.documentElement.toggleAttribute('data-desktop', detectAndRememberDesktopShell());
+
+// On an offline cold start there is no transition for the browser to announce.
+// Pause initial reads until the online event so failed retries cannot evict placeholders.
+if (!isPreview && !navigator.onLine) {
+  onlineManager.setOnline(false);
+  useWorkbenchStore.setState({ hubLatency: null });
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -48,4 +56,5 @@ if (isPreview) {
   });
 } else {
   render();
+  registerAppShell();
 }

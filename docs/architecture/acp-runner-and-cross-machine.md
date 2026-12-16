@@ -7,7 +7,7 @@
 ## 1. 薄 ACP Runner 总体架构与状态机
 
 `orbit-runner` 是一个常驻在 `hub-node`、`mac-node`（以及可选 `aux-node` / `laptop-node`）上的纯 Go 单二进制进程（`CGO_ENABLED=0`，约 **15–20 MB RSS**），遵循 **3 条克制红线**：
-- 基于 `github.com/coder/acp-go-sdk` (`v0.20.0+`) 只做合规进程通信、会话生命周期管理、统一有序 Outbox 转发、Git Checkpoint、资源探针与本机 Unix Socket 代理（供 `orbit deliver` / `orbit child` / 5 工具 `orbit mcp-serve` 调用）；
+- The Runner uses `github.com/coder/acp-go-sdk` (`v0.20.0+`) for ACP communication. It owns session lifecycles, the ordered Outbox, Git checkpoints, resource probes and the local socket proxy for `h8o deliver`, `h8o child` and `h8o mcp-serve`.
 - 不塞重型编排 MCP 工具池（保住 `agy` 20k eager 工具预算），不阉割单机原厂 `invoke_subagent` / `swarm`；
 - 本地自带持久化 SQLite Outbox（`ncruces/go-sqlite3`），断网不丢结果、重连按连续水位幂等补交。
 
@@ -169,7 +169,11 @@ stateDiagram-v2
 | **冷恢复** | `session/resume` (0 回放) → `session/load` → `session/new` | 按 `initialize` 能力探测选 `resume` 或 `load` | 同左 |
 | **配置映射** | 固定 `model` / `thought_level` / `mode` | 按 `configOptions[].category` 动态映射 | 同左 |
 | **契约注入** | `session/new._meta.antigravity.systemPrompt.append` | 首轮 prompt 前置 `<orbit_contract>` | 同左 |
-| **MCP 预算** | 仅按需注入轻量 5 工具 `orbit mcp-serve`，保住 eager 预算 | 同左，最小化工具声明 | 同左 |
+| **MCP tools** | `h8o mcp-serve` with 12 first-party delegation, board and bus tools, including lazy loading | Same tools | Same tools |
+
+The Runner matches a built-in tool against the randomized MCP server attached to that session. For an `agy` call named `call_mcp_tool`, it reads the top-level string fields `ServerName` and `ToolName` in Pascal, camel or snake case. Direct namespaced tool names retain their existing handling. A title, the static server name `orbit`, an unknown tool, or an execute, edit, move or delete kind cannot trigger this allowance. Plan and read-only sessions only auto-allow `orbit_list_children`, `orbit_read_child`, `orbit_board_read`, `bus_read` and `bus_news`.
+
+The Codex capability probe and active test read `models.availableModels[].modelId` from the single `session/new` reply before the SDK discards that field. Bracketed efforts such as `gpt-6.3-astra[persistent]` extend the advertised choices in order, preserving an explicitly empty effort list. See [bridge and CLI selection](onboarding-and-machine-setup.md).
 
 ---
 

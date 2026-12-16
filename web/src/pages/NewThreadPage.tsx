@@ -32,6 +32,7 @@ import {
   probeModes,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
+import { cachedHebi8Task } from '../hooks/queries';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
@@ -386,8 +387,8 @@ export function NewThreadPage({
       }
 
       if (m === 'pa') {
-        const main = await api.getHebi8Main();
-        await api.followup(main.task.taskId, {
+        const taskId = cachedHebi8Task(qc)?.taskId ?? (await api.getHebi8Main()).task.taskId;
+        await api.followup(taskId, {
           message: goal,
           mode: 'queue',
           machineId: selectedMachine?.machineId,
@@ -396,7 +397,7 @@ export function NewThreadPage({
           explicitFullPermission: req.explicitFullPermission,
           referencedTaskIds: refIds.length > 0 ? refIds : undefined,
         });
-        return { kind: 'pa' as const, id: main.task.taskId, pid: PA_PROJECT_ID };
+        return { kind: 'pa' as const, id: taskId, pid: PA_PROJECT_ID };
       }
 
       if (m === 'chat') {

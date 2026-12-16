@@ -44,8 +44,10 @@
 3. **无损迁移**：Schema 迁移仅做 `CREATE TABLE IF NOT EXISTS` 与 `ALTER TABLE ADD COLUMN`，升级前自动 `VACUUM INTO` 热备份 `orbit.sqlite`。若迁移时已有任务、非 `_scratch` 项目或 `≥2` 台静态机器，自动写入 `onboarding_done (reason="migrated")`，老环境升级后绝不拦截进引导页。
 4. **ACP 桥接固定版本白名单**：
    - Claude 桥接：`@agentclientprotocol/claude-agent-acp@0.112.0`
-   - Codex 桥接：`@agentclientprotocol/codex-acp@2.12.0`
+   - Codex bridge `@agentclientprotocol/codex-acp@2.16.0`
    - 装进 Orbit 自管目录 `<dataDir>/acp-adapters`（`npm install --prefix`），不做全局 `npm -g` 污染，一律直调 `exec` 不经 shell。
+
+The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Runner uses the local CLI if the managed bridge has no bundled version or the local version is at least as new. It caches the version by executable identity. Probes include effort variants from `models.availableModels` across models, preserving the default model's effort ordering and selection.
 
 ---
 

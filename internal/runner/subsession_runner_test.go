@@ -438,6 +438,13 @@ func TestSwarmTracker_NativeSubagentObservationPreservesSwarmInvariants(t *testi
 	}
 }
 
+func lazyOrbitCall(id, srv, tool string) acp.ToolCallUpdate {
+	input, _ := json.Marshal(map[string]string{"ServerName": srv, "ToolName": tool})
+	return acp.ToolCallUpdate{
+		ToolCallId: acp.ToolCallId(id), Name: acp.PatchSet("call_mcp_tool"), RawInput: acp.PatchSet(json.RawMessage(input)),
+	}
+}
+
 func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -450,7 +457,7 @@ func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 
 	drv := NewFakeAcpDriver()
 	var r *runner.Runner
-	var spawnResp, listResp acp.RequestPermissionResponse
+	var spawnResp, listResp, lazyResp acp.RequestPermissionResponse
 	var staticOrbitBlocked, nonOrbitBlocked atomic.Bool
 	var capturedSrvName atomic.Value
 
@@ -483,6 +490,12 @@ func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 				Name:       acp.PatchSet("mcp__" + srvName + "__orbit_list_children"),
 			},
 			Options: opts,
+		})
+		if err != nil {
+			return acp.PromptResponse{}, err
+		}
+		lazyResp, err = d.AskPermission(pctx, acp.RequestPermissionRequest{
+			SessionId: sid, ToolCall: lazyOrbitCall("tc_lazy_post", srvName, "orbit_board_post"), Options: opts,
 		})
 		if err != nil {
 			return acp.PromptResponse{}, err
@@ -558,6 +571,9 @@ func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 	}
 	if listResp.Outcome.Selected == nil || listResp.Outcome.Selected.OptionId != "allow" {
 		t.Fatalf("expected dynamic %s list tool to auto-allow with 'allow', got: %+v", srvName, listResp.Outcome)
+	}
+	if lazyResp.Outcome.Selected == nil || lazyResp.Outcome.Selected.OptionId != "allow" {
+		t.Fatal("auto mode did not allow the session's lazy board tool")
 	}
 	if !staticOrbitBlocked.Load() {
 		t.Fatalf("external static 'mcp_orbit_orbit_spawn_child' MUST NOT be auto-allowed")
@@ -635,7 +651,7 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 		var r *runner.Runner
 		promptReady := make(chan struct{})
 		releasePrompt := make(chan struct{})
-		var titleBlocked, bareBlocked, planSpawnBlocked, planListAllowed atomic.Bool
+		var titleBlocked, bareBlocked, planSpawnBlocked, planListAllowed, lazyReadAllowed, lazyWriteBlocked atomic.Bool
 
 		drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, _ string) (acp.PromptResponse, error) {
 			srvName := r.OrbitMCPServerNameForSession("ses_plan")
@@ -681,6 +697,16 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 			if r4.Outcome.Selected == nil {
 				planSpawnBlocked.Store(true)
 			}
+			read, _ := d.AskPermission(pctx, acp.RequestPermissionRequest{
+				SessionId: sid, ToolCall: lazyOrbitCall("tc_lazy_read", srvName, "bus_read"), Options: opts,
+			})
+			lazyReadAllowed.Store(read.Outcome.Selected != nil && read.Outcome.Selected.OptionId == "allow")
+			c5, cancel5 := context.WithTimeout(pctx, 180*time.Millisecond)
+			write, _ := d.AskPermission(c5, acp.RequestPermissionRequest{
+				SessionId: sid, ToolCall: lazyOrbitCall("tc_lazy_write", srvName, "bus_say"), Options: opts,
+			})
+			cancel5()
+			lazyWriteBlocked.Store(write.Outcome.Selected == nil)
 			close(promptReady)
 			<-releasePrompt
 			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
@@ -707,6 +733,10 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 		case <-promptReady:
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for plan prompt checks")
+		}
+
+		if !lazyReadAllowed.Load() || !lazyWriteBlocked.Load() {
+			t.Error("plan mode must allow lazy bus reads and prompt for lazy writes")
 		}
 
 		tok := r.DelegateTokenForSession("ses_plan")

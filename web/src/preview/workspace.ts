@@ -47,11 +47,12 @@ export function listDirs(machine: MachineView, value?: string): ListDirsResponse
 function agents(now: number): AgentProbe[] {
   return [
     { adapter: 'agy' as const, models: ['gemini-4-carbon', 'gemini-4-neon'] },
-    { adapter: 'codex' as const, models: ['gpt-5.5', 'gpt-5.4'] },
+    { adapter: 'codex' as const, models: ['gpt-5.5', 'gpt-5.4', 'gpt-6.3-astra'] },
     { adapter: 'claude' as const, models: ['sonnet', 'opus'] },
   ].map(({ adapter, models }) => ({
     adapter, models, state: 'ready', enabled: true, defaultModel: models[0], bridgeVersion: '1.2.0',
-    defaultEffort: 'high', efforts: ['low', 'medium', 'high'], defaultMode: 'auto',
+    defaultEffort: 'high', efforts: adapter === 'codex' ? ['low', 'medium', 'high', 'persistent'] : ['low', 'medium', 'high'],
+    defaultMode: 'auto',
     modes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }, { id: 'yolo', name: 'YOLO' }],
     commands: [{ name: 'compact', description: '压缩当前上下文' }, { name: 'review', description: '审阅当前改动' }],
     quota: { adapter, available: true, fetchedAt: now, windows: [

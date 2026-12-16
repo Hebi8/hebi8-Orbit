@@ -125,9 +125,11 @@ import {
   type LocalCoreHelperStatus,
 } from './v41';
 
-const DEV_TOKEN_KEY = workspaceKey('orbit.devToken');
-const CLIENT_TOKEN_KEY = workspaceKey('orbit.clientToken');
-const BOOT_SNAPSHOT_KEY = workspaceKey('orbit.bootSnapshot.v1');
+import { getStoredClientToken, getStoredDevToken, saveBootSnapshot } from './viewCache';
+export {
+  getStoredClientToken, getStoredDevToken, readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken,
+} from './viewCache';
+
 const DESKTOP_FLAG_KEY = workspaceKey('orbit.desktopShell');
 const DESKTOP_HELPER_PORT_KEY = workspaceKey('orbit.desktopHelperPort');
 
@@ -207,68 +209,6 @@ export function openDesktopSetup(target?: { origin?: string; hostName?: string; 
   if (target?.discoveryId) q.set('discoveryId', target.discoveryId);
   const qs = q.toString();
   window.location.href = qs ? `orbit-desktop://setup?${qs}` : 'orbit-desktop://setup';
-}
-
-export function getStoredDevToken(): string {
-  try {
-    return localStorage.getItem(DEV_TOKEN_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-export function getStoredClientToken(): string {
-  try {
-    return localStorage.getItem(CLIENT_TOKEN_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-export function setStoredDevToken(token: string) {
-  try {
-    const trimmed = token.trim();
-    if (trimmed) localStorage.setItem(DEV_TOKEN_KEY, trimmed);
-    else localStorage.removeItem(DEV_TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function setStoredClientToken(token: string) {
-  try {
-    const trimmed = token.trim();
-    if (trimmed) localStorage.setItem(CLIENT_TOKEN_KEY, trimmed);
-    else {
-      localStorage.removeItem(CLIENT_TOKEN_KEY);
-      saveBootSnapshot(null);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function readBootSnapshot(): BootstrapResponse | undefined {
-  if (isPreview || !(getStoredClientToken() || getStoredDevToken())) return;
-  try {
-    const raw = localStorage.getItem(BOOT_SNAPSHOT_KEY);
-    if (!raw) return;
-    const boot = JSON.parse(raw) as BootstrapResponse;
-    if (Array.isArray(boot.machines) && Array.isArray(boot.projects) &&
-        Array.isArray(boot.activeTasks) && Array.isArray(boot.openInboxItems)) return boot;
-  } catch {
-    // A missing or unreadable display cache must not block startup.
-  }
-}
-
-export function saveBootSnapshot(boot: BootstrapResponse | null) {
-  if (isPreview) return;
-  try {
-    if (boot) localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(boot));
-    else localStorage.removeItem(BOOT_SNAPSHOT_KEY);
-  } catch {
-    // Storage can be unavailable or full in a WebView.
-  }
 }
 
 export class ApiError extends Error {

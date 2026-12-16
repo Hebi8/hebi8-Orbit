@@ -7,13 +7,14 @@ import { CardIcon } from '../components/Icons';
 import { IdeOpenButton } from '../components/IdeOpenButton';
 import { PageHeader, type PageHeaderCrumb } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
-import { useBoard, useTaskChildren, useTimeline } from '../hooks/queries';
+import { cachedTaskSummary, useBoard, useTaskChildren, useTimeline } from '../hooks/queries';
 import { ApiError, api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import {
   PA_PROJECT_ID,
   SCRATCH_PROJECT_ID,
   artifactShortLabel,
+  childSessionMark,
   collectParentSeenEntries,
   effectiveReadyWatermark,
   indexInboxByTask,
@@ -31,7 +32,7 @@ import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore
 import { BoardPanel } from './BoardPanel';
 import { ChildSessionDrawer } from './ChildSessionDrawer';
 import { RightCard } from './RightCard';
-import { SessionConversation } from './SessionConversation';
+import { LoadingConversation, SessionConversation } from './SessionConversation';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 const EMPTY_CHILDREN: ChildTaskView[] = [];
@@ -135,6 +136,7 @@ export function SessionPage({
   const tlq = useTimeline(taskId);
   const tl = tlq.data;
   const task = tl?.task;
+  const summary = !tl ? cachedTaskSummary(qc, taskId, boot) : undefined;
   const project = boot.projects.find((p) => p.projectId === task?.projectId);
   const isScratch = task?.projectId === SCRATCH_PROJECT_ID;
   const isPA = task?.projectId === PA_PROJECT_ID;
@@ -178,7 +180,7 @@ export function SessionPage({
   drawerWidthRef.current = drawerWidth;
 
   const parentSummary = tl?.parentSummary;
-  const parentTaskId = parentSummary?.taskId || task?.parentTaskId || '';
+  const parentTaskId = parentSummary?.taskId || task?.parentTaskId || summary?.parentTaskId || '';
   const isChildSession = !!parentTaskId;
 
   const members = tl?.boardMembers ?? [];
@@ -223,10 +225,10 @@ export function SessionPage({
   }, [taskId, setMobileDock]);
 
   useEffect(() => {
-    if (upgradedChildId && worker) {
+    if (!tlq.isPlaceholderData && upgradedChildId && worker) {
       replaceHash(paths.session(taskId, undefined, upgradedChildId));
     }
-  }, [upgradedChildId, worker, taskId]);
+  }, [upgradedChildId, worker, taskId, tlq.isPlaceholderData]);
 
   useEffect(() => {
     if (effectiveWorker) setBoardOpen(true);
@@ -366,7 +368,7 @@ export function SessionPage({
   }, [artMenuOpen, moreMenuOpen]);
 
   const seenEntries = useMemo(() => {
-    if (!task) return [];
+    if (!task || tlq.isPlaceholderData) return [];
     if (isChildSession) {
       const wm = effectiveReadyWatermark(task, inboxByTask.get(task.taskId));
       return wm > 0 ? [{ taskId: task.taskId, watermark: wm }] : [];
@@ -392,7 +394,7 @@ export function SessionPage({
       }
     }
     return collectParentSeenEntries(task, [...byId.values()], inboxByTask);
-  }, [task, isChildSession, isPA, childrenList, boot.activeTasks, inboxByTask]);
+  }, [task, tlq.isPlaceholderData, isChildSession, isPA, childrenList, boot.activeTasks, inboxByTask]);
 
   const seenSyncSig = useMemo(
     () => seenEntries.map((e) => `${e.taskId}:${e.watermark}`).join(','),
@@ -436,6 +438,26 @@ export function SessionPage({
     );
   }
   if (!tl || !task) {
+    if (summary) {
+      const parent = parentTaskId && cachedTaskSummary(qc, parentTaskId, boot);
+      const breadcrumb: PageHeaderCrumb[] = [];
+      if (parentTaskId) breadcrumb.push({
+        label: parent ? taskTitle(parent) : parentTaskId,
+        onClick: () => navigate(paths.session(parentTaskId)),
+      });
+      breadcrumb.push({ label: taskTitle(summary), title: summary.goal });
+      const inbox = inboxByTask.get(taskId);
+      const mark = 'openApprovalCount' in summary
+        ? childSessionMark(summary, inbox, seenTasks) : sessionMark(summary, inbox, seenTasks);
+      return (
+        <main className="main">
+          <PageHeader breadcrumb={breadcrumb} titleTrail={<StatusMark mark={mark} />} />
+          <div className="sess"><div className="session-main-col">
+            <LoadingConversation task={summary} boot={boot} />
+          </div></div>
+        </main>
+      );
+    }
     return (
       <main className="main">
         <PageHeader>
@@ -771,7 +793,7 @@ export function SessionPage({
             >
               <CardIcon />
             </button>
-            {!effectiveWorker && !resting && (
+            {!effectiveWorker && !resting && !tlq.isPlaceholderData && (
               <div className="relpos" ref={moreMenuRef}>
                 <button
                   type="button"
@@ -863,7 +885,7 @@ export function SessionPage({
         <div className="sess-archived-bar">
           <WorkbenchIcon name="Archive" size={13} className="muted" />
           <span>已归档会话{task.archivedAt ? ` · ${relTime(task.archivedAt)}` : ''}</span>
-          <div className="sess-archived-acts" inert={resting}>
+          <div className="sess-archived-acts" inert={resting || tlq.isPlaceholderData}>
             <button
               type="button"
               className="btn ghost sm"
@@ -909,6 +931,7 @@ export function SessionPage({
           <SessionConversation
             taskId={taskId}
             tl={tl}
+            displayOnly={tlq.isPlaceholderData}
             boot={boot}
             worker={effectiveWorker}
             drilledMember={drilledMember}

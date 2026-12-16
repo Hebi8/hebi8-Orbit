@@ -290,7 +290,7 @@ func (t *rpcPermTracker) closeAll(err error) {
 
 type observedReadCloser struct {
 	underlying io.ReadCloser
-	tracker    *rpcPermTracker
+	observe    func([]byte)
 	buf        []byte
 }
 
@@ -304,7 +304,7 @@ func (r *observedReadCloser) Read(p []byte) (int, error) {
 				break
 			}
 			line := r.buf[:idx]
-			r.tracker.observeInboundLine(line)
+			r.observe(line)
 			r.buf = r.buf[idx+1:]
 		}
 	}
@@ -392,6 +392,7 @@ type AgyAcpDriver struct {
 	cfg               AgyDriverConfig
 	managedByAgentMgr bool
 	launchSig         string
+	observeProbeLine  func([]byte)
 
 	mu             sync.Mutex
 	cmd            *exec.Cmd
@@ -524,7 +525,14 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 
 	tracker := newRPCPermTracker()
 	stdin := &observedWriteCloser{underlying: rawStdin, tracker: tracker}
-	stdout := &observedReadCloser{underlying: rawStdout, tracker: tracker}
+	observe := tracker.observeInboundLine
+	if d.observeProbeLine != nil {
+		observe = func(line []byte) {
+			tracker.observeInboundLine(line)
+			d.observeProbeLine(line)
+		}
+	}
+	stdout := &observedReadCloser{underlying: rawStdout, observe: observe}
 
 	d.permTracker = tracker
 	bridge := &acpClientBridge{driver: d}

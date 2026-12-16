@@ -155,6 +155,8 @@ export function effortLabel(v: string): string {
       return 'High';
     case 'xhigh':
       return 'XHigh';
+    case 'persistent':
+      return 'Persistent';
     case 'max':
       return 'Max';
     case 'ultra':

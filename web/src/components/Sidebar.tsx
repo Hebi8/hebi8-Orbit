@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type {
@@ -11,7 +11,7 @@ import type {
   ProjectView,
   TaskSummary,
 } from '../generated/protocol';
-import { useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
+import { prefetchHebi8, prefetchTimeline, useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import {
   SCRATCH_PROJECT_ID,
@@ -28,6 +28,7 @@ import {
 } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { navigate, paths, type Route } from '../lib/router';
+import { saveProjectTasks } from '../lib/viewCache';
 import { resolveHebi8NavMark } from '../lib/v41';
 import { useResting, selectOrbitPhase, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { BrandMark, BrandWordmark, CaretIcon, DirectLocalIcon, PAIcon } from './Icons';
@@ -44,6 +45,39 @@ function watchMobileWidth(notify: () => void) {
 
 function mainThreads(tasks: TaskSummary[]): TaskSummary[] {
   return tasks.filter((t) => !t.parentTaskId).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function removeArchivedTask(qc: QueryClient, task: TaskSummary) {
+  const projectKey = ['project-tasks', task.projectId];
+  for (const queryKey of [projectKey, ['all-tasks'], ['bootstrap']]) {
+    void qc.cancelQueries({ queryKey, predicate: (q) => q.state.data !== undefined });
+  }
+  const lists = [projectKey, ['all-tasks']].flatMap((queryKey) => qc.getQueriesData<TaskSummary[]>({ queryKey }));
+  const boot = qc.getQueryData<BootstrapResponse>(['bootstrap']);
+  const keep = (row: { taskId?: string }) => row.taskId !== task.taskId;
+  for (const [key, list] of lists) {
+    if (list?.some((t) => !keep(t))) qc.setQueryData(key, list.filter(keep));
+  }
+  if (boot) qc.setQueryData(['bootstrap'], {
+    ...boot, activeTasks: boot.activeTasks.filter(keep), openInboxItems: boot.openInboxItems.filter(keep),
+  });
+  return () => {
+    // Restore only the removed rows, preserving other in-flight archives.
+    function restore<T extends { taskId?: string }>(current: T[], before: T[]) {
+      if (current.some((row) => !keep(row))) return current;
+      const restored = current.slice();
+      before.forEach((row, i) => { if (!keep(row)) restored.splice(i, 0, row); });
+      return restored;
+    }
+    for (const [key, list] of lists) {
+      if (list?.some((t) => !keep(t))) qc.setQueryData<TaskSummary[]>(key, (current) => current && restore(current, list));
+    }
+    if (boot) qc.setQueryData<BootstrapResponse>(['bootstrap'], (current) => current && ({
+      ...current,
+      activeTasks: restore(current.activeTasks, boot.activeTasks),
+      openInboxItems: restore(current.openInboxItems, boot.openInboxItems),
+    }));
+  };
 }
 
 function SidebarChildTree({
@@ -64,6 +98,7 @@ function SidebarChildTree({
   activeChildDrawerId: string;
 }) {
   const q = useTaskChildren(parentTaskId, true);
+  const qc = useQueryClient();
   const items = useMemo(() => {
     const fetched = q.data?.children ?? [];
     if (fetched.length > 0) return fetched;
@@ -110,6 +145,8 @@ function SidebarChildTree({
           <button
             type="button"
             key={child.taskId}
+            onPointerEnter={() => prefetchTimeline(qc, child.taskId)}
+            onFocus={() => prefetchTimeline(qc, child.taskId)}
             className={`th-child ${isCurrent ? 'on' : ''} ${!mark ? 'resting' : ''}`}
             onClick={() => navigate(paths.session(child.taskId))}
             title={tooltip}
@@ -161,6 +198,7 @@ function SidebarThreadItem({
   onConfirmArchive: () => void;
 }) {
   const resting = useResting();
+  const qc = useQueryClient();
   const hasChildren = childCount > 0;
   // Conditional status bleed-through (v4 invariant):
   // Collapsed -> rollup children onto parent row; Expanded -> parent shows its own status only.
@@ -190,6 +228,8 @@ function SidebarThreadItem({
         <button
           type="button"
           className={`th ${active ? 'on' : ''} ${!displayedMark ? 'resting' : ''}`}
+          onPointerEnter={() => prefetchTimeline(qc, task.taskId)}
+          onFocus={() => prefetchTimeline(qc, task.taskId)}
           onClick={() => navigate(paths.session(task.taskId))}
           title={hint ? `${taskTitle(task)} · ${hint}` : taskTitle(task)}
         >
@@ -332,6 +372,7 @@ export function Sidebar({
 }) {
   const qc = useQueryClient();
   const [armArchiveTaskId, setArmArchiveTaskId] = useState<string | null>(null);
+  const [archiving, setArchiving] = useState<string[]>([]);
   const expanded = useWorkbenchStore((s) => s.expandedProjects);
   const setExpanded = useWorkbenchStore((s) => s.setProjectExpanded);
   const expandedParents = useWorkbenchStore((s) => s.expandedParents);
@@ -386,6 +427,12 @@ export function Sidebar({
 
   const fetchList = [...projects.filter(isOpen), ...(scratch ? [scratch] : [])];
   const tasksByProject = useManyProjectTasks(fetchList);
+  // Placeholders have no QueryClient entry to patch while the first list is in flight.
+  if (archiving.length) {
+    for (const id of Object.keys(tasksByProject)) {
+      tasksByProject[id] = tasksByProject[id].filter((t) => !archiving.includes(t.taskId));
+    }
+  }
   const scratchThreads = scratch ? mainThreads(tasksByProject[scratch.projectId] ?? []) : [];
   const inboxByTask = useMemo(() => indexInboxByTask(boot.openInboxItems), [boot.openInboxItems]);
   const activeTaskId = route.name === 'session' ? route.taskId : '';
@@ -417,7 +464,7 @@ export function Sidebar({
   // Expand stability invariant (v4):
   // Opening a full child-session page auto-expands its parent branch (persisted in store);
   // switching to any other session NEVER auto-collapses an expanded branch.
-  const activeSessionTl = useTimeline(route.name === 'session' ? route.taskId : undefined);
+  const activeSessionTl = useTimeline(route.name === 'session' ? route.taskId : undefined, false);
   const localViewingParentId = activeTaskId
     ? allKnownTasks.find((t) => t.taskId === activeTaskId)?.parentTaskId ?? ''
     : '';
@@ -448,12 +495,17 @@ export function Sidebar({
 
   const handleArchiveTask = async (t: TaskSummary) => {
     setArmArchiveTaskId(null);
+    setArchiving((ids) => [...ids, t.taskId]);
+    const rollback = removeArchivedTask(qc, t);
+    const previous = window.location.hash;
+    const target = isVirtualProject(t.projectId) ? paths.home() : paths.project(t.projectId);
+    if (activeTaskId === t.taskId) navigate(target);
     try {
       await api.archiveTask(t.taskId);
+      const remaining = qc.getQueryData<TaskSummary[]>(['project-tasks', t.projectId]);
+      if (remaining) saveProjectTasks(t.projectId, remaining);
       invalidateTasks(t.projectId);
-      if (activeTaskId === t.taskId) {
-        navigate(isVirtualProject(t.projectId) ? paths.home() : paths.project(t.projectId));
-      }
+      void qc.invalidateQueries({ queryKey: ['task-timeline', t.taskId] });
       toast(`已归档「${taskTitle(t)}」`, 'info', {
         label: '撤销',
         onClick: () => {
@@ -461,13 +513,18 @@ export function Sidebar({
             .unarchiveTask(t.taskId)
             .then(() => {
               invalidateTasks(t.projectId);
+              void qc.invalidateQueries({ queryKey: ['task-timeline', t.taskId] });
               toast(`已恢复「${taskTitle(t)}」`);
             })
             .catch((e) => toast(errMsg(e), 'err'));
         },
       });
     } catch (e) {
+      rollback();
+      if (activeTaskId === t.taskId && window.location.hash === target) navigate(previous);
       toast(errMsg(e), 'err');
+    } finally {
+      setArchiving((ids) => ids.filter((id) => id !== t.taskId));
     }
   };
 
@@ -492,7 +549,8 @@ export function Sidebar({
             <LayoutGrid size={14} strokeWidth={1.6} />
             总览
           </button>
-          <button type="button" className={`qi ${route.name === 'pa' ? 'on' : ''}`} onClick={() => navigate(paths.hebi8())}>
+          <button type="button" className={`qi ${route.name === 'pa' ? 'on' : ''}`} onClick={() => navigate(paths.hebi8())}
+            onPointerEnter={() => prefetchHebi8(qc)} onFocus={() => prefetchHebi8(qc)}>
             <PAIcon />
             <span>Hebi8</span>
             <StatusMark mark={hebi8Mark} reserveSlot />

@@ -10,6 +10,7 @@ import { useResting, toast } from '../store/useWorkbenchStore';
 export function QueueBubbles({
   taskId,
   items,
+  displayOnly = false,
   busy,
   editingId,
   onEdit,
@@ -18,6 +19,7 @@ export function QueueBubbles({
 }: {
   taskId: string;
   items: PendingInput[];
+  displayOnly?: boolean;
   busy: boolean;
   editingId: string | null;
   onEdit: (item: PendingInput) => void;
@@ -50,11 +52,12 @@ export function QueueBubbles({
   });
 
   if (items.length === 0) return null;
-  const multi = items.length >= 2;
+  const multi = items.length >= 2 && !items.some((item) => item.inputId.startsWith('optimistic-'));
 
   return (
     <div className="queue it" aria-label="待发送消息">
       {items.map((it, i) => {
+        const sending = it.inputId.startsWith('optimistic-');
         const delegatedFromId =
           typeof it.payload?.delegatedFromTaskId === 'string' ? it.payload.delegatedFromTaskId : '';
         const senderTitle = delegatedFromId
@@ -87,8 +90,8 @@ export function QueueBubbles({
             ) : null}
             <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
             <div className="qb-foot">
-              <span className="qb-note">下一轮发出</span>
-              <div className="qacts" inert={resting}>
+              <span className="qb-note">{sending ? '发送中…' : '下一轮发出'}</span>
+              {!sending && !displayOnly && <div className="qacts" inert={resting}>
                 <button
                   type="button"
                   className="qa steer"
@@ -140,7 +143,7 @@ export function QueueBubbles({
                 >
                   <Undo2 size={12} strokeWidth={1.6} /> 撤回
                 </button>
-              </div>
+              </div>}
             </div>
           </div>
         );

@@ -32,11 +32,14 @@ function Session({ id, live, hebi8 }) {
 }
 
 test.each([
-  ['主会话切走再切回', 'main', false, false],
-  ['子会话抽屉切走后整页点入', 'child', false, false],
-  ['Hebi8 后台完成后点入', 'pa', true, false],
-  ['WS 断线重连后切回', 'reconnect', false, true],
-])('%s', async (_description, id, finished, reconnect) => {
+  ['main', false, false, false],
+  ['child', false, false, false],
+  ['pa', false, true, false],
+  ['reconnect', false, false, true],
+  ['live', true, false, false],
+])('reopens %s from the contiguous HTTP cursor only when needed', async (id, live, finished, reconnect) => {
+  vi.useFakeTimers();
+  const tick = (ms) => act(async () => vi.advanceTimersByTimeAsync(ms));
   const sockets = [];
   class Socket {
     static OPEN = 1;
@@ -60,39 +63,56 @@ test.each([
   const timeline = vi.spyOn(api, 'getTaskTimeline').mockResolvedValue({ attempts: [] });
   vi.spyOn(api, 'getHebi8Main').mockResolvedValue({});
   try {
-    await draw(id, finished || reconnect);
-    sockets[0].onopen();
-    sockets[0].frame({ type: 'replay_end' });
-    await vi.waitFor(() => expect(client.getQueryData(['attempt-raw', id])).toHaveLength(1));
+    await draw(id, live);
+    await act(async () => {
+      sockets[0].onopen();
+      sockets[0].frame({ type: 'replay_end' });
+    });
+    await tick(1);
+    expect(client.getQueryData(['attempt-raw', id])).toHaveLength(1);
     await draw(undefined, false);
     const sync = getAttemptRawSyncController(client);
-    expect(sync.isCaughtUp(id)).toBe(false);
-    // Simulate an already fresh inactive cache to independently verify event/reconnect invalidation.
-    sync.getState(id).caughtUp = true;
+    expect(sync.isSettled(id)).toBe(!live);
     records.push({ seq: 2, payload: { text: 'reply' } });
     if (finished) {
       sockets[0].frame({ type: 'event', event: { seq: 3, taskId: id, attemptId: id, kind: 'attempt.finished' } });
-      expect(sync.isCaughtUp(id)).toBe(false);
+      expect(sync.isSettled(id)).toBe(false);
       expect(attemptWatchRegistry.getIds()).not.toContain(id);
     }
     if (reconnect) {
-      attemptWatchRegistry.forget(id); // dormant, outside the recent watch set
+      attemptWatchRegistry.forget(id); // Dormant, outside the recent watch set.
       sockets[0].onclose();
-      await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 2500 });
+      await tick(1000);
+      expect(sockets).toHaveLength(2);
       sockets[1].onopen();
       sockets[1].frame({ type: 'replay_end', replayHeadSeq: 3 });
-      expect(sync.isCaughtUp(id)).toBe(false);
+      expect(sync.isSettled(id)).toBe(false);
     }
     expect(load).toHaveBeenCalledTimes(1);
     await draw(id, false);
-    await vi.waitFor(() => expect(host.textContent).toBe('first reply'));
-    expect(load.mock.calls.map((args) => args[1])).toEqual([0, 1]);
-    expect(timeline).toHaveBeenCalledTimes(2);
+    await tick(125);
+    const catchup = finished || reconnect || live;
+    expect(host.textContent).toBe(catchup ? 'first reply' : 'first');
+    expect(load.mock.calls.map((args) => args[1])).toEqual(catchup ? [0, 1] : [0]);
+    expect(timeline).toHaveBeenCalledTimes(finished ? 2 : 1);
+    expect(sync.isSettled(id)).toBe(true);
+    await draw(undefined, false);
+    await draw(id, false);
+    await tick(125);
+    expect(load).toHaveBeenCalledTimes(catchup ? 2 : 1);
+    await draw(undefined, false);
+    client.removeQueries({ queryKey: ['attempt-raw', id] });
+    expect(sync.isSettled(id)).toBe(false);
+    await draw(id, false);
+    await tick(1);
+    expect(load.mock.calls.at(-1)[1]).toBe(0);
+    expect(host.textContent).toBe('first reply');
   } finally {
     await act(async () => root.unmount());
     client.clear();
     attemptWatchRegistry.forget(id);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   }
 });

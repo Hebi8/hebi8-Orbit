@@ -1,11 +1,17 @@
-import { createContext, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import type { BootstrapResponse, BusBackplaneResponse, MachineView, ProjectView, TaskSummary } from '../generated/protocol';
+import type {
+  BootstrapResponse, BusBackplaneResponse, ChildTaskView, Hebi8MainResponse, ListChildrenResponse,
+  MachineView, ProjectView, TaskSummary,
+} from '../generated/protocol';
 import {
   api, ApiError, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
   readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken,
 } from '../lib/api';
 import { isPreview, workspaceKey } from '../preview/mode';
+import {
+  readHebi8Main, readProjectTasks, readTimeline, saveHebi8Main, saveProjectTasks, watchTimeline,
+} from '../lib/viewCache';
 import { pipelineMark } from '../lib/bus';
 import {
   attemptWatchRegistry,
@@ -297,15 +303,24 @@ export function useGlobalArtifacts(enabled = true) {
   });
 }
 
+async function loadProjectTasks(projectId: string) {
+  const tasks = await api.listProjectTasks(projectId);
+  saveProjectTasks(projectId, tasks);
+  return tasks;
+}
+
 export function useProjectTasks(
   projectId: string | undefined,
   enabled = true,
   archived: 'active' | 'only' | 'all' = 'active',
 ) {
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
   return useQuery({
-    queryKey: ['project-tasks', projectId, archived],
-    queryFn: () => api.listProjectTasks(projectId!, archived),
+    queryKey: archived === 'active' ? ['project-tasks', projectId] : ['project-tasks', projectId, archived],
+    queryFn: () => archived === 'active' ? loadProjectTasks(projectId!) : api.listProjectTasks(projectId!, archived),
     enabled: !!projectId && enabled,
+    staleTime: wsStatus === 'live' ? 30_000 : 10_000,
+    placeholderData: () => enabled && projectId && archived === 'active' ? readProjectTasks()[projectId] : undefined,
   });
 }
 
@@ -368,11 +383,15 @@ export function useProjectSuggestions(projectId: string | undefined, enabled = t
 
 /** Fetches task lists for many projects at once (sidebar tree, ⌘K search, "全部" session filter). */
 export function useManyProjectTasks(projects: ProjectView[], enabled = true) {
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
+  const snapshots = useMemo(() => enabled ? readProjectTasks() : {}, [enabled]);
   const results = useQueries({
     queries: projects.map((p) => ({
       queryKey: ['project-tasks', p.projectId],
-      queryFn: () => api.listProjectTasks(p.projectId),
+      queryFn: () => loadProjectTasks(p.projectId),
       enabled,
+      staleTime: wsStatus === 'live' ? 30_000 : 10_000,
+      placeholderData: snapshots[p.projectId],
     })),
   });
   const byProject: Record<string, TaskSummary[]> = {};
@@ -382,16 +401,49 @@ export function useManyProjectTasks(projects: ProjectView[], enabled = true) {
   return byProject;
 }
 
-export function useTimeline(taskId: string | undefined) {
-  return useQuery({
-    queryKey: ['task-timeline', taskId],
-    queryFn: () => api.getTaskTimeline(taskId!),
-    staleTime: 0,
-    enabled: !!taskId,
+export function cachedTaskSummary(qc: QueryClient, taskId: string, boot: BootstrapResponse): TaskSummary | ChildTaskView | undefined {
+  for (const prefix of ['project-tasks', 'all-tasks']) {
+    for (const [, tasks] of qc.getQueriesData<TaskSummary[]>({ queryKey: [prefix] })) {
+      const task = tasks?.find((t) => t.taskId === taskId);
+      if (task) return task;
+    }
+  }
+  const active = (qc.getQueryData<BootstrapResponse>(['bootstrap']) ?? boot).activeTasks.find((t) => t.taskId === taskId);
+  if (active) return active;
+  for (const [, data] of qc.getQueriesData<ListChildrenResponse>({ queryKey: ['task-children'] })) {
+    const child = data?.children.find((t) => t.taskId === taskId);
+    if (child) return child;
+  }
+  // Observer placeholders are not in the QueryClient cache.
+  return Object.values(readProjectTasks()).flat().find((t) => t.taskId === taskId);
+}
+
+export function prefetchTimeline(qc: QueryClient, taskId: string) {
+  if (isPreview) return;
+  void qc.prefetchQuery({
+    queryKey: ['task-timeline', taskId], queryFn: () => api.getTaskTimeline(taskId), staleTime: 15_000,
   });
 }
 
+export function useTimeline(taskId: string | undefined, remember = true) {
+  const qc = useQueryClient();
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
+  const query = useQuery({
+    queryKey: ['task-timeline', taskId],
+    queryFn: () => api.getTaskTimeline(taskId!),
+    placeholderData: useCallback(() => taskId ? readTimeline(taskId) : undefined, [taskId]),
+    staleTime: wsStatus === 'live' ? 30_000 : 0,
+    enabled: !!taskId,
+  });
+  // Only actual views promote an entry in the LRU, never a hover prefetch.
+  useEffect(() => {
+    if (remember && query.data && !query.isPlaceholderData) return watchTimeline(qc, query.data);
+  }, [qc, query.data, query.isPlaceholderData, remember]);
+  return query;
+}
+
 export function useTaskChildren(taskId: string | undefined, enabled = true, includeArchived = false) {
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
   return useQuery({
     queryKey: ['task-children', taskId, includeArchived ? 'all' : 'active'],
     queryFn: () => api.listChildren(taskId!, includeArchived),
@@ -407,7 +459,7 @@ export function useTaskChildren(taskId: string | undefined, enabled = true, incl
           c.state === 'waiting_resource' ||
           c.openApprovalCount > 0,
       );
-      return hasLive ? 4_000 : false;
+      return hasLive && wsStatus !== 'live' ? 4_000 : false;
     },
   });
 }
@@ -459,12 +511,31 @@ export function usePAThread(threadId: string | undefined) {
   });
 }
 
+async function loadHebi8Main() {
+  const main = await api.getHebi8Main();
+  saveHebi8Main(main);
+  return main;
+}
+
+export function cachedHebi8Task(qc: QueryClient) {
+  return qc.getQueryData<Hebi8MainResponse>(['hebi8-main'])?.task ?? readHebi8Main()?.task;
+}
+
+export function prefetchHebi8(qc: QueryClient) {
+  if (isPreview) return;
+  const taskId = cachedHebi8Task(qc)?.taskId;
+  void qc.prefetchQuery({ queryKey: ['hebi8-main'], queryFn: loadHebi8Main, staleTime: 15_000 });
+  if (taskId) prefetchTimeline(qc, taskId);
+}
+
 export function useHebi8Main(enabled = true) {
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
   return useQuery({
     queryKey: ['hebi8-main'],
-    queryFn: api.getHebi8Main,
+    queryFn: loadHebi8Main,
     enabled,
-    staleTime: 0,
+    placeholderData: enabled ? readHebi8Main : undefined,
+    staleTime: wsStatus === 'live' ? 30_000 : 0,
   });
 }
 
@@ -524,16 +595,22 @@ export function useAttemptRaw(attemptId: string | undefined, opts: { enabled: bo
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
   const watching = !!attemptId && opts.enabled && opts.live;
   const boundSync = getBoundAttemptRawSync(qc);
+  const settled = !opts.live && boundSync.controller.isSettled(attemptId);
+  const lastLive = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (!attemptId || !opts.enabled) return;
     const release = watching ? attemptWatchRegistry.retain(attemptId) : undefined;
-    if (!watching) attemptWatchRegistry.forget(attemptId);
+    if (!watching) {
+      attemptWatchRegistry.forget(attemptId);
+      if (lastLive.current === attemptId) scheduleAttemptRawCatchup(qc, attemptId);
+    }
+    lastLive.current = watching ? attemptId : undefined;
     return () => {
       release?.();
-      boundSync.controller.markNeedsCatchup(attemptId);
+      if (watching) boundSync.controller.markNeedsCatchup(attemptId);
     };
-  }, [attemptId, opts.enabled, watching, boundSync]);
+  }, [attemptId, opts.enabled, watching, boundSync, qc]);
 
   return useQuery({
     enabled: !!attemptId && opts.enabled,
@@ -549,8 +626,7 @@ export function useAttemptRaw(attemptId: string | undefined, opts: { enabled: bo
       }
       return res.merged;
     },
-    // An observer changing keys must refresh even a nonempty, recently completed turn.
-    staleTime: 0,
-    refetchOnMount: 'always',
+    staleTime: settled ? Infinity : 0,
+    refetchOnMount: settled ? false : 'always',
   });
 }

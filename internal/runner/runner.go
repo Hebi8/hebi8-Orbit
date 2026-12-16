@@ -6061,11 +6061,11 @@ func isReadOnlyOrbitMCPTool(canonical string) bool {
 		canonical == "bus_news"
 }
 
-// matchOrbitBuiltinMCPTool recognizes ONLY Orbit's 5 first-party stdio MCP delegation tools
+// matchOrbitBuiltinMCPTool recognizes only Orbit's first-party stdio MCP tools
 // exposed by `h8o mcp-serve` under the session's randomized per-session server name
 // (e.g. "orbit7c4e91a2", across agy/claude/codex naming conventions).
 // Strictly inspects structured ToolCall.Name (never Title), requires the exact per-session
-// server namespace prefix (rejecting static "orbit" or foreign server names), and excludes
+// server namespace (rejecting static "orbit" or foreign server names), and excludes
 // execute/edit/delete/move tool kinds.
 func matchOrbitBuiltinMCPTool(req acp.RequestPermissionRequest, serverName string) (string, bool) {
 	srv := strings.ToLower(strings.TrimSpace(serverName))
@@ -6087,6 +6087,33 @@ func matchOrbitBuiltinMCPTool(req acp.RequestPermissionRequest, serverName strin
 		return "", false
 	}
 	lower := strings.ToLower(raw)
+	if lower == "call_mcp_tool" {
+		input, ok := req.ToolCall.RawInput.Value()
+		var fields map[string]json.RawMessage
+		if !ok || json.Unmarshal(input, &fields) != nil {
+			return "", false
+		}
+		field := func(keys ...string) string {
+			var value string
+			for _, k := range keys {
+				if v, present := fields[k]; present {
+					if value != "" || json.Unmarshal(v, &value) != nil {
+						return ""
+					}
+					value = strings.ToLower(strings.TrimSpace(value))
+					if value == "" {
+						return ""
+					}
+				}
+			}
+			return value
+		}
+		tool := field("ToolName", "toolName", "tool_name")
+		if field("ServerName", "serverName", "server_name") == srv && orbitBuiltinMCPTools[tool] {
+			return tool, true
+		}
+		return "", false
+	}
 	matchedPrefix := false
 	for _, prefix := range []string{
 		"mcp_" + srv + "_",

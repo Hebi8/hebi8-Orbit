@@ -88,6 +88,22 @@ function FoldDividerBar({
   );
 }
 
+export function LoadingConversation({ task, boot, inDrawer = false }: {
+  task: TaskSummary | ChildTaskView;
+  boot: BootstrapResponse;
+  inDrawer?: boolean;
+}) {
+  return (
+    <div className={`sess-body ${inDrawer ? 'in-drawer' : ''}`} aria-busy="true">
+      <div className="stage"><div className="empty">载入对话…</div></div>
+      {!task.archivedAt && (
+        <Composer task={task} members={[]} editing={null} onEditDone={() => {}}
+          machines={boot.machines} projects={boot.projects} inDrawer={inDrawer} waitingForTimeline />
+      )}
+    </div>
+  );
+}
+
 /**
  * Reusable live conversation stream + composer shared between the full SessionPage,
  * the split ChildSessionDrawer, the infinite Hebi8 conversation, and the split ReviewOverlay.
@@ -95,6 +111,7 @@ function FoldDividerBar({
 export function SessionConversation({
   taskId,
   tl,
+  displayOnly = false,
   boot,
   worker,
   drilledMember,
@@ -116,6 +133,7 @@ export function SessionConversation({
 }: {
   taskId: string;
   tl: TaskTimelineResponse;
+  displayOnly?: boolean;
   boot?: BootstrapResponse;
   worker?: string;
   drilledMember?: BoardMemberCursor;
@@ -165,8 +183,11 @@ export function SessionConversation({
   }, [taskId]);
 
   useEffect(() => {
-    for (const pi of tl.pendingInputs) remember(`inp:${pi.inputId}`, pi.body);
-  }, [tl.pendingInputs, remember]);
+    if (displayOnly) return;
+    for (const pi of tl.pendingInputs) {
+      if (!pi.inputId.startsWith('optimistic-')) remember(`inp:${pi.inputId}`, pi.body);
+    }
+  }, [tl.pendingInputs, remember, displayOnly]);
 
   useLayoutEffect(() => {
     const stage = stageRef.current;
@@ -356,6 +377,7 @@ export function SessionConversation({
                       index={i}
                       isLast={i === tl.attempts.length - 1}
                       tl={tl}
+                      displayOnly={displayOnly}
                       compact={compact}
                       childrenList={childrenList}
                       nativeMembers={nativeMembers}
@@ -384,6 +406,7 @@ export function SessionConversation({
               <QueueBubbles
                 taskId={taskId}
                 items={pendingInputs}
+                displayOnly={displayOnly}
                 busy={!!task.activeAttemptId}
                 editingId={editing?.inputId ?? null}
                 onEdit={setEditing}
@@ -400,7 +423,7 @@ export function SessionConversation({
           <button
             type="button"
             className="btn pri sm"
-            disabled={resting || restoreMut.isPending}
+            disabled={resting || displayOnly || restoreMut.isPending}
             onClick={() => restoreMut.mutate()}
           >
             <WorkbenchIcon name="ArchiveRestore" size={13} />
@@ -410,6 +433,7 @@ export function SessionConversation({
       ) : (
         <Composer
           task={task}
+          waitingForTimeline={displayOnly}
           worker={worker}
           members={members}
           editing={editing}

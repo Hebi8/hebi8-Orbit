@@ -39,6 +39,7 @@ func newTransportHub(t *testing.T) *Server {
 		Store: st,
 		WebFS: fstest.MapFS{
 			"index.html":          {Data: []byte("<html>orbit</html>")},
+			"sw.js":               {Data: []byte("self.addEventListener('fetch', () => {});")},
 			"assets/app-hash.js":  {Data: []byte("const orbit = true;")},
 			"assets/app-hash.css": {Data: []byte("body { margin: 0 }")},
 			"assets/app-hash.svg": {Data: []byte("<svg/>")},
@@ -111,6 +112,40 @@ func TestHubCompressionAndAssetCaching(t *testing.T) {
 		if w.Code != 200 || w.Header().Get("Content-Encoding") != "" || w.Body.String() != data {
 			t.Fatalf("unexpected blob: %d %v", w.Code, w.Header())
 		}
+	}
+}
+
+func TestSPAShellRevalidation(t *testing.T) {
+	s := newTransportHub(t)
+	for _, path := range []string{"/?orbitDesktop=1&desktopHelper=1234", "/index.html", "/deep/link", "/sw.js"} {
+		t.Run(path, func(t *testing.T) {
+			w := transportRequest(s, "GET", path, "")
+			content := decodedResponse(t, w)
+			mime := "text/html"
+			if path == "/sw.js" {
+				mime = "javascript"
+			}
+			etag := fmt.Sprintf(`"%x"`, sha256.Sum256(content))
+			if w.Header().Get("ETag") != etag || w.Header().Get("Cache-Control") != "no-cache" ||
+				!strings.Contains(w.Header().Get("Content-Type"), mime) {
+				t.Fatalf("unexpected shell headers: %v", w.Header())
+			}
+			for _, match := range []string{etag, `"old", ` + etag, "*", `"old"`} {
+				r := httptest.NewRequest("GET", path, nil)
+				r.Header.Set("If-None-Match", match)
+				r.Header.Set("Accept-Encoding", "gzip")
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, r)
+				if match == `"old"` {
+					if !bytes.Equal(decodedResponse(t, w), content) {
+						t.Fatal("stale validator did not yield current content")
+					}
+				} else if w.Code != http.StatusNotModified || w.Body.Len() != 0 ||
+					w.Header().Get("ETag") != etag || w.Header().Get("Cache-Control") != "no-cache" {
+					t.Fatalf("expected empty 304 for %q, got %d %v", match, w.Code, w.Header())
+				}
+			}
+		})
 	}
 }
 

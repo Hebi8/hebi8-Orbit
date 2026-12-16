@@ -96,6 +96,7 @@ export interface AttemptHttpSyncState {
 export interface AttemptRawSyncController {
   getState: (attemptId: string) => AttemptHttpSyncState;
   isCaughtUp: (attemptId: string | undefined) => boolean;
+  isSettled: (attemptId: string | undefined) => boolean;
   markNeedsCatchup: (attemptId: string, targetSeq?: number) => void;
   reset: (attemptId: string) => void;
   clear: () => void;
@@ -118,7 +119,7 @@ const MAX_TRACKED_ATTEMPTS = 500;
  * - `reset(attemptId)` drops cursor state when React Query GCs/clears the cached query so reopening
  *   always rehydrates from `afterSeq=0`.
  */
-export function createAttemptRawSyncController(): AttemptRawSyncController {
+export function createAttemptRawSyncController(hasData: (id: string) => boolean = () => true): AttemptRawSyncController {
   const states = new Map<string, AttemptHttpSyncState>();
 
   const getState = (attemptId: string): AttemptHttpSyncState => {
@@ -140,6 +141,11 @@ export function createAttemptRawSyncController(): AttemptRawSyncController {
       if (!attemptId) return false;
       const st = states.get(attemptId);
       return !!st?.caughtUp;
+    },
+    isSettled(attemptId) {
+      // Only a completed HTTP pass with needsMore=false sets caughtUp. A WS-only
+      // cache or a pending catchup must never suppress the next mount's fetch.
+      return !!attemptId && !!states.get(attemptId)?.caughtUp && hasData(attemptId);
     },
     markNeedsCatchup(attemptId: string, targetSeq = 0) {
       if (!attemptId) return;
@@ -230,7 +236,7 @@ export interface BoundAttemptRawSync {
  * cache clearing of `['attempt-raw', attemptId]` ALWAYS resets `httpCursor = 0` and `caughtUp = false`.
  */
 export function bindAttemptRawSyncToQueryClient(qc: AttemptRawQueryClientLike): BoundAttemptRawSync {
-  const controller = createAttemptRawSyncController();
+  const controller = createAttemptRawSyncController((id) => qc.getQueryData(['attempt-raw', id]) !== undefined);
   const unsubscribe = qc.getQueryCache().subscribe((event) => {
     if (event.type !== 'removed') return;
     const key = event.query?.queryKey;

@@ -1,6 +1,7 @@
 import { isPreview } from '../preview/mode';
 import { useEffect, useRef } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { ApprovalStateValues } from '../generated/protocol';
 import type {
   BootstrapResponse,
   EventRecord,
@@ -12,10 +13,11 @@ import type {
   WSServerMessage,
 } from '../generated/protocol';
 import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '../lib/api';
+import { patchApproval } from '../lib/approvalCache';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { BUS_KEY, refreshBus, scheduleAttemptRawCatchup } from './queries';
+import { BUS_KEY, getAttemptRawSyncController, refreshBus, scheduleAttemptRawCatchup } from './queries';
 
 const strField = (payload: Record<string, unknown> | undefined, key: string): string => {
   const v = payload?.[key];
@@ -79,13 +81,36 @@ export function collectInvalidations(
     const tid = ev.taskId ?? '';
     const aid = ev.attemptId ?? '';
     const p = ev.payload ?? {};
+    const kind = ev.kind;
+    if (ev.visibility === 'inbox') add('bootstrap');
+
+    // Streaming frames never need a parent lookup through the task lists.
+    if (kind.startsWith('acp.')) {
+      const streamable = isStreamableRawACPEvent(ev);
+      if (kind === 'acp.usage' || kind === 'acp.commands_update' || kind === 'acp.compact_done') {
+        add('task-timeline', tid);
+      } else if (!streamable) {
+        add('attempt-raw', aid);
+      }
+      if (strField(p, 'workerName') || !streamable) add('worker-stream', tid);
+      continue;
+    }
+
     const deliveryId = strField(p, 'deliveryId');
     const childTaskId = strField(p, 'childTaskId');
     const parentTaskId = strField(p, 'parentTaskId') || (tid && resolveParentTaskId ? resolveParentTaskId(tid) : '');
-    const kind = ev.kind;
+
+    if (kind === 'task.child_updated' && ev.visibility !== 'inbox' &&
+        (p.state === 'running' || p.state === 'queued' || (!p.state && p.currentStep)) &&
+        !p.openApprovalCount) {
+      // The parent owns the current-step projection. State and approval transitions
+      // also arrive on the child's own attempt and approval streams.
+      add('task-timeline', tid || parentTaskId);
+      add('task-children', tid || parentTaskId);
+      continue;
+    }
 
     if (/^(bus|task|attempt|approval|delivery)\./.test(kind)) add(BUS_KEY);
-    if (ev.visibility === 'inbox') add('bootstrap');
 
     if (kind === 'task.child_spawned' || kind === 'task.child_updated') {
       add('task-timeline', tid);
@@ -98,7 +123,7 @@ export function collectInvalidations(
         add('task-timeline', parentTaskId);
         add('task-children', parentTaskId);
       }
-      if (pid === '_pa' || strField(p, 'parentProjectId') === '_pa') add('hebi8-main');
+      add('hebi8-main');
       add('all-tasks');
       add('project-tasks');
       add('bootstrap');
@@ -233,17 +258,6 @@ export function collectInvalidations(
       add('bootstrap');
       continue;
     }
-    if (kind.startsWith('acp.')) {
-      if (kind === 'acp.usage' || kind === 'acp.commands_update' || kind === 'acp.compact_done') {
-        add('task-timeline', tid);
-      } else if (!isStreamableRawACPEvent(ev)) {
-        add('attempt-raw', aid);
-      }
-      if (strField(p, 'workerName') || !isStreamableRawACPEvent(ev)) {
-        add('worker-stream', tid);
-      }
-      continue;
-    }
     if (kind === 'session.rollover' || (kind as string) === 'session_context_rollover') {
       add('task-timeline', tid);
       continue;
@@ -297,14 +311,41 @@ export function collectInvalidations(
   return [...keys.values()];
 }
 
-function applyInvalidations(queryClient: QueryClient, keys: unknown[][]) {
-  for (const key of keys) {
-    if (key[0] === 'attempt-raw' && typeof key[1] === 'string') {
-      scheduleAttemptRawCatchup(queryClient, key[1]);
-    } else {
-      void queryClient.invalidateQueries({ queryKey: key });
+function applyApprovalEvent(qc: QueryClient, ev: EventRecord) {
+  if (!ev.taskId || !['approval.decided', 'approval.consumed', 'approval.expired'].includes(ev.kind)) return;
+  const approvalId = strField(ev.payload, 'approvalId');
+  if (!approvalId) return;
+  const state = ApprovalStateValues.find((s) => s === (ev.payload.state ?? ev.payload.newState));
+  if (!state) return;
+  const option = strField(ev.payload, 'selectedOptionId');
+  patchApproval(qc, ev.taskId, approvalId, (a) => ({ ...a, state, selectedOptionId: option || a.selectedOptionId }));
+}
+
+function batchInvalidations(queryClient: QueryClient) {
+  const pending = new Map<string, unknown[]>();
+  let timer: number | undefined;
+  const flush = () => {
+    window.clearTimeout(timer);
+    timer = undefined;
+    for (const queryKey of pending.values()) {
+      if (queryKey.length > 1 && pending.has(JSON.stringify([queryKey[0]]))) continue;
+      if (queryKey[0] === 'attempt-raw' && typeof queryKey[1] === 'string' &&
+          getAttemptRawSyncController(queryClient).isSettled(queryKey[1])) continue;
+      void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: queryKey[0] !== 'attempt-raw' });
     }
-  }
+    pending.clear();
+  };
+  const enqueue = (keys: unknown[][]) => {
+    for (const key of keys) {
+      if (key[0] === 'attempt-raw' && typeof key[1] === 'string') {
+        // A remount during the batching window must still catch the final frames.
+        getAttemptRawSyncController(queryClient).markNeedsCatchup(key[1]);
+      }
+      pending.set(JSON.stringify(key), key);
+    }
+    if (pending.size && timer === undefined) timer = window.setTimeout(flush, 120);
+  };
+  return { enqueue, flush };
 }
 
 /**
@@ -349,6 +390,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     let backoffMs = 1000;
     let hasConnectedOnce = false;
     let needsReconnectCatchup = false;
+    const invalidations = batchInvalidations(queryClient);
     let busTimer: number | undefined;
     const queueBusRefresh = () => {
       if (busTimer !== undefined) return;
@@ -394,6 +436,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
       const rawByAttempt = new Map<string, EventRecord[]>();
       for (const ev of fresh) {
+        applyApprovalEvent(queryClient, ev);
         if (ev.attemptId && ev.kind === 'attempt.finished') {
           attemptWatchRegistry.forget(ev.attemptId);
         }
@@ -409,7 +452,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
       const keys = collectInvalidations(fresh, (taskId) => findCachedParentTaskId(queryClient, taskId));
       if (keys.some(([key]) => key === BUS_KEY)) queueBusRefresh();
-      applyInvalidations(queryClient, keys.filter(([key]) => key !== BUS_KEY));
+      invalidations.enqueue(keys.filter(([key]) => key !== BUS_KEY));
     };
 
     const scheduleReconnect = () => {
@@ -425,6 +468,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
     const disconnect = (socket: WebSocket, expired = false) => {
       if (ws !== socket) return;
+      invalidations.flush();
       window.clearTimeout(watchdog);
       ws = null;
       if (hasConnectedOnce) needsReconnectCatchup = true;
@@ -540,6 +584,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             liveBuffer.length = 0;
             if (needsReconnectCatchup) {
               needsReconnectCatchup = false;
+              invalidations.flush();
               queueBusRefresh();
               useWorkbenchStore.getState().bumpWSReconnectSeq();
               const targetSeq = typeof msg.replayHeadSeq === 'number' ? msg.replayHeadSeq : 0;
@@ -623,6 +668,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
     return () => {
       cancelled = true;
+      invalidations.flush();
       unsubWatch();
       window.removeEventListener('online', resume);
       document.removeEventListener('visibilitychange', onVisibility);

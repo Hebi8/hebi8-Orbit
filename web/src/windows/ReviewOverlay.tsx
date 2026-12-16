@@ -96,7 +96,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
     boot.machines,
     !!review && review.tab === 'art' && !!reviewFileCtx.machineId,
   );
-  const reviewTaskId = review && reviewTask ? reviewTask.taskId : '';
+  const reviewTaskId = review && reviewTask && !tlq.isPlaceholderData ? reviewTask.taskId : '';
   const reviewReadyWatermark =
     review && reviewTask ? effectiveReadyWatermark(reviewTask, inboxByTask.get(reviewTask.taskId)) : 0;
 
@@ -352,7 +352,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
             </div>
 
             {tl ? (
-              <SessionConversation taskId={review.taskId} tl={tl} boot={boot} compact />
+              <SessionConversation taskId={review.taskId} tl={tl} boot={boot} compact displayOnly={tlq.isPlaceholderData} />
             ) : (
               <div className="empty">载入会话…</div>
             )}

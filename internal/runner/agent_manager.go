@@ -20,6 +20,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
 
 // AgentManagerConfig configures runtime ACP adapter discovery, probing, testing, and bridge installation.
@@ -63,6 +64,10 @@ type AgentManager struct {
 	capCache   map[string]cachedAgentCaps
 	cacheEpoch map[protocol.Adapter]uint64
 	installMu  sync.Mutex
+
+	codexMu         sync.Mutex
+	codexCLIKey     string
+	codexCLIVersion string
 }
 
 // NewAgentManager initializes an AgentManager and captures the user's login-shell PATH once.
@@ -394,7 +399,7 @@ func (m *AgentManager) probeOneForRevWithEpoch(ctx context.Context, adp protocol
 	}
 
 	probe.BridgeBin = binPath
-	capKey, hasCapKey := probeCacheKey(adp, probe.MainCLI, binPath, args)
+	capKey, hasCapKey := m.probeCacheKey(adp, probe.MainCLI, binPath, args)
 	if hasCapKey {
 		m.mu.RLock()
 		cached, hasCached := m.capCache[capKey]
@@ -479,11 +484,12 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 		binPath = probe.BridgeBin
 	}
 	mainCLI := m.findInPATH(defaultMainCLIBin(adp))
-	capKey, hasCapKey := probeCacheKey(adp, mainCLI, binPath, args)
+	capKey, hasCapKey := m.probeCacheKey(adp, mainCLI, binPath, args)
 	sameBinaryAsProbe := hasCapKey && hasProbedCapKey && capKey == probedCapKey
 
 	cmdCollector := &commandProbeClient{updates: make(chan struct{}, 1)}
 	drv := m.buildDriver(adp, binPath, args, nil)
+	drv.observeProbeLine = cmdCollector.observeModels
 	err = drv.Start(testCtx, cmdCollector.SessionUpdate,
 		func(context.Context, acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
@@ -497,7 +503,7 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 		var sessResp acp.NewSessionResponse
 		sessResp, err = drv.NewSession(testCtx, tmpDir, "")
 		if err == nil {
-			caps = extractSessionCapabilities(sessResp)
+			caps = cmdCollector.capabilities(sessResp)
 			if sameBinaryAsProbe {
 				// The active test's short session is only for auth/config when the binary did not change;
 				// retain commands from the preceding capability probe.
@@ -598,7 +604,7 @@ func (m *AgentManager) TestAgent(ctx context.Context, adp protocol.Adapter) (pro
 	caps.detail = ""
 	caps.bridgeVersion = probe.BridgeVersion
 	caps.probedAt = now
-	afterCapKey, hasAfterCapKey := probeCacheKey(adp, m.findInPATH(defaultMainCLIBin(adp)), binPath, args)
+	afterCapKey, hasAfterCapKey := m.probeCacheKey(adp, m.findInPATH(defaultMainCLIBin(adp)), binPath, args)
 	if hasCapKey && hasAfterCapKey && afterCapKey == capKey {
 		m.mu.Lock()
 		m.storeCachedCapsLocked(adp, capKey, startEpoch, caps)
@@ -689,7 +695,7 @@ func capabilityCacheKey(adp protocol.Adapter, binPath string, args []string) (st
 	return string(adp) + "\x00" + sig, true
 }
 
-func probeCacheKey(adp protocol.Adapter, mainCLI, binPath string, args []string) (string, bool) {
+func (m *AgentManager) probeCacheKey(adp protocol.Adapter, mainCLI, binPath string, args []string) (string, bool) {
 	capKey, ok := capabilityCacheKey(adp, binPath, args)
 	if !ok {
 		return "", false
@@ -704,7 +710,18 @@ func probeCacheKey(adp protocol.Adapter, mainCLI, binPath string, args []string)
 			mainSig = mainCLI
 		}
 	}
+	if adp == protocol.AdapterCodex {
+		capKey += "\x00bundled=" + m.bundledCodexVersion(binPath)
+	}
 	return capKey + "\x00main=" + mainSig, true
+}
+
+func (m *AgentManager) launchSignature(adp protocol.Adapter, binPath string, args []string) (string, bool) {
+	// A running Codex bridge keeps its original CLI even after a local upgrade.
+	if adp == protocol.AdapterCodex {
+		return m.probeCacheKey(adp, m.findInPATH("codex"), binPath, args)
+	}
+	return driverLaunchSignature(binPath, args)
 }
 
 // DriverSignatureFor computes the current on-disk launch signature (bin path, file identity
@@ -726,7 +743,7 @@ func (m *AgentManager) DriverSignatureFor(adp protocol.Adapter) (string, bool) {
 	if binPath == "" {
 		return "", false
 	}
-	return driverLaunchSignature(binPath, args)
+	return m.launchSignature(adp, binPath, args)
 }
 
 // BuildDriverFor constructs an AgyAcpDriver for adp using the currently resolved executable and settings,
@@ -753,7 +770,7 @@ func (m *AgentManager) BuildDriverWithEnvFor(adp protocol.Adapter, projectEnv ma
 	if binPath == "" {
 		return nil, "", false
 	}
-	sig, ok := driverLaunchSignature(binPath, args)
+	sig, ok := m.launchSignature(adp, binPath, args)
 	if !ok {
 		return nil, "", false
 	}
@@ -768,6 +785,9 @@ func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []
 		if key := strings.TrimSpace(k); key != "" {
 			extraEnv = append(extraEnv, key+"="+v)
 		}
+	}
+	if path := m.codexPath(adp, binPath, extraEnv); path != "" {
+		extraEnv = append(extraEnv, "CODEX_PATH="+path)
 	}
 	drv := NewAdapterDriver(adp, AgyDriverConfig{
 		Adapter:       adp,
@@ -860,16 +880,75 @@ func (m *AgentManager) findInPATH(name string) string {
 	if name == "" {
 		return ""
 	}
+	var managedCLI string
 	for _, dir := range filepath.SplitList(m.mergedPATH) {
 		if dir == "" {
 			continue
 		}
 		cand := filepath.Join(dir, name)
 		if isExecutableFile(cand) {
+			// npm also links the bundled CLI into the managed .bin at the front of PATH.
+			if name == "codex" && dir == filepath.Join(m.cfg.DataDir, "acp-adapters", "node_modules", ".bin") {
+				managedCLI = cand
+				continue
+			}
 			return cand
 		}
 	}
-	return ""
+	return managedCLI
+}
+
+func (m *AgentManager) bundledCodexVersion(binPath string) string {
+	dir := filepath.Join(m.cfg.DataDir, "acp-adapters")
+	if !strings.HasPrefix(filepath.Clean(binPath), dir+string(os.PathSeparator)) {
+		return ""
+	}
+	return readPackageVersion(filepath.Join(dir, "node_modules", "@openai", "codex", "package.json"))
+}
+
+func (m *AgentManager) localCodexVersion(cli string) string {
+	m.codexMu.Lock()
+	defer m.codexMu.Unlock()
+	fp, ok := executableFingerprint(cli)
+	if !ok {
+		return ""
+	}
+	key := cli + "\x00" + fp
+	if m.codexCLIKey != key {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, cli, "--version")
+		cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
+		cmd.WaitDelay = 200 * time.Millisecond
+		m.codexCLIKey, m.codexCLIVersion = key, ""
+		if out, err := cmd.Output(); err == nil {
+			m.codexCLIVersion = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "codex-cli "))
+		}
+	}
+	return m.codexCLIVersion
+}
+
+// An empty result leaves the explicit environment or the bridge's own CLI intact.
+func (m *AgentManager) codexPath(adp protocol.Adapter, binPath string, extraEnv []string) string {
+	if adp != protocol.AdapterCodex {
+		return ""
+	}
+	if _, set := os.LookupEnv("CODEX_PATH"); set || slices.ContainsFunc(extraEnv, func(kv string) bool {
+		return strings.HasPrefix(kv, "CODEX_PATH=")
+	}) {
+		return ""
+	}
+	cli := m.findInPATH("codex")
+	if cli == "" {
+		return ""
+	}
+	local := m.localCodexVersion(cli)
+	if bundled := m.bundledCodexVersion(binPath); bundled != "" {
+		if cmp, ok := updater.CompareVersion(local, bundled); !ok || cmp < 0 {
+			return ""
+		}
+	}
+	return cli
 }
 
 type lockedBuffer struct {
@@ -905,6 +984,9 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 	cmd := exec.Command(binPath, drvArgs...)
 	prepareManagedProcessTree(cmd)
 	cmd.Env = setEnvVar(os.Environ(), "PATH", m.mergedPATH)
+	if path := m.codexPath(adp, binPath, nil); path != "" {
+		cmd.Env = append(cmd.Env, "CODEX_PATH="+path)
+	}
 	// Discard subprocess stderr during capability probes so raw provider output can never leak into persisted probes or logs.
 	cmd.Stderr = nil
 
@@ -943,7 +1025,8 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 	// Mute acp-go-sdk logger BEFORE a single stdout byte can be read (gatedReader).
 	gate := make(chan struct{})
 	probeClient := &commandProbeClient{updates: make(chan struct{}, 1)}
-	conn := acp.NewClientSideConnection(probeClient, stdin, &gatedReader{gate: gate, r: stdout})
+	observed := &observedReadCloser{underlying: stdout, observe: probeClient.observeModels}
+	conn := acp.NewClientSideConnection(probeClient, stdin, &gatedReader{gate: gate, r: observed})
 	conn.SetLogger(slog.New(slog.DiscardHandler))
 	close(gate)
 
@@ -987,7 +1070,7 @@ func (m *AgentManager) probeACPCapabilities(ctx context.Context, adp protocol.Ad
 		return ver, nil, errACPSessionNewFailed
 	}
 
-	caps := extractSessionCapabilities(sessResp)
+	caps := probeClient.capabilities(sessResp)
 	caps.commands = ensureAdapterSlashCommands(adp, probeClient.awaitSnapshot(pctx))
 	caps.authChecked = true
 	if initResp.AgentCapabilities.SessionCapabilities.Close != nil {
@@ -1008,7 +1091,11 @@ func (m *AgentManager) readManagedPackageVersion(adp protocol.Adapter) string {
 	default:
 		return ""
 	}
-	raw, err := os.ReadFile(pkgDir)
+	return readPackageVersion(pkgDir)
+}
+
+func readPackageVersion(path string) string {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
@@ -1183,8 +1270,9 @@ func looksLikeAuthError(msg string) bool {
 	return false
 }
 
-func extractSessionCapabilities(resp acp.NewSessionResponse) cachedAgentCaps {
+func extractSessionCapabilities(resp acp.NewSessionResponse, modelIDs ...string) cachedAgentCaps {
 	var out cachedAgentCaps
+	hasEffortOption := false
 	appendSelectValues := func(opts acp.SessionConfigSelectOptions) []acp.SessionConfigSelectOption {
 		var list []acp.SessionConfigSelectOption
 		if opts.Ungrouped != nil {
@@ -1237,11 +1325,22 @@ func extractSessionCapabilities(resp acp.NewSessionResponse) cachedAgentCaps {
 				out.defaultMode = cur
 			}
 		case id == "thought_level" || id == "effort" || id == "reasoning_effort" || cat == "thought_level":
+			hasEffortOption = true
 			for _, item := range items {
 				out.efforts = append(out.efforts, string(item.Value))
 			}
 			if cur := string(sel.CurrentValue); cur != "" {
 				out.defaultEffort = cur
+			}
+		}
+	}
+
+	if !hasEffortOption || len(out.efforts) > 0 {
+		for _, id := range modelIDs {
+			base, suffix, found := strings.Cut(id, "[")
+			effort, closed := strings.CutSuffix(suffix, "]")
+			if found && closed && base != "" && effort != "" && !strings.ContainsAny(effort, "[]") && !slices.Contains(out.efforts, effort) {
+				out.efforts = append(out.efforts, effort)
 			}
 		}
 	}
@@ -1298,6 +1397,39 @@ type commandProbeClient struct {
 	mu       sync.Mutex
 	commands []protocol.AgentSlashCommand
 	updates  chan struct{}
+	modelIDs []string
+}
+
+// acp-go-sdk v0.20 drops the legacy models field. Read it on the two single-session
+// probe paths before the SDK decodes session/new, without retaining any RPC bodies.
+func (c *commandProbeClient) observeModels(line []byte) {
+	if !bytes.Contains(line, []byte(`"availableModels"`)) {
+		return
+	}
+	var msg struct {
+		Result struct {
+			SessionID string `json:"sessionId"`
+			Models    struct {
+				AvailableModels []struct {
+					ModelID string `json:"modelId"`
+				} `json:"availableModels"`
+			} `json:"models"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(line, &msg) != nil || msg.Result.SessionID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, model := range msg.Result.Models.AvailableModels {
+		c.modelIDs = append(c.modelIDs, model.ModelID)
+	}
+}
+
+func (c *commandProbeClient) capabilities(resp acp.NewSessionResponse) cachedAgentCaps {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return extractSessionCapabilities(resp, c.modelIDs...)
 }
 
 func (c *commandProbeClient) SessionUpdate(_ context.Context, note acp.SessionNotification) error {

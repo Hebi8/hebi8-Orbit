@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { ApprovalView } from '../generated/protocol';
 import { api, errMsg } from '../lib/api';
+import { patchApproval, previewApproval } from '../lib/approvalCache';
 import { approvalPreview } from '../lib/format';
 import { useResting, toast } from '../store/useWorkbenchStore';
 
@@ -18,16 +19,22 @@ export function useDecideApproval() {
         expectedAttemptId: v.approval.attemptId,
         expectedPayloadSha256: v.approval.payloadSha256,
       }),
-    onSuccess: (_res, v) => {
+    onMutate: (v) => previewApproval(qc, v.approval, v.optionId),
+    onSuccess: (res, v) => {
+      patchApproval(qc, v.approval.taskId, v.approval.approvalId, (a) => a.state === 'decided' ? res.approval : a);
       const opt = v.approval.options.find((o) => o.id === v.optionId);
       toast(`已提交：${opt?.label ?? v.optionId}`);
       void qc.invalidateQueries({ queryKey: ['approvals'] });
       void qc.invalidateQueries({ queryKey: ['task-timeline', v.approval.taskId] });
       void qc.invalidateQueries({ queryKey: ['task-children'] });
+      void qc.invalidateQueries({ queryKey: ['project-tasks', v.approval.projectId] });
       void qc.invalidateQueries({ queryKey: ['all-tasks'] });
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     },
-    onError: (err) => toast(errMsg(err), 'err'),
+    onError: (err, _v, rollback) => {
+      rollback?.();
+      toast(errMsg(err), 'err');
+    },
   });
 }
 

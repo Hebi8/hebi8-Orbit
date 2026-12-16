@@ -11,7 +11,7 @@ import { api, errMsg } from '../lib/api';
 import { PA_PROJECT_ID, effectiveReadyWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { SessionConversation } from '../session/SessionConversation';
+import { LoadingConversation, SessionConversation } from '../session/SessionConversation';
 import { SessionPage } from '../session/SessionPage';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -64,6 +64,7 @@ function Hebi8MainView({
   const mainTask = mainQ.data?.task;
   const activeTaskId = mainTask?.taskId;
   const tlq = useTimeline(activeTaskId);
+  const displayOnly = mainQ.isPlaceholderData || tlq.isPlaceholderData;
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
 
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -167,7 +168,7 @@ function Hebi8MainView({
   const currentMark = liveTask ? sessionMark(liveTask, inboxByTask.get(liveTask.taskId) ?? [], seenTasks) : null;
 
   const liveTaskId = liveTask?.taskId ?? '';
-  const liveReadyWatermark = liveTask ? effectiveReadyWatermark(liveTask, inboxByTask.get(liveTask.taskId)) : 0;
+  const liveReadyWatermark = !displayOnly && tlq.data && liveTask ? effectiveReadyWatermark(liveTask, inboxByTask.get(liveTask.taskId)) : 0;
 
   useEffect(() => {
     if (!liveTaskId || liveReadyWatermark <= 0) return;
@@ -227,7 +228,7 @@ function Hebi8MainView({
           type="button"
           className="h8-prompt-send"
           title="立即发送汇总请求"
-          disabled={!hasReadyAgent || busy || quickSend.isPending || !activeTaskId}
+          disabled={displayOnly || !hasReadyAgent || busy || quickSend.isPending || !activeTaskId}
           onClick={() => {
             setDismissedAtCount(updatedTopLevelCount);
             quickSend.mutate(quickBriefPrompt);
@@ -313,6 +314,8 @@ function Hebi8MainView({
 
       {mainQ.isLoadingError ? (
         <div className="empty">载入 Hebi8 主对话失败：{errMsg(mainQ.error)}</div>
+      ) : mainTask && !tlq.data && !tlq.isLoadingError ? (
+        <div className="sess"><LoadingConversation task={mainTask} boot={boot} /></div>
       ) : !activeTaskId || tlq.isLoading ? (
         <div className="empty">载入 Hebi8 主对话…</div>
       ) : tlq.isLoadingError || !tlq.data ? (
@@ -322,6 +325,7 @@ function Hebi8MainView({
           <SessionConversation
             taskId={activeTaskId}
             tl={tlq.data}
+            displayOnly={displayOnly}
             boot={boot}
             extraTasks={recentNonPATasksQ.data}
             emptySlot={emptyWelcome}
@@ -347,7 +351,7 @@ function Hebi8MainView({
                   nodes={nodes}
                   summary={lineSummary}
                   pendingTurns={pendingTurns}
-                  busy={busy}
+                  busy={displayOnly || busy}
                   folding={foldMut.isPending}
                   selectedNodeId={selectedNodeId}
                   onSelectNode={setSelectedNodeId}

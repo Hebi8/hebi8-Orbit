@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Check, ChevronDown, MessageSquare, Pencil, RefreshCw } from 'lucide-react';
@@ -8,6 +8,7 @@ import type {
   AgentSlashCommand,
   AnnotationView,
   BoardMemberCursor,
+  ChildTaskView,
   ContextUsage,
   FollowupMode,
   MachineView,
@@ -17,6 +18,7 @@ import type {
   RefreshMachineQuotasRequest,
   SessionAdapter,
   TaskSummary,
+  TaskTimelineResponse,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
 import { useMachines } from '../hooks/queries';
@@ -61,7 +63,8 @@ export type ComposerIndicatorMode = 'context' | 'quota';
 
 export interface SessionComposerProps {
   standalone?: false;
-  task: TaskSummary;
+  task: TaskSummary | ChildTaskView;
+  waitingForTimeline?: boolean;
   worker?: string;
   members: BoardMemberCursor[];
   editing: PendingInput | null;
@@ -910,6 +913,7 @@ function StandaloneComposer(props: StandaloneComposerProps) {
 
 function SessionComposer({
   task,
+  waitingForTimeline = false,
   worker,
   members,
   editing,
@@ -936,21 +940,25 @@ function SessionComposer({
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const clearDeselected = useWorkbenchStore((s) => s.clearDeselectedAnnotations);
-  const [text, setText] = useState(() => composerDrafts.get(task.taskId).text);
+  // A failed send can restore the draft after this task was closed and reopened.
+  const draft = useSyncExternalStore(
+    useCallback((notify) => composerDrafts.subscribe(task.taskId, notify), [task.taskId]),
+    () => composerDrafts.get(task.taskId),
+  );
+  const [editText, setEditText] = useState('');
+  const text = editing ? editText : draft.text;
+  const refIds = draft.refIds;
   const [siteVerified, setSiteVerified] = useState(false);
   const [adapterOverride, setAdapterOverride] = useState<string>('');
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
   const [modeOverride, setModeOverride] = useState<string>('');
-  const [refIds, setRefIdsState] = useState<string[]>(() => composerDrafts.get(task.taskId).refIds);
   const saveText = (value: string) => {
     composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), text: value });
   };
   const setRefIds = (value: string[]) => {
     composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), refIds: value });
-    setRefIdsState(value);
   };
-  const stash = useRef<string | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const activeTaskIdRef = useRef(task.taskId);
   activeTaskIdRef.current = task.taskId;
@@ -1027,18 +1035,15 @@ function SessionComposer({
   );
 
   useEffect(() => {
-    setText(composerDrafts.get(task.taskId).text);
     setSiteVerified(false);
     setAdapterOverride('');
     setModelOverride('');
     setEffortOverride('');
     setModeOverride('');
-    setRefIdsState(composerDrafts.get(task.taskId).refIds);
   }, [task.taskId, needsVerifyAttemptId]);
 
   useEffect(() => {
     if (!draftInsert) return;
-    setText(draftInsert.text);
     saveText(draftInsert.text);
     requestAnimationFrame(() => taRef.current?.focus());
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1046,8 +1051,7 @@ function SessionComposer({
 
   useEffect(() => {
     if (editing) {
-      stash.current = text;
-      setText(editing.body);
+      setEditText(editing.body);
       requestAnimationFrame(() => taRef.current?.focus());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1076,8 +1080,8 @@ function SessionComposer({
   }, [grow, resting]);
 
   const setDraft = (v: string) => {
-    setText(v);
-    if (!editing) saveText(v);
+    if (editing) setEditText(v);
+    else saveText(v);
   };
 
   const refresh = (
@@ -1103,10 +1107,7 @@ function SessionComposer({
   };
 
   const finishEdit = () => {
-    const restored = stash.current ?? '';
-    stash.current = null;
-    setText(restored);
-    saveText(restored);
+    setEditText('');
     onEditDone();
   };
 
@@ -1149,39 +1150,72 @@ function SessionComposer({
       submittedProjectId: string;
       message: string;
       mode: FollowupMode;
+      runtime: ReturnType<typeof buildRuntimePayload>;
       referencedTaskIds?: string[];
       verifiedSite?: boolean;
       verifiedAttemptId?: string;
     }) => {
-      const rt = buildRuntimePayload();
       return api.followup(v.submittedTaskId, {
         message: v.message,
         mode: v.mode,
-        adapter: rt.adapter,
-        config: rt.config,
-        explicitFullPermission: rt.explicitFullPermission,
+        ...v.runtime,
         referencedTaskIds: v.referencedTaskIds && v.referencedTaskIds.length > 0 ? v.referencedTaskIds : undefined,
         verifiedSite: v.verifiedSite,
         verifiedAttemptId: v.verifiedAttemptId,
       });
     },
-    onMutate: (v) => composerDrafts.get(v.submittedTaskId),
-    onSuccess: (res, v, submitted) => {
-      if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
-      if (res.pendingInput) remember(`inp:${res.pendingInput.inputId}`, v.message);
-      const isRolloverSwitch = res.rollover?.status === 'switching';
-      if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) toast('将在下一轮发出');
-      if (v.mode === 'steer' && !res.rollover) toast('已打断当前轮，优先执行');
-      const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
-      if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
-        setText('');
-        setRefIdsState([]);
+    onMutate: (v) => {
+      const submitted = composerDrafts.get(v.submittedTaskId);
+      composerDrafts.clear(v.submittedTaskId);
+      if (activeTaskIdRef.current === v.submittedTaskId) {
         setSiteVerified(false);
         setModeOverride((cur) => nextModeOverrideAfterSend(cur, effectiveAdapter));
       }
+      const now = Date.now();
+      const inputId = 'optimistic-' + now;
+      const key = ['task-timeline', v.submittedTaskId];
+      void qc.cancelQueries({ queryKey: key, exact: true });
+      qc.setQueryData<TaskTimelineResponse>(key, (tl) => {
+        if (!tl) return;
+        const input: PendingInput = {
+          inputId, taskId: v.submittedTaskId, projectId: v.submittedProjectId, kind: 'followup',
+          source: 'human', body: v.message, payload: {}, state: 'queued',
+          position: (tl.pendingInputs.at(-1)?.position ?? 0) + 1, createdAt: now, updatedAt: now,
+        };
+        return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
+      });
+      return { submitted, inputId, key };
+    },
+    onSuccess: (res, v, optimistic) => {
+      if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
+      if (res.pendingInput) remember(`inp:${res.pendingInput.inputId}`, v.message);
+      qc.setQueryData<TaskTimelineResponse>(optimistic.key, (tl) => {
+        if (!tl || !tl.pendingInputs.some((input) => input.inputId === optimistic.inputId)) return;
+        const pendingInputs = tl.pendingInputs.filter((input) => input.inputId !== optimistic.inputId);
+        if (res.pendingInput && !pendingInputs.some((input) => input.inputId === res.pendingInput?.inputId)) {
+          pendingInputs.push(res.pendingInput);
+        }
+        const attempts = res.attempt && !tl.attempts.some((a) => a.attemptId === res.attempt?.attemptId)
+          ? [...tl.attempts, res.attempt] : tl.attempts;
+        return { ...tl, task: res.task, pendingInputs, attempts };
+      });
+      const isRolloverSwitch = res.rollover?.status === 'switching';
+      if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) toast('将在下一轮发出');
+      if (v.mode === 'steer' && !res.rollover) toast('已打断当前轮，优先执行');
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
     },
-    onError: (e) => toast(errMsg(e), 'err'),
+    onError: (e, v, optimistic) => {
+      if (optimistic) {
+        qc.setQueryData<TaskTimelineResponse>(optimistic.key, (tl) => tl && ({
+          ...tl, pendingInputs: tl.pendingInputs.filter((input) => input.inputId !== optimistic.inputId),
+        }));
+        const draft = composerDrafts.get(v.submittedTaskId);
+        if (!draft.text && !draft.refIds.length) {
+          composerDrafts.set(v.submittedTaskId, optimistic.submitted);
+        }
+      }
+      toast(errMsg(e), 'err');
+    },
   });
 
   const dispatchAnns = useMutation({
@@ -1203,8 +1237,6 @@ function SessionComposer({
       clearDeselected(v.submittedTaskId);
       const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
       if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
-        setText('');
-        setRefIdsState([]);
         setSiteVerified(false);
       }
       if (res.attempt) toast(`已连同 ${v.ids.length} 条批注发出`);
@@ -1220,11 +1252,7 @@ function SessionComposer({
     onMutate: (v) => composerDrafts.get(v.submittedTaskId),
     onSuccess: (msg, v, submitted) => {
       toast(`已发给 @${msg.targetMention ?? ''}`);
-      const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
-      if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
-        setText('');
-        setRefIdsState([]);
-      }
+      composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
       void qc.invalidateQueries({ queryKey: ['task-board', v.submittedTaskId] });
     },
     onError: (e) => toast(errMsg(e), 'err'),
@@ -1246,7 +1274,7 @@ function SessionComposer({
 
   const submit = (steer: boolean) => {
     const msg = text.trim();
-    if (resting || pending) return;
+    if (resting || pending || waitingForTimeline) return;
     const submittedTaskId = task.taskId;
     const submittedParentId = task.parentTaskId;
     const submittedProjectId = task.projectId;
@@ -1296,6 +1324,7 @@ function SessionComposer({
       submittedProjectId,
       message: msg,
       mode,
+      runtime: buildRuntimePayload(),
       referencedTaskIds: refIds.length > 0 ? refIds : undefined,
       verifiedSite: needsVerifyGate ? true : undefined,
       verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
@@ -1309,6 +1338,9 @@ function SessionComposer({
   else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或点击左下角引用对话上下文…';
 
   const renderActionSlot = () => {
+    if (waitingForTimeline) {
+      return <button type="button" className="send-icon-btn is-idle" disabled aria-label="发送"><SendUpIcon size={14} /></button>;
+    }
     if (editing) {
       return (
         <>
@@ -1390,6 +1422,7 @@ function SessionComposer({
     <ComposerView
       inDrawer={inDrawer}
       compact={compact}
+      controlsDisabled={waitingForTimeline}
       editing={!!editing}
       topSlot={topSlot}
       banners={
