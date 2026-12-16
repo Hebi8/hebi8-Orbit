@@ -575,6 +575,7 @@ export interface PAMessage {
 export interface BootstrapResponse {
   workspaceName?: string;
   setup?: SetupStatusView | null;
+  hebi8MainTaskId?: string;
   projects: ProjectView[];
   machines: MachineView[];
   openInboxItems: InboxItemView[];
@@ -1021,6 +1022,9 @@ export interface TaskTimelineResponse {
   boardMembers: BoardMemberCursor[];
   boardMessageCount?: number;
   events: EventRecord[];
+  snapshotSeq?: number;
+  recentAttemptRaw?: Record<string, EventRecord[]>;
+  attemptRawComplete?: Record<string, boolean>;
 }
 
 export interface DiffFileStat {

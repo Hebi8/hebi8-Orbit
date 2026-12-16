@@ -774,7 +774,7 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
   const withDeliveries = tab === 'deliveries' ? threads.filter((t) => t.deliveryCount > 0) : [];
   const timelines = useQueries({
     queries: withDeliveries.map((t) => ({
-      queryKey: ['task-timeline', t.taskId],
+      queryKey: ['task-timeline', t.taskId, 'deliveries'],
       queryFn: () => api.getTaskTimeline(t.taskId),
     })),
   });

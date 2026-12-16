@@ -100,15 +100,15 @@ func TestV2UXEndpoints_WorkspaceArtifactsAndDeleteAnnotation(t *testing.T) {
 	}
 	if _, _, err := st.SaveRyugiBindings(ctx, dlvRes.Delivery.DeliveryID, "/tmp/frozen", protocol.RyugiSyncReady, []protocol.RyugiBindingView{
 		{
-			BindingID:        "rb_1",
-			DeliveryID:       dlvRes.Delivery.DeliveryID,
-			ProjectID:        "demo-app",
-			TaskID:           created.Task.TaskID,
-			FrozenProjectDir: "/tmp/frozen",
-			ArtifactLocator:  "artboard/orbit-ux",
+			BindingID:         "rb_1",
+			DeliveryID:        dlvRes.Delivery.DeliveryID,
+			ProjectID:         "demo-app",
+			TaskID:            created.Task.TaskID,
+			FrozenProjectDir:  "/tmp/frozen",
+			ArtifactLocator:   "artboard/orbit-ux",
 			DerivedArtifactID: "abc",
-			OpenURL:          "https://orbit.example.ts.net:8443/artboard/abc",
-			Active:           true,
+			OpenURL:           "https://orbit.example.ts.net:8443/artboard/abc",
+			Active:            true,
 		},
 	}); err != nil {
 		t.Fatalf("save ryugi binding: %v", err)
@@ -173,5 +173,64 @@ func TestV2UXEndpoints_WorkspaceArtifactsAndDeleteAnnotation(t *testing.T) {
 	defer dResp2.Body.Close()
 	if dResp2.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on deleting missing annotation, got %d", dResp2.StatusCode)
+	}
+}
+
+func TestGetTaskTimelineHTTP_InlineRecentRawOptInOnly(t *testing.T) {
+	repoPath := t.TempDir()
+	_, st, ts := setupPhase1Hub(t, repoPath)
+	ctx := context.Background()
+
+	createBody, _ := json.Marshal(protocol.CreateTaskRequest{Goal: "Test inlineRecentRaw opt-in"})
+	cReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/projects/demo-app/tasks", bytes.NewReader(createBody))
+	cReq.Header.Set("Content-Type", "application/json")
+	cReq.Header.Set("X-Orbit-Request", "1")
+	cResp, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatalf("POST create task: %v", err)
+	}
+	defer cResp.Body.Close()
+	var created protocol.CreateTaskResponse
+	if err := json.NewDecoder(cResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode create task: %v", err)
+	}
+	if created.Attempt == nil {
+		t.Fatalf("expected initial attempt")
+	}
+	payload, _ := json.Marshal(map[string]any{"text": "inline-reply"})
+	if _, err := st.WriteDB().ExecContext(ctx, `
+		INSERT INTO events (event_id, stream_id, project_id, task_id, attempt_id, actor_kind, actor_id, kind, visibility, payload_json, created_at)
+		VALUES (?, ?, 'demo-app', ?, ?, 'runner', 'hub-node', ?, 'raw_acp', ?, 1700000000100)
+	`, "ev_http_inline_1", "task:"+created.Task.TaskID, created.Task.TaskID, created.Attempt.AttemptID, string(protocol.EventACPMessageBatch), string(payload)); err != nil {
+		t.Fatalf("insert raw_acp event: %v", err)
+	}
+
+	// 1. Metadata/CLI callers (?includeRaw=0) receive lightweight response without RecentAttemptRaw.
+	r1, err := http.Get(ts.URL + "/api/tasks/" + created.Task.TaskID + "/timeline?includeRaw=0")
+	if err != nil {
+		t.Fatalf("GET timeline default: %v", err)
+	}
+	defer r1.Body.Close()
+	var tlLight protocol.TaskTimelineResponse
+	if err := json.NewDecoder(r1.Body).Decode(&tlLight); err != nil {
+		t.Fatalf("decode default timeline: %v", err)
+	}
+	if len(tlLight.RecentAttemptRaw) != 0 || len(tlLight.AttemptRawComplete) != 0 {
+		t.Fatalf("expected default timeline to omit recentAttemptRaw, got %d", len(tlLight.RecentAttemptRaw))
+	}
+
+	// 2. Conversation views (?includeRaw=0&inlineRecentRaw=1) receive tail RecentAttemptRaw in 1 RTT.
+	r2, err := http.Get(ts.URL + "/api/tasks/" + created.Task.TaskID + "/timeline?includeRaw=0&inlineRecentRaw=1")
+	if err != nil {
+		t.Fatalf("GET timeline inlineRecentRaw=1: %v", err)
+	}
+	defer r2.Body.Close()
+	var tlInline protocol.TaskTimelineResponse
+	if err := json.NewDecoder(r2.Body).Decode(&tlInline); err != nil {
+		t.Fatalf("decode inline timeline: %v", err)
+	}
+	evs := tlInline.RecentAttemptRaw[created.Attempt.AttemptID]
+	if len(evs) != 1 || !tlInline.AttemptRawComplete[created.Attempt.AttemptID] {
+		t.Fatalf("expected 1 inline raw event with complete=true, got len=%d complete=%v", len(evs), tlInline.AttemptRawComplete[created.Attempt.AttemptID])
 	}
 }

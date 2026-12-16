@@ -1,8 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type {
-  BootstrapResponse, BusBackplaneResponse, ChildTaskView, Hebi8MainResponse, ListChildrenResponse,
-  MachineView, ProjectView, TaskSummary,
+  BootstrapResponse, BusBackplaneResponse, ChildTaskView, EventRecord, Hebi8MainResponse, ListChildrenResponse,
+  MachineView, ProjectView, TaskSummary, TaskTimelineResponse,
 } from '../generated/protocol';
 import {
   api, ApiError, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
@@ -14,11 +14,14 @@ import {
 } from '../lib/viewCache';
 import { pipelineMark } from '../lib/bus';
 import {
+  TIMELINE_INLINE_RECENT_TURNS,
   attemptWatchRegistry,
   bindAttemptRawSyncToQueryClient,
+  mergeAttemptRawEvents,
   type AttemptRawSyncController,
   type BoundAttemptRawSync,
 } from '../lib/attemptStream';
+import { isAttemptLive } from '../lib/format';
 import { resolveClientLocalMachineId } from '../lib/ide';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -452,6 +455,116 @@ export function prefetchTimeline(qc: QueryClient, taskId: string) {
   });
 }
 
+interface TimelineSeqTracker {
+  requiredSeq: number;
+  reconciledSeq: number;
+  timer?: number;
+}
+
+interface TimelineClientState {
+  activeHydrated: Set<string>;
+  seqTrackers: Map<string, TimelineSeqTracker>;
+}
+
+const timelineStateByClient = new WeakMap<QueryClient, TimelineClientState>();
+
+function getTimelineClientState(qc: QueryClient): TimelineClientState {
+  let state = timelineStateByClient.get(qc);
+  if (!state) {
+    const activeHydrated = new Set<string>();
+    const seqTrackers = new Map<string, TimelineSeqTracker>();
+    state = { activeHydrated, seqTrackers };
+    timelineStateByClient.set(qc, state);
+    qc.getQueryCache().subscribe((ev) => {
+      const key = ev.query?.queryKey;
+      if (!Array.isArray(key) || key.length !== 2 || key[0] !== 'task-timeline' || typeof key[1] !== 'string' || !key[1]) {
+        return;
+      }
+      const tid = key[1];
+      if (ev.type === 'removed') {
+        activeHydrated.delete(tid);
+        const tracker = seqTrackers.get(tid);
+        if (tracker?.timer !== undefined) window.clearTimeout(tracker.timer);
+        seqTrackers.delete(tid);
+        return;
+      }
+      if (ev.type === 'observerRemoved' && ev.query.getObserversCount() === 0) {
+        activeHydrated.delete(tid);
+      }
+    });
+  }
+  return state;
+}
+
+/** Records the highest WS/bootstrap seq required for an existing timeline query so pending cold loads reconcile if behind. */
+export function noteTaskTimelineRequiredSeq(qc: QueryClient, taskId: string, targetSeq: number) {
+  if (!taskId || targetSeq <= 0) return;
+  if (!qc.getQueryCache().find({ queryKey: ['task-timeline', taskId], exact: true })) return;
+  const { seqTrackers } = getTimelineClientState(qc);
+  const prev = seqTrackers.get(taskId);
+  if (!prev) {
+    seqTrackers.set(taskId, { requiredSeq: targetSeq, reconciledSeq: 0 });
+  } else if (targetSeq > prev.requiredSeq) {
+    prev.requiredSeq = targetSeq;
+  }
+}
+
+/**
+ * Reconciles mounted or pending timeline queries started from a saved bootstrap placeholder against
+ * the first authoritative `bootstrap.snapshotSeq` (before WS `sinceSeq` begins streaming).
+ */
+export function reconcileConfirmedBootTimelines(qc: QueryClient, bootSnapshotSeq: number | undefined) {
+  if (typeof bootSnapshotSeq !== 'number' || bootSnapshotSeq <= 0) return;
+  for (const query of qc.getQueryCache().findAll({ queryKey: ['task-timeline'] })) {
+    const key = query.queryKey;
+    if (!Array.isArray(key) || key.length !== 2 || typeof key[1] !== 'string' || !key[1]) continue;
+    const tid = key[1];
+    noteTaskTimelineRequiredSeq(qc, tid, bootSnapshotSeq);
+    const tl = query.state.data as TaskTimelineResponse | undefined;
+    if (typeof tl?.snapshotSeq === 'number' && tl.snapshotSeq > 0 && tl.snapshotSeq < bootSnapshotSeq) {
+      void qc.invalidateQueries({ queryKey: ['task-timeline', tid], exact: true }, { cancelRefetch: false });
+    }
+  }
+}
+
+/** Hydrates ['attempt-raw', attemptId] caches and contiguous HTTP cursors from inline timeline tail frames. */
+export function seedTimelineAttemptRaw(qc: QueryClient, tl: TaskTimelineResponse | undefined) {
+  const recent = tl?.recentAttemptRaw;
+  if (!recent) return;
+  const taskId = tl?.task?.taskId;
+  const snapshotSeq = typeof tl?.snapshotSeq === 'number' ? tl.snapshotSeq : 0;
+  if (taskId && snapshotSeq > 0) {
+    const cachedTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
+    if (typeof cachedTl?.snapshotSeq === 'number' && cachedTl.snapshotSeq > snapshotSeq) {
+      return;
+    }
+  }
+  const completeMap = tl?.attemptRawComplete ?? {};
+  const stateById = new Map((tl?.attempts ?? []).map((a) => [a.attemptId, a.state]));
+  const boundSync = getBoundAttemptRawSync(qc);
+  for (const [attemptId, events] of Object.entries(recent)) {
+    if (!attemptId || !Array.isArray(events)) continue;
+    const prevCached = qc.getQueryData<EventRecord[]>(['attempt-raw', attemptId]);
+    if (prevCached === undefined) {
+      boundSync.controller.rewindCursor(attemptId);
+    }
+    const attState = stateById.get(attemptId);
+    const immutable = attState !== undefined ? !isAttemptLive(attState) : false;
+    const wasCaughtUp = boundSync.controller.isCaughtUp(attemptId);
+    const complete = Boolean(completeMap[attemptId]);
+    boundSync.controller.seedFromTimeline(attemptId, events, complete, snapshotSeq, immutable);
+    const merged = mergeAttemptRawEvents(prevCached, events);
+    // Avoid redundant setQueryData when an incomplete prefix brings no new frames over an errored continuation,
+    // preserving React Query's error status alongside the controller's failedGen state.
+    if (prevCached === undefined || merged !== prevCached || !boundSync.controller.isFailedCurrentGen(attemptId)) {
+      qc.setQueryData<EventRecord[]>(['attempt-raw', attemptId], merged);
+    }
+    if (wasCaughtUp && !boundSync.controller.isCaughtUp(attemptId)) {
+      void qc.invalidateQueries({ queryKey: ['attempt-raw', attemptId], exact: true, refetchType: 'active' }, { cancelRefetch: false });
+    }
+  }
+}
+
 export function useTimeline(taskId: string | undefined, remember = true) {
   const qc = useQueryClient();
   const ready = useContext(WorkspaceReady);
@@ -459,7 +572,72 @@ export function useTimeline(taskId: string | undefined, remember = true) {
   const snapshot = useCallback(() => taskId ? readTimeline(taskId) : undefined, [taskId]);
   const query = displayQuery(useQuery({
     queryKey: ['task-timeline', taskId],
-    queryFn: () => api.getTaskTimeline(taskId!),
+    queryFn: async ({ signal }) => {
+      const id = taskId!;
+      const { activeHydrated: activeTimelines, seqTrackers } = getTimelineClientState(qc);
+      const boundSync = getBoundAttemptRawSync(qc);
+      const prevTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', id]);
+      const prevState = qc.getQueryState(['task-timeline', id]);
+      const prevTail = prevTl?.attempts?.slice(-TIMELINE_INLINE_RECENT_TURNS) ?? [];
+      const isColdOrInactive = !activeTimelines.has(id) || !prevTl || prevTail.length === 0;
+      const missingTailRaw =
+        isColdOrInactive &&
+        (!prevTl ||
+          prevTail.length === 0 ||
+          prevTail.some((a) => qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) === undefined));
+      const inactiveStale =
+        !activeTimelines.has(id) &&
+        (Boolean(prevState?.isInvalidated) ||
+          prevTail.some(
+            (a) =>
+              isAttemptLive(a.state) ||
+              (boundSync.controller.hasState(a.attemptId) && !boundSync.controller.isCaughtUp(a.attemptId)),
+          ));
+      const needInlineRaw = missingTailRaw || inactiveStale;
+      const tl = needInlineRaw
+        ? await api.getTaskTimeline(id, { inlineRecentRaw: true })
+        : await api.getTaskTimeline(id);
+      if (signal?.aborted) {
+        return tl;
+      }
+      const latestTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', id]);
+      if (
+        typeof tl?.snapshotSeq === 'number' &&
+        tl.snapshotSeq > 0 &&
+        typeof latestTl?.snapshotSeq === 'number' &&
+        latestTl.snapshotSeq > tl.snapshotSeq
+      ) {
+        return latestTl;
+      }
+      seedTimelineAttemptRaw(qc, tl);
+
+      const tracker = seqTrackers.get(id);
+      const snapSeq = typeof tl?.snapshotSeq === 'number' ? tl.snapshotSeq : 0;
+      const isBehindRequired = Boolean(tracker && snapSeq > 0 && tracker.requiredSeq > snapSeq);
+      if (
+        !isBehindRequired &&
+        (needInlineRaw || Boolean(tl?.recentAttemptRaw) || (tl?.attempts?.length ?? 0) === 0 || prevTl !== undefined)
+      ) {
+        activeTimelines.add(id);
+      }
+
+      if (tracker && isBehindRequired && tracker.requiredSeq > tracker.reconciledSeq) {
+        tracker.reconciledSeq = tracker.requiredSeq;
+        if (tracker.timer === undefined) {
+          tracker.timer = window.setTimeout(() => {
+            tracker.timer = undefined;
+            const cur = qc.getQueryData<TaskTimelineResponse>(['task-timeline', id]);
+            const curSeq = typeof cur?.snapshotSeq === 'number' ? cur.snapshotSeq : 0;
+            if (curSeq < tracker.requiredSeq) {
+              void qc.invalidateQueries({ queryKey: ['task-timeline', id], exact: true, refetchType: 'active' }, { cancelRefetch: false });
+            }
+          }, 0);
+        }
+      } else if (tracker && snapSeq >= tracker.requiredSeq) {
+        tracker.reconciledSeq = snapSeq;
+      }
+      return tl;
+    },
     ...snapshotOptions(snapshot),
     staleTime: wsStatus === 'live' ? 30_000 : 0,
     enabled: !!taskId,
@@ -473,7 +651,13 @@ export function useTimeline(taskId: string | undefined, remember = true) {
     if (!query.data || query.isPlaceholderData) return;
     if (recovering) {
       // These turns stayed mounted throughout the outage, so refetchOnMount won't run.
+      const boundSync = getBoundAttemptRawSync(qc);
       const attempts = new Set(query.data.attempts.map((a) => a.attemptId));
+      for (const aid of attempts) {
+        if (boundSync.controller.isFailedCurrentGen(aid)) {
+          scheduleAttemptRawCatchup(qc, aid);
+        }
+      }
       void qc.refetchQueries({
         queryKey: ['attempt-raw'], type: 'active',
         predicate: (q) => q.state.status === 'error' && attempts.has(String(q.queryKey[1])),
@@ -633,13 +817,29 @@ export function scheduleAttemptRawCatchup(qc: QueryClient, attemptId: string, ta
  *   pushes live `raw_acp` chunks directly into `['attempt-raw', attemptId]` in-place (zero 2s polling).
  * - Automatically falls back to 2s HTTP polling only while WS is disconnected/reconnecting.
  */
-export function useAttemptRaw(attemptId: string | undefined, opts: { enabled: boolean; live: boolean }) {
+export function useAttemptRaw(
+  attemptId: string | undefined,
+  opts: { enabled: boolean; live: boolean; immutable?: boolean },
+) {
   const qc = useQueryClient();
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
   const watching = !!attemptId && opts.enabled && opts.live;
   const boundSync = getBoundAttemptRawSync(qc);
   const settled = !opts.live && boundSync.controller.isSettled(attemptId);
   const lastLive = useRef<string | undefined>(undefined);
+
+  const subscribeSync = useCallback(
+    (onStoreChange: () => void) =>
+      boundSync.controller.subscribe((aid) => {
+        if (!aid || aid === attemptId) onStoreChange();
+      }),
+    [boundSync, attemptId],
+  );
+  const syncFailed = useSyncExternalStore(
+    subscribeSync,
+    () => (attemptId ? boundSync.controller.isFailedCurrentGen(attemptId) : false),
+    () => false,
+  );
 
   useEffect(() => {
     if (!attemptId || !opts.enabled) return;
@@ -651,25 +851,79 @@ export function useAttemptRaw(attemptId: string | undefined, opts: { enabled: bo
     lastLive.current = watching ? attemptId : undefined;
     return () => {
       release?.();
-      if (watching) boundSync.controller.markNeedsCatchup(attemptId);
+      if (watching) {
+        boundSync.controller.markNeedsCatchup(attemptId);
+      } else {
+        queueMicrotask(() => {
+          const q = qc.getQueryCache().find({ queryKey: ['attempt-raw', attemptId], exact: true });
+          if (q && q.state.fetchStatus === 'paused' && !q.isActive()) {
+            void qc.cancelQueries({ queryKey: ['attempt-raw', attemptId], exact: true }, { revert: true, silent: true });
+          }
+        });
+      }
     };
   }, [attemptId, opts.enabled, watching, boundSync, qc]);
 
-  return useQuery({
+  const query = useQuery({
     enabled: !!attemptId && opts.enabled,
     refetchInterval: watching && wsStatus !== 'live' ? 2000 : false,
     queryKey: ['attempt-raw', attemptId],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const id = attemptId!;
-      const res = await boundSync.fetchAndMergePass(id, (aid, afterSeq, limit) => api.getAttemptRaw(aid, afterSeq, limit));
-      if (res.needsMore) {
-        window.setTimeout(() => {
-          void qc.invalidateQueries({ queryKey: ['attempt-raw', id], exact: true, refetchType: 'active' }, { cancelRefetch: false });
-        }, 0);
+      if (
+        boundSync.controller.consumeTimelineSeed(id) &&
+        qc.getQueryData<EventRecord[]>(['attempt-raw', id]) !== undefined
+      ) {
+        return qc.getQueryData<EventRecord[]>(['attempt-raw', id])!;
       }
-      return res.merged;
+      const startGen = boundSync.controller.getState(id).catchupGen;
+      try {
+        const res = await boundSync.fetchAndMergePass(
+          id,
+          (aid, afterSeq, limit) => api.getAttemptRaw(aid, afterSeq, limit),
+          { live: opts.live, signal },
+        );
+        if (res.needsMore) {
+          window.setTimeout(() => {
+            void qc.invalidateQueries({ queryKey: ['attempt-raw', id], exact: true, refetchType: 'active' }, { cancelRefetch: false });
+          }, 0);
+        }
+        return res.merged;
+      } catch (err) {
+        if (boundSync.controller.hasState(id) && boundSync.controller.getState(id).catchupGen !== startGen) {
+          window.setTimeout(() => {
+            const qState = qc.getQueryState(['attempt-raw', id]);
+            if (
+              qState?.fetchStatus === 'idle' &&
+              !boundSync.controller.isCaughtUp(id) &&
+              !boundSync.controller.isFailedCurrentGen(id)
+            ) {
+              void qc.invalidateQueries({ queryKey: ['attempt-raw', id], exact: true, refetchType: 'active' }, { cancelRefetch: false });
+            }
+          }, 0);
+        }
+        throw err;
+      }
     },
     staleTime: settled ? Infinity : 0,
     refetchOnMount: settled ? false : 'always',
   });
+
+  if (!query.isError && syncFailed && !query.isFetching) {
+    const fallbackErr = boundSync.controller.getFailedError(attemptId);
+    const errObj = fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr ?? '载入原始事件流失败'));
+    const hasData = query.data !== undefined;
+    return {
+      ...query,
+      status: 'error',
+      isError: true,
+      isSuccess: false,
+      isPending: false,
+      isLoading: false,
+      isLoadingError: !hasData,
+      isRefetchError: hasData,
+      error: errObj,
+    } as unknown as UseQueryResult<EventRecord[], Error>;
+  }
+  return query;
 }

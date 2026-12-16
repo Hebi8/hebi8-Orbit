@@ -543,8 +543,9 @@ export const api = {
     });
   },
 
-  getTaskTimeline(taskId: string): Promise<TaskTimelineResponse> {
-    return apiFetch<TaskTimelineResponse>(`/api/tasks/${enc(taskId)}/timeline?includeRaw=0`);
+  getTaskTimeline(taskId: string, opts?: { inlineRecentRaw?: boolean }): Promise<TaskTimelineResponse> {
+    const qs = opts?.inlineRecentRaw ? '?includeRaw=0&inlineRecentRaw=1' : '?includeRaw=0';
+    return apiFetch<TaskTimelineResponse>(`/api/tasks/${enc(taskId)}/timeline${qs}`);
   },
 
   listChildren(taskId: string, includeArchived = false): Promise<ListChildrenResponse> {
