@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Eye, FoldVertical, GitBranch, Pin, PinOff, X } from 'lucide-react';
-import type { Hebi8LineNode, Hebi8LineSummary } from '../generated/protocol';
+import type { Adapter, Hebi8LineNode, Hebi8LineSummary } from '../generated/protocol';
 import { useHebi8Expand } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { useResting, toast } from '../store/useWorkbenchStore';
 import { Md } from './Md';
+import { DecisionSection } from './DecisionSection';
 
 export const HEBI8_HEAD_NODE_ID = '__head__';
 
@@ -214,6 +215,9 @@ function TrunkGitNode({
  * - Manual fold button sits in drawer header; HEAD turn count resets to 0 immediately after fold.
  */
 export function Hebi8LineDrawer({
+  taskId,
+  adapter,
+  displayOnly,
   nodes,
   summary,
   pendingTurns,
@@ -224,6 +228,9 @@ export function Hebi8LineDrawer({
   onFold,
   onClose,
 }: {
+  taskId: string;
+  adapter: Adapter;
+  displayOnly: boolean;
   nodes: Hebi8LineNode[];
   summary: Hebi8LineSummary;
   pendingTurns: number;
@@ -353,52 +360,57 @@ export function Hebi8LineDrawer({
       </div>
 
       <div className="h8-drawer-body">
-        <div className="h8-git-scroll" role="tree" aria-label="上下文历史节点">
-          {/* HEAD · 当前活跃段 pinned at top */}
-          <div className="h8-git-group" role="treeitem" aria-selected={isHeadSelected}>
-            <div className="h8-git-item" data-h8-node-id={HEBI8_HEAD_NODE_ID}>
-              <div className="h8-git-rail" aria-hidden="true">
-                <span className="h8-git-line-top is-none" />
-                <span className="h8-git-dot is-head" />
-                <span className={`h8-git-line-bot ${roots.length > 0 ? 'is-active' : 'is-none'}`} />
-              </div>
-              <div className="h8-git-card-wrap">
-                <button
-                  type="button"
-                  className={`h8-git-card is-head ${isHeadSelected ? 'on' : ''}`}
-                  onClick={() => handleSelectNode(HEBI8_HEAD_NODE_ID)}
-                >
-                  <div className="h8-git-card-top">
-                    <span className="h8-head-badge">HEAD</span>
-                    <span className="h8-head-lbl">当前活跃段</span>
-                    <span className="h8-node-count mono">{pendingTurns} 轮</span>
-                  </div>
-                  <div className="h8-git-card-sub">
-                    {pendingTurns > 0
-                      ? '最新对话实时演进中 · 点击查看或归档折叠'
-                      : '暂无新增可折叠轮次'}
-                  </div>
-                </button>
+        <div className="h8-history-scroll">
+          <div className="h8-decisions">
+            <DecisionSection key={taskId} taskId={taskId} adapter={adapter} hebi8 displayOnly={displayOnly} />
+          </div>
+          <div className="h8-git-scroll" role="tree" aria-label="上下文历史节点">
+            {/* The current HEAD stays first in tree order. */}
+            <div className="h8-git-group" role="treeitem" aria-selected={isHeadSelected}>
+              <div className="h8-git-item" data-h8-node-id={HEBI8_HEAD_NODE_ID}>
+                <div className="h8-git-rail" aria-hidden="true">
+                  <span className="h8-git-line-top is-none" />
+                  <span className="h8-git-dot is-head" />
+                  <span className={`h8-git-line-bot ${roots.length > 0 ? 'is-active' : 'is-none'}`} />
+                </div>
+                <div className="h8-git-card-wrap">
+                  <button
+                    type="button"
+                    className={`h8-git-card is-head ${isHeadSelected ? 'on' : ''}`}
+                    onClick={() => handleSelectNode(HEBI8_HEAD_NODE_ID)}
+                  >
+                    <div className="h8-git-card-top">
+                      <span className="h8-head-badge">HEAD</span>
+                      <span className="h8-head-lbl">当前活跃段</span>
+                      <span className="h8-node-count mono">{pendingTurns} 轮</span>
+                    </div>
+                    <div className="h8-git-card-sub">
+                      {pendingTurns > 0
+                        ? '最新对话实时演进中 · 点击查看或归档折叠'
+                        : '暂无新增可折叠轮次'}
+                    </div>
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
 
-          {roots.length === 0 ? (
-            <div className="h8-git-empty">暂无已折叠的历史节点</div>
-          ) : (
-            roots.map((n, idx) => (
-              <TrunkGitNode
-                key={n.id}
-                node={n}
-                isLast={idx === roots.length - 1}
-                nodeMap={nodeMap}
-                selectedId={activeRealNodeId}
-                expandedFoldIds={expandedFoldIds}
-                onToggleFold={toggleFold}
-                onSelect={handleSelectNode}
-              />
-            ))
-          )}
+            {roots.length === 0 ? (
+              <div className="h8-git-empty">暂无已折叠的历史节点</div>
+            ) : (
+              roots.map((n, idx) => (
+                <TrunkGitNode
+                  key={n.id}
+                  node={n}
+                  isLast={idx === roots.length - 1}
+                  nodeMap={nodeMap}
+                  selectedId={activeRealNodeId}
+                  expandedFoldIds={expandedFoldIds}
+                  onToggleFold={toggleFold}
+                  onSelect={handleSelectNode}
+                />
+              ))
+            )}
+          </div>
         </div>
 
         {/* On-demand dismissible detail sheet (ONLY rendered when user selects a node or HEAD) */}

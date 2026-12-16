@@ -1,5 +1,5 @@
 import type {
-  BootstrapResponse, BusBackplaneResponse, BusMailboxView, TaskSummary, WorkspacePresence,
+  BootstrapResponse, BusBackplaneResponse, BusMailboxView, BusMessagePeekView, TaskSummary, WorkspacePresence,
 } from '../generated/protocol';
 import { type api, ApiError, assertWorkWrite } from '../lib/api';
 import type { RSSPollResult, RSSSource, Schedule, Subscription, WakeGate, WebhookSource } from '../lib/bus';
@@ -9,11 +9,32 @@ import { busFixtures, nextPreviewCron, type BusPreset } from './busFixtures';
 type BusAPI = Pick<typeof api, Extract<keyof typeof api, `${string}Bus${string}`>>;
 
 export function previewBus(boot: BootstrapResponse, now: number) {
-  return (paTaskId: string, allTasks: () => TaskSummary[]) => {
+  return (paTaskId: string, allTasks: () => TaskSummary[], mirror: () => { cursor_seq: number; unread: number }) => {
     const start = Date.now();
     const clock = () => now + (Date.now() - start);
     const main = 'task:' + paTaskId;
     const { webhooks, feeds, subscriptions, schedules, gates, tickets, messages, items } = busFixtures(now, main);
+    const reviewGates: BusBackplaneResponse['reviewGates'] = [
+      { parentTaskId: 'lunar', workerTaskId: 'cache', reviewerTaskId: 'reviewer', adapter: 'codex',
+        currentRound: 1, maxRounds: 2, state: 'in_review', lastVerdictSummary: '等待复核离线回读', updatedAt: now },
+      { parentTaskId: 'lunar', workerTaskId: 'spacing', reviewerTaskId: 'reviewer', adapter: 'agy',
+        currentRound: 2, maxRounds: 3, state: 'revising', lastVerdictSummary: '修订窄屏间距', updatedAt: now - 50_000 },
+      { parentTaskId: 'lunar', workerTaskId: 'serial', adapter: 'claude',
+        currentRound: 2, maxRounds: 2, state: 'escalated', lastVerdictSummary: '需要人工确认', updatedAt: now - 100_000 },
+    ];
+    const wakeupEdges: BusBackplaneResponse['wakeupEdges'] = [
+      { edgeId: 'delegate', fromTaskId: 'lunar', toTaskId: 'cache', kind: 'delegation', policy: 'bidirectional', forwardDelivery: false },
+      { edgeId: 'next', fromTaskId: 'cache', toTaskId: 'serial', kind: 'pipeline', policy: 'on_succeeded_once', forwardDelivery: true },
+      { edgeId: 'reply', fromTaskId: 'spacing', toTaskId: 'lunar', kind: 'root_return', policy: 'on_terminal_once', forwardDelivery: true },
+    ];
+    const direct: Record<string, BusMessagePeekView[]> = {
+      'task:lunar': messages,
+      'task:cache': [{ msgId: 'cache-1', msgSeq: 91, fromMailboxId: 'task:spacing', state: 'unread', noWake: false,
+        body: '请核对分屏中的图片。', createdAt: now - 20_000 }],
+      'task:spacing': [{ msgId: 'spacing-1', msgSeq: 92, fromMailboxId: 'task:cache', state: 'unread', noWake: true,
+        body: '布局核对已达自动跳数上限，保留这条消息。', createdAt: now - 15_000 }],
+    };
+    const inboxSub = subscriptions.find((sub) => sub.topic_id === 'hebi8:inbox')!;
     let presence: WorkspacePresence = { status: 'sleeping', note: '明早继续', updatedAt: now - 60_000 };
     let preset: BusPreset = 'failed';
     let next = 0;
@@ -70,8 +91,10 @@ export function previewBus(boot: BootstrapResponse, now: number) {
       const hop = dead || preset === 'hop';
       const live = healthy();
       const subsLive = live && preset !== 'partial';
+      Object.assign(inboxSub, mirror());
       const activeSubs = subscriptions.filter((s) => s.active);
       const ids = new Set(['task:lunar', 'task:spacing', 'task:cache', 'task:reviewer', 'task:serial', main, 'spawn:orbit',
+        ...tasks.filter((t) => t.parentTaskId && !t.archivedAt).map((t) => 'task:' + t.taskId),
         ...activeSubs.map((s) => s.mailbox_id)]);
       const mailboxes = [...ids].sort().map((mailboxId): BusMailboxView => {
         const list = activeSubs.filter((s) => s.mailbox_id === mailboxId);
@@ -79,7 +102,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         return { mailboxId, title: title(id) ?? boot.projects.find((p) => p.projectId === id)?.displayName ?? mailboxId,
           presence: id === 'spacing' ? 'running' : id === 'cache' ? 'detached' : 'idle', machineId: 'mac-node',
           wakePolicy: id === 'spacing' ? 'urgent_only' : mailboxId === main ? 'passive' : 'auto',
-          unreadDirect: id === 'lunar' ? messages.length : 0,
+          unreadDirect: direct[mailboxId]?.length ?? 0,
           activeSubscriptions: subsLive ? list.length : undefined,
           cursorLag: subsLive ? list.reduce((n, item) => n + (item.unread ?? 0), 0) : undefined };
       });
@@ -91,7 +114,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         busStatus: { enabled: enabled(), healthy: live, managed: preset !== 'hop', mode: preset === 'hop' ? 'url' : 'socket',
           pid: live ? 4231 : undefined, instanceId: live ? 'bus-preview-01' : undefined,
           fenced: live ? preset === 'fenced' : undefined, error: preset === 'unhealthy' ? '健康检查超时' : undefined },
-        counts: { armed: gates.filter((g) => g.state === 'armed').length, openHopAlerts: Number(hop),
+        counts: { armed: gates.filter((g) => g.state === 'armed').length, openHopAlerts: hop ? 2 : 0,
           ...(live && { pending: pending.length, leased: leased.length, failed: failed.length,
             rssFailing: feeds.filter((f) => f.enabled && f.consecutive_failures >= 3).length }) },
         wakeTickets: live ? [pending, leased, failed, settled].flatMap((list) => list.slice(0, ticketLimit).map((ticket) => {
@@ -109,26 +132,18 @@ export function previewBus(boot: BootstrapResponse, now: number) {
           satisfiedFacts: g.satisfied_facts, notDuringPresence: g.not_during_presence ?? [], state: g.state,
           busDelivered: g.bus_delivered, triggeredAt: g.triggered_at,
         })),
-        reviewGates: [
-          { parentTaskId: 'lunar', workerTaskId: 'cache', reviewerTaskId: 'reviewer', adapter: 'codex',
-            currentRound: 1, maxRounds: 2, state: 'in_review', lastVerdictSummary: '等待复核离线回读', updatedAt: now },
-          { parentTaskId: 'lunar', workerTaskId: 'spacing', reviewerTaskId: 'reviewer', adapter: 'agy',
-            currentRound: 2, maxRounds: 3, state: 'revising', lastVerdictSummary: '修订窄屏间距', updatedAt: now - 50_000 },
-          { parentTaskId: 'lunar', workerTaskId: 'serial', adapter: 'claude',
-            currentRound: 2, maxRounds: 2, state: 'escalated', lastVerdictSummary: '需要人工确认', updatedAt: now - 100_000 },
-        ],
+        reviewGates,
         barriers: [
           { parentTaskId: 'lunar', barrierGroup: 'layout', totalCount: 3, inFlightCount: 2,
             inFlightTaskIds: ['spacing', 'reviewer'], shortCircuit: false, ready: false },
           { parentTaskId: 'lunar', barrierGroup: 'publish', totalCount: 2, inFlightCount: 1,
             inFlightTaskIds: ['serial'], shortCircuit: true, ready: true },
         ],
-        wakeupEdges: [
-          { edgeId: 'delegate', fromTaskId: 'lunar', toTaskId: 'cache', kind: 'delegation', policy: 'bidirectional', forwardDelivery: false },
-          { edgeId: 'next', fromTaskId: 'cache', toTaskId: 'serial', kind: 'pipeline', policy: 'on_succeeded_once', forwardDelivery: true },
-          { edgeId: 'reply', fromTaskId: 'spacing', toTaskId: 'lunar', kind: 'root_return', policy: 'on_terminal_once', forwardDelivery: true },
-        ],
+        wakeupEdges,
         recentAlerts: [
+          { seq: 86, taskId: 'spacing', alertKey: 'hop-spacing', reason: 'hop_ttl_circuit_breaker',
+            title: '分屏自动回传已熔断', summary: '自动跳数达到上限，消息保留未读。', open: hop, autoHopCount: 5,
+            msgIds: ['spacing-1'], ticketId: 'wake-spacing', traceId: 'trace-spacing', createdAt: now - 12_000 },
           { seq: 84, taskId: 'lunar', alertKey: 'hop-lunar', reason: 'hop_ttl_circuit_breaker',
             title: '自动回传已熔断', summary: '自动跳数达到上限，消息保留未读。', open: hop, autoHopCount: 5,
             msgIds: ['msg-in-1'], ticketId: 'wake-hop', traceId: 'trace-lunar', createdAt: now - 15_000 },
@@ -219,6 +234,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         return { results: [result] };
       },
       async listBusSubscriptions({ mailboxId, topicId, includeInactive } = {}) {
+        Object.assign(inboxSub, mirror());
         return read('subscriptions', { subscriptions: subscriptions.filter((s) => (includeInactive || s.active)
           && (!mailboxId || s.mailbox_id === mailboxId) && (!topicId || s.topic_id === topicId)) }, true);
       },
@@ -300,11 +316,11 @@ export function previewBus(boot: BootstrapResponse, now: number) {
       },
       async peekBusMessages({ mailboxId, afterSeq = 0, limit = 20, msgId }) {
         if (!healthy()) throw new ApiError(503, 'ERR_BUS_UNAVAILABLE', '暂不可达');
-        const unread = mailboxId === 'task:lunar' ? messages : [];
+        const unread = direct[mailboxId] ?? [];
         const page = msgId ? unread.filter((m) => m.msgId === msgId) : unread.filter((m) => m.msgSeq > afterSeq).slice(0, limit);
         return structuredClone({ messages: page, remainingUnread: unread.length });
       },
     };
-    return { ...methods, setBusPreset };
+    return { methods: { ...methods, setBusPreset }, reviewGates, wakeupEdges };
   };
 }

@@ -411,8 +411,7 @@ func (s *Store) ListHebi8Inbox(ctx context.Context, unreadOnly bool) (protocol.H
 // ackHebi8InboxShownMapTx atomically advances hebi8_ack_seq ONLY for the exact (taskId -> shownSeq)
 // items rendered into a Hebi8 attempt's <hebi8_participated_inbox> block (using MIN(last_event_seq, shownSeq)
 // so concurrent H+1 updates and budget-folded omitted tasks remain unread).
-// Returns the highest safe contiguous event_seq watermark that busd's hebi8:inbox cursor may advance to
-// without skipping any still-unread participated task's events.
+// The returned maximum bounds the mirror scan. Only per-task ACKs authorize consumption.
 func ackHebi8InboxShownMapTx(ctx context.Context, tx *sql.Tx, shown map[string]int64) (int64, error) {
 	if len(shown) == 0 {
 		return 0, nil
@@ -448,54 +447,42 @@ func ackHebi8InboxShownMapTx(ctx context.Context, tx *sql.Tx, shown map[string]i
 	if maxAcked <= 0 {
 		return 0, nil
 	}
-	return computeSafeHebi8BusCursorTx(ctx, tx)
+	return maxHebi8AckSeqTx(ctx, tx)
 }
 
-// computeSafeHebi8BusCursorTx derives the highest contiguous event_seq safe to advance on
-// busd's hebi8:inbox subscription cursor from persisted human_participated_tasks rows:
-// - If 0 unread participated tasks remain, returns the global MAX(hebi8_ack_seq) across active rows
-//   (so multi-round partial reads advance busd all the way to the highest acknowledged event once clear).
-// - If unread tasks remain, caps strictly below MIN(last_event_seq) of remaining unread rows so
-//   older omitted items are never skipped in busd.
-func computeSafeHebi8BusCursorTx(ctx context.Context, tx *sql.Tx) (int64, error) {
-	var globalMaxAcked int64
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(h.hebi8_ack_seq), 0)
-		FROM human_participated_tasks h
-		JOIN tasks t ON t.task_id = h.task_id
-		WHERE h.active = 1
-		  AND t.archived_at IS NULL
-		  AND t.project_id != ?
-	`, protocol.PAProjectID).Scan(&globalMaxAcked); err != nil {
-		return 0, err
-	}
-	if globalMaxAcked <= 0 {
-		return 0, nil
-	}
-	var unreadCount int
-	var minUnreadLastSeq sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*), MIN(h.last_event_seq)
-		FROM human_participated_tasks h
-		JOIN tasks t ON t.task_id = h.task_id
-		WHERE h.active = 1
-		  AND t.archived_at IS NULL
-		  AND t.project_id != ?
-		  AND h.last_event_seq > h.hebi8_ack_seq
-	`, protocol.PAProjectID).Scan(&unreadCount, &minUnreadLastSeq); err != nil {
-		return 0, err
-	}
-	if unreadCount == 0 {
-		return globalMaxAcked, nil
-	}
-	if !minUnreadLastSeq.Valid || minUnreadLastSeq.Int64 <= 1 {
-		return 0, nil
-	}
-	bound := minUnreadLastSeq.Int64 - 1
-	if bound > globalMaxAcked {
-		bound = globalMaxAcked
-	}
-	return bound, nil
+// A later partial ACK can unblock items already acknowledged on an earlier pass.
+// The maximum is a scan limit, not a contiguous cursor in busd's item order.
+func maxHebi8AckSeqTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var seq int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(hebi8_ack_seq), 0) FROM human_participated_tasks WHERE active = 1
+	`).Scan(&seq)
+	return seq, err
+}
+
+// Hebi8InboxAckWatermarks snapshots the durable ACKs before paging through the mirror.
+// A task's last_event_seq cannot tell us whether its earlier feed items were read.
+func (s *Store) Hebi8InboxAckWatermarks(ctx context.Context) (map[string]int64, error) {
+	acked := make(map[string]int64)
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT task_id, hebi8_ack_seq FROM human_participated_tasks WHERE hebi8_ack_seq > 0
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var seq int64
+			if err := rows.Scan(&id, &seq); err != nil {
+				return err
+			}
+			acked[id] = seq
+		}
+		return rows.Err()
+	})
+	return acked, err
 }
 
 // AckHebi8Inbox atomically advances hebi8_ack_seq for participated tasks up to req.UpToSeq
@@ -593,15 +580,13 @@ func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckReq
 		`, protocol.PAProjectID).Scan(&resp.UnreadCount); err != nil {
 			return err
 		}
-		safeBusSeq, err := computeSafeHebi8BusCursorTx(ctx, tx)
+		maxAcked, err := maxHebi8AckSeqTx(ctx, tx)
 		if err != nil {
 			return err
 		}
 		switch {
 		case len(cleanTaskIDs) > 0:
-			// Task-filtered ack: advance busd only up to the contiguous global safe watermark
-			// (which reaches global MAX(hebi8_ack_seq) once UnreadCount == 0, or caps below remaining unread).
-			resp.UpToSeq = safeBusSeq
+			resp.UpToSeq = maxAcked
 		case req.UpToSeq <= 0 && req.All:
 			// Snapshot-bounded full ack: capture MAX(events.seq) inside this BEGIN IMMEDIATE tx
 			// so post-commit concurrent events are never consumed by subsequent busd pagination.
@@ -609,13 +594,13 @@ func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckReq
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events`).Scan(&txMaxEventSeq); err != nil {
 				return err
 			}
-			if safeBusSeq > txMaxEventSeq {
-				txMaxEventSeq = safeBusSeq
+			if maxAcked > txMaxEventSeq {
+				txMaxEventSeq = maxAcked
 			}
 			resp.UpToSeq = txMaxEventSeq
 		default:
-			if resp.UnreadCount == 0 && safeBusSeq > resp.UpToSeq {
-				resp.UpToSeq = safeBusSeq
+			if resp.UnreadCount == 0 && maxAcked > resp.UpToSeq {
+				resp.UpToSeq = maxAcked
 			}
 		}
 		return nil

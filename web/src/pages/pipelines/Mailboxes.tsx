@@ -1,43 +1,17 @@
 import { useState } from 'react';
 import { Search } from 'lucide-react';
-import type { BusMailboxView, BusMessagePeekView } from '../../generated/protocol';
-import { api, errMsg } from '../../lib/api';
+import type { BusMailboxView } from '../../generated/protocol';
+import { useMessagePeek } from '../../hooks/useMessagePeek';
 import { paths } from '../../lib/router';
 import { CopyValue, Disclosure, ErrorLine, Section, Timestamp, matches } from './shared';
 import { TaskLink, Unavailable, type ProjectionProps } from './projection';
 
 function MessagePeek({ mailbox }: { mailbox: BusMailboxView }) {
-  const [unread, setUnread] = useState(mailbox.unreadDirect);
-  const [rows, setRows] = useState<BusMessagePeekView[]>([]);
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [more, setMore] = useState(false);
-  const [error, setError] = useState('');
-  // Plaintext belongs only to this explicitly opened panel. No polling, snapshots or read ACK.
-  const load = async () => {
-    if (busy) return;
-    setOpen(true);
-    setBusy(true);
-    setError('');
-    try {
-      const afterSeq = rows.at(-1)?.msgSeq ?? 0;
-      const { messages, remainingUnread } = await api.peekBusMessages({ mailboxId: mailbox.mailboxId, afterSeq, limit: 20 });
-      setRows([...rows, ...messages]);
-      setUnread(remainingUnread);
-      setMore(messages.length === 20 && rows.length + messages.length < remainingUnread);
-    } catch (e) {
-      setError(errMsg(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { unread, rows, open, busy, more, error, load, toggle } = useMessagePeek(mailbox.mailboxId);
   return <>
-    <button className="btn" type="button" aria-expanded={open} disabled={busy} onClick={() => {
-      if (open) { setOpen(false); setRows([]); setMore(false); }
-      else void load();
-    }}>{open ? '收起消息' : `查看未读直达 · ${mailbox.unreadDirect}`}</button>
+    <button className="btn" type="button" aria-expanded={open} disabled={busy} onClick={toggle}>{open ? '收起消息' : `查看未读直达 · ${mailbox.unreadDirect}`}</button>
     {open && <section aria-label="只读消息" className="pipe-peek">
-      <h3>未读总量 {unread} · 只读</h3>
+      <h3>未读总量 {unread ?? mailbox.unreadDirect} · 只读</h3>
       {rows.map((m) => <article key={m.msgId}>
         <div className="pipe-inline pipe-sub">
           <CopyValue label="复制消息 ID" value={m.msgId} />

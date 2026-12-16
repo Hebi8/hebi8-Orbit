@@ -729,6 +729,9 @@ export interface ChildTaskView {
   projectId: string;
   projectName?: string;
   parentTaskId: string;
+  afterTaskId?: string;
+  settlePolicy?: string;
+  barrierGroup?: string;
   delegatedByAttemptId?: string;
   delegatedRole?: string;
   title: string;

@@ -2748,10 +2748,8 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 /* Hebi8 Vertical Git-Tree Drawer (HEAD pinned at top, older nodes descending) */
 .h8-drawer-hd-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .h8-drawer-fold-btn { height: 24px !important; padding: 0 8px !important; font-size: 11px !important; }
-.h8-git-scroll {
-  flex: 1; min-height: 0; overflow-y: auto; padding: 12px 12px 16px;
-  display: flex; flex-direction: column;
-}
+.h8-history-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.h8-git-scroll { display: flex; flex-direction: column; padding: 12px 12px 16px; }
 .h8-git-group { display: flex; flex-direction: column; }
 .h8-git-item { position: relative; display: flex; align-items: stretch; gap: 8px; }
 .h8-git-rail {
@@ -4111,4 +4109,116 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .media-scroll button[aria-pressed="true"] { cursor: zoom-out; }
 @media (prefers-reduced-motion: reduce) {
   .tryment-stage, .tryment-ring, .rest-rail { transition: none; animation: none; }
+}
+
+/* Context details share the open right rail in sessions and the Hebi8 tree. */
+.h8-decisions {
+  padding: 8px 14px;
+  background: var(--filament) bottom / 100% 1px no-repeat;
+}
+.decision-ledger, .child-form, .child-relations {
+  min-width: 0; overflow-wrap: anywhere; color: var(--fg2); font-size: 11.5px; line-height: 1.6;
+}
+.decision-ledger { padding: 2px 6px; }
+.decision-tier { color: var(--muted); }
+.decision-tier .mono { color: var(--accent); }
+.decision-ledger .flink { padding: 4px 0; color: var(--fg2); }
+.decision-rule { background: var(--filament) top / 100% 1px no-repeat; margin-top: 6px; padding: 10px 0 2px; }
+.rule-gap, .rule-scope, .rule-quotes small { font-size: 10.5px; color: var(--muted); }
+.rule-gap { margin-bottom: 4px; color: var(--tryment-steel); }
+.rule-key { color: var(--fg); font-weight: 500; }
+.rule-scope { margin-bottom: 4px; }
+.decision-rule p, .rule-quotes blockquote, .rule-quotes label, .child-peek p { white-space: pre-wrap; }
+.rule-quotes { margin-top: 5px; max-height: min(36dvh, 300px); overflow-y: auto; }
+.rule-quotes summary, .child-relations summary { width: fit-content; cursor: pointer; }
+.rule-quotes summary, .child-peek-toggle, .decision-ledger .lk, .working-view .lk { color: var(--tryment-steel); }
+.rule-quotes small { display: block; white-space: normal; }
+.rule-quotes label, .child-review-toggle { display: flex; align-items: baseline; gap: 6px; padding: 4px 0; cursor: pointer; }
+.rule-quotes input, .child-review-toggle input { flex: none; accent-color: var(--accent); }
+.rule-quotes blockquote, .rule-impact, .child-gate, .child-peek {
+  margin-block: 6px; padding-left: 9px; border-left: 1.5px solid var(--accent-line);
+}
+.rule-impact strong { display: block; color: var(--warn); font-weight: 500; margin-bottom: 3px; }
+.decision-editor, .context-actions { margin-top: 7px; }
+.context-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.context-actions .btn { border-radius: 99px; height: 24px; }
+.decision-ledger .flink:hover, .rule-quotes summary:hover, .child-relations :is(summary, button, a):hover { color: var(--fg); }
+.child-create {
+  display: inline-flex; align-items: center; gap: 2px; height: 24px; padding-inline: 5px;
+  font-size: 11px; color: var(--accent); border-radius: 99px;
+}
+.child-create:hover:not(:disabled), .child-create[aria-expanded=true] { background: var(--accent-bg); }
+.child-create:disabled, .child-form fieldset:disabled { opacity: .5; }
+.child-form { padding: 4px 3px 11px; background: var(--filament) bottom / 100% 1px no-repeat; }
+.child-form fieldset { min-width: 0; }
+.child-form fieldset, .child-gate { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.child-form textarea, .decision-editor textarea {
+  display: block; resize: vertical; font-size: 12px; line-height: 1.55; background: var(--hover);
+}
+.child-choice { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.child-choice > span { flex: none; color: var(--muted); }
+.child-choice .arch-drop-wrap { flex: 0 1 auto; min-width: 0; }
+.child-choice .arch-drop-btn { max-width: 100%; height: 25px; font-size: 11.5px; }
+.child-choice .arch-drop-menu { min-width: 140px; max-width: 204px; max-height: min(230px, 40dvh); }
+.child-choice .arch-drop-item .ell { white-space: normal; overflow-wrap: anywhere; }
+.child-relations:not(:empty) { padding: 0 12px 6px 7px; margin-top: -2px; font-size: 10.5px; color: var(--muted); }
+.child-relations a, .child-relations > span { display: block; width: fit-content; }
+.child-relations details[open] { padding-bottom: 3px; }
+.child-relations details a { padding-left: 9px; }
+.child-peek { max-height: 220px; overflow-y: auto; font-size: 11.5px; color: var(--fg2); }
+.child-peek article + article { padding-top: 6px; }
+.child-peek .faint { color: var(--muted); font-size: 10.5px; }
+
+/* An anchored, read-only snapshot, above the session dock and clear of native chrome. */
+.working-view {
+  position: fixed; inset: 0 0 0 auto; margin: 0; width: min(540px, 100vw); max-width: none;
+  height: 100dvh; max-height: none; color: var(--fg2); background: var(--bg);
+  padding: var(--chrome-height, 0px) 0 0; border: 0; border-left: 1px solid var(--line2);
+}
+.working-view::backdrop { background: var(--scrim); }
+.working-view-body { display: flex; flex-direction: column; height: 100%; }
+.working-view header {
+  display: flex; align-items: center; gap: 12px; flex: none; padding: 12px 14px 12px 22px;
+  background: var(--filament) bottom / 100% 1px no-repeat; font-size: 11.5px;
+}
+.working-view header h2 { font-size: 14px; color: var(--fg); font-weight: 550; }
+.working-view header button { margin-left: auto; }
+.working-view-scroll { overflow: auto; padding: 20px 22px 40px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.view-totals, .view-budget > div, .view-budget dd { display: flex; align-items: center; gap: 10px; }
+.view-totals { justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
+.view-totals strong { color: var(--fg); font-size: 14px; font-weight: 500; }
+.view-budget { display: grid; gap: 4px; margin-bottom: 10px; }
+.view-budget dt { flex: 0 0 8em; }
+.view-budget dd { flex: 1; min-width: 0; }
+.view-budget .mono { min-width: 82px; text-align: right; }
+.unit-rail { flex: 1; height: 2px; background: var(--line2); }
+.unit-rail span { display: block; height: 100%; background: var(--tryment-steel); }
+.view-rendered {
+  white-space: pre-wrap; font-size: 12px; line-height: 1.75; color: var(--fg);
+  margin-top: 16px; padding-top: 16px; background: var(--filament) top / 100% 1px no-repeat;
+}
+
+/* The inbox remains readable above the rest rail. Only the quick brief is a composer action. */
+.h8-inbox-bar, .h8-inbox-toggle, .h8-inbox-actions, .h8-inbox-item { display: flex; align-items: center; gap: 8px; }
+.h8-inbox-bar .h8-prompt-bar { flex: 1; min-width: 0; }
+.h8-inbox-toggle {
+  flex: none; font-size: 12px; color: var(--fg2); gap: 5px; padding: 7px 8px; border-radius: 99px;
+}
+.h8-inbox-toggle:is(:hover, [aria-expanded=true]) { background: var(--hover); color: var(--fg); }
+.h8-inbox-toggle .mono { color: var(--accent); }
+.h8-inbox { max-height: min(34dvh, 310px); overflow-y: auto; margin-top: 4px; padding-inline: 9px; }
+.h8-inbox-actions, .h8-inbox-item { justify-content: space-between; font-size: 11.5px; padding-block: 5px; }
+.h8-inbox-item { background: var(--filament) top / 100% 1px no-repeat; padding-block: 9px; }
+.h8-inbox-item .grow { overflow-wrap: anywhere; min-width: 0; }
+.h8-inbox-item .btn { flex: none; color: var(--accent); }
+.h8-inbox-title { font-size: 12.5px; color: var(--fg); font-weight: 500; }
+.h8-inbox-title:hover { text-decoration: underline; }
+.h8-inbox-parent { margin-left: 8px; font-size: 11px; color: var(--muted); }
+.h8-inbox-item p { color: var(--fg2); line-height: 1.55; margin: 4px 0 0; white-space: pre-wrap; }
+.cwrap.is-resting .h8-prompt-wrap { padding: 8px 12px 0; margin-bottom: 0; }
+@media (max-width: 767px) {
+  .h8-inbox-bar { flex-wrap: wrap; gap: 1px; }
+  .h8-inbox-bar .h8-prompt-bar { flex-basis: 100%; }
+  .h8-inbox-parent { display: block; margin-left: 0; }
+  .working-view-scroll { padding: 16px 16px 40px; }
 }

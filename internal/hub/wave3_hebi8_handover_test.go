@@ -2384,6 +2384,11 @@ func TestWave3_R1_6_QueueBlockedMirrorAndBusdCursorMultiPageCatchup(t *testing.T
 		}
 	}
 
+	// Mirror the synthetic events in the authoritative participation row as well.
+	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE human_participated_tasks SET last_event_seq=10135 WHERE task_id=?`, qTask.Task.TaskID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Advance cursor up to event_seq=10125 via POST /api/hebi8/inbox/ack (crosses the 100-item page boundary!).
 	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/inbox/ack", protocol.Hebi8InboxAckRequest{
 		UpToSeq: 10125,

@@ -77,13 +77,13 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 - 「解除」同键提交 `change:"release"` 和解除摘要。现有解析器按 `(task,artifact,condition,ruleId)` 取最新确认，release 也会清掉同键生效项。有冲突时明示「同时解除当前规则」及原文，不能伪装成仅隐藏候选。201 后重取决策和视图，历史不删。
 - 「查看工作视图」打开只读抽屉，主线取主任务 ID，同走 `GET /api/tasks/{taskId}/context/working-view?adapter=…`。展示 `WorkingViewResponse.rendered`、`sections[].units/budget`、`taskUnits/subjectUnits/totalUnits/maxUnits`、主体跳过原因。总量 ≤ 5,000 units（按 UTF-8 字节数除以 3 向上取整），不启动回合、不推进游标。
 
-**参与信箱**　`PAPage` 在 Composer 上方与「快速汇总」分列，顶栏仍只有树入口。以 `GET /api/hebi8/inbox` 的 `unreadCount` 决定折叠入口，展开按服务端顺序列标题、子会话归属、`lastSummary` 与跳转。点标题直达 `#/t/<taskId>`，不隐式 ACK。每行「已阅」发 `POST /api/hebi8/inbox/ack`，体为 `{taskIds:[taskId],upToSeq:lastEventSeq}`，整批用 `{upToSeq:maxEventSeq}`。成功刷新 inbox 和 main，绝不发送 brief、followup 或唤醒，H+1 保持未读。现有 handler 对正水位调用全局 `advanceHebi8BusInboxCursor`，按行确认须同步修正为只推进连续已确认前缀，不越过另一任务未读项。主库逐任务 ACK 为准，镜像仍为 `wake_mode=never`。休眠时可读不可确认。
+**参与信箱**　`PAPage` 在 Composer 上方与「快速汇总」分列，顶栏仍只有树入口。以 `GET /api/hebi8/inbox` 的 `unreadCount` 决定折叠入口，展开按服务端顺序列标题、子会话归属、`lastSummary` 与跳转。点标题直达 `#/t/<taskId>`，不隐式 ACK。每行「已阅」发 `POST /api/hebi8/inbox/ack`，体为 `{taskIds:[taskId],upToSeq:lastEventSeq}`，整批用 `{upToSeq:maxEventSeq}`。成功刷新 inbox 和 main，绝不发送 brief、followup 或唤醒，H+1 保持未读。`advanceHebi8BusInboxCursor` 逐条校验镜像的任务 ID 与事件序号，只推进连续已确认前缀，不越过另一任务的较早未读项。主库逐任务 ACK 为准，镜像仍为 `wake_mode=never`。休眠时可读不可确认。
 
 **协作子会话**　非 Hebi8、未归档的顶层任务在 `RightCard` 区标题旁提供「新建」，零子会话也可用。展开同级表单，使用现有 `POST /api/tasks/{taskId}/children` 与 `CreateChildTaskRequest`。必填 goal，沿用项目/机器/Agent 选择器。可选项如下。
 
 - `reviewGate?: ReviewGateSpec` 含 `adapter/model/effort/rubric/maxRounds`。默认沿用 worker 适配器，可另选，禁止 manual 与 ssh_deploy。轮数 1–3，默认 2。Hub 负责在同父下建立 reviewer，`notifyParent=false`，最大深度仍为 1。
-- `afterTaskId` 仅选同父未归档兄弟。前置最近一次业务执行成功、无活跃回合且无锁定审查门时可立即衔接，否则等待。失败、取消、过期、待核对或审查升级的前置不能新选。保留串行与扇出、同项目交付衔接、跨项目仅传上下文、失败级联取消。
-- 在原行标题下按需显示 `Barrier 2/3`、`ReviewGate R1/2 · in_review`、`revising` 或 `escalated`、`after → 前置标题` 等细字，关联对象可跳转。沿用「消息板 →」。门、批次和告警取[背部投影](#dto)。给 `ChildTaskView` 补可选 `afterTaskId/settlePolicy/barrierGroup`，从 tasks 读取，边触发后也能回看。未读直达与熔断只按需展开[只读预览](#peek)，不消票、不增行尾图标。
+- `afterTaskId` 仅选同父未归档兄弟。前置最近一次业务执行成功、无活跃回合且无锁定审查门时可立即衔接，否则等待。失败、取消、过期、待核对或审查升级的前置不能新选。对空闲的 `in_review` 兄弟，仅在表单打开后通过 `GET /api/tasks/{taskId}/transcript?limit=1` 核对最近一次业务执行，前置选择器只缓存状态。保留串行与扇出、同项目交付衔接、跨项目仅传上下文、失败级联取消。
+- 在原行标题下按需显示 `Barrier 2/3`、`ReviewGate R1/2 · in_review`、`revising` 或 `escalated`、`after → 前置标题` 等细字，关联对象可跳转。沿用「消息板 →」。门、批次和告警取[背部投影](#dto)。`ChildTaskView` 的可选 `afterTaskId/settlePolicy/barrierGroup` 从 `tasks` 读取，边触发后也能回看。未读直达与熔断只按需展开[只读预览](#peek)，不消票、不增行尾图标。
 
 <a id="wave-3b"></a>
 ### Wave 3B · Lody PA v2/v3 与 46 次折叠审计回流

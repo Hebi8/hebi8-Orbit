@@ -1,4 +1,4 @@
-import type { AgentModeOption, AgentProbe, MachineView, SessionAdapter } from '../generated/protocol';
+import { SessionAdapterValues, type AgentModeOption, type AgentProbe, type MachineView, type SessionAdapter } from '../generated/protocol.ts';
 
 export const ADAPTER_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -67,6 +67,13 @@ export function resolveModeSelection(
     return probeDef;
   }
   return '';
+}
+
+export function sessionAdapters(m: MachineView) {
+  return SessionAdapterValues.filter((id) => {
+    const probe = m.agents?.find((p) => p.adapter === id);
+    return probe ? probe.enabled && probe.state === 'ready' : m.adapters?.includes(id);
+  });
 }
 
 export function findAgentProbe(

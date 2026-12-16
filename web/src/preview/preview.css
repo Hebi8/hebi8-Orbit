@@ -35,6 +35,9 @@
     left: auto; right: 8px; top: 8px; bottom: auto;
     align-items: flex-end; flex-direction: column-reverse; max-width: calc(100vw - 16px);
   }
+  #root:has(.dock.mobile-open > .fcard) .preview-switcher {
+    left: 8px; right: auto; align-items: flex-start;
+  }
   .app-stage .main .thead, .sub-drawer .sub-hd, .rev-dialog .rev-h, .h8-drawer .h8-drawer-hd { padding-right: 44px; }
   .app-stage .main .pipelines-header { padding-right: 12px; }
   .pipelines-header .hb { margin-right: 32px; }

@@ -1,0 +1,96 @@
+package hub_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"testing"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
+)
+
+func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
+	env := setupWave1Env(t)
+	ctx := t.Context()
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	var main protocol.Hebi8MainResponse
+	if code != http.StatusOK || json.Unmarshal(raw, &main) != nil {
+		t.Fatalf("main = %d: %s", code, raw)
+	}
+	create := func(title string, last int64) string {
+		t.Helper()
+		res, err := env.st.CreateTask(ctx, store.CreateTaskParams{ProjectID: "demo-app", Goal: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE human_participated_tasks SET last_event_seq=? WHERE task_id=?`, last, res.Task.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		return res.Task.TaskID
+	}
+	ingest := func(taskID string, seq int64) {
+		t.Helper()
+		code, raw := env.doAPI(t, http.MethodPost, "/api/v1/bus/ingest", map[string]any{
+			"topic_id": "hebi8:inbox", "topic_kind": "custom", "suppress_wake": true,
+			"dedup_key": fmt.Sprintf("interleaved-%d", seq), "title": "Progress",
+			"payload": map[string]any{"task_id": taskID, "event_seq": seq},
+		}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("ingest = %d: %s", code, raw)
+		}
+	}
+	ack := func(req protocol.Hebi8InboxAckRequest, unread int, remaining ...int64) {
+		t.Helper()
+		code, raw := env.doAPI(t, http.MethodPost, "/api/hebi8/inbox/ack", req, nil)
+		var resp protocol.Hebi8InboxAckResponse
+		if code != http.StatusOK || json.Unmarshal(raw, &resp) != nil || resp.UnreadCount != unread {
+			t.Fatalf("ack %+v, want %d unread, got %d: %s", req, unread, code, raw)
+		}
+		code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/news", map[string]any{
+			"mailbox_id": "task:" + main.Task.TaskID, "topic_id": "hebi8:inbox", "peek": true,
+		}, nil)
+		var news struct {
+			Items []struct {
+				Payload struct {
+					Seq int64 `json:"event_seq"`
+				} `json:"payload"`
+			} `json:"items"`
+		}
+		if code != http.StatusOK || json.Unmarshal(raw, &news) != nil {
+			t.Fatalf("peek = %d: %s", code, raw)
+		}
+		var got []int64
+		for _, item := range news.Items {
+			got = append(got, item.Payload.Seq)
+		}
+		if !slices.Equal(got, remaining) {
+			t.Fatalf("after %+v, bus feed = %v, want %v", req, got, remaining)
+		}
+	}
+
+	a, b := create("A", 103), create("B", 104)
+	ingest(a, 101)
+	ingest(b, 102)
+	ingest(a, 103)
+	ingest(b, 104)
+	// B's newest update is later than A's, but its first unread update precedes A's.
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{a}, UpToSeq: 103}, 1, 102, 103, 104)
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{b}, UpToSeq: 102}, 1, 104)
+
+	snapshot, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || snapshot.MaxEventSeq != 104 {
+		t.Fatalf("snapshot: %+v, %v", snapshot, err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE human_participated_tasks SET last_event_seq=105 WHERE task_id=?`, a); err != nil {
+		t.Fatal(err)
+	}
+	ingest(a, 105)
+	ack(protocol.Hebi8InboxAckRequest{UpToSeq: snapshot.MaxEventSeq}, 1, 105)
+	inbox, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || len(inbox.Items) != 1 || inbox.Items[0].TaskID != a || inbox.Items[0].LastEventSeq != 105 {
+		t.Fatalf("H+1 missing: %+v, %v", inbox, err)
+	}
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{a}, UpToSeq: 105}, 0)
+}

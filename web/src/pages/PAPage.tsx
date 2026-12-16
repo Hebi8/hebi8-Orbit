@@ -3,10 +3,11 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, GitBranch, Sparkles, X, Zap } from 'lucide-react';
 import type { BootstrapResponse, Hebi8MainResponse } from '../generated/protocol';
 import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
+import { Hebi8Inbox } from '../components/Hebi8Inbox';
 import { MdLinkProvider } from '../components/Md';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
-import { useAllTasks, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline } from '../hooks/queries';
+import { useAllTasks, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline, useWorkReadOnly } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { PA_PROJECT_ID, effectiveReadyWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
@@ -65,6 +66,7 @@ function Hebi8MainView({
   const activeTaskId = mainTask?.taskId || boot.hebi8MainTaskId || undefined;
   const tlq = useTimeline(activeTaskId);
   const displayOnly = mainQ.isPlaceholderData || tlq.isPlaceholderData;
+  const readOnly = useWorkReadOnly(displayOnly);
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
 
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -128,6 +130,7 @@ function Hebi8MainView({
         void qc.invalidateQueries({ queryKey: ['task-timeline', activeTaskId] });
       }
       void qc.invalidateQueries({ queryKey: ['hebi8-main'] });
+      void qc.invalidateQueries({ queryKey: ['hebi8-inbox'] });
       void qc.invalidateQueries({ queryKey: ['project-tasks', PA_PROJECT_ID] });
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     },
@@ -201,7 +204,7 @@ function Hebi8MainView({
 
   const resting = useResting();
   const showQuickBrief = !resting && updatedTopLevelCount > 0 && dismissedAtCount !== updatedTopLevelCount;
-  const quickBriefPrompt = `请帮我快速汇总当前 ${updatedTopLevelCount} 个有更新的顶层会话进展、待确认审批与阻塞项，并按优先级给出接下来的建议。`;
+  const quickBriefPrompt = `请帮我快速汇总当前 ${updatedTopLevelCount} 个有更新的参与会话进展、待确认审批与阻塞项，并按优先级给出接下来的建议。`;
 
   const openFoldNode = (nodeId: string) => {
     setSelectedNodeId(nodeId);
@@ -209,43 +212,41 @@ function Hebi8MainView({
   };
 
   const quickBriefSlot = showQuickBrief ? (
-    <div className="h8-prompt-wrap">
-      <div className="h8-prompt-bar" role="region" aria-label="快速汇总建议">
-        <button
-          type="button"
-          className="h8-prompt-chip"
-          title="点击填充汇总提示词到输入框"
-          onClick={() => {
-            setDraftInsert((prev) => ({ id: (prev?.id ?? 0) + 1, text: quickBriefPrompt }));
-          }}
-        >
-          <span className="h8-prompt-ico" aria-hidden="true">
-            <Zap size={12.5} strokeWidth={1.8} />
-          </span>
-          <span>快速汇总 {updatedTopLevelCount} 个未读会话的新进展与阻塞项</span>
-        </button>
-        <button
-          type="button"
-          className="h8-prompt-send"
-          title="立即发送汇总请求"
-          disabled={displayOnly || !hasReadyAgent || busy || quickSend.isPending || !activeTaskId}
-          onClick={() => {
-            setDismissedAtCount(updatedTopLevelCount);
-            quickSend.mutate(quickBriefPrompt);
-          }}
-        >
-          {quickSend.isPending ? '发送中…' : '直接发送'}
-        </button>
-        <button
-          type="button"
-          className="ib h8-prompt-dismiss"
-          title="暂不需要"
-          aria-label="关闭快速汇总建议"
-          onClick={() => setDismissedAtCount(updatedTopLevelCount)}
-        >
-          <X size={12.5} strokeWidth={1.8} />
-        </button>
-      </div>
+    <div className="h8-prompt-bar" role="region" aria-label="快速汇总建议">
+      <button
+        type="button"
+        className="h8-prompt-chip"
+        title="点击填充汇总提示词到输入框"
+        onClick={() => {
+          setDraftInsert((prev) => ({ id: (prev?.id ?? 0) + 1, text: quickBriefPrompt }));
+        }}
+      >
+        <span className="h8-prompt-ico" aria-hidden="true">
+          <Zap size={12.5} strokeWidth={1.8} />
+        </span>
+        <span>快速汇总 {updatedTopLevelCount} 个未读会话的新进展与阻塞项</span>
+      </button>
+      <button
+        type="button"
+        className="h8-prompt-send"
+        title="立即发送汇总请求"
+        disabled={readOnly || !hasReadyAgent || busy || quickSend.isPending || !activeTaskId}
+        onClick={() => {
+          setDismissedAtCount(updatedTopLevelCount);
+          quickSend.mutate(quickBriefPrompt);
+        }}
+      >
+        {quickSend.isPending ? '发送中…' : '直接发送'}
+      </button>
+      <button
+        type="button"
+        className="ib h8-prompt-dismiss"
+        title="暂不需要"
+        aria-label="关闭快速汇总建议"
+        onClick={() => setDismissedAtCount(updatedTopLevelCount)}
+      >
+        <X size={12.5} strokeWidth={1.8} />
+      </button>
     </div>
   ) : null;
 
@@ -331,7 +332,7 @@ function Hebi8MainView({
             boot={boot}
             extraTasks={recentNonPATasksQ.data}
             emptySlot={emptyWelcome}
-            composerTopSlot={quickBriefSlot}
+            composerTopSlot={<Hebi8Inbox readOnly={readOnly} tasks={recentNonPATasksQ.data}>{quickBriefSlot}</Hebi8Inbox>}
             composerDraftInsert={draftInsert}
             onOpenFoldNode={openFoldNode}
           />
@@ -350,6 +351,9 @@ function Hebi8MainView({
                 recommendedSshHost={hebi8SshHost}
               >
                 <Hebi8LineDrawer
+                  taskId={activeTaskId}
+                  adapter={tlq.data.task.preferredAdapter}
+                  displayOnly={displayOnly}
                   nodes={nodes}
                   summary={lineSummary}
                   pendingTurns={pendingTurns}

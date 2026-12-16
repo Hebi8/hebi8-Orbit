@@ -15,6 +15,7 @@ import type {
 import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '../lib/api';
 import { patchApproval } from '../lib/approvalCache';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
+import { PA_PROJECT_ID } from '../lib/format';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
@@ -91,6 +92,12 @@ export function collectInvalidations(
     const kind = ev.kind;
     if (ev.visibility === 'inbox') add('bootstrap');
 
+    if (kind === 'context.decision') {
+      add('context-decisions', tid);
+      add('working-view', tid);
+      continue;
+    }
+
     // Streaming frames never need a parent lookup through the task lists.
     if (kind.startsWith('acp.')) {
       const streamable = isStreamableRawACPEvent(ev);
@@ -118,6 +125,21 @@ export function collectInvalidations(
     }
 
     if (/^(bus|task|attempt|approval|delivery)\./.test(kind)) add(BUS_KEY);
+
+    // A dispatched input can promote a worker. Streaming ACP frames never change the ledger.
+    if (kind === 'attempt.started' || kind === 'queue.updated' || kind === 'attempt.finished') {
+      add('context-decisions', tid);
+      add('context-inputs', tid);
+    }
+    if (/^(task|attempt|approval|delivery|queue)\./.test(kind) || kind === 'hebi8.folded' || kind === 'session.rollover') {
+      add('working-view', tid);
+      if (parentTaskId) add('working-view', parentTaskId);
+    }
+    if (kind === 'attempt.finished' || kind === 'attempt.state_changed' || kind === 'delivery.published' ||
+        kind === 'queue.updated' || kind.startsWith('approval.') || kind.startsWith('task.')) {
+      add('hebi8-inbox');
+      add('hebi8-main');
+    }
 
     if (kind === 'task.child_spawned' || kind === 'task.child_updated') {
       add('task-timeline', tid);
@@ -412,6 +434,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     let backoffMs = 1000;
     let hasConnectedOnce = false;
     let needsReconnectCatchup = false;
+    let observedHebi8Attempt = '';
     const invalidations = batchInvalidations(queryClient);
     let busTimer: number | undefined;
     const queueBusRefresh = () => {
@@ -463,6 +486,11 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           attemptWatchRegistry.forget(ev.attemptId);
         }
         if (isStreamableRawACPEvent(ev) && ev.attemptId) {
+          // The Hub can ACK its injected inbox on the first observed output, before turn end.
+          if (ev.projectId === PA_PROJECT_ID && ev.attemptId !== observedHebi8Attempt) {
+            observedHebi8Attempt = ev.attemptId;
+            invalidations.enqueue([['hebi8-main'], ['hebi8-inbox']]);
+          }
           const list = rawByAttempt.get(ev.attemptId);
           if (list) list.push(ev);
           else rawByAttempt.set(ev.attemptId, [ev]);
@@ -606,6 +634,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             liveBuffer.length = 0;
             if (needsReconnectCatchup) {
               needsReconnectCatchup = false;
+              invalidations.enqueue([['context-decisions'], ['context-inputs'], ['working-view'], ['hebi8-inbox'], ['hebi8-main']]);
               invalidations.flush();
               queueBusRefresh();
               useWorkbenchStore.getState().bumpWSReconnectSeq();

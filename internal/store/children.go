@@ -85,6 +85,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 	}
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
 		SELECT t.task_id, t.project_id, COALESCE(p.display_name, ''), t.parent_task_id,
+		       t.after_task_id, t.settle_policy, t.barrier_group,
 		       t.delegated_by_attempt_id, t.delegated_role,
 		       t.title, t.goal, t.state, t.preferred_adapter,
 		       t.desired_config_json,
@@ -115,6 +116,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		var archivedAt sql.NullInt64
 		if err := rows.Scan(
 			&c.TaskID, &c.ProjectID, &projName, &c.ParentTaskID,
+			&c.AfterTaskID, &c.SettlePolicy, &c.BarrierGroup,
 			&delBy, &delRole,
 			&c.Title, &c.Goal, &stateStr, &adp,
 			&cfgJSON, &activeAtt, &latestDlv,

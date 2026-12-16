@@ -18,7 +18,6 @@ import type {
   ProjectPartView,
   SessionAdapter,
 } from '../generated/protocol';
-import { SessionAdapterValues } from '../generated/protocol';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { GitZshBadge } from '../components/GitZshBadge';
 import { PageHeader } from '../components/PageHeader';
@@ -30,6 +29,7 @@ import {
   probeEfforts,
   probeModels,
   probeModes,
+  sessionAdapters,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
 import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
@@ -252,7 +252,6 @@ export function NewThreadPage({
   }, [m, pid, project, activePart?.partId, execMachines, effectiveLocalId, initialMachineId, initialAdapter]);
 
   const selectedMachine = execMachines.find((x) => x.machineId === machineId) ?? execMachines[0];
-  const machineProbes = selectedMachine?.agents ?? [];
 
   const matchedLocation: ProjectLocationView | undefined = useMemo(() => {
     if (!activePart || !selectedMachine) return undefined;
@@ -300,16 +299,7 @@ export function NewThreadPage({
     return n;
   }, [execMachines]);
 
-  const readyAdaptersOnMachine = useMemo(() => {
-    const ready: SessionAdapter[] = [];
-    for (const adp of SessionAdapterValues) {
-      const probe = machineProbes.find((p) => p.adapter === adp);
-      if (probe ? probe.state === 'ready' && probe.enabled : (selectedMachine?.adapters ?? []).includes(adp)) {
-        ready.push(adp);
-      }
-    }
-    return ready;
-  }, [machineProbes, selectedMachine]);
+  const readyAdaptersOnMachine = useMemo(() => selectedMachine ? sessionAdapters(selectedMachine) : [], [selectedMachine]);
 
   const machineHasReadyAgent = readyAdaptersOnMachine.length > 0;
 

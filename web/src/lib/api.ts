@@ -7,6 +7,7 @@ import type {
   SubscriptionInput, WakeGate, WebhookInput, WebhookSource,
 } from './bus';
 import type {
+  Adapter,
   BusBackplaneResponse,
   BusMessagePeekResponse,
   WorkspacePresence,
@@ -30,6 +31,7 @@ import type {
   CompleteOnboardingRequest,
   CompleteOnboardingResponse,
   CompleteReviewResponse,
+  ContextDecision,
   CreateAnnotationRequest,
   CreateAnnotationResponse,
   CreateChildTaskRequest,
@@ -57,6 +59,9 @@ import type {
   Hebi8ExpandResponse,
   Hebi8FoldRequest,
   Hebi8FoldResponse,
+  Hebi8InboxAckRequest,
+  Hebi8InboxAckResponse,
+  Hebi8InboxResponse,
   Hebi8LineResponse,
   Hebi8MainResponse,
   Hebi8PinResponse,
@@ -91,6 +96,7 @@ import type {
   ProjectSuggestionsResponse,
   ProjectView,
   PromoteFolderChangesResponse,
+  RecordContextDecisionRequest,
   RetryTaskRequest,
   RetryTaskResponse,
   RevokeClientResponse,
@@ -105,9 +111,12 @@ import type {
   TailscaleEnableRequest,
   TailscaleEnableResponse,
   TaskBoardResponse,
+  TaskContextDecisionsResponse,
+  TaskContextInputsResponse,
   TaskSource,
   TaskSummary,
   TaskTimelineResponse,
+  TaskTranscriptResponse,
   UpdateMachineAgentRequest,
   UpdateMachineRequest,
   UpdateNetworkSettingsRequest,
@@ -116,6 +125,7 @@ import type {
   UpdateProjectSettingsRequest,
   WSTicketResponse,
   WorkerStreamResponse,
+  WorkingViewResponse,
 } from '../generated/protocol';
 import {
   buildDesktopHelperEndpoint,
@@ -232,7 +242,7 @@ export function workOffline(s: ReturnType<typeof useWorkbenchStore.getState>) {
 
 export function assertWorkWrite(requireOnline = true) {
   const state = useWorkbenchStore.getState();
-  if (state.previewPhase === 'umbra' || isCurfewActive(state.curfewCutoff)) {
+  if (state.curfewActive || state.previewPhase === 'umbra' || isCurfewActive(state.curfewCutoff)) {
     throw new ApiError(0, 'CURFEW_ACTIVE', '已转入夜间背阳静默 · 明日自动接续');
   }
   if (requireOnline && (workOffline(state) || globalThis.navigator?.onLine === false)) {
@@ -248,7 +258,8 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
 
   const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
     && (json as UpdateMachineRequest).allowedRoots !== undefined;
-  if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing)) {
+  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/decisions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
+  if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing || liveAction)) {
     assertWorkWrite();
   } else if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
     assertWorkWrite(false);
@@ -548,6 +559,27 @@ export const api = {
     return apiFetch<TaskTimelineResponse>(`/api/tasks/${enc(taskId)}/timeline${qs}`);
   },
 
+  getTaskContextDecisions(taskId: string): Promise<TaskContextDecisionsResponse> {
+    return apiFetch(`/api/tasks/${enc(taskId)}/context/decisions`);
+  },
+
+  recordTaskContextDecision(taskId: string, json: RecordContextDecisionRequest): Promise<ContextDecision> {
+    return apiFetch(`/api/tasks/${enc(taskId)}/context/decisions`, { method: 'POST', json });
+  },
+
+  getTaskContextInputs(taskId: string): Promise<TaskContextInputsResponse> {
+    return apiFetch(`/api/tasks/${enc(taskId)}/context/inputs`);
+  },
+
+  getTaskWorkingView(taskId: string, adapter: Adapter): Promise<WorkingViewResponse> {
+    return apiFetch(`/api/tasks/${enc(taskId)}/context/working-view?adapter=${enc(adapter)}`);
+  },
+
+  async getLatestAttemptState(taskId: string) {
+    const { turns } = await apiFetch<TaskTranscriptResponse>(`/api/tasks/${enc(taskId)}/transcript?limit=1`);
+    return turns.at(0)?.state ?? null;
+  },
+
   listChildren(taskId: string, includeArchived = false): Promise<ListChildrenResponse> {
     const qs = includeArchived ? '?includeArchived=1' : '';
     return apiFetch<ListChildrenResponse>(`/api/tasks/${enc(taskId)}/children${qs}`);
@@ -700,6 +732,22 @@ export const api = {
 
   getHebi8Main(): Promise<Hebi8MainResponse> {
     return apiFetch<Hebi8MainResponse>('/api/hebi8/main');
+  },
+
+  getHebi8Decisions(): Promise<TaskContextDecisionsResponse> {
+    return apiFetch('/api/hebi8/decisions');
+  },
+
+  recordHebi8Decision(json: RecordContextDecisionRequest): Promise<ContextDecision> {
+    return apiFetch('/api/hebi8/decisions', { method: 'POST', json });
+  },
+
+  getHebi8Inbox(): Promise<Hebi8InboxResponse> {
+    return apiFetch('/api/hebi8/inbox');
+  },
+
+  ackHebi8Inbox(json: Hebi8InboxAckRequest): Promise<Hebi8InboxAckResponse> {
+    return apiFetch('/api/hebi8/inbox/ack', { method: 'POST', json });
   },
 
   foldHebi8(req: Hebi8FoldRequest = {}): Promise<Hebi8FoldResponse> {

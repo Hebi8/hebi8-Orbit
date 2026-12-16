@@ -1,12 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type {
-  BootstrapResponse, BusBackplaneResponse, ChildTaskView, EventRecord, Hebi8MainResponse, ListChildrenResponse,
-  MachineView, ProjectView, TaskSummary, TaskTimelineResponse,
+  Adapter, BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
+  Hebi8InboxAckRequest, Hebi8MainResponse, ListChildrenResponse, MachineView, ProjectView,
+  RecordContextDecisionRequest, TaskSummary, TaskTimelineResponse,
 } from '../generated/protocol';
 import {
   api, ApiError, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
-  readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken,
+  readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken, workOffline,
 } from '../lib/api';
 import { isPreview, workspaceKey } from '../preview/mode';
 import {
@@ -23,11 +24,21 @@ import {
 } from '../lib/attemptStream';
 import { isAttemptLive } from '../lib/format';
 import { resolveClientLocalMachineId } from '../lib/ide';
-import { useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export const BUS_KEY = workspaceKey('bus');
 // Only a live bootstrap authorizes writes, seen watermarks and telemetry.
 export const WorkspaceReady = createContext(true);
+
+export function useWorkReadOnly(displayOnly = false) {
+  const ready = useContext(WorkspaceReady);
+  const resting = useResting();
+  const offline = useWorkbenchStore(workOffline);
+  return displayOnly || !ready || resting || offline || navigator.onLine === false;
+}
+
+// Run the API's live write guard immediately. An offline mutation must never pause and replay.
+const liveMutation = { networkMode: 'always', retry: false } as const;
 
 function unauthorized(error: unknown) {
   return error instanceof ApiError && error.status === 401;
@@ -687,6 +698,75 @@ export function useTaskChildren(taskId: string | undefined, enabled = true, incl
       );
       return hasLive && wsStatus !== 'live' ? 4_000 : false;
     },
+  });
+}
+
+export function useSpawnChild(parentId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    ...liveMutation,
+    mutationFn: (req: CreateChildTaskRequest) => api.spawnChild(parentId, req),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['task-children', parentId] }),
+      qc.invalidateQueries({ queryKey: ['task-timeline', parentId] }),
+      qc.invalidateQueries({ queryKey: ['task-board', parentId] }),
+      qc.invalidateQueries({ queryKey: ['project-tasks'] }),
+      qc.invalidateQueries({ queryKey: ['all-tasks'] }),
+      qc.invalidateQueries({ queryKey: ['bootstrap'] }),
+      refreshBus(qc),
+    ]),
+  });
+}
+
+export function useContextDecisions(taskId: string, hebi8: boolean) {
+  return useQuery({
+    queryKey: ['context-decisions', taskId],
+    queryFn: () => hebi8 ? api.getHebi8Decisions() : api.getTaskContextDecisions(taskId),
+    staleTime: 0,
+  });
+}
+
+export function useContextInputs(taskId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['context-inputs', taskId], queryFn: () => api.getTaskContextInputs(taskId), enabled,
+  });
+}
+
+export function useWorkingView(taskId: string, adapter: Adapter, enabled: boolean) {
+  return useQuery({
+    queryKey: ['working-view', taskId, adapter], queryFn: () => api.getTaskWorkingView(taskId, adapter),
+    enabled, staleTime: 0,
+  });
+}
+
+export function useRecordContextDecision(taskId: string, hebi8: boolean, refreshView: () => Promise<unknown>) {
+  const qc = useQueryClient();
+  return useMutation({
+    ...liveMutation,
+    mutationFn: (req: RecordContextDecisionRequest) =>
+      hebi8 ? api.recordHebi8Decision(req) : api.recordTaskContextDecision(taskId, req),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['context-decisions', taskId] }),
+      refreshView(),
+    ]),
+  });
+}
+
+export function useHebi8Inbox() {
+  return useQuery({
+    queryKey: ['hebi8-inbox'], queryFn: api.getHebi8Inbox, staleTime: 0, refetchOnWindowFocus: true,
+  });
+}
+
+export function useAckHebi8Inbox() {
+  const qc = useQueryClient();
+  return useMutation({
+    ...liveMutation,
+    mutationFn: (req: Hebi8InboxAckRequest) => api.ackHebi8Inbox(req),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ['hebi8-inbox'] }),
+      qc.invalidateQueries({ queryKey: ['hebi8-main'] }),
+    ]),
   });
 }
 

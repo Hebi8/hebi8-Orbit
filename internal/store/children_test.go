@@ -55,6 +55,39 @@ func setupSubsessionStore(t *testing.T) *store.Store {
 	return st
 }
 
+func TestListChildTasksRetainsFiredPipelineAndBarrier(t *testing.T) {
+	st := setupSubsessionStore(t)
+	ctx := t.Context()
+	create := func(parent, after string) string {
+		t.Helper()
+		params := store.CreateTaskParams{ProjectID: "demo-app", Goal: "Build", ParentTaskID: parent, AfterTaskID: after}
+		if parent != "" {
+			params.SettlePolicy, params.BarrierGroup = "barrier", "batch"
+		}
+		res, err := st.CreateTask(ctx, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Task.TaskID
+	}
+	parent := create("", "")
+	a := create(parent, "")
+	b := create(parent, a)
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE wakeup_edges SET state='fired' WHERE kind='pipeline' AND to_task_id=?`, b); err != nil {
+		t.Fatal(err)
+	}
+	children, err := st.ListChildTasks(ctx, parent, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range children {
+		if child.TaskID == b && child.AfterTaskID == a && child.SettlePolicy == "barrier" && child.BarrierGroup == "batch" {
+			return
+		}
+	}
+	t.Fatalf("missing fired pipeline relation: %+v", children)
+}
+
 func TestSubsession_DepthAndActiveChildLimits(t *testing.T) {
 	ctx := context.Background()
 	st := setupSubsessionStore(t)

@@ -1,21 +1,25 @@
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Brain, Check, ChevronDown, ChevronRight, FileText, Link2, MessageSquare, Plus, X } from 'lucide-react';
+import { Brain, Check, FileText, Link2, MessageSquare, Plus, X } from 'lucide-react';
 import type {
   BoardMemberCursor,
+  BootstrapResponse,
   ChildTaskView,
   InboxItemView,
-  MachineView,
   ProjectView,
   TaskBoardResponse,
   TaskSourceKind,
   TaskTimelineResponse,
 } from '../generated/protocol';
+import { ContextSection } from '../components/ContextSection';
+import { DecisionSection } from '../components/DecisionSection';
 import { ArtIcon, DiffIcon, SwarmIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
 import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
 import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
-import { useDelivery } from '../hooks/queries';
+import { useBusBackplane, useDelivery, useWorkReadOnly } from '../hooks/queries';
+import { ChildSessionRow } from './ChildSessionRow';
+import { ChildTaskForm } from './ChildTaskForm';
 import { api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import {
@@ -25,7 +29,6 @@ import {
   childSessionMark,
   cleanMachineName,
   memberStateLabel,
-  taskTitle,
   type SessionMark,
 } from '../lib/format';
 import { navigate, paths } from '../lib/router';
@@ -72,47 +75,6 @@ function SourceIcon({ kind }: { kind: TaskSourceKind }) {
   return <FileText size={12.5} strokeWidth={1.6} className="faint" />;
 }
 
-function RightSection({
-  secKey,
-  title,
-  count,
-  collapsed,
-  onToggle,
-  action,
-  children,
-}: {
-  secKey: string;
-  title: string;
-  count?: number;
-  collapsed: boolean;
-  onToggle: (key: string) => void;
-  action?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className={`fsec ${collapsed ? 'is-collapsed' : ''}`}>
-      <div className="fsec-hd-row">
-        <button
-          type="button"
-          className="fsec-toggle"
-          aria-expanded={!collapsed}
-          onClick={() => onToggle(secKey)}
-        >
-          {collapsed ? (
-            <ChevronRight size={12} strokeWidth={1.8} className="fsec-chev" aria-hidden="true" />
-          ) : (
-            <ChevronDown size={12} strokeWidth={1.8} className="fsec-chev" aria-hidden="true" />
-          )}
-          <span>{title}</span>
-          {count !== undefined && <span className="fsec-cnt">{count}</span>}
-        </button>
-        {action}
-      </div>
-      {!collapsed && <div className="fsec-body">{children}</div>}
-    </div>
-  );
-}
-
 /**
  * Compact, collapsible right context panel (Orbit v4):
  * - Top section: Code Changes (`+N −M` / `Checkpoint` opening Source Review)
@@ -123,7 +85,7 @@ export function RightCard({
   tl,
   displayOnly = false,
   project,
-  machines,
+  boot,
   board,
   childrenList,
   inboxByTask,
@@ -134,7 +96,7 @@ export function RightCard({
   tl: TaskTimelineResponse;
   displayOnly?: boolean;
   project?: ProjectView;
-  machines: MachineView[];
+  boot: BootstrapResponse;
   board?: TaskBoardResponse;
   childrenList?: ChildTaskView[];
   inboxByTask?: ReadonlyMap<string, InboxItemView[]>;
@@ -146,7 +108,10 @@ export function RightCard({
   const openReview = useWorkbenchStore((s) => s.openReview);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(readCollapsedMap);
+  const { machines } = boot;
   const readOnly = useResting() || displayOnly;
+  const childLocked = useWorkReadOnly(displayOnly);
+  const [creating, setCreating] = useState(false);
   const [adding, setAdding] = useState(false);
   const [kind, setKind] = useState<WritableSourceKind>('link');
   const [label, setLabel] = useState('');
@@ -186,7 +151,9 @@ export function RightCard({
   const effectiveChildren = isChildSession || isPA ? [] : (childrenList ?? tl.children ?? []);
   const totalSubs = effectiveChildren.length + nativeMembers.length;
   const boardMsgCount = Math.max(board?.messages?.length ?? 0, tl.boardMessageCount ?? 0);
-  const showSubsSection = !isChildSession && !isPA && (totalSubs > 0 || tl.task.workerCount > 0 || boardMsgCount > 0);
+  const canCreate = !isChildSession && !isPA && !tl.task.archivedAt;
+  const showSubsSection = canCreate || (!isChildSession && !isPA && (totalSubs > 0 || tl.task.workerCount > 0 || boardMsgCount > 0));
+  const projection = useBusBackplane(boot, !collapsedMap.subs && effectiveChildren.length > 0, creating);
 
   const lastAttempt = tl.attempts[tl.attempts.length - 1];
   const matchedPart = lastAttempt?.partId ? project?.parts?.find((p) => p.partId === lastAttempt.partId) : project?.parts?.[0];
@@ -226,7 +193,7 @@ export function RightCard({
   return (
     <aside className="fcard" aria-label={isChildSession ? '子会话上下文浮卡' : '会话上下文'}>
       {latestCode && (
-        <RightSection
+        <ContextSection
           secKey="diff"
           title="代码变动"
           collapsed={!!collapsedMap.diff}
@@ -267,11 +234,11 @@ export function RightCard({
               <span className="fx mono ok-t">✓</span>
             ) : null}
           </button>
-        </RightSection>
+        </ContextSection>
       )}
 
       {sessionArtifacts.length > 0 && (
-        <RightSection
+        <ContextSection
           secKey="artifacts"
           title="Artifacts"
           count={sessionArtifacts.length}
@@ -291,35 +258,35 @@ export function RightCard({
               <span className="dlv-kind-tag">{artifactShortLabel(art.kind)}</span>
             </button>
           ))}
-        </RightSection>
+        </ContextSection>
       )}
 
       {showSubsSection && (
-        <RightSection
+        <ContextSection
           secKey="subs"
           title="协作子会话"
           count={totalSubs || undefined}
           collapsed={!!collapsedMap.subs}
           onToggle={toggleSec}
+          action={canCreate && <button type="button" className="child-create" aria-label="新建协作子会话"
+            aria-expanded={creating && !collapsedMap.subs} disabled={childLocked}
+            onClick={() => {
+              if (collapsedMap.subs) toggleSec('subs');
+              setCreating(!creating || !!collapsedMap.subs);
+            }}>
+            <Plus size={12} /> 新建
+          </button>}
         >
-          {effectiveChildren.map((c) => {
-            const mark = childSessionMark(c, inboxByTask?.get(c.taskId), seenTasks);
-            return (
-              <button
-                type="button"
-                key={c.taskId}
-                className="frow"
-                onClick={() => {
-                  if (onOpenChild) onOpenChild(c.taskId);
-                  else navigate(paths.session(taskId, undefined, c.taskId));
-                }}
-                title={c.goal || taskTitle(c)}
-              >
-                <span className="ell grow">{taskTitle(c)}</span>
-                <StatusMark mark={mark} />
-              </button>
-            );
-          })}
+          {canCreate && creating && <ChildTaskForm key={taskId} boot={boot} parent={tl.task} siblings={effectiveChildren}
+            gates={projection.isError ? undefined : projection.data?.reviewGates} readOnly={childLocked} onClose={() => setCreating(false)} />}
+          {effectiveChildren.map((child) => (
+            <ChildSessionRow key={child.taskId} child={child} siblings={effectiveChildren} sample={projection.data}
+              mark={childSessionMark(child, inboxByTask?.get(child.taskId), seenTasks)}
+              onOpen={() => {
+                if (onOpenChild) onOpenChild(child.taskId);
+                else navigate(paths.session(taskId, undefined, child.taskId));
+              }} />
+          ))}
           {nativeMembers.map((m) => (
             <button
               type="button"
@@ -338,16 +305,22 @@ export function RightCard({
               <StatusMark mark={nativeMemberMark(m)} />
             </button>
           ))}
-          {totalSubs === 0 && boardMsgCount === 0 && <div className="fsub">有协作子任务</div>}
           {(effectiveChildren.length > 0 || nativeMembers.length > 0 || boardMsgCount > 0) && (
             <button type="button" className="flink" onClick={onOpenBoard}>
               <SwarmIcon size={12} /> 消息板{boardMsgCount > 0 ? ` (${boardMsgCount})` : ''} →
             </button>
           )}
-        </RightSection>
+        </ContextSection>
       )}
 
-      <RightSection
+      <DecisionSection
+        key={taskId}
+        taskId={taskId}
+        adapter={tl.task.preferredAdapter}
+        displayOnly={displayOnly || !!tl.task.archivedAt}
+      />
+
+      <ContextSection
         secKey="workspace"
         title="工作区与来源"
         count={tl.sources.length > 0 ? tl.sources.length : undefined}
@@ -454,7 +427,7 @@ export function RightCard({
             </button>
           )
         )}
-      </RightSection>
+      </ContextSection>
     </aside>
   );
 }

@@ -368,6 +368,9 @@ type ChildTaskView struct {
 	ProjectID            string    `json:"projectId"`
 	ProjectName          string    `json:"projectName,omitempty"`
 	ParentTaskID         string    `json:"parentTaskId"`
+	AfterTaskID          string    `json:"afterTaskId,omitempty"`
+	SettlePolicy         string    `json:"settlePolicy,omitempty"`
+	BarrierGroup         string    `json:"barrierGroup,omitempty"`
 	DelegatedByAttemptID string    `json:"delegatedByAttemptId,omitempty"`
 	DelegatedRole        string    `json:"delegatedRole,omitempty"`
 	Title                string    `json:"title"`

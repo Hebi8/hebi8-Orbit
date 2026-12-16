@@ -1400,7 +1400,7 @@ func (s *Server) ensureHebi8BusInboxSubscription(ctx context.Context) (string, e
 }
 
 func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) {
-	if s.bus == nil || !s.bus.Enabled() {
+	if s.bus == nil || !s.bus.Enabled() || upToSeq <= 0 {
 		return
 	}
 	s.hebi8BusCursorMu.Lock()
@@ -1414,21 +1414,8 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 		pageLimit = 100
 		maxPages  = 1000
 	)
-	if upToSeq <= 0 {
-		for range maxPages {
-			if ctx.Err() != nil {
-				return
-			}
-			news, err := s.bus.PullNews(ctx, busPullNewsRequest{
-				MailboxID: mb,
-				TopicID:   busHebi8InboxTopicID,
-				Limit:     pageLimit,
-				Peek:      false,
-			})
-			if err != nil || len(news.Items) == 0 {
-				return
-			}
-		}
+	acked, err := s.store.Hebi8InboxAckWatermarks(ctx)
+	if err != nil {
 		return
 	}
 
@@ -1455,9 +1442,11 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 		hitBoundary := false
 		for _, it := range news.Items {
 			var p struct {
-				EventSeq int64 `json:"event_seq"`
+				TaskID   string `json:"task_id"`
+				EventSeq int64  `json:"event_seq"`
 			}
-			if len(it.Payload) > 0 && json.Unmarshal(it.Payload, &p) == nil && p.EventSeq > upToSeq {
+			// PullNews returns item_seq order. A gap in any task stops the entire prefix.
+			if json.Unmarshal(it.Payload, &p) != nil || p.EventSeq <= 0 || p.EventSeq > upToSeq || p.EventSeq > acked[p.TaskID] {
 				hitBoundary = true
 				break
 			}

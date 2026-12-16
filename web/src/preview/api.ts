@@ -8,6 +8,8 @@ import { diffFile, diffText } from './diff';
 import { media } from './media';
 import { mainId, previewTimelines } from './timelines';
 import { listDirs, previewWorkspace } from './workspace';
+import { previewContinuity } from './continuity';
+import { previewParticipation } from './participation';
 
 type Hub = typeof api;
 type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
@@ -20,6 +22,14 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
   const getMachine = (id: string) => boot.machines.find((m) => m.machineId === id)!;
   const allTasks = () => Array.from(timelines.values(), (tl) => tl.task);
+  const inbox = previewParticipation(timelines);
+  const { methods, reviewGates, wakeupEdges } = bus(pa.task.taskId, allTasks, inbox.mirror);
+  const boards = new Map([[mainId, board]]);
+  function boardFor(taskId: string) {
+    const root = timelines.get(taskId)!.task.parentTaskId || taskId;
+    if (!boards.has(root)) boards.set(root, { taskId: root, latestSeq: 0, members: [], messages: [] });
+    return boards.get(root)!;
+  }
   const renameHub = (alias: string) => {
     const host = network.hubHost!;
     host.displayAlias = alias.trim();
@@ -31,7 +41,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   let checkpoint = false;
   let locked = false;
   let pendingTurns = 2;
-  let unreadCount = 3;
   const pins = new Set<string>();
   const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
 
@@ -87,7 +96,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     if (id === mainId && checkpoint) locked = true;
     if (id === pa.task.taskId) {
       pendingTurns++;
-      unreadCount = 0;
+      if (!body.startsWith('/')) inbox.ack({ all: true });
+    } else {
+      inbox.observe(id, '已记录在当前预览会话中。');
     }
     const attempt = turn(tl, body, '已记录在当前预览会话中。可以继续查看上面的交付和批注。', machineId ? { machineId } : {});
     finish(tl);
@@ -108,7 +119,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   }
 
   return {
-    ...bus(pa.task.taskId, allTasks),
+    ...methods,
+    ...previewContinuity(timelines, pa.task.taskId, now),
     async bootstrap() {
       boot.activeTasks = allTasks().filter((t) => !t.archivedAt && t.state !== 'done');
       for (const project of boot.projects) {
@@ -153,6 +165,57 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       });
     },
     async listChildren(id, all) { return { parentTaskId: id, children: children(id, all) }; },
+    async getLatestAttemptState(id) { return timelines.get(id)!.attempts.at(-1)?.state ?? null; },
+    async spawnChild(parentTaskId, req) {
+      assertWorkWrite();
+      const owner = timelines.get(parentTaskId)!.task;
+      const goal = req.goal.trim();
+      if (!goal || owner.parentTaskId || owner.archivedAt || owner.projectId === '_pa') {
+        throw new ApiError(400, 'ERR_INVALID_INPUT', '请检查目标和父会话');
+      }
+      const projectId = req.projectId || owner.projectId;
+      const target = getProject(projectId);
+      const adapter = req.adapter || target.defaultAdapter;
+      const gate = req.reviewGate;
+      const reviewer = gate?.adapter || adapter;
+      if ([adapter, reviewer].some((id) => id === 'manual' || id === 'ssh_deploy')) {
+        throw new ApiError(400, 'ERR_INVALID_INPUT', '不支持此 Agent');
+      }
+      const after = req.afterTaskId && timelines.get(req.afterTaskId);
+      const priorGate = reviewGates.find((g) => g.workerTaskId === req.afterTaskId);
+      if (req.afterTaskId && (!after || after.task.parentTaskId !== parentTaskId || !!after.task.archivedAt ||
+          ['failed', 'cancelled'].includes(after.task.state) || priorGate?.state === 'escalated' ||
+          ['failed', 'expired', 'cancelled', 'needs_verification'].includes(after.attempts.at(-1)?.state ?? ''))) {
+        throw new ApiError(400, 'ERR_INVALID_INPUT', '前置会话不可用');
+      }
+      const wait = !!after && (!!after.task.activeAttemptId || after.attempts.at(-1)?.state !== 'succeeded' || !!priorGate);
+      const taskId = 'child-' + ++nextId;
+      const tl = addTask(taskId, projectId, req.title || Array.from(goal).slice(0, 80).join(''), goal, wait ? 'queued' : 'running');
+      Object.assign(tl.task, {
+        parentTaskId, rootTaskId: owner.rootTaskId || parentTaskId, preferredAdapter: adapter,
+        afterTaskId: req.afterTaskId, settlePolicy: req.settlePolicy || 'immediate', barrierGroup: req.barrierGroup,
+      });
+      tl.parentSummary = owner;
+      tl.runtimeConfig = req.config;
+      owner.childCount = children(parentTaskId).length;
+      owner.activeChildCount = (owner.activeChildCount ?? 0) + 1;
+      if (gate) reviewGates.unshift({
+        parentTaskId, workerTaskId: taskId, adapter: reviewer, currentRound: 0,
+        maxRounds: gate.maxRounds || 2, state: 'active', updatedAt: now,
+      });
+      if (wait && after) {
+        wakeupEdges.push({ edgeId: 'edge-' + taskId, fromTaskId: after.task.taskId, toTaskId: taskId,
+          kind: 'pipeline', policy: 'on_succeeded_once', forwardDelivery: true });
+      } else {
+        const loc = target.parts?.flatMap((p) => p.locations).find((l) => l.machineId === req.machineId);
+        const attempt = turn(tl, goal, '', { state: 'running', finishedAt: null,
+          ...(req.machineId && { machineId: req.machineId }),
+          ...(loc && { partId: loc.partId, locationId: loc.locationId, worktreePath: loc.absPath }) });
+        tl.task.activeAttemptId = attempt.attemptId;
+        tl.task.activeAttemptState = 'running';
+      }
+      return structuredClone({ task: tl.task, attempt: tl.attempts[0], created: true, dispatched: !wait });
+    },
     async getAttemptRaw(attemptId, afterSeq, limit = 500) {
       return { attemptId, events: raw.get(attemptId)!.filter((e) => e.seq > afterSeq).slice(0, limit) };
     },
@@ -177,7 +240,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async cancelTask(taskId) {
       const tl = timelines.get(taskId)!;
       finish(tl, 'cancelled');
-      tl.attempts.at(-1)!.state = 'cancelled';
+      const attempt = tl.attempts.at(-1);
+      if (attempt) attempt.state = 'cancelled';
       return { taskId, cancelSent: true };
     },
     async listApprovals(state) { return structuredClone(allApprovals().filter((a) => !state || state === a.state)); },
@@ -189,14 +253,16 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       finish(tl);
       return structuredClone({ approval, sentToRunner: false });
     },
-    async getBoard() { return structuredClone(board); },
+    async getBoard(taskId = mainId) { return structuredClone(boardFor(taskId)); },
     async postBoardMessage(taskId, input) {
+      const board = boardFor(taskId);
       const seq = ++board.latestSeq;
-      const message: BoardMessage = { ...input, seq, taskId, projectId: 'orbit', messageId: `msg-${seq}`,
+      const owner = timelines.get(board.taskId)!;
+      const message: BoardMessage = { ...input, seq, taskId: board.taskId, projectId: owner.task.projectId, messageId: `msg-${seq}`,
         authorName: 'human', createdAt: now, status: 'posted' };
       board.messages.push(message);
-      parent.boardMessageCount = seq;
-      return message;
+      owner.boardMessageCount = seq;
+      return structuredClone(message);
     },
     async addSource(taskId, source) {
       const tl = timelines.get(taskId)!;
@@ -267,8 +333,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
 
     async getHebi8Main() {
-      return { ...lineState(), task: structuredClone(pa.task), updatedTopLevelTaskCount: unreadCount };
+      return { ...lineState(), task: structuredClone(pa.task), updatedTopLevelTaskCount: inbox.snapshot().unreadCount };
     },
+    async getHebi8Inbox() { return inbox.snapshot(); },
+    async ackHebi8Inbox(req) { assertWorkWrite(); return inbox.ack(req); },
     async getHebi8Line() { return lineState(); },
     async expandHebi8Node(id) {
       const node = line.find((n) => n.id === id)!;

@@ -172,7 +172,7 @@ test('RightCard keeps legacy anchors copyable and read-only with a keyboard menu
   const tl = await api.getTaskTimeline('lunar');
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
   const attach = vi.spyOn(api, 'addSource');
-  await render(h(RightCard, { tl, machines: boot.machines, onOpenBoard: vi.fn() }));
+  await render(h(RightCard, { tl, boot, onOpenBoard: vi.fn() }));
   for (const source of tl.sources) {
     const row = get('.frow[title="' + source.uriOrRef + '"]');
     expect(row.textContent).toContain(source.label);

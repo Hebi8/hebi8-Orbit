@@ -81,7 +81,13 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。');
   const serial = addTask('serial', 'orbit', '串行发布检查', '等待前序审查通过后执行。', 'waiting_resource', 6);
   turn(serial, serial.task.goal, '已整理发布检查清单。');
-  for (const child of [cache, layout, reviewer, serial]) {
+  const verify = addTask('verify', 'orbit', '核对回读现场', '核对中断时的现场。', 'in_review', 7);
+  turn(verify, verify.task.goal, '', { state: 'needs_verification', errorDetail: '执行中断，等待人工核对。' });
+  layout.task.afterTaskId = reviewer.task.taskId;
+  serial.task.afterTaskId = cache.task.taskId;
+  for (const child of [cache, layout, reviewer, serial, verify]) {
+    child.task.settlePolicy = 'barrier';
+    child.task.barrierGroup = child === serial || child === verify ? 'publish' : 'layout';
     child.task.parentTaskId = mainId;
     child.task.rootTaskId = mainId;
     child.task.delegatedByAttemptId = first.attemptId;
@@ -89,14 +95,14 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     child.parentSummary = parent.task;
     child.contextUsage!.used = child === cache ? 38_000 : 25_000;
   }
-  parent.task.childCount = 4;
+  parent.task.childCount = 5;
   parent.task.activeChildCount = 3;
 
   function children(parentTaskId: string, includeArchived = false): ChildTaskView[] {
     return [...timelines.values()]
       .filter(({ task }) => task.parentTaskId === parentTaskId && (includeArchived || !task.archivedAt))
-      .map(({ task, attempts }) => ({
-        ...task, parentTaskId, machineId: attempts[0].machineId, model: 'gemini-4-carbon',
+      .map(({ task, attempts, runtimeConfig }) => ({
+        ...task, parentTaskId, machineId: attempts.at(-1)?.machineId, model: runtimeConfig?.model,
         openApprovalCount: 0, attemptCount: attempts.length,
       }));
   }

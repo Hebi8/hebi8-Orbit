@@ -115,6 +115,46 @@ test('flushes before reconnect and on cleanup without a second delayed flush', a
   expect(callsFor('bootstrap')).toHaveLength(3);
 });
 
+test('one WS batch reconciles decision authority, promotion, view and participation within 250ms', async () => {
+  await mount();
+  emit('context.decision');
+  emit('context.decision');
+  await tick(120);
+  for (const prefix of ['context-decisions', 'working-view']) {
+    expect(callsFor(prefix).map(([f]) => f.queryKey)).toEqual([[prefix, 'main']]);
+  }
+  expect(callsFor('hebi8-inbox')).toHaveLength(0);
+  invalidate.mockClear();
+  emit('attempt.started');
+  emit('attempt.finished');
+  emit('approval.requested');
+  emit('queue.updated', { action: 'dispatch_blocked' });
+  await tick(249);
+  for (const prefix of ['context-decisions', 'context-inputs', 'working-view', 'hebi8-inbox', 'hebi8-main']) {
+    expect(callsFor(prefix)).toHaveLength(1);
+  }
+});
+
+test('only the first observed Hebi8 output refreshes injected inbox ACKs, never preflight usage', async () => {
+  await mount();
+  const output = (kind, attemptId = 'turn') => send({ type: 'event', event: {
+    kind, seq: ++seq, taskId: 'hebi8', attemptId, projectId: '_pa', visibility: 'raw_acp', payload: {},
+  } });
+  output('acp.usage');
+  await tick(120);
+  expect(callsFor('hebi8-inbox')).toHaveLength(0);
+  output('acp.thought_batch');
+  await tick(120);
+  expect(callsFor('hebi8-inbox')).toHaveLength(1);
+  output('acp.tool_call');
+  output('acp.message_batch');
+  await tick(250);
+  expect(callsFor('hebi8-inbox')).toHaveLength(1);
+  output('acp.message_batch', 'next');
+  await tick(120);
+  expect(callsFor('hebi8-inbox')).toHaveLength(2);
+});
+
 test('streamed tokens do not scan task lists and broader invalidations subsume per-project keys', async () => {
   const parent = vi.fn();
   expect(collectInvalidations([{ kind: 'acp.message_batch', taskId: 'main', attemptId: 'a' }], parent)).toEqual([]);

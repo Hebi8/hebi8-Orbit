@@ -62,6 +62,14 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 
 [Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) fixes desktop navigation at five entries in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. Both pipeline faces share the same orbital glyph and trailing status slot. Below 768px, keep four bottom tabs in the order 总览 / Hebi8 / Artifacts / 新建. Open 管道 from the Home header before Search. Neither face selects a bottom tab.
 
+### Wave 3A preview checks
+
+- Open **生效决策与连续性** on `#/t/lunar` and in the tree on `#/hebi8`. Check the quoted rule, the proposed change to the same rule and the separate offline gap. Confirm with the dispatched human excerpt, then inspect the read-only **查看工作视图** drawer. The machine prelude and queued draft stay out of the quote picker. The budget shows the task, subject and overall totals, seven section metrics and the subject skip reason when applicable.
+- Reload and choose **解除** on the media candidate. Verify **同时解除当前规则** and the existing text before supplying a summary. The media rule and proposal disappear together. The offline gap remains. Check the promoted worker on `#/t/cache` and the unpromoted worker on `#/t/spacing`.
+- On `#/hebi8`, open **参与信箱** above the composer. Follow the child title and return without marking it read. Mark the middle row read and check the remaining count, then mark the displayed batch read. Neither action starts a turn. In Umbra the inbox stays available above the rest rail.
+- In **协作子会话** on `#/t/lunar`, inspect the barrier, short circuit, reviewer and predecessor links. Read the direct message and the Hop-TTL alert twice. Both remain unread. Create a child after the gated cache task and another after the completed reviewer. Both retain their predecessor link. The escalated and verification tasks are unavailable as predecessors.
+- Open `#/t/field` with no children. Enable review, change the worker Agent and check that the default reviewer follows it. Select a different reviewer and a round limit of 1–3. Create the first child and open the board. Child, archived and Hebi8 views have no create action. Check both palettes and repeat in Coasting and Umbra with writes disabled and no external requests.
+
 ### Wave 2 preview checks
 
 - Switch faces, follow a gate to the backplane and use browser Back. Check that filters, scroll positions and open drafts survive. Repeat in both palettes, Coasting and Umbra.

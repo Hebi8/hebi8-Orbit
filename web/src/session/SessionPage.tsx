@@ -1043,10 +1043,11 @@ export function SessionPage({
                 />
               ) : (
                 <RightCard
+                  key={taskId}
                   tl={tl}
                   displayOnly={tlq.isPlaceholderData}
                   project={project}
-                  machines={boot.machines}
+                  boot={boot}
                   board={boardQ.data}
                   childrenList={childrenList}
                   inboxByTask={inboxByTask}

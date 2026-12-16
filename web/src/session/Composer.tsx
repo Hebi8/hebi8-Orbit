@@ -640,6 +640,7 @@ function ComposerView({
   if (resting) {
     return (
       <div className={standalone ? 'composer-standalone-wrap is-resting' : 'cwrap is-resting'}>
+        {!standalone && topSlot}
         <div className="composer rest-rail" role="status">已转入夜间背阳静默 · 明日自动接续</div>
       </div>
     );
@@ -1101,6 +1102,7 @@ function SessionComposer({
     void qc.invalidateQueries({ queryKey: ['global-artifacts'] });
     if (targetProjectId === PA_PROJECT_ID) {
       void qc.invalidateQueries({ queryKey: ['hebi8-main'] });
+      void qc.invalidateQueries({ queryKey: ['hebi8-inbox'] });
       void qc.invalidateQueries({ queryKey: ['hebi8-line'] });
     }
     void qc.invalidateQueries({ queryKey: ['bootstrap'] });

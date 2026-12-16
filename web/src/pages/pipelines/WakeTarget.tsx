@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChoiceMenu } from '../../components/ChoiceMenu';
-import { SessionAdapterValues, type BusSpawnOptions, type Hebi8MainResponse, type MachineView, type TaskSummary } from '../../generated/protocol';
+import type { BusSpawnOptions, Hebi8MainResponse, TaskSummary } from '../../generated/protocol';
 import { busScope, useBusQuery } from '../../hooks/queries';
 import { api, errMsg } from '../../lib/api';
-import { ADAPTER_LABELS, probeEfforts, probeModels } from '../../lib/agentCaps';
+import { ADAPTER_LABELS, probeEfforts, probeModels, sessionAdapters } from '../../lib/agentCaps';
 import { PA_PROJECT_ID, isVirtualProject, taskTitle } from '../../lib/format';
 import { ErrorLine, Field, QueryNote, usePipeline } from './shared';
 
@@ -102,13 +102,6 @@ export function TaskPicker({ value, onChange, label = '既有会话' }: {
       <ErrorLine error={error} />
     </Field>
   </>;
-}
-
-function sessionAdapters(m: MachineView) {
-  return SessionAdapterValues.filter((id) => {
-    const probe = m.agents?.find((p) => p.adapter === id);
-    return probe ? probe.enabled && probe.state === 'ready' : m.adapters?.includes(id);
-  });
 }
 
 function SpawnConfig({ value, onChange }: { value: Target; onChange: (v: Target) => void }) {
