@@ -207,6 +207,7 @@ type BootstrapResponse struct {
 	ActiveTasks     []TaskSummary    `json:"activeTasks"`
 	PAThreads       []PAThread       `json:"paThreads"`
 	PAState         PAStateView      `json:"paState"`
+	BusEnabled      *bool            `json:"busEnabled,omitempty"`
 	SnapshotSeq     int64            `json:"snapshotSeq"`
 }
 
@@ -512,6 +513,7 @@ type TaskTimelineResponse struct {
 	ContextUsage      *ContextUsage            `json:"contextUsage,omitempty"`
 	Rollover          *TaskRolloverSummary     `json:"rollover,omitempty"`
 	RolloverRuns      []SessionRolloverRunView `json:"rolloverRuns,omitempty"`
+	ReactionEvents    []EventRecord            `json:"reactionEvents,omitempty"`
 	Commands          *[]AgentSlashCommand     `json:"commands,omitempty"`
 	ParentSummary     *ParentTaskRef       `json:"parentSummary,omitempty"`
 	Children          []ChildTaskView      `json:"children,omitempty"`

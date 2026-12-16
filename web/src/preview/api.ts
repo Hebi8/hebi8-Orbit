@@ -1,4 +1,4 @@
-import type { BoardMessage, CreateTaskSourceInput, EventRecord, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
+import type { BoardMessage, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -42,6 +42,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   let locked = false;
   let pendingTurns = 2;
   const pins = new Set<string>();
+  const goalsByTask = new Map<string, GoalEntry[]>();
+  const reactionActions = new Map<string, { event: EventRecord; msgId: string }>();
   const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
 
   function filterTasks(opts: TaskFilters = {}) {
@@ -120,7 +122,12 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
 
   return {
     ...methods,
-    ...previewContinuity(timelines, pa.task.taskId, now),
+    ...previewContinuity(timelines, pa.task.taskId, now, (taskId, fallbackGoal) => {
+      const explicit = goalsByTask.get(taskId);
+      if (!explicit) return fallbackGoal;
+      const active = explicit.find((g) => g.state === 'active');
+      return active ? active.title : '(no active goal — all goals parked or completed)';
+    }),
     async bootstrap() {
       boot.activeTasks = allTasks().filter((t) => !t.archivedAt && t.state !== 'done');
       for (const project of boot.projects) {
@@ -348,8 +355,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       return { node, summary: node.summary!, children: line.filter((n) => n.foldedInto === id), turns, totalTurns: turns.length };
     },
     async foldHebi8() {
+      assertWorkWrite(false);
       const folded = segment('阅读与漫游', '保留当前跨目录工作进度。', 0, undefined, pendingTurns);
       pendingTurns = 0;
+      pa.contextUsage = null;
       return { ...lineState(), segment: folded };
     },
     async pinHebi8Node(nodeId, pinned) {
@@ -478,6 +487,122 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async handoverHub({ targetMachineId }) {
       const blockers = allTasks().filter((t) => t.activeAttemptId).map(({ taskId, title, state }) => ({ taskId, title, state }));
       return { ok: false, status: 409, blocked: true, response: { ready: false, targetMachineId, blockers } };
+    },
+    async getTaskGoals(taskId): Promise<GoalTrailView> {
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      if (tl.task.parentTaskId) throw new ApiError(400, 'ERR_INVALID_INPUT', '子会话不支持独立目标链');
+      const entries = goalsByTask.get(taskId) ?? [{
+        id: 'goal_initial',
+        title: tl.task.goal.split('\n')[0] || tl.task.title,
+        state: 'active' as const,
+        updatedAt: tl.task.createdAt,
+        startSeq: 1,
+        activeIntervals: [{ fromSeq: 1, fromMs: tl.task.createdAt }],
+      }];
+      const active = entries.find((g) => g.state === 'active');
+      return structuredClone({ goalTrail: entries, ...(active && { activeGoalId: active.id }) });
+    },
+    async updateTaskGoals(taskId, req: UpdateTaskGoalRequest): Promise<GoalTrailView> {
+      assertWorkWrite();
+      const current = await this.getTaskGoals!(taskId);
+      const entries = current.goalTrail;
+      const active = entries.find((g) => g.state === 'active');
+      const stamp = Date.now();
+      const seq = ++boot.snapshotSeq;
+      const closeIv = (g: typeof entries[number]) => {
+        const ivs = g.activeIntervals ?? [];
+        const last = ivs[ivs.length - 1];
+        if (last && !last.toMs) {
+          last.toMs = stamp;
+          last.toSeq = seq;
+        }
+        g.endSeq = seq;
+      };
+      if (req.action === 'start') {
+        const t = (req.title ?? '').trim();
+        if (!t) throw new ApiError(400, 'ERR_INVALID_INPUT', '请填写目标标题');
+        if (active) { active.state = 'parked'; active.updatedAt = stamp; closeIv(active); }
+        entries.push({
+          id: `goal-${++nextId}`,
+          title: t,
+          state: 'active',
+          updatedAt: stamp,
+          inputId: req.inputId,
+          startSeq: seq,
+          activeIntervals: [{ fromSeq: seq, fromMs: stamp }],
+        });
+      } else if (req.action === 'park') {
+        if (!active) throw new ApiError(400, 'ERR_INVALID_INPUT', '当前无活跃目标');
+        active.state = 'parked';
+        active.updatedAt = stamp;
+        closeIv(active);
+      } else if (req.action === 'finish') {
+        if (!active) throw new ApiError(400, 'ERR_INVALID_INPUT', '当前无活跃目标');
+        active.state = 'done';
+        active.updatedAt = stamp;
+        closeIv(active);
+      } else if (req.action === 'pivot') {
+        const t = (req.title ?? '').trim();
+        if (!active || !t) throw new ApiError(400, 'ERR_INVALID_INPUT', '转向需要当前活跃目标与新标题');
+        active.state = 'pivoted';
+        active.updatedAt = stamp;
+        closeIv(active);
+        entries.push({
+          id: `goal-${++nextId}`,
+          title: t,
+          state: 'active',
+          updatedAt: stamp,
+          previousGoalId: active.id,
+          inputId: req.inputId,
+          startSeq: seq,
+          activeIntervals: [{ fromSeq: seq, fromMs: stamp }],
+        });
+      } else if (req.action === 'resume') {
+        const target = entries.find((g) => g.id === req.goalId && g.state === 'parked');
+        if (!target) throw new ApiError(400, 'ERR_INVALID_INPUT', '只能恢复已暂存的目标');
+        if (active) { active.state = 'parked'; active.updatedAt = stamp; closeIv(active); }
+        target.state = 'active';
+        target.updatedAt = stamp;
+        target.endSeq = 0;
+        target.activeIntervals = [...(target.activeIntervals ?? []), { fromSeq: seq, fromMs: stamp }];
+      }
+      goalsByTask.set(taskId, entries);
+      const nextActive = entries.find((g) => g.state === 'active');
+      return structuredClone({ goalTrail: entries, ...(nextActive && { activeGoalId: nextActive.id }) });
+    },
+    async postTaskReaction(taskId, req: TaskReactionRequest) {
+      assertWorkWrite(true);
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      const dedupKey = `${taskId}:${req.actionId}`;
+      const prev = reactionActions.get(dedupKey);
+      if (prev) return structuredClone({ ...prev, deduplicated: true });
+      const msgId = `msg-react-${++nextId}`;
+      const ev: EventRecord = {
+        seq: ++boot.snapshotSeq,
+        eventId: `evt-react-${nextId}`,
+        streamId: `task:${taskId}`,
+        projectId: tl.task.projectId,
+        taskId,
+        actorKind: 'human',
+        actorId: 'owner',
+        kind: 'bus.reaction',
+        visibility: 'timeline',
+        payload: {
+          targetId: req.targetId,
+          emoji: req.emoji,
+          active: req.active,
+          actionId: req.actionId,
+          sender: 'human',
+          msgId,
+        },
+        createdAt: Date.now(),
+      };
+      tl.events.push(ev);
+      tl.reactionEvents = [...(tl.reactionEvents ?? []), ev];
+      reactionActions.set(dedupKey, { event: ev, msgId });
+      return structuredClone({ event: ev, msgId, deduplicated: false });
     },
     async getRolloverSettings() { return { ...rollover }; },
     async updateRolloverSettings(input) { Object.assign(rollover, input); return { ...rollover }; },

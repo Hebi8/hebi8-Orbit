@@ -607,9 +607,59 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Case 1: Live mid-turn message to user -> directly append EventACPMessageBatch on active attempt timeline (not queued in busd).
+	// Case 1: Live mid-turn message to user -> either correlate a reverse single-emoji reaction reply
+	// when reply_to references a human reaction feedback msg_id, or append EventACPMessageBatch (busReply).
 	if req.To == "user" {
-		ev, err := s.store.RecordBusSayToUser(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, req.IdempotencyKey)
+		replyTo := strings.TrimSpace(req.ReplyTo)
+		if replyTo != "" {
+			if emoji, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
+				origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
+				if upErr != nil {
+					writeBusUpstreamError(w, upErr)
+					return
+				}
+				if matched && origTargetID != "" {
+					ev, err := s.store.RecordAgentReactionReply(
+						r.Context(),
+						req.CallerTaskID,
+						req.CallerAttemptID,
+						"agent:"+runnerMachineID,
+						origTargetID,
+						replyTo,
+						emoji,
+						req.IdempotencyKey,
+					)
+					if errors.Is(err, store.ErrNotFound) {
+						writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
+						return
+					}
+					if errors.Is(err, store.ErrTaskArchived) {
+						writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", err.Error())
+						return
+					}
+					if errors.Is(err, store.ErrInvalidInput) {
+						writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+						return
+					}
+					if err != nil {
+						writeAPIError(w, http.StatusInternalServerError, "ERR_BUS_REACTION_REPLY", err.Error())
+						return
+					}
+					s.broker.Broadcast(ev)
+					s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, map[string]any{
+						"delivered":  "user_reaction",
+						"event_id":   ev.EventID,
+						"seq":        ev.Seq,
+						"target_id":  origTargetID,
+						"task_id":    req.CallerTaskID,
+						"attempt_id": req.CallerAttemptID,
+					})
+					return
+				}
+			}
+		}
+
+		ev, err := s.store.RecordBusSayToUserWithReply(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey)
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 			return

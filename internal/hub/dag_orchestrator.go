@@ -81,16 +81,19 @@ func (s *Server) orchestrateWave2OnTerminal(ctx context.Context, tev terminalAtt
 	if !s.handlePipelineEdgesOnAttemptFinished(ctx, tev) {
 		ok = false
 	}
-	if !s.handleDelegationEdgesOnAttemptFinished(ctx, tev) {
-		ok = false
-	}
 	if _, _, err := s.signalWakeGateFact(ctx, fmt.Sprintf("task:%s=%s", tev.TaskID, tev.State), fmt.Sprintf("attempt %s ended with %s", tev.AttemptID, tev.State)); err != nil {
 		log.Printf("hub dag: signalWakeGateFact(task:%s=%s) failed: %v", tev.TaskID, tev.State, err)
+		ok = false
+	}
+	if !s.handleDelegationEdgesOnAttemptFinished(ctx, tev) {
 		ok = false
 	}
 	if ok && ctx.Err() == nil && strings.TrimSpace(tev.AttemptID) != "" {
 		if err := s.store.MarkAttemptWave2Settled(ctx, tev.AttemptID); err != nil {
 			log.Printf("hub dag: MarkAttemptWave2Settled(%s) failed: %v", tev.AttemptID, err)
+		} else {
+			s.retryUndeliveredDelegationEdges(ctx)
+			s.triggerChildNotificationDrainAsync()
 		}
 	}
 }
@@ -809,10 +812,27 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 		fmt.Fprintf(&body, "\n结论摘要:\n%s", truncateWakeSummary(summary, 1200))
 	}
 
-	metaRaw := mergeAuthoritativeBusMeta(nil, env, claimCheck, map[string]any{
+	suppressWake := false
+	extraMeta := map[string]any{
 		"delegation_terminal_state": string(termState),
 		"delegated_task_id":         fromTask.TaskID,
-	})
+	}
+	if termState == protocol.AttemptSucceeded {
+		gateID, sup, waitWave2, sErr := s.store.InspectSingleReturnMilestoneGate(ctx, fromTask.TaskID, toTask.TaskID, attID)
+		if sErr != nil {
+			log.Printf("hub dag: inspect milestone gate for delegation %s -> %s failed: %v", fromTask.TaskID, toTask.TaskID, sErr)
+			return
+		}
+		if waitWave2 {
+			return
+		}
+		if sup {
+			suppressWake = true
+			extraMeta["no_wake"] = true
+			extraMeta["suppressed_by_wake_gate"] = gateID
+		}
+	}
+	metaRaw := mergeAuthoritativeBusMeta(nil, env, claimCheck, extraMeta)
 	if err := s.bus.SyncTaskFromStoreErr(ctx, fromTask.TaskID); err != nil {
 		log.Printf("hub dag: sync delegation source %s failed: %v", fromTask.TaskID, err)
 		return
@@ -825,6 +845,7 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 		ToMailboxID:    taskMailboxID(toTask.TaskID),
 		FromMailboxID:  taskMailboxID(fromTask.TaskID),
 		Priority:       "normal",
+		NoWake:         suppressWake,
 		Body:           body.String(),
 		Meta:           metaRaw,
 		IdempotencyKey: "delegation_edge:" + edge.EdgeID,
@@ -847,6 +868,7 @@ func (s *Server) RecoverPendingWave2Work(ctx context.Context) {
 	s.recoverPendingReviewGates(ctx)
 	s.retryUndeliveredDelegationEdges(ctx)
 	s.retryUndeliveredWakeGates(ctx)
+	s.reconcilePendingTaskReactions(ctx)
 }
 
 func (s *Server) recoverUnsettledWave2Attempts(ctx context.Context) {

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, CornerUpLeft } from 'lucide-react';
 import { Md } from '../components/Md';
-import { groupReadSteps, type Segment, type ToolStep } from '../lib/segments';
+import { ReactionBar, useReactionTouchOpen } from '../components/ReactionBar';
+import { hhmm } from '../lib/format';
+import { groupReadSteps, type Segment, type TargetReactionSummary, type ToolStep } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 
 function elapsed(ms: number): string {
@@ -103,11 +105,122 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
   );
 }
 
+function MsgSegmentRow({
+  segment,
+  taskId,
+  reactions,
+  displayOnly,
+}: {
+  segment: Extract<Segment, { kind: 'msg' }>;
+  taskId?: string;
+  reactions?: ReadonlyMap<string, TargetReactionSummary>;
+  displayOnly?: boolean;
+}) {
+  const { touchOpen, holdProps } = useReactionTouchOpen();
+  const targetId = segment.targetId;
+  return (
+    <div
+      className="it react-host"
+      data-event-id={targetId || undefined}
+      data-event-ids={segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined}
+      {...holdProps}
+    >
+      <Md text={segment.text} />
+      {taskId && targetId && (
+        <ReactionBar
+          taskId={taskId}
+          targetId={targetId}
+          summary={reactions?.get(targetId)}
+          displayOnly={displayOnly}
+          touchOpen={touchOpen}
+        />
+      )}
+    </div>
+  );
+}
+
+function BusReplyRow({
+  segment,
+  taskId,
+  reactions,
+  displayOnly,
+  onJumpToAnchor,
+  fallbackSummary,
+}: {
+  segment: Extract<Segment, { kind: 'busReply' }>;
+  taskId?: string;
+  reactions?: ReadonlyMap<string, TargetReactionSummary>;
+  displayOnly?: boolean;
+  onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
+  fallbackSummary?: string;
+}) {
+  const { touchOpen, holdProps } = useReactionTouchOpen();
+  return (
+    <div
+      className="it bus-reply-seg react-host"
+      data-event-id={segment.eventId}
+      data-bus-reply-seq={segment.seq}
+      {...holdProps}
+    >
+      <div className="bus-reply-bubble">
+        <div className="bus-reply-hd">
+          <span className="bus-reply-time mono">{hhmm(segment.createdAt)}</span>
+          {segment.replyTo && (
+            <button
+              type="button"
+              className="bus-reply-anchor"
+              title={`定位引用 ${segment.replyTo}（不发送、不标读）`}
+              onClick={() => onJumpToAnchor?.(segment.replyTo!, segment.eventId)}
+            >
+              <CornerUpLeft size={11} strokeWidth={1.75} aria-hidden="true" />
+              <span className="mono ell">回复 {segment.replyTo}</span>
+            </button>
+          )}
+        </div>
+        {fallbackSummary && (
+          <div className="bus-reply-ref-fallback" role="note">
+            引用摘要：{fallbackSummary}
+          </div>
+        )}
+        <div className="bus-reply-body">
+          <Md text={segment.text} />
+        </div>
+      </div>
+      {taskId && segment.eventId && (
+        <ReactionBar
+          taskId={taskId}
+          targetId={segment.eventId}
+          summary={reactions?.get(segment.eventId)}
+          displayOnly={displayOnly}
+          touchOpen={touchOpen}
+        />
+      )}
+    </div>
+  );
+}
+
 function tokenCount(value: number): string { return value >= 1000 ? `${Math.round(value / 1000)}K` : String(value); }
 function usage(before?: number, after?: number): string { return before !== undefined && after !== undefined ? ` · ${tokenCount(before)} → ${tokenCount(after)}` : ''; }
 
-/** Keep prose in order and expose one chronological process disclosure per turn. */
-export function Segments({ segs, live = false }: { segs: Segment[]; live?: boolean; compact?: boolean }) {
+/** Keep prose in order, render mid-turn busReply bubbles distinctly, and expose one chronological process disclosure per turn. */
+export function Segments({
+  segs,
+  live = false,
+  taskId,
+  reactions,
+  displayOnly = false,
+  onJumpToAnchor,
+  jumpFallbackByEventId,
+}: {
+  segs: Segment[];
+  live?: boolean;
+  compact?: boolean;
+  taskId?: string;
+  reactions?: ReadonlyMap<string, TargetReactionSummary>;
+  displayOnly?: boolean;
+  onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
+  jumpFallbackByEventId?: Readonly<Record<string, string>>;
+}) {
   const process = useMemo(() => {
     const groups = segs.filter((s) => s.kind === 'work');
     if (groups.length < 2) return groups[0];
@@ -118,7 +231,18 @@ export function Segments({ segs, live = false }: { segs: Segment[]; live?: boole
       case 'work': return process.key === s.key && (process.items.length > 0 || live)
         ? <ProcessGroup key={s.key} segment={process} live={live && segs.at(-1)?.kind === 'work'} />
         : null;
-      case 'msg': return <div className="it" key={s.key}><Md text={s.text} /></div>;
+      case 'msg': return <MsgSegmentRow key={s.key} segment={s} taskId={taskId} reactions={reactions} displayOnly={displayOnly} />;
+      case 'busReply': return (
+        <BusReplyRow
+          key={s.key}
+          segment={s}
+          taskId={taskId}
+          reactions={reactions}
+          displayOnly={displayOnly}
+          onJumpToAnchor={onJumpToAnchor}
+          fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
+        />
+      );
       case 'compact': return <div className="it dline faint" key={s.key}>{s.status === 'failed' ? '上下文压缩未完成' : '已压缩上下文'}{usage(s.usedBefore, s.usedAfter)}{s.summary && <span> · {s.summary}</span>}</div>;
       case 'rollover': return <div className="it dline faint" key={s.key}>已切换新会话节点{s.generation !== undefined ? ` · 第 ${s.generation} 代` : ''}{usage(s.usedBefore, s.usedAfter)}</div>;
       case 'board': return <div className="it bm" key={s.key} style={{ padding: '4px 0' }}><span className="seq mono">#{s.seq}</span><div style={{ minWidth: 0 }}><span className={`who ${s.author === 'human' || s.author === 'user' ? 'you' : ''}`}>{s.author === 'human' ? '你' : s.author}</span>{s.mention && <span className="men">@{s.mention}</span>}<div className="body2 bm-body"><Md text={s.body} /></div></div></div>;

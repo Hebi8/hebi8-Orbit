@@ -613,6 +613,8 @@ const (
 	EventACPCompactDetected      EventKind = "acp.compact_detected"
 	EventSessionRollover         EventKind = "session.rollover"
 	EventContextDecision         EventKind = "context.decision"
+	EventContextGoal             EventKind = "context.goal"
+	EventBusReaction             EventKind = "bus.reaction"
 	EventPATurn                  EventKind = "pa.turn"
 	EventPAActionExecuted        EventKind = "pa.action_executed"
 	EventPAThreadCreated         EventKind = "pa.thread_created"
@@ -672,6 +674,8 @@ var AllEventKinds = []EventKind{
 	EventACPCompactDetected,
 	EventSessionRollover,
 	EventContextDecision,
+	EventContextGoal,
+	EventBusReaction,
 	EventPATurn,
 	EventPAActionExecuted,
 	EventPAThreadCreated,
@@ -716,14 +720,14 @@ func (v IDEScheme) IsValid() bool { return slices.Contains(AllIDESchemes, v) }
 type WSMessageType string
 
 const (
-	WSMessageReplay      WSMessageType = "replay"
-	WSMessageReplayEnd   WSMessageType = "replay_end"
-	WSMessageEvent       WSMessageType = "event"
-	WSMessagePing        WSMessageType = "ping"
-	WSMessagePong        WSMessageType = "pong"
-	WSMessageWatchAck    WSMessageType = "watch_ack"
-	WSMessageHubMigrated WSMessageType = "hub.migrated"
-	WSMessageAgentAuth   WSMessageType = "agent_auth"
+	WSMessageReplay         WSMessageType = "replay"
+	WSMessageReplayEnd      WSMessageType = "replay_end"
+	WSMessageEvent          WSMessageType = "event"
+	WSMessagePing           WSMessageType = "ping"
+	WSMessagePong           WSMessageType = "pong"
+	WSMessageWatchAck       WSMessageType = "watch_ack"
+	WSMessageHubMigrated    WSMessageType = "hub.migrated"
+	WSMessageAgentAuth      WSMessageType = "agent_auth"
 	WSMessageUpdatesChanged WSMessageType = "updates.changed"
 )
 
@@ -819,7 +823,7 @@ const (
 	RunnerMsgHubMigrated     RunnerWSMessageType = "hub.migrated"
 	RunnerMsgAgentAuthUpdate RunnerWSMessageType = "runner.agent_auth_update"
 	RunnerMsgRPCResult       RunnerWSMessageType = "runner.rpc_result"
-	RunnerMsgUpdateProgress RunnerWSMessageType = "runner.update_progress"
+	RunnerMsgUpdateProgress  RunnerWSMessageType = "runner.update_progress"
 )
 
 var AllRunnerWSMessageTypes = []RunnerWSMessageType{
@@ -1170,7 +1174,7 @@ const (
 	RunnerCapFSPlainV1   = "fs.plain.v1"
 	RunnerCapQuotasV1    = "quotas.v1"
 	RunnerCapAgentAuthV1 = "agent_auth.v1"
-	RunnerCapAppBundle = "app_bundle"
+	RunnerCapAppBundle   = "app_bundle"
 )
 
 // PinnedBridgePackages defines the exact whitelisted npm packages installed into <dataDir>/acp-adapters.

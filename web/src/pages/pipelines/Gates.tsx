@@ -5,13 +5,17 @@ import { ChoiceMenu } from '../../components/ChoiceMenu';
 import type { WorkspacePresenceStatus } from '../../generated/protocol';
 import { api } from '../../lib/api';
 import type { WakeGate } from '../../lib/bus';
+import { buildMilestoneWakeGateFacts } from '../../session/milestonePreset';
 import { toast } from '../../store/useWorkbenchStore';
 import { AddButton, Confirm, CopyValue, Disclosure, Editor, ErrorLine, Field, QueryNote, Section,
   SpawnInfo, Timestamp, matches, presenceLabels, priorities, useAction, usePipeline } from './shared';
 import { TaskPicker, WakeTarget, spawnOptions, targetDraft, targetId } from './WakeTarget';
 
 const presets = [
-  { id: 'custom', label: '自定义事实' }, { id: 'task', label: '执行成功' }, { id: 'review', label: '审查通过' },
+  { id: 'custom', label: '自定义事实' },
+  { id: 'task', label: '执行成功' },
+  { id: 'review', label: '审查通过' },
+  { id: 'milestone', label: '只在里程碑唤醒' },
 ] as const;
 
 export function CancelGate({ id }: { id: string }) {
@@ -31,8 +35,14 @@ function GateForm({ source, close }: { source?: WakeGate; close: () => void }) {
   const [title, setTitle] = useState(source?.title ?? '');
   const [prompt, setPrompt] = useState(source?.wake_prompt ?? '');
   const [facts, setFacts] = useState(source?.required_facts ?? []);
-  const [preset, setPreset] = useState<typeof presets[number]['id']>('custom');
+  const [preset, setPreset] = useState<typeof presets[number]['id']>(
+    source?.meta?.milestone_preset ? 'milestone' : 'custom',
+  );
   const [fact, setFact] = useState('');
+  const [milestoneWithReview, setMilestoneWithReview] = useState(true);
+  const [suppressSingleReturn, setSuppressSingleReturn] = useState(
+    Boolean(source?.meta?.suppress_single_return ?? source?.meta?.milestone_preset),
+  );
   const [excluded, setExcluded] = useState<WorkspacePresenceStatus[]>(source?.not_during_presence ?? []);
   const [target, setTarget] = useState(() => targetDraft(source?.target_mailbox, source?.meta?.spawn));
   const [priority, setPriority] = useState(source?.meta?.priority ?? 'normal');
@@ -40,6 +50,14 @@ function GateForm({ source, close }: { source?: WakeGate; close: () => void }) {
   const addFact = () => {
     const value = fact.trim();
     if (!value) return action.setError(preset === 'custom' ? '请输入事实' : '请选择会话');
+    if (preset === 'milestone') {
+      const additions = buildMilestoneWakeGateFacts(value, milestoneWithReview);
+      setFacts([...new Set([...facts, ...additions])]);
+      setSuppressSingleReturn(true);
+      setFact('');
+      action.setError('');
+      return;
+    }
     const key = preset === 'task' ? `task:${value}=succeeded` : preset === 'review' ? `review:${value}=approved` : value;
     setFacts([...new Set([...facts, key])]);
     setFact('');
@@ -53,7 +71,12 @@ function GateForm({ source, close }: { source?: WakeGate; close: () => void }) {
     const spawn = spawnOptions(target);
     void action.run(() => api.createBusGate({
       title: title.trim(), required_facts: facts, target_mailbox: targetId(target), wake_prompt: prompt.trim(),
-      not_during_presence: excluded, meta: { priority, ...(spawn && { spawn }) },
+      not_during_presence: excluded,
+      meta: {
+        priority,
+        ...(spawn && { spawn }),
+        ...(suppressSingleReturn && { suppress_single_return: true, milestone_preset: true }),
+      },
     }), close);
   };
   return <Editor title="新建门闩" action={action} onSubmit={submit} onCancel={close} save="创建门闩">
@@ -65,17 +88,48 @@ function GateForm({ source, close }: { source?: WakeGate; close: () => void }) {
         {facts.map((f) => <button type="button" className="btn pipe-chip" key={f} aria-label={`移除 ${f}`}
           onClick={() => setFacts(facts.filter((v) => v !== f))}>{f}<X size={12} /></button>)}
       </div>
-      <ChoiceMenu label="条件预设" value={preset} options={presets} onChange={(id) => { setPreset(id); setFact(''); }} />
+      <ChoiceMenu
+        label="条件预设"
+        value={preset}
+        options={presets}
+        onChange={(id) => {
+          setPreset(id);
+          setFact('');
+          if (id === 'milestone') setSuppressSingleReturn(true);
+        }}
+      />
     </Field>
     {preset === 'custom' ? <Field label="自定义事实" wide>
       <input aria-label="自定义事实" value={fact} placeholder="ci:build=passed" onChange={(e) => setFact(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') { e.preventDefault(); addFact(); }
         }} />
-    </Field> : <TaskPicker label={preset === 'review' ? '被审查会话' : '执行会话'} value={fact} onChange={setFact} />}
+    </Field> : <TaskPicker label={preset === 'review' ? '被审查会话' : preset === 'milestone' ? '里程碑关联会话' : '执行会话'} value={fact} onChange={setFact} />}
+    {preset === 'milestone' && (
+      <div className="pipe-inline pipe-wide">
+        <label className="chk">
+          <input
+            type="checkbox"
+            checked={milestoneWithReview}
+            onChange={(e) => setMilestoneWithReview(e.target.checked)}
+          />
+          同时要求审查通过（review:approved）
+        </label>
+      </div>
+    )}
     <div className="pipe-inline pipe-wide">
       <button className="btn" type="button" onClick={addFact}>添加条件</button>
       <span className="pipe-note">只接收新信号。已发生的事实可到背部管道手动满足。</span>
+    </div>
+    <div className="pipe-inline pipe-wide">
+      <label className="chk">
+        <input
+          type="checkbox"
+          checked={suppressSingleReturn}
+          onChange={(e) => setSuppressSingleReturn(e.target.checked)}
+        />
+        关闭同一目标重复的单条回传（普通进度只入流，保留紧急与审批通道，不启用定时轮询）
+      </label>
     </div>
     <Field label="以下状态暂缓放行" wide>
       <div className="pipe-inline">
@@ -113,13 +167,13 @@ export function Gates({ query, filter, jumpToGate }: {
         const done = g.required_facts.filter((f) => Object.hasOwn(g.satisfied_facts, f)).length;
         return (
           <Disclosure key={g.gate_id} label={g.title} title={`${g.title} → ${g.target_mailbox}`}
-            sub={<>{excluded ? `${excluded}时暂缓` : '不限状态'} · {new Date(g.created_at).toLocaleString('zh-CN')}</>}
+            sub={<>{excluded ? `${excluded}时暂缓` : '不限状态'}{g.meta?.suppress_single_return ? ' · 里程碑抑制单条回传' : ''} · {new Date(g.created_at).toLocaleString('zh-CN')}</>}
             value={`${done}/${g.required_facts.length} · ${g.state}`}
             actions={g.state === 'armed' && <CancelGate id={g.gate_id} />}>
             <CopyValue label="复制门闩 ID" value={g.gate_id} />
             <p className="mono">{g.required_facts.join(' ∧ ')}</p>
             <p className="pipe-prose">{g.wake_prompt}</p>
-            <div className="pipe-sub">{g.target_mailbox} · {g.meta?.priority ?? 'normal'} · 创建于 <Timestamp ms={g.created_at} /></div>
+            <div className="pipe-sub">{g.target_mailbox} · {g.meta?.priority ?? 'normal'}{g.meta?.suppress_single_return ? ' · 关闭重复单条回传' : ''} · 创建于 <Timestamp ms={g.created_at} /></div>
             {g.meta?.spawn && <SpawnInfo config={g.meta.spawn} />}
             <div className="pipe-inline">
               {g.state !== 'cancelled' &&

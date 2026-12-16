@@ -5,6 +5,8 @@ import type { Adapter, Hebi8LineNode, Hebi8LineSummary } from '../generated/prot
 import { useHebi8Expand } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { useResting, toast } from '../store/useWorkbenchStore';
+import { clampNodeTags } from '../session/milestonePreset';
+import { GoalTrailPanel } from './GoalTrailPanel';
 import { Md } from './Md';
 import { DecisionSection } from './DecisionSection';
 
@@ -217,7 +219,7 @@ function TrunkGitNode({
 export function Hebi8LineDrawer({
   taskId,
   adapter,
-  displayOnly,
+  displayOnly = false,
   nodes,
   summary,
   pendingTurns,
@@ -230,7 +232,7 @@ export function Hebi8LineDrawer({
 }: {
   taskId: string;
   adapter: Adapter;
-  displayOnly: boolean;
+  displayOnly?: boolean;
   nodes: Hebi8LineNode[];
   summary: Hebi8LineSummary;
   pendingTurns: number;
@@ -361,6 +363,7 @@ export function Hebi8LineDrawer({
 
       <div className="h8-drawer-body">
         <div className="h8-history-scroll">
+          <GoalTrailPanel key={`goals:${taskId}`} taskId={taskId} lineNodes={nodes} displayOnly={displayOnly} />
           <div className="h8-decisions">
             <DecisionSection key={taskId} taskId={taskId} adapter={adapter} hebi8 displayOnly={displayOnly} />
           </div>
@@ -495,9 +498,9 @@ export function Hebi8LineDrawer({
                 ` · #${detailNode.attemptRange.startAttemptNo}–#${detailNode.attemptRange.endAttemptNo} (${detailNode.attemptRange.turnCount} 轮)`}
               {detailNode.kind === 'fold' && ` · 覆盖 ${detailNode.covers?.length ?? 0} 段`}
             </div>
-            {detailNode.tags && detailNode.tags.length > 0 && (
+            {detailNode.tags && clampNodeTags(detailNode.tags).length > 0 && (
               <div className="h8-tags">
-                {detailNode.tags.map((tg) => (
+                {clampNodeTags(detailNode.tags).map((tg) => (
                   <span className="h8-tag" key={tg}>
                     #{tg}
                   </span>

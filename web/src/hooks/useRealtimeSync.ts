@@ -14,6 +14,7 @@ import type {
 } from '../generated/protocol';
 import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '../lib/api';
 import { patchApproval } from '../lib/approvalCache';
+import { applyHebi8FoldToTimelineCache, applyRolloverEventToTimelineCache } from '../lib/contextUsage';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { PA_PROJECT_ID } from '../lib/format';
 import { isSafeMigrationOrigin } from '../lib/v41';
@@ -130,6 +131,7 @@ export function collectInvalidations(
     if (kind === 'attempt.started' || kind === 'queue.updated' || kind === 'attempt.finished') {
       add('context-decisions', tid);
       add('context-inputs', tid);
+      if (kind === 'attempt.started') add('task-goals', tid);
     }
     if (/^(task|attempt|approval|delivery|queue)\./.test(kind) || kind === 'hebi8.folded' || kind === 'session.rollover') {
       add('working-view', tid);
@@ -336,6 +338,16 @@ export function collectInvalidations(
       add('bootstrap');
       continue;
     }
+    if (kind === 'bus.reaction') {
+      add('task-timeline', tid);
+      add(BUS_KEY);
+      continue;
+    }
+    if (kind === 'context.goal') {
+      add('task-goals', tid);
+      add('working-view', tid);
+      continue;
+    }
   }
   return [...keys.values()];
 }
@@ -482,6 +494,39 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       const rawByAttempt = new Map<string, EventRecord[]>();
       for (const ev of fresh) {
         applyApprovalEvent(queryClient, ev);
+        if (ev.taskId && ev.kind === 'hebi8.folded') {
+          const curTl = queryClient.getQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId]);
+          const coveredBySnapshot = typeof curTl?.snapshotSeq === 'number' && curTl.snapshotSeq >= ev.seq;
+          if (!coveredBySnapshot) {
+            void queryClient.cancelQueries({ queryKey: ['task-timeline', ev.taskId] });
+            queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) =>
+              applyHebi8FoldToTimelineCache(prev, ev),
+            );
+          }
+        } else if (ev.taskId && ev.kind === 'session.rollover') {
+          const curTl = queryClient.getQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId]);
+          const coveredBySnapshot = typeof curTl?.snapshotSeq === 'number' && curTl.snapshotSeq >= ev.seq;
+          if (!coveredBySnapshot) {
+            if (ev.payload?.status === 'done') {
+              void queryClient.cancelQueries({ queryKey: ['task-timeline', ev.taskId] });
+            }
+            queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) =>
+              applyRolloverEventToTimelineCache(prev, ev).next,
+            );
+          }
+        } else if (ev.taskId && ev.kind === 'bus.reaction') {
+          queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
+            if (!prev) return prev;
+            const hasInEvents = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);
+            const hasInReactions = prev.reactionEvents?.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq) ?? false;
+            if (hasInEvents && (!prev.reactionEvents || hasInReactions)) return prev;
+            return {
+              ...prev,
+              events: hasInEvents ? prev.events : [...prev.events, ev],
+              reactionEvents: prev.reactionEvents && !hasInReactions ? [...prev.reactionEvents, ev] : prev.reactionEvents,
+            };
+          });
+        }
         if (ev.attemptId && ev.kind === 'attempt.finished') {
           attemptWatchRegistry.forget(ev.attemptId);
         }
@@ -634,7 +679,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             liveBuffer.length = 0;
             if (needsReconnectCatchup) {
               needsReconnectCatchup = false;
-              invalidations.enqueue([['context-decisions'], ['context-inputs'], ['working-view'], ['hebi8-inbox'], ['hebi8-main']]);
+              invalidations.enqueue([['context-decisions'], ['context-inputs'], ['task-goals'], ['working-view'], ['hebi8-inbox'], ['hebi8-main']]);
               invalidations.flush();
               queueBusRefresh();
               useWorkbenchStore.getState().bumpWSReconnectSeq();

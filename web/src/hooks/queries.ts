@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useMutation, useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type {
   Adapter, BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
-  Hebi8InboxAckRequest, Hebi8MainResponse, ListChildrenResponse, MachineView, ProjectView,
+  GoalTrailView, Hebi8InboxAckRequest, Hebi8MainResponse, ListChildrenResponse, MachineView, ProjectView,
   RecordContextDecisionRequest, TaskSummary, TaskTimelineResponse,
 } from '../generated/protocol';
 import {
@@ -881,6 +881,51 @@ export function getAttemptRawSyncController(qc: QueryClient): AttemptRawSyncCont
   return getBoundAttemptRawSync(qc).controller;
 }
 
+/**
+ * Hydrates raw ACP pages for an attempt via the shared AttemptRawSyncController
+ * (preserving httpCursor, multi-page >500-frame pagination, and live WS frames)
+ * until `targetEventId` is found or raw history reaches EOF.
+ */
+export async function hydrateAttemptRawUntilEvent(
+  qc: QueryClient,
+  attemptId: string,
+  targetEventId: string,
+  opts?: { live?: boolean },
+): Promise<EventRecord | undefined> {
+  const ref = targetEventId.trim();
+  if (!attemptId || !ref) return undefined;
+  const cached = qc.getQueryData<EventRecord[]>(['attempt-raw', attemptId]);
+  const initialHit = cached?.find((e) => e.eventId === ref);
+  if (initialHit) return initialHit;
+
+  const boundSync = getBoundAttemptRawSync(qc);
+  if (cached !== undefined && boundSync.controller.isCaughtUp(attemptId)) {
+    if (opts?.live) {
+      boundSync.controller.markNeedsCatchup(attemptId);
+    } else {
+      return undefined;
+    }
+  } else if (cached !== undefined && !boundSync.controller.hasState(attemptId)) {
+    // Cache only holds unseeded live WS frames; ensure HTTP cursor starts at 0 without discarding cached frames.
+    boundSync.controller.rewindCursor(attemptId);
+  }
+
+  for (let pass = 0; pass < 32; pass++) {
+    const res = await boundSync.fetchAndMergePass(
+      attemptId,
+      (aid, afterSeq, limit) => api.getAttemptRaw(aid, afterSeq, limit),
+      { live: opts?.live, maxPages: 4 },
+    );
+    qc.setQueryData<EventRecord[]>(['attempt-raw', attemptId], res.merged);
+    const hit = res.merged.find((e) => e.eventId === ref);
+    if (hit) return hit;
+    if (!res.needsMore || boundSync.controller.isCaughtUp(attemptId)) {
+      break;
+    }
+  }
+  return qc.getQueryData<EventRecord[]>(['attempt-raw', attemptId])?.find((e) => e.eventId === ref);
+}
+
 /** Marks an attempt as requiring a contiguous HTTP catchup from its independent `httpCursor` and refetches if active. */
 export function scheduleAttemptRawCatchup(qc: QueryClient, attemptId: string, targetSeq = 0) {
   if (!attemptId) return;
@@ -1006,4 +1051,14 @@ export function useAttemptRaw(
     } as unknown as UseQueryResult<EventRecord[], Error>;
   }
   return query;
+}
+
+export function useTaskGoals(taskId: string | undefined, enabled = true): UseQueryResult<GoalTrailView, Error> {
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
+  return useQuery({
+    queryKey: ['task-goals', taskId],
+    queryFn: () => api.getTaskGoals(taskId!),
+    enabled: !!taskId && enabled,
+    staleTime: wsStatus === 'live' ? 30_000 : 10_000,
+  });
 }

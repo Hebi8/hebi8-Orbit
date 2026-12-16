@@ -50,7 +50,7 @@ import {
 } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { buildSegments, lastLiveStep, mergeTurnSegmentEvents } from '../lib/segments';
+import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, type TargetReactionSummary } from '../lib/segments';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Segments } from './Segments';
 
@@ -439,6 +439,9 @@ export const Turn = memo(function Turn({
   activeNativeMember,
   onOpenChild,
   onOpenNativeMember,
+  reactions,
+  onJumpToAnchor,
+  jumpFallbackByEventId,
 }: {
   attempt: AttemptView;
   index: number;
@@ -458,6 +461,9 @@ export const Turn = memo(function Turn({
   activeNativeMember?: string;
   onOpenChild?: (childTaskId: string) => void;
   onOpenNativeMember?: (member: BoardMemberCursor) => void;
+  reactions?: ReadonlyMap<string, TargetReactionSummary>;
+  onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
+  jumpFallbackByEventId?: Readonly<Record<string, string>>;
 }) {
   const qc = useQueryClient();
   const live = isAttemptLive(attempt.state);
@@ -613,7 +619,7 @@ export const Turn = memo(function Turn({
 
     // 1. Extract cross-directory sessions referenced in Hebi8's reply prose (links `#/t/<id>` or known task IDs)
     const proseLines = segs
-      .filter((s): s is Extract<typeof s, { kind: 'msg' }> => s.kind === 'msg')
+      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => s.kind === 'msg' || s.kind === 'busReply')
       .flatMap((s) => s.text.split('\n'));
 
     const matchedIds: { taskId: string; line?: string }[] = [];
@@ -856,7 +862,16 @@ export const Turn = memo(function Turn({
         </div>
       ) : (
         <>
-          <Segments segs={segs} live={live} compact={compact} />
+          <Segments
+            segs={segs}
+            live={live}
+            compact={compact}
+            taskId={tl.task.taskId}
+            reactions={reactions}
+            displayOnly={displayOnly || !!tl.task.archivedAt}
+            onJumpToAnchor={onJumpToAnchor}
+            jumpFallbackByEventId={jumpFallbackByEventId}
+          />
           {raw.isError && !displayOnly && (
             <div className="it nt">
               <div className="nt-b" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

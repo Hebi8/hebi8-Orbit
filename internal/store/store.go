@@ -592,6 +592,12 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "wake_gates", "bus_delivered", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "wake_gates", "covered_attempts_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_reaction_actions", "delivery_attempted", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "webhook_sources", "meta_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}

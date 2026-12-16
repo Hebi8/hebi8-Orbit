@@ -1,4 +1,4 @@
-import type { EventRecord } from '../generated/protocol';
+import type { EventRecord, ReactionEmoji } from '../generated/protocol.ts';
 import { toolVerb } from './format.ts';
 import { thoughtParagraphs } from './thoughtPreview.ts';
 
@@ -17,11 +17,21 @@ export type WorkItem =
 
 export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
-  | { kind: 'msg'; key: string; text: string }
+  | { kind: 'msg'; key: string; text: string; targetId?: string; eventIds?: string[] }
+  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; replyTo?: string }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
   | { kind: 'rollover'; key: string; generation?: number; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
   | { kind: 'note'; key: string; text: string };
+
+export interface TargetReactionSummary {
+  targetId: string;
+  humanActive: ReactionEmoji[];
+  agentActive: ReactionEmoji[];
+}
+
+const VALID_REACTION_EMOJIS = new Set<ReactionEmoji>(['👍', '👀', '❌']);
+const REACTION_ORDER: readonly ReactionEmoji[] = ['👍', '👀', '❌'];
 
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
@@ -90,10 +100,58 @@ export function mergeTurnSegmentEvents(
   return merged;
 }
 
-/** Merge tool updates into their original position while preserving ACP event order. */
+/**
+ * Aggregates bus.reaction timeline events by (targetId, sender, emoji), taking the latest
+ * seq-ordered state for each combination.
+ */
+export function aggregateReactions(events: readonly EventRecord[] | undefined): Map<string, TargetReactionSummary> {
+  const out = new Map<string, TargetReactionSummary>();
+  if (!events || events.length === 0) return out;
+
+  const sorted = [...events]
+    .filter((ev) => ev.kind === 'bus.reaction')
+    .sort((a, b) => a.seq - b.seq);
+  if (sorted.length === 0) return out;
+
+  const latest = new Map<string, { targetId: string; sender: 'human' | 'agent'; emoji: ReactionEmoji; active: boolean }>();
+  for (const ev of sorted) {
+    const p = ev.payload ?? {};
+    const targetId = str(p.targetId).trim();
+    const emojiRaw = str(p.emoji).trim() as ReactionEmoji;
+    if (!targetId || !VALID_REACTION_EMOJIS.has(emojiRaw)) continue;
+    const senderRaw = str(p.sender).trim();
+    const sender: 'human' | 'agent' = senderRaw === 'agent' || ev.actorKind === 'agent' ? 'agent' : 'human';
+    const active = typeof p.active === 'boolean' ? p.active : true;
+    latest.set(`${targetId}\0${sender}\0${emojiRaw}`, { targetId, sender, emoji: emojiRaw, active });
+  }
+
+  const byTarget = new Map<string, { human: Set<ReactionEmoji>; agent: Set<ReactionEmoji> }>();
+  for (const item of latest.values()) {
+    if (!item.active) continue;
+    let rec = byTarget.get(item.targetId);
+    if (!rec) {
+      rec = { human: new Set(), agent: new Set() };
+      byTarget.set(item.targetId, rec);
+    }
+    if (item.sender === 'agent') rec.agent.add(item.emoji);
+    else rec.human.add(item.emoji);
+  }
+
+  for (const [targetId, rec] of byTarget) {
+    const humanActive = REACTION_ORDER.filter((e) => rec.human.has(e));
+    const agentActive = REACTION_ORDER.filter((e) => rec.agent.has(e));
+    if (humanActive.length > 0 || agentActive.length > 0) {
+      out.set(targetId, { targetId, humanActive, agentActive });
+    }
+  }
+  return out;
+}
+
+/** Merge tool updates into their original position while preserving ACP event order and separating mid-turn bus_say replies. */
 export function buildSegments(events: EventRecord[]): Segment[] {
   const segs: Segment[] = [];
   const stepById = new Map<string, ToolStep>();
+  const seenBusReplyIds = new Set<string>();
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const work = (ev: EventRecord) => {
     const last = segs[segs.length - 1];
@@ -117,9 +175,44 @@ export function buildSegments(events: EventRecord[]): Segment[] {
       }
       case 'acp.message_batch': {
         const t = str(p.text);
+        if (str(p.source) === 'bus_say') {
+          const trimmed = t.trim();
+          if (!trimmed) break;
+          const evId = (ev.eventId ?? '').trim();
+          if (evId) {
+            if (seenBusReplyIds.has(evId)) break;
+            seenBusReplyIds.add(evId);
+          }
+          const replyTo = str(p.replyTo).trim() || undefined;
+          segs.push({
+            kind: 'busReply',
+            key: evId ? `br-${evId}` : `br${ev.seq}`,
+            eventId: evId || `br-${ev.seq}`,
+            seq: ev.seq,
+            text: trimmed,
+            createdAt: ev.createdAt,
+            replyTo,
+          });
+          break;
+        }
         if (!t.trim() && last?.kind !== 'msg') break;
-        if (last?.kind === 'msg') last.text += t;
-        else segs.push({ kind: 'msg', key: `m${ev.seq}`, text: t });
+        const chunkId = (ev.eventId ?? '').trim();
+        if (last?.kind === 'msg') {
+          last.text += t;
+          if (!last.targetId && chunkId) last.targetId = chunkId;
+          if (chunkId) {
+            if (!last.eventIds) last.eventIds = [chunkId];
+            else if (!last.eventIds.includes(chunkId)) last.eventIds.push(chunkId);
+          }
+        } else {
+          segs.push({
+            kind: 'msg',
+            key: `m${ev.seq}`,
+            text: t,
+            targetId: chunkId || undefined,
+            eventIds: chunkId ? [chunkId] : undefined,
+          });
+        }
         break;
       }
       case 'acp.tool_call':

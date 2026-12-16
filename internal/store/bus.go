@@ -2,9 +2,7 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,98 +66,7 @@ func (s *Store) ListUnarchivedTasksForBus(ctx context.Context) ([]BusTaskSnapsho
 // RecordBusSayToUser appends a live mid-turn assistant message batch onto the task's
 // active attempt timeline without queuing it in busd.
 func (s *Store) RecordBusSayToUser(ctx context.Context, taskID, attemptID, actorID, body, idempotencyKey string) (protocol.EventRecord, error) {
-	var ev protocol.EventRecord
-	trimmedBody := strings.TrimSpace(body)
-	if trimmedBody == "" {
-		return ev, fmt.Errorf("%w: body is required", ErrInvalidInput)
-	}
-	taskID = strings.TrimSpace(taskID)
-	attemptID = strings.TrimSpace(attemptID)
-	actorID = strings.TrimSpace(actorID)
-	if actorID == "" {
-		actorID = "agent"
-	}
-	actorKind := protocol.ActorAgent
-	if actorID == "system" {
-		actorKind = protocol.ActorSystem
-	}
-
-	var eventID string
-	if idem := strings.TrimSpace(idempotencyKey); idem != "" {
-		sum := sha256.Sum256([]byte(taskID + "\x00" + attemptID + "\x00" + idem))
-		eventID = "evt_bussay_" + hex.EncodeToString(sum[:12])
-	}
-
-	formatted := trimmedBody + "\n\n"
-	now := time.Now().UnixMilli()
-
-	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var projectID string
-		var archivedAt sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT project_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &archivedAt); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
-			}
-			return err
-		}
-		if archivedAt.Valid {
-			return fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
-		}
-		if attemptID != "" {
-			var ownerTaskID string
-			if err := tx.QueryRowContext(ctx, `SELECT task_id FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&ownerTaskID); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return fmt.Errorf("%w: attempt %s", ErrNotFound, attemptID)
-				}
-				return err
-			}
-			if ownerTaskID != taskID {
-				return fmt.Errorf("%w: attempt %s does not belong to task %s", ErrInvalidInput, attemptID, taskID)
-			}
-		}
-
-		if eventID != "" {
-			row := tx.QueryRowContext(ctx, `
-				SELECT seq, event_id, stream_id, project_id, task_id, attempt_id,
-				       actor_kind, actor_id, kind, visibility, payload_json, created_at
-				FROM events WHERE event_id = ?
-			`, eventID)
-			existing, scanErr := scanEventRecord(row)
-			if scanErr == nil {
-				ev = existing
-				return nil
-			}
-			if !errors.Is(scanErr, sql.ErrNoRows) {
-				return scanErr
-			}
-		}
-
-		rec, err := insertEventTx(ctx, tx, eventInsert{
-			EventID:    eventID,
-			StreamID:   "task:" + taskID,
-			ProjectID:  projectID,
-			TaskID:     taskID,
-			AttemptID:  attemptID,
-			ActorKind:  actorKind,
-			ActorID:    actorID,
-			Kind:       protocol.EventACPMessageBatch,
-			Visibility: protocol.VisibilityRawACP,
-			Payload: map[string]any{
-				"text":   formatted,
-				"source": "bus_say",
-			},
-			CreatedAt: now,
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, now, taskID); err != nil {
-			return err
-		}
-		ev = rec
-		return nil
-	})
-	return ev, err
+	return s.RecordBusSayToUserWithReply(ctx, taskID, attemptID, actorID, body, "", idempotencyKey)
 }
 
 func stringMapsEqual(a, b map[string]string) bool {

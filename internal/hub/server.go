@@ -98,6 +98,7 @@ type Server struct {
 	childNotifMu                 sync.Mutex
 	dagMu                        sync.Mutex
 	deliveryLocks                *deliveryLocker
+	reactionLocks                *deliveryLocker
 	testHookMu                   sync.Mutex
 	removeFrozenDirFn            func(string) error
 	manualImportBeforeInsertHook func()
@@ -212,6 +213,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		pairLimiter:            newPairingRateLimiter(),
 		agentAuth:           newAgentAuthHubStore(),
 		deliveryLocks:       newDeliveryLocker(),
+		reactionLocks:       newDeliveryLocker(),
 		store:               opts.Store,
 		broker:              broker,
 		runners:             NewRunnerGateway(),
@@ -632,8 +634,11 @@ func (s *Server) buildRouter() http.Handler {
 
 		api.Get("/tasks/{taskId}/context/decisions", s.handleGetTaskContextDecisions)
 		api.Post("/tasks/{taskId}/context/decisions", s.handleRecordTaskContextDecision)
+		api.Get("/tasks/{taskId}/context/goals", s.handleGetTaskContextGoals)
+		api.Post("/tasks/{taskId}/context/goals", s.handleUpdateTaskContextGoals)
 		api.Get("/tasks/{taskId}/context/inputs", s.handleListTaskContextInputs)
 		api.Get("/tasks/{taskId}/context/working-view", s.handleGetTaskWorkingView)
+		api.Post("/tasks/{taskId}/reactions", s.handlePostTaskReaction)
 
 		api.Get("/attempts/{attemptId}/raw", s.handleGetAttemptRaw)
 
@@ -697,6 +702,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	setup := s.buildSetupStatus(r.Context(), resp.Machines, clientMachineIDFromContext(r.Context()))
 	setup.CurrentClientID = clientTokenIDFromContext(r.Context())
 	resp.Setup = &setup
+	busEnabled := s.bus.Enabled()
+	resp.BusEnabled = &busEnabled
 	writeJSON(w, http.StatusOK, resp)
 }
 

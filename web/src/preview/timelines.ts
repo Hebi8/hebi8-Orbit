@@ -58,6 +58,13 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         ['read', 'src/connection.ts'], ['read', 'src/media.ts'], ['edit', 'src/connection.ts'], ['shell', 'pnpm test'],
       ]) event('acp.tool_call', { toolCallId: `step-${seq}`, name, title, status: 'completed' });
     }
+    if (task.taskId === 'hebi8') {
+      event('acp.message_batch', {
+        text: '漫游前后的图片摘要已对齐，先给你报个平安。\n\n',
+        source: 'bus_say',
+        replyTo: 'event-1',
+      });
+    }
     if (reply) event('acp.message_batch', { text: reply });
     raw.set(attempt.attemptId, events);
     return attempt;
@@ -202,7 +209,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     const end = start + turns - 1;
     const node: Hebi8LineNode = {
       v: 1, id: `node-${line.length + 1}`, kind: covers ? 'fold' : 'segment', level: covers ? 1 : 0, seq: line.length + 1,
-      title, summary, summaryQuality: 'written', covers, coversFromMs: from, coversToMs: to, createdAtMs: to,
+      title, tags: covers ? ['orbit', 'ade', 'fold'] : ['orbit', 'preview'], summary, summaryQuality: 'written', covers, coversFromMs: from, coversToMs: to, createdAtMs: to,
       attemptRange: covers ? undefined : {
         startAttemptId: `hebi8-a${start}`, endAttemptId: `hebi8-a${end}`,
         startAttemptNo: start, endAttemptNo: end, turnCount: turns,
