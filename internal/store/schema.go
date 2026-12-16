@@ -726,6 +726,7 @@ CREATE TABLE IF NOT EXISTS wake_gates (
   title                    TEXT NOT NULL,
   required_facts_json      TEXT NOT NULL,
   satisfied_facts_json     TEXT NOT NULL DEFAULT '{}',
+  covered_attempts_json    TEXT NOT NULL DEFAULT '[]',
   not_during_presence_json TEXT NOT NULL DEFAULT '[]',
   wake_prompt              TEXT NOT NULL,
   meta_json                TEXT NOT NULL DEFAULT '{}',
@@ -770,6 +771,25 @@ CREATE TABLE IF NOT EXISTS human_participated_tasks (
 
 CREATE INDEX IF NOT EXISTS idx_human_participated_unread
   ON human_participated_tasks(active, last_event_seq, hebi8_ack_seq);
+
+CREATE TABLE IF NOT EXISTS task_reaction_actions (
+  task_id            TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  action_id          TEXT NOT NULL,
+  actor_id           TEXT NOT NULL,
+  target_id          TEXT NOT NULL,
+  emoji              TEXT NOT NULL,
+  active             INTEGER NOT NULL,
+  msg_id             TEXT NOT NULL DEFAULT '',
+  event_id           TEXT NOT NULL DEFAULT '',
+  delivery_attempted INTEGER NOT NULL DEFAULT 0,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  PRIMARY KEY (task_id, action_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_task_bus_reaction
+  ON events(task_id, kind, seq)
+  WHERE kind = 'bus.reaction';
 `
 }
 

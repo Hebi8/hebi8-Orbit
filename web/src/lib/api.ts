@@ -56,6 +56,10 @@ import type {
   FollowupTaskRequest,
   FollowupTaskResponse,
   GlobalArtifactView,
+  GoalTrailView,
+  TaskReactionRequest,
+  TaskReactionResponse,
+  UpdateTaskGoalRequest,
   Hebi8ExpandResponse,
   Hebi8FoldRequest,
   Hebi8FoldResponse,
@@ -258,7 +262,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
 
   const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
     && (json as UpdateMachineRequest).allowedRoots !== undefined;
-  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/decisions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
+  const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals)|reactions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
   if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing || liveAction)) {
     assertWorkWrite();
   } else if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
@@ -1326,6 +1330,24 @@ export const api = {
   updateRolloverSettings(req: Partial<SessionRolloverConfig>): Promise<SessionRolloverConfig> {
     return apiFetch<SessionRolloverConfig>('/api/v1/settings/rollover', {
       method: 'PUT',
+      json: req,
+    });
+  },
+
+  getTaskGoals(taskId: string): Promise<GoalTrailView> {
+    return apiFetch<GoalTrailView>(`/api/tasks/${enc(taskId)}/context/goals`);
+  },
+
+  updateTaskGoals(taskId: string, req: UpdateTaskGoalRequest): Promise<GoalTrailView> {
+    return apiFetch<GoalTrailView>(`/api/tasks/${enc(taskId)}/context/goals`, {
+      method: 'POST',
+      json: req,
+    });
+  },
+
+  postTaskReaction(taskId: string, req: TaskReactionRequest): Promise<TaskReactionResponse> {
+    return apiFetch<TaskReactionResponse>(`/api/tasks/${enc(taskId)}/reactions`, {
+      method: 'POST',
       json: req,
     });
   },

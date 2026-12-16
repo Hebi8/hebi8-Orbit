@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, GitBranch, Sparkles, X, Zap } from 'lucide-react';
-import type { BootstrapResponse, Hebi8MainResponse } from '../generated/protocol';
+import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
+import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
 import { Hebi8Inbox } from '../components/Hebi8Inbox';
 import { MdLinkProvider } from '../components/Md';
@@ -156,6 +157,10 @@ function Hebi8MainView({
           : prev,
       );
       if (activeTaskId) {
+        void qc.cancelQueries({ queryKey: ['task-timeline', activeTaskId] });
+        qc.setQueryData<TaskTimelineResponse>(['task-timeline', activeTaskId], (prev) =>
+          applyHebi8FoldToTimelineCache(prev),
+        );
         void qc.invalidateQueries({ queryKey: ['task-timeline', activeTaskId] });
       }
       void qc.invalidateQueries({ queryKey: ['hebi8-main'] });

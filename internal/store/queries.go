@@ -999,6 +999,9 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		if runs, runErr := loadTaskRolloverRunsTx(ctx, tx, taskID); runErr == nil && len(runs) > 0 {
 			resp.RolloverRuns = runs
 		}
+		if reacts, rErr := loadTaskLatestReactionEventsTx(ctx, tx, taskID); rErr == nil && len(reacts) > 0 {
+			resp.ReactionEvents = reacts
+		}
 		// Command discovery must survive timeline pagination and raw-event filtering.
 		var commandsRaw string
 		commandAdapter := resp.Task.PreferredAdapter
@@ -1024,17 +1027,73 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 	return resp, err
 }
 
+func extractRolloverRunIDFromTriggerPayload(triggerPayloadJSON string) string {
+	if strings.TrimSpace(triggerPayloadJSON) == "" {
+		return ""
+	}
+	var doc struct {
+		RolloverRunID string `json:"rolloverRunId"`
+	}
+	if json.Unmarshal([]byte(triggerPayloadJSON), &doc) != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.RolloverRunID)
+}
+
+// inspectRolloverRenewCommitmentTx checks whether a rollover_renew attempt actually committed a new
+// generation via session.rollover(status='done') for its rolloverRunId (note: an accepted human Stop
+// followed by buffered Runner success leaves attempts.state='succeeded' while recording
+// session.rollover(status='interrupted'), which is NOT a committed renewal).
+func inspectRolloverRenewCommitmentTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	taskID, attState string,
+	sessLocked int,
+	sessRuntimeState, trigPayloadJSON string,
+) (committed bool, doneAt int64) {
+	runID := extractRolloverRunIDFromTriggerPayload(trigPayloadJSON)
+	if runID != "" {
+		var ts int64
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT created_at
+			FROM events
+			WHERE task_id = ? AND kind = ?
+			  AND json_extract(payload_json, '$.runId') = ?
+			  AND json_extract(payload_json, '$.status') = 'done'
+			ORDER BY seq DESC
+			LIMIT 1
+		`, taskID, string(protocol.EventSessionRollover), runID).Scan(&ts)
+		if qErr == nil {
+			return true, ts
+		}
+		return false, 0
+	}
+	// Fallback only for synthetic test fixtures without rolloverRunId in trigger_payload_json.
+	if attState != string(protocol.AttemptSucceeded) || sessLocked != 0 || sessRuntimeState == "" || sessRuntimeState == string(protocol.SessionDead) {
+		return false, 0
+	}
+	_ = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(created_at), 0)
+		FROM events
+		WHERE task_id = ? AND kind = ? AND json_extract(payload_json, '$.status') = 'done'
+	`, taskID, string(protocol.EventSessionRollover)).Scan(&doneAt)
+	return true, doneAt
+}
+
 func loadTaskLatestContextUsageTx(ctx context.Context, tx *sql.Tx, taskID string) (*protocol.ContextUsage, error) {
-	var sessID, runtimeState string
-	var locked int
+	var latestAttID, trigKind, attState, trigPayload, sessID, runtimeState string
+	var latestAttNo, locked int
 	err := tx.QueryRowContext(ctx, `
-		SELECT a.wb_session_id, s.runtime_state, s.locked
+		SELECT a.attempt_id, a.attempt_no, a.trigger_kind, a.state, COALESCE(a.trigger_payload_json, ''),
+		       COALESCE(a.wb_session_id, ''), COALESCE(s.runtime_state, ''), COALESCE(s.locked, 0)
 		FROM attempts a
-		JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
-		WHERE a.task_id = ? AND a.wb_session_id IS NOT NULL AND TRIM(a.wb_session_id) != ''
+		LEFT JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
+		WHERE a.task_id = ?
+		  AND ((a.wb_session_id IS NOT NULL AND TRIM(a.wb_session_id) != '') OR a.trigger_kind = 'rollover_renew')
+		  AND a.trigger_kind != 'rollover_seal'
 		ORDER BY a.attempt_no DESC
 		LIMIT 1
-	`, taskID).Scan(&sessID, &runtimeState, &locked)
+	`, taskID).Scan(&latestAttID, &latestAttNo, &trigKind, &attState, &trigPayload, &sessID, &runtimeState, &locked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1043,49 +1102,158 @@ func loadTaskLatestContextUsageTx(ctx context.Context, tx *sql.Tx, taskID string
 	}
 
 	sessID = strings.TrimSpace(sessID)
-	if sessID == "" || locked != 0 || runtimeState == string(protocol.SessionDead) {
+	latestRenewUncommitted := false
+	if trigKind == string(protocol.TriggerRolloverRenew) {
+		committed, _ := inspectRolloverRenewCommitmentTx(ctx, tx, taskID, attState, locked, runtimeState, trigPayload)
+		latestRenewUncommitted = !committed
+	}
+
+	if latestRenewUncommitted {
+		// Uncommitted :renew (in-flight switching, failed, or human-stopped with buffered Runner success):
+		// StartRolloverRenew/CancelRolloverRenew locks prior agent_sessions to prevent ACP resume, NOT because
+		// a new generation committed. Preserve the last committed generation's display sample.
+		var deltaFloorAttNo int
+		var projectID string
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(delta_floor_attempt_no, 0), project_id FROM tasks WHERE task_id = ?`, taskID).Scan(&deltaFloorAttNo, &projectID)
+		lastFoldedAttNo := 0
+		if projectID == protocol.PAProjectID {
+			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(last_folded_attempt_no, 0) FROM hebi8_rollover_state WHERE id = 1`).Scan(&lastFoldedAttNo)
+		}
+
+		pRows, pErr := tx.QueryContext(ctx, `
+			SELECT a.attempt_id, a.attempt_no, a.trigger_kind, a.state, COALESCE(a.trigger_payload_json, ''),
+			       a.wb_session_id, s.runtime_state, s.locked
+			FROM attempts a
+			JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
+			WHERE a.task_id = ? AND a.attempt_no < ?
+			  AND a.wb_session_id IS NOT NULL AND TRIM(a.wb_session_id) != ''
+			  AND a.trigger_kind != 'rollover_seal'
+			ORDER BY a.attempt_no DESC
+		`, taskID, latestAttNo)
+		if pErr != nil {
+			return nil, pErr
+		}
+		type prevCand struct {
+			attID, trig, state, payload, sessID, runtimeState string
+			attNo, locked                                     int
+		}
+		var cands []prevCand
+		for pRows.Next() {
+			var c prevCand
+			if err := pRows.Scan(&c.attID, &c.attNo, &c.trig, &c.state, &c.payload, &c.sessID, &c.runtimeState, &c.locked); err != nil {
+				pRows.Close()
+				return nil, err
+			}
+			cands = append(cands, c)
+		}
+		if err := pRows.Err(); err != nil {
+			pRows.Close()
+			return nil, err
+		}
+		pRows.Close()
+
+		var prevAttID, prevState, prevSessID string
+		var prevAttNo int
+		foundPrev := false
+		for _, c := range cands {
+			if c.trig == string(protocol.TriggerRolloverRenew) {
+				committed, _ := inspectRolloverRenewCommitmentTx(ctx, tx, taskID, c.state, c.locked, c.runtimeState, c.payload)
+				if !committed {
+					continue
+				}
+			}
+			prevAttID = c.attID
+			prevAttNo = c.attNo
+			prevState = c.state
+			prevSessID = strings.TrimSpace(c.sessID)
+			foundPrev = true
+			break
+		}
+		if !foundPrev || prevSessID == "" || prevAttNo <= deltaFloorAttNo || prevAttNo <= lastFoldedAttNo || prevState == string(protocol.AttemptNeedsVerification) {
+			return nil, nil
+		}
+		var boundaryAfterPrev int
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM events e
+			WHERE e.task_id = ? AND e.kind IN ('hebi8.folded', 'task.project_bound')
+			  AND e.seq > COALESCE((SELECT MAX(seq) FROM events WHERE task_id = ? AND attempt_id = ?), 0)
+		`, taskID, taskID, prevAttID).Scan(&boundaryAfterPrev)
+		if boundaryAfterPrev > 0 {
+			return nil, nil
+		}
+		sessID = prevSessID
+	} else if sessID == "" || runtimeState == "" || locked != 0 || runtimeState == string(protocol.SessionDead) {
 		// Session was rolled over, locked, or closed (e.g. Hebi8 manual fold / needs_verification);
 		// never fall back to task-wide history even if a later manual_import attempt has no wb_session_id.
 		return nil, nil
 	}
 
+	type rawUsageRow struct {
+		attID       string
+		trigKind    string
+		attState    string
+		trigPayload string
+		sessRuntime string
+		sessLocked  int
+		payloadRaw  string
+		createdAt   int64
+	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT e.attempt_id, e.payload_json, e.created_at
+		SELECT COALESCE(e.attempt_id, ''), a.trigger_kind, a.state, COALESCE(a.trigger_payload_json, ''),
+		       s.runtime_state, s.locked, e.payload_json, e.created_at
 		FROM events e
 		JOIN attempts a ON a.attempt_id = e.attempt_id
+		JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
 		WHERE e.task_id = ? AND e.kind = ? AND a.wb_session_id = ?
+		  AND a.trigger_kind != 'rollover_seal'
 		ORDER BY e.seq DESC
 		LIMIT 20
 	`, taskID, string(protocol.EventACPUsage), sessID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	var usageRows []rawUsageRow
 	for rows.Next() {
-		var attID sql.NullString
-		var payloadRaw string
-		var createdAt int64
-		if err := rows.Scan(&attID, &payloadRaw, &createdAt); err != nil {
+		var r rawUsageRow
+		if err := rows.Scan(&r.attID, &r.trigKind, &r.attState, &r.trigPayload, &r.sessRuntime, &r.sessLocked, &r.payloadRaw, &r.createdAt); err != nil {
+			rows.Close()
 			return nil, err
 		}
+		usageRows = append(usageRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	for _, r := range usageRows {
 		var doc struct {
 			Used int64 `json:"used"`
 			Size int64 `json:"size"`
 		}
-		if json.Unmarshal([]byte(payloadRaw), &doc) != nil || doc.Size <= 0 {
+		if json.Unmarshal([]byte(r.payloadRaw), &doc) != nil || doc.Size <= 0 {
 			continue
 		}
-		cu := &protocol.ContextUsage{
+		updatedAt := r.createdAt
+		if r.trigKind == string(protocol.TriggerRolloverRenew) {
+			committed, doneAt := inspectRolloverRenewCommitmentTx(ctx, tx, taskID, r.attState, r.sessLocked, r.sessRuntime, r.trigPayload)
+			if !committed {
+				continue
+			}
+			if doneAt > updatedAt {
+				updatedAt = doneAt
+			}
+		}
+		return &protocol.ContextUsage{
 			Used:      doc.Used,
 			Size:      doc.Size,
-			UpdatedAt: createdAt,
-		}
-		if attID.Valid {
-			cu.AttemptID = attID.String
-		}
-		return cu, nil
+			AttemptID: r.attID,
+			UpdatedAt: updatedAt,
+		}, nil
 	}
-	return nil, rows.Err()
+	return nil, nil
 }
 
 func extractBoundedPromptText(triggerPayloadJSON string) string {

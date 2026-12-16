@@ -93,7 +93,7 @@ export type InboxCategory = (typeof InboxCategoryValues)[number];
 export const InboxStateValues = ["open", "resolved", "dismissed"] as const;
 export type InboxState = (typeof InboxStateValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -191,6 +191,15 @@ export type ContextDecisionChange = (typeof ContextDecisionChangeValues)[number]
 
 export const ContextDecisionAuthorityValues = ["confirmed_human", "candidate_unverified"] as const;
 export type ContextDecisionAuthority = (typeof ContextDecisionAuthorityValues)[number];
+
+export const ReactionEmojiValues = ["👍", "👀", "❌"] as const;
+export type ReactionEmoji = (typeof ReactionEmojiValues)[number];
+
+export const GoalStateValues = ["active", "parked", "done", "pivoted"] as const;
+export type GoalState = (typeof GoalStateValues)[number];
+
+export const GoalActionValues = ["start", "park", "resume", "finish", "pivot"] as const;
+export type GoalAction = (typeof GoalActionValues)[number];
 
 export interface APIError {
   code: string;
@@ -582,6 +591,7 @@ export interface BootstrapResponse {
   activeTasks: TaskSummary[];
   paThreads: PAThread[];
   paState: PAStateView;
+  busEnabled?: boolean | null;
   snapshotSeq: number;
 }
 
@@ -787,9 +797,16 @@ export interface SessionRolloverEventPayload {
   status: SessionRolloverStatus;
   generation: number;
   nodeId?: string;
+  title?: string;
+  tags?: string[];
+  summary?: string;
   usedBefore?: number | null;
   usedAfter?: number | null;
   reason?: string;
+  coveredFromSeq?: number;
+  coveredToSeq?: number;
+  coveredFromMs?: number;
+  coveredToMs?: number;
 }
 
 export interface TaskRolloverSummary {
@@ -805,6 +822,9 @@ export interface SessionRolloverRunView {
   status: SessionRolloverStatus;
   generation: number;
   nodeId?: string;
+  title?: string;
+  tags?: string[];
+  summary?: string;
   usedBefore?: number | null;
   usedAfter?: number | null;
   reason?: string;
@@ -812,6 +832,10 @@ export interface SessionRolloverRunView {
   updatedAt: number;
   firstSeq: number;
   lastSeq: number;
+  coveredFromSeq?: number;
+  coveredToSeq?: number;
+  coveredFromMs?: number;
+  coveredToMs?: number;
 }
 
 export interface AttemptView {
@@ -1012,6 +1036,7 @@ export interface TaskTimelineResponse {
   contextUsage?: ContextUsage | null;
   rollover?: TaskRolloverSummary | null;
   rolloverRuns?: SessionRolloverRunView[];
+  reactionEvents?: EventRecord[];
   commands?: AgentSlashCommand[] | null;
   parentSummary?: ParentTaskRef | null;
   children?: ChildTaskView[];
@@ -2347,6 +2372,60 @@ export interface WorkingViewResponse {
   subjectSkippedReason?: string;
   sections: WorkingViewSectionMetric[];
   rendered: string;
+}
+
+export interface TaskReactionRequest {
+  targetId: string;
+  emoji: ReactionEmoji;
+  active: boolean;
+  actionId: string;
+}
+
+export interface BusReactionPayload {
+  targetId: string;
+  emoji: ReactionEmoji;
+  active: boolean;
+  actionId?: string;
+  sender: string;
+  msgId?: string;
+  replyToMsgId?: string;
+}
+
+export interface TaskReactionResponse {
+  event: EventRecord;
+  msgId?: string;
+  deduplicated?: boolean;
+}
+
+export interface GoalActiveInterval {
+  fromSeq?: number;
+  toSeq?: number;
+  fromMs: number;
+  toMs?: number;
+}
+
+export interface GoalEntry {
+  id: string;
+  title: string;
+  state: GoalState;
+  updatedAt: number;
+  previousGoalId?: string;
+  inputId?: string;
+  startSeq?: number;
+  endSeq?: number;
+  activeIntervals?: GoalActiveInterval[];
+}
+
+export interface GoalTrailView {
+  goalTrail: GoalEntry[];
+  activeGoalId?: string;
+}
+
+export interface UpdateTaskGoalRequest {
+  action: GoalAction;
+  goalId?: string;
+  title?: string;
+  inputId?: string;
 }
 
 export interface LiveAttemptInfo {

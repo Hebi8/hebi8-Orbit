@@ -157,8 +157,25 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		}
 	}
 
+	var activeGoal *protocol.GoalEntry
+	hasExplicitGoals := false
+	if strings.TrimSpace(snap.Task.ParentTaskID) == "" {
+		if gv, explicit, gErr := s.store.GetTaskGoalTrailForWorkingView(ctx, req.TaskID, effMinAttemptNo > 0); gErr == nil {
+			hasExplicitGoals = explicit
+			if gv.ActiveGoalID != "" {
+				for i := range gv.GoalTrail {
+					if gv.GoalTrail[i].ID == gv.ActiveGoalID && gv.GoalTrail[i].State == protocol.GoalStateActive {
+						cp := gv.GoalTrail[i]
+						activeGoal = &cp
+						break
+					}
+				}
+			}
+		}
+	}
+
 	// Build each of the 6 sections within its strict unit budget.
-	sec1Body := buildWorkingViewSec1Focus(snap, activeFocus, effCard, humanSlices, req.UserHint, effMinAttemptNo)
+	sec1Body := buildWorkingViewSec1Focus(snap, activeGoal, hasExplicitGoals, activeFocus, effCard, humanSlices, req.UserHint, effMinAttemptNo)
 	sec1 := formatCappedSection("## 1. Current Focus & Immediate Why", sec1Body, WorkingViewSec1FocusCap)
 
 	const sec2Header = "## 2. Confirmed Active Boundaries & Overrides"
@@ -333,6 +350,8 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 
 func buildWorkingViewSec1Focus(
 	snap store.WorkingSetSnapshot,
+	activeGoal *protocol.GoalEntry,
+	hasExplicitGoals bool,
 	activeFocus *protocol.ContextDecision,
 	card *store.SessionRolloverStateCard,
 	humanSlices []store.VerifiedHumanSlice,
@@ -340,6 +359,9 @@ func buildWorkingViewSec1Focus(
 	minAttemptNo int,
 ) string {
 	var lines []string
+	if activeGoal != nil && strings.TrimSpace(activeGoal.Title) != "" {
+		lines = append(lines, fmt.Sprintf("Active goal [%s]: %s", activeGoal.ID, collapseOneLine(activeGoal.Title)))
+	}
 	if activeFocus != nil {
 		summary := strings.TrimSpace(activeFocus.Effect.Summary)
 		if summary == "" {
@@ -371,7 +393,7 @@ func buildWorkingViewSec1Focus(
 				lines = append(lines, fmt.Sprintf("Post-reset focus [%s]: %s", humanSlices[len(humanSlices)-1].InputID, trimStringToUnits(latest, 140, false)))
 			}
 		}
-	} else {
+	} else if !hasExplicitGoals {
 		goal := strings.TrimSpace(snap.Task.Goal)
 		if goal != "" && snap.Continuity.OriginActorKind == protocol.ActorHuman {
 			if parts, hasHuman := store.SplitContextInputParts("goal", goal, protocol.InputProvenanceHumanDirect, protocol.ActorHuman); hasHuman {

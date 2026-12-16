@@ -79,6 +79,40 @@ func (l *deliveryLocker) Lock(deliveryID string) func() {
 	}
 }
 
+func (l *deliveryLocker) TryLock(key string) (func(), bool) {
+	if l == nil {
+		return func() {}, true
+	}
+	l.mu.Lock()
+	e, ok := l.entries[key]
+	if !ok {
+		e = &deliveryLockEntry{}
+		l.entries[key] = e
+	}
+	if !e.mu.TryLock() {
+		if e.refs == 0 {
+			delete(l.entries, key)
+		}
+		l.mu.Unlock()
+		return nil, false
+	}
+	e.refs++
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Unlock()
+			l.mu.Lock()
+			e.refs--
+			if e.refs == 0 {
+				delete(l.entries, key)
+			}
+			l.mu.Unlock()
+		})
+	}, true
+}
+
 func (s *Server) removeFrozenDir(dir string) error {
 	s.testHookMu.Lock()
 	fn := s.removeFrozenDirFn

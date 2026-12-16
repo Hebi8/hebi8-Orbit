@@ -178,6 +178,7 @@ func (l *hebi8LineStore) LoadCommitted(state store.Hebi8RolloverState) ([]protoc
 	for i := range nodes {
 		nodes[i].Pinned = pinSet[nodes[i].ID]
 		nodes[i].FoldedInto = foldedInto[nodes[i].ID]
+		nodes[i].Tags = protocol.NormalizeNodeTags(nodes[i].Tags, protocol.MaxRolloverNodeTags)
 	}
 	return nodes, pins, nil
 }
@@ -317,6 +318,7 @@ func (l *hebi8LineStore) LoadAll() ([]protocol.Hebi8LineNode, []string, error) {
 	for i := range nodes {
 		nodes[i].Pinned = pinSet[nodes[i].ID]
 		nodes[i].FoldedInto = foldedInto[nodes[i].ID]
+		nodes[i].Tags = protocol.NormalizeNodeTags(nodes[i].Tags, protocol.MaxRolloverNodeTags)
 	}
 	return nodes, pins, nil
 }
@@ -420,6 +422,28 @@ func (l *hebi8LineStore) SetPin(nodeID string, pinned bool) ([]string, error) {
 // FoldExcessLevels checks every level starting at 0; whenever >= 8 unfolded, unpinned nodes
 // exist at the same level, the oldest 5 are merged from their FULL nodes/<id>.md originals
 // into one immutable higher-level fold node.
+func hasCommittedL1OnSameDay(nodes []protocol.Hebi8LineNode, now time.Time) bool {
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	y, m, d := now.In(loc).Date()
+	for _, n := range nodes {
+		if n.Kind != protocol.Hebi8NodeFold || n.Level != 1 {
+			continue
+		}
+		ct := parseNodeTime(n.CreatedAt, n.CreatedAtMs)
+		if ct.IsZero() {
+			continue
+		}
+		ny, nm, nd := ct.In(loc).Date()
+		if ny == y && nm == m && nd == d {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNode, error) {
 	if now.IsZero() {
 		now = time.Now()
@@ -452,8 +476,12 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 			}
 		}
 
+		hasSameDayL1 := hasCommittedL1OnSameDay(nodes, now)
 		foldedAnyInPass := false
 		for level := 0; level <= maxLevel; level++ {
+			if level == 0 && hasSameDayL1 {
+				continue
+			}
 			var eligible []protocol.Hebi8LineNode
 			for _, n := range nodes {
 				if n.Level == level && !covered[n.ID] && !pinSet[n.ID] {
@@ -507,8 +535,9 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 				}
 				for _, tg := range child.Tags {
 					tg = strings.TrimSpace(tg)
-					if tg != "" && !tagSeen[tg] && len(tags) < 12 {
-						tagSeen[tg] = true
+					key := strings.ToLower(tg)
+					if tg != "" && !tagSeen[key] && len(tags) < protocol.MaxRolloverNodeTags {
+						tagSeen[key] = true
 						tags = append(tags, tg)
 					}
 				}
@@ -1868,22 +1897,11 @@ func deriveTagsFromTurns(turns []protocol.Hebi8RawTurn, adapter protocol.Adapter
 }
 
 func normalizeTags(in []string) []string {
-	var out []string
-	seen := map[string]bool{}
+	var parts []string
 	for _, raw := range in {
-		for _, part := range strings.Split(raw, ",") {
-			t := strings.TrimSpace(part)
-			if t == "" || seen[strings.ToLower(t)] {
-				continue
-			}
-			seen[strings.ToLower(t)] = true
-			out = append(out, t)
-			if len(out) >= 10 {
-				return out
-			}
-		}
+		parts = append(parts, strings.Split(raw, ",")...)
 	}
-	return out
+	return protocol.NormalizeNodeTags(parts, protocol.MaxRolloverNodeTags)
 }
 
 func clampHebi8Title(s string) string {

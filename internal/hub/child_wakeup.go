@@ -316,6 +316,62 @@ func (s *Server) deliverSingleChildNotification(
 		return childNotifDeferredError
 	}
 
+	if resCtx.AttemptState == protocol.AttemptSucceeded && !strings.EqualFold(strings.TrimSpace(resCtx.ReviewGateState), "escalated") {
+		gateID, suppress, waitWave2, sErr := s.store.InspectSingleReturnMilestoneGate(ctx, item.ChildTaskID, item.ParentTaskID, item.ChildAttemptID)
+		if sErr != nil {
+			_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, sErr.Error(), nowMs)
+			return childNotifDeferredError
+		}
+		if waitWave2 {
+			return childNotifHeld
+		}
+		if suppress {
+			if !s.bus.Enabled() {
+				_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, errBusUnavailable.Error(), nowMs)
+				return childNotifDeferredError
+			}
+			childTask, gErr := s.store.GetTask(ctx, item.ChildTaskID)
+			if errors.Is(gErr, store.ErrNotFound) {
+				_ = s.store.MarkChildParentNotificationSkipped(ctx, item.ChildAttemptID, "child task deleted")
+				handledAttempts[item.ChildAttemptID] = true
+				return childNotifDone
+			}
+			if gErr != nil {
+				_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, gErr.Error(), nowMs)
+				return childNotifDeferredError
+			}
+			if err := s.bus.SyncTaskFromStoreErr(ctx, item.ChildTaskID); err != nil {
+				_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, err.Error(), nowMs)
+				return childNotifDeferredError
+			}
+			if err := s.bus.SyncTaskFromStoreErr(ctx, item.ParentTaskID); err != nil {
+				_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, err.Error(), nowMs)
+				return childNotifDeferredError
+			}
+			env := s.buildAuthoritativeTaskEnvelope(ctx, childTask, true)
+			metaRaw := mergeAuthoritativeBusMeta(nil, env, nil, map[string]any{
+				"no_wake":                 true,
+				"suppressed_by_wake_gate": gateID,
+			})
+			if _, err := s.bus.Say(ctx, busSayRequest{
+				ToMailboxID:    taskMailboxID(item.ParentTaskID),
+				FromMailboxID:  taskMailboxID(item.ChildTaskID),
+				Priority:       "normal",
+				NoWake:         true,
+				Body:           formatChildResultWakeMessage(resCtx),
+				Meta:           metaRaw,
+				IdempotencyKey: "child_milestone_silent:" + item.ChildAttemptID,
+			}); err != nil {
+				_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, err.Error(), nowMs)
+				log.Printf("hub: milestone silent child delivery %s -> parent %s deferred for retry: %v", item.ChildAttemptID, item.ParentTaskID, err)
+				return childNotifDeferredError
+			}
+			_ = s.store.MarkChildParentNotificationSkipped(ctx, item.ChildAttemptID, "suppressed duplicate single return via milestone wake_gate "+gateID)
+			handledAttempts[item.ChildAttemptID] = true
+			return childNotifDone
+		}
+	}
+
 	meta := buildChildResultMeta(resCtx)
 	promptMsg := formatChildResultWakeMessage(resCtx)
 

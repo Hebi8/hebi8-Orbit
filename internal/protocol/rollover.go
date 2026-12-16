@@ -167,14 +167,21 @@ func FormatRolloverNodeID(generation int) string {
 
 // SessionRolloverEventPayload is the canonical payload of EventSessionRollover timeline events.
 type SessionRolloverEventPayload struct {
-	RunID      string                 `json:"runId"`
-	Trigger    SessionRolloverTrigger `json:"trigger"`
-	Status     SessionRolloverStatus  `json:"status"`
-	Generation int                    `json:"generation"`
-	NodeID     string                 `json:"nodeId,omitempty"`
-	UsedBefore *int64                 `json:"usedBefore,omitempty"`
-	UsedAfter  *int64                 `json:"usedAfter,omitempty"`
-	Reason     string                 `json:"reason,omitempty"`
+	RunID          string                 `json:"runId"`
+	Trigger        SessionRolloverTrigger `json:"trigger"`
+	Status         SessionRolloverStatus  `json:"status"`
+	Generation     int                    `json:"generation"`
+	NodeID         string                 `json:"nodeId,omitempty"`
+	Title          string                 `json:"title,omitempty"`
+	Tags           []string               `json:"tags,omitempty"`
+	Summary        string                 `json:"summary,omitempty"`
+	UsedBefore     *int64                 `json:"usedBefore,omitempty"`
+	UsedAfter      *int64                 `json:"usedAfter,omitempty"`
+	Reason         string                 `json:"reason,omitempty"`
+	CoveredFromSeq int64                  `json:"coveredFromSeq,omitempty"`
+	CoveredToSeq   int64                  `json:"coveredToSeq,omitempty"`
+	CoveredFromMs  int64                  `json:"coveredFromMs,omitempty"`
+	CoveredToMs    int64                  `json:"coveredToMs,omitempty"`
 }
 
 // TaskRolloverSummary exposes lightweight rollover status on TaskTimelineResponse and FollowupTaskResponse.
@@ -193,6 +200,9 @@ type SessionRolloverRunView struct {
 	Status          SessionRolloverStatus  `json:"status"`
 	Generation      int                    `json:"generation"`
 	NodeID          string                 `json:"nodeId,omitempty"`
+	Title           string                 `json:"title,omitempty"`
+	Tags            []string               `json:"tags,omitempty"`
+	Summary         string                 `json:"summary,omitempty"`
 	UsedBefore      *int64                 `json:"usedBefore,omitempty"`
 	UsedAfter       *int64                 `json:"usedAfter,omitempty"`
 	Reason          string                 `json:"reason,omitempty"`
@@ -200,4 +210,8 @@ type SessionRolloverRunView struct {
 	UpdatedAt       int64                  `json:"updatedAt"`
 	FirstSeq        int64                  `json:"firstSeq"`
 	LastSeq         int64                  `json:"lastSeq"`
+	CoveredFromSeq  int64                  `json:"coveredFromSeq,omitempty"`
+	CoveredToSeq    int64                  `json:"coveredToSeq,omitempty"`
+	CoveredFromMs   int64                  `json:"coveredFromMs,omitempty"`
+	CoveredToMs     int64                  `json:"coveredToMs,omitempty"`
 }

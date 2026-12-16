@@ -48,5 +48,7 @@ per-task 状态表 `task_rollover_state` 维护 `generation`、`active_run_id`�
    - `:renew` 以 `ForceNewProviderSession: true` + `ReuseWorktree: true` 在同一校验过的 worktree/CWD（保留已验证的原始 `base_sha`，即便源分支推进或工作区有未提交修改也不误报 `ERR_WORKTREE_DIRTY` / `ERR_WORKTREE_SHA_MISMATCH`）开启全新 ACP 会话并注入交接上下文；跨机路由则不复用旧机绝对路径，按目标机 anchor 重建；
    - 内部 `:seal`/`:renew` 遇权限请求时直接中止走兜底，不创建审批卡/Inbox 项；若用户在 `:renew` 期间显式点击 `Stop`，持久化取消意图优先于迟到的 `succeeded` 帧，保留队列不误发暂存消息；
    - `:renew` 失败后清除 `pending_switch_json`，代次保持不变，暂存用户消息携带兜底交接摘要重新派发。隐藏的 `:renew` 记录保留候选卡片、节点摘要、覆盖到的回合和用户提示。若这次派发也在 `preparing` 失败，未绑定 provider 的会话仍可沿用已绑定的工作树。下条正常消息按未推进的会话同步位置找到交接记录，结合最新决策重建开场。绑定 provider 后恢复普通续聊。
-5. **时间线持久分隔线**：
-   - `session.rollover` 事件按 `visibility = "timeline"` 持久化，`TaskTimelineResponse.RolloverRuns` 独立于 500 条普通事件分页返回全历史 run 的锚点与终态，前端 `RolloverDivider` 按 `runId` 去重并隐藏静默取消的自动尝试。
+5. **时间线持久分隔线、节点详情与上下文圆环同步**：
+   - `session.rollover` 事件按 `visibility = "timeline"` 持久化，`TaskTimelineResponse.RolloverRuns`、`SessionRolloverSpineItem` 与 `SessionRolloverEventPayload` 同步携带可选 `title`、去重 `<= 6` 个 `tags` 及 `summary`（旧记录回退 `oneLiner`），前端 `RolloverDivider` 按 `runId` 去重、隐藏静默取消的自动尝试并支持展开查看节点详情。
+   - Hebi8 主线 `FoldExcessLevels` 对 `L0 -> L1` 自动晋升实施按 Hub 本地自然日最多 **1** 次节流（重启后从已落盘 `L1` 节点 `createdAt` 恢复判定，已达当日配额时跳过 `level == 0` 留待次日重算，不阻塞手动新建 `L0`、`HEAD -> 0`、高层 `L1 -> L2` 折叠或节点展开）；历史节点文件永不原地改写，生成与读取两端均裁剪 `tags <= 6`。
+   - 前端在 `POST /api/hebi8/fold` 成功及 `session.rollover` `:renew` 完成（`status === "done"`）同一帧清空当前代际 `contextUsage`（新实例未采样前显示 `14px` 空环 + `—`，不回填旧代际数据也不切回额度态；旧代际迟到 `acp.usage`、仅 `:seal` 阶段或失败/中断切换均不清空当前代际占用）。

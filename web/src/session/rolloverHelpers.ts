@@ -4,6 +4,7 @@ import type {
   SessionRolloverStatus,
   SessionRolloverTrigger,
 } from '../generated/protocol.ts';
+import { clampNodeTags } from './milestonePreset.ts';
 
 export interface RolloverDividerItem {
   runId: string;
@@ -11,6 +12,9 @@ export interface RolloverDividerItem {
   status: SessionRolloverStatus;
   generation: number;
   nodeId?: string;
+  title?: string;
+  tags?: string[];
+  summary?: string;
   usedBefore?: number;
   usedAfter?: number;
   reason?: string;
@@ -80,6 +84,10 @@ export function parseSessionRolloverEvent(ev: EventRecord): RolloverDividerItem 
     ? Math.floor(p.generation)
     : 1;
   const nodeId = typeof p.nodeId === 'string' && p.nodeId.trim() ? p.nodeId.trim() : undefined;
+  const title = typeof p.title === 'string' && p.title.trim() ? p.title.trim() : undefined;
+  const rawTags = Array.isArray(p.tags) ? p.tags.filter((t): t is string => typeof t === 'string') : undefined;
+  const tags = rawTags ? clampNodeTags(rawTags) : undefined;
+  const summary = typeof p.summary === 'string' && p.summary.trim() ? p.summary.trim() : undefined;
   const usedBefore = typeof p.usedBefore === 'number' && Number.isFinite(p.usedBefore) && p.usedBefore > 0
     ? p.usedBefore
     : undefined;
@@ -94,6 +102,9 @@ export function parseSessionRolloverEvent(ev: EventRecord): RolloverDividerItem 
     status: rawStatus as SessionRolloverStatus,
     generation,
     nodeId,
+    title,
+    tags: tags && tags.length > 0 ? tags : undefined,
+    summary,
     usedBefore,
     usedAfter,
     reason,
@@ -119,12 +130,16 @@ export function resolveSessionRolloverDividers(
       if (!runId || !VALID_STATUSES.has(run.status)) continue;
       const trigger: SessionRolloverTrigger = VALID_TRIGGERS.has(run.trigger) ? run.trigger : 'manual';
       const generation = Number.isFinite(run.generation) && run.generation > 0 ? Math.floor(run.generation) : 1;
+      const tags = run.tags ? clampNodeTags(run.tags) : [];
       byRunId.set(runId, {
         runId,
         trigger,
         status: run.status,
         generation,
         nodeId: run.nodeId?.trim() || undefined,
+        title: run.title?.trim() || undefined,
+        tags: tags.length > 0 ? tags : undefined,
+        summary: run.summary?.trim() || undefined,
         usedBefore: typeof run.usedBefore === 'number' && run.usedBefore > 0 ? run.usedBefore : undefined,
         usedAfter: typeof run.usedAfter === 'number' && run.usedAfter > 0 ? run.usedAfter : undefined,
         reason: run.reason?.trim() || undefined,
@@ -149,6 +164,9 @@ export function resolveSessionRolloverDividers(
       status: isNewer ? item.status : prev.status,
       generation: isNewer ? item.generation : prev.generation,
       nodeId: (isNewer ? item.nodeId : prev.nodeId) ?? prev.nodeId ?? item.nodeId,
+      title: (isNewer ? item.title : prev.title) ?? prev.title ?? item.title,
+      tags: (isNewer ? item.tags : prev.tags) ?? prev.tags ?? item.tags,
+      summary: (isNewer ? item.summary : prev.summary) ?? prev.summary ?? item.summary,
       usedBefore: item.usedBefore ?? prev.usedBefore,
       usedAfter: item.usedAfter ?? prev.usedAfter,
       reason: isNewer

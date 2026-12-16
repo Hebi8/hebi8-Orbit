@@ -43,11 +43,18 @@ type SessionRolloverStateCard struct {
 
 // SessionRolloverSpineItem records a compact one-line milestone for one sealed generation node.
 type SessionRolloverSpineItem struct {
-	Gen       int    `json:"gen"`
-	NodeID    string `json:"nodeId"`
-	Window    string `json:"window"`
-	TurnCount int    `json:"turnCount"`
-	OneLiner  string `json:"oneLiner"`
+	Gen            int      `json:"gen"`
+	NodeID         string   `json:"nodeId"`
+	Window         string   `json:"window"`
+	TurnCount      int      `json:"turnCount"`
+	OneLiner       string   `json:"oneLiner"`
+	Title          string   `json:"title,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	Summary        string   `json:"summary,omitempty"`
+	CoveredFromSeq int64    `json:"coveredFromSeq,omitempty"`
+	CoveredToSeq   int64    `json:"coveredToSeq,omitempty"`
+	CoveredFromMs  int64    `json:"coveredFromMs,omitempty"`
+	CoveredToMs    int64    `json:"coveredToMs,omitempty"`
 }
 
 // TaskRolloverPendingSwitch stores a staged handoff prepared by :seal for Form B lazy :renew.
@@ -62,6 +69,10 @@ type TaskRolloverPendingSwitch struct {
 	SealMode           string                          `json:"sealMode,omitempty"` // "warm" | "cold"
 	UserHint           string                          `json:"userHint,omitempty"`
 	SealedThroughAttNo int                             `json:"sealedThroughAttNo,omitempty"`
+	CoveredFromSeq     int64                           `json:"coveredFromSeq,omitempty"`
+	CoveredToSeq       int64                           `json:"coveredToSeq,omitempty"`
+	CoveredFromMs      int64                           `json:"coveredFromMs,omitempty"`
+	CoveredToMs        int64                           `json:"coveredToMs,omitempty"`
 	CandidateStateCard *SessionRolloverStateCard       `json:"candidateStateCard,omitempty"`
 	CandidateSpineItem *SessionRolloverSpineItem       `json:"candidateSpineItem,omitempty"`
 	CreatedAt          int64                           `json:"createdAt"`
@@ -551,6 +562,9 @@ func loadTaskRolloverRunsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]p
 				Status:          status,
 				Generation:      gen,
 				NodeID:          nodeID,
+				Title:           strings.TrimSpace(payload.Title),
+				Tags:            protocol.NormalizeNodeTags(payload.Tags, protocol.MaxRolloverNodeTags),
+				Summary:         strings.TrimSpace(payload.Summary),
 				UsedBefore:      payload.UsedBefore,
 				UsedAfter:       payload.UsedAfter,
 				Reason:          strings.TrimSpace(payload.Reason),
@@ -558,6 +572,10 @@ func loadTaskRolloverRunsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]p
 				UpdatedAt:       createdAt,
 				FirstSeq:        seq,
 				LastSeq:         seq,
+				CoveredFromSeq:  payload.CoveredFromSeq,
+				CoveredToSeq:    payload.CoveredToSeq,
+				CoveredFromMs:   payload.CoveredFromMs,
+				CoveredToMs:     payload.CoveredToMs,
 			}
 			byRun[runID] = rec
 			order = append(order, runID)
@@ -575,6 +593,15 @@ func loadTaskRolloverRunsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]p
 		if strings.TrimSpace(payload.NodeID) != "" {
 			cur.NodeID = strings.TrimSpace(payload.NodeID)
 		}
+		if strings.TrimSpace(payload.Title) != "" {
+			cur.Title = strings.TrimSpace(payload.Title)
+		}
+		if normTags := protocol.NormalizeNodeTags(payload.Tags, protocol.MaxRolloverNodeTags); len(normTags) > 0 {
+			cur.Tags = normTags
+		}
+		if strings.TrimSpace(payload.Summary) != "" {
+			cur.Summary = strings.TrimSpace(payload.Summary)
+		}
 		if payload.UsedBefore != nil {
 			v := *payload.UsedBefore
 			cur.UsedBefore = &v
@@ -588,11 +615,73 @@ func loadTaskRolloverRunsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]p
 		} else if payload.Status == protocol.RolloverStatusDone {
 			cur.Reason = ""
 		}
+		if payload.CoveredFromSeq > 0 {
+			cur.CoveredFromSeq = payload.CoveredFromSeq
+		}
+		if payload.CoveredToSeq > 0 {
+			cur.CoveredToSeq = payload.CoveredToSeq
+		}
+		if payload.CoveredFromMs > 0 {
+			cur.CoveredFromMs = payload.CoveredFromMs
+		}
+		if payload.CoveredToMs > 0 {
+			cur.CoveredToMs = payload.CoveredToMs
+		}
 		cur.LastSeq = seq
 		cur.UpdatedAt = createdAt
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	// Enrich from persisted spine (and legacy OneLiner fallback) without rewriting historical events.
+	if st, stErr := loadTaskRolloverStateTx(ctx, tx, taskID); stErr == nil && len(st.Spine) > 0 {
+		spineByGen := make(map[int]SessionRolloverSpineItem, len(st.Spine))
+		for _, sp := range st.Spine {
+			spineByGen[sp.Gen] = sp
+		}
+		for _, id := range order {
+			cur := byRun[id]
+			if sp, ok := spineByGen[cur.Generation]; ok {
+				if cur.Title == "" {
+					cur.Title = strings.TrimSpace(sp.Title)
+					if cur.Title == "" {
+						cur.Title = strings.TrimSpace(sp.OneLiner)
+					}
+				}
+				if len(cur.Tags) == 0 {
+					cur.Tags = protocol.NormalizeNodeTags(sp.Tags, protocol.MaxRolloverNodeTags)
+				}
+				if cur.Summary == "" {
+					cur.Summary = strings.TrimSpace(sp.Summary)
+					if cur.Summary == "" {
+						cur.Summary = strings.TrimSpace(sp.OneLiner)
+					}
+				}
+				if cur.CoveredFromSeq == 0 && sp.CoveredFromSeq > 0 {
+					cur.CoveredFromSeq = sp.CoveredFromSeq
+				}
+				if cur.CoveredToSeq == 0 && sp.CoveredToSeq > 0 {
+					cur.CoveredToSeq = sp.CoveredToSeq
+				}
+				if cur.CoveredFromMs == 0 && sp.CoveredFromMs > 0 {
+					cur.CoveredFromMs = sp.CoveredFromMs
+				}
+				if cur.CoveredToMs == 0 && sp.CoveredToMs > 0 {
+					cur.CoveredToMs = sp.CoveredToMs
+				}
+			}
+		}
+	}
+	// Backfill covered event range for any historical runs predating explicit coveredFromSeq persistence.
+	for _, id := range order {
+		cur := byRun[id]
+		if cur.CoveredFromSeq <= 0 && cur.FirstSeq > 0 {
+			fromSeq, toSeq, fromMs, toMs := computeRolloverCoveredRangeTx(ctx, tx, taskID, cur.FirstSeq)
+			cur.CoveredFromSeq = fromSeq
+			cur.CoveredToSeq = toSeq
+			cur.CoveredFromMs = fromMs
+			cur.CoveredToMs = toMs
+		}
 	}
 	out := make([]protocol.SessionRolloverRunView, 0, len(order))
 	for _, id := range order {
@@ -612,6 +701,15 @@ func (s *Store) GetTaskRolloverState(ctx context.Context, taskID string) (TaskRo
 	return out, err
 }
 
+func firstNonEmptyTrimmed(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 func rolloverPayloadToMap(p protocol.SessionRolloverEventPayload) map[string]any {
 	m := map[string]any{
 		"runId":      p.RunID,
@@ -622,6 +720,15 @@ func rolloverPayloadToMap(p protocol.SessionRolloverEventPayload) map[string]any
 	if strings.TrimSpace(p.NodeID) != "" {
 		m["nodeId"] = strings.TrimSpace(p.NodeID)
 	}
+	if strings.TrimSpace(p.Title) != "" {
+		m["title"] = strings.TrimSpace(p.Title)
+	}
+	if tags := protocol.NormalizeNodeTags(p.Tags, protocol.MaxRolloverNodeTags); len(tags) > 0 {
+		m["tags"] = tags
+	}
+	if strings.TrimSpace(p.Summary) != "" {
+		m["summary"] = strings.TrimSpace(p.Summary)
+	}
 	if p.UsedBefore != nil {
 		m["usedBefore"] = *p.UsedBefore
 	}
@@ -631,7 +738,109 @@ func rolloverPayloadToMap(p protocol.SessionRolloverEventPayload) map[string]any
 	if strings.TrimSpace(p.Reason) != "" {
 		m["reason"] = strings.TrimSpace(p.Reason)
 	}
+	if p.CoveredFromSeq > 0 {
+		m["coveredFromSeq"] = p.CoveredFromSeq
+	}
+	if p.CoveredToSeq > 0 {
+		m["coveredToSeq"] = p.CoveredToSeq
+	}
+	if p.CoveredFromMs > 0 {
+		m["coveredFromMs"] = p.CoveredFromMs
+	}
+	if p.CoveredToMs > 0 {
+		m["coveredToMs"] = p.CoveredToMs
+	}
 	return m
+}
+
+// computeRolloverCoveredRangeTx derives the exact [fromSeq, toSeq] and [fromMs, toMs] event range
+// sealed by a rollover run starting at beforeSeq (or at live seal time when beforeSeq == 0),
+// honoring both prior committed session.rollover(done) watermarks and intervening explicit session resets.
+func computeRolloverCoveredRangeTx(ctx context.Context, tx *sql.Tx, taskID string, beforeSeq int64) (fromSeq, toSeq, fromMs, toMs int64) {
+	var taskFloorSeq int64
+	var taskFloorAttNo int
+	_ = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(delta_floor_event_seq, 0), COALESCE(delta_floor_attempt_no, 0)
+		FROM tasks WHERE task_id = ?
+	`, taskID).Scan(&taskFloorSeq, &taskFloorAttNo)
+
+	var floorSeq int64
+	if beforeSeq <= 0 {
+		if taskFloorAttNo > 0 {
+			floorSeq = taskFloorSeq
+			var attMaxSeq int64
+			_ = tx.QueryRowContext(ctx, `
+				SELECT COALESCE(MAX(e.seq), 0)
+				FROM events e
+				JOIN attempts a ON a.attempt_id = e.attempt_id
+				WHERE e.task_id = ? AND a.attempt_no <= ?
+			`, taskID, taskFloorAttNo).Scan(&attMaxSeq)
+			if attMaxSeq > floorSeq {
+				floorSeq = attMaxSeq
+			}
+		}
+	} else {
+		if taskFloorAttNo > 0 && taskFloorSeq > 0 && taskFloorSeq < beforeSeq {
+			floorSeq = taskFloorSeq
+		}
+		// Also check historical fork_new_session attempt boundaries (attempt_no > 1) strictly before beforeSeq.
+		var resetFirstSeq int64
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(min_seq), 0) FROM (
+				SELECT MIN(e.seq) AS min_seq
+				FROM events e
+				JOIN attempts a ON a.attempt_id = e.attempt_id
+				WHERE e.task_id = ? AND a.attempt_no > 1 AND e.seq < ?
+				  AND json_extract(a.trigger_payload_json, '$.mode') = 'fork_new_session'
+				GROUP BY a.attempt_id
+			)
+		`, taskID, beforeSeq).Scan(&resetFirstSeq)
+		if resetFirstSeq > 1 && (resetFirstSeq-1) > floorSeq {
+			floorSeq = resetFirstSeq - 1
+		}
+	}
+
+	var prevDoneSeq int64
+	if beforeSeq > 0 {
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(seq), 0)
+			FROM events
+			WHERE task_id = ? AND kind = ? AND seq < ?
+			  AND json_extract(payload_json, '$.status') = 'done'
+		`, taskID, string(protocol.EventSessionRollover), beforeSeq).Scan(&prevDoneSeq)
+	} else {
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(seq), 0)
+			FROM events
+			WHERE task_id = ? AND kind = ?
+			  AND json_extract(payload_json, '$.status') = 'done'
+		`, taskID, string(protocol.EventSessionRollover)).Scan(&prevDoneSeq)
+	}
+
+	baseFloor := floorSeq
+	if prevDoneSeq > baseFloor {
+		baseFloor = prevDoneSeq
+	}
+	fromSeq = baseFloor + 1
+
+	if beforeSeq > 0 {
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ? AND seq < ?
+		`, taskID, beforeSeq).Scan(&toSeq)
+	} else {
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ?
+		`, taskID).Scan(&toSeq)
+	}
+	if toSeq < fromSeq {
+		return 0, 0, 0, 0
+	}
+	_ = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(MIN(created_at), 0), COALESCE(MAX(created_at), 0)
+		FROM events
+		WHERE task_id = ? AND seq >= ? AND seq <= ?
+	`, taskID, fromSeq, toSeq).Scan(&fromMs, &toMs)
+	return fromSeq, toSeq, fromMs, toMs
 }
 
 func emitSessionRolloverEventTx(
@@ -1397,13 +1606,18 @@ func (s *Store) BeginRolloverSeal(ctx context.Context, p BeginRolloverSealParams
 		st.CancelIntentKind = ""
 		st.CancelSteerInputID = ""
 
+		covFromSeq, covToSeq, covFromMs, covToMs := computeRolloverCoveredRangeTx(ctx, tx, p.TaskID, 0)
 		evSeal, err := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
-			RunID:      p.RunID,
-			Trigger:    p.Trigger,
-			Status:     protocol.RolloverStatusSealing,
-			Generation: p.TargetGeneration,
-			NodeID:     p.TargetNodeID,
-			UsedBefore: p.UsedBefore,
+			RunID:          p.RunID,
+			Trigger:        p.Trigger,
+			Status:         protocol.RolloverStatusSealing,
+			Generation:     p.TargetGeneration,
+			NodeID:         p.TargetNodeID,
+			UsedBefore:     p.UsedBefore,
+			CoveredFromSeq: covFromSeq,
+			CoveredToSeq:   covToSeq,
+			CoveredFromMs:  covFromMs,
+			CoveredToMs:    covToMs,
 		}, now)
 		if err != nil {
 			return err
@@ -1558,7 +1772,22 @@ func (s *Store) CommitColdRolloverSeal(ctx context.Context, p CommitColdRollover
 		st.PendingSettlement = nil
 		st.CancelIntentKind = ""
 		st.CancelSteerInputID = ""
+		covFromSeq, covToSeq, covFromMs, covToMs := computeRolloverCoveredRangeTx(ctx, tx, p.TaskID, 0)
 		pCopy := p.Pending
+		if pCopy.CoveredFromSeq <= 0 {
+			pCopy.CoveredFromSeq = covFromSeq
+			pCopy.CoveredToSeq = covToSeq
+			pCopy.CoveredFromMs = covFromMs
+			pCopy.CoveredToMs = covToMs
+		}
+		if pCopy.CandidateSpineItem != nil && pCopy.CandidateSpineItem.CoveredFromSeq <= 0 {
+			spCopy := *pCopy.CandidateSpineItem
+			spCopy.CoveredFromSeq = pCopy.CoveredFromSeq
+			spCopy.CoveredToSeq = pCopy.CoveredToSeq
+			spCopy.CoveredFromMs = pCopy.CoveredFromMs
+			spCopy.CoveredToMs = pCopy.CoveredToMs
+			pCopy.CandidateSpineItem = &spCopy
+		}
 		st.PendingSwitch = &pCopy
 		if err := saveTaskRolloverStateTx(ctx, tx, st, now); err != nil {
 			return err
@@ -1578,24 +1807,42 @@ func (s *Store) CommitColdRolloverSeal(ctx context.Context, p CommitColdRollover
 			usedBefore = &v
 		}
 		evSealing, err := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
-			RunID:      p.Pending.RunID,
-			Trigger:    p.Pending.Trigger,
-			Status:     protocol.RolloverStatusSealing,
-			Generation: p.Pending.TargetGeneration,
-			NodeID:     p.Pending.TargetNodeID,
-			UsedBefore: usedBefore,
+			RunID:          pCopy.RunID,
+			Trigger:        pCopy.Trigger,
+			Status:         protocol.RolloverStatusSealing,
+			Generation:     pCopy.TargetGeneration,
+			NodeID:         pCopy.TargetNodeID,
+			UsedBefore:     usedBefore,
+			CoveredFromSeq: pCopy.CoveredFromSeq,
+			CoveredToSeq:   pCopy.CoveredToSeq,
+			CoveredFromMs:  pCopy.CoveredFromMs,
+			CoveredToMs:    pCopy.CoveredToMs,
 		}, now)
 		if err != nil {
 			return err
 		}
+		var sealTitle, sealSummary string
+		var sealTags []string
+		if sp := pCopy.CandidateSpineItem; sp != nil {
+			sealTitle = firstNonEmptyTrimmed(sp.Title, sp.OneLiner)
+			sealTags = protocol.NormalizeNodeTags(sp.Tags, protocol.MaxRolloverNodeTags)
+			sealSummary = firstNonEmptyTrimmed(sp.Summary, sp.OneLiner)
+		}
 		evSealed, err := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
-			RunID:      p.Pending.RunID,
-			Trigger:    p.Pending.Trigger,
-			Status:     protocol.RolloverStatusSealed,
-			Generation: p.Pending.TargetGeneration,
-			NodeID:     p.Pending.TargetNodeID,
-			UsedBefore: usedBefore,
-			Reason:     p.Reason,
+			RunID:          pCopy.RunID,
+			Trigger:        pCopy.Trigger,
+			Status:         protocol.RolloverStatusSealed,
+			Generation:     pCopy.TargetGeneration,
+			NodeID:         pCopy.TargetNodeID,
+			Title:          sealTitle,
+			Tags:           sealTags,
+			Summary:        sealSummary,
+			UsedBefore:     usedBefore,
+			Reason:         p.Reason,
+			CoveredFromSeq: pCopy.CoveredFromSeq,
+			CoveredToSeq:   pCopy.CoveredToSeq,
+			CoveredFromMs:  pCopy.CoveredFromMs,
+			CoveredToMs:    pCopy.CoveredToMs,
 		}, now)
 		if err != nil {
 			return err
@@ -1645,7 +1892,28 @@ func (s *Store) CommitRolloverSeal(
 		st.PendingSettlement = nil
 		st.CancelIntentKind = ""
 		st.CancelSteerInputID = ""
+		var sealFirstSeq int64
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MIN(seq), 0)
+			FROM events
+			WHERE task_id = ? AND kind = ? AND json_extract(payload_json, '$.runId') = ?
+		`, taskID, string(protocol.EventSessionRollover), pending.RunID).Scan(&sealFirstSeq)
+		covFromSeq, covToSeq, covFromMs, covToMs := computeRolloverCoveredRangeTx(ctx, tx, taskID, sealFirstSeq)
 		pCopy := pending
+		if pCopy.CoveredFromSeq <= 0 {
+			pCopy.CoveredFromSeq = covFromSeq
+			pCopy.CoveredToSeq = covToSeq
+			pCopy.CoveredFromMs = covFromMs
+			pCopy.CoveredToMs = covToMs
+		}
+		if pCopy.CandidateSpineItem != nil && pCopy.CandidateSpineItem.CoveredFromSeq <= 0 {
+			spCopy := *pCopy.CandidateSpineItem
+			spCopy.CoveredFromSeq = pCopy.CoveredFromSeq
+			spCopy.CoveredToSeq = pCopy.CoveredToSeq
+			spCopy.CoveredFromMs = pCopy.CoveredFromMs
+			spCopy.CoveredToMs = pCopy.CoveredToMs
+			pCopy.CandidateSpineItem = &spCopy
+		}
 		st.PendingSwitch = &pCopy
 		if err := saveTaskRolloverStateTx(ctx, tx, st, now); err != nil {
 			return err
@@ -1671,14 +1939,28 @@ func (s *Store) CommitRolloverSeal(
 			v := pending.UsedBefore
 			usedBefore = &v
 		}
+		var sealTitle, sealSummary string
+		var sealTags []string
+		if sp := pending.CandidateSpineItem; sp != nil {
+			sealTitle = firstNonEmptyTrimmed(sp.Title, sp.OneLiner)
+			sealTags = protocol.NormalizeNodeTags(sp.Tags, protocol.MaxRolloverNodeTags)
+			sealSummary = firstNonEmptyTrimmed(sp.Summary, sp.OneLiner)
+		}
 		ev, err = emitSessionRolloverEventTx(ctx, tx, projectID, taskID, "", protocol.SessionRolloverEventPayload{
-			RunID:      pending.RunID,
-			Trigger:    pending.Trigger,
-			Status:     protocol.RolloverStatusSealed,
-			Generation: pending.TargetGeneration,
-			NodeID:     pending.TargetNodeID,
-			UsedBefore: usedBefore,
-			Reason:     reason,
+			RunID:          pCopy.RunID,
+			Trigger:        pCopy.Trigger,
+			Status:         protocol.RolloverStatusSealed,
+			Generation:     pCopy.TargetGeneration,
+			NodeID:         pCopy.TargetNodeID,
+			Title:          sealTitle,
+			Tags:           sealTags,
+			Summary:        sealSummary,
+			UsedBefore:     usedBefore,
+			Reason:         reason,
+			CoveredFromSeq: pCopy.CoveredFromSeq,
+			CoveredToSeq:   pCopy.CoveredToSeq,
+			CoveredFromMs:  pCopy.CoveredFromMs,
+			CoveredToMs:    pCopy.CoveredToMs,
 		}, now)
 		return err
 	})
@@ -2528,8 +2810,13 @@ func (s *Store) CommitRolloverRenewSuccess(
 		targetNodeID := protocol.FormatRolloverNodeID(targetGen)
 		trigger := protocol.RolloverTriggerManual
 		var usedBefore *int64
+		var covFromSeq, covToSeq, covFromMs, covToMs int64
 		if st.PendingSwitch != nil {
 			ps := st.PendingSwitch
+			covFromSeq = ps.CoveredFromSeq
+			covToSeq = ps.CoveredToSeq
+			covFromMs = ps.CoveredFromMs
+			covToMs = ps.CoveredToMs
 			if ps.RunID != "" {
 				runID = ps.RunID
 			}
@@ -2600,14 +2887,31 @@ func (s *Store) CommitRolloverRenewSuccess(
 			return err
 		}
 
+		var doneTitle, doneSummary string
+		var doneTags []string
+		if len(st.Spine) > 0 {
+			lastSp := st.Spine[len(st.Spine)-1]
+			if lastSp.Gen == targetGen {
+				doneTitle = firstNonEmptyTrimmed(lastSp.Title, lastSp.OneLiner)
+				doneTags = protocol.NormalizeNodeTags(lastSp.Tags, protocol.MaxRolloverNodeTags)
+				doneSummary = firstNonEmptyTrimmed(lastSp.Summary, lastSp.OneLiner)
+			}
+		}
 		ev, err := emitSessionRolloverEventTx(ctx, tx, projectID, taskID, "", protocol.SessionRolloverEventPayload{
-			RunID:      runID,
-			Trigger:    trigger,
-			Status:     protocol.RolloverStatusDone,
-			Generation: targetGen,
-			NodeID:     targetNodeID,
-			UsedBefore: usedBefore,
-			UsedAfter:  usedAfter,
+			RunID:          runID,
+			Trigger:        trigger,
+			Status:         protocol.RolloverStatusDone,
+			Generation:     targetGen,
+			NodeID:         targetNodeID,
+			Title:          doneTitle,
+			Tags:           doneTags,
+			Summary:        doneSummary,
+			UsedBefore:     usedBefore,
+			UsedAfter:      usedAfter,
+			CoveredFromSeq: covFromSeq,
+			CoveredToSeq:   covToSeq,
+			CoveredFromMs:  covFromMs,
+			CoveredToMs:    covToMs,
 		}, now)
 		if err != nil {
 			return err

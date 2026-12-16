@@ -9,6 +9,7 @@ import { ADAPTER_LABELS, findAgentProbe, probeEfforts, probeModels, sessionAdapt
 import { api, errMsg } from '../lib/api';
 import { cleanMachineName, isVirtualProject, taskTitle } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
+import { buildSiblingMilestoneBatchPreset } from './milestonePreset';
 
 function usePredecessors(parentId: string, siblings: ChildTaskView[], gates: BusReviewGateView[] | undefined) {
   const eligible = siblings.filter((child) =>
@@ -63,6 +64,8 @@ export function ChildTaskForm({ boot, parent, siblings, gates, readOnly, onClose
   const [worker, setWorker] = useState<SessionAdapter>();
   const [afterTaskId, setAfterTaskId] = useState('');
   const [gate, setGate] = useState<ReviewGateSpec>();
+  const [milestoneOnly, setMilestoneOnly] = useState(false);
+  const [milestoneGroup, setMilestoneGroup] = useState('');
   const projects = boot.projects.filter((p) => !p.archived &&
     (p.projectId === parent.projectId || !isVirtualProject(p.projectId)));
   const project = projects.find((p) => p.projectId === projectId);
@@ -82,6 +85,34 @@ export function ChildTaskForm({ boot, parent, siblings, gates, readOnly, onClose
   const probe = findAgentProbe(machines, undefined, reviewer);
   const predecessors = usePredecessors(parent.taskId, siblings, gates);
   const predecessor = predecessors.find((c) => c.taskId === afterTaskId);
+  const activeBarrierGroups = (() => {
+    const byGroup = new Map<string, ChildTaskView[]>();
+    for (const s of siblings) {
+      if (s.archivedAt || s.settlePolicy !== 'barrier' || !s.barrierGroup?.trim()) continue;
+      const g = s.barrierGroup.trim();
+      const list = byGroup.get(g);
+      if (list) list.push(s);
+      else byGroup.set(g, [s]);
+    }
+    const eligible: string[] = [];
+    for (const [g, members] of byGroup) {
+      const hasFailedOrEscalated = members.some((s) =>
+        s.state === 'failed' ||
+        s.state === 'cancelled' ||
+        gates?.some((rg) => rg.workerTaskId === s.taskId && rg.state === 'escalated'));
+      if (hasFailedOrEscalated) continue;
+      const hasInFlight = members.some((s) =>
+        Boolean(s.activeAttemptId) ||
+        s.state === 'queued' ||
+        s.state === 'running' ||
+        s.state === 'waiting_approval' ||
+        s.state === 'waiting_resource' ||
+        gates?.some((rg) => rg.workerTaskId === s.taskId &&
+          (rg.state === 'active' || rg.state === 'in_review' || rg.state === 'revising')));
+      if (hasInFlight) eligible.push(g);
+    }
+    return eligible;
+  })();
   const locked = readOnly || spawn.isPending;
   const disabled = locked || !goal.trim() || !project || !machine || !adapters.includes(adapter) ||
     !!(gate && !reviewers.some((id) => id === reviewer)) || (!!afterTaskId && !predecessor);
@@ -99,9 +130,13 @@ export function ChildTaskForm({ boot, parent, siblings, gates, readOnly, onClose
     onSubmit={(e) => {
       e.preventDefault();
       if (disabled) return;
+      const milestonePreset = milestoneOnly
+        ? buildSiblingMilestoneBatchPreset(milestoneGroup.trim())
+        : undefined;
       spawn.mutate({
         goal: goal.trim(), projectId, machineId: machine.machineId, adapter,
         ...(afterTaskId && { afterTaskId }),
+        ...(milestonePreset && milestonePreset),
         ...(gate && { reviewGate: {
           adapter: reviewer, maxRounds: gate.maxRounds,
           ...(gate.model && { model: gate.model }), ...(gate.effort && { effort: gate.effort }),
@@ -140,6 +175,21 @@ export function ChildTaskForm({ boot, parent, siblings, gates, readOnly, onClose
           onChange={(value) => setGate({ ...gate, maxRounds: Number(value) })} />
         <textarea className="field" rows={2} placeholder="审查标准（可选）" aria-label="审查标准"
           value={gate.rubric ?? ''} onChange={(e) => setGate({ ...gate, rubric: e.target.value })} />
+      </div>}
+      <label className="child-milestone-toggle">
+        <input type="checkbox" checked={milestoneOnly} onChange={(e) => setMilestoneOnly(e.target.checked)} />
+        只在里程碑唤醒（同批屏障汇总）
+      </label>
+      {milestoneOnly && <div className="child-gate">
+        <input type="text" className="field" placeholder="批次组标识（留空新建独立批次）" aria-label="里程碑批次组"
+          value={milestoneGroup} onChange={(e) => setMilestoneGroup(e.target.value)} />
+        {activeBarrierGroups.length > 0 && <div className="context-actions" aria-label="可加入的进行中批次">
+          {activeBarrierGroups.map((g) => (
+            <button key={g} type="button" className="btn ghost sm" onClick={() => setMilestoneGroup(g)}>
+              加入 {g}
+            </button>
+          ))}
+        </div>}
       </div>}
     </fieldset>
     {spawn.isError && <p className="bad-t" role="alert">{errMsg(spawn.error)}</p>}

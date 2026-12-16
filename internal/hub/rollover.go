@@ -544,6 +544,66 @@ func (s *Server) buildLiveRolloverPrompts(
 	return openTag + leadIn + rendered + closeTag, fbOpen + fbLead + rendered + fbClose, true
 }
 
+func deriveRolloverSpineMeta(
+	data store.TaskRolloverContextData,
+	card store.SessionRolloverStateCard,
+	oneLiner, hint string,
+	windowStart, windowEnd int,
+	targetAdapter protocol.Adapter,
+) (string, []string, string) {
+	title := strings.TrimSpace(oneLiner)
+	for _, t := range data.Turns {
+		if t.AttemptNo >= windowStart && t.AttemptNo <= windowEnd {
+			if p := strings.TrimSpace(strings.Split(strings.TrimSpace(t.UserPrompt), "\n")[0]); p != "" {
+				title = p
+				break
+			}
+		}
+	}
+	if title == "" {
+		title = strings.TrimSpace(data.Task.Title)
+	}
+	if title == "" {
+		title = fmt.Sprintf("段落 #%d..#%d", windowStart, windowEnd)
+	}
+	title = truncateRolloverRunes(strings.Join(strings.Fields(title), " "), 80)
+
+	rawTags := append([]string{}, data.Task.Tags...)
+	if targetAdapter != "" {
+		rawTags = append(rawTags, string(targetAdapter))
+	}
+	var rawTurns []protocol.Hebi8RawTurn
+	for _, t := range data.Turns {
+		if t.AttemptNo >= windowStart && t.AttemptNo <= windowEnd {
+			rawTurns = append(rawTurns, protocol.Hebi8RawTurn{
+				AttemptNo:      t.AttemptNo,
+				UserPrompt:     t.UserPrompt,
+				AssistantReply: t.ReplyText,
+			})
+		}
+	}
+	if len(rawTurns) > 0 {
+		rawTags = append(rawTags, deriveTagsFromTurns(rawTurns, targetAdapter)...)
+	}
+	tags := protocol.NormalizeNodeTags(rawTags, protocol.MaxRolloverNodeTags)
+
+	var sumParts []string
+	if gp := strings.TrimSpace(card.GoalAndPlan); gp != "" {
+		sumParts = append(sumParts, truncateRolloverRunes(gp, 220))
+	}
+	if on := strings.TrimSpace(card.OpenAndNext); on != "" {
+		sumParts = append(sumParts, truncateRolloverRunes(on, 260))
+	}
+	if len(sumParts) == 0 && strings.TrimSpace(oneLiner) != "" {
+		sumParts = append(sumParts, truncateRolloverRunes(strings.TrimSpace(oneLiner), 220))
+	}
+	if strings.TrimSpace(hint) != "" {
+		sumParts = append(sumParts, "提示: "+truncateRolloverRunes(strings.TrimSpace(hint), 120))
+	}
+	summary := truncateRolloverRunes(strings.Join(sumParts, "\n"), 480)
+	return title, tags, summary
+}
+
 func (s *Server) buildPendingSwitchFromCard(
 	ctx context.Context,
 	data store.TaskRolloverContextData,
@@ -575,12 +635,16 @@ func (s *Server) buildPendingSwitchFromCard(
 			turnCount++
 		}
 	}
+	nodeTitle, nodeTags, nodeSummary := deriveRolloverSpineMeta(data, card, oneLiner, hint, windowStart, windowEnd, targetAdapter)
 	spineItem := store.SessionRolloverSpineItem{
 		Gen:       targetGen,
 		NodeID:    targetNodeID,
 		Window:    fmt.Sprintf("turns #%d..#%d", windowStart, windowEnd),
 		TurnCount: turnCount,
 		OneLiner:  truncateRolloverRunes(oneLiner, 140),
+		Title:     nodeTitle,
+		Tags:      nodeTags,
+		Summary:   nodeSummary,
 	}
 	combinedSpine := append([]store.SessionRolloverSpineItem(nil), data.State.Spine...)
 	combinedSpine = append(combinedSpine, spineItem)

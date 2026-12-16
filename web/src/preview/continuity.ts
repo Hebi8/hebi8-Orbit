@@ -58,14 +58,14 @@ function sampleHistory(tl: TaskTimelineResponse): ContextDecision[] {
   ];
 }
 
-function workingView(tl: TaskTimelineResponse, ledger: TaskContextDecisionsResponse, adapter: Adapter): WorkingViewResponse {
+function workingView(tl: TaskTimelineResponse, ledger: TaskContextDecisionsResponse, adapter: Adapter, focusText: string): WorkingViewResponse {
   const { taskId, continuity: { tier }, activeDecisions, unverifiedGaps } = ledger;
   const text = ({ ruleId, effect }: ContextDecision) => {
     const policy = effect.allowed == null ? '' : effect.allowed ? '允许' : '禁止';
     return [ruleId, effect.summary, effect.requirement, policy + (effect.action ?? ''), effect.why].filter(Boolean).join(' · ');
   };
   const content: [string, number, string][] = [
-    ['focus_and_why', 300, tl.task.goal],
+    ['focus_and_why', 300, focusText],
     ['confirmed_boundaries', 500, activeDecisions.map(text).join('\n')],
     ['pure_human_verbatim', 700, humanQuotes(inputsFor(tl)).map((q) => q.quote.excerpt).join('\n')],
     ['live_working_set', 750, [tl.task.title, tl.task.state, adapter].join(' · ')],
@@ -91,7 +91,7 @@ function canReplace(newer: ContextDecision, older: ContextDecision) {
   return !artifact || !oldArtifact || artifact === oldArtifact;
 }
 
-export function previewContinuity(timelines: Map<string, TaskTimelineResponse>, mainId: string, now: number) {
+export function previewContinuity(timelines: Map<string, TaskTimelineResponse>, mainId: string, now: number, resolveFocusGoal?: (taskId: string, fallbackGoal: string) => string) {
   const histories = new Map<string, ContextDecision[]>();
   function historyFor(taskId: string) {
     if (!histories.has(taskId)) histories.set(taskId, sampleHistory(timelines.get(taskId)!));
@@ -179,6 +179,6 @@ export function previewContinuity(timelines: Map<string, TaskTimelineResponse>, 
     async getHebi8Decisions() { return read(mainId); },
     async recordHebi8Decision(req) { return record(mainId, req); },
     async getTaskContextInputs(id) { return { taskId: id, inputs: inputsFor(timelines.get(id)!) }; },
-    async getTaskWorkingView(id, adapter) { return workingView(timelines.get(id)!, read(id), adapter); },
+    async getTaskWorkingView(id, adapter) { const tl = timelines.get(id)!; const focus = resolveFocusGoal ? resolveFocusGoal(id, tl.task.goal) : tl.task.goal; return workingView(tl, read(id), adapter, focus); },
   } satisfies Partial<typeof api>;
 }

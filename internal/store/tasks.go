@@ -3308,6 +3308,9 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		if err := skipChildParentNotificationsForTasksTx(ctx, tx, allIDs, "", "task archived", now); err != nil {
 			return fmt.Errorf("skip child_parent_notifications on archive: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_reaction_actions WHERE task_id IN (%s) AND event_id = ''`, ph), idArgs...); err != nil {
+			return fmt.Errorf("purge unsettled task_reaction_actions on archive: %w", err)
+		}
 
 		affectedIDs = dedupeStrings(append(cascadeSeeds, cascadedIDs...))
 
@@ -3714,7 +3717,10 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 			return fmt.Errorf("cancel wake_gates targeting deleted tasks: %w", err)
 		}
 
-		// task_rollover_state, wakeup_edges, task_review_gates
+		// task_reaction_actions, task_rollover_state, wakeup_edges, task_review_gates
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_reaction_actions WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
+			return fmt.Errorf("delete task_reaction_actions: %w", err)
+		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_rollover_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete task_rollover_state: %w", err)
 		}

@@ -335,6 +335,12 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 	}
 	rows.Close()
 
+	factAttemptID := extractWakeGateEvidenceAttemptID(evidence)
+	var reviewWorkerID string
+	if strings.HasPrefix(fact, "review:") && strings.HasSuffix(fact, "=approved") {
+		reviewWorkerID = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(fact, "review:"), "=approved"))
+	}
+
 	var updated int
 	var triggered []WakeGateRecord
 	for _, g := range armed {
@@ -353,6 +359,45 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 		if err != nil {
 			return 0, nil, err
 		}
+
+		var coveredRaw string
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(covered_attempts_json, '[]') FROM wake_gates WHERE gate_id = ?`, g.GateID).Scan(&coveredRaw)
+		var covered []string
+		_ = json.Unmarshal([]byte(coveredRaw), &covered)
+		addCovered := func(aid string) {
+			aid = strings.TrimSpace(aid)
+			if aid != "" && !slices.Contains(covered, aid) {
+				covered = append(covered, aid)
+			}
+		}
+		if factAttemptID != "" {
+			addCovered(factAttemptID)
+		}
+		if reviewWorkerID != "" {
+			wantWorkerTaskFact := "task:" + reviewWorkerID + "=succeeded"
+			if slices.Contains(g.RequiredFacts, wantWorkerTaskFact) {
+				if evAttemptID := extractWakeGateEvidenceAttemptID(g.SatisfiedFacts[wantWorkerTaskFact]); evAttemptID != "" {
+					addCovered(evAttemptID)
+				}
+			} else {
+				var latestWorkerAtt string
+				if qErr := tx.QueryRowContext(ctx, `
+					SELECT attempt_id FROM attempts
+					WHERE task_id = ? AND state = 'succeeded' AND COALESCE(finished_at, 0) >= ?
+					ORDER BY attempt_no DESC LIMIT 1
+				`, reviewWorkerID, g.CreatedAt).Scan(&latestWorkerAtt); qErr == nil {
+					addCovered(latestWorkerAtt)
+				}
+			}
+		}
+		if covered == nil {
+			covered = []string{}
+		}
+		covBytes, err := json.Marshal(covered)
+		if err != nil {
+			return 0, nil, err
+		}
+
 		updated++
 
 		shouldTrigger := wakeGateFactsAllSatisfied(g.RequiredFacts, g.SatisfiedFacts) &&
@@ -360,9 +405,9 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 		if shouldTrigger {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE wake_gates
-				SET satisfied_facts_json = ?, state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
+				SET satisfied_facts_json = ?, covered_attempts_json = ?, state = 'triggered', bus_delivered = 0, updated_at = ?, triggered_at = ?
 				WHERE gate_id = ? AND state = 'armed'
-			`, string(satJSON), now, now, g.GateID); err != nil {
+			`, string(satJSON), string(covBytes), now, now, g.GateID); err != nil {
 				return 0, nil, err
 			}
 			g.State = "triggered"
@@ -374,9 +419,9 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 		} else {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE wake_gates
-				SET satisfied_facts_json = ?, updated_at = ?
+				SET satisfied_facts_json = ?, covered_attempts_json = ?, updated_at = ?
 				WHERE gate_id = ? AND state = 'armed'
-			`, string(satJSON), now, g.GateID); err != nil {
+			`, string(satJSON), string(covBytes), now, g.GateID); err != nil {
 				return 0, nil, err
 			}
 		}

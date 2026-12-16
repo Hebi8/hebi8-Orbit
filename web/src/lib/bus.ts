@@ -107,7 +107,12 @@ export interface GateInput {
   required_facts: string[];
   not_during_presence?: WorkspacePresenceStatus[];
   wake_prompt: string;
-  meta?: { priority?: Priority; spawn?: BusSpawnOptions };
+  meta?: {
+    priority?: Priority;
+    spawn?: BusSpawnOptions;
+    suppress_single_return?: boolean;
+    milestone_preset?: boolean;
+  };
 }
 
 export interface WakeGate extends GateInput {

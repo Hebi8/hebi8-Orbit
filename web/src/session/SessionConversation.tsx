@@ -11,11 +11,14 @@ import type {
   TaskSummary,
   TaskTimelineResponse,
 } from '../generated/protocol';
+import { GoalTrailPanel } from '../components/GoalTrailPanel';
 import { MdLinkProvider } from '../components/Md';
-import { getAttemptRawSyncController, useMdLinkRecommendedSshHost } from '../hooks/queries';
+import { resolveActiveGenerationContextUsage } from '../lib/contextUsage';
+import { aggregateReactions } from '../lib/segments';
+import { getAttemptRawSyncController, hydrateAttemptRawUntilEvent, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
-import { indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
+import { PA_PROJECT_ID, indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -480,6 +483,113 @@ export function SessionConversation({
     return { foldDividersByAttemptId: byId, orphanFoldDividers: orphans };
   }, [tl.events, tl.attempts]);
 
+  const reactionsMap = useMemo(
+    () => aggregateReactions(tl.reactionEvents?.length ? [...tl.reactionEvents, ...tl.events] : tl.events),
+    [tl.reactionEvents, tl.events],
+  );
+  const effectiveContextUsage = useMemo(() => resolveActiveGenerationContextUsage(tl), [tl]);
+  const [jumpFallbacks, setJumpFallbacks] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setJumpFallbacks({});
+  }, [taskId]);
+
+  const flashAndScrollElement = useCallback((el: HTMLElement) => {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('is-anchor-flash');
+    window.setTimeout(() => el.classList.remove('is-anchor-flash'), 1800);
+  }, []);
+
+  const findAnchorNode = useCallback((targetRef: string): HTMLElement | null => {
+    const root = tlRef.current;
+    if (!root || !targetRef) return null;
+    const nodes = root.querySelectorAll<HTMLElement>('[data-event-id]');
+    for (const node of nodes) {
+      if (node.dataset.eventId === targetRef) return node;
+      const allIds = node.dataset.eventIds;
+      if (allIds && allIds.split(' ').includes(targetRef)) return node;
+    }
+    return null;
+  }, []);
+
+  const handleJumpToAnchor = useCallback(
+    async (targetRef: string, fromEventId: string) => {
+      const ref = targetRef.trim();
+      if (!ref) return;
+      const clearFallback = () =>
+        setJumpFallbacks((prev) => {
+          if (!prev[fromEventId]) return prev;
+          const next = { ...prev };
+          delete next[fromEventId];
+          return next;
+        });
+
+      const existing = findAnchorNode(ref);
+      if (existing) {
+        clearFallback();
+        flashAndScrollElement(existing);
+        return;
+      }
+
+      // On-demand paginated history hydration via shared AttemptRawSyncController (read-only, merges with WS frames).
+      for (const att of [...tl.attempts].reverse()) {
+        try {
+          const matchedEv = await hydrateAttemptRawUntilEvent(qc, att.attemptId, ref, {
+            live: isAttemptLive(att.state),
+          });
+          if (matchedEv) {
+            for (let frame = 0; frame < 4; frame++) {
+              await new Promise<void>((resolve) => {
+                if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+                  window.requestAnimationFrame(() => resolve());
+                } else {
+                  window.setTimeout(resolve, 0);
+                }
+              });
+              const hydrated = findAnchorNode(ref);
+              if (hydrated) {
+                clearFallback();
+                flashAndScrollElement(hydrated);
+                return;
+              }
+            }
+            const rawText = typeof matchedEv.payload?.text === 'string' ? matchedEv.payload.text : '';
+            const excerpt = rawText.replace(/\s+/g, ' ').trim().slice(0, 140);
+            setJumpFallbacks((prev) => ({
+              ...prev,
+              [fromEventId]: excerpt || `已定位历史事件 (${ref})`,
+            }));
+            return;
+          }
+        } catch {
+          // continue probing older attempts or bus peek fallback
+        }
+      }
+
+      // Read-only Bus direct message peek (peek=true, zero mark-read, zero send).
+      try {
+        const peek = await api.peekBusMessages({ mailboxId: `task:${taskId}`, msgId: ref });
+        const msg = peek.messages.find((m) => m.msgId === ref) ?? peek.messages[0];
+        if (msg) {
+          const excerpt = msg.body.replace(/\s+/g, ' ').trim().slice(0, 140);
+          setJumpFallbacks((prev) => ({
+            ...prev,
+            [fromEventId]: `${msg.fromMailboxId}: ${excerpt || '（空消息）'}`,
+          }));
+          return;
+        }
+      } catch {
+        // fall through to generic summary
+      }
+
+      setJumpFallbacks((prev) => ({
+        ...prev,
+        [fromEventId]: `原消息 (${ref}) 当前不在可见页面内`,
+      }));
+    },
+    [findAnchorNode, flashAndScrollElement, qc, taskId, tl.attempts],
+  );
+
   const { rolloverBeforeAttemptId, tailRollovers } = useMemo(() => {
     const items = resolveSessionRolloverDividers(tl.rolloverRuns, tl.events);
     const before = new Map<string, RolloverDividerItem[]>();
@@ -515,6 +625,9 @@ export function SessionConversation({
           <>
             {!compact && !inDrawer && tl.attempts.length > 0 && <Minimap tl={tl} stageRef={stageRef} />}
             <div className="tl" ref={tlRef}>
+              {!task.parentTaskId && task.projectId !== PA_PROJECT_ID && !compact && !inDrawer && (
+                <GoalTrailPanel taskId={taskId} rolloverRuns={tl.rolloverRuns} displayOnly={displayOnly || !!task.archivedAt} />
+              )}
               {tl.attempts.length === 0 && (
                 emptySlot ? (
                   emptySlot
@@ -557,6 +670,9 @@ export function SessionConversation({
                       activeNativeMember={activeNativeMember}
                       onOpenChild={onOpenChild}
                       onOpenNativeMember={onOpenNativeMember}
+                      reactions={reactionsMap}
+                      onJumpToAnchor={handleJumpToAnchor}
+                      jumpFallbackByEventId={jumpFallbacks}
                     />
                     {dividers.map((div) => (
                       <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
@@ -608,7 +724,7 @@ export function SessionConversation({
           onEditDone={() => setEditing(null)}
           openAnnotations={openAnnotations}
           runtimeConfig={tl.runtimeConfig}
-          contextUsage={tl.contextUsage}
+          contextUsage={effectiveContextUsage}
           commands={tl.commands ?? undefined}
           commandsAdapter={lastAttempt?.adapter || task.preferredAdapter}
           indicatorMode="context"
