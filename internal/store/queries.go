@@ -438,6 +438,13 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("query pa_state: %w", err)
 		}
+
+		// Existing Hebi8 main task ID (read-only lookup, zero write side effects)
+		hebi8MainID, _, err := resolveExistingHebi8MainTaskIDTx(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("query hebi8 main task: %w", err)
+		}
+		resp.Hebi8MainTaskID = hebi8MainID
 		return nil
 	})
 	return resp, err
@@ -658,10 +665,29 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 	return ts, nil
 }
 
+const (
+	// TimelineInlineRecentAttempts is the number of tail visible turns whose raw ACP events
+	// are inlined directly in GetTaskTimeline (beforeSeq == 0) so initial paint requires 1 RTT.
+	TimelineInlineRecentAttempts = 6
+	// TimelineInlineAttemptRawLimit matches the client raw page size (500).
+	TimelineInlineAttemptRawLimit = 500
+)
+
 // GetTaskTimeline loads a task with its attempts, immutable deliveries,
 // Ryugi bindings, annotations, pending inputs, approvals, sources, board members,
-// and timeline events inside a read-only transaction.
+// and timeline events inside a read-only transaction (without inline raw ACP payloads).
 func (s *Store) GetTaskTimeline(ctx context.Context, taskID string, beforeSeq int64, includeRaw bool) (protocol.TaskTimelineResponse, error) {
+	return s.GetTaskTimelineWithOptions(ctx, taskID, TimelineOptions{
+		BeforeSeq:  beforeSeq,
+		IncludeRaw: includeRaw,
+	})
+}
+
+// GetTaskTimelineWithOptions loads a task timeline and optionally inlines tail recent raw ACP turns
+// when opts.InlineRecentRaw is requested by conversation consumers.
+func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, opts TimelineOptions) (protocol.TaskTimelineResponse, error) {
+	beforeSeq := opts.BeforeSeq
+	includeRaw := opts.IncludeRaw
 	resp := protocol.TaskTimelineResponse{
 		Attempts:      []protocol.AttemptView{},
 		Deliveries:    []protocol.DeliveryView{},
@@ -685,6 +711,9 @@ func (s *Store) GetTaskTimeline(ctx context.Context, taskID string, beforeSeq in
 			return err
 		}
 		resp.Task = task
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events`).Scan(&resp.SnapshotSeq); err != nil {
+			return fmt.Errorf("query timeline snapshotSeq: %w", err)
+		}
 
 		var cfgRaw sql.NullString
 		if err := tx.QueryRowContext(ctx, `SELECT desired_config_json FROM tasks WHERE task_id = ?`, taskID).Scan(&cfgRaw); err == nil && cfgRaw.Valid && cfgRaw.String != "" {
@@ -936,6 +965,27 @@ func (s *Store) GetTaskTimeline(ctx context.Context, taskID string, beforeSeq in
 		// Reverse descending page back into ascending chronological order
 		for i, j := 0, len(resp.Events)-1; i < j; i, j = i+1, j-1 {
 			resp.Events[i], resp.Events[j] = resp.Events[j], resp.Events[i]
+		}
+
+		// Inline raw ACP events for the tail visible turns only when explicitly requested by
+		// conversation consumers on primary loads (beforeSeq == 0 && !includeRaw), keeping CLI
+		// polling, Deliveries tabs, and internal Hub metadata checks lightweight.
+		if opts.InlineRecentRaw && beforeSeq == 0 && !includeRaw && len(resp.Attempts) > 0 {
+			startIdx := 0
+			if len(resp.Attempts) > TimelineInlineRecentAttempts {
+				startIdx = len(resp.Attempts) - TimelineInlineRecentAttempts
+			}
+			tailAttempts := resp.Attempts[startIdx:]
+			resp.RecentAttemptRaw = make(map[string][]protocol.EventRecord, len(tailAttempts))
+			resp.AttemptRawComplete = make(map[string]bool, len(tailAttempts))
+			for _, att := range tailAttempts {
+				rawEvs, complete, rawErr := listAttemptRawEventsPageTx(ctx, tx, att.AttemptID, nil, 0, TimelineInlineAttemptRawLimit, true)
+				if rawErr != nil {
+					return rawErr
+				}
+				resp.RecentAttemptRaw[att.AttemptID] = rawEvs
+				resp.AttemptRawComplete[att.AttemptID] = complete
+			}
 		}
 
 		// Real ACP context window usage scoped to the task's latest live session.

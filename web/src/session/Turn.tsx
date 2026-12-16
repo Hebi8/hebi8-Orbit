@@ -1,4 +1,4 @@
-import { useContext, useMemo, useState } from 'react';
+import { memo, useContext, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUpRight,
@@ -27,7 +27,7 @@ import { FolderChangesCard } from '../components/FolderChangesCard';
 import { Md, MdLinkContext, MdLinkProvider } from '../components/Md';
 import { CrossDirSessionCards, type CrossDirSessionItem } from '../components/PAViews';
 import { StatusMark } from '../components/StatusMark';
-import { useAttemptRaw, useMdLinkRecommendedSshHost } from '../hooks/queries';
+import { scheduleAttemptRawCatchup, useAttemptRaw, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { ADAPTER_LABELS } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
 import { deliveryInlineImages, deliveryReusableArtifacts } from '../lib/artifacts';
@@ -420,12 +420,13 @@ function OutboundCommTrack({
   return <div className="it">{rows}</div>;
 }
 
-export function Turn({
+export const Turn = memo(function Turn({
   attempt,
   index,
   isLast,
   tl,
   displayOnly = false,
+  rawEnabled = true,
   compact = false,
   childrenList,
   nativeMembers,
@@ -444,6 +445,7 @@ export function Turn({
   isLast: boolean;
   tl: TaskTimelineResponse;
   displayOnly?: boolean;
+  rawEnabled?: boolean;
   compact?: boolean;
   childrenList?: ChildTaskView[];
   nativeMembers?: BoardMemberCursor[];
@@ -457,9 +459,10 @@ export function Turn({
   onOpenChild?: (childTaskId: string) => void;
   onOpenNativeMember?: (member: BoardMemberCursor) => void;
 }) {
+  const qc = useQueryClient();
   const live = isAttemptLive(attempt.state);
-  // Every turn loads its raw ACP events once so historical turns' final prose is NEVER hidden or folded away.
-  const raw = useAttemptRaw(attempt.attemptId, { enabled: true, live });
+  // Every turn hydrates its raw ACP events without ever folding historical prose; terminal turns stay cached across navigation.
+  const raw = useAttemptRaw(attempt.attemptId, { enabled: rawEnabled, live, immutable: !live });
   const [savedProse] = useState(() => tl.events.filter((e) => e.attemptId === attempt.attemptId && e.kind === 'acp.message_batch'));
   const segs = useMemo(
     () => buildSegments(mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId)),
@@ -764,7 +767,7 @@ export function Turn({
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
 
   const turnContent = (
-    <div className="turn" id={`turn-${attempt.attemptId}`} data-turn={index}>
+    <div className="turn" id={`turn-${attempt.attemptId}`} data-turn={index} data-attempt-id={attempt.attemptId}>
       {!isPA && isChildResult ? (
         <MdLinkProvider
           machineId={childResultCtx?.machineId}
@@ -847,12 +850,32 @@ export function Turn({
         </div>
       )}
 
-      {raw.isLoading && !raw.data && !savedProse.length ? (
+      {(!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError ? (
         <div className="it running">
           <span className="spin" /> 载入过程…
         </div>
       ) : (
-        <Segments segs={segs} live={live} compact={compact} />
+        <>
+          <Segments segs={segs} live={live} compact={compact} />
+          {raw.isError && !displayOnly && (
+            <div className="it nt">
+              <div className="nt-b" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span>
+                  {raw.data?.length || savedProse.length ? '后续内容未完整载入：' : '载入回复失败：'}
+                  {errMsg(raw.error)}
+                </span>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={raw.isFetching}
+                  onClick={() => scheduleAttemptRawCatchup(qc, attempt.attemptId)}
+                >
+                  {raw.isFetching ? '重试中…' : '重试载入'}
+                </button>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {approvals.map((ap) => (
@@ -1013,4 +1036,4 @@ export function Turn({
   }
 
   return turnContent;
-}
+});

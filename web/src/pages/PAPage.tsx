@@ -29,13 +29,13 @@ export function PAPage({
   threadId?: string;
 }) {
   const mainQ = useHebi8Main();
-  const mainTaskId = mainQ.data?.task?.taskId;
+  const mainTaskId = mainQ.data?.task?.taskId || boot.hebi8MainTaskId;
 
   // Preserve historical _pa / Hebi8 task links (#/pa/<taskId> or #/hebi8/<taskId>):
   // if a specific threadId is given and does not match the current workspace Hebi8 main task,
   // render that exact historical task via SessionPage instead of dropping the ID.
   if (threadId) {
-    if (mainQ.isLoading) {
+    if (!mainTaskId && mainQ.isLoading) {
       return (
         <main className="main">
           <PageHeader hideCmdK>
@@ -62,7 +62,7 @@ function Hebi8MainView({
 }) {
   const qc = useQueryClient();
   const mainTask = mainQ.data?.task;
-  const activeTaskId = mainTask?.taskId;
+  const activeTaskId = mainTask?.taskId || boot.hebi8MainTaskId || undefined;
   const tlq = useTimeline(activeTaskId);
   const displayOnly = mainQ.isPlaceholderData || tlq.isPlaceholderData;
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
@@ -312,12 +312,14 @@ function Hebi8MainView({
         </div>
       </PageHeader>
 
-      {mainQ.isLoadingError ? (
+      {mainQ.isLoadingError && !tlq.isLoading && !tlq.data ? (
         <div className="empty">载入 Hebi8 主对话失败：{errMsg(mainQ.error)}</div>
       ) : mainTask && !tlq.data && !tlq.isLoadingError ? (
         <div className="sess"><LoadingConversation task={mainTask} boot={boot} /></div>
-      ) : !activeTaskId || tlq.isLoading ? (
+      ) : (!activeTaskId && mainQ.isPending) || tlq.isLoading || (tlq.isLoadingError && mainQ.isLoading) ? (
         <div className="empty">载入 Hebi8 主对话…</div>
+      ) : !activeTaskId ? (
+        <div className="empty">载入 Hebi8 主对话失败：{errMsg(mainQ.error || '主对话未就绪')}</div>
       ) : tlq.isLoadingError || !tlq.data ? (
         <div className="empty">载入对话时间线失败：{errMsg(tlq.error)}</div>
       ) : (

@@ -797,8 +797,13 @@ func (s *Server) handleGetTaskTimeline(w http.ResponseWriter, r *http.Request) {
 		beforeSeq = v
 	}
 	includeRaw := r.URL.Query().Get("includeRaw") == "1" || r.URL.Query().Get("includeRaw") == "true"
+	inlineRecentRaw := r.URL.Query().Get("inlineRecentRaw") == "1" || r.URL.Query().Get("inlineRecentRaw") == "true"
 
-	tl, err := s.store.GetTaskTimeline(r.Context(), taskID, beforeSeq, includeRaw)
+	tl, err := s.store.GetTaskTimelineWithOptions(r.Context(), taskID, store.TimelineOptions{
+		BeforeSeq:       beforeSeq,
+		IncludeRaw:      includeRaw,
+		InlineRecentRaw: inlineRecentRaw,
+	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", "task not found")
 		return

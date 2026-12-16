@@ -81,7 +81,7 @@ test('Hebi8 starts main, timeline and raw in parallel with display-only prose an
   const c = delay('getAttemptRaw');
   await draw(h(PAPage, { boot }));
   expect(a.spy).toHaveBeenCalledOnce();
-  expect(b.spy).toHaveBeenCalledExactlyOnceWith('hebi8');
+  expect(b.spy).toHaveBeenCalledExactlyOnceWith('hebi8', { inlineRecentRaw: true });
   expect(c.spy).toHaveBeenCalledOnce();
   expect(qc.getQueryData(timelineKey('hebi8'))).toBeUndefined();
   expect(host.textContent).toContain(tl.task.goal);

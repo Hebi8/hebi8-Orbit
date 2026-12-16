@@ -1,5 +1,6 @@
-import type { BoardMessage, CreateTaskSourceInput, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
+import type { BoardMessage, CreateTaskSourceInput, EventRecord, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
+import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { saveBlob } from '../lib/blobCache';
@@ -119,6 +120,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         inboxId: a.approvalId, projectId: a.projectId, taskId: a.taskId, category: 'approval_pending',
         refId: a.approvalId, title: a.actionName, summary: '', priority: 1, state: 'open', createdAt: a.createdAt, updatedAt: a.createdAt,
       }));
+      boot.hebi8MainTaskId = pa.task.archivedAt ? undefined : pa.task.taskId;
       const snapshot = structuredClone(boot);
       for (const machine of snapshot.machines) {
         for (const agent of machine.agents ?? []) delete agent.commands;
@@ -128,11 +130,27 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async listTasksWithMeta(opts) { return filterTasks(opts); },
     async listAllTasks(opts) { return filterTasks(opts).tasks; },
     async listProjectTasks(projectId, archived) { return filterTasks({ projectId, archived }).tasks; },
-    async getTaskTimeline(id) {
+    async getTaskTimeline(id, opts) {
       const tl = timelines.get(id);
       if (!tl) throw new Error('此会话不在预览工作区中');
       const parentId = tl.task.parentTaskId;
-      return structuredClone({ ...tl, children: children(id), siblingChildren: parentId ? children(parentId).filter((c) => c.taskId !== id) : [] });
+      const inline = Boolean(opts?.inlineRecentRaw);
+      const recentAttemptRaw: Record<string, EventRecord[]> = {};
+      const attemptRawComplete: Record<string, boolean> = {};
+      if (inline) {
+        for (const att of tl.attempts.slice(-TIMELINE_INLINE_RECENT_TURNS)) {
+          const evs = raw.get(att.attemptId) ?? [];
+          recentAttemptRaw[att.attemptId] = evs.slice(0, ATTEMPT_RAW_PAGE_SIZE);
+          attemptRawComplete[att.attemptId] = evs.length <= ATTEMPT_RAW_PAGE_SIZE;
+        }
+      }
+      return structuredClone({
+        ...tl,
+        snapshotSeq: boot.snapshotSeq,
+        ...(inline ? { recentAttemptRaw, attemptRawComplete } : {}),
+        children: children(id),
+        siblingChildren: parentId ? children(parentId).filter((c) => c.taskId !== id) : [],
+      });
     },
     async listChildren(id, all) { return { parentTaskId: id, children: children(id, all) }; },
     async getAttemptRaw(attemptId, afterSeq, limit = 500) {

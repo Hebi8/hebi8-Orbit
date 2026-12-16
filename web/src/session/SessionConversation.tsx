@@ -1,7 +1,8 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type {
+  AttemptView,
   BoardMemberCursor,
   BootstrapResponse,
   ChildTaskView,
@@ -11,9 +12,10 @@ import type {
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { MdLinkProvider } from '../components/Md';
-import { useMdLinkRecommendedSshHost } from '../hooks/queries';
+import { getAttemptRawSyncController, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
-import { indexInboxByTask, taskTitle } from '../lib/format';
+import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
+import { indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -105,6 +107,169 @@ export function LoadingConversation({ task, boot, inDrawer = false }: {
 }
 
 /**
+ * Schedules historical `/api/attempts/:id/raw` hydration in bounded reverse-chronological order
+ * (newest -> oldest, max 2 concurrent requests, viewport-proximate turns prioritized) so opening a
+ * 30+ turn session never saturates the browser connection pool ahead of the active bottom viewport,
+ * while still hydrating 100% of historical prose without folding.
+ */
+function useEnabledAttemptRawSet(
+  qc: QueryClient,
+  taskId: string,
+  attempts: readonly AttemptView[],
+  stageRef: RefObject<HTMLDivElement | null>,
+  tlRef: RefObject<HTMLDivElement | null>,
+): ReadonlySet<string> {
+  const hasAttempts = attempts.length > 0;
+  const hasOffscreenHistory = attempts.length > TIMELINE_INLINE_RECENT_TURNS;
+  const [nearIds, setNearIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [, setCacheRev] = useState(0);
+  const allHistoricalSettledRef = useRef(false);
+
+  const attemptIdSet = useMemo(() => new Set(attempts.map((a) => a.attemptId)), [attempts]);
+  const attemptIdsRef = useRef(attemptIdSet);
+  attemptIdsRef.current = attemptIdSet;
+
+  useEffect(() => {
+    setNearIds((prev) => (prev.size === 0 ? prev : new Set()));
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!hasOffscreenHistory || typeof IntersectionObserver !== 'function') return;
+    const container = tlRef.current;
+    if (!container) return;
+    const visible = new Set<string>();
+    const io = new IntersectionObserver(
+      (entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset?.attemptId;
+          if (!id) continue;
+          if (entry.isIntersecting) {
+            if (!visible.has(id)) {
+              visible.add(id);
+              changed = true;
+            }
+          } else if (visible.delete(id)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          setNearIds(new Set(visible));
+        }
+      },
+      { root: stageRef.current, rootMargin: '1200px 0px' },
+    );
+    const nodes = container.querySelectorAll<HTMLElement>('[data-attempt-id]');
+    nodes.forEach((node) => io.observe(node));
+    return () => io.disconnect();
+  }, [hasOffscreenHistory, taskId, attempts.length, stageRef, tlRef]);
+
+  useEffect(() => {
+    if (!hasAttempts) return;
+    const sync = getAttemptRawSyncController(qc);
+    const bump = () => setCacheRev((n) => n + 1);
+    const unsubSync = sync.subscribe((aid) => {
+      if (!aid || attemptIdsRef.current.has(aid)) {
+        bump();
+      }
+    });
+    const unsubCache = qc.getQueryCache().subscribe((ev) => {
+      const key = ev.query?.queryKey;
+      if (!Array.isArray(key) || key[0] !== 'attempt-raw') return;
+      const aid = typeof key[1] === 'string' ? key[1] : '';
+      if (!aid || !attemptIdsRef.current.has(aid)) return;
+      if (ev.type === 'removed') {
+        bump();
+        return;
+      }
+      if (ev.type !== 'updated') return;
+      if (ev.query?.state?.data === undefined) {
+        bump();
+        return;
+      }
+      const isManualSetData = Boolean((ev as { action?: { manual?: boolean } }).action?.manual);
+      if (isManualSetData && sync.hasState(aid)) {
+        return;
+      }
+      if (ev.query?.state?.fetchStatus === 'idle' && !allHistoricalSettledRef.current) {
+        bump();
+      }
+    });
+    return () => {
+      unsubSync();
+      unsubCache();
+    };
+  }, [hasAttempts, qc]);
+
+  const sync = getAttemptRawSyncController(qc);
+  const enabled = new Set<string>();
+  if (!hasAttempts) {
+    allHistoricalSettledRef.current = true;
+    return enabled;
+  }
+
+  const tailStart = Math.max(0, attempts.length - TIMELINE_INLINE_RECENT_TURNS);
+  let activeFetches = 0;
+  let historicalUnsettledCount = 0;
+
+  const isTerminalSettled = (aid: string, st: ReturnType<QueryClient['getQueryState']>): boolean => {
+    if (st?.fetchStatus === 'idle' && (sync.isFailedCurrentGen(aid) || (st?.status === 'error' && !sync.hasState(aid)))) {
+      return true;
+    }
+    if (st?.data === undefined) return false;
+    return sync.isCaughtUp(aid) || !sync.hasState(aid);
+  };
+
+  for (let i = 0; i < attempts.length; i++) {
+    const a = attempts[i];
+    const aid = a.attemptId;
+    const st = qc.getQueryState(['attempt-raw', aid]);
+    if (isAttemptLive(a.state)) {
+      enabled.add(aid);
+      if (st?.fetchStatus === 'fetching') {
+        activeFetches++;
+      }
+      continue;
+    }
+    if (isTerminalSettled(aid, st)) {
+      continue;
+    }
+    historicalUnsettledCount++;
+    if (st?.fetchStatus === 'fetching') {
+      enabled.add(aid);
+      activeFetches++;
+    }
+  }
+
+  if (activeFetches < HISTORICAL_RAW_CONCURRENCY) {
+    for (let i = attempts.length - 1; i >= tailStart && activeFetches < HISTORICAL_RAW_CONCURRENCY; i--) {
+      const a = attempts[i];
+      const aid = a.attemptId;
+      if (isAttemptLive(a.state) || enabled.has(aid)) continue;
+      const st = qc.getQueryState(['attempt-raw', aid]);
+      if (isTerminalSettled(aid, st)) continue;
+      enabled.add(aid);
+      activeFetches++;
+    }
+    for (const wantNear of [true, false]) {
+      for (let i = tailStart - 1; i >= 0 && activeFetches < HISTORICAL_RAW_CONCURRENCY; i--) {
+        const a = attempts[i];
+        const aid = a.attemptId;
+        if (isAttemptLive(a.state) || enabled.has(aid)) continue;
+        if (nearIds.has(aid) !== wantNear) continue;
+        const st = qc.getQueryState(['attempt-raw', aid]);
+        if (isTerminalSettled(aid, st)) continue;
+        enabled.add(aid);
+        activeFetches++;
+      }
+    }
+  }
+
+  allHistoricalSettledRef.current = historicalUnsettledCount === 0;
+  return enabled;
+}
+
+/**
  * Reusable live conversation stream + composer shared between the full SessionPage,
  * the split ChildSessionDrawer, the infinite Hebi8 conversation, and the split ReviewOverlay.
  */
@@ -160,6 +325,7 @@ export function SessionConversation({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const tlRef = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
+  const enabledRawIds = useEnabledAttemptRawSet(qc, taskId, tl.attempts, stageRef, tlRef);
 
   const restoreMut = useMutation({
     mutationFn: () => api.unarchiveTask(taskId),
@@ -263,7 +429,7 @@ export function SessionConversation({
     return [...map.values()];
   }, [extraTasks, boot?.activeTasks]);
 
-  const effectiveSiblings = siblingChildren ?? tl.siblingChildren ?? [];
+  const effectiveSiblings = useMemo(() => siblingChildren ?? tl.siblingChildren ?? [], [siblingChildren, tl.siblingChildren]);
   const resolveTaskTitle = useCallback(
     (id: string) => {
       const sib = effectiveSiblings.find((c) => c.taskId === id);
@@ -378,6 +544,7 @@ export function SessionConversation({
                       isLast={i === tl.attempts.length - 1}
                       tl={tl}
                       displayOnly={displayOnly}
+                      rawEnabled={!enabledRawIds || enabledRawIds.has(a.attemptId)}
                       compact={compact}
                       childrenList={childrenList}
                       nativeMembers={nativeMembers}

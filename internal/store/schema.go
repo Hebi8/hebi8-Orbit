@@ -274,6 +274,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_stream_seq ON events(stream_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_attempt_seq ON events(attempt_id, seq) WHERE attempt_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_project_vis_seq ON events(project_id, visibility, seq);
 CREATE INDEX IF NOT EXISTS idx_events_vis_seq ON events(visibility, seq);
 CREATE INDEX IF NOT EXISTS idx_events_raw_gc ON events(visibility, created_at) WHERE visibility = 'raw_acp';

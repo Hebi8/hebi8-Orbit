@@ -177,7 +177,8 @@ export function saveTimeline(tl: TaskTimelineResponse, qc?: QueryClient) {
     }
     events.sort((a, b) => a.seq - b.seq);
   }
-  saveRecent(TIMELINES, tl.task.taskId, { ...tl, events: events.slice(-60) }, 8);
+  const { recentAttemptRaw: _inlineRaw, attemptRawComplete: _inlineComplete, ...persisted } = tl;
+  saveRecent(TIMELINES, tl.task.taskId, { ...persisted, events: events.slice(-60) }, 8);
 }
 
 export function watchTimeline(qc: QueryClient, tl: TaskTimelineResponse) {

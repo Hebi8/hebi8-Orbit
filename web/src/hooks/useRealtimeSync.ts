@@ -17,7 +17,14 @@ import { patchApproval } from '../lib/approvalCache';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { BUS_KEY, getAttemptRawSyncController, refreshBus, scheduleAttemptRawCatchup } from './queries';
+import {
+  BUS_KEY,
+  getAttemptRawSyncController,
+  noteTaskTimelineRequiredSeq,
+  reconcileConfirmedBootTimelines,
+  refreshBus,
+  scheduleAttemptRawCatchup,
+} from './queries';
 
 const strField = (payload: Record<string, unknown> | undefined, key: string): string => {
   const v = payload?.[key];
@@ -323,25 +330,38 @@ function applyApprovalEvent(qc: QueryClient, ev: EventRecord) {
 
 function batchInvalidations(queryClient: QueryClient) {
   const pending = new Map<string, unknown[]>();
+  const maxSeqByKey = new Map<string, number>();
   let timer: number | undefined;
   const flush = () => {
     window.clearTimeout(timer);
     timer = undefined;
-    for (const queryKey of pending.values()) {
+    for (const [serialized, queryKey] of pending.entries()) {
       if (queryKey.length > 1 && pending.has(JSON.stringify([queryKey[0]]))) continue;
       if (queryKey[0] === 'attempt-raw' && typeof queryKey[1] === 'string' &&
           getAttemptRawSyncController(queryClient).isSettled(queryKey[1])) continue;
+      if (queryKey[0] === 'task-timeline' && queryKey.length === 2 && typeof queryKey[1] === 'string') {
+        const reqSeq = maxSeqByKey.get(serialized) ?? 0;
+        const cachedTl = reqSeq > 0 ? queryClient.getQueryData<TaskTimelineResponse>(queryKey) : undefined;
+        if (typeof cachedTl?.snapshotSeq === 'number' && cachedTl.snapshotSeq >= reqSeq) continue;
+      }
       void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: queryKey[0] !== 'attempt-raw' });
     }
     pending.clear();
+    maxSeqByKey.clear();
   };
-  const enqueue = (keys: unknown[][]) => {
+  const enqueue = (keys: unknown[][], targetSeq = 0) => {
     for (const key of keys) {
       if (key[0] === 'attempt-raw' && typeof key[1] === 'string') {
-        // A remount during the batching window must still catch the final frames.
-        getAttemptRawSyncController(queryClient).markNeedsCatchup(key[1]);
+        // A remount during the batching window must still catch the final frames through targetSeq.
+        getAttemptRawSyncController(queryClient).markNeedsCatchup(key[1], targetSeq);
+      } else if (key[0] === 'task-timeline' && typeof key[1] === 'string' && targetSeq > 0) {
+        noteTaskTimelineRequiredSeq(queryClient, key[1], targetSeq);
       }
-      pending.set(JSON.stringify(key), key);
+      const serialized = JSON.stringify(key);
+      pending.set(serialized, key);
+      if (targetSeq > (maxSeqByKey.get(serialized) ?? 0)) {
+        maxSeqByKey.set(serialized, targetSeq);
+      }
     }
     if (pending.size && timer === undefined) timer = window.setTimeout(flush, 120);
   };
@@ -371,6 +391,8 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
   useEffect(() => {
     if (!bootstrapReady || initialSeqRef.current === null) return;
+    // Reconcile any timelines started early from a saved bootstrap placeholder before WS begins at initialSeqRef.
+    reconcileConfirmedBootTimelines(queryClient, initialSeqRef.current);
     if (isPreview) {
       setWSStatus('live');
       return;
@@ -452,7 +474,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
       const keys = collectInvalidations(fresh, (taskId) => findCachedParentTaskId(queryClient, taskId));
       if (keys.some(([key]) => key === BUS_KEY)) queueBusRefresh();
-      invalidations.enqueue(keys.filter(([key]) => key !== BUS_KEY));
+      invalidations.enqueue(keys.filter(([key]) => key !== BUS_KEY), lastAppliedSeqRef.current);
     };
 
     const scheduleReconnect = () => {
@@ -638,8 +660,9 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           } else if (msg.type === 'watch_ack') {
             const activeWatched = new Set(attemptWatchRegistry.getIds());
             const ackSeq = typeof msg.seq === 'number' ? msg.seq : 0;
+            const sync = getAttemptRawSyncController(queryClient);
             for (const aid of msg.attemptIds ?? []) {
-              if (activeWatched.has(aid)) {
+              if (activeWatched.has(aid) && !(ackSeq > 0 && sync.isCaughtUpThrough(aid, ackSeq))) {
                 scheduleAttemptRawCatchup(queryClient, aid, ackSeq);
               }
             }

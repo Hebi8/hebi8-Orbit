@@ -198,15 +198,16 @@ type InboxItemView struct {
 
 // BootstrapResponse is captured in a single read-only SQLite transaction.
 type BootstrapResponse struct {
-	WorkspaceName  string           `json:"workspaceName,omitempty"`
-	Setup          *SetupStatusView `json:"setup,omitempty"`
-	Projects       []ProjectView    `json:"projects"`
-	Machines       []MachineView    `json:"machines"`
-	OpenInboxItems []InboxItemView  `json:"openInboxItems"`
-	ActiveTasks    []TaskSummary    `json:"activeTasks"`
-	PAThreads      []PAThread       `json:"paThreads"`
-	PAState        PAStateView      `json:"paState"`
-	SnapshotSeq    int64            `json:"snapshotSeq"`
+	WorkspaceName   string           `json:"workspaceName,omitempty"`
+	Setup           *SetupStatusView `json:"setup,omitempty"`
+	Hebi8MainTaskID string           `json:"hebi8MainTaskId,omitempty"`
+	Projects        []ProjectView    `json:"projects"`
+	Machines        []MachineView    `json:"machines"`
+	OpenInboxItems  []InboxItemView  `json:"openInboxItems"`
+	ActiveTasks     []TaskSummary    `json:"activeTasks"`
+	PAThreads       []PAThread       `json:"paThreads"`
+	PAState         PAStateView      `json:"paState"`
+	SnapshotSeq     int64            `json:"snapshotSeq"`
 }
 
 // BlobManifestItem references a content-addressed attachment blob.
@@ -519,8 +520,11 @@ type TaskTimelineResponse struct {
 	Approvals         []ApprovalView       `json:"approvals"`
 	Sources           []TaskSource         `json:"sources"`
 	BoardMembers      []BoardMemberCursor  `json:"boardMembers"`
-	BoardMessageCount int                  `json:"boardMessageCount,omitempty"`
-	Events            []EventRecord        `json:"events"`
+	BoardMessageCount  int                      `json:"boardMessageCount,omitempty"`
+	Events             []EventRecord            `json:"events"`
+	SnapshotSeq        int64                    `json:"snapshotSeq,omitempty"`
+	RecentAttemptRaw   map[string][]EventRecord `json:"recentAttemptRaw,omitempty"`
+	AttemptRawComplete map[string]bool          `json:"attemptRawComplete,omitempty"`
 }
 
 // DiffFileStat summarizes one changed file in a delivery diff.
