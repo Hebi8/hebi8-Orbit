@@ -455,19 +455,23 @@ func ackHebi8InboxShownMapTx(ctx context.Context, tx *sql.Tx, shown map[string]i
 func maxHebi8AckSeqTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var seq int64
 	err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(hebi8_ack_seq), 0) FROM human_participated_tasks WHERE active = 1
-	`).Scan(&seq)
+		SELECT COALESCE(MAX(h.hebi8_ack_seq), 0)
+		FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
+		WHERE h.active = 1 AND t.archived_at IS NULL AND t.project_id != ?
+	`, protocol.PAProjectID).Scan(&seq)
 	return seq, err
 }
 
-// Hebi8InboxAckWatermarks snapshots the durable ACKs before paging through the mirror.
-// A task's last_event_seq cannot tell us whether its earlier feed items were read.
+// Hebi8InboxAckWatermarks includes zero for active tasks never read. Missing tasks
+// have left the inbox and their old mirror entries no longer block the cursor.
 func (s *Store) Hebi8InboxAckWatermarks(ctx context.Context) (map[string]int64, error) {
 	acked := make(map[string]int64)
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT task_id, hebi8_ack_seq FROM human_participated_tasks WHERE hebi8_ack_seq > 0
-		`)
+			SELECT h.task_id, h.hebi8_ack_seq
+			FROM human_participated_tasks h JOIN tasks t ON t.task_id = h.task_id
+			WHERE h.active = 1 AND t.archived_at IS NULL AND t.project_id != ?
+		`, protocol.PAProjectID)
 		if err != nil {
 			return err
 		}
@@ -599,9 +603,8 @@ func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckReq
 			}
 			resp.UpToSeq = txMaxEventSeq
 		default:
-			if resp.UnreadCount == 0 && maxAcked > resp.UpToSeq {
-				resp.UpToSeq = maxAcked
-			}
+			// A batch can unblock a previous row ACK even when H+1 is still unread.
+			resp.UpToSeq = max(req.UpToSeq, maxAcked)
 		}
 		return nil
 	})

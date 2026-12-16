@@ -41,7 +41,7 @@ func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
 			t.Fatalf("ingest = %d: %s", code, raw)
 		}
 	}
-	ack := func(req protocol.Hebi8InboxAckRequest, unread int, remaining ...int64) {
+	ack := func(req protocol.Hebi8InboxAckRequest, unread int, remaining ...int64) protocol.Hebi8InboxAckResponse {
 		t.Helper()
 		code, raw := env.doAPI(t, http.MethodPost, "/api/hebi8/inbox/ack", req, nil)
 		var resp protocol.Hebi8InboxAckResponse
@@ -66,8 +66,9 @@ func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
 			got = append(got, item.Payload.Seq)
 		}
 		if !slices.Equal(got, remaining) {
-			t.Fatalf("after %+v, bus feed = %v, want %v", req, got, remaining)
+			t.Errorf("after %+v, bus feed = %v, want %v", req, got, remaining)
 		}
+		return resp
 	}
 
 	a, b := create("A", 103), create("B", 104)
@@ -93,4 +94,40 @@ func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
 		t.Fatalf("H+1 missing: %+v, %v", inbox, err)
 	}
 	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{a}, UpToSeq: 105}, 0)
+
+	// A batch at H can unblock a later row ACK even while another task has H+1.
+	first, later, newest := create("First", 106), create("Later", 107), create("Newest", 108)
+	ingest(first, 106)
+	ingest(later, 107)
+	ingest(newest, 108)
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{later}, UpToSeq: 107}, 2, 106, 107, 108)
+	if resp := ack(protocol.Hebi8InboxAckRequest{UpToSeq: 106}, 1, 108); resp.UpToSeq != 107 {
+		t.Errorf("scan limit = %d, want the prior row ACK at 107", resp.UpToSeq)
+	}
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{newest}, UpToSeq: 108}, 0)
+
+	// An archive and a deletion retire two unacknowledged items. An active task
+	// at watermark zero must still block the following acknowledged item.
+	archived, deleted := create("Archived", 109), create("Deleted", 110)
+	zero, last := create("Zero", 111), create("Last", 112)
+	ingest(archived, 109)
+	ingest(deleted, 110)
+	ingest(zero, 111)
+	ingest(last, 112)
+	if _, _, err := env.st.ArchiveTask(ctx, archived, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := env.st.DeleteTask(ctx, deleted, "human"); err != nil {
+		t.Fatal(err)
+	}
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{last}, UpToSeq: 112}, 1, 111, 112)
+	ack(protocol.Hebi8InboxAckRequest{TaskIDs: []string{zero}, UpToSeq: 111}, 0)
+	if _, _, err := env.st.UnarchiveTask(ctx, archived, "human"); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := env.st.ListHebi8Inbox(ctx, true)
+	if err != nil || len(restored.Items) != 1 || restored.Items[0].TaskID != archived || restored.Items[0].Hebi8AckSeq != 0 {
+		t.Fatalf("retiring a mirror item must not ACK its archived task: %+v, %v", restored, err)
+	}
+	ack(protocol.Hebi8InboxAckRequest{UpToSeq: 109}, 0)
 }

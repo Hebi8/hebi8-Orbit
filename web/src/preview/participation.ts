@@ -4,6 +4,11 @@ import { ApiError } from '../lib/api';
 export function previewParticipation(timelines: Map<string, TaskTimelineResponse>) {
   const events: { taskId: string; seq: number; summary: string }[] = [];
   const watermarks = new Map<string, number>();
+  let prefix = 0;
+  const activeTask = (taskId: string) => {
+    const task = timelines.get(taskId)?.task;
+    return task && !task.archivedAt && task.projectId !== '_pa' ? task : undefined;
+  };
   const observe = (taskId: string, summary: string) => {
     events.push({ taskId, summary, seq: 170 + events.length });
   };
@@ -16,9 +21,9 @@ export function previewParticipation(timelines: Map<string, TaskTimelineResponse
     const latest = new Map(events.map((e) => [e.taskId, e]));
     const items: Hebi8InboxItem[] = [];
     for (const { taskId, seq, summary } of latest.values()) {
-      const task = timelines.get(taskId)?.task;
+      const task = activeTask(taskId);
       const hebi8AckSeq = watermarks.get(taskId) ?? 0;
-      if (!task || task.archivedAt || seq <= hebi8AckSeq) continue;
+      if (!task || seq <= hebi8AckSeq) continue;
       items.push({
         taskId, projectId: task.projectId, title: task.title, state: task.state,
         isChild: !!task.parentTaskId, parentTaskId: task.parentTaskId, latestDeliveryId: task.latestDeliveryId,
@@ -41,12 +46,18 @@ export function previewParticipation(timelines: Map<string, TaskTimelineResponse
       watermarks.set(item.taskId, next);
       ackedCount++;
     }
-    return { ackedCount, upToSeq: Math.max(0, ...watermarks.values()), unreadCount: snapshot().unreadCount };
+    const maxAcked = Math.max(0, ...[...watermarks].filter(([id]) => activeTask(id)).map(([, seq]) => seq));
+    const limit = taskIds?.length ? maxAcked : Math.max(maxAcked, upToSeq || events.at(-1)!.seq);
+    // Only an ACK advances the subscription. Restoring a task cannot rewind it.
+    while (prefix < events.length) {
+      const { taskId, seq } = events[prefix];
+      if (seq > limit || (activeTask(taskId) && seq > (watermarks.get(taskId) ?? 0))) break;
+      prefix++;
+    }
+    return { ackedCount, upToSeq: limit, unreadCount: snapshot().unreadCount };
   }
 
   function mirror() {
-    const first = events.findIndex((e) => e.seq > (watermarks.get(e.taskId) ?? 0));
-    const prefix = first < 0 ? events.length : first;
     return { cursor_seq: 42 + prefix, unread: events.length - prefix };
   }
 

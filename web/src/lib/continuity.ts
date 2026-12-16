@@ -9,9 +9,13 @@ interface ScopedRule {
 }
 
 // Match the Hub's normalized four-part key, including the task default.
-export function decisionKey({ taskId, scope, ruleId }: ScopedRule) {
-  return JSON.stringify([scope.task?.trim() || taskId, scope.artifact, scope.condition, ruleId]
-    .map((value) => value?.trim().toLowerCase() || ''));
+export function decisionKeyParts({ taskId, scope, ruleId }: ScopedRule) {
+  return [scope.task?.trim() || taskId, scope.artifact, scope.condition, ruleId]
+    .map((value) => value?.trim().toLowerCase() || '');
+}
+
+export function decisionKey(rule: ScopedRule) {
+  return JSON.stringify(decisionKeyParts(rule));
 }
 
 export function humanQuotes(inputs: ContextInputRecord[]) {

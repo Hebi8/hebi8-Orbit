@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -319,6 +320,131 @@ func TestContextDecision_HubAuthorityVerificationAndForgedQuoteRejection(t *test
 	}
 	if len(got.UnverifiedGaps) != 1 || got.UnverifiedGaps[0].ID != unverified.ID {
 		t.Fatalf("expected unverified candidate in gaps, got %+v", got.UnverifiedGaps)
+	}
+}
+
+func TestContextDecisionQuotedGapResolution(t *testing.T) {
+	for _, scenario := range []string{"new", "implicit", "explicit", "release"} {
+		t.Run(scenario, func(t *testing.T) {
+			st, projectID := setupContinuityTestStore(t)
+			ctx := t.Context()
+			created, err := st.CreateTask(ctx, CreateTaskParams{
+				ProjectID: projectID, Goal: "<system_delta>online</system_delta>\n保留阅读位置。🌙",
+				MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: true,
+				ActorKind: protocol.ActorHuman, InputProvenance: protocol.InputProvenanceHumanDirect,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			taskID := created.Task.TaskID
+			inputs, err := st.ListTaskContextInputs(ctx, taskID, 1)
+			if err != nil || len(inputs) != 1 || inputs[0].AttemptID == "" {
+				t.Fatalf("missing dispatched input: %+v, %v", inputs, err)
+			}
+			input := inputs[0]
+			part := input.Parts[len(input.Parts)-1]
+			if !part.Trusted || part.StartByte == 0 {
+				t.Fatalf("expected a trusted segment after the system delta: %+v", part)
+			}
+			record := func(actor protocol.ActorKind, req protocol.RecordContextDecisionRequest) protocol.ContextDecision {
+				t.Helper()
+				d, _, err := st.RecordContextDecision(ctx, RecordContextDecisionParams{
+					TaskID: taskID, ActorKind: actor, ExplicitHumanAction: actor == protocol.ActorHuman, Request: req,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d
+			}
+			read := func() protocol.TaskContextDecisionsResponse {
+				t.Helper()
+				view, err := st.GetTaskContextDecisions(ctx, taskID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return view
+			}
+			req := protocol.RecordContextDecisionRequest{
+				RuleID: "position", Scope: protocol.ContextDecisionScope{Artifact: "reader"},
+				Change: protocol.DecisionReplace, Effect: protocol.ContextDecisionEffect{Summary: "Restore position"},
+			}
+			var old protocol.ContextDecision
+			if scenario != "new" {
+				old = record(protocol.ActorHuman, protocol.RecordContextDecisionRequest{
+					RuleID: "Position", Scope: req.Scope, Change: protocol.DecisionPreserve,
+					Effect: protocol.ContextDecisionEffect{Summary: "Start at top"},
+				})
+			}
+			candidate := record(protocol.ActorAgent, req)
+			before := read()
+			if len(before.UnverifiedGaps) != 1 || before.UnverifiedGaps[0].ID != candidate.ID {
+				t.Fatalf("missing unquoted proposal: %+v", before)
+			}
+			confirmation := req
+			confirmation.InputID, confirmation.PartID = input.InputID, part.PartID
+			confirmation.Quote = &protocol.ContextDecisionQuote{
+				Ref: "turn/" + input.InputID, RangeBytes: []int{part.StartByte, part.EndByte},
+				SHA256: part.SHA256, Excerpt: part.Text,
+			}
+			if scenario == "explicit" || scenario == "release" {
+				confirmation.Replaces = []string{old.ID}
+			}
+			if scenario == "release" {
+				confirmation.Change = protocol.DecisionRelease
+			}
+			confirmed := record(protocol.ActorHuman, confirmation)
+			after := read()
+			if confirmed.EffectiveFrom != input.InputID || len(after.History) != len(before.History)+1 ||
+				after.History[len(before.History)-1].ID != candidate.ID {
+				t.Fatalf("source or history changed: %+v", after)
+			}
+			if len(after.UnverifiedGaps) != 0 {
+				t.Errorf("a later confirmation must resolve the proposal even with a turn-one quote: %+v", after.UnverifiedGaps)
+			}
+			want := confirmed.ID
+			if scenario == "implicit" {
+				want = old.ID
+			}
+			if scenario == "release" {
+				if len(after.ActiveDecisions) != 0 {
+					t.Errorf("released decision still active: %+v", after.ActiveDecisions)
+				}
+			} else if len(after.ActiveDecisions) != 1 || after.ActiveDecisions[0].ID != want {
+				t.Errorf("expected active %s, got %+v", want, after.ActiveDecisions)
+			}
+			if len(confirmation.Replaces) > 0 && (len(after.SupersededIDs) != 1 || after.SupersededIDs[0] != old.ID) {
+				t.Errorf("wrong superseded IDs: %v", after.SupersededIDs)
+			}
+			next := record(protocol.ActorAgent, req)
+			if gaps := read().UnverifiedGaps; len(gaps) != 1 || gaps[0].ID != next.ID {
+				t.Errorf("new proposal lost: %+v", gaps)
+			}
+		})
+	}
+}
+
+func TestQuotedReplacementChainPreservesOtherScopes(t *testing.T) {
+	rule := func(id string, seq int64, input string, replaces ...string) protocol.ContextDecision {
+		return protocol.ContextDecision{
+			ID: id, TaskID: "reader", RuleID: "position", Scope: protocol.ContextDecisionScope{Condition: "mobile"},
+			Change: protocol.DecisionReplace, Authority: protocol.AuthorityConfirmedHuman,
+			RecordedSeq: seq, EffectiveFrom: input, Replaces: replaces,
+		}
+	}
+	original := rule("original", 6, "")
+	current := rule("current", 8, "")
+	baseline := rule("baseline", 9, "")
+	baseline.Scope.Condition = ""
+	first := rule("first", 10, "newer-input", current.ID)
+	second := rule("second", 11, "older-input", first.ID, baseline.ID)
+	orders := map[string]decisionInputOrder{
+		"older-input": {AnchorEventSeq: 2}, "newer-input": {AnchorEventSeq: 4},
+	}
+	active, _, superseded := resolveContextDecisionsWithOrder(
+		[]protocol.ContextDecision{second, original, baseline, first, current}, orders)
+	if len(active) != 2 || active[0].ID != second.ID || active[1].ID != baseline.ID ||
+		!slices.Equal(superseded, []string{original.ID, current.ID, first.ID}) {
+		t.Fatalf("unexpected chain resolution: active=%+v superseded=%v", active, superseded)
 	}
 }
 

@@ -112,6 +112,41 @@ test('the entire trusted segment uses UTF-8 bytes within the raw input, never a 
   expect(http).not.toHaveBeenCalled();
 });
 
+test('a turn-one quote settles the gap but only an explicit replacement overrides a later effective rule', async () => {
+  const mock = createPreviewApi();
+  const { inputs } = await mock.getTaskContextInputs('lunar');
+  const [source] = humanQuotes(inputs);
+  const [candidate, second] = (await mock.getTaskContextDecisions('lunar')).unverifiedGaps;
+  await mock.recordTaskContextDecision('lunar', confirmDecision(second, undefined, source));
+  const direct = await mock.recordTaskContextDecision('lunar', confirmDecision(candidate));
+  const late = await mock.recordTaskContextDecision('lunar', confirmDecision(candidate, undefined, source));
+  const implicit = await mock.getTaskContextDecisions('lunar');
+  expect(implicit.unverifiedGaps).toEqual([]);
+  expect(implicit.activeDecisions.find((d) => d.ruleId === 'media').id).toBe(direct.id);
+  expect(implicit.supersededIds).toContain(late.id);
+  const explicit = await mock.recordTaskContextDecision('lunar', confirmDecision(candidate, direct, source));
+  const after = await mock.getTaskContextDecisions('lunar');
+  expect(after.activeDecisions.find((d) => d.ruleId === 'media')).toEqual(explicit);
+  expect(after.supersededIds).toContain(direct.id);
+  expect(after.history.slice(0, -1)).toEqual(implicit.history);
+  expect(explicit.effectiveFrom).toBe(source.inputId);
+});
+
+test('a quoted replacement can name a scoped rule but cannot revoke a sibling or revive a superseded baseline', async () => {
+  const mock = createPreviewApi();
+  const [source] = humanQuotes((await mock.getTaskContextInputs('lunar')).inputs);
+  const record = (req) => mock.recordTaskContextDecision('lunar', req);
+  const scoped = await record({ ...decision, ruleId: 'position', scope: { artifact: 'reader', condition: 'mobile' } });
+  const sibling = await record({ ...decision, ruleId: 'outline', scope: scoped.scope });
+  const baseline = await record({ ...decision, ruleId: 'position', scope: { artifact: 'reader' } });
+  const update = await record({ ...decision, ...source, ruleId: 'position', scope: baseline.scope,
+    replaces: [scoped.id, sibling.id, baseline.id] });
+  const view = await mock.getTaskContextDecisions('lunar');
+  expect(view.activeDecisions.slice(-2)).toEqual([sibling, update]);
+  expect(view.supersededIds).toEqual([scoped.id, baseline.id]);
+  expect(view.unverifiedGaps).toHaveLength(2);
+});
+
 test('release uses the normalized rule key and leaves unrelated scopes and the main line intact', async () => {
   const mock = createPreviewApi();
   const main = await mock.getHebi8Decisions();
@@ -156,6 +191,32 @@ test('row ACKs do not skip earlier feed entries of an unread task, and a batch l
   expect((await mock.getHebi8Inbox()).items[0]).toMatchObject({ taskId: 'cache', lastEventSeq: before.maxEventSeq + 1 });
   expect(await mirror()).toMatchObject({ wakeMode: 'never', cursorLag: 1 });
   expect(http).not.toHaveBeenCalled();
+});
+
+test('an earlier batch unblocks the row already read beyond its bound and leaves the next event pending', async () => {
+  const mock = createPreviewApi();
+  await mock.ackHebi8Inbox({ taskIds: ['lunar'], upToSeq: 172 });
+  expect(await mock.ackHebi8Inbox({ upToSeq: 171 })).toMatchObject({ upToSeq: 172, unreadCount: 1 });
+  const mirror = (await mock.getBusBackplane()).subscriptions.find((s) => s.topicId === 'hebi8:inbox');
+  expect(mirror).toMatchObject({ cursorSeq: 45, cursorLag: 1 });
+  expect((await mock.getHebi8Inbox()).items[0]).toMatchObject({ taskId: 'cache', lastEventSeq: 173 });
+});
+
+test('archived and deleted rows leave the mirror prefix without ACKing them or skipping a live zero watermark', async () => {
+  const mock = createPreviewApi();
+  const mirror = async () => (await mock.getBusBackplane()).subscriptions.find((s) => s.topicId === 'hebi8:inbox');
+  await mock.archiveTask('cache');
+  await mock.deleteTask('tides');
+  await mock.followup('field', { message: 'New update' });
+  await mock.ackHebi8Inbox({ taskIds: ['field'], upToSeq: 174 });
+  expect(await mirror()).toMatchObject({ cursorSeq: 44, cursorLag: 3 });
+  await mock.unarchiveTask('cache');
+  expect(await mirror()).toMatchObject({ cursorSeq: 44, cursorLag: 3 });
+  expect((await mock.getHebi8Inbox()).items.find((row) => row.taskId === 'cache').hebi8AckSeq).toBe(0);
+  await mock.ackHebi8Inbox({ taskIds: ['lunar'], upToSeq: 172 });
+  expect(await mirror()).toMatchObject({ cursorSeq: 45, cursorLag: 2 });
+  await mock.ackHebi8Inbox({ taskIds: ['cache'], upToSeq: 173 });
+  expect(await mirror()).toMatchObject({ cursorSeq: 47, cursorLag: 0 });
 });
 
 test('preview distinguishes waiting and fired edges and rejects ineligible predecessors', async () => {

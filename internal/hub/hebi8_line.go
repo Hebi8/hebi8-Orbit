@@ -1445,8 +1445,12 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 				TaskID   string `json:"task_id"`
 				EventSeq int64  `json:"event_seq"`
 			}
-			// PullNews returns item_seq order. A gap in any task stops the entire prefix.
-			if json.Unmarshal(it.Payload, &p) != nil || p.EventSeq <= 0 || p.EventSeq > upToSeq || p.EventSeq > acked[p.TaskID] {
+			if json.Unmarshal(it.Payload, &p) != nil || p.TaskID == "" || p.EventSeq <= 0 || p.EventSeq > upToSeq {
+				hitBoundary = true
+				break
+			}
+			// Retired tasks can be skipped. An active task at watermark zero blocks its first item.
+			if watermark, active := acked[p.TaskID]; active && p.EventSeq > watermark {
 				hitBoundary = true
 				break
 			}

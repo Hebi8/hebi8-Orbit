@@ -3,7 +3,7 @@ import type {
   TaskTimelineResponse, WorkingViewResponse,
 } from '../generated/protocol';
 import { type api, ApiError, assertWorkWrite } from '../lib/api';
-import { decisionKey, humanQuotes } from '../lib/continuity';
+import { decisionKey, decisionKeyParts, humanQuotes } from '../lib/continuity';
 
 const encoder = new TextEncoder();
 const bytes = (text: string) => encoder.encode(text).byteLength;
@@ -83,6 +83,14 @@ function workingView(tl: TaskTimelineResponse, ledger: TaskContextDecisionsRespo
     ...(!subject && { subjectSkippedReason: 'native_hook_active' }) };
 }
 
+function canReplace(newer: ContextDecision, older: ContextDecision) {
+  const [task, artifact, condition, rule] = decisionKeyParts(newer);
+  const [oldTask, oldArtifact, oldCondition, oldRule] = decisionKeyParts(older);
+  if (task !== oldTask || rule !== oldRule) return false;
+  if (condition !== oldCondition) return !condition && artifact === oldArtifact;
+  return !artifact || !oldArtifact || artifact === oldArtifact;
+}
+
 export function previewContinuity(timelines: Map<string, TaskTimelineResponse>, mainId: string, now: number) {
   const histories = new Map<string, ContextDecision[]>();
   function historyFor(taskId: string) {
@@ -96,17 +104,44 @@ export function previewContinuity(timelines: Map<string, TaskTimelineResponse>, 
     const active = new Map<string, ContextDecision>();
     const gaps = new Map<string, ContextDecision>();
     const supersededIds: string[] = [];
-    for (const decision of history) {
+    // The fixture's dispatched input is from turn one, before the first ledger event.
+    const prior = new Map<string, { decision: ContextDecision; anchor: number }>();
+    const lastConfirmed = new Map<string, number>();
+    const ordered = history.map((decision) => {
       const key = decisionKey(decision);
+      const targets: ContextDecision[] = [];
+      let anchor = decision.inputId ? 0 : decision.recordedSeq;
+      if (decision.authority === 'confirmed_human') {
+        lastConfirmed.set(key, decision.recordedSeq);
+        for (const id of decision.replaces ?? []) {
+          const target = prior.get(id);
+          if (!target || !canReplace(decision, target.decision)) continue;
+          targets.push(target.decision);
+          anchor = Math.max(anchor, target.anchor);
+        }
+        if (decision.change !== 'release') prior.set(decision.id, { decision, anchor });
+      }
+      return { decision, key, anchor, targets };
+    }).sort((a, b) => a.anchor - b.anchor || a.decision.recordedSeq - b.decision.recordedSeq);
+    for (const { decision, key, targets } of ordered) {
       if (decision.authority === 'candidate_unverified') {
-        gaps.set(key, decision);
+        if (decision.recordedSeq > (lastConfirmed.get(key) ?? 0)) gaps.set(key, decision);
         continue;
       }
+      for (const target of targets) {
+        const oldKey = decisionKey(target);
+        if (active.get(oldKey)?.id === target.id) {
+          active.delete(oldKey);
+          supersededIds.push(target.id);
+        }
+      }
       const previous = active.get(key);
-      if (previous) supersededIds.push(previous.id);
+      if (previous) {
+        active.delete(key);
+        supersededIds.push(previous.id);
+      }
       gaps.delete(key);
-      if (decision.change === 'release') active.delete(key);
-      else active.set(key, decision);
+      if (decision.change !== 'release') active.set(key, decision);
     }
     const promoted = taskId === 'cache';
     const tier = taskId === mainId ? 'hebi8' : task.parentTaskId && !promoted ? 'worker' : 'interactive';

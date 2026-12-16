@@ -2143,8 +2143,8 @@ func decisionSortKeyLess(a, b decisionEffectiveSortKey) bool {
 //
 // Invariants:
 //   - Only confirmed_human decisions enter ActiveDecisions or supersede prior decisions.
-//   - Decisions are ordered primarily by canonical effectiveFrom order (source input sequence / anchor seq),
-//     using recordedSeq only as tie-breaker so late recording of an older input never overwrites a newer input.
+//   - Implicit changes follow canonical effectiveFrom order. An explicit, scope-valid
+//     replacement must replay after the confirmed decision it names.
 //   - Superseded decisions are removed from ActiveDecisions (never competing in prompt attention)
 //     while preserved in append-only History for audit/query.
 //   - Scoped exceptions (e.g. condition="mobile") NEVER revoke an untouched baseline
@@ -2157,9 +2157,14 @@ func resolveContextDecisionsWithOrder(
 	history []protocol.ContextDecision,
 	inputOrders map[string]decisionInputOrder,
 ) (active []protocol.ContextDecision, gaps []protocol.ContextDecision, supersededIDs []string) {
+	type replacementTarget struct {
+		id    string
+		scope decisionScopeKey
+	}
 	type indexedDecision struct {
-		dec protocol.ContextDecision
-		key decisionEffectiveSortKey
+		dec     protocol.ContextDecision
+		key     decisionEffectiveSortKey
+		targets []replacementTarget
 	}
 	ordered := make([]indexedDecision, len(history))
 	prefixGroups := map[string][]int{}
@@ -2203,12 +2208,45 @@ func resolveContextDecisionsWithOrder(
 			ordered[idx].key.AnchorSeq = mapped[ordered[idx].key.natNum]
 		}
 	}
+	// A confirmation can quote a turn before the rule it explicitly replaces.
+	// Process references in append order so chains inherit their target's replay
+	// position without changing the quote's effectiveFrom or the sort comparator.
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].dec.RecordedSeq < ordered[j].dec.RecordedSeq
+	})
+	prior := make(map[string]int)
+	latestConfirmedRecordedSeq := make(map[decisionScopeKey]int64)
+	for i := range ordered {
+		item := &ordered[i]
+		d := item.dec
+		if d.Authority != protocol.AuthorityConfirmedHuman {
+			continue
+		}
+		latestConfirmedRecordedSeq[normalizeDecisionScopeKey(d)] = d.RecordedSeq
+		for _, id := range d.Replaces {
+			pos, ok := prior[id]
+			if !ok {
+				continue
+			}
+			old := &ordered[pos]
+			if !canDecisionReplaceTarget(d, old.dec) {
+				continue
+			}
+			item.targets = append(item.targets, replacementTarget{id, normalizeDecisionScopeKey(old.dec)})
+			if d.RecordedSeq > old.dec.RecordedSeq && decisionSortKeyLess(item.key, old.key) {
+				item.key = old.key
+				item.key.RecordedSeq, item.key.CreatedAt, item.key.ID = d.RecordedSeq, d.CreatedAt, d.ID
+			}
+		}
+		if d.Change != protocol.DecisionRelease {
+			prior[d.ID] = i
+		}
+	}
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return decisionSortKeyLess(ordered[i].key, ordered[j].key)
 	})
 
 	activeByKey := map[decisionScopeKey]indexedDecision{}
-	idToKey := map[string]decisionScopeKey{}
 	supersededSet := map[string]bool{}
 	var supersededOrder []string
 	markSuperseded := func(id string) {
@@ -2231,23 +2269,15 @@ func resolveContextDecisionsWithOrder(
 		dk := normalizeDecisionScopeKey(d)
 		latestConfirmedByKey[dk] = item.key
 
-		// 1. Handle explicit replaces list with strict scope + ruleId protection.
-		for _, oldID := range d.Replaces {
-			oldKey, exists := idToKey[oldID]
-			if !exists {
-				continue
-			}
-			curOld, stillActive := activeByKey[oldKey]
-			if !stillActive || curOld.dec.ID != oldID {
-				continue
-			}
-			if canDecisionReplaceTarget(d, curOld.dec) {
-				delete(activeByKey, oldKey)
-				markSuperseded(oldID)
+		// Only retire the named rule, never a successor in the same scope.
+		for _, target := range item.targets {
+			if current, ok := activeByKey[target.scope]; ok && current.dec.ID == target.id {
+				delete(activeByKey, target.scope)
+				markSuperseded(target.id)
 			}
 		}
 
-		// 2. Apply operation on this decision's exact 4-tuple scope key.
+		// Apply the operation on this decision's exact 4-tuple scope key.
 		if prev, exists := activeByKey[dk]; exists {
 			markSuperseded(prev.dec.ID)
 			delete(activeByKey, dk)
@@ -2257,7 +2287,6 @@ func resolveContextDecisionsWithOrder(
 			continue
 		}
 		activeByKey[dk] = item
-		idToKey[d.ID] = dk
 	}
 
 	activeItems := make([]indexedDecision, 0, len(activeByKey))
@@ -2272,10 +2301,14 @@ func resolveContextDecisionsWithOrder(
 		active[i] = it.dec
 	}
 
-	// Keep latest unverified candidate per scope key ONLY if not resolved by a newer confirmed_human decision.
+	// A human may settle a proposal using an earlier quote. Keep proposals
+	// recorded after that action, even when the same scope was confirmed before.
 	gapByKey := map[decisionScopeKey]indexedDecision{}
 	for _, c := range rawCandidates {
 		ck := normalizeDecisionScopeKey(c.dec)
+		if c.dec.RecordedSeq > 0 && latestConfirmedRecordedSeq[ck] > c.dec.RecordedSeq {
+			continue
+		}
 		if confKey, ok := latestConfirmedByKey[ck]; ok && decisionSortKeyLess(c.key, confKey) {
 			continue
 		}

@@ -80,6 +80,8 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 - 仅 `confirmed_human` 决策进入 `activeDecisions` 并具备取代（supersede）旧决策的权限；
 - 被取代的旧决策从提示词活跃投影中彻底移除（消除新旧规则在上下文中互相打架），同时完整保留在 `events` 追加历史与 `supersededIds` 中供审计；
 - **作用域保护与按 `effectiveFrom` 排序**：解析优先按规范 `effectiveFrom`（已校验来源输入序/回合序）排序，仅在同一生效点下以 `recordedSeq` 破平；隐式取代严格要求四元组 `(task, artifact, condition, ruleId)` 完全匹配，绝不误伤兄弟 `ruleId` 或未触及的通用基线。
+- **引文确认与显式取代**：确认时引用较早回合，人类原话的 `effectiveFrom` 仍指向该输入。后记录的确认若用 `replaces` 明确指定作用域允许取代的已确认规则，回放时排在该目标之后。没有显式取代关系时，补录旧引文不能覆盖生效点更晚的规则。
+- **缺口处理**：同键确认或解除的生效点晚于候选，或其记录序号大于候选的记录序号，均会消除这条历史缺口。后续新提案仍可进入 `unverifiedGaps`，原始候选、引文和确认事件都保留在历史中。
 
 ---
 

@@ -283,6 +283,7 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
   - 提供认证接口 `GET /api/hebi8/inbox`（`?all=1` 可含已确认项，按需审批 > 阻塞/失败 > 待核对 > 运行中 > 待评审排序）、`POST /api/hebi8/inbox/ack`（支持 `upToSeq` / `taskIds`）与终端命令 `h8o hebi8 inbox [--ack] [--all] [--up-to-seq <seq>] [--task <id>] [--json]`。
   - 手动已阅按行提交 `{taskIds:[taskId],upToSeq:lastEventSeq}`，整批提交 `{upToSeq:maxEventSeq}`。主库在写事务内按任务推进至 `MIN(last_event_seq, H)`，保留并发的 H+1。跳转、预览与已阅均不发送汇总或唤醒会话。
   - 人类在 `Hebi8` 发起非 rollover / 非斜杠对话时，`decorateAttemptPromptWithMeta` 注入上限 2400 runes 的 `<hebi8_participated_inbox>` 摘要。仅在驱动实际观测到提示词输出、审批或对应终态后确认已展示条目。裸 `running`、预热用量、预算省略和派发前失败均不算已阅。
-  - 两条路径共用镜像游标规则。Hub 以 `peek=true` 按 `item_seq` 升序分页，每项的 `payload.event_seq` 须同时满足本次扫描上限与 `payload.task_id` 的持久化 `hebi8_ack_seq`。遇到首个无法确认的条目即停，`cursor_seq` 仅推进至连续已确认前缀末尾，订阅保持 `wake_mode=never`。例如 A101、B102、A103、B104 交错到达时，只确认 A103 仍须保留 B102 及随后的所有条目。
+  - 两条路径共用镜像游标规则。Hub 以 `peek=true` 按 `item_seq` 升序分页，扫描范围覆盖此前已确认的最高水位。对范围内仍在参与信箱的任务，逐条比对 `payload.event_seq` 与该任务的 `hebi8_ack_seq`，包括水位为 0 的任务。首条未确认消息阻断后续推进。例如 A101、B102、A103、B104 交错到达时，只确认 A103 仍须保留 B102 及后续条目。再整批确认到 102 时，镜像可越过已确认的 A103，停在 B104 前。
+  - 已归档、已删除或退出参与信箱的任务，其旧镜像条目不再阻断连续前缀。跳过这些条目不修改任务本身的已阅水位。恢复归档后主库仍可显示原未读项，镜像游标不倒退，订阅保持 `wake_mode=never`。
 - **全表无损主备交接核验（`internal/handover`）**：
   - `handover.Bundle`（`VACUUM INTO` `orbit.sqlite` + 围栏冻结流式拉取 `busd/bus.db` + `blobs/` 等目录）→ `handover.Extract` → `handover.Configure`（自动重定位 `delivery_blobs.storage_path` 等路径并保留 `busBin` 等本地运行配置）→ 目标 Hub `store.Open` + `StartMaintenance` 全链路无损保留全部 6 张 Wave 1–3 表（`workspace_presence`、`wakeup_edges`、`task_review_gates`、`wake_gates`、`webhook_sources`、`human_participated_tasks`）及 `bus.db`（`no_wake` 消息、`schedules`、`subscriptions`），并在目标 Hub 启动后自动恢复投递未完成的 `wakeup_edges`、`wake_gates` 与未结算 `attempts`。
