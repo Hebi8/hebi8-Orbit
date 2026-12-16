@@ -551,12 +551,18 @@ test('SessionConversation hydrates older turns newest-to-oldest with bounded con
   }
 });
 
-test('SessionConversation hydrates all 510 turns without stalling when cursor tracking exceeds 500 attempts', async () => {
+test('SessionConversation hydrates all turns without stalling when cursor tracking exceeds maxTrackedAttempts', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement('div');
   const root = createRoot(host);
 
-  const total = 510;
+  const sync = getAttemptRawSyncController(client);
+  // Pre-fill the real 10,000-entry cursor tracker to capacity so every hydrated turn triggers LRU eviction past capacity.
+  for (let bg = 1; bg <= 10_000; bg++) {
+    sync.seedFromTimeline(`bg-evict-${bg}`, [{ seq: bg }], true, 10, true);
+  }
+
+  const total = 24;
   const attempts = Array.from({ length: total }, (_, idx) => {
     const no = idx + 1;
     return {
@@ -602,15 +608,14 @@ test('SessionConversation hydrates all 510 turns without stalling when cursor tr
 
   let inFlight = 0;
   let maxInFlight = 0;
-  const sync = getAttemptRawSyncController(client);
   vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => {
     inFlight++;
     if (inFlight > maxInFlight) maxInFlight = inFlight;
-    // Simulate cursor-map eviction on already-hydrated turns while their React Query data remains cached.
-    if (aid === 'evict-a490') {
-      sync.reset('evict-a500');
-      sync.reset('evict-a499');
-      sync.reset('evict-a498');
+    // Simulate cursor-map eviction on already-hydrated mounted turns while their React Query data remains cached.
+    if (aid === 'evict-a10') {
+      sync.reset('evict-a20');
+      sync.reset('evict-a19');
+      sync.reset('evict-a18');
     }
     await Promise.resolve();
     inFlight--;
@@ -686,23 +691,21 @@ test('SessionConversation hydrates all 510 turns without stalling when cursor tr
     await act(async () => {
       root.render(h(QueryClientProvider, { client }, h(Wrap510)));
     });
-    for (let step = 0; step < 300 && (!host.textContent.includes('prose-510;') || host.textContent.includes('载入过程…')); step++) {
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 0));
-      });
-    }
-    expect(host.textContent).toContain('prose-1;');
-    expect(host.textContent).toContain('prose-8;');
-    expect(host.textContent).not.toContain('载入过程…');
-    expect(host.textContent).toContain('prose-500;');
-    expect(sync.hasState('evict-a500')).toBe(false);
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain('prose-1;');
+      expect(host.textContent).toContain('prose-24;');
+      expect(host.textContent).not.toContain('载入过程…');
+    });
+    expect(host.textContent).toContain('prose-20;');
+    expect(sync.hasState('bg-evict-1')).toBe(false);
+    expect(sync.hasState('evict-a20')).toBe(false);
     expect(maxInFlight).toBeLessThanOrEqual(2);
   } finally {
     await act(async () => root.unmount());
     client.clear();
     vi.restoreAllMocks();
   }
-}, 20000);
+});
 
 test('truncated >500-frame tail turns preserve caughtUp state across timeline refreshes without blocking older history or refetching', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
