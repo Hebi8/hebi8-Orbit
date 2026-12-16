@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, Layers, LayoutGrid, MessageSquare, Plus, SlidersHorizontal, SunMoon, Zap } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type { BootstrapResponse, PABriefResponse } from '../generated/protocol';
-import { useManyProjectTasks } from '../hooks/queries';
+import { WorkspaceReady, useManyProjectTasks } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import {
   PA_PROJECT_ID,
@@ -37,6 +37,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
   const qc = useQueryClient();
   const setOpen = useWorkbenchStore((s) => s.setCmdkOpen);
   const resting = useResting();
+  const ready = useContext(WorkspaceReady);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const [q, setQ] = useState('');
@@ -79,7 +80,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
     const match = (s: string) => !k || s.toLowerCase().includes(k);
     const list: Item[] = [];
 
-    if (k && !resting) {
+    if (k && ready && !resting) {
       list.push({
         key: 'ask',
         group: 'Hebi8',
@@ -148,7 +149,7 @@ export function CommandPalette({ boot }: { boot: BootstrapResponse }) {
     return list;
     // chat/brief mutate fns are stable per hook instance
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, boot, tasksBy, inboxByTask, seenTasks, resting]);
+  }, [q, boot, tasksBy, inboxByTask, seenTasks, ready, resting]);
 
   useEffect(() => setAct(0), [q]);
   const groups: string[] = [];

@@ -277,7 +277,7 @@ function Hebi8MainView({
               type="button"
               key={s}
               className="starter-btn"
-              disabled={!hasReadyAgent || quickSend.isPending}
+              disabled={displayOnly || !hasReadyAgent || quickSend.isPending}
               onClick={() => quickSend.mutate(s)}
             >
               <span className="ell">{s}</span>

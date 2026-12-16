@@ -7,6 +7,7 @@ const mode = vi.hoisted(() => ({ isPreview: false, workspaceKey: (key) => key })
 vi.mock('../preview/mode', () => mode);
 
 afterEach(() => {
+  useWorkbenchStore.setState({ toast: null });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   mode.isPreview = false;
@@ -27,7 +28,7 @@ test('never registers in preview, unsupported browsers or local file pages', () 
 });
 
 test('shell notification offers a manual reload only', () => {
-  const serviceWorker = { register: vi.fn().mockResolvedValue({}), addEventListener: vi.fn() };
+  const serviceWorker = { register: vi.fn().mockResolvedValue({ active: null }), ready: Promise.resolve({ active: null }), addEventListener: vi.fn() };
   vi.stubGlobal('navigator', { serviceWorker });
   const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
   registerAppShell();
@@ -42,4 +43,54 @@ test('shell notification offers a manual reload only', () => {
   expect(reload).not.toHaveBeenCalled();
   action.onClick();
   expect(reload).toHaveBeenCalledOnce();
+});
+
+test('checks current and replacement workers after installing the listener and deduplicates by generation', async () => {
+  const head = document.createElement('div');
+  head.innerHTML = `
+    <script src="/assets/app-v1.js"></script>
+    <link rel="stylesheet" href="/assets/v1.css">
+    <link rel="modulepreload" href="/assets/shared.js">
+    <script src="https://external.example/assets/other.js"></script>
+    <script src="/other.js"></script>`;
+  vi.spyOn(document, 'querySelectorAll').mockImplementation((selector) => head.querySelectorAll(selector));
+  const active = { postMessage: vi.fn() };
+  const listeners = {};
+  const serviceWorker = {
+    controller: { postMessage: vi.fn() },
+    register: vi.fn().mockResolvedValue({ active }),
+    addEventListener: (type, cb) => { listeners[type] = cb; },
+    startMessages: vi.fn(() => expect(listeners.message).toBeDefined()),
+  };
+  vi.stubGlobal('navigator', { serviceWorker });
+  registerAppShell();
+  await Promise.resolve();
+  expect(serviceWorker.startMessages).toHaveBeenCalledOnce();
+  const request = { type: 'ORBIT_SHELL_CHECK', assets: ['/assets/app-v1.js', '/assets/v1.css'] };
+  expect(serviceWorker.controller.postMessage).toHaveBeenCalledWith(request);
+  expect(active.postMessage).toHaveBeenCalledWith(request);
+  serviceWorker.controller = { postMessage: vi.fn() };
+  listeners.controllerchange();
+  expect(serviceWorker.controller.postMessage).toHaveBeenCalledWith(request);
+  const notify = (version) => listeners.message({ data: { type: 'ORBIT_SHELL_UPDATED', assets: ['/assets/app-' + version + '.js'] } });
+  notify('v2');
+  const first = useWorkbenchStore.getState().toast;
+  notify('v2');
+  expect(useWorkbenchStore.getState().toast).toBe(first);
+  notify('v3');
+  expect(useWorkbenchStore.getState().toast.id).not.toBe(first.id);
+});
+
+test('the first uncontrolled document checks the worker when it becomes active', async () => {
+  const ready = Promise.withResolvers();
+  const active = { postMessage: vi.fn() };
+  vi.stubGlobal('navigator', { serviceWorker: {
+    controller: null, addEventListener: vi.fn(), ready: ready.promise,
+    register: vi.fn().mockResolvedValue({ active: null }),
+  } });
+  registerAppShell();
+  await Promise.resolve();
+  ready.resolve({ active });
+  await Promise.resolve();
+  expect(active.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'ORBIT_SHELL_CHECK', assets: [] });
 });

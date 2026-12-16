@@ -4,7 +4,7 @@ import { ChevronDown, Search } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
 import { ChoiceMenu } from '../components/ChoiceMenu';
 import type { BootstrapResponse, BusWakeGateView, WorkspacePresence } from '../generated/protocol';
-import { BusReady, busScope, useBusBackplane, useBusQuery } from '../hooks/queries';
+import { WorkspaceReady, busScope, useBusBackplane, useBusQuery } from '../hooks/queries';
 import { api, workOffline } from '../lib/api';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type PipelineView } from '../lib/router';
@@ -100,7 +100,7 @@ function Workbench({ boot, view }: PageProps) {
   const ime = useImeGuard();
   const rest = useResting();
   const disconnected = useWorkbenchStore(workOffline);
-  const offline = !useContext(BusReady) || disconnected;
+  const offline = !useContext(WorkspaceReady) || disconnected;
   const back = view === 'backplane';
   const normal = useBusBackplane(boot, !back || !settled, back);
   const history = useBusBackplane(boot, back && settled, true, true);

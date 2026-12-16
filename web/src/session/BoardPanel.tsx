@@ -114,6 +114,7 @@ function BoardMessageMd({
 /** Expanded right panel: ordered #seq shared board with first-class child sessions, native swarm cursors, and @mention composer. */
 export function BoardPanel({
   taskId,
+  displayOnly = false,
   parentTaskTitle,
   board,
   fallbackMembers,
@@ -129,6 +130,7 @@ export function BoardPanel({
   onSelectMember,
 }: {
   taskId: string;
+  displayOnly?: boolean;
   parentTaskTitle?: string;
   board?: TaskBoardResponse;
   fallbackMembers: BoardMemberCursor[];
@@ -304,7 +306,7 @@ export function BoardPanel({
   });
 
   const send = () => {
-    if (!text.trim() || post.isPending) return;
+    if (displayOnly || resting || !text.trim() || post.isPending) return;
     const resolved = resolveManualBoardMention(
       text,
       target,
@@ -488,7 +490,7 @@ export function BoardPanel({
             }}
             aria-label="投递到消息板"
           />
-          <button type="button" className="send" title="投递 ↵" disabled={resting || !text.trim() || post.isPending} onClick={send}>
+          <button type="button" className="send" title="投递 ↵" disabled={displayOnly || resting || !text.trim() || post.isPending} onClick={send}>
             <SendUpIcon size={12} />
           </button>
         </div>

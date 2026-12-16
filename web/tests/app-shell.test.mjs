@@ -22,14 +22,22 @@ function worker() {
     keys: async () => [...data.keys()].map((url) => new Request(url)),
     delete: async (req) => data.delete(key(req)),
   };
-  const clients = ['', '?preview=1'].map((suffix) => ({ url: origin + '/' + suffix, postMessage: vi.fn() }));
+  const clients = ['', '?preview=1'].map((suffix, index) => ({ id: 'tab-' + index, url: origin + '/' + suffix, postMessage: vi.fn() }));
   const fetch = vi.fn(async (req) => key(req).includes('/assets/') ? new Response(key(req)) : doc('v1'));
   const opened = vi.fn();
   const self = {
     addEventListener(type, fn) { handlers[type] = fn; },
     location: { origin }, clients: { matchAll: async () => clients, get: opened },
   };
-  runInNewContext(workerSource, { self, caches: { open: async () => cache }, fetch, URL });
+  runInNewContext(workerSource, { self, caches: { open: async () => cache }, fetch, URL, Response });
+  const check = (client, hash) => {
+    let task;
+    handlers.message({
+      source: client, waitUntil: (promise) => { task = promise; },
+      data: { type: 'ORBIT_SHELL_CHECK', assets: ['/assets/app-' + hash + '.js', '/assets/' + hash + '.css'] },
+    });
+    return task;
+  };
   const install = () => new Promise((resolve) => handlers.install({ waitUntil: resolve }));
   const get = (url, opts = {}, resultingClientId) => {
     const event = {
@@ -43,7 +51,7 @@ function worker() {
       update: event.waitUntil.mock.calls[0]?.[0],
     };
   };
-  return { get, install, cache, data, fetch, clients, opened };
+  return { get, install, cache, data, fetch, clients, opened, check };
 }
 
 test('preview, APIs, sockets, Git, other origins and non-GET traffic bypass the worker', () => {
@@ -96,10 +104,10 @@ test('cold navigation stores one canonical shell and only commits after every as
   css.resolve(new Response('css'));
   await Promise.all([warm.update, secondWindow.update]);
   expect(await (await cache.match('/')).text()).toBe(html('v2'));
-  expect(await cache.match('/assets/app-v1.js')).toBeUndefined();
+  expect(await cache.match('/assets/app-v1.js')).toBeDefined();
   expect(await cache.match('/assets/shared.js')).toBeDefined();
   expect(await cache.match('/assets/v2.css')).toBeDefined();
-  expect(clients[0].postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'ORBIT_SHELL_UPDATED' });
+  expect(clients[0].postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'ORBIT_SHELL_UPDATED' }));
   expect(clients[1].postMessage).not.toHaveBeenCalled();
 });
 
@@ -119,9 +127,10 @@ test.each(['offline', 'missing', 'html'])('keeps the previous shell on %s asset 
   expect(clients[0].postMessage).not.toHaveBeenCalled();
 });
 
-test('a fast update waits for the opening window before retiring old assets and notifying clients', async () => {
-  const { install, get, cache, fetch, clients, opened } = worker();
+test('a late registration detects an already published shell, retaining old entry and lazy chunks until all windows switch', async () => {
+  const { install, get, cache, fetch, clients, opened, check } = worker();
   await install();
+  await get('/assets/ReviewOverlay-v1.js').update;
   const ready = Promise.withResolvers();
   opened.mockReturnValue(ready.promise);
   fetch.mockResolvedValueOnce(doc('v2'));
@@ -132,8 +141,28 @@ test('a fast update waits for the opening window before retiring old assets and 
   expect(clients[0].postMessage).not.toHaveBeenCalled();
   ready.resolve(clients[0]);
   await page.update;
+  expect(await cache.match('/assets/app-v1.js')).toBeDefined();
+  expect(await cache.match('/assets/ReviewOverlay-v1.js')).toBeDefined();
+  expect(await (await cache.match('/')).text()).toBe(html('v2'));
+  clients[0].postMessage.mockClear(); // The first notification preceded the page listener.
+  await check(clients[0], 'v1');
+  expect(clients[0].postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'ORBIT_SHELL_UPDATED' }));
+  const next = { id: 'next', url: origin + '/', postMessage: vi.fn() };
+  clients.push(next);
+  fetch.mockResolvedValueOnce(doc('v2'));
+  await get('/').update;
+  await check(next, 'v2');
+  expect(next.postMessage).not.toHaveBeenCalled();
+  expect(await cache.match('/assets/app-v1.js')).toBeDefined();
+  expect(await cache.match('/assets/ReviewOverlay-v1.js')).toBeDefined();
+  fetch.mockRejectedValue(new Error('old hashes removed from Hub'));
+  expect((await get('/assets/ReviewOverlay-v1.js').response).status).toBe(200);
+  clients.shift();
+  await check(next, 'v2');
   expect(await cache.match('/assets/app-v1.js')).toBeUndefined();
-  expect(clients[0].postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'ORBIT_SHELL_UPDATED' });
+  expect(await cache.match('/assets/ReviewOverlay-v1.js')).toBeUndefined();
+  expect(await cache.match('/assets/app-v2.js')).toBeDefined();
+  expect(await cache.match('/assets/shared.js')).toBeDefined();
 });
 
 test('only caches successful assets, including lazy chunks', async () => {

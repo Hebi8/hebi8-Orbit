@@ -90,6 +90,7 @@ function formatLineAnchor(a: AnnotationView): string {
 
 export function CodeReviewPane({
   taskId,
+  displayOnly = false,
   deliveryId,
   onSelectDelivery,
   tl,
@@ -99,6 +100,7 @@ export function CodeReviewPane({
   headerEnd,
 }: {
   taskId: string;
+  displayOnly?: boolean;
   deliveryId: string;
   onSelectDelivery: (id: string) => void;
   tl?: TaskTimelineResponse;
@@ -108,7 +110,7 @@ export function CodeReviewPane({
   headerEnd?: ReactNode;
 }) {
   const qc = useQueryClient();
-  const resting = useResting();
+  const resting = useResting() || displayOnly;
   const theme = useWorkbenchStore((s) => s.theme);
   const [file, setFile] = useState('');
   const [viewType, setViewType] = useState<ViewType>('unified');

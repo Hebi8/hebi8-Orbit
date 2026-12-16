@@ -61,6 +61,16 @@ const limits = {
 };
 const encoder = new TextEncoder();
 const enabled = () => !isPreview && !!(getStoredClientToken() || getStoredDevToken());
+let generation = 0;
+
+// A 401 or logout can race an earlier HTTP read or a delayed prose snapshot.
+export function snapshotWriter<T>(save: (data: T) => void) {
+  const started = generation;
+  return (data: T) => {
+    if (started === generation) save(data);
+    return data;
+  };
+}
 
 function fits(key: string, value: string) {
   return value.length <= limits[key] && encoder.encode(value).byteLength <= limits[key];
@@ -93,6 +103,7 @@ export function saveBootSnapshot(boot: BootstrapResponse | null) {
   if (isPreview) return;
   const previous = readBootSnapshot()?.setup?.discoveryId;
   if (!boot || (previous && previous !== boot.setup?.discoveryId)) {
+    generation++;
     try {
       for (const key of Object.keys(limits)) localStorage.removeItem(key);
     } catch { /* Storage is optional. */ }
@@ -153,9 +164,14 @@ export function saveTimeline(tl: TaskTimelineResponse, qc?: QueryClient) {
   // includeRaw=0 omits the assistant's prose. Keep only message text for display,
   // never tool inputs, reasoning or a cursor that could skip the real HTTP pass.
   if (qc) {
+    let previous: EventRecord[] | undefined;
     for (const { attemptId } of tl.attempts.slice(-60)) {
-      const raw = qc.getQueryData<EventRecord[]>(['attempt-raw', attemptId]);
-      for (const event of raw?.slice(-60) ?? []) {
+      let raw = qc.getQueryData<EventRecord[]>(['attempt-raw', attemptId]);
+      if (!raw) {
+        previous ??= readTimeline(tl.task.taskId)?.events ?? [];
+        raw = previous.filter((event) => event.attemptId === attemptId);
+      }
+      for (const event of raw.slice(-60)) {
         if (event.kind === 'acp.message_batch') events.push({ ...event, payload: { text: event.payload.text } });
       }
     }
@@ -166,7 +182,8 @@ export function saveTimeline(tl: TaskTimelineResponse, qc?: QueryClient) {
 
 export function watchTimeline(qc: QueryClient, tl: TaskTimelineResponse) {
   if (!enabled()) return;
-  saveTimeline(tl, qc);
+  const save = snapshotWriter((timeline: TaskTimelineResponse) => saveTimeline(timeline, qc));
+  save(tl);
   const ids = new Set(tl.attempts.slice(-60).map((a) => a.attemptId));
   let timer: number | undefined;
   const unsubscribe = qc.getQueryCache().subscribe((event) => {
@@ -176,12 +193,12 @@ export function watchTimeline(qc: QueryClient, tl: TaskTimelineResponse) {
     window.clearTimeout(timer);
     timer = window.setTimeout(() => {
       timer = undefined;
-      saveTimeline(tl, qc);
+      save(tl);
     }, 250);
   });
   return () => {
     unsubscribe();
     window.clearTimeout(timer);
-    if (timer !== undefined) saveTimeline(tl, qc);
+    if (timer !== undefined) save(tl);
   };
 }

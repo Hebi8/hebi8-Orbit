@@ -259,6 +259,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
             {review.tab === 'code' ? (
               <CodeReviewPane
                 taskId={review.taskId}
+                displayOnly={tlq.isPlaceholderData}
                 deliveryId={review.deliveryId}
                 onSelectDelivery={setDelivery}
                 tl={tl}
@@ -277,6 +278,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
               >
                 <ArtifactsPane
                   taskId={review.taskId}
+                  displayOnly={tlq.isPlaceholderData}
                   deliveryId={review.deliveryId}
                   artifactId={activeArtifact?.artifactId ?? review.artifactId}
                   artifacts={sessionArtifacts}

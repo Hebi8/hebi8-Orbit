@@ -2851,7 +2851,13 @@ func (r *Runner) applyAndVerifyConfig(
 			keys = append(keys, k)
 		}
 	}
-	sort.Strings(keys)
+	// Selecting the model can change the set of supported effort options.
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i] == "model" || keys[j] == "model" {
+			return keys[i] == "model" && keys[j] != "model"
+		}
+		return keys[i] < keys[j]
+	})
 
 	currentOpts := sessionOpts
 	for _, k := range keys {
@@ -5543,7 +5549,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	}
 
 	if allow && autoOpt != "" {
-		if isNonReadOnlyPermissionRequest(req) {
+		if orbitMCPTool == "" && isNonReadOnlyPermissionRequest(req) {
 			att.markNonReadOnlyTool()
 		}
 		r.coalescer.FlushAttempt(attemptID)

@@ -25,11 +25,13 @@ With saved credentials, show the last workspace snapshot while bootstrap runs. D
 
 ### Opening and updating conversations
 
-The first visit warms the app shell. On subsequent launches, show the cached shell immediately and offer **工作台界面已更新** with a **刷新** action after the replacement is ready. Keep the current document open until the user refreshes. Preview never registers the worker or uses display snapshots.
+The first visit warms the app shell. On subsequent launches, show the cached shell immediately and offer **工作台界面已更新** with a **刷新** action once per new asset set. Keep the current document and cached review modules usable until the user refreshes. Preview never registers the worker or uses display snapshots.
 
 Use the saved Hebi8 task ID to load its main record and timeline in parallel. Show recent threads in Home and the sidebar while the project lists refresh. Hovering or focusing a thread or Hebi8 prefetches content older than 15 seconds. If only a summary is available, show its title, parent breadcrumb when known, status mark and the shared composer. Drafts remain editable while waiting for the timeline. Sending requires confirmed data.
 
-An approval decision immediately hides the pending notice. Confirmed archive removes the row and leaves the active page. Follow-ups clear the submitted draft and echo a temporary message without queue actions. On failure restore the affected approval or thread, and restore the submitted text and references only when the draft is still empty. A late acknowledgment preserves subsequent typing.
+If the Hub is unreachable while the device is online, retain cached conversations, project lists and editable drafts in Coasting. Keep submissions and read receipts paused while the displayed data is unconfirmed. Restore the live view in place when reads recover. Rejected credentials open pairing.
+
+An approval decision immediately hides the pending notice. Confirmed archive removes an idle row and leaves the active page. A busy thread stays mounted until the Hub accepts the archive. Follow-ups clear the submitted draft and echo a temporary message without queue actions. On failure restore the affected approval or thread, and restore the submitted text and references only when the draft is still empty. A late acknowledgment preserves subsequent typing.
 
 ## Immutable media
 

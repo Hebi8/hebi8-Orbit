@@ -1476,6 +1476,10 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
 			return
 		}
+		if strings.HasPrefix(reqPath, "assets/") {
+			http.NotFound(w, r)
+			return
+		}
 		reqPath = "index.html"
 	}
 

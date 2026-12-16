@@ -34,7 +34,9 @@ export function previewApproval(qc: QueryClient, approval: ApprovalView, optionI
   // Roll back just this decision. Another decision or an authoritative WS event
   // may already have changed the same list while the HTTP request was in flight.
   return () => {
-    const current = qc.getQueryData<DisplayTimeline>(key)?.approvals.find((a) => a.approvalId === approvalId);
+    const current = qc.getQueryData<DisplayTimeline>(key)?.approvals.find((a) => a.approvalId === approvalId)
+      ?? qc.getQueriesData<DisplayApproval[]>({ queryKey: ['approvals'] })
+        .flatMap(([, list]) => list ?? []).find((a) => a.approvalId === approvalId);
     if (current && current.state !== 'decided' && current.state !== 'pending') return;
     patchApproval(qc, taskId, approvalId, (a) => a.state === 'decided' ? approval : a);
     if (item) qc.setQueryData<BootstrapResponse>(['bootstrap'], (latest) => {

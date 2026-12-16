@@ -1,15 +1,18 @@
 // Public, content-addressed shell files only. Authenticated data stays with the application.
 const SHELL_CACHE = 'orbit-shell-v1';
 const UPDATE_MESSAGE = 'ORBIT_SHELL_UPDATED';
+const RETIRED_ASSETS = '/.orbit-retired-assets';
+const reported = new Map();
 let refreshing;
 
 function isPreviewURL(url) {
   return url.searchParams.getAll('preview').includes('1');
 }
 
-function shellAssets(html) {
+function shellAssets(html, entriesOnly = false) {
   const urls = new Set();
   for (const tag of html.matchAll(/<(script|link)\b[^>]*>/gi)) {
+    if (entriesOnly && tag[1].toLowerCase() === 'link' && !/\srel\s*=\s*["']stylesheet["']/i.test(tag[0])) continue;
     const attr = tag[1].toLowerCase() === 'script' ? /\ssrc\s*=\s*["']([^"']+)["']/i : /\shref\s*=\s*["']([^"']+)["']/i;
     const value = tag[0].match(attr)?.[1];
     if (!value) continue;
@@ -22,9 +25,45 @@ function shellAssets(html) {
 }
 
 function isAsset(response) {
-  // A missing hash on a newer Hub can return the SPA fallback with status 200.
+  // Older Hubs can still return the document for a missing hash.
   return response.status === 200 && !response.headers.get('Content-Type')?.includes('text/html');
 }
+
+function entryPaths(html) {
+  return [...shellAssets(html, true)].map((url) => new URL(url).pathname).sort();
+}
+
+async function workbenchWindows() {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  return windows.filter((client) => !isPreviewURL(new URL(client.url)));
+}
+
+async function checkShell(source, paths) {
+  const cache = await caches.open(SHELL_CACHE);
+  const shell = await cache.match('/');
+  if (!shell) return;
+  const assets = entryPaths(await shell.text());
+  const version = JSON.stringify(assets);
+  reported.set(source.id, JSON.stringify(paths.sort()));
+  if (reported.get(source.id) !== version) {
+    source.postMessage({ type: UPDATE_MESSAGE, assets });
+    return;
+  }
+  const retired = await cache.match(RETIRED_ASSETS);
+  if (!retired) return;
+  const pending = await retired.json();
+  if (pending.version !== version) return;
+  // Unknown windows may still be loading the old entry or using its lazy imports.
+  const windows = await workbenchWindows();
+  if (windows.some((client) => reported.get(client.id) !== version)) return;
+  await Promise.all(pending.urls.map((url) => cache.delete(url)));
+  await cache.delete(RETIRED_ASSETS);
+}
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type !== 'ORBIT_SHELL_CHECK' || !event.source || isPreviewURL(new URL(event.source.url))) return;
+  event.waitUntil(checkShell(event.source, event.data.assets));
+});
 
 async function publishShell(cache, response, previous, openingClientId) {
   if (response.status !== 200) return;
@@ -38,19 +77,19 @@ async function publishShell(cache, response, previous, openingClientId) {
     if (!isAsset(asset)) throw new Error('Shell asset unavailable');
     await cache.put(url, asset);
   }));
+  // Capture candidates before the new window can request any lazy chunks.
+  const retired = previous && (await cache.keys()).map(({ url }) => url).filter((url) =>
+    new URL(url).pathname.startsWith('/assets/') && !assets.has(url));
   // Commit the entry point last. Failed or interrupted transfers leave the old shell usable.
   await cache.put('/', response);
   if (!previous) return;
-  // Fast revalidation can finish while matchAll still sees only the outgoing
-  // document. Wait for the new window before retiring its assets and notifying it.
+  const entries = entryPaths(html);
+  await cache.put(RETIRED_ASSETS, Response.json({ version: JSON.stringify(entries), urls: retired }));
+  // The new document may not have installed its listener yet. Its own check
+  // will compare the entry assets again once the application has started.
   if (openingClientId) await self.clients.get(openingClientId);
-  const keys = await cache.keys();
-  await Promise.all(keys.filter(({ url }) =>
-    new URL(url).pathname.startsWith('/assets/') && !assets.has(url),
-  ).map((request) => cache.delete(request)));
-  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  for (const client of windows) {
-    if (!isPreviewURL(new URL(client.url))) client.postMessage({ type: UPDATE_MESSAGE });
+  for (const client of await workbenchWindows()) {
+    client.postMessage({ type: UPDATE_MESSAGE, assets: entries });
   }
 }
 

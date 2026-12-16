@@ -47,7 +47,7 @@
    - Codex bridge `@agentclientprotocol/codex-acp@2.16.0`
    - 装进 Orbit 自管目录 `<dataDir>/acp-adapters`（`npm install --prefix`），不做全局 `npm -g` 污染，一律直调 `exec` 不经 shell。
 
-The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Runner uses the local CLI if the managed bridge has no bundled version or the local version is at least as new. It caches the version by executable identity. Probes include effort variants from `models.availableModels` across models, preserving the default model's effort ordering and selection.
+The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Runner uses the local CLI if the managed bridge has no bundled version or the local version is at least as new. It caches the version by executable identity. The managed npm directory comes last on the shell PATH. Bridge discovery still checks its explicit managed path before searching PATH. Probes include effort variants from `models.availableModels` across models. The Runner applies the model before any effort setting so the bridge can advertise its model-specific options.
 
 ---
 

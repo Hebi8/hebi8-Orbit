@@ -96,11 +96,15 @@ func TestHubCompressionAndAssetCaching(t *testing.T) {
 			t.Fatalf("invalid immutable asset %s: %v", path, w.Header())
 		}
 	}
-	for _, path := range []string{"/", "/index.html", "/deep/link", "/assets/missing.js"} {
+	for _, path := range []string{"/", "/index.html", "/deep/link"} {
 		w := transportRequest(s, "GET", path, "")
 		if string(decodedResponse(t, w)) != "<html>orbit</html>" || w.Header().Get("Cache-Control") != "no-cache" {
 			t.Fatalf("invalid index at %s: %v", path, w.Header())
 		}
+	}
+	missing := transportRequest(s, "GET", "/assets/nonexistent.js", "")
+	if missing.Code != http.StatusNotFound || strings.Contains(missing.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("missing asset received the SPA: %d %v", missing.Code, missing.Header())
 	}
 	const data = "immutable bytes"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))

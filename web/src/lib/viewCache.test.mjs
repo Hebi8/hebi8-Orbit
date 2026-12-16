@@ -81,13 +81,19 @@ test('persists display prose only and ignores temporary optimistic entries', () 
   qc.setQueryData(['attempt-raw', 'turn'], [
     { seq: 76, kind: 'acp.thought_batch', payload: { text: 'thought' } },
     { seq: 77, kind: 'acp.tool_call', payload: { text: 'tool' } },
-    { seq: 78, kind: 'acp.message_batch', payload: { text: 'reply', other: 'omitted' } },
+    { seq: 78, attemptId: 'turn', kind: 'acp.message_batch', payload: { text: 'reply', other: 'omitted' } },
   ]);
   saveTimeline(tl, qc);
   saveTimeline({ ...tl, pendingInputs: [{ inputId: 'optimistic-1' }] });
   saveTimeline({ ...tl, approvals: [{ state: 'decided' }] });
-  expect(readTimeline('t-0').events.slice(-2)).toEqual([{ seq: 74 }, { seq: 78, kind: 'acp.message_batch', payload: { text: 'reply' } }]);
+  expect(readTimeline('t-0').events.slice(-2)).toEqual([{ seq: 74 }, { seq: 78, attemptId: 'turn', kind: 'acp.message_batch', payload: { text: 'reply' } }]);
   expect(readTimeline('t-0').events).toHaveLength(60);
+  qc.removeQueries({ queryKey: ['attempt-raw', 'turn'] });
+  saveTimeline(tl, qc);
+  expect(readTimeline('t-0').events.at(-1).payload.text).toBe('reply');
+  qc.setQueryData(['attempt-raw', 'turn'], []);
+  saveTimeline(tl, qc);
+  expect(readTimeline('t-0').events.at(-1).seq).toBe(74);
   qc.clear();
 });
 

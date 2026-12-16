@@ -63,7 +63,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   qc.clear();
   host.remove();
-  for (const id of ['new-thread', 'context', 'mapping', 'hebi8', 'spacing']) composerDrafts.clear(id);
+  for (const id of ['new-thread', 'context', 'mapping', 'hebi8', 'spacing', 'lunar', 'reviewer']) composerDrafts.clear(id);
   localStorage.clear();
   vi.restoreAllMocks();
   Object.assign(api, realApi);
@@ -251,8 +251,9 @@ test.each(['success', 'failure', 'consumed'])('approval hides immediately and re
   }
 });
 
-test('archive removes the active row and inbox before HTTP, then restores the original position on error', async () => {
-  window.history.replaceState(null, '', '/#/t/tides');
+test('archive removes the selected idle row and inbox before HTTP, then restores the original position on error', async () => {
+  window.history.replaceState(null, '', '/#/t/export');
+  boot.openInboxItems = [{ ...boot.openInboxItems[0], taskId: 'export', category: 'task_blocked' }];
   const project = ['project-tasks', 'atlas'];
   const all = ['all-tasks', 'visible'];
   const tasks = await api.listProjectTasks('atlas');
@@ -260,21 +261,21 @@ test('archive removes the active row and inbox before HTTP, then restores the or
   qc.setQueryData(project, tasks);
   qc.setQueryData(all, allTasks);
   const post = delay('archiveTask');
-  await draw(h(Sidebar, { boot, route: { name: 'session', taskId: 'tides' } }));
+  await draw(h(Sidebar, { boot, route: { name: 'session', taskId: 'export' } }));
   const button = () => get('.th.on')?.parentElement.querySelector('.th-arch-btn');
   await click(button());
   expect(post.spy).not.toHaveBeenCalled();
   await click(button());
   await tick();
-  expect(post.spy).toHaveBeenCalledWith('tides');
+  expect(post.spy).toHaveBeenCalledWith('export');
   expect(location.hash).toBe('#/p/atlas');
   expect(button()).toBeUndefined();
-  for (const key of [project, all]) expect(qc.getQueryData(key).some((t) => t.taskId === 'tides')).toBe(false);
-  expect(qc.getQueryData(['bootstrap']).activeTasks.some((t) => t.taskId === 'tides')).toBe(false);
+  for (const key of [project, all]) expect(qc.getQueryData(key).some((t) => t.taskId === 'export')).toBe(false);
+  expect(qc.getQueryData(['bootstrap']).activeTasks.some((t) => t.taskId === 'export')).toBe(false);
   expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
   post.reject(new Error('active'));
   await tick();
-  expect(location.hash).toBe('#/t/tides');
+  expect(location.hash).toBe('#/t/export');
   expect(qc.getQueryData(project)).toEqual(tasks);
   expect(qc.getQueryData(all)).toEqual(allTasks);
   expect(qc.getQueryData(['bootstrap'])).toEqual(boot);
@@ -424,4 +425,136 @@ test('Hebi8 sends the selected Codex model and persistent effort using the adver
   expect(post.spy).toHaveBeenCalledWith('hebi8', expect.objectContaining({
     adapter: 'codex', config: expect.objectContaining({ model: 'gpt-6.3-astra', thought_level: 'persistent' }),
   }));
+});
+
+test('a busy thread stays mounted while a normal archive request is rejected', async () => {
+  window.history.replaceState(null, '', '/#/t/tides');
+  const project = ['project-tasks', 'atlas'];
+  const tasks = await api.listProjectTasks('atlas');
+  qc.setQueryData(project, tasks);
+  const post = delay('archiveTask');
+  await draw(h(Sidebar, { boot, route: { name: 'session', taskId: 'tides' } }));
+  const row = get('.th.on');
+  await click(row.parentElement.querySelector('.th-arch-btn'));
+  await click(row.parentElement.querySelector('.th-arch-btn'));
+  await tick();
+  expect(post.spy).toHaveBeenCalledWith('tides');
+  expect(location.hash).toBe('#/t/tides');
+  expect(qc.getQueryData(project)).toEqual(tasks);
+  expect(qc.getQueryData(['bootstrap'])).toEqual(boot);
+  post.reject(new Error('ERR_TASK_ACTIVE'));
+  await tick();
+  expect(get('.th.on')).toBe(row);
+  expect(location.hash).toBe('#/t/tides');
+  expect(store.getState().toast.tone).toBe('err');
+});
+
+test('a consumed approval stays out of the inbox after timeline eviction and a late HTTP error', async () => {
+  const { previewApproval, patchApproval } = await import('../src/lib/approvalCache');
+  const tl = await api.getTaskTimeline('tides');
+  const approval = tl.approvals[0];
+  qc.setQueryData(timelineKey('tides'), tl);
+  qc.setQueryData(['approvals', 'recent'], tl.approvals);
+  const rollback = previewApproval(qc, approval, 'allow');
+  qc.removeQueries({ queryKey: timelineKey('tides') });
+  patchApproval(qc, 'tides', approval.approvalId, (a) => ({ ...a, state: 'consumed_allowed' }));
+  rollback();
+  expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
+  expect(qc.getQueryData(['approvals', 'recent'])[0].state).toBe('consumed_allowed');
+});
+
+test('Hebi8 empty starters stay disabled until main and timeline are confirmed', async () => {
+  const main = await api.getHebi8Main();
+  const tl = { ...await api.getTaskTimeline('hebi8'), attempts: [] };
+  saveHebi8Main(main);
+  saveTimeline(tl);
+  const a = delay('getHebi8Main');
+  const b = delay('getTaskTimeline');
+  await draw(h(PAPage, { boot }));
+  expect(get('.starter-btn').disabled).toBe(true);
+  b.resolve(tl);
+  await tick();
+  expect(get('.starter-btn').disabled).toBe(true);
+  a.resolve(main);
+  await tick();
+  expect(get('.starter-btn').disabled).toBe(false);
+});
+
+test('unreachable timelines keep both parent and child drafts read-only for sends until focus retry', async () => {
+  const parent = await api.getTaskTimeline('lunar');
+  const child = await api.getTaskTimeline('reviewer');
+  saveTimeline(parent);
+  saveTimeline(child);
+  const read = vi.spyOn(api, 'getTaskTimeline').mockRejectedValue(new TypeError('Failed to fetch'));
+  const post = vi.spyOn(api, 'followup');
+  await draw(h(SessionPage, { boot, taskId: 'lunar', childId: 'reviewer' }));
+  await tick(2000);
+  expect(get('.topbar-title').textContent).toBe(parent.task.title);
+  expect(get('.sub-switcher-ttl').textContent).toBe(child.task.title);
+  expect(qc.getQueryData(timelineKey('lunar'))).toBeUndefined();
+  expect(qc.getQueryData(timelineKey('reviewer'))).toBeUndefined();
+  expect(store.getState().seenTasks.lunar).toBeUndefined();
+  expect(store.getState().seenTasks.reviewer).toBeUndefined();
+  expect(host.querySelectorAll('textarea')).toHaveLength(2);
+  for (const el of host.querySelectorAll('textarea')) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'Retain this draft');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+  }
+  expect(post).not.toHaveBeenCalled();
+  expect([...host.querySelectorAll('.send-icon-btn')].every((el) => el.disabled)).toBe(true);
+  read.mockImplementation(async (id) => id === 'lunar' ? parent : child);
+  await act(async () => document.dispatchEvent(new Event('visibilitychange', { bubbles: true })));
+  await tick();
+  expect(qc.getQueryData(timelineKey('lunar')).task.taskId).toBe('lunar');
+  expect(qc.getQueryData(timelineKey('reviewer')).task.taskId).toBe('reviewer');
+  expect([...host.querySelectorAll('textarea')].map((el) => el.value)).toEqual(['Retain this draft', 'Retain this draft']);
+  expect(store.getState().seenTasks.lunar).toBeDefined();
+  expect(store.getState().seenTasks.reviewer).toBeDefined();
+});
+
+test('a saved active project remains readable after errors and never fills the archived scope', async () => {
+  const tasks = await api.listProjectTasks('orbit');
+  saveProjectTasks('orbit', tasks);
+  const read = vi.spyOn(api, 'listProjectTasks').mockRejectedValue(new TypeError('Failed to fetch'));
+  function Project() {
+    const active = useProjectTasks('orbit');
+    const archived = useProjectTasks('orbit', true, 'only');
+    return [active.data?.length, active.isPlaceholderData, active.isLoadingError, archived.data?.length ?? 'none'].join('/');
+  }
+  await draw(h(Project));
+  await tick(2000);
+  expect(host.textContent).toBe(tasks.length + '/true/false/none');
+  read.mockImplementation(async (_project, scope) => scope === 'only' ? [] : tasks.slice(0, 1));
+  await tick(15_000);
+  expect(host.textContent).toBe('1/false/false/none');
+});
+
+test('a saved session preserves source reading and board drafts but cannot mutate either until confirmed', async () => {
+  const tl = await api.getTaskTimeline('lunar');
+  store.setState({ rightCardOpen: true });
+  saveTimeline(tl);
+  const post = vi.spyOn(api, 'postBoardMessage');
+  const read = delay('getTaskTimeline');
+  await draw(h(SessionPage, { boot, taskId: 'lunar' }));
+  expect(host.textContent).toContain(tl.sources[0].label);
+  expect(get('.fsec-add-btn')).toBeNull();
+  expect(get('[aria-label^="移除 "]')).toBeNull();
+  await act(async () => store.getState().setBoardOpen(true));
+  const field = get('.bcomp input');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'Wait for confirmation');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+  expect(post).not.toHaveBeenCalled();
+  expect(get('.bcomp .send').disabled).toBe(true);
+  read.resolve(tl);
+  await tick();
+  expect(get('.bcomp input').value).toBe('Wait for confirmation');
+  expect(get('.bcomp .send').disabled).toBe(false);
+  await act(async () => store.getState().setBoardOpen(false));
+  expect(get('.fsec-add-btn')).not.toBeNull();
 });

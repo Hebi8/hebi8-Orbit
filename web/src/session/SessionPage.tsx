@@ -1023,6 +1023,7 @@ export function SessionPage({
               {boardOpen ? (
                 <BoardPanel
                   taskId={taskId}
+                  displayOnly={tlq.isPlaceholderData}
                   parentTaskTitle={task.title}
                   board={boardQ.data}
                   fallbackMembers={members}
@@ -1043,6 +1044,7 @@ export function SessionPage({
               ) : (
                 <RightCard
                   tl={tl}
+                  displayOnly={tlq.isPlaceholderData}
                   project={project}
                   machines={boot.machines}
                   board={boardQ.data}

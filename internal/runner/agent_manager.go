@@ -880,22 +880,16 @@ func (m *AgentManager) findInPATH(name string) string {
 	if name == "" {
 		return ""
 	}
-	var managedCLI string
 	for _, dir := range filepath.SplitList(m.mergedPATH) {
 		if dir == "" {
 			continue
 		}
 		cand := filepath.Join(dir, name)
 		if isExecutableFile(cand) {
-			// npm also links the bundled CLI into the managed .bin at the front of PATH.
-			if name == "codex" && dir == filepath.Join(m.cfg.DataDir, "acp-adapters", "node_modules", ".bin") {
-				managedCLI = cand
-				continue
-			}
 			return cand
 		}
 	}
-	return managedCLI
+	return ""
 }
 
 func (m *AgentManager) bundledCodexVersion(binPath string) string {
@@ -1170,9 +1164,13 @@ func isExecutableFile(p string) bool {
 
 func resolveLoginShellPATH(dataDir, orbitBinDir string) string {
 	parts := []string{}
+	managed := ""
+	if dataDir != "" {
+		managed = filepath.Join(dataDir, "acp-adapters", "node_modules", ".bin")
+	}
 	add := func(dir string) {
 		dir = strings.TrimSpace(dir)
-		if dir == "" || slices.Contains(parts, dir) {
+		if dir == "" || dir == managed || slices.Contains(parts, dir) {
 			return
 		}
 		parts = append(parts, dir)
@@ -1180,9 +1178,6 @@ func resolveLoginShellPATH(dataDir, orbitBinDir string) string {
 
 	if orbitBinDir != "" {
 		add(orbitBinDir)
-	}
-	if dataDir != "" {
-		add(filepath.Join(dataDir, "acp-adapters", "node_modules", ".bin"))
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		add(filepath.Join(home, ".local", "bin"))
@@ -1217,6 +1212,10 @@ func resolveLoginShellPATH(dataDir, orbitBinDir string) string {
 
 	for _, seg := range filepath.SplitList(os.Getenv("PATH")) {
 		add(seg)
+	}
+	// Resolve bridges explicitly, but let shell commands find the user's own CLIs first.
+	if managed != "" {
+		parts = append(parts, managed)
 	}
 	return strings.Join(parts, string(os.PathListSeparator))
 }

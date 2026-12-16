@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type {
   BootstrapResponse, BusBackplaneResponse, ChildTaskView, Hebi8MainResponse, ListChildrenResponse,
   MachineView, ProjectView, TaskSummary,
@@ -10,7 +10,7 @@ import {
 } from '../lib/api';
 import { isPreview, workspaceKey } from '../preview/mode';
 import {
-  readHebi8Main, readProjectTasks, readTimeline, saveHebi8Main, saveProjectTasks, watchTimeline,
+  readHebi8Main, readProjectTasks, readTimeline, saveHebi8Main, saveProjectTasks, snapshotWriter, watchTimeline,
 } from '../lib/viewCache';
 import { pipelineMark } from '../lib/bus';
 import {
@@ -23,8 +23,33 @@ import { resolveClientLocalMachineId } from '../lib/ide';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export const BUS_KEY = workspaceKey('bus');
-// A saved bootstrap snapshot can paint the shell but cannot authorize telemetry.
-export const BusReady = createContext(true);
+// Only a live bootstrap authorizes writes, seen watermarks and telemetry.
+export const WorkspaceReady = createContext(true);
+
+function unauthorized(error: unknown) {
+  return error instanceof ApiError && error.status === 401;
+}
+
+function snapshotOptions<T>(read: () => T | undefined) {
+  const recovering = ({ state }: Query<T>) =>
+    state.status === 'error' && !unauthorized(state.error) && (state.data !== undefined || read() !== undefined);
+  return {
+    placeholderData: read,
+    retry: (count: number, error: Error) => count < 1 && !unauthorized(error),
+    refetchOnWindowFocus: recovering,
+    refetchInterval: (query: Query<T>): number | false => recovering(query) ? 15_000 : false,
+  };
+}
+
+// TanStack drops placeholderData after a failed fetch. Keep the saved view
+// outside the QueryClient so it never acquires an authenticated cursor or freshness.
+function displayQuery<T>(query: UseQueryResult<T>, read: () => T | undefined, ready = true) {
+  if ((ready && !query.isError) || unauthorized(query.error)) return query;
+  const data = query.data ?? read();
+  if (data === undefined) return query;
+  return { ...query, data, isPlaceholderData: true, isLoadingError: false };
+}
+
 export function busScope(boot: BootstrapResponse) {
   return [BUS_KEY, boot.setup?.discoveryId || boot.workspaceName, boot.setup?.hubOrigin] as const;
 }
@@ -41,7 +66,7 @@ export function usePageVisible() {
 // Hidden observers go inactive. Enabling a stale observer reconciles exactly once on return.
 export function useBusQuery<T>(key: readonly unknown[], read: () => Promise<T>, active: boolean, interval: number | false = 30_000) {
   const visible = usePageVisible();
-  const ready = useContext(BusReady);
+  const ready = useContext(WorkspaceReady);
   return useQuery({
     queryKey: key, queryFn: read, enabled: ready && active && visible, staleTime: 0, retry: false,
     refetchInterval: ready && active && visible && interval, refetchOnWindowFocus: false, refetchOnReconnect: false,
@@ -81,7 +106,7 @@ function backplaneKey(boot: BootstrapResponse, includeSettled: boolean) {
 
 export function useBusBackplane(boot: BootstrapResponse, active: boolean, fast: boolean, includeSettled = false) {
   const qc = useQueryClient();
-  const ready = useContext(BusReady);
+  const ready = useContext(WorkspaceReady);
   const { key, options } = backplaneKey(boot, includeSettled);
   const query = useBusQuery(key, async () => {
     const next = await api.getBusBackplane(options);
@@ -113,7 +138,7 @@ export function usePipelineMark(boot: BootstrapResponse, active = false) {
   return pipelineMark(query.data?.counts);
 }
 
-export function useBootstrap(enabled = true) {
+export function useBootstrap(enabled = true, onAuthRestored?: () => void) {
   const attemptedHandoff = useRef(false);
   const restoreDesktopAuth = async () => {
     if (attemptedHandoff.current || !hasDesktopBridge()) return false;
@@ -124,29 +149,30 @@ export function useBootstrap(enabled = true) {
       setStoredClientToken(clientToken);
       setStoredDevToken('');
       if (machineId) useWorkbenchStore.getState().setLocalMachineId(machineId);
+      onAuthRestored?.();
       return true;
     } catch {
       // The Hub may allow a direct local connection or require manual pairing.
       return false;
     }
   };
-  return useQuery({
+  const snapshot = useCallback(() => enabled ? readBootSnapshot() : undefined, [enabled]);
+  const query = useQuery({
     queryKey: ['bootstrap'],
     enabled,
     staleTime: 10_000,
-    placeholderData: enabled ? readBootSnapshot : undefined,
-    retry: (count, error) => count < 1 && !(error instanceof ApiError && error.status === 401),
+    ...snapshotOptions(snapshot),
     queryFn: async () => {
       if (isPreview) return api.bootstrap();
       if (!getStoredClientToken() && !getStoredDevToken()) await restoreDesktopAuth();
-      const boot = await api.bootstrap().catch(async (error) => {
-        if (!(error instanceof ApiError && error.status === 401) || !await restoreDesktopAuth()) throw error;
-        return api.bootstrap();
+      const load = () => api.bootstrap().then(snapshotWriter<BootstrapResponse>(saveBootSnapshot));
+      return load().catch(async (error) => {
+        if (!unauthorized(error) || !await restoreDesktopAuth()) throw error;
+        return load();
       });
-      saveBootSnapshot(boot);
-      return boot;
     },
   });
+  return displayQuery(query, snapshot);
 }
 
 export function useMachines(enabled = true, refetchInterval: number | false = false) {
@@ -303,10 +329,8 @@ export function useGlobalArtifacts(enabled = true) {
   });
 }
 
-async function loadProjectTasks(projectId: string) {
-  const tasks = await api.listProjectTasks(projectId);
-  saveProjectTasks(projectId, tasks);
-  return tasks;
+function loadProjectTasks(projectId: string) {
+  return api.listProjectTasks(projectId).then(snapshotWriter<TaskSummary[]>((tasks) => saveProjectTasks(projectId, tasks)));
 }
 
 export function useProjectTasks(
@@ -315,13 +339,16 @@ export function useProjectTasks(
   archived: 'active' | 'only' | 'all' = 'active',
 ) {
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
-  return useQuery({
+  const snapshot = useCallback(() => enabled && projectId && archived === 'active' ? readProjectTasks()[projectId] : undefined,
+    [enabled, projectId, archived]);
+  const query = useQuery({
     queryKey: archived === 'active' ? ['project-tasks', projectId] : ['project-tasks', projectId, archived],
     queryFn: () => archived === 'active' ? loadProjectTasks(projectId!) : api.listProjectTasks(projectId!, archived),
     enabled: !!projectId && enabled,
     staleTime: wsStatus === 'live' ? 30_000 : 10_000,
-    placeholderData: () => enabled && projectId && archived === 'active' ? readProjectTasks()[projectId] : undefined,
+    ...snapshotOptions(snapshot),
   });
+  return displayQuery(query, snapshot);
 }
 
 export function useMachineSSHCandidates(machine?: MachineView | null, enabled = true) {
@@ -391,12 +418,12 @@ export function useManyProjectTasks(projects: ProjectView[], enabled = true) {
       queryFn: () => loadProjectTasks(p.projectId),
       enabled,
       staleTime: wsStatus === 'live' ? 30_000 : 10_000,
-      placeholderData: snapshots[p.projectId],
+      ...snapshotOptions(() => snapshots[p.projectId]),
     })),
   });
   const byProject: Record<string, TaskSummary[]> = {};
   projects.forEach((p, i) => {
-    byProject[p.projectId] = results[i]?.data ?? [];
+    byProject[p.projectId] = displayQuery(results[i], () => snapshots[p.projectId]).data ?? [];
   });
   return byProject;
 }
@@ -427,17 +454,32 @@ export function prefetchTimeline(qc: QueryClient, taskId: string) {
 
 export function useTimeline(taskId: string | undefined, remember = true) {
   const qc = useQueryClient();
+  const ready = useContext(WorkspaceReady);
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
-  const query = useQuery({
+  const snapshot = useCallback(() => taskId ? readTimeline(taskId) : undefined, [taskId]);
+  const query = displayQuery(useQuery({
     queryKey: ['task-timeline', taskId],
     queryFn: () => api.getTaskTimeline(taskId!),
-    placeholderData: useCallback(() => taskId ? readTimeline(taskId) : undefined, [taskId]),
+    ...snapshotOptions(snapshot),
     staleTime: wsStatus === 'live' ? 30_000 : 0,
     enabled: !!taskId,
-  });
+  }), snapshot, ready);
+  const wasPlaceholder = useRef(false);
   // Only actual views promote an entry in the LRU, never a hover prefetch.
   useEffect(() => {
-    if (remember && query.data && !query.isPlaceholderData) return watchTimeline(qc, query.data);
+    if (!remember) return;
+    const recovering = wasPlaceholder.current;
+    wasPlaceholder.current = query.isPlaceholderData;
+    if (!query.data || query.isPlaceholderData) return;
+    if (recovering) {
+      // These turns stayed mounted throughout the outage, so refetchOnMount won't run.
+      const attempts = new Set(query.data.attempts.map((a) => a.attemptId));
+      void qc.refetchQueries({
+        queryKey: ['attempt-raw'], type: 'active',
+        predicate: (q) => q.state.status === 'error' && attempts.has(String(q.queryKey[1])),
+      });
+    }
+    return watchTimeline(qc, query.data);
   }, [qc, query.data, query.isPlaceholderData, remember]);
   return query;
 }
@@ -511,10 +553,8 @@ export function usePAThread(threadId: string | undefined) {
   });
 }
 
-async function loadHebi8Main() {
-  const main = await api.getHebi8Main();
-  saveHebi8Main(main);
-  return main;
+function loadHebi8Main() {
+  return api.getHebi8Main().then(snapshotWriter(saveHebi8Main));
 }
 
 export function cachedHebi8Task(qc: QueryClient) {
@@ -529,14 +569,17 @@ export function prefetchHebi8(qc: QueryClient) {
 }
 
 export function useHebi8Main(enabled = true) {
+  const ready = useContext(WorkspaceReady);
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
-  return useQuery({
+  const snapshot = useCallback(() => enabled ? readHebi8Main() : undefined, [enabled]);
+  const query = useQuery({
     queryKey: ['hebi8-main'],
     queryFn: loadHebi8Main,
     enabled,
-    placeholderData: enabled ? readHebi8Main : undefined,
+    ...snapshotOptions(snapshot),
     staleTime: wsStatus === 'live' ? 30_000 : 0,
   });
+  return displayQuery(query, snapshot, ready);
 }
 
 export function useHebi8Line(enabled = true) {

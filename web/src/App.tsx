@@ -13,7 +13,7 @@ import { TrymentClock } from './components/TrymentClock';
 import { useCoordinatedDesktopUpdate } from './hooks/useCoordinatedDesktopUpdate';
 import { useCurfew } from './hooks/useCurfew';
 import { useHubLatency } from './hooks/useHubLatency';
-import { BusReady, useBootstrap } from './hooks/queries';
+import { WorkspaceReady, useBootstrap } from './hooks/queries';
 import { useRealtimeSync } from './hooks/useRealtimeSync';
 import {
   ApiError,
@@ -22,6 +22,7 @@ import {
   hasDesktopBridge,
   isDesktopShell,
   openDesktopSetup,
+  saveBootSnapshot,
   setStoredClientToken,
   setStoredDevToken,
 } from './lib/api';
@@ -418,8 +419,24 @@ export function App() {
   const [addProjectOpen, setAddProjectOpen] = useState(false);
 
   const isPublicRoute = route.name === 'auth' || route.name === 'join';
-  const bootQ = useBootstrap(!isPublicRoute);
-  const unauthorized = bootQ.error instanceof ApiError && bootQ.error.status === 401;
+  const [readDenied, setReadDenied] = useState<ApiError>();
+  const bootQ = useBootstrap(!isPublicRoute && !readDenied, () => setReadDenied(undefined));
+  const unauthorized = !!readDenied || (bootQ.error instanceof ApiError && bootQ.error.status === 401);
+  // Parallel session reads can reject the credential before bootstrap finishes.
+  useEffect(() => qc.getQueryCache().subscribe((event) => {
+    if (event.type !== 'updated' || event.action.type !== 'error') return;
+    const error = event.action.error;
+    if (error instanceof ApiError && error.status === 401 &&
+        ['hebi8-main', 'task-timeline', 'project-tasks'].includes(String(event.query.queryKey[0]))) {
+      // Bootstrap owns the desktop's one-shot credential renewal.
+      void qc.cancelQueries({ predicate: (q) => q.queryKey[0] !== 'bootstrap' });
+      saveBootSnapshot(null);
+      setReadDenied(error);
+    }
+  }), [qc]);
+  useEffect(() => {
+    if (bootQ.failureCount > 0 && bootQ.isPlaceholderData) useWorkbenchStore.getState().setWSStatus('reconnecting');
+  }, [bootQ.failureCount, bootQ.isPlaceholderData]);
   const confirmedBoot = isPublicRoute || bootQ.isPlaceholderData || unauthorized ? undefined : bootQ.data;
   useRealtimeSync(confirmedBoot?.snapshotSeq);
   useDesktopDownloads();
@@ -461,7 +478,10 @@ export function App() {
   }
 
   if (!boot || unauthorized) {
-    if (bootQ.isError) return <BootError error={bootQ.error} onRetry={() => void bootQ.refetch()} />;
+    if (readDenied || bootQ.isError) return <BootError error={readDenied ?? bootQ.error} onRetry={() => {
+      setReadDenied(undefined);
+      void bootQ.refetch();
+    }} />;
     return <div className="empty" style={{ marginTop: '30vh' }}>连接中…</div>;
   }
 
@@ -548,7 +568,7 @@ export function App() {
     : '';
 
   return (
-    <BusReady.Provider value={!!confirmedBoot}>
+    <WorkspaceReady.Provider value={!!confirmedBoot}>
       <div className={`app ${collapsed ? 'side-collapsed' : ''}`}>
         <Sidebar boot={boot} route={route} onAddProject={() => setAddProjectOpen(true)} />
         <div className="app-stage">
@@ -652,6 +672,6 @@ export function App() {
         onClose={() => setAddProjectOpen(false)}
       />
       <Toast />
-    </BusReady.Provider>
+    </WorkspaceReady.Provider>
   );
 }

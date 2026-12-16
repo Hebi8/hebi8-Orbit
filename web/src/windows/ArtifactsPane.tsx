@@ -398,12 +398,13 @@ function RyugiInlinePreview({
   content,
   onOpenFull,
   opening,
+  readOnly,
 }: {
   content: RyugiArtifactContentResponse;
   onOpenFull: () => void;
   opening: boolean;
+  readOnly: boolean;
 }) {
-  const resting = useResting();
   const loc = content.locator.toLowerCase();
   const ct = content.contentType.toLowerCase();
 
@@ -451,7 +452,7 @@ function RyugiInlinePreview({
       </div>
       <div className="ryugi-preview-body">{body}</div>
       <div className="ryugi-preview-ft">
-        <button type="button" className="btn ghost sm" disabled={resting || opening} onClick={onOpenFull}>
+        <button type="button" className="btn ghost sm" disabled={readOnly || opening} onClick={onOpenFull}>
           {opening ? '正在启动画布…' : '打开完整可编辑画布'} <ArrowUpRight size={12} strokeWidth={1.7} />
         </button>
       </div>
@@ -467,6 +468,7 @@ function RyugiInlinePreview({
  */
 export function ArtifactsPane({
   taskId,
+  displayOnly = false,
   deliveryId,
   artifactId,
   artifacts,
@@ -475,6 +477,7 @@ export function ArtifactsPane({
   headerEnd,
 }: {
   taskId: string;
+  displayOnly?: boolean;
   deliveryId: string;
   artifactId?: string;
   artifacts: SessionArtifactItem[];
@@ -484,7 +487,7 @@ export function ArtifactsPane({
 }) {
   const qc = useQueryClient();
   const lastAutoSyncRef = useRef<number>(0);
-  const resting = useResting();
+  const resting = useResting() || displayOnly;
   const [addingNote, setAddingNote] = useState(false);
   const [noteBody, setNoteBody] = useState('');
   const [showRawHtml, setShowRawHtml] = useState(false);
@@ -723,6 +726,7 @@ export function ArtifactsPane({
               <RyugiInlinePreview
                 content={ryugiContentQ.data}
                 opening={openCanvas.isPending}
+                readOnly={resting}
                 onOpenFull={() => openCanvas.mutate(activeBinding.bindingId)}
               />
             )}

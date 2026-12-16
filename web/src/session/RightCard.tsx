@@ -121,6 +121,7 @@ function RightSection({
  */
 export function RightCard({
   tl,
+  displayOnly = false,
   project,
   machines,
   board,
@@ -131,6 +132,7 @@ export function RightCard({
   onSelectMember,
 }: {
   tl: TaskTimelineResponse;
+  displayOnly?: boolean;
   project?: ProjectView;
   machines: MachineView[];
   board?: TaskBoardResponse;
@@ -144,7 +146,7 @@ export function RightCard({
   const openReview = useWorkbenchStore((s) => s.openReview);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(readCollapsedMap);
-  const resting = useResting();
+  const readOnly = useResting() || displayOnly;
   const [adding, setAdding] = useState(false);
   const [kind, setKind] = useState<WritableSourceKind>('link');
   const [label, setLabel] = useState('');
@@ -351,7 +353,7 @@ export function RightCard({
         count={tl.sources.length > 0 ? tl.sources.length : undefined}
         collapsed={!!collapsedMap.workspace}
         onToggle={toggleSec}
-        action={!resting && (
+        action={!readOnly && (
           <button
             type="button"
             className="ib fsec-add-btn"
@@ -388,7 +390,7 @@ export function RightCard({
               <span className="ell grow">{s.label}</span>
             )}
             <SourceCopy source={s} />
-            {s.kind !== 'nmem' && !resting && (
+            {s.kind !== 'nmem' && !readOnly && (
               <button
                 type="button"
                 className="ib hov"
@@ -403,7 +405,7 @@ export function RightCard({
           </div>
         ))}
 
-        {!resting && adding ? (
+        {!readOnly && adding ? (
           <form
             className="srcform"
             onSubmit={(e) => {
@@ -446,7 +448,7 @@ export function RightCard({
             </div>
           </form>
         ) : (
-          !resting && tl.sources.length === 0 && (
+          !readOnly && tl.sources.length === 0 && (
             <button type="button" className="flink faint" onClick={() => setAdding(true)}>
               <Plus size={11.5} strokeWidth={1.6} /> 添加参考来源
             </button>

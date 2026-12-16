@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
@@ -11,13 +11,14 @@ import type {
   ProjectView,
   TaskSummary,
 } from '../generated/protocol';
-import { prefetchHebi8, prefetchTimeline, useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
+import { WorkspaceReady, prefetchHebi8, prefetchTimeline, useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import {
   SCRATCH_PROJECT_ID,
   childSessionMark,
   cleanMachineName,
   indexInboxByTask,
+  isTaskBusy,
   isVirtualProject,
   rootSessionMark,
   sessionMark,
@@ -198,7 +199,9 @@ function SidebarThreadItem({
   onConfirmArchive: () => void;
 }) {
   const resting = useResting();
+  const ready = useContext(WorkspaceReady);
   const qc = useQueryClient();
+  const canArchive = ready && !resting && qc.getQueryState(['project-tasks', task.projectId])?.status === 'success';
   const hasChildren = childCount > 0;
   // Conditional status bleed-through (v4 invariant):
   // Collapsed -> rollup children onto parent row; Expanded -> parent shows its own status only.
@@ -236,7 +239,7 @@ function SidebarThreadItem({
           <span className="tt">{taskTitle(task)}</span>
           <StatusMark mark={displayedMark} />
         </button>
-        {resting ? null : archiveArmed ? (
+        {!canArchive ? null : archiveArmed ? (
           <button
             type="button"
             className="th-arch-btn is-armed"
@@ -495,13 +498,16 @@ export function Sidebar({
 
   const handleArchiveTask = async (t: TaskSummary) => {
     setArmArchiveTaskId(null);
-    setArchiving((ids) => [...ids, t.taskId]);
-    const rollback = removeArchivedTask(qc, t);
     const previous = window.location.hash;
     const target = isVirtualProject(t.projectId) ? paths.home() : paths.project(t.projectId);
-    if (activeTaskId === t.taskId) navigate(target);
+    const rollback = isTaskBusy(t) ? undefined : removeArchivedTask(qc, t);
+    if (rollback) {
+      setArchiving((ids) => [...ids, t.taskId]);
+      if (activeTaskId === t.taskId) navigate(target);
+    }
     try {
       await api.archiveTask(t.taskId);
+      if (!rollback && activeTaskId === t.taskId && window.location.hash === previous) navigate(target);
       const remaining = qc.getQueryData<TaskSummary[]>(['project-tasks', t.projectId]);
       if (remaining) saveProjectTasks(t.projectId, remaining);
       invalidateTasks(t.projectId);
@@ -520,11 +526,11 @@ export function Sidebar({
         },
       });
     } catch (e) {
-      rollback();
-      if (activeTaskId === t.taskId && window.location.hash === target) navigate(previous);
+      rollback?.();
+      if (rollback && activeTaskId === t.taskId && window.location.hash === target) navigate(previous);
       toast(errMsg(e), 'err');
     } finally {
-      setArchiving((ids) => ids.filter((id) => id !== t.taskId));
+      if (rollback) setArchiving((ids) => ids.filter((id) => id !== t.taskId));
     }
   };
 

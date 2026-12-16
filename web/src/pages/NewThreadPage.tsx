@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -32,7 +32,7 @@ import {
   probeModes,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
-import { cachedHebi8Task } from '../hooks/queries';
+import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
@@ -111,6 +111,7 @@ export function NewThreadPage({
 }) {
   const qc = useQueryClient();
   const resting = useResting();
+  const ready = useContext(WorkspaceReady);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const projects = useMemo(
     () => boot.projects.filter((p) => !isVirtualProject(p.projectId) && !p.archived),
@@ -448,7 +449,7 @@ export function NewThreadPage({
   });
 
   const canSend =
-    !resting && !hasLegacy &&
+    ready && !resting && !hasLegacy &&
     !!text.trim() &&
     !submit.isPending &&
     (m !== 'project' || !!pid) &&

@@ -35,7 +35,7 @@ func codexTestManager(t *testing.T) (*AgentManager, string, string, string) {
 		}
 	}
 	m := NewAgentManager(AgentManagerConfig{DataDir: dir})
-	m.mergedPATH = strings.Join([]string{managed, local, "/bin", "/usr/bin"}, string(os.PathListSeparator))
+	m.mergedPATH = strings.Join([]string{local, "/bin", "/usr/bin", managed}, string(os.PathListSeparator))
 	return m, filepath.Join(local, "codex"), filepath.Join(managed, "codex-acp"), filepath.Join(bundle, "package.json")
 }
 
@@ -199,5 +199,73 @@ func TestLazyOrbitToolMatch(t *testing.T) {
 	}
 	if _, ok := match("", srv, good, acp.ToolKindOther); ok {
 		t.Fatal("matched Title without a structured Name")
+	}
+}
+
+func TestManagedBridgeLastInShellPATH(t *testing.T) {
+	m, cli, bridge, _ := codexTestManager(t)
+	managed, local := filepath.Dir(bridge), filepath.Dir(cli)
+	for _, p := range []string{cli, bridge, filepath.Join(managed, "codex"), filepath.Join(local, "codex-acp")} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("SHELL", filepath.Join(local, "no-login-shell"))
+	t.Setenv("PATH", strings.Join([]string{managed, local, "/bin"}, string(os.PathListSeparator)))
+	m.mergedPATH = resolveLoginShellPATH(m.cfg.DataDir, "")
+	parts := filepath.SplitList(m.mergedPATH)
+	if slices.Index(parts, managed) != len(parts)-1 || !slices.Contains(parts, local) {
+		t.Fatalf("managed npm binaries must follow user paths: %v", parts)
+	}
+	if bin, _, source, _ := m.resolveBridgeBinary(protocol.AdapterCodex, protocol.RunnerAgentConfig{}); bin != bridge || source != "managed" {
+		t.Fatalf("expected the managed bridge, got %q from %q", bin, source)
+	}
+}
+
+func TestApplyAndVerifyConfigSelectsModelBeforeEffort(t *testing.T) {
+	r := &Runner{}
+	for _, key := range []string{"effort", "thought_level", "reasoning_effort"} {
+		t.Run(key, func(t *testing.T) {
+			const model = "gpt-6.3-astra"
+			// Only the model change response advertises the model's effort option.
+			drv := &stubAdapterDriver{sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("model", acp.SessionConfigOptionCategoryModel, model, model),
+				makeSelectOpt("reasoning_effort", acp.SessionConfigOptionCategoryThoughtLevel, "high", "high", "persistent"),
+			}}
+			initial := []acp.SessionConfigOption{makeSelectOpt("model", acp.SessionConfigOptionCategoryModel, "default", "default", model)}
+			_, _, err := r.applyAndVerifyConfig(t.Context(), drv, "sid", map[string]string{"model": model, key: "persistent"}, initial, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := drv.setConfigCalls
+			if len(calls) != 2 || calls[0].id != "model" || calls[0].val != model || calls[1].id != "reasoning_effort" || calls[1].val != "persistent" {
+				t.Fatalf("unexpected config order: %+v", calls)
+			}
+		})
+	}
+}
+
+func TestLazyOrbitPermissionDoesNotMarkFolderWrites(t *testing.T) {
+	r, err := New(t.Context(), Config{MachineID: "mac-node", DataDir: t.TempDir(), Driver: &stubAdapterDriver{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(t.Context())
+	att := &attemptContext{
+		dispatch:    protocol.AttemptDispatchFrame{AttemptID: "att", LeaseToken: "lease"},
+		appliedMode: "auto",
+		slot:        &sessionSlot{adapter: protocol.AdapterAgy, orbitMCPAttached: true, orbitMCPServerName: "orbit1234abcd", delegateToken: "fixture"},
+	}
+	r.sessionOwner["session"] = "att"
+	r.attempts["att"] = att
+	for _, tool := range []string{"orbit_list_children", "orbit_board_post"} {
+		input := json.RawMessage(fmt.Sprintf(`{"ServerName":"orbit1234abcd","ToolName":%q}`, tool))
+		resp, err := r.handlePermissionRequest(t.Context(), acp.RequestPermissionRequest{
+			SessionId: "session", ToolCall: acp.ToolCallUpdate{ToolCallId: "tool", Name: acp.PatchSet("call_mcp_tool"), RawInput: acp.PatchSet(input)},
+			Options: []acp.PermissionOption{{OptionId: "once", Kind: acp.PermissionOptionKindAllowOnce}},
+		})
+		if err != nil || resp.Outcome.Selected == nil || att.performedNonReadOnlyTool {
+			t.Fatalf("unexpected result for %s: %v %+v, marked write=%t", tool, err, resp.Outcome, att.performedNonReadOnlyTool)
+		}
 	}
 }

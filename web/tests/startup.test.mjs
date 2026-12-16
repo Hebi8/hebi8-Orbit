@@ -9,6 +9,9 @@ import {
   readBootSnapshot, setStoredClientToken, setStoredDevToken,
 } from '../src/lib/api';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
+import { createPreviewApi } from '../src/preview/api';
+import { composerDrafts } from '../src/lib/drafts';
+import { readHebi8Main, readProjectTasks, readTimeline, saveBootSnapshot, saveHebi8Main, saveProjectTasks, saveTimeline } from '../src/lib/viewCache';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,7 +40,7 @@ function enterDesktop() {
 beforeEach(() => {
   vi.useFakeTimers();
   window.history.replaceState(null, '', '/#/');
-  store.setState({ localMachineId: 'hub-node', wsStatus: 'connecting', toast: null });
+  store.setState({ localMachineId: 'hub-node', wsStatus: 'connecting', hubLatency: undefined, seenTasks: {}, toast: null });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -56,6 +59,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   qc.clear();
+  composerDrafts.clear('hebi8');
   host.remove();
   localStorage.clear();
   sessionStorage.clear();
@@ -242,4 +246,121 @@ test('native-only startup claims the handoff and offers download reveal without 
   await act(async () => host.querySelector('.toast-act').click());
   expect(call).toHaveBeenLastCalledWith('OrbitDesktop.RevealDownload', path);
   expect(http.mock.calls.some(([url]) => url.startsWith('http://127.0.0.1:'))).toBe(false);
+});
+
+async function savedWorkbench() {
+  setStoredClientToken('client-test');
+  const source = createPreviewApi(Date.now());
+  const main = await source.getHebi8Main();
+  const timeline = await source.getTaskTimeline('hebi8');
+  const raw = await source.getAttemptRaw(timeline.attempts[0].attemptId, 0);
+  const projects = (await source.bootstrap()).projects.filter((p) => p.projectId === 'orbit');
+  const tasks = await source.listProjectTasks('orbit');
+  store.setState({ expandedProjects: { orbit: true } });
+  saveBootSnapshot({ ...cached, projects });
+  saveHebi8Main(main);
+  saveProjectTasks('orbit', tasks);
+  saveTimeline({ ...timeline, events: raw.events });
+  composerDrafts.set('hebi8', { text: 'Offline draft', refIds: [] });
+  window.history.replaceState(null, '', '/#/hebi8');
+  return { main, timeline, raw, tasks, projects };
+}
+
+test.each(['network', '502', 'bootstrap-only'])('an online browser retains a read-only workspace on %s and recovers in place', async (failure) => {
+  const { main, timeline, raw, tasks, projects } = await savedWorkbench();
+  expect(navigator.onLine).toBe(true);
+  let available = false;
+  http.mockImplementation(async (url) => {
+    if (!available && (failure !== 'bootstrap-only' || url === '/api/bootstrap')) {
+      if (failure === 'network') throw new TypeError('Failed to fetch');
+      return json({}, 502);
+    }
+    if (url === '/api/bootstrap') return json({ ...boot, projects });
+    if (url === '/api/hebi8/main') return json(main);
+    if (url.startsWith('/api/tasks/hebi8/timeline')) return json(timeline);
+    if (url.startsWith('/api/attempts/')) return json(raw);
+    if (url.startsWith('/api/projects/orbit/tasks')) return json({ tasks });
+    return json({ ok: true, tasks: [], unavailable: [] });
+  });
+  await render();
+  const textarea = host.querySelector('textarea');
+  expect(textarea.value).toBe('Offline draft');
+  await act(async () => vi.advanceTimersByTimeAsync(3500));
+  expect(host.querySelector('.auth-gate')).toBeNull();
+  expect(host.querySelector('.host-row').textContent).toContain(cached.workspaceName);
+  expect(host.querySelector('.projects').textContent).toContain(tasks.find((t) => t.taskId === 'context').title);
+  expect(host.textContent).toContain(timeline.task.goal);
+  expect(host.textContent).toContain('两处工作可以接着看');
+  expect(host.querySelector('textarea')).toBe(textarea);
+  expect(textarea.disabled).toBe(false);
+  expect(host.querySelector('.send-icon-btn').disabled).toBe(true);
+  expect(store.getState().seenTasks.hebi8).toBeUndefined();
+  expect(store.getState().localMachineId).toBe('hub-node');
+  expect(host.textContent).toContain('INERTIAL COAST');
+  expect(qc.getQueryData(['bootstrap'])).toBeUndefined();
+  expect(sockets).toHaveLength(0);
+  expect(api.createWSTicket).not.toHaveBeenCalled();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Edited offline');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  available = true;
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  expect(host.querySelector('.host-row').textContent).toContain(boot.workspaceName);
+  expect(host.querySelector('textarea').value).toBe('Edited offline');
+  expect(host.querySelector('.send-icon-btn').disabled).toBe(false);
+  expect(qc.getQueryData(['attempt-raw', timeline.attempts[0].attemptId])).toEqual(raw.events);
+  expect(readTimeline('hebi8').events.some((e) => e.kind === 'acp.message_batch')).toBe(true);
+  expect(store.getState().seenTasks.hebi8).toBeDefined();
+  expect(sockets).toHaveLength(1);
+  expect(sockets[0]).toContain('/ws/client?sinceSeq=42');
+});
+
+test.each(['/api/bootstrap', '/api/hebi8/main', '/api/tasks/hebi8/timeline', '/api/projects/orbit/tasks'])(
+  '401 from %s clears all saved views and opens pairing, even when other reads are pending',
+  async (path) => {
+    const { main, tasks } = await savedWorkbench();
+    const waiting = Promise.withResolvers();
+    http.mockImplementation(async (url) => {
+      if (url.startsWith(path)) return json({}, 401);
+      await waiting.promise;
+      if (url === '/api/bootstrap') return json(boot);
+      if (url === '/api/hebi8/main') return json(main);
+      if (url.startsWith('/api/projects/')) return json({ tasks });
+      return json({ tasks: [], events: [] });
+    });
+    await render();
+    await tick();
+    expect(host.querySelector('.auth-gate')).not.toBeNull();
+    expect(host.querySelector('.app-stage')).toBeNull();
+    waiting.resolve();
+    await tick();
+    expect(host.querySelector('.auth-gate')).not.toBeNull();
+    expect(readBootSnapshot()).toBeUndefined();
+    expect(readTimeline('hebi8')).toBeUndefined();
+    expect(readHebi8Main()).toBeUndefined();
+    expect(readProjectTasks()).toEqual({});
+    expect(sockets).toHaveLength(0);
+  },
+);
+
+test('an expired project read cannot strand a successful desktop handoff at the pairing screen', async () => {
+  await savedWorkbench();
+  enterDesktop();
+  const handoff = Promise.withResolvers();
+  const request = vi.spyOn(api, 'requestDesktopAuthHandoff').mockReturnValue(handoff.promise);
+  vi.spyOn(api, 'claimAuthHandoff').mockResolvedValue({ clientToken: 'replacement', machineId: 'mac-node' });
+  http.mockImplementation(async (url, opts) => {
+    if (new Headers(opts.headers).get('Authorization') !== 'Bearer replacement') return json({}, 401);
+    if (url === '/api/bootstrap') return json(boot);
+    return json({ ok: true, tasks: [], unavailable: [] });
+  });
+  await render();
+  expect(request).toHaveBeenCalledOnce();
+  handoff.resolve({ code: 'temporary' });
+  await tick();
+  await tick();
+  expect(host.querySelector('.auth-gate')).toBeNull();
+  expect(host.querySelector('.host-row').textContent).toContain(boot.workspaceName);
+  expect(sockets).toHaveLength(1);
 });
