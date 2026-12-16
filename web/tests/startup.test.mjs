@@ -224,3 +224,22 @@ test('a rejected review chunk closes only the overlay and a later open retries t
     await act(async () => store.getState().closeReview());
   }
 });
+
+test('native-only startup claims the handoff and offers download reveal without a helper port', async () => {
+  const call = vi.fn(async () => ({ code: 'native-once' }));
+  vi.stubGlobal('mygo', { call });
+  http.mockImplementation(async (url) => {
+    if (url === '/api/auth/handoff/claim') return json({ clientToken: 'client-new', machineId: 'mac-node' });
+    return json(url === '/api/bootstrap' ? boot : {});
+  });
+  await render();
+  expect(call).toHaveBeenCalledExactlyOnceWith('OrbitDesktop.RequestAuthHandoff');
+  expect(getStoredClientToken()).toBe('client-new');
+  const path = '/Users/orbit/Downloads/orbit.md';
+  await act(async () => window.dispatchEvent(new CustomEvent('orbit:desktop-download', {
+    detail: { phase: 'done', name: 'orbit.md', path },
+  })));
+  await act(async () => host.querySelector('.toast-act').click());
+  expect(call).toHaveBeenLastCalledWith('OrbitDesktop.RevealDownload', path);
+  expect(http.mock.calls.some(([url]) => url.startsWith('http://127.0.0.1:'))).toBe(false);
+});

@@ -19,7 +19,7 @@ import {
   ApiError,
   api,
   errMsg,
-  getDesktopHelperPort,
+  hasDesktopBridge,
   isDesktopShell,
   openDesktopSetup,
   setStoredClientToken,
@@ -90,7 +90,7 @@ function useDesktopDownloads() {
         toast(`下载失败：${error}`, 'err');
         return;
       }
-      toast(`已下载 ${name}`, 'info', getDesktopHelperPort() === null ? undefined : {
+      toast(`已下载 ${name}`, 'info', !hasDesktopBridge() ? undefined : {
         label: '在文件夹中显示',
         onClick: () => void api.revealDesktopDownload(path).catch((err) => toast(errMsg(err), 'err')),
       });

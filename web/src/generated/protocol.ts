@@ -420,6 +420,7 @@ export interface NodeUpdateStatus {
   online: boolean;
   updateAvailable: boolean;
   canSelfUpdate: boolean;
+  appBundle?: boolean;
   state: NodeUpdateState;
   detail?: string;
   updatedAt: number;
@@ -436,6 +437,7 @@ export interface UpdateConfig {
 export interface FleetUpdateJobStatus {
   id: string;
   target: UpdateTarget;
+  machineId?: string;
   version: string;
   state: NodeUpdateState;
   startedAt: number;
@@ -468,6 +470,7 @@ export interface DesktopUpdateStatus {
   os: string;
   arch: string;
   bundlePath?: string;
+  localRunnerId: string | null;
   canSelfUpdate: boolean;
   state: NodeUpdateState;
   detail?: string;

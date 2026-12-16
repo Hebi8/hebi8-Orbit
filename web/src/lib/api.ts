@@ -131,6 +131,22 @@ const BOOT_SNAPSHOT_KEY = workspaceKey('orbit.bootSnapshot.v1');
 const DESKTOP_FLAG_KEY = workspaceKey('orbit.desktopShell');
 const DESKTOP_HELPER_PORT_KEY = workspaceKey('orbit.desktopHelperPort');
 
+declare global {
+  interface Window {
+    mygo?: { call<T>(method: string, ...args: unknown[]): Promise<T> };
+  }
+}
+
+function nativeDesktop() {
+  if (!isPreview && typeof window !== 'undefined' && typeof window.mygo?.call === 'function') {
+    return window.mygo;
+  }
+}
+
+export function hasDesktopBridge(): boolean {
+  return !isPreview && (!!nativeDesktop() || getDesktopHelperPort() !== null);
+}
+
 export function detectAndRememberDesktopShell(): boolean {
   try {
     const sp = new URLSearchParams(window.location.search);
@@ -141,7 +157,7 @@ export function detectAndRememberDesktopShell(): boolean {
       sp.delete('orbitDesktop');
       dirty = true;
     }
-    const isDesktopNow = isDesktopParam || sessionStorage.getItem(DESKTOP_FLAG_KEY) === '1';
+    const isDesktopNow = isDesktopParam || isDesktopShell();
     const rawHelperPort = sp.get('desktopHelper');
     if (rawHelperPort !== null) {
       const port = isDesktopNow ? parseDesktopHelperPort(rawHelperPort) : null;
@@ -161,7 +177,7 @@ export function detectAndRememberDesktopShell(): boolean {
     }
     return isDesktopNow;
   } catch {
-    return false;
+    return !!nativeDesktop();
   }
 }
 
@@ -175,6 +191,7 @@ export function getDesktopHelperPort(): number | null {
 }
 
 export function isDesktopShell(): boolean {
+  if (nativeDesktop()) return true;
   try {
     return sessionStorage.getItem(DESKTOP_FLAG_KEY) === '1';
   } catch {
@@ -360,13 +377,19 @@ export function webhookURL(boot: BootstrapResponse, sourceId: string): string {
   return hub ? `${new URL(hub).origin}/api/hooks/${enc(sourceId)}` : '';
 }
 
-async function desktopPost<T>(path: '/api/local-auth/handoff' | '/api/local-downloads/reveal', body: object): Promise<T> {
+// mygo v0.10.0 takes positional arguments after the fully qualified Go method.
+// A rejected IPC call is final, including an origin rejection during a network switch.
+async function desktopRequest<T>(
+  method: string, args: unknown[], path: Parameters<typeof buildDesktopHelperEndpoint>[1], body?: object,
+): Promise<T> {
+  const bridge = nativeDesktop();
+  if (bridge) return bridge.call<T>(`OrbitDesktop.${method}`, ...args);
   const port = getDesktopHelperPort();
   const url = port && buildDesktopHelperEndpoint(port, path);
   if (!url) throw new Error('当前环境不支持桌面端操作');
   const resp = await fetch(url, {
-    method: 'POST', credentials: 'omit',
-    headers: { 'Content-Type': 'application/json', 'X-Orbit-Request': '1' },
+    method: body ? 'POST' : 'GET', credentials: 'omit',
+    headers: { 'X-Orbit-Request': '1', ...(body && { 'Content-Type': 'application/json' }) },
     body: JSON.stringify(body),
   });
   const data = await resp.json();
@@ -469,10 +492,10 @@ export const api = {
     return apiFetch(busQuery('messages/peek', msgId ? { mailboxId, msgId } : { mailboxId, afterSeq, limit }));
   },
   requestDesktopAuthHandoff(): Promise<{ code: string }> {
-    return desktopPost('/api/local-auth/handoff', {});
+    return desktopRequest('RequestAuthHandoff', [], '/api/local-auth/handoff', {});
   },
   revealDesktopDownload(path: string): Promise<void> {
-    return desktopPost('/api/local-downloads/reveal', { path });
+    return desktopRequest('RevealDownload', [path], '/api/local-downloads/reveal', { path });
   },
   getFleetUpdateStatus(): Promise<FleetUpdateStatusResponse> {
     return apiFetch<FleetUpdateStatusResponse>('/api/v1/updates/status');
@@ -486,23 +509,11 @@ export const api = {
   applyFleetUpdate(request: TriggerUpdateRequest): Promise<TriggerUpdateResponse> {
     return apiFetch<TriggerUpdateResponse>('/api/v1/updates/apply', { method: 'POST', json: request });
   },
-  async getDesktopUpdateStatus(): Promise<DesktopUpdateStatus> {
-    const port = getDesktopHelperPort();
-    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-update/status') : null;
-    if (!url) throw new Error('当前环境不支持桌面端更新');
-    const resp = await fetch(url, { headers: { 'X-Orbit-Request': '1' }, credentials: 'omit' });
-    const data = await resp.json() as DesktopUpdateStatus & { error?: string };
-    if (!resp.ok) throw new ApiError(resp.status, '', data.error || `HTTP ${resp.status}`);
-    return data;
+  getDesktopUpdateStatus(): Promise<DesktopUpdateStatus> {
+    return desktopRequest('GetUpdateStatus', [], '/api/local-update/status');
   },
-  async applyDesktopUpdate(request: { version: string; assetUrl: string; sha256: string; assetName: string }): Promise<DesktopUpdateStatus> {
-    const port = getDesktopHelperPort();
-    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-update/apply') : null;
-    if (!url) throw new Error('当前环境不支持桌面端更新');
-    const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Orbit-Request': '1' }, body: JSON.stringify(request), credentials: 'omit' });
-    const data = await resp.json() as DesktopUpdateStatus & { error?: string };
-    if (!resp.ok) throw new ApiError(resp.status, '', data.error || `HTTP ${resp.status}`);
-    return data;
+  applyDesktopUpdate(request: { version: string; assetUrl: string; sha256: string; assetName: string }): Promise<DesktopUpdateStatus> {
+    return desktopRequest('ApplyUpdate', [request], '/api/local-update/apply', request);
   },
 
   createWSTicket(): Promise<WSTicketResponse> {
@@ -1031,6 +1042,13 @@ export const api = {
   async getMachineSSHCandidates(
     machine: Pick<MachineView, 'machineId' | 'displayName' | 'displayAlias' | 'tailscaleHost' | 'sshAlias'>,
   ): Promise<SSHCandidatesResponse> {
+    const bridge = nativeDesktop();
+    if (bridge) {
+      return bridge.call<SSHCandidatesResponse>('OrbitDesktop.GetSSHCandidates', machine.tailscaleHost ?? '', {
+        machineId: machine.machineId, name: machine.displayAlias || machine.displayName,
+        sshAlias: machine.sshAlias,
+      });
+    }
     const helperPort = getDesktopHelperPort();
     if (helperPort) {
       try {
@@ -1296,75 +1314,20 @@ export const api = {
     };
   },
 
-  async getDesktopLocalCoreStatus(): Promise<LocalCoreHelperStatus> {
-    const port = getDesktopHelperPort();
-    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-core') : null;
-    if (!url) {
-      throw new Error('当前环境不支持本机核心管理');
-    }
-    const resp = await fetch(url, {
-      headers: { 'X-Orbit-Request': '1' },
-      credentials: 'omit',
-    });
-    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!resp.ok) {
-      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
-    }
-    return parseLocalCoreHelperResponse(data);
+  getDesktopLocalCoreStatus(): Promise<LocalCoreHelperStatus> {
+    return desktopRequest('GetLocalCore', [], '/api/local-core').then(parseLocalCoreHelperResponse);
   },
 
-  async stopDesktopLocalCore(): Promise<LocalCoreHelperStatus> {
-    const port = getDesktopHelperPort();
-    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-core/stop') : null;
-    if (!url) {
-      throw new Error('当前环境不支持本机核心管理');
-    }
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'X-Orbit-Request': '1' },
-      credentials: 'omit',
-    });
-    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!resp.ok) {
-      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
-    }
-    return parseLocalCoreHelperResponse(data);
+  stopDesktopLocalCore(): Promise<LocalCoreHelperStatus> {
+    return desktopRequest('ManageLocalCore', ['stop'], '/api/local-core/stop', {}).then(parseLocalCoreHelperResponse);
   },
 
-  async startDesktopLocalCore(): Promise<LocalCoreHelperStatus> {
-    const port = getDesktopHelperPort();
-    const url = port ? buildDesktopHelperEndpoint(port, '/api/local-core/start') : null;
-    if (!url) {
-      throw new Error('当前环境不支持本机核心管理');
-    }
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'X-Orbit-Request': '1' },
-      credentials: 'omit',
-    });
-    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!resp.ok) {
-      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
-    }
-    return parseLocalCoreHelperResponse(data);
+  startDesktopLocalCore(): Promise<LocalCoreHelperStatus> {
+    return desktopRequest('ManageLocalCore', ['start'], '/api/local-core/start', {}).then(parseLocalCoreHelperResponse);
   },
 
-  async installDesktopCLI(): Promise<LocalCoreHelperStatus> {
-    const port = getDesktopHelperPort();
-    const url = port ? buildDesktopHelperEndpoint(port, '/api/install-cli') : null;
-    if (!url) {
-      throw new Error('当前环境不支持本机 CLI 安装');
-    }
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'X-Orbit-Request': '1' },
-      credentials: 'omit',
-    });
-    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!resp.ok) {
-      throw new ApiError(resp.status, '', typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
-    }
-    return parseLocalCoreHelperResponse(data);
+  installDesktopCLI(): Promise<LocalCoreHelperStatus> {
+    return desktopRequest('InstallCLI', [], '/api/install-cli', {}).then(parseLocalCoreHelperResponse);
   },
 
   getRolloverSettings(): Promise<SessionRolloverConfig> {

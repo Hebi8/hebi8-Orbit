@@ -1,8 +1,8 @@
 import { useEffect } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { api, errMsg, getDesktopHelperPort } from '../lib/api';
+import { api, errMsg, hasDesktopBridge } from '../lib/api';
 import {
-  checkedReleaseTag, compareSemver, formatVersionTag, hasKnownSemverVersion, isUpdateStateActive,
+  checkedReleaseTag, compareSemver, formatVersionTag, hasKnownSemverVersion, isAppBundleManagedNode, isUpdateStateActive,
   shouldClearDesktopPending, summarizeFleetUpdates, type MatchedDesktopAsset,
 } from '../pages/settings/settingsHelpers';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -37,7 +37,7 @@ export function useCoordinatedDesktopUpdate() {
   const qc = useQueryClient();
   const rollout = useWorkbenchStore((s) => s.pendingAutoDesktopUpdate);
   const pending = useWorkbenchStore((s) => s.desktopUpdatePending);
-  const enabled = !!(rollout || pending) && getDesktopHelperPort() !== null;
+  const enabled = !!(rollout || pending) && hasDesktopBridge();
   const fleet = useFleetUpdates(enabled && !!rollout, enabled && !!rollout).data;
   const desktop = useDesktopLocalUpdate(enabled, enabled).data;
 
@@ -76,7 +76,11 @@ export function useCoordinatedDesktopUpdate() {
       compareSemver(node.currentVersion, rollout.version) >= 0,
     ));
     if (!runnersReady) return;
-    if (isUpdateStateActive(desktop.state) || !summary.desktopUpdateAvailable) {
+    // The active desktop profile may have resolved after the fleet request was submitted.
+    const localId = summary.localDesktopId;
+    const bundleUpdated = localId && rollout.runnerIds.includes(localId) &&
+      fleet.nodes.some((n) => n.machineId === localId && isAppBundleManagedNode(n));
+    if (bundleUpdated || isUpdateStateActive(desktop.state) || !summary.desktopUpdateAvailable) {
       useWorkbenchStore.setState({ pendingAutoDesktopUpdate: null });
     } else if (summary.desktopCanApply && summary.desktopMatchedAsset) {
       void applyDesktopRelease(qc, summary.desktopMatchedAsset, desktop.updatedAt);

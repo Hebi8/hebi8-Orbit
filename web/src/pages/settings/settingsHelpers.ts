@@ -173,12 +173,8 @@ export function formatUpdateStateLabel(state: NodeUpdateState): string {
   }
 }
 
-export function isAppBundleManagedNode(
-  node: Pick<NodeUpdateStatus, 'online' | 'canSelfUpdate' | 'os' | 'detail'>,
-): boolean {
-  if (!node.online || node.canSelfUpdate) return false;
-  if (node.detail && /app bundle|desktop helper|\.app/i.test(node.detail)) return true;
-  return node.os === 'darwin';
+export function isAppBundleManagedNode(node: Pick<NodeUpdateStatus, 'appBundle'>): boolean {
+  return node.appBundle === true;
 }
 
 export interface MatchedDesktopAsset {
@@ -298,6 +294,9 @@ export interface FleetUpdatesSummary {
   hasReleaseError: boolean;
   fleetJobActive: boolean;
   desktopActive: boolean;
+  localDesktopId?: string;
+  desktopCoveredByRunner: boolean;
+  localBundleRunnerActive: boolean;
   anyActive: boolean;
   updatableFleetNodes: NodeUpdateStatus[];
   updatableNonPrimaryCount: number;
@@ -322,7 +321,7 @@ export function checkedReleaseTag(latest?: ReleaseInfo | null): string {
 export function summarizeFleetUpdates(
   fleet?: FleetUpdateStatusResponse | null,
   desktop?: DesktopUpdateStatus | null,
-  options?: { desktopPending?: boolean },
+  options?: { desktopPending?: boolean; localDesktopId?: string },
 ): FleetUpdatesSummary {
   const latest = fleet?.latest ?? null;
   const hasReleaseError = Boolean(latest?.error);
@@ -341,14 +340,23 @@ export function summarizeFleetUpdates(
   const updatableNonPrimaryCount = updatableFleetNodes.filter((n) => !n.isPrimaryHub).length;
   const updatablePrimaryHub = updatableFleetNodes.some((n) => n.isPrimaryHub);
 
+  // An explicit empty native ID denotes a viewer, even if an old browser pairing is cached.
+  const localDesktopId = desktop?.os === 'darwin' ? desktop.localRunnerId ?? options?.localDesktopId : undefined;
+  const localRunner = localDesktopId
+    ? nodes.find((n) => !n.isPrimaryHub && n.machineId === localDesktopId && isAppBundleManagedNode(n))
+    : undefined;
+  const desktopCoveredByRunner = !!localRunner && updatableFleetNodes.includes(localRunner);
+  const localBundleRunnerActive = !!localRunner && (isUpdateStateActive(localRunner.state) ||
+    (fleetJobActive && desktopCoveredByRunner && isNodeTargetedByFleetJob(localRunner, fleet?.fleetJob)));
+
   const bundleManagedUpdatableCount = hasCheckedRelease
-    ? nodes.filter((n) => n.updateAvailable && isAppBundleManagedNode(n)).length
+    ? nodes.filter((n) => n.isPrimaryHub && n.updateAvailable && !n.canSelfUpdate && isAppBundleManagedNode(n)).length
     : 0;
   const outdatedOfflineCount = hasCheckedRelease
     ? nodes.filter((n) => n.updateAvailable && !n.online).length
     : 0;
   const outdatedUnsupportedCount = hasCheckedRelease
-    ? nodes.filter((n) => n.updateAvailable && n.online && !n.canSelfUpdate && !isAppBundleManagedNode(n)).length
+    ? nodes.filter((n) => n.updateAvailable && n.online && !n.canSelfUpdate && !(n.isPrimaryHub && isAppBundleManagedNode(n))).length
     : 0;
 
   const desktopUpdateAvailable = Boolean(
@@ -360,7 +368,7 @@ export function summarizeFleetUpdates(
       desktop.canSelfUpdate &&
       desktopUpdateAvailable &&
       desktopMatchedAsset &&
-      !desktopActive,
+      !desktopActive && !localBundleRunnerActive,
   );
 
   const unknownNodeCount = hasCheckedRelease
@@ -371,10 +379,10 @@ export function summarizeFleetUpdates(
   );
   const unknownVersionCount = unknownNodeCount + (desktopVersionUnknown ? 1 : 0);
 
-  const totalActionableDesktop = desktopUpdateAvailable && desktop?.canSelfUpdate && desktopMatchedAsset ? 1 : 0;
+  const totalActionableDesktop = !desktopCoveredByRunner && desktopUpdateAvailable && desktop?.canSelfUpdate && desktopMatchedAsset ? 1 : 0;
   const totalAvailableCount = updatableFleetNodes.length + totalActionableDesktop;
   const outdatedFleetCount = hasCheckedRelease ? nodes.filter((n) => n.updateAvailable).length : 0;
-  const totalOutdatedCount = outdatedFleetCount + (desktopUpdateAvailable ? 1 : 0);
+  const totalOutdatedCount = outdatedFleetCount + (desktopUpdateAvailable && !desktopCoveredByRunner ? 1 : 0);
 
   return {
     latestTag,
@@ -382,6 +390,9 @@ export function summarizeFleetUpdates(
     hasReleaseError,
     fleetJobActive,
     desktopActive,
+    localDesktopId,
+    desktopCoveredByRunner,
+    localBundleRunnerActive,
     anyActive,
     updatableFleetNodes,
     updatableNonPrimaryCount,
@@ -507,6 +518,9 @@ export function resolveDesktopRowDisplay(
   if (options?.pending) {
     return { kind: 'active', label: '准备中…' };
   }
+  if (summary.localBundleRunnerActive) {
+    return { kind: 'active', label: '随本机节点更新中…' };
+  }
   if (!summary.hasCheckedRelease) {
     if (desktop.state === 'failed') return { kind: 'failed', label: '更新失败' };
     return { kind: 'muted', label: '未检查版本' };
@@ -536,11 +550,9 @@ export function resolveDesktopRowDisplay(
   return { kind: 'up_to_date', label: '已是最新' };
 }
 
-export type FleetJobScope = FleetUpdateJobStatus & { machineId?: string };
-
 function isNodeTargetedByFleetJob(
   node: Pick<NodeUpdateStatus, 'machineId' | 'isPrimaryHub'>,
-  fleetJob?: FleetJobScope | null,
+  fleetJob?: FleetUpdateJobStatus | null,
 ): boolean {
   if (!fleetJob) return false;
   if (fleetJob.target === 'all') return true;
@@ -554,8 +566,8 @@ function isNodeTargetedByFleetJob(
 export function resolveNodeRowDisplay(
   node: NodeUpdateStatus,
   summary: FleetUpdatesSummary,
-  fleetJob?: FleetJobScope | null,
-  localDesktopId?: string,
+  fleetJob?: FleetUpdateJobStatus | null,
+  localDesktopId = summary.localDesktopId,
 ): UpdateRowDisplay {
   if (isUpdateStateActive(node.state)) {
     return { kind: 'active', label: formatUpdateStateLabel(node.state) };
@@ -569,7 +581,7 @@ export function resolveNodeRowDisplay(
   const hasKnownVersion = hasKnownSemverVersion(node.currentVersion);
   const unknownVersionLabel = node.currentVersion?.trim() ? '非发布版本' : '版本未知';
 
-  if (isAppBundleManagedNode(node)) {
+  if (node.isPrimaryHub && !node.canSelfUpdate && isAppBundleManagedNode(node)) {
     if (!summary.hasCheckedRelease) {
       return { kind: 'muted', label: '未检查版本' };
     }
@@ -598,6 +610,9 @@ export function resolveNodeRowDisplay(
     return { kind: 'muted', label: '未检查版本' };
   }
   if (node.updateAvailable) {
+    if (summary.desktopActive && !node.isPrimaryHub && node.machineId === localDesktopId && isAppBundleManagedNode(node)) {
+      return { kind: 'active', label: '随桌面端更新中…' };
+    }
     if (summary.fleetJobActive) {
       if (isNodeTargetedByFleetJob(node, fleetJob)) {
         const label =

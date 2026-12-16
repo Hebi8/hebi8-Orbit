@@ -146,7 +146,9 @@ export function previewWorkspace(now: number, pureHub = false) {
     nodes: machines.map((m) => ({
       machineId: m.machineId, displayName: m.displayName, kind: m.machineId === controller ? 'hub' : 'runner',
       currentVersion: '0.3.6', os: m.os!, arch: 'arm64', online: m.status === 'online', updateAvailable: false,
-      canSelfUpdate: m.os === 'linux' && m.status === 'online', state: 'idle', updatedAt: now, isPrimaryHub: m.machineId === controller,
+      appBundle: m.machineId === 'mac-node',
+      canSelfUpdate: m.status === 'online' && (m.os === 'linux' || m.machineId === 'mac-node'),
+      state: 'idle', updatedAt: now, isPrimaryHub: m.machineId === controller,
     })),
   };
   if (pureHub) fleet.nodes.unshift({

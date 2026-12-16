@@ -17,6 +17,7 @@ import type {
   DesktopUpdateStatus,
   FleetUpdateStatusResponse,
   NodeUpdateStatus,
+  TriggerUpdateRequest,
   UpdateConfig,
 } from '../../generated/protocol';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
@@ -131,8 +132,10 @@ export function SettingsUpdatesSection({
   const showDesktopRow = inDesktop && hasDesktopHelper;
   const isDesktopPending = desktopPending !== null;
   const summary = useMemo(
-    () => summarizeFleetUpdates(fleet, showDesktopRow ? desktop : undefined, { desktopPending: isDesktopPending }),
-    [fleet, desktop, showDesktopRow, isDesktopPending],
+    () => summarizeFleetUpdates(fleet, showDesktopRow ? desktop : undefined, {
+      desktopPending: isDesktopPending, localDesktopId: effectiveLocalId,
+    }),
+    [fleet, desktop, showDesktopRow, isDesktopPending, effectiveLocalId],
   );
   const sortedNodes = useMemo(() => sortFleetUpdateNodes(fleet?.nodes ?? []), [fleet?.nodes]);
   const machineById = useMemo(
@@ -193,7 +196,19 @@ export function SettingsUpdatesSection({
     setApplyingKey(null);
   };
 
-  const canApplyAll = summary.canApplyAllFleet && !queuedDesktop;
+  const submitFleetUpdate = async (request: TriggerUpdateRequest) => {
+    const { job } = await api.applyFleetUpdate(request);
+    // Lock the matching local app as soon as the job is accepted, before the first progress frame.
+    await qc.cancelQueries({ queryKey: ['fleet-updates'] });
+    qc.setQueryData<FleetUpdateStatusResponse>(['fleet-updates'], (prev) =>
+      prev ? { ...prev, fleetJob: job } : prev,
+    );
+    void qc.invalidateQueries({ queryKey: ['fleet-updates'] });
+    return job;
+  };
+
+  const needsDesktopStep = summary.desktopCanApply && !summary.desktopCoveredByRunner;
+  const canApplyAll = summary.canApplyAllFleet && !queuedDesktop && !(showDesktopRow && desktopLoading);
   const handleApplyFleetAll = async () => {
     if (!canApplyAll || applyingKey !== null || !latest) return;
     setArmApplyAll(false);
@@ -203,12 +218,8 @@ export function SettingsUpdatesSection({
     }
     setApplyingKey('all');
     try {
-      const { job } = await api.applyFleetUpdate({ target: 'all', version: summary.latestTag });
-      await qc.cancelQueries({ queryKey: ['fleet-updates'] });
-      qc.setQueryData<FleetUpdateStatusResponse>(['fleet-updates'], (prev) =>
-        prev ? { ...prev, fleetJob: job } : prev,
-      );
-      if (showDesktopRow && summary.desktopCanApply) {
+      const job = await submitFleetUpdate({ target: 'all', version: summary.latestTag });
+      if (needsDesktopStep) {
         useWorkbenchStore.setState({
           pendingAutoDesktopUpdate: {
             version: summary.latestTag, jobId: job.id, release: latest,
@@ -216,7 +227,6 @@ export function SettingsUpdatesSection({
           },
         });
       }
-      void qc.invalidateQueries({ queryKey: ['fleet-updates'] });
       toast(`已发起全网更新（${formatVersionTag(summary.latestTag)}）`);
     } catch (e) {
       toast(errMsg(e), 'err');
@@ -229,12 +239,11 @@ export function SettingsUpdatesSection({
     if (applyingKey !== null || summary.fleetJobActive) return;
     setApplyingKey(node.machineId);
     try {
-      await api.applyFleetUpdate({
+      await submitFleetUpdate({
         target: node.isPrimaryHub ? 'hub' : 'machine',
         machineId: node.isPrimaryHub ? undefined : node.machineId,
         version: summary.latestTag || undefined,
       });
-      void qc.invalidateQueries({ queryKey: ['fleet-updates'] });
       const label = machineById.get(node.machineId)?.displayAlias || node.displayName || node.machineId;
       toast(`已发起节点更新：${label}`);
     } catch (e) {
@@ -277,7 +286,7 @@ export function SettingsUpdatesSection({
       return `将按顺序执行：先更新 ${summary.updatableNonPrimaryCount} 台非主控节点 → 最后更新主控 Hub（Hub 重启期间连接会短暂中断）。`;
     }
     if (summary.updatableNonPrimaryCount > 0) {
-      return `将更新 ${summary.updatableNonPrimaryCount} 台非主控节点（主控 Hub 无需更新）。`;
+      return `将更新 ${summary.updatableNonPrimaryCount} 台非主控节点。`;
     }
     if (summary.updatablePrimaryHub) {
       return '将更新主控 Hub（重启期间连接会短暂中断并自动重连）。';
@@ -367,9 +376,12 @@ export function SettingsUpdatesSection({
                 <div className="upd-confirm-title">确认执行全网一键更新？</div>
                 <div className="upd-confirm-desc">
                   {rolloutPlanText}
-                  {showDesktopRow && summary.desktopCanApply && (
-                    <span>{summary.updatableFleetNodes.length > 0 ? '远端更新完成后，' : ''}
-                      本机将自动下载并替换 .app，清除隔离属性后重新启动，无需 DMG。
+                  {summary.desktopCoveredByRunner && <span>本机节点将替换整个 .app 并重启桌面端。</span>}
+                  {needsDesktopStep && (
+                    <span>{summary.updatableFleetNodes.length > 0 ? '节点更新完成后，' : ''}
+                      {desktop?.os === 'darwin'
+                        ? '本机将自动下载并替换 .app，清除隔离属性后重新启动，无需 DMG。'
+                        : '本机将自动更新并重启桌面端。'}
                     </span>
                   )}
                 </div>
@@ -626,7 +638,7 @@ export function SettingsUpdatesSection({
                 ? machine.displayAlias || cleanMachineName(machine)
                 : node.displayName || node.machineId;
               const targetVer = resolveNodeDisplayTargetVersion(node, summary.latestTag);
-              const rowDisplay = resolveNodeRowDisplay(node, summary, fleetJob, showDesktopRow ? effectiveLocalId : undefined);
+              const rowDisplay = resolveNodeRowDisplay(node, summary, fleetJob);
 
               return (
                 <div className={`upd-row ${!node.online ? 'is-off' : ''}`} key={`${node.kind}:${node.machineId}`}>

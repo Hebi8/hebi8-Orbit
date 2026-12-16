@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +40,8 @@ func TestDirectOpenAndLocalAuthHandoff(t *testing.T) {
 	}))
 	defer remote.Close()
 	m := NewRuntimeManager(dir)
-	origin, stop, err := startSetupServer(dir, m, func() string { return remote.URL }, func() string { return "remote" }, nil)
+	bridge := newDesktopBridge(dir, m, func() string { return remote.URL })
+	origin, stop, err := startSetupServer(bridge, func() string { return "remote" }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +89,10 @@ func TestDirectOpenAndLocalAuthHandoff(t *testing.T) {
 	}
 	if got := request(auth, "POST", remote.URL, true, 200); got != `{"code":"client-code"}` {
 		t.Fatalf("unexpected helper response %s", got)
+	}
+	bridge.callerURL = func(context.Context) string { return remote.URL + "/#/auth" }
+	if got, err := bridge.RequestAuthHandoff(t.Context()); err != nil || len(got) != 1 || got["code"] != "client-code" {
+		t.Fatalf("native handoff: %v %v", got, err)
 	}
 	if got := m.BuildDesktopOpenURL(t.Context(), dir, remote.URL, ""); got != base+"#/auth/client-code" {
 		t.Fatalf("explicit desktop switch did not use handoff: %s", got)
@@ -193,8 +199,15 @@ func TestCheckUpdatesMenu(t *testing.T) {
 	}
 	win = &mygo.Window{}
 	first.Click(first, win)
-	if got != hub+"/"+route {
+	if got != hub+"/?orbitDesktop=1&desktopHelper=4321"+route {
 		t.Fatalf("unexpected update route: %s", got)
+	}
+	for i, hash := range []string{"#/", "#/hebi8", "#/artifacts", "#/pipelines"} {
+		item := menu.Items()[2].Submenu[i]
+		item.Click(item, win)
+		if got != hub+"/?orbitDesktop=1&desktopHelper=4321"+hash {
+			t.Errorf("menu %q lost desktop context: %s", item.Label, got)
+		}
 	}
 	hub = ""
 	first.Click(first, win)

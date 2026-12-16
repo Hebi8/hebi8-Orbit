@@ -92,6 +92,7 @@ function makeDesktop(overrides: Partial<DesktopUpdateStatus> = {}): DesktopUpdat
     os: 'darwin',
     arch: 'arm64',
     bundlePath: '/Applications/hebi8-Orbit.app',
+    localRunnerId: null,
     canSelfUpdate: true,
     state: 'idle',
     updatedAt: 1_795_896_000_000,
@@ -251,11 +252,7 @@ test('Version comparison, desktop release asset matching, and fleet updates summ
   const hubNode = makeNode({ machineId: 'hub-node', kind: 'hub', isPrimaryHub: true });
   const linuxRunner = makeNode({ machineId: 'aux-node', os: 'linux', arch: 'amd64' });
   const macBundleNode = makeNode({
-    machineId: 'mac-node',
-    os: 'darwin',
-    arch: 'arm64',
-    canSelfUpdate: false,
-    state: 'unsupported',
+    machineId: 'mac-node', os: 'darwin', arch: 'arm64', appBundle: true,
   });
   const offlineNode = makeNode({ machineId: 'deploy-vps', online: false, canSelfUpdate: false });
 
@@ -281,14 +278,14 @@ test('Version comparison, desktop release asset matching, and fleet updates summ
   const summary = summarizeFleetUpdates(fleet, desktop);
   assert.equal(summary.latestTag, 'v0.4.0');
   assert.equal(summary.hasCheckedRelease, true);
-  assert.equal(summary.updatableNonPrimaryCount, 1);
+  assert.equal(summary.updatableNonPrimaryCount, 2);
   assert.equal(summary.updatablePrimaryHub, true);
-  assert.equal(summary.bundleManagedUpdatableCount, 1);
+  assert.equal(summary.bundleManagedUpdatableCount, 0);
   assert.equal(summary.outdatedOfflineCount, 1);
   assert.equal(summary.totalOutdatedCount, 5);
   assert.equal(summary.desktopUpdateAvailable, true);
   assert.equal(summary.desktopCanApply, true);
-  assert.equal(summary.totalAvailableCount, 3); // hub + linuxRunner + desktop
+  assert.equal(summary.totalAvailableCount, 4); // Hub, Linux, remote Mac and desktop
   assert.equal(summary.hasAnyUpdate, true);
   assert.equal(summary.canApplyAllFleet, true);
 
@@ -319,7 +316,7 @@ test('Updates UI never shows misleading 已是最新 on unchecked, queued, .app-
 
   // 2) Only outdated `.app`-managed and offline nodes: summary must NOT claim all up to date.
   const macBundleOutdated = makeNode({
-    machineId: 'mac-node',
+    machineId: 'mac-node', isPrimaryHub: true, kind: 'hub', appBundle: true,
     os: 'darwin',
     arch: 'arm64',
     currentVersion: 'v0.3.1',
@@ -356,7 +353,6 @@ test('Updates UI never shows misleading 已是最新 on unchecked, queued, .app-
     latest: release,
     config: { autoCheck: true, checkIntervalMinutes: 30, repo: 'Hebi8/hebi8-Orbit', channel: 'stable' },
     nodes: [
-      makeNode({ machineId: 'hub-node', kind: 'hub', isPrimaryHub: true, currentVersion: 'v0.4.0', updateAvailable: false, state: 'up_to_date' }),
       macBundleOutdated,
       offlineOutdated,
     ],
@@ -708,4 +704,53 @@ test('Session Rollover defaults, lossless precision round-trip (P1 #2), formatti
   assert.equal(parseAndValidateRolloverDraft({ ...draft, minDeltaTokensK: '-1' }).ok, false);
   assert.equal(parseAndValidateRolloverDraft({ ...draft, minDeltaTokensK: '5001' }).ok, false);
   assert.equal(parseAndValidateRolloverDraft({ ...draft, minTokensK: '' }).ok, false);
+});
+
+test('only an eligible local app Runner covers the desktop in a fleet update', () => {
+  const local = makeNode({ machineId: 'mac-node', os: 'darwin', arch: 'arm64', appBundle: true });
+  const desktop = makeDesktop();
+  const fleet: FleetUpdateStatusResponse = {
+    hubVersion: 'v0.4.0', hubOs: 'linux', hubArch: 'amd64', latest: makeRelease(),
+    config: { autoCheck: true, checkIntervalMinutes: 30, repo: 'Hebi8/hebi8-Orbit', channel: 'stable' },
+    nodes: [local], fleetJob: null,
+  };
+  const options = { localDesktopId: local.machineId };
+  const shared = summarizeFleetUpdates(fleet, desktop, options);
+  assert.equal(shared.desktopCoveredByRunner, true);
+  assert.equal(shared.totalAvailableCount, 1);
+  assert.equal(shared.totalOutdatedCount, 1);
+  assert.equal(shared.canApplyAllFleet, true);
+  assert.equal(shared.desktopCanApply, true);
+  assert.equal(resolveDesktopRowDisplay(desktop, shared).label, '更新桌面端');
+  assert.equal(resolveNodeRowDisplay(local, shared, null, local.machineId).label, '更新');
+  const browser = summarizeFleetUpdates(fleet);
+  assert.equal(browser.totalAvailableCount, 1);
+  assert.equal(browser.canApplyAllFleet, true);
+  assert.equal(resolveNodeRowDisplay({ ...local, state: 'failed' }, browser).label, '重试');
+  for (const other of [
+    makeDesktop({ localRunnerId: '' }), makeDesktop({ localRunnerId: 'other-mac' }),
+    makeDesktop({ os: 'linux', arch: 'amd64' }), makeDesktop({ os: 'windows', arch: 'amd64' }),
+  ]) {
+    const separate = summarizeFleetUpdates(fleet, other, options);
+    assert.equal(separate.desktopCoveredByRunner, false);
+    assert.equal(separate.totalAvailableCount, 2);
+  }
+  for (const changed of [
+    { appBundle: false }, { online: false }, { updateAvailable: false }, { canSelfUpdate: false },
+    { isPrimaryHub: true, canSelfUpdate: false },
+  ]) {
+    const separate = summarizeFleetUpdates({ ...fleet, nodes: [{ ...local, ...changed }] }, desktop, options);
+    assert.equal(separate.desktopCoveredByRunner, false);
+    assert.equal(separate.desktopCanApply, true);
+  }
+  const unsupported = { ...local, arch: 'amd64', canSelfUpdate: false };
+  assert.equal(resolveNodeRowDisplay(unsupported, shared, null, local.machineId).label, '待更新 · 不支持自更新');
+  for (const state of ['downloading', 'verifying', 'installing', 'restarting'] as const) {
+    const runnerBusy = summarizeFleetUpdates({ ...fleet, nodes: [{ ...local, state, online: state !== 'restarting' }] }, desktop, options);
+    assert.equal(runnerBusy.desktopCanApply, false);
+    assert.equal(resolveDesktopRowDisplay(desktop, runnerBusy).kind, 'active');
+    const desktopBusy = summarizeFleetUpdates(fleet, makeDesktop({ state }), options);
+    assert.equal(resolveNodeRowDisplay(local, desktopBusy, null, local.machineId).kind, 'active');
+    assert.equal(resolveNodeRowDisplay(local, desktopBusy, null, 'other-mac').kind, 'actionable');
+  }
 });

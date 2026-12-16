@@ -420,6 +420,11 @@ func SupportedCorePlatform(goos, arch string) bool {
 	}
 }
 
+// SupportedAppBundlePlatform reports whether the release ships a complete signed app.
+func SupportedAppBundlePlatform(goos, arch string) bool {
+	return goos == "darwin" && arch == "arm64"
+}
+
 func AssetName(kind, version, goos, arch string) string {
 	if version == "" {
 		return ""
@@ -435,9 +440,10 @@ func AssetName(kind, version, goos, arch string) string {
 		}
 	}
 	if kind == "desktop" {
-		switch goos + "/" + arch {
-		case "darwin/arm64":
+		if SupportedAppBundlePlatform(goos, arch) {
 			return "h8o-client-" + version + "-darwin-arm64.zip"
+		}
+		switch goos + "/" + arch {
 		case "linux/amd64":
 			return "h8o-client-" + version + "-linux-amd64.tar.gz"
 		case "windows/amd64":
@@ -672,19 +678,19 @@ func ResolveExecutable(exe string) (string, error) {
 	return filepath.Clean(realPath), nil
 }
 
-// InAppBundle reports whether a binary is part of a macOS app bundle. Signed
-// bundles must be replaced as a unit by the desktop updater.
-func InAppBundle(p string) bool {
-	if p == "" {
-		return false
-	}
-	clean := filepath.Clean(p)
-	for dir := filepath.Dir(clean); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+// FindAppBundle returns the enclosing app for a canonical executable path.
+func FindAppBundle(exe string) string {
+	for dir := filepath.Dir(exe); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
 		if strings.HasSuffix(dir, ".app") {
-			return true
+			return dir
 		}
 	}
-	return false
+	return ""
+}
+
+// InAppBundle reports whether the binary must be replaced as part of a signed bundle.
+func InAppBundle(exe string) bool {
+	return FindAppBundle(exe) != ""
 }
 
 func isValidSHA256Hex(sha string) bool {

@@ -139,7 +139,7 @@ test('preview host aliases stay consistent across bootstrap, settings and fleet 
     expect((await mock.bootstrap()).setup.hubHost.hubVersion).toBe(checked.latest.tag);
     const next = await mock.checkFleetUpdate();
     expect(next.nodes.filter((n) => n.updateAvailable && n.canSelfUpdate)).toHaveLength(0);
-    expect(next.nodes.find((n) => n.machineId === 'mac-node').updateAvailable).toBe(true);
+    expect(next.nodes.find((n) => n.machineId === 'mac-node')).toMatchObject({ appBundle: true, updateAvailable: false, canSelfUpdate: true });
   }
 });
 

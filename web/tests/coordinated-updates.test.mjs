@@ -18,7 +18,7 @@ const asset = {
   url: `https://github.com/Hebi8/hebi8-Orbit/releases/download/${version}/h8o-client-${version}-darwin-arm64.zip`,
 };
 const job = { id: 'current', target: 'all', version, state: 'checking', startedAt: 10, updatedAt: 10 };
-const desktop = { os: 'darwin', arch: 'arm64', state: 'idle', currentVersion: '0.3.6', canSelfUpdate: true, updatedAt: 1 };
+const desktop = { os: 'darwin', bundlePath: '/Applications/hebi8-Orbit.app', localRunnerId: '', arch: 'arm64', state: 'idle', currentVersion: '0.3.6', canSelfUpdate: true, updatedAt: 1 };
 let qc, host, root, fleet, applyFleet, applyDesktop, check, status, boot;
 const finishTargets = () => {
   fleet.hubVersion = version;
@@ -115,7 +115,8 @@ test('section routes consume each live check once across StrictMode renders and 
   await navigate(path);
   expect(check).toHaveBeenCalledTimes(2);
   expect(location.hash).toBe(paths.settingsSection('updates'));
-  expect(host.textContent).toContain('随本机桌面端更新');
+  expect(host.textContent).not.toContain('随本机桌面端更新');
+  expect(host.textContent).toContain('更新桌面端');
 });
 
 test('standalone controller is independent of offline duty order and exposes handover on every online full Runner', async () => {
@@ -268,3 +269,133 @@ test.each(['old', 'unknown', 'offline', 'missing', 'newly online'])(
     expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
   },
 );
+
+const mac = () => fleet.nodes.find((node) => node.machineId === 'mac-node');
+const row = (label) => [...host.querySelectorAll('.upd-row')].find((item) => item.querySelector('.upd-dev-name').textContent === label);
+const desktopRow = () => row('本机桌面端');
+const macRow = () => row('mac-node');
+function nativeDesktop(localRunnerId = 'mac-node', state = 'idle') {
+  sessionStorage.clear();
+  vi.stubGlobal('mygo', { call: vi.fn() });
+  status.mockResolvedValue({ ...desktop, localRunnerId, state });
+}
+
+test('the native shell offers both independent update actions and counts a shared app once', async () => {
+  nativeDesktop();
+  for (const node of fleet.nodes) node.updateAvailable = node.machineId === 'mac-node';
+  await open();
+  expect(host.textContent).toContain('本机核心与 CLI');
+  expect(host.textContent).toContain('全网共 1 台设备可一键更新');
+  expect(desktopRow().querySelector('button').textContent).toBe('更新桌面端');
+  expect(macRow().querySelector('button').textContent).toBe('更新');
+  await click(host.querySelector('button[data-arm-fleet-update]'));
+  expect(host.querySelector('.upd-confirm-desc').textContent).toContain('本机节点将替换整个 .app');
+  expect(host.querySelector('.upd-confirm-desc').textContent).not.toContain('自动下载并替换 .app');
+  await click(host.querySelector('.upd-confirm-acts .pri'));
+  expect(applyFleet).toHaveBeenCalledExactlyOnceWith({ target: 'all', version });
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+  expect(desktopRow().querySelector('button')).toBeNull();
+  finishTargets();
+  fleet.fleetJob = { ...job, state: 'succeeded' };
+  await tick(6100);
+  expect(applyDesktop).not.toHaveBeenCalled();
+});
+
+test.each(['desktop', 'browser'])('the %s can trigger a single Mac update and retry', async (mode) => {
+  if (mode === 'desktop') nativeDesktop();
+  else sessionStorage.clear();
+  mac().state = 'failed';
+  applyFleet.mockImplementation(async ({ target, machineId }) => {
+    fleet.fleetJob = { ...job, target, machineId };
+    return { job: fleet.fleetJob };
+  });
+  await open();
+  expect(macRow().querySelector('button').textContent).toBe('重试');
+  await click(macRow().querySelector('button'));
+  expect(applyFleet).toHaveBeenCalledExactlyOnceWith({ target: 'machine', machineId: 'mac-node', version });
+  expect(applyDesktop).not.toHaveBeenCalled();
+  if (mode === 'desktop') {
+    expect(desktopRow().textContent).toContain('随本机节点更新中');
+    expect(desktopRow().querySelector('button')).toBeNull();
+  } else {
+    expect(desktopRow()).toBeUndefined();
+    expect(status).not.toHaveBeenCalled();
+  }
+});
+
+test('desktop retry locks only the co-located app row throughout submission and install', async () => {
+  nativeDesktop('mac-node', 'failed');
+  const installing = Promise.withResolvers();
+  applyDesktop.mockReturnValue(installing.promise);
+  await open();
+  expect(desktopRow().querySelector('button').textContent).toBe('重试桌面端');
+  await click(desktopRow().querySelector('button'));
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+  expect(applyFleet).not.toHaveBeenCalled();
+  expect(macRow().querySelector('button')).toBeNull();
+  expect(macRow().textContent).toContain('随桌面端更新中');
+  installing.resolve({ ...desktop, localRunnerId: 'mac-node', state: 'installing' });
+  await tick();
+  expect(macRow().querySelector('button')).toBeNull();
+  expect(row('hub-node').querySelector('button').disabled).toBe(false);
+  expect(host.querySelector('button[data-arm-fleet-update]').disabled).toBe(true);
+});
+
+test.each(['downloading', 'verifying', 'installing', 'restarting'])('active Mac %s blocks its desktop only', async (state) => {
+  nativeDesktop();
+  mac().state = state;
+  if (state === 'restarting') mac().online = mac().canSelfUpdate = false;
+  await open();
+  expect(desktopRow().textContent).toContain('随本机节点更新中');
+  expect(desktopRow().querySelector('button')).toBeNull();
+  expect(host.querySelector('button[data-arm-fleet-update]').disabled).toBe(true);
+});
+
+test('viewer-only native desktop queues after the fleet even with a remembered Mac ID', async () => {
+  nativeDesktop('');
+  await open();
+  await confirm();
+  expect(store.getState().pendingAutoDesktopUpdate.runnerIds).toContain('mac-node');
+  await navigate(paths.home());
+  finishTargets();
+  fleet.fleetJob = { ...job, state: 'succeeded' };
+  await tick(6100);
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+});
+
+test.each([true, false])('app-managed primary relies on the desktop with other work=%s', async (otherWork) => {
+  nativeDesktop();
+  fleet.nodes = fleet.nodes.filter((node) => !node.isPrimaryHub);
+  for (const node of fleet.nodes) node.updateAvailable = otherWork && node.online;
+  Object.assign(mac(), { kind: 'hub', isPrimaryHub: true, canSelfUpdate: false, updateAvailable: true, state: 'unsupported' });
+  boot.setup.hubHost = { ...boot.setup.hubHost, machineId: 'mac-node', mode: 'hub_runner', canSelfUpdate: false, displayName: 'mac-node' };
+  await open();
+  expect(macRow().textContent).toContain('随本机桌面端更新');
+  await confirm();
+  if (otherWork) {
+    expect(applyFleet).toHaveBeenCalledTimes(1);
+    expect(applyDesktop).not.toHaveBeenCalled();
+    finishTargets();
+    fleet.fleetJob = { ...job, state: 'succeeded' };
+    await tick(6100);
+  } else {
+    expect(applyFleet).not.toHaveBeenCalled();
+  }
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+});
+
+test('late native profile identity cancels an already covered desktop step after navigation', async () => {
+  nativeDesktop('');
+  await open();
+  await confirm();
+  expect(store.getState().pendingAutoDesktopUpdate.runnerIds).toContain('mac-node');
+  await navigate(paths.home());
+  status.mockResolvedValue({ ...desktop, localRunnerId: 'mac-node' });
+  await tick(1200);
+  finishTargets();
+  fleet.fleetJob = { ...job, state: 'succeeded' };
+  await tick(6100);
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+  expect(applyDesktop).not.toHaveBeenCalled();
+});

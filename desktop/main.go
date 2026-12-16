@@ -81,7 +81,8 @@ func main() {
 	}
 
 	// Loopback setup and desktop helper endpoints.
-	setupOrigin, closeSetupSrv, err := startSetupServer(*configDir, runtimeMgr, getHubURL, func() string {
+	bridge := newDesktopBridge(*configDir, runtimeMgr, getHubURL)
+	setupOrigin, closeSetupSrv, err := startSetupServer(bridge, func() string {
 		mu.RLock()
 		defer mu.RUnlock()
 		return currentMode
@@ -135,6 +136,7 @@ func main() {
 		}
 	}
 
+	mygo.BindAs("OrbitDesktop", bridge)
 	mygo.App.SetName("hebi8/orbit")
 	mygo.App.SetVersion(Version)
 	if runtime.GOOS == "darwin" {
@@ -153,8 +155,10 @@ func main() {
 			return
 		}
 		w := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "hebi8/orbit",
-			URL:             targetURL,
+			Title: "hebi8/orbit",
+			URL:   targetURL,
+			// The active Hub can change without recreating the window. Each binding checks the live origin.
+			Page:            mygo.PageOptions{TrustedOrigins: []string{"*"}},
 			Width:           1360,
 			Height:          860,
 			MinWidth:        960,
@@ -328,11 +332,18 @@ func buildAppMenu(
 			openWin(setupOrigin + "/")
 			return
 		}
-		if getWin() == nil {
-			openWin(runtimeMgr.BuildDesktopDirectURL(hub, hash))
+		var page *mygo.Page
+		if w := getWin(); w != nil {
+			page = w.Page()
+		}
+		if page != nil && sameOriginStrings(page.URL(), hub) {
+			// Keep the React tree (including a queued desktop update) alive across menu routes.
+			openWin("")
+			fragment, _ := json.Marshal(hash)
+			_, _ = page.Eval("window.location.hash = " + string(fragment))
 			return
 		}
-		openWin(hub + "/" + hash)
+		openWin(runtimeMgr.BuildDesktopDirectURL(hub, hash))
 	}
 
 	coreAction := func(label, action string) *mygo.MenuItem {
@@ -431,6 +442,11 @@ func buildAppMenu(
 					Accelerator: "CmdOrCtrl+3",
 					Click:       func(_ *mygo.MenuItem, _ *mygo.Window) { navigateHash("#/artifacts") },
 				},
+				{
+					Label:       "管道",
+					Accelerator: "CmdOrCtrl+4",
+					Click:       func(_ *mygo.MenuItem, _ *mygo.Window) { navigateHash("#/pipelines") },
+				},
 				mygo.Separator(),
 				{
 					Label:       "刷新",
@@ -462,17 +478,17 @@ func buildAppMenu(
 }
 
 func startSetupServer(
-	configDir string,
-	runtimeMgr *RuntimeManager,
-	getHubURL func() string,
+	bridge *desktopBridge,
 	getMode func() string,
 	onSaved func(url, mode string),
 ) (string, func(), error) {
+	configDir, runtimeMgr, getHubURL := bridge.configDir, bridge.runtimeMgr, bridge.getHubURL
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", nil, err
 	}
 	setupOrigin := "http://" + ln.Addr().String()
+	bridge.setupOrigin = setupOrigin
 	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && runtimeMgr != nil {
 		runtimeMgr.SetDesktopHelperPort(tcpAddr.Port)
 	}
@@ -553,29 +569,8 @@ func startSetupServer(
 	mux.HandleFunc("POST /api/local-downloads/reveal", reveal)
 	mux.HandleFunc("OPTIONS /api/local-downloads/reveal", reveal)
 
-	statusFn := func() LocalCoreHelperResponse {
-		core := runtimeMgr.LocalCoreStatus()
-		cli := checkInstalledCLI()
-		cliVersion := ""
-		if cli.Bundled {
-			cliVersion = Version
-		}
-		return LocalCoreHelperResponse{
-			Running:       core.Running,
-			HubRunning:    core.HubRunning,
-			RunnerRunning: core.RunnerRunning,
-			CLIInstalled:  cli.Installed,
-			CLIPath:       cli.Path,
-			CLIVersion:    cliVersion,
-		}
-	}
-	updateHelper := newDesktopUpdater(func() {
-		if err := runtimeMgr.ManageCore(configDir, "stop"); err != nil {
-			log.Printf("desktop update: stop managed core: %v", err)
-		}
-		os.Exit(0)
-	})
-	localUpdateHandler := newLocalUpdateHandler(getHubURL, setupOrigin, updateHelper)
+	statusFn := bridge.localCoreStatus
+	localUpdateHandler := newLocalUpdateHandler(getHubURL, setupOrigin, bridge.updater)
 	mux.HandleFunc("GET /api/local-update/status", localUpdateHandler)
 	mux.HandleFunc("OPTIONS /api/local-update/status", localUpdateHandler)
 	mux.HandleFunc("POST /api/local-update/apply", localUpdateHandler)
@@ -751,7 +746,7 @@ func startSetupServer(
 	return "http://" + ln.Addr().String(), cleanup, nil
 }
 
-// LocalCoreHelperResponse is served to the embedded desktop WebView by the loopback desktop helper.
+// LocalCoreHelperResponse is shared by the native and loopback desktop helpers.
 type LocalCoreHelperResponse struct {
 	Running       bool   `json:"running"`
 	HubRunning    bool   `json:"hubRunning"`

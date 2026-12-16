@@ -85,7 +85,6 @@ export function MachinesPopover({
   // Observe cached update results without starting network checks from this popover.
   const fleet = useFleetUpdates(false);
   const desktop = useDesktopLocalUpdate(false);
-  const summary = summarizeFleetUpdates(fleet.data, isDesktopShell() ? desktop.data : undefined);
   const pureHub = hubHost?.mode === 'pure_hub';
   const workspaceName = workspaceNameOverride || defaultWorkspaceName || 'Home LAN';
   const [renaming, setRenaming] = useState(false);
@@ -93,6 +92,7 @@ export function MachinesPopover({
   const ime = useImeGuard();
 
   const effectiveLocalId = resolveEffectiveLocalMachineId(machines, currentMachineId || storedLocalId);
+  const summary = summarizeFleetUpdates(fleet.data, isDesktopShell() ? desktop.data : undefined, { localDesktopId: effectiveLocalId });
   const onlineCount = machines.filter((m) => m.status === 'online').length;
   const anyOnline = pureHub || machines.length === 0 || onlineCount > 0;
 

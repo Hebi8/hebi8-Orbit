@@ -178,6 +178,8 @@ type liveSlotMeta struct {
 
 // Runner is the pure-Go thin ACP runner bridging Hub (/ws/runner) and AcpAdapterDriver(s).
 type Runner struct {
+	updateMu       sync.Mutex
+	stagedBundle   string
 	primaryMu      sync.Mutex
 	prepared       *preparedHub
 	cfg            Config
@@ -1162,6 +1164,7 @@ func (r *Runner) Close(ctx context.Context) error {
 
 	r.closeActiveWS(websocket.StatusGoingAway, "runner shutting down")
 	r.wg.Wait()
+	r.discardStagedBundle()
 	r.bundleClient.CloseIdleConnections()
 
 	r.mu.Lock()
@@ -7432,7 +7435,11 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 	case "self_update":
 		if err := r.selfUpdate(ctx, req.Args); err != nil { res.Error = err.Error() } else { res.OK = true; res.Data = map[string]any{"accepted": true} }
 	case "self_update_restart":
-		res.OK = true
+		if err := r.prepareUpdateRestart(); err != nil {
+			res.Error = err.Error()
+		} else {
+			res.OK = true
+		}
 	case "probe":
 		if r.agentMgr == nil {
 			res.Error = "agent manager not enabled"

@@ -399,7 +399,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async checkFleetUpdate() {
       fleet.latest = {
         tag: 'v0.3.7', version: '0.3.7', publishedAt: new Date(now).toISOString(),
-        checkedAt: now, assets: [], htmlUrl: '', checksumsUrl: '', notes: '改进主控交接与桌面端更新体验。',
+        checkedAt: now, assets: [{
+          name: 'h8o-client-v0.3.7-darwin-arm64.zip', size: 1024, sha256: 'a'.repeat(64),
+          url: 'https://example.com/h8o-client-v0.3.7-darwin-arm64.zip',
+        }], htmlUrl: '', checksumsUrl: '', notes: '改进主控交接与桌面端更新体验。',
       };
       for (const node of fleet.nodes) node.updateAvailable = node.currentVersion !== fleet.latest.tag;
       return structuredClone(fleet);
@@ -419,7 +422,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         const machine = boot.machines.find((m) => m.machineId === node.machineId);
         if (machine) machine.runnerVersion = version;
       }
-      fleet.fleetJob = { id: 'preview-update', target, version, state: 'succeeded', startedAt: now, updatedAt: now };
+      fleet.fleetJob = { id: 'preview-update', target, machineId, version, state: 'succeeded', startedAt: now, updatedAt: now };
       return structuredClone({ job: fleet.fleetJob });
     },
     async configureFleetUpdate(input) { Object.assign(fleet.config, input); return { ...fleet.config }; },

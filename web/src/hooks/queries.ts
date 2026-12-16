@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef, useSyncExternalStore } fr
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { BootstrapResponse, BusBackplaneResponse, MachineView, ProjectView, TaskSummary } from '../generated/protocol';
 import {
-  api, ApiError, getDesktopHelperPort, getStoredClientToken, getStoredDevToken,
+  api, ApiError, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
   readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken,
 } from '../lib/api';
 import { isPreview, workspaceKey } from '../preview/mode';
@@ -110,7 +110,7 @@ export function usePipelineMark(boot: BootstrapResponse, active = false) {
 export function useBootstrap(enabled = true) {
   const attemptedHandoff = useRef(false);
   const restoreDesktopAuth = async () => {
-    if (attemptedHandoff.current || getDesktopHelperPort() === null) return false;
+    if (attemptedHandoff.current || !hasDesktopBridge()) return false;
     attemptedHandoff.current = true;
     try {
       const { code } = await api.requestDesktopAuthHandoff();

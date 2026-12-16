@@ -17,7 +17,7 @@ import {
   useFleetUpdates,
   useNetworkSettings,
 } from '../hooks/queries';
-import { api, errMsg, getDesktopHelperPort, isDesktopShell } from '../lib/api';
+import { api, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
 import { resolveEffectiveLocalMachineId } from '../lib/ide';
 import { paths, replaceHash } from '../lib/router';
 import {
@@ -71,8 +71,7 @@ export function SettingsPage({
   const netQ = useNetworkSettings(true);
   const clientsQ = useClientDevices(true);
   const inDesktop = isDesktopShell();
-  const desktopHelperPort = inDesktop ? getDesktopHelperPort() : null;
-  const hasDesktopHelper = inDesktop && desktopHelperPort !== null;
+  const hasDesktopHelper = hasDesktopBridge();
   const localCoreQ = useDesktopLocalCore(hasDesktopHelper);
   const fleetUpdatesQ = useFleetUpdates(true);
   const desktopUpdatePending = useWorkbenchStore((s) => s.desktopUpdatePending);
@@ -149,9 +148,9 @@ export function SettingsPage({
   const updateSummary = useMemo(
     () =>
       summarizeFleetUpdates(fleetUpdatesQ.data, desktopUpdateQ.data, {
-        desktopPending: desktopUpdatePending !== null,
+        desktopPending: desktopUpdatePending !== null, localDesktopId: effectiveLocalId,
       }),
-    [fleetUpdatesQ.data, desktopUpdateQ.data, desktopUpdatePending],
+    [fleetUpdatesQ.data, desktopUpdateQ.data, desktopUpdatePending, effectiveLocalId],
   );
 
   const { mutate: checkUpdates, isPending: checking } = useMutation({

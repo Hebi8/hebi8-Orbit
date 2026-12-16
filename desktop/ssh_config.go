@@ -26,10 +26,10 @@ const (
 
 // SSHTarget describes the remote machine to match against the desktop user's local ~/.ssh/config.
 type SSHTarget struct {
-	MachineID     string
-	DisplayName   string
-	TailscaleHost string
-	SSHAlias      string
+	MachineID     string `json:"machineId"`
+	DisplayName   string `json:"name"`
+	TailscaleHost string `json:"-"`
+	SSHAlias      string `json:"sshAlias"`
 }
 
 // SSHCandidate describes one matched entry from the local ~/.ssh/config.

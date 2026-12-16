@@ -66,6 +66,7 @@ type NodeUpdateStatus struct {
 	Online          bool            `json:"online"`
 	UpdateAvailable bool            `json:"updateAvailable"`
 	CanSelfUpdate   bool            `json:"canSelfUpdate"`
+	AppBundle       bool            `json:"appBundle,omitempty"`
 	State           NodeUpdateState `json:"state"`
 	Detail          string          `json:"detail,omitempty"`
 	UpdatedAt       int64           `json:"updatedAt"`
@@ -80,6 +81,7 @@ type UpdateConfig struct {
 type FleetUpdateJobStatus struct {
 	ID        string          `json:"id"`
 	Target    UpdateTarget    `json:"target"`
+	MachineID string          `json:"machineId,omitempty"`
 	Version   string          `json:"version"`
 	State     NodeUpdateState `json:"state"`
 	StartedAt int64           `json:"startedAt"`
@@ -108,6 +110,7 @@ type DesktopUpdateStatus struct {
 	OS             string          `json:"os"`
 	Arch           string          `json:"arch"`
 	BundlePath     string          `json:"bundlePath,omitempty"`
+	LocalRunnerID  *string         `json:"localRunnerId"`
 	CanSelfUpdate  bool            `json:"canSelfUpdate"`
 	State          NodeUpdateState `json:"state"`
 	Detail         string          `json:"detail,omitempty"`

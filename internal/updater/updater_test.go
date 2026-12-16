@@ -660,3 +660,75 @@ func TestArchiveContainsBinaryAndInstallNewCompanion(t *testing.T) {
 		t.Fatalf("expected newly installed h8o-busd to be removed on rollback, got err=%v", err)
 	}
 }
+
+func TestAppBundleAssetAndExtraction(t *testing.T) {
+	if !SupportedAppBundlePlatform("darwin", "arm64") || SupportedAppBundlePlatform("darwin", "amd64") ||
+		SupportedAppBundlePlatform("linux", "arm64") || SupportedAppBundlePlatform("windows", "amd64") {
+		t.Fatal("wrong signed app platforms")
+	}
+	const name = "h8o-client-v0.4.0-darwin-arm64.zip"
+	rel := &protocol.ReleaseInfo{Tag: "v0.4.0", Assets: []protocol.ReleaseAsset{
+		{Name: "hebi8-orbit-v0.4.0-darwin-arm64.tar.gz"}, {Name: name},
+	}}
+	if got, err := SelectAsset(rel, "desktop", "darwin", "arm64"); err != nil || got.Name != name {
+		t.Fatalf("app selection: %+v %v", got, err)
+	}
+	const base = "hebi8-Orbit.app/Contents/"
+	files := map[string]string{
+		base + "Info.plist": "info", base + "MacOS/h8o-client": "client", base + "Resources/bin/h8o": "cli",
+		base + "Resources/bin/h8o-runner": "runner", base + "Resources/bin/h8o-hub": "hub", base + "Resources/bin/h8o-busd": "bus",
+		"__MACOSX/._Info.plist": "appledouble", base + "._Info.plist": "appledouble",
+	}
+	stage := t.TempDir()
+	path, err := ExtractAppBundle(zipAsset(files), stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(path, "Contents/Resources/bin/h8o-runner")
+	if FindAppBundle(exe) != path || FindAppBundle("/usr/local/bin/h8o-runner") != "" {
+		t.Fatal("wrong bundle root")
+	}
+	if fi, err := os.Stat(exe); err != nil || fi.Mode().Perm()&0o111 != 0o111 {
+		t.Fatalf("missing executable permissions: %v, %v", fi, err)
+	}
+	for _, sidecar := range []string{"__MACOSX", base + "._Info.plist"} {
+		if _, err := os.Stat(filepath.Join(stage, sidecar)); !os.IsNotExist(err) {
+			t.Fatal("extracted AppleDouble metadata")
+		}
+	}
+	for _, bad := range []string{"../other", "other.app/file", base + "../../escape", base + "file:stream", base + "..\\outside"} {
+		files[bad] = "unexpected"
+		if _, err := ExtractAppBundle(zipAsset(files), t.TempDir()); err == nil {
+			t.Errorf("accepted path %q", bad)
+		}
+		delete(files, bad)
+	}
+	delete(files, base+"MacOS/h8o-client")
+	if _, err := ExtractAppBundle(zipAsset(files), t.TempDir()); err == nil {
+		t.Fatal("accepted incomplete app")
+	}
+}
+
+func TestAppBundleRejectsSymlinksAndOversizedEntries(t *testing.T) {
+	for _, symlink := range []bool{false, true} {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		h := &zip.FileHeader{Name: "hebi8-Orbit.app/Contents/Resources/bin/h8o"}
+		want := "too large"
+		if symlink {
+			h.SetMode(os.ModeSymlink | 0o777)
+			want = "unsafe"
+		} else {
+			h.UncompressedSize64 = maxArchive + 1
+		}
+		if _, err := zw.CreateRaw(h); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ExtractAppBundle(buf.Bytes(), t.TempDir()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q, got %v", want, err)
+		}
+	}
+}

@@ -26,6 +26,12 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--bundle-update-helper" {
+		if err := runner.RunBundleUpdateHelper(); err != nil {
+			log.Fatalf("app bundle update: %v", err)
+		}
+		return
+	}
 	var (
 		machineID   = flag.String("machine-id", "", "machineId registered in machines.yaml (or ORBIT_MACHINE_ID)")
 		hubWS       = flag.String("hub-ws", "", "Hub WebSocket URL (e.g. ws://127.0.0.1:4310/ws/runner)")
@@ -249,7 +255,8 @@ func main() {
 	}
 	cancel()
 	runnerLock.Release()
-	if updateRestart.Load() {
+	// A detached bundle helper owns relaunch, including GUI and LaunchAgent installs.
+	if updateRestart.Load() && !updater.InAppBundle(origExe) {
 		if code := updater.RestartUpdatedProcess(origExe, os.Args[1:]); code != 0 {
 			os.Exit(code)
 		}

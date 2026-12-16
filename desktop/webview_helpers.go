@@ -57,6 +57,11 @@ func isDownloadedFile(dir, path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+func canRevealDownload(path string) bool {
+	dir, err := mygo.App.Path(mygo.PathDownloads)
+	return err == nil && isDownloadedFile(dir, path)
+}
+
 func newDownloadRevealHandler(getHubURL func() string, setupOrigin string, reveal func(string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !checkDesktopHelperOrigin(w, r, getHubURL, setupOrigin, "POST, OPTIONS", true) {
@@ -66,8 +71,7 @@ func newDownloadRevealHandler(getHubURL func() string, setupOrigin string, revea
 		var req struct {
 			Path string `json:"path"`
 		}
-		dir, err := mygo.App.Path(mygo.PathDownloads)
-		if err != nil || json.NewDecoder(r.Body).Decode(&req) != nil || !isDownloadedFile(dir, req.Path) {
+		if json.NewDecoder(r.Body).Decode(&req) != nil || !canRevealDownload(req.Path) {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "下载文件不存在或不在下载文件夹中"})
 			return

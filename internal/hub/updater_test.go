@@ -237,7 +237,7 @@ func TestHubUpdateStatusScopingAndAppBundleFallback(t *testing.T) {
 	if len(resp.Nodes) != 1 {
 		t.Fatalf("expected 1 fallback hub node, got %d", len(resp.Nodes))
 	}
-	if resp.Nodes[0].CanSelfUpdate || resp.Nodes[0].State != protocol.UpdateUnsupported {
+	if !resp.Nodes[0].AppBundle || resp.Nodes[0].CanSelfUpdate || resp.Nodes[0].State != protocol.UpdateUnsupported {
 		t.Fatalf("bundled hub fallback = %+v, want CanSelfUpdate=false State=unsupported", resp.Nodes[0])
 	}
 

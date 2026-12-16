@@ -230,6 +230,10 @@ func applyStoredNodeState(n *protocol.NodeUpdateStatus, old protocol.NodeUpdateS
 	if old.State == protocol.UpdateUpToDate && (!n.CanSelfUpdate || n.UpdateAvailable) {
 		return false
 	}
+	// A restarting Runner temporarily loses its live capability advertisement.
+	if !n.Online && old.State == protocol.UpdateRestarting {
+		n.AppBundle = old.AppBundle
+	}
 	n.State = old.State
 	n.Detail = old.Detail
 	n.TargetVersion = old.TargetVersion
@@ -268,8 +272,8 @@ func (s *Server) nodeUnsupportedReason(n protocol.NodeUpdateStatus) string {
 	if !n.Online {
 		return "runner offline"
 	}
-	if s.runners.HasCapability(n.MachineID, protocol.RunnerCapAppBundle) {
-		return "managed by macOS app bundle; update through the desktop helper"
+	if n.AppBundle {
+		return fmt.Sprintf("no app bundle available for %s/%s", n.OS, n.Arch)
 	}
 	if n.OS == "windows" {
 		return "Windows runner self-update is unsupported"
@@ -302,7 +306,7 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 	boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
 	nodes := []protocol.NodeUpdateStatus{}
 	host := s.buildHubHostView(boot.Machines)
-	hubCan := host.CanSelfUpdate
+	hubCan, hubBundle := host.CanSelfUpdate, s.hubInAppBundle()
 	hubMachine := host.MachineID
 	hubName := host.DisplayAlias
 	if hubName == "" {
@@ -328,12 +332,19 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 			}
 			upToDate := isUpToDate(current, latest)
 			available := hasLatest && !upToDate
-			can := hubCan
+			online := primary || s.runners.IsConnected(m.MachineID)
+			can, bundle := hubCan, hubBundle
 			if !primary {
-				can = s.runners.IsConnected(m.MachineID) &&
-					!s.runners.HasCapability(m.MachineID, protocol.RunnerCapAppBundle) &&
-					goos != "windows" &&
-					updater.SupportedCorePlatform(goos, arch)
+				bundle = s.runners.HasCapability(m.MachineID, protocol.RunnerCapAppBundle)
+				if bundle {
+					can = online && updater.SupportedAppBundlePlatform(goos, arch)
+					if can && hasLatest {
+						_, err := updater.SelectAsset(latest, "desktop", goos, arch)
+						can = err == nil
+					}
+				} else {
+					can = online && updater.SupportedCorePlatform(goos, arch)
+				}
 			}
 			state := protocol.UpdateIdle
 			if !can {
@@ -348,7 +359,8 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 				CurrentVersion:  current,
 				OS:              goos,
 				Arch:            arch,
-				Online:          primary || s.runners.IsConnected(m.MachineID),
+				Online:          online,
+				AppBundle:       bundle,
 				UpdateAvailable: available,
 				CanSelfUpdate:   can,
 				State:           state,
@@ -393,6 +405,7 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 			Online:          true,
 			UpdateAvailable: available,
 			CanSelfUpdate:   hubCan,
+			AppBundle:       hubBundle,
 			State:           state,
 			UpdatedAt:       time.Now().UnixMilli(),
 			IsPrimaryHub:    true,
@@ -442,8 +455,15 @@ func (s *Server) publishUpdates() {
 
 func (s *Server) setUpdateNode(id string, state protocol.NodeUpdateState, detail, version string) {
 	u := s.updates
+	bundle := s.runners.HasCapability(id, protocol.RunnerCapAppBundle)
 	u.mu.Lock()
-	u.nodes[id] = protocol.NodeUpdateStatus{MachineID: id, State: state, Detail: detail, TargetVersion: version, UpdatedAt: time.Now().UnixMilli()}
+	if state == protocol.UpdateRestarting {
+		bundle = bundle || u.nodes[id].AppBundle
+	}
+	u.nodes[id] = protocol.NodeUpdateStatus{
+		MachineID: id, State: state, Detail: detail, TargetVersion: version,
+		UpdatedAt: time.Now().UnixMilli(), AppBundle: bundle,
+	}
 	if u.job != nil {
 		u.job.UpdatedAt = time.Now().UnixMilli()
 	}
@@ -545,6 +565,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	job := &protocol.FleetUpdateJobStatus{
 		ID:        fmt.Sprintf("upd_%d", time.Now().UnixNano()),
 		Target:    req.Target,
+		MachineID: req.MachineID,
 		Version:   rel.Tag,
 		State:     protocol.UpdateChecking,
 		StartedAt: now,
@@ -618,7 +639,7 @@ func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol
 			continue
 		}
 		if req.Target == protocol.UpdateTargetAll {
-			if !n.Online || !n.CanSelfUpdate || s.runners.HasCapability(n.MachineID, protocol.RunnerCapAppBundle) {
+			if !n.Online || !n.CanSelfUpdate {
 				s.setUpdateNode(n.MachineID, protocol.UpdateUnsupported, s.nodeUnsupportedReason(n), rel.Tag)
 				continue
 			}
@@ -727,11 +748,19 @@ func (s *Server) updateRunner(ctx context.Context, n protocol.NodeUpdateStatus, 
 		s.setUpdateNode(id, protocol.UpdateUpToDate, "", rel.Tag)
 		return
 	}
-	if !n.Online || !n.CanSelfUpdate || s.runners.HasCapability(id, protocol.RunnerCapAppBundle) {
+	if !n.Online || !n.CanSelfUpdate {
 		s.setUpdateNode(id, protocol.UpdateUnsupported, s.nodeUnsupportedReason(n), rel.Tag)
 		return
 	}
-	asset, err := updater.SelectAsset(rel, "core", n.OS, n.Arch)
+	kind := "core"
+	if s.runners.HasCapability(id, protocol.RunnerCapAppBundle) {
+		if n.IsPrimaryHub || !updater.SupportedAppBundlePlatform(n.OS, n.Arch) {
+			s.setUpdateNode(id, protocol.UpdateUnsupported, "unsupported app bundle target", rel.Tag)
+			return
+		}
+		kind = "desktop"
+	}
+	asset, err := updater.SelectAsset(rel, kind, n.OS, n.Arch)
 	if err != nil {
 		s.setUpdateNode(id, protocol.UpdateUnsupported, err.Error(), rel.Tag)
 		return
@@ -763,6 +792,7 @@ func (s *Server) updateRunner(ctx context.Context, n protocol.NodeUpdateStatus, 
 		"sha256":       sha,
 		"assetName":    asset.Name,
 		"skipHub":      skipHub,
+		"bundleUpdate": kind == "desktop",
 	}
 	res, err := s.runners.CallRPC(ctx, id, "self_update", rpcArgs, 4*time.Minute)
 	if err == nil && !res.OK {

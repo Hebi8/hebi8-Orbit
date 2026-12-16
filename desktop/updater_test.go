@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
 
 type desktopRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -27,7 +30,7 @@ func desktopAppZip(t *testing.T, extra ...string) []byte {
 	const contents = "hebi8-Orbit.app/Contents/"
 	entries := []string{
 		contents + "Info.plist", contents + "MacOS/h8o-client",
-		contents + "Resources/bin/h8o-hub", contents + "Resources/bin/h8o-runner", contents + "Resources/bin/h8o",
+		contents + "Resources/bin/h8o-hub", contents + "Resources/bin/h8o-runner", contents + "Resources/bin/h8o", contents + "Resources/bin/h8o-busd",
 	}
 	var b bytes.Buffer
 	zw := zip.NewWriter(&b)
@@ -54,7 +57,7 @@ func TestExtractDesktopZipSkipsAppleDouble(t *testing.T) {
 		contents+"CodeResources", contents+"_CodeSignature/CodeResources",
 	)
 	dir := t.TempDir()
-	bundle, err := extractDesktopZip(data, dir)
+	bundle, err := updater.ExtractAppBundle(data, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +78,7 @@ func TestExtractDesktopZipSkipsAppleDouble(t *testing.T) {
 
 func TestDesktopAppZipDryRun(t *testing.T) {
 	dir := t.TempDir()
-	path, e := extractDesktopZip(desktopAppZip(t), dir)
+	path, e := updater.ExtractAppBundle(desktopAppZip(t), dir)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -98,7 +101,7 @@ func TestDesktopAppZipDryRun(t *testing.T) {
 	w, _ := z.Create("../escape")
 	_, _ = w.Write([]byte("bad"))
 	_ = z.Close()
-	if _, e = extractDesktopZip(bad.Bytes(), t.TempDir()); e == nil {
+	if _, e = updater.ExtractAppBundle(bad.Bytes(), t.TempDir()); e == nil {
 		t.Fatal("accepted ZipSlip")
 	}
 }
@@ -119,7 +122,7 @@ func TestDesktopAppSwapDryRunRemovesBackupAndRollsBack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := swapDesktopBundle(target, staged); err != nil {
+	if err := updater.SwapStaged(target, staged); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(filepath.Join(target, "Contents", "marker"))
@@ -131,7 +134,7 @@ func TestDesktopAppSwapDryRunRemovesBackupAndRollsBack(t *testing.T) {
 	}
 
 	// Rollback when staged path does not exist.
-	if err := swapDesktopBundle(target, filepath.Join(stageDir, "missing.app")); err == nil {
+	if err := updater.SwapStaged(target, filepath.Join(stageDir, "missing.app")); err == nil {
 		t.Fatal("expected swap with missing staged bundle to fail")
 	}
 	got, err = os.ReadFile(filepath.Join(target, "Contents", "marker"))
@@ -315,16 +318,25 @@ func TestDesktopLocalUpdateHandlerAsync202And409AndJSONErrors(t *testing.T) {
 	}
 
 	// Valid request must return 202 immediately without blocking on download.
-	validBody, _ := json.Marshal(desktopUpdateRequest{
-		Version:   "v0.4.0",
-		AssetURL:  assetURL,
-		AssetName: assetName,
-	})
+	update := desktopUpdateRequest{Version: "v0.4.0", AssetURL: assetURL, AssetName: assetName}
+	validBody, _ := json.Marshal(update)
 	recOK := doPost(string(validBody))
 	if recOK.Code != http.StatusAccepted {
 		t.Fatalf("valid apply status = %d, want 202 body=%s", recOK.Code, recOK.Body.String())
 	}
 	<-startedCh
+
+	bridge := &desktopBridge{
+		configDir: t.TempDir(), updater: u,
+		getHubURL: func() string { return origin },
+		callerURL: func(context.Context) string { return origin },
+	}
+	if status, err := bridge.GetUpdateStatus(t.Context()); err != nil || status.State != "downloading" {
+		t.Errorf("native status during HTTP download: %+v %v", status, err)
+	}
+	if _, err := bridge.ApplyUpdate(t.Context(), update); !errors.Is(err, errDesktopUpdateBusy) {
+		t.Errorf("concurrent native update should share the HTTP lock: %v", err)
+	}
 
 	// Concurrent request while busy must return 409 Conflict JSON.
 	recBusy := doPost(string(validBody))

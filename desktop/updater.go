@@ -24,6 +24,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
 
 const (
@@ -38,16 +41,7 @@ var (
 	desktopReleaseFilePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
-type desktopUpdateStatus struct {
-	CurrentVersion string `json:"currentVersion"`
-	OS             string `json:"os"`
-	Arch           string `json:"arch"`
-	BundlePath     string `json:"bundlePath,omitempty"`
-	CanSelfUpdate  bool   `json:"canSelfUpdate"`
-	State          string `json:"state"`
-	Detail         string `json:"detail,omitempty"`
-	UpdatedAt      int64  `json:"updatedAt"`
-}
+type desktopUpdateStatus = protocol.DesktopUpdateStatus
 
 type desktopUpdateRequest struct {
 	Version   string `json:"version"`
@@ -84,29 +78,6 @@ func resolveDesktopExecutable(exe string) (string, error) {
 	return filepath.Clean(realPath), nil
 }
 
-func findAppBundle(exe string) string {
-	p := filepath.Clean(exe)
-	for dir := filepath.Dir(p); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if strings.HasSuffix(dir, ".app") {
-			return dir
-		}
-	}
-	return ""
-}
-
-func desktopExpectedAssetName(version, goos, goarch string) string {
-	switch goos + "/" + goarch {
-	case "darwin/arm64":
-		return "h8o-client-" + version + "-darwin-arm64.zip"
-	case "linux/amd64":
-		return "h8o-client-" + version + "-linux-amd64.tar.gz"
-	case "windows/amd64":
-		return "h8o-client-" + version + "-windows-amd64.zip"
-	default:
-		return ""
-	}
-}
-
 func newDesktopUpdater(exit func()) *desktopUpdater {
 	exe, err := resolveDesktopExecutable("")
 	if err != nil {
@@ -121,14 +92,14 @@ func newDesktopUpdaterFor(exe, goos, goarch string, httpClient *http.Client, exi
 	}
 	bundle := ""
 	if goos == "darwin" {
-		bundle = findAppBundle(exe)
+		bundle = updater.FindAppBundle(exe)
 	}
 	target := exe
 	if bundle != "" {
 		target = bundle
 	}
 	_, statErr := os.Stat(target)
-	supported := (goos == "darwin" && goarch == "arm64" && bundle != "") ||
+	supported := (updater.SupportedAppBundlePlatform(goos, goarch) && bundle != "") ||
 		(goos == "linux" && goarch == "amd64") ||
 		(goos == "windows" && goarch == "amd64")
 	return &desktopUpdater{
@@ -155,7 +126,7 @@ func (u *desktopUpdater) snapshot() desktopUpdateStatus {
 	return u.status
 }
 
-func (u *desktopUpdater) set(state, detail string) {
+func (u *desktopUpdater) set(state protocol.NodeUpdateState, detail string) {
 	u.mu.Lock()
 	u.status.State = state
 	u.status.Detail = detail
@@ -291,72 +262,11 @@ func downloadDesktop(ctx context.Context, baseClient *http.Client, raw string) (
 	return b, nil
 }
 
-func extractDesktopZip(data []byte, stageDir string) (string, error) {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return "", err
-	}
-	bundle := filepath.Join(stageDir, "hebi8-Orbit.app")
-	var total uint64
-	for _, f := range zr.File {
-		clean := filepath.Clean(filepath.FromSlash(f.Name))
-		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || strings.Contains(clean, ":") || f.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("unsafe desktop ZIP entry %q", f.Name)
-		}
-		if clean == "__MACOSX" || strings.HasPrefix(clean, "__MACOSX"+string(filepath.Separator)) || strings.HasPrefix(filepath.Base(clean), "._") {
-			continue
-		}
-		if !strings.HasPrefix(clean, "hebi8-Orbit.app"+string(filepath.Separator)) && clean != "hebi8-Orbit.app" {
-			return "", fmt.Errorf("unexpected desktop ZIP entry %q", f.Name)
-		}
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if f.UncompressedSize64 > maxDesktopArchiveSize || total+f.UncompressedSize64 > maxDesktopArchiveSize {
-			return "", errors.New("desktop ZIP entry too large")
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return "", err
-		}
-		b, err := io.ReadAll(io.LimitReader(rc, maxDesktopArchiveSize+1))
-		rc.Close()
-		if err != nil {
-			return "", err
-		}
-		if uint64(len(b)) != f.UncompressedSize64 {
-			return "", errors.New("ZIP size mismatch")
-		}
-		total += uint64(len(b))
-		dst := filepath.Join(stageDir, clean)
-		if err = os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return "", err
-		}
-		perm := f.Mode().Perm()
-		if perm == 0 {
-			perm = 0o644
-		}
-		entry := filepath.ToSlash(clean)
-		if strings.HasPrefix(entry, "hebi8-Orbit.app/Contents/MacOS/") || strings.HasPrefix(entry, "hebi8-Orbit.app/Contents/Resources/bin/") {
-			perm |= 0o111
-		}
-		if err = os.WriteFile(dst, b, perm); err != nil {
-			return "", err
-		}
-	}
-	for _, name := range []string{"Contents/Info.plist", "Contents/MacOS/h8o-client", "Contents/Resources/bin/h8o-hub", "Contents/Resources/bin/h8o-runner", "Contents/Resources/bin/h8o"} {
-		if _, err := os.Stat(filepath.Join(bundle, name)); err != nil {
-			return "", fmt.Errorf("incomplete app bundle: %s", name)
-		}
-	}
-	return bundle, nil
-}
-
 func (u *desktopUpdater) validateRequest(r desktopUpdateRequest) error {
 	if !validDesktopReleaseTag(r.Version) {
 		return errors.New("invalid release version")
 	}
-	expectedName := desktopExpectedAssetName(r.Version, u.goos, u.goarch)
+	expectedName := updater.AssetName("desktop", r.Version, u.goos, u.goarch)
 	if expectedName == "" {
 		return errors.New("desktop self-update unsupported on this platform")
 	}
@@ -448,7 +358,7 @@ func (u *desktopUpdater) runApply(ctx context.Context, r desktopUpdateRequest) (
 	}
 	target := exe
 	if u.goos == "darwin" {
-		target = findAppBundle(exe)
+		target = updater.FindAppBundle(exe)
 		if target == "" {
 			return errors.New("not running inside an app bundle")
 		}
@@ -466,12 +376,9 @@ func (u *desktopUpdater) runApply(ctx context.Context, r desktopUpdateRequest) (
 
 	var staged string
 	if u.goos == "darwin" {
-		staged, err = extractDesktopZip(data, stageDir)
+		staged, err = updater.StageAppBundle(ctx, data, stageDir)
 		if err != nil {
 			return err
-		}
-		if err = exec.CommandContext(ctx, "codesign", "--verify", "--deep", "--strict", staged).Run(); err != nil {
-			return fmt.Errorf("app signature verification failed: %w", err)
 		}
 	} else if strings.HasSuffix(r.AssetName, ".zip") {
 		staged, err = extractDesktopBinaryZip(data, stageDir)
@@ -490,29 +397,8 @@ func (u *desktopUpdater) runApply(ctx context.Context, r desktopUpdateRequest) (
 	if u.goos == "windows" {
 		helperPattern += ".exe"
 	}
-	helper, err := os.CreateTemp("", helperPattern)
+	helperPath, err := updater.CopyUpdateHelper(exe, helperPattern)
 	if err != nil {
-		return err
-	}
-	helperPath := helper.Name()
-	oldBytes, err := os.ReadFile(exe)
-	if err != nil {
-		helper.Close()
-		_ = os.Remove(helperPath)
-		return err
-	}
-	if _, err = helper.Write(oldBytes); err != nil {
-		helper.Close()
-		_ = os.Remove(helperPath)
-		return err
-	}
-	if err = helper.Chmod(0o700); err != nil {
-		helper.Close()
-		_ = os.Remove(helperPath)
-		return err
-	}
-	if err = helper.Close(); err != nil {
-		_ = os.Remove(helperPath)
 		return err
 	}
 	args := append([]string{"--update-helper", fmt.Sprint(os.Getpid()), target, staged}, os.Args[1:]...)
@@ -627,7 +513,7 @@ func runDesktopUpdateHelper(args []string) error {
 	if err := waitForProcessExit(pid, 30*time.Second); err != nil {
 		return err
 	}
-	if err := swapDesktopBundle(target, staged); err != nil {
+	if err := updater.SwapStaged(target, staged); err != nil {
 		return err
 	}
 	if strings.HasSuffix(target, ".app") {
@@ -640,22 +526,6 @@ func runDesktopUpdateHelper(args []string) error {
 		return exec.Command("open", openArgs...).Start()
 	}
 	return exec.Command(target, args[3:]...).Start()
-}
-
-func swapDesktopBundle(target, staged string) error {
-	bak := target + ".bak"
-	if err := os.RemoveAll(bak); err != nil {
-		return fmt.Errorf("remove previous backup: %w", err)
-	}
-	if err := os.Rename(target, bak); err != nil {
-		return err
-	}
-	if err := os.Rename(staged, target); err != nil {
-		_ = os.Rename(bak, target)
-		return err
-	}
-	_ = os.RemoveAll(bak)
-	return nil
 }
 
 func newLocalUpdateHandler(getHubURL func() string, setupOrigin string, u *desktopUpdater) http.HandlerFunc {
