@@ -45,6 +45,8 @@ Release looks up push and manual CI runs for the exact SHA. Pull requests test a
 2. Without a verified run, stop before packaging if either job failed, timed out, failed to start, or requires action. The gate logs the run URL.
 3. Otherwise run `fallback-verify` once. This covers missing runs, privacy-only pushes, and cancelled or skipped builds.
 
+`fallback-verify` retries a failed test once so a timing-sensitive test cannot block a release on its own. Vitest runs with `--retry=1`, and each Go module runs through [`scripts/go-test-retry.sh`](../../scripts/go-test-retry.sh), which reruns only the failed packages. A test that passes only on the retry appears as a `Flaky … test` warning annotation and in the job summary; fix it rather than relying on the retry. A second failure still stops the release. Pull requests, manual CI and `[ci]` pushes keep the single-run behavior.
+
 ## Package and publish
 
 After verification, Linux and macOS package in parallel. The self-hosted `orbit-mini` runner uses local Go and pnpm caches, signs and notarizes the app with the configured Apple credentials, and removes build outputs after upload.
