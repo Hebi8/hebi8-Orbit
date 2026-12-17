@@ -9,18 +9,21 @@ cd "$module" || exit 1
 go vet ./... || exit 1
 
 log=$(mktemp)
+trap 'rm -f "$log"' EXIT
 go test -race -count=1 ./... 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 [[ $status -eq 0 ]] && exit 0
 
 # `go test ./...` prints each package's output as one block ending in its
 # summary line, so top-level `--- FAIL:` lines belong to the next FAIL summary.
-mapfile -t failures < <(awk -F'\t' '
+failures=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && failures+=("$line")
+done < <(awk -F'\t' '
   /^--- FAIL: / { split($0, f, " "); tests = tests " " f[3]; next }
   $1 ~ /^(ok|\?) *$/ { tests = ""; next }
   $1 == "FAIL" && NF >= 2 { split($2, p, " "); print p[1] "\t" (tests == "" ? " (package)" : tests); tests = "" }
 ' "$log")
-rm -f "$log"
 [[ ${#failures[@]} -eq 0 ]] && exit "$status"
 
 pkgs=()

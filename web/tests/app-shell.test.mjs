@@ -17,8 +17,17 @@ function worker() {
   const data = new Map();
   const key = (req) => new URL(req.url ?? req, origin).href;
   const cache = {
-    match: async (req) => data.get(key(req))?.clone(),
-    put: async (req, res) => data.set(key(req), res.clone()),
+    match: async (req) => {
+      const entry = data.get(key(req));
+      return entry && new Response(entry.body, entry.init);
+    },
+    put: async (req, res) => {
+      const copy = res.clone();
+      data.set(key(req), {
+        body: await copy.arrayBuffer(),
+        init: { status: copy.status, statusText: copy.statusText, headers: [...copy.headers] },
+      });
+    },
     keys: async () => [...data.keys()].map((url) => new Request(url)),
     delete: async (req) => data.delete(key(req)),
   };
