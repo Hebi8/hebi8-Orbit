@@ -72,7 +72,7 @@ self.addEventListener('message', (event) => {
 
 async function publishShell(cache, response, previous, openingClientId) {
   if (response.status !== 200) return;
-  const html = await response.clone().text();
+  const html = await response.text();
   if (previous && html === await previous.text()) return;
 
   const assets = shellAssets(html);
@@ -86,7 +86,11 @@ async function publishShell(cache, response, previous, openingClientId) {
   const retired = previous && (await cache.keys()).map(({ url }) => url).filter((url) =>
     new URL(url).pathname.startsWith('/assets/') && !assets.has(url));
   // Commit the entry point last. Failed or interrupted transfers leave the old shell usable.
-  await cache.put('/', response);
+  await cache.put('/', new Response(html, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  }));
   if (!previous) return;
   const entries = entryPaths(html);
   await cache.put(RETIRED_ASSETS, Response.json({ version: JSON.stringify(entries), urls: retired }));
