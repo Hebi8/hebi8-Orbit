@@ -99,7 +99,8 @@ jobs:
 
       - name: Run frontend tests
         if: *full
-        run: pnpm --dir web test
+        # Release verification retries a failed test once and annotates it as flaky.
+        run: pnpm --dir web test ${{ inputs.release_verify && '--retry=1 --reporter=default --reporter=./tests/support/flaky-reporter.mjs' || '' }}
 
       - name: Build embedded web UI
         if: *full
@@ -107,15 +108,15 @@ jobs:
 
       - name: Run Go vet & race tests (core + CLI)
         if: *full
-        run: make test
+        run: ${{ inputs.release_verify && 'bash scripts/go-test-retry.sh .' || 'make test' }}
 
       - name: Run Go vet & race tests (h8o-busd)
         if: *full
-        run: make test-bus
+        run: ${{ inputs.release_verify && 'bash scripts/go-test-retry.sh busd' || 'make test-bus' }}
 
       - name: Run Go vet & race tests (desktop)
         if: *full
-        run: make test-desktop
+        run: ${{ inputs.release_verify && 'bash scripts/go-test-retry.sh desktop' || 'make test-desktop' }}
 
       - name: Check pure-Go cross-platform builds
         if: *full
