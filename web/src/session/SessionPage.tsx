@@ -268,6 +268,32 @@ export function SessionPage({
     return () => ro.disconnect();
   }, [sessEl, taskId, childDrawerOpen]);
 
+  const clampDrawerWidth = (rawW: number, curStageW = stageWidth || (sessRef.current?.getBoundingClientRect().width ?? 0)) => {
+    const maxAllowed =
+      curStageW > 0
+        ? Math.min(SUB_DRAWER_MAX, Math.max(SUB_DRAWER_NARROW_MIN, curStageW - SUB_DRAWER_MAIN_MIN))
+        : SUB_DRAWER_MAX;
+    const minDrawer = Math.min(SUB_DRAWER_MIN, maxAllowed);
+    return Math.round(Math.min(maxAllowed, Math.max(minDrawer, rawW)));
+  };
+
+  // Keep v4 340px floor & 440px default on wide desktop; on narrow desktop (e.g. 920px => 700px stage)
+  // default balances ~350px/345px before explicit drag, while explicit drag reaches Math.min(680, stageWidth - 280) (420px at 920px).
+  const effectiveDrawerWidth =
+    !hasExplicitDrawerWidth && stageWidth > 0 && stageWidth < 900
+      ? clampDrawerWidth(Math.min(drawerWidth, Math.max(SUB_DRAWER_MIN, Math.floor(stageWidth * 0.5))), stageWidth)
+      : clampDrawerWidth(drawerWidth, stageWidth);
+
+  // Sync live ChildSessionDrawer width onto .app-stage so TrymentClock occultation parallax tracks sash drags smoothly.
+  useLayoutEffect(() => {
+    const stageEl = sessEl?.closest('.app-stage') as HTMLElement | null;
+    if (!stageEl || !childDrawerOpen) return;
+    stageEl.style.setProperty('--orbit-drawer-w', `${effectiveDrawerWidth}px`);
+    return () => {
+      stageEl.style.removeProperty('--orbit-drawer-w');
+    };
+  }, [sessEl, childDrawerOpen, effectiveDrawerWidth]);
+
   // Keep `--composer-dock-h` synchronized to the MAX natural height of BOTH main & child Composer docks
   // (accounting for multiline textarea growth, pending Review annotation rows, banners, and ref chips),
   // guaranteeing Δtop = 0px and Δheight = 0px across every state and smooth snap-back to 113px when cleared.
@@ -725,22 +751,6 @@ export function SessionPage({
       )}
     </>
   );
-
-  const clampDrawerWidth = (rawW: number, curStageW = stageWidth || (sessRef.current?.getBoundingClientRect().width ?? 0)) => {
-    const maxAllowed =
-      curStageW > 0
-        ? Math.min(SUB_DRAWER_MAX, Math.max(SUB_DRAWER_NARROW_MIN, curStageW - SUB_DRAWER_MAIN_MIN))
-        : SUB_DRAWER_MAX;
-    const minDrawer = Math.min(SUB_DRAWER_MIN, maxAllowed);
-    return Math.round(Math.min(maxAllowed, Math.max(minDrawer, rawW)));
-  };
-
-  // Keep v4 340px floor & 440px default on wide desktop; on narrow desktop (e.g. 920px => 700px stage)
-  // default balances ~350px/345px before explicit drag, while explicit drag reaches Math.min(680, stageWidth - 280) (420px at 920px).
-  const effectiveDrawerWidth =
-    !hasExplicitDrawerWidth && stageWidth > 0 && stageWidth < 900
-      ? clampDrawerWidth(Math.min(drawerWidth, Math.max(SUB_DRAWER_MIN, Math.floor(stageWidth * 0.5))), stageWidth)
-      : clampDrawerWidth(drawerWidth, stageWidth);
 
   return (
     <main className="main">

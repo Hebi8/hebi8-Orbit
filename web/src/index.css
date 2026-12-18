@@ -172,9 +172,15 @@ select.field {
 /* =====================================================================
    App shell
    ===================================================================== */
-.app { height: 100vh; height: 100dvh; display: grid; grid-template-columns: 248px minmax(0, 1fr); overflow: hidden; transition: grid-template-columns 0.2s ease; }
-.app.side-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
-.app-stage { position: relative; isolation: isolate; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg); }
+.app { --sidebar-w: 248px; height: 100vh; height: 100dvh; display: grid; grid-template-columns: 248px minmax(0, 1fr); overflow: hidden; transition: grid-template-columns 0.2s ease; }
+.app.side-collapsed { --sidebar-w: 0px; grid-template-columns: 0 minmax(0, 1fr); }
+.app-stage {
+  --stage-w: calc(100vw - var(--sidebar-w, 248px));
+  --tryment-size: clamp(360px, min(78vh, calc(var(--stage-w) * 0.49)), 980px);
+  --orbit-corridor-left: clamp(20px, calc(var(--stage-w) * 0.042), 68px);
+  --orbit-drawer-w: 0px;
+  position: relative; isolation: isolate; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg);
+}
 .app-stage > .main { flex: 1; min-height: 0; }
 
 /* Quiet dismissible failover / route banner (desktop + mobile) */
@@ -571,12 +577,14 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 
 /* A single open edge. Split docks extend the line across the resize handle. */
 .cwrap {
+  --cwrap-corridor-px: 24px;
   flex: none; padding: 11px 24px 14px;
   background: var(--filament) top / 100% 1px no-repeat; overflow: visible; position: relative; z-index: 4;
 }
 .cwrap.in-drawer,
 .cwrap.is-compact,
 .sess.has-child-drawer .sess-body > .cwrap {
+  --cwrap-corridor-px: 10px;
   padding: 10px 10px 14px;
 }
 .composer-standalone-wrap { display: flex; flex-direction: column; gap: 6px; }
@@ -735,7 +743,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .rev-handle:hover::after, .rev-handle:focus-visible::after { content: ""; position: absolute; inset-block: 0; left: 4px; width: 2px; background: var(--accent); opacity: 0.7; }
 .rev-right > .sess-body { flex: 1; min-height: 0; }
 .sess-body.compact .tl { max-width: none; padding: 14px 16px 28px; }
-.sess-body.compact .cwrap { padding: 10px 10px 14px; }
+.sess-body.compact .cwrap { --cwrap-corridor-px: 10px; padding: 10px 10px 14px; }
 .sess-body.compact .composer { max-width: none; }
 
 .wf { flex: none; height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-top: 1px solid var(--line); }
@@ -1086,7 +1094,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .rt-pill {
   position: relative; height: 23px; padding: 0 5px; border-radius: 5px;
   color: var(--muted); font-size: 11px; display: inline-flex; align-items: center; gap: 2px;
-  flex: 0 1 auto; min-width: 0; cursor: pointer;
+  flex: 0 1 auto; min-width: 0; overflow: hidden; cursor: pointer;
   transition: background var(--motion-fast), color var(--motion-fast);
 }
 .rt-pill-agent { flex: 0 1 auto; min-width: 34px; max-width: 86px; }
@@ -1105,24 +1113,11 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .ref-trigger-cnt { display: none; font-size: 10px; font-variant-numeric: tabular-nums; }
 
 /* Tight single-line truncation in split drawers, split main col & compact panes (never wrap, never grow height) */
-.composer.in-drawer .composer-meta-bar,
-.composer.is-compact .composer-meta-bar,
-.sess.has-child-drawer .composer .composer-meta-bar { gap: 4px; }
-.composer.in-drawer .runtime-controls,
-.composer.in-drawer .rt-scroll,
-.composer.is-compact .runtime-controls,
-.composer.is-compact .rt-scroll,
-.sess.has-child-drawer .composer .runtime-controls,
-.sess.has-child-drawer .composer .rt-scroll { gap: 1px; }
-.composer.in-drawer .ref-trigger,
-.composer.is-compact .ref-trigger,
-.sess.has-child-drawer .composer .ref-trigger { padding: 0 5px; gap: 3px; }
-.composer.in-drawer .rt-pill,
-.composer.is-compact .rt-pill,
-.sess.has-child-drawer .composer .rt-pill { padding: 0 3px; gap: 1px; }
-.composer.in-drawer .tel-btn,
-.composer.is-compact .tel-btn,
-.sess.has-child-drawer .composer .tel-btn { padding: 0 4px; font-size: 10px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .composer-meta-bar { gap: 4px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) :is(.runtime-controls, .rt-scroll) { gap: 1px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .ref-trigger { padding: 0 5px; gap: 3px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .rt-pill { padding: 0 3px; gap: 1px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .tel-btn { padding: 0 4px; font-size: 10px; }
 
 /* Icon-only permission mode trigger & viewport-clamped portal menu */
 .perm-anchor { position: relative; display: inline-flex; align-items: center; flex: none; }
@@ -1299,10 +1294,12 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .mtabs { display: none; }
 .only-mobile { display: none !important; }
 
-@media (max-width: 980px) {
-  .app { grid-template-columns: 220px minmax(0, 1fr); }
+@media (min-width: 768px) and (max-width: 980px) {
+  .app:not(.side-collapsed) { --sidebar-w: 220px; grid-template-columns: 220px minmax(0, 1fr); }
   .side-in { width: 220px; }
-  .cwrap { padding: 10px 12px 14px; }
+}
+@media (max-width: 980px) {
+  .cwrap { --cwrap-corridor-px: 12px; padding: 10px 12px 14px; }
 }
 
 @media (max-width: 1100px) {
@@ -1313,7 +1310,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 @media (max-width: 767px) {
   .only-mobile { display: inline-flex !important; }
   .no-mobile { display: none !important; }
-  .app, .app.side-collapsed { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .app, .app.side-collapsed { --sidebar-w: 0px; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
   .side { display: none; }
   .app-stage { grid-row: 1; z-index: 1; }
   .route-banner { padding: 6px 12px; font-size: 11.5px; gap: 8px; }
@@ -1329,7 +1326,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .page { padding: 18px 14px 40px; }
   .tl, .pa-msgs { padding: 16px 14px 28px; }
   .drill-banner { padding: 10px 14px 0; }
-  .cwrap { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+  .cwrap { --cwrap-corridor-px: 10px; padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
   .composer { padding: 8px 8px 7px 10px; }
   .composer.is-standalone { padding: 10px 10px 8px; }
   .composer textarea.composer-ta-dock, .composer textarea.composer-ta-standalone, .ask textarea, .composer-ta, .bin input, .ck-in input, .field, .gh-draft-inner textarea { font-size: 16px !important; }
@@ -3401,6 +3398,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .rt-pill { padding: 0 3px; gap: 1px; font-size: 10.5px; }
   .rt-pill-agent { max-width: 68px; }
   .rt-pill-model { max-width: 92px; }
+  .rt-pill-effort { flex: 0 1 auto; min-width: 28px; }
   .perm-icon-btn { width: 22px; height: 22px; }
   .tel-btn { padding: 0 4px; font-size: 10px; gap: 3px; }
   .cfoot-acts { gap: 4px; }
@@ -3411,14 +3409,28 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .ref-trigger { padding: 0 4px; }
   .rt-sep { font-size: 9px; }
   .rt-pill { padding: 0 2px; gap: 1px; font-size: 10px; }
-  .rt-pill-agent { min-width: 34px; max-width: 56px; }
-  .rt-pill-model { min-width: 44px; max-width: 78px; }
-  .rt-pill-effort { flex: 0 0 auto; min-width: 28px; }
+  .rt-pill-agent { min-width: 28px; max-width: 56px; }
+  .rt-pill-model { min-width: 36px; max-width: 78px; }
+  .rt-pill-effort { flex: 0 1 auto; min-width: 26px; }
   .rt-pill-chev { width: 8px; height: 8px; }
   .perm-icon-btn { width: 21px; height: 21px; }
   .tel-btn { padding: 0 3px; font-size: 9.5px; gap: 2px; }
   .cfoot-acts { gap: 3px; }
   .send-icon-btn { width: 26px; height: 26px; }
+}
+
+@container composer-bar (max-width: 295px) {
+  .composer-meta-bar { gap: 2px; }
+  .ref-trigger { padding: 0 3px; gap: 2px; }
+  .rt-sep { display: none; }
+  .rt-pill { padding: 0 2px; gap: 1px; }
+  .rt-pill-agent { min-width: 22px; max-width: 42px; }
+  .rt-pill-model { min-width: 26px; max-width: 56px; }
+  .rt-pill-effort { flex: 0 1 auto; min-width: 22px; }
+  .perm-icon-btn { width: 20px; height: 20px; }
+  .tel-btn { padding: 0 2px; gap: 2px; font-size: 9px; }
+  .cfoot-acts, .cfoot-send-slot { gap: 2px; }
+  .send-icon-btn { width: 24px; height: 24px; }
 }
 
 /* Keep ReviewOverlay dialog generous at 920px–1120px desktop so left code (>=550px) & right session (>=340px) both stay usable */
@@ -4000,7 +4012,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 
 /* Hidden-inset window. Only empty chrome is draggable. */
 :root[data-desktop] {
-  --chrome-height: max(env(titlebar-area-height, 0px), var(--mygo-titlebar-height, 36px), 36px);
+  --chrome-height: max(env(titlebar-area-height, 0px), var(--mygo-titlebar-height, 38px), 38px);
   --chrome-left: var(--mygo-titlebar-inset-left, var(--mygo-titlebar-left, 76px));
   --chrome-right: var(--mygo-titlebar-inset-right, 0px);
 }
@@ -4009,17 +4021,19 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 [data-desktop] .traffic-space { height: max(var(--chrome-height), var(--mygo-titlebar-controls-bottom, 0px)); flex: none; }
 [data-desktop] .window-drag:is(.thead, .route-banner) { min-height: var(--chrome-height); padding-right: calc(var(--chrome-right) + 14px); }
 [data-desktop] .side-collapsed .window-drag:is(.thead, .route-banner) { padding-left: calc(var(--chrome-left) + 12px); }
+[data-desktop] .side-collapsed .window-drag.thead:not(.thead-session) { height: var(--chrome-height); min-height: var(--chrome-height); }
+[data-desktop] .side-collapsed .window-drag.thead.thead-session { padding-top: 8px; padding-bottom: 7px; }
 [data-desktop] .rev-dialog { max-height: calc(100dvh - 2 * var(--chrome-height)); }
 [data-desktop] :is(.onb-shell, .auth-gate) { padding-top: var(--chrome-height); }
 
-/* TrymenT: an optical instrument on the canvas, never a foreground timer. */
+/* TrymenT: an optical instrument on the canvas, framing right-side negative space and occulting cleanly under drawers. */
 .tryment { position: absolute; inset: 0; z-index: 0; pointer-events: none; user-select: none; overflow: hidden; color: var(--tryment-steel); }
 .tryment-stage {
-  --tryment-size: clamp(500px, min(80vh, 52vw), 1040px);
   position: absolute; top: 50%; aspect-ratio: 1;
   width: var(--tryment-size);
   right: calc(var(--tryment-size) * -0.30);
-  transform: translateY(-50%); transition: opacity .5s ease;
+  transform: translate3d(0, -50%, 0);
+  transition: opacity .42s ease, transform .34s cubic-bezier(.22, 1, .36, 1);
   mask-image: radial-gradient(circle, rgb(0 0 0 / .42), rgb(0 0 0 / .92) 48%, #000);
 }
 .tryment-ring {
@@ -4030,12 +4044,197 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .tryment-date {
   position: absolute; right: 24px; bottom: 20px; text-align: right; display: grid; gap: 3px;
   font-size: 11px; letter-spacing: .04em;
+  transition: transform .34s cubic-bezier(.22, 1, .36, 1), opacity .3s ease;
 }
 .tryment-date span:first-child { font-size: 9.5px; letter-spacing: .18em; color: var(--muted); }
 .app-stage:has(.cwrap):not(:has(.fcard)) .tryment-date {
   bottom: 3px; display: flex; align-items: center; gap: 12px; opacity: .65;
 }
 .app-stage:has(:is(.sess, .set-layout, .pset-parts, .nt-wrap)) .tryment-stage { opacity: .58; }
+
+@media (min-width: 768px) {
+  .app-stage:has(.sess > .dock > .fcard) { --orbit-drawer-w: 256px; }
+  .app-stage:has(.sess > .dock > .board) { --orbit-drawer-w: 360px; }
+  .app-stage:has(.sess > .dock.h8-dock) { --orbit-drawer-w: min(390px, 44vw); }
+
+  /* Solid paper occultation on desktop right docks & split drawers */
+  .sess > .dock > :is(.fcard, .board, .h8-drawer),
+  .sess > .sub-drawer {
+    background-color: var(--bg);
+    box-shadow: -16px 0 32px -20px rgb(0 0 0 / .45);
+    position: relative;
+    z-index: 6;
+  }
+  :root[data-mode="light"] .sess > .dock > :is(.fcard, .board, .h8-drawer),
+  :root[data-mode="light"] .sess > .sub-drawer {
+    box-shadow: -14px 0 28px -20px rgb(25 39 62 / .15);
+  }
+
+  /* Leftward orbital parallax + tucked epoch stamp clear of composer telemetry ring */
+  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment:not([data-phase="umbra"]) .tryment-stage {
+    transform: translate3d(calc(var(--orbit-drawer-w, 0px) * -0.42), -50%, 0);
+    opacity: .80;
+  }
+  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date {
+    transform: translate3d(calc(var(--orbit-drawer-w, 0px) * -1 - 4px), 0, 0);
+    bottom: 2px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+    opacity: .56;
+    max-width: calc(var(--stage-w) - var(--orbit-drawer-w, 0px) - 28px);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date > span:first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date > span:last-child {
+    flex: none;
+  }
+
+  /* Staggered figure-ground turn interlock in primary conversation column */
+  .sess-body:not(.in-drawer):not(.compact) .ub,
+  .sess-body:not(.in-drawer):not(.compact) .udetail,
+  .sess-body:not(.in-drawer):not(.compact) .qb .bub {
+    max-width: 68%;
+  }
+  .sess-body:not(.in-drawer):not(.compact) .turn > :is(.react-host, .md, .proc-details) {
+    max-width: 88%;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1080px) {
+  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date {
+    gap: 6px;
+  }
+  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date > span:first-child {
+    font-size: 8.5px;
+    letter-spacing: .06em;
+  }
+}
+
+@media (min-width: 960px) {
+  /* Yield corridor inset smoothly when user widens ChildSessionDrawer into narrow main-column territory */
+  .sess.has-child-drawer {
+    --orbit-split-corridor-left: min(
+      var(--orbit-corridor-left),
+      max(0px, calc(var(--stage-w) - var(--orbit-drawer-w, 440px) - 304px))
+    );
+  }
+  .sess.has-child-drawer
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .cwrap:not(.is-resting) {
+    --cwrap-corridor-px: min(10px, var(--orbit-split-corridor-left));
+    padding-left: var(--cwrap-corridor-px);
+  }
+
+  /* Asymmetric left reading corridor reserving right negative-space bay for TrymentClock */
+  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > :is(.tl, .drill-banner),
+  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > div > :is(.tl, .drill-banner),
+  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > :is(.tl, .drill-banner),
+  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > div > :is(.tl, .drill-banner) {
+    margin-left: var(--orbit-corridor-left);
+    margin-right: 0;
+    max-width: min(
+      760px,
+      max(420px, calc(var(--stage-w) - var(--orbit-corridor-left) - (var(--tryment-size) * 0.67) - 18px))
+    );
+  }
+  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .cwrap > :is(.composer, .h8-prompt-wrap),
+  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .sess-body:not(.in-drawer):not(.compact)
+    > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    --comp-corridor-ml: max(0px, calc(var(--orbit-corridor-left) - var(--cwrap-corridor-px, 24px)));
+    width: calc(100% - var(--comp-corridor-ml));
+    margin-left: var(--comp-corridor-ml);
+    margin-right: 0;
+    max-width: min(
+      760px,
+      max(420px, calc(var(--stage-w) - var(--orbit-corridor-left) - (var(--tryment-size) * 0.67) - 18px))
+    );
+  }
+
+  /* Pin identical left reading axis when a right dock or split drawer opens (0px horizontal jump) */
+  .sess:has(> .dock)
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > :is(.tl, .drill-banner),
+  .sess:has(> .dock)
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > div > :is(.tl, .drill-banner),
+  .sess:has(> .dock)
+    > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > :is(.tl, .drill-banner),
+  .sess:has(> .dock)
+    > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > div > :is(.tl, .drill-banner) {
+    margin-left: var(--orbit-corridor-left);
+    margin-right: auto;
+    max-width: 760px;
+  }
+  .sess:has(> .dock)
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .cwrap > :is(.composer, .h8-prompt-wrap),
+  .sess:has(> .dock)
+    > .sess-body:not(.in-drawer):not(.compact)
+    > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    --comp-corridor-ml: max(0px, calc(var(--orbit-corridor-left) - var(--cwrap-corridor-px, 24px)));
+    width: calc(100% - var(--comp-corridor-ml));
+    margin-left: var(--comp-corridor-ml);
+    margin-right: auto;
+    max-width: 760px;
+  }
+
+  .sess.has-child-drawer
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > :is(.tl, .drill-banner),
+  .sess.has-child-drawer
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .stage > div > :is(.tl, .drill-banner) {
+    margin-left: var(--orbit-split-corridor-left);
+    margin-right: auto;
+    max-width: 760px;
+  }
+  .sess.has-child-drawer
+    > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
+    > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    --comp-corridor-ml: max(0px, calc(var(--orbit-split-corridor-left) - var(--cwrap-corridor-px, 10px)));
+    width: calc(100% - var(--comp-corridor-ml));
+    margin-left: var(--comp-corridor-ml);
+    margin-right: auto;
+    max-width: 760px;
+  }
+
+  .app-stage:has(.sess):not(:has(.sess.has-child-drawer, .sess > .dock)) .tryment:not([data-phase="umbra"]) .tryment-stage {
+    opacity: .84;
+  }
+}
+
+@media (min-width: 960px) and (prefers-reduced-motion: no-preference) {
+  .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) > .stage > :is(.tl, .drill-banner),
+  .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) > .stage > div > :is(.tl, .drill-banner),
+  .sess > .sess-body:not(.in-drawer):not(.compact) > .stage > :is(.tl, .drill-banner),
+  .sess > .sess-body:not(.in-drawer):not(.compact) > .stage > div > :is(.tl, .drill-banner),
+  .sess > .session-main-col > .sess-body:not(.in-drawer):not(.compact) > .cwrap > :is(.composer, .h8-prompt-wrap),
+  .sess > .sess-body:not(.in-drawer):not(.compact) > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    transition: max-width .3s cubic-bezier(.22, 1, .36, 1);
+  }
+}
+
 .app-stage .tryment[data-phase="umbra"] .tryment-stage { opacity: .28; }
 @media (min-width: 1180px) {
   .nt-wrap { margin-left: max(4%, calc(50% - 435px)); }
@@ -4057,7 +4256,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .set-mach-card, .pset-part, .upd-summary-card, .set-panel { padding-block: 4px; }
 .gh-comment-wrap, .doc-code { border-left: 1.5px solid var(--accent-line); }
 .cwrap.is-resting, .sess.has-child-drawer .sess-body > .cwrap.is-resting,
-.sess-body.compact .cwrap.is-resting { padding: 0; }
+.sess-body.compact .cwrap.is-resting { --cwrap-corridor-px: 0px; padding: 0; }
 .rest-rail, .sess.has-child-drawer .composer.rest-rail {
   height: 46px; flex: none; padding: 0 14px; justify-content: center;
   font-size: 12px; color: var(--tryment-steel); white-space: nowrap; overflow: hidden;
@@ -4072,19 +4271,22 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
     .nt-pop, .rail-cmt-pop, .sess-more-menu, .rev-dialog) {
   background: var(--overlay); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
 }
-@media (max-width: 1100px) {
-  .sess > .dock.has-card > :is(.fcard, .h8-drawer), .sess > .dock.mobile-open > .board {
-    background: var(--overlay); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
-  }
+@media (min-width: 768px) and (max-width: 1100px) {
   .tryment-stage { opacity: .58; }
-  .app-stage:has(.cwrap) .tryment-date {
+  .app-stage:has(.cwrap):not(:has(.sess.has-child-drawer, .sess > .dock)) .tryment-date {
     bottom: 3px; display: flex; align-items: center; gap: 12px; opacity: .65;
   }
 }
 @media (max-width: 767px) {
+  .sess > .dock.has-card > :is(.fcard, .h8-drawer), .sess > .dock.mobile-open > .board {
+    background: var(--overlay); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+  }
   .tryment-stage { width: min(110vw, 82vh); right: -48vw; }
   .app-stage .tryment .tryment-stage { opacity: .36; }
   .app-stage .tryment[data-phase="umbra"] .tryment-stage { opacity: .22; }
+  .app-stage:has(.cwrap) .tryment-date {
+    bottom: 3px; display: flex; align-items: center; gap: 12px; opacity: .65;
+  }
   .tryment-date { right: 16px; }
   .visual-styles { gap: 5px 10px; }
 }
@@ -4107,9 +4309,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .media-scroll img { max-width: none; }
 .media-scroll button[aria-pressed="false"] img { max-width: 94vw; max-height: calc(92dvh - 56px); }
 .media-scroll button[aria-pressed="true"] { cursor: zoom-out; }
-@media (prefers-reduced-motion: reduce) {
-  .tryment-stage, .tryment-ring, .rest-rail { transition: none; animation: none; }
-}
+
 
 /* Context details share the open right rail in sessions and the Hebi8 tree. */
 .h8-decisions {
@@ -4230,58 +4430,148 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .react-bar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
+  width: fit-content;
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--motion-fast);
 }
-.react-host:hover > .react-bar,
-.react-host:focus-within > .react-bar,
-.react-bar.has-active,
-.react-bar.is-touch-open {
+/* Idle (un-reacted): out of document flow (0px vertical occupancy), left-anchored in the 16px inter-item margin clear of right overlays and adjacent rows */
+.react-bar:not(.has-active) {
+  position: absolute;
+  left: 0;
+  right: auto;
+  top: 100%;
+  bottom: auto;
+  z-index: 5;
+  height: 15px;
+  margin-top: 0;
+  padding: 0 2px;
+  gap: 1px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--raised) 86%, transparent);
+  border: 1px solid var(--line);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  transform: translateY(-1px) scale(0.96);
+}
+.react-host:hover > .react-bar:not(.has-active),
+.react-host:focus-within > .react-bar:not(.has-active),
+.react-bar.is-touch-open:not(.has-active) {
+  opacity: 0.68;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+.react-host > .react-bar:not(.has-active):hover {
+  opacity: 1;
+  border-color: var(--line2);
+}
+.react-bar:not(.has-active) .react-chip {
+  width: 18px;
+  height: 13px;
+  padding: 0;
+  justify-content: center;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  font-size: 10px;
+  line-height: 1;
+  filter: grayscale(0.45);
+  opacity: 0.78;
+}
+.react-bar:not(.has-active) .react-chip:hover:not(:disabled),
+.react-bar:not(.has-active) .react-chip:focus-visible {
+  background: var(--hover2);
+  filter: none;
+  opacity: 1;
+}
+/* Active (Telegram-style implicit badge): fit-content inline tag showing only active/agent emoji(s) during reading */
+.react-bar.has-active {
+  position: relative;
+  margin-top: 3px;
+  gap: 0;
   opacity: 1;
   pointer-events: auto;
 }
 .react-chip {
-  height: 22px;
-  padding: 0 7px;
+  height: 18px;
+  padding: 0 6px;
   border-radius: 99px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--panel) 72%, transparent);
-  color: var(--muted);
-  font-size: 11.5px;
+  border: 0;
+  background: color-mix(in srgb, var(--tryment-steel) 12%, transparent);
+  color: var(--fg2);
+  font-size: 10.5px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .react-bar {
+    transition: opacity var(--motion-fast), transform var(--motion-fast);
+  }
+  .react-chip {
+    transition: background var(--motion-fast), color var(--motion-fast), opacity var(--motion-fast), max-width var(--motion-fast), padding var(--motion-fast);
+  }
+}
+.react-bar.has-active .react-chip:is(.is-active, .has-agent) {
+  margin-right: 3px;
 }
 .react-chip:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--line2);
+  background: color-mix(in srgb, var(--tryment-steel) 20%, transparent);
   color: var(--fg);
 }
 .react-chip.is-active {
-  border-color: var(--accent-line);
-  background: var(--accent-bg);
+  background: color-mix(in srgb, var(--tryment-steel) 18%, transparent);
   color: var(--fg);
 }
 .react-chip.has-agent {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+/* Visually collapse unselected emojis while keeping them in keyboard Tab focus order */
+.react-bar.has-active .react-chip:not(.is-active):not(.has-agent) {
+  max-width: 0;
+  padding-inline: 0;
+  margin-right: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.react-host:hover > .react-bar.has-active .react-chip:not(.is-active):not(.has-agent),
+.react-host:focus-within > .react-bar.has-active .react-chip:not(.is-active):not(.has-agent),
+.react-bar.has-active.is-touch-open .react-chip:not(.is-active):not(.has-agent) {
+  max-width: 32px;
+  padding-inline: 4px;
+  margin-right: 2px;
+  opacity: 0.46;
+  pointer-events: auto;
+  background: transparent;
+  filter: grayscale(0.55);
+}
+.react-host:hover > .react-bar.has-active .react-chip:not(.is-active):not(.has-agent):hover:not(:disabled),
+.react-host:focus-within > .react-bar.has-active .react-chip:not(.is-active):not(.has-agent):focus-visible {
+  background: var(--hover);
+  filter: none;
+  opacity: 1;
 }
 .react-chip:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: default;
 }
 .react-agent-mark {
-  font-size: 9.5px;
-  color: var(--accent);
-  letter-spacing: 0.02em;
+  font-size: 0;
+  line-height: 0;
+  display: inline-flex;
+  align-items: center;
+}
+.react-agent-mark::before {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: inline-block;
 }
 
 .bus-reply-seg {
-  margin-block: 6px;
+  margin: 6px 0 16px;
 }
 .bus-reply-bubble {
   padding: 7px 11px;
@@ -4513,4 +4803,11 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   color: var(--muted);
   white-space: pre-wrap;
   line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tryment-stage, .tryment-ring, .tryment-date, .tl, .drill-banner, .composer, .h8-prompt-wrap, .rest-rail, .react-bar, .react-chip, .is-anchor-flash {
+    transition: none;
+    animation: none;
+  }
 }
