@@ -2,9 +2,9 @@ import {
   createContext, useContext, useEffect, useId, useRef, useState, type ReactNode,
 } from 'react';
 import { useQueryClient, type UseQueryResult } from '@tanstack/react-query';
-import { ChevronRight, Copy, Plus } from 'lucide-react';
+import { ChevronRight, Copy, Plus, X } from 'lucide-react';
 import type { BootstrapResponse, BusSpawnOptions, WorkspacePresenceStatus } from '../../generated/protocol';
-import { refreshBus } from '../../hooks/queries';
+import { refreshBus, type BackplaneSample } from '../../hooks/queries';
 import { ApiError, assertWorkWrite, errMsg } from '../../lib/api';
 import { useImeGuard } from '../../lib/ime';
 import type { PipelineView } from '../../lib/router';
@@ -31,6 +31,7 @@ export function usePendingWrites() {
 export const PipelineContext = createContext<{
   boot: BootstrapResponse;
   view: PipelineView;
+  sample?: BackplaneSample;
   locked: boolean;
   offline: boolean;
   disabled: boolean;
@@ -113,11 +114,11 @@ export function SpawnInfo({ config }: { config: BusSpawnOptions }) {
   return <div className="pipe-sub">新线程 · {[title, machineId, adapter, model, effort, tags?.join(', ')].filter(Boolean).join(' · ') || '项目默认'}</div>;
 }
 
-export function Section({ title, children, actions, id }: {
-  title: string; children: ReactNode; actions?: ReactNode; id?: string;
+export function Section({ title, children, actions, id, hidden }: {
+  title: string; children: ReactNode; actions?: ReactNode; id?: string; hidden?: boolean;
 }) {
   return (
-    <section className="pipe-section" id={id} aria-label={title}>
+    <section className="pipe-section" id={id} aria-label={title} hidden={hidden}>
       <div className="pipe-section-head"><h2>{title}</h2>{actions}</div>
       {children}
     </section>
@@ -126,13 +127,13 @@ export function Section({ title, children, actions, id }: {
 
 export function AddButton({ label, open, onClick }: { label: string; open: boolean; onClick: () => void }) {
   const { locked } = usePipeline();
-  return <button type="button" aria-expanded={open} aria-label={label} title={label}
-    className="pipe-add" disabled={locked} onClick={onClick}><Plus size={16} /></button>;
+  return <button type="button" aria-expanded={open} aria-label={label} title={open ? '关闭并放弃草稿' : label}
+    className="pipe-add" disabled={locked} onClick={onClick}>{open ? <X size={16} /> : <Plus size={16} />}</button>;
 }
 
-export function Disclosure({ label, title, sub, value, actions, open, onToggle, children }: {
+export function Disclosure({ label, title, sub, value, actions, open, onToggle, keepMounted, children }: {
   label: string; title: ReactNode; sub?: ReactNode; value?: ReactNode; actions?: ReactNode;
-  open?: boolean; onToggle?: (expanded: boolean) => void; children: ReactNode;
+  open?: boolean; onToggle?: (expanded: boolean) => void; keepMounted?: boolean; children: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const show = open ?? expanded;
@@ -150,7 +151,7 @@ export function Disclosure({ label, title, sub, value, actions, open, onToggle, 
         {value != null && <div className="pipe-value">{value}</div>}
         {actions && <div className="pipe-actions">{actions}</div>}
       </div>
-      {show && <div className="pipe-detail">{children}</div>}
+      {(show || keepMounted) && <div className="pipe-detail" hidden={!show}>{children}</div>}
     </div>
   );
 }

@@ -249,3 +249,60 @@ func (s *Store) BusMailboxTitles(ctx context.Context, ids []string) (map[string]
 	})
 	return out, err
 }
+
+// WakeRunKey is an exact receipt key or one of a spawn ticket's per-item
+// idempotency keys. Only pass keys derived from the sampled ticket.
+type WakeRunKey struct {
+	TicketID  string
+	MailboxID string
+	Key       string
+}
+
+// BusWakeRuns joins one bounded sample in a single query. A delivery may have
+// zero or several attempts. Never substitute the most recent task attempt.
+func (s *Store) BusWakeRuns(ctx context.Context, keys []WakeRunKey) (map[string][]protocol.BusWakeRunView, error) {
+	out := map[string][]protocol.BusWakeRunView{}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	err = s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+   WITH keys AS (
+    SELECT json_extract(value,'$.TicketID') AS ticket, json_extract(value,'$.MailboxID') AS mailbox,
+           json_extract(value,'$.Key') AS receipt FROM json_each(?)
+   ), runs AS (
+    SELECT k.ticket, a.task_id, a.attempt_id, a.state, t.title, a.started_at
+    FROM keys k
+    JOIN pa_action_receipts r ON r.idempotency_key=k.receipt AND r.action='bus_wake'
+    JOIN attempts a ON a.attempt_id=r.param_hash AND k.mailbox='task:'||a.task_id
+    JOIN tasks t ON t.task_id=a.task_id
+    UNION
+    SELECT k.ticket, a.task_id, a.attempt_id, a.state, t.title, a.started_at
+    FROM keys k
+    JOIN tasks t ON t.idempotency_key=k.receipt AND k.mailbox='spawn:'||t.project_id
+    JOIN attempts a ON a.task_id=t.task_id AND a.attempt_no=1
+    WHERE EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.task_id AND e.kind='task.created'
+      AND e.actor_kind='system' AND e.actor_id GLOB 'bus:spawn:*')
+   )
+   SELECT ticket,task_id,attempt_id,state,COALESCE(title,'') FROM runs ORDER BY started_at, attempt_id
+  `, string(raw))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var run protocol.BusWakeRunView
+			if err := rows.Scan(&id, &run.TaskID, &run.AttemptID, &run.State, &run.Title); err != nil {
+				return err
+			}
+			out[id] = append(out[id], run)
+		}
+		return rows.Err()
+	})
+	return out, err
+}

@@ -47,7 +47,7 @@ export function WebhookForm({ source, close, saved }: {
       {url && <div className="pipe-wide"><CopyValue label="复制 Webhook 地址" value={url} /></div>}
       <Field label="投递模式">
         <ChoiceMenu label="投递模式" value={mode} options={[
-          { id: 'inbox', label: 'inbox · 收件箱' }, { id: 'immediate', label: 'immediate · 直达' },
+          { id: 'inbox', label: '收件箱' }, { id: 'immediate', label: '直达会话' },
         ] as const} onChange={(next) => {
           if (next === mode) return;
           setMode(next); setTopic(''); setTarget(targetDraft());
@@ -57,7 +57,7 @@ export function WebhookForm({ source, close, saved }: {
         <Field label="主题 ID">
           <input aria-label="主题 ID" value={topic} placeholder={`webhook:${id || 'build'}`} onChange={(e) => setTopic(e.target.value)} />
         </Field>
-        <span className="pipe-note pipe-wide">收件箱事件始终 suppress_wake，可联动门闩。</span>
+        <span className="pipe-note pipe-wide">收件箱只接收事件，不直接唤醒会话。可配合唤醒规则使用。</span>
       </> : <WakeTarget value={target} onChange={setTarget} />}
       <Field label="事实模板" wide>
         <input aria-label="事实模板" placeholder="ci:{{source}}={{status}}" value={template} onChange={(e) => setTemplate(e.target.value)} />

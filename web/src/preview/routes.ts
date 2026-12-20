@@ -1,5 +1,5 @@
 import type { OrbitPhase } from '../lib/orbit';
-import { parseHash, paths } from '../lib/router';
+import { parseHash, paths, pipelineViews } from '../lib/router';
 import type { ReviewState } from '../store/useWorkbenchStore';
 import { artifactId } from './media';
 import { deliveryId, mainId } from './timelines';
@@ -11,8 +11,7 @@ export const routes = [
   ['普通目录', paths.session('field')],
   ['Source Review', paths.session(mainId) + '?review=code'],
   ['Artifacts', paths.artifacts()],
-  ['管道 · 监听条件', paths.pipelines()],
-  ['管道 · 背部管道', paths.pipelines('backplane')],
+  ...pipelineViews.map(([view, label]) => ['管道 · ' + label, paths.pipelines(view)] as const),
   ['已归档', paths.archived()],
   ['Hebi8', paths.hebi8()],
   ['新建', paths.newThread('project', 'orbit')],

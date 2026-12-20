@@ -98,11 +98,12 @@ export function busFixtures(now: number, main: string) {
       attempts: 0, availableAtMs: now - 1000, updatedAt: now - 2000 },
     { ticketId: 'wake-lease', mailboxId: 'task:cache', reason: 'turn_end_unread', priority: 'normal', state: 'leased',
       attempts: 1, availableAtMs: now - 5000, leaseUntilMs: now + 75_000, updatedAt: now - 4000 },
-    { ticketId: 'wake-dead', mailboxId: 'spawn:atlas', reason: 'feed_alert', priority: 'urgent', state: 'failed',
+    { ticketId: 'wake-dead', mailboxId: 'spawn:atlas', reason: 'feed_alert', feedTitles: ['采样表已更新'], priority: 'urgent', state: 'failed',
       attempts: 5, availableAtMs: now - 70_000, lastError: '未找到可用执行机器', updatedAt: now - 65_000 },
     ...Array.from({ length: 62 }, (_, i) => ({
       ticketId: 'history-' + (62 - i), mailboxId: i % 2 ? main : 'task:spacing', reason: i % 2 ? 'feed_alert' : 'timer',
       priority: 'normal', state: i % 2 ? 'skipped' : 'acked', attempts: 1,
+      ...(i === 0 && { runs: [{ taskId: 'spacing', title: '分屏输入基线', attemptId: 'spacing-a1', state: 'running' as const }] }),
       availableAtMs: now - (i + 2) * 60_000, updatedAt: now - (i + 1) * 60_000,
     })),
   ];

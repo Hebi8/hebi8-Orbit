@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { busScope } from '../../hooks/queries';
 import { api, webhookURL } from '../../lib/api';
 import { rssConfig, webhookConfig, type RSSPollResult, type RSSSource, type WebhookSource } from '../../lib/bus';
 import { AddButton, Confirm, CopyValue, Disclosure, ErrorLine, QueryNote, Section, SpawnInfo, Timestamp, matches, useAction, usePipeline } from './shared';
+import { targetName } from './projection';
 import { AllSubscriptions, TopicSubscriptions } from './Subscriptions';
 import { RSSForm, WebhookForm } from './SourceForms';
 
@@ -20,7 +21,7 @@ function SourceSwitch({ enabled, name, disabled, toggle }: {
 function HookRow({ source, open, onToggle, saved }: {
   source: WebhookSource; open: boolean; onToggle: (open: boolean) => void; saved: (item: WebhookSource) => void;
 }) {
-  const { boot } = usePipeline();
+  const { boot, sample } = usePipeline();
   const id = source.source_id;
   const url = webhookURL(boot, id);
   const topic = source.topic_id || 'webhook:' + id;
@@ -28,8 +29,9 @@ function HookRow({ source, open, onToggle, saved }: {
   const [editing, setEditing] = useState(false);
   return <>
     <Disclosure label={`Webhook ${id}`} title={<><span className="pipe-type">Webhook</span>{id}</>}
-      sub={url || 'Hub 地址不可用'} value={<span className="ell">{source.mode === 'inbox' ? topic : source.target_mailbox}</span>}
-      open={open} onToggle={(value) => { setEditing(false); onToggle(value); }} actions={<>
+      sub={source.mode === 'inbox' ? '只收集事件' : '收到事件时唤醒'}
+      value={<span className="ell">{source.mode === 'inbox' ? topic : targetName(boot, source.target_mailbox ?? '', sample)}</span>}
+      open={open} onToggle={onToggle} keepMounted={editing} actions={<>
         <SourceSwitch name={id} enabled={source.enabled} disabled={action.disabled}
           toggle={() => void action.run(() => api.upsertBusWebhook({ ...webhookConfig(source), enabled: !source.enabled }), saved)} />
         <Confirm label="删除" confirm="确认删除" disabled={action.disabled}
@@ -38,13 +40,13 @@ function HookRow({ source, open, onToggle, saved }: {
       {url && <CopyValue label="复制 Webhook 地址" value={url} />}
       {source.target_mailbox && <span className="mono">{source.target_mailbox}</span>}
       <div className="pipe-inline">
-        <span className="pipe-sub">{source.mode} · {source.has_secret ? '已配置密钥' : '未配置密钥'}</span>
+        <span className="pipe-sub">{source.mode === 'inbox' ? '收件箱' : '直达会话'} · {source.has_secret ? '已配置密钥' : '未配置密钥'}</span>
         {source.fact_template && <span className="mono">{source.fact_template}</span>}
         <button type="button" disabled={action.disabled} className="btn" onClick={() => setEditing(true)}>编辑</button>
       </div>
       {source.meta?.spawn && <SpawnInfo config={source.meta.spawn} />}
       {editing ? <WebhookForm source={source} close={() => setEditing(false)} saved={(s) => { saved(s); setEditing(false); }} />
-        : source.mode === 'inbox' && <TopicSubscriptions topic={topic} />}
+        : source.mode === 'inbox' && <TopicSubscriptions topic={topic} origin={'webhook:' + id} />}
     </Disclosure>
     <ErrorLine error={action.error} />
   </>;
@@ -73,10 +75,10 @@ function FeedRow({ source, open, onToggle, saved }: {
   return <>
     <Disclosure label={`RSS ${source.title || source.feed_url}`}
       title={<><span className="pipe-type">RSS/Atom</span>{source.title || source.feed_url}</>}
-      sub={source.title ? source.feed_url : source.topic_id} value={<>
-        <span>上次 <Timestamp ms={source.last_polled_at} empty="尚未抓取" /></span>
-        <span>连续失败 {source.consecutive_failures} · 下次 {source.enabled ? <Timestamp ms={source.next_poll_at} /> : '已停用'}</span>
-      </>} open={open} onToggle={(v) => { setEditing(false); onToggle(v); }} actions={<>
+      sub={source.enabled && source.consecutive_failures ? `连续失败 ${source.consecutive_failures} 次 · ${source.last_error ?? '无法读取来源'}`
+        : source.last_polled_at ? <>上次抓取 <Timestamp ms={source.last_polled_at} /></> : '尚未抓取'}
+      value={source.enabled ? <>下次 <Timestamp ms={source.next_poll_at} /></> : '已停用'}
+      open={open} onToggle={onToggle} keepMounted={editing} actions={<>
         <SourceSwitch name={source.title || source.feed_url} enabled={source.enabled} disabled={action.disabled}
           toggle={() => void action.run(() => api.upsertBusRSS({ ...rssConfig(source), enabled: !source.enabled }),
             ({ source }) => saved(source))} />
@@ -93,7 +95,7 @@ function FeedRow({ source, open, onToggle, saved }: {
       {source.last_error && <div className="pipe-note">上次错误 · {source.last_error}</div>}
       {result && <p role="status" className="pipe-note">{result}</p>}
       {editing ? <RSSForm source={source} close={() => setEditing(false)} saved={(s) => { saved(s); setEditing(false); }} />
-        : <TopicSubscriptions topic={source.topic_id} />}
+        : <TopicSubscriptions topic={source.topic_id} origin={'rss:' + id} />}
     </Disclosure>
     <ErrorLine error={action.error} />
   </>;
@@ -104,47 +106,62 @@ function replaceSource<T extends { source_id: string }>(list: T[], source: T) {
     ? list.map((s) => s.source_id === source.source_id ? source : s) : [source, ...list];
 }
 
-export function ExternalSources({ hooks, rss, filter }: {
-  hooks: UseQueryResult<Hooks>; rss: UseQueryResult<Feeds>; filter: string;
+export type FeedSourceProps = { rss: UseQueryResult<Feeds>; jump: string; onJumped: () => void };
+
+export function ExternalSources({ hooks, rss, filter, jump, onJumped }: FeedSourceProps & {
+  hooks: UseQueryResult<Hooks>; filter: string;
 }) {
-  const { boot, locked } = usePipeline();
+  const { boot, sample, locked, view } = usePipeline();
   const qc = useQueryClient();
   const [open, setOpen] = useState('');
-  const creating = open.startsWith('new');
+  const [creating, setCreating] = useState<'choose' | 'hook' | 'rss'>();
+  const matchHook = (w: WebhookSource) => matches(filter, 'webhook', w.source_id, w.mode, w.topic_id,
+    w.target_mailbox, w.mode === 'inbox' ? '收件箱 只收集事件' : '直达会话 收到事件时唤醒',
+    targetName(boot, w.target_mailbox ?? '', sample));
+  const matchFeed = (s: RSSSource) => matches(filter, 'rss atom', s.source_id, s.title, s.feed_url, s.topic_id, s.last_error);
+  useEffect(() => {
+    if (!jump || view !== 'listeners' || !rss.data) return;
+    const source = document.getElementById('pipe-source-' + jump);
+    if (source) setOpen('rss:' + jump);
+    source?.scrollIntoView({ block: 'center' });
+    source?.querySelector<HTMLButtonElement>('.pipe-disclosure')?.focus({ preventScroll: true });
+    onJumped();
+  }, [jump, view, rss.data, onJumped]);
   const saveHook = (item: WebhookSource) => {
     qc.setQueryData<Hooks>([...busScope(boot), 'webhooks'], (old) => ({ webhooks: replaceSource(old?.webhooks ?? [], item) }));
   };
   const saveFeed = (item: RSSSource) => {
     qc.setQueryData<Feeds>([...busScope(boot), 'rss'], (old) => ({ sources: replaceSource(old?.sources ?? [], item) }));
   };
-  return <Section title="外部管道源" actions={
-    <AddButton label="新建外部管道源" open={creating} onClick={() => setOpen(creating ? '' : 'new')} />
+  return <Section title="外部来源与订阅" actions={
+    <AddButton label="新建外部管道源" open={!!creating} onClick={() => setCreating(creating ? undefined : 'choose')} />
   }>
-    {open === 'new' && <div className="pipe-inline pipe-chooser">
-      <button type="button" className="btn" disabled={locked} onClick={() => setOpen('new-hook')}>HMAC Webhook</button>
-      <button type="button" className="btn" disabled={locked} onClick={() => setOpen('new-rss')}>RSS/Atom</button>
+    {creating === 'choose' && <div className="pipe-inline pipe-chooser">
+      <button type="button" className="btn" disabled={locked} onClick={() => setCreating('hook')}>HMAC Webhook</button>
+      <button type="button" className="btn" disabled={locked} onClick={() => setCreating('rss')}>RSS/Atom</button>
     </div>}
-    {open === 'new-hook' && <WebhookForm close={() => setOpen('')} saved={(item) => {
-      saveHook(item); setOpen('hook:' + item.source_id);
+    {creating === 'hook' && <WebhookForm close={() => setCreating(undefined)} saved={(item) => {
+      saveHook(item); setCreating(undefined); setOpen('hook:' + item.source_id);
     }} />}
-    {open === 'new-rss' && <RSSForm close={() => setOpen('')} saved={(item) => {
-      saveFeed(item); setOpen('rss:' + item.source_id);
+    {creating === 'rss' && <RSSForm close={() => setCreating(undefined)} saved={(item) => {
+      saveFeed(item); setCreating(undefined); setOpen('rss:' + item.source_id);
     }} />}
     <QueryNote query={hooks} label="Webhook" />
     {hooks.data?.webhooks.map((w) => {
       const key = 'hook:' + w.source_id;
-      return <div key={key} hidden={open !== key && !matches(filter, 'webhook', w.source_id, w.mode, w.topic_id, w.target_mailbox)}>
+      return <div key={key} hidden={open !== key && !matchHook(w)}>
         <HookRow source={w} saved={saveHook} open={open === key} onToggle={(v) => setOpen(v ? key : '')} />
       </div>;
     })}
     <QueryNote query={rss} label="RSS/Atom" />
     {rss.data?.sources.map((s) => {
       const key = 'rss:' + s.source_id;
-      return <div key={key} hidden={open !== key && !matches(filter, 'rss atom', s.source_id, s.title, s.feed_url, s.topic_id)}>
+      return <div id={'pipe-source-' + s.source_id} key={key} hidden={open !== key && !matchFeed(s)}>
         <FeedRow source={s} saved={saveFeed} open={open === key} onToggle={(v) => setOpen(v ? key : '')} />
       </div>;
     })}
-    {hooks.data?.webhooks.length === 0 && rss.data?.sources.length === 0 && <p className="pipe-note">尚未接入来源</p>}
+    {hooks.data && rss.data && !open && !hooks.data.webhooks.some(matchHook) && !rss.data.sources.some(matchFeed) &&
+      <p className="pipe-note">{filter ? '没有匹配的来源' : '尚未接入来源'}</p>}
     <AllSubscriptions filter={filter} open={open === 'topics'} onToggle={(value) => setOpen(value ? 'topics' : '')} />
   </Section>;
 }

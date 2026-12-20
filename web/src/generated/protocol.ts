@@ -2164,7 +2164,16 @@ export interface BusBackplaneCounts {
   openHopAlerts: number;
 }
 
+export interface BusWakeRunView {
+  taskId: string;
+  attemptId: string;
+  state: AttemptState;
+  title?: string;
+}
+
 export interface BusWakeTicketView {
+  runs?: BusWakeRunView[];
+  feedTitles?: string[];
   ticketId: string;
   mailboxId: string;
   taskTitle?: string;

@@ -5,8 +5,10 @@
 }
 .pipelines :is(.page-scroll, .pipe-pop, .pipe-tabs, .pipe-presence, .ttl) { --app-region: no-drag; }
 .app-stage:has(.pipelines) .tryment:not([data-phase="umbra"]) .tryment-stage { opacity: .43; }
-.app-stage:has(.pipelines) .tryment-date { opacity: .58; bottom: 6px; }
-.pipelines .page-scroll { scroll-padding-block: 12px 60px; }
+.app-stage:has(.pipelines) .tryment-date {
+  bottom: 3px; display: flex; align-items: center; gap: 12px; opacity: .58;
+}
+.pipelines .page-scroll { margin-bottom: 20px; scroll-padding-block: 12px 60px; }
 .pipelines .pipe-page { max-width: 944px; padding-block: 20px 96px; line-height: 1.55; overflow-wrap: anywhere; }
 .pipelines :is(button, input, textarea, .mono) { font-variant-numeric: tabular-nums; }
 .pipelines :is(.btn, .arch-drop-btn, .arch-drop-menu) { box-shadow: none; border: 0; }
@@ -70,7 +72,7 @@
   display: grid; grid-template-columns: 20px minmax(0, 1fr) auto auto;
   align-items: center; min-height: 44px; column-gap: 0;
 }
-.pipe-row:hover, .pipe-ticket:hover, .pipe-spool:hover {
+.pipe-row:hover, .pipe-row:focus-within, .pipe-ticket:hover, .pipe-ticket:focus-within, .pipe-spool:hover {
   background: linear-gradient(90deg, transparent, var(--hover) 8%, var(--hover) 78%, transparent);
 }
 .pipe-disclosure {
@@ -118,6 +120,7 @@
 .pipe-topic > .pipe-inline { min-height: 36px; }
 .pipe-topic .pipe-editor { padding-left: 0; }
 .pipe-topic .pipe-sub { min-width: 100px; }
+.pipe-detail[hidden] { display: none; }
 .pipe-detail > :is(.pipe-inline, .pipe-fact) { width: 100%; }
 .pipe-pulse, .pipe-counts { color: var(--fg2); padding-block: 4px; font-size: 12px; }
 .pipe-pulse strong { color: var(--fg); font-weight: 520; }
@@ -132,11 +135,25 @@
 .pipe-spool > :first-child { color: var(--fg); }
 .pipe-uncertain { grid-column: 2 / -1; color: var(--accent); }
 .pipe-ticket {
-  grid-template-columns: 20px minmax(0, 1fr) 138px 64px 60px 58px 68px; min-height: 48px; color: var(--pipe-ink);
+  grid-template-columns: 20px minmax(0, 1fr) minmax(74px, max-content) 120px;
+  min-height: 52px; color: var(--pipe-ink);
 }
 .pipe-ticket .pipe-expand { width: 20px; }
 .pipe-ticket .pipe-link { font-size: 13px; }
-.pipe-timer { text-align: right; }
+.pipe-timer { text-align: right; font-size: 11.5px; }
+.pipe-issue {
+  display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto auto;
+  column-gap: 20px; row-gap: 4px; padding: 9px 0 11px;
+}
+.pipe-issue + .pipe-issue { background: var(--filament) top / 100% 1px no-repeat; }
+.pipe-issue-title { font-size: 13.5px; font-weight: 500; color: var(--fg); margin-bottom: 4px; }
+.pipe-issue > time { font-size: 11.5px; color: var(--muted); }
+.pipe-issue > .btn { flex: none; font-size: 12px; color: var(--fg2); padding-inline: 13px; }
+.pipe-next { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 24px 0 0; font-size: 12px; }
+.pipe-next a { color: var(--accent); display: inline-flex; align-items: center; }
+.pipe-next a:hover { color: var(--fg); }
+.pipe-empty { color: var(--fg2); padding-top: 20px; font-size: 14px; }
+.pipelines :is(button,a,input):focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
 .pipe-relation { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; min-height: 44px; }
 .pipe-relation .pipe-sub { grid-column: 1 / -1; }
 .pipe-fact { padding-block: 3px; }
@@ -156,8 +173,9 @@
   .pipelines .pipe-page { margin-left: max(4%, calc(50% - 560px)); }
 }
 @media (max-width: 980px) {
-  .pipe-ticket { grid-template-columns: 20px minmax(0, 1fr) 120px 54px 60px; gap: 4px; }
-  .pipe-ticket > :nth-child(4), .pipe-ticket > :nth-child(6) { display: none; }
+  .pipe-ticket { grid-template-columns: 20px minmax(0, 1fr) auto 112px; gap: 8px; }
+  .pipe-tabs button { padding-inline: 10px; }
+  .pipe-issue { column-gap: 12px; }
   .pipe-spool { grid-template-columns: minmax(0, 1fr) auto auto; }
   .pipe-spool > :nth-child(4):empty { display: none; }
   .pipe-spool > :nth-child(4):not(:empty), .pipe-uncertain { grid-column: 1 / -1; }
@@ -172,8 +190,8 @@
     grid-template-rows: 46px auto; gap: 0 6px; padding-bottom: 8px;
   }
   .pipelines-header .hact { display: contents; }
-  .pipe-tabs { grid-row: 2; grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pipe-tabs button { height: 44px; }
+  .pipe-tabs { grid-row: 2; grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .pipe-tabs button { height: 44px; padding: 0 4px; }
   .pipe-pop { position: fixed; top: 46px; left: 12px; right: 12px; width: auto; }
   .pipelines .pipe-page { padding-top: 12px; }
   .pipelines :is(.btn, .arch-drop-btn, .arch-drop-item, .pipe-switch, .pipe-expand, .pipe-add, .pipe-counts button, .pipe-copy, summary, input, .pipe-link) {
@@ -200,13 +218,16 @@
   .pipe-detail, .pipe-inline, .pipe-pulse, .pipe-counts { gap: 4px 8px; }
   .pipe-spool { grid-template-columns: auto 1fr; min-height: 44px; }
   .pipe-spool > :first-child { grid-column: 1 / -1; }
-  .pipe-ticket { grid-template-columns: 44px minmax(0, 1fr) auto; min-height: 60px; }
+  .pipe-ticket { grid-template-columns: 44px minmax(0, 1fr) auto; gap: 3px 4px; min-height: 64px; }
   .pipe-ticket .pipe-expand { width: 44px; grid-row: 1 / 3; }
-  .pipe-ticket .pipe-link { display: block; line-height: 44px; margin-block: -10px; }
-  .pipe-ticket .pipe-summary { position: relative; }
-  .pipe-ticket .pipe-summary .pipe-sub { pointer-events: none; }
-  .pipe-ticket .pipe-reason { grid-column: 2; grid-row: 2; }
-  .pipe-ticket .pipe-timer { grid-column: 3; grid-row: 2; }
+  .pipe-ticket .pipe-summary { grid-column: 2; grid-row: 1 / 3; }
+  .pipe-ticket .pipe-link { display: block; min-height: 24px; line-height: 24px; white-space: normal; }
+  .pipe-ticket .pipe-timer { grid-column: 3; grid-row: 2; font-size: 10.5px; }
+  .pipe-ticket > :nth-child(3) { text-align: right; align-self: end; }
+  .pipe-issue { grid-template-columns: minmax(0, 1fr) auto; padding-block: 12px; gap: 5px 10px; }
+  .pipe-issue > time { grid-column: 1; grid-row: 2; }
+  .pipe-issue > .btn { grid-column: 2; grid-row: 1 / 3; padding-inline: 10px; }
+  .pipe-next a { min-height: 44px; }
   .pipe-feed { grid-template-columns: minmax(0, 1fr) auto; gap: 0 6px; }
   .pipe-feed .pipe-copy { grid-column: 1 / -1; justify-self: start; }
   .pipe-signal { display: grid; grid-template-columns: minmax(0, 1fr); }

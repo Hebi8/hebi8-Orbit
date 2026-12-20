@@ -58,9 +58,9 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 | Settings, offline peer and worker | `#/settings`, `#/settings?machine=aux-node`, `#/settings?machine=deploy-vps` |
 | Projects, parts and locations | `#/projects`, `#/p/orbit?tab=settings` |
 | Archive | `#/archived` |
-| Pipelines · listeners and backplane | `#/pipelines`, `#/pipelines?view=backplane` |
+| Pipelines · attention, automation, runs and diagnostics | `#/pipelines`, `#/pipelines?view=listeners`, `#/pipelines?view=runs`, `#/pipelines?view=backplane` |
 
-[Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) fixes desktop navigation at five entries in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. Both pipeline faces share the same orbital glyph and trailing status slot. Below 768px, keep four bottom tabs in the order 总览 / Hebi8 / Artifacts / 新建. Open 管道 from the Home header before Search. Neither face selects a bottom tab.
+[Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) fixes desktop navigation at five entries in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. All four pipeline views share the same orbital glyph and trailing status slot. Below 768px, keep four bottom tabs in the order 总览 / Hebi8 / Artifacts / 新建. Open 管道 from the Home header before Search. Leave all bottom tabs unselected while viewing pipelines.
 
 ### Wave 3A preview checks
 
@@ -72,9 +72,9 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 
 ### Wave 2 preview checks
 
-- Switch faces, follow a gate to the backplane and use browser Back. Check that filters, scroll positions and open drafts survive. Repeat in both palettes, Coasting and Umbra.
+- Switch views, follow a wake rule from 自动化 to its condition in 运行记录 and use browser Back. Check that filters, scroll positions and open drafts survive. Repeat in both palettes, Coasting and Umbra.
 - Signal `review:cache=approved` once and check that gate A triggers while gate B waits. Change workspace presence from 休眠 to 在线 to release B. Inspect the unread messages twice and check the counts.
-- Use the preview switcher or set `&bus=normal`, `hop`, `failed`, `rss`, `disabled`, `unhealthy`, `fenced` or `partial` before the hash. The default `failed` includes a dead letter and a failing RSS source. The `partial` preset drops only the subscription sample. See the [two-face preview checks](ade-roadmap-and-pipeline-spec.md#preview) for the full in-memory dataset.
+- Use the preview switcher or set `&bus=normal`, `hop`, `failed`, `rss`, `disabled`, `unhealthy`, `fenced` or `partial` before the hash. The default `failed` includes a dead letter and a failing RSS source. The `partial` preset drops only the subscription sample. See the [pipeline preview checks](ade-roadmap-and-pipeline-spec.md#preview) for the full in-memory dataset.
 
 Use `?preview=1&fleet=partial#/settings?section=updates&check=1` to confirm a fleet update with one timed-out worker. Inspect the partial result, retry failed nodes and check that the previous failure remains in history. All changes stay in fixture memory.
 

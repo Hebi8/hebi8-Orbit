@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, Search } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
@@ -7,10 +7,12 @@ import type { BootstrapResponse, BusWakeGateView, WorkspacePresence } from '../g
 import { WorkspaceReady, busScope, useBusBackplane, useBusQuery } from '../hooks/queries';
 import { api, workOffline } from '../lib/api';
 import { useImeGuard } from '../lib/ime';
-import { navigate, paths, type PipelineView } from '../lib/router';
+import { navigate, paths, pipelineViews, type PipelineView } from '../lib/router';
 import { useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Listeners } from './pipelines/Listeners';
 import { Backplane } from './pipelines/Backplane';
+import { Attention } from './pipelines/Attention';
+import { Runs } from './pipelines/Runs';
 import {
   Editor, Field, PipelineContext, QueryNote, presenceLabels, presenceOptions, useAction,
   usePendingWrites, usePipeline,
@@ -73,7 +75,7 @@ function Presence({ presence, gates }: { presence: WorkspacePresence; gates: Bus
               onChange={(e) => setDraft({ ...draft, note: e.target.value })} />
           </Field>
           <div className="pipe-note pipe-wide" aria-live="polite">
-            影响 {affected.length} 扇待触发门闩 · 可能立即放行 {ready.length} 扇
+            影响 {affected.length} 条待触发规则 · 可能立即放行 {ready.length} 条
           </div>
         </Editor>
       </div>}
@@ -81,7 +83,10 @@ function Presence({ presence, gates }: { presence: WorkspacePresence; gates: Bus
   );
 }
 
-const faces = [['listeners', '监听条件'], ['backplane', '背部管道']] as const;
+const searchHints: Record<PipelineView, string> = {
+  attention: '查找会话、来源或错误', listeners: '查找定时、来源或条件',
+  runs: '查找触发原因、目标或结果', backplane: '查找机器、信箱或事件',
+};
 type PageProps = { boot: BootstrapResponse; view: PipelineView };
 
 export function PipelinesPage(props: PageProps) {
@@ -89,27 +94,30 @@ export function PipelinesPage(props: PageProps) {
 }
 
 function Workbench({ boot, view }: PageProps) {
-  const [settled, setSettled] = useState(false);
-  const [filters, setFilters] = useState({ listeners: '', backplane: '' });
-  const [jump, setJump] = useState('');
+  const [settled, setSettled] = useState(true);
+  const [filters, setFilters] = useState({ attention: '', listeners: '', runs: '', backplane: '' });
+  const [jump, setJump] = useState<{ view: PipelineView; id: string }>();
+  const onJumped = useCallback(() => setJump(undefined), []);
   const pending = usePendingWrites();
   const scroll = useRef<HTMLDivElement>(null);
-  const offsets = useRef({ listeners: 0, backplane: 0 });
+  const offsets = useRef({ attention: 0, listeners: 0, runs: 0, backplane: 0 });
   const tabs = useRef<HTMLDivElement>(null);
   const previous = useRef(view);
   const ime = useImeGuard();
   const rest = useResting();
   const disconnected = useWorkbenchStore(workOffline);
   const offline = !useContext(WorkspaceReady) || disconnected;
-  const back = view === 'backplane';
-  const normal = useBusBackplane(boot, !back || !settled, back);
-  const history = useBusBackplane(boot, back && settled, true, true);
-  const query = back && settled ? history : normal;
-  const sample = query.data ?? normal.data;
-  const projection = settled && history.data ? history : normal;
-  const presenceQuery = useBusQuery([...busScope(boot), 'presence'], api.getBusPresence, !back);
-  const presence = back || (sample && sample.presence.updatedAt > (presenceQuery.data?.updatedAt ?? 0))
+  const includeHistory = view === 'runs' && settled;
+  const normal = useBusBackplane(boot, !includeHistory, view !== 'listeners');
+  const history = useBusBackplane(boot, includeHistory, true, true);
+  const query = includeHistory ? history : normal;
+  const projection = includeHistory && history.data ? history : normal;
+  const sample = projection.data;
+  const presenceQuery = useBusQuery([...busScope(boot), 'presence'], api.getBusPresence, view === 'listeners');
+  const presence = view !== 'listeners' || (sample && sample.presence.updatedAt > (presenceQuery.data?.updatedAt ?? 0))
     ? sample?.presence : presenceQuery.data ?? sample?.presence;
+  const rss = useBusQuery([...busScope(boot), 'rss'], api.listBusRSS,
+    view === 'listeners' || (view === 'attention' && !!sample?.counts.rssFailing));
   const status = sample?.busStatus;
   const reason = rest ? '夜间静默 · 只读' : offline ? '连接中断 · 只读'
     : status?.fenced ? '交接中 · 围栏只读' : status && !status.enabled ? '总线未启用'
@@ -123,25 +131,33 @@ function Workbench({ boot, view }: PageProps) {
     tabs.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus({ preventScroll: true });
     window.dispatchEvent(new Event('orbit:dismiss-popovers'));
   }, [view]);
-  const jumpToGate = (id: string) => {
-    setJump(id);
-    setFilters((s) => ({ ...s, backplane: '' }));
-    navigate(paths.pipelines('backplane'));
+  const reveal = (next: PipelineView, id: string, search = '') => {
+    offsets.current[next] = 0;
+    setFilters((s) => ({ ...s, [next]: search }));
+    setJump(id ? { view: next, id } : undefined);
+    navigate(paths.pipelines(next));
+  };
+  const changeTab = (next: PipelineView) => {
+    setJump(undefined);
+    navigate(paths.pipelines(next));
   };
   return (
-    <PipelineContext.Provider value={{ boot, view, locked, offline, pending, disabled: status?.enabled === false }}>
+    <PipelineContext.Provider value={{ boot, view, sample, locked, offline, pending, disabled: status?.enabled === false }}>
       <main className="main pipelines">
         <PageHeader className="pipelines-header" right={<>
           {presence && <Presence presence={presence} gates={sample?.wakeGates ?? []} />}
           <div className="pipe-tabs" ref={tabs} role="tablist" aria-label="管道视角" onKeyDown={(e) => {
             if (ime.isImeEnter(e) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
             e.preventDefault();
-            const face = e.key === 'Home' ? 'listeners' : e.key === 'End' ? 'backplane' : back ? 'listeners' : 'backplane';
-            navigate(paths.pipelines(face));
+            const position = pipelineViews.findIndex(([id]) => id === view);
+            const count = pipelineViews.length;
+            const index = e.key === 'Home' ? 0 : e.key === 'End' ? count - 1
+              : (position + (e.key === 'ArrowLeft' ? -1 : 1) + count) % count;
+            changeTab(pipelineViews[index][0]);
           }}>
-            {faces.map(([id, label]) => <button key={id} id={`tab-${id}`} type="button" role="tab"
+            {pipelineViews.map(([id, label]) => <button key={id} id={`tab-${id}`} type="button" role="tab"
               aria-controls={`panel-${id}`} tabIndex={view === id ? 0 : -1} aria-selected={view === id}
-              onClick={() => navigate(paths.pipelines(id))}>{label}</button>)}
+              onClick={() => changeTab(id)}>{label}</button>)}
           </div>
         </>}>
           <span className="ttl">管道与唤醒</span>
@@ -150,20 +166,28 @@ function Workbench({ boot, view }: PageProps) {
           <div className="page pipe-page">
             <div className="pipe-toolbar">
               <label className="pipe-search"><Search size={14} />
-                <input type="search" aria-label="筛选当前视角" placeholder={back ? '筛选背部管道' : '筛选监听条件'}
+                <input type="search" aria-label="筛选当前视角" placeholder={searchHints[view]}
                   value={filters[view]} onChange={(e) => setFilters({ ...filters, [view]: e.target.value })} />
               </label>
               {reason && <span className="pipe-note" role="status">{reason}</span>}
               <QueryNote query={query} label="运行态" />
-              {!back && presenceQuery.isError && <QueryNote query={presenceQuery} label="工作区状态" />}
+              {view === 'listeners' && presenceQuery.isError && <QueryNote query={presenceQuery} label="工作区状态" />}
             </div>
-            <div role="tabpanel" id="panel-listeners" aria-labelledby="tab-listeners" hidden={back}>
-              <Listeners filter={filters.listeners} jumpToGate={jumpToGate} />
+            <div role="tabpanel" id="panel-attention" aria-labelledby="tab-attention" hidden={view !== 'attention'}>
+              {sample && <Attention sample={sample} filter={filters.attention} rss={rss}
+                openFeed={(id) => reveal('listeners', id)} openRun={(id) => reveal('runs', 'ticket-' + id)} />}
             </div>
-            <div role="tabpanel" id="panel-backplane" aria-labelledby="tab-backplane" hidden={!back}>
-              {projection.data && <Backplane sample={projection.data} receivedAt={projection.dataUpdatedAt}
-                filter={filters.backplane} settled={settled} hasSettledSample={!!history.data}
-                setSettled={setSettled} jump={jump} onJumped={() => setJump('')} />}
+            <div role="tabpanel" id="panel-listeners" aria-labelledby="tab-listeners" hidden={view !== 'listeners'}>
+              <Listeners filter={filters.listeners} rss={rss} jump={jump?.view === 'listeners' ? jump.id : ''}
+                onJumped={onJumped} jumpToGate={(id) => reveal('runs', 'gate-' + id)} />
+            </div>
+            <div role="tabpanel" id="panel-runs" aria-labelledby="tab-runs" hidden={view !== 'runs'}>
+              {sample && <Runs sample={sample} receivedAt={projection.dataUpdatedAt} filter={filters.runs}
+                settled={settled} hasSettledSample={!!history.data} setSettled={setSettled}
+                jump={jump?.view === 'runs' ? jump.id : ''} onJumped={onJumped} />}
+            </div>
+            <div role="tabpanel" id="panel-backplane" aria-labelledby="tab-backplane" hidden={view !== 'backplane'}>
+              {sample && <Backplane sample={sample} filter={filters.backplane} openRuns={(state) => reveal('runs', '', state)} />}
             </div>
           </div>
         </div>

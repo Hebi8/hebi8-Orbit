@@ -191,6 +191,8 @@ The [backplane contract](../ux/ade-roadmap-and-pipeline-spec.md#api) is availabl
 | `GET /subscriptions` | Uses `GET /v1/subscriptions/list` with `mailbox_id` or `all=1&host_id=orbit-hub` for active mailboxes. `include_inactive=1` includes inactive subscriptions. The Hub filters `topic_id` exactly. No mailbox registration, notification, ACK or cursor movement occurs. |
 | `DELETE /rss/{sourceId}` | Proxies `POST /v1/rss/delete` with `source_id`. Fencing blocks the write. A single transaction removes only the source and notifies the poller after commit. In-flight polls recheck the source inside the ingestion transaction. Topics, items, subscriptions, cursors, sparse consumption and tickets survive. |
 
+The Hub enriches sampled wake tickets with optional `feedTitles` and `runs`. Titles come from matching item sequences in the same feed sample. A direct wake uses the matching `bus_wake` receipt and task. Spawned work uses the first attempt of each matching system-created task in that project, keyed by ticket and item. Each run exposes the task ID, attempt ID, state and optional title. Acknowledging a ticket confirms delivery only. The UI shows execution outcomes only for these linked attempts. This projection reads no message bodies and advances no cursors.
+
 The daemon serves the following projections through its read pool, including while fenced.
 
 - `GET /v1/wake/list?view=backplane&host_id=orbit-hub` counts pending, leased and failed tickets before sampling in one transaction. Each group has its own `limit` (1–200, default 50). Pending and leased use FIFO order. Failed tickets and the optional merged `acked`/`skipped` group (`include_settled=1`) use newest update and highest sequence first. The view excludes `state` and `mailbox_id` filters.

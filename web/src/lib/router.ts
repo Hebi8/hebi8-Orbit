@@ -3,7 +3,10 @@ import { SETTINGS_SECTIONS, type SettingsSectionId } from '../pages/settings/set
 
 export type NewMode = 'pa' | 'chat' | 'project';
 export type ProjectTab = 'threads' | 'deliveries' | 'settings';
-export type PipelineView = 'listeners' | 'backplane';
+export const pipelineViews = [
+  ['attention', '待处理'], ['listeners', '自动化'], ['runs', '运行记录'], ['backplane', '诊断'],
+] as const;
+export type PipelineView = typeof pipelineViews[number][0];
 
 export type Route =
   | { name: 'home' }
@@ -53,7 +56,7 @@ export function parseHash(hash: string): Route {
     case 'artifacts':
       return { name: 'artifacts' };
     case 'pipelines':
-      return { name: 'pipelines', view: q.get('view') === 'backplane' ? 'backplane' : 'listeners' };
+      return { name: 'pipelines', view: pipelineViews.find(([id]) => q.get('view') === id)?.[0] ?? 'attention' };
     case 'archived':
       return { name: 'archived' };
     case 'new': {
@@ -106,7 +109,7 @@ export const paths = {
     return childId ? `${base}?child=${e(childId)}` : base;
   },
   artifacts: () => '#/artifacts',
-  pipelines: (view?: PipelineView) => view === 'backplane' ? '#/pipelines?view=backplane' : '#/pipelines',
+  pipelines: (view: PipelineView = 'attention') => view === 'attention' ? '#/pipelines' : `#/pipelines?view=${view}`,
   archived: () => '#/archived',
   newThread: (mode?: NewMode, projectId?: string, opts?: { machineId?: string; adapter?: string }) => {
     const q = new URLSearchParams();

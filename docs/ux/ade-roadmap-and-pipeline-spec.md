@@ -5,7 +5,7 @@
 | 交付 | 用户能完成的操作 | 实施入口 |
 | --- | --- | --- |
 | Wave 1 | 跨根浏览、引用原片、找回交付、看懂离线补传 | [既有页面](#wave-1)、[Runner 采样](#runner) |
-| Wave 2 | 在同一页配置唤醒，核对实际入站、等待与熔断 | [导航](#nav)、[双面工作台](#page)、[协议](#api) |
+| Wave 2 | 在同一页配置唤醒，核对实际入站、等待与熔断 | [导航](#nav)、[管道工作台](#page)、[协议](#api) |
 | Wave 3 | 控制连续性与协作节奏，处理租约过期、合并回执、同步跨端已读 | [3A](#wave-3a)、[3B](#wave-3b)、[3C](#wave-3c) |
 
 ## 1. 基线与执行顺序
@@ -65,7 +65,7 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 
 ### Wave 2 · 管道与唤醒
 
-先交付 [§4](#api) 的只读查询、RSS 删除和目标持久化，再按 [§2](#nav) 接路由、按 [§3](#page) 实现双面页面和预览。背部运行态能解释某条规则收到了什么、是否满足、为何未唤醒。复用现有调度、认领、回放、门闩和编排器，浏览器不参与派发。
+先交付 [§4](#api) 的只读查询、RSS 删除和目标持久化，再按 [§2](#nav) 接路由、按 [§3](#page) 实现四个视角和预览。运行记录与诊断能解释某条规则收到了什么、是否满足、为何未唤醒。复用现有调度、认领、回放、门闩和编排器，浏览器不参与派发。
 
 <a id="wave-3a"></a>
 ### Wave 3A · 连续性与子会话门控
@@ -140,7 +140,7 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 | 顺序 | 最小交付与边界 |
 | --- | --- |
 | 1 · 同机多配置 | 以 `(machineId,adapter,profileId)` 区分同一适配器，如 Antigravity (OAuth) 与 Antigravity (API)。Runner 按 profile 隔离凭据引用、环境、登录目录、探测和额度。Hub 只收 ID、显示名、就绪态和模型能力。给现有创建、会话配置、派发及 `meta.spawn` 增加可选 `profileId`，未指定保持原默认。Composer 在 Agent 菜单内选，唤醒在机器与适配器之后选。切换 profile 不复用另一身份的 ACP 实例。验收同机并跑与失效项显式报错。 |
-| 2 · 本地状态探针 | 在监听条件追加独立「状态变化」，配置机器、间隔、HTTP 状态/JSON 值、Git 引用或进程存在性断言、目标事实或唤醒目标。Runner 按 probeId 保存末次观测和变更序号，初次建立基线，相同值及不可达不触发。每次匹配边沿以 `probeId + 变更序号` 幂等上报，经 Hub 发事实或由 busd 投递出票，断网重放不重复唤醒。纯时间规则仍归 schedules。等待与比对消耗 0 LLM token。 |
+| 2 · 本地状态探针 | 在自动化追加独立「状态变化」，配置机器、间隔、HTTP 状态/JSON 值、Git 引用或进程存在性断言、目标事实或唤醒目标。Runner 按 probeId 保存末次观测和变更序号，初次建立基线，相同值及不可达不触发。每次匹配边沿以 `probeId + 变更序号` 幂等上报，经 Hub 发事实或由 busd 投递出票，断网重放不重复唤醒。纯时间规则仍归 schedules。等待与比对消耗 0 LLM token。 |
 | 3 · 底部终端 | 遵循 [session-bus-daemon.md §6.3](../architecture/session-bus-daemon.md)。从会话按需打开默认收起的底部 PTY 抽屉，Runner 在当前 worktree/cwd 分配 PTY，Runner ↔ Hub 二进制 WS 传入键、输出和 resize，关闭释放 PTY。收起不改 Composer 等高。busd 只收显式发布的结果，不传终端字节。 |
 
 **远期暂缓**　轻量 Telegram Bot 外部 IM 桥不排入 Wave 1–3。
@@ -158,43 +158,41 @@ v0.3.7 和 Wave 1 保持四项。Wave 2 上线时，`Sidebar.tsx` 的 `.quick` �
 | 4 | 管道 | `#/pipelines` |
 | 5 | 新建线程 · ⌘N | `#/new` |
 
-- 在 `lib/router.ts` 增加 `Route` 分支 `{name:"pipelines",view:"listeners"|"backplane"}`，`parseHash` 仅在 hash 查询 `view=backplane` 时取背面，否则为默认面。`paths.pipelines(view?)` 生成表中路径或 `#/pipelines?view=backplane`。`App.tsx` 复用同一 `PipelinesPage`，两面都选中「管道」，切面用 `navigate`，前进、后退、刷新及深链恢复对应面。归档仍在左下角，项目树与展开状态不动。
-- `CommandPalette.tsx` 增加「管道 · 监听条件」→ `#/pipelines` 与「管道 · 背部运行态」→ `#/pipelines?view=backplane`。鼠标、搜索入口与 ⌘K 可达。命令仅导航，休眠也可用。
+- `lib/router.ts` 的 `pipelineViews` 统一提供路由与标签。未知视角回到「待处理」。四个视角共用一个 `PipelinesPage` 和侧栏选中态，切换写入 hash，刷新、前进和后退恢复相应视角。
+- ⌘K 可直接打开「管道 · 待处理」「管道 · 自动化」「管道 · 运行记录」「管道 · 诊断」。命令仅导航，休眠也可用。
 - **移动端确定保留四 Tab**。小于 768px 时 `MobileTabs.tsx` 仍为「总览 / Hebi8 / Artifacts / 新建」，`.mtabs` 左右各 8px，四等分、按钮高 48px，底部留 `4px + env(safe-area-inset-bottom)`，375px 下每项 89.75px 宽。在 `HomePage` 的 `PageHeader.right` 搜索前加仅移动显示的「管道」ghost-pill，最小 64×44px，搜索热区至少 44×44px。管道页不误选总览，点总览直接返回。桌面总览顶栏继续留白。
 - `WorkbenchIcon` 新增 `Pipelines`，20×20 viewBox，两段错开的开口轨道与一条相接短切线，`currentColor`、1.35px 圆端描边、无填充、无动画。桌面 15px、移动 17px。尾部沿用 14×14px 单个 `StatusMark reserveSlot`，静息为 null。优先级仅有 **failed > needs-you > 留白**。存在死信票或启用的 RSS 连续失败 ≥ 3 次为 failed，存在未解除的 Hop-TTL 告警为 needs-you。阈值 3 是本次界面约定，不改变抓取退避。计数见[背部契约](#dto)。正常定时、租约、运行、补传不显示角标、转圈或文字状态。不得把管道状态传给父子行。
 
 <a id="page"></a>
-## 3. `#/pipelines` · 一个工作台，两个视角
+## 3. `#/pipelines` · 一个工作台，四个视角
 
 ### 3.1 页面骨架与操作规则
 
-`PageHeader` 固定标题「管道与唤醒」，两面复用同一 `.main`、`.page-scroll` 及内容列。Lunar Umbra 深色 `#10141c`、浅色 `#f5f7fa` 使用 A1 语义 token。分区之间留 24px 和 1px `var(--filament)` 渐隐线。无闭合卡片、外框、投影、常亮状态胶囊。控件为半透明 ghost-pill，运行字段用次级文本与等宽数字。遵守 hidden-inset 左右实际留空，折叠侧栏左侧默认预留 76px。只让空白标题区拖动，按钮、输入、菜单和滚动区均排除。
+`PageHeader` 固定标题「管道与唤醒」，各视角复用同一 `.main`、`.page-scroll` 及内容列。Lunar Umbra 深色 `#10141c`、浅色 `#f5f7fa` 使用 A1 语义 token。分区之间留 24px 和 1px `var(--filament)` 渐隐线。无闭合卡片、外框、投影、常亮状态胶囊。控件为半透明 ghost-pill，运行字段用次级文本与等宽数字。遵守 hidden-inset 左右实际留空，折叠侧栏左侧默认预留 76px。只让空白标题区拖动，按钮、输入、菜单和滚动区均排除。
 
-```text
-管道与唤醒                             [在线 ▾]  [监听条件 | 背部管道]  ⌘K
-监听条件                              背部管道
-  外部管道源                 ＋          总线脉搏 · Runner 同步
-  定时与周期调度             ＋          在途唤醒票据
-  联合条件门闩               ＋          活跃门闩与协作关系
-                                        信箱 / 入站流 / 防环告警
-```
+| 视角 | 路径 | 用途 |
+| --- | --- | --- |
+| 待处理 | `#/pipelines` | 集中看投递失败、启用后连续抓取失败至少三次的 RSS、尚未解除的自动回传告警。同一失败票据只列一次，直接定位记录、来源或会话。采样缺失或截断时明示范围。 |
+| 自动化 | `#/pipelines?view=listeners` | 依次管理定时、外部来源与订阅、条件规则。可从规则跳到当前满足情况。 |
+| 运行记录 | `#/pipelines?view=runs` | 从触发原因、目标和结果查到执行回合，再看条件、审查、批次和协作关系。 |
+| 诊断 | `#/pipelines?view=backplane` | 核对总线健康、机器同步、信箱、入站事件和自动回传告警。计数可跳到筛选后的运行记录。 |
 
-图中左右两列表示互斥视角，同屏只显示一列。右侧第一个控件为工作区 Presence，第二个为分段切换器，保留 PageHeader 自带搜索。窄屏首行标题、Presence、搜索，切换器放第二行等宽两段，每段至少 44px 高。切面保留各自滚动位置、筛选、展开与未提交草稿，焦点回选中段，方向键可切面，`aria-selected` 同步。
+标题右侧依次为工作区 Presence、视角切换器和搜索。窄屏将切换器放在第二行，等宽四段，各高 44px。日期独占滚动区下方一行。切换视角保留各自的滚动位置、筛选、展开与未提交草稿。焦点回选中段，方向键循环切换，Home 和 End 到首尾，`aria-selected` 同步。跨视角定位时清除目标视角的筛选并聚焦相应行，保留其余来源的未提交编辑。
 
 **工作区 Presence**　`GET /api/v1/bus/presence` 返回 `WorkspacePresence{status,note?,updatedAt}`。菜单列 `online 在线 / focus 专注 / away 离开 / sleeping 休眠`，附行内备注编辑器（最多 400 个 Unicode 码点）。保存 `PUT` 同路径，发送完整 `{status,note}`，清空传空串。成功更新缓存、重取 gates/backplane。按 `WorkspacePresenceStatus` 用 focus，旧架构摘要中的 busy 不是合法枚举。切换可能立即放行已满足的门，菜单显示受影响数量。用户在线态、机器连接、信箱 presence 和本机作息相互独立。
 
 | 状态 | 可读与可操作范围 |
 | --- | --- |
 | 正常 | 读写依赖就绪时开放。行级提交期间仅锁该操作，成功按响应更新再校准查询。失败原位显示错误，保留可重试输入。 |
-| Coasting | 在当前工作区的内存查询缓存中保留两面最近成功的数据、时间、已解析媒体、筛选与草稿。高 RTT 本身不清缓存。失联时暂停发送，不排队补发写操作。恢复后刷新，禁止以失败的空数组覆盖已知数据。 |
-| Umbra | 两面仍可切换、展开、搜索、复制、跳转和读取最新数据。只在写控件上设 `disabled` 或 `inert`，表单提交与快捷键也检查 `useResting()`。锁定 Presence、来源及订阅增改删启停、调度/门闩写入、立即抓取、Signal、授权和 ACK。保留草稿，退出休眠不自动提交。不写入 sleeping，不暂停 Hub、busd 和已运行任务。 |
+| Coasting | 在当前工作区的内存查询缓存中保留各视角最近成功的数据、时间、已解析媒体、筛选与草稿。高 RTT 本身不清缓存。失联时暂停发送，不排队补发写操作。恢复后刷新，禁止以失败的空数组覆盖已知数据。 |
+| Umbra | 各视角仍可切换、展开、搜索、复制、跳转和读取最新数据。只在写控件上设 `disabled` 或 `inert`，表单提交与快捷键也检查 `useResting()`。锁定 Presence、来源及订阅增改删启停、调度/门闩写入、立即抓取、Signal、授权和 ACK。保留草稿，退出休眠不自动提交。不写入 sleeping，不暂停 Hub、busd 和已运行任务。 |
 | 禁用、异常或围栏 | 显示可用分区与末次成功时间，区分「未启用」「暂不可达」「交接中」和真实零项。总线依赖写入不可用，围栏期间整页只读，禁止手动干预租约。 |
 
 现有 `web/src/lib/api.ts` 的 `apiFetch` 作息检查尚未覆盖 `/api/v1/bus/`。新增对该前缀所有 POST/PUT/PATCH/DELETE 的发送前检查，目录授权也在提交前检查。预览 API 同步执行。写操作使用在线直发、离线拒绝，避免 React Query 将暂停的写入留到恢复后补交。
 
-### 3.2 正面 · 监听条件
+### 3.2 自动化
 
-分区标题左侧名称，右侧放筛选与「＋」。点击 ＋ 在该区首行下展开新建。点击行首箭头展开详情或编辑。桌面行最小 44px，按 `grid-template-columns: 20px minmax(0,1fr) auto auto` 排箭头、两行主副文、关键值和操作。手机把关键值移到副文，表单单列、动作热区至少 44×44px。长 URL/ID 在行内省略，详情可换行复制。每区一次展开一张表单，标签、字段错误和保存/取消就地排列，无嵌套弹窗。展开按钮用 `aria-expanded`，键盘可达，IME 选字不提交。删除/取消先切为「确认删除/确认取消」，第二次才发请求，Esc、点击别处、切面复位。定时与门只新建、查看、取消，重配通过复制为新草稿并显式处理旧项。
+分区标题左侧名称，右侧放筛选与「＋」。点击 ＋ 在该区首行下展开新建。点击行首箭头展开详情或编辑。桌面行最小 44px，按 `grid-template-columns: 20px minmax(0,1fr) auto auto` 排箭头、两行主副文、关键值和操作。手机把关键值移到副文，表单单列、动作热区至少 44×44px。长 URL/ID 在行内省略，详情可换行复制。每区保留一份新建草稿，标签、错误和保存/取消就地排列。来源详情独立展开，切换详情保留在编内容。调度和规则已有草稿时禁用「复制为新草稿」，保存或取消后恢复。展开按钮用 `aria-expanded`，键盘可达，IME 选字不提交。删除/取消先切为「确认删除/确认取消」，第二次才发请求，Esc、点击别处、切面复位。定时与门只新建、查看、取消，重配通过复制为新草稿并显式处理旧项。
 
 #### 3.2.1 统一唤醒目标选择器
 
@@ -209,7 +207,7 @@ schedule 直达写 `target_kind:"direct",target_id`，Webhook immediate 和 Wake
 
 #### 3.2.2 外部管道源
 
-同一分区的「＋」先选 Webhook 或 RSS/Atom。每行左侧为来源类型、标题或 ID，下方为端点或 feedUrl，中部显示投向或上次抓取，右侧为启停、展开和原位两步删除。开关必须有可读标签。写入规则详见 [§4.3](#listeners)。
+同一分区的「＋」先选 Webhook 或 RSS/Atom。每行左侧为来源类型、标题或 ID。Webhook 显示投递模式与目标，RSS 显示失败原因或上次抓取时间及下次抓取时间。展开可复制端点或订阅地址。右侧为启停和原位两步删除，开关必须有可读标签。写入规则详见 [§4.3](#listeners)。
 
 **HMAC Webhook**
 
@@ -221,11 +219,11 @@ schedule 直达写 `target_kind:"direct",target_id`，Webhook immediate 和 Wake
 
 - `feedUrl` 必填，合法 HTTP(S) URL 含主机。`title` 可空，未取到标题时显示 URL。`pollIntervalSec` 默认 900，整数 ≥ 60。行上显示 `lastPolledAt`（0 显示「尚未抓取」）、`consecutiveFailures` 与下一次抓取时间，展开显示 `lastError`。启停只改变自动轮询，单源「立即抓取」走 `poll_now`，明确可能触发订阅。检查每项的 error、304、插入和出票数，不以 HTTP 200 判定抓取成功。
 - 保存源取得实际 `topic_id` 后原位展开「主题订阅」。每个 `(mailboxId,topicId)` 一行，显示目标、模式、过滤条件及未读。可新增、修改模式、退订，换目标先建新订阅再显式退旧。选择 Hebi8、既有会话或项目 spawn。默认 `never` 只积攒，`always` 每条新入站尝试出票，`match` 必填非空 `wakeFilter`，仍受 mailbox 策略限制。示例 `severity:urgent|important,release|outage`，逗号分句取或，严重度或大小写无关的子串匹配 title/summary/URL/payload，非正则。离开 match 清空过滤字段。
-- 同一编辑器可从调度的 topic 展开。Webhook inbox 仅提供静默订阅，并注明该入口的事件始终 `suppress_wake`。系统维护的 `hebi8:inbox` 与 `workspace:presence` 在本页只读。源保存与订阅写入分别反馈，订阅失败保留已建源及输入。分区末尾提供「全部主题订阅」折叠行，按 topic 分组复用编辑器，便于源删除后查阅或退订。
+- 同一编辑器可从调度的 topic 展开。订阅行显示会话名或新线程的项目名，以及唤醒条件。Webhook 收件箱仅提供静默订阅，注明订阅不会唤醒会话。系统维护的 `hebi8:inbox` 与 `workspace:presence` 在本页只读。源保存与订阅写入分别反馈，订阅失败保留已建源及输入。分区末尾提供「全部主题订阅」折叠行，按 topic 分组复用编辑器，便于源删除后查阅或退订。按入口和主题保留页内订阅草稿，展开其他来源或切换视角后仍可继续填写。
 
 #### 3.2.3 定时与周期调度
 
-默认「活跃」，切至「已完成与已取消」时按最近更新倒序显示历史。主文 `title` 或正文首行，副文为规则、时区和目标。右侧显示 `nextRunAt` 和取消动作，展开显示 `scheduleId`、正文、优先级、归属、`lastRunAt/runCount/maxRuns` 及 spawn 设置。未运行或无下次时间显示「—」。一次性完成指投递已完成，执行结果到背面或目标会话核查。
+默认「活跃」，切至「已完成与已取消」时按最近更新倒序显示历史。主文 `title` 或正文首行，副文为规则、时区和目标。右侧显示 `nextRunAt` 和取消动作，展开显示 `scheduleId`、正文、优先级、归属、`lastRunAt/runCount/maxRuns` 及 spawn 设置。未运行或无下次时间显示「—」。一次性完成指投递已完成，执行结果到「运行记录」或目标会话核查。
 
 | ruleKind | 表单与校验 |
 | --- | --- |
@@ -239,34 +237,38 @@ schedule 直达写 `target_kind:"direct",target_id`，Webhook immediate 和 Wake
 
 每行「标题 → 目标」与已满足数/总数，副文为禁止放行的 Presence 和创建时间，右侧仅 armed 可取消。展开后按以下顺序创建或查看。
 
-1. 标题可选，空值由服务端截取提示前 64 个码点。`requiredFacts` 用 chip 编辑，预设「执行成功」`task:<taskId>=succeeded`（Attempt 成功，不是 task 的 done）、「审查通过」`review:<workerTaskId>=approved` 或自定义/Webhook 字符串。去首尾空白、精确去重、至少一个，全 AND。注册时只收未来信号，不回放旧成功，已有部分条件为真时到背面核对后手动补齐。
+1. 标题可选，空值由服务端截取提示前 64 个码点。`requiredFacts` 用 chip 编辑，预设「执行成功」`task:<taskId>=succeeded`（Attempt 成功，不是 task 的 done）、「审查通过」`review:<workerTaskId>=approved` 或自定义/Webhook 字符串。去首尾空白、精确去重、至少一个，全 AND。注册时只收未来信号，不回放旧成功，已有部分条件为真时到「运行记录」核对后手动补齐。
 2. `notDuringPresence` 多选 sleeping / focus / away，默认空。直达目标必选，`wakePrompt` 去空白后必填，可选优先级写入 `meta.priority`。
-3. 创建即 armed。全部事实已满足且当前 Presence 允许时一次性转 triggered，取消仅适用于 armed。查看已满足证据和手动操作统一跳到背面对应行。审查门和事实门分开，补事实不会替代审查结论。
+3. 创建即 armed。全部事实已满足且当前 Presence 允许时一次性转 triggered，取消仅适用于 armed。查看已满足证据和手动操作统一跳到「运行记录」对应行。审查门和事实门分开，补事实不会替代审查结论。
 
-### 3.3 背面 · 背部管道
+### 3.3 运行记录与诊断
 
-单列自上而下四段。脉搏条保留采样时间。宽屏以对齐的无边框数据行展示，拖窄时先把 ID、错误与时间移入详情，手机保留标题、关键信息和展开按钮，详情逐字段排版。运行态是数据列，避免把状态做成行尾徽章。ID 可复制，时间显示本地值，悬停或聚焦看绝对时间。
+「运行记录」展示唤醒与投递、条件和协作关系。「诊断」展示总线与执行节点、信箱和入站流，并保留采样时间。宽屏以对齐的无边框数据行展示，拖窄时先把 ID、错误与时间移入详情，手机保留标题、关键信息和展开按钮，详情逐字段排版。运行态是数据列，避免把状态做成行尾徽章。ID 可复制，时间显示本地值，悬停或聚焦看绝对时间。
 
-**刷新模型**　React Query 键包含当前工作区、`includeSettled/feedLimit/ticketLimit`，同键复用。背面可见时立即请求 [backplane](#dto)，之后每 5s 一次。正面列表与 Presence 每 30s 校准，编辑草稿不被轮询覆盖。背面未激活且显示导航时每 60s 复用默认背面查询，已有活动请求不重复，背面激活时停低频轮询。机器弹窗复用机器查询。倒计时按采样后本地经过时间每秒更新，不逐秒请求。
+**刷新模型**　React Query 键包含当前工作区、`includeSettled/feedLimit/ticketLimit`，同键复用。待处理、运行记录、诊断可见时立即请求 [backplane](#dto)，之后每 5s 一次。仅运行记录默认请求投递历史。自动化列表和 Presence 每 30s 校准，待处理发现异常 RSS 时按需读取来源。轮询保留草稿，导航和自动化的常规采样每 60s 一次。机器弹窗复用机器查询。倒计时按采样后本地经过时间每秒更新，不逐秒请求。
 
-- `useRealtimeSync` 收到 `bus.*`（后续新增事件）、`task.*`、`attempt.*`、审批或交付变化，250ms 内合并失效，包括当前实际广播的 `task.blocked`。没有 WS 的 RSS 等变化由轮询覆盖。本人写成功立即失效关联列表、背面与导航。切换工作区隔离查询，旧请求不得覆盖新键。
+- `useRealtimeSync` 收到 `bus.*`（后续新增事件）、`task.*`、`attempt.*`、审批或交付变化，250ms 内合并失效，包括当前实际广播的 `task.blocked`。没有 WS 的 RSS 等变化由轮询覆盖。本人写成功立即失效关联列表、运行记录与导航。切换工作区隔离查询，旧请求不得覆盖新键。
 - `document.hidden` 暂停轮询、倒计时和主动重取，WS 只标脏。恢复可见、重连或结束交接后合并刷新一次。失败保留最近数据并标「上次更新 …」，从未加载则显示局部重试。未访页面离线显示「尚无缓存」。遥测不触发读取 ACK、提醒冷却、claim 或唤醒。
 
-#### 3.3.1 总线脉搏条
+#### 3.3.1 诊断 · 总线与执行节点
 
 第一行依次展示 `h8o-busd`、是否启用、健康、托管/外接、socket/URL 模式、PID、instanceId、fenced。第二行展示完整 pending / leased / failed 计数与 armed 数。点计数定位分区。其下按机器名列 Outbox、bus_spool 和待核对项，点击进入 `#/settings?machine=<id>`。未知、已停用和真零分开。无重启、解围栏或强制重放按钮。
 
-#### 3.3.2 在途唤醒票据
+#### 3.3.2 运行记录 · 唤醒与投递
 
-默认显示 pending、leased、failed 三组，可另开「近期已结算」显示 acked/skipped。列为目标标题与 `mailboxId`、`reason`、`priority`、`state`、`attempts`、剩余时间。详情显示 `ticketId`、`availableAtMs`、`leaseUntilMs` 与 `lastError`。区分 `direct_message / turn_end_unread / timer / feed_alert`。pending 显示防抖/退避剩余 `max(0, availableAtMs − now)`，到零仅表示可排队认领，同信箱仍受队头阻塞。leased 显示租约到期，failed 为隔离死信。只允许跳转、复制、查看，不提供 claim、ACK、NACK、重试、删除和模拟执行。
+按等待投递、投递中、投递失败、已投递或跳过分组。投递历史默认展示 5 条，展开可查本次采样的全部 acked/skipped。关闭「投递历史」后只请求前三组。行内优先展示入站标题或唤醒原因、目标、执行或投递结果和时间。展开可见票据 ID、上次错误、优先级、尝试次数、可认领与租约时间、原始类型和目标标识。
 
-#### 3.3.3 门闩与协作有向图
+Hub 按票据中实际消息或条目及幂等键批量查执行记录。直达取 `bus_wake` 回执指向的同一任务回合。新建线程逐项匹配项目、幂等键和总线创建事件，只取首回合。多目标分别链接，其他轮次的成败不参与。没有对应回合的 acked 仅标「已投递」，展开说明执行结果未知。入站标题只来自同批采样，无需读取私信正文。
+
+pending 显示防抖/退避剩余 `max(0, availableAtMs − now)`，到零仅表示可排队认领，同信箱仍受队头阻塞。leased 显示租约到期，failed 为隔离死信。只允许跳转、复制、查看，不提供 claim、ACK、NACK、重试、删除和模拟执行。
+
+#### 3.3.3 运行记录 · 条件与协作关系
 
 - 列出全部 armed 和最近 triggered。每个事实按 `satisfiedFacts` 的**键是否存在**标记，展开证据。全满足但 Presence 命中禁止集合时显示「全部条件已满足 · 等待离开休眠状态后放行」等对应文案。triggered 且 `busDelivered=false` 提示待处理，true 仅表示桥接已处理，不能据此认定目标执行成功。
-- 仅未满足项旁放「手动满足 (Signal)」。按钮旁预先列出同名事实将影响的全部 armed 门数量和目标，展开可逐一核对。单击发 `POST /api/v1/bus/gates/signal`，按事实全局锁定在途按钮，成功显示 updated 与 triggered，重查两面。事实以字符串全局匹配，没有 gateId 定向语义。独立「取消门闩」原位两步确认。两者不直接修改任务、ReviewGate 或边。
+- 仅未满足项旁放「手动满足条件」。按钮旁预先列出同名事实将影响的全部 armed 门数量和目标，展开可逐一核对。单击发 `POST /api/v1/bus/gates/signal`，按事实全局锁定在途按钮，成功显示 updated 与 triggered，刷新各相关视角。事实以字符串全局匹配，没有 gateId 定向语义。独立「取消唤醒规则」原位两步确认。两者不直接修改任务、ReviewGate 或边。
 - 第二组为只读关系行，用短线与箭头表示方向，无拖拽画布。Worker ↔ Reviewer 列 `currentRound/maxRounds`、状态与最后 verdict 摘要，未派生 reviewer 留空。Barrier 按父任务和组展示 k/N、未收敛成员和是否短路。按实际 `fromTaskId → toTaskId` 列 `delegation`、`pipeline`、`root_return`，双向策略画 ↔。点击任务标题直达会话，无孙会话入口。已触发边不再当作活跃依赖。
 
-#### 3.3.4 活跃信箱、入站流与防环告警
+#### 3.3.4 诊断 · 活跃信箱、入站流与防环告警
 
 - 信箱按标题列 `running | idle | detached`、`wakePolicy`、未读直达数、活跃订阅数、积压条目数。展开按 topic 显示 `wakeMode/wakeFilter/cursorSeq/cursorLag`，点击未读取[只读详情](#peek)。直达与 feed 分栏，避免把订阅积压算成直达未读。
 - 入站流按实际入库顺序倒序，列 `topicId/severity/title/publishedAt/dedupKey`。允许过滤当前样本和复制去重键，不显示原始 payload。即使没有订阅、已读或被抑制唤醒，已落库事件仍可查。immediate Webhook 走直达，不能从 feed 缺席推断未到。
@@ -279,8 +281,10 @@ schedule 直达写 `target_kind:"direct",target_id`，Webhook immediate 和 Wake
 
 | 路径 | 必验行为 |
 | --- | --- |
-| `?preview=1#/pipelines` | 新建、展开、启停、两步删除，切换目标后检查实际请求体，重载恢复初值。 |
-| `?preview=1#/pipelines?view=backplane` | 直接落背面，切面再后退，核对状态、信箱、计数和事件顺序。 |
+| `?preview=1#/pipelines` | 直接落待处理，检查失败记录与来源跳转。`&bus=hop` 下仅出现未解除告警。 |
+| `?preview=1#/pipelines?view=runs` | 对照实际回合与仅有投递回执的记录。检查分组、展开、目标跳转、条件证据与协作关系。 |
+| `?preview=1#/pipelines?view=listeners` | 新建、展开、启停、两步删除，切换目标后检查实际请求体，重载恢复初值。 |
+| `?preview=1#/pipelines?view=backplane` | 直接落诊断，切换后再后退，核对状态、信箱、计数和事件顺序。 |
 | `?preview=1&phase=coasting#/pipelines`、`?preview=1&phase=coasting#/pipelines?view=backplane` | 首屏提供已缓存样本，模拟刷新失败后仍能检索、切面、读详情，恢复只刷新一次。 |
 | `?preview=1&phase=umbra#/pipelines`、`?preview=1&phase=umbra#/pipelines?view=backplane` | 全部读操作可用。鼠标、触摸、Enter、快捷键均无写请求，跨午夜恢复后草稿仍在。 |
 
@@ -290,12 +294,12 @@ schedule 直达写 `target_kind:"direct",target_id`，Webhook immediate 和 Wake
 - Webhook 各一条 inbox/immediate，只存 `has_secret`，复制地址为 `https://orbit.example.ts.net/api/hooks/build`。RSS 包含正常、连续三次失败和禁用源，三种订阅模式覆盖三种信箱，带游标空洞、无订阅但有事件的主题。模拟抓取成功、304、失败和去重，绝不联网取 feed。
 - 三种规则、三种生命周期和四种投向均有代表，包含 owner、空 nextRunAt 和带 tags 的 spawn。门 A 缺审查、门 B 共享该事实且被 sleeping 阻塞，另有已触发门。Signal 后 A 触发，B 仍等待，改 online 仅放行 B。模拟触发只更新内存。
 - 票据覆盖五态、四原因、退避、租约与历史截断。另有在审、修订、升级、Barrier 未齐与短路、三类边、跳数 5 的未读熔断与普通静默消息。可切换正常、仅告警、死信、禁用、健康失败与 fenced，验证导航优先级。两套配色、375px/桌面、隐藏恢复和原生拖拽留白都要覆盖。
-- 列表与背面共用同一内存状态，变化可重复验证。未建模操作本地终止，网络断言覆盖 Hub、busd、Runner、桌面 helper、Ryugi、Webhook 和 RSS 外站，均为零请求。实际网络、HMAC、断网回放和 WAL 正确性由隔离集成测试证明。
+- 四个视角共用同一内存状态，变化可重复验证。未建模操作本地终止，网络断言覆盖 Hub、busd、Runner、桌面 helper、Ryugi、Webhook 和 RSS 外站，均为零请求。实际网络、HMAC、断网回放和 WAL 正确性由隔离集成测试证明。
 
 <a id="api"></a>
 ## 4. 后端协议与 API 增量
 
-**边界**　管理与背面均在 `internal/hub/server.go` 的 `/api` 鉴权组。外部唯一窄入口仍为 `POST /api/hooks/{source}`。浏览器只访问 Hub。Hub 用现有 `BusBridge` 走本地 socket 或外接 URL，不跨模块 import，不打开 bus.db。两个库各守纯 Go `CGO_ENABLED=0`、SQLite WAL 单写者、多表写 `BEGIN IMMEDIATE`，读用只读池。禁止持有 Hub 写事务等待 daemon HTTP。沿用围栏、主备快照和旧库增量迁移。Orbit `h8o mcp-serve` 严格 **12 个工具**（7 个 `orbit_*` 加 5 个 `bus_*`），独立 busd 仍为 5 个。管理增量不进入 delegate 或 MCP。
+**边界**　管理与运行态接口均在 `internal/hub/server.go` 的 `/api` 鉴权组。外部唯一窄入口仍为 `POST /api/hooks/{source}`。浏览器只访问 Hub。Hub 用现有 `BusBridge` 走本地 socket 或外接 URL，不跨模块 import，不打开 bus.db。两个库各守纯 Go `CGO_ENABLED=0`、SQLite WAL 单写者、多表写 `BEGIN IMMEDIATE`，读用只读池。禁止持有 Hub 写事务等待 daemon HTTP。沿用围栏、主备快照和旧库增量迁移。Orbit `h8o mcp-serve` 严格 **12 个工具**（7 个 `orbit_*` 加 5 个 `bus_*`），独立 busd 仍为 5 个。管理增量不进入 delegate 或 MCP。
 
 **版本和命名**　以 [Hub 路由](../../internal/hub/server.go)、[管理代理](../../internal/hub/bus_handlers.go)、[门与 Webhook](../../internal/hub/bus_gates_webhooks.go)、[桥接](../../internal/hub/bus_bridge.go)、[DAG](../../internal/hub/dag_orchestrator.go)、[daemon 路由](../../busd/internal/server/server.go) 和 [模型](../../busd/internal/model/types.go) 为当前基线。现有 presence 与 Orbit DTO 用 camelCase。现有 gates/webhooks 直接返回 Store JSON，RSS/schedule/subscribe 经原样代理，均用 **snake_case**，前端在 `lib/api.ts` 按表映射，不向旧接口发送页面的 camelCase 字段。新增公开 DTO、枚举、WS 字段进 `internal/protocol` 并登记 `registry.go`，立即 `make gen-types`，不手改生成文件。busd 独立维护内部模型和 JSON 契约测试。
 
@@ -342,7 +346,15 @@ interface BusBackplaneCounts {
   armed: number
   openHopAlerts: number
 }
+interface BusWakeRunView {
+  attemptId: string
+  taskId: string
+  state: AttemptState
+  title?: string
+}
 interface BusWakeTicketView {
+  runs?: BusWakeRunView[]
+  feedTitles?: string[]
   ticketId: string
   mailboxId: string
   taskTitle?: string
@@ -485,7 +497,7 @@ interface RunnerSpoolView {
 
 - 现有 `RunnerHelloFrame`、`RunnerHeartbeatFrame` 未报告两项总量。给二者新增 `BusSpoolPending *int` 和 `OutboxPending *int`，JSON 分别为 `busSpoolPending,omitempty`、`outboxPending,omitempty`。TS 各为 `?: number | null`。握手与每次心跳从 Runner 本地只读采样，沿用 `LocalOutbox.CountBusSpool`，另按 `outbox_items i JOIN attempt_cursors c ON i.attempt_id=c.attempt_id WHERE i.outbox_seq>c.acked_seq` 计行数。采样失败省略对应值，不阻塞续租。不拿最大 seq 或尝试次数当待补传量。
 - Hub `RunnerGateway` 只接受当前连接和对应 runnerInstanceId，以接收时间标 sampledAt。连接替换丢弃旧实例数据，断开后可保留最近样本并标离线，无样本时省略。Hub 从 `approvals.state='uncertain'` 联结 attempts，按 machine_id 汇总仍需核对的审批（任务未归档且该次仍为最新业务 attempt、状态 needs_verification，排除内部 seal/renew）。审批不明和传输队列独立，不能依据重连或计数归零自动重发批准。
-- `MachineView` 新增 `Spool *RunnerSpoolView`（`spool?: RunnerSpoolView | null`），复用 `enrichMachineViews` 暴露给 `GET /api/bootstrap` 与 `GET /api/machines`。机器列表可见时每 15s 刷新。背面用同一投影，按已注册 Runner 机器列出，排除纯控制器与仅 SSH 路由。无需写一张遥测历史表。
+- `MachineView` 新增 `Spool *RunnerSpoolView`（`spool?: RunnerSpoolView | null`），复用 `enrichMachineViews` 暴露给 `GET /api/bootstrap` 与 `GET /api/machines`。机器列表可见时每 15s 刷新。诊断用同一投影，按已注册 Runner 机器列出，排除纯控制器与仅 SSH 路由。无需写一张遥测历史表。
 
 <a id="listeners"></a>
 ### 4.3 管理接口逐项对接

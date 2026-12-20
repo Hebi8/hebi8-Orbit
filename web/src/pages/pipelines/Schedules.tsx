@@ -8,6 +8,7 @@ import { AddButton, Confirm, CopyValue, Disclosure, Editor, ErrorLine, Field, Qu
   SpawnInfo, Timestamp, matches, priorities, useAction, usePipeline } from './shared';
 import { TopicSubscriptions } from './Subscriptions';
 import { WakeTarget, targetId, targetDraft, spawnOptions } from './WakeTarget';
+import { targetName } from './projection';
 import { scheduleRule } from './scheduleRules';
 
 const rules = [{ id: 'once', label: '单次' }, { id: 'interval', label: '固定间隔' }, { id: 'cron', label: 'Cron' }] as const;
@@ -84,13 +85,25 @@ function ScheduleForm({ source, close, saved }: { source?: Schedule; close: () =
   </Editor>;
 }
 
+function scheduleLabel(row: Schedule) {
+  if (row.rule_kind === 'once') return '单次';
+  if (row.rule_kind === 'interval') {
+    const seconds = row.interval_sec!;
+    if (seconds % 3600 === 0) return seconds === 3600 ? '每小时' : `每 ${seconds / 3600} 小时`;
+    return seconds % 60 === 0 ? `每 ${seconds / 60} 分钟` : `每 ${seconds} 秒`;
+  }
+  const time = /^(\d+) (\d+) \* \* (\*|1-5)$/.exec(row.cron_expr ?? '');
+  return time ? `${time[3] === '*' ? '每天' : '周一至周五'} ${time[2].padStart(2, '0')}:${time[1].padStart(2, '0')}` : row.cron_expr;
+}
+
 function ScheduleRow({ row, copy, editing }: { row: Schedule; copy: () => void; editing: boolean }) {
   const action = useAction();
   const active = row.state === 'active';
   const name = row.title || row.body.split('\n')[0];
-  const rule = row.rule_kind === 'cron' ? row.cron_expr : row.rule_kind === 'interval' ? `每 ${row.interval_sec}s` : '单次';
+  const { boot, sample } = usePipeline();
+  const destination = row.target_kind === 'topic' ? '发布到 ' + row.target_id : targetName(boot, row.target_id, sample);
   return <>
-    <Disclosure label={name} title={name} sub={`${rule} · ${row.timezone} → ${row.target_id}`}
+    <Disclosure label={name} title={name} sub={`${scheduleLabel(row)}${row.rule_kind === 'cron' ? ' · ' + row.timezone : ''} → ${destination}`}
       value={active ? <>下次 <Timestamp ms={row.next_run_at} /></> : states[row.state]}
       actions={active && <Confirm label="取消" confirm="确认取消" disabled={action.disabled} onConfirm={() => {
         void action.run(() => api.cancelBusSchedule(row.schedule_id, row.owner_mailbox_id), ({ schedule }) => {
@@ -99,11 +112,14 @@ function ScheduleRow({ row, copy, editing }: { row: Schedule; copy: () => void; 
       }} />}>
       <CopyValue label="复制调度 ID" value={row.schedule_id} />
       <p className="pipe-prose">{row.body}</p>
+      {row.cron_expr && <span className="mono">{row.cron_expr} · {row.timezone}</span>}
       <div className="pipe-sub">{row.priority} · 归属 {row.owner_mailbox_id || '—'} · {row.target_kind} → {row.target_id}</div>
       <div className="pipe-sub">上次 <Timestamp ms={row.last_run_at} /> · 下次 <Timestamp ms={row.next_run_at} /> · 次数 {row.run_count}/{row.max_runs || '不限'}</div>
       {row.meta?.spawn && <SpawnInfo config={row.meta.spawn} />}
-      <button type="button" className="btn" disabled={action.disabled} onClick={copy}>复制为新草稿</button>
-      {active && !editing && row.target_kind === 'topic' && <TopicSubscriptions topic={row.target_id} />}
+      <button type="button" className="btn" disabled={action.disabled || editing}
+        title={editing ? '请先保存或取消当前调度草稿' : undefined} onClick={copy}>复制为新草稿</button>
+      {active && !editing && row.target_kind === 'topic' &&
+        <TopicSubscriptions topic={row.target_id} origin={'schedule:' + row.schedule_id} />}
     </Disclosure>
     <ErrorLine error={action.error} />
   </>;
@@ -112,13 +128,13 @@ function ScheduleRow({ row, copy, editing }: { row: Schedule; copy: () => void; 
 export function Schedules({ query, history, setHistory, filter }: {
   query: UseQueryResult<{ schedules: Schedule[] }>; history: boolean; setHistory: (value: boolean) => void; filter: string;
 }) {
-  const { locked } = usePipeline();
+  const { locked, boot, sample } = usePipeline();
   const [draft, setDraft] = useState<Schedule | 'new'>();
   const schedules = query.data?.schedules.filter((row) => (!history || row.state === 'completed' || row.state === 'cancelled')
-    && matches(filter, row.title, row.body, row.target_id, row.schedule_id, row.rule_kind, row.owner_mailbox_id));
+    && matches(filter, row.title, row.body, row.target_id, row.schedule_id, row.rule_kind, row.owner_mailbox_id, scheduleLabel(row), targetName(boot, row.target_id, sample)));
   if (history) schedules?.sort((a, b) => b.updated_at - a.updated_at);
   return (
-    <Section title="定时与周期调度" actions={<>
+    <Section title="定时任务" actions={<>
       <ChoiceMenu label="调度状态" value={history ? 'history' : 'active'} align="right" options={[
         { id: 'active', label: '活跃' }, { id: 'history', label: '已完成与已取消' },
       ]} onChange={(id) => setHistory(id === 'history')} />

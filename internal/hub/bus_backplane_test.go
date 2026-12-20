@@ -121,7 +121,12 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 			 VALUES('worker','orbit','Live title','Delivery','primary-dev','done','human',1,1);
 			INSERT INTO machines(machine_id,transport_mode,status,capabilities_json,updated_at)
 			 VALUES('mac-node','remote_ws','online','[]',1),('aux-node','remote_ws','offline','[]',1),
-			        ('deploy-vps','ssh_outbound','offline','[]',1);`)
+			        ('deploy-vps','ssh_outbound','offline','[]',1);
+			INSERT INTO attempts(attempt_id,task_id,project_id,attempt_no,machine_id,adapter,trigger_kind,state,lease_token,lease_expires_at,started_at)
+			 VALUES('linked','worker','orbit',1,'mac-node','agy','initial','succeeded','',0,1),
+			       ('latest','worker','orbit',2,'mac-node','agy','followup','failed','',0,2);
+			INSERT INTO pa_action_receipts(idempotency_key,action,param_hash,result_json,created_at)
+			 VALUES('bus_wake:t4','bus_wake','linked','{}',1);`)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -176,7 +181,8 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 			fmt.Fprint(w, `{"counts":{"pending":88,"leased":0,"failed":3},"tickets":[
 				{"ticket_id":"t1","mailbox_id":"task:worker","state":"pending","priority":"urgent","reason":"direct_message","available_at_ms":12,"updated_at":22,"summary":"private body"},
 				{"ticket_id":"t2","mailbox_id":"spawn:orbit","state":"leased","lease_until_ms":333},
-				{"ticket_id":"t3","mailbox_id":"task:gone","state":"failed","last_error":"failed","attempts":5}]}`)
+				{"ticket_id":"t3","mailbox_id":"task:gone","state":"failed","last_error":"failed","attempts":5},
+				{"ticket_id":"t4","mailbox_id":"task:worker","state":"acked","feed_seqs":[900,899],"msg_ids":["private-id"]}]}`)
 		case "/v1/mailboxes/list":
 			if q.Get("stats") != "1" || q.Get("host_id") != busOrbitHostID || q.Get("lifecycle") != "active" {
 				t.Errorf("mailboxes query: %v", q)
@@ -217,6 +223,10 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 		out.WakeTickets[1].ProjectTitle != "Orbit" || out.WakeTickets[1].LeaseUntilMs != 333 ||
 		out.WakeTickets[2].ProjectID != "" || out.WakeTickets[2].Attempts != 5 || out.RecentFeedItems[0].ItemSeq != 900 {
 		t.Fatalf("counts, titles or items: %s", raw)
+	}
+	if ticket := out.WakeTickets[3]; !slices.Equal(ticket.FeedTitles, []string{"Latest"}) ||
+		len(ticket.Runs) != 1 || ticket.Runs[0].AttemptID != "linked" || ticket.Runs[0].State != protocol.AttemptSucceeded {
+		t.Fatalf("expected the delivered turn, independent of later activity: %+v", ticket)
 	}
 	if out.Mailboxes[0].Title != "Orbit" || out.Mailboxes[1].Title != "task:gone" || out.Mailboxes[2].Title != "Live title" ||
 		*out.Mailboxes[0].ActiveSubscriptions != 0 || *out.Mailboxes[0].CursorLag != 0 || *out.Mailboxes[2].ActiveSubscriptions != 2 ||

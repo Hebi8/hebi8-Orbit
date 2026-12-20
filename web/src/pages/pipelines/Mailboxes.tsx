@@ -2,9 +2,8 @@ import { useState } from 'react';
 import { Search } from 'lucide-react';
 import type { BusMailboxView } from '../../generated/protocol';
 import { useMessagePeek } from '../../hooks/useMessagePeek';
-import { paths } from '../../lib/router';
-import { CopyValue, Disclosure, ErrorLine, Section, Timestamp, matches } from './shared';
-import { TaskLink, Unavailable, type ProjectionProps } from './projection';
+import { CopyValue, Disclosure, ErrorLine, Section, Timestamp, matches, usePipeline } from './shared';
+import { TaskLink, Unavailable, taskPath, targetName, type ProjectionProps } from './projection';
 
 function MessagePeek({ mailbox }: { mailbox: BusMailboxView }) {
   const { unread, rows, open, busy, more, error, load, toggle } = useMessagePeek(mailbox.mailboxId);
@@ -53,13 +52,17 @@ function Feed({ sample, filter: globalFilter }: ProjectionProps) {
 }
 
 export function Mailboxes({ sample, filter }: ProjectionProps) {
+  const { boot } = usePipeline();
+  const mailboxes = sample.mailboxes.filter((m) => matches(filter, m.mailboxId, m.title, m.wakePolicy, m.presence));
+  const alerts = sample.recentAlerts.filter((a) => matches(filter, a.taskId, a.reason, a.title, a.summary,
+    a.ticketId, a.traceId, targetName(boot, 'task:' + a.taskId, sample)));
   return (
-    <Section title="信箱 / 入站流 / 防环告警">
+    <Section title="信箱与事件">
       <h3>活跃信箱</h3>
       <Unavailable sample={sample} part="mailboxes" />
       <Unavailable sample={sample} part="subscriptions" />
       {sample.mailboxes.map((m) => <div key={m.mailboxId}
-        hidden={!matches(filter, m.mailboxId, m.title, m.wakePolicy, m.presence)}>
+        hidden={!mailboxes.includes(m)}>
         <Disclosure label={m.title} title={m.title} sub={`${m.mailboxId} · ${m.presence} · ${m.wakePolicy}`}
           value={<><span>未读直达 {m.unreadDirect}</span>
             <span>订阅 {m.activeSubscriptions ?? '未知'} · 积压 {m.cursorLag ?? '未知'}</span></>}>
@@ -73,16 +76,16 @@ export function Mailboxes({ sample, filter }: ProjectionProps) {
           </div>)}
         </Disclosure>
       </div>)}
-      {!sample.mailboxes.length && !sample.unavailable.includes('mailboxes') && <p className="pipe-note">暂无活跃信箱</p>}
+      {!mailboxes.length && !sample.unavailable.includes('mailboxes') && <p className="pipe-note">暂无匹配的信箱</p>}
       <Feed sample={sample} filter={filter} />
       <h3>防环告警与死信</h3>
-      {sample.recentAlerts.map((alert) => matches(filter, alert.taskId, alert.reason, alert.title, alert.summary, alert.ticketId, alert.traceId) &&
+      {alerts.map((alert) =>
         <article className="pipe-alert" key={alert.alertKey}>
           <div className="pipe-inline">
             <Timestamp ms={alert.createdAt} />
             <span>{alert.title} · {alert.open ? '未解除' : '已解除'}</span>
             <TaskLink id={alert.taskId} sample={sample} />
-            <a className="pipe-link" href={paths.session(alert.taskId)}>查看会话 →</a>
+            <a className="pipe-link" href={taskPath(boot, alert.taskId)}>查看会话 →</a>
           </div>
           <p className="pipe-sub">{alert.summary}</p>
           <div className="pipe-inline mono">
@@ -92,7 +95,7 @@ export function Mailboxes({ sample, filter }: ProjectionProps) {
             {alert.traceId && <CopyValue label="复制 trace ID" value={alert.traceId} />}
           </div>
         </article>)}
-      {!sample.recentAlerts.length && <p className="pipe-note">暂无告警</p>}
+      {!alerts.length && <p className="pipe-note">暂无匹配的告警</p>}
     </Section>
   );
 }

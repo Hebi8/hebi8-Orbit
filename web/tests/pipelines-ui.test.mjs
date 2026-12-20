@@ -13,7 +13,7 @@ import { MobileTabs } from '../src/components/MobileTabs';
 import { CommandPalette } from '../src/components/CommandPalette';
 import { HomePage } from '../src/pages/HomePage';
 import { PipelinesPage } from '../src/pages/PipelinesPage';
-import { countdown } from '../src/pages/pipelines/Backplane';
+import { countdown } from '../src/pages/pipelines/Runs';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
 import { createPreviewApi } from '../src/preview/api';
 
@@ -119,13 +119,16 @@ test('desktop and mobile navigation share the single mark, stay independent of s
   expect(location.hash).toBe('#/');
   await status({ previewPhase: 'umbra' });
   await render(h(CommandPalette, { boot }));
-  for (const [name, hash] of [['管道 · 监听条件', '#/pipelines'], ['管道 · 背部运行态', '#/pipelines?view=backplane']]) {
+  for (const [name, hash] of [
+    ['管道 · 待处理', '#/pipelines'], ['管道 · 自动化', '#/pipelines?view=listeners'],
+    ['管道 · 运行记录', '#/pipelines?view=runs'], ['管道 · 诊断', '#/pipelines?view=backplane'],
+  ]) {
     await click(get('.ck-list') && all('.ck-i').find((b) => b.textContent.includes(name)));
     expect(location.hash).toBe(hash);
   }
 });
 
-test('front-face webhook uses only a password input, prunes spawn fields, copies the Hub address and confirms deletion', async () => {
+test('Webhook setup uses a password input, prunes spawn fields, copies the Hub address and confirms deletion', async () => {
   const save = vi.spyOn(api, 'upsertBusWebhook');
   const remove = vi.spyOn(api, 'deleteBusWebhook');
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
@@ -145,7 +148,7 @@ test('front-face webhook uses only a password input, prunes spawn fields, copies
   await type(password, 'fixture-only');
   await type(label('事实模板'), 'ci:{{source}}={{status}} {{event}} {{action}} {{fact}}');
   expect(get('output').textContent).toContain('ci:alpha=passed push completed checks=ok');
-  await choose('投递模式', 'immediate');
+  await choose('投递模式', '直达会话');
   await choose('唤醒目标', '自动新建项目线程');
   await choose('目标项目', 'hebi8-Orbit');
   await click(label('执行机器'));
@@ -236,14 +239,14 @@ test('RSS saves return the actual topic. Poll results, silent topics, read-only 
   await choose('唤醒目标', '自动新建项目线程');
   await choose('目标项目', 'hebi8-Orbit');
   expect(label('执行机器')).toBeNull();
-  await choose('唤醒模式', 'match');
+  await choose('唤醒模式', '符合条件时唤醒');
   await submit();
   expect(subscribe).not.toHaveBeenCalled();
   await type(label('过滤条件'), 'release');
   await submit();
   expect(subscribe).toHaveBeenCalledWith({ mailbox_id: 'spawn:orbit', topic_id: topic, wake_mode: 'match', wake_filter: 'release' });
   await click(button('修改', source()));
-  await choose('唤醒模式', 'always');
+  await choose('唤醒模式', '每条都唤醒');
   await submit();
   expect(subscribe.mock.calls[1][0].wake_filter).toBe('');
   await click(button('删除', source()));
@@ -255,7 +258,7 @@ test('RSS saves return the actual topic. Poll results, silent topics, read-only 
   for (const topic of ['hebi8:inbox', 'workspace:presence']) {
     expect(get('button', label('主题订阅 ' + topic))).toBeNull();
   }
-  expect(label('主题订阅 webhook:build').textContent).toContain('suppress_wake');
+  expect(label('主题订阅 webhook:build').textContent).toContain('订阅不会唤醒会话');
   await click(button('退订', label('主题订阅 ' + topic)));
   await click(button('确认退订', label('主题订阅 ' + topic)));
   expect(label('主题订阅 ' + topic)).toBeNull();
@@ -304,7 +307,7 @@ test('facts trim, deduplicate and guard IME confirmation. A competing trigger do
   const create = vi.spyOn(api, 'createBusGate');
   const cancel = vi.spyOn(api, 'deleteBusGate');
   await page();
-  await click(label('新建门闩'));
+  await click(label('新建唤醒规则'));
   const input = label('自定义事实');
   await type(input, ' ci:ready ');
   await key(input, 'Enter', { isComposing: true });
@@ -329,14 +332,14 @@ test('facts trim, deduplicate and guard IME confirmation. A competing trigger do
     required_facts: ['ci:ready', 'task:cache=succeeded', 'review:cache=approved'], not_during_presence: ['focus'],
   });
   const created = row('next');
-  await click(button('取消门闩', created));
+  await click(button('取消唤醒规则', created));
   expect(cancel).not.toHaveBeenCalled();
   cancel.mockResolvedValueOnce({ state: 'triggered' });
   await click(button('确认取消', created));
   expect(store.getState().toast.text).toContain('已触发');
-  await click(button('取消门闩', created));
+  await click(button('取消唤醒规则', created));
   await click(button('确认取消', created));
-  expect(store.getState().toast.text).toBe('门闩已取消');
+  expect(store.getState().toast.text).toBe('唤醒规则已取消');
 });
 
 test('Signal previews all matching gates, locks by fact and releases only an eligible gate until Presence changes', async () => {
@@ -344,45 +347,49 @@ test('Signal previews all matching gates, locks by fact and releases only an eli
   const set = vi.spyOn(api, 'updateBusPresence');
   await page();
   await click(label('门 A · 缓存验收'));
-  await click(button('查看背部管道 →'));
-  expect(location.hash).toBe('#/pipelines?view=backplane');
-  await page('backplane');
+  await click(button('查看条件进度 →'));
+  expect(location.hash).toBe('#/pipelines?view=runs');
+  await page('runs');
   const a = get('#pipe-gate-gate-a'), b = get('#pipe-gate-gate-b');
   expect(get('.pipe-disclosure', a).getAttribute('aria-expanded')).toBe('true');
   expect(a.textContent).toContain('task:cache=succeeded · 已满足');
-  expect(a.textContent).toContain('影响 2 扇门闩');
+  expect(a.textContent).toContain('影响 2 条规则');
   expect(a.textContent).toContain('门 B · 发布检查 → task:serial');
   expect(all('.pipe-signal', a)).toHaveLength(1);
   await click(get('.pipe-disclosure', b));
   const evidence = label('手动满足证据', a);
   await type(evidence, '🌙'.repeat(501));
-  await click(button('手动满足 (Signal)', a));
+  await click(button('手动满足条件', a));
   expect(signal).not.toHaveBeenCalled();
   await type(evidence, 'verified');
+  await type(label('筛选当前视角'), 'missing');
+  expect(get('#pipe-armed').hidden).toBe(true);
+  await type(label('筛选当前视角'), '');
+  expect(label('手动满足证据', get('#pipe-gate-gate-a')).value).toBe('verified');
   let fulfill;
   signal.mockImplementationOnce((input) => new Promise((resolve) => { fulfill = () => resolve(mock.signalBusGate(input)); }));
-  await click(button('手动满足 (Signal)', a));
-  expect(button('手动满足 (Signal)', b).disabled).toBe(true);
-  await click(button('手动满足 (Signal)', b));
+  await click(button('手动满足条件', a));
+  expect(button('手动满足条件', b).disabled).toBe(true);
+  await click(button('手动满足条件', b));
   expect(signal).toHaveBeenCalledExactlyOnceWith({ fact: 'review:cache=approved', evidence: 'verified' });
   await act(async () => fulfill());
   await tick();
-  expect(a.textContent).toContain('2/2 · triggered');
+  expect(a.textContent).toContain('2/2 · 已触发');
   expect(b.textContent).toContain('全部条件已满足 · 等待离开休眠状态后放行');
-  expect(store.getState().toast.text).toContain('已更新 2 扇门闩 · 触发 1 扇');
+  expect(store.getState().toast.text).toContain('已更新 2 条规则 · 触发 1 条');
   await click(label('工作区状态 · 休眠'));
   await choose('选择工作区状态', '在线');
-  expect(form().textContent).toContain('可能立即放行 1 扇');
+  expect(form().textContent).toContain('可能立即放行 1 条');
   await type(label('状态备注'), '🌙'.repeat(401));
   await submit();
   expect(set).not.toHaveBeenCalled();
   await type(label('状态备注'), '');
   await submit();
   expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'online', note: '' });
-  expect(b.textContent).toContain('1/1 · triggered');
+  expect(b.textContent).toContain('1/1 · 已触发');
   expect((await mock.getBusBackplane()).counts.armed).toBe(0);
   await page();
-  expect(row('门 B · 发布检查').textContent).toContain('1/1 · triggered');
+  expect(row('门 B · 发布检查').textContent).toContain('1/1 · 已触发');
 });
 
 test('backplane projects directions and spool facts, pages direct messages without consuming, and filters feed without raw payload', async () => {
@@ -397,11 +404,15 @@ test('backplane projects directions and spool facts, pages direct messages witho
   expect(get('.pipe-spool[href="#/settings?machine=deploy-vps"]')).toBeNull();
   expect(get('.pipe-ticket [href="#/t/lunar"]')).not.toBeNull();
   expect(get('.pipe-ticket [href="#/p/orbit"]')).not.toBeNull();
-  expect(back.textContent).toContain('1/3 · 未短路 · 未就绪');
-  expect(back.textContent).toContain('1/2 · 短路 · 已就绪');
-  for (const kind of ['in_review', 'revising', 'escalated', 'delegation', 'pipeline', 'root_return', '↔', '跳数 5']) {
-    expect(back.textContent).toContain(kind);
+  expect(back.textContent).toContain('跳数 5');
+  await page('runs');
+  const runs = get('#panel-runs');
+  expect(runs.textContent).toContain('1/3 · 等待其他会话');
+  expect(runs.textContent).toContain('1/2 · 已提前回传');
+  for (const kind of ['审查中', '修订中', '需要介入', '任务委派', '按顺序执行', '向主线回传', '↔']) {
+    expect(runs.textContent).toContain(kind);
   }
+  await page('backplane');
   expect(all('.pipe-feed').map((r) => r.textContent.match(/#(\d+)/)[1])).toEqual(['79', '68', '64', '49']);
   await type(label('筛选入站样本'), 'tide:station');
   expect(all('.pipe-feed')).toHaveLength(1);
@@ -413,15 +424,18 @@ test('backplane projects directions and spool facts, pages direct messages witho
   expect(peek.mock.calls[1][0]).toEqual({ mailboxId: 'task:lunar', afterSeq: 77, limit: 20 });
   expect(all('.pipe-peek article')).toHaveLength(23);
   expect(button('下一页')).toBeUndefined();
-  await click(button('近期已结算'));
-  expect(get('#pipe-settled').textContent).toContain('最近 50');
+  await page('runs');
+  expect(get('#pipe-settled').textContent).toContain('已投递或跳过 · 50');
+  await click(button('查看全部 50 条'));
+  expect(all('#pipe-settled .pipe-ticket')).toHaveLength(50);
+  await page('backplane');
   expect(all('.pipe-peek article')).toHaveLength(23);
   const after = await mock.getBusBackplane();
   for (const key of ['mailboxes', 'subscriptions', 'counts', 'wakeTickets']) expect(after[key]).toEqual(before[key]);
   expect(all('.pipe-ticket button').every((b) => b.hasAttribute('aria-expanded'))).toBe(true);
 });
 
-test('5s, 30s and 60s share one default query. Local countdown stops hidden and resumes without polling every second', async () => {
+test('only the active view polls, with one refresh per history switch and no polling for countdown ticks', async () => {
   const read = vi.spyOn(api, 'getBusBackplane');
   const hooks = vi.spyOn(api, 'listBusWebhooks');
   const presence = vi.spyOn(api, 'getBusPresence');
@@ -439,7 +453,7 @@ test('5s, 30s and 60s share one default query. Local countdown stops hidden and 
   expect(read).toHaveBeenCalledTimes(1);
   await tick(30_000);
   expect(read).toHaveBeenCalledTimes(2);
-  await view('backplane');
+  await view('runs');
   expect(read).toHaveBeenCalledTimes(3);
   const countdownText = () => get('.pipe-timer').textContent;
   const before = countdownText();
@@ -459,9 +473,11 @@ test('5s, 30s and 60s share one default query. Local countdown stops hidden and 
   expect(read).toHaveBeenCalledTimes(5);
   await view('listeners');
   expect(label('调度标题').value).toBe('Keep across polls');
+  expect(read).toHaveBeenCalledTimes(6);
   await tick(5000);
-  expect(read).toHaveBeenCalledTimes(5);
-  expect(read.mock.calls.every(([opts]) => !opts.includeSettled && opts.feedLimit === 30 && opts.ticketLimit === 50)).toBe(true);
+  expect(read).toHaveBeenCalledTimes(6);
+  expect(read.mock.calls.every(([opts]) => opts.feedLimit === 30 && opts.ticketLimit === 50)).toBe(true);
+  expect(read.mock.calls.map(([opts]) => opts.includeSettled)).toEqual([false, false, true, true, true, false]);
 });
 
 test('250ms WS coalescing covers task.blocked, bus, approval, delivery, replay and handover without hidden refreshes', async () => {
@@ -535,7 +551,7 @@ test('offline query failures retain the last successful sample and drafts, rejec
   expect(get('button[type=submit]').disabled).toBe(true);
   await act(async () => form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
   await page('backplane');
-  expect(get('#pipe-failed').textContent).toContain('隔离死信');
+  expect(get('#pipe-failed').textContent).toContain('投递失败');
   await page();
   expect(label('调度标题').value).toBe('Draft');
   await status({ previewPhase: 'in-orbit' });
@@ -572,12 +588,13 @@ test('cross-midnight cutoff locks direct writes, retains drafts and face filters
   await key(label('调度标题'), 'Enter');
   await act(async () => form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
   await expect(mock.updateMachine('mac-node', { allowedRoots: [] })).rejects.toMatchObject({ code: 'CURFEW_ACTIVE' });
-  await render(h(Clock, { view: 'backplane' }));
+  await render(h(Clock, { view: 'runs' }));
   expect(label('筛选当前视角').value).toBe('');
-  await click(label('门 A · 缓存验收', get('#panel-backplane')));
-  expect(button('手动满足 (Signal)').disabled).toBe(true);
-  await click(button('手动满足 (Signal)'));
+  await click(label('门 A · 缓存验收', get('#panel-runs')));
+  expect(button('手动满足条件').disabled).toBe(true);
+  await click(button('手动满足条件'));
   expect(signal).not.toHaveBeenCalled();
+  await render(h(Clock, { view: 'backplane' }));
   await click(label('个人 ADE 视觉与无感漫游', get('#panel-backplane')));
   await click(button('查看未读直达 · 23'));
   expect(get('.pipe-peek')).not.toBeNull();
@@ -596,9 +613,9 @@ test.each([['disabled', '未启用'], ['unhealthy', '暂不可达'], ['fenced', 
     await page('backplane');
     expect(get('.pipe-toolbar').textContent).toContain(text);
     expect(get('#pipe-armed').textContent).toContain('门 A');
-    expect(get('#pipe-armed').textContent).toContain('ReviewGate');
-    expect(button('取消门闩', get('#pipe-armed')).disabled).toBe(true);
-    if (preset !== 'fenced') expect(get('#pipe-pending').textContent).not.toContain('pending · 0');
+    expect(get('#pipe-armed').textContent).toContain('交叉审查');
+    expect(button('取消唤醒规则', get('#pipe-armed')).disabled).toBe(true);
+    if (preset !== 'fenced') expect(get('#pipe-pending')).toBeNull();
     await page();
     expect(label('新建调度').disabled).toBe(true);
     expect(label('启用 build').disabled).toBe(true);
@@ -671,7 +688,7 @@ test('presence draft survives face navigation, local dismissal and rest. Escape 
 test('subscription sampling keeps stale rows labeled, with unknown counts. First-load gaps offer a passive refresh', async () => {
   mock.setBusPreset('partial');
   await page('backplane');
-  const section = label('信箱 / 入站流 / 防环告警');
+  const section = label('信箱与事件');
   expect(section.textContent).toContain('订阅 · 暂不可达');
   expect(section.textContent).toContain('订阅 未知 · 积压 未知');
   mock.setBusPreset('normal');
@@ -725,33 +742,151 @@ test('switches selected tab with the keyboard while preserving independent scrol
   });
   await move(91);
   await key(get('#tab-listeners'), 'ArrowRight');
-  expect(location.hash).toBe('#/pipelines?view=backplane');
-  await page('backplane');
-  expect(document.activeElement).toBe(get('#tab-backplane'));
+  expect(location.hash).toBe('#/pipelines?view=runs');
+  await page('runs');
+  expect(document.activeElement).toBe(get('#tab-runs'));
   await type(label('筛选当前视角'), 'cache');
   await move(305);
-  await key(get('#tab-backplane'), 'ArrowLeft');
-  expect(location.hash).toBe('#/pipelines');
+  await key(get('#tab-runs'), 'ArrowLeft');
+  expect(location.hash).toBe('#/pipelines?view=listeners');
   await page();
   expect(scroll.scrollTop).toBe(91);
   expect(label('Webhook build').getAttribute('aria-expanded')).toBe('true');
   expect(label('筛选当前视角').value).toBe('build');
-  await page('backplane');
+  await page('runs');
   expect(scroll.scrollTop).toBe(305);
   expect(label('筛选当前视角').value).toBe('cache');
 });
 
 test('first settled request does not replace active tickets with an empty or unavailable daemon projection', async () => {
-  await page('backplane');
+  await page('listeners');
   const pending = Promise.withResolvers();
   vi.spyOn(api, 'getBusBackplane').mockImplementationOnce(() => pending.promise);
-  await click(button('近期已结算'));
+  await page('runs');
   expect(get('#pipe-settled')).toBeNull();
-  expect(get('#pipe-failed').textContent).toContain('隔离死信');
+  expect(get('#pipe-failed').textContent).toContain('投递失败');
   mock.setBusPreset('unhealthy');
   await act(async () => pending.resolve(await mock.getBusBackplane({ includeSettled: true })));
   await tick();
-  expect(get('#pipe-failed').textContent).toContain('隔离死信');
-  expect(label('在途唤醒票据').textContent).toContain('上次更新');
-  expect(get('#pipe-settled').textContent).not.toContain('最近 0');
+  expect(get('#pipe-failed').textContent).toContain('投递失败');
+  expect(label('唤醒与投递').textContent).toContain('上次更新');
+  expect(get('#pipe-settled')).toBeNull();
+});
+
+test('the marked entry lands on unresolved alerts and links to the affected conversation', async () => {
+  mock.setBusPreset('hop');
+  await page('attention');
+  const active = get('#panel-attention');
+  expect(get('[role=tab][aria-selected=true]').textContent).toBe('待处理');
+  expect(all('.pipe-issue', active)).toHaveLength(2);
+  expect(active.textContent).toContain('分屏自动回传已熔断');
+  expect(active.textContent).not.toContain('唤醒票据已隔离');
+  expect(get('a[href="#/t/spacing"]', active).textContent).toBe('查看会话');
+  await type(label('筛选当前视角'), 'no such task');
+  expect(active.textContent).toContain('没有匹配');
+  expect(all('.pipe-issue', active)).toHaveLength(0);
+});
+
+test('RSS and delivery actions open their exact source and ticket, with no hidden nonzero groups', async () => {
+  mock.setBusPreset('failed');
+  await page('attention');
+  const active = get('#panel-attention');
+  expect(all('.pipe-issue', active)).toHaveLength(4);
+  await click(button('检查来源', active));
+  expect(location.hash).toBe('#/pipelines?view=listeners');
+  await page();
+  expect(label('RSS 潮汐观测站').getAttribute('aria-expanded')).toBe('true');
+  await page('attention');
+  await click(button('查看记录', active));
+  expect(location.hash).toBe('#/pipelines?view=runs');
+  await page('runs');
+  expect(label('票据 wake-dead').getAttribute('aria-expanded')).toBe('true');
+  expect(get('#pipe-pending').textContent).toContain('等待认领');
+  expect(get('#pipe-settled').textContent).toContain('执行中');
+  expect(get('#pipe-settled').textContent).toContain('已跳过');
+  expect(get('#pipe-settled').textContent).toContain('已投递');
+  await type(label('筛选当前视角'), 'no such ticket');
+  expect(all('#panel-runs .pipe-ticket')).toHaveLength(0);
+  expect(get('#panel-runs').textContent).toContain('没有匹配的投递记录');
+  expect(get('#panel-runs').textContent).not.toContain('投递失败 · 1');
+});
+
+test('jumping to a failing feed preserves an unrelated source draft', async () => {
+  await page('listeners');
+  await click(label('新建外部管道源'));
+  await click(button('HMAC Webhook'));
+  await type(label('来源 ID'), 'draft-hook');
+  await page('attention');
+  await click(button('检查来源', get('#panel-attention')));
+  await page('listeners');
+  expect(document.activeElement).toBe(label('RSS 潮汐观测站'));
+  expect(label('来源 ID').value).toBe('draft-hook');
+});
+
+test('opening another source keeps both new and modified feed drafts', async () => {
+  await page();
+  await click(label('新建外部管道源'));
+  await click(button('RSS/Atom'));
+  await type(label('来源标题'), 'New feed');
+  await click(label('RSS 潮汐观测站'));
+  const feed = row('RSS 潮汐观测站');
+  await click(button('编辑', feed));
+  await type(label('来源标题', feed), 'Edited feed');
+  await click(label('Webhook build'));
+  expect(label('来源标题').value).toBe('New feed');
+  expect(get('.pipe-detail', feed).hidden).toBe(true);
+  await click(label('RSS 潮汐观测站'));
+  expect(label('来源标题', feed).value).toBe('Edited feed');
+});
+
+test('a topic subscription keeps its target and filter across source and view changes', async () => {
+  const subscribe = vi.spyOn(api, 'subscribeBusTopic');
+  await page();
+  await click(label('RSS Orbit 发布记录'));
+  const source = () => row('RSS Orbit 发布记录');
+  await click(button('新增订阅', source()));
+  await choose('唤醒目标', '自动新建项目线程');
+  await choose('目标项目', 'hebi8-Orbit');
+  await choose('唤醒模式', '符合条件时唤醒');
+  await type(label('过滤条件'), 'release');
+  await click(label('Webhook build'));
+  await page('runs');
+  await page('listeners');
+  await click(label('RSS Orbit 发布记录'));
+  expect(button('新增订阅', source()).disabled).toBe(true);
+  expect(label('过滤条件').value).toBe('release');
+  expect(subscribe).not.toHaveBeenCalled();
+  await submit();
+  expect(subscribe).toHaveBeenCalledWith(expect.objectContaining({
+    mailbox_id: 'spawn:orbit', wake_mode: 'match', wake_filter: 'release',
+  }));
+  expect(label('过滤条件')).toBeNull();
+  expect(source().textContent).toContain('新建线程 · hebi8-Orbit');
+});
+
+test.each([
+  ['新建调度', '调度标题', '工作日晨报'],
+  ['新建唤醒规则', '唤醒规则标题', '门 A · 缓存验收'],
+])('%s protects the open draft from copying an existing rule', async (add, title, source) => {
+  await page();
+  await click(label(add));
+  await type(label(title), 'Keep');
+  await click(label(source));
+  const copy = button('复制为新草稿', row(source));
+  expect(copy.disabled).toBe(true);
+  await click(copy);
+  expect(label(title).value).toBe('Keep');
+  await click(button('取消', form()));
+  expect(copy.disabled).toBe(false);
+  await click(copy);
+  expect(label(title).value).toBe(source);
+});
+
+test('disabled and partial sampling never claim that all pending issues are clear', async () => {
+  mock.setBusPreset('disabled');
+  await page('attention');
+  expect(get('#panel-attention').textContent).not.toContain('暂无需要处理');
+  mock.setBusPreset('normal');
+  await refresh();
+  expect(get('#panel-attention').textContent).toContain('暂无需要处理');
 });

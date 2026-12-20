@@ -20,7 +20,7 @@
 
 ### 2. 左侧导航栏（Sidebar）
 
-> [ADE Wave 2 方案 A](ade-roadmap-and-pipeline-spec.md#nav) 的「管道」共用 `#/pipelines` 与 `#/pipelines?view=backplane` 两个视角，子会话树的方案 A 展收规则不变。
+> [ADE Wave 2 方案 A](ade-roadmap-and-pipeline-spec.md#nav) 的「管道」共用一个入口，默认打开待处理，另有自动化、运行记录与诊断，子会话树的方案 A 展收规则不变。
 
 - **桌面主导航固定 5 项**，依次为 `总览` · `Hebi8` · `Artifacts` · `管道` · `新建线程`。「管道」行尾共用 14×14 单槽，优先级为死信或启用的 RSS 连续失败至少三次、未解除的防环告警、留白。其状态独立于任务树。
 - **移动端保留 4 个底栏入口**，依次为 `总览` · `Hebi8` · `Artifacts` · `新建`。总览顶栏搜索前提供「管道」，进入后底栏无选中项，点总览直接返回。

@@ -4,14 +4,14 @@ import { parseHash, paths } from '../src/lib/router.ts';
 import { pipelineMark } from '../src/lib/bus.ts';
 import { parseCron, scheduleRule } from '../src/pages/pipelines/scheduleRules.ts';
 
-test('pipelines hash round-trips both faces and uses only the exact hash query', () => {
+test('pipelines hash round-trips all four views and uses only the exact hash query', () => {
   assert.equal(paths.pipelines(), '#/pipelines');
-  for (const view of ['listeners', 'backplane'] as const) {
+  for (const view of ['attention', 'listeners', 'runs', 'backplane'] as const) {
     assert.deepEqual(parseHash(paths.pipelines(view)), { name: 'pipelines', view });
   }
   assert.equal(paths.pipelines('backplane'), '#/pipelines?view=backplane');
   for (const q of ['', 'view=Backplane', 'view=unknown', 'backplane=1']) {
-    assert.deepEqual(parseHash('#/pipelines?' + q), { name: 'pipelines', view: 'listeners' });
+    assert.deepEqual(parseHash('#/pipelines?' + q), { name: 'pipelines', view: 'attention' });
   }
 });
 

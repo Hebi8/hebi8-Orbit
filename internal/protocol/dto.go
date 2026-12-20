@@ -1833,20 +1833,31 @@ type BusBackplaneCounts struct {
 	OpenHopAlerts int  `json:"openHopAlerts"`
 }
 
+// BusWakeRunView describes an actual attempt linked to a wake receipt, never
+// an inferred result from the ticket's transport state.
+type BusWakeRunView struct {
+	TaskID    string       `json:"taskId"`
+	AttemptID string       `json:"attemptId"`
+	State     AttemptState `json:"state"`
+	Title     string       `json:"title,omitempty"`
+}
+
 type BusWakeTicketView struct {
-	TicketID      string `json:"ticketId"`
-	MailboxID     string `json:"mailboxId"`
-	TaskTitle     string `json:"taskTitle,omitempty"`
-	ProjectID     string `json:"projectId,omitempty"`
-	ProjectTitle  string `json:"projectTitle,omitempty"`
-	Reason        string `json:"reason"`
-	Priority      string `json:"priority"`
-	State         string `json:"state"`
-	Attempts      int    `json:"attempts"`
-	AvailableAtMs int64  `json:"availableAtMs"`
-	LeaseUntilMs  int64  `json:"leaseUntilMs,omitempty"`
-	LastError     string `json:"lastError,omitempty"`
-	UpdatedAt     int64  `json:"updatedAt"`
+	Runs          []BusWakeRunView `json:"runs,omitempty"`
+	FeedTitles    []string         `json:"feedTitles,omitempty"`
+	TicketID      string           `json:"ticketId"`
+	MailboxID     string           `json:"mailboxId"`
+	TaskTitle     string           `json:"taskTitle,omitempty"`
+	ProjectID     string           `json:"projectId,omitempty"`
+	ProjectTitle  string           `json:"projectTitle,omitempty"`
+	Reason        string           `json:"reason"`
+	Priority      string           `json:"priority"`
+	State         string           `json:"state"`
+	Attempts      int              `json:"attempts"`
+	AvailableAtMs int64            `json:"availableAtMs"`
+	LeaseUntilMs  int64            `json:"leaseUntilMs,omitempty"`
+	LastError     string           `json:"lastError,omitempty"`
+	UpdatedAt     int64            `json:"updatedAt"`
 }
 
 type BusMailboxView struct {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
 func (s *Server) handleBusBackplane(w http.ResponseWriter, r *http.Request) {
@@ -32,8 +33,8 @@ func (s *Server) handleBusBackplane(w http.ResponseWriter, r *http.Request) {
 	for i, spool := range out.RunnerSpools {
 		out.RunnerSpools[i], _ = s.runners.spoolSnapshot(spool.MachineID, spool.UncertainApprovalCount)
 	}
-	s.bus.sampleBackplane(r.Context(), &out, settled, feedLimit, ticketLimit)
-	if err := s.resolveBackplaneTitles(r.Context(), &out); err != nil {
+	tickets := s.bus.sampleBackplane(r.Context(), &out, settled, feedLimit, ticketLimit)
+	if err := s.resolveBackplaneTitles(r.Context(), &out, tickets); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_BUS_BACKPLANE", "failed to read mailbox titles")
 		return
 	}
@@ -68,7 +69,7 @@ func backplaneStatus(raw map[string]any) protocol.BusBackplaneStatus {
 
 // Each request owns its result until the entire round completes. Failure of one section
 // cannot zero a different section or cause a second health probe.
-func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackplaneResponse, settled string, feedLimit, ticketLimit int) {
+func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackplaneResponse, settled string, feedLimit, ticketLimit int) []busWakeTicket {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	out.BusStatus = backplaneStatus(b.Status(ctx))
@@ -160,6 +161,7 @@ func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackpl
 		}
 		out.Counts.RSSFailing = &failing
 	}
+	return wake.Tickets
 }
 
 func mergeBackplaneSubscriptions(out *protocol.BusBackplaneResponse, subs []busSubscription) {
@@ -185,7 +187,7 @@ func mergeBackplaneSubscriptions(out *protocol.BusBackplaneResponse, subs []busS
 	}
 }
 
-func (s *Server) resolveBackplaneTitles(ctx context.Context, out *protocol.BusBackplaneResponse) error {
+func (s *Server) resolveBackplaneTitles(ctx context.Context, out *protocol.BusBackplaneResponse, tickets []busWakeTicket) error {
 	ids := make([]string, 0, len(out.WakeTickets)+len(out.Mailboxes))
 	for _, t := range out.WakeTickets {
 		ids = append(ids, t.MailboxID)
@@ -197,8 +199,41 @@ func (s *Server) resolveBackplaneTitles(ctx context.Context, out *protocol.BusBa
 	if err != nil {
 		return err
 	}
+	feedTitles := map[int64]string{}
+	for _, item := range out.RecentFeedItems {
+		feedTitles[item.ItemSeq] = item.Title
+	}
+	var keys []store.WakeRunKey
+	for i, t := range out.WakeTickets {
+		raw := tickets[i]
+		for _, seq := range raw.FeedSeqs {
+			if title := feedTitles[seq]; title != "" {
+				out.WakeTickets[i].FeedTitles = append(out.WakeTickets[i].FeedTitles, title)
+			}
+		}
+		if t.State != "acked" && t.State != "failed" {
+			continue
+		}
+		add := func(suffix string) {
+			keys = append(keys, store.WakeRunKey{TicketID: t.TicketID, MailboxID: t.MailboxID, Key: "bus_wake:" + t.TicketID + suffix})
+		}
+		add("")
+		if strings.HasPrefix(t.MailboxID, "spawn:") {
+			for _, msg := range raw.MsgIDs {
+				add(":m:" + msg)
+			}
+			for _, seq := range raw.FeedSeqs {
+				add(fmt.Sprintf(":f:%d", seq))
+			}
+		}
+	}
+	runs, err := s.store.BusWakeRuns(ctx, keys)
+	if err != nil {
+		return err
+	}
 	for i := range out.WakeTickets {
 		t := &out.WakeTickets[i]
+		t.Runs = runs[t.TicketID]
 		title := titles[t.MailboxID]
 		t.TaskTitle, t.ProjectID, t.ProjectTitle = title.TaskTitle, title.ProjectID, title.ProjectTitle
 	}

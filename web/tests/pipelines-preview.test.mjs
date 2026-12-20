@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { App } from '../src/App';
 import { api } from '../src/lib/api';
+import { pipelineViews, paths } from '../src/lib/router';
 import { isPreview } from '../src/preview/mode';
 import { installPreview, PreviewSwitcher } from '../src/preview';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
@@ -47,9 +48,8 @@ afterEach(async () => {
 });
 
 for (const phase of ['', 'coasting', 'umbra']) {
-  test.each(['listeners', 'backplane'])(`preview ${phase || 'default'} · %s has no live transports across both routes`, async (face) => {
-    const back = face === 'backplane';
-    const url = '/?preview=1' + (phase ? '&phase=' + phase : '') + '#/pipelines' + (back ? '?view=backplane' : '');
+  test.each(pipelineViews)(`preview ${phase || 'default'} · %s has no live transports`, async (face, label) => {
+    const url = '/?preview=1' + (phase ? '&phase=' + phase : '') + paths.pipelines(face);
     history.replaceState(null, '', url);
     expect(isPreview).toBe(true);
     installPreview();
@@ -57,11 +57,11 @@ for (const phase of ['', 'coasting', 'umbra']) {
       h(Fragment, null, h(App), h(PreviewSwitcher))))));
     await act(async () => vi.advanceTimersByTimeAsync(10));
     await act(async () => vi.advanceTimersByTimeAsync(50));
-    expect(get('[role=tab][aria-selected=true]').textContent).toBe(back ? '背部管道' : '监听条件');
+    expect(get('[role=tab][aria-selected=true]').textContent).toBe(label);
     expect(get('.quick .on').textContent).toBe('管道');
     expect(get('.mtabs .on, select')).toBeNull();
     expect(get('#pipe-armed')).not.toBeNull();
-    if (back) {
+    if (face !== 'listeners') {
       await click(get('#tab-listeners'));
       await act(async () => vi.advanceTimersByTimeAsync(10));
     }

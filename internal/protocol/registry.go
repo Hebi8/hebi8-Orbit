@@ -288,6 +288,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(BusBackplaneResponse{}),
 		reflect.TypeOf(BusBackplaneStatus{}),
 		reflect.TypeOf(BusBackplaneCounts{}),
+		reflect.TypeOf(BusWakeRunView{}),
 		reflect.TypeOf(BusWakeTicketView{}),
 		reflect.TypeOf(BusMailboxView{}),
 		reflect.TypeOf(BusSubscriptionView{}),
