@@ -404,16 +404,16 @@ sleep 30
 		t.Fatalf("agy probe hung past bounded timeout exit: elapsed=%v", elapsed)
 	}
 
-	// Case 2: agy prints valid JSON and exits immediately, while an orphaned grandchild holds stdout open.
-	// Bounded pipe drain (150ms) MUST return the parsed quota promptly without blocking until 15s deadline.
+	// Case 2: measure the bounded pipe drain from the shell's exit marker.
+	// Launching a temporary executable on macOS can itself take over 1.5s.
 	orphanPIDFile := filepath.Join(tmp, "orphan.pid")
 	fakeAgyOrphan := filepath.Join(tmp, "agy-orphan")
 	orphanScript := `#!/bin/sh
-(sleep 3) &
-echo $! > "` + orphanPIDFile + `"
 cat <<'EOF'
 {"status":"SUCCESS","command":{"name":"/usage","data":{"groups":[{"name":"Gemini","description":"Models: Gemini 3 Pro","buckets":[{"id":"g5h","window":"5h","remaining_fraction":0.9,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}
 EOF
+(sleep 30) &
+echo $! > "` + orphanPIDFile + `"
 exit 0
 `
 	if err := os.WriteFile(fakeAgyOrphan, []byte(orphanScript), 0o755); err != nil {
@@ -439,13 +439,16 @@ exit 0
 			return ""
 		},
 	})
-	start2 := time.Now()
 	snap2 := qcOrphan.CollectOne(context.Background(), protocol.AdapterAgy, true)
-	elapsed2 := time.Since(start2)
+	returned := time.Now()
 	if !snap2.Available || len(snap2.Windows) != 1 || snap2.Windows[0].RemainingPercent != 90 {
 		t.Fatalf("expected parsed agy quota despite stdout-holding orphan, got %+v", snap2)
 	}
-	if elapsed2 > 1500*time.Millisecond {
+	marker, err := os.Stat(orphanPIDFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed2 := returned.Sub(marker.ModTime()); elapsed2 > 1500*time.Millisecond {
 		t.Fatalf("stdout-holding orphan delayed agy probe return: elapsed=%v", elapsed2)
 	}
 	// Verify the leftover process group was terminated after pipe drain timed out.
