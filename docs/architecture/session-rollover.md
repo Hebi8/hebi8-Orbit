@@ -10,6 +10,8 @@
 - 保留原生 `/compact` 对照（其中 `agy` 裸 `/compact` 自动附加保留重点指令，并在零正文输出时写出可见的 `acp.compact_done` 反馈）；
 - 底层通过 **形态 B 懒切换（Form B Lazy Switch）** 完成 `:seal`（封存交接）与 `:renew`（新节点承接），所有内部 `:seal`/`:renew` 回合对正文流、未读蓝点、Inbox、子任务列表及父会话唤醒完全隐藏，时间线只展示一条低刺激的 `session.rollover` 分隔行。
 
+覆盖范围的首尾序号取当前任务在上一次已提交的换代或显式重置之后、封存开始之前实际写入的最小与最大事件序号。其他任务在同一工作区交错写入的事件不计入范围，空区间不关联旧目标。
+
 ## 2. 阈值与配置契约
 
 全局配置通过 SQLite 持久化，并由 `GET/PUT /api/v1/settings/rollover`（单写事务原子读-合并-校验-写）管理，对应协议 DTO `SessionRolloverConfig`：

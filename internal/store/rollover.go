@@ -821,25 +821,14 @@ func computeRolloverCoveredRangeTx(ctx context.Context, tx *sql.Tx, taskID strin
 	if prevDoneSeq > baseFloor {
 		baseFloor = prevDoneSeq
 	}
-	fromSeq = baseFloor + 1
-
-	if beforeSeq > 0 {
-		_ = tx.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ? AND seq < ?
-		`, taskID, beforeSeq).Scan(&toSeq)
-	} else {
-		_ = tx.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ?
-		`, taskID).Scan(&toSeq)
-	}
-	if toSeq < fromSeq {
-		return 0, 0, 0, 0
-	}
+	// Event sequences are workspace-wide. The first event above the floor
+	// can belong to another task, including between a reset and its attempt.
 	_ = tx.QueryRowContext(ctx, `
-		SELECT COALESCE(MIN(created_at), 0), COALESCE(MAX(created_at), 0)
+		SELECT COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0),
+		       COALESCE(MIN(created_at), 0), COALESCE(MAX(created_at), 0)
 		FROM events
-		WHERE task_id = ? AND seq >= ? AND seq <= ?
-	`, taskID, fromSeq, toSeq).Scan(&fromMs, &toMs)
+		WHERE task_id = ? AND seq > ? AND (? <= 0 OR seq < ?)
+	`, taskID, baseFloor, beforeSeq, beforeSeq).Scan(&fromSeq, &toSeq, &fromMs, &toMs)
 	return fromSeq, toSeq, fromMs, toMs
 }
 
