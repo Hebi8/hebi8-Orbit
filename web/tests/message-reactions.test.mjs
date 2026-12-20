@@ -520,3 +520,23 @@ it('keeps Say bubbles and exactly one Hebi8 conclusion with a provider epilogue'
     expect(container.querySelectorAll('[data-reaction-target]')).toHaveLength(2);
   } finally { view.unmount(); }
 });
+
+it('keeps late Say and prose readable without promoting them or offering rejected reactions', () => {
+  const segs = buildSegments([
+    { seq: 1, eventId: 'original', kind: 'acp.message_batch', payload: { text: 'Original result' } },
+    { seq: 2, eventId: 'replay', kind: 'acp.message_batch', payload: {
+      source: 'bus_say', phase: 'final_answer', late_arrival: true, text: 'Replayed Say',
+    } },
+    { seq: 3, eventId: 'late', kind: 'acp.message_batch', payload: { text: 'Late prose', late_arrival: true } },
+  ]);
+  const view = mountWithQuery(createElement(Segments, { taskId: 't', segs }));
+  try {
+    const { container } = view;
+    expect(container.querySelector('.turn-answer').dataset.eventId).toBe('original');
+    const lateRows = [...container.querySelectorAll('[aria-label="迟到记录"]')];
+    expect(lateRows).toHaveLength(2);
+    expect(lateRows[0].textContent).toContain('Replayed Say');
+    expect(lateRows[1].textContent).toContain('Late prose');
+    expect([...container.querySelectorAll('[data-reaction-target]')].map((e) => e.dataset.reactionTarget)).toEqual(['original']);
+  } finally { view.unmount(); }
+});

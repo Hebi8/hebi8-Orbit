@@ -652,7 +652,7 @@ export const Turn = memo(function Turn({
     // 1. Extract cross-directory sessions referenced in Hebi8's reply prose (links `#/t/<id>` or known task IDs)
     const reply = selectTurnReply(segs, live, replyEventId);
     const proseLines = segs
-      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => s === reply || s.kind === 'busReply')
+      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => s === reply || (s.kind === 'busReply' && !s.late))
       .flatMap((s) => s.text.split('\n'));
 
     const matchedIds: { taskId: string; line?: string }[] = [];

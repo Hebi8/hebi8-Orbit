@@ -121,3 +121,14 @@ test('stable message IDs separate adjacent updates and the Hub anchor beats part
   assert.equal(selectTurnReply(segs, false, 'unloaded'), undefined);
   assert.equal(selectTurnReply(segs, false, 'e2'), segs[1]);
 });
+
+test('continuations inherit the phase of a progress message and never become the answer', () => {
+  const segs = buildSegments([
+    ev(1, 'acp.message_batch', { messageId: 'answer', text: 'All checks passed.' }),
+    ev(2, 'acp.message_batch', { messageId: 'note', text: 'Preparing ', phase: 'commentary' }),
+    ev(3, 'acp.message_batch', { messageId: 'note', text: 'the log' }),
+  ]);
+  assert.equal(segs.length, 2);
+  assert.equal(selectTurnReply(segs, false), segs[0]);
+  assert.equal(selectTurnReply(segs, false, 'e1'), segs[0]);
+});

@@ -1,9 +1,20 @@
 package store
 
 import (
-	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"testing"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
+
+func TestCommentaryContinuationCannotReplaceAnswer(t *testing.T) {
+	var p replyProjection
+	p.append("answer", assistantChunk{Text: "All checks passed.", MessageID: "answer"})
+	p.append("progress", assistantChunk{Text: "Preparing ", MessageID: "note", Phase: protocol.PhaseCommentary})
+	p.append("continuation", assistantChunk{Text: "the log", MessageID: "note"})
+	if got := p.answer(); got.eventID != "answer" || got.text != "All checks passed." {
+		t.Fatalf("commentary replaced the answer: %+v", got)
+	}
+}
 
 func TestAnswerSelectionPreservesChunksAndExcludesCommentary(t *testing.T) {
 	var p replyProjection

@@ -138,6 +138,7 @@ function MsgSegmentRow({
       {...holdProps}
     >
       {answer && showHeading && <div className="turn-answer-heading">答复</div>}
+      {segment.late && <div className="turn-answer-heading">迟到记录</div>}
       <Md text={segment.text} />
       {answer && taskId && targetId && (
         <ReactionBar
@@ -173,7 +174,7 @@ function BusReplyRow({
   return (
     <div
       className={`it bus-reply-seg react-host${answer ? ' turn-answer' : ''}`}
-      aria-label={answer ? '最终答复' : '会话消息'}
+      aria-label={answer ? '最终答复' : segment.late ? '迟到记录' : '会话消息'}
       data-event-id={segment.eventId}
       data-bus-reply-seq={segment.seq}
       {...holdProps}
@@ -182,6 +183,7 @@ function BusReplyRow({
         <div className="bus-reply-hd">
           <span className="bus-reply-time mono">{hhmm(segment.createdAt)}</span>
           {answer && <span>答复</span>}
+          {segment.late && <span>迟到记录</span>}
           {segment.replyTo && (
             <button
               type="button"
@@ -203,7 +205,7 @@ function BusReplyRow({
           <Md text={segment.text} />
         </div>
       </div>
-      {taskId && segment.eventId && (
+      {taskId && segment.eventId && !segment.late && (
         <ReactionBar
           taskId={taskId}
           targetId={segment.eventId}

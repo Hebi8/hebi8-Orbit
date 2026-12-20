@@ -58,7 +58,7 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 		}
 		return
 	}
-	if m.Phase == protocol.PhaseCommentary || m.Unsolicited {
+	if m.Unsolicited {
 		p.flush()
 		return
 	}
@@ -71,7 +71,11 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 		}
 		p.startID, p.messageID, p.phase = id, m.MessageID, m.Phase
 	}
-	p.text.WriteString(m.Text)
+	// A continuation may omit the phase. Keep the segment boundary even
+	// when its commentary text does not belong in the answer.
+	if p.phase != protocol.PhaseCommentary {
+		p.text.WriteString(m.Text)
+	}
 }
 
 func (p *replyProjection) answer() assistantReply {
