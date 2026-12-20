@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: all gen-types build-web build build-desktop build-bus build-all test test-desktop test-bus check-privacy clean
+.PHONY: all gen-types build-web build build-desktop build-bus build-all test test-desktop test-bus check-privacy check-attribution clean
 
 GO ?= go
 PNPM ?= pnpm
@@ -61,6 +61,11 @@ test-bus:
 
 check-privacy:
 	@bash scripts/check-privacy.sh
+
+BASE ?= origin/master
+TIP ?= HEAD
+check-attribution:
+	@python3 scripts/check-attribution.py "$(BASE)" "$(TIP)"
 
 clean:
 	rm -rf $(BIN_DIR)

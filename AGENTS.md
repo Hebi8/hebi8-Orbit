@@ -27,6 +27,7 @@ pnpm --dir web build    # tsc -b && vite build (TypeScript check + SPA bundle)
 make build              # gen-types + build-web + CGO_ENABLED=0 h8o-hub / h8o-runner / h8o
 make build-desktop      # CGO_ENABLED=0 h8o-client
 make check-privacy      # REQUIRED before commit; scans index blobs & untracked files
+make check-attribution  # checks origin/master..HEAD, or specify BASE and TIP before integration
 ```
 
 ## Branch, CI & Release Workflow

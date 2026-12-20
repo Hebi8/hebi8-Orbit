@@ -4,7 +4,9 @@ Keywords: release, pre-release, verify, tag, package, CI, [ci], [test], [verify]
 
 ## Choose a verification checkpoint
 
-Push CI runs only on the default branch, `master`. Every [CI run](../../.github/workflows/ci.yml) starts with `Privacy Hygiene` (`make check-privacy`). An ordinary push spends about 3 seconds on privacy checks and zero minutes on builds or tests.
+Push CI runs only on the default branch, `master`. Every [CI run](../../.github/workflows/ci.yml) starts with `Privacy Hygiene` (`make check-privacy`). An ordinary push skips builds and tests.
+
+Pull requests and pushes to `master` also check the incoming commit range for known assistant names in the author, committer and `Co-authored-by` trailers. The check covers every incoming commit, including commits behind merges. It leaves published history intact. Before integrating a branch, run `make check-attribution BASE=master TIP=feature-branch` and inspect the identities. The default range is `origin/master..HEAD`.
 
 | Trigger | Build, Test & Cross-Compile |
 | --- | --- |
