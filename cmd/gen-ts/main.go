@@ -65,7 +65,7 @@ func generateTS() string {
 			}
 			optional := false
 			for _, opt := range parts[1:] {
-				if opt == "omitempty" {
+				if opt == "omitempty" || opt == "omitzero" {
 					optional = true
 				}
 			}

@@ -81,7 +81,8 @@ type UpdateConfig struct {
 	Channel              string `json:"channel"`
 }
 type FleetUpdateJobStatus struct {
-	MachineIDs   []string          `json:"machineIds,omitempty"`
+	// Omit before selection. An empty array confirms no machines were eligible.
+	MachineIDs   []string          `json:"machineIds,omitzero"`
 	HubMachineID string            `json:"hubMachineId,omitempty"`
 	Failures     map[string]string `json:"failures,omitempty"`
 	ID           string            `json:"id"`

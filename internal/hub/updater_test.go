@@ -452,6 +452,10 @@ func TestHubApplyConcurrencyRaceAndOfflineSkip(t *testing.T) {
 			if offlineState.State != protocol.UpdateUnsupported || offlineState.Detail != "runner offline" {
 				t.Fatalf("offline node state = %+v, want unsupported/runner offline", offlineState)
 			}
+			status, err := json.Marshal(srv.updateStatus(t.Context()).FleetJob)
+			if err != nil || !bytes.Contains(status, []byte(`"machineIds":[]`)) {
+				t.Fatalf("completed selection must report an empty target list: %s (%v)", status, err)
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

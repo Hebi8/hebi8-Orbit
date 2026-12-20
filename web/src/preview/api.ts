@@ -648,6 +648,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         throw new ApiError(409, 'ERR_UPDATE_RETRY', '更新批次已变化');
       }
       const machineIds: string[] = [];
+      let hubMachineId: string | undefined;
       const failures: Record<string, string> = {};
       for (const node of fleet.nodes) {
         const selected = target === 'failed' ? Object.hasOwn(previous?.failures ?? {}, node.machineId)
@@ -666,6 +667,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         node.updateAvailable = false;
         node.state = 'succeeded';
         if (node.isPrimaryHub) {
+          hubMachineId = node.machineId;
           fleet.hubVersion = version;
           network.hubHost!.hubVersion = version;
         }
@@ -673,7 +675,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         if (machine) machine.runnerVersion = version;
       }
       if (previous) fleet.history = [previous, ...(fleet.history ?? [])].slice(0, 10);
-      fleet.fleetJob = { id: 'preview-update-' + (++nextId), target, machineId, machineIds, failures, version,
+      fleet.fleetJob = { id: 'preview-update-' + (++nextId), target, machineId, machineIds, hubMachineId, failures, version,
         state: Object.keys(failures).length ? 'partial' : 'succeeded', startedAt: now, updatedAt: now };
       return structuredClone({ job: fleet.fleetJob });
     },

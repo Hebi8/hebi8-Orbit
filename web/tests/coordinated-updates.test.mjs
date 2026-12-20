@@ -417,6 +417,49 @@ test('a remote failure leaves the independent desktop step enabled and keeps a s
   expect(applyDesktop).toHaveBeenCalledTimes(1);
 });
 
+test('a remote node joining before Hub selection cannot strand the desktop after a partial rollout', async () => {
+  await open();
+  await confirm();
+  finishTargets();
+  const added = fleet.nodes.find((node) => node.machineId === 'aux-node');
+  Object.assign(added, { online: true, canSelfUpdate: true, currentVersion: 'v0.3.6', updateAvailable: true, state: 'failed' });
+  const runnerIds = store.getState().pendingAutoDesktopUpdate.runnerIds;
+  expect(runnerIds).not.toContain(added.machineId);
+  fleet.fleetJob = { ...job, state: 'partial', hubMachineId: 'pure-hub-node',
+    machineIds: [...runnerIds, added.machineId, 'pure-hub-node'], failures: { [added.machineId]: 'reconnect timeout' } };
+  await tick(3100);
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+});
+
+test('a later job moves the approved rollout into history and releases the desktop lock without installing', async () => {
+  await open();
+  await confirm();
+  finishTargets();
+  fleet.history = [{ ...job, state: 'succeeded' }];
+  fleet.fleetJob = { ...job, id: 'later', target: 'machine', state: 'succeeded' };
+  await tick(3100);
+  expect(applyDesktop).not.toHaveBeenCalled();
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+  expect(host.textContent).not.toContain('等待全网更新完成');
+});
+
+test('all eligible Runners can disconnect between confirmation and an empty Hub selection', async () => {
+  for (const n of fleet.nodes) if (n.isPrimaryHub) {
+    n.currentVersion = fleet.hubVersion = version;
+    n.updateAvailable = false;
+  }
+  await open();
+  await confirm();
+  for (const n of fleet.nodes) if (!n.isPrimaryHub) {
+    n.online = n.canSelfUpdate = false;
+  }
+  fleet.fleetJob = { ...job, state: 'succeeded', machineIds: [] };
+  await tick(3100);
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+});
+
 test('retry targets the recorded job once, with a second explicit click, and displays history', async () => {
   fleet.fleetJob = { ...job, state: 'partial', failures: { 'worker-node': 'retry worker only' } };
   fleet.history = [{ ...job, id: 'older', state: 'failed', failures: { 'worker-node': 'reconnect timeout' } }];
@@ -437,10 +480,12 @@ test('the offline preview can replay a partial update without reinstalling unrel
   const { latest } = await fixture.checkFleetUpdate();
   const { job: first } = await fixture.applyFleetUpdate({ target: 'all', version: latest.tag });
   expect(first.state).toBe('partial');
+  expect(first.hubMachineId).toBe('hub-node');
   expect(Object.keys(first.failures)).toEqual(['worker-node']);
   await expect(fixture.applyFleetUpdate({ target: 'failed', retryJobId: 'previous' })).rejects.toMatchObject({ status: 409 });
   const { job: retry } = await fixture.applyFleetUpdate({ target: 'failed', retryJobId: first.id });
   expect(retry.machineIds).toEqual(['worker-node']);
+  expect(retry.hubMachineId).toBeUndefined();
   expect(retry.state).toBe('succeeded');
   expect((await fixture.getFleetUpdateStatus()).history[0]).toEqual(first);
   expect(globalThis.fetch).not.toHaveBeenCalled();

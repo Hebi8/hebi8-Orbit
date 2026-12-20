@@ -557,7 +557,7 @@ function isNodeTargetedByFleetJob(
   fleetJob?: FleetUpdateJobStatus | null,
 ): boolean {
   if (!fleetJob) return false;
-  if (fleetJob.machineIds?.length) return fleetJob.machineIds.includes(node.machineId);
+  if (fleetJob.machineIds) return fleetJob.machineIds.includes(node.machineId);
   if (fleetJob.target === 'all') return true;
   if (fleetJob.target === 'hub') return node.isPrimaryHub;
   if (fleetJob.target === 'machine') {
