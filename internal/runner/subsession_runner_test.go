@@ -21,11 +21,12 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestRunner_DelegateSocketTokenIsolationAndAntiSpoofing(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 
 	var mu sync.Mutex
 	var capturedBody map[string]any
@@ -449,7 +450,7 @@ func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 	fakeOrbitBin := filepath.Join(tmp, "h8o")
 	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -622,7 +623,7 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 		}
 		r, err := runner.New(ctx, runner.Config{
-			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: filepath.Join(t.TempDir(), "r.sock"),
+			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: filepath.Join(testutil.TempDir(t), "r.sock"),
 			OrbitBinPath: fakeOrbitBin, Driver: drv,
 		})
 		if err != nil {
@@ -646,7 +647,7 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 
 	// Case 2: Title-only spoof & bare unnamespaced name MUST NOT auto-allow; plan mode blocks write MCP + Socket writes
 	t.Run("spoof_rejected_and_plan_mode_blocks_socket_writes", func(t *testing.T) {
-		sockPath := filepath.Join(t.TempDir(), "plan.sock")
+		sockPath := filepath.Join(testutil.TempDir(t), "plan.sock")
 		drv := NewFakeAcpDriver()
 		var r *runner.Runner
 		promptReady := make(chan struct{})
@@ -810,7 +811,7 @@ func TestRunner_DelegateTokenRevokedOnConfigFailureAndCloseError(t *testing.T) {
 
 	// 1. Config apply failure MUST revoke delegate token immediately
 	t.Run("config_failure_revokes_token", func(t *testing.T) {
-		sockPath := filepath.Join(t.TempDir(), "cfg.sock")
+		sockPath := filepath.Join(testutil.TempDir(t), "cfg.sock")
 		drv := NewFakeAcpDriver()
 		drv.OnSetConfigOption = func(context.Context, acp.SessionId, string, string) (acp.SetSessionConfigOptionResponse, error) {
 			return acp.SetSessionConfigOptionResponse{}, errors.New("config rejected")
@@ -838,7 +839,7 @@ func TestRunner_DelegateTokenRevokedOnConfigFailureAndCloseError(t *testing.T) {
 
 	// 2. CloseSession error during eviction MUST still revoke delegate token -> 401
 	t.Run("close_session_error_revokes_token", func(t *testing.T) {
-		sockPath := filepath.Join(t.TempDir(), "end.sock")
+		sockPath := filepath.Join(testutil.TempDir(t), "end.sock")
 		drv := NewFakeAcpDriver()
 		drv.OnPrompt = func(context.Context, *FakeAcpDriver, acp.SessionId, string) (acp.PromptResponse, error) {
 			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
@@ -885,7 +886,7 @@ func TestRunner_AdapterSwitchOnSameSlotRotatesDelegateToken(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 	fakeOrbitBin := filepath.Join(tmp, "h8o")
 	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1010,7 +1011,7 @@ func TestRunner_ColdRecoveryRevokesFailedResumeAndLoadTokens(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 	fakeOrbitBin := filepath.Join(tmp, "h8o")
 	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1167,7 +1168,7 @@ func TestRunner_DriverMCPFallbackRevokesInitialDelegateToken(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 
-			tmp := t.TempDir()
+			tmp := testutil.TempDir(t)
 			fakeOrbitBin := filepath.Join(tmp, "h8o")
 			if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 				t.Fatal(err)

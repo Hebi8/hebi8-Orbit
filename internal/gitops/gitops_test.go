@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func runCmd(t *testing.T, dir string, env []string, name string, args ...string) string {
@@ -39,7 +40,7 @@ func testGitEnv() []string {
 
 func initTestRepo(t *testing.T) (string, string) {
 	t.Helper()
-	repo := t.TempDir()
+	repo := testutil.TempDir(t)
 	env := testGitEnv()
 	runCmd(t, repo, env, "git", "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Demo\nline 1\n"), 0o644); err != nil {

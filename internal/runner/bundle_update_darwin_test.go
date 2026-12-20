@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 )
 
@@ -75,7 +76,7 @@ func TestRunnerStagesVerifiedAppUntilRestart(t *testing.T) {
 	const base = "/Hebi8/hebi8-Orbit/releases/download/v0.4.0/"
 	archive := signedBundleZip(t, false)
 	broken := signedBundleZip(t, true)
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	apps := filepath.Join(dir, "Applications")
 	exe := filepath.Join(apps, "Orbit.app", "Contents/Resources/bin/h8o-runner")
 	writeBundleFile(t, exe, []byte("original"))
@@ -222,7 +223,7 @@ func TestBundleRestartRPC(t *testing.T) {
 func TestBundleSwapRelaunch(t *testing.T) {
 	for _, mode := range []string{"client", "runner", "launchagent"} {
 		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
+			root := testutil.TempDir(t)
 			target := filepath.Join(root, "Orbit Test.app")
 			staged := filepath.Join(root, ".h8o-desktop-stage/hebi8-Orbit.app")
 			t.Setenv("PATH", root+":/usr/bin:/bin")
@@ -249,14 +250,18 @@ func TestBundleSwapRelaunch(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, path := range []string{"Contents/MacOS/h8o-client", "Contents/Resources/bin/h8o-hub"} {
+				binaries := []string{"Contents/MacOS/h8o-client", "Contents/Resources/bin/h8o-hub"}
+				for _, path := range binaries {
 					file := filepath.Join(target, path)
 					writeBundleFile(t, file, sleep)
 					// Apple platform binaries hide their arguments. Sign the fixture as a user app.
 					if out, err := exec.Command("codesign", "--force", "--sign", "-", file).CombinedOutput(); err != nil {
 						t.Fatalf("sign test process: %v: %s", err, out)
 					}
-					cmd := exec.Command(file, "12")
+				}
+				// Finish signing before a running fixture locks the bundle.
+				for _, path := range binaries {
+					cmd := exec.Command(filepath.Join(target, path), "12")
 					if err := cmd.Start(); err != nil {
 						t.Fatal(err)
 					}

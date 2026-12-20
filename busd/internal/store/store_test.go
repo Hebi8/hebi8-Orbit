@@ -601,7 +601,7 @@ func TestCronParser(t *testing.T) {
 		{"*/15 * * * *", "UTC", "2026-06-01T10:15:00Z"},
 		{"0 9 * * 1-5", "UTC", "2026-06-02T09:00:00Z"},
 		{"30 14 1,15 * *", "UTC", "2026-06-01T14:30:00Z"},
-		{"0 0 * * 7", "UTC", "2026-06-07T00:00:00Z"}, // Sunday = 7
+		{"0 0 * * 7", "UTC", "2026-06-07T00:00:00Z"},  // Sunday = 7
 		{"0 0 29 2 *", "UTC", "2028-02-29T00:00:00Z"}, // Leap year
 		{"0 9 * * *", "Asia/Tokyo", "2026-06-02T09:00:00+09:00"},
 	}
@@ -1352,7 +1352,11 @@ func TestP1_8_BuildFileURIWindowsDriveAndPOSIX(t *testing.T) {
 	// Verify SQLite driver + VFS actually opens, writes, closes, and reopens a path whose parent
 	// directory contains special URI characters (including a literal backslash on Unix and '#').
 	ctx := context.Background()
-	specialDir := filepath.Join(t.TempDir(), `dir\with#special?chars`)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	specialDir := filepath.Join(root, `dir\with#special?chars`)
 	dbPath := filepath.Join(specialDir, "bus.db")
 	st, err := Open(ctx, dbPath)
 	if err != nil {

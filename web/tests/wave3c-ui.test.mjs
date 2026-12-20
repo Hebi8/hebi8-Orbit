@@ -4,17 +4,24 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { collectInvalidations } from '../src/hooks/useRealtimeSync';
-import { apiFetch } from '../src/lib/api';
+import { api, apiFetch } from '../src/lib/api';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
 
+import { forbidNetwork } from './support/noNetwork.mjs';
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+forbidNetwork();
 
 describe('Wave 3C UI: Timeline expandable child receipts, realtime invalidation hygiene, and Umbra passive-seen exemption', () => {
   let root;
   let container;
   let qc;
 
+  beforeEach(() => {
+    vi.spyOn(api, 'getAttemptRaw').mockResolvedValue({ events: [] });
+    vi.spyOn(api, 'getMachineSSHCandidates').mockResolvedValue({ localConfigAvailable: false, candidates: [], allHosts: [] });
+  });
   afterEach(async () => {
     if (root) {
       await act(async () => root.unmount());

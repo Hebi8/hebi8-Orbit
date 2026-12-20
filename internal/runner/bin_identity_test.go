@@ -15,6 +15,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 type fakeACPScriptOpts struct {
@@ -1207,7 +1208,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	staleErr := errors.New("rpc error -32603: starting worker: fork/exec /tmp/agy.abc123.old: no such file or directory")
 
 	t.Run("NewSession_RetriesOnceAndRevokesFailedDelegateToken", func(t *testing.T) {
-		tmp := t.TempDir()
+		tmp := testutil.TempDir(t)
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "new_retry.log")
 		fakeOrbitBin := filepath.Join(tmp, "h8o")
@@ -1754,7 +1755,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	t.Run("PersistentFailure_StrictlyCappedAtOneRetry", func(t *testing.T) {
-		tmp := t.TempDir()
+		tmp := testutil.TempDir(t)
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "persist_fail.log")
 		fakeOrbitBin := filepath.Join(tmp, "h8o")

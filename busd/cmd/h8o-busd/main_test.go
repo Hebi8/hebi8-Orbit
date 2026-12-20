@@ -67,7 +67,11 @@ func TestCmdUpParentPIDExitsGracefullyWhenParentMissing(t *testing.T) {
 		t.Skipf("pid %d was immediately reused", deadPID)
 	}
 
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "bus-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	dbPath := filepath.Join(dir, "bus.db")
 	sockPath := filepath.Join(dir, "bus.sock")
 

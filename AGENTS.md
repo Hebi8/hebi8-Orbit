@@ -45,6 +45,8 @@ See [docs/architecture/ci-and-release.md](docs/architecture/ci-and-release.md) f
 - **Single protocol source**: Edit enums/DTOs only in `internal/protocol/` and run `make gen-types` immediately so `web/src/generated/protocol.ts` stays in sync.
 - **Runtime config & data stay outside Git**: `~/.config/hebi8-orbit/` and `~/.local/share/hebi8-orbit/` never enter this repository; only sanitized `configs/*.example.yaml` templates belong in Git.
 - **Public repo hygiene (Apache-2.0)**: Every commit MUST pass `make check-privacy`. Never commit real usernames, personal paths, Tailscale CGNAT IPs or real `*.ts.net` domains, personal hostnames, emails, or secrets. Use sanitized placeholders (`hub-node`, `mac-node`, `aux-node`, `deploy-vps`, `orbit.example.ts.net`, `user@example.com`, `/home/orbit`, RFC 5737 IPs) in all docs and tests.
+- **Commit attribution**: Use the configured Git identity for new work. Leave assistant names out of authorship and co-author trailers. Before integrating another branch, inspect author, committer and trailers for every incoming commit. Preserve existing published history.
+- **Test organization**: Name files and cases after the feature and observable behavior. Keep roadmap phases, review rounds, issue numbers and reviewer names in the commit history. Split unrelated scenarios into independently runnable tests and share setup. Mock network calls in component tests.
 - **Code discipline**: Follow Conventional Commits. Do not write defensive fallback branches, catch-alls, or compatibility layers for cases that cannot happen.
 
 ## Documentation Rules

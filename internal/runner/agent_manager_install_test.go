@@ -8,13 +8,14 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestProbeBridgeInstallWithoutMainCLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX npm and ACP fixtures")
 	}
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	m := &AgentManager{
 		cfg:        AgentManagerConfig{DataDir: dir},
 		mergedPATH: dir,

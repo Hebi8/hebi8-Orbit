@@ -18,7 +18,11 @@ import (
 
 func TestServerUnixSocketTCPBearerHealthzAndLongPoll(t *testing.T) {
 	ctx := context.Background()
-	tmpDir := t.TempDir()
+	tmpDir, err := os.MkdirTemp("", "bus-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
 	st, err := store.Open(ctx, filepath.Join(tmpDir, "bus.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)

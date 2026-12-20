@@ -18,6 +18,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/hub"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestCLIContextDecide_RunnerAgentAuthorityAndUnifiedRawQuoteCoords(t *testing.T) {
@@ -166,7 +167,7 @@ projects:
 	}
 
 	// 3. Inside Runner session with ORBIT_RUNNER_SOCK + ORBIT_DELEGATE_TOKEN -> MUST route via /delegate/context-decision!
-	sockPath := filepath.Join(t.TempDir(), "d.sock")
+	sockPath := filepath.Join(testutil.TempDir(t), "d.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)

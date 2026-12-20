@@ -17,7 +17,18 @@ import { useRealtimeSync } from '../src/hooks/useRealtimeSync';
 import { attemptWatchRegistry, createAttemptRawSyncController, createAttemptWatchRegistry } from '../src/lib/attemptStream';
 import { createPreviewApi } from '../src/preview/api';
 
+import { forbidNetwork } from './support/noNetwork.mjs';
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+forbidNetwork();
+
+// These observers mount alongside a conversation and are independent of raw streaming.
+beforeEach(() => {
+  vi.spyOn(api, 'getTaskGoals').mockResolvedValue({ goalTrail: [] });
+  vi.spyOn(api, 'getHebi8Inbox').mockResolvedValue({ items: [], unreadCount: 0, maxEventSeq: 0 });
+  vi.spyOn(api, 'markTasksSeen').mockResolvedValue({ seenTasks: {} });
+});
+afterEach(() => vi.restoreAllMocks());
 
 test('visible attempts stay pinned and the five most recently viewed live attempts stay subscribed', () => {
   const registry = createAttemptWatchRegistry();

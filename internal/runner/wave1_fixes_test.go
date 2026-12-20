@@ -18,22 +18,12 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
-
-// Leave space for the default runner socket name under the macOS Unix path limit.
-func shortRunnerDir(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "h8orun")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
-}
 
 func TestRunner_PlainFolderAndInPlaceRunConcurrentlyWithoutLocationLock(t *testing.T) {
 	ctx := context.Background()
-	tmp := shortRunnerDir(t)
+	tmp := testutil.TempDir(t)
 	sharedDir := filepath.Join(tmp, "plain-folder")
 	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -104,7 +94,7 @@ func TestRunner_PlainFolderAndInPlaceRunConcurrentlyWithoutLocationLock(t *testi
 
 func TestRunner_ExplicitResourceWaitDeduplicatesEvents(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 
 	att1Started := make(chan struct{})
 	releaseAtt1 := make(chan struct{})
@@ -194,7 +184,7 @@ func TestRunner_ExplicitResourceWaitDeduplicatesEvents(t *testing.T) {
 
 func TestRunner_NonZeroExitSucceedsWhileToolRejectionStillNeedsVerification(t *testing.T) {
 	ctx := context.Background()
-	tmp := shortRunnerDir(t)
+	tmp := testutil.TempDir(t)
 
 	drv := NewFakeAcpDriver()
 	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
@@ -345,7 +335,7 @@ func TestRunner_NonZeroExitSucceedsWhileToolRejectionStillNeedsVerification(t *t
 
 func TestRunner_LocalDelegateBoardReadPostAndPlanGuard(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 
 	var mu sync.Mutex
 	var lastPath string

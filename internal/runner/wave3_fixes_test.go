@@ -18,11 +18,12 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestRunner_ConcurrentInPlaceDoesNotMisattributeToReadOnlyAttempt(t *testing.T) {
 	ctx := context.Background()
-	tmp := shortRunnerDir(t)
+	tmp := testutil.TempDir(t)
 	sharedDir := filepath.Join(tmp, "shared-workspace")
 	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -383,7 +384,7 @@ func TestRunner_ProbeQuotasRPCDoesNotSendDuplicateQuotasReport(t *testing.T) {
 	r, err := runner.New(ctx, runner.Config{
 		MachineID:      "hub-node",
 		HubWSURL:       "ws" + strings.TrimPrefix(hubWS.URL, "http"),
-		DataDir:        shortRunnerDir(t),
+		DataDir:        testutil.TempDir(t),
 		Driver:         drv,
 		QuotaCollector: qc,
 	})

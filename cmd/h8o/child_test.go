@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestCLITasksNewAndChildCommands_HubHTTPAndSocketProxy(t *testing.T) {
@@ -147,7 +148,7 @@ func TestCLITasksNewAndChildCommands_HubHTTPAndSocketProxy(t *testing.T) {
 	}
 
 	// 3. Test `orbit child` auto-routing via ORBIT_RUNNER_SOCK + ORBIT_DELEGATE_TOKEN
-	sockPath := filepath.Join(t.TempDir(), "delegate.sock")
+	sockPath := filepath.Join(testutil.TempDir(t), "delegate.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -235,7 +236,7 @@ func TestCLIBoard_DelegateSocketAlwaysUsedWithParentFlag(t *testing.T) {
 
 	// 2. Inside delegate context: EVEN WITH --parent specified, ALWAYS routes over Runner socket
 	//    passing boardTaskId to Hub/Runner (preserving plan read-only & single-depth scope checks).
-	sockPath := filepath.Join(t.TempDir(), "delegate-board.sock")
+	sockPath := filepath.Join(testutil.TempDir(t), "delegate-board.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)

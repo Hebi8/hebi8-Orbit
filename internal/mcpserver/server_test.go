@@ -15,10 +15,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 	sockPath := filepath.Join(tmp, "runner.sock")
 
 	var mu sync.Mutex
@@ -288,13 +290,19 @@ func TestMCPServer_FrameBoundsAndUnexpectedEOF(t *testing.T) {
 }
 
 type captureBackend struct {
-	mu      sync.Mutex
-	calls   []struct{ Action string; Payload map[string]any }
+	mu    sync.Mutex
+	calls []struct {
+		Action  string
+		Payload map[string]any
+	}
 }
 
 func (c *captureBackend) CallDelegate(_ context.Context, action string, payload map[string]any) ([]byte, error) {
 	c.mu.Lock()
-	c.calls = append(c.calls, struct{ Action string; Payload map[string]any }{Action: action, Payload: payload})
+	c.calls = append(c.calls, struct {
+		Action  string
+		Payload map[string]any
+	}{Action: action, Payload: payload})
 	c.mu.Unlock()
 	return json.Marshal(map[string]any{"ok": true, "action": action, "payload": payload})
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 	acp "github.com/coder/acp-go-sdk"
 )
 
@@ -54,7 +55,7 @@ func TestCommandsReceivedDuringSessionLoadAreRetained(t *testing.T) {
 func TestSlashCommandForwardAndSilentCompactCompletion(t *testing.T) {
 	ctx := context.Background()
 	drv := &stubAdapterDriver{metaSP: true}
-	r, err := New(ctx, Config{MachineID: "hub-node", DataDir: t.TempDir(), Driver: drv})
+	r, err := New(ctx, Config{MachineID: "hub-node", DataDir: testutil.TempDir(t), Driver: drv})
 	if err != nil {
 		t.Fatal(err)
 	}

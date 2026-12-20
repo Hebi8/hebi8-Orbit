@@ -17,12 +17,14 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
+	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
 )
 
 func setupCLITestEnv(t *testing.T) (string, string, string, *httptest.Server) {
 	t.Helper()
+	t.Setenv("ORBIT_RUNNER_SOCK", "")
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := testutil.TempDir(t)
 	cfgDir := filepath.Join(tmp, "config")
 	dataDir := filepath.Join(tmp, "data")
 	_ = os.MkdirAll(cfgDir, 0o755)
