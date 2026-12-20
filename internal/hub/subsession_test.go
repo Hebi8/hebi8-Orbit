@@ -55,7 +55,7 @@ func dialTestRunnerWS(t *testing.T, ctx context.Context, wsURL, machineID, insta
 	return conn
 }
 
-func dialTestRunnerWSCaptureDispatches(t *testing.T, ctx context.Context, wsURL, machineID, instanceID, token string) (*websocket.Conn, <-chan protocol.AttemptDispatchFrame) {
+func dialTestRunnerWSCaptureDispatches(t *testing.T, ctx context.Context, wsURL, machineID, instanceID, token string, adapters ...protocol.Adapter) (*websocket.Conn, <-chan protocol.AttemptDispatchFrame) {
 	t.Helper()
 	hdr := http.Header{}
 	hdr.Set("X-Orbit-Machine-Id", machineID)
@@ -64,20 +64,24 @@ func dialTestRunnerWSCaptureDispatches(t *testing.T, ctx context.Context, wsURL,
 	if err != nil {
 		t.Fatalf("dial runner ws: %v", err)
 	}
+	conn.SetReadLimit(16 << 20)
+	if len(adapters) == 0 {
+		adapters = []protocol.Adapter{protocol.AdapterAgy}
+	}
 	sendRunnerJSON(t, ctx, conn, protocol.RunnerHelloFrame{
 		Type:             protocol.RunnerMsgHello,
 		ProtocolVersion:  1,
 		MachineID:        machineID,
 		RunnerInstanceID: instanceID,
 		RunnerVersion:    "0.3.2-test",
-		Adapters:         []protocol.Adapter{protocol.AdapterAgy},
+		Adapters:         adapters,
 	})
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if _, _, err := conn.Read(readCtx); err != nil {
 		t.Fatalf("read hub.welcome: %v", err)
 	}
-	dispatches := make(chan protocol.AttemptDispatchFrame, 32)
+	dispatches := make(chan protocol.AttemptDispatchFrame, 64)
 	go func() {
 		for {
 			_, data, err := conn.Read(ctx)

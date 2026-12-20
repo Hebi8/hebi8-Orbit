@@ -13,7 +13,7 @@ import (
 
 func TestV2UXEndpoints_WorkspaceArtifactsAndDeleteAnnotation(t *testing.T) {
 	repoPath := t.TempDir()
-	_, st, ts := setupPhase1Hub(t, repoPath)
+	_, st, ts := setupProjectHub(t, repoPath)
 	ctx := context.Background()
 
 	// 1. Bootstrap includes default WorkspaceName ("Home LAN")
@@ -178,7 +178,7 @@ func TestV2UXEndpoints_WorkspaceArtifactsAndDeleteAnnotation(t *testing.T) {
 
 func TestGetTaskTimelineHTTP_InlineRecentRawOptInOnly(t *testing.T) {
 	repoPath := t.TempDir()
-	_, st, ts := setupPhase1Hub(t, repoPath)
+	_, st, ts := setupProjectHub(t, repoPath)
 	ctx := context.Background()
 
 	createBody, _ := json.Marshal(protocol.CreateTaskRequest{Goal: "Test inlineRecentRaw opt-in"})

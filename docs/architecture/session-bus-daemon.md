@@ -260,7 +260,7 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
   - 叶子子会话遇阻可用 `to="@root"` + `priority="urgent"` 0ms 穿透门闩直达 `root_task_id`（非叶子返回 `400 ERR_ROOT_LOOP_LEAF_ONLY`，非 `urgent` 返回 `400 ERR_ROOT_LOOP_REQUIRES_URGENT`），并自动幂等激活 `kind='root_return'` 双向边构成根⇄叶闭环；存在未解锁 `review_gate` 或活跃下游 `pipeline` 边时，普通优先级 `@parent` 消息自动附带 `no_wake=true` 静默落箱。
   - 子会话支持 `after_task_id` 串行/扇出流水线（前置成功且门闩通过后压住前置单条父唤醒并携带交付物启动下游；前置失败/取消/升级时级联取消未启动的下游）。
   - **关键状态机护栏（R2 收口）**：
-    - `attempts.wave2_settled`（终态原子置 `0`，全部 Wave 2 编排持久化后置 `1`）由 `RecoverPendingWave2Work` 启动及巡检幂等补跑，彻底消除终态提交后进程重启的丢失窗口；
+    - `attempts.wave2_settled`（终态原子置 `0`，全部 Wave 2 编排持久化后置 `1`）由 `RecoverPendingOrchestration` 启动及巡检幂等补跑，彻底消除终态提交后进程重启的丢失窗口；
     - 人类 Steer 换轮过渡窗口（`active_attempt_id != ''`、`pending_steer_input_id != ''` 或 `pending_queue_drain == 1`）内严禁级联取消下游流水线任务；
     - 归档尚未启动（`state='queued'`、0 次 Attempt）且含有效 `pipeline` 入边的任务时，同事务将其置为 `cancelled`，防止后续 `Unarchive` 留下无入边僵尸任务卡死 Barrier；
     - 扇出流水线（`A -> B` 且 `A -> C`）单个下游启动失败时，在失败写事务内为该下游自身写入持久化 `child_parent_notifications`（`pipeline_start_failed:<childTaskID>`），独立上报父会话且耐受 `needs_verification` 延迟投递；

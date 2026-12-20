@@ -17,9 +17,9 @@ import (
 // any attempt row is created.
 const PipelineStartFailedNotifPrefix = "pipeline_start_failed:"
 
-// UnsettledWave2Attempt represents a terminal non-rollover attempt whose asynchronous Wave 2
+// UnsettledAttempt represents a terminal non-rollover attempt whose asynchronous Wave 2
 // orchestration has not yet been durably settled (wave2_settled = 0).
-type UnsettledWave2Attempt struct {
+type UnsettledAttempt struct {
 	AttemptID        string
 	TaskID           string
 	ProjectID        string
@@ -28,10 +28,10 @@ type UnsettledWave2Attempt struct {
 	CancelReasonKind string
 }
 
-// ListUnsettledWave2Attempts returns terminal non-rollover attempts with wave2_settled = 0
+// ListUnsettledAttempts returns terminal non-rollover attempts with wave2_settled = 0
 // so startup/maintenance recovery can idempotently replay ReviewGate/pipeline/delegation/WakeGate orchestration.
-func (s *Store) ListUnsettledWave2Attempts(ctx context.Context) ([]UnsettledWave2Attempt, error) {
-	out := []UnsettledWave2Attempt{}
+func (s *Store) ListUnsettledAttempts(ctx context.Context) ([]UnsettledAttempt, error) {
+	out := []UnsettledAttempt{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT attempt_id, task_id, project_id, state, COALESCE(error_detail, ''), COALESCE(cancel_reason_kind, '')
@@ -47,7 +47,7 @@ func (s *Store) ListUnsettledWave2Attempts(ctx context.Context) ([]UnsettledWave
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var u UnsettledWave2Attempt
+			var u UnsettledAttempt
 			var st string
 			if err := rows.Scan(&u.AttemptID, &u.TaskID, &u.ProjectID, &st, &u.ErrorDetail, &u.CancelReasonKind); err != nil {
 				return err
@@ -60,8 +60,8 @@ func (s *Store) ListUnsettledWave2Attempts(ctx context.Context) ([]UnsettledWave
 	return out, err
 }
 
-// MarkAttemptWave2Settled atomically marks a terminal attempt's Wave 2 orchestration as settled.
-func (s *Store) MarkAttemptWave2Settled(ctx context.Context, attemptID string) error {
+// MarkAttemptOrchestrationSettled atomically marks a terminal attempt's Wave 2 orchestration as settled.
+func (s *Store) MarkAttemptOrchestrationSettled(ctx context.Context, attemptID string) error {
 	attemptID = strings.TrimSpace(attemptID)
 	if attemptID == "" {
 		return nil

@@ -168,7 +168,7 @@ func TestHookCheckFailOpenUnreachableAndTimeout(t *testing.T) {
 	}
 }
 
-func TestP2_2_HookCheckTimeoutStrictlyClampedTo150ms(t *testing.T) {
+func TestHookCheckTimeoutStrictlyClampedTo150ms(t *testing.T) {
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(3 * time.Second):

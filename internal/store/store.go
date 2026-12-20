@@ -604,11 +604,11 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {
 		return fmt.Errorf("ensure workspace_presence table: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, BuildWave2SchemaDDL()); err != nil {
-		return fmt.Errorf("ensure wave2 tables: %w", err)
+	if _, err := tx.ExecContext(ctx, BuildOrchestrationSchemaDDL()); err != nil {
+		return fmt.Errorf("ensure orchestration tables: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, BuildWave3SchemaDDL()); err != nil {
-		return fmt.Errorf("ensure wave3 tables: %w", err)
+	if _, err := tx.ExecContext(ctx, BuildParticipationSchemaDDL()); err != nil {
+		return fmt.Errorf("ensure participation tables: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, BuildContinuitySchemaDDL()); err != nil {
 		return fmt.Errorf("ensure continuity tables: %w", err)
@@ -742,7 +742,7 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 			ON attempts(wave2_settled, finished_at)
 			WHERE wave2_settled = 0;
 	`); err != nil {
-		return fmt.Errorf("ensure wave2 recovery indexes: %w", err)
+		return fmt.Errorf("ensure orchestration recovery indexes: %w", err)
 	}
 	var backfillMarker string
 	bfErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'post_v7_prompt_dispatched_backfill_v1'`).Scan(&backfillMarker)

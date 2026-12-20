@@ -12,7 +12,7 @@ import (
 )
 
 func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 	ctx := t.Context()
 	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
 	var main protocol.Hebi8MainResponse

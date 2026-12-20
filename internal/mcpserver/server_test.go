@@ -307,7 +307,7 @@ func (c *captureBackend) CallDelegate(_ context.Context, action string, payload 
 	return json.Marshal(map[string]any{"ok": true, "action": action, "payload": payload})
 }
 
-func TestMCPServer_Wave1QueueControlsAndBusSayExtensions(t *testing.T) {
+func TestMCPServer_QueueControlsAndBusSayExtensions(t *testing.T) {
 	if got := len(ToolDefinitions()); got != 12 {
 		t.Fatalf("MCP tool budget invariant violated: got %d tools, want strictly 12", got)
 	}

@@ -370,7 +370,7 @@ func TestServerAllRESTRoutesRoundTrip(t *testing.T) {
 	}
 }
 
-func TestP1_11_GracefulShutdownCancelsInFlightHandlerBeforeStoreClose(t *testing.T) {
+func TestGracefulShutdownCancelsInFlightHandlerBeforeStoreClose(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bus.db"))
 	if err != nil {
@@ -441,7 +441,7 @@ func TestP1_11_GracefulShutdownCancelsInFlightHandlerBeforeStoreClose(t *testing
 	<-pollDone
 }
 
-func TestP1_12_UnixSocketDirPermAndNoDoubleRemove(t *testing.T) {
+func TestUnixSocketDirPermAndNoDoubleRemove(t *testing.T) {
 	if runtime.GOOS == "windows" || !SupportsUnixSocket() {
 		t.Skip("unix socket test only runs on non-Windows")
 	}
@@ -547,7 +547,7 @@ func TestP1_12_UnixSocketDirPermAndNoDoubleRemove(t *testing.T) {
 	}
 }
 
-func TestP1_1_P1_3_P1_9_LongPollNoSpinLeaseSeqHTTPAndLargePayload(t *testing.T) {
+func TestLongPollNoSpinLeaseSeqHTTPAndLargePayload(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bus.db"))
 	if err != nil {

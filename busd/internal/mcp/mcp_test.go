@@ -298,7 +298,7 @@ func TestMCPFiveToolsIdentityEnforcementAndUnreadPiggyback(t *testing.T) {
 	}
 }
 
-func TestP1_10_ServeStdioExitsPromptlyOnCancelWithOpenStdin(t *testing.T) {
+func TestServeStdioExitsPromptlyOnCancelWithOpenStdin(t *testing.T) {
 	_, cli, cleanup := setupMCPTestEnv(t)
 	defer cleanup()
 

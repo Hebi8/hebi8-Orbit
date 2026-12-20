@@ -456,7 +456,7 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 
 func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCursorAdvance(t *testing.T) {
 	ctx := context.Background()
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		if adapter == protocol.AdapterAgy {
 			// Simulate native SessionStart hook active on agy -> 0 duplicate <spine_context>
@@ -828,15 +828,15 @@ func runGitForHubTest(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// R1 #1 & #12:
+// & #12:
 // - Combined Hebi8 fold opening + 12 unread participated inbox items stays strictly <= 5,000 units
 //   with balanced XML tags and intact confirmed decisions (NO raw 4,000-rune XML slicing!).
 // - Bare pre-prompt running frame and pre-prompt crash leave ALL inbox items unread.
 // - Once driver observes prompt (ACP output event), ONLY items actually displayed in the prompt are ACKed;
 //   budget-omitted items remain unread!
-func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
+func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	ctx := context.Background()
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 
 	// Heavy spine snapshot (~1,800 units on codex) to stress-test combined fold opening + 12 inbox items <= 5,000 units!
 	heavySpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
@@ -924,19 +924,19 @@ func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	}
 	dfH2 := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 
-	// R1 #12: Total prepended envelope (everything before userMsg) MUST be <= 5,000 units with balanced XML and intact confirmed decision!
+	// Total prepended envelope (everything before userMsg) MUST be <= 5,000 units with balanced XML and intact confirmed decision!
 	envelope := strings.TrimSuffix(dfH2.Prompt, userMsg)
 	if units := hub.EstimateContextUnits(envelope); units > hub.WorkingViewMaxTotalUnits {
-		t.Fatalf("R1 #12: combined fold opening + inbox exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
+		t.Fatalf("combined fold opening + inbox exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
 	}
 	if !strings.Contains(dfH2.Prompt, "<hebi8_fold_opening>") || !strings.Contains(dfH2.Prompt, "</hebi8_fold_opening>") {
 		t.Fatalf("expected intact <hebi8_fold_opening>...</hebi8_fold_opening> tags")
 	}
 	if strings.Contains(dfH2.Prompt, "<spine_context") && !strings.Contains(dfH2.Prompt, "</spine_context>") {
-		t.Fatalf("R1 #12: <spine_context> was sliced mid-XML!")
+		t.Fatalf("<spine_context> was sliced mid-XML!")
 	}
 	if !strings.Contains(dfH2.Prompt, "CRITICAL_CONFIRMED_DECISION_MUST_SURVIVE_BUDGET") {
-		t.Fatalf("R1 #12: confirmed decision was dropped under heavy inbox/spine pressure")
+		t.Fatalf("confirmed decision was dropped under heavy inbox/spine pressure")
 	}
 
 	// Count how many of the 12 task IDs were actually displayed inside <hebi8_participated_inbox>.
@@ -950,16 +950,16 @@ func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 		t.Fatalf("expected budget-bounded partial inbox display (1..11 of 12), got displayed=%d\nprompt units=%d", displayed, hub.EstimateContextUnits(envelope))
 	}
 
-	// R1 #1: Bare pre-prompt running frame MUST NOT ACK any inbox items!
+	// Bare pre-prompt running frame MUST NOT ACK any inbox items!
 	sendAttemptRunningOnly(t, env, dfH2, 1)
 	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/inbox", nil, nil)
 	var afterRunning protocol.Hebi8InboxResponse
 	_ = json.Unmarshal(raw, &afterRunning)
 	if afterRunning.UnreadCount != 12 {
-		t.Fatalf("R1 #1: bare pre-prompt running frame ACKed inbox early! got unread=%d want=12", afterRunning.UnreadCount)
+		t.Fatalf("bare pre-prompt running frame ACKed inbox early! got unread=%d want=12", afterRunning.UnreadCount)
 	}
 
-	// R1 #1: Pre-prompt crash (failed before drv.Prompt) MUST STILL preserve ALL 12 unread inbox items!
+	// Pre-prompt crash (failed before drv.Prompt) MUST STILL preserve ALL 12 unread inbox items!
 	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "inst-r1-1", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  dfH2.AttemptID,
 		LeaseToken: dfH2.LeaseToken,
@@ -984,7 +984,7 @@ func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	var afterCrash protocol.Hebi8InboxResponse
 	_ = json.Unmarshal(raw, &afterCrash)
 	if afterCrash.UnreadCount != 12 {
-		t.Fatalf("R1 #1: pre-prompt crash dropped unread inbox items! got unread=%d want=12", afterCrash.UnreadCount)
+		t.Fatalf("pre-prompt crash dropped unread inbox items! got unread=%d want=12", afterCrash.UnreadCount)
 	}
 
 	// Now retry Hebi8 turn and let driver actually observe the prompt (ACP message batch) ->
@@ -1014,7 +1014,7 @@ func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	_ = json.Unmarshal(raw, &afterObserved)
 	wantRemaining := 12 - displayedRetry
 	if afterObserved.UnreadCount != wantRemaining {
-		t.Fatalf("R1 #1: expected ONLY displayed %d items ACKed (remaining=%d), got unread=%d", displayedRetry, wantRemaining, afterObserved.UnreadCount)
+		t.Fatalf("expected ONLY displayed %d items ACKed (remaining=%d), got unread=%d", displayedRetry, wantRemaining, afterObserved.UnreadCount)
 	}
 }
 
@@ -1024,8 +1024,8 @@ func TestR1_Hebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 // - Releasing the last active rule emits <active_decisions status="empty" ... released_rules="...">.
 // - Heavy cross-adapter turn history NEVER crowds out <active_decisions> (dedicated reserved budget).
 // - Resumable dispatches bundle FallbackFreshPrompt (<session_recovery_opening ... view="working_view_v1">).
-func TestR1_SameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
-	env := setupWave1Env(t)
+func TestSameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})
@@ -1157,10 +1157,10 @@ func TestR1_SameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) 
 	finishAttemptWithReply(t, env, dfBack, "prov_agy_s1", "Back on agy.", protocol.AttemptSucceeded)
 }
 
-// R1 #3: Sending a leading slash command (/compact) right after a Hebi8 fold MUST NOT prepend
+// Sending a leading slash command (/compact) right after a Hebi8 fold MUST NOT prepend
 // <hebi8_fold_opening> before /compact AND MUST preserve the pending fold opening for the next real turn!
-func TestR1_Hebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
-	env := setupWave1Env(t)
+func TestHebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})
@@ -1202,7 +1202,7 @@ func TestR1_Hebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
 	}
 	dfSlash := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 	if !strings.HasPrefix(strings.TrimSpace(dfSlash.Prompt), "/compact") || strings.Contains(dfSlash.Prompt, "<hebi8_fold_opening>") {
-		t.Fatalf("R1 #3: fold opening swallowed /compact slash command:\n%s", dfSlash.Prompt)
+		t.Fatalf("fold opening swallowed /compact slash command:\n%s", dfSlash.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfSlash, "prov_hs1", "Compacted.", protocol.AttemptSucceeded)
 
@@ -1217,14 +1217,14 @@ func TestR1_Hebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
 	}
 	dfReal := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 	if !strings.Contains(dfReal.Prompt, "<hebi8_fold_opening>") || !strings.Contains(dfReal.Prompt, "锁定重要决策") {
-		t.Fatalf("R1 #3: pending fold opening was consumed by /compact instead of delivered on next real turn:\n%s", dfReal.Prompt)
+		t.Fatalf("pending fold opening was consumed by /compact instead of delivered on next real turn:\n%s", dfReal.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfReal, "prov_hs2", "开始工作。", protocol.AttemptSucceeded)
 }
 
-// R1 #5: Authenticated non-human actor (X-Orbit-Actor-Kind: pa) calling /queue (with omitted source),
+// Authenticated non-human actor (X-Orbit-Actor-Kind: pa) calling /queue (with omitted source),
 // PATCH /queue/{inputId}, or /dispatch-annotations MUST NEVER stamp human_direct or promote worker -> interactive!
-func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
+func TestAuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 	ctx := context.Background()
 	_, st, ts, _ := setupSubsessionHub(t)
 
@@ -1273,7 +1273,7 @@ func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 	var pi protocol.PendingInput
 	_ = json.Unmarshal(body, &pi)
 	if pi.Source == protocol.PendingSourceHuman {
-		t.Fatalf("R1 #5: PA /queue with omitted source stamped human source: %+v", pi)
+		t.Fatalf("PA /queue with omitted source stamped human source: %+v", pi)
 	}
 
 	// 2. PATCH /queue/{inputId} with PA identity MUST NOT promote worker!
@@ -1286,7 +1286,7 @@ func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 
 	cont, err := st.GetTaskContinuityState(ctx, workerID)
 	if err != nil || cont.Tier != protocol.ContinuityTierWorker {
-		t.Fatalf("R1 #5: PA /queue MUST NOT promote worker -> interactive; got %+v (err=%v)", cont, err)
+		t.Fatalf("PA /queue MUST NOT promote worker -> interactive; got %+v (err=%v)", cont, err)
 	}
 	inputs, err := st.ListTaskContextInputs(ctx, workerID, 10)
 	if err != nil {
@@ -1294,7 +1294,7 @@ func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 	}
 	for _, inp := range inputs {
 		if inp.HasVerifiedHuman || inp.Provenance == protocol.InputProvenanceHumanDirect {
-			t.Fatalf("R1 #5: PA /queue recorded trusted human provenance: %+v", inp)
+			t.Fatalf("PA /queue recorded trusted human provenance: %+v", inp)
 		}
 	}
 
@@ -1330,7 +1330,7 @@ func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 
 	contAfter, err := st.GetTaskContinuityState(ctx, workerID)
 	if err != nil || contAfter.Tier != protocol.ContinuityTierWorker {
-		t.Fatalf("R1 #5: PA dispatch-annotations MUST NOT promote worker -> interactive; got %+v (err=%v)", contAfter, err)
+		t.Fatalf("PA dispatch-annotations MUST NOT promote worker -> interactive; got %+v (err=%v)", contAfter, err)
 	}
 	inputsAfter, err := st.ListTaskContextInputs(ctx, workerID, 20)
 	if err != nil {
@@ -1338,20 +1338,20 @@ func TestR1_AuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 	}
 	for _, inp := range inputsAfter {
 		if inp.HasVerifiedHuman || inp.Provenance == protocol.InputProvenanceHumanDirect || inp.Provenance == protocol.InputProvenanceHumanAnnotation {
-			t.Fatalf("R1 #5: PA annotation dispatch stamped trusted human provenance: %+v", inp)
+			t.Fatalf("PA annotation dispatch stamped trusted human provenance: %+v", inp)
 		}
 	}
 }
 
-// R1 #9 (inline quote), #11 (live rebuild at :renew + StateCard separation), #12 (no raw 4000-rune XML slicing):
+// (inline quote), #11 (live rebuild at :renew + StateCard separation), #12 (no raw 4000-rune XML slicing):
 // - Seal on Codex (V2 active + heavy <spine_context> + model-authored LockedInvariants in StateCard).
 // - Record V3 replacing V2 AFTER seal, BEFORE :renew.
 // - Renew targeting AGY (native hook active) -> rebuilt LIVE with V3, NO V2, NO <spine_context>,
 //   inline verified human quote in Section 2, and model LockedInvariants isolated in Section 5 (NOT Section 2)!
 // - Also verify Codex target with heavy <spine_context> keeps intact </spine_context> + confirmed decisions <= 5,000 units.
-func TestR1_LiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
+func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 	ctx := context.Background()
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 
 	heavyCodexSpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
 		strings.Repeat("[rule] Persistent memory line that must never be sliced mid-XML.\n", 140) +
@@ -1443,7 +1443,7 @@ func TestR1_LiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 		t.Fatalf("codex Working View exceeded 5000 units: %d", wvCodex.TotalUnits)
 	}
 	if !strings.Contains(wvCodex.Rendered, "<spine_context") || !strings.Contains(wvCodex.Rendered, "</spine_context>") {
-		t.Fatalf("R1 #12: codex Working View sliced <spine_context> mid-XML")
+		t.Fatalf("codex Working View sliced <spine_context> mid-XML")
 	}
 	if !strings.Contains(wvCodex.Rendered, "STALE_V2_RULE_BEFORE_SEAL") {
 		t.Fatalf("expected V2 rule present before V3 replacement")
@@ -1481,18 +1481,18 @@ func TestR1_LiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 		t.Fatalf("expected TriggerRolloverRenew, got %s", dfRenew.TriggerKind)
 	}
 
-	// R1 #11: Live rebuild checks!
+	// Live rebuild checks!
 	if !strings.Contains(dfRenew.Prompt, "LIVE_V3_RULE_AFTER_SEAL") {
-		t.Fatalf("R1 #11: :renew replayed stale frozen prompt instead of live V3:\n%s", dfRenew.Prompt)
+		t.Fatalf(":renew replayed stale frozen prompt instead of live V3:\n%s", dfRenew.Prompt)
 	}
 	if strings.Contains(dfRenew.Prompt, "STALE_V2_RULE_BEFORE_SEAL") {
-		t.Fatalf("R1 #11: stale V2 decision leaked into live-rebuilt :renew:\n%s", dfRenew.Prompt)
+		t.Fatalf("stale V2 decision leaked into live-rebuilt :renew:\n%s", dfRenew.Prompt)
 	}
 	if strings.Contains(dfRenew.Prompt, "<spine_context") {
-		t.Fatalf("R1 #11: target adapter AGY has native hook active, :renew MUST NOT inject <spine_context>:\n%s", dfRenew.Prompt)
+		t.Fatalf("target adapter AGY has native hook active, :renew MUST NOT inject <spine_context>:\n%s", dfRenew.Prompt)
 	}
 
-	// R1 #9 + #11: Verify Section 2 contains inline human quote AND does NOT contain model-authored StateCard.LockedInvariants!
+	// + #11: Verify Section 2 contains inline human quote AND does NOT contain model-authored StateCard.LockedInvariants!
 	sec2Start := strings.Index(dfRenew.Prompt, "## 2. Confirmed Active Boundaries & Overrides")
 	sec3Start := strings.Index(dfRenew.Prompt, "## 3. Pure Human Verbatim")
 	sec5Start := strings.Index(dfRenew.Prompt, "## 5. Recent Outcomes & Evidence Gaps")
@@ -1502,13 +1502,13 @@ func TestR1_LiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 	sec2Body := dfRenew.Prompt[sec2Start:sec3Start]
 	sec5Body := dfRenew.Prompt[sec5Start:]
 	if !strings.Contains(sec2Body, fmt.Sprintf("[%s]: %q", inp0.InputID, humanGoal)) {
-		t.Fatalf("R1 #9: Section 2 missing inline verified quote excerpt:\n%s", sec2Body)
+		t.Fatalf("Section 2 missing inline verified quote excerpt:\n%s", sec2Body)
 	}
 	if strings.Contains(sec2Body, "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2") {
-		t.Fatalf("R1 #11: model-authored StateCard.LockedInvariants polluted Section 2 Confirmed Active Boundaries:\n%s", sec2Body)
+		t.Fatalf("model-authored StateCard.LockedInvariants polluted Section 2 Confirmed Active Boundaries:\n%s", sec2Body)
 	}
 	if !strings.Contains(sec5Body, "[Prior segment summary (unverified note)]") || !strings.Contains(sec5Body, "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2") {
-		t.Fatalf("R1 #11: expected prior StateCard summary clearly labeled in Section 5:\n%s", sec5Body)
+		t.Fatalf("expected prior StateCard summary clearly labeled in Section 5:\n%s", sec5Body)
 	}
 }
 
@@ -1517,7 +1517,7 @@ func TestR1_LiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 //   "+N omitted active decisions — run h8o context decisions <taskId>" warning.
 // - A single oversized human message ("可以发布……但是绝对禁止发布到生产环境……") keeps the closing
 //   restrictive clauses + explicit "[...bytes X..Y omitted from <inputId>...]" marker!
-func TestR1_NewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.T) {
+func TestNewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.T) {
 	srv, st, _, _ := setupSubsessionHub(t)
 	ctx := context.Background()
 	srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -1593,26 +1593,26 @@ func TestR1_NewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.
 	sec3Body := wv.Rendered[sec3Start:sec4Start]
 
 	if !strings.Contains(sec2Body, "DECISION_11") {
-		t.Fatalf("R1 #13: oldest-first packing dropped newest 11th decision:\n%s", sec2Body)
+		t.Fatalf("oldest-first packing dropped newest 11th decision:\n%s", sec2Body)
 	}
 	if !strings.Contains(sec2Body, "omitted active decisions — run `h8o context decisions "+taskID+"`") {
-		t.Fatalf("R1 #13: missing explicit omitted active decisions warning:\n%s", sec2Body)
+		t.Fatalf("missing explicit omitted active decisions warning:\n%s", sec2Body)
 	}
 	if !strings.Contains(sec3Body, "禁止发布到生产环境") || !strings.Contains(sec3Body, "安全复审通过") {
-		t.Fatalf("R1 #13: oversized human turn lost closing prohibitive clause:\n%s", sec3Body)
+		t.Fatalf("oversized human turn lost closing prohibitive clause:\n%s", sec3Body)
 	}
 	if !strings.Contains(sec3Body, "[...bytes ") || !strings.Contains(sec3Body, "omitted from ") {
-		t.Fatalf("R1 #13: oversized human turn missing explicit byte-range omission marker:\n%s", sec3Body)
+		t.Fatalf("oversized human turn missing explicit byte-range omission marker:\n%s", sec3Body)
 	}
 }
 
-// R1 #14 & Cleanup E:
+// & Cleanup E:
 // - Complete /reset floor isolation across inspect, cross-adapter handover, :renew, and fold:
 //   pre-reset task.Goal, task.Title, pre-reset decisions, and pre-reset StateCard NEVER leak!
 // - Real isolated git worktree on disk -> Working View reads live branch, HEAD short SHA, and dirty files!
-func TestR1_ResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
+func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	ctx := context.Background()
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})
@@ -1732,11 +1732,11 @@ func TestR1_ResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 		"PRE_RESET_ASSISTANT_REPLY",
 	} {
 		if strings.Contains(wv.Rendered, forbidden) {
-			t.Fatalf("R1 #14: pre-reset artifact %q leaked into post-reset Working View:\n%s", forbidden, wv.Rendered)
+			t.Fatalf("pre-reset artifact %q leaked into post-reset Working View:\n%s", forbidden, wv.Rendered)
 		}
 	}
 	if !strings.Contains(wv.Rendered, "POST_RESET_FRESH_FOCUS") {
-		t.Fatalf("R1 #14: expected post-reset focus in Working View:\n%s", wv.Rendered)
+		t.Fatalf("expected post-reset focus in Working View:\n%s", wv.Rendered)
 	}
 	// Cleanup E assertions: real worktree branch, HEAD SHA prefix, and dirty file!
 	headPrefix := wantSHA
@@ -1761,7 +1761,7 @@ func TestR1_ResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	dfCodex := env.waitDispatchForTask(t, taskID, 5*time.Second)
 	for _, forbidden := range []string{"PRE_RESET_SECRET_GOAL", "PRE_RESET_SECRET_TITLE", "PRE_RESET_DECISION_SHOULD_NOT_LEAK", "PRE_RESET_STATE_CARD_PLAN"} {
 		if strings.Contains(dfCodex.Prompt, forbidden) {
-			t.Fatalf("R1 #14: pre-reset artifact %q leaked into post-reset cross-adapter handover:\n%s", forbidden, dfCodex.Prompt)
+			t.Fatalf("pre-reset artifact %q leaked into post-reset cross-adapter handover:\n%s", forbidden, dfCodex.Prompt)
 		}
 	}
 	finishAttemptWithReply(t, env, dfCodex, "prov_codex_post", "Post-reset codex done.", protocol.AttemptSucceeded)
@@ -1792,15 +1792,15 @@ func TestR1_ResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	dfRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
 	for _, forbidden := range []string{"PRE_RESET_SECRET_GOAL", "PRE_RESET_SECRET_TITLE", "PRE_RESET_DECISION_SHOULD_NOT_LEAK", "PRE_RESET_STATE_CARD_PLAN"} {
 		if strings.Contains(dfRenew.Prompt, forbidden) {
-			t.Fatalf("R1 #14: pre-reset artifact %q leaked into post-reset :renew:\n%s", forbidden, dfRenew.Prompt)
+			t.Fatalf("pre-reset artifact %q leaked into post-reset :renew:\n%s", forbidden, dfRenew.Prompt)
 		}
 	}
 }
 
-// R2 #1: Initial acp.usage emitted during session load BEFORE drv.Prompt MUST NOT ACK Hebi8 inbox items!
-func TestR2_PrePromptACPUsageDoesNotAckHebi8Inbox(t *testing.T) {
+// Initial acp.usage emitted during session load BEFORE drv.Prompt MUST NOT ACK Hebi8 inbox items!
+func TestPrePromptACPUsageDoesNotAckHebi8Inbox(t *testing.T) {
 	ctx := context.Background()
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})
@@ -1883,7 +1883,7 @@ func TestR2_PrePromptACPUsageDoesNotAckHebi8Inbox(t *testing.T) {
 	var afterUsage protocol.Hebi8InboxResponse
 	_ = json.Unmarshal(raw, &afterUsage)
 	if afterUsage.UnreadCount != 12 {
-		t.Fatalf("R2 #1: pre-prompt EventACPUsage ACKed Hebi8 inbox early! got unread=%d want=12", afterUsage.UnreadCount)
+		t.Fatalf("pre-prompt EventACPUsage ACKed Hebi8 inbox early! got unread=%d want=12", afterUsage.UnreadCount)
 	}
 
 	// Now emit real driver output (EventACPThoughtBatch) -> ONLY displayed items get ACKed!
@@ -1910,10 +1910,10 @@ func TestR2_PrePromptACPUsageDoesNotAckHebi8Inbox(t *testing.T) {
 	}
 }
 
-// R2 #2: Sending a leading slash command (/compact) after recording a new decision MUST NOT advance
+// Sending a leading slash command (/compact) after recording a new decision MUST NOT advance
 // agent_sessions.last_synced_decision_seq, so the next regular turn still receives <active_decisions>!
-func TestR2_SlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
-	env := setupWave1Env(t)
+func TestSlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})
@@ -1969,7 +1969,7 @@ func TestR2_SlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
 	}
 	dfContinue := env.waitDispatchForTask(t, taskID, 5*time.Second)
 	if !strings.Contains(dfContinue.Prompt, "<active_decisions") || !strings.Contains(dfContinue.Prompt, "MUST_APPEAR_AFTER_SLASH_COMPACT") {
-		t.Fatalf("R2 #2: /compact prematurely bumped last_synced_decision_seq and permanently dropped rule:\n%s", dfContinue.Prompt)
+		t.Fatalf("/compact prematurely bumped last_synced_decision_seq and permanently dropped rule:\n%s", dfContinue.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfContinue, "prov_slash_sync", "Continued.", protocol.AttemptSucceeded)
 }
@@ -1979,28 +1979,28 @@ func TestR2_SlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
 //   inputId, closing prohibitive clause, and explicit lookup hint instead of blindly prefix-cutting.
 // - #9: Middle corrective/prohibitive sentence followed by repetitive trailing filler MUST preserve
 //   the prohibitive clause and NEVER stitch isolated opening permissive sentence across an omitted middle!
-func TestR2_LongBoundaryLineProtectsQuoteAndMiddleCorrectiveVerbatim(t *testing.T) {
+func TestLongBoundaryLineProtectsQuoteAndMiddleCorrectiveVerbatim(t *testing.T) {
 	ctx := context.Background()
 	srv, st, _, _ := setupSubsessionHub(t)
 	srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})
 
-	// R2 #9 exact string at BOTH 100 units and 685 units!
+	// exact string at BOTH 100 units and 685 units!
 	middleCorrective := "可以发布。纠正，但是禁止发布。" + strings.Repeat("背景请查最新项目记录。", 90)
 	for _, capUnits := range []int{100, 685} {
 		trimmed := hub.TrimPreservingPolarityForTest(middleCorrective, capUnits)
 		if gotUnits := hub.EstimateContextUnits(trimmed); gotUnits > capUnits {
-			t.Fatalf("R2 #9 (%d units): exceeded cap: got %d (%q)", capUnits, gotUnits, trimmed)
+			t.Fatalf("(%d units): exceeded cap: got %d (%q)", capUnits, gotUnits, trimmed)
 		}
 		if !strings.Contains(trimmed, "禁止发布") {
-			t.Fatalf("R2 #9 (%d units): dropped middle prohibitive clause '禁止发布': %q", capUnits, trimmed)
+			t.Fatalf("(%d units): dropped middle prohibitive clause '禁止发布': %q", capUnits, trimmed)
 		}
 		if strings.Contains(trimmed, "可以发布") && !strings.Contains(trimmed, "纠正，但是禁止发布") {
-			t.Fatalf("R2 #9 (%d units): stitched isolated opening permissive sentence without correction: %q", capUnits, trimmed)
+			t.Fatalf("(%d units): stitched isolated opening permissive sentence without correction: %q", capUnits, trimmed)
 		}
 		if !strings.Contains(trimmed, "[...bytes ") {
-			t.Fatalf("R2 #9 (%d units): missing explicit byte omission marker: %q", capUnits, trimmed)
+			t.Fatalf("(%d units): missing explicit byte omission marker: %q", capUnits, trimmed)
 		}
 	}
 
@@ -2073,12 +2073,12 @@ func TestR2_LongBoundaryLineProtectsQuoteAndMiddleCorrectiveVerbatim(t *testing.
 	}
 }
 
-// R2 #8: Resumable Hebi8 turn via synchronous idle POST /api/tasks/{hebi8Id}/followup
+// Resumable Hebi8 turn via synchronous idle POST /api/tasks/{hebi8Id}/followup
 // (promptPreDecorated=true) with heavy Working View (decisions + verbatim + 1,800-unit <spine_context>)
 // PLUS 12 unread inbox items (~1,800 units decorated prefix) MUST keep FallbackFreshPrompt's total
 // prepended envelope before rawUserPrompt strictly <= 5,000 units!
-func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
-	env := setupWave1Env(t)
+func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
+	env := setupMultiProjectBus(t)
 	heavySpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
 		strings.Repeat("[note] Persistent context entry for budget stress test with detailed rationale.\n", 90) +
 		"</spine_context>"
@@ -2188,10 +2188,10 @@ func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	}
 	fbEnvelope := strings.TrimSuffix(dfH2.FallbackFreshPrompt, userMsg)
 	fbUnits := hub.EstimateContextUnits(fbEnvelope)
-	t.Logf("R2 #8 sync-idle budget check: unconstrainedWV=%d inboxPrefix=%d actualFallbackEnvelope=%d (limit=%d)",
+	t.Logf("sync-idle budget check: unconstrainedWV=%d inboxPrefix=%d actualFallbackEnvelope=%d (limit=%d)",
 		unconstrainedWV.TotalUnits, inboxPrefixUnits, fbUnits, hub.WorkingViewMaxTotalUnits)
 	if fbUnits > hub.WorkingViewMaxTotalUnits {
-		t.Fatalf("R2 #8: synchronous idle FallbackFreshPrompt envelope (including inbox prefix) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, fbUnits)
+		t.Fatalf("synchronous idle FallbackFreshPrompt envelope (including inbox prefix) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, fbUnits)
 	}
 	if !strings.Contains(dfH2.FallbackFreshPrompt, "<hebi8_participated_inbox") {
 		t.Fatalf("expected FallbackFreshPrompt to retain <hebi8_participated_inbox> within bounded <= 5,000 envelope")
@@ -2220,15 +2220,15 @@ func TestR2_FallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	}
 }
 
-// R2 #10: Complete explicit reset (FollowupModeForkNewSession) cut across all 3 sub-paths:
+// Complete explicit reset (FollowupModeForkNewSession) cut across all 3 sub-paths:
 //   - 10a: POST /api/hebi8/fold followed immediately by fork_new_session MUST NOT inject <hebi8_fold_opening>
 //     and MUST clear pending fold generation!
 //   - 10b: Idle decision recorded after Attempt 1 finished and BEFORE fork_new_session MUST NOT leak into
 //     post-reset Working View or post-reset <active_decisions> deltas!
 //   - 10c: The fork_new_session reset turn itself MUST NOT receive pre-reset <active_decisions>!
-func TestR2_ExplicitResetCutsPendingHebi8FoldIdleDecisionsAndResetTurnDelta(t *testing.T) {
+func TestExplicitResetCutsPendingHebi8FoldIdleDecisionsAndResetTurnDelta(t *testing.T) {
 	ctx := context.Background()
-	env := setupWave1Env(t)
+	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
 	})

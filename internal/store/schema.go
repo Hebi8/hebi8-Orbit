@@ -677,9 +677,9 @@ VALUES ('default', 'online', '', 0);
 `, protocol.SQLInClause(protocol.AllWorkspacePresenceStatuses))
 }
 
-// BuildWave2SchemaDDL constructs the Wave 2 DAG wakeup edges, review gates,
+// BuildOrchestrationSchemaDDL constructs the Wave 2 DAG wakeup edges, review gates,
 // multi-condition wake gates, and HMAC webhook sources tables.
-func BuildWave2SchemaDDL() string {
+func BuildOrchestrationSchemaDDL() string {
 	return `
 CREATE TABLE IF NOT EXISTS wakeup_edges (
   edge_id          TEXT PRIMARY KEY,
@@ -757,8 +757,8 @@ CREATE TABLE IF NOT EXISTS webhook_sources (
 `
 }
 
-// BuildWave3SchemaDDL constructs the Wave 3 Hebi8 implicit human-participation inbox table.
-func BuildWave3SchemaDDL() string {
+// BuildParticipationSchemaDDL constructs the Wave 3 Hebi8 implicit human-participation inbox table.
+func BuildParticipationSchemaDDL() string {
 	return `
 CREATE TABLE IF NOT EXISTS human_participated_tasks (
   task_id        TEXT PRIMARY KEY,

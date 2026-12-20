@@ -1,10 +1,7 @@
 package hub_test
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,232 +24,6 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
-
-func buildRealBusdBinary(t *testing.T) string {
-	t.Helper()
-	outPath := filepath.Join(t.TempDir(), testBusBinaryName())
-	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/h8o-busd")
-	cmd.Dir = filepath.Join("..", "..", "busd")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("failed building real h8o-busd binary: %v\n%s", err, string(out))
-	}
-	return outPath
-}
-
-func shortTestDir(t *testing.T, prefix string) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", prefix)
-	if err != nil {
-		t.Fatalf("mkdirtemp %s: %v", prefix, err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
-}
-
-type busHubTestEnv struct {
-	srv         *hub.Server
-	st          *store.Store
-	ts          *httptest.Server
-	dataDir     string
-	runnerToken string
-	runnerConn  *websocket.Conn
-	dispatches  <-chan protocol.AttemptDispatchFrame
-	maintCancel context.CancelFunc
-	maintWG     *sync.WaitGroup
-}
-
-func setupBusHubEnv(t *testing.T) *busHubTestEnv {
-	t.Helper()
-	busBin := buildRealBusdBinary(t)
-
-	ctx := context.Background()
-	tmp := shortTestDir(t, "h8obus*")
-	cfgDir := filepath.Join(tmp, "cfg")
-	dataDir := filepath.Join(tmp, "d")
-	repoPath := filepath.Join(tmp, "repo")
-	_ = os.MkdirAll(cfgDir, 0o755)
-	_ = os.MkdirAll(repoPath, 0o755)
-
-	runnerToken := "runner-secret-bus-e2e"
-	sum := sha256.Sum256([]byte(runnerToken))
-	tokenHash := "sha256:" + hex.EncodeToString(sum[:])
-
-	machinesYAML := `schemaVersion: 1
-machines:
-  hub-node:
-    displayName: "hub-node"
-    transport: local_ws
-    tokenHash: "` + tokenHash + `"
-    capabilities: [primary-dev]
-`
-	projectsYAML := `schemaVersion: 1
-projects:
-  demo-app:
-    displayName: "demo-app"
-    repoIdentity: "folder:demo-app"
-    defaultBranch: "main"
-    defaultCapability: "primary-dev"
-    defaultAdapter: "agy"
-    anchors:
-      primary-dev:
-        machine: "hub-node"
-        repoPath: "` + filepath.ToSlash(repoPath) + `"
-`
-	_ = os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o644)
-	_ = os.WriteFile(filepath.Join(cfgDir, "projects.yaml"), []byte(projectsYAML), 0o644)
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
-	cfg := protocol.DefaultHubConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.DataDir = dataDir
-	cfg.ConfigDir = cfgDir
-	cfg.DevOpen = true
-
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig:           cfg,
-		Store:               st,
-		RyugiRunner:         &fakeRyugiRunner{},
-		BusBin:              busBin,
-		MaintenanceInterval: 200 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("new server: %v", err)
-	}
-
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-
-	maintCtx, maintCancel := context.WithCancel(context.Background())
-	var maintWG sync.WaitGroup
-	srv.StartMaintenance(maintCtx, &maintWG)
-	t.Cleanup(func() {
-		maintCancel()
-		srv.Shutdown()
-		maintWG.Wait()
-	})
-
-	if !srv.BusBridge().Enabled() {
-		t.Fatal("expected Hub BusBridge to be enabled after StartMaintenance")
-	}
-
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
-	conn, dispatches := dialTestRunnerWSCaptureDispatches(t, ctx, wsURL, "hub-node", "run_bus_1", runnerToken)
-	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
-
-	return &busHubTestEnv{
-		srv:         srv,
-		st:          st,
-		ts:          ts,
-		dataDir:     dataDir,
-		runnerToken: runnerToken,
-		runnerConn:  conn,
-		dispatches:  dispatches,
-		maintCancel: maintCancel,
-		maintWG:     &maintWG,
-	}
-}
-
-func (e *busHubTestEnv) doAPI(t *testing.T, method, path string, body any, headers map[string]string) (int, []byte) {
-	t.Helper()
-	var r io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r = bytes.NewReader(b)
-	}
-	req, err := http.NewRequest(method, e.ts.URL+path, r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set("X-Orbit-Request", "1")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("%s %s failed: %v", method, path, err)
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, data
-}
-
-func (e *busHubTestEnv) doRunnerDelegate(t *testing.T, action string, body any) (int, []byte) {
-	t.Helper()
-	return e.doAPI(t, http.MethodPost, "/api/runner/delegate/"+action, body, map[string]string{
-		"X-Orbit-Machine-Id": "hub-node",
-		"Authorization":      "Bearer " + e.runnerToken,
-	})
-}
-
-func (e *busHubTestEnv) waitDispatchForTask(t *testing.T, taskID string, timeout time.Duration) protocol.AttemptDispatchFrame {
-	t.Helper()
-	deadline := time.After(timeout)
-	for {
-		select {
-		case df := <-e.dispatches:
-			if df.TaskID == taskID {
-				return df
-			}
-		case <-deadline:
-			t.Fatalf("timed out waiting for dispatch on task %s", taskID)
-		}
-	}
-}
-
-func (e *busHubTestEnv) finishAttempt(t *testing.T, df protocol.AttemptDispatchFrame, finalState protocol.AttemptState) {
-	t.Helper()
-	ctx := context.Background()
-	now := time.Now().UnixMilli()
-	sendRunnerJSON(t, ctx, e.runnerConn, protocol.AttemptOutboxBatchFrame{
-		Type:       protocol.RunnerMsgOutboxBatch,
-		AttemptID:  df.AttemptID,
-		LeaseToken: df.LeaseToken,
-		Items: []protocol.OutboxItem{
-			{
-				OutboxSeq: 1,
-				EventID:   "evt_run_" + df.AttemptID,
-				FrameType: protocol.OutboxFrameState,
-				Payload: map[string]any{
-					"state": string(protocol.AttemptRunning),
-				},
-				TS: now,
-			},
-			{
-				OutboxSeq: 2,
-				EventID:   "evt_done_" + df.AttemptID,
-				FrameType: protocol.OutboxFrameState,
-				Payload: map[string]any{
-					"state":            string(finalState),
-					"stopReason":       "end_turn",
-					"completionSource": string(protocol.CompletionPromptEndTurn),
-				},
-				TS: now + 1,
-			},
-		},
-	})
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		att, err := e.st.GetAttemptRecord(ctx, df.AttemptID)
-		if err == nil && att.State == finalState {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatalf("attempt %s did not reach state %s", df.AttemptID, finalState)
-}
 
 func TestBusIntegration_SidecarLifecycleAndStatus(t *testing.T) {
 	env := setupBusHubEnv(t)
@@ -1415,11 +1186,11 @@ func TestBusIntegration_HandoverSnapshotAndFenceRollbackRecovery(t *testing.T) {
 		t.Fatalf("schedule create before handover = %d: %s", code, string(raw))
 	}
 	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
-		"action":     "subscribe",
-		"mailbox_id": taskID,
-		"topic_id":   "webhook:handover-topic",
-		"topic_kind": "webhook",
-		"wake_mode":  "match",
+		"action":      "subscribe",
+		"mailbox_id":  taskID,
+		"topic_id":    "webhook:handover-topic",
+		"topic_kind":  "webhook",
+		"wake_mode":   "match",
 		"wake_filter": "alert",
 	}, nil)
 	if code != http.StatusOK {

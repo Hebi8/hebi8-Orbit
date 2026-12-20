@@ -2065,15 +2065,15 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		if att.State != protocol.AttemptLeased || att.RunnerInstanceID != "" {
 			return nil
 		}
-		wave2SettledVal := 0
+		settledValue := 0
 		if att.TriggerKind.IsInternalRollover() {
-			wave2SettledVal = 1
+			settledValue = 1
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE attempts
 			SET state = 'failed', error_code = ?, error_detail = ?, finished_at = ?, wave2_settled = ?
 			WHERE attempt_id = ? AND state = 'leased'
-		`, errorCode, errorDetail, now, wave2SettledVal, att.AttemptID); err != nil {
+		`, errorCode, errorDetail, now, settledValue, att.AttemptID); err != nil {
 			return err
 		}
 		if err := deleteBusWakeReceiptsForAttemptTx(ctx, tx, att.AttemptID); err != nil {
@@ -2383,15 +2383,15 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 }
 
 func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, error) {
-	wave2SettledVal := 0
+	settledValue := 0
 	if att.TriggerKind.IsInternalRollover() || att.CancelReasonKind == "steer" {
-		wave2SettledVal = 1
+		settledValue = 1
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = 'cancelled', error_code = 'CANCELLED', error_detail = ?, finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
-	`, reason, now, wave2SettledVal, att.AttemptID); err != nil {
+	`, reason, now, settledValue, att.AttemptID); err != nil {
 		return nil, err
 	}
 	if att.PromptDispatched && att.WBSessionID != "" {
@@ -2650,16 +2650,16 @@ func expireAttemptWithDispositionInTx(
 		_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead', provider_session_id = NULL WHERE wb_session_id = ?`, att.WBSessionID)
 	}
 
-	wave2SettledVal := 0
+	settledValue := 0
 	if att.TriggerKind.IsInternalRollover() {
-		wave2SettledVal = 1
+		settledValue = 1
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = ?, error_code = ?, error_detail = ?, execution_disposition = ?,
 		    finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
-	`, string(newAttState), errCode, reason, string(execDisp), nowMs, wave2SettledVal, att.AttemptID); err != nil {
+	`, string(newAttState), errCode, reason, string(execDisp), nowMs, settledValue, att.AttemptID); err != nil {
 		return err
 	}
 	att.State = newAttState

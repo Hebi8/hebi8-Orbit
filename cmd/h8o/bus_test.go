@@ -289,7 +289,7 @@ func TestBusCLI_HookCheckFailOpenAndFormats(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestWave1CLI_BusPresenceFanoutAndTasksQueue(t *testing.T) {
+func TestLI_BusPresenceFanoutAndTasksQueue(t *testing.T) {
 	var mu sync.Mutex
 	type reqRec struct {
 		Method string

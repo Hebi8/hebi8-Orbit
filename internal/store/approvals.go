@@ -765,15 +765,15 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 
 			if hasUncertain {
 				reason := "批准期间 Runner 重启，工具可能已执行，请核对现场后再决定是否重跑"
-				wave2SettledVal := 0
+				settledValue := 0
 				if att.TriggerKind.IsInternalRollover() {
-					wave2SettledVal = 1
+					settledValue = 1
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
 					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, execution_disposition = 'possibly_executed', reconciled_at = ?, finished_at = ?, wave2_settled = ?
 					WHERE attempt_id = ?
-				`, reason, now, now, wave2SettledVal, aid); err != nil {
+				`, reason, now, now, settledValue, aid); err != nil {
 					return err
 				}
 				if att.WBSessionID != "" {
@@ -832,15 +832,15 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					reason = "Runner 进程重启，该尝试尚未派发开工，已确认未启动执行"
 					inboxTitle = "Runner 重启 · 未启动执行"
 				}
-				wave2SettledVal := 0
+				settledValue := 0
 				if att.TriggerKind.IsInternalRollover() {
-					wave2SettledVal = 1
+					settledValue = 1
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
 					SET state = 'expired', error_code = ?, error_detail = ?, execution_disposition = ?, reconciled_at = ?, finished_at = ?, wave2_settled = ?
 					WHERE attempt_id = ?
-				`, errCode, reason, string(execDisp), now, now, wave2SettledVal, aid); err != nil {
+				`, errCode, reason, string(execDisp), now, now, settledValue, aid); err != nil {
 					return err
 				}
 				if execDisp == protocol.ExecutionPossiblyExecuted && att.WBSessionID != "" {

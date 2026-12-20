@@ -130,7 +130,7 @@ projects:
 		t.Fatalf("decode decUnquoted: %v (%s)", err, out.String())
 	}
 	if decUnquoted.Authority != protocol.AuthorityCandidateUnverified {
-		t.Fatalf("R1 #8: runner CLI without quote MUST downgrade to candidate_unverified, got %s", decUnquoted.Authority)
+		t.Fatalf("runner CLI without quote MUST downgrade to candidate_unverified, got %s", decUnquoted.Authority)
 	}
 
 	// 2. Inside Runner-spawned execution WITH exact CLI-displayed raw UTF-8 offsets [StartByte:EndByte] + --part + valid SHA-256:

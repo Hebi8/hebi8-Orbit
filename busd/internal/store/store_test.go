@@ -965,7 +965,7 @@ func TestConcurrentReadWriteRace(t *testing.T) {
 	}
 }
 
-func TestP1_1_StrictFIFOHeadNoUrgentJumpAndEarliestWakeAt(t *testing.T) {
+func TestStrictFIFOHeadNoUrgentJumpAndEarliestWakeAt(t *testing.T) {
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1025,7 +1025,7 @@ func TestP1_1_StrictFIFOHeadNoUrgentJumpAndEarliestWakeAt(t *testing.T) {
 	}
 }
 
-func TestP1_2_MailboxHostMigrationTransfersOpenTicketsAndInvalidatesOldLease(t *testing.T) {
+func TestMailboxHostMigrationTransfersOpenTicketsAndInvalidatesOldLease(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1073,7 +1073,7 @@ func TestP1_2_MailboxHostMigrationTransfersOpenTicketsAndInvalidatesOldLease(t *
 	}
 }
 
-func TestP1_3_LeaseSeqABAProtectionAndOwnerValidation(t *testing.T) {
+func TestLeaseSeqABAProtectionAndOwnerValidation(t *testing.T) {
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1124,7 +1124,7 @@ func TestP1_3_LeaseSeqABAProtectionAndOwnerValidation(t *testing.T) {
 	}
 }
 
-func TestP1_4_TurnEndUnreadDeductsOpenTicketMsgIDs(t *testing.T) {
+func TestTurnEndUnreadDeductsOpenTicketMsgIDs(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1164,7 +1164,7 @@ func TestP1_4_TurnEndUnreadDeductsOpenTicketMsgIDs(t *testing.T) {
 	}
 }
 
-func TestP1_5_UnifiedConsumedCleanupMixedNackAndExpiredReclaim(t *testing.T) {
+func TestUnifiedConsumedCleanupMixedNackAndExpiredReclaim(t *testing.T) {
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1235,7 +1235,7 @@ func TestP1_5_UnifiedConsumedCleanupMixedNackAndExpiredReclaim(t *testing.T) {
 	}
 }
 
-func TestP1_6_DebounceHard5000msCapOnFirstCreateAndSlide(t *testing.T) {
+func TestDebounceHard5000msCapOnFirstCreateAndSlide(t *testing.T) {
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1273,7 +1273,7 @@ func TestP1_6_DebounceHard5000msCapOnFirstCreateAndSlide(t *testing.T) {
 	}
 }
 
-func TestP1_7_CronDSTSpringForwardAndStep1Wildcard(t *testing.T) {
+func TestCronDSTSpringForwardAndStep1Wildcard(t *testing.T) {
 	// 1. America/Santiago 2026-09-06 00:00 springs forward to 01:00 (-04 -> -03).
 	santiago, err := time.LoadLocation("America/Santiago")
 	if err != nil {
@@ -1333,7 +1333,7 @@ func TestP1_7_CronDSTSpringForwardAndStep1Wildcard(t *testing.T) {
 	}
 }
 
-func TestP1_8_BuildFileURIWindowsDriveAndPOSIX(t *testing.T) {
+func TestBuildFileURIWindowsDriveAndPOSIX(t *testing.T) {
 	winBackslash := buildFileURIForSeparator(`C:\orbit\bus.db`, '\\', map[string]string{"_txlock": "immediate"}, []string{"journal_mode(WAL)"})
 	if !strings.HasPrefix(winBackslash, "file:C:/orbit/bus.db?") {
 		t.Fatalf("expected authority-less Windows file:C:/... URI (no extra leading slash), got %q", winBackslash)
@@ -1390,7 +1390,7 @@ func TestP1_8_BuildFileURIWindowsDriveAndPOSIX(t *testing.T) {
 	}
 }
 
-func TestP1_9_ByteBudgetPaginationDirectAndNews(t *testing.T) {
+func TestByteBudgetPaginationDirectAndNews(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1457,7 +1457,7 @@ func TestP1_9_ByteBudgetPaginationDirectAndNews(t *testing.T) {
 	}
 }
 
-func TestAstraR1_SuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing.T) {
+func TestSuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing.T) {
 	ctx := context.Background()
 	st, clk := openTestStore(t)
 
@@ -1696,7 +1696,7 @@ func TestAstraR1_SuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing
 	}
 }
 
-func TestWave1R2_MarkedReadIDsAndCreateIfMissingSubscription(t *testing.T) {
+func TestMarkedReadIDsAndCreateIfMissingSubscription(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 

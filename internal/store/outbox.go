@@ -936,11 +936,11 @@ func applyStateFrameTx(
 	}
 
 	var finishedAtVal any
-	setWave2Unsettled := 0
+	resetSettlement := 0
 	if isTerminal {
 		finishedAtVal = ts
 		if !isInternalRollover && !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
-			setWave2Unsettled = 1
+			resetSettlement = 1
 		}
 	}
 	var compSrcVal, errCodeVal, errDetailVal, resumeStateVal any
@@ -1034,7 +1034,7 @@ func applyStateFrameTx(
 		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END,
 		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END
 		WHERE attempt_id = ?
-	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, setWave2Unsettled, clearHebi8InboxAck, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, resetSettlement, clearHebi8InboxAck, att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState

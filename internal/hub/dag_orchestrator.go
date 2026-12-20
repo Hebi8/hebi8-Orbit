@@ -54,12 +54,12 @@ func parseReviewVerdict(reply string) (status string, detail string, ok bool) {
 	return status, detail, true
 }
 
-// orchestrateWave2OnTerminal runs all durable Wave 2 terminal-attempt orchestrations
+// settleTerminalAttempt runs all durable Wave 2 terminal-attempt orchestrations
 // (ReviewGate, pipeline edges, delegation edges, and WakeGate task:<id>=<state> facts)
 // and atomically clears attempts.wave2_settled = 1 once all SQLite state transitions complete.
-// Idempotent: invoked both asynchronously on terminal outbox commit and by RecoverPendingWave2Work
+// Idempotent: invoked both asynchronously on terminal outbox commit and by RecoverPendingOrchestration
 // across restarts so a crash between terminal DB commit and Wave 2 orchestration never loses events.
-func (s *Server) orchestrateWave2OnTerminal(ctx context.Context, tev terminalAttemptEvent) {
+func (s *Server) settleTerminalAttempt(ctx context.Context, tev terminalAttemptEvent) {
 	if strings.TrimSpace(tev.TaskID) == "" {
 		return
 	}
@@ -69,7 +69,7 @@ func (s *Server) orchestrateWave2OnTerminal(ctx context.Context, tev terminalAtt
 			return
 		}
 		if isCont {
-			_ = s.store.MarkAttemptWave2Settled(ctx, tev.AttemptID)
+			_ = s.store.MarkAttemptOrchestrationSettled(ctx, tev.AttemptID)
 			return
 		}
 	}
@@ -89,8 +89,8 @@ func (s *Server) orchestrateWave2OnTerminal(ctx context.Context, tev terminalAtt
 		ok = false
 	}
 	if ok && ctx.Err() == nil && strings.TrimSpace(tev.AttemptID) != "" {
-		if err := s.store.MarkAttemptWave2Settled(ctx, tev.AttemptID); err != nil {
-			log.Printf("hub dag: MarkAttemptWave2Settled(%s) failed: %v", tev.AttemptID, err)
+		if err := s.store.MarkAttemptOrchestrationSettled(ctx, tev.AttemptID); err != nil {
+			log.Printf("hub dag: MarkAttemptOrchestrationSettled(%s) failed: %v", tev.AttemptID, err)
 		} else {
 			s.retryUndeliveredDelegationEdges(ctx)
 			s.triggerChildNotificationDrainAsync()
@@ -818,12 +818,12 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 		"delegated_task_id":         fromTask.TaskID,
 	}
 	if termState == protocol.AttemptSucceeded {
-		gateID, sup, waitWave2, sErr := s.store.InspectSingleReturnMilestoneGate(ctx, fromTask.TaskID, toTask.TaskID, attID)
+		gateID, sup, waitForSettlement, sErr := s.store.InspectSingleReturnMilestoneGate(ctx, fromTask.TaskID, toTask.TaskID, attID)
 		if sErr != nil {
 			log.Printf("hub dag: inspect milestone gate for delegation %s -> %s failed: %v", fromTask.TaskID, toTask.TaskID, sErr)
 			return
 		}
-		if waitWave2 {
+		if waitForSettlement {
 			return
 		}
 		if sup {
@@ -856,14 +856,14 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 	_ = s.store.MarkWakeupEdgeBusDelivered(ctx, edge.EdgeID)
 }
 
-// RecoverPendingWave2Work runs startup and periodic maintenance recovery for:
+// RecoverPendingOrchestration runs startup and periodic maintenance recovery for:
 // 0. Terminal non-rollover attempts whose Wave 2 orchestration has not settled (wave2_settled = 0)
 // 1. Active pipeline edges whose predecessor already reached terminal state (advance or cascade-cancel)
 // 2. Review gates whose next reviewer/worker attempt was interrupted before creation (pending_step != '')
 // 3. Fired top-level delegation edges whose busd delivery failed or was interrupted (bus_delivered = 0)
 // 4. Triggered WakeGates whose busd delivery failed or was interrupted (bus_delivered = 0)
-func (s *Server) RecoverPendingWave2Work(ctx context.Context) {
-	s.recoverUnsettledWave2Attempts(ctx)
+func (s *Server) RecoverPendingOrchestration(ctx context.Context) {
+	s.recoverUnsettledAttempts(ctx)
 	s.recoverPendingPipelineEdges(ctx)
 	s.recoverPendingReviewGates(ctx)
 	s.retryUndeliveredDelegationEdges(ctx)
@@ -871,11 +871,11 @@ func (s *Server) RecoverPendingWave2Work(ctx context.Context) {
 	s.reconcilePendingTaskReactions(ctx)
 }
 
-func (s *Server) recoverUnsettledWave2Attempts(ctx context.Context) {
-	unsettled, err := s.store.ListUnsettledWave2Attempts(ctx)
+func (s *Server) recoverUnsettledAttempts(ctx context.Context) {
+	unsettled, err := s.store.ListUnsettledAttempts(ctx)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
-			log.Printf("hub dag: ListUnsettledWave2Attempts failed: %v", err)
+			log.Printf("hub dag: ListUnsettledAttempts failed: %v", err)
 		}
 		return
 	}
@@ -883,7 +883,7 @@ func (s *Server) recoverUnsettledWave2Attempts(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.orchestrateWave2OnTerminal(ctx, terminalAttemptEvent{
+		s.settleTerminalAttempt(ctx, terminalAttemptEvent{
 			TaskID:    u.TaskID,
 			AttemptID: u.AttemptID,
 			State:     u.State,

@@ -141,7 +141,7 @@ func (s *Server) notifyChildTaskProgressAsync(events []protocol.EventRecord) {
 		}
 
 		for _, tev := range terminalEvents {
-			s.orchestrateWave2OnTerminal(ctx, tev)
+			s.settleTerminalAttempt(ctx, tev)
 		}
 
 		if len(hebi8MirrorEvents) > 0 {
@@ -334,12 +334,12 @@ func (s *Server) deliverOneChildNotification(
 		singleKey := "child_receipt:" + item.ChildAttemptID
 		if rcPre, rcErr := s.store.GetAttemptChildResultContext(ctx, item.ChildTaskID, item.ChildAttemptID); rcErr == nil {
 			if rcPre.AttemptState == protocol.AttemptSucceeded && !strings.EqualFold(strings.TrimSpace(rcPre.ReviewGateState), "escalated") {
-				_, sup, waitWave2, gErr := s.store.InspectSingleReturnMilestoneGate(ctx, item.ChildTaskID, item.ParentTaskID, item.ChildAttemptID)
+				_, sup, waitForSettlement, gErr := s.store.InspectSingleReturnMilestoneGate(ctx, item.ChildTaskID, item.ParentTaskID, item.ChildAttemptID)
 				if gErr != nil {
 					_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, gErr.Error(), nowMs)
 					return childNotifDeferredError
 				}
-				if waitWave2 {
+				if waitForSettlement {
 					return childNotifHeld
 				}
 				if sup {
@@ -402,14 +402,14 @@ func (s *Server) deliverSingleChildNotification(
 		suppress = true
 		gateID, _, _, _ = s.store.InspectSingleReturnMilestoneGate(ctx, item.ChildTaskID, item.ParentTaskID, item.ChildAttemptID)
 	} else if lockedSingleKey == "" && resCtx.AttemptState == protocol.AttemptSucceeded && !strings.EqualFold(strings.TrimSpace(resCtx.ReviewGateState), "escalated") {
-		var waitWave2 bool
+		var waitForSettlement bool
 		var sErr error
-		gateID, suppress, waitWave2, sErr = s.store.InspectSingleReturnMilestoneGate(ctx, item.ChildTaskID, item.ParentTaskID, item.ChildAttemptID)
+		gateID, suppress, waitForSettlement, sErr = s.store.InspectSingleReturnMilestoneGate(ctx, item.ChildTaskID, item.ParentTaskID, item.ChildAttemptID)
 		if sErr != nil {
 			_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, sErr.Error(), nowMs)
 			return childNotifDeferredError
 		}
-		if waitWave2 {
+		if waitForSettlement {
 			return childNotifHeld
 		}
 	}

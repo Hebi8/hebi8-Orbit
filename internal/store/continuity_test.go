@@ -800,8 +800,8 @@ func TestWorkerTiering_AnnotationAndModelSwitchAtomicPromotion(t *testing.T) {
 	}
 }
 
-// R1 #7: All 3 reproduced mixed-input splitting edge cases.
-func TestR1_MixedInputSplittingEdgeCases(t *testing.T) {
+// All 3 reproduced mixed-input splitting edge cases.
+func TestMixedInputSplittingEdgeCases(t *testing.T) {
 	t.Run("system delta header without blank line preserves following human line", func(t *testing.T) {
 		raw := "[System Delta]\n保留入口。"
 		parts, hasHuman := SplitContextInputParts("inp_r1_7a", raw, protocol.InputProvenanceHumanDirect, protocol.ActorHuman)
@@ -886,9 +886,9 @@ func TestR1_MixedInputSplittingEdgeCases(t *testing.T) {
 	})
 }
 
-// R1 #4: Unconsumed queued inputs (attempt_no == 0) MUST NOT appear in Working View verbatim queries
+// Unconsumed queued inputs (attempt_no == 0) MUST NOT appear in Working View verbatim queries
 // and MUST NOT back confirmed_human quotes while still mutable in task_pending_inputs.
-func TestR1_UnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
+func TestUnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -970,7 +970,7 @@ func TestR1_UnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
 	}
 	for _, sl := range slices {
 		if strings.Contains(sl.Text, "Queued B future turn") {
-			t.Fatalf("R1 #4: unconsumed queued item B leaked into Working View verbatim slices: %+v", slices)
+			t.Fatalf("unconsumed queued item B leaked into Working View verbatim slices: %+v", slices)
 		}
 	}
 	if len(slices) != 1 || slices[0].Text != "Initial goal Turn 1" {
@@ -978,8 +978,8 @@ func TestR1_UnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
 	}
 }
 
-// R1 #6: Pre-upgrade legacy provenance fallback & real delegated_by_attempt_id column.
-func TestR1_PreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
+// Pre-upgrade legacy provenance fallback & real delegated_by_attempt_id column.
+func TestPreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1021,14 +1021,14 @@ func TestR1_PreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
 		t.Fatalf("GetTaskContinuityState: %v", err)
 	}
 	if cont.Tier != protocol.ContinuityTierWorker || cont.OriginActorKind == protocol.ActorHuman || cont.OriginProvenance != protocol.InputProvenanceScheduleTrigger {
-		t.Fatalf("R1 #6: legacy bus:spawn:schedule task must recover as worker/schedule_trigger, got %+v", cont)
+		t.Fatalf("legacy bus:spawn:schedule task must recover as worker/schedule_trigger, got %+v", cont)
 	}
 	slices, err := st.ListTaskVerifiedHumanSlices(ctx, taskID, "", 0, 0, 10)
 	if err != nil {
 		t.Fatalf("ListTaskVerifiedHumanSlices: %v", err)
 	}
 	if len(slices) != 0 {
-		t.Fatalf("R1 #6: legacy bus:spawn:schedule task MUST NOT leak into verified human slices, got %+v", slices)
+		t.Fatalf("legacy bus:spawn:schedule task MUST NOT leak into verified human slices, got %+v", slices)
 	}
 
 	// Also simulate a legacy delegated task with delegated_by_attempt_id set and no task_context_inputs.
@@ -1078,7 +1078,7 @@ func TestR1_PreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
 // - Unified raw UTF-8 quote coordinates with --part & strict quote.ref enforcement
 // - Sibling ruleId over-revocation blocked & out-of-order effectiveFrom ordering
 // - Per-runtime-instance peak usage tracking (fresh session does NOT false-trigger compact_detected)
-func TestR1_OutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T) {
+func TestOutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T) {
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1137,7 +1137,7 @@ func TestR1_OutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testin
 		},
 	})
 	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("R1 #9: mismatched quote.ref MUST return ErrForbidden, got %v", err)
+		t.Fatalf("mismatched quote.ref MUST return ErrForbidden, got %v", err)
 	}
 
 	// #9b: Passing raw UTF-8 offsets [StartByte, EndByte) TOGETHER with PartID MUST succeed and store raw offsets!
@@ -1161,7 +1161,7 @@ func TestR1_OutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testin
 		},
 	})
 	if err != nil {
-		t.Fatalf("R1 #9: raw offsets with PartID failed: %v", err)
+		t.Fatalf("raw offsets with PartID failed: %v", err)
 	}
 	if d1.Authority != protocol.AuthorityConfirmedHuman || d1.Quote == nil ||
 		d1.Quote.RangeBytes[0] != humanPt.StartByte || d1.Quote.RangeBytes[1] != humanPt.EndByte {
@@ -1213,7 +1213,7 @@ func TestR1_OutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testin
 		}
 	}
 	if !foundD1 {
-		t.Fatalf("R1 #8: unquoted outbox release dropped confirmed decision %s! active=%+v history=%+v", d1.ID, decAfterOutbox.ActiveDecisions, decAfterOutbox.History)
+		t.Fatalf("unquoted outbox release dropped confirmed decision %s! active=%+v history=%+v", d1.ID, decAfterOutbox.ActiveDecisions, decAfterOutbox.History)
 	}
 
 	// #10a: Under nav/mobile, ruleId="layout" listing replaces:[d1.ID] MUST NOT revoke sibling ruleId="review"!
@@ -1333,12 +1333,12 @@ func TestR1_OutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testin
 	}
 }
 
-// R2 #3 & #4:
+// & #4:
 // - Updating a queued pending input via payload["prompt"] (with body == "") MUST sync BOTH
 //   task_pending_inputs.body AND task_context_inputs.raw_body.
 // - When PA or an agent edits a human-queued pending input, provenance MUST be recomputed from
 //   the editor (stripping human_direct / trusted=true) both while queued and after dispatch!
-func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
+func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1364,13 +1364,13 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 		t.Fatalf("EnqueuePendingInputWithActor: %v", err)
 	}
 
-	// R2 #3: Human updates ONLY payload["prompt"] (body == "") -> body & task_context_inputs MUST sync!
+	// Human updates ONLY payload["prompt"] (body == "") -> body & task_context_inputs MUST sync!
 	updated, _, err := st.UpdatePendingInputWithActor(ctx, taskID, pi.InputID, "", map[string]any{"prompt": "new text via payload"}, protocol.ActorHuman, "human")
 	if err != nil {
 		t.Fatalf("UpdatePendingInputWithActor payload.prompt: %v", err)
 	}
 	if updated.Body != "new text via payload" || updated.Payload["prompt"] != "new text via payload" {
-		t.Fatalf("R2 #3: expected synced body and payload.prompt, got body=%q payload=%+v", updated.Body, updated.Payload)
+		t.Fatalf("expected synced body and payload.prompt, got body=%q payload=%+v", updated.Body, updated.Payload)
 	}
 	inputs, err := st.ListTaskContextInputs(ctx, taskID, 10)
 	if err != nil {
@@ -1380,7 +1380,7 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 	for _, inp := range inputs {
 		if inp.InputID == pi.InputID {
 			if inp.RawBody != "new text via payload" || !inp.HasVerifiedHuman {
-				t.Fatalf("R2 #3: task_context_inputs not synced on payload.prompt edit: %+v", inp)
+				t.Fatalf("task_context_inputs not synced on payload.prompt edit: %+v", inp)
 			}
 			foundSynced = true
 		}
@@ -1389,13 +1389,13 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 		t.Fatalf("expected pending input %s in task_context_inputs", pi.InputID)
 	}
 
-	// R2 #4: PA edits that previously-human queued item -> MUST overwrite provenance & strip trusted=true!
+	// PA edits that previously-human queued item -> MUST overwrite provenance & strip trusted=true!
 	paEdited, _, err := st.UpdatePendingInputWithActor(ctx, taskID, pi.InputID, "", map[string]any{"prompt": "PA overwritten text"}, protocol.ActorPA, "hebi8-pa")
 	if err != nil {
 		t.Fatalf("PA UpdatePendingInputWithActor: %v", err)
 	}
 	if paEdited.Source == protocol.PendingSourceHuman {
-		t.Fatalf("R2 #4: PA edit kept human source: %+v", paEdited)
+		t.Fatalf("PA edit kept human source: %+v", paEdited)
 	}
 	inputsAfterPA, err := st.ListTaskContextInputs(ctx, taskID, 10)
 	if err != nil {
@@ -1404,11 +1404,11 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 	for _, inp := range inputsAfterPA {
 		if inp.InputID == pi.InputID {
 			if inp.ActorKind != protocol.ActorPA || inp.Provenance == protocol.InputProvenanceHumanDirect || inp.HasVerifiedHuman {
-				t.Fatalf("R2 #4: PA edit retained human_direct / trusted=true: %+v", inp)
+				t.Fatalf("PA edit retained human_direct / trusted=true: %+v", inp)
 			}
 			for _, pt := range inp.Parts {
 				if pt.Trusted || pt.Kind == protocol.InputPartHuman {
-					t.Fatalf("R2 #4: PA-edited part must not be trusted human: %+v", pt)
+					t.Fatalf("PA-edited part must not be trusted human: %+v", pt)
 				}
 			}
 		}
@@ -1455,7 +1455,7 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 		},
 	})
 	if !errors.Is(err, ErrForbidden) {
-		t.Fatalf("R2 #4: quoting PA-edited input MUST return ErrForbidden, got %v", err)
+		t.Fatalf("quoting PA-edited input MUST return ErrForbidden, got %v", err)
 	}
 	slices, err := st.ListTaskVerifiedHumanSlices(ctx, taskID, "", 0, 10, 20)
 	if err != nil {
@@ -1463,7 +1463,7 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 	}
 	for _, sl := range slices {
 		if strings.Contains(sl.Text, "PA overwritten text") {
-			t.Fatalf("R2 #4: PA-edited text leaked into verified human slices: %+v", slices)
+			t.Fatalf("PA-edited text leaked into verified human slices: %+v", slices)
 		}
 	}
 }
@@ -1473,7 +1473,7 @@ func TestR2_PendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T)
 // - #6a: Empty quote.ref when req.Quote != nil MUST be rejected with ErrForbidden even if req.InputID is set.
 // - #7a: Input-bound decision MUST NOT claim a different EffectiveFrom (e.g. u10 while quoting u09).
 // - #7b: Standalone ResolveContextDecisions MUST use strictly transitive ordering (no cycle on [Au10, B, Au09]).
-func TestR2_LateOutboxDecisionBypassQuoteRefRequiredAndEffectiveFromTransitivity(t *testing.T) {
+func TestLateOutboxDecisionBypassQuoteRefRequiredAndEffectiveFromTransitivity(t *testing.T) {
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1596,11 +1596,11 @@ func TestR2_LateOutboxDecisionBypassQuoteRefRequiredAndEffectiveFromTransitivity
 		}
 	}
 	if !stillActive {
-		t.Fatalf("R2 #5: late_history outbox context.decision revoked confirmed rule %s! active=%+v history=%+v", dKeep.ID, decAfterLate.ActiveDecisions, decAfterLate.History)
+		t.Fatalf("late_history outbox context.decision revoked confirmed rule %s! active=%+v history=%+v", dKeep.ID, decAfterLate.ActiveDecisions, decAfterLate.History)
 	}
 	for _, h := range decAfterLate.History {
 		if h.ID == "evt_r2_late_forged_release" && h.Authority != protocol.AuthorityCandidateUnverified {
-			t.Fatalf("R2 #5: late outbox decision must be candidate_unverified, got %s", h.Authority)
+			t.Fatalf("late outbox decision must be candidate_unverified, got %s", h.Authority)
 		}
 	}
 

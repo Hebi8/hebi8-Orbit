@@ -169,7 +169,7 @@ machines:
 	}
 }
 
-func TestPhase4_SchedulerPromptByRole(t *testing.T) {
+func TestSchedulerPromptByRole(t *testing.T) {
 	// 1. Top-level normal project session keeps orbit_spawn_child delegation instructions
 	topPrompt := buildOrbitSystemPromptAppend("tsk_top", "demo-app", "att_1", false, "", "", "")
 	if !strings.Contains(topPrompt, "orbit_spawn_child") {
@@ -226,7 +226,7 @@ func initInternalGitRepo(t *testing.T, dir, originURL string) {
 	}
 }
 
-func TestPhase4_RebindLocationDispatchFrameMatchesPrepareWorktree(t *testing.T) {
+func TestRebindLocationDispatchFrameMatchesPrepareWorktree(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	workRoot := filepath.Join(tmp, "work")

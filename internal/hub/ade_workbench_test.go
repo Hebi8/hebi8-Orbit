@@ -14,7 +14,7 @@ import (
 )
 
 func TestTaskAnchorWriteAPIs(t *testing.T) {
-	_, db, ts := setupPhase1Hub(t, t.TempDir())
+	_, db, ts := setupProjectHub(t, t.TempDir())
 	create := ts.URL + "/api/projects/_scratch/tasks"
 	request := protocol.CreateTaskRequest{
 		Goal: "Attach sources", Adapter: protocol.AdapterManual,

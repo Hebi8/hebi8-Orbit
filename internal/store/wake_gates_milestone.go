@@ -54,11 +54,11 @@ func (s *Store) ShouldSuppressSingleReturnByWakeGate(ctx context.Context, source
 //   - Pre-arm attempts whose Wave 2 terminal fact already settled before the gate existed are NEVER suppressed.
 //   - Post-trigger followup attempts after the gate fired are NEVER suppressed.
 //   - If an armed milestone gate watches task:<sourceTaskID>=succeeded while attemptID still has
-//     wave2_settled = 0, waitWave2Settle is returned true so child delivery waits until fact evaluation settles.
+//     wave2_settled = 0, waitForSettlement is returned true so child delivery waits until fact evaluation settles.
 func (s *Store) InspectSingleReturnMilestoneGate(
 	ctx context.Context,
 	sourceTaskID, targetTaskID, attemptID string,
-) (gateID string, suppress bool, waitWave2Settle bool, err error) {
+) (gateID string, suppress bool, waitForSettlement bool, err error) {
 	sourceTaskID = strings.TrimSpace(sourceTaskID)
 	targetTaskID = strings.TrimSpace(targetTaskID)
 	attemptID = strings.TrimSpace(attemptID)
@@ -72,13 +72,13 @@ func (s *Store) InspectSingleReturnMilestoneGate(
 	err = s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var curAttemptNo int
 		var curFinishedAt int64
-		curWave2Settled := 1
+		orchestrationSettled := 1
 		if attemptID != "" {
 			_ = tx.QueryRowContext(ctx, `
 				SELECT attempt_no, COALESCE(finished_at, 0), COALESCE(wave2_settled, 1)
 				FROM attempts
 				WHERE attempt_id = ? AND task_id = ?
-			`, attemptID, sourceTaskID).Scan(&curAttemptNo, &curFinishedAt, &curWave2Settled)
+			`, attemptID, sourceTaskID).Scan(&curAttemptNo, &curFinishedAt, &orchestrationSettled)
 		}
 
 		rows, qErr := tx.QueryContext(ctx, `
@@ -156,11 +156,11 @@ func (s *Store) InspectSingleReturnMilestoneGate(
 					suppress = true
 					return nil
 				}
-				if hasTaskFact && curWave2Settled == 0 {
+				if hasTaskFact && orchestrationSettled == 0 {
 					// Terminal Wave 2 fact for attemptID has not yet run signalWakeGateFactTx;
 					// hold briefly so coverage is recorded deterministically before deciding.
 					gateID = c.gateID
-					waitWave2Settle = true
+					waitForSettlement = true
 					return nil
 				}
 				if !hasTaskFact && hasReviewFact {
@@ -203,5 +203,5 @@ func (s *Store) InspectSingleReturnMilestoneGate(
 		}
 		return nil
 	})
-	return gateID, suppress, waitWave2Settle, err
+	return gateID, suppress, waitForSettlement, err
 }

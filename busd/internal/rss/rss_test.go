@@ -261,7 +261,7 @@ func TestPollerConditional304WakeMatchAndLimits(t *testing.T) {
 	}
 }
 
-func TestP2_1_RSSFeedURLChangeResetsCacheAndDiscardsStaleWriteback(t *testing.T) {
+func TestRSSFeedURLChangeResetsCacheAndDiscardsStaleWriteback(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bus.db"))
 	if err != nil {

@@ -375,7 +375,7 @@ func TestCLIHebi8MainErrorDoesNotFallbackAndPassesMachine(t *testing.T) {
 	}
 }
 
-func TestCLIWave2_TasksWatchChildReviewGateAndBusGatesWebhooks(t *testing.T) {
+func TestCLITasksWatchChildReviewGateAndBusGatesWebhooks(t *testing.T) {
 	ctx := context.Background()
 	var gotTask protocol.CreateTaskRequest
 	var gotChild protocol.CreateChildTaskRequest
