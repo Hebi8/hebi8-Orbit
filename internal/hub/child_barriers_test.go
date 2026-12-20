@@ -71,7 +71,7 @@ func TestFanInBarrierMergeAndFailureShortCircuit(t *testing.T) {
 	}
 	for _, forbidden := range []string{"RESULT_SHARD_1", "RESULT_SHARD_2", "RESULT_SHARD_3"} {
 		if strings.Contains(dfP2.Prompt, forbidden) {
-			t.Fatalf("Wave 3C-2 forbids auto-injecting child summary %q into wakeup prompt, got:\n%s", forbidden, dfP2.Prompt)
+			t.Fatalf("unexpected inline child summary %q into wakeup prompt, got:\n%s", forbidden, dfP2.Prompt)
 		}
 	}
 	finishAttemptWithReply(t, env, dfP2, "prov_p_1", "merged all 3", protocol.AttemptSucceeded)
@@ -110,7 +110,7 @@ func TestFanInBarrierMergeAndFailureShortCircuit(t *testing.T) {
 	}
 	for _, forbidden := range []string{"F1_OK", "F2_BOOM"} {
 		if strings.Contains(dfP3.Prompt, forbidden) {
-			t.Fatalf("Wave 3C-2 forbids auto-injecting child summary %q into wakeup prompt, got:\n%s", forbidden, dfP3.Prompt)
+			t.Fatalf("unexpected inline child summary %q into wakeup prompt, got:\n%s", forbidden, dfP3.Prompt)
 		}
 	}
 	finishAttemptWithReply(t, env, dfP3, "prov_p_1", "handled short-circuit", protocol.AttemptSucceeded)

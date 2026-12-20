@@ -82,7 +82,7 @@ test('formatRolloverLabel and formatRolloverTokens produce exact Orbit v4 divide
   });
 });
 
-test('P1 #10: resolveSessionRolloverDividers preserves historical rolloverRuns past 500-event cap and merges live events', () => {
+test('resolveSessionRolloverDividers preserves historical rolloverRuns past 500-event cap and merges live events', () => {
   const historicalRuns: SessionRolloverRunView[] = [
     {
       runId: 'rov_old_1',
@@ -129,7 +129,7 @@ test('P1 #10: resolveSessionRolloverDividers preserves historical rolloverRuns p
   assert.equal(items[1].lastSeq, 612);
 });
 
-test('P1 #11: shouldHideRolloverCommand hides /rollover on standalone, _pa, ssh_deploy, manual, and archived sessions', () => {
+test('shouldHideRolloverCommand hides /rollover on standalone, _pa, ssh_deploy, manual, and archived sessions', () => {
   assert.equal(shouldHideRolloverCommand({ standalone: true }), true);
   assert.equal(shouldHideRolloverCommand({ isPA: true, projectId: '_pa', preferredAdapter: 'agy' }), true);
   assert.equal(shouldHideRolloverCommand({ projectId: 'demo', preferredAdapter: 'ssh_deploy' }), true);

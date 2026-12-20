@@ -244,7 +244,7 @@ func TestMilestoneBacklogBeforeArmingAndBusDeferral(t *testing.T) {
 	env.finishAttempt(t, dfParent, protocol.AttemptNeedsVerification)
 	waitAttemptTerminalLocal(t, env.st, dfParent.AttemptID)
 
-	// ChildPre finishes and settles Wave 2 terminal facts BEFORE any milestone gate exists,
+	// ChildPre finishes and settles terminal facts BEFORE any milestone gate exists,
 	// while its child_parent_notifications row stays status='pending' awaiting parent verification!
 	env.finishAttempt(t, dfChildPre, protocol.AttemptSucceeded)
 	waitForCondition(t, 5*time.Second, "pre-arm child wave2_settled=1 and pending notification", func() bool {
@@ -524,7 +524,7 @@ func TestMilestoneArmedMidReviewDoesNotCaptureEarlierWork(t *testing.T) {
 		},
 	})
 	var reviewerTaskID string
-	waitForCondition(t, 5*time.Second, "worker wave2 settled and reviewer spawned", func() bool {
+	waitForCondition(t, 5*time.Second, "worker completion settled and reviewer spawned", func() bool {
 		var settled int
 		_ = env.st.ReadDB().QueryRowContext(ctx, `SELECT wave2_settled FROM attempts WHERE attempt_id = ?`, dfRevChild.AttemptID).Scan(&settled)
 		g, ok, _ := env.st.GetReviewGateByWorker(ctx, revChildID)

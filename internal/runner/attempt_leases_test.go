@@ -94,7 +94,7 @@ func setupLeaseEnv(t *testing.T, hbInterval, leaseTTL, maintInterval time.Durati
 	runGit("add", ".")
 	runGit("commit", "-m", "initial")
 
-	hubToken := "runner-token-wave3c-lease"
+	hubToken := "runner-token-lease"
 	sum := sha256.Sum256([]byte(hubToken))
 	hubTokenHash := "sha256:" + hex.EncodeToString(sum[:])
 

@@ -23,7 +23,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func TestV3ProjectCompositionSettingsSuggestionsAndFolderPromote(t *testing.T) {
+func TestProjectCompositionSettingsSuggestionsAndFolderPromotion(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "cfg")
@@ -299,7 +299,7 @@ machines:
 	}
 }
 
-func TestV4ProjectPartPatchEmptyPartWorkerAllowedRootsAndDirs(t *testing.T) {
+func TestProjectPartPatchEmptyPartAndWorkerAllowedDirectories(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "cfg")

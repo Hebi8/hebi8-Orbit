@@ -19,15 +19,15 @@ import (
 
 // TestHandoverFullTableLosslessAndRecovery verifies end-to-end handover.Bundle ->
 // handover.Extract -> handover.Configure -> fresh store.Open + hub.NewServer + StartMaintenance
-// preserves 100% of Wave 1-3 orbit.db tables (workspace_presence, wakeup_edges, task_review_gates,
+// preserves the collaboration tables in orbit.db (workspace_presence, wakeup_edges, task_review_gates,
 // wake_gates, webhook_sources, human_participated_tasks) AND busd/bus.db (no_wake, schedules,
-// subscriptions), and automatically recovers pending Wave 2 work on the target Hub.
+// subscriptions), and automatically recovers pending collaboration work on the target Hub.
 func TestHandoverFullTableLosslessAndRecovery(t *testing.T) {
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
-	// Pause source maintenance so we can deterministically seed pending Wave 2 recovery state before handover.
+	// Pause source maintenance so we can deterministically seed pending collaboration recovery state before handover.
 	env.maintCancel()
 	env.maintWG.Wait()
 
@@ -192,7 +192,7 @@ func TestHandoverFullTableLosslessAndRecovery(t *testing.T) {
 	}
 	defer dstStore.Close()
 
-	// Verify ALL 6 Wave 1-3 orbit.db tables survived 100% losslessly!
+	// Check all six collaboration tables after handover.
 	pres, err := dstStore.GetWorkspacePresence(ctx)
 	if err != nil || pres.Status != protocol.WorkspacePresenceSleeping || pres.Note != "night quiet window" {
 		t.Fatalf("workspace_presence not preserved: %+v err=%v", pres, err)

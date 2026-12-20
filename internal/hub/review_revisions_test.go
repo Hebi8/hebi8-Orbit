@@ -12,11 +12,11 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-// TestReviewGateRound2NotHijackedByInFlightHumanFollowup verifies that when a
+// TestHumanFollowupCannotSettlePendingReviewRevision verifies that when a
 // Reviewer rejects Round 1 while Worker is busy running an unrelated in-flight human followup,
 // finishing that old human followup does NOT prematurely trigger Round 2 review; Round 2 starts
 // only after the queued revision input actually executes and finishes.
-func TestReviewGateRound2NotHijackedByInFlightHumanFollowup(t *testing.T) {
+func TestHumanFollowupCannotSettlePendingReviewRevision(t *testing.T) {
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -479,4 +479,122 @@ func TestReviewGateRevisingIdentityOnFailureAndSteer(t *testing.T) {
 		d2, dErr := env.st.GetTask(ctx, down2.Task.TaskID)
 		return ok && g.State == "escalated" && dErr == nil && d2.State == protocol.TaskStateCancelled
 	})
+}
+
+func TestWithdrawRevisionEscalatesReviewAndCancelsDownstream(t *testing.T) {
+	env := setupMultiProjectBus(t)
+	col := newDispatchCollector(env)
+	ctx := t.Context()
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Review parent",
+		Goal:    "Parent waiting on reviewed worker",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfParent := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Worker W",
+		"goal":            "Implement feature",
+		"adapter":         "agy",
+		"role":            "worker",
+		"settlePolicy":    "immediate",
+		"reviewGate": map[string]any{
+			"adapter":   "agy",
+			"rubric":    "Focus on real bugs only",
+			"maxRounds": 2,
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn worker W = %d: %s", code, string(raw))
+	}
+	var worker protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &worker)
+	dfW1 := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+
+	// Downstream pipeline task D waiting on W
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Downstream D",
+		"goal":            "Run after W",
+		"adapter":         "agy",
+		"afterTaskId":     worker.Task.TaskID,
+		"settlePolicy":    "immediate",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn downstream D = %d: %s", code, string(raw))
+	}
+	var downstream protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &downstream)
+
+	// Finish parent so it is idle and ready to receive escalated wakeup
+	finishAttemptWithReply(t, env, dfParent, "prov_r2_p1", "waiting", protocol.AttemptSucceeded)
+
+	// Finish W round 1 -> Reviewer R spawns
+	finishAttemptWithReply(t, env, dfW1, "prov_r2_w1", "round 1 impl", protocol.AttemptSucceeded)
+	var reviewerTaskID string
+	waitForCondition(t, 5*time.Second, "reviewer task spawned", func() bool {
+		g, ok, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		if err == nil && ok && g.ReviewerTaskID != "" {
+			reviewerTaskID = g.ReviewerTaskID
+			return true
+		}
+		return false
+	})
+	dfRev1 := col.waitTask(t, reviewerTaskID, 5*time.Second)
+
+	// Human starts an active followup turn on Worker W BEFORE Reviewer requests changes,
+	// so Reviewer's revision instruction lands in W's pending queue (revise_input_id != '').
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+worker.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Human check while reviewer runs",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("human followup on W = %d: %s", code, string(raw))
+	}
+	dfWHuman := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+	sendAttemptRunningOnly(t, env, dfWHuman, 1)
+
+	// Reviewer requests changes -> queues revision input on busy W!
+	finishAttemptWithReply(t, env, dfRev1, "prov_r2_rev1", "Fix edge case\n<review_verdict status=\"changes_requested\">Fix edge case</review_verdict>", protocol.AttemptSucceeded)
+	var reviseInputID string
+	waitForCondition(t, 5*time.Second, "revision input queued", func() bool {
+		g, ok, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+		if err == nil && ok && g.State == "revising" && g.ReviseInputID != "" {
+			reviseInputID = g.ReviseInputID
+			return true
+		}
+		return false
+	})
+
+	// User withdraws that queued revision input via DELETE /api/tasks/{id}/queue/{inputId}
+	code, raw = env.doAPI(t, http.MethodDelete, "/api/tasks/"+worker.Task.TaskID+"/queue/"+reviseInputID, nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete queued revision input = %d: %s", code, string(raw))
+	}
+
+	// Review gate MUST immediately transition to 'escalated', downstream D MUST become 'cancelled',
+	// and idle Parent MUST receive the unlocked child_result wakeup!
+	gAfter, ok, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+	if err != nil || !ok || gAfter.State != "escalated" {
+		t.Fatalf("expected review gate escalated after withdrawing revise_input_id, got %+v (ok=%v err=%v)", gAfter, ok, err)
+	}
+	dTask, err := env.st.GetTask(ctx, downstream.Task.TaskID)
+	if err != nil || dTask.State != protocol.TaskStateCancelled {
+		t.Fatalf("expected downstream D cancelled after withdrawing revise_input_id, got %+v (err=%v)", dTask, err)
+	}
+	dfParentWake := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	if !strings.Contains(strings.ToLower(dfParentWake.Prompt), "escalat") && !strings.Contains(dfParentWake.Prompt, worker.Task.TaskID) {
+		t.Fatalf("expected worker escalation in parent wake prompt, got:\n%s", dfParentWake.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfParentWake, "prov_r2_p1", "handled", protocol.AttemptSucceeded)
+	finishRunningAttemptWithReply(t, env, dfWHuman, 2, "human turn done", protocol.AttemptSucceeded)
 }

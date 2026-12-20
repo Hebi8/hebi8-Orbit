@@ -359,7 +359,7 @@ func TestDeltaWatermarksOverriddenQueueEditAndReusedPresence(t *testing.T) {
 	_, _ = env.doAPI(t, http.MethodPut, "/api/v1/bus/presence", map[string]any{"status": "online"}, nil)
 
 	// --- Part 3: Fix #9a (Legacy DB backfill + removing legacyMax does NOT skip interposing B3 between A2 and A5) ---
-	// Simulate pre-Wave-1 DB state: zero out last_synced_attempt_no, zero out prompt_dispatched, delete backfill marker, reopen DB.
+	// Simulate a DB without the context cursor backfill: zero out last_synced_attempt_no, zero out prompt_dispatched, delete backfill marker, reopen DB.
 	if _, err := env.st.WriteDB().ExecContext(ctx, `UPDATE agent_sessions SET last_synced_attempt_no = 0 WHERE wb_session_id = ?`, df1.WBSessionID); err != nil {
 		t.Fatalf("reset last_synced: %v", err)
 	}

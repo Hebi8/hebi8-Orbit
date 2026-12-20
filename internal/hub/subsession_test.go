@@ -1430,7 +1430,7 @@ func TestSubsession_Hebi8ExcludesChildResultFromRecentUserPrompts(t *testing.T) 
 	}
 }
 
-func TestSubsession_V4SingleLayerPANoSubsessionsAndSiblingCollaboration(t *testing.T) {
+func TestSubsession_SingleLayerPANoSubsessionsAndSiblingCollaboration(t *testing.T) {
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 

@@ -41,7 +41,7 @@ func TestHopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
 	dfB := env.waitDispatchForTask(t, respB.Task.TaskID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfB, "prov_beta_1", "ready", protocol.AttemptSucceeded)
 
-	// Wave 2 DAG access control: explicitly authorize directed path A -> B for cross-task bus-say.
+	// DAG access control: explicitly authorize directed path A -> B for cross-task bus-say.
 	if _, err := env.st.EnsureActiveWakeupEdge(ctx, respA.Task.TaskID, respB.Task.TaskID, "custom", "bidirectional", false, "{}"); err != nil {
 		t.Fatalf("EnsureActiveWakeupEdge A->B: %v", err)
 	}

@@ -188,7 +188,7 @@ func TestLongReviewVerdictSteerAndReviewerDelete(t *testing.T) {
 	ctx := context.Background()
 
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
-		Title: "R1 Review Parent",
+		Title: "Review Parent",
 		Goal:  "Manage reviewed workers",
 	}, nil)
 	if code != http.StatusCreated {

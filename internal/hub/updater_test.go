@@ -463,7 +463,7 @@ func TestHubApplyConcurrencyRaceAndOfflineSkip(t *testing.T) {
 	t.Fatal("fleet update job did not finish in time")
 }
 
-func TestHubFinishHubAbortsWhenPrimaryRunnerFails(t *testing.T) {
+func TestPrimaryRunnerFailureBlocksHubInstallation(t *testing.T) {
 	checkHubInstallationAfterRunnerFailure(t, protocol.UpdateTargetHub, protocol.TransportLocalWS)
 }
 

@@ -152,7 +152,7 @@ func TestOversizedSpawnPayloadZeroSilentTailLoss(t *testing.T) {
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
-	const tailSentinel = "TAIL_SENTINEL_MUST_NOT_BE_DROPPED_WAVE3_9999"
+	const tailSentinel = "TAIL_SENTINEL_MUST_NOT_BE_DROPPED_9999"
 	bigBody := "START_OF_OVERSIZED_PROMPT\n" + strings.Repeat("payload-segment-0123456789abcdef-", 2400) + "\n" + tailSentinel
 	if len(bigBody) <= 64*1024 {
 		t.Fatalf("expected body > 64 KiB, got %d bytes", len(bigBody))

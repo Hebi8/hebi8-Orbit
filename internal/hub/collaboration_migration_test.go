@@ -9,10 +9,10 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-// TestLegacyF3413c0SchemaUpgrade verifies upgrading a legacy f3413c0 SQLite DB
+// TestLegacyCollaborationTablesGainDeliveryAndRevisionTracking verifies upgrading a legacy f3413c0 SQLite DB
 // whose wakeup_edges / wake_gates lack bus_delivered and whose task_review_gates lacks
 // pending_step / revise_input_id / 'cancelled' succeeds with 0 errors on store.Open.
-func TestLegacyF3413c0SchemaUpgrade(t *testing.T) {
+func TestLegacyCollaborationTablesGainDeliveryAndRevisionTracking(t *testing.T) {
 	ctx := context.Background()
 	tmp := shortTestDir(t, "h8ow3mig*")
 	dbPath := filepath.Join(tmp, "orbit.sqlite")
@@ -23,7 +23,7 @@ func TestLegacyF3413c0SchemaUpgrade(t *testing.T) {
 	}
 
 	now := time.Now().UnixMilli()
-	// Downgrade Wave 2 tables to exact f3413c0 DDL (missing bus_delivered, pending_step, revise_*, 'cancelled')
+	// Downgrade collaboration tables to exact f3413c0 DDL (missing bus_delivered, pending_step, revise_*, 'cancelled')
 	// and legacy child_parent_notifications with REFERENCES attempts(attempt_id).
 	if _, err := st1.WriteDB().ExecContext(ctx, `
 		DROP TABLE IF EXISTS wakeup_edges;

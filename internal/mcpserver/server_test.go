@@ -160,11 +160,11 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		t.Fatalf("unexpected spawn call payload: %+v", seenCalls["spawn"])
 	}
 	if seenCalls["spawn"]["settlePolicy"] != "barrier" || seenCalls["spawn"]["barrierGroup"] != "grp-1" || seenCalls["spawn"]["afterTaskId"] != "tsk_prev" {
-		t.Fatalf("unexpected wave2 spawn orchestration fields: %+v", seenCalls["spawn"])
+		t.Fatalf("unexpected spawn orchestration fields: %+v", seenCalls["spawn"])
 	}
 	rg, _ := seenCalls["spawn"]["reviewGate"].(map[string]any)
 	if rg == nil || rg["adapter"] != "claude" || rg["model"] != "opus" || rg["rubric"] != "Strict tests" || rg["maxRounds"] != float64(2) {
-		t.Fatalf("unexpected wave2 reviewGate mapping: %+v", seenCalls["spawn"]["reviewGate"])
+		t.Fatalf("unexpected reviewGate mapping: %+v", seenCalls["spawn"]["reviewGate"])
 	}
 	if seenCalls["list"]["includeTargets"] != true {
 		t.Fatalf("unexpected list call payload: %+v", seenCalls["list"])

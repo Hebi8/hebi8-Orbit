@@ -84,7 +84,7 @@ func TestChildReceiptsCoalesceAndSurviveRestartAndStop(t *testing.T) {
 
 	// 1. Start Parent Turn #1 (busy working).
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
-		Title: "Wave 3C Busy Parent",
+		Title: "Busy Parent",
 		Goal:  "Coordinate parallel subsessions",
 	}, nil)
 	if code != http.StatusCreated {

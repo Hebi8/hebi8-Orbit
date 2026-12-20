@@ -85,7 +85,7 @@ func TestRealRunnerHubSpoolReplayAfter30MinAndSendIdempotency(t *testing.T) {
 	dfB := env.waitDispatchForTask(t, taskB.Task.TaskID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfB, "prov_b_1", "idle now", protocol.AttemptSucceeded)
 
-	// Wave 2 DAG access control: explicitly authorize directed path A -> B for spool bus-say replay.
+	// DAG access control: explicitly authorize directed path A -> B for spool bus-say replay.
 	if _, err := env.st.EnsureActiveWakeupEdge(ctx, taskA.Task.TaskID, taskB.Task.TaskID, "custom", "bidirectional", false, "{}"); err != nil {
 		t.Fatalf("EnsureActiveWakeupEdge A->B: %v", err)
 	}

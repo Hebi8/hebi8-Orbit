@@ -12,7 +12,7 @@ import (
 )
 
 // TestTerminalAttemptSettlementCrashRecovery verifies that a crash right after terminal attempt
-// DB commit (wave2_settled = 0, before async Wave 2 orchestration runs) is cleanly recovered
+// DB commit (wave2_settled = 0, before async orchestration runs) is cleanly recovered
 // by RecoverPendingOrchestration across restart for ReviewGate, delegation edge, and WakeGate.
 func TestTerminalAttemptSettlementCrashRecovery(t *testing.T) {
 	env := setupMultiProjectBus(t)

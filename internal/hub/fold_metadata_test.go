@@ -187,11 +187,11 @@ func TestDeriveRolloverSpineMeta_DedupTagsAndFallback(t *testing.T) {
 		Task: protocol.TaskSummary{
 			TaskID: "tsk_roll_1",
 			Title:  "换代测试任务",
-			Tags:   []string{"Orbit", "orbit", "ADE", "Wave3B", "Bus", "Context", "Goals", "OverflowTag"},
+			Tags:   []string{"Orbit", "orbit", "ADE", "Reactions", "Bus", "Context", "Goals", "OverflowTag"},
 		},
 	}
 	card := store.SessionRolloverStateCard{
-		GoalAndPlan: "推进 Wave 3B 上下文圆环与双向表态",
+		GoalAndPlan: "推进上下文圆环与双向表态",
 		OpenAndNext: "完成前端单测与审查收敛",
 	}
 	title, tags, summary := deriveRolloverSpineMeta(data, card, "换代完成摘要", "用户附加提示", 1, 4, protocol.AdapterAgy)

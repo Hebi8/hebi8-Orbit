@@ -448,7 +448,7 @@ func TestCLITasksWatchChildReviewGateAndBusGatesWebhooks(t *testing.T) {
 		"--review-rubric", "Check edge cases", "--review-max-rounds", "2", "--goal", "Write worker")
 	if gotChild.SettlePolicy != "barrier" || gotChild.BarrierGroup != "grp-a" || gotChild.AfterTaskID != "tsk_prev" ||
 		gotChild.ReviewGate == nil || gotChild.ReviewGate.Adapter != protocol.AdapterClaude || gotChild.ReviewGate.Rubric != "Check edge cases" || gotChild.ReviewGate.MaxRounds != 2 {
-		t.Fatalf("unexpected child spawn wave2 payload: %+v", gotChild)
+		t.Fatalf("unexpected child spawn payload: %+v", gotChild)
 	}
 
 	runCmd("bus", "gate", "create", "--hub", ts.URL, "--target", "spawn:demo-app", "--title", "Release", "--fact", "f1,f2", "--not-during", "sleeping", "--prompt", "Ship it")

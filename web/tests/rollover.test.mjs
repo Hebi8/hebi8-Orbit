@@ -171,7 +171,7 @@ describe('PA/Hebi8 hides /rollover slash command while ordinary sessions keep it
       names = [...host.querySelectorAll('.slash-command-name')].map((el) => el.textContent);
       expect(names).toContain('/rollover');
 
-      // ssh_deploy session -> /rollover hidden (P1 #11)
+      // ssh_deploy session -> /rollover hidden
       await act(async () =>
         root.render(
           createElement(
@@ -197,7 +197,7 @@ describe('PA/Hebi8 hides /rollover slash command while ordinary sessions keep it
       names = [...host.querySelectorAll('.slash-command-name')].map((el) => el.textContent);
       expect(names).not.toContain('/rollover');
 
-      // Standalone New Thread composer -> /rollover hidden (P1 #11)
+      // Standalone New Thread composer -> /rollover hidden
       await act(async () =>
         root.render(
           createElement(

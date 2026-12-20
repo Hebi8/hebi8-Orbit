@@ -180,7 +180,7 @@ func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
 
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/context/goals", protocol.UpdateTaskGoalRequest{
 		Action: protocol.GoalActionStart,
-		Title:  "跨天跟进 Wave 3 主线",
+		Title:  "跨天跟进主线目标",
 	}, nil)
 	if code != http.StatusOK {
 		t.Fatalf("start Hebi8 goal = %d: %s", code, string(raw))

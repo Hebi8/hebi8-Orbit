@@ -120,7 +120,7 @@ func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
 							"visibility": string(protocol.VisibilityRawACP),
 							"actorKind":  string(protocol.ActorAgent),
 							"actorId":    string(dfSeal.Adapter),
-							"payload":    map[string]any{"text": `{"title":"Gen 1 Sealed","tags":["orbit","wave3b"],"summary":"Sealed gen 1","goalAndPlan":"Keep ring","lockedInvariants":[],"decisionsAndDeadEnds":[],"workspaceFacts":"","openAndNext":""}`},
+							"payload":    map[string]any{"text": `{"title":"Gen 1 Sealed","tags":["orbit","context"],"summary":"Sealed gen 1","goalAndPlan":"Keep ring","lockedInvariants":[],"decisionsAndDeadEnds":[],"workspaceFacts":"","openAndNext":""}`},
 							"createdAt":  nowSeal + 1,
 						},
 					},
