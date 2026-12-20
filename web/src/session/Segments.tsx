@@ -3,7 +3,7 @@ import { ChevronRight, CornerUpLeft } from 'lucide-react';
 import { Md } from '../components/Md';
 import { ReactionBar, useReactionTouchOpen } from '../components/ReactionBar';
 import { hhmm } from '../lib/format';
-import { groupReadSteps, type Segment, type TargetReactionSummary, type ToolStep } from '../lib/segments';
+import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 
 function elapsed(ms: number): string {
@@ -42,7 +42,8 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
     return null;
   }, [thoughts]);
   const activeStep = [...steps].reverse().find((step) => step.status === 'in_progress' || step.status === 'pending');
-  const summary = thoughts.length && steps.length ? `思考与 ${steps.length} 步调用` : steps.length ? `${steps.length} 步调用` : '思考';
+  const summary = thoughts.length && steps.length ? `思考与 ${steps.length} 步调用`
+    : steps.length ? `${steps.length} 步调用` : thoughts.length ? '思考' : '进展';
   const rows = groupReadSteps(segment.items);
   const duration = elapsed((live ? now : segment.endedAt) - segment.startedAt);
   return (
@@ -83,6 +84,12 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
                   {expanded && <ul className="proc-read-files">{row.steps.map((step) => <li key={step.id} title={step.title}>{step.title}</li>)}</ul>}
                 </li>;
               }
+              if (row.kind === 'progress') return (
+                <li key={row.key} className="proc-progress" data-event-id={row.eventIds?.[0]} data-event-ids={row.eventIds?.join(' ')}>
+                  <span className="proc-step-k">进展</span>
+                  <span>{row.text}</span>
+                </li>
+              );
               if (row.kind === 'thought') {
                 const expanded = allThoughtsOpen || openThoughts.includes(row.key);
                 return <li key={row.key}>
@@ -107,11 +114,15 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
 
 function MsgSegmentRow({
   segment,
+  answer,
+  showHeading,
   taskId,
   reactions,
   displayOnly,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
+  answer: boolean;
+  showHeading: boolean;
   taskId?: string;
   reactions?: ReadonlyMap<string, TargetReactionSummary>;
   displayOnly?: boolean;
@@ -120,13 +131,15 @@ function MsgSegmentRow({
   const targetId = segment.targetId;
   return (
     <div
-      className="it react-host"
+      className={answer ? 'it react-host turn-answer' : 'it turn-draft'}
+      aria-label={answer ? '最终答复' : segment.late ? '迟到记录' : '正在回复'}
       data-event-id={targetId || undefined}
       data-event-ids={segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined}
       {...holdProps}
     >
+      {answer && showHeading && <div className="turn-answer-heading">答复</div>}
       <Md text={segment.text} />
-      {taskId && targetId && (
+      {answer && taskId && targetId && (
         <ReactionBar
           taskId={taskId}
           targetId={targetId}
@@ -141,6 +154,7 @@ function MsgSegmentRow({
 
 function BusReplyRow({
   segment,
+  answer,
   taskId,
   reactions,
   displayOnly,
@@ -148,6 +162,7 @@ function BusReplyRow({
   fallbackSummary,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
+  answer: boolean;
   taskId?: string;
   reactions?: ReadonlyMap<string, TargetReactionSummary>;
   displayOnly?: boolean;
@@ -157,7 +172,8 @@ function BusReplyRow({
   const { touchOpen, holdProps } = useReactionTouchOpen();
   return (
     <div
-      className="it bus-reply-seg react-host"
+      className={`it bus-reply-seg react-host${answer ? ' turn-answer' : ''}`}
+      aria-label={answer ? '最终答复' : '会话消息'}
       data-event-id={segment.eventId}
       data-bus-reply-seq={segment.seq}
       {...holdProps}
@@ -165,6 +181,7 @@ function BusReplyRow({
       <div className="bus-reply-bubble">
         <div className="bus-reply-hd">
           <span className="bus-reply-time mono">{hhmm(segment.createdAt)}</span>
+          {answer && <span>答复</span>}
           {segment.replyTo && (
             <button
               type="button"
@@ -173,7 +190,7 @@ function BusReplyRow({
               onClick={() => onJumpToAnchor?.(segment.replyTo!, segment.eventId)}
             >
               <CornerUpLeft size={11} strokeWidth={1.75} aria-hidden="true" />
-              <span className="mono ell">回复 {segment.replyTo}</span>
+              <span className="ell">查看引用</span>
             </button>
           )}
         </div>
@@ -202,10 +219,12 @@ function BusReplyRow({
 function tokenCount(value: number): string { return value >= 1000 ? `${Math.round(value / 1000)}K` : String(value); }
 function usage(before?: number, after?: number): string { return before !== undefined && after !== undefined ? ` · ${tokenCount(before)} → ${tokenCount(after)}` : ''; }
 
-/** Keep prose in order, render mid-turn busReply bubbles distinctly, and expose one chronological process disclosure per turn. */
+/** Keep the answer and direct messages visible, with one chronological process disclosure per turn. */
 export function Segments({
   segs,
   live = false,
+  isPA = false,
+  replyEventId,
   taskId,
   reactions,
   displayOnly = false,
@@ -214,6 +233,8 @@ export function Segments({
 }: {
   segs: Segment[];
   live?: boolean;
+  isPA?: boolean;
+  replyEventId?: string;
   compact?: boolean;
   taskId?: string;
   reactions?: ReadonlyMap<string, TargetReactionSummary>;
@@ -221,15 +242,17 @@ export function Segments({
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
 }) {
+  const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
+  const visible = useMemo(() => projectTurnMessages(segs, reply, live, isPA), [segs, reply, live, isPA]);
   const process = useMemo(() => {
-    const groups = segs.filter((s) => s.kind === 'work');
+    const groups = visible.filter((s) => s.kind === 'work');
     if (groups.length < 2) return groups[0];
     return { ...groups[0], items: groups.flatMap((s) => s.items), endedAt: groups[groups.length - 1].endedAt };
-  }, [segs]);
-  return <>{segs.map((s) => {
+  }, [visible]);
+  return <>{visible.map((s) => {
     switch (s.kind) {
       case 'work': return process.key === s.key && (process.items.length > 0 || live)
-        ? <ProcessGroup key={s.key} segment={process} live={live && segs.at(-1)?.kind === 'work'} />
+        ? <ProcessGroup key={`${s.key}-${live ? 'live' : 'done'}`} segment={process} live={live && visible.at(-1)?.kind === 'work'} />
         : null;
       case 'input': return (
         <div className="it u" key={s.key} data-input-id={s.input.inputId}>
@@ -237,10 +260,13 @@ export function Segments({
           <div className="umeta hover-meta">{hhmm(s.input.createdAt)} · 本轮已接收</div>
         </div>
       );
-      case 'msg': return <MsgSegmentRow key={s.key} segment={s} taskId={taskId} reactions={reactions} displayOnly={displayOnly} />;
+      case 'msg': return <MsgSegmentRow key={s.key} segment={s} answer={s === reply}
+        showHeading={!!process || visible.some((part) => part.kind === 'busReply')}
+        taskId={taskId} reactions={reactions} displayOnly={displayOnly} />;
       case 'busReply': return (
         <BusReplyRow
           key={s.key}
+          answer={s === reply}
           segment={s}
           taskId={taskId}
           reactions={reactions}

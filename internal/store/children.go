@@ -272,42 +272,6 @@ func loadChildCurrentStepTx(ctx context.Context, tx *sql.Tx, taskID string) stri
 	return ""
 }
 
-func loadAttemptAssistantReplyFullTx(ctx context.Context, tx *sql.Tx, attemptID string) string {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT payload_json
-		FROM events
-		WHERE attempt_id = ? AND kind = ?
-		ORDER BY seq ASC
-	`, attemptID, string(protocol.EventACPMessageBatch))
-	if err != nil {
-		return ""
-	}
-	defer rows.Close()
-
-	var sb strings.Builder
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			break
-		}
-		var payload map[string]any
-		if json.Unmarshal([]byte(raw), &payload) != nil {
-			continue
-		}
-		if boolField(payload, "late_arrival") {
-			continue
-		}
-		if text, ok := payload["text"].(string); ok && text != "" {
-			sb.WriteString(text)
-		}
-	}
-	return strings.TrimSpace(sb.String())
-}
-
-func loadAttemptAssistantReplyTx(ctx context.Context, tx *sql.Tx, attemptID string, maxRunes int) string {
-	return truncateRunes(loadAttemptAssistantReplyFullTx(ctx, tx, attemptID), maxRunes)
-}
-
 func loadParentTaskRefTx(ctx context.Context, tx *sql.Tx, parentTaskID string) (*protocol.ParentTaskRef, error) {
 	var ref protocol.ParentTaskRef
 	var projName sql.NullString
@@ -624,12 +588,13 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 
 // GetAttemptFullAssistantReply returns the complete untruncated assistant reply text emitted on attemptID.
 func (s *Store) GetAttemptFullAssistantReply(ctx context.Context, attemptID string) (string, error) {
-	var reply string
+	var answer assistantReply
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		reply = loadAttemptAssistantReplyFullTx(ctx, tx, attemptID)
-		return nil
+		var err error
+		answer, err = selectAttemptReplyTx(ctx, tx, attemptID)
+		return err
 	})
-	return reply, err
+	return answer.text, err
 }
 
 // GetAttemptAssistantReply returns the bounded assistant reply text emitted on attemptID.
@@ -637,12 +602,8 @@ func (s *Store) GetAttemptAssistantReply(ctx context.Context, attemptID string, 
 	if maxRunes <= 0 {
 		maxRunes = transcriptReplyMaxRunes
 	}
-	var reply string
-	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, maxRunes)
-		return nil
-	})
-	return reply, err
+	reply, err := s.GetAttemptFullAssistantReply(ctx, attemptID)
+	return truncateRunes(reply, maxRunes), err
 }
 
 // GetLatestSucceededAttemptForTask returns the latest non-rollover succeeded attempt ID and

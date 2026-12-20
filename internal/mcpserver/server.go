@@ -260,6 +260,7 @@ func ToolDefinitions() []mcpToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", \"@root\" (urgent leaf loop), authorized session taskId (tsk_...), or fanout selector (@all, @alls, @proj:<id>, @proj:<id>:alls, @tag:<tag>)"},
+					"end":             map[string]any{"type": "boolean", "description": "Mark this to=user bubble as the final answer, without stopping the attempt. Omit for progress."},
 					"body":            map[string]any{"type": "string", "description": "Message body"},
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
@@ -675,6 +676,12 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		payload = map[string]any{
 			"to":   to,
 			"body": body,
+		}
+		if end, _ := boolArg(args, "end"); end {
+			if to != "user" {
+				return "end requires to=user", true
+			}
+			payload["end"] = true
 		}
 		if v := strArg(args, "reply_to", "replyTo"); v != "" {
 			payload["reply_to"] = v

@@ -52,7 +52,7 @@ import {
 } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, type TargetReactionSummary } from '../lib/segments';
+import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, selectTurnReply, type TargetReactionSummary } from '../lib/segments';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Segments } from './Segments';
 
@@ -491,7 +491,7 @@ export const Turn = memo(function Turn({
 }) {
   const qc = useQueryClient();
   const live = isAttemptLive(attempt.state);
-  // Every turn hydrates its raw ACP events without ever folding historical prose; terminal turns stay cached across navigation.
+  // Keep each historical answer visible while hydrating its raw ACP events; terminal turns stay cached across navigation.
   const raw = useAttemptRaw(attempt.attemptId, { enabled: rawEnabled, live, immutable: !live });
   const [savedProse] = useState(() => tl.events.filter((e) => e.attemptId === attempt.attemptId && e.kind === 'acp.message_batch'));
   const segs = useMemo(
@@ -566,6 +566,7 @@ export const Turn = memo(function Turn({
   ]);
 
   const isPA = tl.task.projectId === PA_PROJECT_ID;
+  const replyEventId = tl.replyEventIds?.[attempt.attemptId];
   const isTopLevel = !tl.task.parentTaskId;
   const sentDelegations = useMemo(() => {
     if (isPA) return [];
@@ -649,8 +650,9 @@ export const Turn = memo(function Turn({
     const seen = new Set<string>();
 
     // 1. Extract cross-directory sessions referenced in Hebi8's reply prose (links `#/t/<id>` or known task IDs)
+    const reply = selectTurnReply(segs, live, replyEventId);
     const proseLines = segs
-      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => s.kind === 'msg' || s.kind === 'busReply')
+      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => s === reply || s.kind === 'busReply')
       .flatMap((s) => s.text.split('\n'));
 
     const matchedIds: { taskId: string; line?: string }[] = [];
@@ -728,7 +730,7 @@ export const Turn = memo(function Turn({
     }
 
     return cards;
-  }, [isPA, projects, machines, allTasks, tl.task.taskId, segs, inboxByTask, seenTasks, dispatchedChildren]);
+  }, [live, replyEventId, isPA, projects, machines, allTasks, tl.task.taskId, segs, inboxByTask, seenTasks, dispatchedChildren]);
 
   const turnChildResults = useMemo(() => {
     if (isPA) return [];
@@ -935,6 +937,8 @@ export const Turn = memo(function Turn({
           <Segments
             segs={segs}
             live={live}
+            isPA={isPA}
+            replyEventId={replyEventId}
             compact={compact}
             taskId={tl.task.taskId}
             reactions={reactions}

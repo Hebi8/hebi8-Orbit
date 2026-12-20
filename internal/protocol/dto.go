@@ -525,6 +525,7 @@ type EventRecord struct {
 
 // TaskTimelineResponse powers the center workbench timeline pane.
 type TaskTimelineResponse struct {
+	ReplyEventIDs      map[string]string        `json:"replyEventIds,omitempty"`
 	InTurnInputs       []InTurnInput            `json:"inTurnInputs,omitempty"`
 	Task               TaskSummary              `json:"task"`
 	RuntimeConfig      map[string]string        `json:"runtimeConfig,omitempty"`

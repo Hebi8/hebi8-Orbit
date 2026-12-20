@@ -1334,6 +1334,18 @@ func applyStateFrameTx(
 	}
 	evPayload := cloneMap(item.Payload)
 	evPayload["state"] = newState
+	delete(evPayload, "replyEventId")
+	var reply assistantReply
+	if newState == protocol.AttemptSucceeded && !isInternalRollover {
+		answer, err := selectAttemptReplyTx(ctx, tx, att.AttemptID)
+		if err != nil {
+			return err
+		}
+		reply = answer
+		if reply.eventID != "" {
+			evPayload["replyEventId"] = reply.eventID
+		}
+	}
 	if newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
 		evPayload["cancelReasonKind"] = "steer"
 	}
@@ -1374,7 +1386,7 @@ func applyStateFrameTx(
 				if detail == "" {
 					detail = errCode
 				}
-				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail)); err != nil {
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail, reply.text)); err != nil {
 					return err
 				}
 			} else if newState == protocol.AttemptWaitingResource {

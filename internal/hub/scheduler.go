@@ -560,6 +560,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 	case projectID == protocol.PAProjectID:
 		base += "\n\nHebi8 Cross-Directory Coordination:\n" +
 			"- Hebi8 operates across directories and project sessions directly rather than spawning attached child sessions.\n" +
+			"- Speak directly with `bus_say(to=\"user\", body=...)` for short user-facing updates. Send your conclusion once via `bus_say(to=\"user\", body=..., end=true)`. Avoid repeating it as ordinary text. If Say is unavailable, give the answer in your final response.\n" +
 			"- Reference relevant conversations using Markdown links (`[Title](#/t/<taskId>)`) and synthesize cross-project progress faithfully."
 	case strings.TrimSpace(parentTaskID) != "":
 		roleNote := ""

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { EventRecord } from '../src/generated/protocol.ts';
-import { buildSegments, groupReadSteps, mergeTurnSegmentEvents } from '../src/lib/segments.ts';
+import { buildSegments, groupReadSteps, mergeTurnSegmentEvents, selectTurnReply } from '../src/lib/segments.ts';
 import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
 
 function ev(seq: number, kind: string, payload: Record<string, unknown> = {}): EventRecord {
@@ -106,4 +106,18 @@ test('in-turn corrections keep their position between streamed assistant chunks'
   const segs = buildSegments(events, [correction]);
   assert.deepEqual(segs.map((s) => s.kind), ['msg', 'input', 'msg']);
   assert.deepEqual(segs[1], { kind: 'input', key: 'input-input-7', input: correction });
+});
+
+test('stable message IDs separate adjacent updates and the Hub anchor beats partial history', () => {
+  const segs = buildSegments([
+    ev(1, 'acp.message_batch', { messageId: 'progress', text: 'Checking' }),
+    ev(2, 'acp.message_batch', { messageId: 'answer', text: 'Final ' }),
+    ev(3, 'acp.message_batch', { messageId: 'answer', text: 'text' }),
+  ]);
+  assert.equal(segs.length, 2);
+  assert.equal(segs[1].kind === 'msg' && segs[1].text, 'Final text');
+  assert.equal(selectTurnReply(segs, false), segs[1]);
+  assert.equal(selectTurnReply(segs, true), undefined);
+  assert.equal(selectTurnReply(segs, false, 'unloaded'), undefined);
+  assert.equal(selectTurnReply(segs, false, 'e2'), segs[1]);
 });

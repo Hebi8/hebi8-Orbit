@@ -158,7 +158,7 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 	}
 
 	// 1. Category A: bus-say(to="user") while Hub is down -> falls back to local outbox with deterministic evt_bussay_* ID.
-	st, respUser1 := postSock("bus-say", `{"to":"user","body":"Progress while offline","idempotency_key":"k-user-1"}`)
+	st, respUser1 := postSock("bus-say", `{"to":"user","body":"Final while offline","idempotency_key":"k-user-1","end":true,"reply_to":"evt_input"}`)
 	if st != http.StatusOK || respUser1["queued_local_outbox"] != true {
 		t.Fatalf("expected 200 queued_local_outbox for bus-say(user), got %d %+v", st, respUser1)
 	}
@@ -167,7 +167,7 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 		t.Fatalf("expected deterministic evt_bussay_* event_id, got %q", evID1)
 	}
 	// Repeating with same idempotency_key must be idempotent (no UNIQUE violation).
-	st, respUser2 := postSock("bus-say", `{"to":"user","body":"Progress while offline","idempotency_key":"k-user-1"}`)
+	st, respUser2 := postSock("bus-say", `{"to":"user","body":"Final while offline","idempotency_key":"k-user-1","end":true,"reply_to":"evt_input"}`)
 	if st != http.StatusOK || respUser2["event_id"] != evID1 {
 		t.Fatalf("expected idempotent retry for bus-say(user), got %d %+v", st, respUser2)
 	}
@@ -186,7 +186,7 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 	for _, it := range unacked {
 		if it.EventID == evID1 && it.FrameType == protocol.OutboxFrameEvents {
 			inner, _ := it.Payload["payload"].(map[string]any)
-			if it.Payload["kind"] == string(protocol.EventACPMessageBatch) && inner["source"] == "bus_say" {
+			if it.Payload["kind"] == string(protocol.EventACPMessageBatch) && inner["source"] == "bus_say" && inner["phase"] == "final_answer" && inner["replyTo"] == "evt_input" {
 				foundBusSayEvent = true
 			}
 		}

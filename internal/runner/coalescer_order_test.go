@@ -18,16 +18,16 @@ func TestChunkCoalescerDeadlineOrderAndCloseDrain(t *testing.T) {
 	var mu sync.Mutex
 	var got []emitted
 
-	c := NewChunkCoalescer(60*time.Millisecond, func(attemptID, leaseToken string, kind protocol.EventKind, text string, unsolicited bool) {
+	c := NewChunkCoalescer(60*time.Millisecond, func(attemptID, leaseToken string, kind protocol.EventKind, text string, meta ChunkMeta) {
 		mu.Lock()
-		got = append(got, emitted{kind: kind, text: text, unsolicited: unsolicited, at: time.Now()})
+		got = append(got, emitted{kind: kind, text: text, unsolicited: meta.Unsolicited, at: time.Now()})
 		mu.Unlock()
 	})
 
 	// 1. Continuous streaming faster than 60ms window MUST still flush at fixed 60ms deadline (no timer starvation!)
 	start := time.Now()
 	for i := 0; i < 6; i++ {
-		c.Append("att_1", "tok", protocol.EventACPMessageBatch, "x", false)
+		c.Append("att_1", "tok", protocol.EventACPMessageBatch, "x", ChunkMeta{})
 		time.Sleep(20 * time.Millisecond)
 	}
 	mu.Lock()
@@ -43,9 +43,9 @@ func TestChunkCoalescerDeadlineOrderAndCloseDrain(t *testing.T) {
 	got = nil
 	mu.Unlock()
 
-	c.Append("att_1", "tok", protocol.EventACPThoughtBatch, "think-1", false)
-	c.Append("att_1", "tok", protocol.EventACPMessageBatch, "msg-1", false)
-	c.Append("att_1", "tok", protocol.EventACPMessageBatch, "msg-unsol", true)
+	c.Append("att_1", "tok", protocol.EventACPThoughtBatch, "think-1", ChunkMeta{})
+	c.Append("att_1", "tok", protocol.EventACPMessageBatch, "msg-1", ChunkMeta{})
+	c.Append("att_1", "tok", protocol.EventACPMessageBatch, "msg-unsol", ChunkMeta{Unsolicited: true})
 	c.Close()
 
 	mu.Lock()

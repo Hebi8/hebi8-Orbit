@@ -219,6 +219,7 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
      - Hub 认证路由暴露 `/api/v1/bus/{status,say,read,news,subscribe,ingest,rss,schedule}`，终端 CLI 新增 `h8o bus` 子命令组（会话内自动走本机 Runner Socket，会话外自动走 Hub REST；`h8o bus hook-check` 硬钳制 `<= 150ms` Fail-Open，`exit 0` + `0` 字节 stdout）。
    - **会话生命周期同步、中途发言与排队去重闭环**：
      - Orbit Task `tsk_...` 统一映射 `busd` 信箱 `task:<taskID>`（`host_kind="orbit"`, `host_id="orbit-hub"`），所有状态跃迁出口（含派发、终态、`ReconcileRunnerHello` 重连对账、Rollover `:seal`/`:renew` 全结算路径）统一通过按 `taskID` 串行化的 `BusBridge.SyncTaskFromStore` 从 SQLite 权威同步，彻底杜绝快速结束 Attempt 竞态回写卡死；父会话归档/恢复/删除同步级联整棵子会话树所有信箱；
+     - 在当前会话中，MCP 的 `bus_say(to="user", body=..., end=true)` 和 CLI 的 `h8o bus say --to user --body ... --end` 标记正式答复，仍由 ACP 结束当前回合。该标志仅供用户目标使用，回复引用与阶段经本地 Outbox 断线重放后保持不变。
      - `bus_say(to="user")` 不进 `busd` 队列，直接向当前活跃 Attempt 写入 `EventACPMessageBatch`（`visibility="raw_acp"`, `source="bus_say"`）并广播；`bus_say(to="@parent" | "tsk_...")` 校验目标存在且未归档后投递 `busd` 并在发送方时间线写入 `EventDelegationSent`；
      - 运行中的普通会话和 Hebi8 共享人工追问通道。无路由、模型、批注、引用或 Steer 覆写的追问先在 Orbit 排队，再镜像到当前信箱。人工追问使用 `urgent` 和 `no_wake`，同类按发送顺序排在自动消息前面。未读取时由原生队列处理下一轮。显式打断仍走 Steer。排队镜像不触发额外唤醒。
      - 代理的 `bus-read` 请求通过 `hold_pending` 保留待发项的未读镜像。只对默认未读页先排人工追问，带游标的查看、历史回读、精确消息查询和唤醒票据不改变顺序。MCP 和会话内 CLI 发送 `defer_ack`，将 `input_receipts` 与正文拆开，完整写出工具结果后才用同一委托接口回传 `ack`。确认绑定当前任务、回合、信箱消息 ID 与正文摘要。Hub 在事务内复核编辑、撤回、取消与 Steer 状态，只消费仍匹配的输入，再精确标读镜像。重复确认不生成第二条时间线记录。未升级的客户端以 Hub 成功写出 HTTP 响应为确认边界。

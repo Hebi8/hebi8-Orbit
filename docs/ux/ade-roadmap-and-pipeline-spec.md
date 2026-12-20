@@ -94,7 +94,7 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 
 - 现有 `bus_say(to="user")` 经 `RecordBusSayToUser` 写 `acp.message_batch`，`visibility=raw_acp`、`payload.source="bus_say"`，不进信箱。`lib/segments.ts` 目前会拼接相邻正文。先识别来源，独立生成 `busReply` 段，以 `eventId` 去重、`seq` 定序，用 `createdAt` 显示本地时分与轻量气泡，保留前后正文边界。沿用 attempt-raw 的 WS 增量与历史回放。一个回合仍只有一个过程折叠块，所有交付、附件、Artifacts、跨目录跳转卡与最终正文分别渲染。
 - 直达消息沿用 `reply_to_msg_id`。给发往用户的分支补传现有工具参数 `reply_to` 至事件 `payload.replyTo`。跳转按消息 ID 或事件 ID 定位，缺页按需取历史，原项不可见时留引用摘要。跳转不发送、不标读。
-- **双向表情反馈（新增）**　鼠标悬停、键盘聚焦或长按助手正文/总线消息可选 👍、👀、❌。新增鉴权 `POST /api/tasks/{taskId}/reactions`，体 `{targetId,emoji,active,actionId}`，目标为本会话稳定的首个正文事件 ID 或消息 ID。Hub 按 actionId 去重，向该会话信箱投递 `no_wake:true` 的结构化反馈（`meta.reaction={targetId,emoji,active}`，body 为表情和动作，幂等键含 actionId），保存并广播 `bus.reaction` 时间线事件。再点同一表情撤销。反向由 Agent 在既有 `bus_say(to="user")` 通过 `reply_to` 引用反馈 msg_id、正文仅为上述单个表情时，Hub 关联原目标显示回应，普通回复仍为气泡。按目标、发送方、表情取最新事件，失败回退选中态，重试复用 actionId。无 followup、无自动审批或决策确认，离线或禁用总线时禁用提交。
+- **双向表情反馈（新增）**　鼠标悬停、键盘聚焦或长按最终答复或主动 Say 消息可选 👍、👀、❌。新增鉴权 `POST /api/tasks/{taskId}/reactions`，体 `{targetId,emoji,active,actionId}`，目标为本会话稳定的首个正文事件 ID 或消息 ID。Hub 按 actionId 去重，向该会话信箱投递 `no_wake:true` 的结构化反馈（`meta.reaction={targetId,emoji,active}`，body 为表情和动作，幂等键含 actionId），保存并广播 `bus.reaction` 时间线事件。再点同一表情撤销。反向由 Agent 在既有 `bus_say(to="user")` 通过 `reply_to` 引用反馈 msg_id、正文仅为上述单个表情时，Hub 关联原目标显示回应，普通回复仍为气泡。按目标、发送方、表情取最新事件，失败回退选中态，重试复用 actionId。无 followup、无自动审批或决策确认，离线或禁用总线时禁用提交。
 - **用量环**　手动 `POST /api/hebi8/fold` 成功和 `session.rollover` 的 `:renew` 成功切代时，在同一帧更新 `['task-timeline',taskId].contextUsage` 及 HEAD/代次，取消旧查询再刷新。只用新实例的有效 used/size，尚未采样时清空旧环，显示 14px 空环与「—」，不得回填旧占用或改成额度。Hub 沿用 `loadTaskLatestContextUsageTx` 的当前实例筛选。旧 attempt 的迟到 usage、失败/被抢占的切代、仅完成 `:seal` 都不能切换显示代次。主/分屏同测，额度浮层保持独立。
 
 **意图、时间与唤醒**

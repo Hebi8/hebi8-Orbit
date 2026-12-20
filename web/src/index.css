@@ -2584,6 +2584,21 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .proc-step-button:hover { background: var(--hover); }
 .proc-step-k { color: var(--faint); font-size: 11px; flex: none; min-width: 28px; }
 .proc-step-tg { color: var(--fg2); flex: 1; min-width: 0; }
+.proc-progress {
+  display: flex;
+  gap: 4px;
+  padding: 3px 8px 5px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.turn-answer { margin-block: 10px 16px; }
+.turn-answer-heading { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.bus-reply-seg.turn-answer .bus-reply-bubble {
+  padding: 0;
+  border: none;
+  background: none;
+}
 .proc-thought-full { color: var(--muted); padding: 3px 8px 8px 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .proc-read-files { padding: 2px 8px 6px 50px; color: var(--faint); overflow-wrap: anywhere; }
 .proc-read-files li { padding: 1px 0; }

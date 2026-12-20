@@ -3582,6 +3582,7 @@ type hubDelegateBoardPostPayload struct {
 }
 
 type localDelegateBusSayInput struct {
+	End            bool            `json:"end,omitempty"`
 	To             string          `json:"to"`
 	Body           string          `json:"body"`
 	ReplyTo        string          `json:"reply_to,omitempty"`
@@ -3593,6 +3594,7 @@ type localDelegateBusSayInput struct {
 }
 
 type hubDelegateBusSayPayload struct {
+	End             bool            `json:"end,omitempty"`
 	CallerTaskID    string          `json:"callerTaskId"`
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
@@ -3992,6 +3994,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-say JSON: %w", err)
 		}
 		trimmedTo := strings.TrimSpace(in.To)
+		if in.End && trimmedTo != "user" {
+			return http.StatusBadRequest, nil, errors.New("end requires to=user")
+		}
 		trimmedBody := strings.TrimSpace(in.Body)
 		idemKey := strings.TrimSpace(in.IdempotencyKey)
 		if strings.EqualFold(trimmedTo, "user") {
@@ -4012,6 +4017,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			spoolRowKey = buildBusSpoolDedupKey("bus-say", spoolTarget, snap.TaskID, idemKey)
 		}
 		upstreamPayload = hubDelegateBusSayPayload{
+			End:             in.End,
 			CallerTaskID:    snap.TaskID,
 			CallerAttemptID: snap.AttemptID,
 			To:              in.To,
@@ -4212,6 +4218,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if r.outbox != nil {
 			sum := sha256.Sum256([]byte(snap.TaskID + "\x00" + snap.AttemptID + "\x00" + busSayUserIdem))
 			eventID := "evt_bussay_" + hex.EncodeToString(sum[:12])
+			say := upstreamPayload.(hubDelegateBusSayPayload)
 			if _, _, oErr := r.outbox.EnqueueIdempotent(
 				context.Background(),
 				snap.AttemptID,
@@ -4224,10 +4231,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 					"visibility": string(protocol.VisibilityRawACP),
 					"actorKind":  string(protocol.ActorAgent),
 					"actorId":    "agent:" + r.cfg.MachineID,
-					"payload": map[string]any{
-						"text":   busSayUserBody + "\n\n",
-						"source": "bus_say",
-					},
+					"payload":    protocol.SayPayload(busSayUserBody, say.ReplyTo, say.End),
 				},
 			); oErr == nil {
 				r.wakeOutboxPump()
@@ -5486,7 +5490,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		att.receivedOutputFrame = true
 		att.mu.Unlock()
 		if u.AgentMessageChunk.Content.Text != nil {
-			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPMessageBatch, u.AgentMessageChunk.Content.Text.Text, unsolicited)
+			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPMessageBatch, u.AgentMessageChunk.Content.Text.Text, messageChunkMeta(u.AgentMessageChunk, unsolicited))
 		}
 
 	case u.AgentThoughtChunk != nil:
@@ -5494,7 +5498,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		att.receivedOutputFrame = true
 		att.mu.Unlock()
 		if u.AgentThoughtChunk.Content.Text != nil {
-			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPThoughtBatch, u.AgentThoughtChunk.Content.Text.Text, unsolicited)
+			r.coalescer.Append(attemptID, leaseToken, protocol.EventACPThoughtBatch, u.AgentThoughtChunk.Content.Text.Text, ChunkMeta{Unsolicited: unsolicited})
 		}
 
 	case u.ToolCall != nil:
@@ -7087,16 +7091,20 @@ func (r *Runner) pruneFinalizedAttemptIfDrained(ctx context.Context, attemptID s
 	}
 }
 
-func (r *Runner) flushCoalescedChunk(attemptID, leaseToken string, kind protocol.EventKind, text string, unsolicited bool) {
+func (r *Runner) flushCoalescedChunk(attemptID, leaseToken string, kind protocol.EventKind, text string, meta ChunkMeta) {
+	payload := map[string]any{"text": text, "unsolicited": meta.Unsolicited}
+	if meta.MessageID != "" {
+		payload["messageId"] = meta.MessageID
+	}
+	if meta.Phase != "" {
+		payload["phase"] = string(meta.Phase)
+	}
 	_, _ = r.enqueueOutbox(context.Background(), attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
 		"kind":       string(kind),
 		"visibility": string(protocol.VisibilityRawACP),
 		"actorKind":  string(protocol.ActorAgent),
 		"actorId":    "acp",
-		"payload": map[string]any{
-			"text":        text,
-			"unsolicited": unsolicited,
-		},
+		"payload":    payload,
 	})
 }
 

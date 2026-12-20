@@ -467,13 +467,7 @@ func (s *Server) renderOneReferencedConversation(ctx context.Context, ref protoc
 	header.WriteString(fmt.Sprintf(`<conversation taskId="%s" project="%s" title="%s" state="%s">`+"\n",
 		tl.Task.TaskID, projLabel, strings.ReplaceAll(tl.Task.Title, `"`, `'`), tl.Task.State))
 
-	// Load assistant message batches filtered by kind so thousands of non-message raw events
-	// (tool calls, thought chunks, usage frames) can NEVER crowd out assistant replies.
-	const (
-		maxRefRecentAttempts = 12
-		rawPageSize          = 500
-		maxMsgEventsPerAtt   = 5000
-	)
+	const maxRefRecentAttempts = 12
 	startIdx := 0
 	if len(tl.Attempts) > maxRefRecentAttempts {
 		startIdx = len(tl.Attempts) - maxRefRecentAttempts
@@ -481,33 +475,10 @@ func (s *Server) renderOneReferencedConversation(ctx context.Context, ref protoc
 
 	var turnBlocks []string
 	for _, att := range tl.Attempts[startIdx:] {
-		var msgSB strings.Builder
 		var tools []string
-		rawTruncated := false
-		var afterSeq int64
-		fetched := 0
-		for fetched < maxMsgEventsPerAtt {
-			page, pErr := s.store.ListAttemptRawEventsByKinds(ctx, att.AttemptID, []protocol.EventKind{protocol.EventACPMessageBatch}, afterSeq, rawPageSize)
-			if pErr != nil || len(page) == 0 {
-				break
-			}
-			for _, ev := range page {
-				if ev.Seq > afterSeq {
-					afterSeq = ev.Seq
-				}
-				if txt, ok := ev.Payload["text"].(string); ok && txt != "" {
-					msgSB.WriteString(txt)
-				}
-			}
-			fetched += len(page)
-			if len(page) < rawPageSize {
-				break
-			}
-			if fetched >= maxMsgEventsPerAtt {
-				if nextPage, nErr := s.store.ListAttemptRawEventsByKinds(ctx, att.AttemptID, []protocol.EventKind{protocol.EventACPMessageBatch}, afterSeq, 1); nErr == nil && len(nextPage) > 0 {
-					rawTruncated = true
-				}
-			}
+		assistantText, err := s.store.GetAttemptFullAssistantReply(ctx, att.AttemptID)
+		if err != nil {
+			return ""
 		}
 
 		if toolEvents, tErr := s.store.ListAttemptRawEventsByKinds(ctx, att.AttemptID, []protocol.EventKind{protocol.EventACPToolCall}, 0, 50); tErr == nil {
@@ -534,14 +505,13 @@ func (s *Server) renderOneReferencedConversation(ctx context.Context, ref protoc
 		if len(tools) > 0 {
 			tb.WriteString(fmt.Sprintf("Turn %d Tools: %s\n", att.AttemptNo, strings.Join(tools, ", ")))
 		}
-		if assistantText := strings.TrimSpace(msgSB.String()); assistantText != "" {
-			rendered := trimRunesMiddle(assistantText, 2200)
-			if rawTruncated {
-				rendered += "\n[该轮事件过多已截断，回复未完整载入]"
+		for _, input := range tl.InTurnInputs {
+			if input.AttemptID == att.AttemptID {
+				tb.WriteString(fmt.Sprintf("Turn %d User: %s\n", att.AttemptNo, trimRunesMiddle(input.Body, 800)))
 			}
-			tb.WriteString(fmt.Sprintf("Turn %d Assistant:\n%s\n", att.AttemptNo, rendered))
-		} else if rawTruncated {
-			tb.WriteString(fmt.Sprintf("Turn %d Assistant:\n[该轮事件过多已截断，回复未完整载入]\n", att.AttemptNo))
+		}
+		if assistantText != "" {
+			tb.WriteString(fmt.Sprintf("Turn %d Assistant:\n%s\n", att.AttemptNo, trimRunesMiddle(assistantText, 2200)))
 		} else if att.ErrorDetail != "" {
 			tb.WriteString(fmt.Sprintf("Turn %d Status: %s (%s)\n", att.AttemptNo, att.State, att.ErrorDetail))
 		}

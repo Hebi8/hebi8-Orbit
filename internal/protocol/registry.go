@@ -51,6 +51,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "EventVisibility", Values: toStrings(AllEventVisibilities)},
 		{Name: "InboxCategory", Values: toStrings(AllInboxCategories)},
 		{Name: "InboxState", Values: toStrings(AllInboxStates)},
+		{Name: "AssistantPhase", Values: toStrings(AllAssistantPhases)},
 		{Name: "EventKind", Values: toStrings(AllEventKinds)},
 		{Name: "AgentSlashCommandSource", Values: toStrings(AllAgentSlashCommandSources)},
 		{Name: "IDEScheme", Values: toStrings(AllIDESchemes)},

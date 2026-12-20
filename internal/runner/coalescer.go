@@ -1,25 +1,52 @@
 package runner
 
 import (
+	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
+
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
+// ChunkMeta is part of the coalescing key. Two adjacent ACP messages can
+// arrive in one timer window without a tool or thought between them.
+type ChunkMeta struct {
+	Unsolicited bool
+	MessageID   string
+	Phase       protocol.AssistantPhase
+}
+
+func messageChunkMeta(m *acp.SessionUpdateAgentMessageChunk, unsolicited bool) ChunkMeta {
+	meta := ChunkMeta{Unsolicited: unsolicited}
+	if m.MessageId != nil {
+		meta.MessageID = string(*m.MessageId)
+	}
+	for _, fields := range []acp.Meta{m.Meta, m.Content.Text.Meta} {
+		var phase protocol.AssistantPhase
+		if raw := fields["phase"]; len(raw) > 0 && json.Unmarshal(raw, &phase) == nil && slices.Contains(protocol.AllAssistantPhases, phase) {
+			meta.Phase = phase
+			break
+		}
+	}
+	return meta
+}
+
 type attemptChunkBuffer struct {
-	leaseToken  string
-	kind        protocol.EventKind
-	unsolicited bool
-	text        strings.Builder
-	gen         uint64
-	timer       *time.Timer
+	leaseToken string
+	kind       protocol.EventKind
+	meta       ChunkMeta
+	text       strings.Builder
+	gen        uint64
+	timer      *time.Timer
 }
 
 // ChunkFlushFunc is invoked whenever a coalesced chunk window expires or is explicitly flushed.
-type ChunkFlushFunc func(attemptID, leaseToken string, kind protocol.EventKind, text string, unsolicited bool)
+type ChunkFlushFunc func(attemptID, leaseToken string, kind protocol.EventKind, text string, meta ChunkMeta)
 
 // ChunkCoalescer merges consecutive same-kind agent_message_chunk or agent_thought_chunk updates
 // over a fixed 60ms deadline window while guaranteeing strict per-attempt chronological order
@@ -47,7 +74,7 @@ func NewChunkCoalescer(window time.Duration, onFlush ChunkFlushFunc) *ChunkCoale
 	}
 }
 
-func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.EventKind, text string, unsolicited bool) {
+func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.EventKind, text string, meta ChunkMeta) {
 	if text == "" {
 		return
 	}
@@ -63,7 +90,7 @@ func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.Even
 
 	var toFlush *attemptChunkBuffer
 	buf := c.buffers[attemptID]
-	if buf != nil && (buf.kind != kind || buf.unsolicited != unsolicited) {
+	if buf != nil && (buf.kind != kind || buf.meta != meta) {
 		toFlush = buf
 		delete(c.buffers, attemptID)
 		if toFlush.timer != nil {
@@ -74,7 +101,7 @@ func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.Even
 	c.mu.Unlock()
 
 	if toFlush != nil && toFlush.text.Len() > 0 && c.onFlush != nil {
-		c.onFlush(attemptID, toFlush.leaseToken, toFlush.kind, toFlush.text.String(), toFlush.unsolicited)
+		c.onFlush(attemptID, toFlush.leaseToken, toFlush.kind, toFlush.text.String(), toFlush.meta)
 	}
 
 	c.mu.Lock()
@@ -88,10 +115,10 @@ func (c *ChunkCoalescer) Append(attemptID, leaseToken string, kind protocol.Even
 		c.gen++
 		gen := c.gen
 		buf = &attemptChunkBuffer{
-			leaseToken:  leaseToken,
-			kind:        kind,
-			unsolicited: unsolicited,
-			gen:         gen,
+			leaseToken: leaseToken,
+			kind:       kind,
+			meta:       meta,
+			gen:        gen,
 		}
 		// Fixed deadline from segment start (NEVER reset on subsequent appends -> prevents starvation).
 		buf.timer = time.AfterFunc(c.window, func() {
@@ -119,11 +146,11 @@ func (c *ChunkCoalescer) flushAttemptGen(attemptID string, gen uint64) {
 	text := buf.text.String()
 	leaseToken := buf.leaseToken
 	kind := buf.kind
-	unsolicited := buf.unsolicited
+	meta := buf.meta
 	c.mu.Unlock()
 
 	if text != "" && c.onFlush != nil {
-		c.onFlush(attemptID, leaseToken, kind, text, unsolicited)
+		c.onFlush(attemptID, leaseToken, kind, text, meta)
 	}
 }
 
@@ -144,7 +171,7 @@ func (c *ChunkCoalescer) FlushAttempt(attemptID string) {
 	c.mu.Unlock()
 
 	if buf != nil && buf.text.Len() > 0 && c.onFlush != nil {
-		c.onFlush(attemptID, buf.leaseToken, buf.kind, buf.text.String(), buf.unsolicited)
+		c.onFlush(attemptID, buf.leaseToken, buf.kind, buf.text.String(), buf.meta)
 	}
 }
 
@@ -179,7 +206,7 @@ func (c *ChunkCoalescer) Close() {
 	}
 	for _, item := range drained {
 		if item.buf.text.Len() > 0 {
-			c.onFlush(item.attemptID, item.buf.leaseToken, item.buf.kind, item.buf.text.String(), item.buf.unsolicited)
+			c.onFlush(item.attemptID, item.buf.leaseToken, item.buf.kind, item.buf.text.String(), item.buf.meta)
 		}
 	}
 }

@@ -44,7 +44,7 @@ type PendingTaskReactionAction struct {
 // active attempt timeline without queuing it in busd, preserving optional replyTo anchor metadata.
 func (s *Store) RecordBusSayToUserWithReply(
 	ctx context.Context,
-	taskID, attemptID, actorID, body, replyTo, idempotencyKey string,
+	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool,
 ) (protocol.EventRecord, error) {
 	var ev protocol.EventRecord
 	trimmedBody := strings.TrimSpace(body)
@@ -69,7 +69,6 @@ func (s *Store) RecordBusSayToUserWithReply(
 		eventID = "evt_bussay_" + hex.EncodeToString(sum[:12])
 	}
 
-	formatted := trimmedBody + "\n\n"
 	now := time.Now().UnixMilli()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -113,14 +112,7 @@ func (s *Store) RecordBusSayToUserWithReply(
 			}
 		}
 
-		payload := map[string]any{
-			"text":   formatted,
-			"source": "bus_say",
-		}
-		if replyTo != "" {
-			payload["replyTo"] = replyTo
-		}
-
+		payload := protocol.SayPayload(trimmedBody, replyTo, end)
 		rec, err := insertEventTx(ctx, tx, eventInsert{
 			EventID:    eventID,
 			StreamID:   "task:" + taskID,
@@ -196,12 +188,21 @@ func (s *Store) ValidateTaskReactionTarget(ctx context.Context, taskID, targetID
 
 		var evTaskID sql.NullString
 		var evKind string
-		qErr := tx.QueryRowContext(ctx, `SELECT task_id, kind FROM events WHERE event_id = ?`, targetID).Scan(&evTaskID, &evKind)
+		var processOnly bool
+		qErr := tx.QueryRowContext(ctx, `
+          SELECT e.task_id, e.kind, COALESCE(json_extract(e.payload_json, '$.phase')='commentary',0)
+            OR COALESCE(json_extract(e.payload_json,'$.unsolicited'),0)=1
+            OR COALESCE(json_extract(e.payload_json,'$.late_arrival'),0)=1
+            OR (COALESCE(json_extract(e.payload_json,'$.source'),'')<>'bus_say' AND EXISTS (
+              SELECT 1 FROM events f WHERE f.attempt_id=e.attempt_id AND f.kind='attempt.finished'
+                AND json_extract(f.payload_json,'$.replyEventId')<>e.event_id))
+          FROM events e WHERE e.event_id=?
+        `, targetID).Scan(&evTaskID, &evKind, &processOnly)
 		if qErr == nil {
 			if !evTaskID.Valid || strings.TrimSpace(evTaskID.String) != taskID {
 				return fmt.Errorf("%w: targetId %s does not belong to task %s", ErrInvalidInput, targetID, taskID)
 			}
-			if evKind != string(protocol.EventACPMessageBatch) {
+			if evKind != string(protocol.EventACPMessageBatch) || processOnly {
 				return fmt.Errorf("%w: targetId %s is not a prose message event", ErrInvalidInput, targetID)
 			}
 			matchedLocalEvent = true

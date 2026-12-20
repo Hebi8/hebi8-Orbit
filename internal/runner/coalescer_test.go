@@ -13,7 +13,7 @@ func TestChunkCoalescerDefaultWindowIs60ms(t *testing.T) {
 	var flushed []string
 	var flushedAt time.Time
 
-	c := NewChunkCoalescer(0, func(attemptID, leaseToken string, kind protocol.EventKind, text string, unsolicited bool) {
+	c := NewChunkCoalescer(0, func(attemptID, leaseToken string, kind protocol.EventKind, text string, meta ChunkMeta) {
 		mu.Lock()
 		flushed = append(flushed, text)
 		flushedAt = time.Now()
@@ -26,8 +26,8 @@ func TestChunkCoalescerDefaultWindowIs60ms(t *testing.T) {
 	}
 
 	start := time.Now()
-	c.Append("att_default_win", "tok_1", protocol.EventACPMessageBatch, "hello ", false)
-	c.Append("att_default_win", "tok_1", protocol.EventACPMessageBatch, "world", false)
+	c.Append("att_default_win", "tok_1", protocol.EventACPMessageBatch, "hello ", ChunkMeta{})
+	c.Append("att_default_win", "tok_1", protocol.EventACPMessageBatch, "world", ChunkMeta{})
 
 	deadline := time.Now().Add(400 * time.Millisecond)
 	for time.Now().Before(deadline) {

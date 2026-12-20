@@ -1,4 +1,4 @@
-import type { EventRecord, InTurnInput, ReactionEmoji } from '../generated/protocol.ts';
+import type { AssistantPhase, EventRecord, InTurnInput, ReactionEmoji } from '../generated/protocol.ts';
 import { toolVerb } from './format.ts';
 import { thoughtParagraphs } from './thoughtPreview.ts';
 
@@ -13,13 +13,15 @@ export interface ToolStep {
 
 export type WorkItem =
   | { kind: 'thought'; key: string; text: string }
+  | { kind: 'progress'; key: string; text: string; eventIds?: string[] }
   | { kind: 'tool'; key: string; step: ToolStep };
 
 export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
   | { kind: 'input'; key: string; input: InTurnInput }
-  | { kind: 'msg'; key: string; text: string; targetId?: string; eventIds?: string[] }
-  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; replyTo?: string }
+  | { kind: 'msg'; key: string; text: string; targetId?: string; eventIds?: string[];
+      messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean }
+  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; replyTo?: string; phase?: AssistantPhase; late?: boolean }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
   | { kind: 'rollover'; key: string; generation?: number; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
@@ -180,6 +182,8 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
       }
       case 'acp.message_batch': {
         const t = str(p.text);
+        const phase = p.phase === 'final_answer' || p.phase === 'commentary' ? p.phase : undefined;
+        const late = p.late_arrival === true;
         if (str(p.source) === 'bus_say') {
           const trimmed = t.trim();
           if (!trimmed) break;
@@ -196,24 +200,26 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             seq: ev.seq,
             text: trimmed,
             createdAt: ev.createdAt,
-            replyTo,
+            replyTo, phase, late,
           });
           break;
         }
-        if (!t.trim() && last?.kind !== 'msg') break;
         const chunkId = (ev.eventId ?? '').trim();
-        if (last?.kind === 'msg') {
+        const messageId = str(p.messageId) || undefined;
+        const unsolicited = p.unsolicited === true;
+        if (last?.kind === 'msg' && last.unsolicited === unsolicited && last.late === late &&
+            (!messageId || last.messageId === messageId) && (!phase || last.phase === phase)) {
           last.text += t;
           if (!last.targetId && chunkId) last.targetId = chunkId;
           if (chunkId) {
             if (!last.eventIds) last.eventIds = [chunkId];
             else if (!last.eventIds.includes(chunkId)) last.eventIds.push(chunkId);
           }
-        } else {
+        } else if (t.trim()) {
           segs.push({
             kind: 'msg',
             key: `m${ev.seq}`,
-            text: t,
+            text: t, messageId, phase, unsolicited, late, createdAt: ev.createdAt,
             targetId: chunkId || undefined,
             eventIds: chunkId ? [chunkId] : undefined,
           });
@@ -275,4 +281,46 @@ export function lastLiveStep(segs: Segment[]): ToolStep | null {
     }
   }
   return null;
+}
+
+type Reply = Extract<Segment, { kind: 'msg' | 'busReply' }>;
+
+/** The Hub records the result anchor at completion. Older history and in-flight
+ * replies use the same order as the Store. Don't promote a partially loaded
+ * prefix if the known answer has not been hydrated yet. */
+export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEventId?: string): Reply | undefined {
+  let finalSay: Reply | undefined;
+  let finalText: Reply | undefined;
+  let prose: Reply | undefined;
+  let say: Reply | undefined;
+  for (const s of segs) {
+    if (s.kind === 'busReply' && !s.late) {
+      if (s.eventId === replyEventId && replyEventId) return s;
+      if (s.phase === 'final_answer') finalSay = s;
+      say = s;
+    } else if (s.kind === 'msg' && !s.late && !s.unsolicited && s.phase !== 'commentary') {
+      if (replyEventId && (s.targetId === replyEventId || s.eventIds?.includes(replyEventId))) return s;
+      if (s.phase === 'final_answer') finalText = s;
+      prose = s;
+    }
+  }
+  if (replyEventId) return undefined;
+  return finalSay ?? finalText ?? (live ? undefined : prose ?? say);
+}
+
+/** Keep human inputs, intentional Say bubbles and the answer in the transcript.
+ * Retain all other prose inside the single chronological process disclosure. */
+export function projectTurnMessages(
+  segs: readonly Segment[], reply: Reply | undefined, live: boolean, isPA: boolean,
+): Segment[] {
+  const hasSay = isPA && segs.some((s) => s.kind === 'busReply');
+  return segs.map((s) => {
+    if (s.kind !== 'msg' || s === reply || s.late) return s;
+    if (live && !reply && !hasSay && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
+    const time = s.createdAt ?? 0;
+    return {
+      kind: 'work', key: s.key, startedAt: time, endedAt: time,
+      items: [{ kind: 'progress', key: s.key, text: s.text, eventIds: s.eventIds }],
+    };
+  });
 }

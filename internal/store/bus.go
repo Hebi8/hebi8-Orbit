@@ -72,7 +72,7 @@ func (s *Store) ListUnarchivedTasksForBus(ctx context.Context) ([]BusTaskSnapsho
 // RecordBusSayToUser appends a live mid-turn assistant message batch onto the task's
 // active attempt timeline without queuing it in busd.
 func (s *Store) RecordBusSayToUser(ctx context.Context, taskID, attemptID, actorID, body, idempotencyKey string) (protocol.EventRecord, error) {
-	return s.RecordBusSayToUserWithReply(ctx, taskID, attemptID, actorID, body, "", idempotencyKey)
+	return s.RecordBusSayToUserWithReply(ctx, taskID, attemptID, actorID, body, "", idempotencyKey, false)
 }
 
 func stringMapsEqual(a, b map[string]string) bool {

@@ -20,7 +20,7 @@ func TestOutboxErrorDoesNotCorruptRunnerState(t *testing.T) {
 	r := &Runner{
 		runCtx:        ctx,
 		outbox:        outbox,
-		coalescer:     NewChunkCoalescer(50*time.Millisecond, func(string, string, protocol.EventKind, string, bool) {}),
+		coalescer:     NewChunkCoalescer(50*time.Millisecond, func(string, string, protocol.EventKind, string, ChunkMeta) {}),
 		attempts:      map[string]*attemptContext{},
 		sessionOwner:  map[acp.SessionId]string{"sid_b19": "att_b19"},
 		sessions:      map[string]*sessionSlot{},

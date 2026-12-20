@@ -2163,7 +2163,7 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		if err != nil {
 			return err
 		}
-		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev1.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptFailed, errorDetail)); err != nil {
+		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev1.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptFailed, errorDetail, "")); err != nil {
 			return err
 		}
 		ev2, err := insertEventTx(ctx, tx, eventInsert{
@@ -2545,7 +2545,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 	}
 	*events = append(*events, ev2)
 	*events = append(*events, cascadeEvs...)
-	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev2.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptCancelled, reason)); err != nil {
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev2.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptCancelled, reason, "")); err != nil {
 		return nil, err
 	}
 	return dedupeStrings(append(seeds, cascadedIDs...)), nil
@@ -2791,7 +2791,7 @@ func expireAttemptWithDispositionInTx(
 		return err
 	}
 	*events = append(*events, ev)
-	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newAttState, reason)); err != nil {
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newAttState, reason, "")); err != nil {
 		return err
 	}
 	return nil
@@ -3906,41 +3906,11 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 				}
 			}
 
-			// Collect assistant reply text from non-late acp.message_batch events for this attempt.
-			evRows, evErr := tx.QueryContext(ctx, `
-				SELECT payload_json
-				FROM events
-				WHERE attempt_id = ? AND kind = 'acp.message_batch'
-				  AND COALESCE(json_extract(payload_json, '$.late_arrival'), 0) = 0
-				ORDER BY seq ASC
-				LIMIT 2000
-			`, t.AttemptID)
-			if evErr != nil {
-				return evErr
-			}
-			var replySB strings.Builder
-			for evRows.Next() {
-				var pJSON string
-				if err := evRows.Scan(&pJSON); err != nil {
-					evRows.Close()
-					return err
-				}
-				var payload map[string]any
-				if json.Unmarshal([]byte(pJSON), &payload) == nil {
-					if boolField(payload, "late_arrival") {
-						continue
-					}
-					if txt, ok := payload["text"].(string); ok && txt != "" {
-						replySB.WriteString(txt)
-					}
-				}
-			}
-			if err := evRows.Err(); err != nil {
-				evRows.Close()
+			reply, err := selectAttemptReplyTx(ctx, tx, t.AttemptID)
+			if err != nil {
 				return err
 			}
-			evRows.Close()
-			t.ReplyText = strings.TrimSpace(replySB.String())
+			t.ReplyText = reply.text
 			out = append(out, t)
 		}
 		return nil

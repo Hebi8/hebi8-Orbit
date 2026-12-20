@@ -243,11 +243,11 @@ func touchHumanParticipatedEventTx(ctx context.Context, tx *sql.Tx, taskID strin
 	return err
 }
 
-func buildAttemptFinishedParticipatedSummaryTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, newState protocol.AttemptState, detail string) string {
+func buildAttemptFinishedParticipatedSummaryTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, newState protocol.AttemptState, detail, answer string) string {
 	detail = compactOneLineSummary(detail, 240)
 	switch newState {
 	case protocol.AttemptSucceeded:
-		if reply := compactOneLineSummary(loadAttemptAssistantReplyTx(ctx, tx, att.AttemptID, 220), 220); reply != "" {
+		if reply := compactOneLineSummary(answer, 220); reply != "" {
 			return reply
 		}
 		if att.OutputDeliveryID != "" {

@@ -620,6 +620,7 @@ func (s *Server) executeBusFanout(
 }
 
 type runnerDelegateBusSayRequest struct {
+	End             bool            `json:"end,omitempty"`
 	CallerTaskID    string          `json:"callerTaskId"`
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
@@ -653,11 +654,15 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if req.End && req.To != "user" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "end requires to=user")
+		return
+	}
 	// Case 1: Live mid-turn message to user -> either correlate a reverse single-emoji reaction reply
 	// when reply_to references a human reaction feedback msg_id, or append EventACPMessageBatch (busReply).
 	if req.To == "user" {
 		replyTo := strings.TrimSpace(req.ReplyTo)
-		if replyTo != "" {
+		if replyTo != "" && !req.End {
 			if emoji, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
 				origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
 				if upErr != nil {
@@ -705,7 +710,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			}
 		}
 
-		ev, err := s.store.RecordBusSayToUserWithReply(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey)
+		ev, err := s.store.RecordBusSayToUserWithReply(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey, req.End)
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 			return

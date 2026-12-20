@@ -1228,7 +1228,7 @@ func lookupAnyTaskWorktreeDisplayTx(ctx context.Context, tx *sql.Tx, taskID stri
 	return ""
 }
 
-// GetAttemptAssistantText returns the full concatenated acp.message_batch text for attemptID.
+// GetAttemptAssistantText returns the projected reply for the sealed attempt.
 func (s *Store) GetAttemptAssistantText(ctx context.Context, attemptID string) (string, error) {
 	var out string
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {

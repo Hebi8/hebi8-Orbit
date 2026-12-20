@@ -63,13 +63,23 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         seq: ++seq, createdAt: startedAt + 14_000, body: '请把插图也留在正文里。' }];
     }
     if (task.taskId === 'hebi8') {
+      event('acp.message_batch', { text: '核对会话和交付记录。', phase: 'commentary' });
       event('acp.message_batch', {
         text: '漫游前后的图片摘要已对齐，先给你报个平安。\n\n',
         source: 'bus_say',
         replyTo: 'event-1',
       });
     }
-    if (reply) event('acp.message_batch', { text: reply });
+    if (reply) {
+      const completed = attempt.state === 'succeeded';
+      const primary = task.taskId === 'hebi8';
+      event('acp.message_batch', { text: reply, ...(primary && { source: 'bus_say' }),
+        ...(completed && { phase: 'final_answer' }) });
+      if (completed) {
+        (tl.replyEventIds ??= {})[attempt.attemptId] = events.at(-1)!.eventId;
+        if (primary) event('acp.message_batch', { text: '已汇总两处工作区的进度。' });
+      }
+    }
     raw.set(attempt.attemptId, events);
     return attempt;
   }

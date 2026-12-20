@@ -110,7 +110,7 @@ test('an offline mutation rechecks local time at dispatch, even if the hidden ta
   expect(http).toHaveBeenCalledExactlyOnceWith('/api/tasks/lunar/timeline?includeRaw=0', expect.anything());
 });
 
-test('one disclosure keeps both intermediate and final prose outside the fold', async () => {
+test('one disclosure keeps intermediate updates readable and the final reply visible', async () => {
   const segs = [
     { kind: 'work', key: 'a', startedAt: 0, endedAt: 100, items: [{ kind: 'thought', key: 't', text: 'Plan' }] },
     { kind: 'msg', key: 'b', text: 'First paragraph' },
@@ -123,9 +123,12 @@ test('one disclosure keeps both intermediate and final prose outside the fold', 
   expect(host.querySelectorAll('.proc-summary')).toHaveLength(1);
   expect(host.querySelector('.proc-summary').textContent).toContain('过程 · 思考与 1 步调用');
   expect(host.querySelector('.proc-details').textContent).not.toContain('paragraph');
-  expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['First paragraph', 'Last paragraph']);
+  expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['Last paragraph']);
   await act(async () => host.querySelector('.proc-summary').click());
   expect(host.querySelector('.proc-body').textContent).toContain('Run checks');
+  expect(host.querySelector('.proc-body').textContent).toContain('First paragraph');
+  expect(host.querySelector('.proc-body').textContent).not.toContain('Last paragraph');
+  expect(host.querySelector('.turn-answer').textContent).toContain('Last paragraph');
 });
 
 test('orbital phase glyphs encode machine role, folders and archive actions without object icons', async () => {

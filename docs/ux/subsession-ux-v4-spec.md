@@ -108,8 +108,10 @@
 
 运行中输入普通追问时，Enter 先送信箱，当前轮未接收则保留给下一轮。排队期间允许编辑、撤回或显式打断。收到后按交付顺序在原回合显示用户气泡，保留原始文字与发送时间。配置变更、引用和批注继续按独立回合发送。⌘↵ 保留立即打断。
 
-### 5. One process disclosure per turn and permanent prose
-- Keep the raw event order and render all prose blocks in order. Collect the reasoning and tool entries for each turn in one expandable chronological list. Its completed summary reads `过程 · 思考与 N 步调用` when both kinds are present.
+### 5. One process disclosure per turn and a permanent answer
+- 每回合只保留一个过程入口。思考、工具、过程文字和输出尾注按时间顺序合并，回合结束自动收起。结束后可以手动重开，后续刷新保持用户选择。后续回合开始时不得隐藏历史最终答复。
+- Hebi8 使用 `bus_say(to="user", body=..., end=true)` 标明正式答复。普通会话可直接返回最终正文。主动发言和已确认的用户追问始终在过程外按时间排列。表情入口只出现在主动发言与最终答复上。
+- 根据 Hub 返回的 `replyEventIds[attemptId]` 定位正文首个事件。未加载到指定事件时不得把分页前缀标成结果。没有锚点的历史记录按正式 Say、标明阶段的最终消息、最后一组普通正文、最后一条 Say 的顺序选取。
 - **流式过程组**：末尾活动组保持固定首排状态、工具计数和耗时；第二排展示最新完整有效思考段落，跳过 agy 占位句与未闭合 Markdown 标题。展开时直接进入单层时间顺序目录，思考按段落展开，连续已完成读取合并为一行。
 - **反馈与降噪**：`acp.compact_done` 和会话 rollover 在时间线中显示中性反馈；工具失败不在过程摘要或步骤行显示红色错误标记；已处理审批不附在回答末尾，只保留待处理审批卡。
 - **多轮正文永久可见**：多轮对话中每一轮的正式正文回复**永久直接保留可见**，发起下一轮对话绝不把前文折起或隐藏。

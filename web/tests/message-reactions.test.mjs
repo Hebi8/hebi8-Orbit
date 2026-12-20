@@ -475,3 +475,48 @@ it('disables reaction chips on archived sessions', async () => {
     turnView.unmount();
   }
 });
+
+it('closes the live disclosure on completion and keeps progress out of reaction targets', () => {
+  const events = [
+    { seq: 1, eventId: 'th', kind: 'acp.thought_batch', payload: { text: 'Check the file' } },
+    { seq: 2, eventId: 'note', kind: 'acp.message_batch', payload: { text: 'Checking progress', phase: 'commentary' } },
+    { seq: 3, eventId: 'call', kind: 'acp.tool_call', payload: { toolCallId: 'tc', title: 'read', status: 'completed' } },
+  ];
+  const render = (live) => createElement(Segments, { taskId: 't', live, segs: buildSegments(events) });
+  const view = mountWithQuery(render(true));
+  try {
+    const { container } = view;
+    act(() => container.querySelector('.proc-summary').click());
+    expect(container.querySelector('.proc-progress').textContent).toContain('Checking progress');
+    expect(container.querySelector('[data-reaction-target]')).toBeNull();
+    events.push({ seq: 4, eventId: 'reply', kind: 'acp.message_batch', payload: { text: 'Checks passed' } });
+    view.rerender(render(false));
+    expect(container.querySelectorAll('.proc-summary')).toHaveLength(1);
+    expect(container.querySelector('.proc-summary').getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).not.toContain('Checking progress');
+    expect(container.querySelector('.turn-answer').textContent).toContain('Checks passed');
+    expect([...container.querySelectorAll('[data-reaction-target]')].map((e) => e.dataset.reactionTarget)).toEqual(['reply']);
+    act(() => container.querySelector('.proc-summary').click());
+    view.rerender(render(false));
+    expect(container.querySelector('.proc-body')).toBeTruthy();
+    expect(container.querySelector('.proc-body .react-chip')).toBeNull();
+  } finally { view.unmount(); }
+});
+
+it('keeps Say bubbles and exactly one Hebi8 conclusion with a provider epilogue', () => {
+  const segs = buildSegments([
+    { seq: 1, eventId: 'start', kind: 'acp.message_batch', payload: { text: 'Initial notes' } },
+    { seq: 2, eventId: 'say', kind: 'acp.message_batch', payload: { source: 'bus_say', text: 'First update' } },
+    { seq: 3, eventId: 'answer', kind: 'acp.message_batch', payload: { source: 'bus_say', phase: 'final_answer', text: 'All done' } },
+    { seq: 4, eventId: 'echo', kind: 'acp.message_batch', payload: { text: 'Provider echo' } },
+  ]);
+  const view = mountWithQuery(createElement(Segments, { taskId: 'pa', segs, isPA: true }));
+  try {
+    const { container } = view;
+    expect(container.querySelectorAll('.bus-reply-bubble')).toHaveLength(2);
+    expect(container.querySelectorAll('.turn-answer')).toHaveLength(1);
+    expect(container.querySelector('.turn-answer').dataset.eventId).toBe('answer');
+    expect(container.textContent).not.toMatch(/Initial notes|Provider echo/);
+    expect(container.querySelectorAll('[data-reaction-target]')).toHaveLength(2);
+  } finally { view.unmount(); }
+});
