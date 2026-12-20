@@ -237,7 +237,7 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 				       notified_count, last_notified_at, created_at, read_at
 				FROM direct_messages
 				WHERE to_mailbox_id = ? AND state = 'unread'
-				ORDER BY CASE WHEN ? AND from_mailbox_id = 'user' AND idempotency_key GLOB 'pending_input:*'
+				ORDER BY CASE WHEN ? AND from_mailbox_id = 'user' AND priority = 'urgent' AND idempotency_key GLOB 'pending_input:*'
                                   AND json_extract(meta_json,'$.pending_input_id') IS NOT NULL
 				              THEN 0 ELSE 1 END, msg_seq ASC
 				LIMIT ?

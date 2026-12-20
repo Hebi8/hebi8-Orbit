@@ -2054,7 +2054,7 @@ func (s *Server) mirrorPendingInputToBusWithKey(ctx context.Context, task protoc
 		idemKey = "pending_input:" + pi.InputID
 	}
 	priority := "normal"
-	if actorKind == protocol.ActorHuman && pi.Source == protocol.PendingSourceHuman {
+	if store.IsDirectHumanFollowup(actorKind, pi.Source, pi.Payload) {
 		priority = "urgent"
 	}
 	if _, err := s.bus.Say(mCtx, busSayRequest{

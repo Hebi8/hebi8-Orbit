@@ -13,7 +13,7 @@ import (
 )
 
 func humanFollowup(m busDirectMessage) bool {
-	return m.FromMailboxID == "user" && strings.HasPrefix(m.IdempotencyKey, "pending_input:")
+	return m.Priority == "urgent" && m.FromMailboxID == "user" && strings.HasPrefix(m.IdempotencyKey, "pending_input:")
 }
 
 type runnerDelegateBusReadRequest struct {
