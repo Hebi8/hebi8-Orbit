@@ -1858,12 +1858,15 @@ func (s *Server) ensureBusTaskMailboxLocked(ctx context.Context, task protocol.T
 		title = task.TaskID
 	}
 	if task.ArchivedAt == nil {
-		cancelCutoff, cErr := s.store.LatestTaskCancelSuppressionCutoff(ctx, task.TaskID)
-		if cErr != nil {
-			return cErr
+		receipts, err := s.store.GetChildReceiptState(ctx, task.TaskID)
+		if err != nil {
+			return err
 		}
-		if task.State == protocol.TaskStateCancelled || cancelCutoff > 0 {
-			if err := s.suppressOrdinaryChildReceiptsWakeUpTo(ctx, task.TaskID, task.State == protocol.TaskStateCancelled, cancelCutoff); err != nil {
+		if receipts.Steering {
+			lifecycle, presence = "active", "running"
+		}
+		if receipts.Stopped || receipts.ResumedAt > 0 {
+			if err := s.suppressOrdinaryChildReceiptsWakeUpTo(ctx, task.TaskID, receipts.Stopped, receipts.ResumedAt-1); err != nil {
 				return err
 			}
 		}

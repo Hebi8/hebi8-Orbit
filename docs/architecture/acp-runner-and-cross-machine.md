@@ -148,7 +148,7 @@ stateDiagram-v2
      - 人类点击批准或拒绝时，Hub 校验 `optionId ∈ options_json`、`state = 'pending'`、`expires_at > now`、`attempt_id` 与 `payload_sha256` 一致，原子生成固定 `decision_id`，把状态推进至 **`approved_pending_delivery`** 或 **`rejected_pending_delivery`** 并推给对应 Runner；
      - **网络瞬断（`runnerInstanceId` 未变）**：重连握手 `runner.hello` 上报 `livePendingApprovalIds` 与 `handledApprovalDecisions`。Hub 先吸收 `handledApprovalDecisions`，再把仍处于 `*_pending_delivery` 且句柄仍在 `livePendingApprovalIds` 的决定经 `hub.welcome.reconcile.redeliverApprovals` **主动重发**；Runner 按 `decisionId` 幂等去重，回写 ACP 后记录本地 `handledApprovals` 并通过 Outbox 上报 `approval_ack`，Hub 置 `consumed_allowed` 或 `consumed_rejected`（**拒绝态严格保留，绝不覆写为允许**）。
      - **进程重启（`runnerInstanceId` 改变，内存句柄消失）**：
-       - 原本仍为 `pending`（决定从未下发）或 `rejected_pending_delivery`（确定未放行）的审批 → 标为 **`expired`**（Attempt 标 `expired`，确定工具未执行，提供「安全重跑」）；
+       - 原本仍为 `pending`（决定从未下发）或 `rejected_pending_delivery`（确定未放行）的审批 → 标为 **`expired`**（该工具未执行。整轮若已派发且无法确认未开工，提示先核对现场）；
        - 原本已处于 **`approved_pending_delivery`**（批准已发往 Runner，但在回写 ACP 与本地记账/回执之间发生崩溃，工具可能已经执行）→ 标为 **`uncertain`**，关闭旧批准入口，对应 Attempt 标 **`needs_verification`**，明确提示「**批准期间 Runner 重启，工具可能已执行，请核对现场后再决定是否重跑**」，绝不误导为"安全重跑"。
 
 ### 边界 5：不迷信退出码与工具拒绝静默放过

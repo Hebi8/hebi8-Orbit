@@ -225,44 +225,43 @@ var (
 	ErrTaskCancelled = errors.New("task is cancelled")
 )
 
-// LatestTaskCancelledAt returns the timestamp (ms) of the latest task.cancelled event on taskID,
-// or 0 if taskID has never been cancelled.
-func (s *Store) LatestTaskCancelledAt(ctx context.Context, taskID string) (int64, error) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return 0, nil
-	}
-	var ts int64
-	err := s.ro.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(created_at), 0)
-		FROM events
-		WHERE task_id = ? AND kind = ?
-	`, taskID, string(protocol.EventTaskCancelled)).Scan(&ts)
-	return ts, err
+// ChildReceiptState distinguishes a human Stop from the cancelled state during
+// Steer, before the queued replacement has started.
+type ChildReceiptState struct {
+	Stopped   bool
+	Steering  bool
+	ResumedAt int64
 }
 
-// LatestTaskCancelSuppressionCutoff returns the upper-bound message timestamp (ms) for suppressing
-// pre-resume unread ordinary child receipts after a user cancellation on taskID (or 0 if never cancelled).
-// If the user manually resumed taskID after cancelling it, the cutoff is clamped right before the first
-// post-cancel attempt so pre-resume receipts are suppressed while post-resume receipts still wake normally.
-func (s *Store) LatestTaskCancelSuppressionCutoff(ctx context.Context, taskID string) (int64, error) {
-	cancelAt, err := s.LatestTaskCancelledAt(ctx, taskID)
-	if err != nil || cancelAt <= 0 {
-		return 0, err
+// GetChildReceiptState uses the persisted cancellation intent. A Runner may
+// acknowledge Stop with attempt.finished only, or already have buffered a
+// success. Find the first subsequent ordinary turn by attempt order on the Hub.
+func (s *Store) GetChildReceiptState(ctx context.Context, taskID string) (ChildReceiptState, error) {
+	var cancelled, drain, hasStop bool
+	var next sql.NullInt64
+	err := s.ro.QueryRowContext(ctx, `
+		SELECT t.state = 'cancelled', t.pending_queue_drain, a.attempt_id IS NOT NULL, (
+			SELECT r.started_at FROM attempts r
+			WHERE r.task_id = t.task_id AND r.attempt_no > a.attempt_no
+			  AND r.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			ORDER BY r.attempt_no LIMIT 1
+		)
+		FROM tasks t
+		LEFT JOIN attempts a ON a.attempt_id = (
+			SELECT attempt_id FROM attempts
+			WHERE task_id = t.task_id AND cancel_requested = 1 AND cancel_reason_kind = 'human'
+			ORDER BY attempt_no DESC LIMIT 1
+		)
+		WHERE t.task_id = ?
+	`, taskID).Scan(&cancelled, &drain, &hasStop, &next)
+	if err != nil {
+		return ChildReceiptState{}, err
 	}
-	var nextAttemptAt int64
-	if qErr := s.ro.QueryRowContext(ctx, `
-		SELECT COALESCE(MIN(created_at), 0)
-		FROM attempts
-		WHERE task_id = ? AND created_at > ?
-	`, strings.TrimSpace(taskID), cancelAt).Scan(&nextAttemptAt); qErr == nil && nextAttemptAt > cancelAt {
-		cutoff := nextAttemptAt - 1
-		if cutoff < cancelAt {
-			cutoff = cancelAt
-		}
-		return cutoff, nil
-	}
-	return cancelAt, nil
+	return ChildReceiptState{
+		Stopped:   (cancelled && !drain) || (hasStop && !next.Valid),
+		Steering:  cancelled && drain,
+		ResumedAt: next.Int64,
+	}, nil
 }
 
 // BindChildReceiptBatchKey atomically stamps an immutable receipt_batch_key onto pending

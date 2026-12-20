@@ -222,7 +222,9 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
      - `bus_say(to="user")` 不进 `busd` 队列，直接向当前活跃 Attempt 写入 `EventACPMessageBatch`（`visibility="raw_acp"`, `source="bus_say"`）并广播；`bus_say(to="@parent" | "tsk_...")` 校验目标存在且未归档后投递 `busd` 并在发送方时间线写入 `EventDelegationSent`；
      - 运行中会话收到普通文本排队追问（无 `steer` / 路由 / 模型 / 引用覆写）时，同步向 `busd` 投递镜像消息（`idempotency_key: "pending_input:" + inputID`, `meta: {"pending_input_id": inputID}`）：其唯一作用是让运行中回合通过 `hook-check` / `bus_read` 提前感知并消费排队输入（`ConsumePendingInputInTurn` 强校验当前 Attempt 活跃、未设置 `cancel_requested`、且未被 `tasks`/`attempts`/`task_rollover_state` 绑定为 Steer 目标）；用户删除/Steer 或原生队列消费派发排队项时，Hub 异步调用 `POST /v1/messages/ack` 精确标读对应 `pending_input:<inputID>` 镜像；**`WakeClaimLoop` 永不使用 `pending_input:*` 镜像发起 `followup`**（一律跳过并在 `AckWake(consume_items=true)` 中顺手清理），彻底消灭原生队列与 `WakeClaimLoop` 的双跑竞态；
      - `WakeClaimLoop(host_id="orbit-hub")` 按 `taskID` 持有与 `bus_read` 共用的互斥锁，认领到期唤醒票后先调只读 `/v1/wake/inspect` 精确拉取本票真实直达消息与未消费 feed 条目（若已全部消费或仅含 `pending_input:*` 镜像则直接 `AckWake(consume_items=true)` 不发空唤醒；若目标 Task 刚启动活跃 Attempt 则同步 `presence="running"` 并 `NackWake` 留给活跃回合处理），再携带绑定到新 `attemptID` 的 `bus_wake:<ticket_id>` 原子幂等凭据调用 `followupTaskWithTrigger`（若未派发前因 `ERR_HEBI8_OPENING` 等失败走 `FailUndispatchedAttempt`，同一写事务回滚删除该 `bus_wake` 凭据确保 `NackWake` 后可重试），**仅在提交成功（2xx）后**调用 `AckWake(consume_items=true)` 原子标已读并按连续前缀推进订阅游标，提交失败则 `NackWake` 保持消息与游标完整无损。
-   - 后续演进：待稳定运行后，可将现行专用的 `child_parent_notifications`（[child_wakeup.go](../../internal/hub/child_wakeup.go)）与任务组共享 `board` 平滑收敛为 `busd` 的直达信箱与 `board:<root_task_id>` 主题。
+   - **子会话回执**。Hub 在 `child_parent_notifications` 固定单次或批次的 `receipt_batch_key`，用同一键向父信箱幂等投递，并在 Hub 写事务内确认通知、追加 `task.child_receipt`。总线暂时不可用时保留待投递项。显式关闭总线的部署沿用直接追问路径。
+     - 运行中只提示未读和消息引用。空闲时，仅有子回执的票据合并为一次 `child_result`，混有其他消息时沿用 `followup`。Agent 可用 `bus_read(msg_id=...)` 取回完整内容，时间线可独立展开。
+     - 用户停止时以 `attempts.cancel_requested` 和 `cancel_reason_kind='human'` 为准，保留普通回执并禁止自动唤醒。按回合序号找到下一次普通回合，以 Hub 的 `started_at` 区分恢复前后的回执。Steer 不计为用户停止。
 
 ### 6.2 构建、跨平台发布与 Fleet 自更新联动
 
@@ -265,7 +267,7 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
     - 增量迁移列索引（`bus_delivered`、`pending_step`、`wave2_settled`）严格在 `ensureColumnTx` / 表结构迁移完成后创建，保障旧库平滑零报错升级。
 - **同批并行子会话 Fan-in Barrier**：
   - Agent 派发子会话默认 `settle_policy="barrier"`（`barrier_group` 默认为派发回合 `delegated_by_attempt_id`），人手 REST 默认 `immediate`。
-  - `ProcessPendingChildNotifications` 在全部同组兄弟收敛或任一兄弟失败/需核对/审查升级时，将已就绪子会话结果合并为单条 `TriggerChildResult` 回传并在同一写事务内原子确认整批 `child_parent_notifications`。
+  - `ProcessPendingChildNotifications` 在全部同组兄弟收敛或任一兄弟失败/需核对/审查升级时，将已就绪结果合并为一条信箱回执。每批用固定成员生成去重键，按 §6.1 的消费与唤醒规则处理。
 - **Hub 托管 `Worker ⇄ Reviewer` 有界门闩环（`task_review_gates`）**：
   - 子会话可声明 `reviewGate`（`adapter`/`model`/`effort`/`rubric`/`maxRounds`，默认 2 轮、上限 3 轮），由 Hub 状态机在同父下派生/复用深度为 1 的兄弟 `reviewer`（`notify_parent=false`），通过 `<review_verdict status="approved|changes_requested">` 驱动零父唤醒自修订、通过解锁（发 `review:<workerTaskId>=approved` 事实信号）或超轮熔断升级。
   - `task_review_gates` 通过 `pending_step`、`revise_input_id` 与 `revise_attempt_id` 精确绑定第 2+ 轮修订对应的预期输入/Attempt（在排队消费、回合内 `bus_read` 销队或 Steer 接替时同步更新），避免被修订入队前已在跑的旧人工追问 Attempt 抢先消耗审查轮次。

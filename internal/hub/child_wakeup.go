@@ -361,6 +361,21 @@ func (s *Server) deliverOneChildNotification(
 	return s.deliverSingleChildNotification(ctx, item, nowMs, handledAttempts)
 }
 
+// Preserve receipts for inspection when busd was unavailable during Stop.
+// A batch may wake if at least one member settled after the parent resumed.
+func (s *Server) suppressChildReceiptAfterStop(ctx context.Context, parentID string, batch ...store.PendingChildParentNotification) (bool, error) {
+	receipts, err := s.store.GetChildReceiptState(ctx, parentID)
+	if err != nil || receipts.Stopped || receipts.ResumedAt == 0 {
+		return receipts.Stopped, err
+	}
+	for _, n := range batch {
+		if n.CreatedAt >= receipts.ResumedAt {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (s *Server) deliverSingleChildNotification(
 	ctx context.Context,
 	item store.PendingChildParentNotification,
@@ -456,7 +471,11 @@ func (s *Server) deliverSingleChildNotification(
 			handledAttempts[item.ChildAttemptID] = true
 			return childNotifDone
 		}
-		parentStopped := parentTask.State == protocol.TaskStateCancelled
+		parentStopped, stopErr := s.suppressChildReceiptAfterStop(ctx, item.ParentTaskID, item)
+		if stopErr != nil {
+			_ = s.store.RecordChildParentNotificationError(ctx, item.ChildAttemptID, stopErr.Error(), nowMs)
+			return childNotifDeferredError
+		}
 		idempKey := lockedSingleKey
 		if idempKey != "" {
 			// Persisted receipt_batch_key is strictly authoritative across crash/retry replays!
@@ -543,7 +562,7 @@ func (s *Server) deliverSingleChildNotification(
 			return childNotifDone
 		}
 		if !noWake {
-			if latestParent, lpErr := s.store.GetTask(ctx, item.ParentTaskID); lpErr == nil && latestParent.State == protocol.TaskStateCancelled {
+			if stopped, err := s.suppressChildReceiptAfterStop(ctx, item.ParentTaskID, item); err == nil && stopped {
 				parentStopped = true
 				noWake = true
 				_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(item.ParentTaskID), []string{sayResp.Message.MsgID})
@@ -736,7 +755,11 @@ func (s *Server) deliverBarrierBatchNotificationWithKey(
 			}
 			return childNotifDone
 		}
-		parentStopped := parentTask.State == protocol.TaskStateCancelled
+		parentStopped, stopErr := s.suppressChildReceiptAfterStop(ctx, parentTaskID, batch...)
+		if stopErr != nil {
+			_ = s.store.RecordChildParentNotificationsError(ctx, attemptIDs, stopErr.Error(), nowMs)
+			return childNotifDeferredError
+		}
 		if !parentStopped {
 			if needsVerify, vErr := s.store.TaskNeedsVerification(ctx, parentTaskID); vErr == nil && needsVerify {
 				_ = s.store.RecordChildParentNotificationsError(ctx, attemptIDs, "parent task requires verification before wakeup", nowMs)
@@ -842,7 +865,7 @@ func (s *Server) deliverBarrierBatchNotificationWithKey(
 			}
 		}
 		if !parentStopped {
-			if latestParent, lpErr := s.store.GetTask(ctx, parentTaskID); lpErr == nil && latestParent.State == protocol.TaskStateCancelled {
+			if stopped, err := s.suppressChildReceiptAfterStop(ctx, parentTaskID, batch...); err == nil && stopped {
 				parentStopped = true
 				_, _ = s.bus.SuppressMessagesWake(ctx, taskMailboxID(parentTaskID), []string{sayResp.Message.MsgID})
 			}

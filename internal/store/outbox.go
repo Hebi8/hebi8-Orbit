@@ -1322,7 +1322,8 @@ func applyStateFrameTx(
 				evVis = protocol.VisibilityInbox
 			}
 			if !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
-				if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, ts); err != nil {
+				// Compare receipt time to the parent resume time on the same Hub clock.
+				if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newState, time.Now().UnixMilli()); err != nil {
 					return err
 				}
 			}

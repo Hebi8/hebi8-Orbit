@@ -93,6 +93,8 @@ CREATE TABLE tasks (
   created_by          TEXT NOT NULL CHECK (created_by IN ('human', 'pa', 'annotation', 'template', 'cli')),
   idempotency_key     TEXT UNIQUE,                -- 防 PA/客户端/重试重复建单
   version             INTEGER NOT NULL DEFAULT 1, -- 乐观锁
+  ready_version       INTEGER NOT NULL DEFAULT 1, -- 任务可审阅产出的版本
+  seen_ready_version  INTEGER NOT NULL DEFAULT 0, -- 同工作区各设备共享的已读版本
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   archived_at         INTEGER,
@@ -605,6 +607,7 @@ projects:
 | 分类 | 端点 | 关键契约 |
 |---|---|---|
 | **总览与收件箱** | `GET /api/bootstrap` | **在单个只读事务内**返回 `projects`、`machines`、`openInboxItems`、`setup`、已存在的 `hebi8MainTaskId`（只读解析，零写副作用）与同一快照时刻的 `snapshotSeq`，确保后续 WS 衔接无缺口且 `Hebi8` 页首屏可并发拉取时间线 |
+| **跨端已读** | `POST /api/tasks/seen` | `{entries:[{taskId,readyVersion}]}` 每批至多 2000 项。取已读最大值，上限为当前任务的 `readyVersion`。返回 `seenTasks`，有变化时通过 `task.seen_updated` 广播。启动快照包含 `seenTasks`，任务与收件箱行携带 `seenReadyVersion`。不推进 Hebi8 参与信箱或 Agent 消息游标。 |
 | **任务管理** | `POST /api/projects/:projectId/tasks` | 必填 `goal`、`requiredCapability?`、`adapter?`、`config?`；支持 `Idempotency-Key`；路由解析后统一做权限护栏（PA 禁入 `ssh_deploy`） |
 | | `GET /api/tasks?archived=only&topLevelOnly=1` | `machineId` 按最大 `attempt_no` 的机器筛选，与项目和搜索一起在排序、200 条上限前生效。顶层归档全量返回 `projectCounts`、`machineCounts`、`totalCount`。无执行记录的任务不计入任一机器。 |
 | | `POST /api/tasks/:taskId/sources` | 与创建任务的 `sources[]` 共用校验，只写 `link`、`file`、`h8s`、`h8c`。[锚点格式与旧库迁移](../ux/ade-roadmap-and-pipeline-spec.md#wave-1) 保留历史 `nmem` 引用，禁止新增或单独删除。 |
@@ -686,6 +689,7 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
   "leaseTtlMs": 45000,
   "reconcile": {
     "ackedOutboxByAttempt": { "att_01J...": 42 }, // 告知 Runner 严格从 outboxSeq = 43 顺序补发
+    "leaseExpiresByAttempt": { "att_01J...": 1795460045000 }, // 同实例重连且未过期的租约期限
     "abortAttemptIds": ["att_01OLD..."],          // Hub 侧已判过期/取消的 attempt，Runner 立刻停止新操作
     "redeliverApprovals": [                       // 仅面向仍持有句柄的同 runnerInstanceId 重发待送达决定
       { "approvalId": "apr_01J...", "decisionId": "dec_01J...", "attemptId": "att_01J...", "payloadSha256": "...", "optionId": "allow" }
@@ -698,12 +702,13 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 
 | 方向 | 帧 `type` | 关键字段与幂等语义 |
 |---|---|---|
-| Hub → Runner | `attempt.dispatch` | `{ attemptId, taskId, projectId, leaseToken, adapter, wbSessionId, providerSessionId?, expectedSessionCwd?, desiredConfig, systemPromptAppend?, inputDelivery?: { deliveryId, gitRef, headSha, blobs[] }, prompt, requiredResources[] }`。Runner 用 `attemptId` 去重，重复收到相同 `attemptId + leaseToken` 直接 ACK。 |
+| Hub → Runner | `attempt.dispatch` | `{ attemptId, taskId, projectId, leaseToken, serverTime, dispatchedAt, leaseExpiresAt, adapter, wbSessionId, providerSessionId?, expectedSessionCwd?, desiredConfig, systemPromptAppend?, inputDelivery?: { deliveryId, gitRef, headSha, blobs[] }, prompt, requiredResources[] }`。Runner 用 `attemptId` 去重，重复收到相同 `attemptId + leaseToken` 直接 ACK。 |
 | Hub → Runner | `attempt.cancel` | `{ attemptId, leaseToken }` → 触发 ACP `session/cancel` 与子进程清理。 |
 | Hub → Runner | `approval.decision` | `{ approvalId, decisionId, attemptId, payloadSha256, optionId, decidedBy }` → Runner 按 `decisionId` 幂等去重；核对内存挂起句柄的 `approvalId + payloadSha256` 一致后回写 ACP `session/request_permission` 响应，再通过统一 Outbox 上报 `approval_ack`。若句柄已不在，回报 `approval.stale`。 |
 | Hub → Runner | `session.close` | `{ wbSessionId, providerSessionId }` → 进入该 session 串行队列并关闭空闲 worker。 |
 | Hub → Runner | `runner.config` / `runner.rpc` | 热下发每机 Agent 覆盖配置或按需触发 `probe \| test_agent \| install_bridge \| list_dirs \| check_repo`（详见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)）。 |
-| Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`；Hub 仅续延仍处于活跃态且未过期的 `attempts.lease_expires_at`。 |
+| Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, heartbeatSeq?, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`；Hub 仅续延仍处于活跃态且未过期的 `attempts.lease_expires_at`。 |
+| Hub → Runner | `hub.heartbeat_ack` | 对宣告 `lease.v2` 的 Runner 回传 `heartbeatSeq`、`serverTime`、`leaseTtlMs`、`renewedUntilByAttempt` 和 `expiredAttemptIds`。Runner 在开工前和执行期间按本地单调时钟检查期限。 |
 | Runner → Hub | `attempt.outbox_batch` | **每 Attempt 唯一有序通道**（统一承载事件、状态变更、审批请求、审批回执、交付发布、消息板帧）：`{ attemptId, leaseToken, items: [{ outboxSeq, eventId, frameType, payload, ts }] }`。 |
 | Hub → Runner | `hub.outbox_ack` | `{ attemptId, ackedOutboxSeq, acceptedMode: 'active' \| 'late_history' }`。Hub 严格按连续序号推进，确认后 Runner 才裁剪本地 Outbox。 |
 
@@ -722,5 +727,5 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
    - 假设 `mac-node` 断网超过 `leaseTtlMs`（如 90s > 45s），Hub 将 `att_1` 判为 `expired`，随后用户手动重跑启动了 `att_2`。
    - 当 `mac-node` 重连并补交 `att_1` 的 `outbox_batch`（含 `delivery_published` 或 `state=succeeded`）时：
      - Hub 校验发现 `att_1` 已非活跃态或 `tasks.active_attempt_id !== 'att_1'`，自动切入 **`late_history` 独立写入路径**；
-     - 仅写入带 `late_arrival: true` 的 `events` 审计记录和 `deliveries(late_arrival = 1)` 只读历史档案（不丢失已算出的工作成果）；
+     - 以 `late_arrival: true` 标记历史事件，交付以 `deliveries(late_arrival = 1)` 供只读回看。旧尝试的 `executionDisposition` 区分 `confirmed_unstarted`、`possibly_executed`、`late_completed` 和 `late_terminal`。迟到终态仅记录在原尝试上，不再触发回传。
      - **严禁触碰当前主状态**：不修改 `tasks.state` / `tasks.active_attempt_id` / `tasks.latest_delivery_id`，**不向 `inbox_items` 挂新的待审卡，绝不把 `att_2` 正在处理的 `annotations` 改标为 `addressed`**。
