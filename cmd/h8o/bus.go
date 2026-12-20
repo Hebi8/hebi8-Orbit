@@ -265,7 +265,23 @@ func runBusRead(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if v := strings.TrimSpace(*msgID); v != "" {
 			payload["msg_id"] = v
 		}
-		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-read", payload)
+		backend := mcpserver.NewSocketBackend(sock, tok)
+		payload["defer_ack"] = true
+		raw, err = backend.CallDelegate(ctx, "bus-read", payload)
+		if err != nil {
+			return err
+		}
+		body, confirm, err := mcpserver.SplitBusRead(raw, backend)
+		if err != nil {
+			return err
+		}
+		if err := writeRawJSON(stdout, body); err != nil {
+			return err
+		}
+		if confirm != nil {
+			return confirm(ctx)
+		}
+		return nil
 	} else {
 		if mb == "" {
 			mb = strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))

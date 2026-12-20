@@ -834,6 +834,7 @@ export function SessionConversation({
       ) : (
         <Composer
           task={task}
+          busEnabled={!!boot?.busEnabled}
           waitingForTimeline={displayOnly}
           worker={worker}
           members={members}

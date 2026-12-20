@@ -495,8 +495,11 @@ export const Turn = memo(function Turn({
   const raw = useAttemptRaw(attempt.attemptId, { enabled: rawEnabled, live, immutable: !live });
   const [savedProse] = useState(() => tl.events.filter((e) => e.attemptId === attempt.attemptId && e.kind === 'acp.message_batch'));
   const segs = useMemo(
-    () => buildSegments(mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId)),
-    [raw.data, savedProse, tl.events, attempt.attemptId],
+    () => buildSegments(
+      mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId),
+      tl.inTurnInputs?.filter((input) => input.attemptId === attempt.attemptId),
+    ),
+    [raw.data, savedProse, tl.events, tl.inTurnInputs, attempt.attemptId],
   );
   const prompt = usePromptFor(attempt, tl);
   const openReview = useWorkbenchStore((s) => s.openReview);

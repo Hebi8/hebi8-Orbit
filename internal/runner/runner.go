@@ -3606,17 +3606,21 @@ type hubDelegateBusSayPayload struct {
 }
 
 type localDelegateBusReadInput struct {
-	Limit       int    `json:"limit,omitempty"`
-	IncludeRead bool   `json:"include_read,omitempty"`
-	MsgID       string `json:"msg_id,omitempty"`
+	DeferAck    bool                       `json:"defer_ack,omitempty"`
+	Ack         []protocol.BusInputReceipt `json:"ack,omitempty"`
+	Limit       int                        `json:"limit,omitempty"`
+	IncludeRead bool                       `json:"include_read,omitempty"`
+	MsgID       string                     `json:"msg_id,omitempty"`
 }
 
 type hubDelegateBusReadPayload struct {
-	CallerTaskID    string `json:"callerTaskId"`
-	CallerAttemptID string `json:"callerAttemptId"`
-	Limit           int    `json:"limit,omitempty"`
-	IncludeRead     bool   `json:"include_read,omitempty"`
-	MsgID           string `json:"msg_id,omitempty"`
+	DeferAck        bool                       `json:"defer_ack,omitempty"`
+	Ack             []protocol.BusInputReceipt `json:"ack,omitempty"`
+	CallerTaskID    string                     `json:"callerTaskId"`
+	CallerAttemptID string                     `json:"callerAttemptId"`
+	Limit           int                        `json:"limit,omitempty"`
+	IncludeRead     bool                       `json:"include_read,omitempty"`
+	MsgID           string                     `json:"msg_id,omitempty"`
 }
 
 type localDelegateBusNewsInput struct {
@@ -4024,8 +4028,12 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-read JSON: %w", err)
 		}
-		noAutoRetry = true
+		if in.Ack != nil && (len(in.Ack) == 0 || len(in.Ack) > 100) {
+			return http.StatusBadRequest, nil, errors.New("invalid input receipt count")
+		}
+		noAutoRetry = len(in.Ack) == 0
 		upstreamPayload = hubDelegateBusReadPayload{
+			DeferAck: in.DeferAck, Ack: in.Ack,
 			CallerTaskID:    snap.TaskID,
 			CallerAttemptID: snap.AttemptID,
 			Limit:           in.Limit,

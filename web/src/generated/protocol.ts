@@ -1056,7 +1056,22 @@ export interface WorkerStreamResponse {
   events: EventRecord[];
 }
 
+export interface InTurnInput {
+  inputId: string;
+  attemptId: string;
+  body: string;
+  seq: number;
+  createdAt: number;
+}
+
+export interface BusInputReceipt {
+  attempt_id: string;
+  msg_id: string;
+  body_sha256: string;
+}
+
 export interface TaskTimelineResponse {
+  inTurnInputs?: InTurnInput[];
   task: TaskSummary;
   runtimeConfig?: Record<string, string>;
   contextUsage?: ContextUsage | null;

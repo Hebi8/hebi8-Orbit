@@ -96,3 +96,14 @@ test('mergeTurnSegmentEvents uses O(1) fast-path when empty and Set dedupes time
     [6, 'session.rollover'],
   ]);
 });
+
+test('in-turn corrections keep their position between streamed assistant chunks', () => {
+  const events = [
+    ev(8, 'acp.message_batch', { text: 'Updated reply' }),
+    ev(5, 'acp.message_batch', { text: 'Progress' }),
+  ];
+  const correction = { seq: 7, inputId: 'input-7', attemptId: 'a1', createdAt: 6000, body: 'Use the new draft' };
+  const segs = buildSegments(events, [correction]);
+  assert.deepEqual(segs.map((s) => s.kind), ['msg', 'input', 'msg']);
+  assert.deepEqual(segs[1], { kind: 'input', key: 'input-input-7', input: correction });
+});

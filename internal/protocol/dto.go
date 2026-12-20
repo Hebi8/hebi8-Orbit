@@ -525,23 +525,24 @@ type EventRecord struct {
 
 // TaskTimelineResponse powers the center workbench timeline pane.
 type TaskTimelineResponse struct {
-	Task              TaskSummary          `json:"task"`
-	RuntimeConfig     map[string]string    `json:"runtimeConfig,omitempty"`
-	ContextUsage      *ContextUsage            `json:"contextUsage,omitempty"`
-	Rollover          *TaskRolloverSummary     `json:"rollover,omitempty"`
-	RolloverRuns      []SessionRolloverRunView `json:"rolloverRuns,omitempty"`
-	ReactionEvents    []EventRecord            `json:"reactionEvents,omitempty"`
-	Commands          *[]AgentSlashCommand     `json:"commands,omitempty"`
-	ParentSummary     *ParentTaskRef       `json:"parentSummary,omitempty"`
-	Children          []ChildTaskView      `json:"children,omitempty"`
-	SiblingChildren   []ChildTaskView      `json:"siblingChildren,omitempty"`
-	Attempts          []AttemptView        `json:"attempts"`
-	Deliveries        []DeliveryView       `json:"deliveries"`
-	Annotations       []AnnotationView     `json:"annotations"`
-	PendingInputs     []PendingInput       `json:"pendingInputs"`
-	Approvals         []ApprovalView       `json:"approvals"`
-	Sources           []TaskSource         `json:"sources"`
-	BoardMembers      []BoardMemberCursor  `json:"boardMembers"`
+	InTurnInputs       []InTurnInput            `json:"inTurnInputs,omitempty"`
+	Task               TaskSummary              `json:"task"`
+	RuntimeConfig      map[string]string        `json:"runtimeConfig,omitempty"`
+	ContextUsage       *ContextUsage            `json:"contextUsage,omitempty"`
+	Rollover           *TaskRolloverSummary     `json:"rollover,omitempty"`
+	RolloverRuns       []SessionRolloverRunView `json:"rolloverRuns,omitempty"`
+	ReactionEvents     []EventRecord            `json:"reactionEvents,omitempty"`
+	Commands           *[]AgentSlashCommand     `json:"commands,omitempty"`
+	ParentSummary      *ParentTaskRef           `json:"parentSummary,omitempty"`
+	Children           []ChildTaskView          `json:"children,omitempty"`
+	SiblingChildren    []ChildTaskView          `json:"siblingChildren,omitempty"`
+	Attempts           []AttemptView            `json:"attempts"`
+	Deliveries         []DeliveryView           `json:"deliveries"`
+	Annotations        []AnnotationView         `json:"annotations"`
+	PendingInputs      []PendingInput           `json:"pendingInputs"`
+	Approvals          []ApprovalView           `json:"approvals"`
+	Sources            []TaskSource             `json:"sources"`
+	BoardMembers       []BoardMemberCursor      `json:"boardMembers"`
 	BoardMessageCount  int                      `json:"boardMessageCount,omitempty"`
 	Events             []EventRecord            `json:"events"`
 	SnapshotSeq        int64                    `json:"snapshotSeq,omitempty"`

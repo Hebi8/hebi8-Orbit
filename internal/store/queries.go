@@ -771,6 +771,13 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			return err
 		}
 
+		// A dispatched in-turn message has left the queue but belongs next
+		// to its original attempt, including beyond the timeline event page.
+		resp.InTurnInputs, err = listInTurnInputsTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+
 		// Ryugi bindings grouped by delivery_id
 		bindingsByDelivery := map[string][]protocol.RyugiBindingView{}
 		bRows, err := tx.QueryContext(ctx, `

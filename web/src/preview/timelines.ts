@@ -58,6 +58,10 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         ['read', 'src/connection.ts'], ['read', 'src/media.ts'], ['edit', 'src/connection.ts'], ['shell', 'pnpm test'],
       ]) event('acp.tool_call', { toolCallId: `step-${seq}`, name, title, status: 'completed' });
     }
+    if (process && task.taskId === mainId) {
+      tl.inTurnInputs = [{ inputId: 'input-illustration', attemptId: attempt.attemptId,
+        seq: ++seq, createdAt: startedAt + 14_000, body: '请把插图也留在正文里。' }];
+    }
     if (task.taskId === 'hebi8') {
       event('acp.message_batch', {
         text: '漫游前后的图片摘要已对齐，先给你报个平安。\n\n',

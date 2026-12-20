@@ -22,7 +22,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
 
-func TestRunner_usSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
+func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 

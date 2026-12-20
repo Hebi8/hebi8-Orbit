@@ -1,4 +1,4 @@
-import type { EventRecord, ReactionEmoji } from '../generated/protocol.ts';
+import type { EventRecord, InTurnInput, ReactionEmoji } from '../generated/protocol.ts';
 import { toolVerb } from './format.ts';
 import { thoughtParagraphs } from './thoughtPreview.ts';
 
@@ -17,6 +17,7 @@ export type WorkItem =
 
 export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
+  | { kind: 'input'; key: string; input: InTurnInput }
   | { kind: 'msg'; key: string; text: string; targetId?: string; eventIds?: string[] }
   | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; replyTo?: string }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
@@ -148,11 +149,11 @@ export function aggregateReactions(events: readonly EventRecord[] | undefined): 
 }
 
 /** Merge tool updates into their original position while preserving ACP event order and separating mid-turn bus_say replies. */
-export function buildSegments(events: EventRecord[]): Segment[] {
+export function buildSegments(events: EventRecord[], inputs: readonly InTurnInput[] = []): Segment[] {
   const segs: Segment[] = [];
   const stepById = new Map<string, ToolStep>();
   const seenBusReplyIds = new Set<string>();
-  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const sorted = [...events, ...inputs].sort((a, b) => a.seq - b.seq);
   const work = (ev: EventRecord) => {
     const last = segs[segs.length - 1];
     if (last?.kind === 'work') { last.endedAt = ev.createdAt; return last; }
@@ -161,6 +162,10 @@ export function buildSegments(events: EventRecord[]): Segment[] {
     return next;
   };
   for (const ev of sorted) {
+    if ('inputId' in ev) {
+      segs.push({ kind: 'input', key: 'input-' + ev.inputId, input: ev });
+      continue;
+    }
     const p = ev.payload ?? {};
     const last = segs[segs.length - 1];
     switch (ev.kind as string) {

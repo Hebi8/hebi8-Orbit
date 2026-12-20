@@ -140,7 +140,8 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 		body     string
 		wantPath string
 	}{
-		{"bus-read", `{"limit":10}`, "/api/runner/delegate/bus-read"},
+		{"bus-read", `{"limit":10,"defer_ack":true}`, "/api/runner/delegate/bus-read"},
+		{"bus-read", `{"ack":[{"attempt_id":"att_plan_1","msg_id":"m","body_sha256":"body"}]}`, "/api/runner/delegate/bus-read"},
 		{"bus-news", `{"topic_id":"webhook:ci","peek":true}`, "/api/runner/delegate/bus-news"},
 		{"bus-hook-check", `{"peek":true}`, "/api/runner/delegate/bus-hook-check"},
 		{"bus-subscribe", `{"action":"list"}`, "/api/runner/delegate/bus-subscribe"},
@@ -150,6 +151,9 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 			t.Fatalf("expected 200 for %s in plan mode, got %d", tc.action, st)
 		}
 		mu.Lock()
+		if tc.action == "bus-read" && capturedBody["defer_ack"] != true && capturedBody["ack"] == nil {
+			t.Error("runner omitted the read confirmation protocol")
+		}
 		if capturedPath != tc.wantPath || capturedBody["callerTaskId"] != "tsk_plan_1" || capturedBody["callerAttemptId"] != "att_plan_1" {
 			t.Fatalf("unexpected forwarded call for %s: path=%q body=%+v", tc.action, capturedPath, capturedBody)
 		}

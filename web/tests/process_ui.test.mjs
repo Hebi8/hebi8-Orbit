@@ -104,3 +104,15 @@ test('useRealtimeSync invalidates fleet-updates on updates.changed WS frame', as
     globalThis.WebSocket = origWS;
   }
 });
+
+test('acknowledged in-turn text remains a user message on replay with no reaction controls', async () => {
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const input = { inputId: 'i1', body: '保留草稿和 **原始批注**', createdAt: 1000 };
+  const segs = [{ kind: 'input', key: 'input-i1', input }];
+  await act(async () => root.render(createElement(Segments, { segs, taskId: 't1' })));
+  expect(host.querySelector('[data-input-id="i1"] .ub').textContent).toBe(input.body);
+  expect(host.textContent).toContain('本轮已接收');
+  expect(host.querySelector('.react-host')).toBeNull();
+  act(() => root.unmount());
+});

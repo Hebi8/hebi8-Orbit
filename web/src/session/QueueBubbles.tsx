@@ -90,7 +90,7 @@ export function QueueBubbles({
             ) : null}
             <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
             <div className="qb-foot">
-              <span className="qb-note">{sending ? '发送中…' : '下一轮发出'}</span>
+              <span className="qb-note">{sending ? '发送中…' : busy && it.source === 'human' && it.kind === 'followup' ? '待接收' : '下一轮发出'}</span>
               {!sending && !displayOnly && <div className="qacts" inert={resting}>
                 <button
                   type="button"
@@ -99,7 +99,7 @@ export function QueueBubbles({
                   onClick={() => act.mutate({ op: 'steer', item: it })}
                   title="打断当前轮，优先执行"
                 >
-                  <SteerIcon size={12} /> 立即发
+                  <SteerIcon size={12} /> {busy ? '打断并发送' : '立即发'}
                 </button>
                 {it.kind === 'followup' && (
                   <button

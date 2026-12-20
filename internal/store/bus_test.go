@@ -72,10 +72,10 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 	}
 
 	// Guard 1: Wrong / empty callerAttemptID MUST be rejected.
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, ""); err != nil || consumed {
+	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, "", store.InputBodyHash(pi1.Body)); err != nil || consumed {
 		t.Fatalf("expected empty callerAttemptID rejected, got consumed=%v err=%v", consumed, err)
 	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, "att_wrong"); err != nil || consumed {
+	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, "att_wrong", store.InputBodyHash(pi1.Body)); err != nil || consumed {
 		t.Fatalf("expected non-active callerAttemptID rejected, got consumed=%v err=%v", consumed, err)
 	}
 
@@ -86,7 +86,7 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 	if ok, terminal, _, err := st.InspectPendingInputForHook(ctx, taskID, pi1.InputID, attID); err != nil || ok || terminal {
 		t.Fatalf("expected hook inspect to hide tasks.pending_steer_input_id without marking terminal, got ok=%v terminal=%v err=%v", ok, terminal, err)
 	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, attID); err != nil || consumed {
+	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, attID, store.InputBodyHash(pi1.Body)); err != nil || consumed {
 		t.Fatalf("expected tasks.pending_steer_input_id blocked, got consumed=%v err=%v", consumed, err)
 	}
 	_, _ = st.WriteDB().ExecContext(ctx, `UPDATE tasks SET pending_steer_input_id = NULL WHERE task_id = ?`, taskID)
@@ -99,13 +99,13 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 	`, taskID, pi2.InputID, now); err != nil {
 		t.Fatal(err)
 	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi2.InputID, attID); err != nil || consumed {
+	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi2.InputID, attID, store.InputBodyHash(pi2.Body)); err != nil || consumed {
 		t.Fatalf("expected task_rollover_state cancel_intent_kind to block consume, got consumed=%v err=%v", consumed, err)
 	}
 	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE task_rollover_state SET cancel_intent_kind = '' WHERE task_id = ?`, taskID); err != nil {
 		t.Fatal(err)
 	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi2.InputID, attID); err != nil || consumed {
+	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi2.InputID, attID, store.InputBodyHash(pi2.Body)); err != nil || consumed {
 		t.Fatalf("expected task_rollover_state cancel_steer_input_id to block consume, got consumed=%v err=%v", consumed, err)
 	}
 	_, _ = st.WriteDB().ExecContext(ctx, `DELETE FROM task_rollover_state WHERE task_id = ?`, taskID)
@@ -114,13 +114,13 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE attempts SET cancel_requested = 1, steer_input_id = ? WHERE attempt_id = ?`, pi3.InputID, attID); err != nil {
 		t.Fatal(err)
 	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi3.InputID, attID); err != nil || consumed {
+	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi3.InputID, attID, store.InputBodyHash(pi3.Body)); err != nil || consumed {
 		t.Fatalf("expected attempts.cancel_requested/steer_input_id to block consume, got consumed=%v err=%v", consumed, err)
 	}
 	_, _ = st.WriteDB().ExecContext(ctx, `UPDATE attempts SET cancel_requested = 0, steer_input_id = NULL WHERE attempt_id = ?`, attID)
 
 	// Happy path: when all guards pass, ConsumePendingInputInTurn succeeds cleanly!
-	consumed, body, ev, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, attID)
+	consumed, body, ev, err := st.ConsumePendingInputInTurn(ctx, taskID, pi1.InputID, attID, store.InputBodyHash(pi1.Body))
 	if err != nil || !consumed || body != "msg 1" || ev == nil {
 		t.Fatalf("expected happy-path consume to succeed, got consumed=%v body=%q ev=%v err=%v", consumed, body, ev, err)
 	}

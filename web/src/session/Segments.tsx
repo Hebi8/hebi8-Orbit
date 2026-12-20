@@ -231,6 +231,12 @@ export function Segments({
       case 'work': return process.key === s.key && (process.items.length > 0 || live)
         ? <ProcessGroup key={s.key} segment={process} live={live && segs.at(-1)?.kind === 'work'} />
         : null;
+      case 'input': return (
+        <div className="it u" key={s.key} data-input-id={s.input.inputId}>
+          <div className="ub">{s.input.body}</div>
+          <div className="umeta hover-meta">{hhmm(s.input.createdAt)} · 本轮已接收</div>
+        </div>
+      );
       case 'msg': return <MsgSegmentRow key={s.key} segment={s} taskId={taskId} reactions={reactions} displayOnly={displayOnly} />;
       case 'busReply': return (
         <BusReplyRow

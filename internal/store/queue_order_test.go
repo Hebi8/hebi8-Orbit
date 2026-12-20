@@ -78,3 +78,26 @@ func TestPendingQueueOrderSteerDeleteAndAutoConsume(t *testing.T) {
 		t.Fatalf("expected only i1 remaining queued, got %+v err=%v", remaining, err)
 	}
 }
+
+func TestQueuedHumanTextPrecedesAutomationInArrivalOrder(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+	task, err := s.CreateTask(ctx, store.CreateTaskParams{ProjectID: "proj-a", Goal: "work", MachineID: "hub-node", Adapter: protocol.AdapterAgy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, source := range []protocol.PendingInputSource{protocol.PendingSourceSystem, protocol.PendingSourceAgent, protocol.PendingSourceHuman, protocol.PendingSourceHuman} {
+		if _, _, err = s.EnqueuePendingInput(ctx, task.Task.TaskID, protocol.PendingInputFollowup, source, string(rune('a'+i)), nil, "actor"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := s.ListPendingInputs(ctx, task.Task.TaskID)
+	if err != nil || len(items) != 4 {
+		t.Fatalf("%v %v", items, err)
+	}
+	for i, want := range []string{"c", "d", "a", "b"} {
+		if items[i].Body != want || items[i].Position != i+1 {
+			t.Fatalf("queue order: %+v", items)
+		}
+	}
+}

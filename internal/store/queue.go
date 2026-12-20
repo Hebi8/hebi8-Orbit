@@ -384,9 +384,7 @@ func (s *Store) EnqueuePendingInputWithActor(
 		}
 
 		var nextPos int
-		if err := tx.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
-		`, taskID).Scan(&nextPos); err != nil {
+		if err := reserveQueuePositionTx(ctx, tx, taskID, enqActorKind == protocol.ActorHuman && source == protocol.PendingSourceHuman, &nextPos); err != nil {
 			return err
 		}
 
@@ -1596,9 +1594,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			} else {
 				// Queue or fork_new_session while busy -> enqueue into task_pending_inputs
 				var nextPos int
-				if err := tx.QueryRowContext(ctx, `
-					SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
-				`, p.TaskID).Scan(&nextPos); err != nil {
+				if err := reserveQueuePositionTx(ctx, tx, p.TaskID, p.ActorKind == protocol.ActorHuman && p.Source == protocol.PendingSourceHuman, &nextPos); err != nil {
 					return err
 				}
 				payloadBytes, err := json.Marshal(userPayload)
@@ -1703,9 +1699,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					}
 					pos = 1
 				} else {
-					if err := tx.QueryRowContext(ctx, `
-						SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
-					`, p.TaskID).Scan(&pos); err != nil {
+					if err := reserveQueuePositionTx(ctx, tx, p.TaskID, p.ActorKind == protocol.ActorHuman && p.Source == protocol.PendingSourceHuman, &pos); err != nil {
 						return err
 					}
 				}
@@ -1821,9 +1815,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					}
 					pos = 1
 				} else {
-					if err := tx.QueryRowContext(ctx, `
-						SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
-					`, p.TaskID).Scan(&pos); err != nil {
+					if err := reserveQueuePositionTx(ctx, tx, p.TaskID, p.ActorKind == protocol.ActorHuman && p.Source == protocol.PendingSourceHuman, &pos); err != nil {
 						return err
 					}
 				}
@@ -2567,9 +2559,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 		if (activeAtt.Valid && activeAtt.String != "") || roUnsettled || waitingOnPipeline {
 			// Task currently running / swarm_monitoring / unsettled rollover / waiting on pipeline -> queue into task_pending_inputs
 			var nextPos int
-			if err := tx.QueryRowContext(ctx, `
-				SELECT COALESCE(MAX(position), 0) + 1 FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
-			`, p.TaskID).Scan(&nextPos); err != nil {
+			if err := reserveQueuePositionTx(ctx, tx, p.TaskID, p.ActorKind == protocol.ActorHuman, &nextPos); err != nil {
 				return err
 			}
 			payloadBytes, err := json.Marshal(payload)

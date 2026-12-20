@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -340,12 +341,18 @@ func (s *Store) InspectPendingInputForHook(ctx context.Context, taskID, inputID,
 	return eligible, terminal, latestBody, err
 }
 
+// InputBodyHash identifies the exact revision delivered by a bus read, even
+// if two user edits have the same millisecond timestamp.
+func InputBodyHash(body string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+}
+
 // ConsumePendingInputInTurn atomically transitions a still-queued task_pending_inputs row
 // to dispatched (tagged with the currently running attemptID) when the active turn reads it
 // mid-flight via bus_read. Refuses consumption if the input was deleted/dispatched, if
 // callerAttemptID is no longer the active attempt, if cancel_requested is set, or if the
 // input is bound as a Steer target on tasks, attempts, or task_rollover_state.
-func (s *Store) ConsumePendingInputInTurn(ctx context.Context, taskID, inputID, attemptID string) (consumed bool, latestBody string, ev *protocol.EventRecord, err error) {
+func (s *Store) ConsumePendingInputInTurn(ctx context.Context, taskID, inputID, attemptID, bodyHash string) (consumed bool, latestBody string, ev *protocol.EventRecord, err error) {
 	taskID = strings.TrimSpace(taskID)
 	inputID = strings.TrimSpace(inputID)
 	attemptID = strings.TrimSpace(attemptID)
@@ -355,7 +362,7 @@ func (s *Store) ConsumePendingInputInTurn(ctx context.Context, taskID, inputID, 
 	now := time.Now().UnixMilli()
 	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		pi, ok, checkErr := pendingInputConsumableByAttemptTx(ctx, tx, taskID, inputID, attemptID)
-		if checkErr != nil || !ok {
+		if checkErr != nil || !ok || InputBodyHash(pi.Body) != bodyHash {
 			return checkErr
 		}
 		res, execErr := tx.ExecContext(ctx, `

@@ -137,7 +137,7 @@ export function previewWorkspace(now: number, pureHub = false) {
     externalGatewayCount: 0, externalGatewayEnabled: false, tailscaleAvailable: false, tailscaleShared: false,
   };
   const boot: BootstrapResponse = {
-    projects, machines, workspaceName: network.workspaceName, snapshotSeq: 200, activeTasks: [], openInboxItems: [],
+    projects, machines, busEnabled: true, workspaceName: network.workspaceName, snapshotSeq: 200, activeTasks: [], openInboxItems: [],
     setup: { ...network, needsOnboarding: false, readyAgents: 6, onlineMachines: 3, currentMachineId: 'hub-node' },
     paThreads: [], paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: now },
   };

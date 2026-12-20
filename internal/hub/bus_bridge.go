@@ -169,6 +169,7 @@ type busSayResponse struct {
 }
 
 type busReadMessagesRequest struct {
+	HoldPending bool   `json:"hold_pending,omitempty"`
 	MailboxID   string `json:"mailbox_id"`
 	Limit       int    `json:"limit,omitempty"`
 	IncludeRead bool   `json:"include_read,omitempty"`
@@ -178,11 +179,12 @@ type busReadMessagesRequest struct {
 }
 
 type busReadMessagesResponse struct {
-	Messages        []busDirectMessage `json:"messages"`
-	MarkedRead      int                `json:"marked_read"`
-	MarkedReadIDs   []string           `json:"marked_read_ids,omitempty"`
-	SkippedTickets  int                `json:"skipped_tickets"`
-	RemainingUnread int                `json:"remaining_unread"`
+	Receipts        []protocol.BusInputReceipt `json:"input_receipts,omitempty"`
+	Messages        []busDirectMessage         `json:"messages"`
+	MarkedRead      int                        `json:"marked_read"`
+	MarkedReadIDs   []string                   `json:"marked_read_ids,omitempty"`
+	SkippedTickets  int                        `json:"skipped_tickets"`
+	RemainingUnread int                        `json:"remaining_unread"`
 }
 
 type busAckMessagesRequest struct {
@@ -1502,6 +1504,7 @@ func (b *BusBridge) Say(ctx context.Context, req busSayRequest) (busSayResponse,
 func (b *BusBridge) ReadMessages(ctx context.Context, mailboxID string, limit int, includeRead bool, msgID string) (busReadMessagesResponse, error) {
 	var resp busReadMessagesResponse
 	err := b.doJSON(ctx, nil, http.MethodPost, "/v1/messages/read", busReadMessagesRequest{
+		HoldPending: true,
 		MailboxID:   mailboxID,
 		Limit:       limit,
 		IncludeRead: includeRead,
@@ -2050,10 +2053,15 @@ func (s *Server) mirrorPendingInputToBusWithKey(ctx context.Context, task protoc
 	if strings.TrimSpace(idemKey) == "" {
 		idemKey = "pending_input:" + pi.InputID
 	}
+	priority := "normal"
+	if actorKind == protocol.ActorHuman && pi.Source == protocol.PendingSourceHuman {
+		priority = "urgent"
+	}
 	if _, err := s.bus.Say(mCtx, busSayRequest{
 		ToMailboxID:    taskMailboxID(task.TaskID),
 		FromMailboxID:  fromMailbox,
-		Priority:       "normal",
+		Priority:       priority,
+		NoWake:         true,
 		Body:           pi.Body,
 		Meta:           metaRaw,
 		IdempotencyKey: idemKey,

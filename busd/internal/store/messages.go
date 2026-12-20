@@ -179,8 +179,9 @@ func estimateDirectMessageBytes(m model.DirectMessage) int {
 }
 
 // ReadDirectMessages reads direct messages for mailbox_id subject to both limit and
-// MaxPagePayloadBytes. When req.Peek is false, atomically marks ONLY the returned page's
-// unread messages as read and skips any pending wake tickets whose direct + feed payloads
+// MaxPagePayloadBytes. A delegated read prioritizes user follow-ups and holds
+// their mirrors for the delivery receipt. Otherwise it only marks returned
+// unread messages read and skips pending wake tickets whose direct + feed payloads
 // are now completely consumed. When req.Peek is true, executes read-only on the RO pool
 // without mutating message states or wake tickets.
 func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRequest) (model.ReadMessagesResponse, error) {
@@ -236,9 +237,11 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 				       notified_count, last_notified_at, created_at, read_at
 				FROM direct_messages
 				WHERE to_mailbox_id = ? AND state = 'unread'
-				ORDER BY msg_seq ASC
+				ORDER BY CASE WHEN ? AND from_mailbox_id = 'user' AND idempotency_key GLOB 'pending_input:*'
+                                  AND json_extract(meta_json,'$.pending_input_id') IS NOT NULL
+				              THEN 0 ELSE 1 END, msg_seq ASC
 				LIMIT ?
-			`, mailboxID, limit)
+			`, mailboxID, req.HoldPending, limit)
 		}
 		if err != nil {
 			return nil, err
@@ -307,9 +310,18 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 			return err
 		}
 
-		// Mark ONLY the returned page's unread messages as read.
+		// A pending follow-up is owned by Orbit's queue until the adapter has
+		// written it to the conversation. Preserve its unread mirror for replay.
 		var unreadIDs []string
 		for i := range msgs {
+			if req.HoldPending && strings.HasPrefix(msgs[i].IdempotencyKey, "pending_input:") {
+				var meta struct {
+					InputID string `json:"pending_input_id"`
+				}
+				if json.Unmarshal(msgs[i].Meta, &meta) == nil && meta.InputID != "" {
+					continue
+				}
+			}
 			if msgs[i].State == model.MessageStateUnread {
 				unreadIDs = append(unreadIDs, msgs[i].MsgID)
 				msgs[i].State = model.MessageStateRead

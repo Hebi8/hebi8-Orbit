@@ -22,6 +22,7 @@ import (
 // retained workspace presence status is non-online.
 func (s *Server) writeDelegateJSONWithBusPiggyback(ctx context.Context, w http.ResponseWriter, status int, callerTaskID, callerAttemptID string, payload any) {
 	var (
+		urgentCount  int
 		unreadCount  int
 		presenceLine string
 	)
@@ -31,6 +32,7 @@ func (s *Server) writeDelegateJSONWithBusPiggyback(ctx context.Context, w http.R
 		cancel()
 		if err == nil && check.UnreadCount > 0 {
 			unreadCount = check.UnreadCount
+			urgentCount = check.UrgentCount
 		}
 	}
 	if strings.TrimSpace(callerAttemptID) != "" && s.bus != nil {
@@ -56,6 +58,9 @@ func (s *Server) writeDelegateJSONWithBusPiggyback(ctx context.Context, w http.R
 	}
 	if unreadCount > 0 {
 		obj["unread_direct"] = unreadCount
+		if urgentCount > 0 {
+			obj["unread_urgent"] = urgentCount
+		}
 		obj["unread_hint"] = fmt.Sprintf("You have %d unread direct message(s); call bus_read to inspect.", unreadCount)
 	}
 	if presenceLine != "" {
@@ -148,8 +153,10 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 			if m.Priority == "urgent" {
 				urgentCount++
 			}
-			latest = m
-			hasLatest = true
+			if !hasLatest || !humanFollowup(latest) || humanFollowup(m) {
+				latest = m
+				hasLatest = true
+			}
 		}
 		nextAfter := peekResp.Messages[len(peekResp.Messages)-1].MsgSeq
 		if nextAfter <= afterSeq {
@@ -861,114 +868,6 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	}
 
 	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, sayResp)
-}
-
-type runnerDelegateBusReadRequest struct {
-	CallerTaskID    string `json:"callerTaskId"`
-	CallerAttemptID string `json:"callerAttemptId"`
-	Limit           int    `json:"limit,omitempty"`
-	IncludeRead     bool   `json:"include_read,omitempty"`
-	MsgID           string `json:"msg_id,omitempty"`
-}
-
-func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Request) {
-	runnerMachineID := strings.TrimSpace(r.Header.Get("X-Orbit-Machine-Id"))
-	var req runnerDelegateBusReadRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
-		return
-	}
-	req.CallerTaskID = strings.TrimSpace(req.CallerTaskID)
-	req.CallerAttemptID = strings.TrimSpace(req.CallerAttemptID)
-	if st, code, err := s.verifyRunnerParentControl(r.Context(), runnerMachineID, req.CallerTaskID, req.CallerAttemptID); err != nil {
-		writeAPIError(w, st, code, err.Error())
-		return
-	}
-	if !s.bus.Enabled() {
-		writeAPIError(w, http.StatusServiceUnavailable, "ERR_BUS_UNAVAILABLE", errBusUnavailable.Error())
-		return
-	}
-
-	// Serialize bus_read with WakeClaimLoop delivery on the same task mailbox.
-	unlockMailbox := s.bus.lockTaskMailbox(req.CallerTaskID)
-	defer unlockMailbox()
-
-	reqMsgID := strings.TrimSpace(req.MsgID)
-	resp, err := s.bus.ReadMessages(r.Context(), taskMailboxID(req.CallerTaskID), req.Limit, req.IncludeRead, reqMsgID)
-	if err != nil {
-		writeBusUpstreamError(w, err)
-		return
-	}
-
-	// Reconcile pending_input_id mirrors against authoritative Orbit Store task_pending_inputs,
-	// suppress duplicate unread delivery of messages already committed in bus_wake receipts,
-	// and carry forward Hop-TTL watermarks strictly from newly unread->read messages (resp.MarkedReadIDs).
-	markedReadSet := make(map[string]bool, len(resp.MarkedReadIDs))
-	for _, id := range resp.MarkedReadIDs {
-		markedReadSet[id] = true
-	}
-	candidateIDs := make([]string, 0, len(resp.Messages))
-	for _, msg := range resp.Messages {
-		if extractPendingInputIDFromMeta(msg.Meta) == "" {
-			candidateIDs = append(candidateIDs, msg.MsgID)
-		}
-	}
-	deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.CallerTaskID, candidateIDs)
-
-	filtered := make([]busDirectMessage, 0, len(resp.Messages))
-	maxReadHop := 0
-	readTraceID := ""
-	for _, msg := range resp.Messages {
-		pendingID := extractPendingInputIDFromMeta(msg.Meta)
-		if pendingID == "" {
-			if deliveredByWake[msg.MsgID] {
-				// Message was already delivered via WakeClaimLoop receipt (AckWakeSubset may have
-				// failed transiently). Drop from default unread reads; still allow explicit
-				// include_read or msg_id Claim Check lookups without re-raising auto_hop_count.
-				if !req.IncludeRead && reqMsgID == "" {
-					continue
-				}
-				filtered = append(filtered, msg)
-				continue
-			}
-			if markedReadSet[msg.MsgID] {
-				if env, ok := parseBusMessageEnvelope(msg.Meta); ok && env.AutoHopCount > maxReadHop {
-					maxReadHop = env.AutoHopCount
-					if env.TraceID != "" {
-						readTraceID = env.TraceID
-					}
-				}
-			}
-			filtered = append(filtered, msg)
-			continue
-		}
-		consumed, latestBody, ev, cErr := s.store.ConsumePendingInputInTurn(r.Context(), req.CallerTaskID, pendingID, req.CallerAttemptID)
-		if cErr != nil {
-			writeAPIError(w, http.StatusInternalServerError, "ERR_CONSUME_PENDING_INPUT", cErr.Error())
-			return
-		}
-		if consumed {
-			if ev != nil {
-				s.broker.Broadcast(*ev)
-			}
-			msg.Body = latestBody
-			filtered = append(filtered, msg)
-			continue
-		}
-		// Not currently queued: if include_read or exact msg_id lookup was requested and it was genuinely
-		// dispatched before, keep latest body; if deleted/cancelled/withdrawn, drop it.
-		if req.IncludeRead || reqMsgID != "" {
-			if pi, gErr := s.store.GetPendingInput(r.Context(), req.CallerTaskID, pendingID); gErr == nil && pi.State == protocol.PendingInputDispatched {
-				msg.Body = pi.Body
-				filtered = append(filtered, msg)
-			}
-		}
-	}
-	if maxReadHop > 0 {
-		_ = s.store.RaiseTaskAutoHopCount(r.Context(), req.CallerTaskID, maxReadHop, readTraceID)
-	}
-	resp.Messages = filtered
-	writeJSON(w, http.StatusOK, resp)
 }
 
 type runnerDelegateBusNewsRequest struct {

@@ -127,6 +127,7 @@ type jsonRPCError struct {
 }
 
 type jsonRPCResponse struct {
+	confirm func(context.Context) error
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Result  any             `json:"result,omitempty"`
@@ -174,7 +175,7 @@ func ToolDefinitions() []mcpToolDef {
 							"max_rounds": map[string]any{"type": "integer", "description": "Max Worker <-> Reviewer revision rounds (default 2, max 3)"},
 						},
 					},
-					"tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing tags for this child session"},
+					"tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing tags for this child session"},
 				},
 				"required": []string{"goal"},
 			},
@@ -271,7 +272,7 @@ func ToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "bus_read",
-			Description: "Read unread (or recent) direct messages addressed to this session mailbox, or fetch one exact message by msg_id (for Claim Check full-body retrieval regardless of read state or 100-message window). Atomically marks returned unread messages as read and consumes any matching queued user follow-ups in-turn.",
+			Description: "Read unread (or recent) direct messages addressed to this session mailbox, or fetch one exact message by msg_id (for Claim Check full-body retrieval regardless of read state or 100-message window). Human follow-ups come first. Adapt the current turn to them. Queued inputs are acknowledged after delivery, without interrupting the turn.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -379,6 +380,11 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 		if err := writeFrame(w, resp, framed); err != nil {
 			return err
 		}
+		if resp.confirm != nil {
+			if err := resp.confirm(ctx); err != nil {
+				fmt.Fprintf(s.stderr, "h8o mcp-serve: bus_read receipt: %v\n", err)
+			}
+		}
 	}
 }
 
@@ -443,6 +449,15 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) (jsonRPC
 			}, true
 		}
 		text, isErr := s.executeTool(ctx, params.Name, params.Arguments)
+		var confirm func(context.Context) error
+		if params.Name == "bus_read" && !isErr {
+			body, ack, err := SplitBusRead([]byte(text), s.backend)
+			if err != nil {
+				text, isErr = err.Error(), true
+			} else {
+				text, confirm = string(body), ack
+			}
+		}
 		result := map[string]any{
 			"content": []map[string]any{
 				{"type": "text", "text": text},
@@ -455,6 +470,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) (jsonRPC
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  result,
+			confirm: confirm,
 		}, true
 
 	default:
@@ -678,7 +694,7 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 
 	case "bus_read":
 		action = "bus-read"
-		payload = map[string]any{}
+		payload = map[string]any{"defer_ack": true}
 		if n, ok := intArg(args, "limit"); ok && n > 0 {
 			payload["limit"] = n
 		}
@@ -1016,12 +1032,14 @@ func writeFrame(w io.Writer, resp jsonRPCResponse, contentLengthFramed bool) err
 		return err
 	}
 	if contentLengthFramed {
-		if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(data)); err != nil {
-			return err
-		}
-		_, err = w.Write(data)
-		return err
+		header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
+		data = append([]byte(header), data...)
+	} else {
+		data = append(data, '\n')
 	}
-	_, err = w.Write(append(data, '\n'))
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }

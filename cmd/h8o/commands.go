@@ -113,7 +113,11 @@ func (c *hubClient) doJSONWithHeaders(ctx context.Context, method, path string, 
 }
 
 func writeRawJSON(w io.Writer, raw []byte) error {
-	_, err := w.Write(append(bytes.TrimSpace(raw), '\n'))
+	data := append(bytes.TrimSpace(raw), '\n')
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 

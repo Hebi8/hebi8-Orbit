@@ -151,6 +151,8 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(BoardMemberCursor{}),
 		reflect.TypeOf(TaskBoardResponse{}),
 		reflect.TypeOf(WorkerStreamResponse{}),
+		reflect.TypeOf(InTurnInput{}),
+		reflect.TypeOf(BusInputReceipt{}),
 		reflect.TypeOf(TaskTimelineResponse{}),
 		reflect.TypeOf(DiffFileStat{}),
 		reflect.TypeOf(DeliveryDetailResponse{}),

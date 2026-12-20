@@ -65,6 +65,7 @@ export interface SessionComposerProps {
   standalone?: false;
   task: TaskSummary | ChildTaskView;
   waitingForTimeline?: boolean;
+  busEnabled?: boolean;
   worker?: string;
   members: BoardMemberCursor[];
   editing: PendingInput | null;
@@ -918,6 +919,7 @@ function SessionComposer({
   worker,
   members,
   editing,
+  busEnabled,
   needsVerifyAttemptId,
   onEditDone,
   openAnnotations = [],
@@ -1202,7 +1204,7 @@ function SessionComposer({
         return { ...tl, task: res.task, pendingInputs, attempts };
       });
       const isRolloverSwitch = res.rollover?.status === 'switching';
-      if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) toast('将在下一轮发出');
+      if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) toast('已排队，收到后会显示在对话中');
       if (v.mode === 'steer' && !res.rollover) toast('已打断当前轮，优先执行');
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
     },
@@ -1273,6 +1275,8 @@ function SessionComposer({
   const needsVerifyGate = !editing && !worker && !busy && !!needsVerifyAttemptId;
   const hasAttachments = !editing && !worker && openAnnotations.length > 0;
   const hasPayload = !!text.trim() || hasAttachments;
+  const canReadInTurn = busEnabled && !hasAttachments && !refIds.length &&
+    !adapterOverride && !modelOverride && !effortOverride && !modeOverride;
 
   const submit = (steer: boolean) => {
     const msg = text.trim();
@@ -1336,7 +1340,7 @@ function SessionComposer({
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
   else if (worker) placeholder = `发给 @${worker}`;
-  else if (busy) placeholder = 'Enter 入队 · ⌘↵ 立刻打断';
+  else if (busy) placeholder = canReadInTurn ? 'Enter 优先送达 · ⌘↵ 打断当前轮' : 'Enter 排队 · ⌘↵ 打断当前轮';
   else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或点击左下角引用对话上下文…';
 
   const renderActionSlot = () => {
@@ -1395,8 +1399,8 @@ function SessionComposer({
             type="button"
             className="send-icon-btn is-queue"
             disabled={pending}
-            title="入队等待当前轮结束 (⌘↵ 立即打断)"
-            aria-label="入队发送"
+            title={canReadInTurn ? '优先送入信箱，本轮未读时留到下一轮 (⌘↵ 立即打断)' : '排队等待下一轮 (⌘↵ 立即打断)'}
+            aria-label={canReadInTurn ? '优先发送' : '入队发送'}
             onClick={() => submit(false)}
           >
             {pending ? <span className="spin" /> : <QueueSendIcon size={14} />}

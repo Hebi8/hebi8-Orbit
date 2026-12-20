@@ -268,6 +268,7 @@ type SayResponse struct {
 }
 
 type ReadMessagesRequest struct {
+	HoldPending bool   `json:"hold_pending,omitempty"`
 	MailboxID   string `json:"mailbox_id"`
 	Limit       int    `json:"limit,omitempty"`
 	IncludeRead bool   `json:"include_read,omitempty"`

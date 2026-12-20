@@ -106,6 +106,8 @@
 - **右侧会话栏关闭键改 `×`**：取消语义模糊的「全屏会话」按钮，改为直观的 `×` 关闭图标，点击直接退出分栏返回全宽会话。
 - **行内批注全宽自适应**：代码区行内 Review 评论卡片与回复输入框适应代码区全宽（取消左侧大缩进）。
 
+运行中输入普通追问时，Enter 先送信箱，当前轮未接收则保留给下一轮。排队期间允许编辑、撤回或显式打断。收到后按交付顺序在原回合显示用户气泡，保留原始文字与发送时间。配置变更、引用和批注继续按独立回合发送。⌘↵ 保留立即打断。
+
 ### 5. One process disclosure per turn and permanent prose
 - Keep the raw event order and render all prose blocks in order. Collect the reasoning and tool entries for each turn in one expandable chronological list. Its completed summary reads `过程 · 思考与 N 步调用` when both kinds are present.
 - **流式过程组**：末尾活动组保持固定首排状态、工具计数和耗时；第二排展示最新完整有效思考段落，跳过 agy 占位句与未闭合 Markdown 标题。展开时直接进入单层时间顺序目录，思考按段落展开，连续已完成读取合并为一行。

@@ -582,6 +582,8 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; do not poll in a loop."
 	}
 	base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
+	base += "\nRead user corrections first with `bus_read` when notified, at natural checkpoints during long work, and before concluding. Adapt this turn without cancelling it. Drain remaining unread pages as needed."
+
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
 		return base + "\n\nProject Instructions:\n" + custom
 	}
