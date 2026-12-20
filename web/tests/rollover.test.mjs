@@ -11,6 +11,10 @@ import {
   RolloverDivider,
 } from '../src/session/RolloverDivider';
 import { matchingSlashCommands } from '../src/session/SlashCommandMenu';
+import { makeTask } from './support/sessionFixtures.ts';
+import { forbidNetwork } from './support/noNetwork.mjs';
+
+forbidNetwork();
 
 const makeEvent = (seq, createdAt, payload) => ({
   seq,
@@ -104,24 +108,7 @@ describe('RolloverDivider deduplication and formatting', () => {
 });
 
 describe('PA/Hebi8 hides /rollover slash command while ordinary sessions keep it', () => {
-  const baseTask = {
-    taskId: 'tsk_pa_test',
-    projectId: '_pa',
-    title: 'Hebi8',
-    goal: '',
-    requiredCapability: 'primary-dev',
-    preferredAdapter: 'agy',
-    state: 'done',
-    openAnnotationCount: 0,
-    deliveryCount: 0,
-    queuedInputCount: 0,
-    workerCount: 0,
-    version: 1,
-    readyVersion: 1,
-    createdBy: 'human',
-    createdAt: 1000,
-    updatedAt: 1000,
-  };
+  const baseTask = makeTask({ taskId: 'tsk_pa_test', projectId: '_pa', title: 'Hebi8', goal: '' });
 
   it('filters /rollover out of matchingSlashCommands when hideRollover is true', () => {
     const acp = [{ name: 'compact', source: 'acp' }];
@@ -244,4 +231,25 @@ describe('PA/Hebi8 hides /rollover slash command while ordinary sessions keep it
       host.remove();
     }
   });
+});
+
+it('expands a rollover summary and shows at most six tags', async () => {
+  const item = {
+    runId: 'manual-fold', trigger: 'manual', status: 'done', generation: 2,
+    title: '完成协议与存储换代', tags: ['Orbit', 'orbit', 'ADE', 'Writing', 'T5', 'T6', 'T7', 'T8'],
+    summary: '保留活跃目标并切换到第 2 代实例。', usedBefore: 160_000, usedAfter: 12_000,
+    anchorCreatedAt: 1000, updatedAt: 2000, lastSeq: 5,
+  };
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(RolloverDivider, { item })));
+    const divider = host.querySelector('.rollover-label.is-clickable');
+    expect(divider).toBeTruthy();
+    await act(async () => divider.click());
+    expect(host.textContent).toContain(item.summary);
+    expect(host.querySelectorAll('.rollover-detail .h8-tag')).toHaveLength(6);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });

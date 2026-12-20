@@ -6,112 +6,22 @@ import { expect, it, vi } from 'vitest';
 import { GoalTrailPanel } from '../src/components/GoalTrailPanel';
 import { collectInvalidations } from '../src/hooks/useRealtimeSync';
 import { api } from '../src/lib/api';
-import { createPreviewApi, installPreviewApi } from '../src/preview/api';
-import { Composer } from '../src/session/Composer';
-import { RolloverDivider } from '../src/session/RolloverDivider';
+import { createPreviewApi } from '../src/preview/api';
 import { mountWithQuery } from './support/queryView.mjs';
+import { forbidNetwork } from './support/noNetwork.mjs';
 
-it('renders GoalTrailPanel transitions, RolloverDivider node details with <= 6 tags, and 14px empty context ring + —', async () => {
+forbidNetwork();
+
+it('displays the current goal from the task trail', async () => {
   const preview = createPreviewApi(Date.UTC(2026, 11, 15, 2, 48));
   vi.spyOn(api, 'getTaskGoals').mockImplementation((id) => preview.getTaskGoals(id));
-  vi.spyOn(api, 'updateTaskGoals').mockImplementation((id, req) => preview.updateTaskGoals(id, req));
-
-  const view = mountWithQuery(
-    createElement(
-      'div',
-      null,
-      createElement(GoalTrailPanel, { taskId: 'lunar' }),
-      createElement(RolloverDivider, {
-        item: {
-          runId: 'rov_w3b',
-          trigger: 'manual',
-          status: 'done',
-          generation: 2,
-          title: '完成协议与存储换代',
-          tags: ['Orbit', 'orbit', 'ADE', 'Writing', 'T5', 'T6', 'T7', 'T8'],
-          summary: '保留活跃目标并切换到第 2 代实例。',
-          usedBefore: 160_000,
-          usedAfter: 12_000,
-          anchorCreatedAt: 1000,
-          updatedAt: 2000,
-          lastSeq: 5,
-        },
-      }),
-      createElement(Composer, {
-        task: {
-          taskId: 'lunar',
-          projectId: 'orbit',
-          title: 'Session',
-          goal: 'Goal',
-          requiredCapability: 'code',
-          preferredAdapter: 'agy',
-          state: 'in_review',
-          openAnnotationCount: 0,
-          queuedInputCount: 0,
-          deliveryCount: 0,
-          workerCount: 0,
-          version: 1,
-          readyVersion: 1,
-          createdBy: 'human',
-          createdAt: 1000,
-          updatedAt: 2000,
-        },
-        members: [],
-        editing: null,
-        onEditDone: () => {},
-        contextUsage: null,
-      }),
-    ),
-  );
-
+  const view = mountWithQuery(createElement(GoalTrailPanel, { taskId: 'lunar' }));
   try {
     await vi.waitFor(() => {
       expect(view.container.textContent).toContain('切换网络时，让我能接着读刚才的内容。');
     });
-
-    const dividerBtn = view.container.querySelector('.rollover-label.is-clickable');
-    expect(dividerBtn).toBeTruthy();
-    act(() => dividerBtn.click());
-    expect(view.container.textContent).toContain('保留活跃目标并切换到第 2 代实例。');
-    expect(view.container.querySelectorAll('.rollover-detail .h8-tag')).toHaveLength(6);
-
-    const telBtn = view.container.querySelector('.tel-btn');
-    expect(telBtn?.getAttribute('data-tel-mode')).toBe('context');
-    expect(telBtn?.querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 14 14');
-    expect(telBtn?.textContent).toBe('—');
   } finally {
     view.unmount();
-  }
-});
-
-it('keeps goal, reaction and fold previews offline', async () => {
-  const net = vi.spyOn(globalThis, 'fetch');
-  const live = { ...api };
-  try {
-    installPreviewApi();
-    const goals = await api.getTaskGoals('hebi8');
-    expect(goals.activeGoalId).toBeTruthy();
-    const pivoted = await api.updateTaskGoals('hebi8', { action: 'pivot', title: '核对折叠圆环与表态预览' });
-    expect(pivoted.goalTrail.at(-1)?.title).toBe('核对折叠圆环与表态预览');
-    const r1 = await api.postTaskReaction('hebi8', {
-      targetId: 'event-1',
-      emoji: '👍',
-      active: true,
-      actionId: 'prev-act-1',
-    });
-    const r2 = await api.postTaskReaction('hebi8', {
-      targetId: 'event-1',
-      emoji: '👍',
-      active: true,
-      actionId: 'prev-act-1',
-    });
-    expect(r1.deduplicated).toBe(false);
-    expect(r2.deduplicated).toBe(true);
-    await api.foldHebi8();
-    expect((await api.getTaskTimeline('hebi8')).contextUsage).toBeNull();
-    expect(net).not.toHaveBeenCalled();
-  } finally {
-    Object.assign(api, live);
   }
 });
 
@@ -189,7 +99,6 @@ it('rejects stale GoalTrailPanel pivot submission when active goal changed remot
 });
 
 it('invalidates goals on a new attempt', () => {
-  // 1. collectInvalidations refreshes task-goals on attempt.started (for fork_new_session goal parking)
   const invKeys = collectInvalidations([
     { kind: 'attempt.started', taskId: 'tsk_reset', attemptId: 'att_new', projectId: 'orbit', payload: {} },
   ]);

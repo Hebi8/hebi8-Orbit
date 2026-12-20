@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { createHash } from 'node:crypto';
-import { expect, test, vi } from 'vitest';
+import { expect, test } from 'vitest';
 import { buildSegments } from '../src/lib/segments';
 import { parseHash } from '../src/lib/router';
 import { api } from '../src/lib/api';
@@ -8,6 +9,9 @@ import { createPreviewApi, installPreviewApi } from '../src/preview/api';
 import { previewPhase, previewReview, routes } from '../src/preview/routes';
 import { media } from '../src/preview/media';
 import { deliveryId, mainId } from '../src/preview/timelines';
+import { forbidNetwork } from './support/noNetwork.mjs';
+
+forbidNetwork();
 
 const now = Date.UTC(2026, 11, 15, 2, 48);
 
@@ -103,7 +107,6 @@ test('mock writes update later immutable snapshots and stay local to one workspa
 });
 
 test('even unsupported preview methods cannot call a live Hub or desktop helper', async () => {
-  const network = vi.spyOn(globalThis, 'fetch');
   const live = { ...api };
   try {
     installPreviewApi();
@@ -116,10 +119,8 @@ test('even unsupported preview methods cannot call a live Hub or desktop helper'
     expect(await api.fetchBlobText(media[2].sha256)).toContain('移动中的工作台');
     await expect(api.createWSTicket()).rejects.toThrow();
     await expect(api.stopDesktopLocalCore()).rejects.toThrow();
-    expect(network).not.toHaveBeenCalled();
   } finally {
     Object.assign(api, live);
-    network.mockRestore();
   }
 });
 
@@ -197,4 +198,33 @@ test('preview archived counts precede filters and follow the last execution mach
   expect((await mock.listGlobalArtifacts()).find((a) => a.artifactId === artifact.artifactId).openAnnotations).toBe(1);
   await mock.deleteAnnotation(annotation.annotationId);
   expect((await mock.getDelivery(artifact.deliveryId)).annotations).toEqual([]);
+});
+
+test('keeps goal, reaction and fold previews offline', async () => {
+  const live = { ...api };
+  try {
+    installPreviewApi();
+    const goals = await api.getTaskGoals('hebi8');
+    expect(goals.activeGoalId).toBeTruthy();
+    const pivoted = await api.updateTaskGoals('hebi8', { action: 'pivot', title: '核对折叠圆环与表态预览' });
+    expect(pivoted.goalTrail.at(-1)?.title).toBe('核对折叠圆环与表态预览');
+    const r1 = await api.postTaskReaction('hebi8', {
+      targetId: 'event-1',
+      emoji: '👍',
+      active: true,
+      actionId: 'prev-act-1',
+    });
+    const r2 = await api.postTaskReaction('hebi8', {
+      targetId: 'event-1',
+      emoji: '👍',
+      active: true,
+      actionId: 'prev-act-1',
+    });
+    expect(r1.deduplicated).toBe(false);
+    expect(r2.deduplicated).toBe(true);
+    await api.foldHebi8();
+    expect((await api.getTaskTimeline('hebi8')).contextUsage).toBeNull();
+  } finally {
+    Object.assign(api, live);
+  }
 });

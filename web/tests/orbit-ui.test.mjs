@@ -13,6 +13,7 @@ import { defaultCurfew } from '../src/lib/orbit';
 import { Composer } from '../src/session/Composer';
 import { Segments } from '../src/session/Segments';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
+import { makeTask } from './support/sessionFixtures.ts';
 
 let host, root, client;
 beforeEach(() => {
@@ -147,4 +148,15 @@ test('orbital phase glyphs encode machine role, folders and archive actions with
   expect(glyphs[2].querySelector('circle').getAttribute('stroke-dasharray')).toBe('1.1 3.18');
   expect(glyphs[3].querySelector('path').getAttribute('d')).toBe('M2 5v10M6 7h12M6 13h8');
   expect(glyphs[4].querySelectorAll('path')).toHaveLength(2);
+});
+
+test('an empty composer context meter keeps the 14px ring and a dash', async () => {
+  const task = makeTask({ taskId: 'lunar', projectId: 'orbit', title: 'Session', goal: 'Goal',
+    requiredCapability: 'code', state: 'in_review', updatedAt: 2000 });
+  await act(async () => root.render(createElement(QueryClientProvider, { client },
+    createElement(Composer, { task, members: [], editing: null, onEditDone: () => {}, contextUsage: null }))));
+  const meter = host.querySelector('.tel-btn');
+  expect(meter?.getAttribute('data-tel-mode')).toBe('context');
+  expect(meter?.querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 14 14');
+  expect(meter?.textContent).toBe('—');
 });

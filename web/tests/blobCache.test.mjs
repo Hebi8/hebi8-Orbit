@@ -1,10 +1,13 @@
+// @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest';
 import { api } from '../src/lib/api';
 import { blobPath, cachedBlob } from '../src/lib/blobCache';
+import { forbidNetwork } from './support/noNetwork.mjs';
+
+forbidNetwork();
 
 afterEach(() => {
   vi.useRealTimers();
-  vi.unstubAllGlobals();
 });
 
 test('reuses stored bytes across loads and never persists auth headers', async () => {
