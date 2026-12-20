@@ -973,6 +973,72 @@ export interface ApprovalView {
   consumedAt?: number | null;
 }
 
+export interface WebTaskPreview {
+  ticket: string;
+  machineId: string;
+  accountHint: string;
+  scope: string;
+  characters: number;
+  rev: number;
+  archive: boolean;
+  fixture: boolean;
+  reviewer: boolean;
+}
+
+export interface WebTaskEvent {
+  actor?: string;
+  id: string;
+  kind: string;
+  text: string;
+  at: number;
+}
+
+export interface WebTaskCard {
+  id: string;
+  text: string;
+  actionable: boolean;
+  auto: boolean;
+}
+
+export interface WebTask {
+  thread?: string;
+  archiveIssue?: string;
+  id: string;
+  origin: string;
+  machineId: string;
+  prompt: string;
+  inject: boolean;
+  policy: string;
+  phase: string;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+  issue?: string;
+  answer?: string;
+  events: WebTaskEvent[];
+  card?: WebTaskCard | null;
+  archive: string;
+  fixture: boolean;
+  bound: boolean;
+}
+
+export interface WebTaskList {
+  machines: string[];
+  tasks: WebTask[];
+}
+
+export interface WebTaskRequest {
+  op: string;
+  id?: string;
+  machineId?: string;
+  prompt?: string;
+  inject?: boolean;
+  policy?: string;
+  confirmAll?: boolean;
+  version?: number;
+  cardId?: string;
+}
+
 export interface TaskSource {
   sourceId: string;
   taskId: string;

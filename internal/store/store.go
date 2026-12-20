@@ -580,6 +580,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, BuildWave3SchemaDDL()); err != nil {
 		return fmt.Errorf("ensure wave3 tables: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, webTasksDDL); err != nil {
+		return fmt.Errorf("ensure web tasks: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, BuildContinuitySchemaDDL()); err != nil {
 		return fmt.Errorf("ensure continuity tables: %w", err)
 	}

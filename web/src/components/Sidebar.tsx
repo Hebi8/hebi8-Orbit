@@ -571,7 +571,7 @@ export function Sidebar({
             <span>管道</span>
             <StatusMark mark={busMark} reserveSlot />
           </button>
-          <button type="button" className={`qi ${route.name === 'new' ? 'on' : ''}`} onClick={() => navigate(paths.newThread())}>
+          <button type="button" className={`qi ${(route.name === 'new' || route.name === 'webtasks') ? 'on' : ''}`} onClick={() => navigate(paths.newThread())}>
             <Plus size={14} strokeWidth={1.6} />
             新建线程
             <span className="kbd">⌘N</span>

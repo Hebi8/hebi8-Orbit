@@ -6,6 +6,7 @@ export type ProjectTab = 'threads' | 'deliveries' | 'settings';
 export type PipelineView = 'listeners' | 'backplane';
 
 export type Route =
+  | { name: 'webtasks'; id?: string }
   | { name: 'home' }
   | { name: 'pa'; threadId?: string; childId?: string }
   | { name: 'artifacts' }
@@ -35,6 +36,8 @@ export function parseHash(hash: string): Route {
     case undefined:
     case 'home':
       return { name: 'home' };
+    case 'webtasks':
+      return { name: 'webtasks', id: segs[1] };
     case 'auth':
       if (segs[1]) return { name: 'auth', code: segs[1] };
       return { name: 'home' };
@@ -95,6 +98,7 @@ export function parseHash(hash: string): Route {
 const e = encodeURIComponent;
 
 export const paths = {
+  webtasks: (id?: string) => id ? '#/webtasks/' + e(id) : '#/webtasks',
   home: () => '#/',
   onboarding: () => '#/onboarding',
   settings: (machineId?: string) => (machineId ? `#/settings?machine=${e(machineId)}` : '#/settings'),

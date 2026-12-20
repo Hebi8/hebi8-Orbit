@@ -7,6 +7,7 @@
 | 文档 | 内容摘要 |
 |---|---|
 | [overview-and-stack.md](architecture/overview-and-stack.md) | 系统总览、网络拓扑、四界单真源（4A）、纯 Go (`CGO_ENABLED=0`) + `mygo` 桌面壳技术栈、内置子会话 MCP/CLI 与仓库结构 |
+| [webtasks.md](architecture/webtasks.md) | 独立浏览器任务、按任务转交、远程确认与 h8c 来源归属 |
 | [data-model-and-contracts.md](architecture/data-model-and-contracts.md) | SQLite WAL Schema（三类生命周期拆表、复合外键、部分唯一索引）、防 GC 与配套备份、YAML 注册表、REST/WS 与统一有序 Outbox 契约 |
 | [acp-runner-and-cross-machine.md](architecture/acp-runner-and-cross-machine.md) | 薄 ACP Runner 状态机、5 条 ACP Spike 硬边界、三适配器隔离层、零污染跨机 Git Checkpoint、Ryugi Sidecar 桥接、独占资源闸门与正向 SSH 部署协议 |
 | [session-rollover.md](architecture/session-rollover.md) | 线状会话节点切换（Linear Session Rollover）：形态 B 懒切换（`:seal`/`:renew`）、冷降级、阈值公式、抢占与原子结算、工作树延续及 `GET/PUT /api/v1/settings/rollover` 契约 |

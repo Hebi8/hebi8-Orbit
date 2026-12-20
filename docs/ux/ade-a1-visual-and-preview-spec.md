@@ -92,3 +92,8 @@ Use `?preview=1&hub=pure#/settings?section=network` for a standalone controller 
 3. Exercise the process disclosure, board mentions, SSH pencil, quota popover, split diff comments, Checkpoint undo and Hebi8 fold. Test the directory picker from home, removal of a last location, duty reordering and two-step worker removal.
 4. Force both orbital states, then test actual cutoff and resume. Verify that media stays visible and drafts reappear. Independently test retries, persistence and recovery on the live transport with isolated test data.
 5. Run `pnpm --dir web test`, `pnpm --dir web build`, `make test`, `make test-desktop` and `make check-privacy`.
+
+
+## Web 任务页
+
+`?preview=1#/webtasks/preview-1` 展示离线的待确认样例。新建线程的「Web 任务」与其余三种线程并列，左侧或移动端顶部以单个状态标记切换会话。核对入口、审批卡和过程记录使用同一主题。详情和验收见[Web 任务协议](../architecture/webtasks.md)。现有会话续接设备选项位于 Agent 菜单内，保持输入框底栏顺序不变。

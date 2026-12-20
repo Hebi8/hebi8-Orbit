@@ -1292,6 +1292,7 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 // StartMaintenance launches the background lease expiration, approval expiry (B7),
 // durable queue-drain recovery (B9), and co-located session bus daemon (strictly after Standby Gate).
 func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
+	s.startWebTasks(ctx,wg)
 	if s.bus != nil {
 		if err := s.bus.Start(ctx); err != nil {
 			log.Printf("hub bus: failed to start session bus bridge: %v", err)

@@ -21,7 +21,7 @@ export function MobileTabs({
         ? 'pa'
         : route.name === 'artifacts'
           ? 'artifacts'
-          : route.name === 'new'
+          : (route.name === 'new' || route.name === 'webtasks')
             ? 'new'
             : '';
   const visibleHebi8Mark: SessionMark =

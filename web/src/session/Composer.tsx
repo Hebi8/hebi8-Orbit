@@ -48,10 +48,11 @@ import {
   probeModels,
   probeModes,
   resolveModeSelection,
+  sessionAdapters,
   type PermissionIconKind,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
-import { PA_PROJECT_ID, formatTokenCount, isTaskBusy } from '../lib/format';
+import { PA_PROJECT_ID, formatTokenCount, isTaskBusy, isVirtualProject, cleanMachineName } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
 import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
@@ -79,6 +80,7 @@ export interface SessionComposerProps {
   machines?: MachineView[];
   projects?: ProjectView[];
   machineId?: string;
+  partId?: string;
   compact?: boolean;
   inDrawer?: boolean;
   placeholder?: string;
@@ -547,6 +549,8 @@ interface ComposerViewProps {
   effectiveAdapter: SessionAdapter | '';
   onAdapterChange: (adapter: SessionAdapter) => void;
   activeProbe?: AgentProbe;
+  commandMachines?: MachineView[];
+  onMachineChange?: (id: string) => void;
   commands?: AgentSlashCommand[];
   hideRolloverCommand?: boolean;
   effectiveModel: string;
@@ -601,6 +605,8 @@ function ComposerView({
   availableAdapters,
   effectiveAdapter,
   onAdapterChange,
+  commandMachines,
+  onMachineChange,
   activeProbe,
   commands,
   hideRolloverCommand = false,
@@ -671,6 +677,7 @@ function ComposerView({
     }
     onKeyDown(e);
   };
+  const pickedMachine = commandMachines?.find(m => m.machineId === machineId);
   const agentDisplay = effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : '无可用 Agent';
   const modelDisplay = effectiveModel || activeProbe?.defaultModel || '默认模型';
   const effortDisplay = effectiveEffort ? effortLabel(effectiveEffort) : '默认';
@@ -718,12 +725,16 @@ function ComposerView({
 
             <div className="rt-scroll">
               <label className={`rt-pill rt-pill-agent ${controlsDisabled ? 'is-disabled' : ''}`} title={`Agent：${agentDisplay}`}>
-                <span className="rt-pill-val">{agentDisplay}</span>
+                <span className="rt-pill-val">{agentDisplay}{pickedMachine ? " · " + (pickedMachine.displayAlias || cleanMachineName(pickedMachine)) : ""}</span>
                 <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
                 <select
                   value={effectiveAdapter}
                   disabled={controlsDisabled || availableAdapters.length === 0}
-                  onChange={(e) => onAdapterChange(e.target.value as SessionAdapter)}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (value.startsWith('machine:')) onMachineChange?.(value.slice(8));
+                    else onAdapterChange(value as SessionAdapter);
+                  }}
                   aria-label="Agent"
                 >
                   {availableAdapters.length === 0 ? (
@@ -734,6 +745,13 @@ function ComposerView({
                         {ADAPTER_LABELS[a] ?? a}
                       </option>
                     ))
+                  )}
+                  {commandMachines && commandMachines.length > 1 && (
+                    <optgroup label="下一轮执行设备">
+                      {commandMachines.map(m => <option key={m.machineId} value={'machine:' + m.machineId}>
+                        {m.machineId === machineId ? '✓ ' : ''}{m.displayAlias || cleanMachineName(m)}
+                      </option>)}
+                    </optgroup>
                   )}
                 </select>
               </label>
@@ -929,6 +947,7 @@ function SessionComposer({
   machines = [],
   projects = [],
   machineId,
+  partId,
   compact = false,
   inDrawer = false,
   placeholder: placeholderProp,
@@ -950,6 +969,7 @@ function SessionComposer({
   const text = editing ? editText : draft.text;
   const refIds = draft.refIds;
   const [siteVerified, setSiteVerified] = useState(false);
+  const [machineOverride, setMachineOverride] = useState('');
   const [adapterOverride, setAdapterOverride] = useState<string>('');
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
@@ -998,9 +1018,16 @@ function SessionComposer({
   }, [machines, taskAdapter]);
 
   const effectiveAdapter = (adapterOverride || taskAdapter) as SessionAdapter;
+  const project = projects.find(p => p.projectId === task.projectId);
+  const locations = project?.parts?.find(p => p.partId === partId)?.locations ?? [];
+  const targets = machines.filter(m => m.transportMode !== 'ssh_outbound' && m.status === 'online'
+    && sessionAdapters(m).includes(effectiveAdapter)
+    && (isVirtualProject(task.projectId) || locations.some(l => l.machineId === m.machineId)));
+  const canChoose = !worker && !editing && !needsVerifyAttemptId && !openAnnotations.length;
+  const targetMachine = (canChoose && machineOverride) || machineId;
   const activeProbe = useMemo(
-    () => findAgentProbe(machines, machineId, effectiveAdapter),
-    [machines, machineId, effectiveAdapter],
+    () => findAgentProbe(machines, targetMachine, effectiveAdapter),
+    [machines, targetMachine, effectiveAdapter],
   );
 
   const persistedSameAdapter = effectiveAdapter === taskAdapter;
@@ -1037,6 +1064,7 @@ function SessionComposer({
 
   useEffect(() => {
     setSiteVerified(false);
+    setMachineOverride('');
     setAdapterOverride('');
     setModelOverride('');
     setEffortOverride('');
@@ -1120,6 +1148,7 @@ function SessionComposer({
     if (modeOverride) cfg.mode = modeOverride;
     const explicitFullPermission = modeOverride !== '' && isFullBypassMode(modeOverride) ? true : undefined;
     return {
+      machineId: targetMachine && targetMachine !== machineId ? targetMachine : undefined,
       adapter: adapterOverride ? (adapterOverride as SessionAdapter) : undefined,
       config: Object.keys(cfg).length > 0 ? cfg : undefined,
       explicitFullPermission,
@@ -1189,6 +1218,9 @@ function SessionComposer({
       return { submitted, inputId, key };
     },
     onSuccess: (res, v, optimistic) => {
+      if (activeTaskIdRef.current === v.submittedTaskId && v.runtime.machineId) {
+        setMachineOverride((cur) => cur === v.runtime.machineId ? '' : cur);
+      }
       if (res.attempt) remember(`att:${res.attempt.attemptId}`, v.message);
       if (res.pendingInput) remember(`inp:${res.pendingInput.inputId}`, v.message);
       qc.setQueryData<TaskTimelineResponse>(optimistic.key, (tl) => {
@@ -1308,7 +1340,11 @@ function SessionComposer({
       toast('先看一眼工作区并勾选「看过了」再继续', 'err');
       return;
     }
-    const mode: FollowupMode = steer && busy ? 'steer' : 'queue';
+    if (targetMachine !== machineId && !targets.some(m => m.machineId === targetMachine)) {
+      toast('所选设备已不可用，请重新选择', 'err');
+      return;
+    }
+    const mode: FollowupMode = steer && busy && targetMachine === machineId ? 'steer' : 'queue';
     if (hasAttachments) {
       dispatchAnns.mutate({
         submittedTaskId,
@@ -1508,12 +1544,21 @@ function SessionComposer({
       onRefIdsChange={setRefIds}
       projects={projects}
       machines={machines}
-      machineId={machineId}
+      machineId={targetMachine}
+      commandMachines={canChoose && targets.length > 1 ? targets : undefined}
+      onMachineChange={id => {
+        setMachineOverride(id === machineId ? '' : id);
+        setModelOverride('');
+        setEffortOverride('');
+        setModeOverride('');
+        toast('仅下一轮切换设备，当前执行不受影响');
+      }}
       currentTaskId={task.taskId}
       refProminent={isPA}
       availableAdapters={availableAdapters}
       effectiveAdapter={effectiveAdapter}
       onAdapterChange={(next) => {
+        setMachineOverride('');
         setAdapterOverride(next);
         setModelOverride('');
         setEffortOverride('');

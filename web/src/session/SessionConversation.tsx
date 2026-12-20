@@ -731,6 +731,7 @@ export function SessionConversation({
           machines={boot?.machines}
           projects={boot?.projects}
           machineId={composerMachineId}
+          partId={lastAttempt?.partId}
           compact={compact}
           inDrawer={inDrawer}
           topSlot={composerTopSlot}

@@ -606,6 +606,8 @@ export function NewThreadPage({
               >
                 {MODE_COPY.chat.tab}
               </button>
+              <button type="button" className="nt-tab" role="tab" aria-selected={false}
+                onClick={() => navigate(paths.webtasks())}>Web 任务</button>
             </div>
             <h1 className="nt-heading">{copy.heading}</h1>
             <p className="nt-hint">{copy.hint}</p>

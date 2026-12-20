@@ -35,6 +35,7 @@ import { isSafeMigrationOrigin, resolveHebi8NavMark } from './lib/v41';
 import { ArchivedPage } from './pages/ArchivedPage';
 import { ArtifactsPage } from './pages/ArtifactsPage';
 import { HomePage } from './pages/HomePage';
+import { WebTasksPage } from './pages/WebTasksPage';
 import { NewThreadPage } from './pages/NewThreadPage';
 import { OnboardingPage } from './pages/OnboardingPage';
 import { PAPage } from './pages/PAPage';
@@ -515,6 +516,9 @@ export function App() {
       break;
     case 'archived':
       page = <ArchivedPage boot={boot} />;
+      break;
+    case 'webtasks':
+      page = <WebTasksPage id={route.id} />;
       break;
     case 'new':
       page = (

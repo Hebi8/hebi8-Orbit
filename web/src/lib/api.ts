@@ -263,7 +263,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
   const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
     && (json as UpdateMachineRequest).allowedRoots !== undefined;
   const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals)|reactions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
-  if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing || liveAction)) {
+  if (isWrite && (path.startsWith('/api/v1/bus/') || path === '/api/webtasks' || authorizing || liveAction)) {
     assertWorkWrite();
   } else if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
     assertWorkWrite(false);

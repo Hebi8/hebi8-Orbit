@@ -55,6 +55,7 @@ type ServerOptions struct {
 
 // Server serves the Orbit REST API, client/runner WebSockets, blob storage, and embedded SPA.
 type Server struct {
+	webLocks *deliveryLocker
 	updates           *updateManager
 	sourceRunnerDir   string
 	lifeCtx           context.Context
@@ -199,6 +200,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		opts.SourceRunnerDir = cfg.ConfigDir
 	}
 	s := &Server{
+		webLocks: newDeliveryLocker(),
 		sourceRunnerDir:     opts.SourceRunnerDir,
 		demoted:             make(chan struct{}),
 		hubCfg:              cfg,
@@ -642,6 +644,8 @@ func (s *Server) buildRouter() http.Handler {
 
 		api.Get("/attempts/{attemptId}/raw", s.handleGetAttemptRaw)
 
+		api.Get("/webtasks", s.webTaskList)
+		api.Post("/webtasks", s.webTaskRequest)
 		api.Get("/approvals", s.handleListApprovals)
 		api.Post("/approvals/{approvalId}/decide", s.handleDecideApproval)
 

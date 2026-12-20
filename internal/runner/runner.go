@@ -7298,6 +7298,9 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	var agentQuotas []protocol.AgentQuotaSnapshot
 	var configRev int64
 	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1}
+	if os.Getenv("H8O_WEBTASK_SOCKET") != "" {
+		caps = append(caps, protocol.RunnerCapWebTask)
+	}
 	if r.inAppBundle() {
 		caps = append(caps, protocol.RunnerCapAppBundle)
 	}
@@ -7451,6 +7454,13 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 	}
 
 	switch req.Op {
+	case protocol.RunnerCapWebTask:
+		data, err := callWebTask(ctx, os.Getenv("H8O_WEBTASK_SOCKET"), req.Args)
+		if err != nil {
+			res.Error = "web task worker unavailable"
+		} else {
+			res.OK, res.Data = true, data
+		}
 	case protocol.RPCDiscoverNetwork:
 		id, _ := req.Args["selfDiscoveryId"].(string)
 		origin, _ := req.Args["selfOrigin"].(string)

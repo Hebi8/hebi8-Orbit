@@ -815,7 +815,8 @@ func (s *Server) followupTaskInternalWithReviewGate(
 	targetMachineID := prevMachineID
 	if explicitMachine != "" {
 		if explicitMachine != prevMachineID {
-			prevPartID = ""
+			// A project switch must stay on the same part unless the caller
+			// also supplied a different capability. Never borrow another repo.
 			prevLocID = ""
 			prevIsolation = ""
 		}
@@ -823,7 +824,9 @@ func (s *Server) followupTaskInternalWithReviewGate(
 	}
 
 	reqCap := strings.TrimSpace(req.RequiredCapability)
-	if reqCap == "" {
+	// An explicit machine switch chooses a location on that machine.
+	// Carrying the old machine's default capability would pin it back.
+	if reqCap == "" && (explicitMachine == "" || explicitMachine == prevMachineID || task.RequiredCapability == "deploy-node") {
 		reqCap = task.RequiredCapability
 	}
 	reqAdapter := req.Adapter

@@ -343,3 +343,8 @@ sequenceDiagram
 
 ### ACP slash command discovery
 Runner captures `available_commands_update` during the capability probe and live sessions. Probed commands appear on `AgentProbe.commands`; live changes are raw `acp.commands_update` events with `{ "commands": [{ "name", "description", "inputHint", "source": "acp" }] }`. The timeline also returns the latest command list independently of raw event pagination. Explicit `/compact` completion emits attempt-scoped raw `acp.compact_done` with `status`, `summary`, optional `usedBefore` and `usedAfter`, and `adapter`.
+
+
+## Web 任务与显式换机
+
+[Web 任务协议](webtasks.md)使用独立的 Runner RPC，不占用 ACP 会话或要求项目锚点。普通 ACP followup 显式选择新设备时，在同一部件内重新选择位置，不再携带前一台设备的默认能力。在新设备上继续的轮次入队等待前一轮结束。
