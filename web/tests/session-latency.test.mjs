@@ -63,7 +63,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   qc.clear();
   host.remove();
-  for (const id of ['new-thread', 'context', 'mapping', 'hebi8', 'spacing', 'lunar', 'reviewer']) composerDrafts.clear(id);
+  for (const id of ['new-thread', 'context', 'mapping', 'hebi8', 'spacing', 'lunar', 'reviewer', 'verify']) composerDrafts.clear(id);
   localStorage.clear();
   vi.restoreAllMocks();
   Object.assign(api, realApi);
@@ -340,6 +340,33 @@ test.each([
   expect(get('textarea').value).toBe(expected.text);
   expect(composerDrafts.get(id)).toEqual(expected);
   if (outcome === 'error') expect(store.getState().toast.tone).toBe('err');
+});
+
+test.each(['retryTask', 'followup', 'dispatchAnnotations'])('a human can %s directly after a verification warning', async (method) => {
+  const tl = await api.getTaskTimeline('verify');
+  if (method === 'dispatchAnnotations') {
+    tl.annotations.push({ annotationId: 'note', taskId: 'verify', status: 'open', body: 'Check the result' });
+  }
+  qc.setQueryData(timelineKey('verify'), tl);
+  const post = delay(method);
+  await draw(h(SessionPage, { boot, taskId: 'verify' }));
+  expect(get('.nt-b').textContent).toContain('工作区可能有没提交的改动');
+  expect(get('.cbanner').textContent).toContain('先看一眼工作区');
+  expect(get('.nt-a input, .cbanner input')).toBeNull();
+  if (method === 'retryTask') {
+    await click(get('.nt-a button'));
+  } else {
+    if (method === 'followup') {
+      expect(get('.send-icon-btn').disabled).toBe(true);
+      await input('Continue');
+    }
+    await click(get('.send-icon-btn'));
+  }
+  await tick();
+  expect(post.spy).toHaveBeenCalledExactlyOnceWith('verify', expect.objectContaining({
+    verifiedSite: true, verifiedAttemptId: tl.attempts.at(-1).attemptId,
+    ...(method === 'dispatchAnnotations' ? { annotationIds: ['note'] } : {}),
+  }));
 });
 
 test('a late followup receipt does not duplicate a queue item already reconciled by WS', async () => {

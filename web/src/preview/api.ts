@@ -17,7 +17,8 @@ type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
 /** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
 export function createPreviewApi(now = Date.now(), pureHub = false) {
   const { boot, network, fleet, part, location, project, bus } = previewWorkspace(now, pureHub);
-  const { timelines, raw, children, board, delivery, parent, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
+  const { timelines, raw, children, board, delivery, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
+  const deliveries = new Map(Array.from(timelines.values()).flatMap((tl) => tl.deliveries.map((d) => [d.deliveryId, d] as const)));
   const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
   const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
   const getMachine = (id: string) => boot.machines.find((m) => m.machineId === id)!;
@@ -116,9 +117,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     });
   }
 
-  function review(resolved: boolean) {
+  function review(id: string, resolved: boolean) {
+    if (id !== delivery.deliveryId) throw new ApiError(404, 'ERR_DELIVERY_NOT_FOUND', '没有对应的审阅记录');
     checkpoint = resolved;
-    return { deliveryId: delivery.deliveryId, inboxId: 'review', inboxState: resolved ? 'resolved' as const : 'open' as const, resolvedAt: resolved ? now : 0 };
+    return { deliveryId: id, inboxId: 'review', inboxState: resolved ? 'resolved' as const : 'open' as const, resolvedAt: resolved ? now : 0 };
   }
 
   return {
@@ -304,23 +306,24 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       saveBlob(new Blob([text], { type: 'text/plain' }), path);
     },
     async getDelivery(id) {
-      if (id === 'swatches') {
-        const palette = timelines.get('palette')!;
-        return structuredClone({ delivery: palette.deliveries[0], ryugiBindings: [], annotations: palette.annotations,
-          diffFiles: [], project: getProject('notes') });
-      }
+      const current = deliveries.get(id)!;
+      const tl = timelines.get(current.taskId)!;
       return structuredClone({
-        delivery, ryugiBindings: [], annotations: parent.annotations, diffFiles: [diffFile], project: getProject('orbit'),
-        reviewState: checkpoint ? 'resolved' as const : 'open' as const, canUndoReview: checkpoint && !locked,
+        delivery: current, ryugiBindings: [], annotations: tl.annotations.filter((a) => a.deliveryId === id),
+        diffFiles: current.manifest.filesChanged ? [diffFile] : [], project: getProject(current.projectId),
+        ...(id === delivery.deliveryId && {
+          reviewState: checkpoint ? 'resolved' as const : 'open' as const, canUndoReview: checkpoint && !locked,
+        }),
       });
     },
     async getDeliveryDiff(deliveryId, file) {
-      return { deliveryId, file, baseSha: delivery.baseSha, headSha: delivery.headSha, files: [diffFile], diffText };
+      const { baseSha, headSha } = deliveries.get(deliveryId)!;
+      return { deliveryId, file, baseSha, headSha, files: [diffFile], diffText };
     },
-    async completeDeliveryReview() { return review(true); },
-    async reopenDeliveryReview() { return review(false); },
+    async completeDeliveryReview(id) { return review(id, true); },
+    async reopenDeliveryReview(id) { return review(id, false); },
     async createAnnotation(deliveryId, req) {
-      const tl = Array.from(timelines.values()).find((t) => t.task.latestDeliveryId === deliveryId)!;
+      const tl = timelines.get(deliveries.get(deliveryId)!.taskId)!;
       const annotation = { ...req, source: req.source ?? 'diff_drawer', annotationId: `note-${++nextId}`, deliveryId,
         projectId: tl.task.projectId, taskId: tl.task.taskId, status: 'open' as const, createdAt: now };
       tl.annotations.push(annotation);
@@ -328,8 +331,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async deleteAnnotation(annotationId) {
       const tl = Array.from(timelines.values()).find((t) => t.annotations.some((a) => a.annotationId === annotationId))!;
-      tl.annotations = tl.annotations.filter((a) => a.annotationId !== annotationId);
-      return { annotationId, taskId: tl.task.taskId, deliveryId: tl.task.latestDeliveryId!, deleted: true };
+      const [removed] = tl.annotations.splice(tl.annotations.findIndex((a) => a.annotationId === annotationId), 1);
+      return { annotationId, taskId: tl.task.taskId, deliveryId: removed.deliveryId, deleted: true };
     },
     async dispatchAnnotations(taskId, req) {
       const { attempt } = send(taskId, req.message || '请按批注修改');

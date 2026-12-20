@@ -949,7 +949,6 @@ function SessionComposer({
   const [editText, setEditText] = useState('');
   const text = editing ? editText : draft.text;
   const refIds = draft.refIds;
-  const [siteVerified, setSiteVerified] = useState(false);
   const [adapterOverride, setAdapterOverride] = useState<string>('');
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
@@ -1036,7 +1035,6 @@ function SessionComposer({
   );
 
   useEffect(() => {
-    setSiteVerified(false);
     setAdapterOverride('');
     setModelOverride('');
     setEffortOverride('');
@@ -1171,7 +1169,6 @@ function SessionComposer({
       const submitted = composerDrafts.get(v.submittedTaskId);
       composerDrafts.clear(v.submittedTaskId);
       if (activeTaskIdRef.current === v.submittedTaskId) {
-        setSiteVerified(false);
         setModeOverride((cur) => nextModeOverrideAfterSend(cur, effectiveAdapter));
       }
       const now = Date.now();
@@ -1229,19 +1226,20 @@ function SessionComposer({
       ids: string[];
       message: string;
       mode: FollowupMode;
+      verifiedSite?: boolean;
+      verifiedAttemptId?: string;
     }) =>
       api.dispatchAnnotations(v.submittedTaskId, {
         annotationIds: v.ids,
         message: v.message || undefined,
         mode: v.mode,
+        verifiedSite: v.verifiedSite,
+        verifiedAttemptId: v.verifiedAttemptId,
       }),
     onMutate: (v) => composerDrafts.get(v.submittedTaskId),
     onSuccess: (res, v, submitted) => {
       clearDeselected(v.submittedTaskId);
-      const cleared = composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
-      if (cleared && activeTaskIdRef.current === v.submittedTaskId) {
-        setSiteVerified(false);
-      }
+      composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
       if (res.attempt) toast(`已连同 ${v.ids.length} 条批注发出`);
       else if (res.pendingInput) toast(`已入队 · ${v.ids.length} 条批注`);
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
@@ -1307,32 +1305,24 @@ function SessionComposer({
       }
     }
     if (!hasPayload) return;
-    if (needsVerifyGate && !siteVerified) {
-      toast('先看一眼工作区并勾选「看过了」再继续', 'err');
-      return;
-    }
     const mode: FollowupMode = steer && busy ? 'steer' : 'queue';
-    if (hasAttachments) {
-      dispatchAnns.mutate({
-        submittedTaskId,
-        submittedParentId,
-        submittedProjectId,
-        ids: openAnnotations.map((a) => a.annotationId),
-        message: msg,
-        mode,
-      });
-      return;
-    }
-    followup.mutate({
+    const submission = {
       submittedTaskId,
       submittedParentId,
       submittedProjectId,
       message: msg,
       mode,
-      runtime: buildRuntimePayload(),
-      referencedTaskIds: refIds.length > 0 ? refIds : undefined,
       verifiedSite: needsVerifyGate ? true : undefined,
       verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
+    };
+    if (hasAttachments) {
+      dispatchAnns.mutate({ ...submission, ids: openAnnotations.map((a) => a.annotationId) });
+      return;
+    }
+    followup.mutate({
+      ...submission,
+      runtime: buildRuntimePayload(),
+      referencedTaskIds: refIds.length > 0 ? refIds : undefined,
     });
   };
 
@@ -1408,7 +1398,7 @@ function SessionComposer({
       );
     }
 
-    const canSend = hasPayload && !pending && !(needsVerifyGate && !siteVerified);
+    const canSend = hasPayload && !pending;
     return (
       <button
         type="button"
@@ -1446,10 +1436,6 @@ function SessionComposer({
           {needsVerifyGate && (
             <div className="cbanner">
               <span>上一轮中途断了，先看一眼工作区</span>
-              <label className="chk" style={{ marginLeft: 'auto', cursor: 'pointer' }}>
-                <input type="checkbox" checked={siteVerified} onChange={(e) => setSiteVerified(e.target.checked)} />
-                看过了
-              </label>
             </div>
           )}
         </>

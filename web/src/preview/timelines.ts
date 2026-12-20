@@ -6,6 +6,7 @@ import { diffFile } from './diff';
 import { blobs } from './media';
 
 export const deliveryId = 'lunar-pass';
+export const lateDeliveryId = 'lunar-late';
 export const mainId = 'lunar';
 
 export function previewTimelines(boot: BootstrapResponse, now: number) {
@@ -153,8 +154,13 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   };
   parent.task.latestDeliveryId = deliveryId;
   parent.task.latestDeliveryHead = delivery.headSha;
-  parent.task.deliveryCount = 1;
-  parent.deliveries.push(delivery);
+  parent.deliveries.push(delivery, {
+    ...delivery, deliveryId: lateDeliveryId, attemptId: first.attemptId, kind: 'code_diff',
+    headSha: 'da74f05'.padEnd(40, '3'), gitRef: 'refs/orbit/deliveries/' + lateDeliveryId,
+    summary: '断线期间保存的变更', lateArrival: true, pinned: true,
+    manifest: { ...delivery.manifest, blobs: [], worktreePath: first.worktreePath },
+  });
+  parent.task.deliveryCount = parent.deliveries.length;
 
   const folder = addTask('field', 'notes', '整理沿岸观测手记', '把沿岸观测整理成一篇手记，并把潮位数据单独保留。', 'in_review', 18);
   turn(folder, folder.task.goal, '## 潮水退去以后\n\n将三次观测按潮位排序，合并了重复的地点描述。手记和原始数据分别保存在当前目录中。', {
@@ -238,5 +244,5 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   const merged = segment('跨目录工作流', '用跳转卡片在手记、图稿和代码之间切换。', 24, [a.id, b.id]);
   a.foldedInto = b.foldedInto = merged.id;
   segment('输入与审阅', '主会话和分屏共用同一个输入区。', 4);
-  return { timelines, raw, children, board, delivery, parent, pa, line, segment, addTask, turn };
+  return { timelines, raw, children, board, delivery, pa, line, segment, addTask, turn };
 }

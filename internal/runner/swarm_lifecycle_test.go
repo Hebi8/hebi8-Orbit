@@ -311,21 +311,21 @@ func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
 			t.Fatalf("expected 409 Conflict retrying needs_verification without verifiedSite, got %d: %s", resp.StatusCode, string(raw))
 		}
 
-		// Retry with verifiedSite=true but MISSING verifiedAttemptId MUST also return 409 Conflict (strict B11)!
+		// A stale client that supplied a different attempt ID must refresh first.
+		resp, raw = env.apiReq(http.MethodPost, "/api/tasks/"+tid+"/retry", protocol.RetryTaskRequest{
+			VerifiedSite:      true,
+			VerifiedAttemptID: "att_wrong",
+		}, nil)
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("expected 409 for mismatched verifiedAttemptId, got %d: %s", resp.StatusCode, string(raw))
+		}
+
+		// A human may retry the latest attempt without echoing its ID.
 		resp, raw = env.apiReq(http.MethodPost, "/api/tasks/"+tid+"/retry", protocol.RetryTaskRequest{
 			VerifiedSite: true,
 		}, nil)
-		if resp.StatusCode != http.StatusConflict {
-			t.Fatalf("expected 409 Conflict retrying needs_verification without verifiedAttemptId, got %d: %s", resp.StatusCode, string(raw))
-		}
-
-		// Retry WITH verifiedSite: true AND matching verifiedAttemptId MUST succeed AND force a brand new provider session!
-		resp, raw = env.apiReq(http.MethodPost, "/api/tasks/"+tid+"/retry", protocol.RetryTaskRequest{
-			VerifiedSite:      true,
-			VerifiedAttemptID: att1ID,
-		}, nil)
 		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("expected 201 retrying with verifiedSite=true + verifiedAttemptId, got %d: %s", resp.StatusCode, string(raw))
+			t.Fatalf("expected 201 for verified retry without attempt ID, got %d: %s", resp.StatusCode, string(raw))
 		}
 
 		eventually(t, 3*time.Second, func() bool {

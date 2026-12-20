@@ -40,23 +40,33 @@ func (r *Runner) sendHighPrioWSJSON(v any) error {
 func (r *Runner) handleHubHeartbeatAck(ack protocol.HubHeartbeatAckFrame) {
 	recvNow := time.Now()
 	var anchorMono time.Time
+	hasAnchor := false
 	r.connMu.Lock()
+	r.lastHubInboundMono = recvNow
 	if ack.HeartbeatSeq > 0 && r.hbSentMono != nil {
 		if sent, ok := r.hbSentMono[ack.HeartbeatSeq]; ok {
 			anchorMono = sent
+			hasAnchor = true
 			delete(r.hbSentMono, ack.HeartbeatSeq)
 		}
 	}
-	if anchorMono.IsZero() && !r.lastHbSentMono.IsZero() {
-		anchorMono = r.lastHbSentMono
-	}
 	r.connMu.Unlock()
 
-	r.recordHubClockSync(ack.ServerTime, ack.LeaseTtlMs, anchorMono, recvNow)
-	for aid, expMs := range ack.RenewedUntilByAttempt {
-		r.updateAttemptLeaseFromServerWithAnchor(aid, ack.ServerTime, expMs, anchorMono, recvNow)
-	}
 	for _, expiredID := range ack.ExpiredAttemptIDs {
 		r.markAttemptLeaseLostByID(expiredID)
+	}
+	// Only apply clock sync and positive renewals when the heartbeat sequence matches an active
+	// connection send timestamp (or on synthetic seq==0 unit tests), preventing evicted/stale
+	// pre-sleep ACKs without a matched send anchor from corrupting clock sync or lease deadlines.
+	appliedRenewals := false
+	if ack.HeartbeatSeq == 0 || hasAnchor {
+		r.recordHubClockSync(ack.ServerTime, ack.LeaseTtlMs, anchorMono, recvNow)
+		for aid, expMs := range ack.RenewedUntilByAttempt {
+			r.updateAttemptLeaseFromServerWithAnchor(aid, ack.ServerTime, expMs, anchorMono, recvNow)
+		}
+		appliedRenewals = len(ack.RenewedUntilByAttempt) > 0
+	}
+	if appliedRenewals || len(ack.ExpiredAttemptIDs) > 0 {
+		r.wakeOutboxPump()
 	}
 }

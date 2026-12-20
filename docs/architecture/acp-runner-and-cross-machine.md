@@ -42,6 +42,12 @@ stateDiagram-v2
     swarm_monitoring --> cancelled : 收到 attempt.cancel -> 强杀/关闭会话
     waiting_resource --> cancelled : 用户取消
     running --> failed : Worker 异常退出 / RPC 错误
+    preparing --> expired : 首次 prompt 前确认租约已过期
+    running --> expired : Hub 扫描到续租超时
+    expired --> running : 同一进程恢复执行或补交本地终态
+    expired --> waiting_approval : 同一进程仍持有审批句柄
+    expired --> waiting_resource : 同一进程仍在等待资源
+    expired --> swarm_monitoring : 同一进程仍在跟踪 worker
 
     succeeded --> [*]
     needs_verification --> [*]
@@ -51,6 +57,12 @@ stateDiagram-v2
 ```
 
 > **Task 侧投影规则**：当 Attempt 落入 `succeeded` 且产出新交付，或落入 `needs_verification` 时，Hub 在同一事务中将 `tasks.state` 投影为 `in_review`（`needs_verification` 额外挂一条 `task_blocked` 收件箱提醒，明确区分「正常待审」与「结果未知待核对」）。
+
+协商 `lease.v2` 后，Runner 在每个心跳时检查距上一条 Hub 入站帧的单调时间。静默达到 `max(2.5 × 心跳周期, 250ms)` 或心跳发送失败时断开并重拨。默认周期 10 秒，静默阈值 25 秒，租约 45 秒。主机迁移暂停写入期间，源 Hub 仍回复心跳以保持迁移 RPC 连接，回执不续租也不判定过期。
+
+首次 `session/prompt` 发送前，过期派发以 `LEASE_EXPIRED_UNSTARTED` 和 `confirmed_unstarted` 结束。开工后本地时钟超时不取消 ACP、清空挂起审批或中断补交。事件、交付和终态继续写入 SQLite Outbox。Hub 的 `attempt.cancel`、握手 `abortAttemptIds`、心跳 `expiredAttemptIds` 和 `late_history` 回执仍可终止在途尝试。
+
+Hub 扫描超时后锁定可能已执行的会话并保留 `provider_session_id`。符合[同实例恢复条件](./data-model-and-contracts.md#统一有序-outbox-连续水位与迟到回报仲裁)的握手或迟到心跳可解锁原会话。已有后继尝试时保持隔离。显式取消、批准结果不明和内部换代仍清除旧标识。
 
 ---
 
@@ -147,6 +159,7 @@ stateDiagram-v2
   3. **可靠投递 + 拒绝态保留 + 崩溃窗口区分**：
      - 人类点击批准或拒绝时，Hub 校验 `optionId ∈ options_json`、`state = 'pending'`、`expires_at > now`、`attempt_id` 与 `payload_sha256` 一致，原子生成固定 `decision_id`，把状态推进至 **`approved_pending_delivery`** 或 **`rejected_pending_delivery`** 并推给对应 Runner；
      - **网络瞬断（`runnerInstanceId` 未变）**：重连握手 `runner.hello` 上报 `livePendingApprovalIds` 与 `handledApprovalDecisions`。Hub 先吸收 `handledApprovalDecisions`，再把仍处于 `*_pending_delivery` 且句柄仍在 `livePendingApprovalIds` 的决定经 `hub.welcome.reconcile.redeliverApprovals` **主动重发**；Runner 按 `decisionId` 幂等去重，回写 ACP 后记录本地 `handledApprovals` 并通过 Outbox 上报 `approval_ack`，Hub 置 `consumed_allowed` 或 `consumed_rejected`（**拒绝态严格保留，绝不覆写为允许**）。
+     - **超时后同实例恢复**　Hub 对已过期的审批返回 `Expired=true`，让仍挂起的 ACP 句柄结束等待。已尝试下发批准而未确认的审批进入 `uncertain`，原尝试保留 `needs_verification`，禁止恢复或自动批准。
      - **进程重启（`runnerInstanceId` 改变，内存句柄消失）**：
        - 原本仍为 `pending`（决定从未下发）或 `rejected_pending_delivery`（确定未放行）的审批 → 标为 **`expired`**（该工具未执行。整轮若已派发且无法确认未开工，提示先核对现场）；
        - 原本已处于 **`approved_pending_delivery`**（批准已发往 Runner，但在回写 ACP 与本地记账/回执之间发生崩溃，工具可能已经执行）→ 标为 **`uncertain`**，关闭旧批准入口，对应 Attempt 标 **`needs_verification`**，明确提示「**批准期间 Runner 重启，工具可能已执行，请核对现场后再决定是否重跑**」，绝不误导为"安全重跑"。

@@ -981,14 +981,14 @@ func TestSubmitFollowupAtomicDelegationSentAtomicity(t *testing.T) {
 
 	// Case 1: Invalid DelegationSent.SenderTaskID MUST fail AND roll back receiver enqueue atomically.
 	_, err = s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
-		TaskID:    sibB.Task.TaskID,
-		Body:      "must rollback on sender error",
+		TaskID:        sibB.Task.TaskID,
+		Body:          "must rollback on sender error",
 		DesiredConfig: map[string]string{"mode": "auto", "model": "discarded"},
-		Mode:      protocol.FollowupModeQueue,
-		MachineID: "hub-node",
-		Adapter:   protocol.AdapterClaude,
-		ActorKind: protocol.ActorAgent,
-		ActorID:   "agent:hub-node",
+		Mode:          protocol.FollowupModeQueue,
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterClaude,
+		ActorKind:     protocol.ActorAgent,
+		ActorID:       "agent:hub-node",
 		DelegationSent: &store.RecordDelegationSentParams{
 			SenderTaskID:    "tsk_nonexistent_sender",
 			SenderAttemptID: sibA.Attempt.AttemptID,

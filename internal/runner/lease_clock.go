@@ -4,6 +4,22 @@ import (
 	"time"
 )
 
+// elapsedMonoOrWallMs returns elapsed milliseconds between start and end, accounting for
+// OS sleep suspension where Go's monotonic clock pauses while wall-clock jumps (>1s).
+func elapsedMonoOrWallMs(start, end time.Time) int64 {
+	if start.IsZero() || end.IsZero() {
+		return 0
+	}
+	monoMs := end.Sub(start).Milliseconds()
+	if monoMs < 0 {
+		monoMs = 0
+	}
+	if wallMs := end.UnixMilli() - start.UnixMilli(); wallMs-monoMs > 1000 {
+		return wallMs
+	}
+	return monoMs
+}
+
 func (r *Runner) nextHeartbeatSeqAndRecordSent(sentAt time.Time) int64 {
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
@@ -25,9 +41,9 @@ func (r *Runner) nextHeartbeatSeqAndRecordSent(sentAt time.Time) int64 {
 	return seq
 }
 
-// recordHubClockSync bounds Hub serverTime (ms) against the Runner's local monotonic time.Time
+// recordHubClockSync bounds Hub serverTime (ms) against the Runner's local clock
 // via Marzullo interval intersection `[hubSyncLowerMs, hubSyncUpperMs]`:
-//   - At `recvMono`, true Hub time lies in `[serverTimeMs, serverTimeMs + (recvMono - anchorMono)]`.
+//   - At `recvMono`, true Hub time lies in `[serverTimeMs, serverTimeMs + elapsed(anchorMono, recvMono)]`.
 //   - Intersecting successive intervals (with 1000 ppm oscillator drift tolerance) keeps the upper bound
 //     strictly conservative (>= true Hub clock) while allowing subsequent low-RTT heartbeats to tighten
 //     away any earlier transient upstream delay spike instead of permanently inflating Hub time.
@@ -41,17 +57,11 @@ func (r *Runner) recordHubClockSync(serverTimeMs, leaseTTLMs int64, anchorMono, 
 		anchorMono = recvMono
 	}
 	if serverTimeMs > 0 {
-		rttMs := recvMono.Sub(anchorMono).Milliseconds()
-		if rttMs < 0 {
-			rttMs = 0
-		}
+		rttMs := elapsedMonoOrWallMs(anchorMono, recvMono)
 		newLower := serverTimeMs
 		newUpper := serverTimeMs + rttMs
 		if r.hasHubClockSync {
-			elapsedMs := recvMono.Sub(r.hubSyncMono).Milliseconds()
-			if elapsedMs < 0 {
-				elapsedMs = 0
-			}
+			elapsedMs := elapsedMonoOrWallMs(r.hubSyncMono, recvMono)
 			driftSlackMs := elapsedMs / 1000
 			if driftSlackMs < 5 {
 				driftSlackMs = 5
@@ -87,16 +97,12 @@ func (r *Runner) recordHubClockSync(serverTimeMs, leaseTTLMs int64, anchorMono, 
 	}
 }
 
-// translateServerExpiryToLocal translates an explicit Hub `leaseExpiresAtMs` into a conservative
-// local monotonic deadline. Uses the intersected clock upper bound (`hubSyncUpperMs`) for persistent
-// estimation while bounding an individual ACK with `anchorMono` against its own per-sample upper bound.
-func (r *Runner) translateServerExpiryToLocal(serverTimeRefMs, leaseExpiresAtMs int64, localNow time.Time) (time.Time, bool) {
-	return r.translateServerExpiryToLocalWithAnchor(serverTimeRefMs, leaseExpiresAtMs, time.Time{}, localNow)
-}
-
-func (r *Runner) translateServerExpiryToLocalWithAnchor(serverTimeRefMs, leaseExpiresAtMs int64, sampleAnchorMono, localNow time.Time) (time.Time, bool) {
+// translateServerExpiryBoundsWithAnchor translates Hub `leaseExpiresAtMs` into both a monotonic
+// `time.Time` deadline and a Runner-local wall-clock deadline (`localNow.UnixMilli() + remMs`)
+// so OS sleep across lid close is detected even after subsequent clock sync updates.
+func (r *Runner) translateServerExpiryBoundsWithAnchor(serverTimeRefMs, leaseExpiresAtMs int64, sampleAnchorMono, localNow time.Time) (time.Time, int64, bool) {
 	if leaseExpiresAtMs <= 0 {
-		return time.Time{}, false
+		return time.Time{}, 0, false
 	}
 
 	r.connMu.Lock()
@@ -108,14 +114,14 @@ func (r *Runner) translateServerExpiryToLocalWithAnchor(serverTimeRefMs, leaseEx
 	hasRem := false
 	var remMs int64
 	if hasSync {
-		estHubNowUpperMs := syncUpperMs + localNow.Sub(syncMono).Milliseconds()
+		estHubNowUpperMs := syncUpperMs + elapsedMonoOrWallMs(syncMono, localNow)
 		remMs = leaseExpiresAtMs - estHubNowUpperMs
 		hasRem = true
 	}
 	if serverTimeRefMs > 0 {
 		sampleDelayMs := int64(0)
-		if !sampleAnchorMono.IsZero() && localNow.After(sampleAnchorMono) {
-			sampleDelayMs = localNow.Sub(sampleAnchorMono).Milliseconds()
+		if !sampleAnchorMono.IsZero() {
+			sampleDelayMs = elapsedMonoOrWallMs(sampleAnchorMono, localNow)
 		}
 		bySample := (leaseExpiresAtMs - serverTimeRefMs) - sampleDelayMs
 		if !hasSync {
@@ -128,5 +134,5 @@ func (r *Runner) translateServerExpiryToLocalWithAnchor(serverTimeRefMs, leaseEx
 	if !hasRem {
 		remMs = leaseExpiresAtMs - localNow.UnixMilli()
 	}
-	return localNow.Add(time.Duration(remMs) * time.Millisecond), true
+	return localNow.Add(time.Duration(remMs) * time.Millisecond), localNow.UnixMilli() + remMs, true
 }

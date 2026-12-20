@@ -185,11 +185,10 @@ function usePromptFor(attempt: AttemptView, tl: TaskTimelineResponse): { text: s
 function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; taskId: string; needsVerify: boolean }) {
   const qc = useQueryClient();
   const resting = useResting();
-  const [verified, setVerified] = useState(false);
   const retry = useMutation({
     mutationFn: () =>
       api.retryTask(taskId, {
-        verifiedSite: needsVerify ? verified : undefined,
+        verifiedSite: needsVerify ? true : undefined,
         verifiedAttemptId: needsVerify ? attempt.attemptId : undefined,
       }),
     onSuccess: () => {
@@ -212,13 +211,7 @@ function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; t
           : attempt.errorDetail || '这一轮没能完成。'}
       </div>
       <div className="nt-a">
-        {needsVerify && (
-          <label className="chk">
-            <input type="checkbox" checked={verified} onChange={(e) => setVerified(e.target.checked)} />
-            看过了
-          </label>
-        )}
-        <button type="button" className="btn pri" disabled={resting || retry.isPending || (needsVerify && !verified)} onClick={() => retry.mutate()}>
+        <button type="button" className="btn pri" disabled={resting || retry.isPending} onClick={() => retry.mutate()}>
           重试
         </button>
       </div>

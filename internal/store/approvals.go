@@ -377,9 +377,10 @@ type SteerConsumeNotice struct {
 
 // ReconcileRunnerHelloResult holds the hub.welcome reconcile payload and any events emitted.
 type ReconcileRunnerHelloResult struct {
-	Reconcile           protocol.HubWelcomeReconcile
-	Events              []protocol.EventRecord
-	SteerTasksToConsume []SteerConsumeNotice
+	Reconcile             protocol.HubWelcomeReconcile
+	Events                []protocol.EventRecord
+	SteerTasksToConsume   []SteerConsumeNotice
+	FinalizedExpiredCount int
 }
 
 // ReconcileRunnerHello performs liveness reconciliation when orbit-runner connects or reconnects:
@@ -393,7 +394,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 		AckedOutboxByAttempt:  map[string]int64{},
 		LeaseExpiresByAttempt: map[string]int64{},
 		AbortAttemptIDs:       []string{},
-		RedeliverApprovals:   []protocol.ApprovalDecisionPayload{},
+		RedeliverApprovals:    []protocol.ApprovalDecisionPayload{},
 	}
 	now := time.Now().UnixMilli()
 	if leaseTTLMs <= 0 {
@@ -508,23 +509,31 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			}
 		}
 
-		// 3. Reconcile all active attempts belonging to this machine
-		activeClause := protocol.SQLInClause(protocol.ActiveAttemptStates)
+		// Include all provisional passive expiries on this machine (so unresumed ones close their
+		// recovery window immediately) plus any expired attempts still reported live by this Runner.
+		args := []any{hello.MachineID, provisionalExpiredErrorCode}
+		expiredExtra := ""
+		if len(liveAttemptMap) > 0 {
+			for id := range liveAttemptMap {
+				args = append(args, id)
+			}
+			expiredExtra = fmt.Sprintf(" OR (state = 'expired' AND attempt_id IN (%s))", sqlPlaceholders(len(liveAttemptMap)))
+		}
 		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
 			SELECT attempt_id FROM attempts
-			WHERE machine_id = ? AND state IN (%s)
-		`, activeClause), hello.MachineID)
+			WHERE machine_id = ? AND (state IN (%s) OR (state = 'expired' AND error_code = ?)%s)
+		`, protocol.SQLInClause(protocol.ActiveAttemptStates), expiredExtra), args...)
 		if err != nil {
 			return err
 		}
-		var activeIDs []string
+		var reconcileIDs []string
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
 				rows.Close()
 				return err
 			}
-			activeIDs = append(activeIDs, id)
+			reconcileIDs = append(reconcileIDs, id)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
@@ -533,7 +542,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 		rows.Close()
 
 		knownActive := map[string]bool{}
-		for _, aid := range activeIDs {
+		for _, aid := range reconcileIDs {
 			att, err := loadAttemptRecordTx(ctx, tx, aid)
 			if err != nil {
 				return err
@@ -542,7 +551,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			la, runnerHasLive := liveAttemptMap[aid]
 			sameInstance := (att.RunnerInstanceID == "" && runnerHasLive && la.LeaseToken == att.LeaseToken) ||
 				(att.RunnerInstanceID != "" && att.RunnerInstanceID == hello.RunnerInstanceID)
-			leaseValid := att.LeaseExpiresAt >= now
+			leaseValid := att.State != protocol.AttemptExpired && att.LeaseExpiresAt >= now
 
 			if att.State == protocol.AttemptLeased && att.RunnerInstanceID == "" && !runnerHasLive {
 				if att.CancelRequested {
@@ -575,25 +584,18 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				continue
 			}
 
-			// B3 & B4: Same runner process reconnecting BEFORE lease expiry, including attempts that
-			// finished locally during the short disconnect and still have unacked outbox frames (la.PendingFinal).
-			if sameInstance && runnerHasLive && la.LeaseToken == att.LeaseToken && leaseValid {
+			// Locally finished attempts still need an active lease to drain their Outbox.
+			resume := leaseValid && sameInstance && runnerHasLive && la.LeaseToken == att.LeaseToken
+			if !leaseValid && runnerHasLive {
+				resume, err = canReadoptSameInstanceAttemptTx(ctx, tx, att, hello.MachineID, hello.RunnerInstanceID, la.LeaseToken)
+				if err != nil {
+					return err
+				}
+			}
+			if resume {
 				knownActive[aid] = true
 				newExp := now + leaseTTLMs
-				pendingAt := la.OldestPendingOutboxAt
-				if pendingAt < 0 {
-					pendingAt = 0
-				}
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE attempts
-					SET runner_instance_id = ?,
-					    lease_expires_at = ?,
-					    last_renewed_at = ?,
-					    reconciled_at = ?,
-					    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
-					    pending_outbox_at = ?
-					WHERE attempt_id = ?
-				`, hello.RunnerInstanceID, newExp, now, now, la.RunnerReceivedAt, la.RunnerReceivedAt, pendingAt, aid); err != nil {
+				if err := reconcileAttemptLeaseTx(ctx, tx, &att, hello.RunnerInstanceID, la, now, newExp, &res.Events); err != nil {
 					return err
 				}
 				res.Reconcile.AckedOutboxByAttempt[aid] = att.LastAckedOutbox
@@ -680,6 +682,10 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 							if err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
 								return err
 							}
+							var refreshed string
+							if tx.QueryRowContext(ctx, `SELECT state FROM attempts WHERE attempt_id = ?`, aid).Scan(&refreshed) == nil && refreshed != "" {
+								att.State = protocol.AttemptState(refreshed)
+							}
 							res.Reconcile.RedeliverApprovals = append(res.Reconcile.RedeliverApprovals, protocol.ApprovalDecisionPayload{
 								ApprovalID:    ap.ApprovalID,
 								DecisionID:    "exp_" + ap.ApprovalID,
@@ -716,12 +722,40 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				continue
 			}
 
-			// B4: Lease already expired before reconnect — expire immediately rather than renewing.
+			// A fenced historical attempt must not change its successor's task, while any provisional
+			// passive expiry not resumed by this Runner now definitively closes its recovery window.
+			finalizeIfUnrecovered := func() error {
+				if hello.RunnerInstanceID == "" || att.State != protocol.AttemptExpired || att.ErrorCode != provisionalExpiredErrorCode {
+					return nil
+				}
+				restarted := att.RunnerInstanceID != "" && att.RunnerInstanceID != hello.RunnerInstanceID
+				code := "RUNNER_LEASE_LOST"
+				if restarted {
+					code = "RUNNER_RESTARTED"
+				}
+				finalized, fErr := finalizeUnrecoveredExpiredAttemptTx(ctx, tx, aid, code, now, restarted)
+				if fErr != nil {
+					return fErr
+				}
+				if finalized {
+					res.FinalizedExpiredCount++
+				}
+				return nil
+			}
+			if att.State == protocol.AttemptExpired {
+				if err := finalizeIfUnrecovered(); err != nil {
+					return err
+				}
+				continue
+			}
 			if !leaseValid {
 				if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events); err != nil {
 					return err
 				}
 				_, _ = tx.ExecContext(ctx, `UPDATE attempts SET reconciled_at = ? WHERE attempt_id = ?`, now, aid)
+				if err := finalizeIfUnrecovered(); err != nil {
+					return err
+				}
 				continue
 			}
 
@@ -943,24 +977,52 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			}
 			res.Reconcile.AbortAttemptIDs = append(res.Reconcile.AbortAttemptIDs, aid)
 			var lastAck int64
-			var dbToken string
-			if err := tx.QueryRowContext(ctx, `SELECT last_acked_outbox, lease_token FROM attempts WHERE attempt_id = ?`, aid).Scan(&lastAck, &dbToken); err == nil {
-				if dbToken == la.LeaseToken {
-					_, _ = tx.ExecContext(ctx, `
-						UPDATE attempts
-						SET reconciled_at = ?,
-						    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
-						    pending_outbox_at = CASE WHEN ? > 0 THEN ? ELSE pending_outbox_at END
-						WHERE attempt_id = ?
-					`, now, la.RunnerReceivedAt, la.RunnerReceivedAt, la.OldestPendingOutboxAt, la.OldestPendingOutboxAt, aid)
-					res.Reconcile.AckedOutboxByAttempt[aid] = lastAck
-				}
+			err := tx.QueryRowContext(ctx, `
+				UPDATE attempts
+				SET reconciled_at = ?,
+				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
+				    pending_outbox_at = CASE WHEN ? > 0 THEN ? ELSE pending_outbox_at END
+				WHERE attempt_id = ? AND machine_id = ? AND lease_token = ?
+				RETURNING last_acked_outbox
+			`, now, la.RunnerReceivedAt, la.RunnerReceivedAt, la.OldestPendingOutboxAt, la.OldestPendingOutboxAt,
+				aid, hello.MachineID, la.LeaseToken).Scan(&lastAck)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
 			}
+			if err != nil {
+				return err
+			}
+			res.Reconcile.AckedOutboxByAttempt[aid] = lastAck
 		}
 
 		return nil
 	})
 	return res, err
+}
+
+// A heartbeat can recover a scanned attempt on the original socket, without
+// a hello to release permission requests whose approvals expired in the scan.
+func expiredApprovalFramesTx(ctx context.Context, tx *sql.Tx, attemptID string) ([]protocol.ApprovalDecisionFrame, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT approval_id, COALESCE(NULLIF(decision_id, ''), 'exp_' || approval_id), payload_sha256
+		FROM approvals WHERE attempt_id = ? AND state = 'expired'
+	`, attemptID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var frames []protocol.ApprovalDecisionFrame
+	for rows.Next() {
+		frame := protocol.ApprovalDecisionFrame{
+			Type: protocol.RunnerMsgApprovalDecide, AttemptID: attemptID,
+			DecidedBy: protocol.ApprovalDecidedByPolicy, Expired: true,
+		}
+		if err := rows.Scan(&frame.ApprovalID, &frame.DecisionID, &frame.PayloadSHA256); err != nil {
+			return nil, err
+		}
+		frames = append(frames, frame)
+	}
+	return frames, rows.Err()
 }
 
 // createApprovalTx inserts a pending approval from Runner outbox and updates attempt/task/inbox atomically.

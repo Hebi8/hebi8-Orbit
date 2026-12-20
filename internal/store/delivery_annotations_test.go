@@ -184,18 +184,22 @@ func TestStopReasonDeliveryRequirementAndAnnotations(t *testing.T) {
 	}
 }
 
-func TestNeedsVerificationGateAndAnnotationTransfer(t *testing.T) {
+func setupAnnotationNeedsVerification(t *testing.T) (*store.Store, *store.AttemptRecord, protocol.AnnotationView) {
+	t.Helper()
 	s := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
 	head1 := pushMirrorCommit(t, mirrorPath, workRepo, "dlv_b11_1", "package main\n// b11\nfunc main() {}\n")
 
-	cr, _ := s.CreateTask(ctx, store.CreateTaskParams{
+	cr, err := s.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID: "proj-a", Goal: "original goal", MachineID: "hub-node", Adapter: protocol.AdapterAgy,
 		CreateAttempt: true, LeaseTTLMs: 45000,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	tid := cr.Task.TaskID
-	_, _ = s.IngestOutboxBatch(ctx, "hub-node", "run_b11", protocol.AttemptOutboxBatchFrame{
+	_, err = s.IngestOutboxBatch(ctx, "hub-node", "run_b11", protocol.AttemptOutboxBatchFrame{
 		AttemptID: cr.Attempt.AttemptID, LeaseToken: cr.Attempt.LeaseToken,
 		Items: []protocol.OutboxItem{
 			{OutboxSeq: 1, EventID: "b11_d1", FrameType: protocol.OutboxFrameDeliveryPublished, Payload: map[string]any{
@@ -206,10 +210,16 @@ func TestNeedsVerificationGateAndAnnotationTransfer(t *testing.T) {
 			}},
 		},
 	})
-	ann, _, _, _ := s.CreateAnnotation(ctx, store.CreateAnnotationParams{
+	if err != nil {
+		t.Fatal(err)
+	}
+	ann, _, _, err := s.CreateAnnotation(ctx, store.CreateAnnotationParams{
 		DeliveryID: "dlv_b11_1", Source: protocol.AnnotationSourceDiffDrawer,
 		Anchor: protocol.AnnotationAnchor{Path: "main.go", StartLine: 1}, Body: "Check error handling",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	disp, err := s.DispatchAnnotations(ctx, store.DispatchAnnotationsParams{
 		TaskID: tid, AnnotationIDs: []string{ann.AnnotationID}, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
 	})
@@ -230,8 +240,31 @@ func TestNeedsVerificationGateAndAnnotationTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	return s, attNV, ann
+}
+
+func TestVerifiedAnnotationDispatchWithoutAttemptID(t *testing.T) {
+	s, previous, ann := setupAnnotationNeedsVerification(t)
+	params := store.DispatchAnnotationsParams{
+		TaskID: previous.TaskID, AnnotationIDs: []string{ann.AnnotationID},
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, ActorID: "human",
+	}
+	if _, err := s.DispatchAnnotations(t.Context(), params); !errors.Is(err, store.ErrVerificationRequired) {
+		t.Fatalf("unverified dispatch error = %v", err)
+	}
+	params.VerifiedSite = true
+	result, err := s.DispatchAnnotations(t.Context(), params)
+	if err != nil || result.Attempt == nil || result.Attempt.AttemptNo != previous.AttemptNo+1 || result.QueuedCount != 1 {
+		t.Fatalf("verified dispatch = %+v, err=%v", result, err)
+	}
+}
+
+func TestNeedsVerificationGateAndAnnotationTransfer(t *testing.T) {
+	s, attNV, ann := setupAnnotationNeedsVerification(t)
+	ctx := t.Context()
+	tid := attNV.TaskID
 	// Enqueue a pending input while idle -> ConsumeNextPendingInput MUST refuse to pop while needs_verification!
-	_, _, err = s.EnqueuePendingInput(ctx, tid, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "queued msg", nil, "human")
+	_, _, err := s.EnqueuePendingInput(ctx, tid, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "queued msg", nil, "human")
 	if err != nil {
 		t.Fatal(err)
 	}

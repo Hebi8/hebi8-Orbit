@@ -191,7 +191,7 @@ func TestAuthAndCrossOriginDefense(t *testing.T) {
 		t.Fatalf("expected 200 for paired client token, got %d", resp.StatusCode)
 	}
 
-	// 4. Write without X-Orbit-Request: 1 -> 403
+	// 4. A paired client may write from the exact Hub origin without X-Orbit-Request.
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/admin/gc-pause", strings.NewReader(`{"paused":true}`))
 	req.Header.Set("Authorization", "Bearer "+clientTok)
 	req.Header.Set("Origin", "https://orbit.example.ts.net")
@@ -200,8 +200,8 @@ func TestAuthAndCrossOriginDefense(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 without X-Orbit-Request header, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || !srv.IsGCPaused() {
+		t.Fatalf("expected paired client write to pause GC, got %d paused=%v", resp.StatusCode, srv.IsGCPaused())
 	}
 
 	// 5. Write from Ryugi preview origin (:8443) -> 403 even with X-Orbit-Request: 1

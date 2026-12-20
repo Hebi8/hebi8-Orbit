@@ -829,11 +829,11 @@ func runGitForHubTest(t *testing.T, dir string, args ...string) string {
 }
 
 // & #12:
-// - Combined Hebi8 fold opening + 12 unread participated inbox items stays strictly <= 5,000 units
-//   with balanced XML tags and intact confirmed decisions (NO raw 4,000-rune XML slicing!).
-// - Bare pre-prompt running frame and pre-prompt crash leave ALL inbox items unread.
-// - Once driver observes prompt (ACP output event), ONLY items actually displayed in the prompt are ACKed;
-//   budget-omitted items remain unread!
+//   - Combined Hebi8 fold opening + 12 unread participated inbox items stays strictly <= 5,000 units
+//     with balanced XML tags and intact confirmed decisions (NO raw 4,000-rune XML slicing!).
+//   - Bare pre-prompt running frame and pre-prompt crash leave ALL inbox items unread.
+//   - Once driver observes prompt (ACP output event), ONLY items actually displayed in the prompt are ACKed;
+//     budget-omitted items remain unread!
 func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
@@ -1344,11 +1344,11 @@ func TestAuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 }
 
 // (inline quote), #11 (live rebuild at :renew + StateCard separation), #12 (no raw 4000-rune XML slicing):
-// - Seal on Codex (V2 active + heavy <spine_context> + model-authored LockedInvariants in StateCard).
-// - Record V3 replacing V2 AFTER seal, BEFORE :renew.
-// - Renew targeting AGY (native hook active) -> rebuilt LIVE with V3, NO V2, NO <spine_context>,
-//   inline verified human quote in Section 2, and model LockedInvariants isolated in Section 5 (NOT Section 2)!
-// - Also verify Codex target with heavy <spine_context> keeps intact </spine_context> + confirmed decisions <= 5,000 units.
+//   - Seal on Codex (V2 active + heavy <spine_context> + model-authored LockedInvariants in StateCard).
+//   - Record V3 replacing V2 AFTER seal, BEFORE :renew.
+//   - Renew targeting AGY (native hook active) -> rebuilt LIVE with V3, NO V2, NO <spine_context>,
+//     inline verified human quote in Section 2, and model LockedInvariants isolated in Section 5 (NOT Section 2)!
+//   - Also verify Codex target with heavy <spine_context> keeps intact </spine_context> + confirmed decisions <= 5,000 units.
 func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
@@ -1513,10 +1513,10 @@ func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 }
 
 // R1 #13:
-// - 11 long active confirmed decisions pack NEWEST-FIRST (11th newest MUST survive!) and emit explicit
-//   "+N omitted active decisions — run h8o context decisions <taskId>" warning.
-// - A single oversized human message ("可以发布……但是绝对禁止发布到生产环境……") keeps the closing
-//   restrictive clauses + explicit "[...bytes X..Y omitted from <inputId>...]" marker!
+//   - 11 long active confirmed decisions pack NEWEST-FIRST (11th newest MUST survive!) and emit explicit
+//     "+N omitted active decisions — run h8o context decisions <taskId>" warning.
+//   - A single oversized human message ("可以发布……但是绝对禁止发布到生产环境……") keeps the closing
+//     restrictive clauses + explicit "[...bytes X..Y omitted from <inputId>...]" marker!
 func TestNewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.T) {
 	srv, st, _, _ := setupSubsessionHub(t)
 	ctx := context.Background()
@@ -1607,9 +1607,9 @@ func TestNewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.T) 
 }
 
 // & Cleanup E:
-// - Complete /reset floor isolation across inspect, cross-adapter handover, :renew, and fold:
-//   pre-reset task.Goal, task.Title, pre-reset decisions, and pre-reset StateCard NEVER leak!
-// - Real isolated git worktree on disk -> Working View reads live branch, HEAD short SHA, and dirty files!
+//   - Complete /reset floor isolation across inspect, cross-adapter handover, :renew, and fold:
+//     pre-reset task.Goal, task.Title, pre-reset decisions, and pre-reset StateCard NEVER leak!
+//   - Real isolated git worktree on disk -> Working View reads live branch, HEAD short SHA, and dirty files!
 func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
@@ -1975,10 +1975,10 @@ func TestSlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
 }
 
 // R2 #6b & #9:
-// - #6b: Single oversized confirmed boundary rule MUST protect its verified inline human quote,
-//   inputId, closing prohibitive clause, and explicit lookup hint instead of blindly prefix-cutting.
-// - #9: Middle corrective/prohibitive sentence followed by repetitive trailing filler MUST preserve
-//   the prohibitive clause and NEVER stitch isolated opening permissive sentence across an omitted middle!
+//   - #6b: Single oversized confirmed boundary rule MUST protect its verified inline human quote,
+//     inputId, closing prohibitive clause, and explicit lookup hint instead of blindly prefix-cutting.
+//   - #9: Middle corrective/prohibitive sentence followed by repetitive trailing filler MUST preserve
+//     the prohibitive clause and NEVER stitch isolated opening permissive sentence across an omitted middle!
 func TestLongBoundaryLineProtectsQuoteAndMiddleCorrectiveVerbatim(t *testing.T) {
 	ctx := context.Background()
 	srv, st, _, _ := setupSubsessionHub(t)

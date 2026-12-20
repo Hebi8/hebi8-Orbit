@@ -33,15 +33,16 @@ type UnsettledAttempt struct {
 func (s *Store) ListUnsettledAttempts(ctx context.Context) ([]UnsettledAttempt, error) {
 	out := []UnsettledAttempt{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT attempt_id, task_id, project_id, state, COALESCE(error_detail, ''), COALESCE(cancel_reason_kind, '')
-			FROM attempts
-			WHERE wave2_settled = 0
-			  AND state IN ('succeeded', 'failed', 'expired', 'cancelled', 'needs_verification')
-			  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
-			ORDER BY COALESCE(finished_at, started_at) ASC, attempt_no ASC
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT a.attempt_id, a.task_id, a.project_id, a.state, COALESCE(a.error_detail, ''), COALESCE(a.cancel_reason_kind, '')
+			FROM attempts a
+			WHERE a.wave2_settled = 0
+			  AND a.state IN ('succeeded', 'failed', 'expired', 'cancelled', 'needs_verification')
+			  AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			  AND NOT %s
+			ORDER BY COALESCE(a.finished_at, a.started_at) ASC, a.attempt_no ASC
 			LIMIT 128
-		`)
+		`, recoverableExpiredAttemptSQL("a")))
 		if err != nil {
 			return err
 		}
@@ -581,6 +582,13 @@ func (s *Store) ListPendingPipelineEdgesForRecovery(ctx context.Context) ([]Pipe
 				(lastAttState == string(protocol.AttemptCancelled) && lastAttCancelKind == "steer")
 			if inSteerOrActiveWindow {
 				continue
+			}
+			if lastAttState == string(protocol.AttemptExpired) && lastAttID != "" {
+				if recoverable, rErr := isAttemptRecoverableExpiryTx(ctx, tx, lastAttID); rErr != nil {
+					return rErr
+				} else if recoverable {
+					continue
+				}
 			}
 
 			// While a review gate is still locked ('active'|'in_review'|'revising'), the gate
@@ -1334,6 +1342,12 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 		rows, err := tx.QueryContext(ctx, `
 			SELECT t.task_id, t.state, COALESCE(t.active_attempt_id, ''),
 			       COALESCE((
+			           SELECT a.attempt_id FROM attempts a
+			           WHERE a.task_id = t.task_id
+			             AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			           ORDER BY a.attempt_no DESC LIMIT 1
+			       ), '') AS last_att_id,
+			       COALESCE((
 			           SELECT a.state FROM attempts a
 			           WHERE a.task_id = t.task_id
 			             AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
@@ -1356,31 +1370,60 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 			return err
 		}
 		lockedTasks := map[string]bool{}
+		type barrierMember struct {
+			taskID, taskState, activeAttID, lastAttID, lastAttState, gateState string
+			activePipeOut                                                      int
+		}
+		var members []barrierMember
 		for rows.Next() {
-			var taskID, taskState, activeAttID, lastAttState, gateState string
-			var activePipeOut int
-			if err := rows.Scan(&taskID, &taskState, &activeAttID, &lastAttState, &gateState, &activePipeOut); err != nil {
+			var m barrierMember
+			if err := rows.Scan(&m.taskID, &m.taskState, &m.activeAttID, &m.lastAttID, &m.lastAttState, &m.gateState, &m.activePipeOut); err != nil {
 				rows.Close()
 				return err
 			}
+			members = append(members, m)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		for _, m := range members {
+			taskID := m.taskID
+			taskState := m.taskState
+			activeAttID := m.activeAttID
+			lastAttState := m.lastAttState
+			gateState := m.gateState
+			activePipeOut := m.activePipeOut
 			eval.TotalCount++
 
-			isFailedOrEscalated := taskState == string(protocol.TaskStateFailed) ||
+			recoverableExpiry := false
+			if lastAttState == string(protocol.AttemptExpired) && m.lastAttID != "" {
+				var rErr error
+				recoverableExpiry, rErr = isAttemptRecoverableExpiryTx(ctx, tx, m.lastAttID)
+				if rErr != nil {
+					return rErr
+				}
+			}
+
+			isFailedOrEscalated := !recoverableExpiry && (taskState == string(protocol.TaskStateFailed) ||
 				lastAttState == string(protocol.AttemptFailed) ||
 				lastAttState == string(protocol.AttemptNeedsVerification) ||
 				lastAttState == string(protocol.AttemptExpired) ||
-				gateState == "escalated"
+				gateState == "escalated")
 			if isFailedOrEscalated {
 				eval.ShortCircuit = true
 			}
 
 			gateLocked := gateState == "active" || gateState == "in_review" || gateState == "revising"
 			pipeLocked := activePipeOut > 0
-			if gateLocked || pipeLocked {
+			if gateLocked || pipeLocked || recoverableExpiry {
 				lockedTasks[taskID] = true
 			}
 
 			inFlight := activeAttID != "" ||
+				recoverableExpiry ||
 				taskState == string(protocol.TaskStateQueued) ||
 				taskState == string(protocol.TaskStateWaitingResource) ||
 				taskState == string(protocol.TaskStateRunning) ||
@@ -1392,11 +1435,6 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 				eval.InFlightTaskIDs = append(eval.InFlightTaskIDs, taskID)
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
 
 		eval.Ready = eval.ShortCircuit || eval.InFlightCount == 0
 		if !eval.Ready {
@@ -1537,7 +1575,7 @@ func (s *Store) GetReviewGateByReviewer(ctx context.Context, reviewerTaskID stri
 }
 
 // ListPendingStepReviewGates returns active in_review/revising gates whose next attempt
-// creation was interrupted before completion (pending_step != '').
+// creation was interrupted before completion (pending_step != ”).
 func (s *Store) ListPendingStepReviewGates(ctx context.Context) ([]TaskReviewGateRecord, error) {
 	out := []TaskReviewGateRecord{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
@@ -1607,10 +1645,10 @@ func syncReviewGateReviseAttemptOnCreateTx(ctx context.Context, tx *sql.Tx, work
 }
 
 // reviewGateMatchesWorkerAttempt enforces strict revision-round attempt identity in 'revising':
-//   - pending_step != '' means revision follow-up has not been persisted yet -> reject all attempts.
-//   - revise_attempt_id != '' means only that exact bound attempt (or its Steer-rebound successor)
+//   - pending_step != ” means revision follow-up has not been persisted yet -> reject all attempts.
+//   - revise_attempt_id != ” means only that exact bound attempt (or its Steer-rebound successor)
 //     may advance or escalate this revision round.
-//   - revise_input_id != '' with revise_attempt_id == '' means the revision input is still queued
+//   - revise_input_id != ” with revise_attempt_id == ” means the revision input is still queued
 //     behind an older in-flight attempt -> neither success nor failure of the older attempt may
 //     consume or escalate the gate.
 func reviewGateMatchesWorkerAttempt(gate TaskReviewGateRecord, finishedAttemptID string) bool {

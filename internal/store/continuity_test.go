@@ -1334,10 +1334,10 @@ func TestOutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T
 }
 
 // & #4:
-// - Updating a queued pending input via payload["prompt"] (with body == "") MUST sync BOTH
-//   task_pending_inputs.body AND task_context_inputs.raw_body.
-// - When PA or an agent edits a human-queued pending input, provenance MUST be recomputed from
-//   the editor (stripping human_direct / trusted=true) both while queued and after dispatch!
+//   - Updating a queued pending input via payload["prompt"] (with body == "") MUST sync BOTH
+//     task_pending_inputs.body AND task_context_inputs.raw_body.
+//   - When PA or an agent edits a human-queued pending input, provenance MUST be recomputed from
+//     the editor (stripping human_direct / trusted=true) both while queued and after dispatch!
 func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()

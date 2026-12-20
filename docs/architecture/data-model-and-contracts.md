@@ -615,7 +615,7 @@ projects:
 | | `GET /api/tasks/:taskId/timeline?beforeSeq=&includeRaw=0&inlineRecentRaw=1` | 默认返回 `visibility != 'raw_acp'` 的轻量时间线（供 CLI 轮询、交付物列表与元数据检查零额外开销使用）；对话视图冷启动或未水合挂载时传 `inlineRecentRaw=1`，在首页（`beforeSeq=0`）内联同一只读快照 `snapshotSeq` 下尾部最近 6 个可见轮次的 `recentAttemptRaw`（单轮上限 500 条）与 `attemptRawComplete`，首屏底部 1 RTT 直出正文；更早历史轮次通过全局 `QueryClient` 共享双槽信号量（总并发上限 2，视口附近优先、卸载即弃排队请求）经 `/api/attempts/:attemptId/raw` 补齐，永不折叠或隐藏旧轮次正文 |
 | | `POST /api/tasks/:taskId/followup` | 追加指令或切能力继续；若当前 Attempt 仍在 `running`/`swarm_monitoring`，可选 `mode: 'queue' \| 'fork_new_session'`，绝不往活跃旧 session 硬塞 |
 | | `POST /api/tasks/:taskId/cancel` | 向对应 Runner 发 `attempt.cancel`（转 ACP `session/cancel`） |
-| | `POST /api/tasks/:taskId/retry` | 安全重跑（用于 `failed` / `expired` / `waiting_resource`；若上一轮为 `needs_verification` 需前端显式确认已核对现场） |
+| | `POST /api/tasks/:taskId/retry` | 重试上一轮。若最近一次业务尝试为 `needs_verification`，重试、空闲追问及发送批注均需 `verifiedSite: true`。可省略 `verifiedAttemptId`，去空白后非空时必须匹配该次尝试，否则返回 409。 |
 | **交付与审阅** | `GET /api/deliveries/:deliveryId` | 交付元数据、`ryugiBindings`（含实测转换后的完整 URL）、变更文件列表、IDE 跳转 URI |
 | | `GET /api/deliveries/:deliveryId/diff?file=` | 从冻结 bare mirror 直接读取 `git diff base_sha..head_sha`（`base_sha` 固定为本轮审阅基线） |
 | | `POST /api/deliveries/:deliveryId/annotations` | 由 `deliveryId` 反查推导 `project_id`/`task_id`（忽略或拒绝矛盾字段）；新增 Diff 行评（带锚点与上下文哈希） |
@@ -637,6 +637,8 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 
 #### Startup, transport and client liveness
 
+- Paired clients authenticate writes with `Authorization: Bearer ock_...`. Scripts may omit `Origin` and `X-Orbit-Request`. The Hub rejects cross-site writes and checks any supplied Origin. Loopback development writes still require `X-Orbit-Request: 1`. A single-use `POST /api/ws-ticket` ticket is valid for five minutes.
+- The HTTP write guard lets requests proceed during WebSocket reconnects and before the first latency sample. For actions requiring connectivity, preview Coasting and `navigator.onLine === false` still block dispatch. Rest and display-only snapshots retain their write restrictions.
 - `GET /api/bootstrap` omits each agent's `commands`. `GET /api/machines` returns complete catalogs. The composer uses the active timeline's commands when present, otherwise it loads the selected machine and adapter on demand. New Thread preloads the same one-minute query.
 - Visible machine lists refresh every 15 seconds. Bootstrap and the full list share `MachineView.spool` for registered Runners. The Hub combines the latest in-memory sample with the count of uncertain approvals on unarchived tasks whose latest business attempt still needs verification. A connection replacement clears the old sample. Disconnecting retains it with `connected: false`. With neither a sample nor an uncertain approval, omit the field. Queue counts never authorize redelivery.
 - Outside preview, the last successful bootstrap is a display-only snapshot in `orbit.bootSnapshot.v1`. A stored client or development token is required to display it. A 401 or logout removes it. Only a fresh bootstrap can start the WebSocket, redirect to onboarding or set the authenticated machine identity.
@@ -691,8 +693,8 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
   "leaseTtlMs": 45000,
   "reconcile": {
     "ackedOutboxByAttempt": { "att_01J...": 42 }, // 告知 Runner 严格从 outboxSeq = 43 顺序补发
-    "leaseExpiresByAttempt": { "att_01J...": 1795460045000 }, // 同实例重连且未过期的租约期限
-    "abortAttemptIds": ["att_01OLD..."],          // Hub 侧已判过期/取消的 attempt，Runner 立刻停止新操作
+    "leaseExpiresByAttempt": { "att_01J...": 1795460045000 }, // 续租或同实例恢复后的截止时间
+    "abortAttemptIds": ["att_01OLD..."],          // Hub 已取消或拒绝恢复，Runner 立即停止
     "redeliverApprovals": [                       // 仅面向仍持有句柄的同 runnerInstanceId 重发待送达决定
       { "approvalId": "apr_01J...", "decisionId": "dec_01J...", "attemptId": "att_01J...", "payloadSha256": "...", "optionId": "allow" }
     ]
@@ -709,8 +711,8 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 | Hub → Runner | `approval.decision` | `{ approvalId, decisionId, attemptId, payloadSha256, optionId, decidedBy }` → Runner 按 `decisionId` 幂等去重；核对内存挂起句柄的 `approvalId + payloadSha256` 一致后回写 ACP `session/request_permission` 响应，再通过统一 Outbox 上报 `approval_ack`。若句柄已不在，回报 `approval.stale`。 |
 | Hub → Runner | `session.close` | `{ wbSessionId, providerSessionId }` → 进入该 session 串行队列并关闭空闲 worker。 |
 | Hub → Runner | `runner.config` / `runner.rpc` | 热下发每机 Agent 覆盖配置或按需触发 `probe \| test_agent \| install_bridge \| list_dirs \| check_repo`（详见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)）。 |
-| Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, heartbeatSeq?, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`；Hub 仅续延仍处于活跃态且未过期的 `attempts.lease_expires_at`。 |
-| Hub → Runner | `hub.heartbeat_ack` | 对宣告 `lease.v2` 的 Runner 回传 `heartbeatSeq`、`serverTime`、`leaseTtlMs`、`renewedUntilByAttempt` 和 `expiredAttemptIds`。Runner 在开工前和执行期间按本地单调时钟检查期限。 |
+| Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, heartbeatSeq?, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`。迟到心跳和重连握手共用下述恢复条件。 |
+| Hub → Runner | `hub.heartbeat_ack` | 对宣告 `lease.v2` 的 Runner 回传 `heartbeatSeq`、`serverTime`、`leaseTtlMs`、`renewedUntilByAttempt` 和 `expiredAttemptIds`。已开工的尝试收到明确过期通知才按失租处理。 |
 | Runner → Hub | `attempt.outbox_batch` | **每 Attempt 唯一有序通道**（统一承载事件、状态变更、审批请求、审批回执、交付发布、消息板帧）：`{ attemptId, leaseToken, items: [{ outboxSeq, eventId, frameType, payload, ts }] }`。 |
 | Hub → Runner | `hub.outbox_ack` | `{ attemptId, ackedOutboxSeq, acceptedMode: 'active' \| 'late_history' }`。Hub 严格按连续序号推进，确认后 Runner 才裁剪本地 Outbox。 |
 
@@ -725,9 +727,13 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 2. **断网期间发布交付的可靠补交**：
    - 若断网时本地已执行 `orbit deliver`：Runner 先把固定的 `(deliveryId, baseSha, headSha, manifest, blobs)` 持久化到本地表，并在本机仓库保留 `refs/orbit/local/<deliveryId>`；
    - 网络恢复后，Runner 必须先按**原固定 `deliveryId` 与 `headSha`**完成 Git ref 推送与 blob 上传（绝不重新 `commit-tree` 换 SHA），收到 HTTP 200 后才解锁发送 Outbox 中对应的 `delivery_published` 帧。
-3. **迟到旧 Attempt 独立历史写入路径**：
+3. **同实例跨租约恢复**：
+   - `runner.hello` 或心跳须匹配机器、非空租约令牌和原 Runner 进程的非空 `runnerInstanceId`。任务未归档且未产生更新的尝试，活跃指针为空或仍指向本轮。取消、内部封存或换代、审批 `uncertain` 均禁止恢复。
+   - 超时后仍活跃的尝试可直接续租。扫描已将其标为 `expired` 时，只有 `possibly_executed` 且无迟到终态才可恢复。Hub 在同一写事务中恢复尝试和任务、解锁原会话、解决超时提醒并撤回尚未投递的过期子回执。握手沿用 Runner 报告的活跃状态，心跳或本地已完成的 `pendingFinal` 按 `running` 恢复，随后按原 Outbox 水位接收正式结果。
+   - 单独收到 `attempt.outbox_batch` 不续租。Hub 在收帧事务内检查截止时间，尚未恢复的过期尝试仍走历史通道。
+4. **迟到旧 Attempt 独立历史写入路径**：
    - 假设 `mac-node` 断网超过 `leaseTtlMs`（如 90s > 45s），Hub 将 `att_1` 判为 `expired`，随后用户手动重跑启动了 `att_2`。
    - 当 `mac-node` 重连并补交 `att_1` 的 `outbox_batch`（含 `delivery_published` 或 `state=succeeded`）时：
      - Hub 校验发现 `att_1` 已非活跃态或 `tasks.active_attempt_id !== 'att_1'`，自动切入 **`late_history` 独立写入路径**；
-     - 以 `late_arrival: true` 标记历史事件，交付以 `deliveries(late_arrival = 1)` 供只读回看。旧尝试的 `executionDisposition` 区分 `confirmed_unstarted`、`possibly_executed`、`late_completed` 和 `late_terminal`。迟到终态仅记录在原尝试上，不再触发回传。
+     - 以 `late_arrival: true` 标记历史事件。人可在迟到交付上添加行评、打开 Ryugi 并同步批注。批注归属原交付，不提升 `ready_version`，迟到决策不能更改 `confirmed_human` 规则。旧尝试的 `executionDisposition` 区分 `confirmed_unstarted`、`possibly_executed`、`late_completed` 和 `late_terminal`。迟到终态仅记录在原尝试上，不再触发回传。
      - **严禁触碰当前主状态**：不修改 `tasks.state` / `tasks.active_attempt_id` / `tasks.latest_delivery_id`，**不向 `inbox_items` 挂新的待审卡，绝不把 `att_2` 正在处理的 `annotations` 改标为 `addressed`**。

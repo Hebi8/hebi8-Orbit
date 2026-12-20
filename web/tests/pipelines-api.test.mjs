@@ -124,12 +124,25 @@ test('curfew checks wall time at dispatch, blocks all bus writes and only direct
   await api.updateMachine('mac-node', { displayAlias: 'Test' });
   expect(http).toHaveBeenCalledTimes(2);
   vi.setSystemTime(new Date(2026, 11, 16, 7, 30));
-  store.setState({ wsStatus: 'reconnecting' });
-  await expect(api.deleteBusGate('a')).rejects.toMatchObject({ code: 'OFFLINE' });
   store.setState({ wsStatus: 'live', hubLatency: 950 });
   await api.deleteBusGate('b');
   request('gates/b', 'DELETE');
   expect(http).toHaveBeenCalledTimes(3);
+});
+
+test.each([{ wsStatus: 'reconnecting' }, { hubLatency: null }])('bus writes use HTTP while the WebSocket or latency is pending %j', async (state) => {
+  store.setState(state);
+  await api.deleteBusGate('a');
+  request('gates/a', 'DELETE');
+});
+
+test('coasting preview and browser offline state block bus writes before fetch', async () => {
+  store.setState({ previewPhase: 'coasting' });
+  await expect(api.deleteBusGate('a')).rejects.toMatchObject({ code: 'OFFLINE' });
+  store.setState({ previewPhase: null });
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+  await expect(api.deleteBusGate('a')).rejects.toMatchObject({ code: 'OFFLINE' });
+  expect(http).not.toHaveBeenCalled();
 });
 
 test('fixtures keep secrets write-only, and RSS deletion preserves subscriptions, history and cursor holes', async () => {

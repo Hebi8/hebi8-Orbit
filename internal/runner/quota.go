@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	defaultQuotaCacheTTL = 2 * time.Minute
+	defaultQuotaCacheTTL  = 2 * time.Minute
 	defaultClaudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
 	claudeOAuthBetaHeader = "oauth-2025-04-20"
 )

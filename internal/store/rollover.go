@@ -2122,11 +2122,11 @@ type StartRolloverRenewResult struct {
 	Started                 bool
 	BusWakeAlreadyDelivered bool
 	Task                    protocol.TaskSummary
-	RenewAttempt   *AttemptRecord
-	HeldInput      *protocol.PendingInput
-	QueuedAnnCount int
-	ClosedSessions []AgentSessionRecord
-	Events         []protocol.EventRecord
+	RenewAttempt            *AttemptRecord
+	HeldInput               *protocol.PendingInput
+	QueuedAnnCount          int
+	ClosedSessions          []AgentSessionRecord
+	Events                  []protocol.EventRecord
 }
 
 // StartRolloverRenew atomically transitions a task with pendingSwitch into Form B lazy :renew:

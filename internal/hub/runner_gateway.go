@@ -636,18 +636,9 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	if hello.OS != "" {
 		_ = s.store.UpdateMachineOS(r.Context(), hello.MachineID, hello.OS)
 	}
-	if len(recRes.Events) > 0 {
-		s.broker.Broadcast(recRes.Events...)
-		s.notifyChildTaskProgressAsync(recRes.Events)
-	}
+	reconciledTaskIDs := s.publishRunnerReconcileEvents(recRes.Events)
 	// Synchronize busd presence & orphaned rollover runs IMMEDIATELY after SQLite reconciliation commits,
 	// before any fallible approval marking or hub.welcome write can return early and leave presence stale.
-	var reconciledTaskIDs []string
-	for _, ev := range recRes.Events {
-		if ev.TaskID != "" {
-			reconciledTaskIDs = append(reconciledTaskIDs, ev.TaskID)
-		}
-	}
 	for _, notice := range recRes.SteerTasksToConsume {
 		if notice.TaskID != "" {
 			reconciledTaskIDs = append(reconciledTaskIDs, notice.TaskID)
@@ -845,6 +836,9 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 
 	// Re-sync busd presence after queue drain / pending leased dispatch on reconnect.
 	s.recoverOrphanedRolloverRuns(ctx)
+	if recRes.FinalizedExpiredCount > 0 {
+		s.triggerDeferredOrchestrationRecoveryAsync()
+	}
 	if len(reconciledTaskIDs) > 0 {
 		s.syncBusTaskTreeFromStore(ctx, reconciledTaskIDs)
 	}
@@ -892,9 +886,45 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	writeWG.Wait()
 }
 
+func (s *Server) publishRunnerReconcileEvents(events []protocol.EventRecord) []string {
+	if len(events) == 0 {
+		return nil
+	}
+	s.broker.Broadcast(events...)
+	s.notifyChildTaskProgressAsync(events)
+	var taskIDs []string
+	for _, ev := range events {
+		if ev.TaskID != "" {
+			taskIDs = append(taskIDs, ev.TaskID)
+		}
+	}
+	return taskIDs
+}
+
+func (s *Server) sendHeartbeatAck(rc *runnerConn, seq, now int64, renewed map[string]int64, expired []string) {
+	if rc.hasCapability(protocol.RunnerCapLeaseV2) {
+		_ = rc.sendJSON(protocol.HubHeartbeatAckFrame{
+			Type:                  protocol.RunnerMsgHeartbeatAck,
+			HeartbeatSeq:          seq,
+			ServerTime:            now,
+			LeaseTtlMs:            s.leaseTTL.Milliseconds(),
+			RenewedUntilByAttempt: renewed,
+			ExpiredAttemptIDs:     expired,
+		})
+	}
+}
+
 func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind protocol.RunnerWSMessageType, data []byte) {
 	if kind != protocol.RunnerMsgRPCResult {
 		if !s.enterWrite() {
+			// Handover holds the writer while it still needs these sockets for
+			// migration RPCs. Signal liveness without making lease decisions.
+			if kind == protocol.RunnerMsgHeartbeat {
+				var hb protocol.RunnerHeartbeatFrame
+				if json.Unmarshal(data, &hb) == nil {
+					s.sendHeartbeatAck(rc, hb.HeartbeatSeq, time.Now().UnixMilli(), nil, nil)
+				}
+			}
 			return
 		}
 		defer s.writeGate.RUnlock()
@@ -925,15 +955,13 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			s.leaseTTL.Milliseconds(),
 		)
 		if err == nil {
-			if rc.hasCapability(protocol.RunnerCapLeaseV2) {
-				_ = rc.sendJSON(protocol.HubHeartbeatAckFrame{
-					Type:                  protocol.RunnerMsgHeartbeatAck,
-					HeartbeatSeq:          hb.HeartbeatSeq,
-					ServerTime:            hbNow,
-					LeaseTtlMs:            s.leaseTTL.Milliseconds(),
-					RenewedUntilByAttempt: renewRes.RenewedUntilByAttempt,
-					ExpiredAttemptIDs:     renewRes.ExpiredAttemptIDs,
-				})
+			s.sendHeartbeatAck(rc, hb.HeartbeatSeq, hbNow, renewRes.RenewedUntilByAttempt, renewRes.ExpiredAttemptIDs)
+			for _, expired := range renewRes.ExpiredApprovals {
+				_ = rc.sendJSON(expired)
+			}
+			for _, bm := range renewRes.PendingBoardMessages {
+				bm.Type = protocol.RunnerMsgBoardMessage
+				_ = rc.sendJSON(bm)
 			}
 			// B10: Re-deliver attempt.cancel for any live attempt with cancel_requested=1
 			for _, cid := range renewRes.CancelAttemptIDs {
@@ -944,6 +972,12 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 						LeaseToken: attRec.LeaseToken,
 					})
 				}
+			}
+			if len(renewRes.Events) > 0 {
+				s.syncBusTaskTreeFromStore(ctx, s.publishRunnerReconcileEvents(renewRes.Events))
+			}
+			if renewRes.FinalizedExpiredCount > 0 {
+				s.triggerDeferredOrchestrationRecoveryAsync()
 			}
 		}
 

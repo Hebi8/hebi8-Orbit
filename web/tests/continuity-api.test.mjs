@@ -61,9 +61,9 @@ test.each([
   [{ previewPhase: 'umbra' }, 'CURFEW_ACTIVE'],
   [{ curfewActive: true }, 'CURFEW_ACTIVE'],
   [{ previewPhase: 'coasting' }, 'OFFLINE'],
-  [{ wsStatus: 'reconnecting' }, 'OFFLINE'],
-  [{ hubLatency: null }, 'OFFLINE'],
-])('write guards apply to real and preview transports at dispatch time %j', async (state, code) => {
+  [{}, 'OFFLINE', false],
+])('write guards apply to real and preview transports at dispatch time %j', async (state, code, online = true) => {
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(online);
   const mock = createPreviewApi();
   store.setState(state);
   for (const workspace of [api, mock]) {
@@ -77,6 +77,15 @@ test.each([
   expect((await mock.getTaskWorkingView('hebi8', 'agy')).totalUnits).toBeLessThanOrEqual(5000);
   expect((await mock.peekBusMessages({ mailboxId: 'task:spacing' })).remainingUnread).toBe(1);
   expect(http).not.toHaveBeenCalled();
+});
+
+test.each([{ wsStatus: 'reconnecting' }, { hubLatency: null }])('HTTP writes proceed while waiting for Hub telemetry %j', async (state) => {
+  store.setState(state);
+  await api.ackHebi8Inbox(ack);
+  await api.recordHebi8Decision(decision);
+  await api.recordTaskContextDecision('lunar', decision);
+  await api.spawnChild('lunar', spawn);
+  expect(http).toHaveBeenCalledTimes(4);
 });
 
 test('the entire trusted segment uses UTF-8 bytes within the raw input, never a queue item or machine prelude', async () => {

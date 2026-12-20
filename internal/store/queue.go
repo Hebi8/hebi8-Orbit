@@ -190,8 +190,8 @@ func (s *Store) ListPendingInputs(ctx context.Context, taskID string) ([]protoco
 // PendingInputRoute stores server-resolved, server-validated execution routing metadata
 // in task_pending_inputs.route_json, strictly isolated from user-editable payload_json (NEW-1).
 type PendingInputRoute struct {
-	MachineID         string                        `json:"machineId,omitempty"`
-	Adapter           protocol.Adapter              `json:"adapter,omitempty"`
+	MachineID              string                        `json:"machineId,omitempty"`
+	Adapter                protocol.Adapter              `json:"adapter,omitempty"`
 	PartID                 string                        `json:"partId,omitempty"`
 	LocationID             string                        `json:"locationId,omitempty"`
 	Isolation              protocol.LocationIsolation    `json:"isolation,omitempty"`
@@ -199,10 +199,10 @@ type PendingInputRoute struct {
 	DesiredConfig          map[string]string             `json:"desiredConfig"`
 	ExplicitFullPermission bool                          `json:"explicitFullPermission,omitempty"`
 	RequiredResources      []string                      `json:"requiredResources,omitempty"`
-	WorktreePath      string                        `json:"worktreePath,omitempty"`
-	BaseSHA           string                        `json:"baseSha,omitempty"`
-	InputDeliveryID   string                        `json:"inputDeliveryId,omitempty"`
-	AnchorCapability  string                        `json:"anchorCapability,omitempty"`
+	WorktreePath           string                        `json:"worktreePath,omitempty"`
+	BaseSHA                string                        `json:"baseSha,omitempty"`
+	InputDeliveryID        string                        `json:"inputDeliveryId,omitempty"`
+	AnchorCapability       string                        `json:"anchorCapability,omitempty"`
 	Anchor                 *protocol.ProjectAnchorConfig `json:"anchor,omitempty"`
 	ForceNewSession        bool                          `json:"forceNewSession,omitempty"`
 	PreserveWorktree       bool                          `json:"preserveWorktree,omitempty"`
@@ -894,33 +894,33 @@ func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID string, prevAdapte
 
 // SubmitFollowupParams defines inputs for atomic busy-vs-idle follow-up handling (B9, B11, S2).
 type SubmitFollowupParams struct {
-	TaskID            string
-	Body              string
-	Mode              protocol.FollowupMode
-	Source            protocol.PendingInputSource
-	MachineID         string
-	Adapter           protocol.Adapter
-	PartID            string
-	LocationID        string
-	Isolation         protocol.LocationIsolation
-	RouteExplicit     bool
-	WorktreePath      string
-	BaseSHA           string
+	TaskID                 string
+	Body                   string
+	Mode                   protocol.FollowupMode
+	Source                 protocol.PendingInputSource
+	MachineID              string
+	Adapter                protocol.Adapter
+	PartID                 string
+	LocationID             string
+	Isolation              protocol.LocationIsolation
+	RouteExplicit          bool
+	WorktreePath           string
+	BaseSHA                string
 	InputDeliveryID        string
 	DesiredConfig          map[string]string
 	ExplicitFullPermission bool
 	RequiredResources      []string
-	Anchor            *protocol.ProjectAnchorConfig
-	AnchorCapability  string
-	DisableBusMirror  bool
-	VerifiedSite      bool
-	VerifiedAttemptID string
-	LeaseTTLMs        int64
-	TriggerKind       protocol.TriggerKind
-	ActorKind         protocol.ActorKind
-	ActorID           string
-	InputProvenance   protocol.InputProvenanceKind
-	PayloadExtra      map[string]any
+	Anchor                 *protocol.ProjectAnchorConfig
+	AnchorCapability       string
+	DisableBusMirror       bool
+	VerifiedSite           bool
+	VerifiedAttemptID      string
+	LeaseTTLMs             int64
+	TriggerKind            protocol.TriggerKind
+	ActorKind              protocol.ActorKind
+	ActorID                string
+	InputProvenance        protocol.InputProvenanceKind
+	PayloadExtra           map[string]any
 	PAIdempotency          *PAActionIdempotencySpec
 	ChildNotification      *ChildNotificationDelivery
 	RunnerParentGuard      *RunnerParentControlGuard
@@ -1087,12 +1087,18 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		// SAME BEGIN IMMEDIATE transaction so concurrent cancellation/archival never restarts the parent
 		// and delivery is never confirmed unless the parent enqueue/attempt commits atomically.
 		var notifChildAttemptIDs []string
+		var notifSeqByAttempt map[string]int64
+		if p.ChildNotification != nil {
+			notifSeqByAttempt = p.ChildNotification.NotifSeqByAttempt
+		}
 		if ids := p.ChildNotification.AttemptIDs(); len(ids) > 0 {
 			for _, cid := range ids {
+				wantSeq := notifSeqByAttempt[cid]
 				var notifStatus string
 				nErr := tx.QueryRowContext(ctx, `
-					SELECT status FROM child_parent_notifications WHERE child_attempt_id = ?
-				`, cid).Scan(&notifStatus)
+					SELECT status FROM child_parent_notifications
+					WHERE child_attempt_id = ? AND (? = 0 OR notif_seq = ?)
+				`, cid, wantSeq, wantSeq).Scan(&notifStatus)
 				if errors.Is(nErr, sql.ErrNoRows) {
 					continue
 				}
@@ -1111,11 +1117,13 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 
 		markChildNotificationDeliveredTx := func() error {
 			for _, cid := range notifChildAttemptIDs {
+				wantSeq := notifSeqByAttempt[cid]
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE child_parent_notifications
 					SET status = 'delivered', delivered_at = ?, last_error = NULL
 					WHERE child_attempt_id = ? AND status = 'pending'
-				`, now, cid); err != nil {
+					  AND (? = 0 OR notif_seq = ?)
+				`, now, cid, wantSeq, wantSeq); err != nil {
 					return err
 				}
 				_, _ = tx.ExecContext(ctx, `
@@ -1128,11 +1136,13 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 
 		markChildNotificationsSkippedTx := func(reason string) error {
 			for _, cid := range notifChildAttemptIDs {
+				wantSeq := notifSeqByAttempt[cid]
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE child_parent_notifications
 					SET status = 'skipped', last_error = ?, delivered_at = ?
 					WHERE child_attempt_id = ? AND status = 'pending'
-				`, reason, now, cid); err != nil {
+					  AND (? = 0 OR notif_seq = ?)
+				`, reason, now, cid, wantSeq, wantSeq); err != nil {
 					return err
 				}
 			}
@@ -1320,18 +1330,18 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			RouteExplicit:          p.RouteExplicit,
 			DesiredConfig:          mergedCfg,
 			ExplicitFullPermission: p.ExplicitFullPermission || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]),
-			RequiredResources: reqResources,
-			WorktreePath:      p.WorktreePath,
-			BaseSHA:           p.BaseSHA,
-			InputDeliveryID:   p.InputDeliveryID, // Only set if caller explicitly pinned a delivery
-			AnchorCapability:  p.AnchorCapability,
-			Anchor:            p.Anchor,
-			ForceNewSession:   p.Mode == protocol.FollowupModeForkNewSession,
-			DisableBusMirror:  p.DisableBusMirror,
-			TriggerKind:       p.TriggerKind,
-			ActorKind:         p.ActorKind,
-			ActorID:           p.ActorID,
-			InputProvenance:   followupProv,
+			RequiredResources:      reqResources,
+			WorktreePath:           p.WorktreePath,
+			BaseSHA:                p.BaseSHA,
+			InputDeliveryID:        p.InputDeliveryID, // Only set if caller explicitly pinned a delivery
+			AnchorCapability:       p.AnchorCapability,
+			Anchor:                 p.Anchor,
+			ForceNewSession:        p.Mode == protocol.FollowupModeForkNewSession,
+			DisableBusMirror:       p.DisableBusMirror,
+			TriggerKind:            p.TriggerKind,
+			ActorKind:              p.ActorKind,
+			ActorID:                p.ActorID,
+			InputProvenance:        followupProv,
 		}
 		routeVal, err := marshalPendingInputRoute(queuedRoute)
 		if err != nil {
@@ -2286,25 +2296,25 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 
 // DispatchAnnotationsParams configures atomic open -> queued annotation dispatch.
 type DispatchAnnotationsParams struct {
-	TaskID            string
-	AnnotationIDs     []string
-	Message           string
-	MachineID         string
-	Adapter           protocol.Adapter
-	WorktreePath      string
-	BaseSHA           string
+	TaskID                 string
+	AnnotationIDs          []string
+	Message                string
+	MachineID              string
+	Adapter                protocol.Adapter
+	WorktreePath           string
+	BaseSHA                string
 	InputDeliveryID        string
 	DesiredConfig          map[string]string
 	ExplicitFullPermission bool
 	RequiredResources      []string
-	Anchor            *protocol.ProjectAnchorConfig
-	AnchorCapability  string
-	ForceNewSession   bool
-	VerifiedSite      bool
-	VerifiedAttemptID string
-	LeaseTTLMs        int64
-	ActorKind         protocol.ActorKind
-	ActorID           string
+	Anchor                 *protocol.ProjectAnchorConfig
+	AnchorCapability       string
+	ForceNewSession        bool
+	VerifiedSite           bool
+	VerifiedAttemptID      string
+	LeaseTTLMs             int64
+	ActorKind              protocol.ActorKind
+	ActorID                string
 }
 
 // DispatchAnnotationsResult captures whether annotations launched a new Attempt or entered task_pending_inputs.
@@ -2922,23 +2932,23 @@ func (s *Store) RecoverIdleBlockedTask(ctx context.Context, taskID string) (*pro
 
 // ConsumeNextPendingInputParams configures automatic queue pop after an Attempt completes.
 type ConsumeNextPendingInputParams struct {
-	TaskID            string
-	PreferredInputID  string
-	MachineID         string
-	Adapter           protocol.Adapter
-	PartID            string
-	LocationID        string
-	Isolation         protocol.LocationIsolation
-	RouteExplicit     bool
-	WorktreePath      string
-	BaseSHA           string
+	TaskID                 string
+	PreferredInputID       string
+	MachineID              string
+	Adapter                protocol.Adapter
+	PartID                 string
+	LocationID             string
+	Isolation              protocol.LocationIsolation
+	RouteExplicit          bool
+	WorktreePath           string
+	BaseSHA                string
 	InputDeliveryID        string
 	DesiredConfig          map[string]string
 	ExplicitFullPermission bool
 	RequiredResources      []string
-	Anchor            *protocol.ProjectAnchorConfig
-	AnchorCapability  string
-	LeaseTTLMs        int64
+	Anchor                 *protocol.ProjectAnchorConfig
+	AnchorCapability       string
+	LeaseTTLMs             int64
 	// ValidateRoute runs inside the BEGIN IMMEDIATE transaction against the FINAL resolved route
 	// (including any server-stored route_json overrides) before creating the Attempt (NEW-1).
 	ValidateRoute func(machineID string, adapter protocol.Adapter, anchor *protocol.ProjectAnchorConfig, actorKind protocol.ActorKind) error

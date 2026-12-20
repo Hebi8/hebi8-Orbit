@@ -129,10 +129,10 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware enforces cookie-less paired client token / local loopback auth + exact Origin + X-Orbit-Request write protection.
+// authMiddleware checks write origins and requires an explicit request header for loopback dev auth.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		actor, _, clientMachineID, clientTokenID, ok := s.authenticate(r)
+		actor, kind, clientMachineID, clientTokenID, ok := s.authenticate(r)
 		if !ok {
 			writeAPIError(w, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required")
 			return
@@ -149,7 +149,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				writeAPIError(w, http.StatusForbidden, "ERR_ORIGIN_FORBIDDEN", "origin does not match configured hub origin")
 				return
 			}
-			if r.Header.Get("X-Orbit-Request") != "1" {
+			// Paired clients already opt in explicitly via Authorization: Bearer.
+			if kind != authClientToken && r.Header.Get("X-Orbit-Request") != "1" {
 				writeAPIError(w, http.StatusForbidden, "ERR_MISSING_REQUEST_HEADER", "write requests require X-Orbit-Request: 1 header")
 				return
 			}
@@ -352,7 +353,7 @@ func (s *Server) issueWSTicket(actor string, kind authKind, machineID, clientTok
 	_, _ = rand.Read(raw[:])
 	ticket := "wst_" + hex.EncodeToString(raw[:])
 	now := time.Now()
-	exp := now.Add(30 * time.Second)
+	exp := now.Add(5 * time.Minute)
 
 	s.wsTicketsMu.Lock()
 	if s.wsTickets == nil {

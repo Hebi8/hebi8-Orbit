@@ -132,8 +132,8 @@ flowchart TB
    - `https://orbit.example.ts.net:8443/` → 反代到 `127.0.0.1:27319`（`ryugi-artifacts` 主服务）。
    - `https://orbit.example.ts.net:8444/` → 反代到 `127.0.0.1:27329`（`ryugi-artifacts` Artboard 服务）。
    - **安全边界（RFC 6265 §8.5）**：端口不同可隔离 DOM、`localStorage` 与同源响应读取，但 **Cookie 不按端口隔离**。因此 **`h8o-hub` 控制面严禁使用 Cookie 承载鉴权凭据**，改为：
-     - 显式凭据鉴权：Bearer 客户端 Token（`ock_...`）、`tailscale serve` 注入的不可伪造 `Tailscale-User-Login` 白名单头，或本机 loopback 一次性 handoff / `X-Orbit-Dev-Token`；
-     - 所有浏览器写请求（`POST`/`PUT`/`PATCH`/`DELETE`）及 `/ws/client` 握手**严格校验精确 `Origin`**，写请求要求非简单自定义头 `X-Orbit-Request: 1`（`X-Orbit-Request`）且拒绝跨域 CORS，杜绝来自 `:8443`/`:8444` 预览脚本的 CSRF 与 CSWSH。
+     - 客户端使用配对 Bearer Token（`ock_...`）。配置白名单时，额外核对 `tailscale serve` 提供的 `Tailscale-User-Login`。本机直连可使用开发凭据。
+     - Hub 拒绝跨站写请求，对浏览器写请求和 `/ws/client` 握手校验来源。配对 Bearer 写请求可省略 `X-Orbit-Request`。本机开发认证仍要求 `X-Orbit-Request: 1`。
 2. **Runner 与 Git Smart HTTP 鉴权**：
    - 远程 Runner 使用独立静态或配对签发 Bearer Token（`ort_...`，存放于 `~/.config/hebi8-orbit/runner.token`，权限 `0600`），在 `/ws/runner`、`/git/:projectId.git/*` 与 `/api/blobs` 中校验并绑定 `machine_id`；
    - Git 推送 ref 写权限由裸仓库 `pre-receive` 钩子强校验（详见 [acp-runner-and-cross-machine.md](./acp-runner-and-cross-machine.md#43-两段式幂等推送与裸仓库-pre-receive-写边界)）。

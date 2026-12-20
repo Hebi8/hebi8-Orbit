@@ -45,11 +45,11 @@ type IngestOutboxResult struct {
 
 // IngestOutboxBatch processes an ordered attempt.outbox_batch inside a single BEGIN IMMEDIATE transaction.
 // Enforces:
-// 1. Strict contiguous outboxSeq == last_acked_outbox + 1 (stops immediately on any gap).
-// 2. Same-transaction lease expiration check (never extends/projects an expired lease).
-// 3. Per-frame active vs late_history projection isolation: once a frame transitions an attempt to
-//    terminal (or its lease is already expired), all subsequent frames in the same batch go strictly
-//    to late_history and NEVER mutate tasks, inbox_items, or annotations.
+//  1. Strict contiguous outboxSeq == last_acked_outbox + 1 (stops immediately on any gap).
+//  2. Same-transaction lease expiration check (never extends/projects an expired lease).
+//  3. Per-frame active vs late_history projection isolation: once a frame transitions an attempt to
+//     terminal (or its lease is already expired), all subsequent frames in the same batch go strictly
+//     to late_history and NEVER mutate tasks, inbox_items, or annotations.
 func (s *Store) IngestOutboxBatch(
 	ctx context.Context,
 	machineID, runnerInstanceID string,
@@ -148,6 +148,11 @@ func (s *Store) IngestOutboxBatch(
 
 		if sawLate || (!initiallyActive && !sawActive) {
 			res.AcceptedMode = protocol.OutboxModeLateHistory
+			if att.State == protocol.AttemptExpired && att.ErrorCode == provisionalExpiredErrorCode {
+				if _, fErr := finalizeUnrecoveredExpiredAttemptTx(ctx, tx, att.AttemptID, "RUNNER_LEASE_LOST", now, false); fErr != nil {
+					return fErr
+				}
+			}
 		} else {
 			res.AcceptedMode = protocol.OutboxModeActive
 		}

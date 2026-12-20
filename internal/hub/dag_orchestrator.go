@@ -63,6 +63,12 @@ func (s *Server) settleTerminalAttempt(ctx context.Context, tev terminalAttemptE
 	if strings.TrimSpace(tev.TaskID) == "" {
 		return
 	}
+	if strings.TrimSpace(tev.AttemptID) != "" {
+		shouldSettle, err := s.store.ShouldSettleTerminalAttempt(ctx, tev.AttemptID, tev.State)
+		if err != nil || !shouldSettle {
+			return
+		}
+	}
 	if tev.State == protocol.AttemptCancelled && tev.AttemptID != "" {
 		isCont, err := s.store.IsAttemptCancelledForContinuation(ctx, tev.TaskID, tev.AttemptID)
 		if err != nil {
@@ -859,7 +865,7 @@ func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.Wake
 // RecoverPendingOrchestration runs startup and periodic maintenance recovery for:
 // 0. Terminal non-rollover attempts whose Wave 2 orchestration has not settled (wave2_settled = 0)
 // 1. Active pipeline edges whose predecessor already reached terminal state (advance or cascade-cancel)
-// 2. Review gates whose next reviewer/worker attempt was interrupted before creation (pending_step != '')
+// 2. Review gates whose next reviewer/worker attempt was interrupted before creation (pending_step != ”)
 // 3. Fired top-level delegation edges whose busd delivery failed or was interrupted (bus_delivered = 0)
 // 4. Triggered WakeGates whose busd delivery failed or was interrupted (bus_delivered = 0)
 func (s *Server) RecoverPendingOrchestration(ctx context.Context) {

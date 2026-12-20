@@ -26,22 +26,22 @@ const (
 // ChildResultContext holds all structured data extracted for a finished child attempt
 // so Hub can construct an automatic wake-up turn for the parent session.
 type ChildResultContext struct {
-	ChildTaskID          string
-	ParentTaskID         string
-	ChildTitle           string
-	ChildRole            string
-	ChildProjectID       string
-	AttemptID            string
-	ChildMachineID       string
-	ChildWorktreePath    string
-	AttemptState         protocol.AttemptState
-	Reply                string
-	ErrorDetail          string
-	DeliveryID           string
-	DeliverySummary      string
-	FilesChanged         int
-	Insertions           int
-	Deletions            int
+	ChildTaskID           string
+	ParentTaskID          string
+	ChildTitle            string
+	ChildRole             string
+	ChildProjectID        string
+	AttemptID             string
+	ChildMachineID        string
+	ChildWorktreePath     string
+	AttemptState          protocol.AttemptState
+	Reply                 string
+	ErrorDetail           string
+	DeliveryID            string
+	DeliverySummary       string
+	FilesChanged          int
+	Insertions            int
+	Deletions             int
 	ReviewGateState       string
 	ReviewerTaskID        string
 	ReviewRound           int
@@ -993,8 +993,9 @@ type PendingChildParentNotification struct {
 // pending child_parent_notifications rows (e.g. a fan-in barrier batch) so state validation
 // and delivery confirmation happen atomically.
 type ChildNotificationDelivery struct {
-	ChildAttemptID  string
-	ChildAttemptIDs []string
+	ChildAttemptID    string
+	ChildAttemptIDs   []string
+	NotifSeqByAttempt map[string]int64
 }
 
 // AttemptIDs returns the deduplicated non-empty child attempt IDs carried by this delivery.
@@ -1114,15 +1115,16 @@ func (s *Store) ListPendingChildParentNotifications(ctx context.Context, nowMs, 
 	return out, err
 }
 
-// MarkChildParentNotificationSkipped marks a pending child notification as skipped (e.g. parent deleted/archived/cancelled).
-func (s *Store) MarkChildParentNotificationSkipped(ctx context.Context, childAttemptID, reason string) error {
+// MarkChildParentNotificationSkippedAtSeq marks a pending child notification as skipped only if its notif_seq still matches (when > 0).
+func (s *Store) MarkChildParentNotificationSkippedAtSeq(ctx context.Context, childAttemptID string, notifSeq int64, reason string) error {
 	now := time.Now().UnixMilli()
 	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			UPDATE child_parent_notifications
 			SET status = 'skipped', last_error = ?, delivered_at = ?
 			WHERE child_attempt_id = ? AND status = 'pending'
-		`, reason, now, childAttemptID)
+			  AND (? = 0 OR notif_seq = ?)
+		`, reason, now, childAttemptID, notifSeq, notifSeq)
 		return err
 	})
 }
@@ -1145,16 +1147,19 @@ func (s *Store) MarkChildParentNotificationsSkippedByTask(ctx context.Context, c
 	})
 }
 
-// RecordChildParentNotificationError records the latest error on a still-pending notification
-// and applies bounded exponential backoff (2s -> 4s -> 8s -> 16s -> 30s) so blocked parents do not
-// spin or starve other parents.
-func (s *Store) RecordChildParentNotificationError(ctx context.Context, childAttemptID, errMsg string, nowMs int64) error {
-	return s.RecordChildParentNotificationsError(ctx, []string{childAttemptID}, errMsg, nowMs)
+// RecordChildParentNotificationErrorAtSeq records the latest error on a still-pending notification
+// matching notifSeq and applies bounded exponential backoff (2s -> 4s -> 8s -> 16s -> 30s).
+func (s *Store) RecordChildParentNotificationErrorAtSeq(ctx context.Context, childAttemptID string, notifSeq int64, errMsg string, nowMs int64) error {
+	var seqs map[string]int64
+	if notifSeq > 0 {
+		seqs = map[string]int64{childAttemptID: notifSeq}
+	}
+	return s.RecordChildParentNotificationsErrorAtSeq(ctx, []string{childAttemptID}, seqs, errMsg, nowMs)
 }
 
-// RecordChildParentNotificationsError applies bounded exponential backoff atomically to every
-// pending child_parent_notifications row in childAttemptIDs (used for barrier batch deferral).
-func (s *Store) RecordChildParentNotificationsError(ctx context.Context, childAttemptIDs []string, errMsg string, nowMs int64) error {
+// RecordChildParentNotificationsErrorAtSeq applies bounded exponential backoff atomically to every
+// pending child_parent_notifications row in childAttemptIDs still matching notifSeqByAttempt.
+func (s *Store) RecordChildParentNotificationsErrorAtSeq(ctx context.Context, childAttemptIDs []string, notifSeqByAttempt map[string]int64, errMsg string, nowMs int64) error {
 	ids := dedupeStrings(childAttemptIDs)
 	if len(ids) == 0 {
 		return nil
@@ -1165,11 +1170,13 @@ func (s *Store) RecordChildParentNotificationsError(ctx context.Context, childAt
 	boundedErr := truncateRunes(errMsg, 500)
 	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, childAttemptID := range ids {
+			wantSeq := notifSeqByAttempt[childAttemptID]
 			var retryCount int
 			err := tx.QueryRowContext(ctx, `
 				SELECT retry_count FROM child_parent_notifications
 				WHERE child_attempt_id = ? AND status = 'pending'
-			`, childAttemptID).Scan(&retryCount)
+				  AND (? = 0 OR notif_seq = ?)
+			`, childAttemptID, wantSeq, wantSeq).Scan(&retryCount)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -1188,7 +1195,8 @@ func (s *Store) RecordChildParentNotificationsError(ctx context.Context, childAt
 				UPDATE child_parent_notifications
 				SET retry_count = ?, next_retry_at = ?, last_error = ?
 				WHERE child_attempt_id = ? AND status = 'pending'
-			`, nextRetryCount, nowMs+delayMs, boundedErr, childAttemptID); err != nil {
+				  AND (? = 0 OR notif_seq = ?)
+			`, nextRetryCount, nowMs+delayMs, boundedErr, childAttemptID, wantSeq, wantSeq); err != nil {
 				return err
 			}
 		}
@@ -1314,7 +1322,7 @@ func computeTaskDepthTx(ctx context.Context, tx *sql.Tx, taskID string) (int, er
 }
 
 var (
-	v7HookMu                   sync.Mutex
+	v7HookMu                  sync.Mutex
 	v7MigrationBeforeCommitFn func(ctx context.Context, tx *sql.Tx) error
 )
 

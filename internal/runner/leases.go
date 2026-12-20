@@ -9,6 +9,39 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
+type hubClockSyncSnapshot struct {
+	leaseV2     bool
+	hasSync     bool
+	syncUpperMs int64
+	syncMono    time.Time
+}
+
+func (r *Runner) snapshotHubClockSync() hubClockSyncSnapshot {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	return hubClockSyncSnapshot{
+		leaseV2:     r.leaseV2Active,
+		hasSync:     r.hasHubClockSync,
+		syncUpperMs: r.hubSyncUpperMs,
+		syncMono:    r.hubSyncMono,
+	}
+}
+
+func isAttemptLeaseDeadlinePassed(deadline time.Time, wallDeadlineMs, expServerMs int64, snap hubClockSyncSnapshot, now time.Time) bool {
+	if !deadline.IsZero() && now.After(deadline) {
+		return true
+	}
+	if wallDeadlineMs > 0 && now.UnixMilli() > wallDeadlineMs {
+		return true
+	}
+	if snap.hasSync && expServerMs > 0 && !snap.syncMono.IsZero() {
+		if snap.syncUpperMs+elapsedMonoOrWallMs(snap.syncMono, now) >= expServerMs {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) updateAttemptLeaseFromServer(attemptID string, serverTimeMs, leaseExpiresAtMs int64) {
 	r.updateAttemptLeaseFromServerWithAnchor(attemptID, serverTimeMs, leaseExpiresAtMs, time.Time{}, time.Now())
 }
@@ -20,7 +53,7 @@ func (r *Runner) updateAttemptLeaseFromServerWithAnchor(attemptID string, server
 	if now.IsZero() {
 		now = time.Now()
 	}
-	deadline, ok := r.translateServerExpiryToLocalWithAnchor(serverTimeMs, leaseExpiresAtMs, anchorMono, now)
+	deadline, wallDeadlineMs, ok := r.translateServerExpiryBoundsWithAnchor(serverTimeMs, leaseExpiresAtMs, anchorMono, now)
 	if !ok {
 		return
 	}
@@ -33,13 +66,27 @@ func (r *Runner) updateAttemptLeaseFromServerWithAnchor(attemptID string, server
 	startWatchdog := false
 	var actx context.Context
 	att.mu.Lock()
-	if !att.finalized && !att.leaseLost {
+	if !att.leaseLost && !att.outboxFenceReleased {
 		wasUntracked := !att.leaseTracked || att.leaseDeadline.IsZero()
-		att.leaseTracked = true
-		if deadline.After(att.leaseDeadline) || att.leaseDeadline.IsZero() {
+		stillLiveAtNow := deadline.After(now) && wallDeadlineMs > now.UnixMilli()
+		if stillLiveAtNow {
+			att.leaseTracked = true
+			if leaseExpiresAtMs > att.leaseExpiresAtServerMs {
+				att.leaseExpiresAtServerMs = leaseExpiresAtMs
+			}
+			if deadline.After(att.leaseDeadline) || att.leaseDeadline.IsZero() {
+				att.leaseDeadline = deadline
+			}
+			if wallDeadlineMs > att.leaseWallDeadlineMs || att.leaseWallDeadlineMs == 0 {
+				att.leaseWallDeadlineMs = wallDeadlineMs
+			}
+		} else if wasUntracked {
+			att.leaseTracked = true
+			att.leaseExpiresAtServerMs = leaseExpiresAtMs
 			att.leaseDeadline = deadline
+			att.leaseWallDeadlineMs = wallDeadlineMs
 		}
-		if wasUntracked && !att.watchdogStarted && att.attemptCtx != nil {
+		if !att.finalized && wasUntracked && att.leaseTracked && !att.promptSent && !att.watchdogStarted && att.attemptCtx != nil {
 			att.watchdogStarted = true
 			startWatchdog = true
 			actx = att.attemptCtx
@@ -49,6 +96,35 @@ func (r *Runner) updateAttemptLeaseFromServerWithAnchor(attemptID string, server
 	if startWatchdog && actx != nil {
 		r.spawnAttemptLeaseWatchdogGoroutine(actx, att)
 	}
+}
+
+// shouldHoldOutboxForLeaseRenewal prevents outboxPumpLoop and the WS writer from sending frames
+// across an expired local lease before heartbeat or hello reconciliation obtains Hub's lease decision.
+func (r *Runner) shouldHoldOutboxForLeaseRenewal(attemptID string, now time.Time) bool {
+	if attemptID == "" {
+		return false
+	}
+	snap := r.snapshotHubClockSync()
+	if !snap.leaseV2 {
+		return false
+	}
+	r.mu.Lock()
+	att := r.attempts[attemptID]
+	r.mu.Unlock()
+	if att == nil {
+		return false
+	}
+	att.mu.Lock()
+	released := att.leaseLost || att.outboxFenceReleased
+	tracked := att.leaseTracked
+	deadline := att.leaseDeadline
+	wallDeadlineMs := att.leaseWallDeadlineMs
+	expServerMs := att.leaseExpiresAtServerMs
+	att.mu.Unlock()
+	if released || !tracked || deadline.IsZero() {
+		return false
+	}
+	return isAttemptLeaseDeadlinePassed(deadline, wallDeadlineMs, expServerMs, snap, now)
 }
 
 func (r *Runner) markAttemptLeaseLostByID(attemptID string) {
@@ -131,22 +207,25 @@ func (r *Runner) markAttemptLeaseLost(att *attemptContext) {
 	}
 	att.mu.Lock()
 	if att.finalized {
-		// An attempt that already finalized cleanly before lease loss (e.g. normal succeeded turn
-		// whose historical checkpoint/outbox batch later receives OutboxModeLateHistory) MUST NOT
-		// retroactively tear down its retained warm session slot, which may now serve Attempt B!
-		wasLeaseLost := att.leaseLost
+		// An attempt that already finalized cleanly before lease loss (att.leaseLost == false)
+		// only releases its post-deadline Outbox hold so remaining frames drain as late_history;
+		// repeated fences (heartbeat ExpiredAttemptIDs followed by OutboxModeLateHistory ACK)
+		// MUST NEVER flip att.leaseLost or tear down the retained warm ACP session slot!
+		wasExecutionLeaseLost := att.leaseLost
+		att.outboxFenceReleased = true
 		attemptID := att.dispatch.AttemptID
 		sid := att.providerSessionID
 		slot := att.slot
 		promptSent := att.promptSent
 		att.mu.Unlock()
-		if wasLeaseLost && promptSent && slot != nil && sid != "" {
+		if wasExecutionLeaseLost && promptSent && slot != nil && sid != "" {
 			r.isolateAndCloseSessionIfOwnedByAttempt(attemptID, slot, sid)
 		}
 		return
 	}
 	alreadyLost := att.leaseLost
 	att.leaseLost = true
+	att.outboxFenceReleased = true
 	promptSent := att.promptSent
 	sid := att.providerSessionID
 	slot := att.slot
@@ -165,61 +244,27 @@ func (r *Runner) markAttemptLeaseLost(att *attemptContext) {
 	r.teardownLeaseLostAttempt(att, alreadyLost, promptSent, sid, slot, pinnedDrv, adapter, cancelFn)
 }
 
-// isAttemptLeaseExpired is a pure read-only predicate checking whether att has lost or exceeded its lease;
-// it NEVER mutates att.leaseLost directly so markAttemptLeaseLost always executes the first-loss teardown.
-func (r *Runner) isAttemptLeaseExpired(att *attemptContext) bool {
-	if att == nil {
-		return false
-	}
-	att.mu.Lock()
-	defer att.mu.Unlock()
-	if att.leaseLost {
-		return true
-	}
-	if !att.leaseTracked || att.leaseDeadline.IsZero() {
-		return false
-	}
-	return time.Now().After(att.leaseDeadline)
-}
-
-// checkAndMarkLeaseLost atomically checks deadline expiry AND latches att.leaseLost = true under
-// a single att.mu critical section before running first-loss teardown, closing any TOCTOU window
-// where a concurrent renewal could arrive between checking expiry and claiming lease loss.
-func (r *Runner) checkAndMarkLeaseLost(att *attemptContext) bool {
-	if att == nil {
-		return false
-	}
-	att.mu.Lock()
-	if att.finalized {
-		lost := att.leaseLost
-		att.mu.Unlock()
-		return lost
-	}
-	if !att.leaseLost {
-		if !att.leaseTracked || att.leaseDeadline.IsZero() || !time.Now().After(att.leaseDeadline) {
-			att.mu.Unlock()
-			return false
+// The local deadline only governs admission to the first ACP prompt. After that
+// point the Hub must explicitly fence the attempt. Hold att.mu across both the
+// sleep-aware deadline check and promptSent transition so the watchdog cannot race startup.
+func (att *attemptContext) checkAndMarkLeaseLostWithSyncLocked(snap hubClockSyncSnapshot, now time.Time) bool {
+	if !att.promptSent && !att.finalized && !att.leaseLost && att.leaseTracked &&
+		isAttemptLeaseDeadlinePassed(att.leaseDeadline, att.leaseWallDeadlineMs, att.leaseExpiresAtServerMs, snap, now) {
+		att.leaseLost = true
+		att.outboxFenceReleased = true
+		if att.cancelFn != nil {
+			att.cancelFn() // Interrupt resource acquisition or session preparation.
 		}
 	}
-	alreadyLost := att.leaseLost
-	att.leaseLost = true
-	promptSent := att.promptSent
-	sid := att.providerSessionID
-	slot := att.slot
-	pinnedDrv := att.driver
-	adapter := att.dispatch.Adapter
-	cancelFn := att.cancelFn
-	if att.swarmIdleTimer != nil {
-		att.swarmIdleTimer.Stop()
-	}
-	for id, h := range att.pendingApprovals {
-		close(h.ch)
-		delete(att.pendingApprovals, id)
-	}
-	att.mu.Unlock()
+	return att.leaseLost
+}
 
-	r.teardownLeaseLostAttempt(att, alreadyLost, promptSent, sid, slot, pinnedDrv, adapter, cancelFn)
-	return true
+func (r *Runner) checkAndMarkLeaseLost(att *attemptContext) bool {
+	snap := r.snapshotHubClockSync()
+	now := time.Now()
+	att.mu.Lock()
+	defer att.mu.Unlock()
+	return att.checkAndMarkLeaseLostWithSyncLocked(snap, now)
 }
 
 // abortIfLeaseExpiredBeforeStart enforces pre-start lease validation:
@@ -262,7 +307,7 @@ func (r *Runner) abortIfLeaseExpiredBeforeStart(att *attemptContext) bool {
 func (r *Runner) startAttemptLeaseWatchdog(ctx context.Context, att *attemptContext) {
 	att.mu.Lock()
 	att.attemptCtx = ctx
-	shouldStart := att.leaseTracked && !att.leaseDeadline.IsZero() && !att.watchdogStarted
+	shouldStart := !att.promptSent && att.leaseTracked && !att.leaseDeadline.IsZero() && !att.watchdogStarted
 	if shouldStart {
 		att.watchdogStarted = true
 	}
@@ -279,18 +324,15 @@ func (r *Runner) spawnAttemptLeaseWatchdogGoroutine(ctx context.Context, att *at
 		timer := time.NewTimer(250 * time.Millisecond)
 		defer timer.Stop()
 		for {
-			if r.checkAndMarkLeaseLost(att) {
-				return
-			}
+			snap := r.snapshotHubClockSync()
+			now := time.Now()
 			att.mu.Lock()
-			finalized := att.finalized
-			lost := att.leaseLost
+			stop := att.finalized || att.promptSent || att.checkAndMarkLeaseLostWithSyncLocked(snap, now)
 			deadline := att.leaseDeadline
 			att.mu.Unlock()
-			if finalized || lost {
+			if stop {
 				return
 			}
-			now := time.Now()
 			wait := 250 * time.Millisecond
 			if !deadline.IsZero() {
 				if rem := deadline.Sub(now); rem > 0 && rem < wait {

@@ -251,7 +251,7 @@ export function assertWorkWrite(requireOnline = true) {
   if (state.curfewActive || state.previewPhase === 'umbra' || isCurfewActive(state.curfewCutoff)) {
     throw new ApiError(0, 'CURFEW_ACTIVE', '已转入夜间背阳静默 · 明日自动接续');
   }
-  if (requireOnline && (workOffline(state) || globalThis.navigator?.onLine === false)) {
+  if (requireOnline && (state.previewPhase === 'coasting' || globalThis.navigator?.onLine === false)) {
     throw new ApiError(0, 'OFFLINE', '连接已中断，恢复后请重新提交');
   }
 }
