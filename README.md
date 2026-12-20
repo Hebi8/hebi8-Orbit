@@ -1,5 +1,9 @@
 # hebi8/orbit
 
+**[Gemini Web Task · 三仓交接与离线演示](https://github.com/Hebi8/hebi8-spine/blob/poc/gemini-webtask/docs/webtask/README.md)** · [任务和权限协议](docs/architecture/webtasks.md) · [网站与 Mac 客户端调查](https://github.com/Hebi8/hebi8-spine/blob/poc/gemini-webtask/docs/webtask/clients.md)
+
+This experimental branch starts at `6d42bf3`. The control UI is under New Thread → Web Tasks. A matching browser worker is required.
+
 Single-user, multi-machine agent project delivery and review workbench built with a pure-Go (`CGO_ENABLED=0`) core, a lightweight React web UI, a terminal CLI (`h8o`), and a thin pure-Go desktop client (`egoist/mygo`).
 
 ## Components
