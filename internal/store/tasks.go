@@ -1496,6 +1496,26 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			}
 		}
 		if !reused {
+			if !p.ForceNewSession && strings.TrimSpace(p.WorktreePath) == "" && !protocol.IsVirtualProjectID(p.ProjectID) {
+				var lastState, lastDisp string
+				if qErr := tx.QueryRowContext(ctx, `
+					SELECT state, COALESCE(execution_disposition, '')
+					FROM attempts
+					WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+					ORDER BY attempt_no DESC LIMIT 1
+				`, p.TaskID).Scan(&lastState, &lastDisp); qErr == nil &&
+					(protocol.AttemptState(lastState) == protocol.AttemptExpired || protocol.AttemptState(lastState) == protocol.AttemptNeedsVerification) &&
+					lastDisp != "" &&
+					protocol.AttemptExecutionDisposition(lastDisp) != protocol.ExecutionConfirmedUnstarted {
+					wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID)
+					if wt != "" {
+						p.WorktreePath = wt
+						if strings.TrimSpace(p.BaseSHA) == "" && base != "" {
+							p.BaseSHA = base
+						}
+					}
+				}
+			}
 			wbSessionID = newID("ses")
 			sessionCWD = p.WorktreePath
 			initLastSynced := 0
@@ -1712,7 +1732,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var adapter, trigger, state string
 	var partID, locationID, isolation, folderChangesJSON sql.NullString
 	var wbSessID, worktree, inputDlv, baseSHA, outDlv, compSrc, errCode, errDetail sql.NullString
-	var runnerInst, resumeState, targetEnv, deployPhase sql.NullString
+	var runnerInst, resumeState, targetEnv, deployPhase, execDisp, lateTerm sql.NullString
 	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
@@ -1728,6 +1748,8 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.input_delivery_id, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
 		       a.last_acked_outbox, a.prompt_dispatched, a.dispatched_decision_seq, a.runner_instance_id, a.error_code, a.error_detail,
+		       a.execution_disposition, a.late_terminal_state, a.late_completed_at,
+		       a.dispatched_at, a.runner_received_at, a.last_renewed_at, a.pending_outbox_at, a.reconciled_at,
 		       a.started_at, a.finished_at,
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
 		       a.desired_config_json, a.required_resources_json, a.anchor_json,
@@ -1744,6 +1766,8 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&inputDlv, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
 		&a.LastAckedOutbox, &promptDispatched, &dispatchedDecisionSeq, &runnerInst, &errCode, &errDetail,
+		&execDisp, &lateTerm, &a.LateCompletedAt,
+		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
 		&a.StartedAt, &finishedAt,
 		&cancelRequested, &cancelReasonKind, &steerInputID, &hebi8InboxAckJSON,
 		&attCfgJSON, &attReqResJSON, &attAnchorJSON,
@@ -1822,6 +1846,12 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	if errDetail.Valid {
 		a.ErrorDetail = errDetail.String
+	}
+	if execDisp.Valid && execDisp.String != "" {
+		a.ExecutionDisposition = protocol.AttemptExecutionDisposition(execDisp.String)
+	}
+	if lateTerm.Valid && lateTerm.String != "" {
+		a.LateTerminalState = protocol.AttemptState(lateTerm.String)
 	}
 	if finishedAt.Valid {
 		v := finishedAt.Int64
@@ -2524,6 +2554,19 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 // expireAttemptInTx transitions an active attempt whose lease has expired inside an existing write tx.
 // Used by ScanExpiredAttempts, IngestOutboxBatch (B4), and ReconcileRunnerHello (B4).
 func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowMs int64, actorID string, events *[]protocol.EventRecord) error {
+	return expireAttemptWithDispositionInTx(ctx, tx, att, nowMs, actorID, "", "", "", events)
+}
+
+func expireAttemptWithDispositionInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	att *AttemptRecord,
+	nowMs int64,
+	actorID string,
+	runnerDisp protocol.AttemptExecutionDisposition,
+	runnerErrCode, runnerErrDetail string,
+	events *[]protocol.EventRecord,
+) error {
 	if actorID == "" {
 		actorID = "lease-scanner"
 	}
@@ -2533,25 +2576,78 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 	}
 
 	if att.CancelRequested && !hasUncertain {
+		unstarted := att.State == protocol.AttemptLeased &&
+			strings.TrimSpace(att.RunnerInstanceID) == "" &&
+			att.DispatchedAt == 0 &&
+			att.LastAckedOutbox == 0
 		if err := cancelAttemptTx(ctx, tx, *att, actorID, "已请求取消且租约超时，归档为已取消", nowMs, events); err != nil {
 			return err
 		}
+		if !unstarted && strings.TrimSpace(att.WBSessionID) != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE agent_sessions
+				SET locked = 1, runtime_state = 'dead', provider_session_id = NULL, last_activity_at = ?
+				WHERE wb_session_id = ?
+			`, nowMs, att.WBSessionID); err != nil {
+				return err
+			}
+		}
 		att.State = protocol.AttemptCancelled
+		if att.CancelReasonKind == "steer" {
+			var steerVal any
+			if att.SteerInputID != "" {
+				steerVal = att.SteerInputID
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET pending_queue_drain = 1, pending_steer_input_id = ?
+				WHERE task_id = ?
+			`, steerVal, att.TaskID); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
+	var hasMsgBatchPre int
+	_ = tx.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM events WHERE attempt_id = ? AND kind = 'acp.message_batch' AND COALESCE(json_extract(payload_json, '$.late_arrival'), 0) = 0)
+	`, att.AttemptID).Scan(&hasMsgBatchPre)
+
+	confirmedUnstarted := (att.State == protocol.AttemptLeased &&
+		strings.TrimSpace(att.RunnerInstanceID) == "" &&
+		att.DispatchedAt == 0 &&
+		att.LastAckedOutbox == 0) ||
+		(runnerDisp == protocol.ExecutionConfirmedUnstarted && att.OutputDeliveryID == "" && hasMsgBatchPre == 0)
 	newAttState := protocol.AttemptExpired
 	newTaskState := protocol.TaskStateFailed
-	errCode := "LEASE_EXPIRED"
-	reason := "Runner 租约超时失联，可安全重跑"
+	execDisp := protocol.ExecutionPossiblyExecuted
+	errCode := "LEASE_EXPIRED_POSSIBLY_EXECUTED"
+	reason := "Runner 租约超时失联，本地可能已开始执行，请先核对现场再决定是否重跑"
+	inboxTitle := "任务租约超时 · 请核对现场"
+	if confirmedUnstarted {
+		execDisp = protocol.ExecutionConfirmedUnstarted
+		errCode = "LEASE_EXPIRED_UNSTARTED"
+		reason = "租约超时前尚未派发开工，已确认未启动执行"
+		if strings.TrimSpace(runnerErrDetail) != "" {
+			reason = strings.TrimSpace(runnerErrDetail)
+		}
+		inboxTitle = "任务租约超时 · 未启动执行"
+	} else if strings.TrimSpace(runnerErrDetail) != "" {
+		reason = strings.TrimSpace(runnerErrDetail)
+		if strings.TrimSpace(runnerErrCode) != "" {
+			errCode = strings.TrimSpace(runnerErrCode)
+		}
+	}
 	if hasUncertain {
 		newAttState = protocol.AttemptNeedsVerification
 		newTaskState = protocol.TaskStateInReview
+		execDisp = protocol.ExecutionPossiblyExecuted
 		errCode = "APPROVAL_CRASH_WINDOW"
 		reason = "批准发出后租约过期，工具可能已执行，请核对现场后再决定是否重跑"
-		if att.WBSessionID != "" {
-			_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead' WHERE wb_session_id = ?`, att.WBSessionID)
-		}
+		inboxTitle = "待核对现场 · 批准窗口超时"
+	}
+	if execDisp == protocol.ExecutionPossiblyExecuted && att.WBSessionID != "" {
+		_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead', provider_session_id = NULL WHERE wb_session_id = ?`, att.WBSessionID)
 	}
 
 	wave2SettledVal := 0
@@ -2560,12 +2656,16 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
-		SET state = ?, error_code = ?, error_detail = ?, finished_at = ?, wave2_settled = ?
+		SET state = ?, error_code = ?, error_detail = ?, execution_disposition = ?,
+		    finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
-	`, string(newAttState), errCode, reason, nowMs, wave2SettledVal, att.AttemptID); err != nil {
+	`, string(newAttState), errCode, reason, string(execDisp), nowMs, wave2SettledVal, att.AttemptID); err != nil {
 		return err
 	}
 	att.State = newAttState
+	att.ErrorCode = errCode
+	att.ErrorDetail = reason
+	att.ExecutionDisposition = execDisp
 	deliveredBeforeExpiry := false
 	if newAttState == protocol.AttemptNeedsVerification {
 		deliveredBeforeExpiry = true
@@ -2658,7 +2758,7 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 		return err
 	}
 
-	if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "任务租约超时", reason, 2, nowMs); err != nil {
+	if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, inboxTitle, reason, 2, nowMs); err != nil {
 		return err
 	}
 	if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, newAttState, nowMs); err != nil {
@@ -2666,9 +2766,10 @@ func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowM
 	}
 
 	evPayload := map[string]any{
-		"state":     newAttState,
-		"errorCode": errCode,
-		"reason":    reason,
+		"state":                newAttState,
+		"errorCode":            errCode,
+		"reason":               reason,
+		"executionDisposition": execDisp,
 	}
 	if len(revertedDeliveryIDs) > 0 {
 		evPayload["revertedDeliveryIds"] = revertedDeliveryIDs
@@ -2754,64 +2855,8 @@ func (s *Store) RenewMachineLeases(
 	adapters []protocol.Adapter,
 	nowMs, leaseTTLMs int64,
 ) ([]string, error) {
-	if nowMs == 0 {
-		nowMs = time.Now().UnixMilli()
-	}
-	if leaseTTLMs <= 0 {
-		leaseTTLMs = 45000
-	}
-	if resources == nil {
-		resources = map[string]protocol.ResourceState{}
-	}
-	resJSON, err := json.Marshal(resources)
-	if err != nil {
-		return nil, err
-	}
-	var adaptersVal any
-	if len(adapters) > 0 {
-		if b, err := json.Marshal(adapters); err == nil {
-			adaptersVal = string(b)
-		}
-	}
-	var cancelIDs []string
-	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE machines
-			SET status = 'online',
-			    resources_json = ?,
-			    adapters_json = COALESCE(?, adapters_json),
-			    last_seen_at = ?,
-			    updated_at = ?
-			WHERE machine_id = ?
-		`, string(resJSON), adaptersVal, nowMs, nowMs, machineID); err != nil {
-			return err
-		}
-		newExp := nowMs + leaseTTLMs
-		activeClause := protocol.SQLInClause(protocol.ActiveAttemptStates)
-		for _, l := range leases {
-			if l.AttemptID == "" || l.LeaseToken == "" {
-				continue
-			}
-			_, err := tx.ExecContext(ctx, fmt.Sprintf(`
-				UPDATE attempts
-				SET lease_expires_at = ?, runner_instance_id = COALESCE(NULLIF(runner_instance_id, ''), ?)
-				WHERE attempt_id = ? AND machine_id = ? AND lease_token = ?
-				  AND state IN (%s) AND lease_expires_at >= ?
-			`, activeClause), newExp, runnerInstanceID, l.AttemptID, machineID, l.LeaseToken, nowMs)
-			if err != nil {
-				return err
-			}
-			var cancelReq int
-			if err := tx.QueryRowContext(ctx, `
-				SELECT cancel_requested FROM attempts
-				WHERE attempt_id = ? AND machine_id = ? AND lease_token = ?
-			`, l.AttemptID, machineID, l.LeaseToken).Scan(&cancelReq); err == nil && cancelReq != 0 {
-				cancelIDs = append(cancelIDs, l.AttemptID)
-			}
-		}
-		return nil
-	})
-	return cancelIDs, err
+	det, err := s.RenewMachineLeasesWithDetails(ctx, machineID, runnerInstanceID, leases, resources, adapters, nowMs, leaseTTLMs)
+	return det.CancelAttemptIDs, err
 }
 
 // SetMachineStatus updates a machine's connectivity status in SQLite and emits
@@ -2884,38 +2929,7 @@ func (s *Store) TryBindAttemptDispatchedWithMeta(
 	hebi8InboxShownSeqs map[string]int64,
 	dispatchedDecisionSeq int64,
 ) (bool, error) {
-	ackJSON := ""
-	if len(hebi8InboxShownSeqs) > 0 {
-		clean := make(map[string]int64, len(hebi8InboxShownSeqs))
-		for k, v := range hebi8InboxShownSeqs {
-			k = strings.TrimSpace(k)
-			if k != "" && v > 0 {
-				clean[k] = v
-			}
-		}
-		if len(clean) > 0 {
-			b, err := json.Marshal(clean)
-			if err != nil {
-				return false, err
-			}
-			ackJSON = string(b)
-		}
-	}
-	var bound bool
-	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE attempts
-			SET runner_instance_id = ?, hebi8_inbox_ack_json = ?, dispatched_decision_seq = ?
-			WHERE attempt_id = ? AND state = 'leased' AND cancel_requested = 0
-			  AND (runner_instance_id IS NULL OR runner_instance_id = '')
-		`, runnerInstanceID, ackJSON, dispatchedDecisionSeq, attemptID)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		bound = n > 0
-		return nil
-	})
+	bound, _, err := s.TryBindAttemptDispatchedWithLease(ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, dispatchedDecisionSeq, time.Now().UnixMilli(), 45000)
 	return bound, err
 }
 
@@ -3305,7 +3319,7 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		`, ph, ph), edgeArgs...); err != nil {
 			return fmt.Errorf("cancel wakeup_edges on archive: %w", err)
 		}
-		if err := skipChildParentNotificationsForTasksTx(ctx, tx, allIDs, "", "task archived", now); err != nil {
+		if err := skipChildParentNotificationsForArchivedTasksTx(ctx, tx, allIDs, "task archived", now); err != nil {
 			return fmt.Errorf("skip child_parent_notifications on archive: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_reaction_actions WHERE task_id IN (%s) AND event_id = ''`, ph), idArgs...); err != nil {
@@ -3892,11 +3906,12 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 				}
 			}
 
-			// Collect assistant reply text from acp.message_batch events for this attempt.
+			// Collect assistant reply text from non-late acp.message_batch events for this attempt.
 			evRows, evErr := tx.QueryContext(ctx, `
 				SELECT payload_json
 				FROM events
 				WHERE attempt_id = ? AND kind = 'acp.message_batch'
+				  AND COALESCE(json_extract(payload_json, '$.late_arrival'), 0) = 0
 				ORDER BY seq ASC
 				LIMIT 2000
 			`, t.AttemptID)
@@ -3912,6 +3927,9 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 				}
 				var payload map[string]any
 				if json.Unmarshal([]byte(pJSON), &payload) == nil {
+					if boolField(payload, "late_arrival") {
+						continue
+					}
 					if txt, ok := payload["text"].(string); ok && txt != "" {
 						replySB.WriteString(txt)
 					}

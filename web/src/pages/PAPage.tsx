@@ -10,7 +10,7 @@ import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
 import { useAllTasks, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline, useWorkReadOnly } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
-import { PA_PROJECT_ID, effectiveReadyWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
+import { PA_PROJECT_ID, renderedTimelineWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { LoadingConversation, SessionConversation } from '../session/SessionConversation';
@@ -170,16 +170,17 @@ function Hebi8MainView({
     onError: (e) => toast(errMsg(e), 'err'),
   });
 
+  const reviewCovered = useWorkbenchStore((s) => s.review !== null);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const markTaskSeen = useWorkbenchStore((s) => s.markTaskSeen);
   const liveTask = tlq.data?.task ?? mainTask;
   const currentMark = liveTask ? sessionMark(liveTask, inboxByTask.get(liveTask.taskId) ?? [], seenTasks) : null;
 
   const liveTaskId = liveTask?.taskId ?? '';
-  const liveReadyWatermark = !displayOnly && tlq.data && liveTask ? effectiveReadyWatermark(liveTask, inboxByTask.get(liveTask.taskId)) : 0;
+  const liveReadyWatermark = !displayOnly && !tlq.isPlaceholderData && tlq.data?.task ? renderedTimelineWatermark(tlq.data.task) : 0;
 
   useEffect(() => {
-    if (!liveTaskId || liveReadyWatermark <= 0) return;
+    if (!liveTaskId || liveReadyWatermark <= 0 || reviewCovered) return;
     const markVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       markTaskSeen(liveTaskId, liveReadyWatermark);
@@ -187,7 +188,7 @@ function Hebi8MainView({
     markVisible();
     document.addEventListener('visibilitychange', markVisible);
     return () => document.removeEventListener('visibilitychange', markVisible);
-  }, [liveTaskId, liveReadyWatermark, markTaskSeen]);
+  }, [liveTaskId, liveReadyWatermark, reviewCovered, markTaskSeen]);
   const busy = liveTask ? isTaskBusy(liveTask) : false;
   const nodes = mainQ.data?.nodes ?? [];
   const lineSummary = mainQ.data?.lineSummary ?? {

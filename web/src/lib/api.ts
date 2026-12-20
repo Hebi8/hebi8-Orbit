@@ -1,7 +1,7 @@
 import { isPreview, workspaceKey } from '../preview/mode';
 import { blobPath, cachedBlob, saveBlob } from './blobCache';
 import { isCurfewActive } from './orbit';
-import { useWorkbenchStore } from '../store/useWorkbenchStore';
+import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
   GateInput, RSSInput, RSSPollResult, RSSSource, Schedule, ScheduleInput, Subscription,
   SubscriptionInput, WakeGate, WebhookInput, WebhookSource,
@@ -57,6 +57,8 @@ import type {
   FollowupTaskResponse,
   GlobalArtifactView,
   GoalTrailView,
+  MarkTasksSeenRequest,
+  MarkTasksSeenResponse,
   TaskReactionRequest,
   TaskReactionResponse,
   UpdateTaskGoalRequest,
@@ -265,7 +267,11 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
   const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals)|reactions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
   if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing || liveAction)) {
     assertWorkWrite();
-  } else if (isWrite && /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)) {
+  } else if (
+    isWrite &&
+    path !== '/api/tasks/seen' &&
+    /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)
+  ) {
     assertWorkWrite(false);
   }
 
@@ -1351,7 +1357,16 @@ export const api = {
       json: req,
     });
   },
+
+  markTasksSeen(req: MarkTasksSeenRequest): Promise<MarkTasksSeenResponse> {
+    return apiFetch<MarkTasksSeenResponse>('/api/tasks/seen', {
+      method: 'POST',
+      json: req,
+    });
+  },
 };
+
+registerSeenSyncTransport((entries) => api.markTasksSeen({ entries }).then((r) => r.seenTasks ?? {}));
 
 export type { SessionRolloverConfig };
 

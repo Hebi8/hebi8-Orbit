@@ -1,4 +1,4 @@
-import type { BoardMessage, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
+import type { BoardMessage, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MarkTasksSeenRequest, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -44,6 +44,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const pins = new Set<string>();
   const goalsByTask = new Map<string, GoalEntry[]>();
   const reactionActions = new Map<string, { event: EventRecord; msgId: string }>();
+  const seenByTask: Record<string, number> = {};
   const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
 
   function filterTasks(opts: TaskFilters = {}) {
@@ -140,6 +141,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         refId: a.approvalId, title: a.actionName, summary: '', priority: 1, state: 'open', createdAt: a.createdAt, updatedAt: a.createdAt,
       }));
       boot.hebi8MainTaskId = pa.task.archivedAt ? undefined : pa.task.taskId;
+      boot.seenTasks = { ...seenByTask };
       const snapshot = structuredClone(boot);
       for (const machine of snapshot.machines) {
         for (const agent of machine.agents ?? []) delete agent.commands;
@@ -603,6 +605,27 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       tl.reactionEvents = [...(tl.reactionEvents ?? []), ev];
       reactionActions.set(dedupKey, { event: ev, msgId });
       return structuredClone({ event: ev, msgId, deduplicated: false });
+    },
+    async markTasksSeen(req: MarkTasksSeenRequest) {
+      const out: Record<string, number> = {};
+      const updated: SeenTaskSyncEntry[] = [];
+      for (const entry of req.entries ?? []) {
+        const id = entry.taskId?.trim();
+        if (!id) continue;
+        const tl = timelines.get(id);
+        if (!tl) continue;
+        const curReady = tl.task.readyVersion ?? 0;
+        const prevSeen = Math.max(seenByTask[id] ?? 0, tl.task.seenReadyVersion ?? 0);
+        let clamped = entry.readyVersion;
+        if (clamped < 0) clamped = 0;
+        if (clamped > curReady) clamped = curReady;
+        const nextSeen = Math.max(prevSeen, clamped);
+        if (nextSeen > 0) seenByTask[id] = nextSeen;
+        tl.task.seenReadyVersion = nextSeen;
+        out[id] = nextSeen;
+        if (nextSeen > prevSeen) updated.push({ taskId: id, readyVersion: nextSeen });
+      }
+      return structuredClone({ seenTasks: out, ...(updated.length > 0 && { updated }) });
     },
     async getRolloverSettings() { return { ...rollover }; },
     async updateRolloverSettings(input) { Object.assign(rollover, input); return { ...rollover }; },

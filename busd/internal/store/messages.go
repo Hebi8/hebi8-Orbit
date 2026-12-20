@@ -142,7 +142,7 @@ func sendDirectMessageTx(
 				Mailbox:   mb,
 				Reason:    wakeReason,
 				Priority:  req.Priority,
-				Summary:   formatDirectWakeSummary(1, req.FromMailboxID, req.Body),
+				Summary:   formatDirectWakeSummary(1, req.FromMailboxID, formatHookPreviewForMessage(msgID, req.Body, metaStr, req.IdempotencyKey)),
 				AddMsgIDs: []string{msgID},
 				Immediate: immediateWake || req.Priority == model.PriorityUrgent,
 				Now:       now,
@@ -557,16 +557,17 @@ func (s *Store) HookCheck(ctx context.Context, mailboxID string, peek bool) (mod
 			return nil
 		}
 
-		var latestFrom, latestBody string
+		var latestMsgID, latestFrom, latestBody, latestMeta string
+		var latestIdem sql.NullString
 		_ = tx.QueryRowContext(ctx, `
-			SELECT from_mailbox_id, body
+			SELECT msg_id, from_mailbox_id, body, meta_json, idempotency_key
 			FROM direct_messages
 			WHERE to_mailbox_id = ? AND state = 'unread'
 			ORDER BY msg_seq DESC
 			LIMIT 1
-		`, id).Scan(&latestFrom, &latestBody)
+		`, id).Scan(&latestMsgID, &latestFrom, &latestBody, &latestMeta, &latestIdem)
 		resp.LatestFrom = latestFrom
-		resp.LatestPreview = truncatePreview(latestBody, 80)
+		resp.LatestPreview = formatHookPreviewForMessage(latestMsgID, latestBody, latestMeta, latestIdem.String)
 		resp.Reminder = formatHookReminder(resp.UnreadCount, resp.UrgentCount, resp.LatestFrom, resp.LatestPreview)
 
 		if _, err := tx.ExecContext(ctx, `
@@ -587,6 +588,47 @@ func (s *Store) HookCheck(ctx context.Context, mailboxID string, peek bool) (mod
 		return model.HookCheckResponse{}, err
 	}
 	return resp, nil
+}
+
+func formatHookPreviewForMessage(msgID, body, metaJSON, idempKey string) string {
+	trimmedMeta := strings.TrimSpace(metaJSON)
+	if trimmedMeta != "" && trimmedMeta != "{}" {
+		var doc struct {
+			Kind         string `json:"kind"`
+			ChildReceipt *struct {
+				ChildState string `json:"childState"`
+			} `json:"child_receipt"`
+			Barrier *struct {
+				BarrierGroup string            `json:"barrier_group"`
+				ChildResults []json.RawMessage `json:"child_results"`
+			} `json:"child_barrier_receipt"`
+		}
+		if json.Unmarshal([]byte(trimmedMeta), &doc) == nil {
+			if doc.Kind == "child_receipt" || doc.ChildReceipt != nil {
+				st := "settled"
+				if doc.ChildReceipt != nil && strings.TrimSpace(doc.ChildReceipt.ChildState) != "" {
+					st = strings.TrimSpace(doc.ChildReceipt.ChildState)
+				}
+				return fmt.Sprintf("child_receipt state=%s msg_id=%s", st, msgID)
+			}
+			if doc.Kind == "child_barrier_receipt" || doc.Barrier != nil {
+				grp := "default"
+				cnt := 0
+				if doc.Barrier != nil {
+					if strings.TrimSpace(doc.Barrier.BarrierGroup) != "" {
+						grp = strings.TrimSpace(doc.Barrier.BarrierGroup)
+					}
+					cnt = len(doc.Barrier.ChildResults)
+				}
+				return fmt.Sprintf("child_barrier_receipt barrier=%s count=%d msg_id=%s", grp, cnt, msgID)
+			}
+		}
+	}
+	k := strings.TrimSpace(idempKey)
+	if strings.HasPrefix(k, "child_receipt:") || strings.HasPrefix(k, "child_milestone_silent:") || strings.HasPrefix(k, "child_barrier_receipt:") {
+		return fmt.Sprintf("child_receipt state=settled msg_id=%s", msgID)
+	}
+	return truncatePreview(body, 80)
 }
 
 func getDirectMessageByIdempotencyTx(ctx context.Context, tx *sql.Tx, toMailboxID, key string) (model.DirectMessage, bool, error) {

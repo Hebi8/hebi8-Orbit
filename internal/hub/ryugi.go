@@ -381,6 +381,9 @@ func (b *RyugiBridge) registerDeliveryInner(ctx context.Context, deliveryID stri
 	if err != nil {
 		return nil, err
 	}
+	if dlv.LateArrival {
+		return nil, fmt.Errorf("%w: late-arrival delivery %s is read-only", store.ErrConflict, deliveryID)
+	}
 	expectedOwner := &store.DeliveryOwnerExpectation{
 		ProjectID: dlv.ProjectID,
 		TaskID:    dlv.TaskID,
@@ -517,6 +520,9 @@ func (b *RyugiBridge) SyncDelivery(ctx context.Context, deliveryID string) (prot
 	dlv, _, _, _, err := b.store.GetDeliveryDetail(ctx, deliveryID)
 	if err != nil {
 		return protocol.RyugiSyncResponse{}, err
+	}
+	if dlv.LateArrival {
+		return protocol.RyugiSyncResponse{}, fmt.Errorf("%w: late-arrival delivery %s is read-only", store.ErrConflict, deliveryID)
 	}
 
 	resp := protocol.RyugiSyncResponse{

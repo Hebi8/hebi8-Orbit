@@ -365,7 +365,7 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 		iRows, err := tx.QueryContext(ctx, `
 			SELECT i.inbox_id, i.project_id, i.task_id, i.category, i.ref_id, i.title, i.summary,
 			       i.priority, i.state, i.created_at, i.updated_at, i.resolved_at,
-			       COALESCE(t.ready_version, 0)
+			       COALESCE(t.ready_version, 0), COALESCE(MIN(t.seen_ready_version, t.ready_version), 0)
 			FROM inbox_items i
 			LEFT JOIN tasks t ON t.task_id = i.task_id
 			WHERE i.state = 'open'
@@ -439,6 +439,14 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			return fmt.Errorf("query pa_state: %w", err)
 		}
 
+		seenMap, err := loadWorkspaceSeenTasksTx(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("query workspace seen tasks: %w", err)
+		}
+		if len(seenMap) > 0 {
+			resp.SeenTasks = seenMap
+		}
+
 		// Existing Hebi8 main task ID (read-only lookup, zero write side effects)
 		hebi8MainID, _, err := resolveExistingHebi8MainTaskIDTx(ctx, tx)
 		if err != nil {
@@ -458,7 +466,7 @@ func scanInboxItem(scanner interface{ Scan(...any) error }) (protocol.InboxItemV
 	if err := scanner.Scan(
 		&item.InboxID, &item.ProjectID, &taskID, &cat, &item.RefID,
 		&item.Title, &item.Summary, &item.Priority, &state,
-		&item.CreatedAt, &item.UpdatedAt, &resolvedAt, &item.ReadyVersion,
+		&item.CreatedAt, &item.UpdatedAt, &resolvedAt, &item.ReadyVersion, &item.SeenReadyVersion,
 	); err != nil {
 		return item, err
 	}
@@ -543,7 +551,7 @@ const taskSummarySelectSQL = `
 		       (SELECT COUNT(*) FROM board_members bm WHERE bm.task_id = t.task_id AND bm.state IN ('working', 'waiting'))
 		       + (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ct.state NOT IN ('done', 'cancelled')
 		          AND NOT EXISTS (SELECT 1 FROM board_members bm2 WHERE bm2.task_id = t.task_id AND bm2.worker_task_id = ct.task_id)) AS worker_count,
-		       t.version, t.ready_version, t.created_by, t.created_at, t.updated_at, t.archived_at
+		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version), t.created_by, t.created_at, t.updated_at, t.archived_at
 		FROM tasks t
 		LEFT JOIN attempts a ON a.attempt_id = t.active_attempt_id
 		LEFT JOIN deliveries d ON d.delivery_id = t.latest_delivery_id
@@ -608,7 +616,7 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 		&activeAttID, &activeAttState, &latestDlvID, &latestHead,
 		&ts.OpenAnnotationCount, &ts.DeliveryCount,
 		&ts.QueuedInputCount, &ts.WorkerCount,
-		&ts.Version, &ts.ReadyVersion, &createdBy, &ts.CreatedAt, &ts.UpdatedAt, &archivedAt,
+		&ts.Version, &ts.ReadyVersion, &ts.SeenReadyVersion, &createdBy, &ts.CreatedAt, &ts.UpdatedAt, &archivedAt,
 	); err != nil {
 		return ts, err
 	}
@@ -737,7 +745,10 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			SELECT attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
 			       part_id, location_id, isolation, folder_changes_json, token_usage_json,
 			       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
-			       state, completion_source, error_code, error_detail, started_at, finished_at
+			       state, completion_source, error_code, error_detail,
+			       execution_disposition, late_terminal_state, late_completed_at,
+			       dispatched_at, runner_received_at, last_renewed_at, pending_outbox_at, reconciled_at,
+			       started_at, finished_at
 			FROM attempts
 			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
 			ORDER BY attempt_no ASC
@@ -966,6 +977,29 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		for i, j := 0, len(resp.Events)-1; i < j; i, j = i+1, j-1 {
 			resp.Events[i], resp.Events[j] = resp.Events[j], resp.Events[i]
 		}
+		// Preserve earlier standalone child receipt timeline events past the 500-event page cap on primary loads.
+		if beforeSeq == 0 && !includeRaw && len(resp.Events) >= 500 {
+			firstLoadedSeq := resp.Events[0].Seq
+			rcRows, rcErr := tx.QueryContext(ctx, `
+				SELECT seq, event_id, stream_id, project_id, task_id, attempt_id,
+				       actor_kind, actor_id, kind, visibility, payload_json, created_at
+				FROM events
+				WHERE task_id = ? AND kind = ? AND seq < ?
+				ORDER BY seq ASC
+			`, taskID, string(protocol.EventTaskChildReceipt), firstLoadedSeq)
+			if rcErr == nil {
+				var olderReceipts []protocol.EventRecord
+				for rcRows.Next() {
+					if ev, sErr := scanEventRecord(rcRows); sErr == nil {
+						olderReceipts = append(olderReceipts, ev)
+					}
+				}
+				rcRows.Close()
+				if len(olderReceipts) > 0 {
+					resp.Events = append(olderReceipts, resp.Events...)
+				}
+			}
+		}
 
 		// Inline raw ACP events for the tail visible turns only when explicitly requested by
 		// conversation consumers on primary loads (beforeSeq == 0 && !includeRaw), keeping CLI
@@ -1011,7 +1045,7 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		if commandAdapter == "" {
 			commandAdapter = protocol.AdapterAgy
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM events WHERE task_id = ? AND kind = ? AND actor_id = ? ORDER BY seq DESC LIMIT 1`, taskID, protocol.EventACPCommandsUpdate, commandAdapter).Scan(&commandsRaw); err == nil {
+		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM events WHERE task_id = ? AND kind = ? AND actor_id = ? AND COALESCE(json_extract(payload_json, '$.late_arrival'), 0) = 0 ORDER BY seq DESC LIMIT 1`, taskID, protocol.EventACPCommandsUpdate, commandAdapter).Scan(&commandsRaw); err == nil {
 			var payload struct {
 				Commands []protocol.AgentSlashCommand `json:"commands"`
 			}
@@ -1207,6 +1241,8 @@ func loadTaskLatestContextUsageTx(ctx context.Context, tx *sql.Tx, taskID string
 		JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
 		WHERE e.task_id = ? AND e.kind = ? AND a.wb_session_id = ?
 		  AND a.trigger_kind != 'rollover_seal'
+		  AND a.state != 'expired'
+		  AND COALESCE(json_extract(e.payload_json, '$.late_arrival'), 0) = 0
 		ORDER BY e.seq DESC
 		LIMIT 20
 	`, taskID, string(protocol.EventACPUsage), sessID)
@@ -1256,7 +1292,36 @@ func loadTaskLatestContextUsageTx(ctx context.Context, tx *sql.Tx, taskID string
 	return nil, nil
 }
 
+func stripChildReceiptRefsForDisplay(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	lines := strings.Split(raw, "\n")
+	kept := make([]string, 0, len(lines))
+	inBarrier := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, "- [子会话回执]") || strings.HasPrefix(line, "- [并行子会话批次回执") {
+			inBarrier = strings.HasPrefix(line, "- [并行子会话批次回执")
+			continue
+		}
+		if inBarrier && strings.HasPrefix(line, "  · ") {
+			continue
+		}
+		inBarrier = false
+		kept = append(kept, line)
+	}
+	joined := strings.TrimSpace(strings.Join(kept, "\n"))
+	if joined == "" {
+		return raw
+	}
+	return joined
+}
+
 func extractBoundedPromptText(triggerPayloadJSON string) string {
+	return extractBoundedPromptTextForTrigger("", triggerPayloadJSON)
+}
+
+func extractBoundedPromptTextForTrigger(trigger protocol.TriggerKind, triggerPayloadJSON string) string {
 	if strings.TrimSpace(triggerPayloadJSON) == "" {
 		return ""
 	}
@@ -1269,6 +1334,13 @@ func extractBoundedPromptText(triggerPayloadJSON string) string {
 	if prompt == "" {
 		prompt, _ = tp["goal"].(string)
 		prompt = strings.TrimSpace(prompt)
+	}
+	if trigger != protocol.TriggerChildResult && prompt != "" {
+		_, hasCR := tp["childResults"]
+		_, hasSingleCR := tp["childResult"]
+		if hasCR || hasSingleCR {
+			prompt = stripChildReceiptRefsForDisplay(prompt)
+		}
 	}
 	return truncatePromptText(prompt)
 }
@@ -1297,6 +1369,19 @@ func extractChildResultMeta(triggerPayloadJSON string) *protocol.ChildResultMeta
 		return nil
 	}
 	return doc.ChildResult
+}
+
+func extractChildResultsMeta(triggerPayloadJSON string) []protocol.ChildResultMeta {
+	if strings.TrimSpace(triggerPayloadJSON) == "" {
+		return nil
+	}
+	var doc struct {
+		ChildResults []protocol.ChildResultMeta `json:"childResults"`
+	}
+	if err := json.Unmarshal([]byte(triggerPayloadJSON), &doc); err != nil || len(doc.ChildResults) == 0 {
+		return nil
+	}
+	return doc.ChildResults
 }
 
 func extractDelegatedOrigin(triggerPayloadJSON string) (string, string) {
@@ -1494,13 +1579,16 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	var a protocol.AttemptView
 	var adapter, trigger, triggerPayloadJSON, state string
 	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
-	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail sql.NullString
+	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail, execDisp, lateTerm sql.NullString
 	var finishedAt sql.NullInt64
 	if err := scanner.Scan(
 		&a.AttemptID, &a.TaskID, &a.ProjectID, &a.AttemptNo, &a.MachineID, &adapter,
 		&partID, &locationID, &isolation, &folderChangesJSON, &tokenUsageJSON,
 		&trigger, &triggerPayloadJSON, &worktree, &baseSHA, &outDlv,
-		&state, &compSrc, &errCode, &errDetail, &a.StartedAt, &finishedAt,
+		&state, &compSrc, &errCode, &errDetail,
+		&execDisp, &lateTerm, &a.LateCompletedAt,
+		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
+		&a.StartedAt, &finishedAt,
 	); err != nil {
 		return a, err
 	}
@@ -1528,9 +1616,10 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 		}
 	}
 	a.TriggerKind = protocol.TriggerKind(trigger)
-	a.PromptText = extractBoundedPromptText(triggerPayloadJSON)
+	a.PromptText = extractBoundedPromptTextForTrigger(a.TriggerKind, triggerPayloadJSON)
 	a.RefTasks = extractReferencedTasks(triggerPayloadJSON)
 	a.ChildResult = extractChildResultMeta(triggerPayloadJSON)
+	a.ChildResults = extractChildResultsMeta(triggerPayloadJSON)
 	a.DelegatedFromTaskID, a.DelegatedRelation = extractDelegatedOrigin(triggerPayloadJSON)
 	a.State = protocol.AttemptState(state)
 	if worktree.Valid {
@@ -1551,6 +1640,12 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	}
 	if errDetail.Valid {
 		a.ErrorDetail = errDetail.String
+	}
+	if execDisp.Valid && execDisp.String != "" {
+		a.ExecutionDisposition = protocol.AttemptExecutionDisposition(execDisp.String)
+	}
+	if lateTerm.Valid && lateTerm.String != "" {
+		a.LateTerminalState = protocol.AttemptState(lateTerm.String)
 	}
 	if finishedAt.Valid {
 		v := finishedAt.Int64
@@ -2015,7 +2110,10 @@ func loadManualImportExisting(ctx context.Context, tx *sql.Tx, taskID, attemptID
 		SELECT attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
 		       part_id, location_id, isolation, folder_changes_json, token_usage_json,
 		       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
-		       state, completion_source, error_code, error_detail, started_at, finished_at
+		       state, completion_source, error_code, error_detail,
+		       execution_disposition, late_terminal_state, late_completed_at,
+		       dispatched_at, runner_received_at, last_renewed_at, pending_outbox_at, reconciled_at,
+		       started_at, finished_at
 		FROM attempts WHERE attempt_id = ?
 	`, attemptID)
 	att, err := scanAttemptView(aRow)
@@ -2041,7 +2139,7 @@ func loadManualImportExisting(ctx context.Context, tx *sql.Tx, taskID, attemptID
 	iRow := tx.QueryRowContext(ctx, `
 		SELECT i.inbox_id, i.project_id, i.task_id, i.category, i.ref_id, i.title, i.summary,
 		       i.priority, i.state, i.created_at, i.updated_at, i.resolved_at,
-		       COALESCE(t.ready_version, 0)
+		       COALESCE(t.ready_version, 0), COALESCE(MIN(t.seen_ready_version, t.ready_version), 0)
 		FROM inbox_items i
 		LEFT JOIN tasks t ON t.task_id = i.task_id
 		WHERE i.inbox_id = ?
@@ -2178,14 +2276,18 @@ func (s *Store) CreateAnnotation(ctx context.Context, p CreateAnnotationParams) 
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var projectID, taskID string
+		var lateArrival int
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, task_id FROM deliveries WHERE delivery_id = ?
-		`, p.DeliveryID).Scan(&projectID, &taskID)
+			SELECT project_id, task_id, COALESCE(late_arrival, 0) FROM deliveries WHERE delivery_id = ?
+		`, p.DeliveryID).Scan(&projectID, &taskID, &lateArrival)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if lateArrival != 0 {
+			return fmt.Errorf("%w: late-arrival delivery %s is read-only", ErrConflict, p.DeliveryID)
 		}
 
 		if p.ClaimedProject != "" && p.ClaimedProject != projectID {
@@ -2360,17 +2462,21 @@ func (s *Store) SaveRyugiBindingsForOwner(ctx context.Context, deliveryID string
 
 		var projectID, taskID, headSHA string
 		var archivedAt sql.NullInt64
+		var lateArrival int
 		err := tx.QueryRowContext(ctx, `
-			SELECT d.project_id, d.task_id, d.head_sha, t.archived_at
+			SELECT d.project_id, d.task_id, d.head_sha, t.archived_at, COALESCE(d.late_arrival, 0)
 			FROM deliveries d
 			JOIN tasks t ON t.task_id = d.task_id
 			WHERE d.delivery_id = ?
-		`, deliveryID).Scan(&projectID, &taskID, &headSHA, &archivedAt)
+		`, deliveryID).Scan(&projectID, &taskID, &headSHA, &archivedAt, &lateArrival)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if lateArrival != 0 {
+			return fmt.Errorf("%w: late-arrival delivery %s is read-only", ErrConflict, deliveryID)
 		}
 		if expected != nil {
 			if projectID != expected.ProjectID || taskID != expected.TaskID || headSHA != expected.HeadSHA {
@@ -2475,6 +2581,7 @@ func (s *Store) ListRyugiBindings(ctx context.Context, deliveryID string, active
 		       rb.active, rb.created_at, rb.updated_at
 		FROM ryugi_bindings rb
 		JOIN tasks t ON t.task_id = rb.task_id
+		JOIN deliveries d ON d.delivery_id = rb.delivery_id
 	`
 	var clauses []string
 	var args []any
@@ -2483,7 +2590,7 @@ func (s *Store) ListRyugiBindings(ctx context.Context, deliveryID string, active
 		args = append(args, deliveryID)
 	}
 	if activeOnly {
-		clauses = append(clauses, "rb.active = 1", "t.archived_at IS NULL")
+		clauses = append(clauses, "rb.active = 1", "t.archived_at IS NULL", "COALESCE(d.late_arrival, 0) = 0")
 	}
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
@@ -2551,16 +2658,21 @@ func (s *Store) ApplyRyugiSyncBatch(
 		// is not archived so concurrent archive/delete never receives late annotations or loses receipts.
 		var bindingActive int
 		var taskArchived sql.NullInt64
+		var lateArrival int
 		if err := tx.QueryRowContext(ctx, `
-			SELECT rb.active, t.archived_at
+			SELECT rb.active, t.archived_at, COALESCE(d.late_arrival, 0)
 			FROM ryugi_bindings rb
 			JOIN tasks t ON t.task_id = rb.task_id
+			JOIN deliveries d ON d.delivery_id = rb.delivery_id
 			WHERE rb.binding_id = ?
-		`, binding.BindingID).Scan(&bindingActive, &taskArchived); err != nil {
+		`, binding.BindingID).Scan(&bindingActive, &taskArchived, &lateArrival); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("%w: ryugi binding %s", ErrNotFound, binding.BindingID)
 			}
 			return err
+		}
+		if lateArrival != 0 {
+			return fmt.Errorf("%w: delivery %s is a read-only late arrival", ErrConflict, binding.DeliveryID)
 		}
 		if bindingActive == 0 || taskArchived.Valid {
 			return fmt.Errorf("%w: ryugi binding %s is inactive or task is archived", ErrTaskArchived, binding.BindingID)

@@ -708,32 +708,7 @@ func (s *Server) collectTaskRawTurns(ctx context.Context, taskID string, minAtte
 }
 
 func (s *Server) collectAttemptAssistantText(ctx context.Context, attemptID string) (string, error) {
-	const rawPageSize = 500
-	var sb strings.Builder
-	var afterSeq int64
-	for {
-		page, err := s.store.ListAttemptRawEventsByKinds(ctx, attemptID, []protocol.EventKind{protocol.EventACPMessageBatch}, afterSeq, rawPageSize)
-		if err != nil {
-			return "", err
-		}
-		if len(page) == 0 {
-			break
-		}
-		progressed := false
-		for _, ev := range page {
-			if ev.Seq > afterSeq {
-				afterSeq = ev.Seq
-				progressed = true
-			}
-			if txt, ok := ev.Payload["text"].(string); ok && txt != "" {
-				sb.WriteString(txt)
-			}
-		}
-		if len(page) < rawPageSize || !progressed {
-			break
-		}
-	}
-	return strings.TrimSpace(sb.String()), nil
+	return s.store.GetAttemptFullAssistantReply(ctx, attemptID)
 }
 
 func isTerminalAttemptStateHub(st protocol.AttemptState) bool {

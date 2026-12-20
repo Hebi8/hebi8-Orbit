@@ -1,12 +1,12 @@
 import { create } from 'zustand';
 import type { DesktopUpdatePendingState } from '../pages/settings/settingsHelpers';
-import type { AgentAuthSessionView, IDEScheme, ReleaseInfo } from '../generated/protocol';
+import type { AgentAuthSessionView, BootstrapResponse, IDEScheme, ReleaseInfo } from '../generated/protocol';
 import {
-  mergeSeenTaskWatermark,
+  createSeenSyncClient,
+  parsePendingSeenTaskKey,
   parseSeenTaskKey,
   parseSeenTaskRecord,
-  persistMergedSeenTasks,
-  readSeenTasksFromStorage,
+  type SeenSyncWireEntry,
   type SeenTaskEntry,
 } from '../lib/seenStorage';
 import { agentAuthSessionKey, mergeAgentAuthSession } from '../lib/v41';
@@ -171,6 +171,9 @@ interface WorkbenchState {
   rememberPrompt: (key: string, body: string) => void;
   markTaskSeen: (taskId: string, watermark: number) => void;
   markTasksSeen: (entries: ReadonlyArray<SeenTaskEntry>) => void;
+  ingestRemoteSeenTasks: (entries: ReadonlyArray<SeenTaskEntry> | Readonly<Record<string, number>>) => void;
+  reconcileConfirmedBootstrapSeen: (boot: Pick<BootstrapResponse, 'workspaceName' | 'setup' | 'seenTasks' | 'activeTasks' | 'openInboxItems'>) => Promise<void>;
+  flushPendingSeenSync: () => Promise<boolean>;
   syncSeenTaskFromStorage: (taskId: string, watermark: number) => void;
   toggleAnnotationSelected: (taskId: string, annotationId: string, selected: boolean) => void;
   clearDeselectedAnnotations: (taskId: string) => void;
@@ -179,6 +182,24 @@ interface WorkbenchState {
 }
 
 let toastSeq = 0;
+let seenSyncTransport: ((entries: SeenSyncWireEntry[]) => Promise<Record<string, number>>) | undefined;
+
+export function registerSeenSyncTransport(
+  fn: (entries: SeenSyncWireEntry[]) => Promise<Record<string, number>>,
+) {
+  seenSyncTransport = fn;
+}
+
+const seenSyncClient = createSeenSyncClient({
+  getStorage: getBrowserLocalStorage,
+  sendToHub: async (entries) => {
+    if (!seenSyncTransport) throw new Error('seen sync transport not ready');
+    return seenSyncTransport(entries);
+  },
+  onChange: (nextSeen) => {
+    useWorkbenchStore.setState({ seenTasks: nextSeen });
+  },
+});
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   pendingAutoDesktopUpdate: null,
@@ -213,7 +234,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   expandedParents: readJSON<Record<string, boolean>>('orbit.expandedParents', {}),
   failoverBannerDismissedKey: null,
   promptCache: readJSON<Record<string, string>>(PROMPT_CACHE_KEY, {}),
-  seenTasks: readSeenTasksFromStorage(getBrowserLocalStorage()),
+  seenTasks: seenSyncClient.getSeenTasks(),
   deselectedAnnotations: {},
   toast: null,
 
@@ -262,7 +283,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((s) => ({ reviewRatios: { ...s.reviewRatios, [tab]: clamped } }));
   },
   setReviewSessionHidden: (hidden) => set({ reviewSessionHidden: hidden }),
-  setWSStatus: (wsStatus) => set({ wsStatus }),
+  setWSStatus: (wsStatus) => {
+    set({ wsStatus });
+    if (wsStatus === 'live') {
+      void seenSyncClient.flushPending();
+    }
+  },
   bumpWSReconnectSeq: () => set((s) => ({ wsReconnectSeq: s.wsReconnectSeq + 1 })),
   setLastSeq: (lastSeq) => set({ lastSeq }),
   applyAgentAuthSession: (session) =>
@@ -353,15 +379,29 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   markTasksSeen: (entries) => {
     if (!entries || entries.length === 0) return;
-    const { nextMem } = persistMergedSeenTasks(getBrowserLocalStorage(), get().seenTasks, entries);
-    if (nextMem) {
-      set({ seenTasks: nextMem });
+    const next = seenSyncClient.markLocalSeen(entries);
+    if (next !== get().seenTasks) {
+      set({ seenTasks: next });
     }
   },
+  ingestRemoteSeenTasks: (entries) => {
+    const next = seenSyncClient.ingestRemoteSeen(entries);
+    if (next !== get().seenTasks) {
+      set({ seenTasks: next });
+    }
+  },
+  reconcileConfirmedBootstrapSeen: async (boot) => {
+    const scope = boot.setup?.discoveryId || boot.workspaceName || 'default';
+    const next = await seenSyncClient.reconcileBootstrap(scope, boot);
+    if (next !== get().seenTasks) {
+      set({ seenTasks: next });
+    }
+  },
+  flushPendingSeenSync: () => seenSyncClient.flushPending(),
   syncSeenTaskFromStorage: (taskId, watermark) => {
-    const merged = mergeSeenTaskWatermark(get().seenTasks, taskId, watermark);
-    if (merged) {
-      set({ seenTasks: merged });
+    const next = seenSyncClient.ingestStorageObservation(taskId, watermark);
+    if (next !== get().seenTasks) {
+      set({ seenTasks: next });
     }
   },
   toggleAnnotationSelected: (taskId, annotationId, selected) =>
@@ -402,6 +442,9 @@ export function useResting() {
 }
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('online', () => {
+    void useWorkbenchStore.getState().flushPendingSeenSync();
+  });
   window.addEventListener('storage', (e: StorageEvent) => {
     if (e.key === workspaceKey('orbit.curfewCutoff')) {
       const curfewCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);
@@ -409,7 +452,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       return;
     }
     if (isPreview) return;
-    const taskId = parseSeenTaskKey(e.key);
+    const taskId = parseSeenTaskKey(e.key) ?? parsePendingSeenTaskKey(e.key);
     if (!taskId || e.newValue === null) return;
     const rec = parseSeenTaskRecord(e.newValue);
     if (rec) {

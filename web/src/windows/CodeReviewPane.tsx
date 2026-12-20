@@ -110,7 +110,7 @@ export function CodeReviewPane({
   headerEnd?: ReactNode;
 }) {
   const qc = useQueryClient();
-  const resting = useResting() || displayOnly;
+  const baseResting = useResting() || displayOnly;
   const theme = useWorkbenchStore((s) => s.theme);
   const [file, setFile] = useState('');
   const [viewType, setViewType] = useState<ViewType>('unified');
@@ -133,14 +133,21 @@ export function CodeReviewPane({
     setRailPopOpen(false);
   }, [deliveryId]);
 
-  const versions = (tl?.deliveries ?? []).filter((d) => CODE_KINDS.has(d.kind));
+  const allCodeVersions = (tl?.deliveries ?? []).filter((d) => CODE_KINDS.has(d.kind));
+  const formalVersions = allCodeVersions.filter((d) => !d.lateArrival);
+  const explicitMatch = allCodeVersions.find((v) => v.deliveryId === deliveryId);
   const effectiveDeliveryId =
-    versions.some((v) => v.deliveryId === deliveryId)
+    explicitMatch
       ? deliveryId
-      : versions[versions.length - 1]?.deliveryId ?? deliveryId;
+      : formalVersions[formalVersions.length - 1]?.deliveryId ?? deliveryId;
+  const versions = explicitMatch?.lateArrival
+    ? [...formalVersions, explicitMatch]
+    : formalVersions;
 
   const dq = useDelivery(effectiveDeliveryId);
   const detail = dq.data;
+  const isLateDelivery = !!detail?.delivery.lateArrival || !!explicitMatch?.lateArrival;
+  const resting = baseResting || isLateDelivery;
   const files = detail?.diffFiles ?? [];
   const activeFile = (file && files.some((f) => f.path === file) ? file : files[0]?.path) || '';
   const isNarrow = typeof window !== 'undefined' && window.innerWidth < 768;
@@ -274,7 +281,7 @@ export function CodeReviewPane({
   }, [parsed]);
 
   const openComposer = (change: ChangeData, clicked: 'old' | 'new', extendRange: boolean, quote?: string) => {
-    if (!parsed || !detail) return;
+    if (resting || !parsed || !detail) return;
     const oldLn = computeOldLineNumber(change);
     const newLn = computeNewLineNumber(change);
     let side = clicked;
@@ -662,18 +669,20 @@ export function CodeReviewPane({
               className={`btn-checkpoint ${isCheckpointed ? 'is-checked' : ''} ${isCheckpointLocked || isReviewUnavailable ? 'is-locked' : ''}`}
               disabled={resting || checkpointBusy || isCheckpointLocked || isReviewUnavailable}
               title={
-                detail?.reviewState === 'dismissed'
-                  ? '该交付审阅已关闭（任务已归档或已忽略）'
-                  : !detail?.reviewState
-                    ? '当前交付无可审阅状态'
-                    : canUndoCheckpoint
-                      ? '已标记 Checkpoint（发送消息前再次点击可撤销）'
-                      : isCheckpointLocked
-                        ? '已发送新消息，该 Checkpoint 已确认锁定不可撤销'
-                        : '确认无误并记为 Checkpoint（发送消息前可再次点击撤销）'
+                isLateDelivery
+                  ? '迟到交付仅供只读查看'
+                  : detail?.reviewState === 'dismissed'
+                    ? '该交付审阅已关闭（任务已归档或已忽略）'
+                    : !detail?.reviewState
+                      ? '当前交付无可审阅状态'
+                      : canUndoCheckpoint
+                        ? '已标记 Checkpoint（发送消息前再次点击可撤销）'
+                        : isCheckpointLocked
+                          ? '已发送新消息，该 Checkpoint 已确认锁定不可撤销'
+                          : '确认无误并记为 Checkpoint（发送消息前可再次点击撤销）'
               }
               onClick={() => {
-                if (isReviewUnavailable) return;
+                if (isReviewUnavailable || resting) return;
                 if (canUndoCheckpoint) undoCheckpoint.mutate();
                 else if (!isCheckpointed) checkpoint.mutate();
               }}

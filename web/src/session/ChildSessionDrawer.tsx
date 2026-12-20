@@ -12,7 +12,7 @@ import { collectSessionArtifacts } from '../lib/artifacts';
 import {
   childSessionMark,
   cleanMachineName,
-  effectiveReadyWatermark,
+  renderedTimelineWatermark,
   indexInboxByTask,
   taskTitle,
   type SeenTaskMap,
@@ -221,6 +221,7 @@ export function ChildSessionDrawer({
   onClose: () => void;
 }) {
   const openReview = useWorkbenchStore((s) => s.openReview);
+  const reviewCovered = useWorkbenchStore((s) => s.review !== null);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const markTaskSeen = useWorkbenchStore((s) => s.markTaskSeen);
   const tlq = useTimeline(childTaskId);
@@ -251,14 +252,11 @@ export function ChildSessionDrawer({
   const isMismatchedParent = !!childTl && childTl.task.parentTaskId !== parentTaskId;
   const childReadyWatermark =
     childTaskId && !tlq.isPlaceholderData && !isMismatchedParent && childTask
-      ? effectiveReadyWatermark(
-          { readyVersion: Math.max(childTask?.readyVersion ?? 0, childSummary?.readyVersion ?? 0) },
-          inboxByTask.get(childTaskId),
-        )
+      ? renderedTimelineWatermark(childTask)
       : 0;
 
   useEffect(() => {
-    if (!childTaskId || childReadyWatermark <= 0) return;
+    if (!childTaskId || childReadyWatermark <= 0 || reviewCovered) return;
     const markVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       markTaskSeen(childTaskId, childReadyWatermark);
@@ -266,7 +264,7 @@ export function ChildSessionDrawer({
     markVisible();
     document.addEventListener('visibilitychange', markVisible);
     return () => document.removeEventListener('visibilitychange', markVisible);
-  }, [childTaskId, childReadyWatermark, markTaskSeen]);
+  }, [childTaskId, childReadyWatermark, reviewCovered, markTaskSeen]);
 
   const childArtifacts = useMemo(() => collectSessionArtifacts(childTl), [childTl]);
   const nativeMachineId = nativeMember?.machineId || parentMachineId;
@@ -343,12 +341,12 @@ export function ChildSessionDrawer({
 
   const task = childTl?.task ?? childSummary ?? cachedTaskSummary(qc, childTaskId, boot);
   const formalDeliveries = (childTl?.deliveries ?? []).filter((d) => !d.lateArrival);
-  const codeDeliveries = (childTl?.deliveries ?? []).filter((d) => CODE_KINDS.has(d.kind));
-  const formalCodeDeliveries = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind) && d.manifest.filesChanged > 0);
+  const formalCodeAll = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind));
+  const formalCodeDeliveries = formalCodeAll.filter((d) => d.manifest.filesChanged > 0);
   const latestCode =
     formalCodeDeliveries.find((d) => d.deliveryId === task?.latestDeliveryId) ??
     formalCodeDeliveries[formalCodeDeliveries.length - 1] ??
-    codeDeliveries[codeDeliveries.length - 1];
+    formalCodeAll[formalCodeAll.length - 1];
 
   const openApprovals =
     childTl?.approvals.filter((a) => a.state === 'pending').length ?? (task && 'openApprovalCount' in task ? task.openApprovalCount : 0);

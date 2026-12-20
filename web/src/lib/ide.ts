@@ -450,6 +450,7 @@ export function resolveSessionFileContext(params: {
   } = params;
 
   const explicitDelivery = deliveryId ? deliveries.find((d) => d.deliveryId === deliveryId) : undefined;
+  const formalDeliveries = deliveries.filter((d) => !d.lateArrival);
   const effectiveAttempt =
     attempt ??
     (explicitDelivery
@@ -460,11 +461,11 @@ export function resolveSessionFileContext(params: {
   const matchedDelivery =
     explicitDelivery ??
     (effectiveAttempt?.outputDeliveryId
-      ? deliveries.find((d) => d.deliveryId === effectiveAttempt.outputDeliveryId)
+      ? formalDeliveries.find((d) => d.deliveryId === effectiveAttempt.outputDeliveryId)
       : undefined) ??
-    (task?.latestDeliveryId ? deliveries.find((d) => d.deliveryId === task.latestDeliveryId) : undefined) ??
-    [...deliveries].reverse().find((d) => !!d.manifest?.worktreePath) ??
-    deliveries[deliveries.length - 1];
+    (task?.latestDeliveryId ? formalDeliveries.find((d) => d.deliveryId === task.latestDeliveryId) : undefined) ??
+    [...formalDeliveries].reverse().find((d) => !!d.manifest?.worktreePath) ??
+    formalDeliveries[formalDeliveries.length - 1];
 
   const matchedPart = effectiveAttempt?.partId
     ? project?.parts?.find((p) => p.partId === effectiveAttempt.partId)

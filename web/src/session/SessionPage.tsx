@@ -16,7 +16,7 @@ import {
   artifactShortLabel,
   childSessionMark,
   collectParentSeenEntries,
-  effectiveReadyWatermark,
+  renderedTimelineWatermark,
   indexInboxByTask,
   isVirtualProject,
   memberStateLabel,
@@ -152,6 +152,7 @@ export function SessionPage({
   const setProjectExpanded = useWorkbenchStore((s) => s.setProjectExpanded);
   const ensureParentExpanded = useWorkbenchStore((s) => s.ensureParentExpanded);
   const openReview = useWorkbenchStore((s) => s.openReview);
+  const reviewCovered = useWorkbenchStore((s) => s.review !== null);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const markTasksSeen = useWorkbenchStore((s) => s.markTasksSeen);
 
@@ -393,20 +394,21 @@ export function SessionPage({
     };
   }, [artMenuOpen, moreMenuOpen]);
 
+  const renderedTlTask = !tlq.isPlaceholderData ? tl?.task : undefined;
   const seenEntries = useMemo(() => {
-    if (!task || tlq.isPlaceholderData) return [];
+    if (!renderedTlTask) return [];
     if (isChildSession) {
-      const wm = effectiveReadyWatermark(task, inboxByTask.get(task.taskId));
-      return wm > 0 ? [{ taskId: task.taskId, watermark: wm }] : [];
+      const wm = renderedTimelineWatermark(renderedTlTask);
+      return wm > 0 ? [{ taskId: renderedTlTask.taskId, watermark: wm }] : [];
     }
     const byId = new Map<
       string,
       {
         taskId: string;
-        state: typeof task.state;
+        state: typeof renderedTlTask.state;
         readyVersion: number;
         openApprovalCount?: number;
-        activeAttemptState?: typeof task.activeAttemptState;
+        activeAttemptState?: typeof renderedTlTask.activeAttemptState;
       }
     >();
     if (!isPA) {
@@ -414,13 +416,13 @@ export function SessionPage({
         byId.set(c.taskId, c);
       }
       for (const t of boot.activeTasks) {
-        if (t.parentTaskId === task.taskId && !byId.has(t.taskId)) {
+        if (t.parentTaskId === renderedTlTask.taskId && !byId.has(t.taskId)) {
           byId.set(t.taskId, t);
         }
       }
     }
-    return collectParentSeenEntries(task, [...byId.values()], inboxByTask);
-  }, [task, tlq.isPlaceholderData, isChildSession, isPA, childrenList, boot.activeTasks, inboxByTask]);
+    return collectParentSeenEntries(renderedTlTask, [...byId.values()], inboxByTask);
+  }, [renderedTlTask, isChildSession, isPA, childrenList, boot.activeTasks, inboxByTask]);
 
   const seenSyncSig = useMemo(
     () => seenEntries.map((e) => `${e.taskId}:${e.watermark}`).join(','),
@@ -430,7 +432,7 @@ export function SessionPage({
   seenEntriesRef.current = seenEntries;
 
   useEffect(() => {
-    if (!seenSyncSig) return;
+    if (!seenSyncSig || reviewCovered) return;
     const markVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       markTasksSeen(seenEntriesRef.current);
@@ -438,7 +440,7 @@ export function SessionPage({
     markVisible();
     document.addEventListener('visibilitychange', markVisible);
     return () => document.removeEventListener('visibilitychange', markVisible);
-  }, [seenSyncSig, markTasksSeen]);
+  }, [seenSyncSig, reviewCovered, markTasksSeen]);
 
   const invalidateAfterTaskMut = (pid?: string) => {
     void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
@@ -567,12 +569,12 @@ export function SessionPage({
   };
 
   const formalDeliveries = tl.deliveries.filter((d) => !d.lateArrival);
-  const codeDeliveries = tl.deliveries.filter((d) => CODE_KINDS.has(d.kind));
-  const formalCodeDeliveries = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind) && d.manifest.filesChanged > 0);
+  const formalCodeAll = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind));
+  const formalCodeDeliveries = formalCodeAll.filter((d) => d.manifest.filesChanged > 0);
   const latestCode =
     formalCodeDeliveries.find((d) => d.deliveryId === task.latestDeliveryId) ??
     formalCodeDeliveries[formalCodeDeliveries.length - 1] ??
-    codeDeliveries[codeDeliveries.length - 1];
+    formalCodeAll[formalCodeAll.length - 1];
 
   const mark = sessionMark(task, inboxByTask.get(task.taskId) ?? [], seenTasks);
   const lastAttempt = tl.attempts[tl.attempts.length - 1];

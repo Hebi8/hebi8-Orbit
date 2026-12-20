@@ -1055,17 +1055,27 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		return false
 	}
-	// B10 + Wave 3: Atomically bind runner_instance_id AND persist hebi8InboxShownSeqs + dispatchedDecisionSeq
-	// to SQLite INSIDE the serialized runner write pump right BEFORE writing attempt.dispatch to the wire.
-	if _, err := s.runners.DispatchAttemptWithHook(att.MachineID, frame, func(activeInstID string) error {
-		bound, err := s.store.TryBindAttemptDispatchedWithMeta(ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq)
+	// B10 + Wave 3 + Wave 3C-1: Atomically bind runner_instance_id, record dispatched_at, refresh lease_expires_at,
+	// and stamp authoritative ServerTime/DispatchedAt/LeaseExpiresAt onto AttemptDispatchFrame inside the write pump.
+	if _, err := s.runners.DispatchAttemptWithLeaseHook(att.MachineID, frame, func(activeInstID string, wireFrame *protocol.AttemptDispatchFrame) error {
+		dispNow := time.Now().UnixMilli()
+		bound, finalLeaseExp, err := s.store.TryBindAttemptDispatchedWithLease(
+			ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq, dispNow, s.leaseTTL.Milliseconds(),
+		)
 		if err != nil {
 			return err
 		}
 		if !bound {
-			return fmt.Errorf("attempt %s already cancelled or bound", att.AttemptID)
+			return fmt.Errorf("attempt %s already cancelled, expired, or bound", att.AttemptID)
 		}
+		wireFrame.ServerTime = dispNow
+		wireFrame.DispatchedAt = dispNow
+		wireFrame.LeaseExpiresAt = finalLeaseExp
 		return nil
+	}, func(failedInstID string, failedFrame protocol.AttemptDispatchFrame) {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer rbCancel()
+		_, _ = s.store.RollbackDispatchedAttemptLease(rbCtx, att.AttemptID, failedInstID, failedFrame.DispatchedAt)
 	}); err != nil {
 		return false
 	}
@@ -1309,6 +1319,9 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 				return
 			}
 			defer s.writeGate.RUnlock()
+			if s.bus != nil {
+				s.bus.RetryStartAndFlushSyncs(ctx)
+			}
 			now := time.Now().UnixMilli()
 			if _, events, err := s.store.ScanExpiredAttempts(ctx, now); err == nil && len(events) > 0 {
 				s.broker.Broadcast(events...)

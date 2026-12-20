@@ -568,6 +568,36 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "attempts", "dispatched_decision_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "seen_ready_version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "child_parent_notifications", "receipt_batch_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "dispatched_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "runner_received_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "last_renewed_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "pending_outbox_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "reconciled_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "execution_disposition", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "late_terminal_state", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "late_completed_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "peak_usage_session_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
@@ -676,18 +706,19 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 				parent_task_id   TEXT NOT NULL REFERENCES tasks(task_id),
 				child_state      TEXT NOT NULL,
 				status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'skipped')),
-				retry_count      INTEGER NOT NULL DEFAULT 0,
-				next_retry_at    INTEGER NOT NULL DEFAULT 0,
-				last_error       TEXT,
-				created_at       INTEGER NOT NULL,
-				delivered_at     INTEGER
+				retry_count       INTEGER NOT NULL DEFAULT 0,
+				next_retry_at     INTEGER NOT NULL DEFAULT 0,
+				last_error        TEXT,
+				receipt_batch_key TEXT NOT NULL DEFAULT '',
+				created_at        INTEGER NOT NULL,
+				delivered_at      INTEGER
 			);
 			INSERT INTO child_parent_notifications_w3_rebuild (
 				notif_seq, child_attempt_id, child_task_id, parent_task_id, child_state,
-				status, retry_count, next_retry_at, last_error, created_at, delivered_at
+				status, retry_count, next_retry_at, last_error, receipt_batch_key, created_at, delivered_at
 			)
 			SELECT notif_seq, child_attempt_id, child_task_id, parent_task_id, child_state,
-			       status, retry_count, next_retry_at, last_error, created_at, delivered_at
+			       status, retry_count, next_retry_at, last_error, COALESCE(receipt_batch_key, ''), created_at, delivered_at
 			FROM child_parent_notifications;
 			DROP TABLE child_parent_notifications;
 			ALTER TABLE child_parent_notifications_w3_rebuild RENAME TO child_parent_notifications;

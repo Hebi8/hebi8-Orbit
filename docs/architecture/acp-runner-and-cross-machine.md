@@ -30,7 +30,7 @@ stateDiagram-v2
     swarm_monitoring --> waiting_approval : unsolicited 唤醒期间收到 request_permission（记住 resume_state=swarm_monitoring）
     waiting_approval --> running : 全部挂起审批已回写且 resume_state=running
     waiting_approval --> swarm_monitoring : 全部挂起审批已回写且 resume_state=swarm_monitoring
-    waiting_approval --> expired : 决定尚未发出前超时或 Runner 重启（确定未执行，可安全重跑）
+    waiting_approval --> expired : 决定尚未发出前该工具未放行（该工具本身未执行；整轮按已确认未开工 / 可能已执行区分，提示先核对现场）
     waiting_approval --> needs_verification : 批准发出后回执前 Runner 崩溃（工具可能已执行，禁止标安全重跑）
 
     running --> swarm_monitoring : session/prompt 返 end_turn，但检测到未闭环原生 swarm/subagent

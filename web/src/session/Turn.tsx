@@ -14,7 +14,9 @@ import {
 import type {
   AttemptView,
   BoardMemberCursor,
+  ChildResultMeta,
   ChildTaskView,
+  DeliveryView,
   InboxItemView,
   MachineView,
   ProjectView,
@@ -75,6 +77,26 @@ function extractOneLineGist(md: string): string {
     .map((l) => l.replace(/^[#>*\-\d.\s]+/, '').replace(/[`*_~]/g, '').trim())
     .find((l) => l.length > 0);
   return line ?? '';
+}
+
+function stripChildReceiptLinesFromMixedWakeup(raw: string): string {
+  if (!raw) return '';
+  const lines = raw.split('\n');
+  const kept: string[] = [];
+  let inBarrierBlock = false;
+  for (const line of lines) {
+    if (/^- \[(子会话回执|并行子会话批次回执)/.test(line)) {
+      inBarrierBlock = line.startsWith('- [并行子会话批次回执');
+      continue;
+    }
+    if (inBarrierBlock && /^  · /.test(line)) {
+      continue;
+    }
+    inBarrierBlock = false;
+    kept.push(line);
+  }
+  const joined = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return joined || raw;
 }
 
 function stripSystemWakeupBoilerplate(raw?: string): string {
@@ -209,9 +231,10 @@ function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; t
  * Default collapsed with 1-line summary; expands clean formatted Markdown via `<Md />` (never raw `<pre>`).
  * Drops verbose boilerplate labels ("来自子会话" / "同级会话通信" / "已回传摘要").
  */
-function InboundCommRail({
+export function InboundCommRail({
   title,
   bodyMd,
+  previewText,
   time,
   isFailed = false,
   insertions = 0,
@@ -222,6 +245,7 @@ function InboundCommRail({
 }: {
   title: string;
   bodyMd: string;
+  previewText?: string;
   time?: string;
   isFailed?: boolean;
   insertions?: number;
@@ -230,7 +254,7 @@ function InboundCommRail({
   openLinkLabel?: string;
   onOpenTarget?: (taskId: string) => void;
 }) {
-  const gist = extractOneLineGist(bodyMd);
+  const gist = extractOneLineGist(previewText?.trim() || bodyMd);
   const hasDiff = insertions > 0 || deletions > 0;
 
   return (
@@ -492,11 +516,15 @@ export const Turn = memo(function Turn({
   const inlineImages = delivery ? deliveryInlineImages(delivery) : [];
   const artifacts = delivery ? deliveryReusableArtifacts(delivery, tl.annotations) : [];
   const hasCodeDiff = !!delivery && CODE_KINDS.has(delivery.kind) && delivery.manifest.filesChanged > 0;
-  const isChildResult = attempt.triggerKind === 'child_result' || !!attempt.childResult;
+  const isPureChildResultTurn = attempt.triggerKind === 'child_result';
+  const isChildResult =
+    isPureChildResultTurn ||
+    !!attempt.childResult ||
+    Boolean(attempt.childResults && attempt.childResults.length > 0);
 
   // Detect inbound delegated sibling/parent followup directly from AttemptView projection (with event fallback).
   const delegatedInbound = useMemo(() => {
-    if (isChildResult) return null;
+    if (isPureChildResultTurn) return null;
     let fromId = attempt.delegatedFromTaskId ?? '';
     let relation = attempt.delegatedRelation ?? '';
     if (!fromId) {
@@ -523,7 +551,7 @@ export const Turn = memo(function Turn({
       fromId;
     return { fromId, relation, senderTitle };
   }, [
-    isChildResult,
+    isPureChildResultTurn,
     attempt.delegatedFromTaskId,
     attempt.delegatedRelation,
     tl.events,
@@ -699,13 +727,67 @@ export const Turn = memo(function Turn({
     return cards;
   }, [isPA, projects, machines, allTasks, tl.task.taskId, segs, inboxByTask, seenTasks, dispatchedChildren]);
 
-  const childResultMd = useMemo(() => {
-    if (!isChildResult) return '';
-    const cr = attempt.childResult;
+  const turnChildResults = useMemo(() => {
+    if (isPA) return [];
+    if (attempt.childResults && attempt.childResults.length > 0) return attempt.childResults;
+    if (attempt.childResult) return [attempt.childResult];
+    return [];
+  }, [isPA, attempt.childResults, attempt.childResult]);
+  const hasChildResults = turnChildResults.length > 0;
+
+  const receiptBodyByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!hasChildResults && !isChildResult) return map;
+    for (const ev of tl.events) {
+      if (ev.kind !== 'task.child_receipt') continue;
+      const p = (ev.payload ?? {}) as {
+        msgId?: string;
+        childAttemptId?: string;
+        body?: string;
+        bodiesByAttemptId?: Record<string, string>;
+        bodiesByChildTaskId?: Record<string, string>;
+        childResults?: ChildResultMeta[];
+      };
+      const body = typeof p.body === 'string' ? p.body.trim() : '';
+      const msgId = typeof p.msgId === 'string' ? p.msgId : '';
+      if (p.bodiesByAttemptId && typeof p.bodiesByAttemptId === 'object') {
+        for (const [aid, b] of Object.entries(p.bodiesByAttemptId)) {
+          if (aid && typeof b === 'string' && b.trim()) map.set(`att:${aid}`, b.trim());
+        }
+      }
+      if (p.bodiesByChildTaskId && typeof p.bodiesByChildTaskId === 'object') {
+        for (const [cid, b] of Object.entries(p.bodiesByChildTaskId)) {
+          if (cid && typeof b === 'string' && b.trim()) {
+            if (msgId) map.set(`msgTask:${msgId}:${cid}`, b.trim());
+          }
+        }
+      }
+      if (body) {
+        if (typeof p.childAttemptId === 'string' && p.childAttemptId && !map.has(`att:${p.childAttemptId}`)) {
+          map.set(`att:${p.childAttemptId}`, body);
+        }
+        if (msgId && (!Array.isArray(p.childResults) || p.childResults.length <= 1) && !map.has(`msg:${msgId}`)) {
+          map.set(`msg:${msgId}`, body);
+        }
+      }
+    }
+    return map;
+  }, [hasChildResults, isChildResult, tl.events]);
+
+  const resolveChildResultBody = (cr?: typeof attempt.childResult) => {
+    if (cr?.childAttemptId && receiptBodyByKey.has(`att:${cr.childAttemptId}`)) {
+      return receiptBodyByKey.get(`att:${cr.childAttemptId}`)!;
+    }
+    if (cr?.msgId && cr?.childTaskId && receiptBodyByKey.has(`msgTask:${cr.msgId}:${cr.childTaskId}`)) {
+      return receiptBodyByKey.get(`msgTask:${cr.msgId}:${cr.childTaskId}`)!;
+    }
+    if (cr?.msgId && receiptBodyByKey.has(`msg:${cr.msgId}`)) {
+      return receiptBodyByKey.get(`msg:${cr.msgId}`)!;
+    }
     if (cr?.summary?.trim()) return cr.summary.trim();
     if (cr?.errorDetail?.trim()) return cr.errorDetail.trim();
-    return stripSystemWakeupBoilerplate(attempt.promptText ?? '');
-  }, [isChildResult, attempt.childResult, attempt.promptText]);
+    return isPureChildResultTurn ? stripSystemWakeupBoilerplate(attempt.promptText ?? '') : '';
+  };
 
   const parentLinkCtx = useContext(MdLinkContext);
   const turnProject = useMemo(
@@ -734,28 +816,7 @@ export const Turn = memo(function Turn({
     turnMachineDiffers,
   );
 
-  const childResultCtx = useMemo(() => {
-    if (!isChildResult) return null;
-    const childTaskId = attempt.childResult?.childTaskId;
-    const childDeliveryId = attempt.childResult?.deliveryId;
-    const childDelivery =
-      childDeliveryId && childTaskId
-        ? tl.deliveries.find((d) => d.deliveryId === childDeliveryId && d.taskId === childTaskId)
-        : undefined;
-    const pool = childrenList ?? tl.children ?? [];
-    const matchedChild = childTaskId ? pool.find((c) => c.taskId === childTaskId) : undefined;
-    const machineId = childDelivery?.sourceMachineId || matchedChild?.machineId || turnMachineId;
-    const rawChildWorktree = childDelivery?.manifest?.worktreePath?.trim() ?? '';
-    const worktreePath =
-      rawChildWorktree.startsWith('/') || rawChildWorktree.startsWith('~/') ? rawChildWorktree : undefined;
-    return { machineId, worktreePath };
-  }, [isChildResult, attempt.childResult?.childTaskId, attempt.childResult?.deliveryId, tl.deliveries, childrenList, tl.children, turnMachineId]);
-  const childResultMachineDiffers = !!childResultCtx?.machineId && childResultCtx.machineId !== turnMachineId;
-  const childResultRecommendedSsh = useMdLinkRecommendedSshHost(
-    childResultCtx?.machineId,
-    machines ?? parentLinkCtx.machines,
-    childResultMachineDiffers,
-  );
+  const childPool = childrenList ?? tl.children ?? [];
 
   const delegatedSenderCtx = useMemo(() => {
     if (!delegatedInbound) return null;
@@ -772,31 +833,33 @@ export const Turn = memo(function Turn({
 
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
 
+  const showNonReceiptPrompt = isPA || !isPureChildResultTurn;
+  const effectivePromptText =
+    !isPA && hasChildResults && !isPureChildResultTurn
+      ? stripChildReceiptLinesFromMixedWakeup(prompt.text)
+      : prompt.text;
+
   const turnContent = (
     <div className="turn" id={`turn-${attempt.attemptId}`} data-turn={index} data-attempt-id={attempt.attemptId}>
-      {!isPA && isChildResult ? (
-        <MdLinkProvider
-          machineId={childResultCtx?.machineId}
-          worktreePath={childResultCtx?.worktreePath}
-          recommendedSshHost={childResultMachineDiffers ? childResultRecommendedSsh : effectiveTurnSsh}
-        >
-          <InboundCommRail
-            title={attempt.childResult?.childTitle || attempt.childResult?.childTaskId || '子会话'}
-            bodyMd={childResultMd}
+      {!isPA && (hasChildResults || isChildResult) && (
+        (turnChildResults.length > 0 ? turnChildResults : [attempt.childResult]).map((cr, rIdx) => (
+          <ChildReceiptCommRail
+            key={cr?.childAttemptId || `${cr?.msgId || attempt.attemptId}:${rIdx}`}
+            cr={cr}
+            bodyMd={resolveChildResultBody(cr)}
+            previewText={cr?.summary?.trim() || cr?.errorDetail?.trim() || undefined}
             time={hhmm(attempt.startedAt)}
-            isFailed={
-              attempt.childResult?.childState === 'failed' ||
-              attempt.childResult?.childState === 'expired' ||
-              attempt.childResult?.childState === 'cancelled'
-            }
-            insertions={attempt.childResult?.insertions ?? 0}
-            deletions={attempt.childResult?.deletions ?? 0}
-            targetTaskId={attempt.childResult?.childTaskId}
-            openLinkLabel={onOpenChild ? '分屏查看' : '打开会话'}
-            onOpenTarget={onOpenChild}
+            deliveries={tl.deliveries}
+            childrenPool={childPool}
+            fallbackMachineId={turnMachineId}
+            fallbackWorktreePath={turnWorktreePath}
+            fallbackSshHost={effectiveTurnSsh}
+            machines={machines ?? parentLinkCtx.machines}
+            onOpenChild={onOpenChild}
           />
-        </MdLinkProvider>
-      ) : !isPA && delegatedInbound ? (
+        ))
+      )}
+      {showNonReceiptPrompt && (!isPA && delegatedInbound ? (
         <MdLinkProvider
           machineId={delegatedSenderCtx?.machineId}
           worktreePath={undefined}
@@ -804,7 +867,11 @@ export const Turn = memo(function Turn({
         >
           <InboundCommRail
             title={delegatedInbound.senderTitle}
-            bodyMd={stripSystemWakeupBoilerplate(prompt.text || attempt.promptText || '')}
+            bodyMd={stripSystemWakeupBoilerplate(
+              (!isPA && hasChildResults && !isPureChildResultTurn
+                ? stripChildReceiptLinesFromMixedWakeup(prompt.text || attempt.promptText || '')
+                : prompt.text || attempt.promptText || ''),
+            )}
             time={hhmm(attempt.startedAt)}
             targetTaskId={delegatedInbound.fromId}
             openLinkLabel={delegatedInbound.relation === 'sibling' && onOpenChild ? '切换查看' : '打开会话'}
@@ -832,7 +899,7 @@ export const Turn = memo(function Turn({
               ))}
             </div>
           )}
-          <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>{prompt.text}</div>
+          <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>{effectivePromptText}</div>
           {prompt.detail.length > 0 && (
             <div className="udetail">
               {prompt.detail.slice(0, 8).map((d, i) => (
@@ -845,7 +912,7 @@ export const Turn = memo(function Turn({
           )}
           <div className="umeta hover-meta">{hhmm(attempt.startedAt)}</div>
         </div>
-      )}
+      ))}
 
       {attempt.state === 'waiting_resource' && (
         <div className="it nt">
@@ -1052,3 +1119,89 @@ export const Turn = memo(function Turn({
 
   return turnContent;
 });
+
+export function ChildReceiptCommRail({
+  cr,
+  bodyMd,
+  previewText,
+  time,
+  deliveries,
+  childrenPool,
+  fallbackMachineId,
+  fallbackWorktreePath,
+  fallbackSshHost,
+  machines,
+  onOpenChild,
+}: {
+  cr?: ChildResultMeta | null;
+  bodyMd: string;
+  previewText?: string;
+  time?: string;
+  deliveries?: ReadonlyArray<DeliveryView>;
+  childrenPool?: ReadonlyArray<Pick<ChildTaskView, 'taskId' | 'machineId'>>;
+  fallbackMachineId?: string | null;
+  fallbackWorktreePath?: string | null;
+  fallbackSshHost?: string | null;
+  machines?: MachineView[];
+  onOpenChild?: (taskId: string) => void;
+}) {
+  const normFallbackMachine = fallbackMachineId || undefined;
+  const normFallbackWorktree = fallbackWorktreePath || undefined;
+  const normFallbackSsh = fallbackSshHost || undefined;
+  const resolvedCtx = useMemo(() => {
+    const childTaskId = cr?.childTaskId;
+    const childDeliveryId = cr?.deliveryId;
+    const childDelivery =
+      childDeliveryId && childTaskId && deliveries
+        ? deliveries.find((d) => d.deliveryId === childDeliveryId && d.taskId === childTaskId)
+        : undefined;
+    const matchedChild = childTaskId && childrenPool ? childrenPool.find((c) => c.taskId === childTaskId) : undefined;
+    const metaMachineId = cr?.childMachineId?.trim() || undefined;
+    const machineId = metaMachineId || childDelivery?.sourceMachineId || matchedChild?.machineId || normFallbackMachine;
+    const rawMetaWorktree = cr?.childWorktreePath?.trim() ?? '';
+    const rawDeliveryWorktree = childDelivery?.manifest?.worktreePath?.trim() ?? '';
+    const rawChildWorktree = rawMetaWorktree || rawDeliveryWorktree;
+    const explicitWorktree =
+      rawChildWorktree.startsWith('/') || rawChildWorktree.startsWith('~/') ? rawChildWorktree : undefined;
+    const worktreePath =
+      explicitWorktree ?? (machineId === normFallbackMachine && !childTaskId ? normFallbackWorktree : undefined);
+    return { machineId, worktreePath };
+  }, [
+    cr?.childTaskId,
+    cr?.deliveryId,
+    cr?.childMachineId,
+    cr?.childWorktreePath,
+    deliveries,
+    childrenPool,
+    normFallbackMachine,
+    normFallbackWorktree,
+  ]);
+
+  const machineDiffers = !!resolvedCtx.machineId && resolvedCtx.machineId !== normFallbackMachine;
+  const recommendedSsh = useMdLinkRecommendedSshHost(resolvedCtx.machineId, machines, machineDiffers);
+
+  return (
+    <MdLinkProvider
+      machineId={resolvedCtx.machineId}
+      worktreePath={resolvedCtx.worktreePath}
+      recommendedSshHost={machineDiffers ? recommendedSsh : normFallbackSsh}
+    >
+      <InboundCommRail
+        title={cr?.childTitle || cr?.childTaskId || '子会话'}
+        bodyMd={bodyMd}
+        previewText={previewText}
+        time={time}
+        isFailed={
+          cr?.childState === 'failed' ||
+          cr?.childState === 'expired' ||
+          cr?.childState === 'cancelled'
+        }
+        insertions={cr?.insertions ?? 0}
+        deletions={cr?.deletions ?? 0}
+        targetTaskId={cr?.childTaskId}
+        openLinkLabel={onOpenChild ? '分屏查看' : '打开会话'}
+        onOpenTarget={onOpenChild}
+      />
+    </MdLinkProvider>
+  );
+}

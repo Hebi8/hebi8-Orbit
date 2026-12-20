@@ -390,8 +390,9 @@ type ReconcileRunnerHelloResult struct {
 func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerHelloFrame, leaseTTLMs int64) (ReconcileRunnerHelloResult, error) {
 	var res ReconcileRunnerHelloResult
 	res.Reconcile = protocol.HubWelcomeReconcile{
-		AckedOutboxByAttempt: map[string]int64{},
-		AbortAttemptIDs:      []string{},
+		AckedOutboxByAttempt:  map[string]int64{},
+		LeaseExpiresByAttempt: map[string]int64{},
+		AbortAttemptIDs:       []string{},
 		RedeliverApprovals:   []protocol.ApprovalDecisionPayload{},
 	}
 	now := time.Now().UnixMilli()
@@ -566,6 +567,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events); err != nil {
 						return err
 					}
+					_, _ = tx.ExecContext(ctx, `UPDATE attempts SET reconciled_at = ? WHERE attempt_id = ?`, now, aid)
 					continue
 				}
 				// Not dispatched yet — Hub will dispatch it after welcome; keep leased and bind nothing yet
@@ -577,14 +579,25 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			// finished locally during the short disconnect and still have unacked outbox frames (la.PendingFinal).
 			if sameInstance && runnerHasLive && la.LeaseToken == att.LeaseToken && leaseValid {
 				knownActive[aid] = true
+				newExp := now + leaseTTLMs
+				pendingAt := la.OldestPendingOutboxAt
+				if pendingAt < 0 {
+					pendingAt = 0
+				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET runner_instance_id = ?, lease_expires_at = ?
+					SET runner_instance_id = ?,
+					    lease_expires_at = ?,
+					    last_renewed_at = ?,
+					    reconciled_at = ?,
+					    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
+					    pending_outbox_at = ?
 					WHERE attempt_id = ?
-				`, hello.RunnerInstanceID, now+leaseTTLMs, aid); err != nil {
+				`, hello.RunnerInstanceID, newExp, now, now, la.RunnerReceivedAt, la.RunnerReceivedAt, pendingAt, aid); err != nil {
 					return err
 				}
 				res.Reconcile.AckedOutboxByAttempt[aid] = att.LastAckedOutbox
+				res.Reconcile.LeaseExpiresByAttempt[aid] = newExp
 
 				// B10: Re-issue abort for active attempts with persisted cancel_requested=1.
 				if att.CancelRequested && !la.PendingFinal {
@@ -708,6 +721,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events); err != nil {
 					return err
 				}
+				_, _ = tx.ExecContext(ctx, `UPDATE attempts SET reconciled_at = ? WHERE attempt_id = ?`, now, aid)
 				continue
 			}
 
@@ -718,8 +732,21 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			}
 
 			if att.CancelRequested && !hasUncertain {
+				unstarted := att.State == protocol.AttemptLeased &&
+					strings.TrimSpace(att.RunnerInstanceID) == "" &&
+					att.DispatchedAt == 0 &&
+					att.LastAckedOutbox == 0
 				if err := cancelAttemptTx(ctx, tx, att, "runner-reconcile", "已请求取消且 Runner 未继续持有该尝试", now, &res.Events); err != nil {
 					return err
+				}
+				if !unstarted && strings.TrimSpace(att.WBSessionID) != "" {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE agent_sessions
+						SET locked = 1, runtime_state = 'dead', provider_session_id = NULL, last_activity_at = ?
+						WHERE wb_session_id = ?
+					`, now, att.WBSessionID); err != nil {
+						return err
+					}
 				}
 				if att.CancelReasonKind == "steer" {
 					if _, err := tx.ExecContext(ctx, `
@@ -744,13 +771,13 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, finished_at = ?, wave2_settled = ?
+					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, execution_disposition = 'possibly_executed', reconciled_at = ?, finished_at = ?, wave2_settled = ?
 					WHERE attempt_id = ?
-				`, reason, now, wave2SettledVal, aid); err != nil {
+				`, reason, now, now, wave2SettledVal, aid); err != nil {
 					return err
 				}
 				if att.WBSessionID != "" {
-					_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead' WHERE wb_session_id = ?`, att.WBSessionID)
+					_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead', provider_session_id = NULL WHERE wb_session_id = ?`, att.WBSessionID)
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE tasks
@@ -791,17 +818,79 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					}
 				}
 			} else {
-				reason := "Runner 进程重启，挂起尝试已确定过期，可安全重跑"
+				confirmedUnstarted := att.State == protocol.AttemptLeased &&
+					strings.TrimSpace(att.RunnerInstanceID) == "" &&
+					att.DispatchedAt == 0 &&
+					att.LastAckedOutbox == 0
+				execDisp := protocol.ExecutionPossiblyExecuted
+				errCode := "RUNNER_RESTARTED"
+				reason := "Runner 进程重启，挂起尝试可能已开始执行，请先核对现场再决定是否重跑"
+				inboxTitle := "Runner 重启 · 请核对现场"
+				if confirmedUnstarted {
+					execDisp = protocol.ExecutionConfirmedUnstarted
+					errCode = "RUNNER_RESTARTED_UNSTARTED"
+					reason = "Runner 进程重启，该尝试尚未派发开工，已确认未启动执行"
+					inboxTitle = "Runner 重启 · 未启动执行"
+				}
 				wave2SettledVal := 0
 				if att.TriggerKind.IsInternalRollover() {
 					wave2SettledVal = 1
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET state = 'expired', error_code = 'RUNNER_RESTARTED', error_detail = ?, finished_at = ?, wave2_settled = ?
+					SET state = 'expired', error_code = ?, error_detail = ?, execution_disposition = ?, reconciled_at = ?, finished_at = ?, wave2_settled = ?
 					WHERE attempt_id = ?
-				`, reason, now, wave2SettledVal, aid); err != nil {
+				`, errCode, reason, string(execDisp), now, now, wave2SettledVal, aid); err != nil {
 					return err
+				}
+				if execDisp == protocol.ExecutionPossiblyExecuted && att.WBSessionID != "" {
+					_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead', provider_session_id = NULL WHERE wb_session_id = ?`, att.WBSessionID)
+				}
+				att.State = protocol.AttemptExpired
+				att.ErrorCode = errCode
+				att.ErrorDetail = reason
+				att.ExecutionDisposition = execDisp
+				if att.TriggerKind.IsInternalRollover() {
+					if att.TriggerKind == protocol.TriggerRolloverSeal {
+						if _, err := tx.ExecContext(ctx, `
+							UPDATE tasks SET active_attempt_id = NULL
+							WHERE task_id = ? AND active_attempt_id = ?
+						`, att.TaskID, aid); err != nil {
+							return err
+						}
+					} else {
+						if _, err := tx.ExecContext(ctx, `
+							UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
+							WHERE task_id = ? AND active_attempt_id = ?
+						`, att.TaskID, aid); err != nil {
+							return err
+						}
+					}
+					if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptExpired, errCode, reason, now); err != nil {
+						return err
+					}
+					ev, err := insertEventTx(ctx, tx, eventInsert{
+						StreamID:   "task:" + att.TaskID,
+						ProjectID:  att.ProjectID,
+						TaskID:     att.TaskID,
+						AttemptID:  aid,
+						ActorKind:  protocol.ActorSystem,
+						ActorID:    "runner-reconcile",
+						Kind:       protocol.EventAttemptFinished,
+						Visibility: protocol.VisibilityAudit,
+						Payload: map[string]any{
+							"state":                protocol.AttemptExpired,
+							"errorCode":            errCode,
+							"reason":               reason,
+							"executionDisposition": execDisp,
+						},
+						CreatedAt: now,
+					})
+					if err != nil {
+						return err
+					}
+					res.Events = append(res.Events, ev)
+					continue
 				}
 				if err := releaseQueuedAnnotationsTx(ctx, tx, aid); err != nil {
 					return err
@@ -813,7 +902,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				`, reason, now, att.TaskID, aid); err != nil {
 					return err
 				}
-				if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, aid, "Runner 重启 · 可安全重跑", reason, 2, now); err != nil {
+				if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, aid, inboxTitle, reason, 2, now); err != nil {
 					return err
 				}
 				if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, aid, protocol.AttemptExpired, now); err != nil {
@@ -829,9 +918,10 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					Kind:       protocol.EventAttemptFinished,
 					Visibility: protocol.VisibilityInbox,
 					Payload: map[string]any{
-						"state":     protocol.AttemptExpired,
-						"errorCode": "RUNNER_RESTARTED",
-						"reason":    reason,
+						"state":                protocol.AttemptExpired,
+						"errorCode":            errCode,
+						"reason":               reason,
+						"executionDisposition": execDisp,
 					},
 					CreatedAt: now,
 				})
@@ -839,10 +929,8 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					return err
 				}
 				res.Events = append(res.Events, ev)
-				if !att.TriggerKind.IsInternalRollover() {
-					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "执行过期: "+reason); err != nil {
-						return err
-					}
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "执行过期: "+reason); err != nil {
+					return err
 				}
 			}
 		}
@@ -858,6 +946,13 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 			var dbToken string
 			if err := tx.QueryRowContext(ctx, `SELECT last_acked_outbox, lease_token FROM attempts WHERE attempt_id = ?`, aid).Scan(&lastAck, &dbToken); err == nil {
 				if dbToken == la.LeaseToken {
+					_, _ = tx.ExecContext(ctx, `
+						UPDATE attempts
+						SET reconciled_at = ?,
+						    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
+						    pending_outbox_at = CASE WHEN ? > 0 THEN ? ELSE pending_outbox_at END
+						WHERE attempt_id = ?
+					`, now, la.RunnerReceivedAt, la.RunnerReceivedAt, la.OldestPendingOutboxAt, la.OldestPendingOutboxAt, aid)
 					res.Reconcile.AckedOutboxByAttempt[aid] = lastAck
 				}
 			}

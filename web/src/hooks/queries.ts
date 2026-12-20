@@ -177,9 +177,13 @@ export function useBootstrap(enabled = true, onAuthRestored?: () => void) {
     staleTime: 10_000,
     ...snapshotOptions(snapshot),
     queryFn: async () => {
-      if (isPreview) return api.bootstrap();
+      const syncBootSeen = (boot: BootstrapResponse) => {
+        void useWorkbenchStore.getState().reconcileConfirmedBootstrapSeen(boot);
+        return boot;
+      };
+      if (isPreview) return api.bootstrap().then(syncBootSeen);
       if (!getStoredClientToken() && !getStoredDevToken()) await restoreDesktopAuth();
-      const load = () => api.bootstrap().then(snapshotWriter<BootstrapResponse>(saveBootSnapshot));
+      const load = () => api.bootstrap().then(syncBootSeen).then(snapshotWriter<BootstrapResponse>(saveBootSnapshot));
       return load().catch(async (error) => {
         if (!unauthorized(error) || !await restoreDesktopAuth()) throw error;
         return load();

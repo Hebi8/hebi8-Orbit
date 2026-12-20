@@ -1047,9 +1047,20 @@ func (s *Server) followupTaskInternalWithReviewGate(
 		len(req.ReferencedTaskIDs) == 0 &&
 		triggerKind == protocol.TriggerFollowup
 	inputDeliveryOverride := ""
+	requireIdleUncancelled := false
 	if effPayloadExtra != nil {
 		if v, ok := effPayloadExtra["reviewInputDeliveryId"].(string); ok && strings.TrimSpace(v) != "" {
 			inputDeliveryOverride = strings.TrimSpace(v)
+		}
+		if b, ok := effPayloadExtra["busWakeRequireIdleUncancelled"].(bool); ok && b {
+			requireIdleUncancelled = true
+			cloned := map[string]any{}
+			for k, v := range effPayloadExtra {
+				if k != "busWakeRequireIdleUncancelled" {
+					cloned[k] = v
+				}
+			}
+			effPayloadExtra = cloned
 		}
 	}
 	followupProv := store.InferInputProvenance(
@@ -1087,6 +1098,7 @@ func (s *Server) followupTaskInternalWithReviewGate(
 		RunnerParentGuard:      runnerGuard,
 		DelegationSent:         delegationSent,
 		ReviewGateStepClear:    reviewGateClear,
+		RequireIdleUncancelled: requireIdleUncancelled,
 	}
 
 	// Form B lazy :renew on next normal user turn when a rollover pendingSwitch is staged on an idle task.
@@ -1125,6 +1137,12 @@ func (s *Server) followupTaskInternalWithReviewGate(
 	}
 	if errors.Is(err, store.ErrTaskArchived) {
 		return resp, nil, http.StatusConflict, "ERR_TASK_ARCHIVED", errors.New("该会话已归档，请先恢复后再继续执行")
+	}
+	if errors.Is(err, store.ErrTaskBusy) {
+		return resp, nil, http.StatusConflict, "ERR_TASK_BUSY", err
+	}
+	if errors.Is(err, store.ErrTaskCancelled) {
+		return resp, nil, http.StatusConflict, "ERR_TASK_CANCELLED", err
 	}
 	if errors.Is(err, store.ErrVerificationRequired) {
 		return resp, nil, http.StatusConflict, "ERR_VERIFICATION_REQUIRED", err
@@ -2063,7 +2081,14 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var unlockReceipt func()
+	if preTask, preErr := s.store.GetTask(r.Context(), taskID); preErr == nil && strings.TrimSpace(preTask.ParentTaskID) != "" && s.childReceiptLocks != nil {
+		unlockReceipt = s.childReceiptLocks.Lock(strings.TrimSpace(preTask.ParentTaskID))
+	}
 	task, affectedIDs, events, err := s.store.ArchiveTaskWithTree(r.Context(), taskID, actorID)
+	if unlockReceipt != nil {
+		unlockReceipt()
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return
@@ -2113,7 +2138,14 @@ func (s *Server) handleUnarchiveTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
+	var unlockReceipt func()
+	if preTask, preErr := s.store.GetTask(r.Context(), taskID); preErr == nil && strings.TrimSpace(preTask.ParentTaskID) != "" && s.childReceiptLocks != nil {
+		unlockReceipt = s.childReceiptLocks.Lock(strings.TrimSpace(preTask.ParentTaskID))
+	}
 	projectID, deliveryIDs, deletedIDs, cascadedIDs, events, err := s.store.DeleteTaskWithTree(r.Context(), taskID, actorFromContext(r.Context()))
+	if unlockReceipt != nil {
+		unlockReceipt()
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return

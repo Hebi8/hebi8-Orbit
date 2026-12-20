@@ -5,6 +5,7 @@ import type {
   AttemptView,
   BoardMemberCursor,
   BootstrapResponse,
+  ChildResultMeta,
   ChildTaskView,
   EventRecord,
   PendingInput,
@@ -18,7 +19,7 @@ import { aggregateReactions } from '../lib/segments';
 import { getAttemptRawSyncController, hydrateAttemptRawUntilEvent, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
-import { PA_PROJECT_ID, indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
+import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -26,7 +27,7 @@ import { Composer } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
 import { resolveSessionRolloverDividers, RolloverDivider, type RolloverDividerItem } from './RolloverDivider';
-import { Turn } from './Turn';
+import { ChildReceiptCommRail, Turn } from './Turn';
 import { WorkerStream } from './WorkerStream';
 
 interface FoldDividerInfo {
@@ -590,6 +591,90 @@ export function SessionConversation({
     [findAnchorNode, flashAndScrollElement, qc, taskId, tl.attempts],
   );
 
+  const { standaloneReceiptsBeforeAttemptId, tailStandaloneReceipts } = useMemo(() => {
+    type StandaloneReceiptItem = {
+      key: string;
+      createdAt: number;
+      meta: ChildResultMeta;
+      fullBody: string;
+    };
+    const before = new Map<string, StandaloneReceiptItem[]>();
+    const tail: StandaloneReceiptItem[] = [];
+    if (task.projectId === PA_PROJECT_ID) {
+      return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
+    }
+    const coveredAttemptIds = new Set<string>();
+    const coveredMsgTaskKeys = new Set<string>();
+    for (const att of tl.attempts) {
+      const list =
+        att.childResults && att.childResults.length > 0
+          ? att.childResults
+          : att.childResult
+            ? [att.childResult]
+            : [];
+      for (const cr of list) {
+        if (cr.childAttemptId) coveredAttemptIds.add(cr.childAttemptId);
+        if (cr.msgId && cr.childTaskId) coveredMsgTaskKeys.add(`${cr.msgId}:${cr.childTaskId}`);
+      }
+    }
+    const items: StandaloneReceiptItem[] = [];
+    const seenKeys = new Set<string>();
+    for (const ev of tl.events) {
+      if (ev.kind !== 'task.child_receipt') continue;
+      const p = (ev.payload ?? {}) as {
+        msgId?: string;
+        body?: string;
+        bodiesByAttemptId?: Record<string, string>;
+        bodiesByChildTaskId?: Record<string, string>;
+        childResult?: ChildResultMeta;
+        childResults?: ChildResultMeta[];
+      };
+      const metas =
+        Array.isArray(p.childResults) && p.childResults.length > 0
+          ? p.childResults
+          : p.childResult
+            ? [p.childResult]
+            : [];
+      const fallbackBody = typeof p.body === 'string' ? p.body.trim() : '';
+      for (let idx = 0; idx < metas.length; idx++) {
+        const cr = metas[idx];
+        if (!cr || !cr.childTaskId) continue;
+        const msgId = cr.msgId || p.msgId || '';
+        if (cr.childAttemptId && coveredAttemptIds.has(cr.childAttemptId)) continue;
+        if (msgId && coveredMsgTaskKeys.has(`${msgId}:${cr.childTaskId}`)) continue;
+        const dedupKey = cr.childAttemptId || `${ev.eventId}:${idx}`;
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
+        const byAtt = cr.childAttemptId ? p.bodiesByAttemptId?.[cr.childAttemptId]?.trim() : '';
+        const byTask = p.bodiesByChildTaskId?.[cr.childTaskId]?.trim() || '';
+        const fullBody =
+          byAtt ||
+          byTask ||
+          (metas.length === 1 && fallbackBody ? fallbackBody : '') ||
+          cr.summary?.trim() ||
+          cr.errorDetail?.trim() ||
+          fallbackBody;
+        items.push({
+          key: dedupKey,
+          createdAt: ev.createdAt,
+          meta: cr,
+          fullBody,
+        });
+      }
+    }
+    for (const item of items) {
+      const nextAtt = tl.attempts.find((a) => a.startedAt > item.createdAt);
+      if (nextAtt) {
+        const list = before.get(nextAtt.attemptId) ?? [];
+        list.push(item);
+        before.set(nextAtt.attemptId, list);
+      } else {
+        tail.push(item);
+      }
+    }
+    return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
+  }, [task.projectId, tl.attempts, tl.events]);
+
   const { rolloverBeforeAttemptId, tailRollovers } = useMemo(() => {
     const items = resolveSessionRolloverDividers(tl.rolloverRuns, tl.events);
     const before = new Map<string, RolloverDividerItem[]>();
@@ -646,8 +731,25 @@ export function SessionConversation({
               {tl.attempts.map((a, i) => {
                 const dividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
                 const beforeRollovers = rolloverBeforeAttemptId.get(a.attemptId) ?? [];
+                const beforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
                 return (
                   <Fragment key={a.attemptId}>
+                    {beforeReceipts.map((rc) => (
+                      <ChildReceiptCommRail
+                        key={rc.key}
+                        cr={rc.meta}
+                        bodyMd={rc.fullBody}
+                        previewText={rc.meta.summary?.trim() || rc.meta.errorDetail?.trim() || undefined}
+                        time={hhmm(rc.createdAt)}
+                        deliveries={tl.deliveries}
+                        childrenPool={childrenList ?? tl.children}
+                        fallbackMachineId={sessionFileCtx.machineId}
+                        fallbackWorktreePath={sessionFileCtx.worktreePath}
+                        fallbackSshHost={recommendedSshHost}
+                        machines={boot?.machines}
+                        onOpenChild={onOpenChild}
+                      />
+                    ))}
                     {beforeRollovers.map((item) => (
                       <RolloverDivider key={item.runId} item={item} />
                     ))}
@@ -682,6 +784,22 @@ export function SessionConversation({
               })}
               {orphanFoldDividers.map((div) => (
                 <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
+              ))}
+              {tailStandaloneReceipts.map((rc) => (
+                <ChildReceiptCommRail
+                  key={rc.key}
+                  cr={rc.meta}
+                  bodyMd={rc.fullBody}
+                  previewText={rc.meta.summary?.trim() || rc.meta.errorDetail?.trim() || undefined}
+                  time={hhmm(rc.createdAt)}
+                  deliveries={tl.deliveries}
+                  childrenPool={childrenList ?? tl.children}
+                  fallbackMachineId={sessionFileCtx.machineId}
+                  fallbackWorktreePath={sessionFileCtx.worktreePath}
+                  fallbackSshHost={recommendedSshHost}
+                  machines={boot?.machines}
+                  onOpenChild={onOpenChild}
+                />
               ))}
               {tailRollovers.map((item) => (
                 <RolloverDivider key={item.runId} item={item} />

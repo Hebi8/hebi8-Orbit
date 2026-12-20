@@ -99,6 +99,8 @@ type Server struct {
 	dagMu                        sync.Mutex
 	deliveryLocks                *deliveryLocker
 	reactionLocks                *deliveryLocker
+	rolloverLocks                *deliveryLocker
+	childReceiptLocks            *deliveryLocker
 	testHookMu                   sync.Mutex
 	removeFrozenDirFn            func(string) error
 	manualImportBeforeInsertHook func()
@@ -214,6 +216,8 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		agentAuth:           newAgentAuthHubStore(),
 		deliveryLocks:       newDeliveryLocker(),
 		reactionLocks:       newDeliveryLocker(),
+		rolloverLocks:       newDeliveryLocker(),
+		childReceiptLocks:   newDeliveryLocker(),
 		store:               opts.Store,
 		broker:              broker,
 		runners:             NewRunnerGateway(),
@@ -597,6 +601,7 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/network/tailscale-disable", s.handleTailscaleDisable)
 
 		api.Get("/tasks", s.handleListAllTasks)
+		api.Post("/tasks/seen", s.handleMarkTasksSeen)
 		api.Get("/projects/{projectId}/tasks", s.handleListProjectTasks)
 		api.Post("/projects/{projectId}/tasks", s.handleCreateTask)
 

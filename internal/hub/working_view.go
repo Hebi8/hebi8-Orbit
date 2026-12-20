@@ -771,7 +771,7 @@ func (s *Server) peekTaskBusReadOnly(ctx context.Context, taskID string) busRead
 			out.UnreadCount = len(msgs.Messages)
 		}
 		for _, m := range msgs.Messages {
-			preview := collapseOneLine(m.Body)
+			preview := collapseOneLine(formatBusHookMessagePreview(m))
 			if preview == "" {
 				continue
 			}

@@ -306,7 +306,7 @@ CREATE TABLE approvals (
                         'consumed_allowed',          -- Runner 已回写允许 / 部署已领取执行
                         'consumed_rejected',         -- Runner 已回写拒绝，或部署申请被拒
                         'uncertain',                 -- 决定发出后、回执到达前 Runner 崩溃（工具可能已执行，禁止标"安全重跑"）
-                        'expired'                    -- 决定尚未发出前超时或 Runner 重启，确定未执行，可安全重跑
+                        'expired'                    -- 决定尚未发出前超时或 Runner 重启，该审批工具本身未放行（整轮需按 execution_disposition 核对现场）
                       )),
   decision_id         TEXT UNIQUE,                -- 每次人类决定生成固定 ULID，用于 Runner 幂等去重
   selected_option_id  TEXT,

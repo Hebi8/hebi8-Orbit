@@ -434,6 +434,7 @@ type BusBridge struct {
 	started     bool
 	stopped     bool
 	enabled     bool
+	configured  bool
 	managed     bool
 	socketPath  string
 	baseURL     string
@@ -455,8 +456,11 @@ type BusBridge struct {
 	taskMailboxMu    sync.Mutex
 	taskMailboxLocks map[string]*sync.Mutex
 
-	taskSyncMu    sync.Mutex
-	taskSyncLocks map[string]*sync.Mutex
+	taskSyncMu     sync.Mutex
+	taskSyncLocks  map[string]*sync.Mutex
+	dirtySyncMu    sync.Mutex
+	dirtySyncTasks map[string]struct{}
+	nextStartTryAt time.Time
 
 	presenceRemindedMu        sync.Mutex
 	presenceRemindedByAttempt map[string]int64
@@ -476,6 +480,7 @@ func newBusBridge(s *Server, cfg BusBridgeConfig) *BusBridge {
 		cfg:                       cfg,
 		taskMailboxLocks:          map[string]*sync.Mutex{},
 		taskSyncLocks:             map[string]*sync.Mutex{},
+		dirtySyncTasks:            map[string]struct{}{},
 		presenceRemindedByAttempt: map[string]int64{},
 		presenceRemindedBySession: map[string]int64{},
 		attemptSessionKey:         map[string]string{},
@@ -680,6 +685,100 @@ func (b *BusBridge) Enabled() bool {
 	return b.enabled && !b.stopped
 }
 
+// Configured reports whether h8o-busd is configured for this Hub (independently of transient readiness
+// or shutdown state), returning false ONLY when --disable-bus is set or in unit tests with no busd binary/endpoint.
+func (b *BusBridge) Configured() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.RLock()
+	configured := b.configured || b.enabled
+	b.mu.RUnlock()
+	if configured {
+		return true
+	}
+	if strings.TrimSpace(b.cfg.BusSocketPath) != "" || strings.TrimSpace(b.cfg.BusHTTPURL) != "" {
+		return true
+	}
+	if b.cfg.DisableAutoBus {
+		return false
+	}
+	binPath, _ := b.resolveBusBinary()
+	if binPath == "" {
+		return false
+	}
+	fi, err := os.Stat(binPath)
+	return err == nil && !fi.IsDir()
+}
+
+func (b *BusBridge) markTaskSyncDirty(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if b == nil || taskID == "" || !b.Configured() {
+		return
+	}
+	b.dirtySyncMu.Lock()
+	b.dirtySyncTasks[taskID] = struct{}{}
+	b.dirtySyncMu.Unlock()
+}
+
+func (b *BusBridge) clearTaskSyncDirty(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if b == nil || taskID == "" {
+		return
+	}
+	b.dirtySyncMu.Lock()
+	delete(b.dirtySyncTasks, taskID)
+	b.dirtySyncMu.Unlock()
+}
+
+// RetryStartAndFlushSyncs retries starting a configured-but-unavailable bridge with backoff
+// and flushes any task mailbox presence updates that failed during transient busd unavailability.
+func (b *BusBridge) RetryStartAndFlushSyncs(parentCtx context.Context) {
+	if b == nil || !b.Configured() {
+		return
+	}
+	if !b.Enabled() {
+		b.mu.Lock()
+		stopped := b.stopped
+		started := b.started
+		canTry := !stopped && !started && (b.nextStartTryAt.IsZero() || !time.Now().Before(b.nextStartTryAt))
+		if canTry {
+			b.nextStartTryAt = time.Now().Add(2 * time.Second)
+		}
+		b.mu.Unlock()
+		if !canTry {
+			return
+		}
+		if err := b.Start(parentCtx); err != nil {
+			log.Printf("hub bus: retry start session bus bridge deferred: %v", err)
+			return
+		}
+	}
+	b.FlushDirtyTaskSyncs(parentCtx)
+}
+
+func (b *BusBridge) FlushDirtyTaskSyncs(ctx context.Context) {
+	if b == nil || !b.Enabled() {
+		return
+	}
+	b.dirtySyncMu.Lock()
+	if len(b.dirtySyncTasks) == 0 {
+		b.dirtySyncMu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(b.dirtySyncTasks))
+	for tid := range b.dirtySyncTasks {
+		ids = append(ids, tid)
+	}
+	b.dirtySyncMu.Unlock()
+	for _, tid := range ids {
+		if ctx.Err() != nil || !b.Enabled() {
+			return
+		}
+		_ = b.SyncTaskFromStoreErr(ctx, tid)
+	}
+}
+
 // Status returns diagnostic state for GET /api/v1/bus/status.
 func (b *BusBridge) Status(ctx context.Context) map[string]any {
 	if b == nil {
@@ -771,6 +870,7 @@ func (b *BusBridge) Start(parentCtx context.Context) error {
 		b.httpClient = httpCli
 		b.claimClient = claimCli
 		b.managed = false
+		b.configured = true
 		b.mu.Unlock()
 
 		waitCtx, waitCancel := context.WithTimeout(parentCtx, busHealthWaitTimeout)
@@ -793,6 +893,9 @@ func (b *BusBridge) Start(parentCtx context.Context) error {
 			// Silent no-op for unit tests where Executable/BusBin are unset.
 			return nil
 		}
+		b.mu.Lock()
+		b.configured = true
+		b.mu.Unlock()
 		fi, err := os.Stat(binPath)
 		if err != nil || fi.IsDir() {
 			if explicit {
@@ -855,11 +958,38 @@ func (b *BusBridge) Start(parentCtx context.Context) error {
 	loopCtx, loopCancel := context.WithCancel(parentCtx)
 	b.loopCancel = loopCancel
 	b.loopWG.Add(1)
+	if managed && procDone != nil {
+		b.loopWG.Add(1)
+		go func(done <-chan struct{}, genInstanceID, genPIDFile string, genPID int, cancelGen context.CancelFunc) {
+			defer b.loopWG.Done()
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-done:
+			}
+			cancelGen()
+			removePIDFileIfMatches(genPIDFile, genPID)
+			b.mu.Lock()
+			if !b.stopped && b.procDone == done && b.instanceID == genInstanceID {
+				b.enabled = false
+				b.started = false
+				b.cmd = nil
+				b.procDone = nil
+				b.procPID = 0
+				b.pidFile = ""
+				b.instanceID = ""
+				b.loopCancel = nil
+			}
+			b.mu.Unlock()
+			log.Printf("hub bus: managed h8o-busd exited unexpectedly (pid=%d instance_id=%q); scheduled for maintenance relaunch", genPID, genInstanceID)
+		}(procDone, expectedInstanceID, pidFile, procPID, loopCancel)
+	}
 	b.mu.Unlock()
 
-	// Initial mailbox state sync for all unarchived Orbit tasks.
+	// Initial mailbox state sync for all unarchived Orbit tasks + any dirty queued task syncs.
 	syncCtx, syncCancel := context.WithTimeout(loopCtx, 10*time.Second)
 	b.syncAllUnarchivedTasks(syncCtx)
+	b.FlushDirtyTaskSyncs(syncCtx)
 	syncCancel()
 
 	// Launch WakeClaimLoop(host_id="orbit-hub").
@@ -1695,26 +1825,11 @@ func (b *BusBridge) syncAllUnarchivedTasks(ctx context.Context) {
 		return
 	}
 	for _, t := range tasks {
-		lifecycle := "active"
-		if t.State == protocol.TaskStateCancelled {
-			lifecycle = "cancelled"
+		if ctx.Err() != nil {
+			b.markTaskSyncDirty(t.TaskID)
+			continue
 		}
-		presence := "idle"
-		if t.ActiveAttemptID != "" {
-			presence = "running"
-		}
-		title := t.Title
-		_, err := b.UpsertMailbox(ctx, busUpsertMailboxRequest{
-			MailboxID: taskMailboxID(t.TaskID),
-			Title:     &title,
-			HostKind:  busStrPtr(busOrbitHostKind),
-			HostID:    busStrPtr(busOrbitHostID),
-			Lifecycle: &lifecycle,
-			Presence:  &presence,
-		})
-		if err != nil {
-			log.Printf("hub bus: initial sync mailbox %s failed: %v", t.TaskID, err)
-		}
+		b.SyncTaskFromStore(ctx, t.TaskID)
 	}
 }
 
@@ -1742,6 +1857,17 @@ func (s *Server) ensureBusTaskMailboxLocked(ctx context.Context, task protocol.T
 	if title == "" {
 		title = task.TaskID
 	}
+	if task.ArchivedAt == nil {
+		cancelCutoff, cErr := s.store.LatestTaskCancelSuppressionCutoff(ctx, task.TaskID)
+		if cErr != nil {
+			return cErr
+		}
+		if task.State == protocol.TaskStateCancelled || cancelCutoff > 0 {
+			if err := s.suppressOrdinaryChildReceiptsWakeUpTo(ctx, task.TaskID, task.State == protocol.TaskStateCancelled, cancelCutoff); err != nil {
+				return err
+			}
+		}
+	}
 	_, err := s.bus.UpsertMailbox(ctx, busUpsertMailboxRequest{
 		MailboxID: taskMailboxID(task.TaskID),
 		Title:     &title,
@@ -1750,7 +1876,10 @@ func (s *Server) ensureBusTaskMailboxLocked(ctx context.Context, task protocol.T
 		Lifecycle: &lifecycle,
 		Presence:  &presence,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 // lockTaskMailbox acquires the outer per-task mutex serializing WakeClaimLoop ticket
@@ -1784,12 +1913,23 @@ func (b *BusBridge) lockTaskSync(taskID string) func() {
 // be overwritten by an out-of-order "running" update.
 func (b *BusBridge) SyncTaskFromStoreErr(ctx context.Context, taskID string) error {
 	taskID = strings.TrimSpace(taskID)
-	if !b.Enabled() || b.server == nil || taskID == "" {
+	if b == nil || b.server == nil || taskID == "" {
+		return nil
+	}
+	if !b.Enabled() {
+		if b.Configured() {
+			b.markTaskSyncDirty(taskID)
+			return errBusUnavailable
+		}
 		return nil
 	}
 	unlock := b.lockTaskSync(taskID)
 	defer unlock()
 	if !b.Enabled() {
+		if b.Configured() {
+			b.markTaskSyncDirty(taskID)
+			return errBusUnavailable
+		}
 		return nil
 	}
 	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -1808,13 +1948,19 @@ func (b *BusBridge) SyncTaskFromStoreErr(ctx context.Context, taskID string) err
 		}
 		return err
 	}
-	return b.server.ensureBusTaskMailboxLocked(syncCtx, task)
+	if err := b.server.ensureBusTaskMailboxLocked(syncCtx, task); err != nil {
+		b.markTaskSyncDirty(taskID)
+		return err
+	}
+	b.clearTaskSyncDirty(taskID)
+	return nil
 }
 
-// SyncTaskFromStore serializes mailbox state synchronization per taskID and logs errors.
+// SyncTaskFromStore serializes mailbox state synchronization per taskID and queues failed updates for retry.
 func (b *BusBridge) SyncTaskFromStore(ctx context.Context, taskID string) {
 	if err := b.SyncTaskFromStoreErr(ctx, taskID); err != nil {
-		log.Printf("hub bus: sync task %s from store error: %v", strings.TrimSpace(taskID), err)
+		b.markTaskSyncDirty(taskID)
+		log.Printf("hub bus: sync task %s from store error (queued for retry): %v", strings.TrimSpace(taskID), err)
 	}
 }
 
@@ -2282,16 +2428,25 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	}
 
 	extraPayload := map[string]any{
-		"busWakeTicketId":         tk.TicketID,
-		"busWakeReason":           tk.Reason,
-		"busWakeAutoHopCount":     nextHop,
-		"busWakeConsumedMsgIds":   consumedMsgIDs,
-		"busWakeConsumedFeedSeqs": built.IncludedFeedSeqs,
-		"busWakeHasExplicitSet":   true,
-		"busWakeRequeueRemaining": built.HasOverflow,
+		"busWakeTicketId":               tk.TicketID,
+		"busWakeReason":                 tk.Reason,
+		"busWakeAutoHopCount":           nextHop,
+		"busWakeConsumedMsgIds":         consumedMsgIDs,
+		"busWakeConsumedFeedSeqs":       built.IncludedFeedSeqs,
+		"busWakeHasExplicitSet":         true,
+		"busWakeRequeueRemaining":       built.HasOverflow,
+		"busWakeRequireIdleUncancelled": true,
 	}
 	if traceID != "" {
 		extraPayload["busWakeTraceId"] = traceID
+	}
+	triggerKind := protocol.TriggerFollowup
+	if len(built.ChildResults) > 0 {
+		extraPayload["childResults"] = built.ChildResults
+		extraPayload["childResult"] = built.ChildResults[len(built.ChildResults)-1]
+		if built.OnlyChildReceipts {
+			triggerKind = protocol.TriggerChildResult
+		}
 	}
 
 	_, status, code, fErr := b.server.followupTaskWithTrigger(
@@ -2301,7 +2456,7 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			Message: built.Prompt,
 			Mode:    protocol.FollowupModeQueue,
 		},
-		protocol.TriggerFollowup,
+		triggerKind,
 		protocol.ActorSystem,
 		"bus:"+tk.Reason,
 		extraPayload,
@@ -2311,6 +2466,16 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 		if status == http.StatusNotFound || code == "ERR_TASK_NOT_FOUND" || code == "ERR_TASK_ARCHIVED" {
 			b.SyncTaskFromStore(ctx, taskID)
 			_ = b.AckWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, false)
+			return
+		}
+		if code == "ERR_TASK_BUSY" {
+			b.SyncTaskFromStore(ctx, taskID)
+			_, _ = b.DeferWake(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, fErr.Error(), 3000)
+			return
+		}
+		if code == "ERR_TASK_CANCELLED" {
+			b.SyncTaskFromStore(ctx, taskID)
+			_ = b.AckWakeSubset(ctx, tk.TicketID, leaseOwner, tk.LeaseSeq, cleanupMsgIDs, nil, false)
 			return
 		}
 		if code == "ERR_VERIFICATION_REQUIRED" {
@@ -2709,11 +2874,210 @@ func (b *BusBridge) processSpawnWakeTicket(ctx context.Context, leaseOwner strin
 }
 
 type wakePromptBuildResult struct {
-	Prompt           string
-	IncludedMsgIDs   []string
-	IncludedFeedSeqs []int64
-	HasOverflow      bool
-	HasContent       bool
+	Prompt            string
+	IncludedMsgIDs    []string
+	IncludedFeedSeqs  []int64
+	ChildResults      []protocol.ChildResultMeta
+	OnlyChildReceipts bool
+	HasOverflow       bool
+	HasContent        bool
+}
+
+func isOrdinaryChildReceiptBusMeta(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var doc struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	return doc.Kind == "child_receipt" || doc.Kind == "child_barrier_receipt"
+}
+
+func isLegacyChildReceiptIdempKey(idempKey string) bool {
+	k := strings.TrimSpace(idempKey)
+	return strings.HasPrefix(k, "child_milestone_silent:") ||
+		strings.HasPrefix(k, "child_receipt:") ||
+		strings.HasPrefix(k, "child_barrier_receipt:")
+}
+
+func (s *Server) suppressOrdinaryChildReceiptsWakeOnCancel(ctx context.Context, taskID string) error {
+	return s.suppressOrdinaryChildReceiptsWakeUpTo(ctx, taskID, true, 0)
+}
+
+func (s *Server) suppressOrdinaryChildReceiptsWakeUpTo(ctx context.Context, taskID string, suppressAll bool, maxCreatedAtMs int64) error {
+	if s.bus == nil || !s.bus.Enabled() {
+		return nil
+	}
+	if !suppressAll && maxCreatedAtMs <= 0 {
+		return nil
+	}
+	if s.childReceiptLocks != nil {
+		unlock := s.childReceiptLocks.Lock(taskID)
+		defer unlock()
+	}
+	mb := taskMailboxID(taskID)
+	var afterSeq int64
+	const pageSize = 100
+	var toSuppress []string
+	for {
+		peek, err := s.bus.PeekUnreadMessagesAfter(ctx, mb, pageSize, afterSeq)
+		if err != nil {
+			errLower := strings.ToLower(err.Error())
+			if strings.Contains(errLower, "not_found") || strings.Contains(errLower, "not found") || strings.Contains(errLower, "(404)") || strings.Contains(errLower, "status 404") {
+				return nil
+			}
+			return err
+		}
+		if len(peek.Messages) == 0 {
+			break
+		}
+		for _, m := range peek.Messages {
+			if m.Priority == "urgent" || isNoWakeMetaRaw(m.Meta) {
+				continue
+			}
+			if !suppressAll && m.CreatedAt > maxCreatedAtMs {
+				continue
+			}
+			if isOrdinaryChildReceiptBusMeta(m.Meta) || isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
+				toSuppress = append(toSuppress, m.MsgID)
+			}
+		}
+		nextAfter := peek.Messages[len(peek.Messages)-1].MsgSeq
+		if nextAfter <= afterSeq {
+			break
+		}
+		afterSeq = nextAfter
+	}
+	if len(toSuppress) > 0 {
+		if _, err := s.bus.SuppressMessagesWake(ctx, mb, toSuppress); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func formatChildReceiptRefBadge(rc protocol.ChildResultMeta) string {
+	switch rc.ReviewGateState {
+	case "approved":
+		return fmt.Sprintf(" [Review Gate: APPROVED by %s (round %d)]", rc.ReviewerTaskID, rc.ReviewRound)
+	case "escalated":
+		return fmt.Sprintf(" [Review Gate: ESCALATED after %d round(s)]", rc.ReviewRound)
+	default:
+		return ""
+	}
+}
+
+func formatChildReceiptWakeEntry(m busDirectMessage) (string, []protocol.ChildResultMeta, bool) {
+	msgID := m.MsgID
+	rawMeta := m.Meta
+	if len(rawMeta) == 0 {
+		if isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
+			childID, _ := parseTaskMailboxID(m.FromMailboxID)
+			if childID == "" {
+				childID = strings.TrimSpace(m.FromMailboxID)
+			}
+			rc := protocol.ChildResultMeta{
+				ChildTaskID: childID,
+				ChildTitle:  childID,
+				ChildState:  protocol.AttemptSucceeded,
+				MsgID:       msgID,
+			}
+			entry := fmt.Sprintf("- [子会话回执] %s (%s) | state=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
+				rc.ChildTitle, rc.ChildTaskID, rc.ChildState, msgID, msgID)
+			return entry, []protocol.ChildResultMeta{rc}, true
+		}
+		return "", nil, false
+	}
+	var doc struct {
+		Kind         string                    `json:"kind"`
+		ChildReceipt *protocol.ChildResultMeta `json:"child_receipt"`
+		Barrier      *struct {
+			BarrierGroup string                     `json:"barrier_group"`
+			ShortCircuit bool                       `json:"short_circuit"`
+			TotalCount   int                        `json:"total_count"`
+			InFlight     int                        `json:"in_flight_count"`
+			ChildResults []protocol.ChildResultMeta `json:"child_results"`
+		} `json:"child_barrier_receipt"`
+	}
+	if err := json.Unmarshal(rawMeta, &doc); err != nil {
+		return "", nil, false
+	}
+	if doc.Kind == "child_receipt" && doc.ChildReceipt != nil {
+		rc := *doc.ChildReceipt
+		rc.MsgID = msgID
+		rolePart := ""
+		if strings.TrimSpace(rc.ChildRole) != "" {
+			rolePart = " | role=" + strings.TrimSpace(rc.ChildRole)
+		}
+		refParts := []string{"msg_id=" + msgID}
+		if rc.ChildAttemptID != "" {
+			refParts = append(refParts, "child_attempt_id="+rc.ChildAttemptID)
+		}
+		if rc.DeliveryID != "" {
+			refParts = append(refParts, "delivery_id="+rc.DeliveryID)
+		}
+		entry := fmt.Sprintf(
+			"- [子会话回执] %s (%s%s)%s | state=%s | %s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
+			rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, strings.Join(refParts, ", "), msgID,
+		)
+		return entry, []protocol.ChildResultMeta{rc}, true
+	}
+	if doc.Kind == "child_barrier_receipt" && doc.Barrier != nil && len(doc.Barrier.ChildResults) > 0 {
+		var b strings.Builder
+		modeLabel := "已收敛"
+		if doc.Barrier.ShortCircuit {
+			modeLabel = "失败/异常短路"
+		}
+		fmt.Fprintf(&b, "- [并行子会话批次回执 · %s] barrier=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
+			modeLabel, doc.Barrier.BarrierGroup, msgID, msgID)
+		outMetas := make([]protocol.ChildResultMeta, 0, len(doc.Barrier.ChildResults))
+		for _, item := range doc.Barrier.ChildResults {
+			rc := item
+			rc.MsgID = msgID
+			outMetas = append(outMetas, rc)
+			rolePart := ""
+			if strings.TrimSpace(rc.ChildRole) != "" {
+				rolePart = " | role=" + strings.TrimSpace(rc.ChildRole)
+			}
+			refParts := []string{}
+			if rc.ChildAttemptID != "" {
+				refParts = append(refParts, "child_attempt_id="+rc.ChildAttemptID)
+			}
+			if rc.DeliveryID != "" {
+				refParts = append(refParts, "delivery_id="+rc.DeliveryID)
+			}
+			refSuffix := ""
+			if len(refParts) > 0 {
+				refSuffix = " | " + strings.Join(refParts, ", ")
+			}
+			fmt.Fprintf(&b, "  · %s (%s%s)%s | state=%s%s\n",
+				rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, refSuffix)
+		}
+		return b.String(), outMetas, true
+	}
+	if isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
+		childID, _ := parseTaskMailboxID(m.FromMailboxID)
+		if childID == "" {
+			childID = strings.TrimSpace(m.FromMailboxID)
+		}
+		title := childID
+		if env, ok := parseBusMessageEnvelope(rawMeta); ok && strings.TrimSpace(env.SenderTitle) != "" {
+			title = strings.TrimSpace(env.SenderTitle)
+		}
+		rc := protocol.ChildResultMeta{
+			ChildTaskID: childID,
+			ChildTitle:  title,
+			ChildState:  protocol.AttemptSucceeded,
+			MsgID:       msgID,
+		}
+		entry := fmt.Sprintf("- [子会话回执] %s (%s) | state=%s | msg_id=%s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
+			rc.ChildTitle, rc.ChildTaskID, rc.ChildState, msgID, msgID)
+		return entry, []protocol.ChildResultMeta{rc}, true
+	}
+	return "", nil, false
 }
 
 func formatClaimCheckTrailer(msgID string, totalRunes int, pointer string) string {
@@ -2759,9 +3123,11 @@ func (b *BusBridge) buildWakePromptReadOnly(
 	usedRunes := len([]rune(sb.String()))
 
 	var (
-		includedMsgIDs   []string
-		includedFeedSeqs []int64
-		hasOverflow      bool
+		includedMsgIDs        []string
+		includedFeedSeqs      []int64
+		includedChildResults  []protocol.ChildResultMeta
+		allMsgsAreChildRcpts  = true
+		hasOverflow           bool
 	)
 
 	if len(validMsgs) > 0 {
@@ -2770,6 +3136,29 @@ func (b *BusBridge) buildWakePromptReadOnly(
 		usedRunes += len([]rune(sectionHdr))
 
 		for idx, m := range validMsgs {
+			if rcEntry, rcMetas, isRc := formatChildReceiptWakeEntry(m); isRc {
+				entryRunes := len([]rune(rcEntry))
+				remainingCount := len(validMsgs) - idx - 1
+				tailReserve := 0
+				if remainingCount > 0 || len(feedItems) > 0 {
+					tailReserve = overflowNoticeReserve
+				}
+				if len(includedMsgIDs) > 0 && usedRunes+entryRunes > maxWakeTicketTotalRunes-tailReserve {
+					hasOverflow = true
+					notice := fmt.Sprintf("- [另有 %d 条未读消息超出本次预算，将由下一张唤醒票继续投递或调 bus_read 查看]\n", len(validMsgs)-idx)
+					if usedRunes+len([]rune(notice)) <= maxWakeTicketTotalRunes {
+						sb.WriteString(notice)
+						usedRunes += len([]rune(notice))
+					}
+					break
+				}
+				sb.WriteString(rcEntry)
+				usedRunes += entryRunes
+				includedMsgIDs = append(includedMsgIDs, m.MsgID)
+				includedChildResults = append(includedChildResults, rcMetas...)
+				continue
+			}
+			allMsgsAreChildRcpts = false
 			fromLabel := formatBusSenderLabel(m.FromMailboxID, m.Meta)
 			prioTag := ""
 			if m.Priority == "urgent" {
@@ -2917,11 +3306,13 @@ func (b *BusBridge) buildWakePromptReadOnly(
 		out = string(r[:maxWakeTicketTotalRunes])
 	}
 	return wakePromptBuildResult{
-		Prompt:           out,
-		IncludedMsgIDs:   includedMsgIDs,
-		IncludedFeedSeqs: includedFeedSeqs,
-		HasOverflow:      hasOverflow,
-		HasContent:       true,
+		Prompt:            out,
+		IncludedMsgIDs:    includedMsgIDs,
+		IncludedFeedSeqs:  includedFeedSeqs,
+		ChildResults:      includedChildResults,
+		OnlyChildReceipts: allMsgsAreChildRcpts && len(includedMsgIDs) > 0 && len(includedFeedSeqs) == 0,
+		HasOverflow:       hasOverflow,
+		HasContent:        true,
 	}
 }
 

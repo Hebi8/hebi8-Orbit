@@ -632,6 +632,8 @@ const (
 	EventHebi8Folded             EventKind = "hebi8.folded"
 	EventTaskChildSpawned        EventKind = "task.child_spawned"
 	EventTaskChildUpdated        EventKind = "task.child_updated"
+	EventTaskChildReceipt        EventKind = "task.child_receipt"
+	EventTasksSeenUpdated        EventKind = "task.seen_updated"
 	EventDelegationSent          EventKind = "delegation.sent"
 	EventAgentAuthUpdated        EventKind = "agent.auth_updated"
 )
@@ -693,6 +695,8 @@ var AllEventKinds = []EventKind{
 	EventHebi8Folded,
 	EventTaskChildSpawned,
 	EventTaskChildUpdated,
+	EventTaskChildReceipt,
+	EventTasksSeenUpdated,
 	EventDelegationSent,
 	EventAgentAuthUpdated,
 }
@@ -813,6 +817,7 @@ const (
 	RunnerMsgApprovalDecide  RunnerWSMessageType = "approval.decision"
 	RunnerMsgSessionClose    RunnerWSMessageType = "session.close"
 	RunnerMsgHeartbeat       RunnerWSMessageType = "runner.heartbeat"
+	RunnerMsgHeartbeatAck    RunnerWSMessageType = "hub.heartbeat_ack"
 	RunnerMsgOutboxBatch     RunnerWSMessageType = "attempt.outbox_batch"
 	RunnerMsgOutboxAck       RunnerWSMessageType = "hub.outbox_ack"
 	RunnerMsgBoardMessage    RunnerWSMessageType = "board.message"
@@ -834,6 +839,7 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgApprovalDecide,
 	RunnerMsgSessionClose,
 	RunnerMsgHeartbeat,
+	RunnerMsgHeartbeatAck,
 	RunnerMsgOutboxBatch,
 	RunnerMsgOutboxAck,
 	RunnerMsgBoardMessage,
@@ -1174,6 +1180,7 @@ const (
 	RunnerCapFSPlainV1   = "fs.plain.v1"
 	RunnerCapQuotasV1    = "quotas.v1"
 	RunnerCapAgentAuthV1 = "agent_auth.v1"
+	RunnerCapLeaseV2     = "lease.v2"
 	RunnerCapAppBundle   = "app_bundle"
 )
 

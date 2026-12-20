@@ -63,8 +63,9 @@ type Config struct {
 	Drivers                 map[protocol.Adapter]AcpAdapterDriver
 	ConfigApplyTimeout      time.Duration
 	ChunkCoalesceWindow     time.Duration
-	DefaultSwarmIdleTimeout time.Duration
-	DeliveryRetryInterval   time.Duration
+	DefaultSwarmIdleTimeout     time.Duration
+	DeliveryRetryInterval       time.Duration
+	OutboxRetransmitMinInterval time.Duration
 	IdleCloseSeconds        int
 	ReconnectInitialDelay   time.Duration
 	ReconnectMaxDelay       time.Duration
@@ -95,6 +96,7 @@ type sessionSlot struct {
 	runtimeState         protocol.SessionRuntimeState
 	inFlightPrompt       bool
 	promptOwnerAttemptID string
+	lastOwnerAttemptID   string
 	delegateToken        string
 	orbitMCPAttached     bool
 	orbitMCPServerName   string
@@ -116,6 +118,7 @@ type pendingApprovalHandle struct {
 	payloadSHA256 string
 	options       []protocol.ApprovalOption
 	ch            chan protocol.ApprovalDecisionPayload
+	resolvedCh    chan protocol.ApprovalState
 	writeMeta     PermissionWriteMeta
 	hasWriteMeta  bool
 }
@@ -136,6 +139,7 @@ type attemptContext struct {
 	providerSessionID        acp.SessionId
 	appliedMode              string
 	promptReturned           bool
+	promptAdjudicatedClean   bool
 	promptSent               bool
 	inFlightPrompts          int
 	lastStopReason           acp.StopReason
@@ -164,6 +168,12 @@ type attemptContext struct {
 	boardDraining            bool
 	swarmIdleTimeout         time.Duration
 	swarmIdleTimer           *time.Timer
+	receivedAtMs             int64
+	leaseDeadline            time.Time
+	leaseTracked             bool
+	leaseLost                bool
+	watchdogStarted          bool
+	attemptCtx               context.Context
 	cancelFn                 context.CancelFunc
 	doneCh                   chan struct{}
 }
@@ -228,13 +238,26 @@ type Runner struct {
 
 	connMu             sync.Mutex
 	wsConn             *websocket.Conn
+	wsConnEpoch        uint64
+	wsHighPrioCh       chan []byte
 	wsSendCh           chan []byte
 	wsDone             chan struct{}
 	hbPeriod           time.Duration
+	leaseTTL           time.Duration
+	hasHubClockSync    bool
+	hubSyncServerMs    int64
+	hubSyncLowerMs     int64
+	hubSyncUpperMs     int64
+	hubSyncMono        time.Time
+	hbSeq              int64
+	hbSentMono         map[int64]time.Time
+	lastHbSentMono     time.Time
 	lastReportedProbes []protocol.AgentProbe
+	outboxTracker      *outboxInFlightTracker
 
 	outboxWakeCh          chan struct{}
 	busSpoolWakeCh        chan struct{}
+	deliveryRetryWakeCh   chan struct{}
 	busSpoolMu            sync.Mutex
 	delegateRetryBackoffs []time.Duration
 	busSpoolRetryBackoffs []time.Duration
@@ -372,8 +395,10 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		cancelledAttempts: map[string]bool{},
 		reservedByAdapter: map[protocol.Adapter]int{},
 		hbPeriod:          10 * time.Second,
-		outboxWakeCh:      make(chan struct{}, 1),
-		busSpoolWakeCh:    make(chan struct{}, 1),
+		outboxTracker:     newOutboxInFlightTracker(),
+		outboxWakeCh:        make(chan struct{}, 1),
+		busSpoolWakeCh:      make(chan struct{}, 1),
+		deliveryRetryWakeCh: make(chan struct{}, 1),
 	}
 	if r.agentAuth == nil && cfg.AgentManager != nil {
 		r.agentAuth = NewAgentAuthManager(AgentAuthManagerConfig{
@@ -1066,6 +1091,9 @@ func (r *Runner) Start(ctx context.Context) error {
 	r.wg.Add(1)
 	go r.outboxPumpLoop()
 
+	r.wg.Add(1)
+	go r.deliveryRetryLoop()
+
 	if r.cfg.IdleCloseSeconds > 0 {
 		r.wg.Add(1)
 		go r.idleSweepLoop()
@@ -1262,6 +1290,12 @@ func (r *Runner) HandleDispatch(dispatch protocol.AttemptDispatchFrame) {
 	if dispatch.SwarmIdleTimeoutMs > 0 {
 		swarmTimeout = time.Duration(dispatch.SwarmIdleTimeoutMs) * time.Millisecond
 	}
+	recvNow := time.Now()
+	refSrvMs := dispatch.ServerTime
+	if refSrvMs <= 0 {
+		refSrvMs = dispatch.DispatchedAt
+	}
+	deadline, tracked := r.translateServerExpiryToLocal(refSrvMs, dispatch.LeaseExpiresAt, recvNow)
 	att := &attemptContext{
 		dispatch:         dispatch,
 		state:            protocol.AttemptLeased,
@@ -1271,6 +1305,9 @@ func (r *Runner) HandleDispatch(dispatch protocol.AttemptDispatchFrame) {
 		boardDelivered:   map[string]bool{},
 		boardQueuedIDs:   map[string]bool{},
 		swarmIdleTimeout: swarmTimeout,
+		receivedAtMs:     recvNow.UnixMilli(),
+		leaseDeadline:    deadline,
+		leaseTracked:     tracked,
 		cancelFn:         cancel,
 		doneCh:           make(chan struct{}),
 	}
@@ -1296,6 +1333,12 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		}
 	}()
 
+	// Wave 3C-1: Pre-start lease check & active lease watchdog BEFORE touching resources, worktrees, or ACP sessions.
+	if r.abortIfLeaseExpiredBeforeStart(att) {
+		return
+	}
+	r.startAttemptLeaseWatchdog(ctx, att)
+
 	// B18: Reject unsupported session adapters explicitly instead of silently running agy.
 	supported := r.supportedAdapters()
 	if protocol.SessionAdapter(dispatch.Adapter).IsValid() && !slices.Contains(supported, dispatch.Adapter) {
@@ -1307,9 +1350,10 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		return
 	}
 
-	// 1. Transition to preparing
+	// 1. Transition to preparing (carrying runnerReceivedAt telemetry)
 	r.setAttemptState(att, protocol.AttemptPreparing, map[string]any{
-		"state": string(protocol.AttemptPreparing),
+		"state":            string(protocol.AttemptPreparing),
+		"runnerReceivedAt": att.receivedAtMs,
 	})
 
 	// 2. Acquire explicitly configured exclusive machine resources atomically in lexicographical order
@@ -1320,7 +1364,13 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		waited := false
 		lastWaitingReason := ""
 		for {
+			if r.abortIfLeaseExpiredBeforeStart(att) {
+				return
+			}
 			if err := ctx.Err(); err != nil {
+				if r.abortIfLeaseExpiredBeforeStart(att) {
+					return
+				}
 				r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
 					"state":       string(protocol.AttemptCancelled),
 					"errorCode":   "CANCELLED",
@@ -1342,6 +1392,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			}
 			select {
 			case <-ctx.Done():
+				if r.abortIfLeaseExpiredBeforeStart(att) {
+					return
+				}
 				r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
 					"state":       string(protocol.AttemptCancelled),
 					"errorCode":   "CANCELLED",
@@ -1358,9 +1411,15 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		}
 	}
 
+	if r.abortIfLeaseExpiredBeforeStart(att) {
+		return
+	}
 	// 3. Prepare isolated worktree and fixed review base SHA
 	worktreePath, baseSHA, err := prepareWorktree(ctx, dispatch, r.cfg.DataDir, r.downloadInputDeliveryBundle)
 	if err != nil {
+		if r.abortIfLeaseExpiredBeforeStart(att) {
+			return
+		}
 		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
 			"state":       string(protocol.AttemptFailed),
 			"errorCode":   "WORKTREE_PREPARE_FAILED",
@@ -1395,6 +1454,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	// S1: Atomically enforce effective MaxLiveWorkers hard cap (per-agent setting or runner config).
 	if r.effectiveMaxLiveWorkers(dispatch.Adapter) > 0 {
 		if err := r.reserveLiveWorkerSlot(ctx, att, wbSessionID); err != nil {
+			if r.abortIfLeaseExpiredBeforeStart(att) {
+				return
+			}
 			r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
 				"state":       string(protocol.AttemptCancelled),
 				"errorCode":   "CANCELLED",
@@ -1403,9 +1465,18 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			return
 		}
 	}
+	if r.abortIfLeaseExpiredBeforeStart(att) {
+		return
+	}
 	slot := r.getOrCreateSessionSlot(wbSessionID)
 
 	slot.mu.Lock()
+	if r.checkAndMarkLeaseLost(att) {
+		slot.mu.Unlock()
+		r.releaseWorkerReservation(att)
+		r.abortIfLeaseExpiredBeforeStart(att)
+		return
+	}
 	sid, promptText, needsRetiredSweep, restoreThoughtOptID, restoreThoughtOptVal, err := r.ensureSessionReadyLocked(ctx, att, slot)
 	if err != nil {
 		slot.runtimeState = protocol.SessionDead
@@ -1415,6 +1486,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		slot.mu.Unlock()
 		r.sweepRetiredDrivers()
 		r.releaseWorkerReservation(att)
+		if r.abortIfLeaseExpiredBeforeStart(att) {
+			return
+		}
 		errCode := "SESSION_PREPARE_FAILED"
 		if strings.Contains(err.Error(), "CONFIG_APPLY_FAILED") {
 			errCode = "CONFIG_APPLY_FAILED"
@@ -1438,6 +1512,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	slot.runtimeState = protocol.SessionLive
 	slot.inFlightPrompt = true
 	slot.promptOwnerAttemptID = dispatch.AttemptID
+	slot.lastOwnerAttemptID = dispatch.AttemptID
 	slot.lastActivityAt = time.Now()
 
 	att.mu.Lock()
@@ -1445,6 +1520,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	att.providerSessionID = sid
 	att.inFlightPrompts++
 	att.promptReturned = false
+	att.promptAdjudicatedClean = false
 	att.usageUpdated = false
 	drv := att.driver
 	att.mu.Unlock()
@@ -1483,6 +1559,31 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	// Session is now live and counted under slotMeta -> release pre-creation reservation
 	r.releaseWorkerReservation(att)
 
+	// Final pre-prompt lease gate right before entering running / sending ACP prompt
+	if r.checkAndMarkLeaseLost(att) {
+		slot.mu.Lock()
+		if slot.promptOwnerAttemptID == dispatch.AttemptID {
+			slot.inFlightPrompt = false
+			slot.promptOwnerAttemptID = ""
+		}
+		r.syncSlotMetaLocked(slot)
+		slot.mu.Unlock()
+		att.mu.Lock()
+		if att.inFlightPrompts > 0 {
+			att.inFlightPrompts--
+		}
+		att.promptReturned = true
+		att.mu.Unlock()
+		r.mu.Lock()
+		if r.sessionOwner[sid] == dispatch.AttemptID {
+			delete(r.sessionOwner, sid)
+		}
+		r.mu.Unlock()
+		r.abortIfLeaseExpiredBeforeStart(att)
+		return
+	}
+	r.startAttemptLeaseWatchdog(ctx, att)
+
 	// 5. Enter running state and send ACP session/prompt
 	r.setAttemptState(att, protocol.AttemptRunning, map[string]any{
 		"state":             string(protocol.AttemptRunning),
@@ -1511,6 +1612,29 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if drvErr != nil {
 		promptErr = drvErr
 	} else {
+		if r.checkAndMarkLeaseLost(att) {
+			slot.mu.Lock()
+			if slot.promptOwnerAttemptID == dispatch.AttemptID {
+				slot.inFlightPrompt = false
+				slot.promptOwnerAttemptID = ""
+			}
+			r.syncSlotMetaLocked(slot)
+			slot.mu.Unlock()
+			att.mu.Lock()
+			if att.inFlightPrompts > 0 {
+				att.inFlightPrompts--
+			}
+			att.promptReturned = true
+			att.mu.Unlock()
+			att.promptDoneOnce.Do(func() { close(att.promptDoneCh) })
+			r.mu.Lock()
+			if r.sessionOwner[sid] == dispatch.AttemptID {
+				delete(r.sessionOwner, sid)
+			}
+			r.mu.Unlock()
+			r.abortIfLeaseExpiredBeforeStart(att)
+			return
+		}
 		att.mu.Lock()
 		att.promptSent = true
 		att.mu.Unlock()
@@ -1597,6 +1721,21 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 
 	// B1: ALWAYS adjudicate promptErr and ACP StopReason FIRST — an earlier in-flight `orbit deliver --final`
 	// MUST NEVER promote an errored, cancelled, refused, or truncated prompt into `succeeded`!
+	att.mu.Lock()
+	leaseLostDuringPrompt := att.leaseLost
+	att.mu.Unlock()
+	if leaseLostDuringPrompt {
+		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		r.isolateAndCloseSessionIfOwnedByAttempt(dispatch.AttemptID, slot, sid)
+		r.finalizeAttemptDurable(att, protocol.AttemptExpired, map[string]any{
+			"state":                string(protocol.AttemptExpired),
+			"sessionLocked":        true,
+			"errorCode":            "LEASE_EXPIRED_DURING_EXECUTION",
+			"errorDetail":          "Runner 本地检测到租约已过期，已停止发起后续工作，请先核对现场",
+			"executionDisposition": string(protocol.ExecutionPossiblyExecuted),
+		})
+		return
+	}
 	if promptErr != nil {
 		r.coalescer.FlushAttempt(dispatch.AttemptID)
 		if errors.Is(ctx.Err(), context.Canceled) {
@@ -1670,6 +1809,12 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		return
 	}
 
+	att.mu.Lock()
+	att.promptAdjudicatedClean = (att.inFlightPrompts == 0 && !att.finalized && !att.leaseLost)
+	finalReq = att.finalRequested
+	explicitDlvID = att.explicitFinalDeliveryID
+	att.mu.Unlock()
+
 	// B2: If `orbit deliver --final` ran during the in-flight Prompt() AND the prompt ended cleanly (end_turn),
 	// finalize now after Prompt() has released exclusive sessionOwner ownership.
 	if finalReq {
@@ -1678,7 +1823,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		activeWorkers := att.tracker.ActiveWorkerCount()
 		sessionLocked := false
 		if activeWorkers > 0 {
-			r.isolateAndCloseSession(slot, sid)
+			r.isolateAndCloseSessionIfOwnedByAttempt(dispatch.AttemptID, slot, sid)
 			sessionLocked = true
 		}
 		_, _, rejCount, nonZeroCount := att.tracker.Stats()
@@ -1715,8 +1860,22 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			"activeWorkers":  att.tracker.ActiveWorkerNames(),
 		})
 		r.armSwarmIdleTimer(att, slot)
-		// Stay alive keeping sessionOwner[sid] bound until explicit `orbit deliver --final`, cancel, or swarm_idle_timeout!
+		// Stay alive keeping sessionOwner[sid] bound until explicit `orbit deliver --final`, cancel, lease expiry, or swarm_idle_timeout!
 		<-ctx.Done()
+		att.mu.Lock()
+		alreadyFinalSwarm := att.finalized
+		att.mu.Unlock()
+		if !alreadyFinalSwarm && r.checkAndMarkLeaseLost(att) {
+			r.coalescer.FlushAttempt(dispatch.AttemptID)
+			r.isolateAndCloseSessionIfOwnedByAttempt(dispatch.AttemptID, slot, sid)
+			r.finalizeAttemptDurable(att, protocol.AttemptExpired, map[string]any{
+				"state":                string(protocol.AttemptExpired),
+				"sessionLocked":        true,
+				"errorCode":            "LEASE_EXPIRED_DURING_EXECUTION",
+				"errorDetail":          "Runner 本地检测到租约已过期，已停止发起后续工作，请先核对现场",
+				"executionDisposition": string(protocol.ExecutionPossiblyExecuted),
+			})
+		}
 		return
 	}
 
@@ -1733,8 +1892,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	autoDeliveryID := ""
 	if !isInternalRollover && !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != "" {
 		if hasPendingFinal, err := r.outbox.HasUnemittedFinalDelivery(ctx, dispatch.AttemptID); err == nil && hasPendingFinal {
-			go r.retryPendingDeliveries(r.runCtx)
-			<-ctx.Done()
+			r.waitPendingDeliveryOrSettleLeaseLoss(ctx, att, slot, sid)
 			return
 		}
 		att.mu.Lock()
@@ -1827,9 +1985,8 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			if pendingRetry {
 				// Transient network failure after checkpoint was durably saved to pending_deliveries:
 				// wait for retryPendingDeliveries to publish the delivery FIRST and then emit the
-				// persisted terminal state (succeeded OR needs_verification) atomically.
-				go r.retryPendingDeliveries(r.runCtx)
-				<-ctx.Done()
+				// persisted terminal state (succeeded OR needs_verification) atomically, or settle on lease loss.
+				r.waitPendingDeliveryOrSettleLeaseLoss(ctx, att, slot, sid)
 				return
 			}
 			if finalizedAtomically {
@@ -3665,6 +3822,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	if !attActive {
 		return http.StatusUnauthorized, nil, errors.New("session has no active attempt")
 	}
+	if r.checkAndMarkLeaseLost(att) {
+		return http.StatusConflict, nil, errors.New("attempt lease expired")
+	}
 
 	// Independently enforce read-only/plan session mode at the Socket execution boundary for write actions.
 	effectiveMode := attMode
@@ -4612,7 +4772,14 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 		summary = "Agent delivery"
 	}
 
+	att.mu.Lock()
+	attAlreadyFinalized := att.finalized
+	att.mu.Unlock()
+
 	if protocol.IsVirtualProjectID(dispatch.ProjectID) || dispatch.MirrorBarePath == "" {
+		if attAlreadyFinalized || r.checkAndMarkLeaseLost(att) {
+			return resp, fmt.Errorf("attempt %s lease expired or already finalized; refusing new delivery", dispatch.AttemptID)
+		}
 		dlvID := strings.TrimSpace(req.DeliveryID)
 		if dlvID == "" {
 			dlvID = "dlv_" + ulid.Make().String()
@@ -4719,6 +4886,9 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 	}
 
 	if !reusedPending {
+		if attAlreadyFinalized || r.checkAndMarkLeaseLost(att) {
+			return resp, fmt.Errorf("attempt %s lease expired or already finalized; refusing new checkpoint delivery", dispatch.AttemptID)
+		}
 		dlvID := reqDlvID
 		if dlvID == "" {
 			dlvID = "dlv_" + ulid.Make().String()
@@ -4791,11 +4961,16 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 
 	activeWorkers := att.tracker.ActiveWorkerCount()
 	att.mu.Lock()
-	noInFlightPrompt := att.promptReturned && att.inFlightPrompts == 0
-	alreadyFinal := att.finalized
+	noInFlightPrompt := att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0
+	leaseExpiredNow := att.leaseLost || (att.leaseTracked && !att.leaseDeadline.IsZero() && time.Now().After(att.leaseDeadline))
+	shouldFinalizeNow := noInFlightPrompt && !att.finalized && !att.finalizing && !leaseExpiredNow && (req.Final || pd.IsFinal || activeWorkers == 0)
+	if shouldFinalizeNow {
+		att.finalizing = true
+	}
 	att.mu.Unlock()
-
-	shouldFinalizeNow := noInFlightPrompt && !alreadyFinal && (req.Final || pd.IsFinal || activeWorkers == 0)
+	if leaseExpiredNow {
+		r.markAttemptLeaseLost(att)
+	}
 
 	dlvPayload := map[string]any{
 		"deliveryId": pd.DeliveryID,
@@ -4812,7 +4987,7 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 		att.ackPendingWG.Wait()
 		if activeWorkers > 0 {
 			// B2: --final while swarm workers are still active -> isolate & close old SID before releasing!
-			r.isolateAndCloseSession(slot, sid)
+			r.isolateAndCloseSessionIfOwnedByAttempt(dispatch.AttemptID, slot, sid)
 			sessionLocked = true
 		}
 		_, _, rejCount, nonZeroCount := att.tracker.Stats()
@@ -4844,13 +5019,28 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 			finalPayload,
 		)
 		if err != nil {
+			if shouldFinalizeNow {
+				att.mu.Lock()
+				att.finalizing = false
+				att.mu.Unlock()
+			}
 			return resp, fmt.Errorf("emit delivery atomically: %w", err)
+		}
+		if !emitted && shouldFinalizeNow {
+			att.mu.Lock()
+			att.finalizing = false
+			att.mu.Unlock()
+			shouldFinalizeNow = false
 		}
 		if emitted {
 			r.wakeOutboxPump()
 		}
 	} else if shouldFinalizeNow {
-		if err := r.finalizeAttempt(att, protocol.AttemptSucceeded, finalPayload); err != nil {
+		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		if _, err := r.enqueueOutbox(context.Background(), dispatch.AttemptID, dispatch.LeaseToken, protocol.OutboxFrameState, finalPayload); err != nil {
+			att.mu.Lock()
+			att.finalizing = false
+			att.mu.Unlock()
 			return resp, fmt.Errorf("finalize attempt: %w", err)
 		}
 	}
@@ -5474,7 +5664,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	attemptID := r.sessionOwner[req.SessionId]
 	att := r.attempts[attemptID]
 	r.mu.Unlock()
-	if att == nil {
+	if att == nil || r.checkAndMarkLeaseLost(att) {
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	}
 
@@ -5568,6 +5758,9 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 			"actorId":    r.cfg.MachineID,
 			"payload":    auditPayload,
 		})
+		if r.checkAndMarkLeaseLost(att) {
+			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+		}
 		return acp.RequestPermissionResponse{
 			Outcome: acp.NewRequestPermissionOutcomeSelected(acp.PermissionOptionId(autoOpt)),
 		}, nil
@@ -5611,13 +5804,18 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 		payloadSHA256: payloadSHA,
 		options:       options,
 		ch:            make(chan protocol.ApprovalDecisionPayload, 1),
+		resolvedCh:    make(chan protocol.ApprovalState, 1),
 		writeMeta:     writeMeta,
 		hasWriteMeta:  hasWriteMeta,
 	}
 
 	att.mu.Lock()
-	if att.finalized {
+	if att.finalized || att.leaseLost || (att.leaseTracked && !att.leaseDeadline.IsZero() && time.Now().After(att.leaseDeadline)) {
+		wasExpired := !att.finalized
 		att.mu.Unlock()
+		if wasExpired {
+			r.markAttemptLeaseLost(att)
+		}
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	}
 	prevState := att.state
@@ -5673,21 +5871,39 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, fmt.Errorf("persist approval_request outbox: %w", err)
 	}
 
+	reportOutcome := func(out protocol.ApprovalState) {
+		if handle.resolvedCh != nil {
+			select {
+			case handle.resolvedCh <- out:
+			default:
+			}
+		}
+	}
+
 	// Wait for human decision via approval.decision or hub.welcome.reconcile.redeliverApprovals
 	select {
 	case dec, ok := <-handle.ch:
-		if !ok || dec.Expired || dec.OptionID == "" {
+		if !ok || dec.Expired || dec.OptionID == "" || r.checkAndMarkLeaseLost(att) {
+			reportOutcome("")
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		}
-		if !isRejectedPermissionOption(options, dec.OptionID) && isNonReadOnlyPermissionRequest(req) {
+		rejected := isRejectedPermissionOption(options, dec.OptionID)
+		if !rejected && isNonReadOnlyPermissionRequest(req) {
 			att.markNonReadOnlyTool()
+		}
+		if rejected {
+			reportOutcome(protocol.ApprovalConsumedRejected)
+		} else {
+			reportOutcome(protocol.ApprovalConsumedAllowed)
 		}
 		return acp.RequestPermissionResponse{
 			Outcome: acp.NewRequestPermissionOutcomeSelected(acp.PermissionOptionId(dec.OptionID)),
 		}, nil
 	case <-ctx.Done():
+		reportOutcome("")
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	case <-r.runCtx.Done():
+		reportOutcome("")
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	}
 }
@@ -5813,10 +6029,25 @@ func (r *Runner) HandleApprovalDecision(dec protocol.ApprovalDecisionPayload) {
 		r.armSwarmIdleTimer(att, slot)
 	}
 
-	// 3. Deliver decision to waiting ACP RequestPermission goroutine
+	// 3. Deliver decision to waiting ACP RequestPermission goroutine and await actual ACP outcome
 	select {
 	case handle.ch <- dec:
 	default:
+	}
+	if handle.resolvedCh != nil {
+		select {
+		case actualOutcome := <-handle.resolvedCh:
+			if actualOutcome == "" {
+				// RequestPermission cancelled due to lease expiry / attempt cancellation at the boundary ->
+				// do NOT persist or acknowledge ApprovalConsumedAllowed!
+				return
+			}
+			outcome = actualOutcome
+		case <-r.runCtx.Done():
+			return
+		case <-time.After(10 * time.Second):
+			return
+		}
 	}
 
 	// B6: When backed by a real ACP stdio connection, wait strictly until acp-go-sdk finishes
@@ -6440,11 +6671,34 @@ func (r *Runner) setAttemptState(att *attemptContext, st protocol.AttemptState, 
 // finalizeAttempt writes the terminal state frame to the local SQLite Outbox FIRST, and ONLY
 // after durable persistence mutates att.finalized, releases resources, clears sessionOwner,
 // and cancels the attempt context (B19).
+func (r *Runner) waitPendingDeliveryOrSettleLeaseLoss(ctx context.Context, att *attemptContext, slot *sessionSlot, sid acp.SessionId) {
+	r.wakeDeliveryRetry()
+	<-ctx.Done()
+	att.mu.Lock()
+	alreadyFinal := att.finalized
+	att.mu.Unlock()
+	if !alreadyFinal && r.checkAndMarkLeaseLost(att) {
+		r.coalescer.FlushAttempt(att.dispatch.AttemptID)
+		r.isolateAndCloseSessionIfOwnedByAttempt(att.dispatch.AttemptID, slot, sid)
+		r.finalizeAttemptDurable(att, protocol.AttemptExpired, map[string]any{
+			"state":                string(protocol.AttemptExpired),
+			"sessionLocked":        true,
+			"errorCode":            "LEASE_EXPIRED_DURING_EXECUTION",
+			"errorDetail":          "Runner 本地检测到租约已过期，已停止发起后续工作，请先核对现场",
+			"executionDisposition": string(protocol.ExecutionPossiblyExecuted),
+		})
+	}
+}
+
 func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.AttemptState, payload map[string]any) error {
 	att.mu.Lock()
-	if att.finalized || att.finalizing {
+	if att.finalized {
 		att.mu.Unlock()
 		return nil
+	}
+	if att.finalizing {
+		att.mu.Unlock()
+		return errors.New("attempt finalization currently in progress")
 	}
 	att.finalizing = true
 	attemptID := att.dispatch.AttemptID
@@ -6590,6 +6844,12 @@ func (r *Runner) HandleBoardMessage(frame protocol.BoardMessageDispatchFrame) {
 
 func (r *Runner) drainBoardMessages(att *attemptContext) {
 	for {
+		if r.checkAndMarkLeaseLost(att) {
+			att.mu.Lock()
+			att.boardDraining = false
+			att.mu.Unlock()
+			return
+		}
 		att.mu.Lock()
 		if att.finalized || att.state != protocol.AttemptSwarmMonitoring || len(att.boardQueue) == 0 {
 			att.boardDraining = false
@@ -6632,15 +6892,28 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			if !slot.inFlightPrompt {
 				slot.inFlightPrompt = true
 				slot.promptOwnerAttemptID = attemptID
+				slot.lastOwnerAttemptID = attemptID
 				att.mu.Lock()
 				att.inFlightPrompts++
 				att.promptReturned = false
+				att.promptAdjudicatedClean = false
 				att.mu.Unlock()
 				acquired = true
 			}
 			slot.mu.Unlock()
 			if !acquired {
+				att.mu.Lock()
+				actxWait := att.attemptCtx
+				att.mu.Unlock()
+				if actxWait == nil {
+					actxWait = r.runCtx
+				}
 				select {
+				case <-actxWait.Done():
+					att.mu.Lock()
+					att.boardDraining = false
+					att.mu.Unlock()
+					return
 				case <-r.runCtx.Done():
 					att.mu.Lock()
 					att.boardDraining = false
@@ -6651,8 +6924,32 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			}
 		}
 
+		if r.checkAndMarkLeaseLost(att) {
+			slot.mu.Lock()
+			if slot.promptOwnerAttemptID == attemptID {
+				slot.inFlightPrompt = false
+				slot.promptOwnerAttemptID = ""
+			}
+			r.syncSlotMetaLocked(slot)
+			slot.mu.Unlock()
+			att.mu.Lock()
+			if att.inFlightPrompts > 0 {
+				att.inFlightPrompts--
+			}
+			att.promptReturned = (att.inFlightPrompts == 0)
+			att.boardDraining = false
+			att.mu.Unlock()
+			return
+		}
+
+		att.mu.Lock()
+		baseCtx := att.attemptCtx
+		att.mu.Unlock()
+		if baseCtx == nil {
+			baseCtx = r.runCtx
+		}
 		msgText := fmt.Sprintf("[Board Message #%d from %s targeting @%s]\n%s", frame.Seq, frame.AuthorName, frame.TargetMention, frame.Body)
-		pctx, cancel := context.WithTimeout(r.runCtx, 2*time.Minute)
+		pctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 		var resp acp.PromptResponse
 		var err error
 		att.mu.Lock()
@@ -6693,6 +6990,10 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 		cleanTurn := err == nil && (resp.StopReason == acp.StopReasonEndTurn || resp.StopReason == "")
 		if cleanTurn {
 			att.mu.Lock()
+			att.promptAdjudicatedClean = (att.inFlightPrompts == 0 && !att.finalized && !att.leaseLost)
+			finalReq = att.finalRequested
+			explicitDlvID = att.explicitFinalDeliveryID
+			alreadyFinal = att.finalized
 			if frame.MessageID != "" {
 				att.boardDelivered[frame.MessageID] = true
 				delete(att.boardQueuedIDs, frame.MessageID)
@@ -6713,6 +7014,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			})
 		} else {
 			att.mu.Lock()
+			att.promptAdjudicatedClean = false
 			if frame.MessageID != "" {
 				delete(att.boardQueuedIDs, frame.MessageID)
 			}
@@ -6727,7 +7029,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			activeWorkers := att.tracker.ActiveWorkerCount()
 			sessionLocked := false
 			if activeWorkers > 0 {
-				r.isolateAndCloseSession(slot, sid)
+				r.isolateAndCloseSessionIfOwnedByAttempt(attemptID, slot, sid)
 				sessionLocked = true
 			}
 			_, _, rejCount, nonZeroCount := att.tracker.Stats()
@@ -6773,6 +7075,7 @@ func (r *Runner) pruneFinalizedAttemptIfDrained(ctx context.Context, attemptID s
 			delete(r.attempts, attemptID)
 		}
 		r.mu.Unlock()
+		r.outboxTracker.dropAttempt(attemptID)
 	}
 }
 
@@ -6810,6 +7113,13 @@ func (r *Runner) enqueueOutbox(
 func (r *Runner) wakeOutboxPump() {
 	select {
 	case r.outboxWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runner) wakeDeliveryRetry() {
+	select {
+	case r.deliveryRetryWakeCh <- struct{}{}:
 	default:
 	}
 }
@@ -6898,6 +7208,7 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	helloSentNow := time.Now()
 	wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
 	err = conn.Write(wctx, websocket.MessageText, helloBytes)
 	wcancel()
@@ -6938,23 +7249,31 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	if err := r.reconcilePrepared(ctx); err != nil {
 		return err
 	}
-	// Register active WS connection + send queue
+	// Register active WS connection + dual priority send queues (heartbeats/RPCs ahead of bulk Outbox)
+	highPrioCh := make(chan []byte, 64)
 	sendCh := make(chan []byte, 256)
 	doneCh := make(chan struct{})
+	welcomeRecvNow := time.Now()
 	r.connMu.Lock()
 	r.wsConn = conn
+	r.wsConnEpoch++
+	r.wsHighPrioCh = highPrioCh
 	r.wsSendCh = sendCh
 	r.wsDone = doneCh
 	r.lastReportedProbes = append([]protocol.AgentProbe(nil), hello.AgentProbes...)
 	if welcome.HeartbeatIntervalMs > 0 {
 		r.hbPeriod = time.Duration(welcome.HeartbeatIntervalMs) * time.Millisecond
 	}
+	r.hbSentMono = map[int64]time.Time{}
+	r.lastHbSentMono = time.Time{}
 	r.connMu.Unlock()
+	r.recordHubClockSync(welcome.ServerTime, welcome.LeaseTtlMs, helloSentNow, welcomeRecvNow)
 
 	defer func() {
 		r.connMu.Lock()
 		if r.wsConn == conn {
 			r.wsConn = nil
+			r.wsHighPrioCh = nil
 			r.wsSendCh = nil
 			r.wsDone = nil
 			r.lastReportedProbes = nil
@@ -6966,7 +7285,11 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	// Apply hub.welcome reconciliation
 	for aid, ackedSeq := range welcome.Reconcile.AckedOutboxByAttempt {
 		_ = r.outbox.AckUpTo(ctx, aid, ackedSeq)
+		r.outboxTracker.clearOnAck(aid, ackedSeq)
 		r.pruneFinalizedAttemptIfDrained(ctx, aid)
+	}
+	for aid, expMs := range welcome.Reconcile.LeaseExpiresByAttempt {
+		r.updateAttemptLeaseFromServerWithAnchor(aid, welcome.ServerTime, expMs, helloSentNow, welcomeRecvNow)
 	}
 	for _, abortID := range welcome.Reconcile.AbortAttemptIDs {
 		r.HandleCancel(protocol.AttemptCancelFrame{AttemptID: abortID})
@@ -6977,11 +7300,6 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	for _, pendingBM := range welcome.Reconcile.PendingBoardMessages {
 		r.HandleBoardMessage(pendingBM)
 	}
-
-	// Retry any offline pending deliveries and wake outbox & bus spool flushes immediately
-	r.retryPendingDeliveries(ctx)
-	r.wakeOutboxPump()
-	r.wakeBusSpoolDrain()
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
@@ -7060,27 +7378,44 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 			})
 		}
 	}
-	// Write pump
+	// Write pump: always drain highPrioCh (heartbeats & RPC replies) ahead of bulk Outbox data frames
 	ioWG.Add(1)
 	go func() {
 		defer ioWG.Done()
 		defer cancelConn()
+		writeMsg := func(msg []byte) bool {
+			wctx, cancel := context.WithTimeout(connCtx, 10*time.Second)
+			err := conn.Write(wctx, websocket.MessageText, msg)
+			cancel()
+			return err == nil
+		}
 		for {
 			select {
 			case <-connCtx.Done():
 				return
+			case msg := <-highPrioCh:
+				if !writeMsg(msg) {
+					return
+				}
+				continue
+			default:
+			}
+			select {
+			case <-connCtx.Done():
+				return
+			case msg := <-highPrioCh:
+				if !writeMsg(msg) {
+					return
+				}
 			case msg := <-sendCh:
-				wctx, cancel := context.WithTimeout(connCtx, 10*time.Second)
-				err := conn.Write(wctx, websocket.MessageText, msg)
-				cancel()
-				if err != nil {
+				if !writeMsg(msg) {
 					return
 				}
 			}
 		}
 	}()
 
-	// Heartbeat loop
+	// Heartbeat loop (started BEFORE async delivery retries so slow blob/bundle uploads never starve lease renewals)
 	ioWG.Add(1)
 	go func() {
 		defer ioWG.Done()
@@ -7092,10 +7427,16 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				hb := r.buildHeartbeat(connCtx)
-				_ = r.sendWSJSON(hb)
+				_ = r.sendHighPrioWSJSON(hb)
 			}
 		}
 	}()
+
+	// Wake Runner-lifetime pending delivery retry worker non-blockingly so WS disconnect/reconnect
+	// never stalls ioWG.Wait() behind a slow blob/bundle upload holding deliverMu.
+	r.wakeDeliveryRetry()
+	r.wakeOutboxPump()
+	r.wakeBusSpoolDrain()
 
 	// Read loop
 	for {
@@ -7152,10 +7493,19 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 					_, _ = r.CloseSessionSafely(r.runCtx, wbID)
 				}(f.WBSessionID)
 			}
+		case protocol.RunnerMsgHeartbeatAck:
+			var f protocol.HubHeartbeatAckFrame
+			if json.Unmarshal(data, &f) == nil {
+				r.handleHubHeartbeatAck(f)
+			}
 		case protocol.RunnerMsgOutboxAck:
 			var f protocol.HubOutboxAckFrame
 			if json.Unmarshal(data, &f) == nil {
+				if f.AcceptedMode == protocol.OutboxModeLateHistory {
+					r.markAttemptLeaseLostByID(f.AttemptID)
+				}
 				_ = r.outbox.AckUpTo(ctx, f.AttemptID, f.AckedOutboxSeq)
+				r.outboxTracker.clearOnAck(f.AttemptID, f.AckedOutboxSeq)
 				r.pruneFinalizedAttemptIfDrained(ctx, f.AttemptID)
 				r.wakeOutboxPump()
 			}
@@ -7233,20 +7583,22 @@ func (r *Runner) sendWSJSON(v any) error {
 func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame {
 	r.mu.Lock()
 	type snapAtt struct {
-		attemptID  string
-		leaseToken string
-		state      protocol.AttemptState
-		finalized  bool
-		approvals  []string
+		attemptID    string
+		leaseToken   string
+		state        protocol.AttemptState
+		finalized    bool
+		receivedAtMs int64
+		approvals    []string
 	}
 	snaps := make([]snapAtt, 0, len(r.attempts))
 	for _, a := range r.attempts {
 		a.mu.Lock()
 		s := snapAtt{
-			attemptID:  a.dispatch.AttemptID,
-			leaseToken: a.dispatch.LeaseToken,
-			state:      a.state,
-			finalized:  a.finalized,
+			attemptID:    a.dispatch.AttemptID,
+			leaseToken:   a.dispatch.LeaseToken,
+			state:        a.state,
+			finalized:    a.finalized,
+			receivedAtMs: a.receivedAtMs,
 		}
 		if !a.finalized {
 			for aprID := range a.pendingApprovals {
@@ -7261,11 +7613,14 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	liveAttempts := make([]protocol.LiveAttemptInfo, 0, len(snaps))
 	liveApprovals := []string{}
 	for _, s := range snaps {
+		oldestPending := r.outbox.OldestUnackedTimestamp(ctx, s.attemptID)
 		if !s.finalized {
 			liveAttempts = append(liveAttempts, protocol.LiveAttemptInfo{
-				AttemptID:  s.attemptID,
-				LeaseToken: s.leaseToken,
-				State:      s.state,
+				AttemptID:             s.attemptID,
+				LeaseToken:            s.leaseToken,
+				State:                 s.state,
+				RunnerReceivedAt:      s.receivedAtMs,
+				OldestPendingOutboxAt: oldestPending,
 			})
 			liveApprovals = append(liveApprovals, s.approvals...)
 			continue
@@ -7276,10 +7631,12 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 		hasUnemitted, _ := r.outbox.HasUnemittedDeliveriesForAttempt(ctx, s.attemptID)
 		if hasUnacked || hasUnemitted {
 			liveAttempts = append(liveAttempts, protocol.LiveAttemptInfo{
-				AttemptID:    s.attemptID,
-				LeaseToken:   s.leaseToken,
-				State:        s.state,
-				PendingFinal: true,
+				AttemptID:             s.attemptID,
+				LeaseToken:            s.leaseToken,
+				State:                 s.state,
+				PendingFinal:          true,
+				RunnerReceivedAt:      s.receivedAtMs,
+				OldestPendingOutboxAt: oldestPending,
 			})
 		}
 	}
@@ -7297,7 +7654,7 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	var agentProbes []protocol.AgentProbe
 	var agentQuotas []protocol.AgentQuotaSnapshot
 	var configRev int64
-	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1}
+	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapLeaseV2}
 	if r.inAppBundle() {
 		caps = append(caps, protocol.RunnerCapAppBundle)
 	}
@@ -7704,7 +8061,7 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 		res.Error = fmt.Sprintf("unknown rpc op %q", req.Op)
 	}
 
-	if err := r.sendWSJSON(res); err == nil && req.Op == "self_update_restart" && res.OK { r.scheduleUpdateRestart() }
+	if err := r.sendHighPrioWSJSON(res); err == nil && req.Op == "self_update_restart" && res.OK { r.scheduleUpdateRestart() }
 }
 
 func (r *Runner) effectiveBrowseRoots(args map[string]any) []string {
@@ -7748,15 +8105,17 @@ func (r *Runner) buildHeartbeat(ctx context.Context) protocol.RunnerHeartbeatFra
 	for _, s := range snaps {
 		if !s.finalized {
 			leases = append(leases, protocol.LiveAttemptLease{
-				AttemptID:  s.attemptID,
-				LeaseToken: s.leaseToken,
+				AttemptID:             s.attemptID,
+				LeaseToken:            s.leaseToken,
+				OldestPendingOutboxAt: r.outbox.OldestUnackedTimestamp(ctx, s.attemptID),
 			})
 			continue
 		}
 		if hasUnacked, _ := r.outbox.HasUnackedItems(ctx, s.attemptID); hasUnacked {
 			leases = append(leases, protocol.LiveAttemptLease{
-				AttemptID:  s.attemptID,
-				LeaseToken: s.leaseToken,
+				AttemptID:             s.attemptID,
+				LeaseToken:            s.leaseToken,
+				OldestPendingOutboxAt: r.outbox.OldestUnackedTimestamp(ctx, s.attemptID),
 			})
 		}
 	}
@@ -7766,8 +8125,10 @@ func (r *Runner) buildHeartbeat(ctx context.Context) protocol.RunnerHeartbeatFra
 		resources = r.cfg.ResourceProbe(ctx)
 	}
 	busPending, outboxPending := r.outbox.sampleSpool(ctx)
+	hbSeq := r.nextHeartbeatSeqAndRecordSent(time.Now())
 	return protocol.RunnerHeartbeatFrame{
 		Type:                   protocol.RunnerMsgHeartbeat,
+		HeartbeatSeq:           hbSeq,
 		MachineID:              r.cfg.MachineID,
 		RunnerInstanceID:       r.instanceID,
 		Adapters:               r.supportedAdapters(),
@@ -7885,16 +8246,23 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 				}
 			} else {
 				att.mu.Lock()
-				noInFlightPrompt := att.promptReturned && att.inFlightPrompts == 0
-				alreadyFinal := att.finalized
+				noInFlightPrompt := att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0
+				leaseExpiredNow := att.leaseLost || (att.leaseTracked && !att.leaseDeadline.IsZero() && time.Now().After(att.leaseDeadline))
+				canClaimFinal := noInFlightPrompt && !att.finalized && !att.finalizing && !leaseExpiredNow
+				if canClaimFinal {
+					att.finalizing = true
+				}
 				sid := att.providerSessionID
 				slot := att.slot
 				att.mu.Unlock()
-				if noInFlightPrompt && !alreadyFinal {
+				if leaseExpiredNow {
+					r.markAttemptLeaseLost(att)
+				}
+				if canClaimFinal {
 					emitFinal = true
 					sessionLocked := false
 					if termState == protocol.AttemptNeedsVerification || att.tracker.ActiveWorkerCount() > 0 {
-						r.isolateAndCloseSession(slot, sid)
+						r.isolateAndCloseSessionIfOwnedByAttempt(pd.AttemptID, slot, sid)
 						sessionLocked = true
 					}
 					_, _, rejCount, nonZeroCount := att.tracker.Stats()
@@ -7944,13 +8312,23 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 			finalPayload,
 		)
 		if err != nil {
+			if att != nil && emitFinal {
+				att.mu.Lock()
+				att.finalizing = false
+				att.mu.Unlock()
+			}
 			continue
+		}
+		if !emitted && att != nil && emitFinal {
+			att.mu.Lock()
+			att.finalizing = false
+			att.mu.Unlock()
 		}
 		if emitted {
 			r.wakeOutboxPump()
 		}
 		if att != nil {
-			if emitFinal {
+			if emitFinal && emitted {
 				r.completeInMemoryFinalize(att, termState)
 			} else {
 				deliveredFP, _ := commitTreeHash(ctx, pd.RepoRoot, pd.HeadSHA)
@@ -7959,7 +8337,7 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 				if deliveredFP != "" {
 					att.lastDeliveredFingerprint = deliveredFP
 				}
-				if pd.IsFinal && !att.promptReturned {
+				if pd.IsFinal && !(att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0) {
 					att.finalRequested = true
 					att.explicitFinalDeliveryID = pd.DeliveryID
 				}
@@ -7969,36 +8347,79 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 	}
 }
 
+func (r *Runner) deliveryRetryLoop() {
+	defer r.wg.Done()
+	deliveryRetryTicker := time.NewTicker(r.cfg.DeliveryRetryInterval)
+	defer deliveryRetryTicker.Stop()
+	runPass := func() {
+		r.retryPendingDeliveries(r.runCtx)
+		r.wakeBusSpoolDrain()
+		r.wakeOutboxPump()
+	}
+	for {
+		select {
+		case <-r.runCtx.Done():
+			return
+		case <-r.deliveryRetryWakeCh:
+			runPass()
+		case <-deliveryRetryTicker.C:
+			runPass()
+		}
+	}
+}
+
 func (r *Runner) outboxPumpLoop() {
 	defer r.wg.Done()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	// B13: Periodically retry failed pending deliveries even while WS stays continuously connected.
-	deliveryRetryTicker := time.NewTicker(r.cfg.DeliveryRetryInterval)
-	defer deliveryRetryTicker.Stop()
 
 	flush := func() {
 		r.connMu.Lock()
 		connected := r.wsConn != nil
+		connEpoch := r.wsConnEpoch
+		sendCh := r.wsSendCh
 		r.connMu.Unlock()
-		if !connected {
+		if !connected || sendCh == nil {
 			return
 		}
 		summaries, err := r.outbox.ListAttemptsWithUnacked(r.runCtx)
 		if err != nil {
 			return
 		}
+		minInterval := r.outboxRetransmitInterval()
 		for _, s := range summaries {
+			// Leave headroom in data sendCh rather than blocking the pump loop for 3s per attempt.
+			if len(sendCh) >= cap(sendCh)-16 {
+				break
+			}
 			leaseToken, items, err := r.outbox.ReadUnacked(r.runCtx, s.AttemptID, s.AckedSeq, 50)
 			if err != nil || len(items) == 0 {
 				continue
 			}
-			_ = r.sendWSJSON(protocol.AttemptOutboxBatchFrame{
-				Type:       protocol.RunnerMsgOutboxBatch,
-				AttemptID:  s.AttemptID,
-				LeaseToken: leaseToken,
-				Items:      items,
-			})
+			startSeq := items[0].OutboxSeq
+			endSeq := items[len(items)-1].OutboxSeq
+			now := time.Now()
+			if !r.outboxTracker.shouldSend(connEpoch, s.AttemptID, startSeq, endSeq, now, minInterval) {
+				continue
+			}
+			var recvAt int64
+			r.mu.Lock()
+			if att := r.attempts[s.AttemptID]; att != nil {
+				att.mu.Lock()
+				recvAt = att.receivedAtMs
+				att.mu.Unlock()
+			}
+			r.mu.Unlock()
+			if err := r.sendWSJSON(protocol.AttemptOutboxBatchFrame{
+				Type:                  protocol.RunnerMsgOutboxBatch,
+				AttemptID:             s.AttemptID,
+				LeaseToken:            leaseToken,
+				RunnerReceivedAt:      recvAt,
+				OldestPendingOutboxAt: items[0].TS,
+				Items:                 items,
+			}); err == nil {
+				r.outboxTracker.markSent(connEpoch, s.AttemptID, startSeq, endSeq, now)
+			}
 		}
 	}
 
@@ -8021,10 +8442,6 @@ func (r *Runner) outboxPumpLoop() {
 		case <-r.busSpoolWakeCh:
 			drainSpoolIfReady()
 		case <-ticker.C:
-			flush()
-		case <-deliveryRetryTicker.C:
-			r.retryPendingDeliveries(r.runCtx)
-			drainSpoolIfReady()
 			flush()
 		}
 	}

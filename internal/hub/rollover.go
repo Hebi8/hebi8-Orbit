@@ -1001,6 +1001,10 @@ func (s *Server) maybeStartLazyRolloverRenewForFollowup(
 			return resp, true, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err
 		case errors.Is(err, store.ErrTaskArchived):
 			return resp, true, http.StatusConflict, "ERR_TASK_ARCHIVED", errors.New("该会话已归档，请先恢复后再继续执行")
+		case errors.Is(err, store.ErrTaskBusy):
+			return resp, true, http.StatusConflict, "ERR_TASK_BUSY", err
+		case errors.Is(err, store.ErrTaskCancelled):
+			return resp, true, http.StatusConflict, "ERR_TASK_CANCELLED", err
 		case errors.Is(err, store.ErrVerificationRequired):
 			return resp, true, http.StatusConflict, "ERR_VERIFICATION_REQUIRED", err
 		case errors.Is(err, store.ErrConflict):
@@ -1253,6 +1257,21 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 	if taskID == "" || (st.ActiveRunID == "" && st.PendingSettlement == nil) {
 		return false
 	}
+	unlockRaw := s.rolloverLocks.Lock(taskID)
+	rolloverUnlocked := false
+	releaseRolloverLock := func() {
+		if !rolloverUnlocked {
+			rolloverUnlocked = true
+			unlockRaw()
+		}
+	}
+	defer releaseRolloverLock()
+	if freshSt, fErr := s.store.GetTaskRolloverState(ctx, taskID); fErr == nil {
+		st = freshSt
+		if st.ActiveRunID == "" && st.PendingSettlement == nil {
+			return false
+		}
+	}
 	defer func() {
 		if settled {
 			s.syncBusTaskPresenceFromStore(ctx, taskID)
@@ -1297,7 +1316,8 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 			)
 			if err == nil && ev != nil {
 				s.broker.Broadcast(*ev)
-				s.consumeAndDispatchNextPendingInput(ctx, taskID, "")
+				releaseRolloverLock()
+			s.consumeAndDispatchNextPendingInput(ctx, taskID, "")
 				return true
 			}
 			return false
@@ -1377,7 +1397,8 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 			}
 			s.broker.Broadcast(*ev)
 			if isSteer {
-				s.consumeAndDispatchNextPendingInput(ctx, taskID, drainTarget)
+				releaseRolloverLock()
+			s.consumeAndDispatchNextPendingInput(ctx, taskID, drainTarget)
 			}
 			return true
 		}
@@ -1433,6 +1454,7 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 
 		// If a user message queued while manual :seal was running, immediately transition to lazy :renew!
 		if headPI, _, _ := s.store.PeekNextPendingInput(ctx, taskID, ""); headPI != nil {
+			releaseRolloverLock()
 			s.consumeAndDispatchNextPendingInput(ctx, taskID, headPI.InputID)
 		}
 		return true
@@ -1489,6 +1511,7 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 				return false
 			}
 			s.broker.Broadcast(*evDone)
+			releaseRolloverLock()
 			s.consumeAndDispatchNextPendingInput(ctx, taskID, drainTarget)
 			return true
 		}
@@ -1506,6 +1529,7 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 				return false
 			}
 			s.broker.Broadcast(*evInt)
+			releaseRolloverLock()
 			s.consumeAndDispatchNextPendingInput(ctx, taskID, targetInput)
 			return true
 		}
@@ -1535,7 +1559,8 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 			return false
 		}
 		s.broker.Broadcast(*evFailed)
-		s.consumeAndDispatchNextPendingInput(ctx, taskID, heldInputID)
+		releaseRolloverLock()
+			s.consumeAndDispatchNextPendingInput(ctx, taskID, heldInputID)
 		return true
 	}
 	return false

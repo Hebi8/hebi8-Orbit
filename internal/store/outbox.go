@@ -30,6 +30,7 @@ type IngestOutboxResult struct {
 	AcceptedMode           protocol.OutboxAcceptedMode
 	TaskID                 string
 	EnteredRunning         bool
+	ExpiredDuringIngest    bool
 	AttemptSucceeded       bool
 	TerminalAttemptID      string
 	TerminalState          protocol.AttemptState
@@ -81,13 +82,27 @@ func (s *Store) IngestOutboxBatch(
 			return err
 		}
 
-		// B4: Enforce lease expiration inside the SAME BEGIN IMMEDIATE transaction even if scanner hasn't run yet.
+		// B4 + Wave 3C: Enforce lease expiration inside the SAME BEGIN IMMEDIATE transaction even if scanner hasn't run yet,
+		// and record terminal metadata so Hub immediately syncs mailbox presence, child progress, and hidden rollover settlement.
 		if protocol.IsActiveAttemptState(att.State) && att.LeaseExpiresAt < now {
 			if err := expireAttemptInTx(ctx, tx, &att, now, "outbox-lease-check", &res.Events); err != nil {
 				return err
 			}
+			res.ExpiredDuringIngest = true
+			res.TerminalAttemptID = att.AttemptID
+			res.TerminalState = att.State
+			res.TerminalAttemptTrigger = att.TriggerKind
 			activeAttemptID.Valid = false
 			activeAttemptID.String = ""
+		}
+
+		runnerRecvAt := batch.RunnerReceivedAt
+		if runnerRecvAt <= 0 && len(batch.Items) > 0 {
+			runnerRecvAt = int64Field(batch.Items[0].Payload, "runnerReceivedAt")
+		}
+		pendingOutboxAt := batch.OldestPendingOutboxAt
+		if pendingOutboxAt < 0 {
+			pendingOutboxAt = 0
 		}
 
 		initiallyActive := protocol.IsActiveAttemptState(att.State) && activeAttemptID.Valid && activeAttemptID.String == att.AttemptID
@@ -138,19 +153,26 @@ func (s *Store) IngestOutboxBatch(
 		}
 		res.CancelRequested = res.CancelRequested || (att.CancelRequested && protocol.IsActiveAttemptState(att.State))
 
-		if acked != att.LastAckedOutbox || (runnerInstanceID != "" && att.RunnerInstanceID == "" && initiallyActive) {
+		if acked != att.LastAckedOutbox || runnerRecvAt > 0 || pendingOutboxAt != att.PendingOutboxAt || (runnerInstanceID != "" && att.RunnerInstanceID == "" && initiallyActive) {
 			if initiallyActive && runnerInstanceID != "" {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET last_acked_outbox = ?, runner_instance_id = COALESCE(NULLIF(runner_instance_id, ''), ?)
+					SET last_acked_outbox = ?,
+					    runner_instance_id = COALESCE(NULLIF(runner_instance_id, ''), ?),
+					    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
+					    pending_outbox_at = ?
 					WHERE attempt_id = ?
-				`, acked, runnerInstanceID, att.AttemptID); err != nil {
+				`, acked, runnerInstanceID, runnerRecvAt, runnerRecvAt, pendingOutboxAt, att.AttemptID); err != nil {
 					return err
 				}
 			} else {
 				if _, err := tx.ExecContext(ctx, `
-					UPDATE attempts SET last_acked_outbox = ? WHERE attempt_id = ?
-				`, acked, att.AttemptID); err != nil {
+					UPDATE attempts
+					SET last_acked_outbox = ?,
+					    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
+					    pending_outbox_at = ?
+					WHERE attempt_id = ?
+				`, acked, runnerRecvAt, runnerRecvAt, pendingOutboxAt, att.AttemptID); err != nil {
 					return err
 				}
 			}
@@ -323,8 +345,68 @@ func applyLateHistoryItemTx(
 		}
 		return nil
 
+	case protocol.OutboxFrameState:
+		lateState := protocol.AttemptState(stringField(item.Payload, "state"))
+		lateDisp := protocol.AttemptExecutionDisposition(stringField(item.Payload, "executionDisposition"))
+		recvAt := int64Field(item.Payload, "runnerReceivedAt")
+		errDetail := stringField(item.Payload, "errorDetail")
+		if lateDisp == protocol.ExecutionConfirmedUnstarted && att.OutputDeliveryID == "" {
+			if errDetail == "" {
+				errDetail = "租约在开工前已过期，Runner 已确认未启动执行"
+			}
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE attempts
+				SET execution_disposition = 'confirmed_unstarted',
+				    error_code = 'LEASE_EXPIRED_UNSTARTED',
+				    error_detail = ?,
+				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END
+				WHERE attempt_id = ? AND state = 'expired' AND late_terminal_state = ''
+			`, errDetail, recvAt, recvAt, att.AttemptID)
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE inbox_items
+				SET title = '任务租约超时 · 未启动执行', summary = ?, updated_at = ?
+				WHERE inbox_id = ? AND state = 'open'
+			`, errDetail, ts, "inb:blk:"+att.AttemptID)
+			payload["executionDisposition"] = string(protocol.ExecutionConfirmedUnstarted)
+		} else if lateState.IsValid() && !protocol.IsActiveAttemptState(lateState) {
+			disp := protocol.ExecutionLateTerminal
+			if lateState == protocol.AttemptSucceeded {
+				disp = protocol.ExecutionLateCompleted
+			}
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE attempts
+				SET execution_disposition = ?,
+				    late_terminal_state = ?,
+				    late_completed_at = CASE WHEN late_completed_at = 0 THEN ? ELSE late_completed_at END,
+				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END
+				WHERE attempt_id = ?
+			`, string(disp), string(lateState), ts, recvAt, recvAt, att.AttemptID)
+			payload["executionDisposition"] = string(disp)
+			payload["lateTerminalState"] = string(lateState)
+		}
+		ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
+			EventID:    item.EventID,
+			StreamID:   "attempt:" + att.AttemptID,
+			ProjectID:  att.ProjectID,
+			TaskID:     att.TaskID,
+			AttemptID:  att.AttemptID,
+			ActorKind:  protocol.ActorRunner,
+			ActorID:    att.MachineID,
+			Kind:       protocol.EventAttemptStateChanged,
+			Visibility: protocol.VisibilityAudit,
+			Payload:    payload,
+			CreatedAt:  ts,
+		})
+		if err != nil {
+			return err
+		}
+		if inserted {
+			*events = append(*events, ev)
+		}
+		return nil
+
 	default:
-		// Any late state/approval/board frame goes ONLY into audit events with late_arrival=true
+		// Any late approval/board frame goes ONLY into audit events with late_arrival=true
 		ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 			EventID:    item.EventID,
 			StreamID:   "attempt:" + att.AttemptID,
@@ -717,6 +799,11 @@ func applyStateFrameTx(
 	resumeState := stringField(item.Payload, "resumeState")
 	sessionLocked := boolField(item.Payload, "sessionLocked")
 	unresolvedRejected := int64Field(item.Payload, "unresolvedRejectedToolCount")
+	recvAt := int64Field(item.Payload, "runnerReceivedAt")
+	execDisp := protocol.AttemptExecutionDisposition(stringField(item.Payload, "executionDisposition"))
+	if !execDisp.IsValid() {
+		execDisp = ""
+	}
 
 	// B1: Hub-side authoritative adjudication of succeeded claims.
 	// - Abnormal ACP stop_reason (e.g. refusal / max_tokens / max_turn_requests) cannot succeed.
@@ -790,8 +877,8 @@ func applyStateFrameTx(
 		res.EnteredRunning = true
 	}
 	promptNotDelivered := isTerminal &&
-		(newState == protocol.AttemptFailed || newState == protocol.AttemptCancelled) &&
-		boolField(item.Payload, "promptNotDelivered") &&
+		((newState == protocol.AttemptFailed || newState == protocol.AttemptCancelled) && boolField(item.Payload, "promptNotDelivered") ||
+			(newState == protocol.AttemptExpired && execDisp == protocol.ExecutionConfirmedUnstarted)) &&
 		att.OutputDeliveryID == ""
 	promptDispatched := att.PromptDispatched ||
 		newState == protocol.AttemptRunning ||
@@ -897,6 +984,38 @@ func applyStateFrameTx(
 		}
 	}
 
+	if newState == protocol.AttemptExpired {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET worktree_path = COALESCE(NULLIF(?, ''), worktree_path),
+			    base_sha = COALESCE(NULLIF(?, ''), base_sha),
+			    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
+			    token_usage_json = COALESCE(?, token_usage_json),
+			    folder_changes_json = COALESCE(?, folder_changes_json),
+			    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END
+			WHERE attempt_id = ?
+		`, worktree, baseSHA, recvAt, recvAt, tokenUsageVal, folderChangesVal, clearHebi8InboxAck, att.AttemptID); err != nil {
+			return fmt.Errorf("update pre-expiry attempt telemetry: %w", err)
+		}
+		if worktree != "" {
+			att.WorktreePath = worktree
+		}
+		if baseSHA != "" {
+			att.BaseSHA = baseSHA
+		}
+		if err := expireAttemptWithDispositionInTx(ctx, tx, att, ts, "runner:"+att.MachineID, execDisp, errCode, errDetail, &res.Events); err != nil {
+			return err
+		}
+		res.TerminalAttemptID = att.AttemptID
+		res.TerminalState = att.State
+		res.TerminalAttemptTrigger = att.TriggerKind
+		if att.State == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
+			res.AutoConsumeQueue = true
+			res.SteerInputID = att.SteerInputID
+		}
+		return nil
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = ?,
@@ -906,6 +1025,8 @@ func applyStateFrameTx(
 		    completion_source = COALESCE(?, completion_source),
 		    error_code = COALESCE(?, error_code),
 		    error_detail = COALESCE(?, error_detail),
+		    execution_disposition = CASE WHEN ? != '' THEN ? ELSE execution_disposition END,
+		    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END,
 		    resume_state = COALESCE(?, resume_state),
 		    token_usage_json = COALESCE(?, token_usage_json),
 		    folder_changes_json = COALESCE(?, folder_changes_json),
@@ -913,7 +1034,7 @@ func applyStateFrameTx(
 		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END,
 		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END
 		WHERE attempt_id = ?
-	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, setWave2Unsettled, clearHebi8InboxAck, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, setWave2Unsettled, clearHebi8InboxAck, att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState
@@ -1121,7 +1242,15 @@ func applyStateFrameTx(
 			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
 				return err
 			}
-			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "任务执行失败", reason, 2, ts); err != nil {
+			failInboxTitle := "任务执行失败"
+			if newState == protocol.AttemptExpired {
+				if execDisp == protocol.ExecutionConfirmedUnstarted {
+					failInboxTitle = "任务租约超时 · 未启动执行"
+				} else {
+					failInboxTitle = "任务租约超时 · 请核对现场"
+				}
+			}
+			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, failInboxTitle, reason, 2, ts); err != nil {
 				return err
 			}
 

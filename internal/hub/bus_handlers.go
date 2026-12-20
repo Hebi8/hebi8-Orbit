@@ -151,10 +151,11 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 			latest = m
 			hasLatest = true
 		}
-		afterSeq = peekResp.Messages[len(peekResp.Messages)-1].MsgSeq
-		if len(peekResp.Messages) < pageSize {
+		nextAfter := peekResp.Messages[len(peekResp.Messages)-1].MsgSeq
+		if nextAfter <= afterSeq {
 			break
 		}
+		afterSeq = nextAfter
 	}
 
 	// Clean out any terminal (deleted/dispatched/withdrawn) pending_input mirrors discovered
@@ -177,7 +178,7 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 
 	latestFromID := latest.FromMailboxID
 	latestFromLabel := formatBusSenderLabel(latest.FromMailboxID, latest.Meta)
-	latestPreview := truncateBusPreview(latest.Body, 80)
+	latestPreview := formatBusHookMessagePreview(latest)
 
 	if peek {
 		return busHookCheckResponse{
@@ -208,6 +209,44 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 	}
 	attachPresence(&resp)
 	return resp, nil
+}
+
+func formatBusHookMessagePreview(m busDirectMessage) string {
+	if len(m.Meta) > 0 {
+		var doc struct {
+			Kind         string                    `json:"kind"`
+			ChildReceipt *protocol.ChildResultMeta `json:"child_receipt"`
+			Barrier      *struct {
+				BarrierGroup string                     `json:"barrier_group"`
+				ShortCircuit bool                       `json:"short_circuit"`
+				ChildResults []protocol.ChildResultMeta `json:"child_results"`
+			} `json:"child_barrier_receipt"`
+		}
+		if json.Unmarshal(m.Meta, &doc) == nil {
+			if doc.Kind == "child_receipt" || doc.ChildReceipt != nil {
+				st := "settled"
+				if doc.ChildReceipt != nil && doc.ChildReceipt.ChildState != "" {
+					st = string(doc.ChildReceipt.ChildState)
+				}
+				return fmt.Sprintf("child_receipt state=%s msg_id=%s", st, m.MsgID)
+			}
+			if doc.Kind == "child_barrier_receipt" || doc.Barrier != nil {
+				grp := "default"
+				cnt := 0
+				if doc.Barrier != nil {
+					if doc.Barrier.BarrierGroup != "" {
+						grp = doc.Barrier.BarrierGroup
+					}
+					cnt = len(doc.Barrier.ChildResults)
+				}
+				return fmt.Sprintf("child_barrier_receipt barrier=%s count=%d msg_id=%s", grp, cnt, m.MsgID)
+			}
+		}
+	}
+	if isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
+		return fmt.Sprintf("child_receipt state=settled msg_id=%s", m.MsgID)
+	}
+	return truncateBusPreview(m.Body, 80)
 }
 
 func truncateBusPreview(s string, maxRunes int) string {

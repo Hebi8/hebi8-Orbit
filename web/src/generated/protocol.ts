@@ -39,6 +39,9 @@ export type DeployPhase = (typeof DeployPhaseValues)[number];
 export const AttemptStateValues = ["leased", "preparing", "waiting_resource", "running", "swarm_monitoring", "waiting_approval", "succeeded", "needs_verification", "failed", "expired", "cancelled"] as const;
 export type AttemptState = (typeof AttemptStateValues)[number];
 
+export const AttemptExecutionDispositionValues = ["confirmed_unstarted", "possibly_executed", "late_completed", "late_terminal"] as const;
+export type AttemptExecutionDisposition = (typeof AttemptExecutionDispositionValues)[number];
+
 export const ResumeStateValues = ["running", "swarm_monitoring"] as const;
 export type ResumeState = (typeof ResumeStateValues)[number];
 
@@ -93,7 +96,7 @@ export type InboxCategory = (typeof InboxCategoryValues)[number];
 export const InboxStateValues = ["open", "resolved", "dismissed"] as const;
 export type InboxState = (typeof InboxStateValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "delegation.sent", "agent.auth_updated"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "delegation.sent", "agent.auth_updated"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -108,7 +111,7 @@ export type WSMessageType = (typeof WSMessageTypeValues)[number];
 export const WSClientMessageTypeValues = ["watch_attempts", "ping"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
-export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
+export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
 export type RunnerWSMessageType = (typeof RunnerWSMessageTypeValues)[number];
 
 export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack"] as const;
@@ -527,6 +530,7 @@ export interface InboxItemView {
   projectId: string;
   taskId?: string;
   readyVersion?: number;
+  seenReadyVersion?: number;
   category: InboxCategory;
   refId: string;
   title: string;
@@ -589,6 +593,7 @@ export interface BootstrapResponse {
   machines: MachineView[];
   openInboxItems: InboxItemView[];
   activeTasks: TaskSummary[];
+  seenTasks?: Record<string, number>;
   paThreads: PAThread[];
   paState: PAStateView;
   busEnabled?: boolean | null;
@@ -710,9 +715,13 @@ export interface ReferencedTaskMeta {
 
 export interface ChildResultMeta {
   childTaskId: string;
+  childAttemptId?: string;
+  msgId?: string;
   childTitle: string;
   childRole?: string;
   childProjectId?: string;
+  childMachineId?: string;
+  childWorktreePath?: string;
   childState: AttemptState;
   summary?: string;
   errorDetail?: string;
@@ -763,6 +772,7 @@ export interface ChildTaskView {
   deletions?: number;
   version: number;
   readyVersion: number;
+  seenReadyVersion?: number;
   createdAt: number;
   updatedAt: number;
   archivedAt?: number | null;
@@ -852,6 +862,7 @@ export interface AttemptView {
   promptText?: string;
   refTasks?: ReferencedTaskMeta[];
   childResult?: ChildResultMeta | null;
+  childResults?: ChildResultMeta[];
   delegatedFromTaskId?: string;
   delegatedRelation?: string;
   worktreePath?: string;
@@ -863,6 +874,14 @@ export interface AttemptView {
   completionSource?: CompletionSource | null;
   errorCode?: string;
   errorDetail?: string;
+  executionDisposition?: AttemptExecutionDisposition;
+  lateTerminalState?: AttemptState;
+  lateCompletedAt?: number;
+  dispatchedAt?: number;
+  runnerReceivedAt?: number;
+  lastRenewedAt?: number;
+  pendingOutboxAt?: number;
+  reconciledAt?: number;
   startedAt: number;
   finishedAt?: number | null;
 }
@@ -897,6 +916,7 @@ export interface TaskSummary {
   workerCount: number;
   version: number;
   readyVersion: number;
+  seenReadyVersion?: number;
   createdBy: TaskCreatedBy;
   createdAt: number;
   updatedAt: number;
@@ -2428,11 +2448,51 @@ export interface UpdateTaskGoalRequest {
   inputId?: string;
 }
 
+export interface ChildReceiptTimelinePayload {
+  receiptId: string;
+  msgId?: string;
+  parentTaskId: string;
+  childAttemptId?: string;
+  childAttemptIds?: string[];
+  barrierGroup?: string;
+  barrierCount?: number;
+  shortCircuit?: boolean;
+  noWake?: boolean;
+  suppressedByWakeGate?: string;
+  body: string;
+  bodiesByChildTaskId?: Record<string, string>;
+  bodiesByAttemptId?: Record<string, string>;
+  childResult?: ChildResultMeta | null;
+  childResults?: ChildResultMeta[];
+  createdAt: number;
+}
+
+export interface SeenTaskSyncEntry {
+  taskId: string;
+  readyVersion: number;
+}
+
+export interface MarkTasksSeenRequest {
+  entries: SeenTaskSyncEntry[];
+}
+
+export interface MarkTasksSeenResponse {
+  seenTasks: Record<string, number>;
+  updated?: SeenTaskSyncEntry[];
+}
+
+export interface TasksSeenUpdatedPayload {
+  entries: SeenTaskSyncEntry[];
+}
+
 export interface LiveAttemptInfo {
   attemptId: string;
   leaseToken: string;
   state: AttemptState;
+  executionDisposition?: AttemptExecutionDisposition;
   pendingFinal?: boolean;
+  runnerReceivedAt?: number;
+  oldestPendingOutboxAt?: number;
 }
 
 export interface HandledApprovalDecision {
@@ -2529,6 +2589,7 @@ export interface ApprovalDecisionPayload {
 
 export interface HubWelcomeReconcile {
   ackedOutboxByAttempt: Record<string, number>;
+  leaseExpiresByAttempt?: Record<string, number>;
   abortAttemptIds: string[];
   redeliverApprovals: ApprovalDecisionPayload[];
   pendingBoardMessages?: BoardMessageDispatchFrame[];
@@ -2558,6 +2619,9 @@ export interface AttemptDispatchFrame {
   taskId: string;
   projectId: string;
   leaseToken: string;
+  serverTime?: number;
+  dispatchedAt?: number;
+  leaseExpiresAt?: number;
   adapter: Adapter;
   wbSessionId: string;
   providerSessionId?: string;
@@ -2624,10 +2688,12 @@ export interface SessionCloseFrame {
 export interface LiveAttemptLease {
   attemptId: string;
   leaseToken: string;
+  oldestPendingOutboxAt?: number;
 }
 
 export interface RunnerHeartbeatFrame {
   type: RunnerWSMessageType;
+  heartbeatSeq?: number;
   machineId: string;
   runnerInstanceId: string;
   adapters?: Adapter[];
@@ -2636,6 +2702,15 @@ export interface RunnerHeartbeatFrame {
   workerRssMb: number;
   busSpoolPending?: number | null;
   outboxPending?: number | null;
+}
+
+export interface HubHeartbeatAckFrame {
+  type: RunnerWSMessageType;
+  heartbeatSeq?: number;
+  serverTime: number;
+  leaseTtlMs: number;
+  renewedUntilByAttempt?: Record<string, number>;
+  expiredAttemptIds?: string[];
 }
 
 export interface OutboxItem {
@@ -2650,6 +2725,8 @@ export interface AttemptOutboxBatchFrame {
   type: RunnerWSMessageType;
   attemptId: string;
   leaseToken: string;
+  runnerReceivedAt?: number;
+  oldestPendingOutboxAt?: number;
   items: OutboxItem[];
 }
 

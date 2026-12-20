@@ -923,11 +923,12 @@ type SubmitFollowupParams struct {
 	ActorID           string
 	InputProvenance   protocol.InputProvenanceKind
 	PayloadExtra      map[string]any
-	PAIdempotency       *PAActionIdempotencySpec
-	ChildNotification   *ChildNotificationDelivery
-	RunnerParentGuard   *RunnerParentControlGuard
-	DelegationSent      *RecordDelegationSentParams
-	ReviewGateStepClear *ReviewGateStepClearSpec
+	PAIdempotency          *PAActionIdempotencySpec
+	ChildNotification      *ChildNotificationDelivery
+	RunnerParentGuard      *RunnerParentControlGuard
+	DelegationSent         *RecordDelegationSentParams
+	ReviewGateStepClear    *ReviewGateStepClearSpec
+	RequireIdleUncancelled bool
 }
 
 // SubmitFollowupResult reports whether the follow-up started an Attempt directly, queued while busy,
@@ -1190,6 +1191,28 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		}
 		if archivedAt.Valid {
 			return fmt.Errorf("%w: task %s", ErrTaskArchived, p.TaskID)
+		}
+		if p.RequireIdleUncancelled {
+			if protocol.TaskState(taskStateStr) == protocol.TaskStateCancelled {
+				return fmt.Errorf("%w: task %s", ErrTaskCancelled, p.TaskID)
+			}
+			if activeAtt.Valid && strings.TrimSpace(activeAtt.String) != "" {
+				return fmt.Errorf("%w: task %s has active attempt %s", ErrTaskBusy, p.TaskID, activeAtt.String)
+			}
+			var queuedCnt int
+			if qErr := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
+			`, p.TaskID).Scan(&queuedCnt); qErr != nil {
+				return qErr
+			}
+			if queuedCnt > 0 {
+				return fmt.Errorf("%w: task %s has %d queued input(s)", ErrTaskBusy, p.TaskID, queuedCnt)
+			}
+			if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr == nil {
+				if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
+					return fmt.Errorf("%w: task %s has active rollover run", ErrTaskBusy, p.TaskID)
+				}
+			}
 		}
 
 		// Hop-TTL & causal trace tracking:

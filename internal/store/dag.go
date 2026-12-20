@@ -1403,16 +1403,17 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 			return nil
 		}
 
-		// Collect all pending notifications belonging to this barrier group whose child task
+		// Collect all unbatched pending notifications belonging to this barrier group whose child task
 		// is not currently held by a locked review_gate or active outgoing pipeline edge.
 		nRows, err := tx.QueryContext(ctx, `
 			SELECT c.notif_seq, c.child_attempt_id, c.child_task_id, c.parent_task_id,
 			       c.child_state, c.status, c.retry_count, c.next_retry_at,
-			       COALESCE(c.last_error, ''), c.created_at
+			       COALESCE(c.last_error, ''), COALESCE(c.receipt_batch_key, ''), c.created_at
 			FROM child_parent_notifications c
 			JOIN tasks t ON t.task_id = c.child_task_id
 			WHERE c.parent_task_id = ?
 			  AND c.status = 'pending'
+			  AND COALESCE(c.receipt_batch_key, '') = ''
 			  AND t.barrier_group = ?
 			  AND t.archived_at IS NULL
 			ORDER BY c.notif_seq ASC
@@ -1427,7 +1428,7 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 			if err := nRows.Scan(
 				&n.NotifSeq, &n.ChildAttemptID, &n.ChildTaskID, &n.ParentTaskID,
 				&stStr, &n.Status, &n.RetryCount, &n.NextRetryAt,
-				&n.LastError, &n.CreatedAt,
+				&n.LastError, &n.ReceiptBatchKey, &n.CreatedAt,
 			); err != nil {
 				return err
 			}

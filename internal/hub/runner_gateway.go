@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,10 +21,12 @@ import (
 )
 
 type outboundFrame struct {
-	data    []byte
-	onStart func() error
-	onFail  func(writeErr error)
-	errCh   chan error
+	data           []byte
+	build          func() ([]byte, error)
+	onStart        func() error
+	onFail         func(writeErr error)
+	onProvenUnsent func(writeErr error)
+	errCh          chan error
 }
 
 type runnerConn struct {
@@ -41,6 +44,8 @@ type runnerConn struct {
 	conn              *websocket.Conn
 	sendCh            chan outboundFrame
 	done              chan struct{}
+	pumpDone          chan struct{}
+	pumpCloseOnce     sync.Once
 	closeOnce         sync.Once
 	latencyMs         atomic.Int64
 }
@@ -56,7 +61,14 @@ func newRunnerConn(machineID, runnerInstanceID string, adapters []protocol.Adapt
 		conn:              conn,
 		sendCh:            make(chan outboundFrame, 256),
 		done:              make(chan struct{}),
+		pumpDone:          make(chan struct{}),
 	}
+}
+
+func (rc *runnerConn) markPumpDone() {
+	rc.pumpCloseOnce.Do(func() {
+		close(rc.pumpDone)
+	})
 }
 
 func (rc *runnerConn) setAdapters(adapters []protocol.Adapter) {
@@ -396,22 +408,78 @@ func (g *RunnerGateway) DispatchAttempt(machineID string, frame protocol.Attempt
 // write pump, running onStart right before conn.Write so dispatch binding and subsequent cancel frames
 // are strictly ordered on the wire (B10).
 func (g *RunnerGateway) DispatchAttemptWithHook(machineID string, frame protocol.AttemptDispatchFrame, onStart func(runnerInstanceID string) error) (string, error) {
+	return g.DispatchAttemptWithLeaseHook(machineID, frame, func(runnerInstanceID string, f *protocol.AttemptDispatchFrame) error {
+		if onStart != nil {
+			return onStart(runnerInstanceID)
+		}
+		return nil
+	}, nil)
+}
+
+// DispatchAttemptWithLeaseHook serializes onStart + dynamic frame marshaling inside the runner's
+// write pump so ServerTime, DispatchedAt, and LeaseExpiresAt on the wire match SQLite down to the ms,
+// and invokes onProvenUnsent if the frame fails before any bytes can be transmitted on the socket.
+func (g *RunnerGateway) DispatchAttemptWithLeaseHook(
+	machineID string,
+	frame protocol.AttemptDispatchFrame,
+	onStart func(runnerInstanceID string, frame *protocol.AttemptDispatchFrame) error,
+	onProvenUnsent func(runnerInstanceID string, frame protocol.AttemptDispatchFrame),
+) (string, error) {
 	rc := g.get(machineID)
 	if rc == nil {
 		return "", fmt.Errorf("runner %s not connected", machineID)
 	}
 	frame.Type = protocol.RunnerMsgAttemptDispatch
-	var startHook func() error
-	if onStart != nil {
-		instID := rc.runnerInstanceID
-		startHook = func() error {
-			return onStart(instID)
+	errCh := make(chan error, 1)
+	instID := rc.runnerInstanceID
+	fCopy := frame
+	started := false
+	out := outboundFrame{
+		onStart: func() error {
+			if onStart != nil {
+				if err := onStart(instID, &fCopy); err != nil {
+					return err
+				}
+			}
+			started = true
+			return nil
+		},
+		build: func() ([]byte, error) {
+			return json.Marshal(fCopy)
+		},
+		onProvenUnsent: func(_ error) {
+			if started && onProvenUnsent != nil {
+				onProvenUnsent(instID, fCopy)
+			}
+		},
+		errCh: errCh,
+	}
+	select {
+	case <-rc.done:
+		return "", errors.New("runner connection closed")
+	case rc.sendCh <- out:
+	case <-time.After(5 * time.Second):
+		return "", errors.New("runner send queue full")
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return "", err
 		}
+		return instID, nil
+	case <-rc.pumpDone:
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return "", err
+			}
+			return instID, nil
+		default:
+		}
+		return "", errors.New("runner connection closed before frame write")
+	case <-time.After(12 * time.Second):
+		return "", errors.New("runner frame write timed out")
 	}
-	if err := rc.sendJSONSync(frame, startHook, nil); err != nil {
-		return "", err
-	}
-	return rc.runnerInstanceID, nil
 }
 
 // CancelAttempt sends an attempt.cancel frame to machineID if connected.
@@ -572,6 +640,23 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		s.broker.Broadcast(recRes.Events...)
 		s.notifyChildTaskProgressAsync(recRes.Events)
 	}
+	// Synchronize busd presence & orphaned rollover runs IMMEDIATELY after SQLite reconciliation commits,
+	// before any fallible approval marking or hub.welcome write can return early and leave presence stale.
+	var reconciledTaskIDs []string
+	for _, ev := range recRes.Events {
+		if ev.TaskID != "" {
+			reconciledTaskIDs = append(reconciledTaskIDs, ev.TaskID)
+		}
+	}
+	for _, notice := range recRes.SteerTasksToConsume {
+		if notice.TaskID != "" {
+			reconciledTaskIDs = append(reconciledTaskIDs, notice.TaskID)
+		}
+	}
+	s.recoverOrphanedRolloverRuns(r.Context())
+	if len(reconciledTaskIDs) > 0 {
+		s.syncBusTaskTreeFromStore(r.Context(), reconciledTaskIDs)
+	}
 
 	initialAdapters := hello.Adapters
 	if len(hello.AgentProbes) > 0 {
@@ -591,7 +676,11 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		prev.close(websocket.StatusGoingAway, "replaced by newer runner connection")
 	}
 
+	pumpLaunched := false
 	defer func() {
+		if !pumpLaunched {
+			rc.markPumpDone()
+		}
 		rc.close(websocket.StatusNormalClosure, "closing")
 		if s.runners.unregister(rc) {
 			offCtx, cancelOff := context.WithTimeout(context.Background(), 2*time.Second)
@@ -629,7 +718,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		ServerTime:          time.Now().UnixMilli(),
 		HeartbeatIntervalMs: s.heartbeatInterval.Milliseconds(),
 		LeaseTtlMs:          s.leaseTTL.Milliseconds(),
-		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1},
+		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapLeaseV2},
 		Config:              cfgPayload,
 		Reconcile:           recRes.Reconcile,
 	}
@@ -642,8 +731,10 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var writeWG sync.WaitGroup
+	pumpLaunched = true
 	writeWG.Add(1)
 	go func() {
+		defer rc.markPumpDone()
 		defer writeWG.Done()
 		defer cancel()
 		for {
@@ -653,6 +744,27 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 			case <-rc.done:
 				return
 			case msg := <-rc.sendCh:
+				select {
+				case <-rc.done:
+					closedErr := errors.New("runner connection closed before start")
+					if msg.onFail != nil {
+						msg.onFail(closedErr)
+					}
+					if msg.errCh != nil {
+						msg.errCh <- closedErr
+					}
+					return
+				default:
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if msg.onFail != nil {
+						msg.onFail(ctxErr)
+					}
+					if msg.errCh != nil {
+						msg.errCh <- ctxErr
+					}
+					return
+				}
 				if msg.onStart != nil {
 					if err := msg.onStart(); err != nil {
 						if msg.errCh != nil {
@@ -661,11 +773,57 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 				}
+				payloadBytes := msg.data
+				if msg.build != nil {
+					b, bErr := msg.build()
+					if bErr != nil {
+						if msg.onProvenUnsent != nil {
+							msg.onProvenUnsent(bErr)
+						}
+						if msg.errCh != nil {
+							msg.errCh <- bErr
+						}
+						continue
+					}
+					payloadBytes = b
+				}
+				select {
+				case <-rc.done:
+					closedErr := errors.New("runner connection closed before write")
+					if msg.onProvenUnsent != nil {
+						msg.onProvenUnsent(closedErr)
+					}
+					if msg.onFail != nil {
+						msg.onFail(closedErr)
+					}
+					if msg.errCh != nil {
+						msg.errCh <- closedErr
+					}
+					return
+				default:
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if msg.onProvenUnsent != nil {
+						msg.onProvenUnsent(ctxErr)
+					}
+					if msg.onFail != nil {
+						msg.onFail(ctxErr)
+					}
+					if msg.errCh != nil {
+						msg.errCh <- ctxErr
+					}
+					return
+				}
 				wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
-				err := conn.Write(wctx, websocket.MessageText, msg.data)
+				err := conn.Write(wctx, websocket.MessageText, payloadBytes)
 				wcancel()
-				if err != nil && msg.onFail != nil {
-					msg.onFail(err)
+				if err != nil {
+					if errors.Is(err, net.ErrClosed) && msg.onProvenUnsent != nil {
+						msg.onProvenUnsent(err)
+					}
+					if msg.onFail != nil {
+						msg.onFail(err)
+					}
 				}
 				if msg.errCh != nil {
 					msg.errCh <- err
@@ -685,18 +843,8 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	s.drainPendingQueues(ctx)
 	s.dispatchPendingLeasedForMachine(ctx, hello.MachineID)
 
-	// Synchronize busd presence for every task whose active attempt changed/terminated during ReconcileRunnerHello.
-	var reconciledTaskIDs []string
-	for _, ev := range recRes.Events {
-		if ev.TaskID != "" {
-			reconciledTaskIDs = append(reconciledTaskIDs, ev.TaskID)
-		}
-	}
-	for _, notice := range recRes.SteerTasksToConsume {
-		if notice.TaskID != "" {
-			reconciledTaskIDs = append(reconciledTaskIDs, notice.TaskID)
-		}
-	}
+	// Re-sync busd presence after queue drain / pending leased dispatch on reconnect.
+	s.recoverOrphanedRolloverRuns(ctx)
 	if len(reconciledTaskIDs) > 0 {
 		s.syncBusTaskTreeFromStore(ctx, reconciledTaskIDs)
 	}
@@ -770,19 +918,30 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		if hb.MachineID == rc.machineID {
 			s.runners.recordSpool(rc, hb.RunnerInstanceID, hb.BusSpoolPending, hb.OutboxPending)
 		}
-		cancelIDs, err := s.store.RenewMachineLeases(
+		hbNow := time.Now().UnixMilli()
+		renewRes, err := s.store.RenewMachineLeasesWithDetails(
 			ctx,
 			rc.machineID,
 			rc.runnerInstanceID,
 			hb.LiveAttemptLeaseTokens,
 			hb.Resources,
 			hb.Adapters,
-			time.Now().UnixMilli(),
+			hbNow,
 			s.leaseTTL.Milliseconds(),
 		)
 		if err == nil {
+			if rc.hasCapability(protocol.RunnerCapLeaseV2) {
+				_ = rc.sendJSON(protocol.HubHeartbeatAckFrame{
+					Type:                  protocol.RunnerMsgHeartbeatAck,
+					HeartbeatSeq:          hb.HeartbeatSeq,
+					ServerTime:            hbNow,
+					LeaseTtlMs:            s.leaseTTL.Milliseconds(),
+					RenewedUntilByAttempt: renewRes.RenewedUntilByAttempt,
+					ExpiredAttemptIDs:     renewRes.ExpiredAttemptIDs,
+				})
+			}
 			// B10: Re-deliver attempt.cancel for any live attempt with cancel_requested=1
-			for _, cid := range cancelIDs {
+			for _, cid := range renewRes.CancelAttemptIDs {
 				if attRec, err := s.store.GetAttemptRecord(ctx, cid); err == nil {
 					_ = rc.sendJSON(protocol.AttemptCancelFrame{
 						Type:       protocol.RunnerMsgAttemptCancel,
@@ -822,6 +981,16 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 				} else if ingestRes.TerminalAttemptID != "" {
 					s.bus.discardStagedPresenceReminder(ingestRes.TerminalAttemptID)
 				}
+			}
+			if len(ingestRes.Events) > 0 {
+				s.notifyChildTaskProgressAsync(ingestRes.Events)
+			}
+		} else if ingestRes.ExpiredDuringIngest {
+			// Wave 3C-1: Frame receipt detected lease expiry inside IngestOutboxBatch.
+			// Even though frames routed to late_history, the expiry transition itself MUST
+			// clean staged reminders, notify child progress, and sync mailbox presence (via rollover hooks below)!
+			if s.bus != nil && ingestRes.TerminalAttemptID != "" {
+				s.bus.discardStagedPresenceReminder(ingestRes.TerminalAttemptID)
 			}
 			if len(ingestRes.Events) > 0 {
 				s.notifyChildTaskProgressAsync(ingestRes.Events)

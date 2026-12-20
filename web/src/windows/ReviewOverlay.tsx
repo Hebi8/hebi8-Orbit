@@ -7,7 +7,7 @@ import { MdLinkProvider } from '../components/Md';
 import { StatusMark } from '../components/StatusMark';
 import { useMdLinkRecommendedSshHost, useTimeline } from '../hooks/queries';
 import { collectSessionArtifacts } from '../lib/artifacts';
-import { artifactShortLabel, effectiveReadyWatermark, indexInboxByTask, sessionMark, taskTitle } from '../lib/format';
+import { artifactShortLabel, renderedTimelineWatermark, indexInboxByTask, sessionMark, taskTitle } from '../lib/format';
 import { resolveSessionFileContext } from '../lib/ide';
 import { useAnchoredPopover } from '../lib/popover';
 import { SessionConversation } from '../session/SessionConversation';
@@ -39,6 +39,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const switcherMenuRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const sessionPaneRef = useRef<HTMLDivElement | null>(null);
   const closeSwitcher = useCallback(() => setSwitcherOpen(false), []);
 
   const tlq = useTimeline(review?.taskId);
@@ -98,18 +99,39 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   );
   const reviewTaskId = review && reviewTask && !tlq.isPlaceholderData ? reviewTask.taskId : '';
   const reviewReadyWatermark =
-    review && reviewTask ? effectiveReadyWatermark(reviewTask, inboxByTask.get(reviewTask.taskId)) : 0;
+    review && reviewTask && !tlq.isPlaceholderData ? renderedTimelineWatermark(reviewTask) : 0;
 
   useEffect(() => {
-    if (!reviewTaskId || reviewReadyWatermark <= 0) return;
+    if (!reviewTaskId || reviewReadyWatermark <= 0 || wide) return;
+    const isConversationPaneVisible = () => {
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        if (window.matchMedia('(max-width: 860px)').matches && mobilePane !== 'session') {
+          return false;
+        }
+      }
+      const el = sessionPaneRef.current;
+      if (!el) return false;
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') {
+          return false;
+        }
+      }
+      return true;
+    };
     const markVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isConversationPaneVisible()) return;
       markTaskSeen(reviewTaskId, reviewReadyWatermark);
     };
     markVisible();
     document.addEventListener('visibilitychange', markVisible);
-    return () => document.removeEventListener('visibilitychange', markVisible);
-  }, [reviewTaskId, reviewReadyWatermark, markTaskSeen]);
+    window.addEventListener('resize', markVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', markVisible);
+      window.removeEventListener('resize', markVisible);
+    };
+  }, [reviewTaskId, reviewReadyWatermark, wide, mobilePane, markTaskSeen]);
 
   if (!review) return null;
 
@@ -119,8 +141,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   const formalCode = deliveries.filter((d) => !d.lateArrival && CODE_KINDS.has(d.kind));
   const latestCode =
     formalCode.find((d) => d.deliveryId === task?.latestDeliveryId) ??
-    formalCode[formalCode.length - 1] ??
-    deliveries.find((d) => CODE_KINDS.has(d.kind));
+    formalCode[formalCode.length - 1];
 
   const openDiffComments = (tl?.annotations ?? []).filter((a) => a.status === 'open' && a.source !== 'ryugi').length;
 
@@ -322,7 +343,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
           </div>
 
           {/* Right: Live Session */}
-          <div className="rev-pane rev-right">
+          <div ref={sessionPaneRef} className="rev-pane rev-right">
             <div className="rev-h">
               <div className="rev-sttl-wrap">
                 <span className="rev-sttl ell" title={task?.goal}>

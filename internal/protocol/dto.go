@@ -181,10 +181,11 @@ type SetupStatusView struct {
 
 // InboxItemView represents an open or historical low-noise inbox card.
 type InboxItemView struct {
-	InboxID      string        `json:"inboxId"`
-	ProjectID    string        `json:"projectId"`
-	TaskID       string        `json:"taskId,omitempty"`
-	ReadyVersion int64         `json:"readyVersion,omitempty"`
+	InboxID          string        `json:"inboxId"`
+	ProjectID        string        `json:"projectId"`
+	TaskID           string        `json:"taskId,omitempty"`
+	ReadyVersion     int64         `json:"readyVersion,omitempty"`
+	SeenReadyVersion int64         `json:"seenReadyVersion,omitempty"`
 	Category     InboxCategory `json:"category"`
 	RefID        string        `json:"refId"`
 	Title        string        `json:"title"`
@@ -205,6 +206,7 @@ type BootstrapResponse struct {
 	Machines        []MachineView    `json:"machines"`
 	OpenInboxItems  []InboxItemView  `json:"openInboxItems"`
 	ActiveTasks     []TaskSummary    `json:"activeTasks"`
+	SeenTasks       map[string]int64 `json:"seenTasks,omitempty"`
 	PAThreads       []PAThread       `json:"paThreads"`
 	PAState         PAStateView      `json:"paState"`
 	BusEnabled      *bool            `json:"busEnabled,omitempty"`
@@ -338,10 +340,14 @@ type ReferencedTaskMeta struct {
 // ChildResultMeta carries structured completion metadata when a child session automatically wakes its parent.
 type ChildResultMeta struct {
 	ChildTaskID    string       `json:"childTaskId"`
+	ChildAttemptID string       `json:"childAttemptId,omitempty"`
+	MsgID          string       `json:"msgId,omitempty"`
 	ChildTitle     string       `json:"childTitle"`
-	ChildRole      string       `json:"childRole,omitempty"`
-	ChildProjectID string       `json:"childProjectId,omitempty"`
-	ChildState     AttemptState `json:"childState"`
+	ChildRole         string       `json:"childRole,omitempty"`
+	ChildProjectID    string       `json:"childProjectId,omitempty"`
+	ChildMachineID    string       `json:"childMachineId,omitempty"`
+	ChildWorktreePath string       `json:"childWorktreePath,omitempty"`
+	ChildState        AttemptState `json:"childState"`
 	Summary        string       `json:"summary,omitempty"`
 	ErrorDetail    string       `json:"errorDetail,omitempty"`
 	DeliveryID     string       `json:"deliveryId,omitempty"`
@@ -393,6 +399,7 @@ type ChildTaskView struct {
 	Deletions            int       `json:"deletions,omitempty"`
 	Version              int64     `json:"version"`
 	ReadyVersion         int64     `json:"readyVersion"`
+	SeenReadyVersion     int64     `json:"seenReadyVersion,omitempty"`
 	CreatedAt            int64     `json:"createdAt"`
 	UpdatedAt            int64     `json:"updatedAt"`
 	ArchivedAt           *int64    `json:"archivedAt,omitempty"`
@@ -430,6 +437,7 @@ type AttemptView struct {
 	PromptText          string                `json:"promptText,omitempty"`
 	RefTasks            []ReferencedTaskMeta  `json:"refTasks,omitempty"`
 	ChildResult         *ChildResultMeta      `json:"childResult,omitempty"`
+	ChildResults []ChildResultMeta `json:"childResults,omitempty"`
 	DelegatedFromTaskID string                `json:"delegatedFromTaskId,omitempty"`
 	DelegatedRelation   string                `json:"delegatedRelation,omitempty"`
 	WorktreePath        string                `json:"worktreePath,omitempty"`
@@ -439,10 +447,18 @@ type AttemptView struct {
 	TokenUsage          *TokenUsage           `json:"tokenUsage,omitempty"`
 	State               AttemptState          `json:"state"`
 	CompletionSource    *CompletionSource     `json:"completionSource,omitempty"`
-	ErrorCode           string                `json:"errorCode,omitempty"`
-	ErrorDetail         string                `json:"errorDetail,omitempty"`
-	StartedAt           int64                 `json:"startedAt"`
-	FinishedAt          *int64                `json:"finishedAt,omitempty"`
+	ErrorCode            string                      `json:"errorCode,omitempty"`
+	ErrorDetail          string                      `json:"errorDetail,omitempty"`
+	ExecutionDisposition AttemptExecutionDisposition `json:"executionDisposition,omitempty"`
+	LateTerminalState    AttemptState                `json:"lateTerminalState,omitempty"`
+	LateCompletedAt      int64                       `json:"lateCompletedAt,omitempty"`
+	DispatchedAt         int64                       `json:"dispatchedAt,omitempty"`
+	RunnerReceivedAt     int64                       `json:"runnerReceivedAt,omitempty"`
+	LastRenewedAt        int64                       `json:"lastRenewedAt,omitempty"`
+	PendingOutboxAt      int64                       `json:"pendingOutboxAt,omitempty"`
+	ReconciledAt         int64                       `json:"reconciledAt,omitempty"`
+	StartedAt            int64                       `json:"startedAt"`
+	FinishedAt           *int64                      `json:"finishedAt,omitempty"`
 }
 
 // TaskSummary represents a logical task in list & timeline headers.
@@ -476,6 +492,7 @@ type TaskSummary struct {
 	WorkerCount           int           `json:"workerCount"`
 	Version               int64         `json:"version"`
 	ReadyVersion          int64         `json:"readyVersion"`
+	SeenReadyVersion      int64         `json:"seenReadyVersion,omitempty"`
 	CreatedBy             TaskCreatedBy `json:"createdBy"`
 	CreatedAt             int64         `json:"createdAt"`
 	UpdatedAt             int64         `json:"updatedAt"`

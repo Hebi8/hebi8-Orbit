@@ -990,6 +990,8 @@ func (s *Store) GetTaskLatestRolloverUsage(ctx context.Context, taskID string) (
 			FROM events e
 			JOIN attempts a ON a.attempt_id = e.attempt_id
 			WHERE e.task_id = ? AND e.kind = ? AND a.wb_session_id = ?
+			  AND a.state != 'expired'
+			  AND COALESCE(json_extract(e.payload_json, '$.late_arrival'), 0) = 0
 			ORDER BY e.seq DESC
 			LIMIT 20
 		`, taskID, string(protocol.EventACPUsage), sessID)
@@ -1463,7 +1465,7 @@ func (s *Store) LoadTaskRolloverContext(ctx context.Context, taskID string) (Tas
 		dRows, err := tx.QueryContext(ctx, `
 			SELECT delivery_id, head_sha, summary, manifest_json, created_at
 			FROM deliveries
-			WHERE task_id = ?
+			WHERE task_id = ? AND late_arrival = 0
 			ORDER BY created_at DESC
 			LIMIT 5
 		`, taskID)
@@ -2173,13 +2175,13 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				}
 			}
 		}
-		var projectID, prefAdapter, desiredCfgJSON, reqResJSON string
+		var projectID, taskStateStr, prefAdapter, desiredCfgJSON, reqResJSON string
 		var activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
+			SELECT project_id, state, active_attempt_id, latest_delivery_id, preferred_adapter, desired_config_json, required_resources, archived_at
 			FROM tasks WHERE task_id = ?
-		`, p.TaskID).Scan(&projectID, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
+		`, p.TaskID).Scan(&projectID, &taskStateStr, &activeAtt, &latestDlv, &prefAdapter, &desiredCfgJSON, &reqResJSON, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %s", ErrNotFound, p.TaskID)
 		}
@@ -2189,15 +2191,39 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 		if archivedAt.Valid {
 			return fmt.Errorf("%w: task %s", ErrTaskArchived, p.TaskID)
 		}
+		requireIdle := p.HoldFollowup != nil && p.HoldFollowup.RequireIdleUncancelled
+		if requireIdle && protocol.TaskState(taskStateStr) == protocol.TaskStateCancelled {
+			return fmt.Errorf("%w: task %s", ErrTaskCancelled, p.TaskID)
+		}
 		if activeAtt.Valid && activeAtt.String != "" {
+			if requireIdle {
+				return fmt.Errorf("%w: task %s has active attempt %s", ErrTaskBusy, p.TaskID, activeAtt.String)
+			}
 			return nil
+		}
+		if requireIdle {
+			var queuedCnt int
+			if qErr := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
+			`, p.TaskID).Scan(&queuedCnt); qErr != nil {
+				return qErr
+			}
+			if queuedCnt > 0 {
+				return fmt.Errorf("%w: task %s has %d queued input(s)", ErrTaskBusy, p.TaskID, queuedCnt)
+			}
 		}
 
 		st, err := loadTaskRolloverStateTx(ctx, tx, p.TaskID)
 		if err != nil {
 			return err
 		}
-		if st.PendingSwitch == nil || st.ActiveRunID != "" || st.PendingSettlement != nil {
+		if st.ActiveRunID != "" || st.PendingSettlement != nil {
+			if requireIdle {
+				return fmt.Errorf("%w: task %s has active rollover run", ErrTaskBusy, p.TaskID)
+			}
+			return nil
+		}
+		if st.PendingSwitch == nil {
 			return nil
 		}
 		pending := *st.PendingSwitch
@@ -2268,6 +2294,29 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				reqResources = []string{}
 				if reqResJSON != "" {
 					_ = json.Unmarshal([]byte(reqResJSON), &reqResources)
+				}
+			}
+			if fp.ActorKind == protocol.ActorHuman {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks SET auto_hop_count = 0, trace_id = ? WHERE task_id = ?
+				`, newTraceID(), p.TaskID); err != nil {
+					return err
+				}
+			} else if fp.PayloadExtra != nil {
+				if _, hasHop := fp.PayloadExtra["busWakeAutoHopCount"]; hasHop {
+					hopVal := int(int64Field(fp.PayloadExtra, "busWakeAutoHopCount"))
+					if hopVal < 0 {
+						hopVal = 0
+					}
+					traceVal := stringField(fp.PayloadExtra, "busWakeTraceId")
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE tasks
+						SET auto_hop_count = ?,
+						    trace_id = COALESCE(NULLIF(?, ''), trace_id)
+						WHERE task_id = ?
+					`, hopVal, traceVal, p.TaskID); err != nil {
+						return err
+					}
 				}
 			}
 			userPayload := sanitizeUserPendingPayload(fp.PayloadExtra)

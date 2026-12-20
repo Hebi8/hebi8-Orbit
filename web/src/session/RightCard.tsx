@@ -131,12 +131,12 @@ export function RightCard({
   };
 
   const formalDeliveries = tl.deliveries.filter((d) => !d.lateArrival);
-  const codeDeliveries = tl.deliveries.filter((d) => CODE_KINDS.has(d.kind));
-  const formalCodeDeliveries = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind) && d.manifest.filesChanged > 0);
+  const formalCodeAll = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind));
+  const formalCodeDeliveries = formalCodeAll.filter((d) => d.manifest.filesChanged > 0);
   const latestCode =
     formalCodeDeliveries.find((d) => d.deliveryId === tl.task.latestDeliveryId) ??
     formalCodeDeliveries[formalCodeDeliveries.length - 1] ??
-    codeDeliveries[codeDeliveries.length - 1];
+    formalCodeAll[formalCodeAll.length - 1];
 
   const deliveryQ = useDelivery(latestCode?.deliveryId);
   const isCheckpointed = deliveryQ.data?.reviewState === 'resolved';

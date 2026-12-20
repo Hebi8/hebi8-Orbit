@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   idempotency_key     TEXT UNIQUE,
   version             INTEGER NOT NULL DEFAULT 1,
   ready_version       INTEGER NOT NULL DEFAULT 1,
+  seen_ready_version  INTEGER NOT NULL DEFAULT 0,
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   archived_at         INTEGER,
@@ -467,11 +468,12 @@ CREATE TABLE IF NOT EXISTS child_parent_notifications (
   parent_task_id   TEXT NOT NULL REFERENCES tasks(task_id),
   child_state      TEXT NOT NULL,
   status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'skipped')),
-  retry_count      INTEGER NOT NULL DEFAULT 0,
-  next_retry_at    INTEGER NOT NULL DEFAULT 0,
-  last_error       TEXT,
-  created_at       INTEGER NOT NULL,
-  delivered_at     INTEGER
+  retry_count       INTEGER NOT NULL DEFAULT 0,
+  next_retry_at     INTEGER NOT NULL DEFAULT 0,
+  last_error        TEXT,
+  receipt_batch_key TEXT NOT NULL DEFAULT '',
+  created_at        INTEGER NOT NULL,
+  delivered_at      INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_child_parent_notif_pending

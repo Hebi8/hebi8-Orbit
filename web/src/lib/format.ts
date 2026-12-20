@@ -93,6 +93,15 @@ export type SeenTaskMap = Readonly<Record<string, number>>;
  * which advances ONLY on real reviewable outputs (attempt succeeded, delivery published, plain-folder promote,
  * review reopened) — never on archive/unarchive and completely immune to browser or Runner clock skew.
  */
+/**
+ * Returns strictly the rendered timeline snapshot's own `readyVersion` watermark (never boosted by
+ * fresher `inboxByTask` or summary lists whose newer prose has not yet rendered in the open timeline).
+ */
+export function renderedTimelineWatermark(task?: { readyVersion?: number | null } | null): number {
+  const rv = task?.readyVersion;
+  return typeof rv === 'number' && Number.isFinite(rv) && rv > 0 ? Math.trunc(rv) : 0;
+}
+
 export function effectiveReadyWatermark(
   task: { readyVersion?: number | null },
   inboxItems?: readonly InboxItemView[],
@@ -116,14 +125,30 @@ export function effectiveReadyWatermark(
   return wm;
 }
 
-/** Reports whether a `ready` (blue-dot) status is still unread given `seenTasks`. */
+/** Computes the monotonic seen watermark combining local store/storage and Hub's shared `seenReadyVersion`. */
+export function effectiveSeenWatermark(
+  taskId: string | undefined,
+  seenTasks?: SeenTaskMap,
+  serverSeenReadyVersion?: number | null,
+): number {
+  const localW = taskId && seenTasks ? (seenTasks[taskId] ?? 0) : 0;
+  const srvW =
+    typeof serverSeenReadyVersion === 'number' && Number.isFinite(serverSeenReadyVersion) && serverSeenReadyVersion > 0
+      ? serverSeenReadyVersion
+      : 0;
+  return Math.max(localW, srvW);
+}
+
+/** Reports whether a `ready` (blue-dot) status is still unread given `seenTasks` and optional Hub `seenReadyVersion`. */
 export function isReadyUnseen(
   taskId: string | undefined,
   readyWatermark: number,
   seenTasks?: SeenTaskMap,
+  serverSeenReadyVersion?: number | null,
 ): boolean {
-  if (!seenTasks || !taskId) return true;
-  const seenWatermark = seenTasks[taskId] ?? 0;
+  if (!taskId) return true;
+  if (!seenTasks && (serverSeenReadyVersion ?? 0) <= 0) return true;
+  const seenWatermark = effectiveSeenWatermark(taskId, seenTasks, serverSeenReadyVersion);
   if (readyWatermark <= 0) return seenWatermark <= 0;
   return seenWatermark < readyWatermark;
 }
@@ -195,7 +220,7 @@ export function collectParentSeenEntries(
     if (watermark > prev) byId.set(taskId, watermark);
   };
 
-  add(parentTask.taskId, effectiveReadyWatermark(parentTask, inboxByTask.get(parentTask.taskId)));
+  add(parentTask.taskId, renderedTimelineWatermark(parentTask));
   for (const child of children) {
     const childInbox = inboxByTask.get(child.taskId);
     if (!isChildFinishedForParentRead(child, childInbox)) continue;
@@ -216,7 +241,7 @@ export function inboxItemsMark(
     if (it.category === 'approval_pending' || it.category === 'memory_conflict' || it.category === 'task_blocked') {
       m = 'needs-you';
     } else if (it.category === 'delivery_review') {
-      if (isReadyUnseen(it.taskId, it.readyVersion ?? 0, seenTasks)) {
+      if (isReadyUnseen(it.taskId, it.readyVersion ?? 0, seenTasks, it.seenReadyVersion)) {
         m = 'ready';
       }
     }
@@ -225,8 +250,21 @@ export function inboxItemsMark(
   return best;
 }
 
+function maxInboxSeenWatermark(inboxItems?: readonly InboxItemView[]): number {
+  let max = 0;
+  if (inboxItems) {
+    for (const it of inboxItems) {
+      if (typeof it.seenReadyVersion === 'number' && it.seenReadyVersion > max) {
+        max = it.seenReadyVersion;
+      }
+    }
+  }
+  return max;
+}
+
 export function sessionMark(
-  t: Pick<TaskSummary, 'state' | 'activeAttemptState'> & Partial<Pick<TaskSummary, 'taskId' | 'readyVersion'>>,
+  t: Pick<TaskSummary, 'state' | 'activeAttemptState'> &
+    Partial<Pick<TaskSummary, 'taskId' | 'readyVersion' | 'seenReadyVersion'>>,
   inboxItems?: readonly InboxItemView[],
   seenTasks?: SeenTaskMap,
 ): SessionMark {
@@ -261,7 +299,8 @@ export function sessionMark(
     return 'running';
   }
   if (t.state === 'in_review' || inboxItems?.some((it) => it.category === 'delivery_review')) {
-    return isReadyUnseen(t.taskId, effectiveReadyWatermark(t, inboxItems), seenTasks) ? 'ready' : null;
+    const srvSeen = Math.max(t.seenReadyVersion ?? 0, maxInboxSeenWatermark(inboxItems));
+    return isReadyUnseen(t.taskId, effectiveReadyWatermark(t, inboxItems), seenTasks, srvSeen) ? 'ready' : null;
   }
   return null;
 }
@@ -277,7 +316,8 @@ export function mergeSessionMarks(...marks: SessionMark[]): SessionMark {
 
 /** Derives the single trailing StatusMark for a ChildTaskView. */
 export function childSessionMark(
-  child: Pick<ChildTaskView, 'state' | 'openApprovalCount'> & Partial<Pick<ChildTaskView, 'taskId' | 'readyVersion'>>,
+  child: Pick<ChildTaskView, 'state' | 'openApprovalCount'> &
+    Partial<Pick<ChildTaskView, 'taskId' | 'readyVersion' | 'seenReadyVersion'>>,
   inboxItems?: readonly InboxItemView[],
   seenTasks?: SeenTaskMap,
 ): SessionMark {
@@ -292,7 +332,8 @@ export function childSessionMark(
     return 'running';
   }
   if (child.state === 'in_review' || inboxItems?.some((it) => it.category === 'delivery_review')) {
-    return isReadyUnseen(child.taskId, effectiveReadyWatermark(child, inboxItems), seenTasks) ? 'ready' : null;
+    const srvSeen = Math.max(child.seenReadyVersion ?? 0, maxInboxSeenWatermark(inboxItems));
+    return isReadyUnseen(child.taskId, effectiveReadyWatermark(child, inboxItems), seenTasks, srvSeen) ? 'ready' : null;
   }
   return null;
 }

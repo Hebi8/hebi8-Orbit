@@ -3,10 +3,13 @@ package protocol
 // LiveAttemptInfo reports an in-memory running attempt (or locally finalized attempt with unacked outbox)
 // during runner.hello reconciliation.
 type LiveAttemptInfo struct {
-	AttemptID    string       `json:"attemptId"`
-	LeaseToken   string       `json:"leaseToken"`
-	State        AttemptState `json:"state"`
-	PendingFinal bool         `json:"pendingFinal,omitempty"`
+	AttemptID             string                      `json:"attemptId"`
+	LeaseToken            string                      `json:"leaseToken"`
+	State                 AttemptState                `json:"state"`
+	ExecutionDisposition  AttemptExecutionDisposition `json:"executionDisposition,omitempty"`
+	PendingFinal          bool                        `json:"pendingFinal,omitempty"`
+	RunnerReceivedAt      int64                       `json:"runnerReceivedAt,omitempty"`
+	OldestPendingOutboxAt int64                       `json:"oldestPendingOutboxAt,omitempty"`
 }
 
 // HandledApprovalDecision reports an approval already applied locally to ACP
@@ -160,12 +163,13 @@ type ApprovalDecisionPayload struct {
 }
 
 // HubWelcomeReconcile carries continuous outbox watermarks, stale attempt aborts,
-// and pending approval decisions to redeliver after a transient disconnect.
+// authoritative lease expirations, and pending approval decisions to redeliver after a transient disconnect.
 type HubWelcomeReconcile struct {
-	AckedOutboxByAttempt map[string]int64            `json:"ackedOutboxByAttempt"`
-	AbortAttemptIDs      []string                    `json:"abortAttemptIds"`
-	RedeliverApprovals   []ApprovalDecisionPayload   `json:"redeliverApprovals"`
-	PendingBoardMessages []BoardMessageDispatchFrame `json:"pendingBoardMessages,omitempty"`
+	AckedOutboxByAttempt  map[string]int64            `json:"ackedOutboxByAttempt"`
+	LeaseExpiresByAttempt map[string]int64            `json:"leaseExpiresByAttempt,omitempty"`
+	AbortAttemptIDs       []string                    `json:"abortAttemptIds"`
+	RedeliverApprovals    []ApprovalDecisionPayload   `json:"redeliverApprovals"`
+	PendingBoardMessages  []BoardMessageDispatchFrame `json:"pendingBoardMessages,omitempty"`
 }
 
 // HubWelcomeFrame is Hub's reconciliation response to runner.hello.
@@ -190,25 +194,28 @@ type InputDeliveryRef struct {
 
 // AttemptDispatchFrame instructs a Runner to execute an Attempt in an isolated worktree or in-place folder.
 type AttemptDispatchFrame struct {
-	Type                   RunnerWSMessageType `json:"type"`
-	AttemptID              string              `json:"attemptId"`
-	TaskID                 string              `json:"taskId"`
-	ProjectID              string              `json:"projectId"`
-	LeaseToken             string              `json:"leaseToken"`
-	Adapter                Adapter             `json:"adapter"`
-	WBSessionID            string              `json:"wbSessionId"`
-	ProviderSessionID      string              `json:"providerSessionId,omitempty"`
-	ExpectedSessionCWD     string              `json:"expectedSessionCwd,omitempty"`
-	LocationID             string              `json:"locationId,omitempty"`
-	Isolation              LocationIsolation   `json:"isolation,omitempty"`
-	IsPlainFolder          bool                `json:"isPlainFolder,omitempty"`
-	RepoPath               string              `json:"repoPath,omitempty"`
-	WorktreeRoot           string              `json:"worktreeRoot,omitempty"`
-	WorktreePath           string              `json:"worktreePath,omitempty"`
-	MirrorBarePath         string              `json:"mirrorBarePath,omitempty"`
-	RepoIdentity           string              `json:"repoIdentity,omitempty"`
-	BaseSHA                string              `json:"baseSha,omitempty"`
-	DefaultBranch          string              `json:"defaultBranch,omitempty"`
+	Type                    RunnerWSMessageType `json:"type"`
+	AttemptID               string              `json:"attemptId"`
+	TaskID                  string              `json:"taskId"`
+	ProjectID               string              `json:"projectId"`
+	LeaseToken              string              `json:"leaseToken"`
+	ServerTime              int64               `json:"serverTime,omitempty"`
+	DispatchedAt            int64               `json:"dispatchedAt,omitempty"`
+	LeaseExpiresAt          int64               `json:"leaseExpiresAt,omitempty"`
+	Adapter                 Adapter             `json:"adapter"`
+	WBSessionID             string              `json:"wbSessionId"`
+	ProviderSessionID       string              `json:"providerSessionId,omitempty"`
+	ExpectedSessionCWD      string              `json:"expectedSessionCwd,omitempty"`
+	LocationID              string              `json:"locationId,omitempty"`
+	Isolation               LocationIsolation   `json:"isolation,omitempty"`
+	IsPlainFolder           bool                `json:"isPlainFolder,omitempty"`
+	RepoPath                string              `json:"repoPath,omitempty"`
+	WorktreeRoot            string              `json:"worktreeRoot,omitempty"`
+	WorktreePath            string              `json:"worktreePath,omitempty"`
+	MirrorBarePath          string              `json:"mirrorBarePath,omitempty"`
+	RepoIdentity            string              `json:"repoIdentity,omitempty"`
+	BaseSHA                 string              `json:"baseSha,omitempty"`
+	DefaultBranch           string              `json:"defaultBranch,omitempty"`
 	DesiredConfig           map[string]string   `json:"desiredConfig,omitempty"`
 	ExplicitFullPermission  bool                `json:"explicitFullPermission,omitempty"`
 	ForceNewProviderSession bool                `json:"forceNewProviderSession,omitempty"`
@@ -216,12 +223,12 @@ type AttemptDispatchFrame struct {
 	TemporaryThoughtLevel   string              `json:"temporaryThoughtLevel,omitempty"`
 	TriggerKind             TriggerKind         `json:"triggerKind,omitempty"`
 	ProjectEnv              map[string]string   `json:"projectEnv,omitempty"`
-	SystemPromptAppend     string              `json:"systemPromptAppend,omitempty"`
-	InputDelivery          *InputDeliveryRef   `json:"inputDelivery,omitempty"`
-	Prompt                 string              `json:"prompt"`
-	FallbackFreshPrompt    string              `json:"fallbackFreshPrompt,omitempty"`
-	RequiredResources      []string            `json:"requiredResources,omitempty"`
-	SwarmIdleTimeoutMs     int64               `json:"swarmIdleTimeoutMs,omitempty"`
+	SystemPromptAppend      string              `json:"systemPromptAppend,omitempty"`
+	InputDelivery           *InputDeliveryRef   `json:"inputDelivery,omitempty"`
+	Prompt                  string              `json:"prompt"`
+	FallbackFreshPrompt     string              `json:"fallbackFreshPrompt,omitempty"`
+	RequiredResources       []string            `json:"requiredResources,omitempty"`
+	SwarmIdleTimeoutMs      int64               `json:"swarmIdleTimeoutMs,omitempty"`
 }
 
 // AttemptCancelFrame instructs a Runner to cancel an active Attempt.
@@ -264,13 +271,15 @@ type SessionCloseFrame struct {
 
 // LiveAttemptLease pairs an active attemptId with its leaseToken for heartbeat renewal.
 type LiveAttemptLease struct {
-	AttemptID  string `json:"attemptId"`
-	LeaseToken string `json:"leaseToken"`
+	AttemptID             string `json:"attemptId"`
+	LeaseToken            string `json:"leaseToken"`
+	OldestPendingOutboxAt int64  `json:"oldestPendingOutboxAt,omitempty"`
 }
 
 // RunnerHeartbeatFrame renews active attempt leases and reports machine resource probes.
 type RunnerHeartbeatFrame struct {
 	Type                   RunnerWSMessageType      `json:"type"`
+	HeartbeatSeq           int64                    `json:"heartbeatSeq,omitempty"`
 	MachineID              string                   `json:"machineId"`
 	RunnerInstanceID       string                   `json:"runnerInstanceId"`
 	Adapters               []Adapter                `json:"adapters,omitempty"`
@@ -292,10 +301,12 @@ type OutboxItem struct {
 
 // AttemptOutboxBatchFrame sends one ordered batch of outbox entries from Runner to Hub.
 type AttemptOutboxBatchFrame struct {
-	Type       RunnerWSMessageType `json:"type"`
-	AttemptID  string              `json:"attemptId"`
-	LeaseToken string              `json:"leaseToken"`
-	Items      []OutboxItem        `json:"items"`
+	Type                  RunnerWSMessageType `json:"type"`
+	AttemptID             string              `json:"attemptId"`
+	LeaseToken            string              `json:"leaseToken"`
+	RunnerReceivedAt      int64               `json:"runnerReceivedAt,omitempty"`
+	OldestPendingOutboxAt int64               `json:"oldestPendingOutboxAt,omitempty"`
+	Items                 []OutboxItem        `json:"items"`
 }
 
 // HubOutboxAckFrame confirms the highest strictly contiguous outboxSeq persisted by Hub.

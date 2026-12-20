@@ -93,6 +93,14 @@ export function collectInvalidations(
     const kind = ev.kind;
     if (ev.visibility === 'inbox') add('bootstrap');
 
+    if (kind === 'task.seen_updated') {
+      continue;
+    }
+    if (kind === 'task.child_receipt') {
+      add('task-timeline', tid);
+      add(BUS_KEY);
+      continue;
+    }
     if (kind === 'context.decision') {
       add('context-decisions', tid);
       add('working-view', tid);
@@ -514,6 +522,42 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
               applyRolloverEventToTimelineCache(prev, ev).next,
             );
           }
+        } else if (ev.kind === 'task.seen_updated') {
+          const rawEntries = Array.isArray(ev.payload?.entries) ? ev.payload.entries : [];
+          const parsedEntries: Array<{ taskId: string; watermark: number }> = [];
+          for (const item of rawEntries) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as { taskId?: unknown; readyVersion?: unknown };
+            if (typeof rec.taskId === 'string' && typeof rec.readyVersion === 'number' && rec.readyVersion > 0) {
+              parsedEntries.push({ taskId: rec.taskId, watermark: rec.readyVersion });
+            }
+          }
+          if (parsedEntries.length > 0) {
+            useWorkbenchStore.getState().ingestRemoteSeenTasks(parsedEntries);
+            queryClient.setQueryData<BootstrapResponse>(['bootstrap'], (prev) => {
+              if (!prev) return prev;
+              const nextSeen = { ...(prev.seenTasks ?? {}) };
+              let changed = false;
+              for (const { taskId, watermark } of parsedEntries) {
+                if (watermark > (nextSeen[taskId] ?? 0)) {
+                  nextSeen[taskId] = watermark;
+                  changed = true;
+                }
+              }
+              if (!changed) return prev;
+              const activeTasks = prev.activeTasks.map((t) => {
+                const w = nextSeen[t.taskId] ?? 0;
+                return w > (t.seenReadyVersion ?? 0) ? { ...t, seenReadyVersion: w } : t;
+              });
+              return { ...prev, seenTasks: nextSeen, activeTasks };
+            });
+          }
+        } else if (ev.taskId && ev.kind === 'task.child_receipt') {
+          queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
+            if (!prev) return prev;
+            const exists = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);
+            return exists ? prev : { ...prev, events: [...prev.events, ev] };
+          });
         } else if (ev.taskId && ev.kind === 'bus.reaction') {
           queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
             if (!prev) return prev;

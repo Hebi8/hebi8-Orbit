@@ -32,6 +32,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "TriggerKind", Values: toStrings(AllTriggerKinds)},
 		{Name: "DeployPhase", Values: toStrings(AllDeployPhases)},
 		{Name: "AttemptState", Values: toStrings(AllAttemptStates)},
+		{Name: "AttemptExecutionDisposition", Values: toStrings(AllAttemptExecutionDispositions)},
 		{Name: "ResumeState", Values: toStrings(AllResumeStates)},
 		{Name: "CompletionSource", Values: toStrings(AllCompletionSources)},
 		{Name: "PendingInputKind", Values: toStrings(AllPendingInputKinds)},
@@ -318,6 +319,12 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(GoalEntry{}),
 		reflect.TypeOf(GoalTrailView{}),
 		reflect.TypeOf(UpdateTaskGoalRequest{}),
+		// Wave 3C Lease, Child Mailbox Receipts & Cross-Device Seen Sync DTOs
+		reflect.TypeOf(ChildReceiptTimelinePayload{}),
+		reflect.TypeOf(SeenTaskSyncEntry{}),
+		reflect.TypeOf(MarkTasksSeenRequest{}),
+		reflect.TypeOf(MarkTasksSeenResponse{}),
+		reflect.TypeOf(TasksSeenUpdatedPayload{}),
 		// Runner WS frames
 		reflect.TypeOf(LiveAttemptInfo{}),
 		reflect.TypeOf(HandledApprovalDecision{}),
@@ -341,6 +348,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(SessionCloseFrame{}),
 		reflect.TypeOf(LiveAttemptLease{}),
 		reflect.TypeOf(RunnerHeartbeatFrame{}),
+		reflect.TypeOf(HubHeartbeatAckFrame{}),
 		reflect.TypeOf(OutboxItem{}),
 		reflect.TypeOf(AttemptOutboxBatchFrame{}),
 		reflect.TypeOf(HubOutboxAckFrame{}),

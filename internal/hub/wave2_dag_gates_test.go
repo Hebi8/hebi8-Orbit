@@ -687,7 +687,7 @@ func TestWave2_DirectedWakeupDAGRootLoopAndSerialPipeline(t *testing.T) {
 	// Finish Stage B -> NOW Parent projTask wakes!
 	finishAttemptWithReply(t, env, dfStageB, "prov_stage_b", "STAGE_B_INTEGRATED", protocol.AttemptSucceeded)
 	dfProj2 := col.waitTask(t, projTask.Task.TaskID, 5*time.Second)
-	if !strings.Contains(dfProj2.Prompt, "STAGE_B_INTEGRATED") {
+	if !strings.Contains(dfProj2.Prompt, stageB.Task.TaskID) || strings.Contains(dfProj2.Prompt, "STAGE_B_INTEGRATED") {
 		t.Fatalf("expected parent to wake with Stage B completion, got:\n%s", dfProj2.Prompt)
 	}
 
@@ -794,9 +794,14 @@ func TestWave2_FanInBarrierMergeAndFailureShortCircuit(t *testing.T) {
 	// Finish Worker 3 -> parent MUST wake STRICTLY ONCE with ALL 3 results merged!
 	finishAttemptWithReply(t, env, workerDFs[2], "prov_w3", "RESULT_SHARD_3", protocol.AttemptSucceeded)
 	dfP2 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	for i, want := range []string{"RESULT_SHARD_1", "RESULT_SHARD_2", "RESULT_SHARD_3", workerIDs[0], workerIDs[1], workerIDs[2]} {
+	for i, want := range []string{workerIDs[0], workerIDs[1], workerIDs[2], "bus_read"} {
 		if !strings.Contains(dfP2.Prompt, want) {
-			t.Fatalf("expected merged barrier prompt to contain %q (idx=%d), got:\n%s", want, i, dfP2.Prompt)
+			t.Fatalf("expected merged barrier reference prompt to contain %q (idx=%d), got:\n%s", want, i, dfP2.Prompt)
+		}
+	}
+	for _, forbidden := range []string{"RESULT_SHARD_1", "RESULT_SHARD_2", "RESULT_SHARD_3"} {
+		if strings.Contains(dfP2.Prompt, forbidden) {
+			t.Fatalf("Wave 3C-2 forbids auto-injecting child summary %q into wakeup prompt, got:\n%s", forbidden, dfP2.Prompt)
 		}
 	}
 	finishAttemptWithReply(t, env, dfP2, "prov_p_1", "merged all 3", protocol.AttemptSucceeded)
@@ -828,9 +833,14 @@ func TestWave2_FanInBarrierMergeAndFailureShortCircuit(t *testing.T) {
 	// F2 fails while F3 is still running -> short-circuits immediately!
 	finishAttemptWithReply(t, env, failDFs[1], "prov_f2", "F2_BOOM", protocol.AttemptFailed)
 	dfP3 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	for _, want := range []string{"F1_OK", "F2_BOOM", failIDs[0], failIDs[1], "短路"} {
+	for _, want := range []string{failIDs[0], failIDs[1], "短路", "bus_read"} {
 		if !strings.Contains(dfP3.Prompt, want) {
-			t.Fatalf("expected short-circuit barrier prompt to contain %q, got:\n%s", want, dfP3.Prompt)
+			t.Fatalf("expected short-circuit barrier reference prompt to contain %q, got:\n%s", want, dfP3.Prompt)
+		}
+	}
+	for _, forbidden := range []string{"F1_OK", "F2_BOOM"} {
+		if strings.Contains(dfP3.Prompt, forbidden) {
+			t.Fatalf("Wave 3C-2 forbids auto-injecting child summary %q into wakeup prompt, got:\n%s", forbidden, dfP3.Prompt)
 		}
 	}
 	finishAttemptWithReply(t, env, dfP3, "prov_p_1", "handled short-circuit", protocol.AttemptSucceeded)
@@ -952,8 +962,8 @@ func TestWave2_ReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T
 
 	dfPApproved := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
 	wantBadge := fmt.Sprintf("[Review Gate: APPROVED by %s (round 2)]", reviewerTaskID)
-	if !strings.Contains(dfPApproved.Prompt, wantBadge) || !strings.Contains(dfPApproved.Prompt, "Fixed JWT exp check") {
-		t.Fatalf("expected parent prompt with %q, got:\n%s", wantBadge, dfPApproved.Prompt)
+	if !strings.Contains(dfPApproved.Prompt, wantBadge) || !strings.Contains(dfPApproved.Prompt, "bus_read") || strings.Contains(dfPApproved.Prompt, "Fixed JWT exp check") {
+		t.Fatalf("expected reference-only parent prompt with %q and no summary injection, got:\n%s", wantBadge, dfPApproved.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfPApproved, "prov_p_1", "accepted approved worker", protocol.AttemptSucceeded)
 
@@ -998,8 +1008,9 @@ func TestWave2_ReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T
 
 	dfPEscalated := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
 	if !strings.Contains(dfPEscalated.Prompt, "[Review Gate: ESCALATED after 2 round(s)]") ||
-		!strings.Contains(dfPEscalated.Prompt, "Still broken on narrow viewport") {
-		t.Fatalf("expected parent prompt with ESCALATED badge and critique, got:\n%s", dfPEscalated.Prompt)
+		!strings.Contains(dfPEscalated.Prompt, "bus_read") ||
+		strings.Contains(dfPEscalated.Prompt, "Still broken on narrow viewport") {
+		t.Fatalf("expected reference-only parent prompt with ESCALATED badge and no summary injection, got:\n%s", dfPEscalated.Prompt)
 	}
 	// Verify Worker 2 does NOT get a 3rd round!
 	col.assertNoTask(t, w2.Task.TaskID, 300*time.Millisecond)
@@ -1562,7 +1573,7 @@ func TestWave2R1_QueuedPipelineFollowupCancelArchiveDeleteAndFastPath(t *testing
 	finishAttemptWithReply(t, env, dfA, "prov_pla", "STAGE_A_ONLY_RESULT", protocol.AttemptSucceeded)
 	col.assertNoTask(t, taskB.Task.TaskID, 250*time.Millisecond)
 	dfP2 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	if !strings.Contains(dfP2.Prompt, "STAGE_A_ONLY_RESULT") {
+	if !strings.Contains(dfP2.Prompt, taskA.Task.TaskID) || strings.Contains(dfP2.Prompt, "STAGE_A_ONLY_RESULT") {
 		t.Fatalf("expected barrier to release immediately after A succeeded with cancelled B/C, got:\n%s", dfP2.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfP2, "prov_plp", "acked", protocol.AttemptSucceeded)
@@ -1636,7 +1647,7 @@ func TestWave2R1_QueuedPipelineFollowupCancelArchiveDeleteAndFastPath(t *testing
 	}
 	finishAttemptWithReply(t, env, dfX, "prov_plx", "STAGE_X_DONE_UNBLOCKED", protocol.AttemptSucceeded)
 	dfP3 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	if !strings.Contains(dfP3.Prompt, "STAGE_X_DONE_UNBLOCKED") {
+	if !strings.Contains(dfP3.Prompt, taskX.Task.TaskID) || strings.Contains(dfP3.Prompt, "STAGE_X_DONE_UNBLOCKED") {
 		t.Fatalf("expected parent barrier released after X finished, got:\n%s", dfP3.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfP3, "prov_plp", "acked x", protocol.AttemptSucceeded)

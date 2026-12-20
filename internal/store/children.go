@@ -32,6 +32,8 @@ type ChildResultContext struct {
 	ChildRole            string
 	ChildProjectID       string
 	AttemptID            string
+	ChildMachineID       string
+	ChildWorktreePath    string
 	AttemptState         protocol.AttemptState
 	Reply                string
 	ErrorDetail          string
@@ -98,7 +100,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		       (SELECT COUNT(*) FROM deliveries dl WHERE dl.task_id = t.task_id) AS dlv_count,
 		       (SELECT COUNT(*) FROM attempts att WHERE att.task_id = t.task_id AND att.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')) AS att_count,
 		       (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id = t.task_id AND ap.state = 'pending') AS open_approvals,
-		       t.version, t.ready_version, t.created_at, t.updated_at, t.archived_at
+		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version), t.created_at, t.updated_at, t.archived_at
 		FROM tasks t
 		LEFT JOIN projects p ON p.project_id = t.project_id
 		WHERE t.parent_task_id = ? %s
@@ -121,7 +123,7 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 			&c.Title, &c.Goal, &stateStr, &adp,
 			&cfgJSON, &activeAtt, &latestDlv,
 			&c.DeliveryCount, &c.AttemptCount, &c.OpenApprovalCount,
-			&c.Version, &c.ReadyVersion, &c.CreatedAt, &c.UpdatedAt, &archivedAt,
+			&c.Version, &c.ReadyVersion, &c.SeenReadyVersion, &c.CreatedAt, &c.UpdatedAt, &archivedAt,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -243,6 +245,7 @@ func loadChildCurrentStepTx(ctx context.Context, tx *sql.Tx, taskID string) stri
 		WHERE e.task_id = ?
 		  AND e.kind IN (?, ?)
 		  AND e.visibility != 'audit'
+		  AND COALESCE(json_extract(e.payload_json, '$.late_arrival'), 0) = 0
 		  AND (a.trigger_kind IS NULL OR a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew'))
 		ORDER BY e.seq DESC
 		LIMIT 1
@@ -514,13 +517,13 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 		out.ChildRole = role.String
 	}
 
-	var stateStr string
+	var stateStr, machIDStr, wtPathStr string
 	var errDetail, outDlv, fcJSON sql.NullString
 	isSyntheticStartupFail := false
 	if err := tx.QueryRowContext(ctx, `
-		SELECT attempt_id, state, error_detail, output_delivery_id, folder_changes_json
+		SELECT attempt_id, COALESCE(machine_id, ''), COALESCE(worktree_path, ''), state, error_detail, output_delivery_id, folder_changes_json
 		FROM attempts WHERE attempt_id = ? AND task_id = ?
-	`, attemptID, childTaskID).Scan(&out.AttemptID, &stateStr, &errDetail, &outDlv, &fcJSON); err != nil {
+	`, attemptID, childTaskID).Scan(&out.AttemptID, &machIDStr, &wtPathStr, &stateStr, &errDetail, &outDlv, &fcJSON); err != nil {
 		if errors.Is(err, sql.ErrNoRows) && strings.HasPrefix(attemptID, PipelineStartFailedNotifPrefix) {
 			var taskWaitReason sql.NullString
 			if tErr := tx.QueryRowContext(ctx, `SELECT waiting_reason FROM tasks WHERE task_id = ?`, childTaskID).Scan(&taskWaitReason); tErr != nil {
@@ -540,6 +543,8 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 			return out, err
 		}
 	} else {
+		out.ChildMachineID = strings.TrimSpace(machIDStr)
+		out.ChildWorktreePath = strings.TrimSpace(wtPathStr)
 		out.AttemptState = protocol.AttemptState(stateStr)
 		if errDetail.Valid {
 			out.ErrorDetail = errDetail.String
@@ -550,17 +555,23 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 	}
 
 	if !isSyntheticStartupFail {
-		out.Reply = loadAttemptAssistantReplyTx(ctx, tx, attemptID, transcriptReplyMaxRunes)
+		out.Reply = loadAttemptAssistantReplyFullTx(ctx, tx, attemptID)
 	}
 	if out.DeliveryID != "" {
-		var dlvSummary, manifestJSON string
-		if err := tx.QueryRowContext(ctx, `SELECT summary, manifest_json FROM deliveries WHERE delivery_id = ?`, out.DeliveryID).Scan(&dlvSummary, &manifestJSON); err == nil {
+		var dlvSummary, manifestJSON, dlvMach string
+		if err := tx.QueryRowContext(ctx, `SELECT summary, manifest_json, COALESCE(source_machine_id, '') FROM deliveries WHERE delivery_id = ?`, out.DeliveryID).Scan(&dlvSummary, &manifestJSON, &dlvMach); err == nil {
 			out.DeliverySummary = strings.TrimSpace(dlvSummary)
+			if out.ChildMachineID == "" && strings.TrimSpace(dlvMach) != "" {
+				out.ChildMachineID = strings.TrimSpace(dlvMach)
+			}
 			var m protocol.DeliveryManifest
 			if json.Unmarshal([]byte(manifestJSON), &m) == nil {
 				out.FilesChanged = m.FilesChanged
 				out.Insertions = m.Insertions
 				out.Deletions = m.Deletions
+				if out.ChildWorktreePath == "" && strings.TrimSpace(m.WorktreePath) != "" {
+					out.ChildWorktreePath = strings.TrimSpace(m.WorktreePath)
+				}
 			}
 		}
 	} else if fcJSON.Valid && strings.TrimSpace(fcJSON.String) != "" {
@@ -1004,16 +1015,17 @@ func (s *Store) EmitTaskChildUpdated(ctx context.Context, childTaskID, attemptID
 // PendingChildParentNotification represents a durable child terminal notification waiting
 // to be atomically delivered to its parent task, ordered by Hub SQLite AUTOINCREMENT notif_seq.
 type PendingChildParentNotification struct {
-	NotifSeq       int64
-	ChildAttemptID string
-	ChildTaskID    string
-	ParentTaskID   string
-	ChildState     protocol.AttemptState
-	Status         string
-	RetryCount     int
-	NextRetryAt    int64
-	LastError      string
-	CreatedAt      int64
+	NotifSeq        int64
+	ChildAttemptID  string
+	ChildTaskID     string
+	ParentTaskID    string
+	ChildState      protocol.AttemptState
+	Status          string
+	RetryCount      int
+	NextRetryAt     int64
+	LastError       string
+	ReceiptBatchKey string
+	CreatedAt       int64
 }
 
 // ChildNotificationDelivery links a parent SubmitFollowupAtomic transaction to one or more
@@ -1104,7 +1116,7 @@ func (s *Store) ListPendingChildParentNotifications(ctx context.Context, nowMs, 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT c.notif_seq, c.child_attempt_id, c.child_task_id, c.parent_task_id,
 			       c.child_state, c.status, c.retry_count, c.next_retry_at,
-			       COALESCE(c.last_error, ''), c.created_at
+			       COALESCE(c.last_error, ''), COALESCE(c.receipt_batch_key, ''), c.created_at
 			FROM child_parent_notifications c
 			WHERE c.status = 'pending'
 			  AND c.next_retry_at <= ?
@@ -1129,7 +1141,7 @@ func (s *Store) ListPendingChildParentNotifications(ctx context.Context, nowMs, 
 			if err := rows.Scan(
 				&n.NotifSeq, &n.ChildAttemptID, &n.ChildTaskID, &n.ParentTaskID,
 				&stStr, &n.Status, &n.RetryCount, &n.NextRetryAt,
-				&n.LastError, &n.CreatedAt,
+				&n.LastError, &n.ReceiptBatchKey, &n.CreatedAt,
 			); err != nil {
 				return err
 			}
@@ -1230,9 +1242,8 @@ func skipChildParentNotificationsForTasksTx(ctx context.Context, tx *sql.Tx, tas
 	}
 	ph := sqlPlaceholders(len(ids))
 	idArgs := toAnySlice(ids)
-	args := make([]any, 0, len(ids)*2+3)
+	args := make([]any, 0, len(ids)+3)
 	args = append(args, reason, now)
-	args = append(args, idArgs...)
 	args = append(args, idArgs...)
 	exclClause := ""
 	if strings.TrimSpace(excludeAttemptID) != "" {
@@ -1243,8 +1254,28 @@ func skipChildParentNotificationsForTasksTx(ctx context.Context, tx *sql.Tx, tas
 		UPDATE child_parent_notifications
 		SET status = 'skipped', last_error = ?, delivered_at = ?
 		WHERE status = 'pending'
-		  AND (child_task_id IN (%s) OR parent_task_id IN (%s))%s
-	`, ph, ph, exclClause), args...)
+		  AND child_task_id IN (%s)%s
+	`, ph, exclClause), args...)
+	return err
+}
+
+func skipChildParentNotificationsForArchivedTasksTx(ctx context.Context, tx *sql.Tx, taskIDs []string, reason string, now int64) error {
+	ids := dedupeStrings(taskIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	ph := sqlPlaceholders(len(ids))
+	idArgs := toAnySlice(ids)
+	args := make([]any, 0, len(ids)*2+2)
+	args = append(args, reason, now)
+	args = append(args, idArgs...)
+	args = append(args, idArgs...)
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE child_parent_notifications
+		SET status = 'skipped', last_error = ?, delivered_at = ?
+		WHERE status = 'pending'
+		  AND (child_task_id IN (%s) OR parent_task_id IN (%s))
+	`, ph, ph), args...)
 	return err
 }
 
@@ -1620,6 +1651,14 @@ CREATE TABLE attempts_v7_rebuild (
   wave2_settled       INTEGER NOT NULL DEFAULT 1,
   hebi8_inbox_ack_json TEXT NOT NULL DEFAULT '',
   dispatched_decision_seq INTEGER NOT NULL DEFAULT 0,
+  dispatched_at       INTEGER NOT NULL DEFAULT 0,
+  runner_received_at  INTEGER NOT NULL DEFAULT 0,
+  last_renewed_at     INTEGER NOT NULL DEFAULT 0,
+  pending_outbox_at   INTEGER NOT NULL DEFAULT 0,
+  reconciled_at       INTEGER NOT NULL DEFAULT 0,
+  execution_disposition TEXT NOT NULL DEFAULT '',
+  late_terminal_state TEXT NOT NULL DEFAULT '',
+  late_completed_at   INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
   UNIQUE (attempt_id, task_id, project_id)
