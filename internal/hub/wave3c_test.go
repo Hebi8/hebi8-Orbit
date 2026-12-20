@@ -1104,6 +1104,12 @@ func TestWave3CReceiptStopAndResume(t *testing.T) {
 			var code int
 			var raw []byte
 			if path == "steer recovery" {
+				code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+					"action": "subscribe", "mailbox_id": parent.TaskID, "topic_id": "webhook:steer", "wake_mode": "never",
+				}, nil)
+				if code != http.StatusOK {
+					t.Fatalf("subscribe: %d %s", code, raw)
+				}
 				code, raw = env.doAPI(t, http.MethodPost, base+"/followup", protocol.FollowupTaskRequest{Message: "Steer now", Mode: protocol.FollowupModeSteer}, nil)
 				if code != http.StatusAccepted {
 					t.Fatalf("steer: %d %s", code, raw)
@@ -1140,6 +1146,12 @@ func TestWave3CReceiptStopAndResume(t *testing.T) {
 				steered := env.waitDispatchForTask(t, parent.TaskID, 5*time.Second)
 				if !strings.Contains(steered.Prompt, "Steer now") {
 					t.Fatal("steered input did not run first")
+				}
+				code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
+					"action": "list", "mailbox_id": parent.TaskID,
+				}, nil)
+				if code != http.StatusOK || !strings.Contains(string(raw), "webhook:steer") {
+					t.Fatalf("steer dropped the active subscription: %d %s", code, raw)
 				}
 				waitReceipt(old.AttemptID, false)
 				env.finishAttempt(t, steered, protocol.AttemptSucceeded)

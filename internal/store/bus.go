@@ -23,6 +23,17 @@ type BusTaskSnapshot struct {
 	ActiveAttemptID string
 }
 
+func busTaskTitle(taskID, title, goal string) string {
+	if title = strings.TrimSpace(title); title != "" {
+		return title
+	}
+	first, _, _ := strings.Cut(goal, "\n")
+	if first = strings.TrimSpace(first); first != "" {
+		return first
+	}
+	return taskID
+}
+
 // ListUnarchivedTasksForBus returns all non-archived tasks so h8o-hub can synchronize
 // mailbox lifecycle and presence state when h8o-busd starts.
 func (s *Store) ListUnarchivedTasksForBus(ctx context.Context) ([]BusTaskSnapshot, error) {
@@ -49,13 +60,7 @@ func (s *Store) ListUnarchivedTasksForBus(ctx context.Context) ([]BusTaskSnapsho
 			if activeAtt.Valid {
 				snap.ActiveAttemptID = activeAtt.String
 			}
-			snap.Title = strings.TrimSpace(snap.Title)
-			if snap.Title == "" {
-				snap.Title = strings.TrimSpace(strings.Split(goal, "\n")[0])
-			}
-			if snap.Title == "" {
-				snap.Title = snap.TaskID
-			}
+			snap.Title = busTaskTitle(snap.TaskID, snap.Title, goal)
 			out = append(out, snap)
 		}
 		return rows.Err()

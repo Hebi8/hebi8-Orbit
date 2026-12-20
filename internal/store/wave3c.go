@@ -225,22 +225,27 @@ var (
 	ErrTaskCancelled = errors.New("task is cancelled")
 )
 
-// ChildReceiptState distinguishes a human Stop from the cancelled state during
-// Steer, before the queued replacement has started.
-type ChildReceiptState struct {
+// TaskMailboxState keeps mailbox lifecycle, presence and receipt suppression
+// on one snapshot, including the cancelled-to-queued transition during Steer.
+type TaskMailboxState struct {
+	BusTaskSnapshot
+	Archived  bool
 	Stopped   bool
 	Steering  bool
 	ResumedAt int64
 }
 
-// GetChildReceiptState uses the persisted cancellation intent. A Runner may
+// GetTaskMailboxState uses the persisted cancellation intent. A Runner may
 // acknowledge Stop with attempt.finished only, or already have buffered a
 // success. Find the first subsequent ordinary turn by attempt order on the Hub.
-func (s *Store) GetChildReceiptState(ctx context.Context, taskID string) (ChildReceiptState, error) {
-	var cancelled, drain, hasStop bool
+func (s *Store) GetTaskMailboxState(ctx context.Context, taskID string) (TaskMailboxState, error) {
+	var task TaskMailboxState
+	var goal string
+	var drain, hasStop bool
 	var next sql.NullInt64
 	err := s.ro.QueryRowContext(ctx, `
-		SELECT t.state = 'cancelled', t.pending_queue_drain, a.attempt_id IS NOT NULL, (
+		SELECT t.task_id, t.project_id, t.title, t.goal, t.state, COALESCE(t.active_attempt_id, ''),
+		       t.archived_at IS NOT NULL, t.pending_queue_drain, a.attempt_id IS NOT NULL, (
 			SELECT r.started_at FROM attempts r
 			WHERE r.task_id = t.task_id AND r.attempt_no > a.attempt_no
 			  AND r.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
@@ -253,15 +258,19 @@ func (s *Store) GetChildReceiptState(ctx context.Context, taskID string) (ChildR
 			ORDER BY attempt_no DESC LIMIT 1
 		)
 		WHERE t.task_id = ?
-	`, taskID).Scan(&cancelled, &drain, &hasStop, &next)
-	if err != nil {
-		return ChildReceiptState{}, err
+	`, taskID).Scan(&task.TaskID, &task.ProjectID, &task.Title, &goal, &task.State, &task.ActiveAttemptID,
+		&task.Archived, &drain, &hasStop, &next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskMailboxState{}, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
-	return ChildReceiptState{
-		Stopped:   (cancelled && !drain) || (hasStop && !next.Valid),
-		Steering:  cancelled && drain,
-		ResumedAt: next.Int64,
-	}, nil
+	if err != nil {
+		return TaskMailboxState{}, err
+	}
+	task.Title = busTaskTitle(task.TaskID, task.Title, goal)
+	task.Steering = task.State == protocol.TaskStateCancelled && drain
+	task.Stopped = (task.State == protocol.TaskStateCancelled && !drain) || (hasStop && !next.Valid)
+	task.ResumedAt = next.Int64
+	return task, nil
 }
 
 // BindChildReceiptBatchKey atomically stamps an immutable receipt_batch_key onto pending

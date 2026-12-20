@@ -364,7 +364,7 @@ func (s *Server) deliverOneChildNotification(
 // Preserve receipts for inspection when busd was unavailable during Stop.
 // A batch may wake if at least one member settled after the parent resumed.
 func (s *Server) suppressChildReceiptAfterStop(ctx context.Context, parentID string, batch ...store.PendingChildParentNotification) (bool, error) {
-	receipts, err := s.store.GetChildReceiptState(ctx, parentID)
+	receipts, err := s.store.GetTaskMailboxState(ctx, parentID)
 	if err != nil || receipts.Stopped || receipts.ResumedAt == 0 {
 		return receipts.Stopped, err
 	}

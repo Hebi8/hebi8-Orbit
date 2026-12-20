@@ -1835,54 +1835,35 @@ func (b *BusBridge) syncAllUnarchivedTasks(ctx context.Context) {
 
 // ensureBusTaskMailboxLocked guarantees task:<taskID> exists in h8o-busd bound to
 // host_id="orbit-hub" with authoritative lifecycle and presence from Orbit Store.
-// Callers MUST hold b.lockTaskSync(task.TaskID) and pass a freshly queried TaskSummary.
-func (s *Server) ensureBusTaskMailboxLocked(ctx context.Context, task protocol.TaskSummary) error {
+// Callers MUST hold b.lockTaskSync(task.TaskID) and pass a fresh mailbox snapshot.
+func (s *Server) ensureBusTaskMailboxLocked(ctx context.Context, task store.TaskMailboxState) error {
 	if !s.bus.Enabled() {
 		return nil
 	}
 	lifecycle := "active"
-	if task.ArchivedAt != nil {
+	if task.Archived {
 		lifecycle = "archived"
-	} else if task.State == protocol.TaskStateCancelled {
+	} else if task.State == protocol.TaskStateCancelled && !task.Steering {
 		lifecycle = "cancelled"
 	}
 	presence := "idle"
-	if task.ActiveAttemptID != "" {
+	if task.ActiveAttemptID != "" || task.Steering {
 		presence = "running"
 	}
-	title := strings.TrimSpace(task.Title)
-	if title == "" {
-		title = strings.TrimSpace(strings.Split(task.Goal, "\n")[0])
-	}
-	if title == "" {
-		title = task.TaskID
-	}
-	if task.ArchivedAt == nil {
-		receipts, err := s.store.GetChildReceiptState(ctx, task.TaskID)
-		if err != nil {
+	if !task.Archived && (task.Stopped || task.ResumedAt > 0) {
+		if err := s.suppressOrdinaryChildReceiptsWakeUpTo(ctx, task.TaskID, task.Stopped, task.ResumedAt-1); err != nil {
 			return err
-		}
-		if receipts.Steering {
-			lifecycle, presence = "active", "running"
-		}
-		if receipts.Stopped || receipts.ResumedAt > 0 {
-			if err := s.suppressOrdinaryChildReceiptsWakeUpTo(ctx, task.TaskID, receipts.Stopped, receipts.ResumedAt-1); err != nil {
-				return err
-			}
 		}
 	}
 	_, err := s.bus.UpsertMailbox(ctx, busUpsertMailboxRequest{
 		MailboxID: taskMailboxID(task.TaskID),
-		Title:     &title,
+		Title:     &task.Title,
 		HostKind:  busStrPtr(busOrbitHostKind),
 		HostID:    busStrPtr(busOrbitHostID),
 		Lifecycle: &lifecycle,
 		Presence:  &presence,
 	})
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 // lockTaskMailbox acquires the outer per-task mutex serializing WakeClaimLoop ticket
@@ -1937,7 +1918,7 @@ func (b *BusBridge) SyncTaskFromStoreErr(ctx context.Context, taskID string) err
 	}
 	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	task, err := b.server.store.GetTask(syncCtx, taskID)
+	task, err := b.server.store.GetTaskMailboxState(syncCtx, taskID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			_, uErr := b.UpsertMailbox(syncCtx, busUpsertMailboxRequest{
@@ -2021,8 +2002,8 @@ func (s *Server) mirrorPendingInputToBusWithKey(ctx context.Context, task protoc
 	if !s.bus.Enabled() {
 		return
 	}
-	liveTask, err := s.store.GetTask(mCtx, task.TaskID)
-	if err != nil || liveTask.ArchivedAt != nil {
+	liveTask, err := s.store.GetTaskMailboxState(mCtx, task.TaskID)
+	if err != nil || liveTask.Archived {
 		return
 	}
 	if err := s.ensureBusTaskMailboxLocked(mCtx, liveTask); err != nil {
