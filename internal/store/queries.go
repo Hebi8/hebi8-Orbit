@@ -2288,18 +2288,14 @@ func (s *Store) CreateAnnotation(ctx context.Context, p CreateAnnotationParams) 
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var projectID, taskID string
-		var lateArrival int
 		err := tx.QueryRowContext(ctx, `
-			SELECT project_id, task_id, COALESCE(late_arrival, 0) FROM deliveries WHERE delivery_id = ?
-		`, p.DeliveryID).Scan(&projectID, &taskID, &lateArrival)
+			SELECT project_id, task_id FROM deliveries WHERE delivery_id = ?
+		`, p.DeliveryID).Scan(&projectID, &taskID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
-		}
-		if lateArrival != 0 {
-			return fmt.Errorf("%w: late-arrival delivery %s is read-only", ErrConflict, p.DeliveryID)
 		}
 
 		if p.ClaimedProject != "" && p.ClaimedProject != projectID {
@@ -2474,21 +2470,17 @@ func (s *Store) SaveRyugiBindingsForOwner(ctx context.Context, deliveryID string
 
 		var projectID, taskID, headSHA string
 		var archivedAt sql.NullInt64
-		var lateArrival int
 		err := tx.QueryRowContext(ctx, `
-			SELECT d.project_id, d.task_id, d.head_sha, t.archived_at, COALESCE(d.late_arrival, 0)
+			SELECT d.project_id, d.task_id, d.head_sha, t.archived_at
 			FROM deliveries d
 			JOIN tasks t ON t.task_id = d.task_id
 			WHERE d.delivery_id = ?
-		`, deliveryID).Scan(&projectID, &taskID, &headSHA, &archivedAt, &lateArrival)
+		`, deliveryID).Scan(&projectID, &taskID, &headSHA, &archivedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
-		}
-		if lateArrival != 0 {
-			return fmt.Errorf("%w: late-arrival delivery %s is read-only", ErrConflict, deliveryID)
 		}
 		if expected != nil {
 			if projectID != expected.ProjectID || taskID != expected.TaskID || headSHA != expected.HeadSHA {
@@ -2593,7 +2585,6 @@ func (s *Store) ListRyugiBindings(ctx context.Context, deliveryID string, active
 		       rb.active, rb.created_at, rb.updated_at
 		FROM ryugi_bindings rb
 		JOIN tasks t ON t.task_id = rb.task_id
-		JOIN deliveries d ON d.delivery_id = rb.delivery_id
 	`
 	var clauses []string
 	var args []any
@@ -2602,7 +2593,7 @@ func (s *Store) ListRyugiBindings(ctx context.Context, deliveryID string, active
 		args = append(args, deliveryID)
 	}
 	if activeOnly {
-		clauses = append(clauses, "rb.active = 1", "t.archived_at IS NULL", "COALESCE(d.late_arrival, 0) = 0")
+		clauses = append(clauses, "rb.active = 1", "t.archived_at IS NULL")
 	}
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
@@ -2670,21 +2661,16 @@ func (s *Store) ApplyRyugiSyncBatch(
 		// is not archived so concurrent archive/delete never receives late annotations or loses receipts.
 		var bindingActive int
 		var taskArchived sql.NullInt64
-		var lateArrival int
 		if err := tx.QueryRowContext(ctx, `
-			SELECT rb.active, t.archived_at, COALESCE(d.late_arrival, 0)
+			SELECT rb.active, t.archived_at
 			FROM ryugi_bindings rb
 			JOIN tasks t ON t.task_id = rb.task_id
-			JOIN deliveries d ON d.delivery_id = rb.delivery_id
 			WHERE rb.binding_id = ?
-		`, binding.BindingID).Scan(&bindingActive, &taskArchived, &lateArrival); err != nil {
+		`, binding.BindingID).Scan(&bindingActive, &taskArchived); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("%w: ryugi binding %s", ErrNotFound, binding.BindingID)
 			}
 			return err
-		}
-		if lateArrival != 0 {
-			return fmt.Errorf("%w: delivery %s is a read-only late arrival", ErrConflict, binding.DeliveryID)
 		}
 		if bindingActive == 0 || taskArchived.Valid {
 			return fmt.Errorf("%w: ryugi binding %s is inactive or task is archived", ErrTaskArchived, binding.BindingID)

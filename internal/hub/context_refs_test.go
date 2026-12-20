@@ -61,11 +61,11 @@ machines:
 	defer conn.CloseNow()
 
 	hello, _ := json.Marshal(protocol.RunnerHelloFrame{
-		Type:              protocol.RunnerMsgHello,
-		ProtocolVersion:   1,
-		MachineID:         "hub-node",
-		RunnerInstanceID:  "ri_test_1",
-		RunnerVersion:     "0.3.0-test",
+		Type:             protocol.RunnerMsgHello,
+		ProtocolVersion:  1,
+		MachineID:        "hub-node",
+		RunnerInstanceID: "ri_test_1",
+		RunnerVersion:    "0.3.0-test",
 		Capabilities:     []string{"primary-dev"},
 		Adapters:         []protocol.Adapter{protocol.AdapterAgy, protocol.AdapterClaude},
 	})

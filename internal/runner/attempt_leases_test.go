@@ -22,6 +22,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/hub"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -61,7 +62,7 @@ type runnerLeaseEnv struct {
 	dataDir  string
 }
 
-func setupLeaseEnv(t *testing.T, hbInterval, leaseTTL, maintInterval time.Duration) *runnerLeaseEnv {
+func setupLeaseEnv(t *testing.T, transport protocol.TransportMode, hbInterval, leaseTTL, maintInterval time.Duration) *runnerLeaseEnv {
 	t.Helper()
 	busBin := buildBusdForRunnerLeaseTest(t)
 	ctx := context.Background()
@@ -102,11 +103,11 @@ func setupLeaseEnv(t *testing.T, hbInterval, leaseTTL, maintInterval time.Durati
 machines:
   hub-node:
     displayName: "hub-node"
-    transport: local_ws
+    transport: %s
     tailscaleHost: "orbit.example.ts.net"
     tokenHash: %q
     capabilities: [primary-dev]
-`, hubTokenHash)
+`, transport, hubTokenHash)
 	projectsYAML := fmt.Sprintf(`schemaVersion: 1
 projects:
   demo-app:
@@ -221,9 +222,9 @@ func (e *runnerLeaseEnv) mailboxPresence(taskID string) string {
 // TestLeaseRenewalUnderBacklogAndDisconnect proves §4.4 `3C 租约` part 1:
 //   - Single Runner running two concurrent sessions with heavy Outbox streaming backlog
 //   - Short disconnect (< leaseTTL) reconnects and renews leases cleanly, recording dispatched_at / runner_received_at / last_renewed_at / reconciled_at
-//   - Cross-lease disconnect (> leaseTTL) stops local execution and settles Hub task + busd mailbox presence to idle with possibly_executed (no "可安全重跑")
+//   - Stopping the Runner leaves its attempt to expire and the busd mailbox to return to idle.
 func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
-	env := setupLeaseEnv(t, 120*time.Millisecond, 900*time.Millisecond, 100*time.Millisecond)
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 120*time.Millisecond, 900*time.Millisecond, 100*time.Millisecond)
 	ctx := context.Background()
 
 	drv := NewFakeAcpDriver()
@@ -356,7 +357,7 @@ func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
 		return err == nil && recA.State == protocol.AttemptSucceeded && env.mailboxPresence(crA.Task.TaskID) == "idle"
 	}, "Session Alpha succeeded and synced busd presence to idle")
 
-	// Now simulate cross-lease disconnect (> 900ms leaseTTL) on Session Beta by closing Runner WS / stopping Runner.
+	// Stop the process entirely so Session Beta cannot be re-adopted.
 	if rnClosed.CompareAndSwap(false, true) {
 		_ = rn.Close(ctx)
 	}
@@ -392,7 +393,7 @@ func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
 //   - Late succeeded result after expiry records late_completed for lookback without overwriting successor turn, readyVersion, deliveries, or parent receipts
 //   - Hidden rollover :seal downgrade to cold fallback happens strictly ONCE across repeated Runner restarts/reconciles
 func TestLeaseExpiryRejectsStaleStartAndIsolatesLateSuccess(t *testing.T) {
-	env := setupLeaseEnv(t, 5*time.Second, 30*time.Second, 30*time.Second)
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 5*time.Second, 30*time.Second, 30*time.Second)
 	ctx := context.Background()
 
 	// 1. Pre-start expired dispatch -> Runner refuses to execute Prompt and emits confirmed_unstarted!
@@ -451,6 +452,15 @@ func TestLeaseExpiryRejectsStaleStartAndIsolatesLateSuccess(t *testing.T) {
 	}
 	if promptCount.Load() != 0 {
 		t.Fatalf("expected 0 ACP Prompt invocations on expired dispatch, got %d", promptCount.Load())
+	}
+	_, unstarted, err := rn.Outbox().ReadUnacked(ctx, crPre.Attempt.AttemptID, 0, 10)
+	if err != nil || len(unstarted) == 0 {
+		t.Fatalf("missing unstarted settlement: %v", err)
+	}
+	terminal := unstarted[len(unstarted)-1].Payload
+	if terminal["state"] != "expired" || terminal["errorCode"] != "LEASE_EXPIRED_UNSTARTED" ||
+		terminal["executionDisposition"] != string(protocol.ExecutionConfirmedUnstarted) {
+		t.Fatalf("expired dispatch reported %+v", terminal)
 	}
 
 	// Verify undispatched leased attempt expired via scan is also confirmed_unstarted (not possibly_executed).
@@ -809,4 +819,380 @@ func TestLeaseExpiryRejectsStaleStartAndIsolatesLateSuccess(t *testing.T) {
 		pt, err := env.st.GetTask(ctx, crParent.Task.TaskID)
 		return err == nil && pt.ActiveAttemptID == "" && env.mailboxPresence(crParent.Task.TaskID) == "idle"
 	}, "parent task & busd mailbox settled to idle after cold rollover recovery")
+}
+
+func startLeaseRunner(t *testing.T, wsURL, token string, drv *FakeAcpDriver) *runner.Runner {
+	t.Helper()
+	// Keep the socket path short even with long subtest names.
+	dir, err := os.MkdirTemp("", "orbit-lease-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	r, err := runner.New(t.Context(), runner.Config{
+		MachineID: "hub-node", HubWSURL: wsURL, BearerToken: token, Driver: drv, DataDir: dir,
+		ReconnectInitialDelay: 20 * time.Millisecond, ReconnectMaxDelay: 80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
+	return r
+}
+
+func TestSameRunnerRecoversAfterLeaseScan(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		transport     protocol.TransportMode
+		finishOffline bool
+	}{
+		{"PromptStillRunning", protocol.TransportLocalWS, false},
+		{"FinishedWhileOffline", protocol.TransportLocalWS, true},
+		{"RemoteDeliveryPending", protocol.TransportRemoteWS, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			const ttl = 900 * time.Millisecond
+			env := setupLeaseEnv(t, tc.transport, 120*time.Millisecond, ttl, 50*time.Millisecond)
+			var offline, blockedUpload atomic.Bool
+			var uploads atomic.Int32
+			hubHandler := env.srv.Handler()
+			link := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				disconnected := offline.Load()
+				if req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/bundle") {
+					if disconnected {
+						blockedUpload.Store(true)
+					} else {
+						uploads.Add(1)
+					}
+				}
+				if disconnected {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				hubHandler.ServeHTTP(w, req)
+			}))
+			t.Cleanup(link.Close)
+
+			drv := NewFakeAcpDriver()
+			release := make(chan struct{})
+			prompts := make(chan acp.SessionId, 2)
+			drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
+				prompts <- sid
+				select {
+				case <-ctx.Done():
+					return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, ctx.Err()
+				case <-release:
+					err := d.EmitUpdate(ctx, sid, acp.UpdateAgentMessageText("Turn complete"))
+					return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, err
+				}
+			}
+			r := startLeaseRunner(t, "ws"+strings.TrimPrefix(link.URL, "http")+"/ws/runner", env.hubTok, drv)
+			eventually(t, 3*time.Second, func() bool {
+				return env.srv.RunnerGateway().ActiveRunnerInstanceID("hub-node") == r.InstanceID()
+			}, "Runner connected")
+			code, body := env.doAPI(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: "Keep the warm session"})
+			var created protocol.CreateTaskResponse
+			if code != http.StatusCreated || json.Unmarshal(body, &created) != nil || created.Attempt == nil {
+				t.Fatalf("create task = %d: %s", code, body)
+			}
+			aid, tid := created.Attempt.AttemptID, created.Task.TaskID
+			var sid acp.SessionId
+			select {
+			case sid = <-prompts:
+			case <-time.After(4 * time.Second):
+				t.Fatal("first prompt did not start")
+			}
+			eventually(t, 3*time.Second, func() bool {
+				a, err := env.st.GetAttemptRecord(ctx, aid)
+				return err == nil && a.State == protocol.AttemptRunning && a.ProviderSessionID == string(sid) && a.LastRenewedAt > 0
+			}, "Hub bound the warm provider session")
+
+			offline.Store(true)
+			r.SimulateAbruptDisconnect()
+			disconnectedAt := time.Now()
+			eventually(t, 4*time.Second, func() bool {
+				a, err := env.st.GetAttemptRecord(ctx, aid)
+				return err == nil && a.State == protocol.AttemptExpired && time.Since(disconnectedAt) > ttl
+			}, "Hub scanned the expired attempt while Runner remained offline")
+			expired, err := env.st.GetAttemptRecord(ctx, aid)
+			if err != nil || !expired.SessionLocked || expired.ProviderSessionID != string(sid) || !drv.IsSessionLiveInMemory(sid) {
+				t.Fatalf("expected the warm session to be locked on Hub and alive locally: %+v, %v", expired, err)
+			}
+			checkAlert := func(want string) {
+				t.Helper()
+				var state string
+				err := env.st.ReadDB().QueryRowContext(ctx, "SELECT state FROM inbox_items WHERE inbox_id = ?", "inb:blk:"+aid).Scan(&state)
+				if err != nil || state != want {
+					t.Fatalf("expiry alert state = %q, want %q, err=%v", state, want, err)
+				}
+			}
+			checkAlert("open")
+			var pendingDeliveryID string
+			if tc.finishOffline {
+				if err := os.WriteFile(filepath.Join(expired.WorktreePath, "app.go"), []byte("package main\n// offline change\nfunc main() {}\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				close(release)
+				if tc.transport == protocol.TransportRemoteWS {
+					eventually(t, 4*time.Second, blockedUpload.Load, "bundle upload blocked by the outage")
+					pending, err := r.Outbox().ListUnemittedDeliveries(ctx)
+					if err != nil || len(pending) != 1 || pending[0].AttemptID != aid || !pending[0].IsFinal {
+						t.Fatalf("missing durable final delivery: %+v, %v", pending, err)
+					}
+					pendingDeliveryID = pending[0].DeliveryID
+				} else {
+					wait, cancel := context.WithTimeout(ctx, 4*time.Second)
+					defer cancel()
+					if err := r.WaitAttemptDone(wait, aid); err != nil {
+						t.Fatal(err)
+					}
+					_, pending, err := r.Outbox().ReadUnacked(ctx, aid, 0, 100)
+					if err != nil || len(pending) == 0 || pending[len(pending)-1].Payload["state"] != string(protocol.AttemptSucceeded) {
+						t.Fatalf("offline completion missing from Outbox: %+v, %v", pending, err)
+					}
+				}
+			}
+
+			offline.Store(false)
+			if !tc.finishOffline {
+				eventually(t, 4*time.Second, func() bool {
+					a, err := env.st.GetAttemptRecord(ctx, aid)
+					return err == nil && a.State == protocol.AttemptRunning && !a.SessionLocked &&
+						a.ReconciledAt > 0 && a.FinishedAt == nil && env.mailboxPresence(tid) == "running"
+				}, "running attempt and bus presence restored")
+				checkAlert("resolved")
+				close(release)
+			}
+			eventually(t, 5*time.Second, func() bool {
+				a, err := env.st.GetAttemptRecord(ctx, aid)
+				return err == nil && a.State == protocol.AttemptSucceeded && a.RunnerInstanceID == r.InstanceID() &&
+					a.ReconciledAt > 0 && a.ErrorCode == "" && a.ExecutionDisposition == "" && a.LateTerminalState == "" &&
+					a.ProviderSessionID == string(sid) && !a.SessionLocked && a.LastAckedOutbox > expired.LastAckedOutbox
+			}, "same-instance completion accepted as active")
+			checkAlert("resolved")
+			task, err := env.st.GetTask(ctx, tid)
+			wantReady := created.Task.ReadyVersion + 1 // Successful terminal state.
+			if tc.finishOffline {
+				wantReady++ // Formal delivery published.
+			}
+			if err != nil || task.State != protocol.TaskStateInReview || task.ActiveAttemptID != "" || task.ReadyVersion != wantReady {
+				t.Fatalf("expected one successful review on the task: %+v, %v", task, err)
+			}
+			if tc.finishOffline {
+				dlv, _, _, _, err := env.st.GetDeliveryDetail(ctx, task.LatestDeliveryID)
+				if err != nil || dlv.LateArrival || dlv.AttemptID != aid {
+					t.Fatalf("offline delivery did not become the formal checkpoint: %+v, %v", dlv, err)
+				}
+				if tc.transport == protocol.TransportRemoteWS && (dlv.DeliveryID != pendingDeliveryID || uploads.Load() != 1) {
+					t.Fatalf("expected one upload of %s, got %d uploads and delivery %s", pendingDeliveryID, uploads.Load(), dlv.DeliveryID)
+				}
+			}
+
+			code, body = env.doAPI(http.MethodPost, "/api/tasks/"+tid+"/followup", protocol.FollowupTaskRequest{Message: "Continue", Mode: protocol.FollowupModeQueue})
+			var followup protocol.FollowupTaskResponse
+			if code/100 != 2 || json.Unmarshal(body, &followup) != nil || followup.Attempt == nil {
+				t.Fatalf("followup = %d: %s", code, body)
+			}
+			select {
+			case next := <-prompts:
+				if next != sid {
+					t.Fatalf("followup used %q, want warm session %q", next, sid)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("followup did not start")
+			}
+			eventually(t, 4*time.Second, func() bool {
+				a, err := env.st.GetAttemptRecord(ctx, followup.Attempt.AttemptID)
+				return err == nil && a.State == protocol.AttemptSucceeded
+			}, "warm followup finished")
+			drv.mu.Lock()
+			defer drv.mu.Unlock()
+			if len(drv.cancelCalls) != 0 || len(drv.closeCalls) != 0 || len(drv.newCalls) != 1 {
+				t.Fatalf("unexpected ACP teardown: cancelled %v, closed %v, new %v", drv.cancelCalls, drv.closeCalls, drv.newCalls)
+			}
+		})
+	}
+}
+
+func TestRunnerReconnectsWhenHubStopsAcknowledgingHeartbeats(t *testing.T) {
+	const period = 120 * time.Millisecond
+	const ttl = 900 * time.Millisecond
+	var connections atomic.Int32
+	lastAck := make(chan time.Time, 1)
+	redial := make(chan time.Time, 1)
+	closed := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conn, err := websocket.Accept(w, req, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		ctx := req.Context()
+		var hello protocol.RunnerHelloFrame
+		if err := wsjson.Read(ctx, conn, &hello); err != nil {
+			t.Error(err)
+			return
+		}
+		n := connections.Add(1)
+		if n == 2 {
+			redial <- time.Now()
+		}
+		if err := wsjson.Write(ctx, conn, protocol.HubWelcomeFrame{
+			Type: protocol.RunnerMsgHubWelcome, ServerTime: time.Now().UnixMilli(),
+			HeartbeatIntervalMs: period.Milliseconds(), LeaseTtlMs: ttl.Milliseconds(),
+			Capabilities: []string{protocol.RunnerCapLeaseV2},
+		}); err != nil {
+			return
+		}
+		if n == 1 {
+			defer close(closed)
+		}
+		for i := 0; ; i++ {
+			var hb protocol.RunnerHeartbeatFrame
+			if wsjson.Read(ctx, conn, &hb) != nil {
+				return
+			}
+			// Leave TCP open and keep draining writes as the return path goes silent.
+			if n == 1 && i > 0 {
+				continue
+			}
+			if n == 1 {
+				lastAck <- time.Now()
+			}
+			if wsjson.Write(ctx, conn, protocol.HubHeartbeatAckFrame{
+				Type: protocol.RunnerMsgHeartbeatAck, HeartbeatSeq: hb.HeartbeatSeq,
+				ServerTime: time.Now().UnixMilli(), LeaseTtlMs: ttl.Milliseconds(),
+			}) != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	startLeaseRunner(t, "ws"+strings.TrimPrefix(server.URL, "http")+"/ws/runner", "", NewFakeAcpDriver())
+	var sent time.Time
+	select {
+	case sent = <-lastAck:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no initial heartbeat")
+	}
+	select {
+	case reconnected := <-redial:
+		if delay := reconnected.Sub(sent); delay < 2*period+period/2 || delay > 4*period {
+			t.Fatalf("reconnected after %v of Hub silence, want 2.5–4 heartbeat periods", delay)
+		}
+	case <-time.After(ttl):
+		t.Fatal("Runner waited for lease expiry on a silent connection")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Runner left the silent socket open")
+	}
+}
+
+func TestHeartbeatReleasesExpiredPermissionWithoutStoppingPrompt(t *testing.T) {
+	ctx := t.Context()
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 150*time.Millisecond, 3*time.Second, 30*time.Second)
+	drv := NewFakeAcpDriver()
+	released := make(chan bool, 1)
+	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
+		response, err := d.AskPermission(ctx, acp.RequestPermissionRequest{
+			SessionId: sid,
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "test-command", Name: acp.PatchSet("run_command"),
+				RawInput: acp.PatchSet(json.RawMessage(`{"cmd":"go test ./..."}`)),
+			},
+			Options: []acp.PermissionOption{{OptionId: "allow_once", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce}},
+		})
+		released <- err == nil && ctx.Err() == nil && response.Outcome.Selected == nil
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, err
+	}
+	r := startLeaseRunner(t, env.hubWSURL, env.hubTok, drv)
+	eventually(t, 3*time.Second, func() bool {
+		return env.srv.RunnerGateway().ActiveRunnerInstanceID("hub-node") == r.InstanceID()
+	}, "Runner connected")
+	code, body := env.doAPI(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Goal: "Request permission", Config: map[string]string{"mode": "default"},
+	})
+	var created protocol.CreateTaskResponse
+	if code != http.StatusCreated || json.Unmarshal(body, &created) != nil || created.Attempt == nil {
+		t.Fatalf("create task = %d: %s", code, body)
+	}
+	aid := created.Attempt.AttemptID
+	eventually(t, 3*time.Second, func() bool {
+		a, err := env.st.GetAttemptRecord(ctx, aid)
+		return err == nil && a.State == protocol.AttemptWaitingApproval
+	}, "pending approval received")
+	// Advance just the scanner's clock so the next heartbeat must recover on the same socket.
+	if ids, _, err := env.st.ScanExpiredAttempts(ctx, time.Now().Add(time.Minute).UnixMilli()); err != nil || len(ids) != 1 || ids[0] != aid {
+		t.Fatalf("expired attempts = %v, err=%v", ids, err)
+	}
+	select {
+	case ok := <-released:
+		if !ok {
+			t.Fatal("an expired approval must neither grant permission nor cancel the prompt")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("permission handle still waiting after lease recovery")
+	}
+	eventually(t, 3*time.Second, func() bool {
+		a, err := env.st.GetAttemptRecord(ctx, aid)
+		return err == nil && a.State == protocol.AttemptSucceeded && !a.SessionLocked && a.LateTerminalState == ""
+	}, "prompt continued after the permission expired")
+}
+
+func TestOutboxPumpHoldsPastLocalDeadlineUntilHeartbeatRenews(t *testing.T) {
+	ctx := t.Context()
+	// Use a short lease TTL (400ms) and a longer heartbeat interval (1200ms) so local leaseDeadline
+	// expires while the WS socket stays open, forcing outboxPumpLoop to wake an immediate heartbeat first.
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 1200*time.Millisecond, 400*time.Millisecond, 30*time.Second)
+	drv := NewFakeAcpDriver()
+	finishTurn := make(chan struct{})
+	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
+		_ = d.EmitUpdate(ctx, sid, acp.UpdateAgentMessageText("working across sleep window"))
+		select {
+		case <-finishTurn:
+		case <-ctx.Done():
+			return acp.PromptResponse{}, ctx.Err()
+		}
+		_ = d.EmitUpdate(ctx, sid, acp.UpdateAgentMessageText("finished after deadline"))
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+	r := startLeaseRunner(t, env.hubWSURL, env.hubTok, drv)
+	eventually(t, 3*time.Second, func() bool {
+		return env.srv.RunnerGateway().ActiveRunnerInstanceID("hub-node") == r.InstanceID()
+	}, "Runner connected")
+
+	code, body := env.doAPI(http.MethodPost, "/api/projects/_scratch/tasks", protocol.CreateTaskRequest{
+		Goal: "Finish after local lease deadline before scheduled heartbeat tick",
+	})
+	var created protocol.CreateTaskResponse
+	if code != http.StatusCreated || json.Unmarshal(body, &created) != nil || created.Attempt == nil {
+		t.Fatalf("create task = %d: %s", code, body)
+	}
+	aid := created.Attempt.AttemptID
+	eventually(t, 3*time.Second, func() bool {
+		a, err := env.st.GetAttemptRecord(ctx, aid)
+		return err == nil && a.State == protocol.AttemptRunning
+	}, "attempt running")
+
+	// Wait past the 400ms leaseTTL (and run ScanExpiredAttempts) BEFORE the 1200ms scheduled heartbeat fires!
+	time.Sleep(550 * time.Millisecond)
+	if ids, _, err := env.st.ScanExpiredAttempts(ctx, time.Now().UnixMilli()); err != nil || len(ids) != 1 || ids[0] != aid {
+		t.Fatalf("expected attempt scanned expired at 550ms, got ids=%v err=%v", ids, err)
+	}
+
+	// Now complete the local ACP turn immediately: outboxPumpLoop MUST hold the Outbox batch, wake heartbeat
+	// to re-adopt the lease first, and settle the attempt as AttemptSucceeded (NOT LateTerminalState!).
+	close(finishTurn)
+
+	eventually(t, 4*time.Second, func() bool {
+		a, err := env.st.GetAttemptRecord(ctx, aid)
+		return err == nil && a.State == protocol.AttemptSucceeded && a.LateTerminalState == ""
+	}, "outbox held until immediate heartbeat renewed and ingested completion actively")
 }

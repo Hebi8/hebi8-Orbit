@@ -21,6 +21,35 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
+func TestHandoverAcknowledgesHeartbeatWithoutRenewingLeases(t *testing.T) {
+	// The source cannot access the writer while transferring its snapshot.
+	s := &Server{leaseTTL: 45 * time.Second}
+	s.fenced.Store(true)
+	rc := newRunnerConn("mac-node", "runner", nil, []string{protocol.RunnerCapLeaseV2}, nil)
+	hb := protocol.RunnerHeartbeatFrame{
+		Type: protocol.RunnerMsgHeartbeat, HeartbeatSeq: 7, MachineID: rc.machineID, RunnerInstanceID: rc.runnerInstanceID,
+		LiveAttemptLeaseTokens: []protocol.LiveAttemptLease{{AttemptID: "att_live", LeaseToken: "lease"}},
+	}
+	data, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleRunnerFrame(t.Context(), rc, hb.Type, data)
+	select {
+	case frame := <-rc.sendCh:
+		var ack protocol.HubHeartbeatAckFrame
+		if err := json.Unmarshal(frame.data, &ack); err != nil {
+			t.Fatal(err)
+		}
+		if ack.Type != protocol.RunnerMsgHeartbeatAck || ack.HeartbeatSeq != hb.HeartbeatSeq || ack.ServerTime == 0 ||
+			len(ack.RenewedUntilByAttempt) != 0 || len(ack.ExpiredAttemptIDs) != 0 {
+			t.Fatalf("unexpected handover heartbeat: %+v", ack)
+		}
+	default:
+		t.Fatal("fenced source left the Runner without a heartbeat acknowledgement")
+	}
+}
+
 func TestConfirmViaRunnersDoesNotWaitForStalledTarget(t *testing.T) {
 	s := newTransportHub(t)
 	stalled := newRunnerConn("mac-node", "first", nil, nil, nil)

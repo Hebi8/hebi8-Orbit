@@ -2,7 +2,7 @@ import type { OrbitPhase } from '../lib/orbit';
 import { parseHash, paths, pipelineViews } from '../lib/router';
 import type { ReviewState } from '../store/useWorkbenchStore';
 import { artifactId } from './media';
-import { deliveryId, mainId } from './timelines';
+import { deliveryId, lateDeliveryId, mainId } from './timelines';
 
 export const routes = [
   ['总览', paths.home()],
@@ -24,6 +24,7 @@ export function previewReview(hash: string): ReviewState | null {
   if (route.name !== 'session' || route.taskId !== mainId) return null;
   const kind = new URLSearchParams(hash.split('?')[1]).get('review');
   if (kind === 'code') return { tab: 'code', taskId: mainId, deliveryId };
+  if (kind === 'late') return { tab: 'code', taskId: mainId, deliveryId: lateDeliveryId };
   if (kind === 'html' || kind === 'doc') {
     return { tab: 'art', taskId: mainId, deliveryId, artifactId: artifactId(kind === 'html' ? 1 : 2) };
   }

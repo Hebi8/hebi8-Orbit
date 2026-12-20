@@ -140,13 +140,13 @@ func hashPAActionParams(act *protocol.PAChatActionRequest) string {
 }
 
 // handlePAChat executes one serialized PA turn:
-// 1. Per-PA mutex lock prevents interleaved watermark races.
-// 2. Validates threadId existence BEFORE executing any side-effecting action (S5).
-// 3. Single read snapshot locks H = MAX(seq) and reads deterministic events in (lastSeq, H].
-// 4. Formats budgeted <network_delta> (preserving open inbox > blocked/failed > annotations/approvals > deliveries).
-// 5. Executes optional deterministic read/dispatch action (with post-route ssh_deploy 403 block and
-//    mandatory idempotency keys on all write actions per S5).
-// 6. Advances pa_state.last_read_event_seq strictly to H ONLY on success (H+1 events stay for next turn).
+//  1. Per-PA mutex lock prevents interleaved watermark races.
+//  2. Validates threadId existence BEFORE executing any side-effecting action (S5).
+//  3. Single read snapshot locks H = MAX(seq) and reads deterministic events in (lastSeq, H].
+//  4. Formats budgeted <network_delta> (preserving open inbox > blocked/failed > annotations/approvals > deliveries).
+//  5. Executes optional deterministic read/dispatch action (with post-route ssh_deploy 403 block and
+//     mandatory idempotency keys on all write actions per S5).
+//  6. Advances pa_state.last_read_event_seq strictly to H ONLY on success (H+1 events stay for next turn).
 func (s *Server) handlePAChat(w http.ResponseWriter, r *http.Request) {
 	var req protocol.PAChatRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {

@@ -126,11 +126,11 @@ type Server struct {
 	pairLimiter *pairingRateLimiter
 	agentAuth   *agentAuthHubStore
 
-	store   *store.Store
-	broker  *EventBroker
-	runners *RunnerGateway
-	ryugi   *RyugiBridge
-	bus     *BusBridge
+	store     *store.Store
+	broker    *EventBroker
+	runners   *RunnerGateway
+	ryugi     *RyugiBridge
+	bus       *BusBridge
 	webFS     fs.FS
 	router    http.Handler
 	bgMu      sync.Mutex
@@ -210,9 +210,9 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		machines:            protocol.MachinesConfig{SchemaVersion: 1, Machines: map[string]protocol.MachineConfig{}},
 		heartbeatInterval:   hbInterval,
 		leaseTTL:            leaseTTL,
-		maintenanceInterval:    maintInterval,
-		handoffCodes:           map[string]authHandoffEntry{},
-		pairLimiter:            newPairingRateLimiter(),
+		maintenanceInterval: maintInterval,
+		handoffCodes:        map[string]authHandoffEntry{},
+		pairLimiter:         newPairingRateLimiter(),
 		agentAuth:           newAgentAuthHubStore(),
 		deliveryLocks:       newDeliveryLocker(),
 		reactionLocks:       newDeliveryLocker(),

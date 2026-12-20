@@ -17,31 +17,31 @@ import (
 // AttemptRecord extends AttemptView with internal scheduling & lease fields.
 type AttemptRecord struct {
 	protocol.AttemptView
-	WBSessionID                string
-	ProviderSessionID          string
-	SessionCWD                 string
+	WBSessionID                  string
+	ProviderSessionID            string
+	SessionCWD                   string
 	SessionLocked                bool
 	SessionLastSyncedAttemptNo   int
 	SessionLastSyncedDecisionSeq int64
 	DispatchedDecisionSeq        int64
 	PromptDispatched             bool
-	InputDeliveryID            string
-	TriggerPayloadJSON string
-	DesiredConfig      map[string]string
-	RequiredResources  []string
-	Anchor             *protocol.ProjectAnchorConfig
-	AnchorCapability   string
-	LeaseToken         string
-	LeaseExpiresAt     int64
-	LastAckedOutbox    int64
-	RunnerInstanceID   string
-	ResumeState        string
-	TargetEnv          string
-	DeployPhase        string
-	CancelRequested    bool
-	CancelReasonKind   string
-	SteerInputID       string
-	Hebi8InboxAckJSON  string
+	InputDeliveryID              string
+	TriggerPayloadJSON           string
+	DesiredConfig                map[string]string
+	RequiredResources            []string
+	Anchor                       *protocol.ProjectAnchorConfig
+	AnchorCapability             string
+	LeaseToken                   string
+	LeaseExpiresAt               int64
+	LastAckedOutbox              int64
+	RunnerInstanceID             string
+	ResumeState                  string
+	TargetEnv                    string
+	DeployPhase                  string
+	CancelRequested              bool
+	CancelReasonKind             string
+	SteerInputID                 string
+	Hebi8InboxAckJSON            string
 }
 
 type storedAttemptAnchor struct {
@@ -51,19 +51,19 @@ type storedAttemptAnchor struct {
 
 // AgentSessionRecord stores an underlying ACP session row.
 type AgentSessionRecord struct {
-	WBSessionID       string
-	TaskID            string
-	ProjectID         string
-	MachineID         string
-	Adapter           protocol.SessionAdapter
-	ProviderSessionID string
-	CWD               string
-	DesiredConfigJSON string
+	WBSessionID         string
+	TaskID              string
+	ProjectID           string
+	MachineID           string
+	Adapter             protocol.SessionAdapter
+	ProviderSessionID   string
+	CWD                 string
+	DesiredConfigJSON   string
 	RuntimeState        protocol.SessionRuntimeState
 	Locked              bool
 	LastSyncedAttemptNo int
 	LastActivityAt      int64
-	CreatedAt         int64
+	CreatedAt           int64
 }
 
 // CreateTaskParams specifies validated parameters for atomic task (+ optional attempt) creation.
@@ -888,7 +888,8 @@ func (s *Store) BindScratchTaskToProject(ctx context.Context, taskID, targetProj
 				return fmt.Errorf("rebind %s: %w", tbl, err)
 			}
 		}
-		// B14: Lock & terminate all prior _scratch ACP sessions so the next project turn MUST open a fresh session in the project's worktree.
+		// B14: Lock & terminate all prior _scratch ACP sessions (and close any provisional passive expiry)
+		// so the next project turn MUST open a fresh session in the project's worktree.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
 			SET locked = 1, runtime_state = 'dead', provider_session_id = NULL,
@@ -896,6 +897,13 @@ func (s *Store) BindScratchTaskToProject(ctx context.Context, taskID, targetProj
 			WHERE task_id = ?
 		`, now, now, taskID); err != nil {
 			return fmt.Errorf("lock prior scratch sessions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET error_code = 'RUNNER_LEASE_LOST', wave2_settled = 1
+			WHERE task_id = ? AND state = 'expired' AND error_code = ?
+		`, taskID, provisionalExpiredErrorCode); err != nil {
+			return fmt.Errorf("finalize provisional scratch expiry: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks SET required_capability = ?, version = version + 1, updated_at = ? WHERE task_id = ?
@@ -987,10 +995,10 @@ func checkNeedsVerificationTx(ctx context.Context, tx *sql.Tx, taskID string, ve
 		return nil, err
 	}
 	if lastAtt.State == protocol.AttemptNeedsVerification {
-		if !verifiedSite || strings.TrimSpace(verifiedAttemptID) == "" {
-			return &lastAtt, fmt.Errorf("%w: previous attempt %s is in needs_verification; pass verifiedSite=true and verifiedAttemptId=%s after inspecting state", ErrVerificationRequired, lastAtt.AttemptID, lastAtt.AttemptID)
+		if !verifiedSite {
+			return &lastAtt, fmt.Errorf("%w: previous attempt %s is in needs_verification; pass verifiedSite=true after inspecting state", ErrVerificationRequired, lastAtt.AttemptID)
 		}
-		if strings.TrimSpace(verifiedAttemptID) != lastAtt.AttemptID {
+		if id := strings.TrimSpace(verifiedAttemptID); id != "" && id != lastAtt.AttemptID {
 			return &lastAtt, fmt.Errorf("%w: verifiedAttemptId %q does not match needs_verification attempt %q", ErrVerificationRequired, verifiedAttemptID, lastAtt.AttemptID)
 		}
 	}
@@ -1156,6 +1164,16 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 			return err
 		}
 
+		if lastAtt != nil && p.TriggerKind == protocol.TriggerRetry {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET revise_attempt_id = ?, updated_at = ?
+				WHERE worker_task_id = ? AND state = 'revising' AND revise_input_id = '' AND revise_attempt_id = ?
+			`, createdAtt.AttemptID, now, p.TaskID, lastAtt.AttemptID); err != nil {
+				return fmt.Errorf("rebind review gate revision attempt on retry: %w", err)
+			}
+		}
+
 		// B11: Never leave queued annotations stranded on a terminal needs_verification attempt.
 		// On retry, carry them forward onto the new attempt; on other continuations, release them back to open.
 		if lastAtt != nil && lastAtt.State == protocol.AttemptNeedsVerification {
@@ -1295,6 +1313,17 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	var nextAttemptNo int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM attempts WHERE task_id = ?`, p.TaskID).Scan(&nextAttemptNo); err != nil {
 		return AttemptRecord{}, protocol.EventRecord{}, err
+	}
+	if nextAttemptNo > 1 && !p.TriggerKind.IsInternalRollover() {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET error_code = 'RUNNER_LEASE_LOST',
+			    wave2_settled = 1
+			WHERE task_id = ? AND attempt_no < ?
+			  AND state = 'expired' AND error_code = ?
+		`, p.TaskID, nextAttemptNo, provisionalExpiredErrorCode); err != nil {
+			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("retire superseded provisional expiry on %s: %w", p.TaskID, err)
+		}
 	}
 
 	// Capture explicit user session reset (fork_new_session) BEFORE checking Hebi8 pending fold opening,
@@ -2647,20 +2676,41 @@ func expireAttemptWithDispositionInTx(
 		inboxTitle = "待核对现场 · 批准窗口超时"
 	}
 	if execDisp == protocol.ExecutionPossiblyExecuted && att.WBSessionID != "" {
-		_, _ = tx.ExecContext(ctx, `UPDATE agent_sessions SET locked = 1, runtime_state = 'dead', provider_session_id = NULL WHERE wb_session_id = ?`, att.WBSessionID)
+		// Quarantine the warm session until the same Runner proves ownership.
+		// An uncertain approval or a hidden rollover must always start cold.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE agent_sessions SET locked = 1, runtime_state = 'dead',
+			    provider_session_id = CASE WHEN ? THEN NULL ELSE provider_session_id END
+			WHERE wb_session_id = ?
+		`, hasUncertain || att.TriggerKind.IsInternalRollover(), att.WBSessionID); err != nil {
+			return err
+		}
 	}
 
 	settledValue := 0
 	if att.TriggerKind.IsInternalRollover() {
 		settledValue = 1
 	}
+	if newAttState == protocol.AttemptExpired && errCode == provisionalExpiredErrorCode {
+		var taskArchived bool
+		_ = tx.QueryRowContext(ctx, `SELECT archived_at IS NOT NULL FROM tasks WHERE task_id = ?`, att.TaskID).Scan(&taskArchived)
+		if taskArchived {
+			errCode = "RUNNER_LEASE_LOST"
+			settledValue = 1
+		}
+	}
+	preserveSwarmResume := newAttState == protocol.AttemptExpired && att.State == protocol.AttemptSwarmMonitoring
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts
 		SET state = ?, error_code = ?, error_detail = ?, execution_disposition = ?,
+		    resume_state = CASE WHEN ? THEN 'swarm_monitoring' ELSE resume_state END,
 		    finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
-	`, string(newAttState), errCode, reason, string(execDisp), nowMs, settledValue, att.AttemptID); err != nil {
+	`, string(newAttState), errCode, reason, string(execDisp), preserveSwarmResume, nowMs, settledValue, att.AttemptID); err != nil {
 		return err
+	}
+	if preserveSwarmResume {
+		att.ResumeState = string(protocol.ResumeStateSwarmMonitoring)
 	}
 	att.State = newAttState
 	att.ErrorCode = errCode
@@ -2844,9 +2894,7 @@ func (s *Store) ScanExpiredAttempts(ctx context.Context, nowMs int64) ([]string,
 	return expiredIDs, events, err
 }
 
-// RenewMachineLeases updates machine liveness/resources/adapters, renews lease_expires_at ONLY for
-// active, non-expired attempts matching (attemptId, leaseToken, machineId), and returns any
-// reported attempt IDs that have cancel_requested = 1 so Hub re-sends attempt.cancel.
+// RenewMachineLeases renews live attempts and returns IDs that need another attempt.cancel.
 func (s *Store) RenewMachineLeases(
 	ctx context.Context,
 	machineID, runnerInstanceID string,
@@ -3253,6 +3301,15 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 			append([]any{now}, idArgs...)...,
 		); err != nil {
 			return fmt.Errorf("archive tasks: %w", err)
+		}
+
+		// Permanently close any provisional passive lease expiries before archive dismantles DAG/review edges,
+		// preventing a later Unarchive from re-opening recovery against cancelled orchestration.
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE attempts SET error_code = 'RUNNER_LEASE_LOST', wave2_settled = 1 WHERE task_id IN (%s) AND state = 'expired' AND error_code = ?`, ph),
+			append(append([]any(nil), idArgs...), provisionalExpiredErrorCode)...,
+		); err != nil {
+			return fmt.Errorf("finalize provisional expired attempts on archive: %w", err)
 		}
 
 		// If archiving an unstarted queued pipeline task whose active incoming pipeline edge will be
@@ -3848,10 +3905,10 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 			return err
 		}
 		type rawRow struct {
-			turn            CrossAdapterDeltaTurn
-			triggerPayload  string
-			folderChanges   sql.NullString
-			manifestJSON    sql.NullString
+			turn           CrossAdapterDeltaTurn
+			triggerPayload string
+			folderChanges  sql.NullString
+			manifestJSON   sql.NullString
 		}
 		var rawRows []rawRow
 		for rows.Next() {

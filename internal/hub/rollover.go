@@ -1317,7 +1317,7 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 			if err == nil && ev != nil {
 				s.broker.Broadcast(*ev)
 				releaseRolloverLock()
-			s.consumeAndDispatchNextPendingInput(ctx, taskID, "")
+				s.consumeAndDispatchNextPendingInput(ctx, taskID, "")
 				return true
 			}
 			return false
@@ -1398,7 +1398,7 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 			s.broker.Broadcast(*ev)
 			if isSteer {
 				releaseRolloverLock()
-			s.consumeAndDispatchNextPendingInput(ctx, taskID, drainTarget)
+				s.consumeAndDispatchNextPendingInput(ctx, taskID, drainTarget)
 			}
 			return true
 		}
@@ -1560,7 +1560,7 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 		}
 		s.broker.Broadcast(*evFailed)
 		releaseRolloverLock()
-			s.consumeAndDispatchNextPendingInput(ctx, taskID, heldInputID)
+		s.consumeAndDispatchNextPendingInput(ctx, taskID, heldInputID)
 		return true
 	}
 	return false

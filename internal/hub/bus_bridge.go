@@ -30,17 +30,17 @@ import (
 )
 
 const (
-	busOrbitHostKind          = "orbit"
-	busOrbitHostID            = "orbit-hub"
-	busMaxResponseBytes       = 32 << 20
-	busHealthWaitTimeout      = 5 * time.Second
-	busStopGraceTimeout       = 3 * time.Second
-	busClaimWaitMs            = int64(20000)
-	busClaimLeaseMs           = int64(30000)
-	maxAutoWakeHops           = 5
-	maxWakeMessageInlineRunes = 1600
-	maxWakeTicketTotalRunes   = 8000
-	maxSpawnGoalBytes         = 64 * 1024
+	busOrbitHostKind           = "orbit"
+	busOrbitHostID             = "orbit-hub"
+	busMaxResponseBytes        = 32 << 20
+	busHealthWaitTimeout       = 5 * time.Second
+	busStopGraceTimeout        = 3 * time.Second
+	busClaimWaitMs             = int64(20000)
+	busClaimLeaseMs            = int64(30000)
+	maxAutoWakeHops            = 5
+	maxWakeMessageInlineRunes  = 1600
+	maxWakeTicketTotalRunes    = 8000
+	maxSpawnGoalBytes          = 64 * 1024
 	busPresenceTopicID         = "workspace:presence"
 	busAnnouncementsTopicID    = "workspace:announcements"
 	busAnnouncementsTopTopicID = "workspace:announcements:top"
@@ -443,13 +443,13 @@ type BusBridge struct {
 	token       string
 	httpClient  *http.Client
 	claimClient *http.Client
-	cmd        *exec.Cmd
-	procDone   chan struct{}
-	procPID    int
-	pidFile    string
-	instanceID string
-	loopCancel context.CancelFunc
-	loopWG     sync.WaitGroup
+	cmd         *exec.Cmd
+	procDone    chan struct{}
+	procPID     int
+	pidFile     string
+	instanceID  string
+	loopCancel  context.CancelFunc
+	loopWG      sync.WaitGroup
 
 	selfHealOnce sync.Once
 
@@ -1306,10 +1306,10 @@ func buildBusHTTPClients(sockPath, baseURL string) (*http.Client, *http.Client, 
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "unix", sockPath)
 			},
-			MaxIdleConns:        16,
-			IdleConnTimeout:     60 * time.Second,
-			DisableCompression:  false,
-			ForceAttemptHTTP2:   false,
+			MaxIdleConns:       16,
+			IdleConnTimeout:    60 * time.Second,
+			DisableCompression: false,
+			ForceAttemptHTTP2:  false,
 		}
 	} else {
 		transport = &http.Transport{
@@ -3115,11 +3115,11 @@ func (b *BusBridge) buildWakePromptReadOnly(
 	usedRunes := len([]rune(sb.String()))
 
 	var (
-		includedMsgIDs        []string
-		includedFeedSeqs      []int64
-		includedChildResults  []protocol.ChildResultMeta
-		allMsgsAreChildRcpts  = true
-		hasOverflow           bool
+		includedMsgIDs       []string
+		includedFeedSeqs     []int64
+		includedChildResults []protocol.ChildResultMeta
+		allMsgsAreChildRcpts = true
+		hasOverflow          bool
 	)
 
 	if len(validMsgs) > 0 {

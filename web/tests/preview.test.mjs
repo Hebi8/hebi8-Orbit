@@ -78,7 +78,7 @@ test('content digests, inline artwork, both document routes and diff counts agre
   const diff = await mock.getDeliveryDiff(deliveryId);
   expect(diff.diffText.match(/^\+(?!\+)/gm)).toHaveLength(42);
   expect(diff.diffText.match(/^-(?!-)/gm)).toHaveLength(11);
-  expect((await mock.getDelivery()).diffFiles[0]).toMatchObject({ insertions: 42, deletions: 11 });
+  expect((await mock.getDelivery(deliveryId)).diffFiles[0]).toMatchObject({ insertions: 42, deletions: 11 });
 });
 
 test('mock writes update later immutable snapshots and stay local to one workspace', async () => {
@@ -95,15 +95,35 @@ test('mock writes update later immutable snapshots and stay local to one workspa
   const home = await mock.listMachineDirs('mac-node', '~');
   expect(home.path).toBe('/home/orbit');
   expect((await mock.listMachineDirs('mac-node', '~/Projects')).entries[0].isGitRepo).toBe(true);
-  await mock.completeDeliveryReview();
-  expect((await mock.getDelivery()).canUndoReview).toBe(true);
-  await mock.reopenDeliveryReview();
-  expect((await mock.getDelivery()).reviewState).toBe('open');
-  await mock.completeDeliveryReview();
+  await mock.completeDeliveryReview(deliveryId);
+  expect((await mock.getDelivery(deliveryId)).canUndoReview).toBe(true);
+  await mock.reopenDeliveryReview(deliveryId);
+  expect((await mock.getDelivery(deliveryId)).reviewState).toBe('open');
+  await mock.completeDeliveryReview(deliveryId);
   await mock.followup(mainId, { message: 'Continue' });
-  expect((await mock.getDelivery()).canUndoReview).toBe(false);
+  expect((await mock.getDelivery(deliveryId)).canUndoReview).toBe(false);
   await mock.archiveTask('field');
   expect((await mock.listAllTasks({ archived: 'only' })).map((t) => t.taskId)).toContain('field');
+});
+
+test('comments on a late diff stay separate from the current checkpoint', async () => {
+  const mock = createPreviewApi(now);
+  const late = previewReview('#/t/lunar?review=late').deliveryId;
+  const { delivery, reviewState } = await mock.getDelivery(late);
+  expect(delivery.lateArrival).toBe(true);
+  expect(reviewState).toBeUndefined();
+  await expect(mock.completeDeliveryReview(late)).rejects.toMatchObject({ status: 404 });
+  expect((await mock.getDelivery(deliveryId)).reviewState).toBe('open');
+  await mock.completeDeliveryReview(deliveryId);
+  await expect(mock.reopenDeliveryReview(late)).rejects.toMatchObject({ status: 404 });
+  expect((await mock.getDelivery(deliveryId)).reviewState).toBe('resolved');
+  const diff = await mock.getDeliveryDiff(late);
+  expect(diff.headSha).toBe(delivery.headSha);
+  const { annotation } = await mock.createAnnotation(late, { anchor: { path: diff.files[0].path, startLine: 1 }, body: 'Check the timeout' });
+  expect((await mock.getDelivery(late)).annotations).toEqual([annotation]);
+  expect((await mock.getDelivery(deliveryId)).annotations).toEqual([]);
+  expect((await mock.getTaskTimeline(mainId)).task.latestDeliveryId).toBe(deliveryId);
+  expect((await mock.deleteAnnotation(annotation.annotationId)).deliveryId).toBe(late);
 });
 
 test('even unsupported preview methods cannot call a live Hub or desktop helper', async () => {

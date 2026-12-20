@@ -26,6 +26,14 @@ func (s *Server) SetFencedForTest(fenced bool) {
 	s.fenced.Store(fenced)
 }
 
+func (s *Server) SettleTerminalAttemptForTest(ctx context.Context, taskID, attemptID string, state protocol.AttemptState) {
+	s.settleTerminalAttempt(ctx, terminalAttemptEvent{
+		TaskID:    taskID,
+		AttemptID: attemptID,
+		State:     state,
+	})
+}
+
 func TestBusCompanionSelfHealAndDevSkip(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix companion self-heal test")

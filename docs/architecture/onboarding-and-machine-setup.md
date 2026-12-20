@@ -76,8 +76,8 @@ The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Ru
   - `POST /api/auth/handoff`（需有效认证）→ `{ code, expiresAt(30s) }`；`POST /api/auth/handoff/claim` → `{ clientToken }`（允许浏览器同源调用以换取 `ock_` token）。
 - **认证优先级（`authenticate()`）**：
   1. `Authorization: Bearer ock_...`（查询 `client_tokens` 哈希且未吊销；**无效直接 401，不向下回落**）；
-  2. `Tailscale-User-Login`（现有逻辑不变，浏览器写请求仍要求精确 `Origin`）；
-  3. `X-Orbit-Dev-Token` / `DevOpen`（loopback 限定）。
+     配置白名单时一并校验传入的 `Tailscale-User-Login`。配对客户端写入无需 `X-Orbit-Request`，脚本可省略 `Origin`。Hub 仍拒绝跨站写入并校验传入的来源。
+  2. `X-Orbit-Dev-Token` / `DevOpen`（loopback 限定，写入仍要求 `X-Orbit-Request: 1`）。
   - `ort_` 仅用于 `/ws/runner` 与 `/api/blobs`，且 `verifyRunnerAuth` 同时校验 YAML `tokenHash` 与 DB `machine_credentials`（任一匹配即通过）。
 
 ### 阶段三：每机 Agent 自动探测、体检与热配置
@@ -115,7 +115,7 @@ The Codex probe and driver both honor an explicit `CODEX_PATH`. Otherwise the Ru
    - **路径二（受控 CLI / OAuth 设备码回退流）**：当 ACP 未返回可用认证方式时，回退至受控 CLI 登录入口：`codex login --device-auth` / `--with-api-key`、`claude auth login --claudeai` / `--console`（无全局 `claude` 时自动回退私有桥 `claude-agent-acp --cli auth login ...`）、`agy acp --login`；增量剥离 ANSI/VT 控制符并解析结构化 `authorizationUrl`、`userCode`、`expiresInSeconds` 与 `acceptsCode`。
    - **重探确认驱动 `authenticated`**：认证进程正常退出或 ACP 认证完成后，Runner 自动清空该适配器能力缓存并按最新 `ConfigRev` 调用 `AgentManager` 重探（若探测期间配置版本漂移则自动按新版本重探）并上报 `runner.agents_report`；**仅当最新配置版本下的重探实际确认 `probe.State == ready` 时**才发布 `authenticated` 状态，重探回调缺失、配置禁用、仍为 `needs_login` 或探测出错均返回受控错误码（`auth_adapter_disabled` / `auth_reprobe_needs_login` / `auth_reprobe_failed`）。
 3. **安全与脱敏红线**：
-   - **单用户人工专属准入边界**：Orbit 为单用户工作台，`/api` 路由严格要求已配对客户端令牌（`Bearer ock_...`）或本机直连 loopback 令牌（`ort_` Runner 令牌与 Unix socket delegate 令牌无法通过 `/api` 鉴权）；在此基础上，所有 `/api/machines/{id}/agents/{adapter}/auth*` 接口要求常规 CSRF 写保护（`X-Orbit-Request: 1` + 精确 `Origin`），并在服务端显式校验 `actorKind == human`、拒绝任何 `pa:`/`runner:`/`agent:`/`system:` 上下文及 delegate/runner 代理请求头，同时拒绝 `ssh_outbound` 机器、离线 Runner、缺少 `agent_auth.v1` 能力的旧 Runner 及非法 `adapter`。
+   - **单用户人工专属准入边界**　所有 `/api/machines/{id}/agents/{adapter}/auth*` 接口沿用上述客户端鉴权与写保护。服务端校验 `actorKind == human`，拒绝 `ort_` Runner 令牌、Unix socket delegate 令牌、`pa`/`runner`/`agent`/`system` 上下文及 delegate/runner 代理请求头，同时拒绝 `ssh_outbound` 机器、离线 Runner、缺少 `agent_auth.v1` 能力的旧 Runner 及非法 `adapter`。
    - **共享严格 URL 白名单（`protocol.ValidateAgentAuthURL`）**：Runner 与 Hub 共用同一套按 `adapter` + `selectedMethodId` 精确限定的 scheme、host+默认端口、精确 path、**允许 query 键白名单**与嵌套 `redirect_uri` 回调白名单（例如 Claude 订阅 `claude.ai/oauth/authorize`、Claude Console `platform.claude.com/oauth/authorize`、Codex `auth.openai.com/codex/device` & `/oauth/authorize`、Antigravity `accounts.google.com/o/oauth2/auth` & `/o/oauth2/v2/auth`，以及受控 loopback 回调）；非白名单参数、开放重定向、URL/query 解析失败、存在 `#fragment`、带 userinfo 或非常规端口均立即拒绝。
    - **零外部原文与零凭据留痕**：子进程 stdout/stderr 原始输出、ACP 原始报错文本（包括登录后自动重探产生的 `AgentProbe.Detail`）以及用户提交的 `apiKey` / `code` 严禁写入日志、REST 错误、SQLite `events`/`machines.agents_json`、WS 帧或 `AgentAuthSessionView`；对外统一只输出 Orbit 定义的受控 `errorCode` 与固定中文文案。
 

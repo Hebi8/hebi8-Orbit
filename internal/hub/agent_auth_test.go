@@ -867,11 +867,11 @@ func TestHubAgentAuthDefenseInDepthSanitizesRunnerPush(t *testing.T) {
 				}
 				return
 			}
-			case <-timer.C:
-				t.Fatalf("timed out waiting for sanitized ephemeral agent_auth frame")
-			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for sanitized ephemeral agent_auth frame")
 		}
 	}
+}
 
 // Fix #4: SQLite persistence failure must NOT advance cached version or swallow a retry of the same version,
 // and persistence must use a request-detached context so HTTP client cancellation cannot drop SQLite history.

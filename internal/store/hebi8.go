@@ -811,6 +811,13 @@ func (s *Store) LockTaskAgentSessions(ctx context.Context, taskID string) ([]Age
 		`, now, now, taskID); err != nil {
 			return fmt.Errorf("lock agent_sessions for task %s: %w", taskID, err)
 		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET error_code = 'RUNNER_LEASE_LOST', wave2_settled = 1
+			WHERE task_id = ? AND state = 'expired' AND error_code = ?
+		`, taskID, provisionalExpiredErrorCode); err != nil {
+			return fmt.Errorf("finalize provisional expiry on session lock %s: %w", taskID, err)
+		}
 		return nil
 	})
 	return closed, err
@@ -942,6 +949,13 @@ func (s *Store) CommitHebi8Fold(ctx context.Context, p CommitHebi8FoldParams) (C
 			WHERE task_id = ?
 		`, now, now, p.TaskID); err != nil {
 			return fmt.Errorf("lock agent_sessions for task %s: %w", p.TaskID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE attempts
+			SET error_code = 'RUNNER_LEASE_LOST', wave2_settled = 1
+			WHERE task_id = ? AND state = 'expired' AND error_code = ?
+		`, p.TaskID, provisionalExpiredErrorCode); err != nil {
+			return fmt.Errorf("finalize provisional expiry on fold %s: %w", p.TaskID, err)
 		}
 
 		st.Generation++

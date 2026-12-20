@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,5 +141,187 @@ func TestTerminalAttemptSettlementCrashRecovery(t *testing.T) {
 		if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT wave2_settled FROM attempts WHERE attempt_id = ?`, aid).Scan(&settled); err != nil || settled != 1 {
 			t.Fatalf("expected wave2_settled=1 for %s, got %d err=%v", aid, settled, err)
 		}
+	}
+}
+
+func TestRecoverableExpiryDefersOrchestrationAndDeliversChildCompletion(t *testing.T) {
+	env := setupMultiProjectBus(t)
+	col := newDispatchCollector(env)
+	ctx := context.Background()
+
+	env.maintCancel()
+	env.maintWG.Wait()
+
+	// Create parent in _scratch so child completions need no git mirror setup.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/_scratch/tasks", protocol.CreateTaskRequest{
+		Title:   "Outage Recovery Parent",
+		Goal:    "Coordinate worker & pipeline",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent = %d: %s", code, string(raw))
+	}
+	var parent protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parent)
+	dfParent := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+
+	// Spawn Child 1 (Worker with ReviewGate) + Child 2 (Pipeline successor after Child 1) + Child 3 (direct notify child).
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Gated Worker",
+		"goal":            "Produce answer",
+		"adapter":         "agy",
+		"reviewGate": map[string]any{
+			"adapter":   "agy",
+			"maxRounds": 2,
+			"rubric":    "must be complete",
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn worker = %d: %s", code, string(raw))
+	}
+	var worker protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &worker)
+	dfWorker := col.waitTask(t, worker.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Downstream Pipeline Step",
+		"goal":            "Run after worker",
+		"adapter":         "agy",
+		"afterTaskId":     worker.Task.TaskID,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn pipeline child = %d: %s", code, string(raw))
+	}
+	var pipeChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &pipeChild)
+
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    parent.Task.TaskID,
+		"parentAttemptId": dfParent.AttemptID,
+		"title":           "Direct Child",
+		"goal":            "Report directly to parent",
+		"adapter":         "agy",
+		"settlePolicy":    "immediate",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn direct child = %d: %s", code, string(raw))
+	}
+	var directChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &directChild)
+	dfDirect := col.waitTask(t, directChild.Task.TaskID, 5*time.Second)
+
+	// Mark both active child attempts running on col's runner instance.
+	workerRec, _ := env.st.GetAttemptRecord(ctx, dfWorker.AttemptID)
+	directRec, _ := env.st.GetAttemptRecord(ctx, dfDirect.AttemptID)
+	for _, df := range []protocol.AttemptDispatchFrame{dfWorker, dfDirect} {
+		if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", workerRec.RunnerInstanceID, protocol.AttemptOutboxBatchFrame{
+			AttemptID: df.AttemptID, LeaseToken: df.LeaseToken,
+			Items: []protocol.OutboxItem{{
+				OutboxSeq: 1, EventID: "run_" + df.AttemptID, FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{"state": "running", "providerSessionId": "sess_" + df.AttemptID},
+			}},
+		}); err != nil {
+			t.Fatalf("mark running %s: %v", df.AttemptID, err)
+		}
+	}
+
+	// Simulate >45s network outage: ScanExpiredAttempts + RecoverPendingOrchestration + ProcessPendingChildNotifications ALL run!
+	past := time.Now().Add(-time.Minute).UnixMilli()
+	_ = env.st.UpdateAttemptLeaseExpiry(ctx, dfWorker.AttemptID, past)
+	_ = env.st.UpdateAttemptLeaseExpiry(ctx, dfDirect.AttemptID, past)
+	if ids, _, err := env.st.ScanExpiredAttempts(ctx, time.Now().UnixMilli()); err != nil || len(ids) != 2 {
+		t.Fatalf("ScanExpiredAttempts = %v, err=%v", ids, err)
+	}
+	env.srv.RecoverPendingOrchestration(ctx)
+	env.srv.ProcessPendingChildNotifications(ctx)
+
+	// 1. ReviewGate MUST remain 'active' (NOT escalated!) and downstream pipeline task MUST remain 'queued' (NOT cancelled!).
+	rgDuring, found, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+	if err != nil || !found || rgDuring.State != "active" {
+		t.Fatalf("expected review_gate still active during recoverable outage, got %+v found=%v err=%v", rgDuring, found, err)
+	}
+	pipeDuring, err := env.st.GetTask(ctx, pipeChild.Task.TaskID)
+	if err != nil || pipeDuring.State != protocol.TaskStateQueued {
+		t.Fatalf("expected downstream pipeline child still queued during recoverable outage, got %+v err=%v", pipeDuring, err)
+	}
+
+	// 2. Direct child's 'expired' receipt WAS delivered during the outage; now re-adopt both attempts via late heartbeat and finish succeeded!
+	var directNotifStatus string
+	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT status FROM child_parent_notifications WHERE child_attempt_id = ?`, dfDirect.AttemptID).Scan(&directNotifStatus); err != nil || directNotifStatus != "delivered" {
+		t.Fatalf("expected direct child expired notification already delivered before reconnect, got %q err=%v", directNotifStatus, err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	renewRes, err := env.st.RenewMachineLeasesWithDetails(ctx, "hub-node", directRec.RunnerInstanceID, []protocol.LiveAttemptLease{
+		{AttemptID: dfWorker.AttemptID, LeaseToken: dfWorker.LeaseToken},
+		{AttemptID: dfDirect.AttemptID, LeaseToken: dfDirect.LeaseToken},
+	}, nil, nil, nowMs, 45000)
+	if err != nil || len(renewRes.ExpiredAttemptIDs) != 0 {
+		t.Fatalf("late heartbeat renewal failed: %+v err=%v", renewRes, err)
+	}
+
+	// Simulate a delayed async EventAttemptFinished(AttemptExpired) goroutine arriving AFTER re-adoption:
+	// settleTerminalAttempt MUST ignore the stale event and keep ReviewGate active + downstream pipeline queued!
+	env.srv.SettleTerminalAttemptForTest(ctx, worker.Task.TaskID, dfWorker.AttemptID, protocol.AttemptExpired)
+	if rgCheck, found, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID); err != nil || !found || rgCheck.State != "active" {
+		t.Fatalf("stale async AttemptExpired event escalated re-adopted review_gate: %+v found=%v err=%v", rgCheck, found, err)
+	}
+	if pipeCheck, err := env.st.GetTask(ctx, pipeChild.Task.TaskID); err != nil || pipeCheck.State != protocol.TaskStateQueued {
+		t.Fatalf("stale async AttemptExpired event cancelled downstream pipeline child: %+v err=%v", pipeCheck, err)
+	}
+
+	// Finish both re-adopted attempts as succeeded!
+	for _, df := range []protocol.AttemptDispatchFrame{dfWorker, dfDirect} {
+		out, err := env.st.IngestOutboxBatch(ctx, "hub-node", directRec.RunnerInstanceID, protocol.AttemptOutboxBatchFrame{
+			AttemptID: df.AttemptID, LeaseToken: df.LeaseToken,
+			Items: []protocol.OutboxItem{
+				{OutboxSeq: 2, EventID: "msg_" + df.AttemptID, FrameType: protocol.OutboxFrameEvents, Payload: map[string]any{
+					"events": []map[string]any{{
+						"eventId": "ev_msg_" + df.AttemptID, "kind": string(protocol.EventACPMessageBatch),
+						"visibility": string(protocol.VisibilityRawACP), "actorKind": string(protocol.ActorAgent),
+						"actorId": "agy", "payload": map[string]any{"text": "FINAL_SUCCESS_" + df.AttemptID},
+						"createdAt": time.Now().UnixMilli(),
+					}},
+				}},
+				{OutboxSeq: 3, EventID: "ok_" + df.AttemptID, FrameType: protocol.OutboxFrameState, Payload: map[string]any{
+					"state": "succeeded", "stopReason": "end_turn", "completionSource": "prompt_end_turn",
+				}},
+			},
+		})
+		if err != nil || !out.AttemptSucceeded {
+			t.Fatalf("ingest succeeded for %s = %+v, err=%v", df.AttemptID, out, err)
+		}
+	}
+
+	env.srv.RecoverPendingOrchestration(ctx)
+	env.srv.ProcessPendingChildNotifications(ctx)
+
+	// 3. Worker's ReviewGate MUST advance cleanly to round 1 in_review!
+	rgAfter, found, err := env.st.GetReviewGateByWorker(ctx, worker.Task.TaskID)
+	if err != nil || !found || rgAfter.State != "in_review" || rgAfter.CurrentRound != 1 {
+		t.Fatalf("expected review_gate advanced to in_review round 1 after recovery, got %+v found=%v err=%v", rgAfter, found, err)
+	}
+
+	// 4. Direct child's real succeeded receipt MUST also be delivered into parent's busd mailbox (not blocked by UNIQUE or deduplicated by expired receipt)!
+	page, pErr := env.srv.BusBridge().PeekUnreadMessages(ctx, "task:"+parent.Task.TaskID, 20)
+	if pErr != nil {
+		t.Fatalf("PeekUnreadMessages: %v", pErr)
+	}
+	foundExpired := false
+	foundSucceeded := false
+	for _, msg := range page.Messages {
+		if strings.HasPrefix(msg.IdempotencyKey, "child_receipt:"+dfDirect.AttemptID+":expired:") {
+			foundExpired = true
+		}
+		if msg.IdempotencyKey == "child_receipt:"+dfDirect.AttemptID && strings.Contains(msg.Body, "- 状态: succeeded") && strings.Contains(string(msg.Meta), `"childState":"succeeded"`) {
+			foundSucceeded = true
+		}
+	}
+	if !foundExpired || !foundSucceeded {
+		t.Fatalf("expected both distinct expired and fresh succeeded child receipts in parent mailbox, got expired=%v succeeded=%v msgs=%+v", foundExpired, foundSucceeded, page.Messages)
 	}
 }

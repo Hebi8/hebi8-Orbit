@@ -50,14 +50,14 @@ func EstimateContextUnits(s string) int {
 
 // WorkingViewRequest configures one unified compact fresh-instance Working View assembly.
 type WorkingViewRequest struct {
-	TaskID               string
-	TargetAdapter        protocol.Adapter
-	Purpose              string // "hebi8_fold" | "session_renew" | "session_fallback" | "cross_adapter_handover" | "inspect"
-	ExcludeAttemptID     string
-	MinAttemptNo         int
-	MaxAttemptNo         int
-	ExistingPromptText   string
-	UserHint             string
+	TaskID                string
+	TargetAdapter         protocol.Adapter
+	Purpose               string // "hebi8_fold" | "session_renew" | "session_fallback" | "cross_adapter_handover" | "inspect"
+	ExcludeAttemptID      string
+	MinAttemptNo          int
+	MaxAttemptNo          int
+	ExistingPromptText    string
+	UserHint              string
 	RolloverCard          *store.SessionRolloverStateCard
 	RolloverCardPostReset bool
 	RolloverSpine         []store.SessionRolloverSpineItem

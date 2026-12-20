@@ -578,15 +578,15 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 			foldTitle, foldSummary := synthesizeFoldSummary(batch, childMDs, highestChildLevel+1)
 			maxSeq++
 			foldNode := protocol.Hebi8LineNode{
-				V:              1,
-				ID:             foldID,
-				Kind:           protocol.Hebi8NodeFold,
-				Seq:            maxSeq,
-				CoversFrom:     fromRFC,
-				CoversTo:       toRFC,
-				CoversFromMs:   fromMs,
-				CoversToMs:     toMs,
-				Covers:         covers,
+				V:                 1,
+				ID:                foldID,
+				Kind:              protocol.Hebi8NodeFold,
+				Seq:               maxSeq,
+				CoversFrom:        fromRFC,
+				CoversTo:          toRFC,
+				CoversFromMs:      fromMs,
+				CoversToMs:        toMs,
+				Covers:            covers,
 				Level:             highestChildLevel + 1,
 				Title:             clampHebi8Title(foldTitle),
 				Tags:              tags,
@@ -595,8 +595,8 @@ func (l *hebi8LineStore) FoldExcessLevels(now time.Time) ([]protocol.Hebi8LineNo
 				HumanInputIDs:     humanInputs,
 				DecisionIDs:       decisions,
 				SummaryQuality:    protocol.Hebi8SummaryFallback,
-				CreatedAt:      now.UTC().Format(time.RFC3339),
-				CreatedAtMs:    now.UnixMilli(),
+				CreatedAt:         now.UTC().Format(time.RFC3339),
+				CreatedAtMs:       now.UnixMilli(),
 			}
 			if err := l.WriteImmutableNode(foldNode, foldSummary); err != nil {
 				return created, err

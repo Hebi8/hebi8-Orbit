@@ -110,7 +110,7 @@ export function CodeReviewPane({
   headerEnd?: ReactNode;
 }) {
   const qc = useQueryClient();
-  const baseResting = useResting() || displayOnly;
+  const resting = useResting() || displayOnly;
   const theme = useWorkbenchStore((s) => s.theme);
   const [file, setFile] = useState('');
   const [viewType, setViewType] = useState<ViewType>('unified');
@@ -147,7 +147,6 @@ export function CodeReviewPane({
   const dq = useDelivery(effectiveDeliveryId);
   const detail = dq.data;
   const isLateDelivery = !!detail?.delivery.lateArrival || !!explicitMatch?.lateArrival;
-  const resting = baseResting || isLateDelivery;
   const files = detail?.diffFiles ?? [];
   const activeFile = (file && files.some((f) => f.path === file) ? file : files[0]?.path) || '';
   const isNarrow = typeof window !== 'undefined' && window.innerWidth < 768;
@@ -599,7 +598,7 @@ export function CodeReviewPane({
   const isCheckpointed = detail?.reviewState === 'resolved';
   const canUndoCheckpoint = isCheckpointed && !!detail?.canUndoReview;
   const isCheckpointLocked = isCheckpointed && !detail?.canUndoReview;
-  const isReviewUnavailable = !detail?.reviewState || detail.reviewState === 'dismissed';
+  const isReviewUnavailable = isLateDelivery || !detail?.reviewState || detail.reviewState === 'dismissed';
   const checkpointBusy = checkpoint.isPending || undoCheckpoint.isPending;
 
   return (
@@ -670,7 +669,7 @@ export function CodeReviewPane({
               disabled={resting || checkpointBusy || isCheckpointLocked || isReviewUnavailable}
               title={
                 isLateDelivery
-                  ? '迟到交付仅供只读查看'
+                  ? '迟到交付可批注，不能标记为 Checkpoint'
                   : detail?.reviewState === 'dismissed'
                     ? '该交付审阅已关闭（任务已归档或已忽略）'
                     : !detail?.reviewState

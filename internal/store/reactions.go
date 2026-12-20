@@ -382,7 +382,7 @@ func (s *Store) MarkTaskReactionDeliveryAttempted(ctx context.Context, taskID, a
 }
 
 // AbortUncommittedTaskReactionAction deletes an unsettled pre-delivery action row ONLY when delivery
-// to busd was never attempted (delivery_attempted = 0, msg_id = '', event_id = '').
+// to busd was never attempted (delivery_attempted = 0, msg_id = ”, event_id = ”).
 func (s *Store) AbortUncommittedTaskReactionAction(ctx context.Context, taskID, actionID string) error {
 	taskID = strings.TrimSpace(taskID)
 	actionID = strings.TrimSpace(actionID)

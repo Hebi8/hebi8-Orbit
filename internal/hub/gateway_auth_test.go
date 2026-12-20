@@ -214,19 +214,55 @@ func TestHubRejectsUnimplementedAdapters(t *testing.T) {
 	}
 }
 
+func TestWriteWithoutOrbitRequestHeader(t *testing.T) {
+	_, st, ts, _ := setupSecuredHub(t, "")
+	token, _, err := st.CreateClientToken(t.Context(), "mac-node", "client", "mac-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, dev, _ := setupSecuredHub(t, "dev-token")
+	for _, tc := range []struct {
+		name    string
+		server  *httptest.Server
+		headers map[string]string
+		status  int
+		code    string
+	}{
+		{"PairedScript", ts, map[string]string{"Authorization": "Bearer " + token}, http.StatusCreated, ""},
+		{"PairedSameOrigin", ts, map[string]string{"Authorization": "Bearer " + token, "Origin": ts.URL}, http.StatusCreated, ""},
+		{"PairedCrossSite", ts, map[string]string{"Authorization": "Bearer " + token, "Sec-Fetch-Site": "cross-site"}, http.StatusForbidden, "ERR_ORIGIN_FORBIDDEN"},
+		{"PairedWrongOrigin", ts, map[string]string{"Authorization": "Bearer " + token, "Origin": "https://example.com"}, http.StatusForbidden, "ERR_ORIGIN_FORBIDDEN"},
+		{"DevOpen", ts, nil, http.StatusForbidden, "ERR_MISSING_REQUEST_HEADER"},
+		{"DevToken", dev, map[string]string{"X-Orbit-Dev-Token": "dev-token"}, http.StatusForbidden, "ERR_MISSING_REQUEST_HEADER"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doOnbJSONReq(t, tc.server, http.MethodPost, "/api/pa/threads", protocol.CreatePAThreadRequest{Title: "Test thread"}, tc.headers)
+			defer resp.Body.Close()
+			var result protocol.APIError
+			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status || result.Code != tc.code {
+				t.Fatalf("POST without request header = %d %s, want %d %s", resp.StatusCode, result.Code, tc.status, tc.code)
+			}
+		})
+	}
+}
+
 func TestWSTicketSingleUseAndMachineStateEvent(t *testing.T) {
 	ctx := context.Background()
 	_, st, ts, _ := setupSecuredHub(t, "dev-secret-ui-token")
 	authHdr := map[string]string{"X-Orbit-Dev-Token": "dev-secret-ui-token"}
 
 	// 1. Issue single-use WS ticket via POST /api/ws-ticket
+	earliestExpiry := time.Now().Add(5 * time.Minute).UnixMilli()
 	resp, raw := doHubJSON(t, ts, http.MethodPost, "/api/ws-ticket", nil, authHdr)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/ws-ticket failed (%d): %s", resp.StatusCode, string(raw))
 	}
 	var tick protocol.WSTicketResponse
 	_ = json.Unmarshal(raw, &tick)
-	if tick.Ticket == "" || tick.ExpiresAt <= time.Now().UnixMilli() {
+	if tick.Ticket == "" || tick.ExpiresAt < earliestExpiry || tick.ExpiresAt > time.Now().Add(5*time.Minute).UnixMilli() {
 		t.Fatalf("invalid ws ticket response: %+v", tick)
 	}
 

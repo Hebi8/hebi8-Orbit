@@ -52,7 +52,8 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 | Split, full child and sibling | `#/t/lunar?child=cache`, `#/t/cache`, `#/t/spacing` |
 | Plain folder | `#/t/field` |
 | PNG palette sample | `#/t/palette` |
-| Source Review | `#/t/lunar?review=code` |
+| Source Review, current and late | `#/t/lunar?review=code`, `#/t/lunar?review=late` |
+| Verification warning, full page and split | `#/t/verify`, `#/t/lunar?child=verify` |
 | Artifacts, HTML and Markdown | `#/artifacts`, `#/t/lunar?review=html`, `#/t/lunar?review=doc` |
 | Hebi8 and new thread | `#/hebi8`, `#/new?mode=project&project=orbit` |
 | Settings, offline peer and worker | `#/settings`, `#/settings?machine=aux-node`, `#/settings?machine=deploy-vps` |
@@ -88,6 +89,8 @@ Use `?preview=1&hub=pure#/settings?section=network` for a standalone controller 
 - The workspace popover and **机器与 Agent** show quiet zero queues on `hub-node`, pending transfers on `mac-node`, an offline partial sample and uncertain approval on `aux-node`, and unreported queues on `worker-node`. The SSH route and standalone controller have no queue row.
 
 ## Verification
+
+On a late diff, add and delete an inline comment. Checkpoint stays disabled and the current delivery keeps its own comments. On the verification fixture, the warning stays visible and a human can retry or send text or annotations directly. Rest blocks both actions and retains the draft.
 
 1. Switch both palettes on real pages and confirm orbital phase glyphs and ghost-pill controls across surfaces. Check hidden-inset clearance, collapsed navigation, mobile tabs, overlays, long titles and narrow columns.
 2. Check status aggregation before and after branch expansion. Open a child full page, switch away and confirm that the branch stays open. With a multiline draft or pending annotation on only one side, both dock top and height differences must be 0px.
