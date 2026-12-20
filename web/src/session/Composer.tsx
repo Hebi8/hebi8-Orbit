@@ -83,8 +83,7 @@ export interface SessionComposerProps {
   compact?: boolean;
   inDrawer?: boolean;
   placeholder?: string;
-  topSlot?: ReactNode;
-  draftInsert?: { id: number; text: string } | null;
+  topSlot?: (appendDraft?: (text: string) => void) => ReactNode;
   onOpenReview?: () => void;
 }
 
@@ -935,7 +934,6 @@ function SessionComposer({
   inDrawer = false,
   placeholder: placeholderProp,
   topSlot,
-  draftInsert,
   onOpenReview,
 }: SessionComposerProps) {
   const qc = useQueryClient();
@@ -1045,12 +1043,13 @@ function SessionComposer({
     setModeOverride('');
   }, [task.taskId, needsVerifyAttemptId]);
 
-  useEffect(() => {
-    if (!draftInsert) return;
-    saveText(draftInsert.text);
-    requestAnimationFrame(() => taRef.current?.focus());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftInsert?.id]);
+  function appendDraft(prompt: string) {
+    const current = composerDrafts.get(task.taskId).text;
+    if (current !== prompt && !current.endsWith('\n' + prompt)) {
+      saveText(current + (current && !current.endsWith('\n') ? '\n' : '') + prompt);
+    }
+    taRef.current?.focus();
+  }
 
   useEffect(() => {
     if (editing) {
@@ -1430,7 +1429,7 @@ function SessionComposer({
       compact={compact}
       controlsDisabled={waitingForTimeline}
       editing={!!editing}
-      topSlot={topSlot}
+      topSlot={topSlot?.(editing ? undefined : appendDraft)}
       banners={
         <>
           {editing && (

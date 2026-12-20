@@ -70,6 +70,24 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+test('Hebi8 appends a quick brief once and direct sending leaves the current draft intact', async () => {
+  const send = vi.spyOn(api, 'followup');
+  await draw(h(PAPage, { boot }));
+  await input('保留这段文字');
+  await click(get('.h8-prompt-chip'));
+  const combined = get('textarea').value;
+  expect(combined).toMatch(/^保留这段文字\n请帮我快速汇总/);
+  expect(document.activeElement).toBe(get('textarea'));
+  await click(get('.h8-prompt-chip'));
+  expect(get('textarea').value).toBe(combined);
+  expect(send).not.toHaveBeenCalled();
+  await input('发送后保留');
+  await click(get('.h8-prompt-send'));
+  await tick();
+  expect(send).toHaveBeenCalledWith('hebi8', { mode: 'queue', message: combined.split('\n')[1] });
+  expect(get('textarea').value).toBe('发送后保留');
+});
+
 test('Hebi8 starts main, timeline and raw in parallel with display-only prose and composer before responses', async () => {
   const main = await api.getHebi8Main();
   const tl = await api.getTaskTimeline('hebi8');

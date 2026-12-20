@@ -72,7 +72,6 @@ function Hebi8MainView({
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [draftInsert, setDraftInsert] = useState<{ id: number; text: string } | null>(null);
   const [dismissedAtCount, setDismissedAtCount] = useState<number | null>(null);
 
   // Escape closes the Git-Tree drawer cleanly (respecting higher-layer popovers)
@@ -217,15 +216,14 @@ function Hebi8MainView({
     setDrawerOpen(true);
   };
 
-  const quickBriefSlot = showQuickBrief ? (
+  const quickBriefSlot = (appendDraft?: (text: string) => void) => showQuickBrief ? (
     <div className="h8-prompt-bar" role="region" aria-label="快速汇总建议">
       <button
         type="button"
         className="h8-prompt-chip"
-        title="点击填充汇总提示词到输入框"
-        onClick={() => {
-          setDraftInsert((prev) => ({ id: (prev?.id ?? 0) + 1, text: quickBriefPrompt }));
-        }}
+        title={appendDraft ? '将汇总请求追加到草稿' : '编辑完成后可追加汇总请求'}
+        disabled={!appendDraft}
+        onClick={() => appendDraft?.(quickBriefPrompt)}
       >
         <span className="h8-prompt-ico" aria-hidden="true">
           <Zap size={12.5} strokeWidth={1.8} />
@@ -338,8 +336,9 @@ function Hebi8MainView({
             boot={boot}
             extraTasks={recentNonPATasksQ.data}
             emptySlot={emptyWelcome}
-            composerTopSlot={<Hebi8Inbox readOnly={readOnly} tasks={recentNonPATasksQ.data}>{quickBriefSlot}</Hebi8Inbox>}
-            composerDraftInsert={draftInsert}
+            composerTopSlot={(appendDraft) => (
+              <Hebi8Inbox readOnly={readOnly} tasks={recentNonPATasksQ.data}>{quickBriefSlot(appendDraft)}</Hebi8Inbox>
+            )}
             onOpenFoldNode={openFoldNode}
           />
           {drawerOpen && (

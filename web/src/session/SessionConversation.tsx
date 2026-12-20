@@ -23,7 +23,7 @@ import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from 
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { Composer } from './Composer';
+import { Composer, type SessionComposerProps } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
 import { resolveSessionRolloverDividers, RolloverDivider, type RolloverDividerItem } from './RolloverDivider';
@@ -294,7 +294,6 @@ export function SessionConversation({
   activeNativeMember,
   emptySlot,
   composerTopSlot,
-  composerDraftInsert,
   onOpenReview,
   onOpenFoldNode,
   onOpenChild,
@@ -315,8 +314,7 @@ export function SessionConversation({
   activeChildId?: string;
   activeNativeMember?: string;
   emptySlot?: ReactNode;
-  composerTopSlot?: ReactNode;
-  composerDraftInsert?: { id: number; text: string } | null;
+  composerTopSlot?: SessionComposerProps['topSlot'];
   onOpenReview?: () => void;
   onOpenFoldNode?: (nodeId: string) => void;
   onOpenChild?: (childTaskId: string) => void;
@@ -853,7 +851,6 @@ export function SessionConversation({
           compact={compact}
           inDrawer={inDrawer}
           topSlot={composerTopSlot}
-          draftInsert={composerDraftInsert}
           onOpenReview={onOpenReview}
         />
       )}
