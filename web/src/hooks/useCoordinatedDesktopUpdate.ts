@@ -61,20 +61,28 @@ export function useCoordinatedDesktopUpdate() {
     if (!rollout || !fleet || useWorkbenchStore.getState().pendingAutoDesktopUpdate !== rollout) return;
     const job = fleet.fleetJob;
     if (job && job.id !== rollout.jobId) return;
-    if (job?.state === 'failed' || (summary.latestTag && summary.latestTag !== rollout.version)) {
+    const failed = Object.keys(job?.failures ?? {});
+    const onlyRemoteFailed = !!job && job.target === 'all' && failed.length > 0 &&
+      failed.every((id) => id !== job.hubMachineId && rollout.runnerIds.includes(id));
+    if ((job?.state === 'failed' && !onlyRemoteFailed) ||
+        (summary.latestTag && summary.latestTag !== rollout.version)) {
       useWorkbenchStore.setState({ pendingAutoDesktopUpdate: null });
       toast('全网更新未完成或版本已变化，已取消桌面端自动更新', 'err');
       return;
     }
     const restarted = !job && hasKnownSemverVersion(fleet.hubVersion) &&
       compareSemver(fleet.hubVersion, rollout.version) >= 0 && summary.updatableFleetNodes.length === 0;
-    if (job?.state !== 'succeeded' && !restarted) return;
+    if (job?.state !== 'succeeded' && !restarted &&
+        !(onlyRemoteFailed && (job?.state === 'partial' || job?.state === 'failed'))) return;
     if (!desktop || !summary.hasCheckedRelease) return;
     // A missing or offline Runner can disappear from the actionable list during restart.
-    const runnersReady = rollout.runnerIds.every((id) => fleet.nodes.some((node) =>
-      !node.isPrimaryHub && node.machineId === id && hasKnownSemverVersion(node.currentVersion) &&
-      compareSemver(node.currentVersion, rollout.version) >= 0,
-    ));
+    const runnersReady = rollout.runnerIds.every((id) =>
+      (onlyRemoteFailed && failed.includes(id)) ||
+      (job?.machineIds && !job.machineIds.includes(id)) ||
+      fleet.nodes.some((node) =>
+        !node.isPrimaryHub && node.machineId === id && hasKnownSemverVersion(node.currentVersion) &&
+        compareSemver(node.currentVersion, rollout.version) >= 0,
+      ));
     if (!runnersReady) return;
     // The active desktop profile may have resolved after the fleet request was submitted.
     const localId = summary.localDesktopId;

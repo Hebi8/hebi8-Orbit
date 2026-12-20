@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +32,8 @@ type updateManager struct {
 	config            protocol.UpdateConfig
 	latest            *protocol.ReleaseInfo
 	job               *protocol.FleetUpdateJobStatus
+	history           []protocol.FleetUpdateJobStatus
+	previousInstances map[string]string
 	nodes             map[string]protocol.NodeUpdateStatus
 	version           string
 	executable        string
@@ -73,6 +77,7 @@ func (s *Server) initUpdates(version, executable string, restart func()) {
 		config:            cfg,
 		client:            updater.Client{Repo: cfg.Repo},
 		nodes:             map[string]protocol.NodeUpdateStatus{},
+		previousInstances: map[string]string{},
 		version:           version,
 		executable:        resolveHubExecutable(executable),
 		restart:           restart,
@@ -82,6 +87,7 @@ func (s *Server) initUpdates(version, executable string, restart func()) {
 		reconnectInterval: 2 * time.Second,
 	}
 	s.updates = u
+	s.restoreUpdateHistory()
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
@@ -198,6 +204,7 @@ func (s *Server) fetchUpdate(ctx context.Context) error {
 		u.latest = updater.CloneReleaseInfo(rel)
 		if prevTag != "" && prevTag != rel.Tag && !u.running {
 			u.nodes = map[string]protocol.NodeUpdateStatus{}
+			clear(u.previousInstances)
 		}
 	}
 	u.mu.Unlock()
@@ -288,19 +295,19 @@ func (s *Server) nodeUnsupportedReason(n protocol.NodeUpdateStatus) string {
 }
 
 func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusResponse {
+	st, _, _ := s.fleetSnapshot(ctx)
+	return st
+}
+
+func (s *Server) fleetSnapshot(ctx context.Context) (protocol.FleetUpdateStatusResponse, []protocol.MachineView, error) {
 	u := s.updates
 	u.mu.Lock()
 	cfg := u.config
 	latest := updater.CloneReleaseInfo(u.latest)
-	var job *protocol.FleetUpdateJobStatus
-	if u.job != nil {
-		cp := *u.job
-		job = &cp
-	}
-	states := make(map[string]protocol.NodeUpdateStatus, len(u.nodes))
-	for k, v := range u.nodes {
-		states[k] = v
-	}
+	job := cloneUpdateJob(u.job)
+	history := slices.Clone(u.history)
+	states := maps.Clone(u.nodes)
+	previous := maps.Clone(u.previousInstances)
 	u.mu.Unlock()
 
 	boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines())
@@ -372,7 +379,7 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 				n.DisplayName = hubName
 			}
 			if old, ok := states[m.MachineID]; ok {
-				if !applyStoredNodeState(&n, old, tag) {
+				if s.runnerRecovered(n, old, previous[m.MachineID]) || !applyStoredNodeState(&n, old, tag) {
 					staleNodeIDs = append(staleNodeIDs, m.MachineID)
 				}
 			}
@@ -424,6 +431,7 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 				if cur, ok := u.nodes[id]; ok {
 					if prev, had := states[id]; had && cur == prev {
 						delete(u.nodes, id)
+						delete(u.previousInstances, id)
 					}
 				}
 			}
@@ -438,7 +446,8 @@ func (s *Server) updateStatus(ctx context.Context) protocol.FleetUpdateStatusRes
 		Config:     cfg,
 		Nodes:      nodes,
 		FleetJob:   job,
-	}
+		History:    history,
+	}, boot.Machines, err
 }
 
 func latestTag(r *protocol.ReleaseInfo) string {
@@ -466,6 +475,9 @@ func (s *Server) setUpdateNode(id string, state protocol.NodeUpdateState, detail
 	}
 	if u.job != nil {
 		u.job.UpdatedAt = time.Now().UnixMilli()
+		if state == protocol.UpdateFailed || state == protocol.UpdateSucceeded || state == protocol.UpdateUpToDate || state == protocol.UpdateRestarting {
+			s.checkpointUpdateLocked()
+		}
 	}
 	u.mu.Unlock()
 	s.publishUpdates()
@@ -540,7 +552,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 503, "ERR_SHUTTING_DOWN", "hub is shutting down")
 		return
 	}
-	if u.running {
+	if u.running || (u.job != nil && u.job.State == protocol.UpdateRestarting) {
 		u.mu.Unlock()
 		writeAPIError(w, 409, "ERR_UPDATE_RUNNING", "fleet update already running")
 		return
@@ -556,7 +568,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "ERR_UPDATE_VERSION", "requested version is not latest release")
 		return
 	}
-	if req.Target != protocol.UpdateTargetAll && req.Target != protocol.UpdateTargetHub && req.Target != protocol.UpdateTargetMachine || req.Target == protocol.UpdateTargetMachine && req.MachineID == "" {
+	if !slices.Contains(protocol.AllUpdateTargets, req.Target) || req.Target == protocol.UpdateTargetMachine && req.MachineID == "" {
 		u.mu.Unlock()
 		writeAPIError(w, 400, "ERR_UPDATE_TARGET", "invalid target")
 		return
@@ -571,9 +583,37 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		StartedAt: now,
 		UpdatedAt: now,
 	}
-	u.running = true
+	if req.Target == protocol.UpdateTargetFailed {
+		if u.job == nil || req.RetryJobID != u.job.ID || u.job.Version != rel.Tag || len(u.job.Failures) == 0 {
+			u.mu.Unlock()
+			writeAPIError(w, 409, "ERR_UPDATE_RETRY", "更新批次已变化或没有失败节点")
+			return
+		}
+		for _, id := range u.job.MachineIDs {
+			if _, failed := u.job.Failures[id]; failed {
+				job.MachineIDs = append(job.MachineIDs, id)
+			}
+		}
+		if _, failed := u.job.Failures[u.job.HubMachineID]; failed {
+			job.HubMachineID = u.job.HubMachineID
+		}
+	}
+	prev, history := u.job, u.history
+	if prev != nil {
+		u.history = append([]protocol.FleetUpdateJobStatus{*prev}, history...)
+		if len(u.history) > fleetHistoryLimit {
+			u.history = u.history[:fleetHistoryLimit]
+		}
+	}
 	u.job = job
-	responseJob := *job
+	if err := s.saveUpdateHistoryLocked(); err != nil {
+		u.job, u.history = prev, history
+		u.mu.Unlock()
+		writeAPIError(w, 500, "ERR_UPDATE_HISTORY", err.Error())
+		return
+	}
+	u.running = true
+	responseJob := *cloneUpdateJob(job)
 	s.bgWG.Add(1)
 	u.mu.Unlock()
 
@@ -587,125 +627,152 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) runFleetUpdate(req protocol.TriggerUpdateRequest, rel *protocol.ReleaseInfo) {
 	u := s.updates
-	ctx, cancel := context.WithTimeout(u.stopCtx, 15*time.Minute)
-	defer cancel()
 	defer func() {
 		u.mu.Lock()
 		u.running = false
-		if u.job != nil {
-			u.job.UpdatedAt = time.Now().UnixMilli()
-			if u.job.State != protocol.UpdateRestarting && u.job.State != protocol.UpdateFailed {
-				u.job.State = protocol.UpdateSucceeded
-			}
-		}
+		u.settleJobLocked()
+		u.job.UpdatedAt = time.Now().UnixMilli()
+		s.checkpointUpdateLocked()
 		u.mu.Unlock()
 		s.publishUpdates()
 	}()
-
-	st := s.updateStatus(ctx)
-	var primary string
-	var primaryNode *protocol.NodeUpdateStatus
-	for _, n := range st.Nodes {
-		if n.IsPrimaryHub {
-			primary = n.MachineID
-			cp := n
-			primaryNode = &cp
+	st, machines, err := s.fleetSnapshot(u.stopCtx)
+	if err != nil {
+		s.failUpdateJob(err.Error())
+		return
+	}
+	u.mu.Lock()
+	retryIDs := slices.Clone(u.job.MachineIDs)
+	retryHub := u.job.HubMachineID
+	u.mu.Unlock()
+	var targets []protocol.NodeUpdateStatus
+	var primary *protocol.NodeUpdateStatus
+	var local *protocol.MachineView
+	for i := range machines {
+		if machines[i].TransportMode == protocol.TransportLocalWS {
+			local = &machines[i]
 			break
 		}
 	}
-	primaryRunnerVersion := ""
-	hasPrimaryRunner := false
-	if primary != "" {
-		if boot, err := s.store.Bootstrap(ctx, s.effectiveYAMLMachines()); err == nil {
-			for _, m := range boot.Machines {
-				if m.MachineID == primary && m.TransportMode == protocol.TransportLocalWS {
-					hasPrimaryRunner = true
-					primaryRunnerVersion = m.RunnerVersion
-					break
-				}
-			}
-		}
-	}
-
-	var targets []protocol.NodeUpdateStatus
 	for _, n := range st.Nodes {
-		if n.IsPrimaryHub {
-			continue
-		}
-		if req.Target == protocol.UpdateTargetMachine {
-			if req.MachineID == n.MachineID {
-				targets = append(targets, n)
+		if req.Target == protocol.UpdateTargetFailed {
+			if !slices.Contains(retryIDs, n.MachineID) {
+				continue
 			}
+			if n.IsPrimaryHub != (n.MachineID == retryHub) {
+				s.failUpdateJob("主控已变更，请重新选择更新目标")
+				return
+			}
+		}
+		if n.IsPrimaryHub {
+			if req.Target == protocol.UpdateTargetMachine {
+				continue
+			}
+			if !n.CanSelfUpdate && req.Target == protocol.UpdateTargetAll {
+				// A signed app is installed by its local desktop helper.
+				continue
+			}
+			if req.Target == protocol.UpdateTargetAll && isUpToDate(u.version, rel) &&
+				(local == nil || isUpToDate(local.RunnerVersion, rel)) {
+				continue
+			}
+			primary = &n
 			continue
 		}
-		if req.Target == protocol.UpdateTargetAll {
+		switch req.Target {
+		case protocol.UpdateTargetHub:
+			continue
+		case protocol.UpdateTargetMachine:
+			if n.MachineID != req.MachineID {
+				continue
+			}
+		case protocol.UpdateTargetAll:
 			if !n.Online || !n.CanSelfUpdate {
 				s.setUpdateNode(n.MachineID, protocol.UpdateUnsupported, s.nodeUnsupportedReason(n), rel.Tag)
 				continue
 			}
-			targets = append(targets, n)
+			if isUpToDate(n.CurrentVersion, rel) {
+				continue
+			}
 		}
+		targets = append(targets, n)
 	}
 	if req.Target == protocol.UpdateTargetMachine && len(targets) == 0 {
-		s.failUpdateJob("machine not found or is primary Hub")
+		s.failUpdateJob("节点不存在或已成为主控")
 		return
 	}
-
-	var finishHub func()
-	if req.Target == protocol.UpdateTargetAll || req.Target == protocol.UpdateTargetHub {
-		finishHub = func() {
-			if !s.hubCanSelfUpdate() {
-				detail := s.hubUnsupportedReason()
-				s.setUpdateNode(primary, protocol.UpdateUnsupported, detail, rel.Tag)
-				if req.Target == protocol.UpdateTargetHub {
-					s.failUpdateJob(detail)
-				}
-				return
-			}
-			skipRunner := false
-			if hasPrimaryRunner && s.runners.IsConnected(primary) {
-				if s.runners.HasCapability(primary, protocol.RunnerCapAppBundle) {
-					// Primary Runner is managed by a signed .app bundle while Hub is standalone:
-					// skip the bundled Runner and proceed to update standalone Hub only.
-					skipRunner = true
-				} else {
-					s.updateRunner(ctx, *primaryNode, rel, true, primaryRunnerVersion)
-					u.mu.Lock()
-					result := u.nodes[primary]
-					if result.State == protocol.UpdateFailed || result.State == protocol.UpdateUnsupported {
-						u.job.State = protocol.UpdateFailed
-						u.job.Detail = "primary runner could not update"
-						u.mu.Unlock()
-						s.publishUpdates()
-						return
-					}
-					u.mu.Unlock()
-					skipRunner = true
-				}
-			}
-			s.updateHub(ctx, primary, rel, skipRunner)
-		}
+	ids := make([]string, 0, len(targets)+1)
+	for _, n := range targets {
+		ids = append(ids, n.MachineID)
 	}
-
-	runFleetOrdered(ctx, targets, func(n protocol.NodeUpdateStatus) {
+	if primary != nil {
+		ids = append(ids, primary.MachineID)
+	}
+	if req.Target == protocol.UpdateTargetFailed && len(ids) != len(retryIDs) {
+		s.failUpdateJob("部分设备已移除，请重新选择更新目标")
+		return
+	}
+	u.mu.Lock()
+	u.job.MachineIDs = ids
+	if primary != nil {
+		u.job.HubMachineID = primary.MachineID
+	}
+	for _, id := range ids {
+		u.nodes[id] = protocol.NodeUpdateStatus{MachineID: id, State: protocol.UpdateChecking, TargetVersion: rel.Tag, UpdatedAt: time.Now().UnixMilli()}
+		u.previousInstances[id] = s.runners.ActiveRunnerInstanceID(id)
+	}
+	if err := s.saveUpdateHistoryLocked(); err != nil {
+		u.mu.Unlock()
+		s.failUpdateJob("无法保存更新计划：" + err.Error())
+		return
+	}
+	u.mu.Unlock()
+	s.publishUpdates()
+	runFleetOrdered(u.stopCtx, targets, func(n protocol.NodeUpdateStatus) {
+		// Waiting for a worker slot does not consume this machine's timeout.
+		ctx, cancel := context.WithTimeout(u.stopCtx, 6*time.Minute)
+		defer cancel()
 		s.updateRunner(ctx, n, rel, false, n.CurrentVersion)
 	}, func() {
-		// Check the selected Runners before a Hub restart can erase their job state.
-		u.mu.Lock()
-		for _, n := range targets {
-			state := u.nodes[n.MachineID].State
-			if state == protocol.UpdateFailed || state == protocol.UpdateUnsupported {
-				u.job.Detail = "one or more runners could not update"
-				u.job.State = protocol.UpdateFailed
-				u.mu.Unlock()
-				return
-			}
+		if primary == nil || u.stopCtx.Err() != nil {
+			return
 		}
-		u.mu.Unlock()
-		if finishHub != nil {
-			finishHub()
-		}
+		s.updatePrimary(*primary, local, rel)
 	})
+}
+
+func (s *Server) updatePrimary(n protocol.NodeUpdateStatus, local *protocol.MachineView, rel *protocol.ReleaseInfo) {
+	u := s.updates
+	id := n.MachineID
+	if !s.hubCanSelfUpdate() {
+		s.setUpdateNode(id, protocol.UpdateUnsupported, s.hubUnsupportedReason(), rel.Tag)
+		return
+	}
+	// Only a co-located standalone Runner shares installation state with this Hub.
+	// Check the Hub archive before touching its companion.
+	if !isUpToDate(u.version, rel) {
+		if _, err := updater.SelectAsset(rel, "core", runtime.GOOS, runtime.GOARCH); err != nil {
+			s.setUpdateNode(id, protocol.UpdateFailed, err.Error(), rel.Tag)
+			return
+		}
+	}
+	skipRunner := local != nil && local.MachineID == id && s.runners.IsConnected(id)
+	if skipRunner && !s.runners.HasCapability(id, protocol.RunnerCapAppBundle) {
+		ctx, cancel := context.WithTimeout(u.stopCtx, 6*time.Minute)
+		s.updateRunner(ctx, n, rel, true, local.RunnerVersion)
+		cancel()
+		u.mu.Lock()
+		result := u.nodes[id]
+		// Runner progress is no longer accepted when the shared row becomes the Hub.
+		delete(u.previousInstances, id)
+		u.mu.Unlock()
+		if result.State != protocol.UpdateSucceeded && result.State != protocol.UpdateUpToDate {
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(u.stopCtx, 6*time.Minute)
+	defer cancel()
+	s.updateHub(ctx, id, rel, skipRunner)
 }
 
 func runFleetOrdered(ctx context.Context, nodes []protocol.NodeUpdateStatus, updateRunner func(protocol.NodeUpdateStatus), afterRunners func()) {
@@ -770,6 +837,13 @@ func (s *Server) updateRunner(ctx context.Context, n protocol.NodeUpdateStatus, 
 		return
 	}
 	oldInstanceID := s.runners.ActiveRunnerInstanceID(id)
+	u.mu.Lock()
+	u.previousInstances[id] = oldInstanceID
+	jobID := ""
+	if u.job != nil {
+		jobID = u.job.ID
+	}
+	u.mu.Unlock()
 	s.setUpdateNode(id, protocol.UpdateDownloading, "", rel.Tag)
 	sums, err := u.client.Download(ctx, rel.ChecksumsURL)
 	if err != nil {
@@ -786,6 +860,7 @@ func (s *Server) updateRunner(ctx context.Context, n protocol.NodeUpdateStatus, 
 		return
 	}
 	rpcArgs := map[string]any{
+		"jobId":        jobID,
 		"version":      rel.Tag,
 		"assetUrl":     asset.URL,
 		"checksumsUrl": rel.ChecksumsURL,
@@ -933,6 +1008,8 @@ func (s *Server) updateHub(ctx context.Context, id string, rel *protocol.Release
 	u.mu.Lock()
 	if u.job != nil && u.job.State != protocol.UpdateFailed {
 		u.job.State = protocol.UpdateRestarting
+		u.settleJobLocked()
+		s.checkpointUpdateLocked()
 	}
 	u.mu.Unlock()
 	s.publishUpdates()

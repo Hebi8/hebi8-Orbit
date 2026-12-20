@@ -162,6 +162,8 @@ export function formatUpdateStateLabel(state: NodeUpdateState): string {
       return '重启中…';
     case 'succeeded':
       return '已更新';
+    case 'partial':
+      return '部分完成';
     case 'failed':
       return '更新失败';
     case 'up_to_date':
@@ -555,6 +557,7 @@ function isNodeTargetedByFleetJob(
   fleetJob?: FleetUpdateJobStatus | null,
 ): boolean {
   if (!fleetJob) return false;
+  if (fleetJob.machineIds?.length) return fleetJob.machineIds.includes(node.machineId);
   if (fleetJob.target === 'all') return true;
   if (fleetJob.target === 'hub') return node.isPrimaryHub;
   if (fleetJob.target === 'machine') {
@@ -614,6 +617,7 @@ export function resolveNodeRowDisplay(
       return { kind: 'active', label: '随桌面端更新中…' };
     }
     if (summary.fleetJobActive) {
+      if (node.state === 'failed') return { kind: 'failed', label: '更新失败' };
       if (isNodeTargetedByFleetJob(node, fleetJob)) {
         const label =
           fleetJob?.target === 'all' && node.isPrimaryHub ? '等待节点完成后更新' : '等待调度';

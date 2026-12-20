@@ -902,13 +902,8 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 	switch kind {
 	case protocol.RunnerMsgUpdateProgress:
 		var progress protocol.RunnerUpdateProgressFrame
-		if json.Unmarshal(data, &progress) == nil && (progress.State == protocol.UpdateDownloading || progress.State == protocol.UpdateVerifying || progress.State == protocol.UpdateInstalling) {
-			s.updates.mu.Lock()
-			active := s.updates.running && s.updates.job != nil && s.updates.job.Version == progress.Version
-			s.updates.mu.Unlock()
-			if active {
-				s.setUpdateNode(rc.machineID, progress.State, progress.Detail, progress.Version)
-			}
+		if json.Unmarshal(data, &progress) == nil {
+			s.recordRunnerUpdateProgress(rc, progress)
 		}
 	case protocol.RunnerMsgHeartbeat:
 		var hb protocol.RunnerHeartbeatFrame

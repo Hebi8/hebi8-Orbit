@@ -641,11 +641,27 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       for (const node of fleet.nodes) node.updateAvailable = node.currentVersion !== fleet.latest.tag;
       return structuredClone(fleet);
     },
-    async applyFleetUpdate({ target, machineId }) {
+    async applyFleetUpdate({ target, machineId, retryJobId }) {
       const version = fleet.latest!.tag;
+      const previous = fleet.fleetJob;
+      if (target === 'failed' && (!previous || previous.id !== retryJobId || previous.version !== version)) {
+        throw new ApiError(409, 'ERR_UPDATE_RETRY', '更新批次已变化');
+      }
+      const machineIds: string[] = [];
+      const failures: Record<string, string> = {};
       for (const node of fleet.nodes) {
-        const selected = target === 'all' || (target === 'hub' ? node.isPrimaryHub : node.machineId === machineId);
-        if (!selected || !node.online || !node.canSelfUpdate) continue;
+        const selected = target === 'failed' ? Object.hasOwn(previous?.failures ?? {}, node.machineId)
+          : target === 'all' || (target === 'hub' ? node.isPrimaryHub : node.machineId === machineId);
+        if (!selected || !node.online || !node.canSelfUpdate || !node.updateAvailable) continue;
+        machineIds.push(node.machineId);
+        if (target === 'all' && node.machineId === 'worker-node' &&
+            typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('fleet') === 'partial') {
+          node.state = 'failed';
+          node.detail = '等待节点重连超时';
+          failures[node.machineId] = node.detail;
+          continue;
+        }
+        node.detail = '';
         node.currentVersion = version;
         node.updateAvailable = false;
         node.state = 'succeeded';
@@ -656,7 +672,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         const machine = boot.machines.find((m) => m.machineId === node.machineId);
         if (machine) machine.runnerVersion = version;
       }
-      fleet.fleetJob = { id: 'preview-update', target, machineId, version, state: 'succeeded', startedAt: now, updatedAt: now };
+      if (previous) fleet.history = [previous, ...(fleet.history ?? [])].slice(0, 10);
+      fleet.fleetJob = { id: 'preview-update-' + (++nextId), target, machineId, machineIds, failures, version,
+        state: Object.keys(failures).length ? 'partial' : 'succeeded', startedAt: now, updatedAt: now };
       return structuredClone({ job: fleet.fleetJob });
     },
     async configureFleetUpdate(input) { Object.assign(fleet.config, input); return { ...fleet.config }; },

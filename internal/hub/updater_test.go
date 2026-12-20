@@ -460,14 +460,14 @@ func TestHubApplyConcurrencyRaceAndOfflineSkip(t *testing.T) {
 }
 
 func TestHubFinishHubAbortsWhenPrimaryRunnerFails(t *testing.T) {
-	testRunnerFailurePreventsHubRestart(t, protocol.UpdateTargetHub, protocol.TransportLocalWS)
+	checkHubInstallationAfterRunnerFailure(t, protocol.UpdateTargetHub, protocol.TransportLocalWS)
 }
 
-func TestFleetAbortsHubUpdateWhenRemoteRunnerFails(t *testing.T) {
-	testRunnerFailurePreventsHubRestart(t, protocol.UpdateTargetAll, protocol.TransportRemoteWS)
+func TestFleetRestartsHubAndRestoresRemoteFailure(t *testing.T) {
+	checkHubInstallationAfterRunnerFailure(t, protocol.UpdateTargetAll, protocol.TransportRemoteWS)
 }
 
-func testRunnerFailurePreventsHubRestart(t *testing.T, target protocol.UpdateTarget, transport protocol.TransportMode) {
+func checkHubInstallationAfterRunnerFailure(t *testing.T, target protocol.UpdateTarget, transport protocol.TransportMode) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
@@ -555,17 +555,34 @@ func testRunnerFailurePreventsHubRestart(t *testing.T, target protocol.UpdateTar
 	if !gotCall || gotSkipHub != (transport == protocol.TransportLocalWS) {
 		t.Fatalf("unexpected Runner update for %s: called=%v, skipHub=%v", transport, gotCall, gotSkipHub)
 	}
-	if restarted {
-		t.Fatal("Hub restarted despite Runner failure")
+	job := srv.updateStatus(t.Context()).FleetJob
+	if job.Failures["hub-node"] != "disk full" {
+		t.Fatalf("missing runner outcome: %+v", job)
 	}
-	if got, _ := os.ReadFile(hubBin); string(got) != "old-hub" {
-		t.Fatalf("Hub binary changed after Runner failure: %q", got)
+	got, _ := os.ReadFile(hubBin)
+	if transport == protocol.TransportLocalWS {
+		if restarted || string(got) != "old-hub" || job.State != protocol.UpdateFailed {
+			t.Fatalf("local dependency failure must prevent Hub installation: %s, %+v", got, job)
+		}
+		return
 	}
-	srv.updates.mu.Lock()
-	jobState := srv.updates.job.State
-	srv.updates.mu.Unlock()
-	if jobState != protocol.UpdateFailed {
-		t.Fatalf("job state = %q, want failed", jobState)
+	if !restarted || string(got) != "new-hub" || job.State != protocol.UpdateRestarting {
+		t.Fatalf("remote failure blocked the Hub: %s, %+v", got, job)
+	}
+	for _, tc := range []struct {
+		version string
+		want    protocol.NodeUpdateState
+	}{{"v0.4.0", protocol.UpdatePartial}, {"v0.3.2", protocol.UpdateFailed}} {
+		// Restore independently from the marker written before restart.
+		srv.updates.mu.Lock()
+		srv.checkpointUpdateLocked()
+		srv.updates.mu.Unlock()
+		recovered := &Server{lifeCtx: t.Context(), store: st, updates: &updateManager{version: tc.version, nodes: map[string]protocol.NodeUpdateStatus{}, previousInstances: map[string]string{}}}
+		recovered.restoreUpdateHistory()
+		r := recovered.updates.job
+		if r == nil || r.ID != job.ID || r.State != tc.want || r.Failures["hub-node"] != "disk full" {
+			t.Fatalf("restored Hub %s: %+v", tc.version, r)
+		}
 	}
 }
 

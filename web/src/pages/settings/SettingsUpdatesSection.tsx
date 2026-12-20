@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Terminal,
 } from 'lucide-react';
+import { UpdateHistory } from './UpdateHistory';
 import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type {
   BootstrapResponse,
@@ -22,7 +23,6 @@ import type {
 } from '../../generated/protocol';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
 import { Md } from '../../components/Md';
-import { StatusMark } from '../../components/StatusMark';
 import { api, errMsg } from '../../lib/api';
 import { cleanMachineName, relTime } from '../../lib/format';
 import type { LocalCoreHelperStatus } from '../../lib/v41';
@@ -32,10 +32,8 @@ import {
   UPDATE_CHECK_INTERVAL_OPTIONS,
   describeFleetUpdateSummary,
   formatReleaseDate,
-  formatUpdateStateLabel,
   formatVersionTag,
   isSafeReleaseUrl,
-  isUpdateStateActive,
   resolveDesktopRowDisplay,
   resolveNodeDisplayTargetVersion,
   resolveNodeRowDisplay,
@@ -283,7 +281,7 @@ export function SettingsUpdatesSection({
 
   const rolloutPlanText = useMemo(() => {
     if (summary.updatableNonPrimaryCount > 0 && summary.updatablePrimaryHub) {
-      return `将按顺序执行：先更新 ${summary.updatableNonPrimaryCount} 台非主控节点 → 最后更新主控 Hub（Hub 重启期间连接会短暂中断）。`;
+      return `先分别更新 ${summary.updatableNonPrimaryCount} 台节点，失败的节点可单独重试。主控 Hub 最后更新，重启期间会短暂断开。`;
     }
     if (summary.updatableNonPrimaryCount > 0) {
       return `将更新 ${summary.updatableNonPrimaryCount} 台非主控节点。`;
@@ -406,47 +404,21 @@ export function SettingsUpdatesSection({
             </div>
           )}
 
-          {/* Live / recent fleet job progress strip */}
-          {fleetJob && (isUpdateStateActive(fleetJob.state) || fleetJob.state === 'failed' || fleetJob.state === 'succeeded') && (
-            <div
-              className={`upd-job-strip ${
-                fleetJob.state === 'failed'
-                  ? 'is-fail'
-                  : fleetJob.state === 'succeeded'
-                    ? 'is-ok'
-                    : 'is-active'
-              }`}
-              role="status"
-            >
-              <div className="upd-job-left">
-                {isUpdateStateActive(fleetJob.state) ? (
-                  <StatusMark mark="running" />
-                ) : fleetJob.state === 'failed' ? (
-                  <CircleAlert size={13} strokeWidth={2} className="bad-t" />
-                ) : (
-                  <Check size={13} strokeWidth={2.2} className="ok-t" />
-                )}
-                <span className="upd-job-title">
-                  {fleetJob.target === 'all'
-                    ? '全网更新'
-                    : fleetJob.target === 'hub'
-                      ? '主控 Hub 更新'
-                      : '节点更新'}{' '}
-                  <span className="mono">{formatVersionTag(fleetJob.version)}</span>
-                  {' · '}
-                  {formatUpdateStateLabel(fleetJob.state)}
-                </span>
-                {fleetJob.target === 'all' && isUpdateStateActive(fleetJob.state) && (
-                  <span className="faint">（先更新非主控节点 → 最后更新主控 Hub）</span>
-                )}
-              </div>
-              {fleetJob.detail && (
-                <div className="upd-job-detail ell" title={fleetJob.detail}>
-                  {fleetJob.detail}
-                </div>
-              )}
-            </div>
-          )}
+          {fleet && <UpdateHistory fleet={fleet}
+            canRetry={!summary.anyActive && !queuedDesktop && !applyingKey && fleetJob?.version === summary.latestTag &&
+              summary.updatableFleetNodes.some((n) => Object.hasOwn(fleetJob?.failures ?? {}, n.machineId))}
+            retry={async (retryJobId) => {
+              setApplyingKey('failed');
+              try {
+                await submitFleetUpdate({ target: 'failed', retryJobId, version: summary.latestTag });
+                toast('已开始重试失败节点');
+              } catch (error) {
+                toast(errMsg(error), 'err');
+              } finally {
+                setApplyingKey(null);
+              }
+            }}
+          />}
 
           {/* Auto-check controls & release notes toggle */}
           <div className="upd-ctrl-row">

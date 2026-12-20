@@ -3,10 +3,10 @@
 export const NodeUpdateKindValues = ["hub", "runner", "desktop"] as const;
 export type NodeUpdateKind = (typeof NodeUpdateKindValues)[number];
 
-export const UpdateTargetValues = ["all", "hub", "machine"] as const;
+export const UpdateTargetValues = ["all", "hub", "machine", "failed"] as const;
 export type UpdateTarget = (typeof UpdateTargetValues)[number];
 
-export const NodeUpdateStateValues = ["idle", "checking", "downloading", "verifying", "installing", "restarting", "succeeded", "failed", "up_to_date", "unsupported"] as const;
+export const NodeUpdateStateValues = ["idle", "checking", "downloading", "verifying", "installing", "restarting", "succeeded", "partial", "failed", "up_to_date", "unsupported"] as const;
 export type NodeUpdateState = (typeof NodeUpdateStateValues)[number];
 
 export const TransportModeValues = ["local_ws", "remote_ws", "ssh_outbound"] as const;
@@ -447,6 +447,9 @@ export interface UpdateConfig {
 }
 
 export interface FleetUpdateJobStatus {
+  machineIds?: string[];
+  hubMachineId?: string;
+  failures?: Record<string, string>;
   id: string;
   target: UpdateTarget;
   machineId?: string;
@@ -458,6 +461,7 @@ export interface FleetUpdateJobStatus {
 }
 
 export interface FleetUpdateStatusResponse {
+  history?: FleetUpdateJobStatus[];
   hubVersion: string;
   hubOs: string;
   hubArch: string;
@@ -468,6 +472,7 @@ export interface FleetUpdateStatusResponse {
 }
 
 export interface TriggerUpdateRequest {
+  retryJobId?: string;
   target: UpdateTarget;
   machineId?: string;
   version?: string;
@@ -490,6 +495,7 @@ export interface DesktopUpdateStatus {
 }
 
 export interface RunnerUpdateProgressFrame {
+  jobId?: string;
   type: RunnerWSMessageType;
   version: string;
   state: NodeUpdateState;

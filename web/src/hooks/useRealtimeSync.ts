@@ -261,6 +261,7 @@ export function collectInvalidations(
     ) {
       add('bootstrap');
       add('machines');
+      if (kind === 'machine.state_changed') add('fleet-updates');
       continue;
     }
     if (kind === 'project.changed' || kind === 'network.settings_changed') {

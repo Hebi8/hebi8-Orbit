@@ -34,9 +34,10 @@ const (
 	UpdateTargetAll     UpdateTarget = "all"
 	UpdateTargetHub     UpdateTarget = "hub"
 	UpdateTargetMachine UpdateTarget = "machine"
+	UpdateTargetFailed  UpdateTarget = "failed"
 )
 
-var AllUpdateTargets = []UpdateTarget{UpdateTargetAll, UpdateTargetHub, UpdateTargetMachine}
+var AllUpdateTargets = []UpdateTarget{UpdateTargetAll, UpdateTargetHub, UpdateTargetMachine, UpdateTargetFailed}
 
 type NodeUpdateState string
 
@@ -48,12 +49,13 @@ const (
 	UpdateInstalling  NodeUpdateState = "installing"
 	UpdateRestarting  NodeUpdateState = "restarting"
 	UpdateSucceeded   NodeUpdateState = "succeeded"
+	UpdatePartial     NodeUpdateState = "partial" // Aggregate fleet result only.
 	UpdateFailed      NodeUpdateState = "failed"
 	UpdateUpToDate    NodeUpdateState = "up_to_date"
 	UpdateUnsupported NodeUpdateState = "unsupported"
 )
 
-var AllNodeUpdateStates = []NodeUpdateState{UpdateIdle, UpdateChecking, UpdateDownloading, UpdateVerifying, UpdateInstalling, UpdateRestarting, UpdateSucceeded, UpdateFailed, UpdateUpToDate, UpdateUnsupported}
+var AllNodeUpdateStates = []NodeUpdateState{UpdateIdle, UpdateChecking, UpdateDownloading, UpdateVerifying, UpdateInstalling, UpdateRestarting, UpdateSucceeded, UpdatePartial, UpdateFailed, UpdateUpToDate, UpdateUnsupported}
 
 type NodeUpdateStatus struct {
 	MachineID       string          `json:"machineId"`
@@ -79,28 +81,33 @@ type UpdateConfig struct {
 	Channel              string `json:"channel"`
 }
 type FleetUpdateJobStatus struct {
-	ID        string          `json:"id"`
-	Target    UpdateTarget    `json:"target"`
-	MachineID string          `json:"machineId,omitempty"`
-	Version   string          `json:"version"`
-	State     NodeUpdateState `json:"state"`
-	StartedAt int64           `json:"startedAt"`
-	UpdatedAt int64           `json:"updatedAt"`
-	Detail    string          `json:"detail,omitempty"`
+	MachineIDs   []string          `json:"machineIds,omitempty"`
+	HubMachineID string            `json:"hubMachineId,omitempty"`
+	Failures     map[string]string `json:"failures,omitempty"`
+	ID           string            `json:"id"`
+	Target       UpdateTarget      `json:"target"`
+	MachineID    string            `json:"machineId,omitempty"`
+	Version      string            `json:"version"`
+	State        NodeUpdateState   `json:"state"`
+	StartedAt    int64             `json:"startedAt"`
+	UpdatedAt    int64             `json:"updatedAt"`
+	Detail       string            `json:"detail,omitempty"`
 }
 type FleetUpdateStatusResponse struct {
-	HubVersion string                `json:"hubVersion"`
-	HubOS      string                `json:"hubOs"`
-	HubArch    string                `json:"hubArch"`
-	Latest     *ReleaseInfo          `json:"latest"`
-	Config     UpdateConfig          `json:"config"`
-	Nodes      []NodeUpdateStatus    `json:"nodes"`
-	FleetJob   *FleetUpdateJobStatus `json:"fleetJob"`
+	History    []FleetUpdateJobStatus `json:"history,omitempty"`
+	HubVersion string                 `json:"hubVersion"`
+	HubOS      string                 `json:"hubOs"`
+	HubArch    string                 `json:"hubArch"`
+	Latest     *ReleaseInfo           `json:"latest"`
+	Config     UpdateConfig           `json:"config"`
+	Nodes      []NodeUpdateStatus     `json:"nodes"`
+	FleetJob   *FleetUpdateJobStatus  `json:"fleetJob"`
 }
 type TriggerUpdateRequest struct {
-	Target    UpdateTarget `json:"target"`
-	MachineID string       `json:"machineId,omitempty"`
-	Version   string       `json:"version,omitempty"`
+	RetryJobID string       `json:"retryJobId,omitempty"`
+	Target     UpdateTarget `json:"target"`
+	MachineID  string       `json:"machineId,omitempty"`
+	Version    string       `json:"version,omitempty"`
 }
 type TriggerUpdateResponse struct {
 	Job FleetUpdateJobStatus `json:"job"`
@@ -119,6 +126,7 @@ type DesktopUpdateStatus struct {
 
 // RunnerUpdateProgressFrame reports update phases before the final RPC acknowledgement.
 type RunnerUpdateProgressFrame struct {
+	JobID   string              `json:"jobId,omitempty"`
 	Type    RunnerWSMessageType `json:"type"`
 	Version string              `json:"version"`
 	State   NodeUpdateState     `json:"state"`

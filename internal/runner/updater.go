@@ -106,8 +106,9 @@ func (r *Runner) selfUpdateWithClient(ctx context.Context, httpClient *http.Clie
 		}()
 	}
 
+	jobID, _ := args["jobId"].(string)
 	report := func(state protocol.NodeUpdateState) {
-		_ = r.sendWSJSON(protocol.RunnerUpdateProgressFrame{Type: protocol.RunnerMsgUpdateProgress, Version: version, State: state})
+		_ = r.sendWSJSON(protocol.RunnerUpdateProgressFrame{JobID: jobID, Type: protocol.RunnerMsgUpdateProgress, Version: version, State: state})
 	}
 	client := &updater.Client{HTTP: httpClient, BaseURL: baseURL, Repo: repo}
 	report(protocol.UpdateDownloading)

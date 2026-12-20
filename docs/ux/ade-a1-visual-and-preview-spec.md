@@ -76,6 +76,8 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 - Signal `review:cache=approved` once and check that gate A triggers while gate B waits. Change workspace presence from 休眠 to 在线 to release B. Inspect the unread messages twice and check the counts.
 - Use the preview switcher or set `&bus=normal`, `hop`, `failed`, `rss`, `disabled`, `unhealthy`, `fenced` or `partial` before the hash. The default `failed` includes a dead letter and a failing RSS source. The `partial` preset drops only the subscription sample. See the [two-face preview checks](ade-roadmap-and-pipeline-spec.md#preview) for the full in-memory dataset.
 
+Use `?preview=1&fleet=partial#/settings?section=updates&check=1` to confirm a fleet update with one timed-out worker. Inspect the partial result, retry failed nodes and check that the previous failure remains in history. All changes stay in fixture memory.
+
 Use `?preview=1&hub=pure#/settings?section=network` for a standalone controller with an offline first-choice Runner. The controller appears above the priority list and in the machine section without an Agent editor. Its double ring stays on the serving host. Try renaming it, dragging an online full Runner to the top and opening `#/settings?section=updates&check=1`. The preview check reads only fixture data. Omit `hub=pure` for the co-located Hub and Runner.
 
 ### Wave 1 preview checks

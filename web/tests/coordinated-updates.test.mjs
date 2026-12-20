@@ -399,3 +399,49 @@ test('late native profile identity cancels an already covered desktop step after
   expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
   expect(applyDesktop).not.toHaveBeenCalled();
 });
+
+test('a remote failure leaves the independent desktop step enabled and keeps a scoped retry', async () => {
+  await open();
+  await confirm();
+  finishTargets();
+  const worker = fleet.nodes.find((n) => n.machineId === 'worker-node');
+  Object.assign(worker, { currentVersion: 'v0.3.6', updateAvailable: true, state: 'failed' });
+  fleet.fleetJob = { ...job, state: 'partial', failures: { 'worker-node': 'disk full' }, hubMachineId: 'pure-hub-node' };
+  await tick(3100);
+  await tick();
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+  expect(store.getState().pendingAutoDesktopUpdate).toBeNull();
+  expect(host.querySelector('.upd-job-strip').textContent).toContain('部分完成');
+  expect(host.querySelector('.upd-job-strip').textContent).toContain('disk full');
+  await tick(4000);
+  expect(applyDesktop).toHaveBeenCalledTimes(1);
+});
+
+test('retry targets the recorded job once, with a second explicit click, and displays history', async () => {
+  fleet.fleetJob = { ...job, state: 'partial', failures: { 'worker-node': 'retry worker only' } };
+  fleet.history = [{ ...job, id: 'older', state: 'failed', failures: { 'worker-node': 'reconnect timeout' } }];
+  await open();
+  expect(host.querySelector('.upd-history').textContent).toContain('reconnect timeout');
+  const retry = [...host.querySelectorAll('button')].find((item) => item.textContent === '仅重试失败节点');
+  await click(retry);
+  expect(applyFleet).not.toHaveBeenCalled();
+  expect(retry.textContent).toBe('确认重试');
+  await click(retry);
+  expect(applyFleet).toHaveBeenCalledExactlyOnceWith({ target: 'failed', retryJobId: job.id, version });
+  expect(applyDesktop).not.toHaveBeenCalled();
+});
+
+test('the offline preview can replay a partial update without reinstalling unrelated machines', async () => {
+  window.history.replaceState(null, '', '/?preview=1&fleet=partial#/settings?section=updates');
+  const fixture = createPreviewApi();
+  const { latest } = await fixture.checkFleetUpdate();
+  const { job: first } = await fixture.applyFleetUpdate({ target: 'all', version: latest.tag });
+  expect(first.state).toBe('partial');
+  expect(Object.keys(first.failures)).toEqual(['worker-node']);
+  await expect(fixture.applyFleetUpdate({ target: 'failed', retryJobId: 'previous' })).rejects.toMatchObject({ status: 409 });
+  const { job: retry } = await fixture.applyFleetUpdate({ target: 'failed', retryJobId: first.id });
+  expect(retry.machineIds).toEqual(['worker-node']);
+  expect(retry.state).toBe('succeeded');
+  expect((await fixture.getFleetUpdateStatus()).history[0]).toEqual(first);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
