@@ -243,3 +243,61 @@ func TestRetiredRelayResumesWithReadOnlyRunnerAuth(t *testing.T) {
 		t.Fatal("confirmation did not finish the durable retirement")
 	}
 }
+
+func TestHealthVersionFencedTokenTouchAndFleetUpdateBlocker(t *testing.T) {
+	ctx := t.Context()
+	srv, st, cancel := newUpdateTestServer(t, "v0.3.18-test", "", nil)
+	defer cancel()
+
+	// 1. /api/health reports configured HubVersion instead of hardcoded 0.3.2.
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	srv.Handler().ServeHTTP(w, r)
+	var health map[string]any
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &health) != nil || health["version"] != "v0.3.18-test" {
+		t.Fatalf("unexpected /api/health response (%d): %s", w.Code, w.Body.String())
+	}
+
+	// 2. While fenced, maybeTouchClientToken skips background SQLite writes without burning its throttle window.
+	rawTok, tokRec, err := st.CreateClientToken(ctx, "Desktop test", "client", "")
+	if err != nil || rawTok == "" {
+		t.Fatalf("CreateClientToken: %v", err)
+	}
+	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE client_tokens SET last_used_at = 0 WHERE id = ?`, tokRec); err != nil {
+		t.Fatal(err)
+	}
+	srv.fenced.Store(true)
+	srv.maybeTouchClientToken(tokRec)
+	time.Sleep(50 * time.Millisecond)
+	var usedWhileFenced int64
+	if err := st.ReadDB().QueryRowContext(ctx, `SELECT COALESCE(last_used_at, 0) FROM client_tokens WHERE id = ?`, tokRec).Scan(&usedWhileFenced); err != nil {
+		t.Fatal(err)
+	}
+	if usedWhileFenced != 0 {
+		t.Fatalf("fenced Hub mutated client_tokens.last_used_at = %d", usedWhileFenced)
+	}
+
+	// POST /api/updates/apply while fenced is rejected with 503 ERR_HANDOVER_FENCED.
+	wApply := httptest.NewRecorder()
+	rApply := httptest.NewRequest(http.MethodPost, "/api/updates/apply", strings.NewReader(`{"target":"all"}`))
+	rApply.Header.Set("Authorization", "Bearer "+rawTok)
+	srv.Handler().ServeHTTP(wApply, rApply)
+	if wApply.Code != http.StatusServiceUnavailable || !strings.Contains(wApply.Body.String(), "ERR_HANDOVER_FENCED") {
+		t.Fatalf("expected 503 ERR_HANDOVER_FENCED on fenced update apply, got %d: %s", wApply.Code, wApply.Body.String())
+	}
+	srv.fenced.Store(false)
+
+	// 3. Running fleet update appears in handover blockers().
+	srv.updates.mu.Lock()
+	srv.updates.running = true
+	srv.updates.job = &protocol.FleetUpdateJobStatus{ID: "upd_active", State: protocol.UpdateChecking}
+	srv.updates.mu.Unlock()
+	blks, err := srv.blockers(ctx)
+	srv.updates.mu.Lock()
+	srv.updates.running = false
+	srv.updates.job = nil
+	srv.updates.mu.Unlock()
+	if err != nil || len(blks) != 1 || blks[0].TaskID != "upd_active" {
+		t.Fatalf("expected running fleet update handover blocker, got %+v err=%v", blks, err)
+	}
+}

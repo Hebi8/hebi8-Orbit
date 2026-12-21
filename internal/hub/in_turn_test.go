@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -153,5 +154,54 @@ func TestInTurnInputFailedResponseFallsBackToNextTurn(t *testing.T) {
 			env.finishAttempt(t, next, protocol.AttemptSucceeded)
 			assertNoDispatchForTask(t, env, id, 350*time.Millisecond)
 		})
+	}
+}
+
+type cancelAfterWriteRecorder struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (w *cancelAfterWriteRecorder) Write(b []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(b)
+	if w.cancel != nil {
+		w.cancel()
+	}
+	return n, err
+}
+
+func TestInTurnLegacyReadConfirmsDespiteCanceledClientContext(t *testing.T) {
+	env := setupBusHubEnv(t)
+	code, b := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Legacy read", Goal: "Verify detached confirm context",
+	}, nil)
+	var created protocol.CreateTaskResponse
+	if code != http.StatusCreated || json.Unmarshal(b, &created) != nil {
+		t.Fatalf("create: %d %s", code, string(b))
+	}
+	taskID := created.Task.TaskID
+	df := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	inputID := queueUserText(t, env, taskID, "Detached confirm payload")
+
+	payload, _ := json.Marshal(map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df.AttemptID,
+		"defer_ack":       false,
+	})
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+	req := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-read", bytes.NewReader(payload)).WithContext(reqCtx)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	req.Header.Set("Authorization", "Bearer "+env.runnerToken)
+	rec := &cancelAfterWriteRecorder{ResponseRecorder: httptest.NewRecorder(), cancel: cancelReq}
+	env.srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	pi, err := env.st.GetPendingInput(t.Context(), taskID, inputID)
+	if err != nil || pi.State != protocol.PendingInputDispatched {
+		t.Fatalf("expected pending input consumed despite canceled request context, got %+v err=%v", pi, err)
 	}
 }

@@ -144,6 +144,7 @@ func OpenReadOnly(ctx context.Context, dbPath string) (*Store, error) {
 	roDSN := buildFileURI(absPath, map[string]string{
 		"mode": "ro",
 	}, []string{
+		"query_only(1)",
 		"busy_timeout(5000)",
 		"foreign_keys(ON)",
 		"temp_store(MEMORY)",
@@ -165,10 +166,21 @@ func OpenReadOnly(ctx context.Context, dbPath string) (*Store, error) {
 	return &Store{path: absPath, ro: ro}, nil
 }
 
-func buildFileURI(absPath string, params map[string]string, pragmas []string) string {
-	u := url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(absPath),
+func buildFileURI(rawPath string, params map[string]string, pragmas []string) string {
+	return buildFileURIForSeparator(rawPath, filepath.Separator, params, pragmas)
+}
+
+func buildFileURIForSeparator(rawPath string, sep rune, params map[string]string, pragmas []string) string {
+	slashed := rawPath
+	if sep == '\\' {
+		slashed = strings.ReplaceAll(rawPath, "\\", "/")
+	}
+	var escapedPath string
+	if strings.HasPrefix(slashed, "/") {
+		trimmed := "/" + strings.TrimLeft(slashed, "/")
+		escapedPath = (&url.URL{Path: trimmed}).EscapedPath()
+	} else {
+		escapedPath = strings.TrimPrefix((&url.URL{Path: "/" + slashed}).EscapedPath(), "/")
 	}
 	q := url.Values{}
 	for k, v := range params {
@@ -177,8 +189,10 @@ func buildFileURI(absPath string, params map[string]string, pragmas []string) st
 	for _, p := range pragmas {
 		q.Add("_pragma", p)
 	}
-	u.RawQuery = q.Encode()
-	return u.String()
+	if encoded := q.Encode(); encoded != "" {
+		return "file:" + escapedPath + "?" + encoded
+	}
+	return "file:" + escapedPath
 }
 
 func applySchema(ctx context.Context, db *sql.DB) error {

@@ -1117,3 +1117,27 @@ func TestSubmitFollowupAtomicDelegationSentAtomicity(t *testing.T) {
 		t.Fatalf("expected 2 atomic delegation.sent events on sender timeline, got %d", sentCount)
 	}
 }
+
+func TestOpenReadOnlyEnforcesQueryOnly(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "readonly.sqlite")
+	rwStore, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer rwStore.Close()
+
+	roStore, err := store.OpenReadOnly(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.OpenReadOnly: %v", err)
+	}
+	defer roStore.Close()
+
+	var count int
+	if err := roStore.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil || count < 1 {
+		t.Fatalf("expected readable schema_migrations, count=%d err=%v", count, err)
+	}
+	if _, err := roStore.ReadDB().ExecContext(ctx, `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('ro_probe', '{}', 1)`); err == nil {
+		t.Fatal("expected OpenReadOnly pool to reject write statements via query_only(1)")
+	}
+}

@@ -31,6 +31,7 @@ type IngestOutboxResult struct {
 	TaskID                 string
 	EnteredRunning         bool
 	ExpiredDuringIngest    bool
+	FinalizedExpired       bool
 	AttemptSucceeded       bool
 	TerminalAttemptID      string
 	TerminalState          protocol.AttemptState
@@ -149,9 +150,11 @@ func (s *Store) IngestOutboxBatch(
 		if sawLate || (!initiallyActive && !sawActive) {
 			res.AcceptedMode = protocol.OutboxModeLateHistory
 			if att.State == protocol.AttemptExpired && att.ErrorCode == provisionalExpiredErrorCode {
-				if _, fErr := finalizeUnrecoveredExpiredAttemptTx(ctx, tx, att.AttemptID, "RUNNER_LEASE_LOST", now, false); fErr != nil {
+				finalized, fErr := finalizeUnrecoveredExpiredAttemptTx(ctx, tx, att.AttemptID, "RUNNER_LEASE_LOST", now, false)
+				if fErr != nil {
 					return fErr
 				}
+				res.FinalizedExpired = res.FinalizedExpired || finalized
 			}
 		} else {
 			res.AcceptedMode = protocol.OutboxModeActive
@@ -1224,7 +1227,7 @@ func applyStateFrameTx(
 				return err
 			}
 
-		case protocol.AttemptFailed, protocol.AttemptExpired:
+		case protocol.AttemptFailed:
 			reason := errDetail
 			if reason == "" {
 				reason = errCode
@@ -1247,15 +1250,7 @@ func applyStateFrameTx(
 			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
 				return err
 			}
-			failInboxTitle := "任务执行失败"
-			if newState == protocol.AttemptExpired {
-				if execDisp == protocol.ExecutionConfirmedUnstarted {
-					failInboxTitle = "任务租约超时 · 未启动执行"
-				} else {
-					failInboxTitle = "任务租约超时 · 请核对现场"
-				}
-			}
-			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, failInboxTitle, reason, 2, ts); err != nil {
+			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "任务执行失败", reason, 2, ts); err != nil {
 				return err
 			}
 

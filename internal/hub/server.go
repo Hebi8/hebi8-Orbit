@@ -121,7 +121,10 @@ type Server struct {
 	clientTouchMu   sync.Mutex
 	clientLastTouch map[string]time.Time
 
-	hebi8BusCursorMu sync.Mutex
+	hebi8BusCursorMu      sync.Mutex
+	hebi8BusCursorSchedMu sync.Mutex
+	hebi8BusCursorTarget  int64
+	hebi8BusCursorRunning bool
 
 	pairLimiter *pairingRateLimiter
 	agentAuth   *agentAuthHubStore
@@ -467,10 +470,14 @@ func (s *Server) buildRouter() http.Handler {
 	// Unauthenticated lightweight health probe (exposes only opaque discoveryId — never projects/tasks/names)
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		discID, _ := s.store.EnsureDiscoveryID(r.Context())
+		ver := "dev"
+		if s.updates != nil && strings.TrimSpace(s.updates.version) != "" {
+			ver = strings.TrimSpace(s.updates.version)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"service":     "hebi8-orbit-hub",
-			"version":     "0.3.2",
+			"version":     ver,
 			"discoveryId": discID,
 		})
 	})

@@ -178,7 +178,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) maybeTouchClientToken(tokenID string) {
-	if tokenID == "" {
+	if tokenID == "" || s.fenced.Load() {
 		return
 	}
 	now := time.Now()
@@ -194,6 +194,10 @@ func (s *Server) maybeTouchClientToken(tokenID string) {
 	s.clientTouchMu.Unlock()
 
 	s.startBG(func() {
+		if !s.enterWrite() {
+			return
+		}
+		defer s.writeGate.RUnlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.store.TouchClientTokenLastUsed(ctx, tokenID)

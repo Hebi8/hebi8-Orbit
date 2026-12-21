@@ -55,12 +55,13 @@ func backplaneStatus(raw map[string]any) protocol.BusBackplaneStatus {
 		status.Mode = "url"
 	}
 	if status.Healthy {
-		health := raw["health"].(busHealthResponse)
-		if health.PID > 0 {
-			status.PID = health.PID
+		if health, ok := raw["health"].(busHealthResponse); ok {
+			if health.PID > 0 {
+				status.PID = health.PID
+			}
+			status.InstanceID = health.InstanceID
+			status.Fenced = &health.Fenced
 		}
-		status.InstanceID = health.InstanceID
-		status.Fenced = &health.Fenced
 	} else if status.Enabled {
 		status.Error = "busd health check failed"
 	}
