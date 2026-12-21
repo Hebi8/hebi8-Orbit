@@ -656,3 +656,102 @@ func TestCLICommands_Hebi8InboxAckSafety(t *testing.T) {
 		t.Fatalf("expected 0 POST calls when --all --task has 0 matching unread items, got %d (req=%+v)", postCount, gotAck)
 	}
 }
+
+func TestTasksShowTokenUsage(t *testing.T) {
+	ctx := context.Background()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/tasks/tsk_usage/timeline", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.TaskTimelineResponse{
+			Task: protocol.TaskSummary{
+				TaskID:           "tsk_usage",
+				ProjectID:        "demo-app",
+				Goal:             "measure tokens",
+				State:            protocol.TaskStateCancelled,
+				PreferredAdapter: protocol.AdapterClaude,
+			},
+			Attempts: []protocol.AttemptView{
+				{
+					AttemptNo:  1,
+					AttemptID:  "att_nil",
+					State:      protocol.AttemptSucceeded,
+					MachineID:  "hub-node",
+					Adapter:    protocol.AdapterClaude,
+					TokenUsage: nil,
+				},
+				{
+					AttemptNo: 2,
+					AttemptID: "att_full",
+					State:     protocol.AttemptCancelled,
+					MachineID: "hub-node",
+					Adapter:   protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{
+						Input:       18400,
+						CachedRead:  12000,
+						CachedWrite: 500,
+						Output:      1250,
+						Thought:     320,
+					},
+				},
+				{
+					AttemptNo: 3,
+					AttemptID: "att_cache_write_only",
+					State:     protocol.AttemptFailed,
+					MachineID: "hub-node",
+					Adapter:   protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{
+						CachedWrite: 18,
+					},
+				},
+				{
+					AttemptNo:  4,
+					AttemptID:  "att_zero",
+					State:      protocol.AttemptNeedsVerification,
+					MachineID:  "hub-node",
+					Adapter:    protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{},
+				},
+				{
+					AttemptNo: 5,
+					AttemptID: "att_clamp",
+					State:     protocol.AttemptSucceeded,
+					MachineID: "hub-node",
+					Adapter:   protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{
+						Input:      10,
+						CachedRead: 15,
+						Output:     4,
+					},
+				},
+			},
+		})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	var out, errBuf bytes.Buffer
+	if err := run(ctx, []string{"tasks", "show", "--hub", ts.URL, "tsk_usage"}, &out, &errBuf); err != nil {
+		t.Fatalf("tasks show failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	got := out.String()
+
+	lines := strings.Split(got, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, "att_nil") {
+			if i+1 < len(lines) && strings.Contains(lines[i+1], "tokens:") {
+				t.Fatalf("expected nil tokenUsage to be omitted for att_nil, got %q", lines[i+1])
+			}
+		}
+	}
+
+	for _, want := range []string{
+		"tokens: in 18400 · cache read 12000 / write 500 · out 1250 (320 thought)",
+		"tokens: in 0 · cache write 18 · out 0",
+		"tokens: in 0 · out 0",
+		"tokens: in 10 · cache read 15 · out 4",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in tasks show output:\n%s", want, got)
+		}
+	}
+}

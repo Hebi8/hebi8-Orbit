@@ -411,6 +411,9 @@ func runTasksShow(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	fmt.Fprintf(stdout, "  Attempts (%d):\n", len(tl.Attempts))
 	for _, a := range tl.Attempts {
 		fmt.Fprintf(stdout, "    #%d %s [%s] machine=%s adapter=%s\n", a.AttemptNo, a.AttemptID, a.State, a.MachineID, a.Adapter)
+		if line := formatTokenUsage(a.TokenUsage); line != "" {
+			fmt.Fprintf(stdout, "      tokens: %s\n", line)
+		}
 	}
 	if len(tl.Deliveries) > 0 {
 		fmt.Fprintf(stdout, "  Deliveries (%d):\n", len(tl.Deliveries))
@@ -428,6 +431,33 @@ func runTasksShow(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintf(stdout, "  Open annotations: %d\n", openAnns)
 	}
 	return nil
+}
+
+func formatTokenUsage(u *protocol.TokenUsage) string {
+	if u == nil {
+		return ""
+	}
+	in := max(int64(0), u.Input)
+	out := max(int64(0), u.Output)
+	cachedRead := max(int64(0), u.CachedRead)
+	cachedWrite := max(int64(0), u.CachedWrite)
+	thought := max(int64(0), u.Thought)
+	parts := make([]string, 0, 3)
+	parts = append(parts, fmt.Sprintf("in %d", in))
+	switch {
+	case cachedRead > 0 && cachedWrite > 0:
+		parts = append(parts, fmt.Sprintf("cache read %d / write %d", cachedRead, cachedWrite))
+	case cachedRead > 0:
+		parts = append(parts, fmt.Sprintf("cache read %d", cachedRead))
+	case cachedWrite > 0:
+		parts = append(parts, fmt.Sprintf("cache write %d", cachedWrite))
+	}
+	if thought > 0 {
+		parts = append(parts, fmt.Sprintf("out %d (%d thought)", out, thought))
+	} else {
+		parts = append(parts, fmt.Sprintf("out %d", out))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func runTasksFollowup(ctx context.Context, args []string, stdout, stderr io.Writer) error {

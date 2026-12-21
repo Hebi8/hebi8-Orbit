@@ -7,6 +7,7 @@ import type {
   PendingInputSource,
   TaskState,
   TaskSummary,
+  TokenUsage,
   TriggerKind,
 } from '../generated/protocol';
 
@@ -373,6 +374,47 @@ export function formatTokenCount(n: number): string {
     return `${k.toFixed(1).replace(/\.0$/, '')}k`;
   }
   return String(Math.round(n));
+}
+
+function nonNegativeInt(n?: number | null): number {
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+/**
+ * Formats per-attempt ACP PromptResponse.Usage into compact display text and exact tooltip breakdown.
+ * Matches Go CLI formatting: renders raw `input` (uncached input in pinned ACP adapters), optional cache read/write,
+ * and `output` with non-additive `thought` annotation (Codex includes reasoning in `output`).
+ * Returns null only when `u` is null/undefined so explicit zero or cachedWrite-only usage still renders.
+ */
+export function formatTokenUsage(u?: TokenUsage | null): { text: string; title: string } | null {
+  if (!u) return null;
+  const input = nonNegativeInt(u.input);
+  const output = nonNegativeInt(u.output);
+  const cachedRead = nonNegativeInt(u.cachedRead);
+  const cachedWrite = nonNegativeInt(u.cachedWrite);
+  const thought = nonNegativeInt(u.thought);
+
+  const fmtLine = (fmt: (n: number) => string): string => {
+    const parts: string[] = [`in ${fmt(input)}`];
+    if (cachedRead > 0 && cachedWrite > 0) {
+      parts.push(`cache read ${fmt(cachedRead)} / write ${fmt(cachedWrite)}`);
+    } else if (cachedRead > 0) {
+      parts.push(`cache read ${fmt(cachedRead)}`);
+    } else if (cachedWrite > 0) {
+      parts.push(`cache write ${fmt(cachedWrite)}`);
+    }
+    if (thought > 0) {
+      parts.push(`out ${fmt(output)} (${fmt(thought)} thought)`);
+    } else {
+      parts.push(`out ${fmt(output)}`);
+    }
+    return parts.join(' · ');
+  };
+
+  return {
+    text: fmtLine(formatTokenCount),
+    title: fmtLine((n) => String(n)),
+  };
 }
 
 /** Strictly for `title` / `aria-label` tooltips — never rendered inline in visible prose. */
