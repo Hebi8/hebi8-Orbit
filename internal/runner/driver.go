@@ -397,6 +397,7 @@ type AgyAcpDriver struct {
 
 	closeCh        chan struct{}
 	closeOnce      sync.Once
+	cancelGrace    atomic.Int64
 	mu             sync.Mutex
 	cmd            *exec.Cmd
 	conn           *acp.ClientSideConnection
@@ -879,9 +880,24 @@ func (d *AgyAcpDriver) SetSessionMode(ctx context.Context, sid acp.SessionId, mo
 	})
 }
 
-const acpCancelPromptGrace = 1200 * time.Millisecond
+const acpCancelPromptGrace = 12 * time.Second
 
 var errPromptCancelGraceExpired = errors.New("acp prompt cancel grace period expired")
+
+// SetCancelDrainTimeout configures the maximum time Prompt stays alive after ctx cancellation
+// waiting for a clean StopReason and final Usage from the ACP process.
+func (d *AgyAcpDriver) SetCancelDrainTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		d.cancelGrace.Store(int64(timeout))
+	}
+}
+
+func (d *AgyAcpDriver) cancelPromptGrace() time.Duration {
+	if v := d.cancelGrace.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return acpCancelPromptGrace
+}
 
 func (d *AgyAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
 	if err := ctx.Err(); err != nil {
@@ -892,7 +908,7 @@ func (d *AgyAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptText
 		return acp.PromptResponse{}, err
 	}
 
-	// Keep this RPC alive briefly for the agent's stop reason and final usage.
+	// Keep this RPC alive for the configured cancel drain grace for the agent's stop reason and final usage.
 	pctx, pcancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
 	var graceExpired atomic.Bool
@@ -905,7 +921,7 @@ func (d *AgyAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptText
 			return
 		case <-ctx.Done():
 		}
-		timer := time.NewTimer(acpCancelPromptGrace)
+		timer := time.NewTimer(d.cancelPromptGrace())
 		defer timer.Stop()
 		select {
 		case <-done:

@@ -614,6 +614,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			cleanupNewScoped()
 			return "", "", needsRetiredSweep, "", "", fmt.Errorf("new session (%s): %w", adapter, err)
 		}
+		slot.locked = false
 		sid = resp.SessionId
 		sessionOpts = resp.ConfigOptions
 		sessionModes = resp.Modes
@@ -1195,7 +1196,7 @@ func (r *Runner) closeSessionSafelyForExpected(ctx context.Context, wbSessionID 
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
-	if slot.inFlightPrompt {
+	if slot.inFlightPrompt || slot.drainingDone != nil {
 		return false, nil
 	}
 	if expectedDrv != nil && slot.driver != expectedDrv {

@@ -46,6 +46,8 @@ type Config struct {
 	Driver                      AcpAdapterDriver
 	Drivers                     map[protocol.Adapter]AcpAdapterDriver
 	ConfigApplyTimeout          time.Duration
+	CancelSyncWait              time.Duration
+	CancelDrainTimeout          time.Duration
 	ChunkCoalesceWindow         time.Duration
 	DefaultSwarmIdleTimeout     time.Duration
 	DeliveryRetryInterval       time.Duration
@@ -81,6 +83,8 @@ type sessionSlot struct {
 	inFlightPrompt       bool
 	promptOwnerAttemptID string
 	lastOwnerAttemptID   string
+	drainingDone         chan struct{}
+	drainingSID          acp.SessionId
 	delegateToken        string
 	orbitMCPAttached     bool
 	orbitMCPServerName   string
@@ -132,6 +136,7 @@ type attemptContext struct {
 	commandsMu               sync.Mutex
 	liveCommandsSeen         bool
 	promptDoneCh             chan struct{}
+	promptErr                error
 	cancelRequested          bool
 	promptGraceExpired       bool
 	cancelIsolation          sync.Once
@@ -178,26 +183,66 @@ func (att *attemptContext) cloneTokenUsage() *protocol.TokenUsage {
 	return &usage
 }
 
+// normalizePromptUsage converts an ACP Usage report to non-overlapping uncached TokenUsage counters.
+// Adapters differ on whether InputTokens already excludes cache read/write tokens; when TotalTokens
+// is reported and cache tokens are present, subtract cache tokens only when the total confirms overlap.
+func normalizePromptUsage(u *acp.Usage) protocol.TokenUsage {
+	if u == nil {
+		return protocol.TokenUsage{}
+	}
+	clamp := func(v int64) int64 {
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	in := clamp(u.InputTokens)
+	out := clamp(u.OutputTokens)
+	tot := clamp(u.TotalTokens)
+	var cr, cw, th int64
+	if u.CachedReadTokens != nil {
+		cr = clamp(*u.CachedReadTokens)
+	}
+	if u.CachedWriteTokens != nil {
+		cw = clamp(*u.CachedWriteTokens)
+	}
+	if u.ThoughtTokens != nil {
+		th = clamp(*u.ThoughtTokens)
+	}
+	if tot > 0 && (cr > 0 || cw > 0) {
+		switch {
+		case in < cr || in+cr+cw+out == tot || in+cr+cw+out+th == tot:
+			// InputTokens already excludes cache tokens.
+		case in >= cr+cw && (in+out == tot || in+out+th == tot):
+			in -= cr + cw
+		case cr > 0 && in >= cr && (in+cw+out == tot || in+cw+out+th == tot):
+			in -= cr
+		}
+	}
+	return protocol.TokenUsage{
+		Input:       in,
+		Output:      out,
+		CachedRead:  cr,
+		CachedWrite: cw,
+		Thought:     th,
+	}
+}
+
 func (r *Runner) recordPromptUsage(att *attemptContext, u *acp.Usage) {
 	if u == nil {
 		return
 	}
+	norm := normalizePromptUsage(u)
 	att.mu.Lock()
 	if att.tokenUsage == nil {
 		att.tokenUsage = &protocol.TokenUsage{}
 	}
 	total := att.tokenUsage
-	total.Input += u.InputTokens
-	total.Output += u.OutputTokens
-	if u.CachedReadTokens != nil {
-		total.CachedRead += *u.CachedReadTokens
-	}
-	if u.CachedWriteTokens != nil {
-		total.CachedWrite += *u.CachedWriteTokens
-	}
-	if u.ThoughtTokens != nil {
-		total.Thought += *u.ThoughtTokens
-	}
+	total.Input += norm.Input
+	total.Output += norm.Output
+	total.CachedRead += norm.CachedRead
+	total.CachedWrite += norm.CachedWrite
+	total.Thought += norm.Thought
 	snapshot := *total
 	att.mu.Unlock()
 	if err := r.outbox.updatePendingUsage(context.Background(), att.dispatch.AttemptID, &snapshot); err != nil {
@@ -254,6 +299,7 @@ type Runner struct {
 	slotMeta          map[string]liveSlotMeta
 	attempts          map[string]*attemptContext
 	sessionOwner      map[acp.SessionId]string
+	drainingSIDs      map[acp.SessionId]bool
 	usageBySession    map[acp.SessionId]int64
 	pendingCommands   map[acp.SessionId][]acp.AvailableCommand
 	delegateTokens    map[string]*delegateTokenEntry
@@ -348,6 +394,24 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 	if cfg.ConfigApplyTimeout <= 0 {
 		cfg.ConfigApplyTimeout = 10 * time.Second
 	}
+	const (
+		defaultCancelSyncWait     = 1200 * time.Millisecond
+		defaultCancelDrainTimeout = 12 * time.Second
+	)
+	if cfg.CancelDrainTimeout <= 0 {
+		cfg.CancelDrainTimeout = defaultCancelDrainTimeout
+	}
+	if cfg.CancelSyncWait <= 0 {
+		cfg.CancelSyncWait = defaultCancelSyncWait
+	}
+	if cfg.CancelSyncWait > cfg.CancelDrainTimeout {
+		cfg.CancelSyncWait = cfg.CancelDrainTimeout
+	}
+	for _, drv := range drivers {
+		if agyDrv, ok := drv.(*AgyAcpDriver); ok {
+			agyDrv.SetCancelDrainTimeout(cfg.CancelDrainTimeout)
+		}
+	}
 	if cfg.ChunkCoalesceWindow <= 0 {
 		cfg.ChunkCoalesceWindow = 60 * time.Millisecond
 	}
@@ -418,6 +482,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		slotMeta:               map[string]liveSlotMeta{},
 		attempts:               map[string]*attemptContext{},
 		sessionOwner:           map[acp.SessionId]string{},
+		drainingSIDs:           map[acp.SessionId]bool{},
 		usageBySession:         map[acp.SessionId]int64{},
 		pendingCommands:        map[acp.SessionId][]acp.AvailableCommand{},
 		delegateTokens:         map[string]*delegateTokenEntry{},

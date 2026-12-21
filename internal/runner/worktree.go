@@ -132,11 +132,14 @@ func prepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 
 	if _, err := os.Stat(absWorktree); err == nil {
 		frozen := continuesWorktree(dispatch, absWorktree) && dispatch.InputDelivery != nil && !dispatch.InputDelivery.AllowWorktreeDrift
-		err := validateExistingWorktree(ctx, absWorktree, gitSource, baseSHA, dispatch)
+		wtHEAD, err := validateExistingWorktree(ctx, absWorktree, gitSource, baseSHA, dispatch)
 		if err != nil && !(frozen && errors.Is(err, errWorktreeSHAMismatch)) {
 			return "", "", err
 		}
 		if !frozen {
+			if continuesWorktree(dispatch, absWorktree) && shouldRebaseUnpinnedBase(ctx, absWorktree, gitSource, baseSHA, wtHEAD, dispatch) {
+				baseSHA = wtHEAD
+			}
 			return absWorktree, baseSHA, nil
 		}
 		if err == nil {
@@ -224,27 +227,27 @@ func continuesWorktree(dispatch protocol.AttemptDispatchFrame, path string) bool
 
 var errWorktreeSHAMismatch = errors.New("ERR_WORKTREE_SHA_MISMATCH")
 
-func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseSHA string, dispatch protocol.AttemptDispatchFrame) error {
+func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseSHA string, dispatch protocol.AttemptDispatchFrame) (string, error) {
 	top, err := runGitCmdTrim(ctx, absWorktree, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return fmt.Errorf("ERR_WORKTREE_INVALID: existing path %s is not a valid git worktree: %w", absWorktree, err)
+		return "", fmt.Errorf("ERR_WORKTREE_INVALID: existing path %s is not a valid git worktree: %w", absWorktree, err)
 	}
 	if canonicalPath(top) != canonicalPath(absWorktree) {
-		return fmt.Errorf("ERR_WORKTREE_TOPLEVEL_MISMATCH: path %s belongs to parent repo %s", absWorktree, top)
+		return "", fmt.Errorf("ERR_WORKTREE_TOPLEVEL_MISMATCH: path %s belongs to parent repo %s", absWorktree, top)
 	}
 
 	wtCommonRaw, err := runGitCmdTrim(ctx, absWorktree, "rev-parse", "--git-common-dir")
 	if err != nil {
-		return fmt.Errorf("ERR_WORKTREE_COMMON_DIR: %w", err)
+		return "", fmt.Errorf("ERR_WORKTREE_COMMON_DIR: %w", err)
 	}
 	srcCommonRaw, err := runGitCmdTrim(ctx, gitSource, "rev-parse", "--git-common-dir")
 	if err != nil {
-		return fmt.Errorf("ERR_SOURCE_COMMON_DIR: %w", err)
+		return "", fmt.Errorf("ERR_SOURCE_COMMON_DIR: %w", err)
 	}
 	wtCommon := resolveGitPath(absWorktree, wtCommonRaw)
 	srcCommon := resolveGitPath(gitSource, srcCommonRaw)
 	if wtCommon != srcCommon {
-		return fmt.Errorf("ERR_WORKTREE_REPO_MISMATCH: worktree %s common dir %s != expected repo %s", absWorktree, wtCommon, srcCommon)
+		return "", fmt.Errorf("ERR_WORKTREE_REPO_MISMATCH: worktree %s common dir %s != expected repo %s", absWorktree, wtCommon, srcCommon)
 	}
 
 	// If both worktree and dispatch carry an origin URL / repoIdentity, ensure no conflict
@@ -254,54 +257,80 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 		if srcOrigin, err := runGitCmdTrim(ctx, gitSource, "remote", "get-url", "origin"); err == nil && srcOrigin != "" {
 			normSrc := canonicalRepoIdentity(srcOrigin)
 			if normWT != normSrc {
-				return fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: origin %q != source %q", normWT, normSrc)
+				return "", fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: origin %q != source %q", normWT, normSrc)
 			}
 		}
 		if wantID := strings.TrimSpace(dispatch.RepoIdentity); wantID != "" {
 			normWant := canonicalRepoIdentity(wantID)
 			if normWT != normWant && !strings.HasSuffix(normWT, "/"+normWant) && !strings.HasSuffix(normWant, "/"+normWT) {
-				return fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: worktree origin %q != project repoIdentity %q", normWT, normWant)
+				return "", fmt.Errorf("ERR_WORKTREE_IDENTITY_MISMATCH: worktree origin %q != project repoIdentity %q", normWT, normWant)
 			}
 		}
 	}
 
 	wtHEAD, err := runGitCmdTrim(ctx, absWorktree, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
-		return fmt.Errorf("ERR_WORKTREE_HEAD_INVALID: %w", err)
+		return "", fmt.Errorf("ERR_WORKTREE_HEAD_INVALID: %w", err)
 	}
 
 	worktreeContinuation := continuesWorktree(dispatch, absWorktree)
+	allowDrift := dispatch.InputDelivery == nil || dispatch.InputDelivery.AllowWorktreeDrift
 	headMatches := wtHEAD == baseSHA
 	if !headMatches && worktreeContinuation && baseSHA != "" {
-		headMatches = isCommitAncestor(ctx, gitSource, baseSHA, wtHEAD)
+		isDescendant := isCommitAncestor(ctx, gitSource, baseSHA, wtHEAD)
+		isAncestor := isCommitAncestor(ctx, gitSource, wtHEAD, baseSHA)
+		headMatches = isDescendant
 		if !headMatches && dispatch.InputDelivery != nil {
-			headMatches = isCommitAncestor(ctx, gitSource, wtHEAD, baseSHA)
-			// A synthetic checkpoint can leave local HEAD on a parallel line.
-			// Only the Hub's known baselines authorize that continuation.
-			if !headMatches && dispatch.InputDelivery.AllowWorktreeDrift {
-				for _, baseline := range []string{dispatch.BaseSHA, dispatch.InputDelivery.ReviewBaseSHA} {
-					if gitops.IsObjectID(baseline) && isCommitAncestor(ctx, gitSource, baseline, wtHEAD) {
-						headMatches = true
-						break
-					}
-				}
-			}
+			headMatches = isAncestor
+		}
+		// On unpinned continuations, accept user-initiated local history edits (amend, reset, branch switch).
+		// Keep strict mismatch when InputDelivery is nil and the source branch merely advanced past wtHEAD.
+		if !headMatches && allowDrift && (dispatch.InputDelivery != nil || !isAncestor) {
+			headMatches = true
 		}
 	}
 	if !headMatches {
-		return fmt.Errorf("%w: existing worktree %s HEAD=%s does not match expected base=%s", errWorktreeSHAMismatch, absWorktree, wtHEAD, baseSHA)
+		return wtHEAD, fmt.Errorf("%w: existing worktree %s HEAD=%s does not match expected base=%s", errWorktreeSHAMismatch, absWorktree, wtHEAD, baseSHA)
 	}
 
 	if !worktreeContinuation {
 		statusOut, err := runGitCmdTrim(ctx, absWorktree, "status", "--porcelain")
 		if err != nil {
-			return fmt.Errorf("ERR_WORKTREE_STATUS: %w", err)
+			return wtHEAD, fmt.Errorf("ERR_WORKTREE_STATUS: %w", err)
 		}
 		if statusOut != "" {
-			return fmt.Errorf("ERR_WORKTREE_DIRTY: existing worktree %s has uncommitted modifications for a fresh attempt", absWorktree)
+			return wtHEAD, fmt.Errorf("ERR_WORKTREE_DIRTY: existing worktree %s has uncommitted modifications for a fresh attempt", absWorktree)
 		}
 	}
-	return nil
+	return wtHEAD, nil
+}
+
+func commitObjectExists(ctx context.Context, dir, sha string) bool {
+	_, err := runGitCmdTrim(ctx, dir, "rev-parse", "--verify", sha+"^{commit}")
+	return err == nil
+}
+
+// shouldRebaseUnpinnedBase returns true only when an unpinned continuing worktree moved to a
+// divergent commit history (e.g. terminal commit --amend or branch switch) unrelated to baseSHA
+// or any verified ReviewBaseSHA, while preserving synthetic checkpoint baselines (wtHEAD -> baseSHA).
+func shouldRebaseUnpinnedBase(ctx context.Context, absWorktree, gitSource, baseSHA, wtHEAD string, dispatch protocol.AttemptDispatchFrame) bool {
+	if wtHEAD == "" || baseSHA == "" || wtHEAD == baseSHA {
+		return false
+	}
+	if !commitObjectExists(ctx, absWorktree, baseSHA) {
+		return true
+	}
+	if isCommitAncestor(ctx, gitSource, baseSHA, wtHEAD) || isCommitAncestor(ctx, gitSource, wtHEAD, baseSHA) {
+		return false
+	}
+	if dispatch.InputDelivery != nil {
+		for _, baseline := range []string{dispatch.BaseSHA, dispatch.InputDelivery.ReviewBaseSHA} {
+			if gitops.IsObjectID(baseline) && isCommitAncestor(ctx, gitSource, baseline, wtHEAD) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isCommitAncestor(ctx context.Context, dir, ancestor, descendant string) bool {

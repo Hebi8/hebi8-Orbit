@@ -255,3 +255,44 @@ func TestOutboxUpgradePreservesUnackedTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFinalizeAttemptCleansMemoryWhenOutboxAlreadyTerminal(t *testing.T) {
+	ctx := t.Context()
+	r := newDeliveryRunner(t, &stubAdapterDriver{}, "")
+	att := &attemptContext{
+		dispatch:          protocol.AttemptDispatchFrame{AttemptID: "att_won", LeaseToken: "lease_won", Adapter: protocol.AdapterAgy},
+		providerSessionID: "sid_won",
+		state:             protocol.AttemptRunning,
+		heldResources:     []string{"gpu0"},
+	}
+	r.mu.Lock()
+	r.attempts[att.dispatch.AttemptID] = att
+	r.sessionOwner[att.providerSessionID] = att.dispatch.AttemptID
+	r.resourceLocks["gpu0"] = att.dispatch.AttemptID
+	r.mu.Unlock()
+
+	if err := r.outbox.SavePendingDelivery(ctx, PendingDelivery{DeliveryID: "dlv_won", AttemptID: "att_won", LeaseToken: "lease_won", IsFinal: true}); err != nil {
+		t.Fatal(err)
+	}
+	ok, finalOK, err := r.outbox.EmitPendingDeliveryAtomically(ctx, "dlv_won", "att_won", "lease_won", "evt_dlv", map[string]any{"deliveryId": "dlv_won"}, true, "evt_fin", map[string]any{"state": "succeeded"})
+	if err != nil || !ok || !finalOK {
+		t.Fatalf("atomic emit failed: ok=%v finalOK=%v err=%v", ok, finalOK, err)
+	}
+
+	if err := r.finalizeAttempt(att, protocol.AttemptCancelled, map[string]any{"state": "cancelled"}); err != nil {
+		t.Fatalf("finalizeAttempt returned error: %v", err)
+	}
+	att.mu.Lock()
+	finalized, finalizing, st := att.finalized, att.finalizing, att.state
+	att.mu.Unlock()
+	if !finalized || finalizing || st != protocol.AttemptSucceeded {
+		t.Fatalf("expected finalized=true finalizing=false state=succeeded, got finalized=%v finalizing=%v state=%s", finalized, finalizing, st)
+	}
+	r.mu.Lock()
+	_, stillOwnsSession := r.sessionOwner["sid_won"]
+	_, stillHoldsRes := r.resourceLocks["gpu0"]
+	r.mu.Unlock()
+	if stillOwnsSession || stillHoldsRes {
+		t.Fatalf("expected ownership and resources released, sessionOwner=%v resourceLock=%v", stillOwnsSession, stillHoldsRes)
+	}
+}

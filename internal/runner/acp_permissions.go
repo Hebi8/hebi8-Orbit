@@ -18,8 +18,13 @@ import (
 // Never unbinds when Prompt() returns so unsolicited Swarm tail frames keep attributing to the owning Attempt.
 func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotification) error {
 	r.mu.Lock()
+	draining := r.drainingSIDs[note.SessionId]
 	attemptID := r.sessionOwner[note.SessionId]
 	att := r.attempts[attemptID]
+	if draining {
+		r.mu.Unlock()
+		return nil
+	}
 	if att == nil {
 		if note.Update.AvailableCommandsUpdate != nil {
 			if r.pendingCommands == nil {

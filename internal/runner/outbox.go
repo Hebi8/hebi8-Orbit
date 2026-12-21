@@ -234,6 +234,16 @@ func readCursorTx(ctx context.Context, tx *sql.Tx, attemptID string) (int64, pro
 	return next, terminal, err
 }
 
+// TerminalState returns the committed terminal state recorded for attemptID in attempt_cursors, if any.
+func (o *LocalOutbox) TerminalState(ctx context.Context, attemptID string) (protocol.AttemptState, error) {
+	var terminal protocol.AttemptState
+	err := o.db.QueryRowContext(ctx, `SELECT terminal_state FROM attempt_cursors WHERE attempt_id = ?`, attemptID).Scan(&terminal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return terminal, err
+}
+
 func writeCursorTx(ctx context.Context, tx *sql.Tx, attemptID, leaseToken string, next, now int64, terminal protocol.AttemptState) error {
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO attempt_cursors (attempt_id, lease_token, next_seq, updated_at, terminal_state)

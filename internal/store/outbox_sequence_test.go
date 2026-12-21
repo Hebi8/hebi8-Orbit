@@ -177,3 +177,118 @@ func TestStore_OutboxGapAndLateHistoryIsolation(t *testing.T) {
 		t.Fatalf("late arrival corrupted att_2 annotation: status=%s triggered_attempt_id=%s", annStatus, trigAtt)
 	}
 }
+
+func TestStore_LateCancelUsageAndConditionalSessionLock(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	setupRealMirror(t, s, "proj-a")
+
+	created, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "proj-a",
+		Goal:          "late cancel backfill",
+		MachineID:     "mac-node",
+		Adapter:       protocol.AdapterAgy,
+		CreateAttempt: true,
+		LeaseTTLMs:    45000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	att := created.Attempt
+
+	// Move attempt to running with old provider session id, then cancel it.
+	if _, err := s.IngestOutboxBatch(ctx, "mac-node", "run_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  att.AttemptID,
+		LeaseToken: att.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "ev_run", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": "running", "providerSessionId": "old-sid"}},
+			{OutboxSeq: 2, EventID: "ev_cancel", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": "cancelled", "sessionLocked": false}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Late usage event backfills attempts.token_usage_json without altering state.
+	usage := protocol.TokenUsage{Input: 42, Output: 8, CachedRead: 100}
+	if _, err := s.IngestOutboxBatch(ctx, "mac-node", "run_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  att.AttemptID,
+		LeaseToken: att.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 3, EventID: "evt_cancel_usage_" + att.AttemptID, FrameType: protocol.OutboxFrameEvents, Payload: map[string]any{
+				"kind":       string(protocol.EventAttemptStateChanged),
+				"visibility": string(protocol.VisibilityAudit),
+				"actorKind":  string(protocol.ActorSystem),
+				"actorId":    "runner",
+				"payload": map[string]any{
+					"tokenUsage":        usage,
+					"providerSessionId": "old-sid",
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotAtt, err := s.GetAttemptRecord(ctx, att.AttemptID)
+	if err != nil || gotAtt.State != protocol.AttemptCancelled || gotAtt.TokenUsage == nil || *gotAtt.TokenUsage != usage {
+		t.Fatalf("unexpected attempt after late usage: state=%s usage=%+v err=%v", gotAtt.State, gotAtt.TokenUsage, err)
+	}
+
+	// Simulate a newer provider session already bound to the same wb_session_id.
+	if _, err := s.WriteDB().ExecContext(ctx, `UPDATE agent_sessions SET provider_session_id = 'new-sid', locked = 0, runtime_state = 'live' WHERE wb_session_id = ?`, att.WBSessionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Late lock targeting old-sid MUST NOT clobber new-sid.
+	if _, err := s.IngestOutboxBatch(ctx, "mac-node", "run_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  att.AttemptID,
+		LeaseToken: att.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 4, EventID: "evt_cancel_lock_" + att.AttemptID, FrameType: protocol.OutboxFrameEvents, Payload: map[string]any{
+				"kind":       string(protocol.EventAttemptStateChanged),
+				"visibility": string(protocol.VisibilityAudit),
+				"actorKind":  string(protocol.ActorSystem),
+				"actorId":    "runner",
+				"payload": map[string]any{
+					"sessionLocked":     true,
+					"providerSessionId": "old-sid",
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var locked int
+	var runtimeState, provSID string
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT locked, runtime_state, provider_session_id FROM agent_sessions WHERE wb_session_id = ?`, att.WBSessionID).Scan(&locked, &runtimeState, &provSID); err != nil {
+		t.Fatal(err)
+	}
+	if locked != 0 || runtimeState != "live" || provSID != "new-sid" {
+		t.Fatalf("late lock clobbered newer session: locked=%d state=%s sid=%q", locked, runtimeState, provSID)
+	}
+
+	// Late lock matching the current provider_session_id MUST lock it.
+	if _, err := s.IngestOutboxBatch(ctx, "mac-node", "run_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  att.AttemptID,
+		LeaseToken: att.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 5, EventID: "evt_cancel_lock_match", FrameType: protocol.OutboxFrameEvents, Payload: map[string]any{
+				"kind":       string(protocol.EventAttemptStateChanged),
+				"visibility": string(protocol.VisibilityAudit),
+				"actorKind":  string(protocol.ActorSystem),
+				"actorId":    "runner",
+				"payload": map[string]any{
+					"sessionLocked":     true,
+					"providerSessionId": "new-sid",
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT locked, runtime_state FROM agent_sessions WHERE wb_session_id = ?`, att.WBSessionID).Scan(&locked, &runtimeState); err != nil {
+		t.Fatal(err)
+	}
+	if locked != 1 || runtimeState != "dead" {
+		t.Fatalf("expected matching session locked dead, got locked=%d state=%s", locked, runtimeState)
+	}
+}

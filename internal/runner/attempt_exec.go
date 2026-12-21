@@ -63,7 +63,10 @@ func (r *Runner) HandleDispatch(dispatch protocol.AttemptDispatchFrame) {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		defer close(att.doneCh)
+		defer func() {
+			close(att.doneCh)
+			r.pruneFinalizedAttemptIfDrained(context.Background(), dispatch.AttemptID)
+		}()
 		r.executeAttempt(actx, att)
 	}()
 }
@@ -73,6 +76,7 @@ func (att *attemptContext) finishPromptLocked(err error) {
 	if errors.Is(err, errPromptCancelGraceExpired) {
 		att.promptGraceExpired = true
 	}
+	att.promptErr = err
 	att.inFlightPrompts--
 	att.promptReturned = att.inFlightPrompts == 0
 	close(att.promptDoneCh)
@@ -226,8 +230,28 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		return
 	}
 	slot := r.getOrCreateSessionSlot(wbSessionID)
-
-	slot.mu.Lock()
+	for {
+		slot.mu.Lock()
+		drainingDone := slot.drainingDone
+		if drainingDone == nil {
+			break
+		}
+		slot.mu.Unlock()
+		select {
+		case <-drainingDone:
+		case <-ctx.Done():
+			r.releaseWorkerReservation(att)
+			if r.abortIfLeaseExpiredBeforeStart(att) {
+				return
+			}
+			r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
+				"state":       string(protocol.AttemptCancelled),
+				"errorCode":   "CANCELLED",
+				"errorDetail": "cancelled while waiting for previous session drain",
+			})
+			return
+		}
+	}
 	if r.checkAndMarkLeaseLost(att) {
 		slot.mu.Unlock()
 		r.releaseWorkerReservation(att)
@@ -267,6 +291,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 	slot.providerSessionID = sid
 	slot.cwd = worktreePath
+	slot.locked = false
 	slot.runtimeState = protocol.SessionLive
 	slot.inFlightPrompt = true
 	slot.promptOwnerAttemptID = dispatch.AttemptID
@@ -373,6 +398,13 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		var snapshotErr error
 		if autoDeliver && continuesWorktree(dispatch, worktreePath) {
 			preTurn, snapshotErr = snapshotWorktree(ctx, worktreePath)
+			frozen := dispatch.InputDelivery != nil && !dispatch.InputDelivery.AllowWorktreeDrift
+			if !frozen && snapshotErr == nil && shouldRebaseUnpinnedBase(ctx, worktreePath, worktreePath, baseSHA, preTurn.head, dispatch) {
+				baseSHA = preTurn.head
+				att.mu.Lock()
+				att.baseSHA = preTurn.head
+				att.mu.Unlock()
+			}
 		}
 		snap := r.snapshotHubClockSync()
 		now := time.Now()
@@ -406,6 +438,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 				})
 			}
 			return
+		}
+		if agyDrv, ok := drv.(*AgyAcpDriver); ok {
+			agyDrv.SetCancelDrainTimeout(r.cfg.CancelDrainTimeout)
 		}
 		promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
 		r.recordPromptUsage(att, promptResp.Usage)
@@ -875,6 +910,20 @@ func (r *Runner) HandleCancel(frame protocol.AttemptCancelFrame) {
 	})
 }
 
+func isBenignCancelPromptErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, errPromptCancelGraceExpired) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "cancel") || strings.Contains(msg, "abort")
+}
+
 // Stop new work before sending session/cancel. Keep ownership until the prompt
 // has returned its usage or the unsettled session has been isolated.
 func (r *Runner) stopAndFinalizeAttempt(att *attemptContext, state protocol.AttemptState, payload map[string]any) {
@@ -921,27 +970,129 @@ func (r *Runner) stopAndFinalizeAttempt(att *attemptContext, state protocol.Atte
 		}
 	}
 
-	// B2: Wait briefly for an in-flight Prompt() to wind down cleanly before releasing session ownership.
+	// Wait synchronously up to CancelSyncWait for an in-flight Prompt() to wind down cleanly.
 	if sid != "" && hasInFlight {
+		syncWait := r.cfg.CancelSyncWait
+		if syncWait <= 0 {
+			syncWait = 1200 * time.Millisecond
+		}
 		select {
 		case <-promptDone:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(syncWait):
 		}
 	}
 
 	att.mu.Lock()
-	stillRunning := sid != "" && ((att.promptSent && (att.inFlightPrompts > 0 || !att.promptReturned)) || att.promptGraceExpired)
+	stillRunning := sid != "" && (att.promptSent && (att.inFlightPrompts > 0 || !att.promptReturned))
+	graceExpired := att.promptGraceExpired
+	promptErrAfterWait := att.promptErr
 	att.mu.Unlock()
 
-	sessionLocked := false
-	if stillRunning || att.tracker.HasActiveWorkers() {
-		// Old prompt hasn't returned or swarm workers are still active -> isolate & close old SID!
+	hasActiveWorkers := att.tracker.HasActiveWorkers()
+	if graceExpired || hasActiveWorkers || (sid != "" && !stillRunning && !isBenignCancelPromptErr(promptErrAfterWait)) {
 		att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
-		sessionLocked = true
+		payload["sessionLocked"] = true
+		r.finalizeAttemptDurable(att, state, payload)
+		return
 	}
 
-	payload["sessionLocked"] = sessionLocked
+	if !stillRunning {
+		payload["sessionLocked"] = false
+		r.finalizeAttemptDurable(att, state, payload)
+		return
+	}
+
+	// Background drain path: Prompt() is still winding down after CancelSyncWait.
+	// Unlock UI & task state without killing the warm ACP session.
+	drainingDone := make(chan struct{})
+	if slot != nil {
+		slot.mu.Lock()
+		slot.drainingDone = drainingDone
+		slot.drainingSID = sid
+		slot.mu.Unlock()
+	}
+	r.mu.Lock()
+	if r.drainingSIDs == nil {
+		r.drainingSIDs = map[acp.SessionId]bool{}
+	}
+	r.drainingSIDs[sid] = true
+	r.mu.Unlock()
+
+	payload["sessionLocked"] = false
 	r.finalizeAttemptDurable(att, state, payload)
+
+	attemptID := att.dispatch.AttemptID
+	leaseToken := att.dispatch.LeaseToken
+	runDone := context.Background().Done()
+	if r.runCtx != nil {
+		runDone = r.runCtx.Done()
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		finishDrain := func() {
+			if slot != nil {
+				slot.mu.Lock()
+				if slot.drainingDone == drainingDone {
+					slot.drainingDone = nil
+					slot.drainingSID = ""
+				}
+				slot.mu.Unlock()
+			}
+			r.mu.Lock()
+			delete(r.drainingSIDs, sid)
+			r.mu.Unlock()
+			close(drainingDone)
+		}
+
+		select {
+		case <-promptDone:
+		case <-runDone:
+			select {
+			case <-promptDone:
+			default:
+				finishDrain()
+				return
+			}
+		}
+
+		att.mu.Lock()
+		expired := att.promptGraceExpired
+		pErr := att.promptErr
+		att.mu.Unlock()
+		broken := expired || att.tracker.HasActiveWorkers() || (pErr != nil && !isBenignCancelPromptErr(pErr))
+		if broken {
+			att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
+			finishDrain()
+			lockPayload := map[string]any{
+				"sessionLocked":     true,
+				"providerSessionId": string(sid),
+			}
+			if usage := att.cloneTokenUsage(); usage != nil {
+				lockPayload["tokenUsage"] = usage
+			}
+			r.enqueueLateCancelEventDurable(attemptID, leaseToken, "evt_cancel_lock_"+attemptID, lockPayload)
+			r.pruneFinalizedAttemptIfDrained(context.Background(), attemptID)
+			return
+		}
+
+		if slot != nil {
+			slot.mu.Lock()
+			if slot.providerSessionID == sid && !slot.locked && slot.runtimeState == protocol.SessionLive {
+				slot.lastActivityAt = time.Now()
+			}
+			r.syncSlotMetaLocked(slot)
+			slot.mu.Unlock()
+		}
+		finishDrain()
+		if usage := att.cloneTokenUsage(); usage != nil {
+			r.enqueueLateCancelEventDurable(attemptID, leaseToken, "evt_cancel_usage_"+attemptID, map[string]any{
+				"tokenUsage":        usage,
+				"providerSessionId": string(sid),
+			})
+		}
+		r.pruneFinalizedAttemptIfDrained(context.Background(), attemptID)
+	}()
 }
 
 func (r *Runner) tryAcquireResources(ctx context.Context, att *attemptContext, required []string) (bool, string) {
@@ -1086,9 +1237,17 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 		return err
 	}
 	if item.OutboxSeq == 0 {
-		att.mu.Lock()
-		att.finalizing = false
-		att.mu.Unlock()
+		committed, tErr := r.outbox.TerminalState(context.Background(), attemptID)
+		if tErr != nil || committed == "" {
+			att.mu.Lock()
+			att.finalizing = false
+			att.mu.Unlock()
+			if tErr != nil {
+				return tErr
+			}
+			return errors.New("outbox terminal state missing after suppressed state frame")
+		}
+		r.completeInMemoryFinalize(att, committed)
 		return nil
 	}
 
@@ -1445,5 +1604,29 @@ func (r *Runner) pruneFinalizedAttemptIfDrained(ctx context.Context, attemptID s
 		}
 		r.mu.Unlock()
 		r.outboxTracker.dropAttempt(attemptID)
+	}
+}
+
+func (r *Runner) enqueueLateCancelEventDurable(attemptID, leaseToken, eventID string, subPayload map[string]any) {
+	framePayload := map[string]any{
+		"kind":       string(protocol.EventAttemptStateChanged),
+		"visibility": string(protocol.VisibilityAudit),
+		"actorKind":  string(protocol.ActorSystem),
+		"actorId":    "runner",
+		"payload":    subPayload,
+	}
+	backoff := 50 * time.Millisecond
+	for i := 0; i < 6; i++ {
+		if _, _, err := r.outbox.EnqueueIdempotent(context.Background(), attemptID, leaseToken, eventID, protocol.OutboxFrameEvents, framePayload); err == nil {
+			r.wakeOutboxPump()
+			return
+		}
+		if r.runCtx != nil && r.runCtx.Err() != nil {
+			return
+		}
+		time.Sleep(backoff)
+		if backoff < 250*time.Millisecond {
+			backoff *= 2
+		}
 	}
 }

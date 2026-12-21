@@ -182,12 +182,20 @@ func TestWorktreeFrozenReviewSwitchesDivergentCheckpoints(t *testing.T) {
 		t.Fatalf("divergent review: path=%s sha=%s err=%v", got, sha, err)
 	}
 	frame.InputDelivery = &protocol.InputDeliveryRef{HeadSHA: c, AllowWorktreeDrift: true}
-	if _, _, err := PrepareWorktree(ctx, frame, t.TempDir()); err == nil || !strings.Contains(err.Error(), "ERR_WORKTREE_SHA_MISMATCH") {
-		t.Fatalf("accepted arbitrary sibling: %v", err)
+	got, sha, err = PrepareWorktree(ctx, frame, t.TempDir())
+	if err != nil || got != wt || sha != d1 {
+		t.Fatalf("unpinned local rewrite: path=%s sha=%s want=%s err=%v", got, sha, d1, err)
+	}
+	// Editing a file after accepting the rewritten HEAD produces a valid checkpoint diff against effective baseSHA.
+	if err := os.WriteFile(filepath.Join(wt, "drift.txt"), []byte("user edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pkg, err := gitops.PackageCheckpoint(ctx, gitops.PackageOptions{RepoDir: wt, DeliveryID: "dlv_drift", ReviewBaseSHA: sha}); err != nil || pkg.HeadSHA == "" {
+		t.Fatalf("PackageCheckpoint after drift failed: %+v err=%v", pkg, err)
 	}
 	frame.InputDelivery.ReviewBaseSHA = base
-	if got, _, err := PrepareWorktree(ctx, frame, t.TempDir()); err != nil || got != wt {
-		t.Fatalf("verified baseline: %s %v", got, err)
+	if got, sha, err := PrepareWorktree(ctx, frame, t.TempDir()); err != nil || got != wt || sha != c {
+		t.Fatalf("verified baseline preserves checkpoint sha: %s sha=%s want=%s %v", got, sha, c, err)
 	}
 }
 

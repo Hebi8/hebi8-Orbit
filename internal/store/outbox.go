@@ -331,6 +331,26 @@ func applyLateHistoryItemTx(
 					subActorKind = protocol.ActorAgent
 				}
 			}
+			if rawUsage, ok := subPayload["tokenUsage"]; ok && rawUsage != nil {
+				var usage *protocol.TokenUsage
+				if b, mErr := json.Marshal(rawUsage); mErr == nil && json.Unmarshal(b, &usage) == nil && usage != nil {
+					if _, uErr := tx.ExecContext(ctx, `
+						UPDATE attempts SET token_usage_json = ? WHERE attempt_id = ?
+					`, string(b), att.AttemptID); uErr != nil {
+						return uErr
+					}
+				}
+			}
+			if boolField(subPayload, "sessionLocked") && att.WBSessionID != "" {
+				lockedProvSID := stringField(subPayload, "providerSessionId")
+				if _, uErr := tx.ExecContext(ctx, `
+					UPDATE agent_sessions
+					SET locked = 1, runtime_state = 'dead', last_activity_at = MAX(last_activity_at, ?)
+					WHERE wb_session_id = ? AND (? = '' OR provider_session_id = ? OR COALESCE(provider_session_id, '') = '')
+				`, ts, att.WBSessionID, lockedProvSID, lockedProvSID); uErr != nil {
+					return uErr
+				}
+			}
 			ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 				EventID:    subID,
 				StreamID:   "attempt:" + att.AttemptID,
@@ -942,12 +962,15 @@ func applyStateFrameTx(
 			        ELSE provider_session_id END,
 			    cwd = COALESCE(NULLIF(?, ''), cwd),
 			    runtime_state = ?,
-			    locked = CASE WHEN ? = 1 THEN 1 ELSE locked END,
+			    locked = CASE
+			        WHEN ? = 1 THEN 1
+			        WHEN ? != '' AND ? != COALESCE(provider_session_id, '') THEN 0
+			        ELSE locked END,
 			    last_synced_attempt_no = CASE WHEN ? = 1 THEN MAX(last_synced_attempt_no, ?) ELSE last_synced_attempt_no END,
 			    last_synced_decision_seq = CASE WHEN ? = 1 THEN MAX(last_synced_decision_seq, ?) ELSE last_synced_decision_seq END,
 			    last_activity_at = ?
 			WHERE wb_session_id = ?
-		`, provSID, provSID, worktree, worktree, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
+		`, provSID, provSID, worktree, worktree, worktree, string(sessState), lockInt, provSID, provSID, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}
