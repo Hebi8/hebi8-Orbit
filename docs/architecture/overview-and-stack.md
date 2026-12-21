@@ -155,7 +155,7 @@ hebi8-Orbit/
 │   └── gen-ts/                     # Go 协议类型 -> web/src/generated/protocol.ts 代码生成器
 ├── internal/
 │   ├── protocol/                   # 唯一状态机枚举、DTO、WS/API 帧与配置定义（go generate 入口）
-│   ├── store/                      # ncruces/go-sqlite3 WAL、schema 迁移、tasks/children/bus/hebi8/v3_projects/onboarding/outbox/queue/approvals
+│   ├── store/                      # ncruces/go-sqlite3 WAL、schema 迁移、tasks/attempts/children/bus/hebi8/project_composition/onboarding/outbox/pending_inputs/rollover/continuity/approvals
 │   ├── hub/                        # HTTP/WS 网关、调度器、子会话唤醒 (child_wakeup)、BusBridge (托管 h8o-busd + WakeClaimLoop)、Hebi8 Fold-Rollover 线、配对认证、Git Smart HTTP、RyugiBridge、SSH 配置与部署
 │   ├── runner/                     # ACP 驱动 (agy/claude/codex)、每会话串行锁、Swarm 观测、本地 Outbox、Worktree、Agent 自动探测/装桥、Unix Socket 代理
 │   ├── mcpserver/                  # 内置 12 工具 stdio MCP Server（7 orbit_* + 5 bus_*，转发至本地 Runner Unix Socket）
@@ -171,7 +171,7 @@ hebi8-Orbit/
 │       └── windows/                # ReviewOverlay, CodeReviewPane, ArtifactsPane
 ├── desktop/                        # 独立 Go 模块：egoist/mygo 极薄桌面壳 (WebView + 托管 Hub/Runner + SSH Config IDE 直拉 + setup.html)
 ├── configs/                        # 纯虚构脱敏样例（hub.example.yaml, machines.example.yaml, projects.example.yaml）
-├── scripts/                        # check-privacy.sh, install.sh, package-mac-app.sh, smoke-phase0/1.sh
+├── scripts/                        # check-privacy.sh, check-attribution.py, go-test-retry.sh, install.sh, package-mac-app.sh
 └── docs/                           # 全部架构设计、UX 规格与历史归档（见 docs/README.md）
 ```
 
