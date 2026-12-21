@@ -109,6 +109,7 @@ func TestStore_OutboxGapAndLateHistoryIsolation(t *testing.T) {
 	att2 := dispRes.Attempt
 
 	// 6. Late arrival from expired att_1 (delivery_published + state=succeeded)
+	usage := protocol.TokenUsage{Input: 321, Output: 9, CachedRead: 11, CachedWrite: 23, Thought: 5}
 	lateRes, err := s.IngestOutboxBatch(ctx, "mac-node", "run_1", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  att1.AttemptID,
 		LeaseToken: att1.LeaseToken,
@@ -121,6 +122,7 @@ func TestStore_OutboxGapAndLateHistoryIsolation(t *testing.T) {
 			}},
 			{OutboxSeq: 5, EventID: "ev_late_done", FrameType: protocol.OutboxFrameState, Payload: map[string]any{
 				"state":            "succeeded",
+				"tokenUsage":       usage,
 				"completionSource": "explicit_deliver",
 			}},
 		},
@@ -130,6 +132,14 @@ func TestStore_OutboxGapAndLateHistoryIsolation(t *testing.T) {
 	}
 	if lateRes.AcceptedMode != protocol.OutboxModeLateHistory || lateRes.AckedOutboxSeq != 5 {
 		t.Fatalf("expected late_history acked=5, got %+v", lateRes)
+	}
+
+	lateAttempt, err := s.GetAttemptRecord(ctx, att1.AttemptID)
+	if err != nil || lateAttempt.TokenUsage == nil || *lateAttempt.TokenUsage != usage {
+		t.Fatalf("late usage = %+v, err=%v", lateAttempt.TokenUsage, err)
+	}
+	if len(lateRes.Events) == 0 || lateRes.Events[len(lateRes.Events)-1].Payload["tokenUsage"] == nil {
+		t.Fatal("missing usage in late audit event")
 	}
 
 	// Verify ALL strict R4a invariants:

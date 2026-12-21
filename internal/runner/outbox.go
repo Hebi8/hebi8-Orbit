@@ -34,6 +34,7 @@ type PendingDelivery struct {
 	Manifest            protocol.DeliveryManifest
 	StagedBlobs         []gitops.PackagedBlob
 	IsFinal             bool
+	TokenUsage          *protocol.TokenUsage
 	TerminalState       protocol.AttemptState
 	TerminalErrorCode   string
 	TerminalErrorDetail string
@@ -81,6 +82,7 @@ func OpenLocalOutbox(ctx context.Context, dbPath string) (*LocalOutbox, error) {
 CREATE TABLE IF NOT EXISTS attempt_cursors (
   attempt_id  TEXT PRIMARY KEY,
   lease_token TEXT NOT NULL,
+  terminal_state TEXT NOT NULL DEFAULT '',
   next_seq    INTEGER NOT NULL DEFAULT 1,
   acked_seq   INTEGER NOT NULL DEFAULT 0,
   updated_at  INTEGER NOT NULL
@@ -125,12 +127,15 @@ CREATE TABLE IF NOT EXISTS pending_deliveries (
   blobs_json            TEXT NOT NULL DEFAULT '[]',
   is_final              INTEGER NOT NULL DEFAULT 0,
   terminal_state        TEXT NOT NULL DEFAULT '',
+  token_usage_json      TEXT NOT NULL DEFAULT '',
   terminal_error_code   TEXT NOT NULL DEFAULT '',
   terminal_error_detail TEXT NOT NULL DEFAULT '',
   pushed                INTEGER NOT NULL DEFAULT 0,
   emitted               INTEGER NOT NULL DEFAULT 0,
   created_at            INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_attempt ON pending_deliveries(attempt_id) WHERE emitted = 0;
 
 CREATE TABLE IF NOT EXISTS cancelled_attempts (
   attempt_id  TEXT PRIMARY KEY,
@@ -159,7 +164,12 @@ CREATE INDEX IF NOT EXISTS idx_bus_spool_task ON bus_spool(task_id, spool_seq AS
 		return nil, fmt.Errorf("apply outbox ddl: %w", err)
 	}
 	// Additive upgrade for existing runner-outbox sqlite files
+	if err := migrateTerminalCursor(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate terminal cursor: %w", err)
+	}
 	for _, alter := range []string{
+		`ALTER TABLE pending_deliveries ADD COLUMN token_usage_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE pending_deliveries ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE pending_deliveries ADD COLUMN blobs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE pending_deliveries ADD COLUMN terminal_state TEXT NOT NULL DEFAULT ''`,
@@ -175,11 +185,72 @@ CREATE INDEX IF NOT EXISTS idx_bus_spool_task ON bus_spool(task_id, spool_seq AS
 	return &LocalOutbox{db: db}, nil
 }
 
+// On upgrade, seed the new cursor only from real terminal frames still awaiting ACK.
+func migrateTerminalCursor(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE attempt_cursors ADD COLUMN terminal_state TEXT NOT NULL DEFAULT ''`); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return nil
+		}
+		return err
+	}
+	var terminal []protocol.AttemptState
+	for _, st := range protocol.AllAttemptStates {
+		if !protocol.IsActiveAttemptState(st) {
+			terminal = append(terminal, st)
+		}
+	}
+	states, _ := json.Marshal(terminal)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE attempt_cursors AS c SET terminal_state = json_extract(i.payload_json, '$.state')
+		FROM outbox_items AS i
+		WHERE c.attempt_id = i.attempt_id AND i.frame_type = ?
+		  AND json_extract(i.payload_json, '$.state') IN (SELECT value FROM json_each(?))
+	`, protocol.OutboxFrameState, string(states)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (o *LocalOutbox) Close() error {
 	if o == nil || o.db == nil {
 		return nil
 	}
 	return o.db.Close()
+}
+
+// The cursor survives acknowledgement and is the sole record of a committed terminal frame.
+func readCursorTx(ctx context.Context, tx *sql.Tx, attemptID string) (int64, protocol.AttemptState, error) {
+	var next int64
+	var terminal protocol.AttemptState
+	err := tx.QueryRowContext(ctx, `SELECT next_seq, terminal_state FROM attempt_cursors WHERE attempt_id = ?`, attemptID).Scan(&next, &terminal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 1, "", nil
+	}
+	return next, terminal, err
+}
+
+func writeCursorTx(ctx context.Context, tx *sql.Tx, attemptID, leaseToken string, next, now int64, terminal protocol.AttemptState) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO attempt_cursors (attempt_id, lease_token, next_seq, updated_at, terminal_state)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(attempt_id) DO UPDATE SET
+			lease_token = excluded.lease_token, next_seq = excluded.next_seq,
+			updated_at = excluded.updated_at, terminal_state = excluded.terminal_state
+	`, attemptID, leaseToken, next, now, terminal)
+	return err
+}
+
+func terminalState(payload map[string]any) protocol.AttemptState {
+	st := protocol.AttemptState(fmt.Sprint(payload["state"]))
+	if st.IsValid() && !protocol.IsActiveAttemptState(st) {
+		return st
+	}
+	return ""
 }
 
 // Enqueue assigns the next strictly contiguous outboxSeq (1, 2, 3...) for attemptID and persists it.
@@ -194,37 +265,30 @@ func (o *LocalOutbox) Enqueue(
 	if payload == nil {
 		payload = map[string]any{}
 	}
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		return item, err
-	}
-
 	tx, err := o.db.BeginTx(ctx, nil)
 	if err != nil {
 		return item, err
 	}
 	defer tx.Rollback()
 
-	var nextSeq int64
-	err = tx.QueryRowContext(ctx, `SELECT next_seq FROM attempt_cursors WHERE attempt_id = ?`, attemptID).Scan(&nextSeq)
-	if errors.Is(err, sql.ErrNoRows) {
-		nextSeq = 1
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO attempt_cursors (attempt_id, lease_token, next_seq, acked_seq, updated_at)
-			VALUES (?, ?, 2, 0, ?)
-		`, attemptID, leaseToken, now); err != nil {
-			return item, err
-		}
-	} else if err != nil {
+	nextSeq, terminal, err := readCursorTx(ctx, tx, attemptID)
+	if err != nil {
 		return item, err
-	} else {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE attempt_cursors SET next_seq = ?, lease_token = ?, updated_at = ? WHERE attempt_id = ?
-		`, nextSeq+1, leaseToken, now, attemptID); err != nil {
-			return item, err
+	}
+	if frameType == protocol.OutboxFrameState {
+		if terminal != "" {
+			return item, nil
 		}
+		terminal = terminalState(payload)
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return item, err
 	}
 
+	if err := writeCursorTx(ctx, tx, attemptID, leaseToken, nextSeq+1, now, terminal); err != nil {
+		return item, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO outbox_items (attempt_id, outbox_seq, event_id, frame_type, payload_json, ts, lease_token)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -246,8 +310,7 @@ func (o *LocalOutbox) Enqueue(
 	return item, nil
 }
 
-// EnqueueIdempotent inserts an outbox item unless eventID already exists in outbox_items,
-// in which case it returns the existing item with deduplicated=true without failing.
+// EnqueueIdempotent reports duplicates by event ID or a previously committed terminal state.
 func (o *LocalOutbox) EnqueueIdempotent(
 	ctx context.Context,
 	attemptID, leaseToken, eventID string,
@@ -275,7 +338,7 @@ func (o *LocalOutbox) EnqueueIdempotent(
 	if err != nil {
 		return protocol.OutboxItem{}, false, err
 	}
-	return item, false, nil
+	return item, item.OutboxSeq == 0, nil
 }
 
 // AttemptOutboxSummary identifies an attempt that currently has unacked items waiting to flush.
@@ -459,6 +522,19 @@ func (o *LocalOutbox) ListRecentHandledApprovals(ctx context.Context, limit int)
 	return out, rows.Err()
 }
 
+func tokenUsageJSON(usage *protocol.TokenUsage) string {
+	if usage == nil {
+		return ""
+	}
+	b, _ := json.Marshal(usage)
+	return string(b)
+}
+
+func (o *LocalOutbox) updatePendingUsage(ctx context.Context, attemptID string, usage *protocol.TokenUsage) error {
+	_, err := o.db.ExecContext(ctx, `UPDATE pending_deliveries SET token_usage_json = ? WHERE attempt_id = ? AND emitted = 0`, tokenUsageJSON(usage), attemptID)
+	return err
+}
+
 // SavePendingDelivery persists immutable delivery metadata prior to git push / blob upload.
 func (o *LocalOutbox) SavePendingDelivery(ctx context.Context, d PendingDelivery) error {
 	manifestBytes, err := json.Marshal(d.Manifest)
@@ -483,45 +559,48 @@ func (o *LocalOutbox) SavePendingDelivery(ctx context.Context, d PendingDelivery
 		INSERT OR IGNORE INTO pending_deliveries (
 			delivery_id, attempt_id, lease_token, task_id, project_id, repo_root, mirror_bare_path,
 			review_base_sha, head_sha, summary, manifest_json, blobs_json, is_final,
-			terminal_state, terminal_error_code, terminal_error_detail, pushed, emitted, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+			terminal_state, terminal_error_code, terminal_error_detail, token_usage_json, pushed, emitted, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
 	`, d.DeliveryID, d.AttemptID, d.LeaseToken, d.TaskID, d.ProjectID, d.RepoRoot, d.MirrorBarePath,
 		d.ReviewBaseSHA, d.HeadSHA, d.Summary, string(manifestBytes), string(blobsBytes), isFinal,
-		string(d.TerminalState), d.TerminalErrorCode, d.TerminalErrorDetail, d.CreatedAt)
+		string(d.TerminalState), d.TerminalErrorCode, d.TerminalErrorDetail, tokenUsageJSON(d.TokenUsage), d.CreatedAt)
 	return err
 }
 
-// GetPendingDelivery fetches one locally persisted pending delivery by deliveryID (B13).
-func (o *LocalOutbox) GetPendingDelivery(ctx context.Context, deliveryID string) (PendingDelivery, bool, error) {
+const pendingDeliverySelect = `
+	SELECT delivery_id, attempt_id, lease_token, task_id, project_id, repo_root, mirror_bare_path,
+	       review_base_sha, head_sha, summary, manifest_json, blobs_json, is_final,
+	       terminal_state, terminal_error_code, terminal_error_detail, token_usage_json, pushed, emitted, created_at
+	FROM pending_deliveries`
+
+func scanPendingDelivery(row interface{ Scan(...any) error }) (PendingDelivery, error) {
 	var d PendingDelivery
-	var mJSON, bJSON, termState string
-	var isFinal, pushed, emitted int
-	err := o.db.QueryRowContext(ctx, `
-		SELECT delivery_id, attempt_id, lease_token, task_id, project_id, repo_root, mirror_bare_path,
-		       review_base_sha, head_sha, summary, manifest_json, blobs_json, is_final,
-		       terminal_state, terminal_error_code, terminal_error_detail, pushed, emitted, created_at
-		FROM pending_deliveries
-		WHERE delivery_id = ?
-	`, deliveryID).Scan(
+	var manifest, blobs, usage string
+	err := row.Scan(
 		&d.DeliveryID, &d.AttemptID, &d.LeaseToken, &d.TaskID, &d.ProjectID, &d.RepoRoot, &d.MirrorBarePath,
-		&d.ReviewBaseSHA, &d.HeadSHA, &d.Summary, &mJSON, &bJSON, &isFinal,
-		&termState, &d.TerminalErrorCode, &d.TerminalErrorDetail, &pushed, &emitted, &d.CreatedAt,
+		&d.ReviewBaseSHA, &d.HeadSHA, &d.Summary, &manifest, &blobs, &d.IsFinal,
+		&d.TerminalState, &d.TerminalErrorCode, &d.TerminalErrorDetail, &usage, &d.Pushed, &d.Emitted, &d.CreatedAt,
 	)
+	if err != nil {
+		return d, err
+	}
+	_ = json.Unmarshal([]byte(manifest), &d.Manifest)
+	if blobs != "" {
+		_ = json.Unmarshal([]byte(blobs), &d.StagedBlobs)
+	}
+	if usage != "" {
+		err = json.Unmarshal([]byte(usage), &d.TokenUsage)
+	}
+	return d, err
+}
+
+// GetPendingDelivery fetches one locally persisted pending delivery by deliveryID.
+func (o *LocalOutbox) GetPendingDelivery(ctx context.Context, deliveryID string) (PendingDelivery, bool, error) {
+	d, err := scanPendingDelivery(o.db.QueryRowContext(ctx, pendingDeliverySelect+` WHERE delivery_id = ?`, deliveryID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, false, nil
 	}
-	if err != nil {
-		return d, false, err
-	}
-	d.IsFinal = isFinal != 0
-	d.TerminalState = protocol.AttemptState(termState)
-	d.Pushed = pushed != 0
-	d.Emitted = emitted != 0
-	_ = json.Unmarshal([]byte(mJSON), &d.Manifest)
-	if bJSON != "" {
-		_ = json.Unmarshal([]byte(bJSON), &d.StagedBlobs)
-	}
-	return d, true, nil
+	return d, err == nil, err
 }
 
 // UpdatePendingDeliveryFinal upgrades an unemitted delivery's is_final flag when retried with --final.
@@ -553,120 +632,88 @@ func (o *LocalOutbox) EmitPendingDeliveryAtomically(
 	emitFinal bool,
 	finalEventID string,
 	finalPayload map[string]any,
-) (bool, error) {
+) (bool, bool, error) {
 	now := time.Now().UnixMilli()
 	dlvBytes, err := json.Marshal(dlvPayload)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	var finalBytes []byte
-	if emitFinal {
-		finalBytes, err = json.Marshal(finalPayload)
-		if err != nil {
-			return false, err
-		}
-	}
-
 	tx, err := o.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer tx.Rollback()
 
 	var alreadyEmitted int
 	if err := tx.QueryRowContext(ctx, `SELECT emitted FROM pending_deliveries WHERE delivery_id = ?`, deliveryID).Scan(&alreadyEmitted); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
 	if alreadyEmitted != 0 {
-		return false, nil
+		return false, false, nil
 	}
 
-	var nextSeq int64
-	addCount := int64(1)
-	if emitFinal {
-		addCount = 2
+	nextSeq, terminal, err := readCursorTx(ctx, tx, attemptID)
+	if err != nil {
+		return false, false, err
 	}
-	err = tx.QueryRowContext(ctx, `SELECT next_seq FROM attempt_cursors WHERE attempt_id = ?`, attemptID).Scan(&nextSeq)
-	if errors.Is(err, sql.ErrNoRows) {
-		nextSeq = 1
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO attempt_cursors (attempt_id, lease_token, next_seq, acked_seq, updated_at)
-			VALUES (?, ?, ?, 0, ?)
-		`, attemptID, leaseToken, 1+addCount, now); err != nil {
-			return false, err
+	emitFinal = emitFinal && terminal == ""
+	next := nextSeq + 1
+	if emitFinal {
+		terminal = terminalState(finalPayload)
+		if terminal == "" {
+			return false, false, errors.New("delivery requires a terminal state")
 		}
-	} else if err != nil {
-		return false, err
-	} else {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE attempt_cursors SET next_seq = ?, lease_token = ?, updated_at = ? WHERE attempt_id = ?
-		`, nextSeq+addCount, leaseToken, now, attemptID); err != nil {
-			return false, err
-		}
+		next++
+	}
+	if err := writeCursorTx(ctx, tx, attemptID, leaseToken, next, now, terminal); err != nil {
+		return false, false, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO outbox_items (attempt_id, outbox_seq, event_id, frame_type, payload_json, ts, lease_token)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, attemptID, nextSeq, dlvEventID, string(protocol.OutboxFrameDeliveryPublished), string(dlvBytes), now, leaseToken); err != nil {
-		return false, fmt.Errorf("insert atomic delivery_published: %w", err)
+		return false, false, fmt.Errorf("insert atomic delivery_published: %w", err)
 	}
 
 	if emitFinal {
+		finalBytes, err := json.Marshal(finalPayload)
+		if err != nil {
+			return false, false, err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO outbox_items (attempt_id, outbox_seq, event_id, frame_type, payload_json, ts, lease_token)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`, attemptID, nextSeq+1, finalEventID, string(protocol.OutboxFrameState), string(finalBytes), now, leaseToken); err != nil {
-			return false, fmt.Errorf("insert atomic final state: %w", err)
+			return false, false, fmt.Errorf("insert atomic final state: %w", err)
 		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE pending_deliveries SET pushed = 1, emitted = 1 WHERE delivery_id = ?`, deliveryID); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, emitFinal, nil
 }
 
 // ListUnemittedDeliveries returns pending deliveries that haven't finished push + outbox emission yet.
 func (o *LocalOutbox) ListUnemittedDeliveries(ctx context.Context) ([]PendingDelivery, error) {
-	rows, err := o.db.QueryContext(ctx, `
-		SELECT delivery_id, attempt_id, lease_token, task_id, project_id, repo_root, mirror_bare_path,
-		       review_base_sha, head_sha, summary, manifest_json, blobs_json, is_final,
-		       terminal_state, terminal_error_code, terminal_error_detail, pushed, emitted, created_at
-		FROM pending_deliveries
-		WHERE emitted = 0
-		ORDER BY created_at ASC
-	`)
+	rows, err := o.db.QueryContext(ctx, pendingDeliverySelect+` WHERE emitted = 0 ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []PendingDelivery
 	for rows.Next() {
-		var d PendingDelivery
-		var mJSON, bJSON, termState string
-		var isFinal, pushed, emitted int
-		if err := rows.Scan(
-			&d.DeliveryID, &d.AttemptID, &d.LeaseToken, &d.TaskID, &d.ProjectID, &d.RepoRoot, &d.MirrorBarePath,
-			&d.ReviewBaseSHA, &d.HeadSHA, &d.Summary, &mJSON, &bJSON, &isFinal,
-			&termState, &d.TerminalErrorCode, &d.TerminalErrorDetail, &pushed, &emitted, &d.CreatedAt,
-		); err != nil {
+		d, err := scanPendingDelivery(rows)
+		if err != nil {
 			return nil, err
-		}
-		d.IsFinal = isFinal != 0
-		d.TerminalState = protocol.AttemptState(termState)
-		d.Pushed = pushed != 0
-		d.Emitted = emitted != 0
-		_ = json.Unmarshal([]byte(mJSON), &d.Manifest)
-		if bJSON != "" {
-			_ = json.Unmarshal([]byte(bJSON), &d.StagedBlobs)
 		}
 		out = append(out, d)
 	}

@@ -9,6 +9,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/coder/websocket"
 	"github.com/oklog/ulid/v2"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -131,7 +132,10 @@ type attemptContext struct {
 	commandsMu               sync.Mutex
 	liveCommandsSeen         bool
 	promptDoneCh             chan struct{}
-	promptDoneOnce           sync.Once
+	cancelRequested          bool
+	promptGraceExpired       bool
+	cancelIsolation          sync.Once
+	tokenUsage               *protocol.TokenUsage
 	hasDelivery              bool
 	lastDeliveredFingerprint string
 	finalRequested           bool
@@ -162,6 +166,43 @@ type attemptContext struct {
 	attemptCtx               context.Context
 	cancelFn                 context.CancelFunc
 	doneCh                   chan struct{}
+}
+
+func (att *attemptContext) cloneTokenUsage() *protocol.TokenUsage {
+	att.mu.Lock()
+	defer att.mu.Unlock()
+	if att.tokenUsage == nil {
+		return nil
+	}
+	usage := *att.tokenUsage
+	return &usage
+}
+
+func (r *Runner) recordPromptUsage(att *attemptContext, u *acp.Usage) {
+	if u == nil {
+		return
+	}
+	att.mu.Lock()
+	if att.tokenUsage == nil {
+		att.tokenUsage = &protocol.TokenUsage{}
+	}
+	total := att.tokenUsage
+	total.Input += u.InputTokens
+	total.Output += u.OutputTokens
+	if u.CachedReadTokens != nil {
+		total.CachedRead += *u.CachedReadTokens
+	}
+	if u.CachedWriteTokens != nil {
+		total.CachedWrite += *u.CachedWriteTokens
+	}
+	if u.ThoughtTokens != nil {
+		total.Thought += *u.ThoughtTokens
+	}
+	snapshot := *total
+	att.mu.Unlock()
+	if err := r.outbox.updatePendingUsage(context.Background(), att.dispatch.AttemptID, &snapshot); err != nil {
+		slog.Error("persist pending delivery usage", "attempt", att.dispatch.AttemptID, "err", err)
+	}
 }
 
 type liveSlotMeta struct {
@@ -576,6 +617,10 @@ func (r *Runner) Close(ctx context.Context) error {
 		a.mu.Lock()
 		if a.swarmIdleTimer != nil {
 			a.swarmIdleTimer.Stop()
+		}
+		// closeAllDrivers runs after wg.Wait, which includes the prompt goroutines.
+		if drv, ok := a.driver.(*AgyAcpDriver); ok {
+			drv.stopPrompts()
 		}
 		if a.cancelFn != nil {
 			a.cancelFn()

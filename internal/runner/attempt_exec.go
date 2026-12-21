@@ -7,6 +7,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	acp "github.com/coder/acp-go-sdk"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -65,6 +66,16 @@ func (r *Runner) HandleDispatch(dispatch protocol.AttemptDispatchFrame) {
 		defer close(att.doneCh)
 		r.executeAttempt(actx, att)
 	}()
+}
+
+// Each serialized prompt (including board turns) owns its completion channel.
+func (att *attemptContext) finishPromptLocked(err error) {
+	if errors.Is(err, errPromptCancelGraceExpired) {
+		att.promptGraceExpired = true
+	}
+	att.inFlightPrompts--
+	att.promptReturned = att.inFlightPrompts == 0
+	close(att.promptDoneCh)
 }
 
 func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
@@ -316,10 +327,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		r.syncSlotMetaLocked(slot)
 		slot.mu.Unlock()
 		att.mu.Lock()
-		if att.inFlightPrompts > 0 {
-			att.inFlightPrompts--
-		}
-		att.promptReturned = true
+		att.finishPromptLocked(nil)
 		att.mu.Unlock()
 		r.mu.Lock()
 		if r.sessionOwner[sid] == dispatch.AttemptID {
@@ -369,7 +377,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		snap := r.snapshotHubClockSync()
 		now := time.Now()
 		att.mu.Lock()
-		canPrompt := snapshotErr == nil && !att.finalized && !att.checkAndMarkLeaseLostWithSyncLocked(snap, now)
+		canPrompt := snapshotErr == nil && !att.cancelRequested && !att.finalized && !att.finalizing && !att.checkAndMarkLeaseLostWithSyncLocked(snap, now)
 		if canPrompt {
 			att.promptSent = true
 		}
@@ -383,12 +391,8 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			r.syncSlotMetaLocked(slot)
 			slot.mu.Unlock()
 			att.mu.Lock()
-			if att.inFlightPrompts > 0 {
-				att.inFlightPrompts--
-			}
-			att.promptReturned = true
+			att.finishPromptLocked(nil)
 			att.mu.Unlock()
-			att.promptDoneOnce.Do(func() { close(att.promptDoneCh) })
 			r.mu.Lock()
 			if r.sessionOwner[sid] == dispatch.AttemptID {
 				delete(r.sessionOwner, sid)
@@ -404,6 +408,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			return
 		}
 		promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
+		r.recordPromptUsage(att, promptResp.Usage)
 		if restoreThoughtOptID != "" && restoreThoughtOptVal != "" && r.runCtx.Err() == nil {
 			rctx, rcancel := context.WithTimeout(r.runCtx, r.cfg.ConfigApplyTimeout)
 			if resp, rErr := drv.SetConfigOption(rctx, sid, restoreThoughtOptID, restoreThoughtOptVal); rErr == nil && len(resp.ConfigOptions) > 0 {
@@ -453,19 +458,13 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	slot.mu.Unlock()
 
 	att.mu.Lock()
-	alreadyFinal := att.finalized
-	if att.inFlightPrompts > 0 {
-		att.inFlightPrompts--
-	}
-	att.promptReturned = (att.inFlightPrompts == 0)
+	// The caller stopping the prompt owns the terminal frame, including delivery failures.
+	stopping := att.finalized || att.cancelRequested
+	att.finishPromptLocked(promptErr)
 	att.lastStopReason = promptResp.StopReason
-	finalReq := att.finalRequested
-	explicitDlvID := att.explicitFinalDeliveryID
-	hasDelivery := att.hasDelivery
 	att.mu.Unlock()
-	att.promptDoneOnce.Do(func() { close(att.promptDoneCh) })
 
-	if alreadyFinal {
+	if stopping {
 		return
 	}
 
@@ -475,11 +474,15 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	rolloverPermDenied := att.rolloverPermDenied
 	att.mu.Unlock()
 	if rolloverPermDenied {
-		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		sessionLocked := errors.Is(promptErr, errPromptCancelGraceExpired)
+		if sessionLocked {
+			att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
+		}
 		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
-			"state":       string(protocol.AttemptFailed),
-			"errorCode":   "ROLLOVER_PERMISSION_DENIED",
-			"errorDetail": "internal rollover turn requested tool permission; aborted for safe fallback",
+			"sessionLocked": sessionLocked,
+			"state":         string(protocol.AttemptFailed),
+			"errorCode":     "ROLLOVER_PERMISSION_DENIED",
+			"errorDetail":   "internal rollover turn requested tool permission; aborted for safe fallback",
 		})
 		return
 	}
@@ -505,8 +508,8 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		r.coalescer.FlushAttempt(dispatch.AttemptID)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			sessionLocked := false
-			if att.tracker.HasActiveWorkers() {
-				r.isolateAndCloseSession(slot, sid)
+			if errors.Is(promptErr, errPromptCancelGraceExpired) || att.tracker.HasActiveWorkers() {
+				att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
 				sessionLocked = true
 			}
 			r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
@@ -538,7 +541,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		r.coalescer.FlushAttempt(dispatch.AttemptID)
 		sessionLocked := false
 		if att.tracker.HasActiveWorkers() {
-			r.isolateAndCloseSession(slot, sid)
+			att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
 			sessionLocked = true
 		}
 		r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
@@ -575,45 +578,20 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 
 	att.mu.Lock()
-	att.promptAdjudicatedClean = (att.inFlightPrompts == 0 && !att.finalized && !att.leaseLost)
-	finalReq = att.finalRequested
-	explicitDlvID = att.explicitFinalDeliveryID
+	if att.cancelRequested || att.finalized || att.finalizing {
+		att.mu.Unlock()
+		return
+	}
+	att.promptAdjudicatedClean = att.inFlightPrompts == 0 && !att.leaseLost
+	finalReq := att.finalRequested
+	explicitDlvID := att.explicitFinalDeliveryID
+	hasDelivery := att.hasDelivery
 	att.mu.Unlock()
 
 	// B2: If `orbit deliver --final` ran during the in-flight Prompt() AND the prompt ended cleanly (end_turn),
 	// finalize now after Prompt() has released exclusive sessionOwner ownership.
 	if finalReq {
-		att.ackPendingWG.Wait()
-		r.coalescer.FlushAttempt(dispatch.AttemptID)
-		activeWorkers := att.tracker.ActiveWorkerCount()
-		sessionLocked := false
-		if activeWorkers > 0 {
-			r.isolateAndCloseSessionIfOwnedByAttempt(dispatch.AttemptID, slot, sid)
-			sessionLocked = true
-		}
-		_, _, rejCount, nonZeroCount := att.tracker.Stats()
-		unresRej, unresNonZero := att.tracker.UnresolvedCounts()
-		payload := map[string]any{
-			"state":                       string(protocol.AttemptSucceeded),
-			"stopReason":                  string(acp.StopReasonEndTurn),
-			"completionSource":            string(protocol.CompletionExplicitDeliver),
-			"promptObserved":              true,
-			"deliveryId":                  explicitDlvID,
-			"sessionLocked":               sessionLocked,
-			"rejectedToolCount":           rejCount,
-			"nonZeroExitCount":            nonZeroCount,
-			"unresolvedRejectedToolCount": unresRej,
-			"unresolvedNonZeroExitCount":  unresNonZero,
-		}
-		if promptResp.Usage != nil {
-			payload["tokenUsage"] = map[string]any{
-				"input":      promptResp.Usage.InputTokens,
-				"output":     promptResp.Usage.OutputTokens,
-				"cachedRead": promptResp.Usage.CachedReadTokens,
-				"thought":    promptResp.Usage.ThoughtTokens,
-			}
-		}
-		r.finalizeAttemptDurable(att, protocol.AttemptSucceeded, payload)
+		r.finalizeExplicitDelivery(att, slot, sid, explicitDlvID)
 		return
 	}
 
@@ -724,14 +702,6 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 					"unresolvedRejectedToolCount": unresRej,
 					"unresolvedNonZeroExitCount":  unresNonZero,
 				}
-				if promptResp.Usage != nil {
-					finalPayload["tokenUsage"] = map[string]any{
-						"input":      promptResp.Usage.InputTokens,
-						"output":     promptResp.Usage.OutputTokens,
-						"cachedRead": promptResp.Usage.CachedReadTokens,
-						"thought":    promptResp.Usage.ThoughtTokens,
-					}
-				}
 			}
 			dlvID, pendingRetry, finalizedAtomically, dlvErr := r.autoDeliverWorktree(ctx, att, slot, sid, hasDelivery, termState, termErrCode, termErrDetail, finalPayload)
 			if dlvErr != nil {
@@ -821,21 +791,13 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			}
 		}
 	}
-	if promptResp.Usage != nil {
-		payload["tokenUsage"] = map[string]any{
-			"input":      promptResp.Usage.InputTokens,
-			"output":     promptResp.Usage.OutputTokens,
-			"cachedRead": promptResp.Usage.CachedReadTokens,
-			"thought":    promptResp.Usage.ThoughtTokens,
-		}
-	}
 	r.finalizeAttemptDurable(att, protocol.AttemptSucceeded, payload)
 }
 
 func (r *Runner) armSwarmIdleTimer(att *attemptContext, slot *sessionSlot) {
 	att.mu.Lock()
 	defer att.mu.Unlock()
-	if att.finalized || att.state != protocol.AttemptSwarmMonitoring {
+	if att.cancelRequested || att.finalized || att.finalizing || att.state != protocol.AttemptSwarmMonitoring {
 		return
 	}
 	if att.swarmIdleTimer != nil {
@@ -849,7 +811,7 @@ func (r *Runner) armSwarmIdleTimer(att *attemptContext, slot *sessionSlot) {
 
 func (r *Runner) resetSwarmIdleTimerIfMonitoring(att *attemptContext) {
 	att.mu.Lock()
-	if att.finalized || att.state != protocol.AttemptSwarmMonitoring || att.swarmIdleTimer == nil {
+	if att.cancelRequested || att.finalized || att.finalizing || att.state != protocol.AttemptSwarmMonitoring || att.swarmIdleTimer == nil {
 		att.mu.Unlock()
 		return
 	}
@@ -859,7 +821,7 @@ func (r *Runner) resetSwarmIdleTimerIfMonitoring(att *attemptContext) {
 
 func (r *Runner) onSwarmIdleTimeout(att *attemptContext, slot *sessionSlot) {
 	att.mu.Lock()
-	if att.finalized || att.state != protocol.AttemptSwarmMonitoring {
+	if att.cancelRequested || att.finalized || att.finalizing || att.state != protocol.AttemptSwarmMonitoring {
 		att.mu.Unlock()
 		return
 	}
@@ -894,23 +856,30 @@ func (r *Runner) HandleCancel(frame protocol.AttemptCancelFrame) {
 	r.mu.Unlock()
 	if !ok {
 		if frame.AttemptID != "" && frame.LeaseToken != "" {
-			if hasCur, err := r.outbox.HasCursor(r.runCtx, frame.AttemptID); err == nil && !hasCur {
-				_, _ = r.enqueueOutbox(context.Background(), frame.AttemptID, frame.LeaseToken, protocol.OutboxFrameState, map[string]any{
-					"state":       string(protocol.AttemptCancelled),
-					"errorCode":   "CANCELLED",
-					"errorDetail": "attempt never accepted by runner",
-				})
-			}
+			_, _ = r.enqueueOutbox(context.Background(), frame.AttemptID, frame.LeaseToken, protocol.OutboxFrameState, map[string]any{
+				"state":       string(protocol.AttemptCancelled),
+				"errorCode":   "CANCELLED",
+				"errorDetail": "no live attempt on runner",
+			})
 		}
 		return
 	}
 
-	att.mu.Lock()
-	if att.finalized {
-		att.mu.Unlock()
+	if frame.LeaseToken != "" && att.dispatch.LeaseToken != frame.LeaseToken {
 		return
 	}
-	if frame.LeaseToken != "" && att.dispatch.LeaseToken != frame.LeaseToken {
+	r.stopAndFinalizeAttempt(att, protocol.AttemptCancelled, map[string]any{
+		"state":       string(protocol.AttemptCancelled),
+		"errorCode":   "CANCELLED",
+		"errorDetail": "cancelled by hub",
+	})
+}
+
+// Stop new work before sending session/cancel. Keep ownership until the prompt
+// has returned its usage or the unsettled session has been isolated.
+func (r *Runner) stopAndFinalizeAttempt(att *attemptContext, state protocol.AttemptState, payload map[string]any) {
+	att.mu.Lock()
+	if att.finalized || att.cancelRequested {
 		att.mu.Unlock()
 		return
 	}
@@ -918,7 +887,10 @@ func (r *Runner) HandleCancel(frame protocol.AttemptCancelFrame) {
 	slot := att.slot
 	pinnedDrv := att.driver
 	cancelFn := att.cancelFn
-	hasInFlight := att.inFlightPrompts > 0 || !att.promptReturned
+	att.cancelRequested = true
+	promptSent := att.promptSent
+	hasInFlight := promptSent && (att.inFlightPrompts > 0 || !att.promptReturned)
+	promptDone := att.promptDoneCh
 	if att.swarmIdleTimer != nil {
 		att.swarmIdleTimer.Stop()
 	}
@@ -929,7 +901,10 @@ func (r *Runner) HandleCancel(frame protocol.AttemptCancelFrame) {
 	}
 	att.mu.Unlock()
 
-	if sid != "" {
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if sid != "" && promptSent && (state == protocol.AttemptCancelled || hasInFlight) {
 		drv := pinnedDrv
 		if drv == nil && slot != nil {
 			slot.mu.Lock()
@@ -945,36 +920,28 @@ func (r *Runner) HandleCancel(frame protocol.AttemptCancelFrame) {
 			cancel()
 		}
 	}
-	if cancelFn != nil {
-		cancelFn()
-	}
 
 	// B2: Wait briefly for an in-flight Prompt() to wind down cleanly before releasing session ownership.
 	if sid != "" && hasInFlight {
 		select {
-		case <-att.promptDoneCh:
+		case <-promptDone:
 		case <-time.After(1500 * time.Millisecond):
 		}
 	}
 
 	att.mu.Lock()
-	stillRunning := sid != "" && (att.inFlightPrompts > 0 || !att.promptReturned)
+	stillRunning := sid != "" && ((att.promptSent && (att.inFlightPrompts > 0 || !att.promptReturned)) || att.promptGraceExpired)
 	att.mu.Unlock()
 
 	sessionLocked := false
 	if stillRunning || att.tracker.HasActiveWorkers() {
 		// Old prompt hasn't returned or swarm workers are still active -> isolate & close old SID!
-		r.isolateAndCloseSession(slot, sid)
+		att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
 		sessionLocked = true
 	}
 
-	r.coalescer.FlushAttempt(att.dispatch.AttemptID)
-	r.finalizeAttemptDurable(att, protocol.AttemptCancelled, map[string]any{
-		"state":         string(protocol.AttemptCancelled),
-		"sessionLocked": sessionLocked,
-		"errorCode":     "CANCELLED",
-		"errorDetail":   "cancelled by hub",
-	})
+	payload["sessionLocked"] = sessionLocked
+	r.finalizeAttemptDurable(att, state, payload)
 }
 
 func (r *Runner) tryAcquireResources(ctx context.Context, att *attemptContext, required []string) (bool, string) {
@@ -1082,7 +1049,15 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 		att.mu.Unlock()
 		return errors.New("attempt finalization currently in progress")
 	}
+	if att.cancelRequested && terminalState == protocol.AttemptSucceeded {
+		att.mu.Unlock()
+		return nil
+	}
 	att.finalizing = true
+	payload = maps.Clone(payload)
+	if payload == nil {
+		payload = map[string]any{"state": string(terminalState)}
+	}
 	attemptID := att.dispatch.AttemptID
 	leaseToken := att.dispatch.LeaseToken
 	// A newly prepared checkout is not the previous provider session's CWD.
@@ -1093,25 +1068,28 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	promptNeverSent := !att.promptSent && !att.receivedOutputFrame && !att.hasDelivery
 	att.mu.Unlock()
 
-	if promptNeverSent && (terminalState == protocol.AttemptFailed || terminalState == protocol.AttemptCancelled) {
-		if payload == nil {
-			payload = map[string]any{"state": string(terminalState)}
-		} else {
-			cloned := make(map[string]any, len(payload)+1)
-			for k, v := range payload {
-				cloned[k] = v
-			}
-			payload = cloned
+	if payload["tokenUsage"] == nil {
+		if usage := att.cloneTokenUsage(); usage != nil {
+			payload["tokenUsage"] = usage
 		}
+	}
+	if promptNeverSent && (terminalState == protocol.AttemptFailed || terminalState == protocol.AttemptCancelled) {
 		payload["promptNotDelivered"] = true
 	}
 
 	r.coalescer.FlushAttempt(attemptID)
-	if _, err := r.enqueueOutbox(context.Background(), attemptID, leaseToken, protocol.OutboxFrameState, payload); err != nil {
+	item, err := r.enqueueOutbox(context.Background(), attemptID, leaseToken, protocol.OutboxFrameState, payload)
+	if err != nil {
 		att.mu.Lock()
 		att.finalizing = false
 		att.mu.Unlock()
 		return err
+	}
+	if item.OutboxSeq == 0 {
+		att.mu.Lock()
+		att.finalizing = false
+		att.mu.Unlock()
+		return nil
 	}
 
 	r.completeInMemoryFinalize(att, terminalState)
@@ -1203,7 +1181,7 @@ func (r *Runner) HandleBoardMessage(frame protocol.BoardMessageDispatchFrame) {
 	}
 
 	att.mu.Lock()
-	if att.finalized || att.state != protocol.AttemptSwarmMonitoring || att.providerSessionID == "" || att.slot == nil {
+	if att.cancelRequested || att.finalized || att.finalizing || att.state != protocol.AttemptSwarmMonitoring || att.providerSessionID == "" || att.slot == nil {
 		att.mu.Unlock()
 		return
 	}
@@ -1238,7 +1216,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			return
 		}
 		att.mu.Lock()
-		if att.finalized || att.state != protocol.AttemptSwarmMonitoring || len(att.boardQueue) == 0 {
+		if att.cancelRequested || att.finalized || att.finalizing || att.state != protocol.AttemptSwarmMonitoring || len(att.boardQueue) == 0 {
 			att.boardDraining = false
 			att.mu.Unlock()
 			return
@@ -1261,7 +1239,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 				return
 			}
 			att.mu.Lock()
-			if att.finalized || att.state != protocol.AttemptSwarmMonitoring {
+			if att.cancelRequested || att.finalized || att.finalizing || att.state != protocol.AttemptSwarmMonitoring {
 				att.boardDraining = false
 				att.mu.Unlock()
 				return
@@ -1281,6 +1259,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 				slot.promptOwnerAttemptID = attemptID
 				slot.lastOwnerAttemptID = attemptID
 				att.mu.Lock()
+				att.promptDoneCh = make(chan struct{})
 				att.inFlightPrompts++
 				att.promptReturned = false
 				att.promptAdjudicatedClean = false
@@ -1320,10 +1299,7 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 			r.syncSlotMetaLocked(slot)
 			slot.mu.Unlock()
 			att.mu.Lock()
-			if att.inFlightPrompts > 0 {
-				att.inFlightPrompts--
-			}
-			att.promptReturned = (att.inFlightPrompts == 0)
+			att.finishPromptLocked(nil)
 			att.boardDraining = false
 			att.mu.Unlock()
 			return
@@ -1350,8 +1326,12 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 		if drv == nil {
 			drv, err = r.driverForSession(att.dispatch.Adapter, sid)
 		}
-		if err == nil && drv != nil {
+		att.mu.Lock()
+		canPrompt := !att.cancelRequested && !att.finalized && !att.finalizing && !att.leaseLost
+		att.mu.Unlock()
+		if canPrompt && err == nil && drv != nil {
 			resp, err = drv.Prompt(pctx, sid, msgText)
+			r.recordPromptUsage(att, resp.Usage)
 		}
 		cancel()
 
@@ -1365,19 +1345,21 @@ func (r *Runner) drainBoardMessages(att *attemptContext) {
 		slot.mu.Unlock()
 
 		att.mu.Lock()
-		if att.inFlightPrompts > 0 {
-			att.inFlightPrompts--
-		}
-		att.promptReturned = (att.inFlightPrompts == 0)
+		att.finishPromptLocked(err)
+		expired := att.promptGraceExpired
 		finalReq := att.finalRequested
 		explicitDlvID := att.explicitFinalDeliveryID
 		alreadyFinal := att.finalized
 		att.mu.Unlock()
 
-		cleanTurn := err == nil && (resp.StopReason == acp.StopReasonEndTurn || resp.StopReason == "")
+		// A board prompt can hit its own deadline without a Hub cancel.
+		if expired && !alreadyFinal {
+			att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
+		}
+		cleanTurn := canPrompt && err == nil && (resp.StopReason == acp.StopReasonEndTurn || resp.StopReason == "")
 		if cleanTurn {
 			att.mu.Lock()
-			att.promptAdjudicatedClean = (att.inFlightPrompts == 0 && !att.finalized && !att.leaseLost)
+			att.promptAdjudicatedClean = att.inFlightPrompts == 0 && !att.cancelRequested && !att.finalizing && !att.finalized && !att.leaseLost
 			finalReq = att.finalRequested
 			explicitDlvID = att.explicitFinalDeliveryID
 			alreadyFinal = att.finalized

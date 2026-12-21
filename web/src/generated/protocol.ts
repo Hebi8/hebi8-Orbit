@@ -791,6 +791,7 @@ export interface TokenUsage {
   input?: number;
   output?: number;
   cachedRead?: number;
+  cachedWrite?: number;
   thought?: number;
 }
 

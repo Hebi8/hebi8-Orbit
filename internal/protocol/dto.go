@@ -407,10 +407,11 @@ type ChildTaskView struct {
 
 // TokenUsage summarizes per-attempt token counts reported by ACP PromptResponse.Usage.
 type TokenUsage struct {
-	Input      int64 `json:"input,omitempty"`
-	Output     int64 `json:"output,omitempty"`
-	CachedRead int64 `json:"cachedRead,omitempty"`
-	Thought    int64 `json:"thought,omitempty"`
+	Input       int64 `json:"input,omitempty"`
+	Output      int64 `json:"output,omitempty"`
+	CachedRead  int64 `json:"cachedRead,omitempty"`
+	CachedWrite int64 `json:"cachedWrite,omitempty"`
+	Thought     int64 `json:"thought,omitempty"`
 }
 
 // ContextUsage reports the latest live context window usage emitted by ACP acp.usage events

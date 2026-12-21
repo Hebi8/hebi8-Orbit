@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -394,6 +395,8 @@ type AgyAcpDriver struct {
 	launchSig         string
 	observeProbeLine  func([]byte)
 
+	closeCh        chan struct{}
+	closeOnce      sync.Once
 	mu             sync.Mutex
 	cmd            *exec.Cmd
 	conn           *acp.ClientSideConnection
@@ -442,6 +445,7 @@ func NewAdapterDriver(adapter protocol.Adapter, cfg AgyDriverConfig) *AgyAcpDriv
 		cfg.RunnerVersion = "0.2.0"
 	}
 	return &AgyAcpDriver{
+		closeCh:         make(chan struct{}),
 		cfg:             cfg,
 		liveSessions:    map[acp.SessionId]bool{},
 		loadingSessions: map[acp.SessionId]bool{},
@@ -620,7 +624,12 @@ func (d *AgyAcpDriver) buildEnv() []string {
 	return env
 }
 
+func (d *AgyAcpDriver) stopPrompts() {
+	d.closeOnce.Do(func() { close(d.closeCh) })
+}
+
 func (d *AgyAcpDriver) Close(ctx context.Context) error {
+	d.stopPrompts()
 	d.mu.Lock()
 	if !d.started {
 		d.mu.Unlock()
@@ -870,15 +879,51 @@ func (d *AgyAcpDriver) SetSessionMode(ctx context.Context, sid acp.SessionId, mo
 	})
 }
 
+const acpCancelPromptGrace = 1200 * time.Millisecond
+
+var errPromptCancelGraceExpired = errors.New("acp prompt cancel grace period expired")
+
 func (d *AgyAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return acp.PromptResponse{}, err
+	}
 	conn, err := d.getConn()
 	if err != nil {
 		return acp.PromptResponse{}, err
 	}
-	return conn.Prompt(ctx, acp.PromptRequest{
+
+	// Keep this RPC alive briefly for the agent's stop reason and final usage.
+	pctx, pcancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	var graceExpired atomic.Bool
+	go func() {
+		defer pcancel()
+		select {
+		case <-done:
+			return
+		case <-d.closeCh:
+			return
+		case <-ctx.Done():
+		}
+		timer := time.NewTimer(acpCancelPromptGrace)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-d.closeCh:
+		case <-timer.C:
+			graceExpired.Store(true)
+		}
+	}()
+	resp, err := conn.Prompt(pctx, acp.PromptRequest{
 		SessionId: sid,
 		Prompt:    []acp.ContentBlock{acp.TextBlock(promptText)},
 	})
+	close(done)
+	pcancel()
+	if err != nil && graceExpired.Load() {
+		return resp, fmt.Errorf("%w: %w", errPromptCancelGraceExpired, err)
+	}
+	return resp, err
 }
 
 func (d *AgyAcpDriver) Cancel(ctx context.Context, sid acp.SessionId) error {

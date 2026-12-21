@@ -355,6 +355,15 @@ func applyLateHistoryItemTx(
 
 	case protocol.OutboxFrameState:
 		lateState := protocol.AttemptState(stringField(item.Payload, "state"))
+		var usageJSON string
+		if raw := item.Payload["tokenUsage"]; raw != nil {
+			delete(payload, "tokenUsage")
+			var usage *protocol.TokenUsage
+			if b, err := json.Marshal(raw); err == nil && json.Unmarshal(b, &usage) == nil && usage != nil {
+				usageJSON = string(b)
+				payload["tokenUsage"] = raw
+			}
+		}
 		lateDisp := protocol.AttemptExecutionDisposition(stringField(item.Payload, "executionDisposition"))
 		recvAt := int64Field(item.Payload, "runnerReceivedAt")
 		errDetail := stringField(item.Payload, "errorDetail")
@@ -362,14 +371,17 @@ func applyLateHistoryItemTx(
 			if errDetail == "" {
 				errDetail = "租约在开工前已过期，Runner 已确认未启动执行"
 			}
-			_, _ = tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				UPDATE attempts
 				SET execution_disposition = 'confirmed_unstarted',
 				    error_code = 'LEASE_EXPIRED_UNSTARTED',
 				    error_detail = ?,
+				    token_usage_json = COALESCE(NULLIF(?, ''), token_usage_json),
 				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END
 				WHERE attempt_id = ? AND state = 'expired' AND late_terminal_state = ''
-			`, errDetail, recvAt, recvAt, att.AttemptID)
+			`, errDetail, usageJSON, recvAt, recvAt, att.AttemptID); err != nil {
+				return err
+			}
 			_, _ = tx.ExecContext(ctx, `
 				UPDATE inbox_items
 				SET title = '任务租约超时 · 未启动执行', summary = ?, updated_at = ?
@@ -381,14 +393,17 @@ func applyLateHistoryItemTx(
 			if lateState == protocol.AttemptSucceeded {
 				disp = protocol.ExecutionLateCompleted
 			}
-			_, _ = tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				UPDATE attempts
 				SET execution_disposition = ?,
 				    late_terminal_state = ?,
 				    late_completed_at = CASE WHEN late_completed_at = 0 THEN ? ELSE late_completed_at END,
+				    token_usage_json = COALESCE(NULLIF(?, ''), token_usage_json),
 				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END
 				WHERE attempt_id = ?
-			`, string(disp), string(lateState), ts, recvAt, recvAt, att.AttemptID)
+			`, string(disp), string(lateState), ts, usageJSON, recvAt, recvAt, att.AttemptID); err != nil {
+				return err
+			}
 			payload["executionDisposition"] = string(disp)
 			payload["lateTerminalState"] = string(lateState)
 		}
@@ -911,7 +926,7 @@ func applyStateFrameTx(
 	if att.WBSessionID != "" {
 		sessState := protocol.SessionLive
 		lockInt := 0
-		if att.TriggerKind != protocol.TriggerRolloverSeal && (newState == protocol.AttemptNeedsVerification || sessionLocked) {
+		if sessionLocked || (att.TriggerKind != protocol.TriggerRolloverSeal && newState == protocol.AttemptNeedsVerification) {
 			sessState = protocol.SessionDead
 			lockInt = 1
 		}

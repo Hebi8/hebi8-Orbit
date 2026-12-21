@@ -1493,9 +1493,6 @@ func (s *Server) settleRolloverCandidate(ctx context.Context, cand store.Rollove
 			if cu, cuErr := s.store.GetAttemptLatestContextUsage(ctx, ps.AttemptID); cuErr == nil && cu != nil && cu.Used > 0 {
 				v := cu.Used
 				usedAfterPtr = &v
-			} else if att.TokenUsage != nil && att.TokenUsage.Input > 0 {
-				v := att.TokenUsage.Input
-				usedAfterPtr = &v
 			}
 			// If a Steer arrived right as :renew finished cleanly on gen2, commit gen2 and drain the NEW steered input!
 			drainTarget := heldInputID

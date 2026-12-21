@@ -879,7 +879,7 @@ func (s *Store) GetAttemptRecord(ctx context.Context, attemptID string) (Attempt
 func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (AttemptRecord, error) {
 	var a AttemptRecord
 	var adapter, trigger, state string
-	var partID, locationID, isolation, folderChangesJSON sql.NullString
+	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
 	var wbSessID, worktree, inputDlv, baseSHA, outDlv, compSrc, errCode, errDetail sql.NullString
 	var runnerInst, resumeState, targetEnv, deployPhase, execDisp, lateTerm sql.NullString
 	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
@@ -892,7 +892,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 
 	err := tx.QueryRowContext(ctx, `
 		SELECT a.attempt_id, a.task_id, a.project_id, a.attempt_no, a.machine_id, a.adapter,
-		       a.part_id, a.location_id, a.isolation, a.folder_changes_json,
+		       a.part_id, a.location_id, a.isolation, a.folder_changes_json, a.token_usage_json,
 		       a.wb_session_id, a.trigger_kind, a.trigger_payload_json, a.worktree_path,
 		       a.input_delivery_id, a.pinned_input_delivery, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
@@ -910,7 +910,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		WHERE a.attempt_id = ?
 	`, attemptID).Scan(
 		&a.AttemptID, &a.TaskID, &a.ProjectID, &a.AttemptNo, &a.MachineID, &adapter,
-		&partID, &locationID, &isolation, &folderChangesJSON,
+		&partID, &locationID, &isolation, &folderChangesJSON, &tokenUsageJSON,
 		&wbSessID, &trigger, &a.TriggerPayloadJSON, &worktree,
 		&inputDlv, &a.PinnedInputDelivery, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
@@ -938,6 +938,12 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	if isolation.Valid {
 		a.Isolation = protocol.LocationIsolation(isolation.String)
+	}
+	if tokenUsageJSON.String != "" {
+		var usage *protocol.TokenUsage
+		if json.Unmarshal([]byte(tokenUsageJSON.String), &usage) == nil {
+			a.TokenUsage = usage
+		}
 	}
 	if folderChangesJSON.Valid && strings.TrimSpace(folderChangesJSON.String) != "" {
 		var fc protocol.FolderChangesSummary

@@ -11,7 +11,8 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
+func startRolloverRenew(t *testing.T) (*busHubTestEnv, protocol.AttemptDispatchFrame) {
+	t.Helper()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 	_, _ = env.doAPI(t, http.MethodPut, "/api/v1/settings/rollover", map[string]any{"enabled": false}, nil)
@@ -144,7 +145,7 @@ func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
 
 	// Followup triggers :renew (switching), locking old agent_sessions BEFORE :renew finishes!
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+roTaskID+"/followup", map[string]any{
-		"message": "触发惰性切代但中途停止",
+		"message": "触发惰性切代",
 		"mode":    "queue",
 	}, nil)
 	if code != http.StatusOK && code != http.StatusCreated && code != http.StatusAccepted {
@@ -155,6 +156,41 @@ func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
 		t.Fatalf("expected TriggerRolloverRenew, got %s", dfRenew.TriggerKind)
 	}
 
+	return env, dfRenew
+}
+
+func TestRolloverRenewWithoutContextUsageLeavesUsedAfterEmpty(t *testing.T) {
+	env, renew := startRolloverRenew(t)
+	ctx := t.Context()
+	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+		Type: protocol.RunnerMsgOutboxBatch, AttemptID: renew.AttemptID, LeaseToken: renew.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: renew.AttemptID + ":run", FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{"state": protocol.AttemptRunning, "providerSessionId": "prov_ro_gen2"}},
+			{OutboxSeq: 2, EventID: renew.AttemptID + ":done", FrameType: protocol.OutboxFrameState,
+				Payload: map[string]any{"state": protocol.AttemptSucceeded, "stopReason": "end_turn",
+					"completionSource": protocol.CompletionPromptEndTurn, "tokenUsage": protocol.TokenUsage{Input: 180_000}}},
+		},
+	})
+	// The held followup dispatches only after the new generation commits.
+	env.waitDispatchForTask(t, renew.TaskID, 5*time.Second)
+	att, err := env.st.GetAttemptRecord(ctx, renew.AttemptID)
+	if err != nil || att.TokenUsage == nil || att.TokenUsage.Input != 180_000 {
+		t.Fatalf("renew billing usage = %+v, err=%v", att.TokenUsage, err)
+	}
+	tl, err := env.st.GetTaskTimeline(ctx, renew.TaskID, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tl.RolloverRuns) != 1 || tl.RolloverRuns[0].Status != protocol.RolloverStatusDone || tl.RolloverRuns[0].UsedAfter != nil || tl.ContextUsage != nil {
+		t.Fatalf("expected committed renew with an unsampled window, runs=%+v usage=%+v", tl.RolloverRuns, tl.ContextUsage)
+	}
+}
+
+func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
+	env, dfRenew := startRolloverRenew(t)
+	ctx := t.Context()
+	roTaskID := dfRenew.TaskID
 	// While :renew is switching, ContextUsage MUST still report Gen 1's 145000!
 	tlSwitching, err := env.st.GetTaskTimeline(ctx, roTaskID, 0, false)
 	if err != nil || tlSwitching.ContextUsage == nil || tlSwitching.ContextUsage.Used != 145000 {
@@ -162,7 +198,7 @@ func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
 	}
 
 	// Cancel/interrupt :renew via POST /api/tasks/{id}/cancel -> ContextUsage MUST still stay 145000!
-	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+roTaskID+"/cancel", map[string]any{}, nil)
+	code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+roTaskID+"/cancel", map[string]any{}, nil)
 	if code != http.StatusOK {
 		t.Fatalf("cancel :renew = %d: %s", code, string(raw))
 	}

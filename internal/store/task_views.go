@@ -1095,11 +1095,10 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 			a.FolderChanges = &fc
 		}
 	}
-	if tokenUsageJSON.Valid && strings.TrimSpace(tokenUsageJSON.String) != "" {
-		var tu protocol.TokenUsage
-		if json.Unmarshal([]byte(tokenUsageJSON.String), &tu) == nil &&
-			(tu.Input > 0 || tu.Output > 0 || tu.CachedRead > 0 || tu.Thought > 0) {
-			a.TokenUsage = &tu
+	if tokenUsageJSON.String != "" {
+		var usage *protocol.TokenUsage
+		if json.Unmarshal([]byte(tokenUsageJSON.String), &usage) == nil {
+			a.TokenUsage = usage
 		}
 	}
 	a.TriggerKind = protocol.TriggerKind(trigger)
