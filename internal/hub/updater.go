@@ -539,7 +539,38 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, cfg)
 }
 
+func (s *Server) activeFleetUpdateBlocker() (protocol.HandoverBlocker, bool) {
+	u := s.updates
+	if u == nil {
+		return protocol.HandoverBlocker{}, false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.running && (u.job == nil || u.job.State != protocol.UpdateRestarting) {
+		return protocol.HandoverBlocker{}, false
+	}
+	id := "fleet_update"
+	state := "running"
+	if u.job != nil {
+		if u.job.ID != "" {
+			id = u.job.ID
+		}
+		if u.job.State != "" {
+			state = string(u.job.State)
+		}
+	}
+	return protocol.HandoverBlocker{
+		TaskID: id,
+		Title:  "Fleet update in progress",
+		State:  state,
+	}, true
+}
+
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if s.fenced.Load() {
+		writeAPIError(w, 503, "ERR_HANDOVER_FENCED", "Hub handover in progress")
+		return
+	}
 	var req protocol.TriggerUpdateRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		writeAPIError(w, 400, "ERR_INVALID_JSON", err.Error())

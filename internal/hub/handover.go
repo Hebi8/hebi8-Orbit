@@ -58,7 +58,13 @@ func (s *Server) blockers(ctx context.Context) ([]protocol.HandoverBlocker, erro
 		}
 		out = append(out, b)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if b, ok := s.activeFleetUpdateBlocker(); ok {
+		out = append(out, b)
+	}
+	return out, nil
 }
 
 func (s *Server) handleHubHandover(w http.ResponseWriter, r *http.Request) {

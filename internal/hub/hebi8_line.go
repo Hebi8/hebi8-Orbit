@@ -1403,6 +1403,44 @@ func (s *Server) ensureHebi8BusInboxSubscription(ctx context.Context) (string, e
 	return mb, nil
 }
 
+func (s *Server) scheduleHebi8BusInboxCursorAdvance(upToSeq int64) {
+	if s.bus == nil || !s.bus.Enabled() || upToSeq <= 0 || s.fenced.Load() {
+		return
+	}
+	s.hebi8BusCursorSchedMu.Lock()
+	if upToSeq > s.hebi8BusCursorTarget {
+		s.hebi8BusCursorTarget = upToSeq
+	}
+	if s.hebi8BusCursorRunning {
+		s.hebi8BusCursorSchedMu.Unlock()
+		return
+	}
+	s.hebi8BusCursorRunning = true
+	s.hebi8BusCursorSchedMu.Unlock()
+
+	if !s.startBG(func() {
+		for {
+			s.hebi8BusCursorSchedMu.Lock()
+			target := s.hebi8BusCursorTarget
+			s.hebi8BusCursorTarget = 0
+			if target <= 0 || s.fenced.Load() || s.lifeCtx.Err() != nil {
+				s.hebi8BusCursorRunning = false
+				s.hebi8BusCursorSchedMu.Unlock()
+				return
+			}
+			s.hebi8BusCursorSchedMu.Unlock()
+
+			ctx, cancel := context.WithTimeout(s.lifeCtx, 15*time.Second)
+			s.advanceHebi8BusInboxCursor(ctx, target)
+			cancel()
+		}
+	}) {
+		s.hebi8BusCursorSchedMu.Lock()
+		s.hebi8BusCursorRunning = false
+		s.hebi8BusCursorSchedMu.Unlock()
+	}
+}
+
 func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) {
 	if s.bus == nil || !s.bus.Enabled() || upToSeq <= 0 {
 		return
@@ -1421,6 +1459,12 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 	acked, err := s.store.Hebi8InboxAckWatermarks(ctx)
 	if err != nil {
 		return
+	}
+	scanLimit := upToSeq
+	for _, wm := range acked {
+		if wm > scanLimit {
+			scanLimit = wm
+		}
 	}
 
 	var lastCursor int64
@@ -1449,12 +1493,20 @@ func (s *Server) advanceHebi8BusInboxCursor(ctx context.Context, upToSeq int64) 
 				TaskID   string `json:"task_id"`
 				EventSeq int64  `json:"event_seq"`
 			}
-			if json.Unmarshal(it.Payload, &p) != nil || p.TaskID == "" || p.EventSeq <= 0 || p.EventSeq > upToSeq {
-				hitBoundary = true
-				break
+			if err := json.Unmarshal(it.Payload, &p); err != nil || strings.TrimSpace(p.TaskID) == "" || p.EventSeq <= 0 {
+				log.Printf("hub hebi8: skipping malformed hebi8:inbox feed item seq=%d", it.ItemSeq)
+				if it.ItemSeq > maxConsumedItemSeq {
+					maxConsumedItemSeq = it.ItemSeq
+				}
+				continue
 			}
-			// Retired tasks can be skipped. An active task at watermark zero blocks its first item.
-			if watermark, active := acked[p.TaskID]; active && p.EventSeq > watermark {
+			// Retired tasks can be skipped up to scanLimit. An active task at watermark zero blocks its first item.
+			if watermark, active := acked[p.TaskID]; active {
+				if p.EventSeq > watermark {
+					hitBoundary = true
+					break
+				}
+			} else if p.EventSeq > scanLimit {
 				hitBoundary = true
 				break
 			}

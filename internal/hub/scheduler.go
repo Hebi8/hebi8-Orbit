@@ -1318,52 +1318,60 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 	go func() {
 		defer wg.Done()
 		runPass := func() {
-			if !s.enterWrite() {
-				return
-			}
-			defer s.writeGate.RUnlock()
-			if s.bus != nil {
-				s.bus.RetryStartAndFlushSyncs(ctx)
-			}
-			now := time.Now().UnixMilli()
-			if _, events, err := s.store.ScanExpiredAttempts(ctx, now); err == nil && len(events) > 0 {
-				s.broker.Broadcast(events...)
-				s.notifyChildTaskProgressAsync(events)
-				seenExpiredTasks := map[string]bool{}
-				for _, ev := range events {
-					if ev.TaskID != "" && !seenExpiredTasks[ev.TaskID] {
-						seenExpiredTasks[ev.TaskID] = true
-						s.syncBusTaskPresenceFromStore(ctx, ev.TaskID)
-					}
+			approvalNotices := func() []store.ExpiredApprovalNotice {
+				if !s.enterWrite() {
+					return nil
 				}
-			}
-			// Recover any orphaned rollover :seal/:renew runs left behind after lease expiry or restart.
-			s.recoverOrphanedRolloverRuns(ctx)
-			// B7: Proactively expire timed-out pending approvals even without human click, and unblock runners.
-			if notices, events, err := s.store.ScanExpiredApprovals(ctx, now); err == nil {
-				if len(events) > 0 {
+				defer s.writeGate.RUnlock()
+				if s.bus != nil {
+					s.bus.RetryStartAndFlushSyncs(ctx)
+				}
+				now := time.Now().UnixMilli()
+				if _, events, err := s.store.ScanExpiredAttempts(ctx, now); err == nil && len(events) > 0 {
 					s.broker.Broadcast(events...)
-				}
-				for _, n := range notices {
-					if n.MachineID != "" {
-						_ = s.runners.SendApprovalDecision(n.MachineID, protocol.ApprovalDecisionFrame{
-							Type:          protocol.RunnerMsgApprovalDecide,
-							ApprovalID:    n.Decision.ApprovalID,
-							DecisionID:    n.Decision.DecisionID,
-							AttemptID:     n.Decision.AttemptID,
-							PayloadSHA256: n.Decision.PayloadSHA256,
-							DecidedBy:     n.Decision.DecidedBy,
-							Expired:       true,
-						})
+					s.notifyChildTaskProgressAsync(events)
+					seenExpiredTasks := map[string]bool{}
+					for _, ev := range events {
+						if ev.TaskID != "" && !seenExpiredTasks[ev.TaskID] {
+							seenExpiredTasks[ev.TaskID] = true
+							s.syncBusTaskPresenceFromStore(ctx, ev.TaskID)
+						}
 					}
 				}
+				// Recover any orphaned rollover :seal/:renew runs left behind after lease expiry or restart.
+				s.recoverOrphanedRolloverRuns(ctx)
+				// B7: Proactively expire timed-out pending approvals even without human click; send WS frames outside writeGate.
+				var expiredNotices []store.ExpiredApprovalNotice
+				if notices, events, err := s.store.ScanExpiredApprovals(ctx, now); err == nil {
+					if len(events) > 0 {
+						s.broker.Broadcast(events...)
+					}
+					expiredNotices = notices
+				}
+				// B9: Recover any durable pending_queue_drain tasks across Hub restarts.
+				s.drainPendingQueues(ctx)
+				// Recover interrupted Wave 2 pipeline handoffs, review-gate steps, and undelivered busd wakeups.
+				s.RecoverPendingOrchestration(ctx)
+				// P1 #5: Recover & retry any durable pending child_parent_notifications across restarts / transient errors.
+				s.ProcessPendingChildNotifications(ctx)
+				return expiredNotices
+			}()
+			for _, n := range approvalNotices {
+				if ctx.Err() != nil {
+					break
+				}
+				if n.MachineID != "" {
+					_ = s.runners.SendApprovalDecision(n.MachineID, protocol.ApprovalDecisionFrame{
+						Type:          protocol.RunnerMsgApprovalDecide,
+						ApprovalID:    n.Decision.ApprovalID,
+						DecisionID:    n.Decision.DecisionID,
+						AttemptID:     n.Decision.AttemptID,
+						PayloadSHA256: n.Decision.PayloadSHA256,
+						DecidedBy:     n.Decision.DecidedBy,
+						Expired:       true,
+					})
+				}
 			}
-			// B9: Recover any durable pending_queue_drain tasks across Hub restarts.
-			s.drainPendingQueues(ctx)
-			// Recover interrupted Wave 2 pipeline handoffs, review-gate steps, and undelivered busd wakeups.
-			s.RecoverPendingOrchestration(ctx)
-			// P1 #5: Recover & retry any durable pending child_parent_notifications across restarts / transient errors.
-			s.ProcessPendingChildNotifications(ctx)
 		}
 		// Run an immediate startup recovery pass
 		runPass()

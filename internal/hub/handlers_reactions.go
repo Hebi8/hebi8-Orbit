@@ -17,9 +17,12 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func (s *Server) taskOwnsBusMessage(ctx context.Context, taskID, msgID string) bool {
-	if !s.bus.Enabled() || strings.TrimSpace(taskID) == "" || strings.TrimSpace(msgID) == "" {
-		return false
+func (s *Server) taskOwnsBusMessage(ctx context.Context, taskID, msgID string) (bool, error) {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(msgID) == "" {
+		return false, nil
+	}
+	if !s.bus.Enabled() {
+		return false, errBusUnavailable
 	}
 	var resp busReadMessagesResponse
 	err := s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/messages/read", busReadMessagesRequest{
@@ -28,14 +31,17 @@ func (s *Server) taskOwnsBusMessage(ctx context.Context, taskID, msgID string) b
 		MsgID:     strings.TrimSpace(msgID),
 	}, &resp)
 	if err != nil {
-		return false
+		if isDefiniteBus4xxReject(err) {
+			return false, nil
+		}
+		return false, err
 	}
 	for _, m := range resp.Messages {
 		if strings.TrimSpace(m.MsgID) == strings.TrimSpace(msgID) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func isDefiniteBus4xxReject(err error) bool {
@@ -328,9 +334,16 @@ func (s *Server) handlePostTaskReaction(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, "ERR_REACTION_VALIDATE", err.Error())
 		return
 	}
-	if !matchedLocalEvent && !s.taskOwnsBusMessage(r.Context(), taskID, req.TargetID) {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "targetId does not match any prose event or bus message in this session")
-		return
+	if !matchedLocalEvent {
+		owns, bErr := s.taskOwnsBusMessage(r.Context(), taskID, req.TargetID)
+		if bErr != nil {
+			writeBusUpstreamError(w, bErr)
+			return
+		}
+		if !owns {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "targetId does not match any prose event or bus message in this session")
+			return
+		}
 	}
 
 	actorID := actorFromContext(r.Context())

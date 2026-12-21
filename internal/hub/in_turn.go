@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
@@ -165,7 +166,9 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	if n, err := w.Write(body); err != nil || n != len(body) {
 		return
 	}
-	if err := s.confirmInTurnInputs(r.Context(), req.CallerTaskID, req.CallerAttemptID, receipts); err != nil {
+	detCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	if err := s.confirmInTurnInputs(detCtx, req.CallerTaskID, req.CallerAttemptID, receipts); err != nil {
 		log.Printf("hub bus: confirm legacy in-turn read: %v", err)
 	}
 }

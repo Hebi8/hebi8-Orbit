@@ -821,3 +821,53 @@ func TestStaleInFlightChildReceiptRejectedWhenGenerationReplaced(t *testing.T) {
 		t.Fatalf("expected replacement succeeded notification to remain pending, got %+v err=%v", pendingAfter, err)
 	}
 }
+
+func TestLateOutboxFinalizesProvisionalExpiryAndRollbackClearsMeta(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// 1. Late outbox batch on a provisionally expired attempt reports FinalizedExpired=true.
+	att := runningLease(t, s, "")
+	scanMissedLease(t, s, att.AttemptID)
+	res, err := s.IngestOutboxBatch(ctx, "mac-node", "run_live", protocol.AttemptOutboxBatchFrame{
+		AttemptID: att.AttemptID, LeaseToken: att.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2, EventID: "late_state", FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{"state": "running"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.AcceptedMode != protocol.OutboxModeLateHistory || !res.FinalizedExpired {
+		t.Fatalf("expected OutboxModeLateHistory with FinalizedExpired=true, got %+v", res)
+	}
+	after, err := s.GetAttemptRecord(ctx, att.AttemptID)
+	if err != nil || after.ErrorCode != "RUNNER_LEASE_LOST" {
+		t.Fatalf("expected finalized error_code=RUNNER_LEASE_LOST, got %+v err=%v", after, err)
+	}
+
+	// 2. RollbackDispatchedAttemptLease clears hebi8_inbox_ack_json and dispatched_decision_seq.
+	cr, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "proj-a", Goal: "Rollback meta test",
+		MachineID: "mac-node", Adapter: protocol.AdapterAgy, CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispNow := time.Now().UnixMilli()
+	bound, _, err := s.TryBindAttemptDispatchedWithLease(
+		ctx, cr.Attempt.AttemptID, "run_unsent", map[string]int64{"tsk_other": 42}, 9, dispNow, 45000,
+	)
+	if err != nil || !bound {
+		t.Fatalf("TryBindAttemptDispatchedWithLease: bound=%v err=%v", bound, err)
+	}
+	rolledBack, err := s.RollbackDispatchedAttemptLease(ctx, cr.Attempt.AttemptID, "run_unsent", dispNow)
+	if err != nil || !rolledBack {
+		t.Fatalf("RollbackDispatchedAttemptLease: rolledBack=%v err=%v", rolledBack, err)
+	}
+	rbRec, err := s.GetAttemptRecord(ctx, cr.Attempt.AttemptID)
+	if err != nil || rbRec.RunnerInstanceID != "" || rbRec.Hebi8InboxAckJSON != "" || rbRec.DispatchedDecisionSeq != 0 {
+		t.Fatalf("expected clean rollback of dispatch metadata, got %+v err=%v", rbRec, err)
+	}
+}

@@ -623,6 +623,8 @@ func (s *Store) RollbackDispatchedAttemptLease(
 		res, err := tx.ExecContext(ctx, `
 			UPDATE attempts
 			SET runner_instance_id = NULL,
+			    hebi8_inbox_ack_json = '',
+			    dispatched_decision_seq = 0,
 			    dispatched_at = 0
 			WHERE attempt_id = ?
 			  AND state = 'leased'

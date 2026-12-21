@@ -399,23 +399,6 @@ func (g *RunnerGateway) CallRPC(
 	}
 }
 
-// DispatchAttempt sends an attempt.dispatch frame to machineID if connected.
-func (g *RunnerGateway) DispatchAttempt(machineID string, frame protocol.AttemptDispatchFrame) (string, error) {
-	return g.DispatchAttemptWithHook(machineID, frame, nil)
-}
-
-// DispatchAttemptWithHook sends an attempt.dispatch frame synchronously via the runner's serialized
-// write pump, running onStart right before conn.Write so dispatch binding and subsequent cancel frames
-// are strictly ordered on the wire (B10).
-func (g *RunnerGateway) DispatchAttemptWithHook(machineID string, frame protocol.AttemptDispatchFrame, onStart func(runnerInstanceID string) error) (string, error) {
-	return g.DispatchAttemptWithLeaseHook(machineID, frame, func(runnerInstanceID string, f *protocol.AttemptDispatchFrame) error {
-		if onStart != nil {
-			return onStart(runnerInstanceID)
-		}
-		return nil
-	}, nil)
-}
-
 // DispatchAttemptWithLeaseHook serializes onStart + dynamic frame marshaling inside the runner's
 // write pump so ServerTime, DispatchedAt, and LeaseExpiresAt on the wire match SQLite down to the ms,
 // and invokes onProvenUnsent if the frame fails before any bytes can be transmitted on the socket.
@@ -1002,7 +985,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		})
 		if ingestRes.AcceptedMode == protocol.OutboxModeActive {
 			if ingestRes.Hebi8InboxAckedBusSeq > 0 && s.bus != nil && s.bus.Enabled() {
-				s.advanceHebi8BusInboxCursor(ctx, ingestRes.Hebi8InboxAckedBusSeq)
+				s.scheduleHebi8BusInboxCursorAdvance(ingestRes.Hebi8InboxAckedBusSeq)
 			}
 			if s.bus != nil {
 				if ingestRes.EnteredRunning {
@@ -1024,6 +1007,9 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			if len(ingestRes.Events) > 0 {
 				s.notifyChildTaskProgressAsync(ingestRes.Events)
 			}
+		}
+		if ingestRes.FinalizedExpired {
+			s.triggerDeferredOrchestrationRecoveryAsync()
 		}
 
 		// B10: If an active attempt sending outbox frames has persisted cancel_requested=1, re-send cancel.

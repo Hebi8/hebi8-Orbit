@@ -195,3 +195,25 @@ func TestHebi8InboxAckNewerTaskBeforeOlderDrainsBothMirrors(t *testing.T) {
 	env.ack(t, protocol.Hebi8InboxAckRequest{TaskIDs: []string{newer}}, 1, before...)
 	env.ack(t, protocol.Hebi8InboxAckRequest{TaskIDs: []string{older}}, 0)
 }
+
+func TestHebi8InboxCursorSkipsMalformedPayloadAndHonorsWatermarks(t *testing.T) {
+	env := setupInboxCursor(t)
+	a, b := env.create(t, "TaskA", 201), env.create(t, "TaskB", 202)
+
+	// Inject a poison feed item with empty task_id / zero event_seq ahead of valid items.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/v1/bus/ingest", map[string]any{
+		"topic_id": "hebi8:inbox", "topic_kind": "custom", "suppress_wake": true,
+		"dedup_key": "malformed-head", "title": "Corrupt",
+		"payload": map[string]any{"task_id": "", "event_seq": 0},
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("ingest malformed = %d: %s", code, raw)
+	}
+	env.ingest(t, a, 201)
+	env.ingest(t, b, 202)
+
+	// Acknowledge newer task B (202) first, then older task A with explicit lower UpToSeq=201:
+	// cursor must skip the poison item AND advance past both 201 and already-watermarked 202!
+	env.ack(t, protocol.Hebi8InboxAckRequest{TaskIDs: []string{b}, UpToSeq: 202}, 1, 201, 202)
+	env.ack(t, protocol.Hebi8InboxAckRequest{TaskIDs: []string{a}, UpToSeq: 201}, 0)
+}

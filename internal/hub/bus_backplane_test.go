@@ -353,3 +353,62 @@ func TestBusAdminReadRequestsAreStrictlyPassive(t *testing.T) {
 		t.Fatalf("empty list or extra calls: %+v", subs)
 	}
 }
+
+func TestBackplaneStatusMissingHealthAndReactionUpstreamError(t *testing.T) {
+	st := backplaneStatus(map[string]any{"enabled": true, "healthy": true})
+	if !st.Enabled || !st.Healthy || st.Fenced != nil {
+		t.Fatalf("unexpected status on missing health struct: %+v", st)
+	}
+
+	s := newTransportHub(t)
+	ctx := t.Context()
+	if err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO projects(project_id,display_name,repo_identity,mirror_bare_path,config_json,updated_at) VALUES('orbit','Orbit','folder:orbit','','{}',1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cr, err := s.store.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "orbit", Goal: "Reaction upstream test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readCode atomic.Int32
+	readCode.Store(http.StatusServiceUnavailable)
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/healthz" {
+			fmt.Fprint(w, `{"status":"ok","pid":11,"instance_id":"rx","fenced":false}`)
+			return
+		}
+		if r.URL.Path == "/v1/messages/read" {
+			code := int(readCode.Load())
+			http.Error(w, `{"error":{"code":"ERR_UPSTREAM","message":"upstream check"}}`, code)
+			return
+		}
+		http.Error(w, "unexpected path", http.StatusInternalServerError)
+	})
+
+	postReaction := func(actionID string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"targetId":"msg_missing","emoji":"👍","active":true,"actionId":%q}`, actionID)
+		r := httptest.NewRequest(http.MethodPost, "/api/tasks/"+cr.Task.TaskID+"/reactions", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5000"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Orbit-Request", "1")
+		r.Header.Set("X-Orbit-Dev-Token", "test")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	w503 := postReaction("act_upstream_503")
+	if w503.Code != http.StatusBadGateway && w503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 502/503 on busd failure, got %d: %s", w503.Code, w503.Body.String())
+	}
+
+	readCode.Store(http.StatusNotFound)
+	w404 := postReaction("act_definite_404")
+	if w404.Code != http.StatusBadRequest || !strings.Contains(w404.Body.String(), "ERR_INVALID_INPUT") {
+		t.Fatalf("expected 400 ERR_INVALID_INPUT on definite 4xx miss, got %d: %s", w404.Code, w404.Body.String())
+	}
+}
