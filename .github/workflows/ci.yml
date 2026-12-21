@@ -130,13 +130,25 @@ jobs:
         if: *full
         env:
           CGO_ENABLED: '0'
+        shell: bash
         run: |
-          GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/...
-          GOOS=darwin GOARCH=arm64 go -C busd build -o /dev/null ./cmd/h8o-busd
-          GOOS=darwin GOARCH=arm64 go -C desktop build -o /dev/null .
-          GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/h8o
-          GOOS=windows GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
-          GOOS=windows GOARCH=amd64 go -C desktop build -o /dev/null .
-          GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/...
-          GOOS=linux GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
-          GOOS=linux GOARCH=amd64 go -C desktop build -o /dev/null .
+          set -euo pipefail
+          pids=()
+          (
+            GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/...
+            GOOS=darwin GOARCH=arm64 go -C busd build -o /dev/null ./cmd/h8o-busd
+            GOOS=darwin GOARCH=arm64 go -C desktop build -o /dev/null .
+          ) & pids+=($!)
+          (
+            GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/h8o
+            GOOS=windows GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
+            GOOS=windows GOARCH=amd64 go -C desktop build -o /dev/null .
+          ) & pids+=($!)
+          (
+            GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/...
+            GOOS=linux GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
+            GOOS=linux GOARCH=amd64 go -C desktop build -o /dev/null .
+          ) & pids+=($!)
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done

@@ -18,7 +18,7 @@ Pull requests and pushes to `master` also check the incoming commit range for kn
 
 Only the three bracketed markers trigger a build on push. They are case-insensitive and apply to the last commit in the push. For example, `docs: prepare v0.3.7 [CI]` verifies the whole snapshot, including earlier daily changes.
 
-Full CI checks generated protocol types, runs frontend tests, builds the web UI once, runs Go vet and race tests for the core, CLI, bus daemon and desktop client, and checks pure-Go builds for Linux, macOS and Windows.
+Full CI checks generated protocol types, runs frontend tests, builds the web UI once, runs Go vet and race tests for the core, CLI, bus daemon and desktop client, and checks pure-Go builds in parallel for Linux, macOS and Windows.
 
 ## Verify before release
 
@@ -41,19 +41,20 @@ Append a suffix such as `-rc.1` to publish a prerelease (for example, `v0.3.7-rc
 
 ## How Release verifies a commit
 
-Release looks up push and manual CI runs for the exact SHA. Pull requests test a synthetic merge commit. If a tag push finds no matching run, Release retries after five seconds. It waits for active runs and refreshes the list before checking jobs.
+Release looks up push and manual CI runs for the exact SHA. If a tag push finds no matching run, Release retries after five seconds. It waits for active runs and refreshes the list before checking jobs.
 
-1. Reuse any single run where both `Privacy Hygiene` and `Build, Test & Cross-Compile` succeeded. A green workflow with a skipped build is insufficient.
-2. Without a verified run, stop before packaging if either job failed, timed out, failed to start, or requires action. The gate logs the run URL.
-3. Otherwise run `fallback-verify` once. This covers missing runs, privacy-only pushes, and cancelled or skipped builds.
+1. Stop before packaging if any matching direct or merged-PR CI run failed, timed out, failed to start, or requires action. The gate logs the run URL.
+2. Reuse any direct push or manual run where both `Privacy Hygiene` and the full `Build, Test & Cross-Compile` suite (including cross-platform builds) succeeded.
+3. For an ordinary `master` merge commit where `Privacy Hygiene` passed on `master` and `Build, Test & Cross-Compile` was skipped, reuse the merged `master`-targeted pull request's full CI run when the PR head shares the exact Git tree SHA, ran after the parent commit landed on `master`, and completed all non-docs verification steps without failure.
+4. Otherwise run `fallback-verify` once. This covers direct unverified pushes, documentation-only PRs, diverged merges, and cancelled or missing builds.
 
 `fallback-verify` retries a failed test once so a timing-sensitive test cannot block a release on its own. Vitest runs with `--retry=1`, and each Go module runs through [`scripts/go-test-retry.sh`](../../scripts/go-test-retry.sh), which reruns only the failed packages. A test that passes only on the retry appears as a `Flaky … test` warning annotation and in the job summary; fix it rather than relying on the retry. A second failure still stops the release. Pull requests, manual CI and `[ci]` pushes keep the single-run behavior.
 
 ## Package and publish
 
-After verification, Linux and macOS package in parallel. The self-hosted `orbit-mini` runner uses local Go and pnpm caches, signs and notarizes the app with the configured Apple credentials, and removes build outputs after upload.
+After verification, `build-web` compiles the embedded web workbench (`web/dist`) once and shares it as a short-lived artifact with the Linux and macOS packaging jobs, which run in parallel. The self-hosted `orbit-mini` runner uses its local Go cache, signs and notarizes the app with the configured Apple credentials, and removes build outputs after upload.
 
-Release requires exactly nine nonempty files for one version before publication.
+Release downloads only `release-*` artifacts and requires exactly nine nonempty files for one version before publication.
 
 | Packages | Platforms and formats | Count |
 | --- | --- | ---: |
