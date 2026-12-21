@@ -14,6 +14,7 @@ on:
 permissions:
   contents: write
   actions: read
+  pull-requests: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -78,43 +79,122 @@ jobs:
         id: ci
         shell: bash
         run: |
-          # Pull requests test a synthetic merge commit.
+          set -euo pipefail
+
+          iso_epoch() {
+            python3 -c 'import datetime, sys; print(int(datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).timestamp()))' "$1"
+          }
           direct_runs() {
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" --paginate |
               jq -cs '[.[].workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]'
           }
+          inspect_run() {
+            local run_id="$1" wf_conclusion="$2"
+            case "$wf_conclusion" in
+              failure|timed_out|startup_failure|action_required)
+                echo "failed"
+                return 0
+                ;;
+            esac
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" | jq -r '
+              .jobs | INDEX(.name) |
+              .["Privacy Hygiene"] as $pj |
+              .["Build, Test & Cross-Compile"] as $vj |
+              ($pj.conclusion // "") as $p |
+              ($vj.conclusion // "") as $v |
+              (($vj.steps // []) | map(select(.name == "Check pure-Go cross-platform builds"))[0].conclusion // "") as $xcompile |
+              if ([$p, $v] | any(IN("failure", "timed_out", "startup_failure", "action_required"))) then "failed"
+              elif ($p == "success" and $v == "success" and $xcompile == "success") then "verified"
+              elif ($p == "success" and $v == "skipped") then "privacy_only"
+              else "unverified" end'
+          }
+
           runs=$(direct_runs)
           if [[ "$GITHUB_EVENT_NAME" == push && "$runs" == '[]' ]]; then
             # A tag push can arrive just before the matching master run is indexed.
             sleep 5
             runs=$(direct_runs)
           fi
-          while active_id=$(jq -er 'first(.[] | select(.status != "completed").id)' <<< "$runs"); do
-            gh run watch "$active_id" || true
+          while active_id=$(jq -er 'first(.[] | select(.status != "completed").id)' <<< "$runs" 2>/dev/null); do
+            echo "Waiting for active CI run $active_id on $GITHUB_SHA..."
+            sleep 5
             runs=$(direct_runs)
           done
 
-          # A successful workflow can have a skipped build. Require both jobs in one run.
           failed_url=
-          while read -r id url; do
-            result=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs" | jq -r '
-              .jobs | INDEX(.name) |
-              [.["Privacy Hygiene"].conclusion, .["Build, Test & Cross-Compile"].conclusion] |
-              if all(. == "success") then "verified"
-              elif any(IN("failure", "timed_out", "startup_failure", "action_required")) then "failed"
-              else "unverified" end')
-            if [[ "$result" == verified ]]; then
-              echo "CI passed for $GITHUB_SHA at $url"
-              echo "needs_verify=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            elif [[ "$result" == failed ]]; then
+          verified_url=
+          privacy_ok_url=
+          while IFS=$'\t' read -r id wf_conc url; do
+            [[ -n "$id" ]] || continue
+            result=$(inspect_run "$id" "$wf_conc")
+            if [[ "$result" == failed && -z "$failed_url" ]]; then
               failed_url="$url"
+            elif [[ "$result" == verified && -z "$verified_url" ]]; then
+              verified_url="$url"
+            elif [[ "$result" == privacy_only && -z "$privacy_ok_url" ]]; then
+              privacy_ok_url="$url"
             fi
-          done < <(jq -r '.[] | [.id, .html_url] | @tsv' <<< "$runs")
+          done < <(jq -r '.[] | [.id, (.conclusion // ""), .html_url] | @tsv' <<< "$runs")
           if [[ -n "$failed_url" ]]; then
             echo "::error::CI failed for $GITHUB_SHA at $failed_url"
             exit 1
           fi
+          if [[ -n "$verified_url" ]]; then
+            echo "CI passed for $GITHUB_SHA at $verified_url"
+            echo "needs_verify=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Normal master pushes run Privacy Hygiene (including attribution on the
+          # merged commit) and skip Build, Test & Cross-Compile when already verified
+          # on the PR. Reuse the PR run only when the merged Git tree is identical,
+          # the PR targeted master at the release commit's parent, and every non-skipped
+          # verification step ran and passed after that base landed.
+          if [[ -n "$privacy_ok_url" ]]; then
+            release_commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}")
+            release_tree=$(jq -r '.commit.tree.sha' <<< "$release_commit")
+            base_parent=$(jq -r '.parents[0].sha // empty' <<< "$release_commit")
+            if [[ -n "$release_tree" && -n "$base_parent" ]]; then
+              base_date=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${base_parent}" --jq '.commit.committer.date')
+              base_epoch=$(iso_epoch "$base_date")
+              pulls=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")
+              while IFS=$'\t' read -r pr_num pr_head; do
+                [[ -n "$pr_head" ]] || continue
+                pr_head_tree=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${pr_head}" --jq '.commit.tree.sha')
+                [[ "$pr_head_tree" == "$release_tree" ]] || continue
+                pr_runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${pr_head}&per_page=20" --paginate |
+                  jq -cs --argjson pr_num "$pr_num" --arg base "$base_parent" '
+                    [.[].workflow_runs[] |
+                      select(.event == "pull_request" and .status == "completed") |
+                      select(((.pull_requests // []) | length) == 0 or any(.pull_requests[]; .number == $pr_num and .base.sha == $base))]')
+                pr_failed_url=
+                pr_verified_url=
+                while IFS=$'\t' read -r pr_run_id pr_conc pr_started pr_run_url; do
+                  [[ -n "$pr_run_id" && -n "$pr_started" ]] || continue
+                  run_epoch=$(iso_epoch "$pr_started")
+                  (( run_epoch >= base_epoch )) || continue
+                  pr_res=$(inspect_run "$pr_run_id" "$pr_conc")
+                  if [[ "$pr_res" == failed && -z "$pr_failed_url" ]]; then
+                    pr_failed_url="$pr_run_url"
+                  elif [[ "$pr_res" == verified && -z "$pr_verified_url" ]]; then
+                    pr_verified_url="$pr_run_url"
+                  fi
+                done < <(jq -r '.[] | [.id, (.conclusion // ""), (.run_started_at // .created_at // ""), .html_url] | @tsv' <<< "$pr_runs")
+                if [[ -n "$pr_failed_url" ]]; then
+                  echo "::error::PR #${pr_num} CI failed for $pr_head at $pr_failed_url"
+                  exit 1
+                fi
+                if [[ -n "$pr_verified_url" ]]; then
+                  echo "Reusing verified PR #${pr_num} CI ($pr_verified_url) + master privacy gate ($privacy_ok_url) for identical tree $release_tree"
+                  echo "needs_verify=false" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              done < <(jq -r --arg sha "$GITHUB_SHA" --arg base "$base_parent" '
+                .[] | select(.merged_at != null and .merge_commit_sha == $sha and .base.ref == "master" and .base.sha == $base) |
+                [.number, .head.sha] | @tsv' <<< "$pulls")
+            fi
+          fi
+
           echo "needs_verify=true" >> "$GITHUB_OUTPUT"
 
   fallback-verify:
@@ -123,16 +203,14 @@ jobs:
     if: needs.gate.outputs.needs_verify == 'true'
     uses: ./.github/workflows/ci.yml
 
-  build-cli-and-server:
-    name: Build CLI, Hub & Runner
+  build-web:
+    name: Build Embedded Web UI
     needs: [gate, fallback-verify]
     if: >-
       !failure() && !cancelled() &&
       needs.gate.result == 'success' &&
       (needs.fallback-verify.result == 'success' || needs.fallback-verify.result == 'skipped')
     runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ needs.gate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -148,14 +226,46 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
-      - name: Build embedded web UI
+      - name: Build embedded web UI (web/dist)
         run: |
           pnpm --dir web install --frozen-lockfile
           make build-web
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  build-cli-and-server:
+    name: Build CLI, Hub & Runner
+    needs: [gate, build-web]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.gate.result == 'success' &&
+      needs.build-web.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
       - name: Cross-compile & package CLI / Hub / Runner archives
+        shell: bash
         run: |
           set -euo pipefail
+          test -f web/dist/index.html
+          test -d web/dist/assets
           COMMIT="$(git rev-parse --short HEAD)"
           BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.BuildDate=${BUILT}"
@@ -174,27 +284,39 @@ jobs:
             tar -C dist/stage -czf "dist/release/hebi8-orbit-${VERSION}-${os}-${arch}.tar.gz" "h8o-${VERSION}-${os}-${arch}"
           }
 
-          build_unix linux amd64
-          build_unix linux arm64
-          build_unix darwin arm64
-          build_unix darwin amd64
+          pids=()
+          (
+            build_unix linux amd64
+            mkdir -p "dist/stage/h8o-client-${VERSION}-linux-amd64"
+            (cd desktop && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
+              -o "../dist/stage/h8o-client-${VERSION}-linux-amd64/h8o-client" .)
+            tar -C dist/stage -czf "dist/release/h8o-client-${VERSION}-linux-amd64.tar.gz" "h8o-client-${VERSION}-linux-amd64"
+          ) & pids+=($!)
+          (
+            build_unix linux arm64
+          ) & pids+=($!)
+          (
+            build_unix darwin arm64
+          ) & pids+=($!)
+          (
+            build_unix darwin amd64
+          ) & pids+=($!)
+          (
+            # Windows CLI + pure-Go desktop client (mygo)
+            mkdir -p "dist/stage/h8o-cli-${VERSION}-windows-amd64"
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
+              -o "dist/stage/h8o-cli-${VERSION}-windows-amd64/h8o.exe" ./cmd/h8o
+            (cd dist/stage && zip -rq "../release/h8o-cli-${VERSION}-windows-amd64.zip" "h8o-cli-${VERSION}-windows-amd64")
 
-          # Windows CLI + desktop client
-          mkdir -p "dist/stage/h8o-cli-${VERSION}-windows-amd64"
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
-            -o "dist/stage/h8o-cli-${VERSION}-windows-amd64/h8o.exe" ./cmd/h8o
-          (cd dist/stage && zip -rq "../release/h8o-cli-${VERSION}-windows-amd64.zip" "h8o-cli-${VERSION}-windows-amd64")
+            mkdir -p "dist/stage/h8o-client-${VERSION}-windows-amd64"
+            (cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS -H=windowsgui" \
+              -o "../dist/stage/h8o-client-${VERSION}-windows-amd64/h8o-client.exe" .)
+            (cd dist/stage && zip -rq "../release/h8o-client-${VERSION}-windows-amd64.zip" "h8o-client-${VERSION}-windows-amd64")
+          ) & pids+=($!)
 
-          # Linux & Windows pure-Go desktop client (mygo)
-          mkdir -p "dist/stage/h8o-client-${VERSION}-linux-amd64"
-          (cd desktop && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
-            -o "../dist/stage/h8o-client-${VERSION}-linux-amd64/h8o-client" .)
-          tar -C dist/stage -czf "dist/release/h8o-client-${VERSION}-linux-amd64.tar.gz" "h8o-client-${VERSION}-linux-amd64"
-
-          mkdir -p "dist/stage/h8o-client-${VERSION}-windows-amd64"
-          (cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS -H=windowsgui" \
-            -o "../dist/stage/h8o-client-${VERSION}-windows-amd64/h8o-client.exe" .)
-          (cd dist/stage && zip -rq "../release/h8o-client-${VERSION}-windows-amd64.zip" "h8o-client-${VERSION}-windows-amd64")
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -203,11 +325,11 @@ jobs:
 
   build-macos-client:
     name: Package macOS Desktop Client (hebi8-Orbit.app + DMG)
-    needs: [gate, fallback-verify]
+    needs: [gate, build-web]
     if: >-
       !failure() && !cancelled() &&
       needs.gate.result == 'success' &&
-      (needs.fallback-verify.result == 'success' || needs.fallback-verify.result == 'skipped')
+      needs.build-web.result == 'success'
     runs-on: [self-hosted, macOS, ARM64, orbit-mini]
     env:
       VERSION: ${{ needs.gate.outputs.version }}
@@ -217,17 +339,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - uses: pnpm/action-setup@v4
+      - uses: actions/download-artifact@v4
         with:
-          version: 10
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Build embedded Web workbench (web/dist)
-        run: |
-          pnpm --dir web install --frozen-lockfile
-          make build-web
+          name: web-dist
+          path: web/dist
 
       - name: Build & package hebi8-Orbit.app + DMG (darwin/arm64)
         env:
@@ -242,6 +357,8 @@ jobs:
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
+          test -f web/dist/index.html
+          test -d web/dist/assets
           COMMIT="$(git rev-parse --short HEAD)"
           BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           bash scripts/package-mac-app.sh "$VERSION" "$COMMIT" "$BUILT" dist/macos
@@ -267,6 +384,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist/all
           merge-multiple: true
 
