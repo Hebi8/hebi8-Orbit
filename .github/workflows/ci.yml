@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request' && !startsWith(github.ref, 'refs/pull/') && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
           fetch-depth: 0
       - run: make check-privacy
       - name: Check incoming commit attribution
@@ -33,7 +34,19 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           TIP: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: make check-attribution
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE}" 2>/dev/null || true
+          fi
+          if ! git cat-file -e "${TIP}^{commit}" 2>/dev/null; then
+            if [[ -n "${PR_NUMBER}" ]]; then
+              git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head" 2>/dev/null || true
+            fi
+            git cat-file -e "${TIP}^{commit}" 2>/dev/null || git fetch --no-tags origin "${TIP}" 2>/dev/null || true
+          fi
+          make check-attribution
 
   verify:
     name: Build, Test & Cross-Compile
@@ -51,6 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request' && !startsWith(github.ref, 'refs/pull/') && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
           fetch-depth: 0
 
       - name: Check for documentation-only changes
@@ -59,8 +73,18 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE_SHA}" 2>/dev/null || exit 0
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            if [[ -n "${PR_NUMBER}" ]]; then
+              git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head" 2>/dev/null || true
+            fi
+            git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}" 2>/dev/null || exit 0
+          fi
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || exit 0
           git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || exit 0
 
@@ -149,6 +173,10 @@ jobs:
             GOOS=linux GOARCH=amd64 go -C busd build -o /dev/null ./cmd/h8o-busd
             GOOS=linux GOARCH=amd64 go -C desktop build -o /dev/null .
           ) & pids+=($!)
+          rc=0
           for pid in "${pids[@]}"; do
-            wait "$pid"
+            wait "$pid" || rc=$?
           done
+          if (( rc != 0 )); then
+            exit "$rc"
+          fi

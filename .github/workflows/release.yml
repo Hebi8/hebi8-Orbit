@@ -86,26 +86,33 @@ jobs:
           }
           direct_runs() {
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" --paginate |
-              jq -cs '[.[].workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]'
+              jq -cs '
+                [.[].workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] |
+                sort_by((.run_started_at // .created_at // ""), .id) | reverse'
           }
           inspect_run() {
             local run_id="$1" wf_conclusion="$2"
             case "$wf_conclusion" in
-              failure|timed_out|startup_failure|action_required)
-                echo "failed"
+              startup_failure|action_required)
+                echo "privacy_failed"
+                return 0
+                ;;
+              cancelled|skipped|neutral)
+                echo "unverified"
                 return 0
                 ;;
             esac
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" | jq -r '
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" | jq -r --arg wf "$wf_conclusion" '
               .jobs | INDEX(.name) |
               .["Privacy Hygiene"] as $pj |
               .["Build, Test & Cross-Compile"] as $vj |
               ($pj.conclusion // "") as $p |
               ($vj.conclusion // "") as $v |
               (($vj.steps // []) | map(select(.name == "Check pure-Go cross-platform builds"))[0].conclusion // "") as $xcompile |
-              if ([$p, $v] | any(IN("failure", "timed_out", "startup_failure", "action_required"))) then "failed"
-              elif ($p == "success" and $v == "success" and $xcompile == "success") then "verified"
-              elif ($p == "success" and $v == "skipped") then "privacy_only"
+              if ($pj == null or ([$p] | any(IN("failure", "timed_out", "startup_failure", "action_required")))) then "privacy_failed"
+              elif ([$v, $wf] | any(IN("failure", "timed_out", "startup_failure", "action_required"))) then "verify_failed"
+              elif ($p == "success" and $v == "success" and $xcompile == "success" and $wf == "success") then "verified"
+              elif ($p == "success" and $v == "skipped" and $wf == "success") then "privacy_only"
               else "unverified" end'
           }
 
@@ -121,35 +128,43 @@ jobs:
             runs=$(direct_runs)
           done
 
-          failed_url=
-          verified_url=
+          push_privacy_url=
+          latest_verify_state=
+          latest_verify_url=
           privacy_ok_url=
-          while IFS=$'\t' read -r id wf_conc url; do
+          while IFS=$'\t' read -r id event wf_conc url; do
             [[ -n "$id" ]] || continue
             result=$(inspect_run "$id" "$wf_conc")
-            if [[ "$result" == failed && -z "$failed_url" ]]; then
-              failed_url="$url"
-            elif [[ "$result" == verified && -z "$verified_url" ]]; then
-              verified_url="$url"
-            elif [[ "$result" == privacy_only && -z "$privacy_ok_url" ]]; then
+            if [[ "$event" == push && "$result" == privacy_failed && -z "$push_privacy_url" ]]; then
+              push_privacy_url="$url"
+            fi
+            if [[ -z "$latest_verify_state" && ( "$result" == verified || "$result" == privacy_failed || "$result" == verify_failed ) ]]; then
+              latest_verify_state="$result"
+              latest_verify_url="$url"
+            fi
+            if [[ "$result" == privacy_only && -z "$privacy_ok_url" ]]; then
               privacy_ok_url="$url"
             fi
-          done < <(jq -r '.[] | [.id, (.conclusion // ""), .html_url] | @tsv' <<< "$runs")
-          if [[ -n "$failed_url" ]]; then
-            echo "::error::CI failed for $GITHUB_SHA at $failed_url"
+          done < <(jq -r '.[] | [.id, .event, (.conclusion // ""), .html_url] | @tsv' <<< "$runs")
+          if [[ -n "$push_privacy_url" ]]; then
+            echo "::error::Master push Privacy Hygiene failed for $GITHUB_SHA at $push_privacy_url"
             exit 1
           fi
-          if [[ -n "$verified_url" ]]; then
-            echo "CI passed for $GITHUB_SHA at $verified_url"
+          if [[ "$latest_verify_state" == privacy_failed || "$latest_verify_state" == verify_failed ]]; then
+            echo "::error::CI failed for $GITHUB_SHA at $latest_verify_url"
+            exit 1
+          fi
+          if [[ "$latest_verify_state" == verified ]]; then
+            echo "CI passed for $GITHUB_SHA at $latest_verify_url"
             echo "needs_verify=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           # Normal master pushes run Privacy Hygiene (including attribution on the
           # merged commit) and skip Build, Test & Cross-Compile when already verified
-          # on the PR. Reuse the PR run only when the merged Git tree is identical,
-          # the PR targeted master at the release commit's parent, and every non-skipped
-          # verification step ran and passed after that base landed.
+          # on the PR. Optimistically reuse the newest substantive PR run when it
+          # passed on the identical Git tree after base_parent; otherwise fall through
+          # to fallback-verify on GITHUB_SHA rather than blocking the release.
           if [[ -n "$privacy_ok_url" ]]; then
             release_commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}")
             release_tree=$(jq -r '.commit.tree.sha' <<< "$release_commit")
@@ -158,40 +173,42 @@ jobs:
               base_date=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${base_parent}" --jq '.commit.committer.date')
               base_epoch=$(iso_epoch "$base_date")
               pulls=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")
-              while IFS=$'\t' read -r pr_num pr_head; do
+              while IFS=$'\t' read -r pr_num pr_head pr_ref; do
                 [[ -n "$pr_head" ]] || continue
-                pr_head_tree=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${pr_head}" --jq '.commit.tree.sha')
+                pr_head_tree=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${pr_head}" --jq '.commit.tree.sha' 2>/dev/null || true)
                 [[ "$pr_head_tree" == "$release_tree" ]] || continue
                 pr_runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${pr_head}&per_page=20" --paginate |
-                  jq -cs --argjson pr_num "$pr_num" --arg base "$base_parent" '
+                  jq -cs --argjson pr_num "$pr_num" --arg base "$base_parent" --arg pr_ref "$pr_ref" '
                     [.[].workflow_runs[] |
                       select(.event == "pull_request" and .status == "completed") |
-                      select(((.pull_requests // []) | length) == 0 or any(.pull_requests[]; .number == $pr_num and .base.sha == $base))]')
-                pr_failed_url=
-                pr_verified_url=
+                      select(
+                        (((.pull_requests // []) | length) == 0 and .head_branch == $pr_ref) or
+                        any(.pull_requests[]; .number == $pr_num and .base.sha == $base)
+                      )] |
+                    sort_by((.run_started_at // .created_at // ""), .id) | reverse')
+                pr_latest_state=
+                pr_latest_url=
                 while IFS=$'\t' read -r pr_run_id pr_conc pr_started pr_run_url; do
                   [[ -n "$pr_run_id" && -n "$pr_started" ]] || continue
                   run_epoch=$(iso_epoch "$pr_started")
                   (( run_epoch >= base_epoch )) || continue
                   pr_res=$(inspect_run "$pr_run_id" "$pr_conc")
-                  if [[ "$pr_res" == failed && -z "$pr_failed_url" ]]; then
-                    pr_failed_url="$pr_run_url"
-                  elif [[ "$pr_res" == verified && -z "$pr_verified_url" ]]; then
-                    pr_verified_url="$pr_run_url"
+                  if [[ "$pr_res" == verified || "$pr_res" == privacy_failed || "$pr_res" == verify_failed ]]; then
+                    pr_latest_state="$pr_res"
+                    pr_latest_url="$pr_run_url"
+                    break
                   fi
                 done < <(jq -r '.[] | [.id, (.conclusion // ""), (.run_started_at // .created_at // ""), .html_url] | @tsv' <<< "$pr_runs")
-                if [[ -n "$pr_failed_url" ]]; then
-                  echo "::error::PR #${pr_num} CI failed for $pr_head at $pr_failed_url"
-                  exit 1
-                fi
-                if [[ -n "$pr_verified_url" ]]; then
-                  echo "Reusing verified PR #${pr_num} CI ($pr_verified_url) + master privacy gate ($privacy_ok_url) for identical tree $release_tree"
+                if [[ "$pr_latest_state" == verified ]]; then
+                  echo "Reusing verified PR #${pr_num} CI ($pr_latest_url) + master privacy gate ($privacy_ok_url) for identical tree $release_tree"
                   echo "needs_verify=false" >> "$GITHUB_OUTPUT"
                   exit 0
+                elif [[ -n "$pr_latest_state" ]]; then
+                  echo "::notice::PR #${pr_num} CI not reusable ($pr_latest_state at $pr_latest_url); running fallback-verify on $GITHUB_SHA"
                 fi
               done < <(jq -r --arg sha "$GITHUB_SHA" --arg base "$base_parent" '
                 .[] | select(.merged_at != null and .merge_commit_sha == $sha and .base.ref == "master" and .base.sha == $base) |
-                [.number, .head.sha] | @tsv' <<< "$pulls")
+                [.number, .head.sha, (.head.ref // "")] | @tsv' <<< "$pulls")
             fi
           fi
 
@@ -314,9 +331,13 @@ jobs:
             (cd dist/stage && zip -rq "../release/h8o-client-${VERSION}-windows-amd64.zip" "h8o-client-${VERSION}-windows-amd64")
           ) & pids+=($!)
 
+          rc=0
           for pid in "${pids[@]}"; do
-            wait "$pid"
+            wait "$pid" || rc=$?
           done
+          if (( rc != 0 )); then
+            exit "$rc"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

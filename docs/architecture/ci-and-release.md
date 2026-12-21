@@ -41,12 +41,12 @@ Append a suffix such as `-rc.1` to publish a prerelease (for example, `v0.3.7-rc
 
 ## How Release verifies a commit
 
-Release looks up push and manual CI runs for the exact SHA. If a tag push finds no matching run, Release retries after five seconds. It waits for active runs and refreshes the list before checking jobs.
+Release looks up push and manual CI runs for the exact SHA, sorted newest-first. If a tag push finds no matching run, Release retries after five seconds. It waits for active runs and refreshes the list before checking jobs.
 
-1. Stop before packaging if any matching direct or merged-PR CI run failed, timed out, failed to start, or requires action. The gate logs the run URL.
-2. Reuse any direct push or manual run where both `Privacy Hygiene` and the full `Build, Test & Cross-Compile` suite (including cross-platform builds) succeeded.
-3. For an ordinary `master` merge commit where `Privacy Hygiene` passed on `master` and `Build, Test & Cross-Compile` was skipped, reuse the merged `master`-targeted pull request's full CI run when the PR head shares the exact Git tree SHA, ran after the parent commit landed on `master`, and completed all non-docs verification steps without failure.
-4. Otherwise run `fallback-verify` once. This covers direct unverified pushes, documentation-only PRs, diverged merges, and cancelled or missing builds.
+1. Stop before packaging if any `master` `push` run for the SHA failed `Privacy Hygiene` (including commit attribution), or if the newest substantive direct (`push` or manual `workflow_dispatch`) run failed, timed out, failed to start, or requires action. A newer passing `workflow_dispatch` run supersedes an earlier transient `Build, Test & Cross-Compile` failure on the same SHA, while a failed `push` `Privacy Hygiene` run must be rerun in place (`gh run rerun`) or fixed by a new commit.
+2. Reuse the newest substantive direct run when both `Privacy Hygiene` and the full `Build, Test & Cross-Compile` suite (including cross-platform builds) succeeded.
+3. For an ordinary `master` merge commit where `Privacy Hygiene` passed on `master` and `Build, Test & Cross-Compile` was skipped, optimistically reuse the newest substantive `pull_request` CI run for the merged `master`-targeted PR when the PR head shares the exact Git tree SHA, ran after the parent commit landed on `master`, and completed all non-docs verification steps without failure.
+4. Otherwise run `fallback-verify` once. This covers failed or unreusable PR CI runs (such as branch-deletion races or transient PR test failures), direct unverified pushes, documentation-only PRs, diverged merges, and cancelled or missing builds.
 
 `fallback-verify` retries a failed test once so a timing-sensitive test cannot block a release on its own. Vitest runs with `--retry=1`, and each Go module runs through [`scripts/go-test-retry.sh`](../../scripts/go-test-retry.sh), which reruns only the failed packages. A test that passes only on the retry appears as a `Flaky … test` warning annotation and in the job summary; fix it rather than relying on the retry. A second failure still stops the release. Pull requests, manual CI and `[ci]` pushes keep the single-run behavior.
 
