@@ -12,6 +12,18 @@ import (
 	"time"
 )
 
+// --- Per-task continuity state & atomic promotion ---
+
+func isNonHumanActorIDPrefix(actorID string) bool {
+	aid := strings.ToLower(strings.TrimSpace(actorID))
+	for _, p := range []string{"bus:", "schedule:", "agent:", "review_gate:", "pa:", "system:", "cron:", "timer:", "webhook:"} {
+		if strings.HasPrefix(aid, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultContinuityViewForTaskTx(ctx context.Context, tx *sql.Tx, taskID string) (protocol.TaskContinuityView, error) {
 	var projectID, createdBy, parentID, delegatedByAttID string
 	var createdAt int64

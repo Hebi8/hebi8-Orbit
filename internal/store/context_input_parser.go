@@ -734,15 +734,3 @@ func trimByteRange(s string, start, end int) (int, int) {
 	}
 	return start, end
 }
-
-// --- Per-task continuity state & atomic promotion ---
-
-func isNonHumanActorIDPrefix(actorID string) bool {
-	aid := strings.ToLower(strings.TrimSpace(actorID))
-	for _, p := range []string{"bus:", "schedule:", "agent:", "review_gate:", "pa:", "system:", "cron:", "timer:", "webhook:"} {
-		if strings.HasPrefix(aid, p) {
-			return true
-		}
-	}
-	return false
-}
