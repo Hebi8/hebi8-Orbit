@@ -529,31 +529,31 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 	switch {
 	case projectID == protocol.ScratchProjectID:
 		base = fmt.Sprintf(
-			"hebi8-Orbit Chat Session: task=%s attempt=%s. "+
+			"hebi8-Orbit Chat Session: task=%s. "+
 				"Answer directly and concisely. You are in a standalone scratch workspace (not bound to a Git project).",
-			taskID, attemptID,
+			taskID,
 		)
 	case projectID == protocol.PAProjectID:
 		base = fmt.Sprintf(
-			"hebi8-Orbit Hebi8 Main Assistant: task=%s attempt=%s. "+
+			"hebi8-Orbit Hebi8 Main Assistant: task=%s. "+
 				"You are Hebi8, the user's single continuous assistant inside Orbit. "+
 				"When a Fold-Rollover opening (<hebi8_fold_opening>), referenced conversations (<referenced_conversations>), or workspace context (<orbit_workspace>) are provided, "+
 				"treat summaries as cache and original transcripts as evidence, synthesize them faithfully, cite specific facts/decisions/files, and answer in the user's language.",
-			taskID, attemptID,
+			taskID,
 		)
 	case isPlainFolder:
 		base = fmt.Sprintf(
-			"hebi8-Orbit Execution Context: project=%s task=%s attempt=%s. "+
+			"hebi8-Orbit Execution Context: project=%s task=%s. "+
 				"Your working directory is synced directly with the user's local project directory (in-place mode). "+
 				"Edit or read files directly as requested; Orbit automatically tracks file changes when your turn finishes.",
-			projectID, taskID, attemptID,
+			projectID, taskID,
 		)
 	default:
 		base = fmt.Sprintf(
-			"hebi8-Orbit Execution Context: project=%s task=%s attempt=%s. "+
+			"hebi8-Orbit Execution Context: project=%s task=%s. "+
 				"Your working directory is an isolated Git worktree. "+
 				"Orbit automatically packages and syncs any file changes when your turn finishes—no manual delivery command is required.",
-			projectID, taskID, attemptID,
+			projectID, taskID,
 		)
 	}
 	switch {
@@ -586,10 +586,12 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 	base += "\nRead user corrections first with `bus_read` when notified, at natural checkpoints during long work, and before concluding. Adapt this turn without cancelling it. Drain remaining unread pages as needed."
 
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
-		return base + "\n\nProject Instructions:\n" + custom
+		base += "\n\nProject Instructions:\n" + custom
 	}
-	return base
+	return base + "\n\nattempt=" + attemptID
 }
+
+var errInputDelivery = errors.New("load input delivery")
 
 type attemptDispatchMeta struct {
 	promptOverride      string
@@ -849,13 +851,24 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 
 	var inputDlv *protocol.InputDeliveryRef
 	if att.InputDeliveryID != "" {
-		if dlv, _, _, _, err := s.store.GetDeliveryDetail(ctx, att.InputDeliveryID); err == nil {
-			inputDlv = &protocol.InputDeliveryRef{
-				DeliveryID:    dlv.DeliveryID,
-				GitRef:        dlv.GitRef,
-				HeadSHA:       dlv.HeadSHA,
-				ReviewBaseSHA: dlv.BaseSHA,
-				Blobs:         dlv.Manifest.Blobs,
+		dlv, _, _, _, err := s.store.GetDeliveryDetail(ctx, att.InputDeliveryID)
+		if err != nil {
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, fmt.Errorf("%w %q: %w", errInputDelivery, att.InputDeliveryID, err)
+		}
+		if dlv.ProjectID != att.ProjectID {
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, fmt.Errorf("%w %q: belongs to project %q, expected %q", errInputDelivery, dlv.DeliveryID, dlv.ProjectID, att.ProjectID)
+		}
+		inputDlv = &protocol.InputDeliveryRef{
+			DeliveryID:    dlv.DeliveryID,
+			GitRef:        dlv.GitRef,
+			HeadSHA:       dlv.HeadSHA,
+			ReviewBaseSHA: dlv.BaseSHA,
+			Blobs:         dlv.Manifest.Blobs,
+		}
+		if !att.PinnedInputDelivery && reuseWorktree {
+			inputDlv.AllowWorktreeDrift, err = s.store.WorktreeCarriesVerifiedDelivery(ctx, att)
+			if err != nil {
+				return protocol.AttemptDispatchFrame{}, 0, nil, 0, fmt.Errorf("%w %q: verify worktree: %w", errInputDelivery, att.InputDeliveryID, err)
 			}
 		}
 	}
@@ -1052,8 +1065,12 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 	}
 	frame, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
-		log.Printf("hub scheduler: aborting dispatch for attempt %s due to prompt/opening build error: %v", att.AttemptID, err)
-		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, "ERR_HEBI8_OPENING", err.Error()); failErr != nil {
+		code := "ERR_HEBI8_OPENING"
+		if errors.Is(err, errInputDelivery) {
+			code = "ERR_INPUT_DELIVERY"
+		}
+		log.Printf("hub scheduler: aborting dispatch for attempt %s (%s): %v", att.AttemptID, code, err)
+		if failErr := s.failUndispatchedAttemptDetached(ctx, att.AttemptID, code, err.Error()); failErr != nil {
 			log.Printf("hub scheduler: failed to mark undispatched attempt %s failed: %v", att.AttemptID, failErr)
 		}
 		return false

@@ -172,6 +172,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		})
 		return
 	}
+	autoDeliver := !isInternalRollover && !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != ""
 	var beforeSnap *gitops.FolderSnapshot
 	if isInPlace && !isInternalRollover {
 		r.registerInPlaceAttempt(att, worktreePath)
@@ -224,10 +225,11 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 	sid, promptText, needsRetiredSweep, restoreThoughtOptID, restoreThoughtOptVal, err := r.ensureSessionReadyLocked(ctx, att, slot)
 	if err != nil {
-		slot.runtimeState = protocol.SessionDead
-		slot.orbitMCPAttached = false
-		r.revokeSessionDelegateTokenLocked(slot)
-		r.syncSlotMetaLocked(slot)
+		if !switchingSessionDirectory(dispatch, worktreePath) {
+			slot.runtimeState = protocol.SessionDead
+			r.revokeSessionDelegateTokenLocked(slot)
+			r.syncSlotMetaLocked(slot)
+		}
 		slot.mu.Unlock()
 		r.sweepRetiredDrivers()
 		r.releaseWorkerReservation(att)
@@ -348,6 +350,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if drv == nil {
 		drv, drvErr = r.driverForSession(dispatch.Adapter, sid)
 	}
+	var preTurn worktreeSnapshot
 	var promptResp acp.PromptResponse
 	var promptErr error
 	explicitCompact := !isInternalRollover && isExplicitCompactPrompt(dispatch.Prompt)
@@ -357,10 +360,16 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if drvErr != nil {
 		promptErr = drvErr
 	} else {
+		// Include writes made while waiting for a worker or restoring ACP in the
+		// starting snapshot, so a read-only turn cannot publish them.
+		var snapshotErr error
+		if autoDeliver && continuesWorktree(dispatch, worktreePath) {
+			preTurn, snapshotErr = snapshotWorktree(ctx, worktreePath)
+		}
 		snap := r.snapshotHubClockSync()
 		now := time.Now()
 		att.mu.Lock()
-		canPrompt := !att.finalized && !att.checkAndMarkLeaseLostWithSyncLocked(snap, now)
+		canPrompt := snapshotErr == nil && !att.finalized && !att.checkAndMarkLeaseLostWithSyncLocked(snap, now)
 		if canPrompt {
 			att.promptSent = true
 		}
@@ -385,7 +394,13 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 				delete(r.sessionOwner, sid)
 			}
 			r.mu.Unlock()
-			r.abortIfLeaseExpiredBeforeStart(att)
+			if !r.abortIfLeaseExpiredBeforeStart(att) && snapshotErr != nil {
+				r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
+					"state":       string(protocol.AttemptFailed),
+					"errorCode":   "WORKTREE_CHECK_FAILED",
+					"errorDetail": snapshotErr.Error(),
+				})
+			}
 			return
 		}
 		promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
@@ -640,7 +655,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	// a checkpoint delivery whenever files changed vs baseSHA — including follow-up edits made
 	// AFTER an earlier mid-turn `orbit deliver`. Never treat worktree check failures as clean!
 	autoDeliveryID := ""
-	if !isInternalRollover && !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != "" {
+	if autoDeliver {
 		if hasPendingFinal, err := r.outbox.HasUnemittedFinalDelivery(ctx, dispatch.AttemptID); err == nil && hasPendingFinal {
 			r.waitPendingDeliveryOrSettleLeaseLoss(ctx, att, slot, sid)
 			return
@@ -654,7 +669,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			chkErr  error
 		)
 		if !hasDelivery {
-			changed, chkErr = worktreeHasChanges(ctx, worktreePath, baseSHA)
+			changed, chkErr = worktreeHasChanges(ctx, worktreePath, baseSHA, preTurn)
 		} else {
 			curFP, fpErr := worktreeStateFingerprint(ctx, worktreePath)
 			if fpErr != nil {
@@ -1070,6 +1085,11 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	att.finalizing = true
 	attemptID := att.dispatch.AttemptID
 	leaseToken := att.dispatch.LeaseToken
+	// A newly prepared checkout is not the previous provider session's CWD.
+	if att.providerSessionID == "" && switchingSessionDirectory(att.dispatch, att.worktreePath) {
+		delete(payload, "worktreePath")
+		delete(payload, "baseSha")
+	}
 	promptNeverSent := !att.promptSent && !att.receivedOutputFrame && !att.hasDelivery
 	att.mu.Unlock()
 

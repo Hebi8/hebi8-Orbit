@@ -634,6 +634,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				WorktreePath:      p.WorktreePath,
 				BaseSHA:           p.BaseSHA,
 				InputDeliveryID:   effectiveInputDeliveryID,
+				PinInputDelivery:  strings.TrimSpace(p.InputDeliveryID) != "",
 				DesiredConfig:     attemptConfig,
 				RequiredResources: p.RequiredResources,
 				Anchor:            p.Anchor,

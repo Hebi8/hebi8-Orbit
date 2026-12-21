@@ -1133,7 +1133,7 @@ func lookupWorktreeBaseSHATx(ctx context.Context, tx *sql.Tx, taskID, machineID,
 // to the target (machineID, locationID, partID). It NEVER falls back across machines so a Machine B
 // followup cannot inherit Machine A's absolute path, and ALWAYS backfills verified non-empty base_sha
 // matching the resolved worktree path even if a newer failed attempt had empty base_sha (P0 #1).
-func lookupTaskWorktreeForRouteTx(ctx context.Context, tx *sql.Tx, taskID, machineID, locationID, partID string) (string, string) {
+func lookupTaskWorktreeForRouteTx(ctx context.Context, tx *sql.Tx, taskID, machineID, locationID, partID string, isolation protocol.LocationIsolation) (string, string) {
 	machineID = strings.TrimSpace(machineID)
 	locationID = strings.TrimSpace(locationID)
 	partID = strings.TrimSpace(partID)
@@ -1144,9 +1144,10 @@ func lookupTaskWorktreeForRouteTx(ctx context.Context, tx *sql.Tx, taskID, machi
 		SELECT worktree_path, COALESCE(base_sha, ''), COALESCE(location_id, ''), COALESCE(part_id, '')
 		FROM attempts
 		WHERE task_id = ? AND machine_id = ? AND worktree_path IS NOT NULL AND TRIM(worktree_path) != ''
+		AND (? = '' OR COALESCE(isolation, '') IN ('', ?))
 		ORDER BY attempt_no DESC
 		LIMIT 20
-	`, taskID, machineID)
+	`, taskID, machineID, isolation, isolation)
 	if err == nil {
 		defer rows.Close()
 		var chosenWT, chosenBase string
@@ -1199,7 +1200,7 @@ func lookupTaskWorktreeForRouteTx(ctx context.Context, tx *sql.Tx, taskID, machi
 		}
 	}
 
-	if locationID == "" && partID == "" {
+	if locationID == "" && partID == "" && isolation == "" {
 		var cwd sql.NullString
 		if err := tx.QueryRowContext(ctx, `
 			SELECT cwd FROM agent_sessions

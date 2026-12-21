@@ -438,10 +438,6 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				}
 			}
 			explicitFull = ap.ExplicitFullPermission || protocol.IsAgyYoloMode(effectiveAdapter, renewCfg["mode"])
-			inputDlv := ap.InputDeliveryID
-			if inputDlv == "" && latestDlv.Valid {
-				inputDlv = latestDlv.String
-			}
 			payload := map[string]any{
 				"annotationIds": uniqueIDs,
 				"deliveryIds":   deliveryIDs,
@@ -459,7 +455,8 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 				RequiredResources:      ap.RequiredResources,
 				WorktreePath:           ap.WorktreePath,
 				BaseSHA:                ap.BaseSHA,
-				InputDeliveryID:        inputDlv,
+				InputDeliveryID:        ap.InputDeliveryID,
+				PinnedInputDelivery:    ap.InputDeliveryID != "",
 				AnchorCapability:       ap.AnchorCapability,
 				Anchor:                 ap.Anchor,
 				ForceNewSession:        false,
@@ -609,7 +606,7 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 		}
 
 		// Strictly scope worktree/CWD reuse to the target machine + location/part (never leak Machine A's path onto Machine B!).
-		worktreePath, baseSHA := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, p.MachineID, p.LocationID, p.PartID)
+		worktreePath, baseSHA := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, p.MachineID, p.LocationID, p.PartID, p.Isolation)
 		renewInputDlv := ""
 		if latestDlv.Valid {
 			renewInputDlv = strings.TrimSpace(latestDlv.String)

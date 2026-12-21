@@ -977,6 +977,7 @@ type StartQueuedPipelineChildParams struct {
 	Anchor           *protocol.ProjectAnchorConfig
 	AnchorCapability string
 	InputDeliveryID  string
+	PinInputDelivery bool
 	Prompt           string
 	TriggerPayload   map[string]any
 	LeaseTTLMs       int64
@@ -1112,6 +1113,7 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 			TriggerPayload:    p.TriggerPayload,
 			Prompt:            p.Prompt,
 			InputDeliveryID:   strings.TrimSpace(p.InputDeliveryID),
+			PinInputDelivery:  p.PinInputDelivery,
 			DesiredConfig:     desiredCfg,
 			RequiredResources: reqResources,
 			Anchor:            p.Anchor,

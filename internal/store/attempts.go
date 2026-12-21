@@ -24,6 +24,7 @@ type AttemptRecord struct {
 	DispatchedDecisionSeq        int64
 	PromptDispatched             bool
 	InputDeliveryID              string
+	PinnedInputDelivery          bool
 	TriggerPayloadJSON           string
 	DesiredConfig                map[string]string
 	RequiredResources            []string
@@ -201,7 +202,11 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 				_ = json.Unmarshal([]byte(reqResJSON.String), &reqResources)
 			}
 		}
-		inputDeliveryID := p.InputDeliveryID
+		inputDeliveryID := strings.TrimSpace(p.InputDeliveryID)
+		if inputDeliveryID == "" && p.TriggerKind == protocol.TriggerRetry && lastAtt != nil && lastAtt.PinnedInputDelivery {
+			inputDeliveryID = lastAtt.InputDeliveryID
+		}
+		pinned := inputDeliveryID != ""
 		if inputDeliveryID == "" && latestDlvID.Valid {
 			inputDeliveryID = latestDlvID.String
 		}
@@ -268,6 +273,7 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 			WorktreePath:      p.WorktreePath,
 			BaseSHA:           p.BaseSHA,
 			InputDeliveryID:   inputDeliveryID,
+			PinInputDelivery:  pinned,
 			DesiredConfig:     desiredCfg,
 			RequiredResources: reqResources,
 			Anchor:            p.Anchor,
@@ -359,6 +365,7 @@ type createAttemptTxParams struct {
 	WorktreePath      string
 	BaseSHA           string
 	InputDeliveryID   string
+	PinInputDelivery  bool
 	DesiredConfig     map[string]string
 	RequiredResources []string
 	Anchor            *protocol.ProjectAnchorConfig
@@ -546,6 +553,30 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		}
 		anchorVal = string(ab)
 	}
+	if !p.RouteExplicit && (strings.TrimSpace(p.PartID) == "" || strings.TrimSpace(p.LocationID) == "" || p.Isolation == "") {
+		var prevMachine, prevPart, prevLoc, prevIso sql.NullString
+		_ = tx.QueryRowContext(ctx, `
+			SELECT machine_id, part_id, location_id, isolation
+			FROM attempts
+			WHERE task_id = ?
+			ORDER BY attempt_no DESC
+			LIMIT 1
+		`, p.TaskID).Scan(&prevMachine, &prevPart, &prevLoc, &prevIso)
+		// Only inherit prior location/part/isolation when staying on the same machine.
+		sameMachine := !prevMachine.Valid || prevMachine.String == "" || prevMachine.String == machineID
+		if sameMachine {
+			if strings.TrimSpace(p.PartID) == "" && prevPart.Valid {
+				p.PartID = prevPart.String
+			}
+			if strings.TrimSpace(p.LocationID) == "" && prevLoc.Valid {
+				p.LocationID = prevLoc.String
+			}
+			if p.Isolation == "" && prevIso.Valid && prevIso.String != "" {
+				p.Isolation = protocol.LocationIsolation(prevIso.String)
+			}
+		}
+	}
+
 	// When forcing a new provider session (e.g. rollover :renew or fallback), preserve the prior
 	// worktree/CWD strictly within the same (machine, location, part) when requested and atomically
 	// lock & clear provider_session_id on all prior agent_sessions for this task so stale resume IDs
@@ -553,7 +584,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	if p.ForceNewSession {
 		if p.TriggerKind == protocol.TriggerRolloverRenew || boolField(p.TriggerPayload, "preserveWorktree") {
 			if strings.TrimSpace(p.WorktreePath) == "" {
-				wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID)
+				wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID, p.Isolation)
 				p.WorktreePath = wt
 				if strings.TrimSpace(p.BaseSHA) == "" && base != "" {
 					p.BaseSHA = base
@@ -625,11 +656,22 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			var provSID sql.NullString
 			var locked, lastSynced int
 			err := tx.QueryRowContext(ctx, `
-				SELECT wb_session_id, provider_session_id, cwd, runtime_state, locked, last_synced_attempt_no
-				FROM agent_sessions
-				WHERE task_id = ? AND machine_id = ? AND adapter = ?
-				ORDER BY created_at DESC, rowid DESC LIMIT 1
-			`, p.TaskID, machineID, string(p.Adapter)).Scan(&sid, &provSID, &cwd, &rstate, &locked, &lastSynced)
+				SELECT s.wb_session_id, s.provider_session_id, s.cwd, s.runtime_state, s.locked, s.last_synced_attempt_no
+				FROM agent_sessions s
+				JOIN attempts a ON a.attempt_id = (
+					SELECT attempt_id FROM attempts
+					WHERE task_id = s.task_id AND wb_session_id = s.wb_session_id
+					ORDER BY attempt_no DESC LIMIT 1
+				)
+				WHERE s.task_id = ? AND s.machine_id = ? AND s.adapter = ?
+				  AND (? = '' OR COALESCE(a.location_id, '') IN ('', ?))
+				  AND (? = '' OR COALESCE(a.part_id, '') IN ('', ?))
+				  AND (? = '' OR COALESCE(a.isolation, '') IN ('', ?))
+				ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1
+			`, p.TaskID, machineID, string(p.Adapter), p.LocationID, p.LocationID, p.PartID, p.PartID, p.Isolation, p.Isolation).Scan(&sid, &provSID, &cwd, &rstate, &locked, &lastSynced)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("resolve prior session: %w", err)
+			}
 			if err == nil && locked == 0 && rstate != string(protocol.SessionDead) {
 				if p.WorktreePath == "" || cwd == p.WorktreePath {
 					wbSessionID = sid
@@ -654,7 +696,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 					(protocol.AttemptState(lastState) == protocol.AttemptExpired || protocol.AttemptState(lastState) == protocol.AttemptNeedsVerification) &&
 					lastDisp != "" &&
 					protocol.AttemptExecutionDisposition(lastDisp) != protocol.ExecutionConfirmedUnstarted {
-					wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID)
+					wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID, p.Isolation)
 					if wt != "" {
 						p.WorktreePath = wt
 						if strings.TrimSpace(p.BaseSHA) == "" && base != "" {
@@ -705,7 +747,11 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		effectiveWT = strings.TrimSpace(sessionCWD)
 	}
 	if effectiveWT != "" {
-		worktreeVal = effectiveWT
+		// With an input delivery the planned CWD may change during preparation.
+		// Record only a Runner-confirmed path as evidence of hosting that delivery.
+		if p.InputDeliveryID == "" || wbSessionID == "" {
+			worktreeVal = effectiveWT
+		}
 		// Keep the verified worktree base until Runner reports the actual checkout,
 		// even when a frozen input delivery takes precedence during preparation.
 		if strings.TrimSpace(p.BaseSHA) == "" {
@@ -717,30 +763,6 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	}
 	if p.InputDeliveryID != "" {
 		inputDlvVal = p.InputDeliveryID
-	}
-
-	if !p.RouteExplicit && (strings.TrimSpace(p.PartID) == "" || strings.TrimSpace(p.LocationID) == "" || p.Isolation == "") {
-		var prevMachine, prevPart, prevLoc, prevIso sql.NullString
-		_ = tx.QueryRowContext(ctx, `
-			SELECT machine_id, part_id, location_id, isolation
-			FROM attempts
-			WHERE task_id = ?
-			ORDER BY attempt_no DESC
-			LIMIT 1
-		`, p.TaskID).Scan(&prevMachine, &prevPart, &prevLoc, &prevIso)
-		// Only inherit prior location/part/isolation when staying on the same machine.
-		sameMachine := !prevMachine.Valid || prevMachine.String == "" || prevMachine.String == machineID
-		if sameMachine {
-			if strings.TrimSpace(p.PartID) == "" && prevPart.Valid {
-				p.PartID = prevPart.String
-			}
-			if strings.TrimSpace(p.LocationID) == "" && prevLoc.Valid {
-				p.LocationID = prevLoc.String
-			}
-			if p.Isolation == "" && prevIso.Valid && prevIso.String != "" {
-				p.Isolation = protocol.LocationIsolation(prevIso.String)
-			}
-		}
 	}
 
 	var partVal, locVal, isoVal any
@@ -759,14 +781,14 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
 			part_id, location_id, isolation,
 			wb_session_id, trigger_kind, trigger_payload_json, worktree_path,
-			input_delivery_id, base_sha, state, lease_token, lease_expires_at,
+			input_delivery_id, pinned_input_delivery, base_sha, state, lease_token, lease_expires_at,
 			last_acked_outbox, started_at,
 			desired_config_json, required_resources_json, anchor_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'leased', ?, ?, 0, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'leased', ?, ?, 0, ?, ?, ?, ?)
 	`, attemptID, p.TaskID, p.ProjectID, nextAttemptNo, machineID, string(p.Adapter),
 		partVal, locVal, isoVal,
 		wbSessionVal, string(p.TriggerKind), string(payloadBytes), worktreeVal,
-		inputDlvVal, baseSHAVal, leaseToken, leaseExpiresAt, p.Now,
+		inputDlvVal, p.PinInputDelivery, baseSHAVal, leaseToken, leaseExpiresAt, p.Now,
 		string(cfgBytes), string(reqResBytes), anchorVal)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -872,7 +894,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		SELECT a.attempt_id, a.task_id, a.project_id, a.attempt_no, a.machine_id, a.adapter,
 		       a.part_id, a.location_id, a.isolation, a.folder_changes_json,
 		       a.wb_session_id, a.trigger_kind, a.trigger_payload_json, a.worktree_path,
-		       a.input_delivery_id, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
+		       a.input_delivery_id, a.pinned_input_delivery, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
 		       a.last_acked_outbox, a.prompt_dispatched, a.dispatched_decision_seq, a.runner_instance_id, a.error_code, a.error_detail,
 		       a.execution_disposition, a.late_terminal_state, a.late_completed_at,
@@ -890,7 +912,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&a.AttemptID, &a.TaskID, &a.ProjectID, &a.AttemptNo, &a.MachineID, &adapter,
 		&partID, &locationID, &isolation, &folderChangesJSON,
 		&wbSessID, &trigger, &a.TriggerPayloadJSON, &worktree,
-		&inputDlv, &baseSHA, &outDlv, &targetEnv, &deployPhase,
+		&inputDlv, &a.PinnedInputDelivery, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
 		&a.LastAckedOutbox, &promptDispatched, &dispatchedDecisionSeq, &runnerInst, &errCode, &errDetail,
 		&execDisp, &lateTerm, &a.LateCompletedAt,
@@ -989,6 +1011,9 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	if sessCWD.Valid {
 		a.SessionCWD = sessCWD.String
+		if a.State == protocol.AttemptLeased && a.WorktreePath == "" {
+			a.WorktreePath = a.SessionCWD
+		}
 	}
 	a.PromptDispatched = promptDispatched != 0
 	a.DispatchedDecisionSeq = dispatchedDecisionSeq
@@ -1257,4 +1282,20 @@ func (s *Store) ListCrossAdapterDeltaTurns(ctx context.Context, att AttemptRecor
 		return nil
 	})
 	return out, syncedWatermark, err
+}
+
+// WorktreeCarriesVerifiedDelivery checks prior Runner-confirmed paths. A prompt
+// can fail after checkout, so prompt delivery is not required here.
+func (s *Store) WorktreeCarriesVerifiedDelivery(ctx context.Context, att AttemptRecord) (bool, error) {
+	var verified bool
+	err := s.ReadDB().QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM attempts
+			WHERE task_id = ? AND machine_id = ? AND worktree_path = ?
+			  AND attempt_id != ? AND state != 'leased'
+			  AND COALESCE(error_code, '') != 'WORKTREE_PREPARE_FAILED'
+			  AND (output_delivery_id = ? OR input_delivery_id = ?)
+		)
+	`, att.TaskID, att.MachineID, att.WorktreePath, att.AttemptID, att.InputDeliveryID, att.InputDeliveryID).Scan(&verified)
+	return verified, err
 }

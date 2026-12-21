@@ -3,11 +3,11 @@ package runner_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,76 +15,172 @@ import (
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func TestDriftedWorktreeCreatesCleanWorktreeAtInputDeliverySHA(t *testing.T) {
+func worktreeTurn(t *testing.T, env *testEnv, taskID, capability, message string) store.AttemptRecord {
+	t.Helper()
+	var att *protocol.AttemptView
+	if taskID == "" {
+		_, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: message}, nil)
+		var cr protocol.CreateTaskResponse
+		if err := json.Unmarshal(raw, &cr); err != nil || cr.Attempt == nil {
+			t.Fatalf("create task: %s", raw)
+		}
+		att = cr.Attempt
+	} else {
+		_, raw := env.apiReq(http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+			Message: message, Mode: protocol.FollowupModeQueue, RequiredCapability: capability,
+		}, nil)
+		var res protocol.FollowupTaskResponse
+		if err := json.Unmarshal(raw, &res); err != nil || res.Attempt == nil {
+			t.Fatalf("followup: %s", raw)
+		}
+		att = res.Attempt
+	}
+	var rec store.AttemptRecord
+	eventually(t, 6*time.Second, func() bool {
+		var err error
+		rec, err = env.st.GetAttemptRecord(t.Context(), att.AttemptID)
+		return err == nil && !protocol.IsActiveAttemptState(rec.State)
+	}, "worktree turn did not settle")
+	return rec
+}
+
+func editOnPrompt(_ context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
+	d.mu.Lock()
+	dir := d.sessionCWD[sid]
+	d.mu.Unlock()
+	var err error
+	switch {
+	case strings.HasSuffix(prompt, "publish"):
+		err = os.WriteFile(filepath.Join(dir, "draft.txt"), []byte("delivered"), 0o644)
+	case strings.HasSuffix(prompt, "fail prompt"):
+		err = errors.New("prompt rejected before output")
+	}
+	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, err
+}
+
+func TestReadOnlyFollowupKeepsSharedWorktreeAndSession(t *testing.T) {
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
-	var runRef *runner.Runner
-	var curAttID atomic.Value
-	var turn int32
-
-	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
-		n := atomic.AddInt32(&turn, 1)
-		id := curAttID.Load().(string)
-		d.mu.Lock()
-		wtPath := d.sessionCWD[sid]
-		d.mu.Unlock()
-		if n == 1 {
-			_ = os.WriteFile(filepath.Join(wtPath, "app.go"), []byte("package main\n// turn1 frozen\nfunc main() {}\n"), 0o644)
-			_, _ = runRef.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
-				AttemptID: id, Summary: "T1", Final: true,
-			})
-			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
-		}
-		// Turn 2: verify app.go in the session's ACTUAL CWD matches frozen T1 (NOT drifted post-delivery edit!)
-		b, _ := os.ReadFile(filepath.Join(wtPath, "app.go"))
-		if !strings.Contains(string(b), "turn1 frozen") || strings.Contains(string(b), "DRIFTED_MUTATION") {
-			t.Errorf("Turn 2 saw drifted worktree instead of frozen InputDelivery! cwd=%s content=%q", wtPath, string(b))
-		}
-		_ = os.WriteFile(filepath.Join(wtPath, "app.go"), []byte("package main\n// turn2 clean\nfunc main() {}\n"), 0o644)
-		_, _ = runRef.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
-			AttemptID: id, Summary: "T2", Final: true,
-		})
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	drv.OnPrompt = editOnPrompt
+	env.startRunner("hub-node", "", "", drv, nil)
+	first := worktreeTurn(t, env, "", "", "publish")
+	if first.OutputDeliveryID == "" || first.ProviderSessionID == "" {
+		t.Fatalf("initial delivery: %s %s", first.State, first.ErrorDetail)
 	}
-
-	runRef = env.startRunner("hub-node", "", "", drv, nil)
-	_, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: "b14 drift"}, nil)
-	var cr protocol.CreateTaskResponse
-	_ = json.Unmarshal(raw, &cr)
-	curAttID.Store(cr.Attempt.AttemptID)
-
-	eventually(t, 3*time.Second, func() bool {
-		rec, err := env.st.GetAttemptRecord(context.Background(), cr.Attempt.AttemptID)
-		return err == nil && rec.State == protocol.AttemptSucceeded
-	}, "turn 1 did not finish")
-	att1Rec, _ := env.st.GetAttemptRecord(context.Background(), cr.Attempt.AttemptID)
-
-	// Drift the old worktree AFTER Turn 1 froze its delivery!
-	if err := os.WriteFile(filepath.Join(att1Rec.WorktreePath, "app.go"), []byte("package main\n// DRIFTED_MUTATION\nfunc main() {}\n"), 0o644); err != nil {
+	draft := filepath.Join(first.WorktreePath, "draft.txt")
+	if err := os.WriteFile(draft, []byte("external work"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	// Trigger Turn 2 -> PrepareWorktree MUST preserve drifted dir AND spawn a fresh clean worktree at T1 SHA!
-	_, rawF2 := env.apiReq(http.MethodPost, "/api/tasks/"+cr.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "continue cleanly", Mode: protocol.FollowupModeQueue,
-	}, nil)
-	var f2 protocol.FollowupTaskResponse
-	_ = json.Unmarshal(rawF2, &f2)
-	curAttID.Store(f2.Attempt.AttemptID)
-
-	eventually(t, 3*time.Second, func() bool {
-		rec, err := env.st.GetAttemptRecord(context.Background(), f2.Attempt.AttemptID)
-		return err == nil && rec.State == protocol.AttemptSucceeded
-	}, "turn 2 did not succeed")
-	att2Rec, _ := env.st.GetAttemptRecord(context.Background(), f2.Attempt.AttemptID)
-	if att2Rec.WorktreePath == att1Rec.WorktreePath {
-		t.Fatalf("expected fresh clean worktree on drifted reuse, got same path %s", att2Rec.WorktreePath)
+	for _, message := range []string{"read dirty tree", "read local commit"} {
+		if message == "read local commit" {
+			deliveryGit(t, first.WorktreePath, "add", "draft.txt")
+			deliveryGit(t, first.WorktreePath, "commit", "-m", "Local edit")
+		}
+		got := worktreeTurn(t, env, first.TaskID, "", message)
+		if got.State != protocol.AttemptSucceeded || got.WorktreePath != first.WorktreePath ||
+			got.ProviderSessionID != first.ProviderSessionID || got.OutputDeliveryID != "" || got.PinnedInputDelivery {
+			t.Fatalf("%s: state=%s path=%q sid=%q output=%q error=%s", message, got.State, got.WorktreePath, got.ProviderSessionID, got.OutputDeliveryID, got.ErrorDetail)
+		}
 	}
-	// Original drifted directory must remain untouched!
-	origBytes, _ := os.ReadFile(filepath.Join(att1Rec.WorktreePath, "app.go"))
-	if !strings.Contains(string(origBytes), "DRIFTED_MUTATION") {
-		t.Fatalf("original drifted directory was unexpectedly modified")
+}
+
+type failNewSession struct {
+	*FakeAcpDriver
+	failAt int
+	calls  int
+}
+
+func (d *failNewSession) NewSession(ctx context.Context, cwd, prompt string) (acp.NewSessionResponse, error) {
+	d.mu.Lock()
+	d.calls++
+	fail := d.calls == d.failAt
+	d.mu.Unlock()
+	if fail {
+		return acp.NewSessionResponse{}, errors.New("cannot start new provider")
+	}
+	return d.FakeAcpDriver.NewSession(ctx, cwd, prompt)
+}
+
+func TestReturningToStaleWorktreeAfterRemoteDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failInit bool
+	}{{"prompt failure retains prepared directory", false}, {"session failure preserves prior binding", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			local, remote := NewFakeAcpDriver(), NewFakeAcpDriver()
+			local.OnPrompt, remote.OnPrompt = editOnPrompt, editOnPrompt
+			r := env.startRunner("hub-node", "", "", local, func(cfg *runner.Config) {
+				if tc.failInit {
+					cfg.Driver = &failNewSession{FakeAcpDriver: local, failAt: 2}
+				}
+			})
+			env.startRunner("mac-node", "", "", remote, nil)
+			first := worktreeTurn(t, env, "", "", "read")
+			if err := os.WriteFile(filepath.Join(first.WorktreePath, "draft.txt"), []byte("external work"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			published := worktreeTurn(t, env, first.TaskID, "macos-env", "publish")
+			if published.MachineID != "mac-node" || published.OutputDeliveryID == "" {
+				t.Fatalf("remote delivery: %s %s", published.State, published.ErrorDetail)
+			}
+			failed := worktreeTurn(t, env, first.TaskID, "primary-dev", "fail prompt")
+			if data, err := os.ReadFile(filepath.Join(first.WorktreePath, "draft.txt")); err != nil || string(data) != "external work" {
+				t.Fatalf("old worktree changed: %q, %v", data, err)
+			}
+			if tc.failInit {
+				if failed.ErrorCode != "SESSION_PREPARE_FAILED" || failed.WorktreePath != "" ||
+					failed.ProviderSessionID != first.ProviderSessionID || failed.SessionCWD != first.WorktreePath {
+					t.Fatalf("failed session polluted old binding: %+v", failed)
+				}
+				state, sid, cwd, _ := r.SessionStateSnapshot(first.WBSessionID)
+				if state != protocol.SessionLive || string(sid) != first.ProviderSessionID || cwd != first.WorktreePath || !local.IsSessionLiveInMemory(sid) {
+					t.Fatalf("lost old session: %s %s %s", state, sid, cwd)
+				}
+				next := worktreeTurn(t, env, first.TaskID, "primary-dev", "read")
+				if next.State != protocol.AttemptSucceeded || next.WorktreePath == first.WorktreePath || next.ProviderSessionID == first.ProviderSessionID || next.InputDeliveryID != published.OutputDeliveryID {
+					t.Fatalf("failed to rebind after retry: %+v", next)
+				}
+				return
+			}
+			if failed.ErrorCode != "ACP_PROMPT_FAILED" || failed.PromptDispatched || failed.WorktreePath == first.WorktreePath ||
+				failed.InputDeliveryID != published.OutputDeliveryID || failed.ProviderSessionID == first.ProviderSessionID {
+				t.Fatalf("remote delivery did not get a fresh checkout: %+v", failed)
+			}
+			path := filepath.Join(failed.WorktreePath, "draft.txt")
+			if data, err := os.ReadFile(path); err != nil || string(data) != "delivered" {
+				t.Fatalf("new checkout: %q, %v", data, err)
+			}
+			if err := os.WriteFile(path, []byte("unfinished"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			next := worktreeTurn(t, env, first.TaskID, "", "read")
+			if next.State != protocol.AttemptSucceeded || next.WorktreePath != failed.WorktreePath ||
+				next.ProviderSessionID != failed.ProviderSessionID || next.OutputDeliveryID != "" {
+				t.Fatalf("lost prepared directory after prompt failure: %+v", next)
+			}
+		})
+	}
+}
+
+func TestWorktreeFirstSessionFailurePreservesCheckoutForRetry(t *testing.T) {
+	env := newTestEnv(t)
+	drv := NewFakeAcpDriver()
+	env.startRunner("hub-node", "", "", drv, func(cfg *runner.Config) {
+		cfg.Driver = &failNewSession{FakeAcpDriver: drv, failAt: 1}
+	})
+	first := worktreeTurn(t, env, "", "", "read")
+	if first.ErrorCode != "SESSION_PREPARE_FAILED" || first.ProviderSessionID != "" || first.WorktreePath == "" || first.SessionCWD != first.WorktreePath || first.BaseSHA == "" {
+		t.Fatalf("missing prepared checkout: %+v", first)
+	}
+	if err := os.WriteFile(filepath.Join(first.WorktreePath, "draft.txt"), []byte("external work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next := worktreeTurn(t, env, first.TaskID, "", "read")
+	if next.State != protocol.AttemptSucceeded || next.WorktreePath != first.WorktreePath || next.ProviderSessionID == "" || next.OutputDeliveryID != "" {
+		t.Fatalf("retry lost prepared checkout: %+v", next)
 	}
 }

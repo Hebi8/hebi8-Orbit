@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -129,39 +130,35 @@ func prepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 		baseSHA = sha
 	}
 
-	// B14: If absWorktree already exists, strictly verify repository identity, common git dir,
-	// HEAD SHA, and cleanliness/tree-equivalence BEFORE reusing. NEVER silently reuse a mismatched directory!
 	if _, err := os.Stat(absWorktree); err == nil {
-		if err := validateExistingWorktree(ctx, absWorktree, gitSource, baseSHA, dispatch); err != nil {
+		frozen := continuesWorktree(dispatch, absWorktree) && dispatch.InputDelivery != nil && !dispatch.InputDelivery.AllowWorktreeDrift
+		err := validateExistingWorktree(ctx, absWorktree, gitSource, baseSHA, dispatch)
+		if err != nil && !(frozen && errors.Is(err, errWorktreeSHAMismatch)) {
 			return "", "", err
 		}
-		if continuesWorktree(dispatch, absWorktree) && dispatch.InputDelivery != nil && strings.TrimSpace(dispatch.InputDelivery.HeadSHA) != "" {
-			matchesTree, err := worktreeMatchesCommitTree(ctx, absWorktree, gitSource, baseSHA)
+		if !frozen {
+			return absWorktree, baseSHA, nil
+		}
+		if err == nil {
+			matches, err := worktreeMatchesCommitTree(ctx, absWorktree, gitSource, baseSHA)
 			if err != nil {
 				return "", "", fmt.Errorf("ERR_WORKTREE_TREE_VERIFY: %w", err)
 			}
-			if !matchesTree {
-				// B14: Worktree drifted after InputDelivery was frozen! Preserve the original directory
-				// untouched and create a clean worktree checked out at exact baseSHA (which also forces
-				// a fresh ACP session since CWD changed).
-				freshPath := filepath.Join(worktreeRoot, dispatch.TaskID, dispatch.AttemptID)
-				absFresh, err := filepath.Abs(protocol.ExpandPath(freshPath))
-				if err != nil {
-					return "", "", fmt.Errorf("resolve fresh worktree path: %w", err)
-				}
-				if canonicalPath(absFresh) == canonicalPath(absWorktree) {
-					absFresh = absFresh + "-clean"
-				}
-				if err := os.MkdirAll(filepath.Dir(absFresh), 0o755); err != nil {
-					return "", "", fmt.Errorf("mkdir fresh worktree parent: %w", err)
-				}
-				if _, err := runGitCmd(ctx, gitSource, "worktree", "add", "--detach", absFresh, baseSHA); err != nil {
-					return "", "", fmt.Errorf("git worktree add fresh %s at %s: %w", absFresh, baseSHA, err)
-				}
-				return absFresh, baseSHA, nil
+			if matches {
+				return absWorktree, baseSHA, nil
 			}
 		}
-		return absWorktree, baseSHA, nil
+		// Divergent checkpoints and changed files both require a fresh checkout.
+		// Leave the previous session's directory untouched.
+		fresh := filepath.Join(worktreeRoot, dispatch.TaskID, dispatch.AttemptID)
+		absFresh, err := filepath.Abs(protocol.ExpandPath(fresh))
+		if err != nil {
+			return "", "", fmt.Errorf("resolve fresh worktree path: %w", err)
+		}
+		if canonicalPath(absFresh) == canonicalPath(absWorktree) {
+			absFresh += "-clean"
+		}
+		absWorktree = absFresh
 	} else if !os.IsNotExist(err) {
 		return "", "", fmt.Errorf("stat worktree %s: %w", absWorktree, err)
 	}
@@ -214,11 +211,18 @@ func prepareInputDelivery(ctx context.Context, dispatch protocol.AttemptDispatch
 	return nil
 }
 
+func switchingSessionDirectory(dispatch protocol.AttemptDispatchFrame, path string) bool {
+	return dispatch.ProviderSessionID != "" && dispatch.ExpectedSessionCWD != "" &&
+		canonicalPath(dispatch.ExpectedSessionCWD) != canonicalPath(path)
+}
+
 func continuesWorktree(dispatch protocol.AttemptDispatchFrame, path string) bool {
 	return (dispatch.ReuseWorktree || strings.TrimSpace(dispatch.ProviderSessionID) != "") &&
 		strings.TrimSpace(dispatch.ExpectedSessionCWD) != "" &&
 		canonicalPath(dispatch.ExpectedSessionCWD) == canonicalPath(path)
 }
+
+var errWorktreeSHAMismatch = errors.New("ERR_WORKTREE_SHA_MISMATCH")
 
 func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseSHA string, dispatch protocol.AttemptDispatchFrame) error {
 	top, err := runGitCmdTrim(ctx, absWorktree, "rev-parse", "--show-toplevel")
@@ -269,17 +273,23 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 	worktreeContinuation := continuesWorktree(dispatch, absWorktree)
 	headMatches := wtHEAD == baseSHA
 	if !headMatches && worktreeContinuation && baseSHA != "" {
-		// Local commits can advance HEAD beyond the original base. A frozen checkpoint
-		// can instead be ahead of HEAD because packaging uses a temporary index.
-		ancestor, descendant := baseSHA, wtHEAD
-		if dispatch.InputDelivery != nil && strings.TrimSpace(dispatch.InputDelivery.HeadSHA) != "" {
-			ancestor, descendant = wtHEAD, baseSHA
+		headMatches = isCommitAncestor(ctx, gitSource, baseSHA, wtHEAD)
+		if !headMatches && dispatch.InputDelivery != nil {
+			headMatches = isCommitAncestor(ctx, gitSource, wtHEAD, baseSHA)
+			// A synthetic checkpoint can leave local HEAD on a parallel line.
+			// Only the Hub's known baselines authorize that continuation.
+			if !headMatches && dispatch.InputDelivery.AllowWorktreeDrift {
+				for _, baseline := range []string{dispatch.BaseSHA, dispatch.InputDelivery.ReviewBaseSHA} {
+					if gitops.IsObjectID(baseline) && isCommitAncestor(ctx, gitSource, baseline, wtHEAD) {
+						headMatches = true
+						break
+					}
+				}
+			}
 		}
-		_, err := runGitCmd(ctx, gitSource, "merge-base", "--is-ancestor", ancestor, descendant)
-		headMatches = err == nil
 	}
 	if !headMatches {
-		return fmt.Errorf("ERR_WORKTREE_SHA_MISMATCH: existing worktree %s HEAD=%s does not match expected base=%s", absWorktree, wtHEAD, baseSHA)
+		return fmt.Errorf("%w: existing worktree %s HEAD=%s does not match expected base=%s", errWorktreeSHAMismatch, absWorktree, wtHEAD, baseSHA)
 	}
 
 	if !worktreeContinuation {
@@ -292,6 +302,11 @@ func validateExistingWorktree(ctx context.Context, absWorktree, gitSource, baseS
 		}
 	}
 	return nil
+}
+
+func isCommitAncestor(ctx context.Context, dir, ancestor, descendant string) bool {
+	_, err := runGitCmd(ctx, dir, "merge-base", "--is-ancestor", ancestor, descendant)
+	return err == nil
 }
 
 func canonicalPath(p string) string {
@@ -327,7 +342,12 @@ func normalizeRepoIdentity(raw string) string {
 }
 
 func runGitCmd(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitWithEnv(ctx, dir, nil, args...)
+}
+
+func runGitWithEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = env
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -364,37 +384,50 @@ func commitTreeHash(ctx context.Context, gitDir, commitSHA string) (string, erro
 // working tree (including all untracked non-ignored files, independent of status.showUntrackedFiles)
 // via an isolated temporary GIT_INDEX_FILE with zero mutation to the real index or files.
 func worktreeTreeHash(ctx context.Context, absWorktree string) (string, error) {
-	if strings.TrimSpace(absWorktree) == "" {
-		return "", nil
+	state, err := snapshotWorktree(ctx, absWorktree)
+	return state.tree, err
+}
+
+type worktreeSnapshot struct {
+	head, tree string
+}
+
+func snapshotWorktree(ctx context.Context, dir string) (worktreeSnapshot, error) {
+	var state worktreeSnapshot
+	if strings.TrimSpace(dir) == "" {
+		return state, nil
 	}
 	tmpDir, err := os.MkdirTemp("", "orbit-tree-*")
 	if err != nil {
-		return "", fmt.Errorf("create temp index dir: %w", err)
+		return state, fmt.Errorf("create temp index dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	tmpIndex := filepath.Join(tmpDir, "index")
-	env := append(os.Environ(), "GIT_INDEX_FILE="+tmpIndex)
-
-	addCmd := exec.CommandContext(ctx, "git", "-c", "core.quotePath=false", "add", "-A")
-	addCmd.Dir = absWorktree
-	addCmd.Env = env
-	var addErr bytes.Buffer
-	addCmd.Stderr = &addErr
-	if err := addCmd.Run(); err != nil {
-		return "", fmt.Errorf("temp index add -A: %w: %s", err, strings.TrimSpace(addErr.String()))
+	env := append(os.Environ(), "GIT_INDEX_FILE="+filepath.Join(tmpDir, "index"))
+	// Match PackageCheckpoint: even ignored files stay tracked when present in HEAD.
+	state.head, err = runGitCmdTrim(ctx, dir, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+	if err != nil {
+		// Only an unborn local branch has a valid symbolic HEAD and no ref.
+		ref, symErr := runGitCmdTrim(ctx, dir, "symbolic-ref", "-q", "HEAD")
+		if symErr != nil || !strings.HasPrefix(ref, "refs/heads/") {
+			return state, err
+		}
+		_, refErr := runGitCmd(ctx, dir, "show-ref", "--verify", "--quiet", ref)
+		var exit *exec.ExitError
+		if !errors.As(refErr, &exit) || exit.ExitCode() != 1 {
+			return state, err
+		}
+	} else {
+		if _, err := runGitWithEnv(ctx, dir, env, "read-tree", state.head); err != nil {
+			return state, err
+		}
 	}
-
-	treeCmd := exec.CommandContext(ctx, "git", "write-tree")
-	treeCmd.Dir = absWorktree
-	treeCmd.Env = env
-	var treeOut, treeErr bytes.Buffer
-	treeCmd.Stdout = &treeOut
-	treeCmd.Stderr = &treeErr
-	if err := treeCmd.Run(); err != nil {
-		return "", fmt.Errorf("temp index write-tree: %w: %s", err, strings.TrimSpace(treeErr.String()))
+	if _, err := runGitWithEnv(ctx, dir, env, "add", "-A"); err != nil {
+		return state, err
 	}
-	return strings.TrimSpace(treeOut.String()), nil
+	state.tree, err = runGitWithEnv(ctx, dir, env, "write-tree")
+	state.tree = strings.TrimSpace(state.tree)
+	return state, err
 }
 
 // worktreeMatchesCommitTree compares absWorktree's current packable working tree (computed via

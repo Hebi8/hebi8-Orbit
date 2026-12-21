@@ -209,9 +209,9 @@ func (s *Store) CreateManualImportDelivery(ctx context.Context, p ManualImportPa
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO attempts (
 				attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
-				trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
+				trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id, pinned_input_delivery,
 				state, completion_source, lease_token, lease_expires_at, started_at, finished_at
-			) VALUES (?, ?, ?, ?, ?, 'manual', 'manual_import', '{}', ?, ?, ?, 'succeeded', 'manual_import', ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, 'manual', 'manual_import', '{}', ?, ?, ?, 1, 'succeeded', 'manual_import', ?, ?, ?, ?)
 		`, attemptID, taskID, p.ProjectID, nextAttemptNo, machineID, worktreeVal, p.BaseSHA, p.DeliveryID, leaseToken, now, now, now)
 		if err != nil {
 			return fmt.Errorf("insert manual attempt: %w", err)

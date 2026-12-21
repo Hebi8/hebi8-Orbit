@@ -255,6 +255,14 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	worktreePath := att.worktreePath
 	att.mu.Unlock()
 
+	// Stage a CWD change independently. Opening or configuring the replacement
+	// must not retire the live driver, session or delegate token on failure.
+	var previous *sessionSlot
+	if switchingSessionDirectory(d, worktreePath) {
+		previous = slot
+		slot = &sessionSlot{wbSessionID: previous.wbSessionID}
+	}
+
 	expectedSID := acp.SessionId(d.ProviderSessionID)
 	expectedCWD := d.ExpectedSessionCWD
 	if expectedSID == "" && slot.providerSessionID != "" {
@@ -327,6 +335,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 	if envChanged || adapterChanged || needReplaceScoped || modeChanged || (d.ForceNewProviderSession && (slot.driver != nil || slot.providerSessionID != "")) {
 		detachOldDriver(slot.driver, slot.scopedDriver, slot.providerSessionID)
+		slot.locked = false
 	}
 	if d.ForceNewProviderSession {
 		slot.locked = false
@@ -781,6 +790,16 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		}
 	}
 
+	if previous != nil {
+		ready := slot
+		slot = previous
+		detachOldDriver(slot.driver, slot.scopedDriver, slot.providerSessionID)
+		slot.driver, slot.scopedDriver = ready.driver, ready.scopedDriver
+		slot.driverSig, slot.projectEnvHash = ready.driverSig, ready.projectEnvHash
+		slot.sessionOpts, slot.sessionModes = ready.sessionOpts, ready.sessionModes
+		slot.delegateToken = ready.delegateToken
+		slot.orbitMCPAttached, slot.orbitMCPServerName = ready.orbitMCPAttached, ready.orbitMCPServerName
+	}
 	slot.appliedMode = appliedMode
 	att.mu.Lock()
 	att.appliedMode = appliedMode

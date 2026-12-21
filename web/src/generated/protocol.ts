@@ -2640,6 +2640,7 @@ export interface HubWelcomeFrame {
 }
 
 export interface InputDeliveryRef {
+  allowWorktreeDrift?: boolean;
   deliveryId: string;
   gitRef: string;
   headSha: string;

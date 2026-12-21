@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
@@ -88,5 +90,177 @@ func TestPrepareWorktreeStrictValidation(t *testing.T) {
 		ProjectID: "demo-app", TaskID: "t1", AttemptID: "a5", RepoPath: repoA, WorktreePath: wtA, BaseSHA: shaA1,
 	}, tmp); err == nil || !strings.Contains(err.Error(), "ERR_WORKTREE_DIRTY") {
 		t.Fatalf("expected ERR_WORKTREE_DIRTY, got %v", err)
+	}
+}
+
+func TestWorktreeFrozenCheckpointWithIgnoredTrackedFile(t *testing.T) {
+	ctx := t.Context()
+	repo, _, _ := initTestGitRepoAndMirror(t)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCmdTrim(ctx, repo, append([]string{"-c", "user.name=Orbit Test", "-c", "user.email=user@example.com"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".gitignore", "README.md\n")
+	git("add", ".gitignore")
+	git("commit", "-m", "Ignore a tracked file")
+	write("README.md", "frozen\n")
+	pkg, err := gitops.PackageCheckpoint(ctx, gitops.PackageOptions{RepoDir: repo, DeliveryID: "dlv_snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg.HeadSHA == git("rev-parse", "HEAD") {
+		t.Fatal("expected a synthetic checkpoint")
+	}
+	frame := protocol.AttemptDispatchFrame{
+		TaskID: "tsk_snapshot", ProjectID: "demo-app", RepoPath: repo,
+		WorktreePath: repo, ExpectedSessionCWD: repo, ProviderSessionID: "sid",
+		InputDelivery: &protocol.InputDeliveryRef{HeadSHA: pkg.HeadSHA},
+	}
+	root := t.TempDir()
+	index := git("write-tree")
+	for _, id := range []string{"att_one", "att_two"} {
+		frame.AttemptID = id
+		got, base, err := PrepareWorktree(ctx, frame, root)
+		if err != nil || got != repo || base != pkg.HeadSHA {
+			t.Fatalf("matching tree: path=%s base=%s err=%v", got, base, err)
+		}
+		if changed, err := worktreeHasChanges(ctx, repo, base, worktreeSnapshot{}); err != nil || changed {
+			t.Fatalf("empty snapshot: changed=%v err=%v", changed, err)
+		}
+	}
+	if git("write-tree") != index {
+		t.Fatal("real index changed")
+	}
+
+	write("README.md", "external edit\n")
+	got, _, err := PrepareWorktree(ctx, frame, root)
+	if err != nil || got == repo {
+		t.Fatalf("pinned drift: path=%s err=%v", got, err)
+	}
+	for dir, want := range map[string]string{repo: "external edit\n", got: "frozen\n"} {
+		if data, err := os.ReadFile(filepath.Join(dir, "README.md")); err != nil || string(data) != want {
+			t.Fatalf("file in %s: %q, %v", dir, data, err)
+		}
+	}
+}
+
+func TestWorktreeFrozenReviewSwitchesDivergentCheckpoints(t *testing.T) {
+	ctx := t.Context()
+	repo, _, base := initTestGitRepoAndMirror(t)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := runGitCmdTrim(ctx, repo, append([]string{"-c", "user.name=Orbit", "-c", "user.email=user@example.com"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// D1 and C are siblings. D2 descends from C and deliberately has the
+	// same tree as D1, so a tree-only comparison would reuse the wrong HEAD.
+	commit := func(parent, name string) string { return git("commit-tree", "HEAD^{tree}", "-p", parent, "-m", name) }
+	d1, c := commit(base, "D1"), commit(base, "C")
+	d2 := commit(c, "D2")
+	wt := filepath.Join(t.TempDir(), "review")
+	git("worktree", "add", "--detach", wt, d1)
+	frame := protocol.AttemptDispatchFrame{
+		TaskID: "tsk_review", AttemptID: "att_review", ProjectID: "demo-app", RepoPath: repo,
+		WorktreePath: wt, ExpectedSessionCWD: wt, ProviderSessionID: "sid",
+		InputDelivery: &protocol.InputDeliveryRef{HeadSHA: d2, ReviewBaseSHA: c},
+	}
+	got, sha, err := PrepareWorktree(ctx, frame, t.TempDir())
+	if err != nil || got == wt || sha != d2 || git("-C", got, "rev-parse", "HEAD") != d2 || git("-C", wt, "rev-parse", "HEAD") != d1 {
+		t.Fatalf("divergent review: path=%s sha=%s err=%v", got, sha, err)
+	}
+	frame.InputDelivery = &protocol.InputDeliveryRef{HeadSHA: c, AllowWorktreeDrift: true}
+	if _, _, err := PrepareWorktree(ctx, frame, t.TempDir()); err == nil || !strings.Contains(err.Error(), "ERR_WORKTREE_SHA_MISMATCH") {
+		t.Fatalf("accepted arbitrary sibling: %v", err)
+	}
+	frame.InputDelivery.ReviewBaseSHA = base
+	if got, _, err := PrepareWorktree(ctx, frame, t.TempDir()); err != nil || got != wt {
+		t.Fatalf("verified baseline: %s %v", got, err)
+	}
+}
+
+func TestWorktreeSnapshotUnbornAndCorruptHEAD(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if _, err := runGitCmd(ctx, dir, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := snapshotWorktree(ctx, dir); err != nil || state.head != "" || state.tree == "" {
+		t.Fatalf("unborn: %+v, %v", state, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "refs", "heads", "main"), []byte(strings.Repeat("1", 40)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktreeTreeHash(ctx, dir); err == nil {
+		t.Fatal("accepted corrupt branch")
+	}
+}
+
+func TestWorktreeAutoDeliverIgnoresWritesWhileWaitingForSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	repo, mirror, base := initTestGitRepoAndMirror(t)
+	drv := &stubAdapterDriver{}
+	r, err := New(ctx, Config{MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", Driver: drv, MaxLiveWorkers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(context.Background())
+	// Hold the worker reservation until preparation has reached waiting_resource.
+	r.mu.Lock()
+	r.reservedWorkers++
+	r.mu.Unlock()
+	const id = "att_wait"
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID: id, TaskID: "tsk_wait", ProjectID: "demo-app", LeaseToken: "lease_wait", Adapter: protocol.AdapterAgy,
+		WBSessionID: "ses_wait", RepoPath: repo, MirrorBarePath: mirror, BaseSHA: base,
+		WorktreePath: repo, ExpectedSessionCWD: repo, ReuseWorktree: true, Prompt: "read",
+	})
+	for {
+		_, items, err := r.outbox.ReadUnacked(ctx, id, 0, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) > 0 && items[len(items)-1].Payload["state"] == string(protocol.AttemptWaitingResource) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("never waited for worker")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "external.txt"), []byte("outside turn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.reservedWorkers--
+	r.mu.Unlock()
+	if err := r.WaitAttemptDone(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	_, items, err := r.outbox.ReadUnacked(ctx, id, 0, 50)
+	if err != nil || len(items) == 0 || items[len(items)-1].Payload["state"] != string(protocol.AttemptSucceeded) {
+		t.Fatalf("turn: %v %v", items, err)
+	}
+	for _, it := range items {
+		if it.FrameType == protocol.OutboxFrameDeliveryPublished {
+			t.Fatal("published external work")
+		}
 	}
 }

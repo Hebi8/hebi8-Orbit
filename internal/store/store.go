@@ -537,6 +537,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	}
 	defer tx.Rollback()
 
+	if err := ensureColumnTx(ctx, tx, "attempts", "pinned_input_delivery", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "tasks", "tags_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
@@ -752,11 +755,11 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		CREATE INDEX IF NOT EXISTS idx_wake_gates_undelivered
 			ON wake_gates(state, bus_delivered)
 			WHERE state = 'triggered' AND bus_delivered = 0;
-		CREATE INDEX IF NOT EXISTS idx_attempts_wave2_unsettled
-			ON attempts(wave2_settled, finished_at)
-			WHERE wave2_settled = 0;
 	`); err != nil {
 		return fmt.Errorf("ensure orchestration recovery indexes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, postV7AttemptsIndexes); err != nil {
+		return fmt.Errorf("ensure attempts indexes: %w", err)
 	}
 	var backfillMarker string
 	bfErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'post_v7_prompt_dispatched_backfill_v1'`).Scan(&backfillMarker)

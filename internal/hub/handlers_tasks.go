@@ -427,6 +427,7 @@ func (s *Server) createTaskInternalWithReviewGate(
 	pipelineRoutePayload := ""
 	if strings.TrimSpace(req.AfterTaskID) != "" {
 		if rawPipe, mErr := json.Marshal(pipelineRouteSnapshot{
+			InputDeliveryID:        strings.TrimSpace(req.InputDeliveryID),
 			MachineID:              route.MachineID,
 			PartID:                 route.PartID,
 			LocationID:             route.LocationID,

@@ -354,33 +354,22 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 	return resp, nil
 }
 
-// worktreeHasChanges reports whether an isolated Git worktree has uncommitted edits, untracked files
-// (even when status.showUntrackedFiles=no is set), or commits ahead of baseSHA.
-// Any git error is returned (never silently treated as clean).
-func worktreeHasChanges(ctx context.Context, worktreePath, baseSHA string) (bool, error) {
+// A synthetic checkpoint can have a different commit ID from HEAD even
+// when the packable tree has no net changes. Only publish a new tree.
+func worktreeHasChanges(ctx context.Context, worktreePath, baseSHA string, before worktreeSnapshot) (bool, error) {
 	if strings.TrimSpace(worktreePath) == "" {
 		return false, nil
 	}
 	if strings.TrimSpace(baseSHA) != "" {
-		curTree, err := worktreeTreeHash(ctx, worktreePath)
-		if err != nil {
+		after, err := snapshotWorktree(ctx, worktreePath)
+		if err != nil || after == before {
 			return false, err
 		}
 		baseTree, err := commitTreeHash(ctx, worktreePath, baseSHA)
 		if err != nil {
 			return false, err
 		}
-		if curTree != baseTree {
-			return true, nil
-		}
-		head, err := runGitCmdTrim(ctx, worktreePath, "rev-parse", "--verify", "HEAD^{commit}")
-		if err != nil {
-			return false, err
-		}
-		if head != "" && head != strings.TrimSpace(baseSHA) {
-			return true, nil
-		}
-		return false, nil
+		return after.tree != baseTree, nil
 	}
 	status, err := runGitCmdTrim(ctx, worktreePath, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {

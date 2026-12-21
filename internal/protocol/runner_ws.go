@@ -185,11 +185,12 @@ type HubWelcomeFrame struct {
 
 // InputDeliveryRef identifies an immutable upstream delivery used to seed a worktree.
 type InputDeliveryRef struct {
-	DeliveryID    string             `json:"deliveryId"`
-	GitRef        string             `json:"gitRef"`
-	HeadSHA       string             `json:"headSha"`
-	ReviewBaseSHA string             `json:"reviewBaseSha,omitempty"`
-	Blobs         []BlobManifestItem `json:"blobs,omitempty"`
+	AllowWorktreeDrift bool               `json:"allowWorktreeDrift,omitempty"`
+	DeliveryID         string             `json:"deliveryId"`
+	GitRef             string             `json:"gitRef"`
+	HeadSHA            string             `json:"headSha"`
+	ReviewBaseSHA      string             `json:"reviewBaseSha,omitempty"`
+	Blobs              []BlobManifestItem `json:"blobs,omitempty"`
 }
 
 // AttemptDispatchFrame instructs a Runner to execute an Attempt in an isolated worktree or in-place folder.

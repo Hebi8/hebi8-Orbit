@@ -139,7 +139,8 @@ CREATE TABLE attempts (
   trigger_kind        TEXT NOT NULL CHECK (trigger_kind IN ('initial', 'followup', 'annotation_batch', 'retry', 'deploy', 'workspace_import', 'manual_import', 'child_result')),
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',-- 触发本轮的提示词/批注 ID 列表/审批 ID
   worktree_path       TEXT,                       -- 执行机上的隔离 worktree 路径
-  input_delivery_id   TEXT,                       -- 跨机接力或部署时的上游固定交付 ID
+  input_delivery_id   TEXT,                       -- 本轮输入交付 ID，可由队列出队时解析
+  pinned_input_delivery INTEGER NOT NULL DEFAULT 0, -- 显式指定的输入在重试时保持固定，手工导入也置 1
   base_sha            TEXT,                       -- 审阅基线 SHA（固定为本轮输入起点，不随 worktree 内 commit 漂移）
   output_delivery_id  TEXT,                       -- 本轮产出的交付 ID
   target_env          TEXT,                       -- 仅 ssh_deploy 使用，如 'deploy-vps:prod'，用于同环境串行互斥
@@ -188,6 +189,8 @@ CREATE UNIQUE INDEX idx_attempts_one_running_deploy_per_env
   ON attempts(target_env)
   WHERE adapter = 'ssh_deploy' AND target_env IS NOT NULL
     AND state IN ('leased', 'preparing', 'running');
+
+CREATE INDEX idx_attempts_worktree ON attempts(task_id, machine_id, worktree_path);
 
 CREATE INDEX idx_attempts_machine_active
   ON attempts(machine_id, state)
@@ -706,7 +709,7 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 
 | 方向 | 帧 `type` | 关键字段与幂等语义 |
 |---|---|---|
-| Hub → Runner | `attempt.dispatch` | `{ attemptId, taskId, projectId, leaseToken, serverTime, dispatchedAt, leaseExpiresAt, adapter, wbSessionId, providerSessionId?, expectedSessionCwd?, desiredConfig, systemPromptAppend?, inputDelivery?: { deliveryId, gitRef, headSha, blobs[] }, prompt, requiredResources[] }`。Runner 用 `attemptId` 去重，重复收到相同 `attemptId + leaseToken` 直接 ACK。 |
+| Hub → Runner | `attempt.dispatch` | `{ attemptId, taskId, projectId, leaseToken, serverTime, dispatchedAt, leaseExpiresAt, adapter, wbSessionId, providerSessionId?, expectedSessionCwd?, desiredConfig, systemPromptAppend?, inputDelivery?: { deliveryId, gitRef, headSha, reviewBaseSha?, allowWorktreeDrift?, blobs[] }, prompt, requiredResources[] }`。Runner 用 `attemptId` 去重，重复收到相同 `attemptId + leaseToken` 直接 ACK。 输入交付不存在、加载失败或项目不一致时，Hub 以 `ERR_INPUT_DELIVERY` 终止派发。延迟唤醒保留显式指定的交付，优先于同项目上游自动转交的交付。 |
 | Hub → Runner | `attempt.cancel` | `{ attemptId, leaseToken }` → 触发 ACP `session/cancel` 与子进程清理。 |
 | Hub → Runner | `approval.decision` | `{ approvalId, decisionId, attemptId, payloadSha256, optionId, decidedBy }` → Runner 按 `decisionId` 幂等去重；核对内存挂起句柄的 `approvalId + payloadSha256` 一致后回写 ACP `session/request_permission` 响应，再通过统一 Outbox 上报 `approval_ack`。若句柄已不在，回报 `approval.stale`。 |
 | Hub → Runner | `session.close` | `{ wbSessionId, providerSessionId }` → 进入该 session 串行队列并关闭空闲 worker。 |

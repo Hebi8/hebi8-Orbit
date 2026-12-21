@@ -1590,6 +1590,7 @@ CREATE TABLE attempts_v7_rebuild (
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',
   worktree_path       TEXT,
   input_delivery_id   TEXT,
+  pinned_input_delivery INTEGER NOT NULL DEFAULT 0,
   base_sha            TEXT,
   output_delivery_id  TEXT,
   target_env          TEXT,

@@ -921,7 +921,10 @@ func applyStateFrameTx(
 		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
-			SET provider_session_id = COALESCE(NULLIF(?, ''), provider_session_id),
+			SET provider_session_id = CASE
+			        WHEN ? != '' THEN ?
+			        WHEN ? != '' AND ? != cwd THEN NULL
+			        ELSE provider_session_id END,
 			    cwd = COALESCE(NULLIF(?, ''), cwd),
 			    runtime_state = ?,
 			    locked = CASE WHEN ? = 1 THEN 1 ELSE locked END,
@@ -929,7 +932,7 @@ func applyStateFrameTx(
 			    last_synced_decision_seq = CASE WHEN ? = 1 THEN MAX(last_synced_decision_seq, ?) ELSE last_synced_decision_seq END,
 			    last_activity_at = ?
 			WHERE wb_session_id = ?
-		`, provSID, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
+		`, provSID, provSID, worktree, worktree, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}

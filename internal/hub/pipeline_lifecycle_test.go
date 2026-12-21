@@ -317,3 +317,50 @@ func TestCrossProjectPipelineCheckpointIsolation(t *testing.T) {
 	}
 	finishAttemptWithReply(t, env, dfBillingF, "prov_billf", "billing fast done", protocol.AttemptSucceeded)
 }
+
+func seedPipelineDelivery(t *testing.T, env *busHubTestEnv) string {
+	t.Helper()
+	res, err := env.st.CreateManualImportDelivery(t.Context(), store.ManualImportParams{
+		ProjectID: "demo-app", DeliveryID: "dlv_target", SourceMachineID: "hub-node",
+		GitRef: "refs/orbit/deliveries/dlv_target", Summary: "review target",
+		BaseSHA: strings.Repeat("1", 40), HeadSHA: strings.Repeat("2", 40),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Delivery.DeliveryID
+}
+
+func TestPipelineQueuedChildKeepsExplicitDelivery(t *testing.T) {
+	env, col, parent, predecessor := setupParentAndChild(t)
+	target := seedPipelineDelivery(t, env)
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Goal: "review frozen delivery", ParentTaskID: parent.TaskID, AfterTaskID: predecessor.TaskID, InputDeliveryID: target,
+	}, nil)
+	var child protocol.CreateTaskResponse
+	if code != http.StatusCreated || json.Unmarshal(raw, &child) != nil || child.Attempt != nil {
+		t.Fatalf("queued child: %d %s", code, raw)
+	}
+	finishAttemptWithReply(t, env, predecessor, "sid", "done", protocol.AttemptSucceeded)
+	df := col.waitTask(t, child.Task.TaskID, 5*time.Second)
+	got, err := env.st.GetAttemptRecord(t.Context(), df.AttemptID)
+	if err != nil || !got.PinnedInputDelivery || got.InputDeliveryID != target || df.InputDelivery == nil || df.InputDelivery.DeliveryID != target || df.InputDelivery.AllowWorktreeDrift {
+		t.Fatalf("target=%s, attempt=%+v, dispatch=%+v, err=%v", target, got, df.InputDelivery, err)
+	}
+}
+
+func TestPipelineRejectsMissingAndForeignInputDelivery(t *testing.T) {
+	env := setupMultiProjectBus(t)
+	foreign := seedPipelineDelivery(t, env)
+	for _, id := range []string{"dlv_missing", foreign} {
+		code, raw := env.doAPI(t, http.MethodPost, "/api/projects/billing-app/tasks", protocol.CreateTaskRequest{Goal: "review", InputDeliveryID: id}, nil)
+		var created protocol.CreateTaskResponse
+		if code != http.StatusCreated || json.Unmarshal(raw, &created) != nil || created.Attempt == nil {
+			t.Fatalf("%d: %s", code, raw)
+		}
+		got, err := env.st.GetAttemptRecord(t.Context(), created.Attempt.AttemptID)
+		if err != nil || got.State != protocol.AttemptFailed || got.ErrorCode != "ERR_INPUT_DELIVERY" || !strings.Contains(got.ErrorDetail, id) {
+			t.Fatalf("invalid input %s: %+v, %v", id, got, err)
+		}
+	}
+}

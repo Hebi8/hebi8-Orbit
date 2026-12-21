@@ -6,6 +6,15 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
+// Keep new attempts indexes out of the pre-v7 transaction so a failed
+// attempts rebuild leaves the legacy schema intact.
+const postV7AttemptsIndexes = `
+CREATE INDEX IF NOT EXISTS idx_attempts_worktree
+  ON attempts(task_id, machine_id, worktree_path);
+CREATE INDEX IF NOT EXISTS idx_attempts_wave2_unsettled
+  ON attempts(wave2_settled, finished_at) WHERE wave2_settled = 0;
+`
+
 // BuildSchemaDDL constructs the complete SQLite schema using internal/protocol
 // enum sets as the single source of truth for CHECK constraints and partial unique indexes.
 func BuildSchemaDDL() string {
@@ -110,6 +119,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',
   worktree_path       TEXT,
   input_delivery_id   TEXT,
+  pinned_input_delivery INTEGER NOT NULL DEFAULT 0,
   base_sha            TEXT,
   output_delivery_id  TEXT,
   target_env          TEXT,
