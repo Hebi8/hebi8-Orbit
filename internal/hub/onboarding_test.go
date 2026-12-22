@@ -636,7 +636,6 @@ func TestCodexReviewInvariants(t *testing.T) {
 }
 
 func TestClientTokenRevocationDisconnectsWSAndInvalidatesWSTickets(t *testing.T) {
-	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -780,7 +779,6 @@ func TestClientTokenRevocationDisconnectsWSAndInvalidatesWSTickets(t *testing.T)
 }
 
 func TestDeletePairedMachineDisconnectsClientWSAndInvalidatesTicket(t *testing.T) {
-	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -890,7 +888,6 @@ func TestDeletePairedMachineDisconnectsClientWSAndInvalidatesTicket(t *testing.T
 }
 
 func TestRevokeClientWSSyncCancelsAndAbortsReplay(t *testing.T) {
-	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -987,7 +984,6 @@ func TestRevokeClientWSSyncCancelsAndAbortsReplay(t *testing.T) {
 }
 
 func TestRevokeClientWSSyncBarrierBlocksInFlightReplayWrite(t *testing.T) {
-	t.Parallel()
 	srv, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -1082,7 +1078,6 @@ func TestRevokeClientWSSyncBarrierBlocksInFlightReplayWrite(t *testing.T) {
 }
 
 func TestRevokeClientWSConcurrentCallsWaitForSameWriteBarrier(t *testing.T) {
-	t.Parallel()
 	srv, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
