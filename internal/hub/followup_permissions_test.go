@@ -15,6 +15,7 @@ import (
 )
 
 func TestExplicitFullPermissionNotInheritedAcrossFollowup(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -98,6 +99,7 @@ func TestExplicitFullPermissionNotInheritedAcrossFollowup(t *testing.T) {
 }
 
 func TestAgyYoloInheritedAcrossFollowup(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")

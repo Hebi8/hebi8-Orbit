@@ -15,6 +15,7 @@ import (
 )
 
 func TestHub_MachineQuotasReportBootstrapAndRefreshAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, _, ts, runnerToken := setupSubsessionHub(t)
 

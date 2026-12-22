@@ -17,6 +17,7 @@ import (
 // finishing that old human followup does NOT prematurely trigger Round 2 review; Round 2 starts
 // only after the queued revision input actually executes and finishes.
 func TestHumanFollowupCannotSettlePendingReviewRevision(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -132,6 +133,7 @@ func TestHumanFollowupCannotSettlePendingReviewRevision(t *testing.T) {
 //   - wave2_settled=0 replay also idempotently ensures review:<worker>=approved is signaled
 //     even if state='approved' was already persisted prior to crash/restart.
 func TestMarkReviewGateApprovedAtomicWakeGateFactAndReplay(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -252,6 +254,7 @@ func TestMarkReviewGateApprovedAtomicWakeGateFactAndReplay(t *testing.T) {
 //   - Once the revision attempt starts and is superseded by human Steer, revise_attempt_id hands off
 //     to the Steer attempt, whose completion advances Round 2 cleanly (and whose failure DOES escalate).
 func TestReviewGateRevisingIdentityOnFailureAndSteer(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -482,6 +485,7 @@ func TestReviewGateRevisingIdentityOnFailureAndSteer(t *testing.T) {
 }
 
 func TestWithdrawRevisionEscalatesReviewAndCancelsDownstream(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := t.Context()

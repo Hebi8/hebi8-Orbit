@@ -89,6 +89,7 @@ func (env inboxCursor) peek(t *testing.T) []int64 {
 }
 
 func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	ctx := t.Context()
 	a, b := env.create(t, "A", 103), env.create(t, "B", 104)
@@ -117,6 +118,7 @@ func TestHebi8InboxInterleavedPartialAck(t *testing.T) {
 }
 
 func TestHebi8InboxBatchAckReleasesPreviouslyAcknowledgedRow(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	first, later, newest := env.create(t, "First", 106), env.create(t, "Later", 107), env.create(t, "Newest", 108)
 	env.ingest(t, first, 106)
@@ -130,6 +132,7 @@ func TestHebi8InboxBatchAckReleasesPreviouslyAcknowledgedRow(t *testing.T) {
 }
 
 func TestHebi8InboxRetiresArchivedAndDeletedItemsButKeepsUnreadTask(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	ctx := t.Context()
 	// An archive and a deletion retire two unacknowledged items. An active task
@@ -159,6 +162,7 @@ func TestHebi8InboxRetiresArchivedAndDeletedItemsButKeepsUnreadTask(t *testing.T
 }
 
 func TestHebi8InboxAckAcrossPagesRetainsNewerEntries(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	task := env.create(t, "Many events", 10135)
 	for seq := int64(10001); seq <= 10135; seq++ {
@@ -170,6 +174,7 @@ func TestHebi8InboxAckAcrossPagesRetainsNewerEntries(t *testing.T) {
 }
 
 func TestHebi8InboxAckNewerTaskBeforeOlderDrainsBothMirrors(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	col := newDispatchCollector(env.busHubTestEnv)
 	finish := func(title string) string {
@@ -197,6 +202,7 @@ func TestHebi8InboxAckNewerTaskBeforeOlderDrainsBothMirrors(t *testing.T) {
 }
 
 func TestHebi8InboxCursorSkipsMalformedPayloadAndHonorsWatermarks(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	a, b := env.create(t, "TaskA", 201), env.create(t, "TaskB", 202)
 

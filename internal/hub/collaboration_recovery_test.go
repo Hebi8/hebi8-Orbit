@@ -16,6 +16,7 @@ import (
 // DB commit (wave2_settled = 0, before async orchestration runs) is cleanly recovered
 // by RecoverPendingOrchestration across restart for ReviewGate, delegation edge, and WakeGate.
 func TestTerminalAttemptSettlementCrashRecovery(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -145,6 +146,7 @@ func TestTerminalAttemptSettlementCrashRecovery(t *testing.T) {
 }
 
 func TestRecoverableExpiryDefersOrchestrationAndDeliversChildCompletion(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

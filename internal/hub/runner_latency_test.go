@@ -10,6 +10,7 @@ import (
 )
 
 func TestRunnerRoundTripOnMachinesAndBootstrap(t *testing.T) {
+	t.Parallel()
 	_, _, ts, token := setupSubsessionHub(t)
 	check := func(path string, online bool) {
 		t.Helper()

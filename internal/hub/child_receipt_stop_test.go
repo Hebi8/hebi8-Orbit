@@ -14,6 +14,7 @@ import (
 // A human Stop can race with a buffered success or a gap between the Store
 // commit and the busd update. Only work completed after resume may wake again.
 func TestChildReceiptStopAndResume(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"buffered success", "interrupted mailbox sync", "steer recovery"} {
 		t.Run(path, func(t *testing.T) {
 			env := setupBusHubEnv(t)

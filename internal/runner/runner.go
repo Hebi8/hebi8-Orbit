@@ -55,6 +55,7 @@ type Config struct {
 	IdleCloseSeconds            int
 	ReconnectInitialDelay       time.Duration
 	ReconnectMaxDelay           time.Duration
+	ResourcePollInterval        time.Duration
 	PermissionPolicy            PermissionDecisionPolicy
 	ResourceProbe               ResourceProbeFunc
 	AgentManager                *AgentManager
@@ -427,6 +428,9 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 	}
 	if cfg.ReconnectMaxDelay <= 0 {
 		cfg.ReconnectMaxDelay = 15 * time.Second
+	}
+	if cfg.ResourcePollInterval <= 0 {
+		cfg.ResourcePollInterval = 1 * time.Second
 	}
 	if cfg.PermissionPolicy == nil {
 		cfg.PermissionPolicy = defaultPermissionPolicy

@@ -57,6 +57,7 @@ func (noopAcpDriver) Cancel(context.Context, acp.SessionId) error { return nil }
 //  2. Duplicate POST /api/runner/delegate/send (action="send") carrying the same Idempotency-Key header
 //     never double-enqueues into task_pending_inputs.
 func TestRealRunnerHubSpoolReplayAfter30MinAndSendIdempotency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 

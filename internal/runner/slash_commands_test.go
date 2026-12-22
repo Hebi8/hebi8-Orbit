@@ -12,6 +12,7 @@ import (
 )
 
 func TestSlashCommandProbeMappingAndBareCompactFocus(t *testing.T) {
+	t.Parallel()
 	client := &commandProbeClient{}
 	var note acp.SessionNotification
 	if err := json.Unmarshal([]byte(`{"sessionId":"sid","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compress context","input":{"hint":"[focus]"}}]}}`), &note); err != nil {
@@ -35,6 +36,7 @@ func TestSlashCommandProbeMappingAndBareCompactFocus(t *testing.T) {
 }
 
 func TestCommandsReceivedDuringSessionLoadAreRetained(t *testing.T) {
+	t.Parallel()
 	drv := NewAgyAcpDriver(AgyDriverConfig{})
 	sid := acp.SessionId("sid")
 	drv.loadingSessions[sid] = true
@@ -53,6 +55,7 @@ func TestCommandsReceivedDuringSessionLoadAreRetained(t *testing.T) {
 }
 
 func TestSlashCommandForwardAndSilentCompactCompletion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	drv := &stubAdapterDriver{metaSP: true}
 	r, err := New(ctx, Config{MachineID: "hub-node", DataDir: testutil.TempDir(t), Driver: drv})
@@ -113,6 +116,7 @@ func TestSlashCommandForwardAndSilentCompactCompletion(t *testing.T) {
 }
 
 func TestSlashCommandsLiveAgyKeepsSyntheticCompactAndNoDuplicateOnReuse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	drv := &stubAdapterDriver{metaSP: true}
 	r, err := New(ctx, Config{MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", Driver: drv})
@@ -193,6 +197,7 @@ func TestSlashCommandsLiveAgyKeepsSyntheticCompactAndNoDuplicateOnReuse(t *testi
 }
 
 func TestPendingCommandsBufferDoesNotDuplicateOrOverwriteLiveEmptyClear(t *testing.T) {
+	t.Parallel()
 	// 1. Driver bridge only buffers while loading (or nil handler); live updates clear stale pendingCommands.
 	drv := NewAgyAcpDriver(AgyDriverConfig{Adapter: protocol.AdapterClaude})
 	sid := acp.SessionId("sid_live_clear")

@@ -39,6 +39,7 @@ func waitAttemptTerminalLocal(t *testing.T, st *store.Store, attemptID string) {
 }
 
 func TestWorkingView_PolaritySafeTrimmingAndHardBudgetCaps(t *testing.T) {
+	t.Parallel()
 	// 1. Polarity-safe sentence trimming MUST preserve adversative/negation exception tails.
 	zhLong := "第一句介绍我们正在做导航栏重构，打算把整个旧导航面板都彻底替换成新的统一组件，并且清理所有冗余图标与侧边抽屉的样式。" +
 		"第二句补充背景说明桌面端和移动端目前存在两套独立路由和历史兼容代码，需要逐步整理减少维护负担。" +
@@ -271,6 +272,7 @@ func TestWorkingView_SpineDedupNativeHookAndFailOpenUnder15ms(t *testing.T) {
 }
 
 func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 	srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -379,9 +381,15 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 		LeaseToken: w2Rec.LeaseToken,
 	}, "prov_w1", "/tmp/wt_w1", "Native compact finished smoothly.", 100_000, 1_000_000, protocol.AttemptSucceeded)
 	waitAttemptTerminalLocal(t, st, w2AttID)
-	time.Sleep(150 * time.Millisecond)
-
-	roW2, _ := st.GetTaskRolloverState(ctx, workerID)
+	var roW2 store.TaskRolloverState
+	roDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(roDeadline) {
+		roW2, _ = st.GetTaskRolloverState(ctx, workerID)
+		if roW2.DegradedByNativeCompact {
+			break
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
 	if !roW2.DegradedByNativeCompact {
 		t.Fatalf("expected degraded_by_native_compact=true after 360K->100K usage drop")
 	}
@@ -455,6 +463,7 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 }
 
 func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCursorAdvance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -835,6 +844,7 @@ func runGitForHubTest(t *testing.T, dir string, args ...string) string {
 //   - Once driver observes prompt (ACP output event), ONLY items actually displayed in the prompt are ACKed;
 //     budget-omitted items remain unread!
 func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 
@@ -1025,6 +1035,7 @@ func TestHebi8InboxDeferredACKCrashAndBudgetCap(t *testing.T) {
 // - Heavy cross-adapter turn history NEVER crowds out <active_decisions> (dedicated reserved budget).
 // - Resumable dispatches bundle FallbackFreshPrompt (<session_recovery_opening ... view="working_view_v1">).
 func TestSameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
@@ -1160,6 +1171,7 @@ func TestSameAdapterActiveDecisionsDeltaAndFallbackFreshPrompt(t *testing.T) {
 // Sending a leading slash command (/compact) right after a Hebi8 fold MUST NOT prepend
 // <hebi8_fold_opening> before /compact AND MUST preserve the pending fold opening for the next real turn!
 func TestHebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
@@ -1225,6 +1237,7 @@ func TestHebi8FoldSlashCommandPreservesPendingOpening(t *testing.T) {
 // Authenticated non-human actor (X-Orbit-Actor-Kind: pa) calling /queue (with omitted source),
 // PATCH /queue/{inputId}, or /dispatch-annotations MUST NEVER stamp human_direct or promote worker -> interactive!
 func TestAuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, _ := setupSubsessionHub(t)
 
@@ -1350,6 +1363,7 @@ func TestAuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 //     inline verified human quote in Section 2, and model LockedInvariants isolated in Section 5 (NOT Section 2)!
 //   - Also verify Codex target with heavy <spine_context> keeps intact </spine_context> + confirmed decisions <= 5,000 units.
 func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 
@@ -1518,6 +1532,7 @@ func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 //   - A single oversized human message ("可以发布……但是绝对禁止发布到生产环境……") keeps the closing
 //     restrictive clauses + explicit "[...bytes X..Y omitted from <inputId>...]" marker!
 func TestNewestFirstDecisionPackingAndNonPolarityFlippingVerbatim(t *testing.T) {
+	t.Parallel()
 	srv, st, _, _ := setupSubsessionHub(t)
 	ctx := context.Background()
 	srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -1799,6 +1814,7 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 
 // Initial acp.usage emitted during session load BEFORE drv.Prompt MUST NOT ACK Hebi8 inbox items!
 func TestPrePromptACPUsageDoesNotAckHebi8Inbox(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -1913,6 +1929,7 @@ func TestPrePromptACPUsageDoesNotAckHebi8Inbox(t *testing.T) {
 // Sending a leading slash command (/compact) after recording a new decision MUST NOT advance
 // agent_sessions.last_synced_decision_seq, so the next regular turn still receives <active_decisions>!
 func TestSlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		return "", false, false
@@ -1980,6 +1997,7 @@ func TestSlashCommandDoesNotAdvanceLastSyncedDecisionSeq(t *testing.T) {
 //   - #9: Middle corrective/prohibitive sentence followed by repetitive trailing filler MUST preserve
 //     the prohibitive clause and NEVER stitch isolated opening permissive sentence across an omitted middle!
 func TestLongBoundaryLineProtectsQuoteAndMiddleCorrectiveVerbatim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, _, _ := setupSubsessionHub(t)
 	srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
@@ -2227,6 +2245,7 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 //     post-reset Working View or post-reset <active_decisions> deltas!
 //   - 10c: The fork_new_session reset turn itself MUST NOT receive pre-reset <active_decisions>!
 func TestExplicitResetCutsPendingHebi8FoldIdleDecisionsAndResetTurnDelta(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {

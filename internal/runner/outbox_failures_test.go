@@ -12,6 +12,7 @@ import (
 )
 
 func TestOutboxErrorDoesNotCorruptRunnerState(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	outbox, err := OpenLocalOutbox(ctx, filepath.Join(t.TempDir(), "outbox.sqlite"))
 	if err != nil {

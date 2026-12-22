@@ -124,6 +124,7 @@ func doHubJSON(t *testing.T, ts *httptest.Server, method, path string, body any,
 }
 
 func TestRunnerWSAuthAndOriginRejection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, _, ts, runnerTok := setupSecuredHub(t, "")
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -173,6 +174,7 @@ func TestRunnerWSAuthAndOriginRejection(t *testing.T) {
 }
 
 func TestHubRejectsUnimplementedAdapters(t *testing.T) {
+	t.Parallel()
 	_, _, ts, _ := setupSecuredHub(t, "")
 
 	// Target machine in setupSecuredHub only configures `agy`; requesting unconfigured adapters
@@ -215,6 +217,7 @@ func TestHubRejectsUnimplementedAdapters(t *testing.T) {
 }
 
 func TestWriteWithoutOrbitRequestHeader(t *testing.T) {
+	t.Parallel()
 	_, st, ts, _ := setupSecuredHub(t, "")
 	token, _, err := st.CreateClientToken(t.Context(), "mac-node", "client", "mac-node")
 	if err != nil {
@@ -250,6 +253,7 @@ func TestWriteWithoutOrbitRequestHeader(t *testing.T) {
 }
 
 func TestWSTicketSingleUseAndMachineStateEvent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, _ := setupSecuredHub(t, "dev-secret-ui-token")
 	authHdr := map[string]string{"X-Orbit-Dev-Token": "dev-secret-ui-token"}

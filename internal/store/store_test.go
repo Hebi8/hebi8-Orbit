@@ -74,6 +74,7 @@ func seedTask(t *testing.T, s *store.Store, taskID, projectID string) {
 
 // 1. waiting_resource active uniqueness (idx_attempts_one_active_per_task)
 func TestConstraint_WaitingResourceActiveUniquePerTask(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_1", "proj-a")
@@ -121,6 +122,7 @@ func TestConstraint_WaitingResourceActiveUniquePerTask(t *testing.T) {
 
 // 2. Same wb_session_id active exclusivity (idx_attempts_one_active_per_session)
 func TestConstraint_OneActiveAttemptPerSession(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_1", "proj-a")
@@ -159,6 +161,7 @@ func TestConstraint_OneActiveAttemptPerSession(t *testing.T) {
 
 // 3. Same target_env concurrent ssh_deploy block (idx_attempts_one_running_deploy_per_env)
 func TestConstraint_OneRunningDeployPerEnv(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_1", "proj-a")
@@ -204,6 +207,7 @@ func TestConstraint_OneRunningDeployPerEnv(t *testing.T) {
 
 // 4. completion_source='typo' rejected while NULL allowed
 func TestConstraint_CompletionSourceCheckAndNullable(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_1", "proj-a")
@@ -236,6 +240,7 @@ func TestConstraint_CompletionSourceCheckAndNullable(t *testing.T) {
 
 // 5. Cross-task / cross-project deliveries & annotations rejected by composite foreign keys
 func TestConstraint_CompositeForeignKeysPreventCrossTaskPollution(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_a", "proj-a")
@@ -304,6 +309,7 @@ func TestConstraint_CompositeForeignKeysPreventCrossTaskPollution(t *testing.T) 
 
 // 6. approvals.decided_by='pa' rejected while 'human' and NULL allowed
 func TestConstraint_ApprovalsDecidedByRejectsPA(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_1", "proj-a")
@@ -361,6 +367,7 @@ func TestConstraint_ApprovalsDecidedByRejectsPA(t *testing.T) {
 
 // 7. Main state change + events + inbox_items atomic single-transaction commit (and full rollback on failure)
 func TestAtomicity_StateEventInboxSingleTransaction(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -429,6 +436,7 @@ func TestAtomicity_StateEventInboxSingleTransaction(t *testing.T) {
 
 // 8. BackupTo hot backup integrity verification under WAL mode
 func TestBackupTo_HotBackupIntegrity(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -488,6 +496,7 @@ func TestBackupTo_HotBackupIntegrity(t *testing.T) {
 }
 
 func TestManualImport_ConflictIdempotencyBlobRefCountAndReviewComplete(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -584,6 +593,7 @@ func TestManualImport_ConflictIdempotencyBlobRefCountAndReviewComplete(t *testin
 }
 
 func TestGetTaskTimeline_ReturnsLatestPageAscending(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_many", "proj-a")
@@ -628,6 +638,7 @@ func TestGetTaskTimeline_ReturnsLatestPageAscending(t *testing.T) {
 }
 
 func TestDeliveryReviewCheckpointReopenBeforeSendAndLockAfterMessage(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -701,6 +712,7 @@ func TestDeliveryReviewCheckpointReopenBeforeSendAndLockAfterMessage(t *testing.
 }
 
 func TestDeliveryReviewCheckpointStaysLockedAfterWithdrawnQueuedFollowup(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -770,6 +782,7 @@ func TestDeliveryReviewCheckpointStaysLockedAfterWithdrawnQueuedFollowup(t *test
 }
 
 func TestCompleteDeliveryReviewRejectsDismissedOrMissingInbox(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -819,6 +832,7 @@ func TestCompleteDeliveryReviewRejectsDismissedOrMissingInbox(t *testing.T) {
 }
 
 func TestTaskTimelineExposesRealTokenUsageAndContextUsage(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -937,6 +951,7 @@ func TestTaskTimelineExposesRealTokenUsageAndContextUsage(t *testing.T) {
 }
 
 func TestSubmitFollowupAtomicDelegationSentAtomicity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 
@@ -1119,6 +1134,7 @@ func TestSubmitFollowupAtomicDelegationSentAtomicity(t *testing.T) {
 }
 
 func TestOpenReadOnlyEnforcesQueryOnly(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "readonly.sqlite")
 	rwStore, err := store.Open(ctx, dbPath)

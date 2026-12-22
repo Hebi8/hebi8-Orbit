@@ -24,6 +24,7 @@ func queueUserText(t *testing.T, env *busHubTestEnv, taskID, body string) string
 }
 
 func TestInTurnInputPriorityReplayAndHistory(t *testing.T) {
+	t.Parallel()
 	env, _, parent, child := setupParentAndChild(t)
 	say := func() {
 		t.Helper()
@@ -105,6 +106,7 @@ type failedReadWriter struct {
 func (w *failedReadWriter) Write([]byte) (int, error) { w.wrote = true; return 0, io.ErrClosedPipe }
 
 func TestInTurnInputFailedResponseFallsBackToNextTurn(t *testing.T) {
+	t.Parallel()
 	for _, deferAck := range []bool{false, true} {
 		name := "legacy HTTP write"
 		if deferAck {
@@ -171,6 +173,7 @@ func (w *cancelAfterWriteRecorder) Write(b []byte) (int, error) {
 }
 
 func TestInTurnLegacyReadConfirmsDespiteCanceledClientContext(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	code, b := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
 		Title: "Legacy read", Goal: "Verify detached confirm context",

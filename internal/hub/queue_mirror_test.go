@@ -11,6 +11,7 @@ import (
 )
 
 func TestParentSiblingQueueControlsAndBusMirrorSync(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 
 	// Create Parent P (running) + Child C1 (running) + Sibling C2 (running)

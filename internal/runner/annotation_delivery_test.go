@@ -21,6 +21,7 @@ import (
 // S10: Dual-round combined Diff + Ryugi annotation dispatch -> v2 addressed, v1 preserved
 // ============================================================================
 func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 
@@ -80,7 +81,7 @@ func TestDualRoundCombinedDiffAndRyugiAnnotations(t *testing.T) {
 	tid := c1.Task.TaskID
 	curAttemptID.Store(c1.Attempt.AttemptID)
 
-	eventually(t, 4*time.Second, func() bool {
+	eventually(t, 10*time.Second, func() bool {
 		rec, err := env.st.GetAttemptRecord(context.Background(), c1.Attempt.AttemptID)
 		return err == nil && rec.State == protocol.AttemptSucceeded && rec.OutputDeliveryID != ""
 	}, "round 1 did not succeed with delivery")

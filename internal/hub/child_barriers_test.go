@@ -12,6 +12,7 @@ import (
 )
 
 func TestFanInBarrierMergeAndFailureShortCircuit(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 

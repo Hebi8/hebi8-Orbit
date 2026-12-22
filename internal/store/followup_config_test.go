@@ -11,6 +11,7 @@ import (
 )
 
 func TestFollowupPreferencesAndQueuedOneShotPermission(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	task, err := s.CreateTask(ctx, store.CreateTaskParams{ProjectID: "proj-a", Goal: "preferences", MachineID: "hub-node", Adapter: protocol.AdapterClaude})
@@ -96,6 +97,7 @@ func TestFollowupPreferencesAndQueuedOneShotPermission(t *testing.T) {
 }
 
 func TestAgyYoloPersistsUntilModeChanged(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	task, err := s.CreateTask(ctx, store.CreateTaskParams{ProjectID: "proj-a", Goal: "agy yolo", MachineID: "hub-node", Adapter: protocol.AdapterAgy, DesiredConfig: map[string]string{"mode": "yolo"}, TriggerPayload: map[string]any{"explicitFullPermission": true}, CreateAttempt: true, Prompt: "start"})
@@ -149,6 +151,7 @@ func TestAgyYoloPersistsUntilModeChanged(t *testing.T) {
 }
 
 func TestAgyYoloDispatchAnnotationsCrossAdapterAndQueueNoRewind(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 
@@ -344,6 +347,7 @@ func TestAgyYoloDispatchAnnotationsCrossAdapterAndQueueNoRewind(t *testing.T) {
 }
 
 func TestSlashCommandsTimelineLatestAttemptAdapterAndWSEventFilter(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 

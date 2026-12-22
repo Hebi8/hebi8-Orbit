@@ -25,6 +25,7 @@ func readyReprobeFn(_ context.Context, adp protocol.Adapter) (protocol.AgentProb
 }
 
 func TestAgentAuthOutputParserAndStrictURLValidation(t *testing.T) {
+	t.Parallel()
 	// 1. ANSI stripping + chunked Codex device URL + device code + expiration extraction
 	parser := NewAgentAuthOutputParser(protocol.AdapterCodex, "codex_device_auth", false)
 	if _, ok := parser.Push("\x1b[32mOpen this URL:\x1b[0m https://auth.openai."); ok {
@@ -261,6 +262,7 @@ exit 1
 }
 
 func TestAgentAuthZeroLeakOnFailureAndMalformedACPOutput(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires unix")
 	}
@@ -351,6 +353,7 @@ exit 42
 
 // Important #3 & #5: Missing callback, checked=false, config drift/disabled, and disabled adapter upfront.
 func TestAgentAuthReprobeRequiredAndDisabledAdapterGuards(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires unix")
 	}
@@ -486,6 +489,7 @@ func TestAgentAuthReprobeRequiredAndDisabledAdapterGuards(t *testing.T) {
 
 // Important #4: Parent exits 0 on stdin EOF while a background descendant stays alive -> descendant MUST be cleaned up!
 func TestAgentAuthNormalExitCleansUpLingeringDescendant(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script process-group test requires unix")
 	}
@@ -536,6 +540,7 @@ exit 0
 }
 
 func TestAgentAuthClaudePrivateBridgeWithoutGlobalCLI(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires unix")
 	}
@@ -611,6 +616,7 @@ exit 1
 }
 
 func TestAgentAuthCodexAPIKeyUsesManagedBinAndInputRequired(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires unix")
 	}
@@ -711,6 +717,7 @@ exit 1
 }
 
 func TestAgentAuthAgyUsesACPLoginSubcommand(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix executable permission check")
 	}
@@ -738,6 +745,7 @@ func TestAgentAuthAgyUsesACPLoginSubcommand(t *testing.T) {
 }
 
 func TestAgentAuthRegistrationRaceSync(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script process-group test requires unix")
 	}
@@ -964,6 +972,7 @@ func (f *fakeACPAuthHandle) Close() error {
 }
 
 func TestAgentAuthACPNativeFlow(t *testing.T) {
+	t.Parallel()
 	var selectedMethod string
 	var submittedSecret string
 	handle := &fakeACPAuthHandle{
@@ -1023,6 +1032,7 @@ func TestAgentAuthACPNativeFlow(t *testing.T) {
 }
 
 func TestAgentAuthConcurrentStartCancelsPrevious(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires unix")
 	}
@@ -1086,6 +1096,7 @@ exit 0
 
 // Nit: Pruning evicts ONLY the oldest excess terminal session(s) by UpdatedAt, keeping recent terminal sessions.
 func TestAgentAuthPruneRetainsRecentTerminalSessions(t *testing.T) {
+	t.Parallel()
 	mgr := NewAgentAuthManager(AgentAuthManagerConfig{MachineID: "dev-node"})
 	defer mgr.Close()
 
@@ -1121,6 +1132,7 @@ func TestAgentAuthPruneRetainsRecentTerminalSessions(t *testing.T) {
 // Verify managedProcessTree.Terminate is strictly single-shot idempotent under concurrent/repeated calls,
 // and becomes a no-op once Release has been called (preventing kills against recycled PIDs/PGIDs).
 func TestManagedProcessTreeTerminateAndReleaseIdempotent(t *testing.T) {
+	t.Parallel()
 	t.Run("repeated_and_concurrent_terminate_kills_once", func(t *testing.T) {
 		var kills atomic.Int32
 		tree := &managedProcessTree{

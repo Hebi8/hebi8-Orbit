@@ -12,6 +12,7 @@ import (
 )
 
 func TestSubsession_MultiChildAutoWakeupAndQueueDrain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 

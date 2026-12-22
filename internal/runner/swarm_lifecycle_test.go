@@ -22,6 +22,7 @@ import (
 // R1: Swarm unsolicited tail frames + active followup queue/fork + quiet timeout
 // ============================================================================
 func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
+	t.Parallel()
 	t.Run("SwarmMonitoringUnsolicitedFramesQueueAndExplicitDeliver", func(t *testing.T) {
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()

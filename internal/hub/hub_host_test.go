@@ -10,6 +10,7 @@ import (
 )
 
 func TestHubHostIdentityAndRename(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	if resp := transportRequest(s, "GET", "/api/network/discover", ""); resp.Code != 503 {
 		t.Fatal("pure host without a Runner must not run discovery locally")
@@ -71,6 +72,7 @@ func TestHubHostIdentityAndRename(t *testing.T) {
 }
 
 func TestPureHubAndRunnerHaveIndependentUpdateStates(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	const id = "aux-node"
 	if err := protocol.SaveRunnerLocalConfig(filepath.Join(s.sourceRunnerDir, "runner.yaml"), protocol.RunnerLocalConfig{MachineID: id}); err != nil {

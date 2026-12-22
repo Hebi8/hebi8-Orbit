@@ -17,6 +17,7 @@ import (
 )
 
 func TestSessionRolloverThresholdFormula(t *testing.T) {
+	t.Parallel()
 	cfg := protocol.DefaultSessionRolloverConfig()
 
 	cases := []struct {
@@ -42,6 +43,7 @@ func TestSessionRolloverThresholdFormula(t *testing.T) {
 }
 
 func TestStoreRolloverConfigPersistenceAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -96,6 +98,7 @@ func TestStoreRolloverConfigPersistenceAndValidation(t *testing.T) {
 }
 
 func TestStoreRolloverHiddenAttemptsAndProviderRotation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -318,6 +321,7 @@ func TestStoreRolloverHiddenAttemptsAndProviderRotation(t *testing.T) {
 }
 
 func TestStoreLegacyV7AttemptsCheckMigrationForRolloverTriggers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "legacy_v7.sqlite")
@@ -429,6 +433,7 @@ func TestStoreLegacyV7AttemptsCheckMigrationForRolloverTriggers(t *testing.T) {
 // P0 #2: Atomic PendingSettlement + followup/queue barrier + strict CAS prevent orphan recovery
 // and ordinary followups from racing normal renew completion.
 func TestStoreRolloverPendingSettlementBarrierAndCAS(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -545,6 +550,7 @@ func TestStoreRolloverPendingSettlementBarrierAndCAS(t *testing.T) {
 
 // P0 #3: CommitRolloverSeal MUST reject an already-interrupted/preempted seal run with ErrConflict.
 func TestStoreCommitRolloverSealRejectsPreemptedOrClearedRun(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	taskRes, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -579,6 +585,7 @@ func TestStoreCommitRolloverSealRejectsPreemptedOrClearedRun(t *testing.T) {
 
 // P1 #5: In-batch usage drop (320K -> 150K) detects native compaction in a single RecordTaskUsageSamplesForRollover call.
 func TestStoreRecordTaskUsageSamplesIntraBatchDrop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	taskRes, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -602,6 +609,7 @@ func TestStoreRecordTaskUsageSamplesIntraBatchDrop(t *testing.T) {
 
 // P1 #7: Cross-machine StartRolloverRenew (machine-a -> machine-b) must NOT leak machine-a's absolute path onto machine-b.
 func TestStoreCrossMachineRolloverRenewDoesNotLeakWorktreePath(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	if err := st.SyncRegistry(ctx, t.TempDir(), protocol.ProjectsConfig{
@@ -671,6 +679,7 @@ func TestStoreCrossMachineRolloverRenewDoesNotLeakWorktreePath(t *testing.T) {
 // P1 #8: Store defense-in-depth rejects OutboxFrameApprovalRequest on hidden rollover attempts
 // without creating approvals, inbox cards, or waiting_approval state.
 func TestStoreInternalRolloverApprovalRequestRejectedWithoutApprovalOrInbox(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	taskRes, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -721,6 +730,7 @@ func TestStoreInternalRolloverApprovalRequestRejectedWithoutApprovalOrInbox(t *t
 
 // P1 #9: ListChildTasks hides internal rollover activeAttemptId and currentStep.
 func TestStoreListChildTasksHidesInternalRolloverActiveAttemptAndStep(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	parentRes, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -771,6 +781,7 @@ func TestStoreListChildTasksHidesInternalRolloverActiveAttemptAndStep(t *testing
 
 // P1 #10: GetTaskTimeline returns full-history RolloverRuns even after >500 subsequent timeline events.
 func TestStoreTimelineRolloverRunsSurvivePast500Events(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	taskRes, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -849,6 +860,7 @@ func TestStoreTimelineRolloverRunsSurvivePast500Events(t *testing.T) {
 
 // P1 #12 + #13: Exact validation boundary parity and atomic concurrent partial UpdateRolloverConfig.
 func TestStoreRolloverConfigBoundariesAndConcurrentUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -915,6 +927,7 @@ func TestStoreRolloverConfigBoundariesAndConcurrentUpdate(t *testing.T) {
 
 // P1 #14: GetTaskLatestRolloverUsage returns used > 0 even when window size == 0.
 func TestStoreGetTaskLatestRolloverUsageUnknownWindowSize(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 	taskRes, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -953,6 +966,7 @@ func TestStoreGetTaskLatestRolloverUsageUnknownWindowSize(t *testing.T) {
 // failed attempts with empty base_sha, :renew, fallback followup, and post-renew held followup
 // so advancing the source branch A -> B never triggers ERR_WORKTREE_SHA_MISMATCH.
 func TestStoreRolloverPreservesVerifiedBaseSHAAcrossFailedSealRenewAndFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -1135,6 +1149,7 @@ func TestStoreRolloverPreservesVerifiedBaseSHAAcrossFailedSealRenewAndFallback(t
 // MUST return ErrRolloverPendingSwitch (and roll back open->queued annotation updates) instead of
 // dispatching directly onto the old generation.
 func TestStorePendingSwitchBlocksDirectFollowupAndAnnotationBypass(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -1235,6 +1250,7 @@ func TestStorePendingSwitchBlocksDirectFollowupAndAnnotationBypass(t *testing.T)
 // in the same transaction when queued inputs already exist, and CommitColdRolloverSeal is single-tx atomic
 // with zero orphan recovery window.
 func TestStoreCommitSealArmsPendingQueueDrainAndColdSealIsAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 

@@ -19,6 +19,7 @@ import (
 )
 
 func TestParseAgyUsageJSON(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 
 	raw := []byte(`{
@@ -108,6 +109,7 @@ func TestParseAgyUsageJSON(t *testing.T) {
 }
 
 func TestParseClaudeUsageJSON(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 
 	raw := []byte(`{
@@ -158,6 +160,7 @@ func TestParseClaudeUsageJSON(t *testing.T) {
 }
 
 func TestParseCodexRateLimitsJSON(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 	futureSec := now.Add(3 * time.Hour).Unix()
 	weekSec := now.Add(5 * 24 * time.Hour).Unix()
@@ -225,6 +228,7 @@ func TestParseCodexRateLimitsJSON(t *testing.T) {
 }
 
 func TestQuotaCollector_TTLCacheAndSingleFlight(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake binaries are unix-only")
 	}
@@ -365,6 +369,7 @@ done
 }
 
 func TestQuotaCollector_AgyTimeoutKillsProcessGroupAndReturnsBounded(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix process group test")
 	}
@@ -455,14 +460,29 @@ exit 0
 	if runtime.GOOS == "linux" {
 		if b, err := os.ReadFile(orphanPIDFile); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				isTerminated := func(pid int) bool {
+					statBytes, statErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+					if os.IsNotExist(statErr) {
+						return true
+					}
+					if statErr != nil {
+						return false
+					}
+					statStr := string(statBytes)
+					if idx := strings.LastIndex(statStr, ") "); idx >= 0 && idx+2 < len(statStr) {
+						state := statStr[idx+2]
+						return state == 'Z' || state == 'X'
+					}
+					return false
+				}
 				deadline := time.Now().Add(800 * time.Millisecond)
 				for time.Now().Before(deadline) {
-					if _, statErr := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); os.IsNotExist(statErr) {
+					if isTerminated(pid) {
 						break
 					}
 					time.Sleep(25 * time.Millisecond)
 				}
-				if _, statErr := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); statErr == nil {
+				if !isTerminated(pid) {
 					t.Fatalf("expected stdout-holding orphan pid %d to be terminated after pipe drain timeout", pid)
 				}
 			}

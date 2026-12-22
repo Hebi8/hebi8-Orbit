@@ -8,6 +8,7 @@ import (
 )
 
 func TestParticipationBackfillIncludesHumanAnnotatedChild(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	migPath := filepath.Join(t.TempDir(), "legacy_v2_child_ann.db")
 	st1, err := store.Open(ctx, migPath)

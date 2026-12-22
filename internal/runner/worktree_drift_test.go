@@ -62,6 +62,7 @@ func editOnPrompt(_ context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt
 }
 
 func TestReadOnlyFollowupKeepsSharedWorktreeAndSession(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 	drv.OnPrompt = editOnPrompt
@@ -105,6 +106,7 @@ func (d *failNewSession) NewSession(ctx context.Context, cwd, prompt string) (ac
 }
 
 func TestReturningToStaleWorktreeAfterRemoteDelivery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		failInit bool
@@ -167,6 +169,7 @@ func TestReturningToStaleWorktreeAfterRemoteDelivery(t *testing.T) {
 }
 
 func TestWorktreeFirstSessionFailurePreservesCheckoutForRetry(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 	env.startRunner("hub-node", "", "", drv, func(cfg *runner.Config) {

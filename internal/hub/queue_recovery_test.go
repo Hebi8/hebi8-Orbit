@@ -10,6 +10,7 @@ import (
 )
 
 func TestBlockedQueueRouteAppearsInHebi8Inbox(t *testing.T) {
+	t.Parallel()
 	env := setupInboxCursor(t)
 	col := newDispatchCollector(env.busHubTestEnv)
 	ctx := t.Context()

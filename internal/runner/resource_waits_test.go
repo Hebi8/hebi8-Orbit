@@ -17,6 +17,7 @@ import (
 )
 
 func TestRunner_PlainFolderAndInPlaceRunConcurrentlyWithoutLocationLock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := testutil.TempDir(t)
 	sharedDir := filepath.Join(tmp, "plain-folder")
@@ -88,24 +89,32 @@ func TestRunner_PlainFolderAndInPlaceRunConcurrentlyWithoutLocationLock(t *testi
 }
 
 func TestRunner_ExplicitResourceWaitDeduplicatesEvents(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := testutil.TempDir(t)
 
 	att1Started := make(chan struct{})
 	releaseAtt1 := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHolder := func() { releaseOnce.Do(func() { close(releaseAtt1) }) }
 	drv := NewFakeAcpDriver()
 	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
 		if promptText == "holder" {
 			close(att1Started)
-			<-releaseAtt1
+			select {
+			case <-releaseAtt1:
+			case <-pctx.Done():
+				return acp.PromptResponse{}, pctx.Err()
+			}
 		}
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	}
 
 	r, err := runner.New(ctx, runner.Config{
-		MachineID: "hub-node",
-		DataDir:   tmp,
-		Driver:    drv,
+		MachineID:            "hub-node",
+		DataDir:              tmp,
+		Driver:               drv,
+		ResourcePollInterval: 35 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +123,7 @@ func TestRunner_ExplicitResourceWaitDeduplicatesEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = r.Close(context.Background()) }()
+	defer releaseHolder()
 
 	r.HandleDispatch(protocol.AttemptDispatchFrame{
 		AttemptID:         "att_res_1",
@@ -142,9 +152,23 @@ func TestRunner_ExplicitResourceWaitDeduplicatesEvents(t *testing.T) {
 		Prompt:            "waiter",
 	})
 
-	// Wait across >2 ticker intervals (ticker is 1s) to verify AttemptWaitingResource is NOT spammed every second.
-	time.Sleep(2400 * time.Millisecond)
-	close(releaseAtt1)
+	// Confirm att_res_2 actually entered AttemptWaitingResource before measuring >3 poll intervals (35ms configured).
+	eventually(t, 5*time.Second, func() bool {
+		_, items, err := r.Outbox().ReadUnacked(ctx, "att_res_2", 0, 100)
+		if err != nil {
+			return false
+		}
+		for _, it := range items {
+			if it.FrameType == protocol.OutboxFrameState && it.Payload["state"] == string(protocol.AttemptWaitingResource) {
+				return true
+			}
+		}
+		return false
+	}, "att_res_2 did not emit AttemptWaitingResource")
+
+	// Wait across 4 poll intervals (35ms configured) to verify AttemptWaitingResource is NOT spammed.
+	time.Sleep(140 * time.Millisecond)
+	releaseHolder()
 
 	if err := r.WaitAttemptDone(ctx, "att_res_1"); err != nil {
 		t.Fatal(err)

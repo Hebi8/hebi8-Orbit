@@ -13,6 +13,7 @@ import (
 )
 
 func TestDirectedWakeupDAGRootLoopAndSerialPipeline(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -265,6 +266,7 @@ func TestDirectedWakeupDAGRootLoopAndSerialPipeline(t *testing.T) {
 }
 
 func TestRootErrorNoFallbackAndBusDeliveredRecovery(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

@@ -36,6 +36,7 @@ func openTestStore(t *testing.T) (*Store, *atomic.Int64) {
 }
 
 func TestHealthCheckAndReadOnlyPool(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -58,6 +59,7 @@ func TestHealthCheckAndReadOnlyPool(t *testing.T) {
 }
 
 func TestInvariant1_RunningAndDetachedToIdleUnreadZeroLoss(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -180,6 +182,7 @@ func TestInvariant1_RunningAndDetachedToIdleUnreadZeroLoss(t *testing.T) {
 }
 
 func TestInvariant2_SlidingDebounceAndReadCancelsWake(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -260,6 +263,7 @@ func TestInvariant2_SlidingDebounceAndReadCancelsWake(t *testing.T) {
 }
 
 func TestInvariant3_HeadOfLineIsolationLeaseAndBackoff(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -403,6 +407,7 @@ func TestInvariant3_HeadOfLineIsolationLeaseAndBackoff(t *testing.T) {
 }
 
 func TestNoWakeDirectMessagesAndIdempotentScheduleCreate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -471,6 +476,7 @@ func TestNoWakeDirectMessagesAndIdempotentScheduleCreate(t *testing.T) {
 }
 
 func TestInvariant4_OneShotAtomicSelfCompleteIntervalAndCron(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -591,6 +597,7 @@ func TestInvariant4_OneShotAtomicSelfCompleteIntervalAndCron(t *testing.T) {
 }
 
 func TestCronParser(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 6, 1, 10, 7, 30, 0, time.UTC) // Monday
 
 	cases := []struct {
@@ -632,6 +639,7 @@ func TestCronParser(t *testing.T) {
 }
 
 func TestInvariant5_LifecycleCascadeCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -732,6 +740,7 @@ func TestInvariant5_LifecycleCascadeCleanup(t *testing.T) {
 }
 
 func TestIdempotencyFeedFilterAndNewsCursors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -833,6 +842,7 @@ func TestIdempotencyFeedFilterAndNewsCursors(t *testing.T) {
 }
 
 func TestConcurrentReadWriteRace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	st.SetClock(nil) // Real wall clock for concurrency test.
@@ -966,6 +976,7 @@ func TestConcurrentReadWriteRace(t *testing.T) {
 }
 
 func TestStrictFIFOHeadNoUrgentJumpAndEarliestWakeAt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1026,6 +1037,7 @@ func TestStrictFIFOHeadNoUrgentJumpAndEarliestWakeAt(t *testing.T) {
 }
 
 func TestMailboxHostMigrationTransfersOpenTicketsAndInvalidatesOldLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1074,6 +1086,7 @@ func TestMailboxHostMigrationTransfersOpenTicketsAndInvalidatesOldLease(t *testi
 }
 
 func TestLeaseSeqABAProtectionAndOwnerValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1125,6 +1138,7 @@ func TestLeaseSeqABAProtectionAndOwnerValidation(t *testing.T) {
 }
 
 func TestTurnEndUnreadDeductsOpenTicketMsgIDs(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1165,6 +1179,7 @@ func TestTurnEndUnreadDeductsOpenTicketMsgIDs(t *testing.T) {
 }
 
 func TestUnifiedConsumedCleanupMixedNackAndExpiredReclaim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1236,6 +1251,7 @@ func TestUnifiedConsumedCleanupMixedNackAndExpiredReclaim(t *testing.T) {
 }
 
 func TestDebounceHard5000msCapOnFirstCreateAndSlide(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clock := openTestStore(t)
 
@@ -1274,6 +1290,7 @@ func TestDebounceHard5000msCapOnFirstCreateAndSlide(t *testing.T) {
 }
 
 func TestCronDSTSpringForwardAndStep1Wildcard(t *testing.T) {
+	t.Parallel()
 	// 1. America/Santiago 2026-09-06 00:00 springs forward to 01:00 (-04 -> -03).
 	santiago, err := time.LoadLocation("America/Santiago")
 	if err != nil {
@@ -1334,6 +1351,7 @@ func TestCronDSTSpringForwardAndStep1Wildcard(t *testing.T) {
 }
 
 func TestBuildFileURIWindowsDriveAndPOSIX(t *testing.T) {
+	t.Parallel()
 	winBackslash := buildFileURIForSeparator(`C:\orbit\bus.db`, '\\', map[string]string{"_txlock": "immediate"}, []string{"journal_mode(WAL)"})
 	if !strings.HasPrefix(winBackslash, "file:C:/orbit/bus.db?") {
 		t.Fatalf("expected authority-less Windows file:C:/... URI (no extra leading slash), got %q", winBackslash)
@@ -1391,6 +1409,7 @@ func TestBuildFileURIWindowsDriveAndPOSIX(t *testing.T) {
 }
 
 func TestByteBudgetPaginationDirectAndNews(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 
@@ -1458,6 +1477,7 @@ func TestByteBudgetPaginationDirectAndNews(t *testing.T) {
 }
 
 func TestSuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, clk := openTestStore(t)
 
@@ -1697,6 +1717,7 @@ func TestSuppressWakeClaimSkipRunningDeferOnlyMsgIDAndRequeue(t *testing.T) {
 }
 
 func TestMarkedReadIDsAndCreateIfMissingSubscription(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 

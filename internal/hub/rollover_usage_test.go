@@ -160,6 +160,7 @@ func startRolloverRenew(t *testing.T) (*busHubTestEnv, protocol.AttemptDispatchF
 }
 
 func TestRolloverRenewWithoutContextUsageLeavesUsedAfterEmpty(t *testing.T) {
+	t.Parallel()
 	env, renew := startRolloverRenew(t)
 	ctx := t.Context()
 	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
@@ -188,6 +189,7 @@ func TestRolloverRenewWithoutContextUsageLeavesUsedAfterEmpty(t *testing.T) {
 }
 
 func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
+	t.Parallel()
 	env, dfRenew := startRolloverRenew(t)
 	ctx := t.Context()
 	roTaskID := dfRenew.TaskID
@@ -228,6 +230,7 @@ func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
 }
 
 func TestBufferedRenewAfterStopPreservesUsageAndResetBoundary(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 	_, _ = env.doAPI(t, http.MethodPut, "/api/v1/settings/rollover", map[string]any{"enabled": false}, nil)

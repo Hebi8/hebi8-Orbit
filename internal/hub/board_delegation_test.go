@@ -13,6 +13,7 @@ import (
 )
 
 func TestBoardWorkerStreamAndChildTaskRouting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, _ := setupSecuredHub(t, "")
 

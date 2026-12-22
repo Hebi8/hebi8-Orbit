@@ -19,6 +19,7 @@ import (
 )
 
 func TestRunner_ConcurrentInPlaceDoesNotMisattributeToReadOnlyAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := testutil.TempDir(t)
 	sharedDir := filepath.Join(tmp, "shared-workspace")

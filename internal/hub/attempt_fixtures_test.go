@@ -29,13 +29,13 @@ func sendAttemptRunningOnly(t *testing.T, env *busHubTestEnv, df protocol.Attemp
 			},
 		},
 	})
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		att, err := env.st.GetAttemptRecord(ctx, df.AttemptID)
 		if err == nil && att.State == protocol.AttemptRunning {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	t.Fatalf("attempt %s did not reach running", df.AttemptID)
 }
@@ -88,13 +88,13 @@ func finishRunningAttemptWithReply(t *testing.T, env *busHubTestEnv, df protocol
 		LeaseToken: df.LeaseToken,
 		Items:      items,
 	})
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		att, err := env.st.GetAttemptRecord(ctx, df.AttemptID)
 		if err == nil && att.State == finalState {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	t.Fatalf("attempt %s did not reach %s", df.AttemptID, finalState)
 }
@@ -106,7 +106,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, pred fun
 		if pred() {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for condition: %s", desc)
 }

@@ -12,6 +12,7 @@ import (
 )
 
 func TestHub_BoardIdempotencyIsolatedByRealBoardID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 
@@ -139,6 +140,7 @@ func TestHub_BoardIdempotencyIsolatedByRealBoardID(t *testing.T) {
 }
 
 func TestHub_BoardMentionsUnifiedDeliveryChildParentAllAndTimelineCount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 

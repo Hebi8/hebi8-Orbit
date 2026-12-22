@@ -23,6 +23,7 @@ import (
 // wake_gates, webhook_sources, human_participated_tasks) AND busd/bus.db (no_wake, schedules,
 // subscriptions), and automatically recovers pending collaboration work on the target Hub.
 func TestHandoverFullTableLosslessAndRecovery(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

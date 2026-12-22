@@ -172,6 +172,7 @@ done
 }
 
 func TestRunner_ScopedQuotaRPCAndPostTurnRefresh(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell fixture")
 	}

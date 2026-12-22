@@ -28,6 +28,7 @@ func (d *agyYoloStubDriver) Close(ctx context.Context) error {
 }
 
 func TestAgyYoloProbeSynthesis(t *testing.T) {
+	t.Parallel()
 	base := []protocol.AgentModeOption{{ID: "default", Name: "Default"}}
 	got := modesForAdapter(protocol.AdapterAgy, base)
 	if len(got) != 2 || got[1].ID != "yolo" || got[1].Name != "YOLO" || got[1].Description == "" {
@@ -50,6 +51,7 @@ func TestAgyYoloProbeSynthesis(t *testing.T) {
 }
 
 func TestAgyYoloDriverIsolationAndModeProjection(t *testing.T) {
+	t.Parallel()
 	standard := NewAdapterDriver(protocol.AdapterAgy, AgyDriverConfig{Args: []string{"acp", "--stdio", "--process-per-session"}})
 	yolo := standard.yoloCopy()
 	if standard.skipsPermissions() || !yolo.skipsPermissions() || slices.Contains(standard.cfg.Args, agySkipPermissionsArg) || !slices.Contains(yolo.cfg.Args, agySkipPermissionsArg) {
@@ -79,6 +81,7 @@ func TestAgyYoloDriverIsolationAndModeProjection(t *testing.T) {
 }
 
 func TestAgyYoloSwitchesDriversAcrossTurns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 	catEffort := acp.SessionConfigOptionCategoryThoughtLevel
@@ -137,6 +140,7 @@ func TestAgyYoloSwitchesDriversAcrossTurns(t *testing.T) {
 }
 
 func TestAgyYoloNormalizedModeAndRetiredDriverCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 	newStub := func(skip bool) *agyYoloStubDriver {
@@ -238,6 +242,7 @@ func TestAgyYoloNormalizedModeAndRetiredDriverCleanup(t *testing.T) {
 }
 
 func TestAgyYoloRetiredDriverClosesAfterInFlightAttemptCompletes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 	newStub := func(skip bool) *agyYoloStubDriver {
@@ -295,6 +300,7 @@ func TestAgyYoloRetiredDriverClosesAfterInFlightAttemptCompletes(t *testing.T) {
 }
 
 func TestSweepRetiredDriversDoesNotCloseSessionBeforeSwarmMonitoringOrFinalize(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 	newStub := func(skip bool) *agyYoloStubDriver {

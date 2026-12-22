@@ -40,6 +40,7 @@ func callBusAdmin(t *testing.T, s *Server, method, path, body string, status int
 }
 
 func TestBackplaneAuthParametersDisabledAndStoreFailure(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	s.bus.cfg.DisableAutoBus = true
 	if err := s.bus.Start(t.Context()); err != nil {
@@ -112,6 +113,7 @@ func attachTestDaemon(t *testing.T, s *Server, handler http.HandlerFunc) {
 }
 
 func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	if err := s.store.WithWriteTx(t.Context(), func(tx *sql.Tx) error {
 		_, err := tx.Exec(`
@@ -269,6 +271,7 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 }
 
 func TestBackplaneTimeoutAndProbeDefaults(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -303,6 +306,7 @@ func TestBackplaneTimeoutAndProbeDefaults(t *testing.T) {
 }
 
 func TestBusAdminReadRequestsAreStrictlyPassive(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	var calls atomic.Int32
 	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
@@ -355,6 +359,7 @@ func TestBusAdminReadRequestsAreStrictlyPassive(t *testing.T) {
 }
 
 func TestBackplaneStatusMissingHealthAndReactionUpstreamError(t *testing.T) {
+	t.Parallel()
 	st := backplaneStatus(map[string]any{"enabled": true, "healthy": true})
 	if !st.Enabled || !st.Healthy || st.Fenced != nil {
 		t.Fatalf("unexpected status on missing health struct: %+v", st)

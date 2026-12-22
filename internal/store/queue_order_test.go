@@ -11,6 +11,7 @@ import (
 )
 
 func TestPendingQueueOrderSteerDeleteAndAutoConsume(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -80,6 +81,7 @@ func TestPendingQueueOrderSteerDeleteAndAutoConsume(t *testing.T) {
 }
 
 func TestQueuedHumanTextPrecedesAutomationInArrivalOrder(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := t.Context()
 	task, err := s.CreateTask(ctx, store.CreateTaskParams{ProjectID: "proj-a", Goal: "work", MachineID: "hub-node", Adapter: protocol.AdapterAgy})

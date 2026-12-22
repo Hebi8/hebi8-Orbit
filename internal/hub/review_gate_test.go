@@ -13,6 +13,7 @@ import (
 )
 
 func TestReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -183,6 +184,7 @@ func TestReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T) {
 }
 
 func TestLongReviewVerdictSteerAndReviewerDelete(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

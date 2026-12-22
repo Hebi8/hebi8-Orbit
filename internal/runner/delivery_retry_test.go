@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +83,7 @@ func TestShortDisconnectLocalFinalizeDrainsFormally(t *testing.T) {
 // B12 & B13: Attachment blob upload + Push failure retry / --resume atomic emit
 // ============================================================================
 func TestAttachBlobUploadAndResumeRetry(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 
@@ -180,11 +180,12 @@ func TestAttachBlobUploadAndResumeRetry(t *testing.T) {
 }
 
 func TestFailedFinalPushFollowedByEndTurnSucceedsOnBackgroundRetry(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 	var runRef *runner.Runner
-	var attID atomic.Value
-	pushFailedCh := make(chan struct{})
+	attReady := make(chan string, 1)
+	pushErrCh := make(chan error, 1)
 
 	proj, _ := env.st.GetProject(context.Background(), "demo-app")
 	movedMirror := proj.MirrorBarePath + ".b13bak"
@@ -202,24 +203,41 @@ func TestFailedFinalPushFollowedByEndTurnSucceedsOnBackgroundRetry(t *testing.T)
 	})
 
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
-		eventually(t, 2*time.Second, func() bool {
-			id, _ := attID.Load().(string)
-			if id == "" {
-				return false
+		var id string
+		select {
+		case id = <-attReady:
+		case <-ctx.Done():
+			pushErrCh <- ctx.Err()
+			return acp.PromptResponse{}, ctx.Err()
+		}
+		var worktreePath string
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			r, err := env.st.GetAttemptRecord(ctx, id)
+			if err == nil && r.WorktreePath != "" {
+				worktreePath = r.WorktreePath
+				break
 			}
-			rec, err := env.st.GetAttemptRecord(context.Background(), id)
-			return err == nil && rec.WorktreePath != ""
-		}, "worktree not ready")
-		rec, _ := env.st.GetAttemptRecord(context.Background(), attID.Load().(string))
-		_ = os.WriteFile(filepath.Join(rec.WorktreePath, "app.go"), []byte("package main\n// b13 bg retry\nfunc main() {}\n"), 0o644)
+			if time.Now().After(deadline) {
+				pushErrCh <- context.DeadlineExceeded
+				return acp.PromptResponse{}, context.DeadlineExceeded
+			}
+			select {
+			case <-ctx.Done():
+				pushErrCh <- ctx.Err()
+				return acp.PromptResponse{}, ctx.Err()
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+		_ = os.WriteFile(filepath.Join(worktreePath, "app.go"), []byte("package main\n// b13 bg retry\nfunc main() {}\n"), 0o644)
 		// Mirror is currently blocked -> push fails, saved locally as IsFinal=true, Emitted=false!
-		_, err := runRef.HandleLocalDeliver(context.Background(), runner.LocalDeliverRequest{
-			AttemptID: rec.AttemptID, Summary: "b13 retry delivery", Final: true,
+		_, err := runRef.HandleLocalDeliver(ctx, runner.LocalDeliverRequest{
+			AttemptID: id, Summary: "b13 retry delivery", Final: true,
 		})
 		if err == nil {
 			t.Errorf("expected push failure while mirror blocked")
 		}
-		close(pushFailedCh)
+		pushErrCh <- nil
 		// Agent IMMEDIATELY returns end_turn BEFORE mirror recovers!
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	}
@@ -230,9 +248,16 @@ func TestFailedFinalPushFollowedByEndTurnSucceedsOnBackgroundRetry(t *testing.T)
 	_, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{Goal: "b13 end_turn before recovery"}, nil)
 	var cr protocol.CreateTaskResponse
 	_ = json.Unmarshal(raw, &cr)
-	attID.Store(cr.Attempt.AttemptID)
+	attReady <- cr.Attempt.AttemptID
 
-	<-pushFailedCh
+	select {
+	case perr := <-pushErrCh:
+		if perr != nil {
+			t.Fatalf("OnPrompt worktree wait failed: %v", perr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for blocked push failure")
+	}
 	// Give executeAttempt a moment after end_turn — it MUST NOT fail with NO_VERIFIED_DELIVERY!
 	time.Sleep(150 * time.Millisecond)
 	attMid, _ := env.st.GetAttemptRecord(context.Background(), cr.Attempt.AttemptID)

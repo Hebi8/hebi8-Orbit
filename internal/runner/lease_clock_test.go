@@ -11,6 +11,7 @@ import (
 )
 
 func TestRunningApprovalSurvivesLocalExpiryUntilHubFence(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	handle := &pendingApprovalHandle{ch: make(chan protocol.ApprovalDecisionPayload)}
@@ -44,6 +45,7 @@ func TestRunningApprovalSurvivesLocalExpiryUntilHubFence(t *testing.T) {
 }
 
 func TestBufferedHeartbeatAckAcrossSleepPreservesExpiry(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -90,6 +92,7 @@ func TestBufferedHeartbeatAckAcrossSleepPreservesExpiry(t *testing.T) {
 }
 
 func TestRepeatedFinalizedFencesKeepWarmSessionSlot(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	slot := &sessionSlot{
 		wbSessionID:        "wbs_warm",
@@ -130,6 +133,7 @@ func TestRepeatedFinalizedFencesKeepWarmSessionSlot(t *testing.T) {
 }
 
 func TestLeaseClockRecoversAfterSlowHeartbeat(t *testing.T) {
+	t.Parallel()
 	r := &Runner{}
 	baseMono := time.Unix(1_700_000_000, 0)
 

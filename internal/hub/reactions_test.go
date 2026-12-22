@@ -30,6 +30,7 @@ func fetchAttemptRawEvents(t *testing.T, env *busHubTestEnv, attemptID string) [
 }
 
 func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -315,6 +316,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 }
 
 func TestReactionRecoverySurvivesTimelinePagination(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{
@@ -408,6 +410,7 @@ func TestReactionRecoverySurvivesTimelinePagination(t *testing.T) {
 }
 
 func TestReactionOrderingAndRecoveryAcrossArchive(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{

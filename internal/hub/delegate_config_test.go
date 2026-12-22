@@ -10,6 +10,7 @@ import (
 )
 
 func TestDelegateSendInheritsChildFollowupPreferences(t *testing.T) {
+	t.Parallel()
 	_, st, ts, token := setupSubsessionHub(t)
 	ctx := t.Context()
 	parent, err := st.CreateTask(ctx, store.CreateTaskParams{ProjectID: "demo-app", Goal: "coordinate", MachineID: "hub-node", CreateAttempt: true})

@@ -10,7 +10,7 @@ go vet ./... || exit 1
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-go test -race -count=1 ./... 2>&1 | tee "$log"
+go test -race -parallel=3 -count=1 ./... 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 [[ $status -eq 0 ]] && exit 0
 

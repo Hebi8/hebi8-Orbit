@@ -7,6 +7,7 @@ import (
 )
 
 func TestSpoolRejectsStaleConnectionsAndWrongInstance(t *testing.T) {
+	t.Parallel()
 	gateway := NewRunnerGateway()
 	first := newRunnerConn("mac-node", "same", nil, nil, nil)
 	second := newRunnerConn("mac-node", "same", nil, nil, nil)

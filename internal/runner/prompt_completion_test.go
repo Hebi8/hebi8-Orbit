@@ -14,6 +14,7 @@ import (
 )
 
 func TestRunner_NonZeroExitSucceedsWhileToolRejectionStillNeedsVerification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := testutil.TempDir(t)
 

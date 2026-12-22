@@ -18,6 +18,7 @@ import (
 // B9 & B10: E2E Steer auto-consumes vs Human Stop keeps paused + Leased Cancel
 // ============================================================================
 func TestSteerVsHumanCancelAndLeasedCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("SteerAutoConsumesWhileHumanStopKeepsQueuePaused", func(t *testing.T) {
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
@@ -159,6 +160,7 @@ func TestSteerVsHumanCancelAndLeasedCancel(t *testing.T) {
 }
 
 func TestCancelBeforeDispatchPreventsExecution(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 	var promptCalls atomic.Int32

@@ -21,6 +21,7 @@ import (
 // R4a: WS Bearer Auth + Outbox Gap Protection + Late-Arrival History Isolation
 // ============================================================================
 func TestRunnerWSAuthOutboxGapAndLateHistory(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	ctx := context.Background()
 

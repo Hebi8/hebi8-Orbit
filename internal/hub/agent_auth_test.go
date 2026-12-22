@@ -184,6 +184,7 @@ func openTestClientWS(t *testing.T, ts *httptest.Server, devHdrs map[string]stri
 }
 
 func TestHubAgentAuthGuardsAndValidation(t *testing.T) {
+	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -283,6 +284,7 @@ func TestHubAgentAuthGuardsAndValidation(t *testing.T) {
 // Important #1: GET status MUST be strictly read-only (never advance Hub cache or swallow subsequent runner push),
 // and concurrent version updates must serialize in strictly ascending order across ephemeral WS & SQLite.
 func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
+	t.Parallel()
 	_, ts, st, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -405,6 +407,7 @@ func TestHubAgentAuthGETReadOnlyAndSerializedOrdering(t *testing.T) {
 // Important #2: Composite (machineId, adapter, sessionId) isolation prevents cross-machine collision,
 // and RPC responses with mismatched sessionId/adapter/machineId are rejected with 502 ERR_AGENT_AUTH.
 func TestHubAgentAuthCrossMachineIsolationAndRPCIdentityCheck(t *testing.T) {
+	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -499,6 +502,7 @@ func TestHubAgentAuthCrossMachineIsolationAndRPCIdentityCheck(t *testing.T) {
 
 // Blocker #2 Hub per-method check: console-login accepts platform.claude.com and rejects claude.ai.
 func TestHubAgentAuthEnforcesSelectedMethodURLAllowlist(t *testing.T) {
+	t.Parallel()
 	_, ts, _, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -565,6 +569,7 @@ func TestHubAgentAuthEnforcesSelectedMethodURLAllowlist(t *testing.T) {
 }
 
 func TestHubAgentAuthEndToEndFlowAndMinimalSQLiteHistory(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test requires unix")
 	}
@@ -729,6 +734,7 @@ exit 0
 }
 
 func TestHubAgentAuthMonotonicVersionPreventsStartingRegression(t *testing.T) {
+	t.Parallel()
 	_, ts, st, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -815,6 +821,7 @@ func TestHubAgentAuthMonotonicVersionPreventsStartingRegression(t *testing.T) {
 }
 
 func TestHubAgentAuthDefenseInDepthSanitizesRunnerPush(t *testing.T) {
+	t.Parallel()
 	_, ts, st, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -876,6 +883,7 @@ func TestHubAgentAuthDefenseInDepthSanitizesRunnerPush(t *testing.T) {
 // Fix #4: SQLite persistence failure must NOT advance cached version or swallow a retry of the same version,
 // and persistence must use a request-detached context so HTTP client cancellation cannot drop SQLite history.
 func TestHubAgentAuthPersistFailureDoesNotSwallowRetryAndDetachesRequestContext(t *testing.T) {
+	t.Parallel()
 	srv, ts, st, runnerToken := newAgentAuthTestHub(t)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",

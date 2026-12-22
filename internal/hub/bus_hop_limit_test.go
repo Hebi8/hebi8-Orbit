@@ -14,6 +14,7 @@ import (
 )
 
 func TestHopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	ctx := context.Background()
 
@@ -153,6 +154,7 @@ func TestHopTTLCircuitBreakerAndClaimCheckTruncation(t *testing.T) {
 //     and no dead-letter task_blocked alert fires.
 //  3. Exact bus_read(msg_id=...) retrieves the full original Claim Check body even after >100 newer messages.
 func TestMixedHopWakeSubsetAckDeferOnlyAndClaimCheckMsgID(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 

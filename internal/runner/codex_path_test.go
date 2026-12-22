@@ -141,6 +141,7 @@ func TestCodexProbeAndActiveTestUseSameCLIAndModelEfforts(t *testing.T) {
 }
 
 func TestExtractSessionCapabilitiesModelEfforts(t *testing.T) {
+	t.Parallel()
 	ids := []string{"standard", "model[high]", "gpt-6.3-astra[persistent]", "other[high]", "m[]", "m[low]x", "[x]", "m[nested[x]]", "m[ultra]"}
 	for _, id := range []string{"effort", "thought_level", "reasoning_effort"} {
 		resp := acp.NewSessionResponse{ConfigOptions: []acp.SessionConfigOption{makeSelectOpt(id, "", "low", "low", "high")}}
@@ -159,6 +160,7 @@ func TestExtractSessionCapabilitiesModelEfforts(t *testing.T) {
 }
 
 func TestLazyOrbitToolMatch(t *testing.T) {
+	t.Parallel()
 	const srv = "orbit1234abcd"
 	match := func(name, server, input string, kind acp.ToolKind) (string, bool) {
 		return matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
@@ -223,6 +225,7 @@ func TestManagedBridgeLastInShellPATH(t *testing.T) {
 }
 
 func TestApplyAndVerifyConfigSelectsModelBeforeEffort(t *testing.T) {
+	t.Parallel()
 	r := &Runner{}
 	for _, key := range []string{"effort", "thought_level", "reasoning_effort"} {
 		t.Run(key, func(t *testing.T) {
@@ -246,6 +249,7 @@ func TestApplyAndVerifyConfigSelectsModelBeforeEffort(t *testing.T) {
 }
 
 func TestLazyOrbitPermissionDoesNotMarkFolderWrites(t *testing.T) {
+	t.Parallel()
 	r, err := New(t.Context(), Config{MachineID: "mac-node", DataDir: t.TempDir(), Driver: &stubAdapterDriver{}})
 	if err != nil {
 		t.Fatal(err)

@@ -31,6 +31,7 @@ func buildTestCoreTar(files map[string]string) []byte {
 }
 
 func TestRunnerSelfUpdateSkipHubAndSymlink(t *testing.T) {
+	t.Parallel()
 	assetName := "hebi8-orbit-v0.4.0-linux-amd64.tar.gz"
 	archive := buildTestCoreTar(map[string]string{
 		"h8o-v0.4.0-linux-amd64/h8o-runner": "new-runner",
@@ -111,6 +112,7 @@ func TestRunnerSelfUpdateSkipHubAndSymlink(t *testing.T) {
 }
 
 func TestRunnerSelfUpdateRejectsUntrustedURLAndAppBundleSymlink(t *testing.T) {
+	t.Parallel()
 	// Untrusted initial URLs (release-assets.githubusercontent.com and .. traversal)
 	r := &Runner{cfg: Config{Executable: "/usr/local/bin/h8o-runner"}}
 	for _, badURL := range []string{

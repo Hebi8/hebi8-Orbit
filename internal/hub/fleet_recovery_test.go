@@ -16,6 +16,7 @@ import (
 )
 
 func TestFleetIgnoresDelayedProgressAfterFailureAndDuringRetry(t *testing.T) {
+	t.Parallel()
 	srv, st, cancel := newUpdateTestServer(t, "v0.3.2", "", nil)
 	defer func() { cancel(); srv.Shutdown(); st.Close() }()
 	const id = "worker-a"
@@ -56,6 +57,7 @@ func TestFleetIgnoresDelayedProgressAfterFailureAndDuringRetry(t *testing.T) {
 }
 
 func TestFleetTimeoutDoesNotStarveOtherMachinesAndRetryIsScoped(t *testing.T) {
+	t.Parallel()
 	const tag = "v0.4.0"
 	const name = "h8o-client-v0.4.0-darwin-arm64.zip"
 	const prefix = "/Hebi8/hebi8-Orbit/releases/download/" + tag + "/"

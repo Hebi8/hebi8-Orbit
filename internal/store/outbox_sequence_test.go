@@ -12,6 +12,7 @@ import (
 )
 
 func TestStore_OutboxGapAndLateHistoryIsolation(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")

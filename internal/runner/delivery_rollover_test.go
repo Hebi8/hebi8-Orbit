@@ -38,12 +38,7 @@ func TestWarmSealAfterLocalCommitAndDelivery(t *testing.T) {
 	t.Setenv("ORBIT_H8S_MODE", "off")
 	env := newTestEnv(t)
 	ctx := t.Context()
-	cli := filepath.Join(env.tmpDir, "h8o")
-	build := exec.CommandContext(ctx, "go", "build", "-o", cli, "../../cmd/h8o")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build h8o: %v\n%s", err, out)
-	}
+	cli := cachedH8OBin(t)
 	var gets, puts atomic.Int32
 	countingHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if strings.HasSuffix(req.URL.Path, "/bundle") {
@@ -138,6 +133,7 @@ func TestWarmSealAfterLocalCommitAndDelivery(t *testing.T) {
 }
 
 func TestWorktreeContinuationAfterUnpublishedCommit(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	frame := protocol.AttemptDispatchFrame{ProjectID: "demo-app", TaskID: "tsk_local", AttemptID: "att_initial", RepoPath: env.repoDir}
 	wt, base, err := runner.PrepareWorktree(t.Context(), frame, env.dataDir)
@@ -160,6 +156,7 @@ func TestWorktreeContinuationAfterUnpublishedCommit(t *testing.T) {
 }
 
 func TestInputDeliveryIncrementalDownloadAndLocalReuse(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	ctx := t.Context()
 	repo := env.repoDir

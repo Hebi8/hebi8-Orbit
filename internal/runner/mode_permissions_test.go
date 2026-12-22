@@ -11,6 +11,7 @@ import (
 )
 
 func TestExplicitFullPermissionAndAppliedModeMatrix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	runCase := func(
@@ -171,6 +172,7 @@ func TestExplicitFullPermissionAndAppliedModeMatrix(t *testing.T) {
 }
 
 func TestMidTurnModeDowngradeRevokesAutoApprove(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	runDowngrade := func(t *testing.T, name string, sendDowngrade func(drv *stubAdapterDriver, sid acp.SessionId)) {

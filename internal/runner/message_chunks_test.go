@@ -11,6 +11,7 @@ import (
 )
 
 func TestCoalescePreservesMessageIDsAndExplicitAnswerPhase(t *testing.T) {
+	t.Parallel()
 	var chunks []string
 	c := NewChunkCoalescer(time.Minute, func(_, _ string, _ protocol.EventKind, text string, meta ChunkMeta) {
 		chunks = append(chunks, meta.MessageID+":"+string(meta.Phase)+":"+text)

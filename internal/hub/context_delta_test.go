@@ -15,6 +15,7 @@ import (
 )
 
 func TestCrossAdapterDeltaSyncWatermarkAndCompat(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	ctx := context.Background()
 
@@ -215,6 +216,7 @@ func TestCrossAdapterDeltaSyncWatermarkAndCompat(t *testing.T) {
 //  5. Fix #11: Reused ACP session receives [Owner Presence: sleeping ...] in Prompt once per UpdatedAt,
 //     does NOT repeat when unchanged, suppresses duplicate hook-check, and re-delivers when UpdatedAt advances.
 func TestDeltaWatermarksOverriddenQueueEditAndReusedPresence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 
@@ -474,6 +476,7 @@ func TestDeltaWatermarksOverriddenQueueEditAndReusedPresence(t *testing.T) {
 }
 
 func TestSessionResetExcludesPriorHistoryOnAdapterSwitch(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 

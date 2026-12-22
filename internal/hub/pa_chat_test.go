@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 )
 
 func TestPABriefChatWatermarkAndSSHDeployGuard(t *testing.T) {
+	t.Parallel()
 	srv, _, ts := setupProjectHub(t, t.TempDir())
 
 	// 1. PA direct REST attempt to deploy-node MUST be blocked with 403 post-route!
@@ -53,21 +55,42 @@ func TestPABriefChatWatermarkAndSSHDeployGuard(t *testing.T) {
 	// Turn A locks H, hook creates a brand new task (producing H+1 event), Turn A commits watermark STRICTLY to H,
 	// and Turn B MUST observe the H+1 event without skipping it!
 	injected := false
+	var hookErr error
 	srv.SetPABeforeCommitHook(func(fromSeq, highSeq int64) {
 		if injected {
 			return
 		}
 		injected = true
-		doJSONReq(t, http.MethodPost, ts.URL+"/api/projects/_scratch/tasks", protocol.CreateTaskRequest{
+		body, err := json.Marshal(protocol.CreateTaskRequest{
 			Goal:    "Concurrent H+1 event during PA thinking",
 			Adapter: protocol.AdapterManual,
-		}, nil)
+		})
+		if err != nil {
+			hookErr = err
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/projects/_scratch/tasks", bytes.NewReader(body))
+		if err != nil {
+			hookErr = err
+			return
+		}
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			hookErr = err
+			return
+		}
+		r.Body.Close()
 	})
 	defer srv.SetPABeforeCommitHook(nil)
 
 	resp, raw = doJSONReq(t, http.MethodPost, ts.URL+"/api/pa/chat", protocol.PAChatRequest{
 		Message: "What happened so far?",
 	}, nil)
+	if hookErr != nil {
+		t.Fatalf("PA before-commit hook request failed: %v", hookErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PA turn A failed (%d): %s", resp.StatusCode, string(raw))
 	}

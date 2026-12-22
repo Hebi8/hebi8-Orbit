@@ -25,6 +25,7 @@ import (
 )
 
 func TestRunner_DelegateSocketTokenIsolationAndAntiSpoofing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := testutil.TempDir(t)
 
@@ -279,6 +280,7 @@ func (a *mcpTestPipeAgent) Prompt(ctx context.Context, req acp.PromptRequest) (a
 }
 
 func TestAgyAcpDriver_MCPInjectionAndGracefulFallback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		rejectWithMCP bool
@@ -357,6 +359,7 @@ func TestAgyAcpDriver_MCPInjectionAndGracefulFallback(t *testing.T) {
 }
 
 func TestSwarmTracker_NativeSubagentObservationPreservesSwarmInvariants(t *testing.T) {
+	t.Parallel()
 	tr := runner.NewActiveSwarmTracker("att_1")
 
 	// 1. invoke_subagent in_progress -> projects working native_subagent WITHOUT touching activeWorkers
@@ -447,6 +450,7 @@ func lazyOrbitCall(id, srv, tool string) acp.ToolCallUpdate {
 }
 
 func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -585,6 +589,7 @@ func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 }
 
 func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -800,6 +805,7 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 }
 
 func TestRunner_DelegateTokenRevokedOnConfigFailureAndCloseError(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -883,6 +889,7 @@ func TestRunner_DelegateTokenRevokedOnConfigFailureAndCloseError(t *testing.T) {
 }
 
 func TestRunner_AdapterSwitchOnSameSlotRotatesDelegateToken(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1008,6 +1015,7 @@ func extractDelegateTokenFromMCPCtx(ctx context.Context) string {
 }
 
 func TestRunner_ColdRecoveryRevokesFailedResumeAndLoadTokens(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1155,6 +1163,7 @@ func TestRunner_ColdRecoveryRevokesFailedResumeAndLoadTokens(t *testing.T) {
 }
 
 func TestRunner_DriverMCPFallbackRevokesInitialDelegateToken(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		rejectWithMCP bool
@@ -1280,6 +1289,7 @@ func TestRunner_DriverMCPFallbackRevokesInitialDelegateToken(t *testing.T) {
 }
 
 func TestAgyAcpDriver_NoMCPFallbackOnTransportOrTimeoutErrors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		rejectErr error

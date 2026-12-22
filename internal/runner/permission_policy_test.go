@@ -10,6 +10,7 @@ import (
 )
 
 func TestDefaultPermissionPolicyAllowlistMatrix(t *testing.T) {
+	t.Parallel()
 	wt := t.TempDir()
 	outside := t.TempDir()
 	_ = os.WriteFile(filepath.Join(wt, "app.go"), []byte("package main\n"), 0o644)

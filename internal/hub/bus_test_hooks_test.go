@@ -34,21 +34,83 @@ func (s *Server) SettleTerminalAttemptForTest(ctx context.Context, taskID, attem
 	})
 }
 
+var (
+	sharedFixtureRootMu sync.RWMutex
+	sharedFixtureRoot   string
+	sharedBusdOnce      sync.Once
+	sharedBusdPath      string
+	sharedBusdErr       error
+)
+
+// SetSharedTestFixtureRootForTest sets the process-wide temp directory owned by TestMain
+// so shared immutable test binaries never call t.TempDir() inside sync.Once.
+func SetSharedTestFixtureRootForTest(dir string) {
+	sharedFixtureRootMu.Lock()
+	sharedFixtureRoot = dir
+	sharedFixtureRootMu.Unlock()
+}
+
+func sharedTestBusBinaryName() string {
+	if runtime.GOOS == "windows" {
+		return "h8o-busd.exe"
+	}
+	return "h8o-busd"
+}
+
+// BuildSharedBusdBinaryForTest builds ./cmd/h8o-busd at most once per test binary
+// into an isolated busd/ subdirectory and returns its path.
+func BuildSharedBusdBinaryForTest(t *testing.T) string {
+	t.Helper()
+	sharedBusdOnce.Do(func() {
+		sharedFixtureRootMu.RLock()
+		root := sharedFixtureRoot
+		sharedFixtureRootMu.RUnlock()
+		if root == "" {
+			var err error
+			root, err = os.MkdirTemp("", "h8o-hub-busd-")
+			if err != nil {
+				sharedBusdErr = err
+				return
+			}
+		}
+		busdDir := filepath.Join(root, "busd")
+		if err := os.MkdirAll(busdDir, 0o755); err != nil {
+			sharedBusdErr = err
+			return
+		}
+		path := filepath.Join(busdDir, sharedTestBusBinaryName())
+		cmd := exec.Command("go", "build", "-o", path, "./cmd/h8o-busd")
+		cmd.Dir = filepath.Join("..", "..", "busd")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			sharedBusdErr = &busdBuildError{err: err, out: string(out)}
+			return
+		}
+		sharedBusdPath = path
+	})
+	if sharedBusdErr != nil {
+		t.Fatalf("build h8o-busd: %v", sharedBusdErr)
+	}
+	return sharedBusdPath
+}
+
+type busdBuildError struct {
+	err error
+	out string
+}
+
+func (e *busdBuildError) Error() string {
+	return e.err.Error() + "\n" + e.out
+}
+
 func TestBusCompanionSelfHealAndDevSkip(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix companion self-heal test")
 	}
 
-	// Build a real h8o-busd binary so the self-healed BusBridge actually starts and becomes healthy.
-	binDir := t.TempDir()
-	builtBusd := filepath.Join(binDir, "h8o-busd")
-	buildCmd := exec.Command("go", "build", "-o", builtBusd, "./cmd/h8o-busd")
-	buildCmd.Dir = filepath.Join("..", "..", "busd")
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build h8o-busd: %v\n%s", err, string(out))
-	}
-	busdBytes, err := os.ReadFile(builtBusd)
+	// Reuse the shared h8o-busd binary so the self-healed BusBridge actually starts and becomes healthy.
+	busdBytes, err := os.ReadFile(BuildSharedBusdBinaryForTest(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,12 +228,12 @@ func TestBusCompanionSelfHealAndDevSkip(t *testing.T) {
 		_ = relSt.Close()
 	}()
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		if relSrv.BusBridge().Enabled() {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	if !relSrv.BusBridge().Enabled() {
 		t.Fatal("expected BusBridge to auto-enable after companion h8o-busd self-heal")

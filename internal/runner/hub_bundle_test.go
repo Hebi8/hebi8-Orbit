@@ -75,6 +75,7 @@ func TestBundleTransferTimeoutAndDownloadRetries(t *testing.T) {
 }
 
 func TestDownloadBundleRetryLimits(t *testing.T) {
+	t.Parallel()
 	for _, status := range []int{400, 401, 403, 404, 409, 413, 503, 200} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			var calls atomic.Int32
@@ -102,6 +103,7 @@ func TestDownloadBundleRetryLimits(t *testing.T) {
 }
 
 func TestDownloadBundleParentCancellation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var calls atomic.Int32
@@ -119,6 +121,7 @@ func TestDownloadBundleParentCancellation(t *testing.T) {
 }
 
 func TestInputDeliveryRejectsRevisionExpressions(t *testing.T) {
+	t.Parallel()
 	repo, _, head := initTestGitRepoAndMirror(t)
 	for _, id := range []string{"HEAD", "--all", head[:39], head + "^", strings.Repeat("a", 65)} {
 		_, _, err := PrepareWorktree(t.Context(), protocol.AttemptDispatchFrame{

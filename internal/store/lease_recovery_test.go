@@ -49,6 +49,7 @@ func scanMissedLease(t *testing.T, s *store.Store, aid string) {
 }
 
 func TestLateHeartbeatRenewsLiveLease(t *testing.T) {
+	t.Parallel()
 	for _, scanned := range []bool{false, true} {
 		name := "BeforeScan"
 		if scanned {
@@ -118,6 +119,7 @@ func TestLateHeartbeatRenewsLiveLease(t *testing.T) {
 }
 
 func TestDefinitiveLeaseLossUnlocksTerminalOrchestration(t *testing.T) {
+	t.Parallel()
 	for _, viaHeartbeat := range []bool{false, true} {
 		name := "ViaHello"
 		if viaHeartbeat {
@@ -158,6 +160,7 @@ func TestDefinitiveLeaseLossUnlocksTerminalOrchestration(t *testing.T) {
 }
 
 func TestChildLeaseRecoveryReplacesPendingAndDeliveredExpiryWithCompletion(t *testing.T) {
+	t.Parallel()
 	for _, alreadyDelivered := range []bool{false, true} {
 		name := "PendingExpiry"
 		if alreadyDelivered {
@@ -231,6 +234,7 @@ func TestChildLeaseRecoveryReplacesPendingAndDeliveredExpiryWithCompletion(t *te
 }
 
 func TestAnnotationBatchLeaseRecoveryReclaimsAndAddressesAnnotations(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -327,6 +331,7 @@ func TestAnnotationBatchLeaseRecoveryReclaimsAndAddressesAnnotations(t *testing.
 }
 
 func TestReconnectWithExpiredApprovalRestoresRunningOrSwarmState(t *testing.T) {
+	t.Parallel()
 	for _, swarm := range []bool{false, true} {
 		name := "Running"
 		wantAttState := protocol.AttemptRunning
@@ -424,6 +429,7 @@ func assertRecoveryDenied(t *testing.T, s *store.Store, claim store.AttemptRecor
 }
 
 func TestExpiredLeaseRejectsStaleOwnership(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		buildArgs func(store.AttemptRecord) (machine, instance, token string)
@@ -456,6 +462,7 @@ func TestExpiredLeaseRejectsStaleOwnership(t *testing.T) {
 }
 
 func TestArchivedTaskRefusesLeaseRecovery(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	att := runningLease(t, s, "")
 	scanMissedLease(t, s, att.AttemptID)
@@ -466,6 +473,7 @@ func TestArchivedTaskRefusesLeaseRecovery(t *testing.T) {
 }
 
 func TestCompletedSuccessorKeepsOldLeaseExpired(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -494,6 +502,7 @@ func TestCompletedSuccessorKeepsOldLeaseExpired(t *testing.T) {
 }
 
 func TestLateSettlementPreventsLeaseRecovery(t *testing.T) {
+	t.Parallel()
 	for name, payload := range map[string]map[string]any{
 		"LateTerminal":       {"state": "succeeded"},
 		"ConfirmedUnstarted": {"state": "expired", "executionDisposition": "confirmed_unstarted"},
@@ -515,6 +524,7 @@ func TestLateSettlementPreventsLeaseRecovery(t *testing.T) {
 }
 
 func TestLeaseScanDiscardsUnsafeProviderSession(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup func(*testing.T, *store.Store, store.AttemptRecord)
@@ -568,6 +578,7 @@ func TestLeaseScanDiscardsUnsafeProviderSession(t *testing.T) {
 }
 
 func TestArchiveAndUnarchivePermanentlyClosesProvisionalExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	att := runningLease(t, s, "")
@@ -583,6 +594,7 @@ func TestArchiveAndUnarchivePermanentlyClosesProvisionalExpiry(t *testing.T) {
 }
 
 func TestRestartedHelloBeforeScannerFinalizesExpiryAndClearsWarmSession(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	att := runningLease(t, s, "")
@@ -606,6 +618,7 @@ func TestRestartedHelloBeforeScannerFinalizesExpiryAndClearsWarmSession(t *testi
 }
 
 func TestHeartbeatFencesTerminalSucceededAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -633,6 +646,7 @@ func TestHeartbeatFencesTerminalSucceededAttempt(t *testing.T) {
 }
 
 func TestHeartbeatRestoresSwarmMonitoring(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	swarmAtt := runningLease(t, s, "")
@@ -660,6 +674,7 @@ func TestHeartbeatRestoresSwarmMonitoring(t *testing.T) {
 }
 
 func TestRetryAfterPassiveExpiryRetiresSupersededOrchestrationAndRebindsRevision(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	att1 := runningLease(t, s, "")
@@ -691,6 +706,7 @@ func TestRetryAfterPassiveExpiryRetiresSupersededOrchestrationAndRebindsRevision
 }
 
 func TestQueueDrainPreservesSucceededAttemptOrchestration(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -727,6 +743,7 @@ func TestQueueDrainPreservesSucceededAttemptOrchestration(t *testing.T) {
 }
 
 func TestScratchProjectBindClosesProvisionalExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	crScratch, err := s.CreateTask(ctx, store.CreateTaskParams{
@@ -754,6 +771,7 @@ func TestScratchProjectBindClosesProvisionalExpiry(t *testing.T) {
 }
 
 func TestExplicitSessionLockClosesProvisionalExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	foldAtt := runningLease(t, s, "")
@@ -765,6 +783,7 @@ func TestExplicitSessionLockClosesProvisionalExpiry(t *testing.T) {
 }
 
 func TestStaleInFlightChildReceiptRejectedWhenGenerationReplaced(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -823,6 +842,7 @@ func TestStaleInFlightChildReceiptRejectedWhenGenerationReplaced(t *testing.T) {
 }
 
 func TestLateOutboxFinalizesProvisionalExpiryAndRollbackClearsMeta(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := t.Context()
 

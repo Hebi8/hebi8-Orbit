@@ -11,6 +11,7 @@ import (
 )
 
 func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "orbit.sqlite"))
 	if err != nil {
@@ -127,6 +128,7 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 }
 
 func TestStore_FailUndispatchedAttemptRollsBackBusWakeReceipt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "orbit.sqlite"))
 	if err != nil {

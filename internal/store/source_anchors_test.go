@@ -11,6 +11,7 @@ import (
 )
 
 func TestTaskSourceAnchorMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "sources.sqlite")
 	open := func() *store.Store {

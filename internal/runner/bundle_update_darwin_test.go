@@ -69,6 +69,7 @@ func signedBundleZip(t *testing.T, tamper bool) []byte {
 }
 
 func TestRunnerStagesVerifiedAppUntilRestart(t *testing.T) {
+	t.Parallel()
 	if runtime.GOARCH != "arm64" {
 		t.Skip("only Apple Silicon app bundles are published")
 	}

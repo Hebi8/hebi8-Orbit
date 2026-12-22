@@ -22,6 +22,7 @@ import (
 )
 
 func TestHandoverAcknowledgesHeartbeatWithoutRenewingLeases(t *testing.T) {
+	t.Parallel()
 	// The source cannot access the writer while transferring its snapshot.
 	s := &Server{leaseTTL: 45 * time.Second}
 	s.fenced.Store(true)
@@ -51,6 +52,7 @@ func TestHandoverAcknowledgesHeartbeatWithoutRenewingLeases(t *testing.T) {
 }
 
 func TestConfirmViaRunnersDoesNotWaitForStalledTarget(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	stalled := newRunnerConn("mac-node", "first", nil, nil, nil)
 	healthy := newRunnerConn("aux-node", "second", nil, nil, nil)
@@ -103,6 +105,7 @@ func TestConfirmViaRunnersDoesNotWaitForStalledTarget(t *testing.T) {
 }
 
 func TestRetiredRelayResumesWithReadOnlyRunnerAuth(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cfg := protocol.DefaultHubConfig()
@@ -245,6 +248,7 @@ func TestRetiredRelayResumesWithReadOnlyRunnerAuth(t *testing.T) {
 }
 
 func TestHealthVersionFencedTokenTouchAndFleetUpdateBlocker(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, st, cancel := newUpdateTestServer(t, "v0.3.18-test", "", nil)
 	defer cancel()

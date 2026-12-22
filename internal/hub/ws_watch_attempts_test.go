@@ -96,6 +96,7 @@ func fetchAttemptRawHTTP(t *testing.T, baseURL, attemptID string, afterSeq int64
 }
 
 func TestClientWS_WatchAttemptsStreamsRawACPOnDemandOnly(t *testing.T) {
+	t.Parallel()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 	ctx := context.Background()
 
@@ -375,6 +376,7 @@ func TestClientWS_WatchAttemptsStreamsRawACPOnDemandOnly(t *testing.T) {
 }
 
 func TestClientWS_WatchAckClosesReplayAndDynamicWatchGapWindow(t *testing.T) {
+	t.Parallel()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	ctx := context.Background()
 
@@ -579,6 +581,7 @@ func TestClientWS_WatchAckClosesReplayAndDynamicWatchGapWindow(t *testing.T) {
 }
 
 func TestStore_MonotonicTaskVersionWatermarkAdvancesAcrossSkewedRunnerClocks(t *testing.T) {
+	t.Parallel()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	ctx := context.Background()
 
@@ -718,6 +721,7 @@ func TestStore_MonotonicTaskVersionWatermarkAdvancesAcrossSkewedRunnerClocks(t *
 }
 
 func TestClientWS_CommandsUpdateAndTimelineCompactBroadcastWithoutWatch(t *testing.T) {
+	t.Parallel()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	ctx := context.Background()
 
@@ -820,6 +824,7 @@ func TestClientWS_CommandsUpdateAndTimelineCompactBroadcastWithoutWatch(t *testi
 }
 
 func TestClientWSPingPong(t *testing.T) {
+	t.Parallel()
 	_, _, ts, _ := setupSubsessionHub(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

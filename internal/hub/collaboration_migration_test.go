@@ -13,6 +13,7 @@ import (
 // whose wakeup_edges / wake_gates lack bus_delivered and whose task_review_gates lacks
 // pending_step / revise_input_id / 'cancelled' succeeds with 0 errors on store.Open.
 func TestLegacyCollaborationTablesGainDeliveryAndRevisionTracking(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := shortTestDir(t, "h8ow3mig*")
 	dbPath := filepath.Join(tmp, "orbit.sqlite")

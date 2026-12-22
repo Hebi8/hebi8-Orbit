@@ -21,6 +21,7 @@ import (
 )
 
 func TestRunner_LocalDelegateBoardReadPostAndPlanGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := testutil.TempDir(t)
 

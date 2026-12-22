@@ -18,6 +18,7 @@ import (
 )
 
 func TestRunner_PlanModeAllowsSendListQueueOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 
@@ -99,6 +100,7 @@ func TestRunner_PlanModeAllowsSendListQueueOnly(t *testing.T) {
 }
 
 func TestRunner_SendWithdrawReplaceNoAutoRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 

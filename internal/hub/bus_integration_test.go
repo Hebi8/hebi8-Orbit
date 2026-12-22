@@ -26,6 +26,7 @@ import (
 )
 
 func TestBusIntegration_SidecarLifecycleAndStatus(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 
 	code, raw := env.doAPI(t, http.MethodGet, "/api/v1/bus/status", nil, nil)
@@ -278,6 +279,7 @@ func TestBusIntegration_MidTurnUserReplyCrossSessionPiggybackAndHookCheck(t *tes
 }
 
 func TestBusIntegration_PendingQueueDedupClosedLoop(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -423,6 +425,7 @@ func TestBusIntegration_PendingQueueDedupClosedLoop(t *testing.T) {
 }
 
 func TestBusIntegration_IdleAutoWakeupTimerDirectFeedRSSAndArchiveCascade(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 
 	// Create Task A and finish Attempt 1 so Task A is idle.
@@ -578,6 +581,7 @@ func TestBusIntegration_IdleAutoWakeupTimerDirectFeedRSSAndArchiveCascade(t *tes
 }
 
 func TestBusIntegration_WakeFailureNackPreservesItemsAndFeedCursor(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -711,6 +715,7 @@ func TestBusIntegration_WakeFailureNackPreservesItemsAndFeedCursor(t *testing.T)
 }
 
 func TestBusIntegration_WakePrecision35MsgsAndEarlyReadTimer(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -775,7 +780,7 @@ func TestBusIntegration_WakePrecision35MsgsAndEarlyReadTimer(t *testing.T) {
 			readTimer = true
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !readTimer {
 		t.Fatal("expected active Attempt 2 to read fired timer message mid-turn")
@@ -791,6 +796,7 @@ func TestBusIntegration_WakePrecision35MsgsAndEarlyReadTimer(t *testing.T) {
 }
 
 func TestBusIntegration_SteerGuardsCancellingAttemptBusReadAndHook(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -875,6 +881,7 @@ func TestBusIntegration_SteerGuardsCancellingAttemptBusReadAndHook(t *testing.T)
 }
 
 func TestBusIntegration_PresenceSyncRolloverSealEmptyQueueAndReconcileHello(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -1003,6 +1010,7 @@ func TestBusIntegration_PresenceSyncRolloverSealEmptyQueueAndReconcileHello(t *t
 }
 
 func TestBusIntegration_ParentTreeArchiveUnarchiveDeleteCascadesChildBus(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 
 	// Create parent A and spawn child B.
@@ -1120,6 +1128,7 @@ func TestBusIntegration_ParentTreeArchiveUnarchiveDeleteCascadesChildBus(t *test
 }
 
 func TestBusIntegration_HandoverSnapshotAndFenceRollbackRecovery(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -1291,6 +1300,7 @@ func TestBusIntegration_HandoverSnapshotAndFenceRollbackRecovery(t *testing.T) {
 }
 
 func TestBusIntegration_HookPreviewTracksEditsAndSuppressesWithdrawnMirrors(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
@@ -1375,6 +1385,7 @@ func TestBusIntegration_HookPreviewTracksEditsAndSuppressesWithdrawnMirrors(t *t
 }
 
 func TestBusIntegration_CrashRestartReplacesLingeringBusdByInstanceID(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix socket crash-restart test")
 	}
@@ -1476,6 +1487,7 @@ func TestBusIntegration_CrashRestartReplacesLingeringBusdByInstanceID(t *testing
 }
 
 func TestBusIntegration_WakeIgnoresPendingInputMirrorsAndSkipsActiveAttempt(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -1582,6 +1594,7 @@ func TestBusIntegration_WakeIgnoresPendingInputMirrorsAndSkipsActiveAttempt(t *t
 }
 
 func TestBusIntegration_HookEvictsOver100WithdrawnMirrorsAndSurfacesRealMessage(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 

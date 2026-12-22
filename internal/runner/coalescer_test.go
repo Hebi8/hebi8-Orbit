@@ -9,6 +9,7 @@ import (
 )
 
 func TestChunkCoalescerDefaultWindowIs60ms(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var flushed []string
 	var flushedAt time.Time

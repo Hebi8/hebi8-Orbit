@@ -14,6 +14,7 @@ import (
 )
 
 func TestMilestoneWakeGateSuppressesSingleReturnButNotFailure(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -121,6 +122,7 @@ func TestMilestoneWakeGateSuppressesSingleReturnButNotFailure(t *testing.T) {
 }
 
 func TestTriggeredMilestoneDoesNotSuppressLaterFollowup(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{
@@ -193,6 +195,7 @@ func TestTriggeredMilestoneDoesNotSuppressLaterFollowup(t *testing.T) {
 }
 
 func TestMilestoneBacklogBeforeArmingAndBusDeferral(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{
@@ -364,6 +367,7 @@ func TestMilestoneBacklogBeforeArmingAndBusDeferral(t *testing.T) {
 }
 
 func TestMilestoneGatesTopLevelDelegation(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	ctx := context.Background()
 
@@ -443,6 +447,7 @@ func TestMilestoneGatesTopLevelDelegation(t *testing.T) {
 }
 
 func TestMilestoneArmedMidReviewDoesNotCaptureEarlierWork(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	ctx := context.Background()
 

@@ -14,6 +14,7 @@ import (
 )
 
 func TestBusBackplaneHubProjections(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := t.Context()
 	presence, err := s.SetWorkspacePresence(ctx, protocol.WorkspacePresenceSleeping, "quiet hours")
@@ -111,6 +112,7 @@ func TestBusBackplaneHubProjections(t *testing.T) {
 }
 
 func TestBusBackplaneAlertWindowAndInbox(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := t.Context()
 	seedTask(t, s, "worker", "proj-a")
@@ -167,6 +169,7 @@ func TestBusBackplaneAlertWindowAndInbox(t *testing.T) {
 }
 
 func TestWebhookMetaMigrationAndEdits(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "orbit.sqlite")
 	open := func() *store.Store {

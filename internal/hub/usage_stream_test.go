@@ -15,6 +15,7 @@ import (
 )
 
 func TestLiveACPUsagePushedOverClientWSWithoutRawFlood(t *testing.T) {
+	t.Parallel()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 	ctx := context.Background()
 
