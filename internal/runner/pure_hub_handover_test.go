@@ -106,8 +106,11 @@ func TestPureHubHandover(t *testing.T) {
 	const key = "ORBIT_TEST_PURE_HANDOVER"
 	mode := os.Getenv(key)
 	if mode == "" {
+		t.Parallel()
 		for _, scenario := range []string{"normal", "relay", "reconnect", "pending"} {
+			scenario := scenario
 			t.Run(scenario, func(t *testing.T) {
+				t.Parallel()
 				cmd := exec.Command(os.Args[0], "-test.run=^TestPureHubHandover$", "-test.timeout=45s")
 				cmd.Env = append(os.Environ(), key+"="+scenario)
 				if out, err := cmd.CombinedOutput(); err != nil {

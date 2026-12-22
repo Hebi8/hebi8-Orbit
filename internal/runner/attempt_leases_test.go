@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,23 +31,7 @@ import (
 
 func buildBusdForRunnerLeaseTest(t *testing.T) string {
 	t.Helper()
-	binName := "h8o-busd"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	outDir, err := os.MkdirTemp("", "h8o3cb*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(outDir) })
-	outPath := filepath.Join(outDir, binName)
-	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/h8o-busd")
-	cmd.Dir = filepath.Join("..", "..", "busd")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build h8o-busd: %v\n%s", err, string(out))
-	}
-	return outPath
+	return cachedBusdBin(t)
 }
 
 type runnerLeaseEnv struct {

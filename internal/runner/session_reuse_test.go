@@ -19,6 +19,7 @@ import (
 // R2: CloseSession closing collides with dispatch + cwd check + config calibration
 // ============================================================================
 func TestCloseVsDispatchCwdAndConfigCalibration(t *testing.T) {
+	t.Parallel()
 	t.Run("CloseSessionClosingSerializesWithDispatchAndReverifiesConfig", func(t *testing.T) {
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()

@@ -152,6 +152,7 @@ func makeSelectOpt(id string, cat acp.SessionConfigOptionCategory, cur string, v
 }
 
 func TestResolveConfigOptionTarget_CrossAdapterMapping(t *testing.T) {
+	t.Parallel()
 	catThought := acp.SessionConfigOptionCategoryThoughtLevel
 	catMode := acp.SessionConfigOptionCategoryMode
 	catModel := acp.SessionConfigOptionCategoryModel
@@ -190,6 +191,7 @@ func TestResolveConfigOptionTarget_CrossAdapterMapping(t *testing.T) {
 }
 
 func TestMultiAdapterRunner_RoutesAndSwitchesAdaptersCleanly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catThought := acp.SessionConfigOptionCategoryThoughtLevel
 	catMode := acp.SessionConfigOptionCategoryMode

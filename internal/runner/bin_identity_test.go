@@ -243,6 +243,7 @@ func (h *hookableStubDriver) Close(ctx context.Context) error {
 }
 
 func TestExecutableFingerprintAndCapCacheInvalidateOnAtomicReplace(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX atomic rename/inode and fake shell ACP test")
 	}
@@ -353,6 +354,7 @@ func TestExecutableFingerprintAndCapCacheInvalidateOnAtomicReplace(t *testing.T)
 }
 
 func TestSyncDriversFromAgentManagerRetiresStandardAndYoloSmoothlyOnAtomicReplace(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX atomic rename/inode and fake shell ACP test")
 	}
@@ -478,6 +480,7 @@ func TestSyncDriversFromAgentManagerRetiresStandardAndYoloSmoothlyOnAtomicReplac
 // P0 #1 regression: a driver retired concurrently AFTER sweepRetiredDrivers snapshots inUse
 // (while actively serving an in-flight attempt) MUST NOT be closed by that sweep.
 func TestSweepRetiredDriversDoesNotCloseNewlyRetiredInFlightDriver(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	drvA := &hookableStubDriver{stubAdapterDriver: &stubAdapterDriver{nextSeq: 0}}
 	drvB := &hookableStubDriver{stubAdapterDriver: &stubAdapterDriver{nextSeq: 10}}
@@ -588,6 +591,7 @@ func TestSweepRetiredDriversDoesNotCloseNewlyRetiredInFlightDriver(t *testing.T)
 // sweepRetiredDrivers' idle-candidate scan and lock re-acquisition, sweepRetiredDrivers
 // MUST NOT call CloseSession on the newly-rebound driver.
 func TestSweepRetiredDriversDoesNotCloseNewlyReboundDriverSession(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	oldDrv := &hookableStubDriver{stubAdapterDriver: &stubAdapterDriver{nextSeq: 0}}
 	newDrv := &hookableStubDriver{stubAdapterDriver: &stubAdapterDriver{nextSeq: 10}}
@@ -662,6 +666,7 @@ func TestSweepRetiredDriversDoesNotCloseNewlyReboundDriverSession(t *testing.T) 
 // (producing not_installed / bin_not_found) and is restored before syncDriversFromAgentManager,
 // healthy standard & YOLO drivers must be preserved (same inode) or rotated cleanly (new inode).
 func TestSyncDriversFromAgentManagerPreservesHealthyDriversOnTransientMissingProbe(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX rename and fake shell ACP test")
 	}
@@ -782,6 +787,7 @@ func TestSyncDriversFromAgentManagerPreservesHealthyDriversOnTransientMissingPro
 }
 
 func TestProactiveRefreshInEnsureDriverStartedAndYoloAndScoped(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX atomic rename/inode and fake shell ACP test")
 	}
@@ -949,6 +955,7 @@ func TestProactiveRefreshInEnsureDriverStartedAndYoloAndScoped(t *testing.T) {
 // P1 #3 regression: transient missing/unstat-able executable (ENOENT) must report ok=false
 // and MUST NOT falsely retire active standard/YOLO drivers or detach live project-scoped sessions.
 func TestTransientStatENOENTDoesNotRetireDriverOrDetachScopedSession(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX rename and fake shell ACP test")
 	}
@@ -1088,6 +1095,7 @@ func TestTransientStatENOENTDoesNotRetireDriverOrDetachScopedSession(t *testing.
 // P1 #4 regression: if the binary is atomically replaced between probeOneForRev (v1) and
 // TestAgent's active session (v2), v1 probe.Commands must NEVER pollute v2's capCache.
 func TestTestAgentDoesNotPolluteV2CapCacheWithV1Commands(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX atomic rename and fake shell ACP test")
 	}
@@ -1157,6 +1165,7 @@ func TestTestAgentDoesNotPolluteV2CapCacheWithV1Commands(t *testing.T) {
 // no managed package version) between probeOneForRev and TestAgent's active driver test,
 // BridgeVersion must be cleared rather than retaining stale v1 version.
 func TestTestAgentClearsStaleV1BridgeVersionWhenV2OmitsAgentInfo(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX atomic rename and fake shell ACP test")
 	}
@@ -1201,6 +1210,7 @@ func TestTestAgentClearsStaleV1BridgeVersionWhenV2OmitsAgentInfo(t *testing.T) {
 }
 
 func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX atomic rename/inode and fake shell ACP test")
 	}

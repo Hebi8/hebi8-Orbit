@@ -47,6 +47,7 @@ func assertProcessReaped(t *testing.T, pid int) {
 }
 
 func TestAgyAcpDriverStartReapsChildWhenInitializeFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("ErrorReplyAndLingeringChildIsKilledAndReaped", func(t *testing.T) {

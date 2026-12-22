@@ -122,6 +122,7 @@ func (a *realPipeAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.
 }
 
 func TestRealACPStreamPermissionWriteBoundary(t *testing.T) {
+	t.Parallel()
 	runCase := func(t *testing.T, failWrite bool) {
 		env := newTestEnv(t)
 

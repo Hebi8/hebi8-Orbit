@@ -58,6 +58,7 @@ func initTestGitRepoAndMirror(t *testing.T) (repoDir, mirrorDir, baseSHA string)
 }
 
 func TestWorktreeAutoDeliver_AfterMidTurnDeliverAndErrorNotClean(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir, mirrorDir, baseSHA := initTestGitRepoAndMirror(t)
 	dataDir := t.TempDir()
@@ -191,6 +192,7 @@ func TestWorktreeAutoDeliver_AfterMidTurnDeliverAndErrorNotClean(t *testing.T) {
 }
 
 func TestAutoDeliverWorktree_TransientNetworkFailureRetainedForRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir, _, baseSHA := initTestGitRepoAndMirror(t)
 	dataDir := t.TempDir()
@@ -287,6 +289,7 @@ func TestAutoDeliverWorktree_TransientNetworkFailureRetainedForRetry(t *testing.
 }
 
 func TestWorktreeAutoDeliver_ShowUntrackedFilesNoAndImmutableHeadTree(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
@@ -396,6 +399,7 @@ func TestWorktreeAutoDeliver_ShowUntrackedFilesNoAndImmutableHeadTree(t *testing
 }
 
 func TestRetryPendingDelivery_PermanentBlobErrorFailsAndReleasesSlot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dataDir := filepath.Join(tmp, "data")
@@ -497,6 +501,7 @@ func TestRetryPendingDelivery_PermanentBlobErrorFailsAndReleasesSlot(t *testing.
 }
 
 func TestAutoDeliverTransientError_NeedsVerificationWaitsForDelivery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
@@ -610,6 +615,7 @@ func TestAutoDeliverTransientError_NeedsVerificationWaitsForDelivery(t *testing.
 }
 
 func TestWorktreeAutoDeliver_MidDeliverThenRevertToBasePublishesFinalSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")

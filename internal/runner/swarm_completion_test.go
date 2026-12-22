@@ -8,6 +8,7 @@ import (
 )
 
 func TestActiveSwarmTrackerLateRawInputAndOutputAfterCompleted(t *testing.T) {
+	t.Parallel()
 	tr := NewActiveSwarmTracker("att_s3")
 
 	// 1. ToolCall arrives as completed WITHOUT rawInput yet

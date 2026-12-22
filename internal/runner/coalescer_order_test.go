@@ -9,6 +9,7 @@ import (
 )
 
 func TestChunkCoalescerDeadlineOrderAndCloseDrain(t *testing.T) {
+	t.Parallel()
 	type emitted struct {
 		kind        protocol.EventKind
 		text        string

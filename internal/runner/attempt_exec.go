@@ -161,7 +161,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 					"errorDetail": "cancelled while waiting for resources",
 				})
 				return
-			case <-time.After(1 * time.Second):
+			case <-time.After(r.cfg.ResourcePollInterval):
 			}
 		}
 		if waited {

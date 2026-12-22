@@ -47,11 +47,7 @@ func TestPrimaryHandoverTwoNodes(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(cfgDir, "hub.yaml"), []byte(fmt.Sprintf("listenAddr: %s\nhubOrigin: %s\ndevOpen: true\n", addr, origin)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(dir, "h8o-hub")
-	cmd := exec.Command("go", "build", "-o", bin, "../../cmd/h8o-hub")
-	if output, e := cmd.CombinedOutput(); e != nil {
-		t.Fatalf("build hub: %v %s", e, output)
-	}
+	bin := cachedHubBin(t)
 	var failStart atomic.Bool
 	failStart.Store(true)
 	launcher := func(gen, pointer string) (func() error, <-chan struct{}, error) {

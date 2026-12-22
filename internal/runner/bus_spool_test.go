@@ -23,6 +23,7 @@ import (
 )
 
 func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 
@@ -271,6 +272,7 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 }
 
 func TestRunner_RetryIdempotencyTargetSpoolDedupAndPromptNotDelivered(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 

@@ -21,6 +21,7 @@ import (
 // B16, B18, S1: Live Swarm Board Forward + Unsupported Adapter + MaxLiveWorkers
 // ============================================================================
 func TestBoardForwardUnsupportedAdapterAndMaxWorkers(t *testing.T) {
+	t.Parallel()
 	t.Run("LiveSwarmBoardMessageForwardedAndAcked", func(t *testing.T) {
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
@@ -150,6 +151,7 @@ func TestBoardForwardUnsupportedAdapterAndMaxWorkers(t *testing.T) {
 }
 
 func TestTwoConcurrentBoardMessagesBothDeliveredAndBoardFinalDeferred(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 	var runRef *runner.Runner

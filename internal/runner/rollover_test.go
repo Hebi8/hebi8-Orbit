@@ -14,6 +14,7 @@ import (
 )
 
 func TestRunnerForceNewProviderSessionAndTemporaryThoughtLevel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 	catEffort := acp.SessionConfigOptionCategoryThoughtLevel
@@ -140,6 +141,7 @@ func TestRunnerForceNewProviderSessionAndTemporaryThoughtLevel(t *testing.T) {
 }
 
 func TestRunnerTemporaryThoughtLevelUnsupportedAdapterAndAgyYoloRollover(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 
@@ -216,6 +218,7 @@ func TestRunnerTemporaryThoughtLevelUnsupportedAdapterAndAgyYoloRollover(t *test
 
 // P0 #1: Real git dirty-worktree continuity test for rollover_renew and fallback followup.
 func TestRunnerPrepareWorktreeDirtyReuseForRolloverRenewAndFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
@@ -409,6 +412,7 @@ func (u *unresumableStubDriver) LoadSession(_ context.Context, _ acp.SessionId, 
 // P1 #6: Warm rollover_seal MUST fail cleanly when the prior providerSessionId cannot be resumed/loaded,
 // and MUST NEVER silently fall back to drv.NewSession on an empty session.
 func TestRunnerWarmSealNeverFallsBackToNewSessionWhenUnresumable(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 	base := &stubAdapterDriver{
@@ -471,6 +475,7 @@ func TestRunnerWarmSealNeverFallsBackToNewSessionWhenUnresumable(t *testing.T) {
 // P1 #8: Hidden internal rollover turns requesting tool permission MUST immediately cancel/abort
 // with AttemptFailed (ROLLOVER_PERMISSION_DENIED) and NEVER emit OutboxFrameApprovalRequest.
 func TestRunnerInternalRolloverPermissionRequestAbortsWithoutApprovalFrame(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 
@@ -562,6 +567,7 @@ func TestRunnerInternalRolloverPermissionRequestAbortsWithoutApprovalFrame(t *te
 // missing BaseSHA would fail ERR_WORKTREE_SHA_MISMATCH, whereas preserving verified baseSha=A allows
 // warm :seal, :renew, fallback followup, and post-renew held followup to reuse the dirty worktree cleanly.
 func TestRunnerPrepareWorktreeSourceBranchAdvancesAToBDuringRollover(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
@@ -715,6 +721,7 @@ func (f *failingLoadStubDriver) LoadSession(_ context.Context, _ acp.SessionId, 
 // R1 #2b: When LoadSession fails and Runner falls back to NewSession, it MUST send
 // FallbackFreshPrompt (the bundled fresh Working View opening) instead of the bare incremental prompt.
 func TestRunnerLoadSessionFallbackUsesFallbackFreshPrompt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	catMode := acp.SessionConfigOptionCategoryMode
 

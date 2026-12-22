@@ -20,6 +20,7 @@ import (
 )
 
 func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 
@@ -162,6 +163,7 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 }
 
 func TestRunner_BusMCPToolsAutoPermissionAndPlanGate(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	tmp := t.TempDir()
@@ -272,6 +274,7 @@ func TestRunner_BusMCPToolsAutoPermissionAndPlanGate(t *testing.T) {
 }
 
 func TestRunner_TokenlessBusHookCheckMatchesCWDAndRejectsAmbiguity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sockDir, err := os.MkdirTemp("", "h8orun*")
 	if err != nil {

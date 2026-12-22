@@ -17,6 +17,7 @@ import (
 )
 
 func TestApplyAndVerifyConfig_LegacyModesAliasEffortAndExplicitErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Uncategorized effort/reasoning_effort IDs MUST match resolveConfigOptionTarget
@@ -115,6 +116,7 @@ func TestApplyAndVerifyConfig_LegacyModesAliasEffortAndExplicitErrors(t *testing
 }
 
 func TestSessionSlot_ProjectEnvChangeRestartsScopedDriver(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		mu      sync.Mutex
@@ -221,6 +223,7 @@ func TestSessionSlot_ProjectEnvChangeRestartsScopedDriver(t *testing.T) {
 }
 
 func TestProbeACPCapabilities_SessionNewFailureReportsErrorNotReady(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake ACP test is POSIX-only")
 	}
@@ -276,6 +279,7 @@ done
 }
 
 func TestBridgeDefaultFullModeStillRequiresHumanApproval(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	permCalled := make(chan struct{}, 1)
 	drv := &stubAdapterDriver{
@@ -377,6 +381,7 @@ func TestBridgeDefaultFullModeStillRequiresHumanApproval(t *testing.T) {
 }
 
 func TestScopedDriverCleanedOnConfigFailureAndRunnerClose(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var mu sync.Mutex
 	var created []*stubAdapterDriver

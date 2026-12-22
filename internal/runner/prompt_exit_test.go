@@ -10,6 +10,7 @@ import (
 )
 
 func TestUnrelatedCommandExitZeroDoesNotClearFailedTest(t *testing.T) {
+	t.Parallel()
 	tr := runner.NewActiveSwarmTracker("att_cmd_scope")
 	tr.ObserveToolCall(&acp.SessionUpdateToolCall{
 		ToolCallId: "tc-test-fail", Name: acp.Ptr("run_command"), Status: acp.ToolCallStatusCompleted,
