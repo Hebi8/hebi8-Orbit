@@ -19,6 +19,7 @@ import type {
   SessionAdapter,
   TaskSummary,
   TaskTimelineResponse,
+  TaskTokenUsageSummary,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
 import { useMachines } from '../hooks/queries';
@@ -51,7 +52,7 @@ import {
   type PermissionIconKind,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
-import { PA_PROJECT_ID, formatTokenCount, isTaskBusy } from '../lib/format';
+import { PA_PROJECT_ID, formatTokenCount, formatTokenUsage, isTaskBusy } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
 import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
@@ -74,6 +75,7 @@ export interface SessionComposerProps {
   openAnnotations?: AnnotationView[];
   runtimeConfig?: Record<string, string>;
   contextUsage?: ContextUsage | null;
+  tokenUsage?: TaskTokenUsageSummary | null;
   commands?: AgentSlashCommand[];
   commandsAdapter?: string;
   indicatorMode?: ComposerIndicatorMode;
@@ -268,6 +270,7 @@ function PermissionModeControl({
 function LodyTelemetryControl({
   indicatorMode,
   contextUsage,
+  tokenUsage,
   agentLabel,
   adapter,
   model,
@@ -276,6 +279,7 @@ function LodyTelemetryControl({
 }: {
   indicatorMode: ComposerIndicatorMode;
   contextUsage?: ContextUsage | null;
+  tokenUsage?: TaskTokenUsageSummary | null;
   agentLabel: string;
   adapter: SessionAdapter | '';
   model: string;
@@ -470,6 +474,73 @@ function LodyTelemetryControl({
                 <i style={{ width: `${!isNewQuota && ctxPct !== null ? ctxPct : 0}%` }} />
               </div>
             </div>
+            {(() => {
+              if (indicatorMode !== 'context' || !tokenUsage) return null;
+              const selfFmt = formatTokenUsage(tokenUsage.self);
+              const childrenFmt = formatTokenUsage(tokenUsage.children);
+              const totalFmt = formatTokenUsage(tokenUsage.total);
+              const childCount = tokenUsage.childCount ?? 0;
+              const coldResets = tokenUsage.coldResetCount ?? 0;
+              if (!selfFmt && !childrenFmt && !totalFmt && coldResets <= 0) return null;
+              const showTreeBreakdown = childCount > 0 || Boolean(childrenFmt);
+              const singleFmt = selfFmt ?? totalFmt;
+              return (
+                <>
+                  <div className="tel-pop-div" />
+                  <div className="tel-pop-sec tel-pop-usage-sec" data-task-token-rollup="">
+                    <div className="tel-pop-hd">
+                      <span>累计消耗</span>
+                      {coldResets > 0 ? (
+                        <span className="tel-pop-val is-warn" data-rollup-cold-resets="">
+                          冷恢复 {coldResets} 次
+                        </span>
+                      ) : showTreeBreakdown ? (
+                        <span className="tel-pop-sub">含 {childCount} 个子会话</span>
+                      ) : null}
+                    </div>
+                    {showTreeBreakdown ? (
+                      <>
+                        <div className="tel-pop-row tel-pop-usage-row" data-rollup-row="self">
+                          <div className="tel-pop-row-top">
+                            <span>本会话</span>
+                            <span className="tel-pop-val" title={selfFmt?.title}>
+                              {selfFmt ? selfFmt.text : '—'}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="tel-pop-row tel-pop-usage-row" data-rollup-row="children">
+                          <div className="tel-pop-row-top">
+                            <span>子会话{childCount > 0 ? ` (${childCount})` : ''}</span>
+                            <span className="tel-pop-val" title={childrenFmt?.title}>
+                              {childrenFmt ? childrenFmt.text : '—'}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="tel-pop-row tel-pop-usage-row" data-rollup-row="total">
+                          <div className="tel-pop-row-top">
+                            <span>合计</span>
+                            <span className="tel-pop-val is-total" title={totalFmt?.title}>
+                              {totalFmt ? totalFmt.text : '—'}
+                            </span>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      singleFmt && (
+                        <div className="tel-pop-row tel-pop-usage-row" data-rollup-row="self">
+                          <div className="tel-pop-row-top">
+                            <span>本会话</span>
+                            <span className="tel-pop-val" title={singleFmt.title}>
+                              {singleFmt.text}
+                            </span>
+                          </div>
+                        </div>
+                      )
+                    )}
+                  </div>
+                </>
+              );
+            })()}
             <div className="tel-pop-div" />
             <div className="tel-pop-sec">
               <div className="tel-pop-hd">
@@ -560,6 +631,7 @@ interface ComposerViewProps {
   onModeChange: (mode: string) => void;
   indicatorMode: ComposerIndicatorMode;
   contextUsage?: ContextUsage | null;
+  tokenUsage?: TaskTokenUsageSummary | null;
   actionSlot: ReactNode;
 }
 
@@ -615,6 +687,7 @@ function ComposerView({
   onModeChange,
   indicatorMode,
   contextUsage,
+  tokenUsage,
   actionSlot,
 }: ComposerViewProps) {
   const resting = useResting();
@@ -803,6 +876,7 @@ function ComposerView({
             <LodyTelemetryControl
               indicatorMode={indicatorMode}
               contextUsage={contextUsage}
+              tokenUsage={tokenUsage}
               agentLabel={effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : ''}
               adapter={effectiveAdapter}
               model={effectiveModel || activeProbe?.defaultModel || ''}
@@ -924,6 +998,7 @@ function SessionComposer({
   openAnnotations = [],
   runtimeConfig,
   contextUsage,
+  tokenUsage,
   commands,
   commandsAdapter,
   indicatorMode = 'context',
@@ -1530,6 +1605,7 @@ function SessionComposer({
       }
       indicatorMode={indicatorMode}
       contextUsage={contextUsage}
+      tokenUsage={tokenUsage}
       actionSlot={renderActionSlot()}
     />
   );

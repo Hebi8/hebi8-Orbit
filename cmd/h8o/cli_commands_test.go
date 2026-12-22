@@ -669,6 +669,42 @@ func TestTasksShowTokenUsage(t *testing.T) {
 				State:            protocol.TaskStateCancelled,
 				PreferredAdapter: protocol.AdapterClaude,
 			},
+			TokenUsage: &protocol.TaskTokenUsageSummary{
+				Self: &protocol.TokenUsage{
+					Input:       18410,
+					CachedRead:  12015,
+					CachedWrite: 518,
+					Output:      1254,
+					Thought:     320,
+				},
+				Children: &protocol.TokenUsage{
+					Input:      6400,
+					CachedRead: 4000,
+					Output:     310,
+				},
+				Total: &protocol.TokenUsage{
+					Input:       24810,
+					CachedRead:  16015,
+					CachedWrite: 518,
+					Output:      1564,
+					Thought:     320,
+				},
+				ChildCount:     1,
+				ColdResetCount: 1,
+			},
+			Children: []protocol.ChildTaskView{
+				{
+					TaskID: "tsk_child_1",
+					Title:  "Subprobe",
+					State:  protocol.TaskStateDone,
+					TokenUsage: &protocol.TokenUsage{
+						Input:      6400,
+						CachedRead: 4000,
+						Output:     310,
+					},
+					ColdResetCount: 1,
+				},
+			},
 			Attempts: []protocol.AttemptView{
 				{
 					AttemptNo:  1,
@@ -679,11 +715,12 @@ func TestTasksShowTokenUsage(t *testing.T) {
 					TokenUsage: nil,
 				},
 				{
-					AttemptNo: 2,
-					AttemptID: "att_full",
-					State:     protocol.AttemptCancelled,
-					MachineID: "hub-node",
-					Adapter:   protocol.AdapterClaude,
+					AttemptNo:          2,
+					AttemptID:          "att_full",
+					State:              protocol.AttemptCancelled,
+					MachineID:          "hub-node",
+					Adapter:            protocol.AdapterClaude,
+					SessionResetReason: protocol.SessionResetResumeFallback,
 					TokenUsage: &protocol.TokenUsage{
 						Input:       18400,
 						CachedRead:  12000,
@@ -737,18 +774,22 @@ func TestTasksShowTokenUsage(t *testing.T) {
 
 	lines := strings.Split(got, "\n")
 	for i, line := range lines {
-		if strings.Contains(line, "att_nil") {
+		if strings.Contains(line, "att_nil") || strings.Contains(line, "att_zero") {
 			if i+1 < len(lines) && strings.Contains(lines[i+1], "tokens:") {
-				t.Fatalf("expected nil tokenUsage to be omitted for att_nil, got %q", lines[i+1])
+				t.Fatalf("expected empty/nil tokenUsage to be omitted for %q, got %q", line, lines[i+1])
 			}
 		}
 	}
 
 	for _, want := range []string{
+		"Tokens:   in 24810 · cache read 16015 / write 518 · out 1564 (320 thought) (cold resets: 1)",
+		"self: in 18410 · cache read 12015 / write 518 · out 1254 (320 thought)",
+		"children (1): in 6400 · cache read 4000 · out 310",
+		"#2 att_full [cancelled] machine=hub-node adapter=claude reset=resume_fallback",
 		"tokens: in 18400 · cache read 12000 / write 500 · out 1250 (320 thought)",
 		"tokens: in 0 · cache write 18 · out 0",
-		"tokens: in 0 · out 0",
 		"tokens: in 10 · cache read 15 · out 4",
+		"- tsk_child_1 [done] Subprobe (cold resets: 1)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q in tasks show output:\n%s", want, got)

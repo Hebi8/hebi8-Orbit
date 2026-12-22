@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, CornerUpLeft } from 'lucide-react';
 import { Md } from '../components/Md';
 import { ReactionBar, useReactionTouchOpen } from '../components/ReactionBar';
-import { hhmm } from '../lib/format';
+import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 
@@ -20,7 +20,15 @@ function toolCounts(steps: ToolStep[]): string {
   }).filter(Boolean).join(' · ');
 }
 
-function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'work' }>; live: boolean }) {
+function ProcessGroup({
+  segment,
+  live,
+  tokenMeta,
+}: {
+  segment: Extract<Segment, { kind: 'work' }>;
+  live: boolean;
+  tokenMeta?: TurnTokenMeta | null;
+}) {
   const [open, setOpen] = useState(false);
   const [openThoughts, setOpenThoughts] = useState<string[]>([]);
   const [openReads, setOpenReads] = useState<string[]>([]);
@@ -46,6 +54,7 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
     : steps.length ? `${steps.length} 步调用` : thoughts.length ? '思考' : '进展';
   const rows = groupReadSteps(segment.items);
   const duration = elapsed((live ? now : segment.endedAt) - segment.startedAt);
+  const showCollapsedAnomaly = Boolean(tokenMeta?.isAnomaly && !open);
   return (
     <div className={`it proc-details ${open ? 'is-open' : ''}`}>
       <button type="button" className="proc-summary" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
@@ -55,10 +64,31 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
             <>
               <span className="proc-status ell">{activeStep ? `运行中 ${activeStep.title}` : '思考中'}</span>
               {steps.length > 0 && <span className="proc-counts">{toolCounts(steps)}</span>}
+              {showCollapsedAnomaly && tokenMeta && (
+                <span
+                  className="proc-reset-meta mono"
+                  data-token-usage=""
+                  title={tokenMeta.title}
+                >
+                  {tokenMeta.text}
+                </span>
+              )}
               <span className="proc-timer">{duration}</span>
             </>
           ) : (
-            <><span>过程 · {summary}</span>{segment.endedAt > segment.startedAt && <span className="proc-timer">{duration}</span>}</>
+            <>
+              <span>过程 · {summary}</span>
+              {showCollapsedAnomaly && tokenMeta && (
+                <span
+                  className="proc-reset-meta mono"
+                  data-token-usage=""
+                  title={tokenMeta.title}
+                >
+                  {tokenMeta.text}
+                </span>
+              )}
+              {segment.endedAt > segment.startedAt && <span className="proc-timer">{duration}</span>}
+            </>
           )}
         </span>
         {live && !open && preview && <span className="proc-preview">{preview}</span>}
@@ -106,6 +136,15 @@ function ProcessGroup({ segment, live }: { segment: Extract<Segment, { kind: 'wo
               </li>;
             })}
           </ul>
+          {tokenMeta && (
+            <div
+              className={`proc-token-meta mono${tokenMeta.isAnomaly ? ' is-anomaly' : ''}`}
+              data-token-usage=""
+              title={tokenMeta.title}
+            >
+              {tokenMeta.text}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -232,6 +271,7 @@ export function Segments({
   displayOnly = false,
   onJumpToAnchor,
   jumpFallbackByEventId,
+  turnTokenMeta,
 }: {
   segs: Segment[];
   live?: boolean;
@@ -243,6 +283,7 @@ export function Segments({
   displayOnly?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
+  turnTokenMeta?: TurnTokenMeta | null;
 }) {
   const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
   const visible = useMemo(() => projectTurnMessages(segs, reply, live, isPA), [segs, reply, live, isPA]);
@@ -251,36 +292,108 @@ export function Segments({
     if (groups.length < 2) return groups[0];
     return { ...groups[0], items: groups.flatMap((s) => s.items), endedAt: groups[groups.length - 1].endedAt };
   }, [visible]);
-  return <>{visible.map((s) => {
-    switch (s.kind) {
-      case 'work': return process.key === s.key && (process.items.length > 0 || live)
-        ? <ProcessGroup key={`${s.key}-${live ? 'live' : 'done'}`} segment={process} live={live && visible.at(-1)?.kind === 'work'} />
-        : null;
-      case 'input': return (
-        <div className="it u" key={s.key} data-input-id={s.input.inputId}>
-          <div className="ub">{s.input.body}</div>
-          <div className="umeta hover-meta">{hhmm(s.input.createdAt)} · 本轮已接收</div>
+  const hasProcess = Boolean(process && (process.items.length > 0 || live));
+  return (
+    <>
+      {!hasProcess && turnTokenMeta?.isAnomaly && (
+        <div
+          className="it turn-token-anomaly mono"
+          data-token-usage=""
+          title={turnTokenMeta.title}
+        >
+          {turnTokenMeta.text}
         </div>
-      );
-      case 'msg': return <MsgSegmentRow key={s.key} segment={s} answer={s === reply}
-        showHeading={!!process || visible.some((part) => part.kind === 'busReply')}
-        taskId={taskId} reactions={reactions} displayOnly={displayOnly} />;
-      case 'busReply': return (
-        <BusReplyRow
-          key={s.key}
-          answer={s === reply}
-          segment={s}
-          taskId={taskId}
-          reactions={reactions}
-          displayOnly={displayOnly}
-          onJumpToAnchor={onJumpToAnchor}
-          fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
-        />
-      );
-      case 'compact': return <div className="it dline faint" key={s.key}>{s.status === 'failed' ? '上下文压缩未完成' : '已压缩上下文'}{usage(s.usedBefore, s.usedAfter)}{s.summary && <span> · {s.summary}</span>}</div>;
-      case 'rollover': return <div className="it dline faint" key={s.key}>已切换新会话节点{s.generation !== undefined ? ` · 第 ${s.generation} 代` : ''}{usage(s.usedBefore, s.usedAfter)}</div>;
-      case 'board': return <div className="it bm" key={s.key} style={{ padding: '4px 0' }}><span className="seq mono">#{s.seq}</span><div style={{ minWidth: 0 }}><span className={`who ${s.author === 'human' || s.author === 'user' ? 'you' : ''}`}>{s.author === 'human' ? '你' : s.author}</span>{s.mention && <span className="men">@{s.mention}</span>}<div className="body2 bm-body"><Md text={s.body} /></div></div></div>;
-      case 'note': return <div className="it dline faint" key={s.key}>{s.text}</div>;
-    }
-  })}</>;
+      )}
+      {visible.map((s) => {
+        switch (s.kind) {
+          case 'work':
+            return process.key === s.key && (process.items.length > 0 || live) ? (
+              <ProcessGroup
+                key={`${s.key}-${live ? 'live' : 'done'}`}
+                segment={process}
+                live={live && visible.at(-1)?.kind === 'work'}
+                tokenMeta={turnTokenMeta}
+              />
+            ) : null;
+          case 'input':
+            return (
+              <div className="it u" key={s.key} data-input-id={s.input.inputId}>
+                <div className="ub">{s.input.body}</div>
+                <div className="umeta hover-meta">{hhmm(s.input.createdAt)} · 本轮已接收</div>
+              </div>
+            );
+          case 'msg':
+            return (
+              <MsgSegmentRow
+                key={s.key}
+                segment={s}
+                answer={s === reply}
+                showHeading={!!process || visible.some((part) => part.kind === 'busReply')}
+                taskId={taskId}
+                reactions={reactions}
+                displayOnly={displayOnly}
+              />
+            );
+          case 'busReply':
+            return (
+              <BusReplyRow
+                key={s.key}
+                answer={s === reply}
+                segment={s}
+                taskId={taskId}
+                reactions={reactions}
+                displayOnly={displayOnly}
+                onJumpToAnchor={onJumpToAnchor}
+                fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
+              />
+            );
+          case 'compact':
+            return (
+              <div className="it dline faint" key={s.key}>
+                {s.status === 'failed' ? '上下文压缩未完成' : '已压缩上下文'}
+                {usage(s.usedBefore, s.usedAfter)}
+                {s.summary && <span> · {s.summary}</span>}
+              </div>
+            );
+          case 'rollover':
+            return (
+              <div className="it dline faint" key={s.key}>
+                已切换新会话节点{s.generation !== undefined ? ` · 第 ${s.generation} 代` : ''}
+                {usage(s.usedBefore, s.usedAfter)}
+              </div>
+            );
+          case 'board':
+            return (
+              <div className="it bm" key={s.key} style={{ padding: '4px 0' }}>
+                <span className="seq mono">#{s.seq}</span>
+                <div style={{ minWidth: 0 }}>
+                  <span className={`who ${s.author === 'human' || s.author === 'user' ? 'you' : ''}`}>
+                    {s.author === 'human' ? '你' : s.author}
+                  </span>
+                  {s.mention && <span className="men">@{s.mention}</span>}
+                  <div className="body2 bm-body">
+                    <Md text={s.body} />
+                  </div>
+                </div>
+              </div>
+            );
+          case 'note':
+            return (
+              <div className="it dline faint" key={s.key}>
+                {s.text}
+              </div>
+            );
+        }
+      })}
+      {!hasProcess && turnTokenMeta && !turnTokenMeta.isAnomaly && (
+        <div
+          className="turn-token-hover umeta hover-meta mono"
+          data-token-usage=""
+          title={turnTokenMeta.title}
+        >
+          <span>{turnTokenMeta.text}</span>
+        </div>
+      )}
+    </>
+  );
 }

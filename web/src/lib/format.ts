@@ -5,6 +5,7 @@ import type {
   ChildTaskView,
   InboxItemView,
   PendingInputSource,
+  SessionResetReason,
   TaskState,
   TaskSummary,
   TokenUsage,
@@ -382,9 +383,8 @@ function nonNegativeInt(n?: number | null): number {
 
 /**
  * Formats per-attempt ACP PromptResponse.Usage into compact display text and exact tooltip breakdown.
- * Matches Go CLI formatting: renders raw `input` (uncached input in pinned ACP adapters), optional cache read/write,
- * and `output` with non-additive `thought` annotation (Codex includes reasoning in `output`).
- * Returns null only when `u` is null/undefined so explicit zero or cachedWrite-only usage still renders.
+ * Matches Go CLI formatting: renders normalized `input`, optional cache read/write, and `output` with
+ * non-additive `thought` annotation. Suppresses empty all-zero objects (`{}`) to avoid `in 0 · out 0` noise.
  */
 export function formatTokenUsage(u?: TokenUsage | null): { text: string; title: string } | null {
   if (!u) return null;
@@ -393,6 +393,9 @@ export function formatTokenUsage(u?: TokenUsage | null): { text: string; title: 
   const cachedRead = nonNegativeInt(u.cachedRead);
   const cachedWrite = nonNegativeInt(u.cachedWrite);
   const thought = nonNegativeInt(u.thought);
+  if (input === 0 && output === 0 && cachedRead === 0 && cachedWrite === 0 && thought === 0) {
+    return null;
+  }
 
   const fmtLine = (fmt: (n: number) => string): string => {
     const parts: string[] = [`in ${fmt(input)}`];
@@ -414,6 +417,70 @@ export function formatTokenUsage(u?: TokenUsage | null): { text: string; title: 
   return {
     text: fmtLine(formatTokenCount),
     title: fmtLine((n) => String(n)),
+  };
+}
+
+export function formatSessionResetReason(reason?: SessionResetReason | null): string | null {
+  switch (reason) {
+    case 'resume_fallback':
+      return '冷恢复';
+    case 'worktree_switched':
+      return '目录切换';
+    case 'cross_adapter':
+      return '跨栈接力';
+    case 'rollover':
+      return '上下文换代';
+    case 'new_session':
+      return '新会话';
+    default:
+      return null;
+  }
+}
+
+export function isUnexpectedSessionReset(reason?: SessionResetReason | null): boolean {
+  return reason === 'resume_fallback' || reason === 'worktree_switched';
+}
+
+export interface TurnTokenMeta {
+  text: string;
+  title: string;
+  usageText: string | null;
+  resetLabel: string | null;
+  isAnomaly: boolean;
+}
+
+export function formatTurnTokenMeta(
+  u?: TokenUsage | null,
+  resetReason?: SessionResetReason | null,
+): TurnTokenMeta | null {
+  const usage = formatTokenUsage(u);
+  const resetLabel = formatSessionResetReason(resetReason);
+  if (!usage && !resetLabel) return null;
+  const isAnomaly = isUnexpectedSessionReset(resetReason);
+  if (usage && resetLabel) {
+    return {
+      text: `${resetLabel} · ${usage.text}`,
+      title: `${resetLabel} (${resetReason}) · ${usage.title}`,
+      usageText: usage.text,
+      resetLabel,
+      isAnomaly,
+    };
+  }
+  if (resetLabel) {
+    return {
+      text: resetLabel,
+      title: `${resetLabel} (${resetReason})`,
+      usageText: null,
+      resetLabel,
+      isAnomaly,
+    };
+  }
+  return {
+    text: usage!.text,
+    title: usage!.title,
+    usageText: usage!.text,
+    resetLabel: null,
+    isAnomaly: false,
   };
 }
 
