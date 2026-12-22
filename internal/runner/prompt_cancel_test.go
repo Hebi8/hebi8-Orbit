@@ -250,7 +250,7 @@ func TestPromptCancelExpiredDrainUnlocksOnReplacementFollowup(t *testing.T) {
 
 	eventually(t, 4*time.Second, func() bool {
 		a2, err := env.st.GetAttemptRecord(t.Context(), fResp.Attempt.AttemptID)
-		if err != nil || a2.State != protocol.AttemptSucceeded {
+		if err != nil || a2.State != protocol.AttemptSucceeded || a2.SessionResetReason != protocol.SessionResetResumeFallback {
 			return false
 		}
 		state, got, _, locked := r.SessionStateSnapshot(a2.WBSessionID)

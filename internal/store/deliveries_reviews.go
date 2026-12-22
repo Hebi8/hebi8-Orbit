@@ -364,7 +364,7 @@ func loadManualImportExisting(ctx context.Context, tx *sql.Tx, taskID, attemptID
 		       part_id, location_id, isolation, folder_changes_json, token_usage_json,
 		       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
 		       state, completion_source, error_code, error_detail,
-		       execution_disposition, late_terminal_state, late_completed_at,
+		       execution_disposition, late_terminal_state, late_completed_at, session_reset_reason,
 		       dispatched_at, runner_received_at, last_renewed_at, pending_outbox_at, reconciled_at,
 		       started_at, finished_at
 		FROM attempts WHERE attempt_id = ?

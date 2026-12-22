@@ -649,8 +649,25 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	var providerSessionID string
 	var sessionCWD string
 	var sessionLastSynced int
+	var sessionResetReason protocol.SessionResetReason
 	if protocol.SessionAdapter(p.Adapter).IsValid() {
+		var prevMachine, prevAdapter, prevWT, prevPart, prevLoc, prevIso string
+		var hadPriorSessionTurn bool
+		if nextAttemptNo > 1 && p.TriggerKind != protocol.TriggerRolloverSeal {
+			qErr := tx.QueryRowContext(ctx, `
+				SELECT a.machine_id, a.adapter, COALESCE(a.worktree_path, ''),
+				       COALESCE(a.part_id, ''), COALESCE(a.location_id, ''), COALESCE(a.isolation, '')
+				FROM attempts a
+				WHERE a.task_id = ?
+				  AND a.trigger_kind NOT IN ('rollover_seal', 'manual_import')
+				  AND a.adapter IN ('agy', 'claude', 'codex')
+				  AND (a.prompt_dispatched = 1 OR a.state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval'))
+				ORDER BY a.attempt_no DESC LIMIT 1
+			`, p.TaskID).Scan(&prevMachine, &prevAdapter, &prevWT, &prevPart, &prevLoc, &prevIso)
+			hadPriorSessionTurn = qErr == nil
+		}
 		reused := false
+		var priorCWDMismatch bool
 		if !p.ForceNewSession {
 			var sid, cwd, rstate string
 			var provSID sql.NullString
@@ -681,6 +698,8 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 					sessionCWD = cwd
 					sessionLastSynced = lastSynced
 					reused = true
+				} else if cwd != "" && p.WorktreePath != "" {
+					priorCWDMismatch = true
 				}
 			}
 		}
@@ -734,6 +753,28 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 				}
 			}
 		}
+		if hadPriorSessionTurn {
+			isRollover := p.TriggerKind == protocol.TriggerRolloverRenew ||
+				int64Field(p.TriggerPayload, "hebi8OpeningGeneration") > 0 ||
+				strings.TrimSpace(stringField(p.TriggerPayload, "rolloverFallbackHeader")) != ""
+			switch {
+			case wasExplicitReset:
+				sessionResetReason = protocol.SessionResetNewSession
+			case isRollover:
+				sessionResetReason = protocol.SessionResetRollover
+			case !reused || strings.TrimSpace(providerSessionID) == "":
+				routeSwitched := (strings.TrimSpace(p.PartID) != "" && prevPart != "" && strings.TrimSpace(p.PartID) != prevPart) ||
+					(strings.TrimSpace(p.LocationID) != "" && prevLoc != "" && strings.TrimSpace(p.LocationID) != prevLoc) ||
+					(p.Isolation != "" && prevIso != "" && string(p.Isolation) != prevIso)
+				if prevMachine != "" && (prevMachine != machineID || prevAdapter != string(p.Adapter)) {
+					sessionResetReason = protocol.SessionResetCrossAdapter
+				} else if priorCWDMismatch || routeSwitched || (p.WorktreePath != "" && prevWT != "" && p.WorktreePath != prevWT) {
+					sessionResetReason = protocol.SessionResetWorktreeSwitched
+				} else {
+					sessionResetReason = protocol.SessionResetResumeFallback
+				}
+			}
+		}
 		wbSessionVal = wbSessionID
 	}
 
@@ -783,13 +824,13 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			wb_session_id, trigger_kind, trigger_payload_json, worktree_path,
 			input_delivery_id, pinned_input_delivery, base_sha, state, lease_token, lease_expires_at,
 			last_acked_outbox, started_at,
-			desired_config_json, required_resources_json, anchor_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'leased', ?, ?, 0, ?, ?, ?, ?)
+			desired_config_json, required_resources_json, anchor_json, session_reset_reason
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'leased', ?, ?, 0, ?, ?, ?, ?, ?)
 	`, attemptID, p.TaskID, p.ProjectID, nextAttemptNo, machineID, string(p.Adapter),
 		partVal, locVal, isoVal,
 		wbSessionVal, string(p.TriggerKind), string(payloadBytes), worktreeVal,
 		inputDlvVal, p.PinInputDelivery, baseSHAVal, leaseToken, leaseExpiresAt, p.Now,
-		string(cfgBytes), string(reqResBytes), anchorVal)
+		string(cfgBytes), string(reqResBytes), anchorVal, string(sessionResetReason))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("%w: %v", ErrConflict, err)
@@ -881,7 +922,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var adapter, trigger, state string
 	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
 	var wbSessID, worktree, inputDlv, baseSHA, outDlv, compSrc, errCode, errDetail sql.NullString
-	var runnerInst, resumeState, targetEnv, deployPhase, execDisp, lateTerm sql.NullString
+	var runnerInst, resumeState, targetEnv, deployPhase, execDisp, lateTerm, resetReason sql.NullString
 	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
@@ -897,7 +938,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.input_delivery_id, a.pinned_input_delivery, a.base_sha, a.output_delivery_id, a.target_env, a.deploy_phase,
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
 		       a.last_acked_outbox, a.prompt_dispatched, a.dispatched_decision_seq, a.runner_instance_id, a.error_code, a.error_detail,
-		       a.execution_disposition, a.late_terminal_state, a.late_completed_at,
+		       a.execution_disposition, a.late_terminal_state, a.late_completed_at, a.session_reset_reason,
 		       a.dispatched_at, a.runner_received_at, a.last_renewed_at, a.pending_outbox_at, a.reconciled_at,
 		       a.started_at, a.finished_at,
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
@@ -915,7 +956,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&inputDlv, &a.PinnedInputDelivery, &baseSHA, &outDlv, &targetEnv, &deployPhase,
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
 		&a.LastAckedOutbox, &promptDispatched, &dispatchedDecisionSeq, &runnerInst, &errCode, &errDetail,
-		&execDisp, &lateTerm, &a.LateCompletedAt,
+		&execDisp, &lateTerm, &a.LateCompletedAt, &resetReason,
 		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
 		&a.StartedAt, &finishedAt,
 		&cancelRequested, &cancelReasonKind, &steerInputID, &hebi8InboxAckJSON,
@@ -1007,6 +1048,9 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	if lateTerm.Valid && lateTerm.String != "" {
 		a.LateTerminalState = protocol.AttemptState(lateTerm.String)
+	}
+	if resetReason.Valid && protocol.SessionResetReason(resetReason.String).IsValid() {
+		a.SessionResetReason = protocol.SessionResetReason(resetReason.String)
 	}
 	if finishedAt.Valid {
 		v := finishedAt.Int64

@@ -365,12 +365,19 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	r.startAttemptLeaseWatchdog(ctx, att)
 
 	// 5. Enter running state and send ACP session/prompt
-	r.setAttemptState(att, protocol.AttemptRunning, map[string]any{
+	runningPayload := map[string]any{
 		"state":             string(protocol.AttemptRunning),
 		"providerSessionId": string(sid),
 		"worktreePath":      worktreePath,
 		"baseSha":           baseSHA,
-	})
+	}
+	att.mu.Lock()
+	resetReason := att.sessionResetReason
+	att.mu.Unlock()
+	if resetReason != "" {
+		runningPayload["sessionResetReason"] = string(resetReason)
+	}
+	r.setAttemptState(att, protocol.AttemptRunning, runningPayload)
 
 	if hasStartupCmds {
 		att.commandsMu.Lock()

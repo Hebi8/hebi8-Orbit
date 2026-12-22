@@ -45,6 +45,9 @@ export type AttemptExecutionDisposition = (typeof AttemptExecutionDispositionVal
 export const ResumeStateValues = ["running", "swarm_monitoring"] as const;
 export type ResumeState = (typeof ResumeStateValues)[number];
 
+export const SessionResetReasonValues = ["resume_fallback", "worktree_switched", "cross_adapter", "rollover", "new_session"] as const;
+export type SessionResetReason = (typeof SessionResetReasonValues)[number];
+
 export const CompletionSourceValues = ["explicit_deliver", "prompt_end_turn", "quiet_timeout", "ssh_verified", "manual_import"] as const;
 export type CompletionSource = (typeof CompletionSourceValues)[number];
 
@@ -779,6 +782,8 @@ export interface ChildTaskView {
   filesChanged?: number;
   insertions?: number;
   deletions?: number;
+  tokenUsage?: TokenUsage | null;
+  coldResetCount?: number;
   version: number;
   readyVersion: number;
   seenReadyVersion?: number;
@@ -793,6 +798,14 @@ export interface TokenUsage {
   cachedRead?: number;
   cachedWrite?: number;
   thought?: number;
+}
+
+export interface TaskTokenUsageSummary {
+  self?: TokenUsage | null;
+  children?: TokenUsage | null;
+  total?: TokenUsage | null;
+  childCount?: number;
+  coldResetCount?: number;
 }
 
 export interface ContextUsage {
@@ -880,6 +893,7 @@ export interface AttemptView {
   outputDeliveryId?: string;
   folderChanges?: FolderChangesSummary | null;
   tokenUsage?: TokenUsage | null;
+  sessionResetReason?: SessionResetReason;
   state: AttemptState;
   completionSource?: CompletionSource | null;
   errorCode?: string;
@@ -1080,6 +1094,7 @@ export interface TaskTimelineResponse {
   task: TaskSummary;
   runtimeConfig?: Record<string, string>;
   contextUsage?: ContextUsage | null;
+  tokenUsage?: TaskTokenUsageSummary | null;
   rollover?: TaskRolloverSummary | null;
   rolloverRuns?: SessionRolloverRunView[];
   reactionEvents?: EventRecord[];

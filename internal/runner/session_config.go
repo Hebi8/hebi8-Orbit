@@ -599,6 +599,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	sessionOpts := slot.sessionOpts
 	sessionModes := slot.sessionModes
 	openedSession := false
+	var resetReason protocol.SessionResetReason
 	// P1 #6: Warm rollover :seal MUST run against the existing live/resumable providerSessionId;
 	// NEVER silently open a brand-new empty ACP session for a warm seal!
 	if d.TriggerKind == protocol.TriggerRolloverSeal && (!canReuse || expectedSID == "") {
@@ -618,6 +619,16 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		sid = resp.SessionId
 		sessionOpts = resp.ConfigOptions
 		sessionModes = resp.Modes
+		if !d.ForceNewProviderSession {
+			switch {
+			case previous != nil || (expectedSID != "" && expectedCWD != "" && filepath.Clean(expectedCWD) != filepath.Clean(worktreePath)):
+				resetReason = protocol.SessionResetWorktreeSwitched
+			case expectedSID != "" && !sameAdapter:
+				resetReason = protocol.SessionResetCrossAdapter
+			case expectedSID != "":
+				resetReason = protocol.SessionResetResumeFallback
+			}
+		}
 		if !d.ForceNewProviderSession && expectedSID != "" && strings.TrimSpace(d.FallbackFreshPrompt) != "" {
 			promptText = d.FallbackFreshPrompt
 		}
@@ -705,6 +716,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 				sid = resp.SessionId
 				sessionOpts = resp.ConfigOptions
 				sessionModes = resp.Modes
+				resetReason = protocol.SessionResetResumeFallback
 				// Cold recovery fallback (ResumeSession/LoadSession -> NewSession):
 				// upgrade the bare incremental prompt to the Hub-bundled fresh Working View opening.
 				if strings.TrimSpace(d.FallbackFreshPrompt) != "" {
@@ -804,6 +816,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	slot.appliedMode = appliedMode
 	att.mu.Lock()
 	att.appliedMode = appliedMode
+	att.sessionResetReason = resetReason
 	att.mu.Unlock()
 
 	if prependContract && strings.TrimSpace(d.SystemPromptAppend) != "" {

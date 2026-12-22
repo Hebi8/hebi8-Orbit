@@ -166,6 +166,54 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		return children, nil
 	}
 
+	childIDs := make([]any, len(children))
+	placeholders := make([]string, len(children))
+	childIdxByID := make(map[string]int, len(children))
+	for i := range children {
+		childIDs[i] = children[i].TaskID
+		placeholders[i] = "?"
+		childIdxByID[children[i].TaskID] = i
+	}
+	uRows, uErr := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT task_id, COALESCE(token_usage_json, ''), COALESCE(session_reset_reason, ''),
+		       CASE WHEN prompt_dispatched = 1
+		              OR state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval')
+		              OR COALESCE(execution_disposition, '') IN ('possibly_executed', 'late_terminal', 'late_completed')
+		            THEN 1 ELSE 0 END
+		FROM attempts
+		WHERE task_id IN (%s)
+		  AND ((token_usage_json IS NOT NULL AND token_usage_json != '') OR session_reset_reason IN ('resume_fallback', 'worktree_switched'))
+	`, strings.Join(placeholders, ",")), childIDs...)
+	if uErr != nil {
+		return nil, uErr
+	}
+	for uRows.Next() {
+		var cid, rawU, resetR string
+		var executed int
+		if err := uRows.Scan(&cid, &rawU, &resetR, &executed); err != nil {
+			uRows.Close()
+			return nil, err
+		}
+		idx, ok := childIdxByID[cid]
+		if !ok {
+			continue
+		}
+		if rawU != "" {
+			var parsed *protocol.TokenUsage
+			if json.Unmarshal([]byte(rawU), &parsed) == nil && parsed != nil {
+				children[idx].TokenUsage = accumulateTokenUsage(children[idx].TokenUsage, parsed)
+			}
+		}
+		if executed == 1 && (resetR == string(protocol.SessionResetResumeFallback) || resetR == string(protocol.SessionResetWorktreeSwitched)) {
+			children[idx].ColdResetCount++
+		}
+	}
+	if err := uRows.Err(); err != nil {
+		uRows.Close()
+		return nil, err
+	}
+	uRows.Close()
+
 	for i := range children {
 		c := &children[i]
 
@@ -1629,6 +1677,7 @@ CREATE TABLE attempts_v7_rebuild (
   execution_disposition TEXT NOT NULL DEFAULT '',
   late_terminal_state TEXT NOT NULL DEFAULT '',
   late_completed_at   INTEGER NOT NULL DEFAULT 0,
+  session_reset_reason TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
   UNIQUE (attempt_id, task_id, project_id)

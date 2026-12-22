@@ -186,15 +186,15 @@ type InboxItemView struct {
 	TaskID           string        `json:"taskId,omitempty"`
 	ReadyVersion     int64         `json:"readyVersion,omitempty"`
 	SeenReadyVersion int64         `json:"seenReadyVersion,omitempty"`
-	Category     InboxCategory `json:"category"`
-	RefID        string        `json:"refId"`
-	Title        string        `json:"title"`
-	Summary      string        `json:"summary"`
-	Priority     int           `json:"priority"`
-	State        InboxState    `json:"state"`
-	CreatedAt    int64         `json:"createdAt"`
-	UpdatedAt    int64         `json:"updatedAt"`
-	ResolvedAt   *int64        `json:"resolvedAt,omitempty"`
+	Category         InboxCategory `json:"category"`
+	RefID            string        `json:"refId"`
+	Title            string        `json:"title"`
+	Summary          string        `json:"summary"`
+	Priority         int           `json:"priority"`
+	State            InboxState    `json:"state"`
+	CreatedAt        int64         `json:"createdAt"`
+	UpdatedAt        int64         `json:"updatedAt"`
+	ResolvedAt       *int64        `json:"resolvedAt,omitempty"`
 }
 
 // BootstrapResponse is captured in a single read-only SQLite transaction.
@@ -339,24 +339,24 @@ type ReferencedTaskMeta struct {
 
 // ChildResultMeta carries structured completion metadata when a child session automatically wakes its parent.
 type ChildResultMeta struct {
-	ChildTaskID    string       `json:"childTaskId"`
-	ChildAttemptID string       `json:"childAttemptId,omitempty"`
-	MsgID          string       `json:"msgId,omitempty"`
-	ChildTitle     string       `json:"childTitle"`
+	ChildTaskID       string       `json:"childTaskId"`
+	ChildAttemptID    string       `json:"childAttemptId,omitempty"`
+	MsgID             string       `json:"msgId,omitempty"`
+	ChildTitle        string       `json:"childTitle"`
 	ChildRole         string       `json:"childRole,omitempty"`
 	ChildProjectID    string       `json:"childProjectId,omitempty"`
 	ChildMachineID    string       `json:"childMachineId,omitempty"`
 	ChildWorktreePath string       `json:"childWorktreePath,omitempty"`
 	ChildState        AttemptState `json:"childState"`
-	Summary        string       `json:"summary,omitempty"`
-	ErrorDetail    string       `json:"errorDetail,omitempty"`
-	DeliveryID     string       `json:"deliveryId,omitempty"`
-	FilesChanged    int          `json:"filesChanged,omitempty"`
-	Insertions      int          `json:"insertions,omitempty"`
-	Deletions       int          `json:"deletions,omitempty"`
-	ReviewGateState string       `json:"reviewGateState,omitempty"`
-	ReviewerTaskID  string       `json:"reviewerTaskId,omitempty"`
-	ReviewRound     int          `json:"reviewRound,omitempty"`
+	Summary           string       `json:"summary,omitempty"`
+	ErrorDetail       string       `json:"errorDetail,omitempty"`
+	DeliveryID        string       `json:"deliveryId,omitempty"`
+	FilesChanged      int          `json:"filesChanged,omitempty"`
+	Insertions        int          `json:"insertions,omitempty"`
+	Deletions         int          `json:"deletions,omitempty"`
+	ReviewGateState   string       `json:"reviewGateState,omitempty"`
+	ReviewerTaskID    string       `json:"reviewerTaskId,omitempty"`
+	ReviewRound       int          `json:"reviewRound,omitempty"`
 }
 
 // ParentTaskRef summarizes a child task's parent session for breadcrumb and navigation UI.
@@ -371,38 +371,40 @@ type ParentTaskRef struct {
 
 // ChildTaskView provides rich live status and delivery stats for a delegated child session.
 type ChildTaskView struct {
-	TaskID               string    `json:"taskId"`
-	ProjectID            string    `json:"projectId"`
-	ProjectName          string    `json:"projectName,omitempty"`
-	ParentTaskID         string    `json:"parentTaskId"`
-	AfterTaskID          string    `json:"afterTaskId,omitempty"`
-	SettlePolicy         string    `json:"settlePolicy,omitempty"`
-	BarrierGroup         string    `json:"barrierGroup,omitempty"`
-	DelegatedByAttemptID string    `json:"delegatedByAttemptId,omitempty"`
-	DelegatedRole        string    `json:"delegatedRole,omitempty"`
-	Title                string    `json:"title"`
-	Goal                 string    `json:"goal"`
-	State                TaskState `json:"state"`
-	PreferredAdapter     Adapter   `json:"preferredAdapter,omitempty"`
-	MachineID            string    `json:"machineId,omitempty"`
-	Model                string    `json:"model,omitempty"`
-	ActiveAttemptID      string    `json:"activeAttemptId,omitempty"`
-	LatestDeliveryID     string    `json:"latestDeliveryId,omitempty"`
-	DeliveryCount        int       `json:"deliveryCount"`
-	AttemptCount         int       `json:"attemptCount"`
-	OpenApprovalCount    int       `json:"openApprovalCount"`
-	CurrentStep          string    `json:"currentStep,omitempty"`
-	LastMessagePreview   string    `json:"lastMessagePreview,omitempty"`
-	ErrorDetail          string    `json:"errorDetail,omitempty"`
-	FilesChanged         int       `json:"filesChanged,omitempty"`
-	Insertions           int       `json:"insertions,omitempty"`
-	Deletions            int       `json:"deletions,omitempty"`
-	Version              int64     `json:"version"`
-	ReadyVersion         int64     `json:"readyVersion"`
-	SeenReadyVersion     int64     `json:"seenReadyVersion,omitempty"`
-	CreatedAt            int64     `json:"createdAt"`
-	UpdatedAt            int64     `json:"updatedAt"`
-	ArchivedAt           *int64    `json:"archivedAt,omitempty"`
+	TaskID               string      `json:"taskId"`
+	ProjectID            string      `json:"projectId"`
+	ProjectName          string      `json:"projectName,omitempty"`
+	ParentTaskID         string      `json:"parentTaskId"`
+	AfterTaskID          string      `json:"afterTaskId,omitempty"`
+	SettlePolicy         string      `json:"settlePolicy,omitempty"`
+	BarrierGroup         string      `json:"barrierGroup,omitempty"`
+	DelegatedByAttemptID string      `json:"delegatedByAttemptId,omitempty"`
+	DelegatedRole        string      `json:"delegatedRole,omitempty"`
+	Title                string      `json:"title"`
+	Goal                 string      `json:"goal"`
+	State                TaskState   `json:"state"`
+	PreferredAdapter     Adapter     `json:"preferredAdapter,omitempty"`
+	MachineID            string      `json:"machineId,omitempty"`
+	Model                string      `json:"model,omitempty"`
+	ActiveAttemptID      string      `json:"activeAttemptId,omitempty"`
+	LatestDeliveryID     string      `json:"latestDeliveryId,omitempty"`
+	DeliveryCount        int         `json:"deliveryCount"`
+	AttemptCount         int         `json:"attemptCount"`
+	OpenApprovalCount    int         `json:"openApprovalCount"`
+	CurrentStep          string      `json:"currentStep,omitempty"`
+	LastMessagePreview   string      `json:"lastMessagePreview,omitempty"`
+	ErrorDetail          string      `json:"errorDetail,omitempty"`
+	FilesChanged         int         `json:"filesChanged,omitempty"`
+	Insertions           int         `json:"insertions,omitempty"`
+	Deletions            int         `json:"deletions,omitempty"`
+	TokenUsage           *TokenUsage `json:"tokenUsage,omitempty"`
+	ColdResetCount       int         `json:"coldResetCount,omitempty"`
+	Version              int64       `json:"version"`
+	ReadyVersion         int64       `json:"readyVersion"`
+	SeenReadyVersion     int64       `json:"seenReadyVersion,omitempty"`
+	CreatedAt            int64       `json:"createdAt"`
+	UpdatedAt            int64       `json:"updatedAt"`
+	ArchivedAt           *int64      `json:"archivedAt,omitempty"`
 }
 
 // TokenUsage summarizes per-attempt token counts reported by ACP PromptResponse.Usage.
@@ -412,6 +414,15 @@ type TokenUsage struct {
 	CachedRead  int64 `json:"cachedRead,omitempty"`
 	CachedWrite int64 `json:"cachedWrite,omitempty"`
 	Thought     int64 `json:"thought,omitempty"`
+}
+
+// TaskTokenUsageSummary aggregates token usage across a task's own attempts and its direct child sessions.
+type TaskTokenUsageSummary struct {
+	Self           *TokenUsage `json:"self,omitempty"`
+	Children       *TokenUsage `json:"children,omitempty"`
+	Total          *TokenUsage `json:"total,omitempty"`
+	ChildCount     int         `json:"childCount,omitempty"`
+	ColdResetCount int         `json:"coldResetCount,omitempty"`
 }
 
 // ContextUsage reports the latest live context window usage emitted by ACP acp.usage events
@@ -425,29 +436,30 @@ type ContextUsage struct {
 
 // AttemptView represents one execution attempt of a task.
 type AttemptView struct {
-	AttemptID           string                `json:"attemptId"`
-	TaskID              string                `json:"taskId"`
-	ProjectID           string                `json:"projectId"`
-	AttemptNo           int                   `json:"attemptNo"`
-	MachineID           string                `json:"machineId"`
-	Adapter             Adapter               `json:"adapter"`
-	PartID              string                `json:"partId,omitempty"`
-	LocationID          string                `json:"locationId,omitempty"`
-	Isolation           LocationIsolation     `json:"isolation,omitempty"`
-	TriggerKind         TriggerKind           `json:"triggerKind"`
-	PromptText          string                `json:"promptText,omitempty"`
-	RefTasks            []ReferencedTaskMeta  `json:"refTasks,omitempty"`
-	ChildResult         *ChildResultMeta      `json:"childResult,omitempty"`
-	ChildResults []ChildResultMeta `json:"childResults,omitempty"`
-	DelegatedFromTaskID string                `json:"delegatedFromTaskId,omitempty"`
-	DelegatedRelation   string                `json:"delegatedRelation,omitempty"`
-	WorktreePath        string                `json:"worktreePath,omitempty"`
-	BaseSHA             string                `json:"baseSha,omitempty"`
-	OutputDeliveryID    string                `json:"outputDeliveryId,omitempty"`
-	FolderChanges       *FolderChangesSummary `json:"folderChanges,omitempty"`
-	TokenUsage          *TokenUsage           `json:"tokenUsage,omitempty"`
-	State               AttemptState          `json:"state"`
-	CompletionSource    *CompletionSource     `json:"completionSource,omitempty"`
+	AttemptID            string                      `json:"attemptId"`
+	TaskID               string                      `json:"taskId"`
+	ProjectID            string                      `json:"projectId"`
+	AttemptNo            int                         `json:"attemptNo"`
+	MachineID            string                      `json:"machineId"`
+	Adapter              Adapter                     `json:"adapter"`
+	PartID               string                      `json:"partId,omitempty"`
+	LocationID           string                      `json:"locationId,omitempty"`
+	Isolation            LocationIsolation           `json:"isolation,omitempty"`
+	TriggerKind          TriggerKind                 `json:"triggerKind"`
+	PromptText           string                      `json:"promptText,omitempty"`
+	RefTasks             []ReferencedTaskMeta        `json:"refTasks,omitempty"`
+	ChildResult          *ChildResultMeta            `json:"childResult,omitempty"`
+	ChildResults         []ChildResultMeta           `json:"childResults,omitempty"`
+	DelegatedFromTaskID  string                      `json:"delegatedFromTaskId,omitempty"`
+	DelegatedRelation    string                      `json:"delegatedRelation,omitempty"`
+	WorktreePath         string                      `json:"worktreePath,omitempty"`
+	BaseSHA              string                      `json:"baseSha,omitempty"`
+	OutputDeliveryID     string                      `json:"outputDeliveryId,omitempty"`
+	FolderChanges        *FolderChangesSummary       `json:"folderChanges,omitempty"`
+	TokenUsage           *TokenUsage                 `json:"tokenUsage,omitempty"`
+	SessionResetReason   SessionResetReason          `json:"sessionResetReason,omitempty"`
+	State                AttemptState                `json:"state"`
+	CompletionSource     *CompletionSource           `json:"completionSource,omitempty"`
 	ErrorCode            string                      `json:"errorCode,omitempty"`
 	ErrorDetail          string                      `json:"errorDetail,omitempty"`
 	ExecutionDisposition AttemptExecutionDisposition `json:"executionDisposition,omitempty"`
@@ -531,6 +543,7 @@ type TaskTimelineResponse struct {
 	Task               TaskSummary              `json:"task"`
 	RuntimeConfig      map[string]string        `json:"runtimeConfig,omitempty"`
 	ContextUsage       *ContextUsage            `json:"contextUsage,omitempty"`
+	TokenUsage         *TaskTokenUsageSummary   `json:"tokenUsage,omitempty"`
 	Rollover           *TaskRolloverSummary     `json:"rollover,omitempty"`
 	RolloverRuns       []SessionRolloverRunView `json:"rolloverRuns,omitempty"`
 	ReactionEvents     []EventRecord            `json:"reactionEvents,omitempty"`
@@ -701,15 +714,15 @@ type GCPauseResponse struct {
 
 // WSServerMessage is the wire frame sent over /ws/client.
 type WSServerMessage struct {
-	Type          WSMessageType         `json:"type"`
-	Events        []EventRecord         `json:"events,omitempty"`
-	Event         *EventRecord          `json:"event,omitempty"`
-	AgentAuth     *AgentAuthSessionView `json:"agentAuth,omitempty"`
-	Updates *FleetUpdateStatusResponse `json:"updates,omitempty"`
-	ReplayHeadSeq int64                 `json:"replayHeadSeq,omitempty"`
-	AttemptIDs    []string              `json:"attemptIds,omitempty"`
-	Seq           int64                 `json:"seq,omitempty"`
-	ServerTime    int64                 `json:"serverTime,omitempty"`
+	Type          WSMessageType              `json:"type"`
+	Events        []EventRecord              `json:"events,omitempty"`
+	Event         *EventRecord               `json:"event,omitempty"`
+	AgentAuth     *AgentAuthSessionView      `json:"agentAuth,omitempty"`
+	Updates       *FleetUpdateStatusResponse `json:"updates,omitempty"`
+	ReplayHeadSeq int64                      `json:"replayHeadSeq,omitempty"`
+	AttemptIDs    []string                   `json:"attemptIds,omitempty"`
+	Seq           int64                      `json:"seq,omitempty"`
+	ServerTime    int64                      `json:"serverTime,omitempty"`
 }
 
 // WSClientMessage is a control frame sent from a client to Hub over /ws/client.
@@ -1571,19 +1584,19 @@ type Hebi8AttemptRange struct {
 
 // Hebi8LineNode is the immutable metadata record for one segment or fold node under <dataDir>/hebi8-line/nodes/.
 type Hebi8LineNode struct {
-	V              int                 `json:"v"`
-	ID             string              `json:"id"`
-	Kind           Hebi8NodeKind       `json:"kind"`
-	Seq            int                 `json:"seq"`
-	CoversFrom     string              `json:"coversFrom"`
-	CoversTo       string              `json:"coversTo"`
-	CoversFromMs   int64               `json:"coversFromMs,omitempty"`
-	CoversToMs     int64               `json:"coversToMs,omitempty"`
-	AttemptRange   *Hebi8AttemptRange  `json:"attemptRange,omitempty"`
-	Covers         []string            `json:"covers,omitempty"`
-	Level          int                 `json:"level"`
-	Title          string              `json:"title"`
-	Tags           []string            `json:"tags,omitempty"`
+	V                 int                 `json:"v"`
+	ID                string              `json:"id"`
+	Kind              Hebi8NodeKind       `json:"kind"`
+	Seq               int                 `json:"seq"`
+	CoversFrom        string              `json:"coversFrom"`
+	CoversTo          string              `json:"coversTo"`
+	CoversFromMs      int64               `json:"coversFromMs,omitempty"`
+	CoversToMs        int64               `json:"coversToMs,omitempty"`
+	AttemptRange      *Hebi8AttemptRange  `json:"attemptRange,omitempty"`
+	Covers            []string            `json:"covers,omitempty"`
+	Level             int                 `json:"level"`
+	Title             string              `json:"title"`
+	Tags              []string            `json:"tags,omitempty"`
 	Adapter           Adapter             `json:"adapter,omitempty"`
 	Model             string              `json:"model,omitempty"`
 	SummaryQuality    Hebi8SummaryQuality `json:"summaryQuality"`
@@ -1592,7 +1605,7 @@ type Hebi8LineNode struct {
 	HumanInputIDs     []string            `json:"humanInputIds,omitempty"`
 	DecisionIDs       []string            `json:"decisionIds,omitempty"`
 	CreatedAt         string              `json:"createdAt"`
-	CreatedAtMs    int64               `json:"createdAtMs,omitempty"`
+	CreatedAtMs       int64               `json:"createdAtMs,omitempty"`
 	// Computed view fields populated by API responses (never written into immutable node JSON).
 	Pinned     bool   `json:"pinned,omitempty"`
 	FoldedInto string `json:"foldedInto,omitempty"`

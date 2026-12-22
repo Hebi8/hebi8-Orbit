@@ -125,6 +125,7 @@ type attemptContext struct {
 	state                    protocol.AttemptState
 	resumeState              protocol.ResumeState
 	providerSessionID        acp.SessionId
+	sessionResetReason       protocol.SessionResetReason
 	appliedMode              string
 	promptReturned           bool
 	promptAdjudicatedClean   bool

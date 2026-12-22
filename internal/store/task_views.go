@@ -221,7 +221,7 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			       part_id, location_id, isolation, folder_changes_json, token_usage_json,
 			       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
 			       state, completion_source, error_code, error_detail,
-			       execution_disposition, late_terminal_state, late_completed_at,
+			       execution_disposition, late_terminal_state, late_completed_at, session_reset_reason,
 			       dispatched_at, runner_received_at, last_renewed_at, pending_outbox_at, reconciled_at,
 			       started_at, finished_at
 			FROM attempts
@@ -416,6 +416,11 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		if len(children) > 0 {
 			resp.Children = children
 		}
+		uSummary, uErr := summarizeTaskTreeTokenUsageTx(ctx, tx, taskID)
+		if uErr != nil {
+			return uErr
+		}
+		resp.TokenUsage = uSummary
 
 		// Parent & sibling context when viewing a delegated child task
 		if resp.Task.ParentTaskID != "" {
@@ -1066,14 +1071,14 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	var a protocol.AttemptView
 	var adapter, trigger, triggerPayloadJSON, state string
 	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
-	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail, execDisp, lateTerm sql.NullString
+	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail, execDisp, lateTerm, resetReason sql.NullString
 	var finishedAt sql.NullInt64
 	if err := scanner.Scan(
 		&a.AttemptID, &a.TaskID, &a.ProjectID, &a.AttemptNo, &a.MachineID, &adapter,
 		&partID, &locationID, &isolation, &folderChangesJSON, &tokenUsageJSON,
 		&trigger, &triggerPayloadJSON, &worktree, &baseSHA, &outDlv,
 		&state, &compSrc, &errCode, &errDetail,
-		&execDisp, &lateTerm, &a.LateCompletedAt,
+		&execDisp, &lateTerm, &a.LateCompletedAt, &resetReason,
 		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
 		&a.StartedAt, &finishedAt,
 	); err != nil {
@@ -1132,6 +1137,9 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	}
 	if lateTerm.Valid && lateTerm.String != "" {
 		a.LateTerminalState = protocol.AttemptState(lateTerm.String)
+	}
+	if resetReason.Valid && protocol.SessionResetReason(resetReason.String).IsValid() {
+		a.SessionResetReason = protocol.SessionResetReason(resetReason.String)
 	}
 	if finishedAt.Valid {
 		v := finishedAt.Int64
@@ -1244,4 +1252,82 @@ func scanEventRecord(scanner interface{ Scan(...any) error }) (protocol.EventRec
 	ev.Payload = map[string]any{}
 	_ = json.Unmarshal([]byte(payloadJSON), &ev.Payload)
 	return ev, nil
+}
+
+func accumulateTokenUsage(dst, src *protocol.TokenUsage) *protocol.TokenUsage {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		cp := *src
+		return &cp
+	}
+	dst.Input += src.Input
+	dst.Output += src.Output
+	dst.CachedRead += src.CachedRead
+	dst.CachedWrite += src.CachedWrite
+	dst.Thought += src.Thought
+	return dst
+}
+
+func summarizeTaskTreeTokenUsageTx(ctx context.Context, tx *sql.Tx, taskID string) (*protocol.TaskTokenUsageSummary, error) {
+	var childCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?`, taskID).Scan(&childCount); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT task_id, COALESCE(token_usage_json, ''), COALESCE(session_reset_reason, ''),
+		       CASE WHEN prompt_dispatched = 1
+		              OR state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval')
+		              OR COALESCE(execution_disposition, '') IN ('possibly_executed', 'late_terminal', 'late_completed')
+		            THEN 1 ELSE 0 END
+		FROM attempts
+		WHERE (task_id = ? OR task_id IN (SELECT task_id FROM tasks WHERE parent_task_id = ?))
+		  AND ((token_usage_json IS NOT NULL AND token_usage_json != '') OR session_reset_reason IN ('resume_fallback', 'worktree_switched'))
+	`, taskID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	var selfUsage, childUsage *protocol.TokenUsage
+	coldResets := 0
+	for rows.Next() {
+		var tid, rawU, resetR string
+		var executed int
+		if err := rows.Scan(&tid, &rawU, &resetR, &executed); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if rawU != "" {
+			var parsed *protocol.TokenUsage
+			if json.Unmarshal([]byte(rawU), &parsed) == nil && parsed != nil {
+				if tid == taskID {
+					selfUsage = accumulateTokenUsage(selfUsage, parsed)
+				} else {
+					childUsage = accumulateTokenUsage(childUsage, parsed)
+				}
+			}
+		}
+		if executed == 1 && (resetR == string(protocol.SessionResetResumeFallback) || resetR == string(protocol.SessionResetWorktreeSwitched)) {
+			coldResets++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if selfUsage == nil && childUsage == nil && coldResets == 0 {
+		return nil, nil
+	}
+	var totalUsage *protocol.TokenUsage
+	totalUsage = accumulateTokenUsage(totalUsage, selfUsage)
+	totalUsage = accumulateTokenUsage(totalUsage, childUsage)
+	return &protocol.TaskTokenUsageSummary{
+		Self:           selfUsage,
+		Children:       childUsage,
+		Total:          totalUsage,
+		ChildCount:     childCount,
+		ColdResetCount: coldResets,
+	}, nil
 }

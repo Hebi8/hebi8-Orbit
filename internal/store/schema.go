@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   error_code          TEXT,
   error_detail        TEXT,
   token_usage_json    TEXT,
+  session_reset_reason TEXT NOT NULL DEFAULT '',
   started_at          INTEGER NOT NULL,
   finished_at         INTEGER,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),

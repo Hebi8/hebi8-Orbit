@@ -192,6 +192,23 @@ func (s *Store) IngestOutboxBatch(
 	return res, err
 }
 
+func taskHasPriorDispatchedSessionTurnTx(ctx context.Context, tx *sql.Tx, taskID string, beforeAttemptNo int) bool {
+	if beforeAttemptNo <= 1 {
+		return false
+	}
+	var exists int
+	err := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM attempts
+		WHERE task_id = ?
+		  AND attempt_no < ?
+		  AND trigger_kind NOT IN ('rollover_seal', 'manual_import')
+		  AND adapter IN ('agy', 'claude', 'codex')
+		  AND (prompt_dispatched = 1 OR state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval'))
+		LIMIT 1
+	`, taskID, beforeAttemptNo).Scan(&exists)
+	return err == nil
+}
+
 func applyLateHistoryItemTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -375,6 +392,16 @@ func applyLateHistoryItemTx(
 
 	case protocol.OutboxFrameState:
 		lateState := protocol.AttemptState(stringField(item.Payload, "state"))
+		lateReset := protocol.SessionResetReason(stringField(item.Payload, "sessionResetReason"))
+		if lateReset.IsValid() && taskHasPriorDispatchedSessionTurnTx(ctx, tx, att.TaskID, att.AttemptNo) {
+			if _, rErr := tx.ExecContext(ctx, `
+				UPDATE attempts
+				SET session_reset_reason = CASE WHEN session_reset_reason = '' THEN ? ELSE session_reset_reason END
+				WHERE attempt_id = ?
+			`, string(lateReset), att.AttemptID); rErr != nil {
+				return rErr
+			}
+		}
 		var usageJSON string
 		if raw := item.Payload["tokenUsage"]; raw != nil {
 			delete(payload, "tokenUsage")
@@ -841,6 +868,10 @@ func applyStateFrameTx(
 	waitingReason := stringField(item.Payload, "waitingReason")
 	resumeState := stringField(item.Payload, "resumeState")
 	sessionLocked := boolField(item.Payload, "sessionLocked")
+	resetReason := protocol.SessionResetReason(stringField(item.Payload, "sessionResetReason"))
+	if !resetReason.IsValid() || (resetReason != "" && !taskHasPriorDispatchedSessionTurnTx(ctx, tx, att.TaskID, att.AttemptNo)) {
+		resetReason = ""
+	}
 	unresolvedRejected := int64Field(item.Payload, "unresolvedRejectedToolCount")
 	recvAt := int64Field(item.Payload, "runnerReceivedAt")
 	execDisp := protocol.AttemptExecutionDisposition(stringField(item.Payload, "executionDisposition"))
@@ -1081,9 +1112,10 @@ func applyStateFrameTx(
 		    folder_changes_json = COALESCE(?, folder_changes_json),
 		    finished_at = COALESCE(?, finished_at),
 		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END,
-		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END
+		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END,
+		    session_reset_reason = CASE WHEN ? != '' THEN ? ELSE session_reset_reason END
 		WHERE attempt_id = ?
-	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, resetSettlement, clearHebi8InboxAck, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, resetSettlement, clearHebi8InboxAck, string(resetReason), string(resetReason), att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState
