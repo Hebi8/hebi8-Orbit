@@ -13,6 +13,7 @@ import (
 )
 
 func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -276,6 +277,7 @@ func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
 }
 
 func TestResumeGoalAcrossSessionReset(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{

@@ -10,6 +10,7 @@ import (
 )
 
 func TestProjectWorktreePreference_ValidateBeforePersistAndProjectWide(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -97,6 +98,7 @@ func TestProjectWorktreePreference_ValidateBeforePersistAndProjectWide(t *testin
 }
 
 func TestIdempotentCreateTaskDoesNotRollbackWorktreePrefAndNewLocationInherits(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -180,6 +182,7 @@ func TestIdempotentCreateTaskDoesNotRollbackWorktreePrefAndNewLocationInherits(t
 }
 
 func TestYAMLSyncNewAnchorInheritsProjectWorktreePreference(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")

@@ -13,6 +13,7 @@ import (
 )
 
 func TestBootstrapReturnsDefaultWorkspaceName(t *testing.T) {
+	t.Parallel()
 	_, _, ts := setupProjectHub(t, t.TempDir())
 	resp, raw := doHubJSON(t, ts, http.MethodGet, "/api/bootstrap", nil, nil)
 	var boot protocol.BootstrapResponse
@@ -43,6 +44,7 @@ func getWorkspaceTimeline(t *testing.T, ts *httptest.Server, taskID, query strin
 }
 
 func TestTimelineRetainsTaskRuntimeConfig(t *testing.T) {
+	t.Parallel()
 	_, _, ts := setupProjectHub(t, t.TempDir())
 	task := createWorkspaceTask(t, ts, map[string]string{"model": "opus-4.6", "thought_level": "high", "mode": "auto"})
 	tl := getWorkspaceTimeline(t, ts, task.Task.TaskID, "")
@@ -109,6 +111,7 @@ func mixedWorkspaceDelivery(t *testing.T) (*httptest.Server, string) {
 }
 
 func TestGlobalArtifactsIncludeDocumentsAndRyugiButExcludeInlineImages(t *testing.T) {
+	t.Parallel()
 	ts, _ := mixedWorkspaceDelivery(t)
 	resp, raw := doHubJSON(t, ts, http.MethodGet, "/api/artifacts", nil, nil)
 	var arts protocol.ListArtifactsResponse
@@ -126,6 +129,7 @@ func TestGlobalArtifactsIncludeDocumentsAndRyugiButExcludeInlineImages(t *testin
 }
 
 func TestDeletingOpenAnnotationReturnsNotFoundOnSecondDelete(t *testing.T) {
+	t.Parallel()
 	ts, deliveryID := mixedWorkspaceDelivery(t)
 	resp, raw := doHubJSON(t, ts, http.MethodPost, "/api/deliveries/"+deliveryID+"/annotations", protocol.CreateAnnotationRequest{
 		Source: protocol.AnnotationSourceDiffDrawer,
@@ -145,6 +149,7 @@ func TestDeletingOpenAnnotationReturnsNotFoundOnSecondDelete(t *testing.T) {
 }
 
 func TestGetTaskTimelineHTTP_InlineRecentRawOptInOnly(t *testing.T) {
+	t.Parallel()
 	_, st, ts := setupProjectHub(t, t.TempDir())
 	ctx := t.Context()
 	created := createWorkspaceTask(t, ts, nil)

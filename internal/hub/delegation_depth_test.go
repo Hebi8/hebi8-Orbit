@@ -11,6 +11,7 @@ import (
 )
 
 func TestLegacyMultiLevelAuthStrictOneHopAndDelegationProjection(t *testing.T) {
+	t.Parallel()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	ctx := context.Background()
 	runnerHeaders := map[string]string{

@@ -12,6 +12,7 @@ import (
 )
 
 func TestArchivedTasksServerFilterSortAndFullCounts(t *testing.T) {
+	t.Parallel()
 	_, st, ts, _ := setupSubsessionHub(t)
 	ctx := context.Background()
 

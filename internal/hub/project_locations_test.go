@@ -48,6 +48,7 @@ func initTestGitRepo(t *testing.T, dir, originURL string) {
 }
 
 func TestPatchLocationRepoIdentitySyncAndConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	workRoot := filepath.Join(tmp, "work")

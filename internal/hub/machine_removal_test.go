@@ -19,6 +19,7 @@ import (
 )
 
 func TestHub_DeleteYAMLAndSSHMachinesTombstoneAndOfflinePatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")

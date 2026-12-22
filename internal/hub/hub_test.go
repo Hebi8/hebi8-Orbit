@@ -121,6 +121,7 @@ projects:
 }
 
 func TestAuthAndCrossOriginDefense(t *testing.T) {
+	t.Parallel()
 	srv, st, _, _ := setupTestHub(t, nil, &fakeRyugiRunner{})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -320,6 +321,7 @@ func TestAuthAndCrossOriginDefense(t *testing.T) {
 }
 
 func TestBlobsStreamingSHA256AndAnnotationsIdempotency(t *testing.T) {
+	t.Parallel()
 	srv, _, _, dataDir := setupTestHub(t, func(c *protocol.HubConfig) {
 		c.DevOpen = true
 	}, &fakeRyugiRunner{})
@@ -666,6 +668,7 @@ func TestBlobsStreamingSHA256AndAnnotationsIdempotency(t *testing.T) {
 }
 
 func TestRyugiBridge_URLRewritePaginationCommitBeforeAckAndStateHashDedup(t *testing.T) {
+	t.Parallel()
 	// 1. Verify origin rewrite preserves path + query + key + fragment
 	rewritten := hub.RewriteRyugiURL("http://localhost:27319/document/AbCdEfGhIjKlMnOpQrSt1?key=secret123&view=split#p1", "https://orbit.example.ts.net:8443")
 	expected := "https://orbit.example.ts.net:8443/document/AbCdEfGhIjKlMnOpQrSt1?key=secret123&view=split#p1"
@@ -824,6 +827,7 @@ func TestRyugiBridge_URLRewritePaginationCommitBeforeAckAndStateHashDedup(t *tes
 }
 
 func TestRyugiBridge_NoAckWhenSQLiteCommitFails(t *testing.T) {
+	t.Parallel()
 	ackCalled := false
 	fake := &fakeRyugiRunner{
 		handler: func(args []string) ([]byte, error) {
@@ -917,6 +921,7 @@ func TestRyugiBridge_NoAckWhenSQLiteCommitFails(t *testing.T) {
 // - A -> B -> A ask transition emits 3 distinct annotations (v1, v2, v3)
 // - GC pause blocks manual Ryugi sync with ErrSyncPaused (409)
 func TestRyugiBridge_MultiPageReceiptsMalformedNoAckChangesErrorAndABATransition(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	ackedReceipts := []string{}
 	mode := "two_pages_aba"
@@ -1088,6 +1093,7 @@ func TestRyugiBridge_MultiPageReceiptsMalformedNoAckChangesErrorAndABATransition
 
 // Blocking #4: Verify >1000 event paginated WS replay AND burst live tailing with ZERO dropped/skipped events
 func TestWebSocket_PaginatedReplayOver1000AndLiveBurstNoDrops(t *testing.T) {
+	t.Parallel()
 	srv, st, _, _ := setupTestHub(t, func(c *protocol.HubConfig) { c.DevOpen = true }, &fakeRyugiRunner{})
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
@@ -1197,6 +1203,7 @@ func TestWebSocket_PaginatedReplayOver1000AndLiveBurstNoDrops(t *testing.T) {
 // - Human message missing stable msg.ID fails fast and never acks
 // - gc-pause drains in-flight SyncBinding before returning 200 OK
 func TestRyugiBridge_StartupCalibrationReadyReplayMissingMsgIDAndGCPauseDrain(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	startCount := 0
 	ackCount := 0
@@ -1403,6 +1410,7 @@ func TestRyugiBridge_StartupCalibrationReadyReplayMissingMsgIDAndGCPauseDrain(t 
 }
 
 func TestHubDeliveryCheckpointUndoAndLockHTTP(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, cfgDir, _ := setupTestHub(t, func(c *protocol.HubConfig) {
 		c.DevOpen = true

@@ -500,6 +500,7 @@ func TestChildReceiptsCoalesceAndSurviveRestartAndStop(t *testing.T) {
 }
 
 func TestStoppedParentRetainsBarrierAndImmutableBatchKey(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 

@@ -16,6 +16,7 @@ import (
 // pending_queue_drain=1, pending_steer_input_id!=”) neither RecoverPendingOrchestration nor
 // CancelDownstreamPipelineTasks falsely cancels downstream queued task B.
 func TestSteerWindowDoesNotCascadeCancelDownstream(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -127,6 +128,7 @@ func TestSteerWindowDoesNotCascadeCancelDownstream(t *testing.T) {
 // archiving an unstarted queued pipeline task B atomically sets B.state='cancelled', so a later
 // Unarchive of B cannot leave a zombie queued task blocking the parent's Fan-in Barrier.
 func TestArchiveUnarchiveUnstartedQueuedPipelineChildDoesNotWedgeBarrier(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

@@ -19,6 +19,7 @@ import (
 // B gets its OWN durable child_parent_notifications row that survives parent needs_verification
 // and delivers cleanly once parent is verified.
 func TestFanoutSingleBranchStartupFailureDurableNotif(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -148,6 +149,7 @@ func TestFanoutSingleBranchStartupFailureDurableNotif(t *testing.T) {
 // to spawn:<projectId> persists the full untruncated payload to <DataDir>/blobs/<aa>/<bb>/<sha256>
 // + delivery_blobs and includes a readable file path & /api/blobs/<sha256> pointer in the <=64 KiB Goal.
 func TestOversizedSpawnPayloadZeroSilentTailLoss(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

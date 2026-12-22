@@ -11,6 +11,7 @@ import (
 )
 
 func TestCheckpointWithdrawAndDismissedCompleteHTTP(t *testing.T) {
+	t.Parallel()
 	_, st, ts, _ := setupSubsessionHub(t)
 	ctx := context.Background()
 

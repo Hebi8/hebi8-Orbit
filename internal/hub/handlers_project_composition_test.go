@@ -24,6 +24,7 @@ import (
 )
 
 func TestProjectCompositionSettingsSuggestionsAndFolderPromotion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "cfg")
@@ -300,6 +301,7 @@ machines:
 }
 
 func TestProjectPartPatchEmptyPartAndWorkerAllowedDirectories(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "cfg")

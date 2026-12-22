@@ -46,6 +46,7 @@ func pairTestRunner(t *testing.T, ts *httptest.Server, devHdrs map[string]string
 }
 
 func TestVirtualProjectAutoPicksReadyReportedAdapter(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",

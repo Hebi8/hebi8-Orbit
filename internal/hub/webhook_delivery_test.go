@@ -43,6 +43,7 @@ func postRawWebhook(t *testing.T, baseURL, source string, body []byte, headers m
 }
 
 func TestSpawnMailboxMultiConditionWakeGateAndHMACWebhooks(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

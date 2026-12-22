@@ -20,6 +20,7 @@ import (
 )
 
 func TestProjectWorktreePreferenceAndPAConversationReferences(t *testing.T) {
+	t.Parallel()
 	srv, st, cfgDir, _ := setupTestHub(t, func(c *protocol.HubConfig) {
 		c.DevToken = "test-dev-token"
 	}, &fakeRyugiRunner{})

@@ -11,6 +11,7 @@ import (
 )
 
 func TestInboxAndTranscriptUseSameAnswerAsTimeline(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	for _, explicit := range []bool{false, true} {
 		title := "Plain answer"

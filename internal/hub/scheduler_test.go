@@ -8,6 +8,7 @@ import (
 )
 
 func TestSystemPromptKeepsAttemptAfterProjectInstructions(t *testing.T) {
+	t.Parallel()
 	for _, project := range []string{protocol.PAProjectID, protocol.ScratchProjectID, "demo-app", "folder"} {
 		t.Run(project, func(t *testing.T) {
 			prompt := func(id string) string {

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -23,18 +22,13 @@ import (
 // Exercise the independent daemon over its actual transport. Stop only the Hub claim
 // loop so that tests own the leases and can compare stable snapshots over HTTP.
 func TestBusAdminRealDaemon(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("", "w2a-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	bin := filepath.Join(dir, "h8o-busd.exe")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/h8o-busd")
-	cmd.Dir = filepath.Join("..", "..", "busd")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build busd: %s (%v)", output, err)
-	}
+	bin := BuildSharedBusdBinaryForTest(t)
 	for name, config := range map[string]string{
 		"machines.yaml": `schemaVersion: 1
 machines:

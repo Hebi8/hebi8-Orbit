@@ -191,6 +191,7 @@ projects:
 }
 
 func TestSubsession_HubAPIAndRunnerDelegateScopeGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 
@@ -438,6 +439,7 @@ func TestSubsession_HubAPIAndRunnerDelegateScopeGuards(t *testing.T) {
 }
 
 func TestSubsession_AutoWakeupParentOnChildFinishAndGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 
@@ -719,7 +721,19 @@ func TestSubsession_AutoWakeupParentOnChildFinishAndGuards(t *testing.T) {
 		},
 	})
 
-	time.Sleep(150 * time.Millisecond)
+	notifDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var archStatus, cancelStatus string
+		errA := st.ReadDB().QueryRowContext(ctx, `SELECT status FROM child_parent_notifications WHERE child_attempt_id = ?`, archChild.Attempt.AttemptID).Scan(&archStatus)
+		errC := st.ReadDB().QueryRowContext(ctx, `SELECT status FROM child_parent_notifications WHERE child_attempt_id = ?`, cancelChild.Attempt.AttemptID).Scan(&cancelStatus)
+		if errA == nil && errC == nil && archStatus != "pending" && cancelStatus != "pending" {
+			break
+		}
+		if time.Now().After(notifDeadline) {
+			t.Fatalf("timed out waiting for child notifications to settle: arch=(%q,%v) cancel=(%q,%v)", archStatus, errA, cancelStatus, errC)
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
 	archTL, err := st.GetTaskTimeline(ctx, archParent.Task.TaskID, 0, false)
 	if err != nil {
 		t.Fatal(err)
@@ -737,8 +751,9 @@ func TestSubsession_AutoWakeupParentOnChildFinishAndGuards(t *testing.T) {
 
 	// Verify SystemPromptAppend includes delegation guidance and child context on dispatched frames
 	var sawChildPrompt, sawParentPrompt bool
-	drainTimer := time.After(200 * time.Millisecond)
-	for {
+	drainTimer := time.NewTimer(5 * time.Second)
+	defer drainTimer.Stop()
+	for !sawChildPrompt || !sawParentPrompt {
 		select {
 		case df := <-dispatches:
 			if df.TaskID == c1.Task.TaskID {
@@ -755,7 +770,7 @@ func TestSubsession_AutoWakeupParentOnChildFinishAndGuards(t *testing.T) {
 					sawParentPrompt = true
 				}
 			}
-		case <-drainTimer:
+		case <-drainTimer.C:
 			goto donePromptCheck
 		}
 	}
@@ -766,6 +781,7 @@ donePromptCheck:
 }
 
 func TestSubsession_CrossMachineDelegateDeniedAndDurableNotificationRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
@@ -1170,6 +1186,7 @@ func TestSubsession_NoHeadOfLineStarvationAcross65Notifications(t *testing.T) {
 }
 
 func TestSubsession_CrossParentIdempotency409AndForkNoDeploy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 
@@ -1232,6 +1249,7 @@ func TestSubsession_CrossParentIdempotency409AndForkNoDeploy(t *testing.T) {
 }
 
 func TestSubsession_ExpiredParentLeaseDeniedAcrossAllDelegateEndpoints(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 
@@ -1301,6 +1319,7 @@ func TestSubsession_ExpiredParentLeaseDeniedAcrossAllDelegateEndpoints(t *testin
 }
 
 func TestSubsession_Hebi8ExcludesChildResultFromRecentUserPrompts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 
@@ -1431,6 +1450,7 @@ func TestSubsession_Hebi8ExcludesChildResultFromRecentUserPrompts(t *testing.T) 
 }
 
 func TestSubsession_SingleLayerPANoSubsessionsAndSiblingCollaboration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 

@@ -6,9 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,22 +18,11 @@ import (
 
 func buildBusdBinaryForInternalTest(t *testing.T) string {
 	t.Helper()
-	name := "h8o-busd"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	outPath := filepath.Join(t.TempDir(), name)
-	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/h8o-busd")
-	cmd.Dir = filepath.Join("..", "..", "busd")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("build h8o-busd: %v\n%s", err, string(out))
-	}
-	return outPath
+	return BuildSharedBusdBinaryForTest(t)
 }
 
 func TestDLQAlertAndMultiMessageClaimCheckCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	busBin := buildBusdBinaryForInternalTest(t)
 
@@ -250,6 +237,7 @@ projects:
 }
 
 func TestOverflowBudgetPreservesUnshown(t *testing.T) {
+	t.Parallel()
 	b := newBusBridge(nil, BusBridgeConfig{})
 
 	// Construct 100 messages (~270 runes each => even compacted Claim Checks exceed 8000 runes) + 2 feed items.

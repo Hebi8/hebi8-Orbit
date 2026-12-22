@@ -6,12 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,6 +33,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	fixtureRoot = dir
+	hub.SetSharedTestFixtureRootForTest(dir)
 	// Never sample the developer's local subject data from an integration test.
 	os.Setenv("H8S_BIN", filepath.Join(dir, "no-h8s"))
 	os.Setenv("H8S_HOME", dir)
@@ -44,24 +43,9 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-var sharedBusd = sync.OnceValues(func() (string, error) {
-	path := filepath.Join(fixtureRoot, testBusBinaryName())
-	cmd := exec.Command("go", "build", "-o", path, "./cmd/h8o-busd")
-	cmd.Dir = filepath.Join("..", "..", "busd")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("build test busd: %w: %s", err, out)
-	}
-	return path, nil
-})
-
 func buildRealBusdBinary(t *testing.T) string {
 	t.Helper()
-	path, err := sharedBusd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return hub.BuildSharedBusdBinaryForTest(t)
 }
 
 func shortTestDir(t *testing.T, prefix string) string {
@@ -295,7 +279,7 @@ func (e *busHubTestEnv) finishAttempt(t *testing.T, df protocol.AttemptDispatchF
 			},
 		},
 	})
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		att, err := e.st.GetAttemptRecord(ctx, df.AttemptID)
 		if err == nil && att.State == finalState {
@@ -359,7 +343,7 @@ func finishAttemptWithReply(t *testing.T, env *busHubTestEnv, df protocol.Attemp
 		LeaseToken: df.LeaseToken,
 		Items:      items,
 	})
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		att, err := env.st.GetAttemptRecord(ctx, df.AttemptID)
 		if err == nil && att.State == finalState {

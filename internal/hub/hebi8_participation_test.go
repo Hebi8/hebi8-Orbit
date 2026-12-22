@@ -24,6 +24,7 @@ import (
 //     so concurrent H+1 events are preserved for next turn while already-read items clear to 0).
 //   - REST GET /api/hebi8/inbox, POST /api/hebi8/inbox/ack, and archive/unarchive active sync work cleanly.
 func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -388,6 +389,7 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 //   - Folded/omitted items remain unread for h8o hebi8 inbox and the next human Hebi8 turn.
 //   - A human Hebi8 attempt failing BEFORE entering running clears hebi8_inbox_ack_json WITHOUT acking.
 func TestHebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -651,6 +653,7 @@ func TestHebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t *testing.T) {
 //     (updatedTopLevelTaskCount) OR ListHebi8Inbox (strict single source of truth).
 //   - Startup one-time backfill enrolls legacy human-created top-level tasks while excluding bus:spawn:* tasks.
 func TestParticipationEntriesAndSingleSourceActivitySummary(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()

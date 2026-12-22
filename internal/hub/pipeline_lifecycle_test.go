@@ -13,6 +13,7 @@ import (
 )
 
 func TestQueuedPipelineFollowupCancelArchiveDeleteAndFastPath(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -217,6 +218,7 @@ func TestQueuedPipelineFollowupCancelArchiveDeleteAndFastPath(t *testing.T) {
 }
 
 func TestCrossProjectPipelineCheckpointIsolation(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
@@ -332,6 +334,7 @@ func seedPipelineDelivery(t *testing.T, env *busHubTestEnv) string {
 }
 
 func TestPipelineQueuedChildKeepsExplicitDelivery(t *testing.T) {
+	t.Parallel()
 	env, col, parent, predecessor := setupParentAndChild(t)
 	target := seedPipelineDelivery(t, env)
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
@@ -350,6 +353,7 @@ func TestPipelineQueuedChildKeepsExplicitDelivery(t *testing.T) {
 }
 
 func TestPipelineRejectsMissingAndForeignInputDelivery(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 	foreign := seedPipelineDelivery(t, env)
 	for _, id := range []string{"dlv_missing", foreign} {

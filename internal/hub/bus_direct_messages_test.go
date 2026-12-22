@@ -12,6 +12,7 @@ import (
 )
 
 func TestDirectMessageNullMetadataAndChildCompletion(t *testing.T) {
+	t.Parallel()
 	env, col, parent, child := setupParentAndChild(t)
 	// Explicit meta: null in bus-say MUST NOT panic in mergeAuthoritativeBusMeta.
 	code, raw := env.doRunnerDelegate(t, "bus-say", map[string]any{
@@ -40,6 +41,7 @@ func TestDirectMessageNullMetadataAndChildCompletion(t *testing.T) {
 }
 
 func TestClaimCheckReadDoesNotRepeatHopOrWake(t *testing.T) {
+	t.Parallel()
 	env, _, parent, child := setupParentAndChild(t)
 	ctx := context.Background()
 	// bus_read historical msg_id MUST NOT re-raise auto_hop_count; bus_wake receipt suppresses duplicate unread read!

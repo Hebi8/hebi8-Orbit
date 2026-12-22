@@ -9,6 +9,7 @@ import (
 )
 
 func TestBootstrapOmitsCommandsButMachinesRetainsCatalog(t *testing.T) {
+	t.Parallel()
 	_, st, ts, _ := setupSubsessionHub(t)
 	probe := protocol.AgentProbe{
 		Adapter: protocol.AdapterAgy, State: protocol.AgentStateReady, Enabled: true,

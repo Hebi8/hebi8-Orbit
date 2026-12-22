@@ -12,6 +12,7 @@ import (
 )
 
 func TestUnforgeableEnvelopeFanoutAndRetainedPresence(t *testing.T) {
+	t.Parallel()
 	env := setupMultiProjectBus(t)
 
 	// Create Top-level Task A (demo-app, tags=[backend, payments])
@@ -291,6 +292,7 @@ func TestUnforgeableEnvelopeFanoutAndRetainedPresence(t *testing.T) {
 //  3. Both REST POST /api/v1/bus/schedule (overwriting forged envelope, human hop=0) and Runner delegate bus-schedule
 //     stamp authoritative envelopes onto direct schedules.
 func TestSilentFanoutIsolationAndAuthoritativeScheduleEnvelope(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 
@@ -462,6 +464,7 @@ func TestSilentFanoutIsolationAndAuthoritativeScheduleEnvelope(t *testing.T) {
 }
 
 func TestTopLevelAndAllSessionBroadcastsPreserveExistingSubscriptions(t *testing.T) {
+	t.Parallel()
 	env, _, parent, child := setupParentAndChild(t)
 	// @all writes workspace:announcements:top (isolated from child subscribed to workspace:announcements),
 	//        @alls writes workspace:announcements, AND auto-subscribe uses create_if_missing: true!

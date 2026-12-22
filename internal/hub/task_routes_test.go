@@ -15,6 +15,7 @@ import (
 )
 
 func TestForkNewSessionInheritsLocationIsolationAndRefsAndInPlaceRemoteNo426(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -94,6 +95,7 @@ func TestForkNewSessionInheritsLocationIsolationAndRefsAndInPlaceRemoteNo426(t *
 }
 
 func TestFollowupCapabilitySwitchPropagatesPartLocationIsolation(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -217,6 +219,7 @@ func TestFollowupCapabilitySwitchPropagatesPartLocationIsolation(t *testing.T) {
 }
 
 func TestCapabilitySwitchWithExplicitRepoPathDoesNotBorrowUnrelatedLocation(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -305,6 +308,7 @@ func TestCapabilitySwitchWithExplicitRepoPathDoesNotBorrowUnrelatedLocation(t *t
 }
 
 func TestGetQueueInputByIDReturnsDispatchedAttemptID(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -376,6 +380,7 @@ func TestGetQueueInputByIDReturnsDispatchedAttemptID(t *testing.T) {
 }
 
 func TestSameMachineCapabilitySwitchDoesNotInheritFolderPartID(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")

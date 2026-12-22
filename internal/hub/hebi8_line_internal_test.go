@@ -19,6 +19,7 @@ import (
 )
 
 func TestHebi8LineStore_WriteImmutableNodeRefusesOverwrite(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ls := newHebi8LineStore(dir)
 
@@ -53,6 +54,7 @@ func TestHebi8LineStore_WriteImmutableNodeRefusesOverwrite(t *testing.T) {
 }
 
 func TestTrimAtSentenceBoundaryAndFoldFullChild(t *testing.T) {
+	t.Parallel()
 	// P2-11: Even when the sentence terminator is in the first 35% of the window, cut at sentence boundary (never mid-sentence).
 	text := "第一句很短。第二句超级无敌长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长没有结束。"
 	got := trimAtSentenceBoundary(text, 30)
@@ -101,6 +103,7 @@ func TestTrimAtSentenceBoundaryAndFoldFullChild(t *testing.T) {
 }
 
 func TestFailUndispatchedAttemptDetachedSucceedsWithCanceledRequestContext(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -170,6 +173,7 @@ machines:
 }
 
 func TestSchedulerPromptByRole(t *testing.T) {
+	t.Parallel()
 	// 1. Top-level normal project session keeps orbit_spawn_child delegation instructions
 	topPrompt := buildOrbitSystemPromptAppend("tsk_top", "demo-app", "att_1", false, "", "", "")
 	if !strings.Contains(topPrompt, "orbit_spawn_child") {
@@ -227,6 +231,7 @@ func initInternalGitRepo(t *testing.T, dir, originURL string) {
 }
 
 func TestRebindLocationDispatchFrameMatchesPrepareWorktree(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	workRoot := filepath.Join(tmp, "work")

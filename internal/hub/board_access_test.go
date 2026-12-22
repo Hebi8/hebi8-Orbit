@@ -12,6 +12,7 @@ import (
 )
 
 func TestSubsession_SharedBoardReadPostAndCrossParentGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 

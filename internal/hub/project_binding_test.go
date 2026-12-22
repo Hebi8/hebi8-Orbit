@@ -123,6 +123,7 @@ func doJSONReq(t *testing.T, method, url string, body any, headers map[string]st
 }
 
 func TestScratchBindDirtyImportSourcesBoardQueue(t *testing.T) {
+	t.Parallel()
 	// Prepare a real temporary git repo with dirty uncommitted changes
 	repoDir := filepath.Join(t.TempDir(), "repo")
 	_ = os.MkdirAll(repoDir, 0o755)

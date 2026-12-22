@@ -12,6 +12,7 @@ import (
 )
 
 func TestHebi8Line_SameDayL1ThrottleAndTagClamp(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ls := newHebi8LineStore(dir)
 	loc := time.FixedZone("UTC+8", 8*3600)
@@ -183,6 +184,7 @@ func TestHebi8Line_SameDayL1ThrottleAndTagClamp(t *testing.T) {
 }
 
 func TestDeriveRolloverSpineMeta_DedupTagsAndFallback(t *testing.T) {
+	t.Parallel()
 	data := store.TaskRolloverContextData{
 		Task: protocol.TaskSummary{
 			TaskID: "tsk_roll_1",

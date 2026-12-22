@@ -12,6 +12,7 @@ import (
 )
 
 func TestStoreOutbox_ClearsWaitingReasonOnLeaveWaitSuccessAndCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 

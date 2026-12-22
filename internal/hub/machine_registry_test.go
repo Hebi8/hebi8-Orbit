@@ -1,8 +1,11 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +22,7 @@ import (
 )
 
 func TestHub_NetworkSettingsPatchAtomicWithConcurrentMachineDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
@@ -69,29 +73,64 @@ machines:
 	// Concurrently fire PATCH /api/network/settings (including aux-node in dutyPriority)
 	// alongside DELETE /api/machines/aux-node.
 	var wg sync.WaitGroup
+	errCh := make(chan error, 11)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
 			wsName := "Concurrent LAN"
-			r, _ := doJSONReq(t, http.MethodPatch, ts.URL+"/api/network/settings", protocol.UpdateNetworkSettingsRequest{
+			payload, err := json.Marshal(protocol.UpdateNetworkSettingsRequest{
 				WorkspaceName: &wsName,
 				DutyPriority:  []string{"hub-node", "aux-node"},
-			}, nil)
+			})
+			if err != nil {
+				errCh <- err
+				continue
+			}
+			req, err := http.NewRequest(http.MethodPatch, ts.URL+"/api/network/settings", bytes.NewReader(payload))
+			if err != nil {
+				errCh <- err
+				continue
+			}
+			req.Header.Set("X-Orbit-Request", "1")
+			req.Header.Set("Content-Type", "application/json")
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errCh <- err
+				continue
+			}
+			r.Body.Close()
 			if r.StatusCode != http.StatusOK {
-				t.Errorf("PATCH /api/network/settings status=%d", r.StatusCode)
+				errCh <- fmt.Errorf("PATCH /api/network/settings status=%d", r.StatusCode)
 			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		time.Sleep(5 * time.Millisecond)
-		r, b := doJSONReq(t, http.MethodDelete, ts.URL+"/api/machines/aux-node", nil, nil)
+		req, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/machines/aux-node", nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
 		if r.StatusCode != http.StatusOK {
-			t.Errorf("DELETE /api/machines/aux-node status=%d body=%s", r.StatusCode, b)
+			errCh <- fmt.Errorf("DELETE /api/machines/aux-node status=%d body=%s", r.StatusCode, b)
 		}
 	}()
 	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
 
 	// Verify tombstone survived, dutyPriority excluded aux-node, and workspaceName persisted.
 	dynNet, err := st.GetDynamicNetworkSettings(ctx)
@@ -110,6 +149,7 @@ machines:
 }
 
 func TestHub_RepairSameIDPreservesRemoteWSOverStaleYAMLOnReloadAndBootstrap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
@@ -241,6 +281,7 @@ machines:
 }
 
 func TestHub_PABriefExcludesRemovedMachinesAndConcurrentYAMLDeleteSafe(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
@@ -300,17 +341,35 @@ machines:
 	// Concurrently delete 3 YAML machines -> serialized YAML write-back with unique temp files must stay intact.
 	targets := []string{"aux-node", "mac-node", "deploy-vps"}
 	var wg sync.WaitGroup
+	errCh := make(chan error, len(targets))
 	for _, id := range targets {
 		wg.Add(1)
 		go func(mid string) {
 			defer wg.Done()
-			r, b := doJSONReq(t, http.MethodDelete, ts.URL+"/api/machines/"+mid, nil, nil)
+			req, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/machines/"+mid, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			req.Header.Set("X-Orbit-Request", "1")
+			req.Header.Set("Content-Type", "application/json")
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			r.Body.Close()
 			if r.StatusCode != http.StatusOK {
-				t.Errorf("concurrent DELETE %s failed: %d %s", mid, r.StatusCode, b)
+				errCh <- fmt.Errorf("concurrent DELETE %s failed: %d %s", mid, r.StatusCode, b)
 			}
 		}(id)
 	}
 	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
 
 	// Verify machines.yaml has ONLY hub-node left and no stray temp files remain.
 	loaded, err := protocol.LoadMachinesConfig(machPath)

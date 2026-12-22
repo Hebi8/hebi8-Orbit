@@ -15,6 +15,7 @@ import (
 )
 
 func TestHub_PendingQueueUsesItemPersistedRouteAndRecordsBlock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 

@@ -14,6 +14,7 @@ import (
 )
 
 func TestTaskAnchorWriteAPIs(t *testing.T) {
+	t.Parallel()
 	_, db, ts := setupProjectHub(t, t.TempDir())
 	create := ts.URL + "/api/projects/_scratch/tasks"
 	request := protocol.CreateTaskRequest{
@@ -77,6 +78,7 @@ func TestTaskAnchorWriteAPIs(t *testing.T) {
 }
 
 func TestArchivedLatestMachineBeforeLimit(t *testing.T) {
+	t.Parallel()
 	_, db, ts, _ := setupSubsessionHub(t)
 	// The oldest top-level task moved to a different machine. One task never ran.
 	if _, err := db.WriteDB().Exec(`
@@ -134,6 +136,7 @@ func TestArchivedLatestMachineBeforeLimit(t *testing.T) {
 }
 
 func TestRunnerSpoolMachineEndpoints(t *testing.T) {
+	t.Parallel()
 	_, db, ts, token := setupSubsessionHub(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

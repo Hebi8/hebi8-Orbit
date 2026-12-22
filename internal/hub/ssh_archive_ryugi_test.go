@@ -33,6 +33,7 @@ func (f funcRyugiRunner) Run(ctx context.Context, args ...string) ([]byte, error
 }
 
 func TestDefaultRyugiPortIsolated(t *testing.T) {
+	t.Parallel()
 	cfg := protocol.DefaultHubConfig()
 	if cfg.RyugiPort != 27329 {
 		t.Fatalf("expected DefaultHubConfig().RyugiPort == 27329, got %d", cfg.RyugiPort)
@@ -40,6 +41,7 @@ func TestDefaultRyugiPortIsolated(t *testing.T) {
 }
 
 func TestHubSSHCandidatesLoopbackVsRemote(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
@@ -134,6 +136,7 @@ machines:
 }
 
 func TestHubTaskArchiveCancelActiveAndDeleteAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
@@ -209,6 +212,7 @@ func TestHubTaskArchiveCancelActiveAndDeleteAPI(t *testing.T) {
 }
 
 func TestRyugiSelfHealAndContentPathTraversalGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	t.Cleanup(func() {
@@ -622,6 +626,7 @@ machines:
 }
 
 func TestHubDeleteTaskIgnoresForgedExternalFrozenDir(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -889,6 +894,7 @@ projects:
 }
 
 func TestRunnerOutboxBlocksSameDeliveryIDWhileCleanupPending(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -1109,6 +1115,7 @@ projects:
 }
 
 func TestManualImportRejectsConcurrentDeleteBetweenPrecheckAndInsertTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -1295,6 +1302,7 @@ projects:
 }
 
 func TestRyugiExportRenameInterleavedWithDeleteAndSameIDReimport(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -1598,6 +1606,7 @@ projects:
 }
 
 func TestHubArchiveProtectsActiveHebi8MainAndDispatchedAttempts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))

@@ -18,6 +18,7 @@ import (
 //   - Late offline N-1 report never regresses Hub's N; N+1 arrival is NOT cleared by stale N confirmation
 //   - Strict isolation across the 3 read watermarks: human task seenReadyVersion vs Hebi8 participated inbox ACK vs Agent bus_read
 func TestReadSyncClampsVersionsAndIsolatesWatermarks(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 

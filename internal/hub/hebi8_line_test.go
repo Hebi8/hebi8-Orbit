@@ -23,6 +23,7 @@ import (
 )
 
 func TestBuildHebi8FoldOpening_SixSectionsDeterminismAndBudget(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 26, 10, 30, 0, 0, time.UTC)
 
 	nodes := []protocol.Hebi8LineNode{
@@ -220,6 +221,7 @@ func TestBuildHebi8FoldOpening_SixSectionsDeterminismAndBudget(t *testing.T) {
 }
 
 func TestHebi8FoldRollover_EndToEndFreshSessionAutoFoldPinsAndExpand(t *testing.T) {
+	t.Parallel()
 	srv, st, cfgDir, dataDir := setupTestHub(t, func(c *protocol.HubConfig) {
 		c.DevToken = "test-dev-token"
 	}, &fakeRyugiRunner{})
@@ -764,6 +766,7 @@ machines:
 }
 
 func TestHebi8LegacyUpgradePreservesHistoryAndCorruptStateRefusesCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -939,6 +942,7 @@ machines:
 }
 
 func TestHebi8CrashOrphanNodeIgnoredAndCleanedOnFold(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
@@ -1053,6 +1057,7 @@ machines:
 }
 
 func TestHebi8ManualFoldResetsHeadAndTracksUpdatedTopLevelTasks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, cfgDir, _ := setupTestHub(t, func(c *protocol.HubConfig) {
 		c.DevOpen = true

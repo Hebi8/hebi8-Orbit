@@ -93,6 +93,7 @@ func checkLateReview(t *testing.T, st *store.Store, before protocol.TaskSummary,
 }
 
 func TestLateDeliveryAcceptsAnnotations(t *testing.T) {
+	t.Parallel()
 	ts, st, task := setupLateDelivery(t)
 	resp, body := doHubJSON(t, ts, http.MethodPost, "/api/deliveries/dlv_late/annotations", protocol.CreateAnnotationRequest{
 		Source: protocol.AnnotationSourceDiffDrawer,
@@ -107,6 +108,7 @@ func TestLateDeliveryAcceptsAnnotations(t *testing.T) {
 }
 
 func TestLateDeliveryAllowsRyugiOpenAndCommentSync(t *testing.T) {
+	t.Parallel()
 	ts, st, task := setupLateDelivery(t)
 	resp, body := doHubJSON(t, ts, http.MethodPost, "/api/deliveries/dlv_late/ryugi/open", nil, nil)
 	var opened protocol.RyugiOpenResponse

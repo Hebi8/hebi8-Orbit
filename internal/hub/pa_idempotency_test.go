@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 )
 
 func TestPAWriteIdempotencyInvalidThreadAndResetConcurrency(t *testing.T) {
+	t.Parallel()
 	_, st, ts, _ := setupSecuredHub(t, "")
 	ctx := context.Background()
 
@@ -95,15 +97,32 @@ func TestPAWriteIdempotencyInvalidThreadAndResetConcurrency(t *testing.T) {
 
 	// 6. Concurrent reset-session calls do not race!
 	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
 	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, _ := doHubJSON(t, ts, http.MethodPost, "/api/pa/reset-session", nil, nil)
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/pa/reset-session", nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			req.Header.Set("X-Orbit-Request", "1")
+			req.Header.Set("Content-Type", "application/json")
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			r.Body.Close()
 			if r.StatusCode != http.StatusOK && r.StatusCode != http.StatusCreated {
-				t.Errorf("reset-session failed: %d", r.StatusCode)
+				errCh <- fmt.Errorf("reset-session failed: %d", r.StatusCode)
 			}
 		}()
 	}
 	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
 }

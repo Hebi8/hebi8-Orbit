@@ -186,6 +186,20 @@ func sendOutboxTurnResult(
 	})
 }
 
+
+func waitRolloverAttemptFinal(t *testing.T, ctx context.Context, st *store.Store, attemptID string, want protocol.AttemptState) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		att, err := st.GetAttemptRecord(ctx, attemptID)
+		if err == nil && att.State == want {
+			return
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
+	t.Fatalf("attempt %s did not reach state %s", attemptID, want)
+}
+
 func waitRolloverStatuses(t *testing.T, tsURL, taskID string, want []string) protocol.TaskTimelineResponse {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -207,13 +221,14 @@ func waitRolloverStatuses(t *testing.T, tsURL, taskID string, want []string) pro
 				return last
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	t.Fatalf("rollover statuses = %v, want %v", got, want)
 	return last
 }
 
 func TestHubRolloverSettingsAPI(t *testing.T) {
+	t.Parallel()
 	_, _, ts, _ := setupSubsessionHub(t)
 
 	// GET returns canonical defaults
@@ -253,6 +268,7 @@ func TestHubRolloverSettingsAPI(t *testing.T) {
 }
 
 func TestHubManualRolloverWarmSealLazyRenewAndPAExclusion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -297,7 +313,7 @@ func TestHubManualRolloverWarmSealLazyRenewAndPAExclusion(t *testing.T) {
 		if r.StatusCode == http.StatusOK && json.Unmarshal(b, &tl1) == nil && tl1.Task.ActiveAttemptID == "" {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	readyBeforeRollover := tl1.Task.ReadyVersion
 
@@ -402,6 +418,7 @@ func TestHubManualRolloverWarmSealLazyRenewAndPAExclusion(t *testing.T) {
 }
 
 func TestHubColdFallbackOnDegradedCompactAndWarmSealFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -421,7 +438,7 @@ func TestHubColdFallbackOnDegradedCompactAndWarmSealFailure(t *testing.T) {
 	df1 := waitDispatch(t, frames.dispatches)
 	// First turn peaks at 200K
 	sendOutboxTurnResult(t, ctx, conn, df1, "prov_deg1", df1.WorktreePath, "Phase 1 done", 200_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(80 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, df1.AttemptID, protocol.AttemptSucceeded)
 
 	// Second turn reports sharp drop to 80K (>35% and >40K drop) -> marks degraded_by_native_compact=true!
 	doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+c1.Task.TaskID+"/followup", protocol.FollowupTaskRequest{Message: "Next step"}, nil)
@@ -434,7 +451,7 @@ func TestHubColdFallbackOnDegradedCompactAndWarmSealFailure(t *testing.T) {
 		if roSt.DegradedByNativeCompact {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	roSt, _ := st.GetTaskRolloverState(ctx, c1.Task.TaskID)
 	if !roSt.DegradedByNativeCompact {
@@ -471,7 +488,7 @@ func TestHubColdFallbackOnDegradedCompactAndWarmSealFailure(t *testing.T) {
 	_ = json.Unmarshal(body, &c2)
 	dfA := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfA, "prov_wf1", dfA.WorktreePath, "Storage analyzed", 150_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(80 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, dfA.AttemptID, protocol.AttemptSucceeded)
 
 	doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+c2.Task.TaskID+"/followup", protocol.FollowupTaskRequest{Message: "/rollover"}, nil)
 	dfSealFail := waitDispatch(t, frames.dispatches)
@@ -488,6 +505,7 @@ func TestHubColdFallbackOnDegradedCompactAndWarmSealFailure(t *testing.T) {
 }
 
 func TestHubProactiveAutoRolloverPreemptionAndRenewFailureFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -586,6 +604,7 @@ func TestHubProactiveAutoRolloverPreemptionAndRenewFailureFallback(t *testing.T)
 // P0 #2: Orphan recovery running right after IngestOutboxBatch completes rollover_renew (AttemptSucceeded)
 // replays from authoritative PendingSettlement, emits ONLY `done`, keeps prov_gen2 live, and prevents duplicate emission.
 func TestHubOrphanRecoveryReplaysCompletedRenewWithoutFalseFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -603,7 +622,7 @@ func TestHubOrphanRecoveryReplaysCompletedRenewWithoutFalseFailure(t *testing.T)
 	df1 := waitDispatch(t, frames.dispatches)
 	wt := df1.WorktreePath
 	sendOutboxTurnResult(t, ctx, conn, df1, "prov_gen1", wt, "Turn 1 done", 200_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, df1.AttemptID, protocol.AttemptSucceeded)
 
 	// Stage pendingSwitch via manual /rollover warm seal -> succeeded.
 	doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{Message: "/rollover"}, nil)
@@ -645,6 +664,7 @@ func TestHubOrphanRecoveryReplaysCompletedRenewWithoutFalseFailure(t *testing.T)
 
 // P1 #4: Stop vs Steer semantics during manual :seal and :renew.
 func TestHubRolloverStopAndSteerSemantics(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -661,7 +681,7 @@ func TestHubRolloverStopAndSteerSemantics(t *testing.T) {
 	_ = json.Unmarshal(body, &cA)
 	dfA1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfA1, "prov_a1", dfA1.WorktreePath, "Done A1", 120_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, dfA1.AttemptID, protocol.AttemptSucceeded)
 
 	doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+cA.Task.TaskID+"/followup", protocol.FollowupTaskRequest{Message: "/rollover"}, nil)
 	dfASeal := waitDispatch(t, frames.dispatches)
@@ -696,7 +716,7 @@ func TestHubRolloverStopAndSteerSemantics(t *testing.T) {
 	_ = json.Unmarshal(body, &cB)
 	dfB1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfB1, "prov_b1", dfB1.WorktreePath, "Done B1", 120_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, dfB1.AttemptID, protocol.AttemptSucceeded)
 	// Cold seal directly via Store then start lazy :renew.
 	if _, err := st.BeginRolloverSeal(ctx, store.BeginRolloverSealParams{
 		TaskID: cB.Task.TaskID, RunID: "rov_stop_b", Trigger: protocol.RolloverTriggerManual, TargetGeneration: 2, TargetNodeID: "n_0002",
@@ -734,7 +754,7 @@ func TestHubRolloverStopAndSteerSemantics(t *testing.T) {
 	_ = json.Unmarshal(body, &cC)
 	dfC1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfC1, "prov_c1", dfC1.WorktreePath, "Done C1", 120_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, dfC1.AttemptID, protocol.AttemptSucceeded)
 	if _, err := st.BeginRolloverSeal(ctx, store.BeginRolloverSealParams{
 		TaskID: cC.Task.TaskID, RunID: "rov_steer_c", Trigger: protocol.RolloverTriggerManual, TargetGeneration: 2, TargetNodeID: "n_0002",
 	}); err != nil {
@@ -766,6 +786,7 @@ func TestHubRolloverStopAndSteerSemantics(t *testing.T) {
 
 // P1 #5: Same-batch usage drop (320K -> 150K) flags degraded_by_native_compact so /rollover uses Cold Fallback.
 func TestHubSameBatchUsageDropMarksDegradedAndUsesColdFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -797,7 +818,7 @@ func TestHubSameBatchUsageDropMarksDegradedAndUsesColdFallback(t *testing.T) {
 		if roSt.DegradedByNativeCompact {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 	roSt, _ := st.GetTaskRolloverState(ctx, taskID)
 	if !roSt.DegradedByNativeCompact {
@@ -816,6 +837,7 @@ func TestHubSameBatchUsageDropMarksDegradedAndUsesColdFallback(t *testing.T) {
 // P1 #6 + #8 + #13 + #14: Hub-level regressions for warm-seal session mismatch, internal approval rejection,
 // concurrent partial PUT /api/v1/settings/rollover, and unknown window (size=0) auto-rollover fallback.
 func TestHubRolloverMismatchApprovalConcurrentSettingsAndUnknownWindow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -824,18 +846,33 @@ func TestHubRolloverMismatchApprovalConcurrentSettingsAndUnknownWindow(t *testin
 
 	// P1 #13: Concurrent partial PUT /api/v1/settings/rollover preserves BOTH fields with zero lost update.
 	var wg sync.WaitGroup
+	errCh := make(chan error, 12)
+	putSetting := func(body string) {
+		defer wg.Done()
+		req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/settings/rollover", strings.NewReader(body))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		resp.Body.Close()
+	}
 	for i := 0; i < 6; i++ {
 		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			doJSONReq(t, http.MethodPut, ts.URL+"/api/v1/settings/rollover", map[string]any{"enabled": false}, nil)
-		}()
-		go func() {
-			defer wg.Done()
-			doJSONReq(t, http.MethodPut, ts.URL+"/api/v1/settings/rollover", map[string]any{"minTokens": 220000}, nil)
-		}()
+		go putSetting(`{"enabled":false}`)
+		go putSetting(`{"minTokens":220000}`)
 	}
 	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
 	_, cfgBody := doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/settings/rollover", nil, nil)
 	var cfg protocol.SessionRolloverConfig
 	_ = json.Unmarshal(cfgBody, &cfg)
@@ -851,7 +888,7 @@ func TestHubRolloverMismatchApprovalConcurrentSettingsAndUnknownWindow(t *testin
 	_ = json.Unmarshal(body, &c1)
 	df1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, df1, "prov_orig", df1.WorktreePath, "Phase 1", 100_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, df1.AttemptID, protocol.AttemptSucceeded)
 
 	doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+c1.Task.TaskID+"/followup", protocol.FollowupTaskRequest{Message: "/rollover"}, nil)
 	dfSeal1 := waitDispatch(t, frames.dispatches)
@@ -870,7 +907,7 @@ func TestHubRolloverMismatchApprovalConcurrentSettingsAndUnknownWindow(t *testin
 	_ = json.Unmarshal(body, &c2)
 	df2 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, df2, "prov_ap2", df2.WorktreePath, "Phase 1", 100_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, df2.AttemptID, protocol.AttemptSucceeded)
 
 	doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+c2.Task.TaskID+"/followup", protocol.FollowupTaskRequest{Message: "/rollover"}, nil)
 	dfSeal2 := waitDispatch(t, frames.dispatches)
@@ -909,6 +946,7 @@ func TestHubRolloverMismatchApprovalConcurrentSettingsAndUnknownWindow(t *testin
 
 // P0 #3: Auto-seal preempted before dispatch stays interrupted and NEVER resurrects via cold fallback.
 func TestHubPreemptedAutoSealBeforeDispatchNeverResurrects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -924,7 +962,7 @@ func TestHubPreemptedAutoSealBeforeDispatchNeverResurrects(t *testing.T) {
 	taskID := created.Task.TaskID
 	df1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, df1, "prov_p3", df1.WorktreePath, "Phase 1", 360_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, df1.AttemptID, protocol.AttemptSucceeded)
 
 	// Begin an undispatched warm auto-seal attempt (RunnerInstanceID == ""), then immediately preempt it with a normal user followup!
 	beginRes, err := st.BeginRolloverSeal(ctx, store.BeginRolloverSealParams{
@@ -965,6 +1003,7 @@ func TestHubPreemptedAutoSealBeforeDispatchNeverResurrects(t *testing.T) {
 // Round 2 P0 #2: Both followup and annotation dispatch deterministically enter lazy :renew when
 // pendingSwitch is staged (and never dispatch directly onto the old generation).
 func TestHubPendingSwitchEntersLazyRenewForFollowupAndAnnotations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -981,7 +1020,7 @@ func TestHubPendingSwitchEntersLazyRenewForFollowupAndAnnotations(t *testing.T) 
 	_ = json.Unmarshal(body, &cA)
 	dfA1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfA1, "prov_a1", dfA1.WorktreePath, "Done A1", 120_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, dfA1.AttemptID, protocol.AttemptSucceeded)
 
 	if _, err := st.CommitColdRolloverSeal(ctx, store.CommitColdRolloverSealParams{
 		TaskID: cA.Task.TaskID,
@@ -1011,7 +1050,7 @@ func TestHubPendingSwitchEntersLazyRenewForFollowupAndAnnotations(t *testing.T) 
 	_ = json.Unmarshal(body, &cB)
 	dfB1 := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfB1, "prov_b1", dfB1.WorktreePath, "Done B1", 120_000, 1_000_000, protocol.AttemptSucceeded)
-	time.Sleep(60 * time.Millisecond)
+	waitRolloverAttemptFinal(t, ctx, st, dfB1.AttemptID, protocol.AttemptSucceeded)
 
 	dlvRes, err := st.CreateManualImportDelivery(ctx, store.ManualImportParams{
 		ProjectID: protocol.ScratchProjectID, TaskID: cB.Task.TaskID, SourceMachineID: "hub-node",
@@ -1065,6 +1104,7 @@ func TestHubPendingSwitchEntersLazyRenewForFollowupAndAnnotations(t *testing.T) 
 
 // Round 2 P1 #4: Concurrent orphan recovery MUST NEVER snipe an in-flight cold seal (CommitColdRolloverSeal is single-tx atomic).
 func TestHubColdSealConcurrentOrphanRecoveryNeverSnipes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -1106,7 +1146,7 @@ func TestHubColdSealConcurrentOrphanRecoveryNeverSnipes(t *testing.T) {
 			if tk.ActiveAttemptID == "" {
 				break
 			}
-			time.Sleep(15 * time.Millisecond)
+			time.Sleep(8 * time.Millisecond)
 		}
 		// Force pure cold seal path via native compact degradation flag.
 		if err := st.MarkTaskDegradedByNativeCompact(ctx, c.Task.TaskID); err != nil {
@@ -1129,6 +1169,7 @@ func TestHubColdSealConcurrentOrphanRecoveryNeverSnipes(t *testing.T) {
 // Round 2 P1 #5: Accepted human Stop during :renew MUST NOT be overridden by Runner's buffered
 // AttemptSucceeded frame — heldInputID MUST NEVER be dispatched!
 func TestHubHumanStopDuringRenewNotOverriddenByBufferedSucceededFrame(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
@@ -1151,7 +1192,7 @@ func TestHubHumanStopDuringRenewNotOverriddenByBufferedSucceededFrame(t *testing
 		if tk.ActiveAttemptID == "" {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(8 * time.Millisecond)
 	}
 
 	// Stage pendingSwitch via cold seal, then trigger lazy :renew with a held user message.
@@ -1210,6 +1251,7 @@ func TestHubHumanStopDuringRenewNotOverriddenByBufferedSucceededFrame(t *testing
 }
 
 func TestUninitializedSessionRecoveryRespectsResetFloor(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	srv, st, ts, token := setupSubsessionHub(t)
 	srv.SetSpineSnapshotHookForTest(func(context.Context, protocol.Adapter, string, string) (string, bool, bool) {

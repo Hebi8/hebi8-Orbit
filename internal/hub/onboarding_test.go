@@ -113,6 +113,7 @@ func doOnbJSONReq(t *testing.T, ts *httptest.Server, method, path string, body a
 }
 
 func TestPairingBindAndDynamicRunnerConnect(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -280,6 +281,7 @@ func TestPairingBindAndDynamicRunnerConnect(t *testing.T) {
 }
 
 func TestPairingRateLimitAndAuthHandoff(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, false)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -338,6 +340,7 @@ func TestPairingRateLimitAndAuthHandoff(t *testing.T) {
 }
 
 func TestBrowserPairClientAndDeviceManagement(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, false)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -448,6 +451,7 @@ func TestBrowserPairClientAndDeviceManagement(t *testing.T) {
 }
 
 func TestDynamicProjectAndOnboardingFlow(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -518,6 +522,7 @@ func TestDynamicProjectAndOnboardingFlow(t *testing.T) {
 }
 
 func TestCodexReviewInvariants(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -631,6 +636,7 @@ func TestCodexReviewInvariants(t *testing.T) {
 }
 
 func TestClientTokenRevocationDisconnectsWSAndInvalidatesWSTickets(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -774,6 +780,7 @@ func TestClientTokenRevocationDisconnectsWSAndInvalidatesWSTickets(t *testing.T)
 }
 
 func TestDeletePairedMachineDisconnectsClientWSAndInvalidatesTicket(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -883,6 +890,7 @@ func TestDeletePairedMachineDisconnectsClientWSAndInvalidatesTicket(t *testing.T
 }
 
 func TestRevokeClientWSSyncCancelsAndAbortsReplay(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -979,6 +987,7 @@ func TestRevokeClientWSSyncCancelsAndAbortsReplay(t *testing.T) {
 }
 
 func TestRevokeClientWSSyncBarrierBlocksInFlightReplayWrite(t *testing.T) {
+	t.Parallel()
 	srv, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -1073,6 +1082,7 @@ func TestRevokeClientWSSyncBarrierBlocksInFlightReplayWrite(t *testing.T) {
 }
 
 func TestRevokeClientWSConcurrentCallsWaitForSameWriteBarrier(t *testing.T) {
+	t.Parallel()
 	srv, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -1144,39 +1154,58 @@ func TestRevokeClientWSConcurrentCallsWaitForSameWriteBarrier(t *testing.T) {
 		t.Fatalf("timed out waiting for writeMu hook")
 	}
 
+	type revResult struct {
+		code int
+		err  error
+	}
+	doRevoke := func() revResult {
+		req, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/clients/"+paired.TokenID, bytes.NewReader(nil))
+		if err != nil {
+			return revResult{err: err}
+		}
+		for k, v := range devHdrs {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return revResult{err: err}
+		}
+		defer resp.Body.Close()
+		return revResult{code: resp.StatusCode}
+	}
+
 	// Launch first revoke (holds inFlightRevokes[tokenID], waits on writeMu barrier)
-	rev1Done := make(chan int, 1)
+	rev1Ch := make(chan revResult, 1)
 	go func() {
-		resp := doOnbJSONReq(t, ts, http.MethodDelete, "/api/clients/"+paired.TokenID, nil, devHdrs)
-		resp.Body.Close()
-		rev1Done <- resp.StatusCode
+		rev1Ch <- doRevoke()
 	}()
 
 	// Give rev1 a moment to enter inFlightRevokes, then launch a CONCURRENT second revoke for the same tokenID
 	time.Sleep(50 * time.Millisecond)
-	rev2Done := make(chan int, 1)
+	rev2Ch := make(chan revResult, 1)
 	go func() {
-		resp := doOnbJSONReq(t, ts, http.MethodDelete, "/api/clients/"+paired.TokenID, nil, devHdrs)
-		resp.Body.Close()
-		rev2Done <- resp.StatusCode
+		rev2Ch <- doRevoke()
 	}()
 
 	// NEITHER revoke #1 NOR concurrent revoke #2 may return before writeMu barrier is released!
 	select {
-	case code := <-rev1Done:
-		t.Fatalf("revoke #1 returned early (%d) while writeMu barrier was still held!", code)
-	case code := <-rev2Done:
-		t.Fatalf("concurrent revoke #2 returned early (%d) before in-flight writeMu barrier finished!", code)
+	case res := <-rev1Ch:
+		t.Fatalf("revoke #1 returned early (%d, err=%v) while writeMu barrier was still held!", res.code, res.err)
+	case res := <-rev2Ch:
+		t.Fatalf("concurrent revoke #2 returned early (%d, err=%v) before in-flight writeMu barrier finished!", res.code, res.err)
 	case <-time.After(150 * time.Millisecond):
 	}
 
 	// Release writeMu barrier -> BOTH revokes now complete cleanly with HTTP 200!
 	close(releaseWrite)
-	for i, ch := range []chan int{rev1Done, rev2Done} {
+	for i, ch := range []chan revResult{rev1Ch, rev2Ch} {
 		select {
-		case code := <-ch:
-			if code != http.StatusOK {
-				t.Fatalf("revoke #%d status=%d want 200", i+1, code)
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("revoke #%d request error: %v", i+1, res.err)
+			}
+			if res.code != http.StatusOK {
+				t.Fatalf("revoke #%d status=%d want 200", i+1, res.code)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatalf("revoke #%d timed out after releasing writeMu barrier", i+1)

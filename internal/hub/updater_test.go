@@ -66,6 +66,7 @@ func newUpdateTestServer(t *testing.T, version, executable string, restart func(
 }
 
 func TestFleetRunnersFinishBeforeHub(t *testing.T) {
+	t.Parallel()
 	nodes := []protocol.NodeUpdateStatus{{MachineID: "node-a"}, {MachineID: "node-b"}, {MachineID: "node-c"}, {MachineID: "node-d"}}
 	var mu sync.Mutex
 	finished := map[string]bool{}
@@ -89,6 +90,7 @@ func TestFleetRunnersFinishBeforeHub(t *testing.T) {
 }
 
 func TestHubFetchDownloadsWebManifestOnce(t *testing.T) {
+	t.Parallel()
 	const releases = "/Hebi8/hebi8-Orbit/releases/"
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -128,6 +130,7 @@ func TestHubFetchDownloadsWebManifestOnce(t *testing.T) {
 }
 
 func TestHubFetchPreservesCachedReleaseOnErrorAndBackoff(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}
@@ -211,6 +214,7 @@ func TestHubFetchPreservesCachedReleaseOnErrorAndBackoff(t *testing.T) {
 }
 
 func TestHubUpdateStatusScopingAndAppBundleFallback(t *testing.T) {
+	t.Parallel()
 	// Symlink resolving into a .app bundle must make !foundHub fallback mark Hub unsupported.
 	root := t.TempDir()
 	bundleHub := filepath.Join(root, "hebi8-Orbit.app", "Contents", "Resources", "bin", "h8o-hub")
@@ -282,6 +286,7 @@ func TestHubUpdateStatusScopingAndAppBundleFallback(t *testing.T) {
 }
 
 func TestHubUpdateSkipRunnerPreservesPrimaryRunnerBak(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}
@@ -352,6 +357,7 @@ func TestHubUpdateSkipRunnerPreservesPrimaryRunnerBak(t *testing.T) {
 }
 
 func TestHubApplyConcurrencyRaceAndOfflineSkip(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}
@@ -464,10 +470,12 @@ func TestHubApplyConcurrencyRaceAndOfflineSkip(t *testing.T) {
 }
 
 func TestPrimaryRunnerFailureBlocksHubInstallation(t *testing.T) {
+	t.Parallel()
 	checkHubInstallationAfterRunnerFailure(t, protocol.UpdateTargetHub, protocol.TransportLocalWS)
 }
 
 func TestFleetRestartsHubAndRestoresRemoteFailure(t *testing.T) {
+	t.Parallel()
 	checkHubInstallationAfterRunnerFailure(t, protocol.UpdateTargetAll, protocol.TransportRemoteWS)
 }
 
@@ -591,6 +599,7 @@ func checkHubInstallationAfterRunnerFailure(t *testing.T, target protocol.Update
 }
 
 func TestHubRunnerReconnectRequiresNewInstanceIDAndValidVersion(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}
@@ -757,6 +766,7 @@ func TestHubRunnerReconnectRequiresNewInstanceIDAndValidVersion(t *testing.T) {
 }
 
 func TestHubStandaloneUpdatesWhenPrimaryRunnerIsBundled(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}
@@ -852,6 +862,7 @@ func TestHubStandaloneUpdatesWhenPrimaryRunnerIsBundled(t *testing.T) {
 }
 
 func TestHubUpdateStatusEmptyAndUnparseableRunnerVersions(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix core test")
 	}

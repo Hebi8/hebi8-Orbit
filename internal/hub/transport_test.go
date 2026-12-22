@@ -82,6 +82,7 @@ func decodedResponse(t *testing.T, w *httptest.ResponseRecorder) []byte {
 }
 
 func TestHubCompressionAndAssetCaching(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	if !json.Valid(decodedResponse(t, transportRequest(s, "GET", "/api/bootstrap", ""))) {
 		t.Fatal("invalid compressed bootstrap")
@@ -120,6 +121,7 @@ func TestHubCompressionAndAssetCaching(t *testing.T) {
 }
 
 func TestSPAShellRevalidation(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	for _, path := range []string{"/?orbitDesktop=1&desktopHelper=1234", "/index.html", "/deep/link", "/sw.js"} {
 		t.Run(path, func(t *testing.T) {
@@ -154,6 +156,7 @@ func TestSPAShellRevalidation(t *testing.T) {
 }
 
 func TestGzipPassThroughAndFlush(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		path, method, accept, upgrade, encoding string
 		status                                  int
@@ -202,6 +205,7 @@ func TestGzipPassThroughAndFlush(t *testing.T) {
 }
 
 func TestGzipPreservesWebhookReadDeadline(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		rc := http.NewResponseController(w)
 		if err := rc.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
