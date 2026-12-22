@@ -13,6 +13,7 @@ import (
 )
 
 func TestTaskArchiveUnarchiveAndDeleteCascade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
@@ -312,6 +313,7 @@ func TestTaskArchiveUnarchiveAndDeleteCascade(t *testing.T) {
 }
 
 func TestStoreDeleteTaskRefCountsAndArchivedBlocks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
@@ -540,6 +542,7 @@ func TestStoreDeleteTaskRefCountsAndArchivedBlocks(t *testing.T) {
 }
 
 func TestArchiveUnarchivePreservesUpdatedAtAndDistinctSortOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))

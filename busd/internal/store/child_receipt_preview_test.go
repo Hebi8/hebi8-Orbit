@@ -6,6 +6,7 @@ import (
 )
 
 func TestHookPreviewReferenceOnlyForChildReceipts(t *testing.T) {
+	t.Parallel()
 	secretBody := "CHILD_SECRET_CONCLUSION_TEXT_MUST_NOT_LEAK_INTO_HOOK_PREVIEW"
 
 	singleMeta := `{"kind":"child_receipt","child_receipt":{"childTaskId":"tsk_c1","childState":"succeeded"}}`

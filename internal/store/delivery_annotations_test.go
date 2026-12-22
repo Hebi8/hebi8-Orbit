@@ -10,6 +10,7 @@ import (
 )
 
 func TestStopReasonDeliveryRequirementAndAnnotations(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -244,6 +245,7 @@ func setupAnnotationNeedsVerification(t *testing.T) (*store.Store, *store.Attemp
 }
 
 func TestVerifiedAnnotationDispatchWithoutAttemptID(t *testing.T) {
+	t.Parallel()
 	s, previous, ann := setupAnnotationNeedsVerification(t)
 	params := store.DispatchAnnotationsParams{
 		TaskID: previous.TaskID, AnnotationIDs: []string{ann.AnnotationID},
@@ -260,6 +262,7 @@ func TestVerifiedAnnotationDispatchWithoutAttemptID(t *testing.T) {
 }
 
 func TestNeedsVerificationGateAndAnnotationTransfer(t *testing.T) {
+	t.Parallel()
 	s, attNV, ann := setupAnnotationNeedsVerification(t)
 	ctx := t.Context()
 	tid := attNV.TaskID

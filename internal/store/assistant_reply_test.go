@@ -7,6 +7,7 @@ import (
 )
 
 func TestCommentaryContinuationCannotReplaceAnswer(t *testing.T) {
+	t.Parallel()
 	var p replyProjection
 	p.append("answer", assistantChunk{Text: "All checks passed.", MessageID: "answer"})
 	p.append("progress", assistantChunk{Text: "Preparing ", MessageID: "note", Phase: protocol.PhaseCommentary})
@@ -17,6 +18,7 @@ func TestCommentaryContinuationCannotReplaceAnswer(t *testing.T) {
 }
 
 func TestAnswerSelectionPreservesChunksAndExcludesCommentary(t *testing.T) {
+	t.Parallel()
 	var p replyProjection
 	p.append("progress", assistantChunk{Text: "before tool"})
 	p.flush()

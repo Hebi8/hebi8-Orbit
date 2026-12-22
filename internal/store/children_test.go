@@ -56,6 +56,7 @@ func setupSubsessionStore(t *testing.T) *store.Store {
 }
 
 func TestListChildTasksRetainsFiredPipelineAndBarrier(t *testing.T) {
+	t.Parallel()
 	st := setupSubsessionStore(t)
 	ctx := t.Context()
 	create := func(parent, after string) string {
@@ -89,6 +90,7 @@ func TestListChildTasksRetainsFiredPipelineAndBarrier(t *testing.T) {
 }
 
 func TestSubsession_DepthAndActiveChildLimits(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -233,6 +235,7 @@ func TestSubsession_DepthAndActiveChildLimits(t *testing.T) {
 }
 
 func TestSubsession_TimelineChildrenTranscriptAndClaimNotification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -454,6 +457,7 @@ func TestSubsession_TimelineChildrenTranscriptAndClaimNotification(t *testing.T)
 }
 
 func TestSubsession_LegacyAttemptsTriggerKindMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "legacy-v6.sqlite")
@@ -544,6 +548,7 @@ func TestSubsession_LegacyAttemptsTriggerKindMigration(t *testing.T) {
 }
 
 func TestSubsession_RepairDanglingLegacyAttemptForeignKeys(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "corrupted-fk.sqlite")
@@ -745,6 +750,7 @@ func TestSubsession_RepairDanglingLegacyAttemptForeignKeys(t *testing.T) {
 }
 
 func TestSubsession_ActiveChildQuotaOnReactivationAndLegacyDepthBackfill(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "quota-depth.sqlite")
@@ -885,6 +891,7 @@ func TestSubsession_ActiveChildQuotaOnReactivationAndLegacyDepthBackfill(t *test
 }
 
 func TestSubsession_RepairQuotedDeliveriesDDLAndDeleteNotifications(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "quoted-ddl.sqlite")
@@ -1149,6 +1156,7 @@ func TestSubsession_V7MigrationFKViolationRollsBackAtomically(t *testing.T) {
 }
 
 func TestSubsession_CreateTaskIdempotencyCrossParentConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -1201,6 +1209,7 @@ func TestSubsession_CreateTaskIdempotencyCrossParentConflict(t *testing.T) {
 }
 
 func TestSubsession_RunnerParentGuardInsideWriteTransactions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := setupSubsessionStore(t)
 
@@ -1345,6 +1354,7 @@ func TestSubsession_RunnerParentGuardInsideWriteTransactions(t *testing.T) {
 }
 
 func TestSubsession_V7NotificationUpgradePreservesHubEventOrderOverClockSkew(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "v7-notif-upgrade.sqlite")

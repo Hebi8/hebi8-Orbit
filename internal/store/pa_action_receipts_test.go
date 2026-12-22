@@ -10,6 +10,7 @@ import (
 )
 
 func TestAtomicPAIdempotencyReplayAndParamConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 	_, _, _ = setupRealMirror(t, s, "proj-a")

@@ -14,6 +14,7 @@ import (
 )
 
 func TestMirrorAndBlobVerificationAndDuplicateIdempotency(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")
@@ -108,6 +109,7 @@ func TestMirrorAndBlobVerificationAndDuplicateIdempotency(t *testing.T) {
 }
 
 func TestCrossAttemptDeliveryReuseRejected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 	mirrorPath, workRepo, baseSHA := setupRealMirror(t, s, "proj-a")

@@ -50,6 +50,7 @@ func setupContinuityTestStore(t *testing.T) (*Store, string) {
 }
 
 func TestSplitContextInputParts_BidirectionalMixedInputsAndDigests(t *testing.T) {
+	t.Parallel()
 	t.Run("human followed by trailing delegation receipt", func(t *testing.T) {
 		raw := "先保持移动端底部导航，不要动 review 入口。\n\n[子会话汇报]\nchild task tsk_c1 completed (+12 -3)"
 		parts, hasHuman := SplitContextInputParts("inp_dir_a", raw, protocol.InputProvenanceHumanDirect, protocol.ActorHuman)
@@ -179,6 +180,7 @@ func TestSplitContextInputParts_BidirectionalMixedInputsAndDigests(t *testing.T)
 }
 
 func TestContextDecision_HubAuthorityVerificationAndForgedQuoteRejection(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -324,6 +326,7 @@ func TestContextDecision_HubAuthorityVerificationAndForgedQuoteRejection(t *test
 }
 
 func TestContextDecisionQuotedGapResolution(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"new", "implicit", "explicit", "release"} {
 		t.Run(scenario, func(t *testing.T) {
 			st, projectID := setupContinuityTestStore(t)
@@ -424,6 +427,7 @@ func TestContextDecisionQuotedGapResolution(t *testing.T) {
 }
 
 func TestQuotedReplacementChainPreservesOtherScopes(t *testing.T) {
+	t.Parallel()
 	rule := func(id string, seq int64, input string, replaces ...string) protocol.ContextDecision {
 		return protocol.ContextDecision{
 			ID: id, TaskID: "reader", RuleID: "position", Scope: protocol.ContextDecisionScope{Condition: "mobile"},
@@ -449,6 +453,7 @@ func TestQuotedReplacementChainPreservesOtherScopes(t *testing.T) {
 }
 
 func TestResolveContextDecisions_ScopedReplacesPreservesUntouchedBaselineAndSiblingRules(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -566,6 +571,7 @@ func TestResolveContextDecisions_ScopedReplacesPreservesUntouchedBaselineAndSibl
 }
 
 func TestWorkerTiering_ClassificationPromotionAndVerbatimSlotIsolation(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -690,6 +696,7 @@ func TestWorkerTiering_ClassificationPromotionAndVerbatimSlotIsolation(t *testin
 }
 
 func TestWorkerTiering_AnnotationAndModelSwitchAtomicPromotion(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -802,6 +809,7 @@ func TestWorkerTiering_AnnotationAndModelSwitchAtomicPromotion(t *testing.T) {
 
 // All 3 reproduced mixed-input splitting edge cases.
 func TestMixedInputSplittingEdgeCases(t *testing.T) {
+	t.Parallel()
 	t.Run("system delta header without blank line preserves following human line", func(t *testing.T) {
 		raw := "[System Delta]\n保留入口。"
 		parts, hasHuman := SplitContextInputParts("inp_r1_7a", raw, protocol.InputProvenanceHumanDirect, protocol.ActorHuman)
@@ -889,6 +897,7 @@ func TestMixedInputSplittingEdgeCases(t *testing.T) {
 // Unconsumed queued inputs (attempt_no == 0) MUST NOT appear in Working View verbatim queries
 // and MUST NOT back confirmed_human quotes while still mutable in task_pending_inputs.
 func TestUnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -980,6 +989,7 @@ func TestUnconsumedQueuedInputsExcludedAndUnquotable(t *testing.T) {
 
 // Pre-upgrade legacy provenance fallback & real delegated_by_attempt_id column.
 func TestPreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1079,6 +1089,7 @@ func TestPreUpgradeLegacyProvenanceAndDelegatedColumn(t *testing.T) {
 // - Sibling ruleId over-revocation blocked & out-of-order effectiveFrom ordering
 // - Per-runtime-instance peak usage tracking (fresh session does NOT false-trigger compact_detected)
 func TestOutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1339,6 +1350,7 @@ func TestOutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T
 //   - When PA or an agent edits a human-queued pending input, provenance MUST be recomputed from
 //     the editor (stripping human_direct / trusted=true) both while queued and after dispatch!
 func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 
@@ -1474,6 +1486,7 @@ func TestPendingQueuePayloadPromptSyncAndNonHumanEditProvenance(t *testing.T) {
 // - #7a: Input-bound decision MUST NOT claim a different EffectiveFrom (e.g. u10 while quoting u09).
 // - #7b: Standalone ResolveContextDecisions MUST use strictly transitive ordering (no cycle on [Au10, B, Au09]).
 func TestLateOutboxDecisionBypassQuoteRefRequiredAndEffectiveFromTransitivity(t *testing.T) {
+	t.Parallel()
 	st, projID := setupContinuityTestStore(t)
 	ctx := context.Background()
 

@@ -10,6 +10,7 @@ import (
 )
 
 func TestSteerVsCancelAndLeasedCancelPersistence(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 

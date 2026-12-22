@@ -8,6 +8,7 @@ import (
 )
 
 func TestWakeRunsBindExactDeliveryAndSpawnAttempts(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := t.Context()
 	create := func(key, actor string) store.CreateTaskResult {

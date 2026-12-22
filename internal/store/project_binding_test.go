@@ -84,6 +84,7 @@ func pushMirrorCommit(t *testing.T, mirrorPath, workRepo, deliveryID, fileConten
 }
 
 func TestSchemaMigrationPreservesLegacyTasks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "legacy-phase0.sqlite")
 
@@ -153,6 +154,7 @@ func TestSchemaMigrationPreservesLegacyTasks(t *testing.T) {
 }
 
 func TestScratchTaskAndBindToRealProject(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 

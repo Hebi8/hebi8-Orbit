@@ -13,6 +13,7 @@ import (
 )
 
 func TestDeliveryAttemptedDistinguishesExpiredVsUncertain(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -102,6 +103,7 @@ func TestDeliveryAttemptedDistinguishesExpiredVsUncertain(t *testing.T) {
 }
 
 func TestDecideApprovalExpiredCommitsBeforeReturningConflict(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -145,6 +147,7 @@ func TestDecideApprovalExpiredCommitsBeforeReturningConflict(t *testing.T) {
 }
 
 func TestApprovalAckStrictBinding(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -236,6 +239,7 @@ func TestApprovalAckStrictBinding(t *testing.T) {
 }
 
 func TestLegacyV2ApprovedPendingDeliveryBackfillsDeliveryAttempted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "legacy-v2.sqlite")
@@ -303,6 +307,7 @@ func TestLegacyV2ApprovedPendingDeliveryBackfillsDeliveryAttempted(t *testing.T)
 }
 
 func TestScanExpiredApprovalsAndReconcileExpiredLiveHandle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 	_, _, _ = setupRealMirror(t, s, "proj-a")

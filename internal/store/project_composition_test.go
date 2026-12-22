@@ -11,6 +11,7 @@ import (
 )
 
 func TestV6MigrationAndThreeLevelProjects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "orbit.sqlite")
@@ -221,6 +222,7 @@ func TestV6MigrationAndThreeLevelProjects(t *testing.T) {
 }
 
 func TestProjectPartUpdateAndKeepEmptyPartOnDeleteLastLocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	st, err := Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))

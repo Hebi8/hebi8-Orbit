@@ -12,6 +12,7 @@ import (
 )
 
 func TestBootstrap_ExposesExistingHebi8MainTaskIDReadOnly(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -55,6 +56,7 @@ func TestBootstrap_ExposesExistingHebi8MainTaskIDReadOnly(t *testing.T) {
 }
 
 func TestGetTaskTimeline_InlinesTailRecentAttemptRawOnlyWhenOptedIn(t *testing.T) {
+	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedTask(t, s, "tsk_inline", "proj-a")

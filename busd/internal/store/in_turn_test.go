@@ -8,6 +8,7 @@ import (
 )
 
 func TestDeferredInputReadPreservesCursorAndOrdinaryReadAcks(t *testing.T) {
+	t.Parallel()
 	s, _ := openTestStore(t)
 	ctx := t.Context()
 	const mb = "task:demo"

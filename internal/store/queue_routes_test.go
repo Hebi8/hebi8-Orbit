@@ -10,6 +10,7 @@ import (
 )
 
 func TestQueuePayloadCannotOverrideExecutionRouteAndValidatesFinalRoute(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 	_, _, _ = setupRealMirror(t, s, "proj-a")
@@ -59,10 +60,12 @@ func TestQueuePayloadCannotOverrideExecutionRouteAndValidatesFinalRoute(t *testi
 }
 
 func TestNormalQueuedFollowupResolvesLatestD2AtConsumeTime(t *testing.T) {
+	t.Parallel()
 	testQueuedDelivery(t, false)
 }
 
 func TestQueuedAnnotationsFollowLatestDelivery(t *testing.T) {
+	t.Parallel()
 	testQueuedDelivery(t, true)
 }
 
@@ -161,6 +164,7 @@ func testQueuedDelivery(t *testing.T, annotations bool) {
 }
 
 func TestVirtualChildTaskPreservesWorkerTaskIDAcrossConsumes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openTestStore(t)
 	_, _, _ = setupRealMirror(t, s, "proj-a")
