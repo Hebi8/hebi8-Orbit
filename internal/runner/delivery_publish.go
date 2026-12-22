@@ -18,6 +18,71 @@ import (
 	"time"
 )
 
+// Serialize the initial usage snapshot with prompt completion. The upload itself
+// runs outside att.mu and may outlive the attempt.
+func (r *Runner) savePendingDelivery(ctx context.Context, att *attemptContext, pd *PendingDelivery) error {
+	att.mu.Lock()
+	defer att.mu.Unlock()
+	if att.tokenUsage != nil {
+		usage := *att.tokenUsage
+		pd.TokenUsage = &usage
+	}
+	return r.outbox.SavePendingDelivery(ctx, *pd)
+}
+
+func (r *Runner) finalizeExplicitDelivery(att *attemptContext, slot *sessionSlot, sid acp.SessionId, explicitDlvID string) {
+	att.ackPendingWG.Wait()
+	r.coalescer.FlushAttempt(att.dispatch.AttemptID)
+	activeWorkers := att.tracker.ActiveWorkerCount()
+	sessionLocked := false
+	if activeWorkers > 0 {
+		r.isolateAndCloseSessionIfOwnedByAttempt(att.dispatch.AttemptID, slot, sid)
+		sessionLocked = true
+	}
+	_, _, rejCount, nonZeroCount := att.tracker.Stats()
+	unresRej, unresNonZero := att.tracker.UnresolvedCounts()
+	payload := map[string]any{
+		"state":                       string(protocol.AttemptSucceeded),
+		"stopReason":                  string(acp.StopReasonEndTurn),
+		"completionSource":            string(protocol.CompletionExplicitDeliver),
+		"promptObserved":              true,
+		"deliveryId":                  explicitDlvID,
+		"sessionLocked":               sessionLocked,
+		"rejectedToolCount":           rejCount,
+		"nonZeroExitCount":            nonZeroCount,
+		"unresolvedRejectedToolCount": unresRej,
+		"unresolvedNonZeroExitCount":  unresNonZero,
+	}
+	r.finalizeAttemptDurable(att, protocol.AttemptSucceeded, payload)
+}
+
+// Publish the final request under the same lock as prompt adjudication.
+// Whichever arrives second is responsible for enqueueing the terminal frame.
+func (r *Runner) finishPublishedDelivery(ctx context.Context, att *attemptContext, pd PendingDelivery) bool {
+	att.mu.Lock()
+	att.hasDelivery = true
+	if pd.IsFinal && !att.finalized && !att.finalizing && !att.cancelRequested && !att.leaseLost {
+		att.finalRequested = true
+		att.explicitFinalDeliveryID = pd.DeliveryID
+		if att.promptAdjudicatedClean {
+			slot, sid := att.slot, att.providerSessionID
+			att.mu.Unlock()
+			r.finalizeExplicitDelivery(att, slot, sid, pd.DeliveryID)
+			att.mu.Lock()
+			succeeded := att.finalized && att.state == protocol.AttemptSucceeded
+			att.mu.Unlock()
+			return succeeded
+		}
+	}
+	att.mu.Unlock()
+	if fp, _ := commitTreeHash(ctx, pd.RepoRoot, pd.HeadSHA); fp != "" {
+		att.mu.Lock()
+		att.lastDeliveredFingerprint = fp
+		att.mu.Unlock()
+	}
+	return false
+}
+
 // HandleLocalDeliver handles `orbit deliver --summary "..." [--final] [--resume] [--delivery-id ...]` over ORBIT_RUNNER_SOCK.
 // B2: Never tears down sessionOwner while Prompt() is still in-flight; defers --final until Prompt() returns,
 // and isolates old SID if --final occurs with active swarm workers.
@@ -40,6 +105,7 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 	baseSHA := att.baseSHA
 	sid := att.providerSessionID
 	slot := att.slot
+	closing := att.finalized || att.finalizing || att.cancelRequested
 	att.mu.Unlock()
 
 	summary := strings.TrimSpace(req.Summary)
@@ -47,12 +113,8 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 		summary = "Agent delivery"
 	}
 
-	att.mu.Lock()
-	attAlreadyFinalized := att.finalized
-	att.mu.Unlock()
-
 	if protocol.IsVirtualProjectID(dispatch.ProjectID) || dispatch.MirrorBarePath == "" {
-		if attAlreadyFinalized || r.checkAndMarkLeaseLost(att) {
+		if closing || r.checkAndMarkLeaseLost(att) {
 			return resp, fmt.Errorf("attempt %s lease expired or already finalized; refusing new delivery", dispatch.AttemptID)
 		}
 		dlvID := strings.TrimSpace(req.DeliveryID)
@@ -60,6 +122,11 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 			dlvID = "dlv_" + ulid.Make().String()
 		}
 		r.coalescer.FlushAttempt(dispatch.AttemptID)
+		att.mu.Lock()
+		if att.finalized || att.finalizing || att.cancelRequested {
+			att.mu.Unlock()
+			return resp, fmt.Errorf("attempt %s is closing", dispatch.AttemptID)
+		}
 		if _, err := r.enqueueOutbox(ctx, dispatch.AttemptID, dispatch.LeaseToken, protocol.OutboxFrameEvents, map[string]any{
 			"kind":       string(protocol.EventDeliveryPublished),
 			"visibility": string(protocol.VisibilityTimeline),
@@ -71,21 +138,24 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 				"final":      req.Final,
 			},
 		}); err != nil {
+			att.mu.Unlock()
 			return resp, fmt.Errorf("enqueue scratch delivery event: %w", err)
 		}
 
-		activeWorkers := att.tracker.ActiveWorkerCount()
-		att.mu.Lock()
 		att.hasDelivery = true
-		noInFlightPrompt := att.promptReturned && att.inFlightPrompts == 0
+		noInFlightPrompt := att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0
 		if !noInFlightPrompt && req.Final {
 			att.finalRequested = true
 			att.explicitFinalDeliveryID = dlvID
 		}
 		att.mu.Unlock()
 
+		activeWorkers := att.tracker.ActiveWorkerCount()
+		att.mu.Lock()
+		cancelled := att.cancelRequested
+		att.mu.Unlock()
 		finalized := false
-		if noInFlightPrompt && (req.Final || activeWorkers == 0) {
+		if !cancelled && noInFlightPrompt && (req.Final || activeWorkers == 0) {
 			sessionLocked := false
 			if activeWorkers > 0 {
 				r.isolateAndCloseSession(slot, sid)
@@ -106,7 +176,9 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 			}); err != nil {
 				return resp, fmt.Errorf("finalize scratch attempt: %w", err)
 			}
-			finalized = true
+			att.mu.Lock()
+			finalized = att.finalized && att.state == protocol.AttemptSucceeded
+			att.mu.Unlock()
 		}
 
 		return LocalDeliverResponse{
@@ -161,7 +233,7 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 	}
 
 	if !reusedPending {
-		if attAlreadyFinalized || r.checkAndMarkLeaseLost(att) {
+		if closing || r.checkAndMarkLeaseLost(att) {
 			return resp, fmt.Errorf("attempt %s lease expired or already finalized; refusing new checkpoint delivery", dispatch.AttemptID)
 		}
 		dlvID := reqDlvID
@@ -198,7 +270,7 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 			StagedBlobs:    stagedBlobs,
 			IsFinal:        req.Final,
 		}
-		if err := r.outbox.SavePendingDelivery(ctx, pd); err != nil {
+		if err := r.savePendingDelivery(ctx, att, &pd); err != nil {
 			return resp, fmt.Errorf("save pending delivery: %w", err)
 		}
 	}
@@ -240,7 +312,7 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 	att.mu.Lock()
 	noInFlightPrompt := att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0
 	leaseLost := att.checkAndMarkLeaseLostWithSyncLocked(snap, nowCheck)
-	shouldFinalizeNow := noInFlightPrompt && !att.finalized && !att.finalizing && !leaseLost && (req.Final || pd.IsFinal || activeWorkers == 0)
+	shouldFinalizeNow := noInFlightPrompt && !att.cancelRequested && !att.finalized && !att.finalizing && !leaseLost && (req.Final || pd.IsFinal || activeWorkers == 0)
 	if shouldFinalizeNow {
 		att.finalizing = true
 	}
@@ -277,11 +349,15 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 			"unresolvedRejectedToolCount": unresRej,
 			"unresolvedNonZeroExitCount":  unresNonZero,
 		}
+		if usage := att.cloneTokenUsage(); usage != nil {
+			finalPayload["tokenUsage"] = usage
+		}
 	}
 
 	// B13 & B19: Atomically persist delivery_published (+ final state if finalizing now) + emitted=1 in ONE SQLite tx!
+	terminalSuperseded := false
 	if !pd.Emitted {
-		emitted, err := r.outbox.EmitPendingDeliveryAtomically(
+		emitted, finalEmitted, err := r.outbox.EmitPendingDeliveryAtomically(
 			context.Background(),
 			pd.DeliveryID,
 			dispatch.AttemptID,
@@ -300,7 +376,8 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 			}
 			return resp, fmt.Errorf("emit delivery atomically: %w", err)
 		}
-		if !emitted && shouldFinalizeNow {
+		if shouldFinalizeNow && !finalEmitted {
+			terminalSuperseded = emitted
 			att.mu.Lock()
 			att.finalizing = false
 			att.mu.Unlock()
@@ -311,11 +388,19 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 		}
 	} else if shouldFinalizeNow {
 		r.coalescer.FlushAttempt(dispatch.AttemptID)
-		if _, err := r.enqueueOutbox(context.Background(), dispatch.AttemptID, dispatch.LeaseToken, protocol.OutboxFrameState, finalPayload); err != nil {
+		item, err := r.enqueueOutbox(context.Background(), dispatch.AttemptID, dispatch.LeaseToken, protocol.OutboxFrameState, finalPayload)
+		if err != nil {
 			att.mu.Lock()
 			att.finalizing = false
 			att.mu.Unlock()
 			return resp, fmt.Errorf("finalize attempt: %w", err)
+		}
+		if item.OutboxSeq == 0 {
+			terminalSuperseded = true
+			att.mu.Lock()
+			att.finalizing = false
+			att.mu.Unlock()
+			shouldFinalizeNow = false
 		}
 	}
 
@@ -324,18 +409,12 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 		// Atomic transaction already persisted terminal state -> now safely finalize in-memory state & release resources!
 		r.completeInMemoryFinalize(att, protocol.AttemptSucceeded)
 		finalized = true
+	} else if terminalSuperseded {
+		dlvNonFinal := pd
+		dlvNonFinal.IsFinal = false
+		_ = r.finishPublishedDelivery(ctx, att, dlvNonFinal)
 	} else {
-		deliveredFP, _ := commitTreeHash(ctx, pd.RepoRoot, pd.HeadSHA)
-		att.mu.Lock()
-		att.hasDelivery = true
-		if deliveredFP != "" {
-			att.lastDeliveredFingerprint = deliveredFP
-		}
-		if !noInFlightPrompt && (req.Final || pd.IsFinal) {
-			att.finalRequested = true
-			att.explicitFinalDeliveryID = pd.DeliveryID
-		}
-		att.mu.Unlock()
+		finalized = r.finishPublishedDelivery(ctx, att, pd)
 	}
 
 	resp = LocalDeliverResponse{
@@ -354,33 +433,22 @@ func (r *Runner) HandleLocalDeliver(ctx context.Context, req LocalDeliverRequest
 	return resp, nil
 }
 
-// worktreeHasChanges reports whether an isolated Git worktree has uncommitted edits, untracked files
-// (even when status.showUntrackedFiles=no is set), or commits ahead of baseSHA.
-// Any git error is returned (never silently treated as clean).
-func worktreeHasChanges(ctx context.Context, worktreePath, baseSHA string) (bool, error) {
+// A synthetic checkpoint can have a different commit ID from HEAD even
+// when the packable tree has no net changes. Only publish a new tree.
+func worktreeHasChanges(ctx context.Context, worktreePath, baseSHA string, before worktreeSnapshot) (bool, error) {
 	if strings.TrimSpace(worktreePath) == "" {
 		return false, nil
 	}
 	if strings.TrimSpace(baseSHA) != "" {
-		curTree, err := worktreeTreeHash(ctx, worktreePath)
-		if err != nil {
+		after, err := snapshotWorktree(ctx, worktreePath)
+		if err != nil || after == before {
 			return false, err
 		}
 		baseTree, err := commitTreeHash(ctx, worktreePath, baseSHA)
 		if err != nil {
 			return false, err
 		}
-		if curTree != baseTree {
-			return true, nil
-		}
-		head, err := runGitCmdTrim(ctx, worktreePath, "rev-parse", "--verify", "HEAD^{commit}")
-		if err != nil {
-			return false, err
-		}
-		if head != "" && head != strings.TrimSpace(baseSHA) {
-			return true, nil
-		}
-		return false, nil
+		return after.tree != baseTree, nil
 	}
 	status, err := runGitCmdTrim(ctx, worktreePath, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
@@ -464,7 +532,7 @@ func (r *Runner) autoDeliverWorktree(
 		TerminalErrorCode:   termErrCode,
 		TerminalErrorDetail: termErrDetail,
 	}
-	if err := r.outbox.SavePendingDelivery(ctx, pd); err != nil {
+	if err := r.savePendingDelivery(ctx, att, &pd); err != nil {
 		return "", false, false, fmt.Errorf("save pending delivery: %w", err)
 	}
 	if err := r.uploadStagedBlobs(ctx, pd.StagedBlobs); err != nil {
@@ -503,8 +571,11 @@ func (r *Runner) autoDeliverWorktree(
 		}
 	}
 	finalPayload["deliveryId"] = pd.DeliveryID
+	if pd.TokenUsage != nil {
+		finalPayload["tokenUsage"] = pd.TokenUsage
+	}
 
-	emitted, err := r.outbox.EmitPendingDeliveryAtomically(
+	emitted, finalEmitted, err := r.outbox.EmitPendingDeliveryAtomically(
 		context.Background(),
 		pd.DeliveryID,
 		dispatch.AttemptID,
@@ -528,8 +599,10 @@ func (r *Runner) autoDeliverWorktree(
 		att.lastDeliveredFingerprint = deliveredFP
 	}
 	att.mu.Unlock()
-	r.completeInMemoryFinalize(att, termState)
-	return pd.DeliveryID, false, true, nil
+	if finalEmitted {
+		r.completeInMemoryFinalize(att, termState)
+	}
+	return pd.DeliveryID, false, finalEmitted, nil
 }
 
 func (r *Runner) stagePackagedBlobs(blobs []gitops.PackagedBlob) ([]gitops.PackagedBlob, error) {
@@ -721,24 +794,29 @@ func (r *Runner) failPermanentPendingDelivery(ctx context.Context, pd PendingDel
 	attFail := r.attempts[pd.AttemptID]
 	r.mu.Unlock()
 
-	leaseToken := pd.LeaseToken
-	if leaseToken == "" && attFail != nil {
-		leaseToken = attFail.dispatch.LeaseToken
+	payload := map[string]any{
+		"state":       string(protocol.AttemptFailed),
+		"errorCode":   errorCode,
+		"errorDetail": cause.Error(),
 	}
-	if leaseToken == "" && pd.AttemptID != "" {
-		leaseToken, _, _ = r.outbox.ReadUnacked(ctx, pd.AttemptID, 0, 1)
-	}
-	if pd.AttemptID != "" && leaseToken != "" {
-		_, _ = r.enqueueOutbox(ctx, pd.AttemptID, leaseToken, protocol.OutboxFrameState, map[string]any{
-			"state":       string(protocol.AttemptFailed),
-			"errorCode":   errorCode,
-			"errorDetail": cause.Error(),
-		})
+	if attFail != nil {
+		r.stopAndFinalizeAttempt(attFail, protocol.AttemptFailed, payload)
+	} else {
+		leaseToken := pd.LeaseToken
+		if leaseToken == "" {
+			leaseToken, _, _ = r.outbox.ReadUnacked(ctx, pd.AttemptID, 0, 1)
+		}
+		if leaseToken == "" {
+			return
+		}
+		if pd.TokenUsage != nil {
+			payload["tokenUsage"] = pd.TokenUsage
+		}
+		if _, err := r.enqueueOutbox(ctx, pd.AttemptID, leaseToken, protocol.OutboxFrameState, payload); err != nil {
+			return
+		}
 	}
 	_ = r.outbox.MarkDeliveryEmitted(ctx, pd.DeliveryID)
-	if attFail != nil {
-		r.completeInMemoryFinalize(attFail, protocol.AttemptFailed)
-	}
 }
 
 func (r *Runner) retryPendingDeliveries(ctx context.Context) {
@@ -827,7 +905,7 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 				att.mu.Lock()
 				noInFlightPrompt := att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0
 				leaseLost := att.checkAndMarkLeaseLostWithSyncLocked(snap, nowCheck)
-				canClaimFinal := noInFlightPrompt && !att.finalized && !att.finalizing && !leaseLost
+				canClaimFinal := noInFlightPrompt && !att.cancelRequested && !att.finalized && !att.finalizing && !leaseLost
 				if canClaimFinal {
 					att.finalizing = true
 				}
@@ -876,7 +954,16 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 			}
 		}
 
-		emitted, err := r.outbox.EmitPendingDeliveryAtomically(
+		if emitFinal {
+			usage := pd.TokenUsage
+			if att != nil {
+				usage = att.cloneTokenUsage()
+			}
+			if usage != nil {
+				finalPayload["tokenUsage"] = usage
+			}
+		}
+		emitted, finalEmitted, err := r.outbox.EmitPendingDeliveryAtomically(
 			context.Background(),
 			pd.DeliveryID,
 			pd.AttemptID,
@@ -895,7 +982,7 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 			}
 			continue
 		}
-		if !emitted && att != nil && emitFinal {
+		if emitFinal && !finalEmitted && att != nil {
 			att.mu.Lock()
 			att.finalizing = false
 			att.mu.Unlock()
@@ -904,20 +991,14 @@ func (r *Runner) retryPendingDeliveries(ctx context.Context) {
 			r.wakeOutboxPump()
 		}
 		if att != nil {
-			if emitFinal && emitted {
+			if finalEmitted {
 				r.completeInMemoryFinalize(att, termState)
+			} else if emitFinal && emitted {
+				dlvNonFinal := pd
+				dlvNonFinal.IsFinal = false
+				r.finishPublishedDelivery(ctx, att, dlvNonFinal)
 			} else {
-				deliveredFP, _ := commitTreeHash(ctx, pd.RepoRoot, pd.HeadSHA)
-				att.mu.Lock()
-				att.hasDelivery = true
-				if deliveredFP != "" {
-					att.lastDeliveredFingerprint = deliveredFP
-				}
-				if pd.IsFinal && !(att.promptReturned && att.promptAdjudicatedClean && att.inFlightPrompts == 0) {
-					att.finalRequested = true
-					att.explicitFinalDeliveryID = pd.DeliveryID
-				}
-				att.mu.Unlock()
+				r.finishPublishedDelivery(ctx, att, pd)
 			}
 		}
 	}

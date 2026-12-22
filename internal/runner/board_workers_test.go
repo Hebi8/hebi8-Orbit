@@ -161,6 +161,9 @@ func TestTwoConcurrentBoardMessagesBothDeliveredAndBoardFinalDeferred(t *testing
 
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
 		n := count.Add(1)
+		response := acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: &acp.Usage{
+			InputTokens: int64(n), CachedWriteTokens: acp.Ptr(int64(4)), ThoughtTokens: acp.Ptr(int64(5)),
+		}}
 		if n == 1 {
 			_ = d.EmitUpdate(ctx, sid, acp.SessionUpdate{
 				ToolCall: &acp.SessionUpdateToolCall{
@@ -168,13 +171,13 @@ func TestTwoConcurrentBoardMessagesBothDeliveredAndBoardFinalDeferred(t *testing
 					RawInput: json.RawMessage(`{"action":"add","name":"ui-coder"}`),
 				},
 			})
-			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+			return response, nil
 		}
 		gotPrompts <- promptText
 		if n == 2 {
 			close(msg1Entered)
 			<-releaseMsg1
-			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+			return response, nil
 		}
 		// On 2nd board message (n==3), run `orbit deliver --final` INSIDE the board prompt!
 		// B2: Must NOT finalize until this board prompt returns!
@@ -190,7 +193,7 @@ func TestTwoConcurrentBoardMessagesBothDeliveredAndBoardFinalDeferred(t *testing
 		if dlvResp.Finalized {
 			t.Errorf("B2 violation: HandleLocalDeliver finalized attempt WHILE board prompt was still in-flight!")
 		}
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		return response, nil
 	}
 
 	runRef = env.startRunner("hub-node", "", "", drv, nil)
@@ -238,6 +241,13 @@ func TestTwoConcurrentBoardMessagesBothDeliveredAndBoardFinalDeferred(t *testing
 	// After 2nd board prompt returned, deferred --final MUST finalize the attempt cleanly!
 	eventually(t, 3*time.Second, func() bool {
 		rec, err := env.st.GetAttemptRecord(context.Background(), cr.Attempt.AttemptID)
-		return err == nil && rec.State == protocol.AttemptSucceeded
+		if err != nil || rec.State != protocol.AttemptSucceeded {
+			return false
+		}
+		want := protocol.TokenUsage{Input: 6, CachedWrite: 12, Thought: 15}
+		if rec.TokenUsage == nil || *rec.TokenUsage != want {
+			t.Fatalf("main and board usage = %+v, want %+v", rec.TokenUsage, want)
+		}
+		return true
 	}, "attempt did not finalize after deferred --final during board prompt")
 }

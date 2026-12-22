@@ -262,6 +262,9 @@ HTTP 路由层无法阻止单个 Git packfile 夹带修改多个分支 ref，因
    - 缺少目标提交时，Runner 从本机 `HEAD`、默认分支、可选的 `inputDelivery.reviewBaseSha`（来自 `deliveries.base_sha`）、`attempts.base_sha` 和近期分支、远端与 Orbit 引用中选出最多 16 个不同的已知提交。向 `GET /api/runner/projects/{projectId}/deliveries/{deliveryId}/bundle` 发请求时，每个提交用一个 `have=<sha>` 查询参数。Hub 只检查前 16 项，只排除镜像中确实存在且为目标严格祖先的提交。无公共祖先或增量打包失败时返回全量包。
    - Bundle GET 与 PUT 使用独立传输客户端，响应头限时 90 秒，每次请求含流式传输限时 5 分钟。`h8o deliver` 等待本地 Runner 时为打包等操作额外预留 1 分钟。GET 遇连接或读流中断、超时、HTTP 408、429 或 5xx 最多重试两次，每次重新写临时文件。取消立即生效。控制请求仍限时 30 秒。
    - 需要导入时，目标机用 `git fetch --no-tags <bundle-or-mirror> +refs/orbit/deliveries/<id>:refs/orbit/remote/<id>` 拉入同一对象库，核验导入的提交等于 `inputDelivery.headSha`。
+   - 续跑时，Hub 只在输入未显式固定且同一任务、机器和工作树路径已承载该输入或产出该交付时下发 `inputDelivery.allowWorktreeDrift=true`。当前轮、仍处于 `leased` 和报 `WORKTREE_PREPARE_FAILED` 的记录不作依据。准备完成后发生的 `ACP_PROMPT_FAILED` 不影响目录复用。Location、Part 或隔离模式冲突时不可沿用旧会话目录。
+   - Runner 先验证 Git 仓库身份。授权字段缺省或为假时，只有 HEAD 与交付提交有祖先关系且可打包的树与交付一致才复用目录。其余同仓分叉或内容漂移的情况保留原目录，在本轮新目录检出交付提交。获得授权时可保留本地修改，HEAD 仍须与交付提交有祖先关系，或从 `baseSha`、`inputDelivery.reviewBaseSha` 之一延续。
+   - 首次打开 ACP 失败保留已准备的工作树与基线。换目录时，Runner 在新会话就绪后才替换旧绑定。复用工作树时，Runner 在取得 Worker 槽位、会话就绪后紧邻 Prompt 采集起始快照，避免只读轮次自动发布等待期间的外部写入。
    - 若本轮重试发现同 `attemptId` 的 worktree 目录已存在，先校验其 `HEAD` 与干净态复用或重建；下载全部 `manifest.blobs` 并逐个校验 `sha256`，任意缺失立即报错 `DELIVERY_INPUT_INCOMPLETE`；
    - Worktree 仅在「本轮已终态 + 已产出交付 + 无未保存残留」时由定期回收任务执行 `git worktree remove`。
 4. **Hub 发布解耦**：源机通过 Outbox 上报 `delivery_published` → Hub 核对本地 bare mirror 的 ref 与全部 blobs 存在后，事务提交 `deliveries`（`ryugi_sync_state = 'pending'` 若含 `.ryugi/artifacts/`）与 `inbox_items`；随后 **`RyugiBridge` 作为独立幂等作业导出冻结快照并注册**，失败可按 `(deliveryId, locator)` 单独重试，绝不撕裂代码交付。

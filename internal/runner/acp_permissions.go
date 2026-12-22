@@ -18,8 +18,13 @@ import (
 // Never unbinds when Prompt() returns so unsolicited Swarm tail frames keep attributing to the owning Attempt.
 func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotification) error {
 	r.mu.Lock()
+	draining := r.drainingSIDs[note.SessionId]
 	attemptID := r.sessionOwner[note.SessionId]
 	att := r.attempts[attemptID]
+	if draining {
+		r.mu.Unlock()
+		return nil
+	}
 	if att == nil {
 		if note.Update.AvailableCommandsUpdate != nil {
 			if r.pendingCommands == nil {
@@ -241,6 +246,17 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	}
 
 	att.mu.Lock()
+	if att.cancelRequested || att.finalized || att.finalizing {
+		att.mu.Unlock()
+		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+	}
+	attemptCtx := att.attemptCtx
+	if attemptCtx == nil {
+		attemptCtx = r.runCtx
+	}
+	if attemptCtx == nil {
+		attemptCtx = context.Background()
+	}
 	att.receivedOutputFrame = true
 	worktreePath := att.worktreePath
 	explicitFull := att.dispatch.ExplicitFullPermission
@@ -330,7 +346,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 			"actorId":    r.cfg.MachineID,
 			"payload":    auditPayload,
 		})
-		if r.checkAndMarkLeaseLost(att) {
+		if (attemptCtx != nil && attemptCtx.Err() != nil) || r.checkAndMarkLeaseLost(att) {
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		}
 		return acp.RequestPermissionResponse{
@@ -384,7 +400,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	snap := r.snapshotHubClockSync()
 	nowCheck := time.Now()
 	att.mu.Lock()
-	if att.finalized || att.checkAndMarkLeaseLostWithSyncLocked(snap, nowCheck) {
+	if att.cancelRequested || att.finalized || att.finalizing || att.checkAndMarkLeaseLostWithSyncLocked(snap, nowCheck) {
 		att.mu.Unlock()
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	}
@@ -453,7 +469,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	// Wait for human decision via approval.decision or hub.welcome.reconcile.redeliverApprovals
 	select {
 	case dec, ok := <-handle.ch:
-		if !ok || dec.Expired || dec.OptionID == "" || r.checkAndMarkLeaseLost(att) {
+		if !ok || attemptCtx.Err() != nil || dec.Expired || dec.OptionID == "" || r.checkAndMarkLeaseLost(att) {
 			reportOutcome("")
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		}
@@ -472,7 +488,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	case <-ctx.Done():
 		reportOutcome("")
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
-	case <-r.runCtx.Done():
+	case <-attemptCtx.Done():
 		reportOutcome("")
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	}

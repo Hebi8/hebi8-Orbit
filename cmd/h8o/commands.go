@@ -408,9 +408,57 @@ func runTasksShow(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintf(stdout, "  Title: %s\n", tl.Task.Title)
 	}
 	fmt.Fprintf(stdout, "  Goal:  %s\n", tl.Task.Goal)
+	if tu := tl.TokenUsage; tu != nil {
+		totalLine := formatTokenUsage(tu.Total)
+		selfLine := formatTokenUsage(tu.Self)
+		childLine := formatTokenUsage(tu.Children)
+		if totalLine != "" || tu.ColdResetCount > 0 {
+			header := "  Tokens:"
+			if totalLine != "" {
+				header += "   " + totalLine
+			}
+			if tu.ColdResetCount > 0 {
+				header += fmt.Sprintf(" (cold resets: %d)", tu.ColdResetCount)
+			}
+			fmt.Fprintln(stdout, header)
+			if tu.ChildCount > 0 && (selfLine != "" || childLine != "") {
+				if selfLine == "" {
+					selfLine = "none"
+				}
+				if childLine == "" {
+					childLine = "none"
+				}
+				fmt.Fprintf(stdout, "    self: %s\n", selfLine)
+				fmt.Fprintf(stdout, "    children (%d): %s\n", tu.ChildCount, childLine)
+			}
+		}
+	}
 	fmt.Fprintf(stdout, "  Attempts (%d):\n", len(tl.Attempts))
 	for _, a := range tl.Attempts {
-		fmt.Fprintf(stdout, "    #%d %s [%s] machine=%s adapter=%s\n", a.AttemptNo, a.AttemptID, a.State, a.MachineID, a.Adapter)
+		resetSuffix := ""
+		if a.SessionResetReason != "" {
+			resetSuffix = fmt.Sprintf(" reset=%s", a.SessionResetReason)
+		}
+		fmt.Fprintf(stdout, "    #%d %s [%s] machine=%s adapter=%s%s\n", a.AttemptNo, a.AttemptID, a.State, a.MachineID, a.Adapter, resetSuffix)
+		if line := formatTokenUsage(a.TokenUsage); line != "" {
+			fmt.Fprintf(stdout, "      tokens: %s\n", line)
+		}
+	}
+	if len(tl.Children) > 0 {
+		fmt.Fprintf(stdout, "  Children (%d):\n", len(tl.Children))
+		for _, ch := range tl.Children {
+			line := fmt.Sprintf("    - %s [%s]", ch.TaskID, ch.State)
+			if ch.Title != "" {
+				line += " " + ch.Title
+			}
+			if ch.ColdResetCount > 0 {
+				line += fmt.Sprintf(" (cold resets: %d)", ch.ColdResetCount)
+			}
+			fmt.Fprintln(stdout, line)
+			if cTokens := formatTokenUsage(ch.TokenUsage); cTokens != "" {
+				fmt.Fprintf(stdout, "      tokens: %s\n", cTokens)
+			}
+		}
 	}
 	if len(tl.Deliveries) > 0 {
 		fmt.Fprintf(stdout, "  Deliveries (%d):\n", len(tl.Deliveries))
@@ -428,6 +476,36 @@ func runTasksShow(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintf(stdout, "  Open annotations: %d\n", openAnns)
 	}
 	return nil
+}
+
+func formatTokenUsage(u *protocol.TokenUsage) string {
+	if u == nil {
+		return ""
+	}
+	in := max(int64(0), u.Input)
+	out := max(int64(0), u.Output)
+	cachedRead := max(int64(0), u.CachedRead)
+	cachedWrite := max(int64(0), u.CachedWrite)
+	thought := max(int64(0), u.Thought)
+	if in == 0 && out == 0 && cachedRead == 0 && cachedWrite == 0 && thought == 0 {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	parts = append(parts, fmt.Sprintf("in %d", in))
+	switch {
+	case cachedRead > 0 && cachedWrite > 0:
+		parts = append(parts, fmt.Sprintf("cache read %d / write %d", cachedRead, cachedWrite))
+	case cachedRead > 0:
+		parts = append(parts, fmt.Sprintf("cache read %d", cachedRead))
+	case cachedWrite > 0:
+		parts = append(parts, fmt.Sprintf("cache write %d", cachedWrite))
+	}
+	if thought > 0 {
+		parts = append(parts, fmt.Sprintf("out %d (%d thought)", out, thought))
+	} else {
+		parts = append(parts, fmt.Sprintf("out %d", out))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func runTasksFollowup(ctx context.Context, args []string, stdout, stderr io.Writer) error {

@@ -255,6 +255,14 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	worktreePath := att.worktreePath
 	att.mu.Unlock()
 
+	// Stage a CWD change independently. Opening or configuring the replacement
+	// must not retire the live driver, session or delegate token on failure.
+	var previous *sessionSlot
+	if switchingSessionDirectory(d, worktreePath) {
+		previous = slot
+		slot = &sessionSlot{wbSessionID: previous.wbSessionID}
+	}
+
 	expectedSID := acp.SessionId(d.ProviderSessionID)
 	expectedCWD := d.ExpectedSessionCWD
 	if expectedSID == "" && slot.providerSessionID != "" {
@@ -327,6 +335,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 	if envChanged || adapterChanged || needReplaceScoped || modeChanged || (d.ForceNewProviderSession && (slot.driver != nil || slot.providerSessionID != "")) {
 		detachOldDriver(slot.driver, slot.scopedDriver, slot.providerSessionID)
+		slot.locked = false
 	}
 	if d.ForceNewProviderSession {
 		slot.locked = false
@@ -590,6 +599,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	sessionOpts := slot.sessionOpts
 	sessionModes := slot.sessionModes
 	openedSession := false
+	var resetReason protocol.SessionResetReason
 	// P1 #6: Warm rollover :seal MUST run against the existing live/resumable providerSessionId;
 	// NEVER silently open a brand-new empty ACP session for a warm seal!
 	if d.TriggerKind == protocol.TriggerRolloverSeal && (!canReuse || expectedSID == "") {
@@ -605,9 +615,20 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			cleanupNewScoped()
 			return "", "", needsRetiredSweep, "", "", fmt.Errorf("new session (%s): %w", adapter, err)
 		}
+		slot.locked = false
 		sid = resp.SessionId
 		sessionOpts = resp.ConfigOptions
 		sessionModes = resp.Modes
+		if !d.ForceNewProviderSession {
+			switch {
+			case previous != nil || (expectedSID != "" && expectedCWD != "" && filepath.Clean(expectedCWD) != filepath.Clean(worktreePath)):
+				resetReason = protocol.SessionResetWorktreeSwitched
+			case expectedSID != "" && !sameAdapter:
+				resetReason = protocol.SessionResetCrossAdapter
+			case expectedSID != "":
+				resetReason = protocol.SessionResetResumeFallback
+			}
+		}
 		if !d.ForceNewProviderSession && expectedSID != "" && strings.TrimSpace(d.FallbackFreshPrompt) != "" {
 			promptText = d.FallbackFreshPrompt
 		}
@@ -695,6 +716,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 				sid = resp.SessionId
 				sessionOpts = resp.ConfigOptions
 				sessionModes = resp.Modes
+				resetReason = protocol.SessionResetResumeFallback
 				// Cold recovery fallback (ResumeSession/LoadSession -> NewSession):
 				// upgrade the bare incremental prompt to the Hub-bundled fresh Working View opening.
 				if strings.TrimSpace(d.FallbackFreshPrompt) != "" {
@@ -781,9 +803,20 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		}
 	}
 
+	if previous != nil {
+		ready := slot
+		slot = previous
+		detachOldDriver(slot.driver, slot.scopedDriver, slot.providerSessionID)
+		slot.driver, slot.scopedDriver = ready.driver, ready.scopedDriver
+		slot.driverSig, slot.projectEnvHash = ready.driverSig, ready.projectEnvHash
+		slot.sessionOpts, slot.sessionModes = ready.sessionOpts, ready.sessionModes
+		slot.delegateToken = ready.delegateToken
+		slot.orbitMCPAttached, slot.orbitMCPServerName = ready.orbitMCPAttached, ready.orbitMCPServerName
+	}
 	slot.appliedMode = appliedMode
 	att.mu.Lock()
 	att.appliedMode = appliedMode
+	att.sessionResetReason = resetReason
 	att.mu.Unlock()
 
 	if prependContract && strings.TrimSpace(d.SystemPromptAppend) != "" {
@@ -1176,7 +1209,7 @@ func (r *Runner) closeSessionSafelyForExpected(ctx context.Context, wbSessionID 
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
-	if slot.inFlightPrompt {
+	if slot.inFlightPrompt || slot.drainingDone != nil {
 		return false, nil
 	}
 	if expectedDrv != nil && slot.driver != expectedDrv {

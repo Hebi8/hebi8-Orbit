@@ -280,6 +280,27 @@ var AllResumeStates = []ResumeState{
 
 func (v ResumeState) IsValid() bool { return slices.Contains(AllResumeStates, v) }
 
+// SessionResetReason records why a continuing task opened a fresh provider session instead of reusing warm cache.
+type SessionResetReason string
+
+const (
+	SessionResetResumeFallback   SessionResetReason = "resume_fallback"
+	SessionResetWorktreeSwitched SessionResetReason = "worktree_switched"
+	SessionResetCrossAdapter     SessionResetReason = "cross_adapter"
+	SessionResetRollover         SessionResetReason = "rollover"
+	SessionResetNewSession       SessionResetReason = "new_session"
+)
+
+var AllSessionResetReasons = []SessionResetReason{
+	SessionResetResumeFallback,
+	SessionResetWorktreeSwitched,
+	SessionResetCrossAdapter,
+	SessionResetRollover,
+	SessionResetNewSession,
+}
+
+func (v SessionResetReason) IsValid() bool { return slices.Contains(AllSessionResetReasons, v) }
+
 // CompletionSource records how an attempt concluded.
 type CompletionSource string
 

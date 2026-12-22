@@ -1,6 +1,6 @@
 import type {
   AttemptView, BootstrapResponse, ChildTaskView, DeliveryView, EventRecord, Hebi8LineNode,
-  TaskBoardResponse, TaskState, TaskSummary, TaskTimelineResponse,
+  TaskBoardResponse, TaskState, TaskSummary, TaskTimelineResponse, TaskTokenUsageSummary, TokenUsage,
 } from '../generated/protocol';
 import { diffFile } from './diff';
 import { blobs } from './media';
@@ -8,6 +8,49 @@ import { blobs } from './media';
 export const deliveryId = 'lunar-pass';
 export const lateDeliveryId = 'lunar-late';
 export const mainId = 'lunar';
+
+function addUsage(acc: TokenUsage | null, next?: TokenUsage | null): TokenUsage | null {
+  if (!next) return acc;
+  return {
+    input: (acc?.input ?? 0) + Math.max(0, next.input ?? 0),
+    output: (acc?.output ?? 0) + Math.max(0, next.output ?? 0),
+    cachedRead: (acc?.cachedRead ?? 0) + Math.max(0, next.cachedRead ?? 0),
+    cachedWrite: (acc?.cachedWrite ?? 0) + Math.max(0, next.cachedWrite ?? 0),
+    thought: (acc?.thought ?? 0) + Math.max(0, next.thought ?? 0),
+  };
+}
+
+function isColdReset(reason?: AttemptView['sessionResetReason']): boolean {
+  return reason === 'resume_fallback' || reason === 'worktree_switched';
+}
+
+function attemptExecuted(a: AttemptView, rawByAttempt: ReadonlyMap<string, EventRecord[]>): boolean {
+  if (a.executionDisposition === 'confirmed_unstarted') return false;
+  return Boolean(
+    a.tokenUsage ||
+      a.runnerReceivedAt ||
+      a.lastRenewedAt ||
+      a.executionDisposition ||
+      a.state === 'succeeded' ||
+      a.state === 'needs_verification' ||
+      (rawByAttempt.get(a.attemptId)?.length ?? 0) > 0,
+  );
+}
+
+function summarizeAttemptsUsage(
+  attempts: readonly AttemptView[],
+  rawByAttempt: ReadonlyMap<string, EventRecord[]>,
+): { usage: TokenUsage | null; coldResets: number } {
+  let usage: TokenUsage | null = null;
+  let coldResets = 0;
+  for (const a of attempts) {
+    usage = addUsage(usage, a.tokenUsage);
+    if (isColdReset(a.sessionResetReason) && attemptExecuted(a, rawByAttempt)) {
+      coldResets += 1;
+    }
+  }
+  return { usage, coldResets };
+}
 
 export function previewTimelines(boot: BootstrapResponse, now: number) {
   const timelines = new Map<string, TaskTimelineResponse>();
@@ -92,19 +135,26 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     { sourceId: 'legacy', projectId: 'orbit', taskId: mainId, kind: 'nmem', label: '早期设计笔记', uriOrRef: 'nmem://mem/design', createdAt: now - 360_000 },
   ];
   const first = turn(parent, parent.task.goal,
-    '我把连接状态移到了右侧的轨道环。连接变慢时，外圈会变成虚线，正文、批注和已打开的图片仍留在原处。');
+    '我把连接状态移到了右侧的轨道环。连接变慢时，外圈会变成虚线，正文、批注和已打开的图片仍留在原处。',
+    { tokenUsage: { input: 16_800, cachedWrite: 14_200, output: 640, thought: 180 } });
   const cache = addTask('cache', 'orbit', 'Blob 不可变本地缓存', '验证媒体在弱网下的表现。', 'done', 5);
-  turn(cache, cache.task.goal, '## 两次读取，只有一次网络请求\n\n按内容摘要找到同一份图片。重连前后，页面使用的对象地址保持不变。\n\n- 首次读取失败可手动重试\n- 已有的图和文档可以离线查看');
+  turn(cache, cache.task.goal, '## 两次读取，只有一次网络请求\n\n按内容摘要找到同一份图片。重连前后，页面使用的对象地址保持不变。\n\n- 首次读取失败可手动重试\n- 已有的图和文档可以离线查看',
+    { tokenUsage: { input: 11_400, cachedRead: 8_600, output: 780 } });
   const layout = addTask('spacing', 'orbit', '分屏输入基线', '缩窄右栏并检查输入区是否齐平。', 'running', 1);
   const layoutAttempt = turn(layout, layout.task.goal, '正在比对窄窗、多行输入和附带批注时的两侧高度。', { state: 'running', finishedAt: null });
   layout.task.activeAttemptId = layoutAttempt.attemptId;
   layout.task.activeAttemptState = 'running';
   const reviewer = addTask('reviewer', 'orbit', '缓存交叉审查', '复核离线读取结果。', 'in_review', 4);
-  turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。');
+  turn(reviewer, reviewer.task.goal, '已核对图片缓存，等待最后一轮审查。',
+    { sessionResetReason: 'resume_fallback', tokenUsage: { input: 24_600, cachedWrite: 19_000, output: 540 } });
   const serial = addTask('serial', 'orbit', '串行发布检查', '等待前序审查通过后执行。', 'waiting_resource', 6);
-  turn(serial, serial.task.goal, '已整理发布检查清单。');
+  turn(serial, serial.task.goal, '已整理发布检查清单。',
+    { tokenUsage: { input: 6_200, cachedRead: 4_800, output: 310 } });
   const verify = addTask('verify', 'orbit', '核对回读现场', '核对中断时的现场。', 'in_review', 7);
-  turn(verify, verify.task.goal, '', { state: 'needs_verification', errorDetail: '执行中断，等待人工核对。' });
+  turn(verify, verify.task.goal, '', {
+    state: 'needs_verification', errorDetail: '执行中断，等待人工核对。',
+    tokenUsage: { input: 9_500, cachedRead: 7_200, output: 190 },
+  });
   layout.task.afterTaskId = reviewer.task.taskId;
   serial.task.afterTaskId = cache.task.taskId;
   for (const child of [cache, layout, reviewer, serial, verify]) {
@@ -123,10 +173,42 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   function children(parentTaskId: string, includeArchived = false): ChildTaskView[] {
     return [...timelines.values()]
       .filter(({ task }) => task.parentTaskId === parentTaskId && (includeArchived || !task.archivedAt))
-      .map(({ task, attempts, runtimeConfig }) => ({
-        ...task, parentTaskId, machineId: attempts.at(-1)?.machineId, model: runtimeConfig?.model,
-        openApprovalCount: 0, attemptCount: attempts.length,
-      }));
+      .map(({ task, attempts, runtimeConfig }) => {
+        const { usage, coldResets } = summarizeAttemptsUsage(attempts, raw);
+        return {
+          ...task, parentTaskId, machineId: attempts.at(-1)?.machineId, model: runtimeConfig?.model,
+          openApprovalCount: 0, attemptCount: attempts.length,
+          ...(usage ? { tokenUsage: usage } : {}),
+          ...(coldResets > 0 ? { coldResetCount: coldResets } : {}),
+        };
+      });
+  }
+
+  function tokenUsage(taskId: string): TaskTokenUsageSummary | undefined {
+    const tl = timelines.get(taskId);
+    if (!tl) return undefined;
+    const selfStats = summarizeAttemptsUsage(tl.attempts, raw);
+    const directChildren = [...timelines.values()].filter(
+      (cand) => cand.task.taskId !== taskId && cand.task.parentTaskId === taskId,
+    );
+    let childrenUsage: TokenUsage | null = null;
+    let coldResets = selfStats.coldResets;
+    for (const ch of directChildren) {
+      const chStats = summarizeAttemptsUsage(ch.attempts, raw);
+      childrenUsage = addUsage(childrenUsage, chStats.usage);
+      coldResets += chStats.coldResets;
+    }
+    if (!selfStats.usage && !childrenUsage && coldResets === 0) return undefined;
+    const total = addUsage(addUsage(null, selfStats.usage), childrenUsage);
+    const rollup: TaskTokenUsageSummary = {
+      ...(selfStats.usage ? { self: selfStats.usage } : {}),
+      ...(childrenUsage ? { children: childrenUsage } : {}),
+      ...(total ? { total } : {}),
+      ...(directChildren.length > 0 ? { childCount: directChildren.length } : {}),
+      ...(coldResets > 0 ? { coldResetCount: coldResets } : {}),
+    };
+    tl.tokenUsage = rollup;
+    return rollup;
   }
 
   const board: TaskBoardResponse = {
@@ -140,6 +222,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   parent.boardMessageCount = board.latestSeq;
   const second = turn(parent, '', '## 月影下的连续画布\n\n插图和阅读笔记已放在下方。展开原图可以查看细节，设计稿和笔记可以并排审阅。', {
     triggerKind: 'child_result', outputDeliveryId: deliveryId,
+    tokenUsage: { input: 4_200, cachedRead: 14_200, output: 920, thought: 260 },
     childResult: {
       childTaskId: 'cache', childTitle: cache.task.title, childState: 'succeeded', childRole: 'cache',
       summary: '**离线回读通过**\n\n同一份图片在两次切换网络后仍可查看。\n\n- 哈希命中\n- 未重复请求',
@@ -164,6 +247,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
 
   const folder = addTask('field', 'notes', '整理沿岸观测手记', '把沿岸观测整理成一篇手记，并把潮位数据单独保留。', 'in_review', 18);
   turn(folder, folder.task.goal, '## 潮水退去以后\n\n将三次观测按潮位排序，合并了重复的地点描述。手记和原始数据分别保存在当前目录中。', {
+    tokenUsage: { input: 8_400, cachedRead: 5_600, output: 620 },
     folderChanges: { totalAdds: 23, totalDels: 6, files: [
       { path: 'shoreline.md', kind: 'mod', insertions: 15, deletions: 6 },
       { path: 'tides.csv', kind: 'add', insertions: 8, deletions: 0 },
@@ -189,7 +273,12 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     ['archive', 'orbit', '归档旧版导航草图', '整理上个版本的导航草图。', '已记录四个入口的顺序。', 'done', 1500],
   ] as const) {
     const tl = addTask(id, project, title, goal, status, age);
-    const attempt = turn(tl, goal, reply, { state: status === 'done' ? 'succeeded' : status });
+    const attempt = turn(tl, goal, reply, {
+      state: status === 'done' ? 'succeeded' : status,
+      ...(id === 'export'
+        ? { sessionResetReason: 'resume_fallback', tokenUsage: { input: 31_200, output: 410 } }
+        : {}),
+    });
     if (status === 'running') {
       tl.task.activeAttemptId = attempt.attemptId;
       tl.task.activeAttemptState = 'running';
@@ -220,7 +309,13 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   draft.task.archivedAt = now - 172_800_000;
 
   const pa = addTask('hebi8', '_pa', 'Hebi8 主对话', '今天可以从哪里接着做？', 'in_review', 2);
-  turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。');
+  turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。',
+    { tokenUsage: { input: 12_400, cachedRead: 9_800, output: 340 } });
+
+  for (const id of timelines.keys()) {
+    tokenUsage(id);
+  }
+
   const line: Hebi8LineNode[] = [];
   function segment(title: string, summary: string, hours: number, covers?: string[], turns = 1): Hebi8LineNode {
     const from = now - (hours + 1) * 3_600_000;
@@ -244,5 +339,5 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   const merged = segment('跨目录工作流', '用跳转卡片在手记、图稿和代码之间切换。', 24, [a.id, b.id]);
   a.foldedInto = b.foldedInto = merged.id;
   segment('输入与审阅', '主会话和分屏共用同一个输入区。', 4);
-  return { timelines, raw, children, board, delivery, pa, line, segment, addTask, turn };
+  return { timelines, raw, children, tokenUsage, board, delivery, pa, line, segment, addTask, turn };
 }

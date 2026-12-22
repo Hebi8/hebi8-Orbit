@@ -147,7 +147,7 @@ func (s *Store) BeginRolloverSeal(ctx context.Context, p BeginRolloverSealParams
 			wt := strings.TrimSpace(p.WorktreePath)
 			baseSHA := ""
 			if wt == "" {
-				wt, baseSHA = lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, p.MachineID, p.LocationID, p.PartID)
+				wt, baseSHA = lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, p.MachineID, p.LocationID, p.PartID, p.Isolation)
 			} else {
 				baseSHA = lookupWorktreeBaseSHATx(ctx, tx, p.TaskID, p.MachineID, wt)
 			}

@@ -14,6 +14,7 @@ import (
 )
 
 type pipelineRouteSnapshot struct {
+	InputDeliveryID        string                     `json:"inputDeliveryId,omitempty"`
 	MachineID              string                     `json:"machineId,omitempty"`
 	PartID                 string                     `json:"partId,omitempty"`
 	LocationID             string                     `json:"locationId,omitempty"`
@@ -613,8 +614,8 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	sameProject := strings.TrimSpace(predCtx.ChildProjectID) != "" &&
 		strings.TrimSpace(predCtx.ChildProjectID) == strings.TrimSpace(childTask.ProjectID)
 	handoffPrompt := store.BuildPipelineHandoffPrompt(childTask.Goal, predCtx, !sameProject)
-	inputDlvID := ""
-	if edge.ForwardDelivery && sameProject && strings.TrimSpace(predCtx.DeliveryID) != "" {
+	inputDlvID := snap.InputDeliveryID
+	if inputDlvID == "" && edge.ForwardDelivery && sameProject && strings.TrimSpace(predCtx.DeliveryID) != "" {
 		inputDlvID = strings.TrimSpace(predCtx.DeliveryID)
 	}
 
@@ -661,6 +662,7 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 		Anchor:           anchorPtr,
 		AnchorCapability: route.Capability,
 		InputDeliveryID:  inputDlvID,
+		PinInputDelivery: snap.InputDeliveryID != "",
 		Prompt:           handoffPrompt,
 		TriggerPayload:   triggerPayload,
 		LeaseTTLMs:       s.leaseTTL.Milliseconds(),

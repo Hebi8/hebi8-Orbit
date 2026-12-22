@@ -1167,6 +1167,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			WorktreePath:      p.WorktreePath,
 			BaseSHA:           p.BaseSHA,
 			InputDeliveryID:   inputDlv,
+			PinInputDelivery:  p.InputDeliveryID != "",
 			DesiredConfig:     mergedCfg,
 			RequiredResources: reqResources,
 			Anchor:            p.Anchor,

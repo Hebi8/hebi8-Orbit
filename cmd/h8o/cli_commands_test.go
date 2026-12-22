@@ -656,3 +656,143 @@ func TestCLICommands_Hebi8InboxAckSafety(t *testing.T) {
 		t.Fatalf("expected 0 POST calls when --all --task has 0 matching unread items, got %d (req=%+v)", postCount, gotAck)
 	}
 }
+
+func TestTasksShowTokenUsage(t *testing.T) {
+	ctx := context.Background()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/tasks/tsk_usage/timeline", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.TaskTimelineResponse{
+			Task: protocol.TaskSummary{
+				TaskID:           "tsk_usage",
+				ProjectID:        "demo-app",
+				Goal:             "measure tokens",
+				State:            protocol.TaskStateCancelled,
+				PreferredAdapter: protocol.AdapterClaude,
+			},
+			TokenUsage: &protocol.TaskTokenUsageSummary{
+				Self: &protocol.TokenUsage{
+					Input:       18410,
+					CachedRead:  12015,
+					CachedWrite: 518,
+					Output:      1254,
+					Thought:     320,
+				},
+				Children: &protocol.TokenUsage{
+					Input:      6400,
+					CachedRead: 4000,
+					Output:     310,
+				},
+				Total: &protocol.TokenUsage{
+					Input:       24810,
+					CachedRead:  16015,
+					CachedWrite: 518,
+					Output:      1564,
+					Thought:     320,
+				},
+				ChildCount:     1,
+				ColdResetCount: 1,
+			},
+			Children: []protocol.ChildTaskView{
+				{
+					TaskID: "tsk_child_1",
+					Title:  "Subprobe",
+					State:  protocol.TaskStateDone,
+					TokenUsage: &protocol.TokenUsage{
+						Input:      6400,
+						CachedRead: 4000,
+						Output:     310,
+					},
+					ColdResetCount: 1,
+				},
+			},
+			Attempts: []protocol.AttemptView{
+				{
+					AttemptNo:  1,
+					AttemptID:  "att_nil",
+					State:      protocol.AttemptSucceeded,
+					MachineID:  "hub-node",
+					Adapter:    protocol.AdapterClaude,
+					TokenUsage: nil,
+				},
+				{
+					AttemptNo:          2,
+					AttemptID:          "att_full",
+					State:              protocol.AttemptCancelled,
+					MachineID:          "hub-node",
+					Adapter:            protocol.AdapterClaude,
+					SessionResetReason: protocol.SessionResetResumeFallback,
+					TokenUsage: &protocol.TokenUsage{
+						Input:       18400,
+						CachedRead:  12000,
+						CachedWrite: 500,
+						Output:      1250,
+						Thought:     320,
+					},
+				},
+				{
+					AttemptNo: 3,
+					AttemptID: "att_cache_write_only",
+					State:     protocol.AttemptFailed,
+					MachineID: "hub-node",
+					Adapter:   protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{
+						CachedWrite: 18,
+					},
+				},
+				{
+					AttemptNo:  4,
+					AttemptID:  "att_zero",
+					State:      protocol.AttemptNeedsVerification,
+					MachineID:  "hub-node",
+					Adapter:    protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{},
+				},
+				{
+					AttemptNo: 5,
+					AttemptID: "att_clamp",
+					State:     protocol.AttemptSucceeded,
+					MachineID: "hub-node",
+					Adapter:   protocol.AdapterClaude,
+					TokenUsage: &protocol.TokenUsage{
+						Input:      10,
+						CachedRead: 15,
+						Output:     4,
+					},
+				},
+			},
+		})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	var out, errBuf bytes.Buffer
+	if err := run(ctx, []string{"tasks", "show", "--hub", ts.URL, "tsk_usage"}, &out, &errBuf); err != nil {
+		t.Fatalf("tasks show failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	got := out.String()
+
+	lines := strings.Split(got, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, "att_nil") || strings.Contains(line, "att_zero") {
+			if i+1 < len(lines) && strings.Contains(lines[i+1], "tokens:") {
+				t.Fatalf("expected empty/nil tokenUsage to be omitted for %q, got %q", line, lines[i+1])
+			}
+		}
+	}
+
+	for _, want := range []string{
+		"Tokens:   in 24810 · cache read 16015 / write 518 · out 1564 (320 thought) (cold resets: 1)",
+		"self: in 18410 · cache read 12015 / write 518 · out 1254 (320 thought)",
+		"children (1): in 6400 · cache read 4000 · out 310",
+		"#2 att_full [cancelled] machine=hub-node adapter=claude reset=resume_fallback",
+		"tokens: in 18400 · cache read 12000 / write 500 · out 1250 (320 thought)",
+		"tokens: in 0 · cache write 18 · out 0",
+		"tokens: in 10 · cache read 15 · out 4",
+		"- tsk_child_1 [done] Subprobe (cold resets: 1)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in tasks show output:\n%s", want, got)
+		}
+	}
+}

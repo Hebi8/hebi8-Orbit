@@ -842,6 +842,7 @@ export function SessionConversation({
           openAnnotations={openAnnotations}
           runtimeConfig={tl.runtimeConfig}
           contextUsage={effectiveContextUsage}
+          tokenUsage={tl.tokenUsage}
           commands={tl.commands ?? undefined}
           commandsAdapter={lastAttempt?.adapter || task.preferredAdapter}
           indicatorMode="context"

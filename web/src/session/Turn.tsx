@@ -41,6 +41,7 @@ import {
   basename,
   childSessionMark,
   cleanMachineName,
+  formatTurnTokenMeta,
   hhmm,
   isAttemptLive,
   sessionMark,
@@ -506,6 +507,7 @@ export const Turn = memo(function Turn({
     : -1;
   const delivery = deliveryIdx >= 0 ? tl.deliveries[deliveryIdx] : undefined;
   const taskIdle = !tl.task.activeAttemptId;
+  const turnTokenMeta = useMemo(() => formatTurnTokenMeta(attempt.tokenUsage, attempt.sessionResetReason), [attempt.tokenUsage, attempt.sessionResetReason]);
   const step = live ? lastLiveStep(segs) : null;
   const hasActiveToolStep = !!step && (step.status === 'in_progress' || step.status === 'pending');
 
@@ -938,6 +940,7 @@ export const Turn = memo(function Turn({
             displayOnly={displayOnly || !!tl.task.archivedAt}
             onJumpToAnchor={onJumpToAnchor}
             jumpFallbackByEventId={jumpFallbackByEventId}
+            turnTokenMeta={live || attempt.state === 'succeeded' ? turnTokenMeta : null}
           />
           {raw.isError && !displayOnly && (
             <div className="it nt">
@@ -1094,12 +1097,32 @@ export const Turn = memo(function Turn({
         <RetryNotice attempt={attempt} taskId={tl.task.taskId} needsVerify={attempt.state === 'needs_verification'} />
       )}
 
-      {!live && attempt.state !== 'succeeded' && (
-        <div className="it done-line">
-          {attemptStateLabel(attempt.state)}
-          {attempt.finishedAt ? ` · ${hhmm(attempt.finishedAt)}` : ''}
-        </div>
-      )}
+      {!live && attempt.state !== 'succeeded' && (() => {
+        const doneTokenText = turnTokenMeta
+          ? turnTokenMeta.isAnomaly
+            ? turnTokenMeta.text
+            : turnTokenMeta.usageText
+          : null;
+        return (
+          <div
+            className="it done-line"
+            style={doneTokenText ? { flexWrap: 'wrap', whiteSpace: 'normal' } : undefined}
+          >
+            {attemptStateLabel(attempt.state)}
+            {attempt.finishedAt ? ` · ${hhmm(attempt.finishedAt)}` : ''}
+            {turnTokenMeta && doneTokenText && (
+              <span
+                className={`mono${turnTokenMeta.isAnomaly ? ' done-token-anomaly' : ''}`}
+                data-token-usage=""
+                title={turnTokenMeta.title}
+              >
+                {' · '}
+                {doneTokenText}
+              </span>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 

@@ -200,6 +200,7 @@ type PendingInputRoute struct {
 	WorktreePath           string                        `json:"worktreePath,omitempty"`
 	BaseSHA                string                        `json:"baseSha,omitempty"`
 	InputDeliveryID        string                        `json:"inputDeliveryId,omitempty"`
+	PinnedInputDelivery    bool                          `json:"pinnedInputDelivery,omitempty"`
 	AnchorCapability       string                        `json:"anchorCapability,omitempty"`
 	Anchor                 *protocol.ProjectAnchorConfig `json:"anchor,omitempty"`
 	ForceNewSession        bool                          `json:"forceNewSession,omitempty"`
@@ -225,6 +226,7 @@ var reservedQueuePayloadKeys = map[string]bool{
 	"worktreePath":           true,
 	"baseSha":                true,
 	"inputDeliveryId":        true,
+	"pinnedInputDelivery":    true,
 	"anchorCapability":       true,
 	"anchor":                 true,
 	"forceNewSession":        true,

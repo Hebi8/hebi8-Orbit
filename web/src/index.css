@@ -167,7 +167,8 @@ select.field {
 .chk { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--fg2); cursor: pointer; user-select: none; }
 .chk input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; flex: none; }
 .hover-meta { opacity: 0; transition: opacity 0.14s ease; }
-.it:hover .hover-meta, .it:focus-within .hover-meta { opacity: 1; }
+.it:hover .hover-meta, .it:focus-within .hover-meta,
+.turn:hover > .turn-token-hover, .turn:focus-within > .turn-token-hover { opacity: 1; }
 
 /* =====================================================================
    App shell
@@ -1191,6 +1192,9 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .tel-pop-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
 .tel-pop-val { font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 10.5px; color: var(--fg2); }
 .tel-pop-val.is-warn { color: var(--warn); }
+.tel-pop-val.is-total { color: var(--fg); font-weight: 500; }
+.tel-pop-usage-row .tel-pop-row-top { align-items: baseline; }
+.tel-pop-usage-row .tel-pop-val { text-align: right; overflow-wrap: anywhere; }
 .tel-pop-reset { font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 10px; color: var(--faint); }
 .tel-meter-bar { width: 100%; height: 4px; border-radius: 99px; background: var(--line2); overflow: hidden; }
 .tel-meter-bar > i { display: block; height: 100%; border-radius: 99px; background: var(--muted); transition: width 0.2s ease; }
@@ -2570,7 +2574,14 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .proc-heading { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 .proc-status { flex: 0 1 auto; }
 .proc-counts { color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proc-reset-meta { color: var(--warn); font-size: 10.5px; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-timer { color: var(--faint); margin-left: auto; flex: none; }
+.proc-reset-meta + .proc-timer { margin-left: 6px; }
+.proc-token-meta { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); font-size: 10.5px; color: var(--faint); line-height: 1.45; overflow-wrap: anywhere; }
+.proc-token-meta.is-anomaly, .done-token-anomaly { color: var(--warn); }
+.turn-token-anomaly { border-left: 1.5px solid var(--warn); padding-left: 12px; margin: 0 0 10px; font-size: 11px; color: var(--warn); line-height: 1.45; overflow-wrap: anywhere; }
+.turn-token-hover { margin: -14px 0 2px; height: 12px; line-height: 12px; padding-left: 112px; min-width: 0; font-size: 10.5px; justify-content: flex-end; pointer-events: none; }
+.turn-token-hover > span { pointer-events: auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-preview { padding-left: 18px; font-size: 12px; line-height: 1.5; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
 .proc-chev { color: var(--faint); flex: none; transition: transform var(--motion-fast); }
 .proc-details.is-open > .proc-summary .proc-chev, .sub-quiet-details[open] > .proc-summary .proc-chev, .proc-row-open { transform: rotate(90deg); }
@@ -4122,7 +4133,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .sess-body:not(.in-drawer):not(.compact) .qb .bub {
     max-width: 68%;
   }
-  .sess-body:not(.in-drawer):not(.compact) .turn > :is(.react-host, .md, .proc-details) {
+  .sess-body:not(.in-drawer):not(.compact) .turn > :is(.react-host, .md, .proc-details, .turn-token-hover, .turn-token-anomaly) {
     max-width: 88%;
   }
 }
@@ -4382,6 +4393,8 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .child-choice .arch-drop-item .ell { white-space: normal; overflow-wrap: anywhere; }
 .child-relations:not(:empty) { padding: 0 12px 6px 7px; margin-top: -2px; font-size: 10.5px; color: var(--muted); }
 .child-relations a, .child-relations > span { display: block; width: fit-content; }
+.child-relations > .child-token-meta { font-size: 10px; color: var(--faint); }
+.child-relations > .child-token-meta.is-anomaly { color: var(--warn); }
 .child-relations details[open] { padding-bottom: 3px; }
 .child-relations details a { padding-left: 9px; }
 .child-peek { max-height: 220px; overflow-y: auto; font-size: 11.5px; color: var(--fg2); }

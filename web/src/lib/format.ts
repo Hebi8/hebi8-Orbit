@@ -5,8 +5,10 @@ import type {
   ChildTaskView,
   InboxItemView,
   PendingInputSource,
+  SessionResetReason,
   TaskState,
   TaskSummary,
+  TokenUsage,
   TriggerKind,
 } from '../generated/protocol';
 
@@ -373,6 +375,113 @@ export function formatTokenCount(n: number): string {
     return `${k.toFixed(1).replace(/\.0$/, '')}k`;
   }
   return String(Math.round(n));
+}
+
+function nonNegativeInt(n?: number | null): number {
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+/**
+ * Formats per-attempt ACP PromptResponse.Usage into compact display text and exact tooltip breakdown.
+ * Matches Go CLI formatting: renders normalized `input`, optional cache read/write, and `output` with
+ * non-additive `thought` annotation. Suppresses empty all-zero objects (`{}`) to avoid `in 0 · out 0` noise.
+ */
+export function formatTokenUsage(u?: TokenUsage | null): { text: string; title: string } | null {
+  if (!u) return null;
+  const input = nonNegativeInt(u.input);
+  const output = nonNegativeInt(u.output);
+  const cachedRead = nonNegativeInt(u.cachedRead);
+  const cachedWrite = nonNegativeInt(u.cachedWrite);
+  const thought = nonNegativeInt(u.thought);
+  if (input === 0 && output === 0 && cachedRead === 0 && cachedWrite === 0 && thought === 0) {
+    return null;
+  }
+
+  const fmtLine = (fmt: (n: number) => string): string => {
+    const parts: string[] = [`in ${fmt(input)}`];
+    if (cachedRead > 0 && cachedWrite > 0) {
+      parts.push(`cache read ${fmt(cachedRead)} / write ${fmt(cachedWrite)}`);
+    } else if (cachedRead > 0) {
+      parts.push(`cache read ${fmt(cachedRead)}`);
+    } else if (cachedWrite > 0) {
+      parts.push(`cache write ${fmt(cachedWrite)}`);
+    }
+    if (thought > 0) {
+      parts.push(`out ${fmt(output)} (${fmt(thought)} thought)`);
+    } else {
+      parts.push(`out ${fmt(output)}`);
+    }
+    return parts.join(' · ');
+  };
+
+  return {
+    text: fmtLine(formatTokenCount),
+    title: fmtLine((n) => String(n)),
+  };
+}
+
+export function formatSessionResetReason(reason?: SessionResetReason | null): string | null {
+  switch (reason) {
+    case 'resume_fallback':
+      return '冷恢复';
+    case 'worktree_switched':
+      return '目录切换';
+    case 'cross_adapter':
+      return '跨栈接力';
+    case 'rollover':
+      return '上下文换代';
+    case 'new_session':
+      return '新会话';
+    default:
+      return null;
+  }
+}
+
+export function isUnexpectedSessionReset(reason?: SessionResetReason | null): boolean {
+  return reason === 'resume_fallback' || reason === 'worktree_switched';
+}
+
+export interface TurnTokenMeta {
+  text: string;
+  title: string;
+  usageText: string | null;
+  resetLabel: string | null;
+  isAnomaly: boolean;
+}
+
+export function formatTurnTokenMeta(
+  u?: TokenUsage | null,
+  resetReason?: SessionResetReason | null,
+): TurnTokenMeta | null {
+  const usage = formatTokenUsage(u);
+  const resetLabel = formatSessionResetReason(resetReason);
+  if (!usage && !resetLabel) return null;
+  const isAnomaly = isUnexpectedSessionReset(resetReason);
+  if (usage && resetLabel) {
+    return {
+      text: `${resetLabel} · ${usage.text}`,
+      title: `${resetLabel} (${resetReason}) · ${usage.title}`,
+      usageText: usage.text,
+      resetLabel,
+      isAnomaly,
+    };
+  }
+  if (resetLabel) {
+    return {
+      text: resetLabel,
+      title: `${resetLabel} (${resetReason})`,
+      usageText: null,
+      resetLabel,
+      isAnomaly,
+    };
+  }
+  return {
+    text: usage!.text,
+    title: usage!.title,
+    usageText: usage!.text,
+    resetLabel: null,
+    isAnomaly: false,
+  };
 }
 
 /** Strictly for `title` / `aria-label` tooltips — never rendered inline in visible prose. */

@@ -17,7 +17,7 @@ type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
 /** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
 export function createPreviewApi(now = Date.now(), pureHub = false) {
   const { boot, network, fleet, part, location, project, bus } = previewWorkspace(now, pureHub);
-  const { timelines, raw, children, board, delivery, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
+  const { timelines, raw, children, tokenUsage, board, delivery, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
   const deliveries = new Map(Array.from(timelines.values()).flatMap((tl) => tl.deliveries.map((d) => [d.deliveryId, d] as const)));
   const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
   const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
@@ -167,8 +167,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
           attemptRawComplete[att.attemptId] = evs.length <= ATTEMPT_RAW_PAGE_SIZE;
         }
       }
+      const liveTokenUsage = tokenUsage(id);
       return structuredClone({
         ...tl,
+        ...(liveTokenUsage ? { tokenUsage: liveTokenUsage } : { tokenUsage: undefined }),
         snapshotSeq: boot.snapshotSeq,
         ...(inline ? { recentAttemptRaw, attemptRawComplete } : {}),
         children: children(id),

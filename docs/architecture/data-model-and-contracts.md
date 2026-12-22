@@ -139,7 +139,8 @@ CREATE TABLE attempts (
   trigger_kind        TEXT NOT NULL CHECK (trigger_kind IN ('initial', 'followup', 'annotation_batch', 'retry', 'deploy', 'workspace_import', 'manual_import', 'child_result')),
   trigger_payload_json TEXT NOT NULL DEFAULT '{}',-- 触发本轮的提示词/批注 ID 列表/审批 ID
   worktree_path       TEXT,                       -- 执行机上的隔离 worktree 路径
-  input_delivery_id   TEXT,                       -- 跨机接力或部署时的上游固定交付 ID
+  input_delivery_id   TEXT,                       -- 本轮输入交付 ID，可由队列出队时解析
+  pinned_input_delivery INTEGER NOT NULL DEFAULT 0, -- 显式指定的输入在重试时保持固定，手工导入也置 1
   base_sha            TEXT,                       -- 审阅基线 SHA（固定为本轮输入起点，不随 worktree 内 commit 漂移）
   output_delivery_id  TEXT,                       -- 本轮产出的交付 ID
   target_env          TEXT,                       -- 仅 ssh_deploy 使用，如 'deploy-vps:prod'，用于同环境串行互斥
@@ -162,10 +163,11 @@ CREATE TABLE attempts (
   lease_token         TEXT NOT NULL,              -- 随机高熵令牌，所有 Runner 回报必须校验匹配
   lease_expires_at    INTEGER NOT NULL,           -- 心跳续租截止时间
   last_acked_outbox   INTEGER NOT NULL DEFAULT 0, -- 严格连续已确认最大 outboxSeq（绝不跨缺口推进）
-  error_code          TEXT,
-  error_detail        TEXT,
-  token_usage_json    TEXT,                       -- {"input":...,"output":...,"cachedRead":...,"thought":...}
-  started_at          INTEGER NOT NULL,
+  error_code           TEXT,
+  error_detail         TEXT,
+  token_usage_json     TEXT,                      -- {"input":...,"output":...,"cachedRead":...,"cachedWrite":...,"thought":...}
+  session_reset_reason TEXT NOT NULL DEFAULT '',  -- resume_fallback | worktree_switched | cross_adapter | rollover | new_session
+  started_at           INTEGER NOT NULL,
   finished_at         INTEGER,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
@@ -188,6 +190,8 @@ CREATE UNIQUE INDEX idx_attempts_one_running_deploy_per_env
   ON attempts(target_env)
   WHERE adapter = 'ssh_deploy' AND target_env IS NOT NULL
     AND state IN ('leased', 'preparing', 'running');
+
+CREATE INDEX idx_attempts_worktree ON attempts(task_id, machine_id, worktree_path);
 
 CREATE INDEX idx_attempts_machine_active
   ON attempts(machine_id, state)
@@ -612,7 +616,7 @@ projects:
 | | `GET /api/tasks?archived=only&topLevelOnly=1` | `machineId` 按最大 `attempt_no` 的机器筛选，与项目和搜索一起在排序、200 条上限前生效。顶层归档全量返回 `projectCounts`、`machineCounts`、`totalCount`。无执行记录的任务不计入任一机器。 |
 | | `POST /api/tasks/:taskId/sources` | 与创建任务的 `sources[]` 共用校验，只写 `link`、`file`、`h8s`、`h8c`。[锚点格式与旧库迁移](../ux/ade-roadmap-and-pipeline-spec.md#wave-1) 保留历史 `nmem` 引用，禁止新增或单独删除。 |
 | | `GET /api/projects/:projectId/tasks` | 任务列表（含当前活跃 `attempt` 状态、`waitingReason`、未决批注数） |
-| | `GET /api/tasks/:taskId/timeline?beforeSeq=&includeRaw=0&inlineRecentRaw=1` | 默认返回 `visibility != 'raw_acp'` 的轻量时间线（供 CLI 轮询、交付物列表与元数据检查零额外开销使用）；对话视图冷启动或未水合挂载时传 `inlineRecentRaw=1`，在首页（`beforeSeq=0`）内联同一只读快照 `snapshotSeq` 下尾部最近 6 个可见轮次的 `recentAttemptRaw`（单轮上限 500 条）与 `attemptRawComplete`，首屏底部 1 RTT 直出正文；更早历史轮次通过全局 `QueryClient` 共享双槽信号量（总并发上限 2，视口附近优先、卸载即弃排队请求）经 `/api/attempts/:attemptId/raw` 补齐，永不折叠或隐藏旧轮次正文 |
+| | `GET /api/tasks/:taskId/timeline?beforeSeq=&includeRaw=0&inlineRecentRaw=1` | 默认返回 `visibility != 'raw_acp'` 的轻量时间线（含任务树累计 `tokenUsage` 汇总 `self`/`children`/`total`/`childCount`/`coldResetCount`，以及每轮 `AttemptView.sessionResetReason`）；对话视图冷启动或未水合挂载时传 `inlineRecentRaw=1`，在首页（`beforeSeq=0`）内联同一只读快照 `snapshotSeq` 下尾部最近 6 个可见轮次的 `recentAttemptRaw`（单轮上限 500 条）与 `attemptRawComplete`，首屏底部 1 RTT 直出正文；更早历史轮次通过全局 `QueryClient` 共享双槽信号量（总并发上限 2，视口附近优先、卸载即弃排队请求）经 `/api/attempts/:attemptId/raw` 补齐，永不折叠或隐藏旧轮次正文 |
 | | `POST /api/tasks/:taskId/followup` | 追加指令或切能力继续；若当前 Attempt 仍在 `running`/`swarm_monitoring`，可选 `mode: 'queue' \| 'fork_new_session'`，绝不往活跃旧 session 硬塞 |
 | | `POST /api/tasks/:taskId/cancel` | 向对应 Runner 发 `attempt.cancel`（转 ACP `session/cancel`） |
 | | `POST /api/tasks/:taskId/retry` | 重试上一轮。若最近一次业务尝试为 `needs_verification`，重试、空闲追问及发送批注均需 `verifiedSite: true`。可省略 `verifiedAttemptId`，去空白后非空时必须匹配该次尝试，否则返回 409。 |
@@ -706,7 +710,7 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 
 | 方向 | 帧 `type` | 关键字段与幂等语义 |
 |---|---|---|
-| Hub → Runner | `attempt.dispatch` | `{ attemptId, taskId, projectId, leaseToken, serverTime, dispatchedAt, leaseExpiresAt, adapter, wbSessionId, providerSessionId?, expectedSessionCwd?, desiredConfig, systemPromptAppend?, inputDelivery?: { deliveryId, gitRef, headSha, blobs[] }, prompt, requiredResources[] }`。Runner 用 `attemptId` 去重，重复收到相同 `attemptId + leaseToken` 直接 ACK。 |
+| Hub → Runner | `attempt.dispatch` | `{ attemptId, taskId, projectId, leaseToken, serverTime, dispatchedAt, leaseExpiresAt, adapter, wbSessionId, providerSessionId?, expectedSessionCwd?, desiredConfig, systemPromptAppend?, inputDelivery?: { deliveryId, gitRef, headSha, reviewBaseSha?, allowWorktreeDrift?, blobs[] }, prompt, requiredResources[] }`。Runner 用 `attemptId` 去重，重复收到相同 `attemptId + leaseToken` 直接 ACK。 输入交付不存在、加载失败或项目不一致时，Hub 以 `ERR_INPUT_DELIVERY` 终止派发。延迟唤醒保留显式指定的交付，优先于同项目上游自动转交的交付。 |
 | Hub → Runner | `attempt.cancel` | `{ attemptId, leaseToken }` → 触发 ACP `session/cancel` 与子进程清理。 |
 | Hub → Runner | `approval.decision` | `{ approvalId, decisionId, attemptId, payloadSha256, optionId, decidedBy }` → Runner 按 `decisionId` 幂等去重；核对内存挂起句柄的 `approvalId + payloadSha256` 一致后回写 ACP `session/request_permission` 响应，再通过统一 Outbox 上报 `approval_ack`。若句柄已不在，回报 `approval.stale`。 |
 | Hub → Runner | `session.close` | `{ wbSessionId, providerSessionId }` → 进入该 session 串行队列并关闭空闲 worker。 |

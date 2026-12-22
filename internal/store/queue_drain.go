@@ -248,7 +248,8 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			RequiredResources:      reqResources,
 			WorktreePath:           p.WorktreePath,
 			BaseSHA:                p.BaseSHA,
-			InputDeliveryID:        inputDlv,
+			InputDeliveryID:        p.InputDeliveryID,
+			PinnedInputDelivery:    p.InputDeliveryID != "",
 			AnchorCapability:       p.AnchorCapability,
 			Anchor:                 p.Anchor,
 			ForceNewSession:        p.ForceNewSession,
@@ -394,6 +395,7 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			WorktreePath:      p.WorktreePath,
 			BaseSHA:           p.BaseSHA,
 			InputDeliveryID:   inputDlv,
+			PinInputDelivery:  p.InputDeliveryID != "",
 			DesiredConfig:     desiredCfg,
 			RequiredResources: reqResources,
 			Anchor:            p.Anchor,
@@ -839,7 +841,9 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			if rt.BaseSHA != "" {
 				baseSHA = rt.BaseSHA
 			}
-			if rt.InputDeliveryID != "" {
+			// Legacy annotation routes can carry the latest ID
+			// observed at enqueue time without an explicit pin.
+			if rt.InputDeliveryID != "" && (pi.Kind != protocol.PendingInputAnnotationBatch || rt.PinnedInputDelivery) {
 				inputDlv = rt.InputDeliveryID
 			}
 			if rt.AnchorCapability != "" {
@@ -901,7 +905,8 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 				}
 			}
 		}
-		// NEW-2: Normal queued followups leave rt.InputDeliveryID empty so latest formal delivery (e.g. D2) is resolved HERE!
+		// Resolve implicit followups and annotations only after the prior turn settles.
+		pinned := inputDlv != ""
 		if inputDlv == "" && latestDlv.Valid {
 			inputDlv = latestDlv.String
 		}
@@ -949,6 +954,7 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			WorktreePath:      worktreePath,
 			BaseSHA:           baseSHA,
 			InputDeliveryID:   inputDlv,
+			PinInputDelivery:  pinned,
 			DesiredConfig:     desiredCfg,
 			RequiredResources: reqResources,
 			Anchor:            anchor,

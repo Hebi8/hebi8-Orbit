@@ -192,6 +192,23 @@ func (s *Store) IngestOutboxBatch(
 	return res, err
 }
 
+func taskHasPriorDispatchedSessionTurnTx(ctx context.Context, tx *sql.Tx, taskID string, beforeAttemptNo int) bool {
+	if beforeAttemptNo <= 1 {
+		return false
+	}
+	var exists int
+	err := tx.QueryRowContext(ctx, `
+		SELECT 1 FROM attempts
+		WHERE task_id = ?
+		  AND attempt_no < ?
+		  AND trigger_kind NOT IN ('rollover_seal', 'manual_import')
+		  AND adapter IN ('agy', 'claude', 'codex')
+		  AND (prompt_dispatched = 1 OR state IN ('succeeded', 'running', 'swarm_monitoring', 'waiting_approval'))
+		LIMIT 1
+	`, taskID, beforeAttemptNo).Scan(&exists)
+	return err == nil
+}
+
 func applyLateHistoryItemTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -331,6 +348,26 @@ func applyLateHistoryItemTx(
 					subActorKind = protocol.ActorAgent
 				}
 			}
+			if rawUsage, ok := subPayload["tokenUsage"]; ok && rawUsage != nil {
+				var usage *protocol.TokenUsage
+				if b, mErr := json.Marshal(rawUsage); mErr == nil && json.Unmarshal(b, &usage) == nil && usage != nil {
+					if _, uErr := tx.ExecContext(ctx, `
+						UPDATE attempts SET token_usage_json = ? WHERE attempt_id = ?
+					`, string(b), att.AttemptID); uErr != nil {
+						return uErr
+					}
+				}
+			}
+			if boolField(subPayload, "sessionLocked") && att.WBSessionID != "" {
+				lockedProvSID := stringField(subPayload, "providerSessionId")
+				if _, uErr := tx.ExecContext(ctx, `
+					UPDATE agent_sessions
+					SET locked = 1, runtime_state = 'dead', last_activity_at = MAX(last_activity_at, ?)
+					WHERE wb_session_id = ? AND (? = '' OR provider_session_id = ? OR COALESCE(provider_session_id, '') = '')
+				`, ts, att.WBSessionID, lockedProvSID, lockedProvSID); uErr != nil {
+					return uErr
+				}
+			}
 			ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 				EventID:    subID,
 				StreamID:   "attempt:" + att.AttemptID,
@@ -355,6 +392,25 @@ func applyLateHistoryItemTx(
 
 	case protocol.OutboxFrameState:
 		lateState := protocol.AttemptState(stringField(item.Payload, "state"))
+		lateReset := protocol.SessionResetReason(stringField(item.Payload, "sessionResetReason"))
+		if lateReset.IsValid() && taskHasPriorDispatchedSessionTurnTx(ctx, tx, att.TaskID, att.AttemptNo) {
+			if _, rErr := tx.ExecContext(ctx, `
+				UPDATE attempts
+				SET session_reset_reason = CASE WHEN session_reset_reason = '' THEN ? ELSE session_reset_reason END
+				WHERE attempt_id = ?
+			`, string(lateReset), att.AttemptID); rErr != nil {
+				return rErr
+			}
+		}
+		var usageJSON string
+		if raw := item.Payload["tokenUsage"]; raw != nil {
+			delete(payload, "tokenUsage")
+			var usage *protocol.TokenUsage
+			if b, err := json.Marshal(raw); err == nil && json.Unmarshal(b, &usage) == nil && usage != nil {
+				usageJSON = string(b)
+				payload["tokenUsage"] = raw
+			}
+		}
 		lateDisp := protocol.AttemptExecutionDisposition(stringField(item.Payload, "executionDisposition"))
 		recvAt := int64Field(item.Payload, "runnerReceivedAt")
 		errDetail := stringField(item.Payload, "errorDetail")
@@ -362,14 +418,17 @@ func applyLateHistoryItemTx(
 			if errDetail == "" {
 				errDetail = "租约在开工前已过期，Runner 已确认未启动执行"
 			}
-			_, _ = tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				UPDATE attempts
 				SET execution_disposition = 'confirmed_unstarted',
 				    error_code = 'LEASE_EXPIRED_UNSTARTED',
 				    error_detail = ?,
+				    token_usage_json = COALESCE(NULLIF(?, ''), token_usage_json),
 				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END
 				WHERE attempt_id = ? AND state = 'expired' AND late_terminal_state = ''
-			`, errDetail, recvAt, recvAt, att.AttemptID)
+			`, errDetail, usageJSON, recvAt, recvAt, att.AttemptID); err != nil {
+				return err
+			}
 			_, _ = tx.ExecContext(ctx, `
 				UPDATE inbox_items
 				SET title = '任务租约超时 · 未启动执行', summary = ?, updated_at = ?
@@ -381,14 +440,17 @@ func applyLateHistoryItemTx(
 			if lateState == protocol.AttemptSucceeded {
 				disp = protocol.ExecutionLateCompleted
 			}
-			_, _ = tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				UPDATE attempts
 				SET execution_disposition = ?,
 				    late_terminal_state = ?,
 				    late_completed_at = CASE WHEN late_completed_at = 0 THEN ? ELSE late_completed_at END,
+				    token_usage_json = COALESCE(NULLIF(?, ''), token_usage_json),
 				    runner_received_at = CASE WHEN runner_received_at = 0 AND ? > 0 THEN ? ELSE runner_received_at END
 				WHERE attempt_id = ?
-			`, string(disp), string(lateState), ts, recvAt, recvAt, att.AttemptID)
+			`, string(disp), string(lateState), ts, usageJSON, recvAt, recvAt, att.AttemptID); err != nil {
+				return err
+			}
 			payload["executionDisposition"] = string(disp)
 			payload["lateTerminalState"] = string(lateState)
 		}
@@ -806,6 +868,10 @@ func applyStateFrameTx(
 	waitingReason := stringField(item.Payload, "waitingReason")
 	resumeState := stringField(item.Payload, "resumeState")
 	sessionLocked := boolField(item.Payload, "sessionLocked")
+	resetReason := protocol.SessionResetReason(stringField(item.Payload, "sessionResetReason"))
+	if !resetReason.IsValid() || (resetReason != "" && !taskHasPriorDispatchedSessionTurnTx(ctx, tx, att.TaskID, att.AttemptNo)) {
+		resetReason = ""
+	}
 	unresolvedRejected := int64Field(item.Payload, "unresolvedRejectedToolCount")
 	recvAt := int64Field(item.Payload, "runnerReceivedAt")
 	execDisp := protocol.AttemptExecutionDisposition(stringField(item.Payload, "executionDisposition"))
@@ -911,7 +977,7 @@ func applyStateFrameTx(
 	if att.WBSessionID != "" {
 		sessState := protocol.SessionLive
 		lockInt := 0
-		if att.TriggerKind != protocol.TriggerRolloverSeal && (newState == protocol.AttemptNeedsVerification || sessionLocked) {
+		if sessionLocked || (att.TriggerKind != protocol.TriggerRolloverSeal && newState == protocol.AttemptNeedsVerification) {
 			sessState = protocol.SessionDead
 			lockInt = 1
 		}
@@ -921,15 +987,21 @@ func applyStateFrameTx(
 		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions
-			SET provider_session_id = COALESCE(NULLIF(?, ''), provider_session_id),
+			SET provider_session_id = CASE
+			        WHEN ? != '' THEN ?
+			        WHEN ? != '' AND ? != cwd THEN NULL
+			        ELSE provider_session_id END,
 			    cwd = COALESCE(NULLIF(?, ''), cwd),
 			    runtime_state = ?,
-			    locked = CASE WHEN ? = 1 THEN 1 ELSE locked END,
+			    locked = CASE
+			        WHEN ? = 1 THEN 1
+			        WHEN ? != '' AND ? != COALESCE(provider_session_id, '') THEN 0
+			        ELSE locked END,
 			    last_synced_attempt_no = CASE WHEN ? = 1 THEN MAX(last_synced_attempt_no, ?) ELSE last_synced_attempt_no END,
 			    last_synced_decision_seq = CASE WHEN ? = 1 THEN MAX(last_synced_decision_seq, ?) ELSE last_synced_decision_seq END,
 			    last_activity_at = ?
 			WHERE wb_session_id = ?
-		`, provSID, worktree, string(sessState), lockInt, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
+		`, provSID, provSID, worktree, worktree, worktree, string(sessState), lockInt, provSID, provSID, advanceSyncInt, att.AttemptNo, advanceSyncInt, att.DispatchedDecisionSeq, ts, att.WBSessionID)
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}
@@ -1040,9 +1112,10 @@ func applyStateFrameTx(
 		    folder_changes_json = COALESCE(?, folder_changes_json),
 		    finished_at = COALESCE(?, finished_at),
 		    wave2_settled = CASE WHEN ? = 1 THEN 0 ELSE wave2_settled END,
-		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END
+		    hebi8_inbox_ack_json = CASE WHEN ? = 1 THEN '' ELSE hebi8_inbox_ack_json END,
+		    session_reset_reason = CASE WHEN ? != '' THEN ? ELSE session_reset_reason END
 		WHERE attempt_id = ?
-	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, resetSettlement, clearHebi8InboxAck, att.AttemptID); err != nil {
+	`, string(newState), resetPromptDispatchedInt, promptDispatchedInt, worktree, baseSHA, compSrcVal, errCodeVal, errDetailVal, string(execDisp), string(execDisp), recvAt, recvAt, resumeStateVal, tokenUsageVal, folderChangesVal, finishedAtVal, resetSettlement, clearHebi8InboxAck, string(resetReason), string(resetReason), att.AttemptID); err != nil {
 		return fmt.Errorf("update attempt state: %w", err)
 	}
 	att.State = newState
