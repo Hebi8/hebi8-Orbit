@@ -82,7 +82,7 @@ function SubscriptionLine({ row, onEdit, readOnly }: { row: Subscription; onEdit
           onConfirm={() => void action.run(() => api.unsubscribeBusTopic(row))} />
       </>}
     </div>
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
   </>;
 }
 

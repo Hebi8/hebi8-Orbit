@@ -262,6 +262,15 @@ func main() {
 				_ = page.LoadURL(target)
 				return
 			}
+			if extURL, ok := resolveGatewayArmExternalURL(e.URL, gateway.Origin(), getHubURL()); ok {
+				e.PreventDefault()
+				go func(target string) {
+					if err := openExternal(target); err != nil {
+						log.Printf("h8o-client: open external arm %s: %v", target, err)
+					}
+				}(extURL)
+				return
+			}
 			if sameOriginStrings(e.URL, gateway.Origin()) {
 				return
 			}
@@ -275,12 +284,16 @@ func main() {
 			}
 		})
 		page.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
-			if strings.TrimSpace(req.URL) != "" {
-				go func(target string) {
-					if err := openExternal(target); err != nil {
-						log.Printf("h8o-client: open external popup %s: %v", target, err)
+			target := strings.TrimSpace(req.URL)
+			if target != "" {
+				if extURL, ok := resolveGatewayArmExternalURL(target, gateway.Origin(), getHubURL()); ok {
+					target = extURL
+				}
+				go func(t string) {
+					if err := openExternal(t); err != nil {
+						log.Printf("h8o-client: open external popup %s: %v", t, err)
 					}
-				}(req.URL)
+				}(target)
 			}
 			return nil
 		})

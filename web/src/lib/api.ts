@@ -1,6 +1,6 @@
 import { isPreview, workspaceKey } from '../preview/mode';
 import { blobPath, cachedBlob, saveBlob } from './blobCache';
-import { parseHubSeqHeader, recordHttpHubSeq } from './freshness';
+import { nextHttpRequestStamp, parseHubSeqHeader, recordHttpHubSeq } from './freshness';
 import { isCurfewActive } from './orbit';
 import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
@@ -332,6 +332,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     headers.set('X-Orbit-Dev-Token', devToken);
   }
 
+  const requestStamp = nextHttpRequestStamp();
   const resp = await fetch(path, {
     ...init,
     method,
@@ -361,7 +362,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
   }
 
   if (hubSeq !== null) {
-    recordHttpHubSeq(hubSeq, method);
+    recordHttpHubSeq(hubSeq, method, path, requestStamp);
   }
 
   return (await resp.json()) as T;

@@ -86,4 +86,32 @@ describe('desktop loopback gateway frontend contracts', () => {
     expect(aSeen).not.toBe(bSeen);
     expect(aSeen).not.toBe(`${SEEN_TASK_KEY_PREFIX}t-1`);
   });
+
+  it('wires SettingsMachinesSection /arm origins to getHubOrigin and pipelines row ErrorLine to action.phase', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const settingsSrc = fs.readFileSync(
+      path.resolve('src/pages/settings/SettingsMachinesSection.tsx'),
+      'utf8',
+    );
+    expect(settingsSrc).toContain('getHubOrigin');
+    expect(settingsSrc).toContain('canonicalizeLoopbackOrigin(effectiveOrigin)');
+    expect(settingsSrc).not.toContain('canonicalizeLoopbackOrigin(window.location.origin)');
+
+    for (const rel of [
+      'src/pages/pipelines/Gates.tsx',
+      'src/pages/pipelines/Relations.tsx',
+      'src/pages/pipelines/Schedules.tsx',
+      'src/pages/pipelines/Sources.tsx',
+      'src/pages/pipelines/Subscriptions.tsx',
+    ]) {
+      const src = fs.readFileSync(path.resolve(rel), 'utf8');
+      expect(src).not.toContain('<ErrorLine error={action.error} />');
+      expect(src).toContain('<ErrorLine error={action.error} phase={action.phase} />');
+    }
+
+    const rtSrc = fs.readFileSync(path.resolve('src/lib/realtimeInvalidations.ts'), 'utf8');
+    expect(rtSrc).toContain('applyArmEvent');
+    expect(rtSrc).toContain("kind.startsWith('arm.')");
+  });
 });

@@ -784,3 +784,58 @@ func TestBridgeAuthorizesWorkbenchOriginAndNoPairedSetupKickout(t *testing.T) {
 		t.Fatalf("unpaired session should fall back to setupOrigin on load error")
 	}
 }
+
+func TestResolveGatewayArmExternalURL(t *testing.T) {
+	gw := "http://127.0.0.1:54321"
+	cases := []struct {
+		name   string
+		target string
+		hub    string
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "local 127.0.0.1 hub canonicalizes to localhost",
+			target: gw + "/arm/req-1",
+			hub:    "http://127.0.0.1:8787",
+			want:   "http://localhost:8787/arm/req-1",
+			wantOK: true,
+		},
+		{
+			name:   "ipv6 loopback hub canonicalizes to localhost",
+			target: gw + "/arm/req-2",
+			hub:    "http://[::1]:8787",
+			want:   "http://localhost:8787/arm/req-2",
+			wantOK: true,
+		},
+		{
+			name:   "https hub preserves origin and query",
+			target: gw + "/arm?setup=tok123",
+			hub:    "https://orbit.example.ts.net",
+			want:   "https://orbit.example.ts.net/arm?setup=tok123",
+			wantOK: true,
+		},
+		{
+			name:   "non-arm gateway route stays inside webview",
+			target: gw + "/#/settings",
+			hub:    "https://orbit.example.ts.net",
+			want:   "",
+			wantOK: false,
+		},
+		{
+			name:   "non-gateway origin is ignored",
+			target: "https://orbit.example.ts.net/arm/req-1",
+			hub:    "https://orbit.example.ts.net",
+			want:   "",
+			wantOK: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := resolveGatewayArmExternalURL(tc.target, gw, tc.hub)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("resolveGatewayArmExternalURL(%q, %q, %q) = (%q, %v), want (%q, %v)", tc.target, gw, tc.hub, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}

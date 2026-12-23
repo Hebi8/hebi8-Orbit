@@ -22,6 +22,12 @@ let lastReadResponseSeq: number | null = null;
 let writeResponseCounter = 0;
 let lastWriteResponseSeq: number | null = null;
 let observedHubSeq = 0;
+let httpRequestStamp = 0;
+
+export function nextHttpRequestStamp(): number {
+  httpRequestStamp += 1;
+  return httpRequestStamp;
+}
 let browserOnlineState: boolean = typeof globalThis.navigator?.onLine === 'boolean' ? globalThis.navigator.onLine : true;
 
 function notify() {
@@ -42,12 +48,20 @@ export function parseHubSeqHeader(raw: string | null | undefined): number | null
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
+type ReadHubSeqListener = (seq: number, path?: string, requestStamp?: number) => void;
+const readResponseListeners = new Set<ReadHubSeqListener>();
+
+export function subscribeReadResponseHubSeq(listener: ReadHubSeqListener): () => void {
+  readResponseListeners.add(listener);
+  return () => readResponseListeners.delete(listener);
+}
+
 /**
  * Monotonically records a Hub sequence number observed on a `2xx` HTTP response.
  * GET/HEAD responses advance `lastReadHubSeq`; mutating responses advance `lastWriteHubSeq` only,
  * so a write response can never tautologically prove a subsequent read has converged.
  */
-export function recordHttpHubSeq(seq: number | null | undefined, method = 'GET'): void {
+export function recordHttpHubSeq(seq: number | null | undefined, method = 'GET', path?: string, requestStamp?: number): void {
   if (typeof seq !== 'number' || !Number.isFinite(seq) || seq < 0) return;
   const upper = method.toUpperCase();
   const isRead = upper === 'GET' || upper === 'HEAD';
@@ -56,6 +70,8 @@ export function recordHttpHubSeq(seq: number | null | undefined, method = 'GET')
   if (isRead) {
     lastReadResponseSeq = seq;
     readResponseCounter += 1;
+    const stamp = requestStamp ?? nextHttpRequestStamp();
+    for (const listener of readResponseListeners) listener(seq, path, stamp);
     if (seq > lastReadHubSeq) {
       lastReadHubSeq = seq;
       changed = true;
@@ -107,11 +123,37 @@ export async function withResponseHubSeq<T>(fn: () => Promise<T>): Promise<{ val
   return { value, hubSeq };
 }
 
-export async function withReadHubSeq<T>(fn: () => Promise<T>): Promise<{ value: T; hubSeq: number | null }> {
-  const beforeCount = readResponseCounter;
-  const value = await fn();
-  const hubSeq = readResponseCounter > beforeCount ? lastReadResponseSeq : null;
-  return { value, hubSeq };
+export interface ReadHubSeqOptions {
+  /** Optional predicate restricting which GET/HEAD response paths satisfy this read barrier. */
+  matchPath?: (path: string) => boolean;
+}
+
+export async function withReadHubSeq<T>(
+  fn: () => Promise<T>,
+  options?: ReadHubSeqOptions,
+): Promise<{ value: T; hubSeq: number | null; count: number }> {
+  const matchPath = options?.matchPath;
+  if (!matchPath) {
+    const beforeCount = readResponseCounter;
+    const value = await fn();
+    const count = readResponseCounter - beforeCount;
+    const hubSeq = count > 0 ? lastReadResponseSeq : null;
+    return { value, hubSeq, count };
+  }
+  const startStamp = httpRequestStamp;
+  const observed: number[] = [];
+  const unsub = subscribeReadResponseHubSeq((seq, path, stamp) => {
+    if ((stamp === undefined || stamp > startStamp) && path !== undefined && matchPath(path)) {
+      observed.push(seq);
+    }
+  });
+  try {
+    const value = await fn();
+    const hubSeq = observed.length > 0 ? Math.min(...observed) : null;
+    return { value, hubSeq, count: observed.length };
+  } finally {
+    unsub();
+  }
 }
 
 export function setBrowserOnline(online: boolean): void {

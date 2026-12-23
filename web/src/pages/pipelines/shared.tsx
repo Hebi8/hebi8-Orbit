@@ -43,6 +43,10 @@ export const usePipeline = () => useContext(PipelineContext)!;
 
 export type ActionPhase = 'idle' | 'submitting' | 'reconciling' | 'applied' | 'error';
 
+export function isBusApiPath(path: string): boolean {
+  return path === '/api/v1/bus' || path.startsWith('/api/v1/bus/') || path.startsWith('/api/v1/bus?');
+}
+
 // Direct calls only. In particular, a write-only password must never become mutation variables.
 export function useAction(operation?: string) {
   const qc = useQueryClient();
@@ -73,12 +77,23 @@ export function useAction(operation?: string) {
         saved?.(value);
         setPhase('reconciling');
       }
-      const { hubSeq: readSeq } = await withReadHubSeq(() => refreshBus(qc, boot));
+      const scope = busScope(boot);
+      const activeBusCount = qc.getQueryCache().findAll({ queryKey: scope, type: 'active' }).length;
+      const { hubSeq: readSeq, count: readCount } = await withReadHubSeq(
+        () => refreshBus(qc, boot, { force: true }),
+        { matchPath: isBusApiPath },
+      );
       const busErrored = qc
-        .getQueriesData({ queryKey: busScope(boot) })
-        .some(([qk]) => qc.getQueryState(qk)?.status === 'error');
-      // Verify causal convergence strictly against the follow-up pipeline projection 2xx read Hub seq.
-      const converged = !busErrored && (writeSeq === null || (readSeq !== null && readSeq >= writeSeq));
+        .getQueryCache()
+        .findAll({ queryKey: scope, type: 'active' })
+        .some((q) => q.state.status === 'error');
+      // Verify causal convergence strictly against /api/v1/bus 2xx read Hub seqs,
+      // or settle when 0 active bus queries were eligible to refetch (e.g. hidden tab after invalidation).
+      const converged =
+        !busErrored &&
+        (activeBusCount === 0 ||
+          writeSeq === null ||
+          (readCount > 0 && readSeq !== null && readSeq >= writeSeq));
       if (mounted.current) {
         setPhase(converged ? 'applied' : 'reconciling');
         if (converged) {

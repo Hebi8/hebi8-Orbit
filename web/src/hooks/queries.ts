@@ -126,10 +126,11 @@ export function useBusQuery<T>(key: readonly unknown[], read: () => Promise<T>, 
   });
 }
 
-export function refreshBus(qc: QueryClient, boot?: BootstrapResponse) {
+export function refreshBus(qc: QueryClient, boot?: BootstrapResponse, options?: { force?: boolean }) {
+  const force = Boolean(options?.force);
   return qc.invalidateQueries({
     queryKey: boot ? busScope(boot) : [BUS_KEY],
-    refetchType: document.hidden ? 'none' : 'active',
+    refetchType: force || !document.hidden ? 'active' : 'none',
   });
 }
 

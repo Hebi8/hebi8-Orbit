@@ -14,6 +14,7 @@ import {
   reportSnapshotQuery,
   resetFreshnessForTests,
   unregisterSnapshot,
+  nextHttpRequestStamp,
   withReadHubSeq,
   withResponseHubSeq,
 } from '../src/lib/freshness.ts';
@@ -485,5 +486,104 @@ describe('unified 3-stage command receipts & monotonic approval merge', () => {
     // No read response during withReadHubSeq yields null.
     const noRead = await withReadHubSeq(async () => 'cached');
     expect(noRead.hubSeq).toBe(null);
+  });
+
+  it('scopes withReadHubSeq by matchPath so unrelated GETs never falsely converge pipeline writes', async () => {
+    const { isBusApiPath } = await import('../src/pages/pipelines/shared.tsx');
+    expect(isBusApiPath('/api/v1/bus/backplane?includeSettled=0')).toBe(true);
+    expect(isBusApiPath('/api/v1/bus/webhooks')).toBe(true);
+    expect(isBusApiPath('/api/bootstrap')).toBe(false);
+    expect(isBusApiPath('/api/tasks')).toBe(false);
+
+    // Only an unrelated /api/bootstrap GET resolves -> count=0, hubSeq=null.
+    const unrelatedOnly = await withReadHubSeq(
+      async () => {
+        recordHttpHubSeq(999, 'GET', '/api/bootstrap');
+      },
+      { matchPath: isBusApiPath },
+    );
+    expect(unrelatedOnly.count).toBe(0);
+    expect(unrelatedOnly.hubSeq).toBeNull();
+
+    // Mixed concurrent GETs: minimum across matching bus paths governs convergence.
+    const mixed = await withReadHubSeq(
+      async () => {
+        recordHttpHubSeq(120, 'GET', '/api/bootstrap');
+        recordHttpHubSeq(105, 'GET', '/api/v1/bus/backplane');
+        recordHttpHubSeq(98, 'GET', '/api/v1/bus/webhooks');
+      },
+      { matchPath: isBusApiPath },
+    );
+    expect(mixed.count).toBe(2);
+    expect(mixed.hubSeq).toBe(98);
+    expect(mixed.hubSeq >= 100).toBe(false);
+  });
+
+  it('forces active bus refetch and invalidates inactive bus queries when document.hidden is true', async () => {
+    const { refreshBus, busScope } = await import('../src/hooks/queries.ts');
+    const hadDocument = 'document' in globalThis;
+    const prevDocument = globalThis.document;
+    globalThis.document = { hidden: true };
+    try {
+      const qc = new QueryClient();
+      const boot = { workspaceName: 'w', setup: { discoveryId: 'd1', hubOrigin: 'https://hub.example' } };
+      const scope = busScope(boot);
+      const activeKey = [...scope, 'webhooks'];
+      const inactiveKey = [...scope, 'rss'];
+
+      const activeFetch = vi.fn(async () => ({ webhooks: [] }));
+      const inactiveFetch = vi.fn(async () => ({ sources: [] }));
+
+      const unsub = qc.getQueryCache().subscribe(() => {});
+      await qc.prefetchQuery({ queryKey: inactiveKey, queryFn: inactiveFetch });
+      await qc.prefetchQuery({ queryKey: activeKey, queryFn: activeFetch });
+      const { QueryObserver } = await import('@tanstack/react-query');
+      const observer = new QueryObserver(qc, {
+        queryKey: activeKey,
+        queryFn: activeFetch,
+        enabled: true,
+        networkMode: 'always',
+        staleTime: Infinity,
+      });
+      const unsubObs = observer.subscribe(() => {});
+      expect(qc.getQueryCache().findAll({ queryKey: activeKey, type: 'active' }).length).toBe(1);
+
+      activeFetch.mockClear();
+      inactiveFetch.mockClear();
+
+      // Default refreshBus skips refetch while hidden but still invalidates.
+      await refreshBus(qc, boot);
+      expect(activeFetch).toHaveBeenCalledTimes(0);
+      expect(qc.getQueryState(activeKey)?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(inactiveKey)?.isInvalidated).toBe(true);
+
+      // Forced post-write refreshBus refetches active query even while hidden.
+      await refreshBus(qc, boot, { force: true });
+      expect(activeFetch).toHaveBeenCalledTimes(1);
+      expect(inactiveFetch).toHaveBeenCalledTimes(0);
+      expect(qc.getQueryState(inactiveKey)?.isInvalidated).toBe(true);
+
+      unsubObs();
+      unsub();
+    } finally {
+      if (hadDocument) globalThis.document = prevDocument;
+      else delete globalThis.document;
+    }
+  });
+});
+
+describe('pre-write in-flight GET requestStamp isolation', () => {
+  it('ignores delayed pre-write GET responses that started before withReadHubSeq', async () => {
+    const preWriteStamp = nextHttpRequestStamp();
+    const res = await withReadHubSeq(
+      async () => {
+        const postWriteStamp = nextHttpRequestStamp();
+        recordHttpHubSeq(98, 'GET', '/api/v1/bus/subscriptions', preWriteStamp);
+        recordHttpHubSeq(105, 'GET', '/api/v1/bus/subscriptions', postWriteStamp);
+      },
+      { matchPath: (p) => p.startsWith('/api/v1/bus') },
+    );
+    expect(res.count).toBe(1);
+    expect(res.hubSeq).toBe(105);
   });
 });

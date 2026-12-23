@@ -1390,3 +1390,47 @@ func gatewayRandomHex(nBytes int) (string, error) {
 	}
 	return hex.EncodeToString(b), nil
 }
+
+func isArmPath(p string) bool {
+	return p == "/arm" || strings.HasPrefix(p, "/arm/")
+}
+
+// resolveGatewayArmExternalURL intercepts navigations or popups targeting the
+// internal loopback gateway's /arm or /arm/* paths, rewrites the origin to the
+// real Hub URL (canonicalizing 127.0.0.1/::1 loopback hosts to localhost for
+// WebAuthn compatibility), and returns (externalURL, true).
+func resolveGatewayArmExternalURL(targetURL, gatewayOrigin, hubURL string) (string, bool) {
+	if strings.TrimSpace(gatewayOrigin) == "" || !sameOriginStrings(targetURL, gatewayOrigin) {
+		return "", false
+	}
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || !isArmPath(u.Path) {
+		return "", false
+	}
+	hub := strings.TrimSpace(hubURL)
+	if hub == "" {
+		return "", false
+	}
+	hu, err := url.Parse(hub)
+	if err != nil || hu.Scheme == "" || hu.Host == "" {
+		return "", false
+	}
+	host := hu.Hostname()
+	port := hu.Port()
+	if host == "127.0.0.1" || host == "::1" || host == "0.0.0.0" {
+		if port != "" {
+			hu.Host = "localhost:" + port
+		} else {
+			hu.Host = "localhost"
+		}
+	}
+	out := &url.URL{
+		Scheme:   hu.Scheme,
+		Host:     hu.Host,
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		RawQuery: u.RawQuery,
+		Fragment: u.Fragment,
+	}
+	return out.String(), true
+}
