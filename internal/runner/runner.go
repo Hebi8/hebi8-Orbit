@@ -520,6 +520,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		}
 	}
 	r.coalescer = NewChunkCoalescer(cfg.ChunkCoalesceWindow, r.flushCoalescedChunk)
+	r.registerDefaultMeshHandlers()
 	return r, nil
 }
 

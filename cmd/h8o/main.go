@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -61,6 +62,13 @@ var (
 
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		var exitErr *cliExitError
+		if errors.As(err, &exitErr) {
+			if !exitErr.silent && exitErr.msg != "" {
+				fmt.Fprintf(os.Stderr, "h8o: %s\n", exitErr.msg)
+			}
+			os.Exit(exitErr.code)
+		}
 		fmt.Fprintf(os.Stderr, "h8o: %v\n", err)
 		os.Exit(1)
 	}
@@ -124,6 +132,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runDoctor(ctx, args[1:], stdout, stderr)
 	case "open":
 		return runOpen(ctx, args[1:], stdout, stderr)
+	case "exec":
+		return runExec(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "sh":
+		return runSh(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "cp":
+		return runCP(ctx, args[1:], stdout, stderr)
+	case "forward":
+		return runForward(ctx, args[1:], stdout, stderr)
+	case "dial":
+		return runDial(ctx, args[1:], os.Stdin, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", args[0])
@@ -136,6 +154,11 @@ func printUsage(w io.Writer) {
   h8o pair [--runner|--client|--both] [--machine <id>]    Generate a one-time pairing code & wait for node
   h8o join <hub-url> <pair-code> [--no-runner] [--service] Join an existing hebi8/orbit network
   h8o discover [--json]                                   Scan Tailscale & local ports for hebi8/orbit Hubs
+  h8o exec [flags] <machine> [--] <command> [args...]     Run a non-TTY command directly on a mesh node
+  h8o sh [flags] <machine> [--] [command...]              Open an interactive shell or run a command on a mesh node
+  h8o cp [flags] <src...> <dst>                           Copy files/dirs across local and mesh nodes
+  h8o forward [flags] <machine> <[bind:]lport:rport|port> Forward local TCP port(s) to target node loopback
+  h8o dial [flags] <machine> <port>                       Bridge stdin/stdout to target node loopback TCP port
   h8o agents [list|check|test|install|enable|disable] ... Inspect and configure machine Agents
   h8o machines [ls|rename|rm] ...                         Manage connected machines
   h8o projects [ls|add|rm] ...                            Manage registered projects
