@@ -237,6 +237,31 @@ func (s *Store) AppendEvent(ctx context.Context, p AppendEventParams) (protocol.
 	return out, err
 }
 
+// AppendGlobalEvent inserts a global event into events and returns the committed record with seq.
+func (s *Store) AppendGlobalEvent(ctx context.Context, kind protocol.EventKind, actorKind protocol.ActorKind, actorID string, payload map[string]any) (protocol.EventRecord, error) {
+	if actorKind == "" {
+		actorKind = protocol.ActorSystem
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = string(actorKind)
+	}
+	var ev protocol.EventRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		ev, txErr = insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "global",
+			ActorKind:  actorKind,
+			ActorID:    actorID,
+			Kind:       kind,
+			Visibility: protocol.VisibilityTimeline,
+			Payload:    payload,
+			CreatedAt:  time.Now().UnixMilli(),
+		})
+		return txErr
+	})
+	return ev, err
+}
+
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)

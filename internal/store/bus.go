@@ -623,9 +623,16 @@ func (s *Store) GetWorkspacePresence(ctx context.Context) (protocol.WorkspacePre
 
 // SetWorkspacePresence updates the retained global owner presence state atomically.
 func (s *Store) SetWorkspacePresence(ctx context.Context, status protocol.WorkspacePresenceStatus, note string) (protocol.WorkspacePresence, error) {
+	out, _, err := s.SetWorkspacePresenceWithEvent(ctx, status, note, protocol.ActorSystem, string(protocol.ActorSystem))
+	return out, err
+}
+
+// SetWorkspacePresenceWithEvent updates workspace presence and appends EventBusStateChanged
+// inside the same SQLite transaction for post-commit broadcast.
+func (s *Store) SetWorkspacePresenceWithEvent(ctx context.Context, status protocol.WorkspacePresenceStatus, note string, actorKind protocol.ActorKind, actorID string) (protocol.WorkspacePresence, *protocol.EventRecord, error) {
 	status = protocol.WorkspacePresenceStatus(strings.ToLower(strings.TrimSpace(string(status))))
 	if !status.IsValid() {
-		return protocol.WorkspacePresence{}, fmt.Errorf("%w: invalid workspace presence status %q (expected online|sleeping|away|focus)", ErrInvalidInput, status)
+		return protocol.WorkspacePresence{}, nil, fmt.Errorf("%w: invalid workspace presence status %q (expected online|sleeping|away|focus)", ErrInvalidInput, status)
 	}
 	note = strings.TrimSpace(note)
 	if runes := []rune(note); len(runes) > 400 {
@@ -633,6 +640,7 @@ func (s *Store) SetWorkspacePresence(ctx context.Context, status protocol.Worksp
 	}
 	now := time.Now().UnixMilli()
 	var out protocol.WorkspacePresence
+	var evPtr *protocol.EventRecord
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var prevUpdated int64
 		_ = tx.QueryRowContext(ctx, `SELECT updated_at FROM workspace_presence WHERE id = 'default'`).Scan(&prevUpdated)
@@ -654,9 +662,33 @@ func (s *Store) SetWorkspacePresence(ctx context.Context, status protocol.Worksp
 			Note:      note,
 			UpdatedAt: now,
 		}
+		if actorKind == "" {
+			actorKind = protocol.ActorSystem
+		}
+		if strings.TrimSpace(actorID) == "" {
+			actorID = string(actorKind)
+		}
+		ev, evErr := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "global",
+			ActorKind:  actorKind,
+			ActorID:    actorID,
+			Kind:       protocol.EventBusStateChanged,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"source": "hub",
+				"scope":  "presence",
+				"action": "set",
+				"status": string(status),
+			},
+			CreatedAt: now,
+		})
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
 		return nil
 	})
-	return out, err
+	return out, evPtr, err
 }
 
 // TaskBusContext holds authoritative Hop-TTL and trace lineage fields for a task.

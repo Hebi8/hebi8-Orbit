@@ -217,6 +217,29 @@ func enforceChildNoDeployGuard(parentTaskID string, route resolvedRoute) error {
 	return nil
 }
 
+func (s *Server) dispatchAttemptFastReturn(ctx context.Context, att store.AttemptRecord, meta attemptDispatchMeta) bool {
+	dispatched, _ := s.dispatchAttemptFastReturnStatus(ctx, att, meta)
+	return dispatched
+}
+
+func (s *Server) dispatchAttemptFastReturnStatus(ctx context.Context, att store.AttemptRecord, meta attemptDispatchMeta) (dispatched bool, pending bool) {
+	attCopy := att
+	dispCh := make(chan bool, 1)
+	go func() {
+		dispCtx, dispCancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer dispCancel()
+		dispCh <- s.dispatchAttemptRecordWithMeta(dispCtx, attCopy, meta)
+	}()
+	timer := time.NewTimer(runnerFastEnqueueBudget)
+	defer timer.Stop()
+	select {
+	case ok := <-dispCh:
+		return ok, false
+	case <-timer.C:
+		return false, true
+	}
+}
+
 func (s *Server) createTaskInternal(
 	ctx context.Context,
 	projectID string,
@@ -225,7 +248,7 @@ func (s *Server) createTaskInternal(
 	actorID string,
 	idempHeader string,
 ) (protocol.CreateTaskResponse, int, string, error) {
-	resp, _, status, code, err := s.createTaskInternalWithGuards(ctx, projectID, req, actorKind, actorID, idempHeader, nil, nil)
+	resp, _, status, code, err := s.createTaskInternalWithGuardsFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, nil, nil, true)
 	return resp, status, code, err
 }
 
@@ -238,7 +261,7 @@ func (s *Server) createTaskInternalWithPA(
 	idempHeader string,
 	paIdemp *store.PAActionIdempotencySpec,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithGuards(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, nil)
+	return s.createTaskInternalWithGuardsFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, nil, false)
 }
 
 func (s *Server) createTaskInternalWithGuards(
@@ -251,7 +274,21 @@ func (s *Server) createTaskInternalWithGuards(
 	paIdemp *store.PAActionIdempotencySpec,
 	runnerGuard *store.RunnerParentControlGuard,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalFull(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, nil)
+	return s.createTaskInternalWithGuardsFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, false)
+}
+
+func (s *Server) createTaskInternalWithGuardsFastReturn(
+	ctx context.Context,
+	projectID string,
+	req protocol.CreateTaskRequest,
+	actorKind protocol.ActorKind,
+	actorID string,
+	idempHeader string,
+	paIdemp *store.PAActionIdempotencySpec,
+	runnerGuard *store.RunnerParentControlGuard,
+	fastReturn bool,
+) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, nil, nil, fastReturn)
 }
 
 func (s *Server) createTaskInternalFull(
@@ -265,7 +302,7 @@ func (s *Server) createTaskInternalFull(
 	runnerGuard *store.RunnerParentControlGuard,
 	busWakeReceipt *store.BusWakeReceipt,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGate(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, nil)
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, nil, false)
 }
 
 func (s *Server) createTaskInternalWithReviewGate(
@@ -279,6 +316,22 @@ func (s *Server) createTaskInternalWithReviewGate(
 	runnerGuard *store.RunnerParentControlGuard,
 	busWakeReceipt *store.BusWakeReceipt,
 	reviewGateBind *store.ReviewGateBindSpec,
+) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, reviewGateBind, false)
+}
+
+func (s *Server) createTaskInternalWithReviewGateFastReturn(
+	ctx context.Context,
+	projectID string,
+	req protocol.CreateTaskRequest,
+	actorKind protocol.ActorKind,
+	actorID string,
+	idempHeader string,
+	paIdemp *store.PAActionIdempotencySpec,
+	runnerGuard *store.RunnerParentControlGuard,
+	busWakeReceipt *store.BusWakeReceipt,
+	reviewGateBind *store.ReviewGateBindSpec,
+	fastReturn bool,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.CreateTaskResponse
 	req.Goal = strings.TrimSpace(req.Goal)
@@ -544,7 +597,7 @@ func (s *Server) createTaskInternalWithReviewGate(
 			}
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
-		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *res.Attempt, attemptDispatchMeta{
+		meta := attemptDispatchMeta{
 			promptOverride:      dec.prompt,
 			rawPrompt:           promptForAttempt,
 			promptPreDecorated:  true,
@@ -552,12 +605,17 @@ func (s *Server) createTaskInternalWithReviewGate(
 			presenceSeenAt:      dec.presenceSeenAt,
 			hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
 			swarmIdleTimeoutMs:  req.SwarmIdleTimeoutMs,
-		})
+		}
+		if fastReturn {
+			dispatched = s.dispatchAttemptFastReturn(ctx, *res.Attempt, meta)
+		} else {
+			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *res.Attempt, meta)
+		}
 	}
 
 	var attView *protocol.AttemptView
 	if res.Attempt != nil {
-		v := res.Attempt.AttemptView
+		v := s.refreshAttemptViewIfDispatched(ctx, res.Attempt.AttemptView, dispatched)
 		attView = &v
 	}
 
@@ -754,6 +812,24 @@ func (s *Server) followupTaskInternalWithReviewGate(
 	runnerGuard *store.RunnerParentControlGuard,
 	delegationSent *store.RecordDelegationSentParams,
 	reviewGateClear *store.ReviewGateStepClearSpec,
+) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.followupTaskInternalWithFastReturn(ctx, taskID, req, triggerKind, actorKind, actorID, payloadExtra, paIdemp, childNotif, runnerGuard, delegationSent, reviewGateClear, false)
+}
+
+func (s *Server) followupTaskInternalWithFastReturn(
+	ctx context.Context,
+	taskID string,
+	req protocol.FollowupTaskRequest,
+	triggerKind protocol.TriggerKind,
+	actorKind protocol.ActorKind,
+	actorID string,
+	payloadExtra map[string]any,
+	paIdemp *store.PAActionIdempotencySpec,
+	childNotif *store.ChildNotificationDelivery,
+	runnerGuard *store.RunnerParentControlGuard,
+	delegationSent *store.RecordDelegationSentParams,
+	reviewGateClear *store.ReviewGateStepClearSpec,
+	fastReturn bool,
 ) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.FollowupTaskResponse
 	req.Message = strings.TrimSpace(req.Message)
@@ -1008,14 +1084,19 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			if decErr != nil {
 				dec.prompt = s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
 			}
-			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *forkRes.Attempt, attemptDispatchMeta{
+			meta := attemptDispatchMeta{
 				promptOverride:      dec.prompt,
 				rawPrompt:           req.Message,
 				promptPreDecorated:  true,
 				hasHebi8Opening:     dec.hasHebi8Opening,
 				presenceSeenAt:      dec.presenceSeenAt,
 				hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
-			})
+			}
+			if fastReturn {
+				dispatched = s.dispatchAttemptFastReturn(ctx, *forkRes.Attempt, meta)
+			} else {
+				dispatched = s.dispatchAttemptRecordWithMeta(ctx, *forkRes.Attempt, meta)
+			}
 			v := forkRes.Attempt.AttemptView
 			attView = &v
 		}
@@ -1217,15 +1298,20 @@ func (s *Server) followupTaskInternalWithReviewGate(
 			}
 			return resp, nil, http.StatusInternalServerError, "ERR_HEBI8_OPENING", decErr
 		}
-		dispatched = s.dispatchAttemptRecordWithMeta(ctx, *subRes.Attempt, attemptDispatchMeta{
+		meta := attemptDispatchMeta{
 			promptOverride:      dec.prompt,
 			rawPrompt:           req.Message,
 			promptPreDecorated:  true,
 			hasHebi8Opening:     dec.hasHebi8Opening,
 			presenceSeenAt:      dec.presenceSeenAt,
 			hebi8InboxShownSeqs: dec.hebi8InboxShownSeqs,
-		})
-		v := subRes.Attempt.AttemptView
+		}
+		if fastReturn {
+			dispatched = s.dispatchAttemptFastReturn(ctx, *subRes.Attempt, meta)
+		} else {
+			dispatched = s.dispatchAttemptRecordWithMeta(ctx, *subRes.Attempt, meta)
+		}
+		v := s.refreshAttemptViewIfDispatched(ctx, subRes.Attempt.AttemptView, dispatched)
 		attView = &v
 	}
 	resp = protocol.FollowupTaskResponse{
@@ -1244,7 +1330,7 @@ func (s *Server) handleFollowupTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
-	resp, status, code, err := s.followupTaskInternal(r.Context(), taskID, req, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
+	resp, _, status, code, err := s.followupTaskInternalWithFastReturn(r.Context(), taskID, req, protocol.TriggerFollowup, actorKindFromContext(r.Context()), actorFromContext(r.Context()), nil, nil, nil, nil, nil, nil, true)
 	if err != nil {
 		writeAPIError(w, status, code, err.Error())
 		return
@@ -1415,10 +1501,11 @@ func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 		s.triggerChildNotificationDrainAsync()
 	}
 	s.syncBusTaskPresenceFromStore(r.Context(), updatedTask.TaskID)
-	dispatched := s.dispatchAttemptRecord(r.Context(), att, "", 0)
+	dispatched := s.dispatchAttemptFastReturn(r.Context(), att, attemptDispatchMeta{})
+	attView := s.refreshAttemptViewIfDispatched(r.Context(), att.AttemptView, dispatched)
 	writeJSON(w, http.StatusCreated, protocol.RetryTaskResponse{
 		Task:       updatedTask,
-		Attempt:    att.AttemptView,
+		Attempt:    attView,
 		Dispatched: dispatched,
 	})
 }
@@ -1743,8 +1830,8 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 	dispatched := false
 	var attView *protocol.AttemptView
 	if res.Attempt != nil {
-		dispatched = s.dispatchAttemptRecord(r.Context(), *res.Attempt, "", 0)
-		v := res.Attempt.AttemptView
+		dispatched = s.dispatchAttemptFastReturn(r.Context(), *res.Attempt, attemptDispatchMeta{})
+		v := s.refreshAttemptViewIfDispatched(r.Context(), res.Attempt.AttemptView, dispatched)
 		attView = &v
 	}
 
@@ -1755,6 +1842,16 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 		PendingInput: res.PendingInput,
 		Dispatched:   dispatched,
 	})
+}
+
+func (s *Server) refreshAttemptViewIfDispatched(ctx context.Context, view protocol.AttemptView, dispatched bool) protocol.AttemptView {
+	if !dispatched || s == nil || s.store == nil || view.AttemptID == "" {
+		return view
+	}
+	if fresh, err := s.store.GetAttemptRecord(ctx, view.AttemptID); err == nil {
+		return fresh.AttemptView
+	}
+	return view
 }
 
 func (s *Server) handleGetTaskBoard(w http.ResponseWriter, r *http.Request) {
@@ -1849,6 +1946,7 @@ func (s *Server) deliverBoardMessageMentions(
 	delivered := map[string]bool{}
 	anyConsumed := false
 
+	budgetDeadline := time.Now().Add(runnerFastEnqueueBudget)
 	deliverToTask := func(targetTaskID, boardMemberName, mentionLabel string) {
 		targetTaskID = strings.TrimSpace(targetTaskID)
 		if targetTaskID == "" || targetTaskID == senderTaskID {
@@ -1867,10 +1965,11 @@ func (s *Server) deliverBoardMessageMentions(
 		if targetTaskID != boardTaskID {
 			extra["boardWorkerTaskId"] = targetTaskID
 		}
-		fResp, _, _, fErr := s.followupTaskWithExtra(ctx, targetTaskID, protocol.FollowupTaskRequest{
+		req := protocol.FollowupTaskRequest{
 			Message: fmt.Sprintf("[Board @%s] %s", mentionLabel, msg.Body),
 			Mode:    protocol.FollowupModeQueue,
-		}, actorKind, actorID, extra)
+		}
+		fResp, _, _, _, fErr := s.followupTaskInternalWithFastReturn(ctx, targetTaskID, req, protocol.TriggerFollowup, actorKind, actorID, extra, nil, nil, nil, nil, nil, true)
 		if fErr == nil && fResp.Attempt != nil {
 			anyConsumed = true
 		}
@@ -1885,7 +1984,24 @@ func (s *Server) deliverBoardMessageMentions(
 		if err != nil || attRec.State != protocol.AttemptSwarmMonitoring || !s.runners.IsConnected(attRec.MachineID) {
 			return false
 		}
-		return s.runners.SendBoardMessage(attRec.MachineID, protocol.BoardMessageDispatchFrame{
+		remaining := time.Until(budgetDeadline)
+		if remaining <= 0 {
+			frame := protocol.BoardMessageDispatchFrame{
+				Type:          protocol.RunnerMsgBoardMessage,
+				AttemptID:     attRec.AttemptID,
+				TaskID:        boardTaskID,
+				MessageID:     msg.MessageID,
+				Seq:           msg.Seq,
+				AuthorName:    msg.AuthorName,
+				TargetMention: memberName,
+				Body:          msg.Body,
+			}
+			go func(machineID string, f protocol.BoardMessageDispatchFrame) {
+				_ = s.runners.SendBoardMessageWithTimeout(machineID, f, runnerFastEnqueueBudget)
+			}(attRec.MachineID, frame)
+			return true
+		}
+		sendErr := s.runners.SendBoardMessageWithTimeout(attRec.MachineID, protocol.BoardMessageDispatchFrame{
 			Type:          protocol.RunnerMsgBoardMessage,
 			AttemptID:     attRec.AttemptID,
 			TaskID:        boardTaskID,
@@ -1894,7 +2010,16 @@ func (s *Server) deliverBoardMessageMentions(
 			AuthorName:    msg.AuthorName,
 			TargetMention: memberName,
 			Body:          msg.Body,
-		}) == nil
+		}, remaining)
+		if sendErr == nil {
+			return true
+		}
+		// Only fall back to creating a followup when proven unsent (disconnected / queue full).
+		// If already enqueued into sendCh and write completion timed out, do NOT duplicate.
+		if !errors.Is(sendErr, ErrRunnerFrameProvenUnsent) {
+			return true
+		}
+		return false
 	}
 
 	switch {

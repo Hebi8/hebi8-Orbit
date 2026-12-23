@@ -157,6 +157,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/subscriptions/list", s.handleListSubscriptions)
 
 	s.mux.HandleFunc("POST /v1/events/ingest", s.handleIngestEvent)
+	s.mux.HandleFunc("GET /v1/events/wait", s.handleEventsWait)
 
 	s.mux.HandleFunc("POST /v1/rss/upsert", s.handleUpsertRSS)
 	s.mux.HandleFunc("POST /v1/rss/delete", s.handleDeleteRSS)
@@ -1007,4 +1008,56 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(payload)
+}
+
+func (s *Server) handleEventsWait(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var afterSeq int64
+	if raw := strings.TrimSpace(q.Get("after_seq")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid after_seq")
+			return
+		}
+		afterSeq = v
+	}
+	waitMs := 0
+	if raw := strings.TrimSpace(q.Get("wait_ms")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid wait_ms")
+			return
+		}
+		waitMs = v
+	}
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs > 25000 {
+		waitMs = 25000
+	}
+
+	// Obtain the broadcast channel BEFORE reading CurrentBusSeq to guarantee zero missed commits.
+	waitCh := s.store.ChangeWaitCh()
+	curSeq, err := s.store.CurrentBusSeq(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if curSeq > afterSeq || waitMs == 0 {
+		writeJSON(w, http.StatusOK, map[string]int64{"bus_seq": curSeq})
+		return
+	}
+
+	timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-waitCh:
+	case <-timer.C:
+	case <-r.Context().Done():
+	case <-s.shutdownCh:
+	}
+
+	curSeq, _ = s.store.CurrentBusSeq(context.Background())
+	writeJSON(w, http.StatusOK, map[string]int64{"bus_seq": curSeq})
 }

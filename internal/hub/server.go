@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -290,7 +292,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 
 	s.lifeCtx, s.lifeCancel = context.WithCancel(ctx)
 	s.initUpdates(opts.HubVersion, opts.Executable, opts.Restart)
-	s.router = s.buildRouter()
+	s.router = s.hubSeqHeaderMiddleware(s.buildRouter())
 	// Retry any pending frozen delivery directory cleanups recorded in SQLite from prior runs.
 	s.retryPendingDeliveryCleanups(ctx)
 	s.setupTailscaleState()
@@ -1557,5 +1559,71 @@ func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, protocol.APIError{
 		Code:    code,
 		Message: msg,
+	})
+}
+
+type hubSeqHeaderResponseWriter struct {
+	http.ResponseWriter
+	ctx      context.Context
+	store    *store.Store
+	stamped  bool
+	hijacked bool
+}
+
+func (rw *hubSeqHeaderResponseWriter) stampSeq() {
+	if rw.stamped || rw.hijacked || rw.store == nil {
+		return
+	}
+	rw.stamped = true
+	if rw.Header().Get("X-Orbit-Hub-Seq") != "" {
+		return
+	}
+	if seq, err := rw.store.MaxEventSeq(rw.ctx); err == nil {
+		rw.Header().Set("X-Orbit-Hub-Seq", strconv.FormatInt(seq, 10))
+	}
+}
+
+func (rw *hubSeqHeaderResponseWriter) WriteHeader(statusCode int) {
+	rw.stampSeq()
+	rw.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (rw *hubSeqHeaderResponseWriter) Write(p []byte) (int, error) {
+	rw.stampSeq()
+	return rw.ResponseWriter.Write(p)
+}
+
+func (rw *hubSeqHeaderResponseWriter) Flush() {
+	rw.stampSeq()
+	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (rw *hubSeqHeaderResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := rw.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	rw.hijacked = true
+	return h.Hijack()
+}
+
+func (rw *hubSeqHeaderResponseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
+func (s *Server) hubSeqHeaderMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rw := &hubSeqHeaderResponseWriter{
+			ResponseWriter: w,
+			ctx:            r.Context(),
+			store:          s.store,
+		}
+		next.ServeHTTP(rw, r)
 	})
 }

@@ -205,10 +205,13 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 	}
 
 	if verdict == "approved" {
-		_, transitioned, triggeredGates, mErr := s.store.MarkReviewGateApproved(ctx, gate.WorkerTaskID, detail)
+		_, transitioned, triggeredGates, busEv, mErr := s.store.MarkReviewGateApprovedWithEvent(ctx, gate.WorkerTaskID, detail)
 		if mErr != nil {
 			log.Printf("hub dag: MarkReviewGateApproved(%s) failed: %v", gate.WorkerTaskID, mErr)
 			return false
+		}
+		if busEv != nil {
+			s.broker.Broadcast(*busEv)
 		}
 		for _, wg := range triggeredGates {
 			s.deliverTriggeredWakeGate(ctx, wg)

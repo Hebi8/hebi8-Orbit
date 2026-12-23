@@ -767,11 +767,22 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		for _, id := range allIDs {
 			mbArgs = append(mbArgs, "task:"+id)
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		var wakeGateEv *protocol.EventRecord
+		if wgRes, err := tx.ExecContext(ctx, fmt.Sprintf(`
 			UPDATE wake_gates SET state = 'cancelled', updated_at = ?
 			WHERE state = 'armed' AND target_mailbox IN (%s)
 		`, ph), mbArgs...); err != nil {
 			return fmt.Errorf("cancel wake_gates targeting deleted tasks: %w", err)
+		} else if n, nErr := wgRes.RowsAffected(); nErr == nil && n > 0 {
+			if ev, evErr := insertBusStateChangedTx(ctx, tx, "wake_gates", "cancel_on_delete", map[string]any{
+				"taskId": taskID,
+				"count":  n,
+			}, now); evErr != nil {
+				return evErr
+			} else {
+				evCopy := ev
+				wakeGateEv = &evCopy
+			}
 		}
 
 		// task_reaction_actions, task_rollover_state, wakeup_edges, task_review_gates
@@ -817,6 +828,9 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 			return err
 		}
 		events = append([]protocol.EventRecord{ev}, cascadeEvs...)
+		if wakeGateEv != nil {
+			events = append(events, *wakeGateEv)
+		}
 		return nil
 	})
 	return projectID, deliveryIDs, deletedIDs, cascadedIDs, events, err

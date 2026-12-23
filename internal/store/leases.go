@@ -354,6 +354,7 @@ type RenewLeasesResult struct {
 	RenewedUntilByAttempt map[string]int64
 	ExpiredAttemptIDs     []string
 	ExpiredApprovals      []protocol.ApprovalDecisionFrame
+	PendingApprovals      []protocol.ApprovalDecisionFrame
 	PendingBoardMessages  []protocol.BoardMessageDispatchFrame
 	Events                []protocol.EventRecord
 	FinalizedExpiredCount int
@@ -425,6 +426,17 @@ func (s *Store) RenewMachineLeasesWithDetails(
 				out.RenewedUntilByAttempt[l.AttemptID] = newExp
 				if cancelRequested {
 					out.CancelAttemptIDs = append(out.CancelAttemptIDs, l.AttemptID)
+				} else {
+					if expFrames, eErr := expiredApprovalFramesTx(ctx, tx, l.AttemptID); eErr != nil {
+						return eErr
+					} else if len(expFrames) > 0 {
+						out.ExpiredApprovals = append(out.ExpiredApprovals, expFrames...)
+					}
+					if pending, pErr := pendingDeliveryApprovalFramesTx(ctx, tx, l.AttemptID); pErr != nil {
+						return pErr
+					} else if len(pending) > 0 {
+						out.PendingApprovals = append(out.PendingApprovals, pending...)
+					}
 				}
 				continue
 			}
@@ -480,6 +492,11 @@ func (s *Store) RenewMachineLeasesWithDetails(
 			live := protocol.LiveAttemptInfo{OldestPendingOutboxAt: l.OldestPendingOutboxAt}
 			if err := reconcileAttemptLeaseTx(ctx, tx, &att, runnerInstanceID, live, nowMs, newExp, &out.Events); err != nil {
 				return err
+			}
+			if pending, pErr := pendingDeliveryApprovalFramesTx(ctx, tx, att.AttemptID); pErr != nil {
+				return pErr
+			} else if len(pending) > 0 {
+				out.PendingApprovals = append(out.PendingApprovals, pending...)
 			}
 			if wasExpired && att.State == protocol.AttemptSwarmMonitoring {
 				bmList, err := listPendingNativeBoardMessagesTx(ctx, tx, att.TaskID, att.AttemptID)
@@ -552,6 +569,21 @@ func (s *Store) TryBindAttemptDispatchedWithLease(
 	dispatchedDecisionSeq int64,
 	nowMs, leaseTTLMs int64,
 ) (bool, int64, error) {
+	bound, finalLease, _, err := s.TryBindAttemptDispatchedWithLeaseEvent(
+		ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, dispatchedDecisionSeq, nowMs, leaseTTLMs,
+	)
+	return bound, finalLease, err
+}
+
+// TryBindAttemptDispatchedWithLeaseEvent atomically binds runnerInstanceID, records dispatched_at,
+// refreshes lease_expires_at, and appends an EventAttemptUpdated event for observable delivery transition.
+func (s *Store) TryBindAttemptDispatchedWithLeaseEvent(
+	ctx context.Context,
+	attemptID, runnerInstanceID string,
+	hebi8InboxShownSeqs map[string]int64,
+	dispatchedDecisionSeq int64,
+	nowMs, leaseTTLMs int64,
+) (bool, int64, *protocol.EventRecord, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -570,7 +602,7 @@ func (s *Store) TryBindAttemptDispatchedWithLease(
 		if len(clean) > 0 {
 			b, err := json.Marshal(clean)
 			if err != nil {
-				return false, 0, err
+				return false, 0, nil, err
 			}
 			ackJSON = string(b)
 		}
@@ -578,6 +610,7 @@ func (s *Store) TryBindAttemptDispatchedWithLease(
 	var (
 		bound      bool
 		finalLease int64
+		evPtr      *protocol.EventRecord
 	)
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		minExp := nowMs + leaseTTLMs
@@ -600,9 +633,35 @@ func (s *Store) TryBindAttemptDispatchedWithLease(
 			return nil
 		}
 		bound = true
-		return tx.QueryRowContext(ctx, `SELECT lease_expires_at FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&finalLease)
+		var projectID, taskID string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, task_id, lease_expires_at FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&projectID, &taskID, &finalLease); err != nil {
+			return err
+		}
+		ev, evErr := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + taskID,
+			ProjectID:  projectID,
+			TaskID:     taskID,
+			AttemptID:  attemptID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "hub:scheduler",
+			Kind:       protocol.EventAttemptStateChanged,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"attemptId":      attemptID,
+				"taskId":         taskID,
+				"state":          string(protocol.AttemptLeased),
+				"dispatchedAt":   nowMs,
+				"leaseExpiresAt": finalLease,
+			},
+			CreatedAt: nowMs,
+		})
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
+		return nil
 	})
-	return bound, finalLease, err
+	return bound, finalLease, evPtr, err
 }
 
 // RollbackDispatchedAttemptLease conditionally reverts an uncommitted dispatch binding ONLY when
@@ -613,12 +672,25 @@ func (s *Store) RollbackDispatchedAttemptLease(
 	attemptID, runnerInstanceID string,
 	expectedDispatchedAt int64,
 ) (bool, error) {
+	ok, _, err := s.RollbackDispatchedAttemptLeaseWithEvent(ctx, attemptID, runnerInstanceID, expectedDispatchedAt)
+	return ok, err
+}
+
+// RollbackDispatchedAttemptLeaseWithEvent conditionally reverts an uncommitted dispatch binding
+// and atomically emits a compensating EventAttemptStateChanged (dispatchedAt: nil) so subscribers
+// never retain stale dispatchedAt state.
+func (s *Store) RollbackDispatchedAttemptLeaseWithEvent(
+	ctx context.Context,
+	attemptID, runnerInstanceID string,
+	expectedDispatchedAt int64,
+) (bool, *protocol.EventRecord, error) {
 	attemptID = strings.TrimSpace(attemptID)
 	runnerInstanceID = strings.TrimSpace(runnerInstanceID)
 	if attemptID == "" || runnerInstanceID == "" || expectedDispatchedAt <= 0 {
-		return false, nil
+		return false, nil, nil
 	}
 	var rolledBack bool
+	var evPtr *protocol.EventRecord
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE attempts
@@ -639,8 +711,37 @@ func (s *Store) RollbackDispatchedAttemptLease(
 			return err
 		}
 		n, _ := res.RowsAffected()
-		rolledBack = n > 0
+		if n == 0 {
+			return nil
+		}
+		rolledBack = true
+		var projectID, taskID string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, task_id FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&projectID, &taskID); err != nil {
+			return err
+		}
+		ev, evErr := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + taskID,
+			ProjectID:  projectID,
+			TaskID:     taskID,
+			AttemptID:  attemptID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "hub:scheduler",
+			Kind:       protocol.EventAttemptStateChanged,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"attemptId":    attemptID,
+				"taskId":       taskID,
+				"state":        string(protocol.AttemptLeased),
+				"dispatchedAt": nil,
+				"rolledBack":   true,
+			},
+			CreatedAt: time.Now().UnixMilli(),
+		})
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
 		return nil
 	})
-	return rolledBack, err
+	return rolledBack, evPtr, err
 }

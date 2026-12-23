@@ -1077,9 +1077,10 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 	}
 	// B10 + Wave 3 + Wave 3C-1: Atomically bind runner_instance_id, record dispatched_at, refresh lease_expires_at,
 	// and stamp authoritative ServerTime/DispatchedAt/LeaseExpiresAt onto AttemptDispatchFrame inside the write pump.
+	var dispatchedEv *protocol.EventRecord
 	if _, err := s.runners.DispatchAttemptWithLeaseHook(att.MachineID, frame, func(activeInstID string, wireFrame *protocol.AttemptDispatchFrame) error {
 		dispNow := time.Now().UnixMilli()
-		bound, finalLeaseExp, err := s.store.TryBindAttemptDispatchedWithLease(
+		bound, finalLeaseExp, ev, err := s.store.TryBindAttemptDispatchedWithLeaseEvent(
 			ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq, dispNow, s.leaseTTL.Milliseconds(),
 		)
 		if err != nil {
@@ -1088,6 +1089,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		if !bound {
 			return fmt.Errorf("attempt %s already cancelled, expired, or bound", att.AttemptID)
 		}
+		dispatchedEv = ev
 		wireFrame.ServerTime = dispNow
 		wireFrame.DispatchedAt = dispNow
 		wireFrame.LeaseExpiresAt = finalLeaseExp
@@ -1095,9 +1097,19 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 	}, func(failedInstID string, failedFrame protocol.AttemptDispatchFrame) {
 		rbCtx, rbCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer rbCancel()
-		_, _ = s.store.RollbackDispatchedAttemptLease(rbCtx, att.AttemptID, failedInstID, failedFrame.DispatchedAt)
+		_, rbEv, _ := s.store.RollbackDispatchedAttemptLeaseWithEvent(rbCtx, att.AttemptID, failedInstID, failedFrame.DispatchedAt)
+		if dispatchedEv != nil {
+			s.broker.Broadcast(*dispatchedEv)
+			dispatchedEv = nil
+		}
+		if rbEv != nil {
+			s.broker.Broadcast(*rbEv)
+		}
 	}); err != nil {
 		return false
+	}
+	if dispatchedEv != nil {
+		s.broker.Broadcast(*dispatchedEv)
 	}
 	if s.bus != nil {
 		s.bus.bindAttemptSession(att.AttemptID, att.WBSessionID, att.TaskID)

@@ -446,8 +446,9 @@ type BusBridge struct {
 	cmd         *exec.Cmd
 	procDone    chan struct{}
 	procPID     int
-	pidFile     string
-	instanceID  string
+	pidFile           string
+	instanceID        string
+	lastBridgedBusSeq int64
 	loopCancel  context.CancelFunc
 	loopWG      sync.WaitGroup
 
@@ -959,7 +960,7 @@ func (b *BusBridge) Start(parentCtx context.Context) error {
 	b.enabled = true
 	loopCtx, loopCancel := context.WithCancel(parentCtx)
 	b.loopCancel = loopCancel
-	b.loopWG.Add(1)
+	b.loopWG.Add(2)
 	if managed && procDone != nil {
 		b.loopWG.Add(1)
 		go func(done <-chan struct{}, genInstanceID, genPIDFile string, genPID int, cancelGen context.CancelFunc) {
@@ -998,6 +999,12 @@ func (b *BusBridge) Start(parentCtx context.Context) error {
 	go func() {
 		defer b.loopWG.Done()
 		b.runWakeClaimLoop(loopCtx)
+	}()
+
+	// Launch unified busd change stream watcher (meta.bus_seq -> bus.state_changed).
+	go func() {
+		defer b.loopWG.Done()
+		b.watchBusChangesLoop(loopCtx)
 	}()
 
 	log.Printf("hub bus: connected to h8o-busd (managed=%v socket=%q url=%q pid=%d instance_id=%q)", managed, sockPath, baseURL, procPID, expectedInstanceID)
@@ -1231,6 +1238,158 @@ func (b *BusBridge) maybeScheduleCompanionSelfHeal(parentCtx context.Context) {
 }
 
 // Stop cancels WakeClaimLoop, waits for it to exit, and gracefully terminates the managed h8o-busd sidecar.
+const (
+	busChangeWaitMs         = 20000
+	busChangeCoalesceWindow = 25 * time.Millisecond
+)
+
+func (b *BusBridge) waitEvents(ctx context.Context, afterSeq int64, waitMs int) (int64, error) {
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs > 25000 {
+		waitMs = 25000
+	}
+	b.mu.RLock()
+	cli := b.claimClient
+	b.mu.RUnlock()
+	if cli == nil {
+		return 0, errors.New("bus bridge disabled")
+	}
+	q := url.Values{}
+	q.Set("after_seq", strconv.FormatInt(afterSeq, 10))
+	q.Set("wait_ms", strconv.Itoa(waitMs))
+	var out struct {
+		BusSeq int64 `json:"bus_seq"`
+	}
+	if err := b.doJSON(ctx, cli, http.MethodGet, "/v1/events/wait?"+q.Encode(), nil, &out); err != nil {
+		return 0, err
+	}
+	return out.BusSeq, nil
+}
+
+func (b *BusBridge) watchBusChangesLoop(ctx context.Context) {
+	if b == nil || b.server == nil {
+		return
+	}
+	b.mu.RLock()
+	afterSeq := b.lastBridgedBusSeq
+	b.mu.RUnlock()
+	seeded := false
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if !b.Enabled() {
+			return
+		}
+		if !seeded {
+			seq, err := b.waitEvents(ctx, 0, 0)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(250 * time.Millisecond):
+					continue
+				}
+			}
+			seeded = true
+			if seq > 0 && seq != afterSeq {
+				if b.server.store != nil {
+					ev, aErr := b.server.store.AppendGlobalEvent(ctx, protocol.EventBusStateChanged, protocol.ActorSystem, "busd", map[string]any{
+						"source": "busd",
+						"busSeq": seq,
+					})
+					if aErr != nil {
+						if ctx.Err() != nil {
+							return
+						}
+						seeded = false
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(250 * time.Millisecond):
+							continue
+						}
+					}
+					b.server.broker.Broadcast(ev)
+				}
+				afterSeq = seq
+				b.mu.Lock()
+				if seq > b.lastBridgedBusSeq || seq < b.lastBridgedBusSeq {
+					b.lastBridgedBusSeq = seq
+				}
+				b.mu.Unlock()
+			}
+		}
+
+		nextSeq, err := b.waitEvents(ctx, afterSeq, busChangeWaitMs)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+				continue
+			}
+		}
+		if nextSeq <= afterSeq {
+			continue
+		}
+
+		// Coalesce rapid bursts within a short window before emitting a single Hub event.
+		coalesceDeadline := time.Now().Add(busChangeCoalesceWindow)
+		for {
+			rem := time.Until(coalesceDeadline)
+			if rem <= 0 {
+				break
+			}
+			waitMs := int(rem.Milliseconds())
+			if waitMs <= 0 {
+				break
+			}
+			newerSeq, wErr := b.waitEvents(ctx, nextSeq, waitMs)
+			if wErr != nil || newerSeq <= nextSeq {
+				break
+			}
+			nextSeq = newerSeq
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if b.server.store != nil {
+			ev, aErr := b.server.store.AppendGlobalEvent(ctx, protocol.EventBusStateChanged, protocol.ActorSystem, "busd", map[string]any{
+				"source": "busd",
+				"busSeq": nextSeq,
+			})
+			if aErr != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(250 * time.Millisecond):
+					continue
+				}
+			}
+			b.server.broker.Broadcast(ev)
+		}
+		afterSeq = nextSeq
+		b.mu.Lock()
+		b.lastBridgedBusSeq = nextSeq
+		b.mu.Unlock()
+	}
+}
+
 func (b *BusBridge) Stop() {
 	if b == nil {
 		return

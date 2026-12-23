@@ -133,6 +133,17 @@ type DecideApprovalResult struct {
 	Events    []protocol.EventRecord
 }
 
+// ErrApprovalNotDeliverable is returned when an approval can no longer be delivered
+// to a Runner (e.g., concurrently cancelled, expired, reconciled, or terminated).
+var ErrApprovalNotDeliverable = errors.New("approval is no longer deliverable")
+
+const activeAttemptSQLFilter = `EXISTS (
+					SELECT 1 FROM attempts a
+					WHERE a.attempt_id = approvals.attempt_id
+					  AND a.cancel_requested = 0
+					  AND a.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+				  )`
+
 // MarkApprovalsDeliveryAttempted records that Hub actually began writing the approval decision frame
 // over a live Runner WebSocket connection (B6).
 func (s *Store) MarkApprovalsDeliveryAttempted(ctx context.Context, approvalIDs []string) error {
@@ -142,12 +153,116 @@ func (s *Store) MarkApprovalsDeliveryAttempted(ctx context.Context, approvalIDs 
 	}
 	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range unique {
-			if _, err := tx.ExecContext(ctx, `
+			res, err := tx.ExecContext(ctx, `
 				UPDATE approvals
 				SET delivery_attempted = 1
-				WHERE approval_id = ? AND state IN ('approved_pending_delivery', 'rejected_pending_delivery')
-			`, id); err != nil {
+				WHERE approval_id = ?
+				  AND state IN ('approved_pending_delivery', 'rejected_pending_delivery', 'expired')
+				  AND `+activeAttemptSQLFilter+`
+			`, id)
+			if err != nil {
 				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("%w: %s", ErrApprovalNotDeliverable, id)
+			}
+		}
+		return nil
+	})
+}
+
+// MarkApprovalStateDeliveryAttempted records delivery_attempted=1 only if the approval row still matches
+// the exact expected state (and decision_id for non-expired decisions) on an active uncancelled attempt.
+func (s *Store) MarkApprovalStateDeliveryAttempted(ctx context.Context, approvalID, decisionID string, expectedState protocol.ApprovalState) error {
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			res sql.Result
+			err error
+		)
+		if expectedState == protocol.ApprovalExpired {
+			res, err = tx.ExecContext(ctx, `
+				UPDATE approvals
+				SET delivery_attempted = 1
+				WHERE approval_id = ?
+				  AND state = 'expired'
+				  AND `+activeAttemptSQLFilter+`
+			`, approvalID)
+		} else {
+			if strings.TrimSpace(decisionID) == "" {
+				return fmt.Errorf("%w: %s (empty decision_id)", ErrApprovalNotDeliverable, approvalID)
+			}
+			res, err = tx.ExecContext(ctx, `
+				UPDATE approvals
+				SET delivery_attempted = 1
+				WHERE approval_id = ?
+				  AND state = ?
+				  AND decision_id = ?
+				  AND `+activeAttemptSQLFilter+`
+			`, approvalID, string(expectedState), decisionID)
+		}
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: %s", ErrApprovalNotDeliverable, approvalID)
+		}
+		return nil
+	})
+}
+
+// MarkApprovalFramesDeliveryAttempted marks delivery_attempted=1 for each frame only when the DB row
+// still matches the frame's expiry/decision kind, decision_id (for non-expired), and an active uncancelled attempt.
+func (s *Store) MarkApprovalFramesDeliveryAttempted(ctx context.Context, frames []protocol.ApprovalDecisionFrame) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for _, f := range frames {
+			if f.ApprovalID == "" {
+				continue
+			}
+			var (
+				res sql.Result
+				err error
+			)
+			if f.Expired {
+				res, err = tx.ExecContext(ctx, `
+					UPDATE approvals
+					SET delivery_attempted = 1
+					WHERE approval_id = ?
+					  AND state = 'expired'
+					  AND `+activeAttemptSQLFilter+`
+				`, f.ApprovalID)
+			} else {
+				if strings.TrimSpace(f.DecisionID) == "" {
+					return fmt.Errorf("%w: %s (empty decision_id)", ErrApprovalNotDeliverable, f.ApprovalID)
+				}
+				res, err = tx.ExecContext(ctx, `
+					UPDATE approvals
+					SET delivery_attempted = 1
+					WHERE approval_id = ?
+					  AND state IN ('approved_pending_delivery', 'rejected_pending_delivery')
+					  AND decision_id = ?
+					  AND `+activeAttemptSQLFilter+`
+				`, f.ApprovalID, f.DecisionID)
+			}
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("%w: %s", ErrApprovalNotDeliverable, f.ApprovalID)
 			}
 		}
 		return nil
@@ -166,7 +281,7 @@ func (s *Store) ClearApprovalsDeliveryAttempted(ctx context.Context, approvalIDs
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE approvals
 				SET delivery_attempted = 0
-				WHERE approval_id = ? AND state IN ('approved_pending_delivery', 'rejected_pending_delivery')
+				WHERE approval_id = ? AND state IN ('approved_pending_delivery', 'rejected_pending_delivery', 'expired')
 			`, id); err != nil {
 				return err
 			}
@@ -1019,6 +1134,54 @@ func expiredApprovalFramesTx(ctx context.Context, tx *sql.Tx, attemptID string) 
 		}
 		if err := rows.Scan(&frame.ApprovalID, &frame.DecisionID, &frame.PayloadSHA256); err != nil {
 			return nil, err
+		}
+		frames = append(frames, frame)
+	}
+	return frames, rows.Err()
+}
+
+func pendingDeliveryApprovalFramesTx(ctx context.Context, tx *sql.Tx, attemptID string) ([]protocol.ApprovalDecisionFrame, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT ap.approval_id,
+		       CASE
+		           WHEN ap.state = 'expired' THEN COALESCE(NULLIF(ap.decision_id, ''), 'exp_' || ap.approval_id)
+		           ELSE COALESCE(ap.decision_id, '')
+		       END,
+		       ap.payload_sha256,
+		       COALESCE(ap.selected_option_id, ''),
+		       CASE
+		           WHEN ap.state = 'expired' THEN 'policy'
+		           ELSE COALESCE(NULLIF(ap.decided_by, ''), 'human')
+		       END,
+		       ap.state
+		FROM approvals ap
+		JOIN attempts a ON a.attempt_id = ap.attempt_id
+		WHERE ap.attempt_id = ?
+		  AND a.cancel_requested = 0
+		  AND a.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+		  AND ap.delivery_attempted = 0
+		  AND ap.state IN ('approved_pending_delivery', 'rejected_pending_delivery')
+		  AND COALESCE(ap.decision_id, '') != ''
+		  AND COALESCE(ap.selected_option_id, '') != ''
+	`, attemptID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var frames []protocol.ApprovalDecisionFrame
+	for rows.Next() {
+		var decidedBy, state string
+		frame := protocol.ApprovalDecisionFrame{
+			Type:      protocol.RunnerMsgApprovalDecide,
+			AttemptID: attemptID,
+		}
+		if err := rows.Scan(&frame.ApprovalID, &frame.DecisionID, &frame.PayloadSHA256, &frame.OptionID, &decidedBy, &state); err != nil {
+			return nil, err
+		}
+		frame.DecidedBy = protocol.ApprovalDecidedBy(decidedBy)
+		if state == string(protocol.ApprovalExpired) {
+			frame.Expired = true
+			frame.OptionID = ""
 		}
 		frames = append(frames, frame)
 	}

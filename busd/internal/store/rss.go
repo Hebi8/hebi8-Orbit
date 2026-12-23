@@ -160,7 +160,7 @@ func (s *Store) UpsertRSSSource(ctx context.Context, req model.UpsertRSSSourceRe
 			}
 			resp.Subscription = &sub
 		}
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.UpsertRSSSourceResponse{}, err
@@ -180,7 +180,10 @@ func (s *Store) DeleteRSSSource(ctx context.Context, req model.DeleteRSSSourceRe
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: rss source %q", ErrNotFound, id)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.DeleteRSSSourceResponse{}, err
@@ -302,13 +305,15 @@ func (s *Store) RecordRSSPollNotModified(ctx context.Context, sourceID, expected
 			lastModified = src.LastModified
 		}
 		nextPoll := now + int64(src.PollIntervalSec)*1000
-		_, err = tx.ExecContext(ctx, `
+		if _, err = tx.ExecContext(ctx, `
 			UPDATE rss_sources
 			SET etag = ?, last_modified = ?, last_polled_at = ?, next_poll_at = ?,
 			    consecutive_failures = 0, last_error = '', updated_at = ?
 			WHERE source_id = ?
-		`, etag, lastModified, now, nextPoll, now, sourceID)
-		return err
+		`, etag, lastModified, now, nextPoll, now, sourceID); err != nil {
+			return err
+		}
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 }
 
@@ -360,13 +365,15 @@ func (s *Store) RecordRSSPollSuccess(
 		}
 
 		nextPoll := now + int64(src.PollIntervalSec)*1000
-		_, err = tx.ExecContext(ctx, `
+		if _, err = tx.ExecContext(ctx, `
 			UPDATE rss_sources
 			SET title = ?, etag = ?, last_modified = ?, last_polled_at = ?, next_poll_at = ?,
 			    consecutive_failures = 0, last_error = '', updated_at = ?
 			WHERE source_id = ?
-		`, title, etag, lastModified, now, nextPoll, now, sourceID)
-		return err
+		`, title, etag, lastModified, now, nextPoll, now, sourceID); err != nil {
+			return err
+		}
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return 0, 0, err
@@ -400,13 +407,15 @@ func (s *Store) RecordRSSPollFailure(ctx context.Context, sourceID, expectedFeed
 			backoffSec = maxBackoffSec
 		}
 		nextPoll := now + backoffSec*1000
-		_, err = tx.ExecContext(ctx, `
+		if _, err = tx.ExecContext(ctx, `
 			UPDATE rss_sources
 			SET last_polled_at = ?, next_poll_at = ?,
 			    consecutive_failures = ?, last_error = ?, updated_at = ?
 			WHERE source_id = ?
-		`, now, nextPoll, failures, truncatePreview(errMsg, 256), now, sourceID)
-		return err
+		`, now, nextPoll, failures, truncatePreview(errMsg, 256), now, sourceID); err != nil {
+			return err
+		}
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 }
 

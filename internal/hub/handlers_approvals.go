@@ -1,11 +1,13 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -57,15 +59,25 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		s.notifyChildTaskProgressAsync(res.Events)
 	}
 	if res.Expired && res.MachineID != "" {
-		_ = s.runners.SendApprovalDecision(res.MachineID, protocol.ApprovalDecisionFrame{
+		expApID := res.Decision.ApprovalID
+		baseCtx := context.WithoutCancel(r.Context())
+		_ = s.runners.SendApprovalDecisionWithHooksTimeout(res.MachineID, protocol.ApprovalDecisionFrame{
 			Type:          protocol.RunnerMsgApprovalDecide,
-			ApprovalID:    res.Decision.ApprovalID,
+			ApprovalID:    expApID,
 			DecisionID:    res.Decision.DecisionID,
 			AttemptID:     res.Decision.AttemptID,
 			PayloadSHA256: res.Decision.PayloadSHA256,
 			DecidedBy:     res.Decision.DecidedBy,
 			Expired:       true,
-		})
+		}, func() error {
+			dCtx, dCancel := context.WithTimeout(baseCtx, 5*time.Second)
+			defer dCancel()
+			return s.store.MarkApprovalStateDeliveryAttempted(dCtx, expApID, "", protocol.ApprovalExpired)
+		}, func(_ error) {
+			dCtx, dCancel := context.WithTimeout(baseCtx, 5*time.Second)
+			defer dCancel()
+			_ = s.store.ClearApprovalsDeliveryAttempted(dCtx, []string{expApID})
+		}, approvalFastSendBudget, approvalFastSendBudget)
 	}
 
 	if errors.Is(err, store.ErrNotFound) {
@@ -91,7 +103,8 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		// If onStart fails, writePump skips conn.Write so delivery_attempted stays 0.
 		// Once conn.Write is entered, NEVER clear delivery_attempted on write error because bytes may have
 		// partially reached the Runner/OS buffer — uncertainty MUST be preserved.
-		sendErr := s.runners.SendApprovalDecisionWithHooks(
+		baseCtx := context.WithoutCancel(r.Context())
+		sendErr := s.runners.SendApprovalDecisionWithHooksTimeout(
 			res.MachineID,
 			protocol.ApprovalDecisionFrame{
 				Type:          protocol.RunnerMsgApprovalDecide,
@@ -103,9 +116,13 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 				DecidedBy:     res.Decision.DecidedBy,
 			},
 			func() error {
-				return s.store.MarkApprovalsDeliveryAttempted(r.Context(), []string{res.Approval.ApprovalID})
+				dCtx, dCancel := context.WithTimeout(baseCtx, 5*time.Second)
+				defer dCancel()
+				return s.store.MarkApprovalStateDeliveryAttempted(dCtx, res.Decision.ApprovalID, res.Decision.DecisionID, res.Approval.State)
 			},
 			nil,
+			approvalFastSendBudget,
+			approvalFastSendBudget,
 		)
 		if sendErr == nil {
 			sentToRunner = true

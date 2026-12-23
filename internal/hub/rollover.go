@@ -790,10 +790,11 @@ func (s *Server) handleManualRolloverFollowup(
 		}
 
 		dispatched := false
+		pendingDisp := false
 		if beginRes.Attempt != nil {
-			dispatched = s.dispatchAttemptRecord(ctx, *beginRes.Attempt, "", 0)
+			dispatched, pendingDisp = s.dispatchAttemptFastReturnStatus(ctx, *beginRes.Attempt, attemptDispatchMeta{})
 		}
-		if dispatched {
+		if dispatched || pendingDisp {
 			updatedTask, _ := s.store.GetTask(ctx, task.TaskID)
 			resp = protocol.FollowupTaskResponse{
 				Mode: mode,
@@ -930,7 +931,7 @@ func (s *Server) dispatchRenewOrFallback(ctx context.Context, taskID string, ren
 	if renewRes.RenewAttempt == nil {
 		return false
 	}
-	if s.dispatchAttemptRecord(ctx, *renewRes.RenewAttempt, "", 0) {
+	if dispatched, pending := s.dispatchAttemptFastReturnStatus(ctx, *renewRes.RenewAttempt, attemptDispatchMeta{}); dispatched || pending {
 		return true
 	}
 	// Only fall back immediately if the target runner is connected and dispatch itself failed

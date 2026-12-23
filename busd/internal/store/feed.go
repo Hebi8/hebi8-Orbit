@@ -49,7 +49,10 @@ func (s *Store) UpsertSubscription(ctx context.Context, req model.UpsertSubscrip
 		}
 		var subErr error
 		sub, subErr = upsertSubscriptionTx(ctx, tx, mailboxID, topicID, topicKind, req.TopicTitle, req.TopicDescription, wakeMode, req.WakeFilter, req.CursorSeq, req.Active, req.CreateIfMissing, now)
-		return subErr
+		if subErr != nil {
+			return subErr
+		}
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	return sub, err
 }
@@ -169,11 +172,13 @@ func (s *Store) DeleteSubscription(ctx context.Context, req model.DeleteSubscrip
 		`, now, mailboxID, topicID); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM subscription_consumed_items
 			WHERE mailbox_id = ? AND topic_id = ?
-		`, mailboxID, topicID)
-		return err
+		`, mailboxID, topicID); err != nil {
+			return err
+		}
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 }
 
@@ -389,7 +394,13 @@ func (s *Store) IngestFeedItem(ctx context.Context, in FeedItemInput) (model.Fee
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		item, dedup, ticketIDs, notifyHosts, err = ingestFeedItemTx(ctx, tx, in, now)
-		return err
+		if err != nil {
+			return err
+		}
+		if !dedup || strings.TrimSpace(in.TopicTitle) != "" {
+			return s.bumpBusSeqTx(ctx, tx)
+		}
+		return nil
 	})
 	if err != nil {
 		return model.FeedItem{}, false, nil, err
@@ -740,6 +751,9 @@ func (s *Store) PullNews(ctx context.Context, req model.PullNewsRequest) (model.
 				return err
 			}
 			notifyHostID = nextHost
+			if err := s.bumpBusSeqTx(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if items != nil {
 			resp.Items = items

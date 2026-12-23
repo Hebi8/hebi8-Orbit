@@ -751,6 +751,23 @@ func ackHebi8InboxForAttemptTx(ctx context.Context, tx *sql.Tx, att *AttemptReco
 		if busSeq > res.Hebi8InboxAckedBusSeq {
 			res.Hebi8InboxAckedBusSeq = busSeq
 		}
+		if ev, evErr := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "global",
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "runner:outbox",
+			Kind:       protocol.EventHebi8InboxAcked,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"source":    "attempt_prompt_observed",
+				"attemptId": att.AttemptID,
+				"ackedSeq":  busSeq,
+			},
+			CreatedAt: time.Now().UnixMilli(),
+		}); evErr != nil {
+			return evErr
+		} else {
+			res.Events = append(res.Events, ev)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts SET hebi8_inbox_ack_json = '' WHERE attempt_id = ?
@@ -1054,6 +1071,23 @@ func applyStateFrameTx(
 				}
 				if busSeq > res.Hebi8InboxAckedBusSeq {
 					res.Hebi8InboxAckedBusSeq = busSeq
+				}
+				if ev, evErr := insertEventTx(ctx, tx, eventInsert{
+					StreamID:   "global",
+					ActorKind:  protocol.ActorSystem,
+					ActorID:    "runner:outbox",
+					Kind:       protocol.EventHebi8InboxAcked,
+					Visibility: protocol.VisibilityTimeline,
+					Payload: map[string]any{
+						"source":    "attempt_state",
+						"attemptId": att.AttemptID,
+						"ackedSeq":  busSeq,
+					},
+					CreatedAt: time.Now().UnixMilli(),
+				}); evErr != nil {
+					return evErr
+				} else {
+					res.Events = append(res.Events, ev)
 				}
 			}
 			clearHebi8InboxAck = 1
