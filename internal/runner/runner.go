@@ -311,6 +311,9 @@ type Runner struct {
 	reservedWorkers   int                                   // S1: atomic hard-cap reservation for global MaxLiveWorkers
 	reservedByAdapter map[protocol.Adapter]int
 
+	meshMu       sync.RWMutex
+	meshHandlers map[protocol.MeshStreamKind]MeshStreamHandler
+
 	connMu             sync.Mutex
 	wsConn             *websocket.Conn
 	wsConnEpoch        uint64

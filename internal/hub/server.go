@@ -128,6 +128,8 @@ type Server struct {
 
 	pairLimiter *pairingRateLimiter
 	agentAuth   *agentAuthHubStore
+	meshGate    *MeshElevationGate
+	meshPending *meshPendingRegistry
 
 	store     *store.Store
 	broker    *EventBroker
@@ -217,6 +219,8 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		handoffCodes:        map[string]authHandoffEntry{},
 		pairLimiter:         newPairingRateLimiter(),
 		agentAuth:           newAgentAuthHubStore(),
+		meshGate:            newMeshElevationGate(),
+		meshPending:         newMeshPendingRegistry(),
 		deliveryLocks:       newDeliveryLocker(),
 		reactionLocks:       newDeliveryLocker(),
 		rolloverLocks:       newDeliveryLocker(),
@@ -374,6 +378,9 @@ func (s *Server) Shutdown() {
 	if s.bus != nil {
 		s.bus.Stop()
 	}
+	if s.meshGate != nil {
+		s.meshGate.CloseAll()
+	}
 	s.closeAllClientWS()
 	s.runners.CloseAll()
 	s.bgMu.Lock()
@@ -493,6 +500,11 @@ func (s *Server) buildRouter() http.Handler {
 	// WebSocket endpoints handle their own auth prior to upgrade
 	r.Get("/ws/client", s.handleClientWS)
 	r.Get("/ws/runner", s.handleRunnerWS)
+
+	// Isolated binary mesh stream endpoints handle their own auth/elevation/join-token prior to upgrade
+	r.Get("/api/v1/mesh/status", s.handleMeshStatus)
+	r.Get("/api/v1/mesh/dial", s.handleMeshDial)
+	r.Get("/api/v1/mesh/join/{streamId}", s.handleMeshJoin)
 
 	// Content-addressed blob endpoints accept both standard API auth AND authenticated Runners (B12)
 	r.Route("/api/blobs", func(blobs chi.Router) {

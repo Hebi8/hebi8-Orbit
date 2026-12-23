@@ -215,11 +215,32 @@ func (s *Server) handleCreatePairingCode(w http.ResponseWriter, r *http.Request)
 	}
 
 	role := req.Role
+	if bindID != "" {
+		existingRole, err := s.lookupMachineRole(r.Context(), bindID)
+		if err != nil {
+			if errors.Is(err, errMeshMachineUnknown) {
+				writeAPIError(w, http.StatusNotFound, "ERR_MACHINE_NOT_FOUND", fmt.Sprintf("machine %q not found", bindID))
+				return
+			}
+			writeAPIError(w, http.StatusServiceUnavailable, "ERR_ROLE_CHECK_FAILED", "failed to verify bound machine role")
+			return
+		}
+		if role == "" {
+			role = existingRole
+		} else if existingRole == protocol.MachineRoleWorker && role == protocol.MachineRoleFull {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ROLE", "cannot issue full pairing code for a worker machine; upgrade machine role first")
+			return
+		}
+	}
 	if role == "" {
 		role = protocol.MachineRoleFull
 	}
 	if !role.IsValid() {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ROLE", "role must be full or worker")
+		return
+	}
+	if role == protocol.MachineRoleWorker && scope == protocol.PairingScopeClient {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_SCOPE", "worker role requires runner or both scope")
 		return
 	}
 
