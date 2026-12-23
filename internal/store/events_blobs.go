@@ -190,6 +190,53 @@ func insertEventTx(ctx context.Context, tx *sql.Tx, e eventInsert) (protocol.Eve
 	}, nil
 }
 
+// AppendEventParams describes a non-task event persisted to SQLite events for /ws/client delivery.
+type AppendEventParams struct {
+	EventID    string
+	StreamID   string
+	ProjectID  string
+	TaskID     string
+	AttemptID  string
+	ActorKind  protocol.ActorKind
+	ActorID    string
+	Kind       protocol.EventKind
+	Visibility protocol.EventVisibility
+	Payload    map[string]any
+	CreatedAt  int64
+}
+
+// AppendEvent inserts a single event into the SQLite events table inside a write transaction.
+func (s *Store) AppendEvent(ctx context.Context, p AppendEventParams) (protocol.EventRecord, error) {
+	if p.Visibility == "" {
+		p.Visibility = protocol.VisibilityAudit
+	}
+	if p.ActorKind == "" {
+		p.ActorKind = protocol.ActorSystem
+	}
+	var out protocol.EventRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		rec, txErr := insertEventTx(ctx, tx, eventInsert{
+			EventID:    p.EventID,
+			StreamID:   p.StreamID,
+			ProjectID:  p.ProjectID,
+			TaskID:     p.TaskID,
+			AttemptID:  p.AttemptID,
+			ActorKind:  p.ActorKind,
+			ActorID:    p.ActorID,
+			Kind:       p.Kind,
+			Visibility: p.Visibility,
+			Payload:    p.Payload,
+			CreatedAt:  p.CreatedAt,
+		})
+		if txErr != nil {
+			return txErr
+		}
+		out = rec
+		return nil
+	})
+	return out, err
+}
+
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)

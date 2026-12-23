@@ -381,7 +381,7 @@ func isWorkerAllowedMutation(method, reqPath string) bool {
 	if strings.HasPrefix(p, "/api/v1/mesh/") || p == "/api/v1/mesh" {
 		return true
 	}
-	if strings.HasPrefix(p, "/api/v1/arm/") || p == "/api/v1/arm" {
+	if p == "/api/v1/arm/requests" || p == "/api/v1/arm/disarm" {
 		return true
 	}
 	if p == "/api/auth/logout" || p == "/api/ws-ticket" {

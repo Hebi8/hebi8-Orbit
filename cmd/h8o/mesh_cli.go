@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/coder/websocket"
 	"gopkg.in/yaml.v3"
@@ -288,7 +289,7 @@ func newMeshDialHTTPClient() *http.Client {
 	}
 }
 
-func dialMeshStream(ctx context.Context, auth meshCLIAuth, spec protocol.MeshDialSpec) (*protocol.MeshConn, *websocket.Conn, error) {
+func dialMeshStreamOnce(ctx context.Context, auth meshCLIAuth, spec protocol.MeshDialSpec) (*protocol.MeshConn, *websocket.Conn, error) {
 	encodedSpec, err := protocol.EncodeMeshSpecHeader(spec)
 	if err != nil {
 		return nil, nil, err
@@ -326,12 +327,12 @@ func dialMeshStream(ctx context.Context, auth meshCLIAuth, spec protocol.MeshDia
 			if errCode == "" {
 				errCode = strings.TrimSpace(apiErr.Error)
 			}
-			if resp.StatusCode == http.StatusForbidden && errCode == "ERR_ELEVATION_REQUIRED" {
-				return nil, nil, errors.New("worker node requires temporary Passkey elevation (run 'h8o arm' once Slice 3 is active)")
-			}
 			msg := strings.TrimSpace(apiErr.Message)
 			if msg == "" {
 				msg = strings.TrimSpace(string(body))
+			}
+			if resp.StatusCode == http.StatusForbidden && errCode == "ERR_ELEVATION_REQUIRED" {
+				return nil, nil, &meshElevationRequiredError{msg: "worker node requires temporary Passkey elevation (run 'h8o arm')"}
 			}
 			if msg != "" {
 				return nil, nil, fmt.Errorf("mesh dial failed (%d %s): %s", resp.StatusCode, errCode, msg)
@@ -343,6 +344,30 @@ func dialMeshStream(ctx context.Context, auth meshCLIAuth, spec protocol.MeshDia
 	conn.SetReadLimit(-1)
 	nc := websocket.NetConn(ctx, conn, websocket.MessageBinary)
 	return protocol.NewMeshConn(nc), conn, nil
+}
+
+func dialMeshStreamWithInteractive(ctx context.Context, auth meshCLIAuth, spec protocol.MeshDialSpec, interactive bool, stderr io.Writer) (*protocol.MeshConn, *websocket.Conn, error) {
+	mc, wsConn, err := dialMeshStreamOnce(ctx, auth, spec)
+	if err == nil {
+		return mc, wsConn, nil
+	}
+	var elevErr *meshElevationRequiredError
+	if !errors.As(err, &elevErr) {
+		return nil, nil, err
+	}
+	// Only auto-wait for Passkey approval when BOTH stdin and stderr are interactive terminals.
+	if !interactive {
+		return nil, nil, err
+	}
+	if armErr := requestAndWaitArm(ctx, auth, "", 30*time.Minute, 90*time.Second, stderr); armErr != nil {
+		return nil, nil, armErr
+	}
+	return dialMeshStreamOnce(ctx, auth, spec)
+}
+
+func dialMeshStream(ctx context.Context, auth meshCLIAuth, spec protocol.MeshDialSpec) (*protocol.MeshConn, *websocket.Conn, error) {
+	interactive := isTerminalFile(os.Stdin) && isTerminalFile(os.Stderr)
+	return dialMeshStreamWithInteractive(ctx, auth, spec, interactive, os.Stderr)
 }
 
 func parseEnvFlags(entries []string) (map[string]string, error) {

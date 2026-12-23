@@ -130,6 +130,7 @@ type Server struct {
 	agentAuth   *agentAuthHubStore
 	meshGate    *MeshElevationGate
 	meshPending *meshPendingRegistry
+	armBroker   *armBroker
 
 	store     *store.Store
 	broker    *EventBroker
@@ -221,6 +222,7 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		agentAuth:           newAgentAuthHubStore(),
 		meshGate:            newMeshElevationGate(),
 		meshPending:         newMeshPendingRegistry(),
+		armBroker:           newArmBroker(),
 		deliveryLocks:       newDeliveryLocker(),
 		reactionLocks:       newDeliveryLocker(),
 		rolloverLocks:       newDeliveryLocker(),
@@ -381,6 +383,9 @@ func (s *Server) Shutdown() {
 	if s.meshGate != nil {
 		s.meshGate.CloseAll()
 	}
+	if s.armBroker != nil {
+		s.armBroker.closeAll()
+	}
 	s.closeAllClientWS()
 	s.runners.CloseAll()
 	s.bgMu.Lock()
@@ -505,6 +510,17 @@ func (s *Server) buildRouter() http.Handler {
 	r.Get("/api/v1/mesh/status", s.handleMeshStatus)
 	r.Get("/api/v1/mesh/dial", s.handleMeshDial)
 	r.Get("/api/v1/mesh/join/{streamId}", s.handleMeshJoin)
+
+	// Standalone Passkey enrollment/approval page and ES256 elevation broker endpoints
+	r.Get("/arm", s.handleArmPage)
+	r.Get("/arm/{requestId}", s.handleArmPage)
+	r.Get("/api/v1/arm/status", s.handleArmStatus)
+	r.Post("/api/v1/arm/requests", s.handleCreateArmRequest)
+	r.Get("/api/v1/arm/requests/{requestId}", s.handleGetArmRequest)
+	r.Post("/api/v1/arm/requests/{requestId}/reject", s.handleRejectArmRequest)
+	r.Post("/api/v1/arm/challenge", s.handleArmChallenge)
+	r.Post("/api/v1/arm/verify", s.handleArmVerify)
+	r.Post("/api/v1/arm/disarm", s.handleArmDisarm)
 
 	// Content-addressed blob endpoints accept both standard API auth AND authenticated Runners (B12)
 	r.Route("/api/blobs", func(blobs chi.Router) {

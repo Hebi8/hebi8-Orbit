@@ -503,6 +503,13 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       const rawByAttempt = new Map<string, EventRecord[]>();
       for (const ev of fresh) {
         applyApprovalEvent(queryClient, ev);
+        if (typeof ev.kind === 'string' && ev.kind.startsWith('arm.')) {
+          void queryClient.invalidateQueries({ queryKey: ['machines'] });
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('orbit:arm-updated', { detail: ev }));
+          }
+          continue;
+        }
         if (ev.taskId && ev.kind === 'hebi8.folded') {
           const curTl = queryClient.getQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId]);
           const coveredBySnapshot = typeof curTl?.snapshotSeq === 'number' && curTl.snapshotSeq >= ev.seq;

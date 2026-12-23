@@ -142,6 +142,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runForward(ctx, args[1:], stdout, stderr)
 	case "dial":
 		return runDial(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "arm":
+		return runArm(ctx, args[1:], stdout, stderr)
+	case "disarm":
+		return runDisarm(ctx, args[1:], stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", args[0])
@@ -158,6 +162,8 @@ func printUsage(w io.Writer) {
   h8o sh [flags] <machine> [--] [command...]              Open an interactive shell or run a command on a mesh node
   h8o cp [flags] <src...> <dst>                           Copy files/dirs across local and mesh nodes
   h8o forward [flags] <machine> <[bind:]lport:rport|port> Forward local TCP port(s) to target node loopback
+  h8o arm [flags] [machine]                               Request temporary Passkey elevation for a worker node
+  h8o disarm [flags] [machine]                            Revoke temporary Passkey elevation immediately
   h8o dial [flags] <machine> <port>                       Bridge stdin/stdout to target node loopback TCP port
   h8o agents [list|check|test|install|enable|disable] ... Inspect and configure machine Agents
   h8o machines [ls|rename|rm] ...                         Manage connected machines

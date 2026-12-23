@@ -156,6 +156,12 @@ func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.Mac
 		}
 		mv.LatencyMs = s.runners.Latency(mv.MachineID)
 		s.runners.enrichSpool(&mv)
+		if s.meshGate != nil {
+			if armed, exp := s.meshGate.MachineArmStatus(mv.MachineID); armed {
+				mv.Armed = true
+				mv.ArmExpiresAt = exp
+			}
+		}
 
 		settings, _, _ := s.store.GetMachineAgentSettings(ctx, mv.MachineID)
 		mv.Agents = mergeMachineAgents(mv, ym, inYAML, settings)

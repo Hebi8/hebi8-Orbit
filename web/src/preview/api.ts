@@ -47,6 +47,8 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const reactionActions = new Map<string, { event: EventRecord; msgId: string }>();
   const seenByTask: Record<string, number> = {};
   const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
+  let previewPasskeyEnrolled = false;
+  const previewPendingArm: { requestId: string; machineId: string; machineName: string; state: string; expiresAt: number; passkeyEnrolled: boolean; rpId?: string }[] = [];
 
   function filterTasks(opts: TaskFilters = {}) {
     const projectCounts: Record<string, number> = {};
@@ -685,6 +687,98 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       return structuredClone({ job: fleet.fleetJob });
     },
     async configureFleetUpdate(input) { Object.assign(fleet.config, input); return { ...fleet.config }; },
+    async getArmStatus() {
+      const armedMachines = boot.machines
+        .filter((m) => m.armed && m.armExpiresAt && m.armExpiresAt > Date.now())
+        .map((m) => ({ machineId: m.machineId, expiresAt: m.armExpiresAt! }));
+      return structuredClone({
+        passkeyEnrolled: previewPasskeyEnrolled,
+        rpId: 'localhost',
+        armedMachines,
+        pendingRequests: previewPendingArm.filter((r) => r.state === 'pending'),
+      });
+    },
+    async requestArmChallenge(req) {
+      return {
+        challenge: 'preview-challenge',
+        rpId: 'localhost',
+        origin: 'http://localhost',
+        purpose: req.purpose,
+        machineId: req.machineId,
+        requestId: req.requestId,
+        expiresAt: Date.now() + 120_000,
+      };
+    },
+    async verifyArmPasskey(req) {
+      if (req.purpose === 'register') {
+        previewPasskeyEnrolled = true;
+        return { ok: true, purpose: 'register', rpId: 'localhost', passkeyEnrolled: true };
+      }
+      const m = req.machineId ? boot.machines.find((item) => item.machineId === req.machineId) : undefined;
+      const exp = Date.now() + 30 * 60_000;
+      if (m) {
+        m.armed = true;
+        m.armExpiresAt = exp;
+      }
+      return {
+        ok: true,
+        purpose: 'arm',
+        rpId: 'localhost',
+        machineId: req.machineId,
+        requestId: req.requestId,
+        armed: true,
+        expiresAt: exp,
+        passkeyEnrolled: previewPasskeyEnrolled,
+      };
+    },
+    async beginPasskeyCeremony(req) {
+      if (req.purpose === 'register') {
+        previewPasskeyEnrolled = true;
+        return { ok: true, purpose: 'register', rpId: 'localhost', passkeyEnrolled: true };
+      }
+      const reqEntry = req.requestId ? previewPendingArm.find((r) => r.requestId === req.requestId) : undefined;
+      const targetId = reqEntry?.machineId || req.machineId || '';
+      const m = targetId ? boot.machines.find((item) => item.machineId === targetId) : undefined;
+      const exp = Date.now() + 30 * 60_000;
+      if (m) {
+        m.armed = true;
+        m.armExpiresAt = exp;
+      }
+      if (reqEntry) reqEntry.state = 'approved';
+      return {
+        ok: true,
+        purpose: 'arm',
+        rpId: 'localhost',
+        machineId: targetId,
+        requestId: req.requestId,
+        armed: true,
+        expiresAt: exp,
+        passkeyEnrolled: previewPasskeyEnrolled,
+      };
+    },
+    async rejectArmRequest(requestId) {
+      const reqEntry = previewPendingArm.find((r) => r.requestId === requestId);
+      if (reqEntry) reqEntry.state = 'rejected';
+      return structuredClone(
+        reqEntry ?? {
+          requestId,
+          machineId: '',
+          machineName: '',
+          state: 'rejected',
+          expiresAt: Date.now(),
+          passkeyEnrolled: previewPasskeyEnrolled,
+        },
+      );
+    },
+    async disarmMachine(machineId) {
+      const m = boot.machines.find((item) => item.machineId === machineId);
+      const disarmed = Boolean(m?.armed);
+      if (m) {
+        m.armed = false;
+        m.armExpiresAt = undefined;
+      }
+      return { ok: true, machineId, disarmed };
+    },
   } satisfies Partial<Hub>;
 }
 

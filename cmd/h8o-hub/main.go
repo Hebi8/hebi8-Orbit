@@ -32,6 +32,13 @@ var (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "passkey-setup" {
+		if err := runPasskeySetupCLI(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "h8o-hub passkey-setup: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	var (
 		handoverPointer   = flag.String("handover-pointer", "", "standby generation decision file")
 		configDir         = flag.String("config-dir", "~/.config/hebi8-orbit", "directory containing hub.yaml, machines.yaml, projects.yaml")

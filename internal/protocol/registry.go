@@ -358,5 +358,19 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(OutboxItem{}),
 		reflect.TypeOf(AttemptOutboxBatchFrame{}),
 		reflect.TypeOf(HubOutboxAckFrame{}),
+		// ES256 Passkey temporary elevation DTOs
+		reflect.TypeOf(ArmRequestView{}),
+		reflect.TypeOf(ArmedMachineView{}),
+		reflect.TypeOf(ArmStatusResponse{}),
+		reflect.TypeOf(CreateArmRequestBody{}),
+		reflect.TypeOf(CreateArmRequestResponse{}),
+		reflect.TypeOf(ArmChallengeRequest{}),
+		reflect.TypeOf(ArmChallengeResponse{}),
+		reflect.TypeOf(ArmVerifyCredentialResponse{}),
+		reflect.TypeOf(ArmVerifyCredential{}),
+		reflect.TypeOf(ArmVerifyRequest{}),
+		reflect.TypeOf(ArmVerifyResponse{}),
+		reflect.TypeOf(ArmDisarmRequest{}),
+		reflect.TypeOf(ArmDisarmResponse{}),
 	}
 }

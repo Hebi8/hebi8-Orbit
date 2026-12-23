@@ -857,3 +857,31 @@ CREATE INDEX IF NOT EXISTS idx_events_task_context_decision
   WHERE kind = 'context.decision';
 `, protocol.SQLInClause(protocol.AllContinuityTiers))
 }
+
+// BuildPasskeySchemaDDL constructs the additive SQLite tables for single-owner ES256 Passkey
+// enrollment and one-time CLI-issued setup tokens.
+func BuildPasskeySchemaDDL() string {
+	return `
+CREATE TABLE IF NOT EXISTS passkey_credential (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  cred_id      TEXT NOT NULL,
+  public_key   BLOB NOT NULL,
+  sign_count   INTEGER NOT NULL DEFAULT 0,
+  rp_id        TEXT NOT NULL,
+  origin       TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS passkey_setup_tokens (
+  token_hash    TEXT PRIMARY KEY,
+  allow_replace INTEGER NOT NULL DEFAULT 0,
+  expires_at    INTEGER NOT NULL,
+  created_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_passkey_setup_tokens_exp
+  ON passkey_setup_tokens(expires_at);
+`
+}
+

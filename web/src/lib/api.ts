@@ -8,6 +8,13 @@ import type {
 } from './bus';
 import type {
   Adapter,
+  ArmChallengeRequest,
+  ArmChallengeResponse,
+  ArmDisarmResponse,
+  ArmRequestView,
+  ArmStatusResponse,
+  ArmVerifyRequest,
+  ArmVerifyResponse,
   BusBackplaneResponse,
   BusMessagePeekResponse,
   WorkspacePresence,
@@ -1364,7 +1371,110 @@ export const api = {
       json: req,
     });
   },
+
+  getArmStatus(): Promise<ArmStatusResponse> {
+    return apiFetch<ArmStatusResponse>('/api/v1/arm/status');
+  },
+
+  requestArmChallenge(req: ArmChallengeRequest): Promise<ArmChallengeResponse> {
+    return apiFetch<ArmChallengeResponse>('/api/v1/arm/challenge', {
+      method: 'POST',
+      json: req,
+    });
+  },
+
+  verifyArmPasskey(req: ArmVerifyRequest): Promise<ArmVerifyResponse> {
+    return apiFetch<ArmVerifyResponse>('/api/v1/arm/verify', {
+      method: 'POST',
+      json: req,
+    });
+  },
+
+  async beginPasskeyCeremony(req: ArmChallengeRequest): Promise<ArmVerifyResponse> {
+    if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
+      throw new Error('当前浏览器或访问地址不支持 WebAuthn Passkey');
+    }
+    const opt = await api.requestArmChallenge(req);
+    if (req.purpose === 'register') {
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          challenge: base64UrlToBytes(opt.challenge),
+          rp: { id: opt.rpId, name: 'hebi8-Orbit' },
+          user: { id: new Uint8Array([1]), name: 'owner', displayName: 'Orbit Owner' },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+          authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+          attestation: 'none',
+        },
+      })) as PublicKeyCredential | null;
+      if (!cred) throw new Error('Passkey 注册已取消');
+      const att = cred.response as AuthenticatorAttestationResponse;
+      return api.verifyArmPasskey({
+        purpose: 'register',
+        setupToken: req.setupToken,
+        credential: {
+          id: cred.id,
+          response: {
+            clientDataJSON: bufferToBase64Url(att.clientDataJSON),
+            attestationObject: bufferToBase64Url(att.attestationObject),
+          },
+        },
+      });
+    }
+    const cred = (await navigator.credentials.get({
+      publicKey: {
+        challenge: base64UrlToBytes(opt.challenge),
+        rpId: opt.rpId,
+        userVerification: 'required',
+        allowCredentials: opt.credId ? [{ type: 'public-key', id: base64UrlToBytes(opt.credId) }] : [],
+      },
+    })) as PublicKeyCredential | null;
+    if (!cred) throw new Error('Passkey 验证已取消');
+    const res = cred.response as AuthenticatorAssertionResponse;
+    return api.verifyArmPasskey({
+      purpose: 'arm',
+      requestId: req.requestId,
+      machineId: req.machineId,
+      ttlSeconds: req.ttlSeconds,
+      credential: {
+        id: cred.id,
+        response: {
+          clientDataJSON: bufferToBase64Url(res.clientDataJSON),
+          authenticatorData: bufferToBase64Url(res.authenticatorData),
+          signature: bufferToBase64Url(res.signature),
+        },
+      },
+    });
+  },
+
+  rejectArmRequest(requestId: string): Promise<ArmRequestView> {
+    return apiFetch<ArmRequestView>(`/api/v1/arm/requests/${enc(requestId)}/reject`, {
+      method: 'POST',
+      json: {},
+    });
+  },
+
+  disarmMachine(machineId: string): Promise<ArmDisarmResponse> {
+    return apiFetch<ArmDisarmResponse>('/api/v1/arm/disarm', {
+      method: 'POST',
+      json: { machineId },
+    });
+  },
 };
+
+function bufferToBase64Url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(raw: string): Uint8Array<ArrayBuffer> {
+  const pad = raw.length % 4 ? '='.repeat(4 - (raw.length % 4)) : '';
+  const bin = atob((raw + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
 registerSeenSyncTransport((entries) => api.markTasksSeen({ entries }).then((r) => r.seenTasks ?? {}));
 
