@@ -3,6 +3,27 @@ export const SEEN_PENDING_KEY_PREFIX = 'orbit.seen.pending.v1.';
 export const SEEN_UPGRADE_MIGRATED_KEY_PREFIX = 'orbit.seen.migrated.v3c.';
 export const SEEN_TASKS_MAX = 2000;
 
+function getDesktopHubStorageScope(): string {
+  if (typeof document === 'undefined') return '';
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]');
+  const raw = meta?.content?.trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return `hub.${encodeURIComponent(u.origin.toLowerCase())}.`;
+  } catch {
+    return `hub.${encodeURIComponent(raw.toLowerCase())}.`;
+  }
+}
+
+function seenTaskPrefix(): string {
+  return `${getDesktopHubStorageScope()}${SEEN_TASK_KEY_PREFIX}`;
+}
+
+function pendingSeenTaskPrefix(): string {
+  return `${getDesktopHubStorageScope()}${SEEN_PENDING_KEY_PREFIX}`;
+}
+
 export interface StorageLike {
   readonly length: number;
   key(index: number): string | null;
@@ -29,27 +50,29 @@ export interface SeenTaskRecord {
 }
 
 export function seenTaskStorageKey(taskId: string): string {
-  return `${SEEN_TASK_KEY_PREFIX}${taskId}`;
+  return `${seenTaskPrefix()}${taskId}`;
 }
 
 export function pendingSeenTaskStorageKey(taskId: string): string {
-  return `${SEEN_PENDING_KEY_PREFIX}${taskId}`;
+  return `${pendingSeenTaskPrefix()}${taskId}`;
 }
 
 export function upgradeSeenMigratedStorageKey(workspaceScope = 'default'): string {
   const clean = workspaceScope.trim() || 'default';
-  return `${SEEN_UPGRADE_MIGRATED_KEY_PREFIX}${clean}`;
+  return `${getDesktopHubStorageScope()}${SEEN_UPGRADE_MIGRATED_KEY_PREFIX}${clean}`;
 }
 
 export function parseSeenTaskKey(key: string | null | undefined): string | null {
-  if (!key || !key.startsWith(SEEN_TASK_KEY_PREFIX)) return null;
-  const taskId = key.slice(SEEN_TASK_KEY_PREFIX.length).trim();
+  const prefix = seenTaskPrefix();
+  if (!key || !key.startsWith(prefix)) return null;
+  const taskId = key.slice(prefix.length).trim();
   return taskId || null;
 }
 
 export function parsePendingSeenTaskKey(key: string | null | undefined): string | null {
-  if (!key || !key.startsWith(SEEN_PENDING_KEY_PREFIX)) return null;
-  const taskId = key.slice(SEEN_PENDING_KEY_PREFIX.length).trim();
+  const prefix = pendingSeenTaskPrefix();
+  if (!key || !key.startsWith(prefix)) return null;
+  const taskId = key.slice(prefix.length).trim();
   return taskId || null;
 }
 
@@ -381,6 +404,10 @@ export function extractBootstrapSeenEntries(boot: {
   return [...byId.entries()].map(([taskId, watermark]) => ({ taskId, watermark }));
 }
 
+export interface SeenFlushOptions {
+  keepalive?: boolean;
+}
+
 export interface SeenSyncClient {
   getSeenTasks(): Record<string, number>;
   markLocalSeen(entries: ReadonlyArray<SeenTaskEntry>, nowMs?: number): Record<string, number>;
@@ -395,7 +422,7 @@ export interface SeenSyncClient {
     },
     nowMs?: number,
   ): Promise<Record<string, number>>;
-  flushPending(): Promise<boolean>;
+  flushPending(opts?: SeenFlushOptions): Promise<boolean>;
 }
 
 function shallowEqualSeenMaps(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean {
@@ -414,7 +441,7 @@ function shallowEqualSeenMaps(a: Readonly<Record<string, number>>, b: Readonly<R
  */
 export function createSeenSyncClient(opts: {
   getStorage: () => StorageLike | null | undefined;
-  sendToHub?: (entries: SeenSyncWireEntry[]) => Promise<Record<string, number>>;
+  sendToHub?: (entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number>>;
   onChange?: (nextSeen: Record<string, number>) => void;
 }): SeenSyncClient {
   let baseSeenTasks: Record<string, number> = readSeenTasksFromStorage(opts.getStorage());
@@ -503,7 +530,7 @@ export function createSeenSyncClient(opts: {
     return commitMem(nextMem, stateChanged || pendingMem.size > 0);
   };
 
-  const runSingleFlushPass = async (): Promise<boolean> => {
+  const runSingleFlushPass = async (flushOpts?: SeenFlushOptions): Promise<boolean> => {
     const storage = opts.getStorage();
     hydratePendingFromStorage(storage);
     const batch: SeenSyncWireEntry[] = [];
@@ -520,7 +547,7 @@ export function createSeenSyncClient(opts: {
     const sentBatch = batch.slice(0, SEEN_TASKS_MAX);
     const hasMorePages = batch.length > sentBatch.length;
     try {
-      const remoteSeen = await opts.sendToHub!(sentBatch);
+      const remoteSeen = await opts.sendToHub!(sentBatch, flushOpts);
       const ackMap: Record<string, number> = {};
       let pendingChanged = false;
       for (const sent of sentBatch) {
@@ -552,9 +579,13 @@ export function createSeenSyncClient(opts: {
     }
   };
 
-  const startFlush = (hasNewPending: boolean): Promise<boolean> => {
+  const startFlush = (hasNewPending: boolean, flushOpts?: SeenFlushOptions): Promise<boolean> => {
     if (!opts.sendToHub) return Promise.resolve(false);
     if (inFlight) {
+      if (flushOpts?.keepalive) {
+        // On pagehide / visibilitychange(hidden), fire a best-effort keepalive pass immediately without blocking.
+        return runSingleFlushPass(flushOpts);
+      }
       if (hasNewPending) reflushRequested = true;
       else reflushOnSuccessOnly = true;
       return inFlight;
@@ -565,7 +596,7 @@ export function createSeenSyncClient(opts: {
       do {
         reflushRequested = false;
         reflushOnSuccessOnly = false;
-        ok = await runSingleFlushPass();
+        ok = await runSingleFlushPass(flushOpts);
       } while (reflushRequested || (ok && reflushOnSuccessOnly));
       return ok;
     };
@@ -576,7 +607,7 @@ export function createSeenSyncClient(opts: {
     return inFlight;
   };
 
-  const flushPending = async (): Promise<boolean> => startFlush(true);
+  const flushPending = async (flushOpts?: SeenFlushOptions): Promise<boolean> => startFlush(true, flushOpts);
 
   const markLocalSeen = (entries: ReadonlyArray<SeenTaskEntry>, nowMs?: number): Record<string, number> => {
     if (!entries || entries.length === 0) return visibleSeenTasks;

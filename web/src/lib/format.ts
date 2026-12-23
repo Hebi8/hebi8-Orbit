@@ -266,7 +266,9 @@ function maxInboxSeenWatermark(inboxItems?: readonly InboxItemView[]): number {
 
 export function sessionMark(
   t: Pick<TaskSummary, 'state' | 'activeAttemptState'> &
-    Partial<Pick<TaskSummary, 'taskId' | 'readyVersion' | 'seenReadyVersion'>>,
+    Partial<Pick<TaskSummary, 'taskId' | 'readyVersion' | 'seenReadyVersion'>> & {
+      suppressWaitingApproval?: boolean;
+    },
   inboxItems?: readonly InboxItemView[],
   seenTasks?: SeenTaskMap,
 ): SessionMark {
@@ -278,12 +280,14 @@ export function sessionMark(
     return 'failed';
   }
   const hasApprovalOrBlock = inboxItems?.some(
-    (it) => it.category === 'approval_pending' || it.category === 'task_blocked' || it.category === 'memory_conflict',
+    (it) =>
+      (it.category === 'approval_pending' && !t.suppressWaitingApproval) ||
+      it.category === 'task_blocked' ||
+      it.category === 'memory_conflict',
   );
   if (
     hasApprovalOrBlock ||
-    t.state === 'waiting_approval' ||
-    t.activeAttemptState === 'waiting_approval' ||
+    (!t.suppressWaitingApproval && (t.state === 'waiting_approval' || t.activeAttemptState === 'waiting_approval')) ||
     t.activeAttemptState === 'needs_verification'
   ) {
     return 'needs-you';
@@ -319,15 +323,23 @@ export function mergeSessionMarks(...marks: SessionMark[]): SessionMark {
 /** Derives the single trailing StatusMark for a ChildTaskView. */
 export function childSessionMark(
   child: Pick<ChildTaskView, 'state' | 'openApprovalCount'> &
-    Partial<Pick<ChildTaskView, 'taskId' | 'readyVersion' | 'seenReadyVersion'>>,
+    Partial<Pick<ChildTaskView, 'taskId' | 'readyVersion' | 'seenReadyVersion'>> & {
+      suppressWaitingApproval?: boolean;
+    },
   inboxItems?: readonly InboxItemView[],
   seenTasks?: SeenTaskMap,
 ): SessionMark {
   if (child.state === 'failed') return 'failed';
   const hasApprovalOrBlock = inboxItems?.some(
-    (it) => it.category === 'approval_pending' || it.category === 'task_blocked' || it.category === 'memory_conflict',
+    (it) =>
+      (it.category === 'approval_pending' && !child.suppressWaitingApproval) ||
+      it.category === 'task_blocked' ||
+      it.category === 'memory_conflict',
   );
-  if (child.openApprovalCount > 0 || child.state === 'waiting_approval' || hasApprovalOrBlock) {
+  if (
+    (!child.suppressWaitingApproval && (child.openApprovalCount > 0 || child.state === 'waiting_approval')) ||
+    hasApprovalOrBlock
+  ) {
     return 'needs-you';
   }
   if (child.state === 'running' || child.state === 'queued' || child.state === 'waiting_resource') {

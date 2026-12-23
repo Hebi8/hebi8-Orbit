@@ -1,8 +1,10 @@
+import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, CornerDownLeft, Pencil, Undo2 } from 'lucide-react';
 import type { PendingInput } from '../generated/protocol';
 import { SteerIcon } from '../components/Icons';
 import { api, errMsg } from '../lib/api';
+import { STAGE2_LABELS } from '../lib/commandReceipts';
 import { sourceLabel } from '../lib/format';
 import { useResting, toast } from '../store/useWorkbenchStore';
 
@@ -28,6 +30,7 @@ export function QueueBubbles({
 }) {
   const resting = useResting();
   const qc = useQueryClient();
+  const [pendingOps, setPendingOps] = useState<Record<string, 'steer' | 'delete' | 'up' | 'down'>>({});
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
     void qc.invalidateQueries({ queryKey: ['bootstrap'] });
@@ -43,12 +46,23 @@ export function QueueBubbles({
       [ids[idx], ids[to]] = [ids[to], ids[idx]];
       return api.reorderQueue(taskId, ids);
     },
+    onMutate: (v) => {
+      setPendingOps((prev) => ({ ...prev, [v.item.inputId]: v.op }));
+    },
     onSuccess: (_r, v) => {
-      if (v.op === 'steer') toast(busy ? '已打断当前轮，优先执行' : '已立即发送');
+      if (v.op === 'steer') toast(busy ? STAGE2_LABELS.steerQueued : '已提交发送 · 等待执行');
       if (v.op === 'delete') toast('已撤回');
       refresh();
     },
     onError: (e) => toast(errMsg(e), 'err'),
+    onSettled: (_d, _e, v) => {
+      setPendingOps((prev) => {
+        if (!prev[v.item.inputId]) return prev;
+        const next = { ...prev };
+        delete next[v.item.inputId];
+        return next;
+      });
+    },
   });
 
   if (items.length === 0) return null;
@@ -58,12 +72,22 @@ export function QueueBubbles({
     <div className="queue it" aria-label="待发送消息">
       {items.map((it, i) => {
         const sending = it.inputId.startsWith('optimistic-');
+        const pendingOp = pendingOps[it.inputId];
         const delegatedFromId =
           typeof it.payload?.delegatedFromTaskId === 'string' ? it.payload.delegatedFromTaskId : '';
         const senderTitle = delegatedFromId
           ? resolveTaskTitle?.(delegatedFromId) || delegatedFromId
           : '';
         const showSource = !delegatedFromId && it.source !== 'human';
+        const noteText = sending
+          ? '发送中…'
+          : pendingOp === 'delete'
+            ? '移出中…'
+            : pendingOp
+              ? '更新中…'
+              : busy && it.source === 'human' && it.kind === 'followup'
+                ? '待接收'
+                : '下一轮发出';
         return (
           <div
             key={it.inputId}
@@ -90,12 +114,12 @@ export function QueueBubbles({
             ) : null}
             <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
             <div className="qb-foot">
-              <span className="qb-note">{sending ? '发送中…' : busy && it.source === 'human' && it.kind === 'followup' ? '待接收' : '下一轮发出'}</span>
+              <span className="qb-note">{noteText}</span>
               {!sending && !displayOnly && <div className="qacts" inert={resting}>
                 <button
                   type="button"
                   className="qa steer"
-                  disabled={act.isPending}
+                  disabled={act.isPending || !!pendingOp}
                   onClick={() => act.mutate({ op: 'steer', item: it })}
                   title="打断当前轮，优先执行"
                 >

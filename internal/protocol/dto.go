@@ -1,5 +1,7 @@
 package protocol
 
+import "encoding/json"
+
 //go:generate go run ../../cmd/gen-ts -out ../../web/src/generated/protocol.ts
 
 // APIError is the uniform error response envelope returned by orbit-hub.
@@ -725,6 +727,27 @@ type WSServerMessage struct {
 	AttemptIDs    []string                   `json:"attemptIds,omitempty"`
 	Seq           int64                      `json:"seq,omitempty"`
 	ServerTime    int64                      `json:"serverTime,omitempty"`
+}
+
+// MarshalJSON ensures authoritative seq is always emitted (including 0 on a fresh workspace)
+// for pong and replay_end frames while keeping seq omitted when zero on other frame types.
+func (m WSServerMessage) MarshalJSON() ([]byte, error) {
+	if m.Seq != 0 || (m.Type != WSMessagePong && m.Type != WSMessageReplayEnd) {
+		type alias WSServerMessage
+		return json.Marshal(alias(m))
+	}
+	type withSeq struct {
+		Type          WSMessageType              `json:"type"`
+		Events        []EventRecord              `json:"events,omitempty"`
+		Event         *EventRecord               `json:"event,omitempty"`
+		AgentAuth     *AgentAuthSessionView      `json:"agentAuth,omitempty"`
+		Updates       *FleetUpdateStatusResponse `json:"updates,omitempty"`
+		ReplayHeadSeq int64                      `json:"replayHeadSeq,omitempty"`
+		AttemptIDs    []string                   `json:"attemptIds,omitempty"`
+		Seq           int64                      `json:"seq"`
+		ServerTime    int64                      `json:"serverTime,omitempty"`
+	}
+	return json.Marshal(withSeq(m))
 }
 
 // WSClientMessage is a control frame sent from a client to Hub over /ws/client.

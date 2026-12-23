@@ -1354,7 +1354,7 @@ func (s *Server) handleHebi8InboxAck(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
-	resp, err := s.store.AckHebi8Inbox(r.Context(), req)
+	resp, ev, err := s.store.AckHebi8InboxWithEvent(r.Context(), req, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrInvalidInput) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
 		return
@@ -1365,6 +1365,9 @@ func (s *Server) handleHebi8InboxAck(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.bus != nil && s.bus.Enabled() && resp.UpToSeq > 0 {
 		s.advanceHebi8BusInboxCursor(r.Context(), resp.UpToSeq)
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

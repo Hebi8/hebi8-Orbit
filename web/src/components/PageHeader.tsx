@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode } from 'react';
 import { PanelLeftOpen, Search } from 'lucide-react';
+import { deriveFreshnessState, formatRelativeAge, useBrowserOnline, useSnapshotSummary } from '../lib/freshness';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export interface PageHeaderCrumb {
@@ -56,6 +57,37 @@ export function HeaderBreadcrumb({
   );
 }
 
+function SyncStatusHint() {
+  const wsStatus = useWorkbenchStore((s) => s.wsStatus);
+  const wsReplaying = useWorkbenchStore((s) => s.wsReplaying);
+  const wsWakeVerifying = useWorkbenchStore((s) => s.wsWakeVerifying);
+  const reconcilePendingCount = useWorkbenchStore((s) => s.reconcilePendingCount);
+  const hubLatency = useWorkbenchStore((s) => s.hubLatency);
+  const browserOnline = useBrowserOnline();
+  const snapshot = useSnapshotSummary();
+  const freshness = deriveFreshnessState({
+    browserOnline,
+    hubLatency,
+    wsStatus,
+    wsReplaying,
+    wsWakeVerifying,
+    reconcilePendingCount,
+    ...snapshot,
+  });
+  if (freshness.kind === 'verified') return null;
+  const label =
+    freshness.kind === 'verifying'
+      ? '同步核验中…'
+      : freshness.savedAt !== null
+        ? `离线快照 · ${formatRelativeAge(freshness.savedAt)}`
+        : '离线只读';
+  return (
+    <span className={`sync-status-hint is-${freshness.kind}`} role="status" aria-live="polite" title={label}>
+      {label}
+    </span>
+  );
+}
+
 export interface PageHeaderProps {
   children?: ReactNode;
   /** Optional first-row single-line breadcrumb (used e.g. for `parent / child` on full child-session pages). */
@@ -86,6 +118,12 @@ export function PageHeader({
 
   const hasBreadcrumb = !!breadcrumb && breadcrumb.length > 0;
   const headerClass = `thead window-drag ${subtitle ? 'thead-session' : ''} ${className ?? ''}`.trim();
+  const combinedTrail = (
+    <>
+      {titleTrail}
+      <SyncStatusHint />
+    </>
+  );
 
   return (
     <header className={headerClass}>
@@ -98,15 +136,18 @@ export function PageHeader({
         subtitle ? (
           <div className="topbar-left">
             <div className="topbar-title-row">
-              <HeaderBreadcrumb items={breadcrumb} trail={titleTrail} />
+              <HeaderBreadcrumb items={breadcrumb} trail={combinedTrail} />
             </div>
             <div className="topbar-meta">{subtitle}</div>
           </div>
         ) : (
-          <HeaderBreadcrumb items={breadcrumb} trail={titleTrail} />
+          <HeaderBreadcrumb items={breadcrumb} trail={combinedTrail} />
         )
       ) : (
-        children
+        <div className="page-header-title-wrap" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 auto' }}>
+          {children}
+          <SyncStatusHint />
+        </div>
       )}
       <div className="hact">
         {right}

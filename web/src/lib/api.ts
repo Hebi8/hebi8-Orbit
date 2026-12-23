@@ -1,5 +1,6 @@
 import { isPreview, workspaceKey } from '../preview/mode';
 import { blobPath, cachedBlob, saveBlob } from './blobCache';
+import { nextHttpRequestStamp, parseHubSeqHeader, recordHttpHubSeq } from './freshness';
 import { isCurfewActive } from './orbit';
 import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
@@ -227,6 +228,32 @@ export function isDesktopShell(): boolean {
   }
 }
 
+export function getHubOrigin(): string {
+  if (typeof document !== 'undefined') {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]');
+    const val = meta?.content?.trim();
+    if (val) return val.replace(/\/+$/, '');
+  }
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
+/**
+ * Returns `'same-origin'` when served through the permanent `127.0.0.1` desktop loopback
+ * gateway so WKWebView sends the mandatory `__orbit_desktop_gw` HttpOnly SameSite=Strict cookie.
+ * Preserves cookie-less `'omit'` for direct-Hub browser access.
+ */
+export function apiCredentials(): RequestCredentials {
+  if (typeof document !== 'undefined') {
+    if (
+      document.querySelector('meta[name="orbit-hub-origin"]') ||
+      document.querySelector('meta[name="orbit-desktop-loopback"]')
+    ) {
+      return 'same-origin';
+    }
+  }
+  return 'omit';
+}
+
 export function openDesktopSetup(target?: { origin?: string; hostName?: string; discoveryId?: string }) {
   if (isPreview) return;
   const q = new URLSearchParams();
@@ -305,13 +332,16 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     headers.set('X-Orbit-Dev-Token', devToken);
   }
 
+  const requestStamp = nextHttpRequestStamp();
   const resp = await fetch(path, {
     ...init,
     method,
     body,
     headers,
-    credentials: init.credentials ?? 'omit', // Cookie-less auth discipline by default (RFC 6265 §8.5)
+    credentials: init.credentials ?? apiCredentials(), // 'same-origin' on desktop loopback gateway or explicit opt-in, 'omit' on direct Hub
   });
+
+  const hubSeq = parseHubSeqHeader(resp.headers?.get?.('X-Orbit-Hub-Seq'));
 
   if (!resp.ok) {
     if (resp.status === 401) saveBootSnapshot(null);
@@ -329,6 +359,10 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
       // ignore non-json error bodies
     }
     throw new ApiError(resp.status, code, message);
+  }
+
+  if (hubSeq !== null) {
+    recordHttpHubSeq(hubSeq, method, path, requestStamp);
   }
 
   return (await resp.json()) as T;
@@ -372,7 +406,7 @@ async function readBlob(path: string, headers: Headers): Promise<Blob> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20_000);
   try {
-    const resp = await fetch(path, { headers, credentials: 'omit', signal: controller.signal });
+    const resp = await fetch(path, { headers, credentials: apiCredentials(), signal: controller.signal });
     if (!resp.ok) throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
     return await resp.blob();
   } catch (error) {
@@ -678,8 +712,8 @@ export const api = {
     return apiFetch<TaskBoardResponse>(`/api/tasks/${enc(taskId)}/board${q ? `?${q}` : ''}`);
   },
 
-  postBoardMessage(taskId: string, req: PostBoardMessageRequest): Promise<BoardMessage> {
-    return apiFetch<BoardMessage>(`/api/tasks/${enc(taskId)}/board/messages`, {
+  postBoardMessage(taskId: string, req: PostBoardMessageRequest): Promise<BoardMessage & { dispatched?: boolean }> {
+    return apiFetch<BoardMessage & { dispatched?: boolean }>(`/api/tasks/${enc(taskId)}/board/messages`, {
       method: 'POST',
       json: req,
       idempotencyKey: makeIdempotencyKey(),
@@ -1195,7 +1229,7 @@ export const api = {
     if (attemptId) q.set('attemptId', attemptId);
     const resp = await fetch(`/api/tasks/${enc(taskId)}/folder-file?${q.toString()}`, {
       headers,
-      credentials: 'omit',
+      credentials: apiCredentials(),
     });
     if (!resp.ok) {
       throw new ApiError(resp.status, '', `下载文件失败 (HTTP ${resp.status})`);
@@ -1260,7 +1294,7 @@ export const api = {
         method: 'POST',
         headers,
         body: JSON.stringify(req),
-        credentials: 'omit',
+        credentials: apiCredentials(),
       });
     } catch (e) {
       return {
@@ -1368,10 +1402,11 @@ export const api = {
     });
   },
 
-  markTasksSeen(req: MarkTasksSeenRequest): Promise<MarkTasksSeenResponse> {
+  markTasksSeen(req: MarkTasksSeenRequest, opts?: { keepalive?: boolean }): Promise<MarkTasksSeenResponse> {
     return apiFetch<MarkTasksSeenResponse>('/api/tasks/seen', {
       method: 'POST',
       json: req,
+      ...(opts?.keepalive ? { keepalive: true } : {}),
     });
   },
 
@@ -1495,7 +1530,9 @@ function base64UrlToBytes(raw: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-registerSeenSyncTransport((entries) => api.markTasksSeen({ entries }).then((r) => r.seenTasks ?? {}));
+registerSeenSyncTransport((entries, flushOpts) =>
+  api.markTasksSeen({ entries }, flushOpts).then((r) => r.seenTasks ?? {}),
+);
 
 export type { SessionRolloverConfig };
 

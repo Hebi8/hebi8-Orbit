@@ -125,7 +125,12 @@ function Hebi8MainView({
         mode: 'queue',
       });
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res?.pendingInput) {
+        toast('已入队 · 等待当前轮结束');
+      } else if (res?.dispatched === false) {
+        toast('Hub 已入账 · 等待送达 Runner…');
+      }
       if (activeTaskId) {
         void qc.invalidateQueries({ queryKey: ['task-timeline', activeTaskId] });
       }

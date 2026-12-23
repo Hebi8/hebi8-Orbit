@@ -20,6 +20,13 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
+var (
+	runnerPingTimeout       = 10 * time.Second
+	runnerPingMaxFailures   = 2
+	runnerFastEnqueueBudget = 200 * time.Millisecond
+	approvalFastSendBudget  = 200 * time.Millisecond
+)
+
 type outboundFrame struct {
 	data           []byte
 	build          func() ([]byte, error)
@@ -48,10 +55,12 @@ type runnerConn struct {
 	pumpCloseOnce     sync.Once
 	closeOnce         sync.Once
 	latencyMs         atomic.Int64
+	lastInboundNano   atomic.Int64
+	activeInbound     atomic.Int32
 }
 
 func newRunnerConn(machineID, runnerInstanceID string, adapters []protocol.Adapter, capabilities []string, conn *websocket.Conn) *runnerConn {
-	return &runnerConn{
+	rc := &runnerConn{
 		machineID:         machineID,
 		runnerInstanceID:  runnerInstanceID,
 		adapters:          append([]protocol.Adapter(nil), adapters...),
@@ -63,6 +72,8 @@ func newRunnerConn(machineID, runnerInstanceID string, adapters []protocol.Adapt
 		done:              make(chan struct{}),
 		pumpDone:          make(chan struct{}),
 	}
+	rc.lastInboundNano.Store(time.Now().UnixNano())
+	return rc
 }
 
 func (rc *runnerConn) markPumpDone() {
@@ -125,24 +136,38 @@ func (rc *runnerConn) resolveRPC(res protocol.RunnerRPCResultFrame) {
 }
 
 func (rc *runnerConn) sendJSON(v any) error {
+	return rc.sendJSONWithTimeout(v, 5*time.Second, nil)
+}
+
+// ErrRunnerFrameProvenUnsent indicates a frame was definitely NOT placed into the runner's
+// outbound send queue (disconnected, closed, or queue full before enqueue).
+var ErrRunnerFrameProvenUnsent = errors.New("runner frame proven unsent")
+
+func (rc *runnerConn) sendJSONWithTimeout(v any, queueTimeout time.Duration, onStart func() error) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
+	timer := time.NewTimer(queueTimeout)
+	defer timer.Stop()
 	select {
 	case <-rc.done:
-		return errors.New("runner connection closed")
-	case rc.sendCh <- outboundFrame{data: data}:
+		return fmt.Errorf("%w: runner connection closed", ErrRunnerFrameProvenUnsent)
+	case rc.sendCh <- outboundFrame{data: data, onStart: onStart}:
 		return nil
-	case <-time.After(5 * time.Second):
-		return errors.New("runner send queue full")
+	case <-timer.C:
+		return fmt.Errorf("%w: runner send queue full", ErrRunnerFrameProvenUnsent)
 	}
 }
 
 func (rc *runnerConn) sendJSONSync(v any, onStart func() error, onFail func(error)) error {
+	return rc.sendJSONSyncWithTimeout(v, onStart, onFail, 5*time.Second, 12*time.Second)
+}
+
+func (rc *runnerConn) sendJSONSyncWithTimeout(v any, onStart func() error, onFail func(error), queueTimeout, writeTimeout time.Duration) error {
 	data, err := json.Marshal(v)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrRunnerFrameProvenUnsent, err)
 	}
 	errCh := make(chan error, 1)
 	frame := outboundFrame{
@@ -151,19 +176,36 @@ func (rc *runnerConn) sendJSONSync(v any, onStart func() error, onFail func(erro
 		onFail:  onFail,
 		errCh:   errCh,
 	}
+	// When queueTimeout == writeTimeout (e.g. HTTP 200ms fast-return budget), share one deadline
+	// across enqueue + write so the request cannot spend 2x the budget.
+	sharedDeadline := time.Time{}
+	if queueTimeout > 0 && queueTimeout == writeTimeout {
+		sharedDeadline = time.Now().Add(queueTimeout)
+	}
+	qTimer := time.NewTimer(queueTimeout)
+	defer qTimer.Stop()
 	select {
 	case <-rc.done:
-		return errors.New("runner connection closed")
+		return fmt.Errorf("%w: runner connection closed", ErrRunnerFrameProvenUnsent)
 	case rc.sendCh <- frame:
-	case <-time.After(5 * time.Second):
-		return errors.New("runner send queue full")
+	case <-qTimer.C:
+		return fmt.Errorf("%w: runner send queue full", ErrRunnerFrameProvenUnsent)
 	}
+	waitDur := writeTimeout
+	if !sharedDeadline.IsZero() {
+		waitDur = time.Until(sharedDeadline)
+		if waitDur <= 0 {
+			return errors.New("runner frame write timed out")
+		}
+	}
+	wTimer := time.NewTimer(waitDur)
+	defer wTimer.Stop()
 	select {
 	case err := <-errCh:
 		return err
 	case <-rc.done:
 		return errors.New("runner connection closed before frame write")
-	case <-time.After(12 * time.Second):
+	case <-wTimer.C:
 		return errors.New("runner frame write timed out")
 	}
 }
@@ -187,16 +229,33 @@ func (rc *runnerConn) close(code websocket.StatusCode, reason string) {
 
 // RunnerGateway tracks live WebSocket sessions for local_ws and remote_ws runners.
 type RunnerGateway struct {
-	mu     sync.RWMutex
-	conns  map[string]*runnerConn
-	spools map[string]protocol.RunnerSpoolView
+	mu          sync.RWMutex
+	conns       map[string]*runnerConn
+	spools      map[string]protocol.RunnerSpoolView
+	reconnectMu map[string]*sync.Mutex
 }
 
 func NewRunnerGateway() *RunnerGateway {
 	return &RunnerGateway{
-		conns:  map[string]*runnerConn{},
-		spools: map[string]protocol.RunnerSpoolView{},
+		conns:       map[string]*runnerConn{},
+		spools:      map[string]protocol.RunnerSpoolView{},
+		reconnectMu: map[string]*sync.Mutex{},
 	}
+}
+
+func (g *RunnerGateway) lockReconnect(machineID string) func() {
+	g.mu.Lock()
+	if g.reconnectMu == nil {
+		g.reconnectMu = map[string]*sync.Mutex{}
+	}
+	mu := g.reconnectMu[machineID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		g.reconnectMu[machineID] = mu
+	}
+	g.mu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (g *RunnerGateway) register(rc *runnerConn) *runnerConn {
@@ -472,7 +531,7 @@ func (g *RunnerGateway) CancelAttempt(machineID string, frame protocol.AttemptCa
 		return fmt.Errorf("runner %s not connected", machineID)
 	}
 	frame.Type = protocol.RunnerMsgAttemptCancel
-	return rc.sendJSON(frame)
+	return rc.sendJSONWithTimeout(frame, runnerFastEnqueueBudget, nil)
 }
 
 // SendApprovalDecision pushes an approval.decision frame synchronously to machineID if connected.
@@ -489,22 +548,41 @@ func (g *RunnerGateway) SendApprovalDecisionWithHooks(
 	onStart func() error,
 	onFail func(error),
 ) error {
+	return g.SendApprovalDecisionWithHooksTimeout(machineID, frame, onStart, onFail, 5*time.Second, 12*time.Second)
+}
+
+// SendApprovalDecisionWithHooksTimeout pushes an approval.decision frame with bounded queue/write wait budgets.
+func (g *RunnerGateway) SendApprovalDecisionWithHooksTimeout(
+	machineID string,
+	frame protocol.ApprovalDecisionFrame,
+	onStart func() error,
+	onFail func(error),
+	queueTimeout, writeTimeout time.Duration,
+) error {
 	rc := g.get(machineID)
 	if rc == nil {
 		return fmt.Errorf("runner %s not connected", machineID)
 	}
 	frame.Type = protocol.RunnerMsgApprovalDecide
-	return rc.sendJSONSync(frame, onStart, onFail)
+	return rc.sendJSONSyncWithTimeout(frame, onStart, onFail, queueTimeout, writeTimeout)
 }
 
 // SendBoardMessage pushes a board.message frame to machineID for an active swarm_monitoring attempt (B16).
 func (g *RunnerGateway) SendBoardMessage(machineID string, frame protocol.BoardMessageDispatchFrame) error {
+	return g.SendBoardMessageWithTimeout(machineID, frame, runnerFastEnqueueBudget)
+}
+
+// SendBoardMessageWithTimeout sends a board message dispatch frame bounded by budget.
+func (g *RunnerGateway) SendBoardMessageWithTimeout(machineID string, frame protocol.BoardMessageDispatchFrame, budget time.Duration) error {
 	rc := g.get(machineID)
 	if rc == nil {
-		return fmt.Errorf("runner %s not connected", machineID)
+		return fmt.Errorf("%w: runner %s not connected", ErrRunnerFrameProvenUnsent, machineID)
+	}
+	if budget <= 0 {
+		return fmt.Errorf("%w: board message budget exhausted", ErrRunnerFrameProvenUnsent)
 	}
 	frame.Type = protocol.RunnerMsgBoardMessage
-	return rc.sendJSONSync(frame, nil, nil)
+	return rc.sendJSONSyncWithTimeout(frame, nil, nil, budget, budget)
 }
 
 // CloseSession sends a session.close frame to machineID if connected.
@@ -514,7 +592,7 @@ func (g *RunnerGateway) CloseSession(machineID string, frame protocol.SessionClo
 		return fmt.Errorf("runner %s not connected", machineID)
 	}
 	frame.Type = protocol.RunnerMsgSessionClose
-	return rc.sendJSON(frame)
+	return rc.sendJSONWithTimeout(frame, runnerFastEnqueueBudget, nil)
 }
 
 // CloseAll terminates all active runner WebSocket connections cleanly on Hub shutdown.
@@ -610,8 +688,57 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 			s.writeGate.RUnlock()
 		}
 	}()
+	initialAdapters := hello.Adapters
+	if len(hello.AgentProbes) > 0 {
+		ready := make([]protocol.Adapter, 0, len(hello.AgentProbes))
+		for _, p := range hello.AgentProbes {
+			if p.State == protocol.AgentStateReady && p.Enabled {
+				ready = append(ready, p.Adapter)
+			}
+		}
+		initialAdapters = ready
+	}
+	rc := newRunnerConn(hello.MachineID, hello.RunnerInstanceID, initialAdapters, hello.Capabilities, conn)
+	rc.goos, rc.arch, rc.hostname = hello.OS, hello.Arch, hello.Hostname
+	unlockReconnect := s.runners.lockReconnect(hello.MachineID)
+	prev := s.runners.register(rc)
+	s.runners.recordSpool(rc, hello.RunnerInstanceID, hello.BusSpoolPending, hello.OutboxPending)
+	if prev != nil && prev != rc {
+		prev.close(websocket.StatusGoingAway, "replaced by newer runner connection")
+		if prev.conn != nil {
+			_ = prev.conn.CloseNow()
+		}
+		select {
+		case <-prev.pumpDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	pumpLaunched := false
+	defer func() {
+		if !pumpLaunched {
+			rc.markPumpDone()
+		}
+		rc.close(websocket.StatusNormalClosure, "closing")
+		if s.runners.unregister(rc) {
+			offCtx, cancelOff := context.WithTimeout(context.Background(), 2*time.Second)
+			if ev, err := s.store.SetMachineStatus(offCtx, hello.MachineID, protocol.MachineOffline); err == nil && ev != nil {
+				s.broker.Broadcast(*ev)
+			}
+			cancelOff()
+		}
+	}()
+
+	if s.runners.get(rc.machineID) != rc {
+		unlockReconnect()
+		_ = conn.Close(websocket.StatusGoingAway, "superseded by newer runner connection")
+		return
+	}
+
 	// 2. Reconcile runner liveness, outbox watermarks, and approval states in a single BEGIN IMMEDIATE tx
+	// AFTER replacing/closing the previous connection so an old half-open onStart cannot race this snapshot.
 	recRes, err := s.store.ReconcileRunnerHello(r.Context(), hello, s.leaseTTL.Milliseconds())
+	unlockReconnect()
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "reconcile failed")
 		return
@@ -632,50 +759,21 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		s.syncBusTaskTreeFromStore(r.Context(), reconciledTaskIDs)
 	}
 
-	initialAdapters := hello.Adapters
-	if len(hello.AgentProbes) > 0 {
-		ready := make([]protocol.Adapter, 0, len(hello.AgentProbes))
-		for _, p := range hello.AgentProbes {
-			if p.State == protocol.AgentStateReady && p.Enabled {
-				ready = append(ready, p.Adapter)
-			}
-		}
-		initialAdapters = ready
-	}
-	rc := newRunnerConn(hello.MachineID, hello.RunnerInstanceID, initialAdapters, hello.Capabilities, conn)
-	rc.goos, rc.arch, rc.hostname = hello.OS, hello.Arch, hello.Hostname
-	prev := s.runners.register(rc)
-	s.runners.recordSpool(rc, hello.RunnerInstanceID, hello.BusSpoolPending, hello.OutboxPending)
-	if prev != nil && prev != rc {
-		prev.close(websocket.StatusGoingAway, "replaced by newer runner connection")
-	}
-
-	pumpLaunched := false
-	defer func() {
-		if !pumpLaunched {
-			rc.markPumpDone()
-		}
-		rc.close(websocket.StatusNormalClosure, "closing")
-		if s.runners.unregister(rc) {
-			offCtx, cancelOff := context.WithTimeout(context.Background(), 2*time.Second)
-			if ev, err := s.store.SetMachineStatus(offCtx, hello.MachineID, protocol.MachineOffline); err == nil && ev != nil {
-				s.broker.Broadcast(*ev)
-			}
-			cancelOff()
-		}
-	}()
-
 	// 3. Send hub.welcome as the very first frame BEFORE starting dispatch of pending leased attempts.
 	// B6: Mark non-expired redelivered approvals as delivery_attempted right before writing hub.welcome.
 	// If marking delivery_attempted fails, STOP and close the connection rather than sending without recording!
-	var redeliverIDs []string
+	var redeliverFrames []protocol.ApprovalDecisionFrame
 	for _, ap := range recRes.Reconcile.RedeliverApprovals {
 		if ap.ApprovalID != "" && !ap.Expired {
-			redeliverIDs = append(redeliverIDs, ap.ApprovalID)
+			redeliverFrames = append(redeliverFrames, protocol.ApprovalDecisionFrame{
+				ApprovalID: ap.ApprovalID,
+				DecisionID: ap.DecisionID,
+				Expired:    ap.Expired,
+			})
 		}
 	}
-	if len(redeliverIDs) > 0 {
-		if err := s.store.MarkApprovalsDeliveryAttempted(r.Context(), redeliverIDs); err != nil {
+	if len(redeliverFrames) > 0 {
+		if err := s.store.MarkApprovalFramesDeliveryAttempted(r.Context(), redeliverFrames); err != nil {
 			_ = conn.Close(websocket.StatusInternalError, "failed to record approval delivery attempt")
 			return
 		}
@@ -833,16 +931,33 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ticker := time.NewTicker(s.heartbeatInterval)
 		defer ticker.Stop()
+		consecutiveFailures := 0
 		for {
 			start := time.Now()
-			pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+			pingCtx, pingCancel := context.WithTimeout(ctx, runnerPingTimeout)
 			err := conn.Ping(pingCtx)
 			pingCancel()
 			if err == nil {
+				consecutiveFailures = 0
 				latency := max(1, time.Since(start).Milliseconds())
 				rc.latencyMs.Store(latency)
 			} else {
 				rc.latencyMs.Store(0)
+				if ctx.Err() != nil {
+					return
+				}
+				lastIn := rc.lastInboundNano.Load()
+				if rc.activeInbound.Load() > 0 || (lastIn > 0 && time.Since(time.Unix(0, lastIn)) < runnerPingTimeout) {
+					consecutiveFailures = 0
+				} else {
+					consecutiveFailures++
+					if consecutiveFailures >= runnerPingMaxFailures {
+						log.Printf("hub: runner %s ping failed %d consecutive times (%v); closing dead connection", rc.machineID, consecutiveFailures, err)
+						rc.close(websocket.StatusGoingAway, "runner ping timeout")
+						cancel()
+						return
+					}
+				}
 			}
 			select {
 			case <-ctx.Done():
@@ -856,12 +971,15 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
+		rc.lastInboundNano.Store(time.Now().UnixNano())
 		var hdr protocol.RunnerFrameHeader
 		if err := json.Unmarshal(data, &hdr); err != nil {
 			continue
 		}
 
+		rc.activeInbound.Add(1)
 		s.handleRunnerFrame(ctx, rc, hdr.Type, data)
+		rc.activeInbound.Add(-1)
 	}
 
 	cancel()
@@ -939,14 +1057,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		)
 		if err == nil {
 			s.sendHeartbeatAck(rc, hb.HeartbeatSeq, hbNow, renewRes.RenewedUntilByAttempt, renewRes.ExpiredAttemptIDs)
-			for _, expired := range renewRes.ExpiredApprovals {
-				_ = rc.sendJSON(expired)
-			}
-			for _, bm := range renewRes.PendingBoardMessages {
-				bm.Type = protocol.RunnerMsgBoardMessage
-				_ = rc.sendJSON(bm)
-			}
-			// B10: Re-deliver attempt.cancel for any live attempt with cancel_requested=1
+			// B10: Re-deliver attempt.cancel BEFORE any approval decisions for live attempts with cancel_requested=1
 			for _, cid := range renewRes.CancelAttemptIDs {
 				if attRec, err := s.store.GetAttemptRecord(ctx, cid); err == nil {
 					_ = rc.sendJSON(protocol.AttemptCancelFrame{
@@ -955,6 +1066,27 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 						LeaseToken: attRec.LeaseToken,
 					})
 				}
+			}
+			for _, expired := range renewRes.ExpiredApprovals {
+				_ = rc.sendJSONWithTimeout(expired, runnerFastEnqueueBudget, nil)
+			}
+			for _, pending := range renewRes.PendingApprovals {
+				pf := pending
+				_ = rc.sendJSONWithTimeout(pf, runnerFastEnqueueBudget, func() error {
+					if s.runners.get(rc.machineID) != rc {
+						return errors.New("runner connection superseded")
+					}
+					select {
+					case <-rc.done:
+						return errors.New("runner connection closed")
+					default:
+					}
+					return s.store.MarkApprovalFramesDeliveryAttempted(ctx, []protocol.ApprovalDecisionFrame{pf})
+				})
+			}
+			for _, bm := range renewRes.PendingBoardMessages {
+				bm.Type = protocol.RunnerMsgBoardMessage
+				_ = rc.sendJSON(bm)
 			}
 			if len(renewRes.Events) > 0 {
 				s.syncBusTaskTreeFromStore(ctx, s.publishRunnerReconcileEvents(renewRes.Events))

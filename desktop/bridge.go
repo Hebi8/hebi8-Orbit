@@ -11,12 +11,14 @@ import (
 
 // Only exported methods are bound. All use the same live origin and updater as the setup server.
 type desktopBridge struct {
-	configDir   string
-	runtimeMgr  *RuntimeManager
-	getHubURL   func() string
-	setupOrigin string
-	callerURL   func(context.Context) string
-	updater     *desktopUpdater
+	configDir       string
+	runtimeMgr      *RuntimeManager
+	getHubURL       func() string
+	setupOrigin     string
+	workbenchOrigin string
+	gateway         *LoopbackGateway
+	callerURL       func(context.Context) string
+	updater         *desktopUpdater
 }
 
 func newDesktopBridge(configDir string, mgr *RuntimeManager, getHubURL func() string) *desktopBridge {
@@ -40,7 +42,10 @@ func newDesktopBridge(configDir string, mgr *RuntimeManager, getHubURL func() st
 // Return the authorized Hub snapshot so a concurrent profile switch cannot redirect a handoff.
 func (b *desktopBridge) authorize(ctx context.Context) (string, error) {
 	caller, hub := b.callerURL(ctx), b.getHubURL()
-	if ctx.Err() != nil || !(sameOriginStrings(caller, hub) || sameOriginStrings(caller, b.setupOrigin)) {
+	allowed := sameOriginStrings(caller, hub) ||
+		sameOriginStrings(caller, b.setupOrigin) ||
+		(b.workbenchOrigin != "" && sameOriginStrings(caller, b.workbenchOrigin))
+	if ctx.Err() != nil || !allowed {
 		return "", errors.New("forbidden origin")
 	}
 	return hub, nil

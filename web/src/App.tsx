@@ -19,6 +19,7 @@ import {
   ApiError,
   api,
   errMsg,
+  getHubOrigin,
   hasDesktopBridge,
   isDesktopShell,
   openDesktopSetup,
@@ -386,7 +387,7 @@ function AuthHandoffScreen({ code }: { code: string }) {
 
 function JoinHintScreen({ code, scope }: { code: string; scope?: string }) {
   const flag = scope === 'client' ? ' --no-runner' : scope === 'runner' ? ' --runner-only' : '';
-  const cmd = `h8o join ${window.location.origin} ${code}${flag}`;
+  const cmd = `h8o join ${getHubOrigin()} ${code}${flag}`;
   return (
     <div className="empty" style={{ maxWidth: 480, margin: '18vh auto 0', textAlign: 'left' }}>
       <div className="brand" style={{ padding: 0, marginBottom: 14 }}>
@@ -567,7 +568,7 @@ export function App() {
     !!hubMigration &&
     isSafeMigrationOrigin(hubMigration.newHubUrl) &&
     typeof window !== 'undefined' &&
-    window.location.origin !== hubMigration.newHubUrl.replace(/\/+$/, '');
+    getHubOrigin() !== hubMigration.newHubUrl.replace(/\/+$/, '');
   const migratedTargetUrl = showMigrationBanner
     ? `${hubMigration.newHubUrl.replace(/\/+$/, '')}/${window.location.hash || '#/'}`
     : '';

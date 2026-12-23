@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { BootstrapResponse, EventRecord, Hebi8MainResponse, TaskSummary, TaskTimelineResponse } from '../generated/protocol';
 import { isPreview, workspaceKey } from '../preview/mode';
+import { getObservedHubSeq } from './freshness';
 
 const DEV_TOKEN_KEY = workspaceKey('orbit.devToken');
 const CLIENT_TOKEN_KEY = workspaceKey('orbit.clientToken');
@@ -76,30 +77,73 @@ function fits(key: string, value: string) {
   return value.length <= limits[key] && encoder.encode(value).byteLength <= limits[key];
 }
 
-function read<T>(key: string): T | undefined {
+export interface SnapshotEnvelopeV2<T> {
+  __orbitSnapshotV2: 1;
+  data: T;
+  savedAt: number;
+  hubSeq: number | null;
+}
+
+export interface SnapshotMeta<T> {
+  data: T;
+  savedAt: number | null;
+  hubSeq: number | null;
+}
+
+function isEnvelopeV2<T>(value: unknown): value is SnapshotEnvelopeV2<T> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return rec.__orbitSnapshotV2 === 1 && 'data' in rec;
+}
+
+function readEnvelope<T>(key: string): SnapshotMeta<T> | undefined {
   if (!enabled()) return;
   try {
     const raw = localStorage.getItem(key);
-    if (raw && fits(key, raw)) return JSON.parse(raw);
+    if (!raw || !fits(key, raw)) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (isEnvelopeV2<T>(parsed)) {
+      const savedAt = typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt) ? parsed.savedAt : null;
+      const hubSeq = typeof parsed.hubSeq === 'number' && Number.isFinite(parsed.hubSeq) ? parsed.hubSeq : null;
+      return { data: parsed.data, savedAt, hubSeq };
+    }
+    return { data: parsed as T, savedAt: null, hubSeq: null };
   } catch { /* An unreadable display cache must not block startup. */ }
 }
 
-function write(key: string, value: unknown) {
+function write(key: string, value: unknown, hubSeq?: number | null) {
   if (!enabled()) return;
   try {
-    const raw = JSON.stringify(value);
+    const resolvedSeq = hubSeq !== undefined ? hubSeq : getObservedHubSeq() || null;
+    const envelope: SnapshotEnvelopeV2<unknown> = {
+      __orbitSnapshotV2: 1,
+      data: value,
+      savedAt: Date.now(),
+      hubSeq: resolvedSeq,
+    };
+    const raw = JSON.stringify(envelope);
     if (fits(key, raw)) localStorage.setItem(key, raw);
-    else localStorage.removeItem(key);
+    else {
+      // Fallback if envelope metadata pushed entry slightly over limit.
+      const legacy = JSON.stringify(value);
+      if (fits(key, legacy)) localStorage.setItem(key, legacy);
+      else localStorage.removeItem(key);
+    }
   } catch { /* Storage may be full or disabled in a WebView. */ }
 }
 
-export function readBootSnapshot(): BootstrapResponse | undefined {
-  const boot = read<BootstrapResponse>(BOOT_SNAPSHOT_KEY);
-  if (boot && Array.isArray(boot.machines) && Array.isArray(boot.projects) &&
-      Array.isArray(boot.activeTasks) && Array.isArray(boot.openInboxItems)) return boot;
+export function readBootSnapshotMeta(): SnapshotMeta<BootstrapResponse> | undefined {
+  const env = readEnvelope<BootstrapResponse>(BOOT_SNAPSHOT_KEY);
+  const boot = env?.data;
+  if (env && boot && Array.isArray(boot.machines) && Array.isArray(boot.projects) &&
+      Array.isArray(boot.activeTasks) && Array.isArray(boot.openInboxItems)) return env;
 }
 
-export function saveBootSnapshot(boot: BootstrapResponse | null) {
+export function readBootSnapshot(): BootstrapResponse | undefined {
+  return readBootSnapshotMeta()?.data;
+}
+
+export function saveBootSnapshot(boot: BootstrapResponse | null, hubSeq?: number | null) {
   if (isPreview) return;
   const previous = readBootSnapshot()?.setup?.discoveryId;
   if (!boot || (previous && previous !== boot.setup?.discoveryId)) {
@@ -108,25 +152,71 @@ export function saveBootSnapshot(boot: BootstrapResponse | null) {
       for (const key of Object.keys(limits)) localStorage.removeItem(key);
     } catch { /* Storage is optional. */ }
   }
-  if (boot) write(BOOT_SNAPSHOT_KEY, boot);
+  if (boot) write(BOOT_SNAPSHOT_KEY, boot, hubSeq ?? boot.snapshotSeq);
+}
+
+export function readHebi8MainMeta(): SnapshotMeta<Hebi8MainResponse> | undefined {
+  const env = readEnvelope<Hebi8MainResponse>(HEBI8);
+  if (env?.data?.task?.taskId) return env;
 }
 
 export function readHebi8Main() {
-  const main = read<Hebi8MainResponse>(HEBI8);
-  if (main?.task?.taskId) return main;
+  return readHebi8MainMeta()?.data;
 }
 
 export function saveHebi8Main(main: Hebi8MainResponse) {
   if (main.task?.taskId) write(HEBI8, main);
 }
 
+interface LruEntryV2<T> {
+  __orbitEntryV2: 1;
+  data: T;
+  savedAt: number;
+  hubSeq: number | null;
+}
+
+function isLruEntryV2<T>(value: unknown): value is LruEntryV2<T> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return rec.__orbitEntryV2 === 1 && 'data' in rec;
+}
+
+function unwrapLruEntry<T>(raw: unknown, fallbackSavedAt: number | null, fallbackHubSeq: number | null): SnapshotMeta<T> {
+  if (isLruEntryV2<T>(raw)) {
+    return {
+      data: raw.data,
+      savedAt: typeof raw.savedAt === 'number' && Number.isFinite(raw.savedAt) ? raw.savedAt : fallbackSavedAt,
+      hubSeq: typeof raw.hubSeq === 'number' && Number.isFinite(raw.hubSeq) ? raw.hubSeq : fallbackHubSeq,
+    };
+  }
+  return { data: raw as T, savedAt: fallbackSavedAt, hubSeq: fallbackHubSeq };
+}
+
 // Newest first. Size each entry once to keep trimming linear in the cache size.
-function saveRecent<T>(key: string, id: string, value: T, maxEntries: number) {
+// Each entry carries its own savedAt/hubSeq so older cached entries never inherit a newer sibling's timestamp.
+function saveRecent<T>(key: string, id: string, value: T, maxEntries: number, hubSeq?: number | null) {
   if (!enabled()) return;
-  const entries = read<Record<string, T>>(key) ?? {};
-  const recent: [string, T][] = [];
-  let remaining = limits[key] - 2;
-  for (const [name, data] of [[id, value] as [string, T], ...Object.entries(entries).filter(([name]) => name !== id)]) {
+  const env = readEnvelope<Record<string, unknown>>(key);
+  const existingRaw = env?.data ?? {};
+  const entrySeq = hubSeq !== undefined ? hubSeq : getObservedHubSeq() || null;
+  const wrapped: LruEntryV2<T> = {
+    __orbitEntryV2: 1,
+    data: value,
+    savedAt: Date.now(),
+    hubSeq: entrySeq,
+  };
+  const recent: [string, unknown][] = [];
+  let remaining = limits[key] - 64;
+  const candidates: [string, unknown][] = [
+    [id, wrapped],
+    ...Object.entries(existingRaw)
+      .filter(([name]) => name !== id)
+      .map(([name, entry]): [string, unknown] => {
+        if (isLruEntryV2(entry)) return [name, entry];
+        return [name, { __orbitEntryV2: 1, data: entry, savedAt: env?.savedAt ?? 0, hubSeq: env?.hubSeq ?? null }];
+      }),
+  ];
+  for (const [name, data] of candidates) {
     const raw = JSON.stringify([name, data]);
     if (raw.length > remaining) continue;
     const bytes = encoder.encode(raw).byteLength;
@@ -135,12 +225,35 @@ function saveRecent<T>(key: string, id: string, value: T, maxEntries: number) {
     recent.push([name, data]);
     if (recent.length === maxEntries) break;
   }
-  write(key, Object.fromEntries(recent));
+  write(key, Object.fromEntries(recent), entrySeq);
+}
+
+export function readProjectTasksMeta(): SnapshotMeta<Record<string, TaskSummary[]>> | undefined {
+  const env = readEnvelope<Record<string, unknown>>(PROJECTS);
+  if (!env?.data || typeof env.data !== 'object') return;
+  const unwrapped: Record<string, TaskSummary[]> = {};
+  for (const [pid, rawEntry] of Object.entries(env.data)) {
+    const entry = unwrapLruEntry<TaskSummary[]>(rawEntry, env.savedAt, env.hubSeq);
+    if (!Array.isArray(entry.data)) return;
+    unwrapped[pid] = entry.data;
+  }
+  return { data: unwrapped, savedAt: env.savedAt, hubSeq: env.hubSeq };
+}
+
+export function readProjectTaskEntryMeta(projectId: string): SnapshotMeta<TaskSummary[]> | undefined {
+  const env = readEnvelope<Record<string, unknown>>(PROJECTS);
+  if (!env?.data || typeof env.data !== 'object' || !(projectId in env.data)) return;
+  const entry = unwrapLruEntry<TaskSummary[]>(env.data[projectId], env.savedAt, env.hubSeq);
+  if (!Array.isArray(entry.data)) return;
+  return {
+    data: entry.data,
+    savedAt: entry.savedAt && entry.savedAt > 0 ? entry.savedAt : env.savedAt,
+    hubSeq: entry.hubSeq,
+  };
 }
 
 export function readProjectTasks() {
-  const projects = read<Record<string, TaskSummary[]>>(PROJECTS);
-  return projects && Object.values(projects).every(Array.isArray) ? projects : {};
+  return readProjectTasksMeta()?.data ?? {};
 }
 
 export function saveProjectTasks(projectId: string, tasks: TaskSummary[]) {
@@ -150,10 +263,23 @@ export function saveProjectTasks(projectId: string, tasks: TaskSummary[]) {
   saveRecent(PROJECTS, projectId, recent, 64);
 }
 
-export function readTimeline(taskId: string) {
-  const tl = read<Record<string, TaskTimelineResponse>>(TIMELINES)?.[taskId];
+export function readTimelineMeta(taskId: string): SnapshotMeta<TaskTimelineResponse> | undefined {
+  const env = readEnvelope<Record<string, unknown>>(TIMELINES);
+  if (!env?.data || typeof env.data !== 'object' || !(taskId in env.data)) return;
+  const entry = unwrapLruEntry<TaskTimelineResponse>(env.data[taskId], env.savedAt, env.hubSeq);
+  const tl = entry.data;
   if (tl?.task?.taskId === taskId && [tl.attempts, tl.deliveries, tl.annotations, tl.approvals,
-    tl.pendingInputs, tl.sources, tl.events].every(Array.isArray)) return tl;
+    tl.pendingInputs, tl.sources, tl.events].every(Array.isArray)) {
+    return {
+      data: tl,
+      savedAt: entry.savedAt && entry.savedAt > 0 ? entry.savedAt : env.savedAt,
+      hubSeq: entry.hubSeq ?? tl.snapshotSeq ?? null,
+    };
+  }
+}
+
+export function readTimeline(taskId: string) {
+  return readTimelineMeta(taskId)?.data;
 }
 
 export function saveTimeline(tl: TaskTimelineResponse, qc?: QueryClient) {

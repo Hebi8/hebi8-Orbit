@@ -277,7 +277,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         authorName: 'human', createdAt: now, status: 'posted' };
       board.messages.push(message);
       owner.boardMessageCount = seq;
-      return structuredClone(message);
+      return structuredClone({ ...message, dispatched: true });
     },
     async addSource(taskId, source) {
       const tl = timelines.get(taskId)!;

@@ -657,6 +657,8 @@ const (
 	EventTasksSeenUpdated        EventKind = "task.seen_updated"
 	EventDelegationSent          EventKind = "delegation.sent"
 	EventAgentAuthUpdated        EventKind = "agent.auth_updated"
+	EventHebi8InboxAcked         EventKind = "hebi8.inbox_acked"
+	EventBusStateChanged         EventKind = "bus.state_changed"
 )
 
 var AllEventKinds = []EventKind{
@@ -720,6 +722,8 @@ var AllEventKinds = []EventKind{
 	EventTasksSeenUpdated,
 	EventDelegationSent,
 	EventAgentAuthUpdated,
+	EventHebi8InboxAcked,
+	EventBusStateChanged,
 }
 
 // IDEScheme defines supported URI schemes for one-click IDE jump.

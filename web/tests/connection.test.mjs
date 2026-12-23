@@ -93,7 +93,7 @@ test('watchdog counts every frame, probes after 30 seconds and resumes from the 
   expect(sockets).toHaveLength(2);
 });
 
-test.each(['online', 'visibilitychange'])('%s interrupts backoff and probes an idle socket with a single 10 second deadline', async (event) => {
+test.each(['online', 'visibilitychange'])('%s interrupts backoff and immediately sends a wake ping with a 2 second deadline', async (event) => {
   const wake = () => (event === 'online' ? window : document).dispatchEvent(new Event(event));
   await render(h(Connection, { seq: 3 }));
   sockets[0].open();
@@ -108,17 +108,16 @@ test.each(['online', 'visibilitychange'])('%s interrupts backoff and probes an i
   expect(sockets).toHaveLength(2);
   const next = sockets[1];
   next.open();
-  await tick(9_999);
-  wake();
-  expect(next.messages).toEqual([]);
-  await tick(1);
-  wake();
   wake();
   expect(next.messages).toEqual([{ type: 'ping' }]);
-  await tick(9_999);
+  expect(store.getState().wsWakeVerifying).toBe(true);
+  wake();
+  expect(next.messages).toEqual([{ type: 'ping' }]);
+  await tick(1_999);
   expect(sockets).toHaveLength(2);
   await tick(1);
   expect(sockets).toHaveLength(3);
+  expect(store.getState().wsWakeVerifying).toBe(false);
   expect(sockets[2].url).toContain('sinceSeq=3');
   await render(h(Connection, { seq: undefined }));
   wake();

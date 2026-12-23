@@ -4,8 +4,10 @@ import {
 import { useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { ChevronRight, Copy, Plus, X } from 'lucide-react';
 import type { BootstrapResponse, BusSpawnOptions, WorkspacePresenceStatus } from '../../generated/protocol';
-import { refreshBus, type BackplaneSample } from '../../hooks/queries';
+import { busScope, refreshBus, type BackplaneSample } from '../../hooks/queries';
 import { ApiError, assertWorkWrite, errMsg } from '../../lib/api';
+import { STAGE2_LABELS } from '../../lib/commandReceipts';
+import { withReadHubSeq, withResponseHubSeq } from '../../lib/freshness';
 import { useImeGuard } from '../../lib/ime';
 import type { PipelineView } from '../../lib/router';
 import { toast } from '../../store/useWorkbenchStore';
@@ -39,6 +41,12 @@ export const PipelineContext = createContext<{
 } | null>(null);
 export const usePipeline = () => useContext(PipelineContext)!;
 
+export type ActionPhase = 'idle' | 'submitting' | 'reconciling' | 'applied' | 'error';
+
+export function isBusApiPath(path: string): boolean {
+  return path === '/api/v1/bus' || path.startsWith('/api/v1/bus/') || path.startsWith('/api/v1/bus?');
+}
+
 // Direct calls only. In particular, a write-only password must never become mutation variables.
 export function useAction(operation?: string) {
   const qc = useQueryClient();
@@ -46,32 +54,92 @@ export function useAction(operation?: string) {
   const key = operation ?? id;
   const { boot, locked, pending } = usePipeline();
   const [error, setError] = useState('');
+  const [phase, setPhase] = useState<ActionPhase>('idle');
   const mounted = useRef(true);
+  const appliedTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      window.clearTimeout(appliedTimer.current);
+    };
   }, []);
   async function run<T>(write: () => Promise<T>, saved?: (value: T) => void) {
     if (locked || pending.has(key)) return;
     pending.set(key, true);
+    window.clearTimeout(appliedTimer.current);
     setError('');
+    setPhase('submitting');
     try {
       assertWorkWrite();
-      const value = await write();
-      if (mounted.current) saved?.(value);
-      void refreshBus(qc, boot);
+      const { value, hubSeq: writeSeq } = await withResponseHubSeq(write);
+      if (mounted.current) {
+        saved?.(value);
+        setPhase('reconciling');
+      }
+      const scope = busScope(boot);
+      const activeBusCount = qc.getQueryCache().findAll({ queryKey: scope, type: 'active' }).length;
+      const { hubSeq: readSeq, count: readCount } = await withReadHubSeq(
+        () => refreshBus(qc, boot, { force: true }),
+        { matchPath: isBusApiPath },
+      );
+      const busErrored = qc
+        .getQueryCache()
+        .findAll({ queryKey: scope, type: 'active' })
+        .some((q) => q.state.status === 'error');
+      // Verify causal convergence strictly against /api/v1/bus 2xx read Hub seqs,
+      // or settle when 0 active bus queries were eligible to refetch (e.g. hidden tab after invalidation).
+      const converged =
+        !busErrored &&
+        (activeBusCount === 0 ||
+          writeSeq === null ||
+          (readCount > 0 && readSeq !== null && readSeq >= writeSeq));
+      if (mounted.current) {
+        setPhase(converged ? 'applied' : 'reconciling');
+        if (converged) {
+          appliedTimer.current = window.setTimeout(() => {
+            if (mounted.current) setPhase((p) => (p === 'applied' ? 'idle' : p));
+          }, 1800);
+        }
+      }
     } catch (e) {
-      setError(errMsg(e));
+      if (mounted.current) {
+        setError(errMsg(e));
+        setPhase('error');
+      }
       if (e instanceof ApiError && (e.status === 404 || e.status === 409)) void refreshBus(qc, boot);
     } finally {
       pending.set(key, false);
     }
   }
-  return { run, error, setError, disabled: locked || pending.has(key), busy: pending.has(key) };
+  return {
+    run,
+    error,
+    setError,
+    phase,
+    disabled: locked || pending.has(key),
+    busy: pending.has(key),
+  };
 }
 
-export function ErrorLine({ error }: { error: string }) {
-  return error ? <div className="pipe-error" role="alert">{error}</div> : null;
+export function ActionReceiptHint({ phase }: { phase?: ActionPhase }) {
+  if (!phase || phase === 'idle' || phase === 'error') return null;
+  const label =
+    phase === 'submitting'
+      ? '提交中…'
+      : phase === 'reconciling'
+        ? STAGE2_LABELS.pipelineReconciling
+        : STAGE2_LABELS.pipelineApplied;
+  return (
+    <span className="pipe-receipt-hint" role="status" aria-live="polite" data-phase={phase}>
+      {label}
+    </span>
+  );
+}
+
+export function ErrorLine({ error, phase }: { error: string; phase?: ActionPhase }) {
+  if (error) return <div className="pipe-error" role="alert">{error}</div>;
+  return phase ? <ActionReceiptHint phase={phase} /> : null;
 }
 
 export function Timestamp({ ms, empty = '—' }: { ms?: number | null; empty?: string }) {
@@ -204,7 +272,7 @@ export function Editor({ title, action, onSubmit, onCancel, save = '保存', chi
       <legend>{title}</legend>
       {children}
     </fieldset>
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
     <div className="pipe-inline">
       <button className="btn pri" type="submit" disabled={action.disabled}>{action.busy ? '保存中…' : save}</button>
       <button className="btn" type="button" disabled={action.busy} onClick={onCancel}>取消</button>

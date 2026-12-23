@@ -351,6 +351,7 @@ func (s *Store) ClaimWakeTickets(ctx context.Context, req model.ClaimWakeRequest
 	leaseUntil := now + leaseMs
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		skippedAnyInTx := false
 		for len(claimed) < limit {
 			rows, err := tx.QueryContext(ctx, `
 				SELECT w.ticket_seq, w.ticket_id, w.host_id, w.mailbox_id, w.reason, w.priority, w.summary,
@@ -449,6 +450,10 @@ func (s *Store) ClaimWakeTickets(ctx context.Context, req model.ClaimWakeRequest
 			if !skippedAny {
 				break
 			}
+			skippedAnyInTx = true
+		}
+		if len(claimed) > 0 || skippedAnyInTx {
+			return s.bumpBusSeqTx(ctx, tx)
 		}
 		return nil
 	})
@@ -835,7 +840,7 @@ func (s *Store) AckWakeTicket(ctx context.Context, req model.AckWakeRequest) (mo
 		}
 
 		ticket = t
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.WakeTicket{}, err
@@ -909,7 +914,7 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 				return err
 			}
 			ticket = t
-			return nil
+			return s.bumpBusSeqTx(ctx, tx)
 		}
 
 		// Defer-only release (e.g. target mailbox has an active attempt or awaits human verification):
@@ -946,7 +951,7 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 			}
 			ticket = t
 			notifyHostID = t.HostID
-			return nil
+			return s.bumpBusSeqTx(ctx, tx)
 		}
 
 		// Dead-letter isolation: once attempts reaches MaxWakeAttempts (5), mark the ticket
@@ -976,7 +981,7 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 				return err
 			}
 			ticket = t
-			return nil
+			return s.bumpBusSeqTx(ctx, tx)
 		}
 
 		delayMs := ComputeNackBackoffMs(t.Attempts, req.RetryAfterMs)
@@ -1002,7 +1007,7 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 
 		ticket = t
 		notifyHostID = t.HostID
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.WakeTicket{}, err

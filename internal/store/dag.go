@@ -1844,10 +1844,20 @@ func (s *Store) ClearReviewGateReviewer(ctx context.Context, workerTaskID string
 // MarkReviewGateApproved atomically transitions workerTaskID's review gate from in_review to approved
 // AND signals the review:<workerTaskID>=approved WakeGate fact inside the SAME BEGIN IMMEDIATE tx
 // (leaving newly-triggered wake_gates with bus_delivered=0 for immediate delivery or crash recovery).
+// MarkReviewGateApproved atomically transitions workerTaskID's review gate from in_review to approved
+// and records any triggered wake gates inside the same write transaction.
 func (s *Store) MarkReviewGateApproved(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, []WakeGateRecord, error) {
+	out, transitioned, triggered, _, err := s.MarkReviewGateApprovedWithEvent(ctx, workerTaskID, verdictSummary)
+	return out, transitioned, triggered, err
+}
+
+// MarkReviewGateApprovedWithEvent atomically transitions workerTaskID's review gate from in_review to approved,
+// signals the review fact for wake gates, and emits a hub bus.state_changed event when wake gates trigger.
+func (s *Store) MarkReviewGateApprovedWithEvent(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, []WakeGateRecord, *protocol.EventRecord, error) {
 	var out TaskReviewGateRecord
 	var transitioned bool
 	var triggered []WakeGateRecord
+	var busEv *protocol.EventRecord
 	now := time.Now().UnixMilli()
 	workerTaskID = strings.TrimSpace(workerTaskID)
 	verdictSummary = truncateRunes(verdictSummary, 2000)
@@ -1875,6 +1885,17 @@ func (s *Store) MarkReviewGateApproved(ctx context.Context, workerTaskID, verdic
 			return sigErr
 		}
 		triggered = trig
+		if len(trig) > 0 {
+			ev, evErr := insertBusStateChangedTx(ctx, tx, "wake_gates", "signal_fact", map[string]any{
+				"fact":  fmt.Sprintf("review:%s=approved", workerTaskID),
+				"count": len(trig),
+			}, now)
+			if evErr != nil {
+				return evErr
+			}
+			evCopy := ev
+			busEv = &evCopy
+		}
 
 		row := tx.QueryRowContext(ctx, `
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
@@ -1891,7 +1912,7 @@ func (s *Store) MarkReviewGateApproved(ctx context.Context, workerTaskID, verdic
 		transitioned = true
 		return nil
 	})
-	return out, transitioned, triggered, err
+	return out, transitioned, triggered, busEv, err
 }
 
 // MarkReviewGateRevising atomically transitions workerTaskID's review gate from in_review to revising

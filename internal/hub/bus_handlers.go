@@ -1416,7 +1416,7 @@ func (s *Server) handleBusSetPresence(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
-	presence, err := s.store.SetWorkspacePresence(r.Context(), req.Status, req.Note)
+	presence, ev, err := s.store.SetWorkspacePresenceWithEvent(r.Context(), req.Status, req.Note, actorKindFromContext(r.Context()), actorFromContext(r.Context()))
 	if errors.Is(err, store.ErrInvalidInput) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
 		return
@@ -1424,6 +1424,9 @@ func (s *Server) handleBusSetPresence(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_PRESENCE_SET", err.Error())
 		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	// Publish retained workspace presence event onto workspace:presence feed topic
 	// (strictly passive feed_item; NEVER wakes any idle session).

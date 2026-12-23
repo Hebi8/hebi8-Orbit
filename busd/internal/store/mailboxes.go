@@ -238,7 +238,7 @@ func (s *Store) UpsertMailbox(ctx context.Context, req model.UpsertMailboxReques
 		}
 
 		resp.Mailbox = mb
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.UpsertMailboxResponse{}, err
@@ -305,7 +305,7 @@ func (s *Store) UpdatePresence(ctx context.Context, req model.UpdatePresenceRequ
 		}
 
 		resp.Mailbox = mb
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.UpdatePresenceResponse{}, err

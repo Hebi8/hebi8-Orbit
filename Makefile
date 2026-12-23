@@ -26,7 +26,7 @@ build: build-web
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/h8o ./cmd/h8o
 	cd busd && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/h8o-busd ./cmd/h8o-busd
 
-build-desktop:
+build-desktop: build-web
 	@mkdir -p $(BIN_DIR)
 	cd desktop && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$(BIN_DIR)/h8o-client .
 

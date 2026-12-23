@@ -121,7 +121,7 @@ function ScheduleRow({ row, copy, editing }: { row: Schedule; copy: () => void; 
       {active && !editing && row.target_kind === 'topic' &&
         <TopicSubscriptions topic={row.target_id} origin={'schedule:' + row.schedule_id} />}
     </Disclosure>
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
   </>;
 }
 

@@ -98,12 +98,23 @@ export function resolveClientLocalMachineId(params: {
 }): string {
   const stored = (params.storedLocalId ?? '').trim();
   if (stored) return stored;
-  const host =
-    params.hostname !== undefined
-      ? params.hostname
-      : typeof window !== 'undefined'
-        ? window.location.hostname
-        : '';
+  let host = '';
+  if (params.hostname !== undefined) {
+    host = params.hostname;
+  } else {
+    const hubOrigin = typeof document !== 'undefined'
+      ? document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]')?.content?.trim() ?? ''
+      : '';
+    if (hubOrigin) {
+      try {
+        host = new URL(hubOrigin).hostname;
+      } catch {
+        host = '';
+      }
+    } else if (typeof window !== 'undefined') {
+      host = window.location.hostname;
+    }
+  }
   const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   if (!isLoopback) return '';
   const hubLocal = (params.hubCurrentMachineId ?? '').trim();

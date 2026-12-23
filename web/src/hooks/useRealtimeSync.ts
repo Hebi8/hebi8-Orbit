@@ -1,423 +1,63 @@
 import { isPreview } from '../preview/mode';
 import { useEffect, useRef } from 'react';
-import { useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { ApprovalStateValues } from '../generated/protocol';
+import { useQueryClient } from '@tanstack/react-query';
 import type {
-  BootstrapResponse,
   EventRecord,
   HubMigratedFrame,
-  ListChildrenResponse,
-  TaskSummary,
   TaskTimelineResponse,
   WSClientMessage,
   WSServerMessage,
 } from '../generated/protocol';
 import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '../lib/api';
-import { patchApproval } from '../lib/approvalCache';
 import { applyHebi8FoldToTimelineCache, applyRolloverEventToTimelineCache } from '../lib/contextUsage';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { PA_PROJECT_ID } from '../lib/format';
+import { getLastReadHubSeq, getSnapshotSummary } from '../lib/freshness';
 import { isSafeMigrationOrigin } from '../lib/v41';
+import {
+  applyApprovalEvent,
+  applyArmEvent,
+  batchInvalidations,
+  clearStoppingIfTerminalEvent,
+  collectInvalidations,
+  findCachedParentTaskId,
+  patchSeenTasksAcrossCaches,
+} from '../lib/realtimeInvalidations';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
   BUS_KEY,
   getAttemptRawSyncController,
-  noteTaskTimelineRequiredSeq,
   reconcileConfirmedBootTimelines,
   refreshBus,
   scheduleAttemptRawCatchup,
 } from './queries';
 
-const strField = (payload: Record<string, unknown> | undefined, key: string): string => {
-  const v = payload?.[key];
-  return typeof v === 'string' ? v : '';
-};
+export { collectInvalidations } from '../lib/realtimeInvalidations';
 
-const strListField = (payload: Record<string, unknown> | undefined, key: string): string[] => {
-  const v = payload?.[key];
-  if (!Array.isArray(v)) return [];
-  return v.filter((item): item is string => typeof item === 'string' && item.length > 0);
-};
+const WAKE_PING_DEADLINE_MS = 2_000;
 
-function findCachedParentTaskId(queryClient: QueryClient | undefined, taskId: string): string {
-  if (!queryClient || !taskId) return '';
-  const tl = queryClient.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
-  if (tl?.task?.parentTaskId) return tl.task.parentTaskId;
-  if (tl?.parentSummary?.taskId) return tl.parentSummary.taskId;
-
-  const boot = queryClient.getQueryData<BootstrapResponse>(['bootstrap']);
-  const fromBoot = boot?.activeTasks?.find((t) => t.taskId === taskId);
-  if (fromBoot?.parentTaskId) return fromBoot.parentTaskId;
-
-  const childQueries = queryClient.getQueriesData<ListChildrenResponse>({ queryKey: ['task-children'] });
-  for (const [, data] of childQueries) {
-    if (data?.children?.some((c) => c.taskId === taskId)) {
-      return data.parentTaskId;
-    }
-  }
-
-  const allTaskQueries = queryClient.getQueriesData<TaskSummary[]>({ queryKey: ['all-tasks'] });
-  for (const [, list] of allTaskQueries) {
-    const match = list?.find((t) => t.taskId === taskId);
-    if (match?.parentTaskId) return match.parentTaskId;
-  }
-
-  const projTaskQueries = queryClient.getQueriesData<TaskSummary[]>({ queryKey: ['project-tasks'] });
-  for (const [, list] of projTaskQueries) {
-    const match = list?.find((t) => t.taskId === taskId);
-    if (match?.parentTaskId) return match.parentTaskId;
-  }
-
-  return '';
-}
-
-/**
- * Maps a batch of committed events to the precise set of TanStack Query keys that must be refreshed.
- * Exported separately so the mapping stays a pure function of the event list (with optional parent resolver).
- */
-export function collectInvalidations(
-  events: EventRecord[],
-  resolveParentTaskId?: (taskId: string) => string,
-): unknown[][] {
-  const keys = new Map<string, unknown[]>();
-  const add = (...key: unknown[]) => {
-    if (key.some((k) => k === '' || k === undefined)) return;
-    keys.set(JSON.stringify(key), key);
-  };
-
-  for (const ev of events) {
-    const pid = ev.projectId ?? '';
-    const tid = ev.taskId ?? '';
-    const aid = ev.attemptId ?? '';
-    const p = ev.payload ?? {};
-    const kind = ev.kind;
-    if (ev.visibility === 'inbox') add('bootstrap');
-
-    if (kind === 'task.seen_updated') {
-      continue;
-    }
-    if (kind === 'task.child_receipt') {
-      add('task-timeline', tid);
-      add(BUS_KEY);
-      continue;
-    }
-    if (kind === 'context.decision') {
-      add('context-decisions', tid);
-      add('working-view', tid);
-      continue;
-    }
-
-    // Streaming frames never need a parent lookup through the task lists.
-    if (kind.startsWith('acp.')) {
-      const streamable = isStreamableRawACPEvent(ev);
-      if (kind === 'acp.usage' || kind === 'acp.commands_update' || kind === 'acp.compact_done') {
-        add('task-timeline', tid);
-      } else if (!streamable) {
-        add('attempt-raw', aid);
-      }
-      if (strField(p, 'workerName') || !streamable) add('worker-stream', tid);
-      continue;
-    }
-
-    const deliveryId = strField(p, 'deliveryId');
-    const childTaskId = strField(p, 'childTaskId');
-    const parentTaskId = strField(p, 'parentTaskId') || (tid && resolveParentTaskId ? resolveParentTaskId(tid) : '');
-
-    if (kind === 'task.child_updated' && ev.visibility !== 'inbox' &&
-        (p.state === 'running' || p.state === 'queued' || (!p.state && p.currentStep)) &&
-        !p.openApprovalCount) {
-      // The parent owns the current-step projection. State and approval transitions
-      // also arrive on the child's own attempt and approval streams.
-      add('task-timeline', tid || parentTaskId);
-      add('task-children', tid || parentTaskId);
-      continue;
-    }
-
-    if (/^(bus|task|attempt|approval|delivery)\./.test(kind)) add(BUS_KEY);
-
-    // A dispatched input can promote a worker. Streaming ACP frames never change the ledger.
-    if (kind === 'attempt.started' || kind === 'queue.updated' || kind === 'attempt.finished') {
-      add('context-decisions', tid);
-      add('context-inputs', tid);
-      if (kind === 'attempt.started') add('task-goals', tid);
-    }
-    if (/^(task|attempt|approval|delivery|queue)\./.test(kind) || kind === 'hebi8.folded' || kind === 'session.rollover') {
-      add('working-view', tid);
-      if (parentTaskId) add('working-view', parentTaskId);
-    }
-    if (kind === 'attempt.finished' || kind === 'attempt.state_changed' || kind === 'delivery.published' ||
-        kind === 'queue.updated' || kind.startsWith('approval.') || kind.startsWith('task.')) {
-      add('hebi8-inbox');
-      add('hebi8-main');
-    }
-
-    if (kind === 'task.child_spawned' || kind === 'task.child_updated') {
-      add('task-timeline', tid);
-      add('task-children', tid);
-      if (childTaskId) {
-        add('task-timeline', childTaskId);
-        add('task-children', childTaskId);
-      }
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      add('hebi8-main');
-      add('all-tasks');
-      add('project-tasks');
-      add('bootstrap');
-      continue;
-    }
-
-    if (kind.startsWith('task.')) {
-      add('task-timeline', tid);
-      add('task-children', tid);
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      if (kind === 'task.source_added' || kind === 'task.source_removed') continue;
-      add('hebi8-main');
-      add('bootstrap');
-      add('project-tasks', pid);
-      add('all-tasks');
-      add('archived-tasks');
-      add('global-artifacts');
-      if (kind === 'task.project_bound') {
-        add('project-tasks', strField(p, 'fromProjectId'));
-        add('project-tasks', strField(p, 'toProjectId'));
-      }
-      continue;
-    }
-    if (kind.startsWith('attempt.')) {
-      add('task-timeline', tid);
-      add('task-children', tid);
-      add('attempt-raw', aid);
-      add('project-tasks', pid);
-      add('all-tasks');
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      add('hebi8-main');
-      add('bootstrap');
-      if (kind === 'attempt.started') {
-        add('delivery');
-      }
-      for (const did of strListField(p, 'deliveryIds')) add('delivery', did);
-      for (const did of strListField(p, 'revertedDeliveryIds')) add('delivery', did);
-      continue;
-    }
-    if (kind.startsWith('resource.')) {
-      add('bootstrap');
-      add('task-timeline', tid);
-      add('project-tasks', pid);
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      continue;
-    }
-    if (kind === 'delegation.sent') {
-      add('task-timeline', tid);
-      const targetTaskId = strField(p, 'targetTaskId');
-      if (targetTaskId) add('task-timeline', targetTaskId);
-      continue;
-    }
-    if (kind === 'delivery.review_reopened' || kind === 'delivery.review_completed') {
-      if (deliveryId) add('delivery', deliveryId);
-      else add('delivery');
-      add('task-timeline', tid);
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      add('project-tasks', pid);
-      add('all-tasks');
-      add('hebi8-main');
-      add('bootstrap');
-      continue;
-    }
-    if (kind.startsWith('delivery.')) {
-      add('delivery', deliveryId);
-      add('delivery-diff', deliveryId);
-      add('task-timeline', tid);
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      add('project-tasks', pid);
-      add('all-tasks');
-      add('global-artifacts');
-      add('hebi8-main');
-      add('bootstrap');
-      continue;
-    }
-    if (
-      kind === 'machine.state_changed' ||
-      kind === 'machine.agents_updated' ||
-      kind === 'agent.auth_updated' ||
-      kind === 'pairing.updated'
-    ) {
-      add('bootstrap');
-      add('machines');
-      if (kind === 'machine.state_changed') add('fleet-updates');
-      continue;
-    }
-    if (kind === 'project.changed' || kind === 'network.settings_changed') {
-      add('bootstrap');
-      add('network-settings');
-      continue;
-    }
-    if (kind.startsWith('annotation.')) {
-      add('delivery', deliveryId);
-      add('delivery', strField(p, 'resolutionDeliveryId'));
-      for (const did of strListField(p, 'deliveryIds')) add('delivery', did);
-      add('task-timeline', tid);
-      add('project-tasks', pid);
-      add('global-artifacts');
-      add('bootstrap');
-      continue;
-    }
-    if (kind.startsWith('approval.')) {
-      add('approvals');
-      add('task-timeline', tid);
-      add('task-children', tid);
-      add('project-tasks', pid);
-      add('all-tasks');
-      if (parentTaskId) {
-        add('task-timeline', parentTaskId);
-        add('task-children', parentTaskId);
-      }
-      add('hebi8-main');
-      add('bootstrap');
-      continue;
-    }
-    if (kind.startsWith('deploy.')) {
-      add('task-timeline', tid);
-      add('bootstrap');
-      continue;
-    }
-    if (kind === 'session.rollover' || (kind as string) === 'session_context_rollover') {
-      add('task-timeline', tid);
-      continue;
-    }
-    if (kind === 'queue.updated') {
-      add('task-timeline', tid);
-      add('project-tasks', pid);
-      add('bootstrap');
-      const action = strField(p, 'action');
-      if (action === 'enqueued' || action === 'steered' || action === 'annotation_batch_queued') {
-        add('delivery');
-      }
-      for (const did of strListField(p, 'deliveryIds')) add('delivery', did);
-      const dispatchedAttempt = strField(p, 'dispatchedAttemptId');
-      if (dispatchedAttempt) add('attempt-raw', dispatchedAttempt);
-      continue;
-    }
-    if (kind === 'board.message_posted') {
-      add('task-board', tid);
-      add('task-timeline', tid);
-      if (parentTaskId) {
-        add('task-board', parentTaskId);
-        add('task-timeline', parentTaskId);
-      }
-      add('worker-stream', tid);
-      continue;
-    }
-    if (kind === 'board.member_updated') {
-      add('task-board', tid);
-      add('task-timeline', tid);
-      add('task-children', tid);
-      add('worker-stream', tid);
-      add('project-tasks', pid);
-      add('bootstrap');
-      continue;
-    }
-    if (kind === 'pa.turn' || kind === 'pa.thread_created' || kind === 'pa.action_executed') {
-      add('pa-threads');
-      add('pa-thread');
-      add('bootstrap');
-      continue;
-    }
-    if (kind === 'hebi8.folded') {
-      add('task-timeline', tid);
-      add('hebi8-main');
-      add('hebi8-line');
-      add('bootstrap');
-      continue;
-    }
-    if (kind === 'bus.reaction') {
-      add('task-timeline', tid);
-      add(BUS_KEY);
-      continue;
-    }
-    if (kind === 'context.goal') {
-      add('task-goals', tid);
-      add('working-view', tid);
-      continue;
-    }
-  }
-  return [...keys.values()];
-}
-
-function applyApprovalEvent(qc: QueryClient, ev: EventRecord) {
-  if (!ev.taskId || !['approval.decided', 'approval.consumed', 'approval.expired'].includes(ev.kind)) return;
-  const approvalId = strField(ev.payload, 'approvalId');
-  if (!approvalId) return;
-  const state = ApprovalStateValues.find((s) => s === (ev.payload.state ?? ev.payload.newState));
-  if (!state) return;
-  const option = strField(ev.payload, 'selectedOptionId');
-  patchApproval(qc, ev.taskId, approvalId, (a) => ({ ...a, state, selectedOptionId: option || a.selectedOptionId }));
-}
-
-function batchInvalidations(queryClient: QueryClient) {
-  const pending = new Map<string, unknown[]>();
-  const maxSeqByKey = new Map<string, number>();
-  let timer: number | undefined;
-  const flush = () => {
-    window.clearTimeout(timer);
-    timer = undefined;
-    for (const [serialized, queryKey] of pending.entries()) {
-      if (queryKey.length > 1 && pending.has(JSON.stringify([queryKey[0]]))) continue;
-      if (queryKey[0] === 'attempt-raw' && typeof queryKey[1] === 'string' &&
-          getAttemptRawSyncController(queryClient).isSettled(queryKey[1])) continue;
-      if (queryKey[0] === 'task-timeline' && queryKey.length === 2 && typeof queryKey[1] === 'string') {
-        const reqSeq = maxSeqByKey.get(serialized) ?? 0;
-        const cachedTl = reqSeq > 0 ? queryClient.getQueryData<TaskTimelineResponse>(queryKey) : undefined;
-        if (typeof cachedTl?.snapshotSeq === 'number' && cachedTl.snapshotSeq >= reqSeq) continue;
-      }
-      void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: queryKey[0] !== 'attempt-raw' });
-    }
-    pending.clear();
-    maxSeqByKey.clear();
-  };
-  const enqueue = (keys: unknown[][], targetSeq = 0) => {
-    for (const key of keys) {
-      if (key[0] === 'attempt-raw' && typeof key[1] === 'string') {
-        // A remount during the batching window must still catch the final frames through targetSeq.
-        getAttemptRawSyncController(queryClient).markNeedsCatchup(key[1], targetSeq);
-      } else if (key[0] === 'task-timeline' && typeof key[1] === 'string' && targetSeq > 0) {
-        noteTaskTimelineRequiredSeq(queryClient, key[1], targetSeq);
-      }
-      const serialized = JSON.stringify(key);
-      pending.set(serialized, key);
-      if (targetSeq > (maxSeqByKey.get(serialized) ?? 0)) {
-        maxSeqByKey.set(serialized, targetSeq);
-      }
-    }
-    if (pending.size && timer === undefined) timer = window.setTimeout(flush, 120);
-  };
-  return { enqueue, flush };
-}
+const RECONNECT_RECONCILE_KEYS: readonly (readonly unknown[])[] = [
+  ['bootstrap'],
+  ['project-tasks'],
+  ['all-tasks'],
+  ['task-timeline'],
+  ['approvals'],
+  ['task-board'],
+  ['hebi8-inbox'],
+  ['hebi8-main'],
+  ['context-decisions'],
+  ['context-inputs'],
+  ['task-goals'],
+  ['working-view'],
+];
 
 /**
  * Maintains a persistent, gapless WebSocket stream seeded ONCE from the initial bootstrap snapshotSeq:
- * - The effect depends only on `bootstrapReady` (boolean), NOT on `snapshotSeq`, so subsequent
- *   bootstrap invalidations/refetches never disconnect WS or skip events.
- * - Replay frames are buffered until `replay_end`; live frames that race the replay are buffered and
- *   de-duplicated by seq against `lastAppliedSeqRef`.
- * - Reconnects always carry `lastAppliedSeqRef.current`.
+ * - Single-flight `connectGen` prevents concurrent connect()/visibilitychange() calls from leaking sockets.
+ * - `wsReplaying` is held true from `onopen` until `replay_end` arrives.
+ * - `wsWakeVerifying` covers the 0-2s post-wake `ping -> pong` blind window on focus/visible/online.
+ * - `pong.seq` only advances `headHubSeq` (never treated as a gap error).
+ * - `replay_end` invalidates & awaits active core query families while holding `reconcilePendingCount > 0`.
  */
 export function useRealtimeSync(snapshotSeq: number | undefined) {
   const queryClient = useQueryClient();
@@ -434,10 +74,12 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
   useEffect(() => {
     if (!bootstrapReady || initialSeqRef.current === null) return;
-    // Reconcile any timelines started early from a saved bootstrap placeholder before WS begins at initialSeqRef.
     reconcileConfirmedBootTimelines(queryClient, initialSeqRef.current);
+    const store = useWorkbenchStore.getState();
     if (isPreview) {
       setWSStatus('live');
+      store.setWSReplaying(false);
+      store.setWSWakeVerifying(false);
       return;
     }
 
@@ -447,9 +89,11 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     }
 
     let cancelled = false;
+    let connectGen = 0;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
     let watchdog: number | undefined;
+    let wakeTimer: number | undefined;
     let lastFrameAt = 0;
     let probing = false;
     let backoffMs = 1000;
@@ -458,10 +102,19 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
     let observedHebi8Attempt = '';
     const invalidations = batchInvalidations(queryClient);
     let busTimer: number | undefined;
+
+    const clearWakeVerify = () => {
+      if (wakeTimer !== undefined) {
+        window.clearTimeout(wakeTimer);
+        wakeTimer = undefined;
+      }
+      useWorkbenchStore.getState().setWSWakeVerifying(false);
+    };
+
     const queueBusRefresh = () => {
       if (busTimer !== undefined) return;
       if (document.hidden) {
-        void refreshBus(queryClient); // Only mark dirty until the observers become visible.
+        void refreshBus(queryClient);
         return;
       }
       busTimer = window.setTimeout(() => {
@@ -499,17 +152,15 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       }
       if (fresh.length === 0) return;
       setLastSeq(lastAppliedSeqRef.current);
+      useWorkbenchStore.getState().recordHeadHubSeq(lastAppliedSeqRef.current);
 
       const rawByAttempt = new Map<string, EventRecord[]>();
       for (const ev of fresh) {
         applyApprovalEvent(queryClient, ev);
-        if (typeof ev.kind === 'string' && ev.kind.startsWith('arm.')) {
-          void queryClient.invalidateQueries({ queryKey: ['machines'] });
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('orbit:arm-updated', { detail: ev }));
-          }
+        if (applyArmEvent(queryClient, ev)) {
           continue;
         }
+        clearStoppingIfTerminalEvent(ev);
         if (ev.taskId && ev.kind === 'hebi8.folded') {
           const curTl = queryClient.getQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId]);
           const coveredBySnapshot = typeof curTl?.snapshotSeq === 'number' && curTl.snapshotSeq >= ev.seq;
@@ -542,23 +193,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           }
           if (parsedEntries.length > 0) {
             useWorkbenchStore.getState().ingestRemoteSeenTasks(parsedEntries);
-            queryClient.setQueryData<BootstrapResponse>(['bootstrap'], (prev) => {
-              if (!prev) return prev;
-              const nextSeen = { ...(prev.seenTasks ?? {}) };
-              let changed = false;
-              for (const { taskId, watermark } of parsedEntries) {
-                if (watermark > (nextSeen[taskId] ?? 0)) {
-                  nextSeen[taskId] = watermark;
-                  changed = true;
-                }
-              }
-              if (!changed) return prev;
-              const activeTasks = prev.activeTasks.map((t) => {
-                const w = nextSeen[t.taskId] ?? 0;
-                return w > (t.seenReadyVersion ?? 0) ? { ...t, seenReadyVersion: w } : t;
-              });
-              return { ...prev, seenTasks: nextSeen, activeTasks };
-            });
+            patchSeenTasksAcrossCaches(queryClient, parsedEntries);
           }
         } else if (ev.taskId && ev.kind === 'task.child_receipt') {
           queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
@@ -570,12 +205,14 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
             if (!prev) return prev;
             const hasInEvents = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);
-            const hasInReactions = prev.reactionEvents?.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq) ?? false;
+            const hasInReactions =
+              prev.reactionEvents?.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq) ?? false;
             if (hasInEvents && (!prev.reactionEvents || hasInReactions)) return prev;
             return {
               ...prev,
               events: hasInEvents ? prev.events : [...prev.events, ev],
-              reactionEvents: prev.reactionEvents && !hasInReactions ? [...prev.reactionEvents, ev] : prev.reactionEvents,
+              reactionEvents:
+                prev.reactionEvents && !hasInReactions ? [...prev.reactionEvents, ev] : prev.reactionEvents,
             };
           });
         }
@@ -583,7 +220,6 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           attemptWatchRegistry.forget(ev.attemptId);
         }
         if (isStreamableRawACPEvent(ev) && ev.attemptId) {
-          // The Hub can ACK its injected inbox on the first observed output, before turn end.
           if (ev.projectId === PA_PROJECT_ID && ev.attemptId !== observedHebi8Attempt) {
             observedHebi8Attempt = ev.attemptId;
             invalidations.enqueue([['hebi8-main'], ['hebi8-inbox']]);
@@ -599,12 +235,18 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
       const keys = collectInvalidations(fresh, (taskId) => findCachedParentTaskId(queryClient, taskId));
       if (keys.some(([key]) => key === BUS_KEY)) queueBusRefresh();
-      invalidations.enqueue(keys.filter(([key]) => key !== BUS_KEY), lastAppliedSeqRef.current);
+      invalidations.enqueue(
+        keys.filter(([key]) => key !== BUS_KEY),
+        lastAppliedSeqRef.current,
+      );
     };
 
     const scheduleReconnect = () => {
       if (cancelled) return;
+      clearWakeVerify();
+      useWorkbenchStore.getState().setWSReplaying(false);
       setWSStatus('reconnecting');
+      if (retryTimer !== null) return;
       const delay = backoffMs;
       backoffMs = Math.min(10000, backoffMs * 2);
       retryTimer = window.setTimeout(() => {
@@ -615,28 +257,48 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
     const disconnect = (socket: WebSocket, expired = false) => {
       if (ws !== socket) return;
+      connectGen += 1;
       invalidations.flush();
       window.clearTimeout(watchdog);
+      clearWakeVerify();
+      useWorkbenchStore.getState().setWSReplaying(false);
       ws = null;
       if (hasConnectedOnce) needsReconnectCatchup = true;
       if (expired) {
-        // A half-open TCP stream may also stall the WebSocket closing handshake.
-        socket.close();
+        try {
+          socket.close();
+        } catch {
+          // ignore close error on dead socket
+        }
         void connect();
       } else {
         scheduleReconnect();
       }
     };
 
-    const probe = (socket: WebSocket, timeout: number) => {
-      if (probing) return;
-      probing = true;
-      window.clearTimeout(watchdog);
-      watchdog = window.setTimeout(checkIdle, timeout);
-      socket.send(JSON.stringify({ type: 'ping' } satisfies WSClientMessage));
+    const probe = (socket: WebSocket, timeout: number, wakeVerify = false) => {
+      if (wakeVerify) {
+        useWorkbenchStore.getState().setWSWakeVerifying(true);
+        if (wakeTimer !== undefined) window.clearTimeout(wakeTimer);
+        wakeTimer = window.setTimeout(() => {
+          wakeTimer = undefined;
+          if (ws === socket) {
+            disconnect(socket, true);
+          }
+        }, WAKE_PING_DEADLINE_MS);
+      }
+      if (!probing) {
+        probing = true;
+        window.clearTimeout(watchdog);
+        watchdog = window.setTimeout(checkIdle, timeout);
+        try {
+          socket.send(JSON.stringify({ type: 'ping' } satisfies WSClientMessage));
+        } catch {
+          disconnect(socket, true);
+        }
+      }
     };
 
-    // Reschedule at the next idle boundary instead of rearming a timer for every streamed token.
     const checkIdle = () => {
       if (ws?.readyState !== WebSocket.OPEN) return;
       const idle = Date.now() - lastFrameAt;
@@ -649,14 +311,44 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       }
     };
 
+    let activeReconcileTokens = 0;
+
+    const releaseReconcileToken = () => {
+      if (activeReconcileTokens <= 0) return;
+      activeReconcileTokens -= 1;
+      useWorkbenchStore.getState().adjustReconcilePending(-1);
+    };
+
+    const runReconnectReconcile = () => {
+      activeReconcileTokens += 1;
+      useWorkbenchStore.getState().adjustReconcilePending(1);
+      const { flushedRoots, promises } = invalidations.flushWithPromises();
+      const tasks: Promise<unknown>[] = [
+        ...promises,
+        ...RECONNECT_RECONCILE_KEYS
+          .filter((queryKey) => !(typeof queryKey[0] === 'string' && flushedRoots.has(queryKey[0])))
+          .map((queryKey) => queryClient.invalidateQueries({ queryKey, refetchType: 'active' })),
+      ];
+      if (!document.hidden && !flushedRoots.has(BUS_KEY)) {
+        if (busTimer !== undefined) {
+          window.clearTimeout(busTimer);
+          busTimer = undefined;
+        }
+        tasks.push(refreshBus(queryClient));
+      }
+      void Promise.allSettled(tasks).finally(() => {
+        releaseReconcileToken();
+      });
+    };
+
     const resume = () => {
       if (!ws && retryTimer !== null) {
         window.clearTimeout(retryTimer);
         retryTimer = null;
         backoffMs = 1000;
         void connect();
-      } else if (ws?.readyState === WebSocket.OPEN && Date.now() - lastFrameAt >= 10_000) {
-        probe(ws, 10_000);
+      } else if (ws?.readyState === WebSocket.OPEN) {
+        probe(ws, WAKE_PING_DEADLINE_MS, true);
       }
     };
     const onVisibility = () => {
@@ -670,23 +362,23 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
 
     const connect = async () => {
       if (cancelled) return;
+      const gen = ++connectGen;
       setWSStatus(hasConnectedOnce || backoffMs > 1000 ? 'reconnecting' : 'connecting');
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       let qs = `sinceSeq=${lastAppliedSeqRef.current}`;
-      // Browsers cannot attach Bearer / X-Orbit-Dev-Token headers to WS handshakes;
-      // obtain a short-lived single-use ticket via POST /api/ws-ticket first.
       if (getStoredClientToken() || getStoredDevToken()) {
         try {
           const { ticket } = await api.createWSTicket();
-          if (cancelled) return;
+          if (cancelled || gen !== connectGen) return;
           if (ticket) qs += `&ticket=${encodeURIComponent(ticket)}`;
         } catch {
+          if (cancelled || gen !== connectGen) return;
           scheduleReconnect();
           return;
         }
       }
-      if (cancelled) return;
+      if (cancelled || gen !== connectGen) return;
 
       const url = `${proto}//${window.location.host}/ws/client?${qs}`;
 
@@ -698,12 +390,20 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       ws = socket;
 
       socket.onopen = () => {
-        if (ws !== socket) return;
+        if (cancelled || gen !== connectGen || ws !== socket) {
+          try {
+            socket.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         backoffMs = 1000;
         hasConnectedOnce = true;
         lastFrameAt = Date.now();
         probing = false;
         watchdog = window.setTimeout(checkIdle, 30_000);
+        useWorkbenchStore.getState().setWSReplaying(true);
         setWSStatus('live');
         const watched = attemptWatchRegistry.getIds();
         if (watched.length > 0) {
@@ -712,16 +412,30 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       };
 
       socket.onmessage = (evt) => {
-        if (ws !== socket) return;
+        if (cancelled || gen !== connectGen || ws !== socket) return;
         lastFrameAt = Date.now();
         probing = false;
         try {
           const msg = JSON.parse(String(evt.data)) as WSServerMessage;
+          if (msg.type === 'pong') {
+            clearWakeVerify();
+            // raw_acp frames advance Hub MaxEventSeq without client WS broadcast; never treat pong.seq > lastSeq as a gap.
+            if (typeof msg.seq === 'number' && msg.seq >= 0) {
+              useWorkbenchStore.getState().recordHeadHubSeq(msg.seq);
+            }
+            return;
+          }
           if (msg.type === 'replay' && msg.events) {
             replayBatch.push(...msg.events);
           } else if (msg.type === 'replay_end') {
             replaying = false;
+            useWorkbenchStore.getState().setWSReplaying(false);
+            const hadReplayEvents = replayBatch.length > 0 || liveBuffer.length > 0;
             applyEvents(replayBatch);
+            const headSeq = typeof msg.replayHeadSeq === 'number' ? msg.replayHeadSeq : msg.seq;
+            if (typeof headSeq === 'number' && headSeq >= 0) {
+              useWorkbenchStore.getState().recordHeadHubSeq(headSeq);
+            }
             if (typeof msg.replayHeadSeq === 'number' && msg.replayHeadSeq > lastAppliedSeqRef.current) {
               lastAppliedSeqRef.current = msg.replayHeadSeq;
               setLastSeq(msg.replayHeadSeq);
@@ -729,11 +443,13 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             applyEvents(liveBuffer);
             replayBatch.length = 0;
             liveBuffer.length = 0;
-            if (needsReconnectCatchup) {
-              needsReconnectCatchup = false;
-              invalidations.enqueue([['context-decisions'], ['context-inputs'], ['task-goals'], ['working-view'], ['hebi8-inbox'], ['hebi8-main']]);
-              invalidations.flush();
-              queueBusRefresh();
+            const wasReconnect = needsReconnectCatchup;
+            needsReconnectCatchup = false;
+            const hasSeqGap = getLastReadHubSeq() > 0 && typeof headSeq === 'number' && headSeq > getLastReadHubSeq();
+            if (wasReconnect || hadReplayEvents || hasSeqGap || getSnapshotSummary().hasFallbackSnapshot) {
+              runReconnectReconcile();
+            }
+            if (wasReconnect) {
               useWorkbenchStore.getState().bumpWSReconnectSeq();
               const targetSeq = typeof msg.replayHeadSeq === 'number' ? msg.replayHeadSeq : 0;
               const attempts = new Set(attemptWatchRegistry.getIds());
@@ -807,27 +523,37 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       socket.onclose = () => disconnect(socket);
 
       socket.onerror = () => {
-        socket.close();
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
       };
     };
 
     window.addEventListener('online', resume);
+    window.addEventListener('focus', resume);
     document.addEventListener('visibilitychange', onVisibility);
     void connect();
 
     return () => {
       cancelled = true;
+      connectGen += 1;
       invalidations.flush();
       unsubWatch();
       window.removeEventListener('online', resume);
+      window.removeEventListener('focus', resume);
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearTimeout(watchdog);
+      clearWakeVerify();
+      useWorkbenchStore.getState().setWSReplaying(false);
       window.clearTimeout(busTimer);
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
       }
       ws?.close();
       ws = null;
+      while (activeReconcileTokens > 0) releaseReconcileToken();
     };
   }, [bootstrapReady, queryClient, setLastSeq, setWSStatus]);
 }

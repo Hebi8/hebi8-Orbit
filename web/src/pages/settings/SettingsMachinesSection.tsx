@@ -14,7 +14,7 @@ import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { ArmStatusResponse, HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { AgentList, agentDisplayName } from '../../components/AgentList';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
-import { api, errMsg, isDesktopShell } from '../../lib/api';
+import { api, errMsg, getHubOrigin, isDesktopShell } from '../../lib/api';
 import { cleanMachineName } from '../../lib/format';
 import { useImeGuard } from '../../lib/ime';
 import { navigate, paths } from '../../lib/router';
@@ -127,7 +127,17 @@ export function SettingsMachinesSection({
   const desktopShell = isDesktopShell();
   const webAuthnAvailable =
     typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined';
-  const currentHostname = typeof window !== 'undefined' ? window.location.hostname || '' : '';
+  const effectiveOrigin = getHubOrigin() || (typeof window !== 'undefined' ? window.location.origin : '');
+  const currentHostname = (() => {
+    if (effectiveOrigin) {
+      try {
+        return new URL(effectiveOrigin).hostname || '';
+      } catch {
+        // Fall through to window.location.hostname.
+      }
+    }
+    return typeof window !== 'undefined' ? window.location.hostname || '' : '';
+  })();
   const hostnameIsRawIP = isBareIPv4OrIPv6Host(currentHostname);
   const hostnameIsLoopback = isLoopbackHost(currentHostname);
   const hostnameIsNonLoopbackIP = hostnameIsRawIP && !hostnameIsLoopback;
@@ -224,7 +234,7 @@ export function SettingsMachinesSection({
             : armStatus?.origin
               ? `${armStatus.origin}/arm/${encodeURIComponent(requestId)}`
               : !hostnameIsNonLoopbackIP
-                ? `${canonicalizeLoopbackOrigin(window.location.origin)}/arm/${encodeURIComponent(requestId)}`
+                ? `${canonicalizeLoopbackOrigin(effectiveOrigin)}/arm/${encodeURIComponent(requestId)}`
                 : '';
           if (!isUsableWebAuthnUrl(candidateUrl)) {
             toast('WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持局域网裸 IP', 'err');

@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	applied_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS mailboxes (
 	mailbox_id         TEXT PRIMARY KEY,
 	title              TEXT NOT NULL DEFAULT '',

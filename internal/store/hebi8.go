@@ -494,7 +494,15 @@ func (s *Store) Hebi8InboxAckWatermarks(ctx context.Context) (map[string]int64, 
 // for explicit req.TaskIDs. Unbounded full-inbox ack requires req.All == true when both
 // UpToSeq <= 0 and TaskIDs are empty.
 func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckRequest) (protocol.Hebi8InboxAckResponse, error) {
+	resp, _, err := s.AckHebi8InboxWithEvent(ctx, req, protocol.ActorSystem, string(protocol.ActorSystem))
+	return resp, err
+}
+
+// AckHebi8InboxWithEvent atomically acknowledges Hebi8 inbox watermarks and appends
+// EventHebi8InboxAcked inside the same SQLite transaction for post-commit broadcast.
+func (s *Store) AckHebi8InboxWithEvent(ctx context.Context, req protocol.Hebi8InboxAckRequest, actorKind protocol.ActorKind, actorID string) (protocol.Hebi8InboxAckResponse, *protocol.EventRecord, error) {
 	var resp protocol.Hebi8InboxAckResponse
+	var evPtr *protocol.EventRecord
 	resp.UpToSeq = req.UpToSeq
 
 	var cleanTaskIDs []string
@@ -506,7 +514,7 @@ func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckReq
 	cleanTaskIDs = dedupeStrings(cleanTaskIDs)
 
 	if req.UpToSeq <= 0 && len(cleanTaskIDs) == 0 && !req.All {
-		return resp, fmt.Errorf("%w: upToSeq > 0, taskIds, or all=true is required", ErrInvalidInput)
+		return resp, nil, fmt.Errorf("%w: upToSeq > 0, taskIds, or all=true is required", ErrInvalidInput)
 	}
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -606,9 +614,33 @@ func (s *Store) AckHebi8Inbox(ctx context.Context, req protocol.Hebi8InboxAckReq
 			// A batch can unblock a previous row ACK even when H+1 is still unread.
 			resp.UpToSeq = max(req.UpToSeq, maxAcked)
 		}
+		if actorKind == "" {
+			actorKind = protocol.ActorSystem
+		}
+		if strings.TrimSpace(actorID) == "" {
+			actorID = string(actorKind)
+		}
+		ev, evErr := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "global",
+			ActorKind:  actorKind,
+			ActorID:    actorID,
+			Kind:       protocol.EventHebi8InboxAcked,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"all":      req.All,
+				"taskIds":  cleanTaskIDs,
+				"ackedSeq": resp.UpToSeq,
+				"acked":    resp.AckedCount,
+			},
+			CreatedAt: time.Now().UnixMilli(),
+		})
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
 		return nil
 	})
-	return resp, err
+	return resp, evPtr, err
 }
 
 // AckHebi8InboxUpToSeq atomically advances hebi8_ack_seq up to upToSeq while preserving any

@@ -48,7 +48,7 @@ function HookRow({ source, open, onToggle, saved }: {
       {editing ? <WebhookForm source={source} close={() => setEditing(false)} saved={(s) => { saved(s); setEditing(false); }} />
         : source.mode === 'inbox' && <TopicSubscriptions topic={topic} origin={'webhook:' + id} />}
     </Disclosure>
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
   </>;
 }
 
@@ -97,7 +97,7 @@ function FeedRow({ source, open, onToggle, saved }: {
       {editing ? <RSSForm source={source} close={() => setEditing(false)} saved={(s) => { saved(s); setEditing(false); }} />
         : <TopicSubscriptions topic={source.topic_id} origin={'rss:' + id} />}
     </Disclosure>
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
   </>;
 }
 

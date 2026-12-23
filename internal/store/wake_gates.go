@@ -100,11 +100,17 @@ func wakeGateBlockedByPresence(notDuring []string, current protocol.WorkspacePre
 
 // CreateWakeGate persists a new armed wake gate in wake_gates.
 func (s *Store) CreateWakeGate(ctx context.Context, p CreateWakeGateParams) (WakeGateRecord, error) {
+	out, _, err := s.CreateWakeGateWithEvent(ctx, p)
+	return out, err
+}
+
+func (s *Store) CreateWakeGateWithEvent(ctx context.Context, p CreateWakeGateParams) (WakeGateRecord, *protocol.EventRecord, error) {
+	var evPtr *protocol.EventRecord
 	var out WakeGateRecord
 	target := strings.TrimSpace(p.TargetMailbox)
 	prompt := strings.TrimSpace(p.WakePrompt)
 	if target == "" || prompt == "" {
-		return out, fmt.Errorf("%w: target_mailbox and wake_prompt are required", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: target_mailbox and wake_prompt are required", ErrInvalidInput)
 	}
 
 	seenFacts := map[string]bool{}
@@ -118,7 +124,7 @@ func (s *Store) CreateWakeGate(ctx context.Context, p CreateWakeGateParams) (Wak
 		reqFacts = append(reqFacts, f)
 	}
 	if len(reqFacts) == 0 {
-		return out, fmt.Errorf("%w: at least one required_facts entry is required", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: at least one required_facts entry is required", ErrInvalidInput)
 	}
 
 	seenPres := map[string]bool{}
@@ -129,7 +135,7 @@ func (s *Store) CreateWakeGate(ctx context.Context, p CreateWakeGateParams) (Wak
 			continue
 		}
 		if !st.IsValid() {
-			return out, fmt.Errorf("%w: invalid presence status %q in not_during_presence", ErrInvalidInput, raw)
+			return out, nil, fmt.Errorf("%w: invalid presence status %q in not_during_presence", ErrInvalidInput, raw)
 		}
 		if !seenPres[string(st)] {
 			seenPres[string(st)] = true
@@ -145,18 +151,18 @@ func (s *Store) CreateWakeGate(ctx context.Context, p CreateWakeGateParams) (Wak
 	metaStr := "{}"
 	if trimmedMeta := strings.TrimSpace(string(p.Meta)); trimmedMeta != "" && trimmedMeta != "null" {
 		if !json.Valid([]byte(trimmedMeta)) {
-			return out, fmt.Errorf("%w: meta must be valid JSON", ErrInvalidInput)
+			return out, nil, fmt.Errorf("%w: meta must be valid JSON", ErrInvalidInput)
 		}
 		metaStr = trimmedMeta
 	}
 
 	reqJSON, err := json.Marshal(reqFacts)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	presJSON, err := json.Marshal(notDuring)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 
 	now := time.Now().UnixMilli()
@@ -186,9 +192,39 @@ func (s *Store) CreateWakeGate(ctx context.Context, p CreateWakeGateParams) (Wak
 		if metaStr != "{}" {
 			out.Meta = json.RawMessage(metaStr)
 		}
+		ev, evErr := insertBusStateChangedTx(ctx, tx, "gate", "created", map[string]any{
+			"gateId": out.GateID,
+		}, now)
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
 		return nil
 	})
-	return out, err
+	return out, evPtr, err
+}
+
+func insertBusStateChangedTx(ctx context.Context, tx *sql.Tx, scope, action string, extra map[string]any, nowMs int64) (protocol.EventRecord, error) {
+	payload := make(map[string]any, len(extra)+3)
+	for k, v := range extra {
+		payload[k] = v
+	}
+	payload["source"] = "hub"
+	if scope != "" {
+		payload["scope"] = scope
+	}
+	if action != "" {
+		payload["action"] = action
+	}
+	return insertEventTx(ctx, tx, eventInsert{
+		StreamID:   "global",
+		ActorKind:  protocol.ActorSystem,
+		ActorID:    "hub:bus",
+		Kind:       protocol.EventBusStateChanged,
+		Visibility: protocol.VisibilityTimeline,
+		Payload:    payload,
+		CreatedAt:  nowMs,
+	})
 }
 
 // ListWakeGates returns wake_gates ordered newest-first, optionally filtered by state ('armed'|'triggered'|'cancelled').
@@ -235,10 +271,16 @@ func (s *Store) ListWakeGates(ctx context.Context, stateFilter string) ([]WakeGa
 
 // CancelWakeGate transitions an armed wake gate to cancelled.
 func (s *Store) CancelWakeGate(ctx context.Context, gateID string) (WakeGateRecord, error) {
+	out, _, err := s.CancelWakeGateWithEvent(ctx, gateID)
+	return out, err
+}
+
+func (s *Store) CancelWakeGateWithEvent(ctx context.Context, gateID string) (WakeGateRecord, *protocol.EventRecord, error) {
 	var out WakeGateRecord
+	var evPtr *protocol.EventRecord
 	gateID = strings.TrimSpace(gateID)
 	if gateID == "" {
-		return out, fmt.Errorf("%w: gate_id is required", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: gate_id is required", ErrInvalidInput)
 	}
 	now := time.Now().UnixMilli()
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -263,32 +305,59 @@ func (s *Store) CancelWakeGate(ctx context.Context, gateID string) (WakeGateReco
 			}
 			g.State = "cancelled"
 			g.UpdatedAt = now
+			ev, evErr := insertBusStateChangedTx(ctx, tx, "gate", "cancelled", map[string]any{
+				"gateId": gateID,
+			}, now)
+			if evErr != nil {
+				return evErr
+			}
+			evPtr = &ev
 		}
 		out = g
 		return nil
 	})
-	return out, err
+	return out, evPtr, err
 }
 
 // SignalWakeGateFact records a satisfied fact across all armed wake_gates requiring it, and
 // atomically transitions any fully-satisfied gates (not blocked by current workspace presence)
 // from armed -> triggered.
 func (s *Store) SignalWakeGateFact(ctx context.Context, fact, evidence string) (int, []WakeGateRecord, error) {
+	updated, triggered, _, err := s.SignalWakeGateFactWithEvent(ctx, fact, evidence)
+	return updated, triggered, err
+}
+
+func (s *Store) SignalWakeGateFactWithEvent(ctx context.Context, fact, evidence string) (int, []WakeGateRecord, *protocol.EventRecord, error) {
 	fact = strings.TrimSpace(fact)
 	if fact == "" {
-		return 0, nil, fmt.Errorf("%w: fact is required", ErrInvalidInput)
+		return 0, nil, nil, fmt.Errorf("%w: fact is required", ErrInvalidInput)
 	}
 	now := time.Now().UnixMilli()
 
 	var updated int
 	var triggered []WakeGateRecord
+	var evPtr *protocol.EventRecord
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var txErr error
 		updated, triggered, txErr = signalWakeGateFactTx(ctx, tx, fact, evidence, now)
-		return txErr
+		if txErr != nil {
+			return txErr
+		}
+		if updated > 0 || len(triggered) > 0 {
+			ev, evErr := insertBusStateChangedTx(ctx, tx, "gate", "signaled", map[string]any{
+				"fact":      fact,
+				"updated":   updated,
+				"triggered": len(triggered),
+			}, now)
+			if evErr != nil {
+				return evErr
+			}
+			evPtr = &ev
+		}
+		return nil
 	})
-	return updated, triggered, err
+	return updated, triggered, evPtr, err
 }
 
 // signalWakeGateFactTx records a satisfied fact inside an existing BEGIN IMMEDIATE write tx,
@@ -433,8 +502,14 @@ func signalWakeGateFactTx(ctx context.Context, tx *sql.Tx, fact, evidence string
 // changes (e.g. sleeping -> online), atomically triggering any whose facts are all satisfied and
 // whose not_during_presence no longer blocks currentStatus.
 func (s *Store) EvaluateArmedWakeGatesForPresence(ctx context.Context, currentStatus protocol.WorkspacePresenceStatus) ([]WakeGateRecord, error) {
+	triggered, _, err := s.EvaluateArmedWakeGatesForPresenceWithEvent(ctx, currentStatus)
+	return triggered, err
+}
+
+func (s *Store) EvaluateArmedWakeGatesForPresenceWithEvent(ctx context.Context, currentStatus protocol.WorkspacePresenceStatus) ([]WakeGateRecord, *protocol.EventRecord, error) {
 	now := time.Now().UnixMilli()
 	var triggered []WakeGateRecord
+	var evPtr *protocol.EventRecord
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json,
@@ -485,9 +560,18 @@ func (s *Store) EvaluateArmedWakeGatesForPresence(ctx context.Context, currentSt
 				triggered = append(triggered, g)
 			}
 		}
+		if len(triggered) > 0 {
+			ev, evErr := insertBusStateChangedTx(ctx, tx, "gate", "triggered_by_presence", map[string]any{
+				"triggered": len(triggered),
+			}, now)
+			if evErr != nil {
+				return evErr
+			}
+			evPtr = &ev
+		}
 		return nil
 	})
-	return triggered, err
+	return triggered, evPtr, err
 }
 
 // ListUndeliveredTriggeredWakeGates returns triggered wake gates whose bus delivery has not yet been acknowledged.
@@ -519,18 +603,39 @@ func (s *Store) ListUndeliveredTriggeredWakeGates(ctx context.Context) ([]WakeGa
 
 // MarkWakeGateBusDelivered marks a triggered wake gate as delivered (or permanently settled) to busd.
 func (s *Store) MarkWakeGateBusDelivered(ctx context.Context, gateID string) error {
+	_, err := s.MarkWakeGateBusDeliveredWithEvent(ctx, gateID)
+	return err
+}
+
+// MarkWakeGateBusDeliveredWithEvent marks a triggered wake gate as delivered and emits bus.state_changed atomically when mutated.
+func (s *Store) MarkWakeGateBusDeliveredWithEvent(ctx context.Context, gateID string) (*protocol.EventRecord, error) {
 	gateID = strings.TrimSpace(gateID)
 	if gateID == "" {
-		return nil
+		return nil, nil
 	}
+	var busEv *protocol.EventRecord
 	now := time.Now().UnixMilli()
-	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
 			UPDATE wake_gates SET bus_delivered = 1, updated_at = ?
-			WHERE gate_id = ? AND state = 'triggered'
+			WHERE gate_id = ? AND state = 'triggered' AND bus_delivered = 0
 		`, now, gateID)
-		return err
+		if err != nil {
+			return err
+		}
+		if n, nErr := res.RowsAffected(); nErr == nil && n > 0 {
+			ev, evErr := insertBusStateChangedTx(ctx, tx, "wake_gates", "mark_delivered", map[string]any{
+				"gateId": gateID,
+			}, now)
+			if evErr != nil {
+				return evErr
+			}
+			evCopy := ev
+			busEv = &evCopy
+		}
+		return nil
 	})
+	return busEv, err
 }
 
 // WebhookSourceRecord represents a configured HMAC-verified webhook ingress in webhook_sources.
@@ -588,14 +693,20 @@ func scanWebhookSourceRow(scanner interface{ Scan(...any) error }) (WebhookSourc
 
 // UpsertWebhookSource creates or updates a webhook source in webhook_sources.
 func (s *Store) UpsertWebhookSource(ctx context.Context, p UpsertWebhookSourceParams) (WebhookSourceRecord, error) {
+	out, _, err := s.UpsertWebhookSourceWithEvent(ctx, p)
+	return out, err
+}
+
+func (s *Store) UpsertWebhookSourceWithEvent(ctx context.Context, p UpsertWebhookSourceParams) (WebhookSourceRecord, *protocol.EventRecord, error) {
 	var out WebhookSourceRecord
+	var evPtr *protocol.EventRecord
 	sourceID := strings.TrimSpace(p.SourceID)
 	if sourceID == "" {
-		return out, fmt.Errorf("%w: source_id is required", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: source_id is required", ErrInvalidInput)
 	}
 	for _, ch := range sourceID {
 		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') {
-			return out, fmt.Errorf("%w: source_id contains invalid character %q", ErrInvalidInput, ch)
+			return out, nil, fmt.Errorf("%w: source_id contains invalid character %q", ErrInvalidInput, ch)
 		}
 	}
 	mode := strings.ToLower(strings.TrimSpace(p.Mode))
@@ -603,19 +714,19 @@ func (s *Store) UpsertWebhookSource(ctx context.Context, p UpsertWebhookSourcePa
 		mode = "inbox"
 	}
 	if mode != "inbox" && mode != "immediate" {
-		return out, fmt.Errorf("%w: mode must be \"inbox\" or \"immediate\"", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: mode must be \"inbox\" or \"immediate\"", ErrInvalidInput)
 	}
 	targetMB := strings.TrimSpace(p.TargetMailbox)
 	topicID := strings.TrimSpace(p.TopicID)
 	if mode == "immediate" && targetMB == "" {
-		return out, fmt.Errorf("%w: target_mailbox is required when mode=\"immediate\"", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: target_mailbox is required when mode=\"immediate\"", ErrInvalidInput)
 	}
 	if mode == "inbox" && topicID == "" {
 		topicID = "webhook:" + sourceID
 	}
 	projectID, spawn := strings.CutPrefix(targetMB, "spawn:")
 	if p.Meta != nil && p.Meta.Spawn != nil && (mode != "immediate" || !spawn || strings.TrimSpace(projectID) == "") {
-		return out, fmt.Errorf("%w: meta.spawn requires an immediate spawn target", ErrInvalidInput)
+		return out, nil, fmt.Errorf("%w: meta.spawn requires an immediate spawn target", ErrInvalidInput)
 	}
 	enabled := true
 	if p.Enabled != nil {
@@ -649,7 +760,8 @@ func (s *Store) UpsertWebhookSource(ctx context.Context, p UpsertWebhookSourcePa
 			}
 			metaJSON = string(raw)
 		}
-		out, err = scanWebhookSourceRow(tx.QueryRowContext(ctx, `
+		var scanErr error
+		out, scanErr = scanWebhookSourceRow(tx.QueryRowContext(ctx, `
 			INSERT INTO webhook_sources (`+webhookSourceColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(source_id) DO UPDATE SET
 				secret_hmac = excluded.secret_hmac, mode = excluded.mode, target_mailbox = excluded.target_mailbox,
@@ -657,9 +769,19 @@ func (s *Store) UpsertWebhookSource(ctx context.Context, p UpsertWebhookSourcePa
 				enabled = excluded.enabled, updated_at = excluded.updated_at
 			RETURNING `+webhookSourceColumns,
 			sourceID, secret, mode, targetMB, topicID, strings.TrimSpace(p.FactTemplate), metaJSON, enabled, now, now))
-		return err
+		if scanErr != nil {
+			return scanErr
+		}
+		ev, evErr := insertBusStateChangedTx(ctx, tx, "webhook", "upserted", map[string]any{
+			"sourceId": out.SourceID,
+		}, now)
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
+		return nil
 	})
-	return out, err
+	return out, evPtr, err
 }
 
 // GetWebhookSource loads a single webhook source (including SecretHMAC for server-side verification).
@@ -709,11 +831,17 @@ func (s *Store) ListWebhookSources(ctx context.Context) ([]WebhookSourceRecord, 
 
 // DeleteWebhookSource removes a configured webhook source.
 func (s *Store) DeleteWebhookSource(ctx context.Context, sourceID string) error {
+	_, err := s.DeleteWebhookSourceWithEvent(ctx, sourceID)
+	return err
+}
+
+func (s *Store) DeleteWebhookSourceWithEvent(ctx context.Context, sourceID string) (*protocol.EventRecord, error) {
 	sourceID = strings.TrimSpace(sourceID)
 	if sourceID == "" {
-		return fmt.Errorf("%w: source_id is required", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: source_id is required", ErrInvalidInput)
 	}
-	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	var evPtr *protocol.EventRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM webhook_sources WHERE source_id = ?`, sourceID)
 		if err != nil {
 			return err
@@ -725,6 +853,14 @@ func (s *Store) DeleteWebhookSource(ctx context.Context, sourceID string) error 
 		if n == 0 {
 			return fmt.Errorf("%w: webhook source %s", ErrNotFound, sourceID)
 		}
+		ev, evErr := insertBusStateChangedTx(ctx, tx, "webhook", "deleted", map[string]any{
+			"sourceId": sourceID,
+		}, time.Now().UnixMilli())
+		if evErr != nil {
+			return evErr
+		}
+		evPtr = &ev
 		return nil
 	})
+	return evPtr, err
 }

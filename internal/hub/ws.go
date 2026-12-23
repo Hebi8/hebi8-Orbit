@@ -23,7 +23,12 @@ const (
 	clientWSMaxReadBytes = 64 << 10
 )
 
-var errWSRevoked = errors.New("client websocket revoked")
+var (
+	errWSRevoked      = errors.New("client websocket revoked")
+	wsPingInterval    = 25 * time.Second
+	wsPingTimeout     = 10 * time.Second
+	wsPingMaxFailures = 2
+)
 
 type brokerSub struct {
 	ch       chan struct{}
@@ -542,8 +547,10 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 			}
 			switch cm.Type {
 			case protocol.WSClientPing:
+				headSeq, _ := s.store.MaxEventSeq(ctx)
 				if err := wsEntry.writeData(protocol.WSServerMessage{
 					Type:       protocol.WSMessagePong,
+					Seq:        headSeq,
 					ServerTime: time.Now().UnixMilli(),
 				}, nil); err != nil {
 					return
@@ -611,6 +618,7 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 
 	if err := wsEntry.writeData(protocol.WSServerMessage{
 		Type:          protocol.WSMessageReplayEnd,
+		Seq:           lastSentSeq,
 		ReplayHeadSeq: replayHead,
 		ServerTime:    time.Now().UnixMilli(),
 	}, nil); err != nil {
@@ -692,8 +700,40 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ticker := time.NewTicker(25 * time.Second)
+	ticker := time.NewTicker(wsPingInterval)
 	defer ticker.Stop()
+
+	go func() {
+		pingTicker := time.NewTicker(wsPingInterval)
+		defer pingTicker.Stop()
+		consecutiveFailures := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pingTicker.C:
+			}
+			if wsEntry.revoked.Load() || ctx.Err() != nil {
+				return
+			}
+			pingCtx, pingCancel := context.WithTimeout(ctx, wsPingTimeout)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err == nil {
+				consecutiveFailures = 0
+				continue
+			}
+			if wsEntry.revoked.Load() || ctx.Err() != nil {
+				return
+			}
+			consecutiveFailures++
+			if consecutiveFailures >= wsPingMaxFailures {
+				_ = conn.Close(websocket.StatusGoingAway, "client ping timeout")
+				cancel()
+				return
+			}
+		}
+	}()
 
 	// Phase 2: Signal-driven SQLite tailing
 	for {

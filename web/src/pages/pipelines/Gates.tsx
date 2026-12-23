@@ -28,7 +28,7 @@ export function CancelGate({ id }: { id: string }) {
         if (gate.state === 'triggered') toast('唤醒规则已触发，无法取消');
       });
     }} />
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
   </>;
 }
 

@@ -30,9 +30,12 @@ func (s *Server) signalWakeGateFact(ctx context.Context, fact, evidence string) 
 	if fact == "" {
 		return 0, nil, nil
 	}
-	updated, triggered, err := s.store.SignalWakeGateFact(ctx, fact, evidence)
+	updated, triggered, ev, err := s.store.SignalWakeGateFactWithEvent(ctx, fact, evidence)
 	if err != nil {
 		return 0, nil, err
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	for _, g := range triggered {
 		s.deliverTriggeredWakeGate(ctx, g)
@@ -41,9 +44,12 @@ func (s *Server) signalWakeGateFact(ctx context.Context, fact, evidence string) 
 }
 
 func (s *Server) evaluateWakeGatesForPresence(ctx context.Context, status protocol.WorkspacePresenceStatus) ([]store.WakeGateRecord, error) {
-	triggered, err := s.store.EvaluateArmedWakeGatesForPresence(ctx, status)
+	triggered, ev, err := s.store.EvaluateArmedWakeGatesForPresenceWithEvent(ctx, status)
 	if err != nil {
 		return nil, err
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	for _, g := range triggered {
 		s.deliverTriggeredWakeGate(ctx, g)
@@ -55,9 +61,14 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 	if !s.bus.Enabled() {
 		return
 	}
+	markDelivered := func() {
+		if ev, mErr := s.store.MarkWakeGateBusDeliveredWithEvent(ctx, gate.GateID); mErr == nil && ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+	}
 	rawTarget := strings.TrimSpace(gate.TargetMailbox)
 	if rawTarget == "" {
-		_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+		markDelivered()
 		return
 	}
 
@@ -65,7 +76,7 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 	if taskID, isTask := parseTaskMailboxID(rawTarget); isTask {
 		t, err := s.store.GetTask(ctx, taskID)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && (t.ArchivedAt != nil || t.State == protocol.TaskStateCancelled)) {
-			_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			markDelivered()
 			return
 		}
 		if err != nil {
@@ -78,18 +89,18 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 		targetMB = taskMailboxID(t.TaskID)
 	} else if projID, isSpawn := parseSpawnMailboxID(rawTarget); isSpawn {
 		if projID == protocol.PAProjectID {
-			_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			markDelivered()
 			return
 		}
 		if _, pErr := s.store.GetProject(ctx, projID); errors.Is(pErr, store.ErrNotFound) {
-			_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+			markDelivered()
 			return
 		} else if pErr != nil {
 			return
 		}
 		if _, st, _, sErr := s.ensureBusSpawnMailbox(ctx, projID); sErr != nil {
 			if st == http.StatusNotFound || st == http.StatusConflict || st == http.StatusBadRequest {
-				_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+				markDelivered()
 			} else {
 				log.Printf("hub wake_gate: ensure spawn mailbox %s for gate %s failed (will retry): %v", projID, gate.GateID, sErr)
 			}
@@ -147,7 +158,7 @@ func (s *Server) deliverTriggeredWakeGate(ctx context.Context, gate store.WakeGa
 		log.Printf("hub wake_gate: deliver gate %s -> %s failed (will retry): %v", gate.GateID, targetMB, err)
 		return
 	}
-	_ = s.store.MarkWakeGateBusDelivered(ctx, gate.GateID)
+	markDelivered()
 }
 
 func (s *Server) retryUndeliveredWakeGates(ctx context.Context) {
@@ -204,7 +215,7 @@ func (s *Server) handleBusCreateGate(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, st, code, err.Error())
 		return
 	}
-	gate, err := s.store.CreateWakeGate(r.Context(), store.CreateWakeGateParams{
+	gate, ev, err := s.store.CreateWakeGateWithEvent(r.Context(), store.CreateWakeGateParams{
 		TargetMailbox:     targetResolved,
 		Title:             req.Title,
 		RequiredFacts:     req.RequiredFacts,
@@ -219,6 +230,9 @@ func (s *Server) handleBusCreateGate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_WAKE_GATE_CREATE", err.Error())
 		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	writeJSON(w, http.StatusCreated, gate)
 }
@@ -272,7 +286,7 @@ func (s *Server) handleBusSignalGate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBusCancelGate(w http.ResponseWriter, r *http.Request) {
 	gateID := chi.URLParam(r, "gateId")
-	gate, err := s.store.CancelWakeGate(r.Context(), gateID)
+	gate, ev, err := s.store.CancelWakeGateWithEvent(r.Context(), gateID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_WAKE_GATE_NOT_FOUND", err.Error())
 		return
@@ -284,6 +298,9 @@ func (s *Server) handleBusCancelGate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_WAKE_GATE_CANCEL", err.Error())
 		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	writeJSON(w, http.StatusOK, gate)
 }
@@ -377,7 +394,7 @@ func (s *Server) handleBusUpsertWebhook(w http.ResponseWriter, r *http.Request) 
 		}
 		targetMB = resolved
 	}
-	src, err := s.store.UpsertWebhookSource(r.Context(), store.UpsertWebhookSourceParams{
+	src, ev, err := s.store.UpsertWebhookSourceWithEvent(r.Context(), store.UpsertWebhookSourceParams{
 		SourceID:      req.SourceID,
 		SecretHMAC:    secret,
 		Mode:          req.Mode,
@@ -395,12 +412,15 @@ func (s *Server) handleBusUpsertWebhook(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, "ERR_WEBHOOK_UPSERT", err.Error())
 		return
 	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
+	}
 	writeJSON(w, http.StatusOK, src)
 }
 
 func (s *Server) handleBusDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	sourceID := chi.URLParam(r, "sourceId")
-	err := s.store.DeleteWebhookSource(r.Context(), sourceID)
+	ev, err := s.store.DeleteWebhookSourceWithEvent(r.Context(), sourceID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_WEBHOOK_NOT_FOUND", err.Error())
 		return
@@ -412,6 +432,9 @@ func (s *Server) handleBusDeleteWebhook(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_WEBHOOK_DELETE", err.Error())
 		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"source_id": strings.TrimSpace(sourceID), "deleted": true})
 }

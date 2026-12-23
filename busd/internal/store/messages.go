@@ -49,7 +49,13 @@ func (s *Store) SendDirectMessage(ctx context.Context, req model.SayRequest) (mo
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		resp, notifyHostID, err = sendDirectMessageTx(ctx, tx, req, model.WakeReasonDirectMessage, false, now)
-		return err
+		if err != nil {
+			return err
+		}
+		if !resp.Deduplicated {
+			return s.bumpBusSeqTx(ctx, tx)
+		}
+		return nil
 	})
 	if err != nil {
 		return model.SayResponse{}, err
@@ -362,6 +368,9 @@ func (s *Store) ReadDirectMessages(ctx context.Context, req model.ReadMessagesRe
 		}
 
 		resp.Messages = msgs
+		if len(msgs) > 0 {
+			return s.bumpBusSeqTx(ctx, tx)
+		}
 		return nil
 	})
 	if err != nil {
@@ -457,6 +466,9 @@ func (s *Store) AckDirectMessages(ctx context.Context, req model.AckMessagesRequ
 					resp.Suppressed += int(n)
 				}
 			}
+			if resp.Suppressed > 0 {
+				return s.bumpBusSeqTx(ctx, tx)
+			}
 			return nil
 		}
 
@@ -487,6 +499,7 @@ func (s *Store) AckDirectMessages(ctx context.Context, req model.AckMessagesRequ
 			}
 			resp.SkippedTickets = skipped
 			notifyHostID = nextHost
+			return s.bumpBusSeqTx(ctx, tx)
 		}
 		return nil
 	})
@@ -582,17 +595,25 @@ func (s *Store) HookCheck(ctx context.Context, mailboxID string, peek bool) (mod
 		resp.LatestPreview = formatHookPreviewForMessage(latestMsgID, latestBody, latestMeta, latestIdem.String)
 		resp.Reminder = formatHookReminder(resp.UnreadCount, resp.UrgentCount, resp.LatestFrom, resp.LatestPreview)
 
-		if _, err := tx.ExecContext(ctx, `
+		var mutated bool
+		if res, err := tx.ExecContext(ctx, `
 			UPDATE mailboxes SET last_reminded_at = ?, updated_at = ? WHERE mailbox_id = ?
 		`, now, now, id); err != nil {
 			return err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			mutated = true
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if res, err := tx.ExecContext(ctx, `
 			UPDATE direct_messages
 			SET notified_count = notified_count + 1, last_notified_at = ?
 			WHERE to_mailbox_id = ? AND state = 'unread'
 		`, now, id); err != nil {
 			return err
+		} else if n, _ := res.RowsAffected(); n > 0 {
+			mutated = true
+		}
+		if mutated {
+			return s.bumpBusSeqTx(ctx, tx)
 		}
 		return nil
 	})

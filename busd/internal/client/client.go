@@ -434,3 +434,26 @@ func (c *Client) DownloadSnapshot(ctx context.Context, dst io.Writer) (int64, er
 	}
 	return io.Copy(dst, resp.Body)
 }
+
+// WaitEvents long-polls GET /v1/events/wait until bus_seq exceeds afterSeq, waitMs elapses, or ctx cancels.
+func (c *Client) WaitEvents(ctx context.Context, afterSeq int64, waitMs int) (int64, error) {
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs > 25000 {
+		waitMs = 25000
+	}
+	q := url.Values{}
+	q.Set("after_seq", fmt.Sprintf("%d", afterSeq))
+	q.Set("wait_ms", fmt.Sprintf("%d", waitMs))
+	var out struct {
+		BusSeq int64 `json:"bus_seq"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/events/wait?"+q.Encode(), nil, &out); err != nil {
+		return 0, err
+	}
+	return out.BusSeq, nil
+}

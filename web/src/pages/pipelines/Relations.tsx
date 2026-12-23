@@ -26,7 +26,7 @@ function Signal({ fact, gates }: { fact: string; gates: BusWakeGateView[] }) {
         disabled={action.disabled} onChange={(e) => setEvidence(e.target.value)} />
     </details>
     <button type="button" className="btn" disabled={action.disabled} onClick={send}>手动满足条件</button>
-    <ErrorLine error={action.error} />
+    <ErrorLine error={action.error} phase={action.phase} />
   </div>;
 }
 

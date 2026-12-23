@@ -213,7 +213,7 @@ func (s *Store) CreateSchedule(ctx context.Context, req model.CreateScheduleRequ
 			CreatedAt:      nowMs,
 			UpdatedAt:      nowMs,
 		}
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.Schedule{}, err
@@ -306,7 +306,7 @@ func (s *Store) CancelSchedule(ctx context.Context, req model.CancelScheduleRequ
 			sc.UpdatedAt = now
 		}
 		out = sc
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	if err != nil {
 		return model.Schedule{}, err
@@ -529,7 +529,7 @@ func (s *Store) fireSingleSchedule(ctx context.Context, scheduleID string) (bool
 		}
 
 		didFire = true
-		return nil
+		return s.bumpBusSeqTx(ctx, tx)
 	})
 	return didFire, notifyHosts, err
 }

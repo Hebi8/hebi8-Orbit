@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -78,6 +79,12 @@ type Store struct {
 
 	rssNotifyMu sync.Mutex
 	rssNotify   chan struct{}
+
+	changeMu   sync.Mutex
+	changeCh   chan struct{}
+	busSeq     atomic.Int64
+	txBusSeqMu sync.Mutex
+	txBusSeq   map[*sql.Tx]int64
 }
 
 // Open initializes (or opens) the SQLite WAL database at dbPath.
@@ -154,7 +161,10 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping read sqlite pool: %w", err)
 	}
 
-	return &Store{
+	var initialBusSeq int64
+	_ = rw.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'bus_seq'`).Scan(&initialBusSeq)
+
+	st := &Store{
 		path:        absPath,
 		rw:          rw,
 		ro:          ro,
@@ -162,7 +172,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		nowFn:       time.Now,
 		schedNotify: make(chan struct{}, 1),
 		rssNotify:   make(chan struct{}, 1),
-	}, nil
+		changeCh:    make(chan struct{}),
+		txBusSeq:    make(map[*sql.Tx]int64),
+	}
+	st.busSeq.Store(initialBusSeq)
+	return st, nil
 }
 
 // buildFileURI builds a SQLite file: URI without an authority section ("file:<escaped-path>?...").
@@ -220,6 +234,11 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 	`, now); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO meta (key, value) VALUES ('bus_seq', '0')
+	`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -275,6 +294,64 @@ func (s *Store) ScheduleNotify() <-chan struct{} { return s.schedNotify }
 func (s *Store) RSSNotify() <-chan struct{}      { return s.rssNotify }
 func (s *Store) NotifyScheduleChanged()          { s.notifyScheduleChanged() }
 func (s *Store) NotifyRSSChanged()               { s.notifyRSSChanged() }
+
+// CurrentBusSeq returns the latest committed monotonic meta.bus_seq high-water mark.
+func (s *Store) CurrentBusSeq(_ context.Context) (int64, error) {
+	return s.busSeq.Load(), nil
+}
+
+// ChangeWaitCh returns a broadcast channel that is closed on the next committed
+// bus_seq increment. Callers MUST acquire ChangeWaitCh before checking CurrentBusSeq
+// so no concurrent commit can be missed.
+func (s *Store) ChangeWaitCh() <-chan struct{} {
+	s.changeMu.Lock()
+	ch := s.changeCh
+	s.changeMu.Unlock()
+	return ch
+}
+
+func (s *Store) notifyBusChanged() {
+	s.changeMu.Lock()
+	close(s.changeCh)
+	s.changeCh = make(chan struct{})
+	s.changeMu.Unlock()
+}
+
+func (s *Store) advanceBusSeq(seq int64) {
+	for {
+		cur := s.busSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if s.busSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+// bumpBusSeqTx atomically increments meta.bus_seq inside the active write transaction.
+// WithWriteTx publishes the new sequence and notifies ChangeWaitCh listeners only after Commit succeeds.
+func (s *Store) bumpBusSeqTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO meta (key, value) VALUES ('bus_seq', '1')
+		ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+	`); err != nil {
+		return err
+	}
+	var newSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'bus_seq'`).Scan(&newSeq); err != nil {
+		return err
+	}
+	s.txBusSeqMu.Lock()
+	if s.txBusSeq == nil {
+		s.txBusSeq = make(map[*sql.Tx]int64)
+	}
+	if newSeq > s.txBusSeq[tx] {
+		s.txBusSeq[tx] = newSeq
+	}
+	s.txBusSeqMu.Unlock()
+	return nil
+}
 
 func (s *Store) notifyScheduleChanged() {
 	s.schedNotifyMu.Lock()
@@ -372,11 +449,27 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) erro
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		tx.Rollback()
+		s.txBusSeqMu.Lock()
+		delete(s.txBusSeq, tx)
+		s.txBusSeqMu.Unlock()
+	}()
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.txBusSeqMu.Lock()
+	seq := s.txBusSeq[tx]
+	delete(s.txBusSeq, tx)
+	s.txBusSeqMu.Unlock()
+	if seq > 0 {
+		s.advanceBusSeq(seq)
+		s.notifyBusChanged()
+	}
+	return nil
 }
 
 // WithReadTx runs fn inside a consistent read-only snapshot transaction.
