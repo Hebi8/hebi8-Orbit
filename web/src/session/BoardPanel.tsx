@@ -295,9 +295,12 @@ export function BoardPanel({
   const post = useMutation({
     mutationFn: (v: { target: string; body: string }) =>
       api.postBoardMessage(taskId, { authorName: 'human', targetMention: v.target || undefined, body: v.body }),
-    onSuccess: () => {
+    onSuccess: (res) => {
       setText('');
       setMentionError('');
+      if (res?.targetMention) {
+        toast('留言已入账 · 提及唤醒将按队列投递');
+      }
       void qc.invalidateQueries({ queryKey: ['task-board', taskId] });
       void qc.invalidateQueries({ queryKey: ['task-children', taskId] });
       void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });

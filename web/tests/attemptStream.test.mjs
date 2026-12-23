@@ -94,7 +94,7 @@ test.each([
     const catchup = finished || reconnect || live;
     expect(host.textContent).toBe(catchup ? 'first reply' : 'first');
     expect(load.mock.calls.map((args) => args[1])).toEqual(catchup ? [0, 1] : [0]);
-    expect(timeline).toHaveBeenCalledTimes(finished ? 2 : 1);
+    expect(timeline).toHaveBeenCalledTimes(finished || reconnect ? 2 : 1);
     expect(sync.isSettled(id)).toBe(true);
     await draw(undefined, false);
     await draw(id, false);

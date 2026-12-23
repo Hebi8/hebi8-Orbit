@@ -23,6 +23,7 @@ import type {
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
 import { useMachines } from '../hooks/queries';
+import { STAGE2_LABELS, shouldArmStoppingForAttempt } from '../lib/commandReceipts';
 import { composerDrafts } from '../lib/drafts';
 import {
   PermAskIcon,
@@ -1275,8 +1276,13 @@ function SessionComposer({
         return { ...tl, task: res.task, pendingInputs, attempts };
       });
       const isRolloverSwitch = res.rollover?.status === 'switching';
-      if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) toast('已排队，收到后会显示在对话中');
-      if (v.mode === 'steer' && !res.rollover) toast('已打断当前轮，优先执行');
+      if (res.dispatched === false && !res.pendingInput && !isRolloverSwitch) {
+        toast(STAGE2_LABELS.queuedUndispatched);
+      } else if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) {
+        toast('已排队，收到后会显示在对话中');
+      } else if (v.mode === 'steer' && !res.rollover) {
+        toast(STAGE2_LABELS.steerQueued);
+      }
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
     },
     onError: (e, v, optimistic) => {
@@ -1315,8 +1321,9 @@ function SessionComposer({
     onSuccess: (res, v, submitted) => {
       clearDeselected(v.submittedTaskId);
       composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
-      if (res.attempt) toast(`已连同 ${v.ids.length} 条批注发出`);
-      else if (res.pendingInput) toast(`已入队 · ${v.ids.length} 条批注`);
+      if (res.pendingInput) toast(`已入队 · ${v.ids.length} 条批注`);
+      else if (res.dispatched === false) toast(STAGE2_LABELS.queuedUndispatched);
+      else if (res.attempt) toast(`已连同 ${v.ids.length} 条批注发出`);
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
     },
     onError: (e) => toast(errMsg(e), 'err'),
@@ -1327,17 +1334,44 @@ function SessionComposer({
       api.postBoardMessage(v.submittedTaskId, { authorName: 'human', targetMention: v.target, body: v.body }),
     onMutate: (v) => composerDrafts.get(v.submittedTaskId),
     onSuccess: (msg, v, submitted) => {
-      toast(`已发给 @${msg.targetMention ?? ''}`);
+      toast(msg.targetMention ? STAGE2_LABELS.boardMentionQueued : '留言已入账');
       composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
       void qc.invalidateQueries({ queryKey: ['task-board', v.submittedTaskId] });
     },
     onError: (e) => toast(errMsg(e), 'err'),
   });
 
+  const activeAttemptId = task.activeAttemptId ?? null;
+  const isStopping = useWorkbenchStore((s) => {
+    if (!s.stoppingTaskIds[task.taskId]) return false;
+    const pinned = s.stoppingAttemptByTask[task.taskId];
+    if (pinned && activeAttemptId && pinned !== activeAttemptId) return false;
+    return true;
+  });
   const cancel = useMutation({
-    mutationFn: () => api.cancelTask(task.taskId, 'stopped from composer'),
-    onSuccess: (r) => {
-      toast(r.cancelSent || r.immediateState ? '已请求停止' : '停止请求已记录');
+    mutationFn: async () => {
+      const targetAttemptId = activeAttemptId;
+      const res = await api.cancelTask(task.taskId, 'stopped from composer');
+      return { res, targetAttemptId };
+    },
+    onSuccess: ({ res, targetAttemptId }) => {
+      const immediate = (res as { immediateState?: string } | undefined)?.immediateState;
+      const cached = qc.getQueryData<TaskTimelineResponse>(['task-timeline', task.taskId]);
+      const curTaskState = immediate ?? cached?.task?.state ?? task.state;
+      const curAttemptId = cached?.task?.activeAttemptId ?? task.activeAttemptId ?? null;
+      const shouldArm = shouldArmStoppingForAttempt({
+        targetAttemptId,
+        currentAttemptId: curAttemptId,
+        taskState: curTaskState,
+        attempts: cached?.attempts,
+      });
+      if (!shouldArm) {
+        useWorkbenchStore.getState().setTaskStopping(task.taskId, false, targetAttemptId);
+        toast('已停止');
+      } else {
+        useWorkbenchStore.getState().setTaskStopping(task.taskId, true, targetAttemptId);
+        toast(STAGE2_LABELS.stopping);
+      }
       refresh();
     },
     onError: (e) => toast(errMsg(e), 'err'),
@@ -1433,31 +1467,35 @@ function SessionComposer({
 
     if (busy && !hasPayload && !worker) {
       return (
-        <button
-          type="button"
-          className="send-icon-btn is-stop"
-          disabled={cancel.isPending}
-          title="停止当前轮"
-          aria-label="停止当前轮"
-          onClick={() => cancel.mutate()}
-        >
-          {cancel.isPending ? <span className="spin" /> : <StopSquareIcon size={12} />}
-        </button>
+        <>
+          {isStopping && <span className="receipt-stage2" role="status">{STAGE2_LABELS.stopping}</span>}
+          <button
+            type="button"
+            className="send-icon-btn is-stop"
+            disabled={cancel.isPending || isStopping}
+            title={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
+            aria-label={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
+            onClick={() => cancel.mutate()}
+          >
+            {cancel.isPending || isStopping ? <span className="spin" /> : <StopSquareIcon size={12} />}
+          </button>
+        </>
       );
     }
 
     if (busy && hasPayload && !worker) {
       return (
         <>
+          {isStopping && <span className="receipt-stage2" role="status">{STAGE2_LABELS.stopping}</span>}
           <button
             type="button"
             className="send-icon-btn is-stop"
-            disabled={cancel.isPending}
-            title="停止当前轮"
-            aria-label="停止当前轮"
+            disabled={cancel.isPending || isStopping}
+            title={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
+            aria-label={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
             onClick={() => cancel.mutate()}
           >
-            {cancel.isPending ? <span className="spin" /> : <StopSquareIcon size={12} />}
+            {cancel.isPending || isStopping ? <span className="spin" /> : <StopSquareIcon size={12} />}
           </button>
           <button
             type="button"

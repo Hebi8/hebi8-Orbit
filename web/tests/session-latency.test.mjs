@@ -225,7 +225,7 @@ test.each(['memory', 'snapshot', 'none'])('new thread to Hebi8 uses %s task ID w
   expect(send.spy).toHaveBeenCalledWith('hebi8', expect.objectContaining({ message: 'Continue' }));
 });
 
-test.each(['success', 'failure', 'consumed'])('approval hides immediately and reconciles %s', async (outcome) => {
+test.each(['success', 'failure', 'consumed'])('approval stays honest while submitting and reconciles %s', async (outcome) => {
   const tl = await api.getTaskTimeline('tides');
   const approval = tl.approvals[0];
   const key = timelineKey('tides');
@@ -238,20 +238,22 @@ test.each(['success', 'failure', 'consumed'])('approval hides immediately and re
   await click(get('.nt.ap button'));
   await tick();
   expect(post.spy).toHaveBeenCalledWith(approval.approvalId, expect.objectContaining({ optionId: 'allow' }));
-  expect(get('.nt.ap')).toBeNull();
-  expect(qc.getQueryData(key).approvals[0]).toMatchObject({ state: 'decided', selectedOptionId: 'allow' });
-  expect(qc.getQueryData(recent)[0].state).toBe('decided');
-  expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
+  expect(get('.nt.ap')).not.toBeNull();
+  expect(get('.nt.ap button').disabled).toBe(true);
+  expect(qc.getQueryData(key).approvals[0].state).toBe('pending');
+  expect(qc.getQueryData(recent)[0].state).toBe('pending');
   expect(readTimeline('tides').approvals[0].state).toBe('pending');
   if (outcome === 'success') {
     post.resolve({ approval: { ...approval, state: 'approved_pending_delivery', selectedOptionId: 'allow' } });
     await tick();
     expect(read.spy).toHaveBeenCalledOnce();
     expect(qc.getQueryData(recent)[0].state).toBe('approved_pending_delivery');
+    expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
+    expect(get('.nt.ap .receipt-stage2')).not.toBeNull();
   } else {
     if (outcome === 'consumed') {
-      const { patchApproval } = await import('../src/lib/approvalCache');
-      patchApproval(qc, 'tides', approval.approvalId, (a) => ({ ...a, state: 'consumed_allowed' }));
+      const { applyAuthoritativeApproval } = await import('../src/lib/approvalCache');
+      applyAuthoritativeApproval(qc, { ...approval, state: 'consumed_allowed' });
     }
     post.reject(new Error('request failed'));
     await tick();
@@ -495,14 +497,14 @@ test('a busy thread stays mounted while a normal archive request is rejected', a
 });
 
 test('a consumed approval stays out of the inbox after timeline eviction and a late HTTP error', async () => {
-  const { previewApproval, patchApproval } = await import('../src/lib/approvalCache');
+  const { prepareApprovalSubmit, applyAuthoritativeApproval } = await import('../src/lib/approvalCache');
   const tl = await api.getTaskTimeline('tides');
   const approval = tl.approvals[0];
   qc.setQueryData(timelineKey('tides'), tl);
   qc.setQueryData(['approvals', 'recent'], tl.approvals);
-  const rollback = previewApproval(qc, approval, 'allow');
+  const rollback = prepareApprovalSubmit(qc, approval);
   qc.removeQueries({ queryKey: timelineKey('tides') });
-  patchApproval(qc, 'tides', approval.approvalId, (a) => ({ ...a, state: 'consumed_allowed' }));
+  applyAuthoritativeApproval(qc, { ...approval, state: 'consumed_allowed' });
   rollback();
   expect(qc.getQueryData(['bootstrap']).openInboxItems).toEqual([]);
   expect(qc.getQueryData(['approvals', 'recent'])[0].state).toBe('consumed_allowed');

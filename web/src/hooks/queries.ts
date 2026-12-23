@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient, type Query, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import type {
   Adapter, BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
@@ -7,12 +7,24 @@ import type {
 } from '../generated/protocol';
 import {
   api, ApiError, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
-  readBootSnapshot, saveBootSnapshot, setStoredClientToken, setStoredDevToken, workOffline,
+  readBootSnapshot, setStoredClientToken, setStoredDevToken, workOffline,
 } from '../lib/api';
 import { isPreview, workspaceKey } from '../preview/mode';
 import {
-  readHebi8Main, readProjectTasks, readTimeline, saveHebi8Main, saveProjectTasks, snapshotWriter, watchTimeline,
+  readBootSnapshotMeta,
+  readHebi8Main,
+  readHebi8MainMeta,
+  readProjectTaskEntryMeta,
+  readProjectTasks,
+  readTimelineMeta,
+  saveBootSnapshot,
+  saveHebi8Main,
+  saveProjectTasks,
+  snapshotWriter,
+  watchTimeline,
 } from '../lib/viewCache';
+import { mergeApprovalsListMonotonic } from '../lib/approvalCache';
+import { reportSnapshotQuery, unregisterSnapshot } from '../lib/freshness';
 import { pipelineMark } from '../lib/bus';
 import {
   TIMELINE_INLINE_RECENT_TURNS,
@@ -62,6 +74,32 @@ function displayQuery<T>(query: UseQueryResult<T>, read: () => T | undefined, re
   const data = query.data ?? read();
   if (data === undefined) return query;
   return { ...query, data, isPlaceholderData: true, isLoadingError: false };
+}
+
+function useTrackSnapshotQuery(
+  trackingKey: string,
+  query: { isError: boolean; error: unknown; isPlaceholderData: boolean; data: unknown },
+  savedAt: number | null,
+  enabled = true,
+) {
+  const observerId = `${trackingKey}#${useId()}`;
+  const mode: 'initial' | 'fallback' | null = !enabled
+    ? null
+    : query.isError && !unauthorized(query.error) && query.data !== undefined
+      ? 'fallback'
+      : query.isPlaceholderData && query.data !== undefined
+        ? 'initial'
+        : null;
+  useEffect(() => {
+    if (!mode) {
+      unregisterSnapshot(observerId);
+      return;
+    }
+    reportSnapshotQuery(observerId, { mode, savedAt });
+    return () => {
+      unregisterSnapshot(observerId);
+    };
+  }, [observerId, mode, savedAt]);
 }
 
 export function busScope(boot: BootstrapResponse) {
@@ -190,7 +228,10 @@ export function useBootstrap(enabled = true, onAuthRestored?: () => void) {
       });
     },
   });
-  return displayQuery(query, snapshot);
+  const displayed = displayQuery(query, snapshot);
+  const bootSavedAt = useMemo(() => (enabled ? readBootSnapshotMeta()?.savedAt ?? null : null), [enabled, query.isPlaceholderData, query.isError]);
+  useTrackSnapshotQuery('bootstrap', displayed, bootSavedAt, enabled && !isPreview);
+  return displayed;
 }
 
 export function useMachines(enabled = true, refetchInterval: number | false = false) {
@@ -366,7 +407,18 @@ export function useProjectTasks(
     staleTime: wsStatus === 'live' ? 30_000 : 10_000,
     ...snapshotOptions(snapshot),
   });
-  return displayQuery(query, snapshot);
+  const displayed = displayQuery(query, snapshot);
+  const projSavedAt = useMemo(
+    () => (enabled && projectId && archived === 'active' ? readProjectTaskEntryMeta(projectId)?.savedAt ?? null : null),
+    [enabled, projectId, archived, query.isPlaceholderData, query.isError],
+  );
+  useTrackSnapshotQuery(
+    `project-tasks:${projectId ?? ''}`,
+    displayed,
+    projSavedAt,
+    enabled && !!projectId && archived === 'active' && !isPreview,
+  );
+  return displayed;
 }
 
 export function useMachineSSHCandidates(machine?: MachineView | null, enabled = true) {
@@ -429,6 +481,7 @@ export function useProjectSuggestions(projectId: string | undefined, enabled = t
 /** Fetches task lists for many projects at once (sidebar tree, ⌘K search, "全部" session filter). */
 export function useManyProjectTasks(projects: ProjectView[], enabled = true) {
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
+  const observerId = `many-project-tasks#${useId()}`;
   const snapshots = useMemo(() => enabled ? readProjectTasks() : {}, [enabled]);
   const results = useQueries({
     queries: projects.map((p) => ({
@@ -439,10 +492,35 @@ export function useManyProjectTasks(projects: ProjectView[], enabled = true) {
       ...snapshotOptions(() => snapshots[p.projectId]),
     })),
   });
+  let hasFallback = false;
+  let hasInitial = false;
+  let oldestFallbackSavedAt: number | null = null;
   const byProject: Record<string, TaskSummary[]> = {};
   projects.forEach((p, i) => {
-    byProject[p.projectId] = displayQuery(results[i], () => snapshots[p.projectId]).data ?? [];
+    const displayed = displayQuery(results[i], () => snapshots[p.projectId]);
+    byProject[p.projectId] = displayed.data ?? [];
+    if (!enabled || isPreview || displayed.data === undefined) return;
+    if (displayed.isError && !unauthorized(displayed.error)) {
+      hasFallback = true;
+      const savedAt = readProjectTaskEntryMeta(p.projectId)?.savedAt ?? null;
+      if (savedAt !== null && (oldestFallbackSavedAt === null || savedAt < oldestFallbackSavedAt)) {
+        oldestFallbackSavedAt = savedAt;
+      }
+    } else if (displayed.isPlaceholderData) {
+      hasInitial = true;
+    }
   });
+  const mode: 'initial' | 'fallback' | null = hasFallback ? 'fallback' : hasInitial ? 'initial' : null;
+  useEffect(() => {
+    if (!mode || !enabled || isPreview) {
+      unregisterSnapshot(observerId);
+      return;
+    }
+    reportSnapshotQuery(observerId, { mode, savedAt: oldestFallbackSavedAt });
+    return () => {
+      unregisterSnapshot(observerId);
+    };
+  }, [observerId, mode, oldestFallbackSavedAt, enabled]);
   return byProject;
 }
 
@@ -466,7 +544,13 @@ export function cachedTaskSummary(qc: QueryClient, taskId: string, boot: Bootstr
 export function prefetchTimeline(qc: QueryClient, taskId: string) {
   if (isPreview) return;
   void qc.prefetchQuery({
-    queryKey: ['task-timeline', taskId], queryFn: () => api.getTaskTimeline(taskId), staleTime: 15_000,
+    queryKey: ['task-timeline', taskId],
+    queryFn: async () => {
+      const tl = await api.getTaskTimeline(taskId);
+      const approvals = Array.isArray(tl?.approvals) ? mergeApprovalsListMonotonic(qc, taskId, tl.approvals) : tl?.approvals;
+      return approvals && approvals !== tl.approvals ? { ...tl, approvals } : tl;
+    },
+    staleTime: 15_000,
   });
 }
 
@@ -584,7 +668,7 @@ export function useTimeline(taskId: string | undefined, remember = true) {
   const qc = useQueryClient();
   const ready = useContext(WorkspaceReady);
   const wsStatus = useWorkbenchStore((s) => s.wsStatus);
-  const snapshot = useCallback(() => taskId ? readTimeline(taskId) : undefined, [taskId]);
+  const snapshot = useCallback(() => (taskId ? readTimelineMeta(taskId)?.data : undefined), [taskId]);
   const query = displayQuery(useQuery({
     queryKey: ['task-timeline', taskId],
     queryFn: async ({ signal }) => {
@@ -651,7 +735,10 @@ export function useTimeline(taskId: string | undefined, remember = true) {
       } else if (tracker && snapSeq >= tracker.requiredSeq) {
         tracker.reconciledSeq = snapSeq;
       }
-      return tl;
+      const mergedApprovals = Array.isArray(tl?.approvals)
+        ? mergeApprovalsListMonotonic(qc, id, tl.approvals)
+        : tl?.approvals;
+      return mergedApprovals && mergedApprovals !== tl.approvals ? { ...tl, approvals: mergedApprovals } : tl;
     },
     ...snapshotOptions(snapshot),
     staleTime: wsStatus === 'live' ? 30_000 : 0,
@@ -680,6 +767,11 @@ export function useTimeline(taskId: string | undefined, remember = true) {
     }
     return watchTimeline(qc, query.data);
   }, [qc, query.data, query.isPlaceholderData, remember]);
+  const tlSavedAt = useMemo(
+    () => (taskId ? readTimelineMeta(taskId)?.savedAt ?? null : null),
+    [taskId, query.isPlaceholderData, query.isError],
+  );
+  useTrackSnapshotQuery(`task-timeline:${taskId ?? ''}`, query, tlSavedAt, !!taskId && !isPreview);
   return query;
 }
 
@@ -802,9 +894,10 @@ export function useDelivery(deliveryId: string | undefined) {
 
 /** Recent approvals (any state) so inbox rows can tell "still pending" from "already decided / expired". */
 export function useRecentApprovals(enabled = true) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: ['approvals', 'recent'],
-    queryFn: () => api.listApprovals(),
+    queryFn: async () => mergeApprovalsListMonotonic(qc, undefined, await api.listApprovals()),
     enabled,
   });
 }
@@ -847,7 +940,13 @@ export function useHebi8Main(enabled = true) {
     ...snapshotOptions(snapshot),
     staleTime: wsStatus === 'live' ? 30_000 : 0,
   });
-  return displayQuery(query, snapshot, ready);
+  const displayed = displayQuery(query, snapshot, ready);
+  const savedAt = useMemo(
+    () => (enabled ? readHebi8MainMeta()?.savedAt ?? null : null),
+    [enabled, query.isPlaceholderData, query.isError],
+  );
+  useTrackSnapshotQuery('hebi8-main', displayed, savedAt, enabled && !isPreview);
+  return displayed;
 }
 
 export function useHebi8Line(enabled = true) {

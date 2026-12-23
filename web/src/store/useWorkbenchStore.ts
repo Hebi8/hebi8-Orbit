@@ -6,9 +6,11 @@ import {
   parsePendingSeenTaskKey,
   parseSeenTaskKey,
   parseSeenTaskRecord,
+  type SeenFlushOptions,
   type SeenSyncWireEntry,
   type SeenTaskEntry,
 } from '../lib/seenStorage';
+import { recordObservedHubSeq } from '../lib/freshness';
 import { agentAuthSessionKey, mergeAgentAuthSession } from '../lib/v41';
 import { defaultCurfew, isCurfewActive, orbitPhase, type CurfewCutoff, type OrbitPhase } from '../lib/orbit';
 import { isPreview, workspaceKey } from '../preview/mode';
@@ -123,8 +125,14 @@ interface WorkbenchState {
   reviewRatios: Record<ReviewTab, number>;
   reviewSessionHidden: boolean;
   wsStatus: WSConnectionStatus;
+  wsReplaying: boolean;
+  wsWakeVerifying: boolean;
+  reconcilePendingCount: number;
+  headHubSeq: number;
   wsReconnectSeq: number;
   lastSeq: number;
+  stoppingTaskIds: Record<string, boolean>;
+  stoppingAttemptByTask: Record<string, string>;
   agentAuthSessionsById: Record<string, AgentAuthSessionView>;
   hubMigration: HubMigrationNotice | null;
   localMachineId: string;
@@ -154,6 +162,11 @@ interface WorkbenchState {
   setReviewRatio: (tab: ReviewTab, ratio: number) => void;
   setReviewSessionHidden: (hidden: boolean) => void;
   setWSStatus: (status: WSConnectionStatus) => void;
+  setWSReplaying: (replaying: boolean) => void;
+  setWSWakeVerifying: (verifying: boolean) => void;
+  adjustReconcilePending: (delta: number) => void;
+  recordHeadHubSeq: (seq: number) => void;
+  setTaskStopping: (taskId: string, stopping: boolean, targetAttemptId?: string | null) => void;
   bumpWSReconnectSeq: () => void;
   setLastSeq: (seq: number) => void;
   applyAgentAuthSession: (session: AgentAuthSessionView) => void;
@@ -173,7 +186,7 @@ interface WorkbenchState {
   markTasksSeen: (entries: ReadonlyArray<SeenTaskEntry>) => void;
   ingestRemoteSeenTasks: (entries: ReadonlyArray<SeenTaskEntry> | Readonly<Record<string, number>>) => void;
   reconcileConfirmedBootstrapSeen: (boot: Pick<BootstrapResponse, 'workspaceName' | 'setup' | 'seenTasks' | 'activeTasks' | 'openInboxItems'>) => Promise<void>;
-  flushPendingSeenSync: () => Promise<boolean>;
+  flushPendingSeenSync: (opts?: SeenFlushOptions) => Promise<boolean>;
   syncSeenTaskFromStorage: (taskId: string, watermark: number) => void;
   toggleAnnotationSelected: (taskId: string, annotationId: string, selected: boolean) => void;
   clearDeselectedAnnotations: (taskId: string) => void;
@@ -182,19 +195,19 @@ interface WorkbenchState {
 }
 
 let toastSeq = 0;
-let seenSyncTransport: ((entries: SeenSyncWireEntry[]) => Promise<Record<string, number>>) | undefined;
+let seenSyncTransport: ((entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number>>) | undefined;
 
 export function registerSeenSyncTransport(
-  fn: (entries: SeenSyncWireEntry[]) => Promise<Record<string, number>>,
+  fn: (entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number>>,
 ) {
   seenSyncTransport = fn;
 }
 
 const seenSyncClient = createSeenSyncClient({
   getStorage: getBrowserLocalStorage,
-  sendToHub: async (entries) => {
+  sendToHub: async (entries, flushOpts) => {
     if (!seenSyncTransport) throw new Error('seen sync transport not ready');
-    return seenSyncTransport(entries);
+    return seenSyncTransport(entries, flushOpts);
   },
   onChange: (nextSeen) => {
     useWorkbenchStore.setState({ seenTasks: nextSeen });
@@ -222,8 +235,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   reviewSessionHidden: false,
   wsStatus: 'connecting',
+  wsReplaying: false,
+  wsWakeVerifying: false,
+  reconcilePendingCount: 0,
+  headHubSeq: 0,
   wsReconnectSeq: 0,
   lastSeq: 0,
+  stoppingTaskIds: {},
+  stoppingAttemptByTask: {},
   agentAuthSessionsById: {},
   hubMigration: null,
   localMachineId: readLS('orbit.localMachineId', ''),
@@ -289,8 +308,45 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       void seenSyncClient.flushPending();
     }
   },
+  setWSReplaying: (wsReplaying) => set((s) => (s.wsReplaying === wsReplaying ? s : { wsReplaying })),
+  setWSWakeVerifying: (wsWakeVerifying) => set((s) => (s.wsWakeVerifying === wsWakeVerifying ? s : { wsWakeVerifying })),
+  adjustReconcilePending: (delta) =>
+    set((s) => {
+      const next = Math.max(0, s.reconcilePendingCount + delta);
+      return next === s.reconcilePendingCount ? s : { reconcilePendingCount: next };
+    }),
+  recordHeadHubSeq: (seq) => {
+    if (typeof seq !== 'number' || !Number.isFinite(seq) || seq < 0) return;
+    recordObservedHubSeq(seq);
+    set((s) => (seq > s.headHubSeq ? { headHubSeq: seq } : s));
+  },
+  setTaskStopping: (taskId, stopping, targetAttemptId) =>
+    set((s) => {
+      if (!taskId) return s;
+      const cur = Boolean(s.stoppingTaskIds[taskId]);
+      const pinned = s.stoppingAttemptByTask[taskId];
+      if (!stopping && targetAttemptId && pinned && pinned !== targetAttemptId) {
+        return s;
+      }
+      const nextAttempt = stopping ? (targetAttemptId ?? undefined) : undefined;
+      if (cur === stopping && pinned === nextAttempt) return s;
+      const next = { ...s.stoppingTaskIds };
+      const nextAttempts = { ...s.stoppingAttemptByTask };
+      if (stopping) {
+        next[taskId] = true;
+        if (targetAttemptId) nextAttempts[taskId] = targetAttemptId;
+        else delete nextAttempts[taskId];
+      } else {
+        delete next[taskId];
+        delete nextAttempts[taskId];
+      }
+      return { stoppingTaskIds: next, stoppingAttemptByTask: nextAttempts };
+    }),
   bumpWSReconnectSeq: () => set((s) => ({ wsReconnectSeq: s.wsReconnectSeq + 1 })),
-  setLastSeq: (lastSeq) => set({ lastSeq }),
+  setLastSeq: (lastSeq) => {
+    recordObservedHubSeq(lastSeq);
+    set({ lastSeq });
+  },
   applyAgentAuthSession: (session) =>
     set((s) => {
       if (!session.sessionId) return s;
@@ -397,7 +453,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set({ seenTasks: next });
     }
   },
-  flushPendingSeenSync: () => seenSyncClient.flushPending(),
+  flushPendingSeenSync: (opts) => seenSyncClient.flushPending(opts),
   syncSeenTaskFromStorage: (taskId, watermark) => {
     const next = seenSyncClient.ingestStorageObservation(taskId, watermark);
     if (next !== get().seenTasks) {
@@ -445,6 +501,19 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   window.addEventListener('online', () => {
     void useWorkbenchStore.getState().flushPendingSeenSync();
   });
+  if (!isPreview) {
+    const flushKeepalive = () => {
+      void useWorkbenchStore.getState().flushPendingSeenSync({ keepalive: true });
+    };
+    window.addEventListener('pagehide', flushKeepalive);
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          flushKeepalive();
+        }
+      });
+    }
+  }
   window.addEventListener('storage', (e: StorageEvent) => {
     if (e.key === workspaceKey('orbit.curfewCutoff')) {
       const curfewCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);

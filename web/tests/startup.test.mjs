@@ -90,7 +90,12 @@ test.each(['client', 'dev'])('renders the %s snapshot without trusting its curso
   expect(store.getState().localMachineId).toBe('mac-node');
   expect(sockets).toHaveLength(1);
   expect(sockets[0]).toContain('/ws/client?sinceSeq=42&ticket=short-lived');
-  expect(JSON.parse(localStorage.getItem(key))).toEqual(boot);
+  expect(JSON.parse(localStorage.getItem(key))).toMatchObject({
+    __orbitSnapshotV2: 1,
+    data: boot,
+    hubSeq: 42,
+    savedAt: expect.any(Number),
+  });
 });
 
 test('requires credentials to display a saved workspace and clears it on logout and unauthorized responses', async () => {

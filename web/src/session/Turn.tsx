@@ -1,5 +1,7 @@
 import { memo, useContext, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { isApprovalTerminal } from '../lib/approvalCache';
+import { isAttemptQueuedUndispatched, STAGE2_LABELS } from '../lib/commandReceipts';
 import {
   ArrowUpRight,
   ChevronRight,
@@ -192,8 +194,8 @@ function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; t
         verifiedSite: needsVerify ? true : undefined,
         verifiedAttemptId: needsVerify ? attempt.attemptId : undefined,
       }),
-    onSuccess: () => {
-      toast('已发起重试');
+    onSuccess: (res) => {
+      toast(res.dispatched === false ? 'Hub 已入账 · 等待送达 Runner…' : '已发起重试');
       void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     },
@@ -500,7 +502,7 @@ export const Turn = memo(function Turn({
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
 
   const approvals = tl.approvals
-    .filter((a) => a.attemptId === attempt.attemptId && a.state === 'pending')
+    .filter((a) => a.attemptId === attempt.attemptId && !isApprovalTerminal(a.state))
     .sort((a, b) => a.createdAt - b.createdAt);
   const deliveryIdx = attempt.outputDeliveryId
     ? tl.deliveries.findIndex((d) => d.deliveryId === attempt.outputDeliveryId)
@@ -1030,7 +1032,9 @@ export const Turn = memo(function Turn({
       {live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
         <div className="it running">
           <span className="spin" />
-          <span className="shim ell">{attemptStateLabel(attempt.state)}</span>
+          <span className="shim ell">
+            {isAttemptQueuedUndispatched(attempt) ? STAGE2_LABELS.queuedUndispatched : attemptStateLabel(attempt.state)}
+          </span>
         </div>
       )}
 

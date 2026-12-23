@@ -262,7 +262,10 @@ select.field {
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; z-index: 1; }
 .thead { height: 46px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 12px 0 18px; background: var(--filament) bottom / 100% 1px no-repeat; min-width: 0; }
 .thead .ttl { font-weight: 500; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.hact { flex: none; margin-left: auto; display: flex; align-items: center; gap: 2px; }
+.hact { flex: none; margin-left: auto; display: flex; align-items: center; gap: 2px; min-width: 0; }
+.sync-status-hint { display: inline-flex; align-items: center; font-size: 11px; line-height: 1; padding: 3px 7px; border-radius: 999px; border: 1px solid var(--hairline, rgba(255,255,255,.1)); color: var(--fg2, var(--muted)); background: transparent; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 148px; flex-shrink: 1; margin-right: 4px; }
+.sync-status-hint.is-snapshot { color: var(--warn, #b48a4e); border-color: color-mix(in srgb, var(--warn, #b48a4e) 35%, transparent); }
+.receipt-stage2 { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; margin-top: 4px; }
 .hb { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border-radius: 7px; color: var(--muted); font-size: 12px; white-space: nowrap; flex: none; }
 .hb:hover { background: var(--hover); color: var(--fg); }
 .hb.on { background: var(--hover2); color: var(--fg); }

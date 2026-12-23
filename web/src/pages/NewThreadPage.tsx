@@ -379,7 +379,7 @@ export function NewThreadPage({
 
       if (m === 'pa') {
         const taskId = cachedHebi8Task(qc)?.taskId ?? (await api.getHebi8Main()).task.taskId;
-        await api.followup(taskId, {
+        const res = await api.followup(taskId, {
           message: goal,
           mode: 'queue',
           machineId: selectedMachine?.machineId,
@@ -388,12 +388,17 @@ export function NewThreadPage({
           explicitFullPermission: req.explicitFullPermission,
           referencedTaskIds: refIds.length > 0 ? refIds : undefined,
         });
-        return { kind: 'pa' as const, id: taskId, pid: PA_PROJECT_ID };
+        return {
+          kind: 'pa' as const,
+          id: taskId,
+          pid: PA_PROJECT_ID,
+          dispatched: res?.pendingInput ? true : res?.dispatched,
+        };
       }
 
       if (m === 'chat') {
         const res = await api.createTask(SCRATCH_PROJECT_ID, req);
-        return { kind: 'task' as const, id: res.task.taskId, pid: SCRATCH_PROJECT_ID };
+        return { kind: 'task' as const, id: res.task.taskId, pid: SCRATCH_PROJECT_ID, dispatched: res.dispatched };
       }
 
       if (!pid) throw new Error('请选择项目');
@@ -411,7 +416,7 @@ export function NewThreadPage({
       }));
       if (srcs.length) req.sources = srcs;
       const res = await api.createTask(pid, req);
-      return { kind: 'task' as const, id: res.task.taskId, pid };
+      return { kind: 'task' as const, id: res.task.taskId, pid, dispatched: res.dispatched };
     },
     onSuccess: (r, _, submitted) => {
       if (composerDrafts.clearSubmitted('new-thread', submitted)) {
@@ -424,6 +429,9 @@ export function NewThreadPage({
       }
       setOpenMenu(null);
       setPermMode((cur) => nextModeOverrideAfterSend(cur));
+      if ('dispatched' in r && r.dispatched === false) {
+        toast('Hub 已入账 · 等待送达 Runner…');
+      }
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
       void qc.invalidateQueries({ queryKey: ['all-tasks'] });
       void qc.invalidateQueries({ queryKey: ['project-tasks', r.pid] });

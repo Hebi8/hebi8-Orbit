@@ -1,5 +1,6 @@
 import { isPreview, workspaceKey } from '../preview/mode';
 import { blobPath, cachedBlob, saveBlob } from './blobCache';
+import { parseHubSeqHeader, recordHttpHubSeq } from './freshness';
 import { isCurfewActive } from './orbit';
 import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
@@ -313,6 +314,8 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     credentials: init.credentials ?? 'omit', // Cookie-less auth discipline by default (RFC 6265 §8.5)
   });
 
+  const hubSeq = parseHubSeqHeader(resp.headers?.get?.('X-Orbit-Hub-Seq'));
+
   if (!resp.ok) {
     if (resp.status === 401) saveBootSnapshot(null);
     let message = `HTTP ${resp.status}`;
@@ -329,6 +332,10 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
       // ignore non-json error bodies
     }
     throw new ApiError(resp.status, code, message);
+  }
+
+  if (hubSeq !== null) {
+    recordHttpHubSeq(hubSeq, method);
   }
 
   return (await resp.json()) as T;
@@ -678,8 +685,8 @@ export const api = {
     return apiFetch<TaskBoardResponse>(`/api/tasks/${enc(taskId)}/board${q ? `?${q}` : ''}`);
   },
 
-  postBoardMessage(taskId: string, req: PostBoardMessageRequest): Promise<BoardMessage> {
-    return apiFetch<BoardMessage>(`/api/tasks/${enc(taskId)}/board/messages`, {
+  postBoardMessage(taskId: string, req: PostBoardMessageRequest): Promise<BoardMessage & { dispatched?: boolean }> {
+    return apiFetch<BoardMessage & { dispatched?: boolean }>(`/api/tasks/${enc(taskId)}/board/messages`, {
       method: 'POST',
       json: req,
       idempotencyKey: makeIdempotencyKey(),
@@ -1368,10 +1375,11 @@ export const api = {
     });
   },
 
-  markTasksSeen(req: MarkTasksSeenRequest): Promise<MarkTasksSeenResponse> {
+  markTasksSeen(req: MarkTasksSeenRequest, opts?: { keepalive?: boolean }): Promise<MarkTasksSeenResponse> {
     return apiFetch<MarkTasksSeenResponse>('/api/tasks/seen', {
       method: 'POST',
       json: req,
+      ...(opts?.keepalive ? { keepalive: true } : {}),
     });
   },
 
@@ -1495,7 +1503,9 @@ function base64UrlToBytes(raw: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-registerSeenSyncTransport((entries) => api.markTasksSeen({ entries }).then((r) => r.seenTasks ?? {}));
+registerSeenSyncTransport((entries, flushOpts) =>
+  api.markTasksSeen({ entries }, flushOpts).then((r) => r.seenTasks ?? {}),
+);
 
 export type { SessionRolloverConfig };
 

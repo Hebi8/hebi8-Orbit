@@ -3,6 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type {
+  ApprovalView,
   BootstrapResponse,
   ChildTaskView,
   Hebi8MainResponse,
@@ -10,7 +11,9 @@ import type {
   MachineView,
   ProjectView,
   TaskSummary,
+  TaskTimelineResponse,
 } from '../generated/protocol';
+import { approvalStateRank, mergeApprovalMonotonic } from '../lib/approvalCache';
 import { WorkspaceReady, prefetchHebi8, prefetchTimeline, useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import {
@@ -81,6 +84,46 @@ function removeArchivedTask(qc: QueryClient, task: TaskSummary) {
   };
 }
 
+function shouldSuppressWaitingApproval(
+  qc: QueryClient,
+  task: {
+    taskId: string;
+    state: TaskSummary['state'];
+    activeAttemptId?: string;
+    activeAttemptState?: TaskSummary['activeAttemptState'];
+  },
+  inboxItems?: readonly InboxItemView[],
+): boolean {
+  const byId = new Map<string, ApprovalView>();
+  const add = (a: ApprovalView) => {
+    const prev = byId.get(a.approvalId);
+    byId.set(a.approvalId, prev ? mergeApprovalMonotonic(prev, a) : a);
+  };
+  const tl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', task.taskId]);
+  for (const a of tl?.approvals ?? []) add(a);
+  for (const [, list] of qc.getQueriesData<ApprovalView[]>({ queryKey: ['approvals'] })) {
+    if (!Array.isArray(list)) continue;
+    for (const a of list) {
+      if (a.taskId === task.taskId) add(a);
+    }
+  }
+  const approvalInbox = (inboxItems ?? []).filter((it) => it.category === 'approval_pending');
+  if (approvalInbox.length > 0) {
+    return approvalInbox.every((it) => {
+      if (!it.refId) return false;
+      const matched = byId.get(it.refId);
+      return matched !== undefined && approvalStateRank(matched.state) >= 1;
+    });
+  }
+  if (task.state !== 'waiting_approval' && task.activeAttemptState !== 'waiting_approval') {
+    return false;
+  }
+  if (!task.activeAttemptId) return false;
+  const forCurrentAttempt = [...byId.values()].filter((a) => a.attemptId === task.activeAttemptId);
+  if (forCurrentAttempt.length === 0) return false;
+  return forCurrentAttempt.every((a) => approvalStateRank(a.state) >= 1);
+}
+
 function SidebarChildTree({
   parentTaskId,
   localChildren,
@@ -135,7 +178,13 @@ function SidebarChildTree({
   return (
     <div className="th-children" role="group" aria-label="子会话列表">
       {items.map((child) => {
-        const mark = childSessionMark(child, inboxByTask.get(child.taskId), seenTasks);
+        const childInbox = inboxByTask.get(child.taskId);
+        const suppress = shouldSuppressWaitingApproval(qc, child, childInbox);
+        const mark = childSessionMark(
+          suppress ? { ...child, suppressWaitingApproval: true } : child,
+          inboxByTask.get(child.taskId),
+          seenTasks,
+        );
         const hint = sessionMarkHint(mark);
         const isCurrent = activeTaskId === child.taskId || activeChildDrawerId === child.taskId;
         const mach = machines.find((m) => m.machineId === child.machineId);
@@ -622,8 +671,11 @@ export function Sidebar({
                 {open && threads.length > 0 && (
                   <div className="proj-threads">
                     {threads.slice(0, MAX_THREADS).map((t) => {
-                      const ownMark = sessionMark(t, inboxByTask.get(t.taskId), seenTasks);
-                      const aggregatedMark = rootSessionMark(t, allKnownTasks, inboxByTask, seenTasks);
+                      const taskInbox = inboxByTask.get(t.taskId);
+                      const suppress = shouldSuppressWaitingApproval(qc, t, taskInbox);
+                      const taskForMark = suppress ? { ...t, suppressWaitingApproval: true } : t;
+                      const ownMark = sessionMark(taskForMark, taskInbox, seenTasks);
+                      const aggregatedMark = rootSessionMark(taskForMark, allKnownTasks, inboxByTask, seenTasks);
                       const cs = childStatsFor(t);
                       const isParentOfViewingChild =
                         viewingParentId === t.taskId || (activeTaskId === t.taskId && !!activeChildDrawerId);

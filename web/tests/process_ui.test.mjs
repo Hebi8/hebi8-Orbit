@@ -21,7 +21,7 @@ test('failed tool has no red error callout when collapsed or expanded', async ()
 test('resolved approval notice renders nothing', () => {
   const host = document.createElement('div');
   const root = createRoot(host);
-  act(() => root.render(createElement(ApprovalNotice, { approval: { state: 'approved' } })));
+  act(() => root.render(createElement(ApprovalNotice, { approval: { state: 'consumed_allowed' } })));
   expect(host.innerHTML).toBe('');
   act(() => root.unmount());
 });

@@ -532,10 +532,10 @@ test('250ms WS coalescing covers task.blocked, bus, approval, delivery, replay a
     socket.frame({ type: 'hub.migrated', newHubUrl: 'https://orbit.example.ts.net', targetMachineId: 'aux-node', handoverId: 'change' });
   });
   await tick(300);
-  expect(read).toHaveBeenCalledTimes(4);
+  expect(read).toHaveBeenCalledTimes(5);
   await act(async () => socket.frame({ type: 'hub.migrated', newHubUrl: 'https://orbit.example.ts.net', targetMachineId: 'mac-node', handoverId: 'return' }));
   await tick(250);
-  expect(read).toHaveBeenCalledTimes(5);
+  expect(read).toHaveBeenCalledTimes(6);
 });
 
 test('offline query failures retain the last successful sample and drafts, rejects writes without later replay', async () => {

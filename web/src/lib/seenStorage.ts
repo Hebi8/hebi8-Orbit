@@ -381,6 +381,10 @@ export function extractBootstrapSeenEntries(boot: {
   return [...byId.entries()].map(([taskId, watermark]) => ({ taskId, watermark }));
 }
 
+export interface SeenFlushOptions {
+  keepalive?: boolean;
+}
+
 export interface SeenSyncClient {
   getSeenTasks(): Record<string, number>;
   markLocalSeen(entries: ReadonlyArray<SeenTaskEntry>, nowMs?: number): Record<string, number>;
@@ -395,7 +399,7 @@ export interface SeenSyncClient {
     },
     nowMs?: number,
   ): Promise<Record<string, number>>;
-  flushPending(): Promise<boolean>;
+  flushPending(opts?: SeenFlushOptions): Promise<boolean>;
 }
 
 function shallowEqualSeenMaps(a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean {
@@ -414,7 +418,7 @@ function shallowEqualSeenMaps(a: Readonly<Record<string, number>>, b: Readonly<R
  */
 export function createSeenSyncClient(opts: {
   getStorage: () => StorageLike | null | undefined;
-  sendToHub?: (entries: SeenSyncWireEntry[]) => Promise<Record<string, number>>;
+  sendToHub?: (entries: SeenSyncWireEntry[], flushOpts?: SeenFlushOptions) => Promise<Record<string, number>>;
   onChange?: (nextSeen: Record<string, number>) => void;
 }): SeenSyncClient {
   let baseSeenTasks: Record<string, number> = readSeenTasksFromStorage(opts.getStorage());
@@ -503,7 +507,7 @@ export function createSeenSyncClient(opts: {
     return commitMem(nextMem, stateChanged || pendingMem.size > 0);
   };
 
-  const runSingleFlushPass = async (): Promise<boolean> => {
+  const runSingleFlushPass = async (flushOpts?: SeenFlushOptions): Promise<boolean> => {
     const storage = opts.getStorage();
     hydratePendingFromStorage(storage);
     const batch: SeenSyncWireEntry[] = [];
@@ -520,7 +524,7 @@ export function createSeenSyncClient(opts: {
     const sentBatch = batch.slice(0, SEEN_TASKS_MAX);
     const hasMorePages = batch.length > sentBatch.length;
     try {
-      const remoteSeen = await opts.sendToHub!(sentBatch);
+      const remoteSeen = await opts.sendToHub!(sentBatch, flushOpts);
       const ackMap: Record<string, number> = {};
       let pendingChanged = false;
       for (const sent of sentBatch) {
@@ -552,9 +556,13 @@ export function createSeenSyncClient(opts: {
     }
   };
 
-  const startFlush = (hasNewPending: boolean): Promise<boolean> => {
+  const startFlush = (hasNewPending: boolean, flushOpts?: SeenFlushOptions): Promise<boolean> => {
     if (!opts.sendToHub) return Promise.resolve(false);
     if (inFlight) {
+      if (flushOpts?.keepalive) {
+        // On pagehide / visibilitychange(hidden), fire a best-effort keepalive pass immediately without blocking.
+        return runSingleFlushPass(flushOpts);
+      }
       if (hasNewPending) reflushRequested = true;
       else reflushOnSuccessOnly = true;
       return inFlight;
@@ -565,7 +573,7 @@ export function createSeenSyncClient(opts: {
       do {
         reflushRequested = false;
         reflushOnSuccessOnly = false;
-        ok = await runSingleFlushPass();
+        ok = await runSingleFlushPass(flushOpts);
       } while (reflushRequested || (ok && reflushOnSuccessOnly));
       return ok;
     };
@@ -576,7 +584,7 @@ export function createSeenSyncClient(opts: {
     return inFlight;
   };
 
-  const flushPending = async (): Promise<boolean> => startFlush(true);
+  const flushPending = async (flushOpts?: SeenFlushOptions): Promise<boolean> => startFlush(true, flushOpts);
 
   const markLocalSeen = (entries: ReadonlyArray<SeenTaskEntry>, nowMs?: number): Record<string, number> => {
     if (!entries || entries.length === 0) return visibleSeenTasks;
