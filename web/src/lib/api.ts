@@ -228,6 +228,32 @@ export function isDesktopShell(): boolean {
   }
 }
 
+export function getHubOrigin(): string {
+  if (typeof document !== 'undefined') {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]');
+    const val = meta?.content?.trim();
+    if (val) return val.replace(/\/+$/, '');
+  }
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
+/**
+ * Returns `'same-origin'` when served through the permanent `127.0.0.1` desktop loopback
+ * gateway so WKWebView sends the mandatory `__orbit_desktop_gw` HttpOnly SameSite=Strict cookie.
+ * Preserves cookie-less `'omit'` for direct-Hub browser access.
+ */
+export function apiCredentials(): RequestCredentials {
+  if (typeof document !== 'undefined') {
+    if (
+      document.querySelector('meta[name="orbit-hub-origin"]') ||
+      document.querySelector('meta[name="orbit-desktop-loopback"]')
+    ) {
+      return 'same-origin';
+    }
+  }
+  return 'omit';
+}
+
 export function openDesktopSetup(target?: { origin?: string; hostName?: string; discoveryId?: string }) {
   if (isPreview) return;
   const q = new URLSearchParams();
@@ -311,7 +337,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     method,
     body,
     headers,
-    credentials: init.credentials ?? 'omit', // Cookie-less auth discipline by default (RFC 6265 §8.5)
+    credentials: init.credentials ?? apiCredentials(), // 'same-origin' on desktop loopback gateway or explicit opt-in, 'omit' on direct Hub
   });
 
   const hubSeq = parseHubSeqHeader(resp.headers?.get?.('X-Orbit-Hub-Seq'));
@@ -379,7 +405,7 @@ async function readBlob(path: string, headers: Headers): Promise<Blob> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20_000);
   try {
-    const resp = await fetch(path, { headers, credentials: 'omit', signal: controller.signal });
+    const resp = await fetch(path, { headers, credentials: apiCredentials(), signal: controller.signal });
     if (!resp.ok) throw new ApiError(resp.status, '', `读取文件失败 (HTTP ${resp.status})`);
     return await resp.blob();
   } catch (error) {
@@ -1202,7 +1228,7 @@ export const api = {
     if (attemptId) q.set('attemptId', attemptId);
     const resp = await fetch(`/api/tasks/${enc(taskId)}/folder-file?${q.toString()}`, {
       headers,
-      credentials: 'omit',
+      credentials: apiCredentials(),
     });
     if (!resp.ok) {
       throw new ApiError(resp.status, '', `下载文件失败 (HTTP ${resp.status})`);
@@ -1267,7 +1293,7 @@ export const api = {
         method: 'POST',
         headers,
         body: JSON.stringify(req),
-        credentials: 'omit',
+        credentials: apiCredentials(),
       });
     } catch (e) {
       return {

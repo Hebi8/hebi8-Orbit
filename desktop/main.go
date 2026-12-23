@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/updater"
+	"github.com/Hebi8/hebi8-Orbit/web"
 	"github.com/egoist/mygo"
 )
 
@@ -81,8 +82,63 @@ func main() {
 		mu.Unlock()
 	}
 
+	// Dedicated loopback workbench gateway (separate listener/origin from setupOrigin).
+	distFS, dErr := web.DistFS()
+	if dErr != nil {
+		log.Printf("h8o-client: embedded web dist unavailable: %v", dErr)
+	}
+	gwCacheBase := expandHome(*configDir)
+	if gwCacheBase == "" {
+		gwCacheBase = defaultConfigDir()
+	}
+	gateway, err := NewLoopbackGateway(LoopbackGatewayOptions{
+		CacheDir:     filepath.Join(gwCacheBase, "cache"),
+		PortFile:     filepath.Join(gwCacheBase, "gateway-port"),
+		DistFS:       distFS,
+		GetSetupPort: runtimeMgr.DesktopHelperPort,
+	})
+	if err != nil {
+		log.Fatalf("h8o-client: start loopback gateway: %v", err)
+	}
+	defer gateway.Close()
+
 	// Loopback setup and desktop helper endpoints.
 	bridge := newDesktopBridge(*configDir, runtimeMgr, getHubURL)
+	bridge.workbenchOrigin = gateway.Origin()
+	setHubState = func(u, mode string) {
+		var latest ClientConfig
+		var hasLatest bool
+		if u != "" {
+			if loaded, lErr := LoadClientConfig(*configDir, *urlFlag); lErr == nil && sameOriginStrings(loaded.HubURL, u) {
+				latest = loaded
+				hasLatest = true
+			}
+		}
+		mu.Lock()
+		currentHubURL = u
+		currentMode = mode
+		tok := ""
+		isDevToken := false
+		if u != "" {
+			src := ClientConfig{}
+			if hasLatest {
+				src = latest
+			} else if sameOriginStrings(cfg.HubURL, u) {
+				src = cfg
+			}
+			if src.ClientToken != "" {
+				tok = src.ClientToken
+				isDevToken = false
+			} else if src.DevToken != "" {
+				tok = src.DevToken
+				isDevToken = true
+			}
+		}
+		gateway.SetTargetWithCred(u, tok, mode, isDevToken)
+		mu.Unlock()
+	}
+	bridge.gateway = gateway
+
 	setupOrigin, closeSetupSrv, err := startSetupServer(bridge, func() string {
 		mu.RLock()
 		defer mu.RUnlock()
@@ -94,7 +150,12 @@ func main() {
 	defer closeSetupSrv()
 
 	initialURL := setupOrigin + "/"
-	if !*forceSetup {
+	if *forceSetup {
+		// Initialize gateway target even when --setup forces initial navigation so reopen works.
+		if cfg.HubURL != "" {
+			setHubState(cfg.HubURL, cfg.Mode)
+		}
+	} else {
 		if cfg.HubURL == "" {
 			// Fresh machine: quickly check if an Orbit network already exists on Tailscale.
 			// If a remote Orbit Hub is found, open the setup screen so the user can join it directly
@@ -110,13 +171,14 @@ func main() {
 			if !hasRemote {
 				if hubURL, _, _, sErr := runtimeMgr.StartOrAttachLocal(context.Background(), *configDir); sErr == nil && hubURL != "" {
 					setHubState(hubURL, "local")
-					initialURL = runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, getHubURL(), "")
+					initialURL = gateway.BootURL("/")
 				} else if sErr != nil {
 					log.Printf("h8o-client: auto-start local hub unavailable (%v); showing setup screen", sErr)
 				}
 			}
 		} else if cfg.Mode == "remote" {
-			initialURL = runtimeMgr.BuildDesktopDirectURL(getHubURL(), "")
+			setHubState(cfg.HubURL, "remote")
+			initialURL = gateway.BootURL("/")
 			if cfg.RunLocalRunner {
 				go func() {
 					runtimeMgr.switchMu.Lock()
@@ -131,9 +193,13 @@ func main() {
 				// Always check local Hub & local Runner independently (even if Hub is already attached).
 				if hubURL, _, _, sErr := runtimeMgr.StartOrAttachLocal(context.Background(), *configDir); sErr == nil {
 					setHubState(hubURL, "local")
+				} else {
+					setHubState(cfg.HubURL, "local")
 				}
+			} else {
+				setHubState(cfg.HubURL, cfg.Mode)
 			}
-			initialURL = runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, getHubURL(), "")
+			initialURL = gateway.BootURL("/")
 		}
 	}
 
@@ -196,6 +262,9 @@ func main() {
 				_ = page.LoadURL(target)
 				return
 			}
+			if sameOriginStrings(e.URL, gateway.Origin()) {
+				return
+			}
 			if ShouldOpenExternally(e.URL, getHubURL(), setupOrigin) {
 				e.PreventDefault()
 				go func(target string) {
@@ -216,10 +285,11 @@ func main() {
 			return nil
 		})
 		page.OnDidFailLoad(func(loadErr *mygo.LoadError) {
-			// If the configured Hub is unreachable on startup, gracefully offer the setup screen.
-			if loadErr != nil && !strings.HasPrefix(page.URL(), setupOrigin) {
-				log.Printf("h8o-client: load failed (%v); falling back to setup screen", loadErr)
+			if shouldFallbackToSetupOnLoadFail(loadErr, page.URL(), setupOrigin, getHubURL()) {
+				log.Printf("h8o-client: load failed while unpaired (%v); falling back to setup screen", loadErr)
 				_ = page.LoadURL(setupOrigin + "/")
+			} else if loadErr != nil {
+				log.Printf("h8o-client: transient load error ignored while paired (%v)", loadErr)
 			}
 		})
 		w.OnClose(func(_ *mygo.CloseEvent) {
@@ -234,7 +304,7 @@ func main() {
 			log.Printf("h8o-client: CLI link: %v", err)
 		}
 		go watchMigrationFrames(watchCtx, *configDir)
-		mygo.App.SetMenu(buildAppMenu(*configDir, runtimeMgr, getHubURL, setupOrigin, func() *mygo.Window { return mainWin }, openMainWindow))
+		mygo.App.SetMenu(buildAppMenuWithGateway(*configDir, runtimeMgr, getHubURL, setupOrigin, gateway, func() *mygo.Window { return mainWin }, openMainWindow))
 		openMainWindow(initialURL)
 		// A local Runner persists hub.migrated in client.yaml. Follow that change
 		// while the WebView is open, preserving the current page fragment.
@@ -262,14 +332,13 @@ func main() {
 						}
 					}
 				})
-				openURL := runtimeMgr.BuildDesktopOpenURL(context.Background(), *configDir, updated.HubURL, fragment)
 				mygo.RunOnMain(func() {
 					if sameOriginStrings(updated.HubURL, getHubURL()) {
 						return
 					}
 					setHubState(updated.HubURL, updated.Mode)
 					if mainWin != nil {
-						_ = mainWin.Page().LoadURL(openURL)
+						_ = mainWin.Page().LoadURL(gateway.BootURL("/" + fragment))
 					}
 				})
 			}
@@ -281,7 +350,7 @@ func main() {
 				hub := getHubURL()
 				target := setupOrigin + "/"
 				if hub != "" {
-					target = runtimeMgr.BuildDesktopDirectURL(hub, "#/hebi8")
+					target = gateway.BootURL("/#/hebi8")
 				}
 				mygo.App.Focus()
 				openMainWindow(target)
@@ -295,7 +364,7 @@ func main() {
 		if !hasVisibleWindows {
 			hub := getHubURL()
 			if hub != "" {
-				openMainWindow(runtimeMgr.BuildDesktopDirectURL(hub, ""))
+				openMainWindow(gateway.BootURL("/"))
 			} else {
 				openMainWindow(setupOrigin + "/")
 			}
@@ -319,11 +388,35 @@ func openExternal(target string) error {
 	return mygo.Shell.OpenExternal(target)
 }
 
+// Only fall back to setupOrigin when genuinely unpaired. Transient network/sleep
+// errors or cancelled subframe loads while paired must never kick the user out of the workbench.
+func shouldFallbackToSetupOnLoadFail(loadErr *mygo.LoadError, pageURL, setupOrigin, hubURL string) bool {
+	if loadErr == nil {
+		return false
+	}
+	if strings.TrimSpace(hubURL) != "" {
+		return false
+	}
+	return setupOrigin != "" && !strings.HasPrefix(pageURL, setupOrigin)
+}
+
 func buildAppMenu(
 	configDir string,
 	runtimeMgr *RuntimeManager,
 	getHubURL func() string,
 	setupOrigin string,
+	getWin func() *mygo.Window,
+	openWin func(string),
+) *mygo.Menu {
+	return buildAppMenuWithGateway(configDir, runtimeMgr, getHubURL, setupOrigin, nil, getWin, openWin)
+}
+
+func buildAppMenuWithGateway(
+	configDir string,
+	runtimeMgr *RuntimeManager,
+	getHubURL func() string,
+	setupOrigin string,
+	gateway *LoopbackGateway,
 	getWin func() *mygo.Window,
 	openWin func(string),
 ) *mygo.Menu {
@@ -337,11 +430,16 @@ func buildAppMenu(
 		if w := getWin(); w != nil {
 			page = w.Page()
 		}
-		if page != nil && sameOriginStrings(page.URL(), hub) {
+		sameActive := page != nil && (sameOriginStrings(page.URL(), hub) || (gateway != nil && sameOriginStrings(page.URL(), gateway.Origin())))
+		if sameActive {
 			// Keep the React tree (including a queued desktop update) alive across menu routes.
 			openWin("")
 			fragment, _ := json.Marshal(hash)
 			_, _ = page.Eval("window.location.hash = " + string(fragment))
+			return
+		}
+		if gateway != nil {
+			openWin(gateway.BootURL("/" + hash))
 			return
 		}
 		openWin(runtimeMgr.BuildDesktopDirectURL(hub, hash))
@@ -615,7 +713,12 @@ func startSetupServer(
 			return
 		}
 		onSaved(prof.HubURL, prof.Mode)
-		openURL := runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, prof.HubURL, "")
+		openURL := ""
+		if bridge.gateway != nil {
+			openURL = bridge.gateway.BootURL("/")
+		} else {
+			openURL = runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, prof.HubURL, "")
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"networkId": prof.ID,
 			"hubUrl":    prof.HubURL,
@@ -674,7 +777,12 @@ func startSetupServer(
 			return
 		}
 		onSaved(hubURL, "local")
-		openURL := runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, hubURL, "")
+		openURL := ""
+		if bridge.gateway != nil {
+			openURL = bridge.gateway.BootURL("/")
+		} else {
+			openURL = runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, hubURL, "")
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"hubUrl":    hubURL,
 			"openUrl":   openURL,
@@ -703,7 +811,12 @@ func startSetupServer(
 			return
 		}
 		onSaved(res.HubURL, "remote")
-		openURL := runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, res.HubURL, "")
+		openURL := ""
+		if bridge.gateway != nil {
+			openURL = bridge.gateway.BootURL("/")
+		} else {
+			openURL = runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, res.HubURL, "")
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"hubUrl":          res.HubURL,
 			"openUrl":         openURL,
@@ -733,7 +846,12 @@ func startSetupServer(
 			return
 		}
 		onSaved(res.HubURL, "remote")
-		openURL := runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, res.HubURL, "")
+		openURL := ""
+		if bridge.gateway != nil {
+			openURL = bridge.gateway.BootURL("/")
+		} else {
+			openURL = runtimeMgr.BuildDesktopOpenURL(r.Context(), configDir, res.HubURL, "")
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"hubUrl": res.HubURL, "openUrl": openURL})
 	})
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { apiCredentials } from '../lib/api';
 import { isPreview } from '../preview/mode';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -34,7 +35,7 @@ export function useHubLatency(enabled: boolean) {
       const timeout = window.setTimeout(() => request.abort(), 5000);
       let rtt: number | null = null;
       try {
-        const res = await fetch('/api/health', { cache: 'no-store', credentials: 'omit', signal: request.signal });
+        const res = await fetch('/api/health', { cache: 'no-store', credentials: apiCredentials(), signal: request.signal });
         if (res.ok) rtt = Math.max(1, Math.round(performance.now() - start));
       } catch {
         // Timeouts and transport errors count as failed probes.

@@ -15,7 +15,7 @@ import type {
 } from '../generated/protocol';
 import { approvalStateRank, mergeApprovalMonotonic } from '../lib/approvalCache';
 import { WorkspaceReady, prefetchHebi8, prefetchTimeline, useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
-import { api, errMsg } from '../lib/api';
+import { api, errMsg, isDesktopShell } from '../lib/api';
 import {
   SCRATCH_PROJECT_ID,
   childSessionMark,
@@ -371,6 +371,7 @@ function WorkspaceFooterButton({
   const hubMachine = machines.find((m) => m.transportMode === 'local_ws');
   const isLoopbackHost =
     typeof window !== 'undefined' &&
+    !isDesktopShell() &&
     (window.location.hostname === '127.0.0.1' ||
       window.location.hostname === 'localhost' ||
       window.location.hostname === '::1');

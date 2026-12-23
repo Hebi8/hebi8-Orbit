@@ -3,6 +3,27 @@ export const SEEN_PENDING_KEY_PREFIX = 'orbit.seen.pending.v1.';
 export const SEEN_UPGRADE_MIGRATED_KEY_PREFIX = 'orbit.seen.migrated.v3c.';
 export const SEEN_TASKS_MAX = 2000;
 
+function getDesktopHubStorageScope(): string {
+  if (typeof document === 'undefined') return '';
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]');
+  const raw = meta?.content?.trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return `hub.${encodeURIComponent(u.origin.toLowerCase())}.`;
+  } catch {
+    return `hub.${encodeURIComponent(raw.toLowerCase())}.`;
+  }
+}
+
+function seenTaskPrefix(): string {
+  return `${getDesktopHubStorageScope()}${SEEN_TASK_KEY_PREFIX}`;
+}
+
+function pendingSeenTaskPrefix(): string {
+  return `${getDesktopHubStorageScope()}${SEEN_PENDING_KEY_PREFIX}`;
+}
+
 export interface StorageLike {
   readonly length: number;
   key(index: number): string | null;
@@ -29,27 +50,29 @@ export interface SeenTaskRecord {
 }
 
 export function seenTaskStorageKey(taskId: string): string {
-  return `${SEEN_TASK_KEY_PREFIX}${taskId}`;
+  return `${seenTaskPrefix()}${taskId}`;
 }
 
 export function pendingSeenTaskStorageKey(taskId: string): string {
-  return `${SEEN_PENDING_KEY_PREFIX}${taskId}`;
+  return `${pendingSeenTaskPrefix()}${taskId}`;
 }
 
 export function upgradeSeenMigratedStorageKey(workspaceScope = 'default'): string {
   const clean = workspaceScope.trim() || 'default';
-  return `${SEEN_UPGRADE_MIGRATED_KEY_PREFIX}${clean}`;
+  return `${getDesktopHubStorageScope()}${SEEN_UPGRADE_MIGRATED_KEY_PREFIX}${clean}`;
 }
 
 export function parseSeenTaskKey(key: string | null | undefined): string | null {
-  if (!key || !key.startsWith(SEEN_TASK_KEY_PREFIX)) return null;
-  const taskId = key.slice(SEEN_TASK_KEY_PREFIX.length).trim();
+  const prefix = seenTaskPrefix();
+  if (!key || !key.startsWith(prefix)) return null;
+  const taskId = key.slice(prefix.length).trim();
   return taskId || null;
 }
 
 export function parsePendingSeenTaskKey(key: string | null | undefined): string | null {
-  if (!key || !key.startsWith(SEEN_PENDING_KEY_PREFIX)) return null;
-  const taskId = key.slice(SEEN_PENDING_KEY_PREFIX.length).trim();
+  const prefix = pendingSeenTaskPrefix();
+  if (!key || !key.startsWith(prefix)) return null;
+  const taskId = key.slice(prefix.length).trim();
   return taskId || null;
 }
 
