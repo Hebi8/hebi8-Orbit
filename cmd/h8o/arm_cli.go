@@ -55,6 +55,9 @@ func doArmJSON(ctx context.Context, client *http.Client, auth meshCLIAuth, metho
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
+		req.Header.Set("X-Orbit-Request", "1")
+	}
 	setArmAuthHeader(req, auth)
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)

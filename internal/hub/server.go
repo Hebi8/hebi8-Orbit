@@ -515,6 +515,7 @@ func (s *Server) buildRouter() http.Handler {
 	r.Get("/arm", s.handleArmPage)
 	r.Get("/arm/{requestId}", s.handleArmPage)
 	r.Get("/api/v1/arm/status", s.handleArmStatus)
+	r.Post("/api/v1/arm/setup-link", s.handleCreateArmSetupLink)
 	r.Post("/api/v1/arm/requests", s.handleCreateArmRequest)
 	r.Get("/api/v1/arm/requests/{requestId}", s.handleGetArmRequest)
 	r.Post("/api/v1/arm/requests/{requestId}/reject", s.handleRejectArmRequest)

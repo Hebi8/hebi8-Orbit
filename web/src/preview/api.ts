@@ -698,6 +698,34 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         pendingRequests: previewPendingArm.filter((r) => r.state === 'pending'),
       });
     },
+    async createArmSetupLink() {
+      return {
+        setupUrl: `http://localhost/arm?setup=preview-${++nextId}`,
+        expiresAt: Date.now() + 10 * 60_000,
+      };
+    },
+    async createArmRequest(req) {
+      const m = req.machineId ? boot.machines.find((item) => item.machineId === req.machineId) : undefined;
+      const requestId = `arm_preview_${++nextId}`;
+      const expiresAt = Date.now() + 90_000;
+      previewPendingArm.push({
+        requestId,
+        machineId: req.machineId || '',
+        machineName: m?.displayAlias || m?.displayName || req.machineId || '',
+        state: 'pending',
+        expiresAt,
+        passkeyEnrolled: previewPasskeyEnrolled,
+        rpId: 'localhost',
+      });
+      return {
+        requestId,
+        pollToken: `poll_preview_${nextId}`,
+        machineId: req.machineId || '',
+        machineName: m?.displayAlias || m?.displayName || req.machineId || '',
+        approveUrl: `http://localhost/arm/${requestId}`,
+        expiresAt,
+      };
+    },
     async requestArmChallenge(req) {
       return {
         challenge: 'preview-challenge',

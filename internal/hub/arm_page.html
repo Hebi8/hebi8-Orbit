@@ -177,7 +177,7 @@
   };
 
   const parts = location.pathname.split('/').filter(Boolean);
-  const requestId = parts.length >= 2 && parts[0] === 'arm' ? decodeURIComponent(parts[1]) : '';
+  const requestId = (parts.length >= 2 && parts[0] === 'arm' ? decodeURIComponent(parts[1]) : '') || new URLSearchParams(location.search).get('req') || '';
   const setupToken = new URLSearchParams(location.search).get('setup') || '';
 
   const showEnroll = (prefill) => {

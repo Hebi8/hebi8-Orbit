@@ -250,14 +250,79 @@ func validateWebAuthnOrigin(rawOrigin string) (normOrigin, rpID string, isHTTPS 
 	return "", "", false, "ERR_WEBAUTHN_DOMAIN_REQUIRED", "WebAuthn Passkey requires an HTTPS domain (e.g. Tailscale Serve *.ts.net) or localhost"
 }
 
+func webAuthnUsableApproveURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	if _, _, _, cErr := protocol.WebAuthnCompatibleOrigin(u.Scheme + "://" + u.Host); cErr != nil {
+		return ""
+	}
+	return trimmed
+}
+
+func (s *Server) resolveArmWebOrigin(r *http.Request, cred *store.PasskeyCredential) (normOrigin, rpID string, isHTTPS bool, err error) {
+	if cred != nil && normalizeOrigin(cred.Origin) != "" {
+		if n, rp, https, cErr := protocol.WebAuthnCompatibleOrigin(cred.Origin); cErr == nil {
+			return n, rp, https, nil
+		}
+	}
+	hdrOrigin := ""
+	if r != nil {
+		hdrOrigin = strings.TrimSpace(r.Header.Get("Origin"))
+	}
+	if hdrOrigin != "" && !s.isAllowedOrigin(hdrOrigin, r) {
+		return "", "", false, errors.New("origin does not match configured hub origin")
+	}
+	if hdrOrigin != "" && !isLoopbackOrigin(hdrOrigin) {
+		return protocol.WebAuthnCompatibleOrigin(hdrOrigin)
+	}
+	eff := normalizeOrigin(s.effectiveHubOrigin())
+	if eff != "" && !isLoopbackOrigin(eff) {
+		if n, rp, https, cErr := protocol.WebAuthnCompatibleOrigin(eff); cErr == nil {
+			return n, rp, https, nil
+		}
+	}
+	if r != nil {
+		if host := strings.TrimSpace(r.Host); host != "" {
+			scheme := "http"
+			if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+				scheme = "https"
+			}
+			cand := normalizeOrigin(scheme + "://" + host)
+			if cand != "" && ((!isLoopbackOrigin(cand) && s.isAllowedOrigin(cand, r)) || (isLoopbackOrigin(cand) && isLoopbackAddr(r.RemoteAddr))) {
+				if n, rp, https, cErr := protocol.WebAuthnCompatibleOrigin(cand); cErr == nil {
+					return n, rp, https, nil
+				}
+			}
+		}
+	}
+	if hdrOrigin != "" {
+		if n, rp, https, cErr := protocol.WebAuthnCompatibleOrigin(hdrOrigin); cErr == nil {
+			return n, rp, https, nil
+		}
+	}
+	if eff != "" && (!isLoopbackOrigin(eff) || r == nil || isLoopbackAddr(r.RemoteAddr)) {
+		if n, rp, https, cErr := protocol.WebAuthnCompatibleOrigin(eff); cErr == nil {
+			return n, rp, https, nil
+		}
+	}
+	return "", "", false, errors.New("WebAuthn Passkey requires an HTTPS domain (e.g. Tailscale Serve *.ts.net) or localhost")
+}
+
 func (s *Server) requestOriginForArm(r *http.Request) string {
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		return normalizeOrigin(origin)
 	}
-	if eff := normalizeOrigin(s.effectiveHubOrigin()); eff != "" {
-		if _, _, _, code, _ := validateWebAuthnOrigin(eff); code == "" {
-			return eff
-		}
+	if norm, _, _, err := s.resolveArmWebOrigin(r, nil); err == nil && norm != "" {
+		return norm
+	}
+	if eff := normalizeOrigin(s.effectiveHubOrigin()); eff != "" && !isLoopbackOrigin(eff) {
+		return eff
 	}
 	scheme := "http"
 	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
@@ -291,11 +356,11 @@ func (s *Server) authenticateArmCaller(r *http.Request) (meshCaller, int, string
 		if origin != "" && !s.isAllowedOrigin(origin, r) {
 			return meshCaller{}, http.StatusForbidden, "ERR_ORIGIN_FORBIDDEN", "origin does not match configured hub origin"
 		}
-		actor, kind, clientMachineID, _, ok := s.authenticate(r)
+		actor, _, clientMachineID, _, ok := s.authenticate(r)
 		if !ok {
 			return meshCaller{}, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required"
 		}
-		if isWriteMethod(r.Method) && kind != authClientToken && r.Header.Get("X-Orbit-Request") != "1" {
+		if isWriteMethod(r.Method) && r.Header.Get("X-Orbit-Request") != "1" {
 			return meshCaller{}, http.StatusForbidden, "ERR_MISSING_REQUEST_HEADER", "write requests require X-Orbit-Request: 1 header"
 		}
 		return meshCaller{
@@ -305,7 +370,11 @@ func (s *Server) authenticateArmCaller(r *http.Request) (meshCaller, int, string
 			isRunner:  false,
 		}, http.StatusOK, "", ""
 	}
-	return s.authenticateMeshCaller(r)
+	caller, st, code, msg := s.authenticateMeshCaller(r)
+	if st == http.StatusOK && isWriteMethod(r.Method) && r.Header.Get("X-Orbit-Request") != "1" {
+		return meshCaller{}, http.StatusForbidden, "ERR_MISSING_REQUEST_HEADER", "write requests require X-Orbit-Request: 1 header"
+	}
+	return caller, st, code, msg
 }
 
 func (s *Server) requireArmFullHuman(r *http.Request) (bool, int, string, string) {
@@ -315,11 +384,11 @@ func (s *Server) requireArmFullHuman(r *http.Request) (bool, int, string, string
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !s.isAllowedOrigin(origin, r) {
 		return false, http.StatusForbidden, "ERR_ORIGIN_FORBIDDEN", "origin does not match configured hub origin"
 	}
-	_, kind, clientMachineID, _, ok := s.authenticate(r)
+	_, _, clientMachineID, _, ok := s.authenticate(r)
 	if !ok {
 		return false, http.StatusUnauthorized, "ERR_UNAUTHORIZED", "authentication required"
 	}
-	if isWriteMethod(r.Method) && kind != authClientToken && r.Header.Get("X-Orbit-Request") != "1" {
+	if isWriteMethod(r.Method) && r.Header.Get("X-Orbit-Request") != "1" {
 		return false, http.StatusForbidden, "ERR_MISSING_REQUEST_HEADER", "write requests require X-Orbit-Request: 1 header"
 	}
 	if clientMachineID != "" {
@@ -456,9 +525,11 @@ func (s *Server) handleArmStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if cred != nil {
 		resp.RPID = cred.RPID
-	} else if _, rpID, _, c, _ := validateWebAuthnOrigin(s.requestOriginForArm(r)); c == "" {
+		resp.Origin = normalizeOrigin(cred.Origin)
+	} else if _, rpID, _, err := s.resolveArmWebOrigin(r, nil); err == nil {
 		resp.RPID = rpID
 	}
+	approveBase, _, _, _ := s.resolveArmWebOrigin(r, cred)
 
 	callerRole := protocol.MachineRoleFull
 	if caller.machineID != "" {
@@ -494,6 +565,12 @@ func (s *Server) handleArmStatus(w http.ResponseWriter, r *http.Request) {
 		if entry.state != "pending" {
 			continue
 		}
+		approveURL := ""
+		if approveBase != "" {
+			approveURL = approveBase + "/arm/" + url.PathEscape(entry.requestID)
+		} else {
+			approveURL = webAuthnUsableApproveURL(entry.approveURL)
+		}
 		resp.PendingRequests = append(resp.PendingRequests, protocol.ArmRequestView{
 			RequestID:       entry.requestID,
 			MachineID:       entry.machineID,
@@ -502,6 +579,7 @@ func (s *Server) handleArmStatus(w http.ResponseWriter, r *http.Request) {
 			ExpiresAt:       entry.expiresAt.UnixMilli(),
 			PasskeyEnrolled: cred != nil,
 			RPID:            resp.RPID,
+			ApproveURL:      approveURL,
 		})
 	}
 	s.armBroker.mu.Unlock()
@@ -569,23 +647,13 @@ func (s *Server) handleCreateArmRequest(w http.ResponseWriter, r *http.Request) 
 		ttlSeconds = int(DefaultMeshArmHardTTL / time.Second)
 	}
 
-	approveBase := ""
-	if cred, cErr := s.store.GetPasskeyCredential(r.Context()); cErr == nil && cred != nil {
-		approveBase = normalizeOrigin(cred.Origin)
-	}
+	cred, _ := s.store.GetPasskeyCredential(r.Context())
+	approveBase, _, _, _ := s.resolveArmWebOrigin(r, cred)
 	if approveBase == "" {
-		for _, candidate := range []string{s.effectiveHubOrigin(), s.requestOriginForArm(r)} {
-			if norm, _, _, cErr := protocol.WebAuthnCompatibleOrigin(candidate); cErr == nil && norm != "" {
-				approveBase = norm
-				break
-			}
-		}
+		approveBase = strings.TrimRight(strings.TrimSpace(s.requestOriginForArm(r)), "/")
 	}
 	if approveBase == "" {
 		approveBase = strings.TrimRight(strings.TrimSpace(s.effectiveHubOrigin()), "/")
-		if approveBase == "" {
-			approveBase = s.requestOriginForArm(r)
-		}
 	}
 
 	s.armBroker.mu.Lock()
@@ -702,6 +770,16 @@ func (s *Server) handleGetArmRequest(w http.ResponseWriter, r *http.Request) {
 	if cred != nil {
 		rpID = cred.RPID
 	}
+	approveURL := ""
+	if approveBase, _, _, err := s.resolveArmWebOrigin(r, cred); err == nil && approveBase != "" {
+		approveURL = approveBase + "/arm/" + url.PathEscape(reqID)
+	} else {
+		s.armBroker.mu.Lock()
+		if cur, exists := s.armBroker.requests[reqID]; exists {
+			approveURL = webAuthnUsableApproveURL(cur.approveURL)
+		}
+		s.armBroker.mu.Unlock()
+	}
 	writeJSON(w, http.StatusOK, protocol.ArmRequestView{
 		RequestID:       reqID,
 		MachineID:       machineID,
@@ -710,6 +788,7 @@ func (s *Server) handleGetArmRequest(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:       exp.UnixMilli(),
 		PasskeyEnrolled: cred != nil,
 		RPID:            rpID,
+		ApproveURL:      approveURL,
 	})
 }
 
@@ -1240,3 +1319,40 @@ func (s *Server) handleArmDisarm(w http.ResponseWriter, r *http.Request) {
 		Disarmed:  disarmed,
 	})
 }
+
+func (s *Server) handleCreateArmSetupLink(w http.ResponseWriter, r *http.Request) {
+	ok, st, code, msg := s.requireArmFullHuman(r)
+	if !ok {
+		writeAPIError(w, st, code, msg)
+		return
+	}
+	cred, err := s.store.GetPasskeyCredential(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_PASSKEY_READ", err.Error())
+		return
+	}
+	if cred != nil {
+		writeAPIError(w, http.StatusConflict, "ERR_PASSKEY_ALREADY_ENROLLED", "passkey is already enrolled; use h8o-hub passkey-setup --replace to rotate")
+		return
+	}
+
+	normOrigin, _, _, err := s.resolveArmWebOrigin(r, nil)
+	if err != nil || normOrigin == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_WEBAUTHN_DOMAIN_REQUIRED", "WebAuthn Passkey requires an HTTPS domain (e.g. Tailscale Serve *.ts.net) or localhost, not a raw IP address")
+		return
+	}
+
+	tok := armRandomToken(32)
+	tokHash := armDigest(tok)
+	expiresAt := s.armBroker.now().Add(10 * time.Minute).UnixMilli()
+	if err := s.store.CreatePasskeySetupToken(r.Context(), tokHash, false, expiresAt); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_PASSKEY_SETUP", err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, protocol.ArmSetupLinkResponse{
+		SetupURL:  normOrigin + "/arm?setup=" + url.QueryEscape(tok),
+		ExpiresAt: expiresAt,
+	})
+}
+

@@ -116,7 +116,12 @@ function refreshShell(cache, previous, openingClientId) {
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(SHELL_CACHE).then(async (cache) => {
     if (!await cache.match('/')) await refreshShell(cache);
+    await self.skipWaiting?.();
   }));
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients?.claim?.() ?? Promise.resolve());
 });
 
 async function serve(request, asset, openingClientId) {
@@ -138,7 +143,7 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin || isPreviewURL(url) ||
-      /^\/(api|ws|git)(\/|$)/.test(url.pathname) || url.pathname === '/sw.js') return;
+      /^\/(api|ws|git|arm)(\/|$)/.test(url.pathname) || url.pathname === '/sw.js') return;
   const asset = url.pathname.startsWith('/assets/');
   if (!asset && request.mode !== 'navigate' && url.pathname !== '/' && url.pathname !== '/index.html') return;
 

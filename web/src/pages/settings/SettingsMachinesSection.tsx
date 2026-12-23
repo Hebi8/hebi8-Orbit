@@ -14,7 +14,7 @@ import { WorkbenchIcon } from '../../components/WorkbenchIcon';
 import type { ArmStatusResponse, HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { AgentList, agentDisplayName } from '../../components/AgentList';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
-import { api, errMsg } from '../../lib/api';
+import { api, errMsg, isDesktopShell } from '../../lib/api';
 import { cleanMachineName } from '../../lib/format';
 import { useImeGuard } from '../../lib/ime';
 import { navigate, paths } from '../../lib/router';
@@ -22,12 +22,54 @@ import { resolveMachineLatency } from '../../lib/v41';
 import { toast, useResting } from '../../store/useWorkbenchStore';
 import { HubHostRow } from './HubHostRow';
 
+function openSystemBrowserBlank(url: string) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function isBareIPv4OrIPv6Host(hostname: string): boolean {
   const h = hostname.trim().replace(/^\[|\]$/g, '');
   if (!h) return false;
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
   if (h.includes(':')) return true;
   return false;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+function isUsableWebAuthnUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return (
+      (u.protocol === 'https:' && !isBareIPv4OrIPv6Host(u.hostname)) ||
+      ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname === 'localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function canonicalizeLoopbackOrigin(origin: string): string {
+  try {
+    const u = new URL(origin);
+    if (u.hostname === '127.0.0.1' || u.hostname === '::1' || u.hostname === '[::1]') {
+      u.hostname = 'localhost';
+      return u.origin;
+    }
+    return u.origin;
+  } catch {
+    return origin;
+  }
 }
 
 function formatArmRemaining(expiresAt?: number, nowMs: number = Date.now()): string {
@@ -82,10 +124,13 @@ export function SettingsMachinesSection({
   const ime = useImeGuard();
   const isPreview = isPreviewSearch();
 
+  const desktopShell = isDesktopShell();
   const webAuthnAvailable =
     typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined';
-  const hostnameIsRawIP =
-    typeof window !== 'undefined' && isBareIPv4OrIPv6Host(window.location.hostname || '');
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname || '' : '';
+  const hostnameIsRawIP = isBareIPv4OrIPv6Host(currentHostname);
+  const hostnameIsLoopback = isLoopbackHost(currentHostname);
+  const hostnameIsNonLoopbackIP = hostnameIsRawIP && !hostnameIsLoopback;
 
   const loadArmStatus = useCallback(async () => {
     try {
@@ -151,6 +196,12 @@ export function SettingsMachinesSection({
   const handleEnrollPasskey = async () => {
     setArmBusy('enroll');
     try {
+      if (!isPreview && isDesktopShell()) {
+        const { setupUrl } = await api.createArmSetupLink();
+        openSystemBrowserBlank(setupUrl);
+        toast('已在系统浏览器打开 Passkey 绑定页，验证后自动同步');
+        return;
+      }
       await api.beginPasskeyCeremony({ purpose: 'register' });
       await loadArmStatus();
       onRefreshAll();
@@ -165,6 +216,30 @@ export function SettingsMachinesSection({
   const handleApproveArm = async (machineId: string, requestId?: string) => {
     setArmBusy(requestId || machineId);
     try {
+      if (!isPreview && desktopShell) {
+        if (requestId) {
+          const pending = armStatus?.pendingRequests?.find((r) => r.requestId === requestId);
+          const candidateUrl = isUsableWebAuthnUrl(pending?.approveUrl)
+            ? pending!.approveUrl!
+            : armStatus?.origin
+              ? `${armStatus.origin}/arm/${encodeURIComponent(requestId)}`
+              : !hostnameIsNonLoopbackIP
+                ? `${canonicalizeLoopbackOrigin(window.location.origin)}/arm/${encodeURIComponent(requestId)}`
+                : '';
+          if (!isUsableWebAuthnUrl(candidateUrl)) {
+            toast('WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持局域网裸 IP', 'err');
+            return;
+          }
+          openSystemBrowserBlank(candidateUrl);
+          toast('已在系统浏览器打开 Passkey 提权确认页');
+          return;
+        }
+        const created = await api.createArmRequest({ machineId });
+        openSystemBrowserBlank(created.approveUrl);
+        await loadArmStatus();
+        toast('已在系统浏览器打开 Passkey 提权确认页');
+        return;
+      }
       await api.beginPasskeyCeremony({ purpose: 'arm', machineId, requestId });
       await loadArmStatus();
       onRefreshAll();
@@ -314,13 +389,23 @@ export function SettingsMachinesSection({
               <button
                 type="button"
                 className="btn ghost sm"
-                disabled={armBusy === 'enroll' || !webAuthnAvailable || hostnameIsRawIP}
+                disabled={
+                  armBusy === 'enroll' ||
+                  (!desktopShell && (!webAuthnAvailable || hostnameIsRawIP)) ||
+                  (desktopShell && hostnameIsNonLoopbackIP)
+                }
                 title={
-                  hostnameIsRawIP
-                    ? 'WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持裸 IP'
-                    : !webAuthnAvailable
-                      ? '当前浏览器不支持 WebAuthn Passkey'
-                      : '注册用于临时跨机提权的 Passkey'
+                  desktopShell
+                    ? hostnameIsNonLoopbackIP
+                      ? 'WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持局域网裸 IP'
+                      : '在系统浏览器打开 Passkey 绑定页'
+                    : hostnameIsRawIP
+                      ? hostnameIsLoopback
+                        ? 'WebAuthn Passkey 不支持 127.0.0.1，请改用 localhost 或 HTTPS 域名访问，或在桌面端点击跳转系统浏览器'
+                        : 'WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持裸 IP'
+                      : !webAuthnAvailable
+                        ? '当前浏览器不支持 WebAuthn Passkey'
+                        : '注册用于临时跨机提权的 Passkey'
                 }
                 onClick={() => void handleEnrollPasskey()}
               >
@@ -447,7 +532,10 @@ export function SettingsMachinesSection({
                             <button
                               type="button"
                               className="btn ghost sm"
-                              disabled={armBusy === pendingReq.requestId}
+                              disabled={
+                                armBusy === pendingReq.requestId ||
+                                (desktopShell && hostnameIsNonLoopbackIP && !armStatus?.origin && !isUsableWebAuthnUrl(pendingReq.approveUrl))
+                              }
                               onClick={() => void handleApproveArm(m.machineId, pendingReq.requestId)}
                             >
                               Passkey 批准
@@ -479,7 +567,10 @@ export function SettingsMachinesSection({
                           <button
                             type="button"
                             className="btn ghost sm"
-                            disabled={armBusy === m.machineId}
+                            disabled={
+                              armBusy === m.machineId ||
+                              (desktopShell && hostnameIsNonLoopbackIP && !armStatus?.origin)
+                            }
                             onClick={() => void handleApproveArm(m.machineId)}
                           >
                             Passkey 提权

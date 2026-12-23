@@ -436,6 +436,9 @@ func ShouldOpenExternally(targetURL, hubURL, setupOrigin string) bool {
 		return false
 	}
 	if hubURL != "" && sameOrigin(u, hubURL) {
+		if u.Path == "/arm" || strings.HasPrefix(u.Path, "/arm/") {
+			return true
+		}
 		return false
 	}
 	return true

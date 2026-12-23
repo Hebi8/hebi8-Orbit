@@ -32,7 +32,7 @@ test('shell notification offers a manual reload only', () => {
   vi.stubGlobal('navigator', { serviceWorker });
   const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
   registerAppShell();
-  expect(serviceWorker.register).toHaveBeenCalledExactlyOnceWith('/sw.js');
+  expect(serviceWorker.register).toHaveBeenCalledExactlyOnceWith('/sw.js', { updateViaCache: 'none' });
   const onMessage = serviceWorker.addEventListener.mock.calls[0][1];
   onMessage({ data: { type: 'OTHER' } });
   expect(useWorkbenchStore.getState().toast).toBeNull();
