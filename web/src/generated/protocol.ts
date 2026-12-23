@@ -405,6 +405,8 @@ export interface MachineView {
   lastSeenAt?: number | null;
   latencyMs?: number;
   spool?: RunnerSpoolView | null;
+  armed?: boolean;
+  armExpiresAt?: number;
   updatedAt: number;
 }
 
@@ -2786,5 +2788,104 @@ export interface HubOutboxAckFrame {
   attemptId: string;
   ackedOutboxSeq: number;
   acceptedMode: OutboxAcceptedMode;
+}
+
+export interface ArmRequestView {
+  requestId: string;
+  machineId: string;
+  machineName: string;
+  state: string;
+  expiresAt: number;
+  passkeyEnrolled: boolean;
+  rpId?: string;
+}
+
+export interface ArmedMachineView {
+  machineId: string;
+  expiresAt: number;
+}
+
+export interface ArmStatusResponse {
+  passkeyEnrolled: boolean;
+  rpId?: string;
+  armed?: boolean;
+  expiresAt?: number;
+  armedMachines?: ArmedMachineView[];
+  pendingRequests?: ArmRequestView[];
+}
+
+export interface CreateArmRequestBody {
+  machineId?: string;
+  ttlSeconds?: number;
+}
+
+export interface CreateArmRequestResponse {
+  requestId: string;
+  pollToken: string;
+  machineId: string;
+  machineName: string;
+  approveUrl: string;
+  expiresAt: number;
+}
+
+export interface ArmChallengeRequest {
+  purpose: string;
+  setupToken?: string;
+  requestId?: string;
+  machineId?: string;
+  ttlSeconds?: number;
+}
+
+export interface ArmChallengeResponse {
+  challenge: string;
+  rpId: string;
+  origin: string;
+  credId?: string;
+  purpose: string;
+  machineId?: string;
+  requestId?: string;
+  expiresAt: number;
+}
+
+export interface ArmVerifyCredentialResponse {
+  clientDataJSON: string;
+  attestationObject?: string;
+  authenticatorData?: string;
+  signature?: string;
+}
+
+export interface ArmVerifyCredential {
+  id: string;
+  response: ArmVerifyCredentialResponse;
+}
+
+export interface ArmVerifyRequest {
+  purpose?: string;
+  setupToken?: string;
+  requestId?: string;
+  machineId?: string;
+  ttlSeconds?: number;
+  credential: ArmVerifyCredential;
+}
+
+export interface ArmVerifyResponse {
+  ok: boolean;
+  purpose: string;
+  rpId?: string;
+  machineId?: string;
+  requestId?: string;
+  armed?: boolean;
+  expiresAt?: number;
+  passkeyEnrolled: boolean;
+}
+
+export interface ArmDisarmRequest {
+  machineId?: string;
+}
+
+export interface ArmDisarmResponse {
+  ok: boolean;
+  machineId: string;
+  disarmed: boolean;
 }
 

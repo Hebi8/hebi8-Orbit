@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   ChevronDown,
   ChevronRight,
+  KeyRound,
   Plus,
   Sparkles,
   Trash2,
@@ -10,7 +11,7 @@ import {
 import { RunnerSpool } from '../../components/RunnerSpool';
 import { useVisibleMachines } from '../../hooks/queries';
 import { WorkbenchIcon } from '../../components/WorkbenchIcon';
-import type { HubHostView, MachineRole, MachineView } from '../../generated/protocol';
+import type { ArmStatusResponse, HubHostView, MachineRole, MachineView } from '../../generated/protocol';
 import { AgentList, agentDisplayName } from '../../components/AgentList';
 import { DeviceRoleIcon } from '../../components/DeviceRoleIcon';
 import { api, errMsg } from '../../lib/api';
@@ -20,6 +21,31 @@ import { navigate, paths } from '../../lib/router';
 import { resolveMachineLatency } from '../../lib/v41';
 import { toast, useResting } from '../../store/useWorkbenchStore';
 import { HubHostRow } from './HubHostRow';
+
+function isBareIPv4OrIPv6Host(hostname: string): boolean {
+  const h = hostname.trim().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+  if (h.includes(':')) return true;
+  return false;
+}
+
+function formatArmRemaining(expiresAt?: number, nowMs: number = Date.now()): string {
+  if (!expiresAt) return '';
+  const diffMs = expiresAt - nowMs;
+  if (diffMs <= 0) return '即将过期';
+  const mins = Math.max(1, Math.ceil(diffMs / 60_000));
+  return `${mins}m`;
+}
+
+function isPreviewSearch(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('preview') === '1';
+  } catch {
+    return false;
+  }
+}
 
 export interface SettingsMachinesSectionProps {
   hubHost?: HubHostView | null;
@@ -50,7 +76,132 @@ export function SettingsMachinesSection({
   const [sshAliasEdits, setSshAliasEdits] = useState<Record<string, string>>({});
   const [rootDrafts, setRootDrafts] = useState<Record<string, string>>({});
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [armStatus, setArmStatus] = useState<ArmStatusResponse | null>(null);
+  const [armBusy, setArmBusy] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const ime = useImeGuard();
+  const isPreview = isPreviewSearch();
+
+  const webAuthnAvailable =
+    typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined';
+  const hostnameIsRawIP =
+    typeof window !== 'undefined' && isBareIPv4OrIPv6Host(window.location.hostname || '');
+
+  const loadArmStatus = useCallback(async () => {
+    try {
+      const st = await api.getArmStatus();
+      setNowMs(Date.now());
+      setArmStatus(st);
+    } catch {
+      // Ignore arm status failures when disconnected or unsupported.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadArmStatus();
+  }, [loadArmStatus, initialMachines]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onArmUpdated = () => {
+      void loadArmStatus();
+    };
+    window.addEventListener('orbit:arm-updated', onArmUpdated);
+    const intervalId = isPreview
+      ? null
+      : window.setInterval(() => {
+          void loadArmStatus();
+        }, 10_000);
+    return () => {
+      window.removeEventListener('orbit:arm-updated', onArmUpdated);
+      if (intervalId !== null) window.clearInterval(intervalId);
+    };
+  }, [loadArmStatus, isPreview]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const now = Date.now();
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const m of machines) {
+      if (m.armed && m.armExpiresAt && m.armExpiresAt > now && m.armExpiresAt < earliest) {
+        earliest = m.armExpiresAt;
+      }
+    }
+    for (const a of armStatus?.armedMachines ?? []) {
+      if (a.expiresAt && a.expiresAt > now && a.expiresAt < earliest) {
+        earliest = a.expiresAt;
+      }
+    }
+    for (const r of armStatus?.pendingRequests ?? []) {
+      if (r.expiresAt && r.expiresAt > now && r.expiresAt < earliest) {
+        earliest = r.expiresAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) return undefined;
+    const delay = Math.max(250, earliest - now + 50);
+    const timer = window.setTimeout(() => {
+      setNowMs(Date.now());
+      if (!isPreview) {
+        void loadArmStatus();
+      }
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [machines, armStatus, isPreview, loadArmStatus]);
+
+  const handleEnrollPasskey = async () => {
+    setArmBusy('enroll');
+    try {
+      await api.beginPasskeyCeremony({ purpose: 'register' });
+      await loadArmStatus();
+      onRefreshAll();
+      toast('Passkey 已就绪');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setArmBusy(null);
+    }
+  };
+
+  const handleApproveArm = async (machineId: string, requestId?: string) => {
+    setArmBusy(requestId || machineId);
+    try {
+      await api.beginPasskeyCeremony({ purpose: 'arm', machineId, requestId });
+      await loadArmStatus();
+      onRefreshAll();
+      toast('已通过 Passkey 临时提权');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setArmBusy(null);
+    }
+  };
+
+  const handleRejectArm = async (requestId: string) => {
+    setArmBusy(requestId);
+    try {
+      await api.rejectArmRequest(requestId);
+      await loadArmStatus();
+      toast('已拒绝提权请求');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setArmBusy(null);
+    }
+  };
+
+  const handleDisarm = async (machineId: string) => {
+    setArmBusy(`disarm:${machineId}`);
+    try {
+      await api.disarmMachine(machineId);
+      await loadArmStatus();
+      onRefreshAll();
+      toast('已收回临时提权');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setArmBusy(null);
+    }
+  };
 
   useEffect(() => {
     if (!confirmRemoveId) return;
@@ -154,7 +305,28 @@ export function SettingsMachinesSection({
       <section className="set-sec">
         <div className="set-hd">
           <h2>机器与 Agent</h2>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            {armStatus?.passkeyEnrolled ? (
+              <span className="muted" style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 4, padding: '0 6px' }}>
+                <KeyRound size={11.5} strokeWidth={1.7} /> Passkey 已就绪
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={armBusy === 'enroll' || !webAuthnAvailable || hostnameIsRawIP}
+                title={
+                  hostnameIsRawIP
+                    ? 'WebAuthn Passkey 需要 HTTPS 域名（如 Tailscale Serve *.ts.net）或 localhost，不支持裸 IP'
+                    : !webAuthnAvailable
+                      ? '当前浏览器不支持 WebAuthn Passkey'
+                      : '注册用于临时跨机提权的 Passkey'
+                }
+                onClick={() => void handleEnrollPasskey()}
+              >
+                <KeyRound size={12} strokeWidth={1.7} /> 注册 Passkey
+              </button>
+            )}
             <button
               type="button"
               className="btn ghost sm"
@@ -189,6 +361,12 @@ export function SettingsMachinesSection({
             const curRole: MachineRole =
               m.role === 'worker' || !isExec ? 'worker' : 'full';
             const isWorker = curRole === 'worker';
+            const armedInfo = armStatus?.armedMachines?.find((a) => a.machineId === m.machineId);
+            const armExpiresAt = m.armExpiresAt || armedInfo?.expiresAt;
+            const isArmed = Boolean((m.armed || armedInfo) && (!armExpiresAt || armExpiresAt > nowMs));
+            const pendingReq = armStatus?.pendingRequests?.find(
+              (r) => r.machineId === m.machineId && (!r.expiresAt || r.expiresAt > nowMs),
+            );
 
             const toggleCard = () => {
               setConfirmRemoveId(null);
@@ -258,11 +436,55 @@ export function SettingsMachinesSection({
                 {expanded && (
                   <div className="set-mach-body">
                     {isWorker && (
-                      <div className="worker-scope-note">
+                      <div className="worker-scope-note" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                         <WorkbenchIcon name="Server" size={13.5} className="muted" />
-                        <span>
+                        <span style={{ flex: '1 1 220px' }}>
                           <strong>受限节点权限</strong> · 仅执行显式派发任务，不保存全局历史，且仅限访问下方白名单目录。
                         </span>
+                        {pendingReq ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <span className="muted" style={{ fontSize: 11.5 }}>请求临时跨机提权</span>
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              disabled={armBusy === pendingReq.requestId}
+                              onClick={() => void handleApproveArm(m.machineId, pendingReq.requestId)}
+                            >
+                              Passkey 批准
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost sm bad-t"
+                              disabled={armBusy === pendingReq.requestId}
+                              onClick={() => void handleRejectArm(pendingReq.requestId)}
+                            >
+                              拒绝
+                            </button>
+                          </span>
+                        ) : isArmed ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <span className="ok-t mono" style={{ fontSize: 11.5 }}>
+                              已提权 · 剩余 {formatArmRemaining(armExpiresAt, nowMs)}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              disabled={armBusy === `disarm:${m.machineId}`}
+                              onClick={() => void handleDisarm(m.machineId)}
+                            >
+                              收回
+                            </button>
+                          </span>
+                        ) : armStatus?.passkeyEnrolled ? (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            disabled={armBusy === m.machineId}
+                            onClick={() => void handleApproveArm(m.machineId)}
+                          >
+                            Passkey 提权
+                          </button>
+                        ) : null}
                       </div>
                     )}
 

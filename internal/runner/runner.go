@@ -311,6 +311,9 @@ type Runner struct {
 	reservedWorkers   int                                   // S1: atomic hard-cap reservation for global MaxLiveWorkers
 	reservedByAdapter map[protocol.Adapter]int
 
+	meshMu       sync.RWMutex
+	meshHandlers map[protocol.MeshStreamKind]MeshStreamHandler
+
 	connMu             sync.Mutex
 	wsConn             *websocket.Conn
 	wsConnEpoch        uint64
@@ -517,6 +520,7 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		}
 	}
 	r.coalescer = NewChunkCoalescer(cfg.ChunkCoalesceWindow, r.flushCoalescedChunk)
+	r.registerDefaultMeshHandlers()
 	return r, nil
 }
 

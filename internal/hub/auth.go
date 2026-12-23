@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -168,6 +169,24 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		if actorKind == protocol.ActorHuman && (strings.TrimSpace(r.Header.Get("X-Orbit-Attempt-Id")) != "" || strings.TrimSpace(r.Header.Get("X-Orbit-Runner-Token")) != "") {
 			actorKind = protocol.ActorAgent
+		}
+
+		// Anti-persistence guard: machine-bound worker client tokens are default-deny on
+		// mutating HTTP methods across /api/*—even when armed—except explicitly safe endpoints.
+		if kind == authClientToken && clientMachineID != "" && isWriteMethod(r.Method) {
+			role, err := s.lookupMachineRole(r.Context(), clientMachineID)
+			if err != nil {
+				if errors.Is(err, errMeshMachineUnknown) {
+					writeAPIError(w, http.StatusForbidden, "ERR_WORKER_RESTRICTED", "machine-bound client token references unknown machine")
+					return
+				}
+				writeAPIError(w, http.StatusServiceUnavailable, "ERR_ROLE_CHECK_FAILED", "failed to verify machine role")
+				return
+			}
+			if role == protocol.MachineRoleWorker && !isWorkerAllowedMutation(r.Method, r.URL.Path) {
+				writeAPIError(w, http.StatusForbidden, "ERR_WORKER_RESTRICTED", "worker-bound client tokens cannot perform cluster or control-plane mutations")
+				return
+			}
 		}
 
 		ctx := withActor(r.Context(), actor, actorKind)

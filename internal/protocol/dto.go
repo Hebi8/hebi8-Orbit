@@ -145,6 +145,8 @@ type MachineView struct {
 	LastSeenAt         *int64                   `json:"lastSeenAt,omitempty"`
 	LatencyMs          int64                    `json:"latencyMs,omitempty"`
 	Spool              *RunnerSpoolView         `json:"spool,omitempty"`
+	Armed              bool                     `json:"armed,omitempty"`
+	ArmExpiresAt       int64                    `json:"armExpiresAt,omitempty"`
 	UpdatedAt          int64                    `json:"updatedAt"`
 }
 
@@ -1992,3 +1994,116 @@ type BusSpawnOptions struct {
 type WebhookMeta struct {
 	Spawn *BusSpawnOptions `json:"spawn,omitempty"`
 }
+
+// ArmRequestView describes an elevation approval request without exposing pollToken.
+type ArmRequestView struct {
+	RequestID       string `json:"requestId"`
+	MachineID       string `json:"machineId"`
+	MachineName     string `json:"machineName"`
+	State           string `json:"state"`
+	ExpiresAt       int64  `json:"expiresAt"`
+	PasskeyEnrolled bool   `json:"passkeyEnrolled"`
+	RPID            string `json:"rpId,omitempty"`
+}
+
+// ArmedMachineView reports an active worker elevation lease.
+type ArmedMachineView struct {
+	MachineID string `json:"machineId"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+// ArmStatusResponse returns Passkey enrollment state, caller arm state, and pending requests.
+type ArmStatusResponse struct {
+	PasskeyEnrolled bool               `json:"passkeyEnrolled"`
+	RPID            string             `json:"rpId,omitempty"`
+	Armed           bool               `json:"armed,omitempty"`
+	ExpiresAt       int64              `json:"expiresAt,omitempty"`
+	ArmedMachines   []ArmedMachineView `json:"armedMachines,omitempty"`
+	PendingRequests []ArmRequestView   `json:"pendingRequests,omitempty"`
+}
+
+// CreateArmRequestBody creates a temporary Passkey elevation request for a worker node.
+type CreateArmRequestBody struct {
+	MachineID  string `json:"machineId,omitempty"`
+	TTLSeconds int    `json:"ttlSeconds,omitempty"`
+}
+
+// CreateArmRequestResponse returns the created elevation ticket and private pollToken.
+type CreateArmRequestResponse struct {
+	RequestID   string `json:"requestId"`
+	PollToken   string `json:"pollToken"`
+	MachineID   string `json:"machineId"`
+	MachineName string `json:"machineName"`
+	ApproveURL  string `json:"approveUrl"`
+	ExpiresAt   int64  `json:"expiresAt"`
+}
+
+// ArmChallengeRequest requests WebAuthn options for registering or verifying a Passkey.
+type ArmChallengeRequest struct {
+	Purpose    string `json:"purpose"`
+	SetupToken string `json:"setupToken,omitempty"`
+	RequestID  string `json:"requestId,omitempty"`
+	MachineID  string `json:"machineId,omitempty"`
+	TTLSeconds int    `json:"ttlSeconds,omitempty"`
+}
+
+// ArmChallengeResponse returns WebAuthn ceremony options bound to the server-side challenge cookie.
+type ArmChallengeResponse struct {
+	Challenge string `json:"challenge"`
+	RPID      string `json:"rpId"`
+	Origin    string `json:"origin"`
+	CredID    string `json:"credId,omitempty"`
+	Purpose   string `json:"purpose"`
+	MachineID string `json:"machineId,omitempty"`
+	RequestID string `json:"requestId,omitempty"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+// ArmVerifyCredentialResponse holds base64url-encoded WebAuthn response fields.
+type ArmVerifyCredentialResponse struct {
+	ClientDataJSON    string `json:"clientDataJSON"`
+	AttestationObject string `json:"attestationObject,omitempty"`
+	AuthenticatorData string `json:"authenticatorData,omitempty"`
+	Signature         string `json:"signature,omitempty"`
+}
+
+// ArmVerifyCredential wraps a WebAuthn credential payload.
+type ArmVerifyCredential struct {
+	ID       string                      `json:"id"`
+	Response ArmVerifyCredentialResponse `json:"response"`
+}
+
+// ArmVerifyRequest submits a signed WebAuthn ceremony response to /api/v1/arm/verify.
+type ArmVerifyRequest struct {
+	Purpose    string              `json:"purpose,omitempty"`
+	SetupToken string              `json:"setupToken,omitempty"`
+	RequestID  string              `json:"requestId,omitempty"`
+	MachineID  string              `json:"machineId,omitempty"`
+	TTLSeconds int                 `json:"ttlSeconds,omitempty"`
+	Credential ArmVerifyCredential `json:"credential"`
+}
+
+// ArmVerifyResponse reports the outcome of a verified Passkey ceremony.
+type ArmVerifyResponse struct {
+	OK              bool   `json:"ok"`
+	Purpose         string `json:"purpose"`
+	RPID            string `json:"rpId,omitempty"`
+	MachineID       string `json:"machineId,omitempty"`
+	RequestID       string `json:"requestId,omitempty"`
+	Armed           bool   `json:"armed,omitempty"`
+	ExpiresAt       int64  `json:"expiresAt,omitempty"`
+	PasskeyEnrolled bool   `json:"passkeyEnrolled"`
+}
+
+// ArmDisarmRequest revokes elevation for a worker machine.
+type ArmDisarmRequest struct {
+	MachineID string `json:"machineId,omitempty"`
+}
+
+// ArmDisarmResponse reports the outcome of a disarm request.
+type ArmDisarmResponse struct {
+	OK        bool   `json:"ok"`
+	MachineID string `json:"machineId"`
+	Disarmed  bool   `json:"disarmed"`
+}
+

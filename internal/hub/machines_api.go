@@ -156,6 +156,12 @@ func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.Mac
 		}
 		mv.LatencyMs = s.runners.Latency(mv.MachineID)
 		s.runners.enrichSpool(&mv)
+		if s.meshGate != nil {
+			if armed, exp := s.meshGate.MachineArmStatus(mv.MachineID); armed {
+				mv.Armed = true
+				mv.ArmExpiresAt = exp
+			}
+		}
 
 		settings, _, _ := s.store.GetMachineAgentSettings(ctx, mv.MachineID)
 		mv.Agents = mergeMachineAgents(mv, ym, inYAML, settings)
@@ -401,6 +407,9 @@ func (s *Server) handleUpdateMachine(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.refreshEffectiveRegistry(context.WithoutCancel(r.Context()))
+		if req.Role != nil && *req.Role == protocol.MachineRoleWorker && s.meshGate != nil {
+			s.meshGate.DisarmMachine(machineID)
+		}
 		s.broker.Broadcast(ev)
 	}
 	s.handleListMachines(w, r)
@@ -486,6 +495,10 @@ func (s *Server) handleDeleteMachine(w http.ResponseWriter, r *http.Request) {
 
 	for _, cid := range revokedClientIDs {
 		s.revokeClientTokenSessions(cid)
+	}
+	if s.meshGate != nil {
+		s.meshGate.DisarmMachine(machineID)
+		s.meshGate.CloseStreamsForMachine(machineID)
 	}
 	s.runners.DisconnectMachine(machineID, "machine removed")
 	if err := s.refreshEffectiveRegistry(context.WithoutCancel(r.Context())); err != nil {

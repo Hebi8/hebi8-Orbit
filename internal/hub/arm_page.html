@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hebi8-Orbit · Passkey</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #10141C;
+    --fg: #E6EBF5;
+    --muted: #8E9BAE;
+    --line: rgba(148, 163, 184, 0.16);
+    --accent: #7DD3FC;
+    --ok: #6EE7B7;
+    --err: #FCA5A5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  main {
+    width: 100%;
+    max-width: 420px;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    padding: 28px 0;
+  }
+  .brand {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 14px;
+  }
+  h1 {
+    font-size: 18px;
+    font-weight: 500;
+    margin: 0 0 8px;
+  }
+  p {
+    margin: 0 0 18px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .meta {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--fg);
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 20px;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 3px 0;
+  }
+  .row span:first-child { color: var(--muted); }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 18px;
+    border-radius: 999px;
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    background: rgba(125, 211, 252, 0.08);
+    color: var(--accent);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .pill:hover:not(:disabled) {
+    background: rgba(125, 211, 252, 0.16);
+    border-color: rgba(125, 211, 252, 0.6);
+  }
+  .pill:disabled { opacity: 0.45; cursor: default; }
+  .pill.ghost {
+    border-color: var(--line);
+    background: transparent;
+    color: var(--muted);
+  }
+  input {
+    width: 100%;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    color: var(--fg);
+    padding: 8px 14px;
+    font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+    margin-bottom: 14px;
+    outline: none;
+  }
+  input:focus { border-color: rgba(125, 211, 252, 0.5); }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .status {
+    margin-top: 16px;
+    font-size: 12px;
+    color: var(--muted);
+    min-height: 18px;
+    word-break: break-word;
+  }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">hebi8-Orbit · Passkey Gate</div>
+  <h1 id="title">正在加载…</h1>
+  <p id="desc">验证 WebAuthn (ES256) 与当前请求状态。</p>
+  <div id="meta" class="meta" hidden></div>
+
+  <div id="enrollBox" hidden>
+    <input id="setupToken" placeholder="一次性 Setup Token（来自 h8o-hub passkey-setup）" autocomplete="off" spellcheck="false">
+    <div class="actions">
+      <button id="btnEnroll" class="pill" type="button">注册 Passkey (ES256)</button>
+    </div>
+  </div>
+
+  <div id="approveBox" hidden>
+    <div class="actions">
+      <button id="btnApprove" class="pill" type="button">Passkey 批准临时提权</button>
+      <a class="pill ghost" href="/">返回控制台</a>
+    </div>
+  </div>
+
+  <div id="doneBox" hidden>
+    <div class="actions">
+      <a class="pill ghost" href="/">返回控制台</a>
+    </div>
+  </div>
+
+  <div id="status" class="status"></div>
+</main>
+<script>
+(() => {
+  const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  const ub64 = (s) => {
+    const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+    return Uint8Array.from(atob((s + pad).replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  };
+  const $ = (id) => document.getElementById(id);
+  const setStatus = (text, kind) => {
+    const el = $('status');
+    el.textContent = text || '';
+    el.className = 'status' + (kind ? ' ' + kind : '');
+  };
+  const postJSON = async (url, body) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Orbit-Request': '1',
+      },
+      body: JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      throw new Error(data.message || data.code || ('HTTP ' + res.status));
+    }
+    return data;
+  };
+
+  const parts = location.pathname.split('/').filter(Boolean);
+  const requestId = parts.length >= 2 && parts[0] === 'arm' ? decodeURIComponent(parts[1]) : '';
+  const setupToken = new URLSearchParams(location.search).get('setup') || '';
+
+  const showEnroll = (prefill) => {
+    $('title').textContent = '注册单主控 Passkey';
+    $('desc').textContent = '使用 Touch ID / iCloud Keychain / 硬件密钥绑定此 Hub。';
+    $('enrollBox').hidden = false;
+    $('approveBox').hidden = true;
+    $('doneBox').hidden = true;
+    if (prefill) $('setupToken').value = prefill;
+  };
+
+  const renderRequest = (req) => {
+    $('meta').hidden = false;
+    $('meta').innerHTML = '';
+    const rows = [
+      ['节点', req.machineName || req.machineId],
+      ['ID', req.machineId],
+      ['状态', req.state],
+    ];
+    for (const [k, v] of rows) {
+      const r = document.createElement('div');
+      r.className = 'row';
+      const a = document.createElement('span'); a.textContent = k;
+      const b = document.createElement('span'); b.textContent = String(v || '-');
+      r.append(a, b);
+      $('meta').append(r);
+    }
+
+    if (req.state === 'pending') {
+      if (!req.passkeyEnrolled) {
+        $('title').textContent = '尚未注册 Passkey';
+        $('desc').textContent = '请先在 Hub 本机运行 h8o-hub passkey-setup 获取注册链接。';
+        $('doneBox').hidden = false;
+        return;
+      }
+      $('title').textContent = '批准临时跨机提权';
+      $('desc').textContent = '受限节点请求临时访问完整设备，确认后将立即唤醒等待中的 CLI。';
+      $('approveBox').hidden = false;
+      $('enrollBox').hidden = true;
+      $('doneBox').hidden = true;
+    } else {
+      $('title').textContent = req.state === 'approved' ? '已批准提权' : req.state === 'rejected' ? '已拒绝' : '请求已过期';
+      $('desc').textContent = req.state === 'approved' ? 'CLI 已获得临时提权租约，可关闭此页面。' : '当前请求不再处于等待批准状态。';
+      $('approveBox').hidden = true;
+      $('enrollBox').hidden = true;
+      $('doneBox').hidden = false;
+      setStatus(req.state === 'approved' ? '验证完成' : '', req.state === 'approved' ? 'ok' : '');
+    }
+  };
+
+  const init = async () => {
+    if (!window.PublicKeyCredential) {
+      setStatus('当前浏览器或访问地址不支持 WebAuthn Passkey', 'err');
+    }
+    if (setupToken) {
+      showEnroll(setupToken);
+      return;
+    }
+    if (requestId) {
+      try {
+        const res = await fetch('/api/v1/arm/requests/' + encodeURIComponent(requestId), { credentials: 'same-origin' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || ('HTTP ' + res.status));
+        renderRequest(data);
+      } catch (e) {
+        $('title').textContent = '请求不可用';
+        $('desc').textContent = e.message || '未找到该提权请求。';
+        $('doneBox').hidden = false;
+        setStatus(e.message, 'err');
+      }
+      return;
+    }
+    showEnroll('');
+  };
+
+  $('btnEnroll').onclick = async () => {
+    const tok = $('setupToken').value.trim();
+    const btn = $('btnEnroll');
+    btn.disabled = true;
+    setStatus('正在请求 WebAuthn 注册选项…');
+    try {
+      const opt = await postJSON('/api/v1/arm/challenge', {
+        purpose: 'register',
+        setupToken: tok,
+      });
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge: ub64(opt.challenge),
+          rp: { id: opt.rpId, name: 'hebi8-Orbit' },
+          user: { id: new Uint8Array([1]), name: 'owner', displayName: 'Orbit Owner' },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+          authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },
+          attestation: 'none',
+        },
+      });
+      await postJSON('/api/v1/arm/verify', {
+        purpose: 'register',
+        setupToken: tok,
+        credential: {
+          id: cred.id,
+          response: {
+            clientDataJSON: b64u(cred.response.clientDataJSON),
+            attestationObject: b64u(cred.response.attestationObject),
+          },
+        },
+      });
+      if (setupToken) history.replaceState(null, '', '/arm');
+      $('title').textContent = 'Passkey 已注册';
+      $('desc').textContent = '现在可以使用该 Passkey 批准受限节点的临时提权请求。';
+      $('enrollBox').hidden = true;
+      $('doneBox').hidden = false;
+      setStatus('注册成功', 'ok');
+    } catch (e) {
+      setStatus(e.message || '注册失败', 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('btnApprove').onclick = async () => {
+    const btn = $('btnApprove');
+    btn.disabled = true;
+    setStatus('正在等待 Passkey 验证…');
+    try {
+      const opt = await postJSON('/api/v1/arm/challenge', {
+        purpose: 'arm',
+        requestId,
+      });
+      const cred = await navigator.credentials.get({
+        publicKey: {
+          challenge: ub64(opt.challenge),
+          rpId: opt.rpId,
+          userVerification: 'required',
+          allowCredentials: opt.credId ? [{ type: 'public-key', id: ub64(opt.credId) }] : [],
+        },
+      });
+      const res = await postJSON('/api/v1/arm/verify', {
+        purpose: 'arm',
+        requestId,
+        credential: {
+          id: cred.id,
+          response: {
+            clientDataJSON: b64u(cred.response.clientDataJSON),
+            authenticatorData: b64u(cred.response.authenticatorData),
+            signature: b64u(cred.response.signature),
+          },
+        },
+      });
+      renderRequest({
+        machineId: res.machineId,
+        machineName: res.machineId,
+        state: 'approved',
+        passkeyEnrolled: true,
+      });
+      setStatus('已批准提权，租约生效', 'ok');
+    } catch (e) {
+      setStatus(e.message || '验证失败', 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  void init();
+})();
+</script>
+</body>
+</html>

@@ -219,7 +219,7 @@ func TestHubRejectsUnimplementedAdapters(t *testing.T) {
 func TestWriteWithoutOrbitRequestHeader(t *testing.T) {
 	t.Parallel()
 	_, st, ts, _ := setupSecuredHub(t, "")
-	token, _, err := st.CreateClientToken(t.Context(), "mac-node", "client", "mac-node")
+	token, _, err := st.CreateClientToken(t.Context(), "mac-node", "client", "hub-node")
 	if err != nil {
 		t.Fatal(err)
 	}

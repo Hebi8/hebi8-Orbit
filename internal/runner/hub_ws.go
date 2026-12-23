@@ -827,6 +827,14 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 			res.OK = true
 			res.Data = data
 		}
+	case protocol.RPCMeshOpenStream:
+		out, err := r.handleMeshOpenStreamRPC(req.Args)
+		if err != nil {
+			res.Error = err.Error()
+		} else {
+			res.OK = true
+			res.Data = map[string]any{"accepted": out.Accepted, "message": out.Message}
+		}
 	case "self_update":
 		if err := r.selfUpdate(ctx, req.Args); err != nil {
 			res.Error = err.Error()

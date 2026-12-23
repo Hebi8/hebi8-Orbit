@@ -728,6 +728,20 @@ func (s *Store) ClaimPairingCode(ctx context.Context, p ClaimPairingCodeParams) 
 		if p.WantClient && scope == protocol.PairingScopeRunner {
 			return ErrPairingInvalid
 		}
+		targetMachineID := strings.TrimSpace(bindMachineID)
+		if targetMachineID != "" {
+			var existingRoleStr string
+			rerr := tx.QueryRowContext(ctx, `SELECT role FROM machines WHERE machine_id = ?`, targetMachineID).Scan(&existingRoleStr)
+			if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+				return rerr
+			}
+			if rerr == nil && protocol.MachineRole(existingRoleStr) == protocol.MachineRoleWorker {
+				machineRole = protocol.MachineRoleWorker
+			}
+		}
+		if machineRole == protocol.MachineRoleWorker && !p.WantRunner {
+			return ErrPairingInvalid
+		}
 
 		// 2. Atomic single-use claim guarded by state='pending' AND expires_at > now
 		updRes, err := tx.ExecContext(ctx, `
@@ -896,11 +910,15 @@ func (s *Store) ClaimPairingCode(ctx context.Context, p ClaimPairingCodeParams) 
 			if clientScope == "" {
 				clientScope = "client"
 			}
+			clientMachineID := out.MachineID
+			if clientMachineID == "" {
+				clientMachineID = targetMachineID
+			}
 			ctkID := newID("ctk")
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO client_tokens (id, name, token_hash, scope, machine_id, created_at, last_used_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?)
-			`, ctkID, clientName, HashSecret(out.ClientToken), clientScope, out.MachineID, now, now); err != nil {
+			`, ctkID, clientName, HashSecret(out.ClientToken), clientScope, clientMachineID, now, now); err != nil {
 				return fmt.Errorf("insert client token: %w", err)
 			}
 			out.ClientTokenID = ctkID

@@ -633,6 +633,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, BuildContinuitySchemaDDL()); err != nil {
 		return fmt.Errorf("ensure continuity tables: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, BuildPasskeySchemaDDL()); err != nil {
+		return fmt.Errorf("ensure passkey tables: %w", err)
+	}
 	if err := ensureColumnTx(ctx, tx, "wakeup_edges", "payload_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}
