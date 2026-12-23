@@ -383,12 +383,11 @@ func (s *Server) revokeClientTokenSessions(clientTokenID string) {
 			if c.clientTokenID == clientTokenID {
 				targets = append(targets, c)
 				delete(s.clientWSConns, c)
-				// 1. Synchronously mark revoked and cancel both query ctx and writeCtx under clientWSMu.
+				// 1. Synchronously mark revoked and cancel query ctx under clientWSMu.
+				//    Defer writeCancel until any active frame finishes flushing (up to 500ms) so
+				//    coder/websocket does not abort a mid-write frame with CloseNow/EOF before 1008.
 				c.revoked.Store(true)
 				c.cancel()
-				if c.writeCancel != nil {
-					c.writeCancel()
-				}
 			}
 		}
 		if len(targets) == 0 {
@@ -405,8 +404,23 @@ func (s *Server) revokeClientTokenSessions(clientTokenID string) {
 		// 2. Synchronization barrier: wait for every in-flight writeData() to release writeMu
 		//    BEFORE clearing inFlightRevokes and returning (so concurrent revokes also wait!).
 		for _, c := range targets {
-			c.writeMu.Lock()
-			c.writeMu.Unlock()
+			acquired := make(chan struct{})
+			go func(target *clientWSConn) {
+				target.writeMu.Lock()
+				target.writeMu.Unlock()
+				close(acquired)
+			}(c)
+			select {
+			case <-acquired:
+			case <-time.After(500 * time.Millisecond):
+				if c.writeCancel != nil {
+					c.writeCancel()
+				}
+				<-acquired
+			}
+			if c.writeCancel != nil {
+				c.writeCancel()
+			}
 			// 3. Flush 1008 Policy Violation close frame asynchronously (1s fallback CloseNow).
 			go func(target *clientWSConn) {
 				defer close(target.closeDone)

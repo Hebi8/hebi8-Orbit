@@ -372,5 +372,6 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(ArmVerifyResponse{}),
 		reflect.TypeOf(ArmDisarmRequest{}),
 		reflect.TypeOf(ArmDisarmResponse{}),
+		reflect.TypeOf(ArmSetupLinkResponse{}),
 	}
 }

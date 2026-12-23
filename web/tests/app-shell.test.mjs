@@ -34,9 +34,12 @@ function worker() {
   const clients = ['', '?preview=1'].map((suffix, index) => ({ id: 'tab-' + index, url: origin + '/' + suffix, postMessage: vi.fn() }));
   const fetch = vi.fn(async (req) => key(req).includes('/assets/') ? new Response(key(req)) : doc('v1'));
   const opened = vi.fn();
+  const skipWaiting = vi.fn(async () => {});
+  const claim = vi.fn(async () => {});
   const self = {
     addEventListener(type, fn) { handlers[type] = fn; },
-    location: { origin }, clients: { matchAll: async () => clients, get: opened },
+    skipWaiting,
+    location: { origin }, clients: { matchAll: async () => clients, get: opened, claim },
   };
   runInNewContext(workerSource, { self, caches: { open: async () => cache }, fetch, URL, Response });
   const check = (client, hash, refresh = false) => {
@@ -48,6 +51,7 @@ function worker() {
     return task;
   };
   const install = () => new Promise((resolve) => handlers.install({ waitUntil: resolve }));
+  const activate = () => new Promise((resolve) => handlers.activate({ waitUntil: resolve }));
   const get = (url, opts = {}, resultingClientId) => {
     const event = {
       resultingClientId,
@@ -60,13 +64,14 @@ function worker() {
       update: event.waitUntil.mock.calls[0]?.[0],
     };
   };
-  return { get, install, cache, data, fetch, clients, opened, check };
+  return { get, install, activate, skipWaiting, claim, cache, data, fetch, clients, opened, check };
 }
 
 test('preview, APIs, sockets, Git, other origins and non-GET traffic bypass the worker', () => {
   const { get, fetch } = worker();
   for (const [url, opts] of [
     ['/?preview=1'], ['/assets/entry.js?preview=0&preview=1'], ['/api/tasks'], ['/ws/client'], ['/git/repo'],
+    ['/arm?setup=tok'], ['/arm/req_123'],
     ['/sw.js?version=1'], ['https://outside.example/assets/app.js'], ['/', { method: 'POST' }],
     ['/favicon.svg', { mode: 'no-cors' }],
   ]) {
@@ -75,9 +80,12 @@ test('preview, APIs, sockets, Git, other origins and non-GET traffic bypass the 
   expect(fetch).not.toHaveBeenCalled();
 });
 
-test('install warms the next desktop launch and identical revalidation stays silent', async () => {
-  const { install, fetch, get, clients } = worker();
+test('install warms the next desktop launch, activates immediately, and identical revalidation stays silent', async () => {
+  const { install, activate, skipWaiting, claim, fetch, get, clients } = worker();
   await install();
+  expect(skipWaiting).toHaveBeenCalledTimes(1);
+  await activate();
+  expect(claim).toHaveBeenCalledTimes(1);
   expect(fetch).toHaveBeenCalledTimes(4);
   fetch.mockClear();
   const page = get('/?orbitDesktop=1&desktopHelper=1234');

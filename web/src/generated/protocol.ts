@@ -2798,6 +2798,7 @@ export interface ArmRequestView {
   expiresAt: number;
   passkeyEnrolled: boolean;
   rpId?: string;
+  approveUrl?: string;
 }
 
 export interface ArmedMachineView {
@@ -2808,6 +2809,7 @@ export interface ArmedMachineView {
 export interface ArmStatusResponse {
   passkeyEnrolled: boolean;
   rpId?: string;
+  origin?: string;
   armed?: boolean;
   expiresAt?: number;
   armedMachines?: ArmedMachineView[];
@@ -2887,5 +2889,10 @@ export interface ArmDisarmResponse {
   ok: boolean;
   machineId: string;
   disarmed: boolean;
+}
+
+export interface ArmSetupLinkResponse {
+  setupUrl: string;
+  expiresAt: number;
 }
 

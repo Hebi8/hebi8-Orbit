@@ -2004,6 +2004,7 @@ type ArmRequestView struct {
 	ExpiresAt       int64  `json:"expiresAt"`
 	PasskeyEnrolled bool   `json:"passkeyEnrolled"`
 	RPID            string `json:"rpId,omitempty"`
+	ApproveURL      string `json:"approveUrl,omitempty"`
 }
 
 // ArmedMachineView reports an active worker elevation lease.
@@ -2016,6 +2017,7 @@ type ArmedMachineView struct {
 type ArmStatusResponse struct {
 	PasskeyEnrolled bool               `json:"passkeyEnrolled"`
 	RPID            string             `json:"rpId,omitempty"`
+	Origin          string             `json:"origin,omitempty"`
 	Armed           bool               `json:"armed,omitempty"`
 	ExpiresAt       int64              `json:"expiresAt,omitempty"`
 	ArmedMachines   []ArmedMachineView `json:"armedMachines,omitempty"`
@@ -2106,4 +2108,11 @@ type ArmDisarmResponse struct {
 	MachineID string `json:"machineId"`
 	Disarmed  bool   `json:"disarmed"`
 }
+
+// ArmSetupLinkResponse returns a short-lived setup URL for enrolling the first Passkey in an external browser.
+type ArmSetupLinkResponse struct {
+	SetupURL  string `json:"setupUrl"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
 

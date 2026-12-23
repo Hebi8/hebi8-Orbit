@@ -34,7 +34,7 @@ export function registerAppShell() {
   workers.addEventListener('controllerchange', () => check(workers.controller));
   check(workers.controller);
   // A WebView without worker storage can still load the app directly.
-  void workers.register('/sw.js').then(async (registration) => {
+  void workers.register('/sw.js', { updateViaCache: 'none' }).then(async (registration) => {
     const active = registration.active ?? (await workers.ready).active;
     if (active !== workers.controller) check(active);
   }).catch(() => {});

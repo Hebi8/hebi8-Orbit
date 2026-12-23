@@ -49,12 +49,66 @@ function render(switcher?: ReactNode) {
   );
 }
 
+async function bypassStaleArmServiceWorker(): Promise<boolean> {
+  if (isPreview || typeof window === 'undefined' || !/^\/arm(\/|$)/.test(window.location.pathname)) {
+    return false;
+  }
+  const cleanPath = `${window.location.pathname}${window.location.search}`;
+  if (window.location.hash) {
+    try {
+      window.history.replaceState(null, '', cleanPath);
+    } catch {
+      // Ignore history errors.
+    }
+  }
+  if ('serviceWorker' in navigator) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    } catch {
+      // Best-effort unregister; still try direct fetch below.
+    }
+  }
+  try {
+    const res = await fetch(cleanPath, { cache: 'no-store', credentials: 'same-origin' });
+    const html = await res.text();
+    if (res.ok && html.includes('btnEnroll')) {
+      document.open();
+      document.write(html);
+      document.close();
+      return true;
+    }
+  } catch {
+    // Fall through to one-shot reload or plain-text error.
+  }
+  const key = `orbit.armSwBypass:${cleanPath}`;
+  let alreadyTried = false;
+  try {
+    alreadyTried = sessionStorage.getItem(key) === '1';
+    if (!alreadyTried) sessionStorage.setItem(key, '1');
+  } catch {
+    alreadyTried = true;
+  }
+  if (!alreadyTried) {
+    window.location.replace(`${window.location.origin}${cleanPath}`);
+    return true;
+  }
+  const root = document.getElementById('root');
+  if (root) {
+    root.textContent = '无法加载 Passkey 独立确认页，请刷新页面或清理站点缓存后重试。';
+  }
+  return true;
+}
+
 if (isPreview) {
   void import('./preview').then(({ installPreview, PreviewSwitcher }) => {
     installPreview();
     render(<PreviewSwitcher />);
   });
 } else {
-  render();
-  registerAppShell();
+  void bypassStaleArmServiceWorker().then((handled) => {
+    if (handled) return;
+    render();
+    registerAppShell();
+  });
 }

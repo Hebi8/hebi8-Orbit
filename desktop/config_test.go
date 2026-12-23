@@ -375,3 +375,24 @@ func TestStartOrAttachLocalFailsWithoutStoppingRemoteRunnerWhenSaveFails(t *test
 		t.Fatalf("expected existing h8o-runner-remote to remain untouched when SaveClientConfig fails")
 	}
 }
+
+func TestShouldOpenExternallyArmRoutes(t *testing.T) {
+	hubURL := "https://orbit.example.ts.net"
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"https://orbit.example.ts.net/arm", true},
+		{"https://orbit.example.ts.net/arm?setup=abc", true},
+		{"https://orbit.example.ts.net/arm/req_123", true},
+		{"https://orbit.example.ts.net/", false},
+		{"https://orbit.example.ts.net/#/settings", false},
+		{"https://orbit.example.ts.net/api/v1/arm/status", false},
+	}
+	for _, tc := range cases {
+		if got := ShouldOpenExternally(tc.target, hubURL, ""); got != tc.want {
+			t.Errorf("ShouldOpenExternally(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+

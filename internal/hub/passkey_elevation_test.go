@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -340,11 +341,22 @@ func TestPasskeyEnrollmentRotationAndVerification(t *testing.T) {
 		t.Fatalf("non-replace setup token must return 409, got %d", noRepRec.Code)
 	}
 
+	// Omitting X-Orbit-Request: 1 on non-browser POST /api/v1/arm/requests must fail closed with 403.
+	noHdrReqRec, noHdrReqOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{
+		"ttlSeconds": 1800,
+	}, nil, map[string]string{
+		"Authorization": "Bearer " + workerTok,
+	})
+	if noHdrReqRec.Code != http.StatusForbidden || noHdrReqOut["code"] != "ERR_MISSING_REQUEST_HEADER" {
+		t.Fatalf("expected 403 ERR_MISSING_REQUEST_HEADER for /api/v1/arm/requests without header, got %d %v", noHdrReqRec.Code, noHdrReqOut)
+	}
+
 	// Worker creates an arm request and long-polls.
 	reqRec, reqOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{
 		"ttlSeconds": 1800,
 	}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if reqRec.Code != http.StatusCreated {
 		t.Fatalf("create arm request failed: %d %v", reqRec.Code, reqOut)
@@ -355,21 +367,22 @@ func TestPasskeyEnrollmentRotationAndVerification(t *testing.T) {
 	// Worker cannot create arm request for another machine.
 	otherRec, _ := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{
 		"machineId": "worker-2",
-	}, nil, map[string]string{"Authorization": "Bearer " + workerTok})
+	}, nil, map[string]string{"Authorization": "Bearer " + workerTok, "X-Orbit-Request": "1"})
 	if otherRec.Code != http.StatusForbidden {
 		t.Fatalf("worker requesting for another machine must fail 403, got %d", otherRec.Code)
 	}
 
 	// Worker cannot reject or disarm another machine.
 	rejWorkerRec, _ := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests/"+requestID+"/reject", map[string]any{}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if rejWorkerRec.Code != http.StatusForbidden {
 		t.Fatalf("worker rejecting request must fail 403, got %d", rejWorkerRec.Code)
 	}
 	disWorkerRec, _ := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/disarm", map[string]any{
 		"machineId": "worker-2",
-	}, nil, map[string]string{"Authorization": "Bearer " + workerTok})
+	}, nil, map[string]string{"Authorization": "Bearer " + workerTok, "X-Orbit-Request": "1"})
 	if disWorkerRec.Code != http.StatusForbidden {
 		t.Fatalf("worker disarming another machine must fail 403, got %d", disWorkerRec.Code)
 	}
@@ -512,9 +525,18 @@ func TestPasskeyEnrollmentRotationAndVerification(t *testing.T) {
 		t.Fatalf("signCount 5->5 must fail with 403 ERR_SIGN_COUNT_ROLLBACK, got %d %v", v5bRec.Code, v5bOut)
 	}
 
+	// Disarm without X-Orbit-Request: 1 must fail closed with 403.
+	noHdrDisRec, noHdrDisOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/disarm", map[string]any{}, nil, map[string]string{
+		"Authorization": "Bearer " + workerTok,
+	})
+	if noHdrDisRec.Code != http.StatusForbidden || noHdrDisOut["code"] != "ERR_MISSING_REQUEST_HEADER" {
+		t.Fatalf("expected 403 ERR_MISSING_REQUEST_HEADER for /api/v1/arm/disarm without header, got %d %v", noHdrDisRec.Code, noHdrDisOut)
+	}
+
 	// Self-disarm revokes lease immediately.
 	dRec, dOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/disarm", map[string]any{}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if dRec.Code != http.StatusOK || dOut["disarmed"] != true {
 		t.Fatalf("self disarm failed: %d %v", dRec.Code, dOut)
@@ -564,7 +586,8 @@ func TestArmTerminalTransitionSerialization(t *testing.T) {
 
 	// (a) Create request #1, mint challenge, reject request #1, then attempt verify -> must return 409 and NOT arm.
 	reqRec, reqOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if reqRec.Code != http.StatusCreated {
 		t.Fatalf("create arm request failed: %d %v", reqRec.Code, reqOut)
@@ -621,7 +644,8 @@ func TestArmTerminalTransitionSerialization(t *testing.T) {
 
 	// (b) Create request #2, approve it, then rejecting the approved request returns 409 and leaves it armed.
 	req2Rec, req2Out := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if req2Rec.Code != http.StatusCreated {
 		t.Fatalf("create arm request #2 failed: %d %v", req2Rec.Code, req2Out)
@@ -659,7 +683,8 @@ func TestArmApprovalURLCanonicalizesLoopbackAndPersistsEvents(t *testing.T) {
 	srv, st, workerTok, _ := newPasskeyTestServer(t, "http://127.0.0.1:4310")
 
 	reqRec, reqOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if reqRec.Code != http.StatusCreated {
 		t.Fatalf("create arm request failed: %d %v", reqRec.Code, reqOut)
@@ -725,11 +750,213 @@ func TestArmBroadcastDoesNotDeadlockWithWriteGateLock(t *testing.T) {
 
 	// Sanity check full HTTP route through fenceRequests still completes normally.
 	reqRec, reqOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{}, nil, map[string]string{
-		"Authorization": "Bearer " + workerTok,
+		"Authorization":   "Bearer " + workerTok,
+		"X-Orbit-Request": "1",
 	})
 	if reqRec.Code != http.StatusCreated {
 		t.Fatalf("create arm request failed: %d %v", reqRec.Code, reqOut)
 	}
 }
 
+func TestArmSetupLinkLifecycleAndAccessControl(t *testing.T) {
+	hubOrigin := "https://hub.example.ts.net"
+	srv, _, workerTok, fullTok := newPasskeyTestServer(t, hubOrigin)
 
+	// Worker-bound client token must fail closed with 403 ERR_WORKER_RESTRICTED.
+	workerRec, workerOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/setup-link", map[string]any{}, nil, map[string]string{
+		"Authorization":   "Bearer " + workerTok,
+		"Origin":          hubOrigin,
+		"X-Orbit-Request": "1",
+	})
+	if workerRec.Code != http.StatusForbidden || workerOut["code"] != "ERR_WORKER_RESTRICTED" {
+		t.Fatalf("expected worker 403 ERR_WORKER_RESTRICTED, got %d %v", workerRec.Code, workerOut)
+	}
+
+	// Omitting X-Orbit-Request: 1 must fail closed with 403 ERR_MISSING_REQUEST_HEADER even for ock_ tokens.
+	noHdrRec, noHdrOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/setup-link", map[string]any{}, nil, map[string]string{
+		"Authorization": "Bearer " + fullTok,
+		"Origin":        hubOrigin,
+	})
+	if noHdrRec.Code != http.StatusForbidden || noHdrOut["code"] != "ERR_MISSING_REQUEST_HEADER" {
+		t.Fatalf("expected 403 ERR_MISSING_REQUEST_HEADER without X-Orbit-Request, got %d %v", noHdrRec.Code, noHdrOut)
+	}
+
+	// Authenticated full-role human succeeds when no Passkey is enrolled.
+	okRec, okOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/setup-link", map[string]any{}, nil, map[string]string{
+		"Authorization":   "Bearer " + fullTok,
+		"Origin":          hubOrigin,
+		"X-Orbit-Request": "1",
+	})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from setup-link, got %d %v", okRec.Code, okOut)
+	}
+	setupURL, _ := okOut["setupUrl"].(string)
+	parsed, err := url.Parse(setupURL)
+	if err != nil {
+		t.Fatalf("invalid setupUrl %q: %v", setupURL, err)
+	}
+	if parsed.Scheme+"://"+parsed.Host != hubOrigin || parsed.Path != "/arm" {
+		t.Fatalf("unexpected setupUrl %q", setupURL)
+	}
+	setupTok := parsed.Query().Get("setup")
+	if setupTok == "" {
+		t.Fatalf("missing setup query token in %q", setupURL)
+	}
+
+	// Verify the returned setup token actually completes Passkey enrollment.
+	chalRec, chalOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/challenge", map[string]any{
+		"purpose":    "register",
+		"setupToken": setupTok,
+	}, nil, map[string]string{
+		"Origin":          hubOrigin,
+		"X-Orbit-Request": "1",
+	})
+	if chalRec.Code != http.StatusOK {
+		t.Fatalf("register challenge with setup token failed: %d %v", chalRec.Code, chalOut)
+	}
+	chal, _ := chalOut["challenge"].(string)
+	rpID, _ := chalOut["rpId"].(string)
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credID := []byte("setup-link-cred-1")
+	attObj := makeTestAttestationObject(rpID, credID, &priv.PublicKey, 0x45, 1)
+	cdJSON, err := json.Marshal(map[string]any{
+		"type":        "webauthn.create",
+		"challenge":   chal,
+		"origin":      hubOrigin,
+		"crossOrigin": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verRec, verOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/verify", map[string]any{
+		"purpose":    "register",
+		"setupToken": setupTok,
+		"credential": map[string]any{
+			"id": armB64.EncodeToString(credID),
+			"response": map[string]any{
+				"clientDataJSON":    armB64.EncodeToString(cdJSON),
+				"attestationObject": armB64.EncodeToString(attObj),
+			},
+		},
+	}, chalRec.Result().Cookies(), map[string]string{
+		"Origin":          hubOrigin,
+		"X-Orbit-Request": "1",
+	})
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("register verify with setup token failed: %d %v", verRec.Code, verOut)
+	}
+
+	// Once a Passkey is enrolled, setup-link must reject with 409 ERR_PASSKEY_ALREADY_ENROLLED.
+	dupRec, dupOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/setup-link", map[string]any{}, nil, map[string]string{
+		"Authorization":   "Bearer " + fullTok,
+		"Origin":          hubOrigin,
+		"X-Orbit-Request": "1",
+	})
+	if dupRec.Code != http.StatusConflict || dupOut["code"] != "ERR_PASSKEY_ALREADY_ENROLLED" {
+		t.Fatalf("expected 409 ERR_PASSKEY_ALREADY_ENROLLED once enrolled, got %d %v", dupRec.Code, dupOut)
+	}
+}
+
+func TestArmOriginPrecedenceBehindTailscaleServe(t *testing.T) {
+	srv, _, workerTok, fullTok := newPasskeyTestServer(t, "http://127.0.0.1:4310")
+	srv.mu.Lock()
+	srv.hubCfg.ListenAddr = "127.0.0.1:4310"
+	srv.hubCfg.HubOrigin = "http://127.0.0.1:4310"
+	srv.dynNet.TailscaleShared = true
+	srv.dynNet.TailscaleOrigin = "https://hub.example.ts.net:8443"
+	srv.mu.Unlock()
+
+	tsHost := "hub.example.ts.net:8443"
+	tsOrigin := "https://" + tsHost
+
+	makeReq := func(path string, body map[string]any, bearer, host, proto, origin, remoteAddr string) (*httptest.ResponseRecorder, map[string]any) {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+		req.Host = host
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if proto != "" {
+			req.Header.Set("X-Forwarded-Proto", proto)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rec := httptest.NewRecorder()
+		srv.router.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec, out
+	}
+
+	// Remote proxied POST /api/v1/arm/requests mints Tailscale HTTPS approveUrl.
+	reqRec, reqOut := makeReq("/api/v1/arm/requests", map[string]any{}, workerTok, tsHost, "https", "", "192.0.2.9:12345")
+	if reqRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 from proxied POST /api/v1/arm/requests, got %d %v", reqRec.Code, reqOut)
+	}
+	if approveURL, _ := reqOut["approveUrl"].(string); !strings.HasPrefix(approveURL, tsOrigin+"/arm/") {
+		t.Fatalf("expected approveUrl with %s prefix, got %q", tsOrigin, approveURL)
+	}
+
+	// Remote request with Tailscale Origin mints Tailscale HTTPS setupUrl.
+	setupRemoteRec, setupRemoteOut := makeReq("/api/v1/arm/setup-link", map[string]any{}, fullTok, tsHost, "https", tsOrigin, "192.0.2.9:12345")
+	if setupRemoteRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from remote POST /api/v1/arm/setup-link, got %d %v", setupRemoteRec.Code, setupRemoteOut)
+	}
+	if setupURL, _ := setupRemoteOut["setupUrl"].(string); !strings.HasPrefix(setupURL, tsOrigin+"/arm?setup=") {
+		t.Fatalf("expected remote setupUrl with %s prefix, got %q", tsOrigin, setupURL)
+	}
+
+	// Local desktop request (loopback RemoteAddr + 127.0.0.1 Origin) still prefers active Tailscale HTTPS origin.
+	setupLocalRec, setupLocalOut := makeReq("/api/v1/arm/setup-link", map[string]any{}, fullTok, "127.0.0.1:4310", "", "http://127.0.0.1:4310", "127.0.0.1:54321")
+	if setupLocalRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from local desktop POST /api/v1/arm/setup-link, got %d %v", setupLocalRec.Code, setupLocalOut)
+	}
+	setupLocalURL, _ := setupLocalOut["setupUrl"].(string)
+	if !strings.HasPrefix(setupLocalURL, tsOrigin+"/arm?setup=") {
+		t.Fatalf("expected local desktop setupUrl with %s prefix, got %q", tsOrigin, setupLocalURL)
+	}
+	parsedLocal, err := url.Parse(setupLocalURL)
+	if err != nil {
+		t.Fatalf("invalid local setupUrl %q: %v", setupLocalURL, err)
+	}
+	setupTok := parsedLocal.Query().Get("setup")
+	chalRec, chalOut := makeReq("/api/v1/arm/challenge", map[string]any{
+		"purpose":    "register",
+		"setupToken": setupTok,
+	}, fullTok, tsHost, "https", tsOrigin, "192.0.2.9:12345")
+	if chalRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from POST /api/v1/arm/challenge with Tailscale origin, got %d %v", chalRec.Code, chalOut)
+	}
+
+	// When TailscaleOrigin is empty (pure loopback Hub) and an unallowlisted Host arrives from non-loopback,
+	// POST /api/v1/arm/setup-link must reject with 400 ERR_WEBAUTHN_DOMAIN_REQUIRED.
+	srv2, _, _, fullTok2 := newPasskeyTestServer(t, "http://127.0.0.1:4310")
+	srv2.mu.Lock()
+	srv2.hubCfg.ListenAddr = "127.0.0.1:4310"
+	srv2.hubCfg.HubOrigin = "http://127.0.0.1:4310"
+	srv2.dynNet.TailscaleShared = false
+	srv2.dynNet.TailscaleOrigin = ""
+	srv2.mu.Unlock()
+	b, _ := json.Marshal(map[string]any{})
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/arm/setup-link", bytes.NewReader(b))
+	badReq.Host = "unconfigured.example.ts.net:8443"
+	badReq.RemoteAddr = "192.0.2.9:12345"
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set("X-Forwarded-Proto", "https")
+	badReq.Header.Set("X-Orbit-Request", "1")
+	badReq.Header.Set("Authorization", "Bearer "+fullTok2)
+	badRec := httptest.NewRecorder()
+	srv2.router.ServeHTTP(badRec, badReq)
+	var badOut map[string]any
+	_ = json.Unmarshal(badRec.Body.Bytes(), &badOut)
+	if badRec.Code != http.StatusBadRequest || badOut["code"] != "ERR_WEBAUTHN_DOMAIN_REQUIRED" {
+		t.Fatalf("expected 400 ERR_WEBAUTHN_DOMAIN_REQUIRED for unallowlisted Host, got %d %v", badRec.Code, badOut)
+	}
+}

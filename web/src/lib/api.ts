@@ -12,9 +12,12 @@ import type {
   ArmChallengeResponse,
   ArmDisarmResponse,
   ArmRequestView,
+  ArmSetupLinkResponse,
   ArmStatusResponse,
   ArmVerifyRequest,
   ArmVerifyResponse,
+  CreateArmRequestBody,
+  CreateArmRequestResponse,
   BusBackplaneResponse,
   BusMessagePeekResponse,
   WorkspacePresence,
@@ -307,7 +310,7 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
     method,
     body,
     headers,
-    credentials: 'omit', // Cookie-less auth discipline (RFC 6265 §8.5)
+    credentials: init.credentials ?? 'omit', // Cookie-less auth discipline by default (RFC 6265 §8.5)
   });
 
   if (!resp.ok) {
@@ -1376,10 +1379,25 @@ export const api = {
     return apiFetch<ArmStatusResponse>('/api/v1/arm/status');
   },
 
+  createArmSetupLink(): Promise<ArmSetupLinkResponse> {
+    return apiFetch<ArmSetupLinkResponse>('/api/v1/arm/setup-link', {
+      method: 'POST',
+      json: {},
+    });
+  },
+
+  createArmRequest(req: CreateArmRequestBody): Promise<CreateArmRequestResponse> {
+    return apiFetch<CreateArmRequestResponse>('/api/v1/arm/requests', {
+      method: 'POST',
+      json: req,
+    });
+  },
+
   requestArmChallenge(req: ArmChallengeRequest): Promise<ArmChallengeResponse> {
     return apiFetch<ArmChallengeResponse>('/api/v1/arm/challenge', {
       method: 'POST',
       json: req,
+      credentials: 'same-origin',
     });
   },
 
@@ -1387,6 +1405,7 @@ export const api = {
     return apiFetch<ArmVerifyResponse>('/api/v1/arm/verify', {
       method: 'POST',
       json: req,
+      credentials: 'same-origin',
     });
   },
 
