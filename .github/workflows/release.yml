@@ -112,7 +112,7 @@ jobs:
               if ($pj == null or ([$p] | any(IN("failure", "timed_out", "startup_failure", "action_required")))) then "privacy_failed"
               elif ([$v, $wf] | any(IN("failure", "timed_out", "startup_failure", "action_required"))) then "verify_failed"
               elif ($p == "success" and $v == "success" and $xcompile == "success" and $wf == "success") then "verified"
-              elif ($p == "success" and $v == "skipped" and $wf == "success") then "privacy_only"
+              elif ($p == "success" and ($v == "skipped" or ($v == "success" and $xcompile == "skipped")) and $wf == "success") then "privacy_only"
               else "unverified" end'
           }
 
@@ -160,11 +160,11 @@ jobs:
             exit 0
           fi
 
-          # Normal master pushes run Privacy Hygiene (including attribution on the
-          # merged commit) and skip Build, Test & Cross-Compile when already verified
-          # on the PR. Optimistically reuse the newest substantive PR run when it
-          # passed on the identical Git tree after base_parent; otherwise fall through
-          # to fallback-verify on GITHUB_SHA rather than blocking the release.
+          # Non-docs master pushes run full Build, Test & Cross-Compile directly and
+          # are handled above. For skipped (docs-only) master pushes, optimistically
+          # reuse the newest substantive PR run when it passed on the identical Git
+          # tree after base_parent; otherwise fall through to zero-retry fallback-verify
+          # on GITHUB_SHA rather than blocking the release.
           if [[ -n "$privacy_ok_url" ]]; then
             release_commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}")
             release_tree=$(jq -r '.commit.tree.sha' <<< "$release_commit")

@@ -63,7 +63,7 @@ h8o open
 
 ## Releases & CI
 
-Ordinary pushes to `master` run only the privacy check. To run full CI, include `[ci]`, `[test]`, or `[verify]` in the head commit message, or run `gh workflow run ci.yml -r master`. Pull requests also run the full suite unless they change only documentation.
+Pushes to `master` and pull requests run privacy hygiene plus the full CI suite unless they change only documentation (`docs/` or root-level `*.md` files). To force full CI on a docs-only `master` push, include `[ci]`, `[test]`, or `[verify]` in the head commit message, or run `gh workflow run ci.yml -r master`. Test steps run deterministically with zero automatic retries.
 
 Push a version tag or dispatch `release.yml` with a `tag` input. Release reuses a push or manual run only when both the privacy and build jobs passed together for the exact SHA. It blocks on failures and runs full CI for unverified commits. Packaging runs in parallel and publishes nine assets with `SHA256SUMS.txt`.
 

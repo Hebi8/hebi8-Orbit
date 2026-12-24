@@ -636,6 +636,7 @@ func TestCodexReviewInvariants(t *testing.T) {
 }
 
 func TestClientTokenRevocationDisconnectsWSAndInvalidatesWSTickets(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -779,6 +780,7 @@ func TestClientTokenRevocationDisconnectsWSAndInvalidatesWSTickets(t *testing.T)
 }
 
 func TestDeletePairedMachineDisconnectsClientWSAndInvalidatesTicket(t *testing.T) {
+	t.Parallel()
 	_, ts, _, _ := newOnboardingTestServer(t, true)
 	devHdrs := map[string]string{
 		"X-Orbit-Dev-Token": "test-dev-token-secret",
@@ -888,6 +890,7 @@ func TestDeletePairedMachineDisconnectsClientWSAndInvalidatesTicket(t *testing.T
 }
 
 func TestRevokeClientWSSyncCancelsAndAbortsReplay(t *testing.T) {
+	t.Parallel()
 	_, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -984,6 +987,7 @@ func TestRevokeClientWSSyncCancelsAndAbortsReplay(t *testing.T) {
 }
 
 func TestRevokeClientWSSyncBarrierBlocksInFlightReplayWrite(t *testing.T) {
+	t.Parallel()
 	srv, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -1078,6 +1082,7 @@ func TestRevokeClientWSSyncBarrierBlocksInFlightReplayWrite(t *testing.T) {
 }
 
 func TestRevokeClientWSConcurrentCallsWaitForSameWriteBarrier(t *testing.T) {
+	t.Parallel()
 	srv, ts, _, dataDir := newOnboardingTestServer(t, true)
 	ctx := context.Background()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
@@ -1216,5 +1221,99 @@ func TestRevokeClientWSConcurrentCallsWaitForSameWriteBarrier(t *testing.T) {
 	}
 	if st := websocket.CloseStatus(readErr); st != websocket.StatusPolicyViolation {
 		t.Fatalf("expected 1008 Policy Violation, got status=%v err=%v", st, readErr)
+	}
+}
+
+func TestRevokeClientWSWithStalledPeerReturnsPromptly(t *testing.T) {
+	t.Parallel()
+	_, ts, _, _ := newOnboardingTestServer(t, true)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	// Pair a client
+	codeResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/codes", protocol.CreatePairingCodeRequest{
+		Scope: protocol.PairingScopeClient,
+	}, devHdrs)
+	var created protocol.CreatePairingCodeResponse
+	_ = json.NewDecoder(codeResp.Body).Decode(&created)
+	codeResp.Body.Close()
+
+	pairResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/pair-client", protocol.PairClientRequest{
+		Code:       created.Code,
+		DeviceName: "stalled-peer-client",
+	}, map[string]string{"X-Orbit-Request": "1"})
+	var paired protocol.PairClientResponse
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	getTicket := func() string {
+		tResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/ws-ticket", nil, map[string]string{
+			"Authorization":   "Bearer " + paired.ClientToken,
+			"X-Orbit-Request": "1",
+		})
+		var tick protocol.WSTicketResponse
+		_ = json.NewDecoder(tResp.Body).Decode(&tick)
+		tResp.Body.Close()
+		if tick.Ticket == "" {
+			t.Fatalf("expected non-empty ws ticket")
+		}
+		return tick.Ticket
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Peer 1: never reads from the WebSocket (stalled peer).
+	stalledConn, _, err := websocket.Dial(ctx, wsBase+"/ws/client?sinceSeq=0&ticket="+getTicket(), nil)
+	if err != nil {
+		t.Fatalf("dial stalled WS failed: %v", err)
+	}
+	defer stalledConn.CloseNow()
+
+	// Peer 2: reads normally and must receive 1008 Policy Violation.
+	readerConn, _, err := websocket.Dial(ctx, wsBase+"/ws/client?sinceSeq=0&ticket="+getTicket(), nil)
+	if err != nil {
+		t.Fatalf("dial reader WS failed: %v", err)
+	}
+	defer readerConn.CloseNow()
+
+	// Drain initial frame on peer 2 so the reader socket is fully registered.
+	readInitCtx, readInitCancel := context.WithTimeout(ctx, 2*time.Second)
+	_, _, initErr := readerConn.Read(readInitCtx)
+	readInitCancel()
+	if initErr != nil {
+		t.Fatalf("initial read on readerConn failed: %v", initErr)
+	}
+
+	start := time.Now()
+	revResp := doOnbJSONReq(t, ts, http.MethodDelete, "/api/clients/"+paired.TokenID, nil, devHdrs)
+	elapsed := time.Since(start)
+	revResp.Body.Close()
+	if revResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on revoke, got %d", revResp.StatusCode)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("revocation with stalled peer took %s, expected < 1.5s", elapsed)
+	}
+
+	// Reading peer must still receive 1008 Policy Violation cleanly.
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer readCancel()
+	var closedErr error
+	for i := 0; i < 20; i++ {
+		_, _, err := readerConn.Read(readCtx)
+		if err != nil {
+			closedErr = err
+			break
+		}
+	}
+	if closedErr == nil {
+		t.Fatalf("expected close on readerConn after revoke")
+	}
+	if st := websocket.CloseStatus(closedErr); st != websocket.StatusPolicyViolation {
+		t.Fatalf("expected 1008 Policy Violation on readerConn, got status=%v err=%v", st, closedErr)
 	}
 }
