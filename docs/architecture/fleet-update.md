@@ -82,4 +82,4 @@ When Developer ID signing and either notary credential set are available, `scrip
 
 ## CI verification and release packaging
 
-Ordinary pushes to `master` check privacy only. The [CI and release runbook](ci-and-release.md) describes how Release verifies the exact commit before packaging and checks all nine assets before generating `SHA256SUMS.txt`. Tags with a suffix such as `-rc.1` produce prereleases, keeping them out of `/releases/latest` for `channel=stable`.
+Ordinary non-docs pushes to `master` run `Privacy Hygiene` and full `Build, Test & Cross-Compile`; docs-only pushes run privacy only unless `[ci]`, `[test]`, or `[verify]` is present. The [CI and release runbook](ci-and-release.md) describes how Release verifies the exact commit before packaging and checks all nine assets before generating `SHA256SUMS.txt`. Tags with a suffix such as `-rc.1` produce prereleases, keeping them out of `/releases/latest` for `channel=stable`.

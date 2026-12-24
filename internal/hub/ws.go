@@ -25,9 +25,11 @@ const (
 
 var (
 	errWSRevoked      = errors.New("client websocket revoked")
-	wsPingInterval    = 25 * time.Second
-	wsPingTimeout     = 10 * time.Second
-	wsPingMaxFailures = 2
+	wsPingInterval       = 25 * time.Second
+	wsPingTimeout        = 10 * time.Second
+	wsPingMaxFailures    = 2
+	wsWriteBarrierTimeout = 350 * time.Millisecond
+	wsRevokeCloseTimeout  = 3 * time.Second
 )
 
 type brokerSub struct {
@@ -266,7 +268,6 @@ type clientWSConn struct {
 	writeCancel   context.CancelFunc
 	clientTokenID string
 	revoked       atomic.Bool
-	closeDone     chan struct{}
 	ephemeralCh   chan protocol.WSServerMessage
 }
 
@@ -389,8 +390,9 @@ func (s *Server) revokeClientTokenSessions(clientTokenID string) {
 				targets = append(targets, c)
 				delete(s.clientWSConns, c)
 				// 1. Synchronously mark revoked and cancel query ctx under clientWSMu.
-				//    Defer writeCancel until any active frame finishes flushing (up to 500ms) so
-				//    coder/websocket does not abort a mid-write frame with CloseNow/EOF before 1008.
+				//    Defer writeCancel until any active frame finishes flushing (bounded by
+				//    wsWriteBarrierTimeout) so coder/websocket does not abort a mid-write frame
+				//    with CloseNow/EOF before handleClientWS flushes 1008 Policy Violation.
 				c.revoked.Store(true)
 				c.cancel()
 			}
@@ -406,46 +408,60 @@ func (s *Server) revokeClientTokenSessions(clientTokenID string) {
 		s.inFlightRevokes[clientTokenID] = doneCh
 		s.clientWSMu.Unlock()
 
-		// 2. Synchronization barrier: wait for every in-flight writeData() to release writeMu
-		//    BEFORE clearing inFlightRevokes and returning (so concurrent revokes also wait!).
+		// 2. Parallel synchronization barrier: wait concurrently for every in-flight writeData()
+		//    to release writeMu under a single shared deadline BEFORE clearing inFlightRevokes
+		//    and returning (so multiple slow tabs cannot multiply past the HTTP SLA, and
+		//    concurrent revokes also wait!). For any target still holding writeMu at deadline,
+		//    cancel its write context and wait for release. The handler goroutine owns writing
+		//    and flushing the 1008 Policy Violation close frame before CloseNow().
+		deadlineCtx, deadlineCancel := context.WithTimeout(context.Background(), wsWriteBarrierTimeout)
+		var wg sync.WaitGroup
+		wg.Add(len(targets))
 		for _, c := range targets {
-			acquired := make(chan struct{})
 			go func(target *clientWSConn) {
-				target.writeMu.Lock()
-				target.writeMu.Unlock()
-				close(acquired)
-			}(c)
-			select {
-			case <-acquired:
-			case <-time.After(500 * time.Millisecond):
-				if c.writeCancel != nil {
-					c.writeCancel()
-				}
-				<-acquired
-			}
-			if c.writeCancel != nil {
-				c.writeCancel()
-			}
-			// 3. Flush 1008 Policy Violation close frame asynchronously (1s fallback CloseNow).
-			go func(target *clientWSConn) {
-				defer close(target.closeDone)
-				done := make(chan struct{})
+				defer wg.Done()
+				acquired := make(chan struct{})
 				go func() {
-					_ = target.conn.Close(websocket.StatusPolicyViolation, "client token revoked")
-					close(done)
+					target.writeMu.Lock()
+					target.writeMu.Unlock()
+					close(acquired)
 				}()
 				select {
-				case <-done:
-				case <-time.After(1 * time.Second):
-					_ = target.conn.CloseNow()
+				case <-acquired:
+				case <-deadlineCtx.Done():
+					if target.writeCancel != nil {
+						target.writeCancel()
+					}
+					<-acquired
+				}
+				if target.writeCancel != nil {
+					target.writeCancel()
 				}
 			}(c)
 		}
+		wg.Wait()
+		deadlineCancel()
 
 		s.clientWSMu.Lock()
 		delete(s.inFlightRevokes, clientTokenID)
 		s.clientWSMu.Unlock()
 		close(doneCh)
+	}
+}
+
+func closeRevokedClientWS(conn *websocket.Conn) {
+	done := make(chan struct{})
+	go func() {
+		_ = conn.Close(websocket.StatusPolicyViolation, "client token revoked")
+		close(done)
+	}()
+	timer := time.NewTimer(wsRevokeCloseTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		_ = conn.CloseNow()
+		<-done
 	}
 }
 
@@ -506,7 +522,6 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		writeCtx:      writeCtx,
 		writeCancel:   writeCancel,
 		clientTokenID: clientTokenID,
-		closeDone:     make(chan struct{}),
 		ephemeralCh:   make(chan protocol.WSServerMessage, 32),
 	}
 	if !s.registerClientWS(ctx, wsEntry) {
@@ -516,11 +531,8 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.unregisterClientWS(wsEntry)
 		if wsEntry.revoked.Load() {
-			// Wait for the async 1008 Policy Violation close frame to finish writing before defer conn.CloseNow().
-			select {
-			case <-wsEntry.closeDone:
-			case <-time.After(1200 * time.Millisecond):
-			}
+			// Single owner close: write and flush 1008 Policy Violation before defer conn.CloseNow().
+			closeRevokedClientWS(conn)
 		}
 	}()
 

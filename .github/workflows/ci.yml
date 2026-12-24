@@ -14,10 +14,10 @@ on:
 permissions:
   contents: read
 
-# A reusable workflow inherits the caller's event and ref. Isolate each release run.
+# A reusable workflow inherits the caller's event and ref. Isolate each release and master push run.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ inputs.release_verify && github.run_id || github.ref }}
-  cancel-in-progress: ${{ !inputs.release_verify }}
+  group: ci-${{ github.event_name }}-${{ inputs.release_verify && github.run_id || (github.event_name == 'push' && github.sha || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   privacy:
@@ -51,15 +51,6 @@ jobs:
   verify:
     name: Build, Test & Cross-Compile
     needs: privacy
-    if: >-
-      inputs.release_verify ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' && (
-        contains(format('{0}', github.event.head_commit.message), '[ci]') ||
-        contains(format('{0}', github.event.head_commit.message), '[test]') ||
-        contains(format('{0}', github.event.head_commit.message), '[verify]')
-      ))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,13 +60,28 @@ jobs:
 
       - name: Check for documentation-only changes
         id: changes
-        if: ${{ !inputs.release_verify && github.event_name == 'pull_request' }}
+        if: >-
+          !inputs.release_verify &&
+          (github.event_name == 'pull_request' ||
+            (github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+              !github.event.forced &&
+              !contains(format('{0}', github.event.head_commit.message), '[ci]') &&
+              !contains(format('{0}', github.event.head_commit.message), '[test]') &&
+              !contains(format('{0}', github.event.head_commit.message), '[verify]')))
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCED_PUSH: ${{ github.event.forced }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
+          if [[ "${EVENT_NAME}" == "push" && "${FORCED_PUSH}" == "true" ]]; then
+            exit 0
+          fi
+          if [[ -z "${BASE_SHA}" || "${BASE_SHA}" =~ ^0+$ ]]; then
+            exit 0
+          fi
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "${BASE_SHA}" 2>/dev/null || exit 0
           fi
@@ -89,8 +95,13 @@ jobs:
           git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || exit 0
 
           # Check both sides of renames, including code moved into docs/.
+          # Use two-dot diff on push so rewritten histories never hide changes via merge-base.
           changed="$RUNNER_TEMP/changed-files"
-          git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$changed"
+          diff_range="$BASE_SHA...$HEAD_SHA"
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            diff_range="$BASE_SHA..$HEAD_SHA"
+          fi
+          git diff --name-only --no-renames -z "$diff_range" > "$changed"
           [[ -s "$changed" ]] || exit 0
           while IFS= read -r -d '' path; do
             [[ "$path" =~ ^(docs/|[^/]+\.md$) ]] || exit 0
@@ -135,8 +146,7 @@ jobs:
 
       - name: Run frontend tests
         if: *full
-        # Release verification retries a failed test once and annotates it as flaky.
-        run: pnpm --dir web test ${{ inputs.release_verify && '--retry=1 --reporter=default --reporter=./tests/support/flaky-reporter.mjs' || '' }}
+        run: pnpm --dir web test
 
       - name: Build embedded web UI
         if: *full
@@ -144,15 +154,15 @@ jobs:
 
       - name: Run Go vet & race tests (core + CLI)
         if: *full
-        run: ${{ inputs.release_verify && 'bash scripts/go-test-retry.sh .' || 'make test' }}
+        run: make test
 
       - name: Run Go vet & race tests (h8o-busd)
         if: *full
-        run: ${{ inputs.release_verify && 'bash scripts/go-test-retry.sh busd' || 'make test-bus' }}
+        run: make test-bus
 
       - name: Run Go vet & race tests (desktop)
         if: *full
-        run: ${{ inputs.release_verify && 'bash scripts/go-test-retry.sh desktop' || 'make test-desktop' }}
+        run: make test-desktop
 
       - name: Check pure-Go cross-platform builds
         if: *full

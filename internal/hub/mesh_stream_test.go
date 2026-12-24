@@ -590,7 +590,7 @@ func TestMesh_ReviewFixesP1(t *testing.T) {
 	}
 
 	// P1 #5: Continuous stream traffic extends past idleTTL up to hardTTL.
-	env.srv.MeshElevationGate().ArmMachine("vps-worker", 600*time.Millisecond, 150*time.Millisecond)
+	env.srv.MeshElevationGate().ArmMachine("vps-worker", 1600*time.Millisecond, 500*time.Millisecond)
 	workerRunnerHdr := http.Header{
 		"X-Orbit-Machine-Id": []string{"vps-worker"},
 		"Authorization":      []string{"Bearer " + env.workerToken},
@@ -608,7 +608,7 @@ func TestMesh_ReviewFixesP1(t *testing.T) {
 		if _, err := mc.ReadFrame(); err != nil {
 			t.Fatalf("tick %d ReadFrame failed before hardTTL: %v", i, err)
 		}
-		time.Sleep(55 * time.Millisecond) // 6 * 55ms = 330ms > 150ms idleTTL, < 600ms hardTTL
+		time.Sleep(120 * time.Millisecond) // 6 * 120ms = 720ms > 500ms idleTTL, < 1600ms hardTTL
 	}
 	// Now wait for hardTTL ceiling to terminate the stream.
 	hardErrCh := make(chan error, 1)
@@ -621,7 +621,7 @@ func TestMesh_ReviewFixesP1(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected stream close at hardTTL ceiling")
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(2500 * time.Millisecond):
 		t.Fatal("stream stayed alive past hardTTL ceiling")
 	}
 

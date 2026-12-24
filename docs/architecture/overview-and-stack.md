@@ -171,7 +171,7 @@ hebi8-Orbit/
 │       └── windows/                # ReviewOverlay, CodeReviewPane, ArtifactsPane
 ├── desktop/                        # 独立 Go 模块：egoist/mygo 极薄桌面壳 (WebView + 托管 Hub/Runner + SSH Config IDE 直拉 + setup.html)
 ├── configs/                        # 纯虚构脱敏样例（hub.example.yaml, machines.example.yaml, projects.example.yaml）
-├── scripts/                        # check-privacy.sh, check-attribution.py, go-test-retry.sh, install.sh, package-mac-app.sh
+├── scripts/                        # check-privacy.sh, check-attribution.py, install.sh, package-mac-app.sh
 └── docs/                           # 全部架构设计、UX 规格与历史归档（见 docs/README.md）
 ```
 

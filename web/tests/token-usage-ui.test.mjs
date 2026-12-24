@@ -87,36 +87,63 @@ function makeProcessEvents(attemptId) {
 
 async function renderTurn(attempt, extraEvents = []) {
   const qc = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   const tl = makeTimeline(attempt, extraEvents);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const reqUrl = String(url);
+    if (reqUrl.includes(`/api/attempts/${encodeURIComponent(attempt.attemptId)}/raw`)) {
+      return new Response(
+        JSON.stringify({ attemptId: attempt.attemptId, events: extraEvents }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${reqUrl}`);
+  };
   if (extraEvents.length > 0) {
     qc.setQueryData(['attempt-raw', attempt.attemptId], tl.events);
   }
-  await act(async () => {
-    root.render(
-      createElement(
-        QueryClientProvider,
-        { client: qc },
-        createElement(Turn, {
-          attempt,
-          index: 0,
-          isLast: true,
-          tl,
-          displayOnly: true,
-          rawEnabled: extraEvents.length > 0,
-        }),
-      ),
-    );
-  });
+  try {
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(Turn, {
+            attempt,
+            index: 0,
+            isLast: true,
+            tl,
+            displayOnly: true,
+            rawEnabled: extraEvents.length > 0,
+          }),
+        ),
+      );
+    });
+  } catch (err) {
+    await act(async () => root.unmount());
+    qc.clear();
+    globalThis.fetch = prevFetch;
+    host.remove();
+    throw err;
+  }
   return {
     host,
     unmount: async () => {
-      await act(async () => root.unmount());
-      host.remove();
+      try {
+        await act(async () => root.unmount());
+      } finally {
+        qc.clear();
+        globalThis.fetch = prevFetch;
+        host.remove();
+      }
     },
   };
 }

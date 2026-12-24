@@ -4,21 +4,21 @@ Keywords: release, pre-release, verify, tag, package, CI, [ci], [test], [verify]
 
 ## Choose a verification checkpoint
 
-Push CI runs only on the default branch, `master`. Every [CI run](../../.github/workflows/ci.yml) starts with `Privacy Hygiene` (`make check-privacy`). An ordinary push skips builds and tests.
+Push CI runs only on the default branch, `master`. Every [CI run](../../.github/workflows/ci.yml) starts with `Privacy Hygiene` (`make check-privacy`). Non-docs pushes to `master` run the full build and test suite automatically.
 
 Pull requests and pushes to `master` also check the incoming commit range for known assistant names in the author, committer and `Co-authored-by` trailers. The check covers every incoming commit, including commits behind merges. It leaves published history intact. Before integrating a branch, run `make check-attribution BASE=master TIP=feature-branch` and inspect the identities. The default range is `origin/master..HEAD`.
 
 | Trigger | Build, Test & Cross-Compile |
 | --- | --- |
-| Ordinary push to `master` | Skipped |
+| Push to `master` | Full suite unless the diff from `before` changes only `docs/` or root-level `*.md` files (falls back to full suite on zero/missing `before` SHA or force-pushes) |
 | Push to `master` with `[ci]`, `[test]`, or `[verify]` in the head commit message | Full suite, even for documentation |
 | Manual CI dispatch on any branch | Full suite |
 | Pull request | Full suite unless the diff from the merge base changes only `docs/` or root-level `*.md` files |
 | Release calls `fallback-verify` | Full suite for the release SHA |
 
-Only the three bracketed markers trigger a build on push. They are case-insensitive and apply to the last commit in the push. For example, `docs: prepare v0.3.7 [CI]` verifies the whole snapshot, including earlier daily changes.
+Only the three bracketed markers force a build on a docs-only push. They are case-insensitive and apply to the last commit in the push. For example, `docs: prepare v0.3.7 [CI]` verifies the whole snapshot, including earlier daily changes.
 
-Full CI checks generated protocol types, runs frontend tests, builds the web UI once, runs Go vet and race tests for the core, CLI, bus daemon and desktop client, and checks pure-Go builds in parallel for Linux, macOS and Windows.
+Full CI checks generated protocol types, runs frontend tests, builds the web UI once, runs Go vet and race tests for the core, CLI, bus daemon and desktop client, and checks pure-Go builds in parallel for Linux, macOS and Windows. All test steps run deterministically with zero automatic flaky retries.
 
 ## Verify before release
 
@@ -45,10 +45,10 @@ Release looks up push and manual CI runs for the exact SHA, sorted newest-first.
 
 1. Stop before packaging if any `master` `push` run for the SHA failed `Privacy Hygiene` (including commit attribution), or if the newest substantive direct (`push` or manual `workflow_dispatch`) run failed, timed out, failed to start, or requires action. A newer passing `workflow_dispatch` run supersedes an earlier transient `Build, Test & Cross-Compile` failure on the same SHA, while a failed `push` `Privacy Hygiene` run must be rerun in place (`gh run rerun`) or fixed by a new commit.
 2. Reuse the newest substantive direct run when both `Privacy Hygiene` and the full `Build, Test & Cross-Compile` suite (including cross-platform builds) succeeded.
-3. For an ordinary `master` merge commit where `Privacy Hygiene` passed on `master` and `Build, Test & Cross-Compile` was skipped, optimistically reuse the newest substantive `pull_request` CI run for the merged `master`-targeted PR when the PR head shares the exact Git tree SHA, ran after the parent commit landed on `master`, and completed all non-docs verification steps without failure.
+3. For a skipped (docs-only) `master` merge commit where `Privacy Hygiene` passed on `master` and `Build, Test & Cross-Compile` was skipped, optimistically reuse the newest substantive `pull_request` CI run for the merged `master`-targeted PR when the PR head shares the exact Git tree SHA, ran after the parent commit landed on `master`, and completed all non-docs verification steps without failure.
 4. Otherwise run `fallback-verify` once. This covers failed or unreusable PR CI runs (such as branch-deletion races or transient PR test failures), direct unverified pushes, documentation-only PRs, diverged merges, and cancelled or missing builds.
 
-`fallback-verify` retries a failed test once so a timing-sensitive test cannot block a release on its own. Vitest runs with `--retry=1`, and each Go module runs through [`scripts/go-test-retry.sh`](../../scripts/go-test-retry.sh), which reruns only the failed packages. A test that passes only on the retry appears as a `Flaky … test` warning annotation and in the job summary; fix it rather than relying on the retry. A second failure still stops the release. Pull requests, manual CI and `[ci]` pushes keep the single-run behavior.
+`fallback-verify` runs the exact same zero-retry test suite as pull requests, `master` pushes, and manual CI runs. Any failure stops the release until its root cause is fixed.
 
 ## Package and publish
 

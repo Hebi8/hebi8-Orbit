@@ -34,8 +34,8 @@ make check-attribution  # checks origin/master..HEAD, or specify BASE and TIP be
 
 Keywords: release, pre-release, verify, tag, package, CI, [ci], [test], [verify], 发版, 发布, 预发布测试, 发版前测试, 打 tag, 跑 CI
 
-- Ordinary pushes to `master` run only `Privacy Hygiene` (about 3 seconds, zero build or test minutes).
-- Full CI runs for a `master` push whose head commit contains `[ci]`, `[test]`, or `[verify]` (case-insensitive), a manual `gh workflow run ci.yml -r <branch>`, a code PR, or the Release workflow's `fallback-verify` job.
+- Pushes to `master` run `Privacy Hygiene` and full `Build, Test & Cross-Compile` automatically unless the diff touches only `docs/` or root-level `*.md` files.
+- Docs-only PRs and docs-only `master` pushes skip `Build, Test & Cross-Compile` (on `master` pushes, `[ci]`, `[test]`, or `[verify]` in the head commit message overrides the skip), while `gh workflow run ci.yml -r <branch>` and Release's `fallback-verify` job always run the full suite. All CI test steps run deterministically with zero automatic flaky retries.
 - Never push, tag, or publish a release without explicit user instruction. Once authorized, use `gh workflow run release.yml -r master -f tag=vX.Y.Z` or run `git tag vX.Y.Z && git push origin vX.Y.Z` at the intended commit. A suffix such as `-rc.1` marks a prerelease.
 
 See [docs/architecture/ci-and-release.md](docs/architecture/ci-and-release.md) for the verification gate and [docs/architecture/fleet-update.md](docs/architecture/fleet-update.md) for updater behavior.
