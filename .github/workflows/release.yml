@@ -354,6 +354,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, orbit-mini]
     env:
       VERSION: ${{ needs.gate.outputs.version }}
+      GOENV: "off"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
