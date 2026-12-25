@@ -92,6 +92,10 @@ export function resolveStoredOrServerLocalMachineId(params: {
   if (params.storedLocalSource === 'explicit' && stored) {
     return stored;
   }
+  const metaLocal = readDesktopLocalMachineIdMeta();
+  if (metaLocal) {
+    return metaLocal;
+  }
   if (params.desktopViewerOnly || isDesktopRemoteViewerOnly()) {
     return '';
   }

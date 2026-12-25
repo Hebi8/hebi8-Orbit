@@ -368,7 +368,10 @@ function AuthHandoffScreen({ code }: { code: string }) {
       .then((res) => {
         if (cancelled) return;
         setStoredClientToken(res.clientToken);
-        if (res.machineId && !isDesktopRemoteViewerOnly()) {
+        const metaLocal = readDesktopLocalMachineIdMeta();
+        if (metaLocal) {
+          setLocalMachineId(metaLocal, 'auto');
+        } else if (res.machineId && !isDesktopRemoteViewerOnly()) {
           setLocalMachineId(res.machineId, 'auto');
         }
         replaceHash(paths.home());
@@ -474,6 +477,7 @@ export function App() {
   const failoverBannerDismissedKey = useWorkbenchStore((s) => s.failoverBannerDismissedKey);
   const dismissFailoverBanner = useWorkbenchStore((s) => s.dismissFailoverBanner);
   const [desktopViewerOnly, setDesktopViewerOnly] = useState(() => isDesktopRemoteViewerOnly());
+  const [desktopRunnerId, setDesktopRunnerId] = useState(() => readDesktopLocalMachineIdMeta());
 
   // Hydrate desktop local machine identity from gateway-injected meta or desktop bridge
   // when localStorage does not yet record one (e.g. Tailscale origin on a local mac-node).
@@ -483,16 +487,17 @@ export function App() {
     const { localMachineId, localMachineIdSource: src } = useWorkbenchStore.getState();
     if (isDesktopRemoteViewerOnly()) {
       setDesktopViewerOnly(true);
+      setDesktopRunnerId('');
       if (localMachineId && src !== 'explicit') {
         setLocalMachineId('', 'auto');
       }
       return;
     }
-    if (src === 'explicit' && localMachineId) return;
     const metaId = readDesktopLocalMachineIdMeta();
     if (metaId) {
       setDesktopViewerOnly(false);
-      if (metaId !== localMachineId) {
+      setDesktopRunnerId(metaId);
+      if (!(src === 'explicit' && localMachineId) && metaId !== localMachineId) {
         setLocalMachineId(metaId, 'auto');
       }
       return;
@@ -506,15 +511,19 @@ export function App() {
         const cur = useWorkbenchStore.getState();
         if (status.localRunnerId === '') {
           setDesktopViewerOnly(true);
+          setDesktopRunnerId('');
           if (cur.localMachineId && cur.localMachineIdSource !== 'explicit') {
             setLocalMachineId('', 'auto');
           }
           return;
         }
         const runnerId = status.localRunnerId?.trim();
-        if (runnerId && !cur.localMachineId) {
+        if (runnerId) {
           setDesktopViewerOnly(false);
-          setLocalMachineId(runnerId, 'auto');
+          setDesktopRunnerId(runnerId);
+          if (!(cur.localMachineIdSource === 'explicit' && cur.localMachineId) && cur.localMachineId !== runnerId) {
+            setLocalMachineId(runnerId, 'auto');
+          }
         }
       })
       .catch(() => {});
@@ -524,16 +533,17 @@ export function App() {
   }, [setLocalMachineId]);
 
   // Auto-hydrate current client device identity from server-authenticated bootstrap
-  // without ever overriding an explicit user claim or a remote viewer-only desktop profile.
+  // without ever overriding an explicit user claim, a desktop-injected Runner identity, or a remote viewer-only desktop profile.
   const serverCurrentMachineId = confirmedBoot?.setup?.currentMachineId;
   useEffect(() => {
     if (!serverCurrentMachineId || desktopViewerOnly || isDesktopRemoteViewerOnly()) return;
+    if (desktopRunnerId || readDesktopLocalMachineIdMeta()) return;
     const { localMachineId, localMachineIdSource: src } = useWorkbenchStore.getState();
     if (src === 'explicit' && localMachineId) return;
     if (serverCurrentMachineId !== localMachineId) {
       setLocalMachineId(serverCurrentMachineId, 'auto');
     }
-  }, [serverCurrentMachineId, desktopViewerOnly, setLocalMachineId]);
+  }, [serverCurrentMachineId, desktopViewerOnly, desktopRunnerId, setLocalMachineId]);
 
   // Sync global preferred IDE from confirmed Hub bootstrap without clobbering in-flight local picks.
   const serverPreferredIDE = confirmedBoot?.setup?.preferredIde;

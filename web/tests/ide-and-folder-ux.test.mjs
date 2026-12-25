@@ -609,4 +609,38 @@ test('mounted App preserves explicit one-click local claim against bootstrap cur
 
   expect(store.getState().localMachineId).toBe('');
   expect(host.querySelector('.ide-main')?.getAttribute('title')).toContain('ssh ');
+
+  // Part C: Re-paired local Runner B ('machine-b') connected to remote Hub A ('machine-a'):
+  // Even when a legacy credential returns currentMachineId='machine-a' from handoff/bootstrap,
+  // desktop-injected orbit-local-machine-id ('machine-b') MUST take precedence so remote projects on
+  // 'machine-a' stay SSH while local projects on 'machine-b' open locally.
+  await act(async () => root.unmount());
+  qc.clear();
+  localStorage.clear();
+  sessionStorage.clear();
+  store.setState({ localMachineId: '', localMachineIdSource: '', toast: null });
+  root = createRoot(host);
+
+  const localMeta = document.createElement('meta');
+  localMeta.name = 'orbit-local-machine-id';
+  localMeta.content = 'machine-b';
+  document.head.appendChild(localMeta);
+
+  window.happyDOM.setURL('http://127.0.0.1:54321/?orbitDesktop=1&desktopHelper=4321#/p/proj-1');
+  detectAndRememberDesktopShell();
+  api.requestDesktopAuthHandoff = vi.fn(async () => ({ code: 'ahc_repaired' }));
+  api.claimAuthHandoff = vi.fn(async () => ({ clientToken: 'ock_legacy_a', machineId: 'machine-a' }));
+  api.bootstrap = vi.fn(async () => ({
+    ...bootPayload,
+    // Project anchored on remote Hub 'machine-a' MUST stay SSH, never misclassified as local!
+    projects: [{ ...project, anchors: { 'primary-dev': { machine: 'machine-a', repoPath: '/home/orbit/repo' } } }],
+  }));
+
+  await render(h(App));
+  await vi.waitFor(() => {
+    expect(host.querySelector('.ide-main')).toBeTruthy();
+  });
+
+  expect(store.getState().localMachineId).toBe('machine-b');
+  expect(host.querySelector('.ide-main')?.getAttribute('title')).toContain('ssh ');
 });
