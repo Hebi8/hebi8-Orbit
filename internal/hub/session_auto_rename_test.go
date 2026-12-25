@@ -23,19 +23,20 @@ func TestSessionAutoRenameFromACPTitleAndTerminalState(t *testing.T) {
 			{Adapter: protocol.AdapterCodex, State: protocol.AgentStateReady, Enabled: true},
 		},
 	})
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		_, bRaw := env.doAPI(t, http.MethodGet, "/api/bootstrap", nil, nil)
 		var boot protocol.BootstrapResponse
 		if json.Unmarshal(bRaw, &boot) == nil {
 			for _, m := range boot.Machines {
-				if m.MachineID == "hub-node" && len(m.Agents) >= 2 {
+				if m.MachineID == "hub-node" && len(m.Agents) >= 2 && len(m.Adapters) >= 2 {
 					goto ready
 				}
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
+	t.Fatalf("timed out waiting for hub-node agents report to advertise 2 adapters")
 ready:
 
 	// 1. Untitled task auto-renames live from ACP session_info_update frame.
@@ -60,7 +61,7 @@ ready:
 		Title:             "  Fix WebSocket reconnect drops  ",
 		ObservedAt:        2000,
 	})
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if got, err := env.st.GetTask(ctx, autoTask.Task.TaskID); err == nil && got.Title == "Fix WebSocket reconnect drops" {
 			break

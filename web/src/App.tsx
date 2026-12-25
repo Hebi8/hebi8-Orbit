@@ -506,6 +506,11 @@ export function App() {
   useEffect(() => applyThemeToDocument(theme), [theme]);
   useEffect(() => applyLocaleToDocument(orbitLocale), [orbitLocale]);
   useEffect(() => {
+    if (bootQ.data?.voiceSettings) {
+      useWorkbenchStore.getState().setVoiceSettings(bootQ.data.voiceSettings);
+    }
+  }, [bootQ.data?.voiceSettings]);
+  useEffect(() => {
     const closeNav = () => setMobileNavOpen(false);
     window.addEventListener('hashchange', closeNav);
     return () => window.removeEventListener('hashchange', closeNav);

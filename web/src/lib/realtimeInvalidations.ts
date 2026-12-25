@@ -547,6 +547,11 @@ export function collectInvalidations(
       add('network-settings');
       continue;
     }
+    if (kind === 'voice.settings_changed') {
+      add('bootstrap');
+      add('voice-settings');
+      continue;
+    }
     if (kind.startsWith('annotation.')) {
       add('delivery', deliveryId);
       add('delivery', strField(p, 'resolutionDeliveryId'));

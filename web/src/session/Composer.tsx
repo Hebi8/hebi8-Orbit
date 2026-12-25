@@ -94,6 +94,7 @@ export interface SessionComposerProps {
   placeholder?: string;
   topSlot?: (appendDraft?: (text: string) => void) => ReactNode;
   onOpenReview?: () => void;
+  changedPaths?: readonly string[];
 }
 
 export interface StandaloneComposerProps {
@@ -130,6 +131,9 @@ export interface StandaloneComposerProps {
   refProminent?: boolean;
   chipsSlot?: ReactNode;
   topSlot?: ReactNode;
+  voiceScopeKey?: string;
+  voiceDraftKey?: string;
+  voiceProject?: ProjectView | null;
 }
 
 export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
@@ -641,6 +645,11 @@ interface ComposerViewProps {
   contextUsage?: ContextUsage | null;
   tokenUsage?: TaskTokenUsageSummary | null;
   actionSlot: ReactNode;
+  voiceScopeKey?: string;
+  voiceDraftKey?: string;
+  voiceProject?: ProjectView | null;
+  voiceTask?: Pick<TaskSummary, 'projectId' | 'title'> | Pick<ChildTaskView, 'projectId' | 'title'> | null;
+  voiceChangedPaths?: readonly string[];
 }
 
 /**
@@ -698,6 +707,11 @@ function ComposerView({
   contextUsage,
   tokenUsage,
   actionSlot,
+  voiceScopeKey,
+  voiceDraftKey,
+  voiceProject,
+  voiceTask,
+  voiceChangedPaths,
 }: ComposerViewProps) {
   const resting = useResting();
   const qc = useQueryClient();
@@ -1001,7 +1015,15 @@ function ComposerView({
             />
           )}
           <VoiceInputButton
-            key={`${currentTaskId ?? 'standalone'}:${editingScopeKey ?? (workerLabel ? `w:${workerLabel}` : 'draft')}`}
+            scopeKey={
+              voiceScopeKey ??
+              `${currentTaskId ?? 'standalone'}:${editingScopeKey ?? (workerLabel ? `w:${workerLabel}` : 'draft')}`
+            }
+            persistentDraftKey={voiceDraftKey}
+            inDrawer={inDrawer}
+            project={voiceProject}
+            task={voiceTask}
+            changedPaths={voiceChangedPaths}
             value={value}
             onChange={onChange}
             textareaRef={textareaRef}
@@ -1290,6 +1312,9 @@ function StandaloneComposer(props: StandaloneComposerProps) {
       indicatorMode={props.indicatorMode ?? 'quota'}
       contextUsage={props.contextUsage}
       actionSlot={actionSlot}
+      voiceScopeKey={props.voiceScopeKey}
+      voiceDraftKey={props.voiceDraftKey}
+      voiceProject={props.voiceProject}
     />
   );
 }
@@ -1317,6 +1342,7 @@ function SessionComposer({
   placeholder: placeholderProp,
   topSlot,
   onOpenReview,
+  changedPaths,
 }: SessionComposerProps) {
   const qc = useQueryClient();
   const ime = useImeGuard();
@@ -1947,6 +1973,17 @@ function SessionComposer({
       machines={machines}
       machineId={machineId}
       currentTaskId={task.taskId}
+      voiceScopeKey={
+        editing
+          ? `${task.taskId}:edit:${editing.inputId}`
+          : worker
+            ? `${task.taskId}:w:${worker}`
+            : `${task.taskId}:draft`
+      }
+      voiceDraftKey={!editing && !worker ? task.taskId : undefined}
+      voiceProject={projects.find((p) => p.projectId === task.projectId) ?? null}
+      voiceTask={task}
+      voiceChangedPaths={changedPaths}
       refProminent={isPA}
       availableAdapters={availableAdapters}
       effectiveAdapter={effectiveAdapter}

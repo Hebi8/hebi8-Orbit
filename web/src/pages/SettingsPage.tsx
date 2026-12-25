@@ -16,6 +16,7 @@ import {
   useDesktopLocalUpdate,
   useFleetUpdates,
   useNetworkSettings,
+  useVoiceSettings,
 } from '../hooks/queries';
 import { api, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
@@ -69,6 +70,7 @@ export function SettingsPage({
 }) {
   const qc = useQueryClient();
   const netQ = useNetworkSettings(true);
+  const voiceQ = useVoiceSettings(true);
   const clientsQ = useClientDevices(true);
   const inDesktop = isDesktopShell();
   const hasDesktopHelper = hasDesktopBridge();
@@ -189,6 +191,7 @@ export function SettingsPage({
     void qc.invalidateQueries({ queryKey: ['bootstrap'] });
     void qc.invalidateQueries({ queryKey: ['machines'] });
     void qc.invalidateQueries({ queryKey: ['network-settings'] });
+    void qc.invalidateQueries({ queryKey: ['voice-settings'] });
     void qc.invalidateQueries({ queryKey: ['client-devices'] });
   };
 
@@ -270,6 +273,7 @@ export function SettingsPage({
                 discoveryId={discoveryId}
                 inDesktop={inDesktop}
                 hasCurrentClient={Boolean(boot.setup?.currentClientId)}
+                voiceSettings={voiceQ.data ?? boot.voiceSettings ?? undefined}
                 onRefreshAll={refreshAll}
                 onCopyValue={(val, label) => void copyValue(val, label)}
               />

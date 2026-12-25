@@ -29,6 +29,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/speech"
 )
 
 const (
@@ -69,6 +71,8 @@ type LoopbackGatewayOptions struct {
 	DistFS            fs.FS
 	GetSetupPort      func() int
 	GetLocalMachineID func(hubURL string) string
+	SpeechManager     *speech.Manager
+	SpeechProbe       func() speech.Status
 	HTTPClient        *http.Client
 	WSDialer          func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
 }
@@ -84,6 +88,9 @@ type LoopbackGateway struct {
 	distFS            fs.FS
 	getSetupPort      func() int
 	getLocalMachineID func(hubURL string) string
+	speechMgr         *speech.Manager
+	ownsSpeechMgr     bool
+	speechProbe       func() speech.Status
 	httpClient        *http.Client
 	wsDialer          func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
 
@@ -156,6 +163,12 @@ func NewLoopbackGateway(opts LoopbackGatewayOptions) (*LoopbackGateway, error) {
 			cacheDir = filepath.Join(userCache, "hebi8-orbit")
 		}
 	}
+	speechMgr := opts.SpeechManager
+	ownsSpeechMgr := false
+	if speechMgr == nil {
+		speechMgr = speech.NewManager()
+		ownsSpeechMgr = true
+	}
 	gw := &LoopbackGateway{
 		ln:                ln,
 		origin:            "http://" + ln.Addr().String(),
@@ -163,6 +176,9 @@ func NewLoopbackGateway(opts LoopbackGatewayOptions) (*LoopbackGateway, error) {
 		distFS:            opts.DistFS,
 		getSetupPort:      opts.GetSetupPort,
 		getLocalMachineID: opts.GetLocalMachineID,
+		speechMgr:         speechMgr,
+		ownsSpeechMgr:     ownsSpeechMgr,
+		speechProbe:       opts.SpeechProbe,
 		httpClient:        client,
 		wsDialer:          opts.WSDialer,
 		primarySecret: secret,
@@ -194,6 +210,13 @@ func (g *LoopbackGateway) Origin() string {
 func (g *LoopbackGateway) Close() {
 	g.closeOnce.Do(func() {
 		close(g.stopCh)
+		if g.speechMgr != nil {
+			if g.ownsSpeechMgr {
+				g.speechMgr.Close()
+			} else {
+				g.speechMgr.CancelActive()
+			}
+		}
 		g.closeAllWS()
 		if g.ln != nil {
 			_ = g.ln.Close()
@@ -427,6 +450,8 @@ func (g *LoopbackGateway) handler() http.Handler {
 			_, _ = io.WriteString(w, desktopNoopSWJS)
 		case isWSProxyPath(p):
 			g.handleWSProxy(w, r)
+		case strings.HasPrefix(p, "/api/local-speech/"):
+			g.handleLocalSpeech(w, r)
 		case isHTTPProxyPath(p):
 			g.handleHTTPProxy(w, r)
 		case p == "/" || p == "/index.html":

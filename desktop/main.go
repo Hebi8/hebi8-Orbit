@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/speech"
 	"github.com/Hebi8/hebi8-Orbit/internal/updater"
 	"github.com/Hebi8/hebi8-Orbit/web"
 	"github.com/egoist/mygo"
@@ -91,12 +92,16 @@ func main() {
 	if gwCacheBase == "" {
 		gwCacheBase = defaultConfigDir()
 	}
+	speechMgr := speech.NewManager()
+	defer speechMgr.Close()
+
 	gateway, err := NewLoopbackGateway(LoopbackGatewayOptions{
 		CacheDir:          filepath.Join(gwCacheBase, "cache"),
 		PortFile:          filepath.Join(gwCacheBase, "gateway-port"),
 		DistFS:            distFS,
 		GetSetupPort:      runtimeMgr.DesktopHelperPort,
 		GetLocalMachineID: func(hubURL string) string { return resolveLocalRunnerMachineID(*configDir, hubURL) },
+		SpeechManager:     speechMgr,
 	})
 	if err != nil {
 		log.Fatalf("h8o-client: start loopback gateway: %v", err)
@@ -139,6 +144,7 @@ func main() {
 		mu.Unlock()
 	}
 	bridge.gateway = gateway
+	bridge.speechMgr = speechMgr
 
 	setupOrigin, closeSetupSrv, err := startSetupServer(bridge, func() string {
 		mu.RLock()
@@ -313,6 +319,7 @@ func main() {
 			}
 		})
 		w.OnClose(func(_ *mygo.CloseEvent) {
+			speechMgr.CancelActive()
 			mainWin = nil
 		})
 	}
@@ -744,6 +751,16 @@ func startSetupServer(
 	revealPath := newLocalRevealPathHandler(getHubURL, setupOrigin, bridge.workbenchOrigin, mygo.Shell.ShowItemInFolder)
 	mux.HandleFunc("POST /api/local-fs/reveal", revealPath)
 	mux.HandleFunc("OPTIONS /api/local-fs/reveal", revealPath)
+
+	localSpeechHandler := newSetupLocalSpeechHandler(getHubURL, setupOrigin, bridge.workbenchOrigin, bridge.speechMgr, nil)
+	mux.HandleFunc("GET /api/local-speech/status", localSpeechHandler)
+	mux.HandleFunc("OPTIONS /api/local-speech/status", localSpeechHandler)
+	mux.HandleFunc("POST /api/local-speech/start", localSpeechHandler)
+	mux.HandleFunc("OPTIONS /api/local-speech/start", localSpeechHandler)
+	mux.HandleFunc("POST /api/local-speech/stop", localSpeechHandler)
+	mux.HandleFunc("OPTIONS /api/local-speech/stop", localSpeechHandler)
+	mux.HandleFunc("POST /api/local-speech/cancel", localSpeechHandler)
+	mux.HandleFunc("OPTIONS /api/local-speech/cancel", localSpeechHandler)
 
 	statusFn := bridge.localCoreStatus
 	localUpdateHandler := newLocalUpdateHandler(getHubURL, setupOrigin, bridge.updater)

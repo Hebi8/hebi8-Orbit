@@ -24,19 +24,20 @@ func TestChildSpawnInheritsParentFullPermissionAndCrossAdapterNormalization(t *t
 			{Adapter: protocol.AdapterClaude, State: protocol.AgentStateReady, Enabled: true},
 		},
 	})
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		_, bRaw := env.doAPI(t, http.MethodGet, "/api/bootstrap", nil, nil)
 		var boot protocol.BootstrapResponse
 		if json.Unmarshal(bRaw, &boot) == nil {
 			for _, m := range boot.Machines {
-				if m.MachineID == "hub-node" && len(m.Agents) >= 3 {
+				if m.MachineID == "hub-node" && len(m.Agents) >= 3 && len(m.Adapters) >= 3 {
 					goto ready
 				}
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
+	t.Fatalf("timed out waiting for hub-node agents report to advertise 3 adapters")
 ready:
 
 	// 1. Top-level AGY task with mode="full" normalizes to persistent "yolo".

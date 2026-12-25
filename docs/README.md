@@ -35,6 +35,7 @@ All architecture contracts, UX specifications, parked design reserves, and histo
 | [ade-a1-visual-and-preview-spec.md](active/ux/ade-a1-visual-and-preview-spec.md) | Personal ADE appearance & live verification: Lunar Umbra palette, fading filaments, hidden-inset desktop chrome, TrymenT dial, immutable media, curfew/rest, and `?preview=1` routes |
 | [subsession-ux-v4-spec.md](active/ux/subsession-ux-v4-spec.md) | v4+ workbench & first-class sub-session contract: 5-item desktop nav / 4-tab standalone PWA stack, unified `Composer` & single Lody ring, per-attempt `Say` chat bubbles + `Response` cards, OS-native-only subscribed notifications, direct local IDE open, bounded scrollable folder changes, depth-1 sub-sessions (Plan A), and `Hebi8` top-`HEAD` Git-Tree |
 | [ade-roadmap-and-pipeline-spec.md](active/ux/ade-roadmap-and-pipeline-spec.md) | Post-v0.3.7 ADE Wave 1–3 pipeline workbench, wakeup diagnostics, read-only `busd` inspection, Runner lease recovery, coalesced receipts, and cross-client read sync (prioritized per [../FOCUS.md](../FOCUS.md)) |
+| [voice-input-and-asr-plugin-spec.md](active/ux/voice-input-and-asr-plugin-spec.md) | Pure-Go (`CGO_ENABLED=0` `purego`) macOS native speech engine (`internal/speech/`), unified `h8o speech` CLI, Hub network-wide transcription & unified post-dictation polish (`/api/audio/transcribe`, `/api/audio/polish`, `/api/settings/voice`), in-process desktop loopback bridge, and non-invasive cross-session dictation |
 
 ## Parked Design Reserves (`parked/`)
 

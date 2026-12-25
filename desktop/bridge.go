@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/speech"
 	"github.com/egoist/mygo"
 )
 
@@ -37,6 +38,7 @@ type desktopBridge struct {
 	setupOrigin     string
 	workbenchOrigin string
 	gateway         *LoopbackGateway
+	speechMgr       *speech.Manager
 	callerURL       func(context.Context) string
 	updater         *desktopUpdater
 

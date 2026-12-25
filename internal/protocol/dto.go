@@ -204,18 +204,19 @@ type InboxItemView struct {
 
 // BootstrapResponse is captured in a single read-only SQLite transaction.
 type BootstrapResponse struct {
-	WorkspaceName   string           `json:"workspaceName,omitempty"`
-	Setup           *SetupStatusView `json:"setup,omitempty"`
-	Hebi8MainTaskID string           `json:"hebi8MainTaskId,omitempty"`
-	Projects        []ProjectView    `json:"projects"`
-	Machines        []MachineView    `json:"machines"`
-	OpenInboxItems  []InboxItemView  `json:"openInboxItems"`
-	ActiveTasks     []TaskSummary    `json:"activeTasks"`
-	SeenTasks       map[string]int64 `json:"seenTasks,omitempty"`
-	PAThreads       []PAThread       `json:"paThreads"`
-	PAState         PAStateView      `json:"paState"`
-	BusEnabled      *bool            `json:"busEnabled,omitempty"`
-	SnapshotSeq     int64            `json:"snapshotSeq"`
+	WorkspaceName   string             `json:"workspaceName,omitempty"`
+	Setup           *SetupStatusView   `json:"setup,omitempty"`
+	VoiceSettings   *VoiceSettingsView `json:"voiceSettings,omitempty"`
+	Hebi8MainTaskID string             `json:"hebi8MainTaskId,omitempty"`
+	Projects        []ProjectView      `json:"projects"`
+	Machines        []MachineView      `json:"machines"`
+	OpenInboxItems  []InboxItemView    `json:"openInboxItems"`
+	ActiveTasks     []TaskSummary      `json:"activeTasks"`
+	SeenTasks       map[string]int64   `json:"seenTasks,omitempty"`
+	PAThreads       []PAThread         `json:"paThreads"`
+	PAState         PAStateView        `json:"paState"`
+	BusEnabled      *bool              `json:"busEnabled,omitempty"`
+	SnapshotSeq     int64              `json:"snapshotSeq"`
 }
 
 // BlobManifestItem references a content-addressed attachment blob.
@@ -2217,6 +2218,49 @@ type TaskHumanNotifyStateResponse struct {
 	HumanNotifySeq     int64  `json:"humanNotifySeq"`
 	HumanNotifyKind    string `json:"humanNotifyKind,omitempty"`
 	HumanNotifySummary string `json:"humanNotifySummary,omitempty"`
+}
+
+// VoiceSettingsView describes sanitized Hub-level voice dictation and polish settings.
+// Plaintext API keys are never exposed in responses.
+type VoiceSettingsView struct {
+	Provider           VoiceProviderMode `json:"provider"`
+	HubNativeAvailable bool              `json:"hubNativeAvailable"`
+	EndpointURL        string            `json:"endpointUrl,omitempty"`
+	Model              string            `json:"model,omitempty"`
+	HasAPIKey          bool              `json:"hasApiKey"`
+	CustomVocabulary   string            `json:"customVocabulary,omitempty"`
+	PolishEnabled      bool              `json:"polishEnabled"`
+	PolishEndpointURL  string            `json:"polishEndpointUrl,omitempty"`
+	PolishModel        string            `json:"polishModel,omitempty"`
+}
+
+// UpdateVoiceSettingsRequest partially updates persisted Hub voice settings.
+// Leaving APIKey nil preserves the stored secret; passing an empty string clears it.
+type UpdateVoiceSettingsRequest struct {
+	Provider          *VoiceProviderMode `json:"provider,omitempty"`
+	EndpointURL       *string            `json:"endpointUrl,omitempty"`
+	Model             *string            `json:"model,omitempty"`
+	APIKey            *string            `json:"apiKey,omitempty"`
+	CustomVocabulary  *string            `json:"customVocabulary,omitempty"`
+	PolishEnabled     *bool              `json:"polishEnabled,omitempty"`
+	PolishEndpointURL *string            `json:"polishEndpointUrl,omitempty"`
+	PolishModel       *string            `json:"polishModel,omitempty"`
+}
+
+// AudioTranscribeResponse returns plain transcribed text from POST /api/audio/transcribe.
+type AudioTranscribeResponse struct {
+	Text string `json:"text"`
+}
+
+// AudioPolishRequest carries raw dictated text and optional contextual hints for post-dictation cleanup.
+type AudioPolishRequest struct {
+	Text    string `json:"text"`
+	Context string `json:"context,omitempty"`
+}
+
+// AudioPolishResponse returns cleaned text from POST /api/audio/polish.
+type AudioPolishResponse struct {
+	Text string `json:"text"`
 }
 
 

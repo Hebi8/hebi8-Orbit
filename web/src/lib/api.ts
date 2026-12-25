@@ -17,8 +17,14 @@ import type {
   ArmStatusResponse,
   ArmVerifyRequest,
   ArmVerifyResponse,
+  AudioPolishRequest,
+  AudioPolishResponse,
+  AudioTranscribeResponse,
   CreateArmRequestBody,
   CreateArmRequestResponse,
+  UpdateVoiceSettingsRequest,
+  VoiceProviderMode,
+  VoiceSettingsView,
   BusBackplaneResponse,
   BusMessagePeekResponse,
   WorkspacePresence,
@@ -1393,6 +1399,63 @@ export const api = {
   updateNetworkSettings(req: UpdateNetworkSettingsRequest): Promise<NetworkSettingsView> {
     return apiFetch<NetworkSettingsView>('/api/network/settings', {
       method: 'PATCH',
+      json: req,
+    });
+  },
+
+  getVoiceSettings(): Promise<VoiceSettingsView> {
+    return apiFetch<VoiceSettingsView>('/api/settings/voice');
+  },
+
+  updateVoiceSettings(req: UpdateVoiceSettingsRequest): Promise<VoiceSettingsView> {
+    return apiFetch<VoiceSettingsView>('/api/settings/voice', {
+      method: 'PATCH',
+      json: req,
+    });
+  },
+
+  async transcribeAudio(
+    audioBlob: Blob,
+    opts?: { language?: string; prompt?: string; provider?: VoiceProviderMode },
+  ): Promise<AudioTranscribeResponse> {
+    const form = new FormData();
+    form.append('file', audioBlob, 'dictation.wav');
+    if (opts?.language?.trim()) form.append('language', opts.language.trim());
+    if (opts?.prompt?.trim()) form.append('prompt', opts.prompt.trim());
+    if (opts?.provider) form.append('provider', opts.provider);
+
+    const headers = new Headers({ 'X-Orbit-Request': '1' });
+    const clientToken = getStoredClientToken();
+    const devToken = getStoredDevToken();
+    if (clientToken) {
+      headers.set('Authorization', `Bearer ${clientToken}`);
+    } else if (devToken) {
+      headers.set('X-Orbit-Dev-Token', devToken);
+    }
+    const resp = await fetch('/api/audio/transcribe', {
+      method: 'POST',
+      headers,
+      body: form,
+      credentials: apiCredentials(),
+    });
+    if (!resp.ok) {
+      let code = '';
+      let message = `语音转写失败 (HTTP ${resp.status})`;
+      try {
+        const body = (await resp.json()) as { code?: string; message?: string };
+        if (body.code) code = body.code;
+        if (body.message) message = body.message;
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new ApiError(resp.status, code, message);
+    }
+    return (await resp.json()) as AudioTranscribeResponse;
+  },
+
+  polishAudioText(req: AudioPolishRequest): Promise<AudioPolishResponse> {
+    return apiFetch<AudioPolishResponse>('/api/audio/polish', {
+      method: 'POST',
       json: req,
     });
   },

@@ -1840,3 +1840,138 @@ func (s *Store) DeleteDynamicProject(ctx context.Context, projectID, actorID str
 	})
 	return ev, err
 }
+
+// VoiceSettings persists Hub-managed voice dictation and polish configuration in hub_settings.
+type VoiceSettings struct {
+	Provider          protocol.VoiceProviderMode `json:"provider,omitempty"`
+	EndpointURL       string                     `json:"endpointUrl,omitempty"`
+	Model             string                     `json:"model,omitempty"`
+	APIKey            string                     `json:"apiKey,omitempty"`
+	APIKeyOrigin      string                     `json:"apiKeyOrigin,omitempty"`
+	CustomVocabulary  string                     `json:"customVocabulary,omitempty"`
+	PolishEnabled     bool                       `json:"polishEnabled,omitempty"`
+	PolishEndpointURL string                     `json:"polishEndpointUrl,omitempty"`
+	PolishModel       string                     `json:"polishModel,omitempty"`
+}
+
+// Normalized trims string fields and defaults missing/invalid Provider to native.
+func (vs VoiceSettings) Normalized() VoiceSettings {
+	out := VoiceSettings{
+		Provider:          vs.Provider,
+		EndpointURL:       strings.TrimSpace(vs.EndpointURL),
+		Model:             strings.TrimSpace(vs.Model),
+		APIKey:            strings.TrimSpace(vs.APIKey),
+		APIKeyOrigin:      strings.TrimSpace(vs.APIKeyOrigin),
+		CustomVocabulary:  strings.TrimSpace(vs.CustomVocabulary),
+		PolishEnabled:     vs.PolishEnabled,
+		PolishEndpointURL: strings.TrimSpace(vs.PolishEndpointURL),
+		PolishModel:       strings.TrimSpace(vs.PolishModel),
+	}
+	if out.APIKey == "" {
+		out.APIKeyOrigin = ""
+	}
+	if !out.Provider.IsValid() {
+		out.Provider = protocol.VoiceProviderNative
+	}
+	return out
+}
+
+// ToView converts persisted VoiceSettings to a sanitized API view without exposing APIKey.
+func (vs VoiceSettings) ToView(hubNativeAvailable bool) protocol.VoiceSettingsView {
+	n := vs.Normalized()
+	return protocol.VoiceSettingsView{
+		Provider:           n.Provider,
+		HubNativeAvailable: hubNativeAvailable,
+		EndpointURL:        n.EndpointURL,
+		Model:              n.Model,
+		HasAPIKey:          n.APIKey != "",
+		CustomVocabulary:   n.CustomVocabulary,
+		PolishEnabled:      n.PolishEnabled,
+		PolishEndpointURL:  n.PolishEndpointURL,
+		PolishModel:        n.PolishModel,
+	}
+}
+
+func loadVoiceSettingsTx(ctx context.Context, tx *sql.Tx) (VoiceSettings, error) {
+	var vs VoiceSettings
+	var raw string
+	err := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'voice_settings'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return vs.Normalized(), nil
+	}
+	if err != nil {
+		return VoiceSettings{}, err
+	}
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &vs); err != nil {
+			return VoiceSettings{}, err
+		}
+	}
+	return vs.Normalized(), nil
+}
+
+// GetVoiceSettings returns Hub-managed voice settings stored in SQLite.
+func (s *Store) GetVoiceSettings(ctx context.Context) (VoiceSettings, error) {
+	var vs VoiceSettings
+	raw, ok, err := s.GetHubSetting(ctx, "voice_settings")
+	if err != nil {
+		return VoiceSettings{}, err
+	}
+	if ok && strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &vs); err != nil {
+			return VoiceSettings{}, err
+		}
+	}
+	return vs.Normalized(), nil
+}
+
+// UpdateVoiceSettings atomically updates voice_settings inside a BEGIN IMMEDIATE write transaction
+// and emits a sanitized EventVoiceSettingsChanged event (never including APIKey).
+func (s *Store) UpdateVoiceSettings(
+	ctx context.Context,
+	actorID string,
+	mutate func(cur *VoiceSettings) error,
+) (VoiceSettings, protocol.EventRecord, error) {
+	now := time.Now().UnixMilli()
+	var updated VoiceSettings
+	var ev protocol.EventRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, err := loadVoiceSettingsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if mutate != nil {
+			if err := mutate(&cur); err != nil {
+				return err
+			}
+		}
+		cur = cur.Normalized()
+		raw, err := json.Marshal(cur)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO hub_settings (key, value_json, updated_at)
+			VALUES ('voice_settings', ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+		`, string(raw), now); err != nil {
+			return err
+		}
+		updated = cur
+		ev, err = insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "global",
+			ActorKind:  protocol.ActorHuman,
+			ActorID:    actorID,
+			Kind:       protocol.EventVoiceSettingsChanged,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"provider":      cur.Provider,
+				"hasApiKey":     cur.APIKey != "",
+				"polishEnabled": cur.PolishEnabled,
+			},
+			CreatedAt: now,
+		})
+		return err
+	})
+	return updated, ev, err
+}

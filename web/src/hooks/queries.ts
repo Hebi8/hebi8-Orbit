@@ -278,6 +278,15 @@ export function useNetworkSettings(enabled = true) {
   });
 }
 
+export function useVoiceSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['voice-settings'],
+    queryFn: api.getVoiceSettings,
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
 export function useClientDevices(enabled = true) {
   return useQuery({
     queryKey: ['client-devices'],
