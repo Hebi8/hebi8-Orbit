@@ -45,7 +45,7 @@ import { ProjectPage } from './pages/ProjectPage';
 import { ProjectsListPage } from './pages/ProjectsListPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SessionPage } from './session/SessionPage';
-import { applyThemeToDocument, toast, useWorkbenchStore } from './store/useWorkbenchStore';
+import { applyLocaleToDocument, applyThemeToDocument, toast, useWorkbenchStore } from './store/useWorkbenchStore';
 import { isPreview } from './preview/mode';
 
 function makeReviewOverlay() {
@@ -417,6 +417,7 @@ function JoinHintScreen({ code, scope }: { code: string; scope?: string }) {
 export function App() {
   const qc = useQueryClient();
   const theme = useWorkbenchStore((s) => s.theme);
+  const orbitLocale = useWorkbenchStore((s) => s.orbitLocale);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const cmdkOpen = useWorkbenchStore((s) => s.cmdkOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
@@ -456,6 +457,7 @@ export function App() {
   useHubLatency(!!confirmedBoot);
 
   useEffect(() => applyThemeToDocument(theme), [theme]);
+  useEffect(() => applyLocaleToDocument(orbitLocale), [orbitLocale]);
 
   const boot = bootQ.data;
   const storedLocalMachineId = useWorkbenchStore((s) => s.localMachineId);

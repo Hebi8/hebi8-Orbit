@@ -159,6 +159,23 @@ export function NewThreadPage({
   const srcIme = useImeGuard();
 
   useEffect(() => {
+    const flushDomDraft = () => {
+      const domVal = taRef.current?.value;
+      if (!domVal) return;
+      const stored = composerDrafts.get('new-thread');
+      if (domVal !== stored.text) {
+        composerDrafts.set('new-thread', { ...stored, text: domVal });
+      }
+    };
+    window.addEventListener('pagehide', flushDomDraft);
+    window.addEventListener('beforeunload', flushDomDraft);
+    return () => {
+      window.removeEventListener('pagehide', flushDomDraft);
+      window.removeEventListener('beforeunload', flushDomDraft);
+    };
+  }, []);
+
+  useEffect(() => {
     if (mode) setM(mode);
   }, [mode]);
   useEffect(() => {

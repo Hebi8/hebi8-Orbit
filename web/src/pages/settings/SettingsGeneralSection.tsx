@@ -4,7 +4,13 @@ import { VisualStyleControls } from '../../components/VisualStyleControls';
 import { defaultCurfew } from '../../lib/orbit';
 import { api, errMsg, openDesktopSetup, setStoredClientToken } from '../../lib/api';
 import { useImeGuard } from '../../lib/ime';
-import { toast, useWorkbenchStore } from '../../store/useWorkbenchStore';
+import { toast, useWorkbenchStore, type OrbitLocale } from '../../store/useWorkbenchStore';
+
+const LOCALE_OPTIONS: ReadonlyArray<{ value: OrbitLocale; label: string }> = [
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'ja-JP', label: '日本語' },
+  { value: 'en-US', label: 'English' },
+];
 
 export interface SettingsGeneralSectionProps {
   workspaceName: string;
@@ -23,6 +29,8 @@ export function SettingsGeneralSection({
   onRefreshAll,
   onCopyValue,
 }: SettingsGeneralSectionProps) {
+  const orbitLocale = useWorkbenchStore((s) => s.orbitLocale);
+  const setOrbitLocale = useWorkbenchStore((s) => s.setOrbitLocale);
   const cutoff = useWorkbenchStore((s) => s.curfewCutoff);
   const setCutoff = useWorkbenchStore((s) => s.setCurfewCutoff);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
@@ -141,6 +149,30 @@ export function SettingsGeneralSection({
               <VisualStyleControls />
               <span className="faint" style={{ fontSize: 11.5 }}>
                 也可通过 ⌘K 随时切换
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="set-row">
+          <div className="set-k">语言与语音</div>
+          <div className="set-v">
+            <div className="set-inline">
+              <div className="seg set-seg" role="group" aria-label="语言与语音">
+                {LOCALE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={orbitLocale === opt.value ? 'on' : ''}
+                    aria-pressed={orbitLocale === opt.value}
+                    onClick={() => setOrbitLocale(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <span className="faint" style={{ fontSize: 11.5 }}>
+                语音听写同步使用此语言，后续界面多语言亦沿用此项
               </span>
             </div>
           </div>

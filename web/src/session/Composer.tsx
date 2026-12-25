@@ -1053,6 +1053,27 @@ function SessionComposer({
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const activeTaskIdRef = useRef(task.taskId);
   activeTaskIdRef.current = task.taskId;
+  const editingRef = useRef(Boolean(editing));
+  editingRef.current = Boolean(editing);
+
+  useEffect(() => {
+    const flushDomDraft = () => {
+      if (editingRef.current) return;
+      const domVal = taRef.current?.value;
+      if (!domVal) return;
+      const taskId = activeTaskIdRef.current;
+      const stored = composerDrafts.get(taskId);
+      if (domVal !== stored.text) {
+        composerDrafts.set(taskId, { ...stored, text: domVal });
+      }
+    };
+    window.addEventListener('pagehide', flushDomDraft);
+    window.addEventListener('beforeunload', flushDomDraft);
+    return () => {
+      window.removeEventListener('pagehide', flushDomDraft);
+      window.removeEventListener('beforeunload', flushDomDraft);
+    };
+  }, []);
   const busy = isTaskBusy(task);
   const isPA = task.projectId === PA_PROJECT_ID;
 

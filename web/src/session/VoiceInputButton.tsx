@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { Check, Mic, X } from 'lucide-react';
-import { toast } from '../store/useWorkbenchStore';
+import { ORBIT_LOCALES, toast, useWorkbenchStore, type OrbitLocale } from '../store/useWorkbenchStore';
+
+const LOCALE_SHORT_LABEL: Record<OrbitLocale, string> = {
+  'zh-CN': '中文',
+  'ja-JP': '日本語',
+  'en-US': 'EN',
+};
+
+function nextOrbitLocale(cur: OrbitLocale): OrbitLocale {
+  const idx = ORBIT_LOCALES.indexOf(cur);
+  return ORBIT_LOCALES[(idx + 1) % ORBIT_LOCALES.length];
+}
 
 export interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -127,6 +138,8 @@ export function VoiceInputButton({
   disabled = false,
   recognitionFactory,
 }: VoiceInputButtonProps) {
+  const orbitLocale: OrbitLocale = useWorkbenchStore((s) => s.orbitLocale) ?? 'zh-CN';
+  const setOrbitLocale = useWorkbenchStore((s) => s.setOrbitLocale);
   const [listening, setListening] = useState(false);
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
@@ -134,10 +147,12 @@ export function VoiceInputButton({
   const stopTimerRef = useRef<number | null>(null);
   const anchorRef = useRef<{
     baseValue: string;
+    cancelCursor: number;
     baseDraft: string;
     start: number;
     lastWritten: string;
     lastCursor: number;
+    hasOutput: boolean;
   } | null>(null);
   const latestValueRef = useRef(value);
   const latestOnChangeRef = useRef(onChange);
@@ -224,7 +239,7 @@ export function VoiceInputButton({
     setListening(false);
     if (anchor && latestValueRef.current === anchor.lastWritten && latestValueRef.current !== anchor.baseValue) {
       latestOnChangeRef.current(anchor.baseValue);
-      focusCursor(anchor.start);
+      focusCursor(anchor.cancelCursor);
       return;
     }
     textareaRef.current?.focus();
@@ -253,31 +268,46 @@ export function VoiceInputButton({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [cancelDictation, listening]);
 
-  if (!supported) return null;
-
-  const startDictation = () => {
-    if (disabled || listening) return;
+  const startDictation = useCallback((
+    lang: OrbitLocale,
+    restartAnchor?: {
+      baseValue: string;
+      cancelCursor: number;
+      baseDraft: string;
+      start: number;
+      lastWritten: string;
+      lastCursor: number;
+      hasOutput: boolean;
+    },
+    isRestart = false,
+  ) => {
+    if (disabled || (!isRestart && recRef.current)) return;
     const rec = recognitionFactory ? recognitionFactory() : ctor ? new ctor() : null;
     if (!rec) return;
 
     const el = textareaRef.current;
     const cur = latestValueRef.current;
-    const start =
-      typeof el?.selectionStart === 'number' ? Math.max(0, Math.min(cur.length, el.selectionStart)) : cur.length;
-    const end =
-      typeof el?.selectionEnd === 'number' ? Math.max(start, Math.min(cur.length, el.selectionEnd)) : start;
-
-    anchorRef.current = {
-      baseValue: cur,
-      baseDraft: cur.slice(0, start) + cur.slice(end),
-      start,
-      lastWritten: cur,
-      lastCursor: end,
-    };
+    if (restartAnchor) {
+      anchorRef.current = restartAnchor;
+    } else {
+      const start =
+        typeof el?.selectionStart === 'number' ? Math.max(0, Math.min(cur.length, el.selectionStart)) : cur.length;
+      const end =
+        typeof el?.selectionEnd === 'number' ? Math.max(start, Math.min(cur.length, el.selectionEnd)) : start;
+      anchorRef.current = {
+        baseValue: cur,
+        cancelCursor: start,
+        baseDraft: cur.slice(0, start) + cur.slice(end),
+        start,
+        lastWritten: cur,
+        lastCursor: end,
+        hasOutput: false,
+      };
+    }
 
     rec.continuous = true;
     rec.interimResults = true;
-    rec.lang = (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN';
+    rec.lang = lang;
 
     rec.onresult = (ev) => {
       if (recRef.current !== rec || !anchorRef.current) return;
@@ -294,6 +324,7 @@ export function VoiceInputButton({
       const next = insertTranscriptAtSelection(anchor.baseDraft, transcript, anchor.start, anchor.start);
       anchor.lastWritten = next.value;
       anchor.lastCursor = next.cursor;
+      anchor.hasOutput = true;
       latestOnChangeRef.current(next.value);
     };
 
@@ -328,7 +359,37 @@ export function VoiceInputButton({
       setListening(false);
       toast(speechErrorMessage('not-allowed'), 'err');
     }
-  };
+  }, [clearStopTimer, ctor, detachRecognition, disabled, focusCursor, recognitionFactory, textareaRef]);
+
+  useEffect(() => {
+    if (!listening || disabled || stoppingRef.current) return;
+    const rec = recRef.current;
+    if (!rec || rec.lang === orbitLocale) return;
+
+    const prev = anchorRef.current;
+    const cur = latestValueRef.current;
+    let nextAnchor: typeof prev = null;
+    if (prev && cur === prev.lastWritten) {
+      if (!prev.hasOutput) {
+        nextAnchor = { ...prev };
+      } else {
+        const insertAt = Math.max(0, Math.min(cur.length, prev.lastCursor));
+        nextAnchor = {
+          baseValue: prev.baseValue,
+          cancelCursor: prev.cancelCursor,
+          baseDraft: cur,
+          start: insertAt,
+          lastWritten: cur,
+          lastCursor: insertAt,
+          hasOutput: false,
+        };
+      }
+    }
+    detachRecognition('abort');
+    startDictation(orbitLocale, nextAnchor ?? undefined, true);
+  }, [detachRecognition, disabled, listening, orbitLocale, startDictation]);
+
+  if (!supported) return null;
 
   return (
     <>
@@ -338,7 +399,7 @@ export function VoiceInputButton({
         disabled={disabled}
         title={listening ? '结束语音输入' : '语音输入（Apple / 浏览器原生听写）'}
         aria-label={listening ? '结束语音输入' : '语音输入'}
-        onClick={listening ? finishDictation : startDictation}
+        onClick={listening ? finishDictation : () => startDictation(orbitLocale)}
       >
         <Mic size={14} strokeWidth={1.8} />
       </button>
@@ -350,6 +411,15 @@ export function VoiceInputButton({
             <span className="voice-status-lbl">正在听写，实时写入草稿…</span>
           </div>
           <div className="voice-bar-acts">
+            <button
+              type="button"
+              className="voice-bar-btn is-lang"
+              title={`当前听写语言：${LOCALE_SHORT_LABEL[orbitLocale]}，点击切换`}
+              aria-label={`切换听写语言（当前 ${LOCALE_SHORT_LABEL[orbitLocale]}）`}
+              onClick={() => setOrbitLocale(nextOrbitLocale(orbitLocale))}
+            >
+              <span>{LOCALE_SHORT_LABEL[orbitLocale]}</span>
+            </button>
             <button
               type="button"
               className="voice-bar-btn is-cancel"
