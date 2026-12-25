@@ -137,6 +137,7 @@ export interface HumanNotifyCachePatch {
   humanNotifySeq?: number;
   humanNotifyKind?: string;
   humanNotifySummary?: string;
+  clearedActionSeq?: number;
 }
 
 /**
@@ -164,8 +165,12 @@ export function patchHumanNotifyAcrossCaches(
   ): T => {
     const rowSeq = row.humanNotifySeq ?? 0;
     const patchSeq = patch.humanNotifySeq ?? 0;
-    const isStaleSeq = patchSeq > 0 && rowSeq > patchSeq;
-    const nextSeq = Math.max(rowSeq, patchSeq);
+    const replacesClearedAction =
+      row.humanNotifyKind === 'action_required' &&
+      typeof patch.clearedActionSeq === 'number' &&
+      patch.clearedActionSeq >= rowSeq;
+    const isStaleSeq = !replacesClearedAction && patchSeq > 0 && rowSeq > patchSeq;
+    const nextSeq = replacesClearedAction ? patchSeq : Math.max(rowSeq, patchSeq);
     const nextKind = isStaleSeq
       ? row.humanNotifyKind
       : patch.humanNotifyKind !== undefined
@@ -179,9 +184,11 @@ export function patchHumanNotifyAcrossCaches(
     const ackCoversRow = typeof patch.humanAckSeq === 'number' && patch.humanAckSeq >= rowSeq;
     const nextUnread = !patch.humanSubscribed
       ? false
-      : isStaleSeq && !ackCoversRow
-        ? Boolean(row.humanUnread)
-        : Boolean(patch.humanUnread);
+      : replacesClearedAction
+        ? Boolean(patch.humanUnread)
+        : isStaleSeq && !ackCoversRow
+          ? Boolean(row.humanUnread)
+          : Boolean(patch.humanUnread);
     if (
       Boolean(row.humanSubscribed) === patch.humanSubscribed &&
       Boolean(row.humanUnread) === nextUnread &&

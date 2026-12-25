@@ -584,6 +584,10 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 			reportOutcome("")
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		}
+		if ctx.Err() != nil {
+			reportOutcome(protocol.ApprovalExpired)
+			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+		}
 		rejected := isRejectedPermissionOption(options, dec.OptionID)
 		if !rejected && isNonReadOnlyPermissionRequest(req) {
 			att.markNonReadOnlyTool()
@@ -597,8 +601,14 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 			Outcome: acp.NewRequestPermissionOutcomeSelected(acp.PermissionOptionId(dec.OptionID)),
 		}, nil
 	case <-ctx.Done():
-		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, attemptCtx.Err() == nil)
-		reportOutcome("")
+		removed := r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, attemptCtx.Err() == nil)
+		if !removed && attemptCtx.Err() == nil && !r.checkAndMarkLeaseLost(att) {
+			// HandleApprovalDecision already claimed this handle concurrently before ctx.Done() fired;
+			// signal ApprovalExpired so HandleApprovalDecision emits the rpcCancelled ACK to Hub.
+			reportOutcome(protocol.ApprovalExpired)
+		} else {
+			reportOutcome("")
+		}
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	case <-attemptCtx.Done():
 		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, false)
@@ -608,7 +618,8 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 }
 
 // cleanupCancelledApprovalRPC removes an unsettled permission/elicitation handle when its
-// single ACP RPC context or the enclosing attempt context is cancelled. When the attempt
+// single ACP RPC context or the enclosing attempt context is cancelled. Returns true iff
+// this call claimed and removed the handle from att.pendingApprovals. When the attempt
 // itself continues running (notifyHub == true), it immediately informs Hub via approval_ack
 // so pending approvals and inbox items clear without waiting for attempt completion.
 func (r *Runner) cleanupCancelledApprovalRPC(
@@ -617,12 +628,12 @@ func (r *Runner) cleanupCancelledApprovalRPC(
 	handle *pendingApprovalHandle,
 	leaseToken string,
 	notifyHub bool,
-) {
+) bool {
 	att.mu.Lock()
 	cur, ok := att.pendingApprovals[approvalID]
 	if !ok || cur != handle {
 		att.mu.Unlock()
-		return
+		return false
 	}
 	delete(att.pendingApprovals, approvalID)
 	rearmSwarm := false
@@ -648,6 +659,7 @@ func (r *Runner) cleanupCancelledApprovalRPC(
 			"rpcCancelled": true,
 		})
 	}
+	return true
 }
 
 // HandleApprovalDecision applies a Hub decision idempotently by decisionId, resolves the
@@ -701,11 +713,15 @@ func (r *Runner) HandleApprovalDecision(dec protocol.ApprovalDecisionPayload) {
 		att := r.attempts[dec.AttemptID]
 		r.mu.Unlock()
 		if att != nil && (prev.AttemptID == "" || prev.AttemptID == att.dispatch.AttemptID) {
-			_, _ = r.enqueueOutbox(r.runCtx, att.dispatch.AttemptID, att.dispatch.LeaseToken, protocol.OutboxFrameApprovalAck, map[string]any{
+			ackPayload := map[string]any{
 				"approvalId": prev.ApprovalID,
 				"decisionId": prev.DecisionID,
 				"outcome":    string(prev.Outcome),
-			})
+			}
+			if prev.Outcome == protocol.ApprovalExpired {
+				ackPayload["rpcCancelled"] = true
+			}
+			_, _ = r.enqueueOutbox(r.runCtx, att.dispatch.AttemptID, att.dispatch.LeaseToken, protocol.OutboxFrameApprovalAck, ackPayload)
 		}
 		return
 	}
@@ -745,9 +761,6 @@ func (r *Runner) HandleApprovalDecision(dec protocol.ApprovalDecisionPayload) {
 	idLower := strings.ToLower(matchedOpt.ID)
 	if strings.HasPrefix(k, "reject") || strings.HasPrefix(k, "deny") || strings.HasPrefix(idLower, "reject") || strings.HasPrefix(idLower, "deny") {
 		outcome = protocol.ApprovalConsumedRejected
-		if handle.kind != protocol.ApprovalACPElicitation {
-			att.tracker.RecordToolRejection()
-		}
 	}
 
 	delete(att.pendingApprovals, dec.ApprovalID)
@@ -786,12 +799,34 @@ func (r *Runner) HandleApprovalDecision(dec protocol.ApprovalDecisionPayload) {
 				// do NOT persist or acknowledge ApprovalConsumedAllowed!
 				return
 			}
+			if actualOutcome == protocol.ApprovalExpired {
+				// Single tool/elicitation RPC cancelled concurrently after we claimed the handle while
+				// the attempt continues running -> record and send rpcCancelled ACK so Hub exits
+				// *_pending_delivery and waiting_approval immediately.
+				att.mu.Lock()
+				stillRunning := !att.finalized && !att.finalizing && !att.cancelRequested
+				att.mu.Unlock()
+				if !stillRunning {
+					return
+				}
+				_ = r.outbox.RecordHandledApproval(r.runCtx, dec.DecisionID, dec.ApprovalID, dec.AttemptID, protocol.ApprovalExpired, "")
+				_, _ = r.enqueueOutbox(r.runCtx, dec.AttemptID, leaseToken, protocol.OutboxFrameApprovalAck, map[string]any{
+					"approvalId":   dec.ApprovalID,
+					"decisionId":   dec.DecisionID,
+					"outcome":      string(protocol.ApprovalExpired),
+					"rpcCancelled": true,
+				})
+				return
+			}
 			outcome = actualOutcome
 		case <-r.runCtx.Done():
 			return
 		case <-time.After(10 * time.Second):
 			return
 		}
+	}
+	if outcome == protocol.ApprovalConsumedRejected && handle.kind != protocol.ApprovalACPElicitation {
+		att.tracker.RecordToolRejection()
 	}
 
 	// B6: When backed by a real ACP stdio connection, wait strictly until acp-go-sdk finishes

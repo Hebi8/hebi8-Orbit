@@ -381,6 +381,203 @@ func advanceHumanNotifyTx(
 	return &ev, nil
 }
 
+// clearStaleActionRequiredNotifyTx revokes a lingering unread action_required human notification
+// once a task has zero remaining active pending approvals. If an earlier unread visible Say or
+// formal Response exists after human_ack_seq, it restores that unread notification; otherwise it
+// advances human_ack_seq to cover the retired action_required watermark and clears unread state.
+func clearStaleActionRequiredNotifyTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	taskID string,
+	now int64,
+	events *[]protocol.EventRecord,
+) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	if now <= 0 {
+		now = time.Now().UnixMilli()
+	}
+
+	var projectID, title, nKind, nSummary string
+	var subInt int
+	var ackSeq, notifySeq int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT t.project_id, t.title, h.human_subscribed, h.human_ack_seq,
+		       h.human_notify_seq, h.human_notify_kind, h.human_notify_summary
+		FROM human_participated_tasks h
+		JOIN tasks t ON t.task_id = h.task_id
+		WHERE h.task_id = ?
+		  AND h.active = 1
+		  AND h.human_notify_kind = 'action_required'
+		  AND h.human_notify_seq > h.human_ack_seq
+		  AND t.project_id != ?
+	`, taskID, protocol.PAProjectID).Scan(&projectID, &title, &subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	var remainingPending int
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT COUNT(*)
+		FROM approvals ap
+		JOIN tasks t ON t.task_id = ap.task_id
+		JOIN attempts a ON a.attempt_id = ap.attempt_id
+		WHERE ap.task_id = ?
+		  AND ap.attempt_id = t.active_attempt_id
+		  AND a.state IN (%s)
+		  AND ap.state = 'pending'
+	`, protocol.SQLInClause(protocol.ActiveAttemptStates)), taskID).Scan(&remainingPending); err != nil {
+		return err
+	}
+	if remainingPending > 0 {
+		return nil
+	}
+
+	clearedActionSeq := notifySeq
+	prevSeq, prevKind, prevSummary, hasPrior, err := findPriorUnreadHumanNotifyTx(ctx, tx, taskID, ackSeq, clearedActionSeq)
+	if err != nil {
+		return err
+	}
+
+	var nextAckSeq, nextNotifySeq int64
+	var nextKind, nextSummary string
+	if hasPrior {
+		nextAckSeq = ackSeq
+		nextNotifySeq = prevSeq
+		nextKind = prevKind
+		nextSummary = prevSummary
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE human_participated_tasks
+			SET human_notify_seq = ?,
+			    human_notify_kind = ?,
+			    human_notify_summary = ?
+			WHERE task_id = ?
+		`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
+			return err
+		}
+	} else {
+		nextAckSeq = max(ackSeq, clearedActionSeq)
+		nextNotifySeq = clearedActionSeq
+		nextKind = ""
+		nextSummary = ""
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE human_participated_tasks
+			SET human_ack_seq = MAX(human_ack_seq, ?),
+			    human_notify_kind = '',
+			    human_notify_summary = ''
+			WHERE task_id = ?
+		`, nextAckSeq, taskID); err != nil {
+			return err
+		}
+	}
+
+	if subInt == 0 || events == nil {
+		return nil
+	}
+	ev, err := insertEventTx(ctx, tx, eventInsert{
+		StreamID:   "global",
+		ProjectID:  projectID,
+		TaskID:     taskID,
+		ActorKind:  protocol.ActorSystem,
+		ActorID:    "hub",
+		Kind:       protocol.EventTaskHumanNotifyUpdated,
+		Visibility: protocol.VisibilityTimeline,
+		Payload: map[string]any{
+			"taskId":             taskID,
+			"projectId":          projectID,
+			"title":              title,
+			"humanSubscribed":    true,
+			"humanUnread":        nextNotifySeq > nextAckSeq,
+			"humanAckSeq":        nextAckSeq,
+			"humanNotifySeq":     nextNotifySeq,
+			"humanNotifyKind":    nextKind,
+			"humanNotifySummary": nextSummary,
+			"clearedActionSeq":   clearedActionSeq,
+		},
+		CreatedAt: now,
+	})
+	if err != nil {
+		return err
+	}
+	*events = append(*events, ev)
+	return nil
+}
+
+func findPriorUnreadHumanNotifyTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	taskID string,
+	afterSeq, beforeSeq int64,
+) (seq int64, kind, summary string, found bool, err error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT e.seq, e.kind, COALESCE(e.attempt_id, ''), e.payload_json
+		FROM events e
+		LEFT JOIN attempts a ON a.attempt_id = e.attempt_id
+		WHERE e.task_id = ?
+		  AND e.seq > ?
+		  AND e.seq < ?
+		  AND COALESCE(json_extract(e.payload_json, '$.late_arrival'), 0) = 0
+		  AND (a.trigger_kind IS NULL OR a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew'))
+		  AND (
+		      (e.kind = 'acp.message_batch' AND COALESCE(json_extract(e.payload_json, '$.source'), '') = 'bus_say')
+		      OR (e.kind = 'attempt.finished' AND COALESCE(json_extract(e.payload_json, '$.state'), '') = 'succeeded' AND COALESCE(json_extract(e.payload_json, '$.replyEventId'), '') != '')
+		  )
+		ORDER BY e.seq DESC
+		LIMIT 20
+	`, taskID, afterSeq, beforeSeq)
+	if err != nil {
+		return 0, "", "", false, err
+	}
+	type cand struct {
+		seq       int64
+		kind      string
+		attemptID string
+		payload   string
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.seq, &c.kind, &c.attemptID, &c.payload); err != nil {
+			rows.Close()
+			return 0, "", "", false, err
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, "", "", false, err
+	}
+	rows.Close()
+
+	for _, c := range cands {
+		var p map[string]any
+		if json.Unmarshal([]byte(c.payload), &p) != nil {
+			continue
+		}
+		if c.kind == string(protocol.EventACPMessageBatch) {
+			if txt := strings.TrimSpace(stringField(p, "text")); txt != "" {
+				return c.seq, "reply", compactOneLineSummary(txt, 220), true, nil
+			}
+			continue
+		}
+		if c.kind == string(protocol.EventAttemptFinished) && c.attemptID != "" {
+			detail, dErr := selectAttemptReplyDetailTx(ctx, tx, c.attemptID)
+			if dErr != nil {
+				return 0, "", "", false, dErr
+			}
+			if detail.reply.eventID != "" && !detail.reply.isBusSay && strings.TrimSpace(detail.reply.text) != "" {
+				return c.seq, "completed", compactOneLineSummary(detail.reply.text, 220), true, nil
+			}
+		}
+	}
+	return 0, "", "", false, nil
+}
+
 // SetTaskHumanSubscription explicitly enables or mutes human notifications for taskID.
 // Enabling on an unenrolled non-_pa task enrolls it with human_ack_seq = human_notify_seq.
 func (s *Store) SetTaskHumanSubscription(

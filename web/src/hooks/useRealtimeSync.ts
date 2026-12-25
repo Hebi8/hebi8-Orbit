@@ -14,7 +14,11 @@ import { applyHebi8FoldToTimelineCache, applyRolloverEventToTimelineCache } from
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { PA_PROJECT_ID } from '../lib/format';
 import { getLastReadHubSeq, getSnapshotSummary } from '../lib/freshness';
-import { humanNotifications, parseHumanNotifyEvent, type HumanNotifySnapshot } from '../lib/humanNotifications';
+import {
+  collectEffectiveHumanNotifySnapshots,
+  humanNotifications,
+  parseHumanNotifyEvent,
+} from '../lib/humanNotifications';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import {
   applyApprovalEvent,
@@ -161,7 +165,6 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       useWorkbenchStore.getState().recordHeadHubSeq(lastAppliedSeqRef.current);
 
       const rawByAttempt = new Map<string, EventRecord[]>();
-      const finalHumanNotifyByTask = new Map<string, HumanNotifySnapshot>();
       for (const ev of fresh) {
         applyApprovalEvent(queryClient, ev);
         if (applyArmEvent(queryClient, ev)) {
@@ -197,7 +200,6 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           const snap = parseHumanNotifyEvent(ev);
           if (snap) {
             patchHumanNotifyAcrossCaches(queryClient, snap);
-            finalHumanNotifyByTask.set(snap.taskId, snap);
           }
         } else if (ev.kind === 'task.seen_updated') {
           const rawEntries = Array.isArray(ev.payload?.entries) ? ev.payload.entries : [];
@@ -291,7 +293,11 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       for (const [aid, incoming] of rawByAttempt) {
         queryClient.setQueryData<EventRecord[]>(['attempt-raw', aid], (prev) => mergeAttemptRawEvents(prev, incoming));
       }
-      for (const snap of finalHumanNotifyByTask.values()) {
+      const { active: activeNotifySnaps, suppressed: suppressedNotifySnaps } = collectEffectiveHumanNotifySnapshots(fresh);
+      for (const { taskId, seq } of suppressedNotifySnaps) {
+        humanNotifications.markNotified(taskId, seq);
+      }
+      for (const snap of activeNotifySnaps) {
         humanNotifications.observe(snap);
       }
 

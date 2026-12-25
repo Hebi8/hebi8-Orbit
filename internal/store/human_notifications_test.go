@@ -696,3 +696,171 @@ func TestDelayedInTurnDrainPreservesUnreadReplyAndBoardPostClearsAndEmitsSync(t 
 		t.Fatalf("expected board post self-ack to emit EventTaskHumanNotifyUpdated(humanUnread=false), got events=%+v", evs)
 	}
 }
+
+func TestExpiredOrCancelledApprovalRevokesStaleActionRequiredAndPreservesPriorUnreadProse(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openHumanNotifyStore(t)
+	now := time.Now().UnixMilli()
+
+	// Case A: Subscribed task with NO prior unread prose requests an approval, then RPC-cancels it
+	// and finishes without prose -> action_required MUST be revoked and EventTaskHumanNotifyUpdated(unread=false) emitted.
+	crA, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "demo-app", Title: "Action Revoke Clean", Goal: "Run command",
+		RequiredCapability: "primary-dev", Adapter: protocol.AdapterAgy,
+		CreatedBy: protocol.TaskCreatedByHuman, MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace, CreateAttempt: true,
+		ActorKind: protocol.ActorHuman, ActorID: "human",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask A: %v", err)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, crA.Attempt.AttemptID, "ri_rev_a")
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_a", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crA.Attempt.AttemptID, LeaseToken: crA.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1, EventID: "rev_a_req", FrameType: protocol.OutboxFrameApprovalRequest, TS: now + 1,
+			Payload: map[string]any{
+				"approvalId": "apr_rev_a1", "actionName": "run_command", "payloadSha256": "sha_rev_a1",
+				"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("approval request A: %v", err)
+	}
+	tA, _ := st.GetTask(ctx, crA.Task.TaskID)
+	if !tA.HumanUnread || tA.HumanNotifyKind != "action_required" {
+		t.Fatalf("expected unread action_required on pending approval, got %+v", tA)
+	}
+	ingCancelA, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_a", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crA.Attempt.AttemptID, LeaseToken: crA.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 2, EventID: "rev_a_cancel", FrameType: protocol.OutboxFrameApprovalAck, TS: now + 2,
+			Payload: map[string]any{"approvalId": "apr_rev_a1", "outcome": string(protocol.ApprovalExpired), "rpcCancelled": true},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("rpc cancel A: %v", err)
+	}
+	tA, _ = st.GetTask(ctx, crA.Task.TaskID)
+	if tA.HumanUnread || tA.HumanNotifyKind != "" {
+		t.Fatalf("revoked approval with no prior unread prose must clear humanUnread and action_required, got %+v", tA)
+	}
+	sawRevokeEvA := false
+	for _, ev := range ingCancelA.Events {
+		if ev.Kind == protocol.EventTaskHumanNotifyUpdated && ev.Payload["taskId"] == crA.Task.TaskID {
+			if unread, _ := ev.Payload["humanUnread"].(bool); !unread {
+				sawRevokeEvA = true
+			}
+		}
+	}
+	if !sawRevokeEvA {
+		t.Fatalf("expected EventTaskHumanNotifyUpdated(humanUnread=false) on approval revoke, got %+v", ingCancelA.Events)
+	}
+
+	// Case B: Subscribed task has an unread bus_say reply BEFORE two concurrent approvals:
+	// - Cancelling the first approval keeps action_required while the second approval is still live.
+	// - Expiring the second approval (via AttemptSucceeded) revokes action_required AND restores the prior unread reply!
+	crB, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "demo-app", Title: "Action Revoke Preserves Reply", Goal: "Investigate and run",
+		RequiredCapability: "primary-dev", Adapter: protocol.AdapterAgy,
+		CreatedBy: protocol.TaskCreatedByHuman, MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace, CreateAttempt: true,
+		ActorKind: protocol.ActorHuman, ActorID: "human",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask B: %v", err)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, crB.Attempt.AttemptID, "ri_rev_b")
+	sayEvB, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, crB.Task.TaskID, crB.Attempt.AttemptID, "agent:hub-node", "Found the root cause, requesting command approval", "", "idem-rev-b-say", false)
+	if err != nil {
+		t.Fatalf("bus_say B: %v", err)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_b", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crB.Attempt.AttemptID, LeaseToken: crB.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1, EventID: "rev_b_req1", FrameType: protocol.OutboxFrameApprovalRequest, TS: now + 10,
+				Payload: map[string]any{
+					"approvalId": "apr_rev_b1", "actionName": "cmd_one", "payloadSha256": "sha_rev_b1",
+					"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+				},
+			},
+			{
+				OutboxSeq: 2, EventID: "rev_b_req2", FrameType: protocol.OutboxFrameApprovalRequest, TS: now + 11,
+				Payload: map[string]any{
+					"approvalId": "apr_rev_b2", "actionName": "cmd_two", "payloadSha256": "sha_rev_b2",
+					"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("two approvals B: %v", err)
+	}
+	// Cancel only the first approval -> second approval is still live, so action_required MUST stay!
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_b", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crB.Attempt.AttemptID, LeaseToken: crB.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 3, EventID: "rev_b_cancel1", FrameType: protocol.OutboxFrameApprovalAck, TS: now + 12,
+			Payload: map[string]any{"approvalId": "apr_rev_b1", "outcome": string(protocol.ApprovalExpired), "rpcCancelled": true},
+		}},
+	}); err != nil {
+		t.Fatalf("cancel first approval B: %v", err)
+	}
+	tBMid, _ := st.GetTask(ctx, crB.Task.TaskID)
+	if !tBMid.HumanUnread || tBMid.HumanNotifyKind != "action_required" {
+		t.Fatalf("expected action_required preserved while second approval is still pending, got %+v", tBMid)
+	}
+	// AttemptSucceeded expires the second (last) approval -> revokes action_required AND restores prior unread reply!
+	ingFinB, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_b", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crB.Attempt.AttemptID, LeaseToken: crB.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 4, EventID: "rev_b_fin", FrameType: protocol.OutboxFrameState, TS: now + 13,
+			Payload: map[string]any{"state": string(protocol.AttemptSucceeded), "stopReason": "end_turn"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("finish B: %v", err)
+	}
+	tBEnd, _ := st.GetTask(ctx, crB.Task.TaskID)
+	if !tBEnd.HumanUnread || tBEnd.HumanNotifyKind != "reply" || tBEnd.HumanNotifySeq != sayEvB.Seq || tBEnd.HumanNotifySummary != "Found the root cause, requesting command approval" {
+		t.Fatalf("expected prior unread reply restored after last approval expired, got %+v (want seq=%d)", tBEnd, sayEvB.Seq)
+	}
+	sawRestoredEvB := false
+	for _, ev := range ingFinB.Events {
+		if ev.Kind == protocol.EventTaskHumanNotifyUpdated && ev.Payload["taskId"] == crB.Task.TaskID {
+			if ev.Payload["humanNotifyKind"] == "reply" && ev.Payload["humanUnread"] == true && ev.Payload["clearedActionSeq"] != nil {
+				sawRestoredEvB = true
+			}
+		}
+	}
+	if !sawRestoredEvB {
+		t.Fatalf("expected EventTaskHumanNotifyUpdated restoring reply with clearedActionSeq, got %+v", ingFinB.Events)
+	}
+
+	// Case C: Historical zombie action_required left unread after approval already expired is self-healed by ScanExpiredApprovals.
+	if _, err := st.WriteDB().ExecContext(ctx, `
+		UPDATE human_participated_tasks
+		SET human_ack_seq = 0, human_notify_seq = 999, human_notify_kind = 'action_required', human_notify_summary = 'Stale approval'
+		WHERE task_id = ?
+	`, crA.Task.TaskID); err != nil {
+		t.Fatalf("seed stale action_required row: %v", err)
+	}
+	_, scanEvs, err := st.ScanExpiredApprovals(ctx, now+20)
+	if err != nil {
+		t.Fatalf("ScanExpiredApprovals self-heal: %v", err)
+	}
+	tAHealed, _ := st.GetTask(ctx, crA.Task.TaskID)
+	if tAHealed.HumanUnread || tAHealed.HumanNotifyKind != "" {
+		t.Fatalf("ScanExpiredApprovals must self-heal historical stale action_required row, got %+v", tAHealed)
+	}
+	sawHealEv := false
+	for _, ev := range scanEvs {
+		if ev.Kind == protocol.EventTaskHumanNotifyUpdated && ev.Payload["taskId"] == crA.Task.TaskID && ev.Payload["humanUnread"] == false {
+			sawHealEv = true
+		}
+	}
+	if !sawHealEv {
+		t.Fatalf("expected ScanExpiredApprovals to emit EventTaskHumanNotifyUpdated(unread=false) for healed row, got %+v", scanEvs)
+	}
+}

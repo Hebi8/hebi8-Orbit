@@ -2,6 +2,7 @@
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { Window as HappyWindow } from 'happy-dom';
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -554,13 +555,35 @@ test('Say bubble coexists with full-width Response card in same turn, end=true f
   expect(all('.turn-response-card', turn2)).toHaveLength(0);
   expect(get('.proc-details', turn2)).toBeTruthy();
 
-  // Verify Say bubble & unchanged Response card CSS rules.
+  // Verify Say bubble & unchanged Response card CSS rules + real computed widths across viewports.
   const indexCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
   expect(indexCss).toMatch(/\.say-msg\s*\{[^}]*align-items:\s*flex-start;/);
   expect(indexCss).toMatch(/\.say-msg-body\s*\{[^}]*width:\s*fit-content;[^}]*border-radius:\s*14px 14px 14px 4px;/);
   expect(indexCss).toMatch(/\.sess-body:not\(\.in-drawer\):not\(\.compact\)\s+\.say-msg-body\s*\{[^}]*max-width:\s*68%;/);
-  expect(indexCss).toMatch(/\.ub,\s*\.qb \.bub,\s*\.udetail,\s*\.say-msg-body\s*\{\s*max-width:\s*92%;\s*\}/);
   expect(indexCss).toMatch(/\.turn-response-card\s*\{[^}]*padding:\s*14px 16px;[^}]*border-radius:\s*10px;/);
+
+  const measureWidthsAt = (width) => {
+    const win = new HappyWindow({ width, height: 800 });
+    try {
+      const styleEl = win.document.createElement('style');
+      styleEl.textContent = indexCss;
+      win.document.head.appendChild(styleEl);
+      win.document.body.innerHTML = `
+        <div class="sess-body"><div class="say-msg"><div class="say-msg-body" id="b-main">Hi</div></div></div>
+        <div class="sess-body in-drawer"><div class="say-msg"><div class="say-msg-body" id="b-drawer">Hi</div></div></div>
+      `;
+      return {
+        main: win.getComputedStyle(win.document.getElementById('b-main')).maxWidth,
+        drawer: win.getComputedStyle(win.document.getElementById('b-drawer')).maxWidth,
+      };
+    } finally {
+      win.happyDOM.close();
+    }
+  };
+
+  expect(measureWidthsAt(390)).toEqual({ main: '92%', drawer: '92%' });
+  expect(measureWidthsAt(767)).toEqual({ main: '92%', drawer: '92%' });
+  expect(measureWidthsAt(1024)).toEqual({ main: '68%', drawer: '82%' });
 });
 
 test('SettingsGeneralSection recognizes native desktop notification support even when window.Notification is unavailable', async () => {
@@ -625,4 +648,70 @@ test('sessionMark and childSessionMark suppress zombie approval icons on termina
   expect(childSessionMark({ taskId: 'c5', state: 'in_review', openApprovalCount: 0 }, blockedInbox)).toBe('needs-you');
   expect(sessionMark({ taskId: 't3', state: 'in_review', activeAttemptState: 'needs_verification' })).toBe('needs-you');
   expect(sessionMark({ taskId: 't4', state: 'in_review', activeAttemptState: null }, blockedInbox)).toBe('needs-you');
+});
+
+test('Sidebar hides stale action_required unread dots on finished tasks and collapsed parents while preserving real unread replies', async () => {
+  const parentTask = {
+    taskId: 'p-stale-act', projectId: 'orbit', title: 'Stale Action Parent', goal: 'Parent',
+    requiredCapability: 'code', preferredAdapter: 'agy', state: 'done', openAnnotationCount: 0,
+    deliveryCount: 0, queuedInputCount: 0, workerCount: 0, childCount: 2, version: 1, readyVersion: 0,
+    createdBy: 'human', createdAt: 1000, updatedAt: 2000,
+  };
+  const finishedStaleChild = {
+    taskId: 'c-stale-act', projectId: 'orbit', parentTaskId: 'p-stale-act', title: 'Finished Stale Action Child',
+    goal: 'Child', requiredCapability: 'code', preferredAdapter: 'agy', state: 'in_review',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0, version: 2,
+    readyVersion: 1, seenReadyVersion: 1, humanSubscribed: true, humanUnread: true,
+    humanNotifySeq: 20, humanNotifyKind: 'action_required', humanNotifySummary: '等待审批: run_command',
+    createdBy: 'human', createdAt: 1100, updatedAt: 2100,
+  };
+  const finishedReplyChild = {
+    taskId: 'c-real-reply', projectId: 'orbit', parentTaskId: 'p-stale-act', title: 'Finished Reply Child',
+    goal: 'Child 2', requiredCapability: 'code', preferredAdapter: 'agy', state: 'done',
+    openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0, version: 2,
+    readyVersion: 1, seenReadyVersion: 1, humanSubscribed: true, humanUnread: true,
+    humanNotifySeq: 25, humanNotifyKind: 'reply', humanNotifySummary: 'Build summary ready',
+    createdBy: 'human', createdAt: 1200, updatedAt: 2200,
+  };
+
+  const staleBoot = { ...boot, activeTasks: [parentTask, finishedStaleChild], openInboxItems: [] };
+  vi.spyOn(api, 'listProjectTasks').mockResolvedValue([parentTask, finishedStaleChild]);
+  vi.spyOn(api, 'listChildren').mockResolvedValue({
+    children: [{ ...finishedStaleChild, openApprovalCount: 0, attemptCount: 1 }],
+  });
+  qc.clear();
+  qc.setQueryData(['bootstrap'], staleBoot);
+
+  await render(h(Sidebar, { boot: staleBoot, route: { name: 'home' } }));
+  await tick(20);
+
+  // Collapsed parent MUST NOT bleed through stale action_required from finished child.
+  const collapsedParent = all('.th').find((b) => b.textContent.includes('Stale Action Parent'));
+  expect(collapsedParent).toBeTruthy();
+  expect(get('[data-human-unread="action_required"]', collapsedParent)).toBeNull();
+  expect(collapsedParent.title).not.toContain('需要操作');
+
+  // Expanding parent also shows zero action_required unread dot on the finished child.
+  await click(get('.th-caret-btn', collapsedParent.closest('.th-wrap')));
+  const expandedChild = all('.th-child').find((b) => b.textContent.includes('Finished Stale Action Child'));
+  expect(expandedChild).toBeTruthy();
+  expect(get('[data-human-unread="action_required"]', expandedChild)).toBeNull();
+  expect(expandedChild.title).not.toContain('需要操作');
+
+  // Genuine unread reply on a finished child still displays normally.
+  const replyBoot = { ...boot, activeTasks: [parentTask, finishedStaleChild, finishedReplyChild], openInboxItems: [] };
+  vi.spyOn(api, 'listProjectTasks').mockResolvedValue([parentTask, finishedStaleChild, finishedReplyChild]);
+  vi.spyOn(api, 'listChildren').mockResolvedValue({
+    children: [
+      { ...finishedStaleChild, openApprovalCount: 0, attemptCount: 1 },
+      { ...finishedReplyChild, openApprovalCount: 0, attemptCount: 1 },
+    ],
+  });
+  qc.clear();
+  qc.setQueryData(['bootstrap'], replyBoot);
+  await render(h(Sidebar, { boot: replyBoot, route: { name: 'home' } }));
+  await tick(20);
+  const replyChildRow = all('.th-child').find((b) => b.textContent.includes('Finished Reply Child'));
+  expect(replyChildRow).toBeTruthy();
+  expect(get('[data-human-unread="reply"]', replyChildRow)).toBeTruthy();
 });

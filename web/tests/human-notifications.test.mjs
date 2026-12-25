@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query';
 import {
+  collectEffectiveHumanNotifySnapshots,
   createHumanNotificationDispatcher,
   parseHumanNotifyEvent,
 } from '../src/lib/humanNotifications';
@@ -381,4 +382,160 @@ test('coalescing replay events by taskId suppresses alerts for replies already A
   }
   expect(alerts).toHaveLength(0);
   expect(dispatcher.getNotifiedSeq('tsk_replay')).toBe(105);
+});
+
+test('replay filtering suppresses expired action_required alerts, restores prior unread reply via clearedActionSeq, and keeps second live approval', () => {
+  const storage = createMemoryStorage();
+  const alerts = [];
+  const dispatcher = createHumanNotificationDispatcher({
+    storage,
+    storageKey: 'test.expiredActionReplay',
+    isDesktopEnabled: () => true,
+    getActiveTaskIds: () => ['tsk_other'],
+    isDocumentHidden: () => false,
+    hasDocumentFocus: () => true,
+    navigateToTask: () => {},
+    focusWindow: () => {},
+    createNativeNotification: (title, options) => {
+      alerts.push({ title, body: options.body, tag: options.tag });
+      return { onclick: null };
+    },
+  });
+  dispatcher.seedBaseline(100);
+
+  // 1. Replaying full sequence where approval expires without a trailing notify update still suppresses phantom alert.
+  const expiredBatch = [
+    { seq: 105, kind: 'approval.requested', taskId: 'tsk_exp', payload: { approvalId: 'apr_1' } },
+    {
+      seq: 106,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_exp',
+      payload: {
+        taskId: 'tsk_exp',
+        title: 'Expired Approval Task',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 105,
+        humanNotifyKind: 'action_required',
+        humanNotifySummary: '等待审批: run_command',
+      },
+    },
+    { seq: 107, kind: 'approval.expired', taskId: 'tsk_exp', payload: { approvalId: 'apr_1', newState: 'expired' } },
+  ];
+  const res1 = collectEffectiveHumanNotifySnapshots(expiredBatch);
+  expect(res1.active).toHaveLength(0);
+  expect(res1.suppressed).toEqual([{ taskId: 'tsk_exp', seq: 105 }]);
+  for (const s of res1.suppressed) dispatcher.markNotified(s.taskId, s.seq);
+  for (const snap of res1.active) dispatcher.observe(snap);
+  expect(alerts).toHaveLength(0);
+  expect(dispatcher.getNotifiedSeq('tsk_exp')).toBe(105);
+
+  // 2. Replaying sequence where prior unread reply is restored after approval expires notifies ONLY the reply (not action_required).
+  const restoredBatch = [
+    {
+      seq: 110,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_restore',
+      payload: {
+        taskId: 'tsk_restore',
+        title: 'Restore Reply Task',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 109,
+        humanNotifyKind: 'reply',
+        humanNotifySummary: 'Root cause identified',
+      },
+    },
+    { seq: 111, kind: 'approval.requested', taskId: 'tsk_restore', payload: { approvalId: 'apr_2' } },
+    {
+      seq: 112,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_restore',
+      payload: {
+        taskId: 'tsk_restore',
+        title: 'Restore Reply Task',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 111,
+        humanNotifyKind: 'action_required',
+        humanNotifySummary: '等待审批: run_command',
+      },
+    },
+    { seq: 113, kind: 'approval.expired', taskId: 'tsk_restore', payload: { approvalId: 'apr_2', newState: 'expired' } },
+    {
+      seq: 114,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_restore',
+      payload: {
+        taskId: 'tsk_restore',
+        title: 'Restore Reply Task',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 109,
+        humanNotifyKind: 'reply',
+        humanNotifySummary: 'Root cause identified',
+        clearedActionSeq: 111,
+      },
+    },
+  ];
+  const qc = new QueryClient();
+  const baseRow = {
+    taskId: 'tsk_restore',
+    projectId: 'proj_1',
+    title: 'Restore Reply Task',
+    humanSubscribed: true,
+    humanUnread: true,
+    humanNotifySeq: 111,
+    humanNotifyKind: 'action_required',
+    humanNotifySummary: '等待审批: run_command',
+  };
+  qc.setQueryData(['bootstrap'], { activeTasks: [baseRow] });
+  for (const ev of restoredBatch) {
+    const snap = parseHumanNotifyEvent(ev);
+    if (snap) patchHumanNotifyAcrossCaches(qc, snap);
+  }
+  const cachedRestored = qc.getQueryData(['bootstrap']).activeTasks[0];
+  expect(cachedRestored.humanUnread).toBe(true);
+  expect(cachedRestored.humanNotifyKind).toBe('reply');
+  expect(cachedRestored.humanNotifySeq).toBe(109);
+  expect(cachedRestored.humanNotifySummary).toBe('Root cause identified');
+  qc.clear();
+
+  const res2 = collectEffectiveHumanNotifySnapshots(restoredBatch);
+  expect(res2.suppressed).toHaveLength(0);
+  expect(res2.active).toHaveLength(1);
+  for (const snap of res2.active) dispatcher.observe(snap);
+  expect(alerts).toEqual([
+    { title: 'Restore Reply Task', body: 'Root cause identified', tag: 'orbit-task-tsk_restore' },
+  ]);
+
+  // 3. Multi-approval batch where only the first approval expired while the second stays open MUST keep action_required.
+  const multiBatch = [
+    { seq: 120, kind: 'approval.requested', taskId: 'tsk_multi', payload: { approvalId: 'apr_m1' } },
+    { seq: 121, kind: 'approval.requested', taskId: 'tsk_multi', payload: { approvalId: 'apr_m2' } },
+    {
+      seq: 122,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_multi',
+      payload: {
+        taskId: 'tsk_multi',
+        title: 'Multi Approval Task',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 121,
+        humanNotifyKind: 'action_required',
+        humanNotifySummary: '等待审批: second_cmd',
+      },
+    },
+    { seq: 123, kind: 'approval.expired', taskId: 'tsk_multi', payload: { approvalId: 'apr_m1', newState: 'expired' } },
+  ];
+  const res3 = collectEffectiveHumanNotifySnapshots(multiBatch);
+  expect(res3.suppressed).toHaveLength(0);
+  expect(res3.active).toHaveLength(1);
+  expect(res3.active[0].humanNotifyKind).toBe('action_required');
 });

@@ -361,6 +361,9 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			if _, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
 				return err
 			}
+			if err := clearStaleActionRequiredNotifyTx(ctx, tx, ap.TaskID, now, &res.Events); err != nil {
+				return err
+			}
 
 			ap.State = protocol.ApprovalExpired
 			res.Approval = ap
@@ -844,6 +847,9 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 							}
 							res.Events = append(res.Events, ev)
 							if _, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
+								return err
+							}
+							if err := clearStaleActionRequiredNotifyTx(ctx, tx, ap.TaskID, now, &res.Events); err != nil {
 								return err
 							}
 							var refreshed string
@@ -1504,6 +1510,14 @@ func consumeApprovalAckByDecisionTx(
 	`, string(finalState), now, ap.ApprovalID); err != nil {
 		return err
 	}
+	if finalState == protocol.ApprovalExpired {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
+			WHERE inbox_id = ? AND state = 'open'
+		`, now, now, "inb:apr:"+ap.ApprovalID); err != nil {
+			return err
+		}
+	}
 
 	ev, err := insertEventTx(ctx, tx, eventInsert{
 		StreamID:   "task:" + ap.TaskID,
@@ -1526,8 +1540,15 @@ func consumeApprovalAckByDecisionTx(
 	}
 	*events = append(*events, ev)
 
-	_, err = restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now)
-	return err
+	if _, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
+		return err
+	}
+	if finalState == protocol.ApprovalExpired {
+		if err := clearStaleActionRequiredNotifyTx(ctx, tx, ap.TaskID, now, events); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // cancelApprovalByRunnerTx expires an unsettled approval when the Runner reports that the
@@ -1636,7 +1657,7 @@ func cancelApprovalByRunnerTx(
 		}
 		*events = append(*events, stateEv)
 	}
-	return nil
+	return clearStaleActionRequiredNotifyTx(ctx, tx, ap.TaskID, now, events)
 }
 
 func restoreAttemptAfterApprovalSettledTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string, now int64) (protocol.AttemptState, error) {
@@ -1703,6 +1724,7 @@ func expirePendingApprovalsForAttemptTx(ctx context.Context, tx *sql.Tx, attempt
 		return err
 	}
 	rows.Close()
+	seenTasks := map[string]bool{}
 	for _, item := range list {
 		if _, err := tx.ExecContext(ctx, `UPDATE approvals SET state = 'expired' WHERE approval_id = ?`, item.id); err != nil {
 			return err
@@ -1710,6 +1732,7 @@ func expirePendingApprovalsForAttemptTx(ctx context.Context, tx *sql.Tx, attempt
 		if _, err := tx.ExecContext(ctx, `UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ? WHERE inbox_id = ? AND state = 'open'`, now, now, "inb:apr:"+item.id); err != nil {
 			return err
 		}
+		seenTasks[item.taskID] = true
 		if events != nil {
 			ev, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + item.taskID,
@@ -1731,6 +1754,11 @@ func expirePendingApprovalsForAttemptTx(ctx context.Context, tx *sql.Tx, attempt
 				return err
 			}
 			*events = append(*events, ev)
+		}
+	}
+	for tid := range seenTasks {
+		if err := clearStaleActionRequiredNotifyTx(ctx, tx, tid, now, events); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1759,6 +1787,7 @@ func expireOrMarkUncertainApprovalsTx(ctx context.Context, tx *sql.Tx, attemptID
 	rows.Close()
 
 	hasUncertain := false
+	seenTasks := map[string]bool{}
 	for _, ap := range list {
 		nextState := protocol.ApprovalExpired
 		// B6: Only enter uncertain + needs_verification when Hub actually started sending the approval decision to Runner.
@@ -1775,6 +1804,7 @@ func expireOrMarkUncertainApprovalsTx(ctx context.Context, tx *sql.Tx, attemptID
 		`, now, now, "inb:apr:"+ap.ApprovalID); err != nil {
 			return false, err
 		}
+		seenTasks[ap.TaskID] = true
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + ap.TaskID,
 			ProjectID:  ap.ProjectID,
@@ -1795,6 +1825,11 @@ func expireOrMarkUncertainApprovalsTx(ctx context.Context, tx *sql.Tx, attemptID
 			return false, err
 		}
 		*events = append(*events, ev)
+	}
+	for tid := range seenTasks {
+		if err := clearStaleActionRequiredNotifyTx(ctx, tx, tid, now, events); err != nil {
+			return false, err
+		}
 	}
 	return hasUncertain, nil
 }
@@ -1855,6 +1890,7 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 		}
 		rows.Close()
 
+		affectedTasks := map[string]bool{}
 		for _, ap := range list {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE approvals SET state = 'expired'
@@ -1868,6 +1904,7 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 			`, now, now, "inb:apr:"+ap.ApprovalID); err != nil {
 				return err
 			}
+			affectedTasks[ap.TaskID] = true
 			var machineID, attStateStr string
 			_ = tx.QueryRowContext(ctx, `SELECT machine_id, state FROM attempts WHERE attempt_id = ?`, ap.AttemptID).Scan(&machineID, &attStateStr)
 
@@ -1907,6 +1944,48 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 						Expired:       true,
 					},
 				})
+			}
+		}
+
+		// Also self-heal any historical stale unread action_required notification rows
+		// whose blocking approvals had already expired in an earlier pass.
+		staleRows, sErr := tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT h.task_id
+			FROM human_participated_tasks h
+			JOIN tasks t ON t.task_id = h.task_id
+			WHERE h.active = 1
+			  AND h.human_notify_kind = 'action_required'
+			  AND h.human_notify_seq > h.human_ack_seq
+			  AND t.project_id != ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM approvals ap
+			      JOIN attempts a ON a.attempt_id = ap.attempt_id
+			      WHERE ap.task_id = h.task_id
+			        AND ap.attempt_id = t.active_attempt_id
+			        AND a.state IN (%s)
+			        AND ap.state = 'pending'
+			  )
+		`, protocol.SQLInClause(protocol.ActiveAttemptStates)), protocol.PAProjectID)
+		if sErr != nil {
+			return sErr
+		}
+		for staleRows.Next() {
+			var tid string
+			if err := staleRows.Scan(&tid); err != nil {
+				staleRows.Close()
+				return err
+			}
+			affectedTasks[tid] = true
+		}
+		if err := staleRows.Err(); err != nil {
+			staleRows.Close()
+			return err
+		}
+		staleRows.Close()
+
+		for tid := range affectedTasks {
+			if err := clearStaleActionRequiredNotifyTx(ctx, tx, tid, now, &events); err != nil {
+				return err
 			}
 		}
 		return nil

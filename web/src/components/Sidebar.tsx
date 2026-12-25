@@ -22,6 +22,8 @@ import {
   childSessionMark,
   cleanMachineName,
   indexInboxByTask,
+  isAttemptLive,
+  isChildStateLive,
   isTaskBusy,
   isVirtualProject,
   mergeSessionMarks,
@@ -126,6 +128,18 @@ function shouldSuppressWaitingApproval(
   return forCurrentAttempt.every((a) => approvalStateRank(a.state) >= 1);
 }
 
+function hasDisplayableHumanUnread(
+  t: Pick<TaskSummary, 'state' | 'humanSubscribed' | 'humanUnread' | 'humanNotifyKind'> & {
+    activeAttemptState?: TaskSummary['activeAttemptState'];
+  },
+): boolean {
+  if (!t.humanSubscribed || !t.humanUnread) return false;
+  if (t.humanNotifyKind === 'action_required') {
+    return isChildStateLive(t.state) || isAttemptLive(t.activeAttemptState);
+  }
+  return true;
+}
+
 function SidebarChildTree({
   parentTaskId,
   localChildren,
@@ -196,7 +210,7 @@ function SidebarChildTree({
         const armedHint = formatTaskArmedHint(childBindings);
         const hint = mark === 'armed' ? armedHint || sessionMarkHint(mark) : sessionMarkHint(mark);
         const isCurrent = activeTaskId === child.taskId || activeChildDrawerId === child.taskId;
-        const showHumanUnread = Boolean(child.humanSubscribed && child.humanUnread && !isCurrent);
+        const showHumanUnread = Boolean(hasDisplayableHumanUnread(child) && !isCurrent);
         const humanUnreadKind = child.humanNotifyKind || 'reply';
         const isActionUnread = humanUnreadKind === 'action_required';
         const unreadHint = isActionUnread ? '需要操作' : child.humanNotifySummary || '有未读进展';
@@ -310,21 +324,19 @@ function SidebarThreadItem({
     hasChildren && !childrenExpanded
       ? localChildren.find(
           (c) =>
-            c.humanSubscribed &&
-            c.humanUnread &&
+            hasDisplayableHumanUnread(c) &&
             c.taskId !== activeTaskId &&
             c.taskId !== activeChildDrawerId &&
             c.humanNotifyKind === 'action_required',
         ) ??
         localChildren.find(
           (c) =>
-            c.humanSubscribed &&
-            c.humanUnread &&
+            hasDisplayableHumanUnread(c) &&
             c.taskId !== activeTaskId &&
             c.taskId !== activeChildDrawerId,
         )
       : undefined;
-  const ownHumanUnread = Boolean(task.humanSubscribed && task.humanUnread && !active);
+  const ownHumanUnread = Boolean(hasDisplayableHumanUnread(task) && !active);
   const showHumanUnread = ownHumanUnread || Boolean(collapsedUnreadChild);
   const humanUnreadKind = ownHumanUnread
     ? task.humanNotifyKind || 'reply'

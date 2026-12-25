@@ -1490,7 +1490,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .composer textarea.composer-ta-dock, .composer textarea.composer-ta-standalone, .ask textarea, .composer-ta, .bin input, .ck-in input, .field, .gh-draft-inner textarea { font-size: 16px !important; }
   .rt-pill-val { max-width: 78px; }
   .tel-btn { padding: 0 4px; font-size: 10px; }
-  .ub, .qb .bub, .udetail, .say-msg-body { max-width: 92%; }
+  .ub, .qb .bub, .udetail { max-width: 92%; }
   .minimap { display: none; }
   .t-row { height: 44px; padding: 0 10px 0 12px; gap: 8px; }
   .t-proj { max-width: 82px; }
@@ -2831,6 +2831,9 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .say-msg-body > .md > :last-child { margin-bottom: 0; }
 .say-msg-body pre,
 .say-msg-body table { max-width: 100%; overflow-x: auto; }
+@media (max-width: 767px) {
+  .say-msg-body { max-width: 92%; }
+}
 .say-msg-time {
   font-size: 10.5px;
   line-height: 1.2;

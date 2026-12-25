@@ -15,6 +15,7 @@ export interface HumanNotifySnapshot {
   humanNotifySeq: number;
   humanNotifyKind?: string;
   humanNotifySummary?: string;
+  clearedActionSeq?: number;
 }
 
 export interface NativeNotificationHandle {
@@ -62,6 +63,8 @@ export function parseHumanNotifyEvent(ev: EventRecord): HumanNotifySnapshot | nu
   if (!taskId) return null;
   const humanNotifySeq = typeof p.humanNotifySeq === 'number' && Number.isFinite(p.humanNotifySeq) ? p.humanNotifySeq : 0;
   const humanAckSeq = typeof p.humanAckSeq === 'number' && Number.isFinite(p.humanAckSeq) ? p.humanAckSeq : undefined;
+  const clearedActionSeq =
+    typeof p.clearedActionSeq === 'number' && Number.isFinite(p.clearedActionSeq) ? p.clearedActionSeq : undefined;
   return {
     taskId,
     projectId: typeof p.projectId === 'string' ? p.projectId : ev.projectId,
@@ -72,7 +75,82 @@ export function parseHumanNotifyEvent(ev: EventRecord): HumanNotifySnapshot | nu
     humanNotifySeq,
     humanNotifyKind: typeof p.humanNotifyKind === 'string' ? p.humanNotifyKind : '',
     humanNotifySummary: typeof p.humanNotifySummary === 'string' ? p.humanNotifySummary : '',
+    clearedActionSeq,
   };
+}
+
+/**
+ * Coalesces a chronological batch of WS/replay events into the final per-task notification
+ * snapshots and filters out any `action_required` snapshot whose blocking approval was already
+ * expired, decided, or ended by `attempt.finished` later in the same batch.
+ */
+export function collectEffectiveHumanNotifySnapshots(events: readonly EventRecord[]): {
+  active: HumanNotifySnapshot[];
+  suppressed: Array<{ taskId: string; seq: number }>;
+} {
+  const finalByTask = new Map<string, HumanNotifySnapshot>();
+  const openApprovalsInBatch = new Map<string, Set<string>>();
+  const latestApprovalReqSeq = new Map<string, number>();
+  const latestApprovalSettledSeq = new Map<string, number>();
+  const latestAttemptFinishedSeq = new Map<string, number>();
+
+  for (const ev of events) {
+    if (ev.kind === 'task.human_notify_updated') {
+      const snap = parseHumanNotifyEvent(ev);
+      if (snap) finalByTask.set(snap.taskId, snap);
+      continue;
+    }
+    const tid = ev.taskId ?? '';
+    if (!tid) continue;
+    const p = ev.payload ?? {};
+    const approvalId = typeof p.approvalId === 'string' ? p.approvalId : '';
+    if (ev.kind === 'approval.requested') {
+      if (ev.seq > (latestApprovalReqSeq.get(tid) ?? 0)) {
+        latestApprovalReqSeq.set(tid, ev.seq);
+      }
+      if (approvalId) {
+        let set = openApprovalsInBatch.get(tid);
+        if (!set) {
+          set = new Set<string>();
+          openApprovalsInBatch.set(tid, set);
+        }
+        set.add(approvalId);
+      }
+    } else if (ev.kind === 'approval.expired' || ev.kind === 'approval.decided') {
+      if (ev.seq > (latestApprovalSettledSeq.get(tid) ?? 0)) {
+        latestApprovalSettledSeq.set(tid, ev.seq);
+      }
+      if (approvalId) {
+        openApprovalsInBatch.get(tid)?.delete(approvalId);
+      }
+    } else if (ev.kind === 'attempt.finished') {
+      if (ev.seq > (latestAttemptFinishedSeq.get(tid) ?? 0)) {
+        latestAttemptFinishedSeq.set(tid, ev.seq);
+      }
+      openApprovalsInBatch.delete(tid);
+    }
+  }
+
+  const active: HumanNotifySnapshot[] = [];
+  const suppressed: Array<{ taskId: string; seq: number }> = [];
+  for (const snap of finalByTask.values()) {
+    if (snap.humanUnread && snap.humanNotifyKind === 'action_required') {
+      const reqSeq = latestApprovalReqSeq.get(snap.taskId) ?? 0;
+      const settledSeq = latestApprovalSettledSeq.get(snap.taskId) ?? 0;
+      const finishedSeq = latestAttemptFinishedSeq.get(snap.taskId) ?? 0;
+      const stillOpenCount = openApprovalsInBatch.get(snap.taskId)?.size ?? 0;
+      const finishedAfterAction = finishedSeq > snap.humanNotifySeq && finishedSeq > reqSeq;
+      const settledWithoutRemaining = settledSeq > snap.humanNotifySeq && settledSeq > reqSeq && stillOpenCount === 0;
+      if (finishedAfterAction || settledWithoutRemaining) {
+        if (snap.humanNotifySeq > 0) {
+          suppressed.push({ taskId: snap.taskId, seq: snap.humanNotifySeq });
+        }
+        continue;
+      }
+    }
+    active.push(snap);
+  }
+  return { active, suppressed };
 }
 
 function readStoredMaxSeqs(

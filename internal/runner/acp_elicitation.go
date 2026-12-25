@@ -172,12 +172,20 @@ func (r *Runner) handleElicitationRequest(ctx context.Context, req acp.CreateEli
 			reportOutcome("")
 			return cancelElicitationResponse(), nil
 		}
+		if ctx.Err() != nil {
+			reportOutcome(protocol.ApprovalExpired)
+			return cancelElicitationResponse(), nil
+		}
 		resp, outcome := buildACPElicitationResponse(schemaCopy, dec)
 		reportOutcome(outcome)
 		return resp, nil
 	case <-ctx.Done():
-		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, attemptCtx.Err() == nil)
-		reportOutcome("")
+		removed := r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, attemptCtx.Err() == nil)
+		if !removed && attemptCtx.Err() == nil && !r.checkAndMarkLeaseLost(att) {
+			reportOutcome(protocol.ApprovalExpired)
+		} else {
+			reportOutcome("")
+		}
 		return cancelElicitationResponse(), nil
 	case <-attemptCtx.Done():
 		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, false)

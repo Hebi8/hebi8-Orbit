@@ -427,3 +427,107 @@ func TestPermissionRPCCancelledWhileAttemptContinuesClearsApprovalImmediately(t 
 		return err == nil && tView.State == protocol.TaskStateInReview
 	}, "expected task to finish cleanly in_review")
 }
+
+func TestPermissionDecisionConcurrentWithRPCCancelNeverStallsInPendingDelivery(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	drv := NewFakeAcpDriver()
+
+	cancelRPCCh := make(chan struct{})
+	finishTurnCh := make(chan struct{})
+
+	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+		rpcCtx, cancelRPC := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-cancelRPCCh:
+				cancelRPC()
+			case <-ctx.Done():
+				cancelRPC()
+			}
+		}()
+
+		_, _ = d.AskPermission(rpcCtx, acp.RequestPermissionRequest{
+			SessionId: sid,
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc-concurrent-cancel",
+				Name:       acp.PatchSet("run_command"),
+				RawInput:   acp.PatchSet(json.RawMessage(`{"cmd":"check"}`)),
+			},
+			Options: []acp.PermissionOption{
+				{OptionId: "allow_once", Name: "Allow Once", Kind: acp.PermissionOptionKindAllowOnce},
+			},
+		})
+
+		select {
+		case <-finishTurnCh:
+		case <-ctx.Done():
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, ctx.Err()
+		}
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	_ = env.startRunner("hub-node", "", "", drv, nil)
+
+	resp, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Goal:   "Concurrent decision and RPC cancel",
+		Config: map[string]string{"mode": "default"},
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task failed: %s", string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	attID := created.Attempt.AttemptID
+
+	var pendingAp protocol.ApprovalView
+	eventually(t, 3*time.Second, func() bool {
+		list, err := env.st.ListApprovals(context.Background(), protocol.ApprovalPending)
+		if err != nil || len(list) != 1 {
+			return false
+		}
+		pendingAp = list[0]
+		return true
+	}, "expected pending approval")
+
+	// Fire DecideApproval and single-RPC cancellation concurrently while the attempt keeps running.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = env.apiReq(http.MethodPost, "/api/approvals/"+pendingAp.ApprovalID+"/decide", protocol.DecideApprovalRequest{
+			OptionID:              "allow_once",
+			ExpectedAttemptID:     attID,
+			ExpectedPayloadSHA256: pendingAp.PayloadSHA256,
+		}, nil)
+	}()
+	go func() {
+		defer wg.Done()
+		close(cancelRPCCh)
+	}()
+	wg.Wait()
+
+	// Regardless of race winner, Hub MUST settle out of *_pending_delivery and waiting_approval mid-turn!
+	eventually(t, 3*time.Second, func() bool {
+		curAp, err := env.st.GetApproval(context.Background(), pendingAp.ApprovalID)
+		if err != nil {
+			return false
+		}
+		if curAp.State != protocol.ApprovalExpired && curAp.State != protocol.ApprovalConsumedAllowed {
+			return false
+		}
+		tView, err := env.st.GetTask(context.Background(), taskID)
+		if err != nil || tView.State != protocol.TaskStateRunning {
+			return false
+		}
+		aView, err := env.st.GetAttemptRecord(context.Background(), attID)
+		return err == nil && aView.State == protocol.AttemptRunning
+	}, "expected Hub approval and attempt to settle cleanly to running mid-turn under concurrent decision + RPC cancel")
+
+	close(finishTurnCh)
+	eventually(t, 3*time.Second, func() bool {
+		tView, err := env.st.GetTask(context.Background(), taskID)
+		return err == nil && tView.State == protocol.TaskStateInReview
+	}, "expected task to finish cleanly in_review")
+}
