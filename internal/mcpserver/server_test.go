@@ -374,10 +374,14 @@ func TestMCPServer_OrbitSpawnChildFullBypassExplicitPermission(t *testing.T) {
 	if len(cb.calls) != 3 {
 		t.Fatalf("expected 3 spawn calls, got %d", len(cb.calls))
 	}
-	if cb.calls[0].Payload["explicitFullPermission"] != true || cb.calls[1].Payload["explicitFullPermission"] != true {
-		t.Fatalf("full/yolo mode must set explicitFullPermission=true: %+v", cb.calls)
+	for i, c := range cb.calls {
+		if _, exists := c.Payload["explicitFullPermission"]; exists {
+			t.Fatalf("agent MCP spawn[%d] must never self-grant explicitFullPermission: %+v", i, c.Payload)
+		}
 	}
-	if _, exists := cb.calls[2].Payload["explicitFullPermission"]; exists {
-		t.Fatalf("mode=auto must not set explicitFullPermission: %+v", cb.calls[2].Payload)
+	cfg0, _ := cb.calls[0].Payload["config"].(map[string]string)
+	cfg1, _ := cb.calls[1].Payload["config"].(map[string]string)
+	if cfg0["mode"] != "full" || cfg1["mode"] != "yolo" {
+		t.Fatalf("expected requested mode forwarded in config, got %+v / %+v", cfg0, cfg1)
 	}
 }

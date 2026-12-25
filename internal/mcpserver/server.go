@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
 const (
@@ -533,9 +531,6 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v := strArg(args, "mode"); v != "" {
 			cfg["mode"] = v
-			if protocol.IsFullBypassMode(v) {
-				payload["explicitFullPermission"] = true
-			}
 		}
 		if len(cfg) > 0 {
 			payload["config"] = cfg

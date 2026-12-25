@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -134,5 +135,44 @@ func TestCLIPermissionModeFlagsNormalizeAndSetExplicitFull(t *testing.T) {
 	cfgMap, _ := sockPayload["config"].(map[string]any)
 	if cfgMap["mode"] != "full" || sockPayload["explicitFullPermission"] != true {
 		t.Fatalf("child spawn socket mismatch: %+v", sockPayload)
+	}
+}
+
+func TestCLI_ApprovalsAllowRejectsInteractiveElicitation(t *testing.T) {
+	decided := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/approvals":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"approvals": []protocol.ApprovalView{
+					{
+						ApprovalID:    "apr_elicit_1",
+						AttemptID:     "att_1",
+						Kind:          protocol.ApprovalACPElicitation,
+						PayloadSHA256: "sha_1",
+						Options: []protocol.ApprovalOption{
+							{ID: "accept", Label: "提交回答", Kind: "allow_once"},
+							{ID: "decline", Label: "跳过", Kind: "reject_once"},
+						},
+					},
+				},
+			})
+		case "/api/approvals/apr_elicit_1/decide":
+			decided++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	err := runApprovals(context.Background(), []string{"allow", "apr_elicit_1", "--hub", srv.URL}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "elicitation") || decided != 0 {
+		t.Fatalf("expected CLI allow to reject interactive elicitation without POSTing, got err=%v decided=%d", err, decided)
+	}
+
+	if err := runApprovals(context.Background(), []string{"reject", "apr_elicit_1", "--hub", srv.URL}, &stdout, &stderr); err != nil || decided != 1 {
+		t.Fatalf("expected CLI reject to succeed on elicitation, got err=%v decided=%d", err, decided)
 	}
 }

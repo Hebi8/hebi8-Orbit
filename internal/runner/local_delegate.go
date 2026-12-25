@@ -447,7 +447,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				RequiredCapability:     in.RequiredCapability,
 				Adapter:                in.Adapter,
 				Config:                 in.Config,
-				ExplicitFullPermission: in.ExplicitFullPermission,
+				ExplicitFullPermission: false,
 				NotifyParent:           in.NotifyParent,
 				SettlePolicy:           in.SettlePolicy,
 				BarrierGroup:           in.BarrierGroup,

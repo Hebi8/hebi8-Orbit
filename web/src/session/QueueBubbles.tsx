@@ -84,6 +84,10 @@ export function QueueBubbles({
           it.source === 'human' &&
           it.kind === 'followup' &&
           it.payload?.mode === 'inject';
+        const isSteeringInFlight =
+          isInjectPending &&
+          typeof it.payload?.steeringInFlightAttemptId === 'string' &&
+          it.payload.steeringInFlightAttemptId.trim() !== '';
         const noteText = sending
           ? '发送中…'
           : pendingOp === 'steer'
@@ -92,9 +96,11 @@ export function QueueBubbles({
               ? '移出中…'
               : pendingOp
                 ? '更新中…'
-                : isInjectPending
-                  ? '待并入…'
-                  : '下一轮发出';
+                : isSteeringInFlight
+                  ? '并入中…'
+                  : isInjectPending
+                    ? '待并入…'
+                    : '下一轮发出';
         return (
           <div
             key={it.inputId}
@@ -137,7 +143,7 @@ export function QueueBubbles({
                   </button>
                 )}
               </div>
-              {!sending && !displayOnly && <div className="qacts" inert={resting}>
+              {!sending && !displayOnly && !isSteeringInFlight && <div className="qacts" inert={resting}>
                 {!isInjectPending && (
                   <button
                     type="button"

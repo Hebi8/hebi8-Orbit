@@ -760,6 +760,7 @@ func splitAbsFileIntoRootAndRel(rawPath string, candidateRoots []string) (rootDi
 func writeFilePreviewResponse(w http.ResponseWriter, name string, data []byte, inline bool) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if inline {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 		w.Header().Set("Content-Type", detectFilePreviewContentType(name, data))
 		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", name))
 	} else {

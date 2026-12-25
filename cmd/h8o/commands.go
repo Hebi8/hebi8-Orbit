@@ -898,6 +898,9 @@ func runApprovalDecide(ctx context.Context, allow bool, args []string, stdout, s
 			}
 		}
 	}
+	if matchedApproval != nil && matchedApproval.Kind == protocol.ApprovalACPElicitation && allow {
+		return fmt.Errorf("approval %s is an interactive ACP form elicitation; please answer it in the Orbit workbench UI (or run 'h8o approvals reject %s' to decline)", approvalID, approvalID)
+	}
 	if opt == "" {
 		if allow {
 			opt = "allow"

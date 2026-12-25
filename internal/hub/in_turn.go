@@ -245,37 +245,24 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
 		return
 	}
-	if !s.enterWrite() {
+	if r.Context().Err() != nil {
 		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
 		return
 	}
-	defer s.writeGate.RUnlock()
 
+	// 1. Read-only busd peek FIRST with a tight sub-budget so slow/stalled busd NEVER delays
+	//    or loses already-committed human SQLite inputs.
+	type preparedBusDrain struct {
+		rec   store.InTurnBusInjectionRecord
+		item  runnerInTurnDrainItem
+		bytes int
+	}
+	var candidateBus []preparedBusDrain
 	if s.bus != nil && s.bus.Enabled() {
-		unlockMailbox := s.bus.lockTaskMailbox(req.TaskID)
-		defer unlockMailbox()
-	}
-
-	items := make([]runnerInTurnDrainItem, 0, 8)
-
-	// 1. Atomically pop eligible human mode='inject' inputs from Hub SQLite.
-	humanDrained, humanEvents, err := s.store.DrainInTurnHumanInputs(r.Context(), req.TaskID, req.AttemptID, "agy_hook")
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_IN_TURN_DRAIN", err.Error())
-		return
-	}
-	if len(humanEvents) > 0 {
-		s.broker.Broadcast(humanEvents...)
-	}
-	for _, h := range humanDrained {
-		items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.Body})
-		s.ackPendingInputMirrorAsync(req.TaskID, h.InputID)
-	}
-
-	// 2. Drain unread direct cross-session bus messages from busd, record durably, and settle ack/suppress_wake.
-	if s.bus != nil && s.bus.Enabled() {
+		peekCtx, peekCancel := context.WithTimeout(r.Context(), 40*time.Millisecond)
 		mb := taskMailboxID(req.TaskID)
-		peek, pErr := s.bus.PeekUnreadMessages(r.Context(), mb, 20)
+		peek, pErr := s.bus.PeekUnreadMessages(peekCtx, mb, 20)
+		peekCancel()
 		if pErr == nil && len(peek.Messages) > 0 {
 			candidateIDs := make([]string, 0, len(peek.Messages))
 			for _, m := range peek.Messages {
@@ -285,13 +272,6 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 			}
 			deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.TaskID, candidateIDs)
 			injectedAckModes, _ := s.store.FindBusInjectedMsgAckModes(r.Context(), req.TaskID, candidateIDs)
-
-			var (
-				busRecords     []store.InTurnBusInjectionRecord
-				busItems       []runnerInTurnDrainItem
-				toAck          []string
-				toSuppressWake []string
-			)
 			for _, m := range peek.Messages {
 				if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
 					continue
@@ -313,38 +293,92 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 					autoHop = env.AutoHopCount
 					traceID = strings.TrimSpace(env.TraceID)
 				}
-				busRecords = append(busRecords, store.InTurnBusInjectionRecord{
-					MsgID:        m.MsgID,
-					AckMode:      ackMode,
-					AutoHopCount: autoHop,
-					TraceID:      traceID,
+				candidateBus = append(candidateBus, preparedBusDrain{
+					rec: store.InTurnBusInjectionRecord{
+						MsgID:        m.MsgID,
+						AckMode:      ackMode,
+						AutoHopCount: autoHop,
+						TraceID:      traceID,
+					},
+					item:  runnerInTurnDrainItem{Source: "bus", Body: text},
+					bytes: store.EstimateInTurnDrainItemBytes("bus", text),
 				})
-				busItems = append(busItems, runnerInTurnDrainItem{Source: "bus", Body: text})
-				if ackMode == "suppress_wake" {
-					toSuppressWake = append(toSuppressWake, m.MsgID)
-				} else {
-					toAck = append(toAck, m.MsgID)
-				}
-			}
-			if len(busRecords) > 0 {
-				busEvents, rErr := s.store.RecordInTurnBusInjections(r.Context(), req.TaskID, req.AttemptID, "agy_hook", busRecords)
-				if rErr == nil {
-					if len(busEvents) > 0 {
-						s.broker.Broadcast(busEvents...)
-					}
-					items = append(items, busItems...)
-					if len(toAck) > 0 {
-						_, _ = s.bus.AckMessages(r.Context(), mb, toAck, nil)
-					}
-					if len(toSuppressWake) > 0 {
-						_, _ = s.bus.SuppressMessagesWake(r.Context(), mb, toSuppressWake)
-					}
-				}
 			}
 		}
 	}
 
+	// Abort before mutating SQLite if the hook caller already hit its timeout during busd peek.
+	if r.Context().Err() != nil {
+		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
+		return
+	}
+	if !s.enterWrite() {
+		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
+		return
+	}
+	defer s.writeGate.RUnlock()
+
+	items := make([]runnerInTurnDrainItem, 0, len(candidateBus)+4)
+
+	// 2. Atomically pop eligible human mode='inject' inputs from Hub SQLite within the JSON byte budget.
+	humanDrained, humanEvents, usedBytes, err := s.store.DrainInTurnHumanInputs(r.Context(), req.TaskID, req.AttemptID, "agy_hook", store.MaxInTurnDrainJSONBytes)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_IN_TURN_DRAIN", err.Error())
+		return
+	}
+	if len(humanEvents) > 0 {
+		s.broker.Broadcast(humanEvents...)
+	}
+	for _, h := range humanDrained {
+		items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.Body})
+	}
+
+	// 3. Record durable bus injection events for bus items that fit in the remaining byte budget.
+	var (
+		busRecords  []store.InTurnBusInjectionRecord
+		busItems    []runnerInTurnDrainItem
+		busReceipts []store.InjectedBusReceipt
+	)
+	for _, cand := range candidateBus {
+		if len(items)+len(busItems) > 0 && usedBytes+cand.bytes > store.MaxInTurnDrainJSONBytes {
+			break
+		}
+		if len(items)+len(busItems) == 0 && cand.bytes > store.MaxInTurnSingleItemJSONBytes {
+			continue
+		}
+		busRecords = append(busRecords, cand.rec)
+		busItems = append(busItems, cand.item)
+		busReceipts = append(busReceipts, store.InjectedBusReceipt{MsgID: cand.rec.MsgID, AckMode: cand.rec.AckMode})
+		usedBytes += cand.bytes
+	}
+	if len(busRecords) > 0 {
+		busEvents, rErr := s.store.RecordInTurnBusInjections(r.Context(), req.TaskID, req.AttemptID, "agy_hook", busRecords)
+		if rErr == nil {
+			if len(busEvents) > 0 {
+				s.broker.Broadcast(busEvents...)
+			}
+			items = append(items, busItems...)
+		} else {
+			busReceipts = nil
+		}
+	}
+
+	// 4. Write HTTP response IMMEDIATELY so hook latency never waits on busd settlement.
 	writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: items})
+
+	// 5. Off-critical-path busd settlement (SQLite already recorded durable dedup receipts above).
+	if len(humanDrained) > 0 {
+		for _, h := range humanDrained {
+			s.ackPendingInputMirrorAsync(req.TaskID, h.InputID)
+		}
+	}
+	if len(busReceipts) > 0 {
+		taskIDCopy := req.TaskID
+		receiptsCopy := append([]store.InjectedBusReceipt(nil), busReceipts...)
+		s.startBG(func() {
+			s.settleInjectedBusReceipts(context.Background(), taskIDCopy, receiptsCopy)
+		})
+	}
 }
 
 func humanFollowup(m busDirectMessage) bool {

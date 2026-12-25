@@ -151,6 +151,35 @@ func isPendingInputStaticallyMirrorBlocked(pi protocol.PendingInput, rt *Pending
 	return false
 }
 
+func stringMapsEqualIgnoringActiveFullMode(rtCfg, attCfg map[string]string) bool {
+	if stringMapsEqual(rtCfg, attCfg) {
+		return true
+	}
+	// Non-AGY single-turn full-bypass attempts intentionally omit "mode" from task defaults
+	// so the next turn reverts unless re-authorized. Plain in-turn injections with no mode
+	// override remain compatible with the active full-permission attempt.
+	if strings.TrimSpace(rtCfg["mode"]) != "" || !protocol.IsFullBypassMode(attCfg["mode"]) {
+		return false
+	}
+	for k, v := range rtCfg {
+		if k == "mode" {
+			continue
+		}
+		if attCfg[k] != v {
+			return false
+		}
+	}
+	for k, v := range attCfg {
+		if k == "mode" {
+			continue
+		}
+		if rtCfg[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
 // isPendingInputRouteIncompatibleWithAttempt returns true when rt targets a different machine,
 // adapter, part/location/isolation, desired config, or resource set than activeAtt.
 func isPendingInputRouteIncompatibleWithAttempt(rt *PendingInputRoute, activeAtt *AttemptRecord) bool {
@@ -172,7 +201,7 @@ func isPendingInputRouteIncompatibleWithAttempt(rt *PendingInputRoute, activeAtt
 	if rt.LocationID != "" && activeAtt.LocationID != "" && rt.LocationID != activeAtt.LocationID {
 		return true
 	}
-	if rt.DesiredConfig != nil && !stringMapsEqual(rt.DesiredConfig, activeAtt.DesiredConfig) {
+	if rt.DesiredConfig != nil && !stringMapsEqualIgnoringActiveFullMode(rt.DesiredConfig, activeAtt.DesiredConfig) {
 		return true
 	}
 	if !stringSlicesEqualAsSet(rt.RequiredResources, activeAtt.RequiredResources) {

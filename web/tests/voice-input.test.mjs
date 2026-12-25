@@ -110,7 +110,17 @@ test('VoiceInputButton streams interim and final results into draft at cursor wi
   const doneBtn = host.querySelector('button[aria-label="完成听写"]');
   await act(async () => doneBtn.click());
   expect(rec.stop).toHaveBeenCalledTimes(1);
-  expect(ta.value).toBe('hello Orbit测试 world');
+  // WebKit flushes trailing final result after stop() and before onend; verify it is preserved.
+  await act(async () => {
+    rec.onresult?.({
+      results: [
+        { isFinal: true, length: 1, 0: { transcript: 'Orbit' } },
+        { isFinal: true, length: 1, 0: { transcript: '测试完成' } },
+      ],
+    });
+    rec.onend?.();
+  });
+  expect(ta.value).toBe('hello Orbit测试完成 world');
   expect(host.querySelector('.voice-bar')).toBeNull();
 });
 

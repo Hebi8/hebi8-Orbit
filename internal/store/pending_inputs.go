@@ -235,8 +235,54 @@ var reservedQueuePayloadKeys = map[string]bool{
 	"actorKind":              true,
 	"actorId":                true,
 	"initiatorActorKind":     true,
-	"initiatorActorId":       true,
-	"initiatorSource":        true,
+	"initiatorActorId":          true,
+	"initiatorSource":           true,
+	"steeringInFlightAttemptId": true,
+}
+
+func isPendingInputSteeringInFlightTx(ctx context.Context, tx *sql.Tx, taskID string, payload map[string]any) (bool, error) {
+	inFlightAttID := strings.TrimSpace(stringField(payload, "steeringInFlightAttemptId"))
+	if inFlightAttID == "" {
+		return false, nil
+	}
+	var activeAttID string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(active_attempt_id, '') FROM tasks WHERE task_id = ?`, taskID).Scan(&activeAttID); err != nil {
+		return false, err
+	}
+	return activeAttID != "" && activeAttID == inFlightAttID, nil
+}
+
+// SetPendingInputSteeringInFlight records or clears the active attempt ID currently delivering
+// inputID via native _session/steering so Hub blocks conflicting edits/withdrawals while in-flight.
+func (s *Store) SetPendingInputSteeringInFlight(ctx context.Context, taskID, inputID, attemptID string) error {
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `
+			SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+			FROM task_pending_inputs WHERE input_id = ? AND task_id = ?
+		`, inputID, taskID)
+		cur, err := scanPendingInput(row)
+		if err != nil || cur.State != protocol.PendingInputQueued {
+			return nil
+		}
+		if cur.Payload == nil {
+			cur.Payload = map[string]any{}
+		}
+		attemptID = strings.TrimSpace(attemptID)
+		if attemptID == "" {
+			delete(cur.Payload, "steeringInFlightAttemptId")
+		} else {
+			cur.Payload["steeringInFlightAttemptId"] = attemptID
+		}
+		payloadBytes, err := json.Marshal(cur.Payload)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE task_pending_inputs SET payload_json = ?, updated_at = ?
+			WHERE input_id = ? AND task_id = ? AND state = 'queued'
+		`, string(payloadBytes), time.Now().UnixMilli(), inputID, taskID)
+		return err
+	})
 }
 
 func sanitizeUserPendingPayload(in map[string]any) map[string]any {
@@ -514,6 +560,11 @@ func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID
 		if cur.State != protocol.PendingInputQueued {
 			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
 		}
+		if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
+			return fErr
+		} else if inFlight {
+			return fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
+		}
 
 		origBody := cur.Body
 		origPrompt := stringField(cur.Payload, "prompt")
@@ -638,6 +689,11 @@ func (s *Store) DeletePendingInput(ctx context.Context, taskID, inputID, actorID
 		if cur.State != protocol.PendingInputQueued {
 			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
 		}
+		if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
+			return fErr
+		} else if inFlight {
+			return fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE task_pending_inputs SET state = 'cancelled', updated_at = ?
@@ -726,7 +782,7 @@ func (s *Store) ReorderPendingInputs(ctx context.Context, taskID string, ordered
 
 		// Load current queued IDs
 		rows, err := tx.QueryContext(ctx, `
-			SELECT input_id FROM task_pending_inputs
+			SELECT input_id, payload_json FROM task_pending_inputs
 			WHERE task_id = ? AND state = 'queued'
 			ORDER BY position ASC, created_at ASC
 		`, taskID)
@@ -735,16 +791,41 @@ func (s *Store) ReorderPendingInputs(ctx context.Context, taskID string, ordered
 		}
 		existing := map[string]bool{}
 		existingOrder := []string{}
+		inFlightFound := false
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var id, pJSON string
+			if err := rows.Scan(&id, &pJSON); err != nil {
 				rows.Close()
 				return err
 			}
 			existing[id] = true
 			existingOrder = append(existingOrder, id)
+			var pMap map[string]any
+			if pJSON != "" && json.Unmarshal([]byte(pJSON), &pMap) == nil {
+				if strings.TrimSpace(stringField(pMap, "steeringInFlightAttemptId")) != "" {
+					inFlightFound = true
+				}
+			}
 		}
 		rows.Close()
+		if inFlightFound {
+			var activeAttID string
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(active_attempt_id, '') FROM tasks WHERE task_id = ?`, taskID).Scan(&activeAttID); err != nil {
+				return err
+			}
+			if activeAttID != "" {
+				var count int
+				if err := tx.QueryRowContext(ctx, `
+					SELECT COUNT(*) FROM task_pending_inputs
+					WHERE task_id = ? AND state = 'queued' AND json_extract(payload_json, '$.steeringInFlightAttemptId') = ?
+				`, taskID, activeAttID).Scan(&count); err != nil {
+					return err
+				}
+				if count > 0 {
+					return fmt.Errorf("%w: cannot reorder while a queued input is actively being injected", ErrConflict)
+				}
+			}
+		}
 
 		finalOrder := make([]string, 0, len(existingOrder))
 		seen := map[string]bool{}
@@ -949,6 +1030,11 @@ func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerP
 		if cur.State != protocol.PendingInputQueued {
 			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
 		}
+		if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
+			return fErr
+		} else if inFlight {
+			return fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE task_pending_inputs SET state = 'cancelled', updated_at = ?
@@ -1104,6 +1190,11 @@ func (s *Store) ReplaceDelegatePendingInput(ctx context.Context, guard *RunnerPa
 		}
 		if cur.State != protocol.PendingInputQueued {
 			return fmt.Errorf("%w: pending input %s is already %s", ErrConflict, inputID, cur.State)
+		}
+		if inFlight, fErr := isPendingInputSteeringInFlightTx(ctx, tx, cur.TaskID, cur.Payload); fErr != nil {
+			return fErr
+		} else if inFlight {
+			return fmt.Errorf("%w: pending input %s is currently being injected into the active turn", ErrConflict, inputID)
 		}
 
 		merged := cur.Payload

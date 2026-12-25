@@ -3,12 +3,21 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+)
+
+const (
+	// MaxInTurnDrainJSONBytes bounds a single AGY hook drain response well below Runner/CLI
+	// reader caps so large multi-item queues drain incrementally without truncating or dropping items.
+	MaxInTurnDrainJSONBytes = 512 << 10
+	// MaxInTurnSingleItemJSONBytes caps a single hook-drained item; larger inputs stay queued for next turn.
+	MaxInTurnSingleItemJSONBytes = 2 << 20
 )
 
 // InjectedBusReceipt records a cross-session bus message confirmed as injected into an active attempt
@@ -220,7 +229,56 @@ func applyInputInjectedOutboxItemTx(
 	case "human":
 		inputID := strings.TrimSpace(stringField(item.Payload, "inputId"))
 		bodySHA := strings.TrimSpace(stringField(item.Payload, "bodySha256"))
+		outcome := strings.TrimSpace(stringField(item.Payload, "outcome"))
 		if inputID == "" {
+			return nil
+		}
+		if outcome == "deferred" {
+			row := tx.QueryRowContext(ctx, `
+				SELECT input_id, task_id, project_id, kind, source, body, payload_json, position, state, created_at, updated_at, dispatched_attempt_id
+				FROM task_pending_inputs WHERE task_id = ? AND input_id = ? AND state = 'queued'
+			`, att.TaskID, inputID)
+			cur, sErr := scanPendingInput(row)
+			if sErr != nil {
+				return nil
+			}
+			if cur.Payload == nil {
+				cur.Payload = map[string]any{}
+			}
+			delete(cur.Payload, "steeringInFlightAttemptId")
+			cur.Payload["mode"] = string(protocol.FollowupModeQueue)
+			payloadBytes, mErr := json.Marshal(cur.Payload)
+			if mErr != nil {
+				return mErr
+			}
+			if _, uErr := tx.ExecContext(ctx, `
+				UPDATE task_pending_inputs SET payload_json = ?, updated_at = ?
+				WHERE task_id = ? AND input_id = ? AND state = 'queued'
+			`, string(payloadBytes), ts, att.TaskID, inputID); uErr != nil {
+				return uErr
+			}
+			ev, inserted, eErr := insertEventIdempotentTx(ctx, tx, eventInsert{
+				EventID:    item.EventID,
+				StreamID:   "task:" + att.TaskID,
+				ProjectID:  att.ProjectID,
+				TaskID:     att.TaskID,
+				AttemptID:  att.AttemptID,
+				ActorKind:  protocol.ActorSystem,
+				ActorID:    "in_turn_inject",
+				Kind:       protocol.EventQueueUpdated,
+				Visibility: protocol.VisibilityTimeline,
+				Payload: map[string]any{
+					"action":  "deferred",
+					"inputId": inputID,
+				},
+				CreatedAt: ts,
+			})
+			if eErr != nil {
+				return eErr
+			}
+			if inserted {
+				res.Events = append(res.Events, ev)
+			}
 			return nil
 		}
 		pi, ok, checkErr := pendingInputConsumableByAttemptTx(ctx, tx, att.TaskID, inputID, att.AttemptID)
@@ -267,17 +325,33 @@ func applyInputInjectedOutboxItemTx(
 	return nil
 }
 
-// DrainInTurnHumanInputs atomically pops all eligible human mode='inject' pending inputs from Hub SQLite
-// for an active attempt (used by AGY PreInvocation/Stop single-stage atomic drain).
-func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, mechanism string) ([]DrainedHumanInput, []protocol.EventRecord, error) {
+// EstimateInTurnDrainItemBytes returns the exact JSON-encoded byte size of one drain item plus separator overhead.
+func EstimateInTurnDrainItemBytes(source, body string) int {
+	b, err := json.Marshal(struct {
+		Source string `json:"source"`
+		Body   string `json:"body"`
+	}{Source: source, Body: body})
+	if err != nil {
+		return len(source) + len(body) + 32
+	}
+	return len(b) + 2
+}
+
+// DrainInTurnHumanInputs atomically pops eligible human mode='inject' pending inputs from Hub SQLite
+// for an active attempt up to maxBytes of encoded JSON (leaving any remaining inputs queued).
+func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, mechanism string, maxBytes int) ([]DrainedHumanInput, []protocol.EventRecord, int, error) {
 	taskID = strings.TrimSpace(taskID)
 	attemptID = strings.TrimSpace(attemptID)
 	if taskID == "" || attemptID == "" {
-		return nil, nil, nil
+		return nil, nil, 0, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxInTurnDrainJSONBytes
 	}
 	var (
-		drained []DrainedHumanInput
-		events  []protocol.EventRecord
+		drained   []DrainedHumanInput
+		events    []protocol.EventRecord
+		usedBytes int
 	)
 	ts := time.Now().UnixMilli()
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -327,12 +401,21 @@ func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, m
 			if protocol.FollowupMode(modeStr) != protocol.FollowupModeInject {
 				continue
 			}
+			itemBytes := EstimateInTurnDrainItemBytes("human", pi.Body)
+			if len(drained) > 0 && usedBytes+itemBytes > maxBytes {
+				break
+			}
+			if len(drained) == 0 && itemBytes > MaxInTurnSingleItemJSONBytes {
+				// Too large for a 150ms command hook; preserve in queue for normal turn-end dispatch.
+				continue
+			}
 			evID := fmt.Sprintf("evt_inj_%s_%s", attemptID, pi.InputID)
 			ev, inserted, cErr := consumeHumanInputInTurnTx(ctx, tx, &att, pi, evID, pi.InputID, mechanism, ts)
 			if cErr != nil {
 				return cErr
 			}
 			drained = append(drained, DrainedHumanInput{InputID: pi.InputID, Body: pi.Body})
+			usedBytes += itemBytes
 			if inserted {
 				events = append(events, ev)
 			}
@@ -344,7 +427,7 @@ func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, m
 		}
 		return nil
 	})
-	return drained, events, err
+	return drained, events, usedBytes, err
 }
 
 // RecordInTurnBusInjections records durable attempt.input_injected audit events for cross-session bus

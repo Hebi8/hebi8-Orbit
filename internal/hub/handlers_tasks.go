@@ -488,8 +488,13 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 		} else {
 			desiredCfg["mode"] = reqMode
 		}
-	} else if reqMode != "" {
-		desiredCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, reqMode)
+	} else {
+		if runnerGuard != nil && (protocol.IsFullBypassMode(reqMode) || protocol.IsFullBypassMode(desiredCfg["mode"]) || req.ExplicitFullPermission) {
+			return resp, nil, http.StatusForbidden, "ERR_PERMISSION_ESCALATION_FORBIDDEN", errors.New("agent delegation cannot grant full/yolo permission exceeding parent session")
+		}
+		if reqMode != "" {
+			desiredCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, reqMode)
+		}
 	}
 	if protocol.IsAgyYoloMode(route.Adapter, desiredCfg["mode"]) {
 		desiredCfg["mode"] = "yolo"
@@ -1379,8 +1384,19 @@ func (s *Server) followupTaskInternalWithFastReturn(
 				if subRes.ActiveAttempt.Adapter == protocol.AdapterAgy && s.runners.HasCapability(subRes.ActiveAttempt.MachineID, protocol.RunnerCapInjectV1) {
 					// AGY pulls directly from Hub SQLite via single-stage atomic /api/runner/in-turn/drain.
 					handled = true
-				} else {
+				} else if s.runners.HasCapability(subRes.ActiveAttempt.MachineID, protocol.RunnerCapInjectV1) {
+					// Lock mutations while native _session/steering push is in-flight so the model
+					// never executes edited/withdrawn text out of sync with the timeline.
+					_ = s.store.SetPendingInputSteeringInFlight(ctx, taskID, subRes.PendingInput.InputID, subRes.ActiveAttempt.AttemptID)
 					handled = s.pushHumanPendingInputInject(ctx, subRes.ActiveAttempt, *subRes.PendingInput)
+					if handled {
+						if subRes.PendingInput.Payload == nil {
+							subRes.PendingInput.Payload = map[string]any{}
+						}
+						subRes.PendingInput.Payload["steeringInFlightAttemptId"] = subRes.ActiveAttempt.AttemptID
+					} else {
+						_ = s.store.SetPendingInputSteeringInFlight(ctx, taskID, subRes.PendingInput.InputID, "")
+					}
 				}
 			}
 			if !handled {

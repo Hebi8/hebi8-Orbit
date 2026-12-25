@@ -1236,7 +1236,7 @@ func runBusAgyHook(ctx context.Context, args []string, stdin io.Reader, stdout i
 	}
 
 	var drainResp runner.AgyHookDrainResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&drainResp); err != nil || len(drainResp.Items) == 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&drainResp); err != nil || len(drainResp.Items) == 0 {
 		return writeNoop()
 	}
 	texts := make([]string, 0, len(drainResp.Items))

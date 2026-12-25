@@ -130,6 +130,8 @@ export function VoiceInputButton({
   const [listening, setListening] = useState(false);
 
   const recRef = useRef<SpeechRecognitionLike | null>(null);
+  const stoppingRef = useRef(false);
+  const stopTimerRef = useRef<number | null>(null);
   const anchorRef = useRef<{
     baseValue: string;
     baseDraft: string;
@@ -145,7 +147,16 @@ export function VoiceInputButton({
   const ctor = recognitionFactory ? null : getSpeechRecognitionCtor();
   const supported = Boolean(recognitionFactory || ctor);
 
+  const clearStopTimer = useCallback(() => {
+    if (stopTimerRef.current !== null) {
+      window.clearTimeout(stopTimerRef.current);
+      stopTimerRef.current = null;
+    }
+  }, []);
+
   const detachRecognition = useCallback((mode: 'stop' | 'abort') => {
+    clearStopTimer();
+    stoppingRef.current = false;
     const rec = recRef.current;
     recRef.current = null;
     if (!rec) return;
@@ -158,7 +169,7 @@ export function VoiceInputButton({
     } catch {
       // Ignore already-stopped recognition errors from WebKit/Safari.
     }
-  }, []);
+  }, [clearStopTimer]);
 
   const focusCursor = useCallback(
     (cursor: number) => {
@@ -177,12 +188,34 @@ export function VoiceInputButton({
   );
 
   const finishDictation = useCallback(() => {
-    const cursor = anchorRef.current?.lastCursor ?? latestValueRef.current.length;
-    detachRecognition('stop');
-    anchorRef.current = null;
-    setListening(false);
-    focusCursor(cursor);
-  }, [detachRecognition, focusCursor]);
+    const rec = recRef.current;
+    if (!rec) {
+      anchorRef.current = null;
+      setListening(false);
+      return;
+    }
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
+    // Keep onresult/onend attached so WebKit flushes any trailing final utterance before onend closes the session.
+    clearStopTimer();
+    stopTimerRef.current = window.setTimeout(() => {
+      if (recRef.current !== rec) return;
+      const cursor = anchorRef.current?.lastCursor ?? latestValueRef.current.length;
+      detachRecognition('abort');
+      anchorRef.current = null;
+      setListening(false);
+      focusCursor(cursor);
+    }, 600);
+    try {
+      rec.stop();
+    } catch {
+      const cursor = anchorRef.current?.lastCursor ?? latestValueRef.current.length;
+      detachRecognition('abort');
+      anchorRef.current = null;
+      setListening(false);
+      focusCursor(cursor);
+    }
+  }, [clearStopTimer, detachRecognition, focusCursor]);
 
   const cancelDictation = useCallback(() => {
     const anchor = anchorRef.current;
@@ -276,6 +309,8 @@ export function VoiceInputButton({
 
     rec.onend = () => {
       if (recRef.current !== rec) return;
+      clearStopTimer();
+      stoppingRef.current = false;
       const cursor = anchorRef.current?.lastCursor ?? latestValueRef.current.length;
       recRef.current = null;
       anchorRef.current = null;

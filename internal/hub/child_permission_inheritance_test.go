@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,5 +156,19 @@ ready:
 	dfReviewer := env.waitDispatchForTask(t, reviewerTaskID, 5*time.Second)
 	if dfReviewer.ExplicitFullPermission || protocol.IsFullBypassMode(dfReviewer.DesiredConfig["mode"]) {
 		t.Fatalf("review-gate reviewer inherited full permission despite downgraded parent: cfg=%v explicit=%v", dfReviewer.DesiredConfig, dfReviewer.ExplicitFullPermission)
+	}
+
+	// 6. Agent delegation under a non-full parent MUST NOT self-escalate to full/yolo even if explicitFullPermission=true is sent.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/runner/delegate/spawn", map[string]any{
+		"parentTaskId":           parentAgy.Task.TaskID,
+		"parentAttemptId":        dfParentAgy.AttemptID,
+		"parentFullPermission":   false,
+		"goal":                   "Attempted privilege escalation",
+		"adapter":                "codex",
+		"config":                 map[string]string{"mode": "full"},
+		"explicitFullPermission": true,
+	}, runnerHdrs)
+	if code != http.StatusForbidden || !strings.Contains(string(raw), "ERR_PERMISSION_ESCALATION_FORBIDDEN") {
+		t.Fatalf("expected 403 ERR_PERMISSION_ESCALATION_FORBIDDEN, got %d: %s", code, string(raw))
 	}
 }

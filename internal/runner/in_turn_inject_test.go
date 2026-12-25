@@ -195,7 +195,7 @@ func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
 		t.Fatalf("expected 1 OutboxFrameInputInjected, got %d (%+v)", foundInjected, items)
 	}
 
-	// 2. promptRequired leaves Hub queue untouched (no OutboxFrameInputInjected emitted).
+	// 2. promptRequired keeps Hub queue intact and emits a deferred marker to unlock mutations.
 	agent.mu.Lock()
 	agent.outcome = SteerOutcomePromptRequired
 	agent.mu.Unlock()
@@ -213,10 +213,17 @@ func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foundDeferred := false
 	for _, it := range items {
 		if it.FrameType == protocol.OutboxFrameInputInjected && it.Payload["inputId"] == "inp_2" {
-			t.Fatalf("promptRequired must not emit OutboxFrameInputInjected: %+v", it)
+			if it.Payload["outcome"] != "deferred" {
+				t.Fatalf("promptRequired must only emit deferred unlock marker, got: %+v", it)
+			}
+			foundDeferred = true
 		}
+	}
+	if !foundDeferred {
+		t.Fatalf("expected deferred unlock marker for inp_2, got: %+v", items)
 	}
 	close(agent.promptBlock)
 }

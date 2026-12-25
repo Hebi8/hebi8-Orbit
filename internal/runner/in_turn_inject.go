@@ -268,6 +268,9 @@ func (r *Runner) drainSteeringQueue(att *attemptContext) {
 
 		sdrv, ok := drv.(SteeringAcpDriver)
 		if !ok || !sdrv.SupportsSteering() || sid == "" {
+			if item.Source == "human" && item.InputID != "" {
+				r.recordInputDeferredOutbox(attemptID, leaseToken, item)
+			}
 			return
 		}
 		sctx, cancel := context.WithTimeout(r.runCtx, 5*time.Second)
@@ -275,12 +278,30 @@ func (r *Runner) drainSteeringQueue(att *attemptContext) {
 		cancel()
 		if err != nil {
 			slog.Warn("acp steering failed; keeping input queued for next turn", "attempt", attemptID, "injectId", item.InjectID, "err", err)
+			if item.Source == "human" && item.InputID != "" {
+				r.recordInputDeferredOutbox(attemptID, leaseToken, item)
+			}
 			continue
 		}
 		if outcome == SteerOutcomeInjected {
 			r.coalescer.FlushAttempt(attemptID)
 			r.recordInputInjectedOutbox(attemptID, leaseToken, item, "steering")
+		} else if item.Source == "human" && item.InputID != "" {
+			r.recordInputDeferredOutbox(attemptID, leaseToken, item)
 		}
+	}
+}
+
+func (r *Runner) recordInputDeferredOutbox(attemptID, leaseToken string, item protocol.AttemptInjectFrame) {
+	payload := map[string]any{
+		"injectId": item.InjectID,
+		"source":   "human",
+		"inputId":  item.InputID,
+		"outcome":  "deferred",
+	}
+	evID := fmt.Sprintf("evt_inj_def_%s_%s", attemptID, item.InjectID)
+	if _, err := r.outbox.Enqueue(context.Background(), attemptID, leaseToken, evID, protocol.OutboxFrameInputInjected, payload); err == nil {
+		r.wakeOutboxPump()
 	}
 }
 
@@ -385,7 +406,7 @@ func (r *Runner) HandleAgyHookDrain(ctx context.Context, req AgyHookDrainRequest
 		return AgyHookDrainResponse{}
 	}
 	var out AgyHookDrainResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
 		return AgyHookDrainResponse{}
 	}
 	return out
