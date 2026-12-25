@@ -484,7 +484,8 @@ func TestAudioPolishKeyIsolationSuccessRedactionAndDefaultModel(t *testing.T) {
 		t.Fatalf("expected secretKey redacted from 200 Polish response, got %s", polW.Body.String())
 	}
 
-	// 3. When endpointUrl is empty (native ASR + cloud Polish), Polish receives the configured API key.
+	// 3. Switching to native and clearing endpointUrl WITHOUT re-supplying apiKey MUST NOT rebind or leak
+	//    ASR A's previously saved Bearer token to Polish B's origin.
 	cfg2 := httptest.NewRequest(http.MethodPatch, "/api/settings/voice", strings.NewReader(`{"provider":"native","endpointUrl":"","polishEndpointUrl":"`+polishSrv.URL+`"}`))
 	cfg2.RemoteAddr = "127.0.0.1:4310"
 	cfg2.Header.Set("X-Orbit-Dev-Token", "dev-secret")
@@ -501,7 +502,65 @@ func TestAudioPolishKeyIsolationSuccessRedactionAndDefaultModel(t *testing.T) {
 	polReq2.Header.Set("X-Orbit-Request", "1")
 	polW2 := httptest.NewRecorder()
 	s.Handler().ServeHTTP(polW2, polReq2)
-	if polW2.Code != http.StatusOK || polishAuthHeader != "Bearer "+secretKey {
-		t.Fatalf("expected cloud Polish with empty ASR endpoint to receive Bearer key, code=%d auth=%q", polW2.Code, polishAuthHeader)
+	if polW2.Code != http.StatusOK || polishAuthHeader != "" {
+		t.Fatalf("expected stale ASR key NOT to leak to Polish B after clearing endpointUrl, code=%d auth=%q", polW2.Code, polishAuthHeader)
+	}
+
+	// 4. Explicitly configuring an API key for native ASR + cloud Polish binds it to Polish B's origin.
+	polishKey := "sk-polish-only-secret"
+	cfg3 := httptest.NewRequest(http.MethodPatch, "/api/settings/voice", strings.NewReader(`{"provider":"native","endpointUrl":"","polishEndpointUrl":"`+polishSrv.URL+`","apiKey":"`+polishKey+`"}`))
+	cfg3.RemoteAddr = "127.0.0.1:4310"
+	cfg3.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	cfg3.Header.Set("X-Orbit-Request", "1")
+	cfgW3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(cfgW3, cfg3)
+	if cfgW3.Code != http.StatusOK {
+		t.Fatalf("bind polish key failed: %d %s", cfgW3.Code, cfgW3.Body.String())
+	}
+	polishAuthHeader = ""
+	polReq3 := httptest.NewRequest(http.MethodPost, "/api/audio/polish", strings.NewReader(`{"text":"测试"}`))
+	polReq3.RemoteAddr = "127.0.0.1:4310"
+	polReq3.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	polReq3.Header.Set("X-Orbit-Request", "1")
+	polW3 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(polW3, polReq3)
+	if polW3.Code != http.StatusOK || polishAuthHeader != "Bearer "+polishKey {
+		t.Fatalf("expected explicitly bound Polish key to be sent, code=%d auth=%q", polW3.Code, polishAuthHeader)
+	}
+
+	// 5. Same-host cross-port HTTP 307 redirect must strip Authorization header.
+	var redirectedAuth string
+	redirectTargetSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		redirectedAuth = r.Header.Get("Authorization")
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rw, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer redirectTargetSrv.Close()
+
+	redirectHopSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		http.Redirect(rw, r, redirectTargetSrv.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer redirectHopSrv.Close()
+
+	cfg4 := httptest.NewRequest(http.MethodPatch, "/api/settings/voice", strings.NewReader(`{"provider":"native","endpointUrl":"","polishEndpointUrl":"`+redirectHopSrv.URL+`","apiKey":"`+polishKey+`"}`))
+	cfg4.RemoteAddr = "127.0.0.1:4310"
+	cfg4.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	cfg4.Header.Set("X-Orbit-Request", "1")
+	cfgW4 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(cfgW4, cfg4)
+	if cfgW4.Code != http.StatusOK {
+		t.Fatalf("configure redirect hop failed: %d %s", cfgW4.Code, cfgW4.Body.String())
+	}
+	polReq4 := httptest.NewRequest(http.MethodPost, "/api/audio/polish", strings.NewReader(`{"text":"测试"}`))
+	polReq4.RemoteAddr = "127.0.0.1:4310"
+	polReq4.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	polReq4.Header.Set("X-Orbit-Request", "1")
+	polW4 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(polW4, polReq4)
+	if polW4.Code != http.StatusOK {
+		t.Fatalf("redirected polish failed: %d %s", polW4.Code, polW4.Body.String())
+	}
+	if redirectedAuth != "" {
+		t.Fatalf("expected Authorization stripped across same-host cross-port 307 redirect, got %q", redirectedAuth)
 	}
 }

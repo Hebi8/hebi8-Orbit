@@ -59,7 +59,7 @@ This document specifies the cleanroom voice dictation architecture across `hebi8
   - `external`: forwards to OpenAI-compatible `/v1/audio/transcriptions` with Bearer auth and redacts `apiKey` from both upstream errors and `200 OK` responses.
   - `native`: executes `speech.TranscribeWAVBytes` directly on a macOS Hub (`AllowAuthPrompt: false`), enabling zero-config network-wide dictation for Linux nodes and browsers without Web Speech API.
 - `POST /api/audio/polish` (`{"text", "context"}`, `text <= 8000` runes):
-  - Uses `polishEndpointUrl` or derives same-origin `/v1/chat/completions` from `endpointUrl`. Sends `Authorization: Bearer <apiKey>` only when Polish derives from `endpointUrl`, shares the exact same origin as `endpointUrl`, or `endpointUrl` is empty (native ASR + cloud Polish); never forwards an external ASR key to a distinct Polish origin.
+  - Uses `polishEndpointUrl` or derives same-origin `/v1/chat/completions` from `endpointUrl`. Stored `apiKey` is bound to the exact origin (`scheme + host + port`) it was configured against (never leaking a previously saved ASR key to a distinct Polish origin after clearing `endpointUrl`, and stripping `Authorization` across any cross-origin or cross-port HTTP redirect).
   - Defaults an empty `polishModel` directly to `gpt-4o-mini` (never reusing the ASR `model`), redacts `apiKey` from both error and `200 OK` responses, and runs at `temperature: 0` strictly for homophone/code-term correction, spoken self-correction collapse, and filler removal without answering, expanding, or translating.
 
 ### 4.3 Desktop Loopback Speech Bridge (`h8o-client`)

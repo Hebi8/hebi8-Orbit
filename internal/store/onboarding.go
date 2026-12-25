@@ -1847,6 +1847,7 @@ type VoiceSettings struct {
 	EndpointURL       string                     `json:"endpointUrl,omitempty"`
 	Model             string                     `json:"model,omitempty"`
 	APIKey            string                     `json:"apiKey,omitempty"`
+	APIKeyOrigin      string                     `json:"apiKeyOrigin,omitempty"`
 	CustomVocabulary  string                     `json:"customVocabulary,omitempty"`
 	PolishEnabled     bool                       `json:"polishEnabled,omitempty"`
 	PolishEndpointURL string                     `json:"polishEndpointUrl,omitempty"`
@@ -1860,10 +1861,14 @@ func (vs VoiceSettings) Normalized() VoiceSettings {
 		EndpointURL:       strings.TrimSpace(vs.EndpointURL),
 		Model:             strings.TrimSpace(vs.Model),
 		APIKey:            strings.TrimSpace(vs.APIKey),
+		APIKeyOrigin:      strings.TrimSpace(vs.APIKeyOrigin),
 		CustomVocabulary:  strings.TrimSpace(vs.CustomVocabulary),
 		PolishEnabled:     vs.PolishEnabled,
 		PolishEndpointURL: strings.TrimSpace(vs.PolishEndpointURL),
 		PolishModel:       strings.TrimSpace(vs.PolishModel),
+	}
+	if out.APIKey == "" {
+		out.APIKeyOrigin = ""
 	}
 	if !out.Provider.IsValid() {
 		out.Provider = protocol.VoiceProviderNative

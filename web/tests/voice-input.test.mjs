@@ -652,6 +652,26 @@ test('mergeWebkitResultSegments preserves repeated trailing words and avoids dup
     mkResults([['Hello, world!', true]]),
   );
   expect(caseD.map((s) => s.text)).toEqual(['Hello, world!']);
+
+  // Mid-sentence comma inserted into segment 0 while segment 1 repeats segment 0's tail word -> must NOT swallow segment 1.
+  const caseE = mergeWebkitResultSegments(
+    [
+      { text: '我想说谢谢', isFinal: false },
+      { text: '谢谢', isFinal: false },
+    ],
+    mkResults([['我想说，谢谢。', true]]),
+  );
+  expect(caseE.map((s) => s.text)).toEqual(['我想说，谢谢。', '谢谢']);
+
+  // Mid-sentence comma inserted into segment 0 while merging segment 1 into segment 0 -> must NOT duplicate segment 1.
+  const caseF = mergeWebkitResultSegments(
+    [
+      { text: '今天先改代码', isFinal: false },
+      { text: '明天发版', isFinal: false },
+    ],
+    mkResults([['今天，先改代码，明天发版。', true]]),
+  );
+  expect(caseF.map((s) => s.text)).toEqual(['今天，先改代码，明天发版。']);
 });
 
 test('starting dictation in session B while session A is polishing does not roll back session A draft', async () => {

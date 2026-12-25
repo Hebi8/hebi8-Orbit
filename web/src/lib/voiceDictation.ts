@@ -159,42 +159,31 @@ export function joinTranscriptParts(left: string, right: string): string {
   return needSpace ? `${a} ${b}` : `${a}${b}`;
 }
 
-const EDGE_PUNCT_RE = /^[\s,.;:!?，。；：！？、]+|[\s,.;:!?，。；：！？、]+$/g;
-const LEADING_PUNCT_RE = /^[\s,.;:!?，。；：！？、]+/;
+const SPEECH_NORM_STRIP_RE = /[\s,.;:!?，。；：！？、"'“”‘’（）()【】\[\]—…-]+/g;
 
 export interface WebkitSegmentState {
   text: string;
   isFinal: boolean;
 }
 
-function stripEdgePunct(s: string): string {
-  return s.replace(EDGE_PUNCT_RE, '');
+function normalizeSpeechCompareText(s: string): string {
+  return s.replace(SPEECH_NORM_STRIP_RE, '').toLowerCase();
 }
 
 function consumeNormalizedPrefix(rem: string, seg: string): { matched: boolean; rest: string } {
-  const cleanRem = rem.replace(LEADING_PUNCT_RE, '');
-  const cleanSeg = stripEdgePunct(seg);
-  if (!cleanSeg) return { matched: true, rest: cleanRem };
-  if (cleanRem.length < cleanSeg.length) return { matched: false, rest: cleanRem };
-  if (cleanRem.slice(0, cleanSeg.length).toLowerCase() === cleanSeg.toLowerCase()) {
-    return { matched: true, rest: cleanRem.slice(cleanSeg.length) };
+  const cleanSeg = normalizeSpeechCompareText(seg);
+  if (!cleanSeg) return { matched: true, rest: rem };
+  if (rem.length < cleanSeg.length) return { matched: false, rest: rem };
+  if (rem.startsWith(cleanSeg)) {
+    return { matched: true, rest: rem.slice(cleanSeg.length) };
   }
-  return { matched: false, rest: cleanRem };
-}
-
-function longestCommonPrefixLen(a: string, b: string): number {
-  const n = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < n && a[i].toLowerCase() === b[i].toLowerCase()) {
-    i++;
-  }
-  return i;
+  return { matched: false, rest: rem };
 }
 
 /**
  * Merges incoming WebKit SpeechRecognitionResultList segments with previously seen segments
- * sequentially in order, preserving uncovered trailing unfinalized segments on partial
- * finalization without swallowing repeated words or duplicating merged middle segments.
+ * sequentially in order, normalizing inline punctuation and whitespace before alignment so
+ * partial finalization on stop neither swallows repeated trailing words nor duplicates merged segments.
  */
 export function mergeWebkitResultSegments(
   prevSegments: ReadonlyArray<WebkitSegmentState>,
@@ -218,16 +207,16 @@ export function mergeWebkitResultSegments(
     return nextSegs;
   }
 
-  // Align prevSegments sequentially against nextSegs[0..N-1] to find which trailing
-  // segments in prevSegments remain genuinely uncovered.
+  // Align prevSegments sequentially against nextSegs[0..N-1] using punctuation-normalized text
+  // to determine which trailing segments in prevSegments remain genuinely uncovered.
   let pIdx = 0;
   for (let rIdx = 0; rIdx < nextSegs.length && pIdx < prevSegments.length; rIdx++) {
-    const rText = stripEdgePunct(nextSegs[rIdx].text);
-    const firstMatch = consumeNormalizedPrefix(rText, prevSegments[pIdx].text);
+    const rNorm = normalizeSpeechCompareText(nextSegs[rIdx].text);
+    const firstMatch = consumeNormalizedPrefix(rNorm, prevSegments[pIdx].text);
     if (firstMatch.matched) {
       pIdx += 1;
       let rem = firstMatch.rest;
-      while (pIdx < prevSegments.length) {
+      while (pIdx < prevSegments.length && rem.length > 0) {
         const nextMatch = consumeNormalizedPrefix(rem, prevSegments[pIdx].text);
         if (!nextMatch.matched) break;
         pIdx += 1;
@@ -236,13 +225,12 @@ export function mergeWebkitResultSegments(
       continue;
     }
 
-    // Incoming segment revised prevSegments[pIdx] in place; consume any newly appended suffix
-    // that matches subsequent prior segments.
-    const prevClean = stripEdgePunct(prevSegments[pIdx].text);
-    const lcp = longestCommonPrefixLen(prevClean, rText);
-    let added = rText.slice(lcp);
+    // Incoming segment revised wording inside prevSegments[pIdx]; advance past prevSegments[pIdx]
+    // and only consume subsequent segments against characters strictly beyond prevSegments[pIdx]'s span.
+    const prevNorm = normalizeSpeechCompareText(prevSegments[pIdx].text);
+    let added = rNorm.slice(prevNorm.length);
     pIdx += 1;
-    while (pIdx < prevSegments.length) {
+    while (pIdx < prevSegments.length && added.length > 0) {
       const nextMatch = consumeNormalizedPrefix(added, prevSegments[pIdx].text);
       if (!nextMatch.matched) break;
       pIdx += 1;

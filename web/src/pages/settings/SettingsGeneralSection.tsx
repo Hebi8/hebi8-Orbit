@@ -467,27 +467,55 @@ export function SettingsGeneralSection({
                         <input
                           className="field"
                           type="text"
-                          placeholder="qwen2.5:7b"
+                          placeholder="gpt-4o-mini / qwen2.5:7b"
                           value={polishModelDraft}
                           onChange={(e) => setPolishModelDraft(e.target.value)}
                         />
                       </label>
+                      {effectiveVoice.provider === 'native' && (
+                        <label className="voice-settings-field">
+                          <span className="voice-settings-lbl">
+                            API Key {effectiveVoice.hasApiKey ? '（已配置）' : '（可选）'}
+                          </span>
+                          <div className="set-inline">
+                            <input
+                              className="field"
+                              type="password"
+                              autoComplete="off"
+                              placeholder={effectiveVoice.hasApiKey ? '留空保持不变，输入新密钥覆盖' : '可选 Bearer API Key'}
+                              value={apiKeyDraft}
+                              onChange={(e) => setApiKeyDraft(e.target.value)}
+                            />
+                            {effectiveVoice.hasApiKey && (
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                disabled={savingVoice}
+                                onClick={() => void saveVoicePatch({ apiKey: '' }, '已清空语音服务 API Key')}
+                              >
+                                清空密钥
+                              </button>
+                            )}
+                          </div>
+                        </label>
+                      )}
                     </div>
                     <div className="set-inline">
                       <button
                         type="button"
                         className="btn pri sm"
                         disabled={savingVoice}
-                        onClick={() =>
-                          void saveVoicePatch(
-                            {
-                              polishEnabled: true,
-                              polishEndpointUrl: polishEndpointDraft.trim(),
-                              polishModel: polishModelDraft.trim(),
-                            },
-                            '已保存听写纠偏配置',
-                          )
-                        }
+                        onClick={() => {
+                          const patch: UpdateVoiceSettingsRequest = {
+                            polishEnabled: true,
+                            polishEndpointUrl: polishEndpointDraft.trim(),
+                            polishModel: polishModelDraft.trim(),
+                          };
+                          if (effectiveVoice.provider === 'native' && apiKeyDraft.trim()) {
+                            patch.apiKey = apiKeyDraft.trim();
+                          }
+                          void saveVoicePatch(patch, '已保存听写纠偏配置');
+                        }}
                       >
                         保存纠偏配置
                       </button>

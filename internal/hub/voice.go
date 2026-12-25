@@ -54,10 +54,25 @@ func (s *Server) voiceHTTPClient() *http.Client {
 	s.testHookMu.Lock()
 	cli := s.voiceClient
 	s.testHookMu.Unlock()
-	if cli != nil {
-		return cli
+	base := cli
+	if base == nil {
+		base = &http.Client{Timeout: 60 * time.Second}
 	}
-	return &http.Client{Timeout: 60 * time.Second}
+	cloned := *base
+	origRedirect := base.CheckRedirect
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 && normalizedURLOrigin(req.URL.String()) != normalizedURLOrigin(via[0].URL.String()) {
+			req.Header.Del("Authorization")
+		}
+		if origRedirect != nil {
+			return origRedirect(req, via)
+		}
+		return nil
+	}
+	return &cloned
 }
 
 // SetVoiceHooksForTest overrides native speech probing, native WAV transcription, and outbound HTTP client in tests.
@@ -161,19 +176,42 @@ func normalizedURLOrigin(raw string) string {
 	return scheme + "://" + host
 }
 
-// shouldSendAPIKeyToPolish prevents leaking an external ASR API key to an unrelated Polish origin.
-// It sends the key only when Polish derives from endpointUrl, shares the exact same origin as endpointUrl,
-// or endpointUrl is empty (meaning the key was configured solely for cloud Polish alongside native ASR).
-func shouldSendAPIKeyToPolish(vs store.VoiceSettings, polishTargetURL string) bool {
+// shouldSendAPIKeyToOrigin enforces strict origin binding for stored voice API keys.
+// A key is sent only to the exact origin (scheme + host + port) it was bound to when saved
+// (falling back to endpointUrl's origin for legacy rows without apiKeyOrigin).
+func shouldSendAPIKeyToOrigin(vs store.VoiceSettings, targetURL string) bool {
 	if strings.TrimSpace(vs.APIKey) == "" {
 		return false
 	}
-	if strings.TrimSpace(vs.PolishEndpointURL) == "" || strings.TrimSpace(vs.EndpointURL) == "" {
-		return true
+	targetOrigin := normalizedURLOrigin(targetURL)
+	if targetOrigin == "" {
+		return false
 	}
-	a := normalizedURLOrigin(polishTargetURL)
-	b := normalizedURLOrigin(vs.EndpointURL)
-	return a != "" && a == b
+	if bound := strings.TrimSpace(vs.APIKeyOrigin); bound != "" {
+		return targetOrigin == bound
+	}
+	asrOrigin := normalizedURLOrigin(vs.EndpointURL)
+	return asrOrigin != "" && targetOrigin == asrOrigin
+}
+
+func resolveBoundAPIKeyOrigin(cur store.VoiceSettings, req protocol.UpdateVoiceSettingsRequest) string {
+	if strings.TrimSpace(cur.APIKey) == "" {
+		return ""
+	}
+	// Bind to the endpoint explicitly provided in the same PATCH, or to the active mode's endpoint.
+	if req.EndpointURL != nil && strings.TrimSpace(cur.EndpointURL) != "" {
+		return normalizedURLOrigin(cur.EndpointURL)
+	}
+	if req.PolishEndpointURL != nil && req.EndpointURL == nil && strings.TrimSpace(cur.PolishEndpointURL) != "" && cur.Provider == protocol.VoiceProviderNative {
+		return normalizedURLOrigin(cur.PolishEndpointURL)
+	}
+	if cur.Provider == protocol.VoiceProviderExternal && strings.TrimSpace(cur.EndpointURL) != "" {
+		return normalizedURLOrigin(cur.EndpointURL)
+	}
+	if strings.TrimSpace(cur.PolishEndpointURL) != "" {
+		return normalizedURLOrigin(cur.PolishEndpointURL)
+	}
+	return normalizedURLOrigin(cur.EndpointURL)
 }
 
 func redactSecret(msg, secret string) string {
@@ -272,9 +310,6 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 		if req.Model != nil {
 			cur.Model = strings.TrimSpace(*req.Model)
 		}
-		if req.APIKey != nil {
-			cur.APIKey = strings.TrimSpace(*req.APIKey)
-		}
 		if req.CustomVocabulary != nil {
 			cur.CustomVocabulary = strings.TrimSpace(*req.CustomVocabulary)
 		}
@@ -286,6 +321,12 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 		}
 		if req.PolishModel != nil {
 			cur.PolishModel = strings.TrimSpace(*req.PolishModel)
+		}
+		if req.APIKey != nil {
+			cur.APIKey = strings.TrimSpace(*req.APIKey)
+			cur.APIKeyOrigin = resolveBoundAPIKeyOrigin(*cur, req)
+		} else if cur.APIKey != "" && cur.APIKeyOrigin == "" {
+			cur.APIKeyOrigin = resolveBoundAPIKeyOrigin(*cur, req)
 		}
 		return nil
 	})
@@ -446,7 +487,7 @@ func (s *Server) forwardExternalTranscribe(
 		return "", fmt.Errorf("build external ASR request: %s", redactSecret(err.Error(), vs.APIKey))
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	if vs.APIKey != "" {
+	if shouldSendAPIKeyToOrigin(vs, targetURL) {
 		req.Header.Set("Authorization", "Bearer "+vs.APIKey)
 	}
 
@@ -563,7 +604,7 @@ func (s *Server) handleAudioPolish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if shouldSendAPIKeyToPolish(vs, targetURL) {
+	if shouldSendAPIKeyToOrigin(vs, targetURL) {
 		httpReq.Header.Set("Authorization", "Bearer "+vs.APIKey)
 	}
 
