@@ -29,6 +29,7 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/handover"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/speech"
 	"github.com/Hebi8/hebi8-Orbit/internal/sshcfg"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
@@ -107,6 +108,9 @@ type Server struct {
 	removeFrozenDirFn            func(string) error
 	manualImportBeforeInsertHook func()
 	spineSnapshotHook            spineSnapshotHook
+	speechProbeFn                func() speech.Status
+	speechTranscribeFn           func(context.Context, []byte, speech.TranscribeOptions) (string, error)
+	voiceClient                  *http.Client
 
 	wsTicketsMu sync.Mutex
 	wsTickets   map[string]wsTicketEntry
@@ -576,6 +580,10 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/v1/updates/apply", s.handleUpdateApply)
 		api.Get("/v1/settings/rollover", s.handleGetRolloverSettings)
 		api.Put("/v1/settings/rollover", s.handleUpdateRolloverSettings)
+		api.Get("/settings/voice", s.handleGetVoiceSettings)
+		api.Patch("/settings/voice", s.handleUpdateVoiceSettings)
+		api.Post("/audio/transcribe", s.handleAudioTranscribe)
+		api.Post("/audio/polish", s.handleAudioPolish)
 
 		api.Get("/v1/bus/status", s.handleBusStatus)
 		api.Get("/v1/bus/backplane", s.handleBusBackplane)
@@ -761,6 +769,9 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	setup := s.buildSetupStatus(r.Context(), resp.Machines, clientMachineIDFromContext(r.Context()))
 	setup.CurrentClientID = clientTokenIDFromContext(r.Context())
 	resp.Setup = &setup
+	if voiceView, vErr := s.currentVoiceSettingsView(r.Context()); vErr == nil {
+		resp.VoiceSettings = &voiceView
+	}
 	busEnabled := s.bus.Enabled()
 	resp.BusEnabled = &busEnabled
 	writeJSON(w, http.StatusOK, resp)

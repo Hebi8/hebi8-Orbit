@@ -139,6 +139,13 @@ export function previewWorkspace(now: number, pureHub = false) {
   const boot: BootstrapResponse = {
     projects, machines, busEnabled: true, workspaceName: network.workspaceName, snapshotSeq: 200, activeTasks: [], openInboxItems: [],
     setup: { ...network, needsOnboarding: false, readyAgents: 6, onlineMachines: 3, currentMachineId: 'hub-node' },
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      customVocabulary: 'hebi8-Orbit, Hebi8, Ryugi, Spine',
+      polishEnabled: false,
+    },
     paThreads: [], paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: now },
   };
   const fleet: FleetUpdateStatusResponse = {

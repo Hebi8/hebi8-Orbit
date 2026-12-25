@@ -8,7 +8,7 @@ Read **[FOCUS.md](FOCUS.md)** first for current **Local-first** priorities (`Now
 
 - **Frontend SPA & Visual/UX Contracts (`web/`)**: Read **[web/AGENTS.md](web/AGENTS.md)** (`Lunar Umbra` A1 tokens, `Say` bubbles vs `Response` cards, OS-only subscribed notifications, unified `Composer`, sub-session v4, and `?preview=1`).
 - **Desktop Client Shell (`desktop/`)**: Read **[desktop/AGENTS.md](desktop/AGENTS.md)** (`egoist/mygo` WebView, local loopback gateway & runner identity, OS notifications, direct local IDE handoff, macOS `.app` bundle integrity).
-- **Go Core, CLI & Session Bus (`internal/`, `cmd/`, `busd/`)**: Read **[internal/AGENTS.md](internal/AGENTS.md)** (`internal/protocol` single source, single-writer SQLite WAL, thin ACP Runner & approval lifecycle, Working View continuity, `busd` module boundary).
+- **Go Core, CLI & Session Bus (`internal/`, `cmd/`, `busd/`)**: Read **[internal/AGENTS.md](internal/AGENTS.md)** (`internal/protocol` single source, single-writer SQLite WAL, thin ACP Runner & approval lifecycle, Working View continuity, `h8o` CLI including `h8o speech`, `busd` module boundary).
 
 ## Commands
 

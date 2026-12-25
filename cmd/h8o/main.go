@@ -118,6 +118,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runChild(ctx, args[1:], stdout, stderr)
 	case "bus":
 		return runBus(ctx, args[1:], stdout, stderr)
+	case "speech":
+		return runSpeech(ctx, args[1:], os.Stdin, stdout, stderr)
 	case "mcp-serve":
 		return runMCPServe(ctx, args[1:], os.Stdin, stdout, stderr)
 	case "approvals", "approval":
@@ -174,6 +176,7 @@ func printUsage(w io.Writer) {
   h8o tasks [list|new|show|followup|cancel|retry] ...
   h8o child [spawn|ls|show|send|cancel] ...               Manage delegated child sessions
   h8o bus [status|say|read|news|subscribe|ingest|rss|schedule|hook-check] ... Session bus & event wakeup CLI
+  h8o speech [status|transcribe|listen|config] ...        Native macOS & Hub voice dictation CLI
   h8o mcp-serve                                           Run hebi8/orbit stdio MCP server (12 sub-session & bus tools)
   h8o approvals [list|allow|reject] ...
   h8o hebi8 "<message>"                                   Send a turn to the single Hebi8 main conversation (alias: h8o pa)

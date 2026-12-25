@@ -854,6 +854,9 @@ export function NewThreadPage({
             <Composer
               standalone
               indicatorMode="quota"
+              voiceScopeKey="new-thread"
+              voiceDraftKey="new-thread"
+              voiceProject={project ?? null}
               value={text}
               onChange={setText}
               onSubmit={send}

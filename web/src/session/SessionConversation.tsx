@@ -1179,6 +1179,17 @@ export function SessionConversation({
           inDrawer={inDrawer}
           topSlot={composerTopSlot}
           onOpenReview={onOpenReview}
+          changedPaths={tl.attempts
+            .slice(-3)
+            .flatMap((a) => (a.folderChanges?.files ?? []).map((f) => f.path))
+            .concat(
+              tl.deliveries
+                .slice(-2)
+                .flatMap((d) => [
+                  ...(d.manifest?.blobs ?? []).map((b) => b.path),
+                  ...(d.manifest?.ryugiArtifacts ?? []),
+                ]),
+            )}
         />
       )}
     </div>

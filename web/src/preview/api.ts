@@ -492,6 +492,48 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       boot.setup!.dutyPriority = network.dutyPriority;
       return structuredClone(network);
     },
+    async getVoiceSettings() {
+      return structuredClone(
+        boot.voiceSettings ?? {
+          provider: 'native',
+          hubNativeAvailable: true,
+          hasApiKey: false,
+          polishEnabled: false,
+        },
+      );
+    },
+    async updateVoiceSettings(input) {
+      const cur = boot.voiceSettings ?? {
+        provider: 'native' as const,
+        hubNativeAvailable: true,
+        hasApiKey: false,
+        polishEnabled: false,
+      };
+      const next = {
+        ...cur,
+        provider: input.provider ?? cur.provider,
+        endpointUrl: input.endpointUrl != null ? input.endpointUrl.trim() || undefined : cur.endpointUrl,
+        model: input.model != null ? input.model.trim() || undefined : cur.model,
+        hasApiKey: input.apiKey != null ? Boolean(input.apiKey.trim()) : cur.hasApiKey,
+        customVocabulary:
+          input.customVocabulary != null ? input.customVocabulary.trim() || undefined : cur.customVocabulary,
+        polishEnabled: input.polishEnabled != null ? input.polishEnabled : cur.polishEnabled,
+        polishEndpointUrl:
+          input.polishEndpointUrl != null ? input.polishEndpointUrl.trim() || undefined : cur.polishEndpointUrl,
+        polishModel: input.polishModel != null ? input.polishModel.trim() || undefined : cur.polishModel,
+      };
+      boot.voiceSettings = next;
+      return structuredClone(next);
+    },
+    async transcribeAudio(_blob, opts) {
+      const lang = opts?.language ?? 'zh';
+      if (lang === 'en') return { text: 'Check hebi8-Orbit worktree voice transcription' };
+      if (lang === 'ja') return { text: 'hebi8-Orbit の音声文字起こしを確認する' };
+      return { text: '检查 hebi8-Orbit 语音转写预览结果' };
+    },
+    async polishAudioText(req) {
+      return { text: req.text.trim() };
+    },
     async discoverNetworks() {
       return { tailscaleAvailable: false, tailscaleOnline: false, durationMs: 20, scannedPeers: 0, hubs: [] };
     },

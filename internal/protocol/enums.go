@@ -681,6 +681,7 @@ const (
 	EventAgentAuthUpdated        EventKind = "agent.auth_updated"
 	EventHebi8InboxAcked         EventKind = "hebi8.inbox_acked"
 	EventBusStateChanged         EventKind = "bus.state_changed"
+	EventVoiceSettingsChanged    EventKind = "voice.settings_changed"
 )
 
 var AllEventKinds = []EventKind{
@@ -749,6 +750,7 @@ var AllEventKinds = []EventKind{
 	EventAgentAuthUpdated,
 	EventHebi8InboxAcked,
 	EventBusStateChanged,
+	EventVoiceSettingsChanged,
 }
 
 // IDEScheme defines supported URI schemes for one-click IDE jump.
@@ -1273,6 +1275,23 @@ var AllWorkspacePresenceStatuses = []WorkspacePresenceStatus{
 
 func (v WorkspacePresenceStatus) IsValid() bool {
 	return slices.Contains(AllWorkspacePresenceStatuses, v)
+}
+
+// VoiceProviderMode selects how audio dictation is transcribed.
+type VoiceProviderMode string
+
+const (
+	VoiceProviderNative   VoiceProviderMode = "native"
+	VoiceProviderExternal VoiceProviderMode = "external"
+)
+
+var AllVoiceProviderModes = []VoiceProviderMode{
+	VoiceProviderNative,
+	VoiceProviderExternal,
+}
+
+func (v VoiceProviderMode) IsValid() bool {
+	return slices.Contains(AllVoiceProviderModes, v)
 }
 
 const (

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { DesktopUpdatePendingState } from '../pages/settings/settingsHelpers';
-import type { AgentAuthSessionView, BootstrapResponse, IDEScheme, ReleaseInfo } from '../generated/protocol';
+import type { AgentAuthSessionView, BootstrapResponse, IDEScheme, ReleaseInfo, VoiceSettingsView } from '../generated/protocol';
 import {
   createSeenSyncClient,
   parsePendingSeenTaskKey,
@@ -154,6 +154,7 @@ interface WorkbenchState {
   desktopUpdatePending: DesktopUpdatePendingState | null;
   theme: ThemeMode;
   orbitLocale: OrbitLocale;
+  voiceSettings: VoiceSettingsView | null;
   desktopNotificationsEnabled: boolean;
   curfewCutoff: CurfewCutoff;
   curfewActive: boolean;
@@ -197,6 +198,7 @@ interface WorkbenchState {
 
   toggleTheme: () => void;
   setOrbitLocale: (locale: OrbitLocale) => void;
+  setVoiceSettings: (settings: VoiceSettingsView | null) => void;
   setDesktopNotificationsEnabled: (enabled: boolean) => void;
   setCurfewCutoff: (cutoff: CurfewCutoff) => void;
   toggleSidebar: () => void;
@@ -273,6 +275,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   desktopUpdatePending: null,
   theme: initialTheme,
   orbitLocale: initialLocale,
+  voiceSettings: null,
   desktopNotificationsEnabled: initialDesktopNotifications,
   curfewCutoff: initialCutoff,
   curfewActive: isCurfewActive(initialCutoff),
@@ -335,6 +338,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     applyLocaleToDocument(next);
     set({ orbitLocale: next });
   },
+  setVoiceSettings: (voiceSettings) => set({ voiceSettings }),
   setDesktopNotificationsEnabled: (enabled) => {
     writeLS(ORBIT_DESKTOP_NOTIFICATIONS_KEY, enabled ? '1' : '0');
     set({ desktopNotificationsEnabled: enabled });

@@ -90,6 +90,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "ReactionEmoji", Values: toStrings(AllReactionEmojis)},
 		{Name: "GoalState", Values: toStrings(AllGoalStates)},
 		{Name: "GoalAction", Values: toStrings(AllGoalActions)},
+		{Name: "VoiceProviderMode", Values: toStrings(AllVoiceProviderModes)},
 	}
 }
 
@@ -381,5 +382,11 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(ArmDisarmRequest{}),
 		reflect.TypeOf(ArmDisarmResponse{}),
 		reflect.TypeOf(ArmSetupLinkResponse{}),
+		// Voice dictation & ASR plugin DTOs
+		reflect.TypeOf(VoiceSettingsView{}),
+		reflect.TypeOf(UpdateVoiceSettingsRequest{}),
+		reflect.TypeOf(AudioTranscribeResponse{}),
+		reflect.TypeOf(AudioPolishRequest{}),
+		reflect.TypeOf(AudioPolishResponse{}),
 	}
 }
