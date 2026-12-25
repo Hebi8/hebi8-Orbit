@@ -149,7 +149,7 @@ test('Home filtering excludes Hebi8 (_pa) tasks/inbox, Hebi8 nav mark merges sna
   );
   assert.equal(
     resolveHebi8NavMark(
-      { activeTasks: [paTask], openInboxItems: [paInbox] },
+      { activeTasks: [{ ...paTask, state: 'waiting_approval' }], openInboxItems: [paInbox] },
       { tsk_pa_main: 99 },
       { isViewingHebi8: true },
     ),

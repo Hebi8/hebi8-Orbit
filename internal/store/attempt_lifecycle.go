@@ -115,7 +115,7 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
 			return err
 		}
-		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now); err != nil {
+		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now, &events); err != nil {
 			return err
 		}
 		if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, protocol.AttemptFailed, now); err != nil {
@@ -148,11 +148,6 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		failSum := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptFailed, errorDetail, "")
 		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev1.Seq, failSum); err != nil {
 			return err
-		}
-		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev1.Seq, "failed", failSum); nErr != nil {
-			return nErr
-		} else if nEv != nil {
-			events = append(events, *nEv)
 		}
 		ev2, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + att.TaskID,
@@ -411,7 +406,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptCancelled, "CANCELLED", reason, now); err != nil {
 			return nil, err
 		}
-		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now); err != nil {
+		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now, nil); err != nil {
 			return nil, err
 		}
 		ev1, err := insertEventTx(ctx, tx, eventInsert{
@@ -458,7 +453,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		return nil, err
 	}
 	// Expire any pending approvals on this attempt & resolve their inbox cards
-	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now); err != nil {
+	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now, events); err != nil {
 		return nil, err
 	}
 	_, _ = tx.ExecContext(ctx, `
@@ -803,11 +798,6 @@ func expireAttemptWithDispositionInTx(
 	expSum := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newAttState, reason, "")
 	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, expSum); err != nil {
 		return err
-	}
-	if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "failed", expSum); nErr != nil {
-		return nErr
-	} else if nEv != nil {
-		*events = append(*events, *nEv)
 	}
 	return nil
 }

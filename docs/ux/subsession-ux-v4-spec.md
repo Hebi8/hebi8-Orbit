@@ -117,14 +117,15 @@
 ### 5. 单轮在场自适应 Say / Response 双态、唤醒轨与单块过程折叠
 - **按单轮（Per-Attempt）是否有真人在场切换双态**：
   - **普通会话 · 真人在场轮次**（人类直接发起/追问/批注，或运行中途通过插话进场）：Agent 在关键节点用简短自然的 `bus_say(to="user", body=...)` 同步进展；**长文 `Response` 按需交付**——若 `Say` 已把结论交代清楚，直接以 `bus_say(..., end=true)` 收口，底下不渲染重复的 `Response` 卡（模型收尾短句自动折入过程块）；仅当存在 `Say` 承载不了、单独成文有助于阅读审阅的结构化长文（对比表、根因分析、完整清单）时，才在 `Say`（不传 `end=true`）之后输出互补的正式 `Response` 卡片。
-  - **普通会话 · 订阅态后台唤醒（`subscribed_wakeup`）**：当用户已订阅该会话（`humanSubscribed = true`）且由定时/订阅/回执/总线触发后台唤醒时（排除子会话首轮、Review Gate 系统驱动轮次与显式委派任务轮次），Agent 在例行巡检无新动态时保持零发言静默，且 `AttemptSucceeded` 不推进 `"completed"` 人类通知水线与 Hebi8 未读收件箱；有可汇报进展、异常或需拍板事项时通过 `bus_say(to="user", ..., end=true)` 按需精准通知（审批 `action_required` 与失败 `failed` 始终立即通知）；前端自动将不被分割线打断的连续静默检查折合为单行 `后台检查 · N 次无新动态`。每轮的 `turnPresenceMode` 在派发时持久化锁死于 `attempts` 表，事后开关订阅铃铛绝不改变历史轮次渲染。
+  - **普通会话 · 订阅态后台唤醒（`subscribed_wakeup`）**：当用户已订阅该会话（`humanSubscribed = true`）且由定时/订阅/回执/总线触发后台唤醒时（排除子会话首轮、Review Gate 系统驱动轮次与显式委派任务轮次），Agent 在例行巡检无新动态时保持零发言静默，且 `AttemptSucceeded` 不推进 `"completed"` 人类通知水线与 Hebi8 未读收件箱；有可汇报进展、异常或需拍板事项时通过 `bus_say(to="user", ..., end=true)` 按需精准通知；前端自动将不被分割线打断的连续静默检查折合为单行 `后台检查 · N 次无新动态`。每轮的 `turnPresenceMode` 在派发时持久化锁死于 `attempts` 表，事后开关订阅铃铛绝不改变历史轮次渲染。
+  - **全站系统通知收敛与去页内浮层**：彻底移除后台/其他会话新消息的页内顶部 Toast 浮层（页内 `<Toast />` 仅服务于复制、保存、请求报错等主动操作反馈），统一走系统原生通知（桌面端 `h8o-client` 优先走 `OrbitDesktop.ShowNotification` 原生 OS 通知并支持点击聚焦直达目标会话，普通浏览器走 Web `Notification`）。订阅通知水线严格收敛为仅用户点进会话页可直接看到或需处理的三类事件：非空可见 `Say`（`reply`）、独立于 `bus_say` 的非空正式 `Response` 卡片（`completed`，以 `bus_say` 收口或无面向用户正文的轮次不重复/空弹）、以及真实阻塞中的审批/提问卡（`action_required`）；后台失败/租约过期保留 `StatusMark` 与 `task_blocked` 收件箱但不弹系统通知。
   - **普通会话 · 无人值守轮次（`unattended`）**（子会话首轮、Review Gate 驱动、显式委派及未订阅会话后台唤醒且无中途人类插话）：不发碎碎念 `Say`，保持 `[单行唤醒/入站轨] -> [单块折叠过程] -> [标准 Response 文档卡]`；若运行中途收到人类消息插话进场，立即动态升级为 `Say` 对话同步模式。
 - **时间线子会话历史锚定与右侧时间轴统一**：
   - 子会话折叠块严格按 `resolveChildAnchorAttemptId` 锚定：`delegatedByAttemptId` 命中则绑定对应轮次，否则按 `startedAt <= child.createdAt` 就近锚定到历史诞生轮次（回退首轮），绝不挂到 `isLast` 随后续轮次沉底；Review Gate 首次派生 `reviewer` 时自动继承 `worker` 的 `delegatedByAttemptId`（或回退父任务最新轮次）。
   - 非 PA 的 `.turn-response-card` 底部右侧补齐低对比等宽时间戳（`.turn-response-time.mono`）；`WakeupRail`、`InboundCommRail` 收起态与 `ProcessGroup`（左轨内边距 `10px`，右侧 `[.proc-timer.mono] [.proc-chev]` 与 `.comm-trail` 对齐）统一将时间/耗时对齐至右侧同一纵向视觉轴线。
 - **视觉主次反转与暂时撤下内嵌表情栏**：
-  - **`Say` 轻盈对话流**：彻底去掉 `"实时"` 与 `"答复"` 标签及厚重强调底色框（仅迟到补录保留 `"迟到记录"`），采用左对齐正文流 + 弱化 `HH:MM` 时间戳，仅存在 `replyTo` 时显示轻量 `查看引用` 胶囊，多条 `Say` 与 `过程` 穿插紧凑自然。
-  - **`Response` 沉稳交付卡片**：非 PA 会话中的正式 `Response`（含流式草稿态）统一使用低刺激卡片形态（`1px solid var(--line)` 细边、`color-mix(in srgb, var(--raised) 52%, transparent)` 微底色、`10px` 圆角、`14px 16px` 内边距、零发光阴影，流式草稿转正式答复零跳变）。
+  - **`Say` 左对齐柔和对话气泡**：彻底去掉 `"实时"` 与 `"答复"` 标签及厚重强调底色框（仅迟到补录保留 `"迟到记录"`），`.say-msg-body` 采用左对齐 `fit-content` 柔和气泡（`14px 14px 14px 4px` 与右侧用户 `.ub` 对称呼应、`color-mix(in srgb, var(--raised) 78%, var(--panel))`、`1px solid var(--line2)`、零发光阴影；桌面主列 `max-width: 68%`、常规 `82%`、移动端 `92%`，内部代码块/表格横向滚动不撑破气泡）+ 左对齐弱化 `HH:MM` 时间戳，仅存在 `replyTo` 时显示轻量 `查看引用` 胶囊，支持同轮与下方全宽 `.turn-response-card` 自然并存。
+  - **`Response` 沉稳交付卡片**：非 PA 会话中的正式 `Response`（含流式草稿态）维持全宽低刺激卡片形态（`1px solid var(--line)` 细边、`color-mix(in srgb, var(--raised) 52%, transparent)` 微底色、`10px` 圆角、`14px 16px` 内边距、零发光阴影，流式草稿转正式答复零跳变）。
   - **内嵌 `ReactionBar` 暂撤**：消息流内暂时撤下悬停表情栏，后端 `/reactions` 接口与聚合工具保留待主形态稳定后再议。
 - **唤醒彻底退出真人 `.u` 气泡（全站统一）**：`.u` / `.u-injected` 严格只渲染真人原话；一切总线/系统唤醒（`timer`、`direct_message`、`feed_alert`、`wake_gate` 等）统一渲染为低刺激单行可展开 **`WakeupRail`**（`1.5px` 细左轨 `<details>`，按类型显示 `定时唤醒` / `消息唤醒` / `订阅唤醒` / `门闩唤醒` / `事件唤醒` + 清洗掉样板头后的单行摘要与时间）；子会话及非人类创建的委派首轮渲染为委派入站轨。
 - **单块过程折叠与回复选择一致性**：

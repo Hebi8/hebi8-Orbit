@@ -188,11 +188,9 @@ export function isChildFinishedForParentRead(
   ) {
     return false;
   }
-  if ((child.openApprovalCount ?? 0) > 0) return false;
   if (
     inboxItems?.some(
       (it) =>
-        it.category === 'approval_pending' ||
         it.category === 'task_blocked' ||
         it.category === 'memory_conflict',
     )
@@ -267,6 +265,13 @@ function maxInboxSeenWatermark(inboxItems?: readonly InboxItemView[]): number {
   return max;
 }
 
+function isTaskActiveForApproval(
+  state: TaskState,
+  activeAttemptState?: AttemptState | null,
+): boolean {
+  return isChildStateLive(state) || isAttemptLive(activeAttemptState);
+}
+
 export function sessionMark(
   t: Pick<TaskSummary, 'state' | 'activeAttemptState'> &
     Partial<Pick<TaskSummary, 'taskId' | 'readyVersion' | 'seenReadyVersion'>> & {
@@ -282,15 +287,18 @@ export function sessionMark(
   ) {
     return 'failed';
   }
+  const canHavePendingApproval = isTaskActiveForApproval(t.state, t.activeAttemptState);
   const hasApprovalOrBlock = inboxItems?.some(
     (it) =>
-      (it.category === 'approval_pending' && !t.suppressWaitingApproval) ||
+      (it.category === 'approval_pending' && canHavePendingApproval && !t.suppressWaitingApproval) ||
       it.category === 'task_blocked' ||
       it.category === 'memory_conflict',
   );
   if (
     hasApprovalOrBlock ||
-    (!t.suppressWaitingApproval && (t.state === 'waiting_approval' || t.activeAttemptState === 'waiting_approval')) ||
+    (canHavePendingApproval &&
+      !t.suppressWaitingApproval &&
+      (t.state === 'waiting_approval' || t.activeAttemptState === 'waiting_approval')) ||
     t.activeAttemptState === 'needs_verification'
   ) {
     return 'needs-you';
@@ -333,14 +341,17 @@ export function childSessionMark(
   seenTasks?: SeenTaskMap,
 ): SessionMark {
   if (child.state === 'failed') return 'failed';
+  const canHavePendingApproval = isChildStateLive(child.state);
   const hasApprovalOrBlock = inboxItems?.some(
     (it) =>
-      (it.category === 'approval_pending' && !child.suppressWaitingApproval) ||
+      (it.category === 'approval_pending' && canHavePendingApproval && !child.suppressWaitingApproval) ||
       it.category === 'task_blocked' ||
       it.category === 'memory_conflict',
   );
   if (
-    (!child.suppressWaitingApproval && (child.openApprovalCount > 0 || child.state === 'waiting_approval')) ||
+    (canHavePendingApproval &&
+      !child.suppressWaitingApproval &&
+      (child.openApprovalCount > 0 || child.state === 'waiting_approval')) ||
     hasApprovalOrBlock
   ) {
     return 'needs-you';
@@ -590,7 +601,7 @@ export function isChildStateLive(s: TaskState): boolean {
 }
 
 export function childStateDot(s: TaskState, openApprovals = 0): 'approval' | 'run' | 'done' | 'bad' | 'idle' {
-  if (openApprovals > 0 || s === 'waiting_approval') return 'approval';
+  if (isChildStateLive(s) && (openApprovals > 0 || s === 'waiting_approval')) return 'approval';
   if (s === 'running' || s === 'queued' || s === 'waiting_resource') return 'run';
   if (s === 'done' || s === 'in_review') return 'done';
   if (s === 'failed' || s === 'cancelled') return 'bad';
@@ -598,7 +609,7 @@ export function childStateDot(s: TaskState, openApprovals = 0): 'approval' | 'ru
 }
 
 export function childStateLabel(s: TaskState, openApprovals = 0): string {
-  if (openApprovals > 0) return '待审批';
+  if (isChildStateLive(s) && openApprovals > 0) return '待审批';
   const m: Record<TaskState, string> = {
     queued: '排队中',
     waiting_resource: '等待资源',

@@ -10,14 +10,14 @@ import (
 	"github.com/egoist/mygo"
 )
 
-// allowDesktopPagePermission grants WebView capture strictly to microphone-only
-// requests originating from the active loopback workbench gateway origin.
+// allowDesktopPagePermission grants WebView permissions strictly to microphone and
+// notifications requests originating from the active loopback workbench gateway origin.
 func allowDesktopPagePermission(req mygo.PermissionRequest, allowedOrigin string) bool {
 	if strings.TrimSpace(allowedOrigin) == "" || !sameOriginStrings(req.Origin, allowedOrigin) || len(req.Permissions) == 0 {
 		return false
 	}
 	for _, perm := range req.Permissions {
-		if perm != mygo.PermissionMicrophone {
+		if perm != mygo.PermissionMicrophone && perm != mygo.PermissionNotifications {
 			return false
 		}
 	}

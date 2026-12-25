@@ -227,11 +227,17 @@ func TestAllowDesktopPagePermission(t *testing.T) {
 	}{
 		{"same origin mic", gw, gw, []mygo.Permission{mygo.PermissionMicrophone}, true},
 		{"normalized same origin mic", "HTTP://127.0.0.1:54321/", gw, []mygo.Permission{mygo.PermissionMicrophone}, true},
+		{"same origin notifications", gw, gw, []mygo.Permission{mygo.PermissionNotifications}, true},
+		{"normalized same origin notifications", "HTTP://127.0.0.1:54321/", gw, []mygo.Permission{mygo.PermissionNotifications}, true},
+		{"same origin mic plus notifications", gw, gw, []mygo.Permission{mygo.PermissionMicrophone, mygo.PermissionNotifications}, true},
 		{"camera denied", gw, gw, []mygo.Permission{mygo.PermissionCamera}, false},
 		{"camera plus mic denied", gw, gw, []mygo.Permission{mygo.PermissionCamera, mygo.PermissionMicrophone}, false},
+		{"camera plus notifications denied", gw, gw, []mygo.Permission{mygo.PermissionCamera, mygo.PermissionNotifications}, false},
 		{"empty perms denied", gw, gw, nil, false},
 		{"different port denied", "http://127.0.0.1:4310", gw, []mygo.Permission{mygo.PermissionMicrophone}, false},
+		{"different port notifications denied", "http://127.0.0.1:4310", gw, []mygo.Permission{mygo.PermissionNotifications}, false},
 		{"external origin denied", "https://untrusted.example.com", gw, []mygo.Permission{mygo.PermissionMicrophone}, false},
+		{"external origin notifications denied", "https://untrusted.example.com", gw, []mygo.Permission{mygo.PermissionNotifications}, false},
 		{"empty allowed origin denied", gw, "", []mygo.Permission{mygo.PermissionMicrophone}, false},
 	}
 	for _, tc := range cases {

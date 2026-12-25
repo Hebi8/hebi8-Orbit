@@ -1506,6 +1506,7 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 				if notices, events, err := s.store.ScanExpiredApprovals(ctx, now); err == nil {
 					if len(events) > 0 {
 						s.broker.Broadcast(events...)
+						s.notifyChildTaskProgressAsync(events)
 					}
 					expiredNotices = notices
 				}

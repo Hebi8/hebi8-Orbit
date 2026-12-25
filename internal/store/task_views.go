@@ -16,7 +16,14 @@ const taskSummarySelectSQL = `
 		       t.delegated_by_attempt_id, t.delegated_role,
 		       (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL) AS child_count,
 		       (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ct.state IN ('queued', 'waiting_resource', 'running', 'waiting_approval')) AS active_child_count,
-		       (SELECT COUNT(*) FROM approvals ap JOIN tasks ct ON ct.task_id = ap.task_id WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ap.state = 'pending') AS pending_child_approvals,
+		       (SELECT COUNT(*) FROM approvals ap
+		        JOIN tasks ct ON ct.task_id = ap.task_id
+		        JOIN attempts ca ON ca.attempt_id = ap.attempt_id
+		        WHERE ct.parent_task_id = t.task_id
+		          AND ct.archived_at IS NULL
+		          AND ap.attempt_id = ct.active_attempt_id
+		          AND ca.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+		          AND ap.state = 'pending') AS pending_child_approvals,
 		       t.title, t.goal, t.tags_json,
 		       t.required_capability, t.preferred_adapter, t.state, t.waiting_reason,
 		       t.active_attempt_id, a.state, t.latest_delivery_id, d.head_sha,

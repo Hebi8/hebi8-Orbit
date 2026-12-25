@@ -597,11 +597,56 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 			Outcome: acp.NewRequestPermissionOutcomeSelected(acp.PermissionOptionId(dec.OptionID)),
 		}, nil
 	case <-ctx.Done():
+		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, attemptCtx.Err() == nil)
 		reportOutcome("")
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 	case <-attemptCtx.Done():
+		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, false)
 		reportOutcome("")
 		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+	}
+}
+
+// cleanupCancelledApprovalRPC removes an unsettled permission/elicitation handle when its
+// single ACP RPC context or the enclosing attempt context is cancelled. When the attempt
+// itself continues running (notifyHub == true), it immediately informs Hub via approval_ack
+// so pending approvals and inbox items clear without waiting for attempt completion.
+func (r *Runner) cleanupCancelledApprovalRPC(
+	att *attemptContext,
+	approvalID string,
+	handle *pendingApprovalHandle,
+	leaseToken string,
+	notifyHub bool,
+) {
+	att.mu.Lock()
+	cur, ok := att.pendingApprovals[approvalID]
+	if !ok || cur != handle {
+		att.mu.Unlock()
+		return
+	}
+	delete(att.pendingApprovals, approvalID)
+	rearmSwarm := false
+	slot := att.slot
+	stillRunning := !att.finalized && !att.finalizing && !att.cancelRequested
+	if len(att.pendingApprovals) == 0 && att.state == protocol.AttemptWaitingApproval && stillRunning {
+		if att.resumeState == protocol.ResumeStateSwarmMonitoring {
+			att.state = protocol.AttemptSwarmMonitoring
+			rearmSwarm = true
+		} else {
+			att.state = protocol.AttemptRunning
+		}
+	}
+	att.mu.Unlock()
+
+	if rearmSwarm {
+		r.armSwarmIdleTimer(att, slot)
+	}
+	if notifyHub && stillRunning {
+		_, _ = r.enqueueOutbox(r.runCtx, att.dispatch.AttemptID, leaseToken, protocol.OutboxFrameApprovalAck, map[string]any{
+			"approvalId":   approvalID,
+			"outcome":      string(protocol.ApprovalExpired),
+			"rpcCancelled": true,
+		})
 	}
 }
 

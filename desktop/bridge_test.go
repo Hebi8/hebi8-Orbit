@@ -25,7 +25,9 @@ func TestDesktopBridgeLiveOrigin(t *testing.T) {
 		_, ssh := b.GetSSHCandidates(ctx, "mac-node")
 		_, handoff := b.RequestAuthHandoff(ctx)
 		reveal := b.RevealDownload(ctx, "missing")
-		for i, err := range []error{status, apply, core, action, cli, ssh, handoff, reveal} {
+		_, notifSup := b.GetNotificationSupport(ctx)
+		_, notifShow := b.ShowNotification(ctx, DesktopNotificationRequest{TaskID: "tsk_1", Title: "Title"})
+		for i, err := range []error{status, apply, core, action, cli, ssh, handoff, reveal, notifSup, notifShow} {
 			if err == nil || err.Error() != "forbidden origin" {
 				t.Errorf("method %d did not reject %q: %v", i, b.callerURL(ctx), err)
 			}
@@ -87,5 +89,96 @@ func TestDesktopBridgeLiveOrigin(t *testing.T) {
 		if _, err := b.GetUpdateStatus(ctx); err != nil {
 			t.Errorf("current origin rejected: %s: %v", url, err)
 		}
+	}
+}
+
+func TestDesktopBridgeNotificationsAndClickRouting(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	const origin = "https://orbit.example.ts.net"
+	b := newDesktopBridge(dir, NewRuntimeManager(dir), func() string { return origin })
+	b.callerURL = func(context.Context) string { return origin + "/#/" }
+
+	supported := false
+	b.notifSupported = func() bool { return supported }
+
+	var shown []DesktopNotificationRequest
+	var liveClicks []func()
+	b.showNativeNotif = func(req DesktopNotificationRequest, onClick func()) error {
+		shown = append(shown, req)
+		liveClicks = append(liveClicks, onClick)
+		return nil
+	}
+
+	var routed []string
+	b.onNavigateHash = func(hash string) {
+		routed = append(routed, hash)
+	}
+
+	ctx := t.Context()
+	sup, err := b.GetNotificationSupport(ctx)
+	if err != nil || sup.Supported {
+		t.Fatalf("expected unsupported initially, got %+v err=%v", sup, err)
+	}
+	ok, err := b.ShowNotification(ctx, DesktopNotificationRequest{TaskID: "tsk_1", Title: "Build Done"})
+	if err != nil || ok || len(shown) != 0 {
+		t.Fatalf("unsupported ShowNotification should return false without showing: ok=%v shown=%d err=%v", ok, len(shown), err)
+	}
+
+	supported = true
+	sup, err = b.GetNotificationSupport(ctx)
+	if err != nil || !sup.Supported {
+		t.Fatalf("expected supported=true, got %+v err=%v", sup, err)
+	}
+
+	// Blank taskId or title is ignored cleanly.
+	if ok, err := b.ShowNotification(ctx, DesktopNotificationRequest{TaskID: "", Title: "No Task"}); err != nil || ok {
+		t.Fatalf("empty taskId should not show: ok=%v err=%v", ok, err)
+	}
+	if ok, err := b.ShowNotification(ctx, DesktopNotificationRequest{TaskID: "tsk_1", Title: "   "}); err != nil || ok {
+		t.Fatalf("empty title should not show: ok=%v err=%v", ok, err)
+	}
+
+	// Regular task notification defaults ID to orbit-task-<taskId> and routes to #/t/<taskId>.
+	ok, err = b.ShowNotification(ctx, DesktopNotificationRequest{
+		TaskID:    "tsk_alpha",
+		ProjectID: "demo-app",
+		Title:     "API Migration",
+		Body:      "Schema updated",
+	})
+	if err != nil || !ok || len(shown) != 1 {
+		t.Fatalf("ShowNotification regular: ok=%v shown=%+v err=%v", ok, shown, err)
+	}
+	if shown[0].ID != "orbit-task-tsk_alpha" || shown[0].Title != "API Migration" || shown[0].Body != "Schema updated" {
+		t.Fatalf("unexpected notification payload: %+v", shown[0])
+	}
+	liveClicks[0]()
+	// Subsequent App.OnNotificationClick for the same just-clicked ID must not double-navigate.
+	b.handleNotificationClick("orbit-task-tsk_alpha")
+	if len(routed) != 1 || routed[0] != "#/t/tsk_alpha" {
+		t.Fatalf("expected single #/t/tsk_alpha route, got %v", routed)
+	}
+
+	// PA notification routes to #/hebi8 and App.OnNotificationClick must preserve it without overriding to #/t/...
+	ok, err = b.ShowNotification(ctx, DesktopNotificationRequest{
+		TaskID:    "tsk_pa_main",
+		ProjectID: "_pa",
+		Title:     "Hebi8",
+		Body:      "Morning summary ready",
+	})
+	if err != nil || !ok || len(shown) != 2 {
+		t.Fatalf("ShowNotification _pa: ok=%v shown=%+v err=%v", ok, shown, err)
+	}
+	liveClicks[1]()
+	b.handleNotificationClick("orbit-task-tsk_pa_main")
+	if len(routed) != 2 || routed[1] != "#/hebi8" {
+		t.Fatalf("expected #/hebi8 route for _pa notification, got %v", routed)
+	}
+
+	// Relaunch fallback: notification ID from an earlier app run routes via "orbit-task-" prefix.
+	b.handleNotificationClick("orbit-task-tsk_relaunch")
+	b.handleNotificationClick("unrelated-id")
+	if len(routed) != 3 || routed[2] != "#/t/tsk_relaunch" {
+		t.Fatalf("expected fallback route #/t/tsk_relaunch, got %v", routed)
 	}
 }

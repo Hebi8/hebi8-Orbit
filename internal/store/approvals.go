@@ -358,7 +358,7 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			}
 			res.Events = append(res.Events, ev)
 
-			if err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
+			if _, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
 				return err
 			}
 
@@ -843,7 +843,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 								return err
 							}
 							res.Events = append(res.Events, ev)
-							if err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
+							if _, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
 								return err
 							}
 							var refreshed string
@@ -1015,11 +1015,6 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, sum); err != nil {
 						return err
 					}
-					if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "failed", sum); nErr != nil {
-						return nErr
-					} else if nEv != nil {
-						res.Events = append(res.Events, *nEv)
-					}
 				}
 			} else {
 				confirmedUnstarted := att.State == protocol.AttemptLeased &&
@@ -1136,11 +1131,6 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				expSum := "执行过期: " + reason
 				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, expSum); err != nil {
 					return err
-				}
-				if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "failed", expSum); nErr != nil {
-					return nErr
-				} else if nEv != nil {
-					res.Events = append(res.Events, *nEv)
 				}
 			}
 		}
@@ -1536,68 +1526,211 @@ func consumeApprovalAckByDecisionTx(
 	}
 	*events = append(*events, ev)
 
-	return restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now)
+	_, err = restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now)
+	return err
 }
 
-func restoreAttemptAfterApprovalSettledTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string, now int64) error {
+// cancelApprovalByRunnerTx expires an unsettled approval when the Runner reports that the
+// underlying ACP permission/elicitation RPC was cancelled or timed out while the attempt stays
+// alive. Enforces strict machine, attempt, and runnerInstanceId ownership binding.
+func cancelApprovalByRunnerTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	att *AttemptRecord,
+	runnerInstanceID, approvalID string,
+	now int64,
+	events *[]protocol.EventRecord,
+) error {
+	if att == nil || strings.TrimSpace(approvalID) == "" || strings.TrimSpace(att.AttemptID) == "" {
+		return nil
+	}
+	row := tx.QueryRowContext(ctx, approvalSelectSQL+` WHERE approval_id = ?`, approvalID)
+	ap, err := scanApprovalView(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if ap.AttemptID != att.AttemptID {
+		return nil
+	}
+	var attMachineID string
+	var attRunnerInst sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT machine_id, runner_instance_id FROM attempts WHERE attempt_id = ?`, ap.AttemptID).Scan(&attMachineID, &attRunnerInst); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if att.MachineID == "" || attMachineID != att.MachineID {
+		return nil
+	}
+	if ap.RunnerInstanceID != "" && (runnerInstanceID == "" || ap.RunnerInstanceID != runnerInstanceID) {
+		return nil
+	}
+	if attRunnerInst.Valid && attRunnerInst.String != "" && (runnerInstanceID == "" || attRunnerInst.String != runnerInstanceID) {
+		return nil
+	}
+	switch ap.State {
+	case protocol.ApprovalPending, protocol.ApprovalApprovedPendingDelivery, protocol.ApprovalRejectedPendingDelivery:
+	default:
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE approvals SET state = 'expired'
+		WHERE approval_id = ? AND state IN ('pending', 'approved_pending_delivery', 'rejected_pending_delivery')
+	`, ap.ApprovalID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
+		WHERE inbox_id = ? AND state = 'open'
+	`, now, now, "inb:apr:"+ap.ApprovalID); err != nil {
+		return err
+	}
+	ev, err := insertEventTx(ctx, tx, eventInsert{
+		StreamID:   "task:" + ap.TaskID,
+		ProjectID:  ap.ProjectID,
+		TaskID:     ap.TaskID,
+		AttemptID:  ap.AttemptID,
+		ActorKind:  protocol.ActorRunner,
+		ActorID:    att.MachineID,
+		Kind:       protocol.EventApprovalExpired,
+		Visibility: protocol.VisibilityInbox,
+		Payload: map[string]any{
+			"approvalId":   ap.ApprovalID,
+			"prevState":    ap.State,
+			"newState":     protocol.ApprovalExpired,
+			"rpcCancelled": true,
+		},
+		CreatedAt: now,
+	})
+	if err != nil {
+		return err
+	}
+	*events = append(*events, ev)
+
+	restored, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now)
+	if err != nil {
+		return err
+	}
+	if restored != "" {
+		att.State = restored
+		stateEv, err := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + ap.TaskID,
+			ProjectID:  ap.ProjectID,
+			TaskID:     ap.TaskID,
+			AttemptID:  ap.AttemptID,
+			ActorKind:  protocol.ActorRunner,
+			ActorID:    att.MachineID,
+			Kind:       protocol.EventAttemptStateChanged,
+			Visibility: protocol.VisibilityTimeline,
+			Payload: map[string]any{
+				"state": restored,
+			},
+			CreatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		*events = append(*events, stateEv)
+	}
+	return nil
+}
+
+func restoreAttemptAfterApprovalSettledTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string, now int64) (protocol.AttemptState, error) {
 	var remaining int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM approvals
 		WHERE attempt_id = ? AND state IN ('pending', 'approved_pending_delivery', 'rejected_pending_delivery')
 	`, attemptID).Scan(&remaining); err != nil {
-		return err
+		return "", err
 	}
 	if remaining != 0 {
-		return nil
+		return "", nil
 	}
 	var curState string
 	var resumeState sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT state, resume_state FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&curState, &resumeState); err == nil {
 		if curState == string(protocol.AttemptWaitingApproval) {
-			target := string(protocol.AttemptRunning)
+			target := protocol.AttemptRunning
 			if resumeState.Valid && resumeState.String == string(protocol.ResumeStateSwarmMonitoring) {
-				target = string(protocol.AttemptSwarmMonitoring)
+				target = protocol.AttemptSwarmMonitoring
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE attempts SET state = ?, resume_state = NULL WHERE attempt_id = ?
-			`, target, attemptID); err != nil {
-				return err
+			`, string(target), attemptID); err != nil {
+				return "", err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks SET state = 'running', waiting_reason = NULL, version = version + 1, updated_at = ?
 				WHERE task_id = ? AND active_attempt_id = ?
 			`, now, taskID, attemptID); err != nil {
-				return err
+				return "", err
 			}
+			return target, nil
 		}
 	}
-	return nil
+	return "", nil
 }
 
-func expirePendingApprovalsForAttemptTx(ctx context.Context, tx *sql.Tx, attemptID string, now int64) error {
+func expirePendingApprovalsForAttemptTx(ctx context.Context, tx *sql.Tx, attemptID string, now int64, events *[]protocol.EventRecord) error {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT approval_id FROM approvals
+		SELECT approval_id, project_id, task_id, state FROM approvals
 		WHERE attempt_id = ? AND state IN ('pending', 'approved_pending_delivery', 'rejected_pending_delivery')
 	`, attemptID)
 	if err != nil {
 		return err
 	}
-	var ids []string
+	type pendingRow struct {
+		id        string
+		projectID string
+		taskID    string
+		prevState string
+	}
+	var list []pendingRow
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var r pendingRow
+		if err := rows.Scan(&r.id, &r.projectID, &r.taskID, &r.prevState); err != nil {
 			rows.Close()
 			return err
 		}
-		ids = append(ids, id)
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
 	}
 	rows.Close()
-	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE approvals SET state = 'expired' WHERE approval_id = ?`, id); err != nil {
+	for _, item := range list {
+		if _, err := tx.ExecContext(ctx, `UPDATE approvals SET state = 'expired' WHERE approval_id = ?`, item.id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ? WHERE inbox_id = ? AND state = 'open'`, now, now, "inb:apr:"+id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ? WHERE inbox_id = ? AND state = 'open'`, now, now, "inb:apr:"+item.id); err != nil {
 			return err
+		}
+		if events != nil {
+			ev, err := insertEventTx(ctx, tx, eventInsert{
+				StreamID:   "task:" + item.taskID,
+				ProjectID:  item.projectID,
+				TaskID:     item.taskID,
+				AttemptID:  attemptID,
+				ActorKind:  protocol.ActorSystem,
+				ActorID:    "approval-expiry",
+				Kind:       protocol.EventApprovalExpired,
+				Visibility: protocol.VisibilityInbox,
+				Payload: map[string]any{
+					"approvalId": item.id,
+					"prevState":  item.prevState,
+					"newState":   protocol.ApprovalExpired,
+				},
+				CreatedAt: now,
+			})
+			if err != nil {
+				return err
+			}
+			*events = append(*events, ev)
 		}
 	}
 	return nil
@@ -1672,9 +1805,11 @@ type ExpiredApprovalNotice struct {
 	Decision  protocol.ApprovalDecisionPayload
 }
 
-// ScanExpiredApprovals transitions all pending approvals past expires_at to 'expired' in a single write tx,
-// resolves their inbox cards, restores waiting_approval attempts when no other pending approvals remain,
-// and returns notices so Hub can immediately send Expired=true unblocks to connected runners (B7).
+// ScanExpiredApprovals transitions all pending approvals past expires_at AND any orphaned
+// pending/pending_delivery approvals belonging to already-terminated or superseded attempts
+// to 'expired' in a single write tx, resolves their inbox cards, restores waiting_approval
+// attempts when no other pending approvals remain, and returns notices so Hub can immediately
+// send Expired=true unblocks to connected runners holding live handles (B7).
 func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredApprovalNotice, []protocol.EventRecord, error) {
 	if now == 0 {
 		now = time.Now().UnixMilli()
@@ -1683,10 +1818,25 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 	var events []protocol.EventRecord
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, approvalSelectSQL+`
-			WHERE state = 'pending' AND expires_at > 0 AND expires_at <= ?
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(approvalSelectSQL+`
+			WHERE (state = 'pending' AND expires_at > 0 AND expires_at <= ?)
+			   OR (
+			       state IN ('pending', 'approved_pending_delivery', 'rejected_pending_delivery')
+			       AND (
+			           NOT EXISTS (
+			               SELECT 1 FROM attempts a
+			               WHERE a.attempt_id = approvals.attempt_id
+			                 AND a.state IN (%s)
+			           )
+			           OR NOT EXISTS (
+			               SELECT 1 FROM tasks t
+			               WHERE t.task_id = approvals.task_id
+			                 AND t.active_attempt_id = approvals.attempt_id
+			           )
+			       )
+			   )
 			ORDER BY expires_at ASC
-		`, now)
+		`, protocol.SQLInClause(protocol.ActiveAttemptStates)), now)
 		if err != nil {
 			return err
 		}
@@ -1699,10 +1849,17 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 			}
 			list = append(list, ap)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		rows.Close()
 
 		for _, ap := range list {
-			if _, err := tx.ExecContext(ctx, `UPDATE approvals SET state = 'expired' WHERE approval_id = ? AND state = 'pending'`, ap.ApprovalID); err != nil {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE approvals SET state = 'expired'
+				WHERE approval_id = ? AND state IN ('pending', 'approved_pending_delivery', 'rejected_pending_delivery')
+			`, ap.ApprovalID); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
@@ -1711,8 +1868,8 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 			`, now, now, "inb:apr:"+ap.ApprovalID); err != nil {
 				return err
 			}
-			var machineID string
-			_ = tx.QueryRowContext(ctx, `SELECT machine_id FROM attempts WHERE attempt_id = ?`, ap.AttemptID).Scan(&machineID)
+			var machineID, attStateStr string
+			_ = tx.QueryRowContext(ctx, `SELECT machine_id, state FROM attempts WHERE attempt_id = ?`, ap.AttemptID).Scan(&machineID, &attStateStr)
 
 			ev, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + ap.TaskID,
@@ -1735,20 +1892,22 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 			}
 			events = append(events, ev)
 
-			if err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
+			if _, err := restoreAttemptAfterApprovalSettledTx(ctx, tx, ap.TaskID, ap.AttemptID, now); err != nil {
 				return err
 			}
-			notices = append(notices, ExpiredApprovalNotice{
-				MachineID: machineID,
-				Decision: protocol.ApprovalDecisionPayload{
-					ApprovalID:    ap.ApprovalID,
-					DecisionID:    "exp_" + ap.ApprovalID,
-					AttemptID:     ap.AttemptID,
-					PayloadSHA256: ap.PayloadSHA256,
-					DecidedBy:     protocol.ApprovalDecidedByPolicy,
-					Expired:       true,
-				},
-			})
+			if protocol.IsActiveAttemptState(protocol.AttemptState(attStateStr)) {
+				notices = append(notices, ExpiredApprovalNotice{
+					MachineID: machineID,
+					Decision: protocol.ApprovalDecisionPayload{
+						ApprovalID:    ap.ApprovalID,
+						DecisionID:    "exp_" + ap.ApprovalID,
+						AttemptID:     ap.AttemptID,
+						PayloadSHA256: ap.PayloadSHA256,
+						DecidedBy:     protocol.ApprovalDecidedByPolicy,
+						Expired:       true,
+					},
+				})
+			}
 		}
 		return nil
 	})

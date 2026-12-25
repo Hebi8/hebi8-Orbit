@@ -23,6 +23,7 @@ func isChildUpdateTriggerEvent(kind protocol.EventKind) bool {
 		protocol.EventAttemptStateChanged,
 		protocol.EventApprovalRequested,
 		protocol.EventApprovalDecided,
+		protocol.EventApprovalExpired,
 		protocol.EventDeliveryPublished,
 		protocol.EventTaskCancelled:
 		return true

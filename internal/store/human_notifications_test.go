@@ -269,14 +269,15 @@ func TestHumanNotificationHighSignalFilteringAndCursorIsolation(t *testing.T) {
 		t.Fatalf("human deciding approval should clear prior unread via self-ack, got %+v", afterDecide)
 	}
 
-	// 6. Terminal attempt.finished (succeeded) -> kind="completed", humanUnread=true, and Hebi8 inbox also unread.
+	// 6. Finishing a turn whose final reply was bus_say (no new formal Response card after Say)
+	//    MUST NOT fire a duplicate "completed" human notification.
 	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_1", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  att.AttemptID,
 		LeaseToken: att.LeaseToken,
 		Items: []protocol.OutboxItem{
 			{
 				OutboxSeq: 3,
-				EventID:   "evt_fin_1",
+				EventID:   "evt_fin_say_only",
 				FrameType: protocol.OutboxFrameState,
 				TS:        now + 3,
 				Payload: map[string]any{
@@ -286,17 +287,128 @@ func TestHumanNotificationHighSignalFilteringAndCursorIsolation(t *testing.T) {
 			},
 		},
 	}); err != nil {
-		t.Fatalf("IngestOutboxBatch finished: %v", err)
+		t.Fatalf("IngestOutboxBatch finished say-only: %v", err)
+	}
+	afterSayOnlyFin, err := st.GetTask(ctx, taskID)
+	if err != nil {
+		t.Fatalf("GetTask after say-only finish: %v", err)
+	}
+	if afterSayOnlyFin.HumanUnread {
+		t.Fatalf("bus_say-concluded turn MUST NOT fire duplicate completed notification, got %+v", afterSayOnlyFin)
+	}
+
+	// 7. A tool-only attempt with zero user-visible prose MUST NOT fire a "completed" notification.
+	subToolOnly, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:    taskID,
+		Body:      "Run quiet check",
+		Mode:      protocol.FollowupModeQueue,
+		MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace,
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "human",
+	})
+	if err != nil {
+		t.Fatalf("SubmitFollowupAtomic tool-only: %v", err)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  subToolOnly.Attempt.AttemptID,
+		LeaseToken: subToolOnly.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_tool_only_call",
+				FrameType: protocol.OutboxFrameEvents,
+				TS:        now + 4,
+				Payload: map[string]any{
+					"events": []any{
+						map[string]any{
+							"eventId":    "evt_tc_only",
+							"kind":       string(protocol.EventACPToolCall),
+							"visibility": string(protocol.VisibilityRawACP),
+							"actorKind":  string(protocol.ActorAgent),
+							"actorId":    "agy",
+							"payload":    map[string]any{"toolCallId": "tc_only", "name": "run_command"},
+						},
+					},
+				},
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_tool_only_fin",
+				FrameType: protocol.OutboxFrameState,
+				TS:        now + 5,
+				Payload:   map[string]any{"state": string(protocol.AttemptSucceeded), "stopReason": "end_turn"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch tool-only: %v", err)
+	}
+	afterToolOnly, err := st.GetTask(ctx, taskID)
+	if err != nil {
+		t.Fatalf("GetTask after tool-only: %v", err)
+	}
+	if afterToolOnly.HumanUnread {
+		t.Fatalf("tool-only attempt without visible prose MUST NOT advance humanUnread, got %+v", afterToolOnly)
+	}
+
+	// 8. Standalone formal Response card + AttemptSucceeded -> kind="completed", humanUnread=true, summary from Response text.
+	subResp, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:    taskID,
+		Body:      "Write full summary report",
+		Mode:      protocol.FollowupModeQueue,
+		MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace,
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "human",
+	})
+	if err != nil {
+		t.Fatalf("SubmitFollowupAtomic response: %v", err)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  subResp.Attempt.AttemptID,
+		LeaseToken: subResp.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1,
+				EventID:   "evt_formal_resp_msg",
+				FrameType: protocol.OutboxFrameEvents,
+				TS:        now + 6,
+				Payload: map[string]any{
+					"events": []any{
+						map[string]any{
+							"eventId":    "evt_resp_1",
+							"kind":       string(protocol.EventACPMessageBatch),
+							"visibility": string(protocol.VisibilityRawACP),
+							"actorKind":  string(protocol.ActorAgent),
+							"actorId":    "agy",
+							"payload":    map[string]any{"text": "Migration benchmark passed across all tables.", "phase": string(protocol.PhaseFinalAnswer)},
+						},
+					},
+				},
+			},
+			{
+				OutboxSeq: 2,
+				EventID:   "evt_fin_1",
+				FrameType: protocol.OutboxFrameState,
+				TS:        now + 7,
+				Payload: map[string]any{
+					"state":      string(protocol.AttemptSucceeded),
+					"stopReason": "end_turn",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch finished formal response: %v", err)
 	}
 	afterFin, err := st.GetTask(ctx, taskID)
 	if err != nil {
 		t.Fatalf("GetTask after finish: %v", err)
 	}
-	if !afterFin.HumanUnread || afterFin.HumanNotifyKind != "completed" {
-		t.Fatalf("expected humanUnread=true kind=completed after attempt.finished, got %+v", afterFin)
+	if !afterFin.HumanUnread || afterFin.HumanNotifyKind != "completed" || afterFin.HumanNotifySummary != "Migration benchmark passed across all tables." {
+		t.Fatalf("expected humanUnread=true kind=completed with formal response summary, got %+v", afterFin)
 	}
 
-	// 7. Human ack clears humanUnread WITHOUT advancing hebi8_ack_seq!
+	// 9. Human ack clears humanUnread WITHOUT advancing hebi8_ack_seq!
 	ackRes, ackEv, err := st.AckTaskHumanNotify(ctx, taskID, 0, "human")
 	if err != nil {
 		t.Fatalf("AckTaskHumanNotify: %v", err)
@@ -310,6 +422,50 @@ func TestHumanNotificationHighSignalFilteringAndCursorIsolation(t *testing.T) {
 	}
 	if hebi8Inbox.UnreadCount == 0 {
 		t.Fatalf("human ack MUST NOT clear Hebi8 AI inbox unread count")
+	}
+
+	// 10. Attempt failure / lease expiry / undispatched failure MUST NOT trigger human system notification.
+	subFail, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:    taskID,
+		Body:      "Trigger failure",
+		Mode:      protocol.FollowupModeQueue,
+		MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace,
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "human",
+	})
+	if err != nil {
+		t.Fatalf("SubmitFollowupAtomic fail: %v", err)
+	}
+	if _, err := st.FailUndispatchedAttempt(ctx, subFail.Attempt.AttemptID, "ERR_PREPARE", "missing worktree"); err != nil {
+		t.Fatalf("FailUndispatchedAttempt: %v", err)
+	}
+	afterUndispFail, _ := st.GetTask(ctx, taskID)
+	if afterUndispFail.HumanUnread {
+		t.Fatalf("FailUndispatchedAttempt MUST NOT advance humanUnread, got %+v", afterUndispFail)
+	}
+
+	subExpire, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:    taskID,
+		Body:      "Trigger lease expiry",
+		Mode:      protocol.FollowupModeQueue,
+		MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace,
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "human",
+	})
+	if err != nil {
+		t.Fatalf("SubmitFollowupAtomic expire: %v", err)
+	}
+	if err := st.UpdateAttemptLeaseExpiry(ctx, subExpire.Attempt.AttemptID, now-1000); err != nil {
+		t.Fatalf("UpdateAttemptLeaseExpiry: %v", err)
+	}
+	if _, _, err := st.ScanExpiredAttempts(ctx, now+10); err != nil {
+		t.Fatalf("ScanExpiredAttempts: %v", err)
+	}
+	afterExpire, _ := st.GetTask(ctx, taskID)
+	if afterExpire.HumanUnread {
+		t.Fatalf("lease expiry MUST NOT advance humanUnread, got %+v", afterExpire)
 	}
 }
 
@@ -416,7 +572,7 @@ func TestHumanNotificationManualMuteSurvivesInteractionsAndManualSubscribe(t *te
 		t.Fatalf("expected clean manual subscribe on unenrolled child: %+v", enrRes)
 	}
 
-	// Subsequent failure on subscribed child lights unread and projects through ListChildTasks.
+	// Subsequent failure on subscribed child MUST NOT light humanUnread (failed status stays on StatusMark/inbox).
 	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_1", protocol.AttemptOutboxBatchFrame{
 		AttemptID:  childRes.Attempt.AttemptID,
 		LeaseToken: childRes.Attempt.LeaseToken,
@@ -436,8 +592,20 @@ func TestHumanNotificationManualMuteSurvivesInteractionsAndManualSubscribe(t *te
 	if err != nil {
 		t.Fatalf("ListChildTasks: %v", err)
 	}
-	if len(children) != 1 || !children[0].HumanSubscribed || !children[0].HumanUnread || children[0].HumanNotifyKind != "failed" {
-		t.Fatalf("expected subscribed failed unread child projection, got %+v", children)
+	if len(children) != 1 || !children[0].HumanSubscribed || children[0].HumanUnread {
+		t.Fatalf("failed attempt MUST NOT light humanUnread on subscribed child, got %+v", children)
+	}
+
+	// Visible Say on subscribed child lights humanUnread and projects through ListChildTasks.
+	if _, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, childID, childRes.Attempt.AttemptID, "agent:hub-node", "Recovered and ready for review", "", "idem-child-say-1", false); err != nil {
+		t.Fatalf("child bus_say: %v", err)
+	}
+	children, err = st.ListChildTasks(ctx, taskID, false)
+	if err != nil {
+		t.Fatalf("ListChildTasks after child say: %v", err)
+	}
+	if len(children) != 1 || !children[0].HumanSubscribed || !children[0].HumanUnread || children[0].HumanNotifyKind != "reply" {
+		t.Fatalf("expected subscribed unread reply child projection, got %+v", children)
 	}
 }
 

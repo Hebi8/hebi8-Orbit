@@ -621,10 +621,12 @@ func applyActiveOutboxItemTx(
 			if inserted {
 				res.Events = append(res.Events, ev)
 				if !att.TriggerKind.IsInternalRollover() && sub.Kind == protocol.EventACPMessageBatch && stringField(sub.Payload, "source") == "bus_say" {
-					if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "reply", stringField(sub.Payload, "text")); nErr != nil {
-						return nErr
-					} else if nEv != nil {
-						res.Events = append(res.Events, *nEv)
+					if sayText := strings.TrimSpace(stringField(sub.Payload, "text")); sayText != "" {
+						if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "reply", sayText); nErr != nil {
+							return nErr
+						} else if nEv != nil {
+							res.Events = append(res.Events, *nEv)
+						}
 					}
 				}
 			}
@@ -663,6 +665,9 @@ func applyActiveOutboxItemTx(
 		approvalID := stringField(item.Payload, "approvalId")
 		decisionID := stringField(item.Payload, "decisionId")
 		outcome := protocol.ApprovalState(stringField(item.Payload, "outcome"))
+		if boolField(item.Payload, "rpcCancelled") && outcome == protocol.ApprovalExpired {
+			return cancelApprovalByRunnerTx(ctx, tx, att, runnerInstanceID, approvalID, ts, &res.Events)
+		}
 		return consumeApprovalAckByDecisionTx(ctx, tx, att.MachineID, runnerInstanceID, att.AttemptID, approvalID, decisionID, outcome, ts, &res.Events)
 
 	case protocol.OutboxFrameDeliveryPublished:
@@ -840,7 +845,7 @@ func rejectInternalRolloverApprovalTx(
 	if err := recordRolloverAttemptTerminalTx(ctx, tx, *att, protocol.AttemptFailed, errCode, errDetail, ts); err != nil {
 		return err
 	}
-	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts, nil); err != nil {
 		return err
 	}
 	res.TerminalAttemptID = att.AttemptID
@@ -1223,7 +1228,7 @@ func applyStateFrameTx(
 			if err := recordRolloverAttemptTerminalTx(ctx, tx, *att, newState, errCode, errDetail, ts); err != nil {
 				return err
 			}
-			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts, nil); err != nil {
 				return err
 			}
 		} else if att.TriggerKind == protocol.TriggerRolloverRenew {
@@ -1291,6 +1296,9 @@ func applyStateFrameTx(
 				UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
 				WHERE inbox_id = ? AND state = 'open'
 			`, hubNow, hubNow, "inb:blk:"+att.AttemptID)
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, hubNow, &res.Events); err != nil {
+				return err
+			}
 
 			// B1: ONLY mark queued annotations addressed when a verified output delivery exists.
 			if att.OutputDeliveryID != "" {
@@ -1350,6 +1358,9 @@ func applyStateFrameTx(
 			`, reason, ts, att.TaskID, att.AttemptID); err != nil {
 				return err
 			}
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts, &res.Events); err != nil {
+				return err
+			}
 			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "待核对现场 · 需要人工确认", reason, 1, ts); err != nil {
 				return err
 			}
@@ -1374,7 +1385,7 @@ func applyStateFrameTx(
 			if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
 				return err
 			}
-			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts, &res.Events); err != nil {
 				return err
 			}
 			if err := upsertBlockedInboxTx(ctx, tx, att.ProjectID, att.TaskID, att.AttemptID, "任务执行失败", reason, 2, ts); err != nil {
@@ -1408,7 +1419,7 @@ func applyStateFrameTx(
 			if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
 				return err
 			}
-			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts); err != nil {
+			if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, ts, &res.Events); err != nil {
 				return err
 			}
 			_, _ = tx.ExecContext(ctx, `
@@ -1523,19 +1534,8 @@ func applyStateFrameTx(
 					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
 						return err
 					}
-					var notifyKind string
-					switch newState {
-					case protocol.AttemptSucceeded:
-						// When subscribed_wakeup already notified via bus_say(to="user") and has no extra
-						// post-Say formal Response card, preserve the "reply" notification summary.
-						if !(att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup && replyDetail.hasBusSay && reply.isBusSay) {
-							notifyKind = "completed"
-						}
-					case protocol.AttemptFailed, protocol.AttemptExpired, protocol.AttemptNeedsVerification:
-						notifyKind = "failed"
-					}
-					if notifyKind != "" {
-						if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, notifyKind, participatedSummary); nErr != nil {
+					if newState == protocol.AttemptSucceeded && reply.eventID != "" && !reply.isBusSay && strings.TrimSpace(reply.text) != "" {
+						if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "completed", compactOneLineSummary(reply.text, 220)); nErr != nil {
 							return nErr
 						} else if nEv != nil {
 							res.Events = append(res.Events, *nEv)

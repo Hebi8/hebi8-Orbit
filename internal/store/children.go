@@ -99,7 +99,12 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		       t.latest_delivery_id,
 		       (SELECT COUNT(*) FROM deliveries dl WHERE dl.task_id = t.task_id) AS dlv_count,
 		       (SELECT COUNT(*) FROM attempts att WHERE att.task_id = t.task_id AND att.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')) AS att_count,
-		       (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id = t.task_id AND ap.state = 'pending') AS open_approvals,
+		       (SELECT COUNT(*) FROM approvals ap
+		        JOIN attempts aa ON aa.attempt_id = ap.attempt_id
+		        WHERE ap.task_id = t.task_id
+		          AND ap.attempt_id = t.active_attempt_id
+		          AND aa.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+		          AND ap.state = 'pending') AS open_approvals,
 		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version),
 		       COALESCE(h.human_subscribed, 0), COALESCE(h.human_ack_seq, 0), COALESCE(h.human_notify_seq, 0),
 		       COALESCE(h.human_notify_kind, ''), COALESCE(h.human_notify_summary, ''),
@@ -379,7 +384,12 @@ func (s *Store) GetTaskTranscript(ctx context.Context, taskID string, limit int)
 		var stateStr, goal string
 		err := tx.QueryRowContext(ctx, `
 			SELECT task_id, parent_task_id, project_id, title, goal, state,
-			       (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id = tasks.task_id AND ap.state = 'pending')
+			       (SELECT COUNT(*) FROM approvals ap
+			        JOIN attempts aa ON aa.attempt_id = ap.attempt_id
+			        WHERE ap.task_id = tasks.task_id
+			          AND ap.attempt_id = tasks.active_attempt_id
+			          AND aa.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+			          AND ap.state = 'pending')
 			FROM tasks WHERE task_id = ?
 		`, taskID).Scan(&resp.TaskID, &parentID, &resp.ProjectID, &resp.Title, &goal, &stateStr, &resp.OpenApprovalCount)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -989,7 +999,12 @@ func (s *Store) EmitTaskChildUpdated(ctx context.Context, childTaskID, attemptID
 		var openApprovals int
 		err := tx.QueryRowContext(ctx, `
 			SELECT parent_task_id, state,
-			       (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id = tasks.task_id AND ap.state = 'pending')
+			       (SELECT COUNT(*) FROM approvals ap
+			        JOIN attempts aa ON aa.attempt_id = ap.attempt_id
+			        WHERE ap.task_id = tasks.task_id
+			          AND ap.attempt_id = tasks.active_attempt_id
+			          AND aa.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+			          AND ap.state = 'pending')
 			FROM tasks WHERE task_id = ?
 		`, childTaskID).Scan(&parentID, &stateStr, &openApprovals)
 		if errors.Is(err, sql.ErrNoRows) || !parentID.Valid || parentID.String == "" {

@@ -319,7 +319,7 @@ func emitHumanNotifyUpdatedEventTx(
 }
 
 // advanceHumanNotifyTx advances high-signal human notification watermarks (reply, completed,
-// failed, action_required) ONLY for active tasks already enrolled in human_participated_tasks.
+// action_required) ONLY for active tasks already enrolled in human_participated_tasks.
 // Emits a lightweight global EventTaskHumanNotifyUpdated when the task is human_subscribed=1.
 func advanceHumanNotifyTx(
 	ctx context.Context,

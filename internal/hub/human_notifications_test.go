@@ -166,4 +166,63 @@ func TestHumanNotificationSubscriptionAndAckEndpointsBroadcastWS(t *testing.T) {
 	if !subResp.HumanSubscribed || subResp.HumanUnread {
 		t.Fatalf("expected humanSubscribed=true humanUnread=false after manual re-subscribe, got %+v", subResp)
 	}
+
+	// 6. Converged triggers on re-subscribed task:
+	//    - Turn ending via bus_say(end=true) emits ONLY "reply" (no duplicate "completed" on AttemptSucceeded).
+	//    - Turn with standalone formal Response emits "completed" with the Response summary.
+	//    - Failed attempt does NOT emit a human system notification.
+	df2 := col.waitTask(t, taskID, 5*time.Second)
+	sayEndCode, sayEndRaw := env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    taskID,
+		"callerAttemptId": df2.AttemptID,
+		"to":              "user",
+		"body":            "All checks green, done.",
+		"end":             true,
+		"idempotency_key": "notify-say-end-1",
+	})
+	if sayEndCode != http.StatusOK {
+		t.Fatalf("bus-say end=true = %d: %s", sayEndCode, string(sayEndRaw))
+	}
+	waitNotify(true, "reply")
+	finishAttemptWithReply(t, env, df2, "prov-notify-2", "Trailing filler after end=true", protocol.AttemptSucceeded)
+	select {
+	case ev := <-notifyCh:
+		if ev.Payload["taskId"] == taskID {
+			t.Fatalf("unexpected duplicate notification after bus_say(end=true) finish: %+v", ev.Payload)
+		}
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Next turn emits standalone formal Response -> triggers "completed" notification with Response summary.
+	f3Code, f3Raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Deliver formal report",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if f3Code != http.StatusCreated && f3Code != http.StatusOK {
+		t.Fatalf("followup 3 = %d: %s", f3Code, string(f3Raw))
+	}
+	df3 := col.waitTask(t, taskID, 5*time.Second)
+	finishAttemptWithReply(t, env, df3, "prov-notify-3", "Final architecture report attached.", protocol.AttemptSucceeded)
+	compEv := waitNotify(true, "completed")
+	if gotSum, _ := compEv.Payload["humanNotifySummary"].(string); gotSum != "Final architecture report attached." {
+		t.Fatalf("expected completed summary from Response text, got %q", gotSum)
+	}
+
+	// Failed attempt MUST NOT emit human notification.
+	f4Code, f4Raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Run failing build",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if f4Code != http.StatusCreated && f4Code != http.StatusOK {
+		t.Fatalf("followup 4 = %d: %s", f4Code, string(f4Raw))
+	}
+	df4 := col.waitTask(t, taskID, 5*time.Second)
+	finishAttemptWithReply(t, env, df4, "prov-notify-4", "", protocol.AttemptFailed)
+	select {
+	case ev := <-notifyCh:
+		if ev.Payload["taskId"] == taskID && ev.Payload["humanUnread"] == true {
+			t.Fatalf("failed attempt MUST NOT emit unread human notification: %+v", ev.Payload)
+		}
+	case <-time.After(250 * time.Millisecond):
+	}
 }

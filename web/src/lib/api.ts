@@ -387,6 +387,39 @@ export function webhookURL(boot: BootstrapResponse, sourceId: string): string {
   return hub ? `${new URL(hub).origin}/api/hooks/${enc(sourceId)}` : '';
 }
 
+export interface DesktopNotificationSupport {
+  supported: boolean;
+}
+
+export interface DesktopNotificationRequest {
+  id?: string;
+  taskId: string;
+  projectId?: string;
+  title: string;
+  body?: string;
+}
+
+export async function getDesktopNotificationSupport(): Promise<DesktopNotificationSupport> {
+  const bridge = nativeDesktop();
+  if (!bridge) return { supported: false };
+  try {
+    const res = await bridge.call<DesktopNotificationSupport>('OrbitDesktop.GetNotificationSupport');
+    return { supported: Boolean(res?.supported) };
+  } catch {
+    return { supported: false };
+  }
+}
+
+export async function showDesktopNotification(req: DesktopNotificationRequest): Promise<boolean> {
+  const bridge = nativeDesktop();
+  if (!bridge) return false;
+  try {
+    return Boolean(await bridge.call<boolean>('OrbitDesktop.ShowNotification', req));
+  } catch {
+    return false;
+  }
+}
+
 // mygo v0.10.0 takes positional arguments after the fully qualified Go method.
 // A rejected IPC call is final, including an origin rejection during a network switch.
 async function desktopRequest<T>(
@@ -536,6 +569,12 @@ export const api = {
     fallbackUri?: string;
   }): Promise<{ ok: boolean; launched: string }> {
     return desktopRequest('OpenInIDE', [req], '/api/local-ide/open', req);
+  },
+  getDesktopNotificationSupport(): Promise<DesktopNotificationSupport> {
+    return getDesktopNotificationSupport();
+  },
+  showDesktopNotification(req: DesktopNotificationRequest): Promise<boolean> {
+    return showDesktopNotification(req);
   },
   getFleetUpdateStatus(): Promise<FleetUpdateStatusResponse> {
     return apiFetch<FleetUpdateStatusResponse>('/api/v1/updates/status');

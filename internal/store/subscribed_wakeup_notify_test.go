@@ -178,7 +178,8 @@ func TestSubscribedWakeupSilentSuppressionAndSelectiveNotifications(t *testing.T
 		t.Fatalf("AckTaskHumanNotify after say_end: %v", err)
 	}
 
-	// 4. subscribed_wakeup WITH approval.requested -> immediate action_required; AND AttemptFailed -> immediate failed.
+	// 4. subscribed_wakeup WITH approval.requested -> immediate action_required;
+	//    AttemptFailed transitions task to failed without advancing humanUnread (no visible Say/Response/pending approval).
 	_, attFail, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
 		TaskID:      taskID,
 		MachineID:   "hub-node",
@@ -239,8 +240,8 @@ func TestSubscribedWakeupSilentSuppressionAndSelectiveNotifications(t *testing.T
 		t.Fatalf("fail subscribed_wakeup: %v", err)
 	}
 	afterFail, _ := st.GetTask(ctx, taskID)
-	if !afterFail.HumanUnread || afterFail.HumanNotifyKind != "failed" {
-		t.Fatalf("failure on subscribed_wakeup must notify immediately: got %+v", afterFail)
+	if afterFail.State != protocol.TaskStateFailed || afterFail.HumanUnread {
+		t.Fatalf("failure on subscribed_wakeup should set failed state without pushing humanUnread: got %+v", afterFail)
 	}
 
 	// 5. Toggling human_subscribed=false afterwards MUST NOT mutate persisted historical turn_presence_mode!

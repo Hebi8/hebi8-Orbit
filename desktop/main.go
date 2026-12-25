@@ -212,6 +212,9 @@ func main() {
 	}
 
 	var mainWin *mygo.Window
+	var readyMu sync.Mutex
+	var appReady bool
+	var pendingNotifHash string
 
 	openMainWindow := func(targetURL string) {
 		if mainWin != nil {
@@ -314,6 +317,43 @@ func main() {
 		})
 	}
 
+	navigateWorkbenchHash := func(hash string) {
+		mygo.App.Focus()
+		hub := getHubURL()
+		if hub == "" {
+			openMainWindow(setupOrigin + "/")
+			return
+		}
+		var page *mygo.Page
+		if mainWin != nil {
+			page = mainWin.Page()
+		}
+		sameActive := page != nil && (sameOriginStrings(page.URL(), hub) || sameOriginStrings(page.URL(), gateway.Origin()))
+		if sameActive {
+			openMainWindow("")
+			fragment, _ := json.Marshal(hash)
+			_, _ = page.Eval("window.location.hash = " + string(fragment))
+			return
+		}
+		openMainWindow(gateway.BootURL("/" + hash))
+	}
+
+	bridge.onNavigateHash = func(hash string) {
+		readyMu.Lock()
+		ready := appReady
+		if !ready {
+			pendingNotifHash = hash
+		}
+		readyMu.Unlock()
+		if !ready {
+			return
+		}
+		mygo.RunOnMain(func() {
+			navigateWorkbenchHash(hash)
+		})
+	}
+	mygo.App.OnNotificationClick(bridge.handleNotificationClick)
+
 	watchCtx, stopWatch := context.WithCancel(context.Background())
 	defer stopWatch()
 	mygo.App.WhenReady(func() {
@@ -322,7 +362,16 @@ func main() {
 		}
 		go watchMigrationFrames(watchCtx, *configDir)
 		mygo.App.SetMenu(buildAppMenuWithGateway(*configDir, runtimeMgr, getHubURL, setupOrigin, gateway, func() *mygo.Window { return mainWin }, openMainWindow))
-		openMainWindow(initialURL)
+		readyMu.Lock()
+		appReady = true
+		launchHash := pendingNotifHash
+		pendingNotifHash = ""
+		readyMu.Unlock()
+		startURL := initialURL
+		if launchHash != "" && getHubURL() != "" {
+			startURL = gateway.BootURL("/" + launchHash)
+		}
+		openMainWindow(startURL)
 		// A local Runner persists hub.migrated in client.yaml. Follow that change
 		// while the WebView is open, preserving the current page fragment.
 		go func() {

@@ -166,27 +166,6 @@ func (r *Runner) handleElicitationRequest(ctx context.Context, req acp.CreateEli
 		default:
 		}
 	}
-	cleanupCancelledRPC := func() {
-		att.mu.Lock()
-		if cur, ok := att.pendingApprovals[approvalID]; ok && cur == handle {
-			delete(att.pendingApprovals, approvalID)
-		}
-		rearmSwarm := false
-		slot := att.slot
-		if len(att.pendingApprovals) == 0 && att.state == protocol.AttemptWaitingApproval && !att.finalized && !att.finalizing && !att.cancelRequested {
-			if att.resumeState == protocol.ResumeStateSwarmMonitoring {
-				att.state = protocol.AttemptSwarmMonitoring
-				rearmSwarm = true
-			} else {
-				att.state = protocol.AttemptRunning
-			}
-		}
-		att.mu.Unlock()
-		if rearmSwarm {
-			r.armSwarmIdleTimer(att, slot)
-		}
-	}
-
 	select {
 	case dec, ok := <-handle.ch:
 		if !ok || attemptCtx.Err() != nil || dec.Expired || dec.OptionID == "" || r.checkAndMarkLeaseLost(att) {
@@ -197,11 +176,11 @@ func (r *Runner) handleElicitationRequest(ctx context.Context, req acp.CreateEli
 		reportOutcome(outcome)
 		return resp, nil
 	case <-ctx.Done():
-		cleanupCancelledRPC()
+		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, attemptCtx.Err() == nil)
 		reportOutcome("")
 		return cancelElicitationResponse(), nil
 	case <-attemptCtx.Done():
-		cleanupCancelledRPC()
+		r.cleanupCancelledApprovalRPC(att, approvalID, handle, leaseToken, false)
 		reportOutcome("")
 		return cancelElicitationResponse(), nil
 	}

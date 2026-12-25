@@ -1,7 +1,9 @@
 import type { EventRecord, TaskSummary } from '../generated/protocol';
 import { workspaceKey } from '../preview/mode';
+import { hasDesktopBridge, showDesktopNotification, type DesktopNotificationRequest } from './api';
+import { PA_PROJECT_ID } from './format';
 import { navigate, parseHash, paths } from './router';
-import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export interface HumanNotifySnapshot {
   taskId: string;
@@ -24,11 +26,12 @@ export interface HumanNotificationDeps {
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
   storageKey?: string;
   isDesktopEnabled: () => boolean;
+  hasDesktopBridge?: () => boolean;
+  showDesktopNotification?: (req: DesktopNotificationRequest) => Promise<boolean> | boolean;
   getActiveTaskIds: () => readonly string[];
   isDocumentHidden: () => boolean;
   hasDocumentFocus: () => boolean;
-  showToast: (text: string, tone: 'info' | 'err', action: { label: string; onClick: () => void }) => void;
-  navigateToTask: (taskId: string) => void;
+  navigateToTask: (taskId: string, projectId?: string) => void;
   focusWindow: () => void;
   createNativeNotification: (title: string, options: NotificationOptions) => NativeNotificationHandle | null;
 }
@@ -155,9 +158,9 @@ export function createHumanNotificationDispatcher(deps: HumanNotificationDeps) {
     }
   };
 
-  const observe = (snap: HumanNotifySnapshot): { toasted: boolean; notified: boolean } => {
+  const observe = (snap: HumanNotifySnapshot): { notified: boolean } => {
     ensureHydrated();
-    if (!snap.taskId) return { toasted: false, notified: false };
+    if (!snap.taskId) return { notified: false };
     const seq = Number.isFinite(snap.humanNotifySeq) ? Math.trunc(snap.humanNotifySeq) : 0;
 
     // When a task is acknowledged or muted, record its current watermark silently so stale caches never alert later.
@@ -165,18 +168,18 @@ export function createHumanNotificationDispatcher(deps: HumanNotificationDeps) {
       if (seq > 0 && !snap.humanUnread) {
         recordSeq(snap.taskId, seq);
       }
-      return { toasted: false, notified: false };
+      return { notified: false };
     }
 
     // Never fire notifications for pre-bootstrap historical watermarks.
     if (!seeded || seq <= baselineHubSeq) {
       recordSeq(snap.taskId, seq);
-      return { toasted: false, notified: false };
+      return { notified: false };
     }
 
     const prevNotified = notifiedSeqByTask.get(snap.taskId) ?? 0;
     if (seq <= prevNotified) {
-      return { toasted: false, notified: false };
+      return { notified: false };
     }
 
     recordSeq(snap.taskId, seq);
@@ -187,38 +190,50 @@ export function createHumanNotificationDispatcher(deps: HumanNotificationDeps) {
     const focused = deps.hasDocumentFocus();
     const title = snap.title?.trim() || snap.taskId;
     const body = formatHumanNotifyBody(snap.humanNotifyKind, snap.humanNotifySummary);
+    const tag = `orbit-task-${snap.taskId}`;
 
-    let toasted = false;
-    let notified = false;
-
-    if (!isViewingTask && !hidden) {
-      deps.showToast(
-        `${title}：${body}`,
-        snap.humanNotifyKind === 'failed' ? 'err' : 'info',
-        {
-          label: '查看',
-          onClick: () => deps.navigateToTask(snap.taskId),
-        },
-      );
-      toasted = true;
+    if ((isViewingTask && !hidden && focused) || !deps.isDesktopEnabled()) {
+      return { notified: false };
     }
 
-    if ((!isViewingTask || hidden || !focused) && deps.isDesktopEnabled()) {
-      const handle = deps.createNativeNotification(title, {
-        body,
-        tag: `orbit-task-${snap.taskId}`,
-      });
-      if (handle) {
-        handle.onclick = () => {
-          deps.focusWindow();
-          deps.navigateToTask(snap.taskId);
-          handle.close?.();
-        };
-        notified = true;
+    const fireWebNotification = (): boolean => {
+      const handle = deps.createNativeNotification(title, { body, tag });
+      if (!handle) return false;
+      handle.onclick = () => {
+        deps.focusWindow();
+        deps.navigateToTask(snap.taskId, snap.projectId);
+        handle.close?.();
+      };
+      return true;
+    };
+
+    if (deps.hasDesktopBridge?.() && deps.showDesktopNotification) {
+      try {
+        const res = deps.showDesktopNotification({
+          id: tag,
+          taskId: snap.taskId,
+          projectId: snap.projectId,
+          title,
+          body,
+        });
+        if (typeof res === 'boolean') {
+          return { notified: res ? true : fireWebNotification() };
+        }
+        void res.then(
+          (ok) => {
+            if (!ok) fireWebNotification();
+          },
+          () => {
+            fireWebNotification();
+          },
+        );
+        return { notified: true };
+      } catch {
+        return { notified: fireWebNotification() };
       }
     }
 
-    return { toasted, notified };
+    return { notified: fireWebNotification() };
   };
 
   const observeTaskSnapshots = (
@@ -278,17 +293,24 @@ export const humanNotifications = createHumanNotificationDispatcher({
   },
   storageKey: workspaceKey(DEFAULT_STORAGE_KEY),
   isDesktopEnabled: () => useWorkbenchStore.getState().desktopNotificationsEnabled,
+  hasDesktopBridge: () => hasDesktopBridge(),
+  showDesktopNotification: (req) => showDesktopNotification(req),
   getActiveTaskIds: () => {
     if (typeof window === 'undefined') return [];
     const route = parseHash(window.location.hash);
-    if (route.name !== 'session') return [];
-    return route.childId ? [route.taskId, route.childId] : [route.taskId];
+    if (route.name === 'session') {
+      return route.childId ? [route.taskId, route.childId] : [route.taskId];
+    }
+    if (route.name === 'pa' && route.childId) {
+      return [route.childId];
+    }
+    return [];
   },
   isDocumentHidden: () => (typeof document !== 'undefined' ? document.hidden : false),
   hasDocumentFocus: () =>
     typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : true,
-  showToast: (text, tone, action) => toast(text, tone, action),
-  navigateToTask: (taskId) => navigate(paths.session(taskId)),
+  navigateToTask: (taskId, projectId) =>
+    navigate(projectId === PA_PROJECT_ID ? paths.pa() : paths.session(taskId)),
   focusWindow: () => {
     if (typeof window !== 'undefined' && typeof window.focus === 'function') {
       try {

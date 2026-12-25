@@ -843,6 +843,12 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       }
       return { ok: true, machineId, disarmed };
     },
+    async getDesktopNotificationSupport() {
+      return { supported: false };
+    },
+    async showDesktopNotification() {
+      return false;
+    },
   } satisfies Partial<Hub>;
 }
 

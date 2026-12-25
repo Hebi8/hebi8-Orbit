@@ -326,3 +326,104 @@ func TestApprovalDisconnectRedeliverAndCrashWindows(t *testing.T) {
 		}
 	})
 }
+
+func TestPermissionRPCCancelledWhileAttemptContinuesClearsApprovalImmediately(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	drv := NewFakeAcpDriver()
+
+	cancelRPCCh := make(chan struct{})
+	finishTurnCh := make(chan struct{})
+	var rpcOutcome atomic.Pointer[acp.RequestPermissionResponse]
+
+	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+		rpcCtx, cancelRPC := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-cancelRPCCh:
+				cancelRPC()
+			case <-ctx.Done():
+				cancelRPC()
+			}
+		}()
+
+		resp, _ := d.AskPermission(rpcCtx, acp.RequestPermissionRequest{
+			SessionId: sid,
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc-rpc-cancel",
+				Name:       acp.PatchSet("run_command"),
+				RawInput:   acp.PatchSet(json.RawMessage(`{"cmd":"deploy-check"}`)),
+			},
+			Options: []acp.PermissionOption{
+				{OptionId: "allow_once", Name: "Allow Once", Kind: acp.PermissionOptionKindAllowOnce},
+				{OptionId: "reject_once", Name: "Reject Once", Kind: acp.PermissionOptionKindRejectOnce},
+			},
+		})
+		rpcOutcome.Store(&resp)
+
+		// Attempt stays alive after single permission RPC cancellation until the test releases it.
+		select {
+		case <-finishTurnCh:
+		case <-ctx.Done():
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, ctx.Err()
+		}
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	_ = env.startRunner("hub-node", "", "", drv, nil)
+
+	resp, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Goal:   "Attempt with single cancelled permission RPC",
+		Config: map[string]string{"mode": "default"},
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task failed: %s", string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	attID := created.Attempt.AttemptID
+
+	var pendingAp protocol.ApprovalView
+	eventually(t, 3*time.Second, func() bool {
+		list, err := env.st.ListApprovals(context.Background(), protocol.ApprovalPending)
+		if err != nil || len(list) != 1 {
+			return false
+		}
+		pendingAp = list[0]
+		tView, err := env.st.GetTask(context.Background(), taskID)
+		return err == nil && tView.State == protocol.TaskStateWaitingApproval
+	}, "expected pending approval and waiting_approval task state")
+
+	// Cancel ONLY the single permission RPC while the attempt continues running!
+	close(cancelRPCCh)
+
+	eventually(t, 3*time.Second, func() bool {
+		out := rpcOutcome.Load()
+		if out == nil || out.Outcome.Cancelled == nil {
+			return false
+		}
+		curAp, err := env.st.GetApproval(context.Background(), pendingAp.ApprovalID)
+		if err != nil || curAp.State != protocol.ApprovalExpired {
+			return false
+		}
+		var inboxState string
+		_ = env.st.ReadDB().QueryRowContext(context.Background(), `SELECT state FROM inbox_items WHERE inbox_id = ?`, "inb:apr:"+pendingAp.ApprovalID).Scan(&inboxState)
+		if inboxState != string(protocol.InboxResolved) {
+			return false
+		}
+		tView, err := env.st.GetTask(context.Background(), taskID)
+		if err != nil || tView.State != protocol.TaskStateRunning {
+			return false
+		}
+		aView, err := env.st.GetAttemptRecord(context.Background(), attID)
+		return err == nil && aView.State == protocol.AttemptRunning
+	}, "expected cancelled permission RPC to immediately expire approval, resolve inbox, and resume running mid-turn")
+
+	// Now allow the attempt to finish cleanly.
+	close(finishTurnCh)
+	eventually(t, 3*time.Second, func() bool {
+		tView, err := env.st.GetTask(context.Background(), taskID)
+		return err == nil && tView.State == protocol.TaskStateInReview
+	}, "expected task to finish cleanly in_review")
+}

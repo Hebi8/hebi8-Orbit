@@ -2,7 +2,13 @@ import { useEffect, useState } from 'react';
 import { ArrowLeftRight, Copy, LogOut } from 'lucide-react';
 import { VisualStyleControls } from '../../components/VisualStyleControls';
 import { defaultCurfew } from '../../lib/orbit';
-import { api, errMsg, openDesktopSetup, setStoredClientToken } from '../../lib/api';
+import {
+  api,
+  errMsg,
+  hasDesktopBridge,
+  openDesktopSetup,
+  setStoredClientToken,
+} from '../../lib/api';
 import { useImeGuard } from '../../lib/ime';
 import { toast, useWorkbenchStore, type OrbitLocale } from '../../store/useWorkbenchStore';
 
@@ -37,9 +43,26 @@ export function SettingsGeneralSection({
   const setCutoff = useWorkbenchStore((s) => s.setCurfewCutoff);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
 
+  const [desktopNotifSupported, setDesktopNotifSupported] = useState<boolean | null>(() =>
+    inDesktop || hasDesktopBridge() ? null : false,
+  );
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
   );
+
+  useEffect(() => {
+    if (!inDesktop && !hasDesktopBridge()) {
+      setDesktopNotifSupported(false);
+      return;
+    }
+    let cancelled = false;
+    void api.getDesktopNotificationSupport().then((res) => {
+      if (!cancelled) setDesktopNotifSupported(Boolean(res.supported));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [inDesktop]);
 
   useEffect(() => {
     if (typeof Notification === 'undefined') return;
@@ -47,6 +70,13 @@ export function SettingsGeneralSection({
     window.addEventListener('focus', syncPerm);
     return () => window.removeEventListener('focus', syncPerm);
   }, []);
+
+  const effectiveNotifStatus: NotificationPermission | 'unsupported' | 'checking' =
+    desktopNotifSupported === true
+      ? 'granted'
+      : desktopNotifSupported === null
+        ? 'checking'
+        : notifPerm;
 
   const requestSystemNotifPermission = async () => {
     if (typeof Notification === 'undefined') return;
@@ -235,7 +265,7 @@ export function SettingsGeneralSection({
                 onClick={() => {
                   const next = !desktopNotificationsEnabled;
                   setDesktopNotificationsEnabled(next);
-                  if (next && notifPerm === 'default') {
+                  if (next && effectiveNotifStatus === 'default') {
                     void requestSystemNotifPermission();
                   }
                 }}
@@ -243,7 +273,7 @@ export function SettingsGeneralSection({
                 <span className="set-switch-thumb" />
               </button>
               <span style={{ fontSize: 12.5 }}>启用系统通知</span>
-              {notifPerm === 'default' && (
+              {effectiveNotifStatus === 'default' && (
                 <button
                   type="button"
                   className="btn ghost sm"
@@ -252,13 +282,13 @@ export function SettingsGeneralSection({
                   开启系统通知权限
                 </button>
               )}
-              {notifPerm === 'granted' && (
+              {effectiveNotifStatus === 'granted' && (
                 <span className="ok-t" style={{ fontSize: 11.5 }}>已开启</span>
               )}
-              {notifPerm === 'denied' && (
+              {effectiveNotifStatus === 'denied' && (
                 <span className="faint" style={{ fontSize: 11.5 }}>浏览器已拦截，请在系统设置中允许</span>
               )}
-              {notifPerm === 'unsupported' && (
+              {effectiveNotifStatus === 'unsupported' && (
                 <span className="faint" style={{ fontSize: 11.5 }}>当前环境不支持系统通知</span>
               )}
             </div>

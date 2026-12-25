@@ -8,10 +8,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { Sidebar } from '../src/components/Sidebar';
 import { api } from '../src/lib/api';
-import { hhmm, mergeSessionMarks } from '../src/lib/format';
+import { childSessionMark, hhmm, mergeSessionMarks, sessionMark } from '../src/lib/format';
 import { projectTurnMessages } from '../src/lib/segments';
 import { PipelinesPage } from '../src/pages/PipelinesPage';
 import { githubPollMessage } from '../src/pages/pipelines/Sources';
+import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
 import { createPreviewApi } from '../src/preview/api';
 import { RightCard } from '../src/session/RightCard';
 import { SessionConversation } from '../src/session/SessionConversation';
@@ -441,4 +442,187 @@ test('Pipelines Attention shows active standby wakeups even with 0 issues, and S
   expect(githubPollMessage({
     source_id: 's1', repo: 'example-org/orbit-app', emitted_events: 0, not_modified: true, status_code: 304,
   })).toBe('304 · 内容未变化（0 配额）');
+});
+
+test('Say bubble coexists with full-width Response card in same turn, end=true folds trailing filler, and CSS tokens match Lunar Umbra', async () => {
+  const t1Start = Date.UTC(2026, 11, 25, 11, 0);
+  const t1Finish = Date.UTC(2026, 11, 25, 11, 2);
+  const t2Start = Date.UTC(2026, 11, 25, 11, 5);
+  const t2Finish = Date.UTC(2026, 11, 25, 11, 6);
+
+  const tl = {
+    task: {
+      taskId: 'tsk_coexist',
+      projectId: 'orbit',
+      title: 'Say + Response Coexistence',
+      goal: 'Investigate latency',
+      requiredCapability: 'code',
+      preferredAdapter: 'agy',
+      state: 'in_review',
+      openAnnotationCount: 0,
+      deliveryCount: 0,
+      queuedInputCount: 0,
+      workerCount: 0,
+      version: 2,
+      readyVersion: 2,
+      createdBy: 'human',
+      createdAt: t1Start,
+      updatedAt: t2Finish,
+    },
+    children: [],
+    attempts: [
+      {
+        attemptId: 'att-coexist-1',
+        taskId: 'tsk_coexist',
+        projectId: 'orbit',
+        attemptNo: 1,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'initial',
+        initiatorActorKind: 'human',
+        promptText: 'Investigate latency and write a summary report',
+        state: 'succeeded',
+        startedAt: t1Start,
+        finishedAt: t1Finish,
+      },
+      {
+        attemptId: 'att-coexist-2',
+        taskId: 'tsk_coexist',
+        projectId: 'orbit',
+        attemptNo: 2,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'human',
+        promptText: 'Confirm fix deployed',
+        state: 'succeeded',
+        startedAt: t2Start,
+        finishedAt: t2Finish,
+      },
+    ],
+    deliveries: [],
+    annotations: [],
+    pendingInputs: [],
+    approvals: [],
+    sources: [],
+    boardMembers: [],
+    events: [],
+    replyEventIds: {
+      'att-coexist-1': 'ev-formal-doc',
+      'att-coexist-2': 'ev-say-end',
+    },
+  };
+  qc.setQueryData(['task-goals', 'tsk_coexist'], { goalTrail: [] });
+  qc.setQueryData(['attempt-raw', 'att-coexist-1'], [
+    {
+      seq: 1, eventId: 'ev-say-mid', streamId: 'att-coexist-1', taskId: 'tsk_coexist', attemptId: 'att-coexist-1',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Found the slow query, preparing full breakdown.' }, createdAt: t1Start + 1000,
+    },
+    {
+      seq: 2, eventId: 'ev-formal-doc', streamId: 'att-coexist-1', taskId: 'tsk_coexist', attemptId: 'att-coexist-1',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { text: '## Latency Report\n\nP99 dropped from 420ms to 18ms.', phase: 'final_answer' }, createdAt: t1Start + 5000,
+    },
+  ]);
+  qc.setQueryData(['attempt-raw', 'att-coexist-2'], [
+    {
+      seq: 3, eventId: 'ev-say-end', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { source: 'bus_say', text: 'Fix verified and live.', phase: 'final_answer' }, createdAt: t2Start + 1000,
+    },
+    {
+      seq: 4, eventId: 'ev-filler', streamId: 'att-coexist-2', taskId: 'tsk_coexist', attemptId: 'att-coexist-2',
+      projectId: 'orbit', actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch',
+      visibility: 'raw_acp', payload: { text: 'Done closing turn.' }, createdAt: t2Start + 2000,
+    },
+  ]);
+
+  await render(h(SessionConversation, { taskId: 'tsk_coexist', tl, boot, displayOnly: true }));
+
+  // Turn 1: non-final Say bubble coexists with full-width Response card underneath.
+  const turn1 = get('#turn-att-coexist-1');
+  expect(all('.say-msg.bus-reply-seg .say-msg-body', turn1)).toHaveLength(1);
+  expect(get('.say-msg.bus-reply-seg .say-msg-body', turn1)?.textContent).toContain('Found the slow query');
+  expect(all('.turn-response-card.turn-answer', turn1)).toHaveLength(1);
+  expect(get('.turn-response-card.turn-answer', turn1)?.textContent).toContain('Latency Report');
+
+  // Turn 2: bus_say(end=true) renders ONLY Say bubble; trailing filler folds into process block.
+  const turn2 = get('#turn-att-coexist-2');
+  expect(all('.say-msg.bus-reply-seg .say-msg-body', turn2)).toHaveLength(1);
+  expect(get('.say-msg.bus-reply-seg .say-msg-body', turn2)?.textContent).toContain('Fix verified and live.');
+  expect(all('.turn-response-card', turn2)).toHaveLength(0);
+  expect(get('.proc-details', turn2)).toBeTruthy();
+
+  // Verify Say bubble & unchanged Response card CSS rules.
+  const indexCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+  expect(indexCss).toMatch(/\.say-msg\s*\{[^}]*align-items:\s*flex-start;/);
+  expect(indexCss).toMatch(/\.say-msg-body\s*\{[^}]*width:\s*fit-content;[^}]*border-radius:\s*14px 14px 14px 4px;/);
+  expect(indexCss).toMatch(/\.sess-body:not\(\.in-drawer\):not\(\.compact\)\s+\.say-msg-body\s*\{[^}]*max-width:\s*68%;/);
+  expect(indexCss).toMatch(/\.ub,\s*\.qb \.bub,\s*\.udetail,\s*\.say-msg-body\s*\{\s*max-width:\s*92%;\s*\}/);
+  expect(indexCss).toMatch(/\.turn-response-card\s*\{[^}]*padding:\s*14px 16px;[^}]*border-radius:\s*10px;/);
+});
+
+test('SettingsGeneralSection recognizes native desktop notification support even when window.Notification is unavailable', async () => {
+  const prevNotif = globalThis.Notification;
+  Object.defineProperty(globalThis, 'Notification', { value: undefined, configurable: true, writable: true });
+  vi.spyOn(api, 'getDesktopNotificationSupport').mockResolvedValue({ supported: true });
+  try {
+    await render(h(SettingsGeneralSection, {
+      workspaceName: 'Orbit Lab',
+      discoveryId: 'disc-123',
+      inDesktop: true,
+      hasCurrentClient: false,
+      onRefreshAll: vi.fn(),
+      onCopyValue: vi.fn(),
+    }));
+    await tick(20);
+    expect(host.textContent).toContain('启用系统通知');
+    expect(host.textContent).toContain('已开启');
+    expect(host.textContent).not.toContain('当前环境不支持系统通知');
+  } finally {
+    Object.defineProperty(globalThis, 'Notification', { value: prevNotif, configurable: true, writable: true });
+  }
+});
+
+test('sessionMark and childSessionMark suppress zombie approval icons on terminated tasks while preserving task_blocked and active approvals', () => {
+  const staleApprovalInbox = [{
+    inboxId: 'inb:apr:zombie',
+    projectId: 'orbit',
+    taskId: 'tsk_done',
+    category: 'approval_pending',
+    refId: 'zombie',
+    title: 'Stale approval',
+    summary: 'Stale',
+    priority: 1,
+    state: 'open',
+    createdAt: 1000,
+    updatedAt: 1000,
+  }];
+  const blockedInbox = [{
+    inboxId: 'inb:blk:att_1',
+    projectId: 'orbit',
+    taskId: 'tsk_done',
+    category: 'task_blocked',
+    refId: 'att_1',
+    title: 'Needs verification',
+    summary: 'Check site',
+    priority: 1,
+    state: 'open',
+    createdAt: 1000,
+    updatedAt: 1000,
+  }];
+
+  // Finished child/session with stale openApprovalCount or approval_pending NEVER renders 'needs-you'.
+  expect(childSessionMark({ taskId: 'c1', state: 'done', openApprovalCount: 1 }, staleApprovalInbox)).toBeNull();
+  expect(childSessionMark({ taskId: 'c2', state: 'in_review', openApprovalCount: 2, readyVersion: 1, seenReadyVersion: 1 }, staleApprovalInbox)).toBeNull();
+  expect(sessionMark({ taskId: 't1', state: 'done', activeAttemptState: null }, staleApprovalInbox)).toBeNull();
+  expect(sessionMark({ taskId: 't2', state: 'in_review', activeAttemptState: 'succeeded', readyVersion: 1, seenReadyVersion: 1 }, staleApprovalInbox)).toBeNull();
+
+  // Active waiting/running tasks and task_blocked / needs_verification continue rendering 'needs-you'.
+  expect(childSessionMark({ taskId: 'c3', state: 'waiting_approval', openApprovalCount: 1 }, staleApprovalInbox)).toBe('needs-you');
+  expect(childSessionMark({ taskId: 'c4', state: 'running', openApprovalCount: 1 })).toBe('needs-you');
+  expect(childSessionMark({ taskId: 'c5', state: 'in_review', openApprovalCount: 0 }, blockedInbox)).toBe('needs-you');
+  expect(sessionMark({ taskId: 't3', state: 'in_review', activeAttemptState: 'needs_verification' })).toBe('needs-you');
+  expect(sessionMark({ taskId: 't4', state: 'in_review', activeAttemptState: null }, blockedInbox)).toBe('needs-you');
 });

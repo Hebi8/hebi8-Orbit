@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Bell, BellOff } from 'lucide-react';
 import type { TaskSummary } from '../generated/protocol';
-import { api, errMsg } from '../lib/api';
+import { api, errMsg, hasDesktopBridge } from '../lib/api';
 import { humanNotifications } from '../lib/humanNotifications';
 import { patchHumanNotifyAcrossCaches } from '../lib/realtimeInvalidations';
 import { toast } from '../store/useWorkbenchStore';
@@ -28,8 +28,16 @@ export function TaskSubscriptionBell({
   const toggle = async () => {
     if (busy || disabled) return;
     const next = !subscribed;
-    if (next && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      void Notification.requestPermission().catch(() => {});
+    if (next) {
+      if (hasDesktopBridge()) {
+        void api.getDesktopNotificationSupport().then((res) => {
+          if (!res.supported && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+            void Notification.requestPermission().catch(() => {});
+          }
+        });
+      } else if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        void Notification.requestPermission().catch(() => {});
+      }
     }
     setBusy(true);
     try {

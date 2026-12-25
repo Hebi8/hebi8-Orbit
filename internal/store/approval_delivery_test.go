@@ -344,3 +344,202 @@ func TestScanExpiredApprovalsAndReconcileExpiredLiveHandle(t *testing.T) {
 		t.Fatalf("expected Expired=true redeliver for live expired approval handle, got %+v err=%v", rec.Reconcile, err)
 	}
 }
+
+func TestTerminalAttemptsAndRPCCancelClearApprovalsAndOrphanScanHealsZombies(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	parent, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "proj-a", Title: "Parent", Goal: "Coordinate children", MachineID: "hub-node",
+		Adapter: protocol.AdapterAgy, CreateAttempt: true, LeaseTTLMs: 60000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AttemptSucceeded expires leftover pending approval, closes inb:apr:*, emits EventApprovalExpired (VisibilityInbox),
+	//    and clears openApprovalCount / pendingChildApprovals.
+	child1, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "proj-a", ParentTaskID: parent.Task.TaskID, Title: "Child Succeed", Goal: "Run",
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: true, LeaseTTLMs: 60000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.BindAttemptRunnerInstance(ctx, child1.Attempt.AttemptID, "run_z1")
+	if _, err := s.IngestOutboxBatch(ctx, "hub-node", "run_z1", protocol.AttemptOutboxBatchFrame{
+		AttemptID: child1.Attempt.AttemptID, LeaseToken: child1.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "z1_req", FrameType: protocol.OutboxFrameApprovalRequest, Payload: map[string]any{
+				"approvalId": "apr_z1", "actionName": "run_command", "payloadSha256": "sha_z1",
+				"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pTask, _ := s.GetTask(ctx, parent.Task.TaskID); pTask.PendingChildApprovals != 1 {
+		t.Fatalf("expected pendingChildApprovals=1 while active pending, got %d", pTask.PendingChildApprovals)
+	}
+	ing1, err := s.IngestOutboxBatch(ctx, "hub-node", "run_z1", protocol.AttemptOutboxBatchFrame{
+		AttemptID: child1.Attempt.AttemptID, LeaseToken: child1.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 2, EventID: "z1_fin", FrameType: protocol.OutboxFrameState, Payload: map[string]any{
+				"state": string(protocol.AttemptSucceeded), "stopReason": "end_turn",
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap1, _ := s.GetApproval(ctx, "apr_z1")
+	if ap1.State != protocol.ApprovalExpired {
+		t.Fatalf("AttemptSucceeded must expire leftover pending approval, got %s", ap1.State)
+	}
+	var inb1 string
+	_ = s.ReadDB().QueryRowContext(ctx, `SELECT state FROM inbox_items WHERE inbox_id = 'inb:apr:apr_z1'`).Scan(&inb1)
+	if inb1 != string(protocol.InboxResolved) {
+		t.Fatalf("expected inb:apr:apr_z1 resolved on AttemptSucceeded, got %s", inb1)
+	}
+	sawExpEv := false
+	for _, ev := range ing1.Events {
+		if ev.Kind == protocol.EventApprovalExpired && ev.Visibility == protocol.VisibilityInbox && ev.Payload["approvalId"] == "apr_z1" {
+			sawExpEv = true
+		}
+	}
+	if !sawExpEv {
+		t.Fatalf("expected EventApprovalExpired (VisibilityInbox) on AttemptSucceeded, got %+v", ing1.Events)
+	}
+	if pTask, _ := s.GetTask(ctx, parent.Task.TaskID); pTask.PendingChildApprovals != 0 {
+		t.Fatalf("expected pendingChildApprovals=0 after AttemptSucceeded, got %d", pTask.PendingChildApprovals)
+	}
+	if children, _ := s.ListChildTasks(ctx, parent.Task.TaskID, false); len(children) != 1 || children[0].OpenApprovalCount != 0 {
+		t.Fatalf("expected child openApprovalCount=0 after AttemptSucceeded, got %+v", children)
+	}
+
+	// 2. AttemptNeedsVerification also expires leftover pending approval & emits EventApprovalExpired.
+	child2, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "proj-a", ParentTaskID: parent.Task.TaskID, Title: "Child Verify", Goal: "Run",
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: true, LeaseTTLMs: 60000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.BindAttemptRunnerInstance(ctx, child2.Attempt.AttemptID, "run_z2")
+	if _, err := s.IngestOutboxBatch(ctx, "hub-node", "run_z2", protocol.AttemptOutboxBatchFrame{
+		AttemptID: child2.Attempt.AttemptID, LeaseToken: child2.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "z2_req", FrameType: protocol.OutboxFrameApprovalRequest, Payload: map[string]any{
+				"approvalId": "apr_z2", "actionName": "run_command", "payloadSha256": "sha_z2",
+				"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+			}},
+			{OutboxSeq: 2, EventID: "z2_nv", FrameType: protocol.OutboxFrameState, Payload: map[string]any{
+				"state": string(protocol.AttemptNeedsVerification), "errorDetail": "manual check required",
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ap2, _ := s.GetApproval(ctx, "apr_z2"); ap2.State != protocol.ApprovalExpired {
+		t.Fatalf("AttemptNeedsVerification must expire pending approval, got %s", ap2.State)
+	}
+
+	// 3. Runner RPC-cancelled approval_ack immediately clears approval & restores waiting_approval -> running mid-turn.
+	child3, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "proj-a", ParentTaskID: parent.Task.TaskID, Title: "Child RPC Cancel", Goal: "Run",
+		MachineID: "hub-node", Adapter: protocol.AdapterAgy, CreateAttempt: true, LeaseTTLMs: 60000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.BindAttemptRunnerInstance(ctx, child3.Attempt.AttemptID, "run_z3")
+	if _, err := s.IngestOutboxBatch(ctx, "hub-node", "run_z3", protocol.AttemptOutboxBatchFrame{
+		AttemptID: child3.Attempt.AttemptID, LeaseToken: child3.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "z3_req", FrameType: protocol.OutboxFrameApprovalRequest, Payload: map[string]any{
+				"approvalId": "apr_z3", "actionName": "run_command", "payloadSha256": "sha_z3",
+				"resumeState": string(protocol.ResumeStateRunning),
+				"options":     []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ingCancel, err := s.IngestOutboxBatch(ctx, "hub-node", "run_z3", protocol.AttemptOutboxBatchFrame{
+		AttemptID: child3.Attempt.AttemptID, LeaseToken: child3.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 2, EventID: "z3_rpc_cancel", FrameType: protocol.OutboxFrameApprovalAck, Payload: map[string]any{
+				"approvalId": "apr_z3", "outcome": string(protocol.ApprovalExpired), "rpcCancelled": true,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ap3, _ := s.GetApproval(ctx, "apr_z3"); ap3.State != protocol.ApprovalExpired {
+		t.Fatalf("rpcCancelled approval_ack must immediately expire pending approval, got %s", ap3.State)
+	}
+	if t3, _ := s.GetTask(ctx, child3.Task.TaskID); t3.State != protocol.TaskStateRunning {
+		t.Fatalf("rpcCancelled approval_ack must restore task state to running, got %s", t3.State)
+	}
+	if a3, _ := s.GetAttemptRecord(ctx, child3.Attempt.AttemptID); a3.State != protocol.AttemptRunning {
+		t.Fatalf("rpcCancelled approval_ack must restore attempt state to running, got %s", a3.State)
+	}
+	sawCancelExp := false
+	for _, ev := range ingCancel.Events {
+		if ev.Kind == protocol.EventApprovalExpired && ev.Visibility == protocol.VisibilityInbox && ev.Payload["approvalId"] == "apr_z3" {
+			sawCancelExp = true
+		}
+	}
+	if !sawCancelExp {
+		t.Fatalf("expected EventApprovalExpired from rpcCancelled ack, got %+v", ingCancel.Events)
+	}
+
+	// 4. Historical zombie approval left pending on an already-terminated attempt with future expires_at:
+	//    SQL subqueries already report 0 AND ScanExpiredApprovals self-heals the DB & inbox cleanly.
+	now := time.Now().UnixMilli()
+	futureExp := now + int64((30 * time.Minute).Milliseconds())
+	if _, err := s.WriteDB().ExecContext(ctx, `
+		INSERT INTO approvals (
+			approval_id, project_id, task_id, attempt_id, kind, action_name, target_env,
+			input_sha, payload_json, payload_sha256, options_json, requested_by, state, expires_at, created_at
+		) VALUES ('apr_zombie_hist', 'proj-a', ?, ?, 'acp_tool_permission', 'run_command', 'hub-node:worktree',
+		          '', '{}', 'sha_zombie', '[]', 'agent', 'pending', ?, ?)
+	`, child1.Task.TaskID, child1.Attempt.AttemptID, futureExp, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteDB().ExecContext(ctx, `
+		INSERT INTO inbox_items (inbox_id, project_id, task_id, category, ref_id, title, summary, priority, state, created_at, updated_at)
+		VALUES ('inb:apr:apr_zombie_hist', 'proj-a', ?, 'approval_pending', 'apr_zombie_hist', 'Zombie', 'Zombie', 1, 'open', ?, ?)
+	`, child1.Task.TaskID, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even before scan, active-attempt SQL gate reports 0 pending approvals for terminated child1.
+	if pTask, _ := s.GetTask(ctx, parent.Task.TaskID); pTask.PendingChildApprovals != 0 {
+		t.Fatalf("expected pendingChildApprovals=0 for zombie on finished child, got %d", pTask.PendingChildApprovals)
+	}
+	if children, _ := s.ListChildTasks(ctx, parent.Task.TaskID, false); children[0].OpenApprovalCount != 0 {
+		t.Fatalf("expected openApprovalCount=0 for zombie on finished child, got %d", children[0].OpenApprovalCount)
+	}
+
+	notices, evs, err := s.ScanExpiredApprovals(ctx, now)
+	if err != nil {
+		t.Fatalf("ScanExpiredApprovals: %v", err)
+	}
+	if len(notices) != 0 {
+		t.Fatalf("terminal-attempt zombie scan should not emit live Runner unblock notices, got %+v", notices)
+	}
+	if len(evs) != 1 || evs[0].Kind != protocol.EventApprovalExpired || evs[0].Payload["approvalId"] != "apr_zombie_hist" {
+		t.Fatalf("expected ScanExpiredApprovals to heal apr_zombie_hist, got evs=%+v", evs)
+	}
+	if apZ, _ := s.GetApproval(ctx, "apr_zombie_hist"); apZ.State != protocol.ApprovalExpired {
+		t.Fatalf("expected apr_zombie_hist state=expired, got %s", apZ.State)
+	}
+	var inbZ string
+	_ = s.ReadDB().QueryRowContext(ctx, `SELECT state FROM inbox_items WHERE inbox_id = 'inb:apr:apr_zombie_hist'`).Scan(&inbZ)
+	if inbZ != string(protocol.InboxResolved) {
+		t.Fatalf("expected inb:apr:apr_zombie_hist resolved by scan, got %s", inbZ)
+	}
+}

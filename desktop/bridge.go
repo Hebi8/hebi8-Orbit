@@ -4,10 +4,30 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net/url"
 	"os"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
+
+const desktopNotificationIDPrefix = "orbit-task-"
+
+// DesktopNotificationSupport reports whether native OS notifications are available in this shell.
+type DesktopNotificationSupport struct {
+	Supported bool `json:"supported"`
+}
+
+// DesktopNotificationRequest carries the payload for a native desktop notification.
+type DesktopNotificationRequest struct {
+	ID        string `json:"id,omitempty"`
+	TaskID    string `json:"taskId"`
+	ProjectID string `json:"projectId,omitempty"`
+	Title     string `json:"title"`
+	Body      string `json:"body,omitempty"`
+}
 
 // Only exported methods are bound. All use the same live origin and updater as the setup server.
 type desktopBridge struct {
@@ -19,6 +39,14 @@ type desktopBridge struct {
 	gateway         *LoopbackGateway
 	callerURL       func(context.Context) string
 	updater         *desktopUpdater
+
+	notifMu         sync.Mutex
+	notifHashByID   map[string]string
+	lastLiveClickID string
+	lastLiveClickAt time.Time
+	onNavigateHash  func(hash string)
+	notifSupported  func() bool
+	showNativeNotif func(req DesktopNotificationRequest, onClick func()) error
 }
 
 func newDesktopBridge(configDir string, mgr *RuntimeManager, getHubURL func() string) *desktopBridge {
@@ -36,6 +64,20 @@ func newDesktopBridge(configDir string, mgr *RuntimeManager, getHubURL func() st
 			}
 			os.Exit(0)
 		}),
+		notifHashByID:  map[string]string{},
+		notifSupported: mygo.NotificationsSupported,
+		showNativeNotif: func(req DesktopNotificationRequest, onClick func()) error {
+			n := mygo.NewNotification(mygo.NotificationOptions{
+				ID:    req.ID,
+				Title: req.Title,
+				Body:  req.Body,
+				Group: req.TaskID,
+			})
+			if onClick != nil {
+				n.OnClick(onClick)
+			}
+			return n.Show()
+		},
 	}
 }
 
@@ -183,4 +225,104 @@ func (b *desktopBridge) OpenInIDE(ctx context.Context, req OpenIDERequest) (Open
 	}
 	req = downgradeSelfSSHIDERequest(req, resolveLocalRunnerMachineID(b.configDir, hub))
 	return openIDEWithLookup(ctx, req, findIDECLI, openExternal)
+}
+
+func desktopNotificationRouteHash(taskID, projectID string) string {
+	if strings.TrimSpace(projectID) == "_pa" {
+		return "#/hebi8"
+	}
+	return "#/t/" + url.PathEscape(strings.TrimSpace(taskID))
+}
+
+func desktopNotificationFallbackHash(id string) (string, bool) {
+	taskID, ok := strings.CutPrefix(strings.TrimSpace(id), desktopNotificationIDPrefix)
+	taskID = strings.TrimSpace(taskID)
+	if !ok || taskID == "" {
+		return "", false
+	}
+	if taskID == "_pa" {
+		return "#/hebi8", true
+	}
+	return "#/t/" + url.PathEscape(taskID), true
+}
+
+func (b *desktopBridge) GetNotificationSupport(ctx context.Context) (DesktopNotificationSupport, error) {
+	if _, err := b.authorize(ctx); err != nil {
+		return DesktopNotificationSupport{}, err
+	}
+	supported := b.notifSupported != nil && b.notifSupported()
+	return DesktopNotificationSupport{Supported: supported}, nil
+}
+
+func (b *desktopBridge) ShowNotification(ctx context.Context, req DesktopNotificationRequest) (bool, error) {
+	if _, err := b.authorize(ctx); err != nil {
+		return false, err
+	}
+	if b.notifSupported == nil || !b.notifSupported() {
+		return false, nil
+	}
+	req.TaskID = strings.TrimSpace(req.TaskID)
+	req.ProjectID = strings.TrimSpace(req.ProjectID)
+	req.Title = strings.TrimSpace(req.Title)
+	req.Body = strings.TrimSpace(req.Body)
+	if req.TaskID == "" || req.Title == "" {
+		return false, nil
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		req.ID = desktopNotificationIDPrefix + req.TaskID
+	}
+	hash := desktopNotificationRouteHash(req.TaskID, req.ProjectID)
+	b.notifMu.Lock()
+	if b.notifHashByID == nil {
+		b.notifHashByID = map[string]string{}
+	}
+	b.notifHashByID[req.ID] = hash
+	b.notifMu.Unlock()
+
+	if err := b.showNativeNotif(req, func() {
+		b.handleLiveNotificationClick(req.ID, hash)
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (b *desktopBridge) handleLiveNotificationClick(id, hash string) {
+	b.notifMu.Lock()
+	b.lastLiveClickID = id
+	b.lastLiveClickAt = time.Now()
+	nav := b.onNavigateHash
+	b.notifMu.Unlock()
+	if nav != nil && hash != "" {
+		nav(hash)
+	}
+}
+
+// handleNotificationClick routes clicks reported by mygo.App.OnNotificationClick,
+// including notifications from a previous run whose click launched the app.
+func (b *desktopBridge) handleNotificationClick(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	b.notifMu.Lock()
+	if b.lastLiveClickID == id && time.Since(b.lastLiveClickAt) < 2*time.Second {
+		b.notifMu.Unlock()
+		return
+	}
+	hash := b.notifHashByID[id]
+	nav := b.onNavigateHash
+	b.notifMu.Unlock()
+
+	if hash == "" {
+		var ok bool
+		hash, ok = desktopNotificationFallbackHash(id)
+		if !ok {
+			return
+		}
+	}
+	if nav != nil {
+		nav(hash)
+	}
 }
