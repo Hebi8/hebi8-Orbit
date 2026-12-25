@@ -1,6 +1,6 @@
 import { useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings } from 'lucide-react';
+import { ChevronRight, Layers, LayoutGrid, PanelLeftClose, Plus, Search, Settings, X } from 'lucide-react';
 import { WorkbenchIcon } from './WorkbenchIcon';
 import type {
   ApprovalView,
@@ -555,13 +555,15 @@ export function Sidebar({
   const toggleParentExpanded = useWorkbenchStore((s) => s.toggleParentExpanded);
   const ensureParentExpanded = useWorkbenchStore((s) => s.ensureParentExpanded);
   const toggleSidebar = useWorkbenchStore((s) => s.toggleSidebar);
+  const mobileNavOpen = useWorkbenchStore((s) => s.mobileNavOpen);
+  const setMobileNavOpen = useWorkbenchStore((s) => s.setMobileNavOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
   const setMachinesOpen = useWorkbenchStore((s) => s.setMachinesOpen);
   const setCmdkOpen = useWorkbenchStore((s) => s.setCmdkOpen);
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const mobile = useSyncExternalStore(watchMobileWidth, () => window.matchMedia(mobileWidth).matches, () => false);
-  const busBackplane = useBusBackplane(boot, route.name !== 'pipelines' && (mobile ? route.name === 'home' : !collapsed), false);
+  const busBackplane = useBusBackplane(boot, route.name !== 'pipelines' && (mobile ? route.name === 'home' || mobileNavOpen : !collapsed), false);
   const busMark = pipelineMark(busBackplane.data?.counts);
   const armedByTask = useMemo(() => indexTaskWakeBindings(busBackplane.data), [busBackplane.data]);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
@@ -710,7 +712,7 @@ export function Sidebar({
   };
 
   return (
-    <aside className="side">
+    <aside className={`side ${mobileNavOpen ? 'mobile-open' : ''}`}>
       <div className="side-in">
         <div className="window-drag traffic-space" aria-hidden="true" />
         <div className="brand window-drag">
@@ -720,8 +722,18 @@ export function Sidebar({
             <button type="button" className="ib" title="快速跳转 (⌘K)" aria-label="搜索" onClick={() => setCmdkOpen(true)}>
               <Search size={13.5} strokeWidth={1.6} />
             </button>
-            <button type="button" className="ib" title="收起侧栏 (⌘\)" aria-label="收起侧栏" onClick={toggleSidebar}>
-              <PanelLeftClose size={14} strokeWidth={1.6} />
+            <button
+              type="button"
+              className="ib"
+              title={mobileNavOpen ? '关闭导航' : '收起侧栏 (⌘\\)'}
+              aria-label={mobileNavOpen ? '关闭导航' : '收起侧栏'}
+              onClick={() => {
+                if (mobile || mobileNavOpen) setMobileNavOpen(false);
+                else toggleSidebar();
+              }}
+            >
+              <X size={15} strokeWidth={1.7} className="only-mobile" />
+              <PanelLeftClose size={14} strokeWidth={1.6} className="no-mobile" />
             </button>
           </div>
         </div>
@@ -889,7 +901,14 @@ export function Sidebar({
             </div>
           )}
           {onAddProject && (
-            <button type="button" className="side-add-proj" onClick={onAddProject}>
+            <button
+              type="button"
+              className="side-add-proj"
+              onClick={() => {
+                setMobileNavOpen(false);
+                onAddProject();
+              }}
+            >
               <Plus size={12.5} strokeWidth={1.7} />
               <span>添加项目</span>
             </button>
@@ -902,6 +921,15 @@ export function Sidebar({
             open={machinesOpen}
             onClick={() => setMachinesOpen(!machinesOpen)}
           />
+          <button
+            type="button"
+            className={`ib only-mobile ${route.name === 'settings' ? 'on' : ''}`}
+            title="设置"
+            aria-label="设置"
+            onClick={() => navigate(paths.settings())}
+          >
+            <Settings size={14} strokeWidth={1.6} />
+          </button>
           <button
             type="button"
             className={`ib ${route.name === 'archived' ? 'on' : ''}`}

@@ -171,6 +171,7 @@ export function ArchivedPage({ boot }: { boot: BootstrapResponse }) {
   return (
     <main className="main">
       <PageHeader
+        mobileBack={{ label: '返回总览', onClick: () => navigate(paths.home()) }}
         right={
           !archivedQ.isLoading ? (
             <span className="faint no-mobile" style={{ fontSize: 11.5, marginRight: 6 }}>

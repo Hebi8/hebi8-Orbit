@@ -1,5 +1,5 @@
-import { Fragment, type ReactNode } from 'react';
-import { PanelLeftOpen, Search } from 'lucide-react';
+import { Fragment, useState, type ReactNode } from 'react';
+import { ArrowLeft, ChevronDown, PanelLeftOpen, Search } from 'lucide-react';
 import { deriveFreshnessState, formatRelativeAge, useBrowserOnline, useSnapshotSummary } from '../lib/freshness';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -96,6 +96,10 @@ export interface PageHeaderProps {
   titleTrail?: ReactNode;
   /** Optional second-line metadata rendered beneath the breadcrumb inside `.topbar-left`. */
   subtitle?: ReactNode;
+  /** Optional mobile stack-navigation back action (`< 768px`). */
+  mobileBack?: { label?: string; onClick: () => void };
+  /** Omit the mobile slide-over drawer trigger when a sub-view manages its own leading back control. */
+  hideMobileNav?: boolean;
   right?: ReactNode;
   /** When true, omits the default top-right ⌘K/Search button (shortcut remains active globally). */
   hideCmdK?: boolean;
@@ -108,25 +112,63 @@ export function PageHeader({
   breadcrumb,
   titleTrail,
   subtitle,
+  mobileBack,
+  hideMobileNav = false,
   right,
   hideCmdK = false,
   className,
 }: PageHeaderProps) {
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useWorkbenchStore((s) => s.toggleSidebar);
+  const setMobileNavOpen = useWorkbenchStore((s) => s.setMobileNavOpen);
   const setCmdk = useWorkbenchStore((s) => s.setCmdkOpen);
+  const [mobileMetaOpen, setMobileMetaOpen] = useState(false);
 
   const hasBreadcrumb = !!breadcrumb && breadcrumb.length > 0;
-  const headerClass = `thead window-drag ${subtitle ? 'thead-session' : ''} ${className ?? ''}`.trim();
+  const headerClass = `thead window-drag ${subtitle ? 'thead-session' : ''} ${subtitle && mobileMetaOpen ? 'is-mobile-meta-open' : ''} ${className ?? ''}`.trim();
   const combinedTrail = (
     <>
       {titleTrail}
+      {subtitle && (
+        <button
+          type="button"
+          className={`ib only-mobile topbar-meta-toggle ${mobileMetaOpen ? 'open' : ''}`}
+          title={mobileMetaOpen ? '收起会话信息' : '展开会话信息'}
+          aria-label={mobileMetaOpen ? '收起会话信息' : '展开会话信息'}
+          aria-expanded={mobileMetaOpen}
+          onClick={() => setMobileMetaOpen((v) => !v)}
+        >
+          <ChevronDown size={13} strokeWidth={1.75} />
+        </button>
+      )}
       <SyncStatusHint />
     </>
   );
 
   return (
     <header className={headerClass}>
+      {mobileBack && (
+        <button
+          type="button"
+          className="ib only-mobile mobile-back-btn"
+          title={mobileBack.label ?? '返回'}
+          aria-label={mobileBack.label ?? '返回'}
+          onClick={mobileBack.onClick}
+        >
+          <ArrowLeft size={16} strokeWidth={1.75} />
+        </button>
+      )}
+      {!hideMobileNav && (
+        <button
+          type="button"
+          className="ib only-mobile mobile-nav-btn"
+          title="项目与会话导航"
+          aria-label="打开导航抽屉"
+          onClick={() => setMobileNavOpen(true)}
+        >
+          <PanelLeftOpen size={15} strokeWidth={1.65} />
+        </button>
+      )}
       {collapsed && (
         <button type="button" className="ib no-mobile" title="展开侧栏 (⌘\)" aria-label="展开侧栏" onClick={toggleSidebar}>
           <PanelLeftOpen size={14} strokeWidth={1.6} />

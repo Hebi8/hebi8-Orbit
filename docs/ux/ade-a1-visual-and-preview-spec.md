@@ -61,7 +61,7 @@ Append the following fragments to `http://127.0.0.1:5173/?preview=1`. Set `&phas
 | Archive | `#/archived` |
 | Pipelines · attention, automation, runs and diagnostics | `#/pipelines`, `#/pipelines?view=listeners`, `#/pipelines?view=runs`, `#/pipelines?view=backplane` |
 
-[Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) fixes desktop navigation at five entries in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. All four pipeline views share the same orbital glyph and trailing status slot. Below 768px, keep four bottom tabs in the order 总览 / Hebi8 / Artifacts / 新建. Open 管道 from the Home header before Search. Leave all bottom tabs unselected while viewing pipelines.
+[Wave 2 Option A](ade-roadmap-and-pipeline-spec.md#nav) fixes desktop navigation at five entries in the order 总览 / Hebi8 / Artifacts / 管道 / 新建线程. All four pipeline views share the same orbital glyph and trailing status slot. Below 768px, ship standalone PWA metadata (`manifest.webmanifest`, iOS standalone tags, and theme-synced status bar color), show the four bottom tabs (总览 / Hebi8 / Artifacts / 新建) only on top-level tabs while hiding them on secondary stack routes (`session` / `project` / `pipelines` / `archived` / `settings`) and during virtual keyboard open, expose `<` back + a slide-over workspace/thread drawer in `PageHeader`, compact session headers to one line (with on-demand metadata disclosure), and fold mobile `Composer` runtime controls into a single-row inline capsule + bottom sheet.
 
 ### Wave 3A preview checks
 

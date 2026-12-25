@@ -19,7 +19,7 @@ import {
 } from '../hooks/queries';
 import { api, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
-import { paths, replaceHash } from '../lib/router';
+import { navigate, paths, replaceHash } from '../lib/router';
 import {
   applyHubMigrationToHandover,
   resolveHubControllerId,
@@ -219,7 +219,7 @@ export function SettingsPage({
 
   return (
     <main className="main">
-      <PageHeader>
+      <PageHeader mobileBack={{ label: '返回总览', onClick: () => navigate(paths.home()) }}>
         <span className="ttl">设置</span>
       </PageHeader>
 

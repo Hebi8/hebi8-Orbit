@@ -146,7 +146,10 @@ function Workbench({ boot, view }: PageProps) {
   return (
     <PipelineContext.Provider value={{ boot, view, sample, locked, offline, pending, disabled: status?.enabled === false }}>
       <main className="main pipelines">
-        <PageHeader className="pipelines-header" right={<>
+        <PageHeader
+          className="pipelines-header"
+          mobileBack={{ label: '返回总览', onClick: () => navigate(paths.home()) }}
+          right={<>
           {presence && <Presence presence={presence} gates={sample?.wakeGates ?? []} />}
           <div className="pipe-tabs" ref={tabs} role="tablist" aria-label="管道视角" onKeyDown={(e) => {
             if (ime.isImeEnter(e) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;

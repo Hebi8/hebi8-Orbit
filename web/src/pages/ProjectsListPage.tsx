@@ -30,6 +30,7 @@ export function ProjectsListPage({ boot }: { boot: BootstrapResponse }) {
   return (
     <main className="main">
       <PageHeader
+        mobileBack={{ label: '返回总览', onClick: () => navigate(paths.home()) }}
         right={
           <button type="button" className="hb" onClick={() => navigate(paths.newThread())}>
             <Plus size={14} strokeWidth={1.6} /> 新建

@@ -269,11 +269,11 @@
 ## 八、工程落地映射与不可破坏基线
 
 - **主要前端改造落点（`web/src/`）**：
-  - `web/src/components/Sidebar.tsx` & `web/src/components/MobileTabs.tsx`：桌面 5 项主导航、移动端 4 个底栏入口、**`Hebi8` 导航项行尾单槽 `StatusMark`（未读蓝点与进页消点，移动端底栏同步）**、左下角已归档入口、项目组 `12px` 间距 + `1px` 分隔线 + 文件夹微标 + 会话 `8px` 内缩、行尾两步原地归档、方案 A 展收稳定性与条件状态穿透、左下直连图标。
+  - `web/src/components/Sidebar.tsx`, `PageHeader.tsx` & `web/src/components/MobileTabs.tsx`：桌面 5 项主导航、移动端一级页 4 个底栏入口（进入会话/项目/管道/归档/设置等二级栈式页或弹起软键盘时自动隐藏底栏并消除双重 `safe-area`，顶栏提供 `<` 返回、侧滑项目会话抽屉与单行按需展开会话信息）、Standalone PWA 清单与动态状态栏配色、**`Hebi8` 导航项行尾单槽 `StatusMark`（未读蓝点与进页消点，移动端底栏同步）**、左下角已归档入口、项目组 `12px` 间距 + `1px` 分隔线 + 文件夹微标 + 会话 `8px` 内缩、行尾两步原地归档、方案 A 展收稳定性与条件状态穿透、左下直连图标。
   - `web/src/pages/HomePage.tsx` & `web/src/pages/ArchivedPage.tsx`：总览顶栏留白 + **明确排除 Hebi8（`_pa`）仅显示项目与自由对话线程** + `9px` 圆角扁平左弧贴边（无光晕）；已归档搜索、项目与执行机器筛选、排序和扁平列表。
   - `web/src/pages/OnboardingPage.tsx` & `web/src/components/AgentList.tsx`：**去两步化单步隔离 `一键安装`**（配私有目录说明、安装中态、安装后未登录直达登录引导 + 重新检测、离线禁用态）与引导页本机实时延迟展示。
   - `web/src/components/MachinesPopover.tsx`：**全节点真实 RTT 分档展示（`<60ms` 绿 / `>=60ms` 琥珀 / 探测中 `在线` / 离线相对时间）**与本地托管核心极淡常驻提示。
-  - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：全站统一 `[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层 + 空态 `disabled` 发送键 + 分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
+  - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：桌面端统一 `[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层（移动端 `< 768px` 收敛为单行紧凑胶囊输入条 + 底部半屏运行与额度配置面板）+ 空态 `disabled` 发送键 + 分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
   - `web/src/session/SessionPage.tsx`, `RightCard.tsx`, `ChildSessionDrawer.tsx`, `Turn.tsx`, `Segments.tsx` and the IDE and folder controls preserve the clean session header, single-level tree, one process disclosure, permanent prose and directional communication rails.
   - `web/src/windows/ReviewOverlay.tsx` & `web/src/windows/CodeReviewPane.tsx`：统一/分栏 Diff + 高亮、`Checkpoint` 发送前撤销、`×` 关闭键、全宽行内批注卡片。
   - `web/src/pages/PAPage.tsx` & `web/src/components/Hebi8LineDrawer.tsx`：PA 暂不挂子会话、独立跨目录提示卡片、顶栏单一树形图标、底部按需快速汇总建议条、`HEAD` 置顶 Git-Tree。

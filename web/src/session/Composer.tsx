@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Check, ChevronDown, MessageSquare, Pencil, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, MessageSquare, Pencil, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import type {
   AgentModeOption,
   AgentProbe,
@@ -700,6 +700,9 @@ function ComposerView({
   actionSlot,
 }: ComposerViewProps) {
   const resting = useResting();
+  const qc = useQueryClient();
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [refreshingMobileQuota, setRefreshingMobileQuota] = useState(false);
   const [slashSelected, setSlashSelected] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashEnabled = !workerLabel;
@@ -714,11 +717,31 @@ function ComposerView({
     : [];
   const showSlash = slashEnabled && slashDismissed !== value && slashMatches.length > 0;
   const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;
+  const mobileQuota = useMemo(
+    () => resolveAgentQuota({ machines, machineId, adapter: effectiveAdapter, model: effectiveModel || activeProbe?.defaultModel || '' }),
+    [machines, machineId, effectiveAdapter, effectiveModel, activeProbe?.defaultModel],
+  );
   useEffect(() => {
     setSlashSelected((current) =>
       slashMatches.length === 0 ? 0 : Math.min(current, slashMatches.length - 1),
     );
   }, [slashMatches.length]);
+  useEffect(() => {
+    if (resting && mobileSheetOpen) {
+      setMobileSheetOpen(false);
+    }
+  }, [resting, mobileSheetOpen]);
+  useEffect(() => {
+    if (!mobileSheetOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
+        e.preventDefault();
+        setMobileSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileSheetOpen]);
   if (resting) {
     return (
       <div className={standalone ? 'composer-standalone-wrap is-resting' : 'cwrap is-resting'}>
@@ -756,6 +779,67 @@ function ComposerView({
   const agentDisplay = effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : '无可用 Agent';
   const modelDisplay = effectiveModel || activeProbe?.defaultModel || '默认模型';
   const effortDisplay = effectiveEffort ? effortLabel(effectiveEffort) : '默认';
+  const resolvedPermModeId = effectiveMode || activeProbe?.defaultMode || '';
+  const permIconKind = classifyPermissionMode(resolvedPermModeId);
+  const activePermOpt = effectiveMode ? modeChoices.find((o) => o.id === effectiveMode) : undefined;
+  const defaultPermLabel = defaultModeDisplayLabel(activeProbe, modeChoices);
+  const currentPermLabel = activePermOpt ? modeLabel(activePermOpt) : effectiveMode || defaultPermLabel;
+
+  const hasContext = !!contextUsage && contextUsage.size > 0;
+  const ctxPct = hasContext
+    ? Math.min(100, Math.max(0, Math.round((contextUsage.used / contextUsage.size) * 100)))
+    : null;
+  const ctxIsWarn = indicatorMode !== 'quota' && ctxPct !== null && ctxPct >= 80;
+  const hasMobileBadge = permIconKind === 'yolo' || refIds.length > 0 || ctxIsWarn;
+
+  const refreshMobileQuota = async () => {
+    if (!mobileQuota.machineId || !mobileQuota.machineOnline || !mobileQuota.canRefresh || refreshingMobileQuota) return;
+    setRefreshingMobileQuota(true);
+    try {
+      const cand = (mobileQuota.adapter || effectiveAdapter || '').trim();
+      const target = (SessionAdapterValues as readonly string[]).includes(cand) ? (cand as SessionAdapter) : undefined;
+      await api.refreshMachineQuotas(mobileQuota.machineId, target ? { adapter: target } : {});
+      void qc.invalidateQueries({ queryKey: ['bootstrap'] });
+      void qc.invalidateQueries({ queryKey: ['machines'] });
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setRefreshingMobileQuota(false);
+    }
+  };
+
+  const renderMobileQuotaBar = (title: string, win?: QuotaWindow) => {
+    if (!win) {
+      return (
+        <div className="tel-pop-row">
+          <div className="tel-pop-row-top">
+            <span>{title}</span>
+            <span className="tel-pop-val faint">
+              {!mobileQuota.machineOnline && mobileQuota.machineId ? '设备离线' : '暂未上报'}
+            </span>
+          </div>
+          <div className="tel-meter-bar">
+            <i style={{ width: '0%' }} />
+          </div>
+        </div>
+      );
+    }
+    const rem = Math.min(100, Math.max(0, Math.round(win.remainingPercent)));
+    const low = rem <= 20;
+    const resetText = formatQuotaResetTime(win.resetsAt);
+    return (
+      <div className="tel-pop-row">
+        <div className="tel-pop-row-top">
+          <span>{title}</span>
+          <span className={`tel-pop-val ${low ? 'is-warn' : ''}`}>剩 {rem}%</span>
+        </div>
+        <div className={`tel-meter-bar ${low ? 'is-warn' : 'is-accent'}`}>
+          <i style={{ width: `${rem}%` }} />
+        </div>
+        {resetText && <div className="tel-pop-reset">{resetText}</div>}
+      </div>
+    );
+  };
 
   const box = (
     <div className={`composer ${standalone ? 'is-standalone' : ''} ${editing ? 'editing' : ''} ${inDrawer ? 'in-drawer' : ''} ${compact ? 'is-compact' : ''}`}>
@@ -764,6 +848,29 @@ function ComposerView({
       {chipsRow}
 
       {showSlash && <SlashCommandMenu commands={slashMatches} selected={clampedSlashSelected} adapter={effectiveAdapter} onSelect={selectSlash} />}
+
+      {workerLabel ? (
+        <span className="composer-mobile-worker only-mobile">@{workerLabel}</span>
+      ) : (
+        <button
+          type="button"
+          className={`composer-mobile-tune only-mobile ${permIconKind === 'yolo' ? 'is-yolo' : ''} ${mobileSheetOpen ? 'open' : ''}`}
+          title={`${agentDisplay} · ${modelDisplay} · ${effortDisplay} · ${currentPermLabel}`}
+          aria-label="会话运行配置"
+          aria-haspopup="dialog"
+          aria-expanded={mobileSheetOpen}
+          onClick={() => setMobileSheetOpen(true)}
+        >
+          {permIconKind === 'yolo' ? (
+            <PermissionGlyph kind="yolo" size={15} />
+          ) : (
+            <SlidersHorizontal size={15} strokeWidth={1.75} />
+          )}
+          {hasMobileBadge && permIconKind !== 'yolo' && (
+            <span className={`composer-tune-dot ${ctxIsWarn ? 'is-warn' : ''}`} aria-hidden="true" />
+          )}
+        </button>
+      )}
 
       <textarea
         ref={textareaRef}
@@ -903,6 +1010,191 @@ function ComposerView({
           <span className="cfoot-send-slot">{actionSlot}</span>
         </div>
       </div>
+
+      {mobileSheetOpen &&
+        !workerLabel &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="mobile-sheet-scrim"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileSheetOpen(false);
+            }}
+          >
+            <div className="mobile-sheet" role="dialog" aria-modal="true" aria-label="会话运行配置">
+              <div className="mobile-sheet-grabber" aria-hidden="true" />
+              <div className="mobile-sheet-hd">
+                <span className="mobile-sheet-title">运行与上下文</span>
+                <button
+                  type="button"
+                  className="ib"
+                  aria-label="关闭会话配置"
+                  onClick={() => setMobileSheetOpen(false)}
+                >
+                  <X size={16} strokeWidth={1.8} />
+                </button>
+              </div>
+
+              <div className="mobile-sheet-body">
+                {!hideRef && (
+                  <div className="mobile-sheet-sec">
+                    <div className="mobile-sheet-row">
+                      <span className="mobile-sheet-lbl">上下文引用</span>
+                      <TaskRefButton
+                        selectedIds={refIds}
+                        onChange={onRefIdsChange}
+                        projects={projects}
+                        currentTaskId={currentTaskId}
+                        prominent
+                        placement="down"
+                        disabled={controlsDisabled}
+                      />
+                    </div>
+                    {refIds.length > 0 && (
+                      <TaskRefChips
+                        selectedIds={refIds}
+                        onRemove={(id) => onRefIdsChange(refIds.filter((x) => x !== id))}
+                        projects={projects}
+                      />
+                    )}
+                  </div>
+                )}
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-lbl">Agent</span>
+                  <div className="mobile-sheet-pills">
+                    {availableAdapters.length === 0 ? (
+                      <span className="faint" style={{ fontSize: 12 }}>无可用 Agent</span>
+                    ) : (
+                      availableAdapters.map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          disabled={controlsDisabled}
+                          className={`mobile-sheet-pill ${effectiveAdapter === a ? 'on' : ''}`}
+                          onClick={() => onAdapterChange(a)}
+                        >
+                          {ADAPTER_LABELS[a] ?? a}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <label className="mobile-sheet-sec">
+                  <span className="mobile-sheet-lbl">模型</span>
+                  <select
+                    className="field mobile-sheet-select"
+                    value={effectiveModel}
+                    disabled={controlsDisabled}
+                    onChange={(e) => onModelChange(e.target.value)}
+                  >
+                    <option value="">
+                      {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
+                    </option>
+                    {modelChoices.map((mc) => (
+                      <option key={mc} value={mc}>
+                        {mc}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {effortChoices.length > 0 && (
+                  <div className="mobile-sheet-sec">
+                    <span className="mobile-sheet-lbl">思考强度</span>
+                    <div className="mobile-sheet-pills">
+                      <button
+                        type="button"
+                        disabled={controlsDisabled}
+                        className={`mobile-sheet-pill ${!effectiveEffort ? 'on' : ''}`}
+                        onClick={() => onEffortChange('')}
+                      >
+                        默认
+                      </button>
+                      {effortChoices.map((eff) => (
+                        <button
+                          key={eff}
+                          type="button"
+                          disabled={controlsDisabled}
+                          className={`mobile-sheet-pill ${effectiveEffort === eff ? 'on' : ''}`}
+                          onClick={() => onEffortChange(eff)}
+                        >
+                          {effortLabel(eff)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="mobile-sheet-sec">
+                  <span className="mobile-sheet-lbl">权限模式</span>
+                  <div className="mobile-sheet-pills">
+                    <button
+                      type="button"
+                      disabled={controlsDisabled}
+                      className={`mobile-sheet-pill ${!effectiveMode ? 'on' : ''} ${classifyPermissionMode(activeProbe?.defaultMode) === 'yolo' ? 'is-yolo' : ''}`}
+                      onClick={() => onModeChange('')}
+                    >
+                      <PermissionGlyph kind={classifyPermissionMode(activeProbe?.defaultMode)} size={13} />
+                      <span>{defaultPermLabel}</span>
+                    </button>
+                    {modeChoices.map((opt) => {
+                      const k = classifyPermissionMode(opt.id);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={controlsDisabled}
+                          className={`mobile-sheet-pill ${effectiveMode === opt.id ? 'on' : ''} ${k === 'yolo' ? 'is-yolo' : ''}`}
+                          onClick={() => onModeChange(opt.id)}
+                        >
+                          <PermissionGlyph kind={k} size={13} />
+                          <span>{modeLabel(opt)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {!editing && (
+                  <div className="mobile-sheet-sec mobile-sheet-telemetry">
+                    <div className="tel-pop-hd">
+                      <span>当前对话上下文</span>
+                      <span className={`tel-pop-val ${ctxIsWarn ? 'is-warn' : ''}`}>
+                        {indicatorMode === 'quota'
+                          ? '0 / — · 新会话'
+                          : hasContext && ctxPct !== null
+                            ? `${formatTokenCount(contextUsage!.used)} / ${formatTokenCount(contextUsage!.size)} (${ctxPct}%)`
+                            : '暂无上下文数据'}
+                      </span>
+                    </div>
+                    <div className={`tel-meter-bar ${ctxIsWarn ? 'is-warn' : hasContext && indicatorMode !== 'quota' ? 'is-accent' : ''}`}>
+                      <i style={{ width: `${indicatorMode !== 'quota' && ctxPct !== null ? ctxPct : 0}%` }} />
+                    </div>
+                    <div className="tel-pop-hd" style={{ marginTop: 8 }}>
+                      <span>Agent 额度 ({agentDisplay})</span>
+                      {mobileQuota.machineId && (
+                        <button
+                          type="button"
+                          className="tel-refresh-btn"
+                          disabled={!mobileQuota.machineOnline || !mobileQuota.canRefresh || refreshingMobileQuota}
+                          aria-label="刷新 Agent 额度"
+                          onClick={() => void refreshMobileQuota()}
+                        >
+                          <RefreshCw size={12} strokeWidth={1.8} className={refreshingMobileQuota ? 'spin-ico' : ''} />
+                        </button>
+                      )}
+                    </div>
+                    {renderMobileQuotaBar('5 小时额度', mobileQuota.win5h)}
+                    {renderMobileQuotaBar('7 天额度', mobileQuota.win7d)}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 

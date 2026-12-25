@@ -799,7 +799,7 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
   if (!project) {
     return (
       <main className="main">
-        <PageHeader>
+        <PageHeader mobileBack={{ label: '返回总览', onClick: () => navigate(paths.home()) }}>
           <span className="ttl">项目</span>
         </PageHeader>
         <div className="empty">项目不存在或已归档</div>
@@ -813,7 +813,7 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
 
   return (
     <main className="main">
-      <PageHeader>
+      <PageHeader mobileBack={{ label: '返回总览', onClick: () => navigate(paths.home()) }}>
         <div className="crumb">
           <span className="c0">项目</span>
           <span className="sep">/</span>

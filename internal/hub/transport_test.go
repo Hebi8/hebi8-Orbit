@@ -38,11 +38,12 @@ func newTransportHub(t *testing.T) *Server {
 		},
 		Store: st,
 		WebFS: fstest.MapFS{
-			"index.html":          {Data: []byte("<html>orbit</html>")},
-			"sw.js":               {Data: []byte("self.addEventListener('fetch', () => {});")},
-			"assets/app-hash.js":  {Data: []byte("const orbit = true;")},
-			"assets/app-hash.css": {Data: []byte("body { margin: 0 }")},
-			"assets/app-hash.svg": {Data: []byte("<svg/>")},
+			"index.html":           {Data: []byte("<html>orbit</html>")},
+			"sw.js":                {Data: []byte("self.addEventListener('fetch', () => {});")},
+			"manifest.webmanifest": {Data: []byte(`{"name":"hebi8/orbit","display":"standalone"}`)},
+			"assets/app-hash.js":   {Data: []byte("const orbit = true;")},
+			"assets/app-hash.css":  {Data: []byte("body { margin: 0 }")},
+			"assets/app-hash.svg":  {Data: []byte("<svg/>")},
 		},
 	})
 	if err != nil {
@@ -153,6 +154,12 @@ func TestSPAShellRevalidation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("/manifest.webmanifest", func(t *testing.T) {
+		w := transportRequest(s, "GET", "/manifest.webmanifest", "")
+		if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "application/manifest+json") {
+			t.Fatalf("unexpected manifest response: %d %v", w.Code, w.Header())
+		}
+	})
 }
 
 func TestGzipPassThroughAndFlush(t *testing.T) {

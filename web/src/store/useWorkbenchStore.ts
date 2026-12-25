@@ -123,6 +123,12 @@ export function parseOrbitLocale(raw: string | null | undefined): OrbitLocale {
 
 export function applyThemeToDocument(mode: ThemeMode) {
   document.documentElement.setAttribute('data-mode', mode);
+  if (typeof document !== 'undefined') {
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', mode === 'light' ? '#f5f7fa' : '#10141c');
+    }
+  }
 }
 
 export function applyLocaleToDocument(locale: OrbitLocale) {
@@ -157,6 +163,7 @@ interface WorkbenchState {
   rightCardOpen: boolean;
   boardOpen: boolean;
   mobileDockOpen: boolean;
+  mobileNavOpen: boolean;
   cmdkOpen: boolean;
   machinesOpen: boolean;
   review: ReviewState | null;
@@ -196,6 +203,7 @@ interface WorkbenchState {
   setRightCardOpen: (open: boolean) => void;
   setBoardOpen: (open: boolean) => void;
   setMobileDockOpen: (open: boolean) => void;
+  setMobileNavOpen: (open: boolean) => void;
   setCmdkOpen: (open: boolean) => void;
   setMachinesOpen: (open: boolean) => void;
   openReview: (tab: ReviewTab, taskId: string, deliveryId: string, artifactId?: string) => void;
@@ -274,6 +282,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   rightCardOpen: readLS('orbit.rightCard', '1') !== '0',
   boardOpen: false,
   mobileDockOpen: false,
+  mobileNavOpen: false,
   cmdkOpen: false,
   machinesOpen: false,
   review: null,
@@ -344,12 +353,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ rightCardOpen: open });
   },
   setBoardOpen: (open) => set({ boardOpen: open }),
-  setMobileDockOpen: (open) => set({ mobileDockOpen: open }),
+  setMobileDockOpen: (open) => set({ mobileDockOpen: open, ...(open ? { mobileNavOpen: false } : {}) }),
+  setMobileNavOpen: (open) => set({ mobileNavOpen: open, ...(open ? { mobileDockOpen: false } : {}) }),
   setCmdkOpen: (open) => {
     if (open && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('orbit:dismiss-popovers'));
     }
-    set({ cmdkOpen: open, machinesOpen: false });
+    set({ cmdkOpen: open, machinesOpen: false, ...(open ? { mobileNavOpen: false } : {}) });
   },
   setMachinesOpen: (open) => set({ machinesOpen: open }),
   openReview: (tab, taskId, deliveryId, artifactId) =>
@@ -357,9 +367,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       review: { taskId, deliveryId, tab, artifactId },
       cmdkOpen: false,
       machinesOpen: false,
+      mobileNavOpen: false,
     }),
   closeReview: () => set({ review: null, reviewSessionHidden: false }),
-  openFilePreview: (filePreview) => set({ filePreview, cmdkOpen: false, machinesOpen: false }),
+  openFilePreview: (filePreview) => set({ filePreview, cmdkOpen: false, machinesOpen: false, mobileNavOpen: false }),
   closeFilePreview: () => set({ filePreview: null }),
   setReviewTab: (tab, artifactId) =>
     set((s) => (s.review ? { review: { ...s.review, tab, artifactId } } : s)),

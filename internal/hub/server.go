@@ -1543,6 +1543,8 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		if stat, err := fs.Stat(s.webFS, reqPath); err == nil && !stat.IsDir() {
 			if strings.HasPrefix(reqPath, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if strings.HasSuffix(reqPath, ".webmanifest") {
+				w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 			}
 			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
 			return

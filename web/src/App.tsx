@@ -179,6 +179,8 @@ function useGlobalKeys() {
         s.setMobileDockOpen(false);
       } else if (s.mobileDockOpen) {
         s.setMobileDockOpen(false);
+      } else if (s.mobileNavOpen) {
+        s.setMobileNavOpen(false);
       } else {
         return;
       }
@@ -424,11 +426,45 @@ function JoinHintScreen({ code, scope }: { code: string; scope?: string }) {
   );
 }
 
+function useMobileKeyboardState() {
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    let maxHeight = Math.max(window.innerHeight, vv.height);
+    const update = () => {
+      if (window.innerWidth > 767) {
+        document.documentElement.removeAttribute('data-mobile-kb');
+        maxHeight = Math.max(window.innerHeight, vv.height);
+        return;
+      }
+      if (vv.height > maxHeight) maxHeight = vv.height;
+      const baseline = Math.max(window.innerHeight, maxHeight);
+      const kbOpen = baseline - vv.height > 110;
+      document.documentElement.toggleAttribute('data-mobile-kb', kbOpen);
+    };
+    const onOrientation = () => {
+      maxHeight = 0;
+      update();
+    };
+    vv.addEventListener('resize', update);
+    window.addEventListener('orientationchange', onOrientation);
+    update();
+    return () => {
+      vv.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', onOrientation);
+      document.documentElement.removeAttribute('data-mobile-kb');
+    };
+  }, []);
+}
+
 export function App() {
   const qc = useQueryClient();
   const theme = useWorkbenchStore((s) => s.theme);
   const orbitLocale = useWorkbenchStore((s) => s.orbitLocale);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
+  const mobileNavOpen = useWorkbenchStore((s) => s.mobileNavOpen);
+  const setMobileNavOpen = useWorkbenchStore((s) => s.setMobileNavOpen);
   const cmdkOpen = useWorkbenchStore((s) => s.cmdkOpen);
   const machinesOpen = useWorkbenchStore((s) => s.machinesOpen);
   const reviewOpen = useWorkbenchStore((s) => s.review !== null);
@@ -462,12 +498,18 @@ export function App() {
   useDesktopDownloads();
   useCoordinatedDesktopUpdate();
   useGlobalKeys();
+  useMobileKeyboardState();
 
   useCurfew();
   useHubLatency(!!confirmedBoot);
 
   useEffect(() => applyThemeToDocument(theme), [theme]);
   useEffect(() => applyLocaleToDocument(orbitLocale), [orbitLocale]);
+  useEffect(() => {
+    const closeNav = () => setMobileNavOpen(false);
+    window.addEventListener('hashchange', closeNav);
+    return () => window.removeEventListener('hashchange', closeNav);
+  }, [setMobileNavOpen]);
 
   const boot = bootQ.data;
   const storedLocalMachineId = useWorkbenchStore((s) => s.localMachineId);
@@ -664,10 +706,30 @@ export function App() {
   const migratedTargetUrl = showMigrationBanner
     ? `${hubMigration.newHubUrl.replace(/\/+$/, '')}/${window.location.hash || '#/'}`
     : '';
+  const mainHebi8Id = cachedHebi8Task?.taskId || boot.hebi8MainTaskId;
+  const isHistoricalPAThread =
+    route.name === 'pa' && !!route.threadId && !!mainHebi8Id && route.threadId !== mainHebi8Id;
+  const isMobileSubpage =
+    route.name === 'session' ||
+    route.name === 'project' ||
+    route.name === 'projects' ||
+    route.name === 'pipelines' ||
+    route.name === 'archived' ||
+    route.name === 'settings' ||
+    isHistoricalPAThread;
 
   return (
     <WorkspaceReady.Provider value={!!confirmedBoot}>
-      <div className={`app ${collapsed ? 'side-collapsed' : ''}`}>
+      <div
+        className={`app ${collapsed ? 'side-collapsed' : ''} ${isMobileSubpage ? 'is-mobile-subpage' : ''} ${mobileNavOpen ? 'mobile-nav-open' : ''}`}
+      >
+        {mobileNavOpen && (
+          <div
+            className="mobile-nav-scrim only-mobile"
+            aria-hidden="true"
+            onClick={() => setMobileNavOpen(false)}
+          />
+        )}
         <Sidebar boot={boot} route={route} onAddProject={() => setAddProjectOpen(true)} />
         <div className="app-stage">
           <TrymentClock />

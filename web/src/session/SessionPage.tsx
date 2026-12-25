@@ -755,12 +755,24 @@ export function SessionPage({
     </>
   );
 
+  const mobileBackTarget = parentTaskId ? parentReturnHash : isPA ? paths.hebi8() : paths.home();
+  const mobileBackLabel = parentTaskId ? `返回父会话：${parentTitle}` : isPA ? '返回 Hebi8' : '返回总览';
+
   return (
     <main className="main">
       <PageHeader
         breadcrumb={headerBreadcrumb}
         titleTrail={titleTrail}
         subtitle={headerSubtitle}
+        hideMobileNav={!!effectiveWorker}
+        mobileBack={
+          effectiveWorker
+            ? undefined
+            : {
+                label: mobileBackLabel,
+                onClick: () => navigate(mobileBackTarget),
+              }
+        }
         right={
           <>
             {!effectiveWorker && project && !isVirtual && (
