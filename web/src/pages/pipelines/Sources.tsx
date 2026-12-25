@@ -104,7 +104,7 @@ function FeedRow({ source, open, onToggle, saved }: {
 
 export function githubPollMessage(r: GitHubPollResult) {
   if (r.error) return '检查失败 · ' + r.error;
-  if (r.not_modified || r.status_code === 304) return '304 · 内容未变化（0 配额）';
+  if (r.not_modified) return '304 · 内容未变化（0 配额）';
   if (r.baselined && r.emitted_events === 0) return '基线已建立 · 后续新动态将触发事件';
   return `检查完成 · 新增 ${r.emitted_events} 条事件`;
 }

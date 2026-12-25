@@ -268,6 +268,11 @@ func (s *Store) UpsertGitHubSourceWithEvent(ctx context.Context, p UpsertGitHubS
 			}
 		}
 
+		updatedAt := now
+		if hasExisting && updatedAt <= existing.UpdatedAt {
+			updatedAt = existing.UpdatedAt + 1
+		}
+
 		var scanErr error
 		out, scanErr = scanGitHubSourceRow(tx.QueryRowContext(ctx, `
 			INSERT INTO github_sources (`+githubSourceColumns+`)
@@ -295,7 +300,7 @@ func (s *Store) UpsertGitHubSourceWithEvent(ctx context.Context, p UpsertGitHubS
 			sourceID, repo, string(eventsBytes), strings.TrimSpace(p.BranchFilter), strings.TrimSpace(p.WorkflowFilter),
 			mode, topicID, targetMB, strings.TrimSpace(p.FactTemplate), metaJSON,
 			pollSec, enabled, etagsJSON, cursorsJSON,
-			consecutiveFailures, lastError, lastPolledAt, nextPollAt, now, now))
+			consecutiveFailures, lastError, lastPolledAt, nextPollAt, now, updatedAt))
 		if scanErr != nil {
 			return scanErr
 		}
@@ -378,21 +383,48 @@ func (s *Store) ListDueGitHubSources(ctx context.Context, nowMs int64) ([]GitHub
 	return out, err
 }
 
-// UpdateGitHubSourcePollState persists updated ETags, cursors, error state, and poll timestamps.
+// GitHubSourceConfigMatches reports whether two github_sources snapshots share the same
+// polling configuration (repo, events, filters, delivery mode/targets, and enabled state).
+func GitHubSourceConfigMatches(a, b GitHubSourceRecord) bool {
+	if !strings.EqualFold(strings.TrimSpace(a.Repo), strings.TrimSpace(b.Repo)) ||
+		!slices.Equal(a.Events, b.Events) ||
+		a.BranchFilter != b.BranchFilter ||
+		a.WorkflowFilter != b.WorkflowFilter ||
+		a.Mode != b.Mode ||
+		a.TopicID != b.TopicID ||
+		a.TargetMailbox != b.TargetMailbox ||
+		a.FactTemplate != b.FactTemplate ||
+		a.PollIntervalSec != b.PollIntervalSec ||
+		a.Enabled != b.Enabled {
+		return false
+	}
+	am, _ := json.Marshal(a.Meta)
+	bm, _ := json.Marshal(b.Meta)
+	return string(am) == string(bm)
+}
+
+// UpdateGitHubSourcePollState persists updated ETags, cursors, error state, and poll timestamps
+// ONLY when the row still matches expectedUpdatedAt and expectedRepo. If the source was edited
+// or deleted while the poll was in flight, the stale write is dropped without mutating the row,
+// returning applied=false alongside the latest row (if still present).
 // Emits bus.state_changed when the source crosses the consecutive failure alert threshold (>= 3) or recovers.
 func (s *Store) UpdateGitHubSourcePollState(
 	ctx context.Context,
 	sourceID string,
+	expectedUpdatedAt int64,
+	expectedRepo string,
 	etags map[string]string,
 	cursors map[string]string,
 	consecutiveFailures int,
 	lastError string,
 	lastPolledAt int64,
 	nextPollAt int64,
-) (GitHubSourceRecord, *protocol.EventRecord, error) {
+) (GitHubSourceRecord, *protocol.EventRecord, bool, error) {
 	var out GitHubSourceRecord
 	var evPtr *protocol.EventRecord
+	var applied bool
 	sourceID = strings.TrimSpace(sourceID)
+	expectedRepo = strings.TrimSpace(expectedRepo)
 	if etags == nil {
 		etags = map[string]string{}
 	}
@@ -401,20 +433,30 @@ func (s *Store) UpdateGitHubSourcePollState(
 	}
 	etagsBytes, err := json.Marshal(etags)
 	if err != nil {
-		return out, nil, err
+		return out, nil, false, err
 	}
 	cursorsBytes, err := json.Marshal(cursors)
 	if err != nil {
-		return out, nil, err
+		return out, nil, false, err
 	}
 	now := time.Now().UnixMilli()
+	nextUpdatedAt := now
+	if nextUpdatedAt <= expectedUpdatedAt {
+		nextUpdatedAt = expectedUpdatedAt + 1
+	}
 	err = s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		var prevFailures int
-		if err := tx.QueryRowContext(ctx, `SELECT consecutive_failures FROM github_sources WHERE source_id = ?`, sourceID).Scan(&prevFailures); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: github source %q", ErrNotFound, sourceID)
-			}
+		current, err := scanGitHubSourceRow(tx.QueryRowContext(ctx,
+			"SELECT "+githubSourceColumns+" FROM github_sources WHERE source_id = ?", sourceID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: github source %q", ErrNotFound, sourceID)
+		}
+		if err != nil {
 			return err
+		}
+		if current.UpdatedAt != expectedUpdatedAt || !strings.EqualFold(strings.TrimSpace(current.Repo), expectedRepo) {
+			out = current
+			applied = false
+			return nil
 		}
 		rec, err := scanGitHubSourceRow(tx.QueryRowContext(ctx, `
 			UPDATE github_sources
@@ -425,15 +467,21 @@ func (s *Store) UpdateGitHubSourcePollState(
 			    last_polled_at = ?,
 			    next_poll_at = ?,
 			    updated_at = ?
-			WHERE source_id = ?
+			WHERE source_id = ? AND updated_at = ? AND lower(repo) = lower(?)
 			RETURNING `+githubSourceColumns,
 			string(etagsBytes), string(cursorsBytes), consecutiveFailures, strings.TrimSpace(lastError),
-			lastPolledAt, nextPollAt, now, sourceID))
+			lastPolledAt, nextPollAt, nextUpdatedAt, sourceID, expectedUpdatedAt, expectedRepo))
+		if errors.Is(err, sql.ErrNoRows) {
+			out = current
+			applied = false
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		out = rec
-		if (prevFailures < 3 && consecutiveFailures >= 3) || (prevFailures >= 3 && consecutiveFailures < 3) {
+		applied = true
+		if (current.ConsecutiveFailures < 3 && consecutiveFailures >= 3) || (current.ConsecutiveFailures >= 3 && consecutiveFailures < 3) {
 			ev, evErr := insertBusStateChangedTx(ctx, tx, "github", "poll_health_changed", map[string]any{
 				"sourceId":            sourceID,
 				"consecutiveFailures": consecutiveFailures,
@@ -445,7 +493,7 @@ func (s *Store) UpdateGitHubSourcePollState(
 		}
 		return nil
 	})
-	return out, evPtr, err
+	return out, evPtr, applied, err
 }
 
 // DeleteGitHubSourceWithEvent deletes a github_sources row and emits bus.state_changed.

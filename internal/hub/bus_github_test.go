@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -305,6 +307,7 @@ func TestGitHubETagPollerBaseline304NewRunWakeAndWorkerAuthGate(t *testing.T) {
 	mu.Lock()
 	if len(ingested) != 1 ||
 		ingested[0].TopicID != "github:example-org/orbit-app" ||
+		ingested[0].TopicKind != "custom" ||
 		ingested[0].Title != "[example-org/orbit-app] Core CI · failure" ||
 		ingested[0].Severity != "urgent" ||
 		ingested[0].SuppressWake {
@@ -378,4 +381,354 @@ func TestGitHubETagPollerBaseline304NewRunWakeAndWorkerAuthGate(t *testing.T) {
 		t.Fatalf("expected 0 github sources after delete, got %d", len(listed.Sources))
 	}
 	_ = io.Discard
+}
+
+func TestGitHubETagPollerRealBusdInboxIngestAndRerunAttempt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	busBin := BuildSharedBusdBinaryForTest(t)
+
+	tmp, err := os.MkdirTemp("", "h8oghbus*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "d")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.MkdirAll(dataDir, 0o755)
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := protocol.DefaultHubConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.DataDir = dataDir
+	cfg.ConfigDir = cfgDir
+	cfg.DevOpen = false
+	cfg.DevToken = "test"
+
+	srv, err := NewServer(ctx, ServerOptions{
+		HubConfig: cfg,
+		Store:     st,
+		BusBin:    busBin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.bus.Start(ctx); err != nil {
+		t.Fatalf("start real busd: %v", err)
+	}
+	t.Cleanup(srv.bus.Stop)
+
+	var phase atomic.Int32
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example-org/orbit-app/actions/runs":
+			switch phase.Load() {
+			case 0: // Baseline: run 5001 attempt 1 failed.
+				w.Header().Set("ETag", `"wf-v1"`)
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":5001,"name":"Core CI","run_number":42,"run_attempt":1,"head_branch":"master","status":"completed","conclusion":"failure","html_url":"https://github.com/example-org/orbit-app/actions/runs/5001"}
+				]}`)
+			case 1: // Re-run of SAME run id 5001 with run_attempt=2 succeeded -> MUST emit 1 event!
+				w.Header().Set("ETag", `"wf-v2"`)
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":5001,"name":"Core CI","run_number":42,"run_attempt":2,"head_branch":"master","status":"completed","conclusion":"success","html_url":"https://github.com/example-org/orbit-app/actions/runs/5001/attempts/2"}
+				]}`)
+			default: // Same attempt 2 returned again on 200 -> MUST emit 0 events.
+				w.Header().Set("ETag", `"wf-v3"`)
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":5001,"name":"Core CI","run_number":42,"run_attempt":2,"head_branch":"master","status":"completed","conclusion":"success","html_url":"https://github.com/example-org/orbit-app/actions/runs/5001/attempts/2"}
+				]}`)
+			}
+		case "/repos/example-org/orbit-app/releases":
+			if phase.Load() == 0 {
+				w.Header().Set("ETag", `"rel-v1"`)
+				fmt.Fprint(w, `[]`)
+				return
+			}
+			// Mixed 200 (actions) + 304 (releases) on phase 1!
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghAPI.Close)
+
+	srv.githubAPIBaseURL = ghAPI.URL
+	srv.githubHTTPClient = ghAPI.Client()
+	srv.githubTokenResolver = func(context.Context) string { return "" }
+
+	// Create GitHub inbox source monitoring both workflow_runs and releases.
+	callBusAdmin(t, srv, http.MethodPost, "github", `{
+		"source_id": "real-busd-ci",
+		"repo": "example-org/orbit-app",
+		"events": ["workflow_runs", "releases"],
+		"mode": "inbox",
+		"poll_interval_sec": 30,
+		"enabled": true
+	}`, http.StatusOK, nil)
+
+	// Poll 1: baseline establishes cursors with 0 events.
+	var p1 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, srv, http.MethodPost, "github", `{"action":"poll_now","source_id":"real-busd-ci"}`, http.StatusOK, &p1)
+	if len(p1.Results) != 1 || p1.Results[0].Error != "" || !p1.Results[0].Baselined || p1.Results[0].EmittedEvents != 0 {
+		t.Fatalf("unexpected baseline result: %+v", p1.Results)
+	}
+
+	// Poll 2: Actions re-run (run_attempt=2) returns 200 while Releases returns 304.
+	// Real busd MUST accept topic_kind="custom", and poll result MUST report not_modified=false, status_code=200, emitted_events=1.
+	phase.Store(1)
+	var p2 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, srv, http.MethodPost, "github", `{"action":"poll_now","source_id":"real-busd-ci"}`, http.StatusOK, &p2)
+	if len(p2.Results) != 1 ||
+		p2.Results[0].Error != "" ||
+		p2.Results[0].NotModified ||
+		p2.Results[0].StatusCode != http.StatusOK ||
+		p2.Results[0].EmittedEvents != 1 {
+		t.Fatalf("expected clean mixed 200/304 re-run ingest into real busd, got %+v", p2.Results)
+	}
+
+	// Verify real busd stored the event in backplane recentFeedItems.
+	var bp protocol.BusBackplaneResponse
+	callBusAdmin(t, srv, http.MethodGet, "backplane?feedLimit=10", "", http.StatusOK, &bp)
+	found := false
+	for _, it := range bp.RecentFeedItems {
+		if it.TopicID == "github:example-org/orbit-app" &&
+			it.Title == "[example-org/orbit-app] Core CI · success" &&
+			strings.Contains(it.DedupKey, ":5001:a2:success") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected re-run event in real busd recentFeedItems, got %+v", bp.RecentFeedItems)
+	}
+
+	// Poll 3: Same attempt 2 repeated on 200 -> 0 duplicate events.
+	phase.Store(2)
+	var p3 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, srv, http.MethodPost, "github", `{"action":"poll_now","source_id":"real-busd-ci"}`, http.StatusOK, &p3)
+	if len(p3.Results) != 1 || p3.Results[0].Error != "" || p3.Results[0].EmittedEvents != 0 {
+		t.Fatalf("expected 0 events when attempt 2 repeats, got %+v", p3.Results)
+	}
+}
+
+func TestGitHubETagPollerMultiEndpointRollbackAndConcurrentEditSafety(t *testing.T) {
+	t.Parallel()
+	s := newTransportHub(t)
+
+	// --- Part A: Multi-endpoint partial failure MUST NOT advance earlier endpoint ETag/cursor ---
+	var partAPhase atomic.Int32
+	var wfSeenETag atomic.Value
+	wfSeenETag.Store("")
+
+	// --- Part B: Concurrent source edit during in-flight HTTP poll MUST NOT overwrite new repo cursors ---
+	oldPollStarted := make(chan struct{}, 1)
+	releaseOldPoll := make(chan struct{})
+	var newRepoHits atomic.Int32
+
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example-org/multi/actions/runs":
+			wfSeenETag.Store(r.Header.Get("If-None-Match"))
+			switch partAPhase.Load() {
+			case 0:
+				w.Header().Set("ETag", `"wf-base"`)
+				fmt.Fprint(w, `{"workflow_runs":[{"id":200,"name":"CI","run_attempt":1,"status":"completed","conclusion":"success"}]}`)
+			default:
+				if r.Header.Get("If-None-Match") == `"wf-new"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("ETag", `"wf-new"`)
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":201,"name":"CI","run_attempt":1,"status":"completed","conclusion":"failure"},
+					{"id":200,"name":"CI","run_attempt":1,"status":"completed","conclusion":"success"}
+				]}`)
+			}
+		case "/repos/example-org/multi/releases":
+			switch partAPhase.Load() {
+			case 0:
+				w.Header().Set("ETag", `"rel-base"`)
+				fmt.Fprint(w, `[]`)
+			case 1:
+				http.Error(w, "releases temporarily down", http.StatusServiceUnavailable)
+			default:
+				w.WriteHeader(http.StatusNotModified)
+			}
+
+		case "/repos/example-org/repo-old/actions/runs":
+			if r.Header.Get("If-None-Match") == "" {
+				w.Header().Set("ETag", `"old-v1"`)
+				fmt.Fprint(w, `{"workflow_runs":[{"id":900,"name":"Old CI","run_attempt":1,"status":"completed","conclusion":"success"}]}`)
+				return
+			}
+			// Second poll blocks until the test concurrently switches the source to repo-new.
+			select {
+			case oldPollStarted <- struct{}{}:
+			default:
+			}
+			<-releaseOldPoll
+			w.Header().Set("ETag", `"old-v2"`)
+			fmt.Fprint(w, `{"workflow_runs":[
+				{"id":901,"name":"Old CI","run_attempt":1,"status":"completed","conclusion":"failure"},
+				{"id":900,"name":"Old CI","run_attempt":1,"status":"completed","conclusion":"success"}
+			]}`)
+
+		case "/repos/example-org/repo-new/actions/runs":
+			newRepoHits.Add(1)
+			w.Header().Set("ETag", `"new-v1"`)
+			fmt.Fprint(w, `{"workflow_runs":[
+				{"id":777,"name":"New CI","run_attempt":1,"status":"completed","conclusion":"success"}
+			]}`)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghAPI.Close)
+
+	s.githubAPIBaseURL = ghAPI.URL
+	s.githubHTTPClient = ghAPI.Client()
+	s.githubTokenResolver = func(context.Context) string { return "" }
+
+	var mu sync.Mutex
+	var ingested []busIngestEventRequest
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/events/ingest":
+			var req busIngestEventRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			ingested = append(ingested, req)
+			mu.Unlock()
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	// Part A: Create multi-endpoint source, baseline, fail on releases, then recover.
+	callBusAdmin(t, s, http.MethodPost, "github", `{
+		"source_id": "multi-src",
+		"repo": "example-org/multi",
+		"events": ["workflow_runs", "releases"],
+		"mode": "inbox",
+		"poll_interval_sec": 30,
+		"enabled": true
+	}`, http.StatusOK, nil)
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"multi-src"}`, http.StatusOK, nil)
+
+	partAPhase.Store(1)
+	var failResp struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"multi-src"}`, http.StatusOK, &failResp)
+	if len(failResp.Results) != 1 || failResp.Results[0].Error == "" || failResp.Results[0].EmittedEvents != 0 {
+		t.Fatalf("expected releases 503 failure with 0 emitted events, got %+v", failResp.Results)
+	}
+	afterFail, err := s.store.GetGitHubSource(t.Context(), "multi-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFail.ETags["workflow_runs"] != `"wf-base"` {
+		t.Fatalf("multi-endpoint failure MUST preserve original workflow_runs ETag \"wf-base\", got %q", afterFail.ETags["workflow_runs"])
+	}
+	if strings.Contains(afterFail.Cursors["workflow_runs"], "201") {
+		t.Fatalf("multi-endpoint failure MUST NOT advance workflow_runs cursor with undelivered run 201: %s", afterFail.Cursors["workflow_runs"])
+	}
+
+	// Releases recovers -> next poll MUST re-fetch workflow_runs with old ETag and deliver run 201!
+	partAPhase.Store(2)
+	var recoverResp struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"multi-src"}`, http.StatusOK, &recoverResp)
+	if wfSeenETag.Load() != `"wf-base"` {
+		t.Fatalf("expected recovery poll to send original ETag \"wf-base\", got %q", wfSeenETag.Load())
+	}
+	if len(recoverResp.Results) != 1 || recoverResp.Results[0].Error != "" || recoverResp.Results[0].EmittedEvents != 1 || recoverResp.Results[0].NotModified || recoverResp.Results[0].StatusCode != http.StatusOK {
+		t.Fatalf("expected recovery poll to deliver run 201, got %+v", recoverResp.Results)
+	}
+
+	// Part B: Create repo-old source, baseline it, start poll 2 in background, edit repo to repo-new while in-flight.
+	callBusAdmin(t, s, http.MethodPost, "github", `{
+		"source_id": "switch-src",
+		"repo": "example-org/repo-old",
+		"events": ["workflow_runs"],
+		"mode": "inbox",
+		"poll_interval_sec": 30,
+		"enabled": true
+	}`, http.StatusOK, nil)
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"switch-src"}`, http.StatusOK, nil)
+
+	mu.Lock()
+	ingestedBeforeSwitch := len(ingested)
+	mu.Unlock()
+
+	pollDone := make(chan GitHubPollResult, 1)
+	go func() {
+		srcSnap, _ := s.store.GetGitHubSource(t.Context(), "switch-src")
+		res, _ := s.pollOneGitHubSource(t.Context(), srcSnap)
+		pollDone <- res
+	}()
+
+	select {
+	case <-oldPollStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for repo-old poll to enter HTTP handler")
+	}
+
+	// Concurrently edit the same source_id to switch repo -> example-org/repo-new!
+	callBusAdmin(t, s, http.MethodPost, "github", `{
+		"source_id": "switch-src",
+		"repo": "example-org/repo-new",
+		"events": ["workflow_runs"],
+		"mode": "inbox",
+		"poll_interval_sec": 30,
+		"enabled": true
+	}`, http.StatusOK, nil)
+
+	close(releaseOldPoll)
+	staleRes := <-pollDone
+	if staleRes.EmittedEvents != 0 {
+		t.Fatalf("stale in-flight poll must discard events after concurrent repo switch, got %+v", staleRes)
+	}
+
+	mu.Lock()
+	if len(ingested) != ingestedBeforeSwitch {
+		mu.Unlock()
+		t.Fatalf("stale in-flight poll must NOT deliver events from repo-old, got %+v", ingested[ingestedBeforeSwitch:])
+	}
+	mu.Unlock()
+
+	afterSwitch, err := s.store.GetGitHubSource(t.Context(), "switch-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSwitch.Repo != "example-org/repo-new" || len(afterSwitch.ETags) != 0 || len(afterSwitch.Cursors) != 0 || afterSwitch.LastPolledAt != 0 {
+		t.Fatalf("stale poll corrupted switched repo state: %+v", afterSwitch)
+	}
+
+	// Next poll on repo-new MUST establish a fresh baseline with 0 historical flooding!
+	var newBase struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"switch-src"}`, http.StatusOK, &newBase)
+	if len(newBase.Results) != 1 || !newBase.Results[0].Baselined || newBase.Results[0].EmittedEvents != 0 || newRepoHits.Load() != 1 {
+		t.Fatalf("expected clean first baseline on repo-new with 0 events, got %+v hits=%d", newBase.Results, newRepoHits.Load())
+	}
 }

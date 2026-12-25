@@ -59,6 +59,13 @@ type githubIDCursor struct {
 	MaxID       int64   `json:"maxId,omitempty"`
 }
 
+type githubWorkflowRunCursor struct {
+	Initialized bool     `json:"initialized"`
+	SeenKeys    []string `json:"seenKeys,omitempty"`
+	SeenIDs     []int64  `json:"seenIds,omitempty"` // legacy attempt=1 compatibility
+	MaxID       int64    `json:"maxId,omitempty"`
+}
+
 type githubPRCursor struct {
 	Initialized bool              `json:"initialized"`
 	States      map[string]string `json:"states,omitempty"`
@@ -298,9 +305,17 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 	defer s.githubPollMu.Unlock()
 
 	// Re-read freshest row under poll lock so concurrent edits or earlier polls are never overwritten.
-	if fresh, err := s.store.GetGitHubSource(ctx, src.SourceID); err == nil {
-		src = fresh
+	fresh, freshErr := s.store.GetGitHubSource(ctx, src.SourceID)
+	if freshErr != nil {
+		return GitHubPollResult{
+			SourceID: src.SourceID,
+			Repo:     src.Repo,
+			Error:    freshErr.Error(),
+		}, src
 	}
+	src = fresh
+	expectedUpdatedAt := src.UpdatedAt
+	expectedRepo := src.Repo
 
 	res := GitHubPollResult{
 		SourceID: src.SourceID,
@@ -391,6 +406,24 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 		allOutbound = append(allOutbound, emitted...)
 	}
 
+	// Re-check source config after network I/O: if the source was edited (e.g. switched repo,
+	// changed filters/mode, disabled) or deleted while HTTP requests were in flight, discard
+	// stale results completely without delivering events or polluting the updated row's cursors.
+	latest, latestErr := s.store.GetGitHubSource(ctx, src.SourceID)
+	if latestErr != nil {
+		res.EmittedEvents = 0
+		res.NotModified = false
+		res.Baselined = false
+		return res, src
+	}
+	if latest.UpdatedAt != expectedUpdatedAt || !store.GitHubSourceConfigMatches(latest, src) {
+		res.Repo = latest.Repo
+		res.EmittedEvents = 0
+		res.NotModified = false
+		res.Baselined = false
+		return res, latest
+	}
+
 	if firstErr != nil {
 		failures := src.ConsecutiveFailures + 1
 		backoffFactor := int64(1 << min(failures-1, 4))
@@ -403,10 +436,14 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 			nextPoll = 0
 		}
 		res.Error = firstErr.Error()
-		updated, ev, uErr := s.store.UpdateGitHubSourcePollState(ctx, src.SourceID, etags, cursors, failures, res.Error, nowMs, nextPoll)
+		// Preserve original src.ETags and src.Cursors on any multi-endpoint error so earlier
+		// endpoints' undelivered events are never skipped by a later 304 after recovery.
+		updated, ev, applied, uErr := s.store.UpdateGitHubSourcePollState(
+			ctx, src.SourceID, expectedUpdatedAt, expectedRepo, src.ETags, src.Cursors, failures, res.Error, nowMs, nextPoll,
+		)
 		if uErr == nil {
 			src = updated
-			if ev != nil {
+			if applied && ev != nil {
 				s.broker.Broadcast(*ev)
 			}
 		}
@@ -430,10 +467,12 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 			nextPoll = 0
 		}
 		res.Error = firstErr.Error()
-		updated, ev, uErr := s.store.UpdateGitHubSourcePollState(ctx, src.SourceID, src.ETags, src.Cursors, failures, res.Error, nowMs, nextPoll)
+		updated, ev, applied, uErr := s.store.UpdateGitHubSourcePollState(
+			ctx, src.SourceID, expectedUpdatedAt, expectedRepo, src.ETags, src.Cursors, failures, res.Error, nowMs, nextPoll,
+		)
 		if uErr == nil {
 			src = updated
-			if ev != nil {
+			if applied && ev != nil {
 				s.broker.Broadcast(*ev)
 			}
 		}
@@ -441,15 +480,22 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 	}
 
 	res.NotModified = allNotModified
+	if allNotModified {
+		res.StatusCode = http.StatusNotModified
+	} else if len(src.Events) > 0 {
+		res.StatusCode = http.StatusOK
+	}
 	res.Baselined = anyBaselined
 	nextPoll := nowMs + intervalMs
 	if !src.Enabled {
 		nextPoll = 0
 	}
-	updated, ev, uErr := s.store.UpdateGitHubSourcePollState(ctx, src.SourceID, etags, cursors, 0, "", nowMs, nextPoll)
+	updated, ev, applied, uErr := s.store.UpdateGitHubSourcePollState(
+		ctx, src.SourceID, expectedUpdatedAt, expectedRepo, etags, cursors, 0, "", nowMs, nextPoll,
+	)
 	if uErr == nil {
 		src = updated
-		if ev != nil {
+		if applied && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
 	}
@@ -469,7 +515,7 @@ func (s *Server) deliverGitHubOutboundEvent(ctx context.Context, src store.GitHu
 		var ingestResp map[string]any
 		if err := s.bus.doJSON(ctx, nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
 			TopicID:      topicID,
-			TopicKind:    "github",
+			TopicKind:    "custom",
 			TopicTitle:   "GitHub · " + src.Repo,
 			DedupKey:     ev.DedupKey,
 			Title:        ev.Title,
@@ -582,6 +628,17 @@ func appendBoundedID(seen []int64, id int64) []int64 {
 	return seen
 }
 
+func appendBoundedKey(seen []string, key string) []string {
+	if slices.Contains(seen, key) {
+		return seen
+	}
+	seen = append([]string{key}, seen...)
+	if len(seen) > githubCursorMaxIDs {
+		seen = seen[:githubCursorMaxIDs]
+	}
+	return seen
+}
+
 func processGitHubEndpointBody(src store.GitHubSourceRecord, evKind, prevCursorRaw string, body []byte) (string, bool, []githubOutboundEvent, error) {
 	switch evKind {
 	case store.GitHubEventWorkflowRuns:
@@ -602,6 +659,7 @@ func processGitHubWorkflowRuns(src store.GitHubSourceRecord, prevCursorRaw strin
 			Name       string `json:"name"`
 			Path       string `json:"path"`
 			RunNumber  int64  `json:"run_number"`
+			RunAttempt int64  `json:"run_attempt"`
 			HeadBranch string `json:"head_branch"`
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
@@ -619,18 +677,25 @@ func processGitHubWorkflowRuns(src store.GitHubSourceRecord, prevCursorRaw strin
 		return prevCursorRaw, false, nil, fmt.Errorf("parse workflow_runs: %w", err)
 	}
 
-	var cur githubIDCursor
+	var cur githubWorkflowRunCursor
 	if strings.TrimSpace(prevCursorRaw) != "" {
 		_ = json.Unmarshal([]byte(prevCursorRaw), &cur)
 	}
 	branchFilter := strings.TrimSpace(src.BranchFilter)
 	workflowFilter := strings.ToLower(strings.TrimSpace(src.WorkflowFilter))
+	runAttemptNum := func(n int64) int64 {
+		if n <= 0 {
+			return 1
+		}
+		return n
+	}
 
 	if !cur.Initialized {
 		cur.Initialized = true
 		for _, run := range resp.WorkflowRuns {
 			if strings.EqualFold(run.Status, "completed") && run.ID > 0 {
-				cur.SeenIDs = appendBoundedID(cur.SeenIDs, run.ID)
+				attempt := runAttemptNum(run.RunAttempt)
+				cur.SeenKeys = appendBoundedKey(cur.SeenKeys, fmt.Sprintf("%d:%d", run.ID, attempt))
 				if run.ID > cur.MaxID {
 					cur.MaxID = run.ID
 				}
@@ -645,10 +710,12 @@ func processGitHubWorkflowRuns(src store.GitHubSourceRecord, prevCursorRaw strin
 		if !strings.EqualFold(run.Status, "completed") || run.ID <= 0 {
 			continue
 		}
-		if slices.Contains(cur.SeenIDs, run.ID) {
+		attempt := runAttemptNum(run.RunAttempt)
+		runKey := fmt.Sprintf("%d:%d", run.ID, attempt)
+		if slices.Contains(cur.SeenKeys, runKey) || (attempt == 1 && slices.Contains(cur.SeenIDs, run.ID)) {
 			continue
 		}
-		cur.SeenIDs = appendBoundedID(cur.SeenIDs, run.ID)
+		cur.SeenKeys = appendBoundedKey(cur.SeenKeys, runKey)
 		if run.ID > cur.MaxID {
 			cur.MaxID = run.ID
 		}
@@ -675,6 +742,9 @@ func processGitHubWorkflowRuns(src store.GitHubSourceRecord, prevCursorRaw strin
 		if run.RunNumber > 0 {
 			meta = append(meta, fmt.Sprintf("run #%d", run.RunNumber))
 		}
+		if attempt > 1 {
+			meta = append(meta, fmt.Sprintf("attempt #%d", attempt))
+		}
 		if run.Actor.Login != "" {
 			meta = append(meta, "by "+run.Actor.Login)
 		}
@@ -693,7 +763,7 @@ func processGitHubWorkflowRuns(src store.GitHubSourceRecord, prevCursorRaw strin
 		}
 		payloadRaw, _ := json.Marshal(run)
 		emitted = append(emitted, githubOutboundEvent{
-			DedupKey: fmt.Sprintf("gh:%s:workflow_run:%d:%s", src.SourceID, run.ID, conclusion),
+			DedupKey: fmt.Sprintf("gh:%s:workflow_run:%d:a%d:%s", src.SourceID, run.ID, attempt, conclusion),
 			Event:    "workflow_run",
 			Action:   "completed",
 			Status:   conclusion,

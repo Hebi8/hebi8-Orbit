@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -9,6 +11,7 @@ import { api } from '../src/lib/api';
 import { hhmm, mergeSessionMarks } from '../src/lib/format';
 import { projectTurnMessages } from '../src/lib/segments';
 import { PipelinesPage } from '../src/pages/PipelinesPage';
+import { githubPollMessage } from '../src/pages/pipelines/Sources';
 import { createPreviewApi } from '../src/preview/api';
 import { RightCard } from '../src/session/RightCard';
 import { SessionConversation } from '../src/session/SessionConversation';
@@ -230,9 +233,13 @@ test('timeline keeps child without delegatedByAttemptId pinned on historical tur
   expect(get('.proc-timer.mono', procTrail)?.textContent).toBe('4s');
   expect(procTrail.lastElementChild?.classList.contains('proc-chev')).toBe(true);
 
-  // Response card renders low-contrast right-aligned mono timestamp using attempt.finishedAt.
+  // Response card renders low-contrast right-aligned mono timestamp using attempt.finishedAt,
+  // with 7px extra right inset so card (1px border + 16px padding + 7px = 24px) aligns on the
+  // exact same 24px right vertical axis as WakeupRail, InboundCommRail, and ProcessGroup trails.
   expect(get('.turn-response-card .turn-response-time.mono', turn1)?.textContent).toBe(hhmm(t1Finish));
   expect(get('.turn-response-card .turn-response-time.mono', turn3)?.textContent).toBe(hhmm(t3Finish));
+  const indexCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+  expect(indexCss).toMatch(/\.turn-response-time\s*\{[^}]*padding-right:\s*7px;/);
 
   // InboundCommRail collapsed summary shows .wakeup-time.mono left of .comm-chev, matching WakeupRail.
   const inTrail = get('details.comm-in > summary .comm-trail', turn2);
@@ -426,4 +433,12 @@ test('Pipelines Attention shows active standby wakeups even with 0 issues, and S
   await click(all('button', createdRow).find((b) => b.textContent.trim() === '删除'));
   await click(all('button', createdRow).find((b) => b.textContent.trim() === '确认删除'));
   expect(delGH).toHaveBeenCalledWith('example-org-web-client');
+
+  // Mixed 200 (new event) + 304 (last endpoint) MUST report new events via aggregate not_modified, never "内容未变化".
+  expect(githubPollMessage({
+    source_id: 's1', repo: 'example-org/orbit-app', emitted_events: 1, not_modified: false, status_code: 304,
+  })).toBe('检查完成 · 新增 1 条事件');
+  expect(githubPollMessage({
+    source_id: 's1', repo: 'example-org/orbit-app', emitted_events: 0, not_modified: true, status_code: 304,
+  })).toBe('304 · 内容未变化（0 配额）');
 });

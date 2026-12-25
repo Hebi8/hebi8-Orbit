@@ -2783,6 +2783,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   color: var(--faint);
   text-align: right;
   margin-top: 8px;
+  padding-right: 7px;
 }
 
 /* Lightweight conversational Say flow (de-labeled, unboxed, natural rhythm with ProcessGroup) */
