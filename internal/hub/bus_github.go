@@ -331,6 +331,8 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 	if cursors == nil {
 		cursors = map[string]string{}
 	}
+	safeETags := maps.Clone(etags)
+	safeCursors := maps.Clone(cursors)
 
 	token := s.resolveGitHubToken(ctx)
 	client := s.resolveGitHubHTTPClient()
@@ -403,6 +405,14 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 		if baselined {
 			anyBaselined = true
 		}
+		// Endpoints that seeded an initial baseline or observed zero new events have no
+		// undelivered delta, so their baseline/ETag is safe to persist even if a sibling endpoint fails.
+		if len(emitted) == 0 {
+			safeCursors[evKind] = nextCursor
+			if et := strings.TrimSpace(etags[evKind]); et != "" {
+				safeETags[evKind] = et
+			}
+		}
 		allOutbound = append(allOutbound, emitted...)
 	}
 
@@ -436,10 +446,10 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 			nextPoll = 0
 		}
 		res.Error = firstErr.Error()
-		// Preserve original src.ETags and src.Cursors on any multi-endpoint error so earlier
-		// endpoints' undelivered events are never skipped by a later 304 after recovery.
+		// Persist safeETags/safeCursors: preserves newly established initial baselines while
+		// rolling back any endpoint that produced undelivered events.
 		updated, ev, applied, uErr := s.store.UpdateGitHubSourcePollState(
-			ctx, src.SourceID, expectedUpdatedAt, expectedRepo, src.ETags, src.Cursors, failures, res.Error, nowMs, nextPoll,
+			ctx, src.SourceID, expectedUpdatedAt, expectedRepo, safeETags, safeCursors, failures, res.Error, nowMs, nextPoll,
 		)
 		if uErr == nil {
 			src = updated
@@ -468,7 +478,7 @@ func (s *Server) pollOneGitHubSource(ctx context.Context, src store.GitHubSource
 		}
 		res.Error = firstErr.Error()
 		updated, ev, applied, uErr := s.store.UpdateGitHubSourcePollState(
-			ctx, src.SourceID, expectedUpdatedAt, expectedRepo, src.ETags, src.Cursors, failures, res.Error, nowMs, nextPoll,
+			ctx, src.SourceID, expectedUpdatedAt, expectedRepo, safeETags, safeCursors, failures, res.Error, nowMs, nextPoll,
 		)
 		if uErr == nil {
 			src = updated

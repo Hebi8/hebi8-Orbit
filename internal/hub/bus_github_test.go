@@ -732,3 +732,100 @@ func TestGitHubETagPollerMultiEndpointRollbackAndConcurrentEditSafety(t *testing
 		t.Fatalf("expected clean first baseline on repo-new with 0 events, got %+v hits=%d", newBase.Results, newRepoHits.Load())
 	}
 }
+
+func TestGitHubETagPollerFirstPollPartialFailurePreservesBaseline(t *testing.T) {
+	t.Parallel()
+	s := newTransportHub(t)
+
+	var phase atomic.Int32
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/example-org/first-partial/actions/runs":
+			if phase.Load() == 0 {
+				w.Header().Set("ETag", `"wf-init"`)
+				fmt.Fprint(w, `{"workflow_runs":[{"id":200,"name":"CI","run_attempt":1,"status":"completed","conclusion":"success"}]}`)
+				return
+			}
+			w.Header().Set("ETag", `"wf-v2"`)
+			fmt.Fprint(w, `{"workflow_runs":[
+				{"id":201,"name":"CI","run_attempt":1,"status":"completed","conclusion":"success"},
+				{"id":200,"name":"CI","run_attempt":1,"status":"completed","conclusion":"success"}
+			]}`)
+		case "/repos/example-org/first-partial/releases":
+			if phase.Load() == 0 {
+				http.Error(w, "releases temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("ETag", `"rel-init"`)
+			fmt.Fprint(w, `[{"id":10,"tag_name":"v0.1.0","name":"v0.1.0","draft":false,"prerelease":false,"published_at":"2026-12-20T00:00:00Z"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghAPI.Close)
+
+	s.githubAPIBaseURL = ghAPI.URL
+	s.githubHTTPClient = ghAPI.Client()
+	s.githubTokenResolver = func(context.Context) string { return "" }
+
+	var mu sync.Mutex
+	var ingested []busIngestEventRequest
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/events/ingest":
+			var req busIngestEventRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			ingested = append(ingested, req)
+			mu.Unlock()
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	callBusAdmin(t, s, http.MethodPost, "github", `{
+		"source_id": "first-partial-src",
+		"repo": "example-org/first-partial",
+		"events": ["workflow_runs", "releases"],
+		"mode": "inbox",
+		"poll_interval_sec": 30,
+		"enabled": true
+	}`, http.StatusOK, nil)
+
+	// Poll 1: workflow_runs succeeds and establishes initial baseline (run 200), releases fails 503.
+	var p1 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"first-partial-src"}`, http.StatusOK, &p1)
+	if len(p1.Results) != 1 || p1.Results[0].Error == "" || p1.Results[0].EmittedEvents != 0 {
+		t.Fatalf("expected poll 1 partial failure with 0 emitted events, got %+v", p1.Results)
+	}
+	afterP1, err := s.store.GetGitHubSource(t.Context(), "first-partial-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterP1.ETags["workflow_runs"] != `"wf-init"` || !strings.Contains(afterP1.Cursors["workflow_runs"], "200") {
+		t.Fatalf("expected workflow_runs initial baseline preserved across releases 503, got etags=%v cursors=%v", afterP1.ETags, afterP1.Cursors)
+	}
+	if afterP1.Cursors["releases"] != "" {
+		t.Fatalf("expected releases cursor to remain empty after 503, got %q", afterP1.Cursors["releases"])
+	}
+
+	// Poll 2: releases recovers (seeds v0.1.0 baseline silently) AND workflow_runs has new run 201 -> MUST emit run 201!
+	phase.Store(1)
+	var p2 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"first-partial-src"}`, http.StatusOK, &p2)
+	if len(p2.Results) != 1 || p2.Results[0].Error != "" || p2.Results[0].EmittedEvents != 1 {
+		t.Fatalf("expected recovery poll to emit newly completed run 201 while baselining releases, got %+v", p2.Results)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ingested) != 1 || !strings.Contains(ingested[0].DedupKey, "workflow_run:201:") {
+		t.Fatalf("expected single ingested event for run 201, got %+v", ingested)
+	}
+}
