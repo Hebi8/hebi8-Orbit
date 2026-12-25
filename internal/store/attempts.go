@@ -1349,3 +1349,102 @@ func (s *Store) WorktreeCarriesVerifiedDelivery(ctx context.Context, att Attempt
 	`, att.TaskID, att.MachineID, att.WorktreePath, att.AttemptID, att.InputDeliveryID, att.InputDeliveryID).Scan(&verified)
 	return verified, err
 }
+
+// GetTaskLatestAttemptPermission returns the adapter, desiredConfig, and explicitFullPermission flag
+// from the task's latest non-rollover attempt (if any).
+func (s *Store) GetTaskLatestAttemptPermission(ctx context.Context, taskID string) (protocol.Adapter, map[string]string, bool, bool, error) {
+	var adapterStr string
+	var attCfgJSON, taskCfgJSON, trigPayloadJSON sql.NullString
+	err := s.ReadDB().QueryRowContext(ctx, `
+		SELECT a.adapter, a.desired_config_json, t.desired_config_json, a.trigger_payload_json
+		FROM attempts a
+		JOIN tasks t ON t.task_id = a.task_id
+		WHERE a.task_id = ? AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		ORDER BY a.attempt_no DESC
+		LIMIT 1
+	`, strings.TrimSpace(taskID)).Scan(&adapterStr, &attCfgJSON, &taskCfgJSON, &trigPayloadJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, false, false, nil
+	}
+	if err != nil {
+		return "", nil, false, false, err
+	}
+	cfg := map[string]string{}
+	if attCfgJSON.Valid && attCfgJSON.String != "" {
+		_ = json.Unmarshal([]byte(attCfgJSON.String), &cfg)
+	} else if taskCfgJSON.Valid && taskCfgJSON.String != "" {
+		_ = json.Unmarshal([]byte(taskCfgJSON.String), &cfg)
+	}
+	explicitFull := false
+	if trigPayloadJSON.Valid && trigPayloadJSON.String != "" {
+		var tp map[string]any
+		if json.Unmarshal([]byte(trigPayloadJSON.String), &tp) == nil {
+			if v, ok := tp["explicitFullPermission"].(bool); ok && v {
+				explicitFull = true
+			}
+		}
+	}
+	return protocol.Adapter(adapterStr), cfg, explicitFull, true, nil
+}
+
+// isTaskLatestAcceptedFullPermissionTx reports whether the most recently accepted permission
+// selection for taskID (checking the newest queued pending input before falling back to the
+// latest non-rollover attempt) is an authorized full-permission / YOLO bypass mode.
+func isTaskLatestAcceptedFullPermissionTx(ctx context.Context, tx *sql.Tx, taskID string) (protocol.Adapter, string, bool, error) {
+	var routeRaw sql.NullString
+	err := tx.QueryRowContext(ctx, `
+		SELECT route_json
+		FROM task_pending_inputs
+		WHERE task_id = ? AND state = 'queued'
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT 1
+	`, strings.TrimSpace(taskID)).Scan(&routeRaw)
+	if err == nil {
+		rt := parsePendingInputRoute(routeRaw)
+		if rt == nil {
+			return "", "", false, nil
+		}
+		mode := strings.TrimSpace(rt.DesiredConfig["mode"])
+		isFull := protocol.IsFullBypassMode(mode) && (rt.ExplicitFullPermission || protocol.IsAgyYoloMode(rt.Adapter, mode))
+		return rt.Adapter, mode, isFull, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, err
+	}
+
+	var adapterStr string
+	var attCfgJSON, taskCfgJSON, trigPayloadJSON sql.NullString
+	err = tx.QueryRowContext(ctx, `
+		SELECT a.adapter, a.desired_config_json, t.desired_config_json, a.trigger_payload_json
+		FROM attempts a
+		JOIN tasks t ON t.task_id = a.task_id
+		WHERE a.task_id = ? AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		ORDER BY a.attempt_no DESC
+		LIMIT 1
+	`, strings.TrimSpace(taskID)).Scan(&adapterStr, &attCfgJSON, &taskCfgJSON, &trigPayloadJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	cfg := map[string]string{}
+	if attCfgJSON.Valid && attCfgJSON.String != "" {
+		_ = json.Unmarshal([]byte(attCfgJSON.String), &cfg)
+	} else if taskCfgJSON.Valid && taskCfgJSON.String != "" {
+		_ = json.Unmarshal([]byte(taskCfgJSON.String), &cfg)
+	}
+	explicitFull := false
+	if trigPayloadJSON.Valid && trigPayloadJSON.String != "" {
+		var tp map[string]any
+		if json.Unmarshal([]byte(trigPayloadJSON.String), &tp) == nil {
+			if v, ok := tp["explicitFullPermission"].(bool); ok && v {
+				explicitFull = true
+			}
+		}
+	}
+	adp := protocol.Adapter(adapterStr)
+	mode := strings.TrimSpace(cfg["mode"])
+	isFull := protocol.IsFullBypassMode(mode) && (explicitFull || protocol.IsAgyYoloMode(adp, mode))
+	return adp, mode, isFull, nil
+}

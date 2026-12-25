@@ -25,12 +25,18 @@ import {
   defaultModeFor,
   findAgentProbe,
   isFullBypassMode,
-  nextModeOverrideAfterSend,
   probeEfforts,
   probeModels,
   probeModes,
   sessionAdapters,
 } from '../lib/agentCaps';
+import {
+  loadComposerPrefs,
+  pickRememberedAdapter,
+  pickRememberedRuntime,
+  updateComposerPrefs,
+  type ComposerPrefs,
+} from '../lib/composerPrefs';
 import { api, errMsg } from '../lib/api';
 import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
@@ -133,10 +139,8 @@ export function NewThreadPage({
   const [initialDraft] = useState(() => composerDrafts.get('new-thread'));
   const [text, setText] = useState(initialDraft.text);
   const [machineId, setMachineId] = useState<string>(initialMachineId ?? '');
-  const [adapter, setAdapter] = useState<string>(initialAdapter ?? '');
-  const [model, setModel] = useState('');
-  const [effort, setEffort] = useState('');
-  const [permMode, setPermMode] = useState('');
+  const [prefs, setPrefs] = useState<ComposerPrefs>(() => loadComposerPrefs());
+  const [explicitAdapter, setExplicitAdapter] = useState<string>(initialAdapter ?? '');
   const [useWorktree, setUseWorktree] = useState(false);
   const [refIds, setRefIds] = useState<string[]>(initialDraft.refIds);
   const [initialFields] = useState(() => restoreSourceFields(initialDraft.fields));
@@ -199,8 +203,11 @@ export function NewThreadPage({
 
   useEffect(() => {
     setPartId(project?.parts?.[0]?.partId ?? '');
-    if (!initialAdapter) setAdapter('');
-  }, [pid, project?.parts?.[0]?.partId, initialAdapter]);
+  }, [pid, project?.parts?.[0]?.partId]);
+
+  useEffect(() => {
+    if (initialAdapter) setExplicitAdapter(initialAdapter);
+  }, [initialAdapter]);
 
   // Smart target machine pre-selection (quietly auto-routed behind the scenes).
   useEffect(() => {
@@ -231,7 +238,6 @@ export function NewThreadPage({
       const rec = saved[key];
       if (rec?.machineId && execMachines.some((x) => x.machineId === rec.machineId && x.status === 'online')) {
         setMachineId(rec.machineId);
-        if (rec.adapter && !initialAdapter) setAdapter(rec.adapter);
         return;
       }
     } catch {
@@ -303,25 +309,23 @@ export function NewThreadPage({
 
   const machineHasReadyAgent = readyAdaptersOnMachine.length > 0;
 
-  const defaultDisplayedAdapter: SessionAdapter | '' = useMemo(() => {
-    if (!machineHasReadyAgent) return '';
-    const def = project?.defaultAdapter;
-    if (m === 'project' && def && (readyAdaptersOnMachine as readonly string[]).includes(def)) {
-      return def as SessionAdapter;
-    }
-    return readyAdaptersOnMachine[0];
-  }, [m, project, machineHasReadyAgent, readyAdaptersOnMachine]);
-
-  useEffect(() => {
-    if (adapter && !(readyAdaptersOnMachine as readonly string[]).includes(adapter)) {
-      setAdapter('');
-    }
-  }, [adapter, readyAdaptersOnMachine]);
-
-  const activeAdapterId = (adapter || defaultDisplayedAdapter) as SessionAdapter | '';
+  const activeAdapterId = useMemo(
+    () =>
+      pickRememberedAdapter(
+        prefs,
+        readyAdaptersOnMachine,
+        explicitAdapter,
+        m === 'project' ? project?.defaultAdapter : undefined,
+      ),
+    [prefs, readyAdaptersOnMachine, explicitAdapter, m, project?.defaultAdapter],
+  );
   const activeProbe = useMemo(
     () => findAgentProbe(execMachines, selectedMachine?.machineId, activeAdapterId),
     [execMachines, selectedMachine?.machineId, activeAdapterId],
+  );
+  const { model, effort, mode: permMode } = useMemo(
+    () => pickRememberedRuntime(prefs, activeAdapterId, activeProbe),
+    [prefs, activeAdapterId, activeProbe],
   );
 
   const modelChoices = useMemo(
@@ -337,26 +341,27 @@ export function NewThreadPage({
     [activeProbe, activeAdapterId, permMode],
   );
 
-  useEffect(() => {
-    setModel('');
-    setEffort('');
-    setPermMode('');
-  }, [activeAdapterId]);
-
-  useEffect(() => {
-    setPermMode('');
-  }, [m]);
-
   const effectivePermMode = permMode || defaultModeFor(activeProbe, activeAdapterId || 'agy', m === 'pa');
+
+  const handleAdapterChange = (next: SessionAdapter) => {
+    setExplicitAdapter(next);
+    setPrefs((prev) => updateComposerPrefs(prev, next));
+  };
+  const handleModelChange = (next: string) =>
+    setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { model: next }));
+  const handleEffortChange = (next: string) =>
+    setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { effort: next }));
+  const handleModeChange = (next: string) =>
+    setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { mode: next }));
 
   const submit = useMutation({
     onMutate: () => composerDrafts.get('new-thread'),
     mutationFn: async () => {
       const goal = text.trim();
-      if (!machineHasReadyAgent) {
+      if (!machineHasReadyAgent || !activeAdapterId) {
         throw new Error('当前设备没有可用的 Agent，请先到设置或引导页接入本地 Agent');
       }
-      const effectiveAdapter = (adapter || defaultDisplayedAdapter) as SessionAdapter;
+      const effectiveAdapter = activeAdapterId;
       const req: CreateTaskRequest = { goal };
       if (selectedMachine?.machineId) req.machineId = selectedMachine.machineId;
       if (effectiveAdapter) req.adapter = effectiveAdapter;
@@ -368,6 +373,7 @@ export function NewThreadPage({
       if (Object.keys(cfg).length > 0) req.config = cfg;
       if (refIds.length > 0) req.referencedTaskIds = refIds;
 
+      setPrefs((prev) => updateComposerPrefs(prev, effectiveAdapter, { model, effort, mode: permMode }));
       try {
         const key = m === 'project' && pid ? pid : m === 'pa' ? PA_PROJECT_ID : SCRATCH_PROJECT_ID;
         const prev = JSON.parse(localStorage.getItem(workspaceKey('orbit.lastPick')) || '{}') as Record<string, unknown>;
@@ -428,7 +434,6 @@ export function NewThreadPage({
         setSrcLabel('');
       }
       setOpenMenu(null);
-      setPermMode((cur) => nextModeOverrideAfterSend(cur));
       if ('dispatched' in r && r.dispatched === false) {
         toast('Hub 已入账 · 等待送达 Runner…');
       }
@@ -837,17 +842,17 @@ export function NewThreadPage({
               controlsDisabled={!machineHasReadyAgent}
               availableAdapters={readyAdaptersOnMachine}
               effectiveAdapter={activeAdapterId}
-              onAdapterChange={(adp) => setAdapter(adp)}
+              onAdapterChange={handleAdapterChange}
               activeProbe={activeProbe}
               effectiveModel={model}
               modelChoices={modelChoices}
-              onModelChange={setModel}
+              onModelChange={handleModelChange}
               effectiveEffort={effort}
               effortChoices={effortChoices}
-              onEffortChange={setEffort}
+              onEffortChange={handleEffortChange}
               effectiveMode={effectivePermMode}
               modeChoices={modeChoices}
-              onModeChange={setPermMode}
+              onModeChange={handleModeChange}
               refIds={refIds}
               onRefIdsChange={setRefIds}
               projects={boot.projects}

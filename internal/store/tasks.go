@@ -21,8 +21,9 @@ type CreateTaskParams struct {
 	SettlePolicy         string
 	BarrierGroup         string
 	AfterTaskID          string
-	ReviewGate           *protocol.ReviewGateSpec
-	PipelineRoutePayload string
+	ReviewGate                     *protocol.ReviewGateSpec
+	ReviewGateParentFullPermission *bool
+	PipelineRoutePayload           string
 	DelegatedByAttemptID string
 	DelegatedRole        string
 	NotifyParentOnFinish *bool
@@ -421,6 +422,13 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			if ef := strings.TrimSpace(p.ReviewGate.Effort); ef != "" {
 				rgCfg["thought_level"] = ef
 			}
+			if p.ReviewGateParentFullPermission != nil {
+				if *p.ReviewGateParentFullPermission {
+					rgCfg["_parent_full_permission"] = "true"
+				} else {
+					rgCfg["_parent_full_permission"] = "false"
+				}
+			}
 			b, err := json.Marshal(rgCfg)
 			if err != nil {
 				return err
@@ -429,17 +437,12 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		}
 
 		title := strings.TrimSpace(p.Title)
+		titleSource := "explicit"
 		if title == "" {
-			title = strings.TrimSpace(p.Goal)
-			if nl := strings.IndexByte(title, '\n'); nl > 0 {
-				title = title[:nl]
+			if p.ProjectID != protocol.PAProjectID {
+				titleSource = "auto"
 			}
-			if len([]rune(title)) > 80 {
-				title = string([]rune(title)[:80])
-			}
-		}
-		if title == "" {
-			title = "Untitled Task"
+			title = deriveAutoTaskTitle(p.Goal)
 		}
 
 		reqResJSON, err := json.Marshal(p.RequiredResources)
@@ -507,15 +510,15 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				task_id, project_id, parent_task_id, root_task_id, settle_policy, barrier_group, after_task_id,
 				delegated_by_attempt_id, delegated_role,
 				notify_parent_on_finish, delegation_depth,
-				title, goal, tags_json, auto_hop_count, trace_id,
+				title, title_source, goal, tags_json, auto_hop_count, trace_id,
 				required_capability, required_resources, preferred_adapter, desired_config_json,
 				part_id, location_id,
 				state, created_by, idempotency_key, version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?)
 		`, taskID, p.ProjectID, parentVal, rootTaskID, settlePolicy, barrierGroup, afterTaskID,
 			delegatedByVal, delegatedRoleVal,
 			notifyParent, delegationDepth,
-			title, p.Goal, tagsJSON, initialHopCount, initialTraceID,
+			title, titleSource, p.Goal, tagsJSON, initialHopCount, initialTraceID,
 			p.RequiredCapability, string(reqResJSON), string(p.Adapter), string(cfgJSON),
 			partVal, locVal,
 			string(p.CreatedBy), idempVal, now, now)
@@ -946,4 +949,163 @@ func (s *Store) GetTaskExecutionDefaults(ctx context.Context, taskID string) (ma
 		return nil
 	})
 	return cfg, res, err
+}
+
+func deriveAutoTaskTitle(goal string) string {
+	title := strings.TrimSpace(goal)
+	if nl := strings.IndexByte(title, '\n'); nl > 0 {
+		title = title[:nl]
+	}
+	if len([]rune(title)) > 80 {
+		title = string([]rune(title)[:80])
+	}
+	if title == "" {
+		return "Untitled Task"
+	}
+	return title
+}
+
+// AgentSessionTitleParams describes an ACP session_info_update title bound to a session.
+type AgentSessionTitleParams struct {
+	MachineID         string
+	TaskID            string
+	Adapter           protocol.Adapter
+	WBSessionID       string
+	ProviderSessionID string
+	Title             string
+	ObservedAt        int64
+}
+
+// ApplyAgentSessionTitle updates a task's title from an ACP session_info_update when the task
+// does not have an explicit user-provided title and the update matches the current session binding.
+func (s *Store) ApplyAgentSessionTitle(ctx context.Context, p AgentSessionTitleParams) (string, bool, *protocol.EventRecord, error) {
+	p.TaskID = strings.TrimSpace(p.TaskID)
+	p.MachineID = strings.TrimSpace(p.MachineID)
+	p.WBSessionID = strings.TrimSpace(p.WBSessionID)
+	p.ProviderSessionID = strings.TrimSpace(p.ProviderSessionID)
+	if protocol.SanitizeAgentSessionTitle(p.Title) == "" || p.TaskID == "" || p.WBSessionID == "" {
+		return "", false, nil, nil
+	}
+	var (
+		applied string
+		changed bool
+		emitted *protocol.EventRecord
+	)
+	now := time.Now().UnixMilli()
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		applied, changed, emitted, err = applyAgentSessionTitleTx(ctx, tx, p, now)
+		return err
+	})
+	return applied, changed, emitted, err
+}
+
+func applyAgentSessionTitleTx(ctx context.Context, tx *sql.Tx, p AgentSessionTitleParams, now int64) (string, bool, *protocol.EventRecord, error) {
+	clean := protocol.SanitizeAgentSessionTitle(p.Title)
+	taskID := strings.TrimSpace(p.TaskID)
+	wbSessionID := strings.TrimSpace(p.WBSessionID)
+	machineID := strings.TrimSpace(p.MachineID)
+	provSID := strings.TrimSpace(p.ProviderSessionID)
+	if clean == "" || taskID == "" || wbSessionID == "" {
+		return "", false, nil, nil
+	}
+	var (
+		projectID, curTitle, titleSource, titleSessionID string
+		titleObservedAt                                  int64
+		parentTaskID                                     sql.NullString
+		archivedAt                                       sql.NullInt64
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT project_id, parent_task_id, title, title_source, title_session_id, title_observed_at, archived_at
+		FROM tasks WHERE task_id = ?
+	`, taskID).Scan(&projectID, &parentTaskID, &curTitle, &titleSource, &titleSessionID, &titleObservedAt, &archivedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil, nil
+	}
+	if err != nil {
+		return "", false, nil, err
+	}
+	if archivedAt.Valid || projectID == protocol.PAProjectID || titleSource == "explicit" {
+		return curTitle, false, nil, nil
+	}
+
+	var (
+		curMachineID, curAdapter, curWBSessionID, curProvSID, curRuntimeState string
+		curLocked                                                             int
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT a.machine_id, a.adapter, COALESCE(a.wb_session_id, ''),
+		       COALESCE(s.provider_session_id, ''), COALESCE(s.runtime_state, ''), COALESCE(s.locked, 0)
+		FROM attempts a
+		LEFT JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
+		WHERE a.task_id = ? AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		ORDER BY a.attempt_no DESC
+		LIMIT 1
+	`, taskID).Scan(&curMachineID, &curAdapter, &curWBSessionID, &curProvSID, &curRuntimeState, &curLocked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return curTitle, false, nil, nil
+	}
+	if err != nil {
+		return "", false, nil, err
+	}
+	if (machineID != "" && curMachineID != machineID) ||
+		(p.Adapter != "" && curAdapter != string(p.Adapter)) ||
+		curWBSessionID == "" || curWBSessionID != wbSessionID ||
+		curLocked != 0 || curRuntimeState == string(protocol.SessionDead) ||
+		(provSID != "" && curProvSID != "" && curProvSID != provSID) {
+		return curTitle, false, nil, nil
+	}
+	if titleSessionID == wbSessionID && titleObservedAt > 0 && (p.ObservedAt <= 0 || p.ObservedAt <= titleObservedAt) {
+		return curTitle, false, nil, nil
+	}
+
+	if now <= 0 {
+		now = time.Now().UnixMilli()
+	}
+	nextObservedAt := max(p.ObservedAt, 0)
+	if curTitle == clean && titleSource == "agent" {
+		if titleSessionID != wbSessionID || nextObservedAt > titleObservedAt {
+			_, _ = tx.ExecContext(ctx, `UPDATE tasks SET title_session_id = ?, title_observed_at = ? WHERE task_id = ?`, wbSessionID, nextObservedAt, taskID)
+		}
+		return curTitle, false, nil, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET title = ?, title_source = 'agent', title_session_id = ?, title_observed_at = ?,
+		    version = version + 1, updated_at = ?
+		WHERE task_id = ?
+	`, clean, wbSessionID, nextObservedAt, now, taskID); err != nil {
+		return "", false, nil, err
+	}
+	actorID := strings.TrimSpace(string(p.Adapter))
+	if actorID == "" {
+		actorID = curAdapter
+	}
+	if actorID == "" {
+		actorID = "agent"
+	}
+	payload := map[string]any{
+		"taskId":        taskID,
+		"title":         clean,
+		"previousTitle": curTitle,
+		"source":        "agent",
+	}
+	if parentTaskID.Valid && strings.TrimSpace(parentTaskID.String) != "" {
+		payload["parentTaskId"] = strings.TrimSpace(parentTaskID.String)
+	}
+	ev, err := insertEventTx(ctx, tx, eventInsert{
+		StreamID:   "task:" + taskID,
+		ProjectID:  projectID,
+		TaskID:     taskID,
+		ActorKind:  protocol.ActorAgent,
+		ActorID:    actorID,
+		Kind:       protocol.EventTaskRenamed,
+		Visibility: protocol.VisibilityTimeline,
+		Payload:    payload,
+		CreatedAt:  now,
+	})
+	if err != nil {
+		return "", false, nil, err
+	}
+	return clean, true, &ev, nil
 }

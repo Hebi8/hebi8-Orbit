@@ -417,6 +417,7 @@ type AgyAcpDriver struct {
 	liveSessions    map[acp.SessionId]bool
 	loadingSessions map[acp.SessionId]bool
 	pendingCommands map[acp.SessionId][]acp.AvailableCommand
+	pendingTitles   map[acp.SessionId]string
 	onUpdate        SessionUpdateHandler
 	onPerm          PermissionHandler
 }
@@ -451,6 +452,7 @@ func NewAdapterDriver(adapter protocol.Adapter, cfg AgyDriverConfig) *AgyAcpDriv
 		liveSessions:    map[acp.SessionId]bool{},
 		loadingSessions: map[acp.SessionId]bool{},
 		pendingCommands: map[acp.SessionId][]acp.AvailableCommand{},
+		pendingTitles:   map[acp.SessionId]string{},
 	}
 }
 
@@ -646,6 +648,7 @@ func (d *AgyAcpDriver) Close(ctx context.Context) error {
 	d.started = false
 	d.liveSessions = map[acp.SessionId]bool{}
 	d.pendingCommands = map[acp.SessionId][]acp.AvailableCommand{}
+	d.pendingTitles = map[acp.SessionId]string{}
 	d.mu.Unlock()
 
 	// Best-effort close all live worker sessions before shutting down frontend process
@@ -851,6 +854,7 @@ func (d *AgyAcpDriver) CloseSession(ctx context.Context, sid acp.SessionId) erro
 	d.mu.Lock()
 	delete(d.liveSessions, sid)
 	delete(d.pendingCommands, sid)
+	delete(d.pendingTitles, sid)
 	d.mu.Unlock()
 	return err
 }
@@ -966,6 +970,17 @@ func (b *acpClientBridge) SessionUpdate(ctx context.Context, params acp.SessionN
 			delete(b.driver.pendingCommands, params.SessionId)
 		}
 	}
+	if info := params.Update.SessionInfoUpdate; info != nil {
+		if rawTitle, ok := info.Title.Value(); ok {
+			if clean := protocol.SanitizeAgentSessionTitle(rawTitle); clean != "" {
+				if loading || handler == nil {
+					b.driver.pendingTitles[params.SessionId] = clean
+				} else {
+					delete(b.driver.pendingTitles, params.SessionId)
+				}
+			}
+		}
+	}
 	b.driver.mu.Unlock()
 	if loading || handler == nil {
 		return nil
@@ -980,6 +995,15 @@ func (d *AgyAcpDriver) TakePendingCommands(sid acp.SessionId) ([]acp.AvailableCo
 	commands, ok := d.pendingCommands[sid]
 	delete(d.pendingCommands, sid)
 	return commands, ok
+}
+
+// TakePendingTitle returns the latest ACP session title received before Runner bound the session owner.
+func (d *AgyAcpDriver) TakePendingTitle(sid acp.SessionId) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	title, ok := d.pendingTitles[sid]
+	delete(d.pendingTitles, sid)
+	return title, ok
 }
 
 func (b *acpClientBridge) RequestPermission(ctx context.Context, params acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {

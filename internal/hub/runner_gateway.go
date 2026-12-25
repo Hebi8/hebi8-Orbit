@@ -18,6 +18,7 @@ import (
 	"github.com/oklog/ulid/v2"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
 var (
@@ -1195,6 +1196,23 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			return
 		}
 		if _, ev, err := s.store.SaveMachineAgentQuotas(ctx, rc.machineID, rep.Quotas); err == nil && ev != nil {
+			s.broker.Broadcast(*ev)
+		}
+
+	case protocol.RunnerMsgSessionTitle:
+		var rep protocol.RunnerSessionTitleFrame
+		if err := json.Unmarshal(data, &rep); err != nil {
+			return
+		}
+		if _, changed, ev, err := s.store.ApplyAgentSessionTitle(ctx, store.AgentSessionTitleParams{
+			MachineID:         rc.machineID,
+			TaskID:            rep.TaskID,
+			Adapter:           rep.Adapter,
+			WBSessionID:       rep.WBSessionID,
+			ProviderSessionID: rep.ProviderSessionID,
+			Title:             rep.Title,
+			ObservedAt:        rep.ObservedAt,
+		}); err == nil && changed && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
 

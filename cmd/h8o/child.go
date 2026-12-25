@@ -69,8 +69,8 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		goal       = fs.String("goal", "", "child goal / prompt (or pass as positional args)")
 		adapter    = fs.String("adapter", "", "agent adapter: agy | claude | codex")
 		model      = fs.String("model", "", "optional model override")
-		effort     = fs.String("effort", "", "optional thought_level override")
-		mode       = fs.String("mode", "", "optional permission mode override")
+		effort         = fs.String("effort", "", "optional thought_level override")
+		mode           = fs.String("mode", "", "optional permission mode override (ask|auto|full|yolo)")
 		capability     = fs.String("capability", "", "optional required capability")
 		noNotify       = fs.Bool("no-notify", false, "disable automatic parent notification on finish")
 		settlePolicy   = fs.String("settle-policy", "", "parent wake policy: immediate | barrier")
@@ -108,8 +108,15 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if v := strings.TrimSpace(*effort); v != "" {
 		cfg["thought_level"] = v
 	}
+	explicitFull := false
 	if v := strings.TrimSpace(*mode); v != "" {
+		if adp := protocol.Adapter(strings.TrimSpace(*adapter)); adp != "" {
+			v = protocol.NormalizeFullBypassModeForAdapter(adp, v)
+		}
 		cfg["mode"] = v
+		if protocol.IsFullBypassMode(v) {
+			explicitFull = true
+		}
 	}
 
 	var notifyPtr *bool
@@ -157,6 +164,9 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		if len(cfg) > 0 {
 			payload["config"] = cfg
 		}
+		if explicitFull {
+			payload["explicitFullPermission"] = true
+		}
 		if wt := worktree.Ptr(); wt != nil {
 			payload["useWorktree"] = *wt
 		}
@@ -191,9 +201,10 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 			ProjectID:          strings.TrimSpace(*projectID),
 			MachineID:          strings.TrimSpace(*machineID),
 			UseWorktree:        worktree.Ptr(),
-			RequiredCapability: strings.TrimSpace(*capability),
-			Config:             cfg,
-			NotifyParent:       notifyPtr,
+			RequiredCapability:     strings.TrimSpace(*capability),
+			Config:                 cfg,
+			ExplicitFullPermission: explicitFull,
+			NotifyParent:           notifyPtr,
 			SettlePolicy:       strings.TrimSpace(*settlePolicy),
 			BarrierGroup:       strings.TrimSpace(*barrierGroup),
 			AfterTaskID:        strings.TrimSpace(*afterTaskID),

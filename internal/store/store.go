@@ -543,6 +543,15 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "tasks", "tags_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "title_source", "TEXT NOT NULL DEFAULT 'explicit'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "title_session_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "title_observed_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "tasks", "auto_hop_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -789,6 +798,47 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		}
 	} else if bfErr != nil {
 		return fmt.Errorf("check prompt_dispatched backfill marker: %w", bfErr)
+	}
+	var titleSourceMarker string
+	tsErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'post_v7_title_source_backfill_v1'`).Scan(&titleSourceMarker)
+	if errors.Is(tsErr, sql.ErrNoRows) {
+		rows, qErr := tx.QueryContext(ctx, `SELECT task_id, project_id, title, goal, preferred_adapter FROM tasks WHERE title_source != 'agent'`)
+		if qErr != nil {
+			return fmt.Errorf("scan tasks for title_source backfill: %w", qErr)
+		}
+		var autoIDs, explicitIDs []string
+		for rows.Next() {
+			var tid, pid, title, goal, adp string
+			if sErr := rows.Scan(&tid, &pid, &title, &goal, &adp); sErr != nil {
+				rows.Close()
+				return fmt.Errorf("scan task title_source row: %w", sErr)
+			}
+			if pid != protocol.PAProjectID && adp != string(protocol.AdapterManual) && title == deriveAutoTaskTitle(goal) {
+				autoIDs = append(autoIDs, tid)
+			} else {
+				explicitIDs = append(explicitIDs, tid)
+			}
+		}
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return fmt.Errorf("iterate task title_source rows: %w", rErr)
+		}
+		rows.Close()
+		for _, tid := range autoIDs {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET title_source = 'auto' WHERE task_id = ?`, tid); err != nil {
+				return fmt.Errorf("backfill task %s title_source=auto: %w", tid, err)
+			}
+		}
+		for _, tid := range explicitIDs {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET title_source = 'explicit' WHERE task_id = ?`, tid); err != nil {
+				return fmt.Errorf("backfill task %s title_source=explicit: %w", tid, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO hub_settings (key, value_json, updated_at) VALUES ('post_v7_title_source_backfill_v1', 'true', ?)`, time.Now().UnixMilli()); err != nil {
+			return fmt.Errorf("record title_source backfill marker: %w", err)
+		}
+	} else if tsErr != nil {
+		return fmt.Errorf("check title_source backfill marker: %w", tsErr)
 	}
 	// One-time migration backfill: enroll existing human-created non-_pa top-level tasks
 	// into human_participated_tasks (excluding background bus:spawn:* system tasks) so

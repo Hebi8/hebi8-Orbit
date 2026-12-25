@@ -60,3 +60,39 @@ func TestLoadExampleConfigs(t *testing.T) {
 		t.Fatalf("expected demo-app ideScheme cursor")
 	}
 }
+
+func TestNormalizeFullBypassModeForAdapter(t *testing.T) {
+	cases := []struct {
+		adapter protocol.Adapter
+		mode    string
+		want    string
+	}{
+		{protocol.AdapterAgy, "full", "yolo"},
+		{protocol.AdapterAgy, " YOLO ", "yolo"},
+		{protocol.AdapterAgy, "bypassPermissions", "bypassPermissions"},
+		{protocol.AdapterCodex, "yolo", "full"},
+		{protocol.AdapterCodex, "agent-full-access", "agent-full-access"},
+		{protocol.AdapterClaude, "yolo", "full"},
+		{protocol.AdapterClaude, "bypassPermissions", "bypassPermissions"},
+		{protocol.AdapterAgy, "auto", "auto"},
+	}
+	for _, tc := range cases {
+		if got := protocol.NormalizeFullBypassModeForAdapter(tc.adapter, tc.mode); got != tc.want {
+			t.Errorf("NormalizeFullBypassModeForAdapter(%s, %q) = %q, want %q", tc.adapter, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestSanitizeAgentSessionTitle(t *testing.T) {
+	if got := protocol.SanitizeAgentSessionTitle("  Fix   auth\nretry loop  "); got != "Fix auth retry loop" {
+		t.Fatalf("unexpected sanitized title: %q", got)
+	}
+	for _, rejected := range []string{"", "Untitled", "New Conversation", "<orbit_contract> x", "<spine_context> y", "hebi8-Orbit Execution Context: z"} {
+		if got := protocol.SanitizeAgentSessionTitle(rejected); got != "" {
+			t.Errorf("expected rejected title %q to sanitize to empty, got %q", rejected, got)
+		}
+	}
+	if got := protocol.SanitizeAgentSessionTitle(strings.Repeat("a", 150)); len([]rune(got)) != 120 {
+		t.Fatalf("expected truncated length 120, got %d", len([]rune(got)))
+	}
+}

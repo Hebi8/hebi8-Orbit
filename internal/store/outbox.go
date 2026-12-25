@@ -1022,6 +1022,14 @@ func applyStateFrameTx(
 		if err != nil {
 			return fmt.Errorf("update agent_session: %w", err)
 		}
+		if provSID != "" {
+			att.ProviderSessionID = provSID
+		} else if worktree != "" && worktree != att.SessionCWD {
+			att.ProviderSessionID = ""
+		}
+		if worktree != "" {
+			att.SessionCWD = worktree
+		}
 		if advanceSyncInt == 1 {
 			if att.AttemptNo > att.SessionLastSyncedAttemptNo {
 				att.SessionLastSyncedAttemptNo = att.AttemptNo
@@ -1504,6 +1512,27 @@ func applyStateFrameTx(
 				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "等待资源: "+reason); err != nil {
 					return err
 				}
+			}
+		}
+	}
+	if !isInternalRollover {
+		if sessionTitle := stringField(item.Payload, "sessionTitle"); sessionTitle != "" {
+			titleProvSID := provSID
+			if titleProvSID == "" {
+				titleProvSID = att.ProviderSessionID
+			}
+			if _, changed, renEv, rErr := applyAgentSessionTitleTx(ctx, tx, AgentSessionTitleParams{
+				MachineID:         att.MachineID,
+				TaskID:            att.TaskID,
+				Adapter:           att.Adapter,
+				WBSessionID:       att.WBSessionID,
+				ProviderSessionID: titleProvSID,
+				Title:             sessionTitle,
+				ObservedAt:        int64Field(item.Payload, "sessionTitleAt"),
+			}, ts); rErr != nil {
+				return rErr
+			} else if changed && renEv != nil {
+				res.Events = append(res.Events, *renEv)
 			}
 		}
 	}

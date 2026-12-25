@@ -22,6 +22,7 @@ import {
   collectInvalidations,
   findCachedParentTaskId,
   patchSeenTasksAcrossCaches,
+  patchTaskTitleAcrossCaches,
 } from '../lib/realtimeInvalidations';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
@@ -180,6 +181,11 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) =>
               applyRolloverEventToTimelineCache(prev, ev).next,
             );
+          }
+        } else if (ev.taskId && ev.kind === 'task.renamed') {
+          const nextTitle = typeof ev.payload?.title === 'string' ? ev.payload.title : '';
+          if (nextTitle) {
+            patchTaskTitleAcrossCaches(queryClient, ev.taskId, nextTitle);
           }
         } else if (ev.kind === 'task.seen_updated') {
           const rawEntries = Array.isArray(ev.payload?.entries) ? ev.payload.entries : [];

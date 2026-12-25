@@ -108,6 +108,7 @@ type SubmitFollowupParams struct {
 	InputDeliveryID        string
 	DesiredConfig          map[string]string
 	ExplicitFullPermission bool
+	PreserveFullPermission bool
 	RequiredResources      []string
 	Anchor                 *protocol.ProjectAnchorConfig
 	AnchorCapability       string
@@ -464,6 +465,19 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		if err != nil {
 			return err
 		}
+		effectiveExplicitFull := p.ExplicitFullPermission
+		if p.PreserveFullPermission && !effectiveExplicitFull && strings.TrimSpace(mergedCfg["mode"]) == "" {
+			if prevFullAdapter, prevFullMode, latestFull, lErr := isTaskLatestAcceptedFullPermissionTx(ctx, tx, p.TaskID); lErr != nil {
+				return lErr
+			} else if latestFull {
+				modeToNorm := prevFullMode
+				if modeToNorm == "" || (prevFullAdapter != "" && prevFullAdapter != adapter) {
+					modeToNorm = "full"
+				}
+				mergedCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(adapter, modeToNorm)
+				effectiveExplicitFull = true
+			}
+		}
 		reqResources := p.RequiredResources
 		if reqResources == nil {
 			reqResources = []string{}
@@ -528,7 +542,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			Isolation:              p.Isolation,
 			RouteExplicit:          p.RouteExplicit,
 			DesiredConfig:          mergedCfg,
-			ExplicitFullPermission: p.ExplicitFullPermission || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]),
+			ExplicitFullPermission: effectiveExplicitFull || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]),
 			RequiredResources:      reqResources,
 			WorktreePath:           p.WorktreePath,
 			BaseSHA:                p.BaseSHA,
@@ -1143,7 +1157,7 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			}
 		}
 
-		if p.ExplicitFullPermission || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]) {
+		if effectiveExplicitFull || protocol.IsAgyYoloMode(adapter, mergedCfg["mode"]) {
 			userPayload["explicitFullPermission"] = true
 		}
 

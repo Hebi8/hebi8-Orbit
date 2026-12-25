@@ -102,7 +102,7 @@ export type InboxState = (typeof InboxStateValues)[number];
 export const AssistantPhaseValues = ["commentary", "final_answer"] as const;
 export type AssistantPhase = (typeof AssistantPhaseValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -117,7 +117,7 @@ export type WSMessageType = (typeof WSMessageTypeValues)[number];
 export const WSClientMessageTypeValues = ["watch_attempts", "ping"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
-export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
+export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
 export type RunnerWSMessageType = (typeof RunnerWSMessageTypeValues)[number];
 
 export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack"] as const;
@@ -1353,6 +1353,7 @@ export interface CreateChildTaskRequest {
   requiredCapability?: string;
   adapter?: Adapter;
   config?: Record<string, string>;
+  explicitFullPermission?: boolean;
   delegatedByAttemptId?: string;
   notifyParent?: boolean | null;
   settlePolicy?: string;
@@ -2584,6 +2585,17 @@ export interface RunnerQuotasReportFrame {
   type: RunnerWSMessageType;
   machineId: string;
   quotas: AgentQuotaSnapshot[];
+}
+
+export interface RunnerSessionTitleFrame {
+  type: RunnerWSMessageType;
+  machineId: string;
+  taskId: string;
+  wbSessionId?: string;
+  providerSessionId?: string;
+  adapter?: Adapter;
+  title: string;
+  observedAt?: number;
 }
 
 export interface RunnerAgentAuthUpdateFrame {

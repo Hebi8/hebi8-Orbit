@@ -108,6 +108,18 @@ type RunnerQuotasReportFrame struct {
 	Quotas    []AgentQuotaSnapshot `json:"quotas"`
 }
 
+// RunnerSessionTitleFrame reports an ACP session_info_update title so Hub can auto-rename untitled tasks.
+type RunnerSessionTitleFrame struct {
+	Type              RunnerWSMessageType `json:"type"`
+	MachineID         string              `json:"machineId"`
+	TaskID            string              `json:"taskId"`
+	WBSessionID       string              `json:"wbSessionId,omitempty"`
+	ProviderSessionID string              `json:"providerSessionId,omitempty"`
+	Adapter           Adapter             `json:"adapter,omitempty"`
+	Title             string              `json:"title"`
+	ObservedAt        int64               `json:"observedAt,omitempty"`
+}
+
 // RPCDiscoverNetwork runs manual discovery on an internal Runner for an isolated Hub.
 const RPCDiscoverNetwork = "discover_network"
 

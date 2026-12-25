@@ -909,10 +909,11 @@ func isSiblingTaskTx(ctx context.Context, tx *sql.Tx, taskA, taskB string) (bool
 // RunnerParentControlGuard carries the runner machine & parent attempt identity to be verified
 // atomically INSIDE delegate write transactions (spawn, send, cancel).
 type RunnerParentControlGuard struct {
-	MachineID       string
-	ParentTaskID    string
-	ParentAttemptID string
-	AllowSibling    bool
+	MachineID            string
+	ParentTaskID         string
+	ParentAttemptID      string
+	AllowSibling         bool
+	ParentFullPermission *bool
 }
 
 func verifyRunnerParentControlTx(ctx context.Context, tx *sql.Tx, g *RunnerParentControlGuard) error {

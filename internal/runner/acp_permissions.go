@@ -26,13 +26,33 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		return nil
 	}
 	if att == nil {
+		var idleTarget sessionTitleTarget
+		var idleTitle string
 		if note.Update.AvailableCommandsUpdate != nil {
 			if r.pendingCommands == nil {
 				r.pendingCommands = map[acp.SessionId][]acp.AvailableCommand{}
 			}
 			r.pendingCommands[note.SessionId] = append([]acp.AvailableCommand(nil), note.Update.AvailableCommandsUpdate.AvailableCommands...)
 		}
+		if note.Update.SessionInfoUpdate != nil {
+			if rawTitle, ok := note.Update.SessionInfoUpdate.Title.Value(); ok {
+				if clean := protocol.SanitizeAgentSessionTitle(rawTitle); clean != "" {
+					if target, bound := r.sessionTask[note.SessionId]; bound && target.TaskID != "" {
+						idleTarget = target
+						idleTitle = clean
+					} else {
+						if r.pendingTitles == nil {
+							r.pendingTitles = map[acp.SessionId]string{}
+						}
+						r.pendingTitles[note.SessionId] = clean
+					}
+				}
+			}
+		}
 		r.mu.Unlock()
+		if idleTitle != "" && idleTarget.TaskID != "" {
+			r.reportSessionTitle(note.SessionId, idleTitle, nil)
+		}
 		return nil
 	}
 	r.mu.Unlock()
@@ -210,8 +230,93 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		att.liveCommandsSeen = true
 		r.emitCommandsUpdateLocked(attemptID, leaseToken, att.dispatch.Adapter, u.AvailableCommandsUpdate.AvailableCommands)
 		att.commandsMu.Unlock()
+
+	case u.SessionInfoUpdate != nil:
+		if rawTitle, ok := u.SessionInfoUpdate.Title.Value(); ok {
+			r.reportSessionTitle(note.SessionId, rawTitle, att)
+		}
 	}
 	return nil
+}
+
+func (r *Runner) reportSessionTitle(sid acp.SessionId, rawTitle string, att *attemptContext) (string, int64) {
+	title := protocol.SanitizeAgentSessionTitle(rawTitle)
+	if title == "" {
+		return "", 0
+	}
+	var (
+		target sessionTitleTarget
+		slot   *sessionSlot
+	)
+	r.mu.Lock()
+	target = r.sessionTask[sid]
+	if target.WBSessionID != "" {
+		slot = r.sessions[target.WBSessionID]
+	}
+	r.mu.Unlock()
+
+	if att != nil {
+		att.mu.Lock()
+		if att.dispatch.TriggerKind.IsInternalRollover() {
+			att.mu.Unlock()
+			return "", 0
+		}
+		if target.TaskID == "" {
+			target = sessionTitleTarget{
+				TaskID:      att.dispatch.TaskID,
+				WBSessionID: att.dispatch.WBSessionID,
+				Adapter:     att.dispatch.Adapter,
+			}
+		}
+		if slot == nil {
+			slot = att.slot
+		}
+		att.mu.Unlock()
+	}
+	if target.TaskID == "" {
+		return "", 0
+	}
+
+	var observedAt int64
+	needSend := true
+	if slot != nil {
+		slot.mu.Lock()
+		if slot.lastTitle == title && slot.lastTitleAt > 0 {
+			observedAt = slot.lastTitleAt
+		} else {
+			now := time.Now().UnixMilli()
+			if now <= slot.lastTitleAt {
+				now = slot.lastTitleAt + 1
+			}
+			observedAt = now
+			slot.lastTitle = title
+			slot.lastTitleAt = observedAt
+		}
+		needSend = slot.lastReportedTitle != title
+		slot.mu.Unlock()
+	} else {
+		observedAt = time.Now().UnixMilli()
+	}
+
+	if att != nil {
+		att.mu.Lock()
+		if observedAt >= att.sessionTitleAt {
+			att.sessionTitle = title
+			att.sessionTitleAt = observedAt
+		}
+		att.mu.Unlock()
+	}
+
+	if needSend {
+		if err := r.sendSessionTitle(target, string(sid), title, observedAt); err == nil && slot != nil {
+			slot.mu.Lock()
+			if slot.lastTitle == title {
+				slot.lastReportedTitle = title
+			}
+			slot.mu.Unlock()
+		}
+	}
+	return title, observedAt
 }
 
 func (r *Runner) emitCommandsUpdateLocked(attemptID, leaseToken string, adapter protocol.Adapter, raw []acp.AvailableCommand) {

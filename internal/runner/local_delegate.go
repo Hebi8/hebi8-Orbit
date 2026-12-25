@@ -33,9 +33,10 @@ type localDelegateSpawnInput struct {
 	LocationID         string                   `json:"locationId,omitempty"`
 	UseWorktree        *bool                    `json:"useWorktree,omitempty"`
 	RequiredCapability string                   `json:"requiredCapability,omitempty"`
-	Adapter            protocol.Adapter         `json:"adapter,omitempty"`
-	Config             map[string]string        `json:"config,omitempty"`
-	NotifyParent       *bool                    `json:"notifyParent,omitempty"`
+	Adapter                protocol.Adapter         `json:"adapter,omitempty"`
+	Config                 map[string]string        `json:"config,omitempty"`
+	ExplicitFullPermission bool                     `json:"explicitFullPermission,omitempty"`
+	NotifyParent           *bool                    `json:"notifyParent,omitempty"`
 	SettlePolicy       string                   `json:"settlePolicy,omitempty"`
 	BarrierGroup       string                   `json:"barrierGroup,omitempty"`
 	AfterTaskID        string                   `json:"afterTaskId,omitempty"`
@@ -80,8 +81,9 @@ type localDelegateBoardPostInput struct {
 }
 
 type hubDelegateSpawnPayload struct {
-	ParentTaskID    string `json:"parentTaskId"`
-	ParentAttemptID string `json:"parentAttemptId"`
+	ParentTaskID         string `json:"parentTaskId"`
+	ParentAttemptID      string `json:"parentAttemptId"`
+	ParentFullPermission *bool  `json:"parentFullPermission,omitempty"`
 	protocol.CreateChildTaskRequest
 }
 
@@ -374,6 +376,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		att.receivedOutputFrame = true
 	}
 	attMode := att.appliedMode
+	attExplicitFull := att.dispatch.ExplicitFullPermission
 	desiredMode := att.dispatch.DesiredConfig["mode"]
 	attLeaseToken := att.dispatch.LeaseToken
 	att.mu.Unlock()
@@ -385,13 +388,15 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 	}
 
 	// Independently enforce read-only/plan session mode at the Socket execution boundary for write actions.
-	effectiveMode := attMode
-	if effectiveMode == "" {
-		effectiveMode = slotMode
+	appliedMode := attMode
+	if appliedMode == "" {
+		appliedMode = slotMode
 	}
+	effectiveMode := appliedMode
 	if effectiveMode == "" {
 		effectiveMode = desiredMode
 	}
+	parentFullPerm := attExplicitFull && protocol.IsFullBypassMode(appliedMode)
 	if (action == "spawn" || action == "cancel" || action == "board-post" || action == "bus-say") && isReadOnlySessionMode(effectiveMode) {
 		return http.StatusForbidden, nil, fmt.Errorf("delegate action %q is forbidden in %s mode", action, effectiveMode)
 	}
@@ -425,28 +430,30 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		}
 		delegateIdempKey = idemKey
 		upstreamPayload = hubDelegateSpawnPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
+			ParentTaskID:         snap.TaskID,
+			ParentAttemptID:      snap.AttemptID,
+			ParentFullPermission: &parentFullPerm,
 			CreateChildTaskRequest: protocol.CreateChildTaskRequest{
-				Title:                in.Title,
-				Goal:                 in.Goal,
-				Tags:                 in.Tags,
-				Role:                 in.Role,
-				DelegatedByAttemptID: snap.AttemptID,
-				ProjectID:            in.ProjectID,
-				MachineID:            in.MachineID,
-				PartID:               in.PartID,
-				LocationID:           in.LocationID,
-				UseWorktree:          in.UseWorktree,
-				RequiredCapability:   in.RequiredCapability,
-				Adapter:              in.Adapter,
-				Config:               in.Config,
-				NotifyParent:         in.NotifyParent,
-				SettlePolicy:         in.SettlePolicy,
-				BarrierGroup:         in.BarrierGroup,
-				AfterTaskID:          in.AfterTaskID,
-				ReviewGate:           in.ReviewGate,
-				IdempotencyKey:       idemKey,
+				Title:                  in.Title,
+				Goal:                   in.Goal,
+				Tags:                   in.Tags,
+				Role:                   in.Role,
+				DelegatedByAttemptID:   snap.AttemptID,
+				ProjectID:              in.ProjectID,
+				MachineID:              in.MachineID,
+				PartID:                 in.PartID,
+				LocationID:             in.LocationID,
+				UseWorktree:            in.UseWorktree,
+				RequiredCapability:     in.RequiredCapability,
+				Adapter:                in.Adapter,
+				Config:                 in.Config,
+				ExplicitFullPermission: in.ExplicitFullPermission,
+				NotifyParent:           in.NotifyParent,
+				SettlePolicy:           in.SettlePolicy,
+				BarrierGroup:           in.BarrierGroup,
+				AfterTaskID:            in.AfterTaskID,
+				ReviewGate:             in.ReviewGate,
+				IdempotencyKey:         idemKey,
 			},
 		}
 	case "list":

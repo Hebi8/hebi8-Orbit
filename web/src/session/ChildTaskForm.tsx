@@ -6,6 +6,7 @@ import type {
 } from '../generated/protocol';
 import { useSpawnChild } from '../hooks/queries';
 import { ADAPTER_LABELS, findAgentProbe, probeEfforts, probeModels, sessionAdapters } from '../lib/agentCaps';
+import { loadComposerPrefs, pickRememberedAdapter, pickRememberedRuntime } from '../lib/composerPrefs';
 import { api, errMsg } from '../lib/api';
 import { cleanMachineName, isVirtualProject, taskTitle } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
@@ -79,7 +80,10 @@ export function ChildTaskForm({ boot, parent, siblings, gates, readOnly, onClose
   const machine = machineId ? machines.find((m) => m.machineId === machineId)
     : machines.find((m) => m.machineId === defaultMachine) ?? machines[0];
   const adapters = machine ? sessionAdapters(machine) : [];
-  const adapter = worker ?? adapters.find((id) => id === project?.defaultAdapter) ?? adapters[0];
+  const prefs = loadComposerPrefs();
+  const adapter = pickRememberedAdapter(prefs, adapters, worker, project?.defaultAdapter) || adapters[0];
+  const workerProbe = findAgentProbe(machines, machine?.machineId, adapter);
+  const workerRuntime = pickRememberedRuntime(prefs, adapter ?? '', workerProbe);
   const reviewers = [...new Set(machines.flatMap(sessionAdapters))];
   const reviewer = gate?.adapter ?? adapter;
   const probe = findAgentProbe(machines, undefined, reviewer);
@@ -133,8 +137,12 @@ export function ChildTaskForm({ boot, parent, siblings, gates, readOnly, onClose
       const milestonePreset = milestoneOnly
         ? buildSiblingMilestoneBatchPreset(milestoneGroup.trim())
         : undefined;
+      const childCfg: Record<string, string> = {};
+      if (workerRuntime.model) childCfg.model = workerRuntime.model;
+      if (workerRuntime.effort) childCfg.thought_level = workerRuntime.effort;
       spawn.mutate({
         goal: goal.trim(), projectId, machineId: machine.machineId, adapter,
+        ...(Object.keys(childCfg).length > 0 && { config: childCfg }),
         ...(afterTaskId && { afterTaskId }),
         ...(milestonePreset && milestonePreset),
         ...(gate && { reviewGate: {

@@ -999,25 +999,26 @@ type CreateTaskRequest struct {
 
 // CreateChildTaskRequest spawns a delegated child task under a parent session.
 type CreateChildTaskRequest struct {
-	Title                string            `json:"title,omitempty"`
-	Role                 string            `json:"role,omitempty"`
-	Goal                 string            `json:"goal"`
-	Tags                 []string          `json:"tags,omitempty"`
-	ProjectID            string            `json:"projectId,omitempty"`
-	MachineID            string            `json:"machineId,omitempty"`
-	PartID               string            `json:"partId,omitempty"`
-	LocationID           string            `json:"locationId,omitempty"`
-	UseWorktree          *bool             `json:"useWorktree,omitempty"`
-	RequiredCapability   string            `json:"requiredCapability,omitempty"`
-	Adapter              Adapter           `json:"adapter,omitempty"`
-	Config               map[string]string `json:"config,omitempty"`
-	DelegatedByAttemptID string            `json:"delegatedByAttemptId,omitempty"`
-	NotifyParent         *bool             `json:"notifyParent,omitempty"`
-	SettlePolicy         string            `json:"settlePolicy,omitempty"`
-	BarrierGroup         string            `json:"barrierGroup,omitempty"`
-	AfterTaskID          string            `json:"afterTaskId,omitempty"`
-	ReviewGate           *ReviewGateSpec   `json:"reviewGate,omitempty"`
-	IdempotencyKey       string            `json:"idempotencyKey,omitempty"`
+	Title                  string            `json:"title,omitempty"`
+	Role                   string            `json:"role,omitempty"`
+	Goal                   string            `json:"goal"`
+	Tags                   []string          `json:"tags,omitempty"`
+	ProjectID              string            `json:"projectId,omitempty"`
+	MachineID              string            `json:"machineId,omitempty"`
+	PartID                 string            `json:"partId,omitempty"`
+	LocationID             string            `json:"locationId,omitempty"`
+	UseWorktree            *bool             `json:"useWorktree,omitempty"`
+	RequiredCapability     string            `json:"requiredCapability,omitempty"`
+	Adapter                Adapter           `json:"adapter,omitempty"`
+	Config                 map[string]string `json:"config,omitempty"`
+	ExplicitFullPermission bool              `json:"explicitFullPermission,omitempty"`
+	DelegatedByAttemptID   string            `json:"delegatedByAttemptId,omitempty"`
+	NotifyParent           *bool             `json:"notifyParent,omitempty"`
+	SettlePolicy           string            `json:"settlePolicy,omitempty"`
+	BarrierGroup           string            `json:"barrierGroup,omitempty"`
+	AfterTaskID            string            `json:"afterTaskId,omitempty"`
+	ReviewGate             *ReviewGateSpec   `json:"reviewGate,omitempty"`
+	IdempotencyKey         string            `json:"idempotencyKey,omitempty"`
 }
 
 // ListChildrenResponse returns the child sessions belonging to a parent task.

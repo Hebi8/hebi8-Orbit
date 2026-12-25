@@ -643,6 +643,7 @@ const (
 	EventBoardMemberUpdated      EventKind = "board.member_updated"
 	EventQueueUpdated            EventKind = "queue.updated"
 	EventTaskProjectBound        EventKind = "task.project_bound"
+	EventTaskRenamed             EventKind = "task.renamed"
 	EventTaskSourceAdded         EventKind = "task.source_added"
 	EventTaskSourceRemoved       EventKind = "task.source_removed"
 	EventMachineStateChanged     EventKind = "machine.state_changed"
@@ -708,6 +709,7 @@ var AllEventKinds = []EventKind{
 	EventBoardMemberUpdated,
 	EventQueueUpdated,
 	EventTaskProjectBound,
+	EventTaskRenamed,
 	EventTaskSourceAdded,
 	EventTaskSourceRemoved,
 	EventMachineStateChanged,
@@ -850,6 +852,7 @@ const (
 	RunnerMsgRPC             RunnerWSMessageType = "runner.rpc"
 	RunnerMsgAgentsReport    RunnerWSMessageType = "runner.agents_report"
 	RunnerMsgQuotasReport    RunnerWSMessageType = "runner.quotas_report"
+	RunnerMsgSessionTitle    RunnerWSMessageType = "runner.session_title"
 	RunnerMsgHubMigrated     RunnerWSMessageType = "hub.migrated"
 	RunnerMsgAgentAuthUpdate RunnerWSMessageType = "runner.agent_auth_update"
 	RunnerMsgRPCResult       RunnerWSMessageType = "runner.rpc_result"
@@ -872,6 +875,7 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgRPC,
 	RunnerMsgAgentsReport,
 	RunnerMsgQuotasReport,
+	RunnerMsgSessionTitle,
 	RunnerMsgAgentAuthUpdate,
 	RunnerMsgRPCResult,
 	RunnerMsgUpdateProgress,

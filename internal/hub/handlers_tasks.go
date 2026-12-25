@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -203,6 +204,55 @@ func safeDeliveryFrozenDir(dataDir, deliveryID string) (string, bool) {
 		return "", false
 	}
 	return target, true
+}
+
+func attemptPayloadHasExplicitFullPermission(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	var tp map[string]any
+	if json.Unmarshal([]byte(raw), &tp) != nil {
+		return false
+	}
+	v, ok := tp["explicitFullPermission"].(bool)
+	return ok && v
+}
+
+// isTaskFullPermission reports whether taskID (preferring activeAttemptID when provided) is
+// currently operating in an authorized full-permission / YOLO bypass mode.
+func (s *Server) isTaskFullPermission(ctx context.Context, taskID, activeAttemptID string) bool {
+	taskID = strings.TrimSpace(taskID)
+	activeAttemptID = strings.TrimSpace(activeAttemptID)
+	if activeAttemptID != "" {
+		if att, err := s.store.GetAttemptRecord(ctx, activeAttemptID); err == nil {
+			mode := att.DesiredConfig["mode"]
+			return protocol.IsFullBypassMode(mode) && (attemptPayloadHasExplicitFullPermission(att.TriggerPayloadJSON) || protocol.IsAgyYoloMode(att.Adapter, mode))
+		}
+	}
+	if taskID == "" {
+		return false
+	}
+	if defaults, _, dErr := s.store.GetTaskExecutionDefaults(ctx, taskID); dErr == nil {
+		if m := strings.TrimSpace(defaults["mode"]); m != "" && !protocol.IsFullBypassMode(m) {
+			return false
+		}
+	}
+	if task, err := s.store.GetTask(ctx, taskID); err == nil && strings.TrimSpace(task.ActiveAttemptID) != "" {
+		if att, aErr := s.store.GetAttemptRecord(ctx, task.ActiveAttemptID); aErr == nil {
+			mode := att.DesiredConfig["mode"]
+			return protocol.IsFullBypassMode(mode) && (attemptPayloadHasExplicitFullPermission(att.TriggerPayloadJSON) || protocol.IsAgyYoloMode(att.Adapter, mode))
+		}
+	}
+	if adp, cfg, explicitFull, found, err := s.store.GetTaskLatestAttemptPermission(ctx, taskID); err == nil && found {
+		mode := cfg["mode"]
+		return protocol.IsFullBypassMode(mode) && (explicitFull || protocol.IsAgyYoloMode(adp, mode))
+	}
+	if task, err := s.store.GetTask(ctx, taskID); err == nil {
+		if defaults, _, dErr := s.store.GetTaskExecutionDefaults(ctx, taskID); dErr == nil {
+			return protocol.IsAgyYoloMode(task.PreferredAdapter, defaults["mode"])
+		}
+	}
+	return false
 }
 
 func enforceChildNoDeployGuard(parentTaskID string, route resolvedRoute) error {
@@ -417,6 +467,30 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 			desiredCfg[k] = v
 		}
 	}
+	reqMode := strings.TrimSpace(req.Config["mode"])
+	parentFullEffective := false
+	if strings.TrimSpace(req.ParentTaskID) != "" {
+		if reviewGateBind != nil && reviewGateBind.ParentFullPermission != nil {
+			parentFullEffective = *reviewGateBind.ParentFullPermission
+		} else {
+			runnerParentFullAllowed := runnerGuard == nil || runnerGuard.ParentFullPermission == nil || *runnerGuard.ParentFullPermission
+			parentFullEffective = runnerParentFullAllowed && s.isTaskFullPermission(ctx, req.ParentTaskID, req.DelegatedByAttemptID)
+		}
+	}
+	if parentFullEffective {
+		if reqMode == "" || protocol.IsFullBypassMode(reqMode) {
+			modeToNorm := reqMode
+			if modeToNorm == "" || route.Adapter == protocol.AdapterAgy {
+				modeToNorm = "full"
+			}
+			desiredCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, modeToNorm)
+			req.ExplicitFullPermission = true
+		} else {
+			desiredCfg["mode"] = reqMode
+		}
+	} else if reqMode != "" {
+		desiredCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, reqMode)
+	}
 	if protocol.IsAgyYoloMode(route.Adapter, desiredCfg["mode"]) {
 		desiredCfg["mode"] = "yolo"
 		if !req.ExplicitFullPermission {
@@ -487,6 +561,7 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 			Isolation:              route.Isolation,
 			RequiredCapability:     route.Capability,
 			Adapter:                route.Adapter,
+			Mode:                   desiredCfg["mode"],
 			ExplicitFullPermission: req.ExplicitFullPermission,
 			SwarmIdleTimeoutMs:     req.SwarmIdleTimeoutMs,
 		}); mErr == nil {
@@ -498,16 +573,22 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 		actorKind, actorID, triggerKind, triggerPayload,
 		runnerGuard != nil, false, reviewGateBind != nil, busWakeReceipt != nil,
 	)
+	var reviewGateParentFull *bool
+	if req.ReviewGate != nil {
+		v := parentFullEffective
+		reviewGateParentFull = &v
+	}
 	res, err := s.store.CreateTask(ctx, store.CreateTaskParams{
-		ProjectID:            projectID,
-		ParentTaskID:         strings.TrimSpace(req.ParentTaskID),
-		DelegatedByTaskID:    strings.TrimSpace(req.DelegatedByTaskID),
-		NotifyUpstream:       req.NotifyUpstream,
-		SettlePolicy:         strings.TrimSpace(req.SettlePolicy),
-		BarrierGroup:         strings.TrimSpace(req.BarrierGroup),
-		AfterTaskID:          strings.TrimSpace(req.AfterTaskID),
-		ReviewGate:           req.ReviewGate,
-		PipelineRoutePayload: pipelineRoutePayload,
+		ProjectID:                      projectID,
+		ParentTaskID:                   strings.TrimSpace(req.ParentTaskID),
+		DelegatedByTaskID:              strings.TrimSpace(req.DelegatedByTaskID),
+		NotifyUpstream:                 req.NotifyUpstream,
+		SettlePolicy:                   strings.TrimSpace(req.SettlePolicy),
+		BarrierGroup:                   strings.TrimSpace(req.BarrierGroup),
+		AfterTaskID:                    strings.TrimSpace(req.AfterTaskID),
+		ReviewGate:                     req.ReviewGate,
+		ReviewGateParentFullPermission: reviewGateParentFull,
+		PipelineRoutePayload:           pipelineRoutePayload,
 		DelegatedByAttemptID: strings.TrimSpace(req.DelegatedByAttemptID),
 		DelegatedRole:        strings.TrimSpace(req.DelegatedRole),
 		NotifyParentOnFinish: req.NotifyParent,
@@ -929,6 +1010,10 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		return resp, nil, st, code, err
 	}
 	effectiveIsolation := route.Isolation
+	if len(req.Config) > 0 && strings.TrimSpace(req.Config["mode"]) != "" {
+		req.Config = maps.Clone(req.Config)
+		req.Config["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, req.Config["mode"])
+	}
 	if protocol.IsAgyYoloMode(route.Adapter, req.Config["mode"]) && !req.ExplicitFullPermission {
 		defaults, _, err := s.store.GetTaskExecutionDefaults(ctx, taskID)
 		if err != nil {
@@ -1000,9 +1085,21 @@ func (s *Server) followupTaskInternalWithFastReturn(
 				forkCfg[k] = v
 			}
 		}
+		forkExplicitFull := req.ExplicitFullPermission
+		forkReqMode := strings.TrimSpace(req.Config["mode"])
+		if s.isTaskFullPermission(ctx, task.TaskID, task.ActiveAttemptID) && (forkReqMode == "" || protocol.IsFullBypassMode(forkReqMode)) {
+			modeToNorm := forkReqMode
+			if modeToNorm == "" || route.Adapter == protocol.AdapterAgy {
+				modeToNorm = "full"
+			}
+			forkCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, modeToNorm)
+			forkExplicitFull = true
+		} else if strings.TrimSpace(forkCfg["mode"]) != "" {
+			forkCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, forkCfg["mode"])
+		}
 		if protocol.IsAgyYoloMode(route.Adapter, forkCfg["mode"]) {
 			forkCfg["mode"] = "yolo"
-		} else if protocol.IsFullBypassMode(forkCfg["mode"]) && !req.ExplicitFullPermission {
+		} else if protocol.IsFullBypassMode(forkCfg["mode"]) && !forkExplicitFull {
 			delete(forkCfg, "mode")
 		}
 		forkResources := req.RequiredResources
@@ -1021,7 +1118,7 @@ func (s *Server) followupTaskInternalWithFastReturn(
 			"prompt":           req.Message,
 			"forkedFromTaskId": task.TaskID,
 		}
-		if req.ExplicitFullPermission || protocol.IsAgyYoloMode(route.Adapter, forkCfg["mode"]) {
+		if forkExplicitFull || protocol.IsAgyYoloMode(route.Adapter, forkCfg["mode"]) {
 			forkTriggerPayload["explicitFullPermission"] = true
 		}
 		if len(refMetas) > 0 {
@@ -1162,6 +1259,7 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		RouteExplicit:          routeExplicit,
 		DesiredConfig:          req.Config,
 		ExplicitFullPermission: req.ExplicitFullPermission,
+		PreserveFullPermission: runnerGuard != nil || reviewGateClear != nil,
 		RequiredResources:      req.RequiredResources,
 		InputDeliveryID:        inputDeliveryOverride,
 		Anchor:                 anchorPtr,

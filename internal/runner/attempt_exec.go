@@ -289,6 +289,10 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if slot.adapter == "" {
 		slot.adapter = protocol.AdapterAgy
 	}
+	if slot.providerSessionID != sid {
+		slot.lastTitle = ""
+		slot.lastReportedTitle = ""
+	}
 	slot.providerSessionID = sid
 	slot.cwd = worktreePath
 	slot.locked = false
@@ -308,7 +312,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	drv := att.driver
 	att.mu.Unlock()
 
-	// Drain any commands buffered during LoadSession before checking r.pendingCommands and binding sessionOwner.
+	// Drain any commands/title buffered during LoadSession before checking r.pending* and binding sessionOwner.
 	var startupCmds []acp.AvailableCommand
 	hasStartupCmds := false
 	if source, ok := drv.(interface {
@@ -319,6 +323,14 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 			hasStartupCmds = true
 		}
 	}
+	var startupTitle string
+	if source, ok := drv.(interface {
+		TakePendingTitle(acp.SessionId) (string, bool)
+	}); ok {
+		if t, found := source.TakePendingTitle(sid); found {
+			startupTitle = t
+		}
+	}
 
 	r.mu.Lock()
 	if pending, ok := r.pendingCommands[sid]; ok {
@@ -326,7 +338,20 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		hasStartupCmds = true
 		delete(r.pendingCommands, sid)
 	}
+	if pendingTitle, ok := r.pendingTitles[sid]; ok {
+		if pendingTitle != "" {
+			startupTitle = pendingTitle
+		}
+		delete(r.pendingTitles, sid)
+	}
 	r.sessionOwner[sid] = dispatch.AttemptID
+	if !dispatch.TriggerKind.IsInternalRollover() {
+		r.sessionTask[sid] = sessionTitleTarget{
+			TaskID:      dispatch.TaskID,
+			WBSessionID: wbSessionID,
+			Adapter:     slot.adapter,
+		}
+	}
 	r.slotMeta[wbSessionID] = liveSlotMeta{
 		adapter:    slot.adapter,
 		live:       true,
@@ -336,6 +361,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 	r.mu.Unlock()
 	slot.mu.Unlock()
+	if startupTitle != "" {
+		r.reportSessionTitle(sid, startupTitle, att)
+	}
 	if needsRetiredSweep {
 		r.sweepRetiredDrivers()
 	}
@@ -1218,6 +1246,10 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	}
 	attemptID := att.dispatch.AttemptID
 	leaseToken := att.dispatch.LeaseToken
+	sessionTitle := att.sessionTitle
+	sessionTitleAt := att.sessionTitleAt
+	provSID := att.providerSessionID
+	isInternalRollover := att.dispatch.TriggerKind.IsInternalRollover()
 	// A newly prepared checkout is not the previous provider session's CWD.
 	if att.providerSessionID == "" && switchingSessionDirectory(att.dispatch, att.worktreePath) {
 		delete(payload, "worktreePath")
@@ -1225,6 +1257,16 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	}
 	promptNeverSent := !att.promptSent && !att.receivedOutputFrame && !att.hasDelivery
 	att.mu.Unlock()
+
+	if !isInternalRollover && terminalState == protocol.AttemptSucceeded && sessionTitle != "" {
+		payload["sessionTitle"] = sessionTitle
+		if sessionTitleAt > 0 {
+			payload["sessionTitleAt"] = sessionTitleAt
+		}
+		if provSID != "" && payload["providerSessionId"] == nil {
+			payload["providerSessionId"] = string(provSID)
+		}
+	}
 
 	if payload["tokenUsage"] == nil {
 		if usage := att.cloneTokenUsage(); usage != nil {

@@ -53,6 +53,7 @@ import {
   type PermissionIconKind,
 } from '../lib/agentCaps';
 import { api, errMsg } from '../lib/api';
+import { loadComposerPrefs, pickRememberedRuntime, updateComposerPrefs } from '../lib/composerPrefs';
 import { PA_PROJECT_ID, formatTokenCount, formatTokenUsage, isTaskBusy } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
 import { useAnchoredPopover } from '../lib/popover';
@@ -1438,9 +1439,17 @@ function SessionComposer({
       dispatchAnns.mutate({ ...submission, ids: openAnnotations.map((a) => a.annotationId) });
       return;
     }
+    const runtime = buildRuntimePayload();
+    if (adapterOverride || modelOverride || effortOverride || modeOverride) {
+      updateComposerPrefs(loadComposerPrefs(), effectiveAdapter, {
+        ...(modelOverride ? { model: modelOverride } : {}),
+        ...(effortOverride ? { effort: effortOverride } : {}),
+        ...(modeOverride ? { mode: modeOverride } : {}),
+      });
+    }
     followup.mutate({
       ...submission,
-      runtime: buildRuntimePayload(),
+      runtime,
       referencedTaskIds: refIds.length > 0 ? refIds : undefined,
     });
   };
@@ -1627,10 +1636,22 @@ function SessionComposer({
       availableAdapters={availableAdapters}
       effectiveAdapter={effectiveAdapter}
       onAdapterChange={(next) => {
+        if (next === taskAdapter) {
+          setAdapterOverride('');
+          setModelOverride('');
+          setEffortOverride('');
+          setModeOverride('');
+          return;
+        }
         setAdapterOverride(next);
-        setModelOverride('');
-        setEffortOverride('');
-        setModeOverride('');
+        const remembered = pickRememberedRuntime(
+          loadComposerPrefs(),
+          next,
+          findAgentProbe(machines, machineId, next),
+        );
+        setModelOverride(remembered.model);
+        setEffortOverride(remembered.effort);
+        setModeOverride(remembered.mode);
       }}
       activeProbe={activeProbe}
       commands={effectiveAdapter === (commandsAdapter || taskAdapter) ? commands : undefined}

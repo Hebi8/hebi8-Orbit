@@ -735,6 +735,22 @@ func (r *Runner) sendQuotasReport(quotas []protocol.AgentQuotaSnapshot) {
 	})
 }
 
+func (r *Runner) sendSessionTitle(target sessionTitleTarget, providerSessionID, title string, observedAt int64) error {
+	if target.TaskID == "" || strings.TrimSpace(title) == "" {
+		return nil
+	}
+	return r.sendWSJSON(protocol.RunnerSessionTitleFrame{
+		Type:              protocol.RunnerMsgSessionTitle,
+		MachineID:         r.cfg.MachineID,
+		TaskID:            target.TaskID,
+		WBSessionID:       target.WBSessionID,
+		ProviderSessionID: providerSessionID,
+		Adapter:           target.Adapter,
+		Title:             title,
+		ObservedAt:        observedAt,
+	})
+}
+
 func (r *Runner) sendAgentAuthUpdate(view protocol.AgentAuthSessionView) {
 	if view.MachineID == "" {
 		view.MachineID = r.cfg.MachineID

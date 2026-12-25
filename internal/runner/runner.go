@@ -89,8 +89,17 @@ type sessionSlot struct {
 	delegateToken        string
 	orbitMCPAttached     bool
 	orbitMCPServerName   string
+	lastTitle            string
+	lastTitleAt          int64
+	lastReportedTitle    string
 	locked               bool
 	lastActivityAt       time.Time
+}
+
+type sessionTitleTarget struct {
+	TaskID      string
+	WBSessionID string
+	Adapter     protocol.Adapter
 }
 
 type delegateTokenEntry struct {
@@ -137,6 +146,8 @@ type attemptContext struct {
 	receivedOutputFrame      bool
 	commandsMu               sync.Mutex
 	liveCommandsSeen         bool
+	sessionTitle             string
+	sessionTitleAt           int64
 	promptDoneCh             chan struct{}
 	promptErr                error
 	cancelRequested          bool
@@ -301,9 +312,11 @@ type Runner struct {
 	slotMeta          map[string]liveSlotMeta
 	attempts          map[string]*attemptContext
 	sessionOwner      map[acp.SessionId]string
+	sessionTask       map[acp.SessionId]sessionTitleTarget
 	drainingSIDs      map[acp.SessionId]bool
 	usageBySession    map[acp.SessionId]int64
 	pendingCommands   map[acp.SessionId][]acp.AvailableCommand
+	pendingTitles     map[acp.SessionId]string
 	delegateTokens    map[string]*delegateTokenEntry
 	resourceLocks     map[string]string                     // resourceName -> attemptID
 	inPlaceActive     map[string]map[string]*attemptContext // canonical in-place dir -> attemptID -> attemptContext
@@ -490,9 +503,11 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		slotMeta:               map[string]liveSlotMeta{},
 		attempts:               map[string]*attemptContext{},
 		sessionOwner:           map[acp.SessionId]string{},
+		sessionTask:            map[acp.SessionId]sessionTitleTarget{},
 		drainingSIDs:           map[acp.SessionId]bool{},
 		usageBySession:         map[acp.SessionId]int64{},
 		pendingCommands:        map[acp.SessionId][]acp.AvailableCommand{},
+		pendingTitles:          map[acp.SessionId]string{},
 		delegateTokens:         map[string]*delegateTokenEntry{},
 		resourceLocks:          map[string]string{},
 		cancelledAttempts:      map[string]bool{},

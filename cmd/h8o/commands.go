@@ -145,7 +145,7 @@ func runTasks(ctx context.Context, args []string, stdout, stderr io.Writer) erro
   h8o tasks [list] [--project <id>] [--json]
   h8o tasks new (--project <id> | --chat) --goal "..." [--title "..."] [--tag <tag>] [--parent <taskId>] [--role "..."] [--machine <id>] [--worktree[=true|false]] [--adapter agy|claude|codex] [--model <m>] [--effort <lvl>] [--mode <mode>] [--capability <cap>] [--dirty] [--json]
   h8o tasks show <taskId> [--json]
-  h8o tasks followup <taskId> --message "..." [--mode queue|steer|fork_new_session] [--adapter <adp>] [--model <m>] [--json]
+  h8o tasks followup <taskId> --message "..." [--mode queue|steer|fork_new_session] [--adapter <adp>] [--model <m>] [--effort <lvl>] [--perm-mode ask|auto|full|yolo] [--json]
   h8o tasks queue list <taskId> [--json]
   h8o tasks queue withdraw <taskId> <inputId> [--json]
   h8o tasks queue replace <taskId> <inputId> --message "..." [--json]
@@ -286,7 +286,7 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		adapter    = fs.String("adapter", "", "agent adapter: agy | claude | codex")
 		model      = fs.String("model", "", "optional model override")
 		effort     = fs.String("effort", "", "optional thought_level / effort override (low|medium|high|xhigh)")
-		mode       = fs.String("mode", "", "optional permission mode override (ask|auto|full)")
+		mode       = fs.String("mode", "", "optional permission mode override (ask|auto|full|yolo)")
 		capability = fs.String("capability", "", "optional required machine capability")
 		dirty      = fs.Bool("dirty", false, "import dirty workspace snapshot from local repo")
 		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
@@ -346,7 +346,13 @@ func runTasksNew(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		cfg["thought_level"] = v
 	}
 	if v := strings.TrimSpace(*mode); v != "" {
+		if req.Adapter != "" {
+			v = protocol.NormalizeFullBypassModeForAdapter(req.Adapter, v)
+		}
 		cfg["mode"] = v
+		if protocol.IsFullBypassMode(v) {
+			req.ExplicitFullPermission = true
+		}
 	}
 	if len(cfg) > 0 {
 		req.Config = cfg
@@ -516,6 +522,8 @@ func runTasksFollowup(ctx context.Context, args []string, stdout, stderr io.Writ
 		mode       = fs.String("mode", "queue", "queue | steer | fork_new_session")
 		adapter    = fs.String("adapter", "", "optional adapter override (agy|claude|codex)")
 		model      = fs.String("model", "", "optional model override")
+		effort     = fs.String("effort", "", "optional thought_level / effort override (low|medium|high|xhigh)")
+		permMode   = fs.String("perm-mode", "", "optional permission mode override (ask|auto|full|yolo)")
 		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
 		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token")
 		configDir  = fs.String("config-dir", "", "orbit config directory")
@@ -544,8 +552,24 @@ func runTasksFollowup(ctx context.Context, args []string, stdout, stderr io.Writ
 	if adp := strings.TrimSpace(*adapter); adp != "" {
 		req.Adapter = protocol.Adapter(adp)
 	}
+	cfg := map[string]string{}
 	if m := strings.TrimSpace(*model); m != "" {
-		req.Config = map[string]string{"model": m}
+		cfg["model"] = m
+	}
+	if e := strings.TrimSpace(*effort); e != "" {
+		cfg["thought_level"] = e
+	}
+	if pm := strings.TrimSpace(*permMode); pm != "" {
+		if req.Adapter != "" {
+			pm = protocol.NormalizeFullBypassModeForAdapter(req.Adapter, pm)
+		}
+		cfg["mode"] = pm
+		if protocol.IsFullBypassMode(pm) {
+			req.ExplicitFullPermission = true
+		}
+	}
+	if len(cfg) > 0 {
+		req.Config = cfg
 	}
 
 	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)

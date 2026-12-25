@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
 const (
@@ -158,7 +160,7 @@ func ToolDefinitions() []mcpToolDef {
 					"adapter":       map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Optional agent adapter"},
 					"model":         map[string]any{"type": "string", "description": "Optional model override"},
 					"effort":        map[string]any{"type": "string", "description": "Optional thought/effort level"},
-					"mode":          map[string]any{"type": "string", "description": "Optional permission mode (ask|auto|full)"},
+					"mode":          map[string]any{"type": "string", "description": "Optional permission mode (ask|auto|full|yolo)"},
 					"use_worktree":  map[string]any{"type": "boolean", "description": "Override Git worktree isolation"},
 					"notify_parent": map[string]any{"type": "boolean", "description": "Auto-report completion to parent (default true)"},
 					"settle_policy": map[string]any{"type": "string", "enum": []string{"immediate", "barrier"}, "description": "Parent wake policy: barrier (default for agent spawns, merges same-turn siblings) or immediate"},
@@ -531,6 +533,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v := strArg(args, "mode"); v != "" {
 			cfg["mode"] = v
+			if protocol.IsFullBypassMode(v) {
+				payload["explicitFullPermission"] = true
+			}
 		}
 		if len(cfg) > 0 {
 			payload["config"] = cfg

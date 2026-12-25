@@ -130,6 +130,61 @@ export function patchSeenTasksAcrossCaches(
 }
 
 /**
+ * Immediately patches a renamed task's title across cached lists and open timelines
+ * so sidebar rows, headers, and child drawers update without waiting for refetch.
+ */
+export function patchTaskTitleAcrossCaches(
+  queryClient: QueryClient,
+  taskId: string,
+  title: string,
+): void {
+  const clean = title.trim();
+  if (!taskId || !clean) return;
+
+  if (queryClient.getQueryState(['bootstrap'])?.status === 'success') {
+    const prev = queryClient.getQueryData<BootstrapResponse>(['bootstrap']);
+    if (prev?.activeTasks.some((t) => t.taskId === taskId && t.title !== clean)) {
+      queryClient.setQueryData<BootstrapResponse>(['bootstrap'], {
+        ...prev,
+        activeTasks: prev.activeTasks.map((t) => (t.taskId === taskId ? { ...t, title: clean } : t)),
+      });
+    }
+  }
+
+  for (const rootKey of ['project-tasks', 'all-tasks', 'archived-tasks']) {
+    for (const [key, list] of queryClient.getQueriesData<TaskSummary[]>({ queryKey: [rootKey] })) {
+      if (queryClient.getQueryState(key)?.status !== 'success') continue;
+      if (!Array.isArray(list) || !list.some((t) => t.taskId === taskId && t.title !== clean)) continue;
+      queryClient.setQueryData<TaskSummary[]>(
+        key,
+        list.map((t) => (t.taskId === taskId ? { ...t, title: clean } : t)),
+      );
+    }
+  }
+
+  for (const [key, data] of queryClient.getQueriesData<ListChildrenResponse>({ queryKey: ['task-children'] })) {
+    if (queryClient.getQueryState(key)?.status !== 'success' || !data) continue;
+    if (!data.children.some((c) => c.taskId === taskId && c.title !== clean)) continue;
+    queryClient.setQueryData<ListChildrenResponse>(key, {
+      ...data,
+      children: data.children.map((c) => (c.taskId === taskId ? { ...c, title: clean } : c)),
+    });
+  }
+
+  for (const [key, tl] of queryClient.getQueriesData<TaskTimelineResponse>({ queryKey: ['task-timeline'] })) {
+    if (queryClient.getQueryState(key)?.status !== 'success' || !tl) continue;
+    const matchSelf = tl.task?.taskId === taskId && tl.task.title !== clean;
+    const matchParent = tl.parentSummary?.taskId === taskId && tl.parentSummary.title !== clean;
+    if (!matchSelf && !matchParent) continue;
+    queryClient.setQueryData<TaskTimelineResponse>(key, {
+      ...tl,
+      task: matchSelf ? { ...tl.task, title: clean } : tl.task,
+      parentSummary: matchParent && tl.parentSummary ? { ...tl.parentSummary, title: clean } : tl.parentSummary,
+    });
+  }
+}
+
+/**
  * Maps a batch of committed events to the precise set of TanStack Query keys that must be refreshed.
  * Exported separately so the mapping stays a pure function of the event list (with optional parent resolver).
  */

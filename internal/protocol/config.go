@@ -304,3 +304,69 @@ func IsFullBypassMode(mode string) bool {
 func IsAgyYoloMode(adapter Adapter, mode string) bool {
 	return adapter == AdapterAgy && strings.EqualFold(strings.TrimSpace(mode), "yolo")
 }
+
+// NormalizeFullBypassModeForAdapter normalizes generic full-bypass aliases ("full", "yolo")
+// and cross-adapter full-bypass IDs for adapter:
+//   - agy -> maps "full" and "yolo" to persistent "yolo" (preserves explicit one-shot modes like "bypassPermissions")
+//   - codex -> preserves "agent-full-access", maps other full-bypass aliases to "full"
+//   - claude -> preserves "bypassPermissions", maps other full-bypass aliases to "full"
+//   - other adapters -> maps full-bypass aliases to "full"
+func NormalizeFullBypassModeForAdapter(adapter Adapter, mode string) string {
+	trimmed := strings.TrimSpace(mode)
+	if !IsFullBypassMode(trimmed) {
+		return trimmed
+	}
+	lower := strings.ToLower(trimmed)
+	if adapter == AdapterAgy {
+		switch lower {
+		case "full", "yolo":
+			return "yolo"
+		default:
+			return trimmed
+		}
+	}
+	switch lower {
+	case "agent-full-access":
+		if adapter == AdapterCodex {
+			return "agent-full-access"
+		}
+		return "full"
+	case "bypasspermissions":
+		if adapter == AdapterClaude {
+			return "bypassPermissions"
+		}
+		return "full"
+	default:
+		return "full"
+	}
+}
+
+const maxAgentSessionTitleRunes = 120
+
+// SanitizeAgentSessionTitle normalizes an ACP session_info_update title and rejects empty,
+// placeholder, or Orbit/Spine internal prompt wrapper prefixes.
+func SanitizeAgentSessionTitle(raw string) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if collapsed == "" {
+		return ""
+	}
+	lower := strings.ToLower(collapsed)
+	switch lower {
+	case "untitled", "untitled task", "new conversation", "new chat", "undefined", "null":
+		return ""
+	}
+	for _, prefix := range []string{
+		"<orbit_contract",
+		"<spine_context",
+		"hebi8-orbit execution context:",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return ""
+		}
+	}
+	runes := []rune(collapsed)
+	if len(runes) > maxAgentSessionTitleRunes {
+		collapsed = strings.TrimSpace(string(runes[:maxAgentSessionTitleRunes]))
+	}
+	return collapsed
+}

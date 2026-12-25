@@ -165,3 +165,33 @@ test('streamed tokens do not scan task lists and broader invalidations subsume p
   await tick(120);
   expect(callsFor('project-tasks').map(([filter]) => filter.queryKey)).toEqual([['project-tasks']]);
 });
+
+test('task.renamed immediately patches cached sidebar/header titles and invalidates task queries', async () => {
+  await mount();
+  qc.setQueryData(['bootstrap'], {
+    activeTasks: [{ taskId: 'main', projectId: 'orbit', title: 'Initial prompt...' }],
+    projects: [],
+    machines: [],
+    openInboxItems: [],
+  });
+  qc.setQueryData(['all-tasks'], [{ taskId: 'main', projectId: 'orbit', title: 'Initial prompt...' }]);
+  qc.setQueryData(['task-timeline', 'main'], {
+    task: { taskId: 'main', projectId: 'orbit', title: 'Initial prompt...' },
+    attempts: [],
+    pendingInputs: [],
+    deliveries: [],
+    annotations: [],
+    approvals: [],
+    sources: [],
+    events: [],
+  });
+
+  emit('task.renamed', { taskId: 'main', title: 'Auto Renamed Session' });
+  expect(qc.getQueryData(['bootstrap']).activeTasks[0].title).toBe('Auto Renamed Session');
+  expect(qc.getQueryData(['all-tasks'])[0].title).toBe('Auto Renamed Session');
+  expect(qc.getQueryData(['task-timeline', 'main']).task.title).toBe('Auto Renamed Session');
+
+  await tick(120);
+  expect(callsFor('bootstrap')).toHaveLength(1);
+  expect(callsFor('task-timeline')).toHaveLength(1);
+});

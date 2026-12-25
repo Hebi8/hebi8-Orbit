@@ -68,6 +68,8 @@ func (r *Runner) isolateAndCloseSession(slot *sessionSlot, sid acp.SessionId) {
 	if sid != "" {
 		r.mu.Lock()
 		delete(r.pendingCommands, sid)
+		delete(r.pendingTitles, sid)
+		delete(r.sessionTask, sid)
 		r.mu.Unlock()
 		drv := pinnedDrv
 		if drv == nil {
@@ -317,6 +319,8 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		if oldSID != "" {
 			r.mu.Lock()
 			delete(r.pendingCommands, oldSID)
+			delete(r.pendingTitles, oldSID)
+			delete(r.sessionTask, oldSID)
 			r.mu.Unlock()
 		}
 		if oldSID != "" && oldDrv != nil {
@@ -1165,7 +1169,7 @@ func normalizedModeCandidates(raw string) []string {
 		return []string{"default", "workspace-write", "read-only"}
 	case "auto":
 		return []string{"auto", "agent", "acceptEdits", "accept-edits"}
-	case "full", "bypass", "bypasspermissions", "agent-full-access":
+	case "full", "yolo", "bypass", "bypasspermissions", "agent-full-access":
 		return []string{"bypassPermissions", "agent-full-access", "auto"}
 	case "accept-edits", "acceptedits":
 		return []string{"accept-edits", "acceptEdits", "workspace-write"}
@@ -1267,6 +1271,8 @@ func (r *Runner) closeSessionSafelyForExpected(ctx context.Context, wbSessionID 
 	slot.driverSig = ""
 	r.mu.Lock()
 	delete(r.pendingCommands, sid)
+	delete(r.pendingTitles, sid)
+	delete(r.sessionTask, sid)
 	r.mu.Unlock()
 	if drv == nil {
 		var err error

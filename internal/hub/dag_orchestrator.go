@@ -21,6 +21,7 @@ type pipelineRouteSnapshot struct {
 	Isolation              protocol.LocationIsolation `json:"isolation,omitempty"`
 	RequiredCapability     string                     `json:"requiredCapability,omitempty"`
 	Adapter                protocol.Adapter           `json:"adapter,omitempty"`
+	Mode                   string                     `json:"mode,omitempty"`
 	ExplicitFullPermission bool                       `json:"explicitFullPermission,omitempty"`
 	SwarmIdleTimeoutMs     int64                      `json:"swarmIdleTimeoutMs,omitempty"`
 }
@@ -308,6 +309,12 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 		if strings.TrimSpace(gate.DesiredConfigJSON) != "" {
 			_ = json.Unmarshal([]byte(gate.DesiredConfigJSON), &revCfg)
 		}
+		var gateParentFull *bool
+		if rawFull, has := revCfg["_parent_full_permission"]; has {
+			delete(revCfg, "_parent_full_permission")
+			v := strings.EqualFold(strings.TrimSpace(rawFull), "true")
+			gateParentFull = &v
+		}
 
 		// If a previously bound Reviewer was archived, deleted, or cancelled while the worker was
 		// revising, clear reviewer_task_id so we spawn a fresh Reviewer instead of failing or skipping review.
@@ -347,8 +354,9 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 				nil,
 				nil,
 				&store.ReviewGateBindSpec{
-					WorkerTaskID:  gate.WorkerTaskID,
-					ExpectedRound: gate.CurrentRound,
+					WorkerTaskID:         gate.WorkerTaskID,
+					ExpectedRound:        gate.CurrentRound,
+					ParentFullPermission: gateParentFull,
 				},
 			)
 			if cErr != nil {
@@ -614,6 +622,12 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	}
 
 	desiredCfg, _ := s.store.GetTaskDesiredConfigMap(ctx, childTask.TaskID)
+	if snap.ExplicitFullPermission && strings.TrimSpace(desiredCfg["mode"]) == "" && strings.TrimSpace(snap.Mode) != "" {
+		if desiredCfg == nil {
+			desiredCfg = map[string]string{}
+		}
+		desiredCfg["mode"] = protocol.NormalizeFullBypassModeForAdapter(route.Adapter, snap.Mode)
+	}
 	sameProject := strings.TrimSpace(predCtx.ChildProjectID) != "" &&
 		strings.TrimSpace(predCtx.ChildProjectID) == strings.TrimSpace(childTask.ProjectID)
 	handoffPrompt := store.BuildPipelineHandoffPrompt(childTask.Goal, predCtx, !sameProject)

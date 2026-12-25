@@ -119,9 +119,10 @@ func (s *Server) createChildTaskInternalWithGuard(
 		LocationID:           strings.TrimSpace(req.LocationID),
 		UseWorktree:          req.UseWorktree,
 		RequiredCapability:   strings.TrimSpace(req.RequiredCapability),
-		Adapter:              req.Adapter,
-		Config:               req.Config,
-		IdempotencyKey:       strings.TrimSpace(req.IdempotencyKey),
+		Adapter:                req.Adapter,
+		Config:                 req.Config,
+		ExplicitFullPermission: req.ExplicitFullPermission,
+		IdempotencyKey:         strings.TrimSpace(req.IdempotencyKey),
 	}
 	out, _, status, code, err := s.createTaskInternalWithGuards(ctx, targetProjectID, createReq, actorKind, actorID, idempHeader, nil, runnerGuard)
 	return out, status, code, err
@@ -191,8 +192,9 @@ func (s *Server) handleGetTaskTranscript(w http.ResponseWriter, r *http.Request)
 }
 
 type runnerDelegateSpawnRequest struct {
-	ParentTaskID    string `json:"parentTaskId"`
-	ParentAttemptID string `json:"parentAttemptId,omitempty"`
+	ParentTaskID         string `json:"parentTaskId"`
+	ParentAttemptID      string `json:"parentAttemptId,omitempty"`
+	ParentFullPermission *bool  `json:"parentFullPermission,omitempty"`
 	protocol.CreateChildTaskRequest
 }
 
@@ -326,9 +328,10 @@ func (s *Server) handleRunnerDelegateSpawn(w http.ResponseWriter, r *http.Reques
 	}
 	req.DelegatedByAttemptID = req.ParentAttemptID
 	guard := &store.RunnerParentControlGuard{
-		MachineID:       runnerMachineID,
-		ParentTaskID:    req.ParentTaskID,
-		ParentAttemptID: req.ParentAttemptID,
+		MachineID:            runnerMachineID,
+		ParentTaskID:         req.ParentTaskID,
+		ParentAttemptID:      req.ParentAttemptID,
+		ParentFullPermission: req.ParentFullPermission,
 	}
 
 	resp, status, code, err := s.createChildTaskInternalWithGuard(

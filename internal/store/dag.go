@@ -94,8 +94,9 @@ type WakeupEdgeRecord struct {
 // ReviewGateBindSpec atomically binds a newly created Reviewer task to its Worker's review gate
 // and clears pending_step inside the same SQLite write transaction BEFORE WS dispatch.
 type ReviewGateBindSpec struct {
-	WorkerTaskID  string
-	ExpectedRound int
+	WorkerTaskID         string
+	ExpectedRound        int
+	ParentFullPermission *bool
 }
 
 // ReviewGateStepClearSpec atomically clears task_review_gates.pending_step inside SubmitFollowupAtomic

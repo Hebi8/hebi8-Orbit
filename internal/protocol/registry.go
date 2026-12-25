@@ -339,6 +339,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(RunnerConfigFrame{}),
 		reflect.TypeOf(RunnerAgentsReportFrame{}),
 		reflect.TypeOf(RunnerQuotasReportFrame{}),
+		reflect.TypeOf(RunnerSessionTitleFrame{}),
 		reflect.TypeOf(RunnerAgentAuthUpdateFrame{}),
 		reflect.TypeOf(RunnerRPCFrame{}),
 		reflect.TypeOf(RunnerRPCResultFrame{}),

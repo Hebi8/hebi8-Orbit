@@ -357,3 +357,27 @@ func TestMCPServer_QueueControlsAndBusSayExtensions(t *testing.T) {
 		t.Fatalf("unexpected bus-say call: %+v", cb.calls[3])
 	}
 }
+
+func TestMCPServer_OrbitSpawnChildFullBypassExplicitPermission(t *testing.T) {
+	cb := &captureBackend{}
+	srv := New(cb, &bytes.Buffer{})
+
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Review diff","adapter":"codex","mode":"full"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Run checks","adapter":"agy","mode":"yolo"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Careful edit","adapter":"codex","mode":"auto"}}}`,
+	}
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(strings.Join(reqs, "\n")+"\n"), &out); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	if len(cb.calls) != 3 {
+		t.Fatalf("expected 3 spawn calls, got %d", len(cb.calls))
+	}
+	if cb.calls[0].Payload["explicitFullPermission"] != true || cb.calls[1].Payload["explicitFullPermission"] != true {
+		t.Fatalf("full/yolo mode must set explicitFullPermission=true: %+v", cb.calls)
+	}
+	if _, exists := cb.calls[2].Payload["explicitFullPermission"]; exists {
+		t.Fatalf("mode=auto must not set explicitFullPermission: %+v", cb.calls[2].Payload)
+	}
+}
