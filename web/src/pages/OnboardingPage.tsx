@@ -10,7 +10,7 @@ import { BrandMark, BrandWordmark } from '../components/Icons';
 import { PairDialog } from '../components/PairDialog';
 import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
 import { SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
-import { resolveEffectiveLocalMachineId } from '../lib/ide';
+import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { resolveMachineLatency } from '../lib/v41';
 import { workspaceKey } from '../preview/mode';
@@ -26,9 +26,15 @@ export function OnboardingPage({ boot }: { boot: BootstrapResponse }) {
   const autoProbedRef = useRef(false);
   const inDesktop = isDesktopShell();
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
-    boot.setup?.currentMachineId || storedLocalId,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId,
+      storedLocalSource,
+      serverCurrentMachineId: boot.setup?.currentMachineId,
+    }),
+    boot.setup?.currentMachineId,
   );
   const activeDutyId = boot.setup?.activeDutyMachineId || '';
 

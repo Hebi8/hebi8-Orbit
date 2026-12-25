@@ -219,7 +219,7 @@ export function IdeOpenButton({
 
   const handleClaimLocal = () => {
     if (!targetMachineId) return;
-    setLocalMachineId(targetMachineId);
+    setLocalMachineId(targetMachineId, 'explicit');
     closeMenu();
     toast('已设为当前本机，后续直接本地打开');
   };

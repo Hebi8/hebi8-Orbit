@@ -49,9 +49,53 @@ export function orderedIdeOptions(preferred?: IDEScheme): { id: IDEScheme; label
   return [IDE_OPTIONS[idx], ...IDE_OPTIONS.slice(0, idx), ...IDE_OPTIONS.slice(idx + 1)];
 }
 
+export function isLoopbackHostname(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1') return true;
+  const parts = h.split('.');
+  if (parts.length !== 4 || parts[0] !== '127') return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
+export function readDesktopHubOriginMeta(): string {
+  if (typeof document === 'undefined') return '';
+  return document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]')?.content?.trim() ?? '';
+}
+
 export function readDesktopLocalMachineIdMeta(): string {
   if (typeof document === 'undefined') return '';
   return document.querySelector<HTMLMetaElement>('meta[name="orbit-local-machine-id"]')?.content?.trim() ?? '';
+}
+
+/**
+ * True when running inside the desktop loopback gateway connected to a non-loopback Hub
+ * without an injected `orbit-local-machine-id` meta (authoritatively a viewer-only remote profile).
+ */
+export function isDesktopRemoteViewerOnly(): boolean {
+  const hubOrigin = readDesktopHubOriginMeta();
+  if (!hubOrigin) return false;
+  if (readDesktopLocalMachineIdMeta()) return false;
+  try {
+    return !isLoopbackHostname(new URL(hubOrigin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveStoredOrServerLocalMachineId(params: {
+  storedLocalId?: string;
+  storedLocalSource?: '' | 'auto' | 'explicit';
+  serverCurrentMachineId?: string;
+  desktopViewerOnly?: boolean;
+}): string {
+  const stored = (params.storedLocalId ?? '').trim();
+  if (params.storedLocalSource === 'explicit' && stored) {
+    return stored;
+  }
+  if (params.desktopViewerOnly || isDesktopRemoteViewerOnly()) {
+    return '';
+  }
+  return (params.serverCurrentMachineId ?? '').trim() || stored;
 }
 
 const SSH_ALIAS_STORAGE_PREFIX = workspaceKey('orbit.sshAlias.');
@@ -125,9 +169,7 @@ export function resolveClientLocalMachineId(params: {
   if (params.hostname !== undefined) {
     host = params.hostname;
   } else {
-    const hubOrigin = typeof document !== 'undefined'
-      ? document.querySelector<HTMLMetaElement>('meta[name="orbit-hub-origin"]')?.content?.trim() ?? ''
-      : '';
+    const hubOrigin = readDesktopHubOriginMeta();
     if (hubOrigin) {
       try {
         host = new URL(hubOrigin).hostname;
@@ -138,7 +180,7 @@ export function resolveClientLocalMachineId(params: {
       host = window.location.hostname;
     }
   }
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const isLoopback = isLoopbackHostname(host);
   if (!isLoopback) return '';
   const hubLocal = (params.hubCurrentMachineId ?? '').trim();
   if (hubLocal) return hubLocal;

@@ -4,7 +4,7 @@ import { ArrowLeftRight, SlidersHorizontal } from 'lucide-react';
 import type { HubHostView, MachineView } from '../generated/protocol';
 import { api, errMsg, isDesktopShell, openDesktopSetup } from '../lib/api';
 import { cleanMachineName, humanResourceLabel } from '../lib/format';
-import { resolveEffectiveLocalMachineId } from '../lib/ide';
+import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths } from '../lib/router';
 import { resolveMachineLatency } from '../lib/v41';
@@ -78,6 +78,7 @@ export function MachinesPopover({
   const machines = useVisibleMachines(initialMachines);
   const setOpen = useWorkbenchStore((s) => s.setMachinesOpen);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
   const latency = useWorkbenchStore((s) => s.hubLatency);
@@ -91,7 +92,15 @@ export function MachinesPopover({
   const [draftName, setDraftName] = useState(workspaceName);
   const ime = useImeGuard();
 
-  const effectiveLocalId = resolveEffectiveLocalMachineId(machines, currentMachineId || storedLocalId);
+  const effectiveLocalId = resolveEffectiveLocalMachineId(
+    machines,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId,
+      storedLocalSource,
+      serverCurrentMachineId: currentMachineId,
+    }),
+    currentMachineId,
+  );
   const summary = summarizeFleetUpdates(fleet.data, isDesktopShell() ? desktop.data : undefined, { localDesktopId: effectiveLocalId });
   const onlineCount = machines.filter((m) => m.status === 'online').length;
   const anyOnline = pureHub || machines.length === 0 || onlineCount > 0;

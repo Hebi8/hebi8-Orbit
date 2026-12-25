@@ -364,9 +364,13 @@ func LoadClientConfig(configDir, explicitURLFlag string) (ClientConfig, error) {
 	return cfg, nil
 }
 
-// resolveLocalRunnerMachineID returns the local machine ID for the active Hub profile
-// only when this client runs a local Runner (viewer-only profiles return "").
+// resolveLocalRunnerMachineID returns the local machine ID for the specified Hub profile
+// only when this client runs a local Runner (viewer-only or empty Hub returns "").
 func resolveLocalRunnerMachineID(configDir, hubURL string) string {
+	hubURL = strings.TrimSpace(hubURL)
+	if hubURL == "" {
+		return ""
+	}
 	cfg, err := LoadClientConfig(configDir, hubURL)
 	if err != nil || !cfg.RunLocalRunner {
 		return ""

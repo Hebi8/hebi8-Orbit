@@ -13,21 +13,29 @@ function expandHomeDir(raw: string, homeDir: string): string {
   return raw;
 }
 
-function normalizeHttpOrigin(raw: string): string | null {
+function isLoopbackHostPrefix(lower: string): boolean {
+  if (
+    lower.startsWith('localhost') ||
+    lower.startsWith('0.0.0.0') ||
+    lower.startsWith('[::]') ||
+    lower.startsWith('[::1]') ||
+    lower.startsWith(':::')
+  ) {
+    return true;
+  }
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:[:/]|$)/.exec(lower);
+  if (!m) return false;
+  return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+}
+
+function normalizeHttpOrigin(raw: string, defaultScheme?: 'http' | 'https'): string | null {
   let trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith(':')) {
     trimmed = `http://127.0.0.1${trimmed}`;
   } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
-    const lower = trimmed.toLowerCase();
-    const isLocalHost =
-      lower.startsWith('127.0.0.1') ||
-      lower.startsWith('localhost') ||
-      lower.startsWith('0.0.0.0') ||
-      lower.startsWith('[::]') ||
-      lower.startsWith('[::1]') ||
-      lower.startsWith(':::');
-    trimmed = `${isLocalHost ? 'http' : 'https'}://${trimmed}`;
+    const scheme = defaultScheme ?? (isLoopbackHostPrefix(trimmed.toLowerCase()) ? 'http' : 'https');
+    trimmed = `${scheme}://${trimmed}`;
   }
   if (trimmed.startsWith('http://:::')) {
     trimmed = `http://127.0.0.1:${trimmed.slice('http://:::'.length)}`;
@@ -86,7 +94,7 @@ export function resolveDevHubProxyTargets(opts?: {
       if (fs.existsSync(hubYamlPath)) {
         const listenAddr = parseHubYamlListenAddr(fs.readFileSync(hubYamlPath, 'utf8'));
         if (listenAddr) {
-          httpTarget = normalizeHttpOrigin(listenAddr);
+          httpTarget = normalizeHttpOrigin(listenAddr, 'http');
         }
       }
     } catch {

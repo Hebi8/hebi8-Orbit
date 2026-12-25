@@ -1317,3 +1317,152 @@ func TestRevokeClientWSWithStalledPeerReturnsPromptly(t *testing.T) {
 		t.Fatalf("expected 1008 Policy Violation on readerConn, got status=%v err=%v", st, closedErr)
 	}
 }
+
+func TestViewerOnlyPairingHandoffAndBootstrapKeepEmptyMachineID(t *testing.T) {
+	t.Parallel()
+	_, ts, _, _ := newOnboardingTestServer(t, true)
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	// 1. Direct loopback devToken handoff still infers the Hub's local_ws machineId ("primary-box").
+	localHandoffResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/handoff", nil, devHdrs)
+	defer localHandoffResp.Body.Close()
+	if localHandoffResp.StatusCode != http.StatusOK {
+		t.Fatalf("devToken handoff status=%d", localHandoffResp.StatusCode)
+	}
+	var localHO protocol.AuthHandoffResponse
+	if err := json.NewDecoder(localHandoffResp.Body).Decode(&localHO); err != nil {
+		t.Fatal(err)
+	}
+	localClaimResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/handoff/claim", protocol.ClaimAuthHandoffRequest{
+		Code: localHO.Code,
+	}, map[string]string{"X-Orbit-Request": "1"})
+	defer localClaimResp.Body.Close()
+	var localClaimed protocol.ClaimAuthHandoffResponse
+	if err := json.NewDecoder(localClaimResp.Body).Decode(&localClaimed); err != nil {
+		t.Fatal(err)
+	}
+	if localClaimed.MachineID != "primary-box" {
+		t.Fatalf("expected loopback devToken handoff to infer primary-box, got %q", localClaimed.MachineID)
+	}
+
+	// 2. Viewer-only client pairing -> handoff -> claim -> bootstrap MUST NEVER inherit primary-box.
+	codeResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/codes", protocol.CreatePairingCodeRequest{
+		Scope: protocol.PairingScopeClient,
+	}, devHdrs)
+	defer codeResp.Body.Close()
+	if codeResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create client pairing code status=%d", codeResp.StatusCode)
+	}
+	var created protocol.CreatePairingCodeResponse
+	if err := json.NewDecoder(codeResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+
+	claimPairResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/claim", protocol.ClaimPairingRequest{
+		Code:       created.Code,
+		WantRunner: false,
+		WantClient: true,
+		Machine:    &protocol.ClaimMachineInfo{DisplayName: "viewer-laptop"},
+	}, map[string]string{"X-Orbit-Request": "1"})
+	defer claimPairResp.Body.Close()
+	if claimPairResp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer-only pairing claim status=%d", claimPairResp.StatusCode)
+	}
+	var paired protocol.ClaimPairingResponse
+	if err := json.NewDecoder(claimPairResp.Body).Decode(&paired); err != nil {
+		t.Fatal(err)
+	}
+	if paired.MachineID != "" || paired.ClientToken == "" {
+		t.Fatalf("viewer-only pairing returned unexpected identity: machineId=%q tokenEmpty=%v", paired.MachineID, paired.ClientToken == "")
+	}
+
+	viewerHandoffResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/handoff", nil, map[string]string{
+		"Authorization":   "Bearer " + paired.ClientToken,
+		"X-Orbit-Request": "1",
+	})
+	defer viewerHandoffResp.Body.Close()
+	if viewerHandoffResp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer-only handoff status=%d", viewerHandoffResp.StatusCode)
+	}
+	var viewerHO protocol.AuthHandoffResponse
+	if err := json.NewDecoder(viewerHandoffResp.Body).Decode(&viewerHO); err != nil {
+		t.Fatal(err)
+	}
+
+	viewerClaimResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/handoff/claim", protocol.ClaimAuthHandoffRequest{
+		Code: viewerHO.Code,
+	}, map[string]string{"X-Orbit-Request": "1"})
+	defer viewerClaimResp.Body.Close()
+	if viewerClaimResp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer-only handoff claim status=%d", viewerClaimResp.StatusCode)
+	}
+	var viewerClaimed protocol.ClaimAuthHandoffResponse
+	if err := json.NewDecoder(viewerClaimResp.Body).Decode(&viewerClaimed); err != nil {
+		t.Fatal(err)
+	}
+	if viewerClaimed.MachineID != "" {
+		t.Fatalf("viewer-only handoff leaked remote Hub machineId %q", viewerClaimed.MachineID)
+	}
+
+	bootResp := doOnbJSONReq(t, ts, http.MethodGet, "/api/bootstrap", nil, map[string]string{
+		"Authorization": "Bearer " + viewerClaimed.ClientToken,
+	})
+	defer bootResp.Body.Close()
+	if bootResp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer-only bootstrap status=%d", bootResp.StatusCode)
+	}
+	var boot protocol.BootstrapResponse
+	if err := json.NewDecoder(bootResp.Body).Decode(&boot); err != nil {
+		t.Fatal(err)
+	}
+	if boot.Setup == nil || boot.Setup.CurrentMachineID != "" {
+		t.Fatalf("viewer-only bootstrap leaked currentMachineId=%q", boot.Setup.CurrentMachineID)
+	}
+
+	// 3. Runner-bound pairing -> handoff -> claim -> bootstrap preserves the runner's own machineId.
+	runnerCodeResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/codes", protocol.CreatePairingCodeRequest{
+		Scope: protocol.PairingScopeBoth,
+	}, devHdrs)
+	defer runnerCodeResp.Body.Close()
+	var runnerCode protocol.CreatePairingCodeResponse
+	if err := json.NewDecoder(runnerCodeResp.Body).Decode(&runnerCode); err != nil {
+		t.Fatal(err)
+	}
+	runnerPairResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/pairing/claim", protocol.ClaimPairingRequest{
+		Code:       runnerCode.Code,
+		WantRunner: true,
+		WantClient: true,
+		Machine:    &protocol.ClaimMachineInfo{ProposedID: "mac-node", DisplayName: "Mac Node"},
+	}, map[string]string{"X-Orbit-Request": "1"})
+	defer runnerPairResp.Body.Close()
+	var runnerPaired protocol.ClaimPairingResponse
+	if err := json.NewDecoder(runnerPairResp.Body).Decode(&runnerPaired); err != nil {
+		t.Fatal(err)
+	}
+	if runnerPaired.MachineID != "mac-node" {
+		t.Fatalf("expected runner pairing machineId=mac-node, got %q", runnerPaired.MachineID)
+	}
+	runnerHOResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/handoff", nil, map[string]string{
+		"Authorization":   "Bearer " + runnerPaired.ClientToken,
+		"X-Orbit-Request": "1",
+	})
+	defer runnerHOResp.Body.Close()
+	var runnerHO protocol.AuthHandoffResponse
+	if err := json.NewDecoder(runnerHOResp.Body).Decode(&runnerHO); err != nil {
+		t.Fatal(err)
+	}
+	runnerClaimResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/auth/handoff/claim", protocol.ClaimAuthHandoffRequest{
+		Code: runnerHO.Code,
+	}, map[string]string{"X-Orbit-Request": "1"})
+	defer runnerClaimResp.Body.Close()
+	var runnerClaimed protocol.ClaimAuthHandoffResponse
+	if err := json.NewDecoder(runnerClaimResp.Body).Decode(&runnerClaimed); err != nil {
+		t.Fatal(err)
+	}
+	if runnerClaimed.MachineID != "mac-node" {
+		t.Fatalf("expected runner handoff machineId=mac-node, got %q", runnerClaimed.MachineID)
+	}
+}

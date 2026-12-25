@@ -18,7 +18,7 @@ import {
   useNetworkSettings,
 } from '../hooks/queries';
 import { api, errMsg, hasDesktopBridge, isDesktopShell } from '../lib/api';
-import { resolveEffectiveLocalMachineId } from '../lib/ide';
+import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { paths, replaceHash } from '../lib/router';
 import {
   applyHubMigrationToHandover,
@@ -78,6 +78,7 @@ export function SettingsPage({
   const desktopUpdateQ = useDesktopLocalUpdate(hasDesktopHelper);
 
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const hubMigration = useWorkbenchStore((s) => s.hubMigration);
 
   const net = netQ.data;
@@ -93,7 +94,12 @@ export function SettingsPage({
   }, [fleetHubVersion, hubHost?.hubVersion, qc]);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
-    boot.setup?.currentMachineId || storedLocalId,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId,
+      storedLocalSource,
+      serverCurrentMachineId: boot.setup?.currentMachineId,
+    }),
+    boot.setup?.currentMachineId,
   );
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(() =>

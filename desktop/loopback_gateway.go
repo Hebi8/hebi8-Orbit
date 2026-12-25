@@ -68,7 +68,7 @@ type LoopbackGatewayOptions struct {
 	PortFile          string
 	DistFS            fs.FS
 	GetSetupPort      func() int
-	GetLocalMachineID func() string
+	GetLocalMachineID func(hubURL string) string
 	HTTPClient        *http.Client
 	WSDialer          func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
 }
@@ -83,7 +83,7 @@ type LoopbackGateway struct {
 	cacheDir          string
 	distFS            fs.FS
 	getSetupPort      func() int
-	getLocalMachineID func() string
+	getLocalMachineID func(hubURL string) string
 	httpClient        *http.Client
 	wsDialer          func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
 
@@ -783,11 +783,11 @@ func (g *LoopbackGateway) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if hubURL != "" {
 		g.TriggerAssetSync(hubURL)
 	}
-	data := g.readIndexHTML(hubURL)
 	localMachineID := ""
-	if g.getLocalMachineID != nil {
-		localMachineID = strings.TrimSpace(g.getLocalMachineID())
+	if hubURL != "" && g.getLocalMachineID != nil {
+		localMachineID = strings.TrimSpace(g.getLocalMachineID(hubURL))
 	}
+	data := g.readIndexHTML(hubURL)
 	if hubURL != "" || localMachineID != "" {
 		data = injectHubOriginMeta(data, hubURL, localMachineID)
 	}

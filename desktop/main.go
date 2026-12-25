@@ -96,7 +96,7 @@ func main() {
 		PortFile:          filepath.Join(gwCacheBase, "gateway-port"),
 		DistFS:            distFS,
 		GetSetupPort:      runtimeMgr.DesktopHelperPort,
-		GetLocalMachineID: func() string { return resolveLocalRunnerMachineID(*configDir, getHubURL()) },
+		GetLocalMachineID: func(hubURL string) string { return resolveLocalRunnerMachineID(*configDir, hubURL) },
 	})
 	if err != nil {
 		log.Fatalf("h8o-client: start loopback gateway: %v", err)

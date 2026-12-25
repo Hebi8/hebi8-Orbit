@@ -42,7 +42,12 @@ import {
   taskTitle,
   type SessionMark,
 } from '../lib/format';
-import { buildIDEJump, ideLabel, resolveEffectiveLocalMachineId } from '../lib/ide';
+import {
+  buildIDEJump,
+  ideLabel,
+  resolveEffectiveLocalMachineId,
+  resolveStoredOrServerLocalMachineId,
+} from '../lib/ide';
 import { openInIDE } from '../lib/ideLaunch';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type ProjectTab } from '../lib/router';
@@ -68,9 +73,15 @@ function ProjectSettingsTab({
 }) {
   const qc = useQueryClient();
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
-    boot.setup?.currentMachineId || storedLocalId,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId,
+      storedLocalSource,
+      serverCurrentMachineId: boot.setup?.currentMachineId,
+    }),
+    boot.setup?.currentMachineId,
   );
   const activeDutyId = boot.setup?.activeDutyMachineId ?? '';
 

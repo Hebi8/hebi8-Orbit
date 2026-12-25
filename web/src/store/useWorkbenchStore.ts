@@ -17,6 +17,7 @@ import { isValidIDEScheme } from '../lib/ide';
 import { isPreview, workspaceKey } from '../preview/mode';
 
 export type ThemeMode = 'dark' | 'light';
+export type LocalMachineIdSource = '' | 'auto' | 'explicit';
 export type OrbitLocale = 'zh-CN' | 'ja-JP' | 'en-US';
 export const ORBIT_LOCALES: readonly OrbitLocale[] = ['zh-CN', 'ja-JP', 'en-US'];
 export const ORBIT_LOCALE_KEY = 'orbit.locale.v1';
@@ -174,6 +175,7 @@ interface WorkbenchState {
   agentAuthSessionsById: Record<string, AgentAuthSessionView>;
   hubMigration: HubMigrationNotice | null;
   localMachineId: string;
+  localMachineIdSource: LocalMachineIdSource;
   preferredIDE: IDEScheme;
   sshAliasRev: number;
   workspaceNameOverride: string;
@@ -215,7 +217,7 @@ interface WorkbenchState {
   applyAgentAuthSession: (session: AgentAuthSessionView) => void;
   clearAgentAuthSession: (machineId: string, adapter: string, sessionId: string) => void;
   setHubMigration: (notice: HubMigrationNotice | null) => void;
-  setLocalMachineId: (machineId: string) => void;
+  setLocalMachineId: (machineId: string, source?: 'auto' | 'explicit') => void;
   setPreferredIDE: (scheme: IDEScheme) => void;
   bumpSshAliasRev: () => void;
   setWorkspaceNameOverride: (name: string) => void;
@@ -293,6 +295,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   agentAuthSessionsById: {},
   hubMigration: null,
   localMachineId: readLS('orbit.localMachineId', ''),
+  localMachineIdSource: (() => {
+    const raw = readLS('orbit.localMachineIdSource', '');
+    return raw === 'explicit' || raw === 'auto' ? raw : '';
+  })(),
   preferredIDE: (() => {
     const raw = readLS('orbit.preferredIDE', '');
     return isValidIDEScheme(raw) ? raw : 'vscode';
@@ -441,9 +447,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return { agentAuthSessionsById: next };
     }),
   setHubMigration: (hubMigration) => set({ hubMigration }),
-  setLocalMachineId: (machineId) => {
-    writeLS('orbit.localMachineId', machineId);
-    set({ localMachineId: machineId });
+  setLocalMachineId: (machineId, source = 'explicit') => {
+    const trimmed = machineId.trim();
+    const cur = get();
+    if (source === 'auto' && cur.localMachineIdSource === 'explicit' && cur.localMachineId) {
+      return;
+    }
+    const nextSource: LocalMachineIdSource = trimmed ? source : '';
+    writeLS('orbit.localMachineId', trimmed);
+    writeLS('orbit.localMachineIdSource', nextSource);
+    set({ localMachineId: trimmed, localMachineIdSource: nextSource });
   },
   setPreferredIDE: (scheme) => {
     writeLS('orbit.preferredIDE', scheme);

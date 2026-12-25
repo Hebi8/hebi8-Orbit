@@ -7,11 +7,12 @@ import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { App } from '../src/App';
 import { FolderChangesCard } from '../src/components/FolderChangesCard';
 import { IdeOpenButton } from '../src/components/IdeOpenButton';
 import { MdLinkProvider } from '../src/components/Md';
 import { useBootstrap } from '../src/hooks/queries';
-import { api } from '../src/lib/api';
+import { api, detectAndRememberDesktopShell, setStoredClientToken } from '../src/lib/api';
 import { openInIDE } from '../src/lib/ideLaunch';
 import { resetPreferredIDESyncStateForTest, selectAndPersistPreferredIDE } from '../src/lib/idePreference';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
@@ -44,6 +45,7 @@ beforeEach(() => {
   store.setState({
     preferredIDE: 'vscode',
     localMachineId: '',
+    localMachineIdSource: '',
     folderChangesCollapsed: {},
     sshAliasRev: 0,
     toast: null,
@@ -56,8 +58,10 @@ afterEach(async () => {
   host.remove();
   document.head.querySelectorAll('meta[name="orbit-local-machine-id"], meta[name="orbit-hub-origin"]').forEach((el) => el.remove());
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   Object.assign(api, liveApi);
   localStorage.clear();
+  sessionStorage.clear();
   resetPreferredIDESyncStateForTest();
 });
 
@@ -283,22 +287,25 @@ test('resolveDevHubProxyTargets honors ORBIT_HUB_URL, parses hub.yaml listenAddr
       wsTarget: 'ws://127.0.0.1:4310',
     });
 
-    // 2. Reads ~/.config/hebi8-orbit/hub.yaml listenAddr variants.
+    // 2. Reads ~/.config/hebi8-orbit/hub.yaml listenAddr variants (always HTTP unless explicit https://).
     const cfgDir = join(fakeHome, '.config', 'hebi8-orbit');
     mkdirSync(cfgDir, { recursive: true });
-    for (const [yamlText, wantPort] of [
-      ['listenAddr: 127.0.0.1:4311\n', '4311'],
-      ['# listenAddr: 127.0.0.1:9999\nlistenAddr: ":4312"\n', '4312'],
-      ["listenAddr: '0.0.0.0:4313' # wildcard bind\n", '4313'],
+    for (const [yamlText, wantHttp, wantWs] of [
+      ['listenAddr: 127.0.0.1:4311\n', 'http://127.0.0.1:4311', 'ws://127.0.0.1:4311'],
+      ['listenAddr: 127.0.0.2:4311\n', 'http://127.0.0.2:4311', 'ws://127.0.0.2:4311'],
+      ['# listenAddr: 127.0.0.1:9999\nlistenAddr: ":4312"\n', 'http://127.0.0.1:4312', 'ws://127.0.0.1:4312'],
+      ["listenAddr: '0.0.0.0:4313' # wildcard bind\n", 'http://127.0.0.1:4313', 'ws://127.0.0.1:4313'],
+      ['listenAddr: "[::1]:4314"\n', 'http://[::1]:4314', 'ws://[::1]:4314'],
+      ['listenAddr: 192.0.2.10:4315\n', 'http://192.0.2.10:4315', 'ws://192.0.2.10:4315'],
     ]) {
       writeFileSync(join(cfgDir, 'hub.yaml'), yamlText, 'utf8');
       expect(resolveDevHubProxyTargets({ env: {}, homeDir: fakeHome })).toEqual({
-        httpTarget: `http://127.0.0.1:${wantPort}`,
-        wsTarget: `ws://127.0.0.1:${wantPort}`,
+        httpTarget: wantHttp,
+        wsTarget: wantWs,
       });
     }
 
-    // 3. Explicit ORBIT_HUB_URL overrides hub.yaml and maps https -> wss.
+    // 3. Explicit ORBIT_HUB_URL overrides hub.yaml, maps https -> wss, and keeps 127.0.0.0/8 on http/ws.
     expect(
       resolveDevHubProxyTargets({
         env: { ORBIT_HUB_URL: 'https://orbit.example.ts.net/' },
@@ -307,6 +314,15 @@ test('resolveDevHubProxyTargets honors ORBIT_HUB_URL, parses hub.yaml listenAddr
     ).toEqual({
       httpTarget: 'https://orbit.example.ts.net',
       wsTarget: 'wss://orbit.example.ts.net',
+    });
+    expect(
+      resolveDevHubProxyTargets({
+        env: { ORBIT_HUB_URL: '127.0.0.2:4311' },
+        homeDir: fakeHome,
+      }),
+    ).toEqual({
+      httpTarget: 'http://127.0.0.2:4311',
+      wsTarget: 'ws://127.0.0.2:4311',
     });
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
@@ -372,4 +388,225 @@ test('in-flight stale bootstrap response does not clobber a freshly selected pre
     expect(host.querySelector('[data-pref]')?.getAttribute('data-pref')).toBe('zed');
   });
   expect(store.getState().preferredIDE).toBe('zed');
+});
+
+test('rapid IDE switches serialize PATCH writes so Hub and reload always retain the final choice', async () => {
+  let hubPreferredIde = 'vscode';
+  const sentOrder = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseFirst;
+
+  api.updateNetworkSettings = vi.fn((req) => {
+    sentOrder.push(req.preferredIde);
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    const run = async () => {
+      if (sentOrder.length === 1) {
+        await new Promise((r) => {
+          releaseFirst = r;
+        });
+      }
+      hubPreferredIde = req.preferredIde;
+      inFlight -= 1;
+      return {
+        workspaceName: 'Home LAN',
+        externalGatewayEnabled: false,
+        externalGatewayCount: 0,
+        hubOrigin: 'https://orbit.example.ts.net',
+        tailscaleAvailable: false,
+        tailscaleShared: false,
+        preferredIde: hubPreferredIde,
+      };
+    };
+    return run();
+  });
+
+  // Switch rapidly: cursor -> antigravity -> zed while cursor PATCH is still blocked in flight.
+  const p1 = selectAndPersistPreferredIDE(qc, 'cursor');
+  const p2 = selectAndPersistPreferredIDE(qc, 'antigravity');
+  const p3 = selectAndPersistPreferredIDE(qc, 'zed');
+
+  // Only the first PATCH is in flight; subsequent switches wait and coalesce to 'zed'.
+  expect(sentOrder).toEqual(['cursor']);
+  expect(maxInFlight).toBe(1);
+  expect(store.getState().preferredIDE).toBe('zed');
+
+  releaseFirst();
+  await Promise.all([p1, p2, p3]);
+
+  expect(maxInFlight).toBe(1);
+  expect(sentOrder).toEqual(['cursor', 'zed']);
+  expect(hubPreferredIde).toBe('zed');
+
+  // Simulated reload: fresh bootstrap reflects Hub's final 'zed' state.
+  api.bootstrap = vi.fn(async () => ({
+    workspaceName: 'Home LAN',
+    setup: {
+      needsOnboarding: false,
+      readyAgents: 1,
+      onlineMachines: 1,
+      tailscaleAvailable: false,
+      tailscaleShared: false,
+      preferredIde: hubPreferredIde,
+    },
+    projects: [],
+    machines: [],
+    openInboxItems: [],
+    activeTasks: [],
+    paThreads: [],
+    paState: { status: 'idle' },
+    snapshotSeq: 5,
+  }));
+  const reloaded = await api.bootstrap();
+  expect(reloaded.setup?.preferredIde).toBe('zed');
+  expect(store.getState().preferredIDE).toBe('zed');
+});
+
+test('mounted App preserves explicit one-click local claim against bootstrap currentMachineId and blocks remote viewer-only misattribution', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
+  vi.stubGlobal('WebSocket', class {
+    static OPEN = 1;
+    close() {}
+  });
+  api.createWSTicket = vi.fn(async () => ({ ticket: 'tok' }));
+  api.listProjectTasks = vi.fn(async () => []);
+  api.getProjectSuggestions = vi.fn(async () => ({ projectId: 'proj-1', suggestions: [] }));
+  api.getMachineSSHCandidates = vi.fn(async () => ({
+    localConfigAvailable: false,
+    candidates: [],
+    allHosts: [],
+  }));
+  api.getBusBackplane = vi.fn(async () => ({
+    sampledAt: 1000,
+    busStatus: { enabled: false, healthy: false, managed: false },
+    presence: { status: 'online', updatedAt: 1000 },
+    counts: { armed: 0, openHopAlerts: 0 },
+    wakeTickets: [],
+    mailboxes: [],
+    subscriptions: [],
+    schedules: [],
+    recentFeedItems: [],
+    wakeGates: [],
+    reviewGates: [],
+    barriers: [],
+    wakeupEdges: [],
+    recentAlerts: [],
+    runnerSpools: [],
+    unavailable: [],
+  }));
+
+  const machines = [
+    {
+      machineId: 'machine-a',
+      displayName: 'Machine A',
+      transportMode: 'local_ws',
+      tailscaleHost: 'machine-a.example.ts.net',
+      status: 'online',
+      capabilities: ['primary-dev'],
+      resources: {},
+      updatedAt: 1000,
+    },
+    {
+      machineId: 'machine-b',
+      displayName: 'Machine B',
+      transportMode: 'remote_ws',
+      tailscaleHost: 'machine-b.example.ts.net',
+      status: 'online',
+      capabilities: ['primary-dev'],
+      resources: {},
+      updatedAt: 1000,
+    },
+  ];
+  const project = {
+    projectId: 'proj-1',
+    displayName: 'Orbit',
+    repoIdentity: 'git:orbit',
+    defaultBranch: 'master',
+    mirrorBarePath: '',
+    defaultCapability: 'primary-dev',
+    defaultAdapter: 'agy',
+    ideScheme: 'vscode',
+    anchors: { 'primary-dev': { machine: 'machine-b', repoPath: '/Users/orbit/repo' } },
+    activeTaskCount: 0,
+    blockedTaskCount: 0,
+    archived: false,
+    updatedAt: 1000,
+  };
+  const bootPayload = {
+    workspaceName: 'Home LAN',
+    setup: {
+      needsOnboarding: false,
+      readyAgents: 1,
+      onlineMachines: 2,
+      currentMachineId: 'machine-a',
+      tailscaleAvailable: true,
+      tailscaleShared: true,
+      preferredIde: 'vscode',
+    },
+    projects: [project],
+    machines,
+    openInboxItems: [],
+    activeTasks: [],
+    paThreads: [],
+    paState: { status: 'idle' },
+    snapshotSeq: 10,
+  };
+  api.bootstrap = vi.fn(async () => bootPayload);
+
+  // Part A: Explicit one-click claim in mounted App MUST NOT be overwritten by bootstrap currentMachineId ('machine-a').
+  setStoredClientToken('ock_browser_token');
+  window.happyDOM.setURL('https://orbit.example.ts.net/#/p/proj-1');
+  await render(h(App));
+
+  await vi.waitFor(() => {
+    expect(store.getState().localMachineId).toBe('machine-a');
+    expect(host.querySelector('.ide-main')?.getAttribute('title')).toContain('ssh ');
+  });
+
+  await click(host.querySelector('.ide-drop-btn'));
+  await click(document.body.querySelector('.ide-claim-local'));
+
+  expect(store.getState().localMachineId).toBe('machine-b');
+  expect(store.getState().localMachineIdSource).toBe('explicit');
+  expect(store.getState().toast?.text).toBe('已设为当前本机，后续直接本地打开');
+
+  // Force a fresh bootstrap refetch returning 'machine-a' again; explicit claim 'machine-b' MUST hold.
+  await act(async () => {
+    await qc.refetchQueries({ queryKey: ['bootstrap'] });
+  });
+  expect(store.getState().localMachineId).toBe('machine-b');
+  expect(store.getState().localMachineIdSource).toBe('explicit');
+  expect(host.querySelector('.ide-main')?.getAttribute('title')).not.toContain('ssh ');
+
+  // Part B: Remote desktop viewer-only gateway (orbit-hub-origin remote, NO orbit-local-machine-id)
+  // MUST NOT trust server-inferred machineId from handoff or bootstrap.
+  await act(async () => root.unmount());
+  qc.clear();
+  localStorage.clear();
+  sessionStorage.clear();
+  store.setState({ localMachineId: '', localMachineIdSource: '', toast: null });
+  root = createRoot(host);
+
+  const originMeta = document.createElement('meta');
+  originMeta.name = 'orbit-hub-origin';
+  originMeta.content = 'https://machine-a.example.ts.net';
+  document.head.appendChild(originMeta);
+
+  window.happyDOM.setURL('http://127.0.0.1:54321/?orbitDesktop=1&desktopHelper=4321#/p/proj-1');
+  detectAndRememberDesktopShell();
+  api.requestDesktopAuthHandoff = vi.fn(async () => ({ code: 'ahc_viewer' }));
+  api.claimAuthHandoff = vi.fn(async () => ({ clientToken: 'ock_viewer', machineId: 'machine-a' }));
+  api.bootstrap = vi.fn(async () => ({
+    ...bootPayload,
+    projects: [{ ...project, anchors: { 'primary-dev': { machine: 'machine-a', repoPath: '/home/orbit/repo' } } }],
+  }));
+
+  await render(h(App));
+  await vi.waitFor(() => {
+    expect(host.querySelector('.ide-main')).toBeTruthy();
+  });
+
+  expect(store.getState().localMachineId).toBe('');
+  expect(host.querySelector('.ide-main')?.getAttribute('title')).toContain('ssh ');
 });

@@ -31,9 +31,11 @@ import {
 import { recheckAppShell } from './lib/appShell';
 import { cleanMachineName, hasUrgentSession } from './lib/format';
 import {
+  isDesktopRemoteViewerOnly,
   isValidIDEScheme,
   readDesktopLocalMachineIdMeta,
   resolveEffectiveLocalMachineId,
+  resolveStoredOrServerLocalMachineId,
 } from './lib/ide';
 import { hasPendingPreferredIDEWrite } from './lib/idePreference';
 import { useImeGuard } from './lib/ime';
@@ -366,8 +368,8 @@ function AuthHandoffScreen({ code }: { code: string }) {
       .then((res) => {
         if (cancelled) return;
         setStoredClientToken(res.clientToken);
-        if (res.machineId) {
-          setLocalMachineId(res.machineId);
+        if (res.machineId && !isDesktopRemoteViewerOnly()) {
+          setLocalMachineId(res.machineId, 'auto');
         }
         replaceHash(paths.home());
       })
@@ -466,45 +468,72 @@ export function App() {
 
   const boot = bootQ.data;
   const storedLocalMachineId = useWorkbenchStore((s) => s.localMachineId);
+  const localMachineIdSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const setLocalMachineId = useWorkbenchStore((s) => s.setLocalMachineId);
   const setPreferredIDE = useWorkbenchStore((s) => s.setPreferredIDE);
   const failoverBannerDismissedKey = useWorkbenchStore((s) => s.failoverBannerDismissedKey);
   const dismissFailoverBanner = useWorkbenchStore((s) => s.dismissFailoverBanner);
+  const [desktopViewerOnly, setDesktopViewerOnly] = useState(() => isDesktopRemoteViewerOnly());
 
   // Hydrate desktop local machine identity from gateway-injected meta or desktop bridge
   // when localStorage does not yet record one (e.g. Tailscale origin on a local mac-node).
+  // Authoritative viewer-only remote profiles clear stale auto-inferred IDs without overriding explicit claims.
   useEffect(() => {
-    if (isPreview || storedLocalMachineId) return;
-    const metaId = readDesktopLocalMachineIdMeta();
-    if (metaId) {
-      setLocalMachineId(metaId);
+    if (isPreview) return;
+    const { localMachineId, localMachineIdSource: src } = useWorkbenchStore.getState();
+    if (isDesktopRemoteViewerOnly()) {
+      setDesktopViewerOnly(true);
+      if (localMachineId && src !== 'explicit') {
+        setLocalMachineId('', 'auto');
+      }
       return;
     }
-    if (!hasDesktopBridge()) return;
+    if (src === 'explicit' && localMachineId) return;
+    const metaId = readDesktopLocalMachineIdMeta();
+    if (metaId) {
+      setDesktopViewerOnly(false);
+      if (metaId !== localMachineId) {
+        setLocalMachineId(metaId, 'auto');
+      }
+      return;
+    }
+    if (localMachineId || !hasDesktopBridge()) return;
     let cancelled = false;
     void api
       .getDesktopUpdateStatus()
       .then((status) => {
         if (cancelled) return;
+        const cur = useWorkbenchStore.getState();
+        if (status.localRunnerId === '') {
+          setDesktopViewerOnly(true);
+          if (cur.localMachineId && cur.localMachineIdSource !== 'explicit') {
+            setLocalMachineId('', 'auto');
+          }
+          return;
+        }
         const runnerId = status.localRunnerId?.trim();
-        if (runnerId && !useWorkbenchStore.getState().localMachineId) {
-          setLocalMachineId(runnerId);
+        if (runnerId && !cur.localMachineId) {
+          setDesktopViewerOnly(false);
+          setLocalMachineId(runnerId, 'auto');
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [storedLocalMachineId, setLocalMachineId]);
+  }, [setLocalMachineId]);
 
   // Auto-hydrate current client device identity from server-authenticated bootstrap
-  // (fixes Mac mini desktop client mistakenly displaying hub's local_ws machine as "本机").
+  // without ever overriding an explicit user claim or a remote viewer-only desktop profile.
+  const serverCurrentMachineId = confirmedBoot?.setup?.currentMachineId;
   useEffect(() => {
-    const serverCurrent = confirmedBoot?.setup?.currentMachineId;
-    if (serverCurrent && serverCurrent !== storedLocalMachineId) {
-      setLocalMachineId(serverCurrent);
+    if (!serverCurrentMachineId || desktopViewerOnly || isDesktopRemoteViewerOnly()) return;
+    const { localMachineId, localMachineIdSource: src } = useWorkbenchStore.getState();
+    if (src === 'explicit' && localMachineId) return;
+    if (serverCurrentMachineId !== localMachineId) {
+      setLocalMachineId(serverCurrentMachineId, 'auto');
     }
-  }, [confirmedBoot?.setup?.currentMachineId, storedLocalMachineId, setLocalMachineId]);
+  }, [serverCurrentMachineId, desktopViewerOnly, setLocalMachineId]);
 
   // Sync global preferred IDE from confirmed Hub bootstrap without clobbering in-flight local picks.
   const serverPreferredIDE = confirmedBoot?.setup?.preferredIde;
@@ -602,7 +631,12 @@ export function App() {
   const showFailoverBanner = isFailoverActive && failoverBannerDismissedKey !== failoverKey;
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
-    boot.setup?.currentMachineId || storedLocalMachineId,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId: storedLocalMachineId,
+      storedLocalSource: localMachineIdSource,
+      serverCurrentMachineId: boot.setup?.currentMachineId,
+      desktopViewerOnly,
+    }),
     boot.setup?.currentMachineId,
   );
   const primaryName = primaryMachine ? primaryMachine.displayAlias || cleanMachineName(primaryMachine) : primaryDutyId;

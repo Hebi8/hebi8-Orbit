@@ -30,56 +30,60 @@ func TestNetworkSettingsPreferredIDEPersistenceAndBootstrapProjection(t *testing
 		t.Fatalf("expected empty bootstrap preferredIde, got %+v", initialBoot.Setup)
 	}
 
-	// 2. PATCH valid values (including trimmed/mixed-case) persists and projects into bootstrap.
-	for _, tc := range []struct {
-		raw  string
-		want protocol.IDEScheme
-	}{
-		{raw: "vscode", want: protocol.IDEVSCode},
-		{raw: "  Cursor  ", want: protocol.IDECursor},
-		{raw: "antigravity", want: protocol.IDEAntigravity},
-		{raw: "zed", want: protocol.IDEZed},
+	// 2. PATCH valid protocol enum values persists and projects into bootstrap.
+	for _, want := range []protocol.IDEScheme{
+		protocol.IDEVSCode,
+		protocol.IDECursor,
+		protocol.IDEAntigravity,
+		protocol.IDEZed,
 	} {
 		var net protocol.NetworkSettingsView
-		raw := decodedResponse(t, transportRequest(s, "PATCH", "/api/network/settings", `{"preferredIde":"`+tc.raw+`"}`))
+		raw := decodedResponse(t, transportRequest(s, "PATCH", "/api/network/settings", `{"preferredIde":"`+string(want)+`"}`))
 		if err := json.Unmarshal(raw, &net); err != nil {
 			t.Fatal(err)
 		}
-		if net.PreferredIDE != tc.want {
-			t.Fatalf("PATCH preferredIde=%q -> view %q, want %q", tc.raw, net.PreferredIDE, tc.want)
+		if net.PreferredIDE != want {
+			t.Fatalf("PATCH preferredIde=%q -> view %q, want %q", want, net.PreferredIDE, want)
 		}
 		var boot protocol.BootstrapResponse
 		if err := json.Unmarshal(decodedResponse(t, transportRequest(s, "GET", "/api/bootstrap", "")), &boot); err != nil {
 			t.Fatal(err)
 		}
-		if boot.Setup == nil || boot.Setup.PreferredIDE != tc.want {
-			t.Fatalf("GET /api/bootstrap preferredIde=%q, want %q", boot.Setup.PreferredIDE, tc.want)
+		if boot.Setup == nil || boot.Setup.PreferredIDE != want {
+			t.Fatalf("GET /api/bootstrap preferredIde=%q, want %q", boot.Setup.PreferredIDE, want)
 		}
 	}
 
-	// 3. Invalid preferredIde returns 400 ERR_INVALID_IDE_SCHEME without clobbering stored value.
-	badRec := transportRequest(s, "PATCH", "/api/network/settings", `{"preferredIde":"notepad"}`)
-	if badRec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid preferredIde status=%d want 400", badRec.Code)
-	}
-	badBody := badRec.Body.Bytes()
-	if badRec.Header().Get("Content-Encoding") == "gzip" {
-		zr, err := gzip.NewReader(badRec.Body)
+	// 3. Invalid preferredIde values (including whitespace-only and mixed-case) return 400 ERR_INVALID_IDE_SCHEME
+	// without clearing or mutating the previously stored "zed" value.
+	for _, invalid := range []string{"   ", "\t", "Cursor", "  vscode  ", "notepad"} {
+		payload, err := json.Marshal(map[string]string{"preferredIde": invalid})
 		if err != nil {
 			t.Fatal(err)
 		}
-		badBody, err = io.ReadAll(zr)
-		_ = zr.Close()
-		if err != nil {
+		badRec := transportRequest(s, "PATCH", "/api/network/settings", string(payload))
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid preferredIde %q status=%d want 400", invalid, badRec.Code)
+		}
+		badBody := badRec.Body.Bytes()
+		if badRec.Header().Get("Content-Encoding") == "gzip" {
+			zr, err := gzip.NewReader(badRec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			badBody, err = io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		var apiErr protocol.APIError
+		if err := json.Unmarshal(badBody, &apiErr); err != nil {
 			t.Fatal(err)
 		}
-	}
-	var apiErr protocol.APIError
-	if err := json.Unmarshal(badBody, &apiErr); err != nil {
-		t.Fatal(err)
-	}
-	if apiErr.Code != "ERR_INVALID_IDE_SCHEME" {
-		t.Fatalf("unexpected error code %q, want ERR_INVALID_IDE_SCHEME", apiErr.Code)
+		if apiErr.Code != "ERR_INVALID_IDE_SCHEME" {
+			t.Fatalf("invalid preferredIde %q code=%q want ERR_INVALID_IDE_SCHEME", invalid, apiErr.Code)
+		}
 	}
 	var afterBad protocol.BootstrapResponse
 	if err := json.Unmarshal(decodedResponse(t, transportRequest(s, "GET", "/api/bootstrap", "")), &afterBad); err != nil {
@@ -89,7 +93,7 @@ func TestNetworkSettingsPreferredIDEPersistenceAndBootstrapProjection(t *testing
 		t.Fatalf("invalid PATCH mutated stored preferredIde to %q", afterBad.Setup.PreferredIDE)
 	}
 
-	// 4. Empty string clears custom preferredIde back to empty.
+	// 4. Exact empty string clears custom preferredIde back to empty.
 	var cleared protocol.NetworkSettingsView
 	if err := json.Unmarshal(decodedResponse(t, transportRequest(s, "PATCH", "/api/network/settings", `{"preferredIde":""}`)), &cleared); err != nil {
 		t.Fatal(err)

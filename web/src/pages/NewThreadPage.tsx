@@ -40,7 +40,7 @@ import {
 import { api, errMsg } from '../lib/api';
 import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
-import { resolveEffectiveLocalMachineId } from '../lib/ide';
+import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
@@ -127,9 +127,15 @@ export function NewThreadPage({
     () => boot.machines.filter((mach) => mach.transportMode !== 'ssh_outbound'),
     [boot.machines],
   );
+  const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
-    boot.setup?.currentMachineId || storedLocalId,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId,
+      storedLocalSource,
+      serverCurrentMachineId: boot.setup?.currentMachineId,
+    }),
+    boot.setup?.currentMachineId,
   );
   const activeDutyId = boot.setup?.activeDutyMachineId ?? '';
 

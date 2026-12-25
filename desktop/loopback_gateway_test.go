@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -861,8 +862,8 @@ func TestLoopbackGatewayLocalMachineMetaInjection(t *testing.T) {
 		DistFS: fstest.MapFS{
 			"index.html": {Data: baseHTML},
 		},
-		GetLocalMachineID: func() string {
-			return resolveLocalRunnerMachineID(cfgDir, hubURL)
+		GetLocalMachineID: func(targetHubURL string) string {
+			return resolveLocalRunnerMachineID(cfgDir, targetHubURL)
 		},
 	})
 	if err != nil {
@@ -910,5 +911,109 @@ func TestLoopbackGatewayLocalMachineMetaInjection(t *testing.T) {
 	}
 	if strings.Contains(string(body2), `orbit-local-machine-id`) {
 		t.Fatalf("unexpected orbit-local-machine-id in viewer-only mode: %s", body2)
+	}
+}
+
+type hookOpenFS struct {
+	base   fs.FS
+	onOpen func(name string)
+}
+
+func (h hookOpenFS) Open(name string) (fs.File, error) {
+	if h.onOpen != nil {
+		h.onOpen(name)
+	}
+	return h.base.Open(name)
+}
+
+func TestLoopbackGatewayIndexDoesNotMixIdentitiesAcrossHubSwitch(t *testing.T) {
+	baseHTML := []byte(`<!doctype html><html><head><title>Orbit</title></head><body><div id="root"></div></body></html>`)
+	cfgDir := t.TempDir()
+	const (
+		hubViewer = "https://viewer-a.example.ts.net"
+		hubRunner = "https://runner-b.example.ts.net"
+	)
+
+	cfg := ClientConfig{
+		ActiveNetworkID: "net_viewer",
+		HubURL:          hubViewer,
+		Mode:            "remote",
+		RunLocalRunner:  false,
+		Networks: []NetworkProfile{
+			{
+				ID:             "net_viewer",
+				Mode:           "remote",
+				HubURL:         hubViewer,
+				ClientToken:    "ock_viewer_token",
+				RunLocalRunner: false,
+			},
+			{
+				ID:             "net_runner",
+				Mode:           "remote",
+				HubURL:         hubRunner,
+				ClientToken:    "ock_runner_token",
+				MachineID:      "mac-node",
+				RunLocalRunner: true,
+			},
+		},
+	}
+	if err := SaveClientConfig(cfgDir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var gw *LoopbackGateway
+	var switched atomic.Bool
+	gw, err := NewLoopbackGateway(LoopbackGatewayOptions{
+		CacheDir: t.TempDir(),
+		DistFS: hookOpenFS{
+			base: fstest.MapFS{
+				"index.html": {Data: baseHTML},
+			},
+			onOpen: func(name string) {
+				if name == "index.html" && switched.CompareAndSwap(false, true) {
+					// Simulate switching from viewer A to runner B mid-index-read.
+					cfg.ActivateNetwork("net_runner")
+					_ = SaveClientConfig(cfgDir, cfg)
+					gw.SetTarget(hubRunner, "ock_runner_token", "remote")
+				}
+			},
+		},
+		GetLocalMachineID: func(targetHubURL string) string {
+			return resolveLocalRunnerMachineID(cfgDir, targetHubURL)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gw.SetTarget(hubViewer, "ock_viewer_token", "remote")
+
+	// First request started on viewer-only hubViewer and switched to runner hubRunner mid-read:
+	// it must emit hubViewer's origin WITHOUT hubRunner's local machine ID.
+	resp1, err := http.Get(gw.Origin() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	s1 := string(body1)
+	if !strings.Contains(s1, `<meta name="orbit-hub-origin" content="`+hubViewer+`">`) {
+		t.Fatalf("expected hubViewer origin on in-flight request, got: %s", s1)
+	}
+	if strings.Contains(s1, `orbit-local-machine-id`) {
+		t.Fatalf("cross-Hub identity leak: hubRunner machineId injected into hubViewer index: %s", s1)
+	}
+
+	// Subsequent request targets hubRunner cleanly and gets both hubRunner origin and mac-node local machine ID.
+	resp2, err := http.Get(gw.Origin() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	s2 := string(body2)
+	if !strings.Contains(s2, `<meta name="orbit-hub-origin" content="`+hubRunner+`">`) ||
+		!strings.Contains(s2, `<meta name="orbit-local-machine-id" content="mac-node">`) {
+		t.Fatalf("expected hubRunner origin and mac-node meta after switch, got: %s", s2)
 	}
 }

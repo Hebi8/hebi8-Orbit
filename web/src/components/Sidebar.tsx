@@ -32,7 +32,7 @@ import {
   type SeenTaskMap,
   type SessionMark,
 } from '../lib/format';
-import { resolveEffectiveLocalMachineId } from '../lib/ide';
+import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { navigate, paths, type Route } from '../lib/router';
 import { saveProjectTasks } from '../lib/viewCache';
 import { resolveHebi8NavMark } from '../lib/v41';
@@ -469,9 +469,15 @@ function WorkspaceFooterButton({
     primaryDutyId !== activeDutyId &&
     (!primaryMachine || primaryMachine.status !== 'online');
 
+  const storedLocalSource = useWorkbenchStore((s) => s.localMachineIdSource);
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     machines,
-    boot.setup?.currentMachineId || storedLocalId,
+    resolveStoredOrServerLocalMachineId({
+      storedLocalId,
+      storedLocalSource,
+      serverCurrentMachineId: boot.setup?.currentMachineId,
+    }),
+    boot.setup?.currentMachineId,
   );
   const hubMachine = machines.find((m) => m.transportMode === 'local_ws');
   const isLoopbackHost =

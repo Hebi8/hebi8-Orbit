@@ -508,8 +508,10 @@ func (s *Server) handleCreateAuthHandoff(w http.ResponseWriter, r *http.Request)
 			sourceTokenHash = store.HashSecret(bearer)
 		}
 	}
-	// If the caller didn't come via a machine-bound client token, infer local_ws machineId for local Desktop handoff.
-	if machineID == "" {
+	// Only infer the Hub's local_ws machineId for direct loopback dev-token / dev-open handoffs.
+	// A paired client-only token (authClientToken with empty machineID) belongs to a viewer-only
+	// device and must never inherit the Hub's local_ws machine identity.
+	if machineID == "" && kind != authClientToken && isLoopbackAddr(r.RemoteAddr) && !hasReverseProxyHeaders(r) {
 		s.mu.RLock()
 		for id, m := range s.machines.Machines {
 			if m.Transport == protocol.TransportLocalWS {

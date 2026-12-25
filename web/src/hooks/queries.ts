@@ -35,7 +35,7 @@ import {
   type BoundAttemptRawSync,
 } from '../lib/attemptStream';
 import { isAttemptLive } from '../lib/format';
-import { resolveClientLocalMachineId } from '../lib/ide';
+import { isDesktopRemoteViewerOnly, resolveClientLocalMachineId } from '../lib/ide';
 import { getPreferredIDEWriteSeq, hasPendingPreferredIDEWrite } from '../lib/idePreference';
 import { useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
 
@@ -202,7 +202,9 @@ export function useBootstrap(enabled = true, onAuthRestored?: () => void) {
       const { clientToken, machineId } = await api.claimAuthHandoff(code);
       setStoredClientToken(clientToken);
       setStoredDevToken('');
-      if (machineId) useWorkbenchStore.getState().setLocalMachineId(machineId);
+      if (machineId && !isDesktopRemoteViewerOnly()) {
+        useWorkbenchStore.getState().setLocalMachineId(machineId, 'auto');
+      }
       onAuthRestored?.();
       return true;
     } catch {

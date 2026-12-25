@@ -1067,9 +1067,9 @@ func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Requ
 	}
 	var preferredIDE *protocol.IDEScheme
 	if req.PreferredIDE != nil {
-		scheme := protocol.IDEScheme(strings.ToLower(strings.TrimSpace(string(*req.PreferredIDE))))
+		scheme := *req.PreferredIDE
 		if scheme != "" && !scheme.IsValid() {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_IDE_SCHEME", fmt.Sprintf("invalid preferredIde %q", *req.PreferredIDE))
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_IDE_SCHEME", fmt.Sprintf("invalid preferredIde %q", scheme))
 			return
 		}
 		preferredIDE = &scheme
