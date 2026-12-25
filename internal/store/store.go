@@ -686,6 +686,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "webhook_sources", "meta_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "board_messages", "pinned", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "task_review_gates", "pending_step", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
@@ -693,6 +696,27 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "task_review_gates", "revise_attempt_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "allowed_files_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "closed_decisions_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "arbiter_config_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "arbiter_task_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "dispute_summary", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "arbiter_ruling", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "task_review_gates", "arbiter_verdict_summary", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	// SQLite cannot widen a CHECK in place. Keep the copy, swap and index in this transaction.
@@ -712,40 +736,51 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	}
 
 	var rgDDL sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_review_gates'`).Scan(&rgDDL); err == nil && rgDDL.Valid && !strings.Contains(rgDDL.String, "'cancelled'") {
+	if err := tx.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_review_gates'`).Scan(&rgDDL); err == nil && rgDDL.Valid && !strings.Contains(rgDDL.String, "'arbitrating'") {
 		if _, err := tx.ExecContext(ctx, `
-			DROP TABLE IF EXISTS task_review_gates_v2_rebuild;
-			CREATE TABLE task_review_gates_v2_rebuild (
-				worker_task_id       TEXT PRIMARY KEY,
-				parent_task_id       TEXT NOT NULL,
-				reviewer_task_id     TEXT NOT NULL DEFAULT '',
-				adapter              TEXT NOT NULL,
-				desired_config_json  TEXT NOT NULL,
-				rubric               TEXT NOT NULL DEFAULT '',
-				max_rounds           INTEGER NOT NULL DEFAULT 2,
-				current_round        INTEGER NOT NULL DEFAULT 0,
-				state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated', 'cancelled')),
-				pending_step         TEXT NOT NULL DEFAULT '',
-				revise_input_id      TEXT NOT NULL DEFAULT '',
-				revise_attempt_id    TEXT NOT NULL DEFAULT '',
-				last_verdict_summary TEXT NOT NULL DEFAULT '',
-				updated_at           INTEGER NOT NULL
+			DROP TABLE IF EXISTS task_review_gates_v3_rebuild;
+			CREATE TABLE task_review_gates_v3_rebuild (
+				worker_task_id          TEXT PRIMARY KEY,
+				parent_task_id          TEXT NOT NULL,
+				reviewer_task_id        TEXT NOT NULL DEFAULT '',
+				adapter                 TEXT NOT NULL,
+				desired_config_json     TEXT NOT NULL,
+				rubric                  TEXT NOT NULL DEFAULT '',
+				allowed_files_json      TEXT NOT NULL DEFAULT '[]',
+				closed_decisions_json   TEXT NOT NULL DEFAULT '[]',
+				arbiter_config_json     TEXT NOT NULL DEFAULT '{}',
+				arbiter_task_id         TEXT NOT NULL DEFAULT '',
+				dispute_summary         TEXT NOT NULL DEFAULT '',
+				arbiter_ruling          TEXT NOT NULL DEFAULT '',
+				arbiter_verdict_summary TEXT NOT NULL DEFAULT '',
+				max_rounds              INTEGER NOT NULL DEFAULT 2,
+				current_round           INTEGER NOT NULL DEFAULT 0,
+				state                   TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'arbitrating', 'approved', 'escalated', 'cancelled')),
+				pending_step            TEXT NOT NULL DEFAULT '',
+				revise_input_id         TEXT NOT NULL DEFAULT '',
+				revise_attempt_id       TEXT NOT NULL DEFAULT '',
+				last_verdict_summary    TEXT NOT NULL DEFAULT '',
+				updated_at              INTEGER NOT NULL
 			);
-			INSERT INTO task_review_gates_v2_rebuild (
+			INSERT INTO task_review_gates_v3_rebuild (
 				worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
-				rubric, max_rounds, current_round, state, pending_step, revise_input_id, revise_attempt_id,
-				last_verdict_summary, updated_at
+				rubric, allowed_files_json, closed_decisions_json, arbiter_config_json, arbiter_task_id,
+				dispute_summary, arbiter_ruling, arbiter_verdict_summary, max_rounds, current_round,
+				state, pending_step, revise_input_id, revise_attempt_id, last_verdict_summary, updated_at
 			)
 			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
-			       rubric, max_rounds, current_round, state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
+			       rubric, allowed_files_json, closed_decisions_json, arbiter_config_json, arbiter_task_id,
+			       dispute_summary, arbiter_ruling, arbiter_verdict_summary, max_rounds, current_round,
+			       state, pending_step, revise_input_id, revise_attempt_id, last_verdict_summary, updated_at
 			FROM task_review_gates;
 			DROP TABLE task_review_gates;
-			ALTER TABLE task_review_gates_v2_rebuild RENAME TO task_review_gates;
+			ALTER TABLE task_review_gates_v3_rebuild RENAME TO task_review_gates;
 			CREATE INDEX IF NOT EXISTS idx_task_review_gates_parent
 				ON task_review_gates(parent_task_id, state);
 			CREATE INDEX IF NOT EXISTS idx_task_review_gates_reviewer
 				ON task_review_gates(reviewer_task_id) WHERE reviewer_task_id != '';
+			CREATE INDEX IF NOT EXISTS idx_task_review_gates_arbiter
+				ON task_review_gates(arbiter_task_id) WHERE arbiter_task_id != '';
 		`); err != nil {
 			return fmt.Errorf("upgrade task_review_gates check constraint: %w", err)
 		}
@@ -784,9 +819,15 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_board_messages_task_pinned
+			ON board_messages(task_id, pinned, seq DESC)
+			WHERE pinned = 1;
 		CREATE INDEX IF NOT EXISTS idx_wakeup_edges_undelivered
 			ON wakeup_edges(kind, state, bus_delivered)
 			WHERE kind = 'delegation' AND state = 'fired' AND bus_delivered = 0;
+		CREATE INDEX IF NOT EXISTS idx_task_review_gates_arbiter
+			ON task_review_gates(arbiter_task_id)
+			WHERE arbiter_task_id != '';
 		CREATE INDEX IF NOT EXISTS idx_task_review_gates_pending_step
 			ON task_review_gates(pending_step, state)
 			WHERE pending_step != '';

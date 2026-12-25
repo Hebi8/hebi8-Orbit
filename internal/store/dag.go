@@ -99,6 +99,13 @@ type ReviewGateBindSpec struct {
 	ParentFullPermission *bool
 }
 
+// ReviewGateArbiterBindSpec atomically binds a newly created 1-shot 3rd-party Arbiter task
+// to its Worker's review gate and clears pending_step='spawn_arbiter' inside the same write tx.
+type ReviewGateArbiterBindSpec struct {
+	WorkerTaskID         string
+	ParentFullPermission *bool
+}
+
 // ReviewGateStepClearSpec atomically clears task_review_gates.pending_step inside SubmitFollowupAtomic
 // once the reviewer wake-up or worker revision follow-up has been durably persisted.
 type ReviewGateStepClearSpec struct {
@@ -311,8 +318,9 @@ func (s *Store) HasActiveWakeupPath(ctx context.Context, callerTaskID, targetTas
 	return count > 0, err
 }
 
-// TaskHasLockedParentBypassGate reports whether taskID currently has an unfinished review_gate
-// ('active', 'in_review', 'revising') or an active outgoing pipeline edge to a downstream child.
+// TaskHasLockedParentBypassGate reports whether taskID currently participates as Worker,
+// Reviewer, or Arbiter in an unfinished review_gate ('active', 'in_review', 'revising', 'arbitrating')
+// or holds an active outgoing pipeline edge to a downstream child.
 // While true, normal-priority messages from taskID to @parent are downgraded to no_wake=true.
 func (s *Store) TaskHasLockedParentBypassGate(ctx context.Context, taskID string) (bool, error) {
 	taskID = strings.TrimSpace(taskID)
@@ -324,8 +332,9 @@ func (s *Store) TaskHasLockedParentBypassGate(ctx context.Context, taskID string
 		var gateCount, pipeCount int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM task_review_gates
-			WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
-		`, taskID).Scan(&gateCount); err != nil {
+			WHERE (worker_task_id = ? OR reviewer_task_id = ? OR arbiter_task_id = ?)
+			  AND state IN ('active', 'in_review', 'revising', 'arbitrating')
+		`, taskID, taskID, taskID).Scan(&gateCount); err != nil {
 			return err
 		}
 		if gateCount > 0 {
@@ -379,7 +388,7 @@ func hasActiveSubtreeOrPendingWakeupTx(ctx context.Context, tx *sql.Tx, rootTask
 			   OR EXISTS (
 				SELECT 1 FROM task_review_gates g
 				WHERE g.worker_task_id = t.task_id
-				  AND g.state IN ('active', 'in_review', 'revising')
+				  AND g.state IN ('active', 'in_review', 'revising', 'arbitrating')
 			   )
 			   OR EXISTS (
 				SELECT 1 FROM child_parent_notifications c
@@ -639,7 +648,8 @@ func (s *Store) MarkWakeupEdgeBusDelivered(ctx context.Context, edgeID string) e
 }
 
 // ListActivePipelineEdgesForTask returns active kind='pipeline' edges originating at fromTaskID,
-// provided fromTaskID does NOT currently have a locked review_gate ('active'|'in_review'|'revising').
+// provided any attached review_gate on fromTaskID is strictly 'approved' (blocks active, in_review,
+// revising, arbitrating, escalated, and cancelled gates from advancing downstream).
 // Unlike pre-firing, edges stay 'active' until StartQueuedPipelineChild or FailQueuedPipelineChild
 // settles them atomically with the downstream task state.
 func (s *Store) ListActivePipelineEdgesForTask(ctx context.Context, fromTaskID string) ([]WakeupEdgeRecord, error) {
@@ -649,14 +659,14 @@ func (s *Store) ListActivePipelineEdgesForTask(ctx context.Context, fromTaskID s
 	}
 	var out []WakeupEdgeRecord
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		var lockedGates int
+		var unapprovedGates int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM task_review_gates
-			WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
-		`, fromTaskID).Scan(&lockedGates); err != nil {
+			WHERE worker_task_id = ? AND state != 'approved'
+		`, fromTaskID).Scan(&unapprovedGates); err != nil {
 			return err
 		}
-		if lockedGates > 0 {
+		if unapprovedGates > 0 {
 			return nil
 		}
 
@@ -777,10 +787,10 @@ func (s *Store) ListPendingPipelineEdgesForRecovery(ctx context.Context) ([]Pipe
 				}
 			}
 
-			// While a review gate is still locked ('active'|'in_review'|'revising'), the gate
+			// While a review gate is still locked ('active'|'in_review'|'revising'|'arbitrating'), the gate
 			// owns downstream advancement/cancellation (e.g., an unrelated in-flight human
 			// follow-up failing while revision is still queued must NOT cancel downstream).
-			gateLocked := gateState == "active" || gateState == "in_review" || gateState == "revising"
+			gateLocked := gateState == "active" || gateState == "in_review" || gateState == "revising" || gateState == "arbitrating"
 			if gateLocked {
 				continue
 			}
@@ -971,7 +981,7 @@ func cancelDownstreamPipelineTasksTx(
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE task_review_gates
 						SET state = 'cancelled', pending_step = '', revise_input_id = '', revise_attempt_id = '', last_verdict_summary = ?, updated_at = ?
-						WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
+						WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising', 'arbitrating')
 					`, truncateRunes(reason, 2000), now, et.toID); err != nil {
 						return nil, nil, err
 					}
@@ -1047,7 +1057,7 @@ func closeReviewGatesOnTasksRemovedTx(
 			UPDATE task_review_gates
 			SET state = 'cancelled', pending_step = '', revise_input_id = '', revise_attempt_id = '', last_verdict_summary = ?, updated_at = ?
 			WHERE (worker_task_id IN (%s) OR parent_task_id IN (%s))
-			  AND state IN ('active', 'in_review', 'revising')
+			  AND state IN ('active', 'in_review', 'revising', 'arbitrating')
 		`, ph, ph), args...); err != nil {
 			return nil, err
 		}
@@ -1059,7 +1069,7 @@ func closeReviewGatesOnTasksRemovedTx(
 			UPDATE task_review_gates
 			SET state = 'cancelled', pending_step = '', revise_input_id = '', revise_attempt_id = '', last_verdict_summary = ?, updated_at = ?
 			WHERE worker_task_id IN (%s)
-			  AND state IN ('active', 'in_review', 'revising')
+			  AND state IN ('active', 'in_review', 'revising', 'arbitrating')
 		`, ph), args...); err != nil {
 			return nil, err
 		}
@@ -1144,6 +1154,70 @@ func closeReviewGatesOnTasksRemovedTx(
 			}
 		}
 	}
+
+	// 3. Handle gates where one of the removed tasks was the active Arbiter (worker still alive).
+	var arbiterRows *sql.Rows
+	if includeParent {
+		args := make([]any, 0, len(ids)*3)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		arbiterRows, err = tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT worker_task_id
+			FROM task_review_gates
+			WHERE arbiter_task_id IN (%s)
+			  AND worker_task_id NOT IN (%s)
+			  AND parent_task_id NOT IN (%s)
+			  AND state = 'arbitrating'
+		`, ph, ph, ph), args...)
+	} else {
+		args := make([]any, 0, len(ids)*2)
+		args = append(args, idArgs...)
+		args = append(args, idArgs...)
+		arbiterRows, err = tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT worker_task_id
+			FROM task_review_gates
+			WHERE arbiter_task_id IN (%s)
+			  AND worker_task_id NOT IN (%s)
+			  AND state = 'arbitrating'
+		`, ph, ph), args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var arbiterWorkers []string
+	for arbiterRows.Next() {
+		var wid string
+		if err := arbiterRows.Scan(&wid); err != nil {
+			arbiterRows.Close()
+			return nil, err
+		}
+		arbiterWorkers = append(arbiterWorkers, wid)
+	}
+	if err := arbiterRows.Err(); err != nil {
+		arbiterRows.Close()
+		return nil, err
+	}
+	arbiterRows.Close()
+
+	for _, wid := range arbiterWorkers {
+		arbSummary := reason
+		if arbSummary == "" {
+			arbSummary = "arbiter task was cancelled, archived, or deleted during arbitration"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_review_gates
+			SET state = 'escalated', pending_step = '', revise_input_id = '', revise_attempt_id = '',
+			    arbiter_task_id = '', arbiter_ruling = 'unavailable', arbiter_verdict_summary = ?, updated_at = ?
+			WHERE worker_task_id = ? AND state = 'arbitrating'
+		`, arbSummary, now, wid); err != nil {
+			return nil, err
+		}
+		if err := resetChildTaskNotificationBackoffTx(ctx, tx, wid); err != nil {
+			return nil, err
+		}
+		escalatedWorkers = append(escalatedWorkers, wid)
+	}
 	return escalatedWorkers, nil
 }
 
@@ -1207,14 +1281,14 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 			}
 		}
 		if predTaskID != "" {
-			var lockedGates int
+			var unapprovedGates int
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM task_review_gates
-				WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
-			`, predTaskID).Scan(&lockedGates); err != nil {
+				WHERE worker_task_id = ? AND state != 'approved'
+			`, predTaskID).Scan(&unapprovedGates); err != nil {
 				return err
 			}
-			if lockedGates > 0 {
+			if unapprovedGates > 0 {
 				return nil
 			}
 		}
@@ -1418,7 +1492,7 @@ func (s *Store) FailQueuedPipelineChild(ctx context.Context, edgeID, predTaskID,
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE task_review_gates
 				SET state = 'escalated', pending_step = '', revise_input_id = '', revise_attempt_id = '', last_verdict_summary = ?, updated_at = ?
-				WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising')
+				WHERE worker_task_id = ? AND state IN ('active', 'in_review', 'revising', 'arbitrating')
 			`, reason, now, childTaskID); err != nil {
 				return err
 			}
@@ -1604,7 +1678,7 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 				eval.ShortCircuit = true
 			}
 
-			gateLocked := gateState == "active" || gateState == "in_review" || gateState == "revising"
+			gateLocked := gateState == "active" || gateState == "in_review" || gateState == "revising" || gateState == "arbitrating"
 			pipeLocked := activePipeOut > 0
 			if gateLocked || pipeLocked || recoverableExpiry {
 				lockedTasks[taskID] = true
@@ -1671,28 +1745,45 @@ func (s *Store) EvaluateChildBarrierGroup(ctx context.Context, parentTaskID, bar
 
 // TaskReviewGateRecord represents one row in task_review_gates.
 type TaskReviewGateRecord struct {
-	WorkerTaskID       string           `json:"worker_task_id"`
-	ParentTaskID       string           `json:"parent_task_id"`
-	ReviewerTaskID     string           `json:"reviewer_task_id,omitempty"`
-	Adapter            protocol.Adapter `json:"adapter"`
-	DesiredConfigJSON  string           `json:"desired_config_json"`
-	Rubric             string           `json:"rubric,omitempty"`
-	MaxRounds          int              `json:"max_rounds"`
-	CurrentRound       int              `json:"current_round"`
-	State              string           `json:"state"`
-	PendingStep        string           `json:"pending_step,omitempty"`
-	ReviseInputID      string           `json:"revise_input_id,omitempty"`
-	ReviseAttemptID    string           `json:"revise_attempt_id,omitempty"`
-	LastVerdictSummary string           `json:"last_verdict_summary,omitempty"`
-	UpdatedAt          int64            `json:"updated_at"`
+	WorkerTaskID          string                     `json:"worker_task_id"`
+	ParentTaskID          string                     `json:"parent_task_id"`
+	ReviewerTaskID        string                     `json:"reviewer_task_id,omitempty"`
+	Adapter               protocol.Adapter           `json:"adapter"`
+	DesiredConfigJSON     string                     `json:"desired_config_json"`
+	Rubric                string                     `json:"rubric,omitempty"`
+	AllowedFiles          []string                   `json:"allowed_files,omitempty"`
+	ClosedDecisions       []string                   `json:"closed_decisions,omitempty"`
+	ArbiterConfig         protocol.ReviewArbiterSpec `json:"arbiter_config,omitempty"`
+	ArbiterTaskID         string                     `json:"arbiter_task_id,omitempty"`
+	DisputeSummary        string                     `json:"dispute_summary,omitempty"`
+	ArbiterRuling         string                     `json:"arbiter_ruling,omitempty"`
+	ArbiterVerdictSummary string                     `json:"arbiter_verdict_summary,omitempty"`
+	MaxRounds             int                        `json:"max_rounds"`
+	CurrentRound          int                        `json:"current_round"`
+	State                 string                     `json:"state"`
+	PendingStep           string                     `json:"pending_step,omitempty"`
+	ReviseInputID         string                     `json:"revise_input_id,omitempty"`
+	ReviseAttemptID       string                     `json:"revise_attempt_id,omitempty"`
+	LastVerdictSummary    string                     `json:"last_verdict_summary,omitempty"`
+	UpdatedAt             int64                      `json:"updated_at"`
 }
+
+const reviewGateSelectColumns = `
+	worker_task_id, parent_task_id, reviewer_task_id, adapter,
+	desired_config_json, rubric, allowed_files_json, closed_decisions_json,
+	arbiter_config_json, arbiter_task_id, dispute_summary, arbiter_ruling,
+	arbiter_verdict_summary, max_rounds, current_round,
+	state, pending_step, revise_input_id, revise_attempt_id,
+	last_verdict_summary, updated_at`
 
 func scanReviewGateRow(scanner interface{ Scan(...any) error }) (TaskReviewGateRecord, error) {
 	var g TaskReviewGateRecord
-	var adp string
+	var adp, allowedJSON, closedJSON, arbiterJSON string
 	err := scanner.Scan(
 		&g.WorkerTaskID, &g.ParentTaskID, &g.ReviewerTaskID, &adp,
-		&g.DesiredConfigJSON, &g.Rubric, &g.MaxRounds, &g.CurrentRound,
+		&g.DesiredConfigJSON, &g.Rubric, &allowedJSON, &closedJSON,
+		&arbiterJSON, &g.ArbiterTaskID, &g.DisputeSummary, &g.ArbiterRuling,
+		&g.ArbiterVerdictSummary, &g.MaxRounds, &g.CurrentRound,
 		&g.State, &g.PendingStep, &g.ReviseInputID, &g.ReviseAttemptID,
 		&g.LastVerdictSummary, &g.UpdatedAt,
 	)
@@ -1700,6 +1791,21 @@ func scanReviewGateRow(scanner interface{ Scan(...any) error }) (TaskReviewGateR
 		return g, err
 	}
 	g.Adapter = protocol.Adapter(adp)
+	if strings.TrimSpace(allowedJSON) != "" {
+		var af []string
+		if json.Unmarshal([]byte(allowedJSON), &af) == nil && len(af) > 0 {
+			g.AllowedFiles = af
+		}
+	}
+	if strings.TrimSpace(closedJSON) != "" {
+		var cd []string
+		if json.Unmarshal([]byte(closedJSON), &cd) == nil && len(cd) > 0 {
+			g.ClosedDecisions = cd
+		}
+	}
+	if strings.TrimSpace(arbiterJSON) != "" {
+		_ = json.Unmarshal([]byte(arbiterJSON), &g.ArbiterConfig)
+	}
 	return g, nil
 }
 
@@ -1708,14 +1814,7 @@ func (s *Store) GetReviewGateByWorker(ctx context.Context, workerTaskID string) 
 	var out TaskReviewGateRecord
 	var found bool
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		row := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates
-			WHERE worker_task_id = ?
-		`, strings.TrimSpace(workerTaskID))
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, strings.TrimSpace(workerTaskID))
 		g, err := scanReviewGateRow(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -1739,15 +1838,7 @@ func (s *Store) GetReviewGateByReviewer(ctx context.Context, reviewerTaskID stri
 		return out, false, nil
 	}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		row := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates
-			WHERE reviewer_task_id = ?
-			LIMIT 1
-		`, reviewerTaskID)
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE reviewer_task_id = ? LIMIT 1`, reviewerTaskID)
 		g, err := scanReviewGateRow(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -1762,18 +1853,39 @@ func (s *Store) GetReviewGateByReviewer(ctx context.Context, reviewerTaskID stri
 	return out, found, err
 }
 
-// ListPendingStepReviewGates returns active in_review/revising gates whose next attempt
+// GetReviewGateByArbiter loads the review gate adjudicated by arbiterTaskID (if any).
+func (s *Store) GetReviewGateByArbiter(ctx context.Context, arbiterTaskID string) (TaskReviewGateRecord, bool, error) {
+	var out TaskReviewGateRecord
+	var found bool
+	arbiterTaskID = strings.TrimSpace(arbiterTaskID)
+	if arbiterTaskID == "" {
+		return out, false, nil
+	}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE arbiter_task_id = ? LIMIT 1`, arbiterTaskID)
+		g, err := scanReviewGateRow(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out = g
+		found = true
+		return nil
+	})
+	return out, found, err
+}
+
+// ListPendingStepReviewGates returns active in_review/revising/arbitrating gates whose next attempt
 // creation was interrupted before completion (pending_step != ”).
 func (s *Store) ListPendingStepReviewGates(ctx context.Context) ([]TaskReviewGateRecord, error) {
 	out := []TaskReviewGateRecord{}
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
+			SELECT `+reviewGateSelectColumns+`
 			FROM task_review_gates
-			WHERE pending_step != '' AND state IN ('in_review', 'revising')
+			WHERE pending_step != '' AND state IN ('in_review', 'revising', 'arbitrating')
 			ORDER BY updated_at ASC
 		`)
 		if err != nil {
@@ -1869,13 +1981,7 @@ func (s *Store) BeginReviewGateRound(ctx context.Context, workerTaskID, finished
 	finishedAttemptID = strings.TrimSpace(finishedAttemptID)
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		row := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates WHERE worker_task_id = ?
-		`, workerTaskID)
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
 		gate, err := scanReviewGateRow(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -1914,13 +2020,7 @@ func (s *Store) BeginReviewGateRound(ctx context.Context, workerTaskID, finished
 				return err
 			}
 		}
-		row2 := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates WHERE worker_task_id = ?
-		`, workerTaskID)
+		row2 := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
 		g, err := scanReviewGateRow(row2)
 		if err != nil {
 			return err
@@ -1944,13 +2044,7 @@ func (s *Store) MarkReviewGateEscalatedForWorkerAttempt(ctx context.Context, wor
 	verdictSummary = truncateRunes(verdictSummary, 2000)
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		row := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates WHERE worker_task_id = ?
-		`, workerTaskID)
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
 		gate, err := scanReviewGateRow(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -1982,14 +2076,179 @@ func (s *Store) MarkReviewGateEscalatedForWorkerAttempt(ctx context.Context, wor
 			return nil
 		}
 		_ = resetChildTaskNotificationBackoffTx(ctx, tx, workerTaskID)
-		row2 := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates WHERE worker_task_id = ?
-		`, workerTaskID)
+		row2 := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
 		g, err := scanReviewGateRow(row2)
+		if err != nil {
+			return err
+		}
+		out = g
+		transitioned = true
+		return nil
+	})
+	return out, transitioned, err
+}
+
+// MarkReviewGateEscalatedForWorkerDispute atomically escalates a revising worker's review gate
+// when the worker emits <review_dispute> and arbitration is disabled (preserving Reviewer's last_verdict_summary).
+func (s *Store) MarkReviewGateEscalatedForWorkerDispute(ctx context.Context, workerTaskID, finishedAttemptID, disputeSummary string) (TaskReviewGateRecord, bool, error) {
+	var out TaskReviewGateRecord
+	var transitioned bool
+	now := time.Now().UnixMilli()
+	workerTaskID = strings.TrimSpace(workerTaskID)
+	finishedAttemptID = strings.TrimSpace(finishedAttemptID)
+	disputeSummary = truncateRunes(disputeSummary, 2000)
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
+		gate, err := scanReviewGateRow(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if gate.State != "revising" || !reviewGateMatchesWorkerAttempt(gate, finishedAttemptID) {
+			return nil
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_review_gates
+			SET state = 'escalated', pending_step = '', revise_input_id = '', revise_attempt_id = '',
+			    dispute_summary = ?, updated_at = ?
+			WHERE worker_task_id = ? AND state = 'revising'
+		`, disputeSummary, now, workerTaskID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		if finishedAttemptID != "" {
+			if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{workerTaskID}, finishedAttemptID, "superseded by disputed worker attempt", now); err != nil {
+				return err
+			}
+		}
+		_ = resetChildTaskNotificationBackoffTx(ctx, tx, workerTaskID)
+		row2 := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
+		g, err := scanReviewGateRow(row2)
+		if err != nil {
+			return err
+		}
+		out = g
+		transitioned = true
+		return nil
+	})
+	return out, transitioned, err
+}
+
+// BeginReviewGateArbitration atomically transitions a review gate from 'revising' (worker <review_dispute>)
+// or 'in_review' (max-rounds changes_requested) into state='arbitrating', pending_step='spawn_arbiter'.
+// Guarantees at most one arbitration pass per gate (rejects if arbiter_task_id is already set).
+func (s *Store) BeginReviewGateArbitration(
+	ctx context.Context,
+	workerTaskID, fromState, finishedAttemptID, disputeSummary, lastVerdictSummary string,
+) (TaskReviewGateRecord, bool, error) {
+	var out TaskReviewGateRecord
+	var transitioned bool
+	now := time.Now().UnixMilli()
+	workerTaskID = strings.TrimSpace(workerTaskID)
+	fromState = strings.TrimSpace(fromState)
+	finishedAttemptID = strings.TrimSpace(finishedAttemptID)
+	disputeSummary = truncateRunes(disputeSummary, 2000)
+	lastVerdictSummary = truncateRunes(lastVerdictSummary, 2000)
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
+		gate, err := scanReviewGateRow(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if gate.State != fromState || strings.TrimSpace(gate.ArbiterTaskID) != "" {
+			return nil
+		}
+		if fromState == "revising" && !reviewGateMatchesWorkerAttempt(gate, finishedAttemptID) {
+			return nil
+		}
+
+		nextDispute := gate.DisputeSummary
+		if disputeSummary != "" {
+			nextDispute = disputeSummary
+		}
+		nextVerdict := gate.LastVerdictSummary
+		if lastVerdictSummary != "" {
+			nextVerdict = lastVerdictSummary
+		}
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_review_gates
+			SET state = 'arbitrating', pending_step = 'spawn_arbiter',
+			    revise_input_id = '', revise_attempt_id = '',
+			    dispute_summary = ?, last_verdict_summary = ?, updated_at = ?
+			WHERE worker_task_id = ? AND state = ? AND arbiter_task_id = ''
+		`, nextDispute, nextVerdict, now, workerTaskID, fromState)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		if fromState == "revising" && finishedAttemptID != "" {
+			if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{workerTaskID}, finishedAttemptID, "superseded by disputed worker attempt", now); err != nil {
+				return err
+			}
+		}
+		row2 := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
+		g, err := scanReviewGateRow(row2)
+		if err != nil {
+			return err
+		}
+		out = g
+		transitioned = true
+		return nil
+	})
+	return out, transitioned, err
+}
+
+// CompleteReviewGateArbitration atomically records the 1-shot Arbiter ruling and verdict summary,
+// transitions state='arbitrating' -> 'escalated', clears pending_step, and unblocks parent wakeup.
+func (s *Store) CompleteReviewGateArbitration(ctx context.Context, workerTaskID, ruling, summary string) (TaskReviewGateRecord, bool, error) {
+	var out TaskReviewGateRecord
+	var transitioned bool
+	now := time.Now().UnixMilli()
+	workerTaskID = strings.TrimSpace(workerTaskID)
+	ruling = strings.TrimSpace(ruling)
+	summary = truncateRunes(summary, 2000)
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_review_gates
+			SET state = 'escalated', pending_step = '',
+			    arbiter_ruling = ?, arbiter_verdict_summary = ?, updated_at = ?
+			WHERE worker_task_id = ? AND state = 'arbitrating'
+		`, ruling, summary, now, workerTaskID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		_ = resetChildTaskNotificationBackoffTx(ctx, tx, workerTaskID)
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
+		g, err := scanReviewGateRow(row)
 		if err != nil {
 			return err
 		}
@@ -2083,13 +2342,7 @@ func (s *Store) MarkReviewGateApprovedWithEvent(ctx context.Context, workerTaskI
 			busEv = &evCopy
 		}
 
-		row := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates WHERE worker_task_id = ?
-		`, workerTaskID)
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
 		g, err := scanReviewGateRow(row)
 		if err != nil {
 			return err
@@ -2109,7 +2362,7 @@ func (s *Store) MarkReviewGateRevising(ctx context.Context, workerTaskID, verdic
 
 // MarkReviewGateEscalated atomically transitions workerTaskID's review gate from any active state to escalated.
 func (s *Store) MarkReviewGateEscalated(ctx context.Context, workerTaskID, verdictSummary string) (TaskReviewGateRecord, bool, error) {
-	return s.transitionReviewGate(ctx, workerTaskID, []string{"active", "in_review", "revising"}, "escalated", "", verdictSummary, true)
+	return s.transitionReviewGate(ctx, workerTaskID, []string{"active", "in_review", "revising", "arbitrating"}, "escalated", "", verdictSummary, true)
 }
 
 func (s *Store) transitionReviewGate(
@@ -2152,13 +2405,7 @@ func (s *Store) transitionReviewGate(
 		if resetNotifBackoff {
 			_ = resetChildTaskNotificationBackoffTx(ctx, tx, workerTaskID)
 		}
-		row := tx.QueryRowContext(ctx, `
-			SELECT worker_task_id, parent_task_id, reviewer_task_id, adapter,
-			       desired_config_json, rubric, max_rounds, current_round,
-			       state, pending_step, revise_input_id, revise_attempt_id,
-			       last_verdict_summary, updated_at
-			FROM task_review_gates WHERE worker_task_id = ?
-		`, workerTaskID)
+		row := tx.QueryRowContext(ctx, `SELECT `+reviewGateSelectColumns+` FROM task_review_gates WHERE worker_task_id = ?`, workerTaskID)
 		g, err := scanReviewGateRow(row)
 		if err != nil {
 			return err

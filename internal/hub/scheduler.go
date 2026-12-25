@@ -611,6 +611,9 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 				"- Stay focused on your assigned scope and summarize your findings/changes clearly in your final reply; Orbit will automatically report it back to the parent session.",
 			strings.TrimSpace(parentTaskID), roleNote,
 		)
+		if roleGuide := buildDelegatedRoleGuidance(delegatedRole); roleGuide != "" {
+			base += "\n" + roleGuide
+		}
 	default:
 		base += "\n\nOrbit Sub-Session Delegation:\n" +
 			"- When splitting independent/parallel subtasks or delegating work to another machine, model, or project, prefer Orbit sub-session tools (`orbit_spawn_child`, or `h8o child spawn` in terminal).\n" +
@@ -1112,6 +1115,11 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 
 	sysPromptAppend := buildOrbitSystemPromptAppendForMode(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, turnMode)
 	if !att.TriggerKind.IsInternalRollover() {
+		if strings.TrimSpace(parentTaskID) != "" {
+			if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {
+				sysPromptAppend += "\n\n" + groupCtx
+			}
+		}
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {
 				sysPromptAppend += "\n\n" + line

@@ -801,6 +801,9 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE task_review_gates SET reviewer_task_id = '', updated_at = ? WHERE reviewer_task_id IN (%s)`, ph), append([]any{now}, idArgs...)...); err != nil {
 			return fmt.Errorf("clear dangling reviewer_task_id in task_review_gates: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE task_review_gates SET arbiter_task_id = '', updated_at = ? WHERE arbiter_task_id IN (%s)`, ph), append([]any{now}, idArgs...)...); err != nil {
+			return fmt.Errorf("clear dangling arbiter_task_id in task_review_gates: %w", err)
+		}
 
 		// 13. subtasks (deepest first) -> target task
 		for i := len(allIDs) - 1; i >= 0; i-- {

@@ -108,11 +108,25 @@ func TestCLITasksNewAndChildCommands_HubHTTPAndSocketProxy(t *testing.T) {
 
 	// 2. Test `orbit child` against Hub HTTP API
 	out.Reset()
-	if err := run(ctx, []string{"child", "spawn", "--hub", srv.URL, "--parent", "tsk_parent", "--role", "backend", "--goal", "Build API"}, &out, &errOut); err != nil {
+	if err := run(ctx, []string{
+		"child", "spawn", "--hub", srv.URL, "--parent", "tsk_parent", "--role", "backend", "--goal", "Build API",
+		"--review-adapter", "codex",
+		"--review-allow", "internal/hub/**,cmd/h8o/child.go",
+		"--review-allow", "internal/store/**",
+		"--review-closed", "Zero new SQLite tables, keep single-user",
+		"--arbiter-adapter", "claude", "--arbiter-model", "opus", "--arbiter-effort", "high",
+	}, &out, &errOut); err != nil {
 		t.Fatalf("child spawn http failed: %v", err)
 	}
 	if !strings.Contains(out.String(), "tsk_child_http") || gotCreateChild.Role != "backend" {
 		t.Fatalf("unexpected child spawn output/req: out=%q req=%+v", out.String(), gotCreateChild)
+	}
+	if gotCreateChild.ReviewGate == nil || len(gotCreateChild.ReviewGate.AllowedFiles) != 3 ||
+		gotCreateChild.ReviewGate.AllowedFiles[0] != "internal/hub/**" || gotCreateChild.ReviewGate.AllowedFiles[1] != "cmd/h8o/child.go" ||
+		len(gotCreateChild.ReviewGate.ClosedDecisions) != 1 || gotCreateChild.ReviewGate.ClosedDecisions[0] != "Zero new SQLite tables, keep single-user" ||
+		gotCreateChild.ReviewGate.Arbiter == nil || gotCreateChild.ReviewGate.Arbiter.Adapter != protocol.AdapterClaude ||
+		gotCreateChild.ReviewGate.Arbiter.Model != "opus" || gotCreateChild.ReviewGate.Arbiter.Effort != "high" {
+		t.Fatalf("unexpected child spawn reviewGate flags: %+v", gotCreateChild.ReviewGate)
 	}
 
 	out.Reset()
@@ -300,14 +314,14 @@ func TestCLIBoard_DelegateSocketAlwaysUsedWithParentFlag(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := run(ctx, []string{"child", "board", "post", "--hub", httpSrv.URL, "--parent", "tsk_other_parent", "--target", "@parent", "--body", "sync check"}, &out, &errOut); err != nil {
+	if err := run(ctx, []string{"child", "board", "post", "--hub", httpSrv.URL, "--parent", "tsk_other_parent", "--target", "@parent", "--pinned", "--body", "sync check"}, &out, &errOut); err != nil {
 		t.Fatalf("delegate board post with --hub and --parent failed: %v", err)
 	}
 	if httpHits != 2 {
 		t.Fatalf("delegate board post with --hub bypassed socket and hit REST API! httpHits=%d", httpHits)
 	}
-	if gotPostPayload["boardTaskId"] != "tsk_other_parent" || gotPostPayload["targetMention"] != "@parent" || gotPostPayload["body"] != "sync check" {
-		t.Fatalf("expected board-post payload with boardTaskId via socket, got %+v", gotPostPayload)
+	if gotPostPayload["boardTaskId"] != "tsk_other_parent" || gotPostPayload["targetMention"] != "@parent" || gotPostPayload["body"] != "sync check" || gotPostPayload["pinned"] != true {
+		t.Fatalf("expected board-post payload with boardTaskId & pinned=true via socket, got %+v", gotPostPayload)
 	}
 
 	// Plan mode / Hub 403 rejection over socket must fail cleanly without falling back to REST.

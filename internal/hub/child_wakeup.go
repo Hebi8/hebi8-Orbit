@@ -440,6 +440,10 @@ func (s *Server) deliverSingleChildNotification(
 		}
 	}
 
+	resCtx.DeliveryAnatomy, resCtx.BoundaryViolations = s.inspectDeliveryAnatomy(
+		ctx, resCtx.ChildProjectID, resCtx.DeliveryID, resCtx.FolderChanges, resCtx.AllowedFiles,
+	)
+
 	meta := buildChildResultMeta(resCtx)
 	meta.ChildAttemptID = item.ChildAttemptID
 	promptMsg := formatChildResultWakeMessage(resCtx)
@@ -716,6 +720,9 @@ func (s *Server) deliverBarrierBatchNotificationWithKey(
 			_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, n.ChildAttemptID, n.NotifSeq, err.Error(), nowMs)
 			return childNotifDeferredError
 		}
+		resCtx.DeliveryAnatomy, resCtx.BoundaryViolations = s.inspectDeliveryAnatomy(
+			ctx, resCtx.ChildProjectID, resCtx.DeliveryID, resCtx.FolderChanges, resCtx.AllowedFiles,
+		)
 		contexts = append(contexts, resCtx)
 		attemptIDs = append(attemptIDs, n.ChildAttemptID)
 		notifSeqByAttempt[n.ChildAttemptID] = n.NotifSeq
@@ -1011,33 +1018,81 @@ func buildChildResultMeta(resCtx store.ChildResultContext) protocol.ChildResultM
 		summaryText = resCtx.ErrorDetail
 	}
 	return protocol.ChildResultMeta{
-		ChildTaskID:       resCtx.ChildTaskID,
-		ChildTitle:        resCtx.ChildTitle,
-		ChildRole:         resCtx.ChildRole,
-		ChildProjectID:    resCtx.ChildProjectID,
-		ChildMachineID:    resCtx.ChildMachineID,
-		ChildWorktreePath: resCtx.ChildWorktreePath,
-		ChildState:        resCtx.AttemptState,
-		Summary:           truncateWakeSummary(summaryText, 600),
-		ErrorDetail:       resCtx.ErrorDetail,
-		DeliveryID:        resCtx.DeliveryID,
-		FilesChanged:      resCtx.FilesChanged,
-		Insertions:        resCtx.Insertions,
-		Deletions:         resCtx.Deletions,
-		ReviewGateState:   resCtx.ReviewGateState,
-		ReviewerTaskID:    resCtx.ReviewerTaskID,
-		ReviewRound:       resCtx.ReviewRound,
+		ChildTaskID:           resCtx.ChildTaskID,
+		ChildTitle:            resCtx.ChildTitle,
+		ChildRole:             resCtx.ChildRole,
+		ChildProjectID:        resCtx.ChildProjectID,
+		ChildMachineID:        resCtx.ChildMachineID,
+		ChildWorktreePath:     resCtx.ChildWorktreePath,
+		ChildState:            resCtx.AttemptState,
+		Summary:               truncateWakeSummary(summaryText, 600),
+		ErrorDetail:           resCtx.ErrorDetail,
+		DeliveryID:            resCtx.DeliveryID,
+		FilesChanged:          resCtx.FilesChanged,
+		Insertions:            resCtx.Insertions,
+		Deletions:             resCtx.Deletions,
+		ReviewGateState:       resCtx.ReviewGateState,
+		ReviewerTaskID:        resCtx.ReviewerTaskID,
+		ReviewRound:           resCtx.ReviewRound,
+		ArbiterTaskID:         resCtx.ArbiterTaskID,
+		ArbiterRuling:         resCtx.ArbiterRuling,
+		ArbiterVerdictSummary: resCtx.ArbiterVerdictSummary,
+		DisputeSummary:        resCtx.DisputeSummary,
+		BoundaryViolations:    resCtx.BoundaryViolations,
+		DeliveryAnatomy:       resCtx.DeliveryAnatomy,
 	}
 }
 
 func formatReviewGateBadge(rc store.ChildResultContext) string {
 	switch rc.ReviewGateState {
 	case "approved":
-		return fmt.Sprintf("[Review Gate: APPROVED by %s (round %d)]", rc.ReviewerTaskID, rc.ReviewRound)
+		return fmt.Sprintf("[Review Gate: CONVERGED by %s (round %d) · 待主线程终验]", rc.ReviewerTaskID, rc.ReviewRound)
 	case "escalated":
+		if strings.TrimSpace(rc.ArbiterTaskID) != "" {
+			ruling := strings.TrimSpace(rc.ArbiterRuling)
+			if ruling == "" {
+				ruling = "split"
+			}
+			return fmt.Sprintf("[Review Gate: ESCALATED (round %d) · ARBITRATED by %s (%s)]", rc.ReviewRound, strings.TrimSpace(rc.ArbiterTaskID), ruling)
+		}
 		return fmt.Sprintf("[Review Gate: ESCALATED after %d round(s)]", rc.ReviewRound)
 	default:
 		return ""
+	}
+}
+
+func appendWakeGateAndAnatomyDetails(b *strings.Builder, rc store.ChildResultContext) {
+	if strings.TrimSpace(rc.DeliveryAnatomy) != "" || len(rc.BoundaryViolations) > 0 {
+		b.WriteString("\n客观变更骨架:\n")
+		if strings.TrimSpace(rc.DeliveryAnatomy) != "" {
+			b.WriteString(strings.TrimSpace(rc.DeliveryAnatomy) + "\n")
+		}
+		if len(rc.BoundaryViolations) > 0 && !strings.Contains(rc.DeliveryAnatomy, "Boundary violations") {
+			fmt.Fprintf(b, "- ⚠️ Boundary violations (outside allowed_files): %s\n", strings.Join(rc.BoundaryViolations, ", "))
+		}
+	}
+	if strings.TrimSpace(rc.ReviewVerdictSummary) != "" && (rc.ReviewGateState == "approved" || rc.ReviewGateState == "escalated") {
+		fmt.Fprintf(b, "- 审查意见: %s\n", strings.TrimSpace(rc.ReviewVerdictSummary))
+	}
+	if strings.TrimSpace(rc.DisputeSummary) != "" {
+		fmt.Fprintf(b, "- Worker 争议声明: %s\n", strings.TrimSpace(rc.DisputeSummary))
+	}
+	if strings.TrimSpace(rc.ArbiterTaskID) != "" || strings.TrimSpace(rc.ArbiterRuling) != "" || strings.TrimSpace(rc.ArbiterVerdictSummary) != "" {
+		b.WriteString("\n第三方异构仲裁:\n")
+		if strings.TrimSpace(rc.ArbiterTaskID) != "" || strings.TrimSpace(rc.ArbiterRuling) != "" {
+			ruling := strings.TrimSpace(rc.ArbiterRuling)
+			if ruling == "" {
+				ruling = "split"
+			}
+			if strings.TrimSpace(rc.ArbiterTaskID) != "" {
+				fmt.Fprintf(b, "- Arbiter: %s | ruling=%s\n", strings.TrimSpace(rc.ArbiterTaskID), ruling)
+			} else {
+				fmt.Fprintf(b, "- ruling=%s\n", ruling)
+			}
+		}
+		if strings.TrimSpace(rc.ArbiterVerdictSummary) != "" {
+			fmt.Fprintf(b, "- 仲裁意见: %s\n", strings.TrimSpace(rc.ArbiterVerdictSummary))
+		}
 	}
 }
 
@@ -1062,9 +1117,7 @@ func formatChildResultWakeMessage(rc store.ChildResultContext) string {
 	if rc.ErrorDetail != "" {
 		fmt.Fprintf(&b, "- 错误: %s\n", rc.ErrorDetail)
 	}
-	if strings.TrimSpace(rc.ReviewVerdictSummary) != "" && (rc.ReviewGateState == "approved" || rc.ReviewGateState == "escalated") {
-		fmt.Fprintf(&b, "- 审查意见: %s\n", strings.TrimSpace(rc.ReviewVerdictSummary))
-	}
+	appendWakeGateAndAnatomyDetails(&b, rc)
 	if len(rc.FailedDownstreamNotes) > 0 {
 		b.WriteString("- 下游串行流水线异常:\n")
 		for _, note := range rc.FailedDownstreamNotes {
@@ -1110,9 +1163,7 @@ func formatMergedBarrierWakeMessage(barrierGroup string, eval store.BarrierGroup
 		if rc.ErrorDetail != "" {
 			fmt.Fprintf(&b, "- 错误: %s\n", rc.ErrorDetail)
 		}
-		if strings.TrimSpace(rc.ReviewVerdictSummary) != "" && (rc.ReviewGateState == "approved" || rc.ReviewGateState == "escalated") {
-			fmt.Fprintf(&b, "- 审查意见: %s\n", strings.TrimSpace(rc.ReviewVerdictSummary))
-		}
+		appendWakeGateAndAnatomyDetails(&b, rc)
 		if len(rc.FailedDownstreamNotes) > 0 {
 			for _, note := range rc.FailedDownstreamNotes {
 				fmt.Fprintf(&b, "- 下游异常: %s\n", note)

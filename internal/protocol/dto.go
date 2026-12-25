@@ -345,24 +345,30 @@ type ReferencedTaskMeta struct {
 
 // ChildResultMeta carries structured completion metadata when a child session automatically wakes its parent.
 type ChildResultMeta struct {
-	ChildTaskID       string       `json:"childTaskId"`
-	ChildAttemptID    string       `json:"childAttemptId,omitempty"`
-	MsgID             string       `json:"msgId,omitempty"`
-	ChildTitle        string       `json:"childTitle"`
-	ChildRole         string       `json:"childRole,omitempty"`
-	ChildProjectID    string       `json:"childProjectId,omitempty"`
-	ChildMachineID    string       `json:"childMachineId,omitempty"`
-	ChildWorktreePath string       `json:"childWorktreePath,omitempty"`
-	ChildState        AttemptState `json:"childState"`
-	Summary           string       `json:"summary,omitempty"`
-	ErrorDetail       string       `json:"errorDetail,omitempty"`
-	DeliveryID        string       `json:"deliveryId,omitempty"`
-	FilesChanged      int          `json:"filesChanged,omitempty"`
-	Insertions        int          `json:"insertions,omitempty"`
-	Deletions         int          `json:"deletions,omitempty"`
-	ReviewGateState   string       `json:"reviewGateState,omitempty"`
-	ReviewerTaskID    string       `json:"reviewerTaskId,omitempty"`
-	ReviewRound       int          `json:"reviewRound,omitempty"`
+	ChildTaskID           string       `json:"childTaskId"`
+	ChildAttemptID        string       `json:"childAttemptId,omitempty"`
+	MsgID                 string       `json:"msgId,omitempty"`
+	ChildTitle            string       `json:"childTitle"`
+	ChildRole             string       `json:"childRole,omitempty"`
+	ChildProjectID        string       `json:"childProjectId,omitempty"`
+	ChildMachineID        string       `json:"childMachineId,omitempty"`
+	ChildWorktreePath     string       `json:"childWorktreePath,omitempty"`
+	ChildState            AttemptState `json:"childState"`
+	Summary               string       `json:"summary,omitempty"`
+	ErrorDetail           string       `json:"errorDetail,omitempty"`
+	DeliveryID            string       `json:"deliveryId,omitempty"`
+	FilesChanged          int          `json:"filesChanged,omitempty"`
+	Insertions            int          `json:"insertions,omitempty"`
+	Deletions             int          `json:"deletions,omitempty"`
+	ReviewGateState       string       `json:"reviewGateState,omitempty"`
+	ReviewerTaskID        string       `json:"reviewerTaskId,omitempty"`
+	ReviewRound           int          `json:"reviewRound,omitempty"`
+	ArbiterTaskID         string       `json:"arbiterTaskId,omitempty"`
+	ArbiterRuling         string       `json:"arbiterRuling,omitempty"`
+	ArbiterVerdictSummary string       `json:"arbiterVerdictSummary,omitempty"`
+	DisputeSummary        string       `json:"disputeSummary,omitempty"`
+	BoundaryViolations    []string     `json:"boundaryViolations,omitempty"`
+	DeliveryAnatomy       string       `json:"deliveryAnatomy,omitempty"`
 }
 
 // ParentTaskRef summarizes a child task's parent session for breadcrumb and navigation UI.
@@ -809,6 +815,7 @@ type BoardMessage struct {
 	Body          string             `json:"body"`
 	Status        BoardMessageStatus `json:"status"`
 	ExternalKey   string             `json:"externalKey,omitempty"`
+	Pinned        bool               `json:"pinned,omitempty"`
 	CreatedAt     int64              `json:"createdAt"`
 }
 
@@ -988,13 +995,25 @@ type CreateTaskSourceInput struct {
 	URIOrRef string         `json:"uriOrRef"`
 }
 
+// ReviewArbiterSpec configures the optional 1-shot 3rd-party heterogeneous Arbiter
+// invoked before escalating a Worker <-> Reviewer disagreement to the parent session.
+type ReviewArbiterSpec struct {
+	Disabled bool    `json:"disabled,omitempty"`
+	Adapter  Adapter `json:"adapter,omitempty"`
+	Model    string  `json:"model,omitempty"`
+	Effort   string  `json:"effort,omitempty"`
+}
+
 // ReviewGateSpec configures a Hub-managed Worker <-> Reviewer bounded revision loop (max depth = 1).
 type ReviewGateSpec struct {
-	Adapter   Adapter `json:"adapter,omitempty"`
-	Model     string  `json:"model,omitempty"`
-	Effort    string  `json:"effort,omitempty"`
-	Rubric    string  `json:"rubric,omitempty"`
-	MaxRounds int     `json:"maxRounds,omitempty"`
+	Adapter         Adapter            `json:"adapter,omitempty"`
+	Model           string             `json:"model,omitempty"`
+	Effort          string             `json:"effort,omitempty"`
+	Rubric          string             `json:"rubric,omitempty"`
+	MaxRounds       int                `json:"maxRounds,omitempty"`
+	AllowedFiles    []string           `json:"allowedFiles,omitempty"`
+	ClosedDecisions []string           `json:"closedDecisions,omitempty"`
+	Arbiter         *ReviewArbiterSpec `json:"arbiter,omitempty"`
 }
 
 // CreateTaskRequest creates a new task under a real project or virtual _scratch/_pa project.
@@ -1211,6 +1230,7 @@ type PostBoardMessageRequest struct {
 	AuthorName    string `json:"authorName,omitempty"`
 	TargetMention string `json:"targetMention,omitempty"`
 	Body          string `json:"body"`
+	Pinned        bool   `json:"pinned,omitempty"`
 }
 
 // DecideApprovalRequest submits a human decision against a pending approval.
@@ -2002,15 +2022,21 @@ type BusWakeGateView struct {
 }
 
 type BusReviewGateView struct {
-	ParentTaskID       string  `json:"parentTaskId"`
-	WorkerTaskID       string  `json:"workerTaskId"`
-	ReviewerTaskID     string  `json:"reviewerTaskId,omitempty"`
-	Adapter            Adapter `json:"adapter"`
-	CurrentRound       int     `json:"currentRound"`
-	MaxRounds          int     `json:"maxRounds"`
-	State              string  `json:"state"`
-	LastVerdictSummary string  `json:"lastVerdictSummary,omitempty"`
-	UpdatedAt          int64   `json:"updatedAt"`
+	ParentTaskID          string   `json:"parentTaskId"`
+	WorkerTaskID          string   `json:"workerTaskId"`
+	ReviewerTaskID        string   `json:"reviewerTaskId,omitempty"`
+	Adapter               Adapter  `json:"adapter"`
+	CurrentRound          int      `json:"currentRound"`
+	MaxRounds             int      `json:"maxRounds"`
+	State                 string   `json:"state"`
+	LastVerdictSummary    string   `json:"lastVerdictSummary,omitempty"`
+	ArbiterTaskID         string   `json:"arbiterTaskId,omitempty"`
+	ArbiterRuling         string   `json:"arbiterRuling,omitempty"`
+	ArbiterVerdictSummary string   `json:"arbiterVerdictSummary,omitempty"`
+	DisputeSummary        string   `json:"disputeSummary,omitempty"`
+	BoundaryViolations    []string `json:"boundaryViolations,omitempty"`
+	DeliveryAnatomy       string   `json:"deliveryAnatomy,omitempty"`
+	UpdatedAt             int64    `json:"updatedAt"`
 }
 
 type BusBarrierView struct {

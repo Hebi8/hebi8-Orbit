@@ -441,6 +441,7 @@ CREATE TABLE IF NOT EXISTS board_messages (
   body           TEXT NOT NULL,
   status         TEXT NOT NULL DEFAULT 'posted' CHECK (status IN (%s)),
   external_key   TEXT UNIQUE,
+  pinned         INTEGER NOT NULL DEFAULT 0,
   created_at     INTEGER NOT NULL,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id)
 );
@@ -717,20 +718,27 @@ CREATE INDEX IF NOT EXISTS idx_wakeup_edges_to_state
   ON wakeup_edges(to_task_id, state, kind);
 
 CREATE TABLE IF NOT EXISTS task_review_gates (
-  worker_task_id       TEXT PRIMARY KEY,
-  parent_task_id       TEXT NOT NULL,
-  reviewer_task_id     TEXT NOT NULL DEFAULT '',
-  adapter              TEXT NOT NULL,
-  desired_config_json  TEXT NOT NULL,
-  rubric               TEXT NOT NULL DEFAULT '',
-  max_rounds           INTEGER NOT NULL DEFAULT 2,
-  current_round        INTEGER NOT NULL DEFAULT 0,
-  state                TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'approved', 'escalated', 'cancelled')),
-  pending_step         TEXT NOT NULL DEFAULT '',
-  revise_input_id      TEXT NOT NULL DEFAULT '',
-  revise_attempt_id    TEXT NOT NULL DEFAULT '',
-  last_verdict_summary TEXT NOT NULL DEFAULT '',
-  updated_at           INTEGER NOT NULL
+  worker_task_id        TEXT PRIMARY KEY,
+  parent_task_id        TEXT NOT NULL,
+  reviewer_task_id      TEXT NOT NULL DEFAULT '',
+  adapter               TEXT NOT NULL,
+  desired_config_json   TEXT NOT NULL,
+  rubric                TEXT NOT NULL DEFAULT '',
+  allowed_files_json    TEXT NOT NULL DEFAULT '[]',
+  closed_decisions_json TEXT NOT NULL DEFAULT '[]',
+  arbiter_config_json   TEXT NOT NULL DEFAULT '{}',
+  arbiter_task_id       TEXT NOT NULL DEFAULT '',
+  dispute_summary       TEXT NOT NULL DEFAULT '',
+  arbiter_ruling        TEXT NOT NULL DEFAULT '',
+  arbiter_verdict_summary TEXT NOT NULL DEFAULT '',
+  max_rounds            INTEGER NOT NULL DEFAULT 2,
+  current_round         INTEGER NOT NULL DEFAULT 0,
+  state                 TEXT NOT NULL CHECK (state IN ('active', 'in_review', 'revising', 'arbitrating', 'approved', 'escalated', 'cancelled')),
+  pending_step          TEXT NOT NULL DEFAULT '',
+  revise_input_id       TEXT NOT NULL DEFAULT '',
+  revise_attempt_id     TEXT NOT NULL DEFAULT '',
+  last_verdict_summary  TEXT NOT NULL DEFAULT '',
+  updated_at            INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_review_gates_parent

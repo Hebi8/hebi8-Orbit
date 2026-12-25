@@ -32,7 +32,46 @@ type terminalAttemptEvent struct {
 	State     protocol.AttemptState
 }
 
-var reviewVerdictTagRe = regexp.MustCompile(`(?is)<review_verdict\s+status\s*=\s*["'](approved|changes_requested)["']\s*(?:/>|>(.*?)</review_verdict>)`)
+var (
+	reviewVerdictTagRe  = regexp.MustCompile(`(?is)<review_verdict\s+status\s*=\s*["'](approved|changes_requested)["']\s*(?:/>|>(.*?)</review_verdict>)`)
+	reviewDisputeTagRe  = regexp.MustCompile(`(?is)<review_dispute>(.*?)</review_dispute>`)
+	arbiterVerdictTagRe = regexp.MustCompile(`(?is)<arbiter_verdict\s+ruling\s*=\s*["'](uphold_worker|uphold_reviewer|split)["']\s*(?:/>|>(.*?)</arbiter_verdict>)`)
+)
+
+// parseReviewDispute extracts the final non-empty <review_dispute>...</review_dispute> block
+// emitted by a revising Worker when Reviewer's blocking demands contradict ClosedDecisions or AllowedFiles.
+func parseReviewDispute(reply string) (string, bool) {
+	matches := reviewDisputeTagRe.FindAllStringSubmatch(reply, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		if len(matches[i]) > 1 {
+			if body := truncateWakeSummary(strings.TrimSpace(matches[i][1]), 1200); body != "" {
+				return body, true
+			}
+		}
+	}
+	return "", false
+}
+
+// parseArbiterVerdict extracts the final <arbiter_verdict ruling="uphold_worker|uphold_reviewer|split">
+// tag from the 1-shot 3rd-party Arbiter's reply.
+func parseArbiterVerdict(reply string) (ruling string, detail string, ok bool) {
+	matches := arbiterVerdictTagRe.FindAllStringSubmatch(reply, -1)
+	if len(matches) == 0 {
+		return "", "", false
+	}
+	last := matches[len(matches)-1]
+	ruling = strings.ToLower(strings.TrimSpace(last[1]))
+	if len(last) > 2 {
+		detail = truncateWakeSummary(strings.TrimSpace(last[2]), 1200)
+	}
+	if detail == "" {
+		stripped := strings.TrimSpace(arbiterVerdictTagRe.ReplaceAllString(reply, ""))
+		if stripped != "" {
+			detail = truncateWakeSummary(stripped, 1200)
+		}
+	}
+	return ruling, detail, true
+}
 
 // parseReviewVerdict extracts the final <review_verdict status="approved|changes_requested"> tag
 // from Reviewer's assistant reply. Taking the last match avoids false hits when the reviewer
@@ -146,6 +185,35 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 			return true
 		}
 
+		if gate.State == "revising" {
+			fullReply, _ := s.store.GetAttemptFullAssistantReply(ctx, ev.AttemptID)
+			if dispute, hasDispute := parseReviewDispute(fullReply); hasDispute {
+				if !gate.ArbiterConfig.Disabled && strings.TrimSpace(gate.ArbiterTaskID) == "" {
+					updatedGate, transitioned, aErr := s.store.BeginReviewGateArbitration(ctx, ev.TaskID, "revising", ev.AttemptID, dispute, "")
+					if aErr != nil {
+						log.Printf("hub dag: BeginReviewGateArbitration(%s) failed: %v", ev.TaskID, aErr)
+						return false
+					}
+					if !transitioned {
+						return true
+					}
+					s.executeReviewGatePendingStep(ctx, updatedGate)
+					return true
+				}
+				_, transitioned, mErr := s.store.MarkReviewGateEscalatedForWorkerDispute(ctx, ev.TaskID, ev.AttemptID, dispute)
+				if mErr != nil {
+					log.Printf("hub dag: MarkReviewGateEscalatedForWorkerDispute(%s, %s) failed: %v", ev.TaskID, ev.AttemptID, mErr)
+					return false
+				}
+				if !transitioned {
+					return true
+				}
+				s.cancelDownstreamPipeline(ctx, ev.TaskID, fmt.Sprintf("worker disputed review: %s", truncateWakeSummary(dispute, 240)))
+				s.triggerChildNotificationDrainAsync()
+				return true
+			}
+		}
+
 		updatedGate, transitioned, err := s.store.BeginReviewGateRound(ctx, ev.TaskID, ev.AttemptID)
 		if err != nil {
 			log.Printf("hub dag: BeginReviewGateRound(%s) failed: %v", ev.TaskID, err)
@@ -164,101 +232,157 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		log.Printf("hub dag: GetReviewGateByReviewer(%s) failed: %v", ev.TaskID, err)
 		return false
 	}
-	if !found {
-		return true
-	}
-	if gate.State == "approved" {
-		// Idempotent replay safety (wave2_settled = 0): if state='approved' was already persisted
-		// (e.g. pre-fix DB or crash between DB commit and settling), ensure the review:<worker>=approved
-		// WakeGate fact is signaled before wave2_settled advances to 1.
-		if ev.State == protocol.AttemptSucceeded {
-			if _, _, fErr := s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), gate.LastVerdictSummary); fErr != nil {
-				log.Printf("hub dag: replay signalWakeGateFact(review:%s=approved) failed: %v", gate.WorkerTaskID, fErr)
-				return false
-			}
-		}
-		return true
-	}
-	if gate.State != "in_review" {
-		return true
-	}
-
-	if ev.State != protocol.AttemptSucceeded {
-		reason := fmt.Sprintf("reviewer %s attempt %s ended with %s", gate.ReviewerTaskID, ev.AttemptID, ev.State)
-		if _, _, mErr := s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason); mErr != nil {
-			log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
-			return false
-		}
-		s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
-		s.triggerChildNotificationDrainAsync()
-		return true
-	}
-
-	// Scan the FULL untruncated final assistant reply so trailing <review_verdict> tags in long
-	// reports (>4000 runes) are never clipped before verdict extraction.
-	fullReply, _ := s.store.GetAttemptFullAssistantReply(ctx, ev.AttemptID)
-	verdict, detail, ok := parseReviewVerdict(fullReply)
-	if !ok {
-		verdict = "changes_requested"
-		detail = truncateWakeSummary(strings.TrimSpace(fullReply), 1200)
-		if detail == "" {
-			detail = "Reviewer 未输出 <review_verdict status=\"approved|changes_requested\"> 裁决标签"
-		}
-	}
-
-	if verdict == "approved" {
-		_, transitioned, triggeredGates, busEv, mErr := s.store.MarkReviewGateApprovedWithEvent(ctx, gate.WorkerTaskID, detail)
-		if mErr != nil {
-			log.Printf("hub dag: MarkReviewGateApproved(%s) failed: %v", gate.WorkerTaskID, mErr)
-			return false
-		}
-		if busEv != nil {
-			s.broker.Broadcast(*busEv)
-		}
-		for _, wg := range triggeredGates {
-			s.deliverTriggeredWakeGate(ctx, wg)
-		}
-		if !transitioned {
-			// Concurrent/replayed approval: idempotently ensure the review fact is signaled.
-			if gNow, okNow, gErr := s.store.GetReviewGateByWorker(ctx, gate.WorkerTaskID); gErr == nil && okNow && gNow.State == "approved" {
-				if _, _, fErr := s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), detail); fErr != nil {
+	if found {
+		if gate.State == "approved" {
+			// Idempotent replay safety (wave2_settled = 0): if state='approved' was already persisted
+			// (e.g. pre-fix DB or crash between DB commit and settling), ensure the review:<worker>=approved
+			// WakeGate fact is signaled before wave2_settled advances to 1.
+			if ev.State == protocol.AttemptSucceeded {
+				if _, _, fErr := s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), gate.LastVerdictSummary); fErr != nil {
 					log.Printf("hub dag: replay signalWakeGateFact(review:%s=approved) failed: %v", gate.WorkerTaskID, fErr)
 					return false
 				}
 			}
 			return true
 		}
-		if workerAttID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID); aErr == nil && hasAtt {
-			s.advancePipelineEdgesForTask(ctx, gate.WorkerTaskID, workerAttID)
+		if gate.State != "in_review" {
+			return true
 		}
-		s.triggerChildNotificationDrainAsync()
-		return true
-	}
 
-	// Verdict is changes_requested: loop back to Worker if below max_rounds, else escalate circuit breaker.
-	if gate.CurrentRound < gate.MaxRounds {
-		updatedGate, transitioned, mErr := s.store.MarkReviewGateRevising(ctx, gate.WorkerTaskID, detail)
+		if ev.State != protocol.AttemptSucceeded {
+			reason := fmt.Sprintf("reviewer %s attempt %s ended with %s", gate.ReviewerTaskID, ev.AttemptID, ev.State)
+			if _, _, mErr := s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason); mErr != nil {
+				log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
+				return false
+			}
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+			return true
+		}
+
+		// Scan the FULL untruncated final assistant reply so trailing <review_verdict> tags in long
+		// reports (>4000 runes) are never clipped before verdict extraction.
+		fullReply, _ := s.store.GetAttemptFullAssistantReply(ctx, ev.AttemptID)
+		verdict, detail, ok := parseReviewVerdict(fullReply)
+		if !ok {
+			verdict = "changes_requested"
+			detail = truncateWakeSummary(strings.TrimSpace(fullReply), 1200)
+			if detail == "" {
+				detail = "Reviewer 未输出 <review_verdict status=\"approved|changes_requested\"> 裁决标签"
+			}
+		}
+
+		if verdict == "approved" {
+			_, transitioned, triggeredGates, busEv, mErr := s.store.MarkReviewGateApprovedWithEvent(ctx, gate.WorkerTaskID, detail)
+			if mErr != nil {
+				log.Printf("hub dag: MarkReviewGateApproved(%s) failed: %v", gate.WorkerTaskID, mErr)
+				return false
+			}
+			if busEv != nil {
+				s.broker.Broadcast(*busEv)
+			}
+			for _, wg := range triggeredGates {
+				s.deliverTriggeredWakeGate(ctx, wg)
+			}
+			if !transitioned {
+				// Concurrent/replayed approval: idempotently ensure the review fact is signaled.
+				if gNow, okNow, gErr := s.store.GetReviewGateByWorker(ctx, gate.WorkerTaskID); gErr == nil && okNow && gNow.State == "approved" {
+					if _, _, fErr := s.signalWakeGateFact(ctx, fmt.Sprintf("review:%s=approved", gate.WorkerTaskID), detail); fErr != nil {
+						log.Printf("hub dag: replay signalWakeGateFact(review:%s=approved) failed: %v", gate.WorkerTaskID, fErr)
+						return false
+					}
+				}
+				return true
+			}
+			if workerAttID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID); aErr == nil && hasAtt {
+				s.advancePipelineEdgesForTask(ctx, gate.WorkerTaskID, workerAttID)
+			}
+			s.triggerChildNotificationDrainAsync()
+			return true
+		}
+
+		// Verdict is changes_requested: loop back to Worker if below max_rounds, else arbitrate (1-shot) or escalate.
+		if gate.CurrentRound < gate.MaxRounds {
+			updatedGate, transitioned, mErr := s.store.MarkReviewGateRevising(ctx, gate.WorkerTaskID, detail)
+			if mErr != nil {
+				log.Printf("hub dag: MarkReviewGateRevising(%s) failed: %v", gate.WorkerTaskID, mErr)
+				return false
+			}
+			if !transitioned {
+				return true
+			}
+			s.executeReviewGatePendingStep(ctx, updatedGate)
+			return true
+		}
+
+		if !gate.ArbiterConfig.Disabled && strings.TrimSpace(gate.ArbiterTaskID) == "" {
+			updatedGate, transitioned, aErr := s.store.BeginReviewGateArbitration(ctx, gate.WorkerTaskID, "in_review", "", "", detail)
+			if aErr != nil {
+				log.Printf("hub dag: BeginReviewGateArbitration(%s) failed: %v", gate.WorkerTaskID, aErr)
+				return false
+			}
+			if !transitioned {
+				return true
+			}
+			s.executeReviewGatePendingStep(ctx, updatedGate)
+			return true
+		}
+
+		// Circuit breaker: reached max_rounds with changes_requested -> escalate to Parent.
+		_, transitioned, mErr := s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, detail)
 		if mErr != nil {
-			log.Printf("hub dag: MarkReviewGateRevising(%s) failed: %v", gate.WorkerTaskID, mErr)
+			log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
 			return false
 		}
 		if !transitioned {
 			return true
 		}
-		s.executeReviewGatePendingStep(ctx, updatedGate)
+		s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, fmt.Sprintf("review gate escalated after %d round(s): %s", gate.CurrentRound, truncateWakeSummary(detail, 240)))
+		s.triggerChildNotificationDrainAsync()
 		return true
 	}
 
-	// Circuit breaker: reached max_rounds with changes_requested -> escalate to Parent.
-	_, transitioned, mErr := s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, detail)
-	if mErr != nil {
-		log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
+	// Branch 3: Finished task is a sibling 1-shot 3rd-party Arbiter for a Worker's review_gate.
+	gate, found, err = s.store.GetReviewGateByArbiter(ctx, ev.TaskID)
+	if err != nil {
+		log.Printf("hub dag: GetReviewGateByArbiter(%s) failed: %v", ev.TaskID, err)
+		return false
+	}
+	if !found || gate.State != "arbitrating" {
+		return true
+	}
+	if ev.State != protocol.AttemptSucceeded {
+		reason := fmt.Sprintf("arbiter %s ended with %s", ev.TaskID, ev.State)
+		_, transitioned, cErr := s.store.CompleteReviewGateArbitration(ctx, gate.WorkerTaskID, "unavailable", reason)
+		if cErr != nil {
+			log.Printf("hub dag: CompleteReviewGateArbitration(%s) failed: %v", gate.WorkerTaskID, cErr)
+			return false
+		}
+		if transitioned {
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+		}
+		return true
+	}
+
+	fullReply, _ := s.store.GetAttemptFullAssistantReply(ctx, ev.AttemptID)
+	ruling, detail, ok := parseArbiterVerdict(fullReply)
+	if !ok {
+		ruling = "split"
+		detail = truncateWakeSummary(strings.TrimSpace(fullReply), 1200)
+		if detail == "" {
+			detail = "Arbiter 未输出 <arbiter_verdict ruling=\"uphold_worker|uphold_reviewer|split\"> 裁决标签"
+		}
+	}
+	_, transitioned, cErr := s.store.CompleteReviewGateArbitration(ctx, gate.WorkerTaskID, ruling, detail)
+	if cErr != nil {
+		log.Printf("hub dag: CompleteReviewGateArbitration(%s) failed: %v", gate.WorkerTaskID, cErr)
 		return false
 	}
 	if !transitioned {
 		return true
 	}
-	s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, fmt.Sprintf("review gate escalated after %d round(s): %s", gate.CurrentRound, truncateWakeSummary(detail, 240)))
+	s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, fmt.Sprintf("review gate escalated after arbitration (%s): %s", ruling, truncateWakeSummary(detail, 240)))
 	s.triggerChildNotificationDrainAsync()
 	return true
 }
@@ -305,7 +429,9 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			return
 		}
 
-		reviewPrompt := buildReviewGateReviewerPrompt(workerTask, resCtx, gate)
+		anatomy, violations := s.inspectDeliveryAnatomy(ctx, workerTask.ProjectID, resCtx.DeliveryID, resCtx.FolderChanges, gate.AllowedFiles)
+		pinnedBriefs, _ := s.store.ListPinnedBoardMessages(ctx, gate.ParentTaskID, 8)
+		reviewPrompt := buildReviewGateReviewerPrompt(workerTask, resCtx, gate, pinnedBriefs, anatomy, violations)
 		revCfg := map[string]string{}
 		if strings.TrimSpace(gate.DesiredConfigJSON) != "" {
 			_ = json.Unmarshal([]byte(gate.DesiredConfigJSON), &revCfg)
@@ -414,7 +540,8 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 
 	case gate.State == "revising" && gate.PendingStep == "wake_worker_revise":
 		prevWorkerAttID, _, _, _ := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID)
-		revisionPrompt := buildReviewGateRevisionPrompt(gate, gate.LastVerdictSummary)
+		pinnedBriefs, _ := s.store.ListPinnedBoardMessages(ctx, gate.ParentTaskID, 8)
+		revisionPrompt := buildReviewGateRevisionPrompt(gate, gate.LastVerdictSummary, pinnedBriefs)
 		_, _, _, _, fErr := s.followupTaskInternalWithReviewGate(
 			ctx,
 			gate.WorkerTaskID,
@@ -448,23 +575,229 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
 			s.triggerChildNotificationDrainAsync()
 		}
+
+	case gate.State == "arbitrating" && gate.PendingStep == "spawn_arbiter":
+		failOpenEscalation := func(reason string) {
+			log.Printf("hub dag: review gate %s arbiter fail-open escalation: %s", gate.WorkerTaskID, reason)
+			_, _, _ = s.store.CompleteReviewGateArbitration(ctx, gate.WorkerTaskID, "unavailable", reason)
+			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
+			s.triggerChildNotificationDrainAsync()
+		}
+
+		workerTask, wErr := s.store.GetTask(ctx, gate.WorkerTaskID)
+		if wErr != nil || workerTask.ArchivedAt != nil || workerTask.State == protocol.TaskStateCancelled {
+			reason := fmt.Sprintf("worker task %s unavailable for arbitration", gate.WorkerTaskID)
+			if wErr != nil {
+				reason = fmt.Sprintf("load worker task for arbitration failed: %v", wErr)
+			}
+			failOpenEscalation(reason)
+			return
+		}
+		proj, pErr := s.store.GetProject(ctx, workerTask.ProjectID)
+		if pErr != nil {
+			failOpenEscalation(fmt.Sprintf("load project %s for arbitration failed: %v", workerTask.ProjectID, pErr))
+			return
+		}
+		workerAttID, _, hasAtt, aErr := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID)
+		if aErr != nil || !hasAtt {
+			failOpenEscalation(fmt.Sprintf("worker %s has no succeeded attempt for arbitration", gate.WorkerTaskID))
+			return
+		}
+		resCtx, rErr := s.store.GetAttemptChildResultContext(ctx, gate.WorkerTaskID, workerAttID)
+		if rErr != nil {
+			failOpenEscalation(fmt.Sprintf("load worker result for arbitration failed: %v", rErr))
+			return
+		}
+
+		arbiterAdapter, arbRoute, routeErr := s.resolveArbiterRoute(proj, workerTask, gate)
+		if routeErr != nil {
+			failOpenEscalation(routeErr.Error())
+			return
+		}
+
+		revCfg := map[string]string{}
+		if strings.TrimSpace(gate.DesiredConfigJSON) != "" {
+			_ = json.Unmarshal([]byte(gate.DesiredConfigJSON), &revCfg)
+		}
+		var gateParentFull *bool
+		if rawFull, has := revCfg["_parent_full_permission"]; has {
+			v := strings.EqualFold(strings.TrimSpace(rawFull), "true")
+			gateParentFull = &v
+		}
+
+		arbCfg := map[string]string{}
+		if m := strings.TrimSpace(gate.ArbiterConfig.Model); m != "" {
+			arbCfg["model"] = m
+		}
+		if ef := strings.TrimSpace(gate.ArbiterConfig.Effort); ef != "" {
+			arbCfg["thought_level"] = ef
+		}
+
+		delegatedByAttemptID := strings.TrimSpace(workerTask.DelegatedByAttemptID)
+		if delegatedByAttemptID == "" && strings.TrimSpace(gate.ParentTaskID) != "" {
+			if latestAttID, lErr := s.store.GetLatestAttemptIDForTask(ctx, gate.ParentTaskID); lErr == nil {
+				delegatedByAttemptID = strings.TrimSpace(latestAttID)
+			}
+		}
+
+		anatomy, violations := s.inspectDeliveryAnatomy(ctx, workerTask.ProjectID, resCtx.DeliveryID, resCtx.FolderChanges, gate.AllowedFiles)
+		pinnedBriefs, _ := s.store.ListPinnedBoardMessages(ctx, gate.ParentTaskID, 8)
+		arbiterPrompt := buildReviewGateArbiterPrompt(workerTask, resCtx, gate, pinnedBriefs, anatomy, violations)
+
+		notifyFalse := false
+		arbReq := protocol.CreateTaskRequest{
+			Title:                fmt.Sprintf("Arbiter · %s", truncateWakeSummary(workerTask.Title, 48)),
+			Goal:                 arbiterPrompt,
+			ParentTaskID:         gate.ParentTaskID,
+			DelegatedByAttemptID: delegatedByAttemptID,
+			DelegatedRole:        "arbiter",
+			NotifyParent:         &notifyFalse,
+			SettlePolicy:         "immediate",
+			MachineID:            arbRoute.MachineID,
+			PartID:               arbRoute.PartID,
+			LocationID:           arbRoute.LocationID,
+			Adapter:              arbiterAdapter,
+			Config:               arbCfg,
+			InputDeliveryID:      resCtx.DeliveryID,
+			IdempotencyKey:       fmt.Sprintf("revgate:%s:arbiter", gate.WorkerTaskID),
+		}
+		_, _, _, _, cErr := s.createTaskInternalWithReviewGateArbiter(
+			ctx,
+			workerTask.ProjectID,
+			arbReq,
+			protocol.ActorSystem,
+			"review_gate:"+gate.WorkerTaskID,
+			"",
+			&store.ReviewGateArbiterBindSpec{
+				WorkerTaskID:         gate.WorkerTaskID,
+				ParentFullPermission: gateParentFull,
+			},
+		)
+		if cErr != nil {
+			failOpenEscalation(fmt.Sprintf("failed to spawn arbiter: %v", cErr))
+		}
 	}
 }
 
-func buildReviewGateReviewerPrompt(workerTask protocol.TaskSummary, resCtx store.ChildResultContext, gate store.TaskReviewGateRecord) string {
+func (s *Server) resolveArbiterRoute(proj protocol.ProjectView, workerTask protocol.TaskSummary, gate store.TaskReviewGateRecord) (protocol.Adapter, resolvedRoute, error) {
+	canRoute := func(adp protocol.Adapter) (resolvedRoute, bool) {
+		if !adp.IsValid() || adp == protocol.AdapterSSHDeploy || adp == protocol.AdapterManual {
+			return resolvedRoute{}, false
+		}
+		route, err := s.resolveExecutionRoute(proj, workerTask.RequiredCapability, adp)
+		if err != nil {
+			return resolvedRoute{}, false
+		}
+		if err := enforceChildNoDeployGuard(gate.ParentTaskID, route); err != nil {
+			return resolvedRoute{}, false
+		}
+		if _, _, err := s.validateAdapterSupport(route); err != nil {
+			return resolvedRoute{}, false
+		}
+		if s.runners == nil || !s.runners.IsConnected(route.MachineID) {
+			return resolvedRoute{}, false
+		}
+		return route, true
+	}
+
+	if explicit := protocol.Adapter(strings.TrimSpace(string(gate.ArbiterConfig.Adapter))); explicit != "" {
+		route, ok := canRoute(explicit)
+		if !ok {
+			return "", resolvedRoute{}, fmt.Errorf("configured arbiter adapter %q route unavailable or runner offline", explicit)
+		}
+		return explicit, route, nil
+	}
+
+	candidates := []protocol.Adapter{protocol.AdapterClaude, protocol.AdapterAgy, protocol.AdapterCodex}
+	// Pass 1: pick the first online adapter distinct from BOTH Worker and Reviewer.
+	for _, cand := range candidates {
+		if cand == workerTask.PreferredAdapter || cand == gate.Adapter {
+			continue
+		}
+		if route, ok := canRoute(cand); ok {
+			return cand, route, nil
+		}
+	}
+	// Pass 2 (2-adapter machine fallback): pick the first online adapter distinct from Reviewer
+	// (runs as a brand-new zero-sunk-cost session).
+	for _, cand := range candidates {
+		if cand == gate.Adapter {
+			continue
+		}
+		if route, ok := canRoute(cand); ok {
+			return cand, route, nil
+		}
+	}
+	return "", resolvedRoute{}, errors.New("no heterogeneous arbiter adapter route online")
+}
+
+func appendPinnedBriefsSection(b *strings.Builder, pinned []protocol.BoardMessage) {
+	if len(pinned) == 0 {
+		return
+	}
+	b.WriteString("## 共享任务组置顶简报（Pinned Board Briefs）\n")
+	start := 0
+	if len(pinned) > 4 {
+		start = len(pinned) - 4
+	}
+	for _, m := range pinned[start:] {
+		body := strings.TrimSpace(m.Body)
+		if body == "" {
+			continue
+		}
+		fmt.Fprintf(b, "- [#%d %s] %s\n", m.Seq, m.AuthorName, truncateWakeSummary(body, 600))
+	}
+	b.WriteString("\n")
+}
+
+func appendContractBoundsSection(b *strings.Builder, closedDecisions, allowedFiles []string) {
+	if len(closedDecisions) > 0 {
+		b.WriteString("## Closed Decisions（不可推翻的既定非目标）\n")
+		for _, cd := range closedDecisions {
+			fmt.Fprintf(b, "- %s\n", cd)
+		}
+		b.WriteString("\n")
+	}
+	if len(allowedFiles) > 0 {
+		b.WriteString("## Allowed Files（允许改动边界）\n")
+		for _, af := range allowedFiles {
+			fmt.Fprintf(b, "- `%s`\n", af)
+		}
+		b.WriteString("\n")
+	}
+}
+
+func buildReviewGateReviewerPrompt(
+	workerTask protocol.TaskSummary,
+	resCtx store.ChildResultContext,
+	gate store.TaskReviewGateRecord,
+	pinnedBriefs []protocol.BoardMessage,
+	anatomy string,
+	violations []string,
+) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Orbit Review Gate · Round %d/%d]\n", gate.CurrentRound, gate.MaxRounds)
-	fmt.Fprintf(&b, "请审查同级 Worker 会话 `%s`（%s）的第 %d 轮产出。\n\n", workerTask.TaskID, workerTask.Title, gate.CurrentRound)
+	fmt.Fprintf(&b, "请只读审查同级 Worker 会话 `%s`（%s）的第 %d 轮产出。\n\n", workerTask.TaskID, workerTask.Title, gate.CurrentRound)
 	fmt.Fprintf(&b, "## Worker 目标\n%s\n\n", strings.TrimSpace(workerTask.Goal))
+	appendPinnedBriefsSection(&b, pinnedBriefs)
+	appendContractBoundsSection(&b, gate.ClosedDecisions, gate.AllowedFiles)
 	if strings.TrimSpace(gate.Rubric) != "" {
 		fmt.Fprintf(&b, "## 审查标准（Rubric）\n%s\n\n", strings.TrimSpace(gate.Rubric))
 	}
-	if resCtx.DeliveryID != "" || resCtx.FilesChanged > 0 {
+	if resCtx.DeliveryID != "" || resCtx.FilesChanged > 0 || strings.TrimSpace(anatomy) != "" {
+		b.WriteString("## 客观变更骨架（Delivery Anatomy）\n")
 		if resCtx.DeliveryID != "" {
-			fmt.Fprintf(&b, "## 交付变更\n- Delivery ID: `%s` (%d files, +%d -%d)\n\n", resCtx.DeliveryID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
-		} else {
-			fmt.Fprintf(&b, "## 交付变更\n- 变更统计: %d files (+%d -%d)\n\n", resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
+			fmt.Fprintf(&b, "- Delivery ID: `%s` (%d files, +%d -%d)\n", resCtx.DeliveryID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
+		} else if resCtx.FilesChanged > 0 {
+			fmt.Fprintf(&b, "- 变更统计: %d files (+%d -%d)\n", resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
 		}
+		if strings.TrimSpace(anatomy) != "" {
+			b.WriteString(strings.TrimSpace(anatomy) + "\n")
+		}
+		if len(violations) > 0 && !strings.Contains(anatomy, "Boundary violations") {
+			fmt.Fprintf(&b, "- ⚠️ 越界文件警告 (outside allowed_files): %s\n", strings.Join(violations, ", "))
+		}
+		b.WriteString("\n")
 	}
 	summary := strings.TrimSpace(resCtx.Reply)
 	if summary == "" {
@@ -473,22 +806,90 @@ func buildReviewGateReviewerPrompt(workerTask protocol.TaskSummary, resCtx store
 	if summary != "" {
 		fmt.Fprintf(&b, "## Worker 本轮结论\n%s\n\n", truncateWakeSummary(summary, 2400))
 	}
+	b.WriteString("## 审查原则（锚定契约与净简化）\n")
+	b.WriteString("- 严格以 `<group_shared_context>` 与 `Closed Decisions` 为不可推翻的前提，严禁对既定非目标翻案或索要单用户工作台不需要的多租户/向后兼容防御包装。\n")
+	b.WriteString("- 优先核查真机物理路径断层、越界改动（`Allowed Files` 之外）及可复现的并发/数据损坏缺陷，克制脱离真实运行态的纯 Mock 排列组合假想。\n")
+	b.WriteString("- 若发现 Worker 过度设计、引入冗余抽象或状态机膨胀，请明确指出如何**删除/简化**，而非顺着冗余结构继续补防守。\n\n")
 	b.WriteString("## 裁决输出格式（必须严格遵守）\n")
 	b.WriteString("请在回复末尾输出以下 XML 标签之一：\n")
-	b.WriteString("- 审查通过：`<review_verdict status=\"approved\">简要通过理由</review_verdict>`（或 `<review_verdict status=\"approved\"/>`）\n")
-	b.WriteString("- 需要修改：`<review_verdict status=\"changes_requested\">明确的缺陷清单与修改要求</review_verdict>`\n")
+	b.WriteString("- 审查收敛通过：`<review_verdict status=\"approved\">简要通过理由</review_verdict>`（或 `<review_verdict status=\"approved\"/>`）\n")
+	b.WriteString("- 需要修改：`<review_verdict status=\"changes_requested\">明确的阻断缺陷清单与修改/删简要求</review_verdict>`\n")
 	return b.String()
 }
 
-func buildReviewGateRevisionPrompt(gate store.TaskReviewGateRecord, critique string) string {
+func buildReviewGateRevisionPrompt(gate store.TaskReviewGateRecord, critique string, pinnedBriefs []protocol.BoardMessage) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[Orbit Review Gate · 第 %d/%d 轮未通过，请按审查意见修改]\n", gate.CurrentRound, gate.MaxRounds)
+	fmt.Fprintf(&b, "[Orbit Review Gate · 第 %d/%d 轮审查反馈]\n", gate.CurrentRound, gate.MaxRounds)
 	fmt.Fprintf(&b, "- Reviewer: `%s`\n", gate.ReviewerTaskID)
-	if strings.TrimSpace(gate.Rubric) != "" {
-		fmt.Fprintf(&b, "\n## 审查标准（Rubric）\n%s\n", strings.TrimSpace(gate.Rubric))
+	if len(pinnedBriefs) > 0 {
+		b.WriteString("\n")
+		appendPinnedBriefsSection(&b, pinnedBriefs)
 	}
-	fmt.Fprintf(&b, "\n## Reviewer 修改意见\n%s\n", strings.TrimSpace(critique))
-	b.WriteString("\n请针对上述意见完成修复并输出修改后的最终结果，Hub 将自动重新提交给 Reviewer 复审。")
+	if len(gate.AllowedFiles) > 0 || len(gate.ClosedDecisions) > 0 {
+		if len(pinnedBriefs) == 0 {
+			b.WriteString("\n")
+		}
+		appendContractBoundsSection(&b, gate.ClosedDecisions, gate.AllowedFiles)
+	}
+	if strings.TrimSpace(gate.Rubric) != "" {
+		fmt.Fprintf(&b, "## 审查标准（Rubric）\n%s\n\n", strings.TrimSpace(gate.Rubric))
+	}
+	fmt.Fprintf(&b, "## Reviewer 阻断意见\n%s\n\n", strings.TrimSpace(critique))
+	b.WriteString("## 处理原则（共通契约高于同级审查迎合）\n")
+	b.WriteString("1. 对真实可触发缺陷、正确性问题或越界文件，请在 `Allowed Files` 与 `Closed Decisions` 边界内干净修复并输出修改后的最终结果，Hub 将自动重新提交给 Reviewer 复审。\n")
+	b.WriteString("2. 若 Reviewer 的阻断要求违背 `<group_shared_context>` / `Closed Decisions`，或迫使你越界改动 `Allowed Files` 之外、堆砌多余兼容层/新状态机，**严禁顺从堆砌代码过关**——请直接输出 `<review_dispute>具体冲突点与契约依据</review_dispute>`，Hub 将触发独立第三方异构仲裁（Arbiter）并一次性呈报主线程拍板。")
+	return b.String()
+}
+
+func buildReviewGateArbiterPrompt(
+	workerTask protocol.TaskSummary,
+	resCtx store.ChildResultContext,
+	gate store.TaskReviewGateRecord,
+	pinnedBriefs []protocol.BoardMessage,
+	anatomy string,
+	violations []string,
+) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Orbit Review Gate · 第三方异构仲裁（1-Shot Read-Only Arbiter）]\n")
+	fmt.Fprintf(&b, "Worker `%s`（%s）与 Reviewer `%s`（%s）在第 %d/%d 轮审查中存在分歧。你是独立第三方只读仲裁者，仅运行本 1 轮，严禁修改仓库文件；请严格对照共通契约与客观变更骨架给出清晰裁决，供主线程一次性终验拍板。\n\n",
+		workerTask.TaskID, workerTask.Title, gate.ReviewerTaskID, gate.Adapter, gate.CurrentRound, gate.MaxRounds)
+	fmt.Fprintf(&b, "## Worker 目标\n%s\n\n", strings.TrimSpace(workerTask.Goal))
+	appendPinnedBriefsSection(&b, pinnedBriefs)
+	appendContractBoundsSection(&b, gate.ClosedDecisions, gate.AllowedFiles)
+	if strings.TrimSpace(gate.Rubric) != "" {
+		fmt.Fprintf(&b, "## 审查标准（Rubric）\n%s\n\n", strings.TrimSpace(gate.Rubric))
+	}
+	if resCtx.DeliveryID != "" || resCtx.FilesChanged > 0 || strings.TrimSpace(anatomy) != "" {
+		b.WriteString("## 客观变更骨架（Delivery Anatomy）\n")
+		if resCtx.DeliveryID != "" {
+			fmt.Fprintf(&b, "- Delivery ID: `%s` (%d files, +%d -%d)\n", resCtx.DeliveryID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
+		} else if resCtx.FilesChanged > 0 {
+			fmt.Fprintf(&b, "- 变更统计: %d files (+%d -%d)\n", resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
+		}
+		if strings.TrimSpace(anatomy) != "" {
+			b.WriteString(strings.TrimSpace(anatomy) + "\n")
+		}
+		if len(violations) > 0 && !strings.Contains(anatomy, "Boundary violations") {
+			fmt.Fprintf(&b, "- ⚠️ 越界文件警告 (outside allowed_files): %s\n", strings.Join(violations, ", "))
+		}
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(gate.LastVerdictSummary) != "" {
+		fmt.Fprintf(&b, "## Reviewer 阻断意见（`%s`）\n%s\n\n", gate.ReviewerTaskID, strings.TrimSpace(gate.LastVerdictSummary))
+	}
+	if strings.TrimSpace(gate.DisputeSummary) != "" {
+		fmt.Fprintf(&b, "## Worker 争议声明（`<review_dispute>`）\n%s\n\n", strings.TrimSpace(gate.DisputeSummary))
+	}
+	summary := strings.TrimSpace(resCtx.Reply)
+	if summary == "" {
+		summary = strings.TrimSpace(resCtx.DeliverySummary)
+	}
+	if summary != "" {
+		fmt.Fprintf(&b, "## Worker 本轮结论\n%s\n\n", truncateWakeSummary(summary, 2000))
+	}
+	b.WriteString("## 裁决输出格式（必须严格遵守）\n")
+	b.WriteString("请在回复末尾输出以下 XML 标签（仅允许三种 ruling：`uphold_worker` | `uphold_reviewer` | `split`）：\n")
+	b.WriteString("`<arbiter_verdict ruling=\"uphold_worker|uphold_reviewer|split\">对照共通契约与客观 Diff 的精炼裁决及给主线程的终验建议</arbiter_verdict>`\n")
 	return b.String()
 }
 
@@ -511,7 +912,7 @@ func (s *Server) handlePipelineEdgesOnAttemptFinished(ctx context.Context, ev te
 	if gate, found, gErr := s.store.GetReviewGateByWorker(ctx, ev.TaskID); gErr != nil {
 		log.Printf("hub dag: GetReviewGateByWorker(%s) for pipeline failed: %v", ev.TaskID, gErr)
 		return false
-	} else if found && (gate.State == "active" || gate.State == "in_review" || gate.State == "revising") {
+	} else if found && (gate.State == "active" || gate.State == "in_review" || gate.State == "revising" || gate.State == "arbitrating") {
 		// While a review gate remains locked, it owns escalation and downstream cancellation
 		// (prevents an unrelated in-flight human follow-up failure from cancelling downstream
 		// while a queued revision round has not yet executed).

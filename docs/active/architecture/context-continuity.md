@@ -110,6 +110,16 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 3. **跨适配器/模型新会话交接与同适配器决策增量**：`buildCrossAdapterDeltaBlockWithMeta` 在首次开新底层 ACP 会话时调用 `AssembleWorkingView`（严格传递 `/reset` 隔离线）；在复用既有活会话（含同适配器延续）时独立跟踪 `last_synced_decision_seq` 水位（仅在实际展示决策的回合推进，跳过 `/` 斜杠命令与内部 `:seal`）、预留独立预算同步 `<active_decisions>`（全部 `release` 时输出显式 `status="empty"` 标记），同时在可恢复派发帧上附带含前置装饰块总预算 `<= 5,000` units 的 `fallbackFreshPrompt` 以兜底 Runner `LoadSession -> NewSession` 冷回退。
 4. **未初始化的会话**　在没有 provider ID 的后续普通回合，仅当隔离线后已有执行、交付、决策或有效封卷时，才直接在用户消息前加入工作视图。有封卷时使用 `session_rollover_fallback`，否则使用 `session_recovery_opening` 并标记 `reason="uninitialized_session_recovery"`。完整开场含前置装饰合计不超过 5,000 units。已有跨适配器工作视图或 Hebi8 开场时不重复添加。显式重置、仅准备失败的历史和斜杠命令均不触发此开场。
 
+### 5.3 Session-Group Shared Context Projection (`<group_shared_context>` & Pinned Board Briefs)
+
+To prevent delegated children (`researcher`, `worker`, `reviewer`, `arbiter`) from drifting away from the parent task's intent or triggering complexity ratchets, Hub deterministically projects a strictly read-only `<group_shared_context parent_task_id="...">...</group_shared_context>` block (`<= 800` context units via `EstimateContextUnits`) onto every child attempt's `SystemPromptAppend` (non-internal-rollover attempts), leaving `task_context_inputs` and the `<= 5,000`-unit `df.Prompt` Working View budget untouched:
+
+1. **Parent Motivation & Human Verbatim** (~260–280 units): Parent's active `context.goal` (or cleaned `parentTask.Goal`) plus newest verified `trusted=true` human slices from `ListTaskVerifiedHumanSlices` (honoring parent's `delta_floor_attempt_no`, polarity-safe trimmed, zero machine receipts).
+2. **Confirmed Active Boundaries** (~210–220 units): Parent's `confirmed_human` `ActiveDecisions` from `GetTaskContextDecisionsAfterResetFloor` (`candidate_unverified` proposals are never projected).
+3. **Pinned Group Brief & Verified Research Facts** (~290–300 units): Chronological `board_messages` marked `pinned = 1` (`ListPinnedBoardMessages`, latest 8, packed newest-first with polarity-safe trimming). Pinned briefs are posted via `orbit_board_post(..., pinned=true)`, `POST /api/tasks/{taskId}/board/messages` (`pinned: true`), or `h8o child board post --pinned`.
+
+Role-specific perspective guidance is appended alongside `Delegated Child Context` for `researcher` (read-only probes + pinned facts), `worker` (contract-anchored execution + `<review_dispute>` short-circuit), `reviewer` (immutable `ClosedDecisions` + net simplification), and `arbiter` (1-shot independent read-only adjudication).
+
 ---
 
 ## 6. HTTP API 与 CLI 契约

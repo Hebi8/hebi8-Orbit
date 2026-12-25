@@ -3125,8 +3125,15 @@ func (s *Server) suppressOrdinaryChildReceiptsWakeUpTo(ctx context.Context, task
 func formatChildReceiptRefBadge(rc protocol.ChildResultMeta) string {
 	switch rc.ReviewGateState {
 	case "approved":
-		return fmt.Sprintf(" [Review Gate: APPROVED by %s (round %d)]", rc.ReviewerTaskID, rc.ReviewRound)
+		return fmt.Sprintf(" [Review Gate: CONVERGED by %s (round %d) · 待主线程终验]", rc.ReviewerTaskID, rc.ReviewRound)
 	case "escalated":
+		if strings.TrimSpace(rc.ArbiterTaskID) != "" {
+			ruling := strings.TrimSpace(rc.ArbiterRuling)
+			if ruling == "" {
+				ruling = "split"
+			}
+			return fmt.Sprintf(" [Review Gate: ESCALATED (round %d) · ARBITRATED by %s (%s)]", rc.ReviewRound, strings.TrimSpace(rc.ArbiterTaskID), ruling)
+		}
 		return fmt.Sprintf(" [Review Gate: ESCALATED after %d round(s)]", rc.ReviewRound)
 	default:
 		return ""
@@ -3182,6 +3189,9 @@ func formatChildReceiptWakeEntry(m busDirectMessage) (string, []protocol.ChildRe
 		if rc.DeliveryID != "" {
 			refParts = append(refParts, "delivery_id="+rc.DeliveryID)
 		}
+		if len(rc.BoundaryViolations) > 0 {
+			refParts = append(refParts, fmt.Sprintf("boundary_violations=%d", len(rc.BoundaryViolations)))
+		}
 		entry := fmt.Sprintf(
 			"- [子会话回执] %s (%s%s)%s | state=%s | %s [正文未自动注入: 调 bus_read(msg_id=%q) 按需取回正文]\n",
 			rc.ChildTitle, rc.ChildTaskID, rolePart, formatChildReceiptRefBadge(rc), rc.ChildState, strings.Join(refParts, ", "), msgID,
@@ -3211,6 +3221,9 @@ func formatChildReceiptWakeEntry(m busDirectMessage) (string, []protocol.ChildRe
 			}
 			if rc.DeliveryID != "" {
 				refParts = append(refParts, "delivery_id="+rc.DeliveryID)
+			}
+			if len(rc.BoundaryViolations) > 0 {
+				refParts = append(refParts, fmt.Sprintf("boundary_violations=%d", len(rc.BoundaryViolations)))
 			}
 			refSuffix := ""
 			if len(refParts) > 0 {

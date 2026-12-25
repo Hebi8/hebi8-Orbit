@@ -144,12 +144,12 @@ func TestRunner_LocalDelegateBoardReadPostAndPlanGuard(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Normal session board-post with explicit boardTaskId -> 201.
-	if st := postSock(tokNorm, "/delegate/board-post", `{"boardTaskId":"tsk_expected","body":"shared update","targetMention":"@parent"}`); st != http.StatusCreated {
+	// Normal session board-post with explicit boardTaskId & pinned=true -> 201.
+	if st := postSock(tokNorm, "/delegate/board-post", `{"boardTaskId":"tsk_expected","body":"shared update","targetMention":"@parent","pinned":true}`); st != http.StatusCreated {
 		t.Fatalf("expected 201 for board-post, got %d", st)
 	}
 	mu.Lock()
-	if lastPath != "/api/runner/delegate/board-post" || lastBody["parentTaskId"] != "tsk_norm" || lastBody["parentAttemptId"] != "att_norm" || lastBody["boardTaskId"] != "tsk_expected" || lastBody["body"] != "shared update" {
+	if lastPath != "/api/runner/delegate/board-post" || lastBody["parentTaskId"] != "tsk_norm" || lastBody["parentAttemptId"] != "att_norm" || lastBody["boardTaskId"] != "tsk_expected" || lastBody["body"] != "shared update" || lastBody["pinned"] != true {
 		t.Fatalf("unexpected forwarded board-post: path=%s body=%+v", lastPath, lastBody)
 	}
 	mu.Unlock()

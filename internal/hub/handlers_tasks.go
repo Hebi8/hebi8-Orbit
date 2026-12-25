@@ -338,7 +338,7 @@ func (s *Server) createTaskInternalWithGuardsFastReturn(
 	runnerGuard *store.RunnerParentControlGuard,
 	fastReturn bool,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, nil, nil, fastReturn)
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, nil, nil, nil, fastReturn)
 }
 
 func (s *Server) createTaskInternalFull(
@@ -352,7 +352,7 @@ func (s *Server) createTaskInternalFull(
 	runnerGuard *store.RunnerParentControlGuard,
 	busWakeReceipt *store.BusWakeReceipt,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, nil, false)
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, nil, nil, false)
 }
 
 func (s *Server) createTaskInternalWithReviewGate(
@@ -367,7 +367,19 @@ func (s *Server) createTaskInternalWithReviewGate(
 	busWakeReceipt *store.BusWakeReceipt,
 	reviewGateBind *store.ReviewGateBindSpec,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, reviewGateBind, false)
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, reviewGateBind, nil, false)
+}
+
+func (s *Server) createTaskInternalWithReviewGateArbiter(
+	ctx context.Context,
+	projectID string,
+	req protocol.CreateTaskRequest,
+	actorKind protocol.ActorKind,
+	actorID string,
+	idempHeader string,
+	arbiterBind *store.ReviewGateArbiterBindSpec,
+) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
+	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, nil, nil, nil, nil, arbiterBind, false)
 }
 
 func (s *Server) createTaskInternalWithReviewGateFastReturn(
@@ -381,6 +393,7 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 	runnerGuard *store.RunnerParentControlGuard,
 	busWakeReceipt *store.BusWakeReceipt,
 	reviewGateBind *store.ReviewGateBindSpec,
+	arbiterBind *store.ReviewGateArbiterBindSpec,
 	fastReturn bool,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.CreateTaskResponse
@@ -472,6 +485,8 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 	if strings.TrimSpace(req.ParentTaskID) != "" {
 		if reviewGateBind != nil && reviewGateBind.ParentFullPermission != nil {
 			parentFullEffective = *reviewGateBind.ParentFullPermission
+		} else if arbiterBind != nil && arbiterBind.ParentFullPermission != nil {
+			parentFullEffective = *arbiterBind.ParentFullPermission
 		} else {
 			runnerParentFullAllowed := runnerGuard == nil || runnerGuard.ParentFullPermission == nil || *runnerGuard.ParentFullPermission
 			parentFullEffective = runnerParentFullAllowed && s.isTaskFullPermission(ctx, req.ParentTaskID, req.DelegatedByAttemptID)
@@ -576,7 +591,7 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 
 	initProv := store.InferInputProvenance(
 		actorKind, actorID, triggerKind, triggerPayload,
-		runnerGuard != nil, false, reviewGateBind != nil, busWakeReceipt != nil,
+		runnerGuard != nil, false, reviewGateBind != nil || arbiterBind != nil, busWakeReceipt != nil,
 	)
 	var reviewGateParentFull *bool
 	if req.ReviewGate != nil {
@@ -627,8 +642,9 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 		InputProvenance:      initProv,
 		PAIdempotency:        paIdemp,
 		RunnerParentGuard:    runnerGuard,
-		BusWakeReceipt:       busWakeReceipt,
-		ReviewGateBind:       reviewGateBind,
+		BusWakeReceipt:        busWakeReceipt,
+		ReviewGateBind:        reviewGateBind,
+		ReviewGateArbiterBind: arbiterBind,
 	})
 	if errors.Is(err, store.ErrForbidden) {
 		return resp, nil, http.StatusForbidden, "ERR_FORBIDDEN", err
@@ -2024,7 +2040,7 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 		author = "human"
 	}
 	extKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	msg, ev, err := s.store.PostBoardMessage(r.Context(), taskID, author, req.TargetMention, req.Body, extKey)
+	msg, ev, err := s.store.PostBoardMessage(r.Context(), taskID, author, req.TargetMention, req.Body, extKey, req.Pinned)
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 		return

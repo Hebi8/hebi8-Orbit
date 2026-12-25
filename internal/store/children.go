@@ -42,10 +42,18 @@ type ChildResultContext struct {
 	FilesChanged          int
 	Insertions            int
 	Deletions             int
+	FolderChanges         *protocol.FolderChangesSummary
 	ReviewGateState       string
 	ReviewerTaskID        string
 	ReviewRound           int
 	ReviewVerdictSummary  string
+	AllowedFiles          []string
+	ArbiterTaskID         string
+	ArbiterRuling         string
+	ArbiterVerdictSummary string
+	DisputeSummary        string
+	BoundaryViolations    []string
+	DeliveryAnatomy       string
 	FailedDownstreamNotes []string
 }
 
@@ -537,10 +545,11 @@ func (s *Store) GetAttemptChildResultContext(ctx context.Context, childTaskID, a
 func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskID, attemptID string) (ChildResultContext, error) {
 	var out ChildResultContext
 	var parentID, role sql.NullString
+	var latestTaskDlv string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT task_id, parent_task_id, project_id, title, delegated_role
+		SELECT task_id, parent_task_id, project_id, title, delegated_role, COALESCE(latest_delivery_id, '')
 		FROM tasks WHERE task_id = ?
-	`, childTaskID).Scan(&out.ChildTaskID, &parentID, &out.ChildProjectID, &out.ChildTitle, &role); err != nil {
+	`, childTaskID).Scan(&out.ChildTaskID, &parentID, &out.ChildProjectID, &out.ChildTitle, &role, &latestTaskDlv); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return out, fmt.Errorf("%w: task %s", ErrNotFound, childTaskID)
 		}
@@ -592,6 +601,11 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 
 	if !isSyntheticStartupFail {
 		out.Reply = loadAttemptAssistantReplyFullTx(ctx, tx, attemptID)
+		// Preserve the task's latest delivery on zero-edit follow-up turns (e.g. Worker <review_dispute>
+		// in Round 2 with no new edits) so Arbiter and Parent Final Check retain Round 1's actual diff.
+		if strings.TrimSpace(out.DeliveryID) == "" && strings.TrimSpace(latestTaskDlv) != "" {
+			out.DeliveryID = strings.TrimSpace(latestTaskDlv)
+		}
 	}
 	if out.DeliveryID != "" {
 		var dlvSummary, manifestJSON, dlvMach string
@@ -610,25 +624,68 @@ func loadAttemptChildResultContextTx(ctx context.Context, tx *sql.Tx, childTaskI
 				}
 			}
 		}
-	} else if fcJSON.Valid && strings.TrimSpace(fcJSON.String) != "" {
+	}
+	if fcJSON.Valid && strings.TrimSpace(fcJSON.String) != "" {
 		var fc protocol.FolderChangesSummary
 		if json.Unmarshal([]byte(fcJSON.String), &fc) == nil && len(fc.Files) > 0 {
-			out.FilesChanged = len(fc.Files)
-			out.Insertions = fc.TotalAdds
-			out.Deletions = fc.TotalDels
+			cp := fc
+			out.FolderChanges = &cp
+			if out.DeliveryID == "" {
+				out.FilesChanged = len(fc.Files)
+				out.Insertions = fc.TotalAdds
+				out.Deletions = fc.TotalDels
+			}
 		}
 	}
-	var rgState, rgReviewer, rgVerdict string
+	var rgState, rgReviewer, rgVerdict, rgAllowedJSON, rgArbiterTaskID, rgDispute, rgArbiterRuling, rgArbiterSummary string
 	var rgRound int
 	if gErr := tx.QueryRowContext(ctx, `
-		SELECT state, reviewer_task_id, current_round, last_verdict_summary
+		SELECT state, reviewer_task_id, current_round, last_verdict_summary,
+		       allowed_files_json, arbiter_task_id, dispute_summary, arbiter_ruling, arbiter_verdict_summary
 		FROM task_review_gates
 		WHERE worker_task_id = ?
-	`, childTaskID).Scan(&rgState, &rgReviewer, &rgRound, &rgVerdict); gErr == nil {
+	`, childTaskID).Scan(
+		&rgState, &rgReviewer, &rgRound, &rgVerdict,
+		&rgAllowedJSON, &rgArbiterTaskID, &rgDispute, &rgArbiterRuling, &rgArbiterSummary,
+	); gErr == nil {
 		out.ReviewGateState = rgState
 		out.ReviewerTaskID = rgReviewer
 		out.ReviewRound = rgRound
 		out.ReviewVerdictSummary = rgVerdict
+		out.ArbiterTaskID = rgArbiterTaskID
+		out.DisputeSummary = rgDispute
+		out.ArbiterRuling = rgArbiterRuling
+		out.ArbiterVerdictSummary = rgArbiterSummary
+		if strings.TrimSpace(rgAllowedJSON) != "" {
+			var af []string
+			if json.Unmarshal([]byte(rgAllowedJSON), &af) == nil && len(af) > 0 {
+				out.AllowedFiles = af
+			}
+		}
+		// Plain-folder fallback for zero-edit review-gate turns (e.g. Round 2 <review_dispute>):
+		// preserve the latest prior attempt's folder_changes_json so Arbiter & Parent retain anatomy/violations.
+		if !isSyntheticStartupFail && out.DeliveryID == "" && out.FolderChanges == nil {
+			var prevFCJSON sql.NullString
+			if err := tx.QueryRowContext(ctx, `
+				SELECT folder_changes_json FROM attempts
+				WHERE task_id = ?
+				  AND attempt_id != ?
+				  AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  AND folder_changes_json IS NOT NULL
+				  AND TRIM(folder_changes_json) != ''
+				ORDER BY attempt_no DESC
+				LIMIT 1
+			`, childTaskID, attemptID).Scan(&prevFCJSON); err == nil && prevFCJSON.Valid && strings.TrimSpace(prevFCJSON.String) != "" {
+				var fc protocol.FolderChangesSummary
+				if json.Unmarshal([]byte(prevFCJSON.String), &fc) == nil && len(fc.Files) > 0 {
+					cp := fc
+					out.FolderChanges = &cp
+					out.FilesChanged = len(fc.Files)
+					out.Insertions = fc.TotalAdds
+					out.Deletions = fc.TotalDels
+				}
+			}
+		}
 	}
 
 	dsRows, dsErr := tx.QueryContext(ctx, `

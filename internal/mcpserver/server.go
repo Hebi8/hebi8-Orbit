@@ -166,13 +166,25 @@ func ToolDefinitions() []mcpToolDef {
 					"after_task_id": map[string]any{"type": "string", "description": "Optional predecessor sibling child task ID for serial pipeline execution"},
 					"review_gate": map[string]any{
 						"type":        "object",
-						"description": "Optional Hub-managed Worker <-> Reviewer bounded revision gate (keeps depth=1)",
+						"description": "Optional Hub-managed Worker <-> Reviewer bounded revision gate with optional 1-shot 3rd-party Arbiter (keeps depth=1)",
 						"properties": map[string]any{
-							"adapter":    map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
-							"model":      map[string]any{"type": "string"},
-							"effort":     map[string]any{"type": "string"},
-							"rubric":     map[string]any{"type": "string"},
-							"max_rounds": map[string]any{"type": "integer", "description": "Max Worker <-> Reviewer revision rounds (default 2, max 3)"},
+							"adapter":          map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+							"model":            map[string]any{"type": "string"},
+							"effort":           map[string]any{"type": "string"},
+							"rubric":           map[string]any{"type": "string"},
+							"max_rounds":       map[string]any{"type": "integer", "description": "Max Worker <-> Reviewer revision rounds (default 2, max 3)"},
+							"allowed_files":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional allowed file paths or glob patterns (e.g. internal/hub/**)"},
+							"closed_decisions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Immutable non-goals / closed decisions that Reviewer must not challenge"},
+							"arbiter": map[string]any{
+								"type":        "object",
+								"description": "Optional 1-shot 3rd-party heterogeneous Arbiter settings before Parent escalation",
+								"properties": map[string]any{
+									"disabled": map[string]any{"type": "boolean"},
+									"adapter":  map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
+									"model":    map[string]any{"type": "string"},
+									"effort":   map[string]any{"type": "string"},
+								},
+							},
 						},
 					},
 					"tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing tags for this child session"},
@@ -249,6 +261,7 @@ func ToolDefinitions() []mcpToolDef {
 				"properties": map[string]any{
 					"body":           map[string]any{"type": "string", "description": "Message body to post to the shared Board"},
 					"target_mention": map[string]any{"type": "string", "description": "Optional @mention targeting a sibling title/taskId or @parent"},
+					"pinned":         map[string]any{"type": "boolean", "description": "Pin this message as a Group Charter or verified research brief projected to all child sessions"},
 				},
 				"required": []string{"body"},
 			},
@@ -665,6 +678,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		if v := strArg(args, "target_mention", "targetMention", "target"); v != "" {
 			payload["targetMention"] = v
 		}
+		if v, ok := boolArg(args, "pinned"); ok && v {
+			payload["pinned"] = true
+		}
 
 	case "bus_say":
 		to := strArg(args, "to")
@@ -911,6 +927,32 @@ func normalizeReviewGateMap(m map[string]any) map[string]any {
 	}
 	if n, ok := intArg(m, "max_rounds", "maxRounds"); ok && n > 0 {
 		out["maxRounds"] = n
+	}
+	if allowed := strSliceArg(m, "allowed_files", "allowedFiles"); len(allowed) > 0 {
+		out["allowedFiles"] = allowed
+	}
+	if closed := strSliceArg(m, "closed_decisions", "closedDecisions"); len(closed) > 0 {
+		out["closedDecisions"] = closed
+	}
+	if arbRaw, ok := m["arbiter"]; ok && arbRaw != nil {
+		if arbMap, ok := arbRaw.(map[string]any); ok {
+			arbOut := map[string]any{}
+			if v, ok := boolArg(arbMap, "disabled"); ok && v {
+				arbOut["disabled"] = true
+			}
+			if v := strArg(arbMap, "adapter"); v != "" {
+				arbOut["adapter"] = v
+			}
+			if v := strArg(arbMap, "model"); v != "" {
+				arbOut["model"] = v
+			}
+			if v := strArg(arbMap, "effort", "thought_level"); v != "" {
+				arbOut["effort"] = v
+			}
+			if len(arbOut) > 0 {
+				out["arbiter"] = arbOut
+			}
+		}
 	}
 	return out
 }
