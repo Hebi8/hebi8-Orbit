@@ -201,6 +201,47 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             useWorkbenchStore.getState().ingestRemoteSeenTasks(parsedEntries);
             patchSeenTasksAcrossCaches(queryClient, parsedEntries);
           }
+        } else if (ev.taskId && ev.kind === 'attempt.input_injected') {
+          const p = ev.payload ?? {};
+          const source = typeof p.source === 'string' ? p.source : '';
+          const inputId = typeof p.inputId === 'string' ? p.inputId : '';
+          const body = typeof p.body === 'string' ? p.body : '';
+          const attemptId = ev.attemptId || (typeof p.attemptId === 'string' ? p.attemptId : '');
+          const mechanism = typeof p.mechanism === 'string' ? p.mechanism : '';
+          if (source === 'human' && inputId && attemptId) {
+            queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
+              if (!prev) return prev;
+              const pendingItem = prev.pendingInputs.find((x) => x.inputId === inputId);
+              const nextPending = prev.pendingInputs.filter((x) => x.inputId !== inputId);
+              const existingInTurn = prev.inTurnInputs ?? [];
+              const alreadyInTurn = existingInTurn.some((x) => x.inputId === inputId);
+              const resolvedBody = body || pendingItem?.body || '';
+              const submittedAt =
+                typeof p.createdAt === 'number' && p.createdAt > 0
+                  ? p.createdAt
+                  : pendingItem?.createdAt || ev.createdAt;
+              const nextInTurn = alreadyInTurn
+                ? existingInTurn
+                : [
+                    ...existingInTurn,
+                    {
+                      inputId,
+                      attemptId,
+                      seq: ev.seq,
+                      createdAt: submittedAt,
+                      body: resolvedBody,
+                      ...(mechanism ? { mechanism } : {}),
+                    },
+                  ];
+              const hasEv = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);
+              return {
+                ...prev,
+                pendingInputs: nextPending,
+                inTurnInputs: nextInTurn,
+                events: hasEv ? prev.events : [...prev.events, ev],
+              };
+            });
+          }
         } else if (ev.taskId && ev.kind === 'task.child_receipt') {
           queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) => {
             if (!prev) return prev;

@@ -55,6 +55,7 @@ func startLocalSocketServer(
 	sockPath string,
 	deliverHandler func(ctx context.Context, req LocalDeliverRequest) (LocalDeliverResponse, error),
 	delegateHandler LocalDelegateHandler,
+	agyDrainHandler func(ctx context.Context, req AgyHookDrainRequest) AgyHookDrainResponse,
 ) (*localSocketServer, error) {
 	if sockPath == "" {
 		return nil, nil
@@ -147,6 +148,25 @@ func startLocalSocketServer(
 	}
 	// Read-only PostToolUse hook probe endpoint (supports tokenless CWD/TaskID resolution).
 	mux.HandleFunc("/bus/hook-check", handleDelegateAction("bus-hook-check"))
+	// Single-stage atomic AGY PreInvocation/Stop drain endpoint.
+	mux.HandleFunc("/in-turn/agy-drain", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if agyDrainHandler == nil {
+			_ = json.NewEncoder(w).Encode(AgyHookDrainResponse{})
+			return
+		}
+		var req AgyHookDrainRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid json: " + err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(agyDrainHandler(r.Context(), req))
+	})
 
 	srv := &http.Server{
 		Handler:           mux,

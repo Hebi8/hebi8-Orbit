@@ -535,6 +535,16 @@ func (g *RunnerGateway) CancelAttempt(machineID string, frame protocol.AttemptCa
 	return rc.sendJSONWithTimeout(frame, runnerFastEnqueueBudget, nil)
 }
 
+// InjectAttempt pushes a real-time mid-turn steering frame to machineID if connected.
+func (g *RunnerGateway) InjectAttempt(machineID string, frame protocol.AttemptInjectFrame) error {
+	rc := g.get(machineID)
+	if rc == nil {
+		return fmt.Errorf("runner %s not connected", machineID)
+	}
+	frame.Type = protocol.RunnerMsgAttemptInject
+	return rc.sendJSONWithTimeout(frame, runnerFastEnqueueBudget, nil)
+}
+
 // SendApprovalDecision pushes an approval.decision frame synchronously to machineID if connected.
 // Optional onStart/onFail callbacks align delivery_attempted accounting with the real WS write boundary (B6).
 func (g *RunnerGateway) SendApprovalDecision(machineID string, frame protocol.ApprovalDecisionFrame) error {
@@ -791,7 +801,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		ServerTime:          time.Now().UnixMilli(),
 		HeartbeatIntervalMs: s.heartbeatInterval.Milliseconds(),
 		LeaseTtlMs:          s.leaseTTL.Milliseconds(),
-		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapLeaseV2},
+		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapLeaseV2, protocol.RunnerCapInjectV1},
 		Config:              cfgPayload,
 		Reconcile:           recRes.Reconcile,
 	}
@@ -1152,6 +1162,16 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 				AttemptID:  batch.AttemptID,
 				LeaseToken: batch.LeaseToken,
 			})
+		}
+
+		// Settle bus mirrors & cross-session bus receipts for inputs confirmed injected into the attempt.
+		if len(ingestRes.InjectedHumanInputIDs) > 0 && ingestRes.TaskID != "" {
+			for _, inpID := range ingestRes.InjectedHumanInputIDs {
+				s.ackPendingInputMirrorAsync(ingestRes.TaskID, inpID)
+			}
+		}
+		if len(ingestRes.InjectedBusReceipts) > 0 && ingestRes.TaskID != "" {
+			s.settleInjectedBusReceipts(ctx, ingestRes.TaskID, ingestRes.InjectedBusReceipts)
 		}
 
 		// Decoupled Ryugi registration for any delivery carrying .ryugi/artifacts/

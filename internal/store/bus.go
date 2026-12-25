@@ -122,7 +122,9 @@ func isPendingInputStaticallyMirrorBlocked(pi protocol.PendingInput, rt *Pending
 		return true
 	}
 	if pi.Payload != nil {
-		if modeStr, _ := pi.Payload["mode"].(string); modeStr != "" && protocol.FollowupMode(modeStr) != protocol.FollowupModeQueue {
+		if modeStr, _ := pi.Payload["mode"].(string); modeStr != "" &&
+			protocol.FollowupMode(modeStr) != protocol.FollowupModeQueue &&
+			protocol.FollowupMode(modeStr) != protocol.FollowupModeInject {
 			return true
 		}
 		if refs, ok := pi.Payload["refTasks"]; ok && refs != nil {
@@ -244,7 +246,7 @@ func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, 
 		}
 		return protocol.PendingInput{}, false, err
 	}
-	if actRec.TaskID != taskID || !slices.Contains(protocol.ActiveAttemptStates, actRec.State) || actRec.CancelRequested || actRec.SteerInputID != "" {
+	if actRec.TaskID != taskID || !slices.Contains(protocol.ActiveAttemptStates, actRec.State) || actRec.CancelRequested || actRec.SteerInputID != "" || actRec.TriggerKind.IsInternalRollover() {
 		return protocol.PendingInput{}, false, nil
 	}
 
@@ -571,6 +573,55 @@ func (s *Store) FindBusWakeDeliveredMsgIDs(ctx context.Context, taskID string, c
 		return rows.Err()
 	})
 	return delivered, err
+}
+
+// FindBusInjectedMsgAckModes checks durable attempt.input_injected events (source='bus') for taskID
+// and returns the ackMode ("ack" or "suppress_wake") for matching candidateMsgIDs.
+func (s *Store) FindBusInjectedMsgAckModes(ctx context.Context, taskID string, candidateMsgIDs []string) (map[string]string, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || len(candidateMsgIDs) == 0 {
+		return nil, nil
+	}
+	want := make(map[string]struct{}, len(candidateMsgIDs))
+	for _, id := range candidateMsgIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	modes := map[string]string{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT COALESCE(json_extract(payload_json, '$.busMsgId'), ''),
+			       COALESCE(json_extract(payload_json, '$.busAckMode'), 'ack')
+			FROM events
+			WHERE task_id = ? AND kind = ? AND json_extract(payload_json, '$.source') = 'bus'
+		`, taskID, string(protocol.EventAttemptInputInjected))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var mid, ackMode string
+			if err := rows.Scan(&mid, &ackMode); err != nil {
+				return err
+			}
+			mid = strings.TrimSpace(mid)
+			if _, ok := want[mid]; !ok {
+				continue
+			}
+			if ackMode = strings.TrimSpace(ackMode); ackMode == "" {
+				ackMode = "ack"
+			}
+			if prev, exists := modes[mid]; !exists || prev != "ack" {
+				modes[mid] = ackMode
+			}
+		}
+		return rows.Err()
+	})
+	return modes, err
 }
 
 // TaskNeedsVerification reports whether taskID's latest non-rollover attempt is currently

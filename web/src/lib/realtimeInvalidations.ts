@@ -259,7 +259,12 @@ export function collectInvalidations(
 
     if (/^(bus|task|attempt|approval|delivery)\./.test(kind)) add(BUS_KEY);
 
-    if (kind === 'attempt.started' || kind === 'queue.updated' || kind === 'attempt.finished') {
+    if (
+      kind === 'attempt.started' ||
+      kind === 'attempt.input_injected' ||
+      kind === 'queue.updated' ||
+      kind === 'attempt.finished'
+    ) {
       add('context-decisions', tid);
       add('context-inputs', tid);
       if (kind === 'attempt.started') add('task-goals', tid);

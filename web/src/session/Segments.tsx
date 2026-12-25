@@ -210,17 +210,21 @@ function BusReplyRow({
   fallbackSummary?: string;
 }) {
   const { touchOpen, holdProps } = useReactionTouchOpen();
+  const spokenRail = !answer && !segment.late;
   return (
     <div
-      className={`it bus-reply-seg react-host${answer ? ' turn-answer' : ''}`}
+      className={`it bus-reply-seg react-host${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}`}
       aria-label={answer ? '最终答复' : segment.late ? '迟到记录' : '会话消息'}
       data-event-id={segment.eventId}
       data-bus-reply-seq={segment.seq}
+      data-duplex-rail={spokenRail ? 'spoken' : undefined}
+      data-spoken-seq={spokenRail ? segment.seq : undefined}
       {...holdProps}
     >
       <div className="bus-reply-bubble">
         <div className="bus-reply-hd">
           <span className="bus-reply-time mono">{hhmm(segment.createdAt)}</span>
+          {spokenRail && <span className="bus-reply-rail-tag">实时</span>}
           {answer && <span>答复</span>}
           {segment.late && <span>迟到记录</span>}
           {segment.replyTo && (
@@ -287,12 +291,31 @@ export function Segments({
 }) {
   const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
   const visible = useMemo(() => projectTurnMessages(segs, reply, live, isPA), [segs, reply, live, isPA]);
-  const process = useMemo(() => {
-    const groups = visible.filter((s) => s.kind === 'work');
-    if (groups.length < 2) return groups[0];
-    return { ...groups[0], items: groups.flatMap((s) => s.items), endedAt: groups[groups.length - 1].endedAt };
+  const { workByKey, lastWorkKey } = useMemo(() => {
+    const byKey = new Map<string, Extract<Segment, { kind: 'work' }>>();
+    let current: Extract<Segment, { kind: 'work' }> | null = null;
+    let lastKey = '';
+    for (const s of visible) {
+      if (s.kind === 'input') {
+        current = null;
+        continue;
+      }
+      if (s.kind !== 'work') continue;
+      if (!current) {
+        current = { ...s, items: [...s.items] };
+        byKey.set(s.key, current);
+        lastKey = s.key;
+      } else {
+        current.items.push(...s.items);
+        current.endedAt = s.endedAt;
+      }
+    }
+    return { workByKey: byKey, lastWorkKey: lastKey };
   }, [visible]);
-  const hasProcess = Boolean(process && (process.items.length > 0 || live));
+  const hasProcess = useMemo(
+    () => Array.from(workByKey.values()).some((g) => g.items.length > 0) || (workByKey.size > 0 && live),
+    [workByKey, live],
+  );
   return (
     <>
       {!hasProcess && turnTokenMeta?.isAnomaly && (
@@ -306,20 +329,38 @@ export function Segments({
       )}
       {visible.map((s) => {
         switch (s.kind) {
-          case 'work':
-            return process.key === s.key && (process.items.length > 0 || live) ? (
+          case 'work': {
+            const group = workByKey.get(s.key);
+            if (!group || (group.items.length === 0 && !live)) return null;
+            const isLastGroup = s.key === lastWorkKey;
+            const hasRunningStep = group.items.some(
+              (item) => item.kind === 'tool' && (item.step.status === 'in_progress' || item.step.status === 'pending'),
+            );
+            const groupLive = live && isLastGroup && (visible.at(-1)?.kind === 'work' || hasRunningStep);
+            return (
               <ProcessGroup
-                key={`${s.key}-${live ? 'live' : 'done'}`}
-                segment={process}
-                live={live && visible.at(-1)?.kind === 'work'}
-                tokenMeta={turnTokenMeta}
+                key={`${s.key}-${groupLive ? 'live' : 'done'}`}
+                segment={group}
+                live={groupLive}
+                tokenMeta={isLastGroup ? turnTokenMeta : undefined}
               />
-            ) : null;
+            );
+          }
           case 'input':
             return (
-              <div className="it u" key={s.key} data-input-id={s.input.inputId}>
+              <div
+                className="it u u-injected"
+                key={s.key}
+                data-input-id={s.input.inputId}
+                data-injected-state="injected"
+                data-inject-mechanism={s.input.mechanism || undefined}
+              >
                 <div className="ub">{s.input.body}</div>
-                <div className="umeta hover-meta">{hhmm(s.input.createdAt)} · 本轮已接收</div>
+                <div className="umeta umeta-injected">
+                  <span className="umeta-time mono">{hhmm(s.input.createdAt)}</span>
+                  <span className="umeta-sep" aria-hidden="true">·</span>
+                  <span className="umeta-injected-mark">已并入</span>
+                </div>
               </div>
             );
           case 'msg':
@@ -328,7 +369,7 @@ export function Segments({
                 key={s.key}
                 segment={s}
                 answer={s === reply}
-                showHeading={!!process || visible.some((part) => part.kind === 'busReply')}
+                showHeading={hasProcess || visible.some((part) => part.kind === 'busReply')}
                 taskId={taskId}
                 reactions={reactions}
                 displayOnly={displayOnly}

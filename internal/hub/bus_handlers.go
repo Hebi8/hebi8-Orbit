@@ -131,6 +131,7 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 			}
 		}
 		deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(ctx, callerTaskID, pageCandidateIDs)
+		injectedAckModes, _ := s.store.FindBusInjectedMsgAckModes(ctx, callerTaskID, pageCandidateIDs)
 		for _, m := range peekResp.Messages {
 			if pendingID := extractPendingInputIDFromMeta(m.Meta); pendingID != "" {
 				eligible, terminal, liveBody, iErr := s.store.InspectPendingInputForHook(ctx, callerTaskID, pendingID, callerAttemptID)
@@ -142,7 +143,7 @@ func (s *Server) reconcileBusHookCheck(ctx context.Context, callerTaskID, caller
 					continue
 				}
 				m.Body = liveBody
-			} else if deliveredByWake[m.MsgID] {
+			} else if deliveredByWake[m.MsgID] || injectedAckModes[m.MsgID] == "ack" {
 				staleMsgIDs = append(staleMsgIDs, m.MsgID)
 				continue
 			}
@@ -476,6 +477,7 @@ func (s *Server) executeBusFanout(
 	selector, fromMailboxID string,
 	env busMessageEnvelope,
 	claimCheck map[string]any,
+	hasExplicitClaimCheck bool,
 	callerMeta json.RawMessage,
 	body, priority, idempotencyKey string,
 	wake bool,
@@ -573,6 +575,9 @@ func (s *Server) executeBusFanout(
 		if noWake {
 			extra["no_wake"] = true
 		}
+		if hasExplicitClaimCheck {
+			extra["explicit_claim_check"] = true
+		}
 		metaRaw := mergeAuthoritativeBusMeta(callerMeta, env, claimCheck, extra)
 		sayResp, err := s.bus.Say(ctx, busSayRequest{
 			ToMailboxID:    mb,
@@ -585,6 +590,13 @@ func (s *Server) executeBusFanout(
 		})
 		if err != nil {
 			return nil, http.StatusBadGateway, "ERR_BUS_UPSTREAM", err
+		}
+		if wake && running && !sayResp.Deduplicated {
+			s.maybeInjectBusMessageToRunningTask(
+				ctx, target.TaskID, sayResp.Message,
+				formatCompactBusSenderLabel(fromMailboxID, nil, metaRaw),
+				hasExplicitClaimCheck, env.AutoHopCount, env.TraceID, noWake,
+			)
 		}
 		if running {
 			deliveredRunning++
@@ -752,6 +764,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	// Build authoritative unforgeable envelope & Claim Check pointer.
 	env := s.buildAuthoritativeTaskEnvelope(r.Context(), callerTask, true)
 	claimCheck := parseClaimCheckInput(req.ClaimCheck)
+	hasExplicitClaimCheck := len(claimCheck) > 0
 	if claimCheck == nil {
 		claimCheck = map[string]any{}
 	}
@@ -785,7 +798,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		}
 		fanoutResp, st, code, fErr := s.executeBusFanout(
 			r.Context(), req.To, taskMailboxID(callerTask.TaskID),
-			env, claimCheck, req.Meta,
+			env, claimCheck, hasExplicitClaimCheck, req.Meta,
 			req.Body, req.Priority, req.IdempotencyKey, req.Wake, callerTask.TaskID,
 		)
 		if fErr != nil {
@@ -837,6 +850,9 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if hasExplicitClaimCheck {
+		extraMeta["explicit_claim_check"] = true
+	}
 	metaRaw := mergeAuthoritativeBusMeta(req.Meta, env, claimCheck, extraMeta)
 	sayResp, err := s.bus.Say(r.Context(), busSayRequest{
 		ToMailboxID:    taskMailboxID(targetTask.TaskID),
@@ -851,6 +867,14 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		writeBusUpstreamError(w, err)
 		return
+	}
+
+	if !noWake && !sayResp.Deduplicated && targetTask.TaskID != callerTask.TaskID {
+		s.maybeInjectBusMessageToRunningTask(
+			r.Context(), targetTask.TaskID, sayResp.Message,
+			formatCompactBusSenderLabel(taskMailboxID(callerTask.TaskID), &callerTask, metaRaw),
+			hasExplicitClaimCheck, env.AutoHopCount, env.TraceID, noWake,
+		)
 	}
 
 	// Record outbound communication rail on sender timeline.
@@ -1364,10 +1388,11 @@ func (s *Server) handleBusSay(w http.ResponseWriter, r *http.Request) {
 		env = s.buildAuthoritativeActorEnvelope(actorKindFromContext(r.Context()))
 	}
 	claimCheck := parseClaimCheckInput(req.ClaimCheck)
+	hasExplicitClaimCheck := len(claimCheck) > 0
 
 	if isFanoutBusSelector(toRaw) {
 		fanoutResp, st, code, fErr := s.executeBusFanout(
-			r.Context(), toRaw, fromRaw, env, claimCheck, req.Meta,
+			r.Context(), toRaw, fromRaw, env, claimCheck, hasExplicitClaimCheck, req.Meta,
 			bodyText, req.Priority, req.IdempotencyKey, req.Wake, "",
 		)
 		if fErr != nil {
@@ -1387,7 +1412,11 @@ func (s *Server) handleBusSay(w http.ResponseWriter, r *http.Request) {
 	if replyTo == "" {
 		replyTo = strings.TrimSpace(req.ReplyTo)
 	}
-	metaRaw := mergeAuthoritativeBusMeta(req.Meta, env, claimCheck, nil)
+	var extraRestMeta map[string]any
+	if hasExplicitClaimCheck {
+		extraRestMeta = map[string]any{"explicit_claim_check": true}
+	}
+	metaRaw := mergeAuthoritativeBusMeta(req.Meta, env, claimCheck, extraRestMeta)
 
 	status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/messages/say", busSayRequest{
 		ToMailboxID:    toResolved,
@@ -1398,6 +1427,18 @@ func (s *Server) handleBusSay(w http.ResponseWriter, r *http.Request) {
 		Meta:           metaRaw,
 		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
 	})
+	if err == nil && status >= 200 && status < 300 {
+		if targetTaskID, isTask := parseTaskMailboxID(toResolved); isTask {
+			var sayResp busSayResponse
+			if json.Unmarshal(data, &sayResp) == nil && !sayResp.Deduplicated {
+				s.maybeInjectBusMessageToRunningTask(
+					r.Context(), targetTaskID, sayResp.Message,
+					formatCompactBusSenderLabel(fromRaw, nil, metaRaw),
+					hasExplicitClaimCheck, env.AutoHopCount, env.TraceID, false,
+				)
+			}
+		}
+	}
 	s.proxyBusRawResponse(w, status, data, err)
 }
 

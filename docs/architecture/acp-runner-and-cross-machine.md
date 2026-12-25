@@ -359,3 +359,20 @@ sequenceDiagram
 
 ### ACP slash command discovery
 Runner captures `available_commands_update` during the capability probe and live sessions. Probed commands appear on `AgentProbe.commands`; live changes are raw `acp.commands_update` events with `{ "commands": [{ "name", "description", "inputHint", "source": "acp" }] }`. The timeline also returns the latest command list independently of raw event pagination. Explicit `/compact` completion emits attempt-scoped raw `acp.compact_done` with `status`, `summary`, optional `usedBefore` and `usedAfter`, and `adapter`.
+
+---
+
+## 7. ACP 表单提问、会话标题同步与运行期无损直注
+
+### 7.1 ACP 表单提问（`elicitation/create`）与子会话全权限继承
+
+- **表单提问挂起**：Runner 在 ACP `initialize` 阶段声明 `clientCapabilities.elicitation.form = {}`。收到上游 `elicitation/create` 时，无论当前是否处于 `yolo` / `full` 免审批模式，一律挂起并写入 `ApprovalACPElicitation` 等待用户提交 `decision_payload_json`（联动空闲定时器暂停，绝不自动跳过提问）。
+- **子会话全权限继承**：当父会话具备有效全权限模式且创建/续跑子会话沿用权限时，经 `NormalizeFullBypassModeForAdapter` 归一化到目标适配器，并保持单层子会话深度上限。
+- **单一 ACP 标题平面**：Runner 仅消费 ACP `session/update` 流中的 `session_info_update.title` 并上报 `runner.session_title`；Hub 仅在 `title_source` 未被用户手改时更新标题并广播 `task.renamed`。禁止跨进程读取任何适配器本地私有数据库或 JSONL 日志。
+
+### 7.2 文字态全双工与三端无损直注（`inject.v1`）
+
+- **Codex & Claude Code**：Runner 探测 `InitializeResponse._meta.steering.supported`；Hub 对非 AGY 活跃尝试推送 `attempt.inject` 后，Runner 调用 `_session/steering`（`idleBehavior: "promptRequired"`）。返回 `injected` 时先刷出 coalescer 缓冲块再落本地 Outbox `input_injected` 帧，由 Hub 原子消费 `task_pending_inputs` 或结清 Bus 回执并广播 `attempt.input_injected`；返回 `promptRequired` 时保持原位留待下轮。
+- **AGY 单阶段原子 Drain（零镜像队列）**：Runner 通过进程私有 `--add-dir <dataDir>/runtime/agy-bridge` 挂载 `h8o bus agy-hook`（`PreInvocation` `invocationNum >= 1` 输出 `injectSteps`，`Stop` `NO_TOOL_CALL` 输出 `decision: "continue"`，`<=150ms` 硬超时 Fail-Open `{}`）。Runner 不维护 AGY 内存镜像队列、也不做两阶段 `popToken/ack`；钩子触发时经本地 Unix socket `/in-turn/agy-drain` 向 Hub `POST /api/runner/in-turn/drain` 执行单阶段原子取出（Hub SQLite `task_pending_inputs` + `busd` 唯一真源），使 AGY 注入前的编辑、撤回与重排天然保持单点一致。
+- **回显去重与 Bus 焦点保护**：Runner 统一忽略回显的 `user_message_chunk`；人类插话纯净原文直注；跨会话 Bus 直达短消息（`<=600` 字且无显式 `claim_check`）单行直注并标读，长消息或重负载仅注入 `<=80` 字摘要指针并保留 `bus_read(msg_id=...)` 按需取回。
+

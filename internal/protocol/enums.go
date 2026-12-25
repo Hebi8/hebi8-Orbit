@@ -625,6 +625,7 @@ const (
 	EventTaskDeleted             EventKind = "task.deleted"
 	EventAttemptStarted          EventKind = "attempt.started"
 	EventAttemptStateChanged     EventKind = "attempt.state_changed"
+	EventAttemptInputInjected    EventKind = "attempt.input_injected"
 	EventAttemptFinished         EventKind = "attempt.finished"
 	EventResourceWaiting         EventKind = "resource.waiting"
 	EventResourceAcquired        EventKind = "resource.acquired"
@@ -691,6 +692,7 @@ var AllEventKinds = []EventKind{
 	EventTaskDeleted,
 	EventAttemptStarted,
 	EventAttemptStateChanged,
+	EventAttemptInputInjected,
 	EventAttemptFinished,
 	EventResourceWaiting,
 	EventResourceAcquired,
@@ -860,6 +862,7 @@ const (
 	RunnerMsgHubWelcome      RunnerWSMessageType = "hub.welcome"
 	RunnerMsgAttemptDispatch RunnerWSMessageType = "attempt.dispatch"
 	RunnerMsgAttemptCancel   RunnerWSMessageType = "attempt.cancel"
+	RunnerMsgAttemptInject   RunnerWSMessageType = "attempt.inject"
 	RunnerMsgApprovalDecide  RunnerWSMessageType = "approval.decision"
 	RunnerMsgSessionClose    RunnerWSMessageType = "session.close"
 	RunnerMsgHeartbeat       RunnerWSMessageType = "runner.heartbeat"
@@ -883,6 +886,7 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgHubWelcome,
 	RunnerMsgAttemptDispatch,
 	RunnerMsgAttemptCancel,
+	RunnerMsgAttemptInject,
 	RunnerMsgApprovalDecide,
 	RunnerMsgSessionClose,
 	RunnerMsgHeartbeat,
@@ -915,6 +919,7 @@ const (
 	OutboxFrameBoardMessage      OutboxFrameType = "board_message"
 	OutboxFrameBoardMember       OutboxFrameType = "board_member"
 	OutboxFrameBoardAck          OutboxFrameType = "board_message_ack"
+	OutboxFrameInputInjected     OutboxFrameType = "input_injected"
 )
 
 var AllOutboxFrameTypes = []OutboxFrameType{
@@ -926,6 +931,7 @@ var AllOutboxFrameTypes = []OutboxFrameType{
 	OutboxFrameBoardMessage,
 	OutboxFrameBoardMember,
 	OutboxFrameBoardAck,
+	OutboxFrameInputInjected,
 }
 
 func (v OutboxFrameType) IsValid() bool { return slices.Contains(AllOutboxFrameTypes, v) }
@@ -948,12 +954,14 @@ type FollowupMode string
 
 const (
 	FollowupModeQueue          FollowupMode = "queue"
+	FollowupModeInject         FollowupMode = "inject"
 	FollowupModeSteer          FollowupMode = "steer"
 	FollowupModeForkNewSession FollowupMode = "fork_new_session"
 )
 
 var AllFollowupModes = []FollowupMode{
 	FollowupModeQueue,
+	FollowupModeInject,
 	FollowupModeSteer,
 	FollowupModeForkNewSession,
 }
@@ -1229,6 +1237,7 @@ const (
 	RunnerCapQuotasV1    = "quotas.v1"
 	RunnerCapAgentAuthV1 = "agent_auth.v1"
 	RunnerCapLeaseV2     = "lease.v2"
+	RunnerCapInjectV1    = "inject.v1"
 	RunnerCapAppBundle   = "app_bundle"
 )
 

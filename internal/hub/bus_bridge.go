@@ -2447,6 +2447,14 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 	// - non-terminal pending_input:* mirrors / already no_wake messages -> skip without consuming
 	// - Hop-TTL >= maxAutoWakeHops -> blockedMsgs (suppress_wake=true while keeping state='unread')
 	// - remaining direct messages -> allowedMsgs
+	ticketMsgIDs := make([]string, 0, len(inspected.Messages))
+	for _, m := range inspected.Messages {
+		if extractPendingInputIDFromMeta(m.Meta) == "" {
+			ticketMsgIDs = append(ticketMsgIDs, m.MsgID)
+		}
+	}
+	injectedAckModes, _ := b.server.store.FindBusInjectedMsgAckModes(ctx, taskID, ticketMsgIDs)
+
 	allowedMsgs := make([]busDirectMessage, 0, len(inspected.Messages))
 	blockedMsgs := make([]busDirectMessage, 0)
 	cleanupMsgIDs := make([]string, 0)
@@ -2458,7 +2466,11 @@ func (b *BusBridge) processWakeTicket(ctx context.Context, leaseOwner string, tk
 			}
 			continue
 		}
-		if isNoWakeMetaRaw(m.Meta) {
+		if injectedAckModes[m.MsgID] == "ack" {
+			cleanupMsgIDs = append(cleanupMsgIDs, m.MsgID)
+			continue
+		}
+		if injectedAckModes[m.MsgID] == "suppress_wake" || isNoWakeMetaRaw(m.Meta) {
 			continue
 		}
 		env, hasEnv := parseBusMessageEnvelope(m.Meta)

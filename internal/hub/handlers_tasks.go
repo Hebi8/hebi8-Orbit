@@ -1217,7 +1217,8 @@ func (s *Server) followupTaskInternalWithFastReturn(
 	} else if actorKind == protocol.ActorAgent {
 		src = protocol.PendingSourceAgent
 	}
-	busMirrorEligible := mode == protocol.FollowupModeQueue &&
+	busMirrorEligible := (mode == protocol.FollowupModeQueue || mode == protocol.FollowupModeInject) &&
+		!req.DeferToNextTurn &&
 		!routeExplicit &&
 		req.Adapter == "" &&
 		len(req.Config) == 0 &&
@@ -1372,8 +1373,19 @@ func (s *Server) followupTaskInternalWithFastReturn(
 	}
 
 	if subRes.PendingInput != nil {
-		if busMirrorEligible {
-			s.mirrorPendingInputToBus(ctx, subRes.Task, *subRes.PendingInput, actorKind, actorID)
+		if busMirrorEligible && subRes.InjectEligible {
+			handled := false
+			if mode == protocol.FollowupModeInject && subRes.ActiveAttempt != nil {
+				if subRes.ActiveAttempt.Adapter == protocol.AdapterAgy && s.runners.HasCapability(subRes.ActiveAttempt.MachineID, protocol.RunnerCapInjectV1) {
+					// AGY pulls directly from Hub SQLite via single-stage atomic /api/runner/in-turn/drain.
+					handled = true
+				} else {
+					handled = s.pushHumanPendingInputInject(ctx, subRes.ActiveAttempt, *subRes.PendingInput)
+				}
+			}
+			if !handled {
+				s.mirrorPendingInputToBus(ctx, subRes.Task, *subRes.PendingInput, actorKind, actorID)
+			}
 		}
 		resp = protocol.FollowupTaskResponse{
 			Mode:           mode,

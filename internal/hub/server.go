@@ -553,6 +553,7 @@ func (s *Server) buildRouter() http.Handler {
 		rr.Post("/delegate/bus-schedule", s.handleRunnerDelegateBusSchedule)
 		rr.Post("/delegate/bus-hook-check", s.handleRunnerDelegateBusHookCheck)
 		rr.Post("/delegate/context-decision", s.handleRunnerDelegateContextDecision)
+		rr.Post("/in-turn/drain", s.handleRunnerInTurnDrain)
 	})
 
 	// Authenticated REST API

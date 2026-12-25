@@ -164,7 +164,7 @@ test('uncached child page and drawer use cached title, breadcrumb, status and th
   pending.resolve(tl);
   await tick();
   expect(get('.sub-drawer .composer textarea').value).toBe('Draft while waiting');
-  expect(get('.sub-drawer .send-icon-btn.is-queue').disabled).toBe(false);
+  expect(get('.sub-drawer .send-icon-btn[data-running-send-mode="inject"]').disabled).toBe(false);
 });
 
 test.each([['all-tasks', 'search'], ['project-tasks', 'orbit']])('resting summary in %s paints before timeline', async (...key) => {

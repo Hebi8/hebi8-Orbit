@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/mcpserver"
+	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
 
 const (
@@ -51,6 +54,8 @@ func runBus(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runBusPresence(ctx, args[1:], stdout, stderr)
 	case "hook-check":
 		return runBusHookCheck(ctx, args[1:], stdout, stderr)
+	case "agy-hook":
+		return runBusAgyHook(ctx, args[1:], os.Stdin, stdout)
 	default:
 		printBusUsage(stderr)
 		return fmt.Errorf("unknown bus subcommand %q", args[0])
@@ -70,7 +75,8 @@ func printBusUsage(w io.Writer) {
   h8o bus schedule <create|list|cancel> [flags]
   h8o bus gate <create|list|signal|cancel> [flags]
   h8o bus webhook <upsert|list|delete> [flags]
-  h8o bus hook-check [--format text|claude-hook] [--timeout 120ms] [--peek]`)
+  h8o bus hook-check [--format text|claude-hook] [--timeout 120ms] [--peek]
+  h8o bus agy-hook [--timeout 120ms]`)
 }
 
 type busCommonFlags struct {
@@ -1116,5 +1122,154 @@ func runBusHookCheck(ctx context.Context, args []string, stdout, stderr io.Write
 		return nil
 	}
 	_, _ = fmt.Fprintln(stdout, reminder)
+	return nil
+}
+
+// runBusAgyHook implements the <=150ms strict fail-open AGY PreInvocation/Stop command hook.
+// Single-stage atomic drain: queries Runner (/in-turn/agy-drain -> Hub SQLite + busd) once and
+// prints protojson injectSteps (PreInvocation) or continue decision (Stop), or "{}\n" on no-op/error.
+func runBusAgyHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	writeNoop := func() error {
+		_, _ = stdout.Write([]byte("{}\n"))
+		return nil
+	}
+	fs := flag.NewFlagSet("bus agy-hook", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	timeout := fs.Duration("timeout", busHookDefaultTimeout, "hard fail-open timeout (clamped <=150ms)")
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return writeNoop()
+	}
+
+	sock := strings.TrimSpace(os.Getenv("ORBIT_RUNNER_SOCK"))
+	if sock == "" || sock == "none" {
+		return writeNoop()
+	}
+
+	effTimeout := *timeout
+	if effTimeout <= 0 || effTimeout > busHookMaxTimeout {
+		effTimeout = busHookMaxTimeout
+	}
+	hookCtx, cancel := context.WithTimeout(ctx, effTimeout)
+	defer cancel()
+
+	var hookIn struct {
+		HookEventName     string `json:"hookEventName"`
+		ConversationID    string `json:"conversationId"`
+		CWD               string `json:"cwd"`
+		InvocationNum     int    `json:"invocationNum"`
+		TerminationReason string `json:"terminationReason"`
+		Error             string `json:"error"`
+	}
+	if stdin != nil {
+		type readRes struct {
+			data []byte
+			err  error
+		}
+		ch := make(chan readRes, 1)
+		go func() {
+			data, err := io.ReadAll(io.LimitReader(stdin, 256<<10))
+			ch <- readRes{data: data, err: err}
+		}()
+		select {
+		case res := <-ch:
+			if res.err != nil || len(bytes.TrimSpace(res.data)) == 0 || json.Unmarshal(res.data, &hookIn) != nil {
+				return writeNoop()
+			}
+		case <-hookCtx.Done():
+			return writeNoop()
+		}
+	}
+
+	eventName := strings.TrimSpace(hookIn.HookEventName)
+	switch eventName {
+	case "PreInvocation":
+		if hookIn.InvocationNum < 1 {
+			return writeNoop()
+		}
+	case "Stop":
+		if strings.TrimSpace(hookIn.TerminationReason) != "NO_TOOL_CALL" || strings.TrimSpace(hookIn.Error) != "" {
+			return writeNoop()
+		}
+	default:
+		return writeNoop()
+	}
+
+	cwd := strings.TrimSpace(hookIn.CWD)
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			cwd = strings.TrimSpace(wd)
+		}
+	}
+	reqBody, err := json.Marshal(runner.AgyHookDrainRequest{
+		HookEventName:     eventName,
+		ConversationID:    strings.TrimSpace(hookIn.ConversationID),
+		CWD:               cwd,
+		TaskID:            strings.TrimSpace(os.Getenv("ORBIT_TASK_ID")),
+		InvocationNum:     hookIn.InvocationNum,
+		TerminationReason: strings.TrimSpace(hookIn.TerminationReason),
+		Error:             strings.TrimSpace(hookIn.Error),
+	})
+	if err != nil {
+		return writeNoop()
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dctx, "unix", sock)
+			},
+		},
+	}
+	req, err := http.NewRequestWithContext(hookCtx, http.MethodPost, "http://orbit-runner/in-turn/agy-drain", bytes.NewReader(reqBody))
+	if err != nil {
+		return writeNoop()
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return writeNoop()
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return writeNoop()
+	}
+
+	var drainResp runner.AgyHookDrainResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&drainResp); err != nil || len(drainResp.Items) == 0 {
+		return writeNoop()
+	}
+	texts := make([]string, 0, len(drainResp.Items))
+	for _, it := range drainResp.Items {
+		if t := strings.TrimSpace(it.Body); t != "" {
+			texts = append(texts, t)
+		}
+	}
+	if len(texts) == 0 {
+		return writeNoop()
+	}
+
+	var out []byte
+	if eventName == "PreInvocation" {
+		type userMsgStep struct {
+			UserMessage string `json:"userMessage"`
+		}
+		steps := make([]userMsgStep, 0, len(texts))
+		for _, t := range texts {
+			steps = append(steps, userMsgStep{UserMessage: t})
+		}
+		out, err = json.Marshal(struct {
+			InjectSteps []userMsgStep `json:"injectSteps"`
+		}{InjectSteps: steps})
+	} else {
+		out, err = json.Marshal(struct {
+			Decision string `json:"decision"`
+			Reason   string `json:"reason"`
+		}{Decision: "continue", Reason: strings.Join(texts, "\n\n")})
+	}
+	if err != nil {
+		return writeNoop()
+	}
+	_, _ = stdout.Write(append(out, '\n'))
 	return nil
 }

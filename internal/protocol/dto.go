@@ -1086,6 +1086,7 @@ type BindScratchTaskResponse struct {
 type FollowupTaskRequest struct {
 	Message                string            `json:"message"`
 	Mode                   FollowupMode      `json:"mode,omitempty"`
+	DeferToNextTurn        bool              `json:"deferToNextTurn,omitempty"`
 	MachineID              string            `json:"machineId,omitempty"`
 	ReferencedTaskIDs      []string          `json:"referencedTaskIds,omitempty"`
 	RequiredCapability     string            `json:"requiredCapability,omitempty"`

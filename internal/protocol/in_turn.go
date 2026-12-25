@@ -8,6 +8,7 @@ type InTurnInput struct {
 	Body      string `json:"body"`
 	Seq       int64  `json:"seq"`
 	CreatedAt int64  `json:"createdAt"`
+	Mechanism string `json:"mechanism,omitempty"`
 }
 
 // BusInputReceipt binds the adapter's output acknowledgement to one immutable

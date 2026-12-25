@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, CornerDownLeft, Pencil, Undo2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, CornerDownLeft, Pencil, Undo2, Zap } from 'lucide-react';
 import type { PendingInput } from '../generated/protocol';
 import { SteerIcon } from '../components/Icons';
 import { api, errMsg } from '../lib/api';
@@ -79,19 +79,28 @@ export function QueueBubbles({
           ? resolveTaskTitle?.(delegatedFromId) || delegatedFromId
           : '';
         const showSource = !delegatedFromId && it.source !== 'human';
+        const isInjectPending =
+          busy &&
+          it.source === 'human' &&
+          it.kind === 'followup' &&
+          it.payload?.mode === 'inject';
         const noteText = sending
           ? '发送中…'
-          : pendingOp === 'delete'
-            ? '移出中…'
-            : pendingOp
-              ? '更新中…'
-              : busy && it.source === 'human' && it.kind === 'followup'
-                ? '待接收'
-                : '下一轮发出';
+          : pendingOp === 'steer'
+            ? '打断中…'
+            : pendingOp === 'delete'
+              ? '移出中…'
+              : pendingOp
+                ? '更新中…'
+                : isInjectPending
+                  ? '待并入…'
+                  : '下一轮发出';
         return (
           <div
             key={it.inputId}
-            className={`qb ${delegatedFromId ? 'is-delegated' : ''} ${editingId === it.inputId ? 'editing' : ''}`}
+            data-pending-input-id={it.inputId}
+            data-pending-mode={isInjectPending ? 'inject' : 'queue'}
+            className={`qb ${delegatedFromId ? 'is-delegated' : ''} ${isInjectPending ? 'is-inject-pending' : ''} ${editingId === it.inputId ? 'editing' : ''}`}
           >
             {delegatedFromId ? (
               <div className="src qb-delegated-src">
@@ -114,17 +123,32 @@ export function QueueBubbles({
             ) : null}
             <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
             <div className="qb-foot">
-              <span className="qb-note">{noteText}</span>
+              <div className="qb-foot-live">
+                <span className={`qb-note ${isInjectPending ? 'is-inject-pending' : ''}`}>{noteText}</span>
+                {isInjectPending && !sending && !displayOnly && (
+                  <button
+                    type="button"
+                    className="qa steer interrupt-now"
+                    disabled={resting || act.isPending || !!pendingOp}
+                    onClick={() => act.mutate({ op: 'steer', item: it })}
+                    title="立即停止当前工具，硬打断并重发这条消息"
+                  >
+                    <Zap size={11.5} strokeWidth={2} aria-hidden="true" /> 立即打断
+                  </button>
+                )}
+              </div>
               {!sending && !displayOnly && <div className="qacts" inert={resting}>
-                <button
-                  type="button"
-                  className="qa steer"
-                  disabled={act.isPending || !!pendingOp}
-                  onClick={() => act.mutate({ op: 'steer', item: it })}
-                  title="打断当前轮，优先执行"
-                >
-                  <SteerIcon size={12} /> {busy ? '打断并发送' : '立即发'}
-                </button>
+                {!isInjectPending && (
+                  <button
+                    type="button"
+                    className="qa steer"
+                    disabled={act.isPending || !!pendingOp}
+                    onClick={() => act.mutate({ op: 'steer', item: it })}
+                    title="打断当前轮，优先执行"
+                  >
+                    <SteerIcon size={12} /> {busy ? '打断并发送' : '立即发'}
+                  </button>
+                )}
                 {it.kind === 'followup' && (
                   <button
                     type="button"

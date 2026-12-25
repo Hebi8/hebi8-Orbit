@@ -93,7 +93,7 @@ func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (as
 	rows, err := tx.QueryContext(ctx, `
   SELECT event_id, CASE WHEN kind='acp.message_batch' THEN payload_json ELSE '' END
   FROM events WHERE attempt_id=? AND (
-    kind IN ('acp.message_batch','acp.thought_batch','acp.tool_call','acp.compact_done') OR
+    kind IN ('acp.message_batch','acp.thought_batch','acp.tool_call','acp.compact_done','attempt.input_injected') OR
     (kind='queue.updated' AND json_extract(payload_json,'$.consumedInTurn')=1)
   ) AND COALESCE(json_extract(payload_json,'$.late_arrival'),0)=0
   ORDER BY seq

@@ -252,6 +252,24 @@ type AttemptCancelFrame struct {
 	LeaseToken string              `json:"leaseToken"`
 }
 
+// AttemptInjectFrame pushes a single lossless in-turn steering message from Hub to an active
+// steering-capable Runner attempt (Codex / Claude Code).
+type AttemptInjectFrame struct {
+	Type            RunnerWSMessageType `json:"type"`
+	InjectID        string              `json:"injectId"`
+	AttemptID       string              `json:"attemptId"`
+	LeaseToken      string              `json:"leaseToken"`
+	Source          string              `json:"source"` // "human" | "bus"
+	InputID         string              `json:"inputId,omitempty"`
+	BusMsgID        string              `json:"busMsgId,omitempty"`
+	BusAckMode      string              `json:"busAckMode,omitempty"` // "ack" | "suppress_wake"
+	BusAutoHopCount int                 `json:"busAutoHopCount,omitempty"`
+	BusTraceID      string              `json:"busTraceId,omitempty"`
+	Body            string              `json:"body,omitempty"`
+	BodySHA256      string              `json:"bodySha256,omitempty"`
+	CreatedAt       int64               `json:"createdAt,omitempty"`
+}
+
 // ApprovalDecisionFrame pushes a human decision (or expiration unblock) for a pending ACP permission request.
 type ApprovalDecisionFrame struct {
 	Type          RunnerWSMessageType  `json:"type"`

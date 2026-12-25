@@ -398,3 +398,109 @@ func TestCLI_BusPresenceFanoutAndTasksQueue(t *testing.T) {
 		t.Fatalf("unexpected replace payload: %+v", seen[5])
 	}
 }
+
+func TestCLI_BusAgyHook(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "h8oagy*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	})
+
+	var mu sync.Mutex
+	hits := 0
+	mode := "items"
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/in-turn/agy-drain" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		hits++
+		m := mode
+		mu.Unlock()
+		switch m {
+		case "slow":
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		case "empty":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]string{
+					{"source": "human", "body": "focus on auth.go"},
+					{"source": "bus", "body": "[来自 worker 的实时消息]: tests green"},
+				},
+			})
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	t.Setenv("ORBIT_RUNNER_SOCK", sockPath)
+
+	// 1. PreInvocation invocationNum=0 must be a local no-op without hitting socket.
+	var out bytes.Buffer
+	if err := runBusAgyHook(context.Background(), nil, strings.NewReader(`{"hookEventName":"PreInvocation","invocationNum":0,"conversationId":"conv_1"}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {} for invocationNum=0, got %q", out.String())
+	}
+	mu.Lock()
+	if hits != 0 {
+		t.Fatalf("expected 0 socket hits for invocationNum=0, got %d", hits)
+	}
+	mu.Unlock()
+
+	// 2. PreInvocation invocationNum>=1 returns injectSteps.
+	out.Reset()
+	if err := runBusAgyHook(context.Background(), nil, strings.NewReader(`{"hookEventName":"PreInvocation","invocationNum":1,"conversationId":"conv_1"}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	var preOut struct {
+		InjectSteps []struct {
+			UserMessage string `json:"userMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &preOut); err != nil || len(preOut.InjectSteps) != 2 || preOut.InjectSteps[0].UserMessage != "focus on auth.go" {
+		t.Fatalf("unexpected PreInvocation output: %q err=%v", out.String(), err)
+	}
+
+	// 3. Stop NO_TOOL_CALL returns decision=continue.
+	out.Reset()
+	if err := runBusAgyHook(context.Background(), nil, strings.NewReader(`{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","conversationId":"conv_1"}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	var stopOut struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &stopOut); err != nil || stopOut.Decision != "continue" || !strings.Contains(stopOut.Reason, "focus on auth.go") {
+		t.Fatalf("unexpected Stop output: %q err=%v", out.String(), err)
+	}
+
+	// 4. Slow socket clamps to <=150ms and fails open with {}.
+	mu.Lock()
+	mode = "slow"
+	mu.Unlock()
+	out.Reset()
+	start := time.Now()
+	if err := runBusAgyHook(context.Background(), []string{"--timeout", "5s"}, strings.NewReader(`{"hookEventName":"PreInvocation","invocationNum":2}`), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" || time.Since(start) > 350*time.Millisecond {
+		t.Fatalf("expected <=150ms fail-open {}, got %q in %v", out.String(), time.Since(start))
+	}
+}

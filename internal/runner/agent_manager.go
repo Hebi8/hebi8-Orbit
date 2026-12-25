@@ -779,6 +779,32 @@ func (m *AgentManager) BuildDriverWithEnvFor(adp protocol.Adapter, projectEnv ma
 	return drv, sig, true
 }
 
+func (m *AgentManager) resolveOrbitBinPath() string {
+	binName := "h8o"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	if dir := strings.TrimSpace(m.cfg.OrbitBinDir); dir != "" {
+		cand := filepath.Join(dir, binName)
+		if isExecutableFile(cand) {
+			if abs, err := filepath.Abs(cand); err == nil {
+				return abs
+			}
+			return cand
+		}
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		cand := filepath.Join(filepath.Dir(exe), binName)
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	if p := m.findInPATH(binName); p != "" {
+		return p
+	}
+	return ""
+}
+
 func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []string, projectEnv map[string]string) *AgyAcpDriver {
 	extraEnv := []string{"PATH=" + m.mergedPATH}
 	for k, v := range projectEnv {
@@ -789,10 +815,17 @@ func (m *AgentManager) buildDriver(adp protocol.Adapter, binPath string, args []
 	if path := m.codexPath(adp, binPath, extraEnv); path != "" {
 		extraEnv = append(extraEnv, "CODEX_PATH="+path)
 	}
+	agyBridgeDir := ""
+	if adp == protocol.AdapterAgy && m.cfg.DataDir != "" && m.cfg.SocketPath != "" && m.cfg.SocketPath != "none" {
+		if dir, err := EnsureAgyBridgeDir(m.cfg.DataDir, m.resolveOrbitBinPath()); err == nil {
+			agyBridgeDir = dir
+		}
+	}
 	drv := NewAdapterDriver(adp, AgyDriverConfig{
 		Adapter:       adp,
 		Bin:           binPath,
 		Args:          args,
+		AgyBridgeDir:  agyBridgeDir,
 		RunnerSock:    m.cfg.SocketPath,
 		OrbitBinDir:   m.cfg.OrbitBinDir,
 		RunnerVersion: m.cfg.RunnerVersion,

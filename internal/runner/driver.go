@@ -495,6 +495,7 @@ type AgyDriverConfig struct {
 	Adapter       protocol.Adapter
 	Bin           string
 	Args          []string
+	AgyBridgeDir  string
 	RunnerSock    string
 	OrbitBinDir   string
 	RunnerVersion string
@@ -522,10 +523,11 @@ type AgyAcpDriver struct {
 	stderrBuf      bytes.Buffer
 	started        bool
 	agentVersion   string
-	supportsResume bool
-	supportsLoad   bool
-	supportsClose  bool
-	supportsMetaSP bool
+	supportsResume   bool
+	supportsLoad     bool
+	supportsClose    bool
+	supportsMetaSP   bool
+	supportsSteering bool
 
 	liveSessions    map[acp.SessionId]bool
 	loadingSessions map[acp.SessionId]bool
@@ -562,6 +564,11 @@ func NewAdapterDriver(adapter protocol.Adapter, cfg AgyDriverConfig) *AgyAcpDriv
 		}
 		if len(cfg.Args) == 0 {
 			cfg.Args = []string{"acp", "--stdio", "--process-per-session"}
+		} else {
+			cfg.Args = append([]string(nil), cfg.Args...)
+		}
+		if bridgeDir := strings.TrimSpace(cfg.AgyBridgeDir); bridgeDir != "" && !hasAddDirArg(cfg.Args, bridgeDir) {
+			cfg.Args = append(cfg.Args, "--add-dir", bridgeDir)
 		}
 	}
 	if cfg.RunnerVersion == "" {
@@ -707,7 +714,18 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	d.supportsLoad = initResp.AgentCapabilities.LoadSession
 	d.supportsClose = initResp.AgentCapabilities.SessionCapabilities.Close != nil
 	d.supportsMetaSP = supportsAntigravityMetaSystemPrompt(d.cfg.Adapter, initResp.AgentCapabilities.Meta)
+	d.supportsSteering = supportsSteeringMeta(initResp.Meta)
 	return nil
+}
+
+func supportsSteeringMeta(meta acp.Meta) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	var steering struct {
+		Supported bool `json:"supported"`
+	}
+	return meta.Get("steering", &steering) == nil && steering.Supported
 }
 
 func supportsAntigravityMetaSystemPrompt(adapter protocol.Adapter, meta any) bool {
@@ -818,6 +836,51 @@ func (d *AgyAcpDriver) SupportsMetaSystemPrompt() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.supportsMetaSP
+}
+
+func (d *AgyAcpDriver) SupportsSteering() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.supportsSteering
+}
+
+func (d *AgyAcpDriver) Steer(ctx context.Context, sid acp.SessionId, text string) (SteerOutcome, error) {
+	if !d.SupportsSteering() {
+		return SteerOutcomeUnsupported, nil
+	}
+	conn, err := d.getConn()
+	if err != nil {
+		return "", err
+	}
+	params := map[string]any{
+		"sessionId": string(sid),
+		"prompt":    []acp.ContentBlock{acp.TextBlock(text)},
+		"_meta": map[string]any{
+			"steering": map[string]any{
+				"idleBehavior": "promptRequired",
+			},
+		},
+	}
+	raw, err := conn.CallExtension(ctx, "_session/steering", params)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Outcome string `json:"outcome"`
+	}
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &resp); uErr != nil {
+			return "", fmt.Errorf("decode _session/steering response: %w", uErr)
+		}
+	}
+	switch strings.TrimSpace(resp.Outcome) {
+	case string(SteerOutcomeInjected):
+		return SteerOutcomeInjected, nil
+	case string(SteerOutcomePromptRequired):
+		return SteerOutcomePromptRequired, nil
+	default:
+		return SteerOutcome(strings.TrimSpace(resp.Outcome)), fmt.Errorf("unexpected _session/steering outcome %q", resp.Outcome)
+	}
 }
 
 func (d *AgyAcpDriver) IsSessionLiveInMemory(sid acp.SessionId) bool {

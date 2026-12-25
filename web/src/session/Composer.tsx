@@ -30,9 +30,7 @@ import {
   PermAutoIcon,
   PermPlanIcon,
   PermYoloIcon,
-  QueueSendIcon,
   SendUpIcon,
-  StopSquareIcon,
   SwarmIcon,
 } from '../components/Icons';
 import { TaskRefButton, TaskRefChips } from '../components/TaskRefPicker';
@@ -60,6 +58,12 @@ import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
+import {
+  RunningActionControls,
+  resolveRunningFollowupMode,
+  runningComposerPlaceholder,
+  type RunningSendMode,
+} from './RunningActionControls';
 import { shouldHideRolloverCommand } from './rolloverHelpers';
 import { VoiceInputButton } from './VoiceInputButton';
 
@@ -1004,7 +1008,6 @@ function SessionComposer({
   worker,
   members,
   editing,
-  busEnabled,
   needsVerifyAttemptId,
   onEditDone,
   openAnnotations = [],
@@ -1040,6 +1043,7 @@ function SessionComposer({
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
   const [modeOverride, setModeOverride] = useState<string>('');
+  const [runningSendMode, setRunningSendMode] = useState<RunningSendMode>('inject');
   const saveText = (value: string) => {
     composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), text: value });
   };
@@ -1090,23 +1094,35 @@ function SessionComposer({
   );
 
   const persistedSameAdapter = effectiveAdapter === taskAdapter;
+  const persistedModel = persistedSameAdapter ? (runtimeConfig?.model ?? '') : '';
+  const persistedEffort = persistedSameAdapter
+    ? (runtimeConfig?.thought_level || runtimeConfig?.effort || runtimeConfig?.reasoning_effort || '')
+    : '';
   const persistedMode =
     persistedSameAdapter && !(effectiveAdapter !== 'agy' && isFullBypassMode(runtimeConfig?.mode))
       ? (runtimeConfig?.mode ?? '')
       : '';
-  const effectiveModel =
-    modelOverride || (persistedSameAdapter ? runtimeConfig?.model : '') || activeProbe?.defaultModel || '';
-  const effectiveEffort =
-    effortOverride ||
-    (persistedSameAdapter
-      ? runtimeConfig?.thought_level || runtimeConfig?.effort || runtimeConfig?.reasoning_effort
-      : '') ||
-    activeProbe?.defaultEffort ||
-    '';
+  const effectiveModel = modelOverride || persistedModel || activeProbe?.defaultModel || '';
+  const effectiveEffort = effortOverride || persistedEffort || activeProbe?.defaultEffort || '';
   const effectiveMode =
     modeOverride ||
     persistedMode ||
     defaultModeFor(activeProbe, effectiveAdapter, isPA);
+
+  const hasAdapterChange = Boolean(adapterOverride && adapterOverride !== taskAdapter);
+  const hasModelChange = Boolean(modelOverride && modelOverride !== persistedModel);
+  const hasEffortChange = Boolean(effortOverride && effortOverride !== persistedEffort);
+  const hasModeChange = Boolean(modeOverride && modeOverride !== persistedMode);
+
+  useEffect(() => {
+    if (adapterOverride && adapterOverride === taskAdapter) setAdapterOverride('');
+  }, [adapterOverride, taskAdapter]);
+  useEffect(() => {
+    if (modelOverride && persistedModel && modelOverride === persistedModel) setModelOverride('');
+  }, [modelOverride, persistedModel]);
+  useEffect(() => {
+    if (effortOverride && persistedEffort && effortOverride === persistedEffort) setEffortOverride('');
+  }, [effortOverride, persistedEffort]);
 
   const modelChoices = useMemo(
     () => probeModels(activeProbe, effectiveAdapter, effectiveModel),
@@ -1126,6 +1142,7 @@ function SessionComposer({
     setModelOverride('');
     setEffortOverride('');
     setModeOverride('');
+    setRunningSendMode('inject');
   }, [task.taskId, needsVerifyAttemptId]);
 
   function appendDraft(prompt: string) {
@@ -1201,12 +1218,12 @@ function SessionComposer({
 
   const buildRuntimePayload = () => {
     const cfg: Record<string, string> = {};
-    if (modelOverride) cfg.model = modelOverride;
-    if (effortOverride) cfg.thought_level = effortOverride;
-    if (modeOverride) cfg.mode = modeOverride;
-    const explicitFullPermission = modeOverride !== '' && isFullBypassMode(modeOverride) ? true : undefined;
+    if (hasModelChange) cfg.model = modelOverride;
+    if (hasEffortChange) cfg.thought_level = effortOverride;
+    if (hasModeChange) cfg.mode = modeOverride;
+    const explicitFullPermission = hasModeChange && isFullBypassMode(modeOverride) ? true : undefined;
     return {
-      adapter: adapterOverride ? (adapterOverride as SessionAdapter) : undefined,
+      adapter: hasAdapterChange ? (adapterOverride as SessionAdapter) : undefined,
       config: Object.keys(cfg).length > 0 ? cfg : undefined,
       explicitFullPermission,
     };
@@ -1238,6 +1255,7 @@ function SessionComposer({
       submittedProjectId: string;
       message: string;
       mode: FollowupMode;
+      deferToNextTurn?: boolean;
       runtime: ReturnType<typeof buildRuntimePayload>;
       referencedTaskIds?: string[];
       verifiedSite?: boolean;
@@ -1246,6 +1264,7 @@ function SessionComposer({
       return api.followup(v.submittedTaskId, {
         message: v.message,
         mode: v.mode,
+        deferToNextTurn: v.deferToNextTurn,
         ...v.runtime,
         referencedTaskIds: v.referencedTaskIds && v.referencedTaskIds.length > 0 ? v.referencedTaskIds : undefined,
         verifiedSite: v.verifiedSite,
@@ -1266,7 +1285,7 @@ function SessionComposer({
         if (!tl) return;
         const input: PendingInput = {
           inputId, taskId: v.submittedTaskId, projectId: v.submittedProjectId, kind: 'followup',
-          source: 'human', body: v.message, payload: {}, state: 'queued',
+          source: 'human', body: v.message, payload: { mode: v.mode }, state: 'queued',
           position: (tl.pendingInputs.at(-1)?.position ?? 0) + 1, createdAt: now, updatedAt: now,
         };
         return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
@@ -1279,18 +1298,28 @@ function SessionComposer({
       qc.setQueryData<TaskTimelineResponse>(optimistic.key, (tl) => {
         if (!tl || !tl.pendingInputs.some((input) => input.inputId === optimistic.inputId)) return;
         const pendingInputs = tl.pendingInputs.filter((input) => input.inputId !== optimistic.inputId);
-        if (res.pendingInput && !pendingInputs.some((input) => input.inputId === res.pendingInput?.inputId)) {
+        const alreadyInjected = Boolean(
+          res.pendingInput && tl.inTurnInputs?.some((item) => item.inputId === res.pendingInput?.inputId),
+        );
+        if (
+          res.pendingInput &&
+          !alreadyInjected &&
+          !pendingInputs.some((input) => input.inputId === res.pendingInput?.inputId)
+        ) {
           pendingInputs.push(res.pendingInput);
         }
         const attempts = res.attempt && !tl.attempts.some((a) => a.attemptId === res.attempt?.attemptId)
           ? [...tl.attempts, res.attempt] : tl.attempts;
         return { ...tl, task: res.task, pendingInputs, attempts };
       });
+      if (activeTaskIdRef.current === v.submittedTaskId) {
+        setRunningSendMode('inject');
+      }
       const isRolloverSwitch = res.rollover?.status === 'switching';
       if (res.dispatched === false && !res.pendingInput && !isRolloverSwitch) {
         toast(STAGE2_LABELS.queuedUndispatched);
       } else if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) {
-        toast('已排队，收到后会显示在对话中');
+        toast('已留到下轮，本轮结束后发出');
       } else if (v.mode === 'steer' && !res.rollover) {
         toast(STAGE2_LABELS.steerQueued);
       }
@@ -1392,10 +1421,10 @@ function SessionComposer({
   const needsVerifyGate = !editing && !worker && !busy && !!needsVerifyAttemptId;
   const hasAttachments = !editing && !worker && openAnnotations.length > 0;
   const hasPayload = !!text.trim() || hasAttachments;
-  const canReadInTurn = busEnabled && !hasAttachments && !refIds.length &&
-    !adapterOverride && !modelOverride && !effortOverride && !modeOverride;
+  const canInjectInTurn = !hasAttachments && !refIds.length &&
+    !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange;
 
-  const submit = (steer: boolean) => {
+  const submit = (explicitMode?: FollowupMode) => {
     const msg = text.trim();
     if (resting || pending || waitingForTimeline) return;
     const submittedTaskId = task.taskId;
@@ -1425,13 +1454,16 @@ function SessionComposer({
       }
     }
     if (!hasPayload) return;
-    const mode: FollowupMode = steer && busy ? 'steer' : 'queue';
+    const mode: FollowupMode = busy
+      ? (explicitMode ?? resolveRunningFollowupMode(runningSendMode, canInjectInTurn))
+      : 'queue';
     const submission = {
       submittedTaskId,
       submittedParentId,
       submittedProjectId,
       message: msg,
       mode,
+      deferToNextTurn: busy && mode === 'queue' ? true : undefined,
       verifiedSite: needsVerifyGate ? true : undefined,
       verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
     };
@@ -1440,11 +1472,11 @@ function SessionComposer({
       return;
     }
     const runtime = buildRuntimePayload();
-    if (adapterOverride || modelOverride || effortOverride || modeOverride) {
+    if (hasAdapterChange || hasModelChange || hasEffortChange || hasModeChange) {
       updateComposerPrefs(loadComposerPrefs(), effectiveAdapter, {
-        ...(modelOverride ? { model: modelOverride } : {}),
-        ...(effortOverride ? { effort: effortOverride } : {}),
-        ...(modeOverride ? { mode: modeOverride } : {}),
+        ...(hasModelChange ? { model: modelOverride } : {}),
+        ...(hasEffortChange ? { effort: effortOverride } : {}),
+        ...(hasModeChange ? { mode: modeOverride } : {}),
       });
     }
     followup.mutate({
@@ -1457,7 +1489,7 @@ function SessionComposer({
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
   else if (worker) placeholder = `发给 @${worker}`;
-  else if (busy) placeholder = canReadInTurn ? 'Enter 优先送达 · ⌘↵ 打断当前轮' : 'Enter 排队 · ⌘↵ 打断当前轮';
+  else if (busy) placeholder = runningComposerPlaceholder(runningSendMode, canInjectInTurn);
   else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或点击左下角引用对话上下文…';
 
   const renderActionSlot = () => {
@@ -1476,7 +1508,7 @@ function SessionComposer({
             disabled={!text.trim() || pending}
             title="保存 (Enter)"
             aria-label="保存"
-            onClick={() => submit(false)}
+            onClick={() => submit()}
           >
             {saveEdit.isPending ? <span className="spin" /> : <Check size={14} strokeWidth={2} />}
           </button>
@@ -1484,49 +1516,19 @@ function SessionComposer({
       );
     }
 
-    if (busy && !hasPayload && !worker) {
+    if (busy && !worker) {
       return (
-        <>
-          {isStopping && <span className="receipt-stage2" role="status">{STAGE2_LABELS.stopping}</span>}
-          <button
-            type="button"
-            className="send-icon-btn is-stop"
-            disabled={cancel.isPending || isStopping}
-            title={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
-            aria-label={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
-            onClick={() => cancel.mutate()}
-          >
-            {cancel.isPending || isStopping ? <span className="spin" /> : <StopSquareIcon size={12} />}
-          </button>
-        </>
-      );
-    }
-
-    if (busy && hasPayload && !worker) {
-      return (
-        <>
-          {isStopping && <span className="receipt-stage2" role="status">{STAGE2_LABELS.stopping}</span>}
-          <button
-            type="button"
-            className="send-icon-btn is-stop"
-            disabled={cancel.isPending || isStopping}
-            title={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
-            aria-label={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
-            onClick={() => cancel.mutate()}
-          >
-            {cancel.isPending || isStopping ? <span className="spin" /> : <StopSquareIcon size={12} />}
-          </button>
-          <button
-            type="button"
-            className="send-icon-btn is-queue"
-            disabled={pending}
-            title={canReadInTurn ? '优先送入信箱，本轮未读时留到下一轮 (⌘↵ 立即打断)' : '排队等待下一轮 (⌘↵ 立即打断)'}
-            aria-label={canReadInTurn ? '优先发送' : '入队发送'}
-            onClick={() => submit(false)}
-          >
-            {pending ? <span className="spin" /> : <QueueSendIcon size={14} />}
-          </button>
-        </>
+        <RunningActionControls
+          hasPayload={hasPayload}
+          canInjectInTurn={canInjectInTurn}
+          selectedMode={runningSendMode}
+          onSelectMode={setRunningSendMode}
+          isStopping={isStopping}
+          cancelPending={cancel.isPending}
+          sendPending={pending}
+          onCancel={() => cancel.mutate()}
+          onSend={(mode) => submit(mode)}
+        />
       );
     }
 
@@ -1538,7 +1540,7 @@ function SessionComposer({
         disabled={!canSend}
         title={hasAttachments ? '连同 Review 批注一起发送 (Enter)' : '发送 (Enter)'}
         aria-label="发送"
-        onClick={() => submit(false)}
+        onClick={() => submit()}
       >
         {pending ? <span className="spin" /> : <SendUpIcon size={14} />}
       </button>
@@ -1614,14 +1616,14 @@ function SessionComposer({
           finishEdit();
           return;
         }
-        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || (e.altKey && !e.shiftKey))) {
           e.preventDefault();
-          submit(true);
+          submit('steer');
           return;
         }
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
-          submit(false);
+          submit();
         }
       }}
       workerLabel={worker}

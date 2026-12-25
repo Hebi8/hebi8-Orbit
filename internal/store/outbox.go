@@ -40,6 +40,8 @@ type IngestOutboxResult struct {
 	SteerInputID           string
 	CancelRequested        bool
 	Hebi8InboxAckedBusSeq  int64
+	InjectedHumanInputIDs  []string
+	InjectedBusReceipts    []InjectedBusReceipt
 	PublishedDeliveries    []PublishedDeliveryNotice
 	Events                 []protocol.EventRecord
 }
@@ -637,6 +639,9 @@ func applyActiveOutboxItemTx(
 
 	case protocol.OutboxFrameState:
 		return applyStateFrameTx(ctx, tx, att, item, ts, res)
+
+	case protocol.OutboxFrameInputInjected:
+		return applyInputInjectedOutboxItemTx(ctx, tx, att, item, ts, res)
 
 	case protocol.OutboxFrameApprovalRequest:
 		if att.TriggerKind.IsInternalRollover() {

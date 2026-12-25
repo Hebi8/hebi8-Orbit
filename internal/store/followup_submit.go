@@ -134,6 +134,8 @@ type SubmitFollowupParams struct {
 type SubmitFollowupResult struct {
 	Task                       protocol.TaskSummary
 	Attempt                    *AttemptRecord
+	ActiveAttempt              *AttemptRecord
+	InjectEligible             bool
 	PendingInput               *protocol.PendingInput
 	ActiveToCancel             *AttemptRecord
 	ReplayedReceipt            *protocol.PAActionResult
@@ -867,6 +869,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					State:     protocol.PendingInputQueued,
 					CreatedAt: now,
 					UpdatedAt: now,
+				}
+				actCopy := actRec
+				res.ActiveAttempt = &actCopy
+				if _, ok, eligErr := pendingInputConsumableByAttemptTx(ctx, tx, p.TaskID, inputID, actRec.AttemptID); eligErr == nil {
+					res.InjectEligible = ok
 				}
 				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
 				if err != nil {

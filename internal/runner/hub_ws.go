@@ -473,6 +473,11 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 			if json.Unmarshal(data, &f) == nil {
 				r.HandleCancel(f)
 			}
+		case protocol.RunnerMsgAttemptInject:
+			var f protocol.AttemptInjectFrame
+			if json.Unmarshal(data, &f) == nil {
+				r.HandleInject(f)
+			}
 		case protocol.RunnerMsgApprovalDecide:
 			var f protocol.ApprovalDecisionFrame
 			if json.Unmarshal(data, &f) == nil {
@@ -660,7 +665,7 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	var agentProbes []protocol.AgentProbe
 	var agentQuotas []protocol.AgentQuotaSnapshot
 	var configRev int64
-	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapLeaseV2}
+	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapLeaseV2, protocol.RunnerCapInjectV1}
 	if r.inAppBundle() {
 		caps = append(caps, protocol.RunnerCapAppBundle)
 	}

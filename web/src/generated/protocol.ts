@@ -60,7 +60,7 @@ export type PendingInputState = (typeof PendingInputStateValues)[number];
 export const PendingInputSourceValues = ["human", "diff_drawer", "ryugi", "pa", "agent", "system"] as const;
 export type PendingInputSource = (typeof PendingInputSourceValues)[number];
 
-export const FollowupModeValues = ["queue", "steer", "fork_new_session"] as const;
+export const FollowupModeValues = ["queue", "inject", "steer", "fork_new_session"] as const;
 export type FollowupMode = (typeof FollowupModeValues)[number];
 
 export const DeliveryKindValues = ["code_diff", "ryugi_artifact", "mixed", "deploy_receipt", "workspace_snapshot"] as const;
@@ -105,7 +105,7 @@ export type InboxState = (typeof InboxStateValues)[number];
 export const AssistantPhaseValues = ["commentary", "final_answer"] as const;
 export type AssistantPhase = (typeof AssistantPhaseValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.input_injected", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -120,10 +120,10 @@ export type WSMessageType = (typeof WSMessageTypeValues)[number];
 export const WSClientMessageTypeValues = ["watch_attempts", "ping"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
-export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
+export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "attempt.inject", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
 export type RunnerWSMessageType = (typeof RunnerWSMessageTypeValues)[number];
 
-export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack"] as const;
+export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack", "input_injected"] as const;
 export type OutboxFrameType = (typeof OutboxFrameTypeValues)[number];
 
 export const OutboxAcceptedModeValues = ["active", "late_history"] as const;
@@ -1091,6 +1091,7 @@ export interface InTurnInput {
   body: string;
   seq: number;
   createdAt: number;
+  mechanism?: string;
 }
 
 export interface BusInputReceipt {
@@ -1423,6 +1424,7 @@ export interface BindScratchTaskResponse {
 export interface FollowupTaskRequest {
   message: string;
   mode?: FollowupMode;
+  deferToNextTurn?: boolean;
   machineId?: string;
   referencedTaskIds?: string[];
   requiredCapability?: string;
@@ -2731,6 +2733,22 @@ export interface AttemptCancelFrame {
   type: RunnerWSMessageType;
   attemptId: string;
   leaseToken: string;
+}
+
+export interface AttemptInjectFrame {
+  type: RunnerWSMessageType;
+  injectId: string;
+  attemptId: string;
+  leaseToken: string;
+  source: string;
+  inputId?: string;
+  busMsgId?: string;
+  busAckMode?: string;
+  busAutoHopCount?: number;
+  busTraceId?: string;
+  body?: string;
+  bodySha256?: string;
+  createdAt?: number;
 }
 
 export interface ApprovalDecisionFrame {

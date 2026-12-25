@@ -173,6 +173,10 @@ type attemptContext struct {
 	boardDelivered           map[string]bool
 	boardQueuedIDs           map[string]bool
 	boardDraining            bool
+	steeringQueue            []protocol.AttemptInjectFrame
+	steeringSeen             map[string]bool
+	steeringDraining         bool
+	steeringDone             chan struct{}
 	swarmIdleTimeout         time.Duration
 	swarmIdleTimer           *time.Timer
 	receivedAtMs             int64
@@ -599,8 +603,12 @@ func (r *Runner) Start(ctx context.Context) error {
 		}
 	}
 
+	if r.cfg.DataDir != "" && r.cfg.SocketPath != "" && r.cfg.SocketPath != "none" {
+		_, _ = EnsureAgyBridgeDir(r.cfg.DataDir, r.resolveOrbitBinaryPath())
+	}
+
 	if r.cfg.SocketPath != "" && r.cfg.SocketPath != "none" {
-		sockSrv, err := startLocalSocketServer(r.cfg.SocketPath, r.HandleLocalDeliver, r.HandleLocalDelegate)
+		sockSrv, err := startLocalSocketServer(r.cfg.SocketPath, r.HandleLocalDeliver, r.HandleLocalDelegate, r.HandleAgyHookDrain)
 		if err != nil {
 			_ = r.closeAllDrivers(ctx)
 			return err

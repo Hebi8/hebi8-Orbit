@@ -352,6 +352,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(InputDeliveryRef{}),
 		reflect.TypeOf(AttemptDispatchFrame{}),
 		reflect.TypeOf(AttemptCancelFrame{}),
+		reflect.TypeOf(AttemptInjectFrame{}),
 		reflect.TypeOf(ApprovalDecisionFrame{}),
 		reflect.TypeOf(BoardMessageDispatchFrame{}),
 		reflect.TypeOf(SessionCloseFrame{}),

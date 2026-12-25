@@ -67,9 +67,15 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 	att.mu.Unlock()
 
 	r.resetSwarmIdleTimerIfMonitoring(att)
+	r.flushPendingSteeringOnFirstUpdate(att)
 
 	u := note.Update
 	switch {
+	case u.UserMessageChunk != nil:
+		// Suppress echoed steering/hook user_message_chunk frames so injected user text
+		// does not render twice alongside Orbit's canonical attempt.input_injected event.
+		return nil
+
 	case u.AgentMessageChunk != nil:
 		att.mu.Lock()
 		att.receivedOutputFrame = true

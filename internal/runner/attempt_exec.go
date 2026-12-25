@@ -48,6 +48,7 @@ func (r *Runner) HandleDispatch(dispatch protocol.AttemptDispatchFrame) {
 		pendingApprovals:       map[string]*pendingApprovalHandle{},
 		boardDelivered:         map[string]bool{},
 		boardQueuedIDs:         map[string]bool{},
+		steeringSeen:           map[string]bool{},
 		swarmIdleTimeout:       swarmTimeout,
 		receivedAtMs:           recvNow.UnixMilli(),
 		leaseExpiresAtServerMs: dispatch.LeaseExpiresAt,
@@ -79,6 +80,9 @@ func (att *attemptContext) finishPromptLocked(err error) {
 	att.promptErr = err
 	att.inFlightPrompts--
 	att.promptReturned = att.inFlightPrompts == 0
+	if att.promptReturned {
+		att.steeringQueue = nil
+	}
 	close(att.promptDoneCh)
 }
 
@@ -534,6 +538,8 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	att.lastStopReason = promptResp.StopReason
 	att.mu.Unlock()
 
+	r.waitInFlightSteering(att)
+
 	if stopping {
 		return
 	}
@@ -972,6 +978,7 @@ func (r *Runner) stopAndFinalizeAttempt(att *attemptContext, state protocol.Atte
 	pinnedDrv := att.driver
 	cancelFn := att.cancelFn
 	att.cancelRequested = true
+	att.steeringQueue = nil
 	promptSent := att.promptSent
 	hasInFlight := promptSent && (att.inFlightPrompts > 0 || !att.promptReturned)
 	promptDone := att.promptDoneCh
@@ -1226,6 +1233,7 @@ func (r *Runner) waitPendingDeliveryOrSettleLeaseLoss(ctx context.Context, att *
 }
 
 func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.AttemptState, payload map[string]any) error {
+	r.waitInFlightSteering(att)
 	att.mu.Lock()
 	if att.finalized {
 		att.mu.Unlock()

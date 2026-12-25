@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -12,6 +13,339 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
+
+const (
+	maxInlineBusInjectRunes   = 600
+	maxPointerBusPreviewRunes = 80
+)
+
+// FormatBusInTurnInjection formats a cross-session bus direct message for lossless in-turn injection.
+// Short messages without an explicit Claim Check payload are injected inline (and marked read on
+// confirmation); long or heavy-payload messages inject a compact <=80-rune summary pointer plus
+// bus_read(msg_id="...") so large background reports do not scatter coding focus.
+func FormatBusInTurnInjection(senderLabel, msgID, body string, hasExplicitClaimCheck bool) (text string, ackMode string) {
+	label := strings.TrimSpace(senderLabel)
+	if label == "" {
+		label = "bus"
+	}
+	trimmed := strings.TrimSpace(body)
+	if !hasExplicitClaimCheck && len([]rune(trimmed)) <= maxInlineBusInjectRunes {
+		return fmt.Sprintf("[来自 %s 的实时消息]: %s", label, trimmed), "ack"
+	}
+	preview := truncateBusPreview(trimmed, maxPointerBusPreviewRunes)
+	return fmt.Sprintf("[来自 %s 的实时消息]: %s — 需要详情时请调用 bus_read(msg_id=%q)", label, preview, strings.TrimSpace(msgID)), "suppress_wake"
+}
+
+func formatCompactBusSenderLabel(fromMailboxID string, callerTask *protocol.TaskSummary, rawMeta json.RawMessage) string {
+	if callerTask != nil {
+		title := strings.TrimSpace(callerTask.Title)
+		if title != "" && title != callerTask.TaskID {
+			return fmt.Sprintf("%s (%s)", truncateBusPreview(title, 40), callerTask.TaskID)
+		}
+		if callerTask.TaskID != "" {
+			return callerTask.TaskID
+		}
+	}
+	if env, ok := parseBusMessageEnvelope(rawMeta); ok {
+		title := strings.TrimSpace(env.SenderTitle)
+		tid := strings.TrimSpace(env.SenderTaskID)
+		if title != "" && tid != "" && title != tid {
+			return fmt.Sprintf("%s (%s)", truncateBusPreview(title, 40), tid)
+		}
+		if title != "" {
+			return truncateBusPreview(title, 40)
+		}
+		if tid != "" {
+			return tid
+		}
+	}
+	base := strings.TrimSpace(fromMailboxID)
+	base = strings.TrimPrefix(base, "task:")
+	if base == "" {
+		return "bus"
+	}
+	return base
+}
+
+func hasExplicitClaimCheckMeta(rawMeta json.RawMessage) bool {
+	if len(rawMeta) == 0 {
+		return false
+	}
+	var doc struct {
+		ExplicitClaimCheck bool           `json:"explicit_claim_check"`
+		ClaimCheck         map[string]any `json:"claim_check"`
+	}
+	if json.Unmarshal(rawMeta, &doc) != nil {
+		return false
+	}
+	if doc.ExplicitClaimCheck {
+		return true
+	}
+	for k := range doc.ClaimCheck {
+		if k != "attempt_ref" && k != "delivery_id" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) pushHumanPendingInputInject(_ context.Context, att *store.AttemptRecord, pi protocol.PendingInput) bool {
+	if att == nil || att.Adapter == protocol.AdapterAgy || strings.TrimSpace(att.MachineID) == "" || strings.TrimSpace(att.AttemptID) == "" {
+		return false
+	}
+	if !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.TriggerKind.IsInternalRollover() {
+		return false
+	}
+	if !s.runners.HasCapability(att.MachineID, protocol.RunnerCapInjectV1) {
+		return false
+	}
+	err := s.runners.InjectAttempt(att.MachineID, protocol.AttemptInjectFrame{
+		Type:       protocol.RunnerMsgAttemptInject,
+		InjectID:   pi.InputID,
+		AttemptID:  att.AttemptID,
+		LeaseToken: att.LeaseToken,
+		Source:     "human",
+		InputID:    pi.InputID,
+		Body:       pi.Body,
+		BodySHA256: store.InputBodyHash(pi.Body),
+		CreatedAt:  pi.CreatedAt,
+	})
+	return err == nil
+}
+
+func (s *Server) maybeInjectBusMessageToRunningTask(
+	ctx context.Context,
+	targetTaskID string,
+	msg busDirectMessage,
+	senderLabel string,
+	explicitClaimCheck bool,
+	autoHopCount int,
+	traceID string,
+	noWake bool,
+) bool {
+	targetTaskID = strings.TrimSpace(targetTaskID)
+	if targetTaskID == "" || noWake || strings.TrimSpace(msg.MsgID) == "" || strings.TrimSpace(msg.Body) == "" {
+		return false
+	}
+	// Preserve existing child_receipt / child_barrier_receipt anti-spam coalescing & human pending_input isolation.
+	if isOrdinaryChildReceiptBusMeta(msg.Meta) || isLegacyChildReceiptIdempKey(msg.IdempotencyKey) {
+		return false
+	}
+	if extractPendingInputIDFromMeta(msg.Meta) != "" || isNoWakeMetaRaw(msg.Meta) {
+		return false
+	}
+	task, err := s.store.GetTask(ctx, targetTaskID)
+	if err != nil || task.ArchivedAt != nil || strings.TrimSpace(task.ActiveAttemptID) == "" {
+		return false
+	}
+	att, err := s.store.GetAttemptRecord(ctx, task.ActiveAttemptID)
+	if err != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.TriggerKind.IsInternalRollover() || strings.TrimSpace(att.MachineID) == "" {
+		return false
+	}
+	// AGY drains directly from Hub SQLite + busd on PreInvocation/Stop hooks; never push into a Runner mirror queue.
+	if att.Adapter == protocol.AdapterAgy || !s.runners.HasCapability(att.MachineID, protocol.RunnerCapInjectV1) {
+		return false
+	}
+	if modes, mErr := s.store.FindBusInjectedMsgAckModes(ctx, targetTaskID, []string{msg.MsgID}); mErr == nil && modes[msg.MsgID] != "" {
+		return false
+	}
+	text, ackMode := FormatBusInTurnInjection(senderLabel, msg.MsgID, msg.Body, explicitClaimCheck)
+	err = s.runners.InjectAttempt(att.MachineID, protocol.AttemptInjectFrame{
+		Type:            protocol.RunnerMsgAttemptInject,
+		InjectID:        "bus:" + msg.MsgID,
+		AttemptID:       att.AttemptID,
+		LeaseToken:      att.LeaseToken,
+		Source:          "bus",
+		BusMsgID:        msg.MsgID,
+		BusAckMode:      ackMode,
+		BusAutoHopCount: autoHopCount,
+		BusTraceID:      strings.TrimSpace(traceID),
+		Body:            text,
+		CreatedAt:       msg.CreatedAt,
+	})
+	return err == nil
+}
+
+func (s *Server) settleInjectedBusReceipts(ctx context.Context, taskID string, receipts []store.InjectedBusReceipt) {
+	if s.bus == nil || !s.bus.Enabled() || strings.TrimSpace(taskID) == "" || len(receipts) == 0 {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	unlockMailbox := s.bus.lockTaskMailbox(taskID)
+	defer unlockMailbox()
+	mb := taskMailboxID(taskID)
+	var toAck []string
+	var toSuppressWake []string
+	for _, r := range receipts {
+		id := strings.TrimSpace(r.MsgID)
+		if id == "" {
+			continue
+		}
+		if r.AckMode == "suppress_wake" {
+			toSuppressWake = append(toSuppressWake, id)
+		} else {
+			toAck = append(toAck, id)
+		}
+	}
+	if len(toAck) > 0 {
+		if _, err := s.bus.AckMessages(sCtx, mb, toAck, nil); err != nil {
+			log.Printf("hub bus: ack injected bus messages on %s failed: %v", taskID, err)
+		}
+	}
+	if len(toSuppressWake) > 0 {
+		if _, err := s.bus.SuppressMessagesWake(sCtx, mb, toSuppressWake); err != nil {
+			log.Printf("hub bus: suppress wake for pointer-injected bus messages on %s failed: %v", taskID, err)
+		}
+	}
+}
+
+type runnerInTurnDrainRequest struct {
+	TaskID     string `json:"taskId"`
+	AttemptID  string `json:"attemptId"`
+	LeaseToken string `json:"leaseToken"`
+}
+
+type runnerInTurnDrainItem struct {
+	Source string `json:"source"`
+	Body   string `json:"body"`
+}
+
+type runnerInTurnDrainResponse struct {
+	Items []runnerInTurnDrainItem `json:"items"`
+}
+
+// handleRunnerInTurnDrain performs a single-stage atomic drain of pending human mode="inject"
+// inputs (from Hub SQLite) and unread direct cross-session bus messages (from busd) for an
+// active AGY attempt, keeping Hub SQLite + busd as the single queue source of truth.
+func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request) {
+	runnerMachineID := strings.TrimSpace(r.Header.Get("X-Orbit-Machine-Id"))
+	var req runnerInTurnDrainRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	req.TaskID = strings.TrimSpace(req.TaskID)
+	req.AttemptID = strings.TrimSpace(req.AttemptID)
+	req.LeaseToken = strings.TrimSpace(req.LeaseToken)
+	if req.TaskID == "" || req.AttemptID == "" || req.LeaseToken == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "taskId, attemptId, and leaseToken are required")
+		return
+	}
+	att, err := s.store.GetAttemptRecord(r.Context(), req.AttemptID)
+	if err != nil {
+		writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", "attempt not found")
+		return
+	}
+	if att.TaskID != req.TaskID || att.MachineID != runnerMachineID || att.LeaseToken != req.LeaseToken {
+		writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", "attempt ownership or leaseToken mismatch")
+		return
+	}
+	if !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" || att.TriggerKind.IsInternalRollover() {
+		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
+		return
+	}
+	if !s.enterWrite() {
+		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
+		return
+	}
+	defer s.writeGate.RUnlock()
+
+	if s.bus != nil && s.bus.Enabled() {
+		unlockMailbox := s.bus.lockTaskMailbox(req.TaskID)
+		defer unlockMailbox()
+	}
+
+	items := make([]runnerInTurnDrainItem, 0, 8)
+
+	// 1. Atomically pop eligible human mode='inject' inputs from Hub SQLite.
+	humanDrained, humanEvents, err := s.store.DrainInTurnHumanInputs(r.Context(), req.TaskID, req.AttemptID, "agy_hook")
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_IN_TURN_DRAIN", err.Error())
+		return
+	}
+	if len(humanEvents) > 0 {
+		s.broker.Broadcast(humanEvents...)
+	}
+	for _, h := range humanDrained {
+		items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.Body})
+		s.ackPendingInputMirrorAsync(req.TaskID, h.InputID)
+	}
+
+	// 2. Drain unread direct cross-session bus messages from busd, record durably, and settle ack/suppress_wake.
+	if s.bus != nil && s.bus.Enabled() {
+		mb := taskMailboxID(req.TaskID)
+		peek, pErr := s.bus.PeekUnreadMessages(r.Context(), mb, 20)
+		if pErr == nil && len(peek.Messages) > 0 {
+			candidateIDs := make([]string, 0, len(peek.Messages))
+			for _, m := range peek.Messages {
+				if extractPendingInputIDFromMeta(m.Meta) == "" {
+					candidateIDs = append(candidateIDs, m.MsgID)
+				}
+			}
+			deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.TaskID, candidateIDs)
+			injectedAckModes, _ := s.store.FindBusInjectedMsgAckModes(r.Context(), req.TaskID, candidateIDs)
+
+			var (
+				busRecords     []store.InTurnBusInjectionRecord
+				busItems       []runnerInTurnDrainItem
+				toAck          []string
+				toSuppressWake []string
+			)
+			for _, m := range peek.Messages {
+				if extractPendingInputIDFromMeta(m.Meta) != "" || isNoWakeMetaRaw(m.Meta) {
+					continue
+				}
+				if isOrdinaryChildReceiptBusMeta(m.Meta) || isLegacyChildReceiptIdempKey(m.IdempotencyKey) {
+					continue
+				}
+				if deliveredByWake[m.MsgID] || injectedAckModes[m.MsgID] != "" {
+					continue
+				}
+				if strings.TrimSpace(m.Body) == "" {
+					continue
+				}
+				senderLabel := formatCompactBusSenderLabel(m.FromMailboxID, nil, m.Meta)
+				text, ackMode := FormatBusInTurnInjection(senderLabel, m.MsgID, m.Body, hasExplicitClaimCheckMeta(m.Meta))
+				var autoHop int
+				var traceID string
+				if env, ok := parseBusMessageEnvelope(m.Meta); ok {
+					autoHop = env.AutoHopCount
+					traceID = strings.TrimSpace(env.TraceID)
+				}
+				busRecords = append(busRecords, store.InTurnBusInjectionRecord{
+					MsgID:        m.MsgID,
+					AckMode:      ackMode,
+					AutoHopCount: autoHop,
+					TraceID:      traceID,
+				})
+				busItems = append(busItems, runnerInTurnDrainItem{Source: "bus", Body: text})
+				if ackMode == "suppress_wake" {
+					toSuppressWake = append(toSuppressWake, m.MsgID)
+				} else {
+					toAck = append(toAck, m.MsgID)
+				}
+			}
+			if len(busRecords) > 0 {
+				busEvents, rErr := s.store.RecordInTurnBusInjections(r.Context(), req.TaskID, req.AttemptID, "agy_hook", busRecords)
+				if rErr == nil {
+					if len(busEvents) > 0 {
+						s.broker.Broadcast(busEvents...)
+					}
+					items = append(items, busItems...)
+					if len(toAck) > 0 {
+						_, _ = s.bus.AckMessages(r.Context(), mb, toAck, nil)
+					}
+					if len(toSuppressWake) > 0 {
+						_, _ = s.bus.SuppressMessagesWake(r.Context(), mb, toSuppressWake)
+					}
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: items})
+}
 
 func humanFollowup(m busDirectMessage) bool {
 	return m.Priority == "urgent" && m.FromMailboxID == "user" && strings.HasPrefix(m.IdempotencyKey, "pending_input:")
@@ -82,6 +416,7 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	deliveredByWake, _ := s.store.FindBusWakeDeliveredMsgIDs(r.Context(), req.CallerTaskID, candidateIDs)
+	injectedAckModes, _ := s.store.FindBusInjectedMsgAckModes(r.Context(), req.CallerTaskID, candidateIDs)
 
 	filtered := make([]busDirectMessage, 0, len(resp.Messages))
 	maxReadHop := 0
@@ -92,10 +427,12 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	for _, msg := range resp.Messages {
 		pendingID := extractPendingInputIDFromMeta(msg.Meta)
 		if pendingID == "" {
-			if deliveredByWake[msg.MsgID] {
-				// Message was already delivered via WakeClaimLoop receipt (AckWakeSubset may have
-				// failed transiently). Drop from default unread reads; still allow explicit
-				// include_read or msg_id Claim Check lookups without re-raising auto_hop_count.
+			if deliveredByWake[msg.MsgID] || injectedAckModes[msg.MsgID] == "ack" {
+				// Message was already delivered via WakeClaimLoop receipt or confirmed inline injection.
+				// Drop from default unread reads while still allowing explicit include_read / msg_id lookups.
+				if injectedAckModes[msg.MsgID] == "ack" && msg.State == "unread" {
+					staleIDs = append(staleIDs, msg.MsgID)
+				}
 				if !req.IncludeRead && reqMsgID == "" {
 					continue
 				}

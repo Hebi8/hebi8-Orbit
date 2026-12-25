@@ -717,7 +717,9 @@ On a live connection, timelines, Hebi8 main and active project lists remain fres
 | Hub → Runner | `runner.config` / `runner.rpc` | 热下发每机 Agent 覆盖配置或按需触发 `probe \| test_agent \| install_bridge \| list_dirs \| check_repo`（详见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)）。 |
 | Runner → Hub | `runner.heartbeat` | 每 10s 发送 `{ machineId, runnerInstanceId, heartbeatSeq?, liveAttemptLeaseTokens[], resources, workerRssMb, outboxPending?, busSpoolPending? }`。迟到心跳和重连握手共用下述恢复条件。 |
 | Hub → Runner | `hub.heartbeat_ack` | 对宣告 `lease.v2` 的 Runner 回传 `heartbeatSeq`、`serverTime`、`leaseTtlMs`、`renewedUntilByAttempt` 和 `expiredAttemptIds`。已开工的尝试收到明确过期通知才按失租处理。 |
-| Runner → Hub | `attempt.outbox_batch` | **每 Attempt 唯一有序通道**（统一承载事件、状态变更、审批请求、审批回执、交付发布、消息板帧）：`{ attemptId, leaseToken, items: [{ outboxSeq, eventId, frameType, payload, ts }] }`。 |
+| Runner → Hub | `attempt.outbox_batch` | **每 Attempt 唯一有序通道**（统一承载事件、状态变更、审批请求、审批回执、交付发布、消息板帧与 `input_injected` 确认帧）：`{ attemptId, leaseToken, items: [{ outboxSeq, eventId, frameType, payload, ts }] }`。 |
+| Hub → Runner | `attempt.inject` | 向宣告 `inject.v1` 且支持 `_session/steering` 的非 AGY Runner 推送运行期无损直注负载（`source: "human" \| "bus"`）；AGY 不经此通道镜像队列，而是通过 `POST /api/runner/in-turn/drain` 直接对 Hub SQLite 与 `busd` 执行单阶段原子 Drain。 |
+| Runner → Hub | `runner.session_title` | 仅转发 ACP `session_info_update.title` 原生标题事件；Hub 在 `title_source` 非人工重命名时落库并广播 `task.renamed`。 |
 | Hub → Runner | `hub.outbox_ack` | `{ attemptId, ackedOutboxSeq, acceptedMode: 'active' \| 'late_history' }`。Hub 严格按连续序号推进，确认后 Runner 才裁剪本地 Outbox。 |
 
 #### 统一有序 Outbox 连续水位与迟到回报仲裁
