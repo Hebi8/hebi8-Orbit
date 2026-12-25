@@ -194,13 +194,15 @@ func scanBoardMessage(scanner interface{ Scan(...any) error }) (protocol.BoardMe
 	var m protocol.BoardMessage
 	var target, extKey sql.NullString
 	var status string
+	var pinnedInt int
 	if err := scanner.Scan(
 		&m.Seq, &m.MessageID, &m.TaskID, &m.ProjectID,
-		&m.AuthorName, &target, &m.Body, &status, &extKey, &m.CreatedAt,
+		&m.AuthorName, &target, &m.Body, &status, &extKey, &pinnedInt, &m.CreatedAt,
 	); err != nil {
 		return m, err
 	}
 	m.Status = protocol.BoardMessageStatus(status)
+	m.Pinned = pinnedInt != 0
 	if target.Valid {
 		m.TargetMention = target.String
 	}
@@ -260,12 +262,13 @@ func insertBoardMessageTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	taskID, projectID, authorName, targetMention, body, externalKey string,
+	pinned bool,
 	now int64,
 ) (protocol.BoardMessage, *protocol.EventRecord, error) {
 	var out protocol.BoardMessage
 	if externalKey != "" {
 		row := tx.QueryRowContext(ctx, `
-			SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, created_at
+			SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, pinned, created_at
 			FROM board_messages WHERE task_id = ? AND external_key = ?
 		`, taskID, externalKey)
 		if existing, err := scanBoardMessage(row); err == nil {
@@ -281,11 +284,15 @@ func insertBoardMessageTx(
 	if externalKey != "" {
 		extVal = externalKey
 	}
+	pinnedInt := 0
+	if pinned {
+		pinnedInt = 1
+	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO board_messages (
-			message_id, task_id, project_id, author_name, target_mention, body, status, external_key, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'posted', ?, ?)
-	`, msgID, taskID, projectID, authorName, targetVal, body, extVal, now)
+			message_id, task_id, project_id, author_name, target_mention, body, status, external_key, pinned, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'posted', ?, ?, ?)
+	`, msgID, taskID, projectID, authorName, targetVal, body, extVal, pinnedInt, now)
 	if err != nil {
 		return out, nil, fmt.Errorf("insert board_message: %w", err)
 	}
@@ -304,12 +311,23 @@ func insertBoardMessageTx(
 		Body:          body,
 		Status:        protocol.BoardMessagePosted,
 		ExternalKey:   externalKey,
+		Pinned:        pinned,
 		CreatedAt:     now,
 	}
 
 	actorKind := protocol.ActorAgent
 	if authorName == "human" || authorName == "user" {
 		actorKind = protocol.ActorHuman
+	}
+	evPayload := map[string]any{
+		"seq":           seq,
+		"messageId":     msgID,
+		"authorName":    authorName,
+		"targetMention": targetMention,
+		"body":          body,
+	}
+	if pinned {
+		evPayload["pinned"] = true
 	}
 	ev, err := insertEventTx(ctx, tx, eventInsert{
 		StreamID:   "task:" + taskID,
@@ -319,14 +337,8 @@ func insertBoardMessageTx(
 		ActorID:    authorName,
 		Kind:       protocol.EventBoardMessagePosted,
 		Visibility: protocol.VisibilityTimeline,
-		Payload: map[string]any{
-			"seq":           seq,
-			"messageId":     msgID,
-			"authorName":    authorName,
-			"targetMention": targetMention,
-			"body":          body,
-		},
-		CreatedAt: now,
+		Payload:    evPayload,
+		CreatedAt:  now,
 	})
 	if err != nil {
 		return out, nil, err
@@ -595,7 +607,7 @@ func (s *Store) GetTaskBoardPage(ctx context.Context, taskID string, beforeSeq i
 		)
 		if beforeSeq > 0 {
 			msgRows, err = tx.QueryContext(ctx, `
-				SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, created_at
+				SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, pinned, created_at
 				FROM board_messages
 				WHERE task_id = ? AND seq < ?
 				ORDER BY seq DESC
@@ -603,7 +615,7 @@ func (s *Store) GetTaskBoardPage(ctx context.Context, taskID string, beforeSeq i
 			`, taskID, beforeSeq, limit+1)
 		} else {
 			msgRows, err = tx.QueryContext(ctx, `
-				SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, created_at
+				SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, pinned, created_at
 				FROM board_messages
 				WHERE task_id = ?
 				ORDER BY seq DESC
@@ -834,8 +846,52 @@ func listPendingNativeBoardMessagesTx(ctx context.Context, tx *sql.Tx, taskID, a
 	return out, rows.Err()
 }
 
+// ListPinnedBoardMessages returns pinned=1 board messages for taskID ordered chronologically (seq ASC),
+// keeping the newest limit messages when more exist.
+func (s *Store) ListPinnedBoardMessages(ctx context.Context, taskID string, limit int) ([]protocol.BoardMessage, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	if limit > 64 {
+		limit = 64
+	}
+	out := []protocol.BoardMessage{}
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT seq, message_id, task_id, project_id, author_name, target_mention, body, status, external_key, pinned, created_at
+			FROM board_messages
+			WHERE task_id = ? AND pinned = 1
+			ORDER BY seq DESC
+			LIMIT ?
+		`, taskID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			msg, err := scanBoardMessage(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, msg)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		return nil
+	})
+	return out, err
+}
+
 // PostBoardMessage inserts a human or agent message into a task's shared queue message board.
-func (s *Store) PostBoardMessage(ctx context.Context, taskID, authorName, targetMention, body, externalKey string) (protocol.BoardMessage, *protocol.EventRecord, error) {
+func (s *Store) PostBoardMessage(ctx context.Context, taskID, authorName, targetMention, body, externalKey string, pinned ...bool) (protocol.BoardMessage, *protocol.EventRecord, error) {
 	var msg protocol.BoardMessage
 	var emitted *protocol.EventRecord
 	now := time.Now().UnixMilli()
@@ -846,6 +902,7 @@ func (s *Store) PostBoardMessage(ctx context.Context, taskID, authorName, target
 	if authorName == "" {
 		authorName = "human"
 	}
+	isPinned := len(pinned) > 0 && pinned[0]
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		var projectID string
@@ -857,7 +914,7 @@ func (s *Store) PostBoardMessage(ctx context.Context, taskID, authorName, target
 		}
 		var err error
 		scopedExtKey := scopeBoardExternalKey(taskID, externalKey)
-		msg, emitted, err = insertBoardMessageTx(ctx, tx, taskID, projectID, authorName, strings.TrimSpace(targetMention), body, scopedExtKey, now)
+		msg, emitted, err = insertBoardMessageTx(ctx, tx, taskID, projectID, authorName, strings.TrimSpace(targetMention), body, scopedExtKey, isPinned, now)
 		if err != nil {
 			return err
 		}
@@ -977,6 +1034,7 @@ func (s *Store) PostRunnerDelegateBoardMessage(
 	body string,
 	targetMention string,
 	externalKey string,
+	pinned ...bool,
 ) (protocol.BoardMessage, *protocol.EventRecord, error) {
 	var msg protocol.BoardMessage
 	var emitted *protocol.EventRecord
@@ -986,6 +1044,7 @@ func (s *Store) PostRunnerDelegateBoardMessage(
 		return msg, nil, fmt.Errorf("%w: message body is required", ErrInvalidInput)
 	}
 	mention := strings.TrimPrefix(strings.TrimSpace(targetMention), "@")
+	isPinned := len(pinned) > 0 && pinned[0]
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if err := verifyRunnerParentControlTx(ctx, tx, guard); err != nil {
@@ -1005,7 +1064,7 @@ func (s *Store) PostRunnerDelegateBoardMessage(
 			}
 		}
 		scopedExtKey := scopeBoardExternalKey(boardTaskID, externalKey)
-		msg, emitted, err = insertBoardMessageTx(ctx, tx, boardTaskID, boardProjectID, authorName, mention, body, scopedExtKey, now)
+		msg, emitted, err = insertBoardMessageTx(ctx, tx, boardTaskID, boardProjectID, authorName, mention, body, scopedExtKey, isPinned, now)
 		return err
 	})
 	return msg, emitted, err

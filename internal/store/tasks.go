@@ -58,8 +58,9 @@ type CreateTaskParams struct {
 	InputProvenance      protocol.InputProvenanceKind
 	PAIdempotency        *PAActionIdempotencySpec
 	RunnerParentGuard    *RunnerParentControlGuard
-	BusWakeReceipt       *BusWakeReceipt
-	ReviewGateBind       *ReviewGateBindSpec
+	BusWakeReceipt        *BusWakeReceipt
+	ReviewGateBind        *ReviewGateBindSpec
+	ReviewGateArbiterBind *ReviewGateArbiterBindSpec
 }
 
 // CreateTaskResult returns created (or idempotently found) entities and events.
@@ -145,6 +146,25 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			}
 		}
 
+		if p.ReviewGateArbiterBind != nil {
+			var rgState, rgPendingStep, rgArbiterID string
+			if gErr := tx.QueryRowContext(ctx, `
+				SELECT state, pending_step, arbiter_task_id
+				FROM task_review_gates
+				WHERE worker_task_id = ?
+			`, strings.TrimSpace(p.ReviewGateArbiterBind.WorkerTaskID)).Scan(&rgState, &rgPendingStep, &rgArbiterID); gErr != nil {
+				if errors.Is(gErr, sql.ErrNoRows) {
+					res.ReviewGateAlreadyHandled = true
+					return nil
+				}
+				return gErr
+			}
+			if rgState != "arbitrating" || rgPendingStep != "spawn_arbiter" || strings.TrimSpace(rgArbiterID) != "" {
+				res.ReviewGateAlreadyHandled = true
+				return nil
+			}
+		}
+
 		if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
 			if delivered, wErr := hasBusWakeReceiptTx(ctx, tx, p.BusWakeReceipt.TicketID); wErr != nil {
 				return wErr
@@ -201,6 +221,15 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 						WHERE worker_task_id = ? AND state = 'in_review' AND current_round = ?
 					`, existingTaskID, now, strings.TrimSpace(p.ReviewGateBind.WorkerTaskID), p.ReviewGateBind.ExpectedRound); err != nil {
 						return fmt.Errorf("bind review gate reviewer on idempotency hit: %w", err)
+					}
+				}
+				if p.ReviewGateArbiterBind != nil {
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE task_review_gates
+						SET arbiter_task_id = ?, pending_step = '', updated_at = ?
+						WHERE worker_task_id = ? AND state = 'arbitrating'
+					`, existingTaskID, now, strings.TrimSpace(p.ReviewGateArbiterBind.WorkerTaskID)); err != nil {
+						return fmt.Errorf("bind review gate arbiter on idempotency hit: %w", err)
 					}
 				}
 				if p.BusWakeReceipt != nil && strings.TrimSpace(p.BusWakeReceipt.TicketID) != "" {
@@ -352,7 +381,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 					predGateState == "cancelled" {
 					return fmt.Errorf("%w: afterTaskId %s already ended without clean success", ErrInvalidInput, afterTaskID)
 				}
-				predGateLocked := predGateState == "active" || predGateState == "in_review" || predGateState == "revising"
+				predGateLocked := predGateState == "active" || predGateState == "in_review" || predGateState == "revising" || predGateState == "arbitrating"
 				predAlreadySucceeded := (!predActiveAtt.Valid || strings.TrimSpace(predActiveAtt.String) == "") &&
 					predLastAttState == string(protocol.AttemptSucceeded) &&
 					!predGateLocked
@@ -398,6 +427,9 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		var reviewGateAdapter protocol.Adapter
 		var reviewGateCfgJSON string
 		var reviewGateRubric string
+		var reviewGateAllowedJSON = "[]"
+		var reviewGateClosedJSON = "[]"
+		var reviewGateArbiterJSON = "{}"
 		var reviewGateMaxRounds int
 		if p.ReviewGate != nil {
 			reviewGateAdapter = p.ReviewGate.Adapter
@@ -415,6 +447,38 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				reviewGateMaxRounds = 3
 			}
 			reviewGateRubric = strings.TrimSpace(p.ReviewGate.Rubric)
+			allowedClean := dedupeStrings(p.ReviewGate.AllowedFiles)
+			if len(allowedClean) > 0 {
+				ab, err := json.Marshal(allowedClean)
+				if err != nil {
+					return err
+				}
+				reviewGateAllowedJSON = string(ab)
+			}
+			closedClean := dedupeStrings(p.ReviewGate.ClosedDecisions)
+			if len(closedClean) > 0 {
+				cb, err := json.Marshal(closedClean)
+				if err != nil {
+					return err
+				}
+				reviewGateClosedJSON = string(cb)
+			}
+			if p.ReviewGate.Arbiter != nil {
+				arb := protocol.ReviewArbiterSpec{
+					Disabled: p.ReviewGate.Arbiter.Disabled,
+					Adapter:  protocol.Adapter(strings.TrimSpace(string(p.ReviewGate.Arbiter.Adapter))),
+					Model:    strings.TrimSpace(p.ReviewGate.Arbiter.Model),
+					Effort:   strings.TrimSpace(p.ReviewGate.Arbiter.Effort),
+				}
+				if arb.Adapter != "" && (!arb.Adapter.IsValid() || arb.Adapter == protocol.AdapterSSHDeploy || arb.Adapter == protocol.AdapterManual) {
+					return fmt.Errorf("%w: invalid reviewGate arbiter adapter %q", ErrInvalidInput, arb.Adapter)
+				}
+				arbb, err := json.Marshal(arb)
+				if err != nil {
+					return err
+				}
+				reviewGateArbiterJSON = string(arbb)
+			}
 			rgCfg := map[string]string{}
 			if m := strings.TrimSpace(p.ReviewGate.Model); m != "" {
 				rgCfg["model"] = m
@@ -530,7 +594,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		if !initProvenance.IsValid() {
 			initProvenance = InferInputProvenance(
 				p.ActorKind, p.ActorID, p.TriggerKind, effectiveTriggerPayload,
-				p.RunnerParentGuard != nil, false, p.ReviewGateBind != nil, p.BusWakeReceipt != nil,
+				p.RunnerParentGuard != nil, false, p.ReviewGateBind != nil || p.ReviewGateArbiterBind != nil, p.BusWakeReceipt != nil,
 			)
 		}
 		initTier := ClassifyInitialContinuityTier(p.ProjectID, p.ParentTaskID, p.DelegatedByTaskID, p.ActorKind, initProvenance)
@@ -570,9 +634,12 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO task_review_gates (
 					worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json,
-					rubric, max_rounds, current_round, state, last_verdict_summary, updated_at
-				) VALUES (?, ?, '', ?, ?, ?, ?, 0, 'active', '', ?)
-			`, taskID, p.ParentTaskID, string(reviewGateAdapter), reviewGateCfgJSON, reviewGateRubric, reviewGateMaxRounds, now); err != nil {
+					rubric, allowed_files_json, closed_decisions_json, arbiter_config_json,
+					max_rounds, current_round, state, last_verdict_summary, updated_at
+				) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, 0, 'active', '', ?)
+			`, taskID, p.ParentTaskID, string(reviewGateAdapter), reviewGateCfgJSON, reviewGateRubric,
+				reviewGateAllowedJSON, reviewGateClosedJSON, reviewGateArbiterJSON,
+				reviewGateMaxRounds, now); err != nil {
 				return fmt.Errorf("insert task_review_gates: %w", err)
 			}
 		}
@@ -611,7 +678,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 
 		// Implicitly enroll human-created non-_pa top-level sessions (and direct human REST child sessions)
 		// into Hebi8's participated inbox; pure agent-spawned background children stay excluded.
-		if p.ProjectID != protocol.PAProjectID && p.RunnerParentGuard == nil && p.ReviewGateBind == nil && isHumanCreatedBy(p.CreatedBy) {
+		if p.ProjectID != protocol.PAProjectID && p.RunnerParentGuard == nil && p.ReviewGateBind == nil && p.ReviewGateArbiterBind == nil && isHumanCreatedBy(p.CreatedBy) {
 			isTopHuman := p.ParentTaskID == "" && (p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
 			isDirectHumanChild := p.ParentTaskID != "" && p.ActorKind == protocol.ActorHuman
 			if isTopHuman || isDirectHumanChild {
@@ -694,6 +761,15 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				WHERE worker_task_id = ? AND state = 'in_review' AND current_round = ?
 			`, taskID, now, strings.TrimSpace(p.ReviewGateBind.WorkerTaskID), p.ReviewGateBind.ExpectedRound); err != nil {
 				return fmt.Errorf("bind review gate reviewer: %w", err)
+			}
+		}
+		if p.ReviewGateArbiterBind != nil {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE task_review_gates
+				SET arbiter_task_id = ?, pending_step = '', updated_at = ?
+				WHERE worker_task_id = ? AND state = 'arbitrating' AND pending_step = 'spawn_arbiter'
+			`, taskID, now, strings.TrimSpace(p.ReviewGateArbiterBind.WorkerTaskID)); err != nil {
+				return fmt.Errorf("bind review gate arbiter: %w", err)
 			}
 		}
 

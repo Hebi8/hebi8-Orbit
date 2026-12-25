@@ -78,6 +78,7 @@ type localDelegateBoardPostInput struct {
 	BoardTaskID   string `json:"boardTaskId,omitempty"`
 	Body          string `json:"body"`
 	TargetMention string `json:"targetMention,omitempty"`
+	Pinned        bool   `json:"pinned,omitempty"`
 }
 
 type hubDelegateSpawnPayload struct {
@@ -133,6 +134,7 @@ type hubDelegateBoardPostPayload struct {
 	BoardTaskID     string `json:"boardTaskId,omitempty"`
 	Body            string `json:"body"`
 	TargetMention   string `json:"targetMention,omitempty"`
+	Pinned          bool   `json:"pinned,omitempty"`
 }
 
 type localDelegateBusSayInput struct {
@@ -546,6 +548,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			BoardTaskID:     strings.TrimSpace(in.BoardTaskID),
 			Body:            in.Body,
 			TargetMention:   in.TargetMention,
+			Pinned:          in.Pinned,
 		}
 	case "bus-say":
 		var in localDelegateBusSayInput

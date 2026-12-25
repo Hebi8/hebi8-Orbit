@@ -73,13 +73,13 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Build parser","title":"Parser","role":"backend","project_id":"demo-app","adapter":"codex","model":"gpt-x","use_worktree":true,"notify_parent":true,"settle_policy":"barrier","barrier_group":"grp-1","after_task_id":"tsk_prev","review_gate":{"adapter":"claude","model":"opus","effort":"high","rubric":"Strict tests","max_rounds":2}}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"orbit_spawn_child","arguments":{"goal":"Build parser","title":"Parser","role":"backend","project_id":"demo-app","adapter":"codex","model":"gpt-x","use_worktree":true,"notify_parent":true,"settle_policy":"barrier","barrier_group":"grp-1","after_task_id":"tsk_prev","review_gate":{"adapter":"claude","model":"opus","effort":"high","rubric":"Strict tests","max_rounds":2,"allowed_files":["internal/hub/**","cmd/h8o/child.go"],"closed_decisions":["Zero new SQLite tables"],"arbiter":{"adapter":"agy","model":"carbon","effort":"high"}}}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"orbit_list_children","arguments":{"include_targets":true}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","message":"Add tests","mode":"steer"}}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"orbit_read_child","arguments":{"child_task_id":"tsk_c1","limit":5}}}`,
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"orbit_cancel_child","arguments":{"child_task_id":"tsk_c1","reason":"done"}}}`,
 		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"orbit_board_read","arguments":{"limit":25,"before_seq":100}}}`,
-		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"orbit_board_post","arguments":{"body":"API contract ready","target_mention":"@parent"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"orbit_board_post","arguments":{"body":"API contract ready","target_mention":"@parent","pinned":true}}}`,
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Progress update","priority":"urgent","idempotency_key":"k1"}}}`,
 		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":15,"include_read":true,"msg_id":"msg_claim_42"}}}`,
 		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"webhook:ci","limit":10,"peek":true}}}`,
@@ -166,6 +166,13 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if rg == nil || rg["adapter"] != "claude" || rg["model"] != "opus" || rg["rubric"] != "Strict tests" || rg["maxRounds"] != float64(2) {
 		t.Fatalf("unexpected reviewGate mapping: %+v", seenCalls["spawn"]["reviewGate"])
 	}
+	rgAllowed, _ := rg["allowedFiles"].([]any)
+	rgClosed, _ := rg["closedDecisions"].([]any)
+	rgArb, _ := rg["arbiter"].(map[string]any)
+	if len(rgAllowed) != 2 || rgAllowed[0] != "internal/hub/**" || len(rgClosed) != 1 || rgClosed[0] != "Zero new SQLite tables" ||
+		rgArb == nil || rgArb["adapter"] != "agy" || rgArb["model"] != "carbon" || rgArb["effort"] != "high" {
+		t.Fatalf("unexpected reviewGate contract/arbiter mapping: %+v", rg)
+	}
 	if seenCalls["list"]["includeTargets"] != true {
 		t.Fatalf("unexpected list call payload: %+v", seenCalls["list"])
 	}
@@ -181,7 +188,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if seenCalls["board-read"]["limit"] != float64(25) || seenCalls["board-read"]["beforeSeq"] != float64(100) {
 		t.Fatalf("unexpected board-read call payload: %+v", seenCalls["board-read"])
 	}
-	if seenCalls["board-post"]["body"] != "API contract ready" || seenCalls["board-post"]["targetMention"] != "@parent" {
+	if seenCalls["board-post"]["body"] != "API contract ready" || seenCalls["board-post"]["targetMention"] != "@parent" || seenCalls["board-post"]["pinned"] != true {
 		t.Fatalf("unexpected board-post call payload: %+v", seenCalls["board-post"])
 	}
 	if seenCalls["bus-say"]["to"] != "user" || seenCalls["bus-say"]["body"] != "Progress update" || seenCalls["bus-say"]["priority"] != "urgent" {

@@ -156,11 +156,11 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 		rgRows, err := tx.QueryContext(ctx, `
 			SELECT worker_task_id, reviewer_task_id, state, current_round, max_rounds
 			FROM task_review_gates
-			WHERE (worker_task_id = ? OR parent_task_id = ? OR reviewer_task_id = ?)
-			  AND state IN ('active', 'in_review', 'revising', 'escalated')
+			WHERE (worker_task_id = ? OR parent_task_id = ? OR reviewer_task_id = ? OR arbiter_task_id = ?)
+			  AND state IN ('active', 'in_review', 'revising', 'arbitrating', 'escalated')
 			ORDER BY updated_at DESC
 			LIMIT 6
-		`, taskID, taskID, taskID)
+		`, taskID, taskID, taskID, taskID)
 		if err == nil {
 			for rgRows.Next() {
 				var rg WorkingSetReviewGate
@@ -443,6 +443,25 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 		return nil
 	})
 	return snap, err
+}
+
+// GetTaskDeltaFloorAttemptNo returns tasks.delta_floor_attempt_no for taskID (0 if unset).
+func (s *Store) GetTaskDeltaFloorAttemptNo(ctx context.Context, taskID string) (int, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return 0, nil
+	}
+	var floor int
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(delta_floor_attempt_no, 0) FROM tasks WHERE task_id = ?`, taskID).Scan(&floor); err != nil {
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
+	return floor, err
 }
 
 // CollectHebi8WindowMetadata collects lightweight deterministic metadata (linked tasks/deliveries,

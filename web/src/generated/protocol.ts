@@ -754,6 +754,12 @@ export interface ChildResultMeta {
   reviewGateState?: string;
   reviewerTaskId?: string;
   reviewRound?: number;
+  arbiterTaskId?: string;
+  arbiterRuling?: string;
+  arbiterVerdictSummary?: string;
+  disputeSummary?: string;
+  boundaryViolations?: string[];
+  deliveryAnatomy?: string;
 }
 
 export interface ParentTaskRef {
@@ -1067,6 +1073,7 @@ export interface BoardMessage {
   body: string;
   status: BoardMessageStatus;
   externalKey?: string;
+  pinned?: boolean;
   createdAt: number;
 }
 
@@ -1330,12 +1337,22 @@ export interface CreateTaskSourceInput {
   uriOrRef: string;
 }
 
+export interface ReviewArbiterSpec {
+  disabled?: boolean;
+  adapter?: Adapter;
+  model?: string;
+  effort?: string;
+}
+
 export interface ReviewGateSpec {
   adapter?: Adapter;
   model?: string;
   effort?: string;
   rubric?: string;
   maxRounds?: number;
+  allowedFiles?: string[];
+  closedDecisions?: string[];
+  arbiter?: ReviewArbiterSpec | null;
 }
 
 export interface CreateTaskRequest {
@@ -1531,6 +1548,7 @@ export interface PostBoardMessageRequest {
   authorName?: string;
   targetMention?: string;
   body: string;
+  pinned?: boolean;
 }
 
 export interface DecideApprovalRequest {
@@ -2315,6 +2333,12 @@ export interface BusReviewGateView {
   maxRounds: number;
   state: string;
   lastVerdictSummary?: string;
+  arbiterTaskId?: string;
+  arbiterRuling?: string;
+  arbiterVerdictSummary?: string;
+  disputeSummary?: string;
+  boundaryViolations?: string[];
+  deliveryAnatomy?: string;
   updatedAt: number;
 }
 

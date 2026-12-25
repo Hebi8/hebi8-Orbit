@@ -116,8 +116,14 @@ func TestLegacyCollaborationTablesGainDeliveryAndRevisionTracking(t *testing.T) 
 	if err != nil || !found || rg.State != "active" || rg.ReviseInputID != "" || rg.ReviseAttemptID != "" {
 		t.Fatalf("expected upgraded review gate preserved, got %+v found=%v err=%v", rg, found, err)
 	}
+	if _, err := st2.WriteDB().ExecContext(ctx, `UPDATE task_review_gates SET state = 'arbitrating' WHERE worker_task_id = 'tsk_w_leg'`); err != nil {
+		t.Fatalf("expected upgraded task_review_gates CHECK constraint to allow 'arbitrating': %v", err)
+	}
 	if _, err := st2.WriteDB().ExecContext(ctx, `UPDATE task_review_gates SET state = 'cancelled' WHERE worker_task_id = 'tsk_w_leg'`); err != nil {
 		t.Fatalf("expected upgraded task_review_gates CHECK constraint to allow 'cancelled': %v", err)
+	}
+	if _, err := st2.ListPinnedBoardMessages(ctx, "tsk_p_leg", 8); err != nil {
+		t.Fatalf("expected upgraded board_messages.pinned column queryable: %v", err)
 	}
 	var hptCount int
 	if err := st2.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM human_participated_tasks`).Scan(&hptCount); err != nil {

@@ -16,6 +16,19 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
+type repeatableLiteralFlag []string
+
+func (f *repeatableLiteralFlag) String() string {
+	return strings.Join(*f, "; ")
+}
+
+func (f *repeatableLiteralFlag) Set(val string) error {
+	if t := strings.TrimSpace(val); t != "" {
+		*f = append(*f, t)
+	}
+	return nil
+}
+
 func useDelegateSocket(_ string) (sockPath, delegateToken string, ok bool) {
 	sockPath = strings.TrimSpace(os.Getenv("ORBIT_RUNNER_SOCK"))
 	delegateToken = strings.TrimSpace(os.Getenv("ORBIT_DELEGATE_TOKEN"))
@@ -44,13 +57,13 @@ func runChild(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return runChildBoard(ctx, args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		fmt.Fprintln(stdout, `Usage:
-  h8o child spawn --goal "..." [--title "..."] [--role "..."] [--project <id>] [--machine <id>] [--adapter agy|claude|codex] [--model <m>] [--effort <lvl>] [--mode <mode>] [--worktree[=true|false]] [--parent <taskId>] [--no-notify] [--json]
+  h8o child spawn --goal "..." [--title "..."] [--role "..."] [--project <id>] [--machine <id>] [--adapter agy|claude|codex] [--model <m>] [--effort <lvl>] [--mode <mode>] [--worktree[=true|false]] [--parent <taskId>] [--no-notify] [--review-adapter <a|c|x>] [--review-allow <glob>] [--review-closed "..."] [--arbiter-adapter <a|c|x>] [--no-arbiter] [--json]
   h8o child ls [--parent <taskId>] [--archived] [--targets] [--json]
   h8o child show <childTaskId> [--limit 10] [--json]
   h8o child send <childTaskId> --message "..." [--steer] [--mode queue|steer] [--json]
   h8o child cancel <childTaskId> [--reason "..."] [--json]
   h8o child board [read] [--parent <taskId>] [--limit 50] [--before-seq N] [--json]
-  h8o child board post --body "..." [--target "@..."] [--parent <taskId>] [--json]`)
+  h8o child board post --body "..." [--target "@..."] [--pinned] [--parent <taskId>] [--json]`)
 		return nil
 	default:
 		return fmt.Errorf("unknown child subcommand %q (try: spawn, ls, show, send, cancel, board)", args[0])
@@ -81,14 +94,22 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		reviewEffort   = fs.String("review-effort", "", "review_gate Reviewer effort level")
 		reviewRubric   = fs.String("review-rubric", "", "review_gate explicit review rubric")
 		reviewMaxRound = fs.Int("review-max-rounds", 0, "review_gate max revision rounds (default 2, max 3)")
+		arbiterAdapter = fs.String("arbiter-adapter", "", "review_gate 1-shot Arbiter adapter (agy|claude|codex)")
+		arbiterModel   = fs.String("arbiter-model", "", "review_gate 1-shot Arbiter model")
+		arbiterEffort  = fs.String("arbiter-effort", "", "review_gate 1-shot Arbiter effort level")
+		noArbiter      = fs.Bool("no-arbiter", false, "disable 1-shot 3rd-party Arbiter on review_gate")
 		hubURLFlag     = fs.String("hub", "", "h8o-hub base URL")
-		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token / client token")
-		configDir  = fs.String("config-dir", "", "orbit config directory")
-		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
-		jsonOut    = fs.Bool("json", false, "output JSON")
-		worktree   optionalBoolFlag
+		tokenFlag      = fs.String("token", "", "optional X-Orbit-Dev-Token / client token")
+		configDir      = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg     = fs.String("data-dir", "", "orbit data directory")
+		jsonOut        = fs.Bool("json", false, "output JSON")
+		worktree       optionalBoolFlag
+		reviewAllow    repeatableStringFlag
+		reviewClosed   repeatableLiteralFlag
 	)
 	fs.Var(&worktree, "worktree", "override Git worktree isolation (true|false)")
+	fs.Var(&reviewAllow, "review-allow", "allowed file paths or globs for review_gate (repeatable, comma-separated)")
+	fs.Var(&reviewClosed, "review-closed", "immutable closed decision / non-goal for review_gate (repeatable)")
 	if err := parseFlagsPermuted(fs, args); err != nil {
 		return err
 	}
@@ -125,15 +146,29 @@ func runChildSpawn(ctx context.Context, args []string, stdout, stderr io.Writer)
 		notifyPtr = &f
 	}
 
+	var arbiterSpec *protocol.ReviewArbiterSpec
+	if *noArbiter || strings.TrimSpace(*arbiterAdapter) != "" || strings.TrimSpace(*arbiterModel) != "" || strings.TrimSpace(*arbiterEffort) != "" {
+		arbiterSpec = &protocol.ReviewArbiterSpec{
+			Disabled: *noArbiter,
+			Adapter:  protocol.Adapter(strings.TrimSpace(*arbiterAdapter)),
+			Model:    strings.TrimSpace(*arbiterModel),
+			Effort:   strings.TrimSpace(*arbiterEffort),
+		}
+	}
+
 	var reviewGate *protocol.ReviewGateSpec
 	if strings.TrimSpace(*reviewAdapter) != "" || strings.TrimSpace(*reviewModel) != "" ||
-		strings.TrimSpace(*reviewEffort) != "" || strings.TrimSpace(*reviewRubric) != "" || *reviewMaxRound > 0 {
+		strings.TrimSpace(*reviewEffort) != "" || strings.TrimSpace(*reviewRubric) != "" || *reviewMaxRound > 0 ||
+		len(reviewAllow) > 0 || len(reviewClosed) > 0 || arbiterSpec != nil {
 		reviewGate = &protocol.ReviewGateSpec{
-			Adapter:   protocol.Adapter(strings.TrimSpace(*reviewAdapter)),
-			Model:     strings.TrimSpace(*reviewModel),
-			Effort:    strings.TrimSpace(*reviewEffort),
-			Rubric:    strings.TrimSpace(*reviewRubric),
-			MaxRounds: *reviewMaxRound,
+			Adapter:         protocol.Adapter(strings.TrimSpace(*reviewAdapter)),
+			Model:           strings.TrimSpace(*reviewModel),
+			Effort:          strings.TrimSpace(*reviewEffort),
+			Rubric:          strings.TrimSpace(*reviewRubric),
+			MaxRounds:       *reviewMaxRound,
+			AllowedFiles:    []string(reviewAllow),
+			ClosedDecisions: []string(reviewClosed),
+			Arbiter:         arbiterSpec,
 		}
 	}
 
@@ -540,7 +575,11 @@ func runChildBoardRead(ctx context.Context, args []string, stdout, stderr io.Wri
 		if m.TargetMention != "" {
 			mention = " @" + strings.TrimPrefix(m.TargetMention, "@")
 		}
-		fmt.Fprintf(stdout, "#%d [%s]%s: %s\n", m.Seq, m.AuthorName, mention, m.Body)
+		pinTag := ""
+		if m.Pinned {
+			pinTag = "[PINNED] "
+		}
+		fmt.Fprintf(stdout, "#%d %s[%s]%s: %s\n", m.Seq, pinTag, m.AuthorName, mention, m.Body)
 	}
 	return nil
 }
@@ -552,6 +591,7 @@ func runChildBoardPost(ctx context.Context, args []string, stdout, stderr io.Wri
 		parentID   = fs.String("parent", "", "parent task ID (defaults to ORBIT_TASK_ID)")
 		bodyFlag   = fs.String("body", "", "board message body")
 		targetFlag = fs.String("target", "", "optional @mention target (sibling title/taskId or @parent)")
+		pinnedFlag = fs.Bool("pinned", false, "pin this message as shared group brief / verified fact")
 		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
 		tokenFlag  = fs.String("token", "", "optional X-Orbit-Dev-Token / client token")
 		configDir  = fs.String("config-dir", "", "orbit config directory")
@@ -576,6 +616,9 @@ func runChildBoardPost(ctx context.Context, args []string, stdout, stderr io.Wri
 		if v := strings.TrimSpace(*targetFlag); v != "" {
 			payload["targetMention"] = v
 		}
+		if *pinnedFlag {
+			payload["pinned"] = true
+		}
 		if pid := strings.TrimSpace(*parentID); pid != "" {
 			payload["boardTaskId"] = pid
 		}
@@ -592,6 +635,7 @@ func runChildBoardPost(ctx context.Context, args []string, stdout, stderr io.Wri
 		raw, err = c.doJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(pid)+"/board/messages", protocol.PostBoardMessageRequest{
 			TargetMention: strings.TrimSpace(*targetFlag),
 			Body:          body,
+			Pinned:        *pinnedFlag,
 		})
 	}
 	if err != nil {

@@ -143,13 +143,17 @@ func backplaneGates(ctx context.Context, tx *sql.Tx, out *protocol.BusBackplaneR
 	}
 	return backplaneRows(ctx, tx, `
 		SELECT g.parent_task_id, g.worker_task_id, g.reviewer_task_id, g.adapter, g.current_round,
-		       g.max_rounds, g.state, substr(g.last_verdict_summary, 1, 160), g.updated_at
+		       g.max_rounds, g.state, substr(g.last_verdict_summary, 1, 160),
+		       g.arbiter_task_id, g.arbiter_ruling, substr(g.arbiter_verdict_summary, 1, 160),
+		       substr(g.dispute_summary, 1, 160), g.updated_at
 		FROM task_review_gates g JOIN tasks t ON t.task_id = g.worker_task_id
-		WHERE t.archived_at IS NULL AND g.state IN ('active','in_review','revising','escalated')
+		WHERE t.archived_at IS NULL AND g.state IN ('active','in_review','revising','arbitrating','escalated')
 		ORDER BY g.updated_at DESC, g.worker_task_id`, func(rows *sql.Rows) error {
 		var g protocol.BusReviewGateView
 		if err := rows.Scan(&g.ParentTaskID, &g.WorkerTaskID, &g.ReviewerTaskID, &g.Adapter, &g.CurrentRound,
-			&g.MaxRounds, &g.State, &g.LastVerdictSummary, &g.UpdatedAt); err != nil {
+			&g.MaxRounds, &g.State, &g.LastVerdictSummary,
+			&g.ArbiterTaskID, &g.ArbiterRuling, &g.ArbiterVerdictSummary,
+			&g.DisputeSummary, &g.UpdatedAt); err != nil {
 			return err
 		}
 		out.ReviewGates = append(out.ReviewGates, g)

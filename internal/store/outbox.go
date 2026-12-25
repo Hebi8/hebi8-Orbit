@@ -697,7 +697,7 @@ func applyActiveOutboxItemTx(
 		if extKey == "" {
 			extKey = item.EventID
 		}
-		_, ev, err := insertBoardMessageTx(ctx, tx, att.TaskID, att.ProjectID, author, mention, body, extKey, ts)
+		_, ev, err := insertBoardMessageTx(ctx, tx, att.TaskID, att.ProjectID, author, mention, body, extKey, boolField(item.Payload, "pinned"), ts)
 		if err != nil {
 			return err
 		}

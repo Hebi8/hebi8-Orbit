@@ -267,6 +267,7 @@ type runnerDelegateBoardPostRequest struct {
 	BoardTaskID     string `json:"boardTaskId,omitempty"`
 	Body            string `json:"body"`
 	TargetMention   string `json:"targetMention,omitempty"`
+	Pinned          bool   `json:"pinned,omitempty"`
 }
 
 // verifyRunnerParentControl enforces live ownership across ALL 5 /api/runner/delegate/* endpoints:
@@ -797,7 +798,7 @@ func (s *Server) handleRunnerDelegateBoardPost(w http.ResponseWriter, r *http.Re
 		ParentAttemptID: strings.TrimSpace(req.ParentAttemptID),
 	}
 	extKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	msg, ev, err := s.store.PostRunnerDelegateBoardMessage(r.Context(), guard, strings.TrimSpace(req.BoardTaskID), req.Body, req.TargetMention, extKey)
+	msg, ev, err := s.store.PostRunnerDelegateBoardMessage(r.Context(), guard, strings.TrimSpace(req.BoardTaskID), req.Body, req.TargetMention, extKey, req.Pinned)
 	if errors.Is(err, store.ErrForbidden) {
 		writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", err.Error())
 		return

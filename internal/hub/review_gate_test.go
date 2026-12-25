@@ -121,13 +121,13 @@ func TestReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected reused reviewer round 2 prompt, got:\n%s", dfRevR2.Prompt)
 	}
 
-	// Reviewer round 2 approves -> Parent wakes with [Review Gate: APPROVED by <R1> (round 2)] AND Observer WakeGate triggers!
+	// Reviewer round 2 approves -> Parent wakes with [Review Gate: CONVERGED by <R1> (round 2) · 待主线程终验] AND Observer WakeGate triggers!
 	finishAttemptWithReply(t, env, dfRevR2, "prov_rev_1",
 		"<review_verdict status=\"approved\">Clean implementation and tests pass</review_verdict>",
 		protocol.AttemptSucceeded)
 
 	dfPApproved := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	wantBadge := fmt.Sprintf("[Review Gate: APPROVED by %s (round 2)]", reviewerTaskID)
+	wantBadge := fmt.Sprintf("[Review Gate: CONVERGED by %s (round 2) · 待主线程终验]", reviewerTaskID)
 	if !strings.Contains(dfPApproved.Prompt, wantBadge) || !strings.Contains(dfPApproved.Prompt, "bus_read") || strings.Contains(dfPApproved.Prompt, "Fixed JWT exp check") {
 		t.Fatalf("expected reference-only parent prompt with %q and no summary injection, got:\n%s", wantBadge, dfPApproved.Prompt)
 	}
@@ -139,7 +139,7 @@ func TestReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T) {
 	}
 	finishAttemptWithReply(t, env, dfObsWake, "prov_obs_1", "observer ran", protocol.AttemptSucceeded)
 
-	// 2. Escalation circuit breaker after 2 consecutive rejections (maxRounds=2):
+	// 2. Direct escalation circuit breaker (arbiter disabled) after 2 consecutive rejections (maxRounds=2):
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
 		Title:        "Reviewed Worker 2",
 		Role:         "frontend",
@@ -149,6 +149,7 @@ func TestReviewGateRevisionApproveAndEscalationCircuitBreaker(t *testing.T) {
 			Adapter:   protocol.AdapterAgy,
 			Rubric:    "Zero layout shift",
 			MaxRounds: 2,
+			Arbiter:   &protocol.ReviewArbiterSpec{Disabled: true},
 		},
 	}, nil)
 	if code != http.StatusCreated {
@@ -242,7 +243,7 @@ func TestLongReviewVerdictSteerAndReviewerDelete(t *testing.T) {
 	finishAttemptWithReply(t, env, dfRev1, "prov_r1rev1", longApprovalReply, protocol.AttemptSucceeded)
 
 	dfPApproved := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	wantBadge := fmt.Sprintf("[Review Gate: APPROVED by %s (round 1)]", dfRev1.TaskID)
+	wantBadge := fmt.Sprintf("[Review Gate: CONVERGED by %s (round 1) · 待主线程终验]", dfRev1.TaskID)
 	if !strings.Contains(dfPApproved.Prompt, wantBadge) {
 		t.Fatalf("expected long >4500-rune report with trailing approved tag to approve gate (%q), got:\n%s", wantBadge, dfPApproved.Prompt)
 	}
@@ -357,7 +358,7 @@ func TestLongReviewVerdictSteerAndReviewerDelete(t *testing.T) {
 		protocol.AttemptSucceeded)
 
 	dfP2Approved := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
-	wantBadge2 := fmt.Sprintf("[Review Gate: APPROVED by %s (round 2)]", dfRev2Replacement.TaskID)
+	wantBadge2 := fmt.Sprintf("[Review Gate: CONVERGED by %s (round 2) · 待主线程终验]", dfRev2Replacement.TaskID)
 	if !strings.Contains(dfP2Approved.Prompt, wantBadge2) {
 		t.Fatalf("expected parent prompt with %q, got:\n%s", wantBadge2, dfP2Approved.Prompt)
 	}
