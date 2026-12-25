@@ -686,7 +686,7 @@ func (s *Server) buildSessionRecoveryPrompt(
 		decorated = raw
 		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(decorated), "<turn_presence") {
 			decorated = turnPresence + "\n\n" + decorated
-			budget -= EstimateContextUnits(turnPresence)
+			budget -= EstimateContextUnits(turnPresence+"\n\n") + 1
 		}
 	} else {
 		budget -= prefixUnits

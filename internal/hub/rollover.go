@@ -513,7 +513,8 @@ func (s *Server) buildLiveRolloverPrompts(
 	fbOpen := fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", pending.TargetGeneration)
 	fbLead := "Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
 	fbClose := "\n</session_rollover_fallback>"
-	fbOverhead := EstimateContextUnits(fbOpen) + EstimateContextUnits(fbLead) + EstimateContextUnits(fbClose) + 2
+	turnPresenceReserve := EstimateContextUnits(buildTurnPresenceDirective("proj", true)+"\n\n") + 1
+	fbOverhead := EstimateContextUnits(fbOpen) + EstimateContextUnits(fbLead) + EstimateContextUnits(fbClose) + turnPresenceReserve + 2
 
 	maxOverhead := handoffOverhead
 	if fbOverhead > maxOverhead {

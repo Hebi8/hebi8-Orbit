@@ -2402,3 +2402,94 @@ func TestExplicitResetCutsPendingHebi8FoldIdleDecisionsAndResetTurnDelta(t *test
 	}
 	finishAttemptWithReply(t, env, df4, "prov_r10_2", "Turn 4 done.", protocol.AttemptSucceeded)
 }
+
+func TestHebi8FoldOpeningWithTurnPresenceRespectsMaxBudget(t *testing.T) {
+	t.Parallel()
+	env := setupMultiProjectBus(t)
+	heavySpine := "<spine_context profile=\"orbit\" mode=\"interactive\">\n" +
+		strings.Repeat("[note] Preserve 5000-unit Working View ceiling including per-turn presence directives.\n", 110) +
+		"</spine_context>"
+	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
+		return heavySpine, false, true
+	})
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebi8Main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &hebi8Main)
+	hebi8ID := hebi8Main.Task.TaskID
+
+	for turnNo := 1; turnNo <= 3; turnNo++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+			Message: fmt.Sprintf("Turn %d verbatim instruction: %s", turnNo, strings.Repeat("详细要求与上下文说明。", 36)),
+			Adapter: protocol.AdapterCodex,
+			Mode:    protocol.FollowupModeQueue,
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("hebi8 turn %d = %d: %s", turnNo, code, string(raw))
+		}
+		df := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+		finishAttemptWithReply(t, env, df, "prov_hebi8_cap", strings.Repeat("阶段结论与跟进要点。", 32), protocol.AttemptSucceeded)
+	}
+
+	for i := 0; i < 18; i++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/decisions", protocol.RecordContextDecisionRequest{
+			RuleID: fmt.Sprintf("cap-rule-%02d", i+1),
+			Change: protocol.DecisionPreserve,
+			Scope:  protocol.ContextDecisionScope{Task: hebi8ID, Artifact: fmt.Sprintf("part_%02d", i+1)},
+			Effect: protocol.ContextDecisionEffect{
+				Summary:     fmt.Sprintf("Boundary #%02d: %s", i+1, strings.Repeat("strict envelope budget enforcement ", 4)),
+				Requirement: fmt.Sprintf("Keep rule #%02d active", i+1),
+			},
+			Authority: protocol.AuthorityConfirmedHuman,
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("record decision %d = %d: %s", i+1, code, string(raw))
+		}
+	}
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/hebi8/fold", protocol.Hebi8FoldRequest{
+		Title:   "Max saturated fold opening",
+		Summary: strings.Repeat("分段折叠摘要覆盖全部关键决策与待办。", 24),
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/hebi8/fold = %d: %s", code, string(raw))
+	}
+
+	for i := 0; i < 12; i++ {
+		code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+			Title:   fmt.Sprintf("Saturated Inbox Task #%02d %s", i+1, strings.Repeat("跨项目未读进展", 4)),
+			Goal:    fmt.Sprintf("Deliver #%02d", i+1),
+			Adapter: protocol.AdapterCodex,
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("create task %d = %d: %s", i+1, code, string(raw))
+		}
+		var ct protocol.CreateTaskResponse
+		_ = json.Unmarshal(raw, &ct)
+		df := env.waitDispatchForTask(t, ct.Task.TaskID, 5*time.Second)
+		finishAttemptWithReply(t, env, df, fmt.Sprintf("prov_sat_%d", i+1), strings.Repeat("交付结果摘要。", 18), protocol.AttemptSucceeded)
+	}
+
+	userMsg := "继续核对折叠后首轮预算"
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
+		Message: userMsg,
+		Adapter: protocol.AdapterCodex,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("post-fold followup = %d: %s", code, string(raw))
+	}
+	dfPostFold := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
+	for _, want := range []string{`<turn_presence mode="hebi8_human">`, "<hebi8_fold_opening>", "</hebi8_fold_opening>", "<hebi8_participated_inbox", "</hebi8_participated_inbox>"} {
+		if !strings.Contains(dfPostFold.Prompt, want) {
+			t.Fatalf("expected %q in post-fold prompt:\n%s", want, dfPostFold.Prompt)
+		}
+	}
+	envelope := strings.TrimSuffix(dfPostFold.Prompt, userMsg)
+	if units := hub.EstimateContextUnits(envelope); units > hub.WorkingViewMaxTotalUnits {
+		t.Fatalf("post-fold prefix envelope (with turn_presence + fold opening + inbox) exceeded %d units: got %d", hub.WorkingViewMaxTotalUnits, units)
+	}
+}
