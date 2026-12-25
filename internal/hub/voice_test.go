@@ -404,3 +404,104 @@ func TestAudioPolishDerivesEndpointAndCleansTranscript(t *testing.T) {
 		t.Fatalf("expected 400 ERR_TEXT_TOO_LONG, got %d %s", longW.Code, longW.Body.String())
 	}
 }
+
+func TestAudioPolishKeyIsolationSuccessRedactionAndDefaultModel(t *testing.T) {
+	s := newVoiceTestHub(t)
+	secretKey := "sk-isolated-asr-secret-777"
+
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		// Simulate an upstream echoing the secret inside a 200 OK payload.
+		_, _ = io.WriteString(rw, `{"text":"transcribed with `+secretKey+` echoed"}`)
+	}))
+	defer asrSrv.Close()
+
+	var (
+		polishAuthHeader string
+		polishModelSeen  string
+	)
+	polishSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		polishAuthHeader = r.Header.Get("Authorization")
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		polishModelSeen = body.Model
+		rw.Header().Set("Content-Type", "application/json")
+		// Simulate an upstream echoing the secret inside a 200 OK chat response.
+		_, _ = io.WriteString(rw, `{"choices":[{"message":{"content":"cleaned `+secretKey+` ok"}}]}`)
+	}))
+	defer polishSrv.Close()
+
+	s.SetVoiceHooksForTest(nil, nil, asrSrv.Client())
+
+	// Configure ASR on origin A with model=whisper-1 + secretKey, and Polish on DIFFERENT origin B with empty polishModel.
+	cfgBody := `{"provider":"external","endpointUrl":"` + asrSrv.URL + `","model":"whisper-1","apiKey":"` + secretKey + `","polishEnabled":true,"polishEndpointUrl":"` + polishSrv.URL + `"}`
+	cfgReq := httptest.NewRequest(http.MethodPatch, "/api/settings/voice", strings.NewReader(cfgBody))
+	cfgReq.RemoteAddr = "127.0.0.1:4310"
+	cfgReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	cfgReq.Header.Set("X-Orbit-Request", "1")
+	cfgW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(cfgW, cfgReq)
+	if cfgW.Code != http.StatusOK {
+		t.Fatalf("save dual-origin config failed: %d %s", cfgW.Code, cfgW.Body.String())
+	}
+
+	// 1. External ASR 200 OK response must redact secretKey.
+	asrBody, asrCT := buildMultipartAudioBody(t, []byte("RIFFmockwav"), nil)
+	asrReq := httptest.NewRequest(http.MethodPost, "/api/audio/transcribe", asrBody)
+	asrReq.RemoteAddr = "127.0.0.1:4310"
+	asrReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	asrReq.Header.Set("X-Orbit-Request", "1")
+	asrReq.Header.Set("Content-Type", asrCT)
+	asrW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(asrW, asrReq)
+	if asrW.Code != http.StatusOK {
+		t.Fatalf("ASR transcribe failed: %d %s", asrW.Code, asrW.Body.String())
+	}
+	if strings.Contains(asrW.Body.String(), secretKey) || !strings.Contains(asrW.Body.String(), "[REDACTED]") {
+		t.Fatalf("expected secretKey redacted from 200 ASR response, got %s", asrW.Body.String())
+	}
+
+	// 2. Polish on a DIFFERENT origin must NOT receive ASR's Authorization header,
+	//    must default to gpt-4o-mini (NOT whisper-1), and must redact secretKey from 200 OK body.
+	polReq := httptest.NewRequest(http.MethodPost, "/api/audio/polish", strings.NewReader(`{"text":"测试口语"}`))
+	polReq.RemoteAddr = "127.0.0.1:4310"
+	polReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	polReq.Header.Set("X-Orbit-Request", "1")
+	polW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(polW, polReq)
+	if polW.Code != http.StatusOK {
+		t.Fatalf("polish failed: %d %s", polW.Code, polW.Body.String())
+	}
+	if polishAuthHeader != "" {
+		t.Fatalf("API key leaked cross-origin to separate Polish endpoint: Authorization=%q", polishAuthHeader)
+	}
+	if polishModelSeen != defaultVoicePolishModel {
+		t.Fatalf("expected default polish model %q (not ASR whisper-1), got %q", defaultVoicePolishModel, polishModelSeen)
+	}
+	if strings.Contains(polW.Body.String(), secretKey) || !strings.Contains(polW.Body.String(), "[REDACTED]") {
+		t.Fatalf("expected secretKey redacted from 200 Polish response, got %s", polW.Body.String())
+	}
+
+	// 3. When endpointUrl is empty (native ASR + cloud Polish), Polish receives the configured API key.
+	cfg2 := httptest.NewRequest(http.MethodPatch, "/api/settings/voice", strings.NewReader(`{"provider":"native","endpointUrl":"","polishEndpointUrl":"`+polishSrv.URL+`"}`))
+	cfg2.RemoteAddr = "127.0.0.1:4310"
+	cfg2.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	cfg2.Header.Set("X-Orbit-Request", "1")
+	cfgW2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(cfgW2, cfg2)
+	if cfgW2.Code != http.StatusOK {
+		t.Fatalf("switch to native+cloud-polish failed: %d %s", cfgW2.Code, cfgW2.Body.String())
+	}
+	polishAuthHeader = ""
+	polReq2 := httptest.NewRequest(http.MethodPost, "/api/audio/polish", strings.NewReader(`{"text":"测试"}`))
+	polReq2.RemoteAddr = "127.0.0.1:4310"
+	polReq2.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	polReq2.Header.Set("X-Orbit-Request", "1")
+	polW2 := httptest.NewRecorder()
+	s.Handler().ServeHTTP(polW2, polReq2)
+	if polW2.Code != http.StatusOK || polishAuthHeader != "Bearer "+secretKey {
+		t.Fatalf("expected cloud Polish with empty ASR endpoint to receive Bearer key, code=%d auth=%q", polW2.Code, polishAuthHeader)
+	}
+}

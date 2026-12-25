@@ -21,7 +21,7 @@ This document specifies the cleanroom voice dictation architecture across `hebi8
 ### 2.2 ObjC ABI, Memory Hygiene & Concurrency
 
 - `double`-returning ObjC selectors (such as `AVAudioFormat.sampleRate`) use `objc.Send[float64]`; `BOOL` returns use typed `bool` dispatch.
-- Every ObjC scope, audio tap callback, and recognition result handler runs inside `objc_autoreleasePoolPush` / `objc_autoreleasePoolPop`. All `objc.Block` handles and owned ObjC objects are explicitly released on teardown.
+- Every ObjC scope, audio tap callback, and recognition result handler locks the calling goroutine to its OS thread (`runtime.LockOSThread`) across `objc_autoreleasePoolPush` / `objc_autoreleasePoolPop`. All `objc.Block` handles and owned ObjC objects are explicitly released on teardown.
 - `SFSpeechRecognizer` always uses a dedicated serial background `NSOperationQueue` (`setQueue:`) so CLI commands and Hub HTTP goroutines never deadlock on `NSOperationQueue.mainQueue`.
 - `TranscribeWAVBytes` writes a private `0600` temporary `.wav` file, sanitizes `contextualStrings` (`<= 60` terms, `<= 128` runes each), prefers on-device recognition when supported, and automatically retries once with `requiresOnDeviceRecognition = false` if on-device fails without output.
 - `StartLiveStream` and `Manager` strictly serialize microphone ownership across generations in-process:
@@ -56,11 +56,11 @@ This document specifies the cleanroom voice dictation architecture across `hebi8
 ### 4.2 Transcription & Unified Polish
 
 - `POST /api/audio/transcribe` (`multipart/form-data`, `file <= 25 MiB` else `413 ERR_AUDIO_TOO_LARGE`, optional `language`, `prompt`, `provider`):
-  - `external`: forwards to OpenAI-compatible `/v1/audio/transcriptions` with Bearer auth and redacts `apiKey` from any upstream error.
+  - `external`: forwards to OpenAI-compatible `/v1/audio/transcriptions` with Bearer auth and redacts `apiKey` from both upstream errors and `200 OK` responses.
   - `native`: executes `speech.TranscribeWAVBytes` directly on a macOS Hub (`AllowAuthPrompt: false`), enabling zero-config network-wide dictation for Linux nodes and browsers without Web Speech API.
 - `POST /api/audio/polish` (`{"text", "context"}`, `text <= 8000` runes):
-  - Uses `polishEndpointUrl` or derives same-origin `/v1/chat/completions` from `endpointUrl`.
-  - Runs at `temperature: 0` strictly for homophone/code-term correction, spoken self-correction collapse, and filler removal without answering, expanding, or translating.
+  - Uses `polishEndpointUrl` or derives same-origin `/v1/chat/completions` from `endpointUrl`. Sends `Authorization: Bearer <apiKey>` only when Polish derives from `endpointUrl`, shares the exact same origin as `endpointUrl`, or `endpointUrl` is empty (native ASR + cloud Polish); never forwards an external ASR key to a distinct Polish origin.
+  - Defaults an empty `polishModel` directly to `gpt-4o-mini` (never reusing the ASR `model`), redacts `apiKey` from both error and `200 OK` responses, and runs at `temperature: 0` strictly for homophone/code-term correction, spoken self-correction collapse, and filler removal without answering, expanding, or translating.
 
 ### 4.3 Desktop Loopback Speech Bridge (`h8o-client`)
 
@@ -80,5 +80,7 @@ This document specifies the cleanroom voice dictation architecture across `hebi8
   - Unified post-dictation `Polish` runs for both `native` and `external` when `polishEnabled` is true and an endpoint is configured or derivable, keeping raw text intact if polish fails.
 - **Cross-session & visual invariants**:
   - Switching sessions preserves active dictation on scopes backed by `persistentDraftKey`, writing back to `composerDrafts` without adding any microphone indicator to the single-slot Sidebar `StatusMark`.
+  - Starting the mic in another session never preempts or rolls back a dictation that is already `stopping` / `transcribing` / `polishing`, and gracefully finishes an active `listening` session before starting the new one.
+  - Manually editing the draft while an async WAV transcription is pending preserves manual edits and inserts the completed transcript safely rather than dropping it.
   - Loading-state `disabled` transitions do not cancel active background dictation.
   - `Settings -> 常规 -> 语言与语音` exposes language selection, engine switch (`系统原生` / `外置兼容服务`), external endpoint/model/API key form, custom vocabulary, and one real global `听写文本纠偏 (Polish)` toggle with optional endpoint/model fields.

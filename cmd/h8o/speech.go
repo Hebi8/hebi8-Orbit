@@ -440,16 +440,56 @@ func runSpeechListen(ctx context.Context, args []string, stdin io.Reader, stdout
 	defer signal.Stop(sigCh)
 
 	runDone := make(chan struct{})
-	go func() {
+	listeningCh := make(chan struct{})
+	var listeningOnce sync.Once
+	markListening := func() {
+		listeningOnce.Do(func() { close(listeningCh) })
+	}
+
+	// Trigger graceful stop once listening begins; if session terminates before listening, exit cleanly.
+	triggerGracefulStop := func() {
 		select {
-		case <-sigCh:
+		case <-listeningCh:
 			mgr.Stop(sessionID)
 		case <-runDone:
 		}
-	}()
+	}
 
 	if *ndjson {
 		var outMu sync.Mutex
+		handle, err := mgr.Begin(ctx, sessionID, speech.StreamOptions{
+			Locale:            strings.TrimSpace(*lang),
+			ContextualStrings: speech.SplitPromptTerms(*prompt),
+			AllowAuthPrompt:   true,
+		}, func(ev speech.StreamEvent) {
+			raw, mErr := json.Marshal(ev)
+			if mErr == nil {
+				outMu.Lock()
+				_, _ = stdout.Write(append(raw, '\n'))
+				outMu.Unlock()
+			}
+			if ev.Type == "listening" {
+				markListening()
+			}
+		})
+		if err != nil {
+			return err
+		}
+
+		// Session is now synchronously registered on mgr before signal/stdin listeners start.
+		go func() {
+			select {
+			case <-sigCh:
+				select {
+				case <-listeningCh:
+					mgr.Stop(sessionID)
+				default:
+					mgr.Cancel(sessionID)
+				}
+			case <-runDone:
+			}
+		}()
+
 		if stdin != nil {
 			go func() {
 				scanner := bufio.NewScanner(stdin)
@@ -458,7 +498,7 @@ func runSpeechListen(ctx context.Context, args []string, stdin io.Reader, stdout
 					switch parseNDJSONStdinCommand(scanner.Text()) {
 					case "stop":
 						stopRequested = true
-						mgr.Stop(sessionID)
+						go triggerGracefulStop()
 					case "cancel":
 						mgr.Cancel(sessionID)
 						return
@@ -470,19 +510,7 @@ func runSpeechListen(ctx context.Context, args []string, stdin io.Reader, stdout
 			}()
 		}
 
-		err := mgr.Run(ctx, sessionID, speech.StreamOptions{
-			Locale:            strings.TrimSpace(*lang),
-			ContextualStrings: speech.SplitPromptTerms(*prompt),
-			AllowAuthPrompt:   true,
-		}, func(ev speech.StreamEvent) {
-			raw, mErr := json.Marshal(ev)
-			if mErr != nil {
-				return
-			}
-			outMu.Lock()
-			_, _ = stdout.Write(append(raw, '\n'))
-			outMu.Unlock()
-		})
+		err = handle.Run()
 		close(runDone)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
@@ -491,20 +519,12 @@ func runSpeechListen(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 
 	// Interactive terminal mode: status on stderr, press Enter or Ctrl+C to finish, final text on stdout.
-	if stdin != nil {
-		go func() {
-			r := bufio.NewReader(stdin)
-			_, _ = r.ReadString('\n')
-			mgr.Stop(sessionID)
-		}()
-	}
-
 	var (
 		textMu     sync.Mutex
 		latestText string
 		streamErr  string
 	)
-	err := mgr.Run(ctx, sessionID, speech.StreamOptions{
+	handle, err := mgr.Begin(ctx, sessionID, speech.StreamOptions{
 		Locale:            strings.TrimSpace(*lang),
 		ContextualStrings: speech.SplitPromptTerms(*prompt),
 		AllowAuthPrompt:   true,
@@ -512,6 +532,7 @@ func runSpeechListen(ctx context.Context, args []string, stdin io.Reader, stdout
 		switch ev.Type {
 		case "listening":
 			fmt.Fprintln(stderr, "Listening... Press Enter or Ctrl+C to stop.")
+			markListening()
 		case "transcript":
 			if strings.TrimSpace(ev.Text) != "" {
 				textMu.Lock()
@@ -529,6 +550,37 @@ func runSpeechListen(ctx context.Context, args []string, stdin io.Reader, stdout
 			textMu.Unlock()
 		}
 	})
+	if err != nil {
+		return err
+	}
+
+	// Session is now synchronously registered on mgr before signal/stdin listeners start.
+	go func() {
+		select {
+		case <-sigCh:
+			select {
+			case <-listeningCh:
+				mgr.Stop(sessionID)
+			default:
+				mgr.Cancel(sessionID)
+			}
+		case <-runDone:
+		}
+	}()
+
+	if stdin != nil {
+		go func() {
+			r := bufio.NewReader(stdin)
+			_, readErr := r.ReadString('\n')
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				mgr.Cancel(sessionID)
+				return
+			}
+			triggerGracefulStop()
+		}()
+	}
+
+	err = handle.Run()
 	close(runDone)
 
 	textMu.Lock()

@@ -8,10 +8,54 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ebitengine/purego"
 )
+
+func TestDarwinAutoreleasePoolLocksOSThreadConcurrently(t *testing.T) {
+	if err := ensureDarwinSpeech(); err != nil {
+		t.Fatalf("ensureDarwinSpeech: %v", err)
+	}
+	libSys, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_GLOBAL|purego.RTLD_LAZY)
+	if err != nil {
+		t.Fatalf("dlopen libSystem: %v", err)
+	}
+	var pthreadSelf func() uintptr
+	purego.RegisterLibFunc(&pthreadSelf, libSys, "pthread_self")
+
+	var migrations atomic.Int64
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				withAutoreleasePool(func() {
+					before := pthreadSelf()
+					runtime.Gosched()
+					if loc := resolveSpeechLocale("en-US"); loc != 0 {
+						loc.Send(selRelease)
+					}
+					runtime.Gosched()
+					after := pthreadSelf()
+					if before != after {
+						migrations.Add(1)
+					}
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	if got := migrations.Load(); got != 0 {
+		t.Fatalf("detected %d OS thread migrations inside withAutoreleasePool", got)
+	}
+}
 
 func TestDarwinTranscribeWAVBytesEndToEnd(t *testing.T) {
 	if speechAuthStatusRaw() != authStatusAuthorized {

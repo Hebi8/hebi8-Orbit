@@ -159,7 +159,106 @@ export function joinTranscriptParts(left: string, right: string): string {
   return needSpace ? `${a} ${b}` : `${a}${b}`;
 }
 
-function joinWebkitSegments(segments: ReadonlyArray<{ text: string; isFinal: boolean } | undefined>): string {
+const EDGE_PUNCT_RE = /^[\s,.;:!?，。；：！？、]+|[\s,.;:!?，。；：！？、]+$/g;
+const LEADING_PUNCT_RE = /^[\s,.;:!?，。；：！？、]+/;
+
+export interface WebkitSegmentState {
+  text: string;
+  isFinal: boolean;
+}
+
+function stripEdgePunct(s: string): string {
+  return s.replace(EDGE_PUNCT_RE, '');
+}
+
+function consumeNormalizedPrefix(rem: string, seg: string): { matched: boolean; rest: string } {
+  const cleanRem = rem.replace(LEADING_PUNCT_RE, '');
+  const cleanSeg = stripEdgePunct(seg);
+  if (!cleanSeg) return { matched: true, rest: cleanRem };
+  if (cleanRem.length < cleanSeg.length) return { matched: false, rest: cleanRem };
+  if (cleanRem.slice(0, cleanSeg.length).toLowerCase() === cleanSeg.toLowerCase()) {
+    return { matched: true, rest: cleanRem.slice(cleanSeg.length) };
+  }
+  return { matched: false, rest: cleanRem };
+}
+
+function longestCommonPrefixLen(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a[i].toLowerCase() === b[i].toLowerCase()) {
+    i++;
+  }
+  return i;
+}
+
+/**
+ * Merges incoming WebKit SpeechRecognitionResultList segments with previously seen segments
+ * sequentially in order, preserving uncovered trailing unfinalized segments on partial
+ * finalization without swallowing repeated words or duplicating merged middle segments.
+ */
+export function mergeWebkitResultSegments(
+  prevSegments: ReadonlyArray<WebkitSegmentState>,
+  incomingResults: ArrayLike<SpeechRecognitionResultLike>,
+): WebkitSegmentState[] {
+  const nextSegs: WebkitSegmentState[] = [];
+  for (let i = 0; i < incomingResults.length; i++) {
+    const res = incomingResults[i];
+    const piece = (res?.[0]?.transcript ?? '').trim();
+    const isFinal = Boolean(res?.isFinal);
+    if (piece) {
+      nextSegs.push({ text: piece, isFinal });
+    } else if (prevSegments[i]) {
+      nextSegs.push({ text: prevSegments[i].text, isFinal: isFinal || prevSegments[i].isFinal });
+    } else {
+      nextSegs.push({ text: '', isFinal });
+    }
+  }
+
+  if (incomingResults.length >= prevSegments.length) {
+    return nextSegs;
+  }
+
+  // Align prevSegments sequentially against nextSegs[0..N-1] to find which trailing
+  // segments in prevSegments remain genuinely uncovered.
+  let pIdx = 0;
+  for (let rIdx = 0; rIdx < nextSegs.length && pIdx < prevSegments.length; rIdx++) {
+    const rText = stripEdgePunct(nextSegs[rIdx].text);
+    const firstMatch = consumeNormalizedPrefix(rText, prevSegments[pIdx].text);
+    if (firstMatch.matched) {
+      pIdx += 1;
+      let rem = firstMatch.rest;
+      while (pIdx < prevSegments.length) {
+        const nextMatch = consumeNormalizedPrefix(rem, prevSegments[pIdx].text);
+        if (!nextMatch.matched) break;
+        pIdx += 1;
+        rem = nextMatch.rest;
+      }
+      continue;
+    }
+
+    // Incoming segment revised prevSegments[pIdx] in place; consume any newly appended suffix
+    // that matches subsequent prior segments.
+    const prevClean = stripEdgePunct(prevSegments[pIdx].text);
+    const lcp = longestCommonPrefixLen(prevClean, rText);
+    let added = rText.slice(lcp);
+    pIdx += 1;
+    while (pIdx < prevSegments.length) {
+      const nextMatch = consumeNormalizedPrefix(added, prevSegments[pIdx].text);
+      if (!nextMatch.matched) break;
+      pIdx += 1;
+      added = nextMatch.rest;
+    }
+  }
+
+  for (let i = pIdx; i < prevSegments.length; i++) {
+    if (prevSegments[i]?.text.trim()) {
+      nextSegs.push(prevSegments[i]);
+    }
+  }
+  return nextSegs;
+}
+
+function joinWebkitSegments(segments: ReadonlyArray<WebkitSegmentState | undefined>): string {
   let out = '';
   for (const seg of segments) {
     const piece = (seg?.text ?? '').trim();
@@ -471,6 +570,41 @@ class VoiceDictationController {
     return true;
   }
 
+  /**
+   * Inserts an asynchronous WAV transcription result without ever losing text when the user
+   * manually edited the draft while waiting for `/api/audio/transcribe`.
+   */
+  private applyCompletedWavTranscript(transcript: string): void {
+    const anchor = this.anchor;
+    const clean = transcript.trim();
+    if (!anchor || !clean) return;
+    if (this.applyLiveTranscript(clean)) {
+      return;
+    }
+
+    // Draft was edited while transcribing: preserve the manual edit and insert at a safe anchor.
+    const cur = this.readActiveDraftValue();
+    let insertAt = cur.length;
+    if (!cur.startsWith(anchor.baseDraft)) {
+      const live = this.activeScopeKey ? this.targets.get(this.activeScopeKey) : undefined;
+      if (live) {
+        const sel = live.getSelection();
+        insertAt = Math.max(0, Math.min(cur.length, sel.end));
+      }
+    }
+    const next = insertTranscriptAtSelection(cur, clean, insertAt, insertAt);
+    anchor.baseDraft = cur;
+    anchor.start = insertAt;
+    anchor.polishBaseDraft = cur;
+    anchor.polishStart = insertAt;
+    anchor.committedText = '';
+    anchor.currentLegText = clean;
+    anchor.lastWritten = next.value;
+    anchor.lastCursor = next.cursor;
+    anchor.hasOutput = true;
+    this.writeActiveDraftValue(next.value);
+  }
+
   private clearWebkitStopTimer(): void {
     if (this.webkitStopTimer !== null) {
       clearTimeout(this.webkitStopTimer);
@@ -559,31 +693,49 @@ class VoiceDictationController {
     const target = this.targets.get(scopeKey);
     if (!target || target.disabled) return;
 
-    // Cancel any existing dictation cleanly before starting a new one.
-    if (this.snapshot.phase !== 'idle') {
-      await this.cancel();
+    // Never preempt or roll back a completed recording that is finalizing, transcribing, or polishing.
+    const initialPhase = this.snapshot.phase;
+    if (
+      initialPhase === 'stopping' ||
+      initialPhase === 'transcribing' ||
+      initialPhase === 'polishing'
+    ) {
+      toast('上一条听写正在完成写入，请稍候');
+      return;
     }
+
+    // If another session is actively listening, finish and preserve it rather than rolling back its text.
+    if (initialPhase === 'listening') {
+      await this.finish();
+      if (this.snapshot.phase !== 'idle') return;
+    } else if (initialPhase === 'starting') {
+      await this.cancel();
+      if (this.snapshot.phase !== 'idle') return;
+    }
+
+    const activeTarget = this.targets.get(scopeKey);
+    if (!activeTarget || activeTarget.disabled) return;
 
     const myGen = ++this.gen;
     const locale = useWorkbenchStore.getState().orbitLocale ?? 'zh-CN';
     const vs = useWorkbenchStore.getState().voiceSettings;
-    const ctxInput = target.getContextInput?.() ?? {};
+    const ctxInput = activeTarget.getContextInput?.() ?? {};
     const dictCtx = buildDictationContext({
       ...ctxInput,
       customVocabulary: ctxInput.customVocabulary ?? vs?.customVocabulary,
     });
 
-    const cur = target.getValue();
-    const sel = target.getSelection();
+    const cur = activeTarget.getValue();
+    const sel = activeTarget.getSelection();
     const startIdx = Math.max(0, Math.min(cur.length, sel.start));
     const endIdx = Math.max(startIdx, Math.min(cur.length, sel.end));
     const baseDraft = cur.slice(0, startIdx) + cur.slice(endIdx);
 
     this.activeScopeKey = scopeKey;
-    this.activePersistentDraftKey = target.persistentDraftKey ?? null;
+    this.activePersistentDraftKey = activeTarget.persistentDraftKey ?? null;
     this.activeContextPrompt = dictCtx.prompt;
     this.activeContextualStrings = dictCtx.terms;
-    this.activeRecognitionFactory = target.recognitionFactory;
+    this.activeRecognitionFactory = activeTarget.recognitionFactory;
     this.anchor = {
       baseValue: cur,
       cancelCursor: startIdx,
@@ -792,30 +944,7 @@ class VoiceDictationController {
         this.resetToIdle();
         return;
       }
-      for (let i = 0; i < ev.results.length; i++) {
-        const res = ev.results[i];
-        const piece = (res?.[0]?.transcript ?? '').trim();
-        const isFinal = Boolean(res?.isFinal);
-        if (piece) {
-          this.webkitSegments[i] = { text: piece, isFinal };
-        } else if (this.webkitSegments[i] && isFinal) {
-          this.webkitSegments[i] = { ...this.webkitSegments[i], isFinal: true };
-        }
-      }
-      if (ev.results.length < this.webkitSegments.length) {
-        const prefixJoined = joinWebkitSegments(this.webkitSegments.slice(0, ev.results.length));
-        let allTrailingMerged = true;
-        for (let i = ev.results.length; i < this.webkitSegments.length; i++) {
-          const tail = (this.webkitSegments[i]?.text ?? '').trim();
-          if (tail && !prefixJoined.includes(tail)) {
-            allTrailingMerged = false;
-            break;
-          }
-        }
-        if (allTrailingMerged) {
-          this.webkitSegments.length = ev.results.length;
-        }
-      }
+      this.webkitSegments = mergeWebkitResultSegments(this.webkitSegments, ev.results);
       const transcript = joinWebkitSegments(this.webkitSegments);
       if (!transcript) return;
       this.applyLiveTranscript(transcript);
@@ -1039,7 +1168,7 @@ class VoiceDictationController {
         if (this.gen !== myGen) return;
         const text = (res.text ?? '').trim();
         if (text) {
-          this.applyLiveTranscript(text);
+          this.applyCompletedWavTranscript(text);
         }
       } catch (err) {
         if (this.gen !== myGen) return;
@@ -1072,16 +1201,25 @@ class VoiceDictationController {
         });
         if (this.gen !== myGen) return;
         const cleaned = (res.text ?? '').trim();
-        if (cleaned && this.readActiveDraftValue() === anchor.lastWritten) {
-          const next = insertTranscriptAtSelection(
-            anchor.polishBaseDraft,
-            cleaned,
-            anchor.polishStart,
-            anchor.polishStart,
-          );
-          anchor.lastWritten = next.value;
-          anchor.lastCursor = next.cursor;
-          this.writeActiveDraftValue(next.value);
+        if (cleaned) {
+          if (this.readActiveDraftValue() === anchor.lastWritten) {
+            const next = insertTranscriptAtSelection(
+              anchor.polishBaseDraft,
+              cleaned,
+              anchor.polishStart,
+              anchor.polishStart,
+            );
+            anchor.lastWritten = next.value;
+            anchor.lastCursor = next.cursor;
+            this.writeActiveDraftValue(next.value);
+          } else if (cleaned !== rawSpan) {
+            toast('检测到草稿已手动修改，已保留当前内容', 'info', {
+              label: '复制纠偏文本',
+              onClick: () => {
+                void navigator.clipboard?.writeText?.(cleaned);
+              },
+            });
+          }
         }
       } catch {
         if (this.gen !== myGen) return;
@@ -1096,9 +1234,15 @@ class VoiceDictationController {
 
   async cancel(): Promise<void> {
     if (this.snapshot.phase === 'idle') return;
+    const isFinalizing =
+      this.snapshot.phase === 'stopping' ||
+      this.snapshot.phase === 'transcribing' ||
+      this.snapshot.phase === 'polishing';
     const anchor = this.anchor;
     const cur = this.readActiveDraftValue();
-    const shouldRestore = Boolean(anchor && cur === anchor.lastWritten && cur !== anchor.baseValue);
+    const shouldRestore = Boolean(
+      !isFinalizing && anchor && cur === anchor.lastWritten && cur !== anchor.baseValue,
+    );
     const restoreVal = anchor?.baseValue ?? '';
     const restoreCursor = anchor?.cancelCursor;
 

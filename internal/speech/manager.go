@@ -44,17 +44,29 @@ func NewManagerWithStarter(starter StreamStarter) *Manager {
 	return &Manager{starter: starter}
 }
 
-// Run starts a serialized live microphone session for sessionID, forwards structured events
-// to onEvent, and blocks until the session terminates and all resources are released.
-// Starting a new session cancels and waits for any prior generation to finish teardown first.
-func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions, onEvent func(StreamEvent)) error {
+// SessionHandle represents a synchronously registered generation on a Manager.
+// Stop/Cancel calls on Manager matching its sessionID are guaranteed to match
+// as soon as Begin returns, before Run executes hardware startup.
+type SessionHandle struct {
+	mgr         *Manager
+	ms          *managedSession
+	prev        *managedSession
+	ctx         context.Context
+	opts        StreamOptions
+	onEvent     func(StreamEvent)
+	runOnce     sync.Once
+}
+
+// Begin synchronously registers sessionID as the active generation (cancelling any prior
+// generation) and returns a SessionHandle whose Run() executes the session lifecycle.
+func (m *Manager) Begin(ctx context.Context, sessionID string, opts StreamOptions, onEvent func(StreamEvent)) (*SessionHandle, error) {
 	startCtx, startCancel := context.WithCancel(ctx)
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		startCancel()
-		return ErrManagerClosed
+		return nil, ErrManagerClosed
 	}
 	m.gen++
 	ms := &managedSession{
@@ -74,6 +86,44 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions,
 		}
 	}
 	m.mu.Unlock()
+
+	return &SessionHandle{
+		mgr:     m,
+		ms:      ms,
+		prev:    prev,
+		ctx:     ctx,
+		opts:    opts,
+		onEvent: onEvent,
+	}, nil
+}
+
+// Run starts a serialized live microphone session for sessionID, forwards structured events
+// to onEvent, and blocks until the session terminates and all resources are released.
+// Starting a new session cancels and waits for any prior generation to finish teardown first.
+func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions, onEvent func(StreamEvent)) error {
+	h, err := m.Begin(ctx, sessionID, opts, onEvent)
+	if err != nil {
+		return err
+	}
+	return h.Run()
+}
+
+// Run executes the registered generation lifecycle until teardown completes.
+func (h *SessionHandle) Run() error {
+	var runErr error
+	h.runOnce.Do(func() {
+		runErr = h.run()
+	})
+	return runErr
+}
+
+func (h *SessionHandle) run() error {
+	m := h.mgr
+	ms := h.ms
+	prev := h.prev
+	ctx := h.ctx
+	opts := h.opts
+	onEvent := h.onEvent
 
 	var (
 		emitMu    sync.Mutex
@@ -98,7 +148,7 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions,
 	}
 
 	defer func() {
-		startCancel()
+		ms.startCancel()
 		m.mu.Lock()
 		if m.active == ms {
 			m.active = nil
@@ -125,7 +175,7 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions,
 		return nil
 	}
 
-	sess, err := m.starter(startCtx, opts, emit)
+	sess, err := m.starter(ms.startCtx, opts, emit)
 	if err != nil {
 		m.mu.Lock()
 		cancelled := ms.pendingCancel || m.closed || m.active != ms
@@ -154,10 +204,19 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions,
 	}
 
 	// Bridge external ctx cancellation if starter did not already observe startCtx.
+	// Wait for the watcher goroutine to exit before returning so defer ms.startCancel()
+	// can never race with a completed graceful Stop() and spuriously invoke sess.Cancel().
 	watchStop := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
-		case <-startCtx.Done():
+		case <-ms.startCtx.Done():
+			select {
+			case <-watchStop:
+				return
+			default:
+			}
 			sess.Cancel()
 		case <-watchStop:
 		}
@@ -165,6 +224,7 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts StreamOptions,
 
 	<-sess.Done()
 	close(watchStop)
+	<-watchDone
 	return nil
 }
 

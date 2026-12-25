@@ -6,7 +6,10 @@ import {
   VoiceInputButton,
   insertTranscriptAtSelection,
 } from '../src/session/VoiceInputButton';
-import { voiceDictationController } from '../src/lib/voiceDictation';
+import {
+  mergeWebkitResultSegments,
+  voiceDictationController,
+} from '../src/lib/voiceDictation';
 import { composerDrafts } from '../src/lib/drafts';
 import { api } from '../src/lib/api';
 import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
@@ -600,4 +603,183 @@ test('VoiceInputButton rebases cancel snapshot after manual edit and restarts on
   expect(ta.value).toBe('初始语音手改ok');
   await act(async () => host.querySelector('button[aria-label="取消听写"]').click());
   expect(ta.value).toBe('初始语音手改');
+});
+
+test('mergeWebkitResultSegments preserves repeated trailing words and avoids duplicating merged middle segments', () => {
+  const mkResults = (items) => items.map(([text, isFinal]) => ({ isFinal, length: 1, 0: { transcript: text } }));
+
+  // Repeated word in tail ("再检查一次", "再") -> partial finalize ("再检查一次，") must NOT swallow "再".
+  const caseA = mergeWebkitResultSegments(
+    [
+      { text: '再检查一次', isFinal: false },
+      { text: '再', isFinal: false },
+    ],
+    mkResults([['再检查一次，', true]]),
+  );
+  expect(caseA.map((s) => s.text)).toEqual(['再检查一次，', '再']);
+
+  // 3 segments where first two merge into 1 and 3rd is omitted -> must NOT duplicate 2nd segment and must keep 3rd.
+  const caseB = mergeWebkitResultSegments(
+    [
+      { text: '甲', isFinal: false },
+      { text: '乙', isFinal: false },
+      { text: '丙', isFinal: false },
+    ],
+    mkResults([['甲乙', true]]),
+  );
+  expect(caseB.map((s) => s.text)).toEqual(['甲乙', '丙']);
+
+  // 3 segments where first two merge and 3rd shifts to index 1 -> must NOT duplicate 3rd segment.
+  const caseC = mergeWebkitResultSegments(
+    [
+      { text: '甲', isFinal: false },
+      { text: '乙', isFinal: false },
+      { text: '丙', isFinal: false },
+    ],
+    mkResults([
+      ['甲乙', true],
+      ['丙', false],
+    ]),
+  );
+  expect(caseC.map((s) => s.text)).toEqual(['甲乙', '丙']);
+
+  // English full merge with punctuation and casing change -> zero duplication.
+  const caseD = mergeWebkitResultSegments(
+    [
+      { text: 'hello', isFinal: false },
+      { text: 'world', isFinal: false },
+    ],
+    mkResults([['Hello, world!', true]]),
+  );
+  expect(caseD.map((s) => s.text)).toEqual(['Hello, world!']);
+});
+
+test('starting dictation in session B while session A is polishing does not roll back session A draft', async () => {
+  let resolvePolishA;
+  const recA = createFakeRecognition();
+  const recB = createFakeRecognition();
+
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: false,
+      hasApiKey: false,
+      polishEnabled: true,
+      polishEndpointUrl: 'http://127.0.0.1:11434/v1/chat/completions',
+    },
+  });
+  voiceDictationController.setTestHooks({
+    polishAudioText: () =>
+      new Promise((resolve) => {
+        resolvePolishA = resolve;
+      }),
+  });
+
+  composerDrafts.set('task-a', { text: '原A：', refIds: [] });
+  await act(async () => {
+    root.render(
+      createElement(Harness, {
+        key: 'task-a:draft',
+        initial: '原A：',
+        scopeKey: 'task-a:draft',
+        persistentDraftKey: 'task-a',
+        recognitionFactory: () => recA,
+      }),
+    );
+  });
+
+  await act(async () => host.querySelector('button[aria-label="语音输入"]').click());
+  await act(async () => {
+    recA.onresult({ results: [{ isFinal: true, length: 1, 0: { transcript: '黑笔8' } }] });
+  });
+  // Sync draft to composerDrafts before switching to task B, mirroring SessionComposer.
+  composerDrafts.set('task-a', { text: '原A：黑笔8', refIds: [] });
+
+  await act(async () => host.querySelector('button[aria-label="完成听写"]').click());
+  await act(async () => {
+    recA.onend();
+  });
+  expect(voiceDictationController.getSnapshot().phase).toBe('polishing');
+
+  // Switch to session B while session A is polishing and try starting mic in B.
+  await act(async () => {
+    root.render(
+      createElement(Harness, {
+        key: 'task-b:draft',
+        initial: '会话B',
+        scopeKey: 'task-b:draft',
+        persistentDraftKey: 'task-b',
+        recognitionFactory: () => recB,
+      }),
+    );
+  });
+  await act(async () => host.querySelector('button[aria-label="语音输入"]').click());
+
+  // Session B must NOT preempt or roll back session A!
+  expect(recB.start).not.toHaveBeenCalled();
+  expect(composerDrafts.get('task-a').text).toBe('原A：黑笔8');
+
+  // Resolve session A's polish -> session A receives the polished result intact.
+  await act(async () => {
+    resolvePolishA({ text: 'Hebi8' });
+    await Promise.resolve();
+  });
+  expect(composerDrafts.get('task-a').text).toBe('原A：Hebi8');
+  expect(voiceDictationController.getSnapshot().phase).toBe('idle');
+});
+
+test('manual edits made while WAV transcription is pending are preserved alongside the transcribed text', async () => {
+  let resolveTranscribe;
+  voiceDictationController.setTestHooks({
+    hasRecorderSupport: () => true,
+    audioRecorderFactory: async () => ({
+      stop: async () => ({
+        blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }),
+        durationMs: 300,
+        usedBareFallback: false,
+        sampleCount: 4800,
+      }),
+      cancel: vi.fn(),
+      isUsedBareFallback: () => false,
+    }),
+    transcribeAudio: () =>
+      new Promise((resolve) => {
+        resolveTranscribe = resolve;
+      }),
+    polishAudioText: async ({ text }) => ({ text: text.replace('黑笔8', 'Hebi8') }),
+  });
+
+  store.setState({
+    voiceSettings: {
+      provider: 'external',
+      hubNativeAvailable: false,
+      endpointUrl: 'http://127.0.0.1:8000',
+      hasApiKey: false,
+      polishEnabled: true,
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(Harness, { key: 'wav-edit', initial: '原文', scopeKey: 'wav-edit' }));
+  });
+  await act(async () => host.querySelector('button[aria-label="语音输入"]').click());
+  await act(async () => host.querySelector('button[aria-label="完成听写"]').click());
+  expect(voiceDictationController.getSnapshot().phase).toBe('transcribing');
+
+  // User manually appends "补充" while waiting for /api/audio/transcribe.
+  const ta = host.querySelector('textarea');
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+  await act(async () => {
+    setter.call(ta, '原文补充');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(ta.value).toBe('原文补充');
+
+  // Transcription resolves -> manual edit "原文补充" is preserved AND transcribed text is inserted + polished!
+  await act(async () => {
+    resolveTranscribe({ text: '黑笔8完成' });
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(ta.value).toBe('原文补充Hebi8完成');
 });

@@ -299,3 +299,34 @@ func TestCLISpeechListenNDJSONAndInteractive(t *testing.T) {
 		t.Fatalf("expected listening status on stderr, got %q", stderr.String())
 	}
 }
+
+func TestCLISpeechListenEarlyCancelAndEOFNeverHang(t *testing.T) {
+	restoreSpeechCLIHooks(t)
+	cliSpeechNewManagerFn = func() *speech.Manager {
+		return speech.NewManagerWithStarter(func(ctx context.Context, opts speech.StreamOptions, onEvent func(speech.StreamEvent)) (speech.LiveSession, error) {
+			onEvent(speech.StreamEvent{Type: "listening", Engine: speech.EngineAppleNative})
+			return &cliFakeLiveSession{done: make(chan struct{})}, nil
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"immediate-cancel", "cancel\n"},
+		{"immediate-eof", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				var stdout, stderr bytes.Buffer
+				err := runSpeech(context.Background(), []string{"listen", "--ndjson"}, strings.NewReader(tc.input), &stdout, &stderr)
+				if err != nil {
+					t.Fatalf("iter %d: unexpected error: %v", i, err)
+				}
+				if !strings.Contains(stdout.String(), `"type":"ended"`) {
+					t.Fatalf("iter %d: missing ended event in %q", i, stdout.String())
+				}
+			}
+		})
+	}
+}

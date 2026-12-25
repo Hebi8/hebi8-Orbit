@@ -27,6 +27,7 @@ const (
 	maxVoiceContextRunes   = 4000
 	maxVoiceVocabRunes     = 8000
 	maxVoiceModelRunes     = 256
+	defaultVoicePolishModel = "gpt-4o-mini"
 )
 
 func (s *Server) probeNativeSpeech() speech.Status {
@@ -138,6 +139,41 @@ func resolvePolishEndpointURL(polishEndpoint, asrEndpoint string) string {
 		prefix = strings.TrimRight(u.Path[:idx], "/")
 	}
 	return u.Scheme + "://" + u.Host + prefix + "/v1/chat/completions"
+}
+
+func normalizedURLOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// shouldSendAPIKeyToPolish prevents leaking an external ASR API key to an unrelated Polish origin.
+// It sends the key only when Polish derives from endpointUrl, shares the exact same origin as endpointUrl,
+// or endpointUrl is empty (meaning the key was configured solely for cloud Polish alongside native ASR).
+func shouldSendAPIKeyToPolish(vs store.VoiceSettings, polishTargetURL string) bool {
+	if strings.TrimSpace(vs.APIKey) == "" {
+		return false
+	}
+	if strings.TrimSpace(vs.PolishEndpointURL) == "" || strings.TrimSpace(vs.EndpointURL) == "" {
+		return true
+	}
+	a := normalizedURLOrigin(polishTargetURL)
+	b := normalizedURLOrigin(vs.EndpointURL)
+	return a != "" && a == b
 }
 
 func redactSecret(msg, secret string) string {
@@ -439,12 +475,12 @@ func (s *Server) forwardExternalTranscribe(
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err == nil {
-		return strings.TrimSpace(parsed.Text), nil
+		return redactSecret(strings.TrimSpace(parsed.Text), vs.APIKey), nil
 	}
 	// Support plain-text ASR responses as a clean fallback.
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/plain") {
-		return strings.TrimSpace(string(respBody)), nil
+		return redactSecret(strings.TrimSpace(string(respBody)), vs.APIKey), nil
 	}
 	return "", fmt.Errorf("invalid JSON response from external ASR upstream")
 }
@@ -491,10 +527,7 @@ func (s *Server) handleAudioPolish(w http.ResponseWriter, r *http.Request) {
 
 	model := strings.TrimSpace(vs.PolishModel)
 	if model == "" {
-		model = strings.TrimSpace(vs.Model)
-	}
-	if model == "" {
-		model = "gpt-4o-mini"
+		model = defaultVoicePolishModel
 	}
 
 	var userPrompt strings.Builder
@@ -530,7 +563,7 @@ func (s *Server) handleAudioPolish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if vs.APIKey != "" {
+	if shouldSendAPIKeyToPolish(vs, targetURL) {
 		httpReq.Header.Set("Authorization", "Bearer "+vs.APIKey)
 	}
 
@@ -570,7 +603,7 @@ func (s *Server) handleAudioPolish(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadGateway, "ERR_POLISH_UPSTREAM", "invalid JSON response from polish upstream")
 		return
 	}
-	cleaned := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	cleaned := strings.TrimSpace(redactSecret(parsed.Choices[0].Message.Content, vs.APIKey))
 	if cleaned == "" {
 		cleaned = rawText
 	}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -238,6 +239,8 @@ func ensureDarwinSpeech() error {
 }
 
 func withAutoreleasePool(fn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	pool := objcAutoreleasePoolPush()
 	defer objcAutoreleasePoolPop(pool)
 	fn()
