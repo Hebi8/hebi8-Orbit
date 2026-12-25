@@ -21,9 +21,14 @@ import (
 )
 
 // SetFencedForTest toggles the Hub handover fence flag in integration tests to verify
-// WakeClaimLoop pause/resume behavior across handover rollbacks.
+// WakeClaimLoop pause/resume behavior across handover rollbacks. When fencing, it drains
+// admitted writeGate holders (matching handleHubHandover).
 func (s *Server) SetFencedForTest(fenced bool) {
 	s.fenced.Store(fenced)
+	if fenced {
+		s.writeGate.Lock()
+		s.writeGate.Unlock()
+	}
 }
 
 func (s *Server) SettleTerminalAttemptForTest(ctx context.Context, taskID, attemptID string, state protocol.AttemptState) {

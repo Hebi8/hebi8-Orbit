@@ -54,6 +54,10 @@ func TestHandoverFullTableLosslessAndRecovery(t *testing.T) {
 	_ = json.Unmarshal(raw, &tPrimary)
 	dfPrimary := col.waitTask(t, tPrimary.Task.TaskID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfPrimary, "prov-p1", "Primary ready for handover", protocol.AttemptSucceeded)
+	waitForCondition(t, 5*time.Second, "primary terminal orchestration settled", func() bool {
+		unsettled, uErr := env.st.ListUnsettledAttempts(ctx)
+		return uErr == nil && len(unsettled) == 0
+	})
 
 	// 3. Seed webhook_sources (HMAC) + armed wake_gates + triggered undelivered wake_gate.
 	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/webhooks", map[string]any{
@@ -82,27 +86,7 @@ func TestHandoverFullTableLosslessAndRecovery(t *testing.T) {
 		GateID string `json:"gate_id"`
 	}
 	_ = json.Unmarshal(raw, &armedGate)
-
-	// Seed an undelivered triggered wake_gate + undelivered fired delegation wakeup_edge + task_review_gates row.
 	now := time.Now().UnixMilli()
-	if _, err := env.st.WriteDB().ExecContext(ctx, `
-		INSERT INTO wake_gates (gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json, not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at)
-		VALUES ('wg_undeliv_ho', ?, 'Undelivered Triggered Gate', '["deploy=ok"]', '{"deploy=ok":"ok"}', '[]', 'Triggered prior to handover', '{}', 'triggered', 0, ?, ?, ?)
-	`, "task:"+tPrimary.Task.TaskID, now, now, now); err != nil {
-		t.Fatalf("seed undelivered wake_gate: %v", err)
-	}
-	if _, err := env.st.WriteDB().ExecContext(ctx, `
-		INSERT INTO wakeup_edges (edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at, fired_at)
-		VALUES ('edg_ho_1', ?, ?, 'delegation', 'on_terminal_once', 0, '{}', 'fired', 0, ?, ?)
-	`, tPrimary.Task.TaskID, tPrimary.Task.TaskID, now, now); err != nil {
-		t.Fatalf("seed wakeup_edge: %v", err)
-	}
-	if _, err := env.st.WriteDB().ExecContext(ctx, `
-		INSERT INTO task_review_gates (worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json, rubric, max_rounds, current_round, state, pending_step, revise_input_id, revise_attempt_id, last_verdict_summary, updated_at)
-		VALUES (?, ?, '', 'agy', '{}', 'handover rubric', 2, 1, 'approved', '', '', '', 'approved pre-handover', ?)
-	`, tPrimary.Task.TaskID, tPrimary.Task.TaskID, now); err != nil {
-		t.Fatalf("seed review_gate: %v", err)
-	}
 
 	// 4. Seed busd state: a no_wake direct message (via silent fanout / no_wake), an active schedule, and a subscription.
 	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/subscribe", map[string]any{
@@ -135,11 +119,32 @@ func TestHandoverFullTableLosslessAndRecovery(t *testing.T) {
 		t.Fatalf("silent @all before handover = %d: %s", code, string(raw))
 	}
 
-	// 5. Fence busd, snapshot bus.db, run handover.Bundle -> handover.Extract -> handover.Configure.
+	// 5. Fence Hub intake (draining admitted background writeGate goroutines) and fence busd,
+	// then seed undelivered triggered wake_gate + undelivered fired delegation wakeup_edge + task_review_gates
+	// before snapshotting bus.db and bundling orbit.sqlite.
+	env.srv.SetFencedForTest(true)
 	tmpBundle := shortTestDir(t, "h8oho*")
 	busSnap := filepath.Join(tmpBundle, "bus.db")
 	if err := env.srv.BusBridge().SetFence(ctx, true); err != nil {
 		t.Fatalf("SetFence(true): %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO wake_gates (gate_id, target_mailbox, title, required_facts_json, satisfied_facts_json, not_during_presence_json, wake_prompt, meta_json, state, bus_delivered, created_at, updated_at, triggered_at)
+		VALUES ('wg_undeliv_ho', ?, 'Undelivered Triggered Gate', '["deploy=ok"]', '{"deploy=ok":"ok"}', '[]', 'Triggered prior to handover', '{}', 'triggered', 0, ?, ?, ?)
+	`, "task:"+tPrimary.Task.TaskID, now, now, now); err != nil {
+		t.Fatalf("seed undelivered wake_gate: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO wakeup_edges (edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at, fired_at)
+		VALUES ('edg_ho_1', ?, ?, 'delegation', 'on_terminal_once', 0, '{}', 'fired', 0, ?, ?)
+	`, tPrimary.Task.TaskID, tPrimary.Task.TaskID, now, now); err != nil {
+		t.Fatalf("seed wakeup_edge: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO task_review_gates (worker_task_id, parent_task_id, reviewer_task_id, adapter, desired_config_json, rubric, max_rounds, current_round, state, pending_step, revise_input_id, revise_attempt_id, last_verdict_summary, updated_at)
+		VALUES (?, ?, '', 'agy', '{}', 'handover rubric', 2, 1, 'approved', '', '', '', 'approved pre-handover', ?)
+	`, tPrimary.Task.TaskID, tPrimary.Task.TaskID, now); err != nil {
+		t.Fatalf("seed review_gate: %v", err)
 	}
 	snapOK, err := env.srv.BusBridge().SnapshotTo(ctx, busSnap)
 	if err != nil || !snapOK {
