@@ -1418,10 +1418,7 @@ func createApprovalTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, runner
 		return err
 	}
 	*events = append(*events, ev)
-	participatedSummary := fmt.Sprintf("等待审批: %s（%s）", actionName, targetEnv)
-	if kind == protocol.ApprovalACPElicitation {
-		participatedSummary = fmt.Sprintf("等待回答: %s", actionName)
-	}
+	participatedSummary := formatApprovalHumanNotifySummary(kind, actionName, targetEnv)
 	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
 		return err
 	}

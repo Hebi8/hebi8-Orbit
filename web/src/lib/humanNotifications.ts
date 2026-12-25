@@ -81,15 +81,18 @@ export function parseHumanNotifyEvent(ev: EventRecord): HumanNotifySnapshot | nu
 
 /**
  * Coalesces a chronological batch of WS/replay events into the final per-task notification
- * snapshots and filters out any `action_required` snapshot whose blocking approval was already
- * expired, decided, or ended by `attempt.finished` later in the same batch.
+ * snapshots and filters out any `action_required` snapshot whose specific blocking approval was
+ * expired, decided, or ended by `attempt.finished` later in the same batch (rolling back to an
+ * earlier still-live approval or unread reply in the batch when one exists).
  */
 export function collectEffectiveHumanNotifySnapshots(events: readonly EventRecord[]): {
   active: HumanNotifySnapshot[];
   suppressed: Array<{ taskId: string; seq: number }>;
 } {
-  const finalByTask = new Map<string, HumanNotifySnapshot>();
+  const historyByTask = new Map<string, HumanNotifySnapshot[]>();
   const openApprovalsInBatch = new Map<string, Set<string>>();
+  const approvalIdByReqSeq = new Map<string, string>();
+  const settledSeqByApproval = new Map<string, number>();
   const latestApprovalReqSeq = new Map<string, number>();
   const latestApprovalSettledSeq = new Map<string, number>();
   const latestAttemptFinishedSeq = new Map<string, number>();
@@ -97,7 +100,14 @@ export function collectEffectiveHumanNotifySnapshots(events: readonly EventRecor
   for (const ev of events) {
     if (ev.kind === 'task.human_notify_updated') {
       const snap = parseHumanNotifyEvent(ev);
-      if (snap) finalByTask.set(snap.taskId, snap);
+      if (snap) {
+        let list = historyByTask.get(snap.taskId);
+        if (!list) {
+          list = [];
+          historyByTask.set(snap.taskId, list);
+        }
+        list.push(snap);
+      }
       continue;
     }
     const tid = ev.taskId ?? '';
@@ -109,6 +119,7 @@ export function collectEffectiveHumanNotifySnapshots(events: readonly EventRecor
         latestApprovalReqSeq.set(tid, ev.seq);
       }
       if (approvalId) {
+        approvalIdByReqSeq.set(`${tid}:${ev.seq}`, approvalId);
         let set = openApprovalsInBatch.get(tid);
         if (!set) {
           set = new Set<string>();
@@ -122,6 +133,10 @@ export function collectEffectiveHumanNotifySnapshots(events: readonly EventRecor
       }
       if (approvalId) {
         openApprovalsInBatch.get(tid)?.delete(approvalId);
+        const key = `${tid}:${approvalId}`;
+        if (ev.seq > (settledSeqByApproval.get(key) ?? 0)) {
+          settledSeqByApproval.set(key, ev.seq);
+        }
       }
     } else if (ev.kind === 'attempt.finished') {
       if (ev.seq > (latestAttemptFinishedSeq.get(tid) ?? 0)) {
@@ -131,24 +146,52 @@ export function collectEffectiveHumanNotifySnapshots(events: readonly EventRecor
     }
   }
 
+  const isActionSnapshotRetired = (snap: HumanNotifySnapshot): boolean => {
+    if (!snap.humanUnread || snap.humanNotifyKind !== 'action_required') return false;
+    const reqSeq = latestApprovalReqSeq.get(snap.taskId) ?? 0;
+    const settledSeq = latestApprovalSettledSeq.get(snap.taskId) ?? 0;
+    const finishedSeq = latestAttemptFinishedSeq.get(snap.taskId) ?? 0;
+    if (finishedSeq > snap.humanNotifySeq && finishedSeq > reqSeq) {
+      return true;
+    }
+    const approvalId = approvalIdByReqSeq.get(`${snap.taskId}:${snap.humanNotifySeq}`);
+    if (approvalId) {
+      const aprSettledSeq = settledSeqByApproval.get(`${snap.taskId}:${approvalId}`) ?? 0;
+      if (aprSettledSeq > snap.humanNotifySeq) {
+        return true;
+      }
+      return false;
+    }
+    const stillOpenCount = openApprovalsInBatch.get(snap.taskId)?.size ?? 0;
+    return settledSeq > snap.humanNotifySeq && settledSeq > reqSeq && stillOpenCount === 0;
+  };
+
   const active: HumanNotifySnapshot[] = [];
   const suppressed: Array<{ taskId: string; seq: number }> = [];
-  for (const snap of finalByTask.values()) {
-    if (snap.humanUnread && snap.humanNotifyKind === 'action_required') {
-      const reqSeq = latestApprovalReqSeq.get(snap.taskId) ?? 0;
-      const settledSeq = latestApprovalSettledSeq.get(snap.taskId) ?? 0;
-      const finishedSeq = latestAttemptFinishedSeq.get(snap.taskId) ?? 0;
-      const stillOpenCount = openApprovalsInBatch.get(snap.taskId)?.size ?? 0;
-      const finishedAfterAction = finishedSeq > snap.humanNotifySeq && finishedSeq > reqSeq;
-      const settledWithoutRemaining = settledSeq > snap.humanNotifySeq && settledSeq > reqSeq && stillOpenCount === 0;
-      if (finishedAfterAction || settledWithoutRemaining) {
-        if (snap.humanNotifySeq > 0) {
-          suppressed.push({ taskId: snap.taskId, seq: snap.humanNotifySeq });
-        }
-        continue;
+  for (const [taskId, history] of historyByTask) {
+    const latest = history[history.length - 1];
+    if (!latest) continue;
+    if (!isActionSnapshotRetired(latest)) {
+      active.push(latest);
+      continue;
+    }
+    const ackFloor = latest.humanAckSeq ?? 0;
+    let fallback: HumanNotifySnapshot | undefined;
+    for (let i = history.length - 2; i >= 0; i--) {
+      const cand = history[i];
+      if (!cand.humanSubscribed || !cand.humanUnread || cand.humanNotifySeq <= ackFloor) {
+        break;
+      }
+      if (!isActionSnapshotRetired(cand)) {
+        fallback = cand;
+        break;
       }
     }
-    active.push(snap);
+    if (fallback) {
+      active.push(fallback);
+    } else if (latest.humanNotifySeq > 0) {
+      suppressed.push({ taskId, seq: latest.humanNotifySeq });
+    }
   }
   return { active, suppressed };
 }

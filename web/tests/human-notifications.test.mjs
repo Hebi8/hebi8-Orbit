@@ -538,4 +538,52 @@ test('replay filtering suppresses expired action_required alerts, restores prior
   expect(res3.suppressed).toHaveLength(0);
   expect(res3.active).toHaveLength(1);
   expect(res3.active[0].humanNotifyKind).toBe('action_required');
+
+  // 4. Multi-approval batch where the LATEST approval (B) expires while the earlier approval (A) remains open
+  // MUST fall back to A and notify A (never notifying the already-cancelled B).
+  const cancelLatestBatch = [
+    { seq: 130, kind: 'approval.requested', taskId: 'tsk_multi_latest', payload: { approvalId: 'apr_la' } },
+    {
+      seq: 131,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_multi_latest',
+      payload: {
+        taskId: 'tsk_multi_latest',
+        title: 'Concurrent Latest Cancel',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 130,
+        humanNotifyKind: 'action_required',
+        humanNotifySummary: '等待审批: cmd_alpha（local）',
+      },
+    },
+    { seq: 132, kind: 'approval.requested', taskId: 'tsk_multi_latest', payload: { approvalId: 'apr_lb' } },
+    {
+      seq: 133,
+      kind: 'task.human_notify_updated',
+      taskId: 'tsk_multi_latest',
+      payload: {
+        taskId: 'tsk_multi_latest',
+        title: 'Concurrent Latest Cancel',
+        humanSubscribed: true,
+        humanUnread: true,
+        humanAckSeq: 0,
+        humanNotifySeq: 132,
+        humanNotifyKind: 'action_required',
+        humanNotifySummary: '等待审批: cmd_beta（local）',
+      },
+    },
+    { seq: 134, kind: 'approval.expired', taskId: 'tsk_multi_latest', payload: { approvalId: 'apr_lb', newState: 'expired' } },
+  ];
+  const res4 = collectEffectiveHumanNotifySnapshots(cancelLatestBatch);
+  expect(res4.suppressed).toHaveLength(0);
+  expect(res4.active).toHaveLength(1);
+  expect(res4.active[0].humanNotifySeq).toBe(130);
+  expect(res4.active[0].humanNotifySummary).toBe('等待审批: cmd_alpha（local）');
+  alerts.length = 0;
+  for (const snap of res4.active) dispatcher.observe(snap);
+  expect(alerts).toEqual([
+    { title: 'Concurrent Latest Cancel', body: '等待审批: cmd_alpha（local）', tag: 'orbit-task-tsk_multi_latest' },
+  ]);
 });

@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -862,5 +863,125 @@ func TestExpiredOrCancelledApprovalRevokesStaleActionRequiredAndPreservesPriorUn
 	}
 	if !sawHealEv {
 		t.Fatalf("expected ScanExpiredApprovals to emit EventTaskHumanNotifyUpdated(unread=false) for healed row, got %+v", scanEvs)
+	}
+
+	// Case D: Concurrent approvals A then B where LATEST approval B cancels while A remains pending
+	// MUST roll humanNotifySummary & humanNotifySeq back to still-open A (never leaving cancelled B).
+	crD, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "demo-app", Title: "Cancel Latest Concurrent Approval", Goal: "Run parallel tools",
+		RequiredCapability: "primary-dev", Adapter: protocol.AdapterAgy,
+		CreatedBy: protocol.TaskCreatedByHuman, MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace, CreateAttempt: true,
+		ActorKind: protocol.ActorHuman, ActorID: "human",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask D: %v", err)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, crD.Attempt.AttemptID, "ri_rev_d")
+	ingDReq, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_d", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crD.Attempt.AttemptID, LeaseToken: crD.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1, EventID: "rev_d_req_a", FrameType: protocol.OutboxFrameApprovalRequest, TS: now + 30,
+				Payload: map[string]any{
+					"approvalId": "apr_rev_d_a", "actionName": "cmd_alpha", "targetEnv": "local", "payloadSha256": "sha_rev_d_a",
+					"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+				},
+			},
+			{
+				OutboxSeq: 2, EventID: "rev_d_req_b", FrameType: protocol.OutboxFrameApprovalRequest, TS: now + 31,
+				Payload: map[string]any{
+					"approvalId": "apr_rev_d_b", "actionName": "cmd_beta", "targetEnv": "local", "payloadSha256": "sha_rev_d_b",
+					"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("two approvals D: %v", err)
+	}
+	var reqASeq, reqBSeq int64
+	for _, ev := range ingDReq.Events {
+		if ev.Kind == protocol.EventApprovalRequested {
+			switch ev.Payload["approvalId"] {
+			case "apr_rev_d_a":
+				reqASeq = ev.Seq
+			case "apr_rev_d_b":
+				reqBSeq = ev.Seq
+			}
+		}
+	}
+	ingDCancelB, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_d", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crD.Attempt.AttemptID, LeaseToken: crD.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 3, EventID: "rev_d_cancel_b", FrameType: protocol.OutboxFrameApprovalAck, TS: now + 32,
+			Payload: map[string]any{"approvalId": "apr_rev_d_b", "outcome": string(protocol.ApprovalExpired), "rpcCancelled": true},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("cancel latest approval B in D: %v", err)
+	}
+	tDAfterCancelB, _ := st.GetTask(ctx, crD.Task.TaskID)
+	if !tDAfterCancelB.HumanUnread || tDAfterCancelB.HumanNotifyKind != "action_required" ||
+		tDAfterCancelB.HumanNotifySeq != reqASeq || !strings.Contains(tDAfterCancelB.HumanNotifySummary, "cmd_alpha") {
+		t.Fatalf("expected rollback to still-open approval A (seq=%d cmd_alpha), got %+v", reqASeq, tDAfterCancelB)
+	}
+	sawRollbackToA := false
+	for _, ev := range ingDCancelB.Events {
+		if ev.Kind == protocol.EventTaskHumanNotifyUpdated && ev.Payload["taskId"] == crD.Task.TaskID {
+			if ev.Payload["humanNotifySeq"] == reqASeq && ev.Payload["clearedActionSeq"] == reqBSeq {
+				sawRollbackToA = true
+			}
+		}
+	}
+	if !sawRollbackToA {
+		t.Fatalf("expected EventTaskHumanNotifyUpdated rolling back from B(%d) to A(%d), got %+v", reqBSeq, reqASeq, ingDCancelB.Events)
+	}
+
+	// Case E: Agent-spawned child session emits Say BEFORE first human subscription, then human subscribes,
+	// then an approval is requested and cancelled -> pre-subscription Say MUST NOT be marked unread!
+	crE, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "demo-app", ParentTaskID: crA.Task.TaskID,
+		Title: "Pre-Subscribe Say Guard", Goal: "Background child work",
+		RequiredCapability: "primary-dev", Adapter: protocol.AdapterAgy,
+		CreatedBy: protocol.TaskCreatedByHuman, MachineID: "hub-node",
+		Isolation: protocol.IsolationInPlace, CreateAttempt: true,
+		ActorKind: protocol.ActorAgent, ActorID: "agent",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask E child: %v", err)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, crE.Attempt.AttemptID, "ri_rev_e")
+	if _, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, crE.Task.TaskID, crE.Attempt.AttemptID, "agent:hub-node", "Pre-subscription historical child note", "", "idem-rev-e-pre", false); err != nil {
+		t.Fatalf("pre-subscribe bus_say E: %v", err)
+	}
+	subE, _, err := st.SetTaskHumanSubscription(ctx, crE.Task.TaskID, true, "human")
+	if err != nil {
+		t.Fatalf("subscribe child E: %v", err)
+	}
+	if !subE.HumanSubscribed || subE.HumanUnread || subE.HumanAckSeq != subE.HumanNotifySeq {
+		t.Fatalf("expected clean initial subscription watermark on child E, got %+v", subE)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_rev_e", protocol.AttemptOutboxBatchFrame{
+		AttemptID: crE.Attempt.AttemptID, LeaseToken: crE.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{
+				OutboxSeq: 1, EventID: "rev_e_req", FrameType: protocol.OutboxFrameApprovalRequest, TS: now + 40,
+				Payload: map[string]any{
+					"approvalId": "apr_rev_e1", "actionName": "cmd_e", "payloadSha256": "sha_rev_e1",
+					"options": []map[string]any{{"id": "allow", "label": "Allow", "kind": "allow_once"}},
+				},
+			},
+			{
+				OutboxSeq: 2, EventID: "rev_e_cancel", FrameType: protocol.OutboxFrameApprovalAck, TS: now + 41,
+				Payload: map[string]any{"approvalId": "apr_rev_e1", "outcome": string(protocol.ApprovalExpired), "rpcCancelled": true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("request+cancel approval on child E: %v", err)
+	}
+	tEAfter, _ := st.GetTask(ctx, crE.Task.TaskID)
+	if tEAfter.HumanUnread || tEAfter.HumanNotifyKind != "" {
+		t.Fatalf("pre-subscription Say must NEVER become unread after later approval cancel, got %+v", tEAfter)
 	}
 }

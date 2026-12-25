@@ -381,10 +381,19 @@ func advanceHumanNotifyTx(
 	return &ev, nil
 }
 
-// clearStaleActionRequiredNotifyTx revokes a lingering unread action_required human notification
-// once a task has zero remaining active pending approvals. If an earlier unread visible Say or
-// formal Response exists after human_ack_seq, it restores that unread notification; otherwise it
-// advances human_ack_seq to cover the retired action_required watermark and clears unread state.
+func formatApprovalHumanNotifySummary(kind protocol.ApprovalKind, actionName, targetEnv string) string {
+	if kind == protocol.ApprovalACPElicitation {
+		return fmt.Sprintf("等待回答: %s", actionName)
+	}
+	return fmt.Sprintf("等待审批: %s（%s）", actionName, targetEnv)
+}
+
+// clearStaleActionRequiredNotifyTx reconciles an unread action_required human notification
+// when an approval expires, cancels, or settles:
+// - If another live pending approval remains on the active attempt, it rolls the notification
+//   back to the latest remaining live approval (when the retired approval owned notifySeq).
+// - Otherwise, if an earlier unread visible Say or formal Response exists after human_ack_seq,
+//   it restores that unread notification; else it advances human_ack_seq and clears unread state.
 func clearStaleActionRequiredNotifyTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -421,9 +430,9 @@ func clearStaleActionRequiredNotifyTx(
 		return err
 	}
 
-	var remainingPending int
-	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-		SELECT COUNT(*)
+	var liveApprovalID, liveKind, liveActionName, liveTargetEnv string
+	liveErr := tx.QueryRowContext(ctx, fmt.Sprintf(`
+		SELECT ap.approval_id, ap.kind, ap.action_name, ap.target_env
 		FROM approvals ap
 		JOIN tasks t ON t.task_id = ap.task_id
 		JOIN attempts a ON a.attempt_id = ap.attempt_id
@@ -431,48 +440,116 @@ func clearStaleActionRequiredNotifyTx(
 		  AND ap.attempt_id = t.active_attempt_id
 		  AND a.state IN (%s)
 		  AND ap.state = 'pending'
-	`, protocol.SQLInClause(protocol.ActiveAttemptStates)), taskID).Scan(&remainingPending); err != nil {
-		return err
-	}
-	if remainingPending > 0 {
-		return nil
+		ORDER BY ap.created_at DESC, ap.rowid DESC
+		LIMIT 1
+	`, protocol.SQLInClause(protocol.ActiveAttemptStates)), taskID).Scan(&liveApprovalID, &liveKind, &liveActionName, &liveTargetEnv)
+	if liveErr != nil && !errors.Is(liveErr, sql.ErrNoRows) {
+		return liveErr
 	}
 
 	clearedActionSeq := notifySeq
-	prevSeq, prevKind, prevSummary, hasPrior, err := findPriorUnreadHumanNotifyTx(ctx, tx, taskID, ackSeq, clearedActionSeq)
-	if err != nil {
-		return err
-	}
-
 	var nextAckSeq, nextNotifySeq int64
 	var nextKind, nextSummary string
-	if hasPrior {
-		nextAckSeq = ackSeq
-		nextNotifySeq = prevSeq
-		nextKind = prevKind
-		nextSummary = prevSummary
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE human_participated_tasks
-			SET human_notify_seq = ?,
-			    human_notify_kind = ?,
-			    human_notify_summary = ?
+
+	if liveErr == nil {
+		var liveReqSeq int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(seq), 0)
+			FROM events
 			WHERE task_id = ?
-		`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
+			  AND kind = ?
+			  AND COALESCE(json_extract(payload_json, '$.approvalId'), '') = ?
+		`, taskID, string(protocol.EventApprovalRequested), liveApprovalID).Scan(&liveReqSeq); err != nil {
 			return err
 		}
+		liveSummary := compactOneLineSummary(
+			formatApprovalHumanNotifySummary(protocol.ApprovalKind(liveKind), liveActionName, liveTargetEnv),
+			220,
+		)
+		if liveReqSeq == 0 {
+			liveReqSeq = notifySeq
+		}
+		if liveReqSeq == notifySeq && liveSummary == nSummary {
+			return nil
+		}
+		if liveReqSeq > ackSeq {
+			nextAckSeq = ackSeq
+			nextNotifySeq = liveReqSeq
+			nextKind = "action_required"
+			nextSummary = liveSummary
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET human_notify_seq = ?,
+				    human_notify_kind = ?,
+				    human_notify_summary = ?
+				WHERE task_id = ?
+			`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
+				return err
+			}
+		} else {
+			prevSeq, prevKind, prevSummary, hasPrior, pErr := findPriorUnreadHumanNotifyTx(ctx, tx, taskID, ackSeq, clearedActionSeq)
+			if pErr != nil {
+				return pErr
+			}
+			if hasPrior {
+				nextAckSeq = ackSeq
+				nextNotifySeq = prevSeq
+				nextKind = prevKind
+				nextSummary = prevSummary
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE human_participated_tasks
+					SET human_notify_seq = ?,
+					    human_notify_kind = ?,
+					    human_notify_summary = ?
+					WHERE task_id = ?
+				`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
+					return err
+				}
+			} else {
+				nextAckSeq = max(ackSeq, clearedActionSeq)
+				nextNotifySeq = clearedActionSeq
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE human_participated_tasks
+					SET human_ack_seq = MAX(human_ack_seq, ?),
+					    human_notify_kind = '',
+					    human_notify_summary = ''
+					WHERE task_id = ?
+				`, nextAckSeq, taskID); err != nil {
+					return err
+				}
+			}
+		}
 	} else {
-		nextAckSeq = max(ackSeq, clearedActionSeq)
-		nextNotifySeq = clearedActionSeq
-		nextKind = ""
-		nextSummary = ""
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE human_participated_tasks
-			SET human_ack_seq = MAX(human_ack_seq, ?),
-			    human_notify_kind = '',
-			    human_notify_summary = ''
-			WHERE task_id = ?
-		`, nextAckSeq, taskID); err != nil {
-			return err
+		prevSeq, prevKind, prevSummary, hasPrior, pErr := findPriorUnreadHumanNotifyTx(ctx, tx, taskID, ackSeq, clearedActionSeq)
+		if pErr != nil {
+			return pErr
+		}
+		if hasPrior {
+			nextAckSeq = ackSeq
+			nextNotifySeq = prevSeq
+			nextKind = prevKind
+			nextSummary = prevSummary
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET human_notify_seq = ?,
+				    human_notify_kind = ?,
+				    human_notify_summary = ?
+				WHERE task_id = ?
+			`, nextNotifySeq, nextKind, nextSummary, taskID); err != nil {
+				return err
+			}
+		} else {
+			nextAckSeq = max(ackSeq, clearedActionSeq)
+			nextNotifySeq = clearedActionSeq
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET human_ack_seq = MAX(human_ack_seq, ?),
+				    human_notify_kind = '',
+				    human_notify_summary = ''
+				WHERE task_id = ?
+			`, nextAckSeq, taskID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -623,18 +700,29 @@ func (s *Store) SetTaskHumanSubscription(
 		}
 
 		if subscribed {
+			var maxTaskEventSeq int64
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ?`, taskID).Scan(&maxTaskEventSeq); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO human_participated_tasks (
 					task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active,
 					human_subscribed, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
-				) VALUES (?, ?, ?, ?, 0, '', 0, ?, 1, 0, 0, '', '')
+				) VALUES (?, ?, ?, ?, 0, '', 0, ?, 1, ?, ?, '', '')
 				ON CONFLICT(task_id) DO UPDATE SET
 					project_id = excluded.project_id,
 					is_child = excluded.is_child,
 					active = excluded.active,
 					human_subscribed = 1,
-					human_ack_seq = MAX(human_participated_tasks.human_ack_seq, human_participated_tasks.human_notify_seq)
-			`, taskID, projectID, isChild, now, active); err != nil {
+					human_notify_seq = CASE
+						WHEN human_participated_tasks.human_subscribed = 0 THEN MAX(human_participated_tasks.human_notify_seq, ?)
+						ELSE human_participated_tasks.human_notify_seq
+					END,
+					human_ack_seq = CASE
+						WHEN human_participated_tasks.human_subscribed = 0 THEN MAX(human_participated_tasks.human_ack_seq, human_participated_tasks.human_notify_seq, ?)
+						ELSE MAX(human_participated_tasks.human_ack_seq, human_participated_tasks.human_notify_seq)
+					END
+			`, taskID, projectID, isChild, now, active, maxTaskEventSeq, maxTaskEventSeq, maxTaskEventSeq, maxTaskEventSeq); err != nil {
 				return err
 			}
 		} else {
