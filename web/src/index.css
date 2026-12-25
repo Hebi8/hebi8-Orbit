@@ -2705,16 +2705,61 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .turn-answer { margin-block: 10px 16px; }
 .turn-answer-heading { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-.bus-reply-seg.turn-answer .bus-reply-bubble {
+.turn-late { margin: 8px 0 14px; }
+.turn-response-card {
+  margin: 10px 0 16px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--raised) 52%, transparent);
+  box-shadow: none;
+  transition: background var(--motion-fast), border-color var(--motion-fast);
+}
+.turn-response-card.is-draft {
+  background: color-mix(in srgb, var(--raised) 40%, transparent);
+}
+.turn-response-card > .md > :first-child { margin-top: 0; }
+.turn-response-card > .md > :last-child { margin-bottom: 0; }
+
+/* Lightweight conversational Say flow (de-labeled, unboxed, natural rhythm with ProcessGroup) */
+.say-msg {
+  margin: 4px 0 12px;
   padding: 0;
   border: none;
   background: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
+.say-msg.turn-answer {
+  margin: 6px 0 14px;
+}
+.say-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--faint);
+}
+.say-late-tag {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.say-msg-body > .md > :first-child { margin-top: 0; }
+.say-msg-body > .md > :last-child { margin-bottom: 0; }
+.say-msg-time {
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: var(--faint);
+  opacity: 0.78;
+}
+.say-msg:hover .say-msg-time { opacity: 1; }
+
 .proc-thought-full { color: var(--muted); padding: 3px 8px 8px 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .proc-read-files { padding: 2px 8px 6px 50px; color: var(--faint); overflow-wrap: anywhere; }
 .proc-read-files li { padding: 1px 0; }
 
-/* Unified Cross-Session Minimal Communication Rails: Outbound (↗) & Inbound (↵) */
+/* Unified Cross-Session Minimal Communication Rails: Outbound (↗), Inbound (↵), WakeupRail & Silent Patrol */
 .comm-track,
 .comm-out-msg {
   border-left: 1.5px solid var(--line2); padding-left: 10px;
@@ -2722,6 +2767,31 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .comm-in {
   border-left: 1.5px solid color-mix(in srgb, var(--accent) 44%, var(--line)); padding-left: 10px; margin: 2px 0;
+}
+.wakeup-rail,
+.silent-patrol-group {
+  border-left: 1.5px solid var(--line2);
+  padding-left: 10px;
+  margin: 2px 0 10px;
+}
+.wakeup-ico { color: var(--faint); }
+.wakeup-lbl { color: var(--muted); font-weight: 500; }
+.wakeup-time { font-size: 10.5px; color: var(--faint); flex: none; }
+.wakeup-rail[open] > .comm-row .comm-chev,
+.silent-patrol-group.is-open > .comm-row .comm-chev { transform: rotate(90deg); opacity: 0.9; }
+.silent-patrol-lbl {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.silent-patrol-body {
+  margin-top: 8px;
+  padding-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .comm-in.is-failed { border-left-color: rgba(229, 122, 122, 0.58); }
 .comm-row {
@@ -4712,39 +4782,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   display: inline-block;
 }
 
-.bus-reply-seg {
-  margin: 6px 0 16px;
-}
-.bus-reply-seg.is-spoken-rail {
-  margin: 4px 0 12px;
-}
-.bus-reply-bubble {
-  padding: 7px 11px;
-  border-left: 1.5px solid var(--accent-line);
-  background: color-mix(in srgb, var(--side) 62%, transparent);
-  border-radius: 0 7px 7px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.bus-reply-seg.is-spoken-rail .bus-reply-bubble {
-  padding: 6px 11px;
-  border-left: 2px solid color-mix(in srgb, var(--accent) 52%, transparent);
-  background: color-mix(in srgb, var(--accent) 5%, var(--side));
-}
-.bus-reply-hd {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--faint);
-}
-.bus-reply-rail-tag {
-  color: var(--accent);
-  font-size: 10.5px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-}
 .bus-reply-anchor {
   display: inline-flex;
   align-items: center;

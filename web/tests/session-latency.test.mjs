@@ -90,7 +90,8 @@ test('Hebi8 appends a quick brief once and direct sending leaves the current dra
 
 test('Hebi8 starts main, timeline and raw in parallel with display-only prose and composer before responses', async () => {
   const main = await api.getHebi8Main();
-  const tl = await api.getTaskTimeline('hebi8');
+  const fullTl = await api.getTaskTimeline('hebi8');
+  const tl = { ...fullTl, attempts: fullTl.attempts.slice(0, 1) };
   const raw = await api.getAttemptRaw(tl.attempts[0].attemptId, 0);
   saveHebi8Main(main);
   saveTimeline({ ...tl, events: raw.events });

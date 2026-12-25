@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, CornerUpLeft } from 'lucide-react';
 import { Md } from '../components/Md';
-import { ReactionBar, useReactionTouchOpen } from '../components/ReactionBar';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
@@ -154,40 +153,57 @@ function ProcessGroup({
 function MsgSegmentRow({
   segment,
   answer,
-  showHeading,
-  taskId,
-  reactions,
-  displayOnly,
+  isPA,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
-  showHeading: boolean;
-  taskId?: string;
-  reactions?: ReadonlyMap<string, TargetReactionSummary>;
-  displayOnly?: boolean;
+  isPA: boolean;
 }) {
-  const { touchOpen, holdProps } = useReactionTouchOpen();
   const targetId = segment.targetId;
+  const eventIdsAttr = segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined;
+  if (isPA) {
+    return (
+      <div
+        className={`it say-msg${answer ? ' turn-answer' : segment.late ? ' is-late' : ' turn-draft'}`}
+        aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '正在回复'}
+        data-event-id={targetId || undefined}
+        data-event-ids={eventIdsAttr}
+      >
+        {segment.late && (
+          <div className="say-msg-meta">
+            <span className="say-late-tag">迟到记录</span>
+          </div>
+        )}
+        <div className="say-msg-body">
+          <Md text={segment.text} />
+        </div>
+        {segment.createdAt !== undefined && segment.createdAt > 0 && (
+          <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
+        )}
+      </div>
+    );
+  }
+  if (segment.late) {
+    return (
+      <div
+        className="it turn-late"
+        aria-label="迟到记录"
+        data-event-id={targetId || undefined}
+        data-event-ids={eventIdsAttr}
+      >
+        <div className="turn-answer-heading">迟到记录</div>
+        <Md text={segment.text} />
+      </div>
+    );
+  }
   return (
     <div
-      className={answer ? 'it react-host turn-answer' : 'it turn-draft'}
-      aria-label={answer ? '最终答复' : segment.late ? '迟到记录' : '正在回复'}
+      className={`it turn-response-card ${answer ? 'turn-answer' : 'turn-draft is-draft'}`}
+      aria-label={answer ? '最终答复' : '正在回复'}
       data-event-id={targetId || undefined}
-      data-event-ids={segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined}
-      {...holdProps}
+      data-event-ids={eventIdsAttr}
     >
-      {answer && showHeading && <div className="turn-answer-heading">答复</div>}
-      {segment.late && <div className="turn-answer-heading">迟到记录</div>}
       <Md text={segment.text} />
-      {answer && taskId && targetId && (
-        <ReactionBar
-          taskId={taskId}
-          targetId={targetId}
-          summary={reactions?.get(targetId)}
-          displayOnly={displayOnly}
-          touchOpen={touchOpen}
-        />
-      )}
     </div>
   );
 }
@@ -195,38 +211,27 @@ function MsgSegmentRow({
 function BusReplyRow({
   segment,
   answer,
-  taskId,
-  reactions,
-  displayOnly,
   onJumpToAnchor,
   fallbackSummary,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
   answer: boolean;
-  taskId?: string;
-  reactions?: ReadonlyMap<string, TargetReactionSummary>;
-  displayOnly?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   fallbackSummary?: string;
 }) {
-  const { touchOpen, holdProps } = useReactionTouchOpen();
   const spokenRail = !answer && !segment.late;
   return (
     <div
-      className={`it bus-reply-seg react-host${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}`}
-      aria-label={answer ? '最终答复' : segment.late ? '迟到记录' : '会话消息'}
+      className={`it say-msg bus-reply-seg${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}${segment.late ? ' is-late' : ''}`}
+      aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '会话消息'}
       data-event-id={segment.eventId}
       data-bus-reply-seq={segment.seq}
       data-duplex-rail={spokenRail ? 'spoken' : undefined}
       data-spoken-seq={spokenRail ? segment.seq : undefined}
-      {...holdProps}
     >
-      <div className="bus-reply-bubble">
-        <div className="bus-reply-hd">
-          <span className="bus-reply-time mono">{hhmm(segment.createdAt)}</span>
-          {spokenRail && <span className="bus-reply-rail-tag">实时</span>}
-          {answer && <span>答复</span>}
-          {segment.late && <span>迟到记录</span>}
+      {(segment.late || segment.replyTo) && (
+        <div className="say-msg-meta">
+          {segment.late && <span className="say-late-tag">迟到记录</span>}
           {segment.replyTo && (
             <button
               type="button"
@@ -239,24 +244,16 @@ function BusReplyRow({
             </button>
           )}
         </div>
-        {fallbackSummary && (
-          <div className="bus-reply-ref-fallback" role="note">
-            引用摘要：{fallbackSummary}
-          </div>
-        )}
-        <div className="bus-reply-body">
-          <Md text={segment.text} />
-        </div>
-      </div>
-      {taskId && segment.eventId && !segment.late && (
-        <ReactionBar
-          taskId={taskId}
-          targetId={segment.eventId}
-          summary={reactions?.get(segment.eventId)}
-          displayOnly={displayOnly}
-          touchOpen={touchOpen}
-        />
       )}
+      {fallbackSummary && (
+        <div className="bus-reply-ref-fallback" role="note">
+          引用摘要：{fallbackSummary}
+        </div>
+      )}
+      <div className="say-msg-body bus-reply-body">
+        <Md text={segment.text} />
+      </div>
+      <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
     </div>
   );
 }
@@ -269,10 +266,8 @@ export function Segments({
   segs,
   live = false,
   isPA = false,
+  isNonHumanWakeup = false,
   replyEventId,
-  taskId,
-  reactions,
-  displayOnly = false,
   onJumpToAnchor,
   jumpFallbackByEventId,
   turnTokenMeta,
@@ -280,6 +275,7 @@ export function Segments({
   segs: Segment[];
   live?: boolean;
   isPA?: boolean;
+  isNonHumanWakeup?: boolean;
   replyEventId?: string;
   compact?: boolean;
   taskId?: string;
@@ -290,7 +286,10 @@ export function Segments({
   turnTokenMeta?: TurnTokenMeta | null;
 }) {
   const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
-  const visible = useMemo(() => projectTurnMessages(segs, reply, live, isPA), [segs, reply, live, isPA]);
+  const visible = useMemo(
+    () => projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup }),
+    [segs, reply, live, isPA, isNonHumanWakeup],
+  );
   const { workByKey, lastWorkKey } = useMemo(() => {
     const byKey = new Map<string, Extract<Segment, { kind: 'work' }>>();
     let current: Extract<Segment, { kind: 'work' }> | null = null;
@@ -369,10 +368,7 @@ export function Segments({
                 key={s.key}
                 segment={s}
                 answer={s === reply}
-                showHeading={hasProcess || visible.some((part) => part.kind === 'busReply')}
-                taskId={taskId}
-                reactions={reactions}
-                displayOnly={displayOnly}
+                isPA={isPA}
               />
             );
           case 'busReply':
@@ -381,9 +377,6 @@ export function Segments({
                 key={s.key}
                 answer={s === reply}
                 segment={s}
-                taskId={taskId}
-                reactions={reactions}
-                displayOnly={displayOnly}
                 onJumpToAnchor={onJumpToAnchor}
                 fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
               />

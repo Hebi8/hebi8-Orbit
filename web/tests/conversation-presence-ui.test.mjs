@@ -1,0 +1,374 @@
+// @vitest-environment happy-dom
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+import { act, createElement } from 'react';
+import { QueryClient } from '@tanstack/react-query';
+import { expect, it } from 'vitest';
+import { SessionConversation } from '../src/session/SessionConversation';
+import { Turn } from '../src/session/Turn';
+import { createPreviewApi } from '../src/preview/api';
+import { mountWithQuery } from './support/queryView.mjs';
+
+function makeBaseTl(overrides = {}) {
+  return {
+    task: {
+      taskId: 'tsk_demo',
+      projectId: 'orbit',
+      title: 'Demo Session',
+      goal: 'Ship dual mode',
+      requiredCapability: 'code',
+      preferredAdapter: 'agy',
+      state: 'done',
+      openAnnotationCount: 0,
+      deliveryCount: 0,
+      queuedInputCount: 0,
+      workerCount: 0,
+      version: 1,
+      readyVersion: 1,
+      createdBy: 'human',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      ...(overrides.task ?? {}),
+    },
+    attempts: overrides.attempts ?? [],
+    deliveries: overrides.deliveries ?? [],
+    annotations: overrides.annotations ?? [],
+    pendingInputs: overrides.pendingInputs ?? [],
+    approvals: overrides.approvals ?? [],
+    sources: overrides.sources ?? [],
+    boardMembers: overrides.boardMembers ?? [],
+    events: overrides.events ?? [],
+    inTurnInputs: overrides.inTurnInputs ?? [],
+    replyEventIds: overrides.replyEventIds ?? {},
+    recentAttemptRaw: overrides.recentAttemptRaw,
+    attemptRawComplete: overrides.attemptRawComplete,
+    parentSummary: overrides.parentSummary,
+  };
+}
+
+it('renders dual-mode normal session: Say+Response, WakeupRail without .u, and Say(end=true) without duplicate Response', async () => {
+  const now = Date.UTC(2026, 11, 15, 2, 48);
+  const mock = createPreviewApi(now);
+  const boot = await mock.bootstrap();
+  const tl = await mock.getTaskTimeline('lunar', { inlineRecentRaw: true });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  qc.setQueryData(['task-goals', 'lunar'], { goalTrail: [] });
+  for (const [aid, evs] of Object.entries(tl.recentAttemptRaw ?? {})) {
+    qc.setQueryData(['attempt-raw', aid], evs);
+  }
+
+  const view = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'lunar', tl, boot, displayOnly: true }),
+    qc,
+  );
+  try {
+    // Turn 1 (human initial): human .u + Say + .u-injected + Say + complementary formal Response card
+    const t1 = view.container.querySelector('#turn-lunar-a1');
+    expect(t1?.querySelectorAll('.it.u:not(.u-injected)')).toHaveLength(1);
+    expect(t1?.querySelectorAll('.it.u.u-injected')).toHaveLength(1);
+    expect(t1?.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(2);
+    expect(t1?.querySelectorAll('.turn-response-card.turn-answer')).toHaveLength(1);
+    expect(t1?.textContent).not.toContain('实时');
+
+    // Turn 3 (unattended timer wakeup): WakeupRail + formal Response card, ZERO human .u bubble
+    const t3 = view.container.querySelector('#turn-lunar-a3');
+    expect(t3?.querySelectorAll('.it.u')).toHaveLength(0);
+    const wake = t3?.querySelector('details.wakeup-rail');
+    expect(wake).toBeTruthy();
+    expect(wake?.querySelector('.wakeup-lbl')?.textContent).toBe('定时唤醒');
+    expect(wake?.querySelector('.comm-meta')?.textContent).toContain('核对漫游切换后的媒体缓存回归测试结果');
+    expect(wake?.textContent).not.toContain('[Bus Wakeup');
+    expect(wake?.textContent).not.toContain('Direct messages:');
+    expect(wake?.textContent).not.toContain('msg_id=');
+    expect(t3?.querySelectorAll('.turn-response-card.turn-answer')).toHaveLength(1);
+
+    // Turn 4 (human followup closed with Say end=true): Say only, trailing epilogue folded, ZERO Response card
+    const t4 = view.container.querySelector('#turn-lunar-a4');
+    expect(t4?.querySelectorAll('.it.u')).toHaveLength(1);
+    expect(t4?.querySelectorAll('.say-msg.bus-reply-seg.turn-answer')).toHaveLength(1);
+    expect(t4?.querySelectorAll('.turn-response-card')).toHaveLength(0);
+    expect(t4?.textContent).not.toContain('已通过 bus_say 向用户确认完毕');
+  } finally {
+    view.unmount();
+  }
+});
+
+it('renders WakeupRail labels for message, feed, and wake_gate and keeps child initial turn out of .u', () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const tl = makeBaseTl({
+    task: { taskId: 'tsk_child', parentTaskId: 'tsk_parent', title: 'Child Worker' },
+    parentSummary: { taskId: 'tsk_parent', projectId: 'orbit', title: 'Parent Coordinator', state: 'running' },
+    attempts: [
+      {
+        attemptId: 'att_init',
+        taskId: 'tsk_child',
+        projectId: 'orbit',
+        attemptNo: 1,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'initial',
+        initiatorActorKind: 'agent',
+        promptText: 'Audit wakeup rails and verify dark/light tokens.',
+        state: 'succeeded',
+        startedAt: 1_700_000_000_000,
+        finishedAt: 1_700_000_010_000,
+      },
+      {
+        attemptId: 'att_gate',
+        taskId: 'tsk_child',
+        projectId: 'orbit',
+        attemptNo: 2,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'system',
+        busWakeReason: 'wake_gate',
+        busWakeTicketId: 'wt_gate_1',
+        promptText: '[Bus Wakeup · wake_gate]\n\nAll barrier workers settled.',
+        state: 'succeeded',
+        startedAt: 1_700_000_020_000,
+        finishedAt: 1_700_000_030_000,
+      },
+      {
+        attemptId: 'att_dm',
+        taskId: 'tsk_child',
+        projectId: 'orbit',
+        attemptNo: 3,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'system',
+        busWakeReason: 'direct_message',
+        promptText: '[Bus Wakeup · direct_message]\n\nDirect messages:\n- from task:tsk_peer (msg_id=m9): Check schema',
+        state: 'succeeded',
+        startedAt: 1_700_000_040_000,
+        finishedAt: 1_700_000_050_000,
+      },
+      {
+        attemptId: 'att_human',
+        taskId: 'tsk_child',
+        projectId: 'orbit',
+        attemptNo: 4,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'human',
+        promptText: 'Now run the final test pass.',
+        state: 'succeeded',
+        startedAt: 1_700_000_060_000,
+        finishedAt: 1_700_000_070_000,
+      },
+    ],
+  });
+  for (const att of tl.attempts) {
+    qc.setQueryData(['attempt-raw', att.attemptId], [
+      {
+        seq: att.attemptNo * 10,
+        eventId: `ev_${att.attemptId}`,
+        streamId: att.attemptId,
+        taskId: tl.task.taskId,
+        attemptId: att.attemptId,
+        projectId: 'orbit',
+        actorKind: 'agent',
+        actorId: 'agy',
+        kind: 'acp.message_batch',
+        visibility: 'raw_acp',
+        payload: { text: `Reply for ${att.attemptId}`, phase: 'final_answer' },
+        createdAt: att.startedAt + 5000,
+      },
+    ]);
+  }
+
+  const view = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'tsk_child', tl, displayOnly: true }),
+    qc,
+  );
+  try {
+    // Only the human followup (attempt 4) renders as a human `.it.u` bubble.
+    const humanBubbles = view.container.querySelectorAll('.it.u');
+    expect(humanBubbles).toHaveLength(1);
+    expect(humanBubbles[0].textContent).toContain('Now run the final test pass.');
+
+    // Child initial turn renders as delegated inbound rail (not `.it.u`).
+    const initTurn = view.container.querySelector('#turn-att_init');
+    expect(initTurn?.querySelector('.it.u')).toBeNull();
+    expect(initTurn?.querySelector('details.comm-in .comm-ttl')?.textContent).toBe('Parent Coordinator');
+
+    // Wakeup rails carry their exact Chinese labels and cleaned summaries.
+    const wakeRails = [...view.container.querySelectorAll('details.wakeup-rail')];
+    expect(wakeRails).toHaveLength(2);
+    expect(wakeRails[0].querySelector('.wakeup-lbl')?.textContent).toBe('门闩唤醒');
+    expect(wakeRails[1].querySelector('.wakeup-lbl')?.textContent).toBe('消息唤醒');
+    expect(wakeRails[1].querySelector('.comm-meta')?.textContent).toContain('Check schema');
+    expect(wakeRails[1].textContent).not.toContain('msg_id=');
+  } finally {
+    view.unmount();
+  }
+});
+
+it('renders Hebi8 as pure Say flow, folds consecutive silent background patrols, and keeps fold dividers splitting runs', async () => {
+  const now = Date.UTC(2026, 11, 15, 2, 48);
+  const mock = createPreviewApi(now);
+  const boot = await mock.bootstrap();
+  const paTl = await mock.getTaskTimeline('hebi8', { inlineRecentRaw: true });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  for (const [aid, evs] of Object.entries(paTl.recentAttemptRaw ?? {})) {
+    qc.setQueryData(['attempt-raw', aid], evs);
+  }
+
+  const view = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'hebi8', tl: paTl, boot, displayOnly: true }),
+    qc,
+  );
+  try {
+    // Zero document Response cards anywhere in Hebi8.
+    expect(view.container.querySelectorAll('.turn-response-card')).toHaveLength(0);
+
+    // Consecutive 2 silent patrols (hebi8-a2 & hebi8-a3) collapse into one single quiet line by default.
+    const patrolGroup = view.container.querySelector('.silent-patrol-group');
+    expect(patrolGroup).toBeTruthy();
+    expect(patrolGroup?.getAttribute('data-silent-patrol-count')).toBe('2');
+    expect(patrolGroup?.textContent).toContain('后台巡检 · 2 次无新动态');
+    expect(view.container.querySelector('#turn-hebi8-a2')).toBeNull();
+    expect(view.container.querySelector('#turn-hebi8-a3')).toBeNull();
+
+    // Non-silent feed_alert wakeup (hebi8-a4) stays visible as WakeupRail + Say + cross-dir jump card (no .u bubble).
+    const alertTurn = view.container.querySelector('#turn-hebi8-a4');
+    expect(alertTurn).toBeTruthy();
+    expect(alertTurn?.querySelector('.it.u')).toBeNull();
+    expect(alertTurn?.querySelector('details.wakeup-rail .wakeup-lbl')?.textContent).toBe('订阅唤醒');
+    expect(alertTurn?.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(1);
+    expect(alertTurn?.querySelectorAll('.h8-cross-card')).toHaveLength(1);
+
+    // Clicking the collapsed patrol group expands both silent turns with WakeupRails and folded internal epilogues.
+    await act(async () => {
+      patrolGroup.querySelector('button.silent-patrol-row').click();
+    });
+    const p1 = view.container.querySelector('#turn-hebi8-a2');
+    const p2 = view.container.querySelector('#turn-hebi8-a3');
+    expect(p1).toBeTruthy();
+    expect(p2).toBeTruthy();
+    expect(p1?.querySelector('details.wakeup-rail .wakeup-lbl')?.textContent).toBe('定时唤醒');
+    expect(p1?.querySelectorAll('.it.u')).toHaveLength(0);
+    // Internal epilogue prose is folded inside collapsed process disclosure, NOT exposed as user-facing speech.
+    expect(p1?.querySelectorAll('.say-msg')).toHaveLength(0);
+    expect(p1?.textContent).not.toContain('CI 仍在运行，无新动态');
+  } finally {
+    view.unmount();
+  }
+});
+
+it('renders Hebi8 human fallback prose in lightweight Say style without Response card and splits silent patrols across FoldDivider', () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const tl = makeBaseTl({
+    task: { taskId: 'pa_1', projectId: '_pa', title: 'Hebi8' },
+    attempts: [
+      {
+        attemptId: 'pa_a1',
+        taskId: 'pa_1',
+        projectId: '_pa',
+        attemptNo: 1,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'system',
+        busWakeReason: 'timer',
+        promptText: '[Bus Wakeup · timer]\nCheck 1',
+        state: 'succeeded',
+        startedAt: 1_700_000_000_000,
+        finishedAt: 1_700_000_005_000,
+      },
+      {
+        attemptId: 'pa_a2',
+        taskId: 'pa_1',
+        projectId: '_pa',
+        attemptNo: 2,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'system',
+        busWakeReason: 'timer',
+        promptText: '[Bus Wakeup · timer]\nCheck 2',
+        state: 'succeeded',
+        startedAt: 1_700_000_060_000,
+        finishedAt: 1_700_000_065_000,
+      },
+      {
+        attemptId: 'pa_a3',
+        taskId: 'pa_1',
+        projectId: '_pa',
+        attemptNo: 3,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'human',
+        promptText: 'Summarize status',
+        state: 'succeeded',
+        startedAt: 1_700_000_120_000,
+        finishedAt: 1_700_000_130_000,
+      },
+    ],
+    events: [
+      {
+        seq: 50,
+        eventId: 'ev_fold_1',
+        streamId: 'task:pa_1',
+        projectId: '_pa',
+        taskId: 'pa_1',
+        attemptId: 'pa_a1',
+        actorKind: 'system',
+        actorId: 'hebi8',
+        kind: 'hebi8.folded',
+        visibility: 'timeline',
+        payload: { segmentId: 'seg_1', endAttemptId: 'pa_a1', endAttemptNo: 1, turnCount: 1 },
+        createdAt: 1_700_000_010_000,
+      },
+    ],
+    recentAttemptRaw: {
+      pa_a1: [],
+      pa_a2: [],
+      pa_a3: [
+        {
+          seq: 60,
+          eventId: 'ev_fallback_prose',
+          streamId: 'pa_a3',
+          projectId: '_pa',
+          taskId: 'pa_1',
+          attemptId: 'pa_a3',
+          actorKind: 'agent',
+          actorId: 'agy',
+          kind: 'acp.message_batch',
+          visibility: 'raw_acp',
+          payload: { text: 'Fallback prose without bus_say' },
+          createdAt: 1_700_000_125_000,
+        },
+      ],
+    },
+    attemptRawComplete: { pa_a1: true, pa_a2: true, pa_a3: true },
+  });
+  for (const [aid, evs] of Object.entries(tl.recentAttemptRaw)) {
+    qc.setQueryData(['attempt-raw', aid], evs);
+  }
+
+  const view = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'pa_1', tl, displayOnly: true }),
+    qc,
+  );
+  try {
+    // FoldDivider after pa_a1 splits pa_a1 and pa_a2 into two separate 1-turn patrol disclosures.
+    const groups = [...view.container.querySelectorAll('.silent-patrol-group')];
+    expect(groups).toHaveLength(2);
+    expect(groups[0].textContent).toContain('后台巡检 · 1 次无新动态');
+    expect(groups[1].textContent).toContain('后台巡检 · 1 次无新动态');
+    expect(view.container.querySelector('.h8-fold-divider')).toBeTruthy();
+
+    // Human PA turn fallback prose renders with lightweight `.say-msg`, never `.turn-response-card` or '答复'.
+    const t3 = view.container.querySelector('#turn-pa_a3');
+    expect(t3?.querySelector('.say-msg.turn-answer')?.textContent).toContain('Fallback prose without bus_say');
+    expect(t3?.querySelector('.turn-response-card')).toBeNull();
+    expect(t3?.textContent).not.toContain('答复');
+  } finally {
+    view.unmount();
+  }
+});

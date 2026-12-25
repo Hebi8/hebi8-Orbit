@@ -4,13 +4,18 @@ import { isApprovalTerminal } from '../lib/approvalCache';
 import { isAttemptQueuedUndispatched, STAGE2_LABELS } from '../lib/commandReceipts';
 import {
   ArrowUpRight,
+  Bell,
   ChevronRight,
+  Clock,
   CornerDownLeft,
   FileSpreadsheet,
   FileText,
   Layers,
   Link2,
+  Mail,
   Presentation,
+  Rss,
+  ShieldCheck,
   Table,
 } from 'lucide-react';
 import type {
@@ -57,7 +62,15 @@ import {
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, selectTurnReply, type TargetReactionSummary } from '../lib/segments';
+import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply, type TargetReactionSummary } from '../lib/segments';
+import {
+  cleanWakeupPrompt,
+  isBusOrSystemWakeup,
+  isDelegatedInitialAttempt,
+  isNonHumanWakeupAttempt,
+  parseBusWakePrompt,
+  wakeupReasonLabel,
+} from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Segments } from './Segments';
 
@@ -221,6 +234,62 @@ function RetryNotice({ attempt, taskId, needsVerify }: { attempt: AttemptView; t
         </button>
       </div>
     </div>
+  );
+}
+
+function WakeupReasonIcon({ reason }: { reason?: string }) {
+  const r = (reason ?? '').trim().toLowerCase();
+  if (r.includes('timer') || r.includes('schedule') || r.includes('cron')) {
+    return <Clock size={12.5} strokeWidth={1.7} />;
+  }
+  if (r.includes('wake_gate') || r.includes('gate') || r.includes('barrier')) {
+    return <ShieldCheck size={12.5} strokeWidth={1.7} />;
+  }
+  if (r.includes('feed') || r.includes('rss') || r.includes('sub') || r.includes('topic')) {
+    return <Rss size={12.5} strokeWidth={1.7} />;
+  }
+  if (r.includes('direct_message') || r.includes('message') || r.includes('mail') || r.includes('reply') || r.includes('mention')) {
+    return <Mail size={12.5} strokeWidth={1.7} />;
+  }
+  return <Bell size={12.5} strokeWidth={1.7} />;
+}
+
+/**
+ * Low-stimulus collapsible single-line wakeup rail (1.5px left rail `<details>`) for all
+ * bus/system wakeups across both Hebi8 and regular sessions, keeping `.u` strictly human-only.
+ */
+export function WakeupRail({
+  reason,
+  rawText,
+  time,
+}: {
+  reason?: string;
+  rawText: string;
+  time?: string;
+}) {
+  const parsed = parseBusWakePrompt(rawText);
+  const effectiveReason = reason?.trim() || parsed.reason;
+  const label = wakeupReasonLabel(effectiveReason);
+  const cleaned = cleanWakeupPrompt(rawText);
+  return (
+    <details className="it wakeup-rail" data-wakeup-reason={effectiveReason || 'event'}>
+      <summary className="comm-row is-in is-resting wakeup-row">
+        <span className="comm-dir-ico wakeup-ico" aria-hidden="true">
+          <WakeupReasonIcon reason={effectiveReason} />
+        </span>
+        <span className="comm-ttl wakeup-lbl">{label}</span>
+        {cleaned.summary && <span className="comm-meta">{cleaned.summary}</span>}
+        <span className="comm-trail">
+          {time && <span className="wakeup-time mono">{time}</span>}
+          <span className="comm-chev" aria-hidden="true">
+            <ChevronRight size={12} strokeWidth={1.7} />
+          </span>
+        </span>
+      </summary>
+      <div className="comm-in-body">
+        <Md text={cleaned.bodyMd || rawText || label} />
+      </div>
+    </details>
   );
 }
 
@@ -575,6 +644,21 @@ export const Turn = memo(function Turn({
   const isPA = tl.task.projectId === PA_PROJECT_ID;
   const replyEventId = tl.replyEventIds?.[attempt.attemptId];
   const isTopLevel = !tl.task.parentTaskId;
+  const turnChildResults = useMemo(() => {
+    if (isPA) return [];
+    if (attempt.childResults && attempt.childResults.length > 0) return attempt.childResults;
+    if (attempt.childResult) return [attempt.childResult];
+    return [];
+  }, [isPA, attempt.childResults, attempt.childResult]);
+  const hasChildResults = turnChildResults.length > 0;
+  const showNonReceiptPrompt = isPA || !isPureChildResultTurn;
+  const effectivePromptText =
+    !isPA && hasChildResults && !isPureChildResultTurn
+      ? stripChildReceiptLinesFromMixedWakeup(prompt.text)
+      : prompt.text;
+  const isBusWakeup = isBusOrSystemWakeup(attempt, effectivePromptText);
+  const isNonHumanWakeup = isNonHumanWakeupAttempt(attempt, effectivePromptText);
+  const isDelegatedInitial = isDelegatedInitialAttempt(attempt, effectivePromptText);
   const sentDelegations = useMemo(() => {
     if (isPA) return [];
     const sibPool = siblingChildren ?? tl.siblingChildren ?? [];
@@ -656,10 +740,11 @@ export const Turn = memo(function Turn({
     const cards: CrossDirSessionItem[] = [];
     const seen = new Set<string>();
 
-    // 1. Extract cross-directory sessions referenced in Hebi8's reply prose (links `#/t/<id>` or known task IDs)
+    // 1. Extract cross-directory sessions referenced in Hebi8's visible reply prose (links `#/t/<id>` or known task IDs)
     const reply = selectTurnReply(segs, live, replyEventId);
-    const proseLines = segs
-      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => s === reply || (s.kind === 'busReply' && !s.late))
+    const visibleSegs = projectTurnMessages(segs, reply, live, { isPA: true, isNonHumanWakeup });
+    const proseLines = visibleSegs
+      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => (s.kind === 'busReply' && !s.late) || (s.kind === 'msg' && !s.late && s === reply))
       .flatMap((s) => s.text.split('\n'));
 
     const matchedIds: { taskId: string; line?: string }[] = [];
@@ -737,15 +822,7 @@ export const Turn = memo(function Turn({
     }
 
     return cards;
-  }, [live, replyEventId, isPA, projects, machines, allTasks, tl.task.taskId, segs, inboxByTask, seenTasks, dispatchedChildren]);
-
-  const turnChildResults = useMemo(() => {
-    if (isPA) return [];
-    if (attempt.childResults && attempt.childResults.length > 0) return attempt.childResults;
-    if (attempt.childResult) return [attempt.childResult];
-    return [];
-  }, [isPA, attempt.childResults, attempt.childResult]);
-  const hasChildResults = turnChildResults.length > 0;
+  }, [live, replyEventId, isPA, isNonHumanWakeup, projects, machines, allTasks, tl.task.taskId, segs, inboxByTask, seenTasks, dispatchedChildren]);
 
   const receiptBodyByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -845,12 +922,6 @@ export const Turn = memo(function Turn({
 
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
 
-  const showNonReceiptPrompt = isPA || !isPureChildResultTurn;
-  const effectivePromptText =
-    !isPA && hasChildResults && !isPureChildResultTurn
-      ? stripChildReceiptLinesFromMixedWakeup(prompt.text)
-      : prompt.text;
-
   const turnContent = (
     <div className="turn" id={`turn-${attempt.attemptId}`} data-turn={index} data-attempt-id={attempt.attemptId}>
       {!isPA && (hasChildResults || isChildResult) && (
@@ -890,6 +961,23 @@ export const Turn = memo(function Turn({
             onOpenTarget={delegatedInbound.relation === 'sibling' ? onOpenChild : undefined}
           />
         </MdLinkProvider>
+      ) : isBusWakeup ? (
+        <WakeupRail
+          reason={attempt.busWakeReason}
+          rawText={effectivePromptText || attempt.promptText || ''}
+          time={hhmm(attempt.startedAt)}
+        />
+      ) : isDelegatedInitial ? (
+        <InboundCommRail
+          title={
+            tl.parentSummary?.title ||
+            (attempt.initiatorActorKind === 'pa' ? 'Hebi8 派发' : '任务委派')
+          }
+          bodyMd={effectivePromptText || attempt.promptText || ''}
+          time={hhmm(attempt.startedAt)}
+          targetTaskId={tl.parentSummary?.taskId}
+          openLinkLabel={tl.parentSummary ? '打开父会话' : undefined}
+        />
       ) : (
         <div className="it u">
           {attempt.refTasks && attempt.refTasks.length > 0 && (
@@ -945,6 +1033,7 @@ export const Turn = memo(function Turn({
             segs={segs}
             live={live}
             isPA={isPA}
+            isNonHumanWakeup={isNonHumanWakeup}
             replyEventId={replyEventId}
             compact={compact}
             taskId={tl.task.taskId}

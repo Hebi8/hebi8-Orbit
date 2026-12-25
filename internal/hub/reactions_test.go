@@ -128,7 +128,8 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 		t.Fatalf("bus_say event %s missing from attempt raw stream", busSayEventID)
 	}
 
-	// Finish attempt #1 so task sits idle — subsequent reaction MUST NOT wake the task or enqueue followups.
+	// Emit the formal post-Say Response and finish attempt #1 so task sits idle — subsequent reaction MUST NOT wake the task or enqueue followups.
+	finalResponseID := "evt_prose_final_" + df1.AttemptID
 	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
 		Type:       protocol.RunnerMsgOutboxBatch,
 		AttemptID:  df1.AttemptID,
@@ -136,6 +137,27 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 		Items: []protocol.OutboxItem{
 			{
 				OutboxSeq: 3,
+				EventID:   "evt_batch_final_" + df1.AttemptID,
+				FrameType: protocol.OutboxFrameEvents,
+				Payload: map[string]any{
+					"events": []map[string]any{
+						{
+							"eventId":    finalResponseID,
+							"kind":       string(protocol.EventACPMessageBatch),
+							"visibility": string(protocol.VisibilityRawACP),
+							"actorKind":  string(protocol.ActorAgent),
+							"actorId":    string(df1.Adapter),
+							"payload": map[string]any{
+								"text": "第一阶段检查已完成，结果如下。",
+							},
+							"createdAt": now + 8,
+						},
+					},
+				},
+				TS: now + 8,
+			},
+			{
+				OutboxSeq: 4,
 				EventID:   "evt_done_" + df1.AttemptID,
 				FrameType: protocol.OutboxFrameState,
 				Payload: map[string]any{
@@ -149,9 +171,20 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 	})
 	waitAttemptTerminalLocal(t, env.st, df1.AttemptID)
 
-	// 2. Human posts 👍 reaction on proseEventID -> no_wake:true into busd, bus.reaction persisted, zero wakeups.
-	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", protocol.TaskReactionRequest{
+	// Pre-Say progress prose was folded out of the answer, so reactions target the formal post-Say Response.
+	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", protocol.TaskReactionRequest{
 		TargetID: proseEventID,
+		Emoji:    protocol.ReactionThumbsUp,
+		Active:   true,
+		ActionID: "act-pre-say-progress",
+	}, nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting reaction on pre-Say progress prose, got %d", code)
+	}
+
+	// 2. Human posts 👍 reaction on finalResponseID -> no_wake:true into busd, bus.reaction persisted, zero wakeups.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", protocol.TaskReactionRequest{
+		TargetID: finalResponseID,
 		Emoji:    protocol.ReactionThumbsUp,
 		Active:   true,
 		ActionID: "act-thumb-1",
@@ -167,7 +200,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 
 	// Idempotent retry with identical actionId returns deduplicated=true with same eventId & msgId.
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", protocol.TaskReactionRequest{
-		TargetID: proseEventID,
+		TargetID: finalResponseID,
 		Emoji:    protocol.ReactionThumbsUp,
 		Active:   true,
 		ActionID: "act-thumb-1",
@@ -183,7 +216,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 
 	// Reusing actionId with mismatched emoji returns 409 Conflict.
 	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", protocol.TaskReactionRequest{
-		TargetID: proseEventID,
+		TargetID: finalResponseID,
 		Emoji:    protocol.ReactionCross,
 		Active:   true,
 		ActionID: "act-thumb-1",
@@ -217,7 +250,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 		t.Fatalf("expected 400 on non-prose event targetId, got %d", code)
 	}
 	code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", map[string]any{
-		"targetId": proseEventID,
+		"targetId": finalResponseID,
 		"emoji":    "🔥",
 		"active":   true,
 		"actionId": "act-bad-emoji",
@@ -241,7 +274,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("peek bus message = %d: %s", code, string(raw))
 	}
-	if !strings.Contains(string(raw), `"noWake":true`) || !strings.Contains(string(raw), `"state":"unread"`) || !strings.Contains(string(raw), proseEventID) {
+	if !strings.Contains(string(raw), `"noWake":true`) || !strings.Contains(string(raw), `"state":"unread"`) || !strings.Contains(string(raw), finalResponseID) {
 		t.Fatalf("expected unread noWake reaction in peek response, got %s", string(raw))
 	}
 
@@ -265,7 +298,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 		t.Fatalf("expected structured meta.reaction in agent bus-read, got code=%d body=%s", code, string(raw))
 	}
 
-	// Reverse single-emoji reply correlates back to proseEventID as sender="agent" bus.reaction!
+	// Reverse single-emoji reply correlates back to finalResponseID as sender="agent" bus.reaction!
 	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
 		"callerTaskId":    taskID,
 		"callerAttemptId": df2.AttemptID,
@@ -279,8 +312,8 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 	}
 	var agReactResp map[string]any
 	_ = json.Unmarshal(raw, &agReactResp)
-	if agReactResp["delivered"] != "user_reaction" || agReactResp["target_id"] != proseEventID {
-		t.Fatalf("expected user_reaction correlated to %s, got %+v", proseEventID, agReactResp)
+	if agReactResp["delivered"] != "user_reaction" || agReactResp["target_id"] != finalResponseID {
+		t.Fatalf("expected user_reaction correlated to %s, got %+v", finalResponseID, agReactResp)
 	}
 
 	// Ordinary text reply to the same feedback msgId remains a normal busReply acp.message_batch!
@@ -303,7 +336,7 @@ func TestMidTurnBusSayReplyToAndBidirectionalReactions(t *testing.T) {
 
 	// Toggle undo from human (active: false).
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/reactions", protocol.TaskReactionRequest{
-		TargetID: proseEventID,
+		TargetID: finalResponseID,
 		Emoji:    protocol.ReactionThumbsUp,
 		Active:   false,
 		ActionID: "act-thumb-undo",

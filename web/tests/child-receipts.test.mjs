@@ -426,10 +426,12 @@ describe('Child receipt timeline and read state', () => {
     expect(rails[0].querySelector('.comm-meta')?.textContent).toContain('Sub Worker clipped preview');
     expect(rails[0].querySelector('.comm-in-body')?.textContent).toContain('Sub Worker FULL UNCLIPPED RECEIPT BODY 999');
 
-    const userBubbles = [...container.querySelectorAll('.it.u .ub')];
-    expect(userBubbles.length).toBe(1);
-    expect(userBubbles[0].textContent).toContain('Please verify migration step 3 before merging.');
-    expect(userBubbles[0].textContent).not.toContain('[子会话回执]');
+    // Bus wakeups must NEVER render inside human `.it.u` bubbles; they render as WakeupRail.
+    expect(container.querySelectorAll('.it.u')).toHaveLength(0);
+    const wakeRails = [...container.querySelectorAll('details.wakeup-rail')];
+    expect(wakeRails.length).toBe(1);
+    expect(wakeRails[0].textContent).toContain('Please verify migration step 3 before merging.');
+    expect(wakeRails[0].textContent).not.toContain('[子会话回执]');
   });
 
   it('resolves ChildReceiptCommRail relative Markdown file links via childMachineId + childWorktreePath and isolates legacy inline child_result turns from newer receipts of the same child', async () => {

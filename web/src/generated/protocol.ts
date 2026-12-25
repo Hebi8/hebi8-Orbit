@@ -887,6 +887,9 @@ export interface AttemptView {
   locationId?: string;
   isolation?: LocationIsolation;
   triggerKind: TriggerKind;
+  initiatorActorKind?: ActorKind;
+  busWakeReason?: string;
+  busWakeTicketId?: string;
   promptText?: string;
   refTasks?: ReferencedTaskMeta[];
   childResult?: ChildResultMeta | null;

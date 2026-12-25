@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { ChevronRight, Clock } from 'lucide-react';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type {
   AttemptView,
@@ -25,12 +26,13 @@ import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from 
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
+import { isSilentPAPatrolTurn, parseBusWakePrompt } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Composer, type SessionComposerProps } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
 import { resolveSessionRolloverDividers, RolloverDivider, type RolloverDividerItem } from './RolloverDivider';
-import { ChildReceiptCommRail, Turn } from './Turn';
+import { ChildReceiptCommRail, InboundCommRail, Turn, WakeupRail } from './Turn';
 import { WorkerStream } from './WorkerStream';
 
 interface FoldDividerInfo {
@@ -93,6 +95,48 @@ function FoldDividerBar({
         )}
       </div>
       <span className="h8-fold-line" aria-hidden="true" />
+    </div>
+  );
+}
+
+function SilentPatrolGroup({
+  items,
+  renderTurn,
+}: {
+  items: { attempt: AttemptView; index: number }[];
+  renderTurn: (attempt: AttemptView, index: number) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const firstTime = hhmm(items[0].attempt.startedAt);
+  const lastTime = hhmm(items[items.length - 1].attempt.startedAt);
+  const timeRange = firstTime === lastTime ? firstTime : `${firstTime}–${lastTime}`;
+  return (
+    <div
+      className={`it silent-patrol-group${open ? ' is-open' : ''}`}
+      data-silent-patrol-count={items.length}
+    >
+      <button
+        type="button"
+        className="comm-row is-in is-resting silent-patrol-row"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="comm-dir-ico wakeup-ico" aria-hidden="true">
+          <Clock size={12.5} strokeWidth={1.7} />
+        </span>
+        <span className="silent-patrol-lbl">后台巡检 · {items.length} 次无新动态</span>
+        <span className="comm-trail">
+          <span className="wakeup-time mono">{timeRange}</span>
+          <span className="comm-chev" aria-hidden="true">
+            <ChevronRight size={12} strokeWidth={1.7} />
+          </span>
+        </span>
+      </button>
+      {open && (
+        <div className="silent-patrol-body">
+          {items.map(({ attempt, index }) => renderTurn(attempt, index))}
+        </div>
+      )}
     </div>
   );
 }
@@ -705,6 +749,148 @@ export function SessionConversation({
     return { rolloverBeforeAttemptId: before, tailRollovers: tail };
   }, [tl.rolloverRuns, tl.events, tl.attempts]);
 
+  const isPA = task.projectId === PA_PROJECT_ID;
+  const [paRawCacheRev, setPaRawCacheRev] = useState(0);
+  const attemptIdsForPA = useMemo(() => new Set(tl.attempts.map((a) => a.attemptId)), [tl.attempts]);
+  useEffect(() => {
+    if (!isPA || tl.attempts.length === 0) return;
+    return qc.getQueryCache().subscribe((ev) => {
+      const key = ev.query?.queryKey;
+      if (!Array.isArray(key) || key[0] !== 'attempt-raw') return;
+      const aid = typeof key[1] === 'string' ? key[1] : '';
+      if (!aid || !attemptIdsForPA.has(aid)) return;
+      if (ev.type === 'updated' || ev.type === 'removed') {
+        setPaRawCacheRev((n) => n + 1);
+      }
+    });
+  }, [isPA, qc, attemptIdsForPA, tl.attempts.length]);
+
+  const timelineEntries = useMemo(() => {
+    type ReceiptItem = {
+      key: string;
+      createdAt: number;
+      meta: ChildResultMeta;
+      fullBody: string;
+    };
+    type Entry =
+      | {
+          kind: 'turn';
+          key: string;
+          attempt: AttemptView;
+          index: number;
+          beforeReceipts: ReceiptItem[];
+          beforeRollovers: RolloverDividerItem[];
+          afterDividers: FoldDividerInfo[];
+        }
+      | {
+          kind: 'silentPatrol';
+          key: string;
+          items: { attempt: AttemptView; index: number }[];
+          beforeReceipts: ReceiptItem[];
+          beforeRollovers: RolloverDividerItem[];
+          afterDividers: FoldDividerInfo[];
+        };
+
+    const entries: Entry[] = [];
+    let currentPatrol: Extract<Entry, { kind: 'silentPatrol' }> | null = null;
+    const flushPatrol = () => {
+      if (currentPatrol) {
+        entries.push(currentPatrol);
+        currentPatrol = null;
+      }
+    };
+
+    for (let i = 0; i < tl.attempts.length; i++) {
+      const a = tl.attempts[i];
+      const beforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
+      const beforeRollovers = rolloverBeforeAttemptId.get(a.attemptId) ?? [];
+      const afterDividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
+      const hasBeforeBarrier = beforeReceipts.length > 0 || beforeRollovers.length > 0;
+      const cachedRaw = isPA
+        ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
+        : undefined;
+      const isSilent = isPA && isSilentPAPatrolTurn(a, tl, cachedRaw);
+
+      if (isSilent) {
+        if (hasBeforeBarrier) {
+          flushPatrol();
+        }
+        if (!currentPatrol) {
+          currentPatrol = {
+            kind: 'silentPatrol',
+            key: `patrol-${a.attemptId}`,
+            items: [{ attempt: a, index: i }],
+            beforeReceipts,
+            beforeRollovers,
+            afterDividers: [],
+          };
+        } else {
+          currentPatrol.items.push({ attempt: a, index: i });
+        }
+        if (afterDividers.length > 0) {
+          currentPatrol.afterDividers = afterDividers;
+          flushPatrol();
+        }
+        continue;
+      }
+
+      flushPatrol();
+      entries.push({
+        kind: 'turn',
+        key: a.attemptId,
+        attempt: a,
+        index: i,
+        beforeReceipts,
+        beforeRollovers,
+        afterDividers,
+      });
+    }
+    flushPatrol();
+    return entries;
+  }, [
+    isPA,
+    paRawCacheRev,
+    qc,
+    tl,
+    standaloneReceiptsBeforeAttemptId,
+    rolloverBeforeAttemptId,
+    foldDividersByAttemptId,
+  ]);
+
+  const renderTurn = (a: AttemptView, i: number) => (
+    <Turn
+      key={a.attemptId}
+      attempt={a}
+      index={i}
+      isLast={i === tl.attempts.length - 1}
+      tl={tl}
+      displayOnly={displayOnly}
+      rawEnabled={!enabledRawIds || enabledRawIds.has(a.attemptId)}
+      compact={compact}
+      childrenList={childrenList}
+      nativeMembers={nativeMembers}
+      siblingChildren={effectiveSiblings}
+      allTasks={mergedAllTasks}
+      projects={boot?.projects}
+      machines={boot?.machines}
+      inboxByTask={inboxByTask}
+      activeChildId={activeChildId}
+      activeNativeMember={activeNativeMember}
+      onOpenChild={onOpenChild}
+      onOpenNativeMember={onOpenNativeMember}
+      reactions={reactionsMap}
+      onJumpToAnchor={handleJumpToAnchor}
+      jumpFallbackByEventId={jumpFallbacks}
+    />
+  );
+
+  const emptyGoalIsBusWake = Boolean(task.goal && parseBusWakePrompt(task.goal).matched);
+  const emptyGoalIsDelegated = Boolean(
+    task.goal &&
+      !emptyGoalIsBusWake &&
+      (task.parentTaskId || task.createdBy === 'pa'),
+  );
+
   return (
     <MdLinkProvider
       taskId={taskId}
@@ -735,9 +921,21 @@ export function SessionConversation({
                   emptySlot
                 ) : task.goal ? (
                   <>
-                    <div className="it u">
-                      <div className="ub">{task.goal}</div>
-                    </div>
+                    {emptyGoalIsBusWake ? (
+                      <WakeupRail rawText={task.goal} time={hhmm(task.createdAt)} />
+                    ) : emptyGoalIsDelegated ? (
+                      <InboundCommRail
+                        title={tl.parentSummary?.title || (task.createdBy === 'pa' ? 'Hebi8 派发' : '任务委派')}
+                        bodyMd={task.goal}
+                        time={hhmm(task.createdAt)}
+                        targetTaskId={tl.parentSummary?.taskId}
+                        openLinkLabel={tl.parentSummary ? '打开父会话' : undefined}
+                      />
+                    ) : (
+                      <div className="it u">
+                        <div className="ub">{task.goal}</div>
+                      </div>
+                    )}
                     <div className="it running">
                       <span className="spin" />
                       <span className="shim">准备中…</span>
@@ -745,60 +943,37 @@ export function SessionConversation({
                   </>
                 ) : null
               )}
-              {tl.attempts.map((a, i) => {
-                const dividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
-                const beforeRollovers = rolloverBeforeAttemptId.get(a.attemptId) ?? [];
-                const beforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
-                return (
-                  <Fragment key={a.attemptId}>
-                    {beforeReceipts.map((rc) => (
-                      <ChildReceiptCommRail
-                        key={rc.key}
-                        cr={rc.meta}
-                        bodyMd={rc.fullBody}
-                        previewText={rc.meta.summary?.trim() || rc.meta.errorDetail?.trim() || undefined}
-                        time={hhmm(rc.createdAt)}
-                        deliveries={tl.deliveries}
-                        childrenPool={childrenList ?? tl.children}
-                        fallbackMachineId={sessionFileCtx.machineId}
-                        fallbackWorktreePath={sessionFileCtx.worktreePath}
-                        fallbackSshHost={recommendedSshHost}
-                        machines={boot?.machines}
-                        onOpenChild={onOpenChild}
-                      />
-                    ))}
-                    {beforeRollovers.map((item) => (
-                      <RolloverDivider key={item.runId} item={item} />
-                    ))}
-                    <Turn
-                      attempt={a}
-                      index={i}
-                      isLast={i === tl.attempts.length - 1}
-                      tl={tl}
-                      displayOnly={displayOnly}
-                      rawEnabled={!enabledRawIds || enabledRawIds.has(a.attemptId)}
-                      compact={compact}
-                      childrenList={childrenList}
-                      nativeMembers={nativeMembers}
-                      siblingChildren={effectiveSiblings}
-                      allTasks={mergedAllTasks}
-                      projects={boot?.projects}
+              {timelineEntries.map((entry) => (
+                <Fragment key={entry.key}>
+                  {entry.beforeReceipts.map((rc) => (
+                    <ChildReceiptCommRail
+                      key={rc.key}
+                      cr={rc.meta}
+                      bodyMd={rc.fullBody}
+                      previewText={rc.meta.summary?.trim() || rc.meta.errorDetail?.trim() || undefined}
+                      time={hhmm(rc.createdAt)}
+                      deliveries={tl.deliveries}
+                      childrenPool={childrenList ?? tl.children}
+                      fallbackMachineId={sessionFileCtx.machineId}
+                      fallbackWorktreePath={sessionFileCtx.worktreePath}
+                      fallbackSshHost={recommendedSshHost}
                       machines={boot?.machines}
-                      inboxByTask={inboxByTask}
-                      activeChildId={activeChildId}
-                      activeNativeMember={activeNativeMember}
                       onOpenChild={onOpenChild}
-                      onOpenNativeMember={onOpenNativeMember}
-                      reactions={reactionsMap}
-                      onJumpToAnchor={handleJumpToAnchor}
-                      jumpFallbackByEventId={jumpFallbacks}
                     />
-                    {dividers.map((div) => (
-                      <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
-                    ))}
-                  </Fragment>
-                );
-              })}
+                  ))}
+                  {entry.beforeRollovers.map((item) => (
+                    <RolloverDivider key={item.runId} item={item} />
+                  ))}
+                  {entry.kind === 'silentPatrol' ? (
+                    <SilentPatrolGroup items={entry.items} renderTurn={renderTurn} />
+                  ) : (
+                    renderTurn(entry.attempt, entry.index)
+                  )}
+                  {entry.afterDividers.map((div) => (
+                    <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
+                  ))}
+                </Fragment>
+              ))}
               {orphanFoldDividers.map((div) => (
                 <FoldDividerBar key={div.eventId} info={div} onOpenFoldNode={onOpenFoldNode} />
               ))}

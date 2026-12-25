@@ -79,12 +79,19 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     const part = project?.parts?.[0];
     const location = part?.locations[0];
     const attemptNo = tl.attempts.length + 1;
-    const startedAt = task.createdAt + attemptNo * 45_000;
+    const startedAt = options.startedAt ?? task.createdAt + attemptNo * 45_000;
+    const defaultInitiator: AttemptView['initiatorActorKind'] =
+      options.triggerKind === 'child_result' || options.busWakeReason || options.busWakeTicketId
+        ? 'system'
+        : task.parentTaskId && attemptNo === 1
+          ? 'agent'
+          : 'human';
     const attempt: AttemptView = {
       attemptId: `${task.taskId}-a${attemptNo}`, attemptNo, taskId: task.taskId, projectId: task.projectId,
       adapter: task.preferredAdapter, machineId: location?.machineId ?? 'hub-node', partId: part?.partId,
       locationId: location?.locationId, isolation: location?.isolation, worktreePath: location?.absPath,
-      triggerKind: attemptNo === 1 ? 'initial' : 'followup', state: 'succeeded', promptText, startedAt,
+      triggerKind: attemptNo === 1 ? 'initial' : 'followup', initiatorActorKind: defaultInitiator,
+      state: 'succeeded', promptText, startedAt,
       finishedAt: startedAt + 17_000, ...options,
     };
     tl.attempts.push(attempt);
@@ -102,11 +109,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         ['read', 'src/connection.ts'], ['read', 'src/media.ts'], ['edit', 'src/connection.ts'], ['shell', 'pnpm test'],
       ]) event('acp.tool_call', { toolCallId: `step-${seq}`, name, title, status: 'completed' });
     }
-    if (process && task.taskId === mainId) {
-      tl.inTurnInputs = [{ inputId: 'input-illustration', attemptId: attempt.attemptId,
-        seq: ++seq, createdAt: startedAt + 14_000, body: '请把插图也留在正文里。' }];
-    }
-    if (task.taskId === 'hebi8') {
+    if (task.taskId === 'hebi8' && attemptNo === 1) {
       event('acp.message_batch', { text: '核对会话和交付记录。', phase: 'commentary' });
       event('acp.message_batch', {
         text: '漫游前后的图片摘要已对齐，先给你报个平安。\n\n',
@@ -128,15 +131,100 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     return attempt;
   }
 
+  function customTurn(
+    tl: TaskTimelineResponse,
+    promptText: string,
+    options: Partial<AttemptView>,
+    populate: (
+      attempt: AttemptView,
+      event: (kind: EventRecord['kind'], payload: EventRecord['payload']) => EventRecord,
+      nextSeq: () => number,
+    ) => string | undefined,
+  ) {
+    const task = tl.task;
+    const project = boot.projects.find((p) => p.projectId === task.projectId);
+    const part = project?.parts?.[0];
+    const location = part?.locations[0];
+    const attemptNo = tl.attempts.length + 1;
+    const startedAt = options.startedAt ?? task.createdAt + attemptNo * 45_000;
+    const attempt: AttemptView = {
+      attemptId: `${task.taskId}-a${attemptNo}`, attemptNo, taskId: task.taskId, projectId: task.projectId,
+      adapter: task.preferredAdapter, machineId: location?.machineId ?? 'hub-node', partId: part?.partId,
+      locationId: location?.locationId, isolation: location?.isolation, worktreePath: location?.absPath,
+      triggerKind: attemptNo === 1 ? 'initial' : 'followup',
+      initiatorActorKind: options.busWakeReason || options.busWakeTicketId ? 'system' : 'human',
+      state: 'succeeded', promptText, startedAt,
+      finishedAt: startedAt + 17_000, ...options,
+    };
+    tl.attempts.push(attempt);
+    const events: EventRecord[] = [];
+    const event = (kind: EventRecord['kind'], payload: EventRecord['payload']): EventRecord => {
+      const ev: EventRecord = {
+        seq: ++seq, eventId: `event-${seq}`, streamId: attempt.attemptId, taskId: task.taskId,
+        attemptId: attempt.attemptId, projectId: task.projectId, kind, actorId: 'mac-node', actorKind: 'runner',
+        visibility: 'raw_acp', payload, createdAt: startedAt + events.length * 3_000,
+      };
+      events.push(ev);
+      return ev;
+    };
+    const replyId = populate(attempt, event, () => ++seq);
+    if (replyId && attempt.state === 'succeeded') {
+      (tl.replyEventIds ??= {})[attempt.attemptId] = replyId;
+    }
+    raw.set(attempt.attemptId, events);
+    return attempt;
+  }
+
   const parent = addTask(mainId, 'orbit', '个人 ADE 视觉与无感漫游', '切换网络时，让我能接着读刚才的内容。', 'in_review', 3);
   parent.sources = [
     { sourceId: 'decision', projectId: 'orbit', taskId: mainId, kind: 'h8s', label: '漫游时保留已读内容', uriOrRef: 'note://roaming', createdAt: now - 420_000 },
     { sourceId: 'transcript', projectId: 'orbit', taskId: mainId, kind: 'h8c', label: '双栏对齐讨论', uriOrRef: 'h8c://mac-node/agent:orbit:layout#id42', createdAt: now - 390_000 },
     { sourceId: 'legacy', projectId: 'orbit', taskId: mainId, kind: 'nmem', label: '早期设计笔记', uriOrRef: 'nmem://mem/design', createdAt: now - 360_000 },
   ];
-  const first = turn(parent, parent.task.goal,
-    '我把连接状态移到了右侧的轨道环。连接变慢时，外圈会变成虚线，正文、批注和已打开的图片仍留在原处。',
-    { tokenUsage: { input: 16_800, cachedWrite: 14_200, output: 640, thought: 180 } });
+  // 1. Human-present turn: mid-turn Say + collapsed process + injected human input + Say + complementary structured Response card
+  const first = customTurn(
+    parent,
+    parent.task.goal,
+    {
+      triggerKind: 'initial',
+      initiatorActorKind: 'human',
+      tokenUsage: { input: 12_800, cachedWrite: 14_200, output: 640, thought: 180 },
+    },
+    (attempt, event, nextSeq) => {
+      event('acp.message_batch', {
+        text: '先复现弱网切换并核对连接环与本地媒体缓存，马上给你整理对比表。',
+        source: 'bus_say',
+      });
+      event('acp.thought_batch', { text: '检查连接状态与已读图片对象地址在重连前后的稳定性。' });
+      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'src/connection.ts', status: 'completed' });
+      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-2`, name: 'read', title: 'src/media.ts', status: 'completed' });
+      parent.inTurnInputs = [
+        {
+          inputId: 'input-illustration',
+          attemptId: attempt.attemptId,
+          seq: nextSeq(),
+          createdAt: attempt.startedAt + 11_000,
+          body: '请把插图也留在正文里。',
+        },
+      ];
+      event('acp.message_batch', {
+        text: '收到，插图和阅读笔记都会留在正文流里；切换前后的表现整理在下方的对照卡片中。',
+        source: 'bus_say',
+      });
+      const responseEv = event('acp.message_batch', {
+        text:
+          '### 网络切换与已读媒体对照\n\n' +
+          '| 场景 | 连接轨道 | 正文与插图 | 草稿与批注 |\n' +
+          '| --- | --- | --- | --- |\n' +
+          '| 正常在轨 | 实线轨道环 | 即时渲染并按摘要缓存 | 正常提交 |\n' +
+          '| 弱网漫游 | 虚线过渡态 | 保留已读正文与原图地址 | 暂存待恢复 |\n' +
+          '| 夜间休眠 | 静止表盘 | 保持完整阅读与跳转 | 锁定写入 |\n\n' +
+          '连接状态移到了右侧轨道环，切网时不会重置阅读位置。',
+        phase: 'final_answer',
+      });
+      return responseEv.eventId;
+    },
+  );
   const cache = addTask('cache', 'orbit', 'Blob 不可变本地缓存', '验证媒体在弱网下的表现。', 'done', 5);
   turn(cache, cache.task.goal, '## 两次读取，只有一次网络请求\n\n按内容摘要找到同一份图片。重连前后，页面使用的对象地址保持不变。\n\n- 首次读取失败可手动重试\n- 已有的图和文档可以离线查看',
     { tokenUsage: { input: 11_400, cachedRead: 8_600, output: 780 } });
@@ -245,6 +333,54 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   });
   parent.task.deliveryCount = parent.deliveries.length;
 
+  // 3. Unattended bus wakeup turn: WakeupRail + collapsed process + standard Response card (zero `.u` bubble, zero chatty Say)
+  customTurn(
+    parent,
+    '[Bus Wakeup · timer]\n\nDirect messages:\n- from timer:ci-watch (msg_id=msg-lunar-ci): 核对漫游切换后的媒体缓存回归测试结果',
+    {
+      triggerKind: 'followup',
+      initiatorActorKind: 'system',
+      busWakeReason: 'timer',
+      busWakeTicketId: 'wt-lunar-ci',
+      startedAt: now - 110_000,
+      finishedAt: now - 92_000,
+      tokenUsage: { input: 2_200, cachedRead: 11_400, output: 420 },
+    },
+    (attempt, event) => {
+      event('acp.thought_batch', { text: '定时唤醒触发，运行媒体缓存与分屏对齐回归套件并汇总结果。' });
+      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'shell', title: 'pnpm --dir web test', status: 'completed' });
+      const responseEv = event('acp.message_batch', {
+        text: '### 媒体缓存与分屏回归结果\n\n- 弱网重连前后 Blob 对象地址保持不变，无重复网络请求\n- 主会话与分屏抽屉 Composer 维持 `Δtop = 0px / Δheight = 0px`\n- 全量前端测试通过',
+        phase: 'final_answer',
+      });
+      return responseEv.eventId;
+    },
+  );
+
+  // 4. Human follow-up closed purely via Say(end=true) with a trailing provider epilogue folded into process (no duplicate Response card)
+  customTurn(
+    parent,
+    '深浅两套色板下，细边和对话节奏都确认过了吗？',
+    {
+      triggerKind: 'followup',
+      initiatorActorKind: 'human',
+      startedAt: now - 65_000,
+      finishedAt: now - 51_000,
+      tokenUsage: { input: 1_800, cachedRead: 12_800, output: 190 },
+    },
+    (attempt, event) => {
+      event('acp.thought_batch', { text: '核对暗色与浅色语义 token 下的卡片边界与 Say 间距。' });
+      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'web/src/index.css', status: 'completed' });
+      const sayEv = event('acp.message_batch', {
+        text: '都核对过了：暗色与浅色下的 `1px` 细边与微底色卡片已经对齐，Say 对话流不再带多余标签框，直接审阅就行。',
+        source: 'bus_say',
+        phase: 'final_answer',
+      });
+      event('acp.message_batch', { text: '已通过 bus_say 向用户确认完毕。' });
+      return sayEv.eventId;
+    },
+  );
+
   const folder = addTask('field', 'notes', '整理沿岸观测手记', '把沿岸观测整理成一篇手记，并把潮位数据单独保留。', 'in_review', 18);
   turn(folder, folder.task.goal, '## 潮水退去以后\n\n将三次观测按潮位排序，合并了重复的地点描述。手记和原始数据分别保存在当前目录中。', {
     tokenUsage: { input: 8_400, cachedRead: 5_600, output: 620 },
@@ -310,7 +446,69 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
 
   const pa = addTask('hebi8', '_pa', 'Hebi8 主对话', '今天可以从哪里接着做？', 'in_review', 2);
   turn(pa, pa.task.goal, '两处工作可以接着看。\n\n[漫游设计稿](#/t/lunar) 里有最新的交互和代码差异。\n\n[沿岸手记](#/t/field) 已经整理好，原始潮位数据保留在目录中。',
-    { tokenUsage: { input: 12_400, cachedRead: 9_800, output: 340 } });
+    { startedAt: now - 900_000, finishedAt: now - 880_000, tokenUsage: { input: 12_400, cachedRead: 9_800, output: 340 } });
+  // Consecutive silent background timer patrols (auto-folded into a single quiet disclosure)
+  customTurn(
+    pa,
+    '[Bus Wakeup · timer]\n\nDirect messages:\n- from timer:ci-watch (msg_id=msg-pa-p1): 巡检主仓 CI 与待办信箱，无新动态保持静默',
+    {
+      triggerKind: 'followup',
+      initiatorActorKind: 'system',
+      busWakeReason: 'timer',
+      busWakeTicketId: 'wt-pa-patrol-1',
+      startedAt: now - 600_000,
+      finishedAt: now - 590_000,
+      tokenUsage: { input: 1_800, cachedRead: 9_200, output: 60 },
+    },
+    (attempt, event) => {
+      event('acp.thought_batch', { text: '检查 CI 状态与未读信箱，当前仍在排队，无需打扰用户。' });
+      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'shell', title: 'check-ci-status', status: 'completed' });
+      event('acp.message_batch', { text: 'CI 仍在运行，无新动态，保持静默。' });
+      return undefined;
+    },
+  );
+  customTurn(
+    pa,
+    '[Bus Wakeup · timer]\n\nDirect messages:\n- from timer:ci-watch (msg_id=msg-pa-p2): 巡检主仓 CI 与待办信箱，无新动态保持静默',
+    {
+      triggerKind: 'followup',
+      initiatorActorKind: 'system',
+      busWakeReason: 'timer',
+      busWakeTicketId: 'wt-pa-patrol-2',
+      startedAt: now - 300_000,
+      finishedAt: now - 291_000,
+      tokenUsage: { input: 1_700, cachedRead: 9_400, output: 45 },
+    },
+    (attempt, event) => {
+      event('acp.thought_batch', { text: '再次检查构建队列，暂无新变化，继续静默等待。' });
+      event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'shell', title: 'check-ci-status', status: 'completed' });
+      return undefined;
+    },
+  );
+  // Wakeup with Say report and cross-directory jump card
+  customTurn(
+    pa,
+    '[Bus Wakeup · feed_alert]\n\nSubscribed feeds:\n- [orbit-ci][info] 漫游与分屏回归测试已通过',
+    {
+      triggerKind: 'followup',
+      initiatorActorKind: 'system',
+      busWakeReason: 'feed_alert',
+      busWakeTicketId: 'wt-pa-alert-1',
+      startedAt: now - 90_000,
+      finishedAt: now - 78_000,
+      tokenUsage: { input: 2_600, cachedRead: 10_100, output: 140 },
+    },
+    (_attempt, event) => {
+      event('acp.thought_batch', { text: '收到回归通过通知，简短同步给用户并附上项目会话入口。' });
+      const sayEv = event('acp.message_batch', {
+        text: '刚收到订阅通知，[漫游设计稿](#/t/lunar) 的全套测试和构建已经通过，可以直接过去看代码差异。',
+        source: 'bus_say',
+        phase: 'final_answer',
+      });
+      event('acp.message_batch', { text: '已通过 bus_say 通知用户。' });
+      return sayEv.eventId;
+    },
+  );
 
   for (const id of timelines.keys()) {
     tokenUsage(id);

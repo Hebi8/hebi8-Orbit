@@ -373,6 +373,7 @@ func loadManualImportExisting(ctx context.Context, tx *sql.Tx, taskID, attemptID
 	if err != nil {
 		return err
 	}
+	refineAttemptInitiatorFromTask(&att, res.Task.ParentTaskID, res.Task.DelegatedByAttemptID, res.Task.CreatedBy, res.Task.Goal)
 	res.Attempt = att
 
 	dRow := tx.QueryRowContext(ctx, `

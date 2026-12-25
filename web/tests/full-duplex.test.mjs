@@ -139,7 +139,9 @@ test('Segments splits work blocks across injected human input and marks mid-turn
 
   const spoken = host.querySelector('[data-event-id="ev_b1"]');
   expect(spoken.dataset.duplexRail).toBe('spoken');
-  expect(spoken.textContent).toContain('实时');
+  expect(spoken.textContent).toContain('Checked a.go, updating now.');
+  expect(spoken.textContent).not.toContain('实时');
+  expect(spoken.textContent).not.toContain('答复');
 
   await act(async () => root.unmount());
 });

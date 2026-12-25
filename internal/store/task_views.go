@@ -240,6 +240,7 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			if att.PromptText == "" && att.TriggerKind == protocol.TriggerInitial {
 				att.PromptText = truncatePromptText(resp.Task.Goal)
 			}
+			refineAttemptInitiatorFromTask(&att, resp.Task.ParentTaskID, resp.Task.DelegatedByAttemptID, resp.Task.CreatedBy, resp.Task.Goal)
 			resp.Attempts = append(resp.Attempts, att)
 		}
 		if err := aRows.Err(); err != nil {
@@ -890,6 +891,161 @@ func extractDelegatedOrigin(triggerPayloadJSON string) (string, string) {
 	return strings.TrimSpace(doc.DelegatedFromTaskID), strings.TrimSpace(doc.DelegatedRelation)
 }
 
+func parseBusWakePromptPrefix(prompt string) (reason string, matched bool) {
+	p := strings.TrimSpace(prompt)
+	for _, hdr := range []string{"[Bus Wakeup", "[Bus Spawn"} {
+		if !strings.HasPrefix(p, hdr) {
+			continue
+		}
+		rest := p[len(hdr):]
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return "", true
+		}
+		inner := strings.TrimSpace(rest[:end])
+		inner = strings.TrimPrefix(inner, "·")
+		inner = strings.TrimPrefix(inner, ":")
+		inner = strings.TrimPrefix(inner, "-")
+		return strings.TrimSpace(inner), true
+	}
+	return "", false
+}
+
+func extractBusWakeMeta(tp map[string]any, promptText string) (reason, ticketID string, hasBusPrefix bool) {
+	reason = strings.TrimSpace(stringField(tp, "busWakeReason"))
+	ticketID = strings.TrimSpace(stringField(tp, "busWakeTicketId"))
+	actorID := strings.TrimSpace(stringField(tp, "initiatorActorId"))
+	if reason == "" {
+		if rest, ok := strings.CutPrefix(actorID, "bus:spawn:"); ok {
+			reason = strings.TrimSpace(rest)
+		} else if rest, ok := strings.CutPrefix(actorID, "bus:"); ok {
+			reason = strings.TrimSpace(rest)
+		}
+	}
+	checkPrompt := strings.TrimSpace(promptText)
+	if checkPrompt == "" {
+		checkPrompt = strings.TrimSpace(stringField(tp, "prompt"))
+		if checkPrompt == "" {
+			checkPrompt = strings.TrimSpace(stringField(tp, "goal"))
+		}
+	}
+	promptReason, prefix := parseBusWakePromptPrefix(checkPrompt)
+	hasBusPrefix = prefix
+	if reason == "" && promptReason != "" {
+		reason = promptReason
+	}
+	return reason, ticketID, hasBusPrefix
+}
+
+func projectAttemptInitiator(a *protocol.AttemptView, triggerPayloadJSON string) {
+	var tp map[string]any
+	if strings.TrimSpace(triggerPayloadJSON) != "" {
+		_ = json.Unmarshal([]byte(triggerPayloadJSON), &tp)
+	}
+	reason, ticketID, hasBusPrefix := extractBusWakeMeta(tp, a.PromptText)
+	a.BusWakeReason = reason
+	a.BusWakeTicketID = ticketID
+
+	initActorKind := protocol.ActorKind(strings.TrimSpace(stringField(tp, "initiatorActorKind")))
+	initActorID := strings.TrimSpace(stringField(tp, "initiatorActorId"))
+	initSource := strings.TrimSpace(stringField(tp, "initiatorSource"))
+
+	switch {
+	case a.TriggerKind == protocol.TriggerChildResult ||
+		a.TriggerKind.IsInternalRollover() ||
+		reason != "" ||
+		ticketID != "" ||
+		hasBusPrefix ||
+		initSource == string(protocol.PendingSourceSystem):
+		a.InitiatorActorKind = protocol.ActorSystem
+	case a.DelegatedFromTaskID != "" || initSource == string(protocol.PendingSourceAgent):
+		a.InitiatorActorKind = protocol.ActorAgent
+	case initSource == string(protocol.PendingSourcePA):
+		a.InitiatorActorKind = protocol.ActorPA
+	case isNonHumanActorIDPrefix(initActorID):
+		lowerActorID := strings.ToLower(initActorID)
+		switch {
+		case strings.HasPrefix(lowerActorID, "agent:"):
+			a.InitiatorActorKind = protocol.ActorAgent
+		case strings.HasPrefix(lowerActorID, "pa:"):
+			a.InitiatorActorKind = protocol.ActorPA
+		default:
+			a.InitiatorActorKind = protocol.ActorSystem
+		}
+	case initActorKind.IsValid():
+		a.InitiatorActorKind = initActorKind
+	case a.TriggerKind == protocol.TriggerAnnotationBatch:
+		a.InitiatorActorKind = protocol.ActorHuman
+	case a.TriggerKind == protocol.TriggerFollowup ||
+		a.TriggerKind == protocol.TriggerRetry ||
+		a.TriggerKind == protocol.TriggerInitial ||
+		a.TriggerKind == protocol.TriggerWorkspaceImport ||
+		a.TriggerKind == protocol.TriggerDeploy:
+		a.InitiatorActorKind = protocol.ActorHuman
+	}
+}
+
+func refineAttemptInitiatorFromTask(
+	a *protocol.AttemptView,
+	parentTaskID, delegatedByAttemptID string,
+	createdBy protocol.TaskCreatedBy,
+	goal string,
+) {
+	if a.TriggerKind != protocol.TriggerInitial && (a.AttemptNo != 1 || a.TriggerKind == protocol.TriggerManualImport) {
+		return
+	}
+	promptToCheck := strings.TrimSpace(a.PromptText)
+	if promptToCheck == "" {
+		promptToCheck = strings.TrimSpace(goal)
+	}
+	if promptReason, matched := parseBusWakePromptPrefix(promptToCheck); matched {
+		if a.BusWakeReason == "" && promptReason != "" {
+			a.BusWakeReason = promptReason
+		}
+		a.InitiatorActorKind = protocol.ActorSystem
+		return
+	}
+	if a.InitiatorActorKind == protocol.ActorSystem || a.BusWakeReason != "" || a.BusWakeTicketID != "" {
+		a.InitiatorActorKind = protocol.ActorSystem
+		return
+	}
+	if strings.TrimSpace(parentTaskID) != "" || strings.TrimSpace(delegatedByAttemptID) != "" {
+		if createdBy == protocol.TaskCreatedByPA || a.InitiatorActorKind == protocol.ActorPA {
+			a.InitiatorActorKind = protocol.ActorPA
+		} else {
+			a.InitiatorActorKind = protocol.ActorAgent
+		}
+		return
+	}
+	switch {
+	case createdBy == protocol.TaskCreatedByPA:
+		a.InitiatorActorKind = protocol.ActorPA
+	case strings.EqualFold(string(createdBy), "agent"):
+		a.InitiatorActorKind = protocol.ActorAgent
+	case createdBy != "" &&
+		createdBy != protocol.TaskCreatedByHuman &&
+		createdBy != protocol.TaskCreatedByCLI &&
+		createdBy != protocol.TaskCreatedByTemplate &&
+		createdBy != protocol.TaskCreatedByAnnotation:
+		a.InitiatorActorKind = protocol.ActorSystem
+	case a.InitiatorActorKind == "":
+		a.InitiatorActorKind = protocol.ActorHuman
+	}
+}
+
+// ProjectAttemptInitiatorForView derives deterministic wakeup and initiator metadata
+// for an AttemptView from its trigger payload and owning task origin.
+func ProjectAttemptInitiatorForView(
+	a *protocol.AttemptView,
+	triggerPayloadJSON string,
+	parentTaskID, delegatedByAttemptID string,
+	createdBy protocol.TaskCreatedBy,
+	goal string,
+) {
+	projectAttemptInitiator(a, triggerPayloadJSON)
+	refineAttemptInitiatorFromTask(a, parentTaskID, delegatedByAttemptID, createdBy, goal)
+}
+
 // ListRecentTasksOptions configures server-side filtering, sorting, and archived metadata counts for GET /api/tasks.
 type ListRecentTasksOptions struct {
 	Limit          int
@@ -1112,6 +1268,7 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	a.ChildResult = extractChildResultMeta(triggerPayloadJSON)
 	a.ChildResults = extractChildResultsMeta(triggerPayloadJSON)
 	a.DelegatedFromTaskID, a.DelegatedRelation = extractDelegatedOrigin(triggerPayloadJSON)
+	projectAttemptInitiator(&a, triggerPayloadJSON)
 	a.State = protocol.AttemptState(state)
 	if worktree.Valid {
 		a.WorktreePath = worktree.String

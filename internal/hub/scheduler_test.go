@@ -1,23 +1,276 @@
 package hub
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
 func TestSystemPromptKeepsAttemptAfterProjectInstructions(t *testing.T) {
 	t.Parallel()
 	for _, project := range []string{protocol.PAProjectID, protocol.ScratchProjectID, "demo-app", "folder"} {
-		t.Run(project, func(t *testing.T) {
-			prompt := func(id string) string {
-				return buildOrbitSystemPromptAppend("task", project, id, project == "folder", "Keep changes local", "", "")
-			}
-			prefix, ok := strings.CutSuffix(prompt("att_one"), "attempt=att_one")
-			if !ok || !strings.HasSuffix(prefix, "Keep changes local\n\n") || prefix+"attempt=att_two" != prompt("att_two") {
-				t.Fatalf("attempt disrupted stable prefix: %s", prompt("att_one"))
-			}
-		})
+		for _, humanTurn := range []bool{true, false} {
+			t.Run(project, func(t *testing.T) {
+				prompt := func(id string) string {
+					return buildOrbitSystemPromptAppend("task", project, id, project == "folder", "Keep changes local", "", "", humanTurn)
+				}
+				prefix, ok := strings.CutSuffix(prompt("att_one"), "attempt=att_one")
+				if !ok || !strings.HasSuffix(prefix, "Keep changes local\n\n") || prefix+"attempt=att_two" != prompt("att_two") {
+					t.Fatalf("attempt disrupted stable prefix: %s", prompt("att_one"))
+				}
+			})
+		}
+	}
+}
+
+func TestPerAttemptPresencePromptContract(t *testing.T) {
+	t.Parallel()
+
+	paPrompt := buildOrbitSystemPromptAppend("pa_main", protocol.PAProjectID, "att_1", false, "", "", "", true)
+	if !strings.Contains(paPrompt, "Hebi8 Cross-Directory Conversation Contract (Say-Only):") ||
+		!strings.Contains(paPrompt, "stay silent (zero `bus_say(to=\"user\", ...)` calls)") ||
+		strings.Contains(paPrompt, "Turn Presence & Response Contract") {
+		t.Fatalf("unexpected Hebi8 prompt contract:\n%s", paPrompt)
+	}
+
+	humanPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_1", false, "", "", "", true)
+	if !strings.Contains(humanPrompt, "Turn Presence & Response Contract (Human Present):") ||
+		!strings.Contains(humanPrompt, "end=true") ||
+		!strings.Contains(humanPrompt, "formal Response on demand only") {
+		t.Fatalf("unexpected human-present prompt contract:\n%s", humanPrompt)
+	}
+
+	unattendedPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_2", false, "", "", "", false)
+	if !strings.Contains(unattendedPrompt, "Turn Presence & Response Contract (Unattended):") ||
+		!strings.Contains(unattendedPrompt, "Dynamic upgrade:") {
+		t.Fatalf("unexpected unattended prompt contract:\n%s", unattendedPrompt)
+	}
+
+	// Verify per-attempt presence classification across triggers and origins.
+	cases := []struct {
+		name         string
+		att          store.AttemptRecord
+		parentTaskID string
+		wantHuman    bool
+	}{
+		{
+			name: "top-level human initial",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          1,
+					TriggerKind:        protocol.TriggerInitial,
+					InitiatorActorKind: protocol.ActorHuman,
+				},
+			},
+			wantHuman: true,
+		},
+		{
+			name: "top-level human followup",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          2,
+					TriggerKind:        protocol.TriggerFollowup,
+					InitiatorActorKind: protocol.ActorHuman,
+				},
+			},
+			wantHuman: true,
+		},
+		{
+			name: "bus timer wakeup",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          2,
+					TriggerKind:        protocol.TriggerFollowup,
+					InitiatorActorKind: protocol.ActorSystem,
+					BusWakeReason:      "timer",
+					BusWakeTicketID:    "wt_1",
+				},
+			},
+			wantHuman: false,
+		},
+		{
+			name: "child result wakeup",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          2,
+					TriggerKind:        protocol.TriggerChildResult,
+					InitiatorActorKind: protocol.ActorSystem,
+				},
+			},
+			wantHuman: false,
+		},
+		{
+			name: "delegated child initial run",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          1,
+					TriggerKind:        protocol.TriggerInitial,
+					InitiatorActorKind: protocol.ActorAgent,
+				},
+			},
+			parentTaskID: "tsk_parent",
+			wantHuman:    false,
+		},
+		{
+			name: "human directly follows up in child session",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          2,
+					TriggerKind:        protocol.TriggerFollowup,
+					InitiatorActorKind: protocol.ActorHuman,
+				},
+			},
+			parentTaskID: "tsk_parent",
+			wantHuman:    true,
+		},
+		{
+			name: "sibling delegated followup in child session",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:           2,
+					TriggerKind:         protocol.TriggerFollowup,
+					InitiatorActorKind:  protocol.ActorAgent,
+					DelegatedFromTaskID: "tsk_sibling",
+				},
+			},
+			parentTaskID: "tsk_parent",
+			wantHuman:    false,
+		},
+		{
+			name: "internal rollover renew",
+			att: store.AttemptRecord{
+				AttemptView: protocol.AttemptView{
+					AttemptNo:          3,
+					TriggerKind:        protocol.TriggerRolloverRenew,
+					InitiatorActorKind: protocol.ActorHuman,
+				},
+			},
+			wantHuman: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := isHumanPresentAttempt(tc.att, tc.parentTaskID); got != tc.wantHuman {
+			t.Fatalf("%s: isHumanPresentAttempt=%v, want %v", tc.name, got, tc.wantHuman)
+		}
+	}
+}
+
+func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(`schemaVersion: 1
+machines:
+  hub-node:
+    displayName: Hub Node
+    transport: local_ws
+    capabilities: [primary-dev]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	hubCfg := protocol.DefaultHubConfig()
+	hubCfg.DataDir = dataDir
+	hubCfg.ConfigDir = cfgDir
+	hubCfg.DevOpen = true
+	srv, err := NewServer(ctx, ServerOptions{HubConfig: hubCfg, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	scratchProj, err := st.GetProject(ctx, protocol.ScratchProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paProj, err := st.GetProject(ctx, protocol.PAProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Human-initiated initial turn -> Human Present contract.
+	humanTask, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Compare two caching designs",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dfHuman, err := srv.buildAttemptDispatchFrame(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dfHuman.SystemPromptAppend, "Turn Presence & Response Contract (Human Present):") {
+		t.Fatalf("expected Human Present prompt on human initial turn, got:\n%s", dfHuman.SystemPromptAppend)
+	}
+
+	// 2. Bus timer wakeup on the same session -> Unattended contract with dynamic upgrade.
+	if err := srv.failUndispatchedAttemptDetached(ctx, humanTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
+		t.Fatal(err)
+	}
+	_, wakeAtt, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      humanTask.Task.TaskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "[Bus Wakeup · timer]\nCheck build status",
+		TriggerPayload: map[string]any{
+			"busWakeReason":   "timer",
+			"busWakeTicketId": "wt_sched_1",
+		},
+		ActorKind: protocol.ActorSystem,
+		ActorID:   "bus:timer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dfWake, err := srv.buildAttemptDispatchFrame(ctx, wakeAtt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dfWake.SystemPromptAppend, "Turn Presence & Response Contract (Unattended):") {
+		t.Fatalf("expected Unattended prompt on bus timer wakeup, got:\n%s", dfWake.SystemPromptAppend)
+	}
+
+	// 3. Hebi8 (_pa) turn -> Say-Only contract.
+	paTask, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.PAProjectID,
+		Goal:          "Daily check-in",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dfPA, err := srv.buildAttemptDispatchFrame(ctx, *paTask.Attempt, paProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dfPA.SystemPromptAppend, "Hebi8 Cross-Directory Conversation Contract (Say-Only):") {
+		t.Fatalf("expected Hebi8 Say-Only contract, got:\n%s", dfPA.SystemPromptAppend)
 	}
 }

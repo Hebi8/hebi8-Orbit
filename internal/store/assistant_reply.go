@@ -26,6 +26,7 @@ type assistantChunk struct {
 
 type replyProjection struct {
 	finalSay, finalText, prose, say assistantReply
+	fallback                        assistantReply
 	startID, messageID              string
 	phase                           protocol.AssistantPhase
 	text                            strings.Builder
@@ -47,10 +48,33 @@ func (p *replyProjection) flush() {
 	p.text.Reset()
 }
 
+func (p *replyProjection) currentAnswer() assistantReply {
+	for _, candidate := range []assistantReply{p.finalSay, p.finalText, p.prose, p.say} {
+		if candidate.eventID != "" {
+			return candidate
+		}
+	}
+	return assistantReply{}
+}
+
+// resetForHumanInput begins a fresh reply epoch after an in-turn human message.
+// Earlier candidates remain available only as a fallback if no newer reply arrives.
+func (p *replyProjection) resetForHumanInput() {
+	p.flush()
+	if prev := p.currentAnswer(); prev.eventID != "" {
+		p.fallback = prev
+	}
+	p.finalSay = assistantReply{}
+	p.finalText = assistantReply{}
+	p.prose = assistantReply{}
+	p.say = assistantReply{}
+}
+
 func (p *replyProjection) append(id string, m assistantChunk) {
 	if m.Source == "bus_say" {
 		p.flush()
 		if text := strings.TrimSpace(m.Text); text != "" {
+			p.prose = assistantReply{}
 			p.say = assistantReply{id, text}
 			if m.Phase == protocol.PhaseFinalAnswer {
 				p.finalSay = p.say
@@ -80,18 +104,16 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 
 func (p *replyProjection) answer() assistantReply {
 	p.flush()
-	for _, candidate := range []assistantReply{p.finalSay, p.finalText, p.prose, p.say} {
-		if candidate.eventID != "" {
-			return candidate
-		}
+	if cur := p.currentAnswer(); cur.eventID != "" {
+		return cur
 	}
-	return assistantReply{}
+	return p.fallback
 }
 
 func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (assistantReply, error) {
 	// Preserve boundaries without loading tool arguments or thought text.
 	rows, err := tx.QueryContext(ctx, `
-  SELECT event_id, CASE WHEN kind='acp.message_batch' THEN payload_json ELSE '' END
+  SELECT event_id, kind, CASE WHEN kind='acp.message_batch' THEN payload_json ELSE '' END
   FROM events WHERE attempt_id=? AND (
     kind IN ('acp.message_batch','acp.thought_batch','acp.tool_call','acp.compact_done','attempt.input_injected') OR
     (kind='queue.updated' AND json_extract(payload_json,'$.consumedInTurn')=1)
@@ -104,9 +126,13 @@ func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (as
 	defer rows.Close()
 	var p replyProjection
 	for rows.Next() {
-		var id, raw string
-		if err := rows.Scan(&id, &raw); err != nil {
+		var id, kind, raw string
+		if err := rows.Scan(&id, &kind, &raw); err != nil {
 			return assistantReply{}, err
+		}
+		if kind == string(protocol.EventAttemptInputInjected) || kind == string(protocol.EventQueueUpdated) {
+			p.resetForHumanInput()
+			continue
 		}
 		if raw == "" {
 			p.flush()

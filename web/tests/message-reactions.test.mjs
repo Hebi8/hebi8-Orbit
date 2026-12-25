@@ -3,6 +3,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { QueryClient } from '@tanstack/react-query';
 import { expect, it, vi } from 'vitest';
+import { ReactionBar } from '../src/components/ReactionBar';
 import { BUS_KEY, busScope, hydrateAttemptRawUntilEvent } from '../src/hooks/queries';
 import { api } from '../src/lib/api';
 import { aggregateReactions, buildSegments } from '../src/lib/segments';
@@ -11,13 +12,13 @@ import { Segments } from '../src/session/Segments';
 import { Turn } from '../src/session/Turn';
 import { mountWithQuery } from './support/queryView.mjs';
 
-it('renders independent busReply bubble, merged chunk data-event-ids, reuses actionId on transient failure, and retires stale actionId after WS commit + undo', async () => {
+it('renders de-labeled Say flow, merged chunk data-event-ids, reply anchor, and omits inline ReactionBar from Segments', () => {
   const segs = buildSegments([
     {
       seq: 1,
       eventId: 'evt_th_1',
       streamId: 'task:tsk_1',
-      projectId: '_pa',
+      projectId: 'orbit',
       taskId: 'tsk_1',
       attemptId: 'att_1',
       actorKind: 'agent',
@@ -31,7 +32,7 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
       seq: 2,
       eventId: 'evt_bus_mid',
       streamId: 'task:tsk_1',
-      projectId: '_pa',
+      projectId: 'orbit',
       taskId: 'tsk_1',
       attemptId: 'att_1',
       actorKind: 'agent',
@@ -45,7 +46,7 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
       seq: 3,
       eventId: 'evt_final_prose',
       streamId: 'task:tsk_1',
-      projectId: '_pa',
+      projectId: 'orbit',
       taskId: 'tsk_1',
       attemptId: 'att_1',
       actorKind: 'agent',
@@ -59,7 +60,7 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
       seq: 4,
       eventId: 'evt_final_prose_chunk2',
       streamId: 'task:tsk_1',
-      projectId: '_pa',
+      projectId: 'orbit',
       taskId: 'tsk_1',
       attemptId: 'att_1',
       actorKind: 'agent',
@@ -72,6 +73,43 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
   ]);
 
   const onJump = vi.fn();
+  const view = mountWithQuery(
+    createElement(Segments, {
+      segs,
+      live: false,
+      taskId: 'tsk_1',
+      onJumpToAnchor: onJump,
+      jumpFallbackByEventId: { evt_bus_mid: 'human:owner: 原始跨目录提问摘要' },
+    }),
+  );
+
+  try {
+    const sayRows = view.container.querySelectorAll('.bus-reply-seg');
+    expect(sayRows).toHaveLength(1);
+    expect(sayRows[0].textContent).toContain('中途阶段播报');
+    expect(sayRows[0].textContent).not.toContain('实时');
+    expect(sayRows[0].textContent).not.toContain('答复');
+    expect(view.container.textContent).toContain('原始跨目录提问摘要');
+
+    // Merged prose row renders as formal Response card and exposes data-event-ids covering non-initial chunk
+    const mergedProseNode = view.container.querySelector('[data-event-id="evt_final_prose"]');
+    expect(mergedProseNode?.classList.contains('turn-response-card')).toBe(true);
+    expect(mergedProseNode?.getAttribute('data-event-ids')).toBe('evt_final_prose evt_final_prose_chunk2');
+
+    // Inline ReactionBar is intentionally removed from Segments message stream
+    expect(view.container.querySelector('.react-chip')).toBeNull();
+    expect(view.container.querySelector('[data-reaction-target]')).toBeNull();
+
+    const anchorBtn = view.container.querySelector('.bus-reply-anchor');
+    expect(anchorBtn).toBeTruthy();
+    act(() => anchorBtn.click());
+    expect(onJump).toHaveBeenCalledWith('msg_orig_9', 'evt_bus_mid');
+  } finally {
+    view.unmount();
+  }
+});
+
+it('retains standalone ReactionBar actionId retry/retirement and aggregateReactions behavior', async () => {
   const calls = [];
   let shouldFail = true;
   vi.spyOn(api, 'postTaskReaction').mockImplementation(async (tid, req) => {
@@ -96,7 +134,7 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
     };
   });
 
-  const makeReactions = (humanThumbActive) =>
+  const makeSummary = (humanThumbActive) =>
     aggregateReactions([
       {
         seq: 10,
@@ -108,7 +146,7 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
         actorId: 'agy',
         kind: 'bus.reaction',
         visibility: 'timeline',
-        payload: { targetId: 'evt_final_prose', emoji: '👀', active: true, sender: 'agent' },
+        payload: { targetId: 'evt_bus_mid', emoji: '👀', active: true, sender: 'agent' },
         createdAt: 1_700_000_010_000,
       },
       ...(typeof humanThumbActive === 'boolean'
@@ -128,38 +166,20 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
             },
           ]
         : []),
-    ]);
+    ]).get('evt_bus_mid');
 
   const view = mountWithQuery(
-    createElement(Segments, {
-      segs,
-      live: false,
+    createElement(ReactionBar, {
       taskId: 'tsk_1',
-      reactions: makeReactions(undefined),
-      onJumpToAnchor: onJump,
-      jumpFallbackByEventId: { evt_bus_mid: 'human:owner: 原始跨目录提问摘要' },
+      targetId: 'evt_bus_mid',
+      summary: makeSummary(undefined),
     }),
   );
 
   try {
-    expect(view.container.querySelectorAll('.bus-reply-bubble')).toHaveLength(1);
-    expect(view.container.textContent).toContain('中途阶段播报');
-    expect(view.container.textContent).toContain('原始跨目录提问摘要');
-
-    // Merged prose row exposes data-event-ids covering non-initial chunk
-    const mergedProseNode = view.container.querySelector('[data-event-id="evt_final_prose"]');
-    expect(mergedProseNode?.getAttribute('data-event-ids')).toBe('evt_final_prose evt_final_prose_chunk2');
-
-    const anchorBtn = view.container.querySelector('.bus-reply-anchor');
-    expect(anchorBtn).toBeTruthy();
-    act(() => anchorBtn.click());
-    expect(onJump).toHaveBeenCalledWith('msg_orig_9', 'evt_bus_mid');
-
-    // Agent reverse reaction badge renders on final prose ReactionBar
     expect(view.container.querySelectorAll('.react-chip.has-agent').length).toBeGreaterThan(0);
 
-    // 1. Click 👍 on busReply: fails before commit -> rolls back optimistic state; retry reuses actionId
-    const thumbBtn = view.container.querySelector('.bus-reply-seg .react-chip');
+    const thumbBtn = view.container.querySelector('.react-chip');
     expect(thumbBtn).toBeTruthy();
     await act(async () => {
       thumbBtn.click();
@@ -168,19 +188,15 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
     const firstActionId = calls[0].actionId;
     expect(thumbBtn.classList.contains('is-active')).toBe(false);
 
-    // Simulate lost HTTP response where WS actually delivered the add (humanThumbActive=true), then user undoes and re-adds!
     view.rerender(
-      createElement(Segments, {
-        segs,
-        live: false,
+      createElement(ReactionBar, {
         taskId: 'tsk_1',
-        reactions: makeReactions(true),
-        onJumpToAnchor: onJump,
+        targetId: 'evt_bus_mid',
+        summary: makeSummary(true),
       }),
     );
     expect(thumbBtn.classList.contains('is-active')).toBe(true);
 
-    // Undo succeeds
     shouldFail = false;
     await act(async () => {
       thumbBtn.click();
@@ -189,16 +205,13 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
     expect(calls[1].active).toBe(false);
 
     view.rerender(
-      createElement(Segments, {
-        segs,
-        live: false,
+      createElement(ReactionBar, {
         taskId: 'tsk_1',
-        reactions: makeReactions(false),
-        onJumpToAnchor: onJump,
+        targetId: 'evt_bus_mid',
+        summary: makeSummary(false),
       }),
     );
 
-    // Second add MUST NOT reuse the retired firstActionId!
     await act(async () => {
       thumbBtn.click();
     });
@@ -210,7 +223,7 @@ it('renders independent busReply bubble, merged chunk data-event-ids, reuses act
   }
 });
 
-it('disables ReactionBar when workspace-scoped backplane query reports busStatus.enabled=false and hydrates paginated raw events cleanly', async () => {
+it('disables standalone ReactionBar when backplane reports busStatus.enabled=false and hydrates paginated raw events cleanly', async () => {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -226,28 +239,10 @@ it('disables ReactionBar when workspace-scoped backplane query reports busStatus
   });
   expect(scopedKey[0]).toBe(BUS_KEY);
 
-  const segs = buildSegments([
-    {
-      seq: 1,
-      eventId: 'evt_p1',
-      streamId: 'task:tsk_2',
-      projectId: 'orbit',
-      taskId: 'tsk_2',
-      attemptId: 'att_1',
-      actorKind: 'agent',
-      actorId: 'agy',
-      kind: 'acp.message_batch',
-      visibility: 'raw_acp',
-      payload: { text: '测试禁用总线按钮态' },
-      createdAt: 1000,
-    },
-  ]);
-
   const view = mountWithQuery(
-    createElement(Segments, {
-      segs,
-      live: false,
+    createElement(ReactionBar, {
       taskId: 'tsk_2',
+      targetId: 'evt_p1',
     }),
     qc,
   );
@@ -257,7 +252,6 @@ it('disables ReactionBar when workspace-scoped backplane query reports busStatus
     expect(chip?.hasAttribute('disabled')).toBe(true);
     expect(chip?.getAttribute('title')).toContain('会话总线未启用');
 
-    // Verify paginated hydrateAttemptRawUntilEvent merges pages past 500 frames and preserves concurrent WS frames
     qc.setQueryData(['attempt-raw', 'att_long'], [
       {
         seq: 999,
@@ -323,7 +317,7 @@ it('disables ReactionBar when workspace-scoped backplane query reports busStatus
   }
 });
 
-it('scopes ReactionBar bus freshness to active workspace, retains latch across stale cache, and recovers on newer bootstrap or backplane', async () => {
+it('scopes standalone ReactionBar bus freshness to active workspace, retains latch across stale cache, and recovers on newer bootstrap', async () => {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -338,7 +332,6 @@ it('scopes ReactionBar bus freshness to active workspace, retains latch across s
     setup: { discoveryId: 'disc-foreign', hubOrigin: 'https://foreign.orbit.example:8443' },
   };
 
-  // Foreign workspace has an enabled backplane, and active workspace has an OLDER stale enabled backplane
   const foreignBpKey = [...busScope(foreignBoot), 'backplane', { includeSettled: false }];
   const activeBpKey = [...busScope(activeBoot), 'backplane', { includeSettled: false }];
   qc.setQueryData(foreignBpKey, {
@@ -355,41 +348,21 @@ it('scopes ReactionBar bus freshness to active workspace, retains latch across s
     },
     { updatedAt: 1_000 },
   );
-  // Newer bootstrap says busEnabled=false -> MUST override stale enabled backplane & ignore foreign workspace!
   qc.setQueryData(['bootstrap'], activeBoot, { updatedAt: 2_000 });
 
-  const segs = buildSegments([
-    {
-      seq: 1,
-      eventId: 'evt_r2_p1',
-      streamId: 'task:tsk_r2',
-      projectId: 'orbit',
-      taskId: 'tsk_r2',
-      attemptId: 'att_r2',
-      actorKind: 'agent',
-      actorId: 'agy',
-      kind: 'acp.message_batch',
-      visibility: 'raw_acp',
-      payload: { text: '测试工作区总线新鲜度与锁存恢复' },
-      createdAt: 1000,
-    },
-  ]);
-
   const view = mountWithQuery(
-    createElement(Segments, { segs, live: false, taskId: 'tsk_r2' }),
+    createElement(ReactionBar, { taskId: 'tsk_r2', targetId: 'evt_r2_p1' }),
     qc,
   );
   try {
     const chip = view.container.querySelector('.react-chip');
     expect(chip?.hasAttribute('disabled')).toBe(true);
 
-    // Newer bootstrap reports busEnabled=true -> enables chip
     act(() => {
       qc.setQueryData(['bootstrap'], { ...activeBoot, busEnabled: true }, { updatedAt: 3_000 });
     });
     expect(chip?.hasAttribute('disabled')).toBe(false);
 
-    // Post reaction hits ERR_BUS_UNAVAILABLE -> latches disabled despite existing enabled cache entries!
     const { ApiError } = await import('../src/lib/api');
     vi.spyOn(api, 'postTaskReaction').mockRejectedValueOnce(
       new ApiError(503, 'ERR_BUS_UNAVAILABLE', 'bus unavailable'),
@@ -399,7 +372,6 @@ it('scopes ReactionBar bus freshness to active workspace, retains latch across s
     });
     expect(chip?.hasAttribute('disabled')).toBe(true);
 
-    // Bootstrap-only recovery (newer positive bootstrap observation without backplane) clears the latch!
     act(() => {
       qc.setQueryData(['bootstrap'], { ...activeBoot, busEnabled: true }, { updatedAt: 4_000 });
     });
@@ -409,9 +381,8 @@ it('scopes ReactionBar bus freshness to active workspace, retains latch across s
   }
 });
 
-it('disables reaction chips on archived sessions', async () => {
+it('keeps Turn free of inline ReactionBar even on archived sessions while rendering the archived answer', async () => {
   const boot = await createPreviewApi().bootstrap();
-  // 3. Turn propagates archivedAt to Segments so reaction chips are disabled on archived sessions
   const archivedQc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -446,7 +417,7 @@ it('disables reaction chips on archived sessions', async () => {
         attemptNo: 1,
         adapter: 'agy',
         state: 'succeeded',
-        promptText: '测试归档只读反应栏',
+        promptText: '测试归档历史回复',
         startedAt: 1500,
         finishedAt: 2500,
       },
@@ -468,15 +439,14 @@ it('disables reaction chips on archived sessions', async () => {
     archivedQc,
   );
   try {
-    const chips = [...turnView.container.querySelectorAll('.react-chip')];
-    expect(chips.length).toBeGreaterThan(0);
-    expect(chips.every((c) => c.hasAttribute('disabled'))).toBe(true);
+    expect(turnView.container.querySelector('.turn-response-card.turn-answer')?.textContent).toContain('已归档会话的历史回复');
+    expect(turnView.container.querySelectorAll('.react-chip')).toHaveLength(0);
   } finally {
     turnView.unmount();
   }
 });
 
-it('closes the live disclosure on completion and keeps progress out of reaction targets', () => {
+it('closes the live disclosure on completion and renders formal Response card without inline reactions', () => {
   const events = [
     { seq: 1, eventId: 'th', kind: 'acp.thought_batch', payload: { text: 'Check the file' } },
     { seq: 2, eventId: 'note', kind: 'acp.message_batch', payload: { text: 'Checking progress', phase: 'commentary' } },
@@ -494,8 +464,8 @@ it('closes the live disclosure on completion and keeps progress out of reaction 
     expect(container.querySelectorAll('.proc-summary')).toHaveLength(1);
     expect(container.querySelector('.proc-summary').getAttribute('aria-expanded')).toBe('false');
     expect(container.textContent).not.toContain('Checking progress');
-    expect(container.querySelector('.turn-answer').textContent).toContain('Checks passed');
-    expect([...container.querySelectorAll('[data-reaction-target]')].map((e) => e.dataset.reactionTarget)).toEqual(['reply']);
+    expect(container.querySelector('.turn-response-card.turn-answer').textContent).toContain('Checks passed');
+    expect(container.querySelector('[data-reaction-target]')).toBeNull();
     act(() => container.querySelector('.proc-summary').click());
     view.rerender(render(false));
     expect(container.querySelector('.proc-body')).toBeTruthy();
@@ -503,7 +473,7 @@ it('closes the live disclosure on completion and keeps progress out of reaction 
   } finally { view.unmount(); }
 });
 
-it('keeps Say bubbles and exactly one Hebi8 conclusion with a provider epilogue', () => {
+it('keeps Say flow and folds provider epilogue in Hebi8 without Response cards or tag labels', () => {
   const segs = buildSegments([
     { seq: 1, eventId: 'start', kind: 'acp.message_batch', payload: { text: 'Initial notes' } },
     { seq: 2, eventId: 'say', kind: 'acp.message_batch', payload: { source: 'bus_say', text: 'First update' } },
@@ -513,15 +483,16 @@ it('keeps Say bubbles and exactly one Hebi8 conclusion with a provider epilogue'
   const view = mountWithQuery(createElement(Segments, { taskId: 'pa', segs, isPA: true }));
   try {
     const { container } = view;
-    expect(container.querySelectorAll('.bus-reply-bubble')).toHaveLength(2);
+    expect(container.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(2);
+    expect(container.querySelectorAll('.turn-response-card')).toHaveLength(0);
     expect(container.querySelectorAll('.turn-answer')).toHaveLength(1);
     expect(container.querySelector('.turn-answer').dataset.eventId).toBe('answer');
-    expect(container.textContent).not.toMatch(/Initial notes|Provider echo/);
-    expect(container.querySelectorAll('[data-reaction-target]')).toHaveLength(2);
+    expect(container.textContent).not.toMatch(/Initial notes|Provider echo|实时|答复/);
+    expect(container.querySelectorAll('[data-reaction-target]')).toHaveLength(0);
   } finally { view.unmount(); }
 });
 
-it('keeps late Say and prose readable without promoting them or offering rejected reactions', () => {
+it('keeps late Say and prose readable without promoting them', () => {
   const segs = buildSegments([
     { seq: 1, eventId: 'original', kind: 'acp.message_batch', payload: { text: 'Original result' } },
     { seq: 2, eventId: 'replay', kind: 'acp.message_batch', payload: {
@@ -537,6 +508,6 @@ it('keeps late Say and prose readable without promoting them or offering rejecte
     expect(lateRows).toHaveLength(2);
     expect(lateRows[0].textContent).toContain('Replayed Say');
     expect(lateRows[1].textContent).toContain('Late prose');
-    expect([...container.querySelectorAll('[data-reaction-target]')].map((e) => e.dataset.reactionTarget)).toEqual(['original']);
+    expect(container.querySelector('[data-reaction-target]')).toBeNull();
   } finally { view.unmount(); }
 });

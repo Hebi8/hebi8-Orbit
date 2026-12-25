@@ -1,0 +1,148 @@
+import type { AttemptView, EventRecord, TaskTimelineResponse } from '../generated/protocol';
+import { isApprovalTerminal } from './approvalCache';
+import { PA_PROJECT_ID, isAttemptLive } from './format';
+
+/** Parses a leading `[Bus Wakeup · <reason>]` or `[Bus Spawn · <reason>]` header if present. */
+export function parseBusWakePrompt(raw?: string): { reason: string; matched: boolean } {
+  const text = (raw ?? '').trim();
+  const match = text.match(/^\[Bus (?:Wakeup|Spawn)(?:\s*[·:-]\s*([^\]]+))?\]/i);
+  if (!match) return { reason: '', matched: false };
+  return { reason: (match[1] ?? '').trim(), matched: true };
+}
+
+/** Reports whether an attempt was triggered by a bus or system wakeup (excluding manual imports and pure child results). */
+export function isBusOrSystemWakeup(attempt: AttemptView, promptText?: string): boolean {
+  if (attempt.triggerKind === 'manual_import') return false;
+  if (attempt.busWakeReason?.trim() || attempt.busWakeTicketId?.trim()) return true;
+  const raw = promptText ?? attempt.promptText ?? '';
+  if (parseBusWakePrompt(raw).matched) return true;
+  if (attempt.initiatorActorKind === 'system' && attempt.triggerKind !== 'child_result') return true;
+  return false;
+}
+
+/** Reports whether an attempt was initiated without a human present (wakeup, child receipt, or delegated run). */
+export function isNonHumanWakeupAttempt(attempt: AttemptView, promptText?: string): boolean {
+  if (attempt.triggerKind === 'manual_import') return false;
+  if (attempt.triggerKind === 'child_result') return true;
+  if (isBusOrSystemWakeup(attempt, promptText)) return true;
+  if (attempt.initiatorActorKind && attempt.initiatorActorKind !== 'human') return true;
+  return false;
+}
+
+/** Reports whether an attempt is a non-human delegated/assigned initial turn (e.g. child task or PA dispatch). */
+export function isDelegatedInitialAttempt(attempt: AttemptView, promptText?: string): boolean {
+  if (attempt.triggerKind === 'manual_import' || attempt.triggerKind === 'child_result') return false;
+  if (isBusOrSystemWakeup(attempt, promptText)) return false;
+  return Boolean(attempt.initiatorActorKind && attempt.initiatorActorKind !== 'human');
+}
+
+/** Maps a bus wake reason to its concise Chinese rail label. */
+export function wakeupReasonLabel(reason?: string): string {
+  const r = (reason ?? '').trim().toLowerCase();
+  if (!r) return '事件唤醒';
+  if (r.includes('timer') || r.includes('schedule') || r.includes('cron')) return '定时唤醒';
+  if (r.includes('wake_gate') || r.includes('gate') || r.includes('barrier')) return '门闩唤醒';
+  if (r.includes('feed') || r.includes('rss') || r.includes('sub') || r.includes('topic')) return '订阅唤醒';
+  if (r.includes('direct_message') || r.includes('message') || r.includes('mail') || r.includes('reply') || r.includes('mention')) {
+    return '消息唤醒';
+  }
+  return '事件唤醒';
+}
+
+/**
+ * Strips bus envelope headers, section boilerplate (`Direct messages:`), and `(msg_id=...)` noise
+ * to produce a single-line summary for the collapsed WakeupRail and clean Markdown for expansion.
+ */
+export function cleanWakeupPrompt(raw?: string): { summary: string; bodyMd: string } {
+  const text = (raw ?? '').trim();
+  if (!text) return { summary: '', bodyMd: '' };
+
+  const cleanedLines: string[] = [];
+  let strippedHeader = false;
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!strippedHeader && /^\[Bus (?:Wakeup|Spawn)[^\]]*\](?:\s*\[URGENT\])?$/i.test(trimmed)) {
+      strippedHeader = true;
+      continue;
+    }
+    if (/^(?:Direct messages|Subscribed feeds|Feed items|Wakeup summary):$/i.test(trimmed)) {
+      continue;
+    }
+    cleanedLines.push(line.replace(/\s*\(msg_id=[^)]+\)/gi, ''));
+  }
+
+  const bodyMd = cleanedLines
+    .join('\n')
+    .replace(/^\s*\n+/, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  let summary = '';
+  for (const line of bodyMd.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || /^From:\s/i.test(trimmed)) continue;
+    const stripped = trimmed
+      .replace(/^[-*]\s+/, '')
+      .replace(/^\[from\s+[^\]]+\]\s*/i, '')
+      .replace(/^from\s+\S+(?:\s+\[urgent\])?\s*:\s*/i, '')
+      .replace(/\s*\[(?:正文未自动注入|claim_check:[^\]]*)\]/gi, '')
+      .replace(/^[#>*\s]+/, '')
+      .replace(/[`*_~]/g, '')
+      .trim();
+    if (!stripped) continue;
+    summary = stripped;
+    break;
+  }
+
+  return { summary, bodyMd: bodyMd || text };
+}
+
+/** Reports whether an event list contains any `bus_say` message batch for the target attempt. */
+export function hasBusSayEvent(events: readonly EventRecord[] | undefined, attemptId?: string): boolean {
+  if (!events || events.length === 0) return false;
+  return events.some(
+    (ev) =>
+      (!attemptId || ev.attemptId === attemptId) &&
+      ev.kind === 'acp.message_batch' &&
+      ev.payload?.source === 'bus_say',
+  );
+}
+
+/**
+ * Reports whether a completed Hebi8 (_pa) attempt is a silent background patrol eligible
+ * for consecutive quiet folding: non-human wakeup, known raw stream with zero `bus_say`,
+ * no mid-turn human inputs, and no pending approvals, elicitations, or deliveries.
+ */
+export function isSilentPAPatrolTurn(
+  attempt: AttemptView,
+  tl: TaskTimelineResponse,
+  cachedRaw: readonly EventRecord[] | undefined,
+): boolean {
+  if (tl.task.projectId !== PA_PROJECT_ID) return false;
+  if (attempt.state !== 'succeeded' || isAttemptLive(attempt.state)) return false;
+  if (!isNonHumanWakeupAttempt(attempt)) return false;
+
+  const rawKnown = cachedRaw !== undefined || tl.attemptRawComplete?.[attempt.attemptId] === true;
+  if (!rawKnown) return false;
+
+  if (hasBusSayEvent(cachedRaw, attempt.attemptId) || hasBusSayEvent(tl.events, attempt.attemptId)) {
+    return false;
+  }
+  if ((tl.inTurnInputs ?? []).some((inp) => inp.attemptId === attempt.attemptId)) {
+    return false;
+  }
+  if (
+    tl.approvals.some(
+      (ap) => ap.attemptId === attempt.attemptId && (ap.kind === 'acp_elicitation' || !isApprovalTerminal(ap.state)),
+    )
+  ) {
+    return false;
+  }
+  if (attempt.outputDeliveryId || tl.deliveries.some((d) => d.attemptId === attempt.attemptId)) {
+    return false;
+  }
+  if (attempt.folderChanges && attempt.folderChanges.files.length > 0) {
+    return false;
+  }
+  return true;
+}

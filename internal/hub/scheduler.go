@@ -524,7 +524,28 @@ func (s *Server) resolveWorktreeRoot(proj protocol.ProjectView, anchor protocol.
 	return filepath.Join(cfg.DataDir, "worktrees", proj.ProjectID)
 }
 
-func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string) string {
+func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
+	if att.TriggerKind.IsInternalRollover() || att.TriggerKind == protocol.TriggerChildResult {
+		return false
+	}
+	if strings.TrimSpace(att.BusWakeReason) != "" || strings.TrimSpace(att.BusWakeTicketID) != "" {
+		return false
+	}
+	if strings.TrimSpace(parentTaskID) != "" && (att.AttemptNo <= 1 || att.TriggerKind == protocol.TriggerInitial) {
+		return false
+	}
+	if att.InitiatorActorKind != "" {
+		return att.InitiatorActorKind == protocol.ActorHuman
+	}
+	view := att.AttemptView
+	store.ProjectAttemptInitiatorForView(&view, att.TriggerPayloadJSON, parentTaskID, "", "", "")
+	if view.BusWakeReason != "" || view.BusWakeTicketID != "" {
+		return false
+	}
+	return view.InitiatorActorKind == protocol.ActorHuman
+}
+
+func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string, isHumanTurn bool) string {
 	var base string
 	switch {
 	case projectID == protocol.ScratchProjectID:
@@ -558,10 +579,11 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 	}
 	switch {
 	case projectID == protocol.PAProjectID:
-		base += "\n\nHebi8 Cross-Directory Coordination:\n" +
+		base += "\n\nHebi8 Cross-Directory Conversation Contract (Say-Only):\n" +
 			"- Hebi8 operates across directories and project sessions directly rather than spawning attached child sessions.\n" +
-			"- Speak directly with `bus_say(to=\"user\", body=...)` for short user-facing updates. Send your conclusion once via `bus_say(to=\"user\", body=..., end=true)`. Avoid repeating it as ordinary text. If Say is unavailable, give the answer in your final response.\n" +
-			"- Reference relevant conversations using Markdown links (`[Title](#/t/<taskId>)`) and synthesize cross-project progress faithfully."
+			"- Always communicate with the user via `bus_say(to=\"user\", body=...)`. Mark the concluding message with `end=true` and do not repeat the conclusion as ordinary final prose (if `bus_say` is unavailable, answer in your final response).\n" +
+			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls) and emit no user-facing prose.\n" +
+			"- Keep Hebi8 conversational and concise. For deep analysis, long-form reports, or multi-step code edits, direct or dispatch the work to an independent project session and reference sessions with Markdown links (`[Title](#/t/<taskId>)`)."
 	case strings.TrimSpace(parentTaskID) != "":
 		roleNote := ""
 		if r := strings.TrimSpace(delegatedRole); r != "" {
@@ -581,6 +603,19 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 			"- Delegated sub-sessions are live-observable in the Orbit UI so the user can inspect, take over, steer, or approve them directly.\n" +
 			"- Use the shared Board (`orbit_board_read` / `orbit_board_post`) to share context, decisions, and progress with all direct child sessions.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; do not poll in a loop."
+	}
+	if projectID != protocol.PAProjectID {
+		if isHumanTurn {
+			base += "\n\nTurn Presence & Response Contract (Human Present):\n" +
+				"- The user is actively present in this turn. Sync frequently with brief, natural `bus_say(to=\"user\", body=...)` messages at key checkpoints (confirming understanding/plan, surfacing unexpected forks, responding to mid-turn interjections, and wrapping up).\n" +
+				"- Deliver a formal Response on demand only:\n" +
+				"  - If your `bus_say` messages already communicate the conclusion clearly, finish with `bus_say(to=\"user\", body=..., end=true)` and do not repeat a redundant final Response.\n" +
+				"  - Output a formal final Response only when structured long-form content (such as a comparison table, root-cause analysis, or full checklist) genuinely adds reviewability beyond short Say updates. In that case, precede it with a short `bus_say` lead-in (without `end=true`) and keep the two complementary without duplication."
+		} else {
+			base += "\n\nTurn Presence & Response Contract (Unattended):\n" +
+				"- No human initiated this turn (delegated run, timer, feed, wake gate, or cross-session wakeup). Do not send chatty `bus_say(to=\"user\", ...)` progress chatter; focus on execution and deliver one clear, complete standard Response at the end of the turn.\n" +
+				"- Dynamic upgrade: if a human joins mid-turn (via `bus_read` or live injected user input), immediately switch to interactive `bus_say(to=\"user\", body=...)` updates to finish the turn with them."
+		}
 	}
 	base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
 	base += "\nRead user corrections first with `bus_read` when notified, at natural checkpoints during long work, and before concluding. Adapt this turn without cancelling it. Drain remaining unread pages as needed."
@@ -978,7 +1013,8 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole)
+	isHumanTurn := isHumanPresentAttempt(att, parentTaskID)
+	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, isHumanTurn)
 	if !att.TriggerKind.IsInternalRollover() {
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {

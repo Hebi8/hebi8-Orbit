@@ -926,6 +926,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
+	var taskParentID, taskDelegatedByAttID, taskCreatedBy, taskGoal sql.NullString
 	var sessLocked, sessLastSynced, sessLastDecisionSeq sql.NullInt64
 	var cancelRequested, promptDispatched int
 	var dispatchedDecisionSeq int64
@@ -944,7 +945,8 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
 		       a.desired_config_json, a.required_resources_json, a.anchor_json,
 		       s.provider_session_id, s.cwd, s.locked, s.last_synced_attempt_no, s.last_synced_decision_seq,
-		       t.desired_config_json, t.required_resources
+		       t.desired_config_json, t.required_resources,
+		       t.parent_task_id, t.delegated_by_attempt_id, t.created_by, t.goal
 		FROM attempts a
 		LEFT JOIN agent_sessions s ON s.wb_session_id = a.wb_session_id
 		LEFT JOIN tasks t ON t.task_id = a.task_id
@@ -963,6 +965,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&attCfgJSON, &attReqResJSON, &attAnchorJSON,
 		&provSID, &sessCWD, &sessLocked, &sessLastSynced, &sessLastDecisionSeq,
 		&taskCfgJSON, &taskReqResJSON,
+		&taskParentID, &taskDelegatedByAttID, &taskCreatedBy, &taskGoal,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, fmt.Errorf("%w: attempt %s", ErrNotFound, attemptID)
@@ -994,8 +997,22 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	}
 	a.TriggerKind = protocol.TriggerKind(trigger)
 	a.State = protocol.AttemptState(state)
-	a.PromptText = extractBoundedPromptText(a.TriggerPayloadJSON)
+	a.PromptText = extractBoundedPromptTextForTrigger(a.TriggerKind, a.TriggerPayloadJSON)
+	if a.PromptText == "" && a.TriggerKind == protocol.TriggerInitial && taskGoal.Valid {
+		a.PromptText = truncatePromptText(taskGoal.String)
+	}
 	a.RefTasks = extractReferencedTasks(a.TriggerPayloadJSON)
+	a.ChildResult = extractChildResultMeta(a.TriggerPayloadJSON)
+	a.ChildResults = extractChildResultsMeta(a.TriggerPayloadJSON)
+	a.DelegatedFromTaskID, a.DelegatedRelation = extractDelegatedOrigin(a.TriggerPayloadJSON)
+	ProjectAttemptInitiatorForView(
+		&a.AttemptView,
+		a.TriggerPayloadJSON,
+		taskParentID.String,
+		taskDelegatedByAttID.String,
+		protocol.TaskCreatedBy(taskCreatedBy.String),
+		taskGoal.String,
+	)
 	a.CancelRequested = cancelRequested != 0
 	if cancelReasonKind.Valid {
 		a.CancelReasonKind = cancelReasonKind.String

@@ -285,6 +285,11 @@ export function lastLiveStep(segs: Segment[]): ToolStep | null {
 
 type Reply = Extract<Segment, { kind: 'msg' | 'busReply' }>;
 
+export interface ProjectTurnMessagesOptions {
+  isPA?: boolean;
+  isNonHumanWakeup?: boolean;
+}
+
 /** The Hub records the result anchor at completion. Older history and in-flight
  * replies use the same order as the Store. Don't promote a partially loaded
  * prefix if the known answer has not been hydrated yet. */
@@ -293,34 +298,65 @@ export function selectTurnReply(segs: readonly Segment[], live: boolean, replyEv
   let finalText: Reply | undefined;
   let prose: Reply | undefined;
   let say: Reply | undefined;
+  let fallback: Reply | undefined;
+
   for (const s of segs) {
+    if (s.kind === 'input') {
+      const prev = finalSay ?? finalText ?? prose ?? say;
+      if (prev) fallback = prev;
+      finalSay = undefined;
+      finalText = undefined;
+      prose = undefined;
+      say = undefined;
+      continue;
+    }
     if (s.kind === 'busReply' && !s.late) {
       if (s.eventId === replyEventId && replyEventId) return s;
+      prose = undefined;
       if (s.phase === 'final_answer') finalSay = s;
       say = s;
     } else if (s.kind === 'msg' && !s.late && !s.unsolicited && s.phase !== 'commentary') {
       if (replyEventId && (s.targetId === replyEventId || s.eventIds?.includes(replyEventId))) return s;
       if (s.phase === 'final_answer') finalText = s;
-      prose = s;
+      else prose = s;
     }
   }
   if (replyEventId) return undefined;
-  return finalSay ?? finalText ?? (live ? undefined : prose ?? say);
+  return finalSay ?? finalText ?? (live ? undefined : prose ?? say ?? fallback);
 }
 
 /** Keep human inputs, intentional Say bubbles and the answer in the transcript.
  * Retain all other prose inside the single chronological process disclosure. */
 export function projectTurnMessages(
-  segs: readonly Segment[], reply: Reply | undefined, live: boolean, isPA: boolean,
+  segs: readonly Segment[],
+  reply: Reply | undefined,
+  live: boolean,
+  options: boolean | ProjectTurnMessagesOptions = false,
 ): Segment[] {
-  const hasSay = isPA && segs.some((s) => s.kind === 'busReply');
-  return segs.map((s) => {
-    if (s.kind !== 'msg' || s === reply || s.late) return s;
-    if (live && !reply && !hasSay && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
+  const isPA = typeof options === 'boolean' ? options : Boolean(options.isPA);
+  const isNonHumanWakeup = typeof options === 'boolean' ? false : Boolean(options.isNonHumanWakeup);
+  const hasSay = segs.some((s) => s.kind === 'busReply' && !s.late);
+  const hasHumanInput = segs.some((s) => s.kind === 'input');
+  const paSilentWakeup = isPA && isNonHumanWakeup && !hasSay && !hasHumanInput;
+
+  const foldMsg = (s: Extract<Segment, { kind: 'msg' }>): Extract<Segment, { kind: 'work' }> => {
     const time = s.createdAt ?? 0;
     return {
       kind: 'work', key: s.key, startedAt: time, endedAt: time,
       items: [{ kind: 'progress', key: s.key, text: s.text, eventIds: s.eventIds }],
     };
+  };
+
+  return segs.map((s) => {
+    if (s.kind !== 'msg' || s.late) return s;
+    if (isPA) {
+      if (hasSay || paSilentWakeup) return foldMsg(s);
+      if (s === reply) return s;
+      if (live && !reply && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
+      return foldMsg(s);
+    }
+    if (s === reply) return s;
+    if (live && !reply && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
+    return foldMsg(s);
   });
 }

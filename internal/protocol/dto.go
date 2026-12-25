@@ -450,6 +450,9 @@ type AttemptView struct {
 	LocationID           string                      `json:"locationId,omitempty"`
 	Isolation            LocationIsolation           `json:"isolation,omitempty"`
 	TriggerKind          TriggerKind                 `json:"triggerKind"`
+	InitiatorActorKind   ActorKind                   `json:"initiatorActorKind,omitempty"`
+	BusWakeReason        string                      `json:"busWakeReason,omitempty"`
+	BusWakeTicketID      string                      `json:"busWakeTicketId,omitempty"`
 	PromptText           string                      `json:"promptText,omitempty"`
 	RefTasks             []ReferencedTaskMeta        `json:"refTasks,omitempty"`
 	ChildResult          *ChildResultMeta            `json:"childResult,omitempty"`

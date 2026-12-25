@@ -47,7 +47,12 @@ test('each preview shortcut resolves through the real router and a populated fix
   }
   expect([...names].sort()).toEqual(['archived', 'artifacts', 'home', 'new', 'pa', 'pipelines', 'project', 'session', 'settings']);
   const tl = await mock.getTaskTimeline(mainId);
+  expect(tl.attempts).toHaveLength(4);
+  expect(tl.attempts[0].initiatorActorKind).toBe('human');
   expect(tl.attempts[1].childResult.childTaskId).toBe('cache');
+  expect(tl.attempts[2].busWakeReason).toBe('timer');
+  expect(tl.attempts[2].initiatorActorKind).toBe('system');
+  expect(tl.attempts[3].initiatorActorKind).toBe('human');
   const raw = await mock.getAttemptRaw(tl.attempts[1].attemptId, 0);
   const segments = buildSegments(raw.events);
   expect(segments.map((s) => s.kind)).toEqual(['work', 'msg']);
@@ -56,6 +61,11 @@ test('each preview shortcut resolves through the real router and a populated fix
   const pa = await mock.getHebi8Main();
   expect(pa.task.projectId).toBe('_pa');
   expect((await mock.listChildren(pa.task.taskId)).children).toHaveLength(0);
+  const paTl = await mock.getTaskTimeline(pa.task.taskId, { inlineRecentRaw: true });
+  expect(paTl.attempts).toHaveLength(4);
+  expect(paTl.attempts[1].busWakeReason).toBe('timer');
+  expect(paTl.attempts[2].busWakeReason).toBe('timer');
+  expect(paTl.attempts[3].busWakeReason).toBe('feed_alert');
   expect(pa.pendingTurnsSinceLastFold).toBeGreaterThan(0);
   await mock.foldHebi8();
   expect((await mock.getHebi8Main()).pendingTurnsSinceLastFold).toBe(0);

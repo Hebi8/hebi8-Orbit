@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { EventRecord } from '../src/generated/protocol.ts';
-import { buildSegments, groupReadSteps, mergeTurnSegmentEvents, selectTurnReply } from '../src/lib/segments.ts';
+import { buildSegments, groupReadSteps, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments.ts';
 import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
 
 function ev(seq: number, kind: string, payload: Record<string, unknown> = {}): EventRecord {
@@ -131,4 +131,86 @@ test('continuations inherit the phase of a progress message and never become the
   assert.equal(segs.length, 2);
   assert.equal(selectTurnReply(segs, false), segs[0]);
   assert.equal(selectTurnReply(segs, false, 'e1'), segs[0]);
+});
+
+test('bus_say clears prior unclassified prose, allows post-Say Response, and final bus_say folds trailing epilogue', () => {
+  // 1. Pre-Say unclassified prose must NOT preempt a subsequent bus_say.
+  const onlySay = buildSegments([
+    ev(1, 'acp.message_batch', { text: 'Let me inspect the files.' }),
+    ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Done and verified.' }),
+  ]);
+  const r1 = selectTurnReply(onlySay, false);
+  assert.equal(r1, onlySay[1]);
+  const v1 = projectTurnMessages(onlySay, r1, false, { isPA: false });
+  assert.deepEqual(v1.map((s) => s.kind), ['work', 'busReply']);
+
+  // 2. Post-Say prose (when bus_say omits end=true) becomes the complementary formal Response.
+  const sayAndDoc = buildSegments([
+    ev(1, 'acp.message_batch', { text: 'Checking logs.' }),
+    ev(2, 'acp.message_batch', { source: 'bus_say', text: 'Comparison table is below.' }),
+    ev(3, 'acp.message_batch', { text: '| A | B |\n| - | - |' }),
+  ]);
+  const r2 = selectTurnReply(sayAndDoc, false);
+  assert.equal(r2, sayAndDoc[2]);
+  const v2 = projectTurnMessages(sayAndDoc, r2, false, { isPA: false });
+  assert.deepEqual(v2.map((s) => s.kind), ['work', 'busReply', 'msg']);
+
+  // 3. bus_say(end=true) beats trailing model epilogue in both live and terminal modes.
+  const finalSay = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'All green.' }),
+    ev(2, 'acp.message_batch', { text: 'I have notified the user.' }),
+  ]);
+  for (const live of [true, false]) {
+    const r3 = selectTurnReply(finalSay, live);
+    assert.equal(r3, finalSay[0]);
+    const v3 = projectTurnMessages(finalSay, r3, live, { isPA: false });
+    assert.deepEqual(v3.map((s) => s.kind), ['busReply', 'work']);
+  }
+});
+
+test('mid-turn human input starts a fresh reply epoch and falls back only when nothing follows', () => {
+  const input = { seq: 3, inputId: 'inp-1', attemptId: 'a1', createdAt: 3000, body: 'Also check dark mode' };
+  const noPostReply = buildSegments(
+    [ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Initial wrap-up' })],
+    [input],
+  );
+  // While live right after input, pre-input finalSay must NOT suppress new streaming drafts.
+  assert.equal(selectTurnReply(noPostReply, true), undefined);
+  // On completion with no post-input reply, fall back to pre-input candidate.
+  assert.equal(selectTurnReply(noPostReply, false), noPostReply[0]);
+
+  const withPostReply = buildSegments(
+    [
+      ev(1, 'acp.message_batch', { source: 'bus_say', phase: 'final_answer', text: 'Initial wrap-up' }),
+      ev(4, 'acp.message_batch', { text: 'Dark mode verified too.' }),
+    ],
+    [input],
+  );
+  assert.equal(selectTurnReply(withPostReply, false), withPostReply[2]);
+  const vLive = projectTurnMessages(withPostReply, selectTurnReply(withPostReply, true), true, { isPA: false });
+  assert.deepEqual(vLive.map((s) => s.kind), ['busReply', 'input', 'msg']);
+});
+
+test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and retains human fallback prose', () => {
+  // Silent non-human wakeup with zero bus_say folds internal epilogue into work.
+  const silent = buildSegments([
+    ev(1, 'acp.thought_batch', { text: 'CI still queued' }),
+    ev(2, 'acp.message_batch', { text: 'No updates yet, staying silent.' }),
+  ]);
+  const vSilent = projectTurnMessages(silent, selectTurnReply(silent, false), false, { isPA: true, isNonHumanWakeup: true });
+  assert.deepEqual(vSilent.map((s) => s.kind), ['work', 'work']);
+
+  // Any bus_say in Hebi8 folds all ordinary prose (even post-Say prose without end=true).
+  const paWithSay = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Quick update' }),
+    ev(2, 'acp.message_batch', { text: 'Internal echo' }),
+  ]);
+  const vSay = projectTurnMessages(paWithSay, selectTurnReply(paWithSay, false), false, { isPA: true, isNonHumanWakeup: false });
+  assert.deepEqual(vSay.map((s) => s.kind), ['busReply', 'work']);
+
+  // Human turn where model forgot bus_say keeps the fallback reply visible.
+  const humanFallback = buildSegments([ev(1, 'acp.message_batch', { text: 'Direct fallback answer' })]);
+  const rFallback = selectTurnReply(humanFallback, false);
+  const vFallback = projectTurnMessages(humanFallback, rFallback, false, { isPA: true, isNonHumanWakeup: false });
+  assert.deepEqual(vFallback.map((s) => s.kind), ['msg']);
 });
