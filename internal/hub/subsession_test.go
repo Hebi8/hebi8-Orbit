@@ -1151,8 +1151,8 @@ func TestSubsession_NoHeadOfLineStarvationAcross65Notifications(t *testing.T) {
 		t.Fatalf("verified followup on Parent A failed (%d): %s", resp.StatusCode, string(body))
 	}
 
-	// Wait for background drain triggered by verifiedSite=true (matches child_wakeup 30s drain budget under -race)
-	deadline := time.Now().Add(30 * time.Second)
+	// Wait for background drain triggered by verifiedSite=true (matches child_wakeup 90s drain budget under -race)
+	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		var rem int
 		_ = st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM child_parent_notifications WHERE parent_task_id = ? AND status = 'pending'`, parentA.Task.TaskID).Scan(&rem)

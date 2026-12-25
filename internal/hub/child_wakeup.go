@@ -188,7 +188,7 @@ func (s *Server) triggerChildNotificationDrainAsync() {
 			return
 		}
 		defer s.writeGate.RUnlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.lifeCtx, 90*time.Second)
 		defer cancel()
 		s.ProcessPendingChildNotifications(ctx)
 	})
@@ -668,6 +668,9 @@ func (s *Server) deliverSingleChildNotification(
 			_ = s.store.MarkChildParentNotificationSkippedAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, fErr.Error())
 			handledAttempts[item.ChildAttemptID] = true
 			return childNotifDone
+		}
+		if ctx.Err() != nil {
+			return childNotifDeferredError
 		}
 		_ = s.store.RecordChildParentNotificationErrorAtSeq(ctx, item.ChildAttemptID, item.NotifSeq, fErr.Error(), nowMs)
 		log.Printf("hub: deliver child notification %s -> parent %s deferred for retry (%s): %v", item.ChildAttemptID, item.ParentTaskID, code, fErr)
