@@ -344,62 +344,247 @@ func (s *Store) TaskHasLockedParentBypassGate(ctx context.Context, taskID string
 	return locked, err
 }
 
+// hasActiveSubtreeOrPendingWakeupTx reports whether rootTaskID or any unarchived descendant
+// still has in-flight work, queued follow-up input, recoverable lease expiry, a locked review gate,
+// or a pending child-to-parent notification that will wake an ancestor.
+func hasActiveSubtreeOrPendingWakeupTx(ctx context.Context, tx *sql.Tx, rootTaskID string) (bool, error) {
+	var busy int
+	query := fmt.Sprintf(`
+		WITH RECURSIVE subtree(task_id) AS (
+			SELECT task_id FROM tasks WHERE task_id = ? AND archived_at IS NULL
+			UNION ALL
+			SELECT t.task_id FROM tasks t
+			JOIN subtree s ON t.parent_task_id = s.task_id
+			WHERE t.archived_at IS NULL
+		)
+		SELECT EXISTS (
+			SELECT 1
+			FROM subtree s
+			JOIN tasks t ON t.task_id = s.task_id
+			WHERE t.state IN ('queued', 'waiting_resource', 'running', 'waiting_approval')
+			   OR (t.active_attempt_id IS NOT NULL AND t.active_attempt_id != '')
+			   OR (t.pending_steer_input_id IS NOT NULL AND t.pending_steer_input_id != '')
+			   OR (t.pending_queue_drain != 0 AND EXISTS (
+				SELECT 1 FROM task_pending_inputs pi
+				WHERE pi.task_id = t.task_id AND pi.state = 'queued'
+			   ))
+			   OR EXISTS (
+				SELECT 1 FROM attempts a
+				WHERE a.task_id = t.task_id
+				  AND (
+					a.state IN ('leased', 'preparing', 'waiting_resource', 'running', 'swarm_monitoring', 'waiting_approval')
+					OR %s
+				  )
+			   )
+			   OR EXISTS (
+				SELECT 1 FROM task_review_gates g
+				WHERE g.worker_task_id = t.task_id
+				  AND g.state IN ('active', 'in_review', 'revising')
+			   )
+			   OR EXISTS (
+				SELECT 1 FROM child_parent_notifications c
+				WHERE c.parent_task_id = t.task_id
+				  AND c.status = 'pending'
+			   )
+		)
+	`, recoverableExpiredAttemptSQL("a"))
+	err := tx.QueryRowContext(ctx, query, rootTaskID).Scan(&busy)
+	return busy != 0, err
+}
+
+func fireActiveDelegationEdgesTx(ctx context.Context, tx *sql.Tx, taskID, attemptID string, terminalState protocol.AttemptState, now int64) ([]WakeupEdgeRecord, error) {
+	payloadBytes, _ := json.Marshal(map[string]string{
+		"attemptId":     strings.TrimSpace(attemptID),
+		"terminalState": string(terminalState),
+	})
+	payloadJSON := string(payloadBytes)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at
+		FROM wakeup_edges
+		WHERE from_task_id = ? AND kind = 'delegation' AND state = 'active'
+		ORDER BY created_at ASC
+	`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	var fired []WakeupEdgeRecord
+	for rows.Next() {
+		var e WakeupEdgeRecord
+		var fwd, busDeliv int
+		if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &busDeliv, &e.CreatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		e.ForwardDelivery = fwd != 0
+		e.BusDelivered = busDeliv != 0
+		fired = append(fired, e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	for i := range fired {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE wakeup_edges SET state = 'fired', fired_at = ?, bus_delivered = 0, payload_json = ?
+			WHERE edge_id = ? AND state = 'active'
+		`, now, payloadJSON, fired[i].EdgeID); err != nil {
+			return nil, err
+		}
+		fired[i].State = "fired"
+		fired[i].BusDelivered = false
+		fired[i].PayloadJSON = payloadJSON
+		v := now
+		fired[i].FiredAt = &v
+	}
+	return fired, nil
+}
+
 // FireActiveDelegationEdgesForTask atomically transitions active kind='delegation' wakeup_edges
 // originating at taskID to state='fired' with bus_delivered=0 and persists the terminal attempt
 // context in payload_json so bus delivery is crash-recoverable via StartMaintenance.
+// Firing is deferred while taskID's unarchived subtree still has active descendants, queued inputs,
+// recoverable lease expiries, locked review gates, or pending child-to-parent notifications.
 func (s *Store) FireActiveDelegationEdgesForTask(ctx context.Context, taskID, attemptID string, terminalState protocol.AttemptState) ([]WakeupEdgeRecord, error) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return nil, nil
 	}
 	now := time.Now().UnixMilli()
-	payloadBytes, _ := json.Marshal(map[string]string{
-		"attemptId":     strings.TrimSpace(attemptID),
-		"terminalState": string(terminalState),
-	})
-	payloadJSON := string(payloadBytes)
 	var fired []WakeupEdgeRecord
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery, payload_json, state, bus_delivered, created_at
-			FROM wakeup_edges
-			WHERE from_task_id = ? AND kind = 'delegation' AND state = 'active'
-			ORDER BY created_at ASC
-		`, taskID)
+		busy, err := hasActiveSubtreeOrPendingWakeupTx(ctx, tx, taskID)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			var e WakeupEdgeRecord
-			var fwd, busDeliv int
-			if err := rows.Scan(&e.EdgeID, &e.FromTaskID, &e.ToTaskID, &e.Kind, &e.Policy, &fwd, &e.PayloadJSON, &e.State, &busDeliv, &e.CreatedAt); err != nil {
-				rows.Close()
-				return err
-			}
-			e.ForwardDelivery = fwd != 0
-			e.BusDelivered = busDeliv != 0
-			fired = append(fired, e)
+		if busy {
+			return nil
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+		fired, err = fireActiveDelegationEdgesTx(ctx, tx, taskID, attemptID, terminalState, now)
+		return err
+	})
+	return fired, err
+}
+
+// ListActiveDelegationAncestors returns unarchived ancestor task IDs of childTaskID that still
+// hold active kind='delegation' outgoing edges.
+func (s *Store) ListActiveDelegationAncestors(ctx context.Context, childTaskID string) ([]string, error) {
+	childTaskID = strings.TrimSpace(childTaskID)
+	if childTaskID == "" {
+		return nil, nil
+	}
+	var out []string
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			WITH RECURSIVE ancestors(task_id) AS (
+				SELECT parent_task_id FROM tasks
+				WHERE task_id = ? AND parent_task_id IS NOT NULL AND parent_task_id != ''
+				UNION ALL
+				SELECT t.parent_task_id FROM tasks t
+				JOIN ancestors a ON t.task_id = a.task_id
+				WHERE t.parent_task_id IS NOT NULL AND t.parent_task_id != ''
+			)
+			SELECT DISTINCT a.task_id
+			FROM ancestors a
+			JOIN tasks t ON t.task_id = a.task_id
+			WHERE t.archived_at IS NULL
+			  AND EXISTS (
+				SELECT 1 FROM wakeup_edges e
+				WHERE e.from_task_id = a.task_id AND e.kind = 'delegation' AND e.state = 'active'
+			  )
+		`, childTaskID)
+		if err != nil {
 			return err
 		}
-		rows.Close()
-
-		for i := range fired {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE wakeup_edges SET state = 'fired', fired_at = ?, bus_delivered = 0, payload_json = ?
-				WHERE edge_id = ? AND state = 'active'
-			`, now, payloadJSON, fired[i].EdgeID); err != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var aid string
+			if err := rows.Scan(&aid); err != nil {
 				return err
 			}
-			fired[i].State = "fired"
-			fired[i].BusDelivered = false
-			fired[i].PayloadJSON = payloadJSON
-			v := now
-			fired[i].FiredAt = &v
+			out = append(out, aid)
 		}
-		return nil
+		return rows.Err()
+	})
+	return out, err
+}
+
+// ListActiveDelegationSourceTaskIDs returns distinct unarchived task IDs that still have active
+// kind='delegation' outgoing edges, used by orchestration recovery to settle quiet subtrees.
+func (s *Store) ListActiveDelegationSourceTaskIDs(ctx context.Context) ([]string, error) {
+	var out []string
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT DISTINCT e.from_task_id
+			FROM wakeup_edges e
+			JOIN tasks t ON t.task_id = e.from_task_id
+			WHERE e.kind = 'delegation' AND e.state = 'active'
+			  AND t.archived_at IS NULL
+			ORDER BY e.from_task_id ASC
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tid string
+			if err := rows.Scan(&tid); err != nil {
+				return err
+			}
+			out = append(out, tid)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// FireActiveDelegationEdgesIfQuiet fires active kind='delegation' edges on taskID using its
+// latest terminal non-rollover attempt once taskID and its entire unarchived subtree are quiet.
+func (s *Store) FireActiveDelegationEdgesIfQuiet(ctx context.Context, taskID string) ([]WakeupEdgeRecord, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, nil
+	}
+	now := time.Now().UnixMilli()
+	var fired []WakeupEdgeRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var archivedAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if archivedAt.Valid {
+			return nil
+		}
+		var lastAttID, lastAttState string
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT attempt_id, state FROM attempts
+			WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+			ORDER BY attempt_no DESC LIMIT 1
+		`, taskID).Scan(&lastAttID, &lastAttState)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		termState := protocol.AttemptState(lastAttState)
+		if protocol.IsActiveAttemptState(termState) {
+			return nil
+		}
+		busy, err := hasActiveSubtreeOrPendingWakeupTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		if busy {
+			return nil
+		}
+		fired, err = fireActiveDelegationEdgesTx(ctx, tx, taskID, lastAttID, termState, now)
+		return err
 	})
 	return fired, err
 }

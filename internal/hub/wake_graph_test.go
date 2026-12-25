@@ -145,13 +145,9 @@ func TestDirectedWakeupDAGRootLoopAndSerialPipeline(t *testing.T) {
 	}
 	col.assertNoTask(t, stageB.Task.TaskID, 250*time.Millisecond)
 
-	// Finish projTask turn #1 -> fires on_terminal_once delegation edge to Hebi8 ONCE, and makes projTask idle.
+	// Finish projTask turn #1 while stageA/stageB are still active -> delegation edge MUST stay active (deferred).
 	finishAttemptWithReply(t, env, dfProj, "prov_proj_1", "waiting on pipeline", protocol.AttemptSucceeded)
-	dfHebiDeleg := col.waitTask(t, hebiID, 5*time.Second)
-	if !strings.Contains(dfHebiDeleg.Prompt, "Orbit 委派任务已完成") || !strings.Contains(dfHebiDeleg.Prompt, projTask.Task.TaskID) {
-		t.Fatalf("expected Hebi8 to receive delegation completion wakeup for %s, got:\n%s", projTask.Task.TaskID, dfHebiDeleg.Prompt)
-	}
-	finishAttemptWithReply(t, env, dfHebiDeleg, "prov_hebi_1", "noted delegation", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 350*time.Millisecond)
 
 	// While Stage A has active outgoing pipeline edge, normal @parent bus-say MUST NOT wake idle parent!
 	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
@@ -261,6 +257,12 @@ func TestDirectedWakeupDAGRootLoopAndSerialPipeline(t *testing.T) {
 		t.Fatalf("expected parent to wake with Stage C failure, got:\n%s", dfProj3.Prompt)
 	}
 	finishAttemptWithReply(t, env, dfProj3, "prov_proj_1", "handled failure", protocol.AttemptSucceeded)
+	// Entire subtree is now settled -> on_terminal_once delegation edge fires ONCE on Hebi8 with final turn summary!
+	dfHebiDeleg := col.waitTask(t, hebiID, 5*time.Second)
+	if !strings.Contains(dfHebiDeleg.Prompt, "Orbit 委派任务已完成") || !strings.Contains(dfHebiDeleg.Prompt, projTask.Task.TaskID) || !strings.Contains(dfHebiDeleg.Prompt, "handled failure") {
+		t.Fatalf("expected Hebi8 to receive final delegation completion wakeup for %s, got:\n%s", projTask.Task.TaskID, dfHebiDeleg.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfHebiDeleg, "prov_hebi_1", "noted delegation", protocol.AttemptSucceeded)
 	// Delegation edge was on_terminal_once -> MUST NOT fire a second time on Hebi8!
 	col.assertNoTask(t, hebiID, 350*time.Millisecond)
 }
@@ -421,4 +423,234 @@ func TestRootErrorNoFallbackAndBusDeliveredRecovery(t *testing.T) {
 	env.srv.RecoverPendingOrchestration(ctx)
 	col.assertNoTask(t, targetWG.Task.TaskID, 300*time.Millisecond)
 	col.assertNoTask(t, targetDeleg.Task.TaskID, 300*time.Millisecond)
+}
+
+func TestDelegationEdgeWaitsForChildSubtreeConvergence(t *testing.T) {
+	t.Parallel()
+	env := setupMultiProjectBus(t)
+	col := newDispatchCollector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebiMain struct {
+		Task protocol.TaskSummary `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &hebiMain)
+	hebiID := hebiMain.Task.TaskID
+
+	// Hebi8 delegates top-level task T with notifyUpstream=true.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:             "Delegated Feature Task",
+		Goal:              "Implement feature and run child review before reporting upstream",
+		DelegatedByTaskID: hebiID,
+		NotifyUpstream:    true,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create delegated task = %d: %s", code, string(raw))
+	}
+	var delegTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &delegTask)
+	dfT1 := col.waitTask(t, delegTask.Task.TaskID, 5*time.Second)
+
+	// T spawns a child review session C (notify_parent=true by default).
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+delegTask.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Readonly Codex Review",
+		Role:         "reviewer",
+		Goal:         "Review feature diff",
+		SettlePolicy: "immediate",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create child review = %d: %s", code, string(raw))
+	}
+	var reviewChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &reviewChild)
+	dfC := col.waitTask(t, reviewChild.Task.TaskID, 5*time.Second)
+
+	// T finishes Attempt #1 while child C is still running -> T -> Hebi8 MUST remain active and Hebi8 gets zero wakeup.
+	finishAttemptWithReply(t, env, dfT1, "prov_t_1", "INTERIM_WAITING_FOR_REVIEW", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 400*time.Millisecond)
+
+	var edgeState string
+	if err := env.st.ReadDB().QueryRowContext(ctx, `
+		SELECT state FROM wakeup_edges WHERE from_task_id = ? AND to_task_id = ? AND kind = 'delegation'
+	`, delegTask.Task.TaskID, hebiID).Scan(&edgeState); err != nil {
+		t.Fatalf("query delegation edge state: %v", err)
+	}
+	if edgeState != "active" {
+		t.Fatalf("expected delegation edge to remain active while child C is running, got %q", edgeState)
+	}
+
+	// Child C finishes -> wakes T for Attempt #2 (MUST NOT prematurely fire T -> Hebi8 before T's Attempt #2).
+	finishAttemptWithReply(t, env, dfC, "prov_c_1", "REVIEW_PASSED_NO_BLOCKERS", protocol.AttemptSucceeded)
+	dfT2 := col.waitTask(t, delegTask.Task.TaskID, 5*time.Second)
+	if !strings.Contains(dfT2.Prompt, reviewChild.Task.TaskID) {
+		t.Fatalf("expected T attempt #2 to include child review wakeup, got:\n%s", dfT2.Prompt)
+	}
+	col.assertNoTask(t, hebiID, 300*time.Millisecond)
+
+	// T finishes Attempt #2 -> subtree is now quiet -> T -> Hebi8 fires ONCE with Attempt #2's final summary.
+	finishAttemptWithReply(t, env, dfT2, "prov_t_1", "FINAL_CONVERGED_DELIVERY_ATTEMPT_2", protocol.AttemptSucceeded)
+	dfHebi := col.waitTask(t, hebiID, 5*time.Second)
+	if !strings.Contains(dfHebi.Prompt, "Orbit 委派任务已完成") || !strings.Contains(dfHebi.Prompt, delegTask.Task.TaskID) {
+		t.Fatalf("expected Hebi8 delegation wakeup for %s, got:\n%s", delegTask.Task.TaskID, dfHebi.Prompt)
+	}
+	if !strings.Contains(dfHebi.Prompt, "FINAL_CONVERGED_DELIVERY_ATTEMPT_2") {
+		t.Fatalf("expected Hebi8 delegation wakeup to carry attempt #2 summary, got:\n%s", dfHebi.Prompt)
+	}
+	if strings.Contains(dfHebi.Prompt, "INTERIM_WAITING_FOR_REVIEW") {
+		t.Fatalf("expected Hebi8 delegation wakeup NOT to carry attempt #1 interim summary, got:\n%s", dfHebi.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfHebi, "prov_hebi_1", "received final delivery", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 300*time.Millisecond)
+
+	// A subsequent follow-up on T MUST NOT fire the on_terminal_once delegation edge a second time.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+delegTask.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Post-delivery polish",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated && code != http.StatusAccepted && code != http.StatusOK {
+		t.Fatalf("followup T after delegation fired = %d: %s", code, string(raw))
+	}
+	dfT3 := col.waitTask(t, delegTask.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfT3, "prov_t_1", "POST_DELIVERY_POLISH_DONE", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 350*time.Millisecond)
+}
+
+func TestDelegationEdgeFiresWhenSilentChildSettles(t *testing.T) {
+	t.Parallel()
+	env := setupMultiProjectBus(t)
+	col := newDispatchCollector(env)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebiMain struct {
+		Task protocol.TaskSummary `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &hebiMain)
+	hebiID := hebiMain.Task.TaskID
+
+	// Hebi8 delegates top-level task T with notifyUpstream=true.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:             "Delegated Silent-Child Task",
+		Goal:              "Spawn background silent child and finish",
+		DelegatedByTaskID: hebiID,
+		NotifyUpstream:    true,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create delegated task = %d: %s", code, string(raw))
+	}
+	var delegTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &delegTask)
+	dfT1 := col.waitTask(t, delegTask.Task.TaskID, 5*time.Second)
+
+	// T spawns a silent child C with notifyParent=false.
+	notifyFalse := false
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+delegTask.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Silent Background Child",
+		Role:         "cleanup",
+		Goal:         "Run silent background work",
+		NotifyParent: &notifyFalse,
+		SettlePolicy: "immediate",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create silent child = %d: %s", code, string(raw))
+	}
+	var silentChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &silentChild)
+	dfC := col.waitTask(t, silentChild.Task.TaskID, 5*time.Second)
+
+	// T finishes Attempt #1 while silent child C is still running -> delegation edge deferred.
+	finishAttemptWithReply(t, env, dfT1, "prov_t_1", "DELEGATED_TASK_ATTEMPT_1_SUMMARY", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 400*time.Millisecond)
+
+	var edgeState string
+	if err := env.st.ReadDB().QueryRowContext(ctx, `
+		SELECT state FROM wakeup_edges WHERE from_task_id = ? AND to_task_id = ? AND kind = 'delegation'
+	`, delegTask.Task.TaskID, hebiID).Scan(&edgeState); err != nil {
+		t.Fatalf("query delegation edge state: %v", err)
+	}
+	if edgeState != "active" {
+		t.Fatalf("expected delegation edge to remain active while silent child C runs, got %q", edgeState)
+	}
+
+	// Silent child C finishes without waking T -> T MUST NOT launch attempt #2, and T -> Hebi8 MUST fire once.
+	finishAttemptWithReply(t, env, dfC, "prov_c_1", "SILENT_CHILD_DONE", protocol.AttemptSucceeded)
+	dfHebi := col.waitTask(t, hebiID, 5*time.Second)
+	if !strings.Contains(dfHebi.Prompt, "Orbit 委派任务已完成") || !strings.Contains(dfHebi.Prompt, delegTask.Task.TaskID) {
+		t.Fatalf("expected Hebi8 fallback delegation wakeup for %s, got:\n%s", delegTask.Task.TaskID, dfHebi.Prompt)
+	}
+	if !strings.Contains(dfHebi.Prompt, "DELEGATED_TASK_ATTEMPT_1_SUMMARY") {
+		t.Fatalf("expected Hebi8 fallback wakeup to reuse T attempt #1 summary, got:\n%s", dfHebi.Prompt)
+	}
+	col.assertNoTask(t, delegTask.Task.TaskID, 300*time.Millisecond)
+	finishAttemptWithReply(t, env, dfHebi, "prov_hebi_1", "received fallback wakeup", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 300*time.Millisecond)
+
+	// Subcase: archiving the sole blocking child settles the deferred delegation edge on recovery without hanging.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:             "Delegated Archived-Child Task",
+		Goal:              "Spawn child then finish",
+		DelegatedByTaskID: hebiID,
+		NotifyUpstream:    true,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create delegated archived-child task = %d: %s", code, string(raw))
+	}
+	var delegArch protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &delegArch)
+	dfTA := col.waitTask(t, delegArch.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+delegArch.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title:        "Child To Archive",
+		Goal:         "Work later archived",
+		SettlePolicy: "immediate",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create child to archive = %d: %s", code, string(raw))
+	}
+	var archChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &archChild)
+	dfArchChild := col.waitTask(t, archChild.Task.TaskID, 5*time.Second)
+
+	finishAttemptWithReply(t, env, dfTA, "prov_ta_1", "ARCHIVED_CHILD_PARENT_SUMMARY", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 350*time.Millisecond)
+
+	// Simulate archChild finishing with a backed-off pending notification (e.g. transient bus outage),
+	// then archiving archChild (which marks the pending notification 'skipped' without a new terminal event).
+	nowMs := time.Now().UnixMilli()
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 1 WHERE attempt_id = ?
+	`, nowMs, dfArchChild.AttemptID); err != nil {
+		t.Fatalf("mark archChild attempt succeeded: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, updated_at = ? WHERE task_id = ?
+	`, nowMs, archChild.Task.TaskID); err != nil {
+		t.Fatalf("mark archChild in_review: %v", err)
+	}
+	if _, err := env.st.WriteDB().ExecContext(ctx, `
+		INSERT INTO child_parent_notifications (
+			child_attempt_id, child_task_id, parent_task_id, child_state, status, retry_count, next_retry_at, created_at
+		) VALUES (?, ?, ?, 'succeeded', 'pending', 1, ?, ?)
+	`, dfArchChild.AttemptID, archChild.Task.TaskID, delegArch.Task.TaskID, nowMs+60_000, nowMs); err != nil {
+		t.Fatalf("insert backed-off pending notification: %v", err)
+	}
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+archChild.Task.TaskID+"/archive", protocol.ArchiveTaskRequest{}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("archive blocking child = %d: %s", code, string(raw))
+	}
+	env.srv.RecoverPendingOrchestration(ctx)
+	dfHebiArch := col.waitTask(t, hebiID, 5*time.Second)
+	if !strings.Contains(dfHebiArch.Prompt, delegArch.Task.TaskID) || !strings.Contains(dfHebiArch.Prompt, "ARCHIVED_CHILD_PARENT_SUMMARY") {
+		t.Fatalf("expected recovered delegation wakeup after archiving blocking child, got:\n%s", dfHebiArch.Prompt)
+	}
+	finishAttemptWithReply(t, env, dfHebiArch, "prov_hebi_1", "handled archived child recovery", protocol.AttemptSucceeded)
+	col.assertNoTask(t, hebiID, 300*time.Millisecond)
 }

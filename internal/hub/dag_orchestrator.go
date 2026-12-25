@@ -89,11 +89,12 @@ func (s *Server) settleTerminalAttempt(ctx context.Context, tev terminalAttemptE
 	if !s.handlePipelineEdgesOnAttemptFinished(ctx, tev) {
 		ok = false
 	}
-	if _, _, err := s.signalWakeGateFact(ctx, fmt.Sprintf("task:%s=%s", tev.TaskID, tev.State), fmt.Sprintf("attempt %s ended with %s", tev.AttemptID, tev.State)); err != nil {
+	_, triggeredGates, err := s.signalWakeGateFact(ctx, fmt.Sprintf("task:%s=%s", tev.TaskID, tev.State), fmt.Sprintf("attempt %s ended with %s", tev.AttemptID, tev.State))
+	if err != nil {
 		log.Printf("hub dag: signalWakeGateFact(task:%s=%s) failed: %v", tev.TaskID, tev.State, err)
 		ok = false
 	}
-	if !s.handleDelegationEdgesOnAttemptFinished(ctx, tev) {
+	if !s.handleDelegationEdgesOnAttemptFinished(ctx, tev, triggeredGates) {
 		ok = false
 	}
 	if ok && ctx.Err() == nil && strings.TrimSpace(tev.AttemptID) != "" {
@@ -738,7 +739,55 @@ func (s *Server) cancelDownstreamPipeline(ctx context.Context, failedTaskID, rea
 	return true
 }
 
-func (s *Server) handleDelegationEdgesOnAttemptFinished(ctx context.Context, ev terminalAttemptEvent) bool {
+// hasPendingWakeableBusMail reports whether taskID's busd mailbox still holds an unread
+// wakeable direct message (closing the async window between child receipt commit and parent wake).
+func (s *Server) hasPendingWakeableBusMail(ctx context.Context, taskID string) (bool, error) {
+	if s.bus == nil {
+		return false, nil
+	}
+	if s.bus.Configured() && !s.bus.Enabled() {
+		return true, errBusUnavailable
+	}
+	if !s.bus.Enabled() {
+		return false, nil
+	}
+	peek, err := s.bus.PeekUnreadMessages(ctx, taskMailboxID(taskID), 20)
+	if err != nil {
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "not_found") || strings.Contains(errLower, "not found") || strings.Contains(errLower, "(404)") || strings.Contains(errLower, "status 404") {
+			return false, nil
+		}
+		return true, err
+	}
+	for _, m := range peek.Messages {
+		if !isNoWakeMetaRaw(m.Meta) && extractPendingInputIDFromMeta(m.Meta) == "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Server) tryFireQuietDelegationEdges(ctx context.Context, taskID string) bool {
+	hasMail, mErr := s.hasPendingWakeableBusMail(ctx, taskID)
+	if mErr != nil {
+		log.Printf("hub dag: hasPendingWakeableBusMail(%s) failed: %v", taskID, mErr)
+		return false
+	}
+	if hasMail {
+		return true
+	}
+	edges, err := s.store.FireActiveDelegationEdgesIfQuiet(ctx, taskID)
+	if err != nil {
+		log.Printf("hub dag: FireActiveDelegationEdgesIfQuiet(%s) failed: %v", taskID, err)
+		return false
+	}
+	for _, edge := range edges {
+		s.deliverFiredDelegationEdge(ctx, edge)
+	}
+	return true
+}
+
+func (s *Server) handleDelegationEdgesOnAttemptFinished(ctx context.Context, ev terminalAttemptEvent, triggeredGates []store.WakeGateRecord) bool {
 	if strings.TrimSpace(ev.TaskID) == "" {
 		return true
 	}
@@ -751,15 +800,42 @@ func (s *Server) handleDelegationEdgesOnAttemptFinished(ctx context.Context, ev 
 			return true
 		}
 	}
-	edges, err := s.store.FireActiveDelegationEdgesForTask(ctx, ev.TaskID, ev.AttemptID, ev.State)
-	if err != nil {
-		log.Printf("hub dag: FireActiveDelegationEdgesForTask(%s) failed: %v", ev.TaskID, err)
+	hasMail, mErr := s.hasPendingWakeableBusMail(ctx, ev.TaskID)
+	if mErr != nil {
+		log.Printf("hub dag: hasPendingWakeableBusMail(%s) failed: %v", ev.TaskID, mErr)
 		return false
 	}
-	for _, edge := range edges {
-		s.deliverFiredDelegationEdge(ctx, edge)
+	if !hasMail {
+		edges, err := s.store.FireActiveDelegationEdgesForTask(ctx, ev.TaskID, ev.AttemptID, ev.State)
+		if err != nil {
+			log.Printf("hub dag: FireActiveDelegationEdgesForTask(%s) failed: %v", ev.TaskID, err)
+			return false
+		}
+		for _, edge := range edges {
+			s.deliverFiredDelegationEdge(ctx, edge)
+		}
 	}
-	return true
+	excludeAncestors := make(map[string]bool, len(triggeredGates))
+	for _, g := range triggeredGates {
+		if tid, isTask := parseTaskMailboxID(g.TargetMailbox); isTask {
+			excludeAncestors[tid] = true
+		}
+	}
+	ancestors, aErr := s.store.ListActiveDelegationAncestors(ctx, ev.TaskID)
+	if aErr != nil {
+		log.Printf("hub dag: ListActiveDelegationAncestors(%s) failed: %v", ev.TaskID, aErr)
+		return false
+	}
+	ok := true
+	for _, aid := range ancestors {
+		if excludeAncestors[aid] {
+			continue
+		}
+		if !s.tryFireQuietDelegationEdges(ctx, aid) {
+			ok = false
+		}
+	}
+	return ok
 }
 
 func (s *Server) deliverFiredDelegationEdge(ctx context.Context, edge store.WakeupEdgeRecord) {
@@ -891,9 +967,26 @@ func (s *Server) RecoverPendingOrchestration(ctx context.Context) {
 	s.recoverUnsettledAttempts(ctx)
 	s.recoverPendingPipelineEdges(ctx)
 	s.recoverPendingReviewGates(ctx)
+	s.recoverQuietDelegationEdges(ctx)
 	s.retryUndeliveredDelegationEdges(ctx)
 	s.retryUndeliveredWakeGates(ctx)
 	s.reconcilePendingTaskReactions(ctx)
+}
+
+func (s *Server) recoverQuietDelegationEdges(ctx context.Context) {
+	taskIDs, err := s.store.ListActiveDelegationSourceTaskIDs(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("hub dag: ListActiveDelegationSourceTaskIDs failed: %v", err)
+		}
+		return
+	}
+	for _, tid := range taskIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		s.tryFireQuietDelegationEdges(ctx, tid)
+	}
 }
 
 func (s *Server) recoverUnsettledAttempts(ctx context.Context) {
