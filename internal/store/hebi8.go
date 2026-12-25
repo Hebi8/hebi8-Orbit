@@ -215,8 +215,9 @@ func upsertHumanParticipatedTaskTx(ctx context.Context, tx *sql.Tx, taskID strin
 	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO human_participated_tasks (
-			task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active
-		) VALUES (?, ?, ?, ?, 0, '', 0, ?)
+			task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active,
+			human_subscribed, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
+		) VALUES (?, ?, ?, ?, 0, '', 0, ?, 1, 0, 0, '', '')
 		ON CONFLICT(task_id) DO UPDATE SET
 			project_id = excluded.project_id,
 			is_child = excluded.is_child,
@@ -224,6 +225,351 @@ func upsertHumanParticipatedTaskTx(ctx context.Context, tx *sql.Tx, taskID strin
 			active = excluded.active
 	`, taskID, projectID, isChild, now, active)
 	return err
+}
+
+// advanceHumanAckSeqTx monotonically advances human_ack_seq for a task already enrolled in
+// human_participated_tasks (e.g. for the human's own message/decision/board event) without
+// touching hebi8_ack_seq or re-enabling a muted subscription. If this clears a previously
+// unread subscribed notification, it appends a lightweight global EventTaskHumanNotifyUpdated
+// so other connected clients clear their sidebar unread indicator immediately.
+func advanceHumanAckSeqTx(ctx context.Context, tx *sql.Tx, taskID string, evSeq int64) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || evSeq <= 0 {
+		return nil
+	}
+	var projectID, title, nKind, nSummary string
+	var subInt, activeInt int
+	var prevAckSeq, notifySeq int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT t.project_id, t.title, h.active, h.human_subscribed, h.human_ack_seq,
+		       h.human_notify_seq, h.human_notify_kind, h.human_notify_summary
+		FROM human_participated_tasks h
+		JOIN tasks t ON t.task_id = h.task_id
+		WHERE h.task_id = ?
+	`, taskID).Scan(&projectID, &title, &activeInt, &subInt, &prevAckSeq, &notifySeq, &nKind, &nSummary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if evSeq <= prevAckSeq {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE human_participated_tasks
+		SET human_ack_seq = MAX(human_ack_seq, ?)
+		WHERE task_id = ?
+	`, evSeq, taskID); err != nil {
+		return err
+	}
+	wasUnread := activeInt != 0 && subInt != 0 && notifySeq > prevAckSeq
+	nowUnread := activeInt != 0 && subInt != 0 && notifySeq > evSeq
+	if wasUnread && !nowUnread && projectID != protocol.PAProjectID {
+		if _, evErr := emitHumanNotifyUpdatedEventTx(
+			ctx, tx, taskID, projectID, title, true,
+			evSeq, notifySeq, nKind, nSummary,
+			protocol.ActorHuman, "human", time.Now().UnixMilli(),
+		); evErr != nil {
+			return evErr
+		}
+	}
+	return nil
+}
+
+func emitHumanNotifyUpdatedEventTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	taskID, projectID, title string,
+	subscribed bool,
+	ackSeq, notifySeq int64,
+	notifyKind, notifySummary string,
+	actorKind protocol.ActorKind,
+	actorID string,
+	now int64,
+) (protocol.EventRecord, error) {
+	if actorKind == "" {
+		actorKind = protocol.ActorSystem
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = string(actorKind)
+	}
+	if now == 0 {
+		now = time.Now().UnixMilli()
+	}
+	return insertEventTx(ctx, tx, eventInsert{
+		StreamID:   "global",
+		ActorKind:  actorKind,
+		ActorID:    actorID,
+		Kind:       protocol.EventTaskHumanNotifyUpdated,
+		Visibility: protocol.VisibilityTimeline,
+		Payload: map[string]any{
+			"taskId":             taskID,
+			"projectId":          projectID,
+			"title":              title,
+			"humanSubscribed":    subscribed,
+			"humanUnread":        subscribed && notifySeq > ackSeq,
+			"humanAckSeq":        ackSeq,
+			"humanNotifySeq":     notifySeq,
+			"humanNotifyKind":    notifyKind,
+			"humanNotifySummary": notifySummary,
+		},
+		CreatedAt: now,
+	})
+}
+
+// advanceHumanNotifyTx advances high-signal human notification watermarks (reply, completed,
+// failed, action_required) ONLY for active tasks already enrolled in human_participated_tasks.
+// Emits a lightweight global EventTaskHumanNotifyUpdated when the task is human_subscribed=1.
+func advanceHumanNotifyTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	taskID string,
+	evSeq int64,
+	kind string,
+	summary string,
+) (*protocol.EventRecord, error) {
+	taskID = strings.TrimSpace(taskID)
+	kind = strings.TrimSpace(kind)
+	if taskID == "" || evSeq <= 0 || kind == "" {
+		return nil, nil
+	}
+	sum := compactOneLineSummary(summary, 220)
+	res, err := tx.ExecContext(ctx, `
+		UPDATE human_participated_tasks
+		SET human_notify_seq = ?,
+		    human_notify_kind = ?,
+		    human_notify_summary = ?
+		WHERE task_id = ?
+		  AND active = 1
+		  AND human_notify_seq < ?
+	`, evSeq, kind, sum, taskID, evSeq)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil
+	}
+	var projectID, title, nKind, nSummary string
+	var subInt int
+	var ackSeq, notifySeq int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT t.project_id, t.title, h.human_subscribed, h.human_ack_seq,
+		       h.human_notify_seq, h.human_notify_kind, h.human_notify_summary
+		FROM human_participated_tasks h
+		JOIN tasks t ON t.task_id = h.task_id
+		WHERE h.task_id = ? AND t.project_id != ?
+	`, taskID, protocol.PAProjectID).Scan(&projectID, &title, &subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if subInt == 0 {
+		return nil, nil
+	}
+	ev, err := emitHumanNotifyUpdatedEventTx(
+		ctx, tx, taskID, projectID, title, true,
+		ackSeq, notifySeq, nKind, nSummary,
+		protocol.ActorSystem, "hub", time.Now().UnixMilli(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &ev, nil
+}
+
+// SetTaskHumanSubscription explicitly enables or mutes human notifications for taskID.
+// Enabling on an unenrolled non-_pa task enrolls it with human_ack_seq = human_notify_seq.
+func (s *Store) SetTaskHumanSubscription(
+	ctx context.Context,
+	taskID string,
+	subscribed bool,
+	actorID string,
+) (protocol.TaskHumanNotifyStateResponse, *protocol.EventRecord, error) {
+	var resp protocol.TaskHumanNotifyStateResponse
+	var emitted *protocol.EventRecord
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return resp, nil, fmt.Errorf("%w: taskId is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "human"
+	}
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var projectID, title string
+		var parentID sql.NullString
+		var archivedAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT project_id, title, parent_task_id, archived_at
+			FROM tasks WHERE task_id = ?
+		`, taskID).Scan(&projectID, &title, &parentID, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+			}
+			return err
+		}
+		if projectID == protocol.PAProjectID {
+			return fmt.Errorf("%w: subscription is not supported for _pa task", ErrInvalidInput)
+		}
+		isChild := 0
+		if parentID.Valid && strings.TrimSpace(parentID.String) != "" {
+			isChild = 1
+		}
+		active := 1
+		if archivedAt.Valid {
+			active = 0
+		}
+
+		if subscribed {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO human_participated_tasks (
+					task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active,
+					human_subscribed, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
+				) VALUES (?, ?, ?, ?, 0, '', 0, ?, 1, 0, 0, '', '')
+				ON CONFLICT(task_id) DO UPDATE SET
+					project_id = excluded.project_id,
+					is_child = excluded.is_child,
+					active = excluded.active,
+					human_subscribed = 1,
+					human_ack_seq = MAX(human_participated_tasks.human_ack_seq, human_participated_tasks.human_notify_seq)
+			`, taskID, projectID, isChild, now, active); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET human_subscribed = 0
+				WHERE task_id = ?
+			`, taskID); err != nil {
+				return err
+			}
+		}
+
+		var subInt int
+		var ackSeq, notifySeq int64
+		var nKind, nSummary string
+		rowErr := tx.QueryRowContext(ctx, `
+			SELECT human_subscribed, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
+			FROM human_participated_tasks
+			WHERE task_id = ?
+		`, taskID).Scan(&subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
+		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+			return rowErr
+		}
+
+		resp = protocol.TaskHumanNotifyStateResponse{
+			TaskID:             taskID,
+			HumanSubscribed:    subInt != 0,
+			HumanUnread:        subInt != 0 && notifySeq > ackSeq,
+			HumanAckSeq:        ackSeq,
+			HumanNotifySeq:     notifySeq,
+			HumanNotifyKind:    nKind,
+			HumanNotifySummary: nSummary,
+		}
+		ev, evErr := emitHumanNotifyUpdatedEventTx(
+			ctx, tx, taskID, projectID, title, resp.HumanSubscribed,
+			resp.HumanAckSeq, resp.HumanNotifySeq, resp.HumanNotifyKind, resp.HumanNotifySummary,
+			protocol.ActorHuman, actorID, now,
+		)
+		if evErr != nil {
+			return evErr
+		}
+		emitted = &ev
+		return nil
+	})
+	return resp, emitted, err
+}
+
+// AckTaskHumanNotify monotonically advances human_ack_seq for taskID without modifying hebi8_ack_seq.
+// When upToSeq <= 0, advances to MAX(last_event_seq, human_notify_seq).
+func (s *Store) AckTaskHumanNotify(
+	ctx context.Context,
+	taskID string,
+	upToSeq int64,
+	actorID string,
+) (protocol.TaskHumanNotifyStateResponse, *protocol.EventRecord, error) {
+	var resp protocol.TaskHumanNotifyStateResponse
+	var emitted *protocol.EventRecord
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return resp, nil, fmt.Errorf("%w: taskId is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "human"
+	}
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var projectID, title string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, title FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &title); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+			}
+			return err
+		}
+
+		var subInt int
+		var lastEventSeq, ackSeq, notifySeq int64
+		var nKind, nSummary string
+		rowErr := tx.QueryRowContext(ctx, `
+			SELECT human_subscribed, last_event_seq, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
+			FROM human_participated_tasks
+			WHERE task_id = ?
+		`, taskID).Scan(&subInt, &lastEventSeq, &ackSeq, &notifySeq, &nKind, &nSummary)
+		if errors.Is(rowErr, sql.ErrNoRows) {
+			resp = protocol.TaskHumanNotifyStateResponse{TaskID: taskID}
+			return nil
+		}
+		if rowErr != nil {
+			return rowErr
+		}
+
+		ceilSeq := max(lastEventSeq, notifySeq)
+		target := ceilSeq
+		if upToSeq > 0 && upToSeq < target {
+			target = upToSeq
+		}
+		changed := false
+		if target > ackSeq {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE human_participated_tasks
+				SET human_ack_seq = MAX(human_ack_seq, ?)
+				WHERE task_id = ? AND human_ack_seq < ?
+			`, target, taskID, target); err != nil {
+				return err
+			}
+			ackSeq = target
+			changed = true
+		}
+
+		resp = protocol.TaskHumanNotifyStateResponse{
+			TaskID:             taskID,
+			HumanSubscribed:    subInt != 0,
+			HumanUnread:        subInt != 0 && notifySeq > ackSeq,
+			HumanAckSeq:        ackSeq,
+			HumanNotifySeq:     notifySeq,
+			HumanNotifyKind:    nKind,
+			HumanNotifySummary: nSummary,
+		}
+		if changed {
+			ev, evErr := emitHumanNotifyUpdatedEventTx(
+				ctx, tx, taskID, projectID, title, resp.HumanSubscribed,
+				resp.HumanAckSeq, resp.HumanNotifySeq, resp.HumanNotifyKind, resp.HumanNotifySummary,
+				protocol.ActorHuman, actorID, now,
+			)
+			if evErr != nil {
+				return evErr
+			}
+			emitted = &ev
+		}
+		return nil
+	})
+	return resp, emitted, err
 }
 
 // touchHumanParticipatedEventTx advances last_event_seq and compact summary ONLY for tasks

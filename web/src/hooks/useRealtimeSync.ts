@@ -2,6 +2,7 @@ import { isPreview } from '../preview/mode';
 import { useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type {
+  BootstrapResponse,
   EventRecord,
   HubMigratedFrame,
   TaskTimelineResponse,
@@ -13,6 +14,7 @@ import { applyHebi8FoldToTimelineCache, applyRolloverEventToTimelineCache } from
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { PA_PROJECT_ID } from '../lib/format';
 import { getLastReadHubSeq, getSnapshotSummary } from '../lib/freshness';
+import { humanNotifications, parseHumanNotifyEvent, type HumanNotifySnapshot } from '../lib/humanNotifications';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import {
   applyApprovalEvent,
@@ -21,6 +23,7 @@ import {
   clearStoppingIfTerminalEvent,
   collectInvalidations,
   findCachedParentTaskId,
+  patchHumanNotifyAcrossCaches,
   patchSeenTasksAcrossCaches,
   patchTaskTitleAcrossCaches,
 } from '../lib/realtimeInvalidations';
@@ -76,6 +79,8 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
   useEffect(() => {
     if (!bootstrapReady || initialSeqRef.current === null) return;
     reconcileConfirmedBootTimelines(queryClient, initialSeqRef.current);
+    const initialBoot = queryClient.getQueryData<BootstrapResponse>(['bootstrap']);
+    humanNotifications.seedBaseline(initialSeqRef.current, initialBoot?.activeTasks);
     const store = useWorkbenchStore.getState();
     if (isPreview) {
       setWSStatus('live');
@@ -156,6 +161,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       useWorkbenchStore.getState().recordHeadHubSeq(lastAppliedSeqRef.current);
 
       const rawByAttempt = new Map<string, EventRecord[]>();
+      const finalHumanNotifyByTask = new Map<string, HumanNotifySnapshot>();
       for (const ev of fresh) {
         applyApprovalEvent(queryClient, ev);
         if (applyArmEvent(queryClient, ev)) {
@@ -186,6 +192,12 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
           const nextTitle = typeof ev.payload?.title === 'string' ? ev.payload.title : '';
           if (nextTitle) {
             patchTaskTitleAcrossCaches(queryClient, ev.taskId, nextTitle);
+          }
+        } else if (ev.kind === 'task.human_notify_updated') {
+          const snap = parseHumanNotifyEvent(ev);
+          if (snap) {
+            patchHumanNotifyAcrossCaches(queryClient, snap);
+            finalHumanNotifyByTask.set(snap.taskId, snap);
           }
         } else if (ev.kind === 'task.seen_updated') {
           const rawEntries = Array.isArray(ev.payload?.entries) ? ev.payload.entries : [];
@@ -278,6 +290,9 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
       }
       for (const [aid, incoming] of rawByAttempt) {
         queryClient.setQueryData<EventRecord[]>(['attempt-raw', aid], (prev) => mergeAttemptRawEvents(prev, incoming));
+      }
+      for (const snap of finalHumanNotifyByTask.values()) {
+        humanNotifications.observe(snap);
       }
 
       const keys = collectInvalidations(fresh, (taskId) => findCachedParentTaskId(queryClient, taskId));
@@ -478,16 +493,15 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             replaying = false;
             useWorkbenchStore.getState().setWSReplaying(false);
             const hadReplayEvents = replayBatch.length > 0 || liveBuffer.length > 0;
-            applyEvents(replayBatch);
             const headSeq = typeof msg.replayHeadSeq === 'number' ? msg.replayHeadSeq : msg.seq;
             if (typeof headSeq === 'number' && headSeq >= 0) {
               useWorkbenchStore.getState().recordHeadHubSeq(headSeq);
             }
+            applyEvents([...replayBatch, ...liveBuffer]);
             if (typeof msg.replayHeadSeq === 'number' && msg.replayHeadSeq > lastAppliedSeqRef.current) {
               lastAppliedSeqRef.current = msg.replayHeadSeq;
               setLastSeq(msg.replayHeadSeq);
             }
-            applyEvents(liveBuffer);
             replayBatch.length = 0;
             liveBuffer.length = 0;
             const wasReconnect = needsReconnectCatchup;

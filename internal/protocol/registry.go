@@ -333,6 +333,9 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(MarkTasksSeenRequest{}),
 		reflect.TypeOf(MarkTasksSeenResponse{}),
 		reflect.TypeOf(TasksSeenUpdatedPayload{}),
+		reflect.TypeOf(UpdateTaskSubscriptionRequest{}),
+		reflect.TypeOf(AckTaskHumanNotifyRequest{}),
+		reflect.TypeOf(TaskHumanNotifyStateResponse{}),
 		// Runner WS frames
 		reflect.TypeOf(LiveAttemptInfo{}),
 		reflect.TypeOf(HandledApprovalDecision{}),

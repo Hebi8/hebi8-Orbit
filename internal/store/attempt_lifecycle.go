@@ -145,8 +145,14 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		if err != nil {
 			return err
 		}
-		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev1.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptFailed, errorDetail, "")); err != nil {
+		failSum := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptFailed, errorDetail, "")
+		if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev1.Seq, failSum); err != nil {
 			return err
+		}
+		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev1.Seq, "failed", failSum); nErr != nil {
+			return nErr
+		} else if nEv != nil {
+			events = append(events, *nEv)
 		}
 		ev2, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + att.TaskID,
@@ -794,8 +800,14 @@ func expireAttemptWithDispositionInTx(
 		return err
 	}
 	*events = append(*events, ev)
-	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newAttState, reason, "")); err != nil {
+	expSum := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newAttState, reason, "")
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, expSum); err != nil {
 		return err
+	}
+	if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "failed", expSum); nErr != nil {
+		return nErr
+	} else if nEv != nil {
+		*events = append(*events, *nEv)
 	}
 	return nil
 }

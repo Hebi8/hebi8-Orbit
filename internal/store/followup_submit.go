@@ -451,8 +451,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				}
 			}
 		}
-		if p.RunnerParentGuard == nil && p.ChildNotification == nil && p.ReviewGateStepClear == nil &&
-			(p.ActorKind == protocol.ActorHuman || (p.ActorKind == "" && p.Source == protocol.PendingSourceHuman)) {
+		isHumanParticipated := p.RunnerParentGuard == nil && p.ChildNotification == nil && p.ReviewGateStepClear == nil &&
+			(p.ActorKind == protocol.ActorHuman || (p.ActorKind == "" && p.Source == protocol.PendingSourceHuman))
+		if isHumanParticipated {
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 				return err
 			}
@@ -770,6 +771,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					if err != nil {
 						return err
 					}
+					if isHumanParticipated {
+						if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
+							return err
+						}
+					}
 					res.Events = append(res.Events, ev)
 					res.PendingInput = &protocol.PendingInput{
 						InputID:   inputID,
@@ -855,6 +861,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				})
 				if err != nil {
 					return err
+				}
+				if isHumanParticipated {
+					if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
+						return err
+					}
 				}
 				res.Events = append(res.Events, ev)
 				res.PendingInput = &protocol.PendingInput{
@@ -966,6 +977,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				})
 				if err != nil {
 					return err
+				}
+				if isHumanParticipated {
+					if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
+						return err
+					}
 				}
 				res.Events = append(res.Events, ev)
 				res.PendingInput = &protocol.PendingInput{
@@ -1089,6 +1105,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				if err != nil {
 					return err
 				}
+				if isHumanParticipated {
+					if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
+						return err
+					}
+				}
 				res.Events = append(res.Events, ev)
 				res.PendingInput = &protocol.PendingInput{
 					InputID:   inputID,
@@ -1201,6 +1222,11 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		})
 		if err != nil {
 			return err
+		}
+		if isHumanParticipated {
+			if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, evAtt.Seq); err != nil {
+				return err
+			}
 		}
 		res.Attempt = &att
 		res.Events = append(res.Events, evAtt)
@@ -1507,6 +1533,9 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 			CreatedAt: now,
 		})
 		if err != nil {
+			return err
+		}
+		if err := advanceHumanAckSeqTx(ctx, tx, taskID, ev.Seq); err != nil {
 			return err
 		}
 		events = append(events, ev)

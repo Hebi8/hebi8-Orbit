@@ -644,6 +644,21 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, BuildParticipationSchemaDDL()); err != nil {
 		return fmt.Errorf("ensure participation tables: %w", err)
 	}
+	if err := ensureColumnTx(ctx, tx, "human_participated_tasks", "human_subscribed", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "human_participated_tasks", "human_ack_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "human_participated_tasks", "human_notify_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "human_participated_tasks", "human_notify_kind", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "human_participated_tasks", "human_notify_summary", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, BuildContinuitySchemaDDL()); err != nil {
 		return fmt.Errorf("ensure continuity tables: %w", err)
 	}
@@ -984,6 +999,28 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		}
 	} else if hptV2Err != nil {
 		return fmt.Errorf("check human_participated_tasks backfill v2 marker: %w", hptV2Err)
+	}
+
+	// One-time migration backfill: seed human_ack_seq = last_event_seq for existing historical
+	// participated rows so upgrading never explodes stale sessions with unread notifications.
+	var humanAckMarker string
+	haErr := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = 'human_notify_ack_backfill_v1'`).Scan(&humanAckMarker)
+	if errors.Is(haErr, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE human_participated_tasks
+			SET human_ack_seq = last_event_seq
+			WHERE human_ack_seq = 0 AND last_event_seq > 0
+		`); err != nil {
+			return fmt.Errorf("backfill human_participated_tasks.human_ack_seq: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO hub_settings (key, value_json, updated_at)
+			VALUES ('human_notify_ack_backfill_v1', 'true', ?)
+		`, time.Now().UnixMilli()); err != nil {
+			return fmt.Errorf("record human_notify_ack_backfill_v1 marker: %w", err)
+		}
+	} else if haErr != nil {
+		return fmt.Errorf("check human_notify_ack_backfill_v1 marker: %w", haErr)
 	}
 	return tx.Commit()
 }

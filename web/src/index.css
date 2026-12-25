@@ -118,7 +118,18 @@ svg.lucide, svg.i, svg.phase-glyph { stroke-width: 1.35; display: inline-block; 
 .smark-needs-you { color: var(--accent); }
 .smark-running { color: var(--muted); }
 .smark-ready { color: var(--accent); }
+.smark-human-unread { color: var(--accent); }
+.smark-human-unread.is-action { color: var(--corona); }
 .smark-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: block; }
+.th-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
+  display: inline-block;
+}
+.th-unread-dot.is-action { background: var(--corona); }
 .smark-grid { display: block; }
 
 /* ---------- member / board dots (not used for session rows) ---------- */
@@ -501,6 +512,48 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .sess { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; position: relative; }
 .sess-body { min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .stage { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.stage-jump-anchor {
+  position: sticky;
+  bottom: 14px;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 6;
+  display: flex;
+  justify-content: center;
+}
+.stage-jump-pill {
+  position: absolute;
+  bottom: 0;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg2);
+  background: color-mix(in srgb, var(--raised) 88%, transparent);
+  border: 1px solid var(--line2);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+.stage-jump-pill:hover {
+  background: var(--raised);
+  color: var(--fg);
+  border-color: var(--accent-line);
+}
+.stage-jump-pill.has-new {
+  color: var(--fg);
+  border-color: var(--accent-line);
+  background: color-mix(in srgb, var(--accent) 14%, var(--raised));
+}
+.sub-bell-btn.is-sub { color: var(--accent); }
+.sub-bell-btn.is-muted { color: var(--muted); }
+.sub-bell-btn:hover { color: var(--fg); }
 .tl { max-width: 760px; margin: 0 auto; padding: 24px 28px 36px; min-width: 0; }
 .it { margin: 0 0 16px; animation: rise 0.28s ease both; min-width: 0; }
 .turn { scroll-margin-top: 16px; }
@@ -2363,7 +2416,9 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .th-wrap:focus-within .th { padding-right: 28px; }
 .th-wrap.is-arm-archive .th { padding-right: 58px; }
 .th-wrap:hover .th .smark,
-.th-wrap.is-arm-archive .th .smark { opacity: 0; }
+.th-wrap.is-arm-archive .th .smark,
+.th-wrap:hover .th .th-unread-dot,
+.th-wrap.is-arm-archive .th .th-unread-dot { opacity: 0; }
 .th-arch-btn:hover { background: var(--hover2); color: var(--fg); }
 .th-arch-btn.is-armed {
   background: var(--bad-bg); color: var(--bad);

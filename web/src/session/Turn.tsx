@@ -923,7 +923,13 @@ export const Turn = memo(function Turn({
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
 
   const turnContent = (
-    <div className="turn" id={`turn-${attempt.attemptId}`} data-turn={index} data-attempt-id={attempt.attemptId}>
+    <div
+      className="turn"
+      id={`turn-${attempt.attemptId}`}
+      data-turn={index}
+      data-attempt-id={attempt.attemptId}
+      data-turn-anchor={attempt.attemptId}
+    >
       {!isPA && (hasChildResults || isChildResult) && (
         (turnChildResults.length > 0 ? turnChildResults : [attempt.childResult]).map((cr, rIdx) => (
           <ChildReceiptCommRail

@@ -22,6 +22,7 @@ import { useAnchoredPopover } from '../lib/popover';
 import { navigate, paths } from '../lib/router';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import { LoadingConversation, SessionConversation } from './SessionConversation';
+import { TaskSubscriptionBell } from './TaskSubscriptionBell';
 import { WorkerStream } from './WorkerStream';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
@@ -379,6 +380,9 @@ export function ChildSessionDrawer({
         />
 
         <div className="sub-hd-acts">
+          {!isMismatchedParent && !tlq.isPlaceholderData && childTask && !childTask.archivedAt && (
+            <TaskSubscriptionBell task={childTask} className="sub-hd-icon-btn" size={13.5} />
+          )}
           {!isMismatchedParent && (
             <button
               type="button"

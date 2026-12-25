@@ -187,9 +187,13 @@ function SidebarChildTree({
         );
         const hint = sessionMarkHint(mark);
         const isCurrent = activeTaskId === child.taskId || activeChildDrawerId === child.taskId;
+        const showHumanUnread = Boolean(child.humanSubscribed && child.humanUnread && !isCurrent);
+        const humanUnreadKind = child.humanNotifyKind || 'reply';
+        const isActionUnread = humanUnreadKind === 'action_required';
+        const unreadHint = isActionUnread ? '需要操作' : child.humanNotifySummary || '有未读进展';
         const mach = machines.find((m) => m.machineId === child.machineId);
         const machName = mach ? mach.displayAlias?.trim() || cleanMachineName(mach) : child.machineId || '';
-        const tooltip = [taskTitle(child), hint, machName, child.projectName].filter(Boolean).join(' · ');
+        const tooltip = [taskTitle(child), showHumanUnread ? unreadHint : hint, machName, child.projectName].filter(Boolean).join(' · ');
 
         return (
           <button
@@ -197,12 +201,35 @@ function SidebarChildTree({
             key={child.taskId}
             onPointerEnter={() => prefetchTimeline(qc, child.taskId)}
             onFocus={() => prefetchTimeline(qc, child.taskId)}
-            className={`th-child ${isCurrent ? 'on' : ''} ${!mark ? 'resting' : ''}`}
+            className={`th-child ${isCurrent ? 'on' : ''} ${!mark && !showHumanUnread ? 'resting' : ''}`}
             onClick={() => navigate(paths.session(child.taskId))}
             title={tooltip}
           >
             <span className="tt">{taskTitle(child)}</span>
-            <StatusMark mark={mark} />
+            {showHumanUnread && (!mark || mark === 'ready') ? (
+              <span
+                className={`smark smark-human-unread ${isActionUnread ? 'is-action' : ''}`}
+                data-human-unread={humanUnreadKind}
+                title={unreadHint}
+                aria-label={unreadHint}
+                role="img"
+              >
+                <span className="smark-dot" />
+              </span>
+            ) : (
+              <>
+                {showHumanUnread && (
+                  <span
+                    className={`th-unread-dot ${isActionUnread ? 'is-action' : ''}`}
+                    data-human-unread={humanUnreadKind}
+                    title={unreadHint}
+                    aria-label={unreadHint}
+                    role="img"
+                  />
+                )}
+                <StatusMark mark={mark} />
+              </>
+            )}
           </button>
         );
       })}
@@ -256,6 +283,33 @@ function SidebarThreadItem({
   // Collapsed -> rollup children onto parent row; Expanded -> parent shows its own status only.
   const displayedMark: SessionMark = hasChildren && childrenExpanded ? ownMark : aggregatedMark;
   const hint = sessionMarkHint(displayedMark);
+  const collapsedUnreadChild =
+    hasChildren && !childrenExpanded
+      ? localChildren.find(
+          (c) =>
+            c.humanSubscribed &&
+            c.humanUnread &&
+            c.taskId !== activeTaskId &&
+            c.taskId !== activeChildDrawerId &&
+            c.humanNotifyKind === 'action_required',
+        ) ??
+        localChildren.find(
+          (c) =>
+            c.humanSubscribed &&
+            c.humanUnread &&
+            c.taskId !== activeTaskId &&
+            c.taskId !== activeChildDrawerId,
+        )
+      : undefined;
+  const ownHumanUnread = Boolean(task.humanSubscribed && task.humanUnread && !active);
+  const showHumanUnread = ownHumanUnread || Boolean(collapsedUnreadChild);
+  const humanUnreadKind = ownHumanUnread
+    ? task.humanNotifyKind || 'reply'
+    : collapsedUnreadChild?.humanNotifyKind || 'reply';
+  const isActionUnread = humanUnreadKind === 'action_required';
+  const unreadHint = isActionUnread
+    ? '需要操作'
+    : (ownHumanUnread ? task.humanNotifySummary : collapsedUnreadChild?.humanNotifySummary) || '有未读进展';
 
   return (
     <div
@@ -279,14 +333,37 @@ function SidebarThreadItem({
         )}
         <button
           type="button"
-          className={`th ${active ? 'on' : ''} ${!displayedMark ? 'resting' : ''}`}
+          className={`th ${active ? 'on' : ''} ${!displayedMark && !showHumanUnread ? 'resting' : ''}`}
           onPointerEnter={() => prefetchTimeline(qc, task.taskId)}
           onFocus={() => prefetchTimeline(qc, task.taskId)}
           onClick={() => navigate(paths.session(task.taskId))}
-          title={hint ? `${taskTitle(task)} · ${hint}` : taskTitle(task)}
+          title={showHumanUnread ? `${taskTitle(task)} · ${unreadHint}` : hint ? `${taskTitle(task)} · ${hint}` : taskTitle(task)}
         >
           <span className="tt">{taskTitle(task)}</span>
-          <StatusMark mark={displayedMark} />
+          {showHumanUnread && (!displayedMark || displayedMark === 'ready') ? (
+            <span
+              className={`smark smark-human-unread ${isActionUnread ? 'is-action' : ''}`}
+              data-human-unread={humanUnreadKind}
+              title={unreadHint}
+              aria-label={unreadHint}
+              role="img"
+            >
+              <span className="smark-dot" />
+            </span>
+          ) : (
+            <>
+              {showHumanUnread && (
+                <span
+                  className={`th-unread-dot ${isActionUnread ? 'is-action' : ''}`}
+                  data-human-unread={humanUnreadKind}
+                  title={unreadHint}
+                  aria-label={unreadHint}
+                  role="img"
+                />
+              )}
+              <StatusMark mark={displayedMark} />
+            </>
+          )}
         </button>
         {!canArchive ? null : archiveArmed ? (
           <button

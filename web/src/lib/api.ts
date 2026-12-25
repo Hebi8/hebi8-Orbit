@@ -131,6 +131,7 @@ import type {
   TaskBoardResponse,
   TaskContextDecisionsResponse,
   TaskContextInputsResponse,
+  TaskHumanNotifyStateResponse,
   TaskSource,
   TaskSummary,
   TaskTimelineResponse,
@@ -303,11 +304,14 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
   const authorizing = method === 'PATCH' && /^\/api\/machines\/[^/]+$/.test(path)
     && (json as UpdateMachineRequest).allowedRoots !== undefined;
   const liveAction = method === 'POST' && /^\/api\/(tasks\/[^/]+\/(children|context\/(decisions|goals)|reactions)|hebi8\/(decisions|inbox\/ack))$/.test(path);
+  const isHumanReadOrNotifyPref =
+    path === '/api/tasks/seen' ||
+    /^\/api\/tasks\/[^/]+\/(human-ack|subscription)$/.test(path);
   if (isWrite && (path.startsWith('/api/v1/bus/') || authorizing || liveAction)) {
     assertWorkWrite();
   } else if (
     isWrite &&
-    path !== '/api/tasks/seen' &&
+    !isHumanReadOrNotifyPref &&
     /^\/api\/(tasks|approvals|deliveries|annotations|hebi8|pa\/chat|projects\/[^/]+\/tasks)(\/|$)/.test(path)
   ) {
     assertWorkWrite(false);
@@ -600,6 +604,20 @@ export const api = {
     return apiFetch<ArchiveTaskResponse>(`/api/tasks/${enc(taskId)}/unarchive`, {
       method: 'POST',
       json: {},
+    });
+  },
+
+  updateTaskSubscription(taskId: string, subscribed: boolean): Promise<TaskHumanNotifyStateResponse> {
+    return apiFetch<TaskHumanNotifyStateResponse>(`/api/tasks/${enc(taskId)}/subscription`, {
+      method: 'POST',
+      json: { subscribed },
+    });
+  },
+
+  ackTaskHumanNotify(taskId: string, upToSeq?: number): Promise<TaskHumanNotifyStateResponse> {
+    return apiFetch<TaskHumanNotifyStateResponse>(`/api/tasks/${enc(taskId)}/human-ack`, {
+      method: 'POST',
+      json: upToSeq && upToSeq > 0 ? { upToSeq } : {},
     });
   },
 

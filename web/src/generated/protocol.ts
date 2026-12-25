@@ -105,7 +105,7 @@ export type InboxState = (typeof InboxStateValues)[number];
 export const AssistantPhaseValues = ["commentary", "final_answer"] as const;
 export type AssistantPhase = (typeof AssistantPhaseValues)[number];
 
-export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.input_injected", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed"] as const;
+export const EventKindValues = ["task.created", "task.state_changed", "task.blocked", "task.cancelled", "task.archived", "task.unarchived", "task.deleted", "attempt.started", "attempt.state_changed", "attempt.input_injected", "attempt.finished", "resource.waiting", "resource.acquired", "delivery.published", "delivery.verified", "delivery.ryugi_updated", "delivery.review_completed", "delivery.review_reopened", "annotation.created", "annotation.addressed", "approval.requested", "approval.decided", "approval.expired", "approval.consumed", "deploy.started", "deploy.verified", "deploy.failed", "acp.message_batch", "acp.thought_batch", "acp.tool_call", "acp.tool_call_update", "acp.unsolicited_update", "acp.usage", "acp.commands_update", "acp.compact_done", "acp.compact_detected", "session.rollover", "context.decision", "context.goal", "bus.reaction", "pa.turn", "pa.action_executed", "pa.thread_created", "board.message_posted", "board.member_updated", "queue.updated", "task.project_bound", "task.renamed", "task.source_added", "task.source_removed", "machine.state_changed", "pairing.updated", "machine.agents_updated", "project.changed", "network.settings_changed", "hebi8.folded", "task.child_spawned", "task.child_updated", "task.child_receipt", "task.seen_updated", "task.human_notify_updated", "delegation.sent", "agent.auth_updated", "hebi8.inbox_acked", "bus.state_changed"] as const;
 export type EventKind = (typeof EventKindValues)[number];
 
 export const AgentSlashCommandSourceValues = ["acp", "orbit"] as const;
@@ -792,6 +792,11 @@ export interface ChildTaskView {
   version: number;
   readyVersion: number;
   seenReadyVersion?: number;
+  humanSubscribed?: boolean;
+  humanUnread?: boolean;
+  humanNotifySeq?: number;
+  humanNotifyKind?: string;
+  humanNotifySummary?: string;
   createdAt: number;
   updatedAt: number;
   archivedAt?: number | null;
@@ -949,6 +954,11 @@ export interface TaskSummary {
   version: number;
   readyVersion: number;
   seenReadyVersion?: number;
+  humanSubscribed?: boolean;
+  humanUnread?: boolean;
+  humanNotifySeq?: number;
+  humanNotifyKind?: string;
+  humanNotifySummary?: string;
   createdBy: TaskCreatedBy;
   createdAt: number;
   updatedAt: number;
@@ -2551,6 +2561,24 @@ export interface MarkTasksSeenResponse {
 
 export interface TasksSeenUpdatedPayload {
   entries: SeenTaskSyncEntry[];
+}
+
+export interface UpdateTaskSubscriptionRequest {
+  subscribed: boolean;
+}
+
+export interface AckTaskHumanNotifyRequest {
+  upToSeq?: number;
+}
+
+export interface TaskHumanNotifyStateResponse {
+  taskId: string;
+  humanSubscribed: boolean;
+  humanUnread: boolean;
+  humanAckSeq: number;
+  humanNotifySeq: number;
+  humanNotifyKind?: string;
+  humanNotifySummary?: string;
 }
 
 export interface LiveAttemptInfo {

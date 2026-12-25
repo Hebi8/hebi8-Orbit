@@ -864,6 +864,11 @@ func (s *Store) PostBoardMessage(ctx context.Context, taskID, authorName, target
 		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 			return err
 		}
+		if emitted != nil {
+			if err := advanceHumanAckSeqTx(ctx, tx, taskID, emitted.Seq); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	return msg, emitted, err

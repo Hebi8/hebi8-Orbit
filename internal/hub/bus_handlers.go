@@ -722,7 +722,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			}
 		}
 
-		ev, err := s.store.RecordBusSayToUserWithReply(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey, req.End)
+		ev, notifyEv, err := s.store.RecordBusSayToUserWithReplyAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey, req.End)
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 			return
@@ -739,7 +739,11 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			writeAPIError(w, http.StatusInternalServerError, "ERR_BUS_SAY_USER", err.Error())
 			return
 		}
-		s.broker.Broadcast(ev)
+		if notifyEv != nil {
+			s.broker.Broadcast(ev, *notifyEv)
+		} else {
+			s.broker.Broadcast(ev)
+		}
 		s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, map[string]any{
 			"delivered":  "user",
 			"event_id":   ev.EventID,

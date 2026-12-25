@@ -19,6 +19,7 @@ export type ThemeMode = 'dark' | 'light';
 export type OrbitLocale = 'zh-CN' | 'ja-JP' | 'en-US';
 export const ORBIT_LOCALES: readonly OrbitLocale[] = ['zh-CN', 'ja-JP', 'en-US'];
 export const ORBIT_LOCALE_KEY = 'orbit.locale.v1';
+export const ORBIT_DESKTOP_NOTIFICATIONS_KEY = 'orbit.desktopNotifications.v1';
 export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting';
 export type ReviewTab = 'code' | 'art';
 
@@ -64,7 +65,9 @@ export interface HubMigrationNotice {
 }
 
 function storageKey(key: string) {
-  return key === 'orbit.theme' || key === ORBIT_LOCALE_KEY ? key : workspaceKey(key);
+  return key === 'orbit.theme' || key === ORBIT_LOCALE_KEY || key === ORBIT_DESKTOP_NOTIFICATIONS_KEY
+    ? key
+    : workspaceKey(key);
 }
 
 function readLS(key: string, fallback: string): string {
@@ -126,6 +129,7 @@ export function applyLocaleToDocument(locale: OrbitLocale) {
 
 const initialTheme: ThemeMode = readLS('orbit.theme', 'dark') === 'light' ? 'light' : 'dark';
 const initialLocale: OrbitLocale = parseOrbitLocale(readLS(ORBIT_LOCALE_KEY, 'zh-CN'));
+const initialDesktopNotifications = readLS(ORBIT_DESKTOP_NOTIFICATIONS_KEY, '1') !== '0';
 const initialCutoff = readJSON<CurfewCutoff>('orbit.curfewCutoff', defaultCurfew);
 
 export interface PendingDesktopRollout {
@@ -140,6 +144,7 @@ interface WorkbenchState {
   desktopUpdatePending: DesktopUpdatePendingState | null;
   theme: ThemeMode;
   orbitLocale: OrbitLocale;
+  desktopNotificationsEnabled: boolean;
   curfewCutoff: CurfewCutoff;
   curfewActive: boolean;
   hubLatency: number | null | undefined;
@@ -179,6 +184,7 @@ interface WorkbenchState {
 
   toggleTheme: () => void;
   setOrbitLocale: (locale: OrbitLocale) => void;
+  setDesktopNotificationsEnabled: (enabled: boolean) => void;
   setCurfewCutoff: (cutoff: CurfewCutoff) => void;
   toggleSidebar: () => void;
   setRightCardOpen: (open: boolean) => void;
@@ -252,6 +258,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   desktopUpdatePending: null,
   theme: initialTheme,
   orbitLocale: initialLocale,
+  desktopNotificationsEnabled: initialDesktopNotifications,
   curfewCutoff: initialCutoff,
   curfewActive: isCurfewActive(initialCutoff),
   hubLatency: undefined,
@@ -303,6 +310,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     writeLS(ORBIT_LOCALE_KEY, next);
     applyLocaleToDocument(next);
     set({ orbitLocale: next });
+  },
+  setDesktopNotificationsEnabled: (enabled) => {
+    writeLS(ORBIT_DESKTOP_NOTIFICATIONS_KEY, enabled ? '1' : '0');
+    set({ desktopNotificationsEnabled: enabled });
   },
   setCurfewCutoff: (curfewCutoff) => {
     writeLS('orbit.curfewCutoff', JSON.stringify(curfewCutoff));
@@ -562,6 +573,10 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       const orbitLocale = parseOrbitLocale(e.newValue);
       applyLocaleToDocument(orbitLocale);
       useWorkbenchStore.setState({ orbitLocale });
+      return;
+    }
+    if (e.key === ORBIT_DESKTOP_NOTIFICATIONS_KEY) {
+      useWorkbenchStore.setState({ desktopNotificationsEnabled: e.newValue !== '0' });
       return;
     }
     if (e.key === workspaceKey('orbit.curfewCutoff')) {

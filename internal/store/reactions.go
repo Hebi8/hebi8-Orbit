@@ -46,10 +46,21 @@ func (s *Store) RecordBusSayToUserWithReply(
 	ctx context.Context,
 	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool,
 ) (protocol.EventRecord, error) {
+	ev, _, err := s.RecordBusSayToUserWithReplyAndNotify(ctx, taskID, attemptID, actorID, body, replyTo, idempotencyKey, end)
+	return ev, err
+}
+
+// RecordBusSayToUserWithReplyAndNotify appends a live mid-turn assistant message batch onto the
+// task's active attempt timeline and advances human_notify_seq (kind="reply") for enrolled tasks.
+func (s *Store) RecordBusSayToUserWithReplyAndNotify(
+	ctx context.Context,
+	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool,
+) (protocol.EventRecord, *protocol.EventRecord, error) {
 	var ev protocol.EventRecord
+	var notifyEv *protocol.EventRecord
 	trimmedBody := strings.TrimSpace(body)
 	if trimmedBody == "" {
-		return ev, fmt.Errorf("%w: body is required", ErrInvalidInput)
+		return ev, nil, fmt.Errorf("%w: body is required", ErrInvalidInput)
 	}
 	taskID = strings.TrimSpace(taskID)
 	attemptID = strings.TrimSpace(attemptID)
@@ -132,10 +143,15 @@ func (s *Store) RecordBusSayToUserWithReply(
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, now, taskID); err != nil {
 			return err
 		}
+		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, taskID, rec.Seq, "reply", trimmedBody); nErr != nil {
+			return nErr
+		} else if nEv != nil {
+			notifyEv = nEv
+		}
 		ev = rec
 		return nil
 	})
-	return ev, err
+	return ev, notifyEv, err
 }
 
 // FindHumanTaskReactionEventByAction returns an existing deduplicated reaction event for (taskID, actionID) if present.

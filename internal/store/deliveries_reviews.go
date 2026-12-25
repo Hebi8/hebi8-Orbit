@@ -308,6 +308,9 @@ func (s *Store) CreateManualImportDelivery(ctx context.Context, p ManualImportPa
 		if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 			return err
 		}
+		if err := advanceHumanAckSeqTx(ctx, tx, taskID, evPub.Seq); err != nil {
+			return err
+		}
 		manualSum := fmt.Sprintf("手动导入交付 %s", p.DeliveryID)
 		if s := compactOneLineSummary(p.Summary, 200); s != "" {
 			manualSum += ": " + s
@@ -631,6 +634,9 @@ func (s *Store) CreateAnnotation(ctx context.Context, p CreateAnnotationParams) 
 		}
 		if actorKind == protocol.ActorHuman {
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
+				return err
+			}
+			if err := advanceHumanAckSeqTx(ctx, tx, taskID, ev.Seq); err != nil {
 				return err
 			}
 		}

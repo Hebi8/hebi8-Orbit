@@ -507,6 +507,11 @@ func (s *Store) EnqueuePendingInputWithActor(
 		if err != nil {
 			return err
 		}
+		if enqActorKind == protocol.ActorHuman && enqProv.IsTrustedHuman() && source == protocol.PendingSourceHuman {
+			if err := advanceHumanAckSeqTx(ctx, tx, taskID, ev.Seq); err != nil {
+				return err
+			}
+		}
 		emitted = &ev
 
 		out = protocol.PendingInput{
@@ -655,6 +660,11 @@ func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID
 		})
 		if err != nil {
 			return err
+		}
+		if actorKind == protocol.ActorHuman {
+			if err := advanceHumanAckSeqTx(ctx, tx, taskID, ev.Seq); err != nil {
+				return err
+			}
 		}
 		emitted = &ev
 

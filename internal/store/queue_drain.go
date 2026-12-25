@@ -340,6 +340,9 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 				if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 					return err
 				}
+				if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
+					return err
+				}
 			}
 			if rec, rErr := recordContextInputTx(ctx, tx, recordContextInputTxParams{
 				InputID:            inputID,
@@ -445,6 +448,9 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 		}
 		if effActorKind == protocol.ActorHuman {
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+				return err
+			}
+			if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, evQ.Seq); err != nil {
 				return err
 			}
 		}

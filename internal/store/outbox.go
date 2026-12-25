@@ -620,6 +620,13 @@ func applyActiveOutboxItemTx(
 			}
 			if inserted {
 				res.Events = append(res.Events, ev)
+				if !att.TriggerKind.IsInternalRollover() && sub.Kind == protocol.EventACPMessageBatch && stringField(sub.Payload, "source") == "bus_say" {
+					if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "reply", stringField(sub.Payload, "text")); nErr != nil {
+						return nErr
+					} else if nEv != nil {
+						res.Events = append(res.Events, *nEv)
+					}
+				}
 			}
 		}
 		if sawMessageBatch && !att.PromptDispatched {
@@ -1506,8 +1513,23 @@ func applyStateFrameTx(
 				if detail == "" {
 					detail = errCode
 				}
-				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail, reply.text)); err != nil {
+				participatedSummary := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail, reply.text)
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
 					return err
+				}
+				var notifyKind string
+				switch newState {
+				case protocol.AttemptSucceeded:
+					notifyKind = "completed"
+				case protocol.AttemptFailed, protocol.AttemptExpired, protocol.AttemptNeedsVerification:
+					notifyKind = "failed"
+				}
+				if notifyKind != "" {
+					if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, notifyKind, participatedSummary); nErr != nil {
+						return nErr
+					} else if nEv != nil {
+						res.Events = append(res.Events, *nEv)
+					}
 				}
 			} else if newState == protocol.AttemptWaitingResource {
 				reason := waitingReason

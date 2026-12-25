@@ -406,6 +406,11 @@ type ChildTaskView struct {
 	Version              int64       `json:"version"`
 	ReadyVersion         int64       `json:"readyVersion"`
 	SeenReadyVersion     int64       `json:"seenReadyVersion,omitempty"`
+	HumanSubscribed      bool        `json:"humanSubscribed,omitempty"`
+	HumanUnread          bool        `json:"humanUnread,omitempty"`
+	HumanNotifySeq       int64       `json:"humanNotifySeq,omitempty"`
+	HumanNotifyKind      string      `json:"humanNotifyKind,omitempty"`
+	HumanNotifySummary   string      `json:"humanNotifySummary,omitempty"`
 	CreatedAt            int64       `json:"createdAt"`
 	UpdatedAt            int64       `json:"updatedAt"`
 	ArchivedAt           *int64      `json:"archivedAt,omitempty"`
@@ -513,6 +518,11 @@ type TaskSummary struct {
 	Version               int64         `json:"version"`
 	ReadyVersion          int64         `json:"readyVersion"`
 	SeenReadyVersion      int64         `json:"seenReadyVersion,omitempty"`
+	HumanSubscribed       bool          `json:"humanSubscribed,omitempty"`
+	HumanUnread           bool          `json:"humanUnread,omitempty"`
+	HumanNotifySeq        int64         `json:"humanNotifySeq,omitempty"`
+	HumanNotifyKind       string        `json:"humanNotifyKind,omitempty"`
+	HumanNotifySummary    string        `json:"humanNotifySummary,omitempty"`
 	CreatedBy             TaskCreatedBy `json:"createdBy"`
 	CreatedAt             int64         `json:"createdAt"`
 	UpdatedAt             int64         `json:"updatedAt"`
@@ -2149,6 +2159,27 @@ type ArmDisarmResponse struct {
 type ArmSetupLinkResponse struct {
 	SetupURL  string `json:"setupUrl"`
 	ExpiresAt int64  `json:"expiresAt"`
+}
+
+// UpdateTaskSubscriptionRequest toggles explicit human notification subscription for a task.
+type UpdateTaskSubscriptionRequest struct {
+	Subscribed bool `json:"subscribed"`
+}
+
+// AckTaskHumanNotifyRequest advances human_ack_seq for a task independently of hebi8_ack_seq.
+type AckTaskHumanNotifyRequest struct {
+	UpToSeq int64 `json:"upToSeq,omitempty"`
+}
+
+// TaskHumanNotifyStateResponse returns the authoritative human subscription and unread state for a task.
+type TaskHumanNotifyStateResponse struct {
+	TaskID             string `json:"taskId"`
+	HumanSubscribed    bool   `json:"humanSubscribed"`
+	HumanUnread        bool   `json:"humanUnread"`
+	HumanAckSeq        int64  `json:"humanAckSeq"`
+	HumanNotifySeq     int64  `json:"humanNotifySeq"`
+	HumanNotifyKind    string `json:"humanNotifyKind,omitempty"`
+	HumanNotifySummary string `json:"humanNotifySummary,omitempty"`
 }
 
 

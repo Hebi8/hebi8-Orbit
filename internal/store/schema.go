@@ -776,14 +776,19 @@ CREATE TABLE IF NOT EXISTS webhook_sources (
 func BuildParticipationSchemaDDL() string {
 	return `
 CREATE TABLE IF NOT EXISTS human_participated_tasks (
-  task_id        TEXT PRIMARY KEY,
-  project_id     TEXT NOT NULL,
-  is_child       INTEGER NOT NULL DEFAULT 0,
-  last_human_at  INTEGER NOT NULL,
-  last_event_seq INTEGER NOT NULL DEFAULT 0,
-  last_summary   TEXT NOT NULL DEFAULT '',
-  hebi8_ack_seq  INTEGER NOT NULL DEFAULT 0,
-  active         INTEGER NOT NULL DEFAULT 1
+  task_id              TEXT PRIMARY KEY,
+  project_id           TEXT NOT NULL,
+  is_child             INTEGER NOT NULL DEFAULT 0,
+  last_human_at        INTEGER NOT NULL,
+  last_event_seq       INTEGER NOT NULL DEFAULT 0,
+  last_summary         TEXT NOT NULL DEFAULT '',
+  hebi8_ack_seq        INTEGER NOT NULL DEFAULT 0,
+  active               INTEGER NOT NULL DEFAULT 1,
+  human_subscribed     INTEGER NOT NULL DEFAULT 1,
+  human_ack_seq        INTEGER NOT NULL DEFAULT 0,
+  human_notify_seq     INTEGER NOT NULL DEFAULT 0,
+  human_notify_kind    TEXT NOT NULL DEFAULT '',
+  human_notify_summary TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_human_participated_unread

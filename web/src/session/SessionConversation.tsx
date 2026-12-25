@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ChevronRight, Clock } from 'lucide-react';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
@@ -34,6 +34,8 @@ import { QueueBubbles } from './QueueBubbles';
 import { resolveSessionRolloverDividers, RolloverDivider, type RolloverDividerItem } from './RolloverDivider';
 import { ChildReceiptCommRail, InboundCommRail, Turn, WakeupRail } from './Turn';
 import { WorkerStream } from './WorkerStream';
+import { ScrollToBottomPill } from './ScrollToBottomPill';
+import { useSessionScrollMemory } from './useSessionScrollMemory';
 
 interface FoldDividerInfo {
   eventId: string;
@@ -379,8 +381,19 @@ export function SessionConversation({
   const [editing, setEditing] = useState<PendingInput | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const tlRef = useRef<HTMLDivElement | null>(null);
-  const stick = useRef(true);
   const enabledRawIds = useEnabledAttemptRawSet(qc, taskId, tl.attempts, stageRef, tlRef);
+  const { onScroll, showScrollToBottom, hasNewReplies, scrollToBottom } = useSessionScrollMemory({
+    taskId,
+    worker,
+    stageRef,
+    tlRef,
+    attemptCount: tl.attempts.length,
+    humanSubscribed: tl.task.humanSubscribed,
+    humanUnread: tl.task.humanUnread,
+    humanNotifySeq: tl.task.humanNotifySeq,
+    displayOnly,
+    compact,
+  });
 
   const restoreMut = useMutation({
     mutationFn: () => api.unarchiveTask(taskId),
@@ -400,7 +413,6 @@ export function SessionConversation({
 
   useEffect(() => {
     setEditing(null);
-    stick.current = true;
   }, [taskId]);
 
   useEffect(() => {
@@ -409,23 +421,6 @@ export function SessionConversation({
       if (!pi.inputId.startsWith('optimistic-')) remember(`inp:${pi.inputId}`, pi.body);
     }
   }, [tl.pendingInputs, remember, displayOnly]);
-
-  useLayoutEffect(() => {
-    const stage = stageRef.current;
-    const inner = tlRef.current;
-    if (!stage || !inner) return;
-    const ro = new ResizeObserver(() => {
-      if (stick.current) stage.scrollTop = stage.scrollHeight;
-    });
-    ro.observe(inner);
-    return () => ro.disconnect();
-  }, [taskId, worker]);
-
-  const onScroll = () => {
-    const el = stageRef.current;
-    if (!el) return;
-    stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-  };
 
   const task = tl.task;
   const members = tl.boardMembers ?? [];
@@ -1126,6 +1121,7 @@ export function SessionConversation({
             </div>
           </>
         )}
+        <ScrollToBottomPill visible={showScrollToBottom} hasNewReplies={hasNewReplies} onClick={scrollToBottom} />
       </div>
       {!displayOnly && !task.archivedAt && !worker && activeElicitations.length > 0 && (
         <div className="elicit-dock">

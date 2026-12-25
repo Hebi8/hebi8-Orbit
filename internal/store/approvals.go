@@ -488,6 +488,11 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 		if err != nil {
 			return err
 		}
+		if p.DecidedBy == protocol.ApprovalDecidedByHuman {
+			if err := advanceHumanAckSeqTx(ctx, tx, ap.TaskID, ev.Seq); err != nil {
+				return err
+			}
+		}
 
 		ap.State = nextState
 		ap.DecisionID = decisionID
@@ -1006,8 +1011,14 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				}
 				res.Events = append(res.Events, ev)
 				if !att.TriggerKind.IsInternalRollover() {
-					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "待核对现场: "+reason); err != nil {
+					sum := "待核对现场: " + reason
+					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, sum); err != nil {
 						return err
+					}
+					if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "failed", sum); nErr != nil {
+						return nErr
+					} else if nEv != nil {
+						res.Events = append(res.Events, *nEv)
 					}
 				}
 			} else {
@@ -1122,8 +1133,14 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					return err
 				}
 				res.Events = append(res.Events, ev)
-				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, "执行过期: "+reason); err != nil {
+				expSum := "执行过期: " + reason
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, expSum); err != nil {
 					return err
+				}
+				if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "failed", expSum); nErr != nil {
+					return nErr
+				} else if nEv != nil {
+					res.Events = append(res.Events, *nEv)
 				}
 			}
 		}
@@ -1411,6 +1428,11 @@ func createApprovalTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, runner
 	}
 	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
 		return err
+	}
+	if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, "action_required", participatedSummary); nErr != nil {
+		return nErr
+	} else if nEv != nil {
+		*events = append(*events, *nEv)
 	}
 	return nil
 }

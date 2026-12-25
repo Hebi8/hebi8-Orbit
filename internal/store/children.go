@@ -100,9 +100,13 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		       (SELECT COUNT(*) FROM deliveries dl WHERE dl.task_id = t.task_id) AS dlv_count,
 		       (SELECT COUNT(*) FROM attempts att WHERE att.task_id = t.task_id AND att.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')) AS att_count,
 		       (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id = t.task_id AND ap.state = 'pending') AS open_approvals,
-		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version), t.created_at, t.updated_at, t.archived_at
+		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version),
+		       COALESCE(h.human_subscribed, 0), COALESCE(h.human_ack_seq, 0), COALESCE(h.human_notify_seq, 0),
+		       COALESCE(h.human_notify_kind, ''), COALESCE(h.human_notify_summary, ''),
+		       t.created_at, t.updated_at, t.archived_at
 		FROM tasks t
 		LEFT JOIN projects p ON p.project_id = t.project_id
+		LEFT JOIN human_participated_tasks h ON h.task_id = t.task_id AND h.active = 1
 		WHERE t.parent_task_id = ? %s
 		ORDER BY t.created_at ASC
 	`, archivedClause), parentTaskID)
@@ -116,6 +120,9 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 		var c protocol.ChildTaskView
 		var projName, delBy, delRole, adp, stateStr, cfgJSON, activeAtt, latestDlv sql.NullString
 		var archivedAt sql.NullInt64
+		var humanSubInt int
+		var humanAckSeq, humanNotifySeq int64
+		var humanNotifyKind, humanNotifySummary string
 		if err := rows.Scan(
 			&c.TaskID, &c.ProjectID, &projName, &c.ParentTaskID,
 			&c.AfterTaskID, &c.SettlePolicy, &c.BarrierGroup,
@@ -123,11 +130,18 @@ func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, incl
 			&c.Title, &c.Goal, &stateStr, &adp,
 			&cfgJSON, &activeAtt, &latestDlv,
 			&c.DeliveryCount, &c.AttemptCount, &c.OpenApprovalCount,
-			&c.Version, &c.ReadyVersion, &c.SeenReadyVersion, &c.CreatedAt, &c.UpdatedAt, &archivedAt,
+			&c.Version, &c.ReadyVersion, &c.SeenReadyVersion,
+			&humanSubInt, &humanAckSeq, &humanNotifySeq, &humanNotifyKind, &humanNotifySummary,
+			&c.CreatedAt, &c.UpdatedAt, &archivedAt,
 		); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		c.HumanSubscribed = humanSubInt != 0
+		c.HumanNotifySeq = humanNotifySeq
+		c.HumanUnread = c.HumanSubscribed && humanNotifySeq > humanAckSeq
+		c.HumanNotifyKind = humanNotifyKind
+		c.HumanNotifySummary = humanNotifySummary
 		c.State = protocol.TaskState(stateStr.String)
 		if projName.Valid {
 			c.ProjectName = projName.String

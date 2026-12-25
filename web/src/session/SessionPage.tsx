@@ -33,6 +33,7 @@ import { BoardPanel } from './BoardPanel';
 import { ChildSessionDrawer } from './ChildSessionDrawer';
 import { RightCard } from './RightCard';
 import { LoadingConversation, SessionConversation } from './SessionConversation';
+import { TaskSubscriptionBell } from './TaskSubscriptionBell';
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 const EMPTY_CHILDREN: ChildTaskView[] = [];
@@ -766,6 +767,9 @@ export function SessionPage({
               <div className="no-mobile">
                 <IdeOpenButton project={project} delivery={latestCode} machines={boot.machines} />
               </div>
+            )}
+            {!effectiveWorker && !isPA && !isArchived && !tlq.isPlaceholderData && (
+              <TaskSubscriptionBell task={task} />
             )}
             <button
               type="button"

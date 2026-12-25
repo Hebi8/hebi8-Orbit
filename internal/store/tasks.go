@@ -618,6 +618,9 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				if err := upsertHumanParticipatedTaskTx(ctx, tx, taskID, now); err != nil {
 					return err
 				}
+				if err := advanceHumanAckSeqTx(ctx, tx, taskID, evTask.Seq); err != nil {
+					return err
+				}
 			}
 		}
 

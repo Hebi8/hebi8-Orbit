@@ -129,6 +129,138 @@ export function patchSeenTasksAcrossCaches(
   patchTaskListQuery('all-tasks');
 }
 
+export interface HumanNotifyCachePatch {
+  taskId: string;
+  humanSubscribed: boolean;
+  humanUnread: boolean;
+  humanAckSeq?: number;
+  humanNotifySeq?: number;
+  humanNotifyKind?: string;
+  humanNotifySummary?: string;
+}
+
+/**
+ * Patches human subscription and unread notification fields across cached task lists,
+ * child lists, and open timelines so bell buttons and sidebar unread dots converge immediately.
+ * Strictly monotonic on `humanNotifySeq`: a delayed response for an older seq never regresses
+ * a newer WS notification or clears unread unless muted or `humanAckSeq` covers the cached seq.
+ */
+export function patchHumanNotifyAcrossCaches(
+  queryClient: QueryClient,
+  patch: HumanNotifyCachePatch,
+): void {
+  if (!patch.taskId) return;
+  const applyFields = <
+    T extends {
+      taskId: string;
+      humanSubscribed?: boolean;
+      humanUnread?: boolean;
+      humanNotifySeq?: number;
+      humanNotifyKind?: string;
+      humanNotifySummary?: string;
+    },
+  >(
+    row: T,
+  ): T => {
+    const rowSeq = row.humanNotifySeq ?? 0;
+    const patchSeq = patch.humanNotifySeq ?? 0;
+    const isStaleSeq = patchSeq > 0 && rowSeq > patchSeq;
+    const nextSeq = Math.max(rowSeq, patchSeq);
+    const nextKind = isStaleSeq
+      ? row.humanNotifyKind
+      : patch.humanNotifyKind !== undefined
+        ? patch.humanNotifyKind
+        : row.humanNotifyKind;
+    const nextSummary = isStaleSeq
+      ? row.humanNotifySummary
+      : patch.humanNotifySummary !== undefined
+        ? patch.humanNotifySummary
+        : row.humanNotifySummary;
+    const ackCoversRow = typeof patch.humanAckSeq === 'number' && patch.humanAckSeq >= rowSeq;
+    const nextUnread = !patch.humanSubscribed
+      ? false
+      : isStaleSeq && !ackCoversRow
+        ? Boolean(row.humanUnread)
+        : Boolean(patch.humanUnread);
+    if (
+      Boolean(row.humanSubscribed) === patch.humanSubscribed &&
+      Boolean(row.humanUnread) === nextUnread &&
+      rowSeq === nextSeq &&
+      (row.humanNotifyKind ?? '') === (nextKind ?? '') &&
+      (row.humanNotifySummary ?? '') === (nextSummary ?? '')
+    ) {
+      return row;
+    }
+    return {
+      ...row,
+      humanSubscribed: patch.humanSubscribed,
+      humanUnread: nextUnread,
+      humanNotifySeq: nextSeq,
+      humanNotifyKind: nextKind,
+      humanNotifySummary: nextSummary,
+    };
+  };
+
+  if (queryClient.getQueryState(['bootstrap'])?.status === 'success') {
+    const prev = queryClient.getQueryData<BootstrapResponse>(['bootstrap']);
+    if (prev?.activeTasks.some((t) => t.taskId === patch.taskId)) {
+      let changed = false;
+      const activeTasks = prev.activeTasks.map((t) => {
+        if (t.taskId !== patch.taskId) return t;
+        const next = applyFields(t);
+        if (next !== t) changed = true;
+        return next;
+      });
+      if (changed) {
+        queryClient.setQueryData<BootstrapResponse>(['bootstrap'], { ...prev, activeTasks });
+      }
+    }
+  }
+
+  for (const rootKey of ['project-tasks', 'all-tasks', 'archived-tasks']) {
+    for (const [key, list] of queryClient.getQueriesData<TaskSummary[]>({ queryKey: [rootKey] })) {
+      if (queryClient.getQueryState(key)?.status !== 'success') continue;
+      if (!Array.isArray(list) || !list.some((t) => t.taskId === patch.taskId)) continue;
+      let changed = false;
+      const nextList = list.map((t) => {
+        if (t.taskId !== patch.taskId) return t;
+        const next = applyFields(t);
+        if (next !== t) changed = true;
+        return next;
+      });
+      if (changed) {
+        queryClient.setQueryData<TaskSummary[]>(key, nextList);
+      }
+    }
+  }
+
+  for (const [key, data] of queryClient.getQueriesData<ListChildrenResponse>({ queryKey: ['task-children'] })) {
+    if (queryClient.getQueryState(key)?.status !== 'success' || !data) continue;
+    if (!data.children.some((c) => c.taskId === patch.taskId)) continue;
+    let changed = false;
+    const nextChildren = data.children.map((c) => {
+      if (c.taskId !== patch.taskId) return c;
+      const next = applyFields(c);
+      if (next !== c) changed = true;
+      return next;
+    });
+    if (changed) {
+      queryClient.setQueryData<ListChildrenResponse>(key, { ...data, children: nextChildren });
+    }
+  }
+
+  const tlKey = ['task-timeline', patch.taskId];
+  if (queryClient.getQueryState(tlKey)?.status === 'success') {
+    const tl = queryClient.getQueryData<TaskTimelineResponse>(tlKey);
+    if (tl?.task) {
+      const nextTask = applyFields(tl.task);
+      if (nextTask !== tl.task) {
+        queryClient.setQueryData<TaskTimelineResponse>(tlKey, { ...tl, task: nextTask });
+      }
+    }
+  }
+}
+
 /**
  * Immediately patches a renamed task's title across cached lists and open timelines
  * so sidebar rows, headers, and child drawers update without waiting for refetch.
@@ -206,7 +338,7 @@ export function collectInvalidations(
     const kind = ev.kind;
     if (ev.visibility === 'inbox') add('bootstrap');
 
-    if (kind === 'task.seen_updated') {
+    if (kind === 'task.seen_updated' || kind === 'task.human_notify_updated') {
       continue;
     }
     if (kind === 'hebi8.inbox_acked') {

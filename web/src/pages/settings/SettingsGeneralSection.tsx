@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowLeftRight, Copy, LogOut } from 'lucide-react';
 import { VisualStyleControls } from '../../components/VisualStyleControls';
 import { defaultCurfew } from '../../lib/orbit';
@@ -31,9 +31,38 @@ export function SettingsGeneralSection({
 }: SettingsGeneralSectionProps) {
   const orbitLocale = useWorkbenchStore((s) => s.orbitLocale);
   const setOrbitLocale = useWorkbenchStore((s) => s.setOrbitLocale);
+  const desktopNotificationsEnabled = useWorkbenchStore((s) => s.desktopNotificationsEnabled);
+  const setDesktopNotificationsEnabled = useWorkbenchStore((s) => s.setDesktopNotificationsEnabled);
   const cutoff = useWorkbenchStore((s) => s.curfewCutoff);
   const setCutoff = useWorkbenchStore((s) => s.setCurfewCutoff);
   const setWorkspaceNameOverride = useWorkbenchStore((s) => s.setWorkspaceNameOverride);
+
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
+  );
+
+  useEffect(() => {
+    if (typeof Notification === 'undefined') return;
+    const syncPerm = () => setNotifPerm(Notification.permission);
+    window.addEventListener('focus', syncPerm);
+    return () => window.removeEventListener('focus', syncPerm);
+  }, []);
+
+  const requestSystemNotifPermission = async () => {
+    if (typeof Notification === 'undefined') return;
+    try {
+      const next = await Notification.requestPermission();
+      setNotifPerm(next);
+      if (next === 'granted') {
+        setDesktopNotificationsEnabled(true);
+        toast('已开启系统通知权限');
+      } else if (next === 'denied') {
+        toast('浏览器已拦截系统通知权限', 'err');
+      }
+    } catch {
+      // ignore permission prompt cancellation
+    }
+  };
 
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(workspaceName);
@@ -189,6 +218,49 @@ export function SettingsGeneralSection({
               <span className="muted">至</span>
               <input type="time" aria-label="自动接续" value={cutoff.resumeHHMM ?? defaultCurfew.resumeHHMM}
                 onChange={(e) => { if (e.target.value) setCutoff({ ...cutoff, resumeHHMM: e.target.value }); }} />
+            </div>
+          </div>
+        </div>
+
+        <div className="set-row">
+          <div className="set-k" id="session-notify-label">会话通知</div>
+          <div className="set-v">
+            <div className="set-inline">
+              <button
+                type="button"
+                className={`set-switch ${desktopNotificationsEnabled ? 'on' : ''}`}
+                role="switch"
+                aria-labelledby="session-notify-label"
+                aria-checked={desktopNotificationsEnabled}
+                onClick={() => {
+                  const next = !desktopNotificationsEnabled;
+                  setDesktopNotificationsEnabled(next);
+                  if (next && notifPerm === 'default') {
+                    void requestSystemNotifPermission();
+                  }
+                }}
+              >
+                <span className="set-switch-thumb" />
+              </button>
+              <span style={{ fontSize: 12.5 }}>启用系统通知</span>
+              {notifPerm === 'default' && (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => void requestSystemNotifPermission()}
+                >
+                  开启系统通知权限
+                </button>
+              )}
+              {notifPerm === 'granted' && (
+                <span className="ok-t" style={{ fontSize: 11.5 }}>已开启</span>
+              )}
+              {notifPerm === 'denied' && (
+                <span className="faint" style={{ fontSize: 11.5 }}>浏览器已拦截，请在系统设置中允许</span>
+              )}
+              {notifPerm === 'unsupported' && (
+                <span className="faint" style={{ fontSize: 11.5 }}>当前环境不支持系统通知</span>
+              )}
             </div>
           </div>
         </div>

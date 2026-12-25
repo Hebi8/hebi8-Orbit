@@ -676,6 +676,7 @@ const (
 	EventTaskChildUpdated        EventKind = "task.child_updated"
 	EventTaskChildReceipt        EventKind = "task.child_receipt"
 	EventTasksSeenUpdated        EventKind = "task.seen_updated"
+	EventTaskHumanNotifyUpdated  EventKind = "task.human_notify_updated"
 	EventDelegationSent          EventKind = "delegation.sent"
 	EventAgentAuthUpdated        EventKind = "agent.auth_updated"
 	EventHebi8InboxAcked         EventKind = "hebi8.inbox_acked"
@@ -743,6 +744,7 @@ var AllEventKinds = []EventKind{
 	EventTaskChildUpdated,
 	EventTaskChildReceipt,
 	EventTasksSeenUpdated,
+	EventTaskHumanNotifyUpdated,
 	EventDelegationSent,
 	EventAgentAuthUpdated,
 	EventHebi8InboxAcked,

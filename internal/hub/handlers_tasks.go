@@ -2434,3 +2434,59 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 		Deleted:   true,
 	})
 }
+
+func (s *Server) handleUpdateTaskSubscription(w http.ResponseWriter, r *http.Request) {
+	taskID := chi.URLParam(r, "taskId")
+	var req protocol.UpdateTaskSubscriptionRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	res, ev, err := s.store.SetTaskHumanSubscription(r.Context(), taskID, req.Subscribed, actorFromContext(r.Context()))
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_SUBSCRIPTION_UPDATE", err.Error())
+		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAckTaskHumanNotify(w http.ResponseWriter, r *http.Request) {
+	taskID := chi.URLParam(r, "taskId")
+	var req protocol.AckTaskHumanNotifyRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	if req.UpToSeq < 0 {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "upToSeq must be non-negative")
+		return
+	}
+	res, ev, err := s.store.AckTaskHumanNotify(r.Context(), taskID, req.UpToSeq, actorFromContext(r.Context()))
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_HUMAN_ACK_FAILED", err.Error())
+		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
+	}
+	writeJSON(w, http.StatusOK, res)
+}

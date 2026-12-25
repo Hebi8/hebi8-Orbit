@@ -1,0 +1,311 @@
+import type { EventRecord, TaskSummary } from '../generated/protocol';
+import { workspaceKey } from '../preview/mode';
+import { navigate, parseHash, paths } from './router';
+import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+
+export interface HumanNotifySnapshot {
+  taskId: string;
+  projectId?: string;
+  title?: string;
+  humanSubscribed: boolean;
+  humanUnread: boolean;
+  humanAckSeq?: number;
+  humanNotifySeq: number;
+  humanNotifyKind?: string;
+  humanNotifySummary?: string;
+}
+
+export interface NativeNotificationHandle {
+  onclick: ((ev: Event) => unknown) | null;
+  close?: () => void;
+}
+
+export interface HumanNotificationDeps {
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
+  storageKey?: string;
+  isDesktopEnabled: () => boolean;
+  getActiveTaskIds: () => readonly string[];
+  isDocumentHidden: () => boolean;
+  hasDocumentFocus: () => boolean;
+  showToast: (text: string, tone: 'info' | 'err', action: { label: string; onClick: () => void }) => void;
+  navigateToTask: (taskId: string) => void;
+  focusWindow: () => void;
+  createNativeNotification: (title: string, options: NotificationOptions) => NativeNotificationHandle | null;
+}
+
+const DEFAULT_STORAGE_KEY = 'orbit.humanNotifyMaxSeq.v1';
+const MAX_STORED_TASKS = 400;
+
+export function formatHumanNotifyBody(kind?: string, summary?: string): string {
+  const clean = (summary ?? '').replace(/\s+/g, ' ').trim();
+  switch (kind) {
+    case 'action_required':
+      return clean || '需要审批或确认';
+    case 'failed':
+      return clean || '本轮执行失败';
+    case 'completed':
+      return clean || '已完成本轮回复';
+    case 'reply':
+      return clean || '有新回复';
+    default:
+      return clean || '有新进展';
+  }
+}
+
+export function parseHumanNotifyEvent(ev: EventRecord): HumanNotifySnapshot | null {
+  if (ev.kind !== 'task.human_notify_updated') return null;
+  const p = ev.payload ?? {};
+  const taskId = typeof p.taskId === 'string' && p.taskId ? p.taskId : ev.taskId ?? '';
+  if (!taskId) return null;
+  const humanNotifySeq = typeof p.humanNotifySeq === 'number' && Number.isFinite(p.humanNotifySeq) ? p.humanNotifySeq : 0;
+  const humanAckSeq = typeof p.humanAckSeq === 'number' && Number.isFinite(p.humanAckSeq) ? p.humanAckSeq : undefined;
+  return {
+    taskId,
+    projectId: typeof p.projectId === 'string' ? p.projectId : ev.projectId,
+    title: typeof p.title === 'string' ? p.title : undefined,
+    humanSubscribed: Boolean(p.humanSubscribed),
+    humanUnread: Boolean(p.humanUnread),
+    humanAckSeq,
+    humanNotifySeq,
+    humanNotifyKind: typeof p.humanNotifyKind === 'string' ? p.humanNotifyKind : '',
+    humanNotifySummary: typeof p.humanNotifySummary === 'string' ? p.humanNotifySummary : '',
+  };
+}
+
+function readStoredMaxSeqs(
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined,
+  key: string,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!storage) return map;
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        map.set(k, Math.trunc(v));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return map;
+}
+
+function writeStoredMaxSeqs(
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined,
+  key: string,
+  map: Map<string, number>,
+) {
+  if (!storage) return;
+  try {
+    while (map.size > MAX_STORED_TASKS) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    const obj: Record<string, number> = {};
+    for (const [k, v] of map.entries()) obj[k] = v;
+    storage.setItem(key, JSON.stringify(obj));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function createHumanNotificationDispatcher(deps: HumanNotificationDeps) {
+  const storageKey = deps.storageKey ?? DEFAULT_STORAGE_KEY;
+  let hydrated = false;
+  let seeded = false;
+  let baselineHubSeq = 0;
+  let notifiedSeqByTask = new Map<string, number>();
+
+  const ensureHydrated = () => {
+    if (hydrated) return;
+    hydrated = true;
+    notifiedSeqByTask = readStoredMaxSeqs(deps.storage, storageKey);
+  };
+
+  const recordSeq = (taskId: string, seq: number) => {
+    if (!taskId || !Number.isFinite(seq) || seq <= 0) return;
+    ensureHydrated();
+    const prev = notifiedSeqByTask.get(taskId) ?? 0;
+    if (seq <= prev) return;
+    notifiedSeqByTask.delete(taskId);
+    notifiedSeqByTask.set(taskId, Math.trunc(seq));
+    writeStoredMaxSeqs(deps.storage, storageKey, notifiedSeqByTask);
+  };
+
+  const seedBaseline = (
+    snapshotSeq: number,
+    tasks?: ReadonlyArray<Pick<TaskSummary, 'taskId' | 'humanNotifySeq'>>,
+  ) => {
+    ensureHydrated();
+    seeded = true;
+    if (Number.isFinite(snapshotSeq) && snapshotSeq > baselineHubSeq) {
+      baselineHubSeq = Math.trunc(snapshotSeq);
+    }
+    if (tasks) {
+      for (const t of tasks) {
+        if (t.taskId && typeof t.humanNotifySeq === 'number' && t.humanNotifySeq > 0) {
+          recordSeq(t.taskId, t.humanNotifySeq);
+        }
+      }
+    }
+  };
+
+  const observe = (snap: HumanNotifySnapshot): { toasted: boolean; notified: boolean } => {
+    ensureHydrated();
+    if (!snap.taskId) return { toasted: false, notified: false };
+    const seq = Number.isFinite(snap.humanNotifySeq) ? Math.trunc(snap.humanNotifySeq) : 0;
+
+    // When a task is acknowledged or muted, record its current watermark silently so stale caches never alert later.
+    if (!snap.humanSubscribed || !snap.humanUnread || seq <= 0) {
+      if (seq > 0 && !snap.humanUnread) {
+        recordSeq(snap.taskId, seq);
+      }
+      return { toasted: false, notified: false };
+    }
+
+    // Never fire notifications for pre-bootstrap historical watermarks.
+    if (!seeded || seq <= baselineHubSeq) {
+      recordSeq(snap.taskId, seq);
+      return { toasted: false, notified: false };
+    }
+
+    const prevNotified = notifiedSeqByTask.get(snap.taskId) ?? 0;
+    if (seq <= prevNotified) {
+      return { toasted: false, notified: false };
+    }
+
+    recordSeq(snap.taskId, seq);
+
+    const activeIds = deps.getActiveTaskIds();
+    const isViewingTask = activeIds.includes(snap.taskId);
+    const hidden = deps.isDocumentHidden();
+    const focused = deps.hasDocumentFocus();
+    const title = snap.title?.trim() || snap.taskId;
+    const body = formatHumanNotifyBody(snap.humanNotifyKind, snap.humanNotifySummary);
+
+    let toasted = false;
+    let notified = false;
+
+    if (!isViewingTask && !hidden) {
+      deps.showToast(
+        `${title}：${body}`,
+        snap.humanNotifyKind === 'failed' ? 'err' : 'info',
+        {
+          label: '查看',
+          onClick: () => deps.navigateToTask(snap.taskId),
+        },
+      );
+      toasted = true;
+    }
+
+    if ((!isViewingTask || hidden || !focused) && deps.isDesktopEnabled()) {
+      const handle = deps.createNativeNotification(title, {
+        body,
+        tag: `orbit-task-${snap.taskId}`,
+      });
+      if (handle) {
+        handle.onclick = () => {
+          deps.focusWindow();
+          deps.navigateToTask(snap.taskId);
+          handle.close?.();
+        };
+        notified = true;
+      }
+    }
+
+    return { toasted, notified };
+  };
+
+  const observeTaskSnapshots = (
+    tasks: ReadonlyArray<
+      Pick<
+        TaskSummary,
+        'taskId' | 'projectId' | 'title' | 'humanSubscribed' | 'humanUnread' | 'humanNotifySeq' | 'humanNotifyKind' | 'humanNotifySummary'
+      >
+    >,
+  ) => {
+    for (const t of tasks) {
+      observe({
+        taskId: t.taskId,
+        projectId: t.projectId,
+        title: t.title,
+        humanSubscribed: Boolean(t.humanSubscribed),
+        humanUnread: Boolean(t.humanUnread),
+        humanNotifySeq: t.humanNotifySeq ?? 0,
+        humanNotifyKind: t.humanNotifyKind,
+        humanNotifySummary: t.humanNotifySummary,
+      });
+    }
+  };
+
+  const reset = () => {
+    hydrated = false;
+    seeded = false;
+    baselineHubSeq = 0;
+    notifiedSeqByTask = new Map<string, number>();
+  };
+
+  return {
+    seedBaseline,
+    observe,
+    observeTaskSnapshots,
+    markNotified: recordSeq,
+    reset,
+    getBaselineHubSeq: () => baselineHubSeq,
+    getNotifiedSeq: (taskId: string) => {
+      ensureHydrated();
+      return notifiedSeqByTask.get(taskId) ?? 0;
+    },
+  };
+}
+
+function browserSessionStorage(): Pick<Storage, 'getItem' | 'setItem'> | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export const humanNotifications = createHumanNotificationDispatcher({
+  get storage() {
+    return browserSessionStorage();
+  },
+  storageKey: workspaceKey(DEFAULT_STORAGE_KEY),
+  isDesktopEnabled: () => useWorkbenchStore.getState().desktopNotificationsEnabled,
+  getActiveTaskIds: () => {
+    if (typeof window === 'undefined') return [];
+    const route = parseHash(window.location.hash);
+    if (route.name !== 'session') return [];
+    return route.childId ? [route.taskId, route.childId] : [route.taskId];
+  },
+  isDocumentHidden: () => (typeof document !== 'undefined' ? document.hidden : false),
+  hasDocumentFocus: () =>
+    typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+  showToast: (text, tone, action) => toast(text, tone, action),
+  navigateToTask: (taskId) => navigate(paths.session(taskId)),
+  focusWindow: () => {
+    if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+      try {
+        window.focus();
+      } catch {
+        // ignore focus restriction
+      }
+    }
+  },
+  createNativeNotification: (title, options) => {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+      return null;
+    }
+    try {
+      return new Notification(title, options);
+    } catch {
+      return null;
+    }
+  },
+});

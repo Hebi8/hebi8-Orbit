@@ -320,6 +320,14 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 
 		att = createdAtt
 		events = append(events, evAtt)
+		if p.ActorKind == protocol.ActorHuman && projectID != protocol.PAProjectID && !p.TriggerKind.IsInternalRollover() {
+			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
+				return err
+			}
+			if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, evAtt.Seq); err != nil {
+				return err
+			}
+		}
 		if strings.TrimSpace(prompt) != "" && p.TriggerKind != protocol.TriggerRetry && !p.TriggerKind.IsInternalRollover() {
 			nextProv := p.InputProvenance
 			if !nextProv.IsValid() {

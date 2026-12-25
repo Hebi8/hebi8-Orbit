@@ -26,10 +26,14 @@ const taskSummarySelectSQL = `
 		       (SELECT COUNT(*) FROM board_members bm WHERE bm.task_id = t.task_id AND bm.state IN ('working', 'waiting'))
 		       + (SELECT COUNT(*) FROM tasks ct WHERE ct.parent_task_id = t.task_id AND ct.archived_at IS NULL AND ct.state NOT IN ('done', 'cancelled')
 		          AND NOT EXISTS (SELECT 1 FROM board_members bm2 WHERE bm2.task_id = t.task_id AND bm2.worker_task_id = ct.task_id)) AS worker_count,
-		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version), t.created_by, t.created_at, t.updated_at, t.archived_at
+		       t.version, t.ready_version, MIN(t.seen_ready_version, t.ready_version),
+		       COALESCE(h.human_subscribed, 0), COALESCE(h.human_ack_seq, 0), COALESCE(h.human_notify_seq, 0),
+		       COALESCE(h.human_notify_kind, ''), COALESCE(h.human_notify_summary, ''),
+		       t.created_by, t.created_at, t.updated_at, t.archived_at
 		FROM tasks t
 		LEFT JOIN attempts a ON a.attempt_id = t.active_attempt_id
 		LEFT JOIN deliveries d ON d.delivery_id = t.latest_delivery_id
+		LEFT JOIN human_participated_tasks h ON h.task_id = t.task_id AND h.active = 1
 `
 
 func archivedFilterSQL(filter string) string {
@@ -81,6 +85,9 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 	var parentID, rootID, settlePolicy, barrierGroup, afterID, delegatedByAtt, delegatedRole, tagsJSON, waitingReason, activeAttID, activeAttState, latestDlvID, latestHead sql.NullString
 	var archivedAt sql.NullInt64
 	var adapter, state, createdBy string
+	var humanSubInt int
+	var humanAckSeq, humanNotifySeq int64
+	var humanNotifyKind, humanNotifySummary string
 	if err := scanner.Scan(
 		&ts.TaskID, &ts.ProjectID, &parentID,
 		&rootID, &settlePolicy, &barrierGroup, &afterID,
@@ -91,10 +98,17 @@ func scanTaskSummary(scanner interface{ Scan(...any) error }) (protocol.TaskSumm
 		&activeAttID, &activeAttState, &latestDlvID, &latestHead,
 		&ts.OpenAnnotationCount, &ts.DeliveryCount,
 		&ts.QueuedInputCount, &ts.WorkerCount,
-		&ts.Version, &ts.ReadyVersion, &ts.SeenReadyVersion, &createdBy, &ts.CreatedAt, &ts.UpdatedAt, &archivedAt,
+		&ts.Version, &ts.ReadyVersion, &ts.SeenReadyVersion,
+		&humanSubInt, &humanAckSeq, &humanNotifySeq, &humanNotifyKind, &humanNotifySummary,
+		&createdBy, &ts.CreatedAt, &ts.UpdatedAt, &archivedAt,
 	); err != nil {
 		return ts, err
 	}
+	ts.HumanSubscribed = humanSubInt != 0
+	ts.HumanNotifySeq = humanNotifySeq
+	ts.HumanUnread = ts.HumanSubscribed && humanNotifySeq > humanAckSeq
+	ts.HumanNotifyKind = humanNotifyKind
+	ts.HumanNotifySummary = humanNotifySummary
 	ts.PreferredAdapter = protocol.Adapter(adapter)
 	ts.State = protocol.TaskState(state)
 	ts.CreatedBy = protocol.TaskCreatedBy(createdBy)

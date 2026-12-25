@@ -236,6 +236,38 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async archiveTask(id) { return archive(id, true); },
     async unarchiveTask(id) { return archive(id, false); },
+    async updateTaskSubscription(taskId, subscribed) {
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      tl.task.humanSubscribed = subscribed;
+      if (!subscribed) tl.task.humanUnread = false;
+      const notifySeq = tl.task.humanNotifySeq ?? 0;
+      return {
+        taskId,
+        humanSubscribed: subscribed,
+        humanUnread: false,
+        humanAckSeq: notifySeq,
+        humanNotifySeq: notifySeq,
+        humanNotifyKind: tl.task.humanNotifyKind,
+        humanNotifySummary: tl.task.humanNotifySummary,
+      };
+    },
+    async ackTaskHumanNotify(taskId, upToSeq) {
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      const notifySeq = tl.task.humanNotifySeq ?? 0;
+      const ackSeq = upToSeq && upToSeq > 0 ? Math.min(upToSeq, notifySeq) : notifySeq;
+      tl.task.humanUnread = Boolean(tl.task.humanSubscribed && notifySeq > ackSeq);
+      return {
+        taskId,
+        humanSubscribed: Boolean(tl.task.humanSubscribed),
+        humanUnread: Boolean(tl.task.humanUnread),
+        humanAckSeq: ackSeq,
+        humanNotifySeq: notifySeq,
+        humanNotifyKind: tl.task.humanNotifyKind,
+        humanNotifySummary: tl.task.humanNotifySummary,
+      };
+    },
     async deleteTask(taskId) {
       const { projectId } = timelines.get(taskId)!.task;
       timelines.delete(taskId);
