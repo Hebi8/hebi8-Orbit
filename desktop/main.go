@@ -237,6 +237,9 @@ func main() {
 		mainWin = w
 
 		page := w.Page()
+		page.SetPermissionHandler(func(req mygo.PermissionRequest) bool {
+			return allowDesktopPagePermission(req, gateway.Origin())
+		})
 		notifyDownload := func(d *mygo.Download) {
 			script := desktopDownloadScript(d)
 			mygo.RunOnMain(func() {

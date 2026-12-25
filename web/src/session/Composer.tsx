@@ -60,6 +60,7 @@ import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
 import { shouldHideRolloverCommand } from './rolloverHelpers';
+import { VoiceInputButton } from './VoiceInputButton';
 
 export type ComposerIndicatorMode = 'context' | 'quota';
 
@@ -590,6 +591,7 @@ interface ComposerViewProps {
   inDrawer?: boolean;
   compact?: boolean;
   editing?: boolean;
+  editingScopeKey?: string;
   topSlot?: ReactNode;
   banners?: ReactNode;
   attachRow?: ReactNode;
@@ -646,6 +648,7 @@ function ComposerView({
   inDrawer = false,
   compact = false,
   editing = false,
+  editingScopeKey,
   topSlot,
   banners,
   attachRow,
@@ -885,6 +888,13 @@ function ComposerView({
               machineId={machineId}
             />
           )}
+          <VoiceInputButton
+            key={`${currentTaskId ?? 'standalone'}:${editingScopeKey ?? (workerLabel ? `w:${workerLabel}` : 'draft')}`}
+            value={value}
+            onChange={onChange}
+            textareaRef={textareaRef}
+            disabled={controlsDisabled}
+          />
           <span className="cfoot-send-slot">{actionSlot}</span>
         </div>
       </div>
@@ -1532,6 +1542,7 @@ function SessionComposer({
       compact={compact}
       controlsDisabled={waitingForTimeline}
       editing={!!editing}
+      editingScopeKey={editing ? `edit:${editing.inputId}` : undefined}
       topSlot={topSlot?.(editing ? undefined : appendDraft)}
       banners={
         <>

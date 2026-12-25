@@ -103,6 +103,11 @@ if [[ ! -f "assets/icons/AppIcon.icns" ]]; then
   echo "ERROR: assets/icons/AppIcon.icns missing; aborting packaging" >&2
   exit 1
 fi
+ENTITLEMENTS_PLIST="$(pwd)/scripts/macos-entitlements.plist"
+if [[ ! -f "$ENTITLEMENTS_PLIST" ]]; then
+  echo "ERROR: scripts/macos-entitlements.plist missing; aborting packaging" >&2
+  exit 1
+fi
 
 echo "==> Building pure-Go desktop client + bundled runtime (darwin/arm64, version=${VERSION})"
 (
@@ -148,6 +153,10 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>hebi8/orbit uses the microphone to dictate text into the composer.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>hebi8/orbit uses Apple speech recognition to transcribe voice dictation into the composer.</string>
 </dict>
 </plist>
 EOF
@@ -179,7 +188,7 @@ run_with_signing_keychain() {
   local mode="$1"
   shift
   H8O_KC="$KEYCHAIN" H8O_KC_PASS="$KC_PASS" H8O_CERT_P12="${TMP_SECRETS}/cert.p12" \
-  H8O_CERT_PASS="${APPLE_CERTIFICATE_PASSWORD:-}" H8O_MODE="$mode" \
+  H8O_CERT_PASS="${APPLE_CERTIFICATE_PASSWORD:-}" H8O_MODE="$mode" TMP_SECRETS="$TMP_SECRETS" \
   /usr/bin/lockf -t 120 "$KEYCHAIN_LOCK_FILE" /bin/bash -c '
     set -euo pipefail
     raw_kcs="$(security list-keychains -d user)"
@@ -221,7 +230,7 @@ run_with_signing_keychain() {
 }
 
 sign_app_bundle_inner() {
-  local app_dir="$1" kc="$2" ident="${3:-}"
+  local app_dir="$1" kc="$2" ident="${3:-}" entitlements="${4:-}"
   if [[ -z "$ident" ]]; then
     ident="$(security find-identity -v -p codesigning "$kc" \
       | grep '"Developer ID Application: ' | head -n 1 | awk '{print $2}' || true)"
@@ -235,11 +244,11 @@ sign_app_bundle_inner() {
     "${app_dir}/Contents/Resources/bin/h8o-hub" \
     "${app_dir}/Contents/Resources/bin/h8o-runner" \
     "${app_dir}/Contents/Resources/bin/h8o" \
-    "${app_dir}/Contents/Resources/bin/h8o-busd" \
-    "${app_dir}/Contents/MacOS/h8o-client"; do
+    "${app_dir}/Contents/Resources/bin/h8o-busd"; do
     codesign --force --options runtime --timestamp --keychain "$kc" --sign "$ident" "$bin"
   done
-  codesign --force --options runtime --timestamp --keychain "$kc" --sign "$ident" "$app_dir"
+  codesign --force --options runtime --timestamp --entitlements "$entitlements" --keychain "$kc" --sign "$ident" "${app_dir}/Contents/MacOS/h8o-client"
+  codesign --force --options runtime --timestamp --entitlements "$entitlements" --keychain "$kc" --sign "$ident" "$app_dir"
   codesign --verify --deep --strict "$app_dir"
 }
 
@@ -257,11 +266,19 @@ if [[ -n "${APPLE_CERTIFICATE_P12:-}" ]]; then
     umask 077
     printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "${TMP_SECRETS}/cert.p12"
   )
-  run_with_signing_keychain init_and_sign_app sign_app_bundle_inner "$APP_DIR" "$KEYCHAIN" "${APPLE_SIGNING_IDENTITY:-}"
+  run_with_signing_keychain init_and_sign_app sign_app_bundle_inner "$APP_DIR" "$KEYCHAIN" "${APPLE_SIGNING_IDENTITY:-}" "$ENTITLEMENTS_PLIST"
   SIGN_IDENTITY="$(cat "${TMP_SECRETS}/identity.txt")"
 else
   echo "==> Ad-hoc signing hebi8-Orbit.app (no Developer ID secrets configured)"
-  codesign --force --deep --sign - "$APP_DIR"
+  for bin in \
+    "${APP_DIR}/Contents/Resources/bin/h8o-hub" \
+    "${APP_DIR}/Contents/Resources/bin/h8o-runner" \
+    "${APP_DIR}/Contents/Resources/bin/h8o" \
+    "${APP_DIR}/Contents/Resources/bin/h8o-busd"; do
+    codesign --force --sign - "$bin"
+  done
+  codesign --force --entitlements "$ENTITLEMENTS_PLIST" --sign - "${APP_DIR}/Contents/MacOS/h8o-client"
+  codesign --force --entitlements "$ENTITLEMENTS_PLIST" --sign - "$APP_DIR"
 fi
 
 ZIP_PATH="${OUT_DIR}/h8o-client-${VERSION}-darwin-arm64.zip"

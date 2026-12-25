@@ -5,9 +5,24 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/egoist/mygo"
 )
+
+// allowDesktopPagePermission grants WebView capture strictly to microphone-only
+// requests originating from the active loopback workbench gateway origin.
+func allowDesktopPagePermission(req mygo.PermissionRequest, allowedOrigin string) bool {
+	if strings.TrimSpace(allowedOrigin) == "" || !sameOriginStrings(req.Origin, allowedOrigin) || len(req.Permissions) == 0 {
+		return false
+	}
+	for _, perm := range req.Permissions {
+		if perm != mygo.PermissionMicrophone {
+			return false
+		}
+	}
+	return true
+}
 
 func desktopDownloadScript(d *mygo.Download) string {
 	phase, message := "done", ""

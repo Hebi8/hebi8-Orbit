@@ -215,3 +215,31 @@ func TestCheckUpdatesMenu(t *testing.T) {
 		t.Fatalf("missing setup route: %s", got)
 	}
 }
+
+func TestAllowDesktopPagePermission(t *testing.T) {
+	const gw = "http://127.0.0.1:54321"
+	cases := []struct {
+		name    string
+		origin  string
+		allowed string
+		perms   []mygo.Permission
+		want    bool
+	}{
+		{"same origin mic", gw, gw, []mygo.Permission{mygo.PermissionMicrophone}, true},
+		{"normalized same origin mic", "HTTP://127.0.0.1:54321/", gw, []mygo.Permission{mygo.PermissionMicrophone}, true},
+		{"camera denied", gw, gw, []mygo.Permission{mygo.PermissionCamera}, false},
+		{"camera plus mic denied", gw, gw, []mygo.Permission{mygo.PermissionCamera, mygo.PermissionMicrophone}, false},
+		{"empty perms denied", gw, gw, nil, false},
+		{"different port denied", "http://127.0.0.1:4310", gw, []mygo.Permission{mygo.PermissionMicrophone}, false},
+		{"external origin denied", "https://untrusted.example.com", gw, []mygo.Permission{mygo.PermissionMicrophone}, false},
+		{"empty allowed origin denied", gw, "", []mygo.Permission{mygo.PermissionMicrophone}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := allowDesktopPagePermission(mygo.PermissionRequest{Origin: tc.origin, Permissions: tc.perms}, tc.allowed)
+			if got != tc.want {
+				t.Fatalf("allowDesktopPagePermission(%q, %v, allowed=%q) = %v, want %v", tc.origin, tc.perms, tc.allowed, got, tc.want)
+			}
+		})
+	}
+}
