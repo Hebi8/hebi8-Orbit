@@ -113,12 +113,14 @@ type delegateTokenEntry struct {
 type pendingApprovalHandle struct {
 	approvalID    string
 	attemptID     string
+	kind          protocol.ApprovalKind
 	payloadSHA256 string
 	options       []protocol.ApprovalOption
 	ch            chan protocol.ApprovalDecisionPayload
 	resolvedCh    chan protocol.ApprovalState
 	writeMeta     PermissionWriteMeta
 	hasWriteMeta  bool
+	elicitSchema  *acp.ElicitationSchema
 }
 
 type attemptContext struct {

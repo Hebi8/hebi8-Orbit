@@ -842,32 +842,39 @@ type ApprovalOption struct {
 	Kind  string `json:"kind"`
 }
 
+// ElicitationDecision carries a structured human response to an ACP elicitation/create request.
+type ElicitationDecision struct {
+	Action  ElicitationAction `json:"action"`
+	Content map[string]any    `json:"content,omitempty"`
+}
+
 // ApprovalView represents an approval record in the strict delivery/crash-window state machine.
 type ApprovalView struct {
-	ApprovalID        string              `json:"approvalId"`
-	ProjectID         string              `json:"projectId"`
-	TaskID            string              `json:"taskId"`
-	AttemptID         string              `json:"attemptId"`
-	Kind              ApprovalKind        `json:"kind"`
-	ActionName        string              `json:"actionName"`
-	TargetEnv         string              `json:"targetEnv"`
-	InputSHA          string              `json:"inputSha"`
-	Payload           map[string]any      `json:"payload"`
-	PayloadSHA256     string              `json:"payloadSha256"`
-	ACPRPCID          string              `json:"acpRpcId,omitempty"`
-	RunnerInstanceID  string              `json:"runnerInstanceId,omitempty"`
-	Options           []ApprovalOption    `json:"options"`
-	RequestedBy       ApprovalRequestedBy `json:"requestedBy"`
-	State             ApprovalState       `json:"state"`
-	DeliveryAttempted bool                `json:"deliveryAttempted,omitempty"`
-	DecisionID        string              `json:"decisionId,omitempty"`
-	SelectedOptionID  string              `json:"selectedOptionId,omitempty"`
-	DecidedBy         *ApprovalDecidedBy  `json:"decidedBy,omitempty"`
-	DecisionNote      string              `json:"decisionNote,omitempty"`
-	ExpiresAt         int64               `json:"expiresAt"`
-	CreatedAt         int64               `json:"createdAt"`
-	DecidedAt         *int64              `json:"decidedAt,omitempty"`
-	ConsumedAt        *int64              `json:"consumedAt,omitempty"`
+	ApprovalID        string               `json:"approvalId"`
+	ProjectID         string               `json:"projectId"`
+	TaskID            string               `json:"taskId"`
+	AttemptID         string               `json:"attemptId"`
+	Kind              ApprovalKind         `json:"kind"`
+	ActionName        string               `json:"actionName"`
+	TargetEnv         string               `json:"targetEnv"`
+	InputSHA          string               `json:"inputSha"`
+	Payload           map[string]any       `json:"payload"`
+	PayloadSHA256     string               `json:"payloadSha256"`
+	ACPRPCID          string               `json:"acpRpcId,omitempty"`
+	RunnerInstanceID  string               `json:"runnerInstanceId,omitempty"`
+	Options           []ApprovalOption     `json:"options"`
+	RequestedBy       ApprovalRequestedBy  `json:"requestedBy"`
+	State             ApprovalState        `json:"state"`
+	DeliveryAttempted bool                 `json:"deliveryAttempted,omitempty"`
+	DecisionID        string               `json:"decisionId,omitempty"`
+	SelectedOptionID  string               `json:"selectedOptionId,omitempty"`
+	DecidedBy         *ApprovalDecidedBy   `json:"decidedBy,omitempty"`
+	DecisionNote      string               `json:"decisionNote,omitempty"`
+	Elicitation       *ElicitationDecision `json:"elicitation,omitempty"`
+	ExpiresAt         int64                `json:"expiresAt"`
+	CreatedAt         int64                `json:"createdAt"`
+	DecidedAt         *int64               `json:"decidedAt,omitempty"`
+	ConsumedAt        *int64               `json:"consumedAt,omitempty"`
 }
 
 // PAFocusPointer references a pinned project, task, or delivery tracked by the global PA.
@@ -1182,10 +1189,11 @@ type PostBoardMessageRequest struct {
 
 // DecideApprovalRequest submits a human decision against a pending approval.
 type DecideApprovalRequest struct {
-	OptionID              string `json:"optionId"`
-	ExpectedAttemptID     string `json:"expectedAttemptId"`
-	ExpectedPayloadSHA256 string `json:"expectedPayloadSha256"`
-	Note                  string `json:"note,omitempty"`
+	OptionID              string               `json:"optionId"`
+	ExpectedAttemptID     string               `json:"expectedAttemptId"`
+	ExpectedPayloadSHA256 string               `json:"expectedPayloadSha256"`
+	Note                  string               `json:"note,omitempty"`
+	Elicitation           *ElicitationDecision `json:"elicitation,omitempty"`
 }
 
 // DecideApprovalResponse returns the updated approval and whether delivery to runner started.

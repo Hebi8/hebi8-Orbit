@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import type { ApprovalView } from '../generated/protocol';
+import type { ApprovalView, ElicitationDecision } from '../generated/protocol';
 import { api, errMsg } from '../lib/api';
 import {
   applyAuthoritativeApproval,
@@ -19,11 +19,12 @@ function isAllowKind(kind: string, label: string): boolean {
 export function useDecideApproval() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { approval: ApprovalView; optionId: string }) =>
+    mutationFn: (v: { approval: ApprovalView; optionId: string; elicitation?: ElicitationDecision }) =>
       api.decideApproval(v.approval.approvalId, {
         optionId: v.optionId,
         expectedAttemptId: v.approval.attemptId,
         expectedPayloadSha256: v.approval.payloadSha256,
+        elicitation: v.elicitation,
       }),
     onMutate: (v) => prepareApprovalSubmit(qc, v.approval),
     onSuccess: (res, v) => {

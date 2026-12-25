@@ -484,6 +484,7 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 					OptionID:      f.OptionID,
 					DecidedBy:     f.DecidedBy,
 					Expired:       f.Expired,
+					Elicitation:   f.Elicitation,
 				})
 			}
 		case protocol.RunnerMsgBoardMessage:

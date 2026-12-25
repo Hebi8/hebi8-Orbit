@@ -100,6 +100,7 @@ function BoardMessageMd({
 
   return (
     <MdLinkProvider
+      taskId={parentTaskId}
       machineId={senderCtx.machineId}
       worktreePath={senderCtx.worktreePath}
       machines={machines}

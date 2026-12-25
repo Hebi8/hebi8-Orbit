@@ -504,11 +504,17 @@ export function applyApprovalEvent(qc: QueryClient, ev: EventRecord): void {
   const option = strField(ev.payload, 'selectedOptionId');
   const existing = findCachedApproval(qc, ev.taskId, approvalId);
   if (!existing) return;
+  const rawElicitation = ev.payload.elicitation;
+  const elicitation =
+    rawElicitation && typeof rawElicitation === 'object' && !Array.isArray(rawElicitation)
+      ? (rawElicitation as typeof existing.elicitation)
+      : undefined;
   applyAuthoritativeApproval(qc, {
     ...existing,
     taskId: existing.taskId || ev.taskId,
     state,
     selectedOptionId: option || existing.selectedOptionId,
+    elicitation: elicitation ?? existing.elicitation,
   });
 }
 

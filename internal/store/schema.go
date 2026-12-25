@@ -262,6 +262,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   selected_option_id  TEXT,
   decided_by          TEXT CHECK (decided_by IN (%s)),
   decision_note       TEXT,
+  decision_payload_json TEXT,
   expires_at          INTEGER NOT NULL,
   created_at          INTEGER NOT NULL,
   decided_at          INTEGER,

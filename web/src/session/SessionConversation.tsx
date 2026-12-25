@@ -12,14 +12,17 @@ import type {
   TaskSummary,
   TaskTimelineResponse,
 } from '../generated/protocol';
+import { ElicitationCard } from '../components/ElicitationCard';
 import { GoalTrailPanel } from '../components/GoalTrailPanel';
 import { MdLinkProvider } from '../components/Md';
+import { isApprovalTerminal } from '../lib/approvalCache';
 import { resolveActiveGenerationContextUsage } from '../lib/contextUsage';
 import { aggregateReactions } from '../lib/segments';
 import { getAttemptRawSyncController, hydrateAttemptRawUntilEvent, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
+import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -399,9 +402,14 @@ export function SessionConversation({
       activeDutyMachineId: boot?.setup?.activeDutyMachineId,
     });
     const effectiveMachineId = (worker && drilledMember?.machineId) || resolved.machineId;
+    const workerMachineDiffers = Boolean(worker && drilledMember?.machineId && drilledMember.machineId !== resolved.machineId);
+    const projectRoots = workerMachineDiffers ? [] : collectProjectMachineRoots(project, effectiveMachineId);
+    const worktreePath = workerMachineDiffers ? undefined : resolved.worktreePath;
     return {
       machineId: effectiveMachineId,
-      worktreePath: worker && drilledMember?.machineId && drilledMember.machineId !== resolved.machineId ? undefined : resolved.worktreePath,
+      worktreePath,
+      workspaceRoot: worktreePath || projectRoots[0] || undefined,
+      projectRoots,
       ideScheme: resolved.ideScheme,
     };
   }, [
@@ -421,6 +429,13 @@ export function SessionConversation({
   );
   const needsVerifyAttemptId = !task.activeAttemptId && lastAttempt?.state === 'needs_verification' ? lastAttempt.attemptId : undefined;
   const pendingInputs = [...tl.pendingInputs].sort((a, b) => a.position - b.position || a.createdAt - b.createdAt);
+  const activeElicitations = useMemo(
+    () =>
+      tl.approvals
+        .filter((a) => a.kind === 'acp_elicitation' && !isApprovalTerminal(a.state))
+        .sort((a, b) => a.createdAt - b.createdAt),
+    [tl.approvals],
+  );
   const openAnnotations = useMemo(() => tl.annotations.filter((a) => a.status === 'open'), [tl.annotations]);
   const inboxByTask = useMemo(() => indexInboxByTask(boot?.openInboxItems ?? []), [boot?.openInboxItems]);
 
@@ -692,8 +707,12 @@ export function SessionConversation({
 
   return (
     <MdLinkProvider
+      taskId={taskId}
+      attemptId={lastAttempt?.attemptId}
       machineId={sessionFileCtx.machineId}
       worktreePath={sessionFileCtx.worktreePath}
+      workspaceRoot={sessionFileCtx.workspaceRoot}
+      projectRoots={sessionFileCtx.projectRoots}
       machines={boot?.machines}
       ideScheme={sessionFileCtx.ideScheme}
       recommendedSshHost={recommendedSshHost}
@@ -816,6 +835,13 @@ export function SessionConversation({
           </>
         )}
       </div>
+      {!displayOnly && !task.archivedAt && !worker && activeElicitations.length > 0 && (
+        <div className="elicit-dock">
+          {activeElicitations.map((ap) => (
+            <ElicitationCard key={ap.approvalId} approval={ap} />
+          ))}
+        </div>
+      )}
       {task.archivedAt ? (
         <div className="arch-readonly-bar" role="status" aria-label="已归档会话只读提示">
           <span className="arch-readonly-msg">该会话已归档，恢复后可继续对话</span>

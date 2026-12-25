@@ -42,7 +42,8 @@ import {
   taskTitle,
   type SessionMark,
 } from '../lib/format';
-import { buildIDEJump, launchIDE, resolveEffectiveLocalMachineId } from '../lib/ide';
+import { buildIDEJump, ideLabel, resolveEffectiveLocalMachineId } from '../lib/ide';
+import { openInIDE } from '../lib/ideLaunch';
 import { useImeGuard } from '../lib/ime';
 import { navigate, paths, type ProjectTab } from '../lib/router';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -1039,8 +1040,8 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
                         <button
                           type="button"
                           className="ib no-mobile"
-                          title={`在 Cursor 打开 · ${ide.targetLabel}`}
-                          onClick={() => launchIDE(ide.uri)}
+                          title={`在 ${ideLabel(ide.scheme)} 工作区打开 · ${ide.targetLabel}`}
+                          onClick={() => openInIDE(ide)}
                         >
                           <ArrowUpRight size={13} strokeWidth={1.6} />
                         </button>

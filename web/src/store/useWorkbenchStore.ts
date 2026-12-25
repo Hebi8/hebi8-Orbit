@@ -27,6 +27,20 @@ export interface ReviewState {
   artifactId?: string;
 }
 
+export interface FilePreviewState {
+  path: string;
+  line?: number;
+  endLine?: number;
+  column?: number;
+  taskId?: string;
+  attemptId?: string;
+  machineId?: string;
+  workspaceRoot?: string;
+  projectRoots?: string[];
+  ideScheme?: IDEScheme;
+  recommendedSshHost?: string;
+}
+
 export interface ToastAction {
   label: string;
   onClick: () => void;
@@ -122,6 +136,7 @@ interface WorkbenchState {
   cmdkOpen: boolean;
   machinesOpen: boolean;
   review: ReviewState | null;
+  filePreview: FilePreviewState | null;
   reviewRatios: Record<ReviewTab, number>;
   reviewSessionHidden: boolean;
   wsStatus: WSConnectionStatus;
@@ -157,6 +172,8 @@ interface WorkbenchState {
   setMachinesOpen: (open: boolean) => void;
   openReview: (tab: ReviewTab, taskId: string, deliveryId: string, artifactId?: string) => void;
   closeReview: () => void;
+  openFilePreview: (preview: FilePreviewState) => void;
+  closeFilePreview: () => void;
   setReviewTab: (tab: ReviewTab, artifactId?: string) => void;
   setReviewDelivery: (deliveryId: string, artifactId?: string) => void;
   setReviewRatio: (tab: ReviewTab, ratio: number) => void;
@@ -229,6 +246,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   cmdkOpen: false,
   machinesOpen: false,
   review: null,
+  filePreview: null,
   reviewRatios: {
     code: readRatio('orbit.reviewRatio.code', 72),
     art: readRatio('orbit.reviewRatio.art', 60),
@@ -292,6 +310,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       machinesOpen: false,
     }),
   closeReview: () => set({ review: null, reviewSessionHidden: false }),
+  openFilePreview: (filePreview) => set({ filePreview, cmdkOpen: false, machinesOpen: false }),
+  closeFilePreview: () => set({ filePreview: null }),
   setReviewTab: (tab, artifactId) =>
     set((s) => (s.review ? { review: { ...s.review, tab, artifactId } } : s)),
   setReviewDelivery: (deliveryId, artifactId) =>

@@ -684,6 +684,16 @@ func startSetupServer(
 	mux.HandleFunc("POST /api/local-downloads/reveal", reveal)
 	mux.HandleFunc("OPTIONS /api/local-downloads/reveal", reveal)
 
+	ideOpen := newLocalIDEOpenHandler(getHubURL, setupOrigin, bridge.workbenchOrigin, func(ctx context.Context, req OpenIDERequest) (OpenIDEResponse, error) {
+		return openIDEWithLookup(ctx, req, findIDECLI, openExternal)
+	})
+	mux.HandleFunc("POST /api/local-ide/open", ideOpen)
+	mux.HandleFunc("OPTIONS /api/local-ide/open", ideOpen)
+
+	revealPath := newLocalRevealPathHandler(getHubURL, setupOrigin, bridge.workbenchOrigin, mygo.Shell.ShowItemInFolder)
+	mux.HandleFunc("POST /api/local-fs/reveal", revealPath)
+	mux.HandleFunc("OPTIONS /api/local-fs/reveal", revealPath)
+
 	statusFn := bridge.localCoreStatus
 	localUpdateHandler := newLocalUpdateHandler(getHubURL, setupOrigin, bridge.updater)
 	mux.HandleFunc("GET /api/local-update/status", localUpdateHandler)
@@ -899,12 +909,26 @@ func checkDesktopHelperOrigin(
 	methods string,
 	requireOrbitRequestHeader bool,
 ) bool {
+	return checkDesktopHelperOriginWithWorkbench(w, r, getHubURL, setupOrigin, "", methods, requireOrbitRequestHeader)
+}
+
+func checkDesktopHelperOriginWithWorkbench(
+	w http.ResponseWriter,
+	r *http.Request,
+	getHubURL func() string,
+	setupOrigin string,
+	workbenchOrigin string,
+	methods string,
+	requireOrbitRequestHeader bool,
+) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	hubURL := ""
 	if getHubURL != nil {
 		hubURL = strings.TrimSpace(getHubURL())
 	}
-	allowed := origin != "" && ((hubURL != "" && sameOriginStrings(origin, hubURL)) || (setupOrigin != "" && sameOriginStrings(origin, setupOrigin)))
+	allowed := origin != "" && ((hubURL != "" && sameOriginStrings(origin, hubURL)) ||
+		(setupOrigin != "" && sameOriginStrings(origin, setupOrigin)) ||
+		(workbenchOrigin != "" && sameOriginStrings(origin, workbenchOrigin)))
 	if !allowed {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)

@@ -675,11 +675,128 @@ func (s *Server) handleDismissProjectSuggestion(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{"dismissed": true})
 }
 
+func detectFilePreviewContentType(name string, data []byte) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".md", ".mdx", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".bmp":
+		return "image/bmp"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".yaml", ".yml", ".toml", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+		".go", ".py", ".rs", ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".h", ".hpp",
+		".css", ".scss", ".sh", ".zsh", ".bash", ".sql", ".proto", ".graphql",
+		".txt", ".log", ".csv", ".diff", ".patch", ".env":
+		return "text/plain; charset=utf-8"
+	}
+	return http.DetectContentType(data)
+}
+
+func pathCleanPOSIX(p string) string {
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "~/") {
+		rest := filepath.ToSlash(filepath.Clean("/" + strings.TrimPrefix(p, "~/")))
+		if rest == "/" {
+			return "~"
+		}
+		return "~" + rest
+	}
+	return filepath.ToSlash(filepath.Clean(p))
+}
+
+func splitAbsFileIntoRootAndRel(rawPath string, candidateRoots []string) (rootDir, relPath string, ok bool) {
+	cleaned := strings.TrimSpace(rawPath)
+	if cleaned == "" || strings.ContainsAny(cleaned, "\x00\r\n") || (!strings.HasPrefix(cleaned, "~/") && !strings.HasPrefix(cleaned, "/")) {
+		return "", "", false
+	}
+	normPath := pathCleanPOSIX(cleaned)
+	if normPath == "/" || normPath == "~" {
+		return "", "", false
+	}
+	bestRoot, bestRel := "", ""
+	for _, cand := range candidateRoots {
+		c := pathCleanPOSIX(strings.TrimSpace(cand))
+		if c == "" || c == "/" || c == "~" {
+			continue
+		}
+		if strings.HasPrefix(normPath, c+"/") && len(c) > len(bestRoot) {
+			if rel := strings.TrimPrefix(normPath, c+"/"); rel != "" && !strings.HasPrefix(rel, "/") {
+				bestRoot, bestRel = c, rel
+			}
+		}
+	}
+	if bestRoot != "" {
+		return bestRoot, bestRel, true
+	}
+	idx := strings.LastIndexByte(normPath, '/')
+	if idx < 0 || idx == len(normPath)-1 {
+		return "", "", false
+	}
+	dir := normPath[:idx]
+	if dir == "" {
+		dir = "/"
+	}
+	base := normPath[idx+1:]
+	if base == "" || base == "." || base == ".." {
+		return "", "", false
+	}
+	return dir, base, true
+}
+
+func writeFilePreviewResponse(w http.ResponseWriter, name string, data []byte, inline bool) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if inline {
+		w.Header().Set("Content-Type", detectFilePreviewContentType(name, data))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", name))
+	} else {
+		w.Header().Set("Content-Type", http.DetectContentType(data))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleReadMachineFile(w http.ResponseWriter, r *http.Request) {
+	machineID := chi.URLParam(r, "machineId")
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "path query parameter is required")
+		return
+	}
+	rootDir, relPath, ok := splitAbsFileIntoRootAndRel(rawPath, nil)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "absolute or home-relative path is required")
+		return
+	}
+	data, name, status, code, err := s.readMachineFolderFile(r.Context(), machineID, rootDir, relPath)
+	if err != nil {
+		writeAPIError(w, status, code, err.Error())
+		return
+	}
+	writeFilePreviewResponse(w, name, data, r.URL.Query().Get("inline") == "1")
+}
+
 func (s *Server) handleDownloadTaskFolderFile(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
-	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	attemptID := strings.TrimSpace(r.URL.Query().Get("attemptId"))
-	if relPath == "" {
+	requestedMachineID := strings.TrimSpace(r.URL.Query().Get("machineId"))
+	inline := r.URL.Query().Get("inline") == "1"
+	if rawPath == "" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "path query parameter is required")
 		return
 	}
@@ -693,32 +810,129 @@ func (s *Server) handleDownloadTaskFolderFile(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var target *protocol.AttemptView
+	var target, fallbackWorktree *protocol.AttemptView
 	for i := len(tl.Attempts) - 1; i >= 0; i-- {
 		a := tl.Attempts[i]
 		if attemptID != "" && a.AttemptID == attemptID {
 			target = &a
 			break
 		}
-		if attemptID == "" && a.WorktreePath != "" && (a.FolderChanges != nil || a.Isolation == protocol.IsolationInPlace) {
-			target = &a
-			break
+		if attemptID == "" && a.WorktreePath != "" && (requestedMachineID == "" || a.MachineID == requestedMachineID) {
+			if a.FolderChanges != nil || a.Isolation == protocol.IsolationInPlace {
+				target = &a
+				break
+			}
+			if fallbackWorktree == nil {
+				cp := a
+				fallbackWorktree = &cp
+			}
 		}
 	}
-	if target == nil || target.WorktreePath == "" {
-		writeAPIError(w, http.StatusNotFound, "ERR_FOLDER_ATTEMPT_NOT_FOUND", "no plain-folder execution directory found for task")
-		return
+	if target == nil {
+		target = fallbackWorktree
 	}
 
-	data, name, status, code, err := s.readMachineFolderFile(r.Context(), target.MachineID, target.WorktreePath, relPath)
+	var proj *protocol.ProjectView
+	if p, pErr := s.store.GetProject(r.Context(), tl.Task.ProjectID); pErr == nil {
+		proj = &p
+	}
+
+	targetMachineID := requestedMachineID
+	if targetMachineID == "" && target != nil {
+		targetMachineID = target.MachineID
+	}
+	if targetMachineID == "" && proj != nil {
+		for _, part := range proj.Parts {
+			for _, loc := range part.Locations {
+				if loc.IsDefault && loc.MachineID != "" {
+					targetMachineID = loc.MachineID
+					break
+				}
+			}
+			if targetMachineID != "" {
+				break
+			}
+		}
+		if targetMachineID == "" {
+			if anc, ok := proj.Anchors[tl.Task.RequiredCapability]; ok && anc.Machine != "" {
+				targetMachineID = anc.Machine
+			} else if anc, ok := proj.Anchors[proj.DefaultCapability]; ok && anc.Machine != "" {
+				targetMachineID = anc.Machine
+			}
+		}
+	}
+
+	var candidateRoots []string
+	addRoot := func(dir string) {
+		if strings.TrimSpace(dir) != "" {
+			candidateRoots = append(candidateRoots, dir)
+		}
+	}
+	if target != nil && (targetMachineID == "" || target.MachineID == targetMachineID) {
+		addRoot(target.WorktreePath)
+	}
+	for i := len(tl.Attempts) - 1; i >= 0; i-- {
+		if targetMachineID == "" || tl.Attempts[i].MachineID == targetMachineID {
+			addRoot(tl.Attempts[i].WorktreePath)
+		}
+	}
+	for i := len(tl.Deliveries) - 1; i >= 0; i-- {
+		if targetMachineID == "" || tl.Deliveries[i].SourceMachineID == targetMachineID {
+			addRoot(tl.Deliveries[i].Manifest.WorktreePath)
+		}
+	}
+	if proj != nil {
+		for _, part := range proj.Parts {
+			for _, loc := range part.Locations {
+				if targetMachineID == "" || loc.MachineID == targetMachineID {
+					addRoot(loc.AbsPath)
+				}
+			}
+		}
+		for _, anc := range proj.Anchors {
+			if targetMachineID == "" || anc.Machine == targetMachineID {
+				addRoot(anc.RepoPath)
+			}
+		}
+	}
+
+	var rootDir, relPath string
+	if strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "~/") {
+		if targetMachineID == "" {
+			writeAPIError(w, http.StatusNotFound, "ERR_FOLDER_ATTEMPT_NOT_FOUND", "no machine context found for task")
+			return
+		}
+		var ok bool
+		rootDir, relPath, ok = splitAbsFileIntoRootAndRel(rawPath, candidateRoots)
+		if !ok {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "invalid file path")
+			return
+		}
+	} else {
+		if attemptID != "" && target != nil && requestedMachineID != "" && target.MachineID != "" && target.MachineID != requestedMachineID {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "attempt does not belong to requested machine")
+			return
+		}
+		if target != nil && target.WorktreePath != "" && (targetMachineID == "" || target.MachineID == targetMachineID) {
+			rootDir = target.WorktreePath
+			if targetMachineID == "" {
+				targetMachineID = target.MachineID
+			}
+		} else if len(candidateRoots) > 0 && targetMachineID != "" {
+			rootDir = candidateRoots[0]
+		} else {
+			writeAPIError(w, http.StatusNotFound, "ERR_FOLDER_ATTEMPT_NOT_FOUND", "no execution directory found for task")
+			return
+		}
+		relPath = rawPath
+	}
+
+	data, name, status, code, err := s.readMachineFolderFile(r.Context(), targetMachineID, rootDir, relPath)
 	if err != nil {
 		writeAPIError(w, status, code, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", http.DetectContentType(data))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	writeFilePreviewResponse(w, name, data, inline)
 }
 
 func (s *Server) handlePromoteFolderChanges(w http.ResponseWriter, r *http.Request) {

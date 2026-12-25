@@ -381,7 +381,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		if startCtx == nil {
 			startCtx = ctx
 		}
-		if sErr := scopedDrv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); sErr != nil {
+		if sErr := r.startAcpDriver(startCtx, scopedDrv); sErr != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = scopedDrv.Close(cctx)
 			cancel()

@@ -1,3 +1,5 @@
+import { classifyFilePreviewKind } from './fileLinks.ts';
+
 export type MdHrefKind = 'internal' | 'external' | 'footnote' | 'file' | 'unsafe';
 
 export interface ParsedMdFileHref {
@@ -282,7 +284,7 @@ export function parseOrbitBlobUrl(rawSrc: string, currentOrigin?: string): strin
   return /^\/api\/(?:v1\/)?blobs\/([0-9a-fA-F]{64})$/.exec(path)?.[1].toLowerCase() ?? null;
 }
 
-/** Keep relative image sources restricted to Orbit blobs. */
+/** Keep relative image sources restricted to Orbit blobs in default chat Markdown. */
 export function safeMdUrlTransform(url: string, key: string): string {
   const trimmed = url.trim();
   if (key === 'href') {
@@ -290,6 +292,23 @@ export function safeMdUrlTransform(url: string, key: string): string {
   }
   if (key === 'src' && parseOrbitBlobUrl(trimmed)) return trimmed;
   if (!CONTROL_CHAR_RE.test(trimmed) && /^https?:\/\//i.test(trimmed)) return trimmed;
+  return '';
+}
+
+/**
+ * URL transform for built-in Markdown file previews: additionally preserves safe local/relative
+ * image paths so `<Md resolveLocalImages />` can render them via Orbit's authenticated file endpoint.
+ */
+export function safeMdPreviewUrlTransform(url: string, key: string): string {
+  const base = safeMdUrlTransform(url, key);
+  if (base) return base;
+  if (key === 'src') {
+    const trimmed = url.trim();
+    const parsedFile = parseMdFileHref(trimmed);
+    if (parsedFile && classifyFilePreviewKind(parsedFile.path) === 'image') {
+      return trimmed;
+    }
+  }
   return '';
 }
 

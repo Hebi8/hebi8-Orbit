@@ -16,14 +16,14 @@ const approvalSelectSQL = `
 	SELECT approval_id, project_id, task_id, attempt_id, kind, action_name, target_env,
 	       input_sha, payload_json, payload_sha256, acp_rpc_id, runner_instance_id,
 	       options_json, requested_by, state, decision_id, selected_option_id,
-	       decided_by, decision_note, delivery_attempted, expires_at, created_at, decided_at, consumed_at
+	       decided_by, decision_note, decision_payload_json, delivery_attempted, expires_at, created_at, decided_at, consumed_at
 	FROM approvals
 `
 
 func scanApprovalView(scanner interface{ Scan(...any) error }) (protocol.ApprovalView, error) {
 	var a protocol.ApprovalView
 	var kind, payloadJSON, optionsJSON, reqBy, state string
-	var acpRPC, runnerInst, decID, selOpt, decBy, decNote sql.NullString
+	var acpRPC, runnerInst, decID, selOpt, decBy, decNote, decPayload sql.NullString
 	var deliveryAttempted int
 	var decAt, consAt sql.NullInt64
 	if err := scanner.Scan(
@@ -31,7 +31,7 @@ func scanApprovalView(scanner interface{ Scan(...any) error }) (protocol.Approva
 		&kind, &a.ActionName, &a.TargetEnv, &a.InputSHA,
 		&payloadJSON, &a.PayloadSHA256, &acpRPC, &runnerInst,
 		&optionsJSON, &reqBy, &state, &decID, &selOpt,
-		&decBy, &decNote, &deliveryAttempted, &a.ExpiresAt, &a.CreatedAt, &decAt, &consAt,
+		&decBy, &decNote, &decPayload, &deliveryAttempted, &a.ExpiresAt, &a.CreatedAt, &decAt, &consAt,
 	); err != nil {
 		return a, err
 	}
@@ -57,6 +57,12 @@ func scanApprovalView(scanner interface{ Scan(...any) error }) (protocol.Approva
 	}
 	if decNote.Valid {
 		a.DecisionNote = decNote.String
+	}
+	if decPayload.Valid && strings.TrimSpace(decPayload.String) != "" {
+		var ed protocol.ElicitationDecision
+		if err := json.Unmarshal([]byte(decPayload.String), &ed); err == nil && ed.Action != "" {
+			a.Elicitation = &ed
+		}
 	}
 	if decAt.Valid {
 		v := decAt.Int64
@@ -122,6 +128,7 @@ type DecideApprovalParams struct {
 	DecidedBy             protocol.ApprovalDecidedBy
 	ActorID               string
 	Note                  string
+	Elicitation           *protocol.ElicitationDecision
 }
 
 // DecideApprovalResult returns the updated approval, machine to notify, wire payload, and events.
@@ -376,15 +383,45 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			return fmt.Errorf("%w: expectedPayloadSha256 does not match approval payload digest", ErrConflict)
 		}
 
+		var elicitationDecision *protocol.ElicitationDecision
+		var decPayloadVal any
+		optionID := p.OptionID
+		if ap.Kind == protocol.ApprovalACPElicitation {
+			if p.Elicitation != nil {
+				if !p.Elicitation.Action.IsValid() {
+					return fmt.Errorf("%w: invalid elicitation action %q", ErrInvalidInput, p.Elicitation.Action)
+				}
+				if optionID == "" {
+					optionID = string(p.Elicitation.Action)
+				} else if optionID != string(p.Elicitation.Action) {
+					return fmt.Errorf("%w: optionId %q does not match elicitation action %q", ErrConflict, optionID, p.Elicitation.Action)
+				}
+				ed := protocol.ElicitationDecision{Action: p.Elicitation.Action}
+				if ed.Action == protocol.ElicitationActionAccept && len(p.Elicitation.Content) > 0 {
+					ed.Content = p.Elicitation.Content
+				}
+				elicitationDecision = &ed
+			} else if act := protocol.ElicitationAction(optionID); act.IsValid() {
+				elicitationDecision = &protocol.ElicitationDecision{Action: act}
+			}
+			if elicitationDecision != nil {
+				rawED, mErr := json.Marshal(elicitationDecision)
+				if mErr != nil {
+					return mErr
+				}
+				decPayloadVal = string(rawED)
+			}
+		}
+
 		var matchedOpt *protocol.ApprovalOption
 		for i := range ap.Options {
-			if ap.Options[i].ID == p.OptionID {
+			if ap.Options[i].ID == optionID {
 				matchedOpt = &ap.Options[i]
 				break
 			}
 		}
 		if matchedOpt == nil {
-			return fmt.Errorf("%w: optionId %q is not in approval options", ErrConflict, p.OptionID)
+			return fmt.Errorf("%w: optionId %q is not in approval options", ErrConflict, optionID)
 		}
 
 		nextState := protocol.ApprovalApprovedPendingDelivery
@@ -400,9 +437,9 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 		decisionID := newID("dec")
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE approvals
-			SET state = ?, decision_id = ?, selected_option_id = ?, decided_by = ?, decision_note = ?, decided_at = ?
+			SET state = ?, decision_id = ?, selected_option_id = ?, decided_by = ?, decision_note = ?, decision_payload_json = ?, decided_at = ?
 			WHERE approval_id = ? AND state = 'pending'
-		`, string(nextState), decisionID, matchedOpt.ID, string(p.DecidedBy), p.Note, now, ap.ApprovalID); err != nil {
+		`, string(nextState), decisionID, matchedOpt.ID, string(p.DecidedBy), p.Note, decPayloadVal, now, ap.ApprovalID); err != nil {
 			return err
 		}
 
@@ -425,6 +462,17 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			}
 		}
 
+		evPayload := map[string]any{
+			"approvalId":       ap.ApprovalID,
+			"decisionId":       decisionID,
+			"selectedOptionId": matchedOpt.ID,
+			"optionKind":       matchedOpt.Kind,
+			"state":            nextState,
+			"note":             p.Note,
+		}
+		if elicitationDecision != nil {
+			evPayload["elicitation"] = elicitationDecision
+		}
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + ap.TaskID,
 			ProjectID:  ap.ProjectID,
@@ -434,15 +482,8 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			ActorID:    p.ActorID,
 			Kind:       protocol.EventApprovalDecided,
 			Visibility: protocol.VisibilityInbox,
-			Payload: map[string]any{
-				"approvalId":       ap.ApprovalID,
-				"decisionId":       decisionID,
-				"selectedOptionId": matchedOpt.ID,
-				"optionKind":       matchedOpt.Kind,
-				"state":            nextState,
-				"note":             p.Note,
-			},
-			CreatedAt: now,
+			Payload:    evPayload,
+			CreatedAt:  now,
 		})
 		if err != nil {
 			return err
@@ -454,6 +495,7 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 		decBy := p.DecidedBy
 		ap.DecidedBy = &decBy
 		ap.DecisionNote = p.Note
+		ap.Elicitation = elicitationDecision
 		ap.DecidedAt = &now
 
 		res.Approval = ap
@@ -465,6 +507,7 @@ func (s *Store) DecideApproval(ctx context.Context, p DecideApprovalParams) (Dec
 			PayloadSHA256: ap.PayloadSHA256,
 			OptionID:      matchedOpt.ID,
 			DecidedBy:     p.DecidedBy,
+			Elicitation:   elicitationDecision,
 		}
 		res.Events = append(res.Events, ev)
 		return nil
@@ -764,6 +807,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 								PayloadSHA256: ap.PayloadSHA256,
 								OptionID:      ap.SelectedOptionID,
 								DecidedBy:     decBy,
+								Elicitation:   ap.Elicitation,
 							})
 						}
 					case protocol.ApprovalPending:
@@ -1153,7 +1197,8 @@ func pendingDeliveryApprovalFramesTx(ctx context.Context, tx *sql.Tx, attemptID 
 		           WHEN ap.state = 'expired' THEN 'policy'
 		           ELSE COALESCE(NULLIF(ap.decided_by, ''), 'human')
 		       END,
-		       ap.state
+		       ap.state,
+		       COALESCE(ap.decision_payload_json, '')
 		FROM approvals ap
 		JOIN attempts a ON a.attempt_id = ap.attempt_id
 		WHERE ap.attempt_id = ?
@@ -1170,18 +1215,25 @@ func pendingDeliveryApprovalFramesTx(ctx context.Context, tx *sql.Tx, attemptID 
 	defer rows.Close()
 	var frames []protocol.ApprovalDecisionFrame
 	for rows.Next() {
-		var decidedBy, state string
+		var decidedBy, state, decPayload string
 		frame := protocol.ApprovalDecisionFrame{
 			Type:      protocol.RunnerMsgApprovalDecide,
 			AttemptID: attemptID,
 		}
-		if err := rows.Scan(&frame.ApprovalID, &frame.DecisionID, &frame.PayloadSHA256, &frame.OptionID, &decidedBy, &state); err != nil {
+		if err := rows.Scan(&frame.ApprovalID, &frame.DecisionID, &frame.PayloadSHA256, &frame.OptionID, &decidedBy, &state, &decPayload); err != nil {
 			return nil, err
 		}
 		frame.DecidedBy = protocol.ApprovalDecidedBy(decidedBy)
+		if strings.TrimSpace(decPayload) != "" {
+			var ed protocol.ElicitationDecision
+			if err := json.Unmarshal([]byte(decPayload), &ed); err == nil && ed.Action != "" {
+				frame.Elicitation = &ed
+			}
+		}
 		if state == string(protocol.ApprovalExpired) {
 			frame.Expired = true
 			frame.OptionID = ""
+			frame.Elicitation = nil
 		}
 		frames = append(frames, frame)
 	}
@@ -1292,21 +1344,29 @@ func createApprovalTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, runner
 		return err
 	}
 
+	waitingReason := "等待审批: " + actionName
+	title := fmt.Sprintf("等待确认 · %s (%s)", actionName, targetEnv)
+	summary := stringField(payload, "summary")
+	if kind == protocol.ApprovalACPElicitation {
+		waitingReason = "等待回答: " + actionName
+		title = fmt.Sprintf("等待回答 · %s", actionName)
+		if summary == "" {
+			summary = actionName
+		}
+	} else if summary == "" {
+		summary = fmt.Sprintf("Attempt %s 请求执行 %s", att.AttemptID, actionName)
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
 		SET state = 'waiting_approval', waiting_reason = ?, version = version + 1, updated_at = ?
 		WHERE task_id = ? AND active_attempt_id = ?
-	`, "等待审批: "+actionName, now, att.TaskID, att.AttemptID); err != nil {
+	`, waitingReason, now, att.TaskID, att.AttemptID); err != nil {
 		return err
 	}
 
 	// Upsert priority-1 approval_pending inbox item in the SAME transaction
 	inboxID := "inb:apr:" + approvalID
-	title := fmt.Sprintf("等待确认 · %s (%s)", actionName, targetEnv)
-	summary := stringField(payload, "summary")
-	if summary == "" {
-		summary = fmt.Sprintf("Attempt %s 请求执行 %s", att.AttemptID, actionName)
-	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO inbox_items (
 			inbox_id, project_id, task_id, category, ref_id, title, summary,
@@ -1333,6 +1393,7 @@ func createApprovalTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, runner
 		Visibility: protocol.VisibilityInbox,
 		Payload: map[string]any{
 			"approvalId":    approvalID,
+			"kind":          string(kind),
 			"actionName":    actionName,
 			"targetEnv":     targetEnv,
 			"payloadSha256": payloadSHA,
@@ -1344,7 +1405,11 @@ func createApprovalTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, runner
 		return err
 	}
 	*events = append(*events, ev)
-	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, fmt.Sprintf("等待审批: %s（%s）", actionName, targetEnv)); err != nil {
+	participatedSummary := fmt.Sprintf("等待审批: %s（%s）", actionName, targetEnv)
+	if kind == protocol.ApprovalACPElicitation {
+		participatedSummary = fmt.Sprintf("等待回答: %s", actionName)
+	}
+	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
 		return err
 	}
 	return nil
@@ -1666,4 +1731,161 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 		return nil
 	})
 	return notices, events, err
+}
+
+// upgradeApprovalsTableForElicitation widens legacy approvals CHECK(kind IN (...)) constraints
+// to include 'acp_elicitation' and ensures decision_payload_json exists atomically.
+func upgradeApprovalsTableForElicitation(ctx context.Context, db *sql.DB) (retErr error) {
+	var createSQL sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'approvals'`).Scan(&createSQL); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if !createSQL.Valid {
+		return nil
+	}
+	cols, err := tableColumnNames(ctx, db, "approvals")
+	if err != nil {
+		return err
+	}
+	colSet := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		colSet[c] = true
+	}
+	hasElicitationKind := strings.Contains(createSQL.String, "'"+string(protocol.ApprovalACPElicitation)+"'")
+	hasDecPayload := colSet["decision_payload_json"]
+	if hasElicitationKind && hasDecPayload {
+		return nil
+	}
+	if hasElicitationKind && !hasDecPayload {
+		_, err := db.ExecContext(ctx, `ALTER TABLE approvals ADD COLUMN decision_payload_json TEXT`)
+		return err
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire dedicated sqlite conn for approvals upgrade: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;`); err != nil {
+		return fmt.Errorf("set approvals migration pragmas: %w", err)
+	}
+	pragmasRestored := false
+	defer func() {
+		if !pragmasRestored {
+			if rErr := restoreConnPragmasStrict(conn); rErr != nil && retErr == nil {
+				retErr = rErr
+			}
+		}
+	}()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rebuiltDDL := fmt.Sprintf(`
+CREATE TABLE approvals_elicitation_rebuild (
+  approval_id           TEXT PRIMARY KEY,
+  project_id            TEXT NOT NULL,
+  task_id               TEXT NOT NULL,
+  attempt_id            TEXT NOT NULL,
+  kind                  TEXT NOT NULL CHECK (kind IN (%s)),
+  action_name           TEXT NOT NULL,
+  target_env            TEXT NOT NULL,
+  input_sha             TEXT NOT NULL,
+  payload_json          TEXT NOT NULL,
+  payload_sha256        TEXT NOT NULL,
+  acp_rpc_id            TEXT,
+  runner_instance_id    TEXT,
+  options_json          TEXT NOT NULL,
+  requested_by          TEXT NOT NULL CHECK (requested_by IN (%s)),
+  state                 TEXT NOT NULL CHECK (state IN (%s)),
+  decision_id           TEXT UNIQUE,
+  selected_option_id    TEXT,
+  decided_by            TEXT CHECK (decided_by IN (%s)),
+  decision_note         TEXT,
+  decision_payload_json TEXT,
+  delivery_attempted    INTEGER NOT NULL DEFAULT 0,
+  expires_at            INTEGER NOT NULL,
+  created_at            INTEGER NOT NULL,
+  decided_at            INTEGER,
+  consumed_at           INTEGER,
+  FOREIGN KEY (attempt_id, task_id, project_id) REFERENCES attempts(attempt_id, task_id, project_id)
+);`,
+		protocol.SQLInClause(protocol.AllApprovalKinds),
+		protocol.SQLInClause(protocol.AllApprovalRequestedBy),
+		protocol.SQLInClause(protocol.AllApprovalStates),
+		protocol.SQLInClause(protocol.AllApprovalDecidedBy),
+	)
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS approvals_elicitation_rebuild`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, rebuiltDDL); err != nil {
+		return fmt.Errorf("create approvals_elicitation_rebuild: %w", err)
+	}
+	targetCols := []string{
+		"approval_id", "project_id", "task_id", "attempt_id", "kind", "action_name", "target_env",
+		"input_sha", "payload_json", "payload_sha256", "acp_rpc_id", "runner_instance_id",
+		"options_json", "requested_by", "state", "decision_id", "selected_option_id",
+		"decided_by", "decision_note", "decision_payload_json", "delivery_attempted",
+		"expires_at", "created_at", "decided_at", "consumed_at",
+	}
+	copyCols := make([]string, 0, len(targetCols))
+	for _, c := range targetCols {
+		if colSet[c] {
+			copyCols = append(copyCols, c)
+		}
+	}
+	colList := strings.Join(copyCols, ", ")
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO approvals_elicitation_rebuild (%s) SELECT %s FROM approvals`, colList, colList)); err != nil {
+		return fmt.Errorf("copy approvals rows: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE approvals`); err != nil {
+		return fmt.Errorf("drop legacy approvals table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE approvals_elicitation_rebuild RENAME TO approvals`); err != nil {
+		return fmt.Errorf("rename approvals_elicitation_rebuild: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approvals(state, created_at DESC)
+  WHERE state IN ('pending', 'approved_pending_delivery', 'rejected_pending_delivery');
+CREATE INDEX IF NOT EXISTS idx_approvals_attempt ON approvals(attempt_id, state);
+	`); err != nil {
+		return fmt.Errorf("recreate approvals indexes: %w", err)
+	}
+	if err := verifyForeignKeyIntegrityTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit approvals upgrade: %w", err)
+	}
+	if err := restoreConnPragmasStrict(conn); err != nil {
+		return err
+	}
+	pragmasRestored = true
+	return nil
+}
+
+func tableColumnNames(ctx context.Context, db *sql.DB, table string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols = append(cols, name)
+	}
+	return cols, rows.Err()
 }

@@ -5,6 +5,7 @@ import type { Hebi8MainResponse } from './generated/protocol';
 import { AddProjectModal } from './components/AddProjectModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DeviceRoleIcon } from './components/DeviceRoleIcon';
+import { FilePreviewModal } from './components/FilePreviewModal';
 import { BrandMark, BrandWordmark } from './components/Icons';
 import { MachinesPopover } from './components/MachinesPopover';
 import { MobileTabs } from './components/MobileTabs';
@@ -158,6 +159,8 @@ function useGlobalKeys() {
         s.setCmdkOpen(false);
       } else if (s.machinesOpen) {
         s.setMachinesOpen(false);
+      } else if (s.filePreview) {
+        s.closeFilePreview();
       } else if (s.review) {
         s.closeReview();
       } else if (route.name === 'session' && route.childId) {
@@ -658,6 +661,7 @@ export function App() {
           <Suspense fallback={null}><ReviewOverlay boot={boot} /></Suspense>
         </ReviewOverlayErrorBoundary>
       )}
+      <FilePreviewModal boot={boot} />
       {cmdkOpen && <CommandPalette boot={boot} />}
       {machinesOpen && (
         <MachinesPopover

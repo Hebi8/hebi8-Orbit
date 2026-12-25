@@ -9,11 +9,11 @@ import {
   buildProjectIDEJump,
   getCustomSshAlias,
   ideLabel,
-  launchIDE,
   resolveEffectiveLocalMachineId,
   setCustomSshAlias,
   type SSHHostSource,
 } from '../lib/ide';
+import { openInIDE } from '../lib/ideLaunch';
 import { useAnchoredPopover } from '../lib/popover';
 import { useImeGuard } from '../lib/ime';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -195,7 +195,7 @@ export function IdeOpenButton({
 
   const handleLaunch = () => {
     closeMenu();
-    launchIDE(jump.uri);
+    openInIDE(jump);
   };
 
   const handlePick = (next: IDEScheme) => {

@@ -694,7 +694,9 @@ func (r *Runner) HandleApprovalDecision(dec protocol.ApprovalDecisionPayload) {
 	idLower := strings.ToLower(matchedOpt.ID)
 	if strings.HasPrefix(k, "reject") || strings.HasPrefix(k, "deny") || strings.HasPrefix(idLower, "reject") || strings.HasPrefix(idLower, "deny") {
 		outcome = protocol.ApprovalConsumedRejected
-		att.tracker.RecordToolRejection()
+		if handle.kind != protocol.ApprovalACPElicitation {
+			att.tracker.RecordToolRejection()
+		}
 	}
 
 	delete(att.pendingApprovals, dec.ApprovalID)

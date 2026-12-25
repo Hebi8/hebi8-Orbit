@@ -84,6 +84,7 @@ import type {
   Hebi8PinResponse,
   HubHandoverRequest,
   HubHandoverResponse,
+  IDEScheme,
   ListArtifactsResponse,
   ListChildrenResponse,
   ListClientsResponse,
@@ -501,6 +502,22 @@ export const api = {
   },
   revealDesktopDownload(path: string): Promise<void> {
     return desktopRequest('RevealDownload', [path], '/api/local-downloads/reveal', { path });
+  },
+  revealDesktopLocalPath(path: string): Promise<void> {
+    return desktopRequest('RevealLocalPath', [path], '/api/local-fs/reveal', { path });
+  },
+  openDesktopInIDE(req: {
+    scheme: IDEScheme;
+    mode: 'local' | 'ssh';
+    workspaceRoot?: string;
+    filePath?: string;
+    line?: number;
+    column?: number;
+    sshHost?: string;
+    remoteAuthority?: string;
+    fallbackUri?: string;
+  }): Promise<{ ok: boolean; launched: string }> {
+    return desktopRequest('OpenInIDE', [req], '/api/local-ide/open', req);
   },
   getFleetUpdateStatus(): Promise<FleetUpdateStatusResponse> {
     return apiFetch<FleetUpdateStatusResponse>('/api/v1/updates/status');
@@ -1214,6 +1231,60 @@ export const api = {
       method: 'POST',
       json: req,
     });
+  },
+
+  async fetchFileForPreview(params: {
+    path: string;
+    taskId?: string;
+    attemptId?: string;
+    machineId?: string;
+  }): Promise<{ blob: Blob; contentType: string; filename: string }> {
+    const filename = params.path.split('/').filter(Boolean).pop() || 'file';
+    if (isPreview) {
+      const md = `# ${filename}\n\nPreview fixture for \`${params.path}\`.`;
+      return { blob: new Blob([md], { type: 'text/markdown; charset=utf-8' }), contentType: 'text/markdown; charset=utf-8', filename };
+    }
+    const headers = new Headers();
+    const clientToken = getStoredClientToken();
+    const devToken = getStoredDevToken();
+    if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
+    else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
+
+    const q = new URLSearchParams({ path: params.path, inline: '1' });
+    let url = '';
+    if (params.taskId) {
+      if (params.attemptId) q.set('attemptId', params.attemptId);
+      if (params.machineId) q.set('machineId', params.machineId);
+      url = `/api/tasks/${enc(params.taskId)}/folder-file?${q.toString()}`;
+    } else if (params.machineId) {
+      url = `/api/machines/${enc(params.machineId)}/file?${q.toString()}`;
+    } else {
+      throw new ApiError(400, 'ERR_NO_FILE_CONTEXT', '缺少会话或主机上下文，无法读取文件');
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const resp = await fetch(url, { headers, credentials: apiCredentials(), signal: controller.signal });
+      if (!resp.ok) {
+        let msg = `读取文件失败 (HTTP ${resp.status})`;
+        try {
+          const j = (await resp.json()) as { error?: { message?: string }; message?: string };
+          if (j?.error?.message) msg = j.error.message;
+          else if (typeof j?.message === 'string') msg = j.message;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new ApiError(resp.status, '', msg);
+      }
+      const blob = await resp.blob();
+      const contentType = resp.headers.get('Content-Type') || blob.type || 'application/octet-stream';
+      return { blob, contentType, filename };
+    } catch (error) {
+      if (controller.signal.aborted) throw new ApiError(408, 'ERR_PREVIEW_TIMEOUT', '读取文件超时');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   },
 
   async downloadTaskFolderFile(taskId: string, relPath: string, attemptId?: string): Promise<void> {

@@ -51,6 +51,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		DecidedBy:             protocol.ApprovalDecidedByHuman,
 		ActorID:               actorFromContext(r.Context()),
 		Note:                  strings.TrimSpace(req.Note),
+		Elicitation:           req.Elicitation,
 	})
 	// B7: Even when DecideApproval returns ErrConflict due to expiry, its expired state transition,
 	// inbox resolution, and events were COMMITTED — broadcast events and unblock the Runner before 409.
@@ -88,6 +89,10 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusForbidden, "ERR_HUMAN_REQUIRED", err.Error())
 		return
 	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
 	if errors.Is(err, store.ErrConflict) {
 		writeAPIError(w, http.StatusConflict, "ERR_APPROVAL_CONFLICT", err.Error())
 		return
@@ -98,7 +103,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sentToRunner := false
-	if res.Approval.Kind == protocol.ApprovalACPToolPermission && res.MachineID != "" {
+	if (res.Approval.Kind == protocol.ApprovalACPToolPermission || res.Approval.Kind == protocol.ApprovalACPElicitation) && res.MachineID != "" {
 		// B6: Mark delivery_attempted=1 ONLY right before writing over the live Runner WS socket.
 		// If onStart fails, writePump skips conn.Write so delivery_attempted stays 0.
 		// Once conn.Write is entered, NEVER clear delivery_attempted on write error because bytes may have
@@ -114,6 +119,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 				PayloadSHA256: res.Decision.PayloadSHA256,
 				OptionID:      res.Decision.OptionID,
 				DecidedBy:     res.Decision.DecidedBy,
+				Elicitation:   res.Decision.Elicitation,
 			},
 			func() error {
 				dCtx, dCancel := context.WithTimeout(baseCtx, 5*time.Second)

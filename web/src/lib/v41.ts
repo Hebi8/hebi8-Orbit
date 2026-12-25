@@ -437,7 +437,7 @@ export interface LocalCoreHelperStatus {
 export function buildDesktopHelperEndpoint(
   port: number,
   path: '/api/local-core' | '/api/local-core/stop' | '/api/local-core/start' | '/api/install-cli' | '/api/local-update/status' | '/api/local-update/apply'
-    | '/api/local-auth/handoff' | '/api/local-downloads/reveal',
+    | '/api/local-auth/handoff' | '/api/local-downloads/reveal' | '/api/local-ide/open' | '/api/local-fs/reveal',
 ): string | null {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
   return `http://127.0.0.1:${port}${path}`;

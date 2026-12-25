@@ -437,17 +437,36 @@ type ApprovalKind string
 
 const (
 	ApprovalACPToolPermission ApprovalKind = "acp_tool_permission"
+	ApprovalACPElicitation    ApprovalKind = "acp_elicitation"
 	ApprovalHetzDeploy        ApprovalKind = "hetz_deploy"
 	ApprovalExternalAction    ApprovalKind = "external_action"
 )
 
 var AllApprovalKinds = []ApprovalKind{
 	ApprovalACPToolPermission,
+	ApprovalACPElicitation,
 	ApprovalHetzDeploy,
 	ApprovalExternalAction,
 }
 
 func (v ApprovalKind) IsValid() bool { return slices.Contains(AllApprovalKinds, v) }
+
+// ElicitationAction represents the user's response action for an ACP elicitation/create request.
+type ElicitationAction string
+
+const (
+	ElicitationActionAccept  ElicitationAction = "accept"
+	ElicitationActionDecline ElicitationAction = "decline"
+	ElicitationActionCancel  ElicitationAction = "cancel"
+)
+
+var AllElicitationActions = []ElicitationAction{
+	ElicitationActionAccept,
+	ElicitationActionDecline,
+	ElicitationActionCancel,
+}
+
+func (v ElicitationAction) IsValid() bool { return slices.Contains(AllElicitationActions, v) }
 
 // ApprovalRequestedBy identifies the requester of an approval.
 type ApprovalRequestedBy string

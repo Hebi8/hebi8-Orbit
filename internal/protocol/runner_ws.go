@@ -165,13 +165,14 @@ type RunnerHelloFrame struct {
 
 // ApprovalDecisionPayload carries a human approval decision (or expiration unblock) to a live runner handle.
 type ApprovalDecisionPayload struct {
-	ApprovalID    string            `json:"approvalId"`
-	DecisionID    string            `json:"decisionId"`
-	AttemptID     string            `json:"attemptId"`
-	PayloadSHA256 string            `json:"payloadSha256"`
-	OptionID      string            `json:"optionId"`
-	DecidedBy     ApprovalDecidedBy `json:"decidedBy"`
-	Expired       bool              `json:"expired,omitempty"`
+	ApprovalID    string               `json:"approvalId"`
+	DecisionID    string               `json:"decisionId"`
+	AttemptID     string               `json:"attemptId"`
+	PayloadSHA256 string               `json:"payloadSha256"`
+	OptionID      string               `json:"optionId"`
+	DecidedBy     ApprovalDecidedBy    `json:"decidedBy"`
+	Expired       bool                 `json:"expired,omitempty"`
+	Elicitation   *ElicitationDecision `json:"elicitation,omitempty"`
 }
 
 // HubWelcomeReconcile carries continuous outbox watermarks, stale attempt aborts,
@@ -253,14 +254,15 @@ type AttemptCancelFrame struct {
 
 // ApprovalDecisionFrame pushes a human decision (or expiration unblock) for a pending ACP permission request.
 type ApprovalDecisionFrame struct {
-	Type          RunnerWSMessageType `json:"type"`
-	ApprovalID    string              `json:"approvalId"`
-	DecisionID    string              `json:"decisionId"`
-	AttemptID     string              `json:"attemptId"`
-	PayloadSHA256 string              `json:"payloadSha256"`
-	OptionID      string              `json:"optionId"`
-	DecidedBy     ApprovalDecidedBy   `json:"decidedBy"`
-	Expired       bool                `json:"expired,omitempty"`
+	Type          RunnerWSMessageType  `json:"type"`
+	ApprovalID    string               `json:"approvalId"`
+	DecisionID    string               `json:"decisionId"`
+	AttemptID     string               `json:"attemptId"`
+	PayloadSHA256 string               `json:"payloadSha256"`
+	OptionID      string               `json:"optionId"`
+	DecidedBy     ApprovalDecidedBy    `json:"decidedBy"`
+	Expired       bool                 `json:"expired,omitempty"`
+	Elicitation   *ElicitationDecision `json:"elicitation,omitempty"`
 }
 
 // BoardMessageDispatchFrame delivers a web @worker board message to an active native Swarm coordinator.

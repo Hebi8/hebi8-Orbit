@@ -27,6 +27,7 @@ import type {
 } from '../generated/protocol';
 import { AuthedInlineImage } from '../components/AuthedInlineImage';
 import { ApprovalNotice } from '../components/ApprovalNotice';
+import { ElicitationCard } from '../components/ElicitationCard';
 import { FolderChangesCard } from '../components/FolderChangesCard';
 import { Md, MdLinkContext, MdLinkProvider } from '../components/Md';
 import { CrossDirSessionCards, type CrossDirSessionItem } from '../components/PAViews';
@@ -53,6 +54,7 @@ import {
   type SeenTaskMap,
   type SessionMark,
 } from '../lib/format';
+import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, selectTurnReply, type TargetReactionSummary } from '../lib/segments';
@@ -502,7 +504,15 @@ export const Turn = memo(function Turn({
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
 
   const approvals = tl.approvals
-    .filter((a) => a.attemptId === attempt.attemptId && !isApprovalTerminal(a.state))
+    .filter((a) => a.attemptId === attempt.attemptId && a.kind !== 'acp_elicitation' && !isApprovalTerminal(a.state))
+    .sort((a, b) => a.createdAt - b.createdAt);
+  const inlineElicitations = tl.approvals
+    .filter(
+      (a) =>
+        a.attemptId === attempt.attemptId &&
+        a.kind === 'acp_elicitation' &&
+        (isApprovalTerminal(a.state) || displayOnly || !!tl.task.archivedAt),
+    )
     .sort((a, b) => a.createdAt - b.createdAt);
   const deliveryIdx = attempt.outputDeliveryId
     ? tl.deliveries.findIndex((d) => d.deliveryId === attempt.outputDeliveryId)
@@ -971,6 +981,12 @@ export const Turn = memo(function Turn({
         </div>
       ))}
 
+      {inlineElicitations.map((ap) => (
+        <div className="it" key={ap.approvalId}>
+          <ElicitationCard approval={ap} displayOnly={displayOnly || !!tl.task.archivedAt} />
+        </div>
+      ))}
+
       {isPA && !compact && paCrossDirCards.length > 0 && (
         <CrossDirSessionCards items={paCrossDirCards} />
       )}
@@ -1130,11 +1146,21 @@ export const Turn = memo(function Turn({
     </div>
   );
 
-  if (turnMachineDiffers || turnWorktreePath !== parentLinkCtx.worktreePath) {
+  const turnProjectRoots = useMemo(
+    () => collectProjectMachineRoots(turnProject, turnMachineId),
+    [turnProject, turnMachineId],
+  );
+  const turnWorkspaceRoot = turnWorktreePath || turnProjectRoots[0] || (turnMachineDiffers ? undefined : parentLinkCtx.workspaceRoot);
+
+  if (turnMachineDiffers || turnWorktreePath !== parentLinkCtx.worktreePath || attempt.attemptId !== parentLinkCtx.attemptId) {
     return (
       <MdLinkProvider
+        taskId={tl.task.taskId}
+        attemptId={attempt.attemptId}
         machineId={turnMachineId}
         worktreePath={turnWorktreePath}
+        workspaceRoot={turnWorkspaceRoot}
+        projectRoots={turnProjectRoots.length > 0 ? turnProjectRoots : parentLinkCtx.projectRoots}
         machines={machines ?? parentLinkCtx.machines}
         ideScheme={turnFileCtx.ideScheme ?? parentLinkCtx.ideScheme}
         recommendedSshHost={turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost}
@@ -1209,8 +1235,11 @@ export function ChildReceiptCommRail({
 
   return (
     <MdLinkProvider
+      taskId={cr?.childTaskId || undefined}
+      attemptId={cr?.childAttemptId || undefined}
       machineId={resolvedCtx.machineId}
       worktreePath={resolvedCtx.worktreePath}
+      workspaceRoot={resolvedCtx.worktreePath}
       recommendedSshHost={machineDiffers ? recommendedSsh : normFallbackSsh}
     >
       <InboundCommRail

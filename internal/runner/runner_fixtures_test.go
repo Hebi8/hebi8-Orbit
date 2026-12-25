@@ -33,6 +33,7 @@ type FakeAcpDriver struct {
 	mu             sync.Mutex
 	onUpdate       runner.SessionUpdateHandler
 	onPerm         runner.PermissionHandler
+	onElicit       runner.ElicitationHandler
 	supportsResume bool
 	supportsLoad   bool
 	supportsMetaSP bool
@@ -96,6 +97,22 @@ func (f *FakeAcpDriver) EmitUpdate(ctx context.Context, sid acp.SessionId, upd a
 		return nil
 	}
 	return h(ctx, acp.SessionNotification{SessionId: sid, Update: upd})
+}
+
+func (f *FakeAcpDriver) SetElicitationHandler(h runner.ElicitationHandler) {
+	f.mu.Lock()
+	f.onElicit = h
+	f.mu.Unlock()
+}
+
+func (f *FakeAcpDriver) AskElicitation(ctx context.Context, req acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
+	f.mu.Lock()
+	h := f.onElicit
+	f.mu.Unlock()
+	if h == nil {
+		return acp.CreateElicitationResponse{Cancel: &acp.CreateElicitationCancel{Action: "cancel"}}, nil
+	}
+	return h(ctx, req)
 }
 
 func (f *FakeAcpDriver) AskPermission(ctx context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {

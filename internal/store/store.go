@@ -126,6 +126,11 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("apply post-v7 schema: %w", err)
 	}
 
+	if err := upgradeApprovalsTableForElicitation(ctx, rw); err != nil {
+		_ = rw.Close()
+		return nil, fmt.Errorf("upgrade approvals table for elicitation: %w", err)
+	}
+
 	s, err := OpenReadOnly(ctx, absPath)
 	if err != nil {
 		_ = rw.Close()

@@ -8,6 +8,7 @@ import { StatusMark } from '../components/StatusMark';
 import { useMdLinkRecommendedSshHost, useTimeline } from '../hooks/queries';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { artifactShortLabel, renderedTimelineWatermark, indexInboxByTask, sessionMark, taskTitle } from '../lib/format';
+import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { useAnchoredPopover } from '../lib/popover';
 import { SessionConversation } from '../session/SessionConversation';
@@ -92,6 +93,11 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
       }),
     [reviewTask, tl?.attempts, activeDeliveryId, tl?.deliveries, tl?.runtimeConfig, reviewProject, boot.machines, boot.setup?.activeDutyMachineId],
   );
+  const reviewProjectRoots = useMemo(
+    () => collectProjectMachineRoots(reviewProject, reviewFileCtx.machineId),
+    [reviewProject, reviewFileCtx.machineId],
+  );
+  const reviewWorkspaceRoot = reviewFileCtx.worktreePath || reviewProjectRoots[0] || undefined;
   const reviewSshHost = useMdLinkRecommendedSshHost(
     reviewFileCtx.machineId,
     boot.machines,
@@ -291,8 +297,11 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
               />
             ) : (
               <MdLinkProvider
+                taskId={review.taskId}
                 machineId={reviewFileCtx.machineId}
                 worktreePath={reviewFileCtx.worktreePath}
+                workspaceRoot={reviewWorkspaceRoot}
+                projectRoots={reviewProjectRoots}
                 machines={boot.machines}
                 ideScheme={reviewFileCtx.ideScheme}
                 recommendedSshHost={reviewSshHost}

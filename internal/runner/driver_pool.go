@@ -238,7 +238,7 @@ func (r *Runner) ensureDriverStartedInternal(ctx context.Context, adapter protoc
 	if startCtx == nil {
 		startCtx = ctx
 	}
-	if err := drv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+	if err := r.startAcpDriver(startCtx, drv); err != nil {
 		return nil, "", retired, fmt.Errorf("start %s acp driver: %w", adapter, err)
 	}
 	r.driverStarted[adapter] = true
@@ -276,7 +276,7 @@ func (r *Runner) ensureAgyYoloDriverStartedInternal(ctx context.Context, sweep b
 		if startCtx == nil {
 			startCtx = ctx
 		}
-		if err := r.agyYoloDriver.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+		if err := r.startAcpDriver(startCtx, r.agyYoloDriver); err != nil {
 			if created {
 				r.agyYoloDriver = nil
 			}
@@ -338,7 +338,7 @@ func (r *Runner) replaceStaleSharedDriverNoSweep(ctx context.Context, adapter pr
 			if startCtx == nil {
 				startCtx = ctx
 			}
-			if err := r.agyYoloDriver.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+			if err := r.startAcpDriver(startCtx, r.agyYoloDriver); err != nil {
 				if created {
 					r.agyYoloDriver = nil
 				}
@@ -382,7 +382,7 @@ func (r *Runner) replaceStaleSharedDriverNoSweep(ctx context.Context, adapter pr
 		if startCtx == nil {
 			startCtx = ctx
 		}
-		if err := curDrv.Start(startCtx, r.handleSessionUpdate, r.handlePermissionRequest); err != nil {
+		if err := r.startAcpDriver(startCtx, curDrv); err != nil {
 			return nil, "", retired, fmt.Errorf("start %s acp driver: %w", adapter, err)
 		}
 		r.driverStarted[adapter] = true

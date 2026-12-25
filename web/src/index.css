@@ -4349,7 +4349,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 /* Shared readable surfaces for floating controls over prose. */
 :is(.pop, .cmdk, .menu, .toast, .modal-card, .ide-menu, .ref-pop, .tel-pop, .perm-pop, .ann-pop,
     .slash-command-menu, .arch-drop-menu, .topbar-art-menu, .sub-switcher-menu, .ov-switcher-menu,
-    .nt-pop, .rail-cmt-pop, .sess-more-menu, .rev-dialog) {
+    .nt-pop, .rail-cmt-pop, .sess-more-menu, .rev-dialog, .fp-dialog, .elicit-card) {
   background: var(--overlay); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
 }
 @media (min-width: 768px) and (max-width: 1100px) {
@@ -4887,6 +4887,110 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   white-space: pre-wrap;
   line-height: 1.5;
 }
+
+/* ACP Elicitation interactive prompt dock & collapsed summary */
+.elicit-dock {
+  flex: none; width: 100%; max-width: 780px; margin: 0 auto;
+  padding: 6px 20px 8px; display: flex; flex-direction: column; gap: 8px;
+}
+.sess-body.in-drawer .elicit-dock, .sess-body.compact .elicit-dock { padding: 6px 14px 8px; }
+.elicit-card {
+  border: 1px solid var(--line2); border-left: 2.5px solid var(--accent); border-radius: 10px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  max-height: min(46dvh, 400px); overflow-y: auto;
+}
+.elicit-card.is-pending-delivery { opacity: 0.85; }
+.elicit-hd { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.elicit-ico { flex: none; color: var(--accent); }
+.elicit-hd-title { font-size: 12.5px; font-weight: 550; color: var(--fg); flex: none; }
+.elicit-hd-msg { font-size: 11.5px; color: var(--muted); min-width: 0; }
+.elicit-desc { font-size: 12px; color: var(--fg2); line-height: 1.5; }
+.elicit-body { display: flex; flex-direction: column; gap: 12px; }
+.elicit-q { display: flex; flex-direction: column; gap: 6px; }
+.elicit-q-hd { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: 12.5px; line-height: 1.45; }
+.elicit-q-num { font-size: 10.5px; color: var(--muted); }
+.elicit-q-tag { font-size: 10.5px; color: var(--accent); padding: 1px 6px; border-radius: 99px; background: var(--accent-bg); }
+.elicit-q-title { color: var(--fg); font-weight: 500; }
+.elicit-q-req { color: var(--accent); font-size: 12px; }
+.elicit-opts { display: flex; flex-direction: column; gap: 4px; }
+.elicit-opt {
+  display: flex; align-items: flex-start; gap: 9px; width: 100%; padding: 7px 10px;
+  border-radius: 8px; border: 1px solid var(--line); background: transparent; text-align: left; color: var(--fg2);
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.elicit-opt:hover:not(:disabled) { background: var(--hover); border-color: var(--line2); color: var(--fg); }
+.elicit-opt.is-selected { background: var(--accent-bg); border-color: var(--accent-line); color: var(--fg); }
+.elicit-opt:disabled { opacity: 0.55; cursor: default; }
+.elicit-radio {
+  flex: none; width: 13px; height: 13px; margin-top: 2px; border-radius: 99px;
+  border: 1.5px solid var(--faint); position: relative;
+}
+.elicit-radio.is-selected { border-color: var(--accent); }
+.elicit-radio.is-selected::after { content: ''; position: absolute; inset: 2.5px; border-radius: 99px; background: var(--accent); }
+.elicit-chk {
+  flex: none; width: 14px; height: 14px; margin-top: 2px; border-radius: 4px;
+  border: 1.5px solid var(--faint); display: inline-flex; align-items: center; justify-content: center; color: var(--bg);
+}
+.elicit-chk.is-selected { border-color: var(--accent); background: var(--accent); }
+.elicit-opt-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.elicit-opt-lbl { font-size: 12.5px; color: inherit; line-height: 1.4; }
+.elicit-opt-desc { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.elicit-input { width: 100%; font-size: 12.5px; }
+.elicit-note-wrap { padding-top: 2px; }
+.elicit-note-wrap.is-required .elicit-input { border-color: var(--accent-line); }
+.elicit-bool { display: flex; gap: 6px; }
+.elicit-bool-btn { padding: 5px 14px; border-radius: 8px; border: 1px solid var(--line); font-size: 12px; color: var(--fg2); }
+.elicit-bool-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.elicit-bool-btn.is-selected { background: var(--accent-bg); border-color: var(--accent-line); color: var(--fg); }
+.elicit-ft { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
+.elicit-done { border-left: 1.5px solid var(--line2); padding-left: 9px; margin-block: 4px; }
+.elicit-done-sum { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; font-size: 12px; color: var(--muted); padding: 2px 0; min-width: 0; }
+.elicit-done-sum::-webkit-details-marker { display: none; }
+.elicit-done-sum:hover { color: var(--fg2); }
+.elicit-done[open] .proc-chev { transform: rotate(90deg); }
+.elicit-done-st { flex: none; font-weight: 500; color: var(--fg2); }
+.elicit-done-txt { min-width: 0; color: var(--muted); }
+.elicit-done-body { display: flex; flex-direction: column; gap: 4px; padding: 6px 0 4px 18px; font-size: 12px; }
+.elicit-done-row { display: flex; flex-direction: column; gap: 1px; }
+.elicit-done-q { font-size: 11px; color: var(--muted); }
+.elicit-done-a { color: var(--fg); white-space: pre-wrap; }
+
+/* Built-in File Preview Modal & Right-Click File Context Menu */
+.fp-layer { z-index: 120; }
+.fp-dialog {
+  position: relative; z-index: 1; width: min(1040px, 94vw); height: min(86dvh, 880px);
+  border: 1px solid var(--line2); border-radius: 12px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; overflow: hidden; animation: winin 0.14s ease;
+}
+.fp-hd { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px 9px 14px; background: var(--filament) bottom / 100% 1px no-repeat; min-width: 0; }
+.fp-hd-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.fp-name { font-size: 13px; font-weight: 550; color: var(--fg); flex-shrink: 0; max-width: 45%; }
+.fp-path { font-size: 11px; color: var(--faint); min-width: 0; }
+.fp-hd-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.fp-zoom-bar { display: flex; align-items: center; gap: 2px; }
+.fp-zoom-lbl { min-width: 44px; height: 26px; padding: 0 6px; border-radius: 6px; font-size: 11.5px; color: var(--fg2); }
+.fp-zoom-lbl:hover { background: var(--hover); color: var(--fg); }
+.fp-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.fp-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 32px; color: var(--muted); font-size: 12.5px; }
+.fp-md-scroll { flex: 1; overflow: auto; padding: 20px 24px 36px; }
+.fp-doc-paper { max-width: 780px; margin: 0 auto; }
+.fp-img-stage { flex: 1; min-height: 0; overflow: auto; display: flex; padding: 20px; }
+.fp-img-stage.is-fit { align-items: center; justify-content: center; }
+.fp-img-stage.is-fit .fp-img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
+.fp-img-stage.is-zoomed .fp-img { margin: auto; cursor: zoom-out; }
+.fp-img { border-radius: 6px; }
+.fp-code-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.fp-code-bar { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 6px 14px; font-size: 11px; background: var(--filament) bottom / 100% 1px no-repeat; }
+.fp-code-wrap { flex: 1; overflow: auto; padding: 10px 0 24px; font-size: 12px; line-height: 1.6; }
+.fp-code-line { display: flex; padding: 0 14px 0 0; min-width: max-content; }
+.fp-code-line.is-hl { background: var(--accent-bg); }
+.fp-ln { flex: none; width: 52px; padding-right: 12px; text-align: right; color: var(--faint); user-select: none; }
+.fp-lt { white-space: pre; color: var(--fg); }
+.fp-ft { flex: none; display: flex; align-items: center; gap: 12px; padding: 6px 14px; font-size: 11px; background: var(--filament) top / 100% 1px no-repeat; }
+.file-ctx-menu { z-index: 160; }
+.fc-row.is-interactive .fc-path-btn { text-align: left; color: var(--fg2); cursor: pointer; }
+.fc-row.is-interactive .fc-path-btn:hover { color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
+.md-local-img-btn { display: inline-block; margin-block: 6px; }
 
 @media (prefers-reduced-motion: reduce) {
   .tryment-stage, .tryment-ring, .tryment-date, .tl, .drill-banner, .composer, .h8-prompt-wrap, .rest-rail, .react-bar, .react-chip, .is-anchor-flash, .voice-rec-dot {

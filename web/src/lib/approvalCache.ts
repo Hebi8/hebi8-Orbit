@@ -51,11 +51,13 @@ export function mergeApprovalMonotonic(current: ApprovalView | undefined, incomi
       ...incoming,
       state: current.state,
       selectedOptionId: current.selectedOptionId || incoming.selectedOptionId,
+      elicitation: current.elicitation ?? incoming.elicitation,
     };
   }
   return {
     ...incoming,
     selectedOptionId: incoming.selectedOptionId || current.selectedOptionId,
+    elicitation: incoming.elicitation ?? current.elicitation,
   };
 }
 

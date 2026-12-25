@@ -163,3 +163,22 @@ func (b *desktopBridge) RevealDownload(ctx context.Context, path string) error {
 	mygo.Shell.ShowItemInFolder(path)
 	return nil
 }
+
+func (b *desktopBridge) RevealLocalPath(ctx context.Context, path string) error {
+	if _, err := b.authorize(ctx); err != nil {
+		return err
+	}
+	target, ok := canRevealLocalPath(path)
+	if !ok {
+		return errors.New("本地文件或目录不存在")
+	}
+	mygo.Shell.ShowItemInFolder(target)
+	return nil
+}
+
+func (b *desktopBridge) OpenInIDE(ctx context.Context, req OpenIDERequest) (OpenIDEResponse, error) {
+	if _, err := b.authorize(ctx); err != nil {
+		return OpenIDEResponse{}, err
+	}
+	return openIDEWithLookup(ctx, req, findIDECLI, openExternal)
+}

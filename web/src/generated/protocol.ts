@@ -75,8 +75,11 @@ export type AnnotationSource = (typeof AnnotationSourceValues)[number];
 export const AnnotationStatusValues = ["open", "queued", "addressed", "wontfix", "stale"] as const;
 export type AnnotationStatus = (typeof AnnotationStatusValues)[number];
 
-export const ApprovalKindValues = ["acp_tool_permission", "hetz_deploy", "external_action"] as const;
+export const ApprovalKindValues = ["acp_tool_permission", "acp_elicitation", "hetz_deploy", "external_action"] as const;
 export type ApprovalKind = (typeof ApprovalKindValues)[number];
+
+export const ElicitationActionValues = ["accept", "decline", "cancel"] as const;
+export type ElicitationAction = (typeof ElicitationActionValues)[number];
 
 export const ApprovalRequestedByValues = ["agent", "pa", "human"] as const;
 export type ApprovalRequestedBy = (typeof ApprovalRequestedByValues)[number];
@@ -992,6 +995,11 @@ export interface ApprovalOption {
   kind: string;
 }
 
+export interface ElicitationDecision {
+  action: ElicitationAction;
+  content?: Record<string, unknown>;
+}
+
 export interface ApprovalView {
   approvalId: string;
   projectId: string;
@@ -1013,6 +1021,7 @@ export interface ApprovalView {
   selectedOptionId?: string;
   decidedBy?: ApprovalDecidedBy | null;
   decisionNote?: string;
+  elicitation?: ElicitationDecision | null;
   expiresAt: number;
   createdAt: number;
   decidedAt?: number | null;
@@ -1508,6 +1517,7 @@ export interface DecideApprovalRequest {
   expectedAttemptId: string;
   expectedPayloadSha256: string;
   note?: string;
+  elicitation?: ElicitationDecision | null;
 }
 
 export interface DecideApprovalResponse {
@@ -2649,6 +2659,7 @@ export interface ApprovalDecisionPayload {
   optionId: string;
   decidedBy: ApprovalDecidedBy;
   expired?: boolean;
+  elicitation?: ElicitationDecision | null;
 }
 
 export interface HubWelcomeReconcile {
@@ -2731,6 +2742,7 @@ export interface ApprovalDecisionFrame {
   optionId: string;
   decidedBy: ApprovalDecidedBy;
   expired?: boolean;
+  elicitation?: ElicitationDecision | null;
 }
 
 export interface BoardMessageDispatchFrame {

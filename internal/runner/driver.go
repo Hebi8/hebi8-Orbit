@@ -28,7 +28,16 @@ type PermissionWriteMeta struct {
 	WriteDoneCh <-chan error
 }
 
+// ElicitationWriteMeta carries the ACP JSON-RPC request ID, stdio write-completion channel (B6),
+// and the wire-order property key list captured from requestedSchema.properties.
+type ElicitationWriteMeta struct {
+	RPCID       string
+	WriteDoneCh <-chan error
+	FieldOrder  []string
+}
+
 type permWriteMetaContextKey struct{}
+type elicitWriteMetaContextKey struct{}
 type sessionMCPServersContextKey struct{}
 type sessionMCPAttachReportContextKey struct{}
 
@@ -163,23 +172,75 @@ func PermissionWriteMetaFromContext(ctx context.Context) (PermissionWriteMeta, b
 	return meta, ok
 }
 
+// WithElicitationWriteMeta attaches ElicitationWriteMeta to an elicitation handler context.
+func WithElicitationWriteMeta(ctx context.Context, meta ElicitationWriteMeta) context.Context {
+	return context.WithValue(ctx, elicitWriteMetaContextKey{}, meta)
+}
+
+// ElicitationWriteMetaFromContext extracts ElicitationWriteMeta if provided by the ACP driver.
+func ElicitationWriteMetaFromContext(ctx context.Context) (ElicitationWriteMeta, bool) {
+	if ctx == nil {
+		return ElicitationWriteMeta{}, false
+	}
+	meta, ok := ctx.Value(elicitWriteMetaContextKey{}).(ElicitationWriteMeta)
+	return meta, ok
+}
+
 type permRPCEntry struct {
 	rpcID       string
 	writeDoneCh chan error
 }
 
+type elicitRPCEntry struct {
+	rpcID       string
+	writeDoneCh chan error
+	fieldOrder  []string
+}
+
 type rpcPermTracker struct {
-	mu          sync.Mutex
-	pendingKeys map[string][]permRPCEntry
-	waitersByID map[string]chan error
-	closed      bool
+	mu            sync.Mutex
+	pendingKeys   map[string][]permRPCEntry
+	pendingElicit map[string][]elicitRPCEntry
+	waitersByID   map[string]chan error
+	closed        bool
 }
 
 func newRPCPermTracker() *rpcPermTracker {
 	return &rpcPermTracker{
-		pendingKeys: map[string][]permRPCEntry{},
-		waitersByID: map[string]chan error{},
+		pendingKeys:   map[string][]permRPCEntry{},
+		pendingElicit: map[string][]elicitRPCEntry{},
+		waitersByID:   map[string]chan error{},
 	}
+}
+
+func extractJSONObjectKeys(raw json.RawMessage) []string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil {
+		return nil
+	} else if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	var keys []string
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			break
+		}
+		keys = append(keys, key)
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			break
+		}
+	}
+	return keys
 }
 
 func (t *rpcPermTracker) observeInboundLine(line []byte) {
@@ -187,38 +248,64 @@ func (t *rpcPermTracker) observeInboundLine(line []byte) {
 	if len(line) == 0 || line[0] != '{' {
 		return
 	}
-	var msg struct {
+	var head struct {
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
-		Params struct {
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(line, &head); err != nil {
+		return
+	}
+	rpcID := strings.TrimSpace(string(head.ID))
+	if rpcID == "" || rpcID == "null" {
+		return
+	}
+	switch head.Method {
+	case "session/request_permission":
+		var params struct {
 			SessionID string `json:"sessionId"`
 			ToolCall  struct {
 				ToolCallID string `json:"toolCallId"`
 			} `json:"toolCall"`
-		} `json:"params"`
+		}
+		if err := json.Unmarshal(head.Params, &params); err != nil {
+			return
+		}
+		key := params.SessionID + "|" + params.ToolCall.ToolCallID
+		ch := make(chan error, 1)
+		t.mu.Lock()
+		if !t.closed {
+			t.pendingKeys[key] = append(t.pendingKeys[key], permRPCEntry{rpcID: rpcID, writeDoneCh: ch})
+			t.waitersByID[rpcID] = ch
+		} else {
+			ch <- io.ErrClosedPipe
+			close(ch)
+		}
+		t.mu.Unlock()
+	case "elicitation/create":
+		var params struct {
+			SessionID       string `json:"sessionId"`
+			ToolCallID      string `json:"toolCallId"`
+			RequestedSchema struct {
+				Properties json.RawMessage `json:"properties"`
+			} `json:"requestedSchema"`
+		}
+		if err := json.Unmarshal(head.Params, &params); err != nil || params.SessionID == "" {
+			return
+		}
+		key := params.SessionID + "|" + params.ToolCallID
+		order := extractJSONObjectKeys(params.RequestedSchema.Properties)
+		ch := make(chan error, 1)
+		t.mu.Lock()
+		if !t.closed {
+			t.pendingElicit[key] = append(t.pendingElicit[key], elicitRPCEntry{rpcID: rpcID, writeDoneCh: ch, fieldOrder: order})
+			t.waitersByID[rpcID] = ch
+		} else {
+			ch <- io.ErrClosedPipe
+			close(ch)
+		}
+		t.mu.Unlock()
 	}
-	if err := json.Unmarshal(line, &msg); err != nil {
-		return
-	}
-	if msg.Method != "session/request_permission" {
-		return
-	}
-	rpcID := strings.TrimSpace(string(msg.ID))
-	if rpcID == "" || rpcID == "null" {
-		return
-	}
-	key := msg.Params.SessionID + "|" + msg.Params.ToolCall.ToolCallID
-	ch := make(chan error, 1)
-
-	t.mu.Lock()
-	if !t.closed {
-		t.pendingKeys[key] = append(t.pendingKeys[key], permRPCEntry{rpcID: rpcID, writeDoneCh: ch})
-		t.waitersByID[rpcID] = ch
-	} else {
-		ch <- io.ErrClosedPipe
-		close(ch)
-	}
-	t.mu.Unlock()
 }
 
 func (t *rpcPermTracker) claim(sessionID, toolCallID string) (PermissionWriteMeta, bool) {
@@ -236,6 +323,23 @@ func (t *rpcPermTracker) claim(sessionID, toolCallID string) (PermissionWriteMet
 		t.pendingKeys[key] = list[1:]
 	}
 	return PermissionWriteMeta{RPCID: entry.rpcID, WriteDoneCh: entry.writeDoneCh}, true
+}
+
+func (t *rpcPermTracker) claimElicitation(sessionID, toolCallID string) (ElicitationWriteMeta, bool) {
+	key := sessionID + "|" + toolCallID
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	list := t.pendingElicit[key]
+	if len(list) == 0 {
+		return ElicitationWriteMeta{}, false
+	}
+	entry := list[0]
+	if len(list) == 1 {
+		delete(t.pendingElicit, key)
+	} else {
+		t.pendingElicit[key] = list[1:]
+	}
+	return ElicitationWriteMeta{RPCID: entry.rpcID, WriteDoneCh: entry.writeDoneCh, FieldOrder: entry.fieldOrder}, true
 }
 
 func (t *rpcPermTracker) observeOutboundLine(line []byte, writeErr error) {
@@ -282,6 +386,7 @@ func (t *rpcPermTracker) closeAll(err error) {
 	waiters := t.waitersByID
 	t.waitersByID = map[string]chan error{}
 	t.pendingKeys = map[string][]permRPCEntry{}
+	t.pendingElicit = map[string][]elicitRPCEntry{}
 	t.mu.Unlock()
 	for _, ch := range waiters {
 		ch <- err
@@ -358,6 +463,14 @@ type SessionUpdateHandler func(ctx context.Context, note acp.SessionNotification
 // PermissionHandler handles ACP session/request_permission RPCs from the agent.
 type PermissionHandler func(ctx context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error)
 
+// ElicitationHandler handles ACP elicitation/create RPCs from the agent.
+type ElicitationHandler func(ctx context.Context, req acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error)
+
+// ElicitationCapableDriver is optionally implemented by ACP drivers supporting elicitation/create.
+type ElicitationCapableDriver interface {
+	SetElicitationHandler(onElicit ElicitationHandler)
+}
+
 // AcpAdapterDriver abstracts an upstream standard ACP process (agy, claude-agent-acp, codex-acp, or FakeAcpDriver).
 type AcpAdapterDriver interface {
 	Start(ctx context.Context, onUpdate SessionUpdateHandler, onPerm PermissionHandler) error
@@ -420,6 +533,14 @@ type AgyAcpDriver struct {
 	pendingTitles   map[acp.SessionId]string
 	onUpdate        SessionUpdateHandler
 	onPerm          PermissionHandler
+	onElicit        ElicitationHandler
+}
+
+// SetElicitationHandler registers the callback for inbound ACP elicitation/create RPCs.
+func (d *AgyAcpDriver) SetElicitationHandler(onElicit ElicitationHandler) {
+	d.mu.Lock()
+	d.onElicit = onElicit
+	d.mu.Unlock()
 }
 
 // NewAdapterDriver constructs an ACP driver configured with sensible defaults for agy, claude, or codex.
@@ -550,6 +671,9 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	initResp, err := conn.Initialize(initCtx, acp.InitializeRequest{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		ClientCapabilities: acp.ClientCapabilities{
+			Elicitation: &acp.ElicitationCapabilities{
+				Form: &acp.ElicitationFormCapabilities{},
+			},
 			Fs: acp.FileSystemCapabilities{
 				ReadTextFile:  false,
 				WriteTextFile: false,
@@ -1027,7 +1151,23 @@ func (b *acpClientBridge) CompleteElicitation(ctx context.Context, params acp.Co
 }
 
 func (b *acpClientBridge) CreateElicitation(ctx context.Context, params acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
-	return acp.CreateElicitationResponse{}, errors.New("elicitation not supported")
+	b.driver.mu.Lock()
+	handler := b.driver.onElicit
+	tracker := b.driver.permTracker
+	b.driver.mu.Unlock()
+	if handler == nil {
+		return acp.CreateElicitationResponse{Cancel: &acp.CreateElicitationCancel{Action: "cancel"}}, nil
+	}
+	if tracker != nil && params.Form != nil && params.Form.Session != nil {
+		toolCallID := ""
+		if params.Form.Session.ToolCallId != nil {
+			toolCallID = string(*params.Form.Session.ToolCallId)
+		}
+		if meta, ok := tracker.claimElicitation(string(params.Form.Session.SessionId), toolCallID); ok {
+			ctx = WithElicitationWriteMeta(ctx, meta)
+		}
+	}
+	return handler(ctx, params)
 }
 
 func (b *acpClientBridge) ReadTextFile(ctx context.Context, params acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {

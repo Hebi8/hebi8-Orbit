@@ -1,4 +1,5 @@
 import { isPreview, workspaceKey } from '../preview/mode.ts';
+import { resolveWorkspaceRootForFile } from './fileLinks.ts';
 import type {
   BoardMemberCursor,
   ChildTaskView,
@@ -17,13 +18,17 @@ export interface ResolvedSshHost {
 
 export interface IDEJumpResult {
   uri: string;
+  scheme: IDEScheme;
   mode: 'local' | 'ssh';
   targetMachine: string;
   sshHost?: string;
+  remoteAuthority?: string;
   sshSource?: SSHHostSource;
   targetLabel: '只读快照' | '工作目录';
   resolvedPath: string;
+  workspaceRoot?: string;
   line?: number;
+  column?: number;
 }
 
 export const IDE_OPTIONS: { id: IDEScheme; label: string }[] = [
@@ -259,10 +264,12 @@ export function buildIDEJump(params: {
   if (isLocal) {
     return {
       uri: `${proto}://file${encodedPath}${lineSuffix}`,
+      scheme: proto,
       mode: 'local',
       targetMachine,
       targetLabel,
       resolvedPath: fullPath,
+      workspaceRoot: normalizedBase,
       line: file && line && line > 0 ? line : undefined,
     };
   }
@@ -277,12 +284,15 @@ export function buildIDEJump(params: {
 
   return {
     uri: buildRemoteUri(proto, resolved.host, encodedPath, lineSuffix),
+    scheme: proto,
     mode: 'ssh',
     targetMachine,
     sshHost: resolved.host,
+    remoteAuthority: proto === 'zed' ? undefined : formatVsCodeRemoteAuthority(resolved.host),
     sshSource: resolved.source,
     targetLabel,
     resolvedPath: fullPath,
+    workspaceRoot: normalizedBase,
     line: file && line && line > 0 ? line : undefined,
   };
 }
@@ -324,7 +334,7 @@ export function buildProjectIDEJump(params: {
   const encodedPath = encodeURIPathSegments(fullPath);
   const effectiveLocal = resolveEffectiveLocalMachineId(machines, localMachineId);
   if (effectiveLocal && effectiveLocal === targetMachine) {
-    return { uri: `${proto}://file${encodedPath}`, mode: 'local', targetMachine, targetLabel: '工作目录', resolvedPath: fullPath };
+    return { uri: `${proto}://file${encodedPath}`, scheme: proto, mode: 'local', targetMachine, targetLabel: '工作目录', resolvedPath: fullPath, workspaceRoot: fullPath };
   }
   const machineObj = machines.find((m) => m.machineId === targetMachine);
   const resolved = resolveEffectiveSshHost({
@@ -335,12 +345,15 @@ export function buildProjectIDEJump(params: {
   });
   return {
     uri: buildRemoteUri(proto, resolved.host, encodedPath, ''),
+    scheme: proto,
     mode: 'ssh',
     targetMachine,
     sshHost: resolved.host,
+    remoteAuthority: proto === 'zed' ? undefined : formatVsCodeRemoteAuthority(resolved.host),
     sshSource: resolved.source,
     targetLabel: '工作目录',
     resolvedPath: fullPath,
+    workspaceRoot: fullPath,
   };
 }
 
@@ -354,6 +367,9 @@ export function buildFileIDEJump(params: {
   path: string;
   line?: number;
   column?: number;
+  workspaceRoot?: string | null;
+  worktreePath?: string | null;
+  projectRoots?: readonly string[];
   machineId?: string;
   localMachineId?: string;
   hubCurrentMachineId?: string;
@@ -367,6 +383,9 @@ export function buildFileIDEJump(params: {
     path,
     line,
     column,
+    workspaceRoot,
+    worktreePath,
+    projectRoots,
     machineId,
     localMachineId = '',
     hubCurrentMachineId,
@@ -387,6 +406,12 @@ export function buildFileIDEJump(params: {
   const validCol =
     validLine && typeof column === 'number' && Number.isInteger(column) && column > 0 ? column : undefined;
   const lineSuffix = validLine ? (validCol ? `:${validLine}:${validCol}` : `:${validLine}`) : '';
+  const resolvedWorkspace = resolveWorkspaceRootForFile({
+    filePath: fullPath,
+    worktreePath,
+    workspaceRoot,
+    projectRoots,
+  });
 
   const targetMachine = (machineId ?? '').trim();
   const effectiveLocal = resolveClientLocalMachineId({
@@ -401,11 +426,14 @@ export function buildFileIDEJump(params: {
   if (isLocal) {
     return {
       uri: `${proto}://file${encodedPath}${lineSuffix}`,
+      scheme: proto,
       mode: 'local',
       targetMachine,
       targetLabel: '工作目录',
       resolvedPath: fullPath,
+      workspaceRoot: resolvedWorkspace,
       line: validLine,
+      column: validCol,
     };
   }
 
@@ -419,13 +447,17 @@ export function buildFileIDEJump(params: {
 
   return {
     uri: buildRemoteUri(proto, resolved.host, encodedPath, lineSuffix),
+    scheme: proto,
     mode: 'ssh',
     targetMachine,
     sshHost: resolved.host,
+    remoteAuthority: proto === 'zed' ? undefined : formatVsCodeRemoteAuthority(resolved.host),
     sshSource: resolved.source,
     targetLabel: '工作目录',
     resolvedPath: fullPath,
+    workspaceRoot: resolvedWorkspace,
     line: validLine,
+    column: validCol,
   };
 }
 

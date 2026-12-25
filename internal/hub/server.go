@@ -615,6 +615,7 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/machines/{machineId}/agents/{adapter}/auth/{sessionId}/cancel", s.handleCancelAgentAuth)
 		api.Patch("/machines/{machineId}/agents/{adapter}", s.handleUpdateMachineAgent)
 		api.Get("/machines/{machineId}/dirs", s.handleListMachineDirs)
+		api.Get("/machines/{machineId}/file", s.handleReadMachineFile)
 		api.Get("/machines/{machineId}/ssh-candidates", s.handleGetMachineSSHCandidates)
 
 		api.Post("/projects", s.handleCreateProject)
