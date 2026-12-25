@@ -4,8 +4,8 @@ import { nextHttpRequestStamp, parseHubSeqHeader, recordHttpHubSeq } from './fre
 import { isCurfewActive } from './orbit';
 import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
 import type {
-  GateInput, RSSInput, RSSPollResult, RSSSource, Schedule, ScheduleInput, Subscription,
-  SubscriptionInput, WakeGate, WebhookInput, WebhookSource,
+  GateInput, GitHubPollResult, GitHubSource, GitHubSourceInput, RSSInput, RSSPollResult, RSSSource,
+  Schedule, ScheduleInput, Subscription, SubscriptionInput, WakeGate, WebhookInput, WebhookSource,
 } from './bus';
 import type {
   Adapter,
@@ -456,6 +456,19 @@ export const api = {
   },
   deleteBusRSS(sourceId: string): Promise<{ source_id: string; deleted: boolean }> {
     return apiFetch(`${bus}/rss/${enc(sourceId)}`, { method: 'DELETE' });
+  },
+  listBusGitHub(): Promise<{ sources: GitHubSource[] }> {
+    return apiFetch(`${bus}/github`);
+  },
+  upsertBusGitHub(input: GitHubSourceInput): Promise<{ source: GitHubSource }> {
+    return apiFetch(`${bus}/github`, { method: 'POST', json: { action: 'upsert', ...input } });
+  },
+  async pollBusGitHubNow(sourceId: string): Promise<{ results: GitHubPollResult[]; source?: GitHubSource }> {
+    if (!sourceId.trim()) throw new ApiError(400, 'ERR_INVALID_INPUT', '请选择来源');
+    return apiFetch(`${bus}/github`, { method: 'POST', json: { action: 'poll_now', source_id: sourceId } });
+  },
+  deleteBusGitHub(sourceId: string): Promise<{ source_id: string; deleted: boolean }> {
+    return apiFetch(`${bus}/github/${enc(sourceId)}`, { method: 'DELETE' });
   },
   listBusSubscriptions({ mailboxId, topicId, includeInactive = false }: {
     mailboxId?: string; topicId?: string; includeInactive?: boolean;

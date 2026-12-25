@@ -1,5 +1,5 @@
 import type { BusFeedItemView, BusMessagePeekView, BusWakeTicketView } from '../generated/protocol';
-import type { RSSSource, Schedule, Subscription, WakeGate, WebhookSource } from '../lib/bus';
+import type { GitHubSource, RSSSource, Schedule, Subscription, WakeGate, WebhookSource } from '../lib/bus';
 import { parseCron } from '../pages/pipelines/scheduleRules';
 
 export const busPresets = [
@@ -49,6 +49,12 @@ export function busFixtures(now: number, main: string) {
     { ...times, source_id: 'notes', title: '', feed_url: 'https://example.com/notes.xml',
       topic_id: 'rss:notes', enabled: false, poll_interval_sec: 900, last_polled_at: 0, next_poll_at: 0, consecutive_failures: 0 },
   ];
+  const githubSources: GitHubSource[] = [
+    { ...times, source_id: 'example-org-orbit-app', repo: 'example-org/orbit-app',
+      events: ['workflow_runs', 'releases'], branch_filter: 'master', workflow_filter: '',
+      mode: 'inbox', topic_id: 'github:example-org/orbit-app', poll_interval_sec: 30,
+      enabled: true, consecutive_failures: 0, last_polled_at: now - 18_000, next_poll_at: now + 12_000 },
+  ];
   const subscription = { ...times, active: true, wake_filter: '', cursor_seq: 42 };
   const subscriptions: Subscription[] = [
     { ...subscription, mailbox_id: main, topic_id: 'rss:releases', wake_mode: 'never', unread: 2 },
@@ -71,6 +77,9 @@ export function busFixtures(now: number, main: string) {
   const schedules: Schedule[] = [
     { ...schedule, schedule_id: 'sc-check', target_id: 'task:cache', title: '复查离线回读', body: '检查缓存是否仍可读取。',
       owner_mailbox_id: 'task:lunar', next_run_at: now + 720_000, run_at_ms: now + 720_000 },
+    { ...schedule, schedule_id: 'sc-context-watch', target_id: 'task:context', title: '晚间构建与依赖检查',
+      body: '检查主干依赖和 CI 状态，无变化保持静默。', owner_mailbox_id: 'task:context',
+      rule_kind: 'interval', interval_sec: 1800, max_runs: 0, next_run_at: now + 1_200_000 },
     { ...schedule, schedule_id: 'sc-hour', target_id: 'spawn:orbit', title: '构建巡检', body: '核验本轮构建。', meta: { spawn },
       rule_kind: 'interval', interval_sec: 3600, run_count: 3, max_runs: 8, last_run_at: now - 420_000, next_run_at: now + 3_180_000 },
     { ...schedule, schedule_id: 'sc-brief', target_id: 'daily:brief', target_kind: 'topic', title: '工作日晨报', body: '晨报 · 今日交付情况',
@@ -112,5 +121,5 @@ export function busFixtures(now: number, main: string) {
     body: i === 0 ? '缓存核对请求已达自动跳数上限。' : i === 1 ? '静默广播 · 文件索引完成。' : `回读记录 ${i + 1} · 离线样本可用`,
     state: 'unread', createdAt: now - (23 - i) * 5000,
   }));
-  return { webhooks, feeds, subscriptions, schedules, gates, tickets, messages, items };
+  return { webhooks, feeds, githubSources, subscriptions, schedules, gates, tickets, messages, items };
 }

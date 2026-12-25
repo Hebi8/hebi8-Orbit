@@ -645,6 +645,7 @@ func TestSubsession_RepairDanglingLegacyAttemptForeignKeys(t *testing.T) {
 			error_detail TEXT,
 			token_usage_json TEXT,
 			session_reset_reason TEXT NOT NULL DEFAULT '',
+			turn_presence_mode TEXT NOT NULL DEFAULT '',
 			started_at INTEGER NOT NULL,
 			finished_at INTEGER,
 			runner_instance_id TEXT,

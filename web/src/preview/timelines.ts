@@ -431,6 +431,72 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
         manifest: { filesChanged: 0, insertions: 0, deletions: 0, blobs: [blobs[3], blobs[4]] },
       });
     }
+    if (id === 'context') {
+      tl.task.humanSubscribed = true;
+      customTurn(
+        tl,
+        '[Bus Wakeup · timer]\n\nDirect messages:\n- from schedule:sc-context-watch (msg_id=msg-ctx-1): 检查主干依赖与 CI 状态，无变化保持静默',
+        {
+          triggerKind: 'followup',
+          initiatorActorKind: 'system',
+          turnPresenceMode: 'subscribed_wakeup',
+          busWakeReason: 'timer',
+          busWakeTicketId: 'wt-ctx-silent-1',
+          startedAt: now - 480_000,
+          finishedAt: now - 472_000,
+          tokenUsage: { input: 1_600, cachedRead: 7_200, output: 50 },
+        },
+        (att, event) => {
+          event('acp.thought_batch', { text: '核对工作流运行队列，尚在执行中，保持静默不打扰用户。' });
+          event('acp.tool_call', { toolCallId: `step-${att.attemptId}-1`, name: 'shell', title: 'check-ci-queue', status: 'completed' });
+          event('acp.message_batch', { text: '队列仍在运行，无新动态，保持静默。' });
+          return undefined;
+        },
+      );
+      customTurn(
+        tl,
+        '[Bus Wakeup · timer]\n\nDirect messages:\n- from schedule:sc-context-watch (msg_id=msg-ctx-2): 检查主干依赖与 CI 状态，无变化保持静默',
+        {
+          triggerKind: 'followup',
+          initiatorActorKind: 'system',
+          turnPresenceMode: 'subscribed_wakeup',
+          busWakeReason: 'timer',
+          busWakeTicketId: 'wt-ctx-silent-2',
+          startedAt: now - 240_000,
+          finishedAt: now - 234_000,
+          tokenUsage: { input: 1_550, cachedRead: 7_400, output: 40 },
+        },
+        (att, event) => {
+          event('acp.thought_batch', { text: '二次检查依赖更新与测试状态，暂无新动态，继续静默等待。' });
+          event('acp.tool_call', { toolCallId: `step-${att.attemptId}-1`, name: 'shell', title: 'check-ci-queue', status: 'completed' });
+          return undefined;
+        },
+      );
+      customTurn(
+        tl,
+        '[Bus Wakeup · feed_alert]\n\nSubscribed feed alerts:\n- [example-org/orbit-app] CI · success',
+        {
+          triggerKind: 'followup',
+          initiatorActorKind: 'system',
+          turnPresenceMode: 'subscribed_wakeup',
+          busWakeReason: 'feed_alert',
+          busWakeTicketId: 'wt-ctx-say-1',
+          startedAt: now - 60_000,
+          finishedAt: now - 52_000,
+          tokenUsage: { input: 2_100, cachedRead: 8_100, output: 110 },
+        },
+        (_att, event) => {
+          event('acp.thought_batch', { text: '收到主干 CI 通过事件，按需用 bus_say 通知用户。' });
+          const sayEv = event('acp.message_batch', {
+            text: '刚刚监控到 `example-org/orbit-app` 主干 CI 已全部通过，可以继续下一步验证。',
+            source: 'bus_say',
+            phase: 'final_answer',
+          });
+          event('acp.message_batch', { text: '已通过 bus_say 通知用户。' });
+          return sayEv.eventId;
+        },
+      );
+    }
     if (id === 'archive') tl.task.archivedAt = now - 1_800_000;
   }
 

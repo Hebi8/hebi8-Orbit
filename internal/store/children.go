@@ -1693,6 +1693,7 @@ CREATE TABLE attempts_v7_rebuild (
   late_terminal_state TEXT NOT NULL DEFAULT '',
   late_completed_at   INTEGER NOT NULL DEFAULT 0,
   session_reset_reason TEXT NOT NULL DEFAULT '',
+  turn_presence_mode  TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
   UNIQUE (task_id, attempt_no),
   UNIQUE (attempt_id, task_id, project_id)

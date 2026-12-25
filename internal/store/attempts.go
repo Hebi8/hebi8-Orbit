@@ -15,6 +15,7 @@ import (
 // AttemptRecord extends AttemptView with internal scheduling & lease fields.
 type AttemptRecord struct {
 	protocol.AttemptView
+	InitiatorActorID             string
 	WBSessionID                  string
 	ProviderSessionID            string
 	SessionCWD                   string
@@ -412,8 +413,15 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 
 	// Enforce active child quota uniformly across ALL attempt creation & reactivation paths
 	// (CreateTask, follow-up, retry, queue dispatch, annotation dispatch).
-	var taskParentID sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT parent_task_id FROM tasks WHERE task_id = ?`, p.TaskID).Scan(&taskParentID); err != nil {
+	var taskParentID, taskDelegatedByAttID, taskCreatedBy, taskGoal sql.NullString
+	var humanSubInt int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT t.parent_task_id, t.delegated_by_attempt_id, t.created_by, t.goal,
+		       COALESCE(h.human_subscribed, 0)
+		FROM tasks t
+		LEFT JOIN human_participated_tasks h ON h.task_id = t.task_id AND h.active = 1
+		WHERE t.task_id = ?
+	`, p.TaskID).Scan(&taskParentID, &taskDelegatedByAttID, &taskCreatedBy, &taskGoal, &humanSubInt); err != nil {
 		return AttemptRecord{}, protocol.EventRecord{}, err
 	}
 	if taskParentID.Valid && strings.TrimSpace(taskParentID.String) != "" {
@@ -825,6 +833,28 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		isoVal = string(p.Isolation)
 	}
 
+	previewAtt := protocol.AttemptView{
+		AttemptID:   attemptID,
+		TaskID:      p.TaskID,
+		ProjectID:   p.ProjectID,
+		AttemptNo:   nextAttemptNo,
+		TriggerKind: p.TriggerKind,
+		PromptText:  extractBoundedPromptTextForTrigger(p.TriggerKind, string(payloadBytes)),
+	}
+	if previewAtt.PromptText == "" && p.TriggerKind == protocol.TriggerInitial && taskGoal.Valid {
+		previewAtt.PromptText = truncatePromptText(taskGoal.String)
+	}
+	previewAtt.DelegatedFromTaskID, previewAtt.DelegatedRelation = extractDelegatedOrigin(string(payloadBytes))
+	ProjectAttemptInitiatorForView(
+		&previewAtt,
+		string(payloadBytes),
+		taskParentID.String,
+		taskDelegatedByAttID.String,
+		protocol.TaskCreatedBy(taskCreatedBy.String),
+		taskGoal.String,
+	)
+	turnPresenceMode := ResolveTurnPresenceMode(previewAtt, string(payloadBytes), taskParentID.String, humanSubInt != 0, p.Prompt)
+
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO attempts (
 			attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
@@ -832,13 +862,15 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			wb_session_id, trigger_kind, trigger_payload_json, worktree_path,
 			input_delivery_id, pinned_input_delivery, base_sha, state, lease_token, lease_expires_at,
 			last_acked_outbox, started_at,
-			desired_config_json, required_resources_json, anchor_json, session_reset_reason
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'leased', ?, ?, 0, ?, ?, ?, ?, ?)
+			desired_config_json, required_resources_json, anchor_json, session_reset_reason,
+			turn_presence_mode
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'leased', ?, ?, 0, ?, ?, ?, ?, ?, ?)
 	`, attemptID, p.TaskID, p.ProjectID, nextAttemptNo, machineID, string(p.Adapter),
 		partVal, locVal, isoVal,
 		wbSessionVal, string(p.TriggerKind), string(payloadBytes), worktreeVal,
 		inputDlvVal, p.PinInputDelivery, baseSHAVal, leaseToken, leaseExpiresAt, p.Now,
-		string(cfgBytes), string(reqResBytes), anchorVal, string(sessionResetReason))
+		string(cfgBytes), string(reqResBytes), anchorVal, string(sessionResetReason),
+		turnPresenceMode)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("%w: %v", ErrConflict, err)
@@ -930,7 +962,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	var adapter, trigger, state string
 	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
 	var wbSessID, worktree, inputDlv, baseSHA, outDlv, compSrc, errCode, errDetail sql.NullString
-	var runnerInst, resumeState, targetEnv, deployPhase, execDisp, lateTerm, resetReason sql.NullString
+	var runnerInst, resumeState, targetEnv, deployPhase, execDisp, lateTerm, resetReason, turnPresenceMode sql.NullString
 	var cancelReasonKind, steerInputID, hebi8InboxAckJSON sql.NullString
 	var attCfgJSON, attReqResJSON, attAnchorJSON sql.NullString
 	var provSID, sessCWD, taskCfgJSON, taskReqResJSON sql.NullString
@@ -948,6 +980,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		       a.state, a.resume_state, a.completion_source, a.lease_token, a.lease_expires_at,
 		       a.last_acked_outbox, a.prompt_dispatched, a.dispatched_decision_seq, a.runner_instance_id, a.error_code, a.error_detail,
 		       a.execution_disposition, a.late_terminal_state, a.late_completed_at, a.session_reset_reason,
+		       a.turn_presence_mode,
 		       a.dispatched_at, a.runner_received_at, a.last_renewed_at, a.pending_outbox_at, a.reconciled_at,
 		       a.started_at, a.finished_at,
 		       a.cancel_requested, a.cancel_reason_kind, a.steer_input_id, a.hebi8_inbox_ack_json,
@@ -967,6 +1000,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 		&state, &resumeState, &compSrc, &a.LeaseToken, &a.LeaseExpiresAt,
 		&a.LastAckedOutbox, &promptDispatched, &dispatchedDecisionSeq, &runnerInst, &errCode, &errDetail,
 		&execDisp, &lateTerm, &a.LateCompletedAt, &resetReason,
+		&turnPresenceMode,
 		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
 		&a.StartedAt, &finishedAt,
 		&cancelRequested, &cancelReasonKind, &steerInputID, &hebi8InboxAckJSON,
@@ -1013,6 +1047,10 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	a.ChildResult = extractChildResultMeta(a.TriggerPayloadJSON)
 	a.ChildResults = extractChildResultsMeta(a.TriggerPayloadJSON)
 	a.DelegatedFromTaskID, a.DelegatedRelation = extractDelegatedOrigin(a.TriggerPayloadJSON)
+	a.InitiatorActorID = ExtractInitiatorActorID(a.TriggerPayloadJSON)
+	if turnPresenceMode.Valid && strings.TrimSpace(turnPresenceMode.String) != "" {
+		a.TurnPresenceMode = strings.TrimSpace(turnPresenceMode.String)
+	}
 	ProjectAttemptInitiatorForView(
 		&a.AttemptView,
 		a.TriggerPayloadJSON,
@@ -1373,6 +1411,22 @@ func (s *Store) WorktreeCarriesVerifiedDelivery(ctx context.Context, att Attempt
 		)
 	`, att.TaskID, att.MachineID, att.WorktreePath, att.AttemptID, att.InputDeliveryID, att.InputDeliveryID).Scan(&verified)
 	return verified, err
+}
+
+// GetLatestAttemptIDForTask returns the latest non-rollover attempt ID for taskID, or "" if none exists.
+func (s *Store) GetLatestAttemptIDForTask(ctx context.Context, taskID string) (string, error) {
+	var attID string
+	err := s.ReadDB().QueryRowContext(ctx, `
+		SELECT attempt_id
+		FROM attempts
+		WHERE task_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		ORDER BY attempt_no DESC
+		LIMIT 1
+	`, strings.TrimSpace(taskID)).Scan(&attID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return attID, err
 }
 
 // GetTaskLatestAttemptPermission returns the adapter, desiredConfig, and explicitFullPermission flag

@@ -584,12 +584,29 @@ func (s *Store) TryBindAttemptDispatchedWithLeaseEvent(
 	dispatchedDecisionSeq int64,
 	nowMs, leaseTTLMs int64,
 ) (bool, int64, *protocol.EventRecord, error) {
+	return s.TryBindAttemptDispatchedWithLeaseAndPresenceEvent(
+		ctx, attemptID, runnerInstanceID, hebi8InboxShownSeqs, dispatchedDecisionSeq, "", nowMs, leaseTTLMs,
+	)
+}
+
+// TryBindAttemptDispatchedWithLeaseAndPresenceEvent atomically binds runnerInstanceID, locks
+// the dispatched turn_presence_mode (when non-empty), records dispatched_at, refreshes lease_expires_at,
+// and appends an EventAttemptUpdated event.
+func (s *Store) TryBindAttemptDispatchedWithLeaseAndPresenceEvent(
+	ctx context.Context,
+	attemptID, runnerInstanceID string,
+	hebi8InboxShownSeqs map[string]int64,
+	dispatchedDecisionSeq int64,
+	turnPresenceMode string,
+	nowMs, leaseTTLMs int64,
+) (bool, int64, *protocol.EventRecord, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
 	if leaseTTLMs <= 0 {
 		leaseTTLMs = 45000
 	}
+	turnPresenceMode = strings.TrimSpace(turnPresenceMode)
 	ackJSON := ""
 	if len(hebi8InboxShownSeqs) > 0 {
 		clean := make(map[string]int64, len(hebi8InboxShownSeqs))
@@ -619,12 +636,13 @@ func (s *Store) TryBindAttemptDispatchedWithLeaseEvent(
 			SET runner_instance_id = ?,
 			    hebi8_inbox_ack_json = ?,
 			    dispatched_decision_seq = ?,
+			    turn_presence_mode = CASE WHEN ? != '' THEN ? ELSE turn_presence_mode END,
 			    dispatched_at = ?,
 			    lease_expires_at = MAX(lease_expires_at, ?)
 			WHERE attempt_id = ? AND state = 'leased' AND cancel_requested = 0
 			  AND (runner_instance_id IS NULL OR runner_instance_id = '')
 			  AND lease_expires_at >= ?
-		`, runnerInstanceID, ackJSON, dispatchedDecisionSeq, nowMs, minExp, attemptID, nowMs)
+		`, runnerInstanceID, ackJSON, dispatchedDecisionSeq, turnPresenceMode, turnPresenceMode, nowMs, minExp, attemptID, nowMs)
 		if err != nil {
 			return err
 		}

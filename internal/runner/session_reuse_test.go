@@ -289,7 +289,7 @@ func TestReusedAndRecoveredSessionDeliversPerAttemptTurnPresenceDirective(t *tes
 
 	// 2. While Turn 1 is active, enqueue a system bus timer wakeup on the EXACT SAME task / WBSessionID / CWD.
 	//    When Turn 1 finishes, Hub sets pending_queue_drain=1, drains Turn 2 onto the SAME live in-memory ACP session
-	//    (1 NewSession, 0 ResumeSession), and MUST deliver <turn_presence mode="unattended">!
+	//    (1 NewSession, 0 ResumeSession), and MUST deliver <turn_presence mode="subscribed_wakeup"> (since human created/subscribed)!
 	if _, _, err := env.st.EnqueuePendingInputWithActor(
 		context.Background(),
 		taskID,
@@ -400,8 +400,8 @@ func TestReusedAndRecoveredSessionDeliversPerAttemptTurnPresenceDirective(t *tes
 	if !strings.Contains(gotPrompts[0], `<turn_presence mode="human_present">`) {
 		t.Fatalf("turn 1 prompt missing human_present directive:\n%s", gotPrompts[0])
 	}
-	if !strings.Contains(gotPrompts[1], `<turn_presence mode="unattended">`) {
-		t.Fatalf("reused-session turn 2 prompt missing unattended directive:\n%s", gotPrompts[1])
+	if !strings.Contains(gotPrompts[1], `<turn_presence mode="subscribed_wakeup">`) {
+		t.Fatalf("reused-session turn 2 prompt missing subscribed_wakeup directive:\n%s", gotPrompts[1])
 	}
 	if !strings.Contains(gotPrompts[2], `<turn_presence mode="human_present">`) {
 		t.Fatalf("resumed-session turn 3 prompt missing human_present directive:\n%s", gotPrompts[2])

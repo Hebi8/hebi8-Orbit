@@ -1,8 +1,8 @@
 import type {
-  BootstrapResponse, BusBackplaneResponse, BusMailboxView, BusMessagePeekView, TaskSummary, WorkspacePresence,
+  BootstrapResponse, BusBackplaneResponse, BusMailboxView, BusMessagePeekView, BusScheduleView, TaskSummary, WorkspacePresence,
 } from '../generated/protocol';
 import { type api, ApiError, assertWorkWrite } from '../lib/api';
-import type { RSSPollResult, RSSSource, Schedule, Subscription, WakeGate, WebhookSource } from '../lib/bus';
+import type { GitHubPollResult, GitHubSource, RSSPollResult, RSSSource, Schedule, Subscription, WakeGate, WebhookSource } from '../lib/bus';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import { busFixtures, nextPreviewCron, type BusPreset } from './busFixtures';
 
@@ -13,7 +13,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
     const start = Date.now();
     const clock = () => now + (Date.now() - start);
     const main = 'task:' + paTaskId;
-    const { webhooks, feeds, subscriptions, schedules, gates, tickets, messages, items } = busFixtures(now, main);
+    const { webhooks, feeds, githubSources, subscriptions, schedules, gates, tickets, messages, items } = busFixtures(now, main);
     const reviewGates: BusBackplaneResponse['reviewGates'] = [
       { parentTaskId: 'lunar', workerTaskId: 'cache', reviewerTaskId: 'reviewer', adapter: 'codex',
         currentRound: 1, maxRounds: 2, state: 'in_review', lastVerdictSummary: '等待复核离线回读', updatedAt: now },
@@ -109,12 +109,42 @@ export function previewBus(boot: BootstrapResponse, now: number) {
       const group = (...states: string[]) => tickets.filter((t) => states.includes(t.state));
       const pending = group('pending'), leased = group('leased'), failed = dead ? group('failed') : [];
       const settled = includeSettled ? group('acked', 'skipped') : [];
+      const githubFailing = githubSources.filter((g) => g.enabled && g.consecutive_failures >= 3).length;
+      const activeSchedules: BusScheduleView[] = live ? schedules.filter((sc) => sc.state === 'active').map((sc) => {
+        const refMb = sc.target_kind === 'direct' ? sc.target_id : (sc.owner_mailbox_id ?? '');
+        const refId = refMb.includes(':') ? refMb.slice(refMb.indexOf(':') + 1) : '';
+        const task = refMb.startsWith('task:') ? tasks.find((t) => t.taskId === refId) : undefined;
+        const projectId = task?.projectId ?? (refMb.startsWith('spawn:') ? refId : undefined);
+        const projectTitle = projectId ? boot.projects.find((p) => p.projectId === projectId)?.displayName : undefined;
+        return {
+          scheduleId: sc.schedule_id,
+          ownerMailboxId: sc.owner_mailbox_id,
+          targetKind: sc.target_kind,
+          targetId: sc.target_id,
+          ruleKind: sc.rule_kind,
+          intervalSec: sc.interval_sec,
+          cronExpr: sc.cron_expr,
+          timezone: sc.timezone,
+          priority: sc.priority,
+          title: sc.title,
+          body: sc.body,
+          state: sc.state,
+          nextRunAt: sc.next_run_at,
+          lastRunAt: sc.last_run_at,
+          runCount: sc.run_count,
+          maxRuns: sc.max_runs,
+          taskTitle: task?.title,
+          projectId,
+          projectTitle,
+        };
+      }) : [];
       return {
         sampledAt, presence,
         busStatus: { enabled: enabled(), healthy: live, managed: preset !== 'hop', mode: preset === 'hop' ? 'url' : 'socket',
           pid: live ? 4231 : undefined, instanceId: live ? 'bus-preview-01' : undefined,
           fenced: live ? preset === 'fenced' : undefined, error: preset === 'unhealthy' ? '健康检查超时' : undefined },
         counts: { armed: gates.filter((g) => g.state === 'armed').length, openHopAlerts: hop ? 2 : 0,
+          ...(githubFailing > 0 && { githubFailing }),
           ...(live && { pending: pending.length, leased: leased.length, failed: failed.length,
             rssFailing: feeds.filter((f) => f.enabled && f.consecutive_failures >= 3).length }) },
         wakeTickets: live ? [pending, leased, failed, settled].flatMap((list) => list.slice(0, ticketLimit).map((ticket) => {
@@ -126,6 +156,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         mailboxes: live ? mailboxes : [],
         subscriptions: subsLive ? activeSubs.map((s) => ({ mailboxId: s.mailbox_id, topicId: s.topic_id,
           cursorSeq: s.cursor_seq, cursorLag: s.unread ?? 0, wakeMode: s.wake_mode, wakeFilter: s.wake_filter })) : [],
+        schedules: activeSchedules,
         recentFeedItems: live ? items.slice(0, feedLimit) : [],
         wakeGates: gates.filter((g) => g.state !== 'cancelled').map((g) => ({
           gateId: g.gate_id, title: g.title, targetMailbox: g.target_mailbox, requiredFacts: g.required_facts,
@@ -152,7 +183,7 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         ],
         runnerSpools: boot.machines.filter((m) => m.transportMode !== 'ssh_outbound').map((m) =>
           m.spool ?? { machineId: m.machineId, connected: m.status === 'online', uncertainApprovalCount: 0 }),
-        unavailable: !live ? ['wakeTickets', 'mailboxes', 'subscriptions', 'recentFeedItems', 'rss'] : subsLive ? [] : ['subscriptions'],
+        unavailable: !live ? ['wakeTickets', 'mailboxes', 'subscriptions', 'schedules', 'recentFeedItems', 'rss'] : subsLive ? [] : ['subscriptions'],
       };
     }
 
@@ -195,6 +226,55 @@ export function previewBus(boot: BootstrapResponse, now: number) {
         return structuredClone({ source });
       },
       async deleteBusRSS(id) { return remove(feeds, id); },
+      async listBusGitHub() { return read('github', { sources: githubSources }); },
+      async upsertBusGitHub(input) {
+        write();
+        const repo = input.repo.trim();
+        const old = githubSources.find((g) => g.source_id === input.source_id || (!input.source_id && g.repo === repo));
+        const id = old?.source_id ?? (input.source_id?.trim() || repo.toLowerCase().replace('/', '-'));
+        const mode = input.mode || 'inbox';
+        const source: GitHubSource = {
+          last_polled_at: 0, consecutive_failures: 0, created_at: clock(), ...old,
+          source_id: id, repo, events: input.events.length ? input.events : ['workflow_runs', 'releases'],
+          branch_filter: input.branch_filter ?? '', workflow_filter: input.workflow_filter ?? '',
+          mode, fact_template: input.fact_template ?? '', poll_interval_sec: Math.max(15, input.poll_interval_sec || 30),
+          enabled: input.enabled, updated_at: clock(),
+          next_poll_at: input.enabled ? clock() + Math.max(15, input.poll_interval_sec || 30) * 1000 : 0,
+          ...(mode === 'inbox'
+            ? { topic_id: input.topic_id || 'github:' + repo, target_mailbox: undefined, meta: undefined }
+            : { target_mailbox: input.target_mailbox, topic_id: undefined, meta: input.meta }),
+        };
+        if (old) githubSources[githubSources.indexOf(old)] = source;
+        else githubSources.unshift(source);
+        return structuredClone({ source });
+      },
+      async deleteBusGitHub(id) { return remove(githubSources, id); },
+      async pollBusGitHubNow(id) {
+        write();
+        const source = githubSources.find((g) => g.source_id === id);
+        if (!source) throw new ApiError(404, 'ERR_NOT_FOUND', '来源不存在');
+        const pass = polls.get('gh:' + id) ?? 0;
+        polls.set('gh:' + id, pass + 1);
+        source.last_polled_at = source.updated_at = clock();
+        source.next_poll_at = source.enabled ? clock() + source.poll_interval_sec * 1000 : 0;
+        const result: GitHubPollResult = { source_id: id, repo: source.repo, emitted_events: 0, status_code: 200 };
+        if (pass % 2 === 0) {
+          result.status_code = 304;
+          result.not_modified = true;
+        } else {
+          result.emitted_events = 1;
+          const itemSeq = items[0].itemSeq + 1;
+          items.unshift({
+            itemSeq,
+            topicId: source.topic_id || 'github:' + source.repo,
+            severity: 'info',
+            title: `[${source.repo}] CI · success`,
+            publishedAt: clock(),
+            dedupKey: `gh:${id}:${itemSeq}`,
+          });
+        }
+        return structuredClone({ results: [result], source });
+      },
       async pollBusRSSNow(id) {
         write();
         const source = feeds.find((f) => f.source_id === id);

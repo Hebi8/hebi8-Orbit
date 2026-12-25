@@ -149,6 +149,15 @@
 .pipe-issue-title { font-size: 13.5px; font-weight: 500; color: var(--fg); margin-bottom: 4px; }
 .pipe-issue > time { font-size: 11.5px; color: var(--muted); }
 .pipe-issue > .btn { flex: none; font-size: 12px; color: var(--fg2); padding-inline: 13px; }
+.pipe-standby-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center; gap: 6px 14px; padding: 9px 4px;
+}
+.pipe-standby-row + .pipe-standby-row { background: var(--filament) top / 100% 1px no-repeat; }
+.pipe-standby-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pipe-standby-title { font-size: 12.5px; color: var(--fg); display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
+.pipe-standby-row > time { font-size: 11.5px; color: var(--pipe-ink); }
+.pipe-standby-row > .btn { flex: none; font-size: 12px; }
 .pipe-next { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 24px 0 0; font-size: 12px; }
 .pipe-next a { color: var(--accent); display: inline-flex; align-items: center; }
 .pipe-next a:hover { color: var(--fg); }

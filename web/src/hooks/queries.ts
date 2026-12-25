@@ -142,7 +142,7 @@ export function retainBusSections(next: BusBackplaneResponse, previous?: Backpla
   if (!previous || !next.unavailable.length) return next;
   const retainedAt: Record<string, number> = {};
   const merged: BackplaneSample = { ...next, retainedAt };
-  for (const part of ['wakeTickets', 'mailboxes', 'subscriptions', 'recentFeedItems'] as const) {
+  for (const part of ['wakeTickets', 'mailboxes', 'subscriptions', 'schedules', 'recentFeedItems'] as const) {
     if (!next.unavailable.includes(part)) continue;
     const time = previous.unavailable.includes(part) ? previous.retainedAt?.[part] : previous.sampledAt;
     if (time === undefined) continue;

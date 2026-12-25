@@ -893,6 +893,7 @@ export interface AttemptView {
   isolation?: LocationIsolation;
   triggerKind: TriggerKind;
   initiatorActorKind?: ActorKind;
+  turnPresenceMode?: string;
   busWakeReason?: string;
   busWakeTicketId?: string;
   promptText?: string;
@@ -2178,6 +2179,7 @@ export interface BusBackplaneResponse {
   wakeTickets: BusWakeTicketView[];
   mailboxes: BusMailboxView[];
   subscriptions: BusSubscriptionView[];
+  schedules: BusScheduleView[];
   recentFeedItems: BusFeedItemView[];
   wakeGates: BusWakeGateView[];
   reviewGates: BusReviewGateView[];
@@ -2204,6 +2206,7 @@ export interface BusBackplaneCounts {
   leased?: number | null;
   failed?: number | null;
   rssFailing?: number | null;
+  githubFailing?: number;
   armed: number;
   openHopAlerts: number;
 }
@@ -2251,6 +2254,28 @@ export interface BusSubscriptionView {
   cursorLag: number;
   wakeMode: string;
   wakeFilter: string;
+}
+
+export interface BusScheduleView {
+  scheduleId: string;
+  ownerMailboxId?: string;
+  targetKind: string;
+  targetId: string;
+  ruleKind: string;
+  intervalSec?: number | null;
+  cronExpr?: string;
+  timezone?: string;
+  priority?: string;
+  title?: string;
+  body?: string;
+  state: string;
+  nextRunAt?: number | null;
+  lastRunAt?: number | null;
+  runCount: number;
+  maxRuns: number;
+  taskTitle?: string;
+  projectId?: string;
+  projectTitle?: string;
 }
 
 export interface BusFeedItemView {

@@ -546,6 +546,20 @@ func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
 }
 
 func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string, isHumanTurn bool) string {
+	turnMode := protocol.TurnPresenceUnattended
+	if projectID == protocol.PAProjectID {
+		if isHumanTurn {
+			turnMode = protocol.TurnPresenceHebi8Human
+		} else {
+			turnMode = protocol.TurnPresenceHebi8Patrol
+		}
+	} else if isHumanTurn {
+		turnMode = protocol.TurnPresenceHumanPresent
+	}
+	return buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID, isPlainFolder, projectSystemPrompt, parentTaskID, delegatedRole, turnMode)
+}
+
+func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole, turnMode string) string {
 	var base string
 	switch {
 	case projectID == protocol.ScratchProjectID:
@@ -605,13 +619,20 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; do not poll in a loop."
 	}
 	if projectID != protocol.PAProjectID {
-		if isHumanTurn {
+		switch turnMode {
+		case protocol.TurnPresenceHumanPresent:
 			base += "\n\nTurn Presence & Response Contract (Human Present):\n" +
 				"- The user is actively present in this turn. Sync frequently with brief, natural `bus_say(to=\"user\", body=...)` messages at key checkpoints (confirming understanding/plan, surfacing unexpected forks, responding to mid-turn interjections, and wrapping up).\n" +
 				"- Deliver a formal Response on demand only:\n" +
 				"  - If your `bus_say` messages already communicate the conclusion clearly, finish with `bus_say(to=\"user\", body=..., end=true)` and do not repeat a redundant final Response.\n" +
 				"  - Output a formal final Response only when structured long-form content (such as a comparison table, root-cause analysis, or full checklist) genuinely adds reviewability beyond short Say updates. In that case, precede it with a short `bus_say` lead-in (without `end=true`) and keep the two complementary without duplication."
-		} else {
+		case protocol.TurnPresenceSubscribedWakeup:
+			base += "\n\nTurn Presence & Response Contract (Subscribed Wakeup):\n" +
+				"- The user has subscribed to this session, but no human is actively present in this background wakeup.\n" +
+				"- For routine checks or renewing timers with nothing the user needs to know, stay completely silent: zero `bus_say(to=\"user\", ...)` calls and no user-facing prose.\n" +
+				"- When you have actionable progress, results, anomalies, or choices for the user, communicate naturally via `bus_say(to=\"user\", body=..., end=true)`.\n" +
+				"- Append a formal final Response after a non-end `bus_say` lead-in only when structured long-form content (such as a comparison table or checklist) genuinely adds clarity."
+		default:
 			base += "\n\nTurn Presence & Response Contract (Unattended):\n" +
 				"- No human initiated this turn (delegated run, timer, feed, wake gate, or cross-session wakeup). Do not send chatty `bus_say(to=\"user\", ...)` progress chatter; focus on execution and deliver one clear, complete standard Response at the end of the turn.\n" +
 				"- Dynamic upgrade: if a human joins mid-turn (via `bus_read` or live injected user input), immediately switch to interactive `bus_say(to=\"user\", body=...)` updates to finish the turn with them."
@@ -648,24 +669,57 @@ func (s *Server) buildAttemptDispatchFrame(
 	parentTaskID string,
 	delegatedRole string,
 ) (protocol.AttemptDispatchFrame, error) {
-	frame, _, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
+	frame, _, _, _, _, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, attemptDispatchMeta{
 		promptOverride:     promptOverride,
 		swarmIdleTimeoutMs: swarmIdleTimeoutMs,
 	}, parentTaskID, delegatedRole)
 	return frame, err
 }
 
+func buildTurnPresenceDirectiveForMode(mode string) string {
+	switch mode {
+	case protocol.TurnPresenceHebi8Human:
+		return `<turn_presence mode="hebi8_human">Respond via bus_say(to="user", body=...) and mark the conclusion with end=true without repeating ordinary final prose.</turn_presence>`
+	case protocol.TurnPresenceHebi8Patrol:
+		return `<turn_presence mode="hebi8_patrol">Background wakeup with no human present. Stay silent (zero bus_say(to="user") calls and no user-facing prose) unless there is actionable progress the user needs to know; if speaking, use bus_say(to="user", ..., end=true).</turn_presence>`
+	case protocol.TurnPresenceHumanPresent:
+		return `<turn_presence mode="human_present">The user is actively present in this turn. Sync at key checkpoints with brief, natural bus_say(to="user", body=...) updates. Close with bus_say(to="user", ..., end=true) and no redundant Response if Say is complete; emit a formal final Response after a non-end Say lead-in only when structured long-form content adds clarity.</turn_presence>`
+	case protocol.TurnPresenceSubscribedWakeup:
+		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human active yet). Stay silent (zero bus_say(to="user") and no user-facing prose) on routine checks with nothing actionable. Report updates, results, or choices via bus_say(to="user", ..., end=true).</turn_presence>`
+	case protocol.TurnPresenceUnattended:
+		return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete standard Response at turn end; if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user") updates.</turn_presence>`
+	default:
+		return ""
+	}
+}
+
 func buildTurnPresenceDirective(projectID string, isHumanTurn bool) string {
 	if projectID == protocol.PAProjectID {
 		if isHumanTurn {
-			return `<turn_presence mode="hebi8_human">Respond via bus_say(to="user", body=...) and mark the conclusion with end=true without repeating ordinary final prose.</turn_presence>`
+			return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHebi8Human)
 		}
-		return `<turn_presence mode="hebi8_patrol">Background wakeup with no human present. Stay silent (zero bus_say(to="user") calls and no user-facing prose) unless there is actionable progress the user needs to know; if speaking, use bus_say(to="user", ..., end=true).</turn_presence>`
+		return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHebi8Patrol)
 	}
 	if isHumanTurn {
-		return `<turn_presence mode="human_present">The user is actively present in this turn. Sync at key checkpoints with brief, natural bus_say(to="user", body=...) updates. Close with bus_say(to="user", ..., end=true) and no redundant Response if Say is complete; emit a formal final Response after a non-end Say lead-in only when structured long-form content adds clarity.</turn_presence>`
+		return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHumanPresent)
 	}
-	return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete standard Response at turn end; if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user") updates.</turn_presence>`
+	return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceUnattended)
+}
+
+func maxTurnPresenceReserveUnits() int {
+	maxUnits := 0
+	for _, mode := range []string{
+		protocol.TurnPresenceHumanPresent,
+		protocol.TurnPresenceSubscribedWakeup,
+		protocol.TurnPresenceUnattended,
+		protocol.TurnPresenceHebi8Human,
+		protocol.TurnPresenceHebi8Patrol,
+	} {
+		if u := EstimateContextUnits(buildTurnPresenceDirectiveForMode(mode) + "\n\n"); u > maxUnits {
+			maxUnits = u
+		}
+	}
+	return maxUnits + 1
 }
 
 // Budget the entire opening, including existing decorations, without trimming user text or XML.
@@ -718,7 +772,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	meta attemptDispatchMeta,
 	parentTaskID string,
 	delegatedRole string,
-) (protocol.AttemptDispatchFrame, int64, map[string]int64, int64, error) {
+) (protocol.AttemptDispatchFrame, int64, map[string]int64, int64, string, error) {
 	prompt := strings.TrimSpace(meta.promptOverride)
 	usedOverride := prompt != ""
 	undecoratedPrompt := strings.TrimSpace(meta.rawPrompt)
@@ -784,8 +838,19 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 	}
+	var loadedTask *protocol.TaskSummary
+	getTask := func() (*protocol.TaskSummary, bool) {
+		if loadedTask != nil {
+			return loadedTask, true
+		}
+		if t, err := s.store.GetTask(ctx, att.TaskID); err == nil {
+			loadedTask = &t
+			return loadedTask, true
+		}
+		return nil, false
+	}
 	if prompt == "" || (undecoratedPrompt == "" && (meta.promptPreDecorated || usedOverride)) {
-		if task, err := s.store.GetTask(ctx, att.TaskID); err == nil {
+		if task, ok := getTask(); ok {
 			if prompt == "" {
 				prompt = task.Goal
 			}
@@ -816,7 +881,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, decErr
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", decErr
 		}
 		prompt = dec.prompt
 		if dec.presenceSeenAt > seenPresenceAt {
@@ -850,10 +915,16 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		reuseWorktree = true
 	}
 
-	isHumanTurn := isHumanPresentAttempt(att, parentTaskID)
+	humanSubscribed := false
+	if att.ProjectID != protocol.PAProjectID {
+		if task, ok := getTask(); ok {
+			humanSubscribed = task.HumanSubscribed
+		}
+	}
+	turnMode := store.ResolveTurnPresenceMode(att.AttemptView, att.TriggerPayloadJSON, parentTaskID, humanSubscribed, rawUserPrompt)
 	turnPresence := ""
 	if !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
-		turnPresence = buildTurnPresenceDirective(att.ProjectID, isHumanTurn)
+		turnPresence = buildTurnPresenceDirectiveForMode(turnMode)
 		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(prompt), "<turn_presence") {
 			prompt = turnPresence + "\n\n" + prompt
 		}
@@ -897,14 +968,14 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		// the view directly on the next prompt, replacing any standalone decision delta.
 		rec, err := s.store.LoadSessionRecovery(ctx, att)
 		if err != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, err
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", err
 		}
 		decisions, latestSeq := loadPostResetDecisions()
 		hasHistory := rec.HasPriorTurn || rec.Card != nil || len(rec.Spine) > 0 || len(decisions.History) > 0
 		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && hasHistory {
 			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, "uninitialized_session_recovery", rec)
 			if err != nil {
-				return protocol.AttemptDispatchFrame{}, 0, nil, 0, err
+				return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", err
 			}
 			dispatchedDecisionSeq = latestSeq
 		}
@@ -914,10 +985,10 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	if att.InputDeliveryID != "" {
 		dlv, _, _, _, err := s.store.GetDeliveryDetail(ctx, att.InputDeliveryID)
 		if err != nil {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, fmt.Errorf("%w %q: %w", errInputDelivery, att.InputDeliveryID, err)
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", fmt.Errorf("%w %q: %w", errInputDelivery, att.InputDeliveryID, err)
 		}
 		if dlv.ProjectID != att.ProjectID {
-			return protocol.AttemptDispatchFrame{}, 0, nil, 0, fmt.Errorf("%w %q: belongs to project %q, expected %q", errInputDelivery, dlv.DeliveryID, dlv.ProjectID, att.ProjectID)
+			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", fmt.Errorf("%w %q: belongs to project %q, expected %q", errInputDelivery, dlv.DeliveryID, dlv.ProjectID, att.ProjectID)
 		}
 		inputDlv = &protocol.InputDeliveryRef{
 			DeliveryID:    dlv.DeliveryID,
@@ -929,7 +1000,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		if !att.PinnedInputDelivery && reuseWorktree {
 			inputDlv.AllowWorktreeDrift, err = s.store.WorktreeCarriesVerifiedDelivery(ctx, att)
 			if err != nil {
-				return protocol.AttemptDispatchFrame{}, 0, nil, 0, fmt.Errorf("%w %q: verify worktree: %w", errInputDelivery, att.InputDeliveryID, err)
+				return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", fmt.Errorf("%w %q: verify worktree: %w", errInputDelivery, att.InputDeliveryID, err)
 			}
 		}
 	}
@@ -1039,7 +1110,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, isHumanTurn)
+	sysPromptAppend := buildOrbitSystemPromptAppendForMode(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, turnMode)
 	if !att.TriggerKind.IsInternalRollover() {
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {
@@ -1081,7 +1152,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		FallbackFreshPrompt:     fallbackFreshPrompt,
 		RequiredResources:       att.RequiredResources,
 		SwarmIdleTimeoutMs:      swarmIdleTimeoutMs,
-	}, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, nil
+	}, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, turnMode, nil
 }
 
 func (s *Server) dispatchAttemptRecord(ctx context.Context, att store.AttemptRecord, promptOverride string, swarmIdleTimeoutMs int64) bool {
@@ -1124,7 +1195,7 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		anchor = route.Anchor
 	}
-	frame, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
+	frame, seenPresenceAt, hebi8InboxShownSeqs, dispatchedDecisionSeq, turnMode, err := s.buildAttemptDispatchFrameWithMeta(ctx, att, proj, anchor, meta, task.ParentTaskID, task.DelegatedRole)
 	if err != nil {
 		code := "ERR_HEBI8_OPENING"
 		if errors.Is(err, errInputDelivery) {
@@ -1136,13 +1207,13 @@ func (s *Server) dispatchAttemptRecordWithMeta(ctx context.Context, att store.At
 		}
 		return false
 	}
-	// B10 + Wave 3 + Wave 3C-1: Atomically bind runner_instance_id, record dispatched_at, refresh lease_expires_at,
-	// and stamp authoritative ServerTime/DispatchedAt/LeaseExpiresAt onto AttemptDispatchFrame inside the write pump.
+	// B10 + Wave 3 + Wave 3C-1: Atomically bind runner_instance_id, lock turn_presence_mode, record dispatched_at,
+	// refresh lease_expires_at, and stamp authoritative ServerTime/DispatchedAt/LeaseExpiresAt onto AttemptDispatchFrame inside the write pump.
 	var dispatchedEv *protocol.EventRecord
 	if _, err := s.runners.DispatchAttemptWithLeaseHook(att.MachineID, frame, func(activeInstID string, wireFrame *protocol.AttemptDispatchFrame) error {
 		dispNow := time.Now().UnixMilli()
-		bound, finalLeaseExp, ev, err := s.store.TryBindAttemptDispatchedWithLeaseEvent(
-			ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq, dispNow, s.leaseTTL.Milliseconds(),
+		bound, finalLeaseExp, ev, err := s.store.TryBindAttemptDispatchedWithLeaseAndPresenceEvent(
+			ctx, att.AttemptID, activeInstID, hebi8InboxShownSeqs, dispatchedDecisionSeq, turnMode, dispNow, s.leaseTTL.Milliseconds(),
 		)
 		if err != nil {
 			return err
@@ -1462,6 +1533,7 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 					})
 				}
 			}
+			s.pollDueGitHubSourcesAsync(ctx)
 		}
 		// Run an immediate startup recovery pass
 		runPass()

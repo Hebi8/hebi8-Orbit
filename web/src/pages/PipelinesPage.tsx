@@ -118,6 +118,8 @@ function Workbench({ boot, view }: PageProps) {
     ? sample?.presence : presenceQuery.data ?? sample?.presence;
   const rss = useBusQuery([...busScope(boot), 'rss'], api.listBusRSS,
     view === 'listeners' || (view === 'attention' && !!sample?.counts.rssFailing));
+  const github = useBusQuery([...busScope(boot), 'github'], api.listBusGitHub,
+    view === 'listeners' || (view === 'attention' && !!sample?.counts.githubFailing));
   const status = sample?.busStatus;
   const reason = rest ? '夜间静默 · 只读' : offline ? '连接中断 · 只读'
     : status?.fenced ? '交接中 · 围栏只读' : status && !status.enabled ? '总线未启用'
@@ -174,11 +176,12 @@ function Workbench({ boot, view }: PageProps) {
               {view === 'listeners' && presenceQuery.isError && <QueryNote query={presenceQuery} label="工作区状态" />}
             </div>
             <div role="tabpanel" id="panel-attention" aria-labelledby="tab-attention" hidden={view !== 'attention'}>
-              {sample && <Attention sample={sample} filter={filters.attention} rss={rss}
-                openFeed={(id) => reveal('listeners', id)} openRun={(id) => reveal('runs', 'ticket-' + id)} />}
+              {sample && <Attention sample={sample} filter={filters.attention} rss={rss} github={github}
+                openFeed={(id) => reveal('listeners', id)} openGitHub={(id) => reveal('listeners', 'gh:' + id)}
+                openRun={(id) => reveal('runs', 'ticket-' + id)} />}
             </div>
             <div role="tabpanel" id="panel-listeners" aria-labelledby="tab-listeners" hidden={view !== 'listeners'}>
-              <Listeners filter={filters.listeners} rss={rss} jump={jump?.view === 'listeners' ? jump.id : ''}
+              <Listeners filter={filters.listeners} rss={rss} github={github} jump={jump?.view === 'listeners' ? jump.id : ''}
                 onJumped={onJumped} jumpToGate={(id) => reveal('runs', 'gate-' + id)} />
             </div>
             <div role="tabpanel" id="panel-runs" aria-labelledby="tab-runs" hidden={view !== 'runs'}>

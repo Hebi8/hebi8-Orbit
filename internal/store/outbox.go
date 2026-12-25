@@ -1462,17 +1462,22 @@ func applyStateFrameTx(
 	evPayload := cloneMap(item.Payload)
 	evPayload["state"] = newState
 	delete(evPayload, "replyEventId")
-	var reply assistantReply
+	var replyDetail attemptReplyDetail
+	isSilentCheckMode := att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup ||
+		att.TurnPresenceMode == protocol.TurnPresenceHebi8Patrol
+	isSilentBackgroundCheck := false
 	if newState == protocol.AttemptSucceeded && !isInternalRollover {
-		answer, err := selectAttemptReplyTx(ctx, tx, att.AttemptID)
+		detail, err := selectAttemptReplyDetailTx(ctx, tx, att.AttemptID)
 		if err != nil {
 			return err
 		}
-		reply = answer
-		if reply.eventID != "" {
-			evPayload["replyEventId"] = reply.eventID
+		replyDetail = detail
+		isSilentBackgroundCheck = isSilentCheckMode && !replyDetail.hasBusSay && !replyDetail.hasHumanInTurnInput
+		if !isSilentBackgroundCheck && replyDetail.reply.eventID != "" {
+			evPayload["replyEventId"] = replyDetail.reply.eventID
 		}
 	}
+	reply := replyDetail.reply
 	if newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer" {
 		evPayload["cancelReasonKind"] = "steer"
 	}
@@ -1506,29 +1511,35 @@ func applyStateFrameTx(
 		res.Events = append(res.Events, ev)
 		if !isInternalRollover {
 			if isTerminal && !(newState == protocol.AttemptCancelled && att.CancelReasonKind == "steer") {
-				detail := errDetail
-				if detail == "" {
-					detail = waitingReason
-				}
-				if detail == "" {
-					detail = errCode
-				}
-				participatedSummary := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail, reply.text)
-				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
-					return err
-				}
-				var notifyKind string
-				switch newState {
-				case protocol.AttemptSucceeded:
-					notifyKind = "completed"
-				case protocol.AttemptFailed, protocol.AttemptExpired, protocol.AttemptNeedsVerification:
-					notifyKind = "failed"
-				}
-				if notifyKind != "" {
-					if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, notifyKind, participatedSummary); nErr != nil {
-						return nErr
-					} else if nEv != nil {
-						res.Events = append(res.Events, *nEv)
+				if !isSilentBackgroundCheck {
+					detail := errDetail
+					if detail == "" {
+						detail = waitingReason
+					}
+					if detail == "" {
+						detail = errCode
+					}
+					participatedSummary := buildAttemptFinishedParticipatedSummaryTx(ctx, tx, *att, newState, detail, reply.text)
+					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, participatedSummary); err != nil {
+						return err
+					}
+					var notifyKind string
+					switch newState {
+					case protocol.AttemptSucceeded:
+						// When subscribed_wakeup already notified via bus_say(to="user") and has no extra
+						// post-Say formal Response card, preserve the "reply" notification summary.
+						if !(att.TurnPresenceMode == protocol.TurnPresenceSubscribedWakeup && replyDetail.hasBusSay && reply.isBusSay) {
+							notifyKind = "completed"
+						}
+					case protocol.AttemptFailed, protocol.AttemptExpired, protocol.AttemptNeedsVerification:
+						notifyKind = "failed"
+					}
+					if notifyKind != "" {
+						if nEv, nErr := advanceHumanNotifyTx(ctx, tx, att.TaskID, ev.Seq, notifyKind, participatedSummary); nErr != nil {
+							return nErr
+						} else if nEv != nil {
+							res.Events = append(res.Events, *nEv)
+						}
 					}
 				}
 			} else if newState == protocol.AttemptWaitingResource {

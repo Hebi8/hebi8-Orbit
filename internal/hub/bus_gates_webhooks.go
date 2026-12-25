@@ -459,7 +459,385 @@ func verifyWebhookHMACSHA256(secret string, body []byte, sigHeader string) bool 
 	return hmac.Equal(gotMAC, expectedMAC)
 }
 
-func renderWebhookFactTemplate(tmpl, sourceID string, payload map[string]any, r *http.Request) string {
+type parsedGitHubWebhook struct {
+	matched  bool
+	event    string
+	action   string
+	status   string
+	title    string
+	summary  string
+	url      string
+	severity string
+	fact     string
+}
+
+func mapField(m map[string]any, key string) map[string]any {
+	if m == nil {
+		return nil
+	}
+	sub, _ := m[key].(map[string]any)
+	return sub
+}
+
+func strFromMap(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func intFromMap(m map[string]any, keys ...string) int64 {
+	if m == nil {
+		return 0
+	}
+	for _, k := range keys {
+		if v, ok := m[k].(float64); ok && v > 0 {
+			return int64(v)
+		}
+	}
+	return 0
+}
+
+func githubSeverityForConclusion(conclusion string) string {
+	switch strings.ToLower(strings.TrimSpace(conclusion)) {
+	case "failure", "timed_out", "cancelled":
+		return "urgent"
+	default:
+		return "info"
+	}
+}
+
+func firstLineTrimmed(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return truncateWakeSummary(s, maxRunes)
+}
+
+func parseGitHubWebhookEvent(eventName string, payload map[string]any) parsedGitHubWebhook {
+	ev := strings.ToLower(strings.TrimSpace(eventName))
+	if ev == "" || payload == nil {
+		return parsedGitHubWebhook{}
+	}
+	repo := strFromMap(mapField(payload, "repository"), "full_name")
+	repoPrefix := ""
+	if repo != "" {
+		repoPrefix = fmt.Sprintf("[%s] ", repo)
+	}
+	action := strFromMap(payload, "action")
+	sender := strFromMap(mapField(payload, "sender"), "login")
+
+	makeFact := func(status string) string {
+		if repo == "" {
+			return ""
+		}
+		if status != "" {
+			return fmt.Sprintf("github:%s:%s=%s", repo, ev, status)
+		}
+		if action != "" {
+			return fmt.Sprintf("github:%s:%s=%s", repo, ev, action)
+		}
+		return fmt.Sprintf("github:%s:%s", repo, ev)
+	}
+
+	switch ev {
+	case "workflow_run":
+		wr := mapField(payload, "workflow_run")
+		if wr == nil {
+			return parsedGitHubWebhook{}
+		}
+		name := strFromMap(wr, "name")
+		if name == "" {
+			name = strFromMap(mapField(payload, "workflow"), "name")
+		}
+		if name == "" {
+			name = "Workflow"
+		}
+		conclusion := strFromMap(wr, "conclusion")
+		status := conclusion
+		if status == "" {
+			status = strFromMap(wr, "status")
+		}
+		if status == "" {
+			status = action
+		}
+		branch := strFromMap(wr, "head_branch")
+		actor := strFromMap(mapField(wr, "actor"), "login")
+		if actor == "" {
+			actor = sender
+		}
+		commitMsg := firstLineTrimmed(strFromMap(mapField(wr, "head_commit"), "message"), 180)
+		htmlURL := strFromMap(wr, "html_url")
+		var lines []string
+		if branch != "" {
+			lines = append(lines, "branch: "+branch)
+		}
+		if runNum := intFromMap(wr, "run_number"); runNum > 0 {
+			lines = append(lines, fmt.Sprintf("run #%d", runNum))
+		}
+		if actor != "" {
+			lines = append(lines, "by "+actor)
+		}
+		summary := strings.Join(lines, " · ")
+		if commitMsg != "" {
+			if summary != "" {
+				summary += "\n"
+			}
+			summary += commitMsg
+		}
+		if htmlURL != "" {
+			if summary != "" {
+				summary += "\n"
+			}
+			summary += htmlURL
+		}
+		title := fmt.Sprintf("%s%s · %s", repoPrefix, name, status)
+		if status == "" {
+			title = fmt.Sprintf("%s%s", repoPrefix, name)
+		}
+		return parsedGitHubWebhook{
+			matched:  true,
+			event:    ev,
+			action:   action,
+			status:   status,
+			title:    title,
+			summary:  truncateWakeSummary(summary, 1200),
+			url:      htmlURL,
+			severity: githubSeverityForConclusion(conclusion),
+			fact:     makeFact(status),
+		}
+
+	case "check_suite":
+		cs := mapField(payload, "check_suite")
+		if cs == nil {
+			return parsedGitHubWebhook{}
+		}
+		appName := strFromMap(mapField(cs, "app"), "name")
+		if appName == "" {
+			appName = "Check Suite"
+		}
+		conclusion := strFromMap(cs, "conclusion")
+		status := conclusion
+		if status == "" {
+			status = strFromMap(cs, "status")
+		}
+		if status == "" {
+			status = action
+		}
+		branch := strFromMap(cs, "head_branch")
+		htmlURL := strFromMap(cs, "html_url", "url")
+		if htmlURL == "" {
+			htmlURL = strFromMap(mapField(payload, "repository"), "html_url")
+		}
+		var parts []string
+		if branch != "" {
+			parts = append(parts, "branch: "+branch)
+		}
+		if sender != "" {
+			parts = append(parts, "by "+sender)
+		}
+		summary := strings.Join(parts, " · ")
+		if htmlURL != "" {
+			if summary != "" {
+				summary += "\n"
+			}
+			summary += htmlURL
+		}
+		title := fmt.Sprintf("%s%s · %s", repoPrefix, appName, status)
+		if status == "" {
+			title = fmt.Sprintf("%s%s", repoPrefix, appName)
+		}
+		return parsedGitHubWebhook{
+			matched:  true,
+			event:    ev,
+			action:   action,
+			status:   status,
+			title:    title,
+			summary:  truncateWakeSummary(summary, 1200),
+			url:      htmlURL,
+			severity: githubSeverityForConclusion(conclusion),
+			fact:     makeFact(status),
+		}
+
+	case "release":
+		rel := mapField(payload, "release")
+		if rel == nil {
+			return parsedGitHubWebhook{}
+		}
+		tag := strFromMap(rel, "tag_name", "name")
+		relName := strFromMap(rel, "name")
+		status := action
+		if status == "" {
+			status = "published"
+		}
+		htmlURL := strFromMap(rel, "html_url")
+		title := fmt.Sprintf("%sRelease %s %s", repoPrefix, tag, status)
+		var lines []string
+		if relName != "" && relName != tag {
+			lines = append(lines, relName)
+		}
+		if body := firstLineTrimmed(strFromMap(rel, "body"), 240); body != "" {
+			lines = append(lines, body)
+		}
+		if htmlURL != "" {
+			lines = append(lines, htmlURL)
+		}
+		return parsedGitHubWebhook{
+			matched:  true,
+			event:    ev,
+			action:   action,
+			status:   status,
+			title:    strings.TrimSpace(title),
+			summary:  truncateWakeSummary(strings.Join(lines, "\n"), 1200),
+			url:      htmlURL,
+			severity: "info",
+			fact:     makeFact(status),
+		}
+
+	case "pull_request":
+		pr := mapField(payload, "pull_request")
+		if pr == nil {
+			return parsedGitHubWebhook{}
+		}
+		num := intFromMap(pr, "number")
+		if num == 0 {
+			num = intFromMap(payload, "number")
+		}
+		prTitle := strFromMap(pr, "title")
+		merged, _ := pr["merged"].(bool)
+		status := action
+		if action == "closed" && merged {
+			status = "merged"
+		} else if status == "" {
+			status = strFromMap(pr, "state")
+		}
+		htmlURL := strFromMap(pr, "html_url")
+		author := strFromMap(mapField(pr, "user"), "login")
+		if author == "" {
+			author = sender
+		}
+		headRef := strFromMap(mapField(pr, "head"), "ref")
+		baseRef := strFromMap(mapField(pr, "base"), "ref")
+		var parts []string
+		if author != "" {
+			parts = append(parts, "by "+author)
+		}
+		if headRef != "" && baseRef != "" {
+			parts = append(parts, fmt.Sprintf("%s -> %s", headRef, baseRef))
+		}
+		summary := strings.Join(parts, " · ")
+		if htmlURL != "" {
+			if summary != "" {
+				summary += "\n"
+			}
+			summary += htmlURL
+		}
+		title := fmt.Sprintf("%sPR #%d %s · %s", repoPrefix, num, status, prTitle)
+		return parsedGitHubWebhook{
+			matched:  true,
+			event:    ev,
+			action:   action,
+			status:   status,
+			title:    strings.TrimSpace(title),
+			summary:  truncateWakeSummary(summary, 1200),
+			url:      htmlURL,
+			severity: "info",
+			fact:     makeFact(status),
+		}
+
+	case "issues":
+		iss := mapField(payload, "issue")
+		if iss == nil {
+			return parsedGitHubWebhook{}
+		}
+		num := intFromMap(iss, "number")
+		issTitle := strFromMap(iss, "title")
+		status := action
+		if status == "" {
+			status = strFromMap(iss, "state")
+		}
+		htmlURL := strFromMap(iss, "html_url")
+		author := strFromMap(mapField(iss, "user"), "login")
+		if author == "" {
+			author = sender
+		}
+		var lines []string
+		if author != "" {
+			lines = append(lines, "by "+author)
+		}
+		if body := firstLineTrimmed(strFromMap(iss, "body"), 240); body != "" {
+			lines = append(lines, body)
+		}
+		if htmlURL != "" {
+			lines = append(lines, htmlURL)
+		}
+		title := fmt.Sprintf("%sIssue #%d %s · %s", repoPrefix, num, status, issTitle)
+		return parsedGitHubWebhook{
+			matched:  true,
+			event:    ev,
+			action:   action,
+			status:   status,
+			title:    strings.TrimSpace(title),
+			summary:  truncateWakeSummary(strings.Join(lines, "\n"), 1200),
+			url:      htmlURL,
+			severity: "info",
+			fact:     makeFact(status),
+		}
+
+	case "push":
+		ref := strFromMap(payload, "ref")
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		if branch == "" {
+			branch = ref
+		}
+		commits, _ := payload["commits"].([]any)
+		headMsg := firstLineTrimmed(strFromMap(mapField(payload, "head_commit"), "message"), 180)
+		pusher := strFromMap(mapField(payload, "pusher"), "name")
+		if pusher == "" {
+			pusher = sender
+		}
+		compareURL := strFromMap(payload, "compare")
+		deleted, _ := payload["deleted"].(bool)
+		status := "pushed"
+		if deleted {
+			status = "deleted"
+		}
+		title := fmt.Sprintf("%sPush %s (%d commits)", repoPrefix, branch, len(commits))
+		if len(commits) == 1 && headMsg != "" {
+			title = fmt.Sprintf("%sPush %s · %s", repoPrefix, branch, truncateWakeSummary(headMsg, 80))
+		}
+		var lines []string
+		if pusher != "" {
+			lines = append(lines, "by "+pusher)
+		}
+		if headMsg != "" {
+			lines = append(lines, headMsg)
+		}
+		if compareURL != "" {
+			lines = append(lines, compareURL)
+		}
+		return parsedGitHubWebhook{
+			matched:  true,
+			event:    ev,
+			action:   status,
+			status:   status,
+			title:    strings.TrimSpace(title),
+			summary:  truncateWakeSummary(strings.Join(lines, "\n"), 1200),
+			url:      compareURL,
+			severity: "info",
+			fact:     makeFact(status),
+		}
+	}
+	return parsedGitHubWebhook{}
+}
+
+func renderWebhookFactTemplateWithParsed(tmpl, sourceID string, payload map[string]any, r *http.Request, gh parsedGitHubWebhook) string {
 	strVal := func(keys ...string) string {
 		for _, k := range keys {
 			if payload != nil {
@@ -471,23 +849,49 @@ func renderWebhookFactTemplate(tmpl, sourceID string, payload map[string]any, r 
 		return ""
 	}
 	if strings.TrimSpace(tmpl) == "" {
-		return strVal("fact")
+		if explicit := strVal("fact"); explicit != "" {
+			return explicit
+		}
+		if gh.matched && gh.fact != "" {
+			return gh.fact
+		}
+		return ""
 	}
 	eventName := strings.TrimSpace(r.Header.Get("X-Orbit-Event"))
 	if eventName == "" {
 		eventName = strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
 	}
+	if eventName == "" && gh.event != "" {
+		eventName = gh.event
+	}
 	if eventName == "" {
 		eventName = strVal("event", "type")
+	}
+	actionVal := strVal("action")
+	if actionVal == "" {
+		actionVal = gh.action
+	}
+	statusVal := strVal("status", "conclusion", "state")
+	if statusVal == "" {
+		statusVal = gh.status
+	}
+	factVal := strVal("fact")
+	if factVal == "" {
+		factVal = gh.fact
 	}
 	replacer := strings.NewReplacer(
 		"{{source}}", sourceID,
 		"{{event}}", eventName,
-		"{{action}}", strVal("action"),
-		"{{status}}", strVal("status", "conclusion", "state"),
-		"{{fact}}", strVal("fact"),
+		"{{action}}", actionVal,
+		"{{status}}", statusVal,
+		"{{fact}}", factVal,
 	)
 	return strings.TrimSpace(replacer.Replace(tmpl))
+}
+
+func renderWebhookFactTemplate(tmpl, sourceID string, payload map[string]any, r *http.Request) string {
+	gh := parseGitHubWebhookEvent(r.Header.Get("X-GitHub-Event"), payload)
+	return renderWebhookFactTemplateWithParsed(tmpl, sourceID, payload, r, gh)
 }
 
 func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
@@ -561,25 +965,41 @@ func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		return ""
 	}
-	title := pickStr("title", "event", "action")
-	if title == "" {
-		if evHdr := strings.TrimSpace(r.Header.Get("X-GitHub-Event")); evHdr != "" {
-			title = fmt.Sprintf("Webhook %s (%s)", src.SourceID, evHdr)
-		} else {
-			title = fmt.Sprintf("Webhook %s", src.SourceID)
+	ghEventHdr := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
+	gh := parseGitHubWebhookEvent(ghEventHdr, payload)
+
+	var title, summary, itemURL, severity string
+	if gh.matched {
+		title = gh.title
+		summary = gh.summary
+		itemURL = gh.url
+		severity = gh.severity
+	} else {
+		title = pickStr("title", "event", "action")
+		if title == "" {
+			if ghEventHdr != "" {
+				title = fmt.Sprintf("Webhook %s (%s)", src.SourceID, ghEventHdr)
+			} else {
+				title = fmt.Sprintf("Webhook %s", src.SourceID)
+			}
 		}
-	}
-	summary := pickStr("summary", "message", "body", "text")
-	if summary == "" {
-		summary = truncateWakeSummary(strings.TrimSpace(string(rawBody)), 1200)
-	}
-	severity := pickStr("severity")
-	if severity == "" {
-		severity = "info"
+		summary = pickStr("summary", "message", "body", "text")
+		if summary == "" {
+			summary = truncateWakeSummary(strings.TrimSpace(string(rawBody)), 1200)
+		}
+		itemURL = pickStr("url")
+		severity = pickStr("severity")
+		if severity == "" {
+			severity = "info"
+		}
 	}
 	priority := pickStr("priority")
 	if priority == "" {
-		priority = "normal"
+		if severity == "urgent" {
+			priority = "urgent"
+		} else {
+			priority = "normal"
+		}
 	}
 
 	respOut := map[string]any{
@@ -609,7 +1029,7 @@ func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
 			DedupKey:     dedupKey,
 			Title:        title,
 			Summary:      summary,
-			URL:          pickStr("url"),
+			URL:          itemURL,
 			Severity:     severity,
 			Payload:      payloadRaw,
 			SuppressWake: true,
@@ -659,7 +1079,7 @@ func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if resolvedFact := renderWebhookFactTemplate(src.FactTemplate, src.SourceID, payload, r); resolvedFact != "" {
+	if resolvedFact := renderWebhookFactTemplateWithParsed(src.FactTemplate, src.SourceID, payload, r, gh); resolvedFact != "" {
 		_, triggered, fErr := s.signalWakeGateFact(r.Context(), resolvedFact, summary)
 		if fErr == nil {
 			respOut["fact_signaled"] = resolvedFact

@@ -140,9 +140,7 @@ func (s *Server) decorateAttemptPromptWithMeta(
 			presenceUnits += EstimateContextUnits(p) + 1
 		}
 		if !att.TriggerKind.IsInternalRollover() {
-			if tp := buildTurnPresenceDirective(protocol.PAProjectID, isHumanPresentAttempt(att, "")); tp != "" {
-				presenceUnits += EstimateContextUnits(tp+"\n\n") + 1
-			}
+			presenceUnits += maxTurnPresenceReserveUnits()
 		}
 		isHumanHebi8 := isHumanInitiatedHebi8Attempt(att, rawPrompt)
 		hasUnreadInbox := false
@@ -676,7 +674,7 @@ func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att st
 		header := fmt.Sprintf("<cross_adapter_delta task_id=\"%s\" synced_after_attempt=\"%d\" target_adapter=\"%s\" view=\"working_view_v1\">\n",
 			att.TaskID, watermark, att.Adapter)
 		footer := "\n</cross_adapter_delta>"
-		turnPresenceReserve := EstimateContextUnits(buildTurnPresenceDirective(att.ProjectID, true)+"\n\n") + 1
+		turnPresenceReserve := maxTurnPresenceReserveUnits()
 		wrapperUnits := EstimateContextUnits(header) + EstimateContextUnits(footer) + turnPresenceReserve + 2
 		if wv, wErr := s.AssembleWorkingView(ctx, WorkingViewRequest{
 			TaskID:             att.TaskID,

@@ -236,6 +236,7 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
 			       state, completion_source, error_code, error_detail,
 			       execution_disposition, late_terminal_state, late_completed_at, session_reset_reason,
+			       turn_presence_mode,
 			       dispatched_at, runner_received_at, last_renewed_at, pending_outbox_at, reconciled_at,
 			       started_at, finished_at
 			FROM attempts
@@ -999,51 +1000,129 @@ func projectAttemptInitiator(a *protocol.AttemptView, triggerPayloadJSON string)
 	}
 }
 
+// ExtractInitiatorActorID extracts the initiatorActorId field from an attempt's trigger_payload_json.
+func ExtractInitiatorActorID(triggerPayloadJSON string) string {
+	if strings.TrimSpace(triggerPayloadJSON) == "" {
+		return ""
+	}
+	var tp map[string]any
+	if json.Unmarshal([]byte(triggerPayloadJSON), &tp) != nil {
+		return ""
+	}
+	return strings.TrimSpace(stringField(tp, "initiatorActorId"))
+}
+
+func hasReviewGateTriggerPayload(triggerPayloadJSON string) bool {
+	if strings.TrimSpace(triggerPayloadJSON) == "" {
+		return false
+	}
+	var tp map[string]any
+	if json.Unmarshal([]byte(triggerPayloadJSON), &tp) != nil {
+		return false
+	}
+	return strings.TrimSpace(stringField(tp, "reviewGateWorkerTaskId")) != "" ||
+		strings.TrimSpace(stringField(tp, "reviewGateReviewerTaskId")) != ""
+}
+
+func hasBusWakePromptMarker(text string) bool {
+	return strings.Contains(text, "[Bus Wakeup") || strings.Contains(text, "[Bus Spawn")
+}
+
+// ResolveTurnPresenceMode deterministically classifies an attempt's turn presence mode:
+// "human_present" | "subscribed_wakeup" | "unattended" | "hebi8_human" | "hebi8_patrol".
+// Internal rollover and manual import attempts return "".
+func ResolveTurnPresenceMode(
+	view protocol.AttemptView,
+	triggerPayloadJSON string,
+	parentTaskID string,
+	humanSubscribed bool,
+	promptOverride string,
+) string {
+	if view.TriggerKind.IsInternalRollover() || view.TriggerKind == protocol.TriggerManualImport {
+		return ""
+	}
+	if view.InitiatorActorKind == "" {
+		ProjectAttemptInitiatorForView(&view, triggerPayloadJSON, parentTaskID, "", "", "")
+	}
+	isChildInitial := strings.TrimSpace(parentTaskID) != "" && (view.AttemptNo <= 1 || view.TriggerKind == protocol.TriggerInitial)
+	isHumanTurn := view.TriggerKind != protocol.TriggerChildResult &&
+		strings.TrimSpace(view.BusWakeReason) == "" &&
+		strings.TrimSpace(view.BusWakeTicketID) == "" &&
+		!isChildInitial &&
+		view.InitiatorActorKind == protocol.ActorHuman
+
+	if view.ProjectID == protocol.PAProjectID {
+		if isHumanTurn {
+			return protocol.TurnPresenceHebi8Human
+		}
+		return protocol.TurnPresenceHebi8Patrol
+	}
+	if isHumanTurn {
+		return protocol.TurnPresenceHumanPresent
+	}
+	if humanSubscribed &&
+		!isChildInitial &&
+		!strings.HasPrefix(ExtractInitiatorActorID(triggerPayloadJSON), "review_gate:") &&
+		!hasReviewGateTriggerPayload(triggerPayloadJSON) &&
+		strings.TrimSpace(view.DelegatedFromTaskID) == "" {
+		isBackgroundWakeup := view.TriggerKind == protocol.TriggerChildResult ||
+			strings.TrimSpace(view.BusWakeReason) != "" ||
+			strings.TrimSpace(view.BusWakeTicketID) != "" ||
+			hasBusWakePromptMarker(promptOverride) ||
+			hasBusWakePromptMarker(view.PromptText) ||
+			hasBusWakePromptMarker(extractFullPromptText(triggerPayloadJSON))
+		if isBackgroundWakeup {
+			return protocol.TurnPresenceSubscribedWakeup
+		}
+	}
+	return protocol.TurnPresenceUnattended
+}
+
 func refineAttemptInitiatorFromTask(
 	a *protocol.AttemptView,
 	parentTaskID, delegatedByAttemptID string,
 	createdBy protocol.TaskCreatedBy,
 	goal string,
 ) {
-	if a.TriggerKind != protocol.TriggerInitial && (a.AttemptNo != 1 || a.TriggerKind == protocol.TriggerManualImport) {
-		return
-	}
-	promptToCheck := strings.TrimSpace(a.PromptText)
-	if promptToCheck == "" {
-		promptToCheck = strings.TrimSpace(goal)
-	}
-	if promptReason, matched := parseBusWakePromptPrefix(promptToCheck); matched {
-		if a.BusWakeReason == "" && promptReason != "" {
-			a.BusWakeReason = promptReason
+	if a.TriggerKind == protocol.TriggerInitial || (a.AttemptNo == 1 && a.TriggerKind != protocol.TriggerManualImport) {
+		promptToCheck := strings.TrimSpace(a.PromptText)
+		if promptToCheck == "" {
+			promptToCheck = strings.TrimSpace(goal)
 		}
-		a.InitiatorActorKind = protocol.ActorSystem
-		return
-	}
-	if a.InitiatorActorKind == protocol.ActorSystem || a.BusWakeReason != "" || a.BusWakeTicketID != "" {
-		a.InitiatorActorKind = protocol.ActorSystem
-		return
-	}
-	if strings.TrimSpace(parentTaskID) != "" || strings.TrimSpace(delegatedByAttemptID) != "" {
-		if createdBy == protocol.TaskCreatedByPA || a.InitiatorActorKind == protocol.ActorPA {
-			a.InitiatorActorKind = protocol.ActorPA
+		if promptReason, matched := parseBusWakePromptPrefix(promptToCheck); matched {
+			if a.BusWakeReason == "" && promptReason != "" {
+				a.BusWakeReason = promptReason
+			}
+			a.InitiatorActorKind = protocol.ActorSystem
+		} else if a.InitiatorActorKind == protocol.ActorSystem || a.BusWakeReason != "" || a.BusWakeTicketID != "" {
+			a.InitiatorActorKind = protocol.ActorSystem
+		} else if strings.TrimSpace(parentTaskID) != "" || strings.TrimSpace(delegatedByAttemptID) != "" {
+			if createdBy == protocol.TaskCreatedByPA || a.InitiatorActorKind == protocol.ActorPA {
+				a.InitiatorActorKind = protocol.ActorPA
+			} else {
+				a.InitiatorActorKind = protocol.ActorAgent
+			}
 		} else {
-			a.InitiatorActorKind = protocol.ActorAgent
+			switch {
+			case createdBy == protocol.TaskCreatedByPA:
+				a.InitiatorActorKind = protocol.ActorPA
+			case strings.EqualFold(string(createdBy), "agent"):
+				a.InitiatorActorKind = protocol.ActorAgent
+			case createdBy != "" &&
+				createdBy != protocol.TaskCreatedByHuman &&
+				createdBy != protocol.TaskCreatedByCLI &&
+				createdBy != protocol.TaskCreatedByTemplate &&
+				createdBy != protocol.TaskCreatedByAnnotation:
+				a.InitiatorActorKind = protocol.ActorSystem
+			case a.InitiatorActorKind == "":
+				a.InitiatorActorKind = protocol.ActorHuman
+			}
 		}
-		return
 	}
-	switch {
-	case createdBy == protocol.TaskCreatedByPA:
-		a.InitiatorActorKind = protocol.ActorPA
-	case strings.EqualFold(string(createdBy), "agent"):
-		a.InitiatorActorKind = protocol.ActorAgent
-	case createdBy != "" &&
-		createdBy != protocol.TaskCreatedByHuman &&
-		createdBy != protocol.TaskCreatedByCLI &&
-		createdBy != protocol.TaskCreatedByTemplate &&
-		createdBy != protocol.TaskCreatedByAnnotation:
-		a.InitiatorActorKind = protocol.ActorSystem
-	case a.InitiatorActorKind == "":
-		a.InitiatorActorKind = protocol.ActorHuman
+	// Read-only fallback for legacy rows created before turn_presence_mode was persisted.
+	// Intentionally passes humanSubscribed=false so toggling the subscription bell never mutates historical turns.
+	if strings.TrimSpace(a.TurnPresenceMode) == "" {
+		a.TurnPresenceMode = ResolveTurnPresenceMode(*a, "", parentTaskID, false, "")
 	}
 }
 
@@ -1241,7 +1320,7 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	var a protocol.AttemptView
 	var adapter, trigger, triggerPayloadJSON, state string
 	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
-	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail, execDisp, lateTerm, resetReason sql.NullString
+	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail, execDisp, lateTerm, resetReason, turnPresenceMode sql.NullString
 	var finishedAt sql.NullInt64
 	if err := scanner.Scan(
 		&a.AttemptID, &a.TaskID, &a.ProjectID, &a.AttemptNo, &a.MachineID, &adapter,
@@ -1249,6 +1328,7 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 		&trigger, &triggerPayloadJSON, &worktree, &baseSHA, &outDlv,
 		&state, &compSrc, &errCode, &errDetail,
 		&execDisp, &lateTerm, &a.LateCompletedAt, &resetReason,
+		&turnPresenceMode,
 		&a.DispatchedAt, &a.RunnerReceivedAt, &a.LastRenewedAt, &a.PendingOutboxAt, &a.ReconciledAt,
 		&a.StartedAt, &finishedAt,
 	); err != nil {
@@ -1311,6 +1391,9 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	}
 	if resetReason.Valid && protocol.SessionResetReason(resetReason.String).IsValid() {
 		a.SessionResetReason = protocol.SessionResetReason(resetReason.String)
+	}
+	if turnPresenceMode.Valid && strings.TrimSpace(turnPresenceMode.String) != "" {
+		a.TurnPresenceMode = strings.TrimSpace(turnPresenceMode.String)
 	}
 	if finishedAt.Valid {
 		v := finishedAt.Int64

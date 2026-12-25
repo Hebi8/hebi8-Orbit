@@ -46,20 +46,21 @@ export function relTime(ts?: number | null): string {
 }
 
 /**
- * Low-stimulus 5-state single-channel session mark:
- *   failed > needs-you > running > ready > null (resting/quiet = blank).
+ * Low-stimulus 6-state single-channel session mark:
+ *   failed > needs-you > running > ready > armed > null (resting/quiet = blank).
  * Never rendered as visible status prose; hint text is strictly for title / aria-label.
  */
-export type SessionMark = 'failed' | 'needs-you' | 'running' | 'ready' | null;
+export type SessionMark = 'failed' | 'needs-you' | 'running' | 'ready' | 'armed' | null;
 
 const ROLLUP_RANK: Record<Exclude<SessionMark, null>, number> = {
   failed: 0,
   'needs-you': 1,
   running: 2,
   ready: 3,
+  armed: 4,
 };
 
-/** Display sort order on Home & Project lists: actionable marks above hairline, running below, resting last. */
+/** Display sort order on Home & Project lists: actionable marks above hairline, running below, armed/resting last. */
 export function displayMarkRank(m: SessionMark): number {
   switch (m) {
     case 'failed':
@@ -70,8 +71,10 @@ export function displayMarkRank(m: SessionMark): number {
       return 2;
     case 'running':
       return 3;
-    default:
+    case 'armed':
       return 4;
+    default:
+      return 5;
   }
 }
 
@@ -507,6 +510,8 @@ export function sessionMarkHint(m: SessionMark): string {
       return '进行中';
     case 'ready':
       return '有新产出';
+    case 'armed':
+      return '挂有定时或外部唤醒';
     default:
       return '';
   }

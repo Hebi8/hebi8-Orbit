@@ -443,6 +443,15 @@ type ContextUsage struct {
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
+// Authoritative per-attempt turn presence modes persisted on attempts and projected to AttemptView.
+const (
+	TurnPresenceHumanPresent     = "human_present"
+	TurnPresenceSubscribedWakeup = "subscribed_wakeup"
+	TurnPresenceUnattended       = "unattended"
+	TurnPresenceHebi8Human       = "hebi8_human"
+	TurnPresenceHebi8Patrol      = "hebi8_patrol"
+)
+
 // AttemptView represents one execution attempt of a task.
 type AttemptView struct {
 	AttemptID            string                      `json:"attemptId"`
@@ -456,6 +465,7 @@ type AttemptView struct {
 	Isolation            LocationIsolation           `json:"isolation,omitempty"`
 	TriggerKind          TriggerKind                 `json:"triggerKind"`
 	InitiatorActorKind   ActorKind                   `json:"initiatorActorKind,omitempty"`
+	TurnPresenceMode     string                      `json:"turnPresenceMode,omitempty"`
 	BusWakeReason        string                      `json:"busWakeReason,omitempty"`
 	BusWakeTicketID      string                      `json:"busWakeTicketId,omitempty"`
 	PromptText           string                      `json:"promptText,omitempty"`
@@ -1863,6 +1873,7 @@ type BusBackplaneResponse struct {
 	WakeTickets     []BusWakeTicketView   `json:"wakeTickets"`
 	Mailboxes       []BusMailboxView      `json:"mailboxes"`
 	Subscriptions   []BusSubscriptionView `json:"subscriptions"`
+	Schedules       []BusScheduleView     `json:"schedules"`
 	RecentFeedItems []BusFeedItemView     `json:"recentFeedItems"`
 	WakeGates       []BusWakeGateView     `json:"wakeGates"`
 	ReviewGates     []BusReviewGateView   `json:"reviewGates"`
@@ -1891,6 +1902,7 @@ type BusBackplaneCounts struct {
 	Leased        *int `json:"leased,omitempty"`
 	Failed        *int `json:"failed,omitempty"`
 	RSSFailing    *int `json:"rssFailing,omitempty"`
+	GitHubFailing int  `json:"githubFailing,omitempty"`
 	Armed         int  `json:"armed"`
 	OpenHopAlerts int  `json:"openHopAlerts"`
 }
@@ -1940,6 +1952,28 @@ type BusSubscriptionView struct {
 	CursorLag  int    `json:"cursorLag"`
 	WakeMode   string `json:"wakeMode"`
 	WakeFilter string `json:"wakeFilter"`
+}
+
+type BusScheduleView struct {
+	ScheduleID     string `json:"scheduleId"`
+	OwnerMailboxID string `json:"ownerMailboxId,omitempty"`
+	TargetKind     string `json:"targetKind"`
+	TargetID       string `json:"targetId"`
+	RuleKind       string `json:"ruleKind"`
+	IntervalSec    *int   `json:"intervalSec,omitempty"`
+	CronExpr       string `json:"cronExpr,omitempty"`
+	Timezone       string `json:"timezone,omitempty"`
+	Priority       string `json:"priority,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Body           string `json:"body,omitempty"`
+	State          string `json:"state"`
+	NextRunAt      *int64 `json:"nextRunAt,omitempty"`
+	LastRunAt      *int64 `json:"lastRunAt,omitempty"`
+	RunCount       int    `json:"runCount"`
+	MaxRuns        int    `json:"maxRuns"`
+	TaskTitle      string `json:"taskTitle,omitempty"`
+	ProjectID      string `json:"projectId,omitempty"`
+	ProjectTitle   string `json:"projectTitle,omitempty"`
 }
 
 type BusFeedItemView struct {

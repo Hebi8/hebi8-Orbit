@@ -86,6 +86,26 @@ func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackpl
 		Mailboxes []busMailbox `json:"mailboxes"`
 	}
 	var subs busSubscriptionsResponse
+	var scheds struct {
+		Schedules []struct {
+			ScheduleID     string `json:"schedule_id"`
+			OwnerMailboxID string `json:"owner_mailbox_id"`
+			TargetKind     string `json:"target_kind"`
+			TargetID       string `json:"target_id"`
+			RuleKind       string `json:"rule_kind"`
+			IntervalSec    *int   `json:"interval_sec"`
+			CronExpr       string `json:"cron_expr"`
+			Timezone       string `json:"timezone"`
+			Priority       string `json:"priority"`
+			Title          string `json:"title"`
+			Body           string `json:"body"`
+			State          string `json:"state"`
+			NextRunAt      *int64 `json:"next_run_at"`
+			LastRunAt      *int64 `json:"last_run_at"`
+			RunCount       int    `json:"run_count"`
+			MaxRuns        int    `json:"max_runs"`
+		} `json:"schedules"`
+	}
 	var feed struct {
 		Items []busFeedItem `json:"items"`
 	}
@@ -94,7 +114,7 @@ func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackpl
 			ConsecutiveFailures int `json:"consecutive_failures"`
 		} `json:"sources"`
 	}
-	var wakeOK, boxesOK, subsOK, feedOK, rssOK bool
+	var wakeOK, boxesOK, subsOK, schedsOK, feedOK, rssOK bool
 	if out.BusStatus.Healthy {
 		var wg sync.WaitGroup
 		get := func(path string, dst any, ok *bool) {
@@ -106,6 +126,7 @@ func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackpl
 		get(fmt.Sprintf("/v1/wake/list?host_id=%s&view=backplane&limit=%d&include_settled=%s", host, ticketLimit, settled), &wake, &wakeOK)
 		get("/v1/mailboxes/list?lifecycle=active&host_id="+host+"&stats=1", &boxes, &boxesOK)
 		get(busSubscriptionsEndpoint("", "0"), &subs, &subsOK)
+		get("/v1/schedules/list?state=active", &scheds, &schedsOK)
 		get(fmt.Sprintf("/v1/topics/recent?limit=%d", feedLimit), &feed, &feedOK)
 		get("/v1/rss/list?enabled_only=1", &rss, &rssOK)
 		wg.Wait()
@@ -140,6 +161,46 @@ func (b *BusBridge) sampleBackplane(ctx context.Context, out *protocol.BusBackpl
 		out.Unavailable = append(out.Unavailable, "subscriptions")
 	} else {
 		mergeBackplaneSubscriptions(out, subs.Subscriptions)
+	}
+	if !schedsOK || scheds.Schedules == nil {
+		out.Unavailable = append(out.Unavailable, "schedules")
+	} else {
+		for _, sc := range scheds.Schedules {
+			out.Schedules = append(out.Schedules, protocol.BusScheduleView{
+				ScheduleID:     sc.ScheduleID,
+				OwnerMailboxID: sc.OwnerMailboxID,
+				TargetKind:     sc.TargetKind,
+				TargetID:       sc.TargetID,
+				RuleKind:       sc.RuleKind,
+				IntervalSec:    sc.IntervalSec,
+				CronExpr:       sc.CronExpr,
+				Timezone:       sc.Timezone,
+				Priority:       sc.Priority,
+				Title:          sc.Title,
+				Body:           sc.Body,
+				State:          sc.State,
+				NextRunAt:      sc.NextRunAt,
+				LastRunAt:      sc.LastRunAt,
+				RunCount:       sc.RunCount,
+				MaxRuns:        sc.MaxRuns,
+			})
+		}
+		slices.SortFunc(out.Schedules, func(a, b protocol.BusScheduleView) int {
+			var an, bn int64
+			if a.NextRunAt != nil {
+				an = *a.NextRunAt
+			}
+			if b.NextRunAt != nil {
+				bn = *b.NextRunAt
+			}
+			if (an == 0) != (bn == 0) {
+				if an == 0 {
+					return 1
+				}
+				return -1
+			}
+			return cmp.Or(cmp.Compare(an, bn), cmp.Compare(a.ScheduleID, b.ScheduleID))
+		})
 	}
 	if !feedOK || feed.Items == nil {
 		out.Unavailable = append(out.Unavailable, "recentFeedItems")
@@ -189,12 +250,20 @@ func mergeBackplaneSubscriptions(out *protocol.BusBackplaneResponse, subs []busS
 }
 
 func (s *Server) resolveBackplaneTitles(ctx context.Context, out *protocol.BusBackplaneResponse, tickets []busWakeTicket) error {
-	ids := make([]string, 0, len(out.WakeTickets)+len(out.Mailboxes))
+	ids := make([]string, 0, len(out.WakeTickets)+len(out.Mailboxes)+len(out.Schedules)*2)
 	for _, t := range out.WakeTickets {
 		ids = append(ids, t.MailboxID)
 	}
 	for _, m := range out.Mailboxes {
 		ids = append(ids, m.MailboxID)
+	}
+	for _, sc := range out.Schedules {
+		if sc.TargetKind == "direct" && strings.TrimSpace(sc.TargetID) != "" {
+			ids = append(ids, sc.TargetID)
+		}
+		if strings.TrimSpace(sc.OwnerMailboxID) != "" {
+			ids = append(ids, sc.OwnerMailboxID)
+		}
 	}
 	titles, err := s.store.BusMailboxTitles(ctx, ids)
 	if err != nil {
@@ -250,6 +319,17 @@ func (s *Server) resolveBackplaneTitles(ctx context.Context, out *protocol.BusBa
 		if m.Title == "" {
 			m.Title = m.MailboxID
 		}
+	}
+	for i := range out.Schedules {
+		sc := &out.Schedules[i]
+		var title store.BusMailboxTitle
+		if sc.TargetKind == "direct" {
+			title = titles[sc.TargetID]
+		}
+		if title.TaskTitle == "" && title.ProjectID == "" && sc.OwnerMailboxID != "" {
+			title = titles[sc.OwnerMailboxID]
+		}
+		sc.TaskTitle, sc.ProjectID, sc.ProjectTitle = title.TaskTitle, title.ProjectID, title.ProjectTitle
 	}
 	return nil
 }

@@ -128,6 +128,15 @@ type Server struct {
 	hebi8BusCursorTarget  int64
 	hebi8BusCursorRunning bool
 
+	githubAPIBaseURL      string
+	githubHTTPClient      *http.Client
+	githubTokenResolver   func(context.Context) string
+	githubTokenMu         sync.Mutex
+	githubTokenCache      string
+	githubTokenCacheUntil time.Time
+	githubPollMu          sync.Mutex
+	githubPollRunning     atomic.Bool
+
 	pairLimiter *pairingRateLimiter
 	agentAuth   *agentAuthHubStore
 	meshGate    *MeshElevationGate
@@ -591,6 +600,9 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/v1/bus/webhooks", s.handleBusListWebhooks)
 		api.Post("/v1/bus/webhooks", s.handleBusUpsertWebhook)
 		api.Delete("/v1/bus/webhooks/{sourceId}", s.handleBusDeleteWebhook)
+		api.Get("/v1/bus/github", s.handleBusListGitHubSources)
+		api.Post("/v1/bus/github", s.handleBusGitHubPost)
+		api.Delete("/v1/bus/github/{sourceId}", s.handleBusDeleteGitHubSource)
 		api.Post("/ws-ticket", s.handleCreateWSTicket)
 		api.Post("/auth/handoff", s.handleCreateAuthHandoff)
 		api.Post("/auth/logout", s.handleLogoutClient)

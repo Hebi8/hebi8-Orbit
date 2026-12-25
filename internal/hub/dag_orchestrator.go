@@ -329,18 +329,25 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 		}
 
 		if reviewerID == "" {
+			delegatedByAttemptID := strings.TrimSpace(workerTask.DelegatedByAttemptID)
+			if delegatedByAttemptID == "" && strings.TrimSpace(gate.ParentTaskID) != "" {
+				if latestAttID, aErr := s.store.GetLatestAttemptIDForTask(ctx, gate.ParentTaskID); aErr == nil {
+					delegatedByAttemptID = strings.TrimSpace(latestAttID)
+				}
+			}
 			notifyFalse := false
 			revReq := protocol.CreateTaskRequest{
-				Title:           fmt.Sprintf("Review · %s", truncateWakeSummary(workerTask.Title, 48)),
-				Goal:            reviewPrompt,
-				ParentTaskID:    gate.ParentTaskID,
-				DelegatedRole:   "reviewer",
-				NotifyParent:    &notifyFalse,
-				SettlePolicy:    "immediate",
-				Adapter:         gate.Adapter,
-				Config:          revCfg,
-				InputDeliveryID: resCtx.DeliveryID,
-				IdempotencyKey:  fmt.Sprintf("revgate:%s:r%d", gate.WorkerTaskID, gate.CurrentRound),
+				Title:                fmt.Sprintf("Review · %s", truncateWakeSummary(workerTask.Title, 48)),
+				Goal:                 reviewPrompt,
+				ParentTaskID:         gate.ParentTaskID,
+				DelegatedByAttemptID: delegatedByAttemptID,
+				DelegatedRole:        "reviewer",
+				NotifyParent:         &notifyFalse,
+				SettlePolicy:         "immediate",
+				Adapter:              gate.Adapter,
+				Config:               revCfg,
+				InputDeliveryID:      resCtx.DeliveryID,
+				IdempotencyKey:       fmt.Sprintf("revgate:%s:r%d", gate.WorkerTaskID, gate.CurrentRound),
 			}
 			// Bind reviewer_task_id and clear pending_step atomically INSIDE store.CreateTask BEFORE
 			// attempt.dispatch is sent to the Runner, eliminating the fast-finishing reviewer race.

@@ -26,7 +26,7 @@ import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from 
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
-import { isSilentPAPatrolTurn, parseBusWakePrompt } from '../lib/wakeup';
+import { isSilentBackgroundWakeupTurn, parseBusWakePrompt } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Composer, type SessionComposerProps } from './Composer';
 import { Minimap } from './Minimap';
@@ -104,12 +104,14 @@ function FoldDividerBar({
 function SilentPatrolGroup({
   groupId,
   items,
+  isPA,
   open,
   onToggle,
   renderTurn,
 }: {
   groupId: string;
   items: { attempt: AttemptView; index: number }[];
+  isPA: boolean;
   open: boolean;
   onToggle: () => void;
   renderTurn: (attempt: AttemptView, index: number) => ReactNode;
@@ -117,6 +119,7 @@ function SilentPatrolGroup({
   const firstTime = hhmm(items[0].attempt.startedAt);
   const lastTime = hhmm(items[items.length - 1].attempt.startedAt);
   const timeRange = firstTime === lastTime ? firstTime : `${firstTime}–${lastTime}`;
+  const labelPrefix = isPA ? '后台巡检' : '后台检查';
   return (
     <div
       id={groupId}
@@ -132,7 +135,7 @@ function SilentPatrolGroup({
         <span className="comm-dir-ico wakeup-ico" aria-hidden="true">
           <Clock size={12.5} strokeWidth={1.7} />
         </span>
-        <span className="silent-patrol-lbl">后台巡检 · {items.length} 次无新动态</span>
+        <span className="silent-patrol-lbl">{labelPrefix} · {items.length} 次无新动态</span>
         <span className="comm-trail">
           <span className="wakeup-time mono">{timeRange}</span>
           <span className="comm-chev" aria-hidden="true">
@@ -751,6 +754,10 @@ export function SessionConversation({
   }, [tl.rolloverRuns, tl.events, tl.attempts]);
 
   const isPA = task.projectId === PA_PROJECT_ID;
+  const hasFoldableWakeups = useMemo(
+    () => isPA || tl.attempts.some((a) => a.turnPresenceMode === 'subscribed_wakeup'),
+    [isPA, tl.attempts],
+  );
   const [paRawCacheRev, setPaRawCacheRev] = useState(0);
   const [expandedPatrolKeys, setExpandedPatrolKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingJumpAttemptId, setPendingJumpAttemptId] = useState<string | null>(null);
@@ -762,7 +769,7 @@ export function SessionConversation({
   }, [taskId]);
 
   useEffect(() => {
-    if (!isPA || tl.attempts.length === 0) return;
+    if (!hasFoldableWakeups || tl.attempts.length === 0) return;
     const sync = getAttemptRawSyncController(qc);
     const bump = () => setPaRawCacheRev((n) => n + 1);
     const unsubSync = sync.subscribe((aid) => {
@@ -783,7 +790,7 @@ export function SessionConversation({
       unsubSync();
       unsubCache();
     };
-  }, [isPA, qc, attemptIdsForPA, tl.attempts.length]);
+  }, [hasFoldableWakeups, qc, attemptIdsForPA, tl.attempts.length]);
 
   const { timelineEntries, patrolGroupByAttemptId } = useMemo(() => {
     type ReceiptItem = {
@@ -847,11 +854,12 @@ export function SessionConversation({
       const beforeRollovers = rolloverBeforeAttemptId.get(a.attemptId) ?? [];
       const afterDividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
       const hasBeforeBarrier = beforeReceipts.length > 0 || beforeRollovers.length > 0;
-      const cachedRaw = isPA
+      const canFoldSilent = isPA || a.turnPresenceMode === 'subscribed_wakeup';
+      const cachedRaw = canFoldSilent
         ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
         : undefined;
-      const rawComplete = isPA ? isAttemptRawComplete(a.attemptId) : false;
-      const isSilent = isPA && isSilentPAPatrolTurn(a, tl, cachedRaw, rawComplete);
+      const rawComplete = canFoldSilent ? isAttemptRawComplete(a.attemptId) : false;
+      const isSilent = canFoldSilent && isSilentBackgroundWakeupTurn(a, tl, cachedRaw, rawComplete);
 
       if (isSilent) {
         if (hasBeforeBarrier) {
@@ -1074,6 +1082,7 @@ export function SessionConversation({
                     <SilentPatrolGroup
                       groupId={entry.key}
                       items={entry.items}
+                      isPA={isPA}
                       open={expandedPatrolKeys.has(entry.key)}
                       onToggle={() => togglePatrolGroup(entry.key)}
                       renderTurn={renderTurn}

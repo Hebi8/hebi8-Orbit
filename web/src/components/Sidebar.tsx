@@ -14,8 +14,9 @@ import type {
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { approvalStateRank, mergeApprovalMonotonic } from '../lib/approvalCache';
-import { WorkspaceReady, prefetchHebi8, prefetchTimeline, useManyProjectTasks, usePipelineMark, useTaskChildren, useTimeline } from '../hooks/queries';
+import { WorkspaceReady, prefetchHebi8, prefetchTimeline, useBusBackplane, useManyProjectTasks, useTaskChildren, useTimeline } from '../hooks/queries';
 import { api, errMsg, isDesktopShell } from '../lib/api';
+import { formatTaskArmedHint, indexTaskWakeBindings, pipelineMark, type TaskWakeBindings } from '../lib/bus';
 import {
   SCRATCH_PROJECT_ID,
   childSessionMark,
@@ -23,6 +24,7 @@ import {
   indexInboxByTask,
   isTaskBusy,
   isVirtualProject,
+  mergeSessionMarks,
   rootSessionMark,
   sessionMark,
   sessionMarkHint,
@@ -130,6 +132,7 @@ function SidebarChildTree({
   machines,
   inboxByTask,
   seenTasks,
+  armedByTask,
   activeTaskId,
   activeChildDrawerId,
 }: {
@@ -138,6 +141,7 @@ function SidebarChildTree({
   machines: MachineView[];
   inboxByTask: ReadonlyMap<string, InboxItemView[]>;
   seenTasks: SeenTaskMap;
+  armedByTask: ReadonlyMap<string, TaskWakeBindings>;
   activeTaskId: string;
   activeChildDrawerId: string;
 }) {
@@ -180,12 +184,17 @@ function SidebarChildTree({
       {items.map((child) => {
         const childInbox = inboxByTask.get(child.taskId);
         const suppress = shouldSuppressWaitingApproval(qc, child, childInbox);
-        const mark = childSessionMark(
-          suppress ? { ...child, suppressWaitingApproval: true } : child,
-          inboxByTask.get(child.taskId),
-          seenTasks,
+        const childBindings = armedByTask.get(child.taskId);
+        const mark = mergeSessionMarks(
+          childSessionMark(
+            suppress ? { ...child, suppressWaitingApproval: true } : child,
+            inboxByTask.get(child.taskId),
+            seenTasks,
+          ),
+          childBindings ? 'armed' : null,
         );
-        const hint = sessionMarkHint(mark);
+        const armedHint = formatTaskArmedHint(childBindings);
+        const hint = mark === 'armed' ? armedHint || sessionMarkHint(mark) : sessionMarkHint(mark);
         const isCurrent = activeTaskId === child.taskId || activeChildDrawerId === child.taskId;
         const showHumanUnread = Boolean(child.humanSubscribed && child.humanUnread && !isCurrent);
         const humanUnreadKind = child.humanNotifyKind || 'reply';
@@ -193,7 +202,13 @@ function SidebarChildTree({
         const unreadHint = isActionUnread ? '需要操作' : child.humanNotifySummary || '有未读进展';
         const mach = machines.find((m) => m.machineId === child.machineId);
         const machName = mach ? mach.displayAlias?.trim() || cleanMachineName(mach) : child.machineId || '';
-        const tooltip = [taskTitle(child), showHumanUnread ? unreadHint : hint, machName, child.projectName].filter(Boolean).join(' · ');
+        const tooltip = [
+          taskTitle(child),
+          showHumanUnread ? unreadHint : hint,
+          mark !== 'armed' && armedHint ? armedHint : '',
+          machName,
+          child.projectName,
+        ].filter(Boolean).join(' · ');
 
         return (
           <button
@@ -206,7 +221,7 @@ function SidebarChildTree({
             title={tooltip}
           >
             <span className="tt">{taskTitle(child)}</span>
-            {showHumanUnread && (!mark || mark === 'ready') ? (
+            {showHumanUnread && (!mark || mark === 'ready' || mark === 'armed') ? (
               <span
                 className={`smark smark-human-unread ${isActionUnread ? 'is-action' : ''}`}
                 data-human-unread={humanUnreadKind}
@@ -241,6 +256,7 @@ function SidebarThreadItem({
   task,
   ownMark,
   aggregatedMark,
+  armedByTask,
   active,
   childCount,
   childrenExpanded,
@@ -259,6 +275,7 @@ function SidebarThreadItem({
   task: TaskSummary;
   ownMark: SessionMark;
   aggregatedMark: SessionMark;
+  armedByTask: ReadonlyMap<string, TaskWakeBindings>;
   active: boolean;
   childCount: number;
   childrenExpanded: boolean;
@@ -282,7 +299,13 @@ function SidebarThreadItem({
   // Conditional status bleed-through (v4 invariant):
   // Collapsed -> rollup children onto parent row; Expanded -> parent shows its own status only.
   const displayedMark: SessionMark = hasChildren && childrenExpanded ? ownMark : aggregatedMark;
-  const hint = sessionMarkHint(displayedMark);
+  const ownArmedHint = formatTaskArmedHint(armedByTask.get(task.taskId));
+  const collapsedChildArmedHint =
+    hasChildren && !childrenExpanded
+      ? localChildren.map((c) => formatTaskArmedHint(armedByTask.get(c.taskId))).find(Boolean) ?? ''
+      : '';
+  const effectiveArmedHint = ownArmedHint || collapsedChildArmedHint;
+  const hint = displayedMark === 'armed' ? effectiveArmedHint || sessionMarkHint(displayedMark) : sessionMarkHint(displayedMark);
   const collapsedUnreadChild =
     hasChildren && !childrenExpanded
       ? localChildren.find(
@@ -337,10 +360,14 @@ function SidebarThreadItem({
           onPointerEnter={() => prefetchTimeline(qc, task.taskId)}
           onFocus={() => prefetchTimeline(qc, task.taskId)}
           onClick={() => navigate(paths.session(task.taskId))}
-          title={showHumanUnread ? `${taskTitle(task)} · ${unreadHint}` : hint ? `${taskTitle(task)} · ${hint}` : taskTitle(task)}
+          title={[
+            taskTitle(task),
+            showHumanUnread ? unreadHint : hint,
+            !showHumanUnread && displayedMark !== 'armed' && effectiveArmedHint ? effectiveArmedHint : '',
+          ].filter(Boolean).join(' · ')}
         >
           <span className="tt">{taskTitle(task)}</span>
-          {showHumanUnread && (!displayedMark || displayedMark === 'ready') ? (
+          {showHumanUnread && (!displayedMark || displayedMark === 'ready' || displayedMark === 'armed') ? (
             <span
               className={`smark smark-human-unread ${isActionUnread ? 'is-action' : ''}`}
               data-human-unread={humanUnreadKind}
@@ -403,6 +430,7 @@ function SidebarThreadItem({
           machines={machines}
           inboxByTask={inboxByTask}
           seenTasks={seenTasks}
+          armedByTask={armedByTask}
           activeTaskId={activeTaskId}
           activeChildDrawerId={activeChildDrawerId}
         />
@@ -515,7 +543,9 @@ export function Sidebar({
   const workspaceNameOverride = useWorkbenchStore((s) => s.workspaceNameOverride);
   const collapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const mobile = useSyncExternalStore(watchMobileWidth, () => window.matchMedia(mobileWidth).matches, () => false);
-  const busMark = usePipelineMark(boot, route.name !== 'pipelines' && (mobile ? route.name === 'home' : !collapsed));
+  const busBackplane = useBusBackplane(boot, route.name !== 'pipelines' && (mobile ? route.name === 'home' : !collapsed), false);
+  const busMark = pipelineMark(busBackplane.data?.counts);
+  const armedByTask = useMemo(() => indexTaskWakeBindings(busBackplane.data), [busBackplane.data]);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
 
   // Reset in-place 2-step archive confirmation when clicking outside or pressing Escape.
@@ -752,9 +782,15 @@ export function Sidebar({
                       const taskInbox = inboxByTask.get(t.taskId);
                       const suppress = shouldSuppressWaitingApproval(qc, t, taskInbox);
                       const taskForMark = suppress ? { ...t, suppressWaitingApproval: true } : t;
-                      const ownMark = sessionMark(taskForMark, taskInbox, seenTasks);
-                      const aggregatedMark = rootSessionMark(taskForMark, allKnownTasks, inboxByTask, seenTasks);
                       const cs = childStatsFor(t);
+                      const ownArmed: SessionMark = armedByTask.has(t.taskId) ? 'armed' : null;
+                      const anyChildArmed: SessionMark = cs.localKids.some((c) => armedByTask.has(c.taskId)) ? 'armed' : null;
+                      const ownMark = mergeSessionMarks(sessionMark(taskForMark, taskInbox, seenTasks), ownArmed);
+                      const aggregatedMark = mergeSessionMarks(
+                        rootSessionMark(taskForMark, allKnownTasks, inboxByTask, seenTasks),
+                        ownArmed,
+                        anyChildArmed,
+                      );
                       const isParentOfViewingChild =
                         viewingParentId === t.taskId || (activeTaskId === t.taskId && !!activeChildDrawerId);
                       return (
@@ -763,6 +799,7 @@ export function Sidebar({
                           task={t}
                           ownMark={ownMark}
                           aggregatedMark={aggregatedMark}
+                          armedByTask={armedByTask}
                           active={activeTaskId === t.taskId}
                           childCount={cs.childCount}
                           childrenExpanded={!!expandedParents[t.taskId]}
@@ -795,9 +832,15 @@ export function Sidebar({
               <div className="slabel">自由对话</div>
               <div className="proj-threads">
                 {scratchThreads.slice(0, MAX_THREADS).map((t) => {
-                  const ownMark = sessionMark(t, inboxByTask.get(t.taskId), seenTasks);
-                  const aggregatedMark = rootSessionMark(t, allKnownTasks, inboxByTask, seenTasks);
                   const cs = childStatsFor(t);
+                  const ownArmed: SessionMark = armedByTask.has(t.taskId) ? 'armed' : null;
+                  const anyChildArmed: SessionMark = cs.localKids.some((c) => armedByTask.has(c.taskId)) ? 'armed' : null;
+                  const ownMark = mergeSessionMarks(sessionMark(t, inboxByTask.get(t.taskId), seenTasks), ownArmed);
+                  const aggregatedMark = mergeSessionMarks(
+                    rootSessionMark(t, allKnownTasks, inboxByTask, seenTasks),
+                    ownArmed,
+                    anyChildArmed,
+                  );
                   const isParentOfViewingChild =
                     viewingParentId === t.taskId || (activeTaskId === t.taskId && !!activeChildDrawerId);
                   return (
@@ -806,6 +849,7 @@ export function Sidebar({
                       task={t}
                       ownMark={ownMark}
                       aggregatedMark={aggregatedMark}
+                      armedByTask={armedByTask}
                       active={activeTaskId === t.taskId}
                       childCount={cs.childCount}
                       childrenExpanded={!!expandedParents[t.taskId]}

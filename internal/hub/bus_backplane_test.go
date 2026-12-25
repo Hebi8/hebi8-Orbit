@@ -89,8 +89,8 @@ func TestBackplaneAuthParametersDisabledAndStoreFailure(t *testing.T) {
 	raw := callBusAdmin(t, s, "GET", "backplane?feedLimit=100&ticketLimit=200&includeSettled=0", "", 200, &disabled)
 	if disabled.BusStatus.Enabled || disabled.BusStatus.Healthy || disabled.BusStatus.Fenced != nil ||
 		disabled.Counts.Armed != 1 || len(disabled.WakeGates) != 1 || disabled.Presence.Status != protocol.WorkspacePresenceOnline ||
-		!slices.Equal(disabled.Unavailable, []string{"wakeTickets", "mailboxes", "subscriptions", "recentFeedItems", "rss"}) ||
-		disabled.WakeTickets == nil || disabled.Mailboxes == nil || disabled.RecentFeedItems == nil || disabled.Subscriptions == nil ||
+		!slices.Equal(disabled.Unavailable, []string{"wakeTickets", "mailboxes", "subscriptions", "schedules", "recentFeedItems", "rss"}) ||
+		disabled.WakeTickets == nil || disabled.Mailboxes == nil || disabled.RecentFeedItems == nil || disabled.Subscriptions == nil || disabled.Schedules == nil ||
 		strings.Contains(raw, ":null") || strings.Contains(raw, `"pending":`) || strings.Contains(raw, "rssFailing") {
 		t.Fatalf("disabled backplane contract: %s", raw)
 	}
@@ -157,8 +157,8 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 			fmt.Fprint(w, `{"status":"ok","pid":77,"instance_id":"snapshot","fenced":true}`)
 			return
 		}
-		// All five reads must reach the server before any response is released.
-		if reads.Add(1) == 5 {
+		// All six reads must reach the server before any response is released.
+		if reads.Add(1) == 6 {
 			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 			defer cancel()
 			if _, err := s.store.SetWorkspacePresence(ctx, protocol.WorkspacePresenceAway, "round"); err != nil {
@@ -197,6 +197,11 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"subscriptions":[{"mailbox_id":"task:worker","topic_id":"z","cursor_seq":18,"active":true,"unread":2},
 				{"mailbox_id":"task:worker","topic_id":"a","active":true,"wake_mode":"always","wake_filter":"build"}]}`)
+		case "/v1/schedules/list":
+			if q.Get("state") != "active" {
+				t.Errorf("schedules query: %v", q)
+			}
+			fmt.Fprint(w, `{"schedules":[{"schedule_id":"sc1","owner_mailbox_id":"task:worker","target_kind":"direct","target_id":"task:worker","rule_kind":"interval","interval_sec":300,"priority":"normal","title":"Watch CI","body":"Check CI","state":"active","next_run_at":5000,"run_count":1,"max_runs":0}]}`)
 		case "/v1/topics/recent":
 			if q.Get("limit") != "7" {
 				t.Errorf("feed query: %v", q)
@@ -214,11 +219,15 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 	const path = "backplane?ticketLimit=17&feedLimit=7&includeSettled=1"
 	var out protocol.BusBackplaneResponse
 	raw := callBusAdmin(t, s, "GET", path, "", 200, &out)
-	if probes.Load() != 1 || reads.Load() != 5 || out.Unavailable == nil || len(out.Unavailable) != 0 ||
+	if probes.Load() != 1 || reads.Load() != 6 || out.Unavailable == nil || len(out.Unavailable) != 0 ||
 		!out.BusStatus.Healthy || out.BusStatus.Mode != "url" || out.BusStatus.PID != 77 || out.BusStatus.InstanceID != "snapshot" ||
 		out.BusStatus.Fenced == nil || !*out.BusStatus.Fenced || out.SampledAt <= 0 || strings.Contains(raw, "private") ||
 		strings.Contains(raw, "http://") || strings.Contains(raw, ":null") {
 		t.Fatalf("round well-formedness: %s", raw)
+	}
+	if len(out.Schedules) != 1 || out.Schedules[0].ScheduleID != "sc1" ||
+		out.Schedules[0].TaskTitle != "Live title" || out.Schedules[0].ProjectID != "orbit" || out.Schedules[0].ProjectTitle != "Orbit" {
+		t.Fatalf("schedules projection: %+v", out.Schedules)
 	}
 	if *out.Counts.Pending != 88 || *out.Counts.Leased != 0 || *out.Counts.Failed != 3 || *out.Counts.RSSFailing != 2 ||
 		out.WakeTickets[0].ProjectID != "orbit" || out.WakeTickets[0].TaskTitle != "Live title" ||
@@ -242,8 +251,8 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 		t.Fatalf("runner samples: %s", raw)
 	}
 	for endpoint, section := range map[string]string{
-		"/v1/wake/list": "wakeTickets", "/v1/subscriptions/list": "subscriptions", "/v1/mailboxes/list": "mailboxes",
-		"/v1/topics/recent": "recentFeedItems", "/v1/rss/list": "rss",
+		"/v1/wake/list": "wakeTickets", "/v1/subscriptions/list": "subscriptions", "/v1/schedules/list": "schedules",
+		"/v1/mailboxes/list": "mailboxes", "/v1/topics/recent": "recentFeedItems", "/v1/rss/list": "rss",
 	} {
 		failure.Store(endpoint)
 		var degraded protocol.BusBackplaneResponse
@@ -253,6 +262,7 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 			(degraded.Counts.Leased == nil) != (section == "wakeTickets") || (degraded.Counts.Failed == nil) != (section == "wakeTickets") ||
 			(degraded.Counts.RSSFailing == nil) != (section == "rss") || (len(degraded.Mailboxes) == 0) != (section == "mailboxes") ||
 			(len(degraded.RecentFeedItems) == 0) != (section == "recentFeedItems") || (len(degraded.Subscriptions) == 0) != (section == "subscriptions") ||
+			(len(degraded.Schedules) == 0) != (section == "schedules") ||
 			strings.Contains(raw, "private") {
 			t.Fatalf("partial %s: %s", section, raw)
 		}
@@ -263,8 +273,8 @@ func TestBackplaneParallelSamplesAndDegradation(t *testing.T) {
 	failure.Store("/v1/healthz")
 	var failed protocol.BusBackplaneResponse
 	raw = callBusAdmin(t, s, "GET", path, "", 200, &failed)
-	if probes.Load() != 7 || reads.Load() != 30 || !failed.BusStatus.Enabled || failed.BusStatus.Healthy || failed.BusStatus.Fenced != nil ||
-		failed.BusStatus.Error == "" || len(failed.Unavailable) != 5 || failed.Presence.Status != protocol.WorkspacePresenceAway ||
+	if probes.Load() != 8 || reads.Load() != 42 || !failed.BusStatus.Enabled || failed.BusStatus.Healthy || failed.BusStatus.Fenced != nil ||
+		failed.BusStatus.Error == "" || len(failed.Unavailable) != 6 || failed.Presence.Status != protocol.WorkspacePresenceAway ||
 		strings.Contains(raw, "test-only") || strings.Contains(raw, "private") || strings.Contains(raw, "http") || strings.Contains(raw, "Bearer") {
 		t.Fatalf("probe count, redaction or Hub-only data: %s", raw)
 	}
@@ -281,6 +291,8 @@ func TestBackplaneTimeoutAndProbeDefaults(t *testing.T) {
 			<-r.Context().Done()
 		case "/v1/subscriptions/list":
 			fmt.Fprint(w, `{"subscriptions":[]}`)
+		case "/v1/schedules/list":
+			fmt.Fprint(w, `{"schedules":[]}`)
 		case "/v1/rss/list":
 			fmt.Fprint(w, `{"sources":[]}`)
 		case "/v1/mailboxes/list":

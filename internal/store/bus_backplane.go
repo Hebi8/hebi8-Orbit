@@ -14,6 +14,7 @@ func (s *Store) BusBackplane(ctx context.Context) (protocol.BusBackplaneResponse
 		WakeTickets:     []protocol.BusWakeTicketView{},
 		Mailboxes:       []protocol.BusMailboxView{},
 		Subscriptions:   []protocol.BusSubscriptionView{},
+		Schedules:       []protocol.BusScheduleView{},
 		RecentFeedItems: []protocol.BusFeedItemView{},
 		WakeGates:       []protocol.BusWakeGateView{},
 		ReviewGates:     []protocol.BusReviewGateView{},
@@ -39,6 +40,11 @@ func (s *Store) BusBackplane(ctx context.Context) (protocol.BusBackplaneResponse
 		}
 		if err := backplaneRunners(ctx, tx, &out); err != nil {
 			return err
+		}
+		if ghFailing, err := countFailingGitHubSourcesTx(ctx, tx); err != nil {
+			return err
+		} else {
+			out.Counts.GitHubFailing = ghFailing
 		}
 		if err := backplaneRows(ctx, tx, `
 			SELECT edge_id, from_task_id, to_task_id, kind, policy, forward_delivery

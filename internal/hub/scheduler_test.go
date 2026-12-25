@@ -228,7 +228,7 @@ machines:
 		t.Fatalf("expected per-attempt human_present directive in Prompt, got:\n%s", dfHuman.Prompt)
 	}
 
-	// 2. Bus timer wakeup on the same session (with existing providerSessionId for reuse & fallback recovery) -> Unattended directive in BOTH Prompt and FallbackFreshPrompt.
+	// 2. Bus timer wakeup on the same subscribed session (with existing providerSessionId for reuse & fallback recovery) -> subscribed_wakeup directive in BOTH Prompt and FallbackFreshPrompt.
 	if err := srv.failUndispatchedAttemptDetached(ctx, humanTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
 	}
@@ -253,14 +253,32 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfWake.SystemPromptAppend, "Turn Presence & Response Contract (Unattended):") {
-		t.Fatalf("expected Unattended prompt on bus timer wakeup, got:\n%s", dfWake.SystemPromptAppend)
+	if !strings.Contains(dfWake.SystemPromptAppend, "Turn Presence & Response Contract (Subscribed Wakeup):") {
+		t.Fatalf("expected Subscribed Wakeup prompt on subscribed bus timer wakeup, got:\n%s", dfWake.SystemPromptAppend)
 	}
-	if !strings.Contains(dfWake.Prompt, `<turn_presence mode="unattended">`) {
-		t.Fatalf("expected per-attempt unattended directive in reused-session Prompt, got:\n%s", dfWake.Prompt)
+	if !strings.Contains(dfWake.Prompt, `<turn_presence mode="subscribed_wakeup">`) {
+		t.Fatalf("expected per-attempt subscribed_wakeup directive in reused-session Prompt, got:\n%s", dfWake.Prompt)
 	}
-	if !strings.Contains(dfWake.FallbackFreshPrompt, `<turn_presence mode="unattended">`) {
-		t.Fatalf("expected per-attempt unattended directive in FallbackFreshPrompt, got:\n%s", dfWake.FallbackFreshPrompt)
+	if !strings.Contains(dfWake.FallbackFreshPrompt, `<turn_presence mode="subscribed_wakeup">`) {
+		t.Fatalf("expected per-attempt subscribed_wakeup directive in FallbackFreshPrompt, got:\n%s", dfWake.FallbackFreshPrompt)
+	}
+
+	// 2b. Once muted (humanSubscribed=false), a bus timer wakeup falls back to Unattended in BOTH Prompt and FallbackFreshPrompt.
+	if _, _, err := st.SetTaskHumanSubscription(ctx, humanTask.Task.TaskID, false, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	dfMutedWake, err := srv.buildAttemptDispatchFrame(ctx, wakeAtt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dfMutedWake.SystemPromptAppend, "Turn Presence & Response Contract (Unattended):") {
+		t.Fatalf("expected Unattended prompt on muted bus timer wakeup, got:\n%s", dfMutedWake.SystemPromptAppend)
+	}
+	if !strings.Contains(dfMutedWake.Prompt, `<turn_presence mode="unattended">`) {
+		t.Fatalf("expected per-attempt unattended directive on muted task Prompt, got:\n%s", dfMutedWake.Prompt)
+	}
+	if !strings.Contains(dfMutedWake.FallbackFreshPrompt, `<turn_presence mode="unattended">`) {
+		t.Fatalf("expected per-attempt unattended directive on muted task FallbackFreshPrompt, got:\n%s", dfMutedWake.FallbackFreshPrompt)
 	}
 
 	// 3. Leading slash command (/compact) must NEVER prepend <turn_presence>.

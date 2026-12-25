@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Brain, Check, FileText, Link2, MessageSquare, Plus, X } from 'lucide-react';
+import { Brain, Check, Clock, FileText, Link2, MessageSquare, Plus, Rss, ShieldCheck, X } from 'lucide-react';
 import type {
   BoardMemberCursor,
   BootstrapResponse,
@@ -17,17 +17,19 @@ import { ArtIcon, DiffIcon, SwarmIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
 import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
 import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
-import { useBusBackplane, useDelivery, useWorkReadOnly } from '../hooks/queries';
+import { refreshBus, useBusBackplane, useDelivery, useWorkReadOnly } from '../hooks/queries';
 import { ChildSessionRow } from './ChildSessionRow';
 import { ChildTaskForm } from './ChildTaskForm';
 import { api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
+import { formatScheduleRuleSummary, getTaskWakeBindings } from '../lib/bus';
 import {
   PA_PROJECT_ID,
   SCRATCH_PROJECT_ID,
   artifactShortLabel,
   childSessionMark,
   cleanMachineName,
+  hhmm,
   memberStateLabel,
   type SessionMark,
 } from '../lib/format';
@@ -113,6 +115,7 @@ export function RightCard({
   const childLocked = useWorkReadOnly(displayOnly);
   const [creating, setCreating] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [armCancelSchedId, setArmCancelSchedId] = useState<string | null>(null);
   const [kind, setKind] = useState<WritableSourceKind>('link');
   const [label, setLabel] = useState('');
   const [uri, setUri] = useState('');
@@ -153,7 +156,20 @@ export function RightCard({
   const boardMsgCount = Math.max(board?.messages?.length ?? 0, tl.boardMessageCount ?? 0);
   const canCreate = !isChildSession && !isPA && !tl.task.archivedAt;
   const showSubsSection = canCreate || (!isChildSession && !isPA && (totalSubs > 0 || tl.task.workerCount > 0 || boardMsgCount > 0));
-  const projection = useBusBackplane(boot, !collapsedMap.subs && effectiveChildren.length > 0, creating);
+  const projection = useBusBackplane(boot, true, creating);
+  const wakeBindings = getTaskWakeBindings(projection.data, taskId);
+  const totalWakeups =
+    wakeBindings.schedules.length + wakeBindings.subscriptions.length + wakeBindings.wakeGates.length;
+  const cancelScheduleMut = useMutation({
+    mutationFn: ({ scheduleId, ownerMailboxId }: { scheduleId: string; ownerMailboxId?: string }) =>
+      api.cancelBusSchedule(scheduleId, ownerMailboxId),
+    onSuccess: ({ schedule }) => {
+      setArmCancelSchedId(null);
+      toast(schedule.state === 'cancelled' ? '定时已取消' : '定时已完成');
+      void refreshBus(qc, boot, { force: true });
+    },
+    onError: (e) => toast(errMsg(e), 'err'),
+  });
 
   const lastAttempt = tl.attempts[tl.attempts.length - 1];
   const matchedPart = lastAttempt?.partId ? project?.parts?.find((p) => p.partId === lastAttempt.partId) : project?.parts?.[0];
@@ -310,6 +326,92 @@ export function RightCard({
               <SwarmIcon size={12} /> 消息板{boardMsgCount > 0 ? ` (${boardMsgCount})` : ''} →
             </button>
           )}
+        </ContextSection>
+      )}
+
+      {totalWakeups > 0 && (
+        <ContextSection
+          secKey="wakeups"
+          title="定时与唤醒"
+          count={totalWakeups}
+          collapsed={!!collapsedMap.wakeups}
+          onToggle={toggleSec}
+        >
+          {wakeBindings.schedules.map((sc) => {
+            const name = sc.title || sc.body?.split('\n')[0] || sc.scheduleId;
+            const ruleText = formatScheduleRuleSummary(sc);
+            const nextText = sc.nextRunAt ? `下次 ${hhmm(sc.nextRunAt)}` : '';
+            const armed = armCancelSchedId === sc.scheduleId;
+            return (
+              <div className="frow is-static frow-wake" key={`sc:${sc.scheduleId}`} title={[name, ruleText, nextText].filter(Boolean).join(' · ')}>
+                <Clock size={12} strokeWidth={1.7} className="faint" />
+                <div className="fdir-meta grow">
+                  <span className="ell">{name}</span>
+                  <span className="fdir-lbl mono">
+                    {[ruleText, nextText].filter(Boolean).join(' · ')}
+                  </span>
+                </div>
+                {!readOnly && !tl.task.archivedAt && (
+                  armed ? (
+                    <button
+                      type="button"
+                      className="btn ghost sm bad-t"
+                      aria-label={`确认取消定时 ${name}`}
+                      disabled={cancelScheduleMut.isPending}
+                      onClick={() =>
+                        cancelScheduleMut.mutate({
+                          scheduleId: sc.scheduleId,
+                          ownerMailboxId: sc.ownerMailboxId,
+                        })
+                      }
+                    >
+                      确认取消
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ib hov"
+                      title="取消定时"
+                      aria-label={`取消定时 ${name}`}
+                      disabled={cancelScheduleMut.isPending}
+                      onClick={() => setArmCancelSchedId(sc.scheduleId)}
+                    >
+                      <X size={12} strokeWidth={1.6} />
+                    </button>
+                  )
+                )}
+              </div>
+            );
+          })}
+          {wakeBindings.subscriptions.map((sub) => (
+            <div className="frow is-static frow-wake" key={`sub:${sub.topicId}`} title={`${sub.topicId}${sub.wakeFilter ? ` · ${sub.wakeFilter}` : ''}`}>
+              <Rss size={12} strokeWidth={1.7} className="faint" />
+              <div className="fdir-meta grow">
+                <span className="ell mono">{sub.topicId}</span>
+                <span className="fdir-lbl">
+                  {sub.wakeMode === 'always' ? '每条唤醒' : `匹配唤醒${sub.wakeFilter ? ` · ${sub.wakeFilter}` : ''}`}
+                </span>
+              </div>
+            </div>
+          ))}
+          {wakeBindings.wakeGates.map((g) => {
+            const done = Object.keys(g.satisfiedFacts ?? {}).length;
+            const total = g.requiredFacts?.length ?? 0;
+            return (
+              <div className="frow is-static frow-wake" key={`gate:${g.gateId}`} title={g.title || g.gateId}>
+                <ShieldCheck size={12} strokeWidth={1.7} className="faint" />
+                <div className="fdir-meta grow">
+                  <span className="ell">{g.title || g.gateId}</span>
+                  <span className="fdir-lbl mono">
+                    门闩 · {done}/{total}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+          <button type="button" className="flink" onClick={() => navigate(paths.pipelines('listeners'))}>
+            在管道中管理 →
+          </button>
         </ContextSection>
       )}
 

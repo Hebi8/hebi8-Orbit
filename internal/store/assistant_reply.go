@@ -12,8 +12,15 @@ import (
 // Anchor the answer to its first raw event. This keeps reaction targets and
 // replay stable across streaming chunks, without rewriting raw transcripts.
 type assistantReply struct {
-	eventID string
-	text    string
+	eventID  string
+	text     string
+	isBusSay bool
+}
+
+type attemptReplyDetail struct {
+	reply               assistantReply
+	hasBusSay           bool
+	hasHumanInTurnInput bool
 }
 
 type assistantChunk struct {
@@ -36,7 +43,7 @@ func (p *replyProjection) flush() {
 	if p.startID == "" {
 		return
 	}
-	reply := assistantReply{p.startID, strings.TrimSpace(p.text.String())}
+	reply := assistantReply{eventID: p.startID, text: strings.TrimSpace(p.text.String())}
 	if reply.text != "" {
 		if p.phase == protocol.PhaseFinalAnswer {
 			p.finalText = reply
@@ -75,7 +82,7 @@ func (p *replyProjection) append(id string, m assistantChunk) {
 		p.flush()
 		if text := strings.TrimSpace(m.Text); text != "" {
 			p.prose = assistantReply{}
-			p.say = assistantReply{id, text}
+			p.say = assistantReply{eventID: id, text: text, isBusSay: true}
 			if m.Phase == protocol.PhaseFinalAnswer {
 				p.finalSay = p.say
 			}
@@ -111,6 +118,11 @@ func (p *replyProjection) answer() assistantReply {
 }
 
 func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (assistantReply, error) {
+	detail, err := selectAttemptReplyDetailTx(ctx, tx, attemptID)
+	return detail.reply, err
+}
+
+func selectAttemptReplyDetailTx(ctx context.Context, tx *sql.Tx, attemptID string) (attemptReplyDetail, error) {
 	// Preserve boundaries without loading tool arguments or thought text.
 	// Match listInTurnInputsTx so only genuine human mid-turn inputs reset the reply epoch
 	// (cross-session source="bus" injections flush segments without discarding finalSay).
@@ -135,17 +147,19 @@ func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (as
   ORDER BY e.seq
  `, attemptID)
 	if err != nil {
-		return assistantReply{}, err
+		return attemptReplyDetail{}, err
 	}
 	defer rows.Close()
 	var p replyProjection
+	var detail attemptReplyDetail
 	for rows.Next() {
 		var id, raw string
 		var isHumanInput int
 		if err := rows.Scan(&id, &raw, &isHumanInput); err != nil {
-			return assistantReply{}, err
+			return attemptReplyDetail{}, err
 		}
 		if isHumanInput == 1 {
+			detail.hasHumanInTurnInput = true
 			p.resetForHumanInput()
 			continue
 		}
@@ -155,10 +169,14 @@ func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (as
 		}
 		var chunk assistantChunk
 		if json.Unmarshal([]byte(raw), &chunk) == nil {
+			if chunk.Source == "bus_say" && strings.TrimSpace(chunk.Text) != "" {
+				detail.hasBusSay = true
+			}
 			p.append(id, chunk)
 		}
 	}
-	return p.answer(), rows.Err()
+	detail.reply = p.answer()
+	return detail, rows.Err()
 }
 
 func loadAttemptAssistantReplyFullTx(ctx context.Context, tx *sql.Tx, attemptID string) string {

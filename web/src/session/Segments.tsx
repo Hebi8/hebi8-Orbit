@@ -58,35 +58,44 @@ function ProcessGroup({
     <div className={`it proc-details ${open ? 'is-open' : ''}`}>
       <button type="button" className="proc-summary" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
         <span className="proc-heading">
-          <ChevronRight size={12} strokeWidth={1.8} className="proc-chev" aria-hidden="true" />
           {live ? (
             <>
               <span className="proc-status ell">{activeStep ? `运行中 ${activeStep.title}` : '思考中'}</span>
               {steps.length > 0 && <span className="proc-counts">{toolCounts(steps)}</span>}
-              {showCollapsedAnomaly && tokenMeta && (
-                <span
-                  className="proc-reset-meta mono"
-                  data-token-usage=""
-                  title={tokenMeta.title}
-                >
-                  {tokenMeta.text}
+              <span className="proc-trail">
+                {showCollapsedAnomaly && tokenMeta && (
+                  <span
+                    className="proc-reset-meta mono"
+                    data-token-usage=""
+                    title={tokenMeta.title}
+                  >
+                    {tokenMeta.text}
+                  </span>
+                )}
+                <span className="proc-timer mono">{duration}</span>
+                <span className="proc-chev" aria-hidden="true">
+                  <ChevronRight size={12} strokeWidth={1.7} />
                 </span>
-              )}
-              <span className="proc-timer">{duration}</span>
+              </span>
             </>
           ) : (
             <>
-              <span>过程 · {summary}</span>
-              {showCollapsedAnomaly && tokenMeta && (
-                <span
-                  className="proc-reset-meta mono"
-                  data-token-usage=""
-                  title={tokenMeta.title}
-                >
-                  {tokenMeta.text}
+              <span className="proc-status ell">过程 · {summary}</span>
+              <span className="proc-trail">
+                {showCollapsedAnomaly && tokenMeta && (
+                  <span
+                    className="proc-reset-meta mono"
+                    data-token-usage=""
+                    title={tokenMeta.title}
+                  >
+                    {tokenMeta.text}
+                  </span>
+                )}
+                {segment.endedAt > segment.startedAt && <span className="proc-timer mono">{duration}</span>}
+                <span className="proc-chev" aria-hidden="true">
+                  <ChevronRight size={12} strokeWidth={1.7} />
                 </span>
-              )}
-              {segment.endedAt > segment.startedAt && <span className="proc-timer">{duration}</span>}
+              </span>
             </>
           )}
         </span>
@@ -154,10 +163,12 @@ function MsgSegmentRow({
   segment,
   answer,
   isPA,
+  attemptFinishedAt,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
   isPA: boolean;
+  attemptFinishedAt?: number | null;
 }) {
   const targetId = segment.targetId;
   const eventIdsAttr = segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined;
@@ -196,6 +207,7 @@ function MsgSegmentRow({
       </div>
     );
   }
+  const timeMs = (answer && attemptFinishedAt ? attemptFinishedAt : segment.createdAt) || segment.createdAt || attemptFinishedAt || 0;
   return (
     <div
       className={`it turn-response-card ${answer ? 'turn-answer' : 'turn-draft is-draft'}`}
@@ -204,6 +216,7 @@ function MsgSegmentRow({
       data-event-ids={eventIdsAttr}
     >
       <Md text={segment.text} />
+      {timeMs > 0 && <div className="turn-response-time mono">{hhmm(timeMs)}</div>}
     </div>
   );
 }
@@ -267,6 +280,8 @@ export function Segments({
   live = false,
   isPA = false,
   isNonHumanWakeup = false,
+  isSubscribedWakeup = false,
+  attemptFinishedAt,
   replyEventId,
   onJumpToAnchor,
   jumpFallbackByEventId,
@@ -276,6 +291,8 @@ export function Segments({
   live?: boolean;
   isPA?: boolean;
   isNonHumanWakeup?: boolean;
+  isSubscribedWakeup?: boolean;
+  attemptFinishedAt?: number | null;
   replyEventId?: string;
   compact?: boolean;
   taskId?: string;
@@ -287,8 +304,8 @@ export function Segments({
 }) {
   const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
   const visible = useMemo(
-    () => projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup }),
-    [segs, reply, live, isPA, isNonHumanWakeup],
+    () => projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup, isSubscribedWakeup }),
+    [segs, reply, live, isPA, isNonHumanWakeup, isSubscribedWakeup],
   );
   const { workByKey, lastWorkKey } = useMemo(() => {
     const byKey = new Map<string, Extract<Segment, { kind: 'work' }>>();
@@ -369,6 +386,7 @@ export function Segments({
                 segment={s}
                 answer={s === reply}
                 isPA={isPA}
+                attemptFinishedAt={attemptFinishedAt}
               />
             );
           case 'busReply':

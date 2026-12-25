@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   error_detail        TEXT,
   token_usage_json    TEXT,
   session_reset_reason TEXT NOT NULL DEFAULT '',
+  turn_presence_mode  TEXT NOT NULL DEFAULT '',
   started_at          INTEGER NOT NULL,
   finished_at         INTEGER,
   FOREIGN KEY (task_id, project_id) REFERENCES tasks(task_id, project_id),
@@ -769,6 +770,32 @@ CREATE TABLE IF NOT EXISTS webhook_sources (
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS github_sources (
+  source_id            TEXT PRIMARY KEY,
+  repo                 TEXT NOT NULL,
+  events_json          TEXT NOT NULL DEFAULT '["workflow_runs","releases"]',
+  branch_filter        TEXT NOT NULL DEFAULT '',
+  workflow_filter      TEXT NOT NULL DEFAULT '',
+  mode                 TEXT NOT NULL DEFAULT 'inbox' CHECK (mode IN ('immediate', 'inbox')),
+  topic_id             TEXT NOT NULL DEFAULT '',
+  target_mailbox       TEXT NOT NULL DEFAULT '',
+  fact_template        TEXT NOT NULL DEFAULT '',
+  meta_json            TEXT NOT NULL DEFAULT '{}',
+  poll_interval_sec    INTEGER NOT NULL DEFAULT 30,
+  enabled              INTEGER NOT NULL DEFAULT 1,
+  etags_json           TEXT NOT NULL DEFAULT '{}',
+  cursors_json         TEXT NOT NULL DEFAULT '{}',
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_error           TEXT NOT NULL DEFAULT '',
+  last_polled_at       INTEGER NOT NULL DEFAULT 0,
+  next_poll_at         INTEGER NOT NULL DEFAULT 0,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_github_sources_due
+  ON github_sources(enabled, next_poll_at);
 `
 }
 

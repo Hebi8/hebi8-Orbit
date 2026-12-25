@@ -288,6 +288,7 @@ type Reply = Extract<Segment, { kind: 'msg' | 'busReply' }>;
 export interface ProjectTurnMessagesOptions {
   isPA?: boolean;
   isNonHumanWakeup?: boolean;
+  isSubscribedWakeup?: boolean;
 }
 
 /** The Hub records the result anchor at completion. Older history and in-flight
@@ -335,9 +336,10 @@ export function projectTurnMessages(
 ): Segment[] {
   const isPA = typeof options === 'boolean' ? options : Boolean(options.isPA);
   const isNonHumanWakeup = typeof options === 'boolean' ? false : Boolean(options.isNonHumanWakeup);
+  const isSubscribedWakeup = typeof options === 'boolean' ? false : Boolean(options.isSubscribedWakeup);
   const hasSay = segs.some((s) => s.kind === 'busReply' && !s.late);
   const hasHumanInput = segs.some((s) => s.kind === 'input');
-  const paSilentWakeup = isPA && isNonHumanWakeup && !hasSay && !hasHumanInput;
+  const silentBackgroundWakeup = (isPA || isSubscribedWakeup) && isNonHumanWakeup && !hasSay && !hasHumanInput;
 
   const foldMsg = (s: Extract<Segment, { kind: 'msg' }>): Extract<Segment, { kind: 'work' }> => {
     const time = s.createdAt ?? 0;
@@ -349,8 +351,9 @@ export function projectTurnMessages(
 
   return segs.map((s) => {
     if (s.kind !== 'msg' || s.late) return s;
+    if (silentBackgroundWakeup) return foldMsg(s);
     if (isPA) {
-      if (hasSay || paSilentWakeup) return foldMsg(s);
+      if (hasSay) return foldMsg(s);
       if (s === reply) return s;
       if (live && !reply && s === segs.at(-1) && s.phase !== 'commentary' && !s.unsolicited) return s;
       return foldMsg(s);

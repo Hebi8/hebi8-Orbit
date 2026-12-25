@@ -1,0 +1,381 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/store"
+)
+
+func signTestWebhook(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestGitHubWebhookFormattingAndGenericCompatibility(t *testing.T) {
+	t.Parallel()
+	s := newTransportHub(t)
+
+	var mu sync.Mutex
+	var ingested []busIngestEventRequest
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/events/ingest":
+			var req busIngestEventRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode ingest: %v", err)
+			}
+			mu.Lock()
+			ingested = append(ingested, req)
+			mu.Unlock()
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	callBusAdmin(t, s, http.MethodPost, "webhooks", `{
+		"source_id": "gh-hook",
+		"secret_hmac": "fixture-secret",
+		"mode": "inbox",
+		"topic_id": "webhook:gh-hook",
+		"fact_template": "gh:{{event}}:{{action}}={{status}}",
+		"enabled": true
+	}`, http.StatusOK, nil)
+
+	// Arm a WakeGate waiting on workflow_run failure fact.
+	gate, err := s.store.CreateWakeGate(t.Context(), store.CreateWakeGateParams{
+		TargetMailbox: "user",
+		Title:         "CI Failed Gate",
+		RequiredFacts: []string{"gh:workflow_run:completed=failure"},
+		WakePrompt:    "Notify CI failure",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postHook := func(headers map[string]string, body string) map[string]any {
+		t.Helper()
+		raw := []byte(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/hooks/gh-hook", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Hub-Signature-256", signTestWebhook("fixture-secret", raw))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("webhook status %d: %s", w.Code, w.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out
+	}
+
+	// 1. GitHub workflow_run failure -> urgent severity, structured title, html_url, and WakeGate trigger.
+	resp1 := postHook(map[string]string{
+		"X-GitHub-Event":    "workflow_run",
+		"X-GitHub-Delivery": "del-wf-1",
+	}, `{
+		"action": "completed",
+		"repository": {"full_name": "example-org/orbit-app"},
+		"workflow_run": {
+			"name": "Core & Web CI",
+			"status": "completed",
+			"conclusion": "failure",
+			"head_branch": "master",
+			"run_number": 42,
+			"html_url": "https://github.com/example-org/orbit-app/actions/runs/42",
+			"actor": {"login": "octocat"},
+			"head_commit": {"message": "fix: handle timeout"}
+		}
+	}`)
+	if resp1["fact_signaled"] != "gh:workflow_run:completed=failure" {
+		t.Fatalf("unexpected fact_signaled: %+v", resp1)
+	}
+	gatesNow, err := s.store.ListWakeGates(t.Context(), "triggered")
+	if err != nil || len(gatesNow) != 1 || gatesNow[0].GateID != gate.GateID {
+		t.Fatalf("expected WakeGate triggered by GitHub workflow_run failure, got %+v err=%v", gatesNow, err)
+	}
+
+	// 2. GitHub release published -> info severity, clean title & URL.
+	postHook(map[string]string{
+		"X-GitHub-Event":    "release",
+		"X-GitHub-Delivery": "del-rel-1",
+	}, `{
+		"action": "published",
+		"repository": {"full_name": "example-org/orbit-app"},
+		"release": {
+			"tag_name": "v0.3.22",
+			"name": "v0.3.22",
+			"body": "Release notes line 1",
+			"html_url": "https://github.com/example-org/orbit-app/releases/tag/v0.3.22"
+		}
+	}`)
+
+	// 3. Generic non-GitHub JSON webhook -> preserves exact existing behavior.
+	postHook(map[string]string{
+		"X-Orbit-Delivery": "del-generic-1",
+	}, `{"title":"Custom Deploy","summary":"All green","severity":"important","url":"https://example.com/deploy/1","fact":"deploy=ok"}`)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ingested) != 3 {
+		t.Fatalf("expected 3 ingested events, got %d", len(ingested))
+	}
+	if ingested[0].Title != "[example-org/orbit-app] Core & Web CI · failure" ||
+		ingested[0].Severity != "urgent" ||
+		ingested[0].URL != "https://github.com/example-org/orbit-app/actions/runs/42" {
+		t.Fatalf("unexpected workflow_run ingest: %+v", ingested[0])
+	}
+	if ingested[1].Title != "[example-org/orbit-app] Release v0.3.22 published" ||
+		ingested[1].Severity != "info" ||
+		ingested[1].URL != "https://github.com/example-org/orbit-app/releases/tag/v0.3.22" {
+		t.Fatalf("unexpected release ingest: %+v", ingested[1])
+	}
+	if ingested[2].Title != "Custom Deploy" || ingested[2].Summary != "All green" || ingested[2].Severity != "important" {
+		t.Fatalf("generic webhook regression: %+v", ingested[2])
+	}
+}
+
+func TestGitHubETagPollerBaseline304NewRunWakeAndWorkerAuthGate(t *testing.T) {
+	t.Parallel()
+	s := newTransportHub(t)
+
+	// Fake GitHub API httptest.Server (strictly local, zero public requests).
+	var phase atomic.Int32
+	var gotIfNoneMatch atomic.Value
+	gotIfNoneMatch.Store("")
+	var gotAuth atomic.Value
+	gotAuth.Store("")
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		gotIfNoneMatch.Store(r.Header.Get("If-None-Match"))
+		if r.URL.Path != "/repos/example-org/orbit-app/actions/runs" {
+			http.NotFound(w, r)
+			return
+		}
+		switch phase.Load() {
+		case 0: // Baseline fetch: 2 historical completed runs -> MUST NOT emit notifications.
+			w.Header().Set("ETag", `"etag-v1"`)
+			fmt.Fprint(w, `{"workflow_runs":[
+				{"id":102,"name":"Core CI","run_number":10,"head_branch":"master","status":"completed","conclusion":"success","html_url":"https://github.com/example-org/orbit-app/actions/runs/102"},
+				{"id":101,"name":"Core CI","run_number":9,"head_branch":"master","status":"completed","conclusion":"success","html_url":"https://github.com/example-org/orbit-app/actions/runs/101"}
+			]}`)
+		case 1: // Unchanged -> 304 Not Modified (0 quota).
+			if r.Header.Get("If-None-Match") != `"etag-v1"` {
+				t.Errorf("expected If-None-Match \"etag-v1\", got %q", r.Header.Get("If-None-Match"))
+			}
+			w.WriteHeader(http.StatusNotModified)
+		case 2: // New completed failing Actions run #103 -> MUST emit urgent event & trigger WakeGate.
+			w.Header().Set("ETag", `"etag-v2"`)
+			fmt.Fprint(w, `{"workflow_runs":[
+				{"id":103,"name":"Core CI","run_number":11,"head_branch":"master","status":"completed","conclusion":"failure","html_url":"https://github.com/example-org/orbit-app/actions/runs/103","actor":{"login":"builder"},"head_commit":{"message":"ci: test build"}},
+				{"id":102,"name":"Core CI","run_number":10,"head_branch":"master","status":"completed","conclusion":"success","html_url":"https://github.com/example-org/orbit-app/actions/runs/102"}
+			]}`)
+		default: // Transient outage -> failure tracking.
+			http.Error(w, "upstream overloaded", http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(ghAPI.Close)
+
+	s.githubAPIBaseURL = ghAPI.URL
+	s.githubHTTPClient = ghAPI.Client()
+	s.githubTokenResolver = func(context.Context) string { return "ghp_ephemeral_memory_only" }
+
+	var mu sync.Mutex
+	var ingested []busIngestEventRequest
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/events/ingest":
+			var req busIngestEventRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			ingested = append(ingested, req)
+			mu.Unlock()
+			fmt.Fprint(w, `{"ok":true}`)
+		case "/v1/wake/list":
+			fmt.Fprint(w, `{"tickets":[],"counts":{"pending":0,"leased":0,"failed":0}}`)
+		case "/v1/mailboxes/list":
+			fmt.Fprint(w, `{"mailboxes":[]}`)
+		case "/v1/subscriptions/list":
+			fmt.Fprint(w, `{"subscriptions":[]}`)
+		case "/v1/schedules/list":
+			fmt.Fprint(w, `{"schedules":[]}`)
+		case "/v1/topics/recent":
+			fmt.Fprint(w, `{"items":[]}`)
+		case "/v1/rss/list":
+			fmt.Fprint(w, `{"sources":[]}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	// Upsert GitHub ETag source.
+	var created struct {
+		Source store.GitHubSourceRecord `json:"source"`
+	}
+	rawCreated := callBusAdmin(t, s, http.MethodPost, "github", `{
+		"source_id": "orbit-ci",
+		"repo": "example-org/orbit-app",
+		"events": ["workflow_runs"],
+		"branch_filter": "master",
+		"mode": "inbox",
+		"poll_interval_sec": 30,
+		"enabled": true
+	}`, http.StatusOK, &created)
+	if created.Source.SourceID != "orbit-ci" || created.Source.TopicID != "github:example-org/orbit-app" {
+		t.Fatalf("unexpected created github source: %s", rawCreated)
+	}
+	if strings.Contains(rawCreated, "ghp_ephemeral_memory_only") {
+		t.Fatalf("SECURITY VIOLATION: GitHub token leaked in API response")
+	}
+
+	// Arm a WakeGate waiting for the structured workflow_run failure fact.
+	gate, err := s.store.CreateWakeGate(t.Context(), store.CreateWakeGateParams{
+		TargetMailbox: "user",
+		Title:         "Actions CI Watch",
+		RequiredFacts: []string{"github:example-org/orbit-app:workflow_run=failure"},
+		WakePrompt:    "CI failed on master",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Poll 1: Baseline only -> 0 emitted events, ETag saved, token used in memory only.
+	var poll1 struct {
+		Results []GitHubPollResult       `json:"results"`
+		Source  store.GitHubSourceRecord `json:"source"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"orbit-ci"}`, http.StatusOK, &poll1)
+	if len(poll1.Results) != 1 || !poll1.Results[0].Baselined || poll1.Results[0].EmittedEvents != 0 {
+		t.Fatalf("expected baseline poll with 0 events, got %+v", poll1.Results)
+	}
+	if gotAuth.Load() != "Bearer ghp_ephemeral_memory_only" {
+		t.Fatalf("expected Bearer auth header from resolver, got %q", gotAuth.Load())
+	}
+	// Verify token was NEVER persisted in SQLite github_sources!
+	var rowDump string
+	if err := s.store.ReadDB().QueryRow(`SELECT repo || etags_json || cursors_json || meta_json || last_error FROM github_sources WHERE source_id = 'orbit-ci'`).Scan(&rowDump); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rowDump, "ghp_ephemeral_memory_only") {
+		t.Fatalf("SECURITY VIOLATION: local GitHub token persisted in SQLite")
+	}
+
+	// Poll 2: 304 Not Modified -> 0 emitted events, 0 failures.
+	phase.Store(1)
+	var poll2 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"orbit-ci"}`, http.StatusOK, &poll2)
+	if len(poll2.Results) != 1 || !poll2.Results[0].NotModified || poll2.Results[0].EmittedEvents != 0 {
+		t.Fatalf("expected 304 not_modified poll, got %+v", poll2.Results)
+	}
+
+	// Poll 3: New completed failing Actions run -> 1 urgent event ingested + WakeGate triggered!
+	phase.Store(2)
+	var poll3 struct {
+		Results []GitHubPollResult `json:"results"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"orbit-ci"}`, http.StatusOK, &poll3)
+	if len(poll3.Results) != 1 || poll3.Results[0].EmittedEvents != 1 || poll3.Results[0].NotModified {
+		t.Fatalf("expected 1 emitted event on new run, got %+v", poll3.Results)
+	}
+	mu.Lock()
+	if len(ingested) != 1 ||
+		ingested[0].TopicID != "github:example-org/orbit-app" ||
+		ingested[0].Title != "[example-org/orbit-app] Core CI · failure" ||
+		ingested[0].Severity != "urgent" ||
+		ingested[0].SuppressWake {
+		mu.Unlock()
+		t.Fatalf("unexpected ingested GitHub Actions event: %+v", ingested)
+	}
+	mu.Unlock()
+	triggered, err := s.store.ListWakeGates(t.Context(), "triggered")
+	if err != nil || len(triggered) != 1 || triggered[0].GateID != gate.GateID {
+		t.Fatalf("expected WakeGate triggered by new Actions run, got %+v err=%v", triggered, err)
+	}
+
+	// Poll 4..6: 3 consecutive 503 failures -> BusBackplane counts.githubFailing == 1.
+	phase.Store(3)
+	for i := 0; i < 3; i++ {
+		callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"orbit-ci"}`, http.StatusOK, nil)
+	}
+	var bp protocol.BusBackplaneResponse
+	callBusAdmin(t, s, http.MethodGet, "backplane", "", http.StatusOK, &bp)
+	if bp.Counts.GitHubFailing != 1 {
+		t.Fatalf("expected counts.githubFailing=1 after 3 failures, got %d", bp.Counts.GitHubFailing)
+	}
+
+	// Recovery on 304 -> resets consecutive_failures to 0 and clears githubFailing.
+	phase.Store(1)
+	if _, err := s.store.WriteDB().Exec(`UPDATE github_sources SET etags_json = '{"workflow_runs":"\"etag-v1\""}' WHERE source_id = 'orbit-ci'`); err != nil {
+		t.Fatal(err)
+	}
+	callBusAdmin(t, s, http.MethodPost, "github", `{"action":"poll_now","source_id":"orbit-ci"}`, http.StatusOK, nil)
+	var bpRecovered protocol.BusBackplaneResponse
+	callBusAdmin(t, s, http.MethodGet, "backplane", "", http.StatusOK, &bpRecovered)
+	if bpRecovered.Counts.GitHubFailing != 0 {
+		t.Fatalf("expected counts.githubFailing=0 after recovery, got %d", bpRecovered.Counts.GitHubFailing)
+	}
+
+	// Security boundary: Worker machine-bound client token (ock_) MUST be default-denied on POST/DELETE /api/v1/bus/github!
+	now := time.Now().UnixMilli()
+	if _, err := s.store.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, role, capabilities_json, resources_json, updated_at)
+		VALUES ('worker-node', 'remote_ws', 'online', 'worker', '["aux"]', '{}', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	workerToken, _, err := s.store.CreateClientToken(t.Context(), "worker-cli", "cli", "worker-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.MeshElevationGate().ArmMachine("worker-node", 5*time.Minute, 5*time.Minute)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/bus/github", `{"repo":"example-org/evil"}`},
+		{http.MethodDelete, "/api/v1/bus/github/orbit-ci", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("Authorization", "Bearer "+workerToken)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "ERR_WORKER_RESTRICTED") {
+			t.Fatalf("worker token %s %s expected 403 ERR_WORKER_RESTRICTED, got %d: %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// Delete source cleanly.
+	callBusAdmin(t, s, http.MethodDelete, "github/orbit-ci", "", http.StatusOK, nil)
+	var listed struct {
+		Sources []store.GitHubSourceRecord `json:"sources"`
+	}
+	callBusAdmin(t, s, http.MethodGet, "github", "", http.StatusOK, &listed)
+	if len(listed.Sources) != 0 {
+		t.Fatalf("expected 0 github sources after delete, got %d", len(listed.Sources))
+	}
+	_ = io.Discard
+}

@@ -74,6 +74,33 @@ import {
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { Segments } from './Segments';
 
+/**
+ * Resolves the stable historical parent attempt anchor for a child session:
+ * 1. Exact `delegatedByAttemptId` match in `attempts`.
+ * 2. Otherwise the last attempt whose `startedAt <= child.createdAt`.
+ * 3. Fallback to `attempts[0]?.attemptId` (never `isLast`), preventing historical children from drifting down.
+ */
+export function resolveChildAnchorAttemptId(
+  child: Pick<ChildTaskView, 'delegatedByAttemptId' | 'createdAt'>,
+  attempts: readonly Pick<AttemptView, 'attemptId' | 'startedAt'>[],
+): string | undefined {
+  if (attempts.length === 0) return undefined;
+  const explicit = child.delegatedByAttemptId?.trim();
+  if (explicit && attempts.some((a) => a.attemptId === explicit)) {
+    return explicit;
+  }
+  if (child.createdAt > 0) {
+    let matched: string | undefined;
+    for (const a of attempts) {
+      if (a.startedAt > 0 && a.startedAt <= child.createdAt) {
+        matched = a.attemptId;
+      }
+    }
+    if (matched) return matched;
+  }
+  return attempts[0]?.attemptId;
+}
+
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 
 function nativeMemberMark(m: BoardMemberCursor): SessionMark {
@@ -342,6 +369,7 @@ export function InboundCommRail({
             </span>
           )}
           {isFailed && <StatusMark mark="failed" />}
+          {time && <span className="wakeup-time mono">{time}</span>}
           <span className="comm-chev" aria-hidden="true">
             <ChevronRight size={12} strokeWidth={1.7} />
           </span>
@@ -698,14 +726,8 @@ export const Turn = memo(function Turn({
   const dispatchedChildren = useMemo(() => {
     if (!isTopLevel) return [];
     const pool = childrenList ?? tl.children ?? [];
-    const direct = pool.filter((c) => c.delegatedByAttemptId === attempt.attemptId);
-    if (!isLast) return direct;
-    // Attach any child without a matching attempt id onto the last turn so none are orphaned.
-    const knownAttemptIds = new Set(tl.attempts.map((a) => a.attemptId));
-    const orphans = pool.filter((c) => !c.delegatedByAttemptId || !knownAttemptIds.has(c.delegatedByAttemptId));
-    const seen = new Set(direct.map((c) => c.taskId));
-    return [...direct, ...orphans.filter((c) => !seen.has(c.taskId))];
-  }, [isTopLevel, childrenList, tl.children, tl.attempts, attempt.attemptId, isLast]);
+    return pool.filter((c) => resolveChildAnchorAttemptId(c, tl.attempts) === attempt.attemptId);
+  }, [isTopLevel, childrenList, tl.children, tl.attempts, attempt.attemptId]);
 
   const turnNativeMembers = isTopLevel && isLast && !isPA ? (nativeMembers ?? []) : [];
 
@@ -1040,6 +1062,8 @@ export const Turn = memo(function Turn({
             live={live}
             isPA={isPA}
             isNonHumanWakeup={isNonHumanWakeup}
+            isSubscribedWakeup={attempt.turnPresenceMode === 'subscribed_wakeup'}
+            attemptFinishedAt={attempt.finishedAt}
             replyEventId={replyEventId}
             compact={compact}
             taskId={tl.task.taskId}

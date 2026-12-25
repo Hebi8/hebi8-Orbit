@@ -109,17 +109,19 @@ export function hasBusSayEvent(events: readonly EventRecord[] | undefined, attem
 }
 
 /**
- * Reports whether a completed Hebi8 (_pa) attempt is a silent background patrol eligible
- * for consecutive quiet folding: non-human wakeup, fully loaded raw stream with zero `bus_say`,
- * no mid-turn human inputs, and no pending approvals, elicitations, or deliveries.
+ * Reports whether a completed Hebi8 (_pa) or subscribed_wakeup background attempt is a silent
+ * check eligible for consecutive quiet folding: non-human wakeup, fully loaded raw stream with
+ * zero `bus_say`, no mid-turn human inputs, no delegations, and no approvals or deliveries.
  */
-export function isSilentPAPatrolTurn(
+export function isSilentBackgroundWakeupTurn(
   attempt: AttemptView,
   tl: TaskTimelineResponse,
   cachedRaw: readonly EventRecord[] | undefined,
   rawComplete?: boolean,
 ): boolean {
-  if (tl.task.projectId !== PA_PROJECT_ID) return false;
+  const isPA = tl.task.projectId === PA_PROJECT_ID;
+  const isSubscribedWakeup = attempt.turnPresenceMode === 'subscribed_wakeup';
+  if (!isPA && !isSubscribedWakeup) return false;
   if (attempt.state !== 'succeeded' || isAttemptLive(attempt.state)) return false;
   if (!isNonHumanWakeupAttempt(attempt)) return false;
 
@@ -148,5 +150,26 @@ export function isSilentPAPatrolTurn(
   if (attempt.folderChanges && attempt.folderChanges.files.length > 0) {
     return false;
   }
+  if (
+    !isPA &&
+    (tl.events.some((e) => e.kind === 'delegation.sent' && e.attemptId === attempt.attemptId) ||
+      (tl.children ?? []).some((c) => c.delegatedByAttemptId === attempt.attemptId))
+  ) {
+    return false;
+  }
   return true;
+}
+
+/**
+ * Reports whether a completed Hebi8 (_pa) attempt is a silent background patrol eligible
+ * for consecutive quiet folding.
+ */
+export function isSilentPAPatrolTurn(
+  attempt: AttemptView,
+  tl: TaskTimelineResponse,
+  cachedRaw: readonly EventRecord[] | undefined,
+  rawComplete?: boolean,
+): boolean {
+  if (tl.task.projectId !== PA_PROJECT_ID) return false;
+  return isSilentBackgroundWakeupTurn(attempt, tl, cachedRaw, rawComplete);
 }

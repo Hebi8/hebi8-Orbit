@@ -1,4 +1,4 @@
-import { CircleAlert, Hand } from 'lucide-react';
+import { CircleAlert, Clock, Hand } from 'lucide-react';
 import { sessionMarkHint, type SessionMark } from '../lib/format';
 
 /**
@@ -33,6 +33,7 @@ function StillWorkingGrid() {
  * - needs-you -> Hand (var(--accent))
  * - running   -> static 3x3 dot grid (var(--muted))
  * - ready     -> 6px solid dot (var(--accent))
+ * - armed     -> static Clock (var(--faint))
  * - null      -> renders nothing (resting silence)
  */
 export function StatusMark({ mark, reserveSlot = false }: { mark: SessionMark; reserveSlot?: boolean }) {
@@ -52,6 +53,7 @@ export function StatusMark({ mark, reserveSlot = false }: { mark: SessionMark; r
       {mark === 'needs-you' && <Hand size={12} strokeWidth={1.9} />}
       {mark === 'running' && <StillWorkingGrid />}
       {mark === 'ready' && <span className="smark-dot" />}
+      {mark === 'armed' && <Clock size={11.5} strokeWidth={1.75} />}
     </span>
   );
 }

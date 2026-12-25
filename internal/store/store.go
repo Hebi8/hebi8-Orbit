@@ -632,6 +632,9 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "attempts", "session_reset_reason", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "attempts", "turn_presence_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "peak_usage_session_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
