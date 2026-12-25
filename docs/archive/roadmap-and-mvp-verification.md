@@ -1,6 +1,6 @@
 # [历史归档] V1 分阶段落地路线与验收标准（hebi8-Orbit）
 
-> **归档说明**：本文档为 2026-11-24 项目建仓前制定的 V1 初期 Phase 0–3 落地路线图与 MVP 黄金端到端/R1–R5 回归验收基准，已基本完成落地。后续架构与 UX 演进请以 [overview-and-stack.md](../architecture/overview-and-stack.md)、[peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md) 及 [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md) 为准。
+> **归档说明**：本文档为 2026-11-24 项目建仓前制定的 V1 初期 Phase 0–3 落地路线图与 MVP 黄金端到端/R1–R5 回归验收基准，已基本完成落地。后续架构与 UX 演进请以 [overview-and-stack.md](../active/architecture/overview-and-stack.md)、[subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md) 及暂缓储备的 [peer-mesh-and-v3-spec.md](../parked/peer-mesh-and-v3-spec.md) 为准。
 
 ---
 

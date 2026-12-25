@@ -4,8 +4,8 @@
 > **覆盖范围**：完整收口 `artboard/orbit-ux-v4` 全部 66 条交互画板审阅结论（总览 / 侧栏 / 已归档 / 全站统一 Composer 与 Lody 微标 / 新建线程 / 会话页与 RightCard / 普通文件夹 / Source Review / 全站单块过程折叠 / 一等子会话 / Hebi8 Git-Tree / 项目设置与网络容灾），并合入 v4.1 体验增量（`#8` Hebi8 移出总览与侧栏未读蓝点、`#1` Agent 单步隔离一键安装与 Orbit 内置登录流、`#3a` 全节点真实延迟、`#3b` 主节点切换受控五态流、`#6+#7` 桌面端后台常驻与 `h8o` CLI 默认已安装态、以及两步配对先 8 位码后 6 位指纹核准）。  
 > **Live review** — [A1 appearance and preview specification](./ade-a1-visual-and-preview-spec.md) and the [interactive workbench](http://127.0.0.1:5173/?preview=1#/).
 > **前序基线与覆盖关系**：
-> - 本规范承接 [ux-design-spec-v2.md](./ux-design-spec-v2.md) 与 [peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯) 的低刺激视觉基座；**凡与 v2/v3 旧条目存在差异之处，一律以本 v4 / v4.1 最终定稿为准**。
-> - 历史确立背景参考：[ux-subtraction-review.md](../archive/ux-subtraction-review.md)。  
+> - 本规范承接 [ux-design-spec-v2.md](../../archive/ux-design-spec-v2.md) 与 [peer-mesh-and-v3-spec.md](../../parked/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯) 的低刺激视觉基座；**凡与 v2/v3 旧条目存在差异之处，一律以本 v4 / v4.1+ 最终定稿为准**。
+> - 历史确立背景参考：[ux-subtraction-review.md](../../archive/ux-subtraction-review.md)。  
 > **Status** — v4 defines the interaction baseline. A1 supersedes the earlier panel treatments and hand-written preview workflow.
 
 ---
@@ -311,3 +311,18 @@ A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments 
 The workspace menu, Network and Machines use one controller identity. A pure Hub has a separate orbital row with alias editing and a direct handover link. The network view also shows its platform, version and copyable origin. Other online full nodes remain eligible for handover even when no local Runner exists. The confirmation explains that the old pure Hub will stop writing.
 
 Settings accepts `section=general|network|machines|session|updates` in the hash. A native update check uses the one-shot `check=1` flag. The two-step fleet confirmation includes the local application when an eligible desktop asset exists and completes across page changes. See [fleet updates](../architecture/fleet-update.md#coordinated-desktop-updates).
+
+### Local-first presence adaptation, OS notifications & local IDE handoff (v0.3.21–v0.3.22+)
+
+- **Per-attempt presence adaptation (`Say` bubbles vs `Response` cards)**:
+  - Human-participated turns (`<turn_presence mode="human_present">`) render conversational `bus_say(to="user")` messages as left-aligned Lunar Umbra chat bubbles (`.say-msg-body`: max-width `68%` desktop main, `82%` split drawer, `92%` mobile) and optionally follow with a complementary full-width `.turn-response-card` (aligned on the unified timestamp axis) when `Say` omits `end=true`; `Say(..., end=true)` closes the turn without a duplicate Response card.
+  - Unattended turns render quiet `WakeupRail` / `InboundCommRail` + folded `ProcessGroup` + `.turn-response-card`.
+  - Non-human wakeups (`timer`, `direct_message`, `feed_alert`, `wake_gate`, delegated initial) MUST NEVER render inside human `.u` speech bubbles; silent `subscribed_wakeup` turns collapse into quiet process disclosures.
+  - `Hebi8` (`_pa`) remains a pure `Say` bubble stream (never rendering `.turn-response-card`) and auto-folds consecutive silent background patrol turns.
+- **OS-native-only notifications & zero zombie approval marks**:
+  - Orbit uses OS system notifications exclusively (`mygo.NewNotification` in `h8o-client` and Web `Notification` in browsers) with zero in-page Toast / note panel overlays.
+  - Notifications fire strictly for subscribed (`humanSubscribed=true`) sessions when a page-visible `Say`, visible non-Say `Response`, or live blocking pending `Approval`/`Elicitation` arrives.
+  - Cancelled RPCs (`<-ctx.Done()`), decided approvals, and terminal attempts immediately clear pending approval records, roll back cancelled watermarks, and revoke stale `action_required` notifications so finished turns never leave zombie `needs-you` icons.
+- **Direct local IDE handoff & bounded folder change strip**:
+  - When `h8o-client` (via authoritative desktop-injected local runner identity) and the session workspace share the same machine, IDE links open local filesystem paths directly without routing through Tailscale Remote-SSH; `preferredIde` syncs globally across sessions.
+  - Long plain-folder change strips display total file counts, constrain height with internal scrolling, and persist expand/collapse state across sessions.

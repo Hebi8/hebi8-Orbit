@@ -1,44 +1,61 @@
-# hebi8-Orbit 文档索引
+# hebi8-Orbit Documentation Index
 
-本目录归档 `hebi8-Orbit` 的全部架构设计、通信契约、UI/UX 规范与阶段性历史记录。所有文档均遵守公开仓库脱敏规范（见根目录 [AGENTS.md](../AGENTS.md)）。
+All architecture contracts, UX specifications, parked design reserves, and historical records for `hebi8-Orbit` live under `docs/` and follow public-repository sanitization rules (see root [AGENTS.md](../AGENTS.md)).
 
-## 当前有效架构文档（`architecture/`）
+## Steering & Document Precedence
 
-| 文档 | 内容摘要 |
+1. **[../FOCUS.md](../FOCUS.md)** — Active direction and `Now / Keep / Parked` priority steering wheel (**Local-first ADE UX over LAN-first distributed complexity**).
+2. **Root & Domain `AGENTS.md` files** — Operational rules scoped by execution directory ([../AGENTS.md](../AGENTS.md), [../web/AGENTS.md](../web/AGENTS.md), [../desktop/AGENTS.md](../desktop/AGENTS.md), [../internal/AGENTS.md](../internal/AGENTS.md)).
+3. **`docs/active/`** — Authoritative specifications currently in force (`architecture/` and `ux/`).
+4. **`docs/parked/`** — Validated design reserves intentionally frozen for the current focus cycle. Do not treat `parked/` designs as active implementation targets.
+5. **`docs/archive/`** — Superseded historical designs and audit records kept solely for decision provenance.
+
+> **Pivoting project focus**: Edit [../FOCUS.md](../FOCUS.md) and move specs between `docs/active/` and `docs/parked/`.
+
+---
+
+## Active Architecture Specifications (`active/architecture/`)
+
+| Document | Scope |
 |---|---|
-| [overview-and-stack.md](architecture/overview-and-stack.md) | 系统总览、网络拓扑、四界单真源（4A）、纯 Go (`CGO_ENABLED=0`) + `mygo` 桌面壳技术栈、内置子会话 MCP/CLI 与仓库结构 |
-| [data-model-and-contracts.md](architecture/data-model-and-contracts.md) | SQLite WAL Schema（三类生命周期拆表、复合外键、部分唯一索引）、防 GC 与配套备份、YAML 注册表、REST/WS 与统一有序 Outbox 契约 |
-| [acp-runner-and-cross-machine.md](architecture/acp-runner-and-cross-machine.md) | 薄 ACP Runner 状态机、5 条 ACP Spike 硬边界、三适配器隔离层、零污染跨机 Git Checkpoint、Ryugi Sidecar 桥接、独占资源闸门与正向 SSH 部署协议 |
-| [session-rollover.md](architecture/session-rollover.md) | 线状会话节点切换（Linear Session Rollover）：形态 B 懒切换（`:seal`/`:renew`）、冷降级、阈值公式、抢占与原子结算、工作树延续及 `GET/PUT /api/v1/settings/rollover` 契约 |
-| [context-continuity.md](architecture/context-continuity.md) | 上下文连续性架构（Context Continuity v1）：可信输入归属与双向混排拆分、Worker/Interactive/Hebi8 分层与人类接管原子晋升、追加式 `context.decision` 与作用域级 `replaces`、`<= 5,000` units 统一新实例工作视图与只读 Bus/Git/h8s 衔接 |
-| [ci-and-release.md](architecture/ci-and-release.md) | Branch policy, CI triggers, pre-release verification, release commands, job checks, packaging and checksums. |
-| [fleet-update.md](architecture/fleet-update.md) | GitHub Releases 自动检查、全网 Runner/HUB 更新顺序、桌面端本地替换与重启契约 |
-| [onboarding-and-machine-setup.md](architecture/onboarding-and-machine-setup.md) | 零门槛本机起跑、一次性配对码与动态注册、每机 Agent 自动探测/装桥/热配置、CLI (`h8o`) 与 `hebi8-Orbit.app` 收口 |
-| [peer-mesh-and-v3-spec.md](architecture/peer-mesh-and-v3-spec.md) | 当前 SQLite 主节点交接（#3b）与 v3（Route X）去中心对等网（签名账本 + 确定性值班节点）、3 层 Project 模型（`Project → Part → Location`）、普通文件夹原位执行与对应 UI/交互规范（与 `ux/` 互为补充） |
-| [session-bus-daemon.md](architecture/session-bus-daemon.md) | 独立子模块 `busd/`（`h8o-busd`）与 Wave 1–3 编排契约：`say / read` 伪全双工、`news` 游标订阅、`<1ms` Hook、跨适配器增量上下文与断网补传、受控唤醒有向图（`wakeup_edges` / Fan-in Barrier / `@root` 紧急环）、Hub 托管 `Worker ⇄ Reviewer` 门闩、`WakeGate` / `spawn:<projectId>` / HMAC Webhook、`Hebi8` 隐式参与零空醒 Inbox 与全表无损主备交接 |
+| [overview-and-stack.md](active/architecture/overview-and-stack.md) | System overview, Local-first co-located primary topology + auxiliary LAN Runners, four single-source-of-truth domains (4A), pure-Go (`CGO_ENABLED=0`) + `mygo` desktop stack, and built-in 12-tool stdio MCP/CLI |
+| [data-model-and-contracts.md](active/architecture/data-model-and-contracts.md) | SQLite single-writer WAL schema (three lifecycle table tiers, composite foreign keys, partial unique indexes), YAML registries, REST/WS frames, and ordered Outbox contract |
+| [acp-runner-and-cross-machine.md](active/architecture/acp-runner-and-cross-machine.md) | Thin ACP Runner state machine, 5 ACP hard boundaries, adapter isolation (`agy` / `claude-agent-acp` / `codex-acp`), zero-pollution Git Checkpoints, Ryugi Sidecar bridge, resource gates, and outbound SSH deploy |
+| [session-rollover.md](active/architecture/session-rollover.md) | Linear Session Rollover: Form B lazy switch (`:seal`/`:renew`), cold fallback, thresholds, preemption, worktree continuity, and `GET/PUT /api/v1/settings/rollover` |
+| [context-continuity.md](active/architecture/context-continuity.md) | Context Continuity v1: trusted input provenance, `worker` / `interactive` / `hebi8` tiers with human takeover promotion, append-only `context.decision` ledger, and `<= 5,000`-unit fresh-instance Working View |
+| [session-bus-daemon.md](active/architecture/session-bus-daemon.md) | Standalone `busd/` (`h8o-busd`) module & Wave 1–3 orchestration: `say / read` pseudo-full-duplex, `news` cursor feeds, `<1ms` Hook probe, directed `wakeup_edges` / Fan-in Barrier / `@root` loop, Hub-managed `Worker ⇄ Reviewer` gates, `WakeGate` / `spawn:<projectId>`, and zero-empty-wake `Hebi8` inbox |
+| [onboarding-and-machine-setup.md](active/architecture/onboarding-and-machine-setup.md) | Zero-input local startup, one-time pairing codes, per-machine Agent probing & isolated bridge installation, `h8o` CLI, and `hebi8-Orbit.app` |
+| [ci-and-release.md](active/architecture/ci-and-release.md) | Branch policy, docs-only CI rules, pre-release verification, release commands, packaging, and `SHA256SUMS.txt` |
+| [fleet-update.md](active/architecture/fleet-update.md) | GitHub Releases ETag polling, Runner-before-Hub fleet update ordering, and macOS `.app` bundle replacement contract |
 
-## 当前有效 UX 规格（`ux/`）
+## Active UX Specifications (`active/ux/`)
 
-| 文档 | 内容摘要 |
+| Document | Scope |
 |---|---|
-| [ade-roadmap-and-pipeline-spec.md](ux/ade-roadmap-and-pipeline-spec.md) | v0.3.7 之后的 ADE Wave 1–3 实施路线，含目录授权与来源锚点、Wave 2 五项导航和「管道与唤醒」待处理、自动化、运行记录和诊断预览、Hub / busd 只读运行态与管理接口增量、连续性和协作门控。[Wave 3C](ux/ade-roadmap-and-pipeline-spec.md#wave-3c) 优先处理 Runner 租约、回执合并唤醒和跨端已读同步。 |
-| [ui-ux-and-pa-interface.md](ux/ui-ux-and-pa-interface.md) | 全局信息架构、5 个一级主页面交互模型、移动端 3-Tab 视图，以及全局 PA 旁路控制口协议与 8 个白名单接口 |
-| [ux-design-spec-v2.md](ux/ux-design-spec-v2.md) | v2 视觉与交互定稿：低刺激单槽 `StatusMark`、对话内嵌附件 / 全局 `Artifacts` / 项目级 `Source Review`（Checkpoint Diff）三类边界、GitHub PR 风格行内评与纯图标 Composer |
-| [ade-a1-visual-and-preview-spec.md](ux/ade-a1-visual-and-preview-spec.md) | Personal ADE appearance and verification. Lunar Umbra, fading filaments, hidden-inset desktop chrome, the TrymenT dial, immutable media, curfew, and live React preview routes. |
-| [subsession-ux-v4-spec.md](ux/subsession-ux-v4-spec.md) | **v4 全量 UX 与一等子会话设计定稿**（收口 `orbit-ux-v4` 全部 60 条审阅结论：总览/侧栏/已归档、全站统一 Composer 与 Lody 单一微标、新建线程、可折叠 RightCard/IDE 铅笔编辑/全宽普通文件夹/Source Review/单块过程折叠、单层子会话与方案 A 展收及条件穿透、`↗/↵` 极简通信轨、Hebi8 无子会话与 `HEAD` 置顶 Git-Tree、项目设置与 Codex 风格目录选择器） |
+| [ade-a1-visual-and-preview-spec.md](active/ux/ade-a1-visual-and-preview-spec.md) | Personal ADE appearance & live verification: Lunar Umbra palette, fading filaments, hidden-inset desktop chrome, TrymenT dial, immutable media, curfew/rest, and `?preview=1` routes |
+| [subsession-ux-v4-spec.md](active/ux/subsession-ux-v4-spec.md) | v4+ workbench & first-class sub-session contract: 5-item desktop nav / 4-tab standalone PWA stack, unified `Composer` & single Lody ring, per-attempt `Say` chat bubbles + `Response` cards, OS-native-only subscribed notifications, direct local IDE open, bounded scrollable folder changes, depth-1 sub-sessions (Plan A), and `Hebi8` top-`HEAD` Git-Tree |
+| [ade-roadmap-and-pipeline-spec.md](active/ux/ade-roadmap-and-pipeline-spec.md) | Post-v0.3.7 ADE Wave 1–3 pipeline workbench, wakeup diagnostics, read-only `busd` inspection, Runner lease recovery, coalesced receipts, and cross-client read sync (prioritized per [../FOCUS.md](../FOCUS.md)) |
 
-> The v3 project and folder model remains in [the peer mesh specification](architecture/peer-mesh-and-v3-spec.md). A1 supersedes its earlier colored device icon treatment.
+## Parked Design Reserves (`parked/`)
 
-## 历史归档（`archive/`）
+Valuable architectural explorations preserved for future focus pivots, currently frozen under [../FOCUS.md](../FOCUS.md):
 
-以下文档记录了早期阶段规划与实机降噪重审上下文，保留作决策溯源参考，具体行为以「当前有效」文档与现行代码为准：
-
-| 文档 | 说明 |
+| Document | Scope & Current Boundary |
 |---|---|
-| [roadmap-and-mvp-verification.md](archive/roadmap-and-mvp-verification.md) | V1 初期 Phase 0–3 分阶段路线图与黄金端到端/R1–R5 回归验收基准 |
-| [ux-subtraction-review.md](archive/ux-subtraction-review.md) | V1.1 实机降噪减法评审记录（低刺激单槽 `StatusMark` 的确立过程） |
-| [handoff-2026-11-25-ux-audit.md](archive/handoff-2026-11-25-ux-audit.md) | 2026-11-25 阶段性 UX 审计交接记录 |
+| [peer-mesh-and-v3-spec.md](parked/peer-mesh-and-v3-spec.md) | **S0 shipped & active** (`Project → Part → Location` 3-layer project model, plain-folder in-place execution, controlled `#3b` SQLite Hub handover); **S1–S4 parked** (Route X symmetric `orbitd` merger, Ed25519 multi-writer signed oplogs, decentralized duty-node mesh) |
 
-## Live UI review
+## Historical Archive (`archive/`)
 
-Run `pnpm --dir web dev` and open [the workbench preview](http://127.0.0.1:5173/?preview=1#/). Use [the route table and review checklist](ux/ade-a1-visual-and-preview-spec.md) to check real components with local fixtures. The historical hand-written Ryugi boards are retired and remain outside Git. Their retirement does not change Ryugi artifact support.
+Superseded early specifications and UX audit records preserved for historical provenance:
+
+| Document | Notes |
+|---|---|
+| [ux-design-spec-v2.md](archive/ux-design-spec-v2.md) | V2 visual & split-review baseline (superseded by [subsession-ux-v4-spec.md](active/ux/subsession-ux-v4-spec.md) and [ade-a1-visual-and-preview-spec.md](active/ux/ade-a1-visual-and-preview-spec.md)) |
+| [ui-ux-and-pa-interface.md](archive/ui-ux-and-pa-interface.md) | V1 information architecture, 3-Tab mobile layout, and initial PA bypass whitelist (superseded by v4/A1, mobile PWA 4-tab stack, and Wave 3 `Hebi8` continuity/bus contracts) |
+| [ux-subtraction-review.md](archive/ux-subtraction-review.md) | V1.1 de-noising review that established the single-slot `StatusMark` principle |
+| [handoff-2026-11-25-ux-audit.md](archive/handoff-2026-11-25-ux-audit.md) | 2026-11-25 Phase 1 UX audit handoff record |
+| [roadmap-and-mvp-verification.md](archive/roadmap-and-mvp-verification.md) | Initial V1 Phase 0–3 roadmap and MVP verification baseline |
+
+## Live UI Review
+
+Run `pnpm --dir web dev` and open [the workbench preview](http://127.0.0.1:5173/?preview=1#/). Use [the route table and review checklist](active/ux/ade-a1-visual-and-preview-spec.md) to exercise real React components against sanitized local fixtures in `web/src/preview/`.

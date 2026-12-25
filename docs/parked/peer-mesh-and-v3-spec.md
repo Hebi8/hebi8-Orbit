@@ -1,10 +1,13 @@
-# 去中心对等网、3 层项目模型与单控制台引导设计规范（hebi8-Orbit v3 · Route X）
+# [PARKED · S1–S4] 去中心对等网、3 层项目模型与单控制台引导设计规范（hebi8-Orbit v3 · Route X）
 
+> **当前状态（受 [../../FOCUS.md](../../FOCUS.md) 管辖）**：
+> - **已落地并持续维护（S0 + `#3b`）**：3 层 Project 模型（`Project → Part → Location`）、普通文件夹原位执行（不做影子 Git）与 SQLite 单主受控交接（`internal/handover`）已在现行代码中生效。
+> - **暂缓储备（S1–S4 · Parked）**：路线 X 无权威主控对等网、`orbitd` 单守护进程合并、每机 Ed25519 多写签名账本与去中心值班选举当前**处于冻结储备状态，不作为现阶段施工目标**。现阶段坚持 **Local-first**（本机同驻 `Hub + Runner + Client` 零网络税优先，见 [../../FOCUS.md](../../FOCUS.md)）；未来转向对等网专攻时再将本文移回 `docs/active/`。
+>
 > **定稿日期**：2026-11-25  
 > **前置依据**：
 > - 多模型架构方案评审结论（2026-11-25）：选定 **路线 X**（无权威主控 · 每机签名账本 + 确定性值班节点）、**3 层 Project 模型**、**普通文件夹原位执行（不做影子 Git）**、**Ed25519 设备密钥 + 指纹配对基础抽象**
-> - 既有 UI/UX 基座：[ux-design-spec-v2.md](../ux/ux-design-spec-v2.md)（低刺激单槽状态、使用者视角、零自解释噪音）  
-> **状态**：其中 S0 阶段（3 层项目模型、普通文件夹原位执行、Lody 风格双栏输入框与彩色角色图标）已合入代码库；S1–S4 对等网与签名账本作为后续架构演进规范。
+> - 既有 UI/UX 基座：[ux-design-spec-v2.md](../archive/ux-design-spec-v2.md)（低刺激单槽状态、使用者视角、零自解释噪音；现行界面以 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md) 与 [ade-a1-visual-and-preview-spec.md](../active/ux/ade-a1-visual-and-preview-spec.md) 为准）
 
 ---
 
@@ -274,7 +277,7 @@ After confirmation the source broadcasts `hub.migrated` with the handover ID, ta
 
 ## 五、逐页 UI / 交互修正规范（融合全部 17 条 Ryugi 批注与 Lody 输入框习惯）
 
-严格保留 [ux-design-spec-v2.md](../ux/ux-design-spec-v2.md) 的最终产品骨架——**左侧一级导航始终只有 `总览 · PA / Hebi8 · Artifacts · 新建线程` 4 项**，`网络与机器` 仅从左下角工作区状态弹窗进入，绝不把设置页抬升为一级导航。（子会话 v4 扩展规范见 [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md)。）
+严格保留 [ux-design-spec-v2.md](../archive/ux-design-spec-v2.md) 的最终产品骨架——**左侧一级导航始终只有 `总览 · PA / Hebi8 · Artifacts · 新建线程` 4 项**，`网络与机器` 仅从左下角工作区状态弹窗进入，绝不把设置页抬升为一级导航。（最新 5 项导航与子会话 v4 扩展规范见 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md)。）
 
 ### 5.1 输入框与新建线程页（极简 2 栏共识，根治挤压与大块占屏）
 

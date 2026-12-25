@@ -78,7 +78,7 @@ type ToolDef struct {
 }
 
 // ToolDefinitions returns the strict 5-tool catalog specified in
-// docs/architecture/session-bus-daemon.md Section 4.2.
+// docs/active/architecture/session-bus-daemon.md Section 4.2.
 func ToolDefinitions() []ToolDef {
 	return []ToolDef{
 		{

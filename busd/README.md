@@ -1,6 +1,6 @@
 # `h8o-busd` — Asynchronous Session Mailbox & Event Wakeup Daemon
 
-`busd/` is a standalone, zero-CGO Go module (`github.com/Hebi8/hebi8-Orbit/busd`) implementing the architecture contract in [../docs/architecture/session-bus-daemon.md](../docs/architecture/session-bus-daemon.md).
+`busd/` is a standalone, zero-CGO Go module (`github.com/Hebi8/hebi8-Orbit/busd`) implementing the architecture contract in [../docs/active/architecture/session-bus-daemon.md](../docs/active/architecture/session-bus-daemon.md).
 
 It has zero Go import dependency on `github.com/Hebi8/hebi8-Orbit/internal/...` so it can be developed in-repo and split into an independent repository with zero code changes.
 

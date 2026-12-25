@@ -1,7 +1,7 @@
 package store
 
 // SchemaDDL defines the eight core tables and indexes specified in
-// docs/architecture/session-bus-daemon.md.
+// docs/active/architecture/session-bus-daemon.md.
 const SchemaDDL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
 	version    INTEGER PRIMARY KEY,

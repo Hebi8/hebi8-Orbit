@@ -3,7 +3,7 @@
 - **项目名称与仓库**：用户可见品牌 **`hebi8/orbit`**（CLI `h8o`），Apache-2.0 开源仓库 **`Hebi8/hebi8-Orbit`**。
 - **定位**：单用户自用的多机 Agent **Project 交付与审阅工作台**。
 - **核心技术栈**：**100% 纯 Go (`CGO_ENABLED=0`) 核心 + 轻量 React Web/PWA + `egoist/mygo` 极薄桌面壳**，底层 100% 合规复用上游标准 ACP（`github.com/coder/acp-go-sdk`），同机托管独立异步会话信箱守护进程 `h8o-busd`（`busd/`），并内建轻量 12 工具 stdio MCP（`h8o mcp-serve`：7 个子会话/消息板工具 + 5 个会话总线工具）与配套 CLI（`h8o child` / `h8o bus` / `h8o deliver`）。
-- **核心原则**：以逻辑项目为中心隐藏机器切换、以不可变交付物与批注闭环为重心、底层 100% 合规复用上游标准 ACP、彻底脱离重型外部编排依赖。
+- **核心原则（Local-First, LAN-Second，详见 [../../../FOCUS.md](../../../FOCUS.md)）**：默认以**用户当前主力工作机同驻 `h8o-hub + 主力 h8o-runner + h8o-client + h8o-busd`（本机 `127.0.0.1` 零网络税主场）**为第一优先级，把人机 ADE 交互体验与本机能力打透；以逻辑项目（`Project → Part → Location`）为中心隐藏机器切换、以不可变交付物与批注闭环为重心、底层 100% 合规复用上游标准 ACP，局域网辅机作为外挂算力 Runner、公网节点仅作单向隔离目标或无状态中继。
 
 ---
 
@@ -23,7 +23,7 @@
 
 > **关键架构取舍（尊重 Tailscale ACL 单向隔离）**：不在公网 VPS 上安装反向回连 Hub 的 Runner，也不放宽单向隔离 ACL 规则。针对 `deploy-vps` 的部署全部由 **Hub 内置的 `SshDeployExecutor` 正向通过 SSH 执行并核验**，零增公网攻击面，也省掉远端常驻进程维护债。
 >
-> **向去中心对等网演进**：后续 v3（Route X）关于无权威主控、对称守护进程 `orbitd` 与 3 层项目模型的演进设计见 [peer-mesh-and-v3-spec.md](./peer-mesh-and-v3-spec.md)。
+> **储备方案边界**：3 层项目模型（`Project → Part → Location`）与普通文件夹原位执行已落地生效；关于无权威主控、对称守护进程 `orbitd` 与多写签名账本的 Route X 对等网设计已归入暂缓储备池 [peer-mesh-and-v3-spec.md](../../parked/peer-mesh-and-v3-spec.md)，当前冻结不施工。
 
 ### 1.2 四组件极薄拓扑
 

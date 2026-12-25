@@ -63,15 +63,15 @@ h8o open
 
 ## Releases & CI
 
-Pushes to `master` and pull requests run privacy hygiene plus the full CI suite unless they change only documentation (`docs/` or root-level `*.md` files). To force full CI on a docs-only `master` push, include `[ci]`, `[test]`, or `[verify]` in the head commit message, or run `gh workflow run ci.yml -r master`. Test steps run deterministically with zero automatic retries.
+Pushes to `master` and pull requests run privacy hygiene plus the full CI suite unless they change only documentation (`docs/`, root-level `*.md`, or domain `**/AGENTS.md` / `**/CLAUDE.md` files). To force full CI on a docs-only `master` push, include `[ci]`, `[test]`, or `[verify]` in the head commit message, or run `gh workflow run ci.yml -r master`. Test steps run deterministically with zero automatic retries.
 
 Push a version tag or dispatch `release.yml` with a `tag` input. Release reuses a push or manual run only when both the privacy and build jobs passed together for the exact SHA. It blocks on failures and runs full CI for unverified commits. Packaging runs in parallel and publishes nine assets with `SHA256SUMS.txt`.
 
-See the [CI and release runbook](docs/architecture/ci-and-release.md) for commands, prereleases, and supported platforms.
+See the [CI and release runbook](docs/active/architecture/ci-and-release.md) for commands, prereleases, and supported platforms.
 
 ## Documentation
 
-Architecture specifications, communication contracts, UI/UX guidelines, and historical design records live in [docs/README.md](docs/README.md). See [AGENTS.md](AGENTS.md) for engineering constraints, verification commands, and design-sync rules.
+Current priorities live in [FOCUS.md](FOCUS.md). Active architecture specifications, UX guidelines, parked design reserves, and historical records are indexed in [docs/README.md](docs/README.md). See [AGENTS.md](AGENTS.md) for engineering constraints, domain guidance routing (`web/`, `desktop/`, `internal/`), and verification commands.
 
 ## License
 

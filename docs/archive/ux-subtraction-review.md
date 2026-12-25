@@ -1,6 +1,6 @@
 # [历史归档] 使用者视角 UI/UX 降噪重审记录（hebi8-Orbit V1.1）
 
-> **归档说明**：本文档为 2026-11-25 阶段性实机降噪减法评审记录，确立了全站低刺激单槽 `StatusMark` 与「使用者视角去噪」北极星原则。最新界面定稿与演进规范请以 [ux-design-spec-v2.md](../ux/ux-design-spec-v2.md)、[peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯) 及 [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md) 为准。
+> **归档说明**：本文档为 2026-11-25 阶段性实机降噪减法评审记录，确立了全站低刺激单槽 `StatusMark` 与「使用者视角去噪」北极星原则。最新界面定稿与演进规范请以 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md) 与 [ade-a1-visual-and-preview-spec.md](../active/ux/ade-a1-visual-and-preview-spec.md) 为准（前序归档与储备参考：[ux-design-spec-v2.md](./ux-design-spec-v2.md)、[peer-mesh-and-v3-spec.md](../parked/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯)）。
 
 ---
 
@@ -88,7 +88,7 @@ export type SessionMark = 'failed' | 'needs-you' | 'running' | 'ready' | null;
   - 成功结束轮不渲染 `done-line`（仅失败/停止/过期轮保留说明）；
   - `RetryNotice` 改人话（「上一轮中途断了」「工作区可能有没提交的改动，看一眼再继续。」「看过了」），`errorCode` 进 tooltip。
 - **QueueBubbles**：删掉 `.qhead` 整行、`#n` 和来源「你」（非人类来源才标 `批注` / `PA`）；操作按钮改为 hover 显出（`立即发` / `编辑` / `撤回`，`↑↓` 仅在 `>=2` 条时出现）；气泡下留极淡「下一轮发出」。
-- **Composer**：后续在 v2/v3 进一步收敛为纯图标发送键与紧凑底栏（见 [ux-design-spec-v2.md](../ux/ux-design-spec-v2.md)）。
+- **Composer**：后续在 v2/v3 进一步收敛为纯图标发送键与紧凑底栏（见 [ux-design-spec-v2.md](./ux-design-spec-v2.md)）。
 - **RightCard**：小标题中文化（`改动 / 设计稿 / 协作 / 参考`）；「改动」压成单行 `2 个文件  +21 −11`；「参考」为空时不占独立区块，底部放极淡 `+ 参考`；无改动/设计稿/协作时默认不自动展开，留出纯净单栏阅读体验。
 
 ---

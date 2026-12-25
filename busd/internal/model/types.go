@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Enum values matching docs/architecture/session-bus-daemon.md.
+// Enum values matching docs/active/architecture/session-bus-daemon.md.
 const (
 	HostKindOrbit      = "orbit"
 	HostKindHebi8      = "hebi8"

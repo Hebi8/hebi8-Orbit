@@ -1,6 +1,6 @@
 # Personal ADE · v0.3.7 之后的三波路线与管道工作台
 
-**状态**　实施规格，基线为 v0.3.7。本文的 Wave 指 ADE 交付顺序。[会话总线 §6.4](../architecture/session-bus-daemon.md) 中同名的三波编排能力已经存在。下文将现有接口标为「现有」，将需要实施的行为标为「新增」或「改动」。只有 Wave 2 切换导航时才覆盖 [v4](subsession-ux-v4-spec.md) 的四项约定。其余交互沿用 v4，外观与预览遵循 [A1](ade-a1-visual-and-preview-spec.md)。
+**状态**　实施规格，基线为 v0.3.7（现行执行优先级受 [../../../FOCUS.md](../../../FOCUS.md) **Local-first** 总纲约束：优先打磨本机交互与零配置拉取如 GitHub ETag 轮询，通用公网入站 Webhook 重基建暂缓）。本文的 Wave 指 ADE 交付顺序。[会话总线 §6.4](../architecture/session-bus-daemon.md) 中同名的三波编排能力已经存在。下文将现有接口标为「现有」，将需要实施的行为标为「新增」或「改动」。只有 Wave 2 切换导航时才覆盖 [v4](subsession-ux-v4-spec.md) 的四项约定。其余交互沿用 v4，外观与预览遵循 [A1](ade-a1-visual-and-preview-spec.md)。
 
 | 交付 | 用户能完成的操作 | 实施入口 |
 | --- | --- | --- |
@@ -303,7 +303,7 @@ pending 显示防抖/退避剩余 `max(0, availableAtMs − now)`，到零仅表
 
 **边界**　管理与运行态接口均在 `internal/hub/server.go` 的 `/api` 鉴权组。外部唯一窄入口仍为 `POST /api/hooks/{source}`。浏览器只访问 Hub。Hub 用现有 `BusBridge` 走本地 socket 或外接 URL，不跨模块 import，不打开 bus.db。两个库各守纯 Go `CGO_ENABLED=0`、SQLite WAL 单写者、多表写 `BEGIN IMMEDIATE`，读用只读池。禁止持有 Hub 写事务等待 daemon HTTP。沿用围栏、主备快照和旧库增量迁移。Orbit `h8o mcp-serve` 严格 **12 个工具**（7 个 `orbit_*` 加 5 个 `bus_*`），独立 busd 仍为 5 个。管理增量不进入 delegate 或 MCP。
 
-**版本和命名**　以 [Hub 路由](../../internal/hub/server.go)、[管理代理](../../internal/hub/bus_handlers.go)、[门与 Webhook](../../internal/hub/bus_gates_webhooks.go)、[桥接](../../internal/hub/bus_bridge.go)、[DAG](../../internal/hub/dag_orchestrator.go)、[daemon 路由](../../busd/internal/server/server.go) 和 [模型](../../busd/internal/model/types.go) 为当前基线。现有 presence 与 Orbit DTO 用 camelCase。现有 gates/webhooks 直接返回 Store JSON，RSS/schedule/subscribe 经原样代理，均用 **snake_case**，前端在 `lib/api.ts` 按表映射，不向旧接口发送页面的 camelCase 字段。新增公开 DTO、枚举、WS 字段进 `internal/protocol` 并登记 `registry.go`，立即 `make gen-types`，不手改生成文件。busd 独立维护内部模型和 JSON 契约测试。
+**版本和命名**　以 [Hub 路由](../../../internal/hub/server.go)、[管理代理](../../../internal/hub/bus_handlers.go)、[门与 Webhook](../../../internal/hub/bus_gates_webhooks.go)、[桥接](../../../internal/hub/bus_bridge.go)、[DAG](../../../internal/hub/dag_orchestrator.go)、[daemon 路由](../../../busd/internal/server/server.go) 和 [模型](../../../busd/internal/model/types.go) 为当前基线。现有 presence 与 Orbit DTO 用 camelCase。现有 gates/webhooks 直接返回 Store JSON，RSS/schedule/subscribe 经原样代理，均用 **snake_case**，前端在 `lib/api.ts` 按表映射，不向旧接口发送页面的 camelCase 字段。新增公开 DTO、枚举、WS 字段进 `internal/protocol` 并登记 `registry.go`，立即 `make gen-types`，不手改生成文件。busd 独立维护内部模型和 JSON 契约测试。
 
 <a id="dto"></a>
 ### 4.1 新增鉴权 `GET /api/v1/bus/backplane`
@@ -482,7 +482,7 @@ interface RunnerSpoolView {
 
 ### 4.2 busd 只读补齐与 Runner 采样
 
-在 [busd HTTP server](../../busd/internal/server/server.go) 和独立 Store 做以下增量。新查询固定走 `WithReadTx`，一次按集合查完，无逐信箱轮询。原调用不带新参数时维持响应和筛选语义。Hub 对 daemon 请求共享本轮 3s 超时，可并发读取不同分区。不要为了查看而 upsert 信箱、同步任务状态、触发 Hook 或修改订阅。
+在 [busd HTTP server](../../../busd/internal/server/server.go) 和独立 Store 做以下增量。新查询固定走 `WithReadTx`，一次按集合查完，无逐信箱轮询。原调用不带新参数时维持响应和筛选语义。Hub 对 daemon 请求共享本轮 3s 超时，可并发读取不同分区。不要为了查看而 upsert 信箱、同步任务状态、触发 Hook 或修改订阅。
 
 | 端点 | 当前行为 | 新增的最小契约 |
 | --- | --- | --- |

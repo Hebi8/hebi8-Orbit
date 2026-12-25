@@ -15,7 +15,7 @@
 
 - **运行态（In-turn）伪全双工**：所有主流 Agent 在执行长任务期间均高频调用工具。入站消息先落入持久化信箱；通过 `<1ms` 的本地 `PostToolUse` / `PostInvocation` Hook 探针及 MCP 工具回包捎带（Piggyback），仅在有未读直达消息时注入一行极简提醒，由 Agent 自主调用 `bus_read` 读取并通过 `bus_say` 中途回话，**不打断当前推理循环、不依赖任何厂商私有 `steer` 接口**。
 - **双通道信噪分离（`say/read` vs `news`）**：将必须即时关注的点对点消息（`direct_messages`）与环境订阅流（`topics` / `feed_items`）严格分离。订阅流默认仅推进去重存储、**不触发空醒**，由会话在活跃期间通过 `bus_news` 按游标增量拉取；仅显式配置匹配的告警项才升格为唤醒脉冲。
-- **独立 Module 孵化与宿主解耦**：`busd/` 与 [desktop/](../../desktop) 同级，拥有独立 `busd/go.mod`，**对 `internal/hub` 与 `internal/runner` 零 Go 代码耦合**。`busd` 只负责信箱、事件接入、定时调度与唤醒票据（`wake_tickets`）；「如何拉起休眠会话」通过正向租约拉取契约（`WakeDriver`）交还宿主（`h8o-hub`、`hebi8` 或其他运行时），日后可零改动拆分为独立的 `h8*` 家族基础仓库。
+- **独立 Module 孵化与宿主解耦**：`busd/` 与 [desktop/](../../../desktop) 同级，拥有独立 `busd/go.mod`，**对 `internal/hub` 与 `internal/runner` 零 Go 代码耦合**。`busd` 只负责信箱、事件接入、定时调度与唤醒票据（`wake_tickets`）；「如何拉起休眠会话」通过正向租约拉取契约（`WakeDriver`）交还宿主（`h8o-hub`、`hebi8` 或其他运行时），日后可零改动拆分为独立的 `h8*` 家族基础仓库。
 
 ---
 
@@ -217,11 +217,11 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
 2. **阶段二（当前已落地：Hub 宿主桥接、跨机零端口暴露与排队去重闭环）**：
    - **同机 Sidecar 自动托管、父进程看护与崩溃重启隔离**：
      - `h8o-busd up --parent-pid <pid> --instance-id <id>` 看护父进程（Unix 每 `2s` `syscall.Kill(pid, 0)` + 直接父进程变更检测；Windows 一次性 `OpenProcess(SYNCHRONIZE, ...)` 持有同一进程内核句柄 `WaitForSingleObject` 等待，彻底消除 PID 复用误判），防止宿主被 `SIGKILL` 时残留孤儿 `h8o-busd`；
-     - `h8o-hub` 通过 [bus_bridge.go](../../internal/hub/bus_bridge.go) 严格在 Standby Gate（`gate.Active()`）放行后的 `Server.StartMaintenance` 中自动托管同目录 `h8o-busd`（支持 `--bus-bin` / `--bus-socket` / `--bus-url` / `--bus-token` / `--disable-bus` 启动参数与 `hub.yaml` 对应字段）：Unix 走 `<DataDir>/busd/busd.sock`，Windows 走 loopback 随机端口 + Bearer Token，日志落 `<DataDir>/logs/busd.log`；托管拉起前清理/等待旧崩溃残留 Socket 并校验 `/v1/healthz` 的 `instance_id` 精确匹配新实例；主备 Hub 交接进入围栏时同步调用 `POST /v1/admin/fence` 冻结源端 `busd` 写入，再经 `GET /v1/admin/snapshot` 流式拉回一致的 `data/busd/bus.db` 纳入交接包（支持异机 `--bus-url`）；若交接失败回滚则同步解围栏，`WakeClaimLoop` 暂停而非退出协程立即自动恢复；`Server.Shutdown()`（含正常退出、主备降级 `Demoted` 与自更新重启）中优雅停止 `WakeClaimLoop` 并 `SIGTERM`（3s 后兜底 `Kill`）回收子进程。
+     - `h8o-hub` 通过 [bus_bridge.go](../../../internal/hub/bus_bridge.go) 严格在 Standby Gate（`gate.Active()`）放行后的 `Server.StartMaintenance` 中自动托管同目录 `h8o-busd`（支持 `--bus-bin` / `--bus-socket` / `--bus-url` / `--bus-token` / `--disable-bus` 启动参数与 `hub.yaml` 对应字段）：Unix 走 `<DataDir>/busd/busd.sock`，Windows 走 loopback 随机端口 + Bearer Token，日志落 `<DataDir>/logs/busd.log`；托管拉起前清理/等待旧崩溃残留 Socket 并校验 `/v1/healthz` 的 `instance_id` 精确匹配新实例；主备 Hub 交接进入围栏时同步调用 `POST /v1/admin/fence` 冻结源端 `busd` 写入，再经 `GET /v1/admin/snapshot` 流式拉回一致的 `data/busd/bus.db` 纳入交接包（支持异机 `--bus-url`）；若交接失败回滚则同步解围栏，`WakeClaimLoop` 暂停而非退出协程立即自动恢复；`Server.Shutdown()`（含正常退出、主备降级 `Demoted` 与自更新重启）中优雅停止 `WakeClaimLoop` 并 `SIGTERM`（3s 后兜底 `Kill`）回收子进程。
    - **跨机零端口暴露接入（`Runner Socket <-> Hub <-> busd`）**：
      - `h8o-runner` 本机 Unix Socket 暴露 `/delegate/bus-{say,read,news,subscribe,schedule,hook-check}` 及只读别名 `/bus/hook-check`（请求上限 `4 MiB`，响应读取上限 `32 MiB`）：有 `X-Orbit-Delegate-Token` 时复用活跃 Attempt 强校验并注入权威 `callerTaskId`/`callerAttemptId`；真实 Agent `PostToolUse` Hook 子进程仅继承 `ORBIT_RUNNER_SOCK` 无 `ORBIT_DELEGATE_TOKEN` 时，`h8o bus hook-check` 自动携带 `cwd`（及可选 `ORBIT_TASK_ID`），由 Runner 在内存中按工作目录最长前缀严格匹配唯一活跃 Attempt（无匹配或歧义静默返空）；
      - `plan` 等只读模式下放行 `bus-read`、`bus-news`、`bus-hook-check` 以及 `bus-subscribe`/`bus-schedule` 的 `action="list"`，拒绝其余写操作（`403`）；
-     - `h8o mcp-serve`（[internal/mcpserver](../../internal/mcpserver/server.go)）扩展至 **12 个工具**（既有 7 个 `orbit_*` 子会话/共享消息板工具 + 5 个 `bus_*` 工具），并在 Runner 的 `orbitBuiltinMCPTools` 中自动免弹窗放行（`bus_read` / `bus_news` 标为只读）；
+     - `h8o mcp-serve`（[internal/mcpserver](../../../internal/mcpserver/server.go)）扩展至 **12 个工具**（既有 7 个 `orbit_*` 子会话/共享消息板工具 + 5 个 `bus_*` 工具），并在 Runner 的 `orbitBuiltinMCPTools` 中自动免弹窗放行（`bus_read` / `bus_news` 标为只读）；
      - 除 `bus_read` 外，会话经 `/api/runner/delegate/*` 调用任何 `orbit_*` 或 `bus_*` 工具成功返回时，若调用方信箱经 Orbit Store 核对后存在有效未读直达消息，Hub 自动在顶层 JSON 附带 `"unread_direct"` 与 `"unread_hint"`；Hook 预览与提醒跨页扫描（`after_seq`）并立即精确标读清理已撤回/已派发的陈旧 `pending_input:*` 镜像（防超过 100 条撤回镜像遮蔽后续真实消息），同时实时取用编辑后的最新正文；
      - Hub 认证路由暴露 `/api/v1/bus/{status,say,read,news,subscribe,ingest,rss,schedule}`，终端 CLI 新增 `h8o bus` 子命令组（会话内自动走本机 Runner Socket，会话外自动走 Hub REST；`h8o bus hook-check` 硬钳制 `<= 150ms` Fail-Open，`exit 0` + `0` 字节 stdout）。
    - **会话生命周期同步、中途发言与排队去重闭环**：
@@ -239,12 +239,12 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
 ### 6.2 构建、跨平台发布与 Fleet 自更新联动
 
 - **构建、CI 与发布（阶段二已全链路打通）**：
-  - 根目录 [Makefile](../../Makefile) 的 `build`、`build-bus`、`build-all` 均以 `CGO_ENABLED=0` 静态构建 `h8o-busd`；`test-bus` 纳入 [ci.yml](../../.github/workflows/ci.yml) 与 [release.yml](../../.github/workflows/release.yml) 验证门禁；
-  - [release.yml](../../.github/workflows/release.yml) 在 Unix Release 归档（`linux/darwin × amd64/arm64`）与 [scripts/package-mac-app.sh](../../scripts/package-mac-app.sh) 在 macOS `hebi8-Orbit.app/Contents/Resources/bin/h8o-busd` 中同步打包并签名 `h8o-busd`。
+  - 根目录 [Makefile](../../../Makefile) 的 `build`、`build-bus`、`build-all` 均以 `CGO_ENABLED=0` 静态构建 `h8o-busd`；`test-bus` 纳入 [ci.yml](../../../.github/workflows/ci.yml) 与 [release.yml](../../../.github/workflows/release.yml) 验证门禁；
+  - [release.yml](../../../.github/workflows/release.yml) 在 Unix Release 归档（`linux/darwin × amd64/arm64`）与 [scripts/package-mac-app.sh](../../../scripts/package-mac-app.sh) 在 macOS `hebi8-Orbit.app/Contents/Resources/bin/h8o-busd` 中同步打包并签名 `h8o-busd`。
 - **Fleet 自更新联动（阶段二已落地）**：
   - `h8o-busd` 启动时固化 canonical 可执行文件路径，收到 `SIGTERM` / `SIGINT` 或父进程消失后有序关闭监听、排空在途请求并安全关库；
-  - [internal/updater/updater.go](../../internal/updater/updater.go) 提供 `ArchiveContainsBinary` 与支持首次增量安装新伴随二进制的原子 `InstallBinaries`（失败回滚时同步清理新建文件）；
-  - `h8o-hub`（[internal/hub/updater.go](../../internal/hub/updater.go)）与 `h8o-runner`（[internal/runner/updater.go](../../internal/runner/updater.go)）在 `self_update` 检测到新版发布包包含 `h8o-busd` 时自动将其原子替换/安装到同目录，随 `h8o-hub` 重启无缝切至新版 `h8o-busd`；同时在正式版 `h8o-hub` 首次跨代升级启动且同目录缺少 `h8o-busd` 时提供后台 SHA-256 校验自愈补装并自动拉起 `BusBridge`；[scripts/install.sh](../../scripts/install.sh) `--all` 同步安装 `h8o-busd`。对不含 `h8o-busd` 的旧归档或单测归档则向后兼容跳过。
+  - [internal/updater/updater.go](../../../internal/updater/updater.go) 提供 `ArchiveContainsBinary` 与支持首次增量安装新伴随二进制的原子 `InstallBinaries`（失败回滚时同步清理新建文件）；
+  - `h8o-hub`（[internal/hub/updater.go](../../../internal/hub/updater.go)）与 `h8o-runner`（[internal/runner/updater.go](../../../internal/runner/updater.go)）在 `self_update` 检测到新版发布包包含 `h8o-busd` 时自动将其原子替换/安装到同目录，随 `h8o-hub` 重启无缝切至新版 `h8o-busd`；同时在正式版 `h8o-hub` 首次跨代升级启动且同目录缺少 `h8o-busd` 时提供后台 SHA-256 校验自愈补装并自动拉起 `BusBridge`；[scripts/install.sh](../../../scripts/install.sh) `--all` 同步安装 `h8o-busd`。对不含 `h8o-busd` 的旧归档或单测归档则向后兼容跳过。
 
 ### 6.3 与规划中「Orbit 内嵌 Terminal」的正交分工
 

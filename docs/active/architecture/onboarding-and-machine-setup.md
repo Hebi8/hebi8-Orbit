@@ -1,7 +1,7 @@
 # 从零引导、多机配对与 Agent 配置闭环设计规范（hebi8-Orbit）
 
 > **定稿日期**：2026-11-25  
-> **配套参考**：Orbit v2 UX 规范（[ux-design-spec-v2.md](../ux/ux-design-spec-v2.md)）  
+> **配套参考**：Orbit v4 全量 UX 定稿（[subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md)）与早期 v2 归档（[ux-design-spec-v2.md](../../archive/ux-design-spec-v2.md)）  
 > **目标**：打通「零门槛进入（本机一键起跑 / 加入已有网络） → 多机一次性配对动态注册 → 每机 Agent 自动探测/体检/安装桥接/配置 → 选项目与自然进入主工作台」完整闭环，同时保持对既有静态 YAML 配置与 SQLite 数据的 100% 无损向后兼容。
 
 ---
@@ -24,7 +24,7 @@
 
 ### 明确砍掉（保持 Orbit 轻量纯 Go 单二进制定位）
 
-- E2EE / TLS-PSK 密钥交接（传输加密由本机 loopback 与 Tailscale Serve 负责；后续对等网阶段见 [peer-mesh-and-v3-spec.md](./peer-mesh-and-v3-spec.md) 的 mTLS 设计）
+- E2EE / TLS-PSK 密钥交接（传输加密由本机 loopback 与 Tailscale Serve 负责；暂缓储备的对等网 mTLS 设计见 [peer-mesh-and-v3-spec.md](../../parked/peer-mesh-and-v3-spec.md)）
 - CRDT 多副本同步
 - Standby 自动故障转移与 Hub 热迁移
 - 多租户 / 组织 / 计费

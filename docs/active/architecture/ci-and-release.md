@@ -4,16 +4,16 @@ Keywords: release, pre-release, verify, tag, package, CI, [ci], [test], [verify]
 
 ## Choose a verification checkpoint
 
-Push CI runs only on the default branch, `master`. Every [CI run](../../.github/workflows/ci.yml) starts with `Privacy Hygiene` (`make check-privacy`). Non-docs pushes to `master` run the full build and test suite automatically.
+Push CI runs only on the default branch, `master`. Every [CI run](../../../.github/workflows/ci.yml) starts with `Privacy Hygiene` (`make check-privacy`). Non-docs pushes to `master` run the full build and test suite automatically.
 
 Pull requests and pushes to `master` also check the incoming commit range for known assistant names in the author, committer and `Co-authored-by` trailers. The check covers every incoming commit, including commits behind merges. It leaves published history intact. Before integrating a branch, run `make check-attribution BASE=master TIP=feature-branch` and inspect the identities. The default range is `origin/master..HEAD`.
 
 | Trigger | Build, Test & Cross-Compile |
 | --- | --- |
-| Push to `master` | Full suite unless the diff from `before` changes only `docs/` or root-level `*.md` files (falls back to full suite on zero/missing `before` SHA or force-pushes) |
+| Push to `master` | Full suite unless the diff from `before` changes only `docs/`, root-level `*.md`, or domain `**/AGENTS.md` / `**/CLAUDE.md` files (falls back to full suite on zero/missing `before` SHA or force-pushes) |
 | Push to `master` with `[ci]`, `[test]`, or `[verify]` in the head commit message | Full suite, even for documentation |
 | Manual CI dispatch on any branch | Full suite |
-| Pull request | Full suite unless the diff from the merge base changes only `docs/` or root-level `*.md` files |
+| Pull request | Full suite unless the diff from the merge base changes only `docs/`, root-level `*.md`, or domain `**/AGENTS.md` / `**/CLAUDE.md` files |
 | Release calls `fallback-verify` | Full suite for the release SHA |
 
 Only the three bracketed markers force a build on a docs-only push. They are case-insensitive and apply to the last commit in the push. For example, `docs: prepare v0.3.7 [CI]` verifies the whole snapshot, including earlier daily changes.
@@ -35,7 +35,7 @@ gh run watch RUN_ID --exit-status
 Never push, tag, or publish without explicit user instruction. Replace `vX.Y.Z` with the approved version and choose one path.
 
 - **Manual dispatch (`workflow_dispatch`)** — Run `gh workflow run release.yml -r master -f tag=vX.Y.Z` or select **Run workflow** in GitHub Actions and enter the branch and tag. GitHub targets the selected SHA and creates the tag if needed. The workflow rejects a published version or a tag pointing to another commit.
-- **Tag push** — At the intended commit, run `git tag vX.Y.Z && git push origin vX.Y.Z`. The `v*` push starts the same [Release workflow](../../.github/workflows/release.yml).
+- **Tag push** — At the intended commit, run `git tag vX.Y.Z && git push origin vX.Y.Z`. The `v*` push starts the same [Release workflow](../../../.github/workflows/release.yml).
 
 Append a suffix such as `-rc.1` to publish a prerelease (for example, `v0.3.7-rc.1`). It stays out of `/releases/latest` for the [stable fleet updater](fleet-update.md).
 

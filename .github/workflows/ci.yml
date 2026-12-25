@@ -104,7 +104,7 @@ jobs:
           git diff --name-only --no-renames -z "$diff_range" > "$changed"
           [[ -s "$changed" ]] || exit 0
           while IFS= read -r -d '' path; do
-            [[ "$path" =~ ^(docs/|[^/]+\.md$) ]] || exit 0
+            [[ "$path" =~ ^docs/|^[^/]+\.md$|^.+/(AGENTS|CLAUDE)\.md$ ]] || exit 0
           done < "$changed"
 
           echo "docs_only=true" >> "$GITHUB_OUTPUT"

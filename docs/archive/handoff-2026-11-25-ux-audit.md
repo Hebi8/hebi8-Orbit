@@ -1,6 +1,6 @@
 # [历史归档] 阶段性 UI/UX 审计交接记录（2026-11-25）
 
-> **归档说明**：本文档为 2026-11-25 Phase 1 上线初调（`0b2735f`）后的阶段性 UX 审计交接记录，其提出的 5 项反馈已通过后续减法评审（[ux-subtraction-review.md](./ux-subtraction-review.md)）与 v2 设计定稿（[ux-design-spec-v2.md](../ux/ux-design-spec-v2.md)）完整收口，仅保留作设计教训溯源。
+> **归档说明**：本文档为 2026-11-25 Phase 1 上线初调（`0b2735f`）后的阶段性 UX 审计交接记录，其提出的 5 项反馈已通过后续减法评审（[ux-subtraction-review.md](./ux-subtraction-review.md)）与 v2 设计定稿（[ux-design-spec-v2.md](./ux-design-spec-v2.md)）完整收口，仅保留作设计教训溯源。
 
 ---
 
@@ -43,6 +43,6 @@
 
 本次交接后按「先做信息减法审计 → 对齐使用者视角 → 在 Ryugi 画板定稿后再落代码」的流程推进，依次沉淀出：
 1. [ux-subtraction-review.md](./ux-subtraction-review.md)（V1.1 减法定稿）
-2. [ux-design-spec-v2.md](../ux/ux-design-spec-v2.md)（v2 视觉与审阅分栏定稿）
-3. [peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md)（v3 3 层项目模型与对等网规范）
-4. [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md)（v4 一等子会话视觉减法定稿）
+2. [ux-design-spec-v2.md](./ux-design-spec-v2.md)（v2 视觉与审阅分栏定稿）
+3. [peer-mesh-and-v3-spec.md](../parked/peer-mesh-and-v3-spec.md)（v3 3 层项目模型与暂缓储备的对等网规范）
+4. [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md)（v4 一等子会话视觉减法定稿）

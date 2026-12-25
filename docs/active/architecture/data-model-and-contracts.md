@@ -2,7 +2,7 @@
 
 本章给出 **SQLite Schema（WAL 模式，由 `ncruces/go-sqlite3` 纯 Go 驱动）**、**静态/动态注册表 YAML Schema**，以及 **Client ↔ Hub / Hub ↔ Runner 通信契约**。核心约束：**三类生命周期严格拆表**（统一事件流 / 任务与执行尝试 / 不可变交付与批注审批），并在数据库层通过复合外键、三条部分唯一索引与 `BEGIN IMMEDIATE` 事务物理堵死并发双领取、断线重发重复、陈旧审批误放行。
 
-> 注：本规范为 V1 基础契约；后续演进中新增的动态配对与每机 Agent 管理表见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)，3 层 Project 模型（`Project → Part → Location`）与对等网签名账本设计见 [peer-mesh-and-v3-spec.md](./peer-mesh-and-v3-spec.md)，一等子会话扩展见 [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md)。实际落地表结构以 `internal/store/schema.go` 与 `internal/protocol/enums.go` 为准。
+> 注：本规范为 V1 基础契约；后续演进中新增的动态配对与每机 Agent 管理表见 [onboarding-and-machine-setup.md](./onboarding-and-machine-setup.md)，已落地的 3 层 Project 模型（`Project → Part → Location`）与暂缓储备的对等网签名账本设计见 [peer-mesh-and-v3-spec.md](../../parked/peer-mesh-and-v3-spec.md)，一等子会话扩展见 [subsession-ux-v4-spec.md](../ux/subsession-ux-v4-spec.md)。实际落地表结构以 `internal/store/schema.go` 与 `internal/protocol/enums.go` 为准。
 
 ---
 

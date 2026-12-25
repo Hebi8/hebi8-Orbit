@@ -1,9 +1,8 @@
-# 界面信息架构、逐页功能与 PA 控制口协议（hebi8-Orbit）
+# [历史归档] 界面信息架构、逐页功能与 PA 控制口协议（hebi8-Orbit V1）
 
-> **最新 UX 定稿请对照**：
-> - v2 核心视觉与审阅分栏定稿：[ux-design-spec-v2.md](./ux-design-spec-v2.md)
-> - v3 3 层项目设置、双栏输入框与彩色角色图标：[peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯)
-> - v4 全量 UX 与一等子会话最终定稿：[subsession-ux-v4-spec.md](./subsession-ux-v4-spec.md)（最新逐页与组件定稿，凡与早期描述不一致处以 v4 为准）
+> **归档说明**：本文档为早期 V1 页面信息架构、移动端 3-Tab 视图与初始 PA 旁路白名单记录，已被后续 5 项桌面主导航 / 移动端 4-Tab Standalone PWA 栈、v4 一等子会话、A1 视觉语言以及 Wave 3 `Hebi8` 上下文连续性契约取代。现行规范请以 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md)、[ade-a1-visual-and-preview-spec.md](../active/ux/ade-a1-visual-and-preview-spec.md)、[ade-roadmap-and-pipeline-spec.md](../active/ux/ade-roadmap-and-pipeline-spec.md) 与 [context-continuity.md](../active/architecture/context-continuity.md) 为准。
+> - v2 历史归档参考：[ux-design-spec-v2.md](./ux-design-spec-v2.md)
+> - v3 储备方案参考：[peer-mesh-and-v3-spec.md](../parked/peer-mesh-and-v3-spec.md#五逐页-ui--交互修正规范融合全部-17-条-ryugi-批注与-lody-输入框习惯)
 
 本章定义 `hebi8-Orbit` 的**全局页面信息架构、逐页职责与状态驱动交互模型**，以及**全局 PA 旁路控制口协议与安全红线**。
 
@@ -62,7 +61,7 @@ flowchart TB
 | 区域 | 显示内容 | 明确删掉 / 禁止 |
 |---|---|---|
 | 顶部导航 | `总览`、`PA / Hebi8`、`Artifacts`、`＋ 新建线程 (⌘N)` | 不放版本号，不另开与总览重复的独立「收件箱弹窗」，不用数字角标轰炸 |
-| 项目与线程树 | 仅按逻辑项目分组（悬停 `+` 快捷新建、齿轮进项目设置）；展开项目后列主线程，行尾唯一 `StatusMark`（子会话交互见 [subsession-ux-v4-spec.md](./subsession-ux-v4-spec.md) 方案 A） | **严禁按机器分组**；行内不挂字面状态词（「运行中 / 需要注意 / 已结束」）和刺眼彩色胶囊 |
+| 项目与线程树 | 仅按逻辑项目分组（悬停 `+` 快捷新建、齿轮进项目设置）；展开项目后列主线程，行尾唯一 `StatusMark`（子会话交互见 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md) 方案 A） | **严禁按机器分组**；行内不挂字面状态词（「运行中 / 需要注意 / 已结束」）和刺眼彩色胶囊 |
 | 底部状态栏 | 工作区状态与实时延迟，点击弹出节点与在线详情 + 设置入口 | 不常驻暴露内部 `event #seq` 水位与调试控件 |
 
 ---
@@ -80,7 +79,7 @@ flowchart TB
 
 **定位**：用户与 Personal Agent 的长期深度对话与跨项目态势统筹空间（旁路读统一事件日志，天然不失忆）。
 
-- **主视觉布局**（v4 最新定稿见 [subsession-ux-v4-spec.md](./subsession-ux-v4-spec.md#六hebi8--pa-最终规范)）：
+- **主视觉布局**（v4 最新定稿见 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md#六hebi8--pa-最终规范)）：
   - 顶部极简栏：右上仅留单一树形图标用于开关纵向 Git-Tree 上下文节点树（`HEAD` 置顶，合并节点默认折叠）；「快速汇总」置于底部输入框正上方作为按需建议提示条；
   - 中间主区：完整对话流，围绕用户具体提问做上下文相关性提炼，以独立的跨目录会话跳转提示卡片关联各目录会话（PA 暂不挂子会话）；支持 Hebi8 Fold-Rollover 折叠长历史。
 - **与 `⌘K` 的分工**：在具体写代码或看 Session 时按 `⌘K` 随口问一句 / 秒跳线程；要翻历史对话或做跨项目统筹时进 PA 专属页或总览页顶部直问。
@@ -90,7 +89,7 @@ flowchart TB
 **定位**：消灭「先找去哪开聊」的启动阻力。固定 3 Tab（`任务` / `问 PA` / `对话`）切换保证 `0px` 位移：
 - 选 **「问 PA」**：隐藏全部 Git / Worktree / 机器目录控件，发完直接进入 PA 专属页；
 - 选 **「自由对话」**：自动在系统虚拟项目 `_scratch` 的隔离目录启动纯净会话，隐藏 Diff / Branch / Worktree 控件；后续可一键「转为项目线程」；
-- 选 **「项目任务」**：默认带入该项目的默认机器与目录位置、Agent 与模型配置，采用 v3 紧凑双栏输入框（上沿上下文条 + 下沿纯图标发送栏，见 [peer-mesh-and-v3-spec.md](../architecture/peer-mesh-and-v3-spec.md#51-输入框与新建线程页极简-2-栏共识根治挤压与大块占屏)）。
+- 选 **「项目任务」**：默认带入该项目的默认机器与目录位置、Agent 与模型配置，采用 v3 紧凑双栏输入框（上沿上下文条 + 下沿纯图标发送栏，见 [peer-mesh-and-v3-spec.md](../parked/peer-mesh-and-v3-spec.md#51-输入框与新建线程页极简-2-栏共识根治挤压与大块占屏)）。
 
 ### 2.4 项目主页（Project Overview）
 
@@ -111,7 +110,7 @@ flowchart TB
 2. **展开态 — 共享队列消息板**：
    - 展示有序 `#seq` 队列流（发言人、`@mention` 唤醒对象、消费回执）与成员游标；支持直接 `@worker` 往队列板投递消息。
 3. **v4 一等子会话无遮罩分屏抽屉**：
-   - 查看或接管一等子会话时，在右侧拉出可拖拽无遮罩分屏抽屉（`340–680px`），与主会话并排工作且复用严格等高同构的 `Composer`（详见 [subsession-ux-v4-spec.md](./subsession-ux-v4-spec.md)）。
+   - 查看或接管一等子会话时，在右侧拉出可拖拽无遮罩分屏抽屉（`340–680px`），与主会话并排工作且复用严格等高同构的 `Composer`（详见 [subsession-ux-v4-spec.md](../active/ux/subsession-ux-v4-spec.md)）。
 
 #### B. 状态驱动的动作显隐矩阵（消除无效按钮）
 
@@ -183,10 +182,10 @@ flowchart TB
 
 ## 5. 数据模型增量说明
 
-为支撑上述能力，在 [data-model-and-contracts.md](../architecture/data-model-and-contracts.md) 基础模型上已叠加以下扩展：
+为支撑上述能力，在 [data-model-and-contracts.md](../active/architecture/data-model-and-contracts.md) 基础模型上已叠加以下扩展：
 1. **自由对话（无项目线程）与 PA 虚拟项目**：引入内置系统虚拟项目 `_scratch` 与 `_pa`，保持复合外键完整且支持一键绑定迁移至正式逻辑项目；
 2. **PA 多条历史对话与 Hebi8 Fold-Rollover**：维护 `pa_threads` 与 Hebi8 折叠节点表（`internal/store/pa.go`、`internal/store/hebi8.go`）；
 3. **上下文参考挂载（`Sources`）**：`task_sources` 承载文件、链接与记忆引用；
 4. **统一共享队列消息板视图**：单机原生 Swarm 与跨机协作统一投影为 `GET /api/tasks/:taskId/board` 与 `POST /api/tasks/:taskId/board/messages`。
 
-> 历史降噪重审背景见 [ux-subtraction-review.md](../archive/ux-subtraction-review.md) 与 [handoff-2026-11-25-ux-audit.md](../archive/handoff-2026-11-25-ux-audit.md)。
+> 历史降噪重审背景见 [ux-subtraction-review.md](./ux-subtraction-review.md) 与 [handoff-2026-11-25-ux-audit.md](./handoff-2026-11-25-ux-audit.md)。
