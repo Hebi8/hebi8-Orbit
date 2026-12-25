@@ -655,9 +655,22 @@ func (s *Server) buildAttemptDispatchFrame(
 	return frame, err
 }
 
+func buildTurnPresenceDirective(projectID string, isHumanTurn bool) string {
+	if projectID == protocol.PAProjectID {
+		if isHumanTurn {
+			return `<turn_presence mode="hebi8_human">Respond via bus_say(to="user", body=...) and mark the conclusion with end=true without repeating ordinary final prose.</turn_presence>`
+		}
+		return `<turn_presence mode="hebi8_patrol">Background wakeup with no human present. Stay silent (zero bus_say(to="user") calls and no user-facing prose) unless there is actionable progress the user needs to know; if speaking, use bus_say(to="user", ..., end=true).</turn_presence>`
+	}
+	if isHumanTurn {
+		return `<turn_presence mode="human_present">The user is actively present in this turn. Sync at key checkpoints with brief, natural bus_say(to="user", body=...) updates. Close with bus_say(to="user", ..., end=true) and no redundant Response if Say is complete; emit a formal final Response after a non-end Say lead-in only when structured long-form content adds clarity.</turn_presence>`
+	}
+	return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete standard Response at turn end; if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user") updates.</turn_presence>`
+}
+
 // Budget the entire opening, including existing decorations, without trimming user text or XML.
 func (s *Server) buildSessionRecoveryPrompt(
-	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, reason string, rec store.SessionRecovery,
+	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, turnPresence, reason string, rec store.SessionRecovery,
 ) (string, error) {
 	open := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"%s\" view=\"working_view_v1\">\n", att.TaskID, reason)
 	closeTag := "\n</session_recovery_opening>\n\n"
@@ -671,6 +684,10 @@ func (s *Server) buildSessionRecoveryPrompt(
 	prefixUnits := EstimateContextUnits(strings.TrimSuffix(decorated, raw))
 	if budget-prefixUnits < 600 {
 		decorated = raw
+		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(decorated), "<turn_presence") {
+			decorated = turnPresence + "\n\n" + decorated
+			budget -= EstimateContextUnits(turnPresence)
+		}
 	} else {
 		budget -= prefixUnits
 	}
@@ -833,6 +850,15 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		reuseWorktree = true
 	}
 
+	isHumanTurn := isHumanPresentAttempt(att, parentTaskID)
+	turnPresence := ""
+	if !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
+		turnPresence = buildTurnPresenceDirective(att.ProjectID, isHumanTurn)
+		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(prompt), "<turn_presence") {
+			prompt = turnPresence + "\n\n" + prompt
+		}
+	}
+
 	baseDecoratedPrompt := prompt
 	canSync := !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !hasHebi8Opening &&
 		!strings.HasPrefix(strings.TrimSpace(prompt), "/") && !forceNewProviderSession &&
@@ -865,7 +891,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	liveFallback := strings.Contains(rolloverFallbackHeader, `view="working_view_v1"`) && !att.TriggerKind.IsInternalRollover()
 	if canSync && att.AttemptNo > 1 && provSID != "" {
 		// The Runner uses this alternate prompt only when resuming the provider fails.
-		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, "resume_fallback", store.SessionRecovery{})
+		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, "resume_fallback", store.SessionRecovery{})
 	} else if liveFallback || (canSync && att.AttemptNo > 1 && provSID == "" && !hasHandover) {
 		// A preparing failure can consume the held input without opening ACP. Rebuild
 		// the view directly on the next prompt, replacing any standalone decision delta.
@@ -876,7 +902,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		decisions, latestSeq := loadPostResetDecisions()
 		hasHistory := rec.HasPriorTurn || rec.Card != nil || len(rec.Spine) > 0 || len(decisions.History) > 0
 		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && hasHistory {
-			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, "uninitialized_session_recovery", rec)
+			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, "uninitialized_session_recovery", rec)
 			if err != nil {
 				return protocol.AttemptDispatchFrame{}, 0, nil, 0, err
 			}
@@ -1013,7 +1039,6 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 
-	isHumanTurn := isHumanPresentAttempt(att, parentTaskID)
 	sysPromptAppend := buildOrbitSystemPromptAppend(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, isHumanTurn)
 	if !att.TriggerKind.IsInternalRollover() {
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {

@@ -175,7 +175,7 @@ func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
 
 		select {
 		case p2 := <-prompt2Seen:
-			if p2 != "Add dark mode toggle next" {
+			if !strings.HasSuffix(p2, "Add dark mode toggle next") {
 				t.Fatalf("unexpected auto-dispatched followup prompt: %q", p2)
 			}
 		case <-time.After(3 * time.Second):

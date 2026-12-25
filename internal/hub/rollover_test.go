@@ -1326,12 +1326,21 @@ func TestUninitializedSessionRecoveryRespectsResetFloor(t *testing.T) {
 	failBeforePrompt(sealed)
 
 	reset := follow("New topic", protocol.FollowupModeForkNewSession)
-	if !reset.ForceNewProviderSession || reset.ReuseWorktree || reset.ExpectedSessionCWD != "" || reset.Prompt != "New topic" {
+	if !reset.ForceNewProviderSession || reset.ReuseWorktree || reset.ExpectedSessionCWD != "" ||
+		strings.Contains(reset.Prompt, "<session_recovery_opening") ||
+		strings.Contains(reset.Prompt, "<session_rollover_fallback") ||
+		strings.Contains(reset.Prompt, "Pre-reset") ||
+		!strings.HasSuffix(reset.Prompt, "New topic") {
 		t.Fatalf("reset inherited the previous session: %+v", reset)
 	}
 	failBeforePrompt(reset)
 	clean := follow("First actual post-reset turn", protocol.FollowupModeQueue)
-	if clean.WBSessionID != reset.WBSessionID || clean.Prompt != "First actual post-reset turn" || clean.FallbackFreshPrompt != "" {
+	if clean.WBSessionID != reset.WBSessionID ||
+		strings.Contains(clean.Prompt, "<session_recovery_opening") ||
+		strings.Contains(clean.Prompt, "<session_rollover_fallback") ||
+		strings.Contains(clean.Prompt, "Pre-reset") ||
+		!strings.HasSuffix(clean.Prompt, "First actual post-reset turn") ||
+		clean.FallbackFreshPrompt != "" {
 		t.Fatalf("preparing-only history triggered an opening across reset: %q", clean.Prompt)
 	}
 	sendOutboxTurnResult(t, ctx, conn, clean, "", clean.WorktreePath, "New outcome", 0, 0, protocol.AttemptSucceeded)

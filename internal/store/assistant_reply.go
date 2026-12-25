@@ -112,13 +112,27 @@ func (p *replyProjection) answer() assistantReply {
 
 func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (assistantReply, error) {
 	// Preserve boundaries without loading tool arguments or thought text.
+	// Match listInTurnInputsTx so only genuine human mid-turn inputs reset the reply epoch
+	// (cross-session source="bus" injections flush segments without discarding finalSay).
 	rows, err := tx.QueryContext(ctx, `
-  SELECT event_id, kind, CASE WHEN kind='acp.message_batch' THEN payload_json ELSE '' END
-  FROM events WHERE attempt_id=? AND (
-    kind IN ('acp.message_batch','acp.thought_batch','acp.tool_call','acp.compact_done','attempt.input_injected') OR
-    (kind='queue.updated' AND json_extract(payload_json,'$.consumedInTurn')=1)
-  ) AND COALESCE(json_extract(payload_json,'$.late_arrival'),0)=0
-  ORDER BY seq
+  SELECT e.event_id,
+         CASE WHEN e.kind='acp.message_batch' THEN e.payload_json ELSE '' END,
+         CASE WHEN (
+           e.kind='attempt.input_injected'
+           OR (e.kind='queue.updated' AND e.actor_id='bus_read' AND json_extract(e.payload_json,'$.consumedInTurn')=1)
+         ) AND EXISTS (
+           SELECT 1 FROM task_pending_inputs i
+           WHERE i.input_id=json_extract(e.payload_json,'$.inputId')
+             AND i.task_id=e.task_id
+             AND i.dispatched_attempt_id=e.attempt_id
+             AND i.source='human'
+             AND i.state='dispatched'
+         ) THEN 1 ELSE 0 END AS is_human_input
+  FROM events e WHERE e.attempt_id=? AND (
+    e.kind IN ('acp.message_batch','acp.thought_batch','acp.tool_call','acp.compact_done','attempt.input_injected') OR
+    (e.kind='queue.updated' AND json_extract(e.payload_json,'$.consumedInTurn')=1)
+  ) AND COALESCE(json_extract(e.payload_json,'$.late_arrival'),0)=0
+  ORDER BY e.seq
  `, attemptID)
 	if err != nil {
 		return assistantReply{}, err
@@ -126,11 +140,12 @@ func selectAttemptReplyTx(ctx context.Context, tx *sql.Tx, attemptID string) (as
 	defer rows.Close()
 	var p replyProjection
 	for rows.Next() {
-		var id, kind, raw string
-		if err := rows.Scan(&id, &kind, &raw); err != nil {
+		var id, raw string
+		var isHumanInput int
+		if err := rows.Scan(&id, &raw, &isHumanInput); err != nil {
 			return assistantReply{}, err
 		}
-		if kind == string(protocol.EventAttemptInputInjected) || kind == string(protocol.EventQueueUpdated) {
+		if isHumanInput == 1 {
 			p.resetForHumanInput()
 			continue
 		}

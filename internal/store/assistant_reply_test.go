@@ -113,15 +113,60 @@ func TestHumanMidTurnInputResetsReplyEpochWithFallback(t *testing.T) {
 		}
 	}
 
-	// Pre-input bus_say(end=true), then mid-turn human input -> fallback still returns pre-input say when nothing follows.
+	// Pre-input bus_say(end=true), then a cross-session source="bus" injection followed by a trailing boilerplate
+	// message MUST NOT reset finalSay (matches listInTurnInputsTx which excludes source="bus").
 	insertEv("evt_say_before", protocol.EventACPMessageBatch, map[string]any{
 		"source": "bus_say",
 		"phase":  string(protocol.PhaseFinalAnswer),
 		"text":   "First conclusion before interjection",
 	})
-	insertEv("evt_input_1", protocol.EventAttemptInputInjected, map[string]any{"inputId": "inp_1", "body": "Also include benchmarks"})
+	if _, err := st.RecordInTurnBusInjections(ctx, res.Task.TaskID, attID, "agy_hook", []InTurnBusInjectionRecord{
+		{MsgID: "msg_cross_bus_1", AckMode: "ack"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insertEv("evt_epilogue_after_bus", protocol.EventACPMessageBatch, map[string]any{
+		"text": "Internal boilerplate after cross-session bus notice.",
+	})
 
 	var got assistantReply
+	var inTurn []protocol.InTurnInput
+	if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var sErr error
+		got, sErr = selectAttemptReplyTx(ctx, tx, attID)
+		if sErr != nil {
+			return sErr
+		}
+		inTurn, sErr = listInTurnInputsTx(ctx, tx, res.Task.TaskID)
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(inTurn) != 0 {
+		t.Fatalf("expected cross-session source=bus injection to stay out of inTurnInputs, got %+v", inTurn)
+	}
+	if got.eventID != "evt_say_before" {
+		t.Fatalf("expected cross-session source=bus injection NOT to clear finalSay, got %+v", got)
+	}
+
+	// Now enqueue and consume a REAL human mid-turn input -> fallback still returns pre-input say when nothing follows.
+	humanPI1, _, err := st.EnqueuePendingInput(
+		ctx,
+		res.Task.TaskID,
+		protocol.PendingInputFollowup,
+		protocol.PendingSourceHuman,
+		"Also include benchmarks",
+		map[string]any{"mode": string(protocol.FollowupModeInject)},
+		"owner",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drained, _, _, err := st.DrainInTurnHumanInputs(ctx, res.Task.TaskID, attID, "agy_hook", 0)
+	if err != nil || len(drained) != 1 || drained[0].InputID != humanPI1.InputID {
+		t.Fatalf("expected human input drained in-turn, got drained=%+v err=%v", drained, err)
+	}
+
 	if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
 		var sErr error
 		got, sErr = selectAttemptReplyTx(ctx, tx, attID)
@@ -148,8 +193,40 @@ func TestHumanMidTurnInputResetsReplyEpochWithFallback(t *testing.T) {
 		t.Fatalf("expected post-input prose to beat pre-input finalSay, got %+v", got)
 	}
 
-	// Second consumedInTurn queue event followed by a new bus_say(end=true) selects the newest reply.
-	insertEv("evt_input_2", protocol.EventQueueUpdated, map[string]any{"consumedInTurn": 1, "inputId": "inp_2"})
+	// Second human mid-turn input consumed via bus_read (queue.updated with actor_id='bus_read' & consumedInTurn=1)
+	// followed by a new bus_say(end=true) selects the newest finalSay over trailing epilogue.
+	humanPI2, _, err := st.EnqueuePendingInput(
+		ctx,
+		res.Task.TaskID,
+		protocol.PendingInputFollowup,
+		protocol.PendingSourceHuman,
+		"Wrap up concisely",
+		map[string]any{"mode": string(protocol.FollowupModeInject)},
+		"owner",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE task_pending_inputs SET state='dispatched', dispatched_attempt_id=? WHERE input_id=?`, attID, humanPI2.InputID); err != nil {
+			return err
+		}
+		_, err := insertEventTx(ctx, tx, eventInsert{
+			EventID:    "evt_input_2",
+			StreamID:   "task:" + res.Task.TaskID,
+			ProjectID:  protocol.ScratchProjectID,
+			TaskID:     res.Task.TaskID,
+			AttemptID:  attID,
+			ActorKind:  protocol.ActorHuman,
+			ActorID:    "bus_read",
+			Kind:       protocol.EventQueueUpdated,
+			Visibility: protocol.VisibilityTimeline,
+			Payload:    map[string]any{"consumedInTurn": 1, "inputId": humanPI2.InputID},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	insertEv("evt_say_after_2", protocol.EventACPMessageBatch, map[string]any{
 		"source": "bus_say",
 		"phase":  string(protocol.PhaseFinalAnswer),

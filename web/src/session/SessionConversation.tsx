@@ -100,18 +100,24 @@ function FoldDividerBar({
 }
 
 function SilentPatrolGroup({
+  groupId,
   items,
+  open,
+  onToggle,
   renderTurn,
 }: {
+  groupId: string;
   items: { attempt: AttemptView; index: number }[];
+  open: boolean;
+  onToggle: () => void;
   renderTurn: (attempt: AttemptView, index: number) => ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
   const firstTime = hhmm(items[0].attempt.startedAt);
   const lastTime = hhmm(items[items.length - 1].attempt.startedAt);
   const timeRange = firstTime === lastTime ? firstTime : `${firstTime}–${lastTime}`;
   return (
     <div
+      id={groupId}
       className={`it silent-patrol-group${open ? ' is-open' : ''}`}
       data-silent-patrol-count={items.length}
     >
@@ -119,7 +125,7 @@ function SilentPatrolGroup({
         type="button"
         className="comm-row is-in is-resting silent-patrol-row"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={onToggle}
       >
         <span className="comm-dir-ico wakeup-ico" aria-hidden="true">
           <Clock size={12.5} strokeWidth={1.7} />
@@ -751,21 +757,40 @@ export function SessionConversation({
 
   const isPA = task.projectId === PA_PROJECT_ID;
   const [paRawCacheRev, setPaRawCacheRev] = useState(0);
+  const [expandedPatrolKeys, setExpandedPatrolKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingJumpAttemptId, setPendingJumpAttemptId] = useState<string | null>(null);
   const attemptIdsForPA = useMemo(() => new Set(tl.attempts.map((a) => a.attemptId)), [tl.attempts]);
+
+  useEffect(() => {
+    setExpandedPatrolKeys((prev) => (prev.size === 0 ? prev : new Set()));
+    setPendingJumpAttemptId(null);
+  }, [taskId]);
+
   useEffect(() => {
     if (!isPA || tl.attempts.length === 0) return;
-    return qc.getQueryCache().subscribe((ev) => {
+    const sync = getAttemptRawSyncController(qc);
+    const bump = () => setPaRawCacheRev((n) => n + 1);
+    const unsubSync = sync.subscribe((aid) => {
+      if (!aid || attemptIdsForPA.has(aid)) {
+        bump();
+      }
+    });
+    const unsubCache = qc.getQueryCache().subscribe((ev) => {
       const key = ev.query?.queryKey;
       if (!Array.isArray(key) || key[0] !== 'attempt-raw') return;
       const aid = typeof key[1] === 'string' ? key[1] : '';
       if (!aid || !attemptIdsForPA.has(aid)) return;
       if (ev.type === 'updated' || ev.type === 'removed') {
-        setPaRawCacheRev((n) => n + 1);
+        bump();
       }
     });
+    return () => {
+      unsubSync();
+      unsubCache();
+    };
   }, [isPA, qc, attemptIdsForPA, tl.attempts.length]);
 
-  const timelineEntries = useMemo(() => {
+  const { timelineEntries, patrolGroupByAttemptId } = useMemo(() => {
     type ReceiptItem = {
       key: string;
       createdAt: number;
@@ -791,10 +816,31 @@ export function SessionConversation({
           afterDividers: FoldDividerInfo[];
         };
 
+    const sync = getAttemptRawSyncController(qc);
+    const isAttemptRawComplete = (aid: string): boolean => {
+      // Never allow collapsing while a fetch is still committing its merged result or failed,
+      // nor before terminal raw pagination is provably settled.
+      const qState = qc.getQueryState(['attempt-raw', aid]);
+      if (qState?.fetchStatus === 'fetching' || qState?.status === 'error') {
+        return false;
+      }
+      if (sync.hasState(aid)) {
+        return sync.isSettled(aid);
+      }
+      if (tl.attemptRawComplete && aid in tl.attemptRawComplete) {
+        return tl.attemptRawComplete[aid] === true;
+      }
+      return false;
+    };
+
     const entries: Entry[] = [];
+    const groupByAttempt = new Map<string, string>();
     let currentPatrol: Extract<Entry, { kind: 'silentPatrol' }> | null = null;
     const flushPatrol = () => {
       if (currentPatrol) {
+        for (const item of currentPatrol.items) {
+          groupByAttempt.set(item.attempt.attemptId, currentPatrol.key);
+        }
         entries.push(currentPatrol);
         currentPatrol = null;
       }
@@ -809,7 +855,8 @@ export function SessionConversation({
       const cachedRaw = isPA
         ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
         : undefined;
-      const isSilent = isPA && isSilentPAPatrolTurn(a, tl, cachedRaw);
+      const rawComplete = isPA ? isAttemptRawComplete(a.attemptId) : false;
+      const isSilent = isPA && isSilentPAPatrolTurn(a, tl, cachedRaw, rawComplete);
 
       if (isSilent) {
         if (hasBeforeBarrier) {
@@ -846,7 +893,7 @@ export function SessionConversation({
       });
     }
     flushPatrol();
-    return entries;
+    return { timelineEntries: entries, patrolGroupByAttemptId: groupByAttempt };
   }, [
     isPA,
     paRawCacheRev,
@@ -856,6 +903,63 @@ export function SessionConversation({
     rolloverBeforeAttemptId,
     foldDividersByAttemptId,
   ]);
+
+  const collapsedPatrolGroupByAttemptId = useMemo(() => {
+    if (patrolGroupByAttemptId.size === 0 || expandedPatrolKeys.size === 0) {
+      return patrolGroupByAttemptId;
+    }
+    const next = new Map<string, string>();
+    for (const [aid, groupKey] of patrolGroupByAttemptId) {
+      if (!expandedPatrolKeys.has(groupKey)) {
+        next.set(aid, groupKey);
+      }
+    }
+    return next;
+  }, [patrolGroupByAttemptId, expandedPatrolKeys]);
+
+  const togglePatrolGroup = useCallback((groupKey: string) => {
+    setExpandedPatrolKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }, []);
+
+  const handleMinimapJump = useCallback(
+    (attemptId: string) => {
+      const turnEl = document.getElementById(`turn-${attemptId}`);
+      if (turnEl) {
+        turnEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      const groupKey = patrolGroupByAttemptId.get(attemptId);
+      if (groupKey) {
+        setExpandedPatrolKeys((prev) => {
+          if (prev.has(groupKey)) return prev;
+          const next = new Set(prev);
+          next.add(groupKey);
+          return next;
+        });
+        setPendingJumpAttemptId(attemptId);
+      }
+    },
+    [patrolGroupByAttemptId],
+  );
+
+  useEffect(() => {
+    if (!pendingJumpAttemptId) return;
+    const target =
+      document.getElementById(`turn-${pendingJumpAttemptId}`) ??
+      (() => {
+        const groupKey = patrolGroupByAttemptId.get(pendingJumpAttemptId);
+        return groupKey ? document.getElementById(groupKey) : null;
+      })();
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setPendingJumpAttemptId(null);
+    }
+  }, [pendingJumpAttemptId, expandedPatrolKeys, patrolGroupByAttemptId]);
 
   const renderTurn = (a: AttemptView, i: number) => (
     <Turn
@@ -911,7 +1015,14 @@ export function SessionConversation({
           </div>
         ) : (
           <>
-            {!compact && !inDrawer && tl.attempts.length > 0 && <Minimap tl={tl} stageRef={stageRef} />}
+            {!compact && !inDrawer && tl.attempts.length > 0 && (
+              <Minimap
+                tl={tl}
+                stageRef={stageRef}
+                patrolGroupByAttemptId={collapsedPatrolGroupByAttemptId}
+                onJumpToAttempt={handleMinimapJump}
+              />
+            )}
             <div className="tl" ref={tlRef}>
               {!task.parentTaskId && task.projectId !== PA_PROJECT_ID && !compact && !inDrawer && (
                 <GoalTrailPanel taskId={taskId} rolloverRuns={tl.rolloverRuns} displayOnly={displayOnly || !!task.archivedAt} />
@@ -965,7 +1076,13 @@ export function SessionConversation({
                     <RolloverDivider key={item.runId} item={item} />
                   ))}
                   {entry.kind === 'silentPatrol' ? (
-                    <SilentPatrolGroup items={entry.items} renderTurn={renderTurn} />
+                    <SilentPatrolGroup
+                      groupId={entry.key}
+                      items={entry.items}
+                      open={expandedPatrolKeys.has(entry.key)}
+                      onToggle={() => togglePatrolGroup(entry.key)}
+                      renderTurn={renderTurn}
+                    />
                   ) : (
                     renderTurn(entry.attempt, entry.index)
                   )}

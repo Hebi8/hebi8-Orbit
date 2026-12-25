@@ -2,9 +2,10 @@
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { QueryClient } from '@tanstack/react-query';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { seedTimelineAttemptRaw } from '../src/hooks/queries';
+import { api } from '../src/lib/api';
 import { SessionConversation } from '../src/session/SessionConversation';
-import { Turn } from '../src/session/Turn';
 import { createPreviewApi } from '../src/preview/api';
 import { mountWithQuery } from './support/queryView.mjs';
 
@@ -233,28 +234,173 @@ it('renders Hebi8 as pure Say flow, folds consecutive silent background patrols,
     expect(view.container.querySelector('#turn-hebi8-a2')).toBeNull();
     expect(view.container.querySelector('#turn-hebi8-a3')).toBeNull();
 
-    // Non-silent feed_alert wakeup (hebi8-a4) stays visible as WakeupRail + Say + cross-dir jump card (no .u bubble).
+    // Non-silent feed_alert wakeup (hebi8-a4) strips real "Subscribed feed alerts:" boilerplate and stays visible.
     const alertTurn = view.container.querySelector('#turn-hebi8-a4');
     expect(alertTurn).toBeTruthy();
     expect(alertTurn?.querySelector('.it.u')).toBeNull();
     expect(alertTurn?.querySelector('details.wakeup-rail .wakeup-lbl')?.textContent).toBe('订阅唤醒');
+    expect(alertTurn?.querySelector('details.wakeup-rail .comm-meta')?.textContent).toContain('[orbit-ci][info] 漫游与分屏回归测试已通过');
+    expect(alertTurn?.querySelector('details.wakeup-rail')?.textContent).not.toContain('Subscribed feed alerts:');
     expect(alertTurn?.querySelectorAll('.say-msg.bus-reply-seg')).toHaveLength(1);
     expect(alertTurn?.querySelectorAll('.h8-cross-card')).toHaveLength(1);
 
-    // Clicking the collapsed patrol group expands both silent turns with WakeupRails and folded internal epilogues.
-    await act(async () => {
-      patrolGroup.querySelector('button.silent-patrol-row').click();
-    });
+    // Minimap tick for a folded patrol turn expands the patrol group and scrolls directly to the target turn.
+    const scrolledTargets = [];
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function () {
+      scrolledTargets.push(this.id);
+    };
+    try {
+      const ticks = [...view.container.querySelectorAll('.minimap .tick')];
+      expect(ticks).toHaveLength(4);
+      await act(async () => {
+        ticks[1].click();
+      });
+      expect(view.container.querySelector('#turn-hebi8-a2')).toBeTruthy();
+      expect(view.container.querySelector('#turn-hebi8-a3')).toBeTruthy();
+      expect(scrolledTargets).toContain('turn-hebi8-a2');
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+
     const p1 = view.container.querySelector('#turn-hebi8-a2');
-    const p2 = view.container.querySelector('#turn-hebi8-a3');
-    expect(p1).toBeTruthy();
-    expect(p2).toBeTruthy();
     expect(p1?.querySelector('details.wakeup-rail .wakeup-lbl')?.textContent).toBe('定时唤醒');
     expect(p1?.querySelectorAll('.it.u')).toHaveLength(0);
     // Internal epilogue prose is folded inside collapsed process disclosure, NOT exposed as user-facing speech.
     expect(p1?.querySelectorAll('.say-msg')).toHaveLength(0);
     expect(p1?.textContent).not.toContain('CI 仍在运行，无新动态');
   } finally {
+    view.unmount();
+  }
+});
+
+it('does not fold Hebi8 wakeup turns while raw pagination is incomplete and preserves Say arriving on page 2', async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const page1 = Array.from({ length: 500 }, (_, i) => ({
+    seq: i + 1,
+    eventId: `ev_p1_${i + 1}`,
+    streamId: 'att_long_say',
+    projectId: '_pa',
+    taskId: 'pa_long',
+    attemptId: 'att_long_say',
+    actorKind: 'agent',
+    actorId: 'agy',
+    kind: 'acp.thought_batch',
+    visibility: 'raw_acp',
+    payload: { text: `step ${i + 1}` },
+    createdAt: 1_700_000_000_000 + i,
+  }));
+  const tl = makeBaseTl({
+    task: { taskId: 'pa_long', projectId: '_pa', title: 'Hebi8' },
+    attempts: [
+      {
+        attemptId: 'att_long_say',
+        taskId: 'pa_long',
+        projectId: '_pa',
+        attemptNo: 1,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'system',
+        busWakeReason: 'timer',
+        promptText: '[Bus Wakeup · timer]\nLong check',
+        state: 'succeeded',
+        startedAt: 1_700_000_000_000,
+        finishedAt: 1_700_000_050_000,
+      },
+      {
+        attemptId: 'att_long_silent',
+        taskId: 'pa_long',
+        projectId: '_pa',
+        attemptNo: 2,
+        machineId: 'mac-node',
+        adapter: 'agy',
+        triggerKind: 'followup',
+        initiatorActorKind: 'system',
+        busWakeReason: 'timer',
+        promptText: '[Bus Wakeup · timer]\nSecond long silent check',
+        state: 'succeeded',
+        startedAt: 1_700_000_100_000,
+        finishedAt: 1_700_000_150_000,
+      },
+    ],
+    recentAttemptRaw: {
+      att_long_say: page1,
+      att_long_silent: page1.map((e, i) => ({ ...e, eventId: `ev_s1_${i + 1}`, streamId: 'att_long_silent', attemptId: 'att_long_silent' })),
+    },
+    attemptRawComplete: {
+      att_long_say: false,
+      att_long_silent: false,
+    },
+  });
+  seedTimelineAttemptRaw(qc, tl);
+
+  let resolvePage2Say;
+  let resolvePage2Silent;
+  const rawSpy = vi.spyOn(api, 'getAttemptRaw').mockImplementation((aid, afterSeq) => {
+    if (aid === 'att_long_say' && afterSeq === 500) {
+      return new Promise((resolve) => {
+        resolvePage2Say = resolve;
+      });
+    }
+    if (aid === 'att_long_silent' && afterSeq === 500) {
+      return new Promise((resolve) => {
+        resolvePage2Silent = resolve;
+      });
+    }
+    return Promise.resolve({ events: [] });
+  });
+
+  const view = mountWithQuery(
+    createElement(SessionConversation, { taskId: 'pa_long', tl, displayOnly: false }),
+    qc,
+  );
+  try {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // While page 2 is still pending (attemptRawComplete=false), NEITHER turn may collapse, and both keep active raw observers.
+    expect(view.container.querySelector('.silent-patrol-group')).toBeNull();
+    expect(view.container.querySelector('#turn-att_long_say')).toBeTruthy();
+    expect(view.container.querySelector('#turn-att_long_silent')).toBeTruthy();
+    expect(qc.getQueryCache().find({ queryKey: ['attempt-raw', 'att_long_say'] })?.getObserversCount()).toBeGreaterThan(0);
+    expect(rawSpy).toHaveBeenCalledWith('att_long_say', 500, 500);
+    expect(rawSpy).toHaveBeenCalledWith('att_long_silent', 500, 500);
+
+    // Page 2 delivers a bus_say on att_long_say, and EOF with zero bus_say on att_long_silent.
+    await act(async () => {
+      resolvePage2Say({
+        events: [
+          {
+            seq: 501,
+            eventId: 'ev_late_say_501',
+            streamId: 'att_long_say',
+            projectId: '_pa',
+            taskId: 'pa_long',
+            attemptId: 'att_long_say',
+            actorKind: 'agent',
+            actorId: 'agy',
+            kind: 'acp.message_batch',
+            visibility: 'raw_acp',
+            payload: { source: 'bus_say', phase: 'final_answer', text: 'Page-2 Say alert delivered.' },
+            createdAt: 1_700_000_049_000,
+          },
+        ],
+      });
+      resolvePage2Silent({ events: [] });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // att_long_say stays visible with its page-2 Say; att_long_silent now safely collapses into a 1-turn patrol group!
+    expect(view.container.querySelector('#turn-att_long_say')?.textContent).toContain('Page-2 Say alert delivered.');
+    const patrol = view.container.querySelector('.silent-patrol-group');
+    expect(patrol).toBeTruthy();
+    expect(patrol?.getAttribute('data-silent-patrol-count')).toBe('1');
+    expect(view.container.querySelector('#turn-att_long_silent')).toBeNull();
+  } finally {
+    rawSpy.mockRestore();
     view.unmount();
   }
 });

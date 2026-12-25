@@ -1,6 +1,6 @@
-import type { AttemptView, EventRecord, TaskTimelineResponse } from '../generated/protocol';
-import { isApprovalTerminal } from './approvalCache';
-import { PA_PROJECT_ID, isAttemptLive } from './format';
+import type { AttemptView, EventRecord, TaskTimelineResponse } from '../generated/protocol.ts';
+import { isApprovalTerminal } from './approvalCache.ts';
+import { PA_PROJECT_ID, isAttemptLive } from './format.ts';
 
 /** Parses a leading `[Bus Wakeup · <reason>]` or `[Bus Spawn · <reason>]` header if present. */
 export function parseBusWakePrompt(raw?: string): { reason: string; matched: boolean } {
@@ -65,7 +65,7 @@ export function cleanWakeupPrompt(raw?: string): { summary: string; bodyMd: stri
       strippedHeader = true;
       continue;
     }
-    if (/^(?:Direct messages|Subscribed feeds|Feed items|Wakeup summary):$/i.test(trimmed)) {
+    if (/^(?:Direct messages|Subscribed feed alerts|Subscribed feeds|Feed items|Wakeup summary):$/i.test(trimmed)) {
       continue;
     }
     cleanedLines.push(line.replace(/\s*\(msg_id=[^)]+\)/gi, ''));
@@ -110,20 +110,24 @@ export function hasBusSayEvent(events: readonly EventRecord[] | undefined, attem
 
 /**
  * Reports whether a completed Hebi8 (_pa) attempt is a silent background patrol eligible
- * for consecutive quiet folding: non-human wakeup, known raw stream with zero `bus_say`,
+ * for consecutive quiet folding: non-human wakeup, fully loaded raw stream with zero `bus_say`,
  * no mid-turn human inputs, and no pending approvals, elicitations, or deliveries.
  */
 export function isSilentPAPatrolTurn(
   attempt: AttemptView,
   tl: TaskTimelineResponse,
   cachedRaw: readonly EventRecord[] | undefined,
+  rawComplete?: boolean,
 ): boolean {
   if (tl.task.projectId !== PA_PROJECT_ID) return false;
   if (attempt.state !== 'succeeded' || isAttemptLive(attempt.state)) return false;
   if (!isNonHumanWakeupAttempt(attempt)) return false;
 
-  const rawKnown = cachedRaw !== undefined || tl.attemptRawComplete?.[attempt.attemptId] === true;
-  if (!rawKnown) return false;
+  const isComplete =
+    rawComplete !== undefined
+      ? rawComplete
+      : tl.attemptRawComplete?.[attempt.attemptId] === true;
+  if (!isComplete) return false;
 
   if (hasBusSayEvent(cachedRaw, attempt.attemptId) || hasBusSayEvent(tl.events, attempt.attemptId)) {
     return false;

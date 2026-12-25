@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { EventRecord } from '../src/generated/protocol.ts';
 import { buildSegments, groupReadSteps, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply } from '../src/lib/segments.ts';
+import { cleanWakeupPrompt } from '../src/lib/wakeup.ts';
 import { latestThoughtParagraph, thoughtExcerpt, thoughtParagraphs, validThoughtParagraph } from '../src/lib/thoughtPreview.ts';
 
 function ev(seq: number, kind: string, payload: Record<string, unknown> = {}): EventRecord {
@@ -213,4 +214,18 @@ test('Hebi8 projection keeps Say-only flow, folds silent wakeup epilogues, and r
   const rFallback = selectTurnReply(humanFallback, false);
   const vFallback = projectTurnMessages(humanFallback, rFallback, false, { isPA: true, isNonHumanWakeup: false });
   assert.deepEqual(vFallback.map((s) => s.kind), ['msg']);
+});
+
+test('cleanWakeupPrompt strips real Hub Subscribed feed alerts header and Direct messages boilerplate', () => {
+  const feed = cleanWakeupPrompt(
+    '[Bus Wakeup · feed_alert]\n\nSubscribed feed alerts:\n- [orbit-ci][high] deploy-red on main — Check pipeline logs (https://ci.example/1)',
+  );
+  assert.equal(feed.summary, '[orbit-ci][high] deploy-red on main — Check pipeline logs (https://ci.example/1)');
+  assert.equal(feed.bodyMd.includes('Subscribed feed alerts:'), false);
+
+  const dm = cleanWakeupPrompt(
+    '[Bus Wakeup · direct_message] [URGENT]\n\nDirect messages:\n- from task:tsk_peer [urgent] (msg_id=msg_42): Review migration script',
+  );
+  assert.equal(dm.summary, 'Review migration script');
+  assert.equal(dm.bodyMd.includes('msg_id='), false);
 });

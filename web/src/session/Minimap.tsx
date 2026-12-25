@@ -2,7 +2,17 @@ import { useEffect, useState, type RefObject } from 'react';
 import type { TaskTimelineResponse } from '../generated/protocol';
 
 /** Thin left-edge rail: one tick per turn, tinted for approvals / failures; click to jump. */
-export function Minimap({ tl, stageRef }: { tl: TaskTimelineResponse; stageRef: RefObject<HTMLDivElement | null> }) {
+export function Minimap({
+  tl,
+  stageRef,
+  patrolGroupByAttemptId,
+  onJumpToAttempt,
+}: {
+  tl: TaskTimelineResponse;
+  stageRef: RefObject<HTMLDivElement | null>;
+  patrolGroupByAttemptId?: ReadonlyMap<string, string>;
+  onJumpToAttempt?: (attemptId: string) => void;
+}) {
   const attempts = tl.attempts;
   const [cur, setCur] = useState<string>('');
 
@@ -16,12 +26,17 @@ export function Minimap({ tl, stageRef }: { tl: TaskTimelineResponse; stageRef: 
       },
       { root, threshold: 0.15 },
     );
+    const observed = new Set<HTMLElement>();
     for (const a of attempts) {
-      const el = document.getElementById(`turn-${a.attemptId}`);
-      if (el) io.observe(el);
+      const groupId = patrolGroupByAttemptId?.get(a.attemptId);
+      const el = document.getElementById(`turn-${a.attemptId}`) ?? (groupId ? document.getElementById(groupId) : null);
+      if (el && !observed.has(el)) {
+        observed.add(el);
+        io.observe(el);
+      }
     }
     return () => io.disconnect();
-  }, [attempts, stageRef]);
+  }, [attempts, stageRef, patrolGroupByAttemptId]);
 
   if (attempts.length < 2) return null;
   const n = attempts.length;
@@ -32,7 +47,9 @@ export function Minimap({ tl, stageRef }: { tl: TaskTimelineResponse; stageRef: 
         const pendingAp = tl.approvals.some((ap) => ap.attemptId === a.attemptId && ap.state === 'pending');
         const warn = a.state === 'needs_verification' || a.state === 'failed' || a.state === 'expired';
         const id = `turn-${a.attemptId}`;
-        const cls = ['tick', cur === id ? 'cur' : '', pendingAp ? 'ap' : warn ? 'warn' : ''].filter(Boolean).join(' ');
+        const groupId = patrolGroupByAttemptId?.get(a.attemptId);
+        const isCurrent = cur === id || (Boolean(groupId) && cur === groupId);
+        const cls = ['tick', isCurrent ? 'cur' : '', pendingAp ? 'ap' : warn ? 'warn' : ''].filter(Boolean).join(' ');
         return (
           <button
             type="button"
@@ -41,7 +58,10 @@ export function Minimap({ tl, stageRef }: { tl: TaskTimelineResponse; stageRef: 
             style={{ top: `${(i / Math.max(1, n - 1)) * 100}%` }}
             title={`第 ${a.attemptNo} 轮`}
             tabIndex={-1}
-            onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            onClick={() => {
+              if (onJumpToAttempt) onJumpToAttempt(a.attemptId);
+              else document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
           />
         );
       })}

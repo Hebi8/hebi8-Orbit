@@ -488,7 +488,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   // Wakeup with Say report and cross-directory jump card
   customTurn(
     pa,
-    '[Bus Wakeup · feed_alert]\n\nSubscribed feeds:\n- [orbit-ci][info] 漫游与分屏回归测试已通过',
+    '[Bus Wakeup · feed_alert]\n\nSubscribed feed alerts:\n- [orbit-ci][info] 漫游与分屏回归测试已通过',
     {
       triggerKind: 'followup',
       initiatorActorKind: 'system',

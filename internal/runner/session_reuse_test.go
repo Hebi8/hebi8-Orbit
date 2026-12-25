@@ -3,8 +3,11 @@ package runner_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -232,4 +235,179 @@ func TestCloseVsDispatchCwdAndConfigCalibration(t *testing.T) {
 			t.Fatalf("expected failed config session marked dead, got %s", st)
 		}
 	})
+}
+
+func TestReusedAndRecoveredSessionDeliversPerAttemptTurnPresenceDirective(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	drv := NewFakeAcpDriver()
+
+	var mu sync.Mutex
+	var prompts []string
+	turn1Entered := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+		mu.Lock()
+		idx := len(prompts)
+		prompts = append(prompts, promptText)
+		mu.Unlock()
+		if idx == 0 {
+			close(turn1Entered)
+			<-releaseTurn1
+		}
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	r := env.startRunner("hub-node", "", "", drv, func(c *runner.Config) {
+		c.ReconnectInitialDelay = 250 * time.Millisecond
+	})
+	mCtx, mCancel := context.WithCancel(context.Background())
+	var mWG sync.WaitGroup
+	env.srv.StartMaintenance(mCtx, &mWG)
+	t.Cleanup(func() {
+		mCancel()
+		mWG.Wait()
+	})
+
+	// 1. Human-initiated initial turn -> creates ACP session and receives human_present directive in Prompt.
+	resp, raw := env.apiReq(http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Goal: "Initial human request",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	att1ID := created.Attempt.AttemptID
+
+	select {
+	case <-turn1Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("human turn 1 never entered Prompt")
+	}
+
+	// 2. While Turn 1 is active, enqueue a system bus timer wakeup on the EXACT SAME task / WBSessionID / CWD.
+	//    When Turn 1 finishes, Hub sets pending_queue_drain=1, drains Turn 2 onto the SAME live in-memory ACP session
+	//    (1 NewSession, 0 ResumeSession), and MUST deliver <turn_presence mode="unattended">!
+	if _, _, err := env.st.EnqueuePendingInputWithActor(
+		context.Background(),
+		taskID,
+		protocol.PendingInputFollowup,
+		protocol.PendingSourceSystem,
+		"[Bus Wakeup · timer]\n\nDirect messages:\n- from timer:ci (msg_id=m1): Check CI status",
+		map[string]any{
+			"mode":            string(protocol.FollowupModeQueue),
+			"busWakeReason":   "timer",
+			"busWakeTicketId": "wt_reuse_1",
+		},
+		protocol.ActorSystem,
+		"bus:timer",
+	); err != nil {
+		t.Fatalf("EnqueuePendingInputWithActor wakeup: %v", err)
+	}
+	close(releaseTurn1)
+
+	eventually(t, 5*time.Second, func() bool {
+		rec, err := env.st.GetAttemptRecord(context.Background(), att1ID)
+		return err == nil && rec.State == protocol.AttemptSucceeded
+	}, "human turn 1 did not succeed")
+
+	var att2ID string
+	eventually(t, 5*time.Second, func() bool {
+		tl, err := env.st.GetTaskTimeline(context.Background(), taskID, 0, false)
+		if err != nil || len(tl.Attempts) < 2 {
+			return false
+		}
+		att2ID = tl.Attempts[1].AttemptID
+		return tl.Attempts[1].State == protocol.AttemptSucceeded
+	}, "unattended wakeup turn 2 did not succeed")
+
+	drv.mu.Lock()
+	newCountAfterReuse := len(drv.newCalls)
+	resumeCountAfterReuse := len(drv.resumeCalls)
+	drv.mu.Unlock()
+	if newCountAfterReuse != 1 || resumeCountAfterReuse != 0 {
+		t.Fatalf("expected live in-memory session reuse (1 new, 0 resume), got new=%d resume=%d", newCountAfterReuse, resumeCountAfterReuse)
+	}
+
+	rec2, err := env.st.GetAttemptRecord(context.Background(), att2ID)
+	if err != nil {
+		t.Fatalf("GetAttemptRecord att2: %v", err)
+	}
+
+	// 3. Close in-memory session -> ResumeSession path delivers <turn_presence mode="human_present"> on Turn 3.
+	if _, err := r.CloseSessionSafely(context.Background(), rec2.WBSessionID); err != nil {
+		t.Fatalf("CloseSessionSafely #1: %v", err)
+	}
+	fResp3, fRaw3 := env.apiReq(http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Human follow-up via resumed session",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if fResp3.StatusCode != http.StatusOK && fResp3.StatusCode != http.StatusCreated && fResp3.StatusCode != http.StatusAccepted {
+		t.Fatalf("followup #3 failed (%d): %s", fResp3.StatusCode, string(fRaw3))
+	}
+	var fBody3 struct {
+		Attempt *protocol.AttemptView `json:"attempt"`
+	}
+	_ = json.Unmarshal(fRaw3, &fBody3)
+	if fBody3.Attempt == nil {
+		t.Fatalf("expected attempt in followup #3 response: %s", string(fRaw3))
+	}
+	eventually(t, 5*time.Second, func() bool {
+		rec, err := env.st.GetAttemptRecord(context.Background(), fBody3.Attempt.AttemptID)
+		return err == nil && rec.State == protocol.AttemptSucceeded
+	}, "resumed human turn 3 did not succeed")
+
+	// 4. Close in-memory session and force ResumeSession failure -> cold recovery uses FallbackFreshPrompt
+	//    and MUST still deliver <turn_presence mode="human_present"> on Turn 4!
+	if _, err := r.CloseSessionSafely(context.Background(), rec2.WBSessionID); err != nil {
+		t.Fatalf("CloseSessionSafely #2: %v", err)
+	}
+	drv.mu.Lock()
+	drv.OnResumeSession = func(ctx context.Context, sid acp.SessionId, cwd string) error {
+		return errors.New("simulated resume unavailable")
+	}
+	drv.OnLoadSession = func(ctx context.Context, sid acp.SessionId, cwd string) error {
+		return errors.New("simulated load unavailable")
+	}
+	drv.mu.Unlock()
+	fResp4, fRaw4 := env.apiReq(http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Human follow-up after cold recovery",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if fResp4.StatusCode != http.StatusOK && fResp4.StatusCode != http.StatusCreated && fResp4.StatusCode != http.StatusAccepted {
+		t.Fatalf("followup #4 failed (%d): %s", fResp4.StatusCode, string(fRaw4))
+	}
+	var fBody4 struct {
+		Attempt *protocol.AttemptView `json:"attempt"`
+	}
+	_ = json.Unmarshal(fRaw4, &fBody4)
+	if fBody4.Attempt == nil {
+		t.Fatalf("expected attempt in followup #4 response: %s", string(fRaw4))
+	}
+	eventually(t, 5*time.Second, func() bool {
+		rec, err := env.st.GetAttemptRecord(context.Background(), fBody4.Attempt.AttemptID)
+		return err == nil && rec.State == protocol.AttemptSucceeded
+	}, "recovered human turn 4 did not succeed")
+
+	mu.Lock()
+	gotPrompts := append([]string(nil), prompts...)
+	mu.Unlock()
+	if len(gotPrompts) != 4 {
+		t.Fatalf("expected 4 prompts delivered to driver, got %d", len(gotPrompts))
+	}
+	if !strings.Contains(gotPrompts[0], `<turn_presence mode="human_present">`) {
+		t.Fatalf("turn 1 prompt missing human_present directive:\n%s", gotPrompts[0])
+	}
+	if !strings.Contains(gotPrompts[1], `<turn_presence mode="unattended">`) {
+		t.Fatalf("reused-session turn 2 prompt missing unattended directive:\n%s", gotPrompts[1])
+	}
+	if !strings.Contains(gotPrompts[2], `<turn_presence mode="human_present">`) {
+		t.Fatalf("resumed-session turn 3 prompt missing human_present directive:\n%s", gotPrompts[2])
+	}
+	if !strings.Contains(gotPrompts[3], `<turn_presence mode="human_present">`) ||
+		!strings.Contains(gotPrompts[3], "<session_recovery_opening") {
+		t.Fatalf("recovered turn 4 prompt missing human_present directive or recovery opening:\n%s", gotPrompts[3])
+	}
 }

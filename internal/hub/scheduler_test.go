@@ -224,8 +224,11 @@ machines:
 	if !strings.Contains(dfHuman.SystemPromptAppend, "Turn Presence & Response Contract (Human Present):") {
 		t.Fatalf("expected Human Present prompt on human initial turn, got:\n%s", dfHuman.SystemPromptAppend)
 	}
+	if !strings.Contains(dfHuman.Prompt, `<turn_presence mode="human_present">`) {
+		t.Fatalf("expected per-attempt human_present directive in Prompt, got:\n%s", dfHuman.Prompt)
+	}
 
-	// 2. Bus timer wakeup on the same session -> Unattended contract with dynamic upgrade.
+	// 2. Bus timer wakeup on the same session (with existing providerSessionId for reuse & fallback recovery) -> Unattended directive in BOTH Prompt and FallbackFreshPrompt.
 	if err := srv.failUndispatchedAttemptDetached(ctx, humanTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
 	}
@@ -245,6 +248,7 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
+	wakeAtt.ProviderSessionID = "prov_reuse_1"
 	dfWake, err := srv.buildAttemptDispatchFrame(ctx, wakeAtt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -252,8 +256,38 @@ machines:
 	if !strings.Contains(dfWake.SystemPromptAppend, "Turn Presence & Response Contract (Unattended):") {
 		t.Fatalf("expected Unattended prompt on bus timer wakeup, got:\n%s", dfWake.SystemPromptAppend)
 	}
+	if !strings.Contains(dfWake.Prompt, `<turn_presence mode="unattended">`) {
+		t.Fatalf("expected per-attempt unattended directive in reused-session Prompt, got:\n%s", dfWake.Prompt)
+	}
+	if !strings.Contains(dfWake.FallbackFreshPrompt, `<turn_presence mode="unattended">`) {
+		t.Fatalf("expected per-attempt unattended directive in FallbackFreshPrompt, got:\n%s", dfWake.FallbackFreshPrompt)
+	}
 
-	// 3. Hebi8 (_pa) turn -> Say-Only contract.
+	// 3. Leading slash command (/compact) must NEVER prepend <turn_presence>.
+	if err := srv.failUndispatchedAttemptDetached(ctx, wakeAtt.AttemptID, "TEST_DONE", "done"); err != nil {
+		t.Fatal(err)
+	}
+	_, slashAtt, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      humanTask.Task.TaskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "/compact",
+		ActorKind:   protocol.ActorHuman,
+		ActorID:     "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dfSlash, err := srv.buildAttemptDispatchFrame(ctx, slashAtt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(dfSlash.Prompt), "/compact") || strings.Contains(dfSlash.Prompt, "<turn_presence") {
+		t.Fatalf("slash command must not be prefixed by <turn_presence>, got:\n%s", dfSlash.Prompt)
+	}
+
+	// 4. Hebi8 (_pa) human turn vs background patrol turn -> distinct hebi8_human / hebi8_patrol directives.
 	paTask, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:     protocol.PAProjectID,
 		Goal:          "Daily check-in",
@@ -272,5 +306,34 @@ machines:
 	}
 	if !strings.Contains(dfPA.SystemPromptAppend, "Hebi8 Cross-Directory Conversation Contract (Say-Only):") {
 		t.Fatalf("expected Hebi8 Say-Only contract, got:\n%s", dfPA.SystemPromptAppend)
+	}
+	if !strings.Contains(dfPA.Prompt, `<turn_presence mode="hebi8_human">`) {
+		t.Fatalf("expected hebi8_human directive in PA human Prompt, got:\n%s", dfPA.Prompt)
+	}
+	if err := srv.failUndispatchedAttemptDetached(ctx, paTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
+		t.Fatal(err)
+	}
+	_, paPatrol, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      paTask.Task.TaskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "[Bus Wakeup · timer]\nCheck CI silently",
+		TriggerPayload: map[string]any{
+			"busWakeReason":   "timer",
+			"busWakeTicketId": "wt_pa_1",
+		},
+		ActorKind: protocol.ActorSystem,
+		ActorID:   "bus:timer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dfPAPatrol, err := srv.buildAttemptDispatchFrame(ctx, paPatrol, paProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dfPAPatrol.Prompt, `<turn_presence mode="hebi8_patrol">`) {
+		t.Fatalf("expected hebi8_patrol directive in PA wakeup Prompt, got:\n%s", dfPAPatrol.Prompt)
 	}
 }
