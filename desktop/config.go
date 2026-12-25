@@ -364,6 +364,16 @@ func LoadClientConfig(configDir, explicitURLFlag string) (ClientConfig, error) {
 	return cfg, nil
 }
 
+// resolveLocalRunnerMachineID returns the local machine ID for the active Hub profile
+// only when this client runs a local Runner (viewer-only profiles return "").
+func resolveLocalRunnerMachineID(configDir, hubURL string) string {
+	cfg, err := LoadClientConfig(configDir, hubURL)
+	if err != nil || !cfg.RunLocalRunner {
+		return ""
+	}
+	return strings.TrimSpace(cfg.MachineID)
+}
+
 // SaveClientConfig atomically writes client.yaml with 0600 permissions.
 func SaveClientConfig(configDir string, cfg ClientConfig) error {
 	if cfg.HubURL != "" {

@@ -102,6 +102,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
     reviewFileCtx.machineId,
     boot.machines,
     !!review && review.tab === 'art' && !!reviewFileCtx.machineId,
+    boot.setup?.currentMachineId,
   );
   const reviewTaskId = review && reviewTask && !tlq.isPlaceholderData ? reviewTask.taskId : '';
   const reviewReadyWatermark =
@@ -303,6 +304,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
                 workspaceRoot={reviewWorkspaceRoot}
                 projectRoots={reviewProjectRoots}
                 machines={boot.machines}
+                hubCurrentMachineId={boot.setup?.currentMachineId}
                 ideScheme={reviewFileCtx.ideScheme}
                 recommendedSshHost={reviewSshHost}
               >

@@ -484,6 +484,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       if (input.hubDisplayAlias != null) renameHub(input.hubDisplayAlias);
       network.dutyPriority = input.dutyPriority ?? network.dutyPriority;
       network.workspaceName = input.workspaceName ?? network.workspaceName;
+      if (input.preferredIde !== undefined) {
+        network.preferredIde = input.preferredIde || undefined;
+        if (boot.setup) boot.setup.preferredIde = input.preferredIde || undefined;
+      }
       boot.workspaceName = network.workspaceName;
       boot.setup!.dutyPriority = network.dutyPriority;
       return structuredClone(network);

@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ChildTaskView, DeliveryView, MachineView, ProjectView } from '../src/generated/protocol.ts';
 import {
+  IDE_OPTIONS,
   buildFileIDEJump,
+  buildProjectIDEJump,
+  orderedIdeOptions,
   resolveBoardMessageFileContext,
   resolveClientLocalMachineId,
   resolveSessionFileContext,
@@ -366,4 +369,59 @@ test('buildFileIDEJump generates local and Remote-SSH URIs for Cursor, VS Code, 
     }),
     { machineId: 'hub-node', worktreePath: undefined },
   );
+});
+
+test('IDE_OPTIONS defaults to VS Code first, orderedIdeOptions pins active scheme, and omitted scheme defaults to vscode', () => {
+  assert.deepEqual(
+    IDE_OPTIONS.map((o) => o.id),
+    ['vscode', 'cursor', 'antigravity', 'zed'],
+  );
+  assert.deepEqual(
+    orderedIdeOptions().map((o) => o.id),
+    ['vscode', 'cursor', 'antigravity', 'zed'],
+  );
+  assert.deepEqual(
+    orderedIdeOptions('vscode').map((o) => o.id),
+    ['vscode', 'cursor', 'antigravity', 'zed'],
+  );
+  assert.deepEqual(
+    orderedIdeOptions('zed').map((o) => o.id),
+    ['zed', 'vscode', 'cursor', 'antigravity'],
+  );
+  assert.deepEqual(
+    orderedIdeOptions('cursor').map((o) => o.id),
+    ['cursor', 'vscode', 'antigravity', 'zed'],
+  );
+
+  const defaultFileJump = buildFileIDEJump({
+    path: '/Users/orbit/repo/main.ts',
+    machineId: 'mac-node',
+    localMachineId: 'mac-node',
+    machines: [],
+  });
+  assert.equal(defaultFileJump?.scheme, 'vscode');
+  assert.equal(defaultFileJump?.uri, 'vscode://file/Users/orbit/repo/main.ts');
+
+  const projectWithoutScheme: ProjectView = {
+    projectId: 'proj-default',
+    displayName: 'Default IDE',
+    repoIdentity: 'git:default',
+    defaultBranch: 'main',
+    mirrorBarePath: '',
+    defaultCapability: 'primary-dev',
+    defaultAdapter: 'agy',
+    ideScheme: '' as ProjectView['ideScheme'],
+    anchors: { 'primary-dev': { machine: 'mac-node', repoPath: '/Users/orbit/repo' } },
+    activeTaskCount: 0,
+    blockedTaskCount: 0,
+    archived: false,
+    updatedAt: 1000,
+  };
+  const defaultProjJump = buildProjectIDEJump({
+    project: projectWithoutScheme,
+    machines: [],
+    localMachineId: 'mac-node',
+  });
+  assert.equal(defaultProjJump?.scheme, 'vscode');
+  assert.equal(defaultProjJump?.uri, 'vscode://file/Users/orbit/repo');
 });

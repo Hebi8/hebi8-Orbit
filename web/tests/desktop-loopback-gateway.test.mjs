@@ -9,11 +9,23 @@ import { seenTaskStorageKey, SEEN_TASK_KEY_PREFIX } from '../src/lib/seenStorage
 
 function setHubOriginMeta(content) {
   document.head
-    .querySelectorAll('meta[name="orbit-hub-origin"], meta[name="orbit-desktop-loopback"]')
+    .querySelectorAll('meta[name="orbit-hub-origin"], meta[name="orbit-desktop-loopback"], meta[name="orbit-local-machine-id"]')
     .forEach((el) => el.remove());
   if (content !== null) {
     const meta = document.createElement('meta');
     meta.name = 'orbit-hub-origin';
+    meta.content = content;
+    document.head.appendChild(meta);
+  }
+}
+
+function setLocalMachineMeta(content) {
+  document.head
+    .querySelectorAll('meta[name="orbit-local-machine-id"]')
+    .forEach((el) => el.remove());
+  if (content !== null) {
+    const meta = document.createElement('meta');
+    meta.name = 'orbit-local-machine-id';
     meta.content = content;
     document.head.appendChild(meta);
   }
@@ -60,6 +72,24 @@ describe('desktop loopback gateway frontend contracts', () => {
 
     setHubOriginMeta('http://127.0.0.1:8080');
     expect(resolveClientLocalMachineId({ machines, hubCurrentMachineId: 'hub-local' })).toBe('hub-local');
+  });
+
+  it('prefers storedLocalId, then meta[name="orbit-local-machine-id"] even on remote Tailscale origins', () => {
+    const machines = [
+      { machineId: 'hub-local', transportMode: 'local_ws' },
+      { machineId: 'mac-node', transportMode: 'remote_ws' },
+    ];
+
+    setHubOriginMeta('https://orbit.example.ts.net');
+    setLocalMachineMeta('mac-node');
+
+    expect(resolveClientLocalMachineId({ machines, hubCurrentMachineId: 'hub-local' })).toBe('mac-node');
+    expect(
+      resolveClientLocalMachineId({ machines, storedLocalId: 'explicit-local', hubCurrentMachineId: 'hub-local' }),
+    ).toBe('explicit-local');
+
+    setLocalMachineMeta(null);
+    expect(resolveClientLocalMachineId({ machines, hubCurrentMachineId: 'hub-local' })).toBe('');
   });
 
   it('scopes workspaceKey and seenStorage keys losslessly by hub origin on desktop loopback gateway', () => {

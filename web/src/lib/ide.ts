@@ -32,11 +32,27 @@ export interface IDEJumpResult {
 }
 
 export const IDE_OPTIONS: { id: IDEScheme; label: string }[] = [
-  { id: 'cursor', label: 'Cursor' },
   { id: 'vscode', label: 'VS Code' },
+  { id: 'cursor', label: 'Cursor' },
   { id: 'antigravity', label: 'Antigravity' },
   { id: 'zed', label: 'Zed' },
 ];
+
+export function isValidIDEScheme(v: unknown): v is IDEScheme {
+  return v === 'vscode' || v === 'cursor' || v === 'antigravity' || v === 'zed';
+}
+
+export function orderedIdeOptions(preferred?: IDEScheme): { id: IDEScheme; label: string }[] {
+  if (!preferred) return [...IDE_OPTIONS];
+  const idx = IDE_OPTIONS.findIndex((x) => x.id === preferred);
+  if (idx <= 0) return [...IDE_OPTIONS];
+  return [IDE_OPTIONS[idx], ...IDE_OPTIONS.slice(0, idx), ...IDE_OPTIONS.slice(idx + 1)];
+}
+
+export function readDesktopLocalMachineIdMeta(): string {
+  if (typeof document === 'undefined') return '';
+  return document.querySelector<HTMLMetaElement>('meta[name="orbit-local-machine-id"]')?.content?.trim() ?? '';
+}
 
 const SSH_ALIAS_STORAGE_PREFIX = workspaceKey('orbit.sshAlias.');
 
@@ -89,11 +105,11 @@ export function formatVsCodeRemoteAuthority(target: string): string {
 
 /**
  * Resolves the client's effective local machine ID for IDE URI generation (`IdeOpenButton`, `<Md />`, SSH query hook):
- * - Strictly prefers the client's explicit `storedLocalId` (set by local device identity / Settings override),
- *   so a remote Hub's `setup.currentMachineId` can NEVER override the client machine and misclassify a remote
- *   Linux machine as local.
- * - Falls back to loopback detection (`localhost`/`127.0.0.1`/`::1`) only when `storedLocalId` is empty,
- *   ignoring `hubCurrentMachineId` whenever connected over a non-loopback remote origin.
+ * 1. Strictly prefers the client's explicit `storedLocalId` (set by local device identity / Settings override / one-click claim).
+ * 2. Falls back to `<meta name="orbit-local-machine-id">` injected authoritatively by `h8o-client` when a local Runner is active,
+ *    so even Tailscale / remote `orbit-hub-origin` URLs still recognize this physical machine.
+ * 3. Falls back to loopback detection (`localhost`/`127.0.0.1`/`::1`) -> `hubCurrentMachineId` -> `local_ws` machine,
+ *    ignoring `hubCurrentMachineId` whenever connected over a non-loopback remote origin.
  */
 export function resolveClientLocalMachineId(params: {
   machines: MachineView[];
@@ -103,6 +119,8 @@ export function resolveClientLocalMachineId(params: {
 }): string {
   const stored = (params.storedLocalId ?? '').trim();
   if (stored) return stored;
+  const metaLocal = readDesktopLocalMachineIdMeta();
+  if (metaLocal) return metaLocal;
   let host = '';
   if (params.hostname !== undefined) {
     host = params.hostname;
@@ -129,11 +147,14 @@ export function resolveClientLocalMachineId(params: {
 }
 
 /**
- * Best-effort local machine detection: if opened on localhost/127.0.0.1, matches the hub's local_ws machine;
- * otherwise honours an explicit localMachineId override if set.
+ * Best-effort local machine detection: prefers storedLocalId, then desktop meta, then loopback Hub local_ws.
  */
-export function resolveEffectiveLocalMachineId(machines: MachineView[], storedLocalId: string): string {
-  return resolveClientLocalMachineId({ machines, storedLocalId });
+export function resolveEffectiveLocalMachineId(
+  machines: MachineView[],
+  storedLocalId: string,
+  hubCurrentMachineId?: string,
+): string {
+  return resolveClientLocalMachineId({ machines, storedLocalId, hubCurrentMachineId });
 }
 
 /**
@@ -259,7 +280,7 @@ export function buildIDEJump(params: {
   const lineSuffix = file && line && line > 0 ? `:${line}` : '';
 
   const isLocal = localMachineId !== '' && localMachineId === targetMachine;
-  const proto = scheme || 'cursor';
+  const proto = scheme || 'vscode';
 
   if (isLocal) {
     return {
@@ -302,6 +323,7 @@ export function buildProjectIDEJump(params: {
   project: ProjectView;
   machines: MachineView[];
   localMachineId: string;
+  hubCurrentMachineId?: string;
   scheme?: IDEScheme;
   worktreePath?: string;
   worktreeMachineId?: string;
@@ -312,6 +334,7 @@ export function buildProjectIDEJump(params: {
     project,
     machines,
     localMachineId,
+    hubCurrentMachineId,
     scheme,
     worktreePath,
     worktreeMachineId,
@@ -329,10 +352,10 @@ export function buildProjectIDEJump(params: {
     basePath = anchor.repoPath;
     targetMachine = anchor.machine;
   }
-  const proto = scheme || project.ideScheme || 'cursor';
+  const proto = scheme || project.ideScheme || 'vscode';
   const fullPath = basePath.replace(/\/+$/, '');
   const encodedPath = encodeURIPathSegments(fullPath);
-  const effectiveLocal = resolveEffectiveLocalMachineId(machines, localMachineId);
+  const effectiveLocal = resolveEffectiveLocalMachineId(machines, localMachineId, hubCurrentMachineId);
   if (effectiveLocal && effectiveLocal === targetMachine) {
     return { uri: `${proto}://file${encodedPath}`, scheme: proto, mode: 'local', targetMachine, targetLabel: '工作目录', resolvedPath: fullPath, workspaceRoot: fullPath };
   }
@@ -420,7 +443,7 @@ export function buildFileIDEJump(params: {
     hubCurrentMachineId,
     hostname,
   });
-  const proto: IDEScheme = scheme || 'cursor';
+  const proto: IDEScheme = scheme || 'vscode';
   const isLocal = !targetMachine || (effectiveLocal !== '' && effectiveLocal === targetMachine);
 
   if (isLocal) {

@@ -765,7 +765,12 @@ export function SessionPage({
           <>
             {!effectiveWorker && project && !isVirtual && (
               <div className="no-mobile">
-                <IdeOpenButton project={project} delivery={latestCode} machines={boot.machines} />
+                <IdeOpenButton
+                  project={project}
+                  delivery={latestCode}
+                  machines={boot.machines}
+                  hubCurrentMachineId={boot.setup?.currentMachineId}
+                />
               </div>
             )}
             {!effectiveWorker && !isPA && !isArchived && !tlq.isPlaceholderData && (
@@ -1045,6 +1050,7 @@ export function SessionPage({
                   fallbackMembers={members}
                   childrenList={childrenList}
                   machines={boot.machines}
+                  hubCurrentMachineId={boot.setup?.currentMachineId}
                   machineId={sessionFileCtx.machineId}
                   worktreePath={sessionFileCtx.worktreePath}
                   ideScheme={sessionFileCtx.ideScheme}

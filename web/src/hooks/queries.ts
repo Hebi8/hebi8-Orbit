@@ -36,6 +36,7 @@ import {
 } from '../lib/attemptStream';
 import { isAttemptLive } from '../lib/format';
 import { resolveClientLocalMachineId } from '../lib/ide';
+import { getPreferredIDEWriteSeq, hasPendingPreferredIDEWrite } from '../lib/idePreference';
 import { useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export const BUS_KEY = workspaceKey('bus');
@@ -216,13 +217,29 @@ export function useBootstrap(enabled = true, onAuthRestored?: () => void) {
     staleTime: 10_000,
     ...snapshotOptions(snapshot),
     queryFn: async () => {
+      const seqAtStart = getPreferredIDEWriteSeq();
+      const pendingAtStart = hasPendingPreferredIDEWrite();
+      const preserveLocalPreferredIDE = (boot: BootstrapResponse): BootstrapResponse => {
+        if (boot.setup && (pendingAtStart || getPreferredIDEWriteSeq() !== seqAtStart || hasPendingPreferredIDEWrite())) {
+          return {
+            ...boot,
+            setup: { ...boot.setup, preferredIde: useWorkbenchStore.getState().preferredIDE },
+          };
+        }
+        return boot;
+      };
       const syncBootSeen = (boot: BootstrapResponse) => {
         void useWorkbenchStore.getState().reconcileConfirmedBootstrapSeen(boot);
         return boot;
       };
-      if (isPreview) return api.bootstrap().then(syncBootSeen);
+      if (isPreview) return api.bootstrap().then(preserveLocalPreferredIDE).then(syncBootSeen);
       if (!getStoredClientToken() && !getStoredDevToken()) await restoreDesktopAuth();
-      const load = () => api.bootstrap().then(syncBootSeen).then(snapshotWriter<BootstrapResponse>(saveBootSnapshot));
+      const load = () =>
+        api
+          .bootstrap()
+          .then(preserveLocalPreferredIDE)
+          .then(syncBootSeen)
+          .then(snapshotWriter<BootstrapResponse>(saveBootSnapshot));
       return load().catch(async (error) => {
         if (!unauthorized(error) || !await restoreDesktopAuth()) throw error;
         return load();
@@ -446,10 +463,15 @@ export function useMdLinkRecommendedSshHost(
   machineId: string | undefined,
   machines: MachineView[] | undefined,
   enabled = true,
+  hubCurrentMachineId?: string,
 ): string | undefined {
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const list = machines ?? [];
-  const effectiveLocalId = resolveClientLocalMachineId({ machines: list, storedLocalId });
+  const effectiveLocalId = resolveClientLocalMachineId({
+    machines: list,
+    storedLocalId,
+    hubCurrentMachineId,
+  });
   const targetMachine = machineId ? (list.find((m) => m.machineId === machineId) ?? null) : null;
   const isRemote = !!targetMachine && effectiveLocalId !== targetMachine.machineId;
   const sshQ = useMachineSSHCandidates(targetMachine, enabled && isRemote);

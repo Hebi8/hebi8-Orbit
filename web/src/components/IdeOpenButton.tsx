@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, ChevronDown, Pencil, RotateCcw, X } from 'lucide-react';
 import type { DeliveryView, IDEScheme, MachineView, ProjectView } from '../generated/protocol';
 import { useMachineSSHCandidates } from '../hooks/queries';
 import {
-  IDE_OPTIONS,
   buildIDEJump,
   buildProjectIDEJump,
   getCustomSshAlias,
   ideLabel,
-  resolveEffectiveLocalMachineId,
+  orderedIdeOptions,
+  resolveClientLocalMachineId,
   setCustomSshAlias,
   type SSHHostSource,
 } from '../lib/ide';
 import { openInIDE } from '../lib/ideLaunch';
+import { selectAndPersistPreferredIDE } from '../lib/idePreference';
 import { useAnchoredPopover } from '../lib/popover';
 import { useImeGuard } from '../lib/ime';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -45,6 +47,7 @@ function sshSourceBadge(source?: SSHHostSource): string {
 export function IdeOpenButton({
   project,
   machines,
+  hubCurrentMachineId,
   delivery,
   worktreePath,
   worktreeMachineId,
@@ -53,12 +56,14 @@ export function IdeOpenButton({
 }: {
   project?: ProjectView;
   machines: MachineView[];
+  hubCurrentMachineId?: string;
   delivery?: DeliveryView;
   worktreePath?: string;
   worktreeMachineId?: string;
   file?: string;
   line?: number;
 }) {
+  const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [editingSsh, setEditingSsh] = useState(false);
   const ime = useImeGuard();
@@ -66,8 +71,8 @@ export function IdeOpenButton({
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const preferredIDE = useWorkbenchStore((s) => s.preferredIDE);
-  const setPreferredIDE = useWorkbenchStore((s) => s.setPreferredIDE);
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
+  const setLocalMachineId = useWorkbenchStore((s) => s.setLocalMachineId);
   const sshAliasRev = useWorkbenchStore((s) => s.sshAliasRev);
   const bumpSshAliasRev = useWorkbenchStore((s) => s.bumpSshAliasRev);
 
@@ -76,8 +81,13 @@ export function IdeOpenButton({
     setEditingSsh(false);
   }, []);
 
-  const scheme: IDEScheme = preferredIDE || project?.ideScheme || 'cursor';
-  const effectiveLocalId = resolveEffectiveLocalMachineId(machines, storedLocalId);
+  const scheme: IDEScheme = preferredIDE || project?.ideScheme || 'vscode';
+  const ideOptions = useMemo(() => orderedIdeOptions(scheme), [scheme]);
+  const effectiveLocalId = resolveClientLocalMachineId({
+    machines,
+    storedLocalId,
+    hubCurrentMachineId,
+  });
 
   const baseJump = useMemo(
     () =>
@@ -96,12 +106,13 @@ export function IdeOpenButton({
               project,
               machines,
               localMachineId: effectiveLocalId,
+              hubCurrentMachineId,
               scheme,
               worktreePath,
               worktreeMachineId,
             })
           : null,
-    [delivery, scheme, effectiveLocalId, project, machines, file, line, worktreePath, worktreeMachineId],
+    [delivery, scheme, effectiveLocalId, hubCurrentMachineId, project, machines, file, line, worktreePath, worktreeMachineId],
   );
 
   const targetMachineId = baseJump?.targetMachine ?? '';
@@ -143,6 +154,7 @@ export function IdeOpenButton({
               project,
               machines,
               localMachineId: effectiveLocalId,
+              hubCurrentMachineId,
               scheme,
               worktreePath,
               worktreeMachineId,
@@ -154,6 +166,7 @@ export function IdeOpenButton({
       delivery,
       scheme,
       effectiveLocalId,
+      hubCurrentMachineId,
       project,
       machines,
       file,
@@ -199,9 +212,16 @@ export function IdeOpenButton({
   };
 
   const handlePick = (next: IDEScheme) => {
-    setPreferredIDE(next);
+    void selectAndPersistPreferredIDE(qc, next);
     closeMenu();
     toast(`默认编辑器已切换为 ${ideLabel(next)}`);
+  };
+
+  const handleClaimLocal = () => {
+    if (!targetMachineId) return;
+    setLocalMachineId(targetMachineId);
+    closeMenu();
+    toast('已设为当前本机，后续直接本地打开');
   };
 
   const handleSelectCandidate = (alias: string) => {
@@ -271,7 +291,7 @@ export function IdeOpenButton({
             role="menu"
           >
             <div className="ide-menu-sec">编辑器</div>
-            {IDE_OPTIONS.map((opt) => (
+            {ideOptions.map((opt) => (
               <button
                 type="button"
                 role="menuitemradio"
@@ -403,6 +423,20 @@ export function IdeOpenButton({
                       );
                     })}
                   </div>
+                )}
+
+                {targetMachineId && (
+                  <>
+                    <div className="ide-menu-div" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ide-menu-item ide-claim-local"
+                      onClick={handleClaimLocal}
+                    >
+                      <span className="ell">设为当前本机（直接本地打开）</span>
+                    </button>
+                  </>
                 )}
               </>
             )}

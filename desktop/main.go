@@ -92,10 +92,11 @@ func main() {
 		gwCacheBase = defaultConfigDir()
 	}
 	gateway, err := NewLoopbackGateway(LoopbackGatewayOptions{
-		CacheDir:     filepath.Join(gwCacheBase, "cache"),
-		PortFile:     filepath.Join(gwCacheBase, "gateway-port"),
-		DistFS:       distFS,
-		GetSetupPort: runtimeMgr.DesktopHelperPort,
+		CacheDir:          filepath.Join(gwCacheBase, "cache"),
+		PortFile:          filepath.Join(gwCacheBase, "gateway-port"),
+		DistFS:            distFS,
+		GetSetupPort:      runtimeMgr.DesktopHelperPort,
+		GetLocalMachineID: func() string { return resolveLocalRunnerMachineID(*configDir, getHubURL()) },
 	})
 	if err != nil {
 		log.Fatalf("h8o-client: start loopback gateway: %v", err)
@@ -685,6 +686,7 @@ func startSetupServer(
 	mux.HandleFunc("OPTIONS /api/local-downloads/reveal", reveal)
 
 	ideOpen := newLocalIDEOpenHandler(getHubURL, setupOrigin, bridge.workbenchOrigin, func(ctx context.Context, req OpenIDERequest) (OpenIDEResponse, error) {
+		req = downgradeSelfSSHIDERequest(req, resolveLocalRunnerMachineID(configDir, getHubURL()))
 		return openIDEWithLookup(ctx, req, findIDECLI, openExternal)
 	})
 	mux.HandleFunc("POST /api/local-ide/open", ideOpen)

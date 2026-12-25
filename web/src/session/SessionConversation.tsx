@@ -474,6 +474,8 @@ export function SessionConversation({
   const recommendedSshHost = useMdLinkRecommendedSshHost(
     sessionFileCtx.machineId,
     boot?.machines,
+    true,
+    boot?.setup?.currentMachineId,
   );
   const needsVerifyAttemptId = !task.activeAttemptId && lastAttempt?.state === 'needs_verification' ? lastAttempt.attemptId : undefined;
   const pendingInputs = [...tl.pendingInputs].sort((a, b) => a.position - b.position || a.createdAt - b.createdAt);
@@ -1007,6 +1009,7 @@ export function SessionConversation({
       workspaceRoot={sessionFileCtx.workspaceRoot}
       projectRoots={sessionFileCtx.projectRoots}
       machines={boot?.machines}
+      hubCurrentMachineId={boot?.setup?.currentMachineId}
       ideScheme={sessionFileCtx.ideScheme}
       recommendedSshHost={recommendedSshHost}
     >

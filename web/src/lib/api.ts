@@ -526,6 +526,7 @@ export const api = {
   openDesktopInIDE(req: {
     scheme: IDEScheme;
     mode: 'local' | 'ssh';
+    targetMachine?: string;
     workspaceRoot?: string;
     filePath?: string;
     line?: number;

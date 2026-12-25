@@ -838,7 +838,11 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
               >
                 <Plus size={13} strokeWidth={1.6} /> 新线程
               </button>
-              <IdeOpenButton project={project} machines={boot.machines} />
+              <IdeOpenButton
+                project={project}
+                machines={boot.machines}
+                hubCurrentMachineId={boot.setup?.currentMachineId}
+              />
             </div>
           </div>
 

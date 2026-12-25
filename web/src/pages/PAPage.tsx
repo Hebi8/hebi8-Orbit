@@ -105,6 +105,7 @@ function Hebi8MainView({
     hebi8FileCtx.machineId,
     boot.machines,
     drawerOpen && !!hebi8FileCtx.machineId,
+    boot.setup?.currentMachineId,
   );
 
   const hasReadyAgent = useMemo(() => {
@@ -357,6 +358,7 @@ function Hebi8MainView({
                 machineId={hebi8FileCtx.machineId}
                 worktreePath={hebi8FileCtx.worktreePath}
                 machines={boot.machines}
+                hubCurrentMachineId={boot.setup?.currentMachineId}
                 ideScheme={hebi8FileCtx.ideScheme}
                 recommendedSshHost={hebi8SshHost}
               >

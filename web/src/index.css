@@ -1844,7 +1844,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .fc-hd:hover { background: var(--hover); color: var(--fg); }
 .fc-title { font-weight: 500; min-width: 0; }
 .fc-delta { margin-left: auto; display: inline-flex; gap: 6px; font-size: 11px; flex: none; }
-.fc-list { border-top: 1px solid var(--line); padding: 3px 0; background: transparent; }
+.fc-list { border-top: 1px solid var(--line); padding: 3px 0; background: transparent; max-height: 176px; overflow-y: auto; overscroll-behavior: contain; }
 .fc-row {
   display: flex; align-items: center; gap: 8px; height: 27px; padding: 0 11px;
   font-size: 11.5px;
@@ -2394,6 +2394,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .ide-ssh-cand.active { background: var(--hover); color: var(--fg); }
 .ide-ssh-sub { font-size: 10.5px; color: var(--faint); max-width: 110px; }
 .ide-ssh-input { flex: 1; min-width: 0; height: 24px !important; padding: 0 7px !important; font-size: 11.5px !important; border-radius: 6px !important; }
+.ide-claim-local { font-size: 11.5px; color: var(--muted); }
 
 /* ---------- Toast action button ---------- */
 .toast { display: inline-flex; align-items: center; gap: 10px; }

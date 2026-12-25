@@ -64,6 +64,7 @@ export interface MdLinkContextValue {
   projectRoots?: readonly string[];
   machines?: MachineView[];
   localMachineId?: string;
+  hubCurrentMachineId?: string;
   ideScheme?: IDEScheme;
   recommendedSshHost?: string;
 }
@@ -75,7 +76,7 @@ const EMPTY_MACHINES: MachineView[] = [];
 export function MdLinkProvider(props: MdLinkContextValue & { children: ReactNode }) {
   const {
     taskId, attemptId, machineId, baseDir, worktreePath, workspaceRoot, projectRoots,
-    machines, localMachineId, ideScheme, recommendedSshHost, children,
+    machines, localMachineId, hubCurrentMachineId, ideScheme, recommendedSshHost, children,
   } = props;
   const hasTaskId = 'taskId' in props;
   const hasAttemptId = 'attemptId' in props;
@@ -86,6 +87,7 @@ export function MdLinkProvider(props: MdLinkContextValue & { children: ReactNode
   const hasProjectRoots = 'projectRoots' in props;
   const hasMachines = 'machines' in props;
   const hasLocalMachineId = 'localMachineId' in props;
+  const hasHubCurrentMachineId = 'hubCurrentMachineId' in props;
   const hasIdeScheme = 'ideScheme' in props;
   const hasRecommendedSsh = 'recommendedSshHost' in props;
 
@@ -103,16 +105,17 @@ export function MdLinkProvider(props: MdLinkContextValue & { children: ReactNode
       projectRoots: hasProjectRoots ? projectRoots : machineChanged ? undefined : parent.projectRoots,
       machines: hasMachines ? machines : parent.machines,
       localMachineId: hasLocalMachineId ? localMachineId : parent.localMachineId,
+      hubCurrentMachineId: hasHubCurrentMachineId ? hubCurrentMachineId : parent.hubCurrentMachineId,
       ideScheme: hasIdeScheme ? ideScheme : parent.ideScheme,
       recommendedSshHost: hasRecommendedSsh ? recommendedSshHost || undefined : machineChanged ? undefined : parent.recommendedSshHost,
     };
   }, [
     hasTaskId, hasAttemptId, hasMachineId, hasBaseDir, hasWorktreePath, hasWorkspaceRoot, hasProjectRoots,
-    hasMachines, hasLocalMachineId, hasIdeScheme, hasRecommendedSsh,
+    hasMachines, hasLocalMachineId, hasHubCurrentMachineId, hasIdeScheme, hasRecommendedSsh,
     taskId, attemptId, machineId, baseDir, worktreePath, workspaceRoot, projectRoots,
-    machines, localMachineId, ideScheme, recommendedSshHost,
+    machines, localMachineId, hubCurrentMachineId, ideScheme, recommendedSshHost,
     parent.taskId, parent.attemptId, parent.machineId, parent.baseDir, parent.worktreePath, parent.workspaceRoot,
-    parent.projectRoots, parent.machines, parent.localMachineId, parent.ideScheme, parent.recommendedSshHost,
+    parent.projectRoots, parent.machines, parent.localMachineId, parent.hubCurrentMachineId, parent.ideScheme, parent.recommendedSshHost,
   ]);
 
   return <MdLinkContext.Provider value={value}>{children}</MdLinkContext.Provider>;
@@ -182,8 +185,12 @@ function MdFileLink({ id, rawHref, children }: { id?: string; rawHref: string; c
   const relBaseDir = ctx.baseDir ?? ctx.worktreePath;
   const parsed = useMemo(() => parseMdFileHref(rawHref, relBaseDir), [rawHref, relBaseDir]);
   const machines = ctx.machines ?? EMPTY_MACHINES;
-  const scheme: IDEScheme = preferredIDE || ctx.ideScheme || 'cursor';
-  const effectiveLocalId = resolveClientLocalMachineId({ machines, storedLocalId: storedLocalId || ctx.localMachineId });
+  const scheme: IDEScheme = preferredIDE || ctx.ideScheme || 'vscode';
+  const effectiveLocalId = resolveClientLocalMachineId({
+    machines,
+    storedLocalId: storedLocalId || ctx.localMachineId,
+    hubCurrentMachineId: ctx.hubCurrentMachineId,
+  });
   const customAlias = useMemo(() => {
     void sshAliasRev;
     return ctx.machineId ? getCustomSshAlias(ctx.machineId) : '';
@@ -201,10 +208,10 @@ function MdFileLink({ id, rawHref, children }: { id?: string; rawHref: string; c
     return buildFileIDEJump({
       scheme, path: parsed.path, line: parsed.line, column: parsed.column,
       worktreePath: ctx.worktreePath, workspaceRoot, projectRoots: ctx.projectRoots,
-      machineId: ctx.machineId, localMachineId: effectiveLocalId, machines,
+      machineId: ctx.machineId, localMachineId: effectiveLocalId, hubCurrentMachineId: ctx.hubCurrentMachineId, machines,
       recommendedSshHost: ctx.recommendedSshHost, customSshHost: customAlias,
     });
-  }, [parsed, scheme, ctx.worktreePath, workspaceRoot, ctx.projectRoots, ctx.machineId, effectiveLocalId, machines, ctx.recommendedSshHost, customAlias]);
+  }, [parsed, scheme, ctx.worktreePath, workspaceRoot, ctx.projectRoots, ctx.machineId, effectiveLocalId, ctx.hubCurrentMachineId, machines, ctx.recommendedSshHost, customAlias]);
 
   if (!parsed) return <>{children}</>;
 

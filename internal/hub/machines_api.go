@@ -324,6 +324,9 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 	discID, _ := s.store.EnsureDiscoveryID(ctx)
 	dutyPriority, activeDuty := s.effectiveDutyPriority(machines)
 	host := s.buildHubHostView(machines)
+	s.mu.RLock()
+	preferredIDE := s.dynNet.PreferredIDE
+	s.mu.RUnlock()
 	return protocol.SetupStatusView{
 		NeedsOnboarding:     !done,
 		ReadyAgents:         readyAgents,
@@ -333,6 +336,7 @@ func (s *Server) buildSetupStatus(ctx context.Context, machines []protocol.Machi
 		DutyPriority:        dutyPriority,
 		ActiveDutyMachineID: activeDuty,
 		HubOrigin:           host.HubOrigin,
+		PreferredIDE:        preferredIDE,
 		HubHost:             &host,
 		TailscaleAvailable:  ts.available,
 		TailscaleShared:     ts.shared,
@@ -1061,6 +1065,15 @@ func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
+	var preferredIDE *protocol.IDEScheme
+	if req.PreferredIDE != nil {
+		scheme := protocol.IDEScheme(strings.ToLower(strings.TrimSpace(string(*req.PreferredIDE))))
+		if scheme != "" && !scheme.IsValid() {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_IDE_SCHEME", fmt.Sprintf("invalid preferredIde %q", *req.PreferredIDE))
+			return
+		}
+		preferredIDE = &scheme
+	}
 	_, ev, err := s.store.UpdateDynamicNetworkSettings(r.Context(), actorFromContext(r.Context()), func(cur *store.DynamicNetworkSettings) error {
 		if req.HubDisplayAlias != nil {
 			cur.HubDisplayAlias = strings.TrimSpace(*req.HubDisplayAlias)
@@ -1084,6 +1097,9 @@ func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Requ
 		if req.ExternalGatewayEnabled != nil {
 			v := *req.ExternalGatewayEnabled
 			cur.ExternalGatewayEnabled = &v
+		}
+		if preferredIDE != nil {
+			cur.PreferredIDE = *preferredIDE
 		}
 		return nil
 	})
@@ -1335,6 +1351,7 @@ func (s *Server) buildNetworkSettingsView(ctx context.Context, refresh bool) pro
 		DiscoveryID:            discID,
 		DutyPriority:           dutyPriority,
 		ActiveDutyMachineID:    activeDuty,
+		PreferredIDE:           dyn.PreferredIDE,
 		ExternalGatewayEnabled: gwEnabled,
 		ExternalGatewayCount:   gwCount,
 		HubOrigin:              s.liveEffectiveHubOrigin(tsShared, tsOrigin),

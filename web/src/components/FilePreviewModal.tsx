@@ -118,7 +118,7 @@ export function FilePreviewModal({ boot }: { boot: BootstrapResponse }) {
     storedLocalId,
     hubCurrentMachineId: boot.setup?.currentMachineId,
   });
-  const scheme: IDEScheme = preferredIDE || preview?.ideScheme || 'cursor';
+  const scheme: IDEScheme = preferredIDE || preview?.ideScheme || 'vscode';
   const customAlias = useMemo(() => {
     void sshAliasRev;
     return preview?.machineId ? getCustomSshAlias(preview.machineId) : '';
@@ -316,6 +316,7 @@ export function FilePreviewModal({ boot }: { boot: BootstrapResponse }) {
                   workspaceRoot={preview.workspaceRoot}
                   projectRoots={preview.projectRoots}
                   machines={boot.machines}
+                  hubCurrentMachineId={boot.setup?.currentMachineId}
                   ideScheme={preview.ideScheme}
                   recommendedSshHost={preview.recommendedSshHost}
                 >

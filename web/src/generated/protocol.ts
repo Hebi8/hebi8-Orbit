@@ -536,6 +536,7 @@ export interface SetupStatusView {
   dutyPriority?: string[];
   activeDutyMachineId?: string;
   hubOrigin?: string;
+  preferredIde?: IDEScheme;
   tailscaleAvailable: boolean;
   tailscaleShared: boolean;
   tailscaleOrigin?: string;
@@ -1868,6 +1869,7 @@ export interface NetworkSettingsView {
   discoveryId?: string;
   dutyPriority?: string[];
   activeDutyMachineId?: string;
+  preferredIde?: IDEScheme;
   externalGatewayEnabled: boolean;
   externalGatewayCount: number;
   hubOrigin: string;
@@ -1886,6 +1888,7 @@ export interface UpdateNetworkSettingsRequest {
   dutyPriority?: string[];
   externalGatewayEnabled?: boolean | null;
   hubDisplayAlias?: string | null;
+  preferredIde?: IDEScheme | null;
 }
 
 export interface HubHandoverRequest {

@@ -657,6 +657,7 @@ export function CodeReviewPane({
                 project={project}
                 delivery={d}
                 machines={boot.machines}
+                hubCurrentMachineId={boot.setup?.currentMachineId}
                 file={lastLine?.path ?? activeFile}
                 line={lastLine?.line}
               />

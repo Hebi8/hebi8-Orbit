@@ -30,7 +30,12 @@ import {
 } from './lib/api';
 import { recheckAppShell } from './lib/appShell';
 import { cleanMachineName, hasUrgentSession } from './lib/format';
-import { resolveEffectiveLocalMachineId } from './lib/ide';
+import {
+  isValidIDEScheme,
+  readDesktopLocalMachineIdMeta,
+  resolveEffectiveLocalMachineId,
+} from './lib/ide';
+import { hasPendingPreferredIDEWrite } from './lib/idePreference';
 import { useImeGuard } from './lib/ime';
 import { navigate, parseHash, paths, replaceHash, useRoute } from './lib/router';
 import { isSafeMigrationOrigin, resolveHebi8NavMark } from './lib/v41';
@@ -462,8 +467,35 @@ export function App() {
   const boot = bootQ.data;
   const storedLocalMachineId = useWorkbenchStore((s) => s.localMachineId);
   const setLocalMachineId = useWorkbenchStore((s) => s.setLocalMachineId);
+  const setPreferredIDE = useWorkbenchStore((s) => s.setPreferredIDE);
   const failoverBannerDismissedKey = useWorkbenchStore((s) => s.failoverBannerDismissedKey);
   const dismissFailoverBanner = useWorkbenchStore((s) => s.dismissFailoverBanner);
+
+  // Hydrate desktop local machine identity from gateway-injected meta or desktop bridge
+  // when localStorage does not yet record one (e.g. Tailscale origin on a local mac-node).
+  useEffect(() => {
+    if (isPreview || storedLocalMachineId) return;
+    const metaId = readDesktopLocalMachineIdMeta();
+    if (metaId) {
+      setLocalMachineId(metaId);
+      return;
+    }
+    if (!hasDesktopBridge()) return;
+    let cancelled = false;
+    void api
+      .getDesktopUpdateStatus()
+      .then((status) => {
+        if (cancelled) return;
+        const runnerId = status.localRunnerId?.trim();
+        if (runnerId && !useWorkbenchStore.getState().localMachineId) {
+          setLocalMachineId(runnerId);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [storedLocalMachineId, setLocalMachineId]);
 
   // Auto-hydrate current client device identity from server-authenticated bootstrap
   // (fixes Mac mini desktop client mistakenly displaying hub's local_ws machine as "本机").
@@ -473,6 +505,16 @@ export function App() {
       setLocalMachineId(serverCurrent);
     }
   }, [confirmedBoot?.setup?.currentMachineId, storedLocalMachineId, setLocalMachineId]);
+
+  // Sync global preferred IDE from confirmed Hub bootstrap without clobbering in-flight local picks.
+  const serverPreferredIDE = confirmedBoot?.setup?.preferredIde;
+  useEffect(() => {
+    if (!isValidIDEScheme(serverPreferredIDE)) return;
+    if (hasPendingPreferredIDEWrite()) return;
+    if (serverPreferredIDE !== useWorkbenchStore.getState().preferredIDE) {
+      setPreferredIDE(serverPreferredIDE);
+    }
+  }, [serverPreferredIDE, setPreferredIDE]);
 
   // Auto-guide first-time workspaces through local agent discovery & setup onboarding.
   useEffect(() => {
@@ -561,6 +603,7 @@ export function App() {
   const effectiveLocalId = resolveEffectiveLocalMachineId(
     boot.machines,
     boot.setup?.currentMachineId || storedLocalMachineId,
+    boot.setup?.currentMachineId,
   );
   const primaryName = primaryMachine ? primaryMachine.displayAlias || cleanMachineName(primaryMachine) : primaryDutyId;
   const dutyName = activeDutyMachine ? activeDutyMachine.displayAlias || cleanMachineName(activeDutyMachine) : activeDutyId;

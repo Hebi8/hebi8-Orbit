@@ -925,6 +925,7 @@ export const Turn = memo(function Turn({
     turnMachineId,
     machines ?? parentLinkCtx.machines,
     turnMachineDiffers,
+    parentLinkCtx.hubCurrentMachineId,
   );
 
   const childPool = childrenList ?? tl.children ?? [];
@@ -940,6 +941,7 @@ export const Turn = memo(function Turn({
     delegatedSenderCtx?.machineId,
     machines ?? parentLinkCtx.machines,
     delegatedMachineDiffers,
+    parentLinkCtx.hubCurrentMachineId,
   );
 
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
@@ -1349,8 +1351,14 @@ export function ChildReceiptCommRail({
     normFallbackWorktree,
   ]);
 
+  const parentLinkCtx = useContext(MdLinkContext);
   const machineDiffers = !!resolvedCtx.machineId && resolvedCtx.machineId !== normFallbackMachine;
-  const recommendedSsh = useMdLinkRecommendedSshHost(resolvedCtx.machineId, machines, machineDiffers);
+  const recommendedSsh = useMdLinkRecommendedSshHost(
+    resolvedCtx.machineId,
+    machines,
+    machineDiffers,
+    parentLinkCtx.hubCurrentMachineId,
+  );
 
   return (
     <MdLinkProvider

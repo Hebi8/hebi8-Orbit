@@ -30,14 +30,20 @@ export function FolderChangesCard({
   const storedLocalId = useWorkbenchStore((s) => s.localMachineId);
   const sshAliasRev = useWorkbenchStore((s) => s.sshAliasRev);
   const openFilePreview = useWorkbenchStore((s) => s.openFilePreview);
-  const [open, setOpen] = useState(true);
+  const collapsed = useWorkbenchStore((s) => Boolean(s.folderChangesCollapsed[taskId]));
+  const setFolderChangesCollapsed = useWorkbenchStore((s) => s.setFolderChangesCollapsed);
+  const open = !collapsed;
   const [downloadingPath, setDownloadingPath] = useState('');
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; relPath: string } | null>(null);
 
   const files = changes.files ?? [];
   const machines = ctx.machines ?? [];
-  const scheme: IDEScheme = preferredIDE || ctx.ideScheme || 'cursor';
-  const effectiveLocalId = resolveClientLocalMachineId({ machines, storedLocalId: storedLocalId || ctx.localMachineId });
+  const scheme: IDEScheme = preferredIDE || ctx.ideScheme || 'vscode';
+  const effectiveLocalId = resolveClientLocalMachineId({
+    machines,
+    storedLocalId: storedLocalId || ctx.localMachineId,
+    hubCurrentMachineId: ctx.hubCurrentMachineId,
+  });
   const customAlias = useMemo(() => {
     void sshAliasRev;
     return ctx.machineId ? getCustomSshAlias(ctx.machineId) : '';
@@ -63,6 +69,7 @@ export function FolderChangesCard({
           projectRoots: ctx.projectRoots,
           machineId: ctx.machineId,
           localMachineId: effectiveLocalId,
+          hubCurrentMachineId: ctx.hubCurrentMachineId,
           machines,
           recommendedSshHost: ctx.recommendedSshHost,
           customSshHost: customAlias,
@@ -121,7 +128,7 @@ export function FolderChangesCard({
         <button
           type="button"
           className="fc-hd"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => setFolderChangesCollapsed(taskId, open)}
           aria-expanded={open}
         >
           {open ? <ChevronDown size={13} strokeWidth={1.8} className="muted" /> : <ChevronRight size={13} strokeWidth={1.8} className="muted" />}

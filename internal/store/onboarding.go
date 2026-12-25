@@ -20,16 +20,17 @@ import (
 // DynamicNetworkSettings persists Hub-managed sharing and display settings in hub_settings
 // without modifying hub.yaml.
 type DynamicNetworkSettings struct {
-	HubDisplayAlias        string   `json:"hubDisplayAlias,omitempty"`
-	WorkspaceName          string   `json:"workspaceName,omitempty"`
-	DiscoveryID            string   `json:"discoveryId,omitempty"`
-	DutyPriority           []string `json:"dutyPriority,omitempty"`
-	RemovedMachines        []string `json:"removedMachines,omitempty"`
-	ExternalGatewayEnabled *bool    `json:"externalGatewayEnabled,omitempty"`
-	ExtraOrigins           []string `json:"extraOrigins,omitempty"`
-	ExtraLogins            []string `json:"extraLogins,omitempty"`
-	TailscaleOrigin        string   `json:"tailscaleOrigin,omitempty"`
-	TailscaleShared        bool     `json:"tailscaleShared,omitempty"`
+	HubDisplayAlias        string             `json:"hubDisplayAlias,omitempty"`
+	WorkspaceName          string             `json:"workspaceName,omitempty"`
+	DiscoveryID            string             `json:"discoveryId,omitempty"`
+	DutyPriority           []string           `json:"dutyPriority,omitempty"`
+	RemovedMachines        []string           `json:"removedMachines,omitempty"`
+	PreferredIDE           protocol.IDEScheme `json:"preferredIde,omitempty"`
+	ExternalGatewayEnabled *bool              `json:"externalGatewayEnabled,omitempty"`
+	ExtraOrigins           []string           `json:"extraOrigins,omitempty"`
+	ExtraLogins            []string           `json:"extraLogins,omitempty"`
+	TailscaleOrigin        string             `json:"tailscaleOrigin,omitempty"`
+	TailscaleShared        bool               `json:"tailscaleShared,omitempty"`
 }
 
 // ClientTokenInfo identifies an authenticated client token record.
@@ -321,6 +322,7 @@ func (s *Store) UpdateDynamicNetworkSettings(
 			Payload: map[string]any{
 				"workspaceName":   cur.WorkspaceName,
 				"hubDisplayAlias": cur.HubDisplayAlias,
+				"preferredIde":    cur.PreferredIDE,
 				"tailscaleShared": cur.TailscaleShared,
 				"tailscaleOrigin": cur.TailscaleOrigin,
 			},

@@ -177,6 +177,7 @@ type SetupStatusView struct {
 	DutyPriority        []string     `json:"dutyPriority,omitempty"`
 	ActiveDutyMachineID string       `json:"activeDutyMachineId,omitempty"`
 	HubOrigin           string       `json:"hubOrigin,omitempty"`
+	PreferredIDE        IDEScheme    `json:"preferredIde,omitempty"`
 	TailscaleAvailable  bool         `json:"tailscaleAvailable"`
 	TailscaleShared     bool         `json:"tailscaleShared"`
 	TailscaleOrigin     string       `json:"tailscaleOrigin,omitempty"`
@@ -1554,6 +1555,7 @@ type NetworkSettingsView struct {
 	DiscoveryID            string       `json:"discoveryId,omitempty"`
 	DutyPriority           []string     `json:"dutyPriority,omitempty"`
 	ActiveDutyMachineID    string       `json:"activeDutyMachineId,omitempty"`
+	PreferredIDE           IDEScheme    `json:"preferredIde,omitempty"`
 	ExternalGatewayEnabled bool         `json:"externalGatewayEnabled"`
 	ExternalGatewayCount   int          `json:"externalGatewayCount"`
 	HubOrigin              string       `json:"hubOrigin"`
@@ -1569,10 +1571,11 @@ type NetworkSettingsView struct {
 
 // UpdateNetworkSettingsRequest updates workspace display name, controller priority, and gateway toggle.
 type UpdateNetworkSettingsRequest struct {
-	WorkspaceName          *string  `json:"workspaceName,omitempty"`
-	DutyPriority           []string `json:"dutyPriority,omitempty"`
-	ExternalGatewayEnabled *bool    `json:"externalGatewayEnabled,omitempty"`
-	HubDisplayAlias        *string  `json:"hubDisplayAlias,omitempty"`
+	WorkspaceName          *string    `json:"workspaceName,omitempty"`
+	DutyPriority           []string   `json:"dutyPriority,omitempty"`
+	ExternalGatewayEnabled *bool      `json:"externalGatewayEnabled,omitempty"`
+	HubDisplayAlias        *string    `json:"hubDisplayAlias,omitempty"`
+	PreferredIDE           *IDEScheme `json:"preferredIde,omitempty"`
 }
 
 // TailscaleEnableRequest requests enabling Tailscale Serve multi-machine sharing.

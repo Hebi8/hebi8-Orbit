@@ -13,6 +13,7 @@ import {
 import { recordObservedHubSeq } from '../lib/freshness';
 import { agentAuthSessionKey, mergeAgentAuthSession } from '../lib/v41';
 import { defaultCurfew, isCurfewActive, orbitPhase, type CurfewCutoff, type OrbitPhase } from '../lib/orbit';
+import { isValidIDEScheme } from '../lib/ide';
 import { isPreview, workspaceKey } from '../preview/mode';
 
 export type ThemeMode = 'dark' | 'light';
@@ -97,6 +98,8 @@ function readJSON<T>(key: string, fallback: T): T {
 
 const PROMPT_CACHE_KEY = 'orbit.promptCache';
 const PROMPT_CACHE_MAX = 400;
+const FOLDER_CHANGES_COLLAPSED_KEY = 'orbit.folderChangesCollapsed';
+const FOLDER_CHANGES_COLLAPSED_MAX = 200;
 const REVIEW_RATIO_MIN = 36;
 const REVIEW_RATIO_MAX = 78;
 
@@ -176,6 +179,7 @@ interface WorkbenchState {
   workspaceNameOverride: string;
   expandedProjects: Record<string, boolean>;
   expandedParents: Record<string, boolean>;
+  folderChangesCollapsed: Record<string, boolean>;
   failoverBannerDismissedKey: string | null;
   promptCache: Record<string, string>;
   seenTasks: Record<string, number>;
@@ -219,6 +223,7 @@ interface WorkbenchState {
   setParentExpanded: (parentTaskId: string, open: boolean) => void;
   toggleParentExpanded: (parentTaskId: string) => void;
   ensureParentExpanded: (parentTaskId: string) => void;
+  setFolderChangesCollapsed: (taskId: string, collapsed: boolean) => void;
   dismissFailoverBanner: (key: string) => void;
   rememberPrompt: (key: string, body: string) => void;
   markTaskSeen: (taskId: string, watermark: number) => void;
@@ -288,11 +293,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   agentAuthSessionsById: {},
   hubMigration: null,
   localMachineId: readLS('orbit.localMachineId', ''),
-  preferredIDE: (readLS('orbit.preferredIDE', 'cursor') as IDEScheme) || 'cursor',
+  preferredIDE: (() => {
+    const raw = readLS('orbit.preferredIDE', '');
+    return isValidIDEScheme(raw) ? raw : 'vscode';
+  })(),
   sshAliasRev: 0,
   workspaceNameOverride: readLS('orbit.workspaceName', ''),
   expandedProjects: readJSON<Record<string, boolean>>('orbit.expandedProjects', {}),
   expandedParents: readJSON<Record<string, boolean>>('orbit.expandedParents', {}),
+  folderChangesCollapsed: readJSON<Record<string, boolean>>(FOLDER_CHANGES_COLLAPSED_KEY, {}),
   failoverBannerDismissedKey: null,
   promptCache: readJSON<Record<string, string>>(PROMPT_CACHE_KEY, {}),
   seenTasks: seenSyncClient.getSeenTasks(),
@@ -469,6 +478,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   ensureParentExpanded: (parentTaskId) => {
     if (!parentTaskId || get().expandedParents[parentTaskId]) return;
     get().setParentExpanded(parentTaskId, true);
+  },
+  setFolderChangesCollapsed: (taskId, collapsed) => {
+    if (!taskId) return;
+    const cur = get().folderChangesCollapsed;
+    if (Boolean(cur[taskId]) === collapsed) return;
+    const next: Record<string, boolean> = { ...cur };
+    if (collapsed) {
+      delete next[taskId];
+      next[taskId] = true;
+      const keys = Object.keys(next);
+      if (keys.length > FOLDER_CHANGES_COLLAPSED_MAX) {
+        for (const k of keys.slice(0, keys.length - FOLDER_CHANGES_COLLAPSED_MAX)) {
+          delete next[k];
+        }
+      }
+    } else {
+      delete next[taskId];
+    }
+    writeLS(FOLDER_CHANGES_COLLAPSED_KEY, JSON.stringify(next));
+    set({ folderChangesCollapsed: next });
   },
   dismissFailoverBanner: (key) => set({ failoverBannerDismissedKey: key }),
   rememberPrompt: (key, body) => {

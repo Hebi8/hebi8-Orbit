@@ -177,8 +177,10 @@ func (b *desktopBridge) RevealLocalPath(ctx context.Context, path string) error 
 }
 
 func (b *desktopBridge) OpenInIDE(ctx context.Context, req OpenIDERequest) (OpenIDEResponse, error) {
-	if _, err := b.authorize(ctx); err != nil {
+	hub, err := b.authorize(ctx)
+	if err != nil {
 		return OpenIDEResponse{}, err
 	}
+	req = downgradeSelfSSHIDERequest(req, resolveLocalRunnerMachineID(b.configDir, hub))
 	return openIDEWithLookup(ctx, req, findIDECLI, openExternal)
 }

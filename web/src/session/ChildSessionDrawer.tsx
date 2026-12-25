@@ -275,6 +275,7 @@ export function ChildSessionDrawer({
     nativeMachineId,
     boot.machines,
     !childTaskId && !!nativeMember && !!nativeMachineId,
+    boot.setup?.currentMachineId,
   );
 
   // Native subagent / swarm member read-only inspection view
@@ -327,6 +328,7 @@ export function ChildSessionDrawer({
               machineId={nativeMachineId}
               worktreePath={nativeWorktreePath}
               machines={boot.machines}
+              hubCurrentMachineId={boot.setup?.currentMachineId}
               ideScheme={parentIdeScheme}
               recommendedSshHost={nativeSshHost}
             >

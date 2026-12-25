@@ -67,6 +67,7 @@ function BoardMessageMd({
   childrenList,
   members,
   machines,
+  hubCurrentMachineId,
   ideScheme,
   parentRecommendedSsh,
 }: {
@@ -79,6 +80,7 @@ function BoardMessageMd({
   childrenList: ChildTaskView[];
   members: BoardMemberCursor[];
   machines: MachineView[];
+  hubCurrentMachineId?: string;
   ideScheme?: IDEScheme;
   parentRecommendedSsh?: string;
 }) {
@@ -96,7 +98,12 @@ function BoardMessageMd({
     [authorName, parentTaskId, parentTaskTitle, parentMachineId, parentWorktreePath, childrenList, members],
   );
   const machineDiffers = !!senderCtx.machineId && senderCtx.machineId !== parentMachineId;
-  const senderSshHost = useMdLinkRecommendedSshHost(senderCtx.machineId, machines, machineDiffers);
+  const senderSshHost = useMdLinkRecommendedSshHost(
+    senderCtx.machineId,
+    machines,
+    machineDiffers,
+    hubCurrentMachineId,
+  );
 
   return (
     <MdLinkProvider
@@ -104,6 +111,7 @@ function BoardMessageMd({
       machineId={senderCtx.machineId}
       worktreePath={senderCtx.worktreePath}
       machines={machines}
+      hubCurrentMachineId={hubCurrentMachineId}
       ideScheme={ideScheme}
       recommendedSshHost={machineDiffers ? senderSshHost : parentRecommendedSsh}
     >
@@ -121,6 +129,7 @@ export function BoardPanel({
   fallbackMembers,
   childrenList = [],
   machines = [],
+  hubCurrentMachineId,
   machineId,
   worktreePath,
   ideScheme,
@@ -137,6 +146,7 @@ export function BoardPanel({
   fallbackMembers: BoardMemberCursor[];
   childrenList?: ChildTaskView[];
   machines?: MachineView[];
+  hubCurrentMachineId?: string;
   machineId?: string;
   worktreePath?: string;
   ideScheme?: IDEScheme;
@@ -150,7 +160,7 @@ export function BoardPanel({
   const resting = useResting();
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const ime = useImeGuard();
-  const recommendedSshHost = useMdLinkRecommendedSshHost(machineId, machines);
+  const recommendedSshHost = useMdLinkRecommendedSshHost(machineId, machines, true, hubCurrentMachineId);
   const members = board?.members ?? fallbackMembers;
   const [olderMessages, setOlderMessages] = useState<TaskBoardResponse['messages']>([]);
   const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
@@ -425,6 +435,7 @@ export function BoardPanel({
                       childrenList={childrenList}
                       members={members}
                       machines={machines}
+                      hubCurrentMachineId={hubCurrentMachineId}
                       ideScheme={ideScheme}
                       parentRecommendedSsh={recommendedSshHost}
                     />

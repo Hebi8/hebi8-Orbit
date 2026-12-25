@@ -839,3 +839,76 @@ func TestResolveGatewayArmExternalURL(t *testing.T) {
 		})
 	}
 }
+
+func TestLoopbackGatewayLocalMachineMetaInjection(t *testing.T) {
+	baseHTML := []byte(`<!doctype html><html><head><title>Orbit</title></head><body><div id="root"></div></body></html>`)
+	withLocal := string(injectHubOriginMeta(baseHTML, "https://orbit.example.ts.net", `mac-"mini"`))
+	if !strings.Contains(withLocal, `<meta name="orbit-hub-origin" content="https://orbit.example.ts.net">`) {
+		t.Fatalf("missing orbit-hub-origin meta: %s", withLocal)
+	}
+	if !strings.Contains(withLocal, `<meta name="orbit-local-machine-id" content="mac-&#34;mini&#34;">`) {
+		t.Fatalf("missing escaped orbit-local-machine-id meta: %s", withLocal)
+	}
+	withoutLocal := string(injectHubOriginMeta(baseHTML, "https://orbit.example.ts.net", ""))
+	if strings.Contains(withoutLocal, `orbit-local-machine-id`) {
+		t.Fatalf("expected no orbit-local-machine-id meta when empty: %s", withoutLocal)
+	}
+
+	cfgDir := t.TempDir()
+	const hubURL = "https://orbit.example.ts.net"
+	gw, err := NewLoopbackGateway(LoopbackGatewayOptions{
+		CacheDir: t.TempDir(),
+		DistFS: fstest.MapFS{
+			"index.html": {Data: baseHTML},
+		},
+		GetLocalMachineID: func() string {
+			return resolveLocalRunnerMachineID(cfgDir, hubURL)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gw.SetTarget(hubURL, "ock_test_token", "remote")
+
+	// When RunLocalRunner=true, index.html MUST include both orbit-hub-origin and orbit-local-machine-id.
+	if err := SaveClientConfig(cfgDir, ClientConfig{
+		HubURL:         hubURL,
+		Mode:           "remote",
+		MachineID:      "mac-node",
+		RunLocalRunner: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(gw.Origin() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body1), `<meta name="orbit-local-machine-id" content="mac-node">`) {
+		t.Fatalf("expected orbit-local-machine-id when RunLocalRunner=true, got: %s", body1)
+	}
+
+	// Viewer-only mode (RunLocalRunner=false) MUST NOT inject orbit-local-machine-id.
+	if err := SaveClientConfig(cfgDir, ClientConfig{
+		HubURL:         hubURL,
+		Mode:           "remote",
+		MachineID:      "mac-node",
+		RunLocalRunner: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := http.Get(gw.Origin() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if !strings.Contains(string(body2), `<meta name="orbit-hub-origin" content="`+hubURL+`">`) {
+		t.Fatalf("missing orbit-hub-origin in viewer-only mode: %s", body2)
+	}
+	if strings.Contains(string(body2), `orbit-local-machine-id`) {
+		t.Fatalf("unexpected orbit-local-machine-id in viewer-only mode: %s", body2)
+	}
+}

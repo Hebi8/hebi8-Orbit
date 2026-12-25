@@ -15,6 +15,7 @@ export function openInIDE(jump: IDEJumpResult): void {
       .openDesktopInIDE({
         scheme: jump.scheme,
         mode: jump.mode,
+        targetMachine: jump.targetMachine || undefined,
         workspaceRoot: jump.workspaceRoot,
         filePath: jump.resolvedPath,
         line: jump.line,

@@ -64,26 +64,28 @@ type hubAssetMeta struct {
 
 // LoopbackGatewayOptions configures a dedicated 127.0.0.1 workbench gateway.
 type LoopbackGatewayOptions struct {
-	CacheDir     string
-	PortFile     string
-	DistFS       fs.FS
-	GetSetupPort func() int
-	HTTPClient   *http.Client
-	WSDialer     func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
+	CacheDir          string
+	PortFile          string
+	DistFS            fs.FS
+	GetSetupPort      func() int
+	GetLocalMachineID func() string
+	HTTPClient        *http.Client
+	WSDialer          func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
 }
 
 // LoopbackGateway serves the Orbit web shell permanently from 127.0.0.1:<port>,
 // injects credentials upstream with strict capability-auth guards,
 // tunnels /ws/* full-duplex, and atomically hot-syncs Hub static assets to disk.
 type LoopbackGateway struct {
-	ln           net.Listener
-	srv          *http.Server
-	origin       string
-	cacheDir     string
-	distFS       fs.FS
-	getSetupPort func() int
-	httpClient   *http.Client
-	wsDialer     func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
+	ln                net.Listener
+	srv               *http.Server
+	origin            string
+	cacheDir          string
+	distFS            fs.FS
+	getSetupPort      func() int
+	getLocalMachineID func() string
+	httpClient        *http.Client
+	wsDialer          func(ctx context.Context, scheme, hostPort, serverName string) (net.Conn, error)
 
 	primarySecret string
 
@@ -155,13 +157,14 @@ func NewLoopbackGateway(opts LoopbackGatewayOptions) (*LoopbackGateway, error) {
 		}
 	}
 	gw := &LoopbackGateway{
-		ln:            ln,
-		origin:        "http://" + ln.Addr().String(),
-		cacheDir:      cacheDir,
-		distFS:        opts.DistFS,
-		getSetupPort:  opts.GetSetupPort,
-		httpClient:    client,
-		wsDialer:      opts.WSDialer,
+		ln:                ln,
+		origin:            "http://" + ln.Addr().String(),
+		cacheDir:          cacheDir,
+		distFS:            opts.DistFS,
+		getSetupPort:      opts.GetSetupPort,
+		getLocalMachineID: opts.GetLocalMachineID,
+		httpClient:        client,
+		wsDialer:          opts.WSDialer,
 		primarySecret: secret,
 		activeWS:      make(map[uint64]map[io.Closer]struct{}),
 		bootNonces:    make(map[string]bootNonceEntry),
@@ -781,8 +784,12 @@ func (g *LoopbackGateway) handleIndex(w http.ResponseWriter, r *http.Request) {
 		g.TriggerAssetSync(hubURL)
 	}
 	data := g.readIndexHTML(hubURL)
-	if hubURL != "" {
-		data = injectHubOriginMeta(data, hubURL)
+	localMachineID := ""
+	if g.getLocalMachineID != nil {
+		localMachineID = strings.TrimSpace(g.getLocalMachineID())
+	}
+	if hubURL != "" || localMachineID != "" {
+		data = injectHubOriginMeta(data, hubURL, localMachineID)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -807,11 +814,22 @@ func (g *LoopbackGateway) readIndexHTML(hubURL string) []byte {
 	return []byte(`<!doctype html><html><head><meta charset="utf-8"><title>hebi8/orbit</title></head><body><div id="root">Orbit offline shell</div></body></html>`)
 }
 
-func injectHubOriginMeta(indexHTML []byte, hubURL string) []byte {
-	if hubURL == "" {
+func injectHubOriginMeta(indexHTML []byte, hubURL, localMachineID string) []byte {
+	var buf bytes.Buffer
+	if hubURL != "" {
+		buf.WriteString(`<meta name="orbit-hub-origin" content="`)
+		buf.WriteString(html.EscapeString(hubURL))
+		buf.WriteString(`">`)
+	}
+	if mid := strings.TrimSpace(localMachineID); mid != "" {
+		buf.WriteString(`<meta name="orbit-local-machine-id" content="`)
+		buf.WriteString(html.EscapeString(mid))
+		buf.WriteString(`">`)
+	}
+	metaTag := buf.Bytes()
+	if len(metaTag) == 0 {
 		return indexHTML
 	}
-	metaTag := []byte(`<meta name="orbit-hub-origin" content="` + html.EscapeString(hubURL) + `">`)
 	lower := bytes.ToLower(indexHTML)
 	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
 		out := make([]byte, 0, len(indexHTML)+len(metaTag)+1)

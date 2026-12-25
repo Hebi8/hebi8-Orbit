@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 type OpenIDERequest struct {
 	Scheme          string `json:"scheme"`
 	Mode            string `json:"mode"`
+	TargetMachine   string `json:"targetMachine,omitempty"`
 	WorkspaceRoot   string `json:"workspaceRoot,omitempty"`
 	FilePath        string `json:"filePath,omitempty"`
 	Line            int    `json:"line,omitempty"`
@@ -69,17 +71,93 @@ func formatIDEFileTarget(filePath string, line, column int) string {
 	return fmt.Sprintf("%s:%d", filePath, line)
 }
 
+func normalizeLocalIDEScheme(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "vscode", "code":
+		return "vscode"
+	case "cursor":
+		return "cursor"
+	case "antigravity":
+		return "antigravity"
+	case "zed":
+		return "zed"
+	default:
+		return "vscode"
+	}
+}
+
+func encodeIDEURIPathSegments(rawPath string) string {
+	if !strings.HasPrefix(rawPath, "/") {
+		rawPath = "/" + rawPath
+	}
+	parts := strings.Split(rawPath, "/")
+	for i := 1; i < len(parts); i++ {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "/")
+}
+
+func buildLocalIDEURI(scheme, targetPath string, line, column int) string {
+	encoded := encodeIDEURIPathSegments(targetPath)
+	suffix := ""
+	if line > 0 {
+		if column > 0 {
+			suffix = fmt.Sprintf(":%d:%d", line, column)
+		} else {
+			suffix = fmt.Sprintf(":%d", line)
+		}
+	}
+	return fmt.Sprintf("%s://file%s%s", normalizeLocalIDEScheme(scheme), encoded, suffix)
+}
+
+// downgradeSelfSSHIDERequest converts an SSH IDE request targeting this physical machine
+// (strictly verified by targetMachine == localMachineID and on-disk path existence) into a
+// direct local IDE open, preventing self-SSH loops over Tailscale without ever short-circuiting
+// genuine remote machines that happen to share a path like /tmp.
+func downgradeSelfSSHIDERequest(req OpenIDERequest, localMachineID string) OpenIDERequest {
+	if !strings.EqualFold(strings.TrimSpace(req.Mode), "ssh") {
+		return req
+	}
+	localID := strings.TrimSpace(localMachineID)
+	targetID := strings.TrimSpace(req.TargetMachine)
+	if localID == "" || targetID == "" || targetID != localID {
+		return req
+	}
+	filePath, fileOK := canRevealLocalPath(req.FilePath)
+	wsRoot, wsOK := canRevealLocalPath(req.WorkspaceRoot)
+	if !fileOK && !wsOK {
+		return req
+	}
+	req.Mode = "local"
+	req.SSHHost = ""
+	req.RemoteAuthority = ""
+	if fileOK {
+		req.FilePath = filePath
+	}
+	if wsOK {
+		req.WorkspaceRoot = wsRoot
+	}
+	uriPath := filePath
+	uriLine, uriCol := req.Line, req.Column
+	if !fileOK {
+		uriPath = wsRoot
+		uriLine, uriCol = 0, 0
+	}
+	req.FallbackURI = buildLocalIDEURI(req.Scheme, uriPath, uriLine, uriCol)
+	return req
+}
+
 func findIDECLI(scheme string) string {
 	var binName, macAppPath string
-	switch strings.ToLower(strings.TrimSpace(scheme)) {
-	case "vscode", "code":
-		binName, macAppPath = "code", "Visual Studio Code.app/Contents/Resources/app/bin/code"
+	switch normalizeLocalIDEScheme(scheme) {
+	case "cursor":
+		binName, macAppPath = "cursor", "Cursor.app/Contents/Resources/app/bin/cursor"
 	case "antigravity":
 		binName, macAppPath = "antigravity", "Antigravity.app/Contents/Resources/app/bin/antigravity"
 	case "zed":
 		binName, macAppPath = "zed", "Zed.app/Contents/MacOS/cli"
 	default:
-		binName, macAppPath = "cursor", "Cursor.app/Contents/Resources/app/bin/cursor"
+		binName, macAppPath = "code", "Visual Studio Code.app/Contents/Resources/app/bin/code"
 	}
 	if p, err := exec.LookPath(binName); err == nil && p != "" {
 		return p
