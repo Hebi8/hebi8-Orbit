@@ -104,3 +104,66 @@ it('invalidates goals on a new attempt', () => {
   ]);
   expect(invKeys).toContainEqual(['task-goals', 'tsk_reset']);
 });
+
+it('supports collapsed-header quick start and pivot with IME guard and read-only disabling', async () => {
+  let trailState = { activeGoalId: '', goalTrail: [] };
+  vi.spyOn(api, 'getTaskGoals').mockImplementation(async () => trailState);
+  const updateSpy = vi.spyOn(api, 'updateTaskGoals').mockImplementation(async (_id, req) => {
+    trailState = req.action === 'start'
+      ? { activeGoalId: 'goal_a', goalTrail: [{ id: 'goal_a', title: req.title, state: 'active', updatedAt: 1000 }] }
+      : {
+          activeGoalId: 'goal_b',
+          goalTrail: [
+            { id: 'goal_a', title: '打通入口闭环', state: 'pivoted', updatedAt: 1000 },
+            { id: 'goal_b', title: req.title, state: 'active', previousGoalId: req.goalId, updatedAt: 2000 },
+          ],
+        };
+    return trailState;
+  });
+
+  const view = mountWithQuery(createElement(GoalTrailPanel, { taskId: 'tsk_goal_quick' }));
+  try {
+    await vi.waitFor(() => expect(view.container.querySelector('.goal-trail-hd-acts button')).toBeTruthy());
+    const findHdBtn = (label) => [...view.container.querySelectorAll('.goal-trail-hd-acts button')].find((b) => b.textContent?.trim() === label);
+    expect(findHdBtn('转向')).toBeUndefined();
+
+    await act(async () => findHdBtn('新目标').click());
+    const startInput = view.container.querySelector('input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(startInput), 'value').set.call(startInput, '  打通入口闭环  ');
+      startInput.dispatchEvent(new Event('input', { bubbles: true }));
+      startInput.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+      startInput.dispatchEvent(new Event('compositionend', { bubbles: true }));
+      const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      startInput.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(true);
+    });
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    await act(async () => view.container.querySelector('form.goal-trail-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(updateSpy).toHaveBeenCalledWith('tsk_goal_quick', { action: 'start', title: '打通入口闭环' });
+
+    await vi.waitFor(() => expect(findHdBtn('转向')).toBeTruthy());
+    await act(async () => {
+      view.container.querySelector('.goal-trail-toggle').click();
+    });
+    await act(async () => findHdBtn('转向').click());
+    const pivotInput = view.container.querySelector('input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(pivotInput), 'value').set.call(pivotInput, '转向后目标');
+      pivotInput.dispatchEvent(new Event('input', { bubbles: true }));
+      view.container.querySelector('form.goal-trail-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(updateSpy).toHaveBeenLastCalledWith('tsk_goal_quick', { action: 'pivot', goalId: 'goal_a', title: '转向后目标' });
+  } finally {
+    view.unmount();
+  }
+
+  const roView = mountWithQuery(createElement(GoalTrailPanel, { taskId: 'tsk_goal_quick', displayOnly: true }));
+  try {
+    await vi.waitFor(() => expect(roView.container.querySelectorAll('.goal-trail-hd-acts button').length).toBe(2));
+    expect([...roView.container.querySelectorAll('.goal-trail-hd-acts button')].every((b) => b.disabled)).toBe(true);
+  } finally {
+    roView.unmount();
+  }
+});

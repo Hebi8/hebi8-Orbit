@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, GitBranch, Sparkles, X, Zap } from 'lucide-react';
+import { ArrowRight, FoldVertical, GitBranch, Sparkles, X, Zap } from 'lucide-react';
 import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
 import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
@@ -305,16 +305,36 @@ function Hebi8MainView({
       <PageHeader
         hideCmdK
         right={
-          <button
-            type="button"
-            className={`ib ${drawerOpen ? 'on' : ''}`}
-            title="上下文节点树"
-            aria-label="上下文节点树"
-            aria-pressed={drawerOpen}
-            onClick={() => setDrawerOpen((v) => !v)}
-          >
-            <GitBranch size={15} strokeWidth={1.7} />
-          </button>
+          <>
+            {Boolean(lineSummary.shouldSuggestFold) && !readOnly && !busy && (
+              <button
+                type="button"
+                className="btn ghost sm h8-suggest-fold-btn"
+                disabled={foldMut.isPending}
+                title={`当前活跃段已累积 ${pendingTurns} 轮，点击立即折叠归档为新节点`}
+                onClick={() => foldMut.mutate()}
+              >
+                <FoldVertical size={13} strokeWidth={1.7} aria-hidden="true" />
+                <span>
+                  {foldMut.isPending
+                    ? '折叠中…'
+                    : pendingTurns > 0
+                      ? `建议折叠 · ${pendingTurns} 轮`
+                      : '建议折叠'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`ib ${drawerOpen ? 'on' : ''}`}
+              title="上下文节点树"
+              aria-label="上下文节点树"
+              aria-pressed={drawerOpen}
+              onClick={() => setDrawerOpen((v) => !v)}
+            >
+              <GitBranch size={15} strokeWidth={1.7} />
+            </button>
+          </>
         }
       >
         <div className="h8-head-title">

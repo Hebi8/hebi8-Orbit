@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Compass, Plus } from 'lucide-react';
 import type {
@@ -10,6 +10,7 @@ import type {
 } from '../generated/protocol';
 import { useTaskGoals, useWorkReadOnly } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
+import { useImeGuard } from '../lib/ime';
 import { correlateSegmentsForGoal } from '../session/milestonePreset';
 import { toast } from '../store/useWorkbenchStore';
 
@@ -37,6 +38,8 @@ export function GoalTrailPanel({
 }) {
   const qc = useQueryClient();
   const resting = useWorkReadOnly(displayOnly);
+  const ime = useImeGuard();
+  const inputRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(defaultOpen);
   const [mode, setMode] = useState<'none' | 'start' | 'pivot'>('none');
   const [pivotGoalId, setPivotGoalId] = useState<string | null>(null);
@@ -50,6 +53,12 @@ export function GoalTrailPanel({
     [trail, activeGoalId],
   );
   const byId = useMemo(() => new Map(trail.map((g) => [g.id, g])), [trail]);
+
+  useEffect(() => {
+    if (open && mode !== 'none') {
+      inputRef.current?.focus();
+    }
+  }, [open, mode, pivotGoalId]);
 
   const mut = useMutation({
     networkMode: 'always',
@@ -71,6 +80,32 @@ export function GoalTrailPanel({
   });
 
   if (!taskId) return null;
+
+  const openStartForm = () => {
+    if (open && mode === 'start') {
+      setMode('none');
+      setPivotGoalId(null);
+      setDraftTitle('');
+      return;
+    }
+    setOpen(true);
+    setPivotGoalId(null);
+    setMode('start');
+    setDraftTitle('');
+  };
+
+  const openPivotForm = (goalId: string) => {
+    if (open && mode === 'pivot' && pivotGoalId === goalId) {
+      setMode('none');
+      setPivotGoalId(null);
+      setDraftTitle('');
+      return;
+    }
+    setOpen(true);
+    setPivotGoalId(goalId);
+    setMode('pivot');
+    setDraftTitle('');
+  };
 
   const submitForm = (e: React.FormEvent) => {
     e.preventDefault();
@@ -108,30 +143,48 @@ export function GoalTrailPanel({
           </span>
           {trail.length > 0 && <span className="goal-trail-cnt mono">{trail.length}</span>}
         </button>
-        {open && (
+        <div className="goal-trail-hd-acts">
+          {activeGoal && (
+            <button
+              type="button"
+              className="btn ghost sm goal-trail-hd-btn"
+              disabled={resting || mut.isPending}
+              title={resting ? '休眠期间只读' : '基于当前目标转向为新目标'}
+              onClick={() => openPivotForm(activeGoal.id)}
+            >
+              转向
+            </button>
+          )}
           <button
             type="button"
-            className="btn ghost sm"
+            className="btn ghost sm goal-trail-hd-btn"
             disabled={resting || mut.isPending}
             title={resting ? '休眠期间只读' : '开启新目标（若有进行中目标将自动暂存）'}
-            onClick={() => {
-              setPivotGoalId(null);
-              setMode((m) => (m === 'start' ? 'none' : 'start'));
-              setDraftTitle('');
-            }}
+            onClick={openStartForm}
           >
-            <Plus size={12} strokeWidth={1.8} />
+            <Plus size={12} strokeWidth={1.8} aria-hidden="true" />
             <span>新目标</span>
           </button>
-        )}
+        </div>
       </div>
 
       {open && (
         <div className="goal-trail-body">
           {mode !== 'none' && (
-            <form className="goal-trail-form" onSubmit={submitForm}>
+            <form
+              className="goal-trail-form"
+              {...ime.compositionProps}
+              onKeyDownCapture={(e) => {
+                if (!ime.isImeEnter(e)) return;
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.preventDefault();
+                e.stopPropagation();
+              }}
+              onSubmit={submitForm}
+            >
               <input
+                ref={inputRef}
                 type="text"
+                autoFocus
                 aria-label={mode === 'pivot' ? '转向后的新目标标题' : '新目标标题'}
                 placeholder={mode === 'pivot' ? '输入转向后的新目标…' : '输入当前阶段目标…'}
                 value={draftTitle}
@@ -194,16 +247,7 @@ export function GoalTrailPanel({
                             type="button"
                             className="btn ghost sm"
                             disabled={resting || mut.isPending}
-                            onClick={() => {
-                              if (mode === 'pivot' && pivotGoalId === g.id) {
-                                setMode('none');
-                                setPivotGoalId(null);
-                              } else {
-                                setMode('pivot');
-                                setPivotGoalId(g.id);
-                              }
-                              setDraftTitle('');
-                            }}
+                            onClick={() => openPivotForm(g.id)}
                           >
                             转向
                           </button>

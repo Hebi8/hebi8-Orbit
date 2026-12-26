@@ -2323,6 +2323,20 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .h8-suggest-pill:hover:not(:disabled) {
   border-color: var(--accent);
 }
+.h8-suggest-fold-btn {
+  height: 24px;
+  padding: 0 9px;
+  margin-right: 4px;
+  font-size: 11.5px;
+  color: var(--fg2);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  border: 1px solid var(--line);
+}
+.h8-suggest-fold-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  border-color: var(--line2);
+  color: var(--fg);
+}
 .h8-hdr-btn {
   display: inline-flex; align-items: center; gap: 5px; height: 27px; padding: 0 9px;
   border-radius: 7px; border: 1px solid var(--line); background: transparent;
@@ -4884,6 +4898,33 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .rule-impact strong { display: block; color: var(--warn); font-weight: 500; margin-bottom: 3px; }
 .decision-editor, .context-actions { margin-top: 7px; }
+.decision-create-form {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 0 6px;
+  background: var(--filament) top / 100% 1px no-repeat;
+}
+.decision-create-form fieldset {
+  min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
+}
+.decision-create-form fieldset:disabled { opacity: 0.55; }
+.decision-create-form input.field {
+  font-size: 11.5px; padding: 5px 8px; background: var(--hover);
+}
+.decision-replace-target { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; }
+.decision-replace-target .arch-drop-wrap { width: 100%; min-width: 0; }
+.decision-replace-target .arch-drop-btn { width: 100%; justify-content: space-between; height: 25px; font-size: 11.5px; }
+.decision-replace-target .arch-drop-menu { min-width: 140px; max-width: 210px; max-height: min(210px, 36dvh); }
+.decision-replace-target .arch-drop-item .ell { white-space: normal; overflow-wrap: anywhere; }
+.decision-kind-seg { display: flex; flex-wrap: wrap; gap: 3px; }
+.decision-kind-btn {
+  height: 22px; padding: 0 8px; border-radius: 99px;
+  font-size: 11px; color: var(--muted);
+  border: 1px solid transparent; background: transparent;
+  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+.decision-kind-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.decision-kind-btn.on { background: var(--hover2); color: var(--fg); border-color: var(--line2); }
+.decision-kind-btn:disabled { opacity: 0.45; }
 .context-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .context-actions .btn { border-radius: 99px; height: 24px; }
 .decision-ledger .flink:hover, .rule-quotes summary:hover, .child-relations :is(summary, button, a):hover { color: var(--fg); }
@@ -5210,6 +5251,17 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   font-size: 10.5px;
   color: var(--faint);
   flex: none;
+}
+.goal-trail-hd-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.goal-trail-hd-btn {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
 }
 .goal-trail-body {
   display: flex;
