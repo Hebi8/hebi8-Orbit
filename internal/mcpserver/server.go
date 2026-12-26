@@ -21,6 +21,11 @@ const (
 	serverVersion          = "0.3.2"
 	maxHeaderBytes         = 16 * 1024
 	maxFrameBytes          = 4 * 1024 * 1024
+
+	ProfileTop      = "top"
+	ProfileChild    = "child"
+	ProfileReviewer = "reviewer"
+	ProfilePA       = "pa"
 )
 
 // DelegateBackend executes the 5 Orbit sub-session delegation operations against the local Runner socket.
@@ -97,20 +102,42 @@ func (b *SocketBackend) CallDelegate(ctx context.Context, action string, payload
 	return raw, nil
 }
 
-// Server implements a lightweight JSON-RPC 2.0 stdio MCP server exposing exactly 5 Orbit sub-session tools.
+// Server implements a lightweight JSON-RPC 2.0 stdio MCP server exposing Orbit
+// sub-session, board, and session bus tools scoped by profile.
 type Server struct {
 	backend DelegateBackend
+	profile string
 	stderr  io.Writer
 }
 
-// New creates a new Orbit MCP stdio server.
+// New creates a new Orbit MCP stdio server using the full top-level tool profile.
 func New(backend DelegateBackend, stderr io.Writer) *Server {
+	return NewWithProfile(backend, ProfileTop, stderr)
+}
+
+// NewWithProfile creates a new Orbit MCP stdio server scoped to the requested profile.
+func NewWithProfile(backend DelegateBackend, profile string, stderr io.Writer) *Server {
 	if stderr == nil {
 		stderr = io.Discard
 	}
 	return &Server{
 		backend: backend,
+		profile: NormalizeProfile(profile),
 		stderr:  stderr,
+	}
+}
+
+// NormalizeProfile canonicalizes profile names; empty or unknown values default to ProfileTop.
+func NormalizeProfile(profile string) string {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case ProfileChild:
+		return ProfileChild
+	case ProfileReviewer:
+		return ProfileReviewer
+	case ProfilePA:
+		return ProfilePA
+	default:
+		return ProfileTop
 	}
 }
 
@@ -145,53 +172,127 @@ type mcpToolDef struct {
 	Description string              `json:"description"`
 	InputSchema map[string]any      `json:"inputSchema"`
 	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
+	Meta        map[string]any      `json:"_meta,omitempty"`
+}
+
+var profileAllowedTools = map[string]map[string]bool{
+	ProfileTop: {
+		"orbit_spawn_child":   true,
+		"orbit_list_children": true,
+		"orbit_send_child":    true,
+		"orbit_read_child":    true,
+		"orbit_cancel_child":  true,
+		"orbit_board_read":    true,
+		"orbit_board_post":    true,
+		"bus_say":             true,
+		"bus_read":            true,
+		"bus_news":            true,
+		"bus_subscribe":       true,
+		"bus_schedule":        true,
+	},
+	ProfileChild: {
+		"orbit_list_children": true,
+		"orbit_send_child":    true,
+		"orbit_read_child":    true,
+		"orbit_board_read":    true,
+		"orbit_board_post":    true,
+		"bus_say":             true,
+		"bus_read":            true,
+	},
+	ProfileReviewer: {
+		"orbit_list_children": true,
+		"orbit_read_child":    true,
+		"orbit_board_read":    true,
+		"orbit_board_post":    true,
+		"bus_say":             true,
+		"bus_read":            true,
+	},
+	ProfilePA: {
+		"bus_say":       true,
+		"bus_read":      true,
+		"bus_news":      true,
+		"bus_subscribe": true,
+		"bus_schedule":  true,
+	},
+}
+
+func isKnownTool(name string) bool {
+	return profileAllowedTools[ProfileTop][name]
+}
+
+func isToolAllowedInProfile(profile, name string) bool {
+	return profileAllowedTools[NormalizeProfile(profile)][name]
 }
 
 // ToolDefinitions returns the built-in 12-tool catalog exposed by h8o mcp-serve
 // (7 Orbit sub-session/board tools + 5 Session Bus tools).
 func ToolDefinitions() []mcpToolDef {
+	return ToolDefinitionsForProfile(ProfileTop)
+}
+
+// ToolDefinitionsForProfile returns the tools allowed for profile in canonical order.
+func ToolDefinitionsForProfile(profile string) []mcpToolDef {
+	all := allToolDefinitions()
+	norm := NormalizeProfile(profile)
+	if norm == ProfileTop {
+		return all
+	}
+	allowed := profileAllowedTools[norm]
+	out := make([]mcpToolDef, 0, len(allowed))
+	for _, def := range all {
+		if allowed[def.Name] {
+			out = append(out, def)
+		}
+	}
+	return out
+}
+
+func allToolDefinitions() []mcpToolDef {
 	readOnly := func() *mcpToolAnnotations {
 		return &mcpToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, OpenWorldHint: false}
 	}
 	coord := func() *mcpToolAnnotations {
 		return &mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: false}
 	}
+	alwaysLoadMeta := func() map[string]any {
+		return map[string]any{"antigravity/alwaysLoad": true}
+	}
 	return []mcpToolDef{
 		{
 			Name:        "orbit_spawn_child",
-			Description: "Spawn an observable Orbit child session (max depth = 1; child sessions cannot spawn grandchildren, and PA/Hebi8 sessions cannot attach child sessions). Results are delivered back automatically when it finishes.",
+			Description: "Spawn an observable Orbit child session (max depth = 1; children and PA/Hebi8 cannot spawn). Results auto-deliver to parent.",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"goal":          map[string]any{"type": "string", "description": "Clear goal and acceptance criteria for the child session"},
-					"title":         map[string]any{"type": "string", "description": "Short display title"},
-					"role":          map[string]any{"type": "string", "description": "Optional role label (e.g. reviewer, backend, researcher)"},
-					"project_id":    map[string]any{"type": "string", "description": "Target project ID (defaults to parent project)"},
-					"machine_id":    map[string]any{"type": "string", "description": "Optional target machine ID"},
-					"adapter":       map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Optional agent adapter"},
-					"model":         map[string]any{"type": "string", "description": "Optional model override"},
-					"effort":        map[string]any{"type": "string", "description": "Optional thought/effort level"},
-					"mode":          map[string]any{"type": "string", "description": "Optional permission mode (ask|auto|full|yolo)"},
+					"goal":          map[string]any{"type": "string", "description": "Child goal and acceptance criteria"},
+					"title":         map[string]any{"type": "string", "description": "Short title"},
+					"role":          map[string]any{"type": "string", "description": "Role label (e.g. worker, reviewer, researcher)"},
+					"project_id":    map[string]any{"type": "string", "description": "Target project ID (default: parent project)"},
+					"machine_id":    map[string]any{"type": "string", "description": "Target machine ID"},
+					"adapter":       map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}, "description": "Agent adapter"},
+					"model":         map[string]any{"type": "string", "description": "Model override"},
+					"effort":        map[string]any{"type": "string", "description": "Thought/effort level"},
+					"mode":          map[string]any{"type": "string", "description": "Permission mode (ask|auto|full|yolo)"},
 					"use_worktree":  map[string]any{"type": "boolean", "description": "Override Git worktree isolation"},
 					"notify_parent": map[string]any{"type": "boolean", "description": "Auto-report completion to parent (default true)"},
-					"settle_policy": map[string]any{"type": "string", "enum": []string{"immediate", "barrier"}, "description": "Parent wake policy: barrier (default for agent spawns, merges same-turn siblings) or immediate"},
-					"barrier_group": map[string]any{"type": "string", "description": "Optional fan-in barrier group name (defaults to current parent attempt ID when settle_policy=barrier)"},
-					"after_task_id": map[string]any{"type": "string", "description": "Optional predecessor sibling child task ID for serial pipeline execution"},
+					"settle_policy": map[string]any{"type": "string", "enum": []string{"immediate", "barrier"}, "description": "Parent wake policy (default barrier)"},
+					"barrier_group": map[string]any{"type": "string", "description": "Fan-in barrier group name"},
+					"after_task_id": map[string]any{"type": "string", "description": "Predecessor sibling task ID for serial handoff"},
 					"review_gate": map[string]any{
 						"type":        "object",
-						"description": "Optional Hub-managed Worker <-> Reviewer bounded revision gate with optional 1-shot 3rd-party Arbiter (keeps depth=1)",
+						"description": "Bounded Worker <-> Reviewer gate with optional 1-shot Arbiter",
 						"properties": map[string]any{
 							"adapter":          map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
 							"model":            map[string]any{"type": "string"},
 							"effort":           map[string]any{"type": "string"},
 							"rubric":           map[string]any{"type": "string"},
-							"max_rounds":       map[string]any{"type": "integer", "description": "Max Worker <-> Reviewer revision rounds (default 2, max 3)"},
-							"allowed_files":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional allowed file paths or glob patterns (e.g. internal/hub/**)"},
-							"closed_decisions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Immutable non-goals / closed decisions that Reviewer must not challenge"},
+							"max_rounds":       map[string]any{"type": "integer", "description": "Max revision rounds (default 2, max 3)"},
+							"allowed_files":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Allowed file paths/globs"},
+							"closed_decisions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Immutable non-goals Reviewer must not challenge"},
 							"arbiter": map[string]any{
 								"type":        "object",
-								"description": "Optional 1-shot 3rd-party heterogeneous Arbiter settings before Parent escalation",
+								"description": "Optional 1-shot 3rd-party Arbiter",
 								"properties": map[string]any{
 									"disabled": map[string]any{"type": "boolean"},
 									"adapter":  map[string]any{"type": "string", "enum": []string{"agy", "claude", "codex"}},
@@ -201,178 +302,180 @@ func ToolDefinitions() []mcpToolDef {
 							},
 						},
 					},
-					"tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing tags for this child session"},
+					"tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Routing tags"},
 				},
 				"required": []string{"goal"},
 			},
 		},
 		{
 			Name:        "orbit_list_children",
-			Description: "List child sessions spawned from this top-level session, or peer sibling sessions sharing the same parent when called from a child session (with optional available machines and projects for top-level sessions).",
+			Description: "List direct child sessions (from parent) or same-parent sibling sessions (from child).",
 			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"include_archived": map[string]any{"type": "boolean", "description": "Include archived child or sibling sessions"},
-					"include_targets":  map[string]any{"type": "boolean", "description": "Also return compact available machines and projects (top-level sessions only)"},
+					"include_archived": map[string]any{"type": "boolean", "description": "Include archived sessions"},
+					"include_targets":  map[string]any{"type": "boolean", "description": "Include available machines and projects (parent only)"},
 				},
 			},
 		},
 		{
 			Name:        "orbit_send_child",
-			Description: "Send a follow-up message to a child session (from its parent) or a same-parent sibling session (from a peer child), or manage its queued pending inputs (action: send | list_queue | withdraw | replace).",
+			Description: "Send a follow-up to a child or same-parent sibling session, or manage its pending queue.",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"child_task_id": map[string]any{"type": "string", "description": "Target child or same-parent sibling task ID"},
-					"action":        map[string]any{"type": "string", "enum": []string{"send", "list_queue", "withdraw", "replace"}, "description": "Operation to perform (default send)"},
-					"input_id":      map[string]any{"type": "string", "description": "Queued pending input ID (required for action=withdraw or action=replace)"},
-					"message":       map[string]any{"type": "string", "description": "Instruction to send (required for action=send or action=replace)"},
-					"mode":          map[string]any{"type": "string", "enum": []string{"queue", "steer"}, "description": "Delivery mode for action=send (default queue)"},
+					"child_task_id": map[string]any{"type": "string", "description": "Target child or sibling task ID"},
+					"action":        map[string]any{"type": "string", "enum": []string{"send", "list_queue", "withdraw", "replace"}, "description": "Operation (default send)"},
+					"input_id":      map[string]any{"type": "string", "description": "Queued input ID (for withdraw/replace)"},
+					"message":       map[string]any{"type": "string", "description": "Message body (for send/replace)"},
+					"mode":          map[string]any{"type": "string", "enum": []string{"queue", "steer"}, "description": "Delivery mode for send (default queue)"},
 				},
 				"required": []string{"child_task_id"},
 			},
 		},
 		{
 			Name:        "orbit_read_child",
-			Description: "Read compact per-turn transcript (prompts, replies, tool counts, delivery stats) of a child session or a same-parent sibling session.",
+			Description: "Read compact per-turn transcript and delivery stats of a child or sibling session.",
 			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"child_task_id": map[string]any{"type": "string", "description": "Target child or same-parent sibling task ID"},
-					"limit":         map[string]any{"type": "integer", "description": "Max recent turns to return (default 10)"},
+					"child_task_id": map[string]any{"type": "string", "description": "Target child or sibling task ID"},
+					"limit":         map[string]any{"type": "integer", "description": "Max recent turns (default 10)"},
 				},
 				"required": []string{"child_task_id"},
 			},
 		},
 		{
 			Name:        "orbit_cancel_child",
-			Description: "Cancel an active attempt on a direct child session (parent sessions only; sibling sessions cannot cancel each other).",
+			Description: "Cancel an active attempt on a direct child session (parent sessions only).",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"child_task_id": map[string]any{"type": "string", "description": "Target direct child task ID"},
-					"reason":        map[string]any{"type": "string", "description": "Optional cancellation reason"},
+					"reason":        map[string]any{"type": "string", "description": "Cancellation reason"},
 				},
 				"required": []string{"child_task_id"},
 			},
 		},
 		{
 			Name:        "orbit_board_read",
-			Description: "Read recent messages and member states from the shared Board of this task group (accessible by the top-level parent session and its direct child sessions).",
+			Description: "Read recent messages and member states from the task-group Board.",
 			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"before_seq": map[string]any{"type": "integer", "description": "Optional pagination cursor: return messages strictly before this seq"},
-					"limit":      map[string]any{"type": "integer", "description": "Max recent board messages to return (default 50)"},
+					"before_seq": map[string]any{"type": "integer", "description": "Return messages strictly before this seq"},
+					"limit":      map[string]any{"type": "integer", "description": "Max messages (default 50)"},
 				},
 			},
 		},
 		{
 			Name:        "orbit_board_post",
-			Description: "Post a progress update, decision, finding, or shared context message to the shared Board of this task group (parent and direct child sessions).",
+			Description: "Post an update, decision, or pinned brief to the task-group Board.",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"body":           map[string]any{"type": "string", "description": "Message body to post to the shared Board"},
-					"target_mention": map[string]any{"type": "string", "description": "Optional @mention targeting a sibling title/taskId or @parent"},
-					"pinned":         map[string]any{"type": "boolean", "description": "Pin this message as a Group Charter or verified research brief projected to all child sessions"},
+					"body":           map[string]any{"type": "string", "description": "Message body"},
+					"target_mention": map[string]any{"type": "string", "description": "Optional @mention (sibling title/taskId or @parent)"},
+					"pinned":         map[string]any{"type": "boolean", "description": "Pin as Group Charter/brief projected to children"},
 				},
 				"required": []string{"body"},
 			},
 		},
 		{
 			Name:        "bus_say",
-			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, \"@root\" (leaf workers only with priority=\"urgent\" for emergency escalation to root/Hebi8), an authorized session taskId (tsk_...), or fanout selectors (@all/@alls/@proj:<id>/@tag:<tag>; global fanout is Hebi8-only and defaults to wake=false silent delivery).",
+			Description: "Send a live message without ending your turn: to=\"user\" (timeline bubble), \"@parent\", \"@root\" (urgent leaf escalation), an authorized taskId, or fanout selector (@all/@alls/@proj:<id>/@tag:<tag>).",
 			Annotations: coord(),
+			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"to":              map[string]any{"type": "string", "description": "Target: \"user\", \"@parent\", \"@root\" (urgent leaf loop), authorized session taskId (tsk_...), or fanout selector (@all, @alls, @proj:<id>, @proj:<id>:alls, @tag:<tag>)"},
-					"end":             map[string]any{"type": "boolean", "description": "Mark this to=user bubble as the final answer, without stopping the attempt. Omit for progress."},
+					"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
+					"end":             map[string]any{"type": "boolean", "description": "Mark to=user bubble as final answer (omit for progress)"},
 					"body":            map[string]any{"type": "string", "description": "Message body"},
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
-					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Delivery priority (default normal)"},
-					"idempotency_key": map[string]any{"type": "string", "description": "Optional deduplication key for safe retries"},
-					"wake":            map[string]any{"type": "boolean", "description": "For fanout selectors, whether to wake idle sessions (default false = silent delivery)"},
-					"claim_check":     map[string]any{"type": "object", "description": "Optional structured Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri) preserved when wake prompt is compacted"},
+					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
+					"idempotency_key": map[string]any{"type": "string", "description": "Deduplication key"},
+					"wake":            map[string]any{"type": "boolean", "description": "Wake idle targets on fanout (default false)"},
+					"claim_check":     map[string]any{"type": "object", "description": "Claim Check pointer (delivery_id, blob_sha256, artifact_path, ref, uri)"},
 				},
 				"required": []string{"to", "body"},
 			},
 		},
 		{
 			Name:        "bus_read",
-			Description: "Read unread (or recent) direct messages addressed to this session mailbox, or fetch one exact message by msg_id (for Claim Check full-body retrieval regardless of read state or 100-message window). Human follow-ups come first. Adapt the current turn to them. Queued inputs are acknowledged after delivery, without interrupting the turn.",
+			Description: "Read unread or recent direct messages from this session mailbox, or fetch one full message by msg_id. Human follow-ups come first; adapt without cancelling the turn.",
 			Annotations: readOnly(),
+			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"limit":        map[string]any{"type": "integer", "description": "Max messages to return (default 20, max 100)"},
-					"include_read": map[string]any{"type": "boolean", "description": "Include already-read recent messages (default false)"},
-					"msg_id":       map[string]any{"type": "string", "description": "Optional exact message ID to retrieve its complete body (bypasses read state and 100-message pagination window)"},
+					"limit":        map[string]any{"type": "integer", "description": "Max messages (default 20, max 100)"},
+					"include_read": map[string]any{"type": "boolean", "description": "Include read messages (default false)"},
+					"msg_id":       map[string]any{"type": "string", "description": "Fetch exact message ID full body"},
 				},
 			},
 		},
 		{
 			Name:        "bus_news",
-			Description: "Pull incremental subscribed feed items (RSS, shared topics, webhooks, timer digests) newer than this session's cursor. Advances cursors atomically unless peek=true.",
+			Description: "Pull incremental subscribed feed items newer than this session's cursor.",
 			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"topic_id": map[string]any{"type": "string", "description": "Optional topic_id filter (empty pulls all subscribed topics)"},
-					"limit":    map[string]any{"type": "integer", "description": "Max items to return (default 30, max 100)"},
-					"peek":     map[string]any{"type": "boolean", "description": "Preview without advancing cursor_seq (default false)"},
+					"topic_id": map[string]any{"type": "string", "description": "Filter by topic_id"},
+					"limit":    map[string]any{"type": "integer", "description": "Max items (default 30, max 100)"},
+					"peek":     map[string]any{"type": "boolean", "description": "Preview without advancing cursor (default false)"},
 				},
 			},
 		},
 		{
 			Name:        "bus_subscribe",
-			Description: "Manage this session's topic subscriptions, register an RSS/Atom feed source, or publish an item to a topic. Defaults to wake_mode=\"never\" (accumulate into bus_news without empty wakes).",
+			Description: "Manage topic subscriptions, register RSS/Atom feeds, or publish topic items (default wake_mode=never).",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "unsubscribe", "add_rss", "post_topic"}, "description": "Subscription or topic operation"},
-					"topic_id":          map[string]any{"type": "string", "description": "Topic ID (e.g. webhook:ci, board:group1)"},
-					"feed_url":          map[string]any{"type": "string", "description": "RSS 2.0 or Atom 1.0 URL (for add_rss)"},
-					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS polling interval in seconds (>= 60, default 900)"},
-					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior on new items (default never)"},
-					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important filter when wake_mode=match"},
+					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "unsubscribe", "add_rss", "post_topic"}, "description": "Operation"},
+					"topic_id":          map[string]any{"type": "string", "description": "Topic ID"},
+					"feed_url":          map[string]any{"type": "string", "description": "RSS/Atom URL (for add_rss)"},
+					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS poll interval in seconds (>=60, default 900)"},
+					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior (default never)"},
+					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important (for wake_mode=match)"},
 					"title":             map[string]any{"type": "string", "description": "Item or source title"},
 					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
-					"dedup_key":         map[string]any{"type": "string", "description": "Optional deduplication key (for post_topic)"},
+					"dedup_key":         map[string]any{"type": "string", "description": "Deduplication key (for post_topic)"},
 				},
 				"required": []string{"action"},
 			},
 		},
 		{
 			Name:        "bus_schedule",
-			Description: "Create, list, or cancel scheduled reminders bound to this session's lifecycle. One-shot timers self-complete on fire; active schedules auto-cancel when this session archives or cancels.",
+			Description: "Create, list, or cancel session-scoped scheduled reminders (auto-cancel on session archive/cancel).",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Schedule operation"},
+					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Operation"},
 					"schedule_id":  map[string]any{"type": "string", "description": "Schedule ID (for cancel)"},
-					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Delivery target kind (default direct)"},
-					"target_id":    map[string]any{"type": "string", "description": "Target taskId, @parent, spawn:<projectId> (top-level only), or topic_id (defaults to current session for direct)"},
-					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (for create)"},
-					"delay_sec":    map[string]any{"type": "integer", "description": "Relative delay in seconds (for once)"},
-					"run_at":       map[string]any{"type": "string", "description": "Absolute RFC3339 timestamp (for once)"},
+					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Target kind (default direct)"},
+					"target_id":    map[string]any{"type": "string", "description": "Target taskId, @parent, spawn:<projectId>, or topic_id"},
+					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Rule kind (for create)"},
+					"delay_sec":    map[string]any{"type": "integer", "description": "Delay in seconds (for once)"},
+					"run_at":       map[string]any{"type": "string", "description": "RFC3339 timestamp (for once)"},
 					"interval_sec": map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval)"},
-					"cron_expr":    map[string]any{"type": "string", "description": "5-field cron expression: min hour dom month dow (for cron)"},
-					"timezone":     map[string]any{"type": "string", "description": "IANA timezone name (default UTC)"},
-					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
-					"title":        map[string]any{"type": "string", "description": "Optional reminder title"},
-					"body":         map[string]any{"type": "string", "description": "Reminder message body"},
-					"meta":         map[string]any{"type": "object", "description": "Optional metadata object (e.g. adapter/model/title/tags/machine_id for spawn:<projectId>)"},
-					"max_runs":     map[string]any{"type": "integer", "description": "Optional max executions for recurring schedules"},
+					"cron_expr":    map[string]any{"type": "string", "description": "5-field cron: min hour dom month dow"},
+					"timezone":     map[string]any{"type": "string", "description": "IANA timezone (default UTC)"},
+					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
+					"title":        map[string]any{"type": "string", "description": "Reminder title"},
+					"body":         map[string]any{"type": "string", "description": "Reminder body"},
+					"meta":         map[string]any{"type": "object", "description": "Metadata (e.g. adapter/model/title/tags/machine_id for spawn:<projectId>)"},
+					"max_runs":     map[string]any{"type": "integer", "description": "Max runs for recurring schedules"},
 				},
 				"required": []string{"action"},
 			},
@@ -471,7 +574,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) (jsonRPC
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": ToolDefinitions(),
+				"tools": ToolDefinitionsForProfile(s.profile),
 			},
 		}, true
 
@@ -525,6 +628,13 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) (jsonRPC
 }
 
 func (s *Server) executeTool(ctx context.Context, name string, args map[string]any) (string, bool) {
+	if !isKnownTool(name) {
+		return fmt.Sprintf("unknown tool %q", name), true
+	}
+	profile := NormalizeProfile(s.profile)
+	if !isToolAllowedInProfile(profile, name) {
+		return fmt.Sprintf("tool %q is not available in MCP profile %q", name, profile), true
+	}
 	if s.backend == nil {
 		return "orbit delegate backend is not configured", true
 	}

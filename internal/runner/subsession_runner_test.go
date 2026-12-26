@@ -1276,8 +1276,8 @@ func TestRunner_AdapterSwitchOnSameSlotRotatesDelegateToken(t *testing.T) {
 	if tok2 == "" || tok2 == tok1 {
 		t.Fatalf("expected rotated delegateToken on adapter switch, tok1=%q tok2=%q", tok1, tok2)
 	}
-	if srv2 == "" || srv2 == srv1 {
-		t.Fatalf("expected rotated MCP server name on adapter switch, srv1=%q srv2=%q", srv1, srv2)
+	if srv2 == "" || srv2 != srv1 || srv2 == "orbit" || !strings.HasPrefix(srv2, "orbit") || len(srv2) != 13 {
+		t.Fatalf("expected deterministic orbit<8hex> MCP server name for same wbSessionID across adapter switch, srv1=%q srv2=%q", srv1, srv2)
 	}
 
 	// While codex attempt 2 is live: old claude tok1 MUST return 401; new codex tok2 MUST return 200!
@@ -1636,5 +1636,231 @@ func TestAgyAcpDriver_NoMCPFallbackOnTransportOrTimeoutErrors(t *testing.T) {
 				t.Fatal("attached flag must remain false on failure")
 			}
 		})
+	}
+}
+
+func extractMCPServerNameAndProfile(ctx context.Context) (string, string) {
+	for _, srv := range runner.SessionMCPServersFromContext(ctx) {
+		if srv.Stdio == nil {
+			continue
+		}
+		profile := ""
+		for _, env := range srv.Stdio.Env {
+			if env.Name == "ORBIT_MCP_PROFILE" {
+				profile = env.Value
+			}
+		}
+		return srv.Stdio.Name, profile
+	}
+	return "", ""
+}
+
+func TestRunner_DeterministicOrbitMCPServerNameAndProfile(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmp := testutil.TempDir(t)
+	fakeOrbitBin := filepath.Join(tmp, "h8o")
+	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	type mcpCapture struct {
+		op      string
+		name    string
+		profile string
+	}
+	var captures []mcpCapture
+
+	makeRunner := func(bearer string, sockName string) (*runner.Runner, *FakeAcpDriver) {
+		drv := NewFakeAcpDriver()
+		drv.OnNewSession = func(sctx context.Context, _, _ string) {
+			name, prof := extractMCPServerNameAndProfile(sctx)
+			mu.Lock()
+			captures = append(captures, mcpCapture{op: "new", name: name, profile: prof})
+			mu.Unlock()
+		}
+		drv.OnResumeSession = func(sctx context.Context, _ acp.SessionId, _ string) error {
+			name, prof := extractMCPServerNameAndProfile(sctx)
+			mu.Lock()
+			captures = append(captures, mcpCapture{op: "resume", name: name, profile: prof})
+			mu.Unlock()
+			return nil
+		}
+		drv.OnPrompt = func(context.Context, *FakeAcpDriver, acp.SessionId, string) (acp.PromptResponse, error) {
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		}
+		r, err := runner.New(ctx, runner.Config{
+			MachineID:    "hub-node",
+			BearerToken:  bearer,
+			DataDir:      tmp,
+			SocketPath:   filepath.Join(tmp, sockName),
+			OrbitBinPath: fakeOrbitBin,
+			Driver:       drv,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close(context.Background()) })
+		return r, drv
+	}
+
+	assertOrbit8Hex := func(name string) {
+		t.Helper()
+		if !strings.HasPrefix(name, "orbit") || len(name) != 13 || name == "orbit" {
+			t.Fatalf("expected orbit<8hex> server name, got %q", name)
+		}
+	}
+
+	r1, _ := makeRunner("stable-runner-bearer-token", "det1.sock")
+
+	// 1. Initial NewSession on ses_det_1 with explicit MCPProfile="reviewer"
+	r1.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_det_1",
+		TaskID:      "tsk_det_1",
+		ProjectID:   protocol.ScratchProjectID,
+		LeaseToken:  "l_det_1",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_det_1",
+		MCPProfile:  "reviewer",
+		Prompt:      "turn 1",
+	})
+	if err := r1.WaitAttemptDone(ctx, "att_det_1"); err != nil {
+		t.Fatal(err)
+	}
+	srv1 := r1.OrbitMCPServerNameForSession("ses_det_1")
+	assertOrbit8Hex(srv1)
+	state1, provSID, sessionCWD, locked := r1.SessionStateSnapshot("ses_det_1")
+	if state1 != protocol.SessionLive || locked || provSID == "" || sessionCWD == "" {
+		t.Fatalf("expected live unlocked session snapshot, state=%q locked=%v sid=%q cwd=%q", state1, locked, provSID, sessionCWD)
+	}
+
+	// 2. Evict/close idle session, then dispatch attempt 2 -> triggers ResumeSession for the SAME wbSessionID
+	if closed, err := r1.CloseSessionSafely(ctx, "ses_det_1"); err != nil || !closed {
+		t.Fatalf("CloseSessionSafely: closed=%v err=%v", closed, err)
+	}
+	r1.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_det_2",
+		TaskID:             "tsk_det_1",
+		ProjectID:          protocol.ScratchProjectID,
+		LeaseToken:         "l_det_2",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_det_1",
+		ProviderSessionID:  string(provSID),
+		ExpectedSessionCWD: sessionCWD,
+		WorktreePath:       sessionCWD,
+		ReuseWorktree:      true,
+		MCPProfile:         "reviewer",
+		Prompt:             "turn 2 resumed",
+	})
+	if err := r1.WaitAttemptDone(ctx, "att_det_2"); err != nil {
+		t.Fatal(err)
+	}
+	srv2 := r1.OrbitMCPServerNameForSession("ses_det_1")
+	if srv2 != srv1 {
+		t.Fatalf("ResumeSession rotated MCP server name for same wbSessionID: new=%q resume=%q", srv1, srv2)
+	}
+
+	// 3. Distinct wbSessionID -> distinct orbit<8hex>, and empty MCPProfile on _pa falls back to "pa"
+	r1.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_det_pa",
+		TaskID:      "tsk_det_pa",
+		ProjectID:   protocol.PAProjectID,
+		LeaseToken:  "l_det_pa",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_det_2",
+		Prompt:      "pa turn",
+	})
+	if err := r1.WaitAttemptDone(ctx, "att_det_pa"); err != nil {
+		t.Fatal(err)
+	}
+	srvOther := r1.OrbitMCPServerNameForSession("ses_det_2")
+	assertOrbit8Hex(srvOther)
+	if srvOther == srv1 {
+		t.Fatalf("distinct wbSessionIDs collided on MCP server name %q", srvOther)
+	}
+
+	// 4. Restarted Runner with SAME BearerToken produces the exact same orbit<8hex> for ses_det_1
+	r2, _ := makeRunner("stable-runner-bearer-token", "det2.sock")
+	r2.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_det_restart",
+		TaskID:      "tsk_det_1",
+		ProjectID:   protocol.ScratchProjectID,
+		LeaseToken:  "l_det_restart",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_det_1",
+		Prompt:      "after runner restart",
+	})
+	if err := r2.WaitAttemptDone(ctx, "att_det_restart"); err != nil {
+		t.Fatal(err)
+	}
+	srvRestart := r2.OrbitMCPServerNameForSession("ses_det_1")
+	if srvRestart != srv1 {
+		t.Fatalf("restarted Runner with same BearerToken produced different MCP server name: got %q, want %q", srvRestart, srv1)
+	}
+
+	mu.Lock()
+	gotCaptures := append([]mcpCapture(nil), captures...)
+	mu.Unlock()
+	if len(gotCaptures) != 4 {
+		t.Fatalf("expected 4 MCP session captures, got %d: %+v", len(gotCaptures), gotCaptures)
+	}
+	if gotCaptures[0].op != "new" || gotCaptures[0].name != srv1 || gotCaptures[0].profile != "reviewer" {
+		t.Fatalf("unexpected capture[0]: %+v", gotCaptures[0])
+	}
+	if gotCaptures[1].op != "resume" || gotCaptures[1].name != srv1 || gotCaptures[1].profile != "reviewer" {
+		t.Fatalf("unexpected capture[1] (resume): %+v", gotCaptures[1])
+	}
+	if gotCaptures[2].op != "new" || gotCaptures[2].name != srvOther || gotCaptures[2].profile != "pa" {
+		t.Fatalf("unexpected capture[2] (_pa fallback): %+v", gotCaptures[2])
+	}
+	if gotCaptures[3].op != "new" || gotCaptures[3].name != srv1 || gotCaptures[3].profile != "top" {
+		t.Fatalf("unexpected capture[3] (restart + top fallback): %+v", gotCaptures[3])
+	}
+
+	// 5. Empty BearerToken uses per-Runner random secret: still deterministic across NewSession -> close -> ResumeSession
+	//    for the same wbSessionID, while distinct wbSessionIDs get distinct names.
+	rNoTok, _ := makeRunner("", "det_notok.sock")
+	rNoTok.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:   "att_nt_1",
+		TaskID:      "tsk_nt_1",
+		ProjectID:   protocol.ScratchProjectID,
+		LeaseToken:  "l_nt_1",
+		Adapter:     protocol.AdapterAgy,
+		WBSessionID: "ses_nt_1",
+		Prompt:      "turn 1 no token",
+	})
+	if err := rNoTok.WaitAttemptDone(ctx, "att_nt_1"); err != nil {
+		t.Fatal(err)
+	}
+	srvNT1 := rNoTok.OrbitMCPServerNameForSession("ses_nt_1")
+	assertOrbit8Hex(srvNT1)
+	_, provNT, cwdNT, _ := rNoTok.SessionStateSnapshot("ses_nt_1")
+	if closed, err := rNoTok.CloseSessionSafely(ctx, "ses_nt_1"); err != nil || !closed {
+		t.Fatalf("CloseSessionSafely(ses_nt_1): closed=%v err=%v", closed, err)
+	}
+	rNoTok.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_nt_2",
+		TaskID:             "tsk_nt_1",
+		ProjectID:          protocol.ScratchProjectID,
+		LeaseToken:         "l_nt_2",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_nt_1",
+		ProviderSessionID:  string(provNT),
+		ExpectedSessionCWD: cwdNT,
+		WorktreePath:       cwdNT,
+		ReuseWorktree:      true,
+		Prompt:             "turn 2 no token resumed",
+	})
+	if err := rNoTok.WaitAttemptDone(ctx, "att_nt_2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rNoTok.OrbitMCPServerNameForSession("ses_nt_1"); got != srvNT1 {
+		t.Fatalf("empty BearerToken runner rotated MCP name on ResumeSession: new=%q resume=%q", srvNT1, got)
 	}
 }

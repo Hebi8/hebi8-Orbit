@@ -146,10 +146,15 @@ func TestMCPStrictFiveToolsAndBothFramings(t *testing.T) {
 			Tools []struct {
 				Name        string          `json:"name"`
 				Annotations map[string]bool `json:"annotations"`
+				Meta        map[string]any  `json:"_meta"`
 			} `json:"tools"`
 		}
 		if err := json.Unmarshal(raw, &rawListRes); err != nil {
 			t.Fatalf("decode raw tools/list: %v", err)
+		}
+		wantAlwaysLoad := map[string]bool{
+			"bus_say":  true,
+			"bus_read": true,
 		}
 		for i, want := range wantNames {
 			if listRes.Tools[i].Name != want {
@@ -168,6 +173,14 @@ func TestMCPStrictFiveToolsAndBothFramings(t *testing.T) {
 			}
 			if ro != wantReadOnly[want] || destr || openW || ann.ReadOnlyHint != wantReadOnly[want] || ann.DestructiveHint || ann.OpenWorldHint {
 				t.Fatalf("tool %s unexpected annotations: struct=%+v raw=%+v", want, ann, rawAnn)
+			}
+			rawMeta := rawListRes.Tools[i].Meta
+			if wantAlwaysLoad[want] {
+				if rawMeta == nil || rawMeta["antigravity/alwaysLoad"] != true {
+					t.Fatalf("tool %s expected _meta[antigravity/alwaysLoad]=true, got %+v", want, rawMeta)
+				}
+			} else if rawMeta != nil {
+				t.Fatalf("tool %s must omit _meta so it stays lazy in agy, got %+v", want, rawMeta)
 			}
 			props, _ := listRes.Tools[i].InputSchema["properties"].(map[string]any)
 			if _, hasFrom := props["from"]; hasFrom {

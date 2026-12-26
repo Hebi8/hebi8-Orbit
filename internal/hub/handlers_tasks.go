@@ -429,15 +429,18 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 	if st, code, err := s.validateAdapterSupport(route); err != nil {
 		return resp, nil, st, code, err
 	}
-	// Resolve requested per-project worktree toggle in-memory first; persisted atomically inside
-	// store.CreateTask AFTER idempotency checks confirm a genuinely new task.
+	// Resolve requested worktree toggle in-memory first; only top-level tasks persist it
+	// as the project-wide default inside store.CreateTask AFTER idempotency checks.
 	var desiredProjectIso protocol.LocationIsolation
 	if req.UseWorktree != nil && !protocol.IsVirtualProjectID(projectID) && !route.IsPlainFolder {
-		desiredProjectIso = protocol.IsolationInPlace
+		reqIso := protocol.IsolationInPlace
 		if *req.UseWorktree {
-			desiredProjectIso = protocol.IsolationWorktree
+			reqIso = protocol.IsolationWorktree
 		}
-		route.Isolation = desiredProjectIso
+		route.Isolation = reqIso
+		if strings.TrimSpace(req.ParentTaskID) == "" {
+			desiredProjectIso = reqIso
+		}
 	}
 
 	// If dispatching a dynamic UI remote Git project (in worktree mode) to an already-connected legacy Runner lacking bundle.v1, surface upgrade guidance early.

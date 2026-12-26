@@ -591,6 +591,7 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 			projectID, taskID,
 		)
 	}
+	mcpProfile := resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole)
 	switch {
 	case projectID == protocol.PAProjectID:
 		base += "\n\nHebi8 Cross-Directory Conversation Contract (Say-Only):\n" +
@@ -603,23 +604,27 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 		if r := strings.TrimSpace(delegatedRole); r != "" {
 			roleNote = fmt.Sprintf(" (role=%s)", r)
 		}
+		siblingTools := "`orbit_list_children`, `orbit_send_child`, `orbit_read_child`"
+		if mcpProfile == "reviewer" {
+			siblingTools = "`orbit_list_children`, `orbit_read_child`"
+		}
 		base += fmt.Sprintf(
 			"\n\nDelegated Child Context:\n"+
 				"- You are a delegated child session of parent task %s%s (maximum sub-session depth = 1).\n"+
-				"- Do NOT spawn grandchild sessions; only sibling collaboration is allowed (`orbit_list_children`, `orbit_send_child`, `orbit_read_child`).\n"+
+				"- Do NOT spawn grandchild sessions; only sibling collaboration is allowed (%s).\n"+
 				"- Use the shared task-group Board (`orbit_board_read` / `orbit_board_post`) to read shared context and post progress, decisions, or findings visible to the parent and sibling sessions.\n"+
 				"- Stay focused on your assigned scope and summarize your findings/changes clearly in your final reply; Orbit will automatically report it back to the parent session.",
-			strings.TrimSpace(parentTaskID), roleNote,
+			strings.TrimSpace(parentTaskID), roleNote, siblingTools,
 		)
 		if roleGuide := buildDelegatedRoleGuidance(delegatedRole); roleGuide != "" {
 			base += "\n" + roleGuide
 		}
 	default:
 		base += "\n\nOrbit Sub-Session Delegation:\n" +
-			"- When splitting independent/parallel subtasks or delegating work to another machine, model, or project, prefer Orbit sub-session tools (`orbit_spawn_child`, or `h8o child spawn` in terminal).\n" +
+			"- When splitting independent/parallel subtasks or delegating work to another machine, model, or project, prefer Orbit sub-session tools (`orbit_spawn_child`).\n" +
 			"- Delegated sub-sessions are live-observable in the Orbit UI so the user can inspect, take over, steer, or approve them directly.\n" +
 			"- Use the shared Board (`orbit_board_read` / `orbit_board_post`) to share context, decisions, and progress with all direct child sessions.\n" +
-			"- When a child session finishes, Orbit automatically delivers its summary back to you; do not poll in a loop."
+			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
 	}
 	if projectID != protocol.PAProjectID {
 		switch turnMode {
@@ -641,13 +646,32 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 				"- Dynamic upgrade: if a human joins mid-turn (via `bus_read` or live injected user input), immediately switch to interactive `bus_say(to=\"user\", body=...)` updates to finish the turn with them."
 		}
 	}
-	base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
+	if mcpProfile == "child" || mcpProfile == "reviewer" {
+		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`) and `bus_read` for live mid-turn replies and async mail."
+	} else {
+		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
+	}
 	base += "\nRead user corrections first with `bus_read` when notified, at natural checkpoints during long work, and before concluding. Adapt this turn without cancelling it. Drain remaining unread pages as needed."
 
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
 		base += "\n\nProject Instructions:\n" + custom
 	}
 	return base + "\n\nattempt=" + attemptID
+}
+
+func resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole string) string {
+	if projectID == protocol.PAProjectID {
+		return "pa"
+	}
+	if strings.TrimSpace(parentTaskID) != "" {
+		r := strings.ToLower(strings.TrimSpace(delegatedRole))
+		if r == "reviewer" || r == "arbiter" || r == "researcher" ||
+			strings.HasSuffix(r, "-reviewer") || strings.HasSuffix(r, "_reviewer") {
+			return "reviewer"
+		}
+		return "child"
+	}
+	return "top"
 }
 
 var errInputDelivery = errors.New("load input delivery")
@@ -1155,6 +1179,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		ExplicitFullPermission:  explicitFullPermission,
 		ProjectEnv:              projectEnv,
 		SystemPromptAppend:      sysPromptAppend,
+		MCPProfile:              resolveOrbitMCPProfile(att.ProjectID, parentTaskID, delegatedRole),
 		InputDelivery:           inputDlv,
 		Prompt:                  prompt,
 		FallbackFreshPrompt:     fallbackFreshPrompt,

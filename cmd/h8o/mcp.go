@@ -14,8 +14,9 @@ func runMCPServe(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	fs := flag.NewFlagSet("mcp-serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		sockFlag  = fs.String("sock", "", "local runner Unix socket path (defaults to ORBIT_RUNNER_SOCK)")
-		tokenFlag = fs.String("delegate-token", "", "per-session delegate token (defaults to ORBIT_DELEGATE_TOKEN)")
+		sockFlag    = fs.String("sock", "", "local runner Unix socket path (defaults to ORBIT_RUNNER_SOCK)")
+		tokenFlag   = fs.String("delegate-token", "", "per-session delegate token (defaults to ORBIT_DELEGATE_TOKEN)")
+		profileFlag = fs.String("profile", "", "MCP tool profile: top|child|reviewer|pa (defaults to ORBIT_MCP_PROFILE)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -29,8 +30,12 @@ func runMCPServe(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("ORBIT_DELEGATE_TOKEN"))
 	}
+	profile := strings.TrimSpace(*profileFlag)
+	if profile == "" {
+		profile = strings.TrimSpace(os.Getenv("ORBIT_MCP_PROFILE"))
+	}
 
 	backend := mcpserver.NewSocketBackend(sock, token)
-	srv := mcpserver.New(backend, stderr)
+	srv := mcpserver.NewWithProfile(backend, profile, stderr)
 	return srv.ServeStdio(ctx, stdin, stdout)
 }

@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -247,5 +248,166 @@ func TestYAMLSyncNewAnchorInheritsProjectWorktreePreference(t *testing.T) {
 	}
 	if !foundRemote {
 		t.Fatalf("expected remote-mac location created by YAML sync")
+	}
+}
+
+func TestChildUseWorktreeDoesNotMutateProjectDefault(t *testing.T) {
+	t.Parallel()
+	_, ts, _, dataDir := newOnboardingTestServer(t, true)
+	ctx := context.Background()
+	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	devHdrs := map[string]string{
+		"X-Orbit-Dev-Token": "test-dev-token-secret",
+		"X-Orbit-Request":   "1",
+	}
+
+	if _, _, err := st.CreateDynamicProject(ctx, "proj_child_wt", protocol.ProjectConfig{
+		DisplayName:       "Child WT Project",
+		RepoIdentity:      "github.com/example/child-wt",
+		DefaultBranch:     "main",
+		DefaultCapability: "primary-dev",
+		DefaultAdapter:    protocol.AdapterAgy,
+		Anchors: map[string]protocol.ProjectAnchorConfig{
+			"primary-dev": {Machine: "primary-box", RepoPath: t.TempDir()},
+		},
+	}, dataDir+"/git/proj_child_wt.git", "tester"); err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	countProjectChangedEvents := func() int {
+		t.Helper()
+		evs, err := st.ListEventsPage(ctx, 0, 0, 1000)
+		if err != nil {
+			t.Fatalf("ListEventsPage: %v", err)
+		}
+		n := 0
+		for _, ev := range evs {
+			if ev.Kind == protocol.EventProjectChanged && ev.ProjectID == "proj_child_wt" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. Create top-level parent task (inherits project's default worktree mode).
+	parentResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/projects/proj_child_wt/tasks", protocol.CreateTaskRequest{
+		Goal:    "top-level parent",
+		Adapter: protocol.AdapterAgy,
+	}, devHdrs)
+	defer parentResp.Body.Close()
+	if parentResp.StatusCode != http.StatusCreated {
+		t.Fatalf("parent create status=%d", parentResp.StatusCode)
+	}
+	var parentCreated protocol.CreateTaskResponse
+	if err := json.NewDecoder(parentResp.Body).Decode(&parentCreated); err != nil {
+		t.Fatal(err)
+	}
+	if parentCreated.Attempt == nil || parentCreated.Attempt.Isolation != protocol.IsolationWorktree {
+		t.Fatalf("expected parent attempt isolation=worktree, got %+v", parentCreated.Attempt)
+	}
+	changedBeforeChild := countProjectChangedEvents()
+
+	// 2. Spawn a child task with useWorktree=false -> child runs in_place, project default stays worktree, zero project.changed events.
+	useWTFalse := false
+	childResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/projects/proj_child_wt/tasks", protocol.CreateTaskRequest{
+		Goal:         "child in-place audit",
+		ParentTaskID: parentCreated.Task.TaskID,
+		Adapter:      protocol.AdapterAgy,
+		UseWorktree:  &useWTFalse,
+	}, devHdrs)
+	defer childResp.Body.Close()
+	if childResp.StatusCode != http.StatusCreated {
+		t.Fatalf("child create status=%d", childResp.StatusCode)
+	}
+	var childCreated protocol.CreateTaskResponse
+	if err := json.NewDecoder(childResp.Body).Decode(&childCreated); err != nil {
+		t.Fatal(err)
+	}
+	if childCreated.Attempt == nil || childCreated.Attempt.Isolation != protocol.IsolationInPlace {
+		t.Fatalf("expected child attempt isolation=in_place, got %+v", childCreated.Attempt)
+	}
+	projAfterChild, err := st.GetProject(ctx, "proj_child_wt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := projAfterChild.Parts[0].Locations[0].Isolation; got != protocol.IsolationWorktree {
+		t.Fatalf("child spawn overwrote project default isolation: got %q, want worktree", got)
+	}
+	if got := countProjectChangedEvents(); got != changedBeforeChild {
+		t.Fatalf("child spawn emitted project.changed event: before=%d after=%d", changedBeforeChild, got)
+	}
+
+	// 3. Subsequent top-level task without useWorktree still inherits worktree.
+	nextTopResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/projects/proj_child_wt/tasks", protocol.CreateTaskRequest{
+		Goal:    "subsequent top-level task",
+		Adapter: protocol.AdapterAgy,
+	}, devHdrs)
+	defer nextTopResp.Body.Close()
+	if nextTopResp.StatusCode != http.StatusCreated {
+		t.Fatalf("next top-level create status=%d", nextTopResp.StatusCode)
+	}
+	var nextTopCreated protocol.CreateTaskResponse
+	if err := json.NewDecoder(nextTopResp.Body).Decode(&nextTopCreated); err != nil {
+		t.Fatal(err)
+	}
+	if nextTopCreated.Attempt == nil || nextTopCreated.Attempt.Isolation != protocol.IsolationWorktree {
+		t.Fatalf("expected subsequent top-level task to inherit worktree, got %+v", nextTopCreated.Attempt)
+	}
+
+	// 4. Top-level task WITH useWorktree=false DOES update project default and emits project.changed.
+	topInPlaceResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/projects/proj_child_wt/tasks", protocol.CreateTaskRequest{
+		Goal:        "switch project default to in-place",
+		Adapter:     protocol.AdapterAgy,
+		UseWorktree: &useWTFalse,
+	}, devHdrs)
+	defer topInPlaceResp.Body.Close()
+	if topInPlaceResp.StatusCode != http.StatusCreated {
+		t.Fatalf("top in-place status=%d", topInPlaceResp.StatusCode)
+	}
+	projAfterTop, err := st.GetProject(ctx, "proj_child_wt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := projAfterTop.Parts[0].Locations[0].Isolation; got != protocol.IsolationInPlace {
+		t.Fatalf("top-level useWorktree=false failed to update project default: got %q, want in_place", got)
+	}
+	changedAfterTop := countProjectChangedEvents()
+	if changedAfterTop != changedBeforeChild+1 {
+		t.Fatalf("expected top-level toggle to emit 1 project.changed event, before=%d after=%d", changedBeforeChild, changedAfterTop)
+	}
+
+	// 5. Child task with useWorktree=true runs in worktree WITHOUT flipping project default back from in_place.
+	useWTTrue := true
+	childWTResp := doOnbJSONReq(t, ts, http.MethodPost, "/api/projects/proj_child_wt/tasks", protocol.CreateTaskRequest{
+		Goal:         "child isolated worktree edit",
+		ParentTaskID: parentCreated.Task.TaskID,
+		Adapter:      protocol.AdapterAgy,
+		UseWorktree:  &useWTTrue,
+	}, devHdrs)
+	defer childWTResp.Body.Close()
+	if childWTResp.StatusCode != http.StatusCreated {
+		t.Fatalf("child worktree create status=%d", childWTResp.StatusCode)
+	}
+	var childWTCreated protocol.CreateTaskResponse
+	if err := json.NewDecoder(childWTResp.Body).Decode(&childWTCreated); err != nil {
+		t.Fatal(err)
+	}
+	if childWTCreated.Attempt == nil || childWTCreated.Attempt.Isolation != protocol.IsolationWorktree {
+		t.Fatalf("expected child attempt isolation=worktree, got %+v", childWTCreated.Attempt)
+	}
+	projFinal, err := st.GetProject(ctx, "proj_child_wt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := projFinal.Parts[0].Locations[0].Isolation; got != protocol.IsolationInPlace {
+		t.Fatalf("child useWorktree=true overwrote project default isolation: got %q, want in_place", got)
+	}
+	if got := countProjectChangedEvents(); got != changedAfterTop {
+		t.Fatalf("child useWorktree=true emitted project.changed event: before=%d after=%d", changedAfterTop, got)
 	}
 }

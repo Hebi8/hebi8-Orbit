@@ -148,11 +148,16 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 			Tools []struct {
 				Name        string          `json:"name"`
 				Annotations map[string]bool `json:"annotations"`
+				Meta        map[string]any  `json:"_meta"`
 			} `json:"tools"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(lines[2]), &rawListResp); err != nil {
 		t.Fatalf("decode raw tools/list: %v", err)
+	}
+	wantAlwaysLoad := map[string]bool{
+		"bus_say":  true,
+		"bus_read": true,
 	}
 	for i, w := range wantNames {
 		if listResp.Result.Tools[i].Name != w {
@@ -171,6 +176,14 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		}
 		if ro != wantReadOnly[w] || destr || openW || ann.ReadOnlyHint != wantReadOnly[w] || ann.DestructiveHint || ann.OpenWorldHint {
 			t.Fatalf("tool %s unexpected annotations: struct=%+v raw=%+v", w, ann, rawAnn)
+		}
+		rawMeta := rawListResp.Result.Tools[i].Meta
+		if wantAlwaysLoad[w] {
+			if rawMeta == nil || rawMeta["antigravity/alwaysLoad"] != true {
+				t.Fatalf("tool %s expected _meta[antigravity/alwaysLoad]=true, got %+v", w, rawMeta)
+			}
+		} else if rawMeta != nil {
+			t.Fatalf("tool %s must omit _meta so it stays lazy in agy, got %+v", w, rawMeta)
 		}
 	}
 	if !strings.Contains(listResp.Result.Tools[0].Description, "max depth = 1") || !strings.Contains(listResp.Result.Tools[0].Description, "PA/Hebi8") {
@@ -422,5 +435,128 @@ func TestMCPServer_OrbitSpawnChildFullBypassExplicitPermission(t *testing.T) {
 	cfg1, _ := cb.calls[1].Payload["config"].(map[string]string)
 	if cfg0["mode"] != "full" || cfg1["mode"] != "yolo" {
 		t.Fatalf("expected requested mode forwarded in config, got %+v / %+v", cfg0, cfg1)
+	}
+}
+
+func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
+	if NormalizeProfile("") != ProfileTop || NormalizeProfile("unknown") != ProfileTop || NormalizeProfile(" REVIEWER ") != ProfileReviewer {
+		t.Fatalf("unexpected NormalizeProfile results")
+	}
+
+	topRaw, err := json.Marshal(ToolDefinitionsForProfile(ProfileTop))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	profileCases := []struct {
+		profile   string
+		wantNames []string
+		disallowed []string
+	}{
+		{
+			profile: ProfileTop,
+			wantNames: []string{
+				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child",
+				"orbit_cancel_child", "orbit_board_read", "orbit_board_post",
+				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
+			},
+		},
+		{
+			profile: ProfileChild,
+			wantNames: []string{
+				"orbit_list_children", "orbit_send_child", "orbit_read_child",
+				"orbit_board_read", "orbit_board_post", "bus_say", "bus_read",
+			},
+			disallowed: []string{"orbit_spawn_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
+		},
+		{
+			profile: ProfileReviewer,
+			wantNames: []string{
+				"orbit_list_children", "orbit_read_child",
+				"orbit_board_read", "orbit_board_post", "bus_say", "bus_read",
+			},
+			disallowed: []string{"orbit_spawn_child", "orbit_send_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
+		},
+		{
+			profile:    ProfilePA,
+			wantNames:  []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"},
+			disallowed: []string{"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child", "orbit_cancel_child", "orbit_board_read", "orbit_board_post"},
+		},
+	}
+
+	for _, tc := range profileCases {
+		t.Run(tc.profile, func(t *testing.T) {
+			cb := &captureBackend{}
+			srv := NewWithProfile(cb, tc.profile, &bytes.Buffer{})
+
+			reqs := []string{`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`}
+			for i, badTool := range tc.disallowed {
+				reqs = append(reqs, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, i+10, badTool))
+			}
+
+			var out bytes.Buffer
+			if err := srv.ServeStdio(context.Background(), strings.NewReader(strings.Join(reqs, "\n")+"\n"), &out); err != nil {
+				t.Fatalf("ServeStdio(%s): %v", tc.profile, err)
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if len(lines) != len(reqs) {
+				t.Fatalf("profile %s: got %d responses, want %d", tc.profile, len(lines), len(reqs))
+			}
+
+			var listResp struct {
+				Result struct {
+					Tools []struct {
+						Name string         `json:"name"`
+						Meta map[string]any `json:"_meta"`
+					} `json:"tools"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(lines[0]), &listResp); err != nil {
+				t.Fatalf("decode tools/list: %v", err)
+			}
+			if len(listResp.Result.Tools) != len(tc.wantNames) {
+				t.Fatalf("profile %s: got %d tools, want %d", tc.profile, len(listResp.Result.Tools), len(tc.wantNames))
+			}
+			for i, want := range tc.wantNames {
+				got := listResp.Result.Tools[i]
+				if got.Name != want {
+					t.Fatalf("profile %s tool[%d]=%q, want %q", tc.profile, i, got.Name, want)
+				}
+				if want == "bus_say" || want == "bus_read" {
+					if got.Meta == nil || got.Meta["antigravity/alwaysLoad"] != true {
+						t.Fatalf("profile %s tool %s missing alwaysLoad _meta: %+v", tc.profile, want, got.Meta)
+					}
+				} else if got.Meta != nil {
+					t.Fatalf("profile %s tool %s must omit _meta: %+v", tc.profile, want, got.Meta)
+				}
+			}
+
+			if tc.profile != ProfileTop {
+				profRaw, _ := json.Marshal(ToolDefinitionsForProfile(tc.profile))
+				if len(profRaw) >= len(topRaw) {
+					t.Fatalf("expected profile %s bytes (%d) < top bytes (%d)", tc.profile, len(profRaw), len(topRaw))
+				}
+			}
+
+			for i, badTool := range tc.disallowed {
+				var callResp struct {
+					Result struct {
+						IsError bool `json:"isError"`
+						Content []struct {
+							Text string `json:"text"`
+						} `json:"content"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal([]byte(lines[i+1]), &callResp); err != nil {
+					t.Fatalf("decode call resp for %s: %v", badTool, err)
+				}
+				if !callResp.Result.IsError || len(callResp.Result.Content) == 0 || !strings.Contains(callResp.Result.Content[0].Text, tc.profile) {
+					t.Fatalf("profile %s tool %s expected profile rejection error, got %s", tc.profile, badTool, lines[i+1])
+				}
+			}
+			if len(cb.calls) != 0 {
+				t.Fatalf("profile %s out-of-profile calls must not hit backend, got %+v", tc.profile, cb.calls)
+			}
+		})
 	}
 }

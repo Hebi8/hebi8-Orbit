@@ -87,6 +87,11 @@ func (c *hubClient) doJSONWithHeaders(ctx context.Context, method, path string, 
 	} else if c.devToken != "" {
 		req.Header.Set("X-Orbit-Dev-Token", c.devToken)
 	}
+	for k, v := range runnerContextDecisionHeaders() {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	for k, v := range extraHeaders {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			req.Header.Set(k, v)

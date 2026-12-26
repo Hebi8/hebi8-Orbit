@@ -238,6 +238,7 @@ type AttemptDispatchFrame struct {
 	TriggerKind             TriggerKind         `json:"triggerKind,omitempty"`
 	ProjectEnv              map[string]string   `json:"projectEnv,omitempty"`
 	SystemPromptAppend      string              `json:"systemPromptAppend,omitempty"`
+	MCPProfile              string              `json:"mcpProfile,omitempty"`
 	InputDelivery           *InputDeliveryRef   `json:"inputDelivery,omitempty"`
 	Prompt                  string              `json:"prompt"`
 	FallbackFreshPrompt     string              `json:"fallbackFreshPrompt,omitempty"`

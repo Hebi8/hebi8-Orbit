@@ -108,6 +108,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return nil
 	case "deliver":
 		return runDeliver(ctx, args[1:], stdout, stderr)
+	case "deliveries", "delivery", "dlv":
+		return runDeliveries(ctx, args[1:], stdout, stderr)
 	case "status":
 		return runStatus(ctx, args[1:], stdout, stderr)
 	case "brief":
@@ -177,7 +179,8 @@ func printUsage(w io.Writer) {
   h8o child [spawn|ls|show|send|cancel] ...               Manage delegated child sessions
   h8o bus [status|say|read|news|subscribe|ingest|rss|schedule|hook-check] ... Session bus & event wakeup CLI
   h8o speech [status|transcribe|listen|config] ...        Native macOS & Hub voice dictation CLI
-  h8o mcp-serve                                           Run hebi8/orbit stdio MCP server (12 sub-session & bus tools)
+  h8o mcp-serve [--profile top|child|reviewer|pa]         Run hebi8/orbit stdio MCP server (scoped sub-session & bus tools)
+  h8o deliveries [show|diff] <deliveryId> ...             Inspect immutable delivery metadata and git diffs
   h8o approvals [list|allow|reject] ...
   h8o hebi8 "<message>"                                   Send a turn to the single Hebi8 main conversation (alias: h8o pa)
   h8o hebi8 [fold|line|expand <nodeId>|pin <nodeId>|decisions] Manage Hebi8 Fold-Rollover context tree & decisions

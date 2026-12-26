@@ -2809,6 +2809,7 @@ export interface AttemptDispatchFrame {
   triggerKind?: TriggerKind;
   projectEnv?: Record<string, string>;
   systemPromptAppend?: string;
+  mcpProfile?: string;
   inputDelivery?: InputDeliveryRef | null;
   prompt: string;
   fallbackFreshPrompt?: string;

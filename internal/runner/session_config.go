@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -473,12 +474,13 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		mcpServers    []acp.McpServer
 		mcpAttached   bool
 	)
-	// prepareFreshSessionMCP mints a brand-new delegateToken and per-session MCP server name
-	// for a single ACP session open/resume/load attempt, after revoking any prior token.
+	// prepareFreshSessionMCP mints a brand-new delegateToken and resolves the deterministic
+	// per-wbSessionID MCP server name for a single ACP session open/resume/load attempt,
+	// after revoking any prior token.
 	prepareFreshSessionMCP := func() context.Context {
 		r.revokeSessionDelegateTokenLocked(slot)
 		delegateToken = r.ensureSessionDelegateTokenLocked(slot, d)
-		mcpServerName = generateOrbitMCPServerName()
+		mcpServerName = r.orbitMCPServerNameForWBSession(slot.wbSessionID)
 		mcpServers = r.buildOrbitMCPServers(d, delegateToken, mcpServerName)
 		mcpAttached = false
 		return WithSessionMCPAttachReport(WithSessionMCPServers(ctx, mcpServers), &mcpAttached)
@@ -1318,7 +1320,7 @@ func (r *Runner) DelegateTokenForSession(wbSessionID string) string {
 	return slot.delegateToken
 }
 
-// OrbitMCPServerNameForSession returns the active randomized Orbit MCP server name for wbSessionID (for diagnostics/tests).
+// OrbitMCPServerNameForSession returns the active per-session Orbit MCP server name for wbSessionID (for diagnostics/tests).
 func (r *Runner) OrbitMCPServerNameForSession(wbSessionID string) string {
 	r.mu.Lock()
 	slot, ok := r.sessions[wbSessionID]
@@ -1329,6 +1331,17 @@ func (r *Runner) OrbitMCPServerNameForSession(wbSessionID string) string {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	return slot.orbitMCPServerName
+}
+
+func (r *Runner) orbitMCPServerNameForWBSession(wbSessionID string) string {
+	id := strings.TrimSpace(wbSessionID)
+	if id == "" {
+		return generateOrbitMCPServerName()
+	}
+	mac := hmac.New(sha256.New, r.mcpNameSecret)
+	_, _ = mac.Write([]byte("orbit-mcp-v1:" + id))
+	sum := mac.Sum(nil)
+	return "orbit" + hex.EncodeToString(sum[:4])
 }
 
 func generateOrbitMCPServerName() string {
@@ -1441,6 +1454,14 @@ func (r *Runner) buildOrbitMCPServers(d protocol.AttemptDispatchFrame, delegateT
 	} else if p, err := filepath.Abs(absSock); err == nil {
 		absSock = p
 	}
+	profile := strings.TrimSpace(d.MCPProfile)
+	if profile == "" {
+		if d.ProjectID == protocol.PAProjectID {
+			profile = "pa"
+		} else {
+			profile = "top"
+		}
+	}
 	return []acp.McpServer{
 		{
 			Stdio: &acp.McpServerStdio{
@@ -1452,6 +1473,7 @@ func (r *Runner) buildOrbitMCPServers(d protocol.AttemptDispatchFrame, delegateT
 					{Name: "ORBIT_TASK_ID", Value: d.TaskID},
 					{Name: "ORBIT_PROJECT_ID", Value: d.ProjectID},
 					{Name: "ORBIT_DELEGATE_TOKEN", Value: delegateToken},
+					{Name: "ORBIT_MCP_PROFILE", Value: profile},
 				},
 			},
 		},

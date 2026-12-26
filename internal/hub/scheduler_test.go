@@ -355,3 +355,165 @@ machines:
 		t.Fatalf("expected hebi8_patrol directive in PA wakeup Prompt, got:\n%s", dfPAPatrol.Prompt)
 	}
 }
+
+func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		projectID     string
+		parentTaskID  string
+		delegatedRole string
+		want          string
+	}{
+		{protocol.PAProjectID, "", "", "pa"},
+		{protocol.PAProjectID, "tsk_p", "reviewer", "pa"},
+		{"demo-app", "", "", "top"},
+		{protocol.ScratchProjectID, "", "", "top"},
+		{"demo-app", "tsk_p", "", "child"},
+		{"demo-app", "tsk_p", "worker", "child"},
+		{"demo-app", "tsk_p", "backend", "child"},
+		{"demo-app", "tsk_p", "reviewer", "reviewer"},
+		{"demo-app", "tsk_p", " Reviewer ", "reviewer"},
+		{"demo-app", "tsk_p", "arbiter", "reviewer"},
+		{"demo-app", "tsk_p", "researcher", "reviewer"},
+		{"demo-app", "tsk_p", "code-reviewer", "reviewer"},
+		{"demo-app", "tsk_p", "security_reviewer", "reviewer"},
+	}
+	for _, tc := range cases {
+		if got := resolveOrbitMCPProfile(tc.projectID, tc.parentTaskID, tc.delegatedRole); got != tc.want {
+			t.Fatalf("resolveOrbitMCPProfile(%q, %q, %q) = %q, want %q",
+				tc.projectID, tc.parentTaskID, tc.delegatedRole, got, tc.want)
+		}
+	}
+
+	topPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_1", false, "", "", "", true)
+	if !strings.Contains(topPrompt, "(`orbit_spawn_child`)") {
+		t.Fatalf("expected top-level prompt to reference (`orbit_spawn_child`), got:\n%s", topPrompt)
+	}
+	if strings.Contains(topPrompt, "h8o child spawn") {
+		t.Fatalf("top-level prompt must not recommend broken `h8o child spawn` in terminal:\n%s", topPrompt)
+	}
+	if !strings.Contains(topPrompt, "h8o deliveries diff <deliveryId>") {
+		t.Fatalf("expected top-level prompt to mention `h8o deliveries diff <deliveryId>`, got:\n%s", topPrompt)
+	}
+	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"} {
+		if !strings.Contains(topPrompt, want) {
+			t.Fatalf("expected top-level prompt to mention %s, got:\n%s", want, topPrompt)
+		}
+	}
+
+	childPrompt := buildOrbitSystemPromptAppend("tsk_c", "demo-app", "att_1", false, "", "tsk_p", "worker", false)
+	for _, want := range []string{"orbit_list_children", "orbit_send_child", "orbit_read_child", "bus_say", "bus_read"} {
+		if !strings.Contains(childPrompt, want) {
+			t.Fatalf("expected child prompt to mention %s, got:\n%s", want, childPrompt)
+		}
+	}
+	for _, forbidden := range []string{"orbit_spawn_child", "bus_news", "bus_subscribe", "bus_schedule"} {
+		if strings.Contains(childPrompt, forbidden) {
+			t.Fatalf("child prompt must not recommend profile-disabled tool %s:\n%s", forbidden, childPrompt)
+		}
+	}
+
+	for _, role := range []string{"reviewer", "arbiter", "researcher", "code-reviewer"} {
+		revPrompt := buildOrbitSystemPromptAppend("tsk_r", "demo-app", "att_1", false, "", "tsk_p", role, false)
+		for _, want := range []string{"orbit_list_children", "orbit_read_child", "bus_say", "bus_read"} {
+			if !strings.Contains(revPrompt, want) {
+				t.Fatalf("expected %s prompt to mention %s, got:\n%s", role, want, revPrompt)
+			}
+		}
+		for _, forbidden := range []string{"orbit_spawn_child", "orbit_send_child", "bus_news", "bus_subscribe", "bus_schedule"} {
+			if strings.Contains(revPrompt, forbidden) {
+				t.Fatalf("%s prompt must not recommend profile-disabled tool %s:\n%s", role, forbidden, revPrompt)
+			}
+		}
+	}
+
+	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, "att_1", false, "", "", "", true)
+	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"} {
+		if !strings.Contains(paPrompt, want) {
+			t.Fatalf("expected PA prompt to mention %s, got:\n%s", want, paPrompt)
+		}
+	}
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	cfgDir := filepath.Join(tmpDir, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(`schemaVersion: 1
+machines:
+  hub-node:
+    displayName: Hub Node
+    transport: local_ws
+    capabilities: [primary-dev]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	hubCfg := protocol.DefaultHubConfig()
+	hubCfg.DataDir = dataDir
+	hubCfg.ConfigDir = cfgDir
+	hubCfg.DevOpen = true
+	srv, err := NewServer(ctx, ServerOptions{HubConfig: hubCfg, Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	scratchProj, err := st.GetProject(ctx, protocol.ScratchProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paProj, err := st.GetProject(ctx, protocol.PAProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topTask, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "top task",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paTask, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.PAProjectID,
+		Goal:          "pa task",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dfTop, err := srv.buildAttemptDispatchFrame(ctx, *topTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil || dfTop.MCPProfile != "top" {
+		t.Fatalf("expected top MCPProfile, got %q err=%v", dfTop.MCPProfile, err)
+	}
+	dfChild, err := srv.buildAttemptDispatchFrame(ctx, *topTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "tsk_parent", "worker")
+	if err != nil || dfChild.MCPProfile != "child" {
+		t.Fatalf("expected child MCPProfile, got %q err=%v", dfChild.MCPProfile, err)
+	}
+	dfRev, err := srv.buildAttemptDispatchFrame(ctx, *topTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "tsk_parent", "reviewer")
+	if err != nil || dfRev.MCPProfile != "reviewer" {
+		t.Fatalf("expected reviewer MCPProfile, got %q err=%v", dfRev.MCPProfile, err)
+	}
+	dfPA, err := srv.buildAttemptDispatchFrame(ctx, *paTask.Attempt, paProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil || dfPA.MCPProfile != "pa" {
+		t.Fatalf("expected pa MCPProfile, got %q err=%v", dfPA.MCPProfile, err)
+	}
+}

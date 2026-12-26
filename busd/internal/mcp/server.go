@@ -83,6 +83,7 @@ type ToolDef struct {
 	Description string           `json:"description"`
 	InputSchema map[string]any   `json:"inputSchema"`
 	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+	Meta        map[string]any   `json:"_meta,omitempty"`
 }
 
 // ToolDefinitions returns the strict 5-tool catalog specified in
@@ -94,11 +95,15 @@ func ToolDefinitions() []ToolDef {
 	coord := func() *ToolAnnotations {
 		return &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: false}
 	}
+	alwaysLoadMeta := func() map[string]any {
+		return map[string]any{"antigravity/alwaysLoad": true}
+	}
 	return []ToolDef{
 		{
 			Name:        "bus_say",
 			Description: "Send a direct message to another session mailbox or \"user\" without ending your turn. Sender identity is bound automatically. Leave reply_to empty for normal sequential replies; only set it when answering an older message or multiple messages separately.",
 			Annotations: coord(),
+			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -115,6 +120,7 @@ func ToolDefinitions() []ToolDef {
 			Name:        "bus_read",
 			Description: "Read unread (or recent) direct messages addressed to this session mailbox, atomically marking returned unread messages as read and cancelling superseded pending wake tickets.",
 			Annotations: readOnly(),
+			Meta:        alwaysLoadMeta(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

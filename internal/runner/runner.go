@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
@@ -288,6 +289,7 @@ type Runner struct {
 	hubHTTPURL                 string
 	hubWSURL                   string
 	instanceID                 string
+	mcpNameSecret              []byte
 	outbox                     *LocalOutbox
 	driver                     AcpAdapterDriver
 	drivers                    map[protocol.Adapter]AcpAdapterDriver
@@ -488,11 +490,20 @@ func New(ctx context.Context, cfg Config) (*Runner, error) {
 		})
 	}
 
+	var mcpNameSecret []byte
+	if tok := strings.TrimSpace(cfg.BearerToken); tok != "" {
+		mcpNameSecret = []byte(tok)
+	} else {
+		mcpNameSecret = make([]byte, 32)
+		_, _ = rand.Read(mcpNameSecret)
+	}
+
 	r := &Runner{
 		cfg:                    cfg,
 		hubHTTPURL:             cfg.HubHTTPURL,
 		hubWSURL:               cfg.HubWSURL,
 		instanceID:             "run_" + ulid.Make().String(),
+		mcpNameSecret:          mcpNameSecret,
 		outbox:                 outbox,
 		driver:                 primaryDriver,
 		drivers:                drivers,
