@@ -191,6 +191,8 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(BindScratchTaskResponse{}),
 		reflect.TypeOf(FollowupTaskRequest{}),
 		reflect.TypeOf(FollowupTaskResponse{}),
+		reflect.TypeOf(UpdateTaskMCPsRequest{}),
+		reflect.TypeOf(UpdateTaskMCPsResponse{}),
 		reflect.TypeOf(RetryTaskRequest{}),
 		reflect.TypeOf(RetryTaskResponse{}),
 		reflect.TypeOf(CancelTaskRequest{}),

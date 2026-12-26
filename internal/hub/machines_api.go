@@ -154,6 +154,9 @@ func (s *Server) enrichMachineViews(ctx context.Context, machines []protocol.Mac
 		if liveCaps := s.runners.Capabilities(mv.MachineID); len(liveCaps) > 0 {
 			mv.RunnerCapabilities = liveCaps
 		}
+		if liveMCPs := s.runners.AvailableMCPs(mv.MachineID); len(liveMCPs) > 0 {
+			mv.AvailableMCPs = liveMCPs
+		}
 		mv.LatencyMs = s.runners.Latency(mv.MachineID)
 		s.runners.enrichSpool(&mv)
 		if s.meshGate != nil {

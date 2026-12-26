@@ -196,6 +196,14 @@ The Runner matches a built-in tool against the session's `orbit<8hex>` MCP serve
 
 The Codex capability probe and active test read `models.availableModels[].modelId` from the single `session/new` reply before the SDK discards that field. Bracketed efforts such as `gpt-6.3-astra[persistent]` extend the advertised choices in order, preserving an explicitly empty effort list. See [bridge and CLI selection](onboarding-and-machine-setup.md).
 
+### Per-Session External MCP Catalog (`<configDir>/mcp.json`)
+
+Each Runner optionally reads a local `<configDir>/mcp.json` (fallback `<dataDir>/mcp.json` only when `ConfigDir` is empty; missing file means empty catalog) in standard `{ "mcpServers": { "<name>": { ... } } }` format, stat-cached by `(mtime, size)` so edits take effect on the next heartbeat and attempt without restarting `h8o-runner`.
+
+- **Supported entries**: `stdio` (`command`, `args`, `env` with bare commands resolved via `MergedPATH`), `http` (`type: "http"` or `url` without `command`), and `sse` (`type: "sse"`). Entries with `"disabled": true`, `"enabled": false`, invalid names (outside `^[A-Za-z0-9._-]+$`), or reserved names (`"orbit"`, `"orbit" + 8 hex`) are skipped.
+- **Zero secret egress**: Runner reports only sorted server names (`availableMcps`) in `runner.hello` and `runner.heartbeat`; commands, args, URLs, headers, and env secrets never leave the machine or enter Hub SQLite/DTOs.
+- **Per-session attachment & warm re-attach**: Attached server names are stored canonically in `tasks.desired_config_json["mcps"]` (comma-separated, omitted when empty) and updated via `PUT /api/tasks/{taskId}/mcps` or follow-up config. Runner appends resolved external `acp.McpServer` entries after built-in `orbit<8hex>` and tracks `attachedMCPHash` per `sessionSlot`: on non-rollover-seal turns where `attachedMCPHash` changes, Runner closes the warm in-memory provider session while preserving `expectedSID` so `ResumeSession -> LoadSession -> NewSession` re-attaches the updated MCP list (missing servers on the target node fail loudly with the missing name, `mcp.json` path, and machine ID). Warm rollover `:seal` skips MCP hash teardown; `:renew` and cross-adapter handoffs carry `desired_config_json["mcps"]` forward, and spawned child / ReviewGate sessions do not inherit parent external MCPs by default. In-turn steering (`FollowupModeInject`) downgrades to `queue` whenever target MCPs differ from the task or running attempt.
+
 ---
 
 ## 4. 跨机 Git Checkpoint 与两段式幂等交付

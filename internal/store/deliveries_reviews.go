@@ -365,7 +365,7 @@ func loadManualImportExisting(ctx context.Context, tx *sql.Tx, taskID, attemptID
 	aRow := tx.QueryRowContext(ctx, `
 		SELECT attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
 		       part_id, location_id, isolation, folder_changes_json, token_usage_json,
-		       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
+		       trigger_kind, trigger_payload_json, desired_config_json, worktree_path, base_sha, output_delivery_id,
 		       state, completion_source, error_code, error_detail,
 		       execution_disposition, late_terminal_state, late_completed_at, session_reset_reason,
 		       turn_presence_mode,

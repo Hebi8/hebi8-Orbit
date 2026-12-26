@@ -139,6 +139,7 @@ type MachineView struct {
 	Capabilities       []string                 `json:"capabilities"`
 	RunnerCapabilities []string                 `json:"runnerCapabilities,omitempty"`
 	Adapters           []Adapter                `json:"adapters,omitempty"`
+	AvailableMCPs      []string                 `json:"availableMcps,omitempty"`
 	Agents             []AgentProbe             `json:"agents,omitempty"`
 	AgentQuotas        []AgentQuotaSnapshot     `json:"agentQuotas,omitempty"`
 	LockedFields       []string                 `json:"lockedFields,omitempty"`
@@ -486,6 +487,7 @@ type AttemptView struct {
 	BusWakeTicketID      string                      `json:"busWakeTicketId,omitempty"`
 	PromptText           string                      `json:"promptText,omitempty"`
 	Attachments          []PromptAttachment          `json:"attachments,omitempty"`
+	MCPs                 []string                    `json:"mcps,omitempty"`
 	RefTasks             []ReferencedTaskMeta        `json:"refTasks,omitempty"`
 	ChildResult          *ChildResultMeta            `json:"childResult,omitempty"`
 	ChildResults         []ChildResultMeta           `json:"childResults,omitempty"`
@@ -1138,6 +1140,17 @@ type FollowupTaskResponse struct {
 	Rollover       *TaskRolloverSummary `json:"rollover,omitempty"`
 	ForkedTaskID   string               `json:"forkedTaskId,omitempty"`
 	Dispatched     bool                 `json:"dispatched"`
+}
+
+// UpdateTaskMCPsRequest replaces a task's attached external MCP server names.
+type UpdateTaskMCPsRequest struct {
+	MCPs []string `json:"mcps"`
+}
+
+// UpdateTaskMCPsResponse returns the updated task summary and runtime config after updating MCP attachments.
+type UpdateTaskMCPsResponse struct {
+	Task          TaskSummary       `json:"task"`
+	RuntimeConfig map[string]string `json:"runtimeConfig,omitempty"`
 }
 
 // RetryTaskRequest retries a failed/expired/waiting_resource/needs_verification task.

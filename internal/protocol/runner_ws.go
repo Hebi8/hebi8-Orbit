@@ -152,6 +152,7 @@ type RunnerHelloFrame struct {
 	Hostname                 string                    `json:"hostname,omitempty"`
 	Capabilities             []string                  `json:"capabilities,omitempty"`
 	Adapters                 []Adapter                 `json:"adapters,omitempty"`
+	AvailableMCPs            []string                  `json:"availableMcps,omitempty"`
 	AgentProbes              []AgentProbe              `json:"agentProbes,omitempty"`
 	AgentQuotas              []AgentQuotaSnapshot      `json:"agentQuotas,omitempty"`
 	ConfigRev                int64                     `json:"configRev,omitempty"`
@@ -305,6 +306,7 @@ type RunnerHeartbeatFrame struct {
 	MachineID              string                   `json:"machineId"`
 	RunnerInstanceID       string                   `json:"runnerInstanceId"`
 	Adapters               []Adapter                `json:"adapters,omitempty"`
+	AvailableMCPs          []string                 `json:"availableMcps,omitempty"`
 	LiveAttemptLeaseTokens []LiveAttemptLease       `json:"liveAttemptLeaseTokens"`
 	Resources              map[string]ResourceState `json:"resources"`
 	WorkerRssMb            int                      `json:"workerRssMb"`

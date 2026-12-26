@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -611,4 +612,114 @@ func TestLazyOrbitPermissionDoesNotMarkFolderWrites(t *testing.T) {
 			t.Fatal("codex-acp built-in Orbit MCP sequence falsely marked performedNonReadOnlyTool")
 		}
 	})
+}
+
+func TestMCPCatalogLoadingAndMergedPATHResolution(t *testing.T) {
+	t.Parallel()
+	cfgDir := t.TempDir()
+	binDir := t.TempDir()
+	binName := "fake-mcp-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	fakeBinPath := filepath.Join(binDir, binName)
+	if err := os.WriteFile(fakeBinPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &AgentManager{mergedPATH: binDir}
+	r := &Runner{
+		cfg:      Config{MachineID: "mac-node", ConfigDir: cfgDir},
+		agentMgr: mgr,
+	}
+
+	// Missing mcp.json -> empty catalog, no error.
+	if got := r.AvailableMCPNames(); len(got) != 0 {
+		t.Fatalf("missing mcp.json returned %v, want empty", got)
+	}
+	if srvs, hash, err := r.resolveRequestedMCPs(nil); err != nil || len(srvs) != 0 || hash != "" {
+		t.Fatalf("empty request = (%v, %q, %v), want empty", srvs, hash, err)
+	}
+
+	mcpPath := filepath.Join(cfgDir, "mcp.json")
+	rawV1 := `{
+  "mcpServers": {
+    "stdio-tool": {
+      "command": "` + binName + `"
+    },
+    "http-tool": {
+      "url": "https://mcp.example.com/v1",
+      "headers": {"X-Api-Key": "secret-123"}
+    },
+    "sse-tool": {
+      "type": "sse",
+      "url": "https://mcp.example.com/sse"
+    },
+    "disabled-a": {
+      "command": "` + binName + `",
+      "disabled": true
+    },
+    "disabled-b": {
+      "command": "` + binName + `",
+      "enabled": false
+    },
+    "orbit": {
+      "command": "` + binName + `"
+    },
+    "orbit1234abcd": {
+      "command": "` + binName + `"
+    },
+    "invalid name": {
+      "command": "` + binName + `"
+    }
+  }
+}`
+	if err := os.WriteFile(mcpPath, []byte(rawV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	names := r.AvailableMCPNames()
+	if want := []string{"http-tool", "sse-tool", "stdio-tool"}; !slices.Equal(names, want) {
+		t.Fatalf("AvailableMCPNames() = %v, want %v", names, want)
+	}
+
+	srvs, hash1, err := r.resolveRequestedMCPs([]string{"stdio-tool", "http-tool", "sse-tool"})
+	if err != nil {
+		t.Fatalf("resolveRequestedMCPs: %v", err)
+	}
+	if len(srvs) != 3 || hash1 == "" {
+		t.Fatalf("unexpected resolved servers: len=%d hash=%q", len(srvs), hash1)
+	}
+	// Sorted order: http-tool, sse-tool, stdio-tool.
+	if srvs[0].Http == nil || srvs[0].Http.Name != "http-tool" || srvs[0].Http.Type != "http" || len(srvs[0].Http.Headers) != 1 {
+		t.Fatalf("unexpected http server: %+v", srvs[0].Http)
+	}
+	if srvs[1].Sse == nil || srvs[1].Sse.Name != "sse-tool" || srvs[1].Sse.Type != "sse" || srvs[1].Sse.Headers == nil {
+		t.Fatalf("unexpected sse server (Headers must be non-nil): %+v", srvs[1].Sse)
+	}
+	if srvs[2].Stdio == nil || srvs[2].Stdio.Name != "stdio-tool" || srvs[2].Stdio.Command != fakeBinPath || srvs[2].Stdio.Args == nil || srvs[2].Stdio.Env == nil {
+		t.Fatalf("unexpected stdio server (Command should resolve via MergedPATH, Args/Env non-nil): %+v", srvs[2].Stdio)
+	}
+
+	// Hot-reload on (mtime, size) edit without restarting Runner.
+	rawV2 := `{
+  "mcpServers": {
+    "stdio-tool": {
+      "command": "` + binName + `",
+      "args": ["--verbose"]
+    }
+  }
+}`
+	if err := os.WriteFile(mcpPath, []byte(rawV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(mcpPath, future, future)
+
+	if got := r.AvailableMCPNames(); !slices.Equal(got, []string{"stdio-tool"}) {
+		t.Fatalf("hot-reloaded AvailableMCPNames() = %v, want [stdio-tool]", got)
+	}
+	srvs2, hash2, err := r.resolveRequestedMCPs([]string{"stdio-tool"})
+	if err != nil || len(srvs2) != 1 || hash2 == "" || hash2 == hash1 {
+		t.Fatalf("expected updated hash after mcp.json edit: srvs=%v hash2=%q hash1=%q err=%v", srvs2, hash2, hash1, err)
+	}
 }

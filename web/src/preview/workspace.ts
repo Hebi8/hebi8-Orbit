@@ -75,6 +75,7 @@ export function previewWorkspace(now: number, pureHub = false) {
   const machines = [
     machine('hub-node', {
       transportMode: pureHub ? 'remote_ws' : 'local_ws', latencyMs: 2, source: 'yaml', allowedRoots: ['~', '/data'],
+      availableMcps: ['chrome-devtools', 'postgres-ro'],
       spool: { machineId: 'hub-node', connected: true, sampledAt: now, outboxPending: 0, busSpoolPending: 0, uncertainApprovalCount: 0 },
     }),
     machine('mac-node', {

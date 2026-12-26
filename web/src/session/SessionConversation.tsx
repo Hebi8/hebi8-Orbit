@@ -25,6 +25,7 @@ import { HISTORICAL_RAW_CONCURRENCY, TIMELINE_INLINE_RECENT_TURNS } from '../lib
 import { PA_PROJECT_ID, hhmm, indexInboxByTask, isAttemptLive, taskTitle } from '../lib/format';
 import { collectProjectMachineRoots } from '../lib/fileLinks';
 import { resolveSessionFileContext } from '../lib/ide';
+import { resolveMachineAvailableMCPs } from '../lib/mcp';
 import { navigate, paths } from '../lib/router';
 import { isSilentBackgroundWakeupTurn, parseBusWakePrompt } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -448,6 +449,13 @@ export function SessionConversation({
     (boot?.setup?.activeDutyMachineId && boot?.machines?.some((m) => m.machineId === boot.setup?.activeDutyMachineId)
       ? boot.setup.activeDutyMachineId
       : undefined);
+  const composerAvailableMcps = useMemo(
+    () => resolveMachineAvailableMCPs(boot?.machines, composerMachineId),
+    [boot?.machines, composerMachineId],
+  );
+  const activeAttempt = task.activeAttemptId
+    ? tl.attempts.find((a) => a.attemptId === task.activeAttemptId)
+    : undefined;
 
   const sessionFileCtx = useMemo(() => {
     const resolved = resolveSessionFileContext({
@@ -1198,6 +1206,8 @@ export function SessionConversation({
           machines={boot?.machines}
           projects={boot?.projects}
           machineId={composerMachineId}
+          availableMcps={composerAvailableMcps}
+          runningAttemptMcps={activeAttempt ? (activeAttempt.mcps ?? []) : undefined}
           compact={compact}
           inDrawer={inDrawer}
           topSlot={composerTopSlot}

@@ -875,6 +875,7 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			// The route freezes the submitted choices, even if the queue is reordered.
 			maps.Copy(desiredCfg, p.DesiredConfig)
 			maps.Copy(desiredCfg, rt.DesiredConfig)
+			normalizeConfigMCPs(desiredCfg)
 			if protocol.IsFullBypassMode(desiredCfg["mode"]) {
 				if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
 					desiredCfg["mode"] = "yolo"
@@ -883,19 +884,35 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 				}
 			}
 		} else {
-			if desiredCfgJSON != "" && (prefAdapter == "" || adapter == protocol.Adapter(prefAdapter)) {
-				_ = json.Unmarshal([]byte(desiredCfgJSON), &desiredCfg)
-				if protocol.IsFullBypassMode(desiredCfg["mode"]) {
-					if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
-						desiredCfg["mode"] = "yolo"
-					} else {
-						delete(desiredCfg, "mode")
+			if desiredCfgJSON != "" {
+				if prefAdapter == "" || adapter == protocol.Adapter(prefAdapter) {
+					_ = json.Unmarshal([]byte(desiredCfgJSON), &desiredCfg)
+					normalizeConfigMCPs(desiredCfg)
+					if protocol.IsFullBypassMode(desiredCfg["mode"]) {
+						if protocol.IsAgyYoloMode(adapter, desiredCfg["mode"]) {
+							desiredCfg["mode"] = "yolo"
+						} else {
+							delete(desiredCfg, "mode")
+						}
+					}
+				} else {
+					var storedCfg map[string]string
+					if json.Unmarshal([]byte(desiredCfgJSON), &storedCfg) == nil {
+						if normMCPs := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(storedCfg["mcps"])); normMCPs != "" {
+							desiredCfg["mcps"] = normMCPs
+						}
 					}
 				}
 			}
 			for k, v := range p.DesiredConfig {
 				trimmed := strings.TrimSpace(v)
-				if k == "mode" {
+				if k == "mcps" {
+					if normMCPs := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(v)); normMCPs != "" {
+						desiredCfg["mcps"] = normMCPs
+					} else {
+						delete(desiredCfg, "mcps")
+					}
+				} else if k == "mode" {
 					if trimmed == "" {
 						continue
 					}

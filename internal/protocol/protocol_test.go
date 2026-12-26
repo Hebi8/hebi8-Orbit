@@ -96,3 +96,50 @@ func TestSanitizeAgentSessionTitle(t *testing.T) {
 		t.Fatalf("expected truncated length 120, got %d", len([]rune(got)))
 	}
 }
+
+func TestMCPNameNormalization(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		csv     string
+		want    []string
+		wantCSV string
+	}{
+		{
+			name:    "empty",
+			csv:     " ,  , ",
+			want:    nil,
+			wantCSV: "",
+		},
+		{
+			name:    "dedupe_sort_case_preserving",
+			csv:     " postgres-ro, Chrome.DevTools , postgres-ro , alpha_1 ",
+			want:    []string{"Chrome.DevTools", "alpha_1", "postgres-ro"},
+			wantCSV: "Chrome.DevTools,alpha_1,postgres-ro",
+		},
+		{
+			name:    "reject_reserved_and_invalid_allow_prefixed",
+			csv:     "orbit,ORBIT,orbit2916b2c1,orbitabcdef01,bad name,foo/bar,orbit-docs,mcp:bad,valid.name-1",
+			want:    []string{"orbit-docs", "valid.name-1"},
+			wantCSV: "orbit-docs,valid.name-1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := protocol.NormalizeMCPNamesCSV(tc.csv)
+			if len(got) != len(tc.want) {
+				t.Fatalf("NormalizeMCPNamesCSV(%q) = %v, want %v", tc.csv, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("NormalizeMCPNamesCSV(%q)[%d] = %q, want %q", tc.csv, i, got[i], tc.want[i])
+				}
+			}
+			if gotCSV := protocol.FormatMCPNamesCSV(got); gotCSV != tc.wantCSV {
+				t.Fatalf("FormatMCPNamesCSV(%v) = %q, want %q", got, gotCSV, tc.wantCSV)
+			}
+		})
+	}
+}

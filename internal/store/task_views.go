@@ -240,7 +240,7 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		aRows, err := tx.QueryContext(ctx, `
 			SELECT attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
 			       part_id, location_id, isolation, folder_changes_json, token_usage_json,
-			       trigger_kind, trigger_payload_json, worktree_path, base_sha, output_delivery_id,
+			       trigger_kind, trigger_payload_json, desired_config_json, worktree_path, base_sha, output_delivery_id,
 			       state, completion_source, error_code, error_detail,
 			       execution_disposition, late_terminal_state, late_completed_at, session_reset_reason,
 			       turn_presence_mode,
@@ -1323,13 +1323,13 @@ func truncatePromptText(prompt string) string {
 func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptView, error) {
 	var a protocol.AttemptView
 	var adapter, trigger, triggerPayloadJSON, state string
-	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON sql.NullString
+	var partID, locationID, isolation, folderChangesJSON, tokenUsageJSON, desiredCfgJSON sql.NullString
 	var worktree, baseSHA, outDlv, compSrc, errCode, errDetail, execDisp, lateTerm, resetReason, turnPresenceMode sql.NullString
 	var finishedAt sql.NullInt64
 	if err := scanner.Scan(
 		&a.AttemptID, &a.TaskID, &a.ProjectID, &a.AttemptNo, &a.MachineID, &adapter,
 		&partID, &locationID, &isolation, &folderChangesJSON, &tokenUsageJSON,
-		&trigger, &triggerPayloadJSON, &worktree, &baseSHA, &outDlv,
+		&trigger, &triggerPayloadJSON, &desiredCfgJSON, &worktree, &baseSHA, &outDlv,
 		&state, &compSrc, &errCode, &errDetail,
 		&execDisp, &lateTerm, &a.LateCompletedAt, &resetReason,
 		&turnPresenceMode,
@@ -1363,6 +1363,12 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	a.TriggerKind = protocol.TriggerKind(trigger)
 	a.PromptText = extractBoundedPromptTextForTrigger(a.TriggerKind, triggerPayloadJSON)
 	a.Attachments = extractPromptAttachments(triggerPayloadJSON)
+	if desiredCfgJSON.Valid && strings.TrimSpace(desiredCfgJSON.String) != "" {
+		var cfg map[string]string
+		if json.Unmarshal([]byte(desiredCfgJSON.String), &cfg) == nil {
+			a.MCPs = protocol.NormalizeMCPNamesCSV(cfg["mcps"])
+		}
+	}
 	a.RefTasks = extractReferencedTasks(triggerPayloadJSON)
 	a.ChildResult = extractChildResultMeta(triggerPayloadJSON)
 	a.ChildResults = extractChildResultsMeta(triggerPayloadJSON)

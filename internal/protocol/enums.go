@@ -617,6 +617,7 @@ var AllAgentSlashCommandSources = []AgentSlashCommandSource{SlashCommandSourceAC
 
 const (
 	EventTaskCreated             EventKind = "task.created"
+	EventTaskUpdated             EventKind = "task.updated"
 	EventTaskStateChanged        EventKind = "task.state_changed"
 	EventTaskBlocked             EventKind = "task.blocked"
 	EventTaskCancelled           EventKind = "task.cancelled"
@@ -686,6 +687,7 @@ const (
 
 var AllEventKinds = []EventKind{
 	EventTaskCreated,
+	EventTaskUpdated,
 	EventTaskStateChanged,
 	EventTaskBlocked,
 	EventTaskCancelled,

@@ -952,6 +952,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	att.SessionCWD = sessionCWD
 	att.SessionLastSyncedAttemptNo = sessionLastSynced
 	att.DesiredConfig = p.DesiredConfig
+	att.MCPs = protocol.NormalizeMCPNamesCSV(p.DesiredConfig["mcps"])
 	return att, ev, nil
 }
 
@@ -1155,6 +1156,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	} else if taskCfgJSON.Valid && taskCfgJSON.String != "" {
 		_ = json.Unmarshal([]byte(taskCfgJSON.String), &a.DesiredConfig)
 	}
+	a.MCPs = protocol.NormalizeMCPNamesCSV(a.DesiredConfig["mcps"])
 	a.RequiredResources = []string{}
 	if attReqResJSON.Valid && attReqResJSON.String != "" {
 		_ = json.Unmarshal([]byte(attReqResJSON.String), &a.RequiredResources)

@@ -40,6 +40,7 @@ type permWriteMetaContextKey struct{}
 type elicitWriteMetaContextKey struct{}
 type sessionMCPServersContextKey struct{}
 type sessionMCPAttachReportContextKey struct{}
+type sessionMCPRequiredContextKey struct{}
 
 // WithSessionMCPServers attaches optional MCP servers to be injected into ACP NewSession/ResumeSession/LoadSession calls.
 func WithSessionMCPServers(ctx context.Context, servers []acp.McpServer) context.Context {
@@ -79,6 +80,25 @@ func ReportSessionMCPAttached(ctx context.Context, attached bool) {
 	if ptr, ok := ctx.Value(sessionMCPAttachReportContextKey{}).(*bool); ok && ptr != nil {
 		*ptr = attached
 	}
+}
+
+// WithSessionMCPRequired marks whether the requested MCP servers are mandatory for the session
+// (e.g. user-attached external @mcp: servers). When true, ACP drivers MUST NOT silently retry
+// with an empty McpServers list on capability or invalid-params rejection.
+func WithSessionMCPRequired(ctx context.Context, required bool) context.Context {
+	if !required {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionMCPRequiredContextKey{}, true)
+}
+
+// SessionMCPRequiredFromContext reports whether requested MCP servers are mandatory for the session.
+func SessionMCPRequiredFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	req, _ := ctx.Value(sessionMCPRequiredContextKey{}).(bool)
+	return req
 }
 
 // isMCPUnsupportedError returns true ONLY when the upstream ACP agent explicitly rejected mcpServers
@@ -941,8 +961,8 @@ func (d *AgyAcpDriver) NewSession(ctx context.Context, cwd, systemPromptAppend s
 
 	resp, err := conn.NewSession(ctx, req)
 	mcpAttached := err == nil && len(mcpServers) > 0
-	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) {
-		log.Printf("runner: NewSession (%s) rejected Orbit MCP server (%v); retrying without MCP servers", d.cfg.Adapter, err)
+	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) && !SessionMCPRequiredFromContext(ctx) {
+		log.Printf("runner: NewSession (%s) rejected optional MCP servers (%s); retrying without MCP servers", d.cfg.Adapter, classifyExternalMCPSessionError(err))
 		req.McpServers = []acp.McpServer{}
 		resp, err = conn.NewSession(ctx, req)
 		mcpAttached = false
@@ -978,8 +998,8 @@ func (d *AgyAcpDriver) ResumeSession(ctx context.Context, sid acp.SessionId, cwd
 	}
 	resp, err := conn.ResumeSession(ctx, req)
 	mcpAttached := err == nil && len(mcpServers) > 0
-	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) {
-		log.Printf("runner: ResumeSession (%s) rejected Orbit MCP server (%v); retrying without MCP servers", d.cfg.Adapter, err)
+	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) && !SessionMCPRequiredFromContext(ctx) {
+		log.Printf("runner: ResumeSession (%s) rejected optional MCP servers (%s); retrying without MCP servers", d.cfg.Adapter, classifyExternalMCPSessionError(err))
 		req.McpServers = []acp.McpServer{}
 		resp, err = conn.ResumeSession(ctx, req)
 		mcpAttached = false
@@ -1025,8 +1045,8 @@ func (d *AgyAcpDriver) LoadSession(ctx context.Context, sid acp.SessionId, cwd s
 	}
 	resp, err := conn.LoadSession(ctx, req)
 	mcpAttached := err == nil && len(mcpServers) > 0
-	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) {
-		log.Printf("runner: LoadSession (%s) rejected Orbit MCP server (%v); retrying without MCP servers", d.cfg.Adapter, err)
+	if err != nil && len(mcpServers) > 0 && isMCPUnsupportedError(err) && !SessionMCPRequiredFromContext(ctx) {
+		log.Printf("runner: LoadSession (%s) rejected optional MCP servers (%s); retrying without MCP servers", d.cfg.Adapter, classifyExternalMCPSessionError(err))
 		req.McpServers = []acp.McpServer{}
 		resp, err = conn.LoadSession(ctx, req)
 		mcpAttached = false

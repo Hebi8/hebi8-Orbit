@@ -2,6 +2,7 @@ import type { CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, Mark
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
+import { formatMCPNamesCSV, isValidMCPName, parseMCPNamesCSV } from '../lib/mcp';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { saveBlob } from '../lib/blobCache';
 import { diffFile, diffText } from './diff';
@@ -100,6 +101,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     } else {
       inbox.observe(id, '已记录在当前预览会话中。');
     }
+    const mcps = parseMCPNamesCSV(tl.runtimeConfig?.mcps);
     const attempt = turn(
       tl,
       body,
@@ -107,6 +109,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       {
         ...(machineId ? { machineId } : {}),
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(mcps.length > 0 ? { mcps } : {}),
       },
     );
     finish(tl);
@@ -281,11 +284,57 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       const fallbackTitle = req.goal.trim().slice(0, 32) || req.attachments?.[0]?.name || 'Untitled Task';
       const tl = addTask(taskId, projectId, req.title || fallbackTitle, req.goal, 'done');
       tl.task.preferredAdapter = req.adapter ?? 'agy';
-      tl.runtimeConfig = req.config;
+      if (req.config) {
+        const nextCfg = { ...req.config };
+        if ('mcps' in nextCfg) {
+          const norm = formatMCPNamesCSV(parseMCPNamesCSV(nextCfg.mcps));
+          if (norm) nextCfg.mcps = norm;
+          else delete nextCfg.mcps;
+        }
+        tl.runtimeConfig = Object.keys(nextCfg).length > 0 ? nextCfg : undefined;
+      } else {
+        tl.runtimeConfig = undefined;
+      }
       tl.sources = sources;
       return { ...send(taskId, req.goal, req.machineId, req.attachments), sources: structuredClone(sources), created: true };
     },
-    async followup(id, req) { return { ...send(id, req.message, req.machineId, req.attachments), mode: req.mode ?? 'queue' }; },
+    async followup(id, req) {
+      const tl = timelines.get(id);
+      if (tl && req.config) {
+        const nextCfg = { ...(tl.runtimeConfig ?? {}) };
+        for (const [k, v] of Object.entries(req.config)) {
+          if (k === 'mcps') {
+            const norm = formatMCPNamesCSV(parseMCPNamesCSV(v));
+            if (norm) nextCfg.mcps = norm;
+            else delete nextCfg.mcps;
+          } else if (v.trim()) {
+            nextCfg[k] = v;
+          }
+        }
+        tl.runtimeConfig = Object.keys(nextCfg).length > 0 ? nextCfg : undefined;
+      }
+      return { ...send(id, req.message, req.machineId, req.attachments), mode: req.mode ?? 'queue' };
+    },
+    async updateTaskMCPs(taskId, req) {
+      assertWorkWrite(false);
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      if (tl.task.archivedAt) throw new ApiError(409, 'ERR_TASK_ARCHIVED', '该会话已归档，请先恢复后再调整 MCP');
+      for (const raw of req.mcps ?? []) {
+        const name = raw.trim();
+        if (name && !isValidMCPName(name)) {
+          throw new ApiError(400, 'ERR_INVALID_INPUT', `invalid or reserved MCP server name "${name}"`);
+        }
+      }
+      const nextCfg = { ...(tl.runtimeConfig ?? {}) };
+      const norm = formatMCPNamesCSV(req.mcps ?? []);
+      if (norm) nextCfg.mcps = norm;
+      else delete nextCfg.mcps;
+      tl.runtimeConfig = Object.keys(nextCfg).length > 0 ? nextCfg : undefined;
+      tl.task.version += 1;
+      tl.task.updatedAt = now;
+      return structuredClone({ task: tl.task, runtimeConfig: tl.runtimeConfig });
+    },
     async retryTask(id) { return send(id, timelines.get(id)!.task.goal); },
     async cancelTask(taskId) {
       const tl = timelines.get(taskId)!;

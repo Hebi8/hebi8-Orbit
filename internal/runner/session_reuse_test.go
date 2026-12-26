@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -412,5 +415,715 @@ func TestReusedAndRecoveredSessionDeliversPerAttemptTurnPresenceDirective(t *tes
 	if !strings.Contains(gotPrompts[3], `<turn_presence mode="human_present">`) ||
 		!strings.Contains(gotPrompts[3], "<session_recovery_opening") {
 		t.Fatalf("recovered turn 4 prompt missing human_present directive or recovery opening:\n%s", gotPrompts[3])
+	}
+}
+
+func TestExternalMCPMidSessionReattachAndRollover(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	cfgDir := t.TempDir()
+	mcpJSONPath := filepath.Join(cfgDir, "mcp.json")
+	mcpCfg := `{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "/usr/bin/env",
+      "args": ["node", "chrome-mcp.js"],
+      "env": {"DISPLAY": ":0"}
+    },
+    "postgres-ro": {
+      "type": "http",
+      "url": "http://127.0.0.1:8090/mcp",
+      "headers": {"Authorization": "Bearer red-token"}
+    },
+    "stream-sse": {
+      "type": "sse",
+      "url": "http://127.0.0.1:8091/sse"
+    },
+    "disabled-one": {
+      "command": "/bin/echo",
+      "disabled": true
+    },
+    "orbit": {
+      "command": "/bin/echo"
+    }
+  }
+}`
+	if err := os.WriteFile(mcpJSONPath, []byte(mcpCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := NewFakeAcpDriver()
+	var (
+		seenMu         sync.Mutex
+		newMCPNames    [][]string
+		resumeMCPNames [][]string
+	)
+	extractNames := func(servers []acp.McpServer) []string {
+		out := make([]string, 0, len(servers))
+		for _, s := range servers {
+			switch {
+			case s.Stdio != nil:
+				out = append(out, s.Stdio.Name)
+			case s.Http != nil:
+				out = append(out, s.Http.Name)
+			case s.Sse != nil:
+				out = append(out, s.Sse.Name)
+			}
+		}
+		return out
+	}
+	drv.OnNewSession = func(ctx context.Context, cwd, systemPromptAppend string) {
+		seenMu.Lock()
+		newMCPNames = append(newMCPNames, extractNames(runner.SessionMCPServersFromContext(ctx)))
+		seenMu.Unlock()
+	}
+	drv.OnResumeSession = func(ctx context.Context, sid acp.SessionId, cwd string) error {
+		seenMu.Lock()
+		resumeMCPNames = append(resumeMCPNames, extractNames(runner.SessionMCPServersFromContext(ctx)))
+		seenMu.Unlock()
+		return nil
+	}
+
+	r := env.startRunner("hub-node", "", "", drv, func(c *runner.Config) {
+		c.ConfigDir = cfgDir
+		c.ReconnectInitialDelay = 250 * time.Millisecond
+	})
+
+	if got := r.AvailableMCPNames(); strings.Join(got, ",") != "chrome-devtools,postgres-ro,stream-sse" {
+		t.Fatalf("AvailableMCPNames() = %v, want [chrome-devtools postgres-ro stream-sse]", got)
+	}
+
+	wt := filepath.Join(env.dataDir, "wt-hub", "mcp-reattach-wt")
+	mirror := filepath.Join(env.dataDir, "git", "demo-app.git")
+	dispatch := func(d protocol.AttemptDispatchFrame) {
+		t.Helper()
+		r.HandleDispatch(d)
+		if err := r.WaitAttemptDone(context.Background(), d.AttemptID); err != nil {
+			t.Fatalf("attempt %s wait failed: %v", d.AttemptID, err)
+		}
+	}
+
+	// Turn 1: no external MCPs.
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:      "att_mcp_1",
+		TaskID:         "tsk_mcp",
+		ProjectID:      "demo-app",
+		LeaseToken:     "tok_mcp_1",
+		Adapter:        protocol.AdapterAgy,
+		WBSessionID:    "ses_mcp_1",
+		RepoPath:       env.repoDir,
+		WorktreePath:   wt,
+		MirrorBarePath: mirror,
+		DesiredConfig:  map[string]string{"mode": "auto"},
+		Prompt:         "turn 1",
+	})
+	_, sid1, _, _ := r.SessionStateSnapshot("ses_mcp_1")
+	if sid1 == "" {
+		t.Fatal("expected provider session after turn 1")
+	}
+
+	// Turn 2: attach chrome-devtools mid-session -> closes warm session + resumes same sid with chrome-devtools.
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_mcp_2",
+		TaskID:             "tsk_mcp",
+		ProjectID:          "demo-app",
+		LeaseToken:         "tok_mcp_2",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_mcp_1",
+		ProviderSessionID:  string(sid1),
+		ExpectedSessionCWD: wt,
+		RepoPath:           env.repoDir,
+		WorktreePath:       wt,
+		MirrorBarePath:     mirror,
+		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "chrome-devtools"},
+		Prompt:             "turn 2 with chrome-devtools",
+	})
+
+	// Turn 3: same MCP set -> stays warm (no extra CloseSession or ResumeSession).
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_mcp_3",
+		TaskID:             "tsk_mcp",
+		ProjectID:          "demo-app",
+		LeaseToken:         "tok_mcp_3",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_mcp_1",
+		ProviderSessionID:  string(sid1),
+		ExpectedSessionCWD: wt,
+		RepoPath:           env.repoDir,
+		WorktreePath:       wt,
+		MirrorBarePath:     mirror,
+		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "chrome-devtools"},
+		Prompt:             "turn 3 same mcp",
+	})
+
+	// Turn 4: TriggerRolloverSeal with different DesiredConfig["mcps"] -> MUST NOT tear down warm live session!
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_mcp_4_seal",
+		TaskID:             "tsk_mcp",
+		ProjectID:          "demo-app",
+		LeaseToken:         "tok_mcp_4",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_mcp_1",
+		ProviderSessionID:  string(sid1),
+		ExpectedSessionCWD: wt,
+		RepoPath:           env.repoDir,
+		WorktreePath:       wt,
+		MirrorBarePath:     mirror,
+		TriggerKind:        protocol.TriggerRolloverSeal,
+		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "chrome-devtools,postgres-ro"},
+		Prompt:             "seal warm session",
+	})
+
+	drv.mu.Lock()
+	closesAfterSeal := len(drv.closeCalls)
+	resumesAfterSeal := len(drv.resumeCalls)
+	drv.mu.Unlock()
+	if closesAfterSeal != 1 || resumesAfterSeal != 1 {
+		t.Fatalf("expected exactly 1 close & 1 resume through turn 4 warm seal, got closes=%d resumes=%d", closesAfterSeal, resumesAfterSeal)
+	}
+
+	// Turn 5: TriggerRolloverRenew opens fresh NewSession attaching postgres-ro; Turn 6 stays warm on it.
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:               "att_mcp_5_renew",
+		TaskID:                  "tsk_mcp",
+		ProjectID:               "demo-app",
+		LeaseToken:              "tok_mcp_5",
+		Adapter:                 protocol.AdapterAgy,
+		WBSessionID:             "ses_mcp_1",
+		RepoPath:                env.repoDir,
+		WorktreePath:            wt,
+		MirrorBarePath:          mirror,
+		TriggerKind:             protocol.TriggerRolloverRenew,
+		ForceNewProviderSession: true,
+		ReuseWorktree:           true,
+		DesiredConfig:           map[string]string{"mode": "auto", "mcps": "postgres-ro"},
+		Prompt:                  "renew handoff",
+	})
+	_, sid2, _, _ := r.SessionStateSnapshot("ses_mcp_1")
+	if sid2 == "" || sid2 == sid1 {
+		t.Fatalf("expected fresh provider session on renew, got sid2=%q (sid1=%q)", sid2, sid1)
+	}
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_mcp_6_post_renew",
+		TaskID:             "tsk_mcp",
+		ProjectID:          "demo-app",
+		LeaseToken:         "tok_mcp_6",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_mcp_1",
+		ProviderSessionID:  string(sid2),
+		ExpectedSessionCWD: wt,
+		RepoPath:           env.repoDir,
+		WorktreePath:       wt,
+		MirrorBarePath:     mirror,
+		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "postgres-ro"},
+		Prompt:             "turn 6 warm after renew",
+	})
+
+	// Turn 7: detach external MCPs -> closes warm session + resumes without external MCPs.
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_mcp_7_detach",
+		TaskID:             "tsk_mcp",
+		ProjectID:          "demo-app",
+		LeaseToken:         "tok_mcp_7",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_mcp_1",
+		ProviderSessionID:  string(sid2),
+		ExpectedSessionCWD: wt,
+		RepoPath:           env.repoDir,
+		WorktreePath:       wt,
+		MirrorBarePath:     mirror,
+		DesiredConfig:      map[string]string{"mode": "auto"},
+		Prompt:             "turn 7 detached",
+	})
+
+	seenMu.Lock()
+	gotNew := append([][]string(nil), newMCPNames...)
+	gotResume := append([][]string(nil), resumeMCPNames...)
+	seenMu.Unlock()
+	if len(gotNew) != 2 {
+		t.Fatalf("expected 2 NewSession calls (turn 1 + turn 5 renew), got %d: %v", len(gotNew), gotNew)
+	}
+	if !strings.Contains(strings.Join(gotNew[1], ","), "postgres-ro") {
+		t.Fatalf("renew NewSession did not attach postgres-ro: %v", gotNew[1])
+	}
+	if len(gotResume) != 2 {
+		t.Fatalf("expected 2 ResumeSession calls (turn 2 attach + turn 7 detach), got %d: %v", len(gotResume), gotResume)
+	}
+	if !strings.Contains(strings.Join(gotResume[0], ","), "chrome-devtools") {
+		t.Fatalf("turn 2 ResumeSession did not attach chrome-devtools: %v", gotResume[0])
+	}
+	if strings.Contains(strings.Join(gotResume[1], ","), "postgres-ro") || strings.Contains(strings.Join(gotResume[1], ","), "chrome-devtools") {
+		t.Fatalf("turn 7 detach ResumeSession still attached external MCP: %v", gotResume[1])
+	}
+
+	// Turn 8: requesting an MCP absent from mcp.json fails loudly naming MCP, mcp.json path, and machine ID.
+	dispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_mcp_8_missing",
+		TaskID:             "tsk_mcp",
+		ProjectID:          "demo-app",
+		LeaseToken:         "tok_mcp_8",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_mcp_1",
+		ProviderSessionID:  string(sid2),
+		ExpectedSessionCWD: wt,
+		RepoPath:           env.repoDir,
+		WorktreePath:       wt,
+		MirrorBarePath:     mirror,
+		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "missing-srv"},
+		Prompt:             "turn 8 missing",
+	})
+	_, items, err := r.Outbox().ReadUnacked(context.Background(), "att_mcp_8_missing", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failDetail string
+	for _, it := range items {
+		if it.FrameType == protocol.OutboxFrameState && it.Payload["state"] == string(protocol.AttemptFailed) {
+			if s, ok := it.Payload["errorDetail"].(string); ok {
+				failDetail = s
+			}
+		}
+	}
+	if !strings.Contains(failDetail, "missing-srv") || !strings.Contains(failDetail, mcpJSONPath) || !strings.Contains(failDetail, "hub-node") {
+		t.Fatalf("missing MCP errorDetail = %q, want missing-srv + %s + hub-node", failDetail, mcpJSONPath)
+	}
+}
+
+func TestRunner_ExternalMCPSessionErrorRedactsSecrets(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		mcpCfg      string
+		desiredMCPs string
+		withOrbit   bool
+		rejectErr   error
+		wantSubs    []string
+		forbidSubs  []string
+	}{
+		{
+			name: "redacts_stdio_and_http_secrets_on_rpc_failure",
+			mcpCfg: `{
+  "mcpServers": {
+    "secret-db": {
+      "command": "/bin/echo",
+      "args": ["postgres://user:SUPER_SECRET_ARG_TOKEN@127.0.0.1:5432/prod"],
+      "env": { "API_KEY": "CANARY_ENV_SECRET_999" }
+    },
+    "secret-http": {
+      "type": "http",
+      "url": "https://mcp.example.com/rpc?key=CANARY_URL_777",
+      "headers": { "Authorization": "Bearer CANARY_HEADER_SECRET_888" }
+    }
+  }
+}`,
+			desiredMCPs: "secret-db,secret-http",
+			rejectErr: acp.NewRequestError(
+				-32603,
+				"failed to launch secret-db with postgres://user:SUPER_SECRET_ARG_TOKEN@127.0.0.1:5432/prod",
+				map[string]any{
+					"env":    "CANARY_ENV_SECRET_999",
+					"header": "Bearer CANARY_HEADER_SECRET_888",
+					"url":    "https://mcp.example.com/rpc?key=CANARY_URL_777",
+				},
+			),
+			wantSubs: []string{"secret-db", "secret-http", "hub-node", "acp_rpc_error_-32603"},
+			forbidSubs: []string{
+				"SUPER_SECRET_ARG_TOKEN",
+				"CANARY_ENV_SECRET_999",
+				"CANARY_HEADER_SECRET_888",
+				"CANARY_URL_777",
+				"mcp.example.com",
+				"postgres://",
+			},
+		},
+		{
+			name:        "stream_acp_driver_does_not_retry_without_external_mcp_and_revokes_delegate",
+			mcpCfg:      `{"mcpServers":{"chrome-devtools":{"command":"/bin/echo"}}}`,
+			desiredMCPs: "chrome-devtools",
+			withOrbit:   true,
+			rejectErr:   acp.NewInvalidParams("mcpServers unsupported"),
+			wantSubs:    []string{"chrome-devtools", "mcp_unsupported"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			tmp := t.TempDir()
+			cfgDir := filepath.Join(tmp, "cfg")
+			if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cfgDir, "mcp.json"), []byte(tc.mcpCfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			sockPath := "none"
+			fakeOrbitBin := ""
+			if tc.withOrbit {
+				fakeOrbitBin = filepath.Join(tmp, "h8o")
+				if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				sockDir, err := os.MkdirTemp("", "h8o-rej-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+				sockPath = filepath.Join(sockDir, "r.sock")
+			}
+
+			agentToRunnerR, agentToRunnerW := io.Pipe()
+			runnerToAgentR, runnerToAgentW := io.Pipe()
+			defer agentToRunnerR.Close()
+			defer agentToRunnerW.Close()
+			defer runnerToAgentR.Close()
+			defer runnerToAgentW.Close()
+
+			var promptCalled atomic.Bool
+			agent := &mcpTestPipeAgent{
+				rejectWithMCP: true,
+				rejectErr:     tc.rejectErr,
+				onPrompt: func(context.Context, acp.PromptRequest) (acp.PromptResponse, error) {
+					promptCalled.Store(true)
+					return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+				},
+			}
+			_ = acp.NewAgentSideConnection(agent, agentToRunnerW, runnerToAgentR)
+
+			drv := runner.NewStreamAcpDriver(runner.AgyDriverConfig{Adapter: protocol.AdapterAgy}, runnerToAgentW, agentToRunnerR)
+			r, err := runner.New(ctx, runner.Config{
+				MachineID:    "hub-node",
+				DataDir:      tmp,
+				ConfigDir:    cfgDir,
+				SocketPath:   sockPath,
+				OrbitBinPath: fakeOrbitBin,
+				Driver:       drv,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = r.Close(context.Background()) }()
+
+			r.HandleDispatch(protocol.AttemptDispatchFrame{
+				AttemptID:     "att_pipe_1",
+				TaskID:        "tsk_pipe_1",
+				ProjectID:     protocol.ScratchProjectID,
+				LeaseToken:    "tok_pipe_1",
+				Adapter:       protocol.AdapterAgy,
+				WBSessionID:   "ses_pipe_1",
+				DesiredConfig: map[string]string{"mcps": tc.desiredMCPs},
+				Prompt:        "run with external mcp",
+			})
+			if err := r.WaitAttemptDone(ctx, "att_pipe_1"); err != nil {
+				t.Fatal(err)
+			}
+			agent.mu.Lock()
+			newCallCount := len(agent.newCalls)
+			agent.mu.Unlock()
+			if newCallCount != 1 {
+				t.Fatalf("external MCP failure MUST NOT retry with 0 servers, got %d NewSession calls", newCallCount)
+			}
+			if promptCalled.Load() {
+				t.Fatal("Prompt MUST NOT run when external MCP session open fails")
+			}
+			if tok := r.DelegateTokenForSession("ses_pipe_1"); tok != "" {
+				t.Fatalf("expected revoked delegate token after failure, got %q", tok)
+			}
+
+			_, items, err := r.Outbox().ReadUnacked(ctx, "att_pipe_1", 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var failDetail string
+			for _, it := range items {
+				if it.FrameType == protocol.OutboxFrameState && it.Payload["state"] == string(protocol.AttemptFailed) {
+					if s, ok := it.Payload["errorDetail"].(string); ok {
+						failDetail = s
+					}
+				}
+			}
+			if failDetail == "" {
+				t.Fatal("expected AttemptFailed errorDetail in outbox")
+			}
+			for _, want := range tc.wantSubs {
+				if !strings.Contains(failDetail, want) {
+					t.Fatalf("errorDetail = %q, want substring %q", failDetail, want)
+				}
+			}
+			for _, forbidden := range tc.forbidSubs {
+				if strings.Contains(failDetail, forbidden) {
+					t.Fatalf("errorDetail leaked secret %q: %q", forbidden, failDetail)
+				}
+			}
+		})
+	}
+}
+
+func TestRunner_ExternalMCPPrecheckFailurePreservesWarmDelegate(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"children":[]}`))
+	}))
+	defer hubSrv.Close()
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "mcp.json"), []byte(`{"mcpServers":{"chrome-devtools":{"command":"/bin/echo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeOrbitBin := filepath.Join(tmp, "h8o")
+	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "h8o-pc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	drv := NewFakeAcpDriver()
+	var (
+		promptMu      sync.Mutex
+		promptEntered chan struct{}
+		promptRelease chan struct{}
+	)
+	drv.OnPrompt = func(pctx context.Context, _ *FakeAcpDriver, _ acp.SessionId, _ string) (acp.PromptResponse, error) {
+		promptMu.Lock()
+		entered := promptEntered
+		release := promptRelease
+		promptMu.Unlock()
+		if entered != nil {
+			close(entered)
+		}
+		if release != nil {
+			select {
+			case <-release:
+			case <-pctx.Done():
+				return acp.PromptResponse{}, pctx.Err()
+			}
+		}
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+	r, err := runner.New(ctx, runner.Config{
+		MachineID:    "hub-node",
+		HubHTTPURL:   hubSrv.URL,
+		BearerToken:  "tok",
+		DataDir:      tmp,
+		ConfigDir:    cfgDir,
+		SocketPath:   filepath.Join(sockDir, "r.sock"),
+		OrbitBinPath: fakeOrbitBin,
+		Driver:       drv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	// Turn 1: opens warm session with built-in Orbit MCP delegate token.
+	wt := filepath.Join(tmp, "wt-precheck")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	promptMu.Lock()
+	promptEntered, promptRelease = entered1, release1
+	promptMu.Unlock()
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:    "att_pc_1",
+		TaskID:       "tsk_pc",
+		ProjectID:    protocol.ScratchProjectID,
+		LeaseToken:   "l_pc_1",
+		Adapter:      protocol.AdapterAgy,
+		WBSessionID:  "ses_precheck",
+		WorktreePath: wt,
+		Prompt:       "turn 1",
+	})
+	select {
+	case <-entered1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn 1 prompt")
+	}
+	tok1 := r.DelegateTokenForSession("ses_precheck")
+	if tok1 == "" {
+		t.Fatal("expected non-empty delegate token during turn 1")
+	}
+	if st, _, _ := r.HandleLocalDelegate(ctx, "list", tok1, []byte(`{}`)); st != http.StatusOK {
+		t.Fatalf("during turn 1: delegate list status = %d, want 200", st)
+	}
+	close(release1)
+	if err := r.WaitAttemptDone(ctx, "att_pc_1"); err != nil {
+		t.Fatal(err)
+	}
+	state1, sid1, _, _ := r.SessionStateSnapshot("ses_precheck")
+	if state1 != protocol.SessionLive || sid1 == "" {
+		t.Fatalf("after turn 1: state=%q sid=%q, want live session", state1, sid1)
+	}
+
+	// Turn 2: requests an unconfigured MCP -> catalog precheck fails BEFORE touching the warm session.
+	promptMu.Lock()
+	promptEntered, promptRelease = nil, nil
+	promptMu.Unlock()
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_pc_2_missing",
+		TaskID:             "tsk_pc",
+		ProjectID:          protocol.ScratchProjectID,
+		LeaseToken:         "l_pc_2",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_precheck",
+		ProviderSessionID:  string(sid1),
+		ExpectedSessionCWD: wt,
+		WorktreePath:       wt,
+		DesiredConfig:      map[string]string{"mcps": "missing-mcp"},
+		Prompt:             "turn 2 missing",
+	})
+	if err := r.WaitAttemptDone(ctx, "att_pc_2_missing"); err != nil {
+		t.Fatal(err)
+	}
+
+	state2, sid2, _, _ := r.SessionStateSnapshot("ses_precheck")
+	tok2 := r.DelegateTokenForSession("ses_precheck")
+	if state2 != protocol.SessionLive || sid2 != sid1 {
+		t.Fatalf("after precheck failure: state=%q sid=%q, want SessionLive & unchanged sid=%q", state2, sid2, sid1)
+	}
+	if tok2 != tok1 {
+		t.Fatalf("after precheck failure: delegate token changed/revoked (%q vs %q)", tok2, tok1)
+	}
+
+	// Turn 3: user detaches missing-mcp -> reuses the same warm session AND original tok1 remains authorized.
+	entered3 := make(chan struct{})
+	release3 := make(chan struct{})
+	promptMu.Lock()
+	promptEntered, promptRelease = entered3, release3
+	promptMu.Unlock()
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:          "att_pc_3_recover",
+		TaskID:             "tsk_pc",
+		ProjectID:          protocol.ScratchProjectID,
+		LeaseToken:         "l_pc_3",
+		Adapter:            protocol.AdapterAgy,
+		WBSessionID:        "ses_precheck",
+		ProviderSessionID:  string(sid1),
+		ExpectedSessionCWD: wt,
+		WorktreePath:       wt,
+		Prompt:             "turn 3 recovered",
+	})
+	select {
+	case <-entered3:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn 3 prompt")
+	}
+	if tok3 := r.DelegateTokenForSession("ses_precheck"); tok3 != tok1 {
+		t.Fatalf("during turn 3 recovery: delegate token = %q, want original %q", tok3, tok1)
+	}
+	if st, _, _ := r.HandleLocalDelegate(ctx, "list", tok1, []byte(`{}`)); st != http.StatusOK {
+		t.Fatalf("during turn 3 recovery: original delegate token status = %d, want 200", st)
+	}
+	close(release3)
+	if err := r.WaitAttemptDone(ctx, "att_pc_3_recover"); err != nil {
+		t.Fatal(err)
+	}
+	drv.mu.Lock()
+	newCalls := len(drv.newCalls)
+	closeCalls := len(drv.closeCalls)
+	resumeCalls := len(drv.resumeCalls)
+	drv.mu.Unlock()
+	if newCalls != 1 || closeCalls != 0 || resumeCalls != 0 {
+		t.Fatalf("expected warm session reuse across precheck failure, got new=%d close=%d resume=%d", newCalls, closeCalls, resumeCalls)
+	}
+}
+
+func TestRunner_ExternalMCPRejectionFailsWithoutSilentPrompt(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "mcp.json"), []byte(`{"mcpServers":{"chrome-devtools":{"command":"/bin/echo"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := NewFakeAcpDriver()
+	drv.SimulateMCPFallback = true
+	var promptCalled atomic.Bool
+	drv.OnPrompt = func(context.Context, *FakeAcpDriver, acp.SessionId, string) (acp.PromptResponse, error) {
+		promptCalled.Store(true)
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	r, err := runner.New(ctx, runner.Config{
+		MachineID:  "hub-node",
+		DataDir:    tmp,
+		ConfigDir:  cfgDir,
+		SocketPath: "none",
+		Driver:     drv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:     "att_rej_fake",
+		TaskID:        "tsk_rej_fake",
+		ProjectID:     protocol.ScratchProjectID,
+		LeaseToken:    "l_rej_2",
+		Adapter:       protocol.AdapterAgy,
+		WBSessionID:   "ses_rej_fake",
+		DesiredConfig: map[string]string{"mcps": "chrome-devtools"},
+		Prompt:        "inspect browser",
+	})
+	if err := r.WaitAttemptDone(ctx, "att_rej_fake"); err != nil {
+		t.Fatal(err)
+	}
+	if promptCalled.Load() {
+		t.Fatal("Prompt MUST NOT run when driver reported mcpAttached=false for required external MCP")
+	}
+	drv.mu.Lock()
+	closedCount := len(drv.closeCalls)
+	drv.mu.Unlock()
+	if closedCount != 1 {
+		t.Fatalf("expected opened session to be closed on unattached external MCP, got closeCalls=%d", closedCount)
+	}
+	_, items, err := r.Outbox().ReadUnacked(ctx, "att_rej_fake", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failDetail string
+	for _, it := range items {
+		if it.FrameType == protocol.OutboxFrameState && it.Payload["state"] == string(protocol.AttemptFailed) {
+			if s, ok := it.Payload["errorDetail"].(string); ok {
+				failDetail = s
+			}
+		}
+	}
+	if !strings.Contains(failDetail, "chrome-devtools") || !strings.Contains(failDetail, "mcp_unsupported") {
+		t.Fatalf("errorDetail = %q, want chrome-devtools + mcp_unsupported", failDetail)
 	}
 }

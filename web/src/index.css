@@ -1853,6 +1853,19 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .nt-ctx-left > .relpos { min-width: 0; }
 .nt-ctx-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; height: 28px; flex-wrap: nowrap; }
 .nt-ctx-right { display: inline-flex; align-items: center; gap: 8px; flex: none; height: 28px; }
+.nt-mcp-pills { display: inline-flex; align-items: center; gap: 4px; max-width: 260px; overflow-x: auto; scrollbar-width: none; }
+.nt-mcp-pills::-webkit-scrollbar { display: none; }
+.nt-mcp-pill {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 6px;
+  border-radius: 6px; font-size: 11px; color: var(--fg2); max-width: 140px; flex: none;
+  background: color-mix(in srgb, var(--raised) 76%, transparent);
+  border: 1px solid var(--line);
+}
+.nt-mcp-pill-x {
+  display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px;
+  border-radius: 4px; color: var(--faint); flex: none;
+}
+.nt-mcp-pill-x:hover { color: var(--fg); background: var(--hover); }
 .nt-ctx-sep { width: 1px; height: 14px; background: var(--line2); flex-shrink: 0; margin: 0 4px; }
 .nt-ctx-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px;

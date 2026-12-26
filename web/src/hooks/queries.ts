@@ -3,10 +3,10 @@ import { useMutation, useQueries, useQuery, useQueryClient, type Query, type Que
 import type {
   Adapter, BootstrapResponse, BusBackplaneResponse, ChildTaskView, CreateChildTaskRequest, EventRecord,
   GoalTrailView, Hebi8InboxAckRequest, Hebi8MainResponse, ListChildrenResponse, MachineView, ProjectView,
-  RecordContextDecisionRequest, TaskSummary, TaskTimelineResponse,
+  RecordContextDecisionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskMCPsResponse,
 } from '../generated/protocol';
 import {
-  api, ApiError, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
+  api, ApiError, errMsg, hasDesktopBridge, getStoredClientToken, getStoredDevToken,
   readBootSnapshot, setStoredClientToken, setStoredDevToken, workOffline,
 } from '../lib/api';
 import { isPreview, workspaceKey } from '../preview/mode';
@@ -37,7 +37,8 @@ import {
 import { isAttemptLive } from '../lib/format';
 import { isDesktopRemoteViewerOnly, readDesktopLocalMachineIdMeta, resolveClientLocalMachineId } from '../lib/ide';
 import { getPreferredIDEWriteSeq, hasPendingPreferredIDEWrite } from '../lib/idePreference';
-import { useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { normalizeMCPNames, parseMCPNamesCSV } from '../lib/mcp';
+import { toast, useResting, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export const BUS_KEY = workspaceKey('bus');
 // Only a live bootstrap authorizes writes, seen watermarks and telemetry.
@@ -1192,4 +1193,102 @@ export function useTaskGoals(taskId: string | undefined, enabled = true): UseQue
     enabled: !!taskId && enabled,
     staleTime: wsStatus === 'live' ? 30_000 : 10_000,
   });
+}
+
+type TaskMCPMutationEntry = {
+  chain: Promise<void>;
+  pendingCount: number;
+  hasConfirmed: boolean;
+  lastConfirmedMcps: string[];
+};
+
+const taskMcpMutations = new Map<string, TaskMCPMutationEntry>();
+const taskMcpListeners = new Set<() => void>();
+
+function notifyTaskMcpListeners() {
+  for (const listener of taskMcpListeners) listener();
+}
+
+function subscribeTaskMcpMutations(listener: () => void) {
+  taskMcpListeners.add(listener);
+  return () => {
+    taskMcpListeners.delete(listener);
+  };
+}
+
+export function isTaskMCPsPending(taskId?: string): boolean {
+  if (!taskId) return false;
+  return (taskMcpMutations.get(taskId)?.pendingCount ?? 0) > 0;
+}
+
+export function useTaskMCPsPending(taskId?: string): boolean {
+  return useSyncExternalStore(
+    subscribeTaskMcpMutations,
+    () => isTaskMCPsPending(taskId),
+    () => false,
+  );
+}
+
+/**
+ * Serializes per-task MCP attach/detach PUTs across Composer and RightCard in FIFO order
+ * without optimistically mutating timeline runtimeConfig before server confirmation.
+ */
+export function updateTaskMCPsSerialized(
+  qc: QueryClient,
+  taskId: string,
+  computeNext: (currentMcps: string[]) => string[],
+  fallbackCurrentMcps?: readonly string[],
+): Promise<UpdateTaskMCPsResponse | null> {
+  let entry = taskMcpMutations.get(taskId);
+  if (!entry) {
+    entry = {
+      chain: Promise.resolve(),
+      pendingCount: 0,
+      hasConfirmed: false,
+      lastConfirmedMcps: [],
+    };
+    taskMcpMutations.set(taskId, entry);
+  }
+  entry.pendingCount += 1;
+  notifyTaskMcpListeners();
+
+  const currentEntry = entry;
+  const run = async (): Promise<UpdateTaskMCPsResponse | null> => {
+    try {
+      const key = ['task-timeline', taskId] as const;
+      await qc.cancelQueries({ queryKey: key, exact: true });
+      const cachedTl = qc.getQueryData<TaskTimelineResponse>(key);
+      const baseMcps = cachedTl
+        ? parseMCPNamesCSV(cachedTl.runtimeConfig?.mcps)
+        : currentEntry.hasConfirmed
+          ? currentEntry.lastConfirmedMcps
+          : normalizeMCPNames(fallbackCurrentMcps);
+      const nextMcps = normalizeMCPNames(computeNext(baseMcps));
+      const res = await api.updateTaskMCPs(taskId, { mcps: nextMcps });
+      currentEntry.lastConfirmedMcps = parseMCPNamesCSV(res.runtimeConfig?.mcps);
+      currentEntry.hasConfirmed = true;
+      qc.setQueryData<TaskTimelineResponse>(key, (prev) =>
+        prev ? { ...prev, task: res.task, runtimeConfig: res.runtimeConfig } : prev,
+      );
+      return res;
+    } catch (e) {
+      toast(errMsg(e), 'err');
+      return null;
+    } finally {
+      currentEntry.pendingCount -= 1;
+      const drained = currentEntry.pendingCount === 0;
+      if (drained && taskMcpMutations.get(taskId) === currentEntry) {
+        taskMcpMutations.delete(taskId);
+        void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+      }
+      notifyTaskMcpListeners();
+    }
+  };
+
+  const resultPromise = currentEntry.chain.then(run, run);
+  currentEntry.chain = resultPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  return resultPromise;
 }

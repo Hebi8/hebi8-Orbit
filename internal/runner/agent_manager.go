@@ -910,16 +910,36 @@ func (m *AgentManager) resolveExecutable(raw string) string {
 }
 
 func (m *AgentManager) findInPATH(name string) string {
-	if name == "" {
+	return findExecutableInPATH(name, m.mergedPATH)
+}
+
+func findExecutableInPATH(name, pathEnv string) string {
+	if name == "" || pathEnv == "" {
 		return ""
 	}
-	for _, dir := range filepath.SplitList(m.mergedPATH) {
+	exts := []string{""}
+	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+		pathExt := os.Getenv("PATHEXT")
+		if pathExt == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		for _, ext := range strings.Split(pathExt, ";") {
+			ext = strings.TrimSpace(ext)
+			if ext != "" {
+				exts = append(exts, ext)
+			}
+		}
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			continue
 		}
-		cand := filepath.Join(dir, name)
-		if isExecutableFile(cand) {
-			return cand
+		for _, ext := range exts {
+			cand := filepath.Join(dir, name+ext)
+			if isExecutableFile(cand) {
+				return cand
+			}
 		}
 	}
 	return ""

@@ -1259,11 +1259,40 @@ func (s *Server) followupTaskInternalWithFastReturn(
 	} else if actorKind == protocol.ActorAgent {
 		src = protocol.PendingSourceAgent
 	}
+	// Guard in-turn steering: never inject mid-turn if MCP attachments changed relative to either
+	// the task's persisted desired_config or the currently running attempt's attached MCP set.
+	mcpsChangedFromTask := false
+	mcpsChangedFromActiveAttempt := false
+	rawReqMCPs, hasReqMCPs := req.Config["mcps"]
+	if mode == protocol.FollowupModeInject || hasReqMCPs {
+		currentTaskMCPCSV := ""
+		if taskDefaults, _, dErr := s.store.GetTaskExecutionDefaults(ctx, taskID); dErr == nil {
+			currentTaskMCPCSV = protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(taskDefaults["mcps"]))
+		}
+		effectiveMCPCSV := currentTaskMCPCSV
+		if hasReqMCPs {
+			reqMCPCSV := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(rawReqMCPs))
+			effectiveMCPCSV = reqMCPCSV
+			mcpsChangedFromTask = reqMCPCSV != currentTaskMCPCSV
+		}
+		if task.ActiveAttemptID != "" {
+			if actAtt, aErr := s.store.GetAttemptRecord(ctx, task.ActiveAttemptID); aErr == nil {
+				runningMCPCSV := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(actAtt.DesiredConfig["mcps"]))
+				mcpsChangedFromActiveAttempt = effectiveMCPCSV != runningMCPCSV
+			}
+		}
+		if mode == protocol.FollowupModeInject && (mcpsChangedFromTask || mcpsChangedFromActiveAttempt) {
+			mode = protocol.FollowupModeQueue
+		}
+	}
+
 	busMirrorEligible := (mode == protocol.FollowupModeQueue || mode == protocol.FollowupModeInject) &&
 		!req.DeferToNextTurn &&
 		!routeExplicit &&
 		req.Adapter == "" &&
 		len(req.Config) == 0 &&
+		!mcpsChangedFromTask &&
+		!mcpsChangedFromActiveAttempt &&
 		!req.ExplicitFullPermission &&
 		len(req.RequiredResources) == 0 &&
 		len(req.ReferencedTaskIDs) == 0 &&
@@ -1500,6 +1529,39 @@ func (s *Server) handleFollowupTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, status, resp)
+}
+
+func (s *Server) handleUpdateTaskMCPs(w http.ResponseWriter, r *http.Request) {
+	taskID := chi.URLParam(r, "taskId")
+	var req protocol.UpdateTaskMCPsRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	task, runtimeCfg, ev, err := s.store.UpdateTaskMCPs(r.Context(), taskID, req.MCPs, actorFromContext(r.Context()))
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrTaskArchived) {
+		writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", "该会话已归档，请先恢复后再调整 MCP")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_UPDATE_TASK_MCPS", err.Error())
+		return
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
+	}
+	writeJSON(w, http.StatusOK, protocol.UpdateTaskMCPsResponse{
+		Task:          task,
+		RuntimeConfig: runtimeCfg,
+	})
 }
 
 func (s *Server) cancelTaskInternal(ctx context.Context, taskID, actorID, reason string) (protocol.CancelTaskResponse, int, string, error) {

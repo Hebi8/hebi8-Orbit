@@ -145,6 +145,8 @@ import type {
   UpdateProjectLocationRequest,
   UpdateProjectPartRequest,
   UpdateProjectSettingsRequest,
+  UpdateTaskMCPsRequest,
+  UpdateTaskMCPsResponse,
   WSTicketResponse,
   WorkerStreamResponse,
   WorkingViewResponse,
@@ -744,6 +746,13 @@ export const api = {
       method: 'POST',
       json: req,
       idempotencyKey: makeIdempotencyKey(),
+    });
+  },
+
+  updateTaskMCPs(taskId: string, req: UpdateTaskMCPsRequest): Promise<UpdateTaskMCPsResponse> {
+    return apiFetch<UpdateTaskMCPsResponse>(`/api/tasks/${enc(taskId)}/mcps`, {
+      method: 'PUT',
+      json: req,
     });
   },
 

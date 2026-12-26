@@ -34,6 +34,16 @@ func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID string, prevAdapte
 				delete(defaults, "mode")
 			}
 		}
+		normalizeConfigMCPs(defaults)
+	} else if normMCPs := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(original["mcps"])); normMCPs != "" {
+		defaults["mcps"] = normMCPs
+	}
+	if rawMCPs, hasMCPs := options["mcps"]; hasMCPs {
+		if normMCPs := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(rawMCPs)); normMCPs != "" {
+			defaults["mcps"] = normMCPs
+		} else {
+			delete(defaults, "mcps")
+		}
 	}
 	if model := strings.TrimSpace(options["model"]); model != "" {
 		defaults["model"] = model
@@ -74,8 +84,8 @@ func followupConfigTx(ctx context.Context, tx *sql.Tx, taskID string, prevAdapte
 	}
 	for k, v := range options {
 		switch k {
-		case "model", "thought_level", "effort", "reasoning_effort":
-			// Already applied above, including effort alias normalization.
+		case "model", "thought_level", "effort", "reasoning_effort", "mcps":
+			// Already applied above, including effort alias and MCP CSV normalization.
 		case "mode":
 			if mode != "" && (!protocol.IsFullBypassMode(mode) || explicitFull) {
 				if protocol.IsAgyYoloMode(adapter, mode) {

@@ -522,6 +522,11 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			return err
 		}
 		attemptConfig := maps.Clone(p.DesiredConfig)
+		if p.ProjectID == protocol.PAProjectID {
+			delete(attemptConfig, "mcps")
+		} else {
+			normalizeConfigMCPs(attemptConfig)
+		}
 		if protocol.IsAgyYoloMode(p.Adapter, attemptConfig["mode"]) {
 			attemptConfig["mode"] = "yolo"
 		}
@@ -529,6 +534,7 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		if protocol.IsFullBypassMode(taskConfig["mode"]) && !(protocol.IsAgyYoloMode(p.Adapter, taskConfig["mode"]) && p.TriggerPayload["explicitFullPermission"] == true) {
 			delete(taskConfig, "mode")
 		}
+		normalizeConfigMCPs(taskConfig)
 		cfgJSON, err := json.Marshal(taskConfig)
 		if err != nil {
 			return err
@@ -1195,4 +1201,138 @@ func applyAgentSessionTitleTx(ctx context.Context, tx *sql.Tx, p AgentSessionTit
 		return "", false, nil, err
 	}
 	return clean, true, &ev, nil
+}
+
+func normalizeConfigMCPs(cfg map[string]string) {
+	if cfg == nil {
+		return
+	}
+	raw, exists := cfg["mcps"]
+	if !exists {
+		return
+	}
+	if norm := protocol.FormatMCPNamesCSV(protocol.NormalizeMCPNamesCSV(raw)); norm != "" {
+		cfg["mcps"] = norm
+	} else {
+		delete(cfg, "mcps")
+	}
+}
+
+// UpdateTaskMCPs atomically updates the canonical external MCP attachment list in
+// tasks.desired_config_json["mcps"], bumps version/updated_at, and emits EventTaskUpdated.
+func (s *Store) UpdateTaskMCPs(ctx context.Context, taskID string, mcps []string, actorID string) (protocol.TaskSummary, map[string]string, *protocol.EventRecord, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return protocol.TaskSummary{}, nil, nil, fmt.Errorf("%w: taskId is required", ErrInvalidInput)
+	}
+	for _, raw := range mcps {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if !protocol.IsValidMCPName(name) {
+			return protocol.TaskSummary{}, nil, nil, fmt.Errorf("%w: invalid or reserved MCP server name %q", ErrInvalidInput, name)
+		}
+	}
+	normList := protocol.NormalizeMCPNames(mcps)
+	normCSV := protocol.FormatMCPNamesCSV(normList)
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "human"
+	}
+
+	var (
+		task       protocol.TaskSummary
+		runtimeCfg map[string]string
+		emitted    *protocol.EventRecord
+	)
+	now := time.Now().UnixMilli()
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			projectID, prefAdapter, desiredCfgJSON string
+			parentTaskID                           sql.NullString
+			archivedAt                             sql.NullInt64
+		)
+		if err := tx.QueryRowContext(ctx, `
+			SELECT project_id, parent_task_id, preferred_adapter, desired_config_json, archived_at
+			FROM tasks WHERE task_id = ?
+		`, taskID).Scan(&projectID, &parentTaskID, &prefAdapter, &desiredCfgJSON, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+			}
+			return err
+		}
+		if archivedAt.Valid {
+			return fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
+		}
+		if projectID == protocol.PAProjectID && normCSV != "" {
+			return fmt.Errorf("%w: PA/Hebi8 session cannot attach external MCP servers", ErrInvalidInput)
+		}
+
+		cfg := map[string]string{}
+		if strings.TrimSpace(desiredCfgJSON) != "" {
+			if err := json.Unmarshal([]byte(desiredCfgJSON), &cfg); err != nil {
+				return err
+			}
+		}
+		if normCSV != "" {
+			cfg["mcps"] = normCSV
+		} else {
+			delete(cfg, "mcps")
+		}
+		cfgBytes, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET desired_config_json = ?, version = version + 1, updated_at = ?
+			WHERE task_id = ?
+		`, string(cfgBytes), now, taskID); err != nil {
+			return err
+		}
+		loaded, err := loadTaskSummaryTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		task = loaded
+
+		if len(cfg) > 0 {
+			rc := maps.Clone(cfg)
+			if protocol.IsFullBypassMode(rc["mode"]) {
+				if protocol.IsAgyYoloMode(protocol.Adapter(prefAdapter), rc["mode"]) {
+					rc["mode"] = "yolo"
+				} else {
+					delete(rc, "mode")
+				}
+			}
+			if len(rc) > 0 {
+				runtimeCfg = rc
+			}
+		}
+
+		payload := map[string]any{
+			"taskId": taskID,
+			"mcps":   normList,
+		}
+		if parentTaskID.Valid && strings.TrimSpace(parentTaskID.String) != "" {
+			payload["parentTaskId"] = strings.TrimSpace(parentTaskID.String)
+		}
+		ev, err := insertEventTx(ctx, tx, eventInsert{
+			StreamID:   "task:" + taskID,
+			ProjectID:  projectID,
+			TaskID:     taskID,
+			ActorKind:  protocol.ActorHuman,
+			ActorID:    actorID,
+			Kind:       protocol.EventTaskUpdated,
+			Visibility: protocol.VisibilityTimeline,
+			Payload:    payload,
+			CreatedAt:  now,
+		})
+		if err != nil {
+			return err
+		}
+		emitted = &ev
+		return nil
+	})
+	return task, runtimeCfg, emitted, err
 }

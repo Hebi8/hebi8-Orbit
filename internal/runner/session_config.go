@@ -49,6 +49,7 @@ func (r *Runner) isolateAndCloseSession(slot *sessionSlot, sid acp.SessionId) {
 		slot.locked = true
 		slot.runtimeState = protocol.SessionDead
 		slot.orbitMCPAttached = false
+		slot.attachedMCPHash = ""
 		r.revokeSessionDelegateTokenLocked(slot)
 		adapter = slot.adapter
 		pinnedDrv = slot.driver
@@ -278,6 +279,25 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 
 	desiredEnvHash := hashProjectEnv(d.ProjectEnv)
+	requestedMCPNames := protocol.NormalizeMCPNamesCSV(d.DesiredConfig["mcps"])
+	var (
+		externalMCPs   []acp.McpServer
+		desiredMCPHash string
+	)
+	if d.TriggerKind == protocol.TriggerRolloverSeal {
+		// Warm :seal must never tear down a live warm session or fail on MCP catalog diffs.
+		// If :seal cold-resumes, attach local MCPs on a best-effort basis.
+		if resolved, hash, rErr := r.resolveRequestedMCPs(requestedMCPNames); rErr == nil {
+			externalMCPs = resolved
+			desiredMCPHash = hash
+		}
+	} else {
+		var mcpErr error
+		externalMCPs, desiredMCPHash, mcpErr = r.resolveRequestedMCPs(requestedMCPNames)
+		if mcpErr != nil {
+			return "", "", false, "", "", mcpErr
+		}
+	}
 	wantsAgyYolo := protocol.IsAgyYoloMode(adapter, d.DesiredConfig["mode"])
 	if wantsAgyYolo && !d.ExplicitFullPermission {
 		return "", "", false, "", "", errors.New("agy YOLO requires explicit full permission for this turn")
@@ -314,6 +334,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		slot.driverSig = ""
 		slot.projectEnvHash = ""
 		slot.providerSessionID = ""
+		slot.attachedMCPHash = ""
 		slot.sessionOpts = nil
 		slot.sessionModes = nil
 		r.revokeSessionDelegateTokenLocked(slot)
@@ -338,9 +359,32 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			needsRetiredSweep = true
 		}
 	}
+	mcpChanged := !d.TriggerKind.IsInternalRollover() &&
+		slot.driver != nil &&
+		slot.providerSessionID != "" &&
+		slot.attachedMCPHash != desiredMCPHash
 	if envChanged || adapterChanged || needReplaceScoped || modeChanged || (d.ForceNewProviderSession && (slot.driver != nil || slot.providerSessionID != "")) {
 		detachOldDriver(slot.driver, slot.scopedDriver, slot.providerSessionID)
 		slot.locked = false
+	} else if mcpChanged {
+		// Close the warm in-memory provider session without tearing down the driver process
+		// so reusingLiveInMemory becomes false while canReuse preserves expectedSID and flows
+		// cleanly into ResumeSession -> LoadSession -> NewSession with updated McpServers.
+		oldSID := slot.providerSessionID
+		oldDrv := slot.driver
+		slot.providerSessionID = ""
+		slot.attachedMCPHash = ""
+		slot.sessionOpts = nil
+		slot.sessionModes = nil
+		r.revokeSessionDelegateTokenLocked(slot)
+		r.mu.Lock()
+		delete(r.pendingCommands, oldSID)
+		delete(r.pendingTitles, oldSID)
+		delete(r.sessionTask, oldSID)
+		r.mu.Unlock()
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = oldDrv.CloseSession(cctx, oldSID)
+		cancel()
 	}
 	if d.ForceNewProviderSession {
 		slot.locked = false
@@ -467,23 +511,49 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 	prependContract := false
 
-	reusingLiveInMemory := canReuse && !envChanged && drv.IsSessionLiveInMemory(expectedSID)
+	reusingLiveInMemory := canReuse && !envChanged && !mcpChanged && drv.IsSessionLiveInMemory(expectedSID)
 	var (
 		delegateToken string
 		mcpServerName string
+		hasOrbitMCP   bool
 		mcpServers    []acp.McpServer
 		mcpAttached   bool
 	)
 	// prepareFreshSessionMCP mints a brand-new delegateToken and resolves the deterministic
 	// per-wbSessionID MCP server name for a single ACP session open/resume/load attempt,
-	// after revoking any prior token.
+	// after revoking any prior token, then appends resolved external MCP servers.
+	externalMCPRequired := len(externalMCPs) > 0 && d.TriggerKind != protocol.TriggerRolloverSeal
 	prepareFreshSessionMCP := func() context.Context {
 		r.revokeSessionDelegateTokenLocked(slot)
 		delegateToken = r.ensureSessionDelegateTokenLocked(slot, d)
 		mcpServerName = r.orbitMCPServerNameForWBSession(slot.wbSessionID)
-		mcpServers = r.buildOrbitMCPServers(d, delegateToken, mcpServerName)
+		orbitServers := r.buildOrbitMCPServers(d, delegateToken, mcpServerName)
+		hasOrbitMCP = len(orbitServers) > 0
+		if !hasOrbitMCP {
+			r.revokeSessionDelegateTokenLocked(slot)
+		}
+		mcpServers = make([]acp.McpServer, 0, len(orbitServers)+len(externalMCPs))
+		mcpServers = append(mcpServers, orbitServers...)
+		mcpServers = append(mcpServers, externalMCPs...)
 		mcpAttached = false
-		return WithSessionMCPAttachReport(WithSessionMCPServers(ctx, mcpServers), &mcpAttached)
+		sctx := WithSessionMCPAttachReport(WithSessionMCPServers(ctx, mcpServers), &mcpAttached)
+		if externalMCPRequired {
+			sctx = WithSessionMCPRequired(sctx, true)
+		}
+		return sctx
+	}
+	formatSessionOpenError := func(op string, openErr error) error {
+		if len(externalMCPs) > 0 {
+			return sanitizeExternalMCPSessionError(op, adapter, r.cfg.MachineID, requestedMCPNames, openErr)
+		}
+		return fmt.Errorf("%s (%s): %w", op, adapter, openErr)
+	}
+	formatSessionRebuildError := func(op string, openErr, rebuildErr error) error {
+		if len(externalMCPs) > 0 {
+			return fmt.Errorf("%w (stale driver rebuild failed)",
+				sanitizeExternalMCPSessionError(op, adapter, r.cfg.MachineID, requestedMCPNames, openErr))
+		}
+		return fmt.Errorf("%s (%s): %w (stale driver rebuild failed: %v)", op, adapter, openErr, rebuildErr)
 	}
 
 	retriedStaleDriver := false
@@ -578,7 +648,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		return nil
 	}
 
-	openNewSession := func() (acp.NewSessionResponse, error) {
+	openNewSession := func() (acp.NewSessionResponse, error, error) {
 		for {
 			prependContract = false
 			sysAppend := d.SystemPromptAppend
@@ -589,14 +659,14 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			sessionCtx := prepareFreshSessionMCP()
 			resp, opErr := drv.NewSession(sessionCtx, worktreePath, sysAppend)
 			if opErr == nil {
-				return resp, nil
+				return resp, nil, nil
 			}
 			r.revokeSessionDelegateTokenLocked(slot)
 			if !shouldRebuildForStale(opErr) {
-				return resp, opErr
+				return resp, opErr, nil
 			}
 			if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
-				return resp, fmt.Errorf("%w (stale driver rebuild failed: %v)", opErr, rebuildErr)
+				return resp, opErr, rebuildErr
 			}
 		}
 	}
@@ -615,11 +685,14 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	switch {
 	case !canReuse:
 		openedSession = true
-		resp, err := openNewSession()
+		resp, err, rebuildErr := openNewSession()
 		if err != nil {
 			r.revokeSessionDelegateTokenLocked(slot)
 			cleanupNewScoped()
-			return "", "", needsRetiredSweep, "", "", fmt.Errorf("new session (%s): %w", adapter, err)
+			if rebuildErr != nil {
+				return "", "", needsRetiredSweep, "", "", formatSessionRebuildError("new session", err, rebuildErr)
+			}
+			return "", "", needsRetiredSweep, "", "", formatSessionOpenError("new session", err)
 		}
 		slot.locked = false
 		sid = resp.SessionId
@@ -662,9 +735,13 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 						if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
 							cleanupNewScoped()
 							if d.TriggerKind == protocol.TriggerRolloverSeal {
+								if len(externalMCPs) > 0 {
+									return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed)",
+										sanitizeExternalMCPSessionError("resume session", adapter, r.cfg.MachineID, requestedMCPNames, err))
+								}
 								return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed: %v)", err, rebuildErr)
 							}
-							return "", "", needsRetiredSweep, "", "", fmt.Errorf("resume session (%s): %w (stale driver rebuild failed: %v)", adapter, err, rebuildErr)
+							return "", "", needsRetiredSweep, "", "", formatSessionRebuildError("resume session", err, rebuildErr)
 						}
 						rebuiltForStale = true
 					}
@@ -688,9 +765,13 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 						if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
 							cleanupNewScoped()
 							if d.TriggerKind == protocol.TriggerRolloverSeal {
+								if len(externalMCPs) > 0 {
+									return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed)",
+										sanitizeExternalMCPSessionError("load session", adapter, r.cfg.MachineID, requestedMCPNames, err))
+								}
 								return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed: %v)", err, rebuildErr)
 							}
-							return "", "", needsRetiredSweep, "", "", fmt.Errorf("load session (%s): %w (stale driver rebuild failed: %v)", adapter, err, rebuildErr)
+							return "", "", needsRetiredSweep, "", "", formatSessionRebuildError("load session", err, rebuildErr)
 						}
 						rebuiltForStale = true
 					}
@@ -708,7 +789,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			if retriedStaleDriver && isStaleExecutableSessionError(lastResumeErr, driverBinPath(drv, usedSig)) {
 				r.revokeSessionDelegateTokenLocked(slot)
 				cleanupNewScoped()
-				return "", "", needsRetiredSweep, "", "", fmt.Errorf("resume session (%s): %w", adapter, lastResumeErr)
+				return "", "", needsRetiredSweep, "", "", formatSessionOpenError("resume session", lastResumeErr)
 			}
 
 			sysAppend := d.SystemPromptAppend
@@ -734,14 +815,14 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			if shouldRebuildForStale(err) {
 				if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
 					cleanupNewScoped()
-					return "", "", needsRetiredSweep, "", "", fmt.Errorf("fallback new session (%s): %w (stale driver rebuild failed: %v)", adapter, err, rebuildErr)
+					return "", "", needsRetiredSweep, "", "", formatSessionRebuildError("fallback new session", err, rebuildErr)
 				}
 				// Rebuilt fresh driver during cold-recovery fallback: attempt ResumeSession/LoadSession
 				// for expectedSID on the fresh driver FIRST before falling back to NewSession.
 				continue
 			}
 			cleanupNewScoped()
-			return "", "", needsRetiredSweep, "", "", fmt.Errorf("fallback new session (%s): %w", adapter, err)
+			return "", "", needsRetiredSweep, "", "", formatSessionOpenError("fallback new session", err)
 		}
 
 	default:
@@ -753,13 +834,36 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		sid = expectedSID
 	}
 	if openedSession {
-		if len(mcpServers) > 0 && mcpAttached {
+		if externalMCPRequired && !mcpAttached {
+			slot.orbitMCPAttached = false
+			slot.attachedMCPHash = ""
+			r.revokeSessionDelegateTokenLocked(slot)
+			if sid != "" && drv != nil {
+				cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = drv.CloseSession(cctx, sid)
+				cancel()
+			}
+			cleanupNewScoped()
+			return "", "", needsRetiredSweep, "", "", sanitizeExternalMCPSessionError(
+				"attach session",
+				adapter,
+				r.cfg.MachineID,
+				requestedMCPNames,
+				errors.New("invalid params: mcpServers unsupported"),
+			)
+		}
+		if hasOrbitMCP && mcpAttached {
 			slot.orbitMCPAttached = true
 			slot.orbitMCPServerName = mcpServerName
 		} else {
 			// Driver either did not attach Orbit MCP or fell back internally to empty McpServers:
 			// immediately revoke the delegate token handed to the failed initial request.
 			r.revokeSessionDelegateTokenLocked(slot)
+		}
+		if len(externalMCPs) == 0 || mcpAttached {
+			slot.attachedMCPHash = desiredMCPHash
+		} else {
+			slot.attachedMCPHash = ""
 		}
 	}
 	slot.sessionOpts = sessionOpts
@@ -788,6 +892,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		// S1: Close the leaked ACP session (and any newly created project-scoped driver) on config failure,
 		// and unconditionally revoke the session delegate token.
 		slot.orbitMCPAttached = false
+		slot.attachedMCPHash = ""
 		r.revokeSessionDelegateTokenLocked(slot)
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = drv.CloseSession(cctx, sid)
@@ -818,6 +923,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 		slot.sessionOpts, slot.sessionModes = ready.sessionOpts, ready.sessionModes
 		slot.delegateToken = ready.delegateToken
 		slot.orbitMCPAttached, slot.orbitMCPServerName = ready.orbitMCPAttached, ready.orbitMCPServerName
+		slot.attachedMCPHash = ready.attachedMCPHash
 	}
 	slot.appliedMode = appliedMode
 	att.mu.Lock()
@@ -995,6 +1101,9 @@ func (r *Runner) applyAndVerifyConfig(
 	}
 	keys := make([]string, 0, len(desired))
 	for k, v := range desired {
+		if k == "mcps" {
+			continue
+		}
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			keys = append(keys, k)
 		}
@@ -1226,6 +1335,7 @@ func (r *Runner) closeSessionSafelyForExpected(ctx context.Context, wbSessionID 
 	}
 	if slot.providerSessionID == "" || slot.runtimeState == protocol.SessionIdleClosed || slot.runtimeState == protocol.SessionDead {
 		slot.orbitMCPAttached = false
+		slot.attachedMCPHash = ""
 		r.revokeSessionDelegateTokenLocked(slot)
 		if slot.scopedDriver && slot.driver != nil {
 			drv := slot.driver
@@ -1264,6 +1374,7 @@ func (r *Runner) closeSessionSafelyForExpected(ctx context.Context, wbSessionID 
 	// so neither driverFor failure nor CloseSession failure can leave a live token behind.
 	slot.runtimeState = protocol.SessionClosing
 	slot.orbitMCPAttached = false
+	slot.attachedMCPHash = ""
 	r.revokeSessionDelegateTokenLocked(slot)
 	drv := slot.driver
 	isScoped := slot.scopedDriver

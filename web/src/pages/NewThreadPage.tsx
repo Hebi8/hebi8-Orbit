@@ -43,6 +43,7 @@ import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
 import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
+import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
 import { composerDrafts, restoreSourceFields } from '../lib/drafts';
@@ -150,6 +151,7 @@ export function NewThreadPage({
   const [explicitAdapter, setExplicitAdapter] = useState<string>(initialAdapter ?? '');
   const [useWorktree, setUseWorktree] = useState(false);
   const [refIds, setRefIds] = useState<string[]>(initialDraft.refIds);
+  const [mcps, setMcps] = useState<string[]>(() => normalizeMCPNames(initialDraft.mcps));
   const [attachments, setAttachments] = useState<PromptAttachment[]>(initialDraft.attachments ?? []);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [initialFields] = useState(() => restoreSourceFields(initialDraft.fields));
@@ -163,10 +165,11 @@ export function NewThreadPage({
     composerDrafts.set('new-thread', {
       text,
       refIds,
+      ...(mcps.length > 0 ? { mcps } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       fields: { sources, srcKind, srcUri, srcLabel },
     });
-  }, [text, refIds, attachments, sources, srcKind, srcUri, srcLabel]);
+  }, [text, refIds, mcps, attachments, sources, srcKind, srcUri, srcLabel]);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
@@ -400,6 +403,10 @@ export function NewThreadPage({
       if (model.trim()) cfg.model = model.trim();
       if (effort.trim()) cfg.thought_level = effort.trim();
       if (effectivePermMode) cfg.mode = effectivePermMode;
+      if (m !== 'pa') {
+        const mcpsCsv = formatMCPNamesCSV(mcps);
+        if (mcpsCsv) cfg.mcps = mcpsCsv;
+      }
       if (permMode && isFullBypassMode(permMode)) req.explicitFullPermission = true;
       if (Object.keys(cfg).length > 0) req.config = cfg;
       if (attachments.length > 0) req.attachments = attachments;
@@ -461,6 +468,7 @@ export function NewThreadPage({
       if (composerDrafts.clearSubmitted('new-thread', submitted)) {
         setText('');
         setRefIds([]);
+        setMcps([]);
         setAttachments([]);
         setSources([]);
         setSrcKind('link');
@@ -835,8 +843,25 @@ export function NewThreadPage({
                 )}
               </div>
 
-              {/* Right context controls: optional project source attachment + fixed "Worktree" label */}
+              {/* Right context controls: optional project source attachment, pending MCP pills + fixed "Worktree" label */}
               <div className="nt-ctx-right">
+                {m !== 'pa' && mcps.length > 0 && (
+                  <div className="nt-mcp-pills" aria-label="待挂载 MCP">
+                    {mcps.map((name) => (
+                      <span className="nt-mcp-pill" key={name} title={`创建后挂载 MCP: ${name}`}>
+                        <span className="mono ell">@mcp:{name}</span>
+                        <button
+                          type="button"
+                          className="nt-mcp-pill-x"
+                          aria-label={`移除 MCP ${name}`}
+                          onClick={() => setMcps((cur) => cur.filter((x) => x !== name))}
+                        >
+                          <X size={10} strokeWidth={2} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {attachSourceControl}
                 {m === 'project' && !isPlainFolder && (
                   <label
@@ -898,6 +923,9 @@ export function NewThreadPage({
               projects={boot.projects}
               machines={boot.machines}
               machineId={selectedMachine?.machineId}
+              availableMcps={selectedMachine?.availableMcps ?? []}
+              selectedMcps={m === 'pa' ? [] : mcps}
+              onToggleMcp={m === 'pa' ? undefined : (name) => setMcps((cur) => toggleMCPName(cur, name))}
               refProminent={m === 'pa'}
               chipsSlot={sourceChips}
             />

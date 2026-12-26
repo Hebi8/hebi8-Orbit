@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"testing"
@@ -503,5 +504,195 @@ func TestSlashCommandsTimelineLatestAttemptAdapterAndWSEventFilter(t *testing.T)
 	}
 	if !foundHistoricalCompact {
 		t.Fatalf("ListAttemptRawEvents failed to return durable timeline acp.compact_done after >500 timeline events: %+v", rawEvents)
+	}
+}
+
+func TestMCPConfigContinuityRolloverAndUpdate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	// 1. CreateTask normalizes mcps CSV and strips invalid/reserved names.
+	created, err := s.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "proj-a",
+		Goal:          "mcp continuity",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		DesiredConfig: map[string]string{"mode": "auto", "model": "gemini-4-neon", "mcps": " postgres-ro, orbit, chrome-devtools, postgres-ro, orbit2916b2c1 "},
+		CreateAttempt: true,
+		Prompt:        "turn 1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := created.Task.TaskID
+	if got := created.Attempt.DesiredConfig["mcps"]; got != "chrome-devtools,postgres-ro" {
+		t.Fatalf("initial attempt mcps = %q, want %q", got, "chrome-devtools,postgres-ro")
+	}
+	if len(created.Attempt.MCPs) != 2 || created.Attempt.MCPs[0] != "chrome-devtools" || created.Attempt.MCPs[1] != "postgres-ro" {
+		t.Fatalf("initial attempt view MCPs = %v, want [chrome-devtools postgres-ro]", created.Attempt.MCPs)
+	}
+
+	finishAtt := func(att *store.AttemptRecord, provSID, worktree string) {
+		t.Helper()
+		payload := map[string]any{"state": "succeeded", "completionSource": "prompt_end_turn"}
+		if provSID != "" {
+			payload["providerSessionId"] = provSID
+		}
+		if worktree != "" {
+			payload["worktreePath"] = worktree
+		}
+		_, err := s.IngestOutboxBatch(ctx, "hub-node", "runner-test", protocol.AttemptOutboxBatchFrame{
+			AttemptID:  att.AttemptID,
+			LeaseToken: att.LeaseToken,
+			Items: []protocol.OutboxItem{{
+				OutboxSeq: 1,
+				EventID:   "done_" + att.AttemptID,
+				FrameType: protocol.OutboxFrameState,
+				Payload:   payload,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	finishAtt(created.Attempt, "prov_mcp_1", "/tmp/wt-mcp")
+
+	// 2. Cross-adapter handoff (agy -> codex) clears model/mode/effort but preserves mcps.
+	swRes, err := s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:    taskID,
+		Body:      "switch to codex",
+		MachineID: "hub-node",
+		Adapter:   protocol.AdapterCodex,
+		Mode:      protocol.FollowupModeQueue,
+	})
+	if err != nil || swRes.Attempt == nil {
+		t.Fatalf("cross-adapter followup: res=%+v err=%v", swRes, err)
+	}
+	if swRes.Attempt.DesiredConfig["mcps"] != "chrome-devtools,postgres-ro" {
+		t.Fatalf("cross-adapter attempt lost mcps: %v", swRes.Attempt.DesiredConfig)
+	}
+	if swRes.Attempt.DesiredConfig["model"] != "" || swRes.Attempt.DesiredConfig["mode"] != "" {
+		t.Fatalf("cross-adapter attempt kept incompatible config: %v", swRes.Attempt.DesiredConfig)
+	}
+	finishAtt(swRes.Attempt, "prov_mcp_codex", "/tmp/wt-mcp")
+
+	// 3. Explicit options["mcps"] = "" deletes "mcps" from both tasks.desired_config_json and the attempt map.
+	clearRes, err := s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:        taskID,
+		Body:          "clear mcps",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterCodex,
+		Mode:          protocol.FollowupModeQueue,
+		DesiredConfig: map[string]string{"mcps": ""},
+	})
+	if err != nil || clearRes.Attempt == nil {
+		t.Fatalf("clear mcps followup: res=%+v err=%v", clearRes, err)
+	}
+	if _, exists := clearRes.Attempt.DesiredConfig["mcps"]; exists {
+		t.Fatalf("expected mcps key deleted from attempt config, got %v", clearRes.Attempt.DesiredConfig)
+	}
+	defaults, _, err := s.GetTaskExecutionDefaults(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := defaults["mcps"]; exists {
+		t.Fatalf("expected mcps key deleted from persisted task defaults, got %v", defaults)
+	}
+	finishAtt(clearRes.Attempt, "prov_mcp_codex", "/tmp/wt-mcp")
+
+	// 4. UpdateTaskMCPs updates desired_config_json, bumps version, emits EventTaskUpdated, and rejects invalid/reserved names.
+	beforeTask, err := s.GetTask(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.UpdateTaskMCPs(ctx, taskID, []string{"orbit"}, "human"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for reserved 'orbit', got %v", err)
+	}
+	if _, _, _, err := s.UpdateTaskMCPs(ctx, taskID, []string{"orbit1234abcd"}, "human"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for reserved orbit hex, got %v", err)
+	}
+	updTask, updCfg, updEv, err := s.UpdateTaskMCPs(ctx, taskID, []string{"postgres-ro", "chrome-devtools", "postgres-ro"}, "human")
+	if err != nil {
+		t.Fatalf("UpdateTaskMCPs: %v", err)
+	}
+	if updTask.Version != beforeTask.Version+1 {
+		t.Fatalf("expected version %d, got %d", beforeTask.Version+1, updTask.Version)
+	}
+	if updCfg["mcps"] != "chrome-devtools,postgres-ro" {
+		t.Fatalf("unexpected runtimeConfig after UpdateTaskMCPs: %v", updCfg)
+	}
+	if updEv == nil || updEv.Kind != protocol.EventTaskUpdated {
+		t.Fatalf("expected EventTaskUpdated, got %+v", updEv)
+	}
+
+	// 5. Rollover :renew carries desired_config_json["mcps"] forward into both :renew attempt and held user input.
+	sealRes, err := s.BeginRolloverSeal(ctx, store.BeginRolloverSealParams{
+		TaskID:            taskID,
+		RunID:             "rov_mcp_1",
+		Trigger:           protocol.RolloverTriggerManual,
+		TargetGeneration:  2,
+		TargetNodeID:      "gen2",
+		CreateWarmAttempt: true,
+		MachineID:         "hub-node",
+		Adapter:           protocol.AdapterCodex,
+		WorktreePath:      "/tmp/wt-mcp",
+		SealPrompt:        "seal",
+	})
+	if err != nil || sealRes.Attempt == nil {
+		t.Fatalf("BeginRolloverSeal: res=%+v err=%v", sealRes, err)
+	}
+	finishAtt(sealRes.Attempt, "prov_mcp_codex", "/tmp/wt-mcp")
+	if _, err := s.CommitRolloverSeal(ctx, taskID, store.TaskRolloverPendingSwitch{
+		RunID:            "rov_mcp_1",
+		Trigger:          protocol.RolloverTriggerManual,
+		TargetGeneration: 2,
+		TargetNodeID:     "gen2",
+		HandoffPrompt:    "handoff",
+	}, sealRes.Attempt.AttemptID, ""); err != nil {
+		t.Fatalf("CommitRolloverSeal: %v", err)
+	}
+	renewRes, err := s.StartRolloverRenew(ctx, store.StartRolloverRenewParams{
+		TaskID:    taskID,
+		MachineID: "hub-node",
+		Adapter:   protocol.AdapterCodex,
+		HoldFollowup: &store.SubmitFollowupParams{
+			TaskID:    taskID,
+			Body:      "turn after renew",
+			MachineID: "hub-node",
+			Adapter:   protocol.AdapterCodex,
+			Mode:      protocol.FollowupModeQueue,
+		},
+	})
+	if err != nil || !renewRes.Started || renewRes.RenewAttempt == nil {
+		t.Fatalf("StartRolloverRenew: res=%+v err=%v", renewRes, err)
+	}
+	if renewRes.RenewAttempt.DesiredConfig["mcps"] != "chrome-devtools,postgres-ro" {
+		t.Fatalf("rollover :renew attempt lost mcps: %v", renewRes.RenewAttempt.DesiredConfig)
+	}
+	finishAtt(renewRes.RenewAttempt, "prov_mcp_gen2", "/tmp/wt-mcp")
+	if _, err := s.CommitRolloverRenewSuccess(ctx, taskID, "rov_mcp_1", renewRes.RenewAttempt.AttemptID, renewRes.HeldInput.InputID, nil); err != nil {
+		t.Fatalf("CommitRolloverRenewSuccess: %v", err)
+	}
+	_, heldAtt, _, err := s.ConsumeNextPendingInput(ctx, store.ConsumeNextPendingInputParams{
+		TaskID:           taskID,
+		PreferredInputID: renewRes.HeldInput.InputID,
+		MachineID:        "hub-node",
+		Adapter:          protocol.AdapterCodex,
+	})
+	if err != nil || heldAtt == nil {
+		t.Fatalf("ConsumeNextPendingInput after renew: att=%v err=%v", heldAtt, err)
+	}
+	if heldAtt.DesiredConfig["mcps"] != "chrome-devtools,postgres-ro" {
+		t.Fatalf("held user turn after :renew lost mcps: %v", heldAtt.DesiredConfig)
+	}
+	finishAtt(heldAtt, "prov_mcp_gen2", "/tmp/wt-mcp")
+
+	// 6. UpdateTaskMCPs rejects archived tasks cleanly.
+	if _, _, err := s.ArchiveTask(ctx, taskID, "human"); err != nil {
+		t.Fatalf("ArchiveTask: %v", err)
+	}
+	if _, _, _, err := s.UpdateTaskMCPs(ctx, taskID, []string{"postgres-ro"}, "human"); !errors.Is(err, store.ErrTaskArchived) {
+		t.Fatalf("expected ErrTaskArchived for archived task, got %v", err)
 	}
 }

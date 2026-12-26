@@ -669,6 +669,7 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/tasks/{taskId}/children", s.handleListChildTasks)
 		api.Get("/tasks/{taskId}/transcript", s.handleGetTaskTranscript)
 		api.Post("/tasks/{taskId}/followup", s.handleFollowupTask)
+		api.Put("/tasks/{taskId}/mcps", s.handleUpdateTaskMCPs)
 		api.Post("/tasks/{taskId}/cancel", s.handleCancelTask)
 		api.Post("/tasks/{taskId}/retry", s.handleRetryTask)
 		api.Post("/tasks/{taskId}/archive", s.handleArchiveTask)

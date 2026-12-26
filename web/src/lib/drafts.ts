@@ -15,6 +15,7 @@ interface SourceFields {
 export interface ComposerDraft {
   text: string;
   refIds: string[];
+  mcps?: string[];
   attachments?: PromptAttachment[];
   fields?: SourceFields;
 }
@@ -82,12 +83,29 @@ function decodeAttachments(raw: unknown): PromptAttachment[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function decodeMcps(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  out.sort();
+  return out.length > 0 ? out : undefined;
+}
+
 function normalizeDraft(draft: ComposerDraft): ComposerDraft {
   const attachments = decodeAttachments(draft.attachments);
+  const mcps = decodeMcps(draft.mcps);
   const out: ComposerDraft = {
     text: draft.text,
     refIds: draft.refIds,
   };
+  if (mcps) out.mcps = mcps;
   if (attachments) out.attachments = attachments;
   if (draft.fields) out.fields = draft.fields;
   return out;
@@ -97,6 +115,8 @@ function decode(raw: string): ComposerDraft {
   const { draft } = JSON.parse(raw);
   if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.refIds)) return empty;
   const result: ComposerDraft = { text: draft.text, refIds: draft.refIds.filter((id: unknown) => typeof id === 'string') };
+  const mcps = decodeMcps(draft.mcps);
+  if (mcps) result.mcps = mcps;
   const attachments = decodeAttachments(draft.attachments);
   if (attachments) result.attachments = attachments;
   const f = draft.fields;
@@ -136,6 +156,7 @@ export const composerDrafts = {
     if (
       !normalized.text &&
       !normalized.refIds.length &&
+      !(normalized.mcps && normalized.mcps.length) &&
       !(normalized.attachments && normalized.attachments.length) &&
       !(f && (f.sources.length || f.srcUri || f.srcLabel || f.srcKind !== 'link'))
     ) {

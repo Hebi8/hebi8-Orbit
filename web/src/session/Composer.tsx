@@ -22,7 +22,7 @@ import type {
   TaskTokenUsageSummary,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
-import { useAllTasks, useMachines } from '../hooks/queries';
+import { updateTaskMCPsSerialized, useAllTasks, useMachines, useTaskMCPsPending } from '../hooks/queries';
 import { STAGE2_LABELS, shouldArmStoppingForAttempt } from '../lib/commandReceipts';
 import { composerDrafts } from '../lib/drafts';
 import {
@@ -59,6 +59,12 @@ import {
   detectInlineRefTrigger,
   stripInlineRefToken,
 } from '../lib/inlineRefTrigger';
+import {
+  formatMCPNamesCSV,
+  parseMCPNamesCSV,
+  resolveMachineAvailableMCPs,
+  toggleMCPName,
+} from '../lib/mcp';
 import {
   MAX_PROMPT_ATTACHMENTS,
   defaultClipboardFileName,
@@ -100,6 +106,8 @@ export interface SessionComposerProps {
   machines?: MachineView[];
   projects?: ProjectView[];
   machineId?: string;
+  availableMcps?: readonly string[];
+  runningAttemptMcps?: readonly string[];
   compact?: boolean;
   inDrawer?: boolean;
   placeholder?: string;
@@ -142,6 +150,9 @@ export interface StandaloneComposerProps {
   projects?: readonly ProjectView[];
   machines?: readonly MachineView[];
   machineId?: string;
+  availableMcps?: readonly string[];
+  selectedMcps?: readonly string[];
+  onToggleMcp?: (name: string) => void;
   refProminent?: boolean;
   chipsSlot?: ReactNode;
   topSlot?: ReactNode;
@@ -623,7 +634,11 @@ interface ComposerViewProps {
   onInput?: (e: React.FormEvent<HTMLTextAreaElement>) => void;
   onCompositionStart?: () => void;
   onCompositionEnd?: () => void;
+  availableMcps?: readonly string[];
+  attachedMcps?: readonly string[];
+  onToggleMcp?: (name: string) => void;
   hideRef?: boolean;
+  hideMcps?: boolean;
   hideMedia?: boolean;
   refIds: string[];
   onRefIdsChange: (ids: string[]) => void;
@@ -689,7 +704,11 @@ function ComposerView({
   onInput,
   onCompositionStart,
   onCompositionEnd,
+  availableMcps = [],
+  attachedMcps = [],
+  onToggleMcp,
   hideRef = false,
+  hideMcps = false,
   hideMedia = false,
   refIds,
   onRefIdsChange,
@@ -754,9 +773,17 @@ function ComposerView({
   const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;
 
   const effectiveCaret = Math.min(caret, value.length);
+  const rawInlineRefTrigger = !showSlash
+    ? detectInlineRefTrigger(value, effectiveCaret)
+    : null;
+  const rawAtQuery = rawInlineRefTrigger?.kind === 'at' ? rawInlineRefTrigger.query.trim().toLowerCase() : '';
+  const isMcpOnlyQuery = !hideMcps && rawInlineRefTrigger?.kind === 'at' && rawAtQuery.startsWith('mcp:');
+  const canTriggerAtMenu =
+    rawInlineRefTrigger?.kind === 'at' &&
+    (!hideRef || (!hideMcps && (availableMcps.length > 0 || isMcpOnlyQuery)));
   const inlineRefTrigger =
-    !hideRef && !showSlash
-      ? detectInlineRefTrigger(value, effectiveCaret)
+    rawInlineRefTrigger && (canTriggerAtMenu || (!hideRef && rawInlineRefTrigger.kind === 'slash-ref'))
+      ? rawInlineRefTrigger
       : null;
   const inlineRefTriggerKey = inlineRefTrigger
     ? `${inlineRefTrigger.kind}:${inlineRefTrigger.start}:${inlineRefTrigger.end}:${inlineRefTrigger.query}`
@@ -764,7 +791,7 @@ function ComposerView({
   const showInlineRef = Boolean(inlineRefTrigger && inlineRefTriggerKey !== refDismissedKey);
 
   useEffect(() => {
-    if (!showInlineRef || !inlineRefTrigger) {
+    if (!showInlineRef || !inlineRefTrigger || isMcpOnlyQuery) {
       setDebouncedRefQuery('');
       return;
     }
@@ -775,25 +802,40 @@ function ComposerView({
     }
     const timer = window.setTimeout(() => setDebouncedRefQuery(q), 140);
     return () => window.clearTimeout(timer);
-  }, [showInlineRef, inlineRefTrigger?.query]);
+  }, [showInlineRef, inlineRefTrigger?.query, isMcpOnlyQuery]);
 
   const refTasksQ = useAllTasks({
     limit: 80,
     q: debouncedRefQuery || undefined,
-    enabled: showInlineRef && !hideRef,
+    enabled: showInlineRef && !hideRef && !isMcpOnlyQuery,
   });
 
   const inlineRefOptions = useMemo(() => {
     if (!showInlineRef || !inlineRefTrigger) return [];
     return buildInlineRefOptions({
       query: inlineRefTrigger.query,
+      triggerKind: inlineRefTrigger.kind,
+      availableMcps,
+      attachedMcps,
       tasks: refTasksQ.data,
       selectedIds: refIds,
       currentTaskId,
       projects,
       hideTasks: hideRef,
+      hideMcps,
     });
-  }, [showInlineRef, inlineRefTrigger, refTasksQ.data, refIds, currentTaskId, projects, hideRef]);
+  }, [
+    showInlineRef,
+    inlineRefTrigger,
+    availableMcps,
+    attachedMcps,
+    refTasksQ.data,
+    refIds,
+    currentTaskId,
+    projects,
+    hideRef,
+    hideMcps,
+  ]);
 
   const clampedRefSelected =
     inlineRefOptions.length > 0 ? Math.min(refSelected, inlineRefOptions.length - 1) : 0;
@@ -869,6 +911,19 @@ function ComposerView({
   };
   const selectInlineRefOption = (option: InlineRefOption) => {
     if (!inlineRefTrigger) return;
+    if (option.kind === 'mcp') {
+      const { text: nextText, caret: nextCaret } = stripInlineRefToken(
+        value,
+        inlineRefTrigger.start,
+        inlineRefTrigger.end,
+      );
+      onChange(nextText);
+      setRefSelected(0);
+      setRefDismissedKey(null);
+      onToggleMcp?.(option.mcpName);
+      focusAtCaret(nextCaret);
+      return;
+    }
     if (option.disabled) {
       toast('最多同时引用 6 个对话', 'err');
       return;
@@ -1071,6 +1126,7 @@ function ComposerView({
           selectedCount={refIds.length}
           loading={refTasksQ.isLoading}
           query={inlineRefTrigger.query}
+          availableMcpCount={hideMcps ? 0 : availableMcps.length}
           onSelect={selectInlineRefOption}
         />
       )}
@@ -1597,6 +1653,10 @@ function StandaloneComposer(props: StandaloneComposerProps) {
       }}
       refIds={props.refIds}
       onRefIdsChange={props.onRefIdsChange}
+      availableMcps={props.availableMcps ?? resolveMachineAvailableMCPs(props.machines, props.machineId)}
+      attachedMcps={props.selectedMcps ?? []}
+      hideMcps={!props.onToggleMcp}
+      onToggleMcp={props.onToggleMcp}
       attachments={attachments}
       uploadingNames={uploadingNames}
       onUploadFiles={onAttachmentsChange ? handleUploadFiles : undefined}
@@ -1646,6 +1706,8 @@ function SessionComposer({
   machines = [],
   projects = [],
   machineId,
+  availableMcps: availableMcpsProp,
+  runningAttemptMcps,
   compact = false,
   inDrawer = false,
   placeholder: placeholderProp,
@@ -1768,6 +1830,19 @@ function SessionComposer({
     persistedMode ||
     defaultModeFor(activeProbe, effectiveAdapter, isPA);
 
+  const effectiveAvailableMcps = useMemo(
+    () => (availableMcpsProp !== undefined ? [...availableMcpsProp] : resolveMachineAvailableMCPs(machines, machineId)),
+    [availableMcpsProp, machines, machineId],
+  );
+  const persistedMcps = useMemo(() => parseMCPNamesCSV(runtimeConfig?.mcps), [runtimeConfig?.mcps]);
+  const persistedMcpCSV = useMemo(() => formatMCPNamesCSV(persistedMcps), [persistedMcps]);
+  const runningMcpCSV = useMemo(
+    () => (runningAttemptMcps !== undefined ? formatMCPNamesCSV(runningAttemptMcps) : persistedMcpCSV),
+    [runningAttemptMcps, persistedMcpCSV],
+  );
+  const mcpUpdating = useTaskMCPsPending(task.taskId);
+  const hasRunningMcpMismatch = busy && persistedMcpCSV !== runningMcpCSV;
+
   const hasAdapterChange = Boolean(adapterOverride && adapterOverride !== taskAdapter);
   const hasModelChange = Boolean(modelOverride && modelOverride !== persistedModel);
   const hasEffortChange = Boolean(effortOverride && effortOverride !== persistedEffort);
@@ -1886,6 +1961,16 @@ function SessionComposer({
       config: Object.keys(cfg).length > 0 ? cfg : undefined,
       explicitFullPermission,
     };
+  };
+
+  const handleToggleMcp = (mcpName: string) => {
+    if (resting || waitingForTimeline || editing || isPA) return;
+    void updateTaskMCPsSerialized(
+      qc,
+      task.taskId,
+      (cur) => toggleMCPName(cur, mcpName),
+      persistedMcps,
+    );
   };
 
   const saveEdit = useMutation({
@@ -2071,14 +2156,15 @@ function SessionComposer({
     onError: (e) => toast(errMsg(e), 'err'),
   });
 
-  const pending = followup.isPending || dispatchAnns.isPending || saveEdit.isPending;
+  const pending = followup.isPending || dispatchAnns.isPending || saveEdit.isPending || mcpUpdating;
   const uploading = uploadingNames.length > 0;
   const needsVerifyGate = !editing && !busy && !!needsVerifyAttemptId;
   const hasAnnotations = !editing && openAnnotations.length > 0;
   const hasMediaAttachments = !editing && mediaAttachments.length > 0;
   const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments);
   const canInjectInTurn = !hasAnnotations && !hasMediaAttachments && !refIds.length &&
-    !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange;
+    !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange &&
+    !mcpUpdating && !hasRunningMcpMismatch;
 
   const submit = (explicitMode?: FollowupMode) => {
     const msg = text.trim();
@@ -2311,7 +2397,11 @@ function SessionComposer({
           submit();
         }
       }}
+      availableMcps={effectiveAvailableMcps}
+      attachedMcps={persistedMcps}
+      onToggleMcp={handleToggleMcp}
       hideRef={!!editing}
+      hideMcps={!!editing || isPA}
       hideMedia={!!editing}
       refIds={refIds}
       onRefIdsChange={setRefIds}

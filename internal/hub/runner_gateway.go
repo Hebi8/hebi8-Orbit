@@ -47,6 +47,7 @@ type runnerConn struct {
 	adapters          []protocol.Adapter
 	hasExplicitReport bool
 	capabilities      []string
+	availableMCPs     []string
 	rpcMu             sync.Mutex
 	pendingRPC        map[string]chan protocol.RunnerRPCResultFrame
 	conn              *websocket.Conn
@@ -112,6 +113,22 @@ func (rc *runnerConn) getCapabilities() []string {
 		return nil
 	}
 	return append([]string(nil), rc.capabilities...)
+}
+
+func (rc *runnerConn) setAvailableMCPs(mcps []string) {
+	norm := protocol.NormalizeMCPNames(mcps)
+	rc.metaMu.Lock()
+	rc.availableMCPs = norm
+	rc.metaMu.Unlock()
+}
+
+func (rc *runnerConn) getAvailableMCPs() []string {
+	rc.metaMu.RLock()
+	defer rc.metaMu.RUnlock()
+	if len(rc.availableMCPs) == 0 {
+		return nil
+	}
+	return append([]string(nil), rc.availableMCPs...)
 }
 
 func (rc *runnerConn) hasCapability(cap string) bool {
@@ -375,6 +392,15 @@ func (g *RunnerGateway) Capabilities(machineID string) []string {
 		return nil
 	}
 	return rc.getCapabilities()
+}
+
+// AvailableMCPs returns the live external MCP server names advertised by machineID.
+func (g *RunnerGateway) AvailableMCPs(machineID string) []string {
+	rc := g.get(machineID)
+	if rc == nil {
+		return nil
+	}
+	return rc.getAvailableMCPs()
 }
 
 // HasCapability reports whether machineID is connected and advertises capName.
@@ -693,6 +719,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := newRunnerConn(hello.MachineID, hello.RunnerInstanceID, initialAdapters, hello.Capabilities, conn)
 	rc.goos, rc.arch, rc.hostname = hello.OS, hello.Arch, hello.Hostname
+	rc.setAvailableMCPs(hello.AvailableMCPs)
 	unlockReconnect := s.runners.lockReconnect(hello.MachineID)
 	prev := s.runners.register(rc)
 	s.runners.recordSpool(rc, hello.RunnerInstanceID, hello.BusSpoolPending, hello.OutboxPending)
@@ -1038,6 +1065,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			return
 		}
 		if hb.MachineID == rc.machineID {
+			rc.setAvailableMCPs(hb.AvailableMCPs)
 			s.runners.recordSpool(rc, hb.RunnerInstanceID, hb.BusSpoolPending, hb.OutboxPending)
 		}
 		hbNow := time.Now().UnixMilli()

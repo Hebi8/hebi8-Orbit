@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Brain, Check, Clock, FileText, Link2, MessageSquare, Plus, Rss, ShieldCheck, X } from 'lucide-react';
+import { Brain, Check, Clock, FileText, Link2, MessageSquare, Plug, Plus, Rss, ShieldCheck, X } from 'lucide-react';
 import type {
   BoardMemberCursor,
   BootstrapResponse,
@@ -16,12 +16,20 @@ import { ArtIcon, DiffIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
 import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
 import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
-import { refreshBus, useBusBackplane, useDelivery, useWorkReadOnly } from '../hooks/queries';
+import {
+  refreshBus,
+  updateTaskMCPsSerialized,
+  useBusBackplane,
+  useDelivery,
+  useTaskMCPsPending,
+  useWorkReadOnly,
+} from '../hooks/queries';
 import { ChildSessionRow } from './ChildSessionRow';
 import { ChildTaskForm } from './ChildTaskForm';
 import { api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { formatScheduleRuleSummary, getTaskWakeBindings } from '../lib/bus';
+import { parseMCPNamesCSV } from '../lib/mcp';
 import {
   PA_PROJECT_ID,
   SCRATCH_PROJECT_ID,
@@ -231,6 +239,8 @@ export function RightCard({
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] }),
     onError: (e) => toast(errMsg(e), 'err'),
   });
+  const activeMcps = parseMCPNamesCSV(tl.runtimeConfig?.mcps);
+  const mcpUpdating = useTaskMCPsPending(taskId);
 
   return (
     <aside className="fcard" aria-label={isChildSession ? '子会话上下文浮卡' : '会话上下文'}>
@@ -452,6 +462,42 @@ export function RightCard({
         adapter={tl.task.preferredAdapter}
         displayOnly={displayOnly || !!tl.task.archivedAt}
       />
+
+      {activeMcps.length > 0 && (
+        <ContextSection
+          secKey="mcps"
+          title="已挂载 MCP"
+          count={activeMcps.length}
+          collapsed={!!collapsedMap.mcps}
+          onToggle={toggleSec}
+        >
+          {activeMcps.map((name) => (
+            <div className="frow is-static" key={`mcp:${name}`} title={`已挂载 MCP: ${name}`}>
+              <Plug size={12} strokeWidth={1.7} className="faint" />
+              <span className="ell grow mono">{name}</span>
+              {!readOnly && !tl.task.archivedAt && (
+                <button
+                  type="button"
+                  className="ib hov"
+                  title={`卸载 ${name}`}
+                  aria-label={`卸载 MCP ${name}`}
+                  disabled={mcpUpdating}
+                  onClick={() =>
+                    void updateTaskMCPsSerialized(
+                      qc,
+                      taskId,
+                      (cur) => cur.filter((item) => item !== name),
+                      activeMcps,
+                    )
+                  }
+                >
+                  <X size={12} strokeWidth={1.6} />
+                </button>
+              )}
+            </div>
+          ))}
+        </ContextSection>
+      )}
 
       <ContextSection
         secKey="workspace"

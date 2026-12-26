@@ -282,7 +282,8 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 	sid, promptText, needsRetiredSweep, restoreThoughtOptID, restoreThoughtOptVal, err := r.ensureSessionReadyLocked(ctx, att, slot)
 	if err != nil {
-		if !switchingSessionDirectory(dispatch, worktreePath) {
+		var precheckErr *mcpPrecheckError
+		if !switchingSessionDirectory(dispatch, worktreePath) && !errors.As(err, &precheckErr) {
 			slot.runtimeState = protocol.SessionDead
 			r.revokeSessionDelegateTokenLocked(slot)
 			r.syncSlotMetaLocked(slot)

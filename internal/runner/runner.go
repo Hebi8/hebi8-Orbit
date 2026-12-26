@@ -90,6 +90,7 @@ type sessionSlot struct {
 	delegateToken        string
 	orbitMCPAttached     bool
 	orbitMCPServerName   string
+	attachedMCPHash      string
 	lastTitle            string
 	lastTitleAt          int64
 	lastReportedTitle    string
@@ -286,6 +287,7 @@ type Runner struct {
 	hubWSURL                   string
 	instanceID                 string
 	mcpNameSecret              []byte
+	mcpCatalog                 mcpCatalog
 	outbox                     *LocalOutbox
 	driver                     AcpAdapterDriver
 	drivers                    map[protocol.Adapter]AcpAdapterDriver

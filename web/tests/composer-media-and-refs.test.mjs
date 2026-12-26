@@ -2,7 +2,7 @@
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../src/lib/api';
 import { composerDrafts } from '../src/lib/drafts';
@@ -10,9 +10,17 @@ import {
   detectInlineRefTrigger,
   stripInlineRefToken,
 } from '../src/lib/inlineRefTrigger';
+import {
+  formatMCPNamesCSV,
+  normalizeMCPNames,
+  parseMCPNamesCSV,
+  toggleMCPName,
+} from '../src/lib/mcp';
 import { mergePromptAttachments, sha256FallbackHex } from '../src/lib/mediaUpload';
+import { NewThreadPage } from '../src/pages/NewThreadPage';
 import { createPreviewApi } from '../src/preview/api';
 import { Composer } from '../src/session/Composer';
+import { RightCard } from '../src/session/RightCard';
 import { SessionConversation } from '../src/session/SessionConversation';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
 import { forbidNetwork } from './support/noNetwork.mjs';
@@ -296,5 +304,276 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
 
     expect(host.querySelector('.composer')).toBeNull();
     expect(host.querySelector('[aria-label="原生子代理只读提示"]').textContent).toContain('@native-helper');
+  });
+
+  it('filters @mcp: exclusively, attaches via PUT /mcps with zero Composer chips, manages detach in RightCard, and guards busy inject', async () => {
+    expect(normalizeMCPNames(['postgres-ro', 'orbit', 'orbit2916b2c1', 'chrome-devtools', 'postgres-ro'])).toEqual([
+      'chrome-devtools',
+      'postgres-ro',
+    ]);
+    expect(parseMCPNamesCSV('b, a, orbit, a')).toEqual(['a', 'b']);
+    expect(formatMCPNamesCSV(['b', 'a'])).toBe('a,b');
+    expect(toggleMCPName(['chrome-devtools'], 'postgres-ro')).toEqual(['chrome-devtools', 'postgres-ro']);
+    expect(toggleMCPName(['chrome-devtools', 'postgres-ro'], 'chrome-devtools')).toEqual(['postgres-ro']);
+
+    const tl0 = await mock.getTaskTimeline('lunar');
+    qc.setQueryData(['task-timeline', 'lunar'], tl0);
+    const updateMcpSpy = vi.spyOn(api, 'updateTaskMCPs');
+
+    const renderSessionAndCard = async (tlState, machineId = 'hub-node') => {
+      await act(async () =>
+        root.render(
+          h(
+            QueryClientProvider,
+            { client: qc },
+            h(
+              'div',
+              null,
+              h(Composer, {
+                task: tlState.task,
+                editing: null,
+                onEditDone: () => {},
+                runtimeConfig: tlState.runtimeConfig,
+                machines: boot.machines,
+                projects: boot.projects,
+                machineId,
+              }),
+              h(RightCard, {
+                tl: tlState,
+                boot,
+              }),
+            ),
+          ),
+        ),
+      );
+      await flush();
+    };
+
+    // Machine without MCPs (mac-node) displays empty-catalog hint for @mcp:.
+    await renderSessionAndCard(tl0, 'mac-node');
+    expect(host.querySelector('aside.fcard')?.textContent).not.toContain('已挂载 MCP');
+    const taNoMcp = host.querySelector('textarea');
+    await setTextarea(taNoMcp, '@mcp:');
+    expect(host.querySelector('.inline-ref-empty')?.textContent).toBe(
+      '当前节点未配置可选 MCP（~/.config/hebi8-orbit/mcp.json）',
+    );
+
+    // Primary machine (hub-node) exposes availableMcps: bare @ shows "注入 MCP" alongside tasks; @mcp: filters exclusively to MCPs.
+    await renderSessionAndCard(tl0, 'hub-node');
+    const ta = host.querySelector('textarea');
+    await setTextarea(ta, '@');
+    const secTitles = [...host.querySelectorAll('.inline-ref-sec')].map((el) => el.textContent);
+    expect(secTitles.some((t) => t.includes('注入 MCP'))).toBe(true);
+    expect(secTitles.some((t) => t.includes('引用对话上下文'))).toBe(true);
+
+    await setTextarea(ta, 'inspect @mcp:chr');
+    const mcpOnlyItems = [...host.querySelectorAll('.inline-ref-menu .inline-ref-item')];
+    expect(mcpOnlyItems).toHaveLength(1);
+    expect(mcpOnlyItems[0].getAttribute('data-inline-ref-kind')).toBe('mcp');
+    expect(mcpOnlyItems[0].getAttribute('data-mcp-name')).toBe('chrome-devtools');
+
+    // Selecting @mcp:chrome-devtools strips token, calls updateTaskMCPs, adds ZERO chips in Composer, and appears in RightCard.
+    await act(async () => mcpOnlyItems[0].click());
+    await flush();
+    expect(ta.value).toBe('inspect');
+    expect(updateMcpSpy).toHaveBeenCalledWith('lunar', { mcps: ['chrome-devtools'] });
+    expect(host.querySelector('.composer')?.textContent).not.toContain('chrome-devtools');
+
+    const tl1 = await mock.getTaskTimeline('lunar');
+    await renderSessionAndCard(tl1, 'hub-node');
+    const card = host.querySelector('aside.fcard');
+    expect(card.textContent).toContain('已挂载 MCP');
+    expect(card.textContent).toContain('chrome-devtools');
+
+    // Clicking × in RightCard detaches the MCP and hides the section when empty.
+    const detachBtn = card.querySelector('[aria-label="卸载 MCP chrome-devtools"]');
+    expect(detachBtn).not.toBeNull();
+    await act(async () => detachBtn.click());
+    await flush();
+    expect(updateMcpSpy).toHaveBeenLastCalledWith('lunar', { mcps: [] });
+    const tl2 = await mock.getTaskTimeline('lunar');
+    await renderSessionAndCard(tl2, 'hub-node');
+    expect(host.querySelector('aside.fcard')?.textContent).not.toContain('已挂载 MCP');
+
+    // Busy session: attaching an MCP mid-turn disables canInjectInTurn (switches running send mode to queue).
+    const busyTl = {
+      ...tl0,
+      annotations: [],
+      runtimeConfig: { ...(tl0.runtimeConfig ?? {}), mcps: 'postgres-ro' },
+      task: { ...tl0.task, taskId: 'busy-task', state: 'running', activeAttemptId: 'busy-a1', activeAttemptState: 'running' },
+      attempts: [{ ...tl0.attempts[0], attemptId: 'busy-a1', taskId: 'busy-task', machineId: 'hub-node', state: 'running', mcps: [] }],
+      pendingInputs: [],
+    };
+    composerDrafts.set('busy-task', { text: 'query users table', refIds: [] });
+    await act(async () =>
+      root.render(h(QueryClientProvider, { client: qc }, h(SessionConversation, { taskId: 'busy-task', tl: busyTl, boot }))),
+    );
+    await flush();
+    expect(host.querySelector('.composer .running-send-main')?.getAttribute('data-running-send-mode')).toBe('queue');
+  });
+
+  it('holds pending @mcp: selections on NewThreadPage in .nt-ctx-right with zero Composer chips and sends config.mcps', async () => {
+    composerDrafts.clear('new-thread');
+    const createSpy = vi.spyOn(api, 'createTask');
+
+    await act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: qc },
+          h(NewThreadPage, { boot, mode: 'chat', initialMachineId: 'hub-node' }),
+        ),
+      ),
+    );
+    await flush();
+
+    const ta = host.querySelector('.composer textarea');
+    await setTextarea(ta, 'check db @mcp:post');
+    const opt = host.querySelector('.inline-ref-menu [data-mcp-name="postgres-ro"]');
+    expect(opt).not.toBeNull();
+    await act(async () => opt.click());
+    await flush();
+
+    expect(ta.value).toBe('check db');
+    expect(host.querySelector('.composer')?.textContent).not.toContain('postgres-ro');
+    const ctxRight = host.querySelector('.nt-ctx-right');
+    expect(ctxRight?.textContent).toContain('@mcp:postgres-ro');
+    expect(composerDrafts.get('new-thread').mcps).toEqual(['postgres-ro']);
+
+    const sendBtn = host.querySelector('.composer .send-icon-btn');
+    await act(async () => sendBtn.click());
+    await flush();
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    const [, req] = createSpy.mock.calls[0];
+    expect(req.config?.mcps).toBe('postgres-ro');
+    expect(composerDrafts.get('new-thread').mcps).toBeUndefined();
+  });
+
+  it('serializes delayed MCP PUTs across Composer and RightCard and blocks followup until settled', async () => {
+    composerDrafts.clear('lunar');
+    const tl0 = await mock.getTaskTimeline('lunar');
+    const seeded = { ...tl0, annotations: [], runtimeConfig: {} };
+    qc.setQueryData(['task-timeline', 'lunar'], seeded);
+
+    const pendingPuts = [];
+    const updateMcpSpy = vi.spyOn(api, 'updateTaskMCPs').mockImplementation((taskId, req) => {
+      return new Promise((resolve, reject) => {
+        pendingPuts.push({ taskId, req, resolve, reject });
+      });
+    });
+    const followupSpy = vi.spyOn(api, 'followup');
+
+    function ReactiveSessionHarness() {
+      const { data: tl } = useQuery({
+        queryKey: ['task-timeline', 'lunar'],
+        queryFn: () => mock.getTaskTimeline('lunar'),
+        initialData: seeded,
+        staleTime: Infinity,
+      });
+      return h(
+        'div',
+        null,
+        h(Composer, {
+          task: tl.task,
+          runtimeConfig: tl.runtimeConfig,
+          projects: boot.projects,
+          machines: boot.machines,
+          machineId: 'hub-node',
+          annotations: [],
+          editing: null,
+          onEditDone: () => {},
+          onOpenReview: () => {},
+        }),
+        h(RightCard, { tl, boot }),
+      );
+    }
+
+    await act(async () =>
+      root.render(h(QueryClientProvider, { client: qc }, h(ReactiveSessionHarness))),
+    );
+    await flush();
+
+    const ta = host.querySelector('.composer textarea');
+    await setTextarea(ta, 'run audit @mcp:chr');
+    const chrOpt = host.querySelector('.inline-ref-menu [data-mcp-name="chrome-devtools"]');
+    expect(chrOpt).not.toBeNull();
+    await act(async () => chrOpt.click());
+    await flush();
+
+    // PUT #1 is in-flight: runtimeConfig is NOT falsely mutated, Send is disabled, Enter cannot fire followup.
+    expect(ta.value).toBe('run audit');
+    expect(updateMcpSpy).toHaveBeenCalledTimes(1);
+    expect(updateMcpSpy).toHaveBeenLastCalledWith('lunar', { mcps: ['chrome-devtools'] });
+    expect(qc.getQueryData(['task-timeline', 'lunar'])?.runtimeConfig?.mcps).toBeUndefined();
+    const sendBtn1 = host.querySelector('.composer .send-icon-btn');
+    expect(sendBtn1?.disabled).toBe(true);
+    await act(async () => {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(followupSpy).not.toHaveBeenCalled();
+
+    // Queue a second MCP toggle while PUT #1 is still in-flight: must wait for PUT #1 before firing.
+    await setTextarea(ta, 'run audit @mcp:post');
+    const pgOpt = host.querySelector('.inline-ref-menu [data-mcp-name="postgres-ro"]');
+    expect(pgOpt).not.toBeNull();
+    await act(async () => pgOpt.click());
+    await flush();
+    expect(updateMcpSpy).toHaveBeenCalledTimes(1);
+
+    // Resolve PUT #1 -> PUT #2 now fires with the cumulative confirmed list ['chrome-devtools', 'postgres-ro'].
+    const res1 = await mock.updateTaskMCPs('lunar', { mcps: ['chrome-devtools'] });
+    await act(async () => {
+      pendingPuts[0].resolve(res1);
+    });
+    await flush();
+
+    expect(updateMcpSpy).toHaveBeenCalledTimes(2);
+    expect(updateMcpSpy).toHaveBeenLastCalledWith('lunar', { mcps: ['chrome-devtools', 'postgres-ro'] });
+    expect(host.querySelector('.composer .send-icon-btn')?.disabled).toBe(true);
+    expect(host.querySelector('aside.fcard [aria-label="卸载 MCP chrome-devtools"]')?.disabled).toBe(true);
+
+    // Resolve PUT #2 -> both MCPs appear in RightCard and Send re-enables.
+    const res2 = await mock.updateTaskMCPs('lunar', { mcps: ['chrome-devtools', 'postgres-ro'] });
+    await act(async () => {
+      pendingPuts[1].resolve(res2);
+    });
+    await flush();
+
+    const card = host.querySelector('aside.fcard');
+    expect(card?.textContent).toContain('chrome-devtools');
+    expect(card?.textContent).toContain('postgres-ro');
+    expect(host.querySelector('.composer .send-icon-btn')?.disabled).toBe(false);
+
+    // Detaching from RightCard with a delayed PUT also blocks Composer followup until settled.
+    const detachBtn = card.querySelector('[aria-label="卸载 MCP chrome-devtools"]');
+    expect(detachBtn?.disabled).toBe(false);
+    await act(async () => detachBtn.click());
+    await flush();
+
+    expect(updateMcpSpy).toHaveBeenCalledTimes(3);
+    expect(updateMcpSpy).toHaveBeenLastCalledWith('lunar', { mcps: ['postgres-ro'] });
+    expect(host.querySelector('.composer .send-icon-btn')?.disabled).toBe(true);
+    await act(async () => {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(followupSpy).not.toHaveBeenCalled();
+
+    // Resolve PUT #3 -> RightCard shows only postgres-ro and Send now fires followup cleanly.
+    const res3 = await mock.updateTaskMCPs('lunar', { mcps: ['postgres-ro'] });
+    await act(async () => {
+      pendingPuts[2].resolve(res3);
+    });
+    await flush();
+
+    expect(host.querySelector('aside.fcard')?.textContent).not.toContain('chrome-devtools');
+    expect(host.querySelector('aside.fcard')?.textContent).toContain('postgres-ro');
+    const sendBtnReady = host.querySelector('.composer .send-icon-btn');
+    expect(sendBtnReady?.disabled).toBe(false);
+    await act(async () => sendBtnReady.click());
+    await flush();
+    expect(followupSpy).toHaveBeenCalledTimes(1);
   });
 });
