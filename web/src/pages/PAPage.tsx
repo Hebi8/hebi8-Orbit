@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, GitBranch, Sparkles, X, Zap } from 'lucide-react';
 import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
@@ -6,12 +6,18 @@ import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
 import { Hebi8Inbox } from '../components/Hebi8Inbox';
 import { Hebi8RunInspector } from '../components/Hebi8RunInspector';
+import { HtmlSurfaceStage } from '../components/HtmlSurface';
 import { MdLinkProvider } from '../components/Md';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
 import { useAllTasks, useHebi8Main, useMdLinkRecommendedSshHost, useTimeline, useWorkReadOnly } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
 import { PA_PROJECT_ID, renderedTimelineWatermark, indexInboxByTask, isTaskBusy, sessionMark } from '../lib/format';
+import {
+  htmlSurfaceStore,
+  useActiveRightSurface,
+  useManualRightOpenSeq,
+} from '../lib/htmlSurface';
 import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { LoadingConversation, SessionConversation } from '../session/SessionConversation';
@@ -72,10 +78,17 @@ function Hebi8MainView({
   const readOnly = useWorkReadOnly(displayOnly);
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
 
-  type RightDock = null | { kind: 'tree' } | { kind: 'inspector'; attemptId: string };
+  type RightDock =
+    | null
+    | { kind: 'tree' }
+    | { kind: 'inspector'; attemptId: string }
+    | { kind: 'surface'; surfaceKey: string };
   const [rightDock, setRightDock] = useState<RightDock>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [dismissedAtCount, setDismissedAtCount] = useState<number | null>(null);
+  const activeRightSurfaceKey = useActiveRightSurface(activeTaskId);
+  const manualRightOpenSeq = useManualRightOpenSeq(activeTaskId);
+  const lastManualRightSeqRef = useRef(manualRightOpenSeq);
 
   const inspectedAttempt = useMemo(() => {
     if (rightDock?.kind !== 'inspector' || !tlq.data) return null;
@@ -86,20 +99,58 @@ function Hebi8MainView({
     const pool = tlq.data.children ?? [];
     return pool.filter((c) => resolveChildAnchorAttemptId(c, tlq.data!.attempts) === inspectedAttempt.attemptId);
   }, [inspectedAttempt, tlq.data]);
-  const dockOpen = rightDock?.kind === 'tree' || (rightDock?.kind === 'inspector' && Boolean(inspectedAttempt));
+  const otherRightDockOpen =
+    rightDock?.kind === 'tree' || (rightDock?.kind === 'inspector' && Boolean(inspectedAttempt));
+  const dockOpen =
+    otherRightDockOpen || (rightDock?.kind === 'surface' && Boolean(activeTaskId));
+
+  // Report tree/inspector occupancy to 6-gate auto-open tracker.
+  useLayoutEffect(() => {
+    if (!activeTaskId) return;
+    htmlSurfaceStore.setRightSlotOccupied(activeTaskId, otherRightDockOpen);
+    return () => {
+      htmlSurfaceStore.setRightSlotOccupied(activeTaskId, false);
+    };
+  }, [activeTaskId, otherRightDockOpen]);
+
+  // Synchronize `htmlSurfaceStore` right stage into Hebi8's mutually exclusive RightDock.
+  useEffect(() => {
+    const manualTriggered = manualRightOpenSeq !== lastManualRightSeqRef.current;
+    lastManualRightSeqRef.current = manualRightOpenSeq;
+    if (activeRightSurfaceKey) {
+      setRightDock((cur) => {
+        if (cur?.kind === 'surface' && cur.surfaceKey === activeRightSurfaceKey) return cur;
+        if (!manualTriggered && (cur?.kind === 'tree' || cur?.kind === 'inspector')) return cur;
+        return { kind: 'surface', surfaceKey: activeRightSurfaceKey };
+      });
+    } else {
+      setRightDock((cur) => (cur?.kind === 'surface' ? null : cur));
+    }
+  }, [activeRightSurfaceKey, manualRightOpenSeq]);
+
+  const closeRightDock = useCallback(() => {
+    setRightDock((cur) => {
+      if (cur?.kind === 'surface' && activeTaskId) {
+        htmlSurfaceStore.dismissRightStage(activeTaskId, cur.surfaceKey);
+      }
+      return null;
+    });
+  }, [activeTaskId]);
 
   // Escape closes the right dock cleanly (respecting higher-layer popovers)
   useEffect(() => {
     if (!dockOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
+        const st = useWorkbenchStore.getState();
+        if (st.cmdkOpen || st.machinesOpen || st.filePreview || st.review) return;
         e.preventDefault();
-        setRightDock(null);
+        closeRightDock();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [dockOpen]);
+  }, [dockOpen, closeRightDock]);
 
   const inboxByTask = useMemo(() => indexInboxByTask(boot.openInboxItems), [boot.openInboxItems]);
 
@@ -232,14 +283,20 @@ function Hebi8MainView({
   const quickBriefPrompt = `请帮我快速汇总当前 ${updatedTopLevelCount} 个有更新的参与会话进展、待确认审批与阻塞项，并按优先级给出接下来的建议。`;
 
   const openFoldNode = (nodeId: string) => {
+    if (rightDock?.kind === 'surface' && activeTaskId) {
+      htmlSurfaceStore.closeRightStage(activeTaskId);
+    }
     setSelectedNodeId(nodeId);
     setRightDock({ kind: 'tree' });
   };
 
   const handleInspectRun = (attemptId: string) => {
-    setRightDock((cur) =>
-      cur?.kind === 'inspector' && cur.attemptId === attemptId ? null : { kind: 'inspector', attemptId },
-    );
+    setRightDock((cur) => {
+      if (cur?.kind === 'surface' && activeTaskId) {
+        htmlSurfaceStore.closeRightStage(activeTaskId);
+      }
+      return cur?.kind === 'inspector' && cur.attemptId === attemptId ? null : { kind: 'inspector', attemptId };
+    });
   };
 
   const quickBriefSlot = (appendDraft?: (text: string) => void) => showQuickBrief ? (
@@ -331,7 +388,14 @@ function Hebi8MainView({
             title="上下文节点树"
             aria-label="上下文节点树"
             aria-pressed={rightDock?.kind === 'tree'}
-            onClick={() => setRightDock((cur) => (cur?.kind === 'tree' ? null : { kind: 'tree' }))}
+            onClick={() =>
+              setRightDock((cur) => {
+                if (cur?.kind === 'surface' && activeTaskId) {
+                  htmlSurfaceStore.closeRightStage(activeTaskId);
+                }
+                return cur?.kind === 'tree' ? null : { kind: 'tree' };
+              })
+            }
           >
             <GitBranch size={15} strokeWidth={1.7} />
           </button>
@@ -371,9 +435,9 @@ function Hebi8MainView({
           />
           {dockOpen && (
             <div
-              className="dock has-card h8-dock mobile-open"
+              className={`dock has-card h8-dock ${rightDock?.kind === 'surface' ? 'h8-surface-dock' : ''} mobile-open`}
               onClick={(e) => {
-                if (e.target === e.currentTarget) setRightDock(null);
+                if (e.target === e.currentTarget) closeRightDock();
               }}
             >
               <MdLinkProvider
@@ -384,7 +448,14 @@ function Hebi8MainView({
                 ideScheme={hebi8FileCtx.ideScheme}
                 recommendedSshHost={hebi8SshHost}
               >
-                {rightDock?.kind === 'inspector' && inspectedAttempt ? (
+                {rightDock?.kind === 'surface' ? (
+                  <HtmlSurfaceStage
+                    taskId={activeTaskId}
+                    surfaceKey={rightDock.surfaceKey}
+                    variant="dock"
+                    onClose={closeRightDock}
+                  />
+                ) : rightDock?.kind === 'inspector' && inspectedAttempt ? (
                   <Hebi8RunInspector
                     taskId={activeTaskId}
                     attempt={inspectedAttempt}
@@ -392,7 +463,7 @@ function Hebi8MainView({
                     dispatchedChildren={inspectedChildren}
                     machines={boot.machines}
                     readOnly={readOnly}
-                    onClose={() => setRightDock(null)}
+                    onClose={closeRightDock}
                   />
                 ) : (
                   <Hebi8LineDrawer
@@ -407,7 +478,7 @@ function Hebi8MainView({
                     selectedNodeId={selectedNodeId}
                     onSelectNode={setSelectedNodeId}
                     onFold={() => foldMut.mutate()}
-                    onClose={() => setRightDock(null)}
+                    onClose={closeRightDock}
                   />
                 )}
               </MdLinkProvider>

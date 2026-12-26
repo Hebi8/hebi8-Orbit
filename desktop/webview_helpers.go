@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,55 @@ func allowDesktopPagePermission(req mygo.PermissionRequest, allowedOrigin string
 		}
 	}
 	return true
+}
+
+// resolveDesktopSurfaceWindowOptions returns native mygo.WindowOptions strictly for
+// user-initiated same-origin pop-out requests targeting the SPA `#/surface/<taskId>/<ref>` route.
+// Non-surface, cross-origin, or script-initiated requests return nil so existing behavior is preserved.
+func resolveDesktopSurfaceWindowOptions(req mygo.WindowOpenRequest, gatewayOrigin, hubURL string) *mygo.WindowOptions {
+	if !req.UserInitiated {
+		return nil
+	}
+	rawURL := strings.TrimSpace(req.URL)
+	if rawURL == "" {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	isSameOrigin := (strings.TrimSpace(gatewayOrigin) != "" && sameOriginStrings(rawURL, gatewayOrigin)) ||
+		(strings.TrimSpace(hubURL) != "" && sameOriginStrings(rawURL, hubURL))
+	if !isSameOrigin {
+		return nil
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil
+	}
+	frag := u.RawFragment
+	if frag == "" {
+		frag = u.Fragment
+	}
+	if idx := strings.IndexByte(frag, '?'); idx >= 0 {
+		frag = frag[:idx]
+	}
+	if !strings.HasPrefix(frag, "/surface/") {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(frag, "/"), "/")
+	if len(parts) != 3 || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" {
+		return nil
+	}
+	return &mygo.WindowOptions{
+		Title:           "hebi8/orbit · Surface",
+		Width:           960,
+		Height:          720,
+		MinWidth:        420,
+		MinHeight:       320,
+		TitleBarStyle:   mygo.TitleBarHiddenInset,
+		BackgroundColor: "light-dark(#f6f8fb, #10141c)",
+		Page:            mygo.PageOptions{TrustedOrigins: []string{"*"}},
+	}
 }
 
 func desktopDownloadScript(d *mygo.Download) string {

@@ -297,6 +297,9 @@ func main() {
 			}
 		})
 		page.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
+			if opts := resolveDesktopSurfaceWindowOptions(req, gateway.Origin(), getHubURL()); opts != nil {
+				return opts
+			}
 			target := strings.TrimSpace(req.URL)
 			if target != "" {
 				if extURL, ok := resolveGatewayArmExternalURL(target, gateway.Origin(), getHubURL()); ok {

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { AudioLines, ChevronDown, ChevronRight, ChevronUp, CornerUpLeft } from 'lucide-react';
-import { Md } from '../components/Md';
+import { Md, MdLinkContext, type MdSurfaceContext } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
+import { useHtmlSurfaceSnapshot } from '../lib/htmlSurface';
 import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep, type WorkItem } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 import { voiceCallController } from '../lib/voiceCall';
@@ -221,12 +222,14 @@ function DuetSayBubbleBody({
   spoken,
   voiceMode,
   bodyClass,
+  surfaceContext,
 }: {
   eventId: string;
   text: string;
   spoken?: string;
   voiceMode?: boolean;
   bodyClass: string;
+  surfaceContext?: MdSurfaceContext;
 }) {
   const [spokenOpen, setSpokenOpen] = useState(false);
   const callSnap = useSyncExternalStore(
@@ -241,7 +244,7 @@ function DuetSayBubbleBody({
   if (!showVoiceChrome) {
     return (
       <div className={bodyClass}>
-        <Md text={text} />
+        <Md text={text} surfaceContext={surfaceContext} />
       </div>
     );
   }
@@ -263,7 +266,7 @@ function DuetSayBubbleBody({
           <AudioLines size={13} strokeWidth={1.85} aria-hidden="true" />
         </button>
         <div className="say-duet-text">
-          <Md text={text} />
+          <Md text={text} surfaceContext={surfaceContext} />
         </div>
         {hasDistinctSpoken && (
           <button
@@ -298,6 +301,9 @@ function MsgSegmentRow({
   voiceMode,
   attemptFinishedAt,
   runTrigger,
+  taskId,
+  streaming,
+  isLatestTurn,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
@@ -305,9 +311,31 @@ function MsgSegmentRow({
   voiceMode?: boolean;
   attemptFinishedAt?: number | null;
   runTrigger?: ReactNode;
+  taskId?: string;
+  streaming: boolean;
+  isLatestTurn: boolean;
 }) {
   const targetId = segment.targetId;
+  const rootMessageId = targetId || segment.messageId || segment.key;
   const eventIdsAttr = segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined;
+  const keySeqMatch = /^m(\d+)$/.exec(segment.key);
+  const orderSeq = keySeqMatch ? Number(keySeqMatch[1]) : undefined;
+  const surfaceContext = useMemo<MdSurfaceContext | undefined>(
+    () =>
+      taskId
+        ? {
+            taskId,
+            rootMessageId,
+            eventIds: segment.eventIds,
+            isBubble: isPA,
+            streaming,
+            isLatestTurn,
+            orderSeq,
+            createdAt: segment.createdAt,
+          }
+        : undefined,
+    [taskId, rootMessageId, segment.eventIds, isPA, streaming, isLatestTurn, orderSeq, segment.createdAt],
+  );
   if (isPA) {
     const timeEl =
       segment.createdAt !== undefined && segment.createdAt > 0 ? (
@@ -331,6 +359,7 @@ function MsgSegmentRow({
           spoken={segment.spoken}
           voiceMode={voiceMode}
           bodyClass="say-msg-body"
+          surfaceContext={surfaceContext}
         />
         {runTrigger ? (
           <div className="say-msg-foot">
@@ -352,7 +381,7 @@ function MsgSegmentRow({
         data-event-ids={eventIdsAttr}
       >
         <div className="turn-answer-heading">迟到记录</div>
-        <Md text={segment.text} />
+        <Md text={segment.text} surfaceContext={surfaceContext} />
       </div>
     );
   }
@@ -364,7 +393,7 @@ function MsgSegmentRow({
       data-event-id={targetId || undefined}
       data-event-ids={eventIdsAttr}
     >
-      <Md text={segment.text} />
+      <Md text={segment.text} surfaceContext={surfaceContext} />
       {timeMs > 0 && <div className="turn-response-time mono">{hhmm(timeMs)}</div>}
     </div>
   );
@@ -377,6 +406,9 @@ function BusReplyRow({
   onJumpToAnchor,
   fallbackSummary,
   runTrigger,
+  taskId,
+  streaming,
+  isLatestTurn,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
   answer: boolean;
@@ -384,8 +416,29 @@ function BusReplyRow({
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   fallbackSummary?: string;
   runTrigger?: ReactNode;
+  taskId?: string;
+  streaming: boolean;
+  isLatestTurn: boolean;
 }) {
   const spokenRail = !answer && !segment.late;
+  const isEdited = segment.editedAt !== undefined;
+  const surfaceContext = useMemo<MdSurfaceContext | undefined>(
+    () =>
+      taskId
+        ? {
+            taskId,
+            rootMessageId: segment.eventId,
+            eventIds: [segment.eventId],
+            isBubble: true,
+            streaming,
+            isLatestTurn,
+            isEdited,
+            orderSeq: segment.seq > 0 ? segment.seq : undefined,
+            createdAt: segment.createdAt,
+          }
+        : undefined,
+    [taskId, segment.eventId, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
+  );
   const editedTime = segment.editedAt !== undefined ? hhmm(segment.editedAt) : '';
   const timeEl = (
     <div
@@ -432,6 +485,7 @@ function BusReplyRow({
         spoken={segment.spoken}
         voiceMode={voiceMode}
         bodyClass="say-msg-body bus-reply-body"
+        surfaceContext={surfaceContext}
       />
       {runTrigger ? (
         <div className="say-msg-foot">
@@ -458,6 +512,7 @@ export function Segments({
   isSubscribedWakeup = false,
   attemptFinishedAt,
   replyEventId,
+  taskId,
   onJumpToAnchor,
   jumpFallbackByEventId,
   turnTokenMeta,
@@ -480,6 +535,11 @@ export function Segments({
   turnTokenMeta?: TurnTokenMeta | null;
   runInspectorTrigger?: ReactNode;
 }) {
+  const mdLinkCtx = useContext(MdLinkContext);
+  const surfaceSnap = useHtmlSurfaceSnapshot();
+  const effectiveTaskId = taskId || mdLinkCtx.taskId;
+  const latestAttemptId = effectiveTaskId ? surfaceSnap.latestAttemptByTask[effectiveTaskId] : undefined;
+  const isLatestTurn = !mdLinkCtx.attemptId || !latestAttemptId || mdLinkCtx.attemptId === latestAttemptId;
   const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
   const visible = useMemo(
     () => projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup, isSubscribedWakeup }),
@@ -584,6 +644,9 @@ export function Segments({
                 voiceMode={voiceMode}
                 attemptFinishedAt={attemptFinishedAt}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
+                taskId={effectiveTaskId}
+                streaming={live}
+                isLatestTurn={isLatestTurn}
               />
             );
           case 'busReply':
@@ -596,6 +659,9 @@ export function Segments({
                 onJumpToAnchor={onJumpToAnchor}
                 fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
+                taskId={effectiveTaskId}
+                streaming={live}
+                isLatestTurn={isLatestTurn}
               />
             );
           case 'compact':

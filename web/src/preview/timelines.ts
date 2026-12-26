@@ -341,7 +341,76 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       event('acp.thought_batch', { text: '定时唤醒触发，运行媒体缓存与分屏对齐回归套件并汇总结果。' });
       event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'shell', title: 'pnpm --dir web test', status: 'completed' });
       const responseEv = event('acp.message_batch', {
-        text: '### 媒体缓存与分屏回归结果\n\n- 弱网重连前后 Blob 对象地址保持不变，无重复网络请求\n- 主会话与分屏抽屉 Composer 维持 `Δtop = 0px / Δheight = 0px`\n- 全量前端测试通过',
+        text:
+          '### 媒体缓存与分屏回归结果\n\n' +
+          '- 弱网重连前后 Blob 对象地址保持不变，无重复网络请求\n' +
+          '- 主会话与分屏抽屉 Composer 维持 `Δtop = 0px / Δheight = 0px`\n' +
+          '- 全量前端测试通过\n\n' +
+          '可以在下方交互画布中直接试算缓存上限与并发参数，选中方案后带入对话：\n\n' +
+          '```orbit-html id="cache-budget-sim" title="缓存与并发参数试算" height=268\n' +
+          '<style>\n' +
+          '  .wrap{padding:14px 16px;display:grid;gap:12px;background:var(--bg);color:var(--fg)}\n' +
+          '  .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}\n' +
+          '  .card{padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg-elev);display:grid;gap:6px}\n' +
+          '  .lbl{font-size:11px;color:var(--muted);display:flex;justify-content:space-between}\n' +
+          '  .val{font-family:var(--mono);color:var(--fg)}\n' +
+          '  input[type=range]{width:100%;accent-color:var(--acc)}\n' +
+          '  .sum{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--paper)}\n' +
+          '  .meta{font-size:12px;color:var(--muted)}\n' +
+          '  .meta b{color:var(--fg);font-family:var(--mono)}\n' +
+          '  .btn{height:28px;padding:0 12px;border-radius:99px;border:1px solid var(--acc);background:transparent;color:var(--fg);cursor:pointer;font-size:12px}\n' +
+          '  .btn:hover{background:color-mix(in srgb,var(--acc) 16%,transparent)}\n' +
+          '</style>\n' +
+          '<div class="wrap">\n' +
+          '  <div class="grid">\n' +
+          '    <label class="card"><span class="lbl">历史回放并发 <span class="val" id="cVal">2</span></span><input id="conc" type="range" min="1" max="6" value="2"></label>\n' +
+          '    <label class="card"><span class="lbl">本地 Blob 预算 (MB) <span class="val" id="mVal">128</span></span><input id="mem" type="range" min="64" max="512" step="32" value="128"></label>\n' +
+          '  </div>\n' +
+          '  <div class="sum">\n' +
+          '    <div class="meta">预计冷启耗时 <b id="lat">180ms</b> · 命中率 <b id="hit">94%</b></div>\n' +
+          '    <button type="button" class="btn" id="pick">应用该参数组合</button>\n' +
+          '  </div>\n' +
+          '</div>\n' +
+          '<script>\n' +
+          '  const concEl = document.getElementById("conc");\n' +
+          '  const memEl = document.getElementById("mem");\n' +
+          '  const cVal = document.getElementById("cVal");\n' +
+          '  const mVal = document.getElementById("mVal");\n' +
+          '  const latEl = document.getElementById("lat");\n' +
+          '  const hitEl = document.getElementById("hit");\n' +
+          '  function apply(st) {\n' +
+          '    if (!st) return;\n' +
+          '    if (typeof st.conc === "number") concEl.value = String(st.conc);\n' +
+          '    if (typeof st.mem === "number") memEl.value = String(st.mem);\n' +
+          '    render(false);\n' +
+          '  }\n' +
+          '  function render(persist) {\n' +
+          '    const conc = Number(concEl.value);\n' +
+          '    const mem = Number(memEl.value);\n' +
+          '    cVal.textContent = String(conc);\n' +
+          '    mVal.textContent = String(mem);\n' +
+          '    const lat = Math.max(70, Math.round(320 / conc + (mem > 256 ? 15 : 0)));\n' +
+          '    const hit = Math.min(99, Math.round(86 + mem / 32));\n' +
+          '    latEl.textContent = lat + "ms";\n' +
+          '    hitEl.textContent = hit + "%";\n' +
+          '    if (persist) window.orbit.setState({ conc, mem });\n' +
+          '  }\n' +
+          '  apply(window.orbit.getState());\n' +
+          '  render(false);\n' +
+          '  window.orbit.onState(apply);\n' +
+          '  concEl.addEventListener("input", () => render(true));\n' +
+          '  memEl.addEventListener("input", () => render(true));\n' +
+          '  document.getElementById("pick").addEventListener("click", () => {\n' +
+          '    const conc = Number(concEl.value);\n' +
+          '    const mem = Number(memEl.value);\n' +
+          '    window.orbit.select({\n' +
+          '      label: "并发 " + conc + " / 缓存 " + mem + "MB",\n' +
+          '      text: "按试算结果采用历史回放并发=" + conc + "、本地 Blob 缓存上限=" + mem + "MB。",\n' +
+          '      state: { conc, mem }\n' +
+          '    });\n' +
+          '  });\n' +
+          '</script>\n' +
+          '```',
         phase: 'final_answer',
       });
       return responseEv.eventId;

@@ -51,6 +51,7 @@ import { PipelinesPage } from './pages/PipelinesPage';
 import { ProjectPage } from './pages/ProjectPage';
 import { ProjectsListPage } from './pages/ProjectsListPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SurfaceWindowPage } from './pages/SurfaceWindowPage';
 import { SessionPage } from './session/SessionPage';
 import { applyLocaleToDocument, applyThemeToDocument, toast, useWorkbenchStore } from './store/useWorkbenchStore';
 import { isPreview } from './preview/mode';
@@ -627,6 +628,15 @@ export function App() {
         <OnboardingPage boot={boot} />
         <Toast />
       </>
+    );
+  }
+
+  if (route.name === 'surface') {
+    return (
+      <WorkspaceReady.Provider value={!!confirmedBoot}>
+        <SurfaceWindowPage boot={boot} taskId={route.taskId} surfaceRef={route.surfaceRef} />
+        <Toast />
+      </WorkspaceReady.Provider>
     );
   }
 

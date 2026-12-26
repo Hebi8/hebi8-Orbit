@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ChevronRight, Clock } from 'lucide-react';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
@@ -15,9 +15,11 @@ import type {
 } from '../generated/protocol';
 import { ElicitationCard } from '../components/ElicitationCard';
 import { GoalTrailPanel } from '../components/GoalTrailPanel';
+import { HtmlSurfaceSelectionBar } from '../components/HtmlSurface';
 import { MdLinkProvider } from '../components/Md';
 import { isApprovalTerminal } from '../lib/approvalCache';
 import { resolveActiveGenerationContextUsage } from '../lib/contextUsage';
+import { htmlSurfaceStore } from '../lib/htmlSurface';
 import { aggregateReactions } from '../lib/segments';
 import { getAttemptRawSyncController, hydrateAttemptRawUntilEvent, useMdLinkRecommendedSshHost } from '../hooks/queries';
 import { api, errMsg } from '../lib/api';
@@ -396,8 +398,11 @@ export function SessionConversation({
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const [editing, setEditing] = useState<PendingInput | null>(null);
+  const sessBodyRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const tlRef = useRef<HTMLDivElement | null>(null);
+  const composingRef = useRef(false);
+  const lastTypedAtRef = useRef(0);
   const enabledRawIds = useEnabledAttemptRawSet(qc, taskId, tl.attempts, stageRef, tlRef);
   const { onScroll, showScrollToBottom, hasNewReplies, scrollToBottom } = useSessionScrollMemory({
     taskId,
@@ -411,6 +416,72 @@ export function SessionConversation({
     displayOnly,
     compact,
   });
+
+  const showScrollToBottomRef = useRef(showScrollToBottom);
+  showScrollToBottomRef.current = showScrollToBottom;
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const displayOnlyRef = useRef(displayOnly);
+  displayOnlyRef.current = displayOnly;
+
+  const latestAttemptId = tl.attempts[tl.attempts.length - 1]?.attemptId;
+  useLayoutEffect(() => {
+    htmlSurfaceStore.setTaskLatestAttempt(taskId, latestAttemptId);
+  }, [taskId, latestAttemptId]);
+
+  useLayoutEffect(() => {
+    if (inDrawer || compact || worker) return;
+    const unregister = htmlSurfaceStore.registerForegroundGate(taskId, () => {
+      const isForeground =
+        !displayOnlyRef.current &&
+        (typeof document === 'undefined' || document.visibilityState === 'visible');
+      const atBottom = !showScrollToBottomRef.current;
+      let composerBusy = editingRef.current !== null || composingRef.current;
+      if (!composerBusy && typeof document !== 'undefined') {
+        const active = document.activeElement;
+        const cwrap = sessBodyRef.current?.querySelector('.cwrap');
+        if (active && cwrap?.contains(active) && active.tagName === 'TEXTAREA') {
+          const ta = active as HTMLTextAreaElement;
+          if (ta.value.trim().length > 0 || Date.now() - lastTypedAtRef.current < 2000) {
+            composerBusy = true;
+          }
+        }
+      }
+      return { isForeground, atBottom, composerBusy };
+    });
+    const onVisChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        htmlSurfaceStore.clearLiveEventIdsForTask(taskId);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisChange);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisChange);
+      }
+      unregister();
+    };
+  }, [taskId, inDrawer, compact, worker]);
+
+  const effectiveComposerTopSlot = useCallback<NonNullable<SessionComposerProps['topSlot']>>(
+    (appendDraft) => {
+      const existing = composerTopSlot?.(appendDraft);
+      const selBar =
+        !inDrawer && !compact && !worker ? (
+          <HtmlSurfaceSelectionBar taskId={taskId} appendDraft={appendDraft} />
+        ) : null;
+      if (!existing && !selBar) return null;
+      return (
+        <>
+          {existing}
+          {selBar}
+        </>
+      );
+    },
+    [composerTopSlot, inDrawer, compact, worker, taskId],
+  );
 
   const restoreMut = useMutation({
     mutationFn: () => api.unarchiveTask(taskId),
@@ -1094,7 +1165,26 @@ export function SessionConversation({
       ideScheme={sessionFileCtx.ideScheme}
       recommendedSshHost={recommendedSshHost}
     >
-    <div className={`sess-body ${compact ? 'compact' : ''} ${inDrawer ? 'in-drawer' : ''}`}>
+    <div
+      ref={sessBodyRef}
+      className={`sess-body ${compact ? 'compact' : ''} ${inDrawer ? 'in-drawer' : ''}`}
+      onInputCapture={(e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('.cwrap')) {
+          lastTypedAtRef.current = Date.now();
+        }
+      }}
+      onCompositionStartCapture={(e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('.cwrap')) {
+          composingRef.current = true;
+        }
+      }}
+      onCompositionEndCapture={(e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('.cwrap')) {
+          composingRef.current = false;
+          lastTypedAtRef.current = Date.now();
+        }
+      }}
+    >
       <div className="stage" ref={stageRef} onScroll={onScroll}>
         {worker ? (
           <div ref={tlRef}>
@@ -1264,7 +1354,7 @@ export function SessionConversation({
           runningAttemptMcps={activeAttempt ? (activeAttempt.mcps ?? []) : undefined}
           compact={compact}
           inDrawer={inDrawer}
-          topSlot={composerTopSlot}
+          topSlot={effectiveComposerTopSlot}
           onOpenReview={onOpenReview}
           getInitialVoiceReplies={collectCurrentBusReplies}
           getVoiceBaselineSeq={getCurrentVoiceBaselineSeq}

@@ -17,6 +17,7 @@ export type Route =
   | { name: 'new'; mode?: NewMode; projectId?: string; machineId?: string; adapter?: string }
   | { name: 'project'; projectId: string; tab: ProjectTab }
   | { name: 'session'; taskId: string; worker?: string; childId?: string }
+  | { name: 'surface'; taskId: string; surfaceRef: string }
   | { name: 'projects' }
   | { name: 'onboarding' }
   | { name: 'settings'; machineId?: string; section?: SettingsSectionId; check?: boolean }
@@ -90,6 +91,15 @@ export function parseHash(hash: string): Route {
         };
       }
       return { name: 'home' };
+    case 'surface':
+      if (segs[1] && segs[2]) {
+        return {
+          name: 'surface',
+          taskId: segs[1],
+          surfaceRef: segs[2],
+        };
+      }
+      return { name: 'home' };
     default:
       return { name: 'home' };
   }
@@ -127,6 +137,7 @@ export const paths = {
     const base = worker ? `#/t/${e(taskId)}/w/${e(worker)}` : `#/t/${e(taskId)}`;
     return childId ? `${base}?child=${e(childId)}` : base;
   },
+  surface: (taskId: string, surfaceRef: string) => `#/surface/${e(taskId)}/${e(surfaceRef)}`,
 };
 
 export function navigate(hash: string) {

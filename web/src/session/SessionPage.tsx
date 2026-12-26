@@ -4,12 +4,18 @@ import { ArrowLeft, Layers, MessageSquare, MoreHorizontal, Trash2 } from 'lucide
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
 import type { BoardMemberCursor, BootstrapResponse, ChildTaskView } from '../generated/protocol';
 import { CardIcon } from '../components/Icons';
+import { HtmlSurfaceStage } from '../components/HtmlSurface';
 import { IdeOpenButton } from '../components/IdeOpenButton';
 import { PageHeader, type PageHeaderCrumb } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
 import { cachedTaskSummary, useTaskChildren, useTimeline } from '../hooks/queries';
 import { ApiError, api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
+import {
+  htmlSurfaceStore,
+  useActiveRightSurface,
+  useManualRightOpenSeq,
+} from '../lib/htmlSurface';
 import {
   PA_PROJECT_ID,
   SCRATCH_PROJECT_ID,
@@ -199,6 +205,11 @@ export function SessionPage({
       ? nativeMembers.find((m) => m.memberName === activeNativeMemberName)
       : undefined;
   const childDrawerOpen = !isChildSession && (!!effectiveChildId || !!activeNativeMember);
+  const activeRightSurfaceKey = useActiveRightSurface(taskId);
+  const manualRightOpenSeq = useManualRightOpenSeq(taskId);
+  const lastManualRightSeqRef = useRef(manualRightOpenSeq);
+  const surfaceStageOpen = !childDrawerOpen && Boolean(activeRightSurfaceKey);
+  const rightSplitOpen = childDrawerOpen || surfaceStageOpen;
 
   const sessionArtifacts = useMemo(() => collectSessionArtifacts(tl), [tl]);
   const inboxByTask = useMemo(() => indexInboxByTask(boot.openInboxItems), [boot.openInboxItems]);
@@ -224,13 +235,44 @@ export function SessionPage({
     }
   }, [upgradedChildId, worker, taskId, tlq.isPlaceholderData]);
 
-  // Mutual exclusion: opening ChildSessionDrawer collapses mobileDock / manual card state.
+  // Mutual exclusion: opening ChildSessionDrawer or HtmlSurfaceStage collapses mobileDock / manual card state.
   useEffect(() => {
-    if (childDrawerOpen) {
+    if (rightSplitOpen) {
       setMobileDock(false);
       setManualCardOpen(false);
     }
-  }, [childDrawerOpen, setMobileDock]);
+  }, [rightSplitOpen, setMobileDock]);
+
+  // Report childDrawer occupancy to 6-gate auto-open tracker and yield on explicit user surface-stage click.
+  useLayoutEffect(() => {
+    htmlSurfaceStore.setRightSlotOccupied(taskId, childDrawerOpen);
+    return () => {
+      htmlSurfaceStore.setRightSlotOccupied(taskId, false);
+    };
+  }, [taskId, childDrawerOpen]);
+
+  useEffect(() => {
+    if (manualRightOpenSeq !== lastManualRightSeqRef.current) {
+      lastManualRightSeqRef.current = manualRightOpenSeq;
+      if (childDrawerOpen) {
+        setActiveNativeMemberName(null);
+        if (childId || worker) navigate(paths.session(taskId));
+      }
+    }
+  }, [manualRightOpenSeq, childDrawerOpen, childId, worker, taskId]);
+
+  useEffect(() => {
+    if (!surfaceStageOpen || !activeRightSurfaceKey) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+      const st = useWorkbenchStore.getState();
+      if (st.cmdkOpen || st.machinesOpen || st.filePreview || st.review) return;
+      e.preventDefault();
+      htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [surfaceStageOpen, activeRightSurfaceKey, taskId]);
 
   useEffect(() => {
     if (childId) setActiveNativeMemberName(null);
@@ -255,7 +297,7 @@ export function SessionPage({
     const ro = new ResizeObserver(update);
     ro.observe(root);
     return () => ro.disconnect();
-  }, [sessEl, taskId, childDrawerOpen]);
+  }, [sessEl, taskId, rightSplitOpen]);
 
   const clampDrawerWidth = (rawW: number, curStageW = stageWidth || (sessRef.current?.getBoundingClientRect().width ?? 0)) => {
     const maxAllowed =
@@ -273,15 +315,15 @@ export function SessionPage({
       ? clampDrawerWidth(Math.min(drawerWidth, Math.max(SUB_DRAWER_MIN, Math.floor(stageWidth * 0.5))), stageWidth)
       : clampDrawerWidth(drawerWidth, stageWidth);
 
-  // Sync live ChildSessionDrawer width onto .app-stage so TrymentClock occultation parallax tracks sash drags smoothly.
+  // Sync live right-split width (ChildSessionDrawer or HtmlSurfaceStage) onto .app-stage so TrymentClock parallax tracks sash drags smoothly.
   useLayoutEffect(() => {
     const stageEl = sessEl?.closest('.app-stage') as HTMLElement | null;
-    if (!stageEl || !childDrawerOpen) return;
+    if (!stageEl || !rightSplitOpen) return;
     stageEl.style.setProperty('--orbit-drawer-w', `${effectiveDrawerWidth}px`);
     return () => {
       stageEl.style.removeProperty('--orbit-drawer-w');
     };
-  }, [sessEl, childDrawerOpen, effectiveDrawerWidth]);
+  }, [sessEl, rightSplitOpen, effectiveDrawerWidth]);
 
   // Keep `--composer-dock-h` synchronized to the MAX natural height of BOTH main & child Composer docks
   // (accounting for multiline textarea growth, pending Review annotation rows, banners, and ref chips),
@@ -599,7 +641,7 @@ export function SessionPage({
     (!isVirtual && !!project);
   const cardVisible = hasCardContent ? cardOpen : manualCardOpen;
   const drilledMember = effectiveWorker ? allMembers.find((m) => m.memberName === effectiveWorker) : undefined;
-  const dockVisible = !childDrawerOpen && cardVisible;
+  const dockVisible = !rightSplitOpen && cardVisible;
 
   const openChildDrawer = (cid: string) => {
     if (isChildSession) {
@@ -774,12 +816,18 @@ export function SessionPage({
             )}
             <button
               type="button"
-              className={`ib ${!childDrawerOpen && cardVisible ? 'on' : ''} no-mobile`}
+              className={`ib ${!rightSplitOpen && cardVisible ? 'on' : ''} no-mobile`}
               title="右侧浮卡"
               aria-label="右侧浮卡"
               onClick={() => {
                 if (childDrawerOpen) {
                   closeChildDrawer();
+                  if (hasCardContent) setCardOpen(true);
+                  else setManualCardOpen(true);
+                  return;
+                }
+                if (surfaceStageOpen) {
+                  htmlSurfaceStore.closeRightStage(taskId);
                   if (hasCardContent) setCardOpen(true);
                   else setManualCardOpen(true);
                   return;
@@ -938,7 +986,10 @@ export function SessionPage({
         </div>
       )}
 
-      <div ref={setSessNode} className={`sess ${childDrawerOpen ? 'has-child-drawer' : ''}`}>
+      <div
+        ref={setSessNode}
+        className={`sess ${childDrawerOpen ? 'has-child-drawer' : surfaceStageOpen ? 'has-surface-stage' : ''}`}
+      >
         <div className="session-main-col">
           <SessionConversation
             taskId={taskId}
@@ -961,17 +1012,17 @@ export function SessionPage({
           />
         </div>
 
-        {childDrawerOpen ? (
+        {rightSplitOpen ? (
           <>
             <div
               role="separator"
               aria-orientation="vertical"
-              aria-label="拖拽调整子会话分屏宽度"
+              aria-label={childDrawerOpen ? '拖拽调整子会话分屏宽度' : '拖拽调整交互画布分屏宽度'}
               aria-valuemin={SUB_DRAWER_MIN}
               aria-valuemax={SUB_DRAWER_MAX}
               aria-valuenow={effectiveDrawerWidth}
               tabIndex={0}
-              className={`sub-resize-handle no-mobile ${draggingSash ? 'is-dragging' : ''}`}
+              className={`sub-resize-handle ${surfaceStageOpen ? 'is-surface-sash' : ''} no-mobile ${draggingSash ? 'is-dragging' : ''}`}
               title="拖拽调整分屏宽度"
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
@@ -1007,22 +1058,34 @@ export function SessionPage({
                 writeDrawerWidth(next);
               }}
             />
-            <ChildSessionDrawer
-              boot={boot}
-              parentTaskId={taskId}
-              parentProjectId={task.projectId}
-              parentMachineId={sessionFileCtx.machineId}
-              parentWorktreePath={sessionFileCtx.worktreePath}
-              parentIdeScheme={sessionFileCtx.ideScheme}
-              childTaskId={effectiveChildId}
-              nativeMember={activeNativeMember}
-              childrenList={childrenList}
-              nativeMembers={nativeMembers}
-              width={effectiveDrawerWidth}
-              onSelectChild={openChildDrawer}
-              onSelectNativeMember={openNativeMemberDrawer}
-              onClose={closeChildDrawer}
-            />
+            {childDrawerOpen ? (
+              <ChildSessionDrawer
+                boot={boot}
+                parentTaskId={taskId}
+                parentProjectId={task.projectId}
+                parentMachineId={sessionFileCtx.machineId}
+                parentWorktreePath={sessionFileCtx.worktreePath}
+                parentIdeScheme={sessionFileCtx.ideScheme}
+                childTaskId={effectiveChildId}
+                nativeMember={activeNativeMember}
+                childrenList={childrenList}
+                nativeMembers={nativeMembers}
+                width={effectiveDrawerWidth}
+                onSelectChild={openChildDrawer}
+                onSelectNativeMember={openNativeMemberDrawer}
+                onClose={closeChildDrawer}
+              />
+            ) : (
+              activeRightSurfaceKey && (
+                <HtmlSurfaceStage
+                  taskId={taskId}
+                  surfaceKey={activeRightSurfaceKey}
+                  width={effectiveDrawerWidth}
+                  variant="split"
+                  onClose={() => htmlSurfaceStore.dismissRightStage(taskId, activeRightSurfaceKey)}
+                />
+              )
+            )}
           </>
         ) : (
           (dockVisible || mobileDock) && (

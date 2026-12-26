@@ -653,7 +653,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .cwrap.in-drawer,
 .cwrap.is-compact,
-.sess.has-child-drawer .sess-body > .cwrap {
+.sess:is(.has-child-drawer, .has-surface-stage) .sess-body > .cwrap {
   --cwrap-corridor-px: 10px;
   padding: 10px 10px 14px;
 }
@@ -1163,11 +1163,11 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .ref-trigger-cnt { display: none; font-size: 10px; font-variant-numeric: tabular-nums; }
 
 /* Tight single-line truncation in split drawers, split main col & compact panes (never wrap, never grow height) */
-:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .composer-meta-bar { gap: 4px; }
-:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) :is(.runtime-controls, .rt-scroll) { gap: 1px; }
-:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .ref-trigger { padding: 0 5px; gap: 3px; }
-:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .rt-pill { padding: 0 3px; gap: 1px; }
-:where(.composer.in-drawer, .composer.is-compact, .sess.has-child-drawer .composer) .tel-btn { padding: 0 4px; font-size: 10px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess:is(.has-child-drawer, .has-surface-stage) .composer) .composer-meta-bar { gap: 4px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess:is(.has-child-drawer, .has-surface-stage) .composer) :is(.runtime-controls, .rt-scroll) { gap: 1px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess:is(.has-child-drawer, .has-surface-stage) .composer) .ref-trigger { padding: 0 5px; gap: 3px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess:is(.has-child-drawer, .has-surface-stage) .composer) .rt-pill { padding: 0 3px; gap: 1px; }
+:where(.composer.in-drawer, .composer.is-compact, .sess:is(.has-child-drawer, .has-surface-stage) .composer) .tel-btn { padding: 0 4px; font-size: 10px; }
 
 /* Icon-only permission mode trigger & viewport-clamped portal menu */
 .perm-anchor { position: relative; display: inline-flex; align-items: center; flex: none; }
@@ -5053,26 +5053,27 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 @media (min-width: 768px) {
   .app-stage:has(.sess > .dock > .fcard) { --orbit-drawer-w: 256px; }
   .app-stage:has(.sess > .dock.h8-dock) { --orbit-drawer-w: min(390px, 44vw); }
+  .app-stage:has(.sess > .dock.h8-dock.h8-surface-dock) { --orbit-drawer-w: min(460px, 48vw); }
 
   /* Solid paper occultation on desktop right docks & split drawers */
-  .sess > .dock > :is(.fcard, .h8-drawer),
+  .sess > .dock > :is(.fcard, .h8-drawer, .html-surface-stage),
   .sess > .sub-drawer {
     background-color: var(--bg);
     box-shadow: -16px 0 32px -20px rgb(0 0 0 / .45);
     position: relative;
     z-index: 6;
   }
-  :root[data-mode="light"] .sess > .dock > :is(.fcard, .h8-drawer),
+  :root[data-mode="light"] .sess > .dock > :is(.fcard, .h8-drawer, .html-surface-stage),
   :root[data-mode="light"] .sess > .sub-drawer {
     box-shadow: -14px 0 28px -20px rgb(25 39 62 / .15);
   }
 
   /* Leftward orbital parallax + tucked epoch stamp clear of composer telemetry ring */
-  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment:not([data-phase="umbra"]) .tryment-stage {
+  .app-stage:has(.sess.has-child-drawer, .sess.has-surface-stage, .sess > .dock) .tryment:not([data-phase="umbra"]) .tryment-stage {
     transform: translate3d(calc(var(--orbit-drawer-w, 0px) * -0.42), -50%, 0);
     opacity: .80;
   }
-  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date {
+  .app-stage:has(.sess.has-child-drawer, .sess.has-surface-stage, .sess > .dock) .tryment-date {
     transform: translate3d(calc(var(--orbit-drawer-w, 0px) * -1 - 4px), 0, 0);
     bottom: 2px;
     display: flex;
@@ -5084,13 +5085,13 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
     white-space: nowrap;
     overflow: hidden;
   }
-  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date > span:first-child {
+  .app-stage:has(.sess.has-child-drawer, .sess.has-surface-stage, .sess > .dock) .tryment-date > span:first-child {
     flex: 0 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date > span:last-child {
+  .app-stage:has(.sess.has-child-drawer, .sess.has-surface-stage, .sess > .dock) .tryment-date > span:last-child {
     flex: none;
   }
 
@@ -5107,24 +5108,24 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 
 @media (min-width: 768px) and (max-width: 1080px) {
-  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date {
+  .app-stage:has(.sess:is(.has-child-drawer, .has-surface-stage), .sess > .dock) .tryment-date {
     gap: 6px;
   }
-  .app-stage:has(.sess.has-child-drawer, .sess > .dock) .tryment-date > span:first-child {
+  .app-stage:has(.sess:is(.has-child-drawer, .has-surface-stage), .sess > .dock) .tryment-date > span:first-child {
     font-size: 8.5px;
     letter-spacing: .06em;
   }
 }
 
 @media (min-width: 960px) {
-  /* Yield corridor inset smoothly when user widens ChildSessionDrawer into narrow main-column territory */
-  .sess.has-child-drawer {
+  /* Yield corridor inset smoothly when user widens ChildSessionDrawer or HtmlSurfaceStage into narrow main-column territory */
+  .sess:is(.has-child-drawer, .has-surface-stage) {
     --orbit-split-corridor-left: min(
       var(--orbit-corridor-left),
       max(0px, calc(var(--stage-w) - var(--orbit-drawer-w, 440px) - 304px))
     );
   }
-  .sess.has-child-drawer
+  .sess:is(.has-child-drawer, .has-surface-stage)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
     > .cwrap:not(.is-resting) {
     --cwrap-corridor-px: min(10px, var(--orbit-split-corridor-left));
@@ -5132,16 +5133,16 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   }
 
   /* Asymmetric left reading corridor reserving right negative-space bay for TrymentClock */
-  .sess:not(.has-child-drawer):not(:has(> .dock))
+  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
     > .stage > :is(.tl, .drill-banner),
-  .sess:not(.has-child-drawer):not(:has(> .dock))
+  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
     > .stage > div > :is(.tl, .drill-banner),
-  .sess:not(.has-child-drawer):not(:has(> .dock))
+  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .sess-body:not(.in-drawer):not(.compact)
     > .stage > :is(.tl, .drill-banner),
-  .sess:not(.has-child-drawer):not(:has(> .dock))
+  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .sess-body:not(.in-drawer):not(.compact)
     > .stage > div > :is(.tl, .drill-banner) {
     margin-left: var(--orbit-corridor-left);
@@ -5151,12 +5152,12 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
       max(420px, calc(var(--stage-w) - var(--orbit-corridor-left) - (var(--tryment-size) * 0.67) - 18px))
     );
   }
-  .sess:not(.has-child-drawer):not(:has(> .dock))
+  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    > .cwrap > :is(.composer, .h8-prompt-wrap),
-  .sess:not(.has-child-drawer):not(:has(> .dock))
+    > .cwrap > :is(.composer, .h8-prompt-wrap, .html-surface-sel-wrap),
+  .sess:not(:is(.has-child-drawer, .has-surface-stage)):not(:has(> .dock))
     > .sess-body:not(.in-drawer):not(.compact)
-    > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    > .cwrap > :is(.composer, .h8-prompt-wrap, .html-surface-sel-wrap) {
     --comp-corridor-ml: max(0px, calc(var(--orbit-corridor-left) - var(--cwrap-corridor-px, 24px)));
     width: calc(100% - var(--comp-corridor-ml));
     margin-left: var(--comp-corridor-ml);
@@ -5186,10 +5187,10 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   }
   .sess:has(> .dock)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    > .cwrap > :is(.composer, .h8-prompt-wrap),
+    > .cwrap > :is(.composer, .h8-prompt-wrap, .html-surface-sel-wrap),
   .sess:has(> .dock)
     > .sess-body:not(.in-drawer):not(.compact)
-    > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    > .cwrap > :is(.composer, .h8-prompt-wrap, .html-surface-sel-wrap) {
     --comp-corridor-ml: max(0px, calc(var(--orbit-corridor-left) - var(--cwrap-corridor-px, 24px)));
     width: calc(100% - var(--comp-corridor-ml));
     margin-left: var(--comp-corridor-ml);
@@ -5197,19 +5198,19 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
     max-width: 760px;
   }
 
-  .sess.has-child-drawer
+  .sess:is(.has-child-drawer, .has-surface-stage)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
     > .stage > :is(.tl, .drill-banner),
-  .sess.has-child-drawer
+  .sess:is(.has-child-drawer, .has-surface-stage)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
     > .stage > div > :is(.tl, .drill-banner) {
     margin-left: var(--orbit-split-corridor-left);
     margin-right: auto;
     max-width: 760px;
   }
-  .sess.has-child-drawer
+  .sess:is(.has-child-drawer, .has-surface-stage)
     > .session-main-col > .sess-body:not(.in-drawer):not(.compact)
-    > .cwrap > :is(.composer, .h8-prompt-wrap) {
+    > .cwrap > :is(.composer, .h8-prompt-wrap, .html-surface-sel-wrap) {
     --comp-corridor-ml: max(0px, calc(var(--orbit-split-corridor-left) - var(--cwrap-corridor-px, 10px)));
     width: calc(100% - var(--comp-corridor-ml));
     margin-left: var(--comp-corridor-ml);
@@ -5217,7 +5218,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
     max-width: 760px;
   }
 
-  .app-stage:has(.sess):not(:has(.sess.has-child-drawer, .sess > .dock)) .tryment:not([data-phase="umbra"]) .tryment-stage {
+  .app-stage:has(.sess):not(:has(.sess:is(.has-child-drawer, .has-surface-stage), .sess > .dock)) .tryment:not([data-phase="umbra"]) .tryment-stage {
     opacity: .84;
   }
 }
@@ -5253,9 +5254,9 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .set-mach-card, .pset-part, .upd-summary-card, .set-panel { padding-block: 4px; }
 .gh-comment-wrap, .doc-code { border-left: 1.5px solid var(--accent-line); }
-.cwrap.is-resting, .sess.has-child-drawer .sess-body > .cwrap.is-resting,
+.cwrap.is-resting, .sess:is(.has-child-drawer, .has-surface-stage) .sess-body > .cwrap.is-resting,
 .sess-body.compact .cwrap.is-resting { --cwrap-corridor-px: 0px; padding: 0; }
-.rest-rail, .sess.has-child-drawer .composer.rest-rail {
+.rest-rail, .sess:is(.has-child-drawer, .has-surface-stage) .composer.rest-rail {
   height: 46px; flex: none; padding: 0 14px; justify-content: center;
   font-size: 12px; color: var(--tryment-steel); white-space: nowrap; overflow: hidden;
   animation: rest-collapse .32s ease-out;
@@ -5271,7 +5272,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 @media (min-width: 768px) and (max-width: 1100px) {
   .tryment-stage { opacity: .58; }
-  .app-stage:has(.cwrap):not(:has(.sess.has-child-drawer, .sess > .dock)) .tryment-date {
+  .app-stage:has(.cwrap):not(:has(.sess:is(.has-child-drawer, .has-surface-stage), .sess > .dock)) .tryment-date {
     bottom: 3px; display: flex; align-items: center; gap: 12px; opacity: .65;
   }
 }
@@ -5927,6 +5928,447 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .fc-row.is-interactive .fc-path-btn { text-align: left; color: var(--fg2); cursor: pointer; }
 .fc-row.is-interactive .fc-path-btn:hover { color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
 .md-local-img-btn { display: inline-block; margin-block: 6px; }
+
+/* =====================================================================
+   Unified Interactive HTML Surface (`orbit-html`: Top / Right / Window)
+   ===================================================================== */
+.sess.has-surface-stage {
+  display: flex;
+  overflow: hidden;
+}
+.sub-resize-handle.is-surface-sash::before {
+  display: none;
+}
+.h8-dock.h8-surface-dock {
+  width: 460px;
+  max-width: 48vw;
+}
+.html-surface-placeholder {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--raised) 56%, transparent);
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.html-surface-anchor {
+  margin: 8px 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line2);
+  background: color-mix(in srgb, var(--raised) 62%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.html-surface-anchor-ico {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.html-surface-anchor-lbl {
+  font-size: 12px;
+  color: var(--fg2);
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.html-surface-anchor-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.html-surface-launcher {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line2);
+  background: color-mix(in srgb, var(--raised) 64%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.html-surface-launcher.is-bubble {
+  margin: 6px 0 2px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--bg) 52%, transparent);
+}
+.html-surface-launcher-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.html-surface-launcher-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.html-surface-card {
+  margin: 10px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line2);
+  background: var(--bg);
+  overflow: hidden;
+  min-width: 0;
+}
+.html-surface-card.is-in-bubble {
+  width: 100%;
+  margin: 6px 0 2px;
+}
+.html-surface-hd {
+  min-height: 34px;
+  padding: 5px 8px 5px 10px;
+  background: var(--filament) bottom / 100% 1px no-repeat color-mix(in srgb, var(--raised) 66%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.html-surface-hd-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+.html-surface-title {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--fg);
+  min-width: 0;
+}
+.html-surface-id {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  flex: none;
+}
+.html-surface-hd-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.html-surface-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+.html-surface-seg button {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background var(--motion-fast), color var(--motion-fast);
+}
+.html-surface-seg button:hover {
+  color: var(--fg);
+}
+.html-surface-seg button.on {
+  background: var(--hover2);
+  color: var(--fg);
+}
+.html-surface-btn {
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg2);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+.html-surface-btn:hover:not(:disabled) {
+  background: var(--hover2);
+  color: var(--fg);
+  border-color: var(--line2);
+}
+.html-surface-btn.is-primary {
+  background: var(--accent-bg);
+  border-color: var(--accent-line);
+  color: var(--fg);
+}
+.html-surface-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.html-surface-icon-btn {
+  width: 23px;
+  height: 23px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+.html-surface-icon-btn:hover {
+  background: var(--hover2);
+  color: var(--fg);
+}
+.html-surface-viewport {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg);
+}
+.html-surface-viewport.is-stage {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+.html-surface-iframe {
+  width: 100%;
+  border: 0;
+  display: block;
+  background: var(--bg);
+}
+.html-surface-viewport.is-stage .html-surface-iframe {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+.html-surface-src-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: color-mix(in srgb, var(--raised) 40%, var(--bg));
+}
+.html-surface-src-wrap.is-stage {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+.html-surface-src-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  flex: none;
+}
+.html-surface-src {
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--fg2);
+  max-height: 440px;
+  white-space: pre;
+}
+.html-surface-src-wrap.is-stage .html-surface-src {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+.html-surface-hibernated {
+  padding: 14px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  background: color-mix(in srgb, var(--raised) 40%, transparent);
+}
+.html-surface-hibernated-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.html-surface-errors {
+  border-top: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
+  background: var(--warn-bg);
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--warn);
+}
+.html-surface-errors summary {
+  cursor: pointer;
+  list-style: none;
+}
+.html-surface-errors summary::-webkit-details-marker {
+  display: none;
+}
+.html-surface-errors ul {
+  margin: 6px 0 2px;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.html-surface-stage-hd {
+  padding: 0 8px 0 12px;
+}
+.html-surface-stage-ttl {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+  min-width: 0;
+}
+.html-surface-stage-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* Composer Selection Handoff Bar */
+.html-surface-sel-wrap {
+  max-width: 760px;
+  width: 100%;
+  margin: 0 auto 6px;
+}
+.html-surface-sel-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--accent-line);
+  background: color-mix(in srgb, var(--raised) 76%, var(--accent-bg));
+  font-size: 12px;
+  min-width: 0;
+}
+.html-surface-sel-ico {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.html-surface-sel-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg2);
+}
+.html-surface-sel-title {
+  font-weight: 550;
+  color: var(--fg);
+}
+.html-surface-sel-sep {
+  margin: 0 5px;
+  color: var(--faint);
+}
+.html-surface-sel-apply {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-line);
+  flex: none;
+  transition: background var(--motion-fast);
+}
+.html-surface-sel-apply:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.html-surface-sel-apply:disabled {
+  opacity: 0.45;
+}
+.html-surface-sel-dismiss {
+  width: 22px !important;
+  height: 22px !important;
+  flex: none;
+}
+
+/* Standalone Pop-out Surface Window (`#/surface/<taskId>/<surfaceRef>`) */
+.surface-win-shell {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+.surface-win-hd {
+  height: 42px;
+  min-height: 38px;
+  flex: none;
+  padding: 0 12px 0 14px;
+  background: var(--filament) bottom / 100% 1px no-repeat var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+[data-desktop] .surface-win-hd {
+  min-height: var(--chrome-height, 38px);
+  padding-left: calc(var(--chrome-left, 76px) + 12px);
+  padding-right: calc(var(--chrome-right, 0px) + 12px);
+}
+.surface-win-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.surface-win-title {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--fg);
+  min-width: 0;
+}
+.surface-win-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.surface-win-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+@media (max-width: 767px) {
+  .sess > .dock.h8-dock.h8-surface-dock {
+    width: 100vw;
+    max-width: none;
+  }
+  .sess > .dock.h8-dock.h8-surface-dock .html-surface-stage {
+    width: min(480px, 100vw);
+    max-width: 100vw;
+    height: 100%;
+    border-left: 1px solid var(--line2);
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .tryment-stage, .tryment-ring, .tryment-date, .tl, .drill-banner, .composer, .h8-prompt-wrap, .rest-rail, .react-bar, .react-chip, .is-anchor-flash, .voice-rec-dot, .voice-call-dot, .say-voice-play.is-speaking {

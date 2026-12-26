@@ -19,6 +19,7 @@ import {
   humanNotifications,
   parseHumanNotifyEvent,
 } from '../lib/humanNotifications';
+import { stampLiveHtmlSurfaceEvent } from '../lib/htmlSurface';
 import { isSafeMigrationOrigin } from '../lib/v41';
 import {
   applyApprovalEvent,
@@ -580,6 +581,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             if (replaying) {
               liveBuffer.push(msg.event);
             } else {
+              stampLiveHtmlSurfaceEvent(msg.event);
               applyEvents([msg.event]);
             }
           }

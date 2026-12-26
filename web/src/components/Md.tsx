@@ -33,6 +33,12 @@ import {
 } from '../lib/ide';
 import { openInIDE } from '../lib/ideLaunch';
 import {
+  isFenceClosedInSource,
+  parseOrbitHtmlInfo,
+  scanOrbitHtmlFences,
+  type ScannedOrbitHtmlFence,
+} from '../lib/htmlSurface';
+import {
   classifyMdHref,
   findFootnoteTargetInContainer,
   parseMdFileHref,
@@ -44,6 +50,7 @@ import { navigate } from '../lib/router';
 import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { AuthedInlineImage } from './AuthedInlineImage';
 import { FileContextMenu } from './FileContextMenu';
+import { HtmlSurfaceBlock } from './HtmlSurface';
 
 export {
   classifyMdHref,
@@ -363,6 +370,96 @@ function MdCodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
+export interface MdSurfaceContext {
+  taskId: string;
+  rootMessageId: string;
+  eventIds?: readonly string[];
+  isBubble: boolean;
+  streaming: boolean;
+  isLatestTurn?: boolean;
+  isEdited?: boolean;
+  orderSeq?: number;
+  createdAt?: number;
+}
+
+interface MdRenderContextValue {
+  src: string;
+  fences: readonly ScannedOrbitHtmlFence[];
+  surfaceContext?: MdSurfaceContext;
+}
+
+const MdRenderContext = createContext<MdRenderContextValue | null>(null);
+const EMPTY_FENCES: readonly ScannedOrbitHtmlFence[] = [];
+
+interface HastCodeNodeLike {
+  type?: string;
+  tagName?: string;
+  data?: { meta?: unknown };
+  position?: {
+    start?: { line?: number; offset?: number };
+    end?: { line?: number; offset?: number };
+  };
+}
+
+function findHastCodeChild(node: unknown): HastCodeNodeLike | undefined {
+  const children = (node as { children?: unknown[] } | undefined)?.children;
+  if (!Array.isArray(children)) return undefined;
+  return children.find(
+    (c): c is HastCodeNodeLike =>
+      Boolean(c && typeof c === 'object' && (c as HastCodeNodeLike).type === 'element' && (c as HastCodeNodeLike).tagName === 'code'),
+  );
+}
+
+function MdPreBlock({ node, children }: { node?: unknown; children?: ReactNode }) {
+  const renderCtx = useContext(MdRenderContext);
+  const lang = extractCodeLang(children).toLowerCase();
+
+  if (lang === 'orbit-html' && renderCtx?.surfaceContext?.taskId && renderCtx.surfaceContext.rootMessageId) {
+    const codeNode = findHastCodeChild(node);
+    const startLine = codeNode?.position?.start?.line;
+    const matched =
+      startLine !== undefined
+        ? renderCtx.fences.find((f) => f.startLine === startLine)
+        : undefined;
+    const rawCode = matched ? matched.code : extractNodeText(children).replace(/\n$/, '');
+    const meta = matched
+      ? matched.meta
+      : parseOrbitHtmlInfo(typeof codeNode?.data?.meta === 'string' ? codeNode.data.meta : '', startLine ?? 0);
+    const closed = matched
+      ? matched.closed
+      : isFenceClosedInSource(renderCtx.src, codeNode?.position?.start?.offset, codeNode?.position?.end?.offset);
+
+    const order =
+      renderCtx.surfaceContext.orderSeq !== undefined ||
+      renderCtx.surfaceContext.createdAt !== undefined ||
+      matched?.ordinal !== undefined
+        ? {
+            seq: renderCtx.surfaceContext.orderSeq,
+            createdAt: renderCtx.surfaceContext.createdAt,
+            ordinal: matched?.ordinal ?? 0,
+          }
+        : undefined;
+
+    return (
+      <HtmlSurfaceBlock
+        taskId={renderCtx.surfaceContext.taskId}
+        rootMessageId={renderCtx.surfaceContext.rootMessageId}
+        eventIds={renderCtx.surfaceContext.eventIds}
+        meta={meta}
+        code={rawCode}
+        closed={closed}
+        isBubble={renderCtx.surfaceContext.isBubble}
+        streaming={renderCtx.surfaceContext.streaming}
+        isLatestTurn={renderCtx.surfaceContext.isLatestTurn}
+        isEdited={renderCtx.surfaceContext.isEdited}
+        order={order}
+      />
+    );
+  }
+
+  return <MdCodeBlock>{children}</MdCodeBlock>;
+}
+
 const REMARK_PLUGINS = [remarkGfm];
 
 const MD_COMPONENTS: Components = {
@@ -441,8 +538,8 @@ const MD_COMPONENTS: Components = {
     }
     return alt ? <span>{alt}</span> : null;
   },
-  pre({ children }) {
-    return <MdCodeBlock>{children}</MdCodeBlock>;
+  pre({ node, children }) {
+    return <MdPreBlock node={node}>{children}</MdPreBlock>;
   },
   table({ children }) {
     return (
@@ -462,13 +559,25 @@ export const Md = memo(function Md({
   text,
   className,
   resolveLocalImages = false,
+  surfaceContext,
 }: {
   text: string;
   className?: string;
   resolveLocalImages?: boolean;
+  surfaceContext?: MdSurfaceContext;
 }) {
   const src = text ?? '';
-  return (
+  const hasSurfaceCtx = Boolean(surfaceContext?.taskId && surfaceContext.rootMessageId);
+  const fences = useMemo(
+    () => (hasSurfaceCtx && src.includes('orbit-html') ? scanOrbitHtmlFences(src) : EMPTY_FENCES),
+    [hasSurfaceCtx, src],
+  );
+  const renderCtx = useMemo<MdRenderContextValue | null>(
+    () => (hasSurfaceCtx ? { src, fences, surfaceContext } : null),
+    [hasSurfaceCtx, src, fences, surfaceContext],
+  );
+
+  const content = (
     <div className={`md ${className ?? ''}`.trim()}>
       <Markdown
         remarkPlugins={REMARK_PLUGINS}
@@ -479,4 +588,6 @@ export const Md = memo(function Md({
       </Markdown>
     </div>
   );
+
+  return renderCtx ? <MdRenderContext.Provider value={renderCtx}>{content}</MdRenderContext.Provider> : content;
 });

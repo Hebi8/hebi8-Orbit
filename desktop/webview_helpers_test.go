@@ -249,3 +249,108 @@ func TestAllowDesktopPagePermission(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveDesktopSurfaceWindowOptions(t *testing.T) {
+	const gw = "http://127.0.0.1:54321"
+	const hub = "https://orbit.example.ts.net"
+	cases := []struct {
+		name    string
+		req     mygo.WindowOpenRequest
+		gw      string
+		hub     string
+		wantWin bool
+	}{
+		{
+			name:    "same-origin gateway surface route",
+			req:     mygo.WindowOpenRequest{URL: gw + "/#/surface/tsk_1/evt_1%3Apricing-sim", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: true,
+		},
+		{
+			name:    "same-origin gateway with desktop query",
+			req:     mygo.WindowOpenRequest{URL: gw + "/?orbitDesktop=1&desktopHelper=4321#/surface/lunar/event-12%3Abudget-sim", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: true,
+		},
+		{
+			name:    "same-origin hub surface route",
+			req:     mygo.WindowOpenRequest{URL: hub + "/#/surface/tsk_2/evt_2%3Ablk-0", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: true,
+		},
+		{
+			name:    "non-user-initiated denied",
+			req:     mygo.WindowOpenRequest{URL: gw + "/#/surface/tsk_1/evt_1%3Apricing-sim", UserInitiated: false},
+			gw:      gw,
+			hub:     hub,
+			wantWin: false,
+		},
+		{
+			name:    "cross-origin surface denied",
+			req:     mygo.WindowOpenRequest{URL: "https://untrusted.example.com/#/surface/tsk_1/evt_1%3Apricing-sim", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: false,
+		},
+		{
+			name:    "same-origin non-surface hash denied",
+			req:     mygo.WindowOpenRequest{URL: gw + "/#/t/lunar", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: false,
+		},
+		{
+			name:    "non-root path with surface fragment denied",
+			req:     mygo.WindowOpenRequest{URL: gw + "/arm#/surface/tsk_1/evt_1%3Ablk-0", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: false,
+		},
+		{
+			name:    "incomplete surface fragment denied",
+			req:     mygo.WindowOpenRequest{URL: gw + "/#/surface/tsk_1", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: false,
+		},
+		{
+			name:    "empty surface ref segment denied",
+			req:     mygo.WindowOpenRequest{URL: gw + "/#/surface/tsk_1/", UserInitiated: true},
+			gw:      gw,
+			hub:     hub,
+			wantWin: false,
+		},
+		{
+			name:    "empty origins denied",
+			req:     mygo.WindowOpenRequest{URL: gw + "/#/surface/tsk_1/evt_1%3Ablk-0", UserInitiated: true},
+			gw:      "",
+			hub:     "",
+			wantWin: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveDesktopSurfaceWindowOptions(tc.req, tc.gw, tc.hub)
+			if !tc.wantWin {
+				if got != nil {
+					t.Fatalf("resolveDesktopSurfaceWindowOptions(%+v) = %+v, want nil", tc.req, got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("resolveDesktopSurfaceWindowOptions(%+v) = nil, want non-nil WindowOptions", tc.req)
+			}
+			if got.Title != "hebi8/orbit · Surface" ||
+				got.Width != 960 || got.Height != 720 ||
+				got.MinWidth != 420 || got.MinHeight != 320 ||
+				got.TitleBarStyle != mygo.TitleBarHiddenInset ||
+				got.BackgroundColor != "light-dark(#f6f8fb, #10141c)" ||
+				len(got.Page.TrustedOrigins) != 1 || got.Page.TrustedOrigins[0] != "*" {
+				t.Fatalf("unexpected WindowOptions: %+v", got)
+			}
+		})
+	}
+}
