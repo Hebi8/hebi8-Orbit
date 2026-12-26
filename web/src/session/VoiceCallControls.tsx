@@ -63,7 +63,7 @@ export interface VoiceCallButtonProps {
   changedPaths?: readonly string[];
   getInitialReplies?: () => VoiceReplyCandidate[];
   getBaselineSeq?: () => number;
-  onSubmitUtterance: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onSubmitUtterance: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 /**
@@ -128,7 +128,8 @@ export function VoiceCallButton({
         task: latestRef.current.task,
         changedPaths: latestRef.current.changedPaths,
       }),
-      onSubmitUtterance: (text: string) => latestRef.current.onSubmitUtterance(text),
+      onSubmitUtterance: (text: string, callGen: number) =>
+        latestRef.current.onSubmitUtterance(text, callGen),
     });
   }, [ready, effectiveScopeKey, taskId, inDrawer]);
 

@@ -52,7 +52,7 @@ export interface VoiceCallTargetBinding {
   disabled?: boolean;
   isBusy: () => boolean;
   getContextInput?: () => DictationContextInput;
-  onSubmitUtterance: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onSubmitUtterance: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 export interface VoiceReplyCandidate {
@@ -618,14 +618,22 @@ class VoiceCallController {
 
   getSnapshot = (): VoiceCallSnapshot => this.snapshot;
 
+  getCallGen = (): number => this.callGen;
+
+  isCallGenActive(expectedGen?: number): boolean {
+    if (!this.snapshot.active) return false;
+    if (typeof expectedGen === 'number' && this.callGen !== expectedGen) return false;
+    return true;
+  }
+
   /**
    * Arms seamless handoff from a standalone composer (e.g. New Thread) to a destination task
    * before navigation unmounts the source composer, preserving the pre-send event seq watermark
    * so existing tasks (such as Hebi8) never replay historical bus_say bubbles.
    */
-  prepareHandoff(taskId: string, baselineSeq = 0): void {
+  prepareHandoff(taskId: string, baselineSeq = 0, expectedGen?: number): void {
     const nextTaskId = taskId.trim();
-    if (!this.snapshot.active || !nextTaskId) return;
+    if (!this.isCallGenActive(expectedGen) || !nextTaskId) return;
     if (this.snapshot.taskId && this.snapshot.taskId !== nextTaskId) return;
     if (this.handoffTaskId === nextTaskId || this.snapshot.taskId === nextTaskId) return;
 
@@ -1319,7 +1327,7 @@ class VoiceCallController {
 
     this.setSnapshot({ phase: 'thinking' });
     try {
-      const submitRes = await activeTarget.onSubmitUtterance(classified.text);
+      const submitRes = await activeTarget.onSubmitUtterance(classified.text, myGen);
       if (this.callGen !== myGen || !this.snapshot.active) return;
       const nextTaskId =
         typeof submitRes === 'string'
@@ -1330,7 +1338,7 @@ class VoiceCallController {
       const nextBaselineSeq =
         typeof submitRes === 'object' && submitRes ? Math.max(0, submitRes.baselineSeq ?? 0) : 0;
       if (nextTaskId && !activeTarget.taskId) {
-        this.prepareHandoff(nextTaskId, nextBaselineSeq);
+        this.prepareHandoff(nextTaskId, nextBaselineSeq, myGen);
       }
     } catch (err) {
       if (this.callGen !== myGen) return;

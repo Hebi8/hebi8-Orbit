@@ -164,7 +164,7 @@ export interface StandaloneComposerProps {
   voiceScopeKey?: string;
   voiceDraftKey?: string;
   voiceProject?: ProjectView | null;
-  onVoiceSubmit?: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onVoiceSubmit?: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
@@ -686,7 +686,7 @@ interface ComposerViewProps {
   voiceCallBusy?: boolean;
   getInitialVoiceReplies?: () => VoiceReplyCandidate[];
   getVoiceBaselineSeq?: () => number;
-  onVoiceSubmit?: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onVoiceSubmit?: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 /**

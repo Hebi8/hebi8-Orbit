@@ -1417,6 +1417,43 @@ test('VoiceCallController guards stale polish failures, mic async races, and rea
   unregReady();
 });
 
+test('prepareHandoff and isCallGenActive reject stale call generations across hangup and restart', async () => {
+  voiceCallController.setTestHooks({ previewMode: true });
+  let capturedGen = -1;
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:new-thread',
+    taskId: null,
+    isBusy: () => false,
+    onSubmitUtterance: (_text, callGen) => {
+      capturedGen = callGen;
+    },
+  });
+
+  await voiceCallController.start('call:new-thread');
+  const gen1 = voiceCallController.getCallGen();
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(true);
+
+  // Hang up call 1 and start call 2 on the same page.
+  voiceCallController.stop();
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(false);
+
+  await voiceCallController.start('call:new-thread');
+  const gen2 = voiceCallController.getCallGen();
+  expect(gen2).toBeGreaterThan(gen1);
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(false);
+  expect(voiceCallController.isCallGenActive(gen2)).toBe(true);
+
+  // A late callback from call 1 MUST NOT hijack call 2 via prepareHandoff.
+  voiceCallController.prepareHandoff('old-chat', 0, gen1);
+  expect(voiceCallController.getSnapshot().taskId).toBe(null);
+
+  // Active call 2 handoff succeeds cleanly.
+  voiceCallController.prepareHandoff('fresh-chat', 12, gen2);
+  expect(voiceCallController.getSnapshot().taskId).toBe('fresh-chat');
+  expect(capturedGen).toBe(-1);
+  unreg();
+});
+
 test('Composer blocks voice auto-submit when needsVerifyAttemptId requires human site verification', async () => {
   const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
     mode: 'queue',
