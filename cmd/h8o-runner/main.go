@@ -176,7 +176,8 @@ func main() {
 		protocol.AdapterCodex:  strings.TrimSpace(*codexBin),
 	}
 
-	idleSec := 1200
+	const defaultIdleCloseSeconds = 14400
+	idleSec := 0
 	maxLiveWorkers := 0
 	fileConfigs := map[protocol.Adapter]protocol.AdapterConfig{}
 	if mCfg, ok := machinesCfg.Machines[mid]; ok {
@@ -184,7 +185,7 @@ func main() {
 			adp := protocol.Adapter(k)
 			if protocol.IsSessionAdapterImplemented(adp) {
 				fileConfigs[adp] = aCfg
-				if aCfg.IdleCloseSeconds > 0 && (adp == protocol.AdapterAgy || idleSec == 1200) {
+				if aCfg.IdleCloseSeconds > 0 && (adp == protocol.AdapterAgy || idleSec == 0) {
 					idleSec = aCfg.IdleCloseSeconds
 				}
 				if aCfg.MaxLiveWorkers > maxLiveWorkers {
@@ -192,6 +193,9 @@ func main() {
 				}
 			}
 		}
+	}
+	if idleSec <= 0 {
+		idleSec = defaultIdleCloseSeconds
 	}
 
 	if *idleClose >= 0 {

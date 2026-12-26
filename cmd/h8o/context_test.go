@@ -238,4 +238,29 @@ projects:
 	if decHuman.Authority != protocol.AuthorityConfirmedHuman {
 		t.Fatalf("expected direct human CLI to record confirmed_human, got %s", decHuman.Authority)
 	}
+
+	// 5. GoalTrail CLI: human operator can pivot/query goals; runner agent can read goals but gets 403 on mutation.
+	out.Reset()
+	errOut.Reset()
+	if err := runContext(ctx, []string{
+		"goal", taskID, "--hub", ts.URL, "--action", "pivot", "--title", "Pivoted continuity goal", "--json",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("context goal pivot (human): %v (stderr=%s)", err, errOut.String())
+	}
+	var gv protocol.GoalTrailView
+	if err := json.Unmarshal(out.Bytes(), &gv); err != nil || len(gv.GoalTrail) != 2 || gv.ActiveGoalID == "" {
+		t.Fatalf("unexpected GoalTrailView after pivot: %+v err=%v", gv, err)
+	}
+
+	t.Setenv("ORBIT_ATTEMPT_ID", created.Attempt.AttemptID)
+	out.Reset()
+	errOut.Reset()
+	if err := runContext(ctx, []string{"goals", taskID, "--hub", ts.URL}, &out, &errOut); err != nil || !strings.Contains(out.String(), "Pivoted continuity goal") {
+		t.Fatalf("runner read-only context goals failed: err=%v out=%s", err, out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := runContext(ctx, []string{"goal", taskID, "--hub", ts.URL, "--action", "start", "--title", "Agent goal"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for runner agent context goal mutation, got err=%v", err)
+	}
 }

@@ -36,8 +36,8 @@ per-task 状态表 `task_rollover_state` 维护 `generation`、`active_run_id`�
 
 1. **手动 `/rollover [hint]`**：在 Hub `handleFollowupTask` 本地拦截，不作为普通消息发给 Agent；PA/Hebi8 与 `ssh_deploy` 明确拒绝（且前端菜单隐藏 `/rollover`）。
 2. **角色分层、Warm `:seal` 与冷降级（Cold Fallback）**：
-   - **角色分层与自动封存门控**：回合末主动自动封存（`maybeTriggerAutoRollover`）仅对 `tier == "interactive"` 会话（包括经人类追问/审阅批注/切模型原子晋升的原 Worker）生效；`worker` 会话默认信任原厂压缩，不触发无条件自动 `:seal`（显式 `/rollover [hint]` 仍保持可用）。
-   - 仅当存在有效 `providerSessionId` 且 `!degraded_by_native_compact` 时执行隐藏 `rollover_seal`（带 `TemporaryThoughtLevel: "low"` 且 Runner 严格要求复用原 `providerSessionId`，不可恢复时绝不新建空会话冒充 warm seal）；
+   - **角色分层与自动封存门控**：回合末主动自动封存（`maybeTriggerAutoRollover`）对普通会话仅在 `tier == "interactive"`（包括经人类追问/审阅批注/切模型原子晋升的原 Worker）生效；`worker` 会话默认信任原厂压缩，不触发无条件自动 `:seal`（显式 `/rollover [hint]` 仍保持可用）。对 `Hebi8`（`_pa` 主会话），当 `cfg.Enabled` 且回合正常结束、队列排空、无未决审批且非 `/` 斜杠命令时，若上下文用量 `used >= 200,000` 或自上次折叠以来已完成轮数 `>= 24`，自动调用既有确定性 `Hebi8` Fold 完成封段换代；
+   - 仅当存在有效 `providerSessionId` 且 `!degraded_by_native_compact` 时执行隐藏 `rollover_seal`（非 `agy` 适配器携带 `TemporaryThoughtLevel: "low"`；`agy` 适配器保留当前思考档位而不写 `TemporaryThoughtLevel`，避免因 `SetConfigOption("thought_level", "low")` 切换底层 Gemini 模型 ID 导致前缀 KV Cache 归零；全新 `:renew` 会话仍沿用 `TemporaryThoughtLevel: "low"`；Runner 严格要求复用原 `providerSessionId`，不可恢复时绝不新建空会话冒充 warm seal）；
    - Warm `:seal` 在创建 Attempt 的同一事务中读取 `tasks.latest_delivery_id`。复用工作树时仍记录该机器与目录最近验证的 `base_sha`，检出优先采用冻结交付的 `headSha`。未交付的本地提交只在同仓、同 Git 公共目录、同会话或显式续用工作树且 `HEAD` 为基线后代时接受。已有交付继续核对冻结树，内容漂移时保留原目录，另建干净工作树。
    - 按底层运行实例（`peak_usage_session_key`）跟踪峰值用量；同实例内 `acp.usage` 按 outbox 顺序逐条检查陡降（>35% 且 >40K）或收到显式 `/compact` 时标记 `degraded_by_native_compact = true` 并写入 `acp.compact_detected` 观测事件；**用量骤降仅作为观测遥测，绝不自动触发冷封存或重置底层会话**。仅当后续发生显式 `/rollover` 或 Interactive 会话触及回合末硬阈值时，才走单事务原子提交的冷工作视图交接；
    - `:renew` 交接包（`<session_rollover_handoff ... view="working_view_v1">`）与兜底头（`<session_rollover_fallback ... view="working_view_v1">`）均在 `:renew` 启动/派发时刻按实时 SQLite 决策、`/reset` 隔离线与**目标适配器**原生 Hook 去重能力**实时重建**（`<= 3,200` 任务 units + 可选 `h8s` 主体快照，总计 `<= 5,000` units，绝不做裸字符 XML 截断），并将前段 `StateCard` 备注单独隔离在第 5 段；

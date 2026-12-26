@@ -28,6 +28,7 @@ const (
 	WorkingViewSec1FocusCap       = 300
 	WorkingViewSec2BoundariesCap  = 500
 	WorkingViewSec3VerbatimCap    = 700
+	workingViewSec3MaxBorrowUnits = 400
 	WorkingViewSec4WorkingSetCap  = 750
 	WorkingViewSec5OutcomesCap    = 550
 	WorkingViewSec6EntrypointsCap = 400
@@ -183,8 +184,16 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	sec2Body := buildWorkingViewSec2Boundaries(activeBoundaries, sec2Avail, req.TaskID)
 	sec2 := sec2Header + "\n" + sec2Body
 
+	effSec3Cap := WorkingViewSec3VerbatimCap
+	if unusedSec2 := WorkingViewSec2BoundariesCap - EstimateContextUnits(sec2); unusedSec2 > 0 {
+		if unusedSec2 > workingViewSec3MaxBorrowUnits {
+			unusedSec2 = workingViewSec3MaxBorrowUnits
+		}
+		effSec3Cap += unusedSec2
+	}
+
 	const sec3Header = "## 3. Pure Human Verbatim"
-	sec3Avail := WorkingViewSec3VerbatimCap - EstimateContextUnits(sec3Header+"\n") - 2
+	sec3Avail := effSec3Cap - EstimateContextUnits(sec3Header+"\n") - 2
 	sec3Body := PackHumanVerbatimSlot(humanSlices, sec3Avail)
 	sec3 := sec3Header + "\n" + sec3Body
 
@@ -209,7 +218,7 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	sectionCaps := []int{
 		WorkingViewSec1FocusCap,
 		WorkingViewSec2BoundariesCap,
-		WorkingViewSec3VerbatimCap,
+		effSec3Cap,
 		WorkingViewSec4WorkingSetCap,
 		WorkingViewSec5OutcomesCap,
 		WorkingViewSec6EntrypointsCap,
@@ -1056,7 +1065,7 @@ func buildWorkingViewSec5OutcomesAndGaps(
 
 	// 5. Compact retrieval pointers.
 	if snap.Task.ProjectID == protocol.PAProjectID {
-		lines = append(lines, "- Expand details: `h8o hebi8 expand <nodeId>`, `h8o context decisions "+snap.Task.TaskID+"`, or `h8c`.")
+		lines = append(lines, fmt.Sprintf("- Expand details: `h8o hebi8 expand <nodeId>`, `h8o context decisions %s`, `h8o context inputs %s`, or `h8c`.", snap.Task.TaskID, snap.Task.TaskID))
 	} else {
 		lines = append(lines, fmt.Sprintf("- Retrieve evidence: `h8o context decisions %s` / `h8o context inputs %s`.", snap.Task.TaskID, snap.Task.TaskID))
 	}

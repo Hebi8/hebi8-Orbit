@@ -152,13 +152,17 @@ func (s *Store) BeginRolloverSeal(ctx context.Context, p BeginRolloverSealParams
 				baseSHA = lookupWorktreeBaseSHATx(ctx, tx, p.TaskID, p.MachineID, wt)
 			}
 			tp := map[string]any{
-				"prompt":                p.SealPrompt,
-				"rolloverRunId":         p.RunID,
-				"rolloverTrigger":       string(p.Trigger),
-				"rolloverTargetGen":     p.TargetGeneration,
-				"rolloverTargetNodeId":  p.TargetNodeID,
-				"rolloverUserHint":      p.UserHint,
-				"temporaryThoughtLevel": "low",
+				"prompt":               p.SealPrompt,
+				"rolloverRunId":        p.RunID,
+				"rolloverTrigger":      string(p.Trigger),
+				"rolloverTargetGen":    p.TargetGeneration,
+				"rolloverTargetNodeId": p.TargetNodeID,
+				"rolloverUserHint":     p.UserHint,
+			}
+			// Preserve agy's active thought_level during warm :seal: changing thought_level
+			// switches the underlying Gemini model ID and invalidates the prefix KV cache.
+			if p.Adapter != protocol.AdapterAgy {
+				tp["temporaryThoughtLevel"] = "low"
 			}
 			if expSID := strings.TrimSpace(p.ExpectedProviderSessionID); expSID != "" {
 				tp["rolloverExpectedProviderSessionId"] = expSID

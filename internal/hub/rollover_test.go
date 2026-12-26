@@ -330,9 +330,10 @@ func TestHubManualRolloverWarmSealLazyRenewAndPAExclusion(t *testing.T) {
 		t.Fatalf("expected sealing status from manual /rollover, got %+v", roResp)
 	}
 
-	// Runner receives hidden warm rollover_seal on prov_gen1 with TemporaryThoughtLevel="low"
+	// Runner receives hidden warm rollover_seal on prov_gen1 WITHOUT TemporaryThoughtLevel on agy
+	// so changing thought_level never invalidates agy's underlying prefix KV cache.
 	dfSeal := waitDispatch(t, frames.dispatches)
-	if dfSeal.TriggerKind != protocol.TriggerRolloverSeal || dfSeal.TemporaryThoughtLevel != "low" || dfSeal.ForceNewProviderSession {
+	if dfSeal.TriggerKind != protocol.TriggerRolloverSeal || dfSeal.TemporaryThoughtLevel != "" || dfSeal.ForceNewProviderSession {
 		t.Fatalf("unexpected warm seal dispatch frame: trigger=%q tempThought=%q forceNew=%v", dfSeal.TriggerKind, dfSeal.TemporaryThoughtLevel, dfSeal.ForceNewProviderSession)
 	}
 	if dfSeal.ProviderSessionID != "prov_gen1" {

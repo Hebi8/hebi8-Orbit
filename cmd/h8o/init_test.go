@@ -443,3 +443,25 @@ func TestRunPA_QueuedFollowupTracksExactDispatchedAttemptAndHandlesDelete(t *tes
 		t.Fatalf("expected explicit error for deleted queued PA input, got err=%v", err)
 	}
 }
+
+func TestDetectLocalAdaptersDefaultIdleCloseSeconds(t *testing.T) {
+	binDir := t.TempDir()
+	for _, bin := range []string{"agy", "claude-agent-acp", "codex-acp"} {
+		p := filepath.Join(binDir, bin)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", bin, err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+
+	adapters := detectLocalAdapters()
+	for _, name := range []string{"agy", "claude", "codex"} {
+		cfg, ok := adapters[name]
+		if !ok {
+			t.Fatalf("expected adapter %q to be detected", name)
+		}
+		if cfg.IdleCloseSeconds != 14400 {
+			t.Fatalf("adapter %q IdleCloseSeconds=%d, want 14400", name, cfg.IdleCloseSeconds)
+		}
+	}
+}

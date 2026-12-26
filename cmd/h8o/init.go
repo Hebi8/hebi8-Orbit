@@ -629,21 +629,21 @@ func detectLocalAdapters() map[string]protocol.AdapterConfig {
 			Bin:              p,
 			DefaultArgs:      []string{"acp", "--stdio", "--process-per-session"},
 			MaxLiveWorkers:   6,
-			IdleCloseSeconds: 900,
+			IdleCloseSeconds: 14400,
 		}
 	}
 	if p, err := exec.LookPath("claude-agent-acp"); err == nil {
 		out["claude"] = protocol.AdapterConfig{
 			Bin:              p,
 			MaxLiveWorkers:   4,
-			IdleCloseSeconds: 900,
+			IdleCloseSeconds: 14400,
 		}
 	}
 	if p, err := exec.LookPath("codex-acp"); err == nil {
 		out["codex"] = protocol.AdapterConfig{
 			Bin:              p,
 			MaxLiveWorkers:   4,
-			IdleCloseSeconds: 900,
+			IdleCloseSeconds: 14400,
 		}
 	}
 	return out

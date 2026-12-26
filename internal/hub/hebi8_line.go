@@ -933,26 +933,32 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ctx := r.Context()
+	resp, statusCode, errCode, err := s.performHebi8Fold(r.Context(), req)
+	if err != nil {
+		writeAPIError(w, statusCode, errCode, err.Error())
+		return
+	}
+	writeJSON(w, statusCode, resp)
+}
+
+func (s *Server) performHebi8Fold(ctx context.Context, req protocol.Hebi8FoldRequest) (protocol.Hebi8FoldResponse, int, string, error) {
+	var resp protocol.Hebi8FoldResponse
 
 	s.hebi8Mu.Lock()
 	defer s.hebi8Mu.Unlock()
 
 	task, err := s.ensureHebi8MainTask(ctx)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_MAIN", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_MAIN", err
 	}
 	if task.ActiveAttemptID != "" {
-		writeAPIError(w, http.StatusConflict, "ERR_HEBI8_BUSY", "当前对话正在回复中，请等待本轮完成后再折叠换代")
-		return
+		return resp, http.StatusConflict, "ERR_HEBI8_BUSY", errors.New("当前对话正在回复中，请等待本轮完成后再折叠换代")
 	}
 
 	dbState, err := s.store.GetHebi8RolloverState(ctx)
 	if err != nil {
 		// Never run CleanupOrphans or mutate disk when rollover state cannot be decoded/loaded!
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_STATE", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_STATE", err
 	}
 
 	line := s.hebi8Line()
@@ -961,8 +967,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	if dbState.Generation > 0 && len(dbState.CommittedNodeIDs) == 0 {
 		legacyCommittedIDs, err = s.resolveLegacyCommittedNodeIDs(ctx, task.TaskID, dbState, line)
 		if err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err.Error())
-			return
+			return resp, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err
 		}
 		dbState.CommittedNodeIDs = legacyCommittedIDs
 	}
@@ -971,8 +976,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	line.CleanupOrphans(dbState)
 	existingNodes, _, err := line.LoadCommitted(dbState)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err
 	}
 	maxSeq := 0
 	for _, n := range existingNodes {
@@ -986,12 +990,10 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	// Step 1: Collect completed attempts since last fold
 	turns, err := s.collectTaskRawTurns(ctx, task.TaskID, lastEndNo+1, 0)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_READ_TURNS", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_READ_TURNS", err
 	}
 	if len(turns) == 0 {
-		writeAPIError(w, http.StatusBadRequest, "ERR_NOTHING_TO_FOLD", "自上次折叠以来暂无可折叠的已完成对话轮次")
-		return
+		return resp, http.StatusBadRequest, "ERR_NOTHING_TO_FOLD", errors.New("自上次折叠以来暂无可折叠的已完成对话轮次")
 	}
 
 	tl, _ := s.store.GetTaskTimeline(ctx, task.TaskID, 0, false)
@@ -1026,8 +1028,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	segTitle, segTags, segSummaryMD, quality := synthesizeSegmentSummary(turns, req.Title, req.Summary, req.Tags, segAdapter)
 	segID, err := line.NextID(protocol.Hebi8NodeSegment)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_ID", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_ID", err
 	}
 
 	// Track all files written in this fold call so any DB commit failure cleans them up cleanly.
@@ -1068,8 +1069,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 		CreatedAtMs:       now.UnixMilli(),
 	}
 	if err := line.WriteImmutableNode(segNode, segSummaryMD); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_WRITE_SEGMENT", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_WRITE_SEGMENT", err
 	}
 	writtenIDs = append(writtenIDs, segNode.ID)
 
@@ -1080,8 +1080,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		line.RemoveUncommittedNodes(writtenIDs)
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_FOLD_TREE", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_FOLD_TREE", err
 	}
 
 	evPayload := map[string]any{
@@ -1120,19 +1119,15 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		line.RemoveUncommittedNodes(writtenIDs)
 		if errors.Is(err, store.ErrTaskActive) {
-			writeAPIError(w, http.StatusConflict, "ERR_HEBI8_BUSY", "当前对话正在回复中，请等待本轮完成后再折叠换代")
-			return
+			return resp, http.StatusConflict, "ERR_HEBI8_BUSY", errors.New("当前对话正在回复中，请等待本轮完成后再折叠换代")
 		}
 		if errors.Is(err, store.ErrTaskArchived) {
-			writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", "该会话已归档，无法折叠换代")
-			return
+			return resp, http.StatusConflict, "ERR_TASK_ARCHIVED", errors.New("该会话已归档，无法折叠换代")
 		}
 		if errors.Is(err, store.ErrConflict) {
-			writeAPIError(w, http.StatusConflict, "ERR_CONFLICT", err.Error())
-			return
+			return resp, http.StatusConflict, "ERR_CONFLICT", err
 		}
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_COMMIT", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_COMMIT", err
 	}
 
 	// Broadcast committed timeline divider and close old live ACP sessions on connected runners.
@@ -1149,8 +1144,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 
 	allNodes, pins, err := line.LoadCommitted(commitRes.State)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_RELOAD", err.Error())
-		return
+		return resp, http.StatusInternalServerError, "ERR_HEBI8_LINE_RELOAD", err
 	}
 
 	// Attach summary on returned segment/fold objects for immediate UI convenience
@@ -1162,7 +1156,7 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusCreated, protocol.Hebi8FoldResponse{
+	resp = protocol.Hebi8FoldResponse{
 		TaskID:                    task.TaskID,
 		Segment:                   segResp,
 		Fold:                      primaryFold,
@@ -1172,7 +1166,8 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 		LineSummary:               summarizeLineState(allNodes, pins, 0, 0),
 		PendingTurnsSinceLastFold: 0,
 		PendingCharsSinceLastFold: 0,
-	})
+	}
+	return resp, http.StatusCreated, "", nil
 }
 
 func (s *Server) handleHebi8Expand(w http.ResponseWriter, r *http.Request) {

@@ -21,6 +21,8 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		fmt.Fprintln(stdout, `Usage:
   h8o context decisions <taskId> [--json]
   h8o context decide <taskId> --rule <id> --change <set_focus|preserve|restrict|replace|release> [options]
+  h8o context goals <taskId> [--json]
+  h8o context goal <taskId> --action <start|pivot|park|resume|finish> [--title "..."] [--goal-id <id>] [--input <inputId>] [--json]
   h8o context inputs <taskId> [--limit 20] [--json]
   h8o context view <taskId> [--adapter <agy|claude|codex>] [--json]`)
 		return nil
@@ -30,12 +32,16 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return runContextDecisions(ctx, args[1:], stdout, stderr)
 	case "decide", "record", "add":
 		return runContextDecide(ctx, args[1:], stdout, stderr)
+	case "goals":
+		return runContextGoals(ctx, args[1:], stdout, stderr)
+	case "goal":
+		return runContextGoal(ctx, args[1:], stdout, stderr)
 	case "inputs":
 		return runContextInputs(ctx, args[1:], stdout, stderr)
 	case "view", "working-view":
 		return runContextWorkingView(ctx, args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown context subcommand %q (expected decisions, decide, inputs, view)", args[0])
+		return fmt.Errorf("unknown context subcommand %q (expected decisions, decide, goals, goal, inputs, view)", args[0])
 	}
 }
 
@@ -237,6 +243,107 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 	}
 	fmt.Fprintf(stdout, "Recorded decision %s (rule=%s change=%s authority=%s seq=%d)\n",
 		dec.ID, dec.RuleID, dec.Change, dec.Authority, dec.RecordedSeq)
+	return nil
+}
+
+func runContextGoals(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("context goals", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o context goals <taskId> [--json]")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/context/goals", nil)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	return printContextGoalsText(stdout, taskID, raw)
+}
+
+func runContextGoal(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("context goal", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		actionFlag = fs.String("action", "", "goal action: start|pivot|park|resume|finish")
+		titleFlag  = fs.String("title", "", "goal title (required for start and pivot)")
+		goalIDFlag = fs.String("goal-id", "", "optional target goalId (for park, resume, or finish)")
+		inputFlag  = fs.String("input", "", "optional source inputId")
+		hubURLFlag = fs.String("hub", "", "h8o-hub base URL")
+		tokenFlag  = fs.String("token", "", "optional auth token")
+		configDir  = fs.String("config-dir", "", "orbit config directory")
+		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
+		jsonOut    = fs.Bool("json", false, "output JSON")
+	)
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: h8o context goal <taskId> --action <start|pivot|park|resume|finish> [--title \"...\"] [--goal-id <id>] [--input <inputId>] [--json]")
+	}
+	taskID := strings.TrimSpace(fs.Arg(0))
+	action := protocol.GoalAction(strings.TrimSpace(*actionFlag))
+	if !action.IsValid() {
+		return fmt.Errorf("invalid --action %q (expected start, pivot, park, resume, or finish)", *actionFlag)
+	}
+	req := protocol.UpdateTaskGoalRequest{
+		Action:  action,
+		GoalID:  strings.TrimSpace(*goalIDFlag),
+		Title:   strings.TrimSpace(*titleFlag),
+		InputID: strings.TrimSpace(*inputFlag),
+	}
+	c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(taskID)+"/context/goals", req)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeRawJSON(stdout, raw)
+	}
+	return printContextGoalsText(stdout, taskID, raw)
+}
+
+func printContextGoalsText(stdout io.Writer, taskID string, raw []byte) error {
+	var view protocol.GoalTrailView
+	if err := json.Unmarshal(raw, &view); err != nil {
+		return err
+	}
+	activeLabel := view.ActiveGoalID
+	if activeLabel == "" {
+		activeLabel = "(none)"
+	}
+	fmt.Fprintf(stdout, "Task %s | active_goal=%s | goals=%d\n", taskID, activeLabel, len(view.GoalTrail))
+	if len(view.GoalTrail) == 0 {
+		fmt.Fprintln(stdout, "  (none)")
+		return nil
+	}
+	for _, g := range view.GoalTrail {
+		marker := " "
+		if g.ID == view.ActiveGoalID && g.State == protocol.GoalStateActive {
+			marker = "*"
+		}
+		fmt.Fprintf(stdout, "  %s [%s] (%s) %s", marker, g.ID, g.State, g.Title)
+		if g.PreviousGoalID != "" {
+			fmt.Fprintf(stdout, " [prev=%s]", g.PreviousGoalID)
+		}
+		if g.InputID != "" {
+			fmt.Fprintf(stdout, " [input=%s]", g.InputID)
+		}
+		fmt.Fprintln(stdout)
+	}
 	return nil
 }
 

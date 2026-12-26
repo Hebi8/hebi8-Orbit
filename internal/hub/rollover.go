@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	rolloverOpeningMaxRunes        = 22500
-	rolloverFallbackHeaderMaxRunes = 4000
-	rolloverTailMaxTurns           = 3
+	rolloverOpeningMaxRunes          = 22500
+	rolloverFallbackHeaderMaxRunes   = 4000
+	rolloverTailMaxTurns             = 3
+	hebi8AutoFoldUsedTokensThreshold = 200000
+	hebi8AutoFoldPendingTurnsLimit   = 24
 )
 
 var rolloverCommandRegexp = regexp.MustCompile(`(?is)^/rollover(?:\s+([\s\S]*))?$`)
@@ -1647,14 +1649,21 @@ func extractInt64FromPayload(m map[string]any, key string) int64 {
 }
 
 // maybeTriggerAutoRollover evaluates Lody Phase 2 + 4bc981408 proactive end-of-turn auto-rollover
-// under strict idleness and safety gates.
+// under strict idleness and safety gates, and also runs idle auto-fold for the Hebi8 (_pa) session.
 func (s *Server) maybeTriggerAutoRollover(ctx context.Context, taskID, finishedAttemptID string) {
 	cfg, err := s.store.GetRolloverConfig(ctx)
 	if err != nil || !cfg.Enabled {
 		return
 	}
 	task, err := s.store.GetTask(ctx, taskID)
-	if err != nil || !isRolloverEligibleTask(task) {
+	if err != nil {
+		return
+	}
+	if task.ProjectID == protocol.PAProjectID {
+		s.maybeTriggerHebi8AutoFold(ctx, task, finishedAttemptID)
+		return
+	}
+	if !isRolloverEligibleTask(task) {
 		return
 	}
 	// Context Continuity Tiering:
@@ -1805,6 +1814,57 @@ func (s *Server) maybeTriggerAutoRollover(ctx context.Context, taskID, finishedA
 	})
 	if cErr == nil && len(coldEvs) > 0 {
 		s.broker.Broadcast(coldEvs...)
+	}
+}
+
+// maybeTriggerHebi8AutoFold triggers deterministic Hebi8 Fold-Rollover once the _pa main session
+// finishes a non-slash turn idle and reaches either >= 200K context tokens or >= 24 pending turns.
+func (s *Server) maybeTriggerHebi8AutoFold(ctx context.Context, task protocol.TaskSummary, finishedAttemptID string) {
+	if task.ArchivedAt != nil || task.ActiveAttemptID != "" || task.QueuedInputCount > 0 {
+		return
+	}
+	if mainTaskID, err := s.store.GetHebi8MainTaskID(ctx); err != nil || (mainTaskID != "" && mainTaskID != task.TaskID) {
+		return
+	}
+	att, err := s.store.GetAttemptRecord(ctx, finishedAttemptID)
+	if err != nil || att.TriggerKind.IsInternalRollover() {
+		return
+	}
+	if !protocol.SessionAdapter(att.Adapter).IsValid() {
+		return
+	}
+	if strings.HasPrefix(strings.TrimSpace(att.PromptText), "/") {
+		return
+	}
+	if openAp, err := s.store.CountTaskOpenApprovals(ctx, task.TaskID); err != nil || openAp > 0 {
+		return
+	}
+
+	shouldFold := false
+	if cu, cuErr := s.store.GetTaskLatestRolloverUsage(ctx, task.TaskID); cuErr == nil && cu != nil && cu.Used >= hebi8AutoFoldUsedTokensThreshold {
+		shouldFold = true
+	}
+	if !shouldFold {
+		dbState, stErr := s.store.GetHebi8RolloverState(ctx)
+		if stErr != nil {
+			return
+		}
+		rows, rErr := s.store.ListTaskAttemptsFullPrompts(ctx, task.TaskID, dbState.LastFoldedAttemptNo+1, 0)
+		if rErr != nil {
+			return
+		}
+		pendingTurns := 0
+		for _, row := range rows {
+			if isTerminalAttemptStateHub(row.State) {
+				pendingTurns++
+			}
+		}
+		if pendingTurns < hebi8AutoFoldPendingTurnsLimit {
+			return
+		}
+	}
+	if _, statusCode, errCode, foldErr := s.performHebi8Fold(ctx, protocol.Hebi8FoldRequest{}); foldErr != nil {
+		log.Printf("hub hebi8: auto-fold task=%s skipped/failed (status=%d code=%s): %v", task.TaskID, statusCode, errCode, foldErr)
 	}
 }
 

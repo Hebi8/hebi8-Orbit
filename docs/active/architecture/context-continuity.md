@@ -95,9 +95,9 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 |---|---:|---|
 | 1. `Current Focus & Immediate Why` | `<= 300` | 慢衰减：最新 `confirmed_human` 的 `set_focus` 或清洗后的任务目标/用户提示 |
 | 2. `Confirmed Active Boundaries & Overrides` | `<= 500` | 慢衰减：仅投影 Hub 确认的 `ResolveContextDecisions` 净生效规则（最新优先装包、内联展示短版已校验人类原话 `— [inputId]: "..."` 与 `[replaces=<ids>]` 溯源，超限时显式提示 `+N omitted active decisions`；绝不混入模型自撰的 `StateCard.LockedInvariants`） |
-| 3. `Pure Human Verbatim` | `<= 700` | 中速衰减：仅从 `task_context_inputs` 读取已派发的 `trusted=true` 人类分片（严格排除未消费队列项）；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单条优先保留结尾限定/纠偏完整句并附显式 `[...bytes X..Y omitted from <inputId>...]` 省略标记 |
+| 3. `Pure Human Verbatim` | `<= 700`（空闲借用最高 `1,100`） | 中速衰减：仅从 `task_context_inputs` 读取已派发的 `trusted=true` 人类分片（严格排除未消费队列项）；基线配额 `700` units，当第 2 节实际占用 `< 500` units 时可动态借用第 2 节未用完的配额（最多借 `+400` units，上限 `1,100` units，整体仍严守任务小计 `<= 3,200` units）；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单条优先保留结尾限定/纠偏完整句并附显式 `[...bytes X..Y omitted from <inputId>...]` 省略标记 |
 | 4. `Live Working Set` | `<= 750` | 快衰减（旧工具输出归零）：只读重算 SQLite 实时状态（子任务、Review Gate、Wakeup Edge、WakeGate、待审批、Worktree）、优先探测任务实际隔离 Worktree 目录的 50ms 只读 `git --no-optional-locks status`、以及**严格只读 Bus Peek**（`HookCheck(peek=true)` / `PeekUnreadMessages` / `PullNews(Peek=true)`，**零游标推进**） |
-| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | 中速衰减：近期 Delivery 与助手结论、标明 `[Prior segment summary (unverified note)]` 的前段 `StateCard` 备注、Hebi8 紧凑节点索引、`[UNVERIFIED GAP]` 未确认候选缺口、以及 `h8o hebi8 expand` / `h8o context decisions` / `h8c` 寻址指针 |
+| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | 中速衰减：近期 Delivery 与助手结论、标明 `[Prior segment summary (unverified note)]` 的前段 `StateCard` 备注、Hebi8 紧凑节点索引、`[UNVERIFIED GAP]` 未确认候选缺口、以及 `h8o hebi8 expand` / `h8o context decisions` / `h8o context inputs` / `h8c` 寻址指针 |
 | 6. `Entrypoints & Conditions` | `<= 400` | 按角色过滤的高风险边界与入口提示（预算吃紧时最先收缩） |
 | **任务视图小计** | **`<= 3,200`** | 硬上限（按 Sec6→Sec4→Sec5→Sec2→Sec1→Sec3 顺序兜底裁剪，最后保护人类原话） |
 | **可选 `h8s` 主体快照** | **`<= 1,800`**（Interactive/Hebi8）<br>**`<= 550`**（Worker） | 仅在目标适配器未配置原生 SessionStart `h8s` Hook 且原 Prompt 不含 `<spine_context` 时注入；本地热快照优先，CLI 兜底严格 `< 15ms` fail-open；XML 裁剪保证闭合 `</spine_context>` 标签完整 |
@@ -134,4 +134,4 @@ Role-specific perspective guidance is appended alongside `Delegated Child Contex
 - `POST /api/runner/delegate/context-decision`：运行中 Agent 通过 Runner 鉴权提交决策提案（`ExplicitHumanAction = false`，无已校验人类原话引用时强制 `candidate_unverified`）。
 - `GET/POST /api/tasks/{taskId}/context/goals`：顶层会话多目标链（`GoalTrailView`）只读查询与人类显式流转（`start` / `park` / `resume` / `finish` / `pivot`），底层持久化为 `context.goal` 事件按 `seq` 回放；同一事务至多 1 个 `active` 目标（无则省略 `activeGoalId`），无显式目标事件时回退为创建会话时的初始任务目标。`AssembleWorkingView` 仅将当前 `active` 目标注入 Section 1（严格受既有 `300` units 上限与 `<= 5,000` units 总预算约束），折叠换代不会自动把活跃目标标为完成。
 - `POST /api/tasks/{taskId}/reactions`：对话消息与 `busReply` 气泡双向轻量表态（`👍` / `👀` / `❌`），按 `actionId` 幂等去重，向当前会话 `busd` 邮箱投递 `no_wake: true` 结构化反馈并写入 `bus.reaction` 时间线事件（零追问、零自动审批、零决策确认）；Agent 通过 `bus_say(to="user", reply_to=<feedback_msg_id>)` 回复单个表态 emoji 时由 Hub 反向关联回原 `targetId`。
-- CLI 命令：`h8o context [decisions|decide|inputs|view] <taskId> ...`、`h8o hebi8 decisions`。
+- CLI 命令：`h8o context [decisions|decide|goals|goal|inputs|view] <taskId> ...`、`h8o hebi8 decisions`。

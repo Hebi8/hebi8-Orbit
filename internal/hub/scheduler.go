@@ -596,9 +596,10 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 	case projectID == protocol.PAProjectID:
 		base += "\n\nHebi8 Cross-Directory Conversation Contract (Say-Only):\n" +
 			"- Hebi8 operates across directories and project sessions directly rather than spawning attached child sessions.\n" +
-			"- Always communicate with the user via `bus_say(to=\"user\", body=...)`. Mark the concluding message with `end=true` and do not repeat the conclusion as ordinary final prose (if `bus_say` is unavailable, answer in your final response).\n" +
-			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls) and emit no user-facing prose.\n" +
-			"- Keep Hebi8 conversational and concise. For deep analysis, long-form reports, or multi-step code edits, direct or dispatch the work to an independent project session and reference sessions with Markdown links (`[Title](#/t/<taskId>)`)."
+			"- Always communicate with the user via `bus_say(to=\"user\", body=...)`. Mark the concluding message with `end=true`, do not repeat the conclusion as ordinary final prose, and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user) to avoid empty-output API errors (if `bus_say` is unavailable, answer in your final response).\n" +
+			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls), emit no user-facing prose, and end the turn with a single minimal status token (e.g. `Done.`) rather than empty output.\n" +
+			"- Keep Hebi8 conversational and concise. For deep analysis, long-form reports, or multi-step code edits, dispatch an independent top-level project session via `h8o tasks new --project <projectId> --goal \"...\"` and reference sessions with Markdown links (`[Title](#/t/<taskId>)`).\n" +
+			"- When the user establishes a hard constraint or focus shift worth persisting across folds, record it via `h8o context decide <taskId> --rule <id> --change <preserve|restrict|set_focus|replace> --summary \"...\" --why \"...\"`."
 	case strings.TrimSpace(parentTaskID) != "":
 		roleNote := ""
 		if r := strings.TrimSpace(delegatedRole); r != "" {
@@ -632,13 +633,13 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 			base += "\n\nTurn Presence & Response Contract (Human Present):\n" +
 				"- The user is actively present in this turn. Sync frequently with brief, natural `bus_say(to=\"user\", body=...)` messages at key checkpoints (confirming understanding/plan, surfacing unexpected forks, responding to mid-turn interjections, and wrapping up).\n" +
 				"- Deliver a formal Response on demand only:\n" +
-				"  - If your `bus_say` messages already communicate the conclusion clearly, finish with `bus_say(to=\"user\", body=..., end=true)` and do not repeat a redundant final Response.\n" +
+				"  - If your `bus_say` messages already communicate the conclusion clearly, finish with `bus_say(to=\"user\", body=..., end=true)` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user) instead of repeating a redundant final Response or emitting empty output.\n" +
 				"  - Output a formal final Response only when structured long-form content (such as a comparison table, root-cause analysis, or full checklist) genuinely adds reviewability beyond short Say updates. In that case, precede it with a short `bus_say` lead-in (without `end=true`) and keep the two complementary without duplication."
 		case protocol.TurnPresenceSubscribedWakeup:
 			base += "\n\nTurn Presence & Response Contract (Subscribed Wakeup):\n" +
 				"- The user has subscribed to this session, but no human is actively present in this background wakeup.\n" +
-				"- For routine checks or renewing timers with nothing the user needs to know, stay completely silent: zero `bus_say(to=\"user\", ...)` calls and no user-facing prose.\n" +
-				"- When you have actionable progress, results, anomalies, or choices for the user, communicate naturally via `bus_say(to=\"user\", body=..., end=true)`.\n" +
+				"- For routine checks or renewing timers with nothing the user needs to know, stay completely silent (zero `bus_say(to=\"user\", ...)` calls and no user-facing prose) and end the model turn with a single minimal status token (e.g. `Done.`) rather than empty output.\n" +
+				"- When you have actionable progress, results, anomalies, or choices for the user, communicate naturally via `bus_say(to=\"user\", body=..., end=true)` and close the turn with a minimal status token like `Done.` (folded silently by Orbit without notifying the user).\n" +
 				"- Append a formal final Response after a non-end `bus_say` lead-in only when structured long-form content (such as a comparison table or checklist) genuinely adds clarity."
 		default:
 			base += "\n\nTurn Presence & Response Contract (Unattended):\n" +
@@ -651,7 +652,10 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 	} else {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
 	}
-	base += "\nRead user corrections first with `bus_read` when notified, at natural checkpoints during long work, and before concluding. Adapt this turn without cancelling it. Drain remaining unread pages as needed."
+	base += "\nCall `bus_read` only when notified of unread messages or at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed); do not blindly poll `bus_read` on short turns or right before finishing."
+	if strings.TrimSpace(parentTaskID) == "" && projectID != protocol.PAProjectID {
+		base += "\nWhen the user establishes a hard constraint, propose/record it via `h8o context decide <taskId> --rule <id> --change <preserve|restrict|set_focus|replace> --summary \"...\" --why \"...\"`; inspect goals with `h8o context goals <taskId>` (mutating goals via `h8o context goal <taskId> --action <start|pivot|park|resume|finish> ...` is human-only—suggest the command to the user when goals pivot)."
+	}
 
 	if custom := strings.TrimSpace(projectSystemPrompt); custom != "" {
 		base += "\n\nProject Instructions:\n" + custom
@@ -706,13 +710,13 @@ func (s *Server) buildAttemptDispatchFrame(
 func buildTurnPresenceDirectiveForMode(mode string) string {
 	switch mode {
 	case protocol.TurnPresenceHebi8Human:
-		return `<turn_presence mode="hebi8_human">Respond via bus_say(to="user", body=...) and mark the conclusion with end=true without repeating ordinary final prose.</turn_presence>`
+		return `<turn_presence mode="hebi8_human">Respond via bus_say(to="user", body=...) with end=true; close with a brief token like Done. (folded silently) instead of prose or empty output.</turn_presence>`
 	case protocol.TurnPresenceHebi8Patrol:
-		return `<turn_presence mode="hebi8_patrol">Background wakeup with no human present. Stay silent (zero bus_say(to="user") calls and no user-facing prose) unless there is actionable progress the user needs to know; if speaking, use bus_say(to="user", ..., end=true).</turn_presence>`
+		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else use bus_say(to="user", ..., end=true).</turn_presence>`
 	case protocol.TurnPresenceHumanPresent:
-		return `<turn_presence mode="human_present">The user is actively present in this turn. Sync at key checkpoints with brief, natural bus_say(to="user", body=...) updates. Close with bus_say(to="user", ..., end=true) and no redundant Response if Say is complete; emit a formal final Response after a non-end Say lead-in only when structured long-form content adds clarity.</turn_presence>`
+		return `<turn_presence mode="human_present">Human is active. Sync via bus_say(to="user", body=...). Close with bus_say(..., end=true) and a brief token like Done. (folded silently) instead of redundant prose or empty output; add a formal Response after a non-end Say only when long-form structure helps.</turn_presence>`
 	case protocol.TurnPresenceSubscribedWakeup:
-		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human active yet). Stay silent (zero bus_say(to="user") and no user-facing prose) on routine checks with nothing actionable. Report updates, results, or choices via bus_say(to="user", ..., end=true).</turn_presence>`
+		return `<turn_presence mode="subscribed_wakeup">Subscribed wakeup (no human). On routine checks with nothing actionable, stay silent (zero bus_say, no prose) and end with Done. Report actionable updates via bus_say(to="user", ..., end=true).</turn_presence>`
 	case protocol.TurnPresenceUnattended:
 		return `<turn_presence mode="unattended">No human initiated this turn. Avoid chatty bus_say(to="user") progress chatter and deliver one complete standard Response at turn end; if a human joins mid-turn via bus_read or injected input, immediately switch to interactive bus_say(to="user") updates.</turn_presence>`
 	default:
