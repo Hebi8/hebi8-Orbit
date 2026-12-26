@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 import { act, createElement, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { Composer } from '../src/session/Composer';
 import {
   VoiceInputButton,
   insertTranscriptAtSelection,
@@ -1163,4 +1165,326 @@ test('SettingsGeneralSection saves TTS endpoint, model, voice, and spoken langua
     ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16',
     ttsVoice: 'assistant-ja',
   });
+});
+
+test('VoiceCallController guards stale polish failures, mic async races, and ready-only handoff with baselineSeq preservation', async () => {
+  const makeTone = (amp, ms) => {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+    return buf;
+  };
+  const quiet = makeTone(0.0005, 80);
+  const voice = makeTone(0.25, 80);
+
+  // 1. Stale polish failure after hangup MUST NOT submit utterance or enter phase='thinking'.
+  let rejectPolish;
+  const submitted = [];
+  store.setState({
+    voiceSettings: {
+      provider: 'external',
+      endpointUrl: 'http://127.0.0.1:8765',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: true,
+      polishEndpointUrl: 'http://127.0.0.1:8765',
+      ttsEnabled: false,
+    },
+  });
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
+    createAudioContext: () => ({
+      sampleRate: 16000,
+      state: 'running',
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+      close: vi.fn(),
+    }),
+    transcribeAudio: async () => ({ text: '请帮我检查最新提交记录' }),
+    polishAudioText: () =>
+      new Promise((_res, rej) => {
+        rejectPolish = rej;
+      }),
+  });
+
+  const unreg1 = voiceCallController.registerTarget({
+    scopeKey: 'call:stale-polish',
+    taskId: 't_old',
+    isBusy: () => true,
+    onSubmitUtterance: (text) => {
+      submitted.push(text);
+    },
+  });
+  await voiceCallController.start('call:stale-polish');
+  for (let i = 0; i < 4; i++) voiceCallController.feedTestPcmFrame(voice);
+  for (let i = 0; i < 12; i++) voiceCallController.feedTestPcmFrame(quiet);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(typeof rejectPolish).toBe('function');
+
+  // Hang up while polish is still in-flight, then fail the stale polish request.
+  voiceCallController.stop();
+  rejectPolish(new Error('network reset'));
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(submitted).toEqual([]);
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(voiceCallController.getSnapshot().phase).toBe('idle');
+  unreg1();
+
+  // 2a. Unmounting target while start() awaits manual dictation finish() MUST NOT open mic or activate.
+  let resolveDictFinish;
+  const finishSpy = vi.spyOn(voiceDictationController, 'finish').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolveDictFinish = () => {
+          vi.spyOn(voiceDictationController, 'getSnapshot').mockReturnValue({
+            phase: 'idle',
+            engine: null,
+            scopeKey: null,
+            locale: 'zh-CN',
+            level: 0,
+            partialText: '',
+            notice: '',
+          });
+          resolve();
+        };
+      }),
+  );
+  const dictSnapSpy = vi.spyOn(voiceDictationController, 'getSnapshot').mockReturnValue({
+    phase: 'listening',
+    engine: 'webkit',
+    scopeKey: 'dict:t2',
+    locale: 'zh-CN',
+    level: 0.2,
+    partialText: '',
+    notice: '',
+  });
+  const gumSpy = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+  voiceCallController.setTestHooks({ previewMode: false, hasMicSupport: () => true, getUserMedia: gumSpy });
+
+  const unregUnmount = voiceCallController.registerTarget({
+    scopeKey: 'call:unmount-race',
+    taskId: 't2',
+    isBusy: () => false,
+    onSubmitUtterance: () => {},
+  });
+  const startPromise = voiceCallController.start('call:unmount-race');
+  unregUnmount(); // Target unmounts while awaiting dictation finish
+  resolveDictFinish();
+  await startPromise;
+  expect(gumSpy).not.toHaveBeenCalled();
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  finishSpy.mockRestore();
+  dictSnapSpy.mockRestore();
+
+  // 2b. Late ctx.resume() from Session 1 MUST NOT stop/close Session 2's active mic resources.
+  let resolveResume1;
+  const stop1 = vi.fn();
+  const stop2 = vi.fn();
+  const close1 = vi.fn();
+  const close2 = vi.fn();
+  let sessionCount = 0;
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => {
+      sessionCount += 1;
+      const trackStop = sessionCount === 1 ? stop1 : stop2;
+      return { getTracks: () => [{ stop: trackStop }] };
+    },
+    createAudioContext: () => {
+      if (sessionCount === 1) {
+        return {
+          sampleRate: 16000,
+          state: 'suspended',
+          resume: () => new Promise((r) => { resolveResume1 = r; }),
+          createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+          createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+          createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+          close: close1,
+        };
+      }
+      return {
+        sampleRate: 16000,
+        state: 'running',
+        createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+        createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+        createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+        close: close2,
+      };
+    },
+  });
+  const unregA = voiceCallController.registerTarget({ scopeKey: 'call:s1', taskId: 's1', isBusy: () => false, onSubmitUtterance: () => {} });
+  const unregB = voiceCallController.registerTarget({ scopeKey: 'call:s2', taskId: 's2', isBusy: () => false, onSubmitUtterance: () => {} });
+  const p1 = voiceCallController.start('call:s1');
+  await Promise.resolve();
+  await Promise.resolve();
+  voiceCallController.stop();
+  await voiceCallController.start('call:s2');
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:s2');
+
+  // Late resume from s1 resolves now — s2's track and AudioContext MUST remain open.
+  resolveResume1?.();
+  await p1;
+  expect(stop2).not.toHaveBeenCalled();
+  expect(close2).not.toHaveBeenCalled();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  voiceCallController.stop();
+  expect(stop2).toHaveBeenCalledTimes(1);
+  expect(close2).toHaveBeenCalledTimes(1);
+  unregA();
+  unregB();
+
+  // 3. Handoff skips disabled loading composer and preserves pre-send baselineSeq for existing tasks (no history replay).
+  const spokenTexts = [];
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
+    createAudioContext: () => ({
+      sampleRate: 16000,
+      state: 'running',
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+      close: vi.fn(),
+    }),
+    speakBrowser: async (text) => {
+      spokenTexts.push(text);
+    },
+  });
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: false,
+      ttsEnabled: false,
+    },
+  });
+
+  const unregNew = voiceCallController.registerTarget({
+    scopeKey: 'call:new-thread',
+    taskId: null,
+    isBusy: () => false,
+    onSubmitUtterance: () => ({ taskId: 'hebi8', baselineSeq: 200 }),
+  });
+  await voiceCallController.start('call:new-thread');
+  voiceCallController.prepareHandoff('hebi8', 200);
+  unregNew(); // NewThreadPage unmounts during navigation
+
+  // Disabled loading-state Composer mounts and unmounts — MUST NOT hijack handoff or hang up.
+  const unregLoading = voiceCallController.registerTarget({
+    scopeKey: 'call:hebi8:loading',
+    taskId: 'hebi8',
+    disabled: true,
+    isBusy: () => false,
+    onSubmitUtterance: () => {},
+  });
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:new-thread');
+  unregLoading();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  // Ready destination SessionConversation Composer mounts and accepts handoff with baselineSeq=200 intact.
+  const unregReady = voiceCallController.registerTarget({
+    scopeKey: 'call:hebi8:draft',
+    taskId: 'hebi8',
+    disabled: false,
+    isBusy: () => false,
+    onSubmitUtterance: () => {},
+  });
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:hebi8:draft');
+  expect(voiceCallController.getSnapshot().taskId).toBe('hebi8');
+
+  // Historical Hebi8 Say bubbles (seq <= 200) MUST NOT replay; only new reply (seq > 200) is spoken.
+  voiceCallController.observeBusReplies('hebi8', [
+    { eventId: 'h1', seq: 10, text: '历史播报一' },
+    { eventId: 'h2', seq: 20, text: '历史播报二' },
+    { eventId: 'h3', seq: 30, text: '历史播报三' },
+    { eventId: 'h_new', seq: 205, text: '新回复正常播报。' },
+  ]);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(spokenTexts).toEqual(['新回复正常播报。']);
+  unregReady();
+});
+
+test('Composer blocks voice auto-submit when needsVerifyAttemptId requires human site verification', async () => {
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
+    mode: 'queue',
+    task: { taskId: 'verify-1' },
+    dispatched: true,
+  });
+
+  voiceCallController.setTestHooks({
+    previewMode: true,
+    transcribeAudio: async () => ({ text: '继续帮我跑一下测试' }),
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const task = {
+    taskId: 'verify-1',
+    projectId: 'orbit',
+    title: 'Interrupted task',
+    goal: 'Check verify gate',
+    requiredCapability: 'code',
+    preferredAdapter: 'agy',
+    state: 'needs_verification',
+    openAnnotationCount: 0,
+    deliveryCount: 0,
+    queuedInputCount: 0,
+    workerCount: 0,
+    version: 1,
+    readyVersion: 1,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(Composer, {
+          task,
+          members: [],
+          editing: null,
+          needsVerifyAttemptId: 'att-interrupted-1',
+          onEditDone: () => {},
+          machines: [],
+          projects: [],
+        }),
+      ),
+    );
+  });
+
+  const callBtn = host.querySelector('button.voice-call-btn');
+  await act(async () => callBtn.click());
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  const makeTone = (amp, ms) => {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+    return buf;
+  };
+  const quiet = makeTone(0.0005, 80);
+  const voice = makeTone(0.25, 80);
+  await act(async () => {
+    for (let i = 0; i < 4; i++) voiceCallController.feedTestPcmFrame(voice);
+    for (let i = 0; i < 12; i++) voiceCallController.feedTestPcmFrame(quiet);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(followupSpy).not.toHaveBeenCalled();
+  followupSpy.mockRestore();
 });

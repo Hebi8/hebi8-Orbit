@@ -40,6 +40,11 @@ export interface VoiceCallSnapshot {
   speakingEventId: string | null;
 }
 
+export type VoiceCallSubmitResult =
+  | string
+  | { taskId: string; baselineSeq?: number }
+  | void;
+
 export interface VoiceCallTargetBinding {
   scopeKey: string;
   taskId: string | null;
@@ -47,7 +52,7 @@ export interface VoiceCallTargetBinding {
   disabled?: boolean;
   isBusy: () => boolean;
   getContextInput?: () => DictationContextInput;
-  onSubmitUtterance: (text: string) => Promise<string | void> | void;
+  onSubmitUtterance: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 export interface VoiceReplyCandidate {
@@ -570,6 +575,7 @@ class VoiceCallController {
   private utteranceQueue: Float32Array[] = [];
   private processingUtterance = false;
   private handoffTaskId: string | null = null;
+  private handoffBaselineSeq = 0;
   private handoffTimer: ReturnType<typeof setTimeout> | null = null;
 
   private globalKeysBound = false;
@@ -612,13 +618,50 @@ class VoiceCallController {
 
   getSnapshot = (): VoiceCallSnapshot => this.snapshot;
 
+  /**
+   * Arms seamless handoff from a standalone composer (e.g. New Thread) to a destination task
+   * before navigation unmounts the source composer, preserving the pre-send event seq watermark
+   * so existing tasks (such as Hebi8) never replay historical bus_say bubbles.
+   */
+  prepareHandoff(taskId: string, baselineSeq = 0): void {
+    const nextTaskId = taskId.trim();
+    if (!this.snapshot.active || !nextTaskId) return;
+    if (this.snapshot.taskId && this.snapshot.taskId !== nextTaskId) return;
+    if (this.handoffTaskId === nextTaskId || this.snapshot.taskId === nextTaskId) return;
+
+    const nextBaseline = Math.max(0, baselineSeq);
+    this.handoffTaskId = nextTaskId;
+    this.handoffBaselineSeq = nextBaseline;
+    this.seenReplyIds.clear();
+    this.baselineReplySeq = nextBaseline;
+
+    for (const binding of this.targets.values()) {
+      if (!binding.disabled && binding.taskId === nextTaskId) {
+        if (this.handoffTimer !== null) {
+          clearTimeout(this.handoffTimer);
+          this.handoffTimer = null;
+        }
+        this.handoffTaskId = null;
+        this.handoffBaselineSeq = 0;
+        this.setSnapshot({
+          scopeKey: binding.scopeKey,
+          taskId: nextTaskId,
+        });
+        return;
+      }
+    }
+
+    this.setSnapshot({ taskId: nextTaskId });
+  }
+
   registerTarget(binding: VoiceCallTargetBinding): () => void {
     this.targets.set(binding.scopeKey, binding);
 
-    // Complete seamless handoff when a Voice Call started on New Thread navigates into its newly created session.
+    // Complete seamless handoff ONLY into a ready (non-disabled) destination target.
     if (
       this.snapshot.active &&
       this.handoffTaskId &&
+      !binding.disabled &&
       binding.taskId &&
       binding.taskId === this.handoffTaskId
     ) {
@@ -627,8 +670,10 @@ class VoiceCallController {
         this.handoffTimer = null;
       }
       this.handoffTaskId = null;
-      this.seenReplyIds.clear();
-      this.baselineReplySeq = 0;
+      if (this.handoffBaselineSeq > this.baselineReplySeq) {
+        this.baselineReplySeq = this.handoffBaselineSeq;
+      }
+      this.handoffBaselineSeq = 0;
       this.setSnapshot({
         scopeKey: binding.scopeKey,
         taskId: binding.taskId,
@@ -640,15 +685,16 @@ class VoiceCallController {
         this.targets.delete(binding.scopeKey);
         if (this.snapshot.active && this.snapshot.scopeKey === binding.scopeKey) {
           if (this.handoffTaskId) {
-            // Brief grace window while router switches from /new -> /t/<newTaskId>.
+            // Brief grace window while router switches from /new -> /t/<taskId> or /hebi8.
             if (this.handoffTimer !== null) clearTimeout(this.handoffTimer);
             this.handoffTimer = setTimeout(() => {
               this.handoffTimer = null;
               if (this.handoffTaskId) {
                 this.handoffTaskId = null;
+                this.handoffBaselineSeq = 0;
                 this.stop();
               }
-            }, 3000);
+            }, 5000);
           } else {
             this.stop();
           }
@@ -767,25 +813,34 @@ class VoiceCallController {
     const target = this.targets.get(scopeKey);
     if (!target || target.disabled) return;
 
-    // Mutual exclusion with manual dictation: finish or cancel active dictation first.
+    if (this.snapshot.active && this.snapshot.scopeKey === scopeKey) {
+      return;
+    }
+
+    // Mutual exclusion with manual dictation: reject if busy, otherwise claim generation before awaiting teardown.
     const dictPhase = voiceDictationController.getSnapshot().phase;
-    if (dictPhase === 'listening') {
-      await voiceDictationController.finish();
-    } else if (dictPhase === 'starting') {
-      await voiceDictationController.cancel();
-    } else if (dictPhase !== 'idle') {
+    if (dictPhase !== 'idle' && dictPhase !== 'listening' && dictPhase !== 'starting') {
       toast('请等待当前语音听写完成');
       return;
     }
 
-    if (this.snapshot.active && this.snapshot.scopeKey === scopeKey) {
-      return;
-    }
     if (this.snapshot.active) {
       this.stop();
     }
 
     const myGen = ++this.callGen;
+    if (dictPhase === 'listening') {
+      await voiceDictationController.finish();
+    } else if (dictPhase === 'starting') {
+      await voiceDictationController.cancel();
+    }
+
+    // Re-validate generation, target binding, and dictation state after awaiting manual dictation cleanup.
+    if (this.callGen !== myGen) return;
+    const latestTarget = this.targets.get(scopeKey);
+    if (!latestTarget || latestTarget !== target || latestTarget.disabled) return;
+    if (voiceDictationController.getSnapshot().phase !== 'idle') return;
+
     this.vad.reset();
     this.utteranceQueue = [];
     this.processingUtterance = false;
@@ -796,7 +851,7 @@ class VoiceCallController {
       active: true,
       phase: 'starting',
       scopeKey,
-      taskId: target.taskId,
+      taskId: latestTarget.taskId,
       pttPressed: false,
       muted: false,
       level: 0,
@@ -826,6 +881,7 @@ class VoiceCallController {
       this.handoffTimer = null;
     }
     this.handoffTaskId = null;
+    this.handoffBaselineSeq = 0;
     this.teardownMicPipeline();
     this.stopPlayback();
     this.removeKeyListeners();
@@ -938,6 +994,56 @@ class VoiceCallController {
       stopStreamTracks(stream);
       return;
     }
+
+    let ctx: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let mute: GainNode | null = null;
+    let localWorkletUrl: string | null = null;
+
+    // Releases ONLY the local resources allocated by this openMicPipeline invocation so stale
+    // async continuations never tear down a newer session's active microphone pipeline.
+    const cleanupLocal = () => {
+      if (localWorkletUrl) {
+        if (this.workletUrl === localWorkletUrl) this.workletUrl = null;
+        try {
+          URL.revokeObjectURL(localWorkletUrl);
+        } catch {
+          // ignore
+        }
+        localWorkletUrl = null;
+      }
+      if (source) {
+        if (this.sourceNode === source) this.sourceNode = null;
+        try {
+          source.disconnect();
+        } catch {
+          // ignore
+        }
+        source = null;
+      }
+      if (mute) {
+        if (this.muteGain === mute) this.muteGain = null;
+        try {
+          mute.disconnect();
+        } catch {
+          // ignore
+        }
+        mute = null;
+      }
+      if (this.stream === stream) this.stream = null;
+      stopStreamTracks(stream);
+      if (ctx) {
+        const localCtx = ctx;
+        ctx = null;
+        if (this.audioCtx === localCtx) this.audioCtx = null;
+        try {
+          void localCtx.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
     this.stream = stream;
 
     const createCtx =
@@ -949,83 +1055,98 @@ class VoiceCallController {
         return new Ctor();
       });
 
-    const ctx = createCtx();
-    this.audioCtx = ctx;
-    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      await ctx.resume().catch(() => {});
-    }
-    if (this.callGen !== myGen) {
-      this.teardownMicPipeline();
-      return;
-    }
+    try {
+      ctx = createCtx();
+      this.audioCtx = ctx;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        await ctx.resume().catch(() => {});
+      }
+      if (this.callGen !== myGen) {
+        cleanupLocal();
+        return;
+      }
 
-    this.captureSampleRate = ctx.sampleRate || TARGET_SAMPLE_RATE;
-    const source = ctx.createMediaStreamSource(stream);
-    const mute = ctx.createGain();
-    mute.gain.value = 0;
-    mute.connect(ctx.destination);
-    this.sourceNode = source;
-    this.muteGain = mute;
+      this.captureSampleRate = ctx.sampleRate || TARGET_SAMPLE_RATE;
+      source = ctx.createMediaStreamSource(stream);
+      mute = ctx.createGain();
+      mute.gain.value = 0;
+      mute.connect(ctx.destination);
+      this.sourceNode = source;
+      this.muteGain = mute;
 
-    const onRaw = (raw: Float32Array) => {
-      if (this.callGen !== myGen || !this.snapshot.active) return;
-      const resampled = resampleTo16kHz(raw, this.captureSampleRate);
-      this.handleResampled16kFrame(myGen, resampled);
-    };
+      const onRaw = (raw: Float32Array) => {
+        if (this.callGen !== myGen || !this.snapshot.active) return;
+        const resampled = resampleTo16kHz(raw, this.captureSampleRate);
+        this.handleResampled16kFrame(myGen, resampled);
+      };
 
-    let attached = false;
-    if (
-      typeof AudioWorkletNode !== 'undefined' &&
-      ctx.audioWorklet &&
-      typeof ctx.audioWorklet.addModule === 'function' &&
-      typeof URL !== 'undefined' &&
-      typeof URL.createObjectURL === 'function'
-    ) {
-      try {
-        this.workletUrl = URL.createObjectURL(
-          new Blob([CALL_WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' }),
-        );
-        await ctx.audioWorklet.addModule(this.workletUrl);
+      let attached = false;
+      if (
+        typeof AudioWorkletNode !== 'undefined' &&
+        ctx.audioWorklet &&
+        typeof ctx.audioWorklet.addModule === 'function' &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function'
+      ) {
+        try {
+          localWorkletUrl = URL.createObjectURL(
+            new Blob([CALL_WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' }),
+          );
+          this.workletUrl = localWorkletUrl;
+          await ctx.audioWorklet.addModule(localWorkletUrl);
+          if (this.callGen !== myGen) {
+            cleanupLocal();
+            return;
+          }
+          const node = new AudioWorkletNode(ctx, 'orbit-voice-call-capture', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            channelCount: 1,
+          });
+          node.port.onmessage = (ev: MessageEvent) => {
+            if (ev.data instanceof Float32Array) onRaw(ev.data);
+          };
+          source.connect(node);
+          node.connect(mute);
+          this.workletNode = node;
+          attached = true;
+        } catch {
+          if (localWorkletUrl) {
+            if (this.workletUrl === localWorkletUrl) this.workletUrl = null;
+            try {
+              URL.revokeObjectURL(localWorkletUrl);
+            } catch {
+              // ignore
+            }
+            localWorkletUrl = null;
+          }
+          if (this.callGen !== myGen) {
+            cleanupLocal();
+            return;
+          }
+        }
+      }
+
+      if (!attached) {
         if (this.callGen !== myGen) {
-          this.teardownMicPipeline();
+          cleanupLocal();
           return;
         }
-        const node = new AudioWorkletNode(ctx, 'orbit-voice-call-capture', {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          channelCount: 1,
-        });
-        node.port.onmessage = (ev: MessageEvent) => {
-          if (ev.data instanceof Float32Array) onRaw(ev.data);
-        };
-        source.connect(node);
-        node.connect(mute);
-        this.workletNode = node;
-        attached = true;
-      } catch {
-        if (this.workletUrl) {
-          try {
-            URL.revokeObjectURL(this.workletUrl);
-          } catch {
-            // ignore
-          }
-          this.workletUrl = null;
+        if (typeof ctx.createScriptProcessor !== 'function') {
+          throw new Error('当前浏览器不支持音频采集节点');
         }
+        const sp = ctx.createScriptProcessor(2048, 1, 1);
+        sp.onaudioprocess = (ev: AudioProcessingEvent) => {
+          const ch = ev.inputBuffer?.getChannelData?.(0);
+          if (ch) onRaw(ch);
+        };
+        source.connect(sp);
+        sp.connect(mute);
+        this.scriptNode = sp;
       }
-    }
-
-    if (!attached) {
-      if (typeof ctx.createScriptProcessor !== 'function') {
-        throw new Error('当前浏览器不支持音频采集节点');
-      }
-      const sp = ctx.createScriptProcessor(2048, 1, 1);
-      sp.onaudioprocess = (ev: AudioProcessingEvent) => {
-        const ch = ev.inputBuffer?.getChannelData?.(0);
-        if (ch) onRaw(ch);
-      };
-      source.connect(sp);
-      sp.connect(mute);
-      this.scriptNode = sp;
+    } catch (err) {
+      cleanupLocal();
+      throw err;
     }
   }
 
@@ -1121,7 +1242,9 @@ class VoiceCallController {
         await this.processCommittedUtterance(myGen, pcm);
       }
     } finally {
-      this.processingUtterance = false;
+      if (this.callGen === myGen) {
+        this.processingUtterance = false;
+      }
     }
   }
 
@@ -1165,7 +1288,7 @@ class VoiceCallController {
       const polishFn = this.hooks.polishAudioText ?? ((req) => api.polishAudioText(req));
       try {
         const polished = await polishFn({ text: transcript, context: dictCtx.prompt });
-        if (this.callGen !== myGen) return;
+        if (this.callGen !== myGen || !this.snapshot.active) return;
         if (polished.text?.trim()) {
           transcript = polished.text.trim();
         }
@@ -1173,6 +1296,8 @@ class VoiceCallController {
         // Keep raw transcript if polish fails.
       }
     }
+
+    if (this.callGen !== myGen || !this.snapshot.active) return;
 
     const classified = classifyVoiceUtterance(transcript, this.snapshot.inputMode);
     if (classified.action === 'stop_tts') {
@@ -1189,13 +1314,23 @@ class VoiceCallController {
       return;
     }
 
+    const activeTarget = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
+    if (!activeTarget || activeTarget !== target || activeTarget.disabled) return;
+
     this.setSnapshot({ phase: 'thinking' });
     try {
-      const createdTaskId = await target.onSubmitUtterance(classified.text);
+      const submitRes = await activeTarget.onSubmitUtterance(classified.text);
       if (this.callGen !== myGen || !this.snapshot.active) return;
-      if (typeof createdTaskId === 'string' && createdTaskId.trim() && !target.taskId) {
-        this.handoffTaskId = createdTaskId.trim();
-        this.setSnapshot({ taskId: this.handoffTaskId });
+      const nextTaskId =
+        typeof submitRes === 'string'
+          ? submitRes.trim()
+          : typeof submitRes === 'object' && submitRes
+            ? submitRes.taskId.trim()
+            : '';
+      const nextBaselineSeq =
+        typeof submitRes === 'object' && submitRes ? Math.max(0, submitRes.baselineSeq ?? 0) : 0;
+      if (nextTaskId && !activeTarget.taskId) {
+        this.prepareHandoff(nextTaskId, nextBaselineSeq);
       }
     } catch (err) {
       if (this.callGen !== myGen) return;

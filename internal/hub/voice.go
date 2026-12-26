@@ -366,6 +366,7 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 	}
 
 	updated, ev, err := s.store.UpdateVoiceSettings(r.Context(), actorFromContext(r.Context()), func(cur *store.VoiceSettings) error {
+		prev := *cur
 		if req.Provider != nil {
 			cur.Provider = *req.Provider
 		}
@@ -406,7 +407,8 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 			cur.APIKey = strings.TrimSpace(*req.APIKey)
 			cur.APIKeyOrigin = resolveBoundAPIKeyOrigin(*cur, req)
 		} else if cur.APIKey != "" && cur.APIKeyOrigin == "" {
-			cur.APIKeyOrigin = resolveBoundAPIKeyOrigin(*cur, req)
+			// Freeze legacy rows strictly to the pre-PATCH ASR endpoint origin; only an explicit apiKey may rebind.
+			cur.APIKeyOrigin = normalizedURLOrigin(prev.EndpointURL)
 		}
 		return nil
 	})
@@ -738,10 +740,56 @@ func sanitizeTTSContentType(raw string) string {
 		ct = strings.TrimSpace(ct[:idx])
 	}
 	lower := strings.ToLower(ct)
+	if lower == "application/ogg" {
+		return "audio/ogg"
+	}
 	if strings.HasPrefix(lower, "audio/") && !strings.ContainsAny(lower, "\r\n") {
 		return lower
 	}
 	return "audio/wav"
+}
+
+func isAllowedTTSContentType(raw string) bool {
+	ct := strings.TrimSpace(raw)
+	if idx := strings.Index(ct, ";"); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	lower := strings.ToLower(ct)
+	return lower == "" ||
+		lower == "application/octet-stream" ||
+		lower == "application/ogg" ||
+		strings.HasPrefix(lower, "audio/")
+}
+
+func looksLikeNonAudioErrorBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '{' && json.Valid(trimmed) {
+		return true
+	}
+	limit := len(trimmed)
+	if limit > 32 {
+		limit = 32
+	}
+	head := strings.ToLower(string(trimmed[:limit]))
+	return strings.HasPrefix(head, "<!doctype html") || strings.HasPrefix(head, "<html")
+}
+
+func headersContainSecret(h http.Header, secret string) bool {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return false
+	}
+	for _, vals := range h {
+		for _, v := range vals {
+			if strings.Contains(v, secret) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
@@ -861,8 +909,23 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_AUDIO_TOO_LARGE", "TTS upstream audio exceeds 25 MiB limit")
 		return
 	}
+	if secret := strings.TrimSpace(vs.APIKey); secret != "" {
+		if bytes.Contains(audioBytes, []byte(secret)) || headersContainSecret(resp.Header, secret) {
+			writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", "TTS upstream response rejected due to sensitive content")
+			return
+		}
+	}
+	rawCT := resp.Header.Get("Content-Type")
+	if !isAllowedTTSContentType(rawCT) || looksLikeNonAudioErrorBody(audioBytes) {
+		ctLabel := strings.TrimSpace(redactSecret(rawCT, vs.APIKey))
+		if ctLabel == "" {
+			ctLabel = "non-audio body"
+		}
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", fmt.Sprintf("TTS upstream returned non-audio response (%s)", ctLabel))
+		return
+	}
 
-	w.Header().Set("Content-Type", sanitizeTTSContentType(resp.Header.Get("Content-Type")))
+	w.Header().Set("Content-Type", sanitizeTTSContentType(rawCT))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)

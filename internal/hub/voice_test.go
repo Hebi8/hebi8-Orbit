@@ -739,6 +739,93 @@ func TestAudioSpeechProxyOriginIsolationRedactionAndWorkerRestriction(t *testing
 		t.Fatalf("expected Authorization stripped across redirect, code=%d auth=%q", wRedir.Code, redirectAuth)
 	}
 
+	// Legacy row (APIKey set, APIKeyOrigin empty, EndpointURL on origin A): PATCHing only ttsEndpointUrl
+	// on origin B MUST freeze APIKeyOrigin to origin A and NEVER send the old ASR key to origin B.
+	legacyKey := "sk-legacy-asr-secret-key"
+	var legacyTTSAuth string
+	legacyTTSSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		legacyTTSAuth = r.Header.Get("Authorization")
+		rw.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = rw.Write([]byte("RIFFmockwav"))
+	}))
+	defer legacyTTSSrv.Close()
+	if _, _, err := s.store.UpdateVoiceSettings(t.Context(), "owner", func(cur *store.VoiceSettings) error {
+		cur.Provider = protocol.VoiceProviderExternal
+		cur.EndpointURL = "http://127.0.0.1:8765/v1/audio/transcriptions"
+		cur.APIKey = legacyKey
+		cur.APIKeyOrigin = ""
+		cur.TTSEndpointURL = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	patch(`{"ttsEnabled":true,"ttsEndpointUrl":"` + legacyTTSSrv.URL + `"}`)
+	wLegacy := postSpeech(`{"input":"legacy origin check"}`)
+	if wLegacy.Code != http.StatusOK || wLegacy.Header().Get("Content-Type") != "audio/wav" {
+		t.Fatalf("expected 200 audio/wav fallback for octet-stream, got %d ct=%q body=%s", wLegacy.Code, wLegacy.Header().Get("Content-Type"), wLegacy.Body.String())
+	}
+	if legacyTTSAuth != "" {
+		t.Fatalf("legacy ASR key leaked to cross-origin TTS endpoint: Authorization=%q", legacyTTSAuth)
+	}
+	vsAfterLegacy, err := s.store.GetVoiceSettings(t.Context())
+	if err != nil || vsAfterLegacy.APIKeyOrigin != "http://127.0.0.1:8765" {
+		t.Fatalf("expected legacy APIKeyOrigin frozen to pre-PATCH ASR origin, got %q (err=%v)", vsAfterLegacy.APIKeyOrigin, err)
+	}
+
+	// HTTP 200 responses that echo the API key (body or header) or return non-audio error payloads
+	// MUST be rejected with 502 and zero secret leakage.
+	leakKey := "sk-tts-200-leak-secret"
+	var badMode string
+	bad200Srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		switch badMode {
+		case "json_with_secret":
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(rw, `{"error":"invalid key `+leakKey+`"}`)
+		case "audio_body_with_secret":
+			rw.Header().Set("Content-Type", "audio/wav")
+			_, _ = io.WriteString(rw, "RIFF"+leakKey)
+		case "header_with_secret":
+			rw.Header().Set("Content-Type", "audio/wav")
+			rw.Header().Set("X-Upstream-Debug", "token="+leakKey)
+			_, _ = rw.Write([]byte("RIFFmockwav"))
+		case "plain_text_error":
+			rw.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(rw, "model warming up")
+		case "json_mislabeled_audio":
+			rw.Header().Set("Content-Type", "audio/wav")
+			_, _ = io.WriteString(rw, `{"error":"bad request"}`)
+		case "empty_ct_valid_audio":
+			rw.Header()["Content-Type"] = nil
+			_, _ = rw.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		}
+	}))
+	defer bad200Srv.Close()
+	patch(`{"provider":"native","endpointUrl":"","ttsEndpointUrl":"` + bad200Srv.URL + `","apiKey":"` + leakKey + `"}`)
+
+	for _, tc := range []struct {
+		mode     string
+		wantCode int
+	}{
+		{"json_with_secret", http.StatusBadGateway},
+		{"audio_body_with_secret", http.StatusBadGateway},
+		{"header_with_secret", http.StatusBadGateway},
+		{"plain_text_error", http.StatusBadGateway},
+		{"json_mislabeled_audio", http.StatusBadGateway},
+		{"empty_ct_valid_audio", http.StatusOK},
+	} {
+		badMode = tc.mode
+		rec := postSpeech(`{"input":"probe"}`)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("mode=%s expected status %d, got %d body=%s", tc.mode, tc.wantCode, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), leakKey) {
+			t.Fatalf("mode=%s leaked secret in response body: %s", tc.mode, rec.Body.String())
+		}
+		if tc.wantCode == http.StatusOK && rec.Header().Get("Content-Type") != "audio/wav" {
+			t.Fatalf("mode=%s expected audio/wav fallback, got %q", tc.mode, rec.Header().Get("Content-Type"))
+		}
+	}
+
 	// Worker-bound ock_ token MUST receive 403 ERR_WORKER_RESTRICTED on POST /api/audio/speech.
 	now := time.Now().UnixMilli()
 	if _, err := s.store.WriteDB().Exec(`

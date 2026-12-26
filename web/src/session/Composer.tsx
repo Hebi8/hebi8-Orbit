@@ -85,6 +85,7 @@ import {
 } from './RunningActionControls';
 import { shouldHideRolloverCommand } from './rolloverHelpers';
 import { VoiceCallBar, VoiceCallButton } from './VoiceCallControls';
+import type { VoiceCallSubmitResult } from '../lib/voiceCall';
 import { VoiceInputButton } from './VoiceInputButton';
 import type { VoiceReplyCandidate } from '../lib/voiceCall';
 
@@ -163,7 +164,7 @@ export interface StandaloneComposerProps {
   voiceScopeKey?: string;
   voiceDraftKey?: string;
   voiceProject?: ProjectView | null;
-  onVoiceSubmit?: (text: string) => Promise<string | void> | void;
+  onVoiceSubmit?: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
@@ -685,7 +686,7 @@ interface ComposerViewProps {
   voiceCallBusy?: boolean;
   getInitialVoiceReplies?: () => VoiceReplyCandidate[];
   getVoiceBaselineSeq?: () => number;
-  onVoiceSubmit?: (text: string) => Promise<string | void> | void;
+  onVoiceSubmit?: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 /**
@@ -1324,6 +1325,7 @@ function ComposerView({
               scopeKey={effectiveVoiceCallScopeKey}
               taskId={voiceCallTaskId ?? null}
               inDrawer={inDrawer}
+              ready={!controlsDisabled}
               disabled={controlsDisabled || resting}
               busy={Boolean(voiceCallBusy)}
               project={voiceProject}
@@ -2275,6 +2277,10 @@ function SessionComposer({
     (utterance: string) => {
       const msg = utterance.trim();
       if (!msg || resting || waitingForTimeline || editing) return;
+      if (needsVerifyGate) {
+        toast('上一轮中途断了，请先手动查看工作区后再继续发送', 'err');
+        return;
+      }
       const mode: FollowupMode = busy
         ? (runningSendMode === 'steer' ? 'steer' : canInjectInTurn ? 'inject' : 'steer')
         : 'queue';
@@ -2286,8 +2292,6 @@ function SessionComposer({
         message: msg,
         mode,
         voiceMode: true,
-        verifiedSite: needsVerifyGate ? true : undefined,
-        verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
         runtime,
       });
     },
@@ -2303,7 +2307,6 @@ function SessionComposer({
       task.parentTaskId,
       task.projectId,
       needsVerifyGate,
-      needsVerifyAttemptId,
       hasAdapterChange,
       hasModelChange,
       hasEffortChange,

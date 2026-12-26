@@ -14,10 +14,12 @@ import type {
   BootstrapResponse,
   CreateTaskRequest,
   CreateTaskSourceInput,
+  EventRecord,
   ProjectLocationView,
   ProjectPartView,
   PromptAttachment,
   SessionAdapter,
+  TaskTimelineResponse,
 } from '../generated/protocol';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { GitZshBadge } from '../components/GitZshBadge';
@@ -46,6 +48,7 @@ import { useImeGuard } from '../lib/ime';
 import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
+import { voiceCallController, type VoiceCallSubmitResult } from '../lib/voiceCall';
 import { composerDrafts, restoreSourceFields } from '../lib/drafts';
 import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
 import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
@@ -427,6 +430,35 @@ export function NewThreadPage({
 
       if (m === 'pa') {
         const taskId = cachedHebi8Task(qc)?.taskId ?? (await api.getHebi8Main()).task.taskId;
+        let preSendBaselineSeq = boot.snapshotSeq ?? 0;
+        if (isVoice) {
+          const cachedTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
+          const freshTl = await api.getTaskTimeline(taskId, { inlineRecentRaw: true }).catch(() => undefined);
+          for (const tlSnap of [cachedTl, freshTl]) {
+            if (!tlSnap) continue;
+            if ((tlSnap.snapshotSeq ?? 0) > preSendBaselineSeq) {
+              preSendBaselineSeq = tlSnap.snapshotSeq ?? 0;
+            }
+            for (const ev of tlSnap.events) {
+              if (ev.seq > preSendBaselineSeq) preSendBaselineSeq = ev.seq;
+            }
+            if (tlSnap.recentAttemptRaw) {
+              for (const list of Object.values(tlSnap.recentAttemptRaw)) {
+                for (const ev of list) {
+                  if (ev.seq > preSendBaselineSeq) preSendBaselineSeq = ev.seq;
+                }
+              }
+            }
+            for (const att of tlSnap.attempts) {
+              const rawCached = qc.getQueryData<EventRecord[]>(['attempt-raw', att.attemptId]);
+              if (rawCached) {
+                for (const ev of rawCached) {
+                  if (ev.seq > preSendBaselineSeq) preSendBaselineSeq = ev.seq;
+                }
+              }
+            }
+          }
+        }
         const res = await api.followup(taskId, {
           message: goal,
           mode: 'queue',
@@ -443,12 +475,19 @@ export function NewThreadPage({
           id: taskId,
           pid: PA_PROJECT_ID,
           dispatched: res?.pendingInput ? true : res?.dispatched,
+          voiceBaselineSeq: preSendBaselineSeq,
         };
       }
 
       if (m === 'chat') {
         const res = await api.createTask(SCRATCH_PROJECT_ID, req);
-        return { kind: 'task' as const, id: res.task.taskId, pid: SCRATCH_PROJECT_ID, dispatched: res.dispatched };
+        return {
+          kind: 'task' as const,
+          id: res.task.taskId,
+          pid: SCRATCH_PROJECT_ID,
+          dispatched: res.dispatched,
+          voiceBaselineSeq: 0,
+        };
       }
 
       if (!pid) throw new Error('请选择项目');
@@ -466,9 +505,15 @@ export function NewThreadPage({
       }));
       if (srcs.length) req.sources = srcs;
       const res = await api.createTask(pid, req);
-      return { kind: 'task' as const, id: res.task.taskId, pid, dispatched: res.dispatched };
+      return {
+        kind: 'task' as const,
+        id: res.task.taskId,
+        pid,
+        dispatched: res.dispatched,
+        voiceBaselineSeq: 0,
+      };
     },
-    onSuccess: (r, _, submitted) => {
+    onSuccess: (r, vars, submitted) => {
       if (submitted && composerDrafts.clearSubmitted('new-thread', submitted)) {
         setText('');
         setRefIds([]);
@@ -486,6 +531,9 @@ export function NewThreadPage({
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
       void qc.invalidateQueries({ queryKey: ['all-tasks'] });
       void qc.invalidateQueries({ queryKey: ['project-tasks', r.pid] });
+      if (vars?.voiceMode && r.id) {
+        voiceCallController.prepareHandoff(r.id, r.voiceBaselineSeq ?? 0);
+      }
       if (r.kind === 'pa') {
         void qc.invalidateQueries({ queryKey: ['hebi8-main'] });
         void qc.invalidateQueries({ queryKey: ['task-timeline', r.id] });
@@ -506,13 +554,13 @@ export function NewThreadPage({
   const send = () => {
     if (canSend) submit.mutate(undefined);
   };
-  const sendVoice = async (utterance: string): Promise<string | void> => {
+  const sendVoice = async (utterance: string): Promise<VoiceCallSubmitResult> => {
     const clean = utterance.trim();
     if (!clean || !ready || resting || hasLegacy || submit.isPending || !machineHasReadyAgent || (m === 'project' && !pid)) {
       return;
     }
     const res = await submit.mutateAsync({ voiceMessage: clean, voiceMode: true });
-    return res.id;
+    return { taskId: res.id, baselineSeq: res.voiceBaselineSeq };
   };
   const copy = MODE_COPY[m];
 

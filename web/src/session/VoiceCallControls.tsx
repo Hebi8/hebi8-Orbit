@@ -4,6 +4,7 @@ import type { ChildTaskView, EventRecord, ProjectView, TaskSummary } from '../ge
 import {
   voiceCallController,
   type VoiceCallPhase,
+  type VoiceCallSubmitResult,
   type VoiceReplyCandidate,
 } from '../lib/voiceCall';
 
@@ -54,6 +55,7 @@ export interface VoiceCallButtonProps {
   scopeKey?: string;
   taskId?: string | null;
   inDrawer?: boolean;
+  ready?: boolean;
   disabled?: boolean;
   busy?: boolean;
   project?: ProjectView | null;
@@ -61,7 +63,7 @@ export interface VoiceCallButtonProps {
   changedPaths?: readonly string[];
   getInitialReplies?: () => VoiceReplyCandidate[];
   getBaselineSeq?: () => number;
-  onSubmitUtterance: (text: string) => Promise<string | void> | void;
+  onSubmitUtterance: (text: string) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 /**
@@ -72,6 +74,7 @@ export function VoiceCallButton({
   scopeKey,
   taskId = null,
   inDrawer = false,
+  ready = true,
   disabled = false,
   busy = false,
   project,
@@ -111,6 +114,7 @@ export function VoiceCallButton({
   };
 
   useEffect(() => {
+    if (!ready) return;
     return voiceCallController.registerTarget({
       scopeKey: effectiveScopeKey,
       taskId,
@@ -126,7 +130,7 @@ export function VoiceCallButton({
       }),
       onSubmitUtterance: (text: string) => latestRef.current.onSubmitUtterance(text),
     });
-  }, [effectiveScopeKey, taskId, inDrawer]);
+  }, [ready, effectiveScopeKey, taskId, inDrawer]);
 
   const supported = voiceCallController.canUseVoiceCall();
   const isThisScope = snap.active && snap.scopeKey === effectiveScopeKey;
