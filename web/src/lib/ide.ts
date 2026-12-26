@@ -1,8 +1,6 @@
 import { isPreview, workspaceKey } from '../preview/mode.ts';
 import { resolveWorkspaceRootForFile } from './fileLinks.ts';
 import type {
-  BoardMemberCursor,
-  ChildTaskView,
   DeliveryView,
   IDEScheme,
   MachineView,
@@ -636,75 +634,6 @@ export function resolveSessionFileContext(params: {
     worktreePath,
     ideScheme: project?.ideScheme,
   };
-}
-
-/**
- * Resolves the sender-scoped machine and worktree context for a shared-board message:
- * - Human / parent messages keep the parent session's `machineId` and `worktreePath`.
- * - Child-session and worker messages use the sender's `machineId` (when known) and clear `worktreePath`
- *   to `undefined` unless an exact sender worktree is known, so relative links fall back to clipboard copy
- *   instead of mistakenly opening the reader's worktree.
- */
-export function resolveBoardMessageFileContext(params: {
-  authorName: string;
-  parentTaskId?: string;
-  parentTaskTitle?: string;
-  parentMachineId?: string;
-  parentWorktreePath?: string;
-  childrenList?: ChildTaskView[];
-  members?: BoardMemberCursor[];
-}): { machineId?: string; worktreePath?: string } {
-  const {
-    authorName,
-    parentTaskId,
-    parentTaskTitle,
-    parentMachineId,
-    parentWorktreePath,
-    childrenList = [],
-    members = [],
-  } = params;
-
-  const author = (authorName ?? '').trim();
-  const authorBare = author.startsWith('@') ? author.slice(1).trim() : author;
-  const lower = authorBare.toLowerCase();
-
-  if (
-    lower === 'human' ||
-    lower === 'user' ||
-    lower === 'parent' ||
-    lower === 'coordinator' ||
-    (parentTaskId && authorBare === parentTaskId)
-  ) {
-    return { machineId: parentMachineId, worktreePath: parentWorktreePath };
-  }
-
-  const matchedChild = childrenList.find(
-    (c) => c.taskId === authorBare || (c.title && c.title.trim() === authorBare),
-  );
-  const matchedMember = members.find(
-    (m) =>
-      (matchedChild && m.workerTaskId === matchedChild.taskId) ||
-      m.workerTaskId === authorBare ||
-      m.memberName === authorBare,
-  );
-  const childByMember =
-    matchedChild ??
-    (matchedMember?.workerTaskId
-      ? childrenList.find((c) => c.taskId === matchedMember.workerTaskId)
-      : undefined);
-
-  if (childByMember || matchedMember) {
-    return {
-      machineId: childByMember?.machineId || matchedMember?.machineId || parentMachineId,
-      worktreePath: undefined,
-    };
-  }
-
-  if (parentTaskTitle && authorBare === parentTaskTitle.trim()) {
-    return { machineId: parentMachineId, worktreePath: parentWorktreePath };
-  }
-
-  return { machineId: parentMachineId, worktreePath: undefined };
 }
 
 /** Hands a custom-scheme IDE URI to the OS without leaving the SPA. */

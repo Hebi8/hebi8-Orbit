@@ -161,7 +161,7 @@ export function LoadingConversation({ task, boot, inDrawer = false }: {
     <div className={`sess-body ${inDrawer ? 'in-drawer' : ''}`} aria-busy="true">
       <div className="stage"><div className="empty">载入对话…</div></div>
       {!task.archivedAt && (
-        <Composer task={task} members={[]} editing={null} onEditDone={() => {}}
+        <Composer task={task} editing={null} onEditDone={() => {}}
           machines={boot.machines} projects={boot.projects} inDrawer={inDrawer} waitingForTimeline />
       )}
     </div>
@@ -430,7 +430,6 @@ export function SessionConversation({
   }, [tl.pendingInputs, remember, displayOnly]);
 
   const task = tl.task;
-  const members = tl.boardMembers ?? [];
   const lastAttempt = tl.attempts[tl.attempts.length - 1];
   const project = boot?.projects.find((p) => p.projectId === task.projectId);
   const anchorMachineId = project
@@ -1155,7 +1154,13 @@ export function SessionConversation({
           ))}
         </div>
       )}
-      {task.archivedAt ? (
+      {worker ? (
+        <div className="arch-readonly-bar" role="status" aria-label="原生子代理只读提示">
+          <span className="arch-readonly-msg">
+            正在只读查看底层内置成员 @{worker}，如需继续交互请返回主会话或打开 Orbit 子会话
+          </span>
+        </div>
+      ) : task.archivedAt ? (
         <div className="arch-readonly-bar" role="status" aria-label="已归档会话只读提示">
           <span className="arch-readonly-msg">该会话已归档，恢复后可继续对话</span>
           <button
@@ -1173,8 +1178,6 @@ export function SessionConversation({
           task={task}
           busEnabled={!!boot?.busEnabled}
           waitingForTimeline={displayOnly}
-          worker={worker}
-          members={members}
           editing={editing}
           needsVerifyAttemptId={needsVerifyAttemptId}
           onEditDone={() => setEditing(null)}

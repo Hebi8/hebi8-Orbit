@@ -71,7 +71,7 @@ test('automatic local cutoff removes input and actions, keeping the draft throug
   const draft = { text: 'Keep this draft', refIds: [] };
   composerDrafts.set(task.taskId, draft);
   store.getState().setCurfewCutoff({ ...defaultCurfew, enabled: true });
-  const actions = { onEditDone: vi.fn(), members: [], editing: null };
+  const actions = { onEditDone: vi.fn(), editing: null };
   function Surface() {
     useCurfew();
     return createElement(Fragment, null,
@@ -104,7 +104,6 @@ test('an offline mutation rechecks local time at dispatch, even if the hidden ta
   onlineManager.setOnline(true);
   await client.resumePausedMutations();
   await result;
-  await expect(api.postBoardMessage('lunar', { body: 'Review' })).rejects.toMatchObject({ code: 'CURFEW_ACTIVE' });
   await expect(api.createTask('orbit', { goal: 'New' })).rejects.toMatchObject({ code: 'CURFEW_ACTIVE' });
   expect(http).not.toHaveBeenCalled();
   await api.getTaskTimeline('lunar');
@@ -154,7 +153,7 @@ test('an empty composer context meter keeps the 14px ring and a dash', async () 
   const task = makeTask({ taskId: 'lunar', projectId: 'orbit', title: 'Session', goal: 'Goal',
     requiredCapability: 'code', state: 'in_review', updatedAt: 2000 });
   await act(async () => root.render(createElement(QueryClientProvider, { client },
-    createElement(Composer, { task, members: [], editing: null, onEditDone: () => {}, contextUsage: null }))));
+    createElement(Composer, { task, editing: null, onEditDone: () => {}, contextUsage: null }))));
   const meter = host.querySelector('.tel-btn');
   expect(meter?.getAttribute('data-tel-mode')).toBe('context');
   expect(meter?.querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 14 14');

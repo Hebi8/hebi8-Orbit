@@ -842,7 +842,6 @@ export function useSpawnChild(parentId: string) {
     onSuccess: () => Promise.all([
       qc.invalidateQueries({ queryKey: ['task-children', parentId] }),
       qc.invalidateQueries({ queryKey: ['task-timeline', parentId] }),
-      qc.invalidateQueries({ queryKey: ['task-board', parentId] }),
       qc.invalidateQueries({ queryKey: ['project-tasks'] }),
       qc.invalidateQueries({ queryKey: ['all-tasks'] }),
       qc.invalidateQueries({ queryKey: ['bootstrap'] }),
@@ -900,14 +899,6 @@ export function useAckHebi8Inbox() {
       qc.invalidateQueries({ queryKey: ['hebi8-inbox'] }),
       qc.invalidateQueries({ queryKey: ['hebi8-main'] }),
     ]),
-  });
-}
-
-export function useBoard(taskId: string | undefined, enabled = true) {
-  return useQuery({
-    queryKey: ['task-board', taskId],
-    queryFn: () => api.getBoard(taskId!),
-    enabled: !!taskId && enabled,
   });
 }
 

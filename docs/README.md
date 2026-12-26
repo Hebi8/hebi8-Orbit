@@ -18,7 +18,7 @@ All architecture contracts, UX specifications, parked design reserves, and histo
 
 | Document | Scope |
 |---|---|
-| [overview-and-stack.md](active/architecture/overview-and-stack.md) | System overview, Local-first co-located primary topology + auxiliary LAN Runners, four single-source-of-truth domains (4A), pure-Go (`CGO_ENABLED=0`) + `mygo` desktop stack, and built-in 12-tool stdio MCP/CLI |
+| [overview-and-stack.md](active/architecture/overview-and-stack.md) | System overview, Local-first co-located primary topology + auxiliary LAN Runners, four single-source-of-truth domains (4A), pure-Go (`CGO_ENABLED=0`) + `mygo` desktop stack, and built-in 10-tool stdio MCP/CLI |
 | [data-model-and-contracts.md](active/architecture/data-model-and-contracts.md) | SQLite single-writer WAL schema (three lifecycle table tiers, composite foreign keys, partial unique indexes), YAML registries, REST/WS frames, and ordered Outbox contract |
 | [acp-runner-and-cross-machine.md](active/architecture/acp-runner-and-cross-machine.md) | Thin ACP Runner state machine, 5 ACP hard boundaries, adapter isolation (`agy` / `claude-agent-acp` / `codex-acp`), zero-pollution Git Checkpoints, Ryugi Sidecar bridge, resource gates, and outbound SSH deploy |
 | [session-rollover.md](active/architecture/session-rollover.md) | Linear Session Rollover: Form B lazy switch (`:seal`/`:renew`), cold fallback, thresholds, preemption, worktree continuity, and `GET/PUT /api/v1/settings/rollover` |

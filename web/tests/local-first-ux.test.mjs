@@ -370,7 +370,7 @@ test('Sidebar shows single-slot armed mark with strict priority, unread exclusio
 test('RightCard displays compact 定时与唤醒 section and supports in-place 2-step schedule cancellation', async () => {
   const cancelSpy = vi.spyOn(api, 'cancelBusSchedule');
   const tl = await mock.getTaskTimeline('context');
-  await render(h(RightCard, { tl, boot, onOpenBoard: vi.fn() }));
+  await render(h(RightCard, { tl, boot }));
   await tick(20);
   expect(host.textContent).toContain('定时与唤醒');
   expect(host.textContent).toContain('晚间构建与依赖检查');

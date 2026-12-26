@@ -7,7 +7,6 @@ import type {
   AgentProbe,
   AgentSlashCommand,
   AnnotationView,
-  BoardMemberCursor,
   ChildTaskView,
   ContextUsage,
   FollowupMode,
@@ -33,7 +32,6 @@ import {
   PermYoloIcon,
   SendUpIcon,
   StopSquareIcon,
-  SwarmIcon,
 } from '../components/Icons';
 import { MediaAttachButton, MediaDraftChips } from '../components/MediaAttachments';
 import { TaskRefButton, TaskRefChips } from '../components/TaskRefPicker';
@@ -59,9 +57,6 @@ import { PA_PROJECT_ID, formatTokenCount, formatTokenUsage, isTaskBusy } from '.
 import { useImeGuard } from '../lib/ime';
 import {
   detectInlineRefTrigger,
-  memberMentionToken,
-  parseBoardMention,
-  replaceInlineMemberMention,
   stripInlineRefToken,
 } from '../lib/inlineRefTrigger';
 import {
@@ -92,8 +87,6 @@ export interface SessionComposerProps {
   task: TaskSummary | ChildTaskView;
   waitingForTimeline?: boolean;
   busEnabled?: boolean;
-  worker?: string;
-  members: BoardMemberCursor[];
   editing: PendingInput | null;
   needsVerifyAttemptId?: string;
   onEditDone: () => void;
@@ -630,8 +623,6 @@ interface ComposerViewProps {
   onInput?: (e: React.FormEvent<HTMLTextAreaElement>) => void;
   onCompositionStart?: () => void;
   onCompositionEnd?: () => void;
-  workerLabel?: string;
-  members?: readonly BoardMemberCursor[];
   hideRef?: boolean;
   hideMedia?: boolean;
   refIds: string[];
@@ -698,8 +689,6 @@ function ComposerView({
   onInput,
   onCompositionStart,
   onCompositionEnd,
-  workerLabel,
-  members = [],
   hideRef = false,
   hideMedia = false,
   refIds,
@@ -751,30 +740,23 @@ function ComposerView({
   const [debouncedRefQuery, setDebouncedRefQuery] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const dragDepthRef = useRef(0);
-  const slashEnabled = !workerLabel;
   const catalog = useMachines(
-    !commands && !activeProbe?.commands?.length && (standalone || (slashEnabled && value.startsWith('/'))),
+    !commands && !activeProbe?.commands?.length && (standalone || value.startsWith('/')),
   );
   const probeCommands = activeProbe?.commands?.length
     ? activeProbe.commands
     : findAgentProbe(catalog.data, machineId, effectiveAdapter)?.commands;
-  const slashMatches = slashEnabled
-    ? matchingSlashCommands(value, commands ?? probeCommands ?? [], {
-        hideRollover: hideRolloverCommand,
-        hideRef: hideRef || Boolean(workerLabel),
-      })
-    : [];
-  const showSlash = slashEnabled && slashDismissed !== value && slashMatches.length > 0;
+  const slashMatches = matchingSlashCommands(value, commands ?? probeCommands ?? [], {
+    hideRollover: hideRolloverCommand,
+    hideRef,
+  });
+  const showSlash = slashDismissed !== value && slashMatches.length > 0;
   const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;
 
   const effectiveCaret = Math.min(caret, value.length);
-  const rawInlineRefTrigger =
-    !workerLabel && !showSlash
-      ? detectInlineRefTrigger(value, effectiveCaret)
-      : null;
   const inlineRefTrigger =
-    rawInlineRefTrigger && (!hideRef || (rawInlineRefTrigger.kind === 'at' && members.length > 0))
-      ? rawInlineRefTrigger
+    !hideRef && !showSlash
+      ? detectInlineRefTrigger(value, effectiveCaret)
       : null;
   const inlineRefTriggerKey = inlineRefTrigger
     ? `${inlineRefTrigger.kind}:${inlineRefTrigger.start}:${inlineRefTrigger.end}:${inlineRefTrigger.query}`
@@ -804,16 +786,14 @@ function ComposerView({
   const inlineRefOptions = useMemo(() => {
     if (!showInlineRef || !inlineRefTrigger) return [];
     return buildInlineRefOptions({
-      triggerKind: inlineRefTrigger.kind,
       query: inlineRefTrigger.query,
-      members,
       tasks: refTasksQ.data,
       selectedIds: refIds,
       currentTaskId,
       projects,
       hideTasks: hideRef,
     });
-  }, [showInlineRef, inlineRefTrigger, members, refTasksQ.data, refIds, currentTaskId, projects, hideRef]);
+  }, [showInlineRef, inlineRefTrigger, refTasksQ.data, refIds, currentTaskId, projects, hideRef]);
 
   const clampedRefSelected =
     inlineRefOptions.length > 0 ? Math.min(refSelected, inlineRefOptions.length - 1) : 0;
@@ -889,20 +869,6 @@ function ComposerView({
   };
   const selectInlineRefOption = (option: InlineRefOption) => {
     if (!inlineRefTrigger) return;
-    if (option.kind === 'member') {
-      const insertToken = memberMentionToken(option.member, members);
-      const { text: nextText, caret: nextCaret } = replaceInlineMemberMention(
-        value,
-        inlineRefTrigger.start,
-        inlineRefTrigger.end,
-        insertToken,
-      );
-      onChange(nextText);
-      setRefSelected(0);
-      setRefDismissedKey(null);
-      focusAtCaret(nextCaret);
-      return;
-    }
     if (option.disabled) {
       toast('最多同时引用 6 个对话', 'err');
       return;
@@ -1109,28 +1075,24 @@ function ComposerView({
         />
       )}
 
-      {workerLabel ? (
-        <span className="composer-mobile-worker only-mobile">@{workerLabel}</span>
-      ) : (
-        <button
-          type="button"
-          className={`composer-mobile-tune only-mobile ${permIconKind === 'yolo' ? 'is-yolo' : ''} ${mobileSheetOpen ? 'open' : ''}`}
-          title={`${agentDisplay} · ${modelDisplay} · ${effortDisplay} · ${currentPermLabel}`}
-          aria-label="会话运行配置"
-          aria-haspopup="dialog"
-          aria-expanded={mobileSheetOpen}
-          onClick={() => setMobileSheetOpen(true)}
-        >
-          {permIconKind === 'yolo' ? (
-            <PermissionGlyph kind="yolo" size={15} />
-          ) : (
-            <SlidersHorizontal size={15} strokeWidth={1.75} />
-          )}
-          {hasMobileBadge && permIconKind !== 'yolo' && (
-            <span className={`composer-tune-dot ${ctxIsWarn ? 'is-warn' : ''}`} aria-hidden="true" />
-          )}
-        </button>
-      )}
+      <button
+        type="button"
+        className={`composer-mobile-tune only-mobile ${permIconKind === 'yolo' ? 'is-yolo' : ''} ${mobileSheetOpen ? 'open' : ''}`}
+        title={`${agentDisplay} · ${modelDisplay} · ${effortDisplay} · ${currentPermLabel}`}
+        aria-label="会话运行配置"
+        aria-haspopup="dialog"
+        aria-expanded={mobileSheetOpen}
+        onClick={() => setMobileSheetOpen(true)}
+      >
+        {permIconKind === 'yolo' ? (
+          <PermissionGlyph kind="yolo" size={15} />
+        ) : (
+          <SlidersHorizontal size={15} strokeWidth={1.75} />
+        )}
+        {hasMobileBadge && permIconKind !== 'yolo' && (
+          <span className={`composer-tune-dot ${ctxIsWarn ? 'is-warn' : ''}`} aria-hidden="true" />
+        )}
+      </button>
 
       <textarea
         ref={textareaRef}
@@ -1162,104 +1124,100 @@ function ComposerView({
       />
 
       <div className="composer-meta-bar">
-        {!workerLabel ? (
-          <div className="runtime-controls" aria-label="会话运行配置">
-            {!hideMedia && onUploadFiles && (
-              <>
-                <MediaAttachButton
-                  count={attachments.length}
-                  uploading={uploadingNames.length > 0}
-                  disabled={controlsDisabled}
-                  onSelectFiles={onUploadFiles}
-                />
-                <span className="rt-sep">·</span>
-              </>
-            )}
-
-            <div className="rt-scroll">
-              <label className={`rt-pill rt-pill-agent ${controlsDisabled ? 'is-disabled' : ''}`} title={`Agent：${agentDisplay}`}>
-                <span className="rt-pill-val">{agentDisplay}</span>
-                <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
-                <select
-                  value={effectiveAdapter}
-                  disabled={controlsDisabled || availableAdapters.length === 0}
-                  onChange={(e) => onAdapterChange(e.target.value as SessionAdapter)}
-                  aria-label="Agent"
-                >
-                  {availableAdapters.length === 0 ? (
-                    <option value="">无可用 Agent</option>
-                  ) : (
-                    availableAdapters.map((a) => (
-                      <option key={a} value={a}>
-                        {ADAPTER_LABELS[a] ?? a}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </label>
-
+        <div className="runtime-controls" aria-label="会话运行配置">
+          {!hideMedia && onUploadFiles && (
+            <>
+              <MediaAttachButton
+                count={attachments.length}
+                uploading={uploadingNames.length > 0}
+                disabled={controlsDisabled}
+                onSelectFiles={onUploadFiles}
+              />
               <span className="rt-sep">·</span>
+            </>
+          )}
 
-              <label className={`rt-pill rt-pill-model ${controlsDisabled ? 'is-disabled' : ''}`} title={`模型：${modelDisplay}`}>
-                <span className="rt-pill-val">{modelDisplay}</span>
-                <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
-                <select
-                  value={effectiveModel}
-                  disabled={controlsDisabled}
-                  onChange={(e) => onModelChange(e.target.value)}
-                  aria-label="模型"
-                >
-                  <option value="">
-                    {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
-                  </option>
-                  {modelChoices.map((mc) => (
-                    <option key={mc} value={mc}>
-                      {mc}
+          <div className="rt-scroll">
+            <label className={`rt-pill rt-pill-agent ${controlsDisabled ? 'is-disabled' : ''}`} title={`Agent：${agentDisplay}`}>
+              <span className="rt-pill-val">{agentDisplay}</span>
+              <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+              <select
+                value={effectiveAdapter}
+                disabled={controlsDisabled || availableAdapters.length === 0}
+                onChange={(e) => onAdapterChange(e.target.value as SessionAdapter)}
+                aria-label="Agent"
+              >
+                {availableAdapters.length === 0 ? (
+                  <option value="">无可用 Agent</option>
+                ) : (
+                  availableAdapters.map((a) => (
+                    <option key={a} value={a}>
+                      {ADAPTER_LABELS[a] ?? a}
                     </option>
-                  ))}
-                </select>
-              </label>
-
-              {effortChoices.length > 0 && (
-                <>
-                  <span className="rt-sep">·</span>
-                  <label className={`rt-pill rt-pill-effort ${controlsDisabled ? 'is-disabled' : ''}`} title={`思考强度：${effortDisplay}`}>
-                    <span className="rt-pill-val">{effortDisplay}</span>
-                    <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
-                    <select
-                      value={effectiveEffort}
-                      disabled={controlsDisabled}
-                      onChange={(e) => onEffortChange(e.target.value)}
-                      aria-label="思考强度"
-                    >
-                      <option value="">跟随 Agent 默认值</option>
-                      {effortChoices.map((eff) => (
-                        <option key={eff} value={eff}>
-                          {effortLabel(eff)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </>
-              )}
-            </div>
+                  ))
+                )}
+              </select>
+            </label>
 
             <span className="rt-sep">·</span>
 
-            <PermissionModeControl
-              effectiveMode={effectiveMode}
-              activeProbe={activeProbe}
-              modeChoices={modeChoices}
-              disabled={controlsDisabled}
-              onChange={onModeChange}
-            />
+            <label className={`rt-pill rt-pill-model ${controlsDisabled ? 'is-disabled' : ''}`} title={`模型：${modelDisplay}`}>
+              <span className="rt-pill-val">{modelDisplay}</span>
+              <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+              <select
+                value={effectiveModel}
+                disabled={controlsDisabled}
+                onChange={(e) => onModelChange(e.target.value)}
+                aria-label="模型"
+              >
+                <option value="">
+                  {activeProbe?.defaultModel ? `默认 (${activeProbe.defaultModel})` : '跟随 Agent 默认值'}
+                </option>
+                {modelChoices.map((mc) => (
+                  <option key={mc} value={mc}>
+                    {mc}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {effortChoices.length > 0 && (
+              <>
+                <span className="rt-sep">·</span>
+                <label className={`rt-pill rt-pill-effort ${controlsDisabled ? 'is-disabled' : ''}`} title={`思考强度：${effortDisplay}`}>
+                  <span className="rt-pill-val">{effortDisplay}</span>
+                  <ChevronDown size={10} strokeWidth={1.8} className="rt-pill-chev" aria-hidden="true" />
+                  <select
+                    value={effectiveEffort}
+                    disabled={controlsDisabled}
+                    onChange={(e) => onEffortChange(e.target.value)}
+                    aria-label="思考强度"
+                  >
+                    <option value="">跟随 Agent 默认值</option>
+                    {effortChoices.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {effortLabel(eff)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            )}
           </div>
-        ) : (
-          <span className="rt-pill">@{workerLabel}</span>
-        )}
+
+          <span className="rt-sep">·</span>
+
+          <PermissionModeControl
+            effectiveMode={effectiveMode}
+            activeProbe={activeProbe}
+            modeChoices={modeChoices}
+            disabled={controlsDisabled}
+            onChange={onModeChange}
+          />
+        </div>
 
         <div className="cfoot-acts">
-          {!workerLabel && !editing && (
+          {!editing && (
             <LodyTelemetryControl
               indicatorMode={indicatorMode}
               contextUsage={contextUsage}
@@ -1274,7 +1232,7 @@ function ComposerView({
           <VoiceInputButton
             scopeKey={
               voiceScopeKey ??
-              `${currentTaskId ?? 'standalone'}:${editingScopeKey ?? (workerLabel ? `w:${workerLabel}` : 'draft')}`
+              `${currentTaskId ?? 'standalone'}:${editingScopeKey ?? 'draft'}`
             }
             persistentDraftKey={voiceDraftKey}
             inDrawer={inDrawer}
@@ -1291,7 +1249,6 @@ function ComposerView({
       </div>
 
       {mobileSheetOpen &&
-        !workerLabel &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
@@ -1676,8 +1633,6 @@ function StandaloneComposer(props: StandaloneComposerProps) {
 function SessionComposer({
   task,
   waitingForTimeline = false,
-  worker,
-  members,
   editing,
   needsVerifyAttemptId,
   onEditDone,
@@ -1703,7 +1658,7 @@ function SessionComposer({
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const clearDeselected = useWorkbenchStore((s) => s.clearDeselectedAnnotations);
-  const draftKey = worker ? `${task.taskId}:w:${worker}` : task.taskId;
+  const draftKey = task.taskId;
   // A failed send can restore the draft after this task was closed and reopened.
   const draft = useSyncExternalStore(
     useCallback((notify) => composerDrafts.subscribe(draftKey, notify), [draftKey]),
@@ -2080,25 +2035,6 @@ function SessionComposer({
     onError: (e) => toast(errMsg(e), 'err'),
   });
 
-  const boardPost = useMutation({
-    mutationFn: (v: { submittedTaskId: string; submittedDraftKey: string; isWorkerSubView: boolean; target: string; body: string }) =>
-      api.postBoardMessage(v.submittedTaskId, { authorName: 'human', targetMention: v.target, body: v.body }),
-    onMutate: (v) => composerDrafts.get(v.submittedDraftKey),
-    onSuccess: (msg, v, submitted) => {
-      toast(msg.targetMention ? STAGE2_LABELS.boardMentionQueued : '留言已入账');
-      if (v.isWorkerSubView) {
-        composerDrafts.clearSubmitted(v.submittedDraftKey, submitted);
-      } else {
-        const cur = composerDrafts.get(v.submittedDraftKey);
-        if (submitted && cur.text === submitted.text) {
-          composerDrafts.set(v.submittedDraftKey, { ...cur, text: '' });
-        }
-      }
-      void qc.invalidateQueries({ queryKey: ['task-board', v.submittedTaskId] });
-    },
-    onError: (e) => toast(errMsg(e), 'err'),
-  });
-
   const activeAttemptId = task.activeAttemptId ?? null;
   const isStopping = useWorkbenchStore((s) => {
     if (!s.stoppingTaskIds[task.taskId]) return false;
@@ -2135,11 +2071,11 @@ function SessionComposer({
     onError: (e) => toast(errMsg(e), 'err'),
   });
 
-  const pending = followup.isPending || dispatchAnns.isPending || boardPost.isPending || saveEdit.isPending;
+  const pending = followup.isPending || dispatchAnns.isPending || saveEdit.isPending;
   const uploading = uploadingNames.length > 0;
-  const needsVerifyGate = !editing && !worker && !busy && !!needsVerifyAttemptId;
-  const hasAnnotations = !editing && !worker && openAnnotations.length > 0;
-  const hasMediaAttachments = !editing && !worker && mediaAttachments.length > 0;
+  const needsVerifyGate = !editing && !busy && !!needsVerifyAttemptId;
+  const hasAnnotations = !editing && openAnnotations.length > 0;
+  const hasMediaAttachments = !editing && mediaAttachments.length > 0;
   const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments);
   const canInjectInTurn = !hasAnnotations && !hasMediaAttachments && !refIds.length &&
     !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange;
@@ -2160,26 +2096,6 @@ function SessionComposer({
         body: msg,
       });
       return;
-    }
-    if (worker) {
-      if (!msg) return;
-      boardPost.mutate({ submittedTaskId, submittedDraftKey: draftKey, isWorkerSubView: true, target: worker, body: msg });
-      return;
-    }
-    if (msg) {
-      const mention = parseBoardMention(msg, members);
-      if (mention?.kind === 'error') {
-        toast(mention.error, 'err');
-        return;
-      }
-      if (mention?.kind === 'match') {
-        if (hasMediaAttachments) {
-          toast('看板 @成员 消息暂不支持携带媒体附件，请先移除附件再发送', 'err');
-          return;
-        }
-        boardPost.mutate({ submittedTaskId, submittedDraftKey: draftKey, isWorkerSubView: false, target: mention.target, body: mention.body });
-        return;
-      }
     }
     if (!hasPayload) return;
     if (hasAnnotations && hasMediaAttachments) {
@@ -2225,7 +2141,6 @@ function SessionComposer({
 
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
-  else if (worker) placeholder = `发给 @${worker}`;
   else if (busy && isPA) placeholder = '发消息给 Hebi8…';
   else if (busy) placeholder = runningComposerPlaceholder(runningSendMode, canInjectInTurn);
   else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或输入 @ / /ref 引用对话上下文…';
@@ -2254,7 +2169,7 @@ function SessionComposer({
       );
     }
 
-    if (busy && !worker) {
+    if (busy) {
       if (isPA) {
         if (hasPayload) {
           const directMode: FollowupMode = canInjectInTurn ? 'inject' : 'queue';
@@ -2338,11 +2253,6 @@ function SessionComposer({
               <span className="r">Esc 取消</span>
             </div>
           )}
-          {worker && !editing && (
-            <div className="cbanner" style={{ color: 'var(--muted)' }}>
-              <SwarmIcon size={12} /> 发给 <b style={{ color: 'var(--fg)' }}>@{worker}</b>
-            </div>
-          )}
           {needsVerifyGate && (
             <div className="cbanner">
               <span>上一轮中途断了，先看一眼工作区</span>
@@ -2366,7 +2276,7 @@ function SessionComposer({
         ) : undefined
       }
       chipsRow={
-        !editing && !worker && refIds.length > 0 ? (
+        !editing && refIds.length > 0 ? (
           <TaskRefChips
             selectedIds={refIds}
             onRemove={(id) => setRefIds(refIds.filter((x) => x !== id))}
@@ -2401,10 +2311,8 @@ function SessionComposer({
           submit();
         }
       }}
-      workerLabel={worker}
-      members={members}
       hideRef={!!editing}
-      hideMedia={!!editing || !!worker}
+      hideMedia={!!editing}
       refIds={refIds}
       onRefIdsChange={setRefIds}
       attachments={mediaAttachments}
@@ -2418,9 +2326,7 @@ function SessionComposer({
       voiceScopeKey={
         editing
           ? `${task.taskId}:edit:${editing.inputId}`
-          : worker
-            ? `${task.taskId}:w:${worker}`
-            : `${task.taskId}:draft`
+          : `${task.taskId}:draft`
       }
       voiceDraftKey={!editing ? draftKey : undefined}
       voiceProject={projects.find((p) => p.projectId === task.projectId) ?? null}

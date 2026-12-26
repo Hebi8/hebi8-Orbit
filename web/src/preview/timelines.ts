@@ -1,6 +1,6 @@
 import type {
   AttemptView, BootstrapResponse, ChildTaskView, DeliveryView, EventRecord, Hebi8LineNode,
-  TaskBoardResponse, TaskState, TaskSummary, TaskTimelineResponse, TaskTokenUsageSummary, TokenUsage,
+  TaskState, TaskSummary, TaskTimelineResponse, TaskTokenUsageSummary, TokenUsage,
 } from '../generated/protocol';
 import { diffFile } from './diff';
 import { blobs } from './media';
@@ -299,15 +299,6 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     return rollup;
   }
 
-  const board: TaskBoardResponse = {
-    taskId: mainId, latestSeq: 2, members: [], messages: [
-      { seq: 1, messageId: 'msg-1', taskId: mainId, projectId: 'orbit', authorName: 'human', targetMention: 'all',
-        body: '请各自记录一次断网切换前后的界面变化。', status: 'consumed', createdAt: now - 240_000 },
-      { seq: 2, messageId: 'msg-2', taskId: mainId, projectId: 'orbit', authorName: 'cache',
-        body: '图片命中本地缓存，重连期间没有空白帧。', status: 'posted', createdAt: now - 210_000 },
-    ],
-  };
-  parent.boardMessageCount = board.latestSeq;
   const second = turn(parent, '', '## 月影下的连续画布\n\n插图和阅读笔记已放在下方。展开原图可以查看细节，设计稿和笔记可以并排审阅。', {
     triggerKind: 'child_result', outputDeliveryId: deliveryId,
     tokenUsage: { input: 4_200, cachedRead: 14_200, output: 920, thought: 260 },
@@ -603,5 +594,5 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
   const merged = segment('跨目录工作流', '用跳转卡片在手记、图稿和代码之间切换。', 24, [a.id, b.id]);
   a.foldedInto = b.foldedInto = merged.id;
   segment('输入与审阅', '主会话和分屏共用同一个输入区。', 4);
-  return { timelines, raw, children, tokenUsage, board, delivery, pa, line, segment, addTask, turn };
+  return { timelines, raw, children, tokenUsage, delivery, pa, line, segment, addTask, turn };
 }

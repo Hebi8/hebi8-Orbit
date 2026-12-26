@@ -93,14 +93,11 @@ test('content digests, inline artwork, both document routes and diff counts agre
 
 test('mock writes update later immutable snapshots and stay local to one workspace', async () => {
   const mock = createPreviewApi(now);
-  const before = await mock.getBoard();
-  await mock.postBoardMessage(mainId, { targetMention: 'all', body: 'Review complete' });
-  expect((await mock.getBoard()).messages).toHaveLength(before.messages.length + 1);
-  expect((await createPreviewApi(now).getBoard()).messages).toHaveLength(before.messages.length);
   const project = (await mock.bootstrap()).projects[0];
   const part = project.parts[1];
   await mock.deleteProjectLocation(project.projectId, part.partId, part.locations[0].locationId);
   expect((await mock.bootstrap()).projects[0].parts[1].locations).toEqual([]);
+  expect((await createPreviewApi(now).bootstrap()).projects[0].parts[1].locations).toHaveLength(1);
   expect(part.locations).toHaveLength(1);
   const home = await mock.listMachineDirs('mac-node', '~');
   expect(home.path).toBe('/home/orbit');

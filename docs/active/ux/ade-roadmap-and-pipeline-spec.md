@@ -83,7 +83,7 @@ v0.3.7 已收口工作区启动快照、停滞 WebSocket 恢复、鉴权 `sha256
 
 - `reviewGate?: ReviewGateSpec` 含 `adapter/model/effort/rubric/maxRounds`。默认沿用 worker 适配器，可另选，禁止 manual 与 ssh_deploy。轮数 1–3，默认 2。Hub 负责在同父下建立 reviewer，`notifyParent=false`，最大深度仍为 1。
 - `afterTaskId` 仅选同父未归档兄弟。前置最近一次业务执行成功、无活跃回合且无锁定审查门时可立即衔接，否则等待。失败、取消、过期、待核对或审查升级的前置不能新选。对空闲的 `in_review` 兄弟，仅在表单打开后通过 `GET /api/tasks/{taskId}/transcript?limit=1` 核对最近一次业务执行，前置选择器只缓存状态。保留串行与扇出、同项目交付衔接、跨项目仅传上下文、失败级联取消。
-- 在原行标题下按需显示 `Barrier 2/3`、`ReviewGate R1/2 · in_review`、`revising` 或 `escalated`、`after → 前置标题` 等细字，关联对象可跳转。沿用「消息板 →」。门、批次和告警取[背部投影](#dto)。`ChildTaskView` 的可选 `afterTaskId/settlePolicy/barrierGroup` 从 `tasks` 读取，边触发后也能回看。未读直达与熔断只按需展开[只读预览](#peek)，不消票、不增行尾图标。
+- 在原行标题下按需显示 `Barrier 2/3`、本地化的 `审查 R1/2 · 审查中 / 修订中 / 已移交终验`、`after → 前置标题` 等细字，关联对象可跳转。默认展示全部活跃/需关注子会话与最近 3 个已完成子会话（更早已完成收折至 `展开更早 N 个已完成`），不渲染独立消息板入口或每行底部 token 行，且已移交终验（`escalated`）的静息子会话不强制标 `needs-you`。门、批次和告警取[背部投影](#dto)。`ChildTaskView` 的可选 `afterTaskId/settlePolicy/barrierGroup` 从 `tasks` 读取，边触发后也能回看。未读直达与熔断只按需展开[只读预览](#peek)，不消票、不增行尾图标。
 
 <a id="wave-3b"></a>
 ### Wave 3B · Lody PA v2/v3 与 46 次折叠审计回流
@@ -301,7 +301,7 @@ pending 显示防抖/退避剩余 `max(0, availableAtMs − now)`，到零仅表
 <a id="api"></a>
 ## 4. 后端协议与 API 增量
 
-**边界**　管理与运行态接口均在 `internal/hub/server.go` 的 `/api` 鉴权组。外部唯一窄入口仍为 `POST /api/hooks/{source}`。浏览器只访问 Hub。Hub 用现有 `BusBridge` 走本地 socket 或外接 URL，不跨模块 import，不打开 bus.db。两个库各守纯 Go `CGO_ENABLED=0`、SQLite WAL 单写者、多表写 `BEGIN IMMEDIATE`，读用只读池。禁止持有 Hub 写事务等待 daemon HTTP。沿用围栏、主备快照和旧库增量迁移。Orbit `h8o mcp-serve` 严格 **12 个工具**（7 个 `orbit_*` 加 5 个 `bus_*`），独立 busd 仍为 5 个。管理增量不进入 delegate 或 MCP。
+**边界**　管理与运行态接口均在 `internal/hub/server.go` 的 `/api` 鉴权组。外部唯一窄入口仍为 `POST /api/hooks/{source}`。浏览器只访问 Hub。Hub 用现有 `BusBridge` 走本地 socket 或外接 URL，不跨模块 import，不打开 bus.db。两个库各守纯 Go `CGO_ENABLED=0`、SQLite WAL 单写者、多表写 `BEGIN IMMEDIATE`，读用只读池。禁止持有 Hub 写事务等待 daemon HTTP。沿用围栏、主备快照和旧库增量迁移。Orbit `h8o mcp-serve` 严格 **10 个工具**（5 个 `orbit_*` 加 5 个 `bus_*`），独立 busd 仍为 5 个。管理增量不进入 delegate 或 MCP。
 
 **版本和命名**　以 [Hub 路由](../../../internal/hub/server.go)、[管理代理](../../../internal/hub/bus_handlers.go)、[门与 Webhook](../../../internal/hub/bus_gates_webhooks.go)、[桥接](../../../internal/hub/bus_bridge.go)、[DAG](../../../internal/hub/dag_orchestrator.go)、[daemon 路由](../../../busd/internal/server/server.go) 和 [模型](../../../busd/internal/model/types.go) 为当前基线。现有 presence 与 Orbit DTO 用 camelCase。现有 gates/webhooks 直接返回 Store JSON，RSS/schedule/subscribe 经原样代理，均用 **snake_case**，前端在 `lib/api.ts` 按表映射，不向旧接口发送页面的 camelCase 字段。新增公开 DTO、枚举、WS 字段进 `internal/protocol` 并登记 `registry.go`，立即 `make gen-types`，不手改生成文件。busd 独立维护内部模型和 JSON 契约测试。
 

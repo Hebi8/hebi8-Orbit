@@ -7,7 +7,7 @@ import { CardIcon } from '../components/Icons';
 import { IdeOpenButton } from '../components/IdeOpenButton';
 import { PageHeader, type PageHeaderCrumb } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
-import { cachedTaskSummary, useBoard, useTaskChildren, useTimeline } from '../hooks/queries';
+import { cachedTaskSummary, useTaskChildren, useTimeline } from '../hooks/queries';
 import { ApiError, api, errMsg } from '../lib/api';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import {
@@ -29,7 +29,6 @@ import { resolveMachineSshAlias, resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths, replaceHash } from '../lib/router';
 import { workspaceKey } from '../preview/mode';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-import { BoardPanel } from './BoardPanel';
 import { ChildSessionDrawer } from './ChildSessionDrawer';
 import { RightCard } from './RightCard';
 import { LoadingConversation, SessionConversation } from './SessionConversation';
@@ -143,8 +142,6 @@ export function SessionPage({
   const isPA = task?.projectId === PA_PROJECT_ID;
   const isVirtual = isVirtualProject(task?.projectId);
 
-  const boardOpen = useWorkbenchStore((s) => s.boardOpen);
-  const setBoardOpen = useWorkbenchStore((s) => s.setBoardOpen);
   const cardOpen = useWorkbenchStore((s) => s.rightCardOpen);
   const setCardOpen = useWorkbenchStore((s) => s.setRightCardOpen);
   const mobileDock = useWorkbenchStore((s) => s.mobileDockOpen);
@@ -189,12 +186,7 @@ export function SessionPage({
   const hasSwarm = !isChildSession && !isPA && (members.length > 0 || (task?.workerCount ?? 0) > 0);
   const childrenQ = useTaskChildren(taskId, !!tl && !isChildSession && !isPA);
   const childrenList = isChildSession || isPA ? EMPTY_CHILDREN : (childrenQ.data?.children ?? tl?.children ?? EMPTY_CHILDREN);
-  const hasBoardMessages = !isChildSession && !isPA && (tl?.boardMessageCount ?? 0) > 0;
-  const boardQ = useBoard(
-    taskId,
-    !isChildSession && !isPA && (hasSwarm || childrenList.length > 0 || (task?.childCount ?? 0) > 0 || hasBoardMessages || boardOpen || !!worker),
-  );
-  const allMembers = isChildSession ? [] : (boardQ.data?.members ?? members);
+  const allMembers = isChildSession ? [] : members;
   const nativeMembers = useMemo(() => allMembers.filter((m) => !m.workerTaskId), [allMembers]);
 
   // Max depth = 1: child sessions never open a grandchild drawer.
@@ -232,18 +224,13 @@ export function SessionPage({
     }
   }, [upgradedChildId, worker, taskId, tlq.isPlaceholderData]);
 
-  useEffect(() => {
-    if (effectiveWorker) setBoardOpen(true);
-  }, [effectiveWorker, setBoardOpen]);
-
-  // Mutual exclusion: opening ChildSessionDrawer collapses BoardPanel / mobileDock.
+  // Mutual exclusion: opening ChildSessionDrawer collapses mobileDock / manual card state.
   useEffect(() => {
     if (childDrawerOpen) {
-      setBoardOpen(false);
       setMobileDock(false);
       setManualCardOpen(false);
     }
-  }, [childDrawerOpen, setBoardOpen, setMobileDock]);
+  }, [childDrawerOpen, setMobileDock]);
 
   useEffect(() => {
     if (childId) setActiveNativeMemberName(null);
@@ -608,12 +595,12 @@ export function SessionPage({
   const hasCardContent =
     !!latestCode ||
     sessionArtifacts.length > 0 ||
-    (!isChildSession && (childrenList.length > 0 || hasSwarm || (boardQ.data?.messages?.length ?? 0) > 0)) ||
+    (!isChildSession && (childrenList.length > 0 || hasSwarm)) ||
     tl.sources.length > 0 ||
     (!isVirtual && !!project);
   const cardVisible = hasCardContent ? cardOpen : manualCardOpen;
   const drilledMember = effectiveWorker ? allMembers.find((m) => m.memberName === effectiveWorker) : undefined;
-  const dockMode: 'board' | 'card' | null = childDrawerOpen ? null : boardOpen ? 'board' : cardVisible ? 'card' : null;
+  const dockVisible = !childDrawerOpen && cardVisible;
 
   const openChildDrawer = (cid: string) => {
     if (isChildSession) {
@@ -621,7 +608,6 @@ export function SessionPage({
       return;
     }
     setActiveNativeMemberName(null);
-    setBoardOpen(false);
     setMobileDock(false);
     navigate(paths.session(taskId, undefined, cid));
   };
@@ -633,7 +619,6 @@ export function SessionPage({
       return;
     }
     if (childId || worker) navigate(paths.session(taskId));
-    setBoardOpen(false);
     setMobileDock(false);
     setActiveNativeMemberName(member.memberName);
   };
@@ -790,7 +775,7 @@ export function SessionPage({
             )}
             <button
               type="button"
-              className={`ib ${!childDrawerOpen && cardVisible && !boardOpen ? 'on' : ''} no-mobile`}
+              className={`ib ${!childDrawerOpen && cardVisible ? 'on' : ''} no-mobile`}
               title="右侧浮卡"
               aria-label="右侧浮卡"
               onClick={() => {
@@ -800,11 +785,7 @@ export function SessionPage({
                   else setManualCardOpen(true);
                   return;
                 }
-                if (boardOpen) {
-                  setBoardOpen(false);
-                  if (hasCardContent) setCardOpen(true);
-                  else setManualCardOpen(true);
-                } else if (hasCardContent) {
+                if (hasCardContent) {
                   setCardOpen(!cardOpen);
                 } else {
                   setManualCardOpen(!manualCardOpen);
@@ -820,7 +801,6 @@ export function SessionPage({
               aria-label="会话上下文"
               onClick={() => {
                 if (childDrawerOpen) closeChildDrawer();
-                setBoardOpen(false);
                 setMobileDock(true);
               }}
             >
@@ -1046,50 +1026,24 @@ export function SessionPage({
             />
           </>
         ) : (
-          (dockMode || mobileDock) && (
+          (dockVisible || mobileDock) && (
             <div
-              className={`dock ${dockMode === 'card' || (!dockMode && mobileDock) ? 'has-card' : ''} ${mobileDock ? 'mobile-open' : ''}`}
+              className={`dock has-card ${mobileDock ? 'mobile-open' : ''}`}
               onClick={(e) => {
                 if (e.target === e.currentTarget) setMobileDock(false);
               }}
             >
-              {boardOpen ? (
-                <BoardPanel
-                  taskId={taskId}
-                  displayOnly={tlq.isPlaceholderData}
-                  parentTaskTitle={task.title}
-                  board={boardQ.data}
-                  fallbackMembers={members}
-                  childrenList={childrenList}
-                  machines={boot.machines}
-                  hubCurrentMachineId={boot.setup?.currentMachineId}
-                  machineId={sessionFileCtx.machineId}
-                  worktreePath={sessionFileCtx.worktreePath}
-                  ideScheme={sessionFileCtx.ideScheme}
-                  inboxByTask={inboxByTask}
-                  worker={effectiveWorker}
-                  onOpenChild={openChildDrawer}
-                  onSelectMember={openNativeMemberDrawer}
-                  onClose={() => {
-                    setBoardOpen(false);
-                    setMobileDock(false);
-                  }}
-                />
-              ) : (
-                <RightCard
-                  key={taskId}
-                  tl={tl}
-                  displayOnly={tlq.isPlaceholderData}
-                  project={project}
-                  boot={boot}
-                  board={boardQ.data}
-                  childrenList={childrenList}
-                  inboxByTask={inboxByTask}
-                  onOpenBoard={() => setBoardOpen(true)}
-                  onOpenChild={openChildDrawer}
-                  onSelectMember={openNativeMemberDrawer}
-                />
-              )}
+              <RightCard
+                key={taskId}
+                tl={tl}
+                displayOnly={tlq.isPlaceholderData}
+                project={project}
+                boot={boot}
+                childrenList={childrenList}
+                inboxByTask={inboxByTask}
+                onOpenChild={openChildDrawer}
+                onSelectMember={openNativeMemberDrawer}
+              />
             </div>
           )
         )}

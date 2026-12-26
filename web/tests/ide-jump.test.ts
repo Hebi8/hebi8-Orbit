@@ -1,17 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ChildTaskView, DeliveryView, MachineView, ProjectView } from '../src/generated/protocol.ts';
+import type { DeliveryView, MachineView, ProjectView } from '../src/generated/protocol.ts';
 import {
   IDE_OPTIONS,
   buildFileIDEJump,
   buildProjectIDEJump,
   orderedIdeOptions,
-  resolveBoardMessageFileContext,
   resolveClientLocalMachineId,
   resolveSessionFileContext,
 } from '../src/lib/ide.ts';
-
-import { makeChild } from './support/sessionFixtures.ts';
 
 test('buildFileIDEJump generates local and Remote-SSH URIs for Cursor, VS Code, Antigravity, and Zed with exact SSH alias precedence', () => {
   const machines: MachineView[] = [
@@ -331,43 +328,6 @@ test('buildFileIDEJump generates local and Remote-SSH URIs for Cursor, VS Code, 
       machines,
     }),
     { machineId: 'aux-node', worktreePath: '/home/orbit/wt/dlv', ideScheme: 'zed' },
-  );
-
-  // 8. BoardPanel sender scoping: child senders use their own machineId and NEVER inherit parent worktreePath (even same machine)
-  const boardChildren: ChildTaskView[] = [
-    makeChild({ taskId: 'tsk_c_remote', parentTaskId: 'tsk_p', title: 'Aux Worker', machineId: 'aux-node' }),
-    makeChild({ taskId: 'tsk_c_same', parentTaskId: 'tsk_p', title: 'Same Host Child', machineId: 'hub-node' }),
-  ];
-  assert.deepEqual(
-    resolveBoardMessageFileContext({
-      authorName: 'human',
-      parentTaskId: 'tsk_p',
-      parentTaskTitle: 'Main Task',
-      parentMachineId: 'hub-node',
-      parentWorktreePath: '/home/orbit/parent-wt',
-      childrenList: boardChildren,
-    }),
-    { machineId: 'hub-node', worktreePath: '/home/orbit/parent-wt' },
-  );
-  assert.deepEqual(
-    resolveBoardMessageFileContext({
-      authorName: 'tsk_c_remote',
-      parentTaskId: 'tsk_p',
-      parentMachineId: 'hub-node',
-      parentWorktreePath: '/home/orbit/parent-wt',
-      childrenList: boardChildren,
-    }),
-    { machineId: 'aux-node', worktreePath: undefined },
-  );
-  assert.deepEqual(
-    resolveBoardMessageFileContext({
-      authorName: 'Same Host Child',
-      parentTaskId: 'tsk_p',
-      parentMachineId: 'hub-node',
-      parentWorktreePath: '/home/orbit/parent-wt',
-      childrenList: boardChildren,
-    }),
-    { machineId: 'hub-node', worktreePath: undefined },
   );
 });
 

@@ -127,7 +127,6 @@ describe('PA/Hebi8 hides /rollover slash command while ordinary sessions keep it
         { client: qc },
         createElement(Composer, {
           task: { ...baseTask, taskId: `tsk_${projectId}`, projectId },
-          members: [],
           editing: null,
           onEditDone: () => {},
           commands: [{ name: 'compact', description: 'Compact', source: 'acp' }],
@@ -166,7 +165,6 @@ describe('PA/Hebi8 hides /rollover slash command while ordinary sessions keep it
             { client: qc },
             createElement(Composer, {
               task: { ...baseTask, taskId: 'tsk_deploy', projectId: 'demo', preferredAdapter: 'ssh_deploy' },
-              members: [],
               editing: null,
               onEditDone: () => {},
               commands: [{ name: 'compact', description: 'Compact', source: 'acp' }],

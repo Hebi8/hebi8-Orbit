@@ -26,6 +26,19 @@ function ChildPeek({ mailboxId, label, msgId, summary }: {
   </div>;
 }
 
+const REVIEW_GATE_STATE_LABELS: Record<string, string> = {
+  approved: '已通过',
+  escalated: '已移交终验',
+  in_review: '审查中',
+  revising: '修订中',
+  arbitrating: '仲裁中',
+  active: '待审查',
+};
+
+function reviewGateStateLabel(state: string): string {
+  return REVIEW_GATE_STATE_LABELS[state] ?? state;
+}
+
 export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
   child: ChildTaskView;
   siblings: ChildTaskView[];
@@ -46,16 +59,10 @@ export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
   const mailboxId = 'task:' + taskId;
   const unread = sample?.mailboxes.find((m) => m.mailboxId === mailboxId)?.unreadDirect;
   const alerts = sample?.recentAlerts.filter((a) => a.taskId === taskId && a.open && a.reason === 'hop_ttl_circuit_breaker');
-  const attention = alerts?.length || gate?.state === 'escalated';
-  const review = gate && `ReviewGate R${gate.currentRound}/${gate.maxRounds} · ${gate.state}`;
+  const attention = Boolean(alerts?.length);
+  const review = gate && `审查 R${gate.currentRound}/${gate.maxRounds} · ${reviewGateStateLabel(gate.state)}`;
   const childUsage = formatTokenUsage(child.tokenUsage);
   const coldResets = child.coldResetCount ?? 0;
-  const childTokenText =
-    coldResets > 0 && childUsage
-      ? `冷恢复 ${coldResets} · ${childUsage.text}`
-      : coldResets > 0
-        ? `冷恢复 ${coldResets}`
-        : childUsage?.text ?? null;
   const childTokenTitle =
     coldResets > 0 && childUsage
       ? `冷恢复 ${coldResets} 次 · ${childUsage.title}`
@@ -85,15 +92,6 @@ export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
         <ChildPeek key={alert.alertKey + '/' + id} mailboxId={mailboxId} msgId={id}
           label={'Hop-TTL 熔断' + (alert.msgIds.length > 1 ? ' ' + (i + 1) : '')} summary={alert.summary} />
       )))}
-      {childTokenText && (
-        <span
-          className={`child-token-meta mono${coldResets > 0 ? ' is-anomaly' : ''}`}
-          data-child-token-usage=""
-          title={childTokenTitle}
-        >
-          {childTokenText}
-        </span>
-      )}
     </div>
   </div>;
 }

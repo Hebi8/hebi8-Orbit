@@ -8,6 +8,7 @@ import { api, ApiError } from '../src/lib/api';
 import { defaultCurfew } from '../src/lib/orbit';
 import { PAPage } from '../src/pages/PAPage';
 import { createPreviewApi } from '../src/preview/api';
+import { ChildSessionRow } from '../src/session/ChildSessionRow';
 import { RightCard } from '../src/session/RightCard';
 import { SessionPage } from '../src/session/SessionPage';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
@@ -39,7 +40,7 @@ const render = async (element, ready = true) => {
   await tick();
 };
 const card = async (id, opts = {}) => render(h(RightCard, {
-  key: id, tl: await mock.getTaskTimeline(id), boot, onOpenBoard: vi.fn(), ...opts,
+  key: id, tl: await mock.getTaskTimeline(id), boot, ...opts,
 }));
 const phase = (previewPhase) => act(async () => store.setState({ previewPhase }));
 
@@ -51,7 +52,7 @@ beforeEach(async () => {
   window.history.replaceState(null, '', '/#/');
   localStorage.clear();
   store.setState({ curfewCutoff: defaultCurfew, curfewActive: false, previewPhase: null, wsStatus: 'live',
-    hubLatency: 12, seenTasks: {}, boardOpen: false, rightCardOpen: true, toast: null, review: null });
+    hubLatency: 12, seenTasks: {}, rightCardOpen: true, toast: null, review: null });
   mock = createPreviewApi();
   Object.assign(api, mock);
   boot = await api.bootstrap();
@@ -318,7 +319,7 @@ test('first child uses the worker adapter by default, excludes unsupported roles
   expect(list.mock.calls.filter(([id]) => id === 'field').length).toBeGreaterThan(1);
   expect(get('.child-form')).toBeNull();
   expect(get('.child-row').textContent).toContain('检查采样文件');
-  expect(get('.child-row').textContent).toContain('ReviewGate R0/2 · active');
+  expect(get('.child-row').textContent).toContain('审查 R0/2 · 待审查');
   const child = (await mock.listChildren('field')).children[0];
   for (const id of [child.taskId, 'hebi8', 'archive']) {
     await card(id);
@@ -377,12 +378,11 @@ test('inline review gate scopes predecessors to eligible siblings and keeps the 
 });
 
 test('one trailing mark, durable and live edges, short circuit and exact hop peek without tickets or ACKs', async () => {
-  const board = vi.fn();
   const peek = vi.spyOn(api, 'peekBusMessages');
   const children = (await mock.listChildren('lunar')).children;
   delete children.find((c) => c.taskId === 'serial').afterTaskId;
   const before = await mock.getBusBackplane();
-  await card('lunar', { childrenList: children, onOpenBoard: board });
+  await card('lunar', { childrenList: children });
   expect(peek).not.toHaveBeenCalled();
   for (const row of all('.child-row')) {
     expect(all('.frow > .smark', row)).toHaveLength(1);
@@ -390,12 +390,15 @@ test('one trailing mark, durable and live edges, short circuit and exact hop pee
     expect(get('.frow', row).children).toHaveLength(2);
   }
   expect(host.textContent).toContain('Barrier 1/2 · 短路');
-  expect(host.textContent).toContain('ReviewGate R2/2 · escalated');
+  expect(host.textContent).toContain('审查 R2/2 · 已移交终验');
   const links = all('.child-relations a').map((a) => [a.textContent, a.getAttribute('href')]);
   expect(links).toContainEqual(['after → 缓存交叉审查', '#/t/reviewer']);
   expect(links).toContainEqual(['after → Blob 不可变本地缓存', '#/t/cache']);
-  expect(links).toContainEqual(['ReviewGate R1/2 · in_review', '#/t/reviewer']);
-  const toggle = button('未读直达 1 · 查看');
+  expect(links).toContainEqual(['审查 R1/2 · 审查中', '#/t/reviewer']);
+  expect(host.textContent).not.toContain('消息板');
+  expect(get('[data-child-token-usage]')).toBeNull();
+  const cacheRow = all('.child-row').find((row) => get('.frow .ell', row)?.textContent === 'Blob 不可变本地缓存');
+  const toggle = button('未读直达 1 · 查看', cacheRow);
   await click(toggle);
   expect(peek).toHaveBeenCalledExactlyOnceWith({ mailboxId: 'task:cache', afterSeq: 0, limit: 20 });
   expect(get('.child-peek').textContent).toContain('请核对分屏中的图片');
@@ -406,8 +409,6 @@ test('one trailing mark, durable and live edges, short circuit and exact hop pee
   expect(get('.child-peek').textContent).toContain('静默');
   const after = await mock.getBusBackplane();
   for (const key of ['mailboxes', 'wakeTickets', 'subscriptions', 'counts']) expect(after[key]).toEqual(before[key]);
-  await click(button('消息板 (2) →'));
-  expect(board).toHaveBeenCalledOnce();
 });
 
 test('offline submission fails immediately without resuming on reconnect', async () => {
@@ -441,11 +442,156 @@ test('viewing and confirming a worker gap never promotes it or sends a prompt', 
   expect(followup).not.toHaveBeenCalled();
 });
 
-test('each parent has its own board after adding the first child', async () => {
-  const before = await mock.getBoard('lunar');
-  const { task } = await mock.spawnChild('field', { goal: 'New child' });
-  expect((await mock.getBoard('field')).messages).toEqual([]);
-  await mock.postBoardMessage('field', { body: 'Independent board', targetMention: 'all' });
-  expect((await mock.getBoard(task.taskId)).messages).toMatchObject([{ body: 'Independent board', projectId: 'notes' }]);
-  expect(await mock.getBoard('lunar')).toEqual(before);
+test('RightCard shows active/attention children plus latest 3 settled children by default and toggles older completed rows', async () => {
+  const baseChild = (overrides) => ({
+    taskId: 'c-base',
+    projectId: 'orbit',
+    parentTaskId: 'lunar',
+    title: 'Base',
+    goal: 'Goal',
+    state: 'done',
+    deliveryCount: 0,
+    attemptCount: 1,
+    openApprovalCount: 0,
+    version: 1,
+    readyVersion: 1,
+    seenReadyVersion: 1,
+    createdAt: 1000,
+    updatedAt: 1000,
+    tokenUsage: { input: 5000, output: 300 },
+    ...overrides,
+  });
+
+  const children = [
+    baseChild({ taskId: 'c-run', title: 'Live Worker', state: 'running', activeAttemptId: 'att-run', updatedAt: 100 }),
+    baseChild({ taskId: 'c-fail', title: 'Failed Worker', state: 'failed', updatedAt: 200 }),
+    baseChild({ taskId: 'spacing', title: 'Alerted Worker', state: 'done', updatedAt: 300 }),
+    baseChild({ taskId: 'c-s1', title: 'Done Oldest', state: 'done', createdAt: 100, updatedAt: 1000 }),
+    baseChild({ taskId: 'c-s2', title: 'Done Newest', state: 'done', createdAt: 500, updatedAt: 5000 }),
+    baseChild({ taskId: 'c-s3', title: 'Done Tie Older', state: 'done', createdAt: 300, updatedAt: 3000 }),
+    baseChild({ taskId: 'c-s4', title: 'Done Tie Newer', state: 'done', createdAt: 400, updatedAt: 3000 }),
+    baseChild({ taskId: 'c-s5', title: 'Done Second Oldest', state: 'done', createdAt: 200, updatedAt: 2000 }),
+  ];
+
+  await card('lunar', { childrenList: children });
+  const subsToggle = all('.fsec-toggle').find((b) => b.textContent.includes('协作子会话'));
+  expect(get('.fsec-cnt', subsToggle).textContent).toBe('8');
+  expect(host.textContent).not.toContain('消息板');
+  expect(get('[data-child-token-usage]')).toBeNull();
+
+  const defaultTitles = all('.child-row .frow .ell').map((el) => el.textContent);
+  expect(defaultTitles).toEqual([
+    'Alerted Worker',
+    'Failed Worker',
+    'Live Worker',
+    'Done Newest',
+    'Done Tie Newer',
+    'Done Tie Older',
+  ]);
+  const expandBtn = button('展开更早 2 个已完成');
+  expect(expandBtn).not.toBeNull();
+  expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+
+  await click(expandBtn);
+  const expandedTitles = all('.child-row .frow .ell').map((el) => el.textContent);
+  expect(expandedTitles).toEqual([
+    'Alerted Worker',
+    'Failed Worker',
+    'Live Worker',
+    'Done Newest',
+    'Done Tie Newer',
+    'Done Tie Older',
+    'Done Second Oldest',
+    'Done Oldest',
+  ]);
+  const collapseBtn = button('收起更早已完成');
+  expect(collapseBtn).not.toBeNull();
+  expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
+
+  // Switching to another task resets the expanded state.
+  await click(collapseBtn);
+  expect(all('.child-row')).toHaveLength(6);
+  await click(button('展开更早 2 个已完成'));
+  expect(all('.child-row')).toHaveLength(8);
+  await render(h(RightCard, {
+    tl: await mock.getTaskTimeline('field'),
+    boot,
+    childrenList: children.map((c) => ({ ...c, parentTaskId: 'field' })),
+  }));
+  expect(all('.child-row')).toHaveLength(6);
+  expect(button('展开更早 2 个已完成').getAttribute('aria-expanded')).toBe('false');
+});
+
+test('ChildSessionRow does not mark settled escalated workers as needs-you, while preserving needs-you for open hop-TTL alerts', async () => {
+  const settledWorker = {
+    taskId: 'c-esc',
+    projectId: 'orbit',
+    parentTaskId: 'lunar',
+    title: 'Escalated Worker',
+    goal: 'Finish implementation',
+    state: 'done',
+    deliveryCount: 1,
+    attemptCount: 2,
+    openApprovalCount: 0,
+    version: 2,
+    readyVersion: 2,
+    seenReadyVersion: 2,
+    createdAt: 1000,
+    updatedAt: 2000,
+    tokenUsage: { input: 12000, output: 800 },
+  };
+  const baseSample = {
+    mailboxes: [],
+    wakeupEdges: [],
+    barriers: [],
+    subscriptions: [],
+    schedules: [],
+    wakeGates: [],
+    recentFeedItems: [],
+    wakeTickets: [],
+    reviewGates: [{
+      parentTaskId: 'lunar',
+      workerTaskId: 'c-esc',
+      adapter: 'codex',
+      currentRound: 2,
+      maxRounds: 2,
+      state: 'escalated',
+      updatedAt: 2000,
+    }],
+    recentAlerts: [],
+  };
+
+  await render(h(ChildSessionRow, {
+    child: settledWorker,
+    siblings: [settledWorker],
+    sample: baseSample,
+    mark: null,
+    onOpen: vi.fn(),
+  }));
+  expect(host.textContent).toContain('审查 R2/2 · 已移交终验');
+  expect(get('[data-child-token-usage]')).toBeNull();
+  expect(get('[data-status-mark="needs-you"]')).toBeNull();
+  expect(get('.smark').getAttribute('data-status-mark')).toBeNull();
+
+  await render(h(ChildSessionRow, {
+    child: settledWorker,
+    siblings: [settledWorker],
+    sample: {
+      ...baseSample,
+      recentAlerts: [{
+        seq: 99,
+        taskId: 'c-esc',
+        alertKey: 'hop-c-esc',
+        reason: 'hop_ttl_circuit_breaker',
+        title: '自动跳数熔断',
+        summary: '已触发跳数熔断',
+        msgIds: ['m-1'],
+        open: true,
+        createdAt: 2100,
+      }],
+    },
+    mark: null,
+    onOpen: vi.fn(),
+  }));
+  expect(get('[data-status-mark="needs-you"]')).not.toBeNull();
 });

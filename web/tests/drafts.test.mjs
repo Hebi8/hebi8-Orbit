@@ -68,7 +68,7 @@ test('Composer flushes uncommitted DOM textarea value on pagehide/beforeunload u
       createElement(
         QueryClientProvider,
         { client },
-        createElement(Composer, { task, members: [], editing: null, onEditDone: () => {} }),
+        createElement(Composer, { task, editing: null, onEditDone: () => {} }),
       ),
     );
   });
@@ -92,7 +92,6 @@ test('Composer flushes uncommitted DOM textarea value on pagehide/beforeunload u
         { client },
         createElement(Composer, {
           task: { ...task, taskId: 'edit-task' },
-          members: [],
           editing: {
             inputId: 'inp-1',
             taskId: 'edit-task',

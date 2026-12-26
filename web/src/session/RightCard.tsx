@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Brain, Check, Clock, FileText, Link2, MessageSquare, Plus, Rss, ShieldCheck, X } from 'lucide-react';
 import type {
@@ -7,13 +7,12 @@ import type {
   ChildTaskView,
   InboxItemView,
   ProjectView,
-  TaskBoardResponse,
   TaskSourceKind,
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { ContextSection } from '../components/ContextSection';
 import { DecisionSection } from '../components/DecisionSection';
-import { ArtIcon, DiffIcon, SwarmIcon } from '../components/Icons';
+import { ArtIcon, DiffIcon } from '../components/Icons';
 import { StatusMark } from '../components/StatusMark';
 import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
 import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
@@ -30,6 +29,7 @@ import {
   childSessionMark,
   cleanMachineName,
   hhmm,
+  isChildStateLive,
   memberStateLabel,
   type SessionMark,
 } from '../lib/format';
@@ -40,6 +40,7 @@ import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore
 
 const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
 const COLLAPSED_STORAGE_KEY = workspaceKey('orbit.rightCardCollapsed');
+const MAX_DEFAULT_SETTLED_SUBS = 3;
 
 function readCollapsedMap(): Record<string, boolean> {
   try {
@@ -88,10 +89,8 @@ export function RightCard({
   displayOnly = false,
   project,
   boot,
-  board,
   childrenList,
   inboxByTask,
-  onOpenBoard,
   onOpenChild,
   onSelectMember,
 }: {
@@ -99,10 +98,8 @@ export function RightCard({
   displayOnly?: boolean;
   project?: ProjectView;
   boot: BootstrapResponse;
-  board?: TaskBoardResponse;
   childrenList?: ChildTaskView[];
   inboxByTask?: ReadonlyMap<string, InboxItemView[]>;
-  onOpenBoard: () => void;
   onOpenChild?: (childTaskId: string) => void;
   onSelectMember?: (member: BoardMemberCursor) => void;
 }) {
@@ -114,6 +111,7 @@ export function RightCard({
   const readOnly = useResting() || displayOnly;
   const childLocked = useWorkReadOnly(displayOnly);
   const [creating, setCreating] = useState(false);
+  const [showAllSubs, setShowAllSubs] = useState(false);
   const [adding, setAdding] = useState(false);
   const [armCancelSchedId, setArmCancelSchedId] = useState<string | null>(null);
   const [kind, setKind] = useState<WritableSourceKind>('link');
@@ -124,6 +122,10 @@ export function RightCard({
   const isChildSession = !!tl.task.parentTaskId;
   const isScratch = tl.task.projectId === SCRATCH_PROJECT_ID;
   const isPA = tl.task.projectId === PA_PROJECT_ID;
+
+  useEffect(() => {
+    setShowAllSubs(false);
+  }, [taskId]);
 
   const toggleSec = (key: string) => {
     setCollapsedMap((prev) => {
@@ -149,14 +151,38 @@ export function RightCard({
   const openDiffComments = tl.annotations.filter((a) => a.status === 'open' && a.source !== 'ryugi').length;
 
   const sessionArtifacts = collectSessionArtifacts(tl);
-  const allMembers = board?.members ?? tl.boardMembers;
+  const allMembers = tl.boardMembers ?? [];
   const nativeMembers = allMembers.filter((m) => !m.workerTaskId);
   const effectiveChildren = isChildSession || isPA ? [] : (childrenList ?? tl.children ?? []);
   const totalSubs = effectiveChildren.length + nativeMembers.length;
-  const boardMsgCount = Math.max(board?.messages?.length ?? 0, tl.boardMessageCount ?? 0);
   const canCreate = !isChildSession && !isPA && !tl.task.archivedAt;
-  const showSubsSection = canCreate || (!isChildSession && !isPA && (totalSubs > 0 || tl.task.workerCount > 0 || boardMsgCount > 0));
+  const showSubsSection = canCreate || (!isChildSession && !isPA && (totalSubs > 0 || tl.task.workerCount > 0));
   const projection = useBusBackplane(boot, true, creating);
+  const openHopAlertTaskIds = new Set(
+    (projection.data?.recentAlerts ?? [])
+      .filter((a) => a.open && a.reason === 'hop_ttl_circuit_breaker')
+      .map((a) => a.taskId),
+  );
+  const childEntries = effectiveChildren.map((child) => {
+    const mark = childSessionMark(child, inboxByTask?.get(child.taskId), seenTasks);
+    const pinnedVisible =
+      isChildStateLive(child.state) ||
+      Boolean(child.activeAttemptId) ||
+      mark !== null ||
+      openHopAlertTaskIds.has(child.taskId);
+    return { child, mark, pinnedVisible };
+  });
+  const byRecencyDesc = (
+    a: { child: ChildTaskView },
+    b: { child: ChildTaskView },
+  ) => (b.child.updatedAt - a.child.updatedAt) || (b.child.createdAt - a.child.createdAt);
+  const pinnedChildren = childEntries.filter((e) => e.pinnedVisible).sort(byRecencyDesc);
+  const settledChildren = childEntries.filter((e) => !e.pinnedVisible).sort(byRecencyDesc);
+  const visibleChildren = [
+    ...pinnedChildren,
+    ...(showAllSubs ? settledChildren : settledChildren.slice(0, MAX_DEFAULT_SETTLED_SUBS)),
+  ];
+  const hiddenSettledCount = Math.max(0, settledChildren.length - MAX_DEFAULT_SETTLED_SUBS);
   const wakeBindings = getTaskWakeBindings(projection.data, taskId);
   const totalWakeups =
     wakeBindings.schedules.length + wakeBindings.subscriptions.length + wakeBindings.wakeGates.length;
@@ -295,9 +321,9 @@ export function RightCard({
         >
           {canCreate && creating && <ChildTaskForm key={taskId} boot={boot} parent={tl.task} siblings={effectiveChildren}
             gates={projection.isError ? undefined : projection.data?.reviewGates} readOnly={childLocked} onClose={() => setCreating(false)} />}
-          {effectiveChildren.map((child) => (
+          {visibleChildren.map(({ child, mark }) => (
             <ChildSessionRow key={child.taskId} child={child} siblings={effectiveChildren} sample={projection.data}
-              mark={childSessionMark(child, inboxByTask?.get(child.taskId), seenTasks)}
+              mark={mark}
               onOpen={() => {
                 if (onOpenChild) onOpenChild(child.taskId);
                 else navigate(paths.session(taskId, undefined, child.taskId));
@@ -321,9 +347,14 @@ export function RightCard({
               <StatusMark mark={nativeMemberMark(m)} />
             </button>
           ))}
-          {(effectiveChildren.length > 0 || nativeMembers.length > 0 || boardMsgCount > 0) && (
-            <button type="button" className="flink" onClick={onOpenBoard}>
-              <SwarmIcon size={12} /> 消息板{boardMsgCount > 0 ? ` (${boardMsgCount})` : ''} →
+          {hiddenSettledCount > 0 && (
+            <button
+              type="button"
+              className="flink faint"
+              aria-expanded={showAllSubs}
+              onClick={() => setShowAllSubs((v) => !v)}
+            >
+              {showAllSubs ? '收起更早已完成' : `展开更早 ${hiddenSettledCount} 个已完成`}
             </button>
           )}
         </ContextSection>

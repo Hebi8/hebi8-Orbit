@@ -40,7 +40,6 @@ import type {
   ArchiveTaskResponse,
   AttemptRawEventsResponse,
   BindScratchTaskResponse,
-  BoardMessage,
   BootstrapResponse,
   CancelTaskResponse,
   ClaimAuthHandoffResponse,
@@ -114,7 +113,6 @@ import type {
   PairClientResponse,
   PairingCodeStatusResponse,
   PendingInput,
-  PostBoardMessageRequest,
   ProjectLocationView,
   ProjectPartView,
   ProjectSuggestionsResponse,
@@ -134,7 +132,6 @@ import type {
   TailscaleDisableResponse,
   TailscaleEnableRequest,
   TailscaleEnableResponse,
-  TaskBoardResponse,
   TaskContextDecisionsResponse,
   TaskContextInputsResponse,
   TaskHumanNotifyStateResponse,
@@ -792,22 +789,6 @@ export const api = {
 
   dispatchAnnotations(taskId: string, req: DispatchAnnotationsRequest): Promise<DispatchAnnotationsResponse> {
     return apiFetch<DispatchAnnotationsResponse>(`/api/tasks/${enc(taskId)}/dispatch-annotations`, {
-      method: 'POST',
-      json: req,
-      idempotencyKey: makeIdempotencyKey(),
-    });
-  },
-
-  getBoard(taskId: string, opts?: { beforeSeq?: number; limit?: number }): Promise<TaskBoardResponse> {
-    const params = new URLSearchParams();
-    if (opts?.beforeSeq && opts.beforeSeq > 0) params.set('beforeSeq', String(opts.beforeSeq));
-    if (opts?.limit && opts.limit > 0) params.set('limit', String(opts.limit));
-    const q = params.toString();
-    return apiFetch<TaskBoardResponse>(`/api/tasks/${enc(taskId)}/board${q ? `?${q}` : ''}`);
-  },
-
-  postBoardMessage(taskId: string, req: PostBoardMessageRequest): Promise<BoardMessage & { dispatched?: boolean }> {
-    return apiFetch<BoardMessage & { dispatched?: boolean }>(`/api/tasks/${enc(taskId)}/board/messages`, {
       method: 'POST',
       json: req,
       idempotencyKey: makeIdempotencyKey(),

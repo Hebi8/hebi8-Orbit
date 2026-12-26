@@ -30,7 +30,7 @@ export function WorkerStream({
         <div className="drill-banner">
           <div className="in">
             <span className={`sd ${live ? 'run' : 'done'}`} />
-            正在查看 <b>@{worker}</b> {hasPrivateStream ? '的完整思考与工具流' : '的共享消息板与投影记录'}
+            正在查看 <b>@{worker}</b> {hasPrivateStream ? '的完整思考与工具流' : '的投影记录'}
             <span className="r">
               {m ? `${memberStateLabel(m.state)} · 消费游标 #${m.lastConsumedSeq}${m.machineId ? ` · ${m.machineId}` : ''}` : ''}
             </span>
@@ -45,7 +45,7 @@ export function WorkerStream({
               <span className="where">无独立私有流</span>
             </div>
             <div className="nt-b">
-              {streamNotice || '原生 Swarm worker 的内部私有思考流由 agy 进程内部托管，当前仅展示共享消息板发言与协调者工具调用投影。'}
+              {streamNotice || '原生 Swarm worker 的内部私有思考流由 agy 进程内部托管，当前仅展示协调者工具调用与公开投影记录。'}
             </div>
           </div>
         )}
@@ -56,7 +56,7 @@ export function WorkerStream({
         )}
         {!q.isLoading && segs.length === 0 && (
           <div className="empty">
-            {hasPrivateStream ? '这个 Worker 还没有可展示的思考或工具记录' : '尚未收到该成员在消息板或工具调用中的公开记录'}
+            {hasPrivateStream ? '这个 Worker 还没有可展示的思考或工具记录' : '尚未收到该成员的公开投影或工具调用记录'}
           </div>
         )}
         <Segments segs={segs} live={!!live} />

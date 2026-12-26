@@ -326,7 +326,6 @@ test('Composer telemetry popover, ChildSessionRow, and preview rollups stay sync
           null,
           createElement(Composer, {
             task,
-            members: [],
             editing: null,
             onEditDone: () => {},
             contextUsage: { used: 68000, size: 200000, updatedAt: 2000 },
@@ -346,9 +345,8 @@ test('Composer telemetry popover, ChildSessionRow, and preview rollups stay sync
   const childButton = host.querySelector('.child-row .frow');
   expect(childButton.children).toHaveLength(2);
   expect(childButton.lastElementChild.classList.contains('smark')).toBe(true);
-  const childMeta = host.querySelector('.child-relations [data-child-token-usage]');
-  expect(childMeta).not.toBeNull();
-  expect(childMeta.textContent).toBe('冷恢复 1 · in 24.6k · cache write 19k · out 540');
+  expect(host.querySelector('.child-relations [data-child-token-usage]')).toBeNull();
+  expect(childButton.getAttribute('title')).toContain('冷恢复 1 次');
 
   const telBtn = host.querySelector('.tel-btn');
   expect(telBtn.textContent).toBe('34%');

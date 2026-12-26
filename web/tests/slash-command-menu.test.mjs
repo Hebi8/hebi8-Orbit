@@ -94,49 +94,13 @@ describe('SlashCommandMenu scrolling', () => {
   });
 });
 
-describe('Composer slash suppression, clamping, and persisted agy YOLO exit', () => {
+describe('Composer slash clamping and persisted agy YOLO exit', () => {
   it('resolves 默认 (Default) selection out of persisted agy YOLO cleanly', () => {
     expect(resolveModeSelection('', 'yolo', { defaultMode: 'default' }, 'agy')).toBe('default');
     expect(resolveModeSelection('', ' YOLO ', undefined, 'agy')).toBe('default');
     expect(resolveModeSelection('', '', { defaultMode: 'default' }, 'agy')).toBe('');
     expect(nextModeOverrideAfterSend(' YOLO ', 'agy')).toBe('yolo');
     expect(nextModeOverrideAfterSend('yolo', 'claude')).toBe('');
-  });
-
-  it('suppresses slash menu in Swarm @worker board-chat mode', async () => {
-    const qc = new QueryClient();
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
-    try {
-      await act(async () =>
-        root.render(
-          createElement(
-            QueryClientProvider,
-            { client: qc },
-            createElement(Composer, {
-              task: { ...baseTask, taskId: 'tsk_worker_slash' },
-              worker: 'worker-1',
-              members: [],
-              editing: null,
-              onEditDone: () => {},
-              machines: [agyMachine],
-              machineId: 'hub-node',
-            }),
-          ),
-        ),
-      );
-      const ta = host.querySelector('textarea');
-      await act(async () => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-        setter.call(ta, '/');
-        ta.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      expect(host.querySelector('.slash-command-menu')).toBeNull();
-    } finally {
-      await act(async () => root.unmount());
-      host.remove();
-    }
   });
 
   it('clamps slashSelected when commands shrink asynchronously and exits persisted agy YOLO via 默认 (Default)', async () => {
@@ -155,7 +119,6 @@ describe('Composer slash suppression, clamping, and persisted agy YOLO exit', ()
         { client: qc },
         createElement(Composer, {
           task: { ...baseTask, taskId: 'tsk_yolo_exit' },
-          members: [],
           editing: null,
           onEditDone: () => {},
           runtimeConfig: { mode: 'yolo' },
@@ -215,7 +178,7 @@ it('loads only the selected machine catalog on slash when the timeline has no co
   const root = createRoot(host);
   const render = (commands) => act(async () => root.render(createElement(QueryClientProvider, { client: qc },
     createElement(Composer, {
-      task: { ...baseTask, taskId: 'catalog-test' }, members: [], editing: null, onEditDone: () => {},
+      task: { ...baseTask, taskId: 'catalog-test' }, editing: null, onEditDone: () => {},
       machineId: 'hub-node', machines: [machine], commands,
     }))));
   const input = (text) => act(async () => {

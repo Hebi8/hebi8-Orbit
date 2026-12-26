@@ -162,7 +162,6 @@ interface WorkbenchState {
   previewPhase: OrbitPhase | null;
   sidebarCollapsed: boolean;
   rightCardOpen: boolean;
-  boardOpen: boolean;
   mobileDockOpen: boolean;
   mobileNavOpen: boolean;
   cmdkOpen: boolean;
@@ -203,7 +202,6 @@ interface WorkbenchState {
   setCurfewCutoff: (cutoff: CurfewCutoff) => void;
   toggleSidebar: () => void;
   setRightCardOpen: (open: boolean) => void;
-  setBoardOpen: (open: boolean) => void;
   setMobileDockOpen: (open: boolean) => void;
   setMobileNavOpen: (open: boolean) => void;
   setCmdkOpen: (open: boolean) => void;
@@ -283,7 +281,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   previewPhase: null,
   sidebarCollapsed: readLS('orbit.sidebarCollapsed', '0') === '1',
   rightCardOpen: readLS('orbit.rightCard', '1') !== '0',
-  boardOpen: false,
   mobileDockOpen: false,
   mobileNavOpen: false,
   cmdkOpen: false,
@@ -356,7 +353,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     writeLS('orbit.rightCard', open ? '1' : '0');
     set({ rightCardOpen: open });
   },
-  setBoardOpen: (open) => set({ boardOpen: open }),
   setMobileDockOpen: (open) => set({ mobileDockOpen: open, ...(open ? { mobileNavOpen: false } : {}) }),
   setMobileNavOpen: (open) => set({ mobileNavOpen: open, ...(open ? { mobileDockOpen: false } : {}) }),
   setCmdkOpen: (open) => {

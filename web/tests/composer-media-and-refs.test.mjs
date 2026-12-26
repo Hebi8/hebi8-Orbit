@@ -8,9 +8,6 @@ import { api } from '../src/lib/api';
 import { composerDrafts } from '../src/lib/drafts';
 import {
   detectInlineRefTrigger,
-  memberMentionToken,
-  parseBoardMention,
-  replaceInlineMemberMention,
   stripInlineRefToken,
 } from '../src/lib/inlineRefTrigger';
 import { mergePromptAttachments, sha256FallbackHex } from '../src/lib/mediaUpload';
@@ -58,7 +55,7 @@ beforeEach(async () => {
   boot = await mock.bootstrap();
   qc.setQueryData(['bootstrap'], boot);
   composerDrafts.clear('lunar');
-  composerDrafts.clear('lunar:w:reviewer-1');
+  composerDrafts.clear('field');
   composerDrafts.clear('busy-task');
 });
 
@@ -72,7 +69,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-describe('media upload helpers, inline ref parsing, board mentions, and draft isolation', () => {
+describe('media upload helpers, inline ref parsing, and draft isolation', () => {
   it('verifies SHA-256 fallback digests and caps concurrent attachment merges at 8', () => {
     expect(sha256FallbackHex(new Uint8Array())).toBe(
       'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
@@ -94,28 +91,17 @@ describe('media upload helpers, inline ref parsing, board mentions, and draft is
     expect(overflowed).toBe(2);
   });
 
-  it('parses @ and /ref triggers, board mentions, and keeps worker sub-view drafts isolated', () => {
+  it('parses @ and /ref triggers and keeps per-session drafts isolated', () => {
     expect(detectInlineRefTrigger('check @orb', 10)).toEqual({ kind: 'at', start: 6, end: 10, query: 'orb' });
     expect(detectInlineRefTrigger('mail user@example.com', 21)).toBeNull();
     expect(detectInlineRefTrigger('see /ref lunar', 14)).toEqual({ kind: 'slash-ref', start: 4, end: 14, query: 'lunar' });
     expect(stripInlineRefToken('hello @orb world', 6, 10)).toEqual({ text: 'hello world', caret: 6 });
-    expect(replaceInlineMemberMention('hi @wor', 3, 7, 'worker-1')).toEqual({ text: 'hi @worker-1 ', caret: 13 });
 
-    const members = [
-      { taskId: 't1', projectId: 'p1', memberName: '中文审阅员', workerTaskId: 'tsk_cn', state: 'waiting', lastConsumedSeq: 0, updatedAt: 1 },
-      { taskId: 't1', projectId: 'p1', memberName: 'feat: spaced title', workerTaskId: 'tsk_spaced', state: 'working', lastConsumedSeq: 0, updatedAt: 1 },
-    ];
-    expect(memberMentionToken(members[0], members)).toBe('中文审阅员');
-    expect(memberMentionToken(members[1], members)).toBe('tsk_spaced');
-    expect(parseBoardMention('@中文审阅员 请核查', members)).toEqual({ kind: 'match', target: 'tsk_cn', body: '请核查' });
-    expect(parseBoardMention('@tsk_spaced check', members)).toEqual({ kind: 'match', target: 'tsk_spaced', body: 'check' });
-    expect(parseBoardMention('@types/react build error', members)).toBeNull();
-
-    // Parent task draft and worker sub-view draft occupy independent keys.
+    // Separate task drafts occupy independent keys.
     const parentAtt = { sha256: 'a'.repeat(64), name: 'keep.png', mimeType: 'image/png', sizeBytes: 12 };
     composerDrafts.set('lunar', { text: '', refIds: ['tsk_ref_1'], attachments: [parentAtt] });
-    composerDrafts.set('lunar:w:reviewer-1', { text: 'board note', refIds: [] });
-    composerDrafts.clear('lunar:w:reviewer-1');
+    composerDrafts.set('field', { text: 'other note', refIds: [] });
+    composerDrafts.clear('field');
     expect(composerDrafts.get('lunar').attachments).toEqual([parentAtt]);
     expect(composerDrafts.get('lunar').refIds).toEqual(['tsk_ref_1']);
   });
@@ -133,7 +119,6 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
           { client: qc },
           h(Composer, {
             task: tl.task,
-            members: [],
             editing: null,
             onEditDone: () => {},
             machines: boot.machines,
@@ -240,13 +225,9 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
     expect(followupSpy.mock.calls[0][1].mode).toBe('queue');
   });
 
-  it('opens @ (board members first, then tasks) and /ref menus, toggles refIds, and intercepts Enter on empty /ref matches', async () => {
+  it('opens @ and /ref conversation reference menus, toggles refIds, and intercepts Enter on empty /ref matches', async () => {
     const tl = await mock.getTaskTimeline('lunar');
     const followupSpy = vi.spyOn(api, 'followup');
-    const members = [{
-      taskId: tl.task.taskId, projectId: tl.task.projectId, memberName: 'reviewer-1',
-      state: 'working', lastConsumedSeq: 0, role: 'reviewer', updatedAt: Date.now(),
-    }];
 
     await act(async () =>
       root.render(
@@ -254,7 +235,7 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
           QueryClientProvider,
           { client: qc },
           h(Composer, {
-            task: tl.task, members, editing: null, onEditDone: () => {},
+            task: tl.task, editing: null, onEditDone: () => {},
             machines: boot.machines, projects: boot.projects, machineId: 'mac-node',
           }),
         ),
@@ -265,8 +246,9 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
     const ta = host.querySelector('textarea');
     await setTextarea(ta, '@');
     const opts = [...host.querySelectorAll('.inline-ref-menu .inline-ref-item')];
-    expect(opts[0].textContent).toContain('@reviewer-1');
-    await act(async () => opts.find((el) => !el.textContent.includes('@reviewer-1')).click());
+    expect(opts.length).toBeGreaterThan(0);
+    expect(host.querySelector('.inline-ref-menu').textContent).not.toContain('协作成员');
+    await act(async () => opts[0].click());
     await flush();
     expect(composerDrafts.get('lunar').refIds).toHaveLength(1);
     expect(ta.value).toBe('');
@@ -290,5 +272,29 @@ describe('Composer multimedia upload, queue mode, and @ / /ref reference selecti
     });
     await flush();
     expect(followupSpy).not.toHaveBeenCalled();
+  });
+
+  it('hides interactive Composer and renders a read-only notice when viewing a native subagent worker stream', async () => {
+    const tl = await mock.getTaskTimeline('lunar');
+    vi.spyOn(api, 'getWorkerStream').mockResolvedValue({
+      taskId: 'lunar',
+      workerName: 'native-helper',
+      privateStreamAvailable: false,
+      events: [],
+    });
+
+    await act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: qc },
+          h(SessionConversation, { taskId: 'lunar', tl, boot, worker: 'native-helper' }),
+        ),
+      ),
+    );
+    await flush();
+
+    expect(host.querySelector('.composer')).toBeNull();
+    expect(host.querySelector('[aria-label="原生子代理只读提示"]').textContent).toContain('@native-helper');
   });
 });

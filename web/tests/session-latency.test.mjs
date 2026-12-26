@@ -52,7 +52,7 @@ beforeEach(async () => {
   qc.setQueryData(['bootstrap'], boot);
   store.setState({
     seenTasks: {}, wsStatus: 'live', hubLatency: 12, curfewActive: false, previewPhase: null,
-    expandedProjects: { orbit: true, atlas: true }, expandedParents: {}, boardOpen: false, toast: null,
+    expandedProjects: { orbit: true, atlas: true }, expandedParents: {}, toast: null,
   });
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -580,29 +580,27 @@ test('a saved active project remains readable after errors and never fills the a
   expect(host.textContent).toBe('1/false/false/none');
 });
 
-test('a saved session preserves source reading and board drafts but cannot mutate either until confirmed', async () => {
+test('a saved session preserves source reading and composer drafts but cannot mutate either until confirmed', async () => {
   const tl = await api.getTaskTimeline('lunar');
   store.setState({ rightCardOpen: true });
   saveTimeline(tl);
-  const post = vi.spyOn(api, 'postBoardMessage');
+  const send = vi.spyOn(api, 'followup');
   const read = delay('getTaskTimeline');
   await draw(h(SessionPage, { boot, taskId: 'lunar' }));
   expect(host.textContent).toContain(tl.sources[0].label);
   expect(get('.fsec-add-btn')).toBeNull();
   expect(get('[aria-label^="移除 "]')).toBeNull();
-  await act(async () => store.getState().setBoardOpen(true));
-  const field = get('.bcomp input');
+  const field = get('.composer textarea');
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'Wait for confirmation');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Wait for confirmation');
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
   await act(async () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
-  expect(post).not.toHaveBeenCalled();
-  expect(get('.bcomp .send').disabled).toBe(true);
+  expect(send).not.toHaveBeenCalled();
+  expect(get('.composer .send-icon-btn').disabled).toBe(true);
   read.resolve(tl);
   await tick();
-  expect(get('.bcomp input').value).toBe('Wait for confirmation');
-  expect(get('.bcomp .send').disabled).toBe(false);
-  await act(async () => store.getState().setBoardOpen(false));
+  expect(get('.composer textarea').value).toBe('Wait for confirmation');
+  expect(get('.composer .send-icon-btn').disabled).toBe(false);
   expect(get('.fsec-add-btn')).not.toBeNull();
 });

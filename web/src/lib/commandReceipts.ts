@@ -5,7 +5,6 @@ export const STAGE2_LABELS = {
   approvalSubmitting: '提交确认中…',
   approvalPendingDelivery: 'Hub 已记录 · 等待送达 Runner…',
   approvalUncertain: 'Hub 已记录 · 投递状态待核验，请确认执行结果',
-  boardMentionQueued: '留言已入账 · 提及唤醒将按队列投递',
   inboxAcking: '确认同步中…',
   pipelineReconciling: '已入账 · 同步中…',
   pipelineApplied: '已生效',

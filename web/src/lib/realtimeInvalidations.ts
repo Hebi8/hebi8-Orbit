@@ -599,17 +599,14 @@ export function collectInvalidations(
       continue;
     }
     if (kind === 'board.message_posted') {
-      add('task-board', tid);
       add('task-timeline', tid);
       if (parentTaskId) {
-        add('task-board', parentTaskId);
         add('task-timeline', parentTaskId);
       }
       add('worker-stream', tid);
       continue;
     }
     if (kind === 'board.member_updated') {
-      add('task-board', tid);
       add('task-timeline', tid);
       add('task-children', tid);
       add('worker-stream', tid);

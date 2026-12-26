@@ -138,7 +138,7 @@ function Toast() {
   );
 }
 
-/** Esc walks back one layer at a time: ⌘K → popover → review overlay → worker drill → board → mobile dock. */
+/** Esc walks back one layer at a time: ⌘K → popover → review overlay → child/worker drill → mobile dock. */
 function useGlobalKeys() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -174,9 +174,6 @@ function useGlobalKeys() {
         navigate(paths.session(route.taskId));
       } else if (route.name === 'session' && route.worker) {
         navigate(paths.session(route.taskId));
-      } else if (s.boardOpen && route.name === 'session') {
-        s.setBoardOpen(false);
-        s.setMobileDockOpen(false);
       } else if (s.mobileDockOpen) {
         s.setMobileDockOpen(false);
       } else if (s.mobileNavOpen) {

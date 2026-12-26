@@ -86,7 +86,7 @@ export function PreviewSwitcher() {
           <div className="preview-routes">
             {routes.map(([label, target]) => (
               <button key={target} type="button" className="btn" aria-pressed={hash === target} onClick={() => {
-                useWorkbenchStore.setState({ cmdkOpen: false, machinesOpen: false, boardOpen: false, review: previewReview(target) });
+                useWorkbenchStore.setState({ cmdkOpen: false, machinesOpen: false, review: previewReview(target) });
                 navigate(target);
                 setOpen(false);
               }}>{label}</button>

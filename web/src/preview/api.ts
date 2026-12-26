@@ -1,4 +1,4 @@
-import type { BoardMessage, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
+import type { CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -17,7 +17,7 @@ type TaskFilters = Parameters<Hub['listTasksWithMeta']>[0];
 /** One workspace per page load. Return snapshots so React Query never observes mutations in place. */
 export function createPreviewApi(now = Date.now(), pureHub = false) {
   const { boot, network, fleet, part, location, project, bus } = previewWorkspace(now, pureHub);
-  const { timelines, raw, children, tokenUsage, board, delivery, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
+  const { timelines, raw, children, tokenUsage, delivery, pa, line, segment, addTask, turn } = previewTimelines(boot, now);
   const deliveries = new Map(Array.from(timelines.values()).flatMap((tl) => tl.deliveries.map((d) => [d.deliveryId, d] as const)));
   const getProject = (id: string) => boot.projects.find((p) => p.projectId === id)!;
   const getPart = (id: string, pid: string) => getProject(id).parts!.find((p) => p.partId === pid)!;
@@ -25,12 +25,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const allTasks = () => Array.from(timelines.values(), (tl) => tl.task);
   const inbox = previewParticipation(timelines);
   const { methods, reviewGates, wakeupEdges } = bus(pa.task.taskId, allTasks, inbox.mirror);
-  const boards = new Map([[mainId, board]]);
-  function boardFor(taskId: string) {
-    const root = timelines.get(taskId)!.task.parentTaskId || taskId;
-    if (!boards.has(root)) boards.set(root, { taskId: root, latestSeq: 0, members: [], messages: [] });
-    return boards.get(root)!;
-  }
   const renameHub = (alias: string) => {
     const host = network.hubHost!;
     host.displayAlias = alias.trim();
@@ -308,17 +302,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       tl.attempts.at(-1)!.state = 'succeeded';
       finish(tl);
       return structuredClone({ approval, sentToRunner: false });
-    },
-    async getBoard(taskId = mainId) { return structuredClone(boardFor(taskId)); },
-    async postBoardMessage(taskId, input) {
-      const board = boardFor(taskId);
-      const seq = ++board.latestSeq;
-      const owner = timelines.get(board.taskId)!;
-      const message: BoardMessage = { ...input, seq, taskId: board.taskId, projectId: owner.task.projectId, messageId: `msg-${seq}`,
-        authorName: 'human', createdAt: now, status: 'posted' };
-      board.messages.push(message);
-      owner.boardMessageCount = seq;
-      return structuredClone({ ...message, dispatched: true });
     },
     async addSource(taskId, source) {
       const tl = timelines.get(taskId)!;

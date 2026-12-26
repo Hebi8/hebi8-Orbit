@@ -50,7 +50,6 @@ const RECONNECT_RECONCILE_KEYS: readonly (readonly unknown[])[] = [
   ['all-tasks'],
   ['task-timeline'],
   ['approvals'],
-  ['task-board'],
   ['hebi8-inbox'],
   ['hebi8-main'],
   ['context-decisions'],
