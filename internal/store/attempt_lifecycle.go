@@ -106,7 +106,7 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 			UPDATE tasks
 			SET state = 'failed', active_attempt_id = NULL, waiting_reason = NULL,
 			    pending_queue_drain = 0, pending_steer_input_id = NULL,
-			    version = version + 1, updated_at = ?
+			    version = version + 1, ready_version = ready_version + 1, updated_at = ?
 			WHERE task_id = ? AND active_attempt_id = ?
 		`, now, att.TaskID, att.AttemptID); err != nil {
 			return err
@@ -757,13 +757,17 @@ func expireAttemptWithDispositionInTx(
 		}
 	}
 
+	bumpReady := 0
+	if newTaskState == protocol.TaskStateFailed {
+		bumpReady = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE tasks
 		SET state = ?, active_attempt_id = NULL, waiting_reason = ?,
 		    pending_queue_drain = 0, pending_steer_input_id = NULL,
-		    version = version + 1, updated_at = ?
+		    version = version + 1, ready_version = ready_version + ?, updated_at = ?
 		WHERE task_id = ? AND active_attempt_id = ?
-	`, string(newTaskState), reason, nowMs, att.TaskID, att.AttemptID); err != nil {
+	`, string(newTaskState), reason, bumpReady, nowMs, att.TaskID, att.AttemptID); err != nil {
 		return err
 	}
 

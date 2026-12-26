@@ -1502,7 +1502,7 @@ func (s *Store) FailQueuedPipelineChild(ctx context.Context, edgeID, predTaskID,
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
 				SET state = 'failed', waiting_reason = ?, pending_queue_drain = 0, pending_steer_input_id = NULL,
-				    version = version + 1, updated_at = ?
+				    version = version + 1, ready_version = ready_version + 1, updated_at = ?
 				WHERE task_id = ? AND state = 'queued' AND active_attempt_id IS NULL
 			`, reason, now, childTaskID); err != nil {
 				return err

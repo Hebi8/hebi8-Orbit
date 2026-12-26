@@ -1346,7 +1346,7 @@ func applyStateFrameTx(
 				UPDATE tasks
 				SET state = 'failed', active_attempt_id = NULL, waiting_reason = ?,
 				    pending_queue_drain = 0, pending_steer_input_id = NULL,
-				    version = version + 1, updated_at = ?
+				    version = version + 1, ready_version = ready_version + 1, updated_at = ?
 				WHERE task_id = ? AND active_attempt_id = ?
 			`, reason, ts, att.TaskID, att.AttemptID); err != nil {
 				return err

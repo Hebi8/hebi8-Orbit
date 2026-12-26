@@ -366,6 +366,16 @@ export function childSessionMark(
   return null;
 }
 
+/** Reports whether a failed task's current `readyVersion` watermark has not yet been viewed by the user. */
+export function isTaskFailureUnseen(
+  t: Partial<Pick<TaskSummary, 'taskId' | 'readyVersion' | 'seenReadyVersion'>>,
+  inboxItems?: readonly InboxItemView[],
+  seenTasks?: SeenTaskMap,
+): boolean {
+  const srvSeen = Math.max(t.seenReadyVersion ?? 0, maxInboxSeenWatermark(inboxItems));
+  return isReadyUnseen(t.taskId, effectiveReadyWatermark(t, inboxItems), seenTasks, srvSeen);
+}
+
 /** Rolls child-task marks up onto their root thread so a collapsed parent row draws at most one mark. */
 export function rootSessionMark(
   root: TaskSummary,
@@ -376,7 +386,12 @@ export function rootSessionMark(
   let best = sessionMark(root, inboxByTask.get(root.taskId), seenTasks);
   for (const child of allTasks) {
     if (child.parentTaskId === root.taskId) {
-      best = mergeSessionMarks(best, sessionMark(child, inboxByTask.get(child.taskId), seenTasks));
+      const childInbox = inboxByTask.get(child.taskId);
+      let childMark = sessionMark(child, childInbox, seenTasks);
+      if (childMark === 'failed' && !isTaskFailureUnseen(child, childInbox, seenTasks)) {
+        childMark = null;
+      }
+      best = mergeSessionMarks(best, childMark);
     }
   }
   if ((root.pendingChildApprovals ?? 0) > 0) {
@@ -532,15 +547,23 @@ export function sessionMarkHint(m: SessionMark): string {
 export function hasUrgentSession(
   inboxItems: readonly InboxItemView[],
   activeTasks: readonly TaskSummary[],
+  seenTasks?: SeenTaskMap,
 ): boolean {
   const nonPAInbox = inboxItems.filter((it) => it.projectId !== PA_PROJECT_ID);
   const byTask = indexInboxByTask(nonPAInbox);
+  const suppressedChildIds = new Set<string>();
   for (const t of activeTasks) {
     if (t.projectId === PA_PROJECT_ID) continue;
-    const m = sessionMark(t, byTask.get(t.taskId));
+    const taskInbox = byTask.get(t.taskId);
+    const m = sessionMark(t, taskInbox, seenTasks);
+    if (m === 'failed' && t.parentTaskId && !isTaskFailureUnseen(t, taskInbox, seenTasks)) {
+      suppressedChildIds.add(t.taskId);
+      continue;
+    }
     if (m === 'failed' || m === 'needs-you') return true;
   }
   for (const it of nonPAInbox) {
+    if (it.taskId && suppressedChildIds.has(it.taskId)) continue;
     if (it.category === 'approval_pending' || it.category === 'task_blocked' || it.category === 'memory_conflict') {
       return true;
     }

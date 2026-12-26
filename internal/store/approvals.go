@@ -1102,7 +1102,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE tasks
-					SET state = 'failed', active_attempt_id = NULL, waiting_reason = ?, version = version + 1, updated_at = ?
+					SET state = 'failed', active_attempt_id = NULL, waiting_reason = ?, version = version + 1, ready_version = ready_version + 1, updated_at = ?
 					WHERE task_id = ? AND active_attempt_id = ?
 				`, reason, now, att.TaskID, aid); err != nil {
 					return err

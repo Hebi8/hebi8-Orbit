@@ -230,7 +230,13 @@ func reconcileAttemptLeaseTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord
 		att.ResumeState = ""
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE tasks SET state = ?, active_attempt_id = ?, waiting_reason = '', version = version + 1, updated_at = ?
+		UPDATE tasks
+		SET state = ?, active_attempt_id = ?, waiting_reason = '',
+		    ready_version = CASE
+			WHEN state = 'failed' AND seen_ready_version < ready_version THEN MAX(1, ready_version - 1)
+			ELSE ready_version
+		    END,
+		    version = version + 1, updated_at = ?
 		WHERE task_id = ?
 	`, taskState, att.AttemptID, now, att.TaskID); err != nil {
 		return err

@@ -103,4 +103,43 @@ func TestIngestOutboxInTxLeaseExpiryAndPerFrameProjection(t *testing.T) {
 	if err != nil || !dlvPost.LateArrival {
 		t.Fatalf("expected post-terminal delivery in same batch archived as late_arrival=true, got %+v err=%v", dlvPost, err)
 	}
+
+	// Part C: A followup failure after a previously-seen turn MUST increment ready_version so unseen failure rollup re-arms.
+	seenRes, err := s.MarkTasksSeen(ctx, []protocol.SeenTaskSyncEntry{{TaskID: crB.Task.TaskID, ReadyVersion: taskB.ReadyVersion}}, "human")
+	if err != nil || seenRes.Response.SeenTasks[crB.Task.TaskID] != taskB.ReadyVersion {
+		t.Fatalf("MarkTasksSeen: res=%+v err=%v", seenRes, err)
+	}
+	fuRes, err := s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:          crB.Task.TaskID,
+		Body:            "rerun and fail",
+		Mode:            protocol.FollowupModeQueue,
+		Source:          protocol.PendingSourceHuman,
+		MachineID:       "mac-node",
+		Adapter:         protocol.AdapterAgy,
+		ActorKind:       protocol.ActorHuman,
+		ActorID:         "human",
+		InputProvenance: protocol.InputProvenanceHumanDirect,
+		LeaseTTLMs:      45000,
+	})
+	if err != nil || fuRes.Attempt == nil {
+		t.Fatalf("SubmitFollowupAtomic: res=%+v err=%v", fuRes, err)
+	}
+	if _, err := s.IngestOutboxBatch(ctx, "mac-node", "run_b4", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  fuRes.Attempt.AttemptID,
+		LeaseToken: fuRes.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "b4_fail_state", FrameType: protocol.OutboxFrameState, Payload: map[string]any{
+				"state": "failed", "errorCode": "EXEC_ERR", "errorDetail": "boom",
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	taskBAfterFail, err := s.GetTask(ctx, crB.Task.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskBAfterFail.State != protocol.TaskStateFailed || taskBAfterFail.ReadyVersion <= taskB.ReadyVersion || taskBAfterFail.SeenReadyVersion >= taskBAfterFail.ReadyVersion {
+		t.Fatalf("expected failed followup to advance readyVersion past seenReadyVersion: before=%d after=%+v", taskB.ReadyVersion, taskBAfterFail)
+	}
 }

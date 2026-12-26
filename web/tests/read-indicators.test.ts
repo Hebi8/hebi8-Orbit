@@ -173,6 +173,32 @@ test('parent read clears finished children blue dots, preserves active/approval 
     'failed',
   );
 
+  // Viewing the failed child itself keeps the red `!` on the child row (`childSessionMark` / RightCard),
+  // while stopping `failed` (and its `task_blocked` failure inbox item) from bleeding up onto the parent session.
+  const failedInboxByTask = indexInboxByTask([
+    ...inboxByTask.values().flatMap((v) => v),
+    makeInbox({ inboxId: 'inb_cfail', taskId: 'tsk_child_fail', category: 'task_blocked', readyVersion: 5 }),
+  ]);
+  const seenAfterChildInspect = { ...seenTasks, tsk_child_fail: 5 };
+  assert.equal(
+    childSessionMark(
+      makeChild({ taskId: 'tsk_child_fail', parentTaskId: 'tsk_parent', state: 'failed', readyVersion: 5 }),
+      failedInboxByTask.get('tsk_child_fail'),
+      seenAfterChildInspect,
+    ),
+    'failed',
+  );
+  assert.equal(
+    rootSessionMark(parent, [parent, childDoneReview, childFailed], failedInboxByTask, seenAfterChildInspect),
+    null,
+  );
+  // If a subsequent rerun on the failed child fails again and bumps readyVersion 5 -> 6, parent bleed-through re-arms.
+  const childRefailed = { ...childFailed, readyVersion: 6 };
+  assert.equal(
+    rootSessionMark(parent, [parent, childDoneReview, childRefailed], failedInboxByTask, seenAfterChildInspect),
+    'failed',
+  );
+
   // New child turn advances child.readyVersion from 8 -> 9 -> blue dot re-lights on BOTH child and collapsed parent!
   const childNewOutput = { ...childDoneReview, readyVersion: 9 };
   assert.equal(

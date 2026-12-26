@@ -805,7 +805,7 @@ export function App() {
         </div>
         <MobileTabs
           route={route}
-          hasUrgent={hasUrgentSession(boot.openInboxItems, boot.activeTasks)}
+          hasUrgent={hasUrgentSession(boot.openInboxItems, boot.activeTasks, seenTasks)}
           hebi8Mark={hebi8NavMark}
         />
       </div>

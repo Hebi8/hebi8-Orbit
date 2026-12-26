@@ -10,6 +10,7 @@ import {
   displayMarkRank,
   inboxItemsMark,
   indexInboxByTask,
+  isTaskFailureUnseen,
   relTime,
   rootSessionMark,
   taskTitle,
@@ -87,6 +88,18 @@ export function buildHomeRows(
   for (const it of nonPAInbox) {
     const k = it.taskId || it.inboxId;
     if (seen.has(k)) continue;
+    const taskObj = it.taskId ? allById.get(it.taskId) : undefined;
+    if (taskObj?.parentTaskId) {
+      if (seen.has(taskObj.parentTaskId)) continue;
+      if (
+        (taskObj.state === 'failed' ||
+          taskObj.activeAttemptState === 'failed' ||
+          taskObj.activeAttemptState === 'expired') &&
+        !isTaskFailureUnseen(taskObj, inboxByTask.get(taskObj.taskId), seenTasks)
+      ) {
+        continue;
+      }
+    }
     const list = orphanByKey.get(k) ?? [];
     list.push(it);
     orphanByKey.set(k, list);
