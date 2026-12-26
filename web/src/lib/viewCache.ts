@@ -282,14 +282,27 @@ export function readTimeline(taskId: string) {
   return readTimelineMeta(taskId)?.data;
 }
 
+function snapshotMessageBatchPayload(payload: EventRecord['payload']): EventRecord['payload'] {
+  const out: Record<string, unknown> = { text: payload.text };
+  if (typeof payload.source === 'string' && payload.source) out.source = payload.source;
+  if (typeof payload.editOf === 'string' && payload.editOf) out.editOf = payload.editOf;
+  if (typeof payload.replyTo === 'string' && payload.replyTo) out.replyTo = payload.replyTo;
+  if (typeof payload.phase === 'string' && payload.phase) out.phase = payload.phase;
+  if (typeof payload.messageId === 'string' && payload.messageId) out.messageId = payload.messageId;
+  if (payload.late_arrival === true) out.late_arrival = true;
+  if (payload.unsolicited === true) out.unsolicited = true;
+  return out;
+}
+
 export function saveTimeline(tl: TaskTimelineResponse, qc?: QueryClient) {
   if (!enabled() || !tl.task?.taskId) return;
   if (tl.pendingInputs.some((input) => input.inputId.startsWith('optimistic-')) ||
       tl.approvals.some((approval) => String(approval.state) === 'decided')) return;
   const events = tl.events.slice(-60);
-  // includeRaw=0 omits the assistant's prose. Keep only message text for display,
+  // includeRaw=0 omits the assistant's prose. Keep only display-essential message fields,
   // never tool inputs, reasoning or a cursor that could skip the real HTTP pass.
   if (qc) {
+    const seenSeq = new Set(events.map((event) => event.seq));
     let previous: EventRecord[] | undefined;
     for (const { attemptId } of tl.attempts.slice(-60)) {
       let raw = qc.getQueryData<EventRecord[]>(['attempt-raw', attemptId]);
@@ -297,8 +310,10 @@ export function saveTimeline(tl: TaskTimelineResponse, qc?: QueryClient) {
         previous ??= readTimeline(tl.task.taskId)?.events ?? [];
         raw = previous.filter((event) => event.attemptId === attemptId);
       }
-      for (const event of raw.slice(-60)) {
-        if (event.kind === 'acp.message_batch') events.push({ ...event, payload: { text: event.payload.text } });
+      for (const event of raw.filter((ev) => ev.kind === 'acp.message_batch').slice(-60)) {
+        if (seenSeq.has(event.seq)) continue;
+        seenSeq.add(event.seq);
+        events.push({ ...event, payload: snapshotMessageBatchPayload(event.payload) });
       }
     }
     events.sort((a, b) => a.seq - b.seq);

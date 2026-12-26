@@ -29,8 +29,6 @@ const (
 	hebi8MaxPins          = 8
 	hebi8FoldTriggerCount = 8
 	hebi8FoldBatchSize    = 5
-	hebi8SuggestFoldTurns = 12
-	hebi8SuggestFoldChars = 28000
 	hebi8TitleMaxRunes    = 60
 )
 
@@ -638,9 +636,8 @@ func summarizeLineState(nodes []protocol.Hebi8LineNode, pins []string, pendingTu
 			sum.LastFoldedAt = n.CreatedAt
 		}
 	}
-	if pendingTurns >= hebi8SuggestFoldTurns || pendingChars >= hebi8SuggestFoldChars {
-		sum.ShouldSuggestFold = true
-	}
+	// Automatic fold suggestion is disabled so Hebi8 prompt caches stay hot
+	// (manual POST /api/hebi8/fold remains available on explicit user request).
 	return sum
 }
 

@@ -21,7 +21,7 @@ export type Segment =
   | { kind: 'input'; key: string; input: InTurnInput }
   | { kind: 'msg'; key: string; text: string; targetId?: string; eventIds?: string[];
       messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean }
-  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; replyTo?: string; phase?: AssistantPhase; late?: boolean }
+  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; editedAt?: number; replyTo?: string; phase?: AssistantPhase; late?: boolean }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
   | { kind: 'rollover'; key: string; generation?: number; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
@@ -193,6 +193,32 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             seenBusReplyIds.add(evId);
           }
           const replyTo = str(p.replyTo).trim() || undefined;
+          const editOf = str(p.editOf).trim();
+          if (editOf) {
+            const existing = segs.find(
+              (s): s is Extract<Segment, { kind: 'busReply' }> => s.kind === 'busReply' && s.eventId === editOf,
+            );
+            if (existing) {
+              existing.text = trimmed;
+              existing.editedAt = ev.createdAt;
+              if (replyTo) existing.replyTo = replyTo;
+              if (phase) existing.phase = phase;
+            } else {
+              segs.push({
+                kind: 'busReply',
+                key: `br-${editOf}`,
+                eventId: editOf,
+                seq: ev.seq,
+                text: trimmed,
+                createdAt: ev.createdAt,
+                editedAt: ev.createdAt,
+                replyTo,
+                phase,
+                late,
+              });
+            }
+            break;
+          }
           segs.push({
             kind: 'busReply',
             key: evId ? `br-${evId}` : `br${ev.seq}`,

@@ -1,4 +1,4 @@
-import type { AttemptView, EventRecord, TaskTimelineResponse } from '../generated/protocol.ts';
+import type { AttemptView, ChildResultMeta, EventRecord, TaskTimelineResponse } from '../generated/protocol.ts';
 import { isApprovalTerminal } from './approvalCache.ts';
 import { PA_PROJECT_ID, isAttemptLive } from './format.ts';
 
@@ -24,6 +24,7 @@ export function isBusOrSystemWakeup(attempt: AttemptView, promptText?: string): 
 export function isNonHumanWakeupAttempt(attempt: AttemptView, promptText?: string): boolean {
   if (attempt.triggerKind === 'manual_import') return false;
   if (attempt.triggerKind === 'child_result') return true;
+  if (attempt.childResult || (attempt.childResults && attempt.childResults.length > 0)) return true;
   if (isBusOrSystemWakeup(attempt, promptText)) return true;
   if (attempt.initiatorActorKind && attempt.initiatorActorKind !== 'human') return true;
   return false;
@@ -40,6 +41,7 @@ export function isDelegatedInitialAttempt(attempt: AttemptView, promptText?: str
 export function wakeupReasonLabel(reason?: string): string {
   const r = (reason ?? '').trim().toLowerCase();
   if (!r) return '事件唤醒';
+  if (r === 'child_result') return '后台回传';
   if (r.includes('timer') || r.includes('schedule') || r.includes('cron')) return '定时唤醒';
   if (r.includes('wake_gate') || r.includes('gate') || r.includes('barrier')) return '门闩唤醒';
   if (r.includes('feed') || r.includes('rss') || r.includes('sub') || r.includes('topic')) return '订阅唤醒';
@@ -158,6 +160,68 @@ export function isSilentBackgroundWakeupTurn(
     return false;
   }
   return true;
+}
+
+/**
+ * Indexes full unclipped `task.child_receipt` bodies from timeline events by childAttemptId,
+ * (msgId, childTaskId), and msgId for reuse across Turn rails and Hebi8 Run Inspector.
+ */
+export function indexChildReceiptBodies(events: readonly EventRecord[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const ev of events) {
+    if (ev.kind !== 'task.child_receipt') continue;
+    const p = (ev.payload ?? {}) as {
+      msgId?: string;
+      childAttemptId?: string;
+      body?: string;
+      bodiesByAttemptId?: Record<string, string>;
+      bodiesByChildTaskId?: Record<string, string>;
+      childResults?: ChildResultMeta[];
+    };
+    const body = typeof p.body === 'string' ? p.body.trim() : '';
+    const msgId = typeof p.msgId === 'string' ? p.msgId : '';
+    if (p.bodiesByAttemptId && typeof p.bodiesByAttemptId === 'object') {
+      for (const [aid, b] of Object.entries(p.bodiesByAttemptId)) {
+        if (aid && typeof b === 'string' && b.trim()) map.set(`att:${aid}`, b.trim());
+      }
+    }
+    if (p.bodiesByChildTaskId && typeof p.bodiesByChildTaskId === 'object') {
+      for (const [cid, b] of Object.entries(p.bodiesByChildTaskId)) {
+        if (cid && typeof b === 'string' && b.trim() && msgId) {
+          map.set(`msgTask:${msgId}:${cid}`, b.trim());
+        }
+      }
+    }
+    if (body) {
+      if (typeof p.childAttemptId === 'string' && p.childAttemptId && !map.has(`att:${p.childAttemptId}`)) {
+        map.set(`att:${p.childAttemptId}`, body);
+      }
+      if (msgId && (!Array.isArray(p.childResults) || p.childResults.length <= 1) && !map.has(`msg:${msgId}`)) {
+        map.set(`msg:${msgId}`, body);
+      }
+    }
+  }
+  return map;
+}
+
+/** Resolves the best display body for a ChildResultMeta using indexed timeline receipts and summary fallbacks. */
+export function resolveChildReceiptBody(
+  cr: ChildResultMeta | null | undefined,
+  receiptBodyByKey: ReadonlyMap<string, string>,
+  fallbackText = '',
+): string {
+  if (cr?.childAttemptId && receiptBodyByKey.has(`att:${cr.childAttemptId}`)) {
+    return receiptBodyByKey.get(`att:${cr.childAttemptId}`)!;
+  }
+  if (cr?.msgId && cr?.childTaskId && receiptBodyByKey.has(`msgTask:${cr.msgId}:${cr.childTaskId}`)) {
+    return receiptBodyByKey.get(`msgTask:${cr.msgId}:${cr.childTaskId}`)!;
+  }
+  if (cr?.msgId && receiptBodyByKey.has(`msg:${cr.msgId}`)) {
+    return receiptBodyByKey.get(`msg:${cr.msgId}`)!;
+  }
+  if (cr?.summary?.trim()) return cr.summary.trim();
+  if (cr?.errorDetail?.trim()) return cr.errorDetail.trim();
+  return fallbackText;
 }
 
 /**

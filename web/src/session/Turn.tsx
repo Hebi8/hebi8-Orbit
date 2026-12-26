@@ -66,10 +66,12 @@ import { navigate, paths } from '../lib/router';
 import { buildSegments, lastLiveStep, mergeTurnSegmentEvents, projectTurnMessages, selectTurnReply, type TargetReactionSummary } from '../lib/segments';
 import {
   cleanWakeupPrompt,
+  indexChildReceiptBodies,
   isBusOrSystemWakeup,
   isDelegatedInitialAttempt,
   isNonHumanWakeupAttempt,
   parseBusWakePrompt,
+  resolveChildReceiptBody,
   wakeupReasonLabel,
 } from '../lib/wakeup';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -565,6 +567,8 @@ export const Turn = memo(function Turn({
   reactions,
   onJumpToAnchor,
   jumpFallbackByEventId,
+  inspectedAttemptId,
+  onInspectRun,
 }: {
   attempt: AttemptView;
   index: number;
@@ -587,6 +591,8 @@ export const Turn = memo(function Turn({
   reactions?: ReadonlyMap<string, TargetReactionSummary>;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
+  inspectedAttemptId?: string | null;
+  onInspectRun?: (attemptId: string) => void;
 }) {
   const qc = useQueryClient();
   const live = isAttemptLive(attempt.state);
@@ -676,12 +682,12 @@ export const Turn = memo(function Turn({
   const isPA = tl.task.projectId === PA_PROJECT_ID;
   const replyEventId = tl.replyEventIds?.[attempt.attemptId];
   const isTopLevel = !tl.task.parentTaskId;
-  const turnChildResults = useMemo(() => {
-    if (isPA) return [];
+  const attemptChildResults = useMemo(() => {
     if (attempt.childResults && attempt.childResults.length > 0) return attempt.childResults;
     if (attempt.childResult) return [attempt.childResult];
     return [];
-  }, [isPA, attempt.childResults, attempt.childResult]);
+  }, [attempt.childResults, attempt.childResult]);
+  const turnChildResults = isPA ? [] : attemptChildResults;
   const hasChildResults = turnChildResults.length > 0;
   const showNonReceiptPrompt = isPA || !isPureChildResultTurn;
   const effectivePromptText =
@@ -691,6 +697,28 @@ export const Turn = memo(function Turn({
   const isBusWakeup = isBusOrSystemWakeup(attempt, effectivePromptText);
   const isNonHumanWakeup = isNonHumanWakeupAttempt(attempt, effectivePromptText);
   const isDelegatedInitial = isDelegatedInitialAttempt(attempt, effectivePromptText);
+  const turnReply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
+  const projectedSegs = useMemo(
+    () =>
+      projectTurnMessages(segs, turnReply, live, {
+        isPA,
+        isNonHumanWakeup,
+        isSubscribedWakeup: attempt.turnPresenceMode === 'subscribed_wakeup',
+      }),
+    [segs, turnReply, live, isPA, isNonHumanWakeup, attempt.turnPresenceMode],
+  );
+  const hasVisibleBusSay = useMemo(
+    () => projectedSegs.some((s) => s.kind === 'busReply' && !s.late),
+    [projectedSegs],
+  );
+  const hasVisibleBubble = useMemo(
+    () => projectedSegs.some((s) => s.kind === 'busReply' || s.kind === 'msg'),
+    [projectedSegs],
+  );
+  const hasProcessWork = useMemo(
+    () => projectedSegs.some((s) => s.kind === 'work' && s.items.length > 0),
+    [projectedSegs],
+  );
   const sentDelegations = useMemo(() => {
     if (isPA) return [];
     const sibPool = siblingChildren ?? tl.siblingChildren ?? [];
@@ -735,14 +763,14 @@ export const Turn = memo(function Turn({
 
   const turnNativeMembers = isTopLevel && isLast && !isPA ? (nativeMembers ?? []) : [];
 
-  // Hebi8 / PA dedicated cross-directory session jump cards (never forced into parent/child ↗/↵ rails).
+  // Hebi8 / PA dedicated cross-directory session jump cards (strictly top-level sessions referenced in visible prose).
   const paCrossDirCards = useMemo<CrossDirSessionItem[]>(() => {
     if (!isPA) return [];
     const projectMap = new Map((projects ?? []).map((p) => [p.projectId, p]));
     const machineMap = new Map((machines ?? []).map((m) => [m.machineId, m]));
     const taskMap = new Map<string, TaskSummary>();
     for (const t of allTasks ?? []) {
-      if (t.projectId !== PA_PROJECT_ID && t.taskId !== tl.task.taskId) {
+      if (t.projectId !== PA_PROJECT_ID && !t.parentTaskId && t.taskId !== tl.task.taskId) {
         taskMap.set(t.taskId, t);
       }
     }
@@ -766,11 +794,9 @@ export const Turn = memo(function Turn({
     const cards: CrossDirSessionItem[] = [];
     const seen = new Set<string>();
 
-    // 1. Extract cross-directory sessions referenced in Hebi8's visible reply prose (links `#/t/<id>` or known task IDs)
-    const reply = selectTurnReply(segs, live, replyEventId);
-    const visibleSegs = projectTurnMessages(segs, reply, live, { isPA: true, isNonHumanWakeup });
-    const proseLines = visibleSegs
-      .filter((s): s is Extract<typeof s, { kind: 'msg' | 'busReply' }> => (s.kind === 'busReply' && !s.late) || (s.kind === 'msg' && !s.late && s === reply))
+    // Extract cross-directory top-level sessions explicitly linked (`#/t/<taskId>`) in visible bus_say replies.
+    const proseLines = projectedSegs
+      .filter((s): s is Extract<typeof s, { kind: 'busReply' }> => s.kind === 'busReply' && !s.late)
       .flatMap((s) => s.text.split('\n'));
 
     const matchedIds: { taskId: string; line?: string }[] = [];
@@ -781,13 +807,6 @@ export const Turn = memo(function Turn({
       while ((m = hashLinkRe.exec(rawLine)) !== null) {
         const tid = m[1];
         if (tid && tid !== tl.task.taskId && !seen.has(tid) && taskMap.has(tid)) {
-          seen.add(tid);
-          matchedIds.push({ taskId: tid, line: rawLine });
-        }
-      }
-      for (const [tid] of taskMap) {
-        if (seen.has(tid)) continue;
-        if (rawLine.includes(tid)) {
           seen.add(tid);
           matchedIds.push({ taskId: tid, line: rawLine });
         }
@@ -829,80 +848,20 @@ export const Turn = memo(function Turn({
       });
     }
 
-    // 2. Render any historical pre-v4 PA children as cross-directory jump cards (never parent/child rails)
-    for (const c of dispatchedChildren) {
-      if (seen.has(c.taskId)) continue;
-      seen.add(c.taskId);
-      const proj = projectMap.get(c.projectId);
-      const inboxItems = inboxByTask?.get(c.taskId) ?? [];
-      cards.push({
-        key: `pa-legacy:${c.taskId}`,
-        taskId: c.taskId,
-        projectId: c.projectId,
-        title: taskTitle(c),
-        projectLabel: c.projectName || resolveProjectLabel(c.projectId),
-        machineLabel: resolveMachineLabel(c.machineId, proj),
-        mark: childSessionMark(c, inboxItems, seenTasks),
-        hint: c.currentStep?.trim() || c.goal?.split('\n')[0]?.trim() || undefined,
-      });
-    }
-
     return cards;
-  }, [live, replyEventId, isPA, isNonHumanWakeup, projects, machines, allTasks, tl.task.taskId, segs, inboxByTask, seenTasks, dispatchedChildren]);
+  }, [isPA, projects, machines, allTasks, tl.task.taskId, projectedSegs, inboxByTask, seenTasks]);
 
-  const receiptBodyByKey = useMemo(() => {
-    const map = new Map<string, string>();
-    if (!hasChildResults && !isChildResult) return map;
-    for (const ev of tl.events) {
-      if (ev.kind !== 'task.child_receipt') continue;
-      const p = (ev.payload ?? {}) as {
-        msgId?: string;
-        childAttemptId?: string;
-        body?: string;
-        bodiesByAttemptId?: Record<string, string>;
-        bodiesByChildTaskId?: Record<string, string>;
-        childResults?: ChildResultMeta[];
-      };
-      const body = typeof p.body === 'string' ? p.body.trim() : '';
-      const msgId = typeof p.msgId === 'string' ? p.msgId : '';
-      if (p.bodiesByAttemptId && typeof p.bodiesByAttemptId === 'object') {
-        for (const [aid, b] of Object.entries(p.bodiesByAttemptId)) {
-          if (aid && typeof b === 'string' && b.trim()) map.set(`att:${aid}`, b.trim());
-        }
-      }
-      if (p.bodiesByChildTaskId && typeof p.bodiesByChildTaskId === 'object') {
-        for (const [cid, b] of Object.entries(p.bodiesByChildTaskId)) {
-          if (cid && typeof b === 'string' && b.trim()) {
-            if (msgId) map.set(`msgTask:${msgId}:${cid}`, b.trim());
-          }
-        }
-      }
-      if (body) {
-        if (typeof p.childAttemptId === 'string' && p.childAttemptId && !map.has(`att:${p.childAttemptId}`)) {
-          map.set(`att:${p.childAttemptId}`, body);
-        }
-        if (msgId && (!Array.isArray(p.childResults) || p.childResults.length <= 1) && !map.has(`msg:${msgId}`)) {
-          map.set(`msg:${msgId}`, body);
-        }
-      }
-    }
-    return map;
-  }, [hasChildResults, isChildResult, tl.events]);
+  const receiptBodyByKey = useMemo(
+    () => (hasChildResults || isChildResult ? indexChildReceiptBodies(tl.events) : new Map<string, string>()),
+    [hasChildResults, isChildResult, tl.events],
+  );
 
-  const resolveChildResultBody = (cr?: typeof attempt.childResult) => {
-    if (cr?.childAttemptId && receiptBodyByKey.has(`att:${cr.childAttemptId}`)) {
-      return receiptBodyByKey.get(`att:${cr.childAttemptId}`)!;
-    }
-    if (cr?.msgId && cr?.childTaskId && receiptBodyByKey.has(`msgTask:${cr.msgId}:${cr.childTaskId}`)) {
-      return receiptBodyByKey.get(`msgTask:${cr.msgId}:${cr.childTaskId}`)!;
-    }
-    if (cr?.msgId && receiptBodyByKey.has(`msg:${cr.msgId}`)) {
-      return receiptBodyByKey.get(`msg:${cr.msgId}`)!;
-    }
-    if (cr?.summary?.trim()) return cr.summary.trim();
-    if (cr?.errorDetail?.trim()) return cr.errorDetail.trim();
-    return isPureChildResultTurn ? stripSystemWakeupBoilerplate(attempt.promptText ?? '') : '';
-  };
+  const resolveChildResultBody = (cr?: typeof attempt.childResult) =>
+    resolveChildReceiptBody(
+      cr,
+      receiptBodyByKey,
+      isPureChildResultTurn ? stripSystemWakeupBoilerplate(attempt.promptText ?? '') : '',
+    );
 
   const parentLinkCtx = useContext(MdLinkContext);
   const turnProject = useMemo(
@@ -949,6 +908,27 @@ export const Turn = memo(function Turn({
   );
 
   const effectiveTurnSsh = turnMachineDiffers ? turnRecommendedSsh : parentLinkCtx.recommendedSshHost;
+  const isPAChildResult = isPA && isChildResult;
+  const hasHiddenChildResultInfo =
+    isPAChildResult && (attemptChildResults.length > 0 || Boolean((attempt.promptText ?? '').trim()));
+  const canInspectRun =
+    isPA && !compact && Boolean(onInspectRun) && (hasProcessWork || dispatchedChildren.length > 0 || hasHiddenChildResultInfo);
+  const isInspecting = canInspectRun && inspectedAttemptId === attempt.attemptId;
+  const runInspectorTrigger = canInspectRun ? (
+    <button
+      type="button"
+      className={`pa-run-btn${isInspecting ? ' is-active' : ''}`}
+      aria-label="查看运行"
+      aria-pressed={isInspecting}
+      onClick={() => onInspectRun?.(attempt.attemptId)}
+    >
+      查看运行
+    </button>
+  ) : null;
+  const showPATypingBubble =
+    isPA && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource';
+  const showSegmentsContent = !((!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError);
+  const attachRunTriggerToSegments = Boolean(runInspectorTrigger && showSegmentsContent && hasVisibleBubble);
 
   const turnContent = (
     <div
@@ -976,7 +956,15 @@ export const Turn = memo(function Turn({
           />
         ))
       )}
-      {showNonReceiptPrompt && (!isPA && delegatedInbound ? (
+      {isPAChildResult ? (
+        hasVisibleBusSay || live ? null : (
+          <WakeupRail
+            reason={attempt.busWakeReason || 'child_result'}
+            rawText={effectivePromptText || attempt.promptText || ''}
+            time={hhmm(attempt.startedAt)}
+          />
+        )
+      ) : showNonReceiptPrompt && (!isPA && delegatedInbound ? (
         <MdLinkProvider
           machineId={delegatedSenderCtx?.machineId}
           worktreePath={undefined}
@@ -1062,10 +1050,12 @@ export const Turn = memo(function Turn({
         </div>
       )}
 
-      {(!rawEnabled || raw.isLoading) && !raw.data && !savedProse.length && !raw.isError ? (
-        <div className="it running">
-          <span className="spin" /> 载入过程…
-        </div>
+      {!showSegmentsContent ? (
+        isPA ? null : (
+          <div className="it running">
+            <span className="spin" /> 载入过程…
+          </div>
+        )
       ) : (
         <>
           <Segments
@@ -1083,6 +1073,7 @@ export const Turn = memo(function Turn({
             onJumpToAnchor={onJumpToAnchor}
             jumpFallbackByEventId={jumpFallbackByEventId}
             turnTokenMeta={live || attempt.state === 'succeeded' ? turnTokenMeta : null}
+            runInspectorTrigger={attachRunTriggerToSegments ? runInspectorTrigger : undefined}
           />
           {raw.isError && !displayOnly && (
             <div className="it nt">
@@ -1175,7 +1166,26 @@ export const Turn = memo(function Turn({
           </details>
         ))}
 
-      {live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
+      {showPATypingBubble ? (
+        <div className="it say-msg is-typing" role="status" aria-label="正在输入">
+          <div className="say-msg-body say-typing-body">
+            <span className="say-typing-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+          </div>
+          {runInspectorTrigger && !attachRunTriggerToSegments && (
+            <div className="say-msg-foot">{runInspectorTrigger}</div>
+          )}
+        </div>
+      ) : (
+        runInspectorTrigger && !attachRunTriggerToSegments && (
+          <div className="it pa-run-meta">{runInspectorTrigger}</div>
+        )
+      )}
+
+      {!isPA && live && attempt.state !== 'waiting_approval' && attempt.state !== 'waiting_resource' && !hasActiveToolStep && segs.at(-1)?.kind !== 'work' && (
         <div className="it running">
           <span className="spin" />
           <span className="shim ell">

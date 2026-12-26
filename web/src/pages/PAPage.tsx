@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, FoldVertical, GitBranch, Sparkles, X, Zap } from 'lucide-react';
+import { ArrowRight, GitBranch, Sparkles, X, Zap } from 'lucide-react';
 import type { BootstrapResponse, Hebi8MainResponse, TaskTimelineResponse } from '../generated/protocol';
 import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { Hebi8LineDrawer } from '../components/Hebi8LineDrawer';
 import { Hebi8Inbox } from '../components/Hebi8Inbox';
+import { Hebi8RunInspector } from '../components/Hebi8RunInspector';
 import { MdLinkProvider } from '../components/Md';
 import { PageHeader } from '../components/PageHeader';
 import { StatusMark } from '../components/StatusMark';
@@ -15,6 +16,7 @@ import { resolveSessionFileContext } from '../lib/ide';
 import { navigate, paths } from '../lib/router';
 import { LoadingConversation, SessionConversation } from '../session/SessionConversation';
 import { SessionPage } from '../session/SessionPage';
+import { resolveChildAnchorAttemptId } from '../session/Turn';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 
 const HEBI8_STARTERS = [
@@ -70,22 +72,34 @@ function Hebi8MainView({
   const readOnly = useWorkReadOnly(displayOnly);
   const recentNonPATasksQ = useAllTasks({ excludeProject: PA_PROJECT_ID, limit: 80, enabled: !!activeTaskId });
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  type RightDock = null | { kind: 'tree' } | { kind: 'inspector'; attemptId: string };
+  const [rightDock, setRightDock] = useState<RightDock>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [dismissedAtCount, setDismissedAtCount] = useState<number | null>(null);
 
-  // Escape closes the Git-Tree drawer cleanly (respecting higher-layer popovers)
+  const inspectedAttempt = useMemo(() => {
+    if (rightDock?.kind !== 'inspector' || !tlq.data) return null;
+    return tlq.data.attempts.find((a) => a.attemptId === rightDock.attemptId) ?? null;
+  }, [rightDock, tlq.data]);
+  const inspectedChildren = useMemo(() => {
+    if (!inspectedAttempt || !tlq.data) return [];
+    const pool = tlq.data.children ?? [];
+    return pool.filter((c) => resolveChildAnchorAttemptId(c, tlq.data!.attempts) === inspectedAttempt.attemptId);
+  }, [inspectedAttempt, tlq.data]);
+  const dockOpen = rightDock?.kind === 'tree' || (rightDock?.kind === 'inspector' && Boolean(inspectedAttempt));
+
+  // Escape closes the right dock cleanly (respecting higher-layer popovers)
   useEffect(() => {
-    if (!drawerOpen) return;
+    if (!dockOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
         e.preventDefault();
-        setDrawerOpen(false);
+        setRightDock(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawerOpen]);
+  }, [dockOpen]);
 
   const inboxByTask = useMemo(() => indexInboxByTask(boot.openInboxItems), [boot.openInboxItems]);
 
@@ -104,7 +118,7 @@ function Hebi8MainView({
   const hebi8SshHost = useMdLinkRecommendedSshHost(
     hebi8FileCtx.machineId,
     boot.machines,
-    drawerOpen && !!hebi8FileCtx.machineId,
+    dockOpen && !!hebi8FileCtx.machineId,
     boot.setup?.currentMachineId,
   );
 
@@ -219,7 +233,13 @@ function Hebi8MainView({
 
   const openFoldNode = (nodeId: string) => {
     setSelectedNodeId(nodeId);
-    setDrawerOpen(true);
+    setRightDock({ kind: 'tree' });
+  };
+
+  const handleInspectRun = (attemptId: string) => {
+    setRightDock((cur) =>
+      cur?.kind === 'inspector' && cur.attemptId === attemptId ? null : { kind: 'inspector', attemptId },
+    );
   };
 
   const quickBriefSlot = (appendDraft?: (text: string) => void) => showQuickBrief ? (
@@ -305,36 +325,16 @@ function Hebi8MainView({
       <PageHeader
         hideCmdK
         right={
-          <>
-            {Boolean(lineSummary.shouldSuggestFold) && !readOnly && !busy && (
-              <button
-                type="button"
-                className="btn ghost sm h8-suggest-fold-btn"
-                disabled={foldMut.isPending}
-                title={`当前活跃段已累积 ${pendingTurns} 轮，点击立即折叠归档为新节点`}
-                onClick={() => foldMut.mutate()}
-              >
-                <FoldVertical size={13} strokeWidth={1.7} aria-hidden="true" />
-                <span>
-                  {foldMut.isPending
-                    ? '折叠中…'
-                    : pendingTurns > 0
-                      ? `建议折叠 · ${pendingTurns} 轮`
-                      : '建议折叠'}
-                </span>
-              </button>
-            )}
-            <button
-              type="button"
-              className={`ib ${drawerOpen ? 'on' : ''}`}
-              title="上下文节点树"
-              aria-label="上下文节点树"
-              aria-pressed={drawerOpen}
-              onClick={() => setDrawerOpen((v) => !v)}
-            >
-              <GitBranch size={15} strokeWidth={1.7} />
-            </button>
-          </>
+          <button
+            type="button"
+            className={`ib ${rightDock?.kind === 'tree' ? 'on' : ''}`}
+            title="上下文节点树"
+            aria-label="上下文节点树"
+            aria-pressed={rightDock?.kind === 'tree'}
+            onClick={() => setRightDock((cur) => (cur?.kind === 'tree' ? null : { kind: 'tree' }))}
+          >
+            <GitBranch size={15} strokeWidth={1.7} />
+          </button>
         }
       >
         <div className="h8-head-title">
@@ -366,12 +366,14 @@ function Hebi8MainView({
               <Hebi8Inbox readOnly={readOnly} tasks={recentNonPATasksQ.data}>{quickBriefSlot(appendDraft)}</Hebi8Inbox>
             )}
             onOpenFoldNode={openFoldNode}
+            inspectedAttemptId={rightDock?.kind === 'inspector' ? rightDock.attemptId : null}
+            onInspectRun={handleInspectRun}
           />
-          {drawerOpen && (
+          {dockOpen && (
             <div
               className="dock has-card h8-dock mobile-open"
               onClick={(e) => {
-                if (e.target === e.currentTarget) setDrawerOpen(false);
+                if (e.target === e.currentTarget) setRightDock(null);
               }}
             >
               <MdLinkProvider
@@ -382,20 +384,32 @@ function Hebi8MainView({
                 ideScheme={hebi8FileCtx.ideScheme}
                 recommendedSshHost={hebi8SshHost}
               >
-                <Hebi8LineDrawer
-                  taskId={activeTaskId}
-                  adapter={tlq.data.task.preferredAdapter}
-                  displayOnly={displayOnly}
-                  nodes={nodes}
-                  summary={lineSummary}
-                  pendingTurns={pendingTurns}
-                  busy={displayOnly || busy}
-                  folding={foldMut.isPending}
-                  selectedNodeId={selectedNodeId}
-                  onSelectNode={setSelectedNodeId}
-                  onFold={() => foldMut.mutate()}
-                  onClose={() => setDrawerOpen(false)}
-                />
+                {rightDock?.kind === 'inspector' && inspectedAttempt ? (
+                  <Hebi8RunInspector
+                    taskId={activeTaskId}
+                    attempt={inspectedAttempt}
+                    tl={tlq.data}
+                    dispatchedChildren={inspectedChildren}
+                    machines={boot.machines}
+                    readOnly={readOnly}
+                    onClose={() => setRightDock(null)}
+                  />
+                ) : (
+                  <Hebi8LineDrawer
+                    taskId={activeTaskId}
+                    adapter={tlq.data.task.preferredAdapter}
+                    displayOnly={displayOnly}
+                    nodes={nodes}
+                    summary={lineSummary}
+                    pendingTurns={pendingTurns}
+                    busy={displayOnly || busy}
+                    folding={foldMut.isPending}
+                    selectedNodeId={selectedNodeId}
+                    onSelectNode={setSelectedNodeId}
+                    onFold={() => foldMut.mutate()}
+                    onClose={() => setRightDock(null)}
+                  />
+                )}
               </MdLinkProvider>
             </div>
           )}

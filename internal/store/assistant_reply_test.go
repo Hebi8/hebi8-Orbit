@@ -246,3 +246,259 @@ func TestHumanMidTurnInputResetsReplyEpochWithFallback(t *testing.T) {
 		t.Fatalf("expected post-second-input finalSay to beat epilogue, got %+v", got)
 	}
 }
+
+func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Unit-test replyProjection with in-place editOf, chained editOf, and earlier-bubble preservation.
+	var p replyProjection
+	p.append("evt_say_1", assistantChunk{Text: "Checking logs...", Source: "bus_say"})
+	p.append("evt_edit_1", assistantChunk{Text: "Checked logs: 0 errors.", Source: "bus_say", EditOf: "evt_say_1"})
+	if got := p.answer(); got.eventID != "evt_say_1" || got.text != "Checked logs: 0 errors." {
+		t.Fatalf("in-place editOf should preserve origEventId and update text, got %+v", got)
+	}
+	// Subsequent normalized edit pointing at root evt_say_1 promotes to final_answer and beats trailing prose.
+	p.append("evt_edit_2", assistantChunk{Text: "All checks green.", Source: "bus_say", EditOf: "evt_say_1", Phase: protocol.PhaseFinalAnswer})
+	p.append("evt_epilogue", assistantChunk{Text: "Done."})
+	if got := p.answer(); got.eventID != "evt_say_1" || got.text != "All checks green." {
+		t.Fatalf("chained editOf with end=true should preserve origEventId and beat trailing prose, got %+v", got)
+	}
+
+	// Editing an earlier bubble (without end=true) must NOT overwrite a newer latest bus_say.
+	var pMulti replyProjection
+	pMulti.append("evt_b1", assistantChunk{Text: "Bubble 1", Source: "bus_say"})
+	pMulti.append("evt_b2", assistantChunk{Text: "Bubble 2", Source: "bus_say"})
+	pMulti.append("evt_b1_edit", assistantChunk{Text: "Bubble 1 revised", Source: "bus_say", EditOf: "evt_b1"})
+	if got := pMulti.answer(); got.eventID != "evt_b2" || got.text != "Bubble 2" {
+		t.Fatalf("non-final edit of earlier bubble must not overwrite newer latest say, got %+v", got)
+	}
+
+	// Post-human-input fallback updates in place when editing the fallback bubble.
+	var pFallback replyProjection
+	pFallback.append("evt_pre", assistantChunk{Text: "Draft reply", Source: "bus_say", Phase: protocol.PhaseFinalAnswer})
+	pFallback.resetForHumanInput()
+	pFallback.append("evt_pre_edit", assistantChunk{Text: "Corrected draft reply", Source: "bus_say", EditOf: "evt_pre"})
+	if got := pFallback.answer(); got.eventID != "evt_pre" || got.text != "Corrected draft reply" {
+		t.Fatalf("fallback editOf should update fallback text in place, got %+v", got)
+	}
+
+	// 2. Store-level RecordBusSayToUserEditAndNotify + ValidateTaskReactionTarget + cross-attempt edit.
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "edit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	res1, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Task one",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Task two",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origEv, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub", "Initial draft", "", "k1", false)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserWithReplyAndNotify: %v", err)
+	}
+
+	// Same-attempt edit
+	rev1, root1, targetAtt1, _, err := st.RecordBusSayToUserEditAndNotify(ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub", origEv.EventID, "First revision", "", "k2", false)
+	if err != nil {
+		t.Fatalf("first edit failed: %v", err)
+	}
+	if root1 != origEv.EventID || targetAtt1 != res1.Attempt.AttemptID || rev1.AttemptID != res1.Attempt.AttemptID {
+		t.Fatalf("unexpected edit anchors: root=%s targetAtt=%s revAtt=%s", root1, targetAtt1, rev1.AttemptID)
+	}
+	if _, hasEditedBy := rev1.Payload["editedByAttemptId"]; hasEditedBy {
+		t.Fatalf("same-attempt edit should omit editedByAttemptId, got %+v", rev1.Payload)
+	}
+
+	// Chained edit passing revision event ID normalizes to root origEv.EventID
+	rev2, root2, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub", rev1.EventID, "Final polished text", "", "k3", true)
+	if err != nil {
+		t.Fatalf("chained edit failed: %v", err)
+	}
+	if root2 != origEv.EventID || rev2.Payload["editOf"] != origEv.EventID || rev2.Payload["phase"] != string(protocol.PhaseFinalAnswer) {
+		t.Fatalf("chained edit must normalize editOf to root origEventId: root=%s payload=%+v", root2, rev2.Payload)
+	}
+
+	// Cross-task edit MUST fail with ErrInvalidInput
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, res2.Task.TaskID, res2.Attempt.AttemptID, "agent:hub", origEv.EventID, "Hijack", "", "k4", false); err == nil {
+		t.Fatal("expected cross-task edit_of to fail")
+	}
+
+	// ValidateTaskReactionTarget accepts origEv.EventID and rejects revision events
+	if ok, err := st.ValidateTaskReactionTarget(ctx, res1.Task.TaskID, origEv.EventID); !ok || err != nil {
+		t.Fatalf("expected origEv.EventID to remain a valid reaction target, got ok=%v err=%v", ok, err)
+	}
+	if _, err := st.ValidateTaskReactionTarget(ctx, res1.Task.TaskID, rev1.EventID); err == nil {
+		t.Fatal("expected revision event to be rejected as direct reaction target")
+	}
+
+	// selectAttemptReplyTx projects final edited text under origEv.EventID
+	var projected assistantReply
+	if err := st.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var sErr error
+		projected, sErr = selectAttemptReplyTx(ctx, tx, res1.Attempt.AttemptID)
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if projected.eventID != origEv.EventID || projected.text != "Final polished text" {
+		t.Fatalf("expected projected reply (%s, %q), got %+v", origEv.EventID, "Final polished text", projected)
+	}
+
+	// 3. Cross-attempt end=true edit of a non-final bus_say on finished Attempt A (which originally
+	//    ended with normal prose) updates timeline.ReplyEventIDs[A] on read without mutating attempt.finished.
+	resCross, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Cross-attempt timeline reply anchor",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attA := resCross.Attempt.AttemptID
+	origNonFinal, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, resCross.Task.TaskID, attA, "agent:hub", "Initial non-final note", "", "cross-orig-1", false)
+	if err != nil {
+		t.Fatalf("orig non-final bus_say: %v", err)
+	}
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := insertEventTx(ctx, tx, eventInsert{
+			EventID:    "evt_prose_a",
+			StreamID:   "task:" + resCross.Task.TaskID,
+			ProjectID:  protocol.ScratchProjectID,
+			TaskID:     resCross.Task.TaskID,
+			AttemptID:  attA,
+			ActorKind:  protocol.ActorAgent,
+			ActorID:    "agy",
+			Kind:       protocol.EventACPMessageBatch,
+			Visibility: protocol.VisibilityRawACP,
+			Payload:    map[string]any{"text": "Old formal prose answer"},
+		}); err != nil {
+			return err
+		}
+		if _, err := insertEventTx(ctx, tx, eventInsert{
+			EventID:    "evt_fin_a",
+			StreamID:   "task:" + resCross.Task.TaskID,
+			ProjectID:  protocol.ScratchProjectID,
+			TaskID:     resCross.Task.TaskID,
+			AttemptID:  attA,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "hub",
+			Kind:       protocol.EventAttemptFinished,
+			Visibility: protocol.VisibilityTimeline,
+			Payload:    map[string]any{"state": string(protocol.AttemptSucceeded), "replyEventId": "evt_prose_a"},
+		}); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE attempts SET state = 'succeeded' WHERE attempt_id = ?`, attA)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?`, resCross.Task.TaskID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, attB, _, err := st.CreateNextAttempt(ctx, CreateNextAttemptParams{
+		TaskID:      resCross.Task.TaskID,
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "Follow up",
+		ActorKind:   protocol.ActorHuman,
+		ActorID:     "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", origNonFinal.EventID, "Final revised bubble", "", "cross-edit-final", true); err != nil {
+		t.Fatalf("cross-attempt final edit: %v", err)
+	}
+	tlCross, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline: %v", err)
+	}
+	if tlCross.ReplyEventIDs[attA] != origNonFinal.EventID {
+		t.Fatalf("expected timeline.ReplyEventIDs[%s]=%s after cross-attempt end=true edit, got %+v", attA, origNonFinal.EventID, tlCross.ReplyEventIDs)
+	}
+	var historicalFinishReplyID string
+	if err := st.ReadDB().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.replyEventId') FROM events WHERE event_id = 'evt_fin_a'`).Scan(&historicalFinishReplyID); err != nil || historicalFinishReplyID != "evt_prose_a" {
+		t.Fatalf("historical attempt.finished event must remain immutable, got %q err=%v", historicalFinishReplyID, err)
+	}
+	trCross, err := st.GetTaskTranscript(ctx, resCross.Task.TaskID, 5)
+	if err != nil || len(trCross.Turns) == 0 || trCross.Turns[0].Reply != "Final revised bubble" {
+		t.Fatalf("expected transcript reply for Attempt A to reflect final revised bubble, got %+v err=%v", trCross.Turns, err)
+	}
+
+	// 4. Failed attempt with non-final bus_say, in-turn edit_of, and partial prose (no replyEventId on attempt.finished)
+	//    must NOT gain a synthetic formal reply anchor in timeline.ReplyEventIDs.
+	failedSay, _, err := st.RecordBusSayToUserWithReplyAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", "Progress note", "", "fail-orig-1", false)
+	if err != nil {
+		t.Fatalf("failed turn orig bus_say: %v", err)
+	}
+	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, resCross.Task.TaskID, attB.AttemptID, "agent:hub", failedSay.EventID, "Updated progress note", "", "fail-edit-1", false); err != nil {
+		t.Fatalf("failed turn edit bus_say: %v", err)
+	}
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := insertEventTx(ctx, tx, eventInsert{
+			EventID:    "evt_partial_b",
+			StreamID:   "task:" + resCross.Task.TaskID,
+			ProjectID:  protocol.ScratchProjectID,
+			TaskID:     resCross.Task.TaskID,
+			AttemptID:  attB.AttemptID,
+			ActorKind:  protocol.ActorAgent,
+			ActorID:    "agy",
+			Kind:       protocol.EventACPMessageBatch,
+			Visibility: protocol.VisibilityRawACP,
+			Payload:    map[string]any{"text": "Half-written partial prose before crash"},
+		}); err != nil {
+			return err
+		}
+		if _, err := insertEventTx(ctx, tx, eventInsert{
+			EventID:    "evt_fin_b_failed",
+			StreamID:   "task:" + resCross.Task.TaskID,
+			ProjectID:  protocol.ScratchProjectID,
+			TaskID:     resCross.Task.TaskID,
+			AttemptID:  attB.AttemptID,
+			ActorKind:  protocol.ActorSystem,
+			ActorID:    "hub",
+			Kind:       protocol.EventAttemptFinished,
+			Visibility: protocol.VisibilityTimeline,
+			Payload:    map[string]any{"state": string(protocol.AttemptFailed)},
+		}); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE attempts SET state = 'failed' WHERE attempt_id = ?`, attB.AttemptID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tlAfterFail, err := st.GetTaskTimeline(ctx, resCross.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after failed attempt: %v", err)
+	}
+	if got := tlAfterFail.ReplyEventIDs[attB.AttemptID]; got != "" {
+		t.Fatalf("failed attempt must not gain ReplyEventIDs anchor from edited bus_say, got %q", got)
+	}
+	if tlAfterFail.ReplyEventIDs[attA] != origNonFinal.EventID {
+		t.Fatalf("succeeded Attempt A anchor must remain %s, got %+v", origNonFinal.EventID, tlAfterFail.ReplyEventIDs)
+	}
+}

@@ -155,7 +155,7 @@ jobs:
 
       - name: Run Go vet & race tests (core + CLI)
         if: *full
-        run: make test
+        run: make test GO_RACE_FLAGS="-p 1 -parallel=3"
 
       - name: Run Go vet & race tests (h8o-busd)
         if: *full

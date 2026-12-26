@@ -3570,10 +3570,10 @@ func (s *Server) resolveBusProjectName(ctx context.Context, projectID string) st
 func (s *Server) buildAuthoritativeTaskEnvelope(ctx context.Context, task protocol.TaskSummary, incrementHop bool) busMessageEnvelope {
 	tier := "top_session"
 	switch {
-	case task.ProjectID == protocol.PAProjectID:
-		tier = "hebi8"
 	case strings.TrimSpace(task.ParentTaskID) != "":
 		tier = "leaf_worker"
+	case task.ProjectID == protocol.PAProjectID:
+		tier = "hebi8"
 	}
 	hop := 0
 	traceID := ""

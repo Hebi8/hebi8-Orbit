@@ -32,6 +32,7 @@ import {
   PermPlanIcon,
   PermYoloIcon,
   SendUpIcon,
+  StopSquareIcon,
   SwarmIcon,
 } from '../components/Icons';
 import { MediaAttachButton, MediaDraftChips } from '../components/MediaAttachments';
@@ -2025,9 +2026,10 @@ function SessionComposer({
         setRunningSendMode('inject');
       }
       const isRolloverSwitch = res.rollover?.status === 'switching';
+      const isPASubmission = v.submittedProjectId === PA_PROJECT_ID;
       if (res.dispatched === false && !res.pendingInput && !isRolloverSwitch) {
         toast(STAGE2_LABELS.queuedUndispatched);
-      } else if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch) {
+      } else if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch && !isPASubmission) {
         toast('已留到下轮，本轮结束后发出');
       } else if (v.mode === 'steer' && !res.rollover) {
         toast(STAGE2_LABELS.steerQueued);
@@ -2189,7 +2191,7 @@ function SessionComposer({
       return;
     }
     const mode: FollowupMode = busy
-      ? (explicitMode ?? resolveRunningFollowupMode(runningSendMode, canInjectInTurn))
+      ? (explicitMode ?? (isPA ? (canInjectInTurn ? 'inject' : 'queue') : resolveRunningFollowupMode(runningSendMode, canInjectInTurn)))
       : 'queue';
     const submission = {
       submittedTaskId,
@@ -2224,6 +2226,7 @@ function SessionComposer({
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
   else if (worker) placeholder = `发给 @${worker}`;
+  else if (busy && isPA) placeholder = '发消息给 Hebi8…';
   else if (busy) placeholder = runningComposerPlaceholder(runningSendMode, canInjectInTurn);
   else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或输入 @ / /ref 引用对话上下文…';
 
@@ -2252,6 +2255,43 @@ function SessionComposer({
     }
 
     if (busy && !worker) {
+      if (isPA) {
+        if (hasPayload) {
+          const directMode: FollowupMode = canInjectInTurn ? 'inject' : 'queue';
+          const canSend = !pending && !uploading;
+          return (
+            <button
+              type="button"
+              className={`send-icon-btn ${canSend ? 'is-ready' : 'is-idle'}`}
+              disabled={!canSend}
+              title="发送 (Enter)"
+              aria-label="发送"
+              onClick={() => submit(directMode)}
+            >
+              {pending ? <span className="spin" /> : <SendUpIcon size={14} />}
+            </button>
+          );
+        }
+        return (
+          <>
+            {isStopping && (
+              <span className="receipt-stage2" role="status">
+                {STAGE2_LABELS.stopping}
+              </span>
+            )}
+            <button
+              type="button"
+              className="send-icon-btn is-stop"
+              disabled={cancel.isPending || isStopping}
+              title={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
+              aria-label={isStopping ? STAGE2_LABELS.stopping : '停止当前轮'}
+              onClick={() => cancel.mutate()}
+            >
+              {cancel.isPending || isStopping ? <span className="spin" /> : <StopSquareIcon size={12} />}
+            </button>
+          </>
+        );
+      }
       return (
         <RunningActionControls
           hasPayload={hasPayload}

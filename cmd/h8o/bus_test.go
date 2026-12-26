@@ -85,6 +85,21 @@ func TestBusCLI_SocketAndHubRouting(t *testing.T) {
 	}
 	mu.Unlock()
 
+	// 1b. h8o bus say --edit-of forwards edit_of over Runner Socket and rejects non-user targets.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--edit-of", "evt_orig_1", "--end", "--body", "edited hello"}, &out, &errBuf); err != nil {
+		t.Fatalf("h8o bus say --edit-of failed: %v stderr=%s", err, errBuf.String())
+	}
+	mu.Lock()
+	if lastSockAction != "bus-say" || lastSockBody["edit_of"] != "evt_orig_1" || lastSockBody["end"] != true || lastSockBody["body"] != "edited hello" {
+		t.Fatalf("unexpected socket --edit-of call: action=%q body=%+v", lastSockAction, lastSockBody)
+	}
+	mu.Unlock()
+	if err := run(context.Background(), []string{"bus", "say", "--to", "tsk_other", "--edit-of", "evt_orig_1", "--body", "bad"}, &out, &errBuf); err == nil {
+		t.Fatal("expected --edit-of with non-user --to to fail")
+	}
+
 	// 2. Explicit --hub overrides socket mode and calls Hub REST /api/v1/bus/*.
 	out.Reset()
 	errBuf.Reset()

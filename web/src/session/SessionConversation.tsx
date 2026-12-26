@@ -356,6 +356,8 @@ export function SessionConversation({
   onOpenFoldNode,
   onOpenChild,
   onOpenNativeMember,
+  inspectedAttemptId,
+  onInspectRun,
 }: {
   taskId: string;
   tl: TaskTimelineResponse;
@@ -377,6 +379,8 @@ export function SessionConversation({
   onOpenFoldNode?: (nodeId: string) => void;
   onOpenChild?: (childTaskId: string) => void;
   onOpenNativeMember?: (member: BoardMemberCursor) => void;
+  inspectedAttemptId?: string | null;
+  onInspectRun?: (attemptId: string) => void;
 }) {
   const qc = useQueryClient();
   const resting = useResting();
@@ -567,11 +571,18 @@ export function SessionConversation({
   const findAnchorNode = useCallback((targetRef: string): HTMLElement | null => {
     const root = tlRef.current;
     if (!root || !targetRef) return null;
-    const nodes = root.querySelectorAll<HTMLElement>('[data-event-id]');
-    for (const node of nodes) {
+    for (const node of root.querySelectorAll<HTMLElement>('[data-event-id]')) {
       if (node.dataset.eventId === targetRef) return node;
       const allIds = node.dataset.eventIds;
       if (allIds && allIds.split(' ').includes(targetRef)) return node;
+    }
+    for (const node of root.querySelectorAll<HTMLElement>('[data-input-id]')) {
+      if (node.dataset.inputId === targetRef) return node;
+    }
+    for (const node of root.querySelectorAll<HTMLElement>('[data-attempt-id]')) {
+      if (node.dataset.attemptId === targetRef) {
+        return node.querySelector<HTMLElement>('.it.u') ?? node;
+      }
     }
     return null;
   }, []);
@@ -990,6 +1001,8 @@ export function SessionConversation({
       reactions={reactionsMap}
       onJumpToAnchor={handleJumpToAnchor}
       jumpFallbackByEventId={jumpFallbacks}
+      inspectedAttemptId={inspectedAttemptId}
+      onInspectRun={onInspectRun}
     />
   );
 

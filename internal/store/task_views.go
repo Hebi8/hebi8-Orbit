@@ -1058,7 +1058,7 @@ func ResolveTurnPresenceMode(
 		!isChildInitial &&
 		view.InitiatorActorKind == protocol.ActorHuman
 
-	if view.ProjectID == protocol.PAProjectID {
+	if view.ProjectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == "" {
 		if isHumanTurn {
 			return protocol.TurnPresenceHebi8Human
 		}

@@ -46,7 +46,7 @@ func resolveExistingHebi8MainTaskIDTx(ctx context.Context, tx *sql.Tx) (string, 
 	var existingID string
 	err := tx.QueryRowContext(ctx, `
 		SELECT task_id FROM tasks
-		WHERE project_id = ? AND archived_at IS NULL
+		WHERE project_id = ? AND archived_at IS NULL AND (parent_task_id IS NULL OR parent_task_id = '')
 		ORDER BY updated_at DESC, created_at DESC
 		LIMIT 1
 	`, protocol.PAProjectID).Scan(&existingID)

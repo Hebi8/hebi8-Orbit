@@ -121,7 +121,8 @@ func TestHebi8AutoFoldOnIdleWatermark(t *testing.T) {
 		t.Fatalf("slash turn must not auto-fold, got state=%+v err=%v", stSlash, err)
 	}
 
-	// Normal idle turn crossing watermark auto-folds, closes locked session, and rotates generation.
+	// Normal idle turn crossing 200K token watermark must NOT auto-fold (adapter prompt cache stays hot)
+	// and /api/hebi8/main must report ShouldSuggestFold=false.
 	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+hebi8ID+"/followup", protocol.FollowupTaskRequest{
 		Message: "Summarize weekly roadmap decisions",
 	}, nil)
@@ -131,26 +132,51 @@ func TestHebi8AutoFoldOnIdleWatermark(t *testing.T) {
 	dfTurn := waitDispatch(t, frames.dispatches)
 	sendOutboxTurnResult(t, ctx, conn, dfTurn, "prov_pa_gen1", dfTurn.WorktreePath, "Summarized.", 205_000, 1_000_000, protocol.AttemptSucceeded)
 
-	var stFolded store.Hebi8RolloverState
-	var err error
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		stFolded, err = st.GetHebi8RolloverState(ctx)
-		if err == nil && stFolded.Generation == 1 {
+		r, b := doJSONReq(t, http.MethodGet, ts.URL+"/api/tasks/"+hebi8ID+"/timeline", nil, nil)
+		var tl protocol.TaskTimelineResponse
+		if r.StatusCode == http.StatusOK && json.Unmarshal(b, &tl) == nil && tl.Task.ActiveAttemptID == "" {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	if stFolded.Generation != 1 || stFolded.LastSegmentID == "" || len(stFolded.CommittedNodeIDs) == 0 {
-		t.Fatalf("expected Hebi8 auto-fold to commit generation 1, got %+v", stFolded)
+	time.Sleep(80 * time.Millisecond)
+	if stIdle, err := st.GetHebi8RolloverState(ctx); err != nil || stIdle.Generation != 0 {
+		t.Fatalf("Hebi8 auto-fold must stay disabled on idle watermark, got state=%+v err=%v", stIdle, err)
+	}
+	select {
+	case cf := <-frames.closes:
+		t.Fatalf("unexpected session.close when Hebi8 auto-fold is disabled: %+v", cf)
+	default:
+	}
+
+	resp, body = doJSONReq(t, http.MethodGet, ts.URL+"/api/hebi8/main", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", resp.StatusCode, string(body))
+	}
+	var mainAfter protocol.Hebi8MainResponse
+	_ = json.Unmarshal(body, &mainAfter)
+	if mainAfter.LineSummary.ShouldSuggestFold {
+		t.Fatalf("expected ShouldSuggestFold=false when fold suggestion is disabled, got %+v", mainAfter.LineSummary)
+	}
+
+	// Explicit manual POST /api/hebi8/fold continues to commit generation 1 and close the previous session.
+	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/hebi8/fold", protocol.Hebi8FoldRequest{}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("manual POST /api/hebi8/fold = %d: %s", resp.StatusCode, string(body))
+	}
+	stFolded, err := st.GetHebi8RolloverState(ctx)
+	if err != nil || stFolded.Generation != 1 || stFolded.LastSegmentID == "" || len(stFolded.CommittedNodeIDs) == 0 {
+		t.Fatalf("expected manual Hebi8 fold to commit generation 1, got %+v err=%v", stFolded, err)
 	}
 	select {
 	case cf := <-frames.closes:
 		if cf.ProviderSessionID != "prov_pa_gen1" {
-			t.Fatalf("expected session.close for prov_pa_gen1, got %+v", cf)
+			t.Fatalf("expected session.close for prov_pa_gen1 after manual fold, got %+v", cf)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for session.close after Hebi8 auto-fold")
+		t.Fatal("timed out waiting for session.close after manual Hebi8 fold")
 	}
 }
 

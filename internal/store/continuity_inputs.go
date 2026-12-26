@@ -82,7 +82,7 @@ func defaultContinuityViewForTaskTx(ctx context.Context, tx *sql.Tx, taskID stri
 	actorKind := protocol.ActorHuman
 	actorID := strings.TrimSpace(evActorID)
 
-	if projectID == protocol.PAProjectID {
+	if projectID == protocol.PAProjectID && strings.TrimSpace(parentID) == "" {
 		tier = protocol.ContinuityTierHebi8
 		if actorID == "" {
 			actorID = "human"
@@ -510,6 +510,31 @@ func loadContextInputByIDTx(ctx context.Context, tx *sql.Tx, taskID, inputID str
 		rec.Parts = []protocol.ContextInputPart{}
 	}
 	return rec, nil
+}
+
+// LookupAttemptHumanInputID returns the latest verified-human context_inputs input_id bound to
+// (taskID, attemptID), or "" if none is recorded.
+func (s *Store) LookupAttemptHumanInputID(ctx context.Context, taskID, attemptID string) (string, error) {
+	taskID = strings.TrimSpace(taskID)
+	attemptID = strings.TrimSpace(attemptID)
+	if taskID == "" || attemptID == "" {
+		return "", nil
+	}
+	var inputID string
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT input_id
+			FROM task_context_inputs
+			WHERE task_id = ? AND attempt_id = ? AND has_verified_human = 1
+			ORDER BY turn_no DESC, created_at DESC
+			LIMIT 1
+		`, taskID, attemptID).Scan(&inputID)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return nil
+		}
+		return qErr
+	})
+	return strings.TrimSpace(inputID), err
 }
 
 // ListTaskContextInputs returns attributed inputs for taskID ordered chronologically (turn_no ASC).

@@ -204,14 +204,25 @@ func isWatchableRawACPEvent(ev protocol.EventRecord) bool {
 	}
 }
 
-// Broadcast notifies connected subscribers when any non-raw event (or live acp.usage / acp.commands_update) was committed,
-// and selectively wakes clients watching a specific attemptId when raw_acp streaming events arrive.
+func isBusSayEditEvent(ev protocol.EventRecord) bool {
+	if ev.Kind != protocol.EventACPMessageBatch || ev.Payload == nil {
+		return false
+	}
+	src, _ := ev.Payload["source"].(string)
+	editOf, _ := ev.Payload["editOf"].(string)
+	return strings.TrimSpace(src) == "bus_say" && strings.TrimSpace(editOf) != ""
+}
+
+// Broadcast notifies connected subscribers when any non-raw event (or live acp.usage / acp.commands_update /
+// bus_say editOf revision) was committed, and selectively wakes clients watching a specific attemptId
+// when raw_acp streaming events arrive.
 func (b *EventBroker) Broadcast(events ...protocol.EventRecord) {
 	var watchedAttemptIDs map[string]struct{}
 	for _, ev := range events {
 		if ev.Visibility != protocol.VisibilityRawACP ||
 			ev.Kind == protocol.EventACPUsage ||
-			ev.Kind == protocol.EventACPCommandsUpdate {
+			ev.Kind == protocol.EventACPCommandsUpdate ||
+			isBusSayEditEvent(ev) {
 			b.Notify()
 			return
 		}

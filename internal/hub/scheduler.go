@@ -547,7 +547,7 @@ func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
 
 func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole string, isHumanTurn bool) string {
 	turnMode := protocol.TurnPresenceUnattended
-	if projectID == protocol.PAProjectID {
+	if projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == "" {
 		if isHumanTurn {
 			turnMode = protocol.TurnPresenceHebi8Human
 		} else {
@@ -560,6 +560,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID, attemptID string, isPlainFo
 }
 
 func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, isPlainFolder bool, projectSystemPrompt, parentTaskID, delegatedRole, turnMode string) string {
+	isPA := projectID == protocol.PAProjectID && strings.TrimSpace(parentTaskID) == ""
 	var base string
 	switch {
 	case projectID == protocol.ScratchProjectID:
@@ -568,7 +569,7 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 				"Answer directly and concisely. You are in a standalone scratch workspace (not bound to a Git project).",
 			taskID,
 		)
-	case projectID == protocol.PAProjectID:
+	case isPA:
 		base = fmt.Sprintf(
 			"hebi8-Orbit Hebi8 Main Assistant: task=%s. "+
 				"You are Hebi8, the user's single continuous assistant inside Orbit. "+
@@ -593,12 +594,16 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 	}
 	mcpProfile := resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole)
 	switch {
-	case projectID == protocol.PAProjectID:
-		base += "\n\nHebi8 Cross-Directory Conversation Contract (Say-Only):\n" +
-			"- Hebi8 operates across directories and project sessions directly rather than spawning attached child sessions.\n" +
-			"- Always communicate with the user via `bus_say(to=\"user\", body=...)`. Mark the concluding message with `end=true`, do not repeat the conclusion as ordinary final prose, and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user) to avoid empty-output API errors (if `bus_say` is unavailable, answer in your final response).\n" +
+	case isPA:
+		base += "\n\nHebi8 Conversational Hub Contract (SNS Bubbles & Three-Way Routing):\n" +
+			"- Communicate with the user exclusively via concise, natural C2C chat bubbles using `bus_say(to=\"user\", body=...)` (prefer crisp conversational replies over giant Markdown walls; zero user-facing prose outside `bus_say`). Mark the concluding bubble with `end=true` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user; if `bus_say` is unavailable, answer in your final response).\n" +
+			"- Bubble editing & replies: pass `edit_of` with an earlier `bus_say` `event_id` to update that bubble in place after `bus_read` follow-ups or quick checks instead of leaving stale bubbles; pass `reply_to` referencing `<inbound_message id=\"...\" />` or a mailbox `msg_id` (including single-emoji 👍/👀/❌ reactions).\n" +
+			"- Action-before-promise: execute write/spawn tools and confirm they succeed BEFORE promising or reporting completion in `bus_say`.\n" +
+			"- Three-way routing:\n" +
+			"  1. Everyday chat, quick answers, and lightweight lookups: reply directly in `bus_say(to=\"user\", ..., end=true)` bubbles.\n" +
+			"  2. Background legwork the user does not need to personally drive (deep searches, log/status checks, cross-repo lookups): first dispatch a hidden background child via `orbit_spawn_child` (`notify_parent=true`; call `orbit_list_children(include_targets=true)` if you need available projects/machines), then send a brief `bus_say(to=\"user\", ..., end=true)` acknowledgement and end the turn immediately so chat stays free. When `child_result` wakes you, summarize the findings naturally via `bus_say(to=\"user\", ..., end=true)`.\n" +
+			"  3. Substantial work where the user wants to personally interact, inspect diffs, or review (feature builds, multi-step code edits, long-form reports): create a visible top-level session via `h8o tasks new --project <projectId> --title \"...\" --goal \"...\"` and link it with `[Title](#/t/<taskId>)`.\n" +
 			"- When woken by a background timer, subscription, or system event with nothing new to report to the user, stay silent (zero `bus_say(to=\"user\", ...)` calls), emit no user-facing prose, and end the turn with a single minimal status token (e.g. `Done.`) rather than empty output.\n" +
-			"- Keep Hebi8 conversational and concise. For deep analysis, long-form reports, or multi-step code edits, dispatch an independent top-level project session via `h8o tasks new --project <projectId> --goal \"...\"` and reference sessions with Markdown links (`[Title](#/t/<taskId>)`).\n" +
 			"- When the user establishes a hard constraint or focus shift worth persisting across folds, record it via `h8o context decide <taskId> --rule <id> --change <preserve|restrict|set_focus|replace> --summary \"...\" --why \"...\"`."
 	case strings.TrimSpace(parentTaskID) != "":
 		roleNote := ""
@@ -627,7 +632,7 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 			"- Use the shared Board (`orbit_board_read` / `orbit_board_post`) to share context, decisions, and progress with all direct child sessions.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
 	}
-	if projectID != protocol.PAProjectID {
+	if !isPA {
 		switch turnMode {
 		case protocol.TurnPresenceHumanPresent:
 			base += "\n\nTurn Presence & Response Contract (Human Present):\n" +
@@ -664,9 +669,6 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 }
 
 func resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole string) string {
-	if projectID == protocol.PAProjectID {
-		return "pa"
-	}
 	if strings.TrimSpace(parentTaskID) != "" {
 		r := strings.ToLower(strings.TrimSpace(delegatedRole))
 		if r == "reviewer" || r == "arbiter" || r == "researcher" ||
@@ -674,6 +676,9 @@ func resolveOrbitMCPProfile(projectID, parentTaskID, delegatedRole string) strin
 			return "reviewer"
 		}
 		return "child"
+	}
+	if projectID == protocol.PAProjectID {
+		return "pa"
 	}
 	return "top"
 }
@@ -710,9 +715,9 @@ func (s *Server) buildAttemptDispatchFrame(
 func buildTurnPresenceDirectiveForMode(mode string) string {
 	switch mode {
 	case protocol.TurnPresenceHebi8Human:
-		return `<turn_presence mode="hebi8_human">Respond via bus_say(to="user", body=...) with end=true; close with a brief token like Done. (folded silently) instead of prose or empty output.</turn_presence>`
+		return `<turn_presence mode="hebi8_human">Chat concisely via bus_say(to="user", body=...) (supports edit_of & reply_to; run write/spawn tools before promising). Finish with end=true and close with Done. (folded silently) instead of prose or empty output.</turn_presence>`
 	case protocol.TurnPresenceHebi8Patrol:
-		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else use bus_say(to="user", ..., end=true).</turn_presence>`
+		return `<turn_presence mode="hebi8_patrol">Background wakeup (no human; includes child_result/timer/feed). Stay silent (zero bus_say, no prose) and end with Done. if nothing actionable; else summarize concisely via bus_say(to="user", ..., end=true).</turn_presence>`
 	case protocol.TurnPresenceHumanPresent:
 		return `<turn_presence mode="human_present">Human is active. Sync via bus_say(to="user", body=...). Close with bus_say(..., end=true) and a brief token like Done. (folded silently) instead of redundant prose or empty output; add a formal Response after a non-end Say only when long-form structure helps.</turn_presence>`
 	case protocol.TurnPresenceSubscribedWakeup:
@@ -753,6 +758,27 @@ func maxTurnPresenceReserveUnits() int {
 	return maxUnits + 1
 }
 
+func extractTrailingInboundMessageHeader(prefix string) string {
+	trimmed := strings.TrimSpace(prefix)
+	if !strings.HasSuffix(trimmed, `" />`) {
+		return ""
+	}
+	const open = `<inbound_message id="`
+	idx := strings.LastIndex(trimmed, open)
+	if idx < 0 {
+		return ""
+	}
+	candidate := trimmed[idx:]
+	if strings.ContainsAny(candidate, "\n\r") {
+		return ""
+	}
+	id := candidate[len(open) : len(candidate)-len(`" />`)]
+	if id == "" || strings.Contains(id, `"`) {
+		return ""
+	}
+	return candidate
+}
+
 // Budget the entire opening, including existing decorations, without trimming user text or XML.
 func (s *Server) buildSessionRecoveryPrompt(
 	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, turnPresence, reason string, rec store.SessionRecovery,
@@ -766,9 +792,14 @@ func (s *Server) buildSessionRecoveryPrompt(
 	}
 
 	budget := WorkingViewMaxTotalUnits - EstimateContextUnits(open+closeTag)
-	prefixUnits := EstimateContextUnits(strings.TrimSuffix(decorated, raw))
+	prefix := strings.TrimSuffix(decorated, raw)
+	prefixUnits := EstimateContextUnits(prefix)
 	if budget-prefixUnits < 600 {
 		decorated = raw
+		if inbound := extractTrailingInboundMessageHeader(prefix); inbound != "" {
+			decorated = inbound + "\n\n" + decorated
+			budget -= EstimateContextUnits(inbound+"\n\n") + 1
+		}
 		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(decorated), "<turn_presence") {
 			decorated = turnPresence + "\n\n" + decorated
 			budget -= EstimateContextUnits(turnPresence+"\n\n") + 1

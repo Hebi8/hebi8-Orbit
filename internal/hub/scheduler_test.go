@@ -32,23 +32,36 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 	t.Parallel()
 
 	paPrompt := buildOrbitSystemPromptAppend("pa_main", protocol.PAProjectID, "att_1", false, "", "", "", true)
-	if !strings.Contains(paPrompt, "Hebi8 Cross-Directory Conversation Contract (Say-Only):") ||
-		!strings.Contains(paPrompt, "stay silent (zero `bus_say(to=\"user\", ...)` calls)") ||
-		strings.Contains(paPrompt, "Turn Presence & Response Contract") {
-		t.Fatalf("unexpected Hebi8 prompt contract:\n%s", paPrompt)
+	for _, want := range []string{"bus_say", "edit_of", "orbit_spawn_child", "h8o tasks new"} {
+		if !strings.Contains(paPrompt, want) {
+			t.Fatalf("expected Hebi8 prompt to expose structural identifier %q:\n%s", want, paPrompt)
+		}
 	}
 
 	humanPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_1", false, "", "", "", true)
-	if !strings.Contains(humanPrompt, "Turn Presence & Response Contract (Human Present):") ||
-		!strings.Contains(humanPrompt, "end=true") ||
-		!strings.Contains(humanPrompt, "formal Response on demand only") {
-		t.Fatalf("unexpected human-present prompt contract:\n%s", humanPrompt)
+	for _, want := range []string{"bus_say", "end=true", "bus_read", "orbit_spawn_child"} {
+		if !strings.Contains(humanPrompt, want) {
+			t.Fatalf("expected human-present prompt to expose structural identifier %q:\n%s", want, humanPrompt)
+		}
 	}
 
 	unattendedPrompt := buildOrbitSystemPromptAppend("tsk_1", "demo-app", "att_2", false, "", "", "", false)
-	if !strings.Contains(unattendedPrompt, "Turn Presence & Response Contract (Unattended):") ||
-		!strings.Contains(unattendedPrompt, "Dynamic upgrade:") {
-		t.Fatalf("unexpected unattended prompt contract:\n%s", unattendedPrompt)
+	for _, want := range []string{"bus_say", "bus_read", "orbit_spawn_child"} {
+		if !strings.Contains(unattendedPrompt, want) {
+			t.Fatalf("expected unattended prompt to expose structural identifier %q:\n%s", want, unattendedPrompt)
+		}
+	}
+	stripAttempt := func(s string) string {
+		if idx := strings.LastIndex(s, "\n\nattempt="); idx >= 0 {
+			return s[:idx]
+		}
+		return s
+	}
+	if stripAttempt(humanPrompt) == stripAttempt(unattendedPrompt) {
+		t.Fatalf("expected distinct SystemPromptAppend contracts for human_present vs unattended modes")
+	}
+	if stripAttempt(paPrompt) == stripAttempt(humanPrompt) || stripAttempt(paPrompt) == stripAttempt(unattendedPrompt) {
+		t.Fatalf("expected distinct SystemPromptAppend contract for PA vs non-PA modes")
 	}
 
 	// Verify per-attempt presence classification across triggers and origins.
@@ -217,15 +230,18 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
+	stripAttemptSuffix := func(s string) string {
+		if idx := strings.LastIndex(s, "\n\nattempt="); idx >= 0 {
+			return s[:idx]
+		}
+		return s
+	}
 	dfHuman, err := srv.buildAttemptDispatchFrame(ctx, *humanTask.Attempt, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfHuman.SystemPromptAppend, "Turn Presence & Response Contract (Human Present):") {
-		t.Fatalf("expected Human Present prompt on human initial turn, got:\n%s", dfHuman.SystemPromptAppend)
-	}
-	if !strings.Contains(dfHuman.Prompt, `<turn_presence mode="human_present">`) {
-		t.Fatalf("expected per-attempt human_present directive in Prompt, got:\n%s", dfHuman.Prompt)
+	if !strings.Contains(dfHuman.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(dfHuman.Prompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced human_present <turn_presence> directive in Prompt, got:\n%s", dfHuman.Prompt)
 	}
 
 	// 2. Bus timer wakeup on the same subscribed session (with existing providerSessionId for reuse & fallback recovery) -> subscribed_wakeup directive in BOTH Prompt and FallbackFreshPrompt.
@@ -253,14 +269,14 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfWake.SystemPromptAppend, "Turn Presence & Response Contract (Subscribed Wakeup):") {
-		t.Fatalf("expected Subscribed Wakeup prompt on subscribed bus timer wakeup, got:\n%s", dfWake.SystemPromptAppend)
+	if stripAttemptSuffix(dfWake.SystemPromptAppend) == stripAttemptSuffix(dfHuman.SystemPromptAppend) {
+		t.Fatalf("expected distinct SystemPromptAppend on subscribed wakeup vs human initial turn")
 	}
-	if !strings.Contains(dfWake.Prompt, `<turn_presence mode="subscribed_wakeup">`) {
-		t.Fatalf("expected per-attempt subscribed_wakeup directive in reused-session Prompt, got:\n%s", dfWake.Prompt)
+	if !strings.Contains(dfWake.Prompt, `<turn_presence mode="subscribed_wakeup">`) || !strings.Contains(dfWake.Prompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced subscribed_wakeup directive in reused-session Prompt, got:\n%s", dfWake.Prompt)
 	}
-	if !strings.Contains(dfWake.FallbackFreshPrompt, `<turn_presence mode="subscribed_wakeup">`) {
-		t.Fatalf("expected per-attempt subscribed_wakeup directive in FallbackFreshPrompt, got:\n%s", dfWake.FallbackFreshPrompt)
+	if !strings.Contains(dfWake.FallbackFreshPrompt, `<turn_presence mode="subscribed_wakeup">`) || !strings.Contains(dfWake.FallbackFreshPrompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced subscribed_wakeup directive in FallbackFreshPrompt, got:\n%s", dfWake.FallbackFreshPrompt)
 	}
 
 	// 2b. Once muted (humanSubscribed=false), a bus timer wakeup falls back to Unattended in BOTH Prompt and FallbackFreshPrompt.
@@ -271,14 +287,15 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfMutedWake.SystemPromptAppend, "Turn Presence & Response Contract (Unattended):") {
-		t.Fatalf("expected Unattended prompt on muted bus timer wakeup, got:\n%s", dfMutedWake.SystemPromptAppend)
+	if stripAttemptSuffix(dfMutedWake.SystemPromptAppend) == stripAttemptSuffix(dfWake.SystemPromptAppend) ||
+		stripAttemptSuffix(dfMutedWake.SystemPromptAppend) == stripAttemptSuffix(dfHuman.SystemPromptAppend) {
+		t.Fatalf("expected distinct SystemPromptAppend on muted unattended wakeup")
 	}
-	if !strings.Contains(dfMutedWake.Prompt, `<turn_presence mode="unattended">`) {
-		t.Fatalf("expected per-attempt unattended directive on muted task Prompt, got:\n%s", dfMutedWake.Prompt)
+	if !strings.Contains(dfMutedWake.Prompt, `<turn_presence mode="unattended">`) || !strings.Contains(dfMutedWake.Prompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced unattended directive on muted task Prompt, got:\n%s", dfMutedWake.Prompt)
 	}
-	if !strings.Contains(dfMutedWake.FallbackFreshPrompt, `<turn_presence mode="unattended">`) {
-		t.Fatalf("expected per-attempt unattended directive on muted task FallbackFreshPrompt, got:\n%s", dfMutedWake.FallbackFreshPrompt)
+	if !strings.Contains(dfMutedWake.FallbackFreshPrompt, `<turn_presence mode="unattended">`) || !strings.Contains(dfMutedWake.FallbackFreshPrompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced unattended directive on muted task FallbackFreshPrompt, got:\n%s", dfMutedWake.FallbackFreshPrompt)
 	}
 
 	// 3. Leading slash command (/compact) must NEVER prepend <turn_presence>.
@@ -322,11 +339,25 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfPA.SystemPromptAppend, "Hebi8 Cross-Directory Conversation Contract (Say-Only):") {
-		t.Fatalf("expected Hebi8 Say-Only contract, got:\n%s", dfPA.SystemPromptAppend)
+	for _, want := range []string{"edit_of", "orbit_spawn_child", "h8o tasks new"} {
+		if !strings.Contains(dfPA.SystemPromptAppend, want) {
+			t.Fatalf("expected PA SystemPromptAppend to expose %q, got:\n%s", want, dfPA.SystemPromptAppend)
+		}
 	}
-	if !strings.Contains(dfPA.Prompt, `<turn_presence mode="hebi8_human">`) {
-		t.Fatalf("expected hebi8_human directive in PA human Prompt, got:\n%s", dfPA.Prompt)
+	if !strings.Contains(dfPA.Prompt, `<turn_presence mode="hebi8_human">`) || !strings.Contains(dfPA.Prompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced hebi8_human <turn_presence> directive in PA human Prompt, got:\n%s", dfPA.Prompt)
+	}
+	const inboundPrefix = `<inbound_message id="`
+	inIdx := strings.Index(dfPA.Prompt, inboundPrefix)
+	if inIdx < 0 {
+		t.Fatalf("expected <inbound_message id=... /> header in PA human Prompt, got:\n%s", dfPA.Prompt)
+	}
+	inRest := dfPA.Prompt[inIdx+len(inboundPrefix):]
+	if endIdx := strings.Index(inRest, `" />`); endIdx <= 0 {
+		t.Fatalf("expected balanced self-closing <inbound_message id=\"...\" /> tag in PA human Prompt, got:\n%s", dfPA.Prompt)
+	}
+	if strings.Contains(paTask.Attempt.PromptText, "<inbound_message") {
+		t.Fatalf("attempt.PromptText must never be mutated with <inbound_message>, got:\n%s", paTask.Attempt.PromptText)
 	}
 	if err := srv.failUndispatchedAttemptDetached(ctx, paTask.Attempt.AttemptID, "TEST_DONE", "done"); err != nil {
 		t.Fatal(err)
@@ -351,8 +382,60 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(dfPAPatrol.Prompt, `<turn_presence mode="hebi8_patrol">`) {
-		t.Fatalf("expected hebi8_patrol directive in PA wakeup Prompt, got:\n%s", dfPAPatrol.Prompt)
+	if !strings.Contains(dfPAPatrol.Prompt, `<turn_presence mode="hebi8_patrol">`) || !strings.Contains(dfPAPatrol.Prompt, `</turn_presence>`) {
+		t.Fatalf("expected balanced hebi8_patrol <turn_presence> directive in PA wakeup Prompt, got:\n%s", dfPAPatrol.Prompt)
+	}
+	if strings.Contains(dfPAPatrol.Prompt, "<inbound_message") {
+		t.Fatalf("PA patrol wakeup must not inject <inbound_message>, got:\n%s", dfPAPatrol.Prompt)
+	}
+
+	// 4b. PA human turn #2 with a large decorated prefix (e.g. long referenced conversations exceeding the
+	//     recovery prefix threshold) MUST preserve both <turn_presence mode="hebi8_human"> and
+	//     <inbound_message id="..." /> in FallbackFreshPrompt within WorkingViewMaxTotalUnits.
+	if err := srv.failUndispatchedAttemptDetached(ctx, paPatrol.AttemptID, "TEST_DONE", "done"); err != nil {
+		t.Fatal(err)
+	}
+	_, paHuman2, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      paTask.Task.TaskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "请综合上面几段长讨论给出结论",
+		TriggerPayload: map[string]any{
+			"inputId": "inp_pa_fallback_anchor",
+		},
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paHuman2.ProviderSessionID = "prov_pa_reuse_2"
+	hugeRefs := "<referenced_conversations>\n" + strings.Repeat("这是一段用于验证恢复提示预算裁剪的中文长对话记录。\n", 260) + "</referenced_conversations>"
+	const wantInbound = `<inbound_message id="inp_pa_fallback_anchor" />`
+	decoratedOversized := hugeRefs + "\n\n" + wantInbound + "\n\n" + paHuman2.PromptText
+	dfPAFallback, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, paHuman2, paProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
+		promptOverride:     decoratedOversized,
+		rawPrompt:          paHuman2.PromptText,
+		promptPreDecorated: true,
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dfPAFallback.Prompt, wantInbound) {
+		t.Fatalf("expected normal PA Prompt to retain %s", wantInbound)
+	}
+	if !strings.Contains(dfPAFallback.FallbackFreshPrompt, `<turn_presence mode="hebi8_human">`) ||
+		!strings.Contains(dfPAFallback.FallbackFreshPrompt, `</turn_presence>`) ||
+		!strings.Contains(dfPAFallback.FallbackFreshPrompt, wantInbound) {
+		t.Fatalf("expected shrunk FallbackFreshPrompt to retain both hebi8_human and %s, got:\n%s", wantInbound, dfPAFallback.FallbackFreshPrompt)
+	}
+	if strings.Contains(dfPAFallback.FallbackFreshPrompt, "<referenced_conversations>") {
+		t.Fatalf("expected oversized referenced_conversations prefix to be dropped in FallbackFreshPrompt")
+	}
+	recoveryOverhead := strings.TrimSuffix(dfPAFallback.FallbackFreshPrompt, paHuman2.PromptText)
+	if units := EstimateContextUnits(recoveryOverhead); units > WorkingViewMaxTotalUnits {
+		t.Fatalf("FallbackFreshPrompt recovery overhead exceeded budget: %d > %d", units, WorkingViewMaxTotalUnits)
 	}
 }
 
@@ -366,7 +449,8 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 		want          string
 	}{
 		{protocol.PAProjectID, "", "", "pa"},
-		{protocol.PAProjectID, "tsk_p", "reviewer", "pa"},
+		{protocol.PAProjectID, "tsk_p", "reviewer", "reviewer"},
+		{protocol.PAProjectID, "tsk_p", "worker", "child"},
 		{"demo-app", "", "", "top"},
 		{protocol.ScratchProjectID, "", "", "top"},
 		{"demo-app", "tsk_p", "", "child"},

@@ -177,9 +177,9 @@
 ## 六、Hebi8 / PA 最终规范
 
 ### 1. 纯 `Say` 对话流、静默巡检自动折叠与跨目录跳转卡片
-- **纯 `Say` 对话流（无文档式 `Response` 卡）**：Hebi8（`_pa`）全程仅呈现轻盈 `Say` 对话流、单块过程折叠、唤醒轨与跨目录会话跳转卡，不出文档式 `"答复"` 卡片（偶发漏调 `bus_say` 的人类轮次兜底回复同样使用轻盈 `Say` 样式）；重度工程与长篇分析引导或派发到下方独立项目会话。
-- **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` / `RolloverDivider` 打断的连续 1 次或多次静默巡检自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
-- **PA 暂不挂子会话，保留专属跨目录跳转提示卡片**：删除 Hebi8 / PA 顶栏子会话入口、PA 下挂子会话以及 PA 子会话分屏抽屉；对话流内保留独立的跨目录会话跳转提示卡片（展示状态微标、项目·机器标签与说明正文，点击直达对应目录会话），不与普通父/子会话的极简 `↗ / ↵` 细轨强行同化。
+- **Pure C2C `Say` Bubble Stream & On-Demand Run Inspector**: `Hebi8` (`_pa`) renders strictly as a conversational `Say` bubble stream (with in-place `bus_say` `editOf` updates and ` · 已编辑` timestamps, zero `.turn-response-card`, and zero inline `ProcessGroup` or `.running` rows in the main stream; a subtle left typing pill shows while live, and tool/thought steps plus hidden background branch receipts open on demand in the right-dock `查看运行` `Hebi8RunInspector`; busy `Composer` keeps direct `Enter` send via `inject`/`queue` with empty-input quiet Stop).
+- **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检或 `child_result` 轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` / `RolloverDivider` 打断的连续 1 次或多次静默轮次自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
+- **Hidden Background Branches (`orbit_spawn_child`) vs Explicit Cross-Directory Jump Cards**: `Hebi8` (`_pa`) can dispatch depth-1 hidden background child sessions (`orbit_spawn_child`) that stay invisible across `Sidebar`, `HomePage`, `ProjectPage`, `ArchivedPage`, project `active_count`/`blocked_count`, `OpenInboxItems`, and jump cards; cross-directory jump cards render strictly for top-level non-PA sessions explicitly linked (`#/t/<taskId>`) in visible `bus_say` bubbles. Automatic Hebi8 turn/token fold and top-bar fold-suggestion nag are disabled (manual `POST /api/hebi8/fold` remains in the tree drawer).
 
 ### 2. 顶栏与「快速汇总」位置收敛
 - **顶栏右上单一树形图标**：删除显眼的「折叠树」「折叠换代」文字按钮与「快速汇总」按钮，顶栏右上仅保留**单一克制的树形图标**用于打开/关闭上下文节点树。
@@ -280,7 +280,7 @@
   - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：桌面端统一 `[媒体] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层（移动端 `< 768px` 收敛为单行紧凑胶囊输入条 + 底部半屏运行、媒体与引用配置面板）+ 粘贴/拖拽/选图多媒体上传与行内 `@` / `/ref` 对话引用触发 + 空态 `disabled` 发送键 + 无芯片态分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
   - `web/src/session/SessionPage.tsx`, `RightCard.tsx`, `ChildSessionDrawer.tsx`, `Turn.tsx`, `Segments.tsx` and the IDE and folder controls preserve the clean session header, single-level tree, one process disclosure, permanent prose and directional communication rails.
   - `web/src/windows/ReviewOverlay.tsx` & `web/src/windows/CodeReviewPane.tsx`：统一/分栏 Diff + 高亮、`Checkpoint` 发送前撤销、`×` 关闭键、全宽行内批注卡片。
-  - `web/src/pages/PAPage.tsx` & `web/src/components/Hebi8LineDrawer.tsx`：PA 暂不挂子会话、独立跨目录提示卡片、顶栏单一树形图标、底部按需快速汇总建议条、`HEAD` 置顶 Git-Tree。
+  - `web/src/pages/PAPage.tsx`, `web/src/components/Hebi8RunInspector.tsx` & `web/src/components/Hebi8LineDrawer.tsx`: Pure C2C `Say` stream with `editOf` in-place revisions, on-demand `查看运行` right-dock inspector for tool steps and hidden background children, explicit-link cross-directory jump cards, single top-right tree icon, auto-hiding "快速汇总" bar, and top-`HEAD` Git-Tree.
   - `web/src/pages/ProjectPage.tsx`、`web/src/components/DirBrowseModal.tsx`、`web/src/pages/SettingsPage.tsx`：去冗余默认隔离策略、Part/路径独立编辑删除、Codex 风格目录选择器、主控顺位左侧简洁拖拽手柄调序 + **全节点真实 RTT + 主控交接五态受控面板（轻确认/活跃任务阻断/三步交接/失败回滚/完成落位）**、全量非本机离线/YAML/SSH 设备展开管理与两步删除、**底部极简「本机核心与 CLI」区块（后台常驻停启 + `h8o` 一键安装）**、故障横幅 `×` 关闭。
 - **Live review** — Exercise the production React tree at `?preview=1`. Change fixtures in `web/src/preview/` when the underlying contract changes. The historical external Ryugi mockups are retired.
 - **Window and ambient state** — `mygo.TitleBarHiddenInset` shares a continuous slate or paper surface with the app. A1 separates regions with fading filaments. The TrymenT dial shows a date, shifts to a dashed track during roaming and stops during local rest.
@@ -323,7 +323,7 @@ Settings accepts `section=general|network|machines|session|updates` in the hash.
   - Human-participated turns (`<turn_presence mode="human_present">`) render conversational `bus_say(to="user")` messages as left-aligned Lunar Umbra chat bubbles (`.say-msg-body`: max-width `68%` desktop main, `82%` split drawer, `92%` mobile) and optionally follow with a complementary full-width `.turn-response-card` (aligned on the unified timestamp axis) when `Say` omits `end=true`; `Say(..., end=true)` closes the turn without a duplicate Response card.
   - Unattended turns render quiet `WakeupRail` / `InboundCommRail` + folded `ProcessGroup` + `.turn-response-card`.
   - Non-human wakeups (`timer`, `direct_message`, `feed_alert`, `wake_gate`, delegated initial) MUST NEVER render inside human `.u` speech bubbles; silent `subscribed_wakeup` turns collapse into quiet process disclosures.
-  - `Hebi8` (`_pa`) remains a pure `Say` bubble stream (never rendering `.turn-response-card`) and auto-folds consecutive silent background patrol turns.
+  - `Hebi8` (`_pa`) remains a pure C2C `Say` bubble stream (never rendering `.turn-response-card` or inline `ProcessGroup`/`.running` rows, supporting `bus_say` `edit_of`/`editOf` in-place bubble updates, on-demand `查看运行` inspection of steps and hidden background children, and direct `Enter` busy send) and auto-folds consecutive silent background patrol / `child_result` turns.
 - **OS-native-only notifications & zero zombie approval marks**:
   - Orbit uses OS system notifications exclusively (`mygo.NewNotification` in `h8o-client` and Web `Notification` in browsers) with zero in-page Toast / note panel overlays.
   - Notifications fire strictly for subscribed (`humanSubscribed=true`) sessions when a page-visible `Say`, visible non-Say `Response`, or live blocking pending `Approval`/`Elicitation` arrives.
