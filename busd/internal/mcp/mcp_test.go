@@ -138,9 +138,36 @@ func TestMCPStrictFiveToolsAndBothFramings(t *testing.T) {
 			t.Fatalf("expected strictly 5 tools, got %d", len(listRes.Tools))
 		}
 		wantNames := []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"}
+		wantReadOnly := map[string]bool{
+			"bus_read": true,
+			"bus_news": true,
+		}
+		var rawListRes struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				Annotations map[string]bool `json:"annotations"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(raw, &rawListRes); err != nil {
+			t.Fatalf("decode raw tools/list: %v", err)
+		}
 		for i, want := range wantNames {
 			if listRes.Tools[i].Name != want {
 				t.Fatalf("tool[%d]: got %q, want %q", i, listRes.Tools[i].Name, want)
+			}
+			ann := listRes.Tools[i].Annotations
+			if ann == nil {
+				t.Fatalf("tool %s missing annotations", want)
+			}
+			rawAnn := rawListRes.Tools[i].Annotations
+			ro, hasRO := rawAnn["readOnlyHint"]
+			destr, hasDestr := rawAnn["destructiveHint"]
+			openW, hasOpenW := rawAnn["openWorldHint"]
+			if !hasRO || !hasDestr || !hasOpenW {
+				t.Fatalf("tool %s missing explicit annotation keys in JSON: %+v", want, rawAnn)
+			}
+			if ro != wantReadOnly[want] || destr || openW || ann.ReadOnlyHint != wantReadOnly[want] || ann.DestructiveHint || ann.OpenWorldHint {
+				t.Fatalf("tool %s unexpected annotations: struct=%+v raw=%+v", want, ann, rawAnn)
 			}
 			props, _ := listRes.Tools[i].InputSchema["properties"].(map[string]any)
 			if _, hasFrom := props["from"]; hasFrom {

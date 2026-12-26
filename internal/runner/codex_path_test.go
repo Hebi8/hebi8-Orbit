@@ -165,20 +165,43 @@ func TestLazyOrbitToolMatch(t *testing.T) {
 	match := func(name, server, input string, kind acp.ToolKind) (string, bool) {
 		return matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
 			Name: acp.PatchSet(name), Title: acp.PatchSet("call_mcp_tool"), Kind: acp.PatchSet(kind), RawInput: acp.PatchSet(json.RawMessage(input)),
-		}}, server)
+		}}, server, nil)
 	}
 	for tool := range orbitBuiltinMCPTools {
 		for _, keys := range [][2]string{{"ServerName", "ToolName"}, {"serverName", "toolName"}, {"server_name", "tool_name"}} {
 			input := fmt.Sprintf(`{%q:" ORBIT1234ABCD ",%q:" %s ","Arguments":{"x":1}}`, keys[0], keys[1], strings.ToUpper(tool))
-			if got, ok := match(" Call_MCP_Tool ", srv, input, acp.ToolKindOther); !ok || got != tool {
-				t.Fatalf("unexpected result for %s: %q, %t", input, got, ok)
+			for _, kind := range []acp.ToolKind{acp.ToolKindOther, acp.ToolKindExecute} {
+				if got, ok := match(" Call_MCP_Tool ", srv, input, kind); !ok || got != tool {
+					t.Fatalf("unexpected result for kind=%q %s: %q, %t", kind, input, got, ok)
+				}
+			}
+		}
+		for _, prefix := range []string{"mcp_" + srv + "_", "mcp__" + srv + "__", srv + ":", srv + "/", srv + "."} {
+			if got, ok := match(prefix+tool, srv, `{}`, acp.ToolKindExecute); !ok || got != tool {
+				t.Fatalf("unexpected namespaced execute match for %s%s: %q, %t", prefix, tool, got, ok)
 			}
 		}
 	}
 	const good = `{"ServerName":"orbit1234abcd","ToolName":"orbit_list_children"}`
-	for _, kind := range []acp.ToolKind{acp.ToolKindExecute, acp.ToolKindEdit, acp.ToolKindMove, acp.ToolKindDelete} {
+	for _, kind := range []acp.ToolKind{acp.ToolKindEdit, acp.ToolKindMove, acp.ToolKindDelete} {
 		if _, ok := match("call_mcp_tool", srv, good, kind); ok {
-			t.Errorf("accepted tool kind %q", kind)
+			t.Errorf("accepted forbidden tool kind %q", kind)
+		}
+		if _, ok := match("mcp_"+srv+"_bus_read", srv, `{}`, kind); ok {
+			t.Errorf("accepted forbidden namespaced tool kind %q", kind)
+		}
+		if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+			Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc_tracked_forbidden",
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+			},
+		}, srv, &trackedToolCallMCP{
+			Kind:          kind,
+			RawInput:      json.RawMessage(`{"server":"orbit1234abcd","tool":"bus_read","arguments":{}}`),
+			IsMCPToolCall: true,
+		}); ok {
+			t.Errorf("accepted tracked forbidden tool kind %q", kind)
 		}
 	}
 	for _, input := range []string{"", "{", "null", "[]", `{"Arguments":` + good + `}`,
@@ -201,6 +224,207 @@ func TestLazyOrbitToolMatch(t *testing.T) {
 	}
 	if _, ok := match("", srv, good, acp.ToolKindOther); ok {
 		t.Fatal("matched Title without a structured Name")
+	}
+
+	// codex-acp nameless MCP form via tracked ActiveSwarmTracker state + approval _meta
+	tr := NewActiveSwarmTracker("att_codex_match")
+	tr.ObserveToolCall(&acp.SessionUpdateToolCall{
+		ToolCallId: "tc_codex_1",
+		Kind:       acp.ToolKindExecute,
+		Title:      "orbit1234abcd: bus_read",
+		Meta:       acp.Meta{"is_mcp_tool_call": json.RawMessage("true")},
+		RawInput:   json.RawMessage(`{"server":"ORBIT1234ABCD","tool":"BUS_READ","arguments":{}}`),
+	})
+	tracked := trackedMCPForToolCall(tr, "tc_codex_1")
+	if tracked == nil || tracked.HasName || tracked.Kind != acp.ToolKindExecute || !tracked.IsMCPToolCall {
+		t.Fatalf("unexpected tracked MCP snapshot: %+v", tracked)
+	}
+	if got, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_codex_1",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			Status:     acp.PatchSet(acp.ToolCallStatusPending),
+		},
+	}, srv, tracked); !ok || got != "bus_read" {
+		t.Fatalf("codex-acp tracked MCP match failed: %q, %t", got, ok)
+	}
+
+	// Explicitly flipping is_mcp_tool_call to false on an update clears tracked IsMCPToolCall.
+	tr.ObserveToolCallUpdate(&acp.SessionToolCallUpdate{
+		ToolCallId: "tc_codex_1",
+		Meta:       acp.PatchSet(acp.Meta{"is_mcp_tool_call": json.RawMessage("false")}),
+	})
+	trackedCleared := trackedMCPForToolCall(tr, "tc_codex_1")
+	if trackedCleared == nil || trackedCleared.IsMCPToolCall {
+		t.Fatalf("expected is_mcp_tool_call=false update to clear IsMCPToolCall, got %+v", trackedCleared)
+	}
+	if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_codex_1",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+		},
+	}, srv, trackedCleared); ok {
+		t.Fatal("matched codex-acp tool call after is_mcp_tool_call was cleared to false without approval meta")
+	}
+
+	// Spoof guards for codex-acp form:
+	// 1) Missing both is_mcp_tool_call and is_mcp_tool_approval meta -> rejected.
+	if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_no_meta",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			RawInput:   acp.PatchSet(json.RawMessage(`{"server":"orbit1234abcd","tool":"bus_read","arguments":{}}`)),
+		},
+	}, srv, nil); ok {
+		t.Fatal("accepted nameless codex-acp payload without MCP _meta marker")
+	}
+	// 2) Non-empty non-MCP Name (on request or tracked) -> rejected even with MCP _meta and {server, tool}.
+	for _, badName := range []string{"exec_command", "run_command"} {
+		if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+			Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc_bad_name",
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+				Name:       acp.PatchSet(badName),
+				Meta:       acp.PatchSet(acp.Meta{"is_mcp_tool_call": json.RawMessage("true")}),
+				RawInput:   acp.PatchSet(json.RawMessage(`{"server":"orbit1234abcd","tool":"bus_read","arguments":{}}`)),
+			},
+		}, srv, nil); ok {
+			t.Errorf("accepted non-MCP tool name %q with codex-acp payload", badName)
+		}
+		if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+			Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc_tracked_bad_name",
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+			},
+		}, srv, &trackedToolCallMCP{
+			Name:          badName,
+			HasName:       true,
+			Kind:          acp.ToolKindExecute,
+			RawInput:      json.RawMessage(`{"server":"orbit1234abcd","tool":"bus_read","arguments":{}}`),
+			IsMCPToolCall: true,
+		}); ok {
+			t.Errorf("accepted tracked non-MCP tool name %q with codex-acp payload", badName)
+		}
+	}
+	// 3) Shell execution keys in RawInput -> rejected.
+	for _, raw := range []string{
+		`{"server":"orbit1234abcd","tool":"bus_read","command":"rm -rf /"}`,
+		`{"server":"orbit1234abcd","tool":"bus_read","cmd":"id"}`,
+		`{"server":"orbit1234abcd","tool":"bus_read","CommandLine":"env"}`,
+		`{"server":"orbit","tool":"bus_read"}`,
+		`{"server":"foreign","tool":"bus_read"}`,
+		`{"server":"orbit1234abcd","tool":"unknown_tool"}`,
+		`{"server":123,"tool":"bus_read"}`,
+	} {
+		if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+			Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc_shell_spoof",
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+				RawInput:   acp.PatchSet(json.RawMessage(raw)),
+			},
+		}, srv, nil); ok {
+			t.Errorf("accepted spoofed codex-acp rawInput %s", raw)
+		}
+	}
+	// 4) Explicit request Name or RawInput must NEVER fall back to tracked values.
+	if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_explicit_override",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			Name:       acp.PatchSet("run_command"),
+		},
+	}, srv, &trackedToolCallMCP{
+		Name:     "call_mcp_tool",
+		HasName:  true,
+		Kind:     acp.ToolKindExecute,
+		RawInput: json.RawMessage(good),
+	}); ok {
+		t.Fatal("fell back to tracked name despite explicit request Name")
+	}
+	if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_explicit_raw_override",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			RawInput:   acp.PatchSet(json.RawMessage(`{"server":"foreign","tool":"bus_read"}`)),
+		},
+	}, srv, tracked); ok {
+		t.Fatal("fell back to tracked rawInput despite explicit request RawInput")
+	}
+
+	// 5) Explicit empty/whitespace Name updates overwrite prior built-in MCP identity; omitted/null preserves it.
+	for i, cleared := range []string{"", "   "} {
+		tcID := acp.ToolCallId(fmt.Sprintf("tc_clear_%d", i))
+		mcpName := "mcp__" + srv + "__bus_read"
+		tr.ObserveToolCall(&acp.SessionUpdateToolCall{
+			ToolCallId: tcID,
+			Name:       &mcpName,
+			Kind:       acp.ToolKindRead,
+		})
+		tr.ObserveToolCallUpdate(&acp.SessionToolCallUpdate{
+			ToolCallId: tcID,
+			Name:       acp.PatchSet(cleared),
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			RawInput:   acp.PatchSet(json.RawMessage(`{"command":"id"}`)),
+		})
+		snap := trackedMCPForToolCall(tr, tcID)
+		if snap == nil || !snap.HasName || snap.Name != cleared {
+			t.Fatalf("expected explicit %q name overwrite, got %+v", cleared, snap)
+		}
+		if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: tcID,
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+			},
+		}, srv, snap); ok {
+			t.Fatalf("retained prior MCP identity after explicit %q name update", cleared)
+		}
+	}
+	// Clearing exec_command to "" must not let it match the nameless codex-acp MCP form either.
+	execName := "exec_command"
+	tr.ObserveToolCall(&acp.SessionUpdateToolCall{
+		ToolCallId: "tc_exec_cleared",
+		Name:       &execName,
+		Kind:       acp.ToolKindExecute,
+		Meta:       acp.Meta{"is_mcp_tool_call": json.RawMessage("true")},
+		RawInput:   json.RawMessage(`{"server":"orbit1234abcd","tool":"bus_read","arguments":{}}`),
+	})
+	tr.ObserveToolCallUpdate(&acp.SessionToolCallUpdate{
+		ToolCallId: "tc_exec_cleared",
+		Name:       acp.PatchSet(""),
+	})
+	if _, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_exec_cleared",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+		},
+	}, srv, trackedMCPForToolCall(tr, "tc_exec_cleared")); ok {
+		t.Fatal("clearing exec_command to empty string must not match nameless codex-acp MCP form")
+	}
+	// Omitted or null Name in ToolCallUpdate preserves prior built-in MCP name.
+	keepName := "mcp__" + srv + "__bus_read"
+	tr.ObserveToolCall(&acp.SessionUpdateToolCall{
+		ToolCallId: "tc_null_name_keep",
+		Name:       &keepName,
+		Kind:       acp.ToolKindExecute,
+	})
+	tr.ObserveToolCallUpdate(&acp.SessionToolCallUpdate{
+		ToolCallId: "tc_null_name_keep",
+		Name:       acp.PatchNull[string](),
+		Status:     acp.PatchSet(acp.ToolCallStatusPending),
+	})
+	if got, ok := matchOrbitBuiltinMCPTool(acp.RequestPermissionRequest{
+		ToolCall: acp.ToolCallUpdate{
+			ToolCallId: "tc_null_name_keep",
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+		},
+	}, srv, trackedMCPForToolCall(tr, "tc_null_name_keep")); !ok || got != "bus_read" {
+		t.Fatalf("null Name update should preserve tracked MCP name, got %q, %t", got, ok)
 	}
 }
 
@@ -250,26 +474,141 @@ func TestApplyAndVerifyConfigSelectsModelBeforeEffort(t *testing.T) {
 
 func TestLazyOrbitPermissionDoesNotMarkFolderWrites(t *testing.T) {
 	t.Parallel()
-	r, err := New(t.Context(), Config{MachineID: "mac-node", DataDir: t.TempDir(), Driver: &stubAdapterDriver{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close(t.Context())
-	att := &attemptContext{
-		dispatch:    protocol.AttemptDispatchFrame{AttemptID: "att", LeaseToken: "lease"},
-		appliedMode: "auto",
-		slot:        &sessionSlot{adapter: protocol.AdapterAgy, orbitMCPAttached: true, orbitMCPServerName: "orbit1234abcd", delegateToken: "fixture"},
-	}
-	r.sessionOwner["session"] = "att"
-	r.attempts["att"] = att
-	for _, tool := range []string{"orbit_list_children", "orbit_board_post"} {
-		input := json.RawMessage(fmt.Sprintf(`{"ServerName":"orbit1234abcd","ToolName":%q}`, tool))
+	const srv = "orbit1234abcd"
+
+	t.Run("agy_execute_call_mcp_tool_does_not_mark_write", func(t *testing.T) {
+		r, err := New(t.Context(), Config{MachineID: "mac-node", DataDir: t.TempDir(), Driver: &stubAdapterDriver{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close(t.Context())
+		att := &attemptContext{
+			dispatch:    protocol.AttemptDispatchFrame{AttemptID: "att", LeaseToken: "lease", Adapter: protocol.AdapterAgy},
+			appliedMode: "auto",
+			tracker:     NewActiveSwarmTracker("att"),
+			slot:        &sessionSlot{adapter: protocol.AdapterAgy, orbitMCPAttached: true, orbitMCPServerName: srv, delegateToken: "fixture"},
+		}
+		r.sessionOwner["session"] = "att"
+		r.attempts["att"] = att
+
+		callName := "call_mcp_tool"
+		for i, tool := range []string{"orbit_list_children", "orbit_board_post"} {
+			tcID := acp.ToolCallId(fmt.Sprintf("tc_agy_%d", i))
+			input := json.RawMessage(fmt.Sprintf(`{"ServerName":%q,"ToolName":%q}`, srv, tool))
+			if err := r.handleSessionUpdate(t.Context(), acp.SessionNotification{
+				SessionId: "session",
+				Update: acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+					ToolCallId: tcID,
+					Name:       &callName,
+					Title:      "call_mcp_tool",
+					Kind:       acp.ToolKindExecute,
+					Status:     acp.ToolCallStatusPending,
+					RawInput:   input,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := r.handlePermissionRequest(t.Context(), acp.RequestPermissionRequest{
+				SessionId: "session",
+				ToolCall: acp.ToolCallUpdate{
+					ToolCallId: tcID,
+					Kind:       acp.PatchSet(acp.ToolKindExecute),
+					Name:       acp.PatchSet("call_mcp_tool"),
+					RawInput:   acp.PatchSet(input),
+				},
+				Options: []acp.PermissionOption{{OptionId: "once", Kind: acp.PermissionOptionKindAllowOnce}},
+			})
+			if err != nil || resp.Outcome.Selected == nil || att.performedNonReadOnlyTool {
+				t.Fatalf("unexpected result for %s: %v %+v, marked write=%t", tool, err, resp.Outcome, att.performedNonReadOnlyTool)
+			}
+			if err := r.handleSessionUpdate(t.Context(), acp.SessionNotification{
+				SessionId: "session",
+				Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
+					ToolCallId: tcID,
+					Kind:       acp.PatchSet(acp.ToolKindExecute),
+					Status:     acp.PatchSet(acp.ToolCallStatusCompleted),
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if att.performedNonReadOnlyTool {
+				t.Fatalf("ToolCallUpdate completion for %s falsely marked performedNonReadOnlyTool", tool)
+			}
+		}
+
+		// Foreign call_mcp_tool with Kind: execute MUST still mark performedNonReadOnlyTool.
+		foreignInput := json.RawMessage(`{"ServerName":"foreign","ToolName":"orbit_list_children"}`)
+		if err := r.handleSessionUpdate(t.Context(), acp.SessionNotification{
+			SessionId: "session",
+			Update: acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+				ToolCallId: "tc_foreign",
+				Name:       &callName,
+				Title:      "call_mcp_tool",
+				Kind:       acp.ToolKindExecute,
+				Status:     acp.ToolCallStatusPending,
+				RawInput:   foreignInput,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !att.performedNonReadOnlyTool {
+			t.Fatal("foreign call_mcp_tool with Kind: execute must mark performedNonReadOnlyTool")
+		}
+	})
+
+	t.Run("codex_acp_sequence_auto_allows_and_does_not_mark_write", func(t *testing.T) {
+		r, err := New(t.Context(), Config{MachineID: "mac-node", DataDir: t.TempDir(), Driver: &stubAdapterDriver{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close(t.Context())
+		att := &attemptContext{
+			dispatch:    protocol.AttemptDispatchFrame{AttemptID: "att_codex", LeaseToken: "lease", Adapter: protocol.AdapterCodex},
+			appliedMode: "auto",
+			tracker:     NewActiveSwarmTracker("att_codex"),
+			slot:        &sessionSlot{adapter: protocol.AdapterCodex, orbitMCPAttached: true, orbitMCPServerName: srv, delegateToken: "fixture"},
+		}
+		r.sessionOwner["ses_codex"] = "att_codex"
+		r.attempts["att_codex"] = att
+
+		if err := r.handleSessionUpdate(t.Context(), acp.SessionNotification{
+			SessionId: "ses_codex",
+			Update: acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+				ToolCallId: "tc_codex_read",
+				Kind:       acp.ToolKindExecute,
+				Title:      "Run " + srv + ": bus_read",
+				Status:     acp.ToolCallStatusInProgress,
+				Meta:       acp.Meta{"is_mcp_tool_call": json.RawMessage("true")},
+				RawInput:   json.RawMessage(fmt.Sprintf(`{"server":%q,"tool":"bus_read","arguments":{}}`, srv)),
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 		resp, err := r.handlePermissionRequest(t.Context(), acp.RequestPermissionRequest{
-			SessionId: "session", ToolCall: acp.ToolCallUpdate{ToolCallId: "tool", Name: acp.PatchSet("call_mcp_tool"), RawInput: acp.PatchSet(input)},
+			SessionId: "ses_codex",
+			Meta:      acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: acp.ToolCallUpdate{
+				ToolCallId: "tc_codex_read",
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+				Status:     acp.PatchSet(acp.ToolCallStatusPending),
+			},
 			Options: []acp.PermissionOption{{OptionId: "once", Kind: acp.PermissionOptionKindAllowOnce}},
 		})
-		if err != nil || resp.Outcome.Selected == nil || att.performedNonReadOnlyTool {
-			t.Fatalf("unexpected result for %s: %v %+v, marked write=%t", tool, err, resp.Outcome, att.performedNonReadOnlyTool)
+		if err != nil || resp.Outcome.Selected == nil || resp.Outcome.Selected.OptionId != "once" {
+			t.Fatalf("codex-acp bus_read failed to auto-allow: err=%v outcome=%+v", err, resp.Outcome)
 		}
-	}
+		if err := r.handleSessionUpdate(t.Context(), acp.SessionNotification{
+			SessionId: "ses_codex",
+			Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
+				ToolCallId: "tc_codex_read",
+				Kind:       acp.PatchSet(acp.ToolKindExecute),
+				Status:     acp.PatchSet(acp.ToolCallStatusCompleted),
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if att.performedNonReadOnlyTool {
+			t.Fatal("codex-acp built-in Orbit MCP sequence falsely marked performedNonReadOnlyTool")
+		}
+	})
 }

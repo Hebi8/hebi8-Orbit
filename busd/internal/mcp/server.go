@@ -70,20 +70,35 @@ type jsonRPCResponse struct {
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
 
+// ToolAnnotations describes standard MCP tool behavioral hints returned in tools/list.
+type ToolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
 // ToolDef describes an MCP tool entry returned by tools/list.
 type ToolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema map[string]any   `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // ToolDefinitions returns the strict 5-tool catalog specified in
 // docs/active/architecture/session-bus-daemon.md Section 4.2.
 func ToolDefinitions() []ToolDef {
+	readOnly := func() *ToolAnnotations {
+		return &ToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, OpenWorldHint: false}
+	}
+	coord := func() *ToolAnnotations {
+		return &ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: false}
+	}
 	return []ToolDef{
 		{
 			Name:        "bus_say",
 			Description: "Send a direct message to another session mailbox or \"user\" without ending your turn. Sender identity is bound automatically. Leave reply_to empty for normal sequential replies; only set it when answering an older message or multiple messages separately.",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -99,6 +114,7 @@ func ToolDefinitions() []ToolDef {
 		{
 			Name:        "bus_read",
 			Description: "Read unread (or recent) direct messages addressed to this session mailbox, atomically marking returned unread messages as read and cancelling superseded pending wake tickets.",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -110,6 +126,7 @@ func ToolDefinitions() []ToolDef {
 		{
 			Name:        "bus_news",
 			Description: "Pull incremental feed items (RSS, shared board, webhooks, timer digests) newer than this mailbox's subscription cursor_seq. Advances cursors atomically unless peek=true.",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -122,6 +139,7 @@ func ToolDefinitions() []ToolDef {
 		{
 			Name:        "bus_subscribe",
 			Description: "Manage this mailbox's topic subscriptions, register an RSS/Atom feed source, or publish an item to a shared topic. Defaults to wake_mode=\"never\" (accumulate into bus_news without empty wakes).",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -141,6 +159,7 @@ func ToolDefinitions() []ToolDef {
 		{
 			Name:        "bus_schedule",
 			Description: "Create, list, or cancel scheduled reminders bound to this mailbox's lifecycle. One-shot timers self-complete atomically on fire; active schedules auto-cancel when this mailbox closes.",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

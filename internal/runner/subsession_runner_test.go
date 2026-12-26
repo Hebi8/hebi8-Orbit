@@ -445,7 +445,10 @@ func TestSwarmTracker_NativeSubagentObservationPreservesSwarmInvariants(t *testi
 func lazyOrbitCall(id, srv, tool string) acp.ToolCallUpdate {
 	input, _ := json.Marshal(map[string]string{"ServerName": srv, "ToolName": tool})
 	return acp.ToolCallUpdate{
-		ToolCallId: acp.ToolCallId(id), Name: acp.PatchSet("call_mcp_tool"), RawInput: acp.PatchSet(json.RawMessage(input)),
+		ToolCallId: acp.ToolCallId(id),
+		Kind:       acp.PatchSet(acp.ToolKindExecute),
+		Name:       acp.PatchSet("call_mcp_tool"),
+		RawInput:   acp.PatchSet(json.RawMessage(input)),
 	}
 }
 
@@ -800,6 +803,299 @@ func TestRunner_MCPAutoAllowHardeningAndPlanSocketGuard(t *testing.T) {
 		if !titleBlocked.Load() || !bareBlocked.Load() || !planSpawnBlocked.Load() || !planListAllowed.Load() {
 			t.Fatalf("unexpected policy flags: titleBlocked=%v bareBlocked=%v planSpawnBlocked=%v planListAllowed=%v",
 				titleBlocked.Load(), bareBlocked.Load(), planSpawnBlocked.Load(), planListAllowed.Load())
+		}
+	})
+
+	// Case 3: codex-acp real wire sequence (ToolCall with Kind=execute, Name=nil, _meta.is_mcp_tool_call=true ->
+	// RequestPermission with {ToolCallId, Kind=execute, Status=pending} and _meta.is_mcp_tool_approval=true)
+	// auto-allows in auto mode, respects plan mode read-only vs write rules, and rejects spoofed calls.
+	t.Run("codex_acp_wire_sequence_and_plan_mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			mode            string
+			wantReadAllowed bool
+			wantSayAllowed  bool
+		}{
+			{name: "auto_mode", mode: "auto", wantReadAllowed: true, wantSayAllowed: true},
+			{name: "plan_mode", mode: "plan", wantReadAllowed: true, wantSayAllowed: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				drv := NewFakeAcpDriver()
+				var r *runner.Runner
+				var readAllowed, sayAllowed, noMetaBlocked, shellBlocked, editBlocked, staticBlocked atomic.Bool
+				wbSessionID := "ses_codex_mcp_" + tc.name
+				attemptID := "att_codex_mcp_" + tc.name
+
+				drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, _ string) (acp.PromptResponse, error) {
+					srvName := r.OrbitMCPServerNameForSession(wbSessionID)
+					opts := []acp.PermissionOption{{OptionId: "allow", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce}}
+					approvalMeta := acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")}
+					callMeta := acp.Meta{"is_mcp_tool_call": json.RawMessage("true")}
+
+					// 1. Valid read-only bus_read
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_read",
+						Kind:       acp.ToolKindExecute,
+						Title:      srvName + ": bus_read",
+						Status:     acp.ToolCallStatusInProgress,
+						Meta:       callMeta,
+						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_read","arguments":{}}`),
+					}})
+					rRead, _ := d.AskPermission(pctx, acp.RequestPermissionRequest{
+						SessionId: sid,
+						Meta:      approvalMeta,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_read",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					readAllowed.Store(rRead.Outcome.Selected != nil && rRead.Outcome.Selected.OptionId == "allow")
+
+					// 2. Valid write bus_say (allowed in auto, blocked in plan)
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_say",
+						Kind:       acp.ToolKindExecute,
+						Title:      srvName + ": bus_say",
+						Status:     acp.ToolCallStatusInProgress,
+						Meta:       callMeta,
+						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_say","arguments":{"to":"user","body":"hi"}}`),
+					}})
+					cSay, cancelSay := context.WithTimeout(pctx, 200*time.Millisecond)
+					rSay, _ := d.AskPermission(cSay, acp.RequestPermissionRequest{
+						SessionId: sid,
+						Meta:      approvalMeta,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_say",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					cancelSay()
+					sayAllowed.Store(rSay.Outcome.Selected != nil && rSay.Outcome.Selected.OptionId == "allow")
+
+					// 3. Spoof: missing is_mcp_tool_call / is_mcp_tool_approval meta -> MUST block
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_nometa",
+						Kind:       acp.ToolKindExecute,
+						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_read","arguments":{}}`),
+					}})
+					cNoMeta, cancelNoMeta := context.WithTimeout(pctx, 180*time.Millisecond)
+					rNoMeta, _ := d.AskPermission(cNoMeta, acp.RequestPermissionRequest{
+						SessionId: sid,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_nometa",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					cancelNoMeta()
+					noMetaBlocked.Store(rNoMeta.Outcome.Selected == nil)
+
+					// 4. Spoof: shell command key + exec_command name -> MUST block
+					execName := "exec_command"
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_shell",
+						Kind:       acp.ToolKindExecute,
+						Name:       &execName,
+						Meta:       callMeta,
+						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_read","command":"id"}`),
+					}})
+					cShell, cancelShell := context.WithTimeout(pctx, 180*time.Millisecond)
+					rShell, _ := d.AskPermission(cShell, acp.RequestPermissionRequest{
+						SessionId: sid,
+						Meta:      approvalMeta,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_shell",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					cancelShell()
+					shellBlocked.Store(rShell.Outcome.Selected == nil)
+
+					// 5. Spoof: ToolKindEdit -> MUST block
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_edit",
+						Kind:       acp.ToolKindEdit,
+						Meta:       callMeta,
+						RawInput:   json.RawMessage(`{"server":"` + srvName + `","tool":"bus_read","arguments":{}}`),
+					}})
+					cEdit, cancelEdit := context.WithTimeout(pctx, 180*time.Millisecond)
+					rEdit, _ := d.AskPermission(cEdit, acp.RequestPermissionRequest{
+						SessionId: sid,
+						Meta:      approvalMeta,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_edit",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					cancelEdit()
+					editBlocked.Store(rEdit.Outcome.Selected == nil)
+
+					// 6. Spoof: static "orbit" server -> MUST block
+					_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{
+						ToolCallId: "tc_codex_static",
+						Kind:       acp.ToolKindExecute,
+						Meta:       callMeta,
+						RawInput:   json.RawMessage(`{"server":"orbit","tool":"bus_read","arguments":{}}`),
+					}})
+					cStatic, cancelStatic := context.WithTimeout(pctx, 180*time.Millisecond)
+					rStatic, _ := d.AskPermission(cStatic, acp.RequestPermissionRequest{
+						SessionId: sid,
+						Meta:      approvalMeta,
+						ToolCall: acp.ToolCallUpdate{
+							ToolCallId: "tc_codex_static",
+							Kind:       acp.PatchSet(acp.ToolKindExecute),
+							Status:     acp.PatchSet(acp.ToolCallStatusPending),
+						},
+						Options: opts,
+					})
+					cancelStatic()
+					staticBlocked.Store(rStatic.Outcome.Selected == nil)
+
+					return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+				}
+
+				var err error
+				r, err = runner.New(ctx, runner.Config{
+					MachineID:         "hub-node",
+					HubHTTPURL:        hubSrv.URL,
+					BearerToken:       "tok",
+					DataDir:           t.TempDir(),
+					SocketPath:        filepath.Join(testutil.TempDir(t), "codex.sock"),
+					OrbitBinPath:      fakeOrbitBin,
+					SupportedAdapters: []protocol.Adapter{protocol.AdapterCodex},
+					Drivers:           map[protocol.Adapter]runner.AcpAdapterDriver{protocol.AdapterCodex: drv},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = r.Close(context.Background()) }()
+
+				r.HandleDispatch(protocol.AttemptDispatchFrame{
+					AttemptID:     attemptID,
+					TaskID:        "tsk_codex_mcp_" + tc.name,
+					ProjectID:     protocol.ScratchProjectID,
+					LeaseToken:    "l_" + tc.name,
+					Adapter:       protocol.AdapterCodex,
+					WBSessionID:   wbSessionID,
+					DesiredConfig: map[string]string{"mode": tc.mode},
+					Prompt:        "codex mcp checks",
+				})
+				if err := r.WaitAttemptDone(ctx, attemptID); err != nil {
+					t.Fatal(err)
+				}
+				if readAllowed.Load() != tc.wantReadAllowed || sayAllowed.Load() != tc.wantSayAllowed {
+					t.Fatalf("mode=%s unexpected allow flags: readAllowed=%v (want %v), sayAllowed=%v (want %v)",
+						tc.mode, readAllowed.Load(), tc.wantReadAllowed, sayAllowed.Load(), tc.wantSayAllowed)
+				}
+				if !noMetaBlocked.Load() || !shellBlocked.Load() || !editBlocked.Load() || !staticBlocked.Load() {
+					t.Fatalf("mode=%s spoof guard failed: noMeta=%v shell=%v edit=%v static=%v",
+						tc.mode, noMetaBlocked.Load(), shellBlocked.Load(), editBlocked.Load(), staticBlocked.Load())
+				}
+			})
+		}
+	})
+
+	// Case 4: Same toolCallId initially claiming a read-only built-in MCP tool, then updated with explicit
+	// empty/whitespace/non-MCP Name + execute command, MUST NOT retain prior MCP auto-allow in plan mode;
+	// null Name updates preserve the tracked built-in MCP identity.
+	t.Run("explicit_empty_name_update_revokes_prior_mcp_identity", func(t *testing.T) {
+		drv := NewFakeAcpDriver()
+		var r *runner.Runner
+		var emptyBlocked, wsBlocked, execBlocked, nullAllowed atomic.Bool
+
+		drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, _ string) (acp.PromptResponse, error) {
+			srvName := r.OrbitMCPServerNameForSession("ses_plan_clear")
+			opts := []acp.PermissionOption{{OptionId: "allow", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce}}
+
+			runCase := func(tcID, updNameJSON, rawInputJSON string, expectAllow bool) bool {
+				var initCall acp.SessionUpdateToolCall
+				if err := json.Unmarshal([]byte(`{"sessionUpdate":"tool_call","toolCallId":"`+tcID+`","title":"read","name":"mcp__`+srvName+`__bus_read","kind":"read","status":"in_progress"}`), &initCall); err != nil {
+					t.Errorf("unmarshal initCall: %v", err)
+					return false
+				}
+				_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCall: &initCall})
+
+				var updCall acp.SessionToolCallUpdate
+				if err := json.Unmarshal([]byte(`{"sessionUpdate":"tool_call_update","toolCallId":"`+tcID+`","name":`+updNameJSON+`,"kind":"execute","rawInput":`+rawInputJSON+`}`), &updCall); err != nil {
+					t.Errorf("unmarshal updCall: %v", err)
+					return false
+				}
+				_ = d.EmitUpdate(pctx, sid, acp.SessionUpdate{ToolCallUpdate: &updCall})
+
+				var permReq acp.RequestPermissionRequest
+				if err := json.Unmarshal([]byte(`{"sessionId":"`+string(sid)+`","toolCall":{"toolCallId":"`+tcID+`","kind":"execute","status":"pending"}}`), &permReq); err != nil {
+					t.Errorf("unmarshal permReq: %v", err)
+					return false
+				}
+				permReq.Options = opts
+
+				callCtx := pctx
+				var cancelCall context.CancelFunc
+				if !expectAllow {
+					callCtx, cancelCall = context.WithTimeout(pctx, 180*time.Millisecond)
+					defer cancelCall()
+				}
+				resp, _ := d.AskPermission(callCtx, permReq)
+				if expectAllow {
+					return resp.Outcome.Selected != nil && resp.Outcome.Selected.OptionId == "allow"
+				}
+				return resp.Outcome.Selected == nil
+			}
+
+			emptyBlocked.Store(runCase("tc_empty_clear", `""`, `{"command":"id"}`, false))
+			wsBlocked.Store(runCase("tc_ws_clear", `"   "`, `{"command":"id"}`, false))
+			execBlocked.Store(runCase("tc_exec_clear", `"exec_command"`, `{"command":"id"}`, false))
+			nullAllowed.Store(runCase("tc_null_keep", `null`, `{}`, true))
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+		}
+
+		var err error
+		r, err = runner.New(ctx, runner.Config{
+			MachineID:         "hub-node",
+			HubHTTPURL:        hubSrv.URL,
+			BearerToken:       "tok",
+			DataDir:           t.TempDir(),
+			SocketPath:        filepath.Join(testutil.TempDir(t), "plan_clear.sock"),
+			OrbitBinPath:      fakeOrbitBin,
+			SupportedAdapters: []protocol.Adapter{protocol.AdapterClaude},
+			Drivers:           map[protocol.Adapter]runner.AcpAdapterDriver{protocol.AdapterClaude: drv},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close(context.Background()) }()
+
+		r.HandleDispatch(protocol.AttemptDispatchFrame{
+			AttemptID:     "att_plan_clear",
+			TaskID:        "tsk_plan_clear",
+			ProjectID:     protocol.ScratchProjectID,
+			LeaseToken:    "l_plan_clear",
+			Adapter:       protocol.AdapterClaude,
+			WBSessionID:   "ses_plan_clear",
+			DesiredConfig: map[string]string{"mode": "plan"},
+			Prompt:        "plan name clear checks",
+		})
+		if err := r.WaitAttemptDone(ctx, "att_plan_clear"); err != nil {
+			t.Fatal(err)
+		}
+		if !emptyBlocked.Load() || !wsBlocked.Load() || !execBlocked.Load() || !nullAllowed.Load() {
+			t.Fatalf("unexpected same-toolCallId name-update behavior: emptyBlocked=%v wsBlocked=%v execBlocked=%v nullAllowed=%v",
+				emptyBlocked.Load(), wsBlocked.Load(), execBlocked.Load(), nullAllowed.Load())
 		}
 	})
 }

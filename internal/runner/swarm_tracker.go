@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -21,10 +22,13 @@ type SwarmProjection struct {
 type mergedToolCall struct {
 	ToolCallID             string
 	Name                   string
+	HasName                bool
+	Kind                   acp.ToolKind
 	Title                  string
 	Status                 string
 	RawInput               json.RawMessage
 	RawOutput              json.RawMessage
+	IsMCPToolCall          bool
 	WorkerTracked          bool
 	ExitCodeTracked        bool
 	BoardMsgEmitted        bool
@@ -71,7 +75,7 @@ func NewActiveSwarmTracker(attemptID string) *ActiveSwarmTracker {
 
 // ObserveToolCall processes an initial SessionUpdateToolCall frame.
 func (t *ActiveSwarmTracker) ObserveToolCall(tc *acp.SessionUpdateToolCall) SwarmProjection {
-	if tc == nil {
+	if t == nil || tc == nil {
 		return SwarmProjection{}
 	}
 	t.mu.Lock()
@@ -79,8 +83,12 @@ func (t *ActiveSwarmTracker) ObserveToolCall(tc *acp.SessionUpdateToolCall) Swar
 
 	id := string(tc.ToolCallId)
 	rec := t.getOrCreateLocked(id)
-	if tc.Name != nil && *tc.Name != "" {
+	if tc.Kind != "" {
+		rec.Kind = tc.Kind
+	}
+	if tc.Name != nil {
 		rec.Name = *tc.Name
+		rec.HasName = true
 	}
 	if tc.Title != "" {
 		rec.Title = tc.Title
@@ -94,6 +102,9 @@ func (t *ActiveSwarmTracker) ObserveToolCall(tc *acp.SessionUpdateToolCall) Swar
 	if len(tc.RawOutput) > 0 {
 		rec.RawOutput = append(json.RawMessage(nil), tc.RawOutput...)
 	}
+	if v, present := metaBoolFlag(tc.Meta, "is_mcp_tool_call"); present {
+		rec.IsMCPToolCall = v
+	}
 	subProj := t.observeNativeSubagentLocked(rec)
 	swarmProj := t.evaluateCompletedLocked(rec)
 	return mergeProjections(subProj, swarmProj)
@@ -101,7 +112,7 @@ func (t *ActiveSwarmTracker) ObserveToolCall(tc *acp.SessionUpdateToolCall) Swar
 
 // ObserveToolCallUpdate merges a SessionToolCallUpdate patch into the toolCallId ledger.
 func (t *ActiveSwarmTracker) ObserveToolCallUpdate(tu *acp.SessionToolCallUpdate) SwarmProjection {
-	if tu == nil {
+	if t == nil || tu == nil {
 		return SwarmProjection{}
 	}
 	t.mu.Lock()
@@ -109,8 +120,12 @@ func (t *ActiveSwarmTracker) ObserveToolCallUpdate(tu *acp.SessionToolCallUpdate
 
 	id := string(tu.ToolCallId)
 	rec := t.getOrCreateLocked(id)
-	if v, ok := tu.Name.Value(); ok && v != "" {
+	if v, ok := tu.Kind.Value(); ok && v != "" {
+		rec.Kind = v
+	}
+	if v, ok := tu.Name.Value(); ok {
 		rec.Name = v
+		rec.HasName = true
 	}
 	if v, ok := tu.Title.Value(); ok && v != "" {
 		rec.Title = v
@@ -123,6 +138,11 @@ func (t *ActiveSwarmTracker) ObserveToolCallUpdate(tu *acp.SessionToolCallUpdate
 	}
 	if v, ok := tu.RawOutput.Value(); ok && len(v) > 0 {
 		rec.RawOutput = append(json.RawMessage(nil), v...)
+	}
+	if meta, ok := tu.Meta.Value(); ok {
+		if v, present := metaBoolFlag(meta, "is_mcp_tool_call"); present {
+			rec.IsMCPToolCall = v
+		}
 	}
 	subProj := t.observeNativeSubagentLocked(rec)
 	swarmProj := t.evaluateCompletedLocked(rec)
@@ -150,12 +170,52 @@ func (t *ActiveSwarmTracker) UnresolvedCounts() (unresolvedRejected int, unresol
 
 // WorkerNameForToolCall returns the verifiable workerName associated with toolCallID, if known.
 func (t *ActiveSwarmTracker) WorkerNameForToolCall(toolCallID string) string {
+	if t == nil {
+		return ""
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if rec, ok := t.calls[toolCallID]; ok {
 		return rec.WorkerName
 	}
 	return ""
+}
+
+// ToolCallMCPContext returns a thread-safe snapshot of tracked tool-call metadata
+// used to correlate follow-up updates and permission requests with initial ToolCall frames.
+func (t *ActiveSwarmTracker) ToolCallMCPContext(toolCallID string) (name string, hasName bool, kind acp.ToolKind, rawInput json.RawMessage, isMCPMeta bool, ok bool) {
+	if t == nil || toolCallID == "" {
+		return "", false, "", nil, false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	rec, found := t.calls[toolCallID]
+	if !found || rec == nil {
+		return "", false, "", nil, false, false
+	}
+	var rawCopy json.RawMessage
+	if len(rec.RawInput) > 0 {
+		rawCopy = append(json.RawMessage(nil), rec.RawInput...)
+	}
+	return rec.Name, rec.HasName, rec.Kind, rawCopy, rec.IsMCPToolCall, true
+}
+
+func metaBoolFlag(meta acp.Meta, key string) (val bool, present bool) {
+	if len(meta) == 0 {
+		return false, false
+	}
+	raw, ok := meta[key]
+	if !ok {
+		return false, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, true
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		return false, true
+	}
+	return false, false
 }
 
 func (t *ActiveSwarmTracker) HasActiveWorkers() bool {

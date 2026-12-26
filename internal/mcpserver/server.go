@@ -134,19 +134,33 @@ type jsonRPCResponse struct {
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
 
+type mcpToolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
 type mcpToolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	InputSchema map[string]any      `json:"inputSchema"`
+	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
 }
 
 // ToolDefinitions returns the built-in 12-tool catalog exposed by h8o mcp-serve
 // (7 Orbit sub-session/board tools + 5 Session Bus tools).
 func ToolDefinitions() []mcpToolDef {
+	readOnly := func() *mcpToolAnnotations {
+		return &mcpToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, OpenWorldHint: false}
+	}
+	coord := func() *mcpToolAnnotations {
+		return &mcpToolAnnotations{ReadOnlyHint: false, DestructiveHint: false, OpenWorldHint: false}
+	}
 	return []mcpToolDef{
 		{
 			Name:        "orbit_spawn_child",
 			Description: "Spawn an observable Orbit child session (max depth = 1; child sessions cannot spawn grandchildren, and PA/Hebi8 sessions cannot attach child sessions). Results are delivered back automatically when it finishes.",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -195,6 +209,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "orbit_list_children",
 			Description: "List child sessions spawned from this top-level session, or peer sibling sessions sharing the same parent when called from a child session (with optional available machines and projects for top-level sessions).",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -206,6 +221,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "orbit_send_child",
 			Description: "Send a follow-up message to a child session (from its parent) or a same-parent sibling session (from a peer child), or manage its queued pending inputs (action: send | list_queue | withdraw | replace).",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -221,6 +237,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "orbit_read_child",
 			Description: "Read compact per-turn transcript (prompts, replies, tool counts, delivery stats) of a child session or a same-parent sibling session.",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -233,6 +250,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "orbit_cancel_child",
 			Description: "Cancel an active attempt on a direct child session (parent sessions only; sibling sessions cannot cancel each other).",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -245,6 +263,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "orbit_board_read",
 			Description: "Read recent messages and member states from the shared Board of this task group (accessible by the top-level parent session and its direct child sessions).",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -256,6 +275,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "orbit_board_post",
 			Description: "Post a progress update, decision, finding, or shared context message to the shared Board of this task group (parent and direct child sessions).",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -269,6 +289,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "bus_say",
 			Description: "Send a message without ending your turn: use to=\"user\" for a live mid-turn reply on the current session timeline, \"@parent\" for the parent session, \"@root\" (leaf workers only with priority=\"urgent\" for emergency escalation to root/Hebi8), an authorized session taskId (tsk_...), or fanout selectors (@all/@alls/@proj:<id>/@tag:<tag>; global fanout is Hebi8-only and defaults to wake=false silent delivery).",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -287,6 +308,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "bus_read",
 			Description: "Read unread (or recent) direct messages addressed to this session mailbox, or fetch one exact message by msg_id (for Claim Check full-body retrieval regardless of read state or 100-message window). Human follow-ups come first. Adapt the current turn to them. Queued inputs are acknowledged after delivery, without interrupting the turn.",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -299,6 +321,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "bus_news",
 			Description: "Pull incremental subscribed feed items (RSS, shared topics, webhooks, timer digests) newer than this session's cursor. Advances cursors atomically unless peek=true.",
+			Annotations: readOnly(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -311,6 +334,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "bus_subscribe",
 			Description: "Manage this session's topic subscriptions, register an RSS/Atom feed source, or publish an item to a topic. Defaults to wake_mode=\"never\" (accumulate into bus_news without empty wakes).",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -330,6 +354,7 @@ func ToolDefinitions() []mcpToolDef {
 		{
 			Name:        "bus_schedule",
 			Description: "Create, list, or cancel scheduled reminders bound to this session's lifecycle. One-shot timers self-complete on fire; active schedules auto-cancel when this session archives or cancels.",
+			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

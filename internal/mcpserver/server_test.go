@@ -136,9 +136,41 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		"bus_subscribe",
 		"bus_schedule",
 	}
+	wantReadOnly := map[string]bool{
+		"orbit_list_children": true,
+		"orbit_read_child":    true,
+		"orbit_board_read":    true,
+		"bus_read":            true,
+		"bus_news":            true,
+	}
+	var rawListResp struct {
+		Result struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				Annotations map[string]bool `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &rawListResp); err != nil {
+		t.Fatalf("decode raw tools/list: %v", err)
+	}
 	for i, w := range wantNames {
 		if listResp.Result.Tools[i].Name != w {
 			t.Fatalf("tool[%d] = %q, want %q", i, listResp.Result.Tools[i].Name, w)
+		}
+		ann := listResp.Result.Tools[i].Annotations
+		if ann == nil {
+			t.Fatalf("tool %s missing annotations", w)
+		}
+		rawAnn := rawListResp.Result.Tools[i].Annotations
+		ro, hasRO := rawAnn["readOnlyHint"]
+		destr, hasDestr := rawAnn["destructiveHint"]
+		openW, hasOpenW := rawAnn["openWorldHint"]
+		if !hasRO || !hasDestr || !hasOpenW {
+			t.Fatalf("tool %s missing explicit annotation keys in JSON: %+v", w, rawAnn)
+		}
+		if ro != wantReadOnly[w] || destr || openW || ann.ReadOnlyHint != wantReadOnly[w] || ann.DestructiveHint || ann.OpenWorldHint {
+			t.Fatalf("tool %s unexpected annotations: struct=%+v raw=%+v", w, ann, rawAnn)
 		}
 	}
 	if !strings.Contains(listResp.Result.Tools[0].Description, "max depth = 1") || !strings.Contains(listResp.Result.Tools[0].Description, "PA/Hebi8") {

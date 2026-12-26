@@ -103,7 +103,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 		if u.ToolCall.Name != nil {
 			name = *u.ToolCall.Name
 		}
-		if isNonReadOnlyToolCall(u.ToolCall.Kind, name, u.ToolCall.Title) {
+		if !isTrackedOrbitBuiltinMCPTool(att, u.ToolCall.ToolCallId) && isNonReadOnlyToolCall(u.ToolCall.Kind, name, u.ToolCall.Title) {
 			att.markNonReadOnlyTool()
 		}
 		evPayload := map[string]any{
@@ -149,7 +149,7 @@ func (r *Runner) handleSessionUpdate(ctx context.Context, note acp.SessionNotifi
 			evPayload["title"] = v
 		}
 		if updKind != "" || updName != "" || updTitle != "" {
-			if isNonReadOnlyToolCall(updKind, updName, updTitle) {
+			if !isTrackedOrbitBuiltinMCPTool(att, u.ToolCallUpdate.ToolCallId) && isNonReadOnlyToolCall(updKind, updName, updTitle) {
 				att.markNonReadOnlyTool()
 			}
 		}
@@ -404,15 +404,13 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 		}, nil
 	}
 
-	hasOrbitMCP := false
-	orbitMCPServerName := ""
-	slotAdapter := protocol.Adapter("")
-	if slot != nil {
-		slot.mu.Lock()
-		hasOrbitMCP = slot.orbitMCPAttached && slot.delegateToken != "" && slot.orbitMCPServerName != ""
-		orbitMCPServerName = slot.orbitMCPServerName
-		slotAdapter = slot.adapter
-		slot.mu.Unlock()
+	orbitMCPServerName, hasOrbitMCP := activeOrbitMCPServerForSlot(slot)
+	matchedOrbitMCPTool := ""
+	if hasOrbitMCP {
+		tracked := trackedMCPForToolCall(att.tracker, req.ToolCall.ToolCallId)
+		if toolName, ok := matchOrbitBuiltinMCPTool(req, orbitMCPServerName, tracked); ok {
+			matchedOrbitMCPTool = toolName
+		}
 	}
 
 	// P0: Auto-approve ONLY when the current turn was explicitly authorized with ExplicitFullPermission
@@ -425,20 +423,18 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 
 	autoOpt, allow := r.cfg.PermissionPolicy(worktreePath, policyMode, req)
 	orbitMCPTool := ""
-	if (!allow || autoOpt == "") && hasOrbitMCP && isSupportedMCPNamespaceAdapter(slotAdapter) {
-		if toolName, ok := matchOrbitBuiltinMCPTool(req, orbitMCPServerName); ok {
-			if isReadOnlyOrbitMCPTool(toolName) || !isReadOnlySessionMode(appliedMode) {
-				if optID, found := selectAllowPermissionOption(req.Options); found {
-					autoOpt = optID
-					allow = true
-					orbitMCPTool = toolName
-				}
+	if (!allow || autoOpt == "") && matchedOrbitMCPTool != "" {
+		if isReadOnlyOrbitMCPTool(matchedOrbitMCPTool) || !isReadOnlySessionMode(appliedMode) {
+			if optID, found := selectAllowPermissionOption(req.Options); found {
+				autoOpt = optID
+				allow = true
+				orbitMCPTool = matchedOrbitMCPTool
 			}
 		}
 	}
 
 	if allow && autoOpt != "" {
-		if orbitMCPTool == "" && isNonReadOnlyPermissionRequest(req) {
+		if matchedOrbitMCPTool == "" && isNonReadOnlyPermissionRequest(req) {
 			att.markNonReadOnlyTool()
 		}
 		r.coalescer.FlushAttempt(attemptID)
@@ -589,7 +585,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 			return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
 		}
 		rejected := isRejectedPermissionOption(options, dec.OptionID)
-		if !rejected && isNonReadOnlyPermissionRequest(req) {
+		if !rejected && matchedOrbitMCPTool == "" && isNonReadOnlyPermissionRequest(req) {
 			att.markNonReadOnlyTool()
 		}
 		if rejected {
@@ -1077,43 +1073,143 @@ func isReadOnlyOrbitMCPTool(canonical string) bool {
 		canonical == "bus_news"
 }
 
+type trackedToolCallMCP struct {
+	Name          string
+	HasName       bool
+	Kind          acp.ToolKind
+	RawInput      json.RawMessage
+	IsMCPToolCall bool
+}
+
+func activeOrbitMCPServerForAttempt(att *attemptContext) (string, bool) {
+	if att == nil {
+		return "", false
+	}
+	att.mu.Lock()
+	slot := att.slot
+	att.mu.Unlock()
+	return activeOrbitMCPServerForSlot(slot)
+}
+
+func activeOrbitMCPServerForSlot(slot *sessionSlot) (string, bool) {
+	if slot == nil {
+		return "", false
+	}
+	slot.mu.Lock()
+	ok := slot.orbitMCPAttached && slot.delegateToken != "" && slot.orbitMCPServerName != "" && isSupportedMCPNamespaceAdapter(slot.adapter)
+	srv := slot.orbitMCPServerName
+	slot.mu.Unlock()
+	if !ok {
+		return "", false
+	}
+	return srv, true
+}
+
+func trackedMCPForToolCall(tracker *ActiveSwarmTracker, toolCallID acp.ToolCallId) *trackedToolCallMCP {
+	if tracker == nil || toolCallID == "" {
+		return nil
+	}
+	name, hasName, kind, rawInput, isMCP, ok := tracker.ToolCallMCPContext(string(toolCallID))
+	if !ok {
+		return nil
+	}
+	return &trackedToolCallMCP{
+		Name:          name,
+		HasName:       hasName,
+		Kind:          kind,
+		RawInput:      rawInput,
+		IsMCPToolCall: isMCP,
+	}
+}
+
+func isTrackedOrbitBuiltinMCPTool(att *attemptContext, toolCallID acp.ToolCallId) bool {
+	srv, ok := activeOrbitMCPServerForAttempt(att)
+	if !ok {
+		return false
+	}
+	tracked := trackedMCPForToolCall(att.tracker, toolCallID)
+	if tracked == nil {
+		return false
+	}
+	_, matched := matchOrbitBuiltinMCPToolUpdate(acp.ToolCallUpdate{}, nil, srv, tracked)
+	return matched
+}
+
+func isForbiddenOrbitMCPToolKind(kind acp.ToolKind) bool {
+	switch kind {
+	case acp.ToolKindEdit, acp.ToolKindDelete, acp.ToolKindMove:
+		return true
+	default:
+		return false
+	}
+}
+
 // matchOrbitBuiltinMCPTool recognizes only Orbit's first-party stdio MCP tools
 // exposed by `h8o mcp-serve` under the session's randomized per-session server name
-// (e.g. "orbit7c4e91a2", across agy/claude/codex naming conventions).
-// Strictly inspects structured ToolCall.Name (never Title), requires the exact per-session
+// (e.g. "orbit7c4e91a2", across agy/claude/codex wire formats).
+// Strictly inspects structured MCP identity (never Title), requires the exact per-session
 // server namespace (rejecting static "orbit" or foreign server names), and excludes
-// execute/edit/delete/move tool kinds.
-func matchOrbitBuiltinMCPTool(req acp.RequestPermissionRequest, serverName string) (string, bool) {
+// edit/delete/move tool kinds. Execute kind is permitted only when a structured MCP form matches.
+func matchOrbitBuiltinMCPTool(req acp.RequestPermissionRequest, serverName string, tracked *trackedToolCallMCP) (string, bool) {
+	return matchOrbitBuiltinMCPToolUpdate(req.ToolCall, req.Meta, serverName, tracked)
+}
+
+func matchOrbitBuiltinMCPToolUpdate(tc acp.ToolCallUpdate, reqMeta acp.Meta, serverName string, tracked *trackedToolCallMCP) (string, bool) {
 	srv := strings.ToLower(strings.TrimSpace(serverName))
 	if srv == "" || srv == "orbit" {
 		return "", false
 	}
-	if kind, ok := req.ToolCall.Kind.Value(); ok {
-		switch kind {
-		case acp.ToolKindExecute, acp.ToolKindEdit, acp.ToolKindDelete, acp.ToolKindMove:
-			return "", false
+	if kind, ok := tc.Kind.Value(); ok && isForbiddenOrbitMCPToolKind(kind) {
+		return "", false
+	}
+	if tracked != nil && isForbiddenOrbitMCPToolKind(tracked.Kind) {
+		return "", false
+	}
+
+	effectiveName := ""
+	nameExplicitOnReq := false
+	if v, ok := tc.Name.Value(); ok {
+		effectiveName = strings.TrimSpace(v)
+		nameExplicitOnReq = true
+	} else if tracked != nil && tracked.HasName {
+		effectiveName = strings.TrimSpace(tracked.Name)
+	}
+
+	var effectiveRawInput json.RawMessage
+	if v, ok := tc.RawInput.Value(); ok {
+		effectiveRawInput = v
+	} else if tracked != nil && len(tracked.RawInput) > 0 {
+		effectiveRawInput = tracked.RawInput
+	}
+
+	toolCallIsMCP := false
+	if tracked != nil {
+		toolCallIsMCP = tracked.IsMCPToolCall
+	}
+	if meta, ok := tc.Meta.Value(); ok {
+		if v, present := metaBoolFlag(meta, "is_mcp_tool_call"); present {
+			toolCallIsMCP = v
 		}
 	}
-	raw, ok := req.ToolCall.Name.Value()
-	if !ok {
-		return "", false
-	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", false
-	}
-	lower := strings.ToLower(raw)
+	approvalIsMCP, _ := metaBoolFlag(reqMeta, "is_mcp_tool_approval")
+	effectiveIsMCPMeta := toolCallIsMCP || approvalIsMCP
+
+	lower := strings.ToLower(effectiveName)
 	if lower == "call_mcp_tool" {
-		input, ok := req.ToolCall.RawInput.Value()
 		var fields map[string]json.RawMessage
-		if !ok || json.Unmarshal(input, &fields) != nil {
+		if len(effectiveRawInput) == 0 || json.Unmarshal(effectiveRawInput, &fields) != nil || len(fields) == 0 {
 			return "", false
 		}
 		field := func(keys ...string) string {
 			var value string
+			seen := false
 			for _, k := range keys {
 				if v, present := fields[k]; present {
-					if value != "" || json.Unmarshal(v, &value) != nil {
+					if seen {
+						return ""
+					}
+					seen = true
+					if json.Unmarshal(v, &value) != nil {
 						return ""
 					}
 					value = strings.ToLower(strings.TrimSpace(value))
@@ -1130,25 +1226,70 @@ func matchOrbitBuiltinMCPTool(req acp.RequestPermissionRequest, serverName strin
 		}
 		return "", false
 	}
-	matchedPrefix := false
-	for _, prefix := range []string{
-		"mcp_" + srv + "_",
-		"mcp__" + srv + "__",
-		srv + ":",
-		srv + "/",
-		srv + ".",
-	} {
-		if strings.HasPrefix(lower, prefix) {
-			lower = strings.TrimPrefix(lower, prefix)
-			matchedPrefix = true
-			break
+	if lower != "" {
+		matchedPrefix := false
+		for _, prefix := range []string{
+			"mcp_" + srv + "_",
+			"mcp__" + srv + "__",
+			srv + ":",
+			srv + "/",
+			srv + ".",
+		} {
+			if strings.HasPrefix(lower, prefix) {
+				lower = strings.TrimPrefix(lower, prefix)
+				matchedPrefix = true
+				break
+			}
 		}
-	}
-	if !matchedPrefix {
+		if !matchedPrefix {
+			return "", false
+		}
+		if orbitBuiltinMCPTools[lower] {
+			return lower, true
+		}
 		return "", false
 	}
-	if orbitBuiltinMCPTools[lower] {
-		return lower, true
+
+	// codex-acp nameless MCP tool call: require omitted Name (neither explicitly set on the request
+	// nor explicitly set on the tracked tool call), verified _meta MCP marker, top-level string
+	// {server, tool}, and absence of shell-command keys.
+	if nameExplicitOnReq || (tracked != nil && tracked.HasName) {
+		return "", false
+	}
+	if !effectiveIsMCPMeta || len(effectiveRawInput) == 0 {
+		return "", false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(effectiveRawInput, &fields) != nil || len(fields) == 0 {
+		return "", false
+	}
+	for k := range fields {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "command", "cmd", "commandline", "command_line":
+			return "", false
+		case "server":
+			if k != "server" {
+				return "", false
+			}
+		case "tool":
+			if k != "tool" {
+				return "", false
+			}
+		}
+	}
+	rawServer, hasServer := fields["server"]
+	rawTool, hasTool := fields["tool"]
+	if !hasServer || !hasTool {
+		return "", false
+	}
+	var serverVal, toolVal string
+	if json.Unmarshal(rawServer, &serverVal) != nil || json.Unmarshal(rawTool, &toolVal) != nil {
+		return "", false
+	}
+	serverVal = strings.ToLower(strings.TrimSpace(serverVal))
+	toolVal = strings.ToLower(strings.TrimSpace(toolVal))
+	if serverVal == srv && orbitBuiltinMCPTools[toolVal] {
+		return toolVal, true
 	}
 	return "", false
 }
