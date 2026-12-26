@@ -381,6 +381,7 @@ func (s *Store) EnqueuePendingInputWithActor(
 		return out, nil, fmt.Errorf("%w: invalid pending input source %q", ErrInvalidInput, source)
 	}
 	payload = sanitizeUserPendingPayload(payload)
+	delete(payload, "attachments")
 	if actorID == "" {
 		actorID = string(actorKind)
 	}
@@ -578,9 +579,15 @@ func (s *Store) UpdatePendingInputWithActor(ctx context.Context, taskID, inputID
 		if merged == nil {
 			merged = map[string]any{}
 		}
+		existingAttachments, hasExistingAttachments := cur.Payload["attachments"]
 		// NEW-1: Reject/strip server-only routing keys from user-editable payload updates.
 		for k, v := range sanitizeUserPendingPayload(payload) {
 			merged[k] = v
+		}
+		if hasExistingAttachments {
+			merged["attachments"] = existingAttachments
+		} else {
+			delete(merged, "attachments")
 		}
 		textChanged := false
 		if body != "" {
@@ -709,6 +716,9 @@ func (s *Store) DeletePendingInput(ctx context.Context, taskID, inputID, actorID
 			UPDATE task_pending_inputs SET state = 'cancelled', updated_at = ?
 			WHERE input_id = ?
 		`, now, inputID); err != nil {
+			return err
+		}
+		if err := decrementPromptAttachmentBlobRefsTx(ctx, tx, cur.Payload); err != nil {
 			return err
 		}
 		if err := deletePendingContextInputTx(ctx, tx, taskID, inputID); err != nil {
@@ -1050,6 +1060,9 @@ func (s *Store) WithdrawDelegatePendingInput(ctx context.Context, guard *RunnerP
 			UPDATE task_pending_inputs SET state = 'cancelled', updated_at = ?
 			WHERE input_id = ?
 		`, now, inputID); err != nil {
+			return err
+		}
+		if err := decrementPromptAttachmentBlobRefsTx(ctx, tx, cur.Payload); err != nil {
 			return err
 		}
 		if err := deletePendingContextInputTx(ctx, tx, targetTaskID, inputID); err != nil {

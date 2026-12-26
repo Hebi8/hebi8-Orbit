@@ -230,14 +230,23 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 						triggerPayload["annotationIds"] = prevAnns
 					}
 				}
+				if _, ok := triggerPayload["attachments"]; !ok {
+					if prevAtts, ok := prevPayload["attachments"]; ok {
+						triggerPayload["attachments"] = prevAtts
+					}
+				}
 			}
 		}
 		if p.TriggerKind == protocol.TriggerRetry {
-			if strings.TrimSpace(prompt) == "" {
+			if strings.TrimSpace(prompt) == "" && len(extractPromptAttachmentsFromMap(triggerPayload)) == 0 {
 				prompt = taskGoal
 			}
 			if note := stringField(triggerPayload, "note"); note != "" && !strings.Contains(prompt, note) {
-				prompt = prompt + "\n\n重试补充说明: " + note
+				if strings.TrimSpace(prompt) == "" {
+					prompt = "重试补充说明: " + note
+				} else {
+					prompt = prompt + "\n\n重试补充说明: " + note
+				}
 			}
 			triggerPayload["prompt"] = prompt
 		}
@@ -1043,6 +1052,7 @@ func loadAttemptRecordTx(ctx context.Context, tx *sql.Tx, attemptID string) (Att
 	if a.PromptText == "" && a.TriggerKind == protocol.TriggerInitial && taskGoal.Valid {
 		a.PromptText = truncatePromptText(taskGoal.String)
 	}
+	a.Attachments = extractPromptAttachments(a.TriggerPayloadJSON)
 	a.RefTasks = extractReferencedTasks(a.TriggerPayloadJSON)
 	a.ChildResult = extractChildResultMeta(a.TriggerPayloadJSON)
 	a.ChildResults = extractChildResultsMeta(a.TriggerPayloadJSON)

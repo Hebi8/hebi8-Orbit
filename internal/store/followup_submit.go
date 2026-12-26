@@ -722,6 +722,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					`, now, p.TaskID); err != nil {
 						return err
 					}
+					if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+						return err
+					}
 					payloadBytes, err := json.Marshal(userPayload)
 					if err != nil {
 						return err
@@ -824,6 +827,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				}
 			} else {
 				// Queue or fork_new_session while busy -> enqueue into task_pending_inputs
+				if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+					return err
+				}
 				var nextPos int
 				if err := reserveQueuePositionTx(ctx, tx, p.TaskID, IsDirectHumanFollowup(p.ActorKind, p.Source, userPayload), &nextPos); err != nil {
 					return err
@@ -930,6 +936,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				return wErr
 			}
 			if waitingOnPipeline {
+				if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+					return err
+				}
 				var pos int
 				if p.Mode == protocol.FollowupModeSteer {
 					if _, err := tx.ExecContext(ctx, `
@@ -1051,6 +1060,9 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
 			}
 			if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil || eligibleForPendingSwitch {
+				if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+					return err
+				}
 				var pos int
 				if p.Mode == protocol.FollowupModeSteer {
 					if _, err := tx.ExecContext(ctx, `
@@ -1192,6 +1204,10 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 		triggerKind := p.TriggerKind
 		if triggerKind == "" || !triggerKind.IsValid() {
 			triggerKind = protocol.TriggerFollowup
+		}
+
+		if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+			return err
 		}
 
 		att, evAtt, err := createAttemptInTx(ctx, tx, createAttemptTxParams{

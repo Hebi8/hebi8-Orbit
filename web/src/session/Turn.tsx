@@ -31,6 +31,7 @@ import type {
   TaskTimelineResponse,
 } from '../generated/protocol';
 import { AuthedInlineImage } from '../components/AuthedInlineImage';
+import { PromptAttachmentList } from '../components/MediaAttachments';
 import { ApprovalNotice } from '../components/ApprovalNotice';
 import { ElicitationCard } from '../components/ElicitationCard';
 import { FolderChangesCard } from '../components/FolderChangesCard';
@@ -213,6 +214,9 @@ function usePromptFor(attempt: AttemptView, tl: TaskTimelineResponse): { text: s
         const inputId = typeof ev?.payload?.inputId === 'string' ? ev.payload.inputId : '';
         const viaQueue = inputId ? cache[`inp:${inputId}`] : '';
         if (viaQueue) return { text: viaQueue, placeholder: false, detail: [] };
+        if (attempt.attachments && attempt.attachments.length > 0) {
+          return { text: '', placeholder: false, detail: [] };
+        }
         return { text: '追问', placeholder: true, detail: [] };
       }
       case 'retry':
@@ -1029,7 +1033,12 @@ export const Turn = memo(function Turn({
               ))}
             </div>
           )}
-          <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>{effectivePromptText}</div>
+          {attempt.attachments && attempt.attachments.length > 0 && (
+            <PromptAttachmentList attachments={attempt.attachments} align="end" />
+          )}
+          {(effectivePromptText || !(attempt.attachments && attempt.attachments.length > 0)) && (
+            <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>{effectivePromptText}</div>
+          )}
           {prompt.detail.length > 0 && (
             <div className="udetail">
               {prompt.detail.slice(0, 8).map((d, i) => (

@@ -468,6 +468,7 @@ func (s *Server) forwardExternalTranscribe(
 		model = "whisper-1"
 	}
 	_ = mw.WriteField("model", model)
+	_ = mw.WriteField("response_format", "json")
 	if language != "" {
 		_ = mw.WriteField("language", language)
 	}

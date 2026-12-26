@@ -57,6 +57,17 @@ export function cachedBlob(sha256: string, load: () => Promise<Blob>): Promise<B
   return request;
 }
 
+/** Seed an already-available Blob (e.g. just uploaded from the composer) into the local cache. */
+export async function putCachedBlob(sha256: string, blob: Blob): Promise<void> {
+  memory.set(sha256, blob);
+  try {
+    const cache = await globalThis.caches?.open(cacheName);
+    await cache?.put(blobPath(sha256), new Response(blob));
+  } catch {
+    // Ignore CacheStorage quota or private WebView restrictions.
+  }
+}
+
 export function saveBlob(blob: Blob, filename: string) {
   const link = document.createElement('a');
   const url = URL.createObjectURL(blob);

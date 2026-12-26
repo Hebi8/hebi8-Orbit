@@ -162,7 +162,7 @@ export function RunningActionControls({
                     {effectiveMode === 'inject' && <Check size={12} strokeWidth={2.2} className="ok-t" />}
                   </div>
                   <div className="running-mode-desc">
-                    {canInjectInTurn ? '不中断当前工具，下一步直接并入上下文' : '带配置切换、引用或批注时将留到下轮'}
+                    {canInjectInTurn ? '不中断当前工具，下一步直接并入上下文' : '带附件、配置切换、引用或批注时将留到下轮'}
                   </div>
                 </button>
                 <button

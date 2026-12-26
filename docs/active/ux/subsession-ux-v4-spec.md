@@ -50,14 +50,18 @@
 全站所有输入区（新建线程、主会话、分屏子会话抽屉、完整子会话页、Hebi8、普通文件夹会话、Source Review 右栏与移动端）底栏统一采用同一左对齐控件顺序：
 
 ```text
-[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]       [○ 百分比微标] [发送/停止]
+[媒体] · [Agent] · [Model] · [Effort] · [权限图标]       [○ 百分比微标] [发送/停止]
 ```
 
+- **多媒体附件上传与 `@` / `/ref` 行内对话引用**：
+  - 桌面端左下角原 `[🔗 引用]` 按钮收口替换为 **`[媒体]`** 附件上传入口（移动端 `< 768px` 配置面板同时保留「媒体与文件」与「上下文引用」）；输入框支持 `Cmd/Ctrl+V` 剪贴板粘贴图片/文件、拖拽文件到输入区与文件选择器多选上传（单条最多 8 个、单个上限 32 MiB，SHA-256 `HEAD` 去重 + `PUT /api/blobs/{sha256}`，`?preview=1` 纯内存零网络请求）。
+  - 草稿态以可移除缩略图/文件芯片展示并持久化于 `composerDrafts`，图片支持点击全屏灯箱预览；存在附件时即使纯空文本也允许发送，且运行中强制关闭文本型回合内注入（`canInjectInTurn = false`），避免附件被纯文本通道吞掉；已发人类气泡（`.it.u`）与排队气泡（`.qb`）统一通过鉴权 `blobCache` 展示缩略图/下载入口。
+  - 对话上下文引用（`refIds`，最多 6 个）改由输入区行内 **`@<关键词>`**（句首或空白后触发，若存在协作 Board 成员则优先列出 `@member`）与 **`/ref`** 斜杠命令触发检索，选中后切换引用芯片并干净剥离触发词（保留 `TaskRefChips` 展示与移除）。
 - **权限模式纯图标紧贴 `Effort` 右侧**：整体靠左贴齐，既不放最左也不甩到发送键旁。
   - 普通模式（`Ask` / `Auto` / `Plan`）使用不同**灰色几何图标**区分；
   - 高放权模式（`YOLO` / `Full`）使用**琥珀黄警示图标**；
   - 点击展开菜单时展示完整模式名称与说明。
-- **空输入真实禁用态**：空闲且无文本/附件/待发批注时，发送键为真实 `disabled` 状态（不可误触）。
+- **空输入真实禁用态**：空闲且无文本/多媒体附件/待发批注时，发送键为真实 `disabled` 状态（不可误触）。
 
 ### 2. Lody 风格单一圆环 + 百分比微标
 - 将原分散的上下文与额度指示合并为发送键左侧的**单一 `14px` 细圆环 + 百分比微标按钮**：
@@ -76,7 +80,7 @@
 
 - **固定三轨**：`项目 / Hebi8 / 对话`（固定标题区高度，`0px` 零位移）。
 - **项目轨右侧开关固定文案**：统一写直白小字 **`Worktree`**，仅通过开关亮/暗态表示是否开启，不再随状态来回切换文字。
-- **左下附件与引用**：保留 `＋ 附加参考` 与 `引用` 入口，且**提交创建会话后自动清空已选参考芯片**，避免残留到下一次新建。
+- **左下附件与引用**：保留 `＋ 附加参考`、左下 `[媒体]` 附件上传以及行内 `@` / `/ref` 对话引用入口，且**提交创建会话后自动清空已选参考与媒体芯片**，避免残留到下一次新建。
 - 新建与右栏共用链接、文件、h8s 决策、h8c 原片四项菜单，支持方向键选择和 Esc 返回。来源显示标签，可复制完整引用。历史 nmem 只读。含旧引用的草稿在移除或重选后才可发送，创建失败保留草稿。
 
 ---
@@ -273,7 +277,7 @@
   - `web/src/pages/HomePage.tsx` & `web/src/pages/ArchivedPage.tsx`：总览顶栏留白 + **明确排除 Hebi8（`_pa`）仅显示项目与自由对话线程** + `9px` 圆角扁平左弧贴边（无光晕）；已归档搜索、项目与执行机器筛选、排序和扁平列表。
   - `web/src/pages/OnboardingPage.tsx` & `web/src/components/AgentList.tsx`：**去两步化单步隔离 `一键安装`**（配私有目录说明、安装中态、安装后未登录直达登录引导 + 重新检测、离线禁用态）与引导页本机实时延迟展示。
   - `web/src/components/MachinesPopover.tsx`：**全节点真实 RTT 分档展示（`<60ms` 绿 / `>=60ms` 琥珀 / 探测中 `在线` / 离线相对时间）**与本地托管核心极淡常驻提示。
-  - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：桌面端统一 `[🔗 引用] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层（移动端 `< 768px` 收敛为单行紧凑胶囊输入条 + 底部半屏运行与额度配置面板）+ 空态 `disabled` 发送键 + 分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
+  - `web/src/session/Composer.tsx` & `web/src/pages/NewThreadPage.tsx`：桌面端统一 `[媒体] · [Agent] · [Model] · [Effort] · [权限图标]` + 单一 `14px` Lody 圆环百分比微标与向上详情浮层（移动端 `< 768px` 收敛为单行紧凑胶囊输入条 + 底部半屏运行、媒体与引用配置面板）+ 粘贴/拖拽/选图多媒体上传与行内 `@` / `/ref` 对话引用触发 + 空态 `disabled` 发送键 + 无芯片态分屏严格等高同构 + 新建页 `Worktree` 固定文案与提交清芯片。
   - `web/src/session/SessionPage.tsx`, `RightCard.tsx`, `ChildSessionDrawer.tsx`, `Turn.tsx`, `Segments.tsx` and the IDE and folder controls preserve the clean session header, single-level tree, one process disclosure, permanent prose and directional communication rails.
   - `web/src/windows/ReviewOverlay.tsx` & `web/src/windows/CodeReviewPane.tsx`：统一/分栏 Diff + 高亮、`Checkpoint` 发送前撤销、`×` 关闭键、全宽行内批注卡片。
   - `web/src/pages/PAPage.tsx` & `web/src/components/Hebi8LineDrawer.tsx`：PA 暂不挂子会话、独立跨目录提示卡片、顶栏单一树形图标、底部按需快速汇总建议条、`HEAD` 置顶 Git-Tree。
@@ -289,9 +293,10 @@
 
 A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments and desktop insets. See the [acceptance checklist](./ade-a1-visual-and-preview-spec.md#verification).
 
-### ACP 斜杠命令与显式压缩反馈
-- Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令，按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。
-- `rollover` 仅在可切换的既有普通会话中展示（新建线程、Hebi8/PA、`ssh_deploy`、已归档会话自动隐藏）；命令提示不改变既有 Composer 底栏与分屏等高规则。
+### ACP 斜杠命令、行内 `@` / `/ref` 引用与显式压缩反馈
+- Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令（含 `/ref` 与 `/rollover`），按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。
+- 选中 `/ref`（或输入 `/ref <关键词>` / 句首或空白后输入 `@<关键词>`）在输入框上方弹出无遮罩检索菜单；若存在协作 Board 成员，`@` 菜单优先列出 `@member` 提及，其后列出可检索对话用于切换 `refIds`（上限 6 个）并自动剥离触发词。
+- `rollover` 仅在可切换的既有普通会话中展示（新建线程、Hebi8/PA、`ssh_deploy`、已归档会话自动隐藏）；浮动命令与引用菜单不改变既有 Composer 底栏与分屏等高规则。
 - 用户显式发送 `/compact` 且 ACP 正常结束时，即使没有正文，也显示一条简短完成反馈；失败则显示失败反馈。仅 `agy` 的纯 `/compact` 附加默认保留重点指令。
 
 ### 线状会话节点切换分隔线（RolloverDivider）

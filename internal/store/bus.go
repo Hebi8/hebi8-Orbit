@@ -139,6 +139,9 @@ func isPendingInputStaticallyMirrorBlocked(pi protocol.PendingInput, rt *Pending
 				}
 			}
 		}
+		if len(extractPromptAttachmentsFromMap(pi.Payload)) > 0 {
+			return true
+		}
 	}
 	if rt != nil {
 		if rt.DisableBusMirror || rt.RouteExplicit || rt.ForceNewSession || rt.InputDeliveryID != "" {

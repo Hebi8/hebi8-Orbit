@@ -335,6 +335,14 @@ type FolderChangesSummary struct {
 	ConcurrentNotice    string             `json:"concurrentNotice,omitempty"`
 }
 
+// PromptAttachment references a user-uploaded media or file blob attached to a prompt turn.
+type PromptAttachment struct {
+	SHA256    string `json:"sha256"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mimeType"`
+	SizeBytes int64  `json:"sizeBytes"`
+}
+
 // ReferencedTaskMeta identifies another conversation referenced by a turn (e.g. in PA).
 type ReferencedTaskMeta struct {
 	TaskID      string `json:"taskId"`
@@ -477,6 +485,7 @@ type AttemptView struct {
 	BusWakeReason        string                      `json:"busWakeReason,omitempty"`
 	BusWakeTicketID      string                      `json:"busWakeTicketId,omitempty"`
 	PromptText           string                      `json:"promptText,omitempty"`
+	Attachments          []PromptAttachment          `json:"attachments,omitempty"`
 	RefTasks             []ReferencedTaskMeta        `json:"refTasks,omitempty"`
 	ChildResult          *ChildResultMeta            `json:"childResult,omitempty"`
 	ChildResults         []ChildResultMeta           `json:"childResults,omitempty"`
@@ -1036,6 +1045,7 @@ type CreateTaskRequest struct {
 	PartID                 string                  `json:"partId,omitempty"`
 	LocationID             string                  `json:"locationId,omitempty"`
 	UseWorktree            *bool                   `json:"useWorktree,omitempty"`
+	Attachments            []PromptAttachment      `json:"attachments,omitempty"`
 	ReferencedTaskIDs      []string                `json:"referencedTaskIds,omitempty"`
 	RequiredCapability     string                  `json:"requiredCapability,omitempty"`
 	RequiredResources      []string                `json:"requiredResources,omitempty"`
@@ -1131,8 +1141,9 @@ type FollowupTaskRequest struct {
 	Message                string            `json:"message"`
 	Mode                   FollowupMode      `json:"mode,omitempty"`
 	DeferToNextTurn        bool              `json:"deferToNextTurn,omitempty"`
-	MachineID              string            `json:"machineId,omitempty"`
-	ReferencedTaskIDs      []string          `json:"referencedTaskIds,omitempty"`
+	MachineID              string             `json:"machineId,omitempty"`
+	Attachments            []PromptAttachment `json:"attachments,omitempty"`
+	ReferencedTaskIDs      []string           `json:"referencedTaskIds,omitempty"`
 	RequiredCapability     string            `json:"requiredCapability,omitempty"`
 	RequiredResources      []string          `json:"requiredResources,omitempty"`
 	Adapter                Adapter           `json:"adapter,omitempty"`

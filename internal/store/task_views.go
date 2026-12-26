@@ -1365,6 +1365,7 @@ func scanAttemptView(scanner interface{ Scan(...any) error }) (protocol.AttemptV
 	}
 	a.TriggerKind = protocol.TriggerKind(trigger)
 	a.PromptText = extractBoundedPromptTextForTrigger(a.TriggerKind, triggerPayloadJSON)
+	a.Attachments = extractPromptAttachments(triggerPayloadJSON)
 	a.RefTasks = extractReferencedTasks(triggerPayloadJSON)
 	a.ChildResult = extractChildResultMeta(triggerPayloadJSON)
 	a.ChildResults = extractChildResultsMeta(triggerPayloadJSON)

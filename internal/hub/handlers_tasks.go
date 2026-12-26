@@ -398,8 +398,12 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.CreateTaskResponse
 	req.Goal = strings.TrimSpace(req.Goal)
-	if req.Goal == "" {
-		return resp, nil, http.StatusBadRequest, "ERR_EMPTY_GOAL", errors.New("goal is required")
+	validAttachments, attStatus, attCode, attErr := s.validatePromptAttachments(ctx, req.Attachments)
+	if attErr != nil {
+		return resp, nil, attStatus, attCode, attErr
+	}
+	if req.Goal == "" && len(validAttachments) == 0 {
+		return resp, nil, http.StatusBadRequest, "ERR_EMPTY_GOAL", errors.New("goal or attachments is required")
 	}
 	if req.Adapter != "" && !req.Adapter.IsValid() {
 		return resp, nil, http.StatusBadRequest, "ERR_INVALID_ADAPTER", fmt.Errorf("invalid adapter %q", req.Adapter)
@@ -562,6 +566,9 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 	if len(refMetas) > 0 {
 		triggerPayload["refTasks"] = refMetas
 	}
+	if len(validAttachments) > 0 {
+		triggerPayload["attachments"] = validAttachments
+	}
 	if req.SwarmIdleTimeoutMs > 0 {
 		triggerPayload["swarmIdleTimeoutMs"] = req.SwarmIdleTimeoutMs
 	}
@@ -587,6 +594,7 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 			Mode:                   desiredCfg["mode"],
 			ExplicitFullPermission: req.ExplicitFullPermission,
 			SwarmIdleTimeoutMs:     req.SwarmIdleTimeoutMs,
+			Attachments:            validAttachments,
 		}); mErr == nil {
 			pipelineRoutePayload = string(rawPipe)
 		}
@@ -938,8 +946,12 @@ func (s *Server) followupTaskInternalWithFastReturn(
 ) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
 	var resp protocol.FollowupTaskResponse
 	req.Message = strings.TrimSpace(req.Message)
-	if req.Message == "" {
-		return resp, nil, http.StatusBadRequest, "ERR_EMPTY_MESSAGE", errors.New("message is required")
+	validAttachments, attStatus, attCode, attErr := s.validatePromptAttachments(ctx, req.Attachments)
+	if attErr != nil {
+		return resp, nil, attStatus, attCode, attErr
+	}
+	if req.Message == "" && len(validAttachments) == 0 {
+		return resp, nil, http.StatusBadRequest, "ERR_EMPTY_MESSAGE", errors.New("message or attachments is required")
 	}
 	mode := req.Mode
 	if mode == "" {
@@ -970,12 +982,17 @@ func (s *Server) followupTaskInternalWithFastReturn(
 
 	refMetas := s.resolveReferencedTaskMetas(ctx, req.ReferencedTaskIDs, taskID)
 	effPayloadExtra := payloadExtra
-	if len(refMetas) > 0 {
+	if len(refMetas) > 0 || len(validAttachments) > 0 {
 		cloned := map[string]any{}
 		for k, v := range payloadExtra {
 			cloned[k] = v
 		}
-		cloned["refTasks"] = refMetas
+		if len(refMetas) > 0 {
+			cloned["refTasks"] = refMetas
+		}
+		if len(validAttachments) > 0 {
+			cloned["attachments"] = validAttachments
+		}
 		effPayloadExtra = cloned
 	}
 
@@ -1072,6 +1089,9 @@ func (s *Server) followupTaskInternalWithFastReturn(
 	// Local intercept for manual /rollover [hint] command before normal prompt dispatch.
 	if triggerKind == protocol.TriggerFollowup && paIdemp == nil && childNotif == nil && runnerGuard == nil {
 		if matched, hint := parseRolloverCommand(req.Message); matched {
+			if len(validAttachments) > 0 {
+				return resp, nil, http.StatusBadRequest, "ERR_ROLLOVER_ATTACHMENTS_UNSUPPORTED", errors.New("/rollover does not support prompt attachments")
+			}
 			roResp, roStatus, roCode, roErr := s.handleManualRolloverFollowup(
 				ctx, task, proj, route, effectiveIsolation, anchorPtr, req, mode, hint,
 			)
@@ -1147,6 +1167,9 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		}
 		if len(refMetas) > 0 {
 			forkTriggerPayload["refTasks"] = refMetas
+		}
+		if len(validAttachments) > 0 {
+			forkTriggerPayload["attachments"] = validAttachments
 		}
 		forkProv := store.InferInputProvenance(
 			actorKind, actorID, protocol.TriggerFollowup, forkTriggerPayload,
@@ -1249,6 +1272,7 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		!req.ExplicitFullPermission &&
 		len(req.RequiredResources) == 0 &&
 		len(req.ReferencedTaskIDs) == 0 &&
+		len(validAttachments) == 0 &&
 		triggerKind == protocol.TriggerFollowup
 	inputDeliveryOverride := ""
 	requireIdleUncancelled := false

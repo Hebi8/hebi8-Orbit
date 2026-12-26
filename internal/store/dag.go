@@ -903,6 +903,9 @@ func cancelDownstreamPipelineTasksTx(
 
 	// Cancel active incoming pipeline edges targeting any seed task.
 	ph := sqlPlaceholders(len(seeds))
+	if err := decrementActivePipelineEdgeRefsTx(ctx, tx, fmt.Sprintf(`to_task_id IN (%s)`, ph), toAnySlice(seeds)...); err != nil {
+		return nil, nil, err
+	}
 	inArgs := append([]any{now}, toAnySlice(seeds)...)
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 		UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
@@ -954,6 +957,9 @@ func cancelDownstreamPipelineTasksTx(
 		rows.Close()
 
 		for _, et := range targets {
+			if err := decrementActivePipelineEdgeRefsTx(ctx, tx, `edge_id = ?`, et.edgeID); err != nil {
+				return nil, nil, err
+			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?
 				WHERE edge_id = ? AND state = 'active'
@@ -1306,6 +1312,9 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 		); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				if edgeID != "" {
+					if dErr := decrementActivePipelineEdgeRefsTx(ctx, tx, `edge_id = ?`, edgeID); dErr != nil {
+						return dErr
+					}
 					_, _ = tx.ExecContext(ctx, `UPDATE wakeup_edges SET state = 'cancelled', fired_at = ? WHERE edge_id = ? AND state = 'active'`, now, edgeID)
 				}
 				return nil
@@ -1314,6 +1323,9 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 		}
 		if archivedAt.Valid || stateStr != string(protocol.TaskStateQueued) || (activeAtt.Valid && activeAtt.String != "") {
 			if edgeID != "" {
+				if dErr := decrementActivePipelineEdgeRefsTx(ctx, tx, `edge_id = ?`, edgeID); dErr != nil {
+					return dErr
+				}
 				settleState := "cancelled"
 				if !archivedAt.Valid && activeAtt.Valid && activeAtt.String != "" {
 					settleState = "fired"
@@ -1328,6 +1340,9 @@ func (s *Store) StartQueuedPipelineChild(ctx context.Context, p StartQueuedPipel
 		}
 		if existingAtts > 0 {
 			if edgeID != "" {
+				if dErr := decrementActivePipelineEdgeRefsTx(ctx, tx, `edge_id = ?`, edgeID); dErr != nil {
+					return dErr
+				}
 				_, _ = tx.ExecContext(ctx, `UPDATE wakeup_edges SET state = 'fired', fired_at = ? WHERE edge_id = ? AND state = 'active'`, now, edgeID)
 			}
 			return nil
@@ -1453,6 +1468,9 @@ func (s *Store) FailQueuedPipelineChild(ctx context.Context, edgeID, predTaskID,
 			}
 			if edgeState != "active" {
 				return nil
+			}
+			if err := decrementActivePipelineEdgeRefsTx(ctx, tx, `edge_id = ?`, edgeID); err != nil {
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE wakeup_edges SET state = 'cancelled', fired_at = ?

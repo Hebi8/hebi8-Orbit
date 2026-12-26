@@ -1,5 +1,5 @@
 import { isPreview, workspaceKey } from '../preview/mode';
-import { blobPath, cachedBlob, saveBlob } from './blobCache';
+import { blobPath, cachedBlob, putCachedBlob, saveBlob } from './blobCache';
 import { nextHttpRequestStamp, parseHubSeqHeader, recordHttpHubSeq } from './freshness';
 import { isCurfewActive } from './orbit';
 import { registerSeenSyncTransport, useWorkbenchStore } from '../store/useWorkbenchStore';
@@ -986,6 +986,44 @@ export const api = {
   async listGlobalArtifacts(): Promise<GlobalArtifactView[]> {
     const res = await apiFetch<ListArtifactsResponse>('/api/artifacts');
     return res.artifacts ?? [];
+  },
+
+  async uploadBlob(sha256: string, blob: Blob): Promise<{ sha256: string; size: number }> {
+    assertWorkWrite();
+    const digest = sha256.toLowerCase();
+    const headers = new Headers();
+    const clientToken = getStoredClientToken();
+    const devToken = getStoredDevToken();
+    if (clientToken) headers.set('Authorization', `Bearer ${clientToken}`);
+    else if (devToken) headers.set('X-Orbit-Dev-Token', devToken);
+    const url = `/api/blobs/${enc(digest)}`;
+    try {
+      const head = await fetch(url, { method: 'HEAD', headers, credentials: apiCredentials() });
+      if (head.ok) {
+        await putCachedBlob(digest, blob);
+        return { sha256: digest, size: blob.size };
+      }
+    } catch {
+      // Proceed to PUT if HEAD fails transiently.
+    }
+    const putHeaders = new Headers(headers);
+    putHeaders.set('X-Orbit-Request', '1');
+    putHeaders.set('Content-Type', 'application/octet-stream');
+    const res = await fetch(url, { method: 'PUT', headers: putHeaders, credentials: apiCredentials(), body: blob });
+    if (!res.ok) {
+      let code = 'ERR_UPLOAD_BLOB';
+      let message = `上传失败 (HTTP ${res.status})`;
+      try {
+        const err = (await res.json()) as { code?: string; message?: string };
+        if (err.code) code = err.code;
+        if (err.message) message = err.message;
+      } catch {
+        // ignore JSON parse error
+      }
+      throw new ApiError(res.status, code, message);
+    }
+    await putCachedBlob(digest, blob);
+    return { sha256: digest, size: blob.size };
   },
 
   fetchBlob(sha256: string): Promise<Blob> {

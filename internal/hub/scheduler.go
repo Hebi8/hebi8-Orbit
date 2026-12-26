@@ -833,10 +833,12 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 		return postResetDecResp, latestConfirmedDecisionSeq(postResetDecResp)
 	}
+	hasExplicitPromptKey := false
 	if att.TriggerPayloadJSON != "" {
 		var tp map[string]any
 		if err := json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp); err == nil {
 			if p, ok := tp["prompt"].(string); ok {
+				hasExplicitPromptKey = true
 				if prompt == "" {
 					prompt = p
 				}
@@ -880,7 +882,8 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 		return nil, false
 	}
-	if prompt == "" || (undecoratedPrompt == "" && (meta.promptPreDecorated || usedOverride)) {
+	allowGoalFallback := !(len(att.Attachments) > 0 && (att.TriggerKind == protocol.TriggerFollowup || (hasExplicitPromptKey && att.AttemptNo > 1)))
+	if allowGoalFallback && (prompt == "" || (undecoratedPrompt == "" && (meta.promptPreDecorated || usedOverride))) {
 		if task, ok := getTask(); ok {
 			if prompt == "" {
 				prompt = task.Goal
@@ -1185,6 +1188,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		SystemPromptAppend:      sysPromptAppend,
 		MCPProfile:              resolveOrbitMCPProfile(att.ProjectID, parentTaskID, delegatedRole),
 		InputDelivery:           inputDlv,
+		Attachments:             att.Attachments,
 		Prompt:                  prompt,
 		FallbackFreshPrompt:     fallbackFreshPrompt,
 		RequiredResources:       att.RequiredResources,

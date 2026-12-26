@@ -478,6 +478,7 @@ type AcpAdapterDriver interface {
 	SupportsResume() bool
 	SupportsLoad() bool
 	SupportsMetaSystemPrompt() bool
+	SupportsImagePrompt() bool
 	IsSessionLiveInMemory(sid acp.SessionId) bool
 	NewSession(ctx context.Context, cwd, systemPromptAppend string) (acp.NewSessionResponse, error)
 	ResumeSession(ctx context.Context, sid acp.SessionId, cwd string) (acp.ResumeSessionResponse, error)
@@ -486,6 +487,7 @@ type AcpAdapterDriver interface {
 	SetConfigOption(ctx context.Context, sid acp.SessionId, configID, value string) (acp.SetSessionConfigOptionResponse, error)
 	SetSessionMode(ctx context.Context, sid acp.SessionId, modeID string) (acp.SetSessionModeResponse, error)
 	Prompt(ctx context.Context, sid acp.SessionId, promptText string) (acp.PromptResponse, error)
+	PromptBlocks(ctx context.Context, sid acp.SessionId, blocks []acp.ContentBlock) (acp.PromptResponse, error)
 	Cancel(ctx context.Context, sid acp.SessionId) error
 }
 
@@ -527,6 +529,7 @@ type AgyAcpDriver struct {
 	supportsLoad     bool
 	supportsClose    bool
 	supportsMetaSP   bool
+	supportsImage    bool
 	supportsSteering bool
 
 	liveSessions    map[acp.SessionId]bool
@@ -714,6 +717,7 @@ func (d *AgyAcpDriver) Start(ctx context.Context, onUpdate SessionUpdateHandler,
 	d.supportsLoad = initResp.AgentCapabilities.LoadSession
 	d.supportsClose = initResp.AgentCapabilities.SessionCapabilities.Close != nil
 	d.supportsMetaSP = supportsAntigravityMetaSystemPrompt(d.cfg.Adapter, initResp.AgentCapabilities.Meta)
+	d.supportsImage = initResp.AgentCapabilities.PromptCapabilities.Image
 	d.supportsSteering = supportsSteeringMeta(initResp.Meta)
 	return nil
 }
@@ -836,6 +840,12 @@ func (d *AgyAcpDriver) SupportsMetaSystemPrompt() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.supportsMetaSP
+}
+
+func (d *AgyAcpDriver) SupportsImagePrompt() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.supportsImage
 }
 
 func (d *AgyAcpDriver) SupportsSteering() bool {
@@ -1091,6 +1101,10 @@ func (d *AgyAcpDriver) cancelPromptGrace() time.Duration {
 }
 
 func (d *AgyAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+	return d.PromptBlocks(ctx, sid, []acp.ContentBlock{acp.TextBlock(promptText)})
+}
+
+func (d *AgyAcpDriver) PromptBlocks(ctx context.Context, sid acp.SessionId, blocks []acp.ContentBlock) (acp.PromptResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return acp.PromptResponse{}, err
 	}
@@ -1123,7 +1137,7 @@ func (d *AgyAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptText
 	}()
 	resp, err := conn.Prompt(pctx, acp.PromptRequest{
 		SessionId: sid,
-		Prompt:    []acp.ContentBlock{acp.TextBlock(promptText)},
+		Prompt:    blocks,
 	})
 	close(done)
 	pcancel()

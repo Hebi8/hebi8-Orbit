@@ -3,9 +3,11 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, CornerDownLeft, Pencil, Undo2, Zap } from 'lucide-react';
 import type { PendingInput } from '../generated/protocol';
 import { SteerIcon } from '../components/Icons';
+import { PromptAttachmentList } from '../components/MediaAttachments';
 import { api, errMsg } from '../lib/api';
 import { STAGE2_LABELS } from '../lib/commandReceipts';
 import { sourceLabel } from '../lib/format';
+import { extractPromptAttachments } from '../lib/mediaUpload';
 import { useResting, toast } from '../store/useWorkbenchStore';
 
 /** Human / Delegated Agent pending inputs rendered at the tail of the conversation. */
@@ -127,7 +129,19 @@ export function QueueBubbles({
             ) : showSource ? (
               <div className="src">{sourceLabel(it.source)}</div>
             ) : null}
-            <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
+            {(() => {
+              const pendingAttachments = extractPromptAttachments(it.payload);
+              return (
+                <>
+                  {pendingAttachments.length > 0 && (
+                    <PromptAttachmentList attachments={pendingAttachments} align="end" />
+                  )}
+                  {(editingId === it.inputId || it.body.trim() || pendingAttachments.length === 0) && (
+                    <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
+                  )}
+                </>
+              );
+            })()}
             <div className="qb-foot">
               <div className="qb-foot-live">
                 <span className={`qb-note ${isInjectPending ? 'is-inject-pending' : ''}`}>{noteText}</span>

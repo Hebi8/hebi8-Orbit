@@ -16,6 +16,7 @@ import type {
   CreateTaskSourceInput,
   ProjectLocationView,
   ProjectPartView,
+  PromptAttachment,
   SessionAdapter,
 } from '../generated/protocol';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
@@ -149,6 +150,8 @@ export function NewThreadPage({
   const [explicitAdapter, setExplicitAdapter] = useState<string>(initialAdapter ?? '');
   const [useWorktree, setUseWorktree] = useState(false);
   const [refIds, setRefIds] = useState<string[]>(initialDraft.refIds);
+  const [attachments, setAttachments] = useState<PromptAttachment[]>(initialDraft.attachments ?? []);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [initialFields] = useState(() => restoreSourceFields(initialDraft.fields));
   const [sources, setSources] = useState<SourceDraft[]>(() => initialFields.sources.map((source, key) => ({ ...source, key })));
   const [srcKind, setSrcKind] = useState<WritableSourceKind>(initialFields.srcKind);
@@ -157,8 +160,13 @@ export function NewThreadPage({
   const [replacing, setReplacing] = useState<number | null>(null);
   const hasLegacy = sources.some((s) => s.kind === 'nmem');
   useEffect(() => {
-    composerDrafts.set('new-thread', { text, refIds, fields: { sources, srcKind, srcUri, srcLabel } });
-  }, [text, refIds, sources, srcKind, srcUri, srcLabel]);
+    composerDrafts.set('new-thread', {
+      text,
+      refIds,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      fields: { sources, srcKind, srcUri, srcLabel },
+    });
+  }, [text, refIds, attachments, sources, srcKind, srcUri, srcLabel]);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
@@ -394,6 +402,7 @@ export function NewThreadPage({
       if (effectivePermMode) cfg.mode = effectivePermMode;
       if (permMode && isFullBypassMode(permMode)) req.explicitFullPermission = true;
       if (Object.keys(cfg).length > 0) req.config = cfg;
+      if (attachments.length > 0) req.attachments = attachments;
       if (refIds.length > 0) req.referencedTaskIds = refIds;
 
       setPrefs((prev) => updateComposerPrefs(prev, effectiveAdapter, { model, effort, mode: permMode }));
@@ -415,6 +424,7 @@ export function NewThreadPage({
           adapter: effectiveAdapter,
           config: Object.keys(cfg).length > 0 ? cfg : undefined,
           explicitFullPermission: req.explicitFullPermission,
+          attachments: attachments.length > 0 ? attachments : undefined,
           referencedTaskIds: refIds.length > 0 ? refIds : undefined,
         });
         return {
@@ -451,6 +461,7 @@ export function NewThreadPage({
       if (composerDrafts.clearSubmitted('new-thread', submitted)) {
         setText('');
         setRefIds([]);
+        setAttachments([]);
         setSources([]);
         setSrcKind('link');
         setSrcUri('');
@@ -475,8 +486,8 @@ export function NewThreadPage({
   });
 
   const canSend =
-    ready && !resting && !hasLegacy &&
-    !!text.trim() &&
+    ready && !resting && !hasLegacy && !uploadingMedia &&
+    (!!text.trim() || attachments.length > 0) &&
     !submit.isPending &&
     (m !== 'project' || !!pid) &&
     machineHasReadyAgent;
@@ -881,6 +892,9 @@ export function NewThreadPage({
               onModeChange={handleModeChange}
               refIds={refIds}
               onRefIdsChange={setRefIds}
+              attachments={attachments}
+              onAttachmentsChange={setAttachments}
+              onUploadingChange={setUploadingMedia}
               projects={boot.projects}
               machines={boot.machines}
               machineId={selectedMachine?.machineId}

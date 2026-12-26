@@ -51,6 +51,7 @@ func (s *stubAdapterDriver) Close(_ context.Context) error {
 func (s *stubAdapterDriver) SupportsResume() bool           { return true }
 func (s *stubAdapterDriver) SupportsLoad() bool             { return true }
 func (s *stubAdapterDriver) SupportsMetaSystemPrompt() bool { return s.metaSP }
+func (s *stubAdapterDriver) SupportsImagePrompt() bool      { return false }
 func (s *stubAdapterDriver) IsSessionLiveInMemory(sid acp.SessionId) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -132,6 +133,14 @@ func (s *stubAdapterDriver) Prompt(ctx context.Context, sid acp.SessionId, promp
 		return hook(ctx, sid, cwd, promptText)
 	}
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+
+func (s *stubAdapterDriver) PromptBlocks(ctx context.Context, sid acp.SessionId, blocks []acp.ContentBlock) (acp.PromptResponse, error) {
+	var text string
+	if len(blocks) > 0 && blocks[0].Text != nil {
+		text = blocks[0].Text.Text
+	}
+	return s.Prompt(ctx, sid, text)
 }
 
 func (s *stubAdapterDriver) Cancel(_ context.Context, _ acp.SessionId) error { return nil }

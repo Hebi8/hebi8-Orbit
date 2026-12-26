@@ -728,6 +728,13 @@ export interface FolderChangesSummary {
   concurrentNotice?: string;
 }
 
+export interface PromptAttachment {
+  sha256: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
 export interface ReferencedTaskMeta {
   taskId: string;
   title: string;
@@ -908,6 +915,7 @@ export interface AttemptView {
   busWakeReason?: string;
   busWakeTicketId?: string;
   promptText?: string;
+  attachments?: PromptAttachment[];
   refTasks?: ReferencedTaskMeta[];
   childResult?: ChildResultMeta | null;
   childResults?: ChildResultMeta[];
@@ -1374,6 +1382,7 @@ export interface CreateTaskRequest {
   partId?: string;
   locationId?: string;
   useWorktree?: boolean | null;
+  attachments?: PromptAttachment[];
   referencedTaskIds?: string[];
   requiredCapability?: string;
   requiredResources?: string[];
@@ -1462,6 +1471,7 @@ export interface FollowupTaskRequest {
   mode?: FollowupMode;
   deferToNextTurn?: boolean;
   machineId?: string;
+  attachments?: PromptAttachment[];
   referencedTaskIds?: string[];
   requiredCapability?: string;
   requiredResources?: string[];
@@ -2811,6 +2821,7 @@ export interface AttemptDispatchFrame {
   systemPromptAppend?: string;
   mcpProfile?: string;
   inputDelivery?: InputDeliveryRef | null;
+  attachments?: PromptAttachment[];
   prompt: string;
   fallbackFreshPrompt?: string;
   requiredResources?: string[];

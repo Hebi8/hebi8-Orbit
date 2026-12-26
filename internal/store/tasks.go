@@ -507,6 +507,17 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 				titleSource = "auto"
 			}
 			title = deriveAutoTaskTitle(p.Goal)
+			if strings.TrimSpace(p.Goal) == "" {
+				if atts := extractPromptAttachmentsFromMap(effectiveTriggerPayload); len(atts) > 0 {
+					title = deriveAutoAttachmentTitle(atts)
+				}
+			}
+		}
+
+		if effectiveCreateAttempt || insertPipelineEdgeState == "active" {
+			if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, effectiveTriggerPayload); err != nil {
+				return err
+			}
 		}
 
 		reqResJSON, err := json.Marshal(p.RequiredResources)

@@ -133,6 +133,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(DeliveryView{}),
 		reflect.TypeOf(FolderChangeItem{}),
 		reflect.TypeOf(FolderChangesSummary{}),
+		reflect.TypeOf(PromptAttachment{}),
 		reflect.TypeOf(ReferencedTaskMeta{}),
 		reflect.TypeOf(ChildResultMeta{}),
 		reflect.TypeOf(ParentTaskRef{}),

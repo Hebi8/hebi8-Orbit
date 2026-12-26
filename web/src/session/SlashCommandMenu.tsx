@@ -2,26 +2,33 @@ import { useEffect, useRef } from 'react';
 import type { AgentSlashCommand } from '../generated/protocol';
 
 export const ORBIT_SLASH_COMMANDS: AgentSlashCommand[] = [
+  { name: 'ref', description: '引用历史对话或项目线程上下文', inputHint: '[关键词]', source: 'orbit' },
   { name: 'rollover', description: '切换新底层会话并无损交接上下文', inputHint: '[交接重点]', source: 'orbit' },
 ];
 
 export function matchingSlashCommands(
   value: string,
   available: readonly AgentSlashCommand[],
-  options?: { hideRollover?: boolean },
+  options?: { hideRollover?: boolean; hideRef?: boolean },
 ): AgentSlashCommand[] {
   if (!value.startsWith('/') || /\s/.test(value.slice(1))) return [];
   const query = value.slice(1).toLowerCase();
   const hideRollover = Boolean(options?.hideRollover);
+  const hideRef = Boolean(options?.hideRef);
   const byName = new Map<string, AgentSlashCommand>();
-  const builtins = hideRollover
-    ? ORBIT_SLASH_COMMANDS.filter((cmd) => cmd.name.toLowerCase() !== 'rollover')
-    : ORBIT_SLASH_COMMANDS;
+  const builtins = ORBIT_SLASH_COMMANDS.filter((cmd) => {
+    const lower = cmd.name.toLowerCase();
+    if (hideRollover && lower === 'rollover') return false;
+    if (hideRef && lower === 'ref') return false;
+    return true;
+  });
   for (const command of [...builtins, ...available]) {
     const name = command.name.replace(/^\//, '').trim();
     if (!name) continue;
-    if (hideRollover && name.toLowerCase() === 'rollover') continue;
-    if (!byName.has(name.toLowerCase())) byName.set(name.toLowerCase(), { ...command, name });
+    const lower = name.toLowerCase();
+    if (hideRollover && lower === 'rollover') continue;
+    if (hideRef && lower === 'ref') continue;
+    if (!byName.has(lower)) byName.set(lower, { ...command, name });
   }
   return [...byName.values()]
     .filter((command) => command.name.toLowerCase().includes(query))

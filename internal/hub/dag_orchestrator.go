@@ -24,6 +24,7 @@ type pipelineRouteSnapshot struct {
 	Mode                   string                     `json:"mode,omitempty"`
 	ExplicitFullPermission bool                       `json:"explicitFullPermission,omitempty"`
 	SwarmIdleTimeoutMs     int64                      `json:"swarmIdleTimeoutMs,omitempty"`
+	Attachments            []protocol.PromptAttachment `json:"attachments,omitempty"`
 }
 
 type terminalAttemptEvent struct {
@@ -1065,6 +1066,9 @@ func (s *Server) startQueuedPipelineChild(ctx context.Context, edge store.Wakeup
 	}
 	if snap.SwarmIdleTimeoutMs > 0 {
 		triggerPayload["swarmIdleTimeoutMs"] = snap.SwarmIdleTimeoutMs
+	}
+	if len(snap.Attachments) > 0 {
+		triggerPayload["attachments"] = snap.Attachments
 	}
 
 	var anchorPtr *protocol.ProjectAnchorConfig

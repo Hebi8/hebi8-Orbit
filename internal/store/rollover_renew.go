@@ -271,6 +271,9 @@ func (s *Store) StartRolloverRenew(ctx context.Context, p StartRolloverRenewPara
 			`, now, p.TaskID); err != nil {
 				return err
 			}
+			if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
+				return err
+			}
 			payloadBytes, err := json.Marshal(userPayload)
 			if err != nil {
 				return err

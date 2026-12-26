@@ -1,4 +1,4 @@
-import type { BoardMessage, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MarkTasksSeenRequest, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
+import type { BoardMessage, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -97,7 +97,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     tl.task.updatedAt = now;
   }
 
-  function send(id: string, body: string, machineId?: string) {
+  function send(id: string, body: string, machineId?: string, attachments?: PromptAttachment[]) {
     const tl = timelines.get(id)!;
     if (id === mainId && checkpoint) locked = true;
     if (id === pa.task.taskId) {
@@ -106,7 +106,15 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     } else {
       inbox.observe(id, '已记录在当前预览会话中。');
     }
-    const attempt = turn(tl, body, '已记录在当前预览会话中。可以继续查看上面的交付和批注。', machineId ? { machineId } : {});
+    const attempt = turn(
+      tl,
+      body,
+      '已记录在当前预览会话中。可以继续查看上面的交付和批注。',
+      {
+        ...(machineId ? { machineId } : {}),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      },
+    );
     finish(tl);
     return structuredClone({ task: tl.task, attempt, dispatched: true });
   }
@@ -276,13 +284,14 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     async createTask(projectId, req) {
       const taskId = `draft-${++nextId}`;
       const sources = (req.sources ?? []).map((s) => taskSource(taskId, projectId, s));
-      const tl = addTask(taskId, projectId, req.title || req.goal.slice(0, 32), req.goal, 'done');
+      const fallbackTitle = req.goal.trim().slice(0, 32) || req.attachments?.[0]?.name || 'Untitled Task';
+      const tl = addTask(taskId, projectId, req.title || fallbackTitle, req.goal, 'done');
       tl.task.preferredAdapter = req.adapter ?? 'agy';
       tl.runtimeConfig = req.config;
       tl.sources = sources;
-      return { ...send(taskId, req.goal, req.machineId), sources: structuredClone(sources), created: true };
+      return { ...send(taskId, req.goal, req.machineId, req.attachments), sources: structuredClone(sources), created: true };
     },
-    async followup(id, req) { return { ...send(id, req.message, req.machineId), mode: req.mode ?? 'queue' }; },
+    async followup(id, req) { return { ...send(id, req.message, req.machineId, req.attachments), mode: req.mode ?? 'queue' }; },
     async retryTask(id) { return send(id, timelines.get(id)!.task.goal); },
     async cancelTask(taskId) {
       const tl = timelines.get(taskId)!;
@@ -332,8 +341,13 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         taskId: tl.task.taskId, taskTitle: tl.task.title, updatedAt: a.createdAt,
       }))).sort((a, b) => b.updatedAt - a.updatedAt);
     },
+    async uploadBlob(sha, blob) {
+      const digest = sha.toLowerCase();
+      mediaByHash.set(digest, blob);
+      return { sha256: digest, size: blob.size };
+    },
     async fetchBlob(sha) {
-      const blob = mediaByHash.get(sha);
+      const blob = mediaByHash.get(sha.toLowerCase()) ?? mediaByHash.get(sha);
       if (!blob) throw new Error('预览文件不存在');
       return blob;
     },

@@ -240,6 +240,7 @@ type AttemptDispatchFrame struct {
 	SystemPromptAppend      string              `json:"systemPromptAppend,omitempty"`
 	MCPProfile              string              `json:"mcpProfile,omitempty"`
 	InputDelivery           *InputDeliveryRef   `json:"inputDelivery,omitempty"`
+	Attachments             []PromptAttachment  `json:"attachments,omitempty"`
 	Prompt                  string              `json:"prompt"`
 	FallbackFreshPrompt     string              `json:"fallbackFreshPrompt,omitempty"`
 	RequiredResources       []string            `json:"requiredResources,omitempty"`

@@ -266,8 +266,8 @@ func TestAudioTranscribeNativeFallbackExternalForwardAndLimit(t *testing.T) {
 		if err := r.ParseMultipartForm(4 << 20); err != nil {
 			t.Errorf("parse upstream multipart: %v", err)
 		}
-		if r.FormValue("model") != "whisper-v3" || r.FormValue("language") != "en" {
-			t.Errorf("unexpected multipart fields model=%q lang=%q", r.FormValue("model"), r.FormValue("language"))
+		if r.FormValue("model") != "whisper-v3" || r.FormValue("language") != "en" || r.FormValue("response_format") != "json" {
+			t.Errorf("unexpected multipart fields model=%q lang=%q response_format=%q", r.FormValue("model"), r.FormValue("language"), r.FormValue("response_format"))
 		}
 		rw.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(rw, `{"text":"external asr ok"}`)

@@ -352,6 +352,10 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		if err != nil {
 			return fmt.Errorf("cascade pipeline on archive: %w", err)
 		}
+		edgeFilterArgs := append(append([]any(nil), idArgs...), idArgs...)
+		if err := decrementActivePipelineEdgeRefsTx(ctx, tx, fmt.Sprintf(`from_task_id IN (%s) OR to_task_id IN (%s)`, ph, ph), edgeFilterArgs...); err != nil {
+			return fmt.Errorf("decrement pipeline attachment refs on archive: %w", err)
+		}
 		edgeArgs := make([]any, 0, len(allIDs)*2+1)
 		edgeArgs = append(edgeArgs, now)
 		edgeArgs = append(edgeArgs, idArgs...)
@@ -635,6 +639,54 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		}
 		dlvRows.Close()
 
+		// Symmetrically decrement delivery_blobs.ref_count for prompt attachments on deleted non-retry attempts
+		// and still-queued pending inputs (once per distinct sha256 per turn/input).
+		attRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT trigger_payload_json FROM attempts
+			WHERE task_id IN (%s) AND trigger_kind != 'retry'
+		`, ph), idArgs...)
+		if err != nil {
+			return fmt.Errorf("query attempt attachments for delete: %w", err)
+		}
+		for attRows.Next() {
+			var tpJSON string
+			if err := attRows.Scan(&tpJSON); err != nil {
+				attRows.Close()
+				return err
+			}
+			for _, sha := range distinctAttachmentSHAs(extractPromptAttachments(tpJSON)) {
+				blobDecCounts[sha]++
+			}
+		}
+		if err := attRows.Err(); err != nil {
+			attRows.Close()
+			return err
+		}
+		attRows.Close()
+
+		piRows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT payload_json FROM task_pending_inputs
+			WHERE task_id IN (%s) AND state = 'queued'
+		`, ph), idArgs...)
+		if err != nil {
+			return fmt.Errorf("query pending input attachments for delete: %w", err)
+		}
+		for piRows.Next() {
+			var pJSON string
+			if err := piRows.Scan(&pJSON); err != nil {
+				piRows.Close()
+				return err
+			}
+			for _, sha := range distinctAttachmentSHAs(extractPromptAttachments(pJSON)) {
+				blobDecCounts[sha]++
+			}
+		}
+		if err := piRows.Err(); err != nil {
+			piRows.Close()
+			return err
+		}
+		piRows.Close()
+
 		for sha, dec := range blobDecCounts {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE delivery_blobs SET ref_count = MAX(0, ref_count - ?) WHERE sha256 = ?
@@ -791,6 +843,9 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_rollover_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
 			return fmt.Errorf("delete task_rollover_state: %w", err)
+		}
+		if err := decrementActivePipelineEdgeRefsTx(ctx, tx, fmt.Sprintf(`from_task_id IN (%s) OR to_task_id IN (%s)`, ph, ph), append(append([]any(nil), idArgs...), idArgs...)...); err != nil {
+			return fmt.Errorf("decrement pipeline attachment refs on delete: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM wakeup_edges WHERE from_task_id IN (%s) OR to_task_id IN (%s)`, ph, ph), append(append([]any(nil), idArgs...), idArgs...)...); err != nil {
 			return fmt.Errorf("delete wakeup_edges: %w", err)

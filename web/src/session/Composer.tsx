@@ -14,6 +14,7 @@ import type {
   MachineView,
   PendingInput,
   ProjectView,
+  PromptAttachment,
   QuotaWindow,
   RefreshMachineQuotasRequest,
   SessionAdapter,
@@ -22,7 +23,7 @@ import type {
   TaskTokenUsageSummary,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
-import { useMachines } from '../hooks/queries';
+import { useAllTasks, useMachines } from '../hooks/queries';
 import { STAGE2_LABELS, shouldArmStoppingForAttempt } from '../lib/commandReceipts';
 import { composerDrafts } from '../lib/drafts';
 import {
@@ -33,6 +34,7 @@ import {
   SendUpIcon,
   SwarmIcon,
 } from '../components/Icons';
+import { MediaAttachButton, MediaDraftChips } from '../components/MediaAttachments';
 import { TaskRefButton, TaskRefChips } from '../components/TaskRefPicker';
 import {
   ADAPTER_LABELS,
@@ -54,9 +56,24 @@ import { api, errMsg } from '../lib/api';
 import { loadComposerPrefs, pickRememberedRuntime, updateComposerPrefs } from '../lib/composerPrefs';
 import { PA_PROJECT_ID, formatTokenCount, formatTokenUsage, isTaskBusy } from '../lib/format';
 import { useImeGuard } from '../lib/ime';
+import {
+  detectInlineRefTrigger,
+  memberMentionToken,
+  parseBoardMention,
+  replaceInlineMemberMention,
+  stripInlineRefToken,
+} from '../lib/inlineRefTrigger';
+import {
+  MAX_PROMPT_ATTACHMENTS,
+  defaultClipboardFileName,
+  extractTransferFiles,
+  mergePromptAttachments,
+  uploadPromptFiles,
+} from '../lib/mediaUpload';
 import { useAnchoredPopover } from '../lib/popover';
 import { formatQuotaResetTime, resolveAgentQuota } from '../lib/quota';
 import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
+import { buildInlineRefOptions, InlineRefMenu, type InlineRefOption } from './InlineRefMenu';
 import { matchingSlashCommands, SlashCommandMenu } from './SlashCommandMenu';
 import {
   RunningActionControls,
@@ -125,6 +142,9 @@ export interface StandaloneComposerProps {
   onModeChange: (mode: string) => void;
   refIds: string[];
   onRefIdsChange: (ids: string[]) => void;
+  attachments?: PromptAttachment[];
+  onAttachmentsChange?: (attachments: PromptAttachment[]) => void;
+  onUploadingChange?: (uploading: boolean) => void;
   projects?: readonly ProjectView[];
   machines?: readonly MachineView[];
   machineId?: string;
@@ -140,13 +160,6 @@ export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
 
 const RING_RADIUS = 5.2;
 const RING_CIRC = 2 * Math.PI * RING_RADIUS;
-
-function parseMention(text: string, members: BoardMemberCursor[]): { target: string; body: string } | null {
-  const m = /^@([\w.-]+)\s+([\s\S]+)$/.exec(text.trim());
-  if (!m) return null;
-  if (!members.some((x) => x.memberName === m[1])) return null;
-  return { target: m[1], body: m[2].trim() };
-}
 
 function PermissionGlyph({ kind, size = 13.5 }: { kind: PermissionIconKind; size?: number }) {
   switch (kind) {
@@ -617,9 +630,15 @@ interface ComposerViewProps {
   onCompositionStart?: () => void;
   onCompositionEnd?: () => void;
   workerLabel?: string;
+  members?: readonly BoardMemberCursor[];
   hideRef?: boolean;
+  hideMedia?: boolean;
   refIds: string[];
   onRefIdsChange: (ids: string[]) => void;
+  attachments?: readonly PromptAttachment[];
+  uploadingNames?: readonly string[];
+  onUploadFiles?: (files: File[]) => void;
+  onRemoveAttachment?: (sha256: string) => void;
   projects?: readonly ProjectView[];
   machines?: readonly MachineView[];
   machineId?: string;
@@ -679,9 +698,15 @@ function ComposerView({
   onCompositionStart,
   onCompositionEnd,
   workerLabel,
+  members = [],
   hideRef = false,
+  hideMedia = false,
   refIds,
   onRefIdsChange,
+  attachments = [],
+  uploadingNames = [],
+  onUploadFiles,
+  onRemoveAttachment,
   projects,
   machines,
   machineId,
@@ -719,6 +744,12 @@ function ComposerView({
   const [refreshingMobileQuota, setRefreshingMobileQuota] = useState(false);
   const [slashSelected, setSlashSelected] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
+  const [caret, setCaret] = useState<number>(value.length);
+  const [refSelected, setRefSelected] = useState(0);
+  const [refDismissedKey, setRefDismissedKey] = useState<string | null>(null);
+  const [debouncedRefQuery, setDebouncedRefQuery] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const slashEnabled = !workerLabel;
   const catalog = useMachines(
     !commands && !activeProbe?.commands?.length && (standalone || (slashEnabled && value.startsWith('/'))),
@@ -727,10 +758,65 @@ function ComposerView({
     ? activeProbe.commands
     : findAgentProbe(catalog.data, machineId, effectiveAdapter)?.commands;
   const slashMatches = slashEnabled
-    ? matchingSlashCommands(value, commands ?? probeCommands ?? [], { hideRollover: hideRolloverCommand })
+    ? matchingSlashCommands(value, commands ?? probeCommands ?? [], {
+        hideRollover: hideRolloverCommand,
+        hideRef: hideRef || Boolean(workerLabel),
+      })
     : [];
   const showSlash = slashEnabled && slashDismissed !== value && slashMatches.length > 0;
   const clampedSlashSelected = slashMatches.length > 0 ? Math.min(slashSelected, slashMatches.length - 1) : 0;
+
+  const effectiveCaret = Math.min(caret, value.length);
+  const rawInlineRefTrigger =
+    !workerLabel && !showSlash
+      ? detectInlineRefTrigger(value, effectiveCaret)
+      : null;
+  const inlineRefTrigger =
+    rawInlineRefTrigger && (!hideRef || (rawInlineRefTrigger.kind === 'at' && members.length > 0))
+      ? rawInlineRefTrigger
+      : null;
+  const inlineRefTriggerKey = inlineRefTrigger
+    ? `${inlineRefTrigger.kind}:${inlineRefTrigger.start}:${inlineRefTrigger.end}:${inlineRefTrigger.query}`
+    : null;
+  const showInlineRef = Boolean(inlineRefTrigger && inlineRefTriggerKey !== refDismissedKey);
+
+  useEffect(() => {
+    if (!showInlineRef || !inlineRefTrigger) {
+      setDebouncedRefQuery('');
+      return;
+    }
+    const q = inlineRefTrigger.query.trim();
+    if (!q) {
+      setDebouncedRefQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedRefQuery(q), 140);
+    return () => window.clearTimeout(timer);
+  }, [showInlineRef, inlineRefTrigger?.query]);
+
+  const refTasksQ = useAllTasks({
+    limit: 80,
+    q: debouncedRefQuery || undefined,
+    enabled: showInlineRef && !hideRef,
+  });
+
+  const inlineRefOptions = useMemo(() => {
+    if (!showInlineRef || !inlineRefTrigger) return [];
+    return buildInlineRefOptions({
+      triggerKind: inlineRefTrigger.kind,
+      query: inlineRefTrigger.query,
+      members,
+      tasks: refTasksQ.data,
+      selectedIds: refIds,
+      currentTaskId,
+      projects,
+      hideTasks: hideRef,
+    });
+  }, [showInlineRef, inlineRefTrigger, members, refTasksQ.data, refIds, currentTaskId, projects, hideRef]);
+
+  const clampedRefSelected =
+    inlineRefOptions.length > 0 ? Math.min(refSelected, inlineRefOptions.length - 1) : 0;
+
   const mobileQuota = useMemo(
     () => resolveAgentQuota({ machines, machineId, adapter: effectiveAdapter, model: effectiveModel || activeProbe?.defaultModel || '' }),
     [machines, machineId, effectiveAdapter, effectiveModel, activeProbe?.defaultModel],
@@ -740,6 +826,14 @@ function ComposerView({
       slashMatches.length === 0 ? 0 : Math.min(current, slashMatches.length - 1),
     );
   }, [slashMatches.length]);
+  useEffect(() => {
+    setRefSelected((current) =>
+      inlineRefOptions.length === 0 ? 0 : Math.min(current, inlineRefOptions.length - 1),
+    );
+  }, [inlineRefOptions.length]);
+  useEffect(() => {
+    setCaret((prev) => Math.min(prev, value.length));
+  }, [value.length]);
   useEffect(() => {
     if (resting && mobileSheetOpen) {
       setMobileSheetOpen(false);
@@ -764,11 +858,72 @@ function ComposerView({
       </div>
     );
   }
+  const focusAtCaret = (nextCaret: number) => {
+    setCaret(nextCaret);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      try {
+        el.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // ignore selection errors on detached inputs
+      }
+      el.focus();
+      try {
+        el.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // ignore selection errors on detached inputs
+      }
+      setCaret(nextCaret);
+    });
+  };
   const selectSlash = (command: AgentSlashCommand) => {
-    onChange(`/${command.name} `);
-    setSlashDismissed(`/${command.name} `);
+    const next = `/${command.name} `;
+    onChange(next);
+    setSlashDismissed(next);
     setSlashSelected(0);
-    textareaRef.current?.focus();
+    setRefDismissedKey(null);
+    setRefSelected(0);
+    focusAtCaret(next.length);
+  };
+  const selectInlineRefOption = (option: InlineRefOption) => {
+    if (!inlineRefTrigger) return;
+    if (option.kind === 'member') {
+      const insertToken = memberMentionToken(option.member, members);
+      const { text: nextText, caret: nextCaret } = replaceInlineMemberMention(
+        value,
+        inlineRefTrigger.start,
+        inlineRefTrigger.end,
+        insertToken,
+      );
+      onChange(nextText);
+      setRefSelected(0);
+      setRefDismissedKey(null);
+      focusAtCaret(nextCaret);
+      return;
+    }
+    if (option.disabled) {
+      toast('最多同时引用 6 个对话', 'err');
+      return;
+    }
+    if (option.checked) {
+      onRefIdsChange(refIds.filter((id) => id !== option.task.taskId));
+    } else if (refIds.length < 6) {
+      onRefIdsChange([...refIds, option.task.taskId]);
+    }
+    const { text: nextText, caret: nextCaret } = stripInlineRefToken(
+      value,
+      inlineRefTrigger.start,
+      inlineRefTrigger.end,
+    );
+    onChange(nextText);
+    setRefSelected(0);
+    setRefDismissedKey(null);
+    focusAtCaret(nextCaret);
+  };
+  const syncCaretFromTarget = (el: HTMLTextAreaElement) => {
+    const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+    setCaret(pos);
   };
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (isImeKeyEvent(e)) return;
@@ -788,7 +943,74 @@ function ComposerView({
         return;
       }
     }
+    if (showInlineRef) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setRefDismissedKey(inlineRefTriggerKey);
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (inlineRefOptions.length > 0) {
+          e.preventDefault();
+          setRefSelected((current) => {
+            const base = Math.min(current, inlineRefOptions.length - 1);
+            return (base + (e.key === 'ArrowDown' ? 1 : -1) + inlineRefOptions.length) % inlineRefOptions.length;
+          });
+        }
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey)) {
+        e.preventDefault();
+        if (inlineRefOptions.length > 0) {
+          selectInlineRefOption(inlineRefOptions[clampedRefSelected]);
+        }
+        return;
+      }
+    }
     onKeyDown(e);
+  };
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (hideMedia || !onUploadFiles || controlsDisabled) return;
+    const files = extractTransferFiles(e.clipboardData);
+    if (files.length === 0) return;
+    const plain = e.clipboardData?.getData('text/plain') ?? '';
+    const trimmedPlain = plain.trim();
+    const plainIsJustFilename = !trimmedPlain || files.some((f) => f.name && f.name === trimmedPlain);
+    if (plainIsJustFilename) {
+      e.preventDefault();
+    }
+    onUploadFiles(files);
+  };
+  const canDropFiles = !hideMedia && !controlsDisabled && Boolean(onUploadFiles);
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles || dragDepthRef.current <= 0) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!canDropFiles) return;
+    const files = extractTransferFiles(e.dataTransfer);
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (files.length === 0) return;
+    e.preventDefault();
+    onUploadFiles?.(files);
   };
   const agentDisplay = effectiveAdapter ? ADAPTER_LABELS[effectiveAdapter] ?? effectiveAdapter : '无可用 Agent';
   const modelDisplay = effectiveModel || activeProbe?.defaultModel || '默认模型';
@@ -804,7 +1026,7 @@ function ComposerView({
     ? Math.min(100, Math.max(0, Math.round((contextUsage.used / contextUsage.size) * 100)))
     : null;
   const ctxIsWarn = indicatorMode !== 'quota' && ctxPct !== null && ctxPct >= 80;
-  const hasMobileBadge = permIconKind === 'yolo' || refIds.length > 0 || ctxIsWarn;
+  const hasMobileBadge = permIconKind === 'yolo' || refIds.length > 0 || attachments.length > 0 || ctxIsWarn;
 
   const refreshMobileQuota = async () => {
     if (!mobileQuota.machineId || !mobileQuota.machineOnline || !mobileQuota.canRefresh || refreshingMobileQuota) return;
@@ -856,12 +1078,35 @@ function ComposerView({
   };
 
   const box = (
-    <div className={`composer ${standalone ? 'is-standalone' : ''} ${editing ? 'editing' : ''} ${inDrawer ? 'in-drawer' : ''} ${compact ? 'is-compact' : ''}`}>
+    <div
+      className={`composer ${standalone ? 'is-standalone' : ''} ${editing ? 'editing' : ''} ${inDrawer ? 'in-drawer' : ''} ${compact ? 'is-compact' : ''} ${dragOver ? 'is-drag-over' : ''}`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       {banners}
       {attachRow}
+      {!hideMedia && (attachments.length > 0 || uploadingNames.length > 0) && onRemoveAttachment && (
+        <MediaDraftChips
+          attachments={attachments}
+          uploadingNames={uploadingNames}
+          onRemove={onRemoveAttachment}
+        />
+      )}
       {chipsRow}
 
       {showSlash && <SlashCommandMenu commands={slashMatches} selected={clampedSlashSelected} adapter={effectiveAdapter} onSelect={selectSlash} />}
+      {showInlineRef && inlineRefTrigger && (
+        <InlineRefMenu
+          options={inlineRefOptions}
+          selected={clampedRefSelected}
+          selectedCount={refIds.length}
+          loading={refTasksQ.isLoading}
+          query={inlineRefTrigger.query}
+          onSelect={selectInlineRefOption}
+        />
+      )}
 
       {workerLabel ? (
         <span className="composer-mobile-worker only-mobile">@{workerLabel}</span>
@@ -893,27 +1138,38 @@ function ComposerView({
         rows={1}
         autoFocus={autoFocus}
         placeholder={placeholder}
-        onChange={(e) => { setSlashSelected(0); setSlashDismissed(null); onChange(e.target.value); }}
+        onChange={(e) => {
+          setSlashSelected(0);
+          setSlashDismissed(null);
+          setRefSelected(0);
+          setRefDismissedKey(null);
+          syncCaretFromTarget(e.target);
+          onChange(e.target.value);
+        }}
+        onClick={(e) => syncCaretFromTarget(e.currentTarget)}
+        onSelect={(e) => syncCaretFromTarget(e.currentTarget)}
+        onPaste={handlePaste}
         onInput={onInput}
         onCompositionStart={onCompositionStart}
         onCompositionEnd={onCompositionEnd}
         onKeyDown={handleKeyDown}
-        onKeyUp={onKeyUp}
+        onKeyUp={(e) => {
+          syncCaretFromTarget(e.currentTarget);
+          onKeyUp?.();
+        }}
         aria-label="输入"
       />
 
       <div className="composer-meta-bar">
         {!workerLabel ? (
           <div className="runtime-controls" aria-label="会话运行配置">
-            {!hideRef && (
+            {!hideMedia && onUploadFiles && (
               <>
-                <TaskRefButton
-                  selectedIds={refIds}
-                  onChange={onRefIdsChange}
-                  projects={projects}
-                  currentTaskId={currentTaskId}
-                  prominent={refProminent}
+                <MediaAttachButton
+                  count={attachments.length}
+                  uploading={uploadingNames.length > 0}
                   disabled={controlsDisabled}
+                  onSelectFiles={onUploadFiles}
                 />
                 <span className="rt-sep">·</span>
               </>
@@ -1058,6 +1314,24 @@ function ComposerView({
               </div>
 
               <div className="mobile-sheet-body">
+                {!hideMedia && onUploadFiles && (
+                  <div className="mobile-sheet-sec">
+                    <div className="mobile-sheet-row">
+                      <span className="mobile-sheet-lbl">媒体与文件</span>
+                      <MediaAttachButton
+                        count={attachments.length}
+                        uploading={uploadingNames.length > 0}
+                        disabled={controlsDisabled}
+                        prominent
+                        onSelectFiles={(files) => {
+                          onUploadFiles(files);
+                          setMobileSheetOpen(false);
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 {!hideRef && (
                   <div className="mobile-sheet-sec">
                     <div className="mobile-sheet-row">
@@ -1067,7 +1341,7 @@ function ComposerView({
                         onChange={onRefIdsChange}
                         projects={projects}
                         currentTaskId={currentTaskId}
-                        prominent
+                        prominent={refProminent || true}
                         placement="down"
                         disabled={controlsDisabled}
                       />
@@ -1237,16 +1511,90 @@ function ComposerView({
   );
 }
 
+function usePromptAttachmentUploader({
+  enabled = true,
+  getAttachments,
+  setAttachments,
+  onUploadingChange,
+}: {
+  enabled?: boolean;
+  getAttachments: () => PromptAttachment[];
+  setAttachments: (next: PromptAttachment[]) => void;
+  onUploadingChange?: (uploading: boolean) => void;
+}) {
+  const [uploadingNames, setUploadingNames] = useState<string[]>([]);
+  const callbacksRef = useRef({ enabled, getAttachments, setAttachments, onUploadingChange });
+  callbacksRef.current = { enabled, getAttachments, setAttachments, onUploadingChange };
+
+  const handleUploadFiles = useCallback((files: File[]) => {
+    if (!callbacksRef.current.enabled || files.length === 0) return;
+    const names = files.map(defaultClipboardFileName);
+    setUploadingNames((prev) => {
+      const next = [...prev, ...names];
+      callbacksRef.current.onUploadingChange?.(next.length > 0);
+      return next;
+    });
+    void uploadPromptFiles(files, callbacksRef.current.getAttachments())
+      .then(({ added, errors }) => {
+        if (added.length > 0) {
+          const { merged, overflowed } = mergePromptAttachments(
+            callbacksRef.current.getAttachments(),
+            added,
+            MAX_PROMPT_ATTACHMENTS,
+          );
+          callbacksRef.current.setAttachments(merged);
+          if (overflowed > 0) {
+            toast(`单条消息最多附加 ${MAX_PROMPT_ATTACHMENTS} 个文件，已忽略超出部分`, 'err');
+          }
+        }
+        for (const msg of errors) toast(msg, 'err');
+      })
+      .finally(() => {
+        setUploadingNames((prev) => {
+          const next = [...prev];
+          for (const n of names) {
+            const idx = next.indexOf(n);
+            if (idx >= 0) next.splice(idx, 1);
+          }
+          callbacksRef.current.onUploadingChange?.(next.length > 0);
+          return next;
+        });
+      });
+  }, []);
+
+  const handleRemoveAttachment = useCallback((sha256: string) => {
+    if (!callbacksRef.current.enabled) return;
+    const cur = callbacksRef.current.getAttachments();
+    callbacksRef.current.setAttachments(cur.filter((a) => a.sha256 !== sha256));
+  }, []);
+
+  return { uploadingNames, handleUploadFiles, handleRemoveAttachment };
+}
+
 function StandaloneComposer(props: StandaloneComposerProps) {
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const taRef = props.textareaRef ?? internalRef;
   const ime = useImeGuard();
+  const attachments = props.attachments ?? [];
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const onAttachmentsChange = props.onAttachmentsChange;
+  const { uploadingNames, handleUploadFiles, handleRemoveAttachment } = usePromptAttachmentUploader({
+    enabled: Boolean(onAttachmentsChange),
+    getAttachments: () => attachmentsRef.current,
+    setAttachments: (next) => {
+      attachmentsRef.current = next;
+      onAttachmentsChange?.(next);
+    },
+    onUploadingChange: props.onUploadingChange,
+  });
 
+  const canSend = props.canSend && uploadingNames.length === 0;
   const actionSlot = (
     <button
       type="button"
-      className={`send-icon-btn ${props.canSend ? 'is-ready' : 'is-idle'}`}
-      disabled={!props.canSend}
+      className={`send-icon-btn ${canSend ? 'is-ready' : 'is-idle'}`}
+      disabled={!canSend}
       title="发送 (Enter)"
       aria-label="发送"
       onClick={props.onSubmit}
@@ -1286,11 +1634,16 @@ function StandaloneComposer(props: StandaloneComposerProps) {
         if (ime.isImeEnter(e)) return;
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
-          if (props.canSend) props.onSubmit();
+          if (canSend) props.onSubmit();
         }
       }}
       refIds={props.refIds}
       onRefIdsChange={props.onRefIdsChange}
+      attachments={attachments}
+      uploadingNames={uploadingNames}
+      onUploadFiles={onAttachmentsChange ? handleUploadFiles : undefined}
+      onRemoveAttachment={onAttachmentsChange ? handleRemoveAttachment : undefined}
+      hideMedia={!onAttachmentsChange}
       projects={props.projects}
       machines={props.machines}
       machineId={props.machineId}
@@ -1349,40 +1702,51 @@ function SessionComposer({
   const resting = useResting();
   const remember = useWorkbenchStore((s) => s.rememberPrompt);
   const clearDeselected = useWorkbenchStore((s) => s.clearDeselectedAnnotations);
+  const draftKey = worker ? `${task.taskId}:w:${worker}` : task.taskId;
   // A failed send can restore the draft after this task was closed and reopened.
   const draft = useSyncExternalStore(
-    useCallback((notify) => composerDrafts.subscribe(task.taskId, notify), [task.taskId]),
-    () => composerDrafts.get(task.taskId),
+    useCallback((notify) => composerDrafts.subscribe(draftKey, notify), [draftKey]),
+    () => composerDrafts.get(draftKey),
   );
   const [editText, setEditText] = useState('');
   const text = editing ? editText : draft.text;
   const refIds = draft.refIds;
+  const mediaAttachments = useMemo(() => draft.attachments ?? [], [draft.attachments]);
   const [adapterOverride, setAdapterOverride] = useState<string>('');
   const [modelOverride, setModelOverride] = useState<string>('');
   const [effortOverride, setEffortOverride] = useState<string>('');
   const [modeOverride, setModeOverride] = useState<string>('');
   const [runningSendMode, setRunningSendMode] = useState<RunningSendMode>('inject');
   const saveText = (value: string) => {
-    composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), text: value });
+    composerDrafts.set(draftKey, { ...composerDrafts.get(draftKey), text: value });
   };
   const setRefIds = (value: string[]) => {
-    composerDrafts.set(task.taskId, { ...composerDrafts.get(task.taskId), refIds: value });
+    composerDrafts.set(draftKey, { ...composerDrafts.get(draftKey), refIds: value });
   };
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const activeTaskIdRef = useRef(task.taskId);
   activeTaskIdRef.current = task.taskId;
+  const activeDraftKeyRef = useRef(draftKey);
+  activeDraftKeyRef.current = draftKey;
   const editingRef = useRef(Boolean(editing));
   editingRef.current = Boolean(editing);
+  const { uploadingNames, handleUploadFiles, handleRemoveAttachment } = usePromptAttachmentUploader({
+    getAttachments: () => composerDrafts.get(activeDraftKeyRef.current).attachments ?? [],
+    setAttachments: (next) => {
+      const k = activeDraftKeyRef.current;
+      composerDrafts.set(k, { ...composerDrafts.get(k), attachments: next });
+    },
+  });
 
   useEffect(() => {
     const flushDomDraft = () => {
       if (editingRef.current) return;
       const domVal = taRef.current?.value;
       if (!domVal) return;
-      const taskId = activeTaskIdRef.current;
-      const stored = composerDrafts.get(taskId);
+      const key = activeDraftKeyRef.current;
+      const stored = composerDrafts.get(key);
       if (domVal !== stored.text) {
-        composerDrafts.set(taskId, { ...stored, text: domVal });
+        composerDrafts.set(key, { ...stored, text: domVal });
       }
     };
     window.addEventListener('pagehide', flushDomDraft);
@@ -1485,7 +1849,7 @@ function SessionComposer({
   }, [task.taskId, needsVerifyAttemptId]);
 
   function appendDraft(prompt: string) {
-    const current = composerDrafts.get(task.taskId).text;
+    const current = composerDrafts.get(draftKey).text;
     if (current !== prompt && !current.endsWith('\n' + prompt)) {
       saveText(current + (current && !current.endsWith('\n') ? '\n' : '') + prompt);
     }
@@ -1596,6 +1960,7 @@ function SessionComposer({
       mode: FollowupMode;
       deferToNextTurn?: boolean;
       runtime: ReturnType<typeof buildRuntimePayload>;
+      attachments?: PromptAttachment[];
       referencedTaskIds?: string[];
       verifiedSite?: boolean;
       verifiedAttemptId?: string;
@@ -1605,6 +1970,7 @@ function SessionComposer({
         mode: v.mode,
         deferToNextTurn: v.deferToNextTurn,
         ...v.runtime,
+        attachments: v.attachments && v.attachments.length > 0 ? v.attachments : undefined,
         referencedTaskIds: v.referencedTaskIds && v.referencedTaskIds.length > 0 ? v.referencedTaskIds : undefined,
         verifiedSite: v.verifiedSite,
         verifiedAttemptId: v.verifiedAttemptId,
@@ -1622,9 +1988,13 @@ function SessionComposer({
       void qc.cancelQueries({ queryKey: key, exact: true });
       qc.setQueryData<TaskTimelineResponse>(key, (tl) => {
         if (!tl) return;
+        const payload: Record<string, unknown> = { mode: v.mode };
+        if (v.attachments && v.attachments.length > 0) {
+          payload.attachments = v.attachments;
+        }
         const input: PendingInput = {
           inputId, taskId: v.submittedTaskId, projectId: v.submittedProjectId, kind: 'followup',
-          source: 'human', body: v.message, payload: { mode: v.mode }, state: 'queued',
+          source: 'human', body: v.message, payload, state: 'queued',
           position: (tl.pendingInputs.at(-1)?.position ?? 0) + 1, createdAt: now, updatedAt: now,
         };
         return { ...tl, pendingInputs: [...tl.pendingInputs, input] };
@@ -1670,7 +2040,7 @@ function SessionComposer({
           ...tl, pendingInputs: tl.pendingInputs.filter((input) => input.inputId !== optimistic.inputId),
         }));
         const draft = composerDrafts.get(v.submittedTaskId);
-        if (!draft.text && !draft.refIds.length) {
+        if (!draft.text && !draft.refIds.length && !(draft.attachments?.length)) {
           composerDrafts.set(v.submittedTaskId, optimistic.submitted);
         }
       }
@@ -1709,12 +2079,19 @@ function SessionComposer({
   });
 
   const boardPost = useMutation({
-    mutationFn: (v: { submittedTaskId: string; target: string; body: string }) =>
+    mutationFn: (v: { submittedTaskId: string; submittedDraftKey: string; isWorkerSubView: boolean; target: string; body: string }) =>
       api.postBoardMessage(v.submittedTaskId, { authorName: 'human', targetMention: v.target, body: v.body }),
-    onMutate: (v) => composerDrafts.get(v.submittedTaskId),
+    onMutate: (v) => composerDrafts.get(v.submittedDraftKey),
     onSuccess: (msg, v, submitted) => {
       toast(msg.targetMention ? STAGE2_LABELS.boardMentionQueued : '留言已入账');
-      composerDrafts.clearSubmitted(v.submittedTaskId, submitted);
+      if (v.isWorkerSubView) {
+        composerDrafts.clearSubmitted(v.submittedDraftKey, submitted);
+      } else {
+        const cur = composerDrafts.get(v.submittedDraftKey);
+        if (submitted && cur.text === submitted.text) {
+          composerDrafts.set(v.submittedDraftKey, { ...cur, text: '' });
+        }
+      }
       void qc.invalidateQueries({ queryKey: ['task-board', v.submittedTaskId] });
     },
     onError: (e) => toast(errMsg(e), 'err'),
@@ -1757,15 +2134,17 @@ function SessionComposer({
   });
 
   const pending = followup.isPending || dispatchAnns.isPending || boardPost.isPending || saveEdit.isPending;
+  const uploading = uploadingNames.length > 0;
   const needsVerifyGate = !editing && !worker && !busy && !!needsVerifyAttemptId;
-  const hasAttachments = !editing && !worker && openAnnotations.length > 0;
-  const hasPayload = !!text.trim() || hasAttachments;
-  const canInjectInTurn = !hasAttachments && !refIds.length &&
+  const hasAnnotations = !editing && !worker && openAnnotations.length > 0;
+  const hasMediaAttachments = !editing && !worker && mediaAttachments.length > 0;
+  const hasPayload = !uploading && (!!text.trim() || hasAnnotations || hasMediaAttachments);
+  const canInjectInTurn = !hasAnnotations && !hasMediaAttachments && !refIds.length &&
     !hasAdapterChange && !hasModelChange && !hasEffortChange && !hasModeChange;
 
   const submit = (explicitMode?: FollowupMode) => {
     const msg = text.trim();
-    if (resting || pending || waitingForTimeline) return;
+    if (resting || pending || uploading || waitingForTimeline) return;
     const submittedTaskId = task.taskId;
     const submittedParentId = task.parentTaskId;
     const submittedProjectId = task.projectId;
@@ -1782,17 +2161,33 @@ function SessionComposer({
     }
     if (worker) {
       if (!msg) return;
-      boardPost.mutate({ submittedTaskId, target: worker, body: msg });
+      boardPost.mutate({ submittedTaskId, submittedDraftKey: draftKey, isWorkerSubView: true, target: worker, body: msg });
       return;
     }
     if (msg) {
-      const mention = parseMention(msg, members);
-      if (mention) {
-        boardPost.mutate({ submittedTaskId, ...mention });
+      const mention = parseBoardMention(msg, members);
+      if (mention?.kind === 'error') {
+        toast(mention.error, 'err');
+        return;
+      }
+      if (mention?.kind === 'match') {
+        if (hasMediaAttachments) {
+          toast('看板 @成员 消息暂不支持携带媒体附件，请先移除附件再发送', 'err');
+          return;
+        }
+        boardPost.mutate({ submittedTaskId, submittedDraftKey: draftKey, isWorkerSubView: false, target: mention.target, body: mention.body });
         return;
       }
     }
     if (!hasPayload) return;
+    if (hasAnnotations && hasMediaAttachments) {
+      toast('Review 批注暂不支持与媒体附件一起发送，请先移除附件或先发出批注', 'err');
+      return;
+    }
+    if (hasMediaAttachments && /^\/rollover(?:\s|$)/i.test(msg)) {
+      toast('/rollover 暂不支持同时携带媒体附件，请先移除附件或单独执行', 'err');
+      return;
+    }
     const mode: FollowupMode = busy
       ? (explicitMode ?? resolveRunningFollowupMode(runningSendMode, canInjectInTurn))
       : 'queue';
@@ -1806,7 +2201,7 @@ function SessionComposer({
       verifiedSite: needsVerifyGate ? true : undefined,
       verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
     };
-    if (hasAttachments) {
+    if (hasAnnotations) {
       dispatchAnns.mutate({ ...submission, ids: openAnnotations.map((a) => a.annotationId) });
       return;
     }
@@ -1821,6 +2216,7 @@ function SessionComposer({
     followup.mutate({
       ...submission,
       runtime,
+      attachments: mediaAttachments.length > 0 ? mediaAttachments : undefined,
       referencedTaskIds: refIds.length > 0 ? refIds : undefined,
     });
   };
@@ -1829,7 +2225,7 @@ function SessionComposer({
   if (editing) placeholder = '编辑这条…';
   else if (worker) placeholder = `发给 @${worker}`;
   else if (busy) placeholder = runningComposerPlaceholder(runningSendMode, canInjectInTurn);
-  else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或点击左下角引用对话上下文…';
+  else if (isPA && !placeholderProp) placeholder = '问问 Hebi8，或输入 @ / /ref 引用对话上下文…';
 
   const renderActionSlot = () => {
     if (waitingForTimeline) {
@@ -1871,13 +2267,13 @@ function SessionComposer({
       );
     }
 
-    const canSend = hasPayload && !pending;
+    const canSend = hasPayload && !pending && !uploading;
     return (
       <button
         type="button"
         className={`send-icon-btn ${canSend ? 'is-ready' : 'is-idle'}`}
         disabled={!canSend}
-        title={hasAttachments ? '连同 Review 批注一起发送 (Enter)' : '发送 (Enter)'}
+        title={hasAnnotations ? '连同 Review 批注一起发送 (Enter)' : '发送 (Enter)'}
         aria-label="发送"
         onClick={() => submit()}
       >
@@ -1915,7 +2311,7 @@ function SessionComposer({
         </>
       }
       attachRow={
-        hasAttachments ? (
+        hasAnnotations ? (
           <div className="composer-attach-row">
             <button
               type="button"
@@ -1966,9 +2362,15 @@ function SessionComposer({
         }
       }}
       workerLabel={worker}
+      members={members}
       hideRef={!!editing}
+      hideMedia={!!editing || !!worker}
       refIds={refIds}
       onRefIdsChange={setRefIds}
+      attachments={mediaAttachments}
+      uploadingNames={uploadingNames}
+      onUploadFiles={handleUploadFiles}
+      onRemoveAttachment={handleRemoveAttachment}
       projects={projects}
       machines={machines}
       machineId={machineId}
@@ -1980,7 +2382,7 @@ function SessionComposer({
             ? `${task.taskId}:w:${worker}`
             : `${task.taskId}:draft`
       }
-      voiceDraftKey={!editing && !worker ? task.taskId : undefined}
+      voiceDraftKey={!editing ? draftKey : undefined}
       voiceProject={projects.find((p) => p.projectId === task.projectId) ?? null}
       voiceTask={task}
       voiceChangedPaths={changedPaths}

@@ -206,6 +206,26 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	att.beforeFolderSnap = beforeSnap
 	att.mu.Unlock()
 
+	var stagedAttachments []stagedPromptAttachment
+	if len(dispatch.Attachments) > 0 {
+		stageDir, staged, stageErr := r.stageAttemptAttachments(ctx, dispatch.AttemptID, worktreePath, dispatch.Attachments)
+		if stageErr != nil {
+			if r.abortIfLeaseExpiredBeforeStart(att) {
+				return
+			}
+			r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
+				"state":        string(protocol.AttemptFailed),
+				"worktreePath": worktreePath,
+				"baseSha":      baseSHA,
+				"errorCode":    "ATTACHMENT_STAGE_FAILED",
+				"errorDetail":  stageErr.Error(),
+			})
+			return
+		}
+		stagedAttachments = staged
+		defer removeStagedAttachmentsDir(stageDir)
+	}
+
 	// 4. Per-wbSessionId single-flight serialization (prevents close vs dispatch race!)
 	wbSessionID := dispatch.WBSessionID
 	if wbSessionID == "" {
@@ -481,7 +501,11 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		if agyDrv, ok := drv.(*AgyAcpDriver); ok {
 			agyDrv.SetCancelDrainTimeout(r.cfg.CancelDrainTimeout)
 		}
-		promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
+		if len(stagedAttachments) > 0 {
+			promptResp, promptErr = drv.PromptBlocks(ctx, sid, buildAttachmentPromptBlocks(promptText, stagedAttachments, drv.SupportsImagePrompt()))
+		} else {
+			promptResp, promptErr = drv.Prompt(ctx, sid, promptText)
+		}
 		r.recordPromptUsage(att, promptResp.Usage)
 		if restoreThoughtOptID != "" && restoreThoughtOptVal != "" && r.runCtx.Err() == nil {
 			rctx, rcancel := context.WithTimeout(r.runCtx, r.cfg.ConfigApplyTimeout)

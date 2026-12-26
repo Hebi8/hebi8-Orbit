@@ -156,6 +156,7 @@ func (noopMeshDriver) Close(context.Context) error             { return nil }
 func (noopMeshDriver) SupportsResume() bool                    { return false }
 func (noopMeshDriver) SupportsLoad() bool                      { return false }
 func (noopMeshDriver) SupportsMetaSystemPrompt() bool          { return false }
+func (noopMeshDriver) SupportsImagePrompt() bool               { return false }
 func (noopMeshDriver) IsSessionLiveInMemory(acp.SessionId) bool { return false }
 func (noopMeshDriver) NewSession(context.Context, string, string) (acp.NewSessionResponse, error) {
 	return acp.NewSessionResponse{}, nil
@@ -174,6 +175,9 @@ func (noopMeshDriver) SetSessionMode(context.Context, acp.SessionId, string) (ac
 	return acp.SetSessionModeResponse{}, nil
 }
 func (noopMeshDriver) Prompt(context.Context, acp.SessionId, string) (acp.PromptResponse, error) {
+	return acp.PromptResponse{}, nil
+}
+func (noopMeshDriver) PromptBlocks(context.Context, acp.SessionId, []acp.ContentBlock) (acp.PromptResponse, error) {
 	return acp.PromptResponse{}, nil
 }
 func (noopMeshDriver) Cancel(context.Context, acp.SessionId) error { return nil }

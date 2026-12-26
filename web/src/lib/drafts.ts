@@ -1,5 +1,10 @@
 import { workspaceKey } from '../preview/mode.ts';
-import { TaskSourceKindValues, type CreateTaskSourceInput, type TaskSourceKind } from '../generated/protocol';
+import {
+  TaskSourceKindValues,
+  type CreateTaskSourceInput,
+  type PromptAttachment,
+  type TaskSourceKind,
+} from '../generated/protocol';
 
 interface SourceFields {
   sources: CreateTaskSourceInput[];
@@ -10,6 +15,7 @@ interface SourceFields {
 export interface ComposerDraft {
   text: string;
   refIds: string[];
+  attachments?: PromptAttachment[];
   fields?: SourceFields;
 }
 
@@ -48,10 +54,51 @@ export function restoreSourceFields(fields?: SourceFields) {
   };
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+function decodeAttachments(raw: unknown): PromptAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: PromptAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const a = item as Record<string, unknown>;
+    if (
+      typeof a.sha256 === 'string' &&
+      SHA256_HEX.test(a.sha256.toLowerCase()) &&
+      typeof a.name === 'string' &&
+      typeof a.mimeType === 'string' &&
+      typeof a.sizeBytes === 'number' &&
+      Number.isFinite(a.sizeBytes) &&
+      a.sizeBytes >= 0
+    ) {
+      out.push({
+        sha256: a.sha256.toLowerCase(),
+        name: a.name,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeDraft(draft: ComposerDraft): ComposerDraft {
+  const attachments = decodeAttachments(draft.attachments);
+  const out: ComposerDraft = {
+    text: draft.text,
+    refIds: draft.refIds,
+  };
+  if (attachments) out.attachments = attachments;
+  if (draft.fields) out.fields = draft.fields;
+  return out;
+}
+
 function decode(raw: string): ComposerDraft {
   const { draft } = JSON.parse(raw);
   if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.refIds)) return empty;
   const result: ComposerDraft = { text: draft.text, refIds: draft.refIds.filter((id: unknown) => typeof id === 'string') };
+  const attachments = decodeAttachments(draft.attachments);
+  if (attachments) result.attachments = attachments;
   const f = draft.fields;
   if (f && Array.isArray(f.sources)) {
     result.fields = {
@@ -84,16 +131,22 @@ export const composerDrafts = {
     return empty;
   },
   set(key: string, draft: ComposerDraft) {
-    const f = draft.fields;
-    if (!draft.text && !draft.refIds.length && !(f && (f.sources.length || f.srcUri || f.srcLabel || f.srcKind !== 'link'))) {
+    const normalized = normalizeDraft(draft);
+    const f = normalized.fields;
+    if (
+      !normalized.text &&
+      !normalized.refIds.length &&
+      !(normalized.attachments && normalized.attachments.length) &&
+      !(f && (f.sources.length || f.srcUri || f.srcLabel || f.srcKind !== 'link'))
+    ) {
       this.clear(key);
       return;
     }
-    cacheDraft(key, draft);
+    cacheDraft(key, normalized);
     for (const listener of listeners) listener(key);
     try {
       const storageKey = PREFIX + key;
-      const raw = JSON.stringify({ updatedAt: Date.now(), draft });
+      const raw = JSON.stringify({ updatedAt: Date.now(), draft: normalized });
       if (raw.length > MAX_CHARS) {
         localStorage.removeItem(storageKey);
         return;

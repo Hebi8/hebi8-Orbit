@@ -28,6 +28,7 @@ func (noopAcpDriver) SupportsLoad() bool          { return false }
 func (noopAcpDriver) SupportsMetaSystemPrompt() bool {
 	return false
 }
+func (noopAcpDriver) SupportsImagePrompt() bool { return false }
 func (noopAcpDriver) IsSessionLiveInMemory(acp.SessionId) bool { return false }
 func (noopAcpDriver) NewSession(context.Context, string, string) (acp.NewSessionResponse, error) {
 	return acp.NewSessionResponse{}, nil
@@ -46,6 +47,9 @@ func (noopAcpDriver) SetSessionMode(context.Context, acp.SessionId, string) (acp
 	return acp.SetSessionModeResponse{}, nil
 }
 func (noopAcpDriver) Prompt(context.Context, acp.SessionId, string) (acp.PromptResponse, error) {
+	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+func (noopAcpDriver) PromptBlocks(context.Context, acp.SessionId, []acp.ContentBlock) (acp.PromptResponse, error) {
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 }
 func (noopAcpDriver) Cancel(context.Context, acp.SessionId) error { return nil }

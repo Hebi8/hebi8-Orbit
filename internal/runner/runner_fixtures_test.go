@@ -37,6 +37,7 @@ type FakeAcpDriver struct {
 	supportsResume bool
 	supportsLoad   bool
 	supportsMetaSP bool
+	supportsImage  bool
 	nextSessSeq    int
 	liveSessions   map[acp.SessionId]bool
 	sessionCWD     map[acp.SessionId]string
@@ -46,6 +47,7 @@ type FakeAcpDriver struct {
 	closeCalls     []acp.SessionId
 	configCalls    []string // "sid:key=val"
 	promptCalls    []string // "sid:prompt"
+	promptBlocks   [][]acp.ContentBlock
 	cancelCalls    []acp.SessionId
 	systemPrompts  []string
 
@@ -55,6 +57,7 @@ type FakeAcpDriver struct {
 	OnCloseSession      func(ctx context.Context, sid acp.SessionId) error
 	OnSetConfigOption   func(ctx context.Context, sid acp.SessionId, key, val string) (acp.SetSessionConfigOptionResponse, error)
 	OnPrompt            func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error)
+	OnPromptBlocks      func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, blocks []acp.ContentBlock) (acp.PromptResponse, error)
 	SimulateMCPFallback bool
 }
 
@@ -63,6 +66,7 @@ func NewFakeAcpDriver() *FakeAcpDriver {
 		supportsResume: true,
 		supportsLoad:   true,
 		supportsMetaSP: true,
+		supportsImage:  true,
 		liveSessions:   map[acp.SessionId]bool{},
 		sessionCWD:     map[acp.SessionId]string{},
 		sessionConfig:  map[acp.SessionId]map[string]string{},
@@ -82,6 +86,7 @@ func (f *FakeAcpDriver) Close(ctx context.Context) error { return nil }
 func (f *FakeAcpDriver) SupportsResume() bool           { return f.supportsResume }
 func (f *FakeAcpDriver) SupportsLoad() bool             { return f.supportsLoad }
 func (f *FakeAcpDriver) SupportsMetaSystemPrompt() bool { return f.supportsMetaSP }
+func (f *FakeAcpDriver) SupportsImagePrompt() bool      { return f.supportsImage }
 
 func (f *FakeAcpDriver) IsSessionLiveInMemory(sid acp.SessionId) bool {
 	f.mu.Lock()
@@ -250,6 +255,24 @@ func (f *FakeAcpDriver) Prompt(ctx context.Context, sid acp.SessionId, promptTex
 		return hook(ctx, f, sid, promptText)
 	}
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+
+func (f *FakeAcpDriver) PromptBlocks(ctx context.Context, sid acp.SessionId, blocks []acp.ContentBlock) (acp.PromptResponse, error) {
+	f.mu.Lock()
+	hook := f.OnPromptBlocks
+	cp := append([]acp.ContentBlock(nil), blocks...)
+	f.promptBlocks = append(f.promptBlocks, cp)
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, f, sid, cp)
+	}
+	var parts []string
+	for _, b := range cp {
+		if b.Text != nil {
+			parts = append(parts, b.Text.Text)
+		}
+	}
+	return f.Prompt(ctx, sid, strings.Join(parts, "\n"))
 }
 
 func (f *FakeAcpDriver) Cancel(ctx context.Context, sid acp.SessionId) error {
