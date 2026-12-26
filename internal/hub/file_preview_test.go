@@ -16,6 +16,7 @@ import (
 )
 
 func TestFilePreviewEndpointsForWorktreeAndMachineFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")

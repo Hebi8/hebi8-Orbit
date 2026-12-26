@@ -10,6 +10,7 @@ import (
 )
 
 func TestStalledRunnerSendQueueSaturatedFastReturn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := store.Open(ctx, dataDir+"/orbit.sqlite")

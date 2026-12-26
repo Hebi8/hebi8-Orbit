@@ -72,17 +72,37 @@ type busHubTestEnv struct {
 
 func setupBusHubEnv(t *testing.T) *busHubTestEnv {
 	t.Helper()
-	return newBusFixture(t, false)
+	return newHubFixture(t, false, true)
 }
 
 func setupMultiProjectBus(t *testing.T) *busHubTestEnv {
 	t.Helper()
-	return newBusFixture(t, true)
+	return newHubFixture(t, true, true)
 }
 
-func newBusFixture(t *testing.T, multiProject bool) *busHubTestEnv {
+func setupLightHubEnv(t *testing.T) *busHubTestEnv {
 	t.Helper()
-	busBin := buildRealBusdBinary(t)
+	return newHubFixture(t, false, false)
+}
+
+func setupLightMultiProjectHub(t *testing.T) *busHubTestEnv {
+	t.Helper()
+	return newHubFixture(t, true, false)
+}
+
+func setupStoreOnlyHub(t *testing.T) *busHubTestEnv {
+	t.Helper()
+	env, _ := newHubCoreFixture(t, true, false)
+	t.Cleanup(env.srv.Shutdown)
+	return env
+}
+
+func newHubCoreFixture(t *testing.T, multiProject, withBusDaemon bool) (*busHubTestEnv, []protocol.Adapter) {
+	t.Helper()
+	var busBin string
+	if withBusDaemon {
+		busBin = buildRealBusdBinary(t)
+	}
 
 	ctx := context.Background()
 	tmp := shortTestDir(t, "h8obus*")
@@ -151,48 +171,62 @@ projects:
 	cfg.ConfigDir = cfgDir
 	cfg.DevOpen = true
 
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig:           cfg,
-		Store:               st,
-		RyugiRunner:         &fakeRyugiRunner{},
-		BusBin:              busBin,
-		MaintenanceInterval: 200 * time.Millisecond,
-	})
+	opts := hub.ServerOptions{
+		HubConfig:      cfg,
+		Store:          st,
+		RyugiRunner:    &fakeRyugiRunner{},
+		BusBin:         busBin,
+		DisableAutoBus: !withBusDaemon,
+	}
+	if withBusDaemon {
+		opts.MaintenanceInterval = 200 * time.Millisecond
+	}
+	srv, err := hub.NewServer(ctx, opts)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
 
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-
-	maintCtx, maintCancel := context.WithCancel(context.Background())
-	var maintWG sync.WaitGroup
-	srv.StartMaintenance(maintCtx, &maintWG)
-	t.Cleanup(func() {
-		maintCancel()
-		srv.Shutdown()
-		maintWG.Wait()
-	})
-
-	if !srv.BusBridge().Enabled() {
-		t.Fatal("expected Hub BusBridge to be enabled after StartMaintenance")
-	}
-
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
-	conn, dispatches := dialTestRunnerWSCaptureDispatches(t, ctx, wsURL, "hub-node", "run_bus_1", runnerToken, adapters...)
-	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
-
 	return &busHubTestEnv{
 		srv:         srv,
 		st:          st,
-		ts:          ts,
 		dataDir:     dataDir,
 		runnerToken: runnerToken,
-		runnerConn:  conn,
-		dispatches:  dispatches,
-		maintCancel: maintCancel,
-		maintWG:     &maintWG,
+	}, adapters
+}
+
+func newHubFixture(t *testing.T, multiProject, withBusDaemon bool) *busHubTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	env, adapters := newHubCoreFixture(t, multiProject, withBusDaemon)
+
+	ts := httptest.NewServer(env.srv.Handler())
+	t.Cleanup(ts.Close)
+	env.ts = ts
+
+	if withBusDaemon {
+		maintCtx, maintCancel := context.WithCancel(context.Background())
+		var maintWG sync.WaitGroup
+		env.srv.StartMaintenance(maintCtx, &maintWG)
+		t.Cleanup(func() {
+			maintCancel()
+			env.srv.Shutdown()
+			maintWG.Wait()
+		})
+		if !env.srv.BusBridge().Enabled() {
+			t.Fatal("expected Hub BusBridge to be enabled after StartMaintenance")
+		}
+		env.maintCancel = maintCancel
+		env.maintWG = &maintWG
+	} else {
+		t.Cleanup(env.srv.Shutdown)
 	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
+	conn, dispatches := dialTestRunnerWSCaptureDispatches(t, ctx, wsURL, "hub-node", "run_bus_1", env.runnerToken, adapters...)
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
+	env.runnerConn = conn
+	env.dispatches = dispatches
+	return env
 }
 
 func (e *busHubTestEnv) doAPI(t *testing.T, method, path string, body any, headers map[string]string) (int, []byte) {
@@ -204,6 +238,20 @@ func (e *busHubTestEnv) doAPI(t *testing.T, method, path string, body any, heade
 			t.Fatal(err)
 		}
 		r = bytes.NewReader(b)
+	}
+	if e.ts == nil {
+		req := httptest.NewRequest(method, "http://127.0.0.1:4310"+path, r)
+		req.RemoteAddr = "127.0.0.1:43100"
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Orbit-Request", "1")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		e.srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
 	}
 	req, err := http.NewRequest(method, e.ts.URL+path, r)
 	if err != nil {

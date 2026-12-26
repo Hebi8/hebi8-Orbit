@@ -61,6 +61,7 @@ func TestBusIntegration_SidecarLifecycleAndStatus(t *testing.T) {
 }
 
 func TestBusIntegration_MidTurnUserReplyCrossSessionPiggybackAndHookCheck(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 

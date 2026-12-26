@@ -14,7 +14,7 @@ import (
 
 func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
 	t.Parallel()
-	env := setupBusHubEnv(t)
+	env := setupLightHubEnv(t)
 	ctx := context.Background()
 
 	// Create top-level task & child task.
@@ -278,7 +278,7 @@ func TestGoalTrailLifecycleWorkingViewAndFoldIsolation(t *testing.T) {
 
 func TestResumeGoalAcrossSessionReset(t *testing.T) {
 	t.Parallel()
-	env := setupBusHubEnv(t)
+	env := setupLightHubEnv(t)
 	ctx := context.Background()
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{
 		"title":   "Post-Milestone Parent",

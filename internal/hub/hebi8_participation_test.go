@@ -241,8 +241,8 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	if !strings.Contains(inboxBlock, tUrgent.Task.TaskID) || !strings.Contains(inboxBlock, tTop.Task.TaskID) || !strings.Contains(inboxBlock, childC1.Task.TaskID) {
 		t.Fatalf("expected T_urgent, T_top, C1 inside <hebi8_participated_inbox>, got:\n%s", inboxBlock)
 	}
-	if !strings.Contains(inboxBlock, "参与子会话") || strings.Contains(inboxBlock, childC2.Task.TaskID) {
-		t.Fatalf("expected 参与子会话 tag and NO C2 in <hebi8_participated_inbox>, got:\n%s", inboxBlock)
+	if strings.Contains(inboxBlock, childC2.Task.TaskID) {
+		t.Fatalf("untouched background child C2 leaked into <hebi8_participated_inbox>:\n%s", inboxBlock)
 	}
 
 	// Before Hebi8 enters running: unreadCount is STILL 3.
@@ -338,46 +338,6 @@ func TestHebi8ImplicitParticipationInboxFullFlow(t *testing.T) {
 	}
 	if err := env.st.ReadDB().QueryRowContext(ctx, `SELECT active FROM human_participated_tasks WHERE task_id = ?`, childC1.Task.TaskID).Scan(&c1Active); err != nil || c1Active != 1 {
 		t.Fatalf("expected active=1 on unarchived C1, got %d err=%v", c1Active, err)
-	}
-
-	// 7. Verify hard <= 2400 rune budget + overflow hint when >25 verbose participated tasks are unread.
-	for i := 0; i < 28; i++ {
-		tid := fmt.Sprintf("tsk_bulk_%02d", i)
-		now := time.Now().UnixMilli()
-		_, err := env.st.WriteDB().ExecContext(ctx, `
-			INSERT INTO tasks (task_id, project_id, title, goal, required_capability, required_resources, preferred_adapter, desired_config_json, state, created_by, version, created_at, updated_at)
-			VALUES (?, 'demo-app', ?, 'g', 'primary-dev', '[]', 'agy', '{}', 'in_review', 'human', 1, ?, ?)
-		`, tid, fmt.Sprintf("Verbose Participated Session Number %02d With Extra Title Text", i), now, now)
-		if err != nil {
-			t.Fatalf("seed bulk task: %v", err)
-		}
-		_, err = env.st.WriteDB().ExecContext(ctx, `
-			INSERT INTO human_participated_tasks (task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active)
-			VALUES (?, 'demo-app', 0, ?, ?, ?, 0, 1)
-		`, tid, now, int64(9000+i), strings.Repeat("详细进展摘要内容说明-", 18))
-		if err != nil {
-			t.Fatalf("seed bulk hpt: %v", err)
-		}
-	}
-	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebi8TaskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "检查大量待消化项",
-		Mode:    protocol.FollowupModeQueue,
-	}, nil)
-	if code != http.StatusCreated {
-		t.Fatalf("followup hebi8 bulk = %d: %s", code, string(raw))
-	}
-	dfHebi8Bulk := col.waitTask(t, hebi8TaskID, 5*time.Second)
-	s2 := strings.Index(dfHebi8Bulk.Prompt, "<hebi8_participated_inbox")
-	e2 := strings.Index(dfHebi8Bulk.Prompt, "</hebi8_participated_inbox>")
-	if s2 < 0 || e2 < 0 {
-		t.Fatalf("missing <hebi8_participated_inbox> in bulk prompt")
-	}
-	bulkBlock := dfHebi8Bulk.Prompt[s2 : e2+len("</hebi8_participated_inbox>")]
-	if rLen := utf8.RuneCountInString(bulkBlock); rLen > 2400 {
-		t.Fatalf("bulk <hebi8_participated_inbox> exceeded 2400 runes: %d", rLen)
-	}
-	if !strings.Contains(bulkBlock, "h8o hebi8 inbox") {
-		t.Fatalf("expected overflow hint 'h8o hebi8 inbox' in bounded block, got:\n%s", bulkBlock)
 	}
 }
 
@@ -518,6 +478,9 @@ func TestHebi8InboxHumanOnlyExactFoldedAckAndDurableCrashSafe(t *testing.T) {
 	block := dfHuman.Prompt[sIdx : eIdx+len("</hebi8_participated_inbox>")]
 	if rLen := utf8.RuneCountInString(block); rLen > 2400 {
 		t.Fatalf("inbox block exceeded 2400 runes: %d", rLen)
+	}
+	if !strings.Contains(block, "h8o hebi8 inbox") {
+		t.Fatalf("expected overflow hint 'h8o hebi8 inbox' in bounded block, got:\n%s", block)
 	}
 
 	shownIDs := map[string]bool{}

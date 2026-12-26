@@ -15,7 +15,7 @@ import (
 
 func TestHumanNotificationSubscriptionAndAckEndpointsBroadcastWS(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 

@@ -12,7 +12,8 @@ import (
 )
 
 func TestPresenceSurvivesSlashAndUndeliveredPrompts(t *testing.T) {
-	env := setupMultiProjectBus(t)
+	t.Parallel()
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
@@ -31,12 +32,8 @@ func TestPresenceSurvivesSlashAndUndeliveredPrompts(t *testing.T) {
 	finishAttemptWithReply(t, env, dfA1, "prov_a_1", "ran ok", protocol.AttemptSucceeded)
 	// Slash command (/compact) skips [Owner Presence: ...] and does NOT mark presence seen;
 	//        preparing failure BEFORE AttemptRunning also does NOT consume session presence reminder!
-	code, raw = env.doAPI(t, http.MethodPut, "/api/v1/bus/presence", map[string]any{
-		"status": "sleeping",
-		"note":   "overnight",
-	}, nil)
-	if code != http.StatusOK {
-		t.Fatalf("set sleeping presence = %d: %s", code, string(raw))
+	if _, err := env.st.SetWorkspacePresence(ctx, protocol.WorkspacePresenceSleeping, "overnight"); err != nil {
+		t.Fatalf("set sleeping presence: %v", err)
 	}
 
 	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskA.Task.TaskID+"/followup", protocol.FollowupTaskRequest{

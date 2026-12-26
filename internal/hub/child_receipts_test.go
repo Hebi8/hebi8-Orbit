@@ -79,6 +79,7 @@ func finishChildWithSummary(t *testing.T, env *busHubTestEnv, df protocol.Attemp
 //   - Hub restart / crash-between-Say-and-Commit replay & hookless idle fallback: idempotent dedup, zero duplicates
 //   - User actively stops parent (cancelled): retains inspectable mailbox + timeline receipt without auto-resuming
 func TestChildReceiptsCoalesceAndSurviveRestartAndStop(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
@@ -598,6 +599,13 @@ func TestStoppedParentRetainsBarrierAndImmutableBatchKey(t *testing.T) {
 	}
 	env.srv.ProcessPendingChildNotifications(ctx)
 	env.finishAttempt(t, dfP2, protocol.AttemptSucceeded)
+
+	// Fence background 200ms maintenance loop before manually probing ScanExpiredAttempts(ctx, 9000)
+	// against synthetic past timestamps (5000 < 9000 << wall-clock now).
+	if env.maintCancel != nil {
+		env.maintCancel()
+		env.maintWG.Wait()
+	}
 
 	// Verify RollbackDispatchedAttemptLease reverts proven-unsent dispatch binding so subsequent expiry settles as confirmed_unstarted,
 	// and verify Outbox AttemptExpired frame routes through expireAttemptWithDispositionInTx.

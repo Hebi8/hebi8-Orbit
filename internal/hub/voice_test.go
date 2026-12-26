@@ -69,6 +69,7 @@ func buildMultipartAudioBody(t *testing.T, audio []byte, fields map[string]strin
 }
 
 func TestVoiceSettingsSanitizationPersistenceAndWorkerRestriction(t *testing.T) {
+	t.Parallel()
 	s := newVoiceTestHub(t)
 
 	s.SetVoiceHooksForTest(func() speech.Status {
@@ -199,6 +200,7 @@ func TestVoiceSettingsSanitizationPersistenceAndWorkerRestriction(t *testing.T) 
 }
 
 func TestAudioTranscribeNativeFallbackExternalForwardAndLimit(t *testing.T) {
+	t.Parallel()
 	s := newVoiceTestHub(t)
 
 	var (
@@ -341,6 +343,7 @@ func TestAudioTranscribeNativeFallbackExternalForwardAndLimit(t *testing.T) {
 }
 
 func TestAudioPolishDerivesEndpointAndCleansTranscript(t *testing.T) {
+	t.Parallel()
 	s := newVoiceTestHub(t)
 
 	var sawPath string
@@ -406,6 +409,7 @@ func TestAudioPolishDerivesEndpointAndCleansTranscript(t *testing.T) {
 }
 
 func TestAudioPolishKeyIsolationSuccessRedactionAndDefaultModel(t *testing.T) {
+	t.Parallel()
 	s := newVoiceTestHub(t)
 	secretKey := "sk-isolated-asr-secret-777"
 

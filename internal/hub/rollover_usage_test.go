@@ -13,7 +13,7 @@ import (
 
 func startRolloverRenew(t *testing.T) (*busHubTestEnv, protocol.AttemptDispatchFrame) {
 	t.Helper()
-	env := setupBusHubEnv(t)
+	env := setupLightHubEnv(t)
 	ctx := context.Background()
 	_, _ = env.doAPI(t, http.MethodPut, "/api/v1/settings/rollover", map[string]any{"enabled": false}, nil)
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{
@@ -231,7 +231,7 @@ func TestInterruptedRenewPreservesGenerationUsage(t *testing.T) {
 
 func TestBufferedRenewAfterStopPreservesUsageAndResetBoundary(t *testing.T) {
 	t.Parallel()
-	env := setupBusHubEnv(t)
+	env := setupLightHubEnv(t)
 	ctx := context.Background()
 	_, _ = env.doAPI(t, http.MethodPut, "/api/v1/settings/rollover", map[string]any{"enabled": false}, nil)
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", map[string]any{

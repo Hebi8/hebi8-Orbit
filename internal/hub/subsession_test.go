@@ -1022,6 +1022,7 @@ machines:
 }
 
 func TestSubsession_NoHeadOfLineStarvationAcross65Notifications(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, _ := setupSubsessionHub(t)
 

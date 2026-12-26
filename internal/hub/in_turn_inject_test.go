@@ -252,7 +252,7 @@ func TestAgySingleStageAtomicDrainHumanMutationsAndBusFormatting(t *testing.T) {
 
 func TestCodexSteeringPushAndOutboxIngestion(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	ctx := context.Background()
 
 	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/ws/runner"
@@ -382,7 +382,7 @@ func TestCodexSteeringPushAndOutboxIngestion(t *testing.T) {
 
 func TestAgyDrainByteBudgetSplitsLargeQueue(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	ctx := context.Background()
 
 	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/ws/runner"

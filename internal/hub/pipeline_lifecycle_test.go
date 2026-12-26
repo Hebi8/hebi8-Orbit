@@ -354,7 +354,7 @@ func TestPipelineQueuedChildKeepsExplicitDelivery(t *testing.T) {
 
 func TestPipelineRejectsMissingAndForeignInputDelivery(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	foreign := seedPipelineDelivery(t, env)
 	for _, id := range []string{"dlv_missing", foreign} {
 		code, raw := env.doAPI(t, http.MethodPost, "/api/projects/billing-app/tasks", protocol.CreateTaskRequest{Goal: "review", InputDeliveryID: id}, nil)

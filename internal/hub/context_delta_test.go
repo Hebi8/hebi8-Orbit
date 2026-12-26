@@ -16,7 +16,7 @@ import (
 
 func TestCrossAdapterDeltaSyncWatermarkAndCompat(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	ctx := context.Background()
 
 	// Turn 1: agy
@@ -477,7 +477,7 @@ func TestDeltaWatermarksOverriddenQueueEditAndReusedPresence(t *testing.T) {
 
 func TestSessionResetExcludesPriorHistoryOnAdapterSwitch(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{

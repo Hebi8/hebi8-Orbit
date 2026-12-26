@@ -214,6 +214,7 @@ func doArmReq(t *testing.T, srv *Server, method, path string, body any, cookies 
 }
 
 func TestPasskeyOriginValidationAndArmPage(t *testing.T) {
+	t.Parallel()
 	srv, _, _, _ := newPasskeyTestServer(t, "http://127.0.0.1:4310")
 
 	// Standalone /arm page serves cold-moon-rock HTML with strict CSP.
@@ -247,6 +248,7 @@ func TestPasskeyOriginValidationAndArmPage(t *testing.T) {
 }
 
 func TestPasskeyEnrollmentRotationAndVerification(t *testing.T) {
+	t.Parallel()
 	const origin = "https://hub.example.test:8443"
 	const rpID = "hub.example.test"
 	srv, st, workerTok, _ := newPasskeyTestServer(t, origin)
@@ -547,6 +549,7 @@ func TestPasskeyEnrollmentRotationAndVerification(t *testing.T) {
 }
 
 func TestArmTerminalTransitionSerialization(t *testing.T) {
+	t.Parallel()
 	const origin = "https://hub.example.test:8443"
 	const rpID = "hub.example.test"
 	srv, st, workerTok, _ := newPasskeyTestServer(t, origin)
@@ -680,6 +683,7 @@ func TestArmTerminalTransitionSerialization(t *testing.T) {
 }
 
 func TestArmApprovalURLCanonicalizesLoopbackAndPersistsEvents(t *testing.T) {
+	t.Parallel()
 	srv, st, workerTok, _ := newPasskeyTestServer(t, "http://127.0.0.1:4310")
 
 	reqRec, reqOut := doArmReq(t, srv, http.MethodPost, "/api/v1/arm/requests", map[string]any{}, nil, map[string]string{
@@ -711,6 +715,7 @@ func TestArmApprovalURLCanonicalizesLoopbackAndPersistsEvents(t *testing.T) {
 }
 
 func TestArmBroadcastDoesNotDeadlockWithWriteGateLock(t *testing.T) {
+	t.Parallel()
 	srv, _, workerTok, _ := newPasskeyTestServer(t, "https://hub.example.test:8443")
 
 	// Simulate an in-flight HTTP request already holding s.writeGate.RLock() via fenceRequests,
@@ -759,6 +764,7 @@ func TestArmBroadcastDoesNotDeadlockWithWriteGateLock(t *testing.T) {
 }
 
 func TestArmSetupLinkLifecycleAndAccessControl(t *testing.T) {
+	t.Parallel()
 	hubOrigin := "https://hub.example.ts.net"
 	srv, _, workerTok, fullTok := newPasskeyTestServer(t, hubOrigin)
 
@@ -861,6 +867,7 @@ func TestArmSetupLinkLifecycleAndAccessControl(t *testing.T) {
 }
 
 func TestArmOriginPrecedenceBehindTailscaleServe(t *testing.T) {
+	t.Parallel()
 	srv, _, workerTok, fullTok := newPasskeyTestServer(t, "http://127.0.0.1:4310")
 	srv.mu.Lock()
 	srv.hubCfg.ListenAddr = "127.0.0.1:4310"

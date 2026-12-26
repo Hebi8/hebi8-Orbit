@@ -75,7 +75,8 @@ func parseHubSeqHeader(t *testing.T, resp *http.Response) int64 {
 }
 
 func TestCausalSyncHeaderMonotonicityAndWSHeadSeq(t *testing.T) {
-	env := setupBusHubEnv(t)
+	t.Parallel()
+	env := setupLightHubEnv(t)
 
 	// 0. Outer /api/* wrapper covers /api/health as well.
 	rHealth, _ := causalJSONReq(t, http.MethodGet, env.ts.URL+"/api/health", nil)
@@ -176,6 +177,7 @@ func TestCausalSyncHeaderMonotonicityAndWSHeadSeq(t *testing.T) {
 }
 
 func TestBusBridgeEmitsBusStateChangedFromBusd(t *testing.T) {
+	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -223,7 +225,8 @@ func TestBusBridgeEmitsBusStateChangedFromBusd(t *testing.T) {
 }
 
 func TestStalledRunnerCommandsFastReturnAndDispatchEvent(t *testing.T) {
-	env := setupBusHubEnv(t)
+	t.Parallel()
+	env := setupLightHubEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -308,7 +311,8 @@ func TestStalledRunnerCommandsFastReturnAndDispatchEvent(t *testing.T) {
 }
 
 func TestRollbackDispatchedAttemptEmitsCompensatingEvent(t *testing.T) {
-	env := setupBusHubEnv(t)
+	t.Parallel()
+	env := setupLightHubEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

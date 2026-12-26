@@ -12,7 +12,8 @@ import (
 )
 
 func TestSessionAutoRenameFromACPTitleAndTerminalState(t *testing.T) {
-	env := setupBusHubEnv(t)
+	t.Parallel()
+	env := setupLightHubEnv(t)
 	ctx := context.Background()
 
 	sendRunnerJSON(t, ctx, env.runnerConn, protocol.RunnerAgentsReportFrame{
