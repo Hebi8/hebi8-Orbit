@@ -162,28 +162,3 @@ func testQueuedDelivery(t *testing.T, annotations bool) {
 		t.Fatalf("queued followup lost the last verified base: %+v", att3)
 	}
 }
-
-func TestVirtualChildTaskPreservesWorkerTaskIDAcrossConsumes(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := openTestStore(t)
-	_, _, _ = setupRealMirror(t, s, "proj-a")
-	parent, _ := s.CreateTask(ctx, store.CreateTaskParams{
-		ProjectID: "proj-a", Title: "Parent", Goal: "coord", MachineID: "hub-node", Adapter: protocol.AdapterAgy,
-	})
-	child, _ := s.CreateTask(ctx, store.CreateTaskParams{
-		ProjectID: "proj-a", ParentTaskID: parent.Task.TaskID, Title: "worker-alpha", Goal: "sub", MachineID: "hub-node", Adapter: protocol.AdapterAgy,
-	})
-	msg1, _, err := s.PostBoardMessage(ctx, parent.Task.TaskID, "human", "@worker-alpha", "first ping", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.MarkBoardMessageConsumed(ctx, parent.Task.TaskID, msg1.MessageID, msg1.Seq, "worker-alpha"); err != nil {
-		t.Fatal(err)
-	}
-	// Subsequent lookup by display name MUST still carry WorkerTaskID == child.Task.TaskID!
-	resolved, err := s.ResolveBoardTarget(ctx, parent.Task.TaskID, "@worker-alpha")
-	if err != nil || resolved == nil || resolved.WorkerTaskID != child.Task.TaskID {
-		t.Fatalf("expected persisted WorkerTaskID=%s after first consume, got %+v err=%v", child.Task.TaskID, resolved, err)
-	}
-}

@@ -427,9 +427,6 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 			return err
 		}
 		resp.BoardMembers = boardMembers
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_messages WHERE task_id = ?`, taskID).Scan(&resp.BoardMessageCount); err != nil {
-			return err
-		}
 
 		// Delegated child sessions (live summary cards for this task)
 		children, err := listChildTasksTx(ctx, tx, taskID, false)

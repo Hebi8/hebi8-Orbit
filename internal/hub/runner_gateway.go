@@ -578,24 +578,6 @@ func (g *RunnerGateway) SendApprovalDecisionWithHooksTimeout(
 	return rc.sendJSONSyncWithTimeout(frame, onStart, onFail, queueTimeout, writeTimeout)
 }
 
-// SendBoardMessage pushes a board.message frame to machineID for an active swarm_monitoring attempt (B16).
-func (g *RunnerGateway) SendBoardMessage(machineID string, frame protocol.BoardMessageDispatchFrame) error {
-	return g.SendBoardMessageWithTimeout(machineID, frame, runnerFastEnqueueBudget)
-}
-
-// SendBoardMessageWithTimeout sends a board message dispatch frame bounded by budget.
-func (g *RunnerGateway) SendBoardMessageWithTimeout(machineID string, frame protocol.BoardMessageDispatchFrame, budget time.Duration) error {
-	rc := g.get(machineID)
-	if rc == nil {
-		return fmt.Errorf("%w: runner %s not connected", ErrRunnerFrameProvenUnsent, machineID)
-	}
-	if budget <= 0 {
-		return fmt.Errorf("%w: board message budget exhausted", ErrRunnerFrameProvenUnsent)
-	}
-	frame.Type = protocol.RunnerMsgBoardMessage
-	return rc.sendJSONSyncWithTimeout(frame, nil, nil, budget, budget)
-}
-
 // CloseSession sends a session.close frame to machineID if connected.
 func (g *RunnerGateway) CloseSession(machineID string, frame protocol.SessionCloseFrame) error {
 	rc := g.get(machineID)
@@ -1094,10 +1076,6 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 					}
 					return s.store.MarkApprovalFramesDeliveryAttempted(ctx, []protocol.ApprovalDecisionFrame{pf})
 				})
-			}
-			for _, bm := range renewRes.PendingBoardMessages {
-				bm.Type = protocol.RunnerMsgBoardMessage
-				_ = rc.sendJSON(bm)
 			}
 			if len(renewRes.Events) > 0 {
 				s.syncBusTaskTreeFromStore(ctx, s.publishRunnerReconcileEvents(renewRes.Events))

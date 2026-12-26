@@ -503,7 +503,7 @@ func TestRunner_AutoAllowOrbitBuiltinMCPTools(t *testing.T) {
 			return acp.PromptResponse{}, err
 		}
 		lazyResp, err = d.AskPermission(pctx, acp.RequestPermissionRequest{
-			SessionId: sid, ToolCall: lazyOrbitCall("tc_lazy_post", srvName, "orbit_board_post"), Options: opts,
+			SessionId: sid, ToolCall: lazyOrbitCall("tc_lazy_send", srvName, "orbit_send_child"), Options: opts,
 		})
 		if err != nil {
 			return acp.PromptResponse{}, err

@@ -37,7 +37,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 
 	mux := http.NewServeMux()
 	for _, action := range []string{
-		"spawn", "list", "send", "read", "cancel", "board-read", "board-post",
+		"spawn", "list", "send", "read", "cancel",
 		"bus-say", "bus-read", "bus-news", "bus-subscribe", "bus-schedule",
 	} {
 		act := action
@@ -78,8 +78,6 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"orbit_send_child","arguments":{"child_task_id":"tsk_c1","message":"Add tests","mode":"steer"}}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"orbit_read_child","arguments":{"child_task_id":"tsk_c1","limit":5}}}`,
 		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"orbit_cancel_child","arguments":{"child_task_id":"tsk_c1","reason":"done"}}}`,
-		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"orbit_board_read","arguments":{"limit":25,"before_seq":100}}}`,
-		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"orbit_board_post","arguments":{"body":"API contract ready","target_mention":"@parent","pinned":true}}}`,
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Progress update","priority":"urgent","idempotency_key":"k1"}}}`,
 		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":15,"include_read":true,"msg_id":"msg_claim_42"}}}`,
 		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"webhook:ci","limit":10,"peek":true}}}`,
@@ -95,9 +93,9 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(stdoutBuf.String()), "\n")
-	// 17 requests minus 1 notification = 16 responses
-	if len(lines) != 16 {
-		t.Fatalf("expected 16 JSON-RPC responses, got %d:\n%s", len(lines), stdoutBuf.String())
+	// 15 requests minus 1 notification = 14 responses
+	if len(lines) != 14 {
+		t.Fatalf("expected 14 JSON-RPC responses, got %d:\n%s", len(lines), stdoutBuf.String())
 	}
 
 	// Verify initialize (id=1)
@@ -109,7 +107,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		t.Fatalf("bad initialize response: %s", lines[0])
 	}
 
-	// Verify tools/list (id=3) has 12 tools (7 Orbit sub-session/board + 5 Session Bus tools)
+	// Verify tools/list (id=3) has 10 tools (5 Orbit sub-session + 5 Session Bus tools)
 	var listResp struct {
 		ID     int `json:"id"`
 		Result struct {
@@ -119,8 +117,8 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[2]), &listResp); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 12 {
-		t.Fatalf("expected 12 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("expected 10 tools, got %d", len(listResp.Result.Tools))
 	}
 	wantNames := []string{
 		"orbit_spawn_child",
@@ -128,8 +126,6 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		"orbit_send_child",
 		"orbit_read_child",
 		"orbit_cancel_child",
-		"orbit_board_read",
-		"orbit_board_post",
 		"bus_say",
 		"bus_read",
 		"bus_news",
@@ -139,7 +135,6 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	wantReadOnly := map[string]bool{
 		"orbit_list_children": true,
 		"orbit_read_child":    true,
-		"orbit_board_read":    true,
 		"bus_read":            true,
 		"bus_news":            true,
 	}
@@ -230,12 +225,6 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if seenCalls["cancel"]["childTaskId"] != "tsk_c1" || seenCalls["cancel"]["reason"] != "done" {
 		t.Fatalf("unexpected cancel call payload: %+v", seenCalls["cancel"])
 	}
-	if seenCalls["board-read"]["limit"] != float64(25) || seenCalls["board-read"]["beforeSeq"] != float64(100) {
-		t.Fatalf("unexpected board-read call payload: %+v", seenCalls["board-read"])
-	}
-	if seenCalls["board-post"]["body"] != "API contract ready" || seenCalls["board-post"]["targetMention"] != "@parent" || seenCalls["board-post"]["pinned"] != true {
-		t.Fatalf("unexpected board-post call payload: %+v", seenCalls["board-post"])
-	}
 	if seenCalls["bus-say"]["to"] != "user" || seenCalls["bus-say"]["body"] != "Progress update" || seenCalls["bus-say"]["priority"] != "urgent" {
 		t.Fatalf("unexpected bus-say call payload: %+v", seenCalls["bus-say"])
 	}
@@ -259,8 +248,8 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 			IsError bool `json:"isError"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[15]), &errToolResp); err != nil || !errToolResp.Result.IsError {
-		t.Fatalf("expected isError=true for missing goal, got: %s", lines[15])
+	if err := json.Unmarshal([]byte(lines[13]), &errToolResp); err != nil || !errToolResp.Result.IsError {
+		t.Fatalf("expected isError=true for missing goal, got: %s", lines[13])
 	}
 }
 
@@ -360,8 +349,8 @@ func (c *captureBackend) CallDelegate(_ context.Context, action string, payload 
 }
 
 func TestMCPServer_QueueControlsAndBusSayExtensions(t *testing.T) {
-	if got := len(ToolDefinitions()); got != 12 {
-		t.Fatalf("MCP tool budget invariant violated: got %d tools, want strictly 12", got)
+	if got := len(ToolDefinitions()); got != 10 {
+		t.Fatalf("MCP tool budget invariant violated: got %d tools, want strictly 10", got)
 	}
 	cb := &captureBackend{}
 	srv := New(cb, &bytes.Buffer{})
@@ -457,7 +446,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			profile: ProfileTop,
 			wantNames: []string{
 				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child",
-				"orbit_cancel_child", "orbit_board_read", "orbit_board_post",
+				"orbit_cancel_child",
 				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
 			},
 		},
@@ -465,7 +454,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			profile: ProfileChild,
 			wantNames: []string{
 				"orbit_list_children", "orbit_send_child", "orbit_read_child",
-				"orbit_board_read", "orbit_board_post", "bus_say", "bus_read",
+				"bus_say", "bus_read",
 			},
 			disallowed: []string{"orbit_spawn_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
 		},
@@ -473,7 +462,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			profile: ProfileReviewer,
 			wantNames: []string{
 				"orbit_list_children", "orbit_read_child",
-				"orbit_board_read", "orbit_board_post", "bus_say", "bus_read",
+				"bus_say", "bus_read",
 			},
 			disallowed: []string{"orbit_spawn_child", "orbit_send_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
 		},
@@ -483,7 +472,6 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child", "orbit_cancel_child",
 				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
 			},
-			disallowed: []string{"orbit_board_read", "orbit_board_post"},
 		},
 	}
 
@@ -534,7 +522,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				}
 			}
 
-			if tc.profile != ProfileTop {
+			if tc.profile != ProfileTop && tc.profile != ProfilePA {
 				profRaw, _ := json.Marshal(ToolDefinitionsForProfile(tc.profile))
 				if len(profRaw) >= len(topRaw) {
 					t.Fatalf("expected profile %s bytes (%d) < top bytes (%d)", tc.profile, len(profRaw), len(topRaw))
@@ -561,6 +549,26 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				t.Fatalf("profile %s out-of-profile calls must not hit backend, got %+v", tc.profile, cb.calls)
 			}
 		})
+	}
+
+	// Retired board tools must be rejected as unknown tools even in ProfileTop.
+	cb := &captureBackend{}
+	srv := NewWithProfile(cb, ProfileTop, &bytes.Buffer{})
+	var retiredOut bytes.Buffer
+	retiredReqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"orbit_board_read","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"orbit_board_post","arguments":{"body":"hi"}}}`,
+	}, "\n") + "\n"
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(retiredReqs), &retiredOut); err != nil {
+		t.Fatalf("ServeStdio retired board tools: %v", err)
+	}
+	for _, ln := range strings.Split(strings.TrimSpace(retiredOut.String()), "\n") {
+		if !strings.Contains(ln, `"isError":true`) || !strings.Contains(ln, "unknown tool") {
+			t.Fatalf("expected unknown tool error for retired board tool, got: %s", ln)
+		}
+	}
+	if len(cb.calls) != 0 {
+		t.Fatalf("retired board tool calls must never hit backend, got %+v", cb.calls)
 	}
 }
 

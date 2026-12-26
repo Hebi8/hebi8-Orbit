@@ -253,8 +253,8 @@ func TestCLIMCPServe_ProfileFlagAndEnv(t *testing.T) {
 	}
 
 	t.Setenv("ORBIT_MCP_PROFILE", "reviewer")
-	if got := listTools(nil); len(got) != 6 {
-		t.Fatalf("ORBIT_MCP_PROFILE=reviewer: got %d tools (%v), want 6", len(got), got)
+	if got := listTools(nil); len(got) != 4 {
+		t.Fatalf("ORBIT_MCP_PROFILE=reviewer: got %d tools (%v), want 4", len(got), got)
 	}
 	if got := listTools([]string{"--profile", "pa"}); len(got) != 10 {
 		t.Fatalf("--profile pa override: got %d tools (%v), want 10", len(got), got)

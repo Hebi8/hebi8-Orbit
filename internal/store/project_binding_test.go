@@ -174,8 +174,12 @@ func TestScratchTaskAndBindToRealProject(t *testing.T) {
 	}
 	tid := created.Task.TaskID
 
-	if _, _, err := s.PostBoardMessage(ctx, tid, "human", "@researcher", "check options", "ext-1"); err != nil {
-		t.Fatalf("PostBoardMessage failed: %v", err)
+	// Seed a historical board_messages row directly in SQLite to verify upgrade-safe FK migration on bind.
+	if _, err := s.WriteDB().ExecContext(ctx, `
+		INSERT INTO board_messages (message_id, task_id, project_id, author_name, body, status, created_at)
+		VALUES ('bms_hist_1', ?, ?, 'human', 'historical row', 'posted', 1)
+	`, tid, protocol.ScratchProjectID); err != nil {
+		t.Fatalf("seed historical board_message failed: %v", err)
 	}
 	if _, _, err := s.EnqueuePendingInput(ctx, tid, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "next step", nil, "human"); err != nil {
 		t.Fatalf("EnqueuePendingInput failed: %v", err)
@@ -205,9 +209,9 @@ func TestScratchTaskAndBindToRealProject(t *testing.T) {
 	if err != nil || len(srcs) != 1 || srcs[0].ProjectID != "proj-a" {
 		t.Fatalf("expected source migrated to proj-a, got %+v err=%v", srcs, err)
 	}
-	board, err := s.GetTaskBoard(ctx, tid)
-	if err != nil || len(board.Messages) != 1 || board.Messages[0].ProjectID != "proj-a" {
-		t.Fatalf("expected board message migrated to proj-a, got %+v err=%v", board, err)
+	var migratedBoardProj string
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT project_id FROM board_messages WHERE message_id = 'bms_hist_1'`).Scan(&migratedBoardProj); err != nil || migratedBoardProj != "proj-a" {
+		t.Fatalf("expected historical board_messages row migrated to proj-a, got %q err=%v", migratedBoardProj, err)
 	}
 
 	// Rebinding a non-_scratch task must return ErrConflict

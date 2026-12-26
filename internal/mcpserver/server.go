@@ -103,7 +103,7 @@ func (b *SocketBackend) CallDelegate(ctx context.Context, action string, payload
 }
 
 // Server implements a lightweight JSON-RPC 2.0 stdio MCP server exposing Orbit
-// sub-session, board, and session bus tools scoped by profile.
+// sub-session and session bus tools scoped by profile.
 type Server struct {
 	backend DelegateBackend
 	profile string
@@ -182,8 +182,6 @@ var profileAllowedTools = map[string]map[string]bool{
 		"orbit_send_child":    true,
 		"orbit_read_child":    true,
 		"orbit_cancel_child":  true,
-		"orbit_board_read":    true,
-		"orbit_board_post":    true,
 		"bus_say":             true,
 		"bus_read":            true,
 		"bus_news":            true,
@@ -194,16 +192,12 @@ var profileAllowedTools = map[string]map[string]bool{
 		"orbit_list_children": true,
 		"orbit_send_child":    true,
 		"orbit_read_child":    true,
-		"orbit_board_read":    true,
-		"orbit_board_post":    true,
 		"bus_say":             true,
 		"bus_read":            true,
 	},
 	ProfileReviewer: {
 		"orbit_list_children": true,
 		"orbit_read_child":    true,
-		"orbit_board_read":    true,
-		"orbit_board_post":    true,
 		"bus_say":             true,
 		"bus_read":            true,
 	},
@@ -229,8 +223,8 @@ func isToolAllowedInProfile(profile, name string) bool {
 	return profileAllowedTools[NormalizeProfile(profile)][name]
 }
 
-// ToolDefinitions returns the built-in 12-tool catalog exposed by h8o mcp-serve
-// (7 Orbit sub-session/board tools + 5 Session Bus tools).
+// ToolDefinitions returns the built-in 10-tool catalog exposed by h8o mcp-serve
+// (5 Orbit sub-session tools + 5 Session Bus tools).
 func ToolDefinitions() []mcpToolDef {
 	return ToolDefinitionsForProfile(ProfileTop)
 }
@@ -364,32 +358,6 @@ func allToolDefinitions() []mcpToolDef {
 					"reason":        map[string]any{"type": "string", "description": "Cancellation reason"},
 				},
 				"required": []string{"child_task_id"},
-			},
-		},
-		{
-			Name:        "orbit_board_read",
-			Description: "Read recent messages and member states from the task-group Board.",
-			Annotations: readOnly(),
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"before_seq": map[string]any{"type": "integer", "description": "Return messages strictly before this seq"},
-					"limit":      map[string]any{"type": "integer", "description": "Max messages (default 50)"},
-				},
-			},
-		},
-		{
-			Name:        "orbit_board_post",
-			Description: "Post an update, decision, or pinned brief to the task-group Board.",
-			Annotations: coord(),
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"body":           map[string]any{"type": "string", "description": "Message body"},
-					"target_mention": map[string]any{"type": "string", "description": "Optional @mention (sibling title/taskId or @parent)"},
-					"pinned":         map[string]any{"type": "boolean", "description": "Pin as Group Charter/brief projected to children"},
-				},
-				"required": []string{"body"},
 			},
 		},
 		{
@@ -795,32 +763,6 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 		if v := strArg(args, "reason"); v != "" {
 			payload["reason"] = v
-		}
-
-	case "orbit_board_read":
-		action = "board-read"
-		payload = map[string]any{}
-		if n, ok := intArg(args, "before_seq", "beforeSeq"); ok && n > 0 {
-			payload["beforeSeq"] = n
-		}
-		if n, ok := intArg(args, "limit"); ok && n > 0 {
-			payload["limit"] = n
-		}
-
-	case "orbit_board_post":
-		body := strArg(args, "body", "message")
-		if body == "" {
-			return "body is required", true
-		}
-		action = "board-post"
-		payload = map[string]any{
-			"body": body,
-		}
-		if v := strArg(args, "target_mention", "targetMention", "target"); v != "" {
-			payload["targetMention"] = v
-		}
-		if v, ok := boolArg(args, "pinned"); ok && v {
-			payload["pinned"] = true
 		}
 
 	case "bus_say":

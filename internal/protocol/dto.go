@@ -602,7 +602,6 @@ type TaskTimelineResponse struct {
 	Approvals          []ApprovalView           `json:"approvals"`
 	Sources            []TaskSource             `json:"sources"`
 	BoardMembers       []BoardMemberCursor      `json:"boardMembers"`
-	BoardMessageCount  int                      `json:"boardMessageCount,omitempty"`
 	Events             []EventRecord            `json:"events"`
 	SnapshotSeq        int64                    `json:"snapshotSeq,omitempty"`
 	RecentAttemptRaw   map[string][]EventRecord `json:"recentAttemptRaw,omitempty"`
@@ -813,21 +812,6 @@ type PendingInput struct {
 	DispatchedAttemptID string             `json:"dispatchedAttemptId,omitempty"`
 }
 
-// BoardMessage is one monotonic #seq message on a task's shared queue message board.
-type BoardMessage struct {
-	Seq           int64              `json:"seq"`
-	MessageID     string             `json:"messageId"`
-	TaskID        string             `json:"taskId"`
-	ProjectID     string             `json:"projectId"`
-	AuthorName    string             `json:"authorName"`
-	TargetMention string             `json:"targetMention,omitempty"`
-	Body          string             `json:"body"`
-	Status        BoardMessageStatus `json:"status"`
-	ExternalKey   string             `json:"externalKey,omitempty"`
-	Pinned        bool               `json:"pinned,omitempty"`
-	CreatedAt     int64              `json:"createdAt"`
-}
-
 // BoardMemberCursor tracks a native swarm or cross-machine worker on a task's board.
 type BoardMemberCursor struct {
 	TaskID            string           `json:"taskId"`
@@ -844,15 +828,6 @@ type BoardMemberCursor struct {
 	Brief             string           `json:"brief,omitempty"`
 	ExternalSessionID string           `json:"externalSessionId,omitempty"`
 	UpdatedAt         int64            `json:"updatedAt"`
-}
-
-// TaskBoardResponse is returned by GET /api/tasks/:taskId/board.
-type TaskBoardResponse struct {
-	TaskID    string              `json:"taskId"`
-	LatestSeq int64               `json:"latestSeq"`
-	HasMore   bool                `json:"hasMore,omitempty"`
-	Members   []BoardMemberCursor `json:"members"`
-	Messages  []BoardMessage      `json:"messages"`
 }
 
 // WorkerStreamResponse is returned by GET /api/tasks/:taskId/workers/:workerName/stream.
@@ -1234,14 +1209,6 @@ type DispatchAnnotationsResponse struct {
 	PendingInput *PendingInput `json:"pendingInput,omitempty"`
 	ForkedTaskID string        `json:"forkedTaskId,omitempty"`
 	Dispatched   bool          `json:"dispatched"`
-}
-
-// PostBoardMessageRequest posts a message (optionally with @worker mention) to a task's board.
-type PostBoardMessageRequest struct {
-	AuthorName    string `json:"authorName,omitempty"`
-	TargetMention string `json:"targetMention,omitempty"`
-	Body          string `json:"body"`
-	Pinned        bool   `json:"pinned,omitempty"`
 }
 
 // DecideApprovalRequest submits a human decision against a pending approval.

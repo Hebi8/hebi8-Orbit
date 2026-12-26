@@ -220,9 +220,6 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 	for _, redeliver := range welcome.Reconcile.RedeliverApprovals {
 		r.HandleApprovalDecision(redeliver)
 	}
-	for _, pendingBM := range welcome.Reconcile.PendingBoardMessages {
-		r.HandleBoardMessage(pendingBM)
-	}
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
@@ -491,11 +488,6 @@ func (r *Runner) connectAndServeWS(ctx context.Context) error {
 					Expired:       f.Expired,
 					Elicitation:   f.Elicitation,
 				})
-			}
-		case protocol.RunnerMsgBoardMessage:
-			var f protocol.BoardMessageDispatchFrame
-			if json.Unmarshal(data, &f) == nil {
-				go r.HandleBoardMessage(f)
 			}
 		case protocol.RunnerMsgSessionClose:
 			var f protocol.SessionCloseFrame

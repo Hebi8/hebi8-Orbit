@@ -1068,23 +1068,6 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			return err
 		}
 
-		// B16: If this queued input originated from a board @mention, mark that board message consumed now.
-		if bmID := stringField(pi.Payload, "boardMessageId"); bmID != "" {
-			bmTaskID := stringField(pi.Payload, "boardTaskId")
-			if bmTaskID == "" {
-				bmTaskID = p.TaskID
-			}
-			bmMember := stringField(pi.Payload, "boardMemberName")
-			bmWorkerID := stringField(pi.Payload, "boardWorkerTaskId")
-			if bmWorkerID == "" && p.TaskID != bmTaskID {
-				bmWorkerID = p.TaskID
-			}
-			bmSeq := int64Field(pi.Payload, "boardSeq")
-			if evBM, err := markBoardMessageConsumedTx(ctx, tx, bmTaskID, bmID, bmSeq, bmMember, bmWorkerID, now); err == nil && evBM != nil {
-				events = append(events, *evBM)
-			}
-		}
-
 		pi.State = protocol.PendingInputDispatched
 		pi.DispatchedAttemptID = att.AttemptID
 		pi.UpdatedAt = now

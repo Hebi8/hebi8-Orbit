@@ -170,10 +170,6 @@ type attemptContext struct {
 	tracker                  *ActiveSwarmTracker
 	pendingApprovals         map[string]*pendingApprovalHandle
 	ackPendingWG             sync.WaitGroup
-	boardQueue               []protocol.BoardMessageDispatchFrame
-	boardDelivered           map[string]bool
-	boardQueuedIDs           map[string]bool
-	boardDraining            bool
 	steeringQueue            []protocol.AttemptInjectFrame
 	steeringSeen             map[string]bool
 	steeringDraining         bool

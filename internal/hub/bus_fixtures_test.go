@@ -59,15 +59,16 @@ func shortTestDir(t *testing.T, prefix string) string {
 }
 
 type busHubTestEnv struct {
-	srv         *hub.Server
-	st          *store.Store
-	ts          *httptest.Server
-	dataDir     string
-	runnerToken string
-	runnerConn  *websocket.Conn
-	dispatches  <-chan protocol.AttemptDispatchFrame
-	maintCancel context.CancelFunc
-	maintWG     *sync.WaitGroup
+	srv           *hub.Server
+	st            *store.Store
+	ts            *httptest.Server
+	dataDir       string
+	runnerToken   string
+	runnerConn    *websocket.Conn
+	dispatches    <-chan protocol.AttemptDispatchFrame
+	sessionCloses <-chan protocol.SessionCloseFrame
+	maintCancel   context.CancelFunc
+	maintWG       *sync.WaitGroup
 }
 
 func setupBusHubEnv(t *testing.T) *busHubTestEnv {
@@ -222,10 +223,11 @@ func newHubFixture(t *testing.T, multiProject, withBusDaemon bool) *busHubTestEn
 	}
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
-	conn, dispatches := dialTestRunnerWSCaptureDispatches(t, ctx, wsURL, "hub-node", "run_bus_1", env.runnerToken, adapters...)
+	conn, dispatches, sessionCloses := dialTestRunnerWSCaptureFrames(t, ctx, wsURL, "hub-node", "run_bus_1", env.runnerToken, adapters...)
 	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
 	env.runnerConn = conn
 	env.dispatches = dispatches
+	env.sessionCloses = sessionCloses
 	return env
 }
 

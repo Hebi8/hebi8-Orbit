@@ -610,14 +610,14 @@ func TestHumanNotificationManualMuteSurvivesInteractionsAndManualSubscribe(t *te
 	}
 }
 
-func TestDelayedInTurnDrainPreservesUnreadReplyAndBoardPostClearsAndEmitsSync(t *testing.T) {
+func TestDelayedInTurnDrainPreservesUnreadReply(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	st := openHumanNotifyStore(t)
 
 	created, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:          "demo-app",
-		Title:              "Delayed Inject And Board Sync",
+		Title:              "Delayed Inject Unread Guard",
 		Goal:               "Run long task",
 		RequiredCapability: "primary-dev",
 		Adapter:            protocol.AdapterAgy,
@@ -664,37 +664,6 @@ func TestDelayedInTurnDrainPreservesUnreadReplyAndBoardPostClearsAndEmitsSync(t 
 	}
 	if !afterDrain.HumanUnread || afterDrain.HumanNotifySeq != sayEv.Seq {
 		t.Fatalf("delayed in-turn drain MUST NOT clear unread reply sent after submission: %+v", afterDrain)
-	}
-
-	// 4. Human posts a normal board message -> self-ack clears unread AND records EventTaskHumanNotifyUpdated for other clients.
-	beforeBoardSeq, err := st.MaxEventSeq(ctx)
-	if err != nil {
-		t.Fatalf("MaxEventSeq: %v", err)
-	}
-	if _, _, err := st.PostBoardMessage(ctx, taskID, "human", "", "Saw the update on board", "board-sync-1"); err != nil {
-		t.Fatalf("PostBoardMessage: %v", err)
-	}
-	afterBoard, err := st.GetTask(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTask after board post: %v", err)
-	}
-	if afterBoard.HumanUnread {
-		t.Fatalf("board post self-ack should clear humanUnread, got %+v", afterBoard)
-	}
-	evs, err := st.ListEventsPage(ctx, beforeBoardSeq, 0, 20)
-	if err != nil {
-		t.Fatalf("ListEventsPage: %v", err)
-	}
-	foundSyncEv := false
-	for _, ev := range evs {
-		if ev.Kind == protocol.EventTaskHumanNotifyUpdated && ev.Payload["taskId"] == taskID {
-			if unread, _ := ev.Payload["humanUnread"].(bool); !unread {
-				foundSyncEv = true
-			}
-		}
-	}
-	if !foundSyncEv {
-		t.Fatalf("expected board post self-ack to emit EventTaskHumanNotifyUpdated(humanUnread=false), got events=%+v", evs)
 	}
 }
 

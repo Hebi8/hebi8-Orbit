@@ -178,11 +178,10 @@ type ApprovalDecisionPayload struct {
 // HubWelcomeReconcile carries continuous outbox watermarks, stale attempt aborts,
 // authoritative lease expirations, and pending approval decisions to redeliver after a transient disconnect.
 type HubWelcomeReconcile struct {
-	AckedOutboxByAttempt  map[string]int64            `json:"ackedOutboxByAttempt"`
-	LeaseExpiresByAttempt map[string]int64            `json:"leaseExpiresByAttempt,omitempty"`
-	AbortAttemptIDs       []string                    `json:"abortAttemptIds"`
-	RedeliverApprovals    []ApprovalDecisionPayload   `json:"redeliverApprovals"`
-	PendingBoardMessages  []BoardMessageDispatchFrame `json:"pendingBoardMessages,omitempty"`
+	AckedOutboxByAttempt  map[string]int64          `json:"ackedOutboxByAttempt"`
+	LeaseExpiresByAttempt map[string]int64          `json:"leaseExpiresByAttempt,omitempty"`
+	AbortAttemptIDs       []string                  `json:"abortAttemptIds"`
+	RedeliverApprovals    []ApprovalDecisionPayload `json:"redeliverApprovals"`
 }
 
 // HubWelcomeFrame is Hub's reconciliation response to runner.hello.
@@ -283,18 +282,6 @@ type ApprovalDecisionFrame struct {
 	DecidedBy     ApprovalDecidedBy    `json:"decidedBy"`
 	Expired       bool                 `json:"expired,omitempty"`
 	Elicitation   *ElicitationDecision `json:"elicitation,omitempty"`
-}
-
-// BoardMessageDispatchFrame delivers a web @worker board message to an active native Swarm coordinator.
-type BoardMessageDispatchFrame struct {
-	Type          RunnerWSMessageType `json:"type"`
-	TaskID        string              `json:"taskId"`
-	AttemptID     string              `json:"attemptId"`
-	MessageID     string              `json:"messageId"`
-	Seq           int64               `json:"seq"`
-	AuthorName    string              `json:"authorName"`
-	TargetMention string              `json:"targetMention,omitempty"`
-	Body          string              `json:"body"`
 }
 
 // SessionCloseFrame instructs a Runner to close an idle ACP worker session cleanly.

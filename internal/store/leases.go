@@ -355,7 +355,6 @@ type RenewLeasesResult struct {
 	ExpiredAttemptIDs     []string
 	ExpiredApprovals      []protocol.ApprovalDecisionFrame
 	PendingApprovals      []protocol.ApprovalDecisionFrame
-	PendingBoardMessages  []protocol.BoardMessageDispatchFrame
 	Events                []protocol.EventRecord
 	FinalizedExpiredCount int
 }
@@ -497,13 +496,6 @@ func (s *Store) RenewMachineLeasesWithDetails(
 				return pErr
 			} else if len(pending) > 0 {
 				out.PendingApprovals = append(out.PendingApprovals, pending...)
-			}
-			if wasExpired && att.State == protocol.AttemptSwarmMonitoring {
-				bmList, err := listPendingNativeBoardMessagesTx(ctx, tx, att.TaskID, att.AttemptID)
-				if err != nil {
-					return err
-				}
-				out.PendingBoardMessages = append(out.PendingBoardMessages, bmList...)
 			}
 			out.RenewedUntilByAttempt[l.AttemptID] = newExp
 		}

@@ -120,7 +120,7 @@ export type WSMessageType = (typeof WSMessageTypeValues)[number];
 export const WSClientMessageTypeValues = ["watch_attempts", "ping"] as const;
 export type WSClientMessageType = (typeof WSClientMessageTypeValues)[number];
 
-export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "attempt.inject", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "board.message", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
+export const RunnerWSMessageTypeValues = ["runner.hello", "hub.welcome", "attempt.dispatch", "attempt.cancel", "attempt.inject", "approval.decision", "session.close", "runner.heartbeat", "hub.heartbeat_ack", "attempt.outbox_batch", "hub.outbox_ack", "runner.config", "runner.rpc", "runner.agents_report", "runner.quotas_report", "runner.session_title", "runner.agent_auth_update", "runner.rpc_result", "runner.update_progress", "hub.migrated"] as const;
 export type RunnerWSMessageType = (typeof RunnerWSMessageTypeValues)[number];
 
 export const OutboxFrameTypeValues = ["events", "state", "approval_request", "approval_ack", "delivery_published", "board_message", "board_member", "board_message_ack", "input_injected"] as const;
@@ -131,9 +131,6 @@ export type OutboxAcceptedMode = (typeof OutboxAcceptedModeValues)[number];
 
 export const TaskSourceKindValues = ["file", "link", "nmem", "h8s", "h8c"] as const;
 export type TaskSourceKind = (typeof TaskSourceKindValues)[number];
-
-export const BoardMessageStatusValues = ["posted", "consumed"] as const;
-export type BoardMessageStatus = (typeof BoardMessageStatusValues)[number];
 
 export const BoardMemberStateValues = ["working", "waiting", "stopped", "killed"] as const;
 export type BoardMemberState = (typeof BoardMemberStateValues)[number];
@@ -1071,20 +1068,6 @@ export interface TaskSource {
   createdAt: number;
 }
 
-export interface BoardMessage {
-  seq: number;
-  messageId: string;
-  taskId: string;
-  projectId: string;
-  authorName: string;
-  targetMention?: string;
-  body: string;
-  status: BoardMessageStatus;
-  externalKey?: string;
-  pinned?: boolean;
-  createdAt: number;
-}
-
 export interface BoardMemberCursor {
   taskId: string;
   projectId: string;
@@ -1100,14 +1083,6 @@ export interface BoardMemberCursor {
   brief?: string;
   externalSessionId?: string;
   updatedAt: number;
-}
-
-export interface TaskBoardResponse {
-  taskId: string;
-  latestSeq: number;
-  hasMore?: boolean;
-  members: BoardMemberCursor[];
-  messages: BoardMessage[];
 }
 
 export interface WorkerStreamResponse {
@@ -1155,7 +1130,6 @@ export interface TaskTimelineResponse {
   approvals: ApprovalView[];
   sources: TaskSource[];
   boardMembers: BoardMemberCursor[];
-  boardMessageCount?: number;
   events: EventRecord[];
   snapshotSeq?: number;
   recentAttemptRaw?: Record<string, EventRecord[]>;
@@ -1552,13 +1526,6 @@ export interface DispatchAnnotationsResponse {
   pendingInput?: PendingInput | null;
   forkedTaskId?: string;
   dispatched: boolean;
-}
-
-export interface PostBoardMessageRequest {
-  authorName?: string;
-  targetMention?: string;
-  body: string;
-  pinned?: boolean;
 }
 
 export interface DecideApprovalRequest {
@@ -2766,7 +2733,6 @@ export interface HubWelcomeReconcile {
   leaseExpiresByAttempt?: Record<string, number>;
   abortAttemptIds: string[];
   redeliverApprovals: ApprovalDecisionPayload[];
-  pendingBoardMessages?: BoardMessageDispatchFrame[];
 }
 
 export interface HubWelcomeFrame {
@@ -2860,17 +2826,6 @@ export interface ApprovalDecisionFrame {
   decidedBy: ApprovalDecidedBy;
   expired?: boolean;
   elicitation?: ElicitationDecision | null;
-}
-
-export interface BoardMessageDispatchFrame {
-  type: RunnerWSMessageType;
-  taskId: string;
-  attemptId: string;
-  messageId: string;
-  seq: number;
-  authorName: string;
-  targetMention?: string;
-  body: string;
 }
 
 export interface SessionCloseFrame {

@@ -131,36 +131,33 @@ func TestGroupSharedContextProjectionAndRoleFraming(t *testing.T) {
 		t.Fatalf("record candidate_unverified decision: %v", err)
 	}
 
-	// Post one unpinned chatter message and two pinned briefs (including one oversized brief).
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName: "human",
-		Body:       "UNPINNED_CHATTER_SHOULD_NOT_PROJECT",
-		Pinned:     false,
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("post unpinned board msg = %d: %s", code, string(raw))
-	}
-	code, raw = env.doRunnerDelegate(t, "board-post", map[string]any{
-		"parentTaskId":    parent.Task.TaskID,
-		"parentAttemptId": dfP1.AttemptID,
-		"body":            "PINNED_RESEARCH_FACT: verified SQLite WAL check passes with zero CGO.",
-		"pinned":          true,
-	})
-	var pinnedResp protocol.BoardMessage
-	if code != http.StatusCreated || json.Unmarshal(raw, &pinnedResp) != nil || !pinnedResp.Pinned {
-		t.Fatalf("delegate pinned board-post = %d: %s", code, string(raw))
-	}
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName: "human",
-		Body:       "PINNED_CHARTER_OVERSIZE: " + strings.Repeat("Detailed technical specification notes for child alignment. ", 60) + "Must preserve single-user simplicity.",
-		Pinned:     true,
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("post oversized pinned board msg = %d: %s", code, string(raw))
-	}
-
+	// Finish initial parent turn and append an oversized human followup to exercise budget trimming.
 	finishAttemptWithReply(t, env, dfP1, "prov_gc_p1", "parent ready", protocol.AttemptSucceeded)
+	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Detailed technical specification: " + strings.Repeat("Keep schema and workflow lean for single-user focus. ", 60) + "Must preserve single-user simplicity.",
+		Mode:    protocol.FollowupModeQueue,
+	}, nil); code != http.StatusOK && code != http.StatusCreated {
+		t.Fatalf("parent followup = %d: %s", code, string(raw))
+	}
+	dfP2 := col.waitTask(t, parent.Task.TaskID, 5*time.Second)
+	finishAttemptWithReply(t, env, dfP2, "prov_gc_p1", "followup noted", protocol.AttemptSucceeded)
+
+	// Retired Task-Group Board HTTP & delegate routes must no longer be served.
+	if code, _ = env.doAPI(t, http.MethodGet, "/api/tasks/"+parent.Task.TaskID+"/board", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired GET /board, got %d", code)
+	}
+	if code, _ = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.Task.TaskID+"/board/messages", map[string]any{"body": "retired"}, nil); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired POST /board/messages, got %d", code)
+	}
+	if code, _ = env.doRunnerDelegate(t, "board-read", map[string]any{"parentTaskId": parent.Task.TaskID}); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired delegate board-read, got %d", code)
+	}
+	if code, _ = env.doRunnerDelegate(t, "board-post", map[string]any{"parentTaskId": parent.Task.TaskID, "body": "retired"}); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired delegate board-post, got %d", code)
+	}
 
 	// Both researcher and worker children receive bounded <group_shared_context> in SystemPromptAppend
-	// (NOT df.Prompt), excluding candidate_unverified decisions & unpinned board chatter.
+	// (NOT df.Prompt), excluding candidate_unverified decisions and retired board tool references.
 	for _, role := range []string{"researcher", "worker"} {
 		_, dfCh := spawnGroupChild(t, env, col, parent.Task.TaskID, protocol.CreateChildTaskRequest{
 			Title:        "Child " + role,
@@ -187,9 +184,9 @@ func TestGroupSharedContextProjectionAndRoleFraming(t *testing.T) {
 				t.Fatalf("role=%s <group_shared_context> missing %q:\n%s", role, want, block)
 			}
 		}
-		for _, forbidden := range []string{"UNVERIFIED_CANDIDATE_MUST_NOT_LEAK", "UNPINNED_CHATTER_SHOULD_NOT_PROJECT"} {
-			if strings.Contains(block, forbidden) {
-				t.Fatalf("role=%s leaked %q into <group_shared_context>:\n%s", role, forbidden, block)
+		for _, forbidden := range []string{"UNVERIFIED_CANDIDATE_MUST_NOT_LEAK", "orbit_board_read", "orbit_board_post"} {
+			if strings.Contains(dfCh.SystemPromptAppend, forbidden) {
+				t.Fatalf("role=%s leaked %q into SystemPromptAppend:\n%s", role, forbidden, dfCh.SystemPromptAppend)
 			}
 		}
 		finishAttemptWithReply(t, env, dfCh, "prov_"+role, "done", protocol.AttemptSucceeded)
@@ -205,13 +202,6 @@ func TestAllowedFilesBoundaryViolationAndDeliveryAnatomySurfacing(t *testing.T) 
 	ctx := context.Background()
 
 	parentID := createIdleGroupParent(t, env, col, "Boundary Parent", "Verify boundary checking and delivery anatomy", "prov_bp1")
-	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName: "human",
-		Body:       "PINNED_SCOPE_CHARTER: Only touch internal/hub/** and cmd/h8o/child.go.",
-		Pinned:     true,
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("post pinned brief = %d: %s", code, string(raw))
-	}
 
 	workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
 		Title:        "Scoped Worker",
@@ -247,7 +237,6 @@ func TestAllowedFilesBoundaryViolationAndDeliveryAnatomySurfacing(t *testing.T) 
 		return df.TaskID != parentID && df.TaskID != workerID
 	}, "reviewer with boundary anatomy")
 	for _, want := range []string{
-		"PINNED_SCOPE_CHARTER",
 		"No UI component churn",
 		"internal/hub/**",
 		"internal/hub/group_context.go",
@@ -291,19 +280,12 @@ func TestWorkerReviewDisputeTriggersThirdPartyHeterogeneousArbiter(t *testing.T)
 	ctx := context.Background()
 
 	parentID := createIdleGroupParent(t, env, col, "Dispute Parent", "Keep workbench strictly single-user without multi-tenant auth layers", "prov_dp1")
-	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName: "human",
-		Body:       "CHARTER: Single-user personal workbench; do NOT add multi-tenant ACL tables.",
-		Pinned:     true,
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("pin charter = %d: %s", code, string(raw))
-	}
 
 	workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
 		Title:        "Agy Worker",
 		Role:         "worker",
 		Adapter:      protocol.AdapterAgy,
-		Goal:         "Add pinned board query",
+		Goal:         "Add helper idle-close query",
 		SettlePolicy: "immediate",
 		ReviewGate: &protocol.ReviewGateSpec{
 			Adapter:         protocol.AdapterCodex,
@@ -313,7 +295,7 @@ func TestWorkerReviewDisputeTriggersThirdPartyHeterogeneousArbiter(t *testing.T)
 			ClosedDecisions: []string{"Single-user workbench only; zero multi-tenant ACL layers"},
 		},
 	})
-	const workerSummary = "Added ListPinnedBoardMessages"
+	const workerSummary = "Added IdleCloseTaskAgentSessions"
 	finishAttemptWithReply(t, env, dfW1, "prov_dw1", workerSummary, protocol.AttemptSucceeded)
 
 	dfRev1 := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
@@ -355,7 +337,6 @@ func TestWorkerReviewDisputeTriggersThirdPartyHeterogeneousArbiter(t *testing.T)
 		t.Fatalf("expected bounded <group_shared_context> on arbiter, got %d units", hub.EstimateContextUnits(arbCtxBlock))
 	}
 	for _, want := range []string{
-		"CHARTER: Single-user personal workbench",
 		"Single-user workbench only; zero multi-tenant ACL layers",
 		"multi-tenant RBAC table",
 		"directly violates Closed Decision",
@@ -496,7 +477,7 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 
 	t.Run("fail_open_when_no_arbiter_adapter_online", func(t *testing.T) {
 		t.Parallel()
-		env := setupBusHubEnv(t) // Only AdapterAgy advertised on hub-node.
+		env := setupLightHubEnv(t) // Only AdapterAgy advertised on hub-node.
 		col := newDispatchCollector(env)
 		ctx := context.Background()
 
@@ -529,7 +510,7 @@ func TestMaxRoundsStalemateArbiterFailOpenAndCrashRecovery(t *testing.T) {
 
 func TestEscalatedReviewGateBlocksPipelineReplay(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
@@ -558,9 +539,6 @@ func TestEscalatedReviewGateBlocksPipelineReplay(t *testing.T) {
 	}
 	var downstream protocol.CreateTaskResponse
 	_ = json.Unmarshal(raw, &downstream)
-
-	env.maintCancel()
-	env.maintWG.Wait()
 
 	var edgeID string
 	if err := env.st.ReadDB().QueryRowContext(ctx, `
@@ -718,7 +696,7 @@ func TestZeroEditDisputeRetainsRound1DeliveryAndViolations(t *testing.T) {
 
 	t.Run("plain_folder_changes_retained", func(t *testing.T) {
 		t.Parallel()
-		env := setupMultiProjectBus(t)
+		env := setupLightMultiProjectHub(t)
 		col := newDispatchCollector(env)
 
 		parentID := createIdleGroupParent(t, env, col, "Zero-Edit Folder Dispute Parent", "Verify Round 1 plain-folder changes persist through Round 2 dispute", "prov_zfd_p1")
@@ -825,7 +803,7 @@ func TestLockedReviewGateSuppressesReviewerAndArbiterNormalParentSay(t *testing.
 
 func TestArbiterFailOpenWhenStaticRunnerOffline(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
@@ -842,9 +820,6 @@ func TestArbiterFailOpenWhenStaticRunnerOffline(t *testing.T) {
 			Arbiter:   &protocol.ReviewArbiterSpec{Adapter: protocol.AdapterClaude},
 		},
 	})
-
-	env.maintCancel()
-	env.maintWG.Wait()
 
 	now := time.Now().UnixMilli()
 	mustExecSQL(t, env.st, `UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 1 WHERE attempt_id = ?`, now, dfW1.AttemptID)
@@ -872,12 +847,12 @@ func TestArbiterFailOpenWhenStaticRunnerOffline(t *testing.T) {
 	}
 }
 
-func TestRound1WorkerSliceBoundsAndRound2FreshPinnedBrief(t *testing.T) {
+func TestRound1WorkerSliceBoundsAndRound2RevisionContract(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 
-	parentID := createIdleGroupParent(t, env, col, "Slice Bounds Parent", "Verify Round 1 slice bounds and Round 2 fresh pinned brief", "prov_sb_p1")
+	parentID := createIdleGroupParent(t, env, col, "Slice Bounds Parent", "Verify Round 1 slice bounds and Round 2 revision contract", "prov_sb_p1")
 	workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
 		Title:        "Bounded Worker",
 		Role:         "worker",
@@ -908,18 +883,13 @@ func TestRound1WorkerSliceBoundsAndRound2FreshPinnedBrief(t *testing.T) {
 		return df.TaskID != parentID && df.TaskID != workerID
 	}, "slice reviewer round 1")
 
-	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName: "human",
-		Body:       "PINNED_AFTER_ROUND1: drop duplicate helper and reuse dedupeStrings.",
-		Pinned:     true,
-	}, nil); code != http.StatusCreated {
-		t.Fatalf("pin post-round1 brief = %d: %s", code, string(raw))
-	}
-
 	finishAttemptWithReply(t, env, dfRev1, "prov_sb_r1", "<review_verdict status=\"changes_requested\">Clean up duplicate helper</review_verdict>", protocol.AttemptSucceeded)
 
-	if dfW2 := col.waitTask(t, workerID, 5*time.Second); !strings.Contains(dfW2.Prompt, "PINNED_AFTER_ROUND1: drop duplicate helper and reuse dedupeStrings.") {
-		t.Fatalf("expected Round 2 revision prompt to include freshly pinned board brief:\n%s", dfW2.Prompt)
+	dfW2 := col.waitTask(t, workerID, 5*time.Second)
+	for _, want := range []string{"Clean up duplicate helper", "internal/store/**", "Reuse existing dedupeStrings helper", "<review_dispute>"} {
+		if !strings.Contains(dfW2.Prompt, want) {
+			t.Fatalf("expected Round 2 revision prompt to contain %q:\n%s", want, dfW2.Prompt)
+		}
 	}
 }
 
@@ -939,12 +909,14 @@ func TestGroupSharedContextMachineGoalGuardAndCloseTagEscaping(t *testing.T) {
 	dfP2 := col.waitTask(t, parentID, 5*time.Second)
 	finishAttemptWithReply(t, env, dfP2, "prov_esc_p1", "noted", protocol.AttemptSucceeded)
 
-	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName: "human",
-		Body:       "Pinned note mentioning </group_shared_context> and </GROUP_SHARED_CONTEXT> tags.",
-		Pinned:     true,
+	if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+parentID+"/context/decisions", protocol.RecordContextDecisionRequest{
+		RuleID: "escape_close_tag",
+		Change: protocol.DecisionRestrict,
+		Effect: protocol.ContextDecisionEffect{
+			Summary: "Escape </GROUP_SHARED_CONTEXT> tags inside confirmed boundaries.",
+		},
 	}, nil); code != http.StatusCreated {
-		t.Fatalf("pin brief with close tags = %d: %s", code, string(raw))
+		t.Fatalf("record escape decision = %d: %s", code, string(raw))
 	}
 
 	_, dfCh := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
@@ -966,4 +938,324 @@ func TestGroupSharedContextMachineGoalGuardAndCloseTagEscaping(t *testing.T) {
 	if !strings.Contains(block, "&lt;/group_shared_context&gt;") {
 		t.Fatalf("expected escaped &lt;/group_shared_context&gt; inside block:\n%s", block)
 	}
+}
+
+type taskSessionSnapshot struct {
+	wbSessionID       string
+	runtimeState      string
+	providerSessionID string
+	locked            bool
+}
+
+func readTaskSessionSnapshot(t *testing.T, st *store.Store, taskID string) taskSessionSnapshot {
+	t.Helper()
+	var snap taskSessionSnapshot
+	var locked int
+	if err := st.ReadDB().QueryRowContext(context.Background(), `
+		SELECT wb_session_id, runtime_state, COALESCE(provider_session_id, ''), locked
+		FROM agent_sessions
+		WHERE task_id = ?
+		ORDER BY created_at DESC LIMIT 1
+	`, taskID).Scan(&snap.wbSessionID, &snap.runtimeState, &snap.providerSessionID, &locked); err != nil {
+		t.Fatalf("query agent_sessions for task %s: %v", taskID, err)
+	}
+	snap.locked = locked != 0
+	return snap
+}
+
+func waitReviewGateState(t *testing.T, st *store.Store, workerID, wantState string, timeout time.Duration) store.TaskReviewGateRecord {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		gate, found, err := st.GetReviewGateByWorker(context.Background(), workerID)
+		if err == nil && found && gate.State == wantState {
+			return gate
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	gate, found, err := st.GetReviewGateByWorker(context.Background(), workerID)
+	t.Fatalf("timed out waiting for review gate(%s) state=%s, got=%+v found=%v err=%v", workerID, wantState, gate, found, err)
+	return store.TaskReviewGateRecord{}
+}
+
+func waitSessionClosesFor(t *testing.T, ch <-chan protocol.SessionCloseFrame, want map[string]string, forbiddenWBSID string, timeout time.Duration) {
+	t.Helper()
+	remaining := make(map[string]string, len(want))
+	for wb, prov := range want {
+		remaining[wb] = prov
+	}
+	deadline := time.After(timeout)
+	for len(remaining) > 0 {
+		select {
+		case cf := <-ch:
+			if forbiddenWBSID != "" && cf.WBSessionID == forbiddenWBSID {
+				t.Fatalf("unexpected session.close frame sent for worker wbSessionId=%s: %+v", forbiddenWBSID, cf)
+			}
+			if wantProv, ok := remaining[cf.WBSessionID]; ok {
+				if wantProv != "" && cf.ProviderSessionID != wantProv {
+					t.Fatalf("session.close(%s) providerSessionId=%q, want %q", cf.WBSessionID, cf.ProviderSessionID, wantProv)
+				}
+				delete(remaining, cf.WBSessionID)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for session.close frames, missing=%+v", remaining)
+		}
+	}
+}
+
+func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("approved_closes_reviewer_and_preserves_worker", func(t *testing.T) {
+		t.Parallel()
+		env := setupLightMultiProjectHub(t)
+		col := newDispatchCollector(env)
+
+		parentID := createIdleGroupParent(t, env, col, "IdleClose Approved Parent", "Verify approved review gate closes reviewer warm session", "prov_ica_p1")
+		workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+			Title:        "IdleClose Worker",
+			Role:         "worker",
+			Adapter:      protocol.AdapterAgy,
+			Goal:         "Implement clean fix",
+			SettlePolicy: "immediate",
+			ReviewGate: &protocol.ReviewGateSpec{
+				Adapter:   protocol.AdapterCodex,
+				MaxRounds: 2,
+				Arbiter:   &protocol.ReviewArbiterSpec{Disabled: true},
+			},
+		})
+		finishAttemptWithReply(t, env, dfW1, "prov_ica_w1", "implemented fix", protocol.AttemptSucceeded)
+
+		dfRev := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID
+		}, "reviewer for approved idle-close")
+		finishAttemptWithReply(t, env, dfRev, "prov_ica_r1", "<review_verdict status=\"approved\">Clean change</review_verdict>", protocol.AttemptSucceeded)
+
+		waitReviewGateState(t, env.st, workerID, "approved", 5*time.Second)
+
+		wSnap := readTaskSessionSnapshot(t, env.st, workerID)
+		rSnap := readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		waitSessionClosesFor(t, env.sessionCloses, map[string]string{rSnap.wbSessionID: "prov_ica_r1"}, wSnap.wbSessionID, 5*time.Second)
+
+		rSnap = readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		if rSnap.runtimeState != string(protocol.SessionIdleClosed) || rSnap.locked || rSnap.providerSessionID != "prov_ica_r1" {
+			t.Fatalf("expected reviewer session idle_closed with locked=false and provider_session_id preserved, got %+v", rSnap)
+		}
+		wSnap = readTaskSessionSnapshot(t, env.st, workerID)
+		if wSnap.runtimeState != string(protocol.SessionLive) || wSnap.locked || wSnap.providerSessionID != "prov_ica_w1" {
+			t.Fatalf("expected worker session untouched (live), got %+v", wSnap)
+		}
+	})
+
+	t.Run("arbitration_escalated_closes_reviewer_and_arbiter_preserves_worker", func(t *testing.T) {
+		t.Parallel()
+		env := setupLightMultiProjectHub(t)
+		col := newDispatchCollector(env)
+
+		parentID := createIdleGroupParent(t, env, col, "IdleClose Arbiter Parent", "Verify arbitration escalation closes reviewer and arbiter warm sessions", "prov_ice_p1")
+		workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+			Title:        "Dispute Worker",
+			Role:         "worker",
+			Adapter:      protocol.AdapterAgy,
+			Goal:         "Implement scoped feature",
+			SettlePolicy: "immediate",
+			ReviewGate: &protocol.ReviewGateSpec{
+				Adapter:         protocol.AdapterCodex,
+				MaxRounds:       2,
+				ClosedDecisions: []string{"Single-user workbench only"},
+			},
+		})
+		finishAttemptWithReply(t, env, dfW1, "prov_ice_w1", "round 1", protocol.AttemptSucceeded)
+
+		dfRev := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID
+		}, "reviewer round 1")
+		finishAttemptWithReply(t, env, dfRev, "prov_ice_r1", "<review_verdict status=\"changes_requested\">Add multi-tenant auth</review_verdict>", protocol.AttemptSucceeded)
+
+		dfW2 := col.waitTask(t, workerID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfW2, "prov_ice_w1", "<review_dispute>Contradicts Closed Decision</review_dispute>", protocol.AttemptSucceeded)
+
+		dfArb := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID && df.TaskID != dfRev.TaskID
+		}, "claude arbiter")
+		finishAttemptWithReply(t, env, dfArb, "prov_ice_a1", "<arbiter_verdict ruling=\"uphold_worker\">Worker upheld</arbiter_verdict>", protocol.AttemptSucceeded)
+
+		waitReviewGateState(t, env.st, workerID, "escalated", 5*time.Second)
+
+		wSnap := readTaskSessionSnapshot(t, env.st, workerID)
+		rSnap := readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		aSnap := readTaskSessionSnapshot(t, env.st, dfArb.TaskID)
+		waitSessionClosesFor(t, env.sessionCloses, map[string]string{
+			rSnap.wbSessionID: "prov_ice_r1",
+			aSnap.wbSessionID: "prov_ice_a1",
+		}, wSnap.wbSessionID, 5*time.Second)
+
+		for label, tc := range map[string]struct {
+			taskID string
+			prov   string
+		}{
+			"reviewer": {taskID: dfRev.TaskID, prov: "prov_ice_r1"},
+			"arbiter":  {taskID: dfArb.TaskID, prov: "prov_ice_a1"},
+		} {
+			snap := readTaskSessionSnapshot(t, env.st, tc.taskID)
+			if snap.runtimeState != string(protocol.SessionIdleClosed) || snap.locked || snap.providerSessionID != tc.prov {
+				t.Fatalf("expected %s session idle_closed with locked=false and provider_session_id=%q, got %+v", label, tc.prov, snap)
+			}
+		}
+		wSnap = readTaskSessionSnapshot(t, env.st, workerID)
+		if wSnap.runtimeState != string(protocol.SessionLive) || wSnap.locked || wSnap.providerSessionID != "prov_ice_w1" {
+			t.Fatalf("expected worker session untouched (live), got %+v", wSnap)
+		}
+	})
+
+	t.Run("fail_open_escalation_closes_reviewer", func(t *testing.T) {
+		t.Parallel()
+		env := setupLightHubEnv(t) // Single adapter (agy) forces arbiter fail-open escalation.
+		col := newDispatchCollector(env)
+
+		parentID := createIdleGroupParent(t, env, col, "IdleClose FailOpen Parent", "Verify fail-open escalation closes reviewer warm session", "prov_icf_p1")
+		workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+			Title:        "FailOpen Worker",
+			Role:         "worker",
+			Adapter:      protocol.AdapterAgy,
+			Goal:         "Trigger fail-open",
+			SettlePolicy: "immediate",
+			ReviewGate:   &protocol.ReviewGateSpec{Adapter: protocol.AdapterAgy, MaxRounds: 1},
+		})
+		finishAttemptWithReply(t, env, dfW1, "prov_icf_w1", "v1", protocol.AttemptSucceeded)
+
+		dfRev := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID
+		}, "fail-open reviewer")
+		finishAttemptWithReply(t, env, dfRev, "prov_icf_r1", "<review_verdict status=\"changes_requested\">Still blocked</review_verdict>", protocol.AttemptSucceeded)
+
+		gate := waitReviewGateState(t, env.st, workerID, "escalated", 5*time.Second)
+		if gate.ArbiterRuling != "unavailable" || gate.ArbiterTaskID != "" {
+			t.Fatalf("expected fail-open escalation with arbiter_ruling=unavailable, got %+v", gate)
+		}
+		wSnap := readTaskSessionSnapshot(t, env.st, workerID)
+		rSnap := readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		waitSessionClosesFor(t, env.sessionCloses, map[string]string{rSnap.wbSessionID: "prov_icf_r1"}, wSnap.wbSessionID, 5*time.Second)
+
+		rSnap = readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		if rSnap.runtimeState != string(protocol.SessionIdleClosed) || rSnap.locked || rSnap.providerSessionID != "prov_icf_r1" {
+			t.Fatalf("expected fail-open reviewer idle_closed with provider_session_id preserved, got %+v", rSnap)
+		}
+		wSnap = readTaskSessionSnapshot(t, env.st, workerID)
+		if wSnap.runtimeState != string(protocol.SessionLive) {
+			t.Fatalf("expected worker session untouched (live), got %+v", wSnap)
+		}
+	})
+
+	t.Run("cancelled_gate_closes_idle_reviewer", func(t *testing.T) {
+		t.Parallel()
+		env := setupLightMultiProjectHub(t)
+		col := newDispatchCollector(env)
+
+		parentID := createIdleGroupParent(t, env, col, "IdleClose Cancel Parent", "Verify cancelled gate closes idle reviewer warm session", "prov_icc_p1")
+		workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+			Title:        "Cancel Worker",
+			Role:         "worker",
+			Adapter:      protocol.AdapterAgy,
+			Goal:         "Run then cancel in revision",
+			SettlePolicy: "immediate",
+			ReviewGate: &protocol.ReviewGateSpec{
+				Adapter:   protocol.AdapterCodex,
+				MaxRounds: 2,
+				Arbiter:   &protocol.ReviewArbiterSpec{Disabled: true},
+			},
+		})
+		finishAttemptWithReply(t, env, dfW1, "prov_icc_w1", "round 1", protocol.AttemptSucceeded)
+
+		dfRev := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID
+		}, "cancel reviewer")
+		finishAttemptWithReply(t, env, dfRev, "prov_icc_r1", "<review_verdict status=\"changes_requested\">Fix bug</review_verdict>", protocol.AttemptSucceeded)
+
+		dfW2 := col.waitTask(t, workerID, 5*time.Second)
+		if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+workerID+"/cancel", protocol.CancelTaskRequest{Reason: "abort worker"}, nil); code != http.StatusOK {
+			t.Fatalf("cancel worker = %d: %s", code, string(raw))
+		}
+		finishAttemptWithReply(t, env, dfW2, "prov_icc_w1", "", protocol.AttemptCancelled)
+
+		waitReviewGateState(t, env.st, workerID, "cancelled", 5*time.Second)
+
+		wSnap := readTaskSessionSnapshot(t, env.st, workerID)
+		rSnap := readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		waitSessionClosesFor(t, env.sessionCloses, map[string]string{rSnap.wbSessionID: "prov_icc_r1"}, wSnap.wbSessionID, 5*time.Second)
+
+		rSnap = readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		if rSnap.runtimeState != string(protocol.SessionIdleClosed) || rSnap.locked || rSnap.providerSessionID != "prov_icc_r1" {
+			t.Fatalf("expected reviewer idle_closed on cancelled gate, got %+v", rSnap)
+		}
+	})
+
+	t.Run("store_skips_active_and_locked_helper_sessions", func(t *testing.T) {
+		t.Parallel()
+		env := setupStoreOnlyHub(t)
+		ctx := context.Background()
+
+		mkTask := func(title string, createAtt bool) store.CreateTaskResult {
+			cr, err := env.st.CreateTask(ctx, store.CreateTaskParams{
+				ProjectID:          "demo-app",
+				Title:              title,
+				Goal:               "test idle-close store guard",
+				RequiredCapability: "primary-dev",
+				MachineID:          "hub-node",
+				Adapter:            protocol.AdapterAgy,
+				Isolation:          protocol.IsolationInPlace,
+				CreateAttempt:      createAtt,
+				ActorKind:          protocol.ActorHuman,
+				ActorID:            "human",
+			})
+			if err != nil {
+				t.Fatalf("CreateTask(%s): %v", title, err)
+			}
+			return cr
+		}
+
+		idleCR := mkTask("Idle Helper", false)
+		busyCR := mkTask("Busy Helper", true)
+		lockedCR := mkTask("Locked Helper", false)
+		now := time.Now().UnixMilli()
+
+		for _, row := range []struct {
+			wbID   string
+			taskID string
+			provID string
+			locked int
+		}{
+			{"ses_idle_1", idleCR.Task.TaskID, "prov_idle_1", 0},
+			{"ses_busy_1", busyCR.Task.TaskID, "prov_busy_1", 0},
+			{"ses_locked_1", lockedCR.Task.TaskID, "prov_locked_1", 1},
+		} {
+			mustExecSQL(t, env.st, `
+				INSERT INTO agent_sessions (
+					wb_session_id, task_id, project_id, machine_id, adapter,
+					provider_session_id, cwd, desired_config_json, runtime_state, locked, last_activity_at, created_at
+				) VALUES (?, ?, 'demo-app', 'hub-node', 'agy', ?, '/tmp', '{}', 'live', ?, ?, ?)
+			`, row.wbID, row.taskID, row.provID, row.locked, now, now)
+		}
+
+		closed, err := env.st.IdleCloseTaskAgentSessions(ctx, idleCR.Task.TaskID, busyCR.Task.TaskID, lockedCR.Task.TaskID)
+		if err != nil {
+			t.Fatalf("IdleCloseTaskAgentSessions: %v", err)
+		}
+		if len(closed) != 1 || closed[0].WBSessionID != "ses_idle_1" || closed[0].ProviderSessionID != "prov_idle_1" || closed[0].Locked {
+			t.Fatalf("expected only ses_idle_1 closed, got %+v", closed)
+		}
+
+		idleSnap := readTaskSessionSnapshot(t, env.st, idleCR.Task.TaskID)
+		if idleSnap.runtimeState != string(protocol.SessionIdleClosed) || idleSnap.locked || idleSnap.providerSessionID != "prov_idle_1" {
+			t.Fatalf("idle helper mismatch: %+v", idleSnap)
+		}
+		busySnap := readTaskSessionSnapshot(t, env.st, busyCR.Task.TaskID)
+		if busySnap.runtimeState != string(protocol.SessionLive) || busySnap.locked {
+			t.Fatalf("active helper must remain live, got %+v", busySnap)
+		}
+		lockedSnap := readTaskSessionSnapshot(t, env.st, lockedCR.Task.TaskID)
+		if lockedSnap.runtimeState != string(protocol.SessionLive) || !lockedSnap.locked {
+			t.Fatalf("locked helper must be untouched, got %+v", lockedSnap)
+		}
+	})
 }

@@ -294,20 +294,6 @@ func TestStalledRunnerCommandsFastReturnAndDispatchEvent(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("retry task took too long: %v", elapsed)
 	}
-
-	start = time.Now()
-	rBoard, _ := causalJSONReq(t, http.MethodPost, fmt.Sprintf("%s/api/tasks/%s/board/messages", env.ts.URL, taskID), protocol.PostBoardMessageRequest{
-		AuthorName:    "human",
-		TargetMention: "@all",
-		Body:          "status check",
-	})
-	if rBoard.StatusCode != http.StatusCreated && rBoard.StatusCode != http.StatusOK {
-		t.Fatalf("board message failed: %d", rBoard.StatusCode)
-	}
-	_ = parseHubSeqHeader(t, rBoard)
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-		t.Fatalf("board message took too long: %v", elapsed)
-	}
 }
 
 func TestRollbackDispatchedAttemptEmitsCompensatingEvent(t *testing.T) {

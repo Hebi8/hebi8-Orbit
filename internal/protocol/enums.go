@@ -873,7 +873,6 @@ const (
 	RunnerMsgHeartbeatAck    RunnerWSMessageType = "hub.heartbeat_ack"
 	RunnerMsgOutboxBatch     RunnerWSMessageType = "attempt.outbox_batch"
 	RunnerMsgOutboxAck       RunnerWSMessageType = "hub.outbox_ack"
-	RunnerMsgBoardMessage    RunnerWSMessageType = "board.message"
 	RunnerMsgConfig          RunnerWSMessageType = "runner.config"
 	RunnerMsgRPC             RunnerWSMessageType = "runner.rpc"
 	RunnerMsgAgentsReport    RunnerWSMessageType = "runner.agents_report"
@@ -897,7 +896,6 @@ var AllRunnerWSMessageTypes = []RunnerWSMessageType{
 	RunnerMsgHeartbeatAck,
 	RunnerMsgOutboxBatch,
 	RunnerMsgOutboxAck,
-	RunnerMsgBoardMessage,
 	RunnerMsgConfig,
 	RunnerMsgRPC,
 	RunnerMsgAgentsReport,
@@ -1015,21 +1013,6 @@ var AllTaskSourceKinds = []TaskSourceKind{
 }
 
 func (v TaskSourceKind) IsValid() bool { return slices.Contains(AllTaskSourceKinds, v) }
-
-// BoardMessageStatus tracks whether a shared board message has been consumed.
-type BoardMessageStatus string
-
-const (
-	BoardMessagePosted   BoardMessageStatus = "posted"
-	BoardMessageConsumed BoardMessageStatus = "consumed"
-)
-
-var AllBoardMessageStatuses = []BoardMessageStatus{
-	BoardMessagePosted,
-	BoardMessageConsumed,
-}
-
-func (v BoardMessageStatus) IsValid() bool { return slices.Contains(AllBoardMessageStatuses, v) }
 
 // BoardMemberState tracks a swarm or cross-machine worker's live state.
 type BoardMemberState string

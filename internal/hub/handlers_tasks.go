@@ -1544,6 +1544,9 @@ func (s *Server) cancelTaskInternalWithGuards(ctx context.Context, taskID, actor
 			syncIDs = []string{taskID}
 		}
 		s.syncBusTaskTreeFromStore(ctx, syncIDs)
+		for _, sid := range syncIDs {
+			s.idleCloseSettledReviewGateHelpersForTask(ctx, sid)
+		}
 		s.triggerChildNotificationDrainAsync()
 	}
 
@@ -1794,6 +1797,7 @@ func (s *Server) handleDeleteQueueInput(w http.ResponseWriter, r *http.Request) 
 	}
 	s.ackPendingInputMirror(r.Context(), taskID, inputID)
 	s.reconcileTaskQueueAfterEdit(r.Context(), taskID)
+	s.idleCloseSettledReviewGateHelpersForTask(r.Context(), taskID)
 	s.triggerChildNotificationDrainAsync()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "inputId": inputID})
 }
@@ -2018,230 +2022,6 @@ func (s *Server) refreshAttemptViewIfDispatched(ctx context.Context, view protoc
 	return view
 }
 
-func (s *Server) handleGetTaskBoard(w http.ResponseWriter, r *http.Request) {
-	taskID := chi.URLParam(r, "taskId")
-	var beforeSeq int64
-	if raw := strings.TrimSpace(r.URL.Query().Get("beforeSeq")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || v < 0 {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_BEFORE_SEQ", "beforeSeq must be a non-negative integer")
-			return
-		}
-		beforeSeq = v
-	}
-	limit := 200
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_LIMIT", "limit must be a positive integer")
-			return
-		}
-		limit = v
-	}
-	board, err := s.store.GetTaskBoardPage(r.Context(), taskID, beforeSeq, limit)
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
-		return
-	}
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_BOARD_GET", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, board)
-}
-
-func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) {
-	taskID := chi.URLParam(r, "taskId")
-	var req protocol.PostBoardMessageRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
-		return
-	}
-	author := strings.TrimSpace(req.AuthorName)
-	if author == "" {
-		author = "human"
-	}
-	extKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	msg, ev, err := s.store.PostBoardMessage(r.Context(), taskID, author, req.TargetMention, req.Body, extKey, req.Pinned)
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
-		return
-	}
-	if errors.Is(err, store.ErrTaskArchived) {
-		writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", "该会话已归档，请先恢复后再继续执行")
-		return
-	}
-	if errors.Is(err, store.ErrInvalidInput) {
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
-		return
-	}
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_BOARD_POST", err.Error())
-		return
-	}
-	if ev != nil {
-		s.broker.Broadcast(*ev)
-		s.deliverBoardMessageMentions(r.Context(), taskID, &msg, "", actorKindFromContext(r.Context()), actorFromContext(r.Context()))
-	}
-
-	writeJSON(w, http.StatusCreated, msg)
-}
-
-// deliverBoardMessageMentions routes @child, @parent, @all, and native Swarm @member board mentions
-// uniformly for both Web API and Runner delegate posts. Deduplicates by (messageId, targetTaskId)
-// and never wakes senderTaskID to prevent self-trigger loops.
-func (s *Server) deliverBoardMessageMentions(
-	ctx context.Context,
-	boardTaskID string,
-	msg *protocol.BoardMessage,
-	senderTaskID string,
-	actorKind protocol.ActorKind,
-	actorID string,
-) {
-	if msg == nil || msg.Status != protocol.BoardMessagePosted {
-		return
-	}
-	mention := strings.TrimPrefix(strings.TrimSpace(msg.TargetMention), "@")
-	if mention == "" {
-		return
-	}
-	boardTaskID = strings.TrimSpace(boardTaskID)
-	senderTaskID = strings.TrimSpace(senderTaskID)
-	delivered := map[string]bool{}
-	anyConsumed := false
-
-	budgetDeadline := time.Now().Add(runnerFastEnqueueBudget)
-	deliverToTask := func(targetTaskID, boardMemberName, mentionLabel string) {
-		targetTaskID = strings.TrimSpace(targetTaskID)
-		if targetTaskID == "" || targetTaskID == senderTaskID {
-			return
-		}
-		if delivered[targetTaskID] {
-			return
-		}
-		delivered[targetTaskID] = true
-		extra := map[string]any{
-			"boardMessageId":  msg.MessageID,
-			"boardTaskId":     boardTaskID,
-			"boardMemberName": boardMemberName,
-			"boardSeq":        msg.Seq,
-		}
-		if targetTaskID != boardTaskID {
-			extra["boardWorkerTaskId"] = targetTaskID
-		}
-		req := protocol.FollowupTaskRequest{
-			Message: fmt.Sprintf("[Board @%s] %s", mentionLabel, msg.Body),
-			Mode:    protocol.FollowupModeQueue,
-		}
-		fResp, _, _, _, fErr := s.followupTaskInternalWithFastReturn(ctx, targetTaskID, req, protocol.TriggerFollowup, actorKind, actorID, extra, nil, nil, nil, nil, nil, true)
-		if fErr == nil && fResp.Attempt != nil {
-			anyConsumed = true
-		}
-	}
-
-	tryForwardLiveSwarm := func(memberName string) bool {
-		parentTask, err := s.store.GetTask(ctx, boardTaskID)
-		if err != nil || parentTask.ActiveAttemptID == "" {
-			return false
-		}
-		attRec, err := s.store.GetAttemptRecord(ctx, parentTask.ActiveAttemptID)
-		if err != nil || attRec.State != protocol.AttemptSwarmMonitoring || !s.runners.IsConnected(attRec.MachineID) {
-			return false
-		}
-		remaining := time.Until(budgetDeadline)
-		if remaining <= 0 {
-			frame := protocol.BoardMessageDispatchFrame{
-				Type:          protocol.RunnerMsgBoardMessage,
-				AttemptID:     attRec.AttemptID,
-				TaskID:        boardTaskID,
-				MessageID:     msg.MessageID,
-				Seq:           msg.Seq,
-				AuthorName:    msg.AuthorName,
-				TargetMention: memberName,
-				Body:          msg.Body,
-			}
-			go func(machineID string, f protocol.BoardMessageDispatchFrame) {
-				_ = s.runners.SendBoardMessageWithTimeout(machineID, f, runnerFastEnqueueBudget)
-			}(attRec.MachineID, frame)
-			return true
-		}
-		sendErr := s.runners.SendBoardMessageWithTimeout(attRec.MachineID, protocol.BoardMessageDispatchFrame{
-			Type:          protocol.RunnerMsgBoardMessage,
-			AttemptID:     attRec.AttemptID,
-			TaskID:        boardTaskID,
-			MessageID:     msg.MessageID,
-			Seq:           msg.Seq,
-			AuthorName:    msg.AuthorName,
-			TargetMention: memberName,
-			Body:          msg.Body,
-		}, remaining)
-		if sendErr == nil {
-			return true
-		}
-		// Only fall back to creating a followup when proven unsent (disconnected / queue full).
-		// If already enqueued into sendCh and write completion timed out, do NOT duplicate.
-		if !errors.Is(sendErr, ErrRunnerFrameProvenUnsent) {
-			return true
-		}
-		return false
-	}
-
-	switch {
-	case strings.EqualFold(mention, "all"):
-		if children, err := s.store.ListChildTasks(ctx, boardTaskID, false); err == nil {
-			for _, c := range children {
-				if c.TaskID == senderTaskID {
-					continue
-				}
-				label := strings.TrimSpace(c.Title)
-				if label == "" {
-					label = c.TaskID
-				}
-				deliverToTask(c.TaskID, label, "all")
-			}
-		}
-		if boardTaskID != senderTaskID {
-			forwardedLive := false
-			if board, err := s.store.GetTaskBoardPage(ctx, boardTaskID, 0, 1); err == nil {
-				for _, m := range board.Members {
-					if m.WorkerTaskID == "" {
-						forwardedLive = tryForwardLiveSwarm("all")
-						break
-					}
-				}
-			}
-			if !forwardedLive {
-				deliverToTask(boardTaskID, "", "all")
-			}
-		}
-
-	case strings.EqualFold(mention, "parent") || mention == boardTaskID:
-		if boardTaskID != senderTaskID {
-			deliverToTask(boardTaskID, "", "parent")
-		}
-
-	default:
-		target, _ := s.store.ResolveBoardTarget(ctx, boardTaskID, mention)
-		if target != nil && target.WorkerTaskID != "" {
-			deliverToTask(target.WorkerTaskID, target.MemberName, target.MemberName)
-		} else {
-			memberName := mention
-			if target != nil && target.MemberName != "" {
-				memberName = target.MemberName
-			}
-			if !tryForwardLiveSwarm(memberName) {
-				if target != nil || strings.EqualFold(memberName, "coordinator") {
-					deliverToTask(boardTaskID, memberName, memberName)
-				}
-			}
-		}
-	}
-
-	if anyConsumed {
-		msg.Status = protocol.BoardMessageConsumed
-	}
-}
-
 func (s *Server) handleGetWorkerStream(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
 	workerName := chi.URLParam(r, "workerName")
@@ -2404,6 +2184,9 @@ func (s *Server) handleArchiveTask(w http.ResponseWriter, r *http.Request) {
 		s.notifyChildTaskProgressAsync(events)
 	}
 	s.syncBusTaskTreeFromStore(r.Context(), affectedIDs)
+	for _, aid := range affectedIDs {
+		s.idleCloseSettledReviewGateHelpersForTask(r.Context(), aid)
+	}
 	s.triggerChildNotificationDrainAsync()
 	writeJSON(w, http.StatusOK, protocol.ArchiveTaskResponse{Task: task})
 }

@@ -140,7 +140,7 @@ func startLocalSocketServer(
 	}
 
 	for _, action := range []string{
-		"spawn", "list", "send", "read", "cancel", "board-read", "board-post",
+		"spawn", "list", "send", "read", "cancel",
 		"bus-say", "bus-read", "bus-news", "bus-subscribe", "bus-schedule", "bus-hook-check",
 		"context-decision",
 	} {

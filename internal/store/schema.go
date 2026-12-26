@@ -439,7 +439,7 @@ CREATE TABLE IF NOT EXISTS board_messages (
   author_name    TEXT NOT NULL,
   target_mention TEXT,
   body           TEXT NOT NULL,
-  status         TEXT NOT NULL DEFAULT 'posted' CHECK (status IN (%s)),
+  status         TEXT NOT NULL DEFAULT 'posted' CHECK (status IN ('posted', 'consumed')),
   external_key   TEXT UNIQUE,
   pinned         INTEGER NOT NULL DEFAULT 0,
   created_at     INTEGER NOT NULL,
@@ -469,7 +469,6 @@ CREATE INDEX IF NOT EXISTS idx_board_members_task ON board_members(task_id, upda
 		protocol.SQLInClause(protocol.AllPAMessageRoles),
 		taskSourcesTableDDL("task_sources"),
 		taskSourcesIndexDDL,
-		protocol.SQLInClause(protocol.AllBoardMessageStatuses),
 		protocol.SQLInClause(protocol.AllBoardMemberStates),
 	)
 }

@@ -492,7 +492,7 @@ func TestLazyOrbitPermissionDoesNotMarkFolderWrites(t *testing.T) {
 		r.attempts["att"] = att
 
 		callName := "call_mcp_tool"
-		for i, tool := range []string{"orbit_list_children", "orbit_board_post"} {
+		for i, tool := range []string{"orbit_list_children", "orbit_send_child"} {
 			tcID := acp.ToolCallId(fmt.Sprintf("tc_agy_%d", i))
 			input := json.RawMessage(fmt.Sprintf(`{"ServerName":%q,"ToolName":%q}`, srv, tool))
 			if err := r.handleSessionUpdate(t.Context(), acp.SessionNotification{

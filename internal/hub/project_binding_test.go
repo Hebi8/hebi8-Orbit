@@ -237,32 +237,14 @@ func TestScratchBindDirtyImportSourcesBoardQueue(t *testing.T) {
 		t.Fatalf("delete source failed (%d)", resp.StatusCode)
 	}
 
-	resp, raw = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+tid+"/board/messages", protocol.PostBoardMessageRequest{
-		AuthorName:    "human",
-		TargetMention: "@ui-coder",
-		Body:          "Please update header alignment",
-	}, nil)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("post board msg failed (%d): %s", resp.StatusCode, string(raw))
-	}
-	resp, raw = doJSONReq(t, http.MethodGet, ts.URL+"/api/tasks/"+tid+"/board", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("get board failed (%d): %s", resp.StatusCode, string(raw))
-	}
-	var board protocol.TaskBoardResponse
-	_ = json.Unmarshal(raw, &board)
-	if len(board.Messages) != 1 || board.Messages[0].TargetMention != "@ui-coder" {
-		t.Fatalf("unexpected board response: %+v", board)
-	}
-
 	resp, raw = doJSONReq(t, http.MethodGet, ts.URL+"/api/tasks/"+tid+"/workers/ui-coder/stream", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("worker stream failed (%d): %s", resp.StatusCode, string(raw))
 	}
 	var wsResp protocol.WorkerStreamResponse
 	_ = json.Unmarshal(raw, &wsResp)
-	if len(wsResp.Events) == 0 {
-		t.Fatalf("expected worker stream to include @ui-coder board message event")
+	if wsResp.TaskID != tid || wsResp.WorkerName != "ui-coder" {
+		t.Fatalf("unexpected worker stream response: %+v", wsResp)
 	}
 
 	// Queue CRUD while attempt is active

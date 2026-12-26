@@ -618,7 +618,6 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 			"\n\nDelegated Child Context:\n"+
 				"- You are a delegated child session of parent task %s%s (maximum sub-session depth = 1).\n"+
 				"- Do NOT spawn grandchild sessions; only sibling collaboration is allowed (%s).\n"+
-				"- Use the shared task-group Board (`orbit_board_read` / `orbit_board_post`) to read shared context and post progress, decisions, or findings visible to the parent and sibling sessions.\n"+
 				"- Stay focused on your assigned scope and summarize your findings/changes clearly in your final reply; Orbit will automatically report it back to the parent session.",
 			strings.TrimSpace(parentTaskID), roleNote, siblingTools,
 		)
@@ -629,7 +628,6 @@ func buildOrbitSystemPromptAppendForMode(taskID, projectID, attemptID string, is
 		base += "\n\nOrbit Sub-Session Delegation:\n" +
 			"- When splitting independent/parallel subtasks or delegating work to another machine, model, or project, prefer Orbit sub-session tools (`orbit_spawn_child`).\n" +
 			"- Delegated sub-sessions are live-observable in the Orbit UI so the user can inspect, take over, steer, or approve them directly.\n" +
-			"- Use the shared Board (`orbit_board_read` / `orbit_board_post`) to share context, decisions, and progress with all direct child sessions.\n" +
 			"- When a child session finishes, Orbit automatically delivers its summary back to you; inspect child delivery diffs with `h8o deliveries diff <deliveryId>` and do not poll in a loop."
 	}
 	if !isPA {

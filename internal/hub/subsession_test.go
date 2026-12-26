@@ -57,6 +57,12 @@ func dialTestRunnerWS(t *testing.T, ctx context.Context, wsURL, machineID, insta
 
 func dialTestRunnerWSCaptureDispatches(t *testing.T, ctx context.Context, wsURL, machineID, instanceID, token string, adapters ...protocol.Adapter) (*websocket.Conn, <-chan protocol.AttemptDispatchFrame) {
 	t.Helper()
+	conn, dispatches, _ := dialTestRunnerWSCaptureFrames(t, ctx, wsURL, machineID, instanceID, token, adapters...)
+	return conn, dispatches
+}
+
+func dialTestRunnerWSCaptureFrames(t *testing.T, ctx context.Context, wsURL, machineID, instanceID, token string, adapters ...protocol.Adapter) (*websocket.Conn, <-chan protocol.AttemptDispatchFrame, <-chan protocol.SessionCloseFrame) {
+	t.Helper()
 	hdr := http.Header{}
 	hdr.Set("X-Orbit-Machine-Id", machineID)
 	hdr.Set("Authorization", "Bearer "+token)
@@ -82,6 +88,7 @@ func dialTestRunnerWSCaptureDispatches(t *testing.T, ctx context.Context, wsURL,
 		t.Fatalf("read hub.welcome: %v", err)
 	}
 	dispatches := make(chan protocol.AttemptDispatchFrame, 64)
+	sessionCloses := make(chan protocol.SessionCloseFrame, 64)
 	go func() {
 		for {
 			_, data, err := conn.Read(ctx)
@@ -89,15 +96,27 @@ func dialTestRunnerWSCaptureDispatches(t *testing.T, ctx context.Context, wsURL,
 				return
 			}
 			var hdr protocol.RunnerFrameHeader
-			if json.Unmarshal(data, &hdr) == nil && hdr.Type == protocol.RunnerMsgAttemptDispatch {
+			if json.Unmarshal(data, &hdr) != nil {
+				continue
+			}
+			switch hdr.Type {
+			case protocol.RunnerMsgAttemptDispatch:
 				var df protocol.AttemptDispatchFrame
 				if json.Unmarshal(data, &df) == nil {
 					dispatches <- df
 				}
+			case protocol.RunnerMsgSessionClose:
+				var cf protocol.SessionCloseFrame
+				if json.Unmarshal(data, &cf) == nil {
+					select {
+					case sessionCloses <- cf:
+					default:
+					}
+				}
 			}
 		}
 	}()
-	return conn, dispatches
+	return conn, dispatches, sessionCloses
 }
 
 func sendRunnerJSON(t *testing.T, ctx context.Context, conn *websocket.Conn, v any) {

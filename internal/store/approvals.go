@@ -880,15 +880,6 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 						})
 					}
 				}
-
-				// B16: Redeliver any still-posted @worker board messages for live native swarm attempts.
-				if att.State == protocol.AttemptSwarmMonitoring {
-					bmList, err := listPendingNativeBoardMessagesTx(ctx, tx, att.TaskID, aid)
-					if err != nil {
-						return err
-					}
-					res.Reconcile.PendingBoardMessages = append(res.Reconcile.PendingBoardMessages, bmList...)
-				}
 				continue
 			}
 

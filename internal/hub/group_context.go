@@ -15,10 +15,7 @@ const (
 	// projected onto every child session's SystemPromptAppend.
 	GroupSharedContextMaxUnits = 800
 
-	groupCtxMotivationCap = 260
-	groupCtxBoundariesCap = 210
-	groupCtxSliceCap      = 140
-	groupCtxPinnedCap     = 290
+	groupCtxSliceCap = 180
 )
 
 var groupSharedContextCloseTagRe = regexp.MustCompile(`(?i)</group_shared_context>`)
@@ -39,7 +36,6 @@ func escapeGroupContextCloseTag(s string) string {
 //     human slices (respecting parent's DeltaFloorAttemptNo; zero machine receipts).
 //  2. Parent confirmed_human ActiveDecisions (NEVER includes candidate_unverified).
 //  3. Child's own ReviewGate AllowedFiles / ClosedDecisions (if attached to childTaskID).
-//  4. Pinned Board Briefs & Verified Research Facts (board_messages WHERE pinned = 1).
 func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, childTaskID string) string {
 	parentTaskID = strings.TrimSpace(parentTaskID)
 	childTaskID = strings.TrimSpace(childTaskID)
@@ -115,13 +111,6 @@ func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, chil
 		}
 	}
 
-	// 4. Pinned Group Brief & Verified Research Facts.
-	pinnedMsgs, _ := s.store.ListPinnedBoardMessages(ctx, parentTaskID, 8)
-	for i := range pinnedMsgs {
-		pinnedMsgs[i].AuthorName = escapeGroupContextCloseTag(pinnedMsgs[i].AuthorName)
-		pinnedMsgs[i].Body = escapeGroupContextCloseTag(pinnedMsgs[i].Body)
-	}
-
 	openTag := fmt.Sprintf("<group_shared_context parent_task_id=%q>\n", parentTaskID)
 	closeTag := "\n</group_shared_context>"
 	totalAvail := GroupSharedContextMaxUnits - EstimateContextUnits(openTag) - EstimateContextUnits(closeTag) - 2
@@ -141,40 +130,31 @@ func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, chil
 		remForShared = 60
 	}
 
-	// Compute base caps; redistribute unused budget when a section has no data,
-	// while keeping total shared sections within remForShared.
-	motCap := groupCtxMotivationCap
-	bndCap := groupCtxBoundariesCap
-	pinCap := groupCtxPinnedCap
-
+	// Redistribute remaining budget cleanly across Motivation & Human Verbatim and Confirmed Active Boundaries.
 	hasBoundaries := len(activeBoundaries) > 0
-	hasPinned := len(pinnedMsgs) > 0
-	if !hasBoundaries && hasPinned {
-		motCap = 280
-		pinCap = remForShared - motCap - 4
-		if pinCap > 420 {
-			pinCap = 420
+	motCap := remForShared
+	bndCap := 0
+	if hasBoundaries {
+		motCap = max(160, (remForShared*55)/100)
+		if motCap > remForShared-120 {
+			motCap = max(60, remForShared-120)
 		}
-	} else if !hasPinned && hasBoundaries {
-		motCap = 280
-		bndCap = 240
-	} else if !hasBoundaries && !hasPinned {
-		motCap = 280
-	} else if motCap+bndCap+pinCap+6 > remForShared {
-		// Scale shared caps down cleanly when slice bounds are also present.
-		pinCap = max(140, remForShared-motCap-bndCap-6)
-		if motCap+bndCap+pinCap+6 > remForShared {
-			motCap = max(140, (remForShared*36)/100)
-			bndCap = max(120, (remForShared*28)/100)
-			pinCap = max(120, remForShared-motCap-bndCap-6)
-		}
+		bndCap = max(0, remForShared-motCap-4)
 	}
 
 	sec1 := buildGroupCtxMotivationSection(parentTask, escapeGroupContextCloseTag(activeGoalTitle), hasExplicitGoals, activeFocus, humanSlices, effMinAttemptNo, motCap)
+	if hasBoundaries {
+		used1 := 0
+		if sec1 != "" {
+			used1 = EstimateContextUnits(sec1) + 2
+		}
+		if slackCap := remForShared - used1; slackCap > bndCap {
+			bndCap = slackCap
+		}
+	}
 	sec2 := buildGroupCtxBoundariesSection(activeBoundaries, parentTaskID, bndCap)
-	sec3 := buildGroupCtxPinnedSection(pinnedMsgs, pinCap)
 
-	sections := make([]string, 0, 4)
+	sections := make([]string, 0, 3)
 	if sec1 != "" {
 		sections = append(sections, sec1)
 	}
@@ -183,9 +163,6 @@ func (s *Server) buildGroupSharedContext(ctx context.Context, parentTaskID, chil
 	}
 	if secSlice != "" {
 		sections = append(sections, secSlice)
-	}
-	if sec3 != "" {
-		sections = append(sections, sec3)
 	}
 	if len(sections) == 0 {
 		return ""
@@ -332,80 +309,6 @@ func buildGroupCtxBoundariesSection(activeBoundaries []protocol.ContextDecision,
 	return header + "\n" + body
 }
 
-func buildGroupCtxPinnedSection(pinnedMsgs []protocol.BoardMessage, capUnits int) string {
-	if len(pinnedMsgs) == 0 {
-		return ""
-	}
-	const header = "### Pinned Group Brief & Verified Research Facts"
-	avail := capUnits - EstimateContextUnits(header+"\n") - 2
-	if avail < 24 {
-		return ""
-	}
-
-	type packedPin struct {
-		line  string
-		units int
-	}
-	// Pack newest-first so latest verified facts and updated briefs always fit;
-	// render chronologically (seq ASC).
-	var chosenRev []packedPin
-	used := 0
-	for i := len(pinnedMsgs) - 1; i >= 0; i-- {
-		m := pinnedMsgs[i]
-		body := strings.TrimSpace(m.Body)
-		if body == "" {
-			continue
-		}
-		author := strings.TrimSpace(m.AuthorName)
-		if author == "" {
-			author = "board"
-		}
-		prefix := fmt.Sprintf("- [#%d %s] ", m.Seq, author)
-		fullLine := prefix + body
-		u := EstimateContextUnits(fullLine)
-		sep := 0
-		if len(chosenRev) > 0 {
-			sep = 1
-		}
-		if used+sep+u <= avail {
-			chosenRev = append(chosenRev, packedPin{line: fullLine, units: u})
-			used += sep + u
-			continue
-		}
-		if len(chosenRev) == 0 {
-			textBudget := avail - EstimateContextUnits(prefix) - 1
-			if textBudget < 20 {
-				textBudget = 20
-			}
-			trimmed := trimHumanTurnSafely("", body, textBudget)
-			if trimmed != "" {
-				ln := prefix + trimmed
-				chosenRev = append(chosenRev, packedPin{line: ln, units: EstimateContextUnits(ln)})
-			}
-			break
-		}
-		rem := avail - used - sep - EstimateContextUnits(prefix) - 1
-		if rem >= 50 {
-			trimmed := trimHumanTurnSafely("", body, rem)
-			if trimmed != "" {
-				ln := prefix + trimmed
-				if used+sep+EstimateContextUnits(ln) <= avail {
-					chosenRev = append(chosenRev, packedPin{line: ln, units: EstimateContextUnits(ln)})
-				}
-			}
-		}
-		break
-	}
-	if len(chosenRev) == 0 {
-		return ""
-	}
-	lines := make([]string, 0, len(chosenRev))
-	for i := len(chosenRev) - 1; i >= 0; i-- {
-		lines = append(lines, chosenRev[i].line)
-	}
-	return header + "\n" + strings.Join(lines, "\n")
-}
-
 func trimGroupContextInner(sections []string, maxUnits int) string {
 	joined := strings.Join(sections, "\n\n")
 	if EstimateContextUnits(joined) <= maxUnits {
@@ -434,7 +337,7 @@ func trimGroupContextInner(sections []string, maxUnits int) string {
 func buildDelegatedRoleGuidance(delegatedRole string) string {
 	switch strings.ToLower(strings.TrimSpace(delegatedRole)) {
 	case "researcher":
-		return "- Role Perspective (Researcher · Read-Only): Run minimal real-machine verification probes for uncertain physical boundaries, distinguish verified facts from hypotheses, avoid mutating repository files unless explicitly tasked, and pin confirmed findings to the shared Board (`orbit_board_post(..., pinned=true)`)."
+		return "- Role Perspective (Researcher · Read-Only): Run minimal real-machine verification probes for uncertain physical boundaries, distinguish verified facts from hypotheses, avoid mutating repository files unless explicitly tasked, and deliver concise, verified findings back to the parent session (`bus_say(to=\"@parent\", ...)` or in your final completion receipt)."
 	case "worker":
 		return "- Role Perspective (Worker · Contract-Anchored): Anchor strictly to `<group_shared_context>`, `AllowedFiles`, and `ClosedDecisions`. Fix real reproducible defects cleanly within scope; NEVER bloat code or add unauthorized compatibility shims/state machines merely to appease an out-of-scope review demand — during a review revision round, emit `<review_dispute>...</review_dispute>` if a blocking demand contradicts the Group Charter or `ClosedDecisions`."
 	case "reviewer":

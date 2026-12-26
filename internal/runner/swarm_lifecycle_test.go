@@ -96,13 +96,13 @@ func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
 			return err == nil && rec.State == protocol.AttemptSwarmMonitoring
 		}, "att_1 did not enter swarm_monitoring")
 
-		// Verify board has ONLY ui-coder (not ghost-worker!) and initial brief message
-		board, err := env.st.GetTaskBoard(context.Background(), tid)
+		// Verify timeline boardMembers projection has ONLY ui-coder (not ghost-worker!)
+		tl, err := env.st.GetTaskTimeline(context.Background(), tid, 0, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(board.Members) != 1 || board.Members[0].MemberName != "ui-coder" || board.Members[0].State != protocol.BoardMemberWorking {
-			t.Fatalf("unexpected board members: %+v", board.Members)
+		if len(tl.BoardMembers) != 1 || tl.BoardMembers[0].MemberName != "ui-coder" || tl.BoardMembers[0].State != protocol.BoardMemberWorking {
+			t.Fatalf("unexpected board members: %+v", tl.BoardMembers)
 		}
 
 		// While att_1 is in swarm_monitoring:

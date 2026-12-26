@@ -68,19 +68,6 @@ type localDelegateCancelInput struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
-type localDelegateBoardReadInput struct {
-	BoardTaskID string `json:"boardTaskId,omitempty"`
-	BeforeSeq   int64  `json:"beforeSeq,omitempty"`
-	Limit       int    `json:"limit,omitempty"`
-}
-
-type localDelegateBoardPostInput struct {
-	BoardTaskID   string `json:"boardTaskId,omitempty"`
-	Body          string `json:"body"`
-	TargetMention string `json:"targetMention,omitempty"`
-	Pinned        bool   `json:"pinned,omitempty"`
-}
-
 type hubDelegateSpawnPayload struct {
 	ParentTaskID         string `json:"parentTaskId"`
 	ParentAttemptID      string `json:"parentAttemptId"`
@@ -118,23 +105,6 @@ type hubDelegateCancelPayload struct {
 	ParentAttemptID string `json:"parentAttemptId"`
 	ChildTaskID     string `json:"childTaskId"`
 	Reason          string `json:"reason,omitempty"`
-}
-
-type hubDelegateBoardReadPayload struct {
-	ParentTaskID    string `json:"parentTaskId"`
-	ParentAttemptID string `json:"parentAttemptId"`
-	BoardTaskID     string `json:"boardTaskId,omitempty"`
-	BeforeSeq       int64  `json:"beforeSeq,omitempty"`
-	Limit           int    `json:"limit,omitempty"`
-}
-
-type hubDelegateBoardPostPayload struct {
-	ParentTaskID    string `json:"parentTaskId"`
-	ParentAttemptID string `json:"parentAttemptId"`
-	BoardTaskID     string `json:"boardTaskId,omitempty"`
-	Body            string `json:"body"`
-	TargetMention   string `json:"targetMention,omitempty"`
-	Pinned          bool   `json:"pinned,omitempty"`
 }
 
 type localDelegateBusSayInput struct {
@@ -401,7 +371,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		effectiveMode = desiredMode
 	}
 	parentFullPerm := attExplicitFull && protocol.IsFullBypassMode(appliedMode)
-	if (action == "spawn" || action == "cancel" || action == "board-post" || action == "bus-say") && isReadOnlySessionMode(effectiveMode) {
+	if (action == "spawn" || action == "cancel" || action == "bus-say") && isReadOnlySessionMode(effectiveMode) {
 		return http.StatusForbidden, nil, fmt.Errorf("delegate action %q is forbidden in %s mode", action, effectiveMode)
 	}
 
@@ -525,32 +495,6 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			ParentAttemptID: snap.AttemptID,
 			ChildTaskID:     in.ChildTaskID,
 			Reason:          in.Reason,
-		}
-	case "board-read":
-		var in localDelegateBoardReadInput
-		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
-			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate board-read JSON: %w", err)
-		}
-		upstreamPayload = hubDelegateBoardReadPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
-			BoardTaskID:     strings.TrimSpace(in.BoardTaskID),
-			BeforeSeq:       in.BeforeSeq,
-			Limit:           in.Limit,
-		}
-	case "board-post":
-		var in localDelegateBoardPostInput
-		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
-			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate board-post JSON: %w", err)
-		}
-		delegateIdempKey = "dlg_board_" + ulid.Make().String()
-		upstreamPayload = hubDelegateBoardPostPayload{
-			ParentTaskID:    snap.TaskID,
-			ParentAttemptID: snap.AttemptID,
-			BoardTaskID:     strings.TrimSpace(in.BoardTaskID),
-			Body:            in.Body,
-			TargetMention:   in.TargetMention,
-			Pinned:          in.Pinned,
 		}
 	case "bus-say":
 		var in localDelegateBusSayInput
@@ -876,8 +820,8 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		return status, respBytes, nil
 	}
 
-	// Category C: Side-effect-free reads and idempotent/keyed ops (list, read, board-read,
-	// send(list_queue/withdraw/replace/keyed send), board-post, spawn, cancel, bus-news(peek=true))
+	// Category C: Side-effect-free reads and idempotent/keyed ops (list, read,
+	// send(list_queue/withdraw/replace/keyed send), spawn, cancel, bus-news(peek=true))
 	// retry up to 3 times with short backoff (~2.1s total) and then return 503 ERR_HUB_UNREACHABLE.
 	backoffs := r.effectiveDelegateRetryBackoffs()
 	for attempt := 0; ; attempt++ {

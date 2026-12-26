@@ -673,37 +673,8 @@ func applyActiveOutboxItemTx(
 	case protocol.OutboxFrameDeliveryPublished:
 		return applyDeliveryPublishedFrameTx(ctx, tx, att, repoIdentity, mirrorBarePath, item, ts, res)
 
-	case protocol.OutboxFrameBoardAck:
-		msgID := stringField(item.Payload, "messageId")
-		memberName := stringField(item.Payload, "memberName")
-		seq := int64Field(item.Payload, "seq")
-		ev, err := markBoardMessageConsumedTx(ctx, tx, att.TaskID, msgID, seq, memberName, "", ts)
-		if err != nil {
-			return err
-		}
-		if ev != nil {
-			res.Events = append(res.Events, *ev)
-		}
-		return nil
-
-	case protocol.OutboxFrameBoardMessage:
-		author := stringField(item.Payload, "authorName")
-		if author == "" {
-			author = "coordinator"
-		}
-		mention := stringField(item.Payload, "targetMention")
-		body := stringField(item.Payload, "body")
-		extKey := stringField(item.Payload, "externalKey")
-		if extKey == "" {
-			extKey = item.EventID
-		}
-		_, ev, err := insertBoardMessageTx(ctx, tx, att.TaskID, att.ProjectID, author, mention, body, extKey, boolField(item.Payload, "pinned"), ts)
-		if err != nil {
-			return err
-		}
-		if ev != nil {
-			res.Events = append(res.Events, *ev)
-		}
+	case protocol.OutboxFrameBoardAck, protocol.OutboxFrameBoardMessage:
+		// Legacy Task-Group Board frames are retired; treat drained frames from older runners as harmless no-op ACKs.
 		return nil
 
 	case protocol.OutboxFrameBoardMember:

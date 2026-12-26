@@ -2434,3 +2434,76 @@ func (s *Store) transitionReviewGate(
 	})
 	return out, transitioned, err
 }
+
+// IdleCloseTaskAgentSessions transitions unlocked live agent_sessions belonging to idle tasks
+// (empty tasks.active_attempt_id) from 'live' to 'idle_closed' WITHOUT locking or clearing
+// provider_session_id, so manual follow-ups can still resume via LoadSession if needed.
+// Returns the transitioned sessions so Hub can send session.close to connected Runners.
+func (s *Store) IdleCloseTaskAgentSessions(ctx context.Context, taskIDs ...string) ([]AgentSessionRecord, error) {
+	ids := dedupeStrings(taskIDs)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	now := time.Now().UnixMilli()
+	var closed []AgentSessionRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		ph := sqlPlaceholders(len(ids))
+		idArgs := toAnySlice(ids)
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+			SELECT s.wb_session_id, s.task_id, s.project_id, s.machine_id, s.adapter,
+			       COALESCE(s.provider_session_id, ''), s.cwd, s.desired_config_json,
+			       s.runtime_state, s.locked, s.last_activity_at, s.created_at
+			FROM agent_sessions s
+			JOIN tasks t ON t.task_id = s.task_id
+			WHERE s.task_id IN (%s)
+			  AND s.locked = 0
+			  AND s.runtime_state = 'live'
+			  AND (t.active_attempt_id IS NULL OR t.active_attempt_id = '')
+		`, ph), idArgs...)
+		if err != nil {
+			return err
+		}
+		var wbIDs []string
+		for rows.Next() {
+			var rec AgentSessionRecord
+			var adp, rstate string
+			var locked int
+			if err := rows.Scan(
+				&rec.WBSessionID, &rec.TaskID, &rec.ProjectID, &rec.MachineID, &adp,
+				&rec.ProviderSessionID, &rec.CWD, &rec.DesiredConfigJSON,
+				&rstate, &locked, &rec.LastActivityAt, &rec.CreatedAt,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			rec.Adapter = protocol.SessionAdapter(adp)
+			rec.RuntimeState = protocol.SessionIdleClosed
+			rec.Locked = locked != 0
+			rec.LastActivityAt = now
+			closed = append(closed, rec)
+			wbIDs = append(wbIDs, rec.WBSessionID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		if len(wbIDs) == 0 {
+			return nil
+		}
+		wbPh := sqlPlaceholders(len(wbIDs))
+		updArgs := make([]any, 0, len(wbIDs)+1)
+		updArgs = append(updArgs, now)
+		updArgs = append(updArgs, toAnySlice(wbIDs)...)
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE agent_sessions
+			SET runtime_state = 'idle_closed', last_activity_at = ?
+			WHERE wb_session_id IN (%s) AND locked = 0 AND runtime_state = 'live'
+		`, wbPh), updArgs...); err != nil {
+			return fmt.Errorf("idle-close agent_sessions %v: %w", wbIDs, err)
+		}
+		return nil
+	})
+	return closed, err
+}

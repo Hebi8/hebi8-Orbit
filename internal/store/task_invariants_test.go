@@ -60,25 +60,6 @@ func TestStoreInvariants(t *testing.T) {
 		t.Fatalf("attempt failed to persist frozen config/resources/anchor: %+v", attF)
 	}
 
-	// S7: Board pagination with independent latestSeq and hasMore
-	for i := 1; i <= 5; i++ {
-		if _, _, err := s.PostBoardMessage(ctx, crFrozen.Task.TaskID, "human", "", "msg", ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	p1, err := s.GetTaskBoardPage(ctx, crFrozen.Task.TaskID, 0, 2)
-	if err != nil || len(p1.Messages) != 2 || p1.LatestSeq != 5 || !p1.HasMore || p1.Messages[0].Seq != 4 || p1.Messages[1].Seq != 5 {
-		t.Fatalf("unexpected board page 1: %+v err=%v", p1, err)
-	}
-	p2, err := s.GetTaskBoardPage(ctx, crFrozen.Task.TaskID, p1.Messages[0].Seq, 2)
-	if err != nil || len(p2.Messages) != 2 || p2.LatestSeq != 5 || !p2.HasMore || p2.Messages[0].Seq != 2 || p2.Messages[1].Seq != 3 {
-		t.Fatalf("unexpected board page 2: %+v err=%v", p2, err)
-	}
-	p3, err := s.GetTaskBoardPage(ctx, crFrozen.Task.TaskID, p2.Messages[0].Seq, 2)
-	if err != nil || len(p3.Messages) != 1 || p3.LatestSeq != 5 || p3.HasMore || p3.Messages[0].Seq != 1 {
-		t.Fatalf("unexpected board page 3: %+v err=%v", p3, err)
-	}
-
 	// S8: AttemptView.PromptText populated in timeline
 	tl, err := s.GetTaskTimeline(ctx, crFrozen.Task.TaskID, 0, false)
 	if err != nil || len(tl.Attempts) != 1 || tl.Attempts[0].PromptText != "frozen config" {

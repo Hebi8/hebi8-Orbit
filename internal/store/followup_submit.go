@@ -1250,23 +1250,6 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			return err
 		}
 
-		// B16: If this followup came from a board @mention, mark that board message consumed now.
-		if bmID := stringField(p.PayloadExtra, "boardMessageId"); bmID != "" {
-			bmTaskID := stringField(p.PayloadExtra, "boardTaskId")
-			if bmTaskID == "" {
-				bmTaskID = p.TaskID
-			}
-			bmMember := stringField(p.PayloadExtra, "boardMemberName")
-			bmWorkerID := stringField(p.PayloadExtra, "boardWorkerTaskId")
-			if bmWorkerID == "" && p.TaskID != bmTaskID {
-				bmWorkerID = p.TaskID
-			}
-			bmSeq := int64Field(p.PayloadExtra, "boardSeq")
-			if evBM, err := markBoardMessageConsumedTx(ctx, tx, bmTaskID, bmID, bmSeq, bmMember, bmWorkerID, now); err == nil && evBM != nil {
-				res.Events = append(res.Events, *evBM)
-			}
-		}
-
 		res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
 		if err != nil {
 			return err

@@ -339,9 +339,6 @@ func (r *Runner) emitSwarmProjections(attemptID, leaseToken string, proj SwarmPr
 	for _, m := range proj.Members {
 		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameBoardMember, m)
 	}
-	for _, msg := range proj.Messages {
-		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameBoardMessage, msg)
-	}
 }
 
 // handlePermissionRequest implements Spike Boundary #4:
@@ -1056,8 +1053,6 @@ var orbitBuiltinMCPTools = map[string]bool{
 	"orbit_send_child":    true,
 	"orbit_read_child":    true,
 	"orbit_cancel_child":  true,
-	"orbit_board_read":    true,
-	"orbit_board_post":    true,
 	"bus_say":             true,
 	"bus_read":            true,
 	"bus_news":            true,
@@ -1068,7 +1063,6 @@ var orbitBuiltinMCPTools = map[string]bool{
 func isReadOnlyOrbitMCPTool(canonical string) bool {
 	return canonical == "orbit_list_children" ||
 		canonical == "orbit_read_child" ||
-		canonical == "orbit_board_read" ||
 		canonical == "bus_read" ||
 		canonical == "bus_news"
 }

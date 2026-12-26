@@ -292,7 +292,6 @@ func TestRunner_RetryIdempotencyTargetSpoolDedupAndPromptNotDelivered(t *testing
 		busNewsNonPeek  atomic.Int32
 		busNewsPeek     atomic.Int32
 		sendIdemKeys    []string
-		boardIdemKeys   []string
 		spoolReplayHits []map[string]any
 		hubOffline      atomic.Bool
 	)
@@ -326,18 +325,6 @@ func TestRunner_RetryIdempotencyTargetSpoolDedupAndPromptNotDelivered(t *testing
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pendingInputId": "inp_dedup"})
-			return
-		case "/api/runner/delegate/board-post":
-			mu.Lock()
-			boardIdemKeys = append(boardIdemKeys, r.Header.Get("Idempotency-Key"))
-			attempt := len(boardIdemKeys)
-			mu.Unlock()
-			if attempt == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"messageId": "bm_dedup"})
 			return
 		case "/api/runner/delegate/bus-say":
 			if hubOffline.Load() {
@@ -442,19 +429,13 @@ func TestRunner_RetryIdempotencyTargetSpoolDedupAndPromptNotDelivered(t *testing
 		t.Fatalf("expected 2 attempts for read-only bus-news(peek=true), got %d", got)
 	}
 
-	// Fix #2: send(action="send") and board-post generate and preserve identical Idempotency-Key across retries!
+	// Fix #2: send(action="send") generates and preserves identical Idempotency-Key across retries!
 	if st, _, _ := r.HandleLocalDelegate(ctx, "send", tok, []byte(`{"childTaskId":"tsk_c1","message":"do work","mode":"queue"}`)); st != http.StatusOK {
 		t.Fatalf("expected 200 after retry for delegate send, got %d", st)
-	}
-	if st, _, _ := r.HandleLocalDelegate(ctx, "board-post", tok, []byte(`{"body":"status sync","targetMention":"@all"}`)); st != http.StatusOK {
-		t.Fatalf("expected 200 after retry for delegate board-post, got %d", st)
 	}
 	mu.Lock()
 	if len(sendIdemKeys) != 2 || sendIdemKeys[0] == "" || sendIdemKeys[0] != sendIdemKeys[1] {
 		t.Fatalf("expected identical non-empty Idempotency-Key across send retries, got %+v", sendIdemKeys)
-	}
-	if len(boardIdemKeys) != 2 || boardIdemKeys[0] == "" || boardIdemKeys[0] != boardIdemKeys[1] {
-		t.Fatalf("expected identical non-empty Idempotency-Key across board-post retries, got %+v", boardIdemKeys)
 	}
 	mu.Unlock()
 

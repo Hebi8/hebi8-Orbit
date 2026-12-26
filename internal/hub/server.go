@@ -557,8 +557,6 @@ func (s *Server) buildRouter() http.Handler {
 		rr.Post("/delegate/send", s.handleRunnerDelegateSend)
 		rr.Post("/delegate/read", s.handleRunnerDelegateRead)
 		rr.Post("/delegate/cancel", s.handleRunnerDelegateCancel)
-		rr.Post("/delegate/board-read", s.handleRunnerDelegateBoardRead)
-		rr.Post("/delegate/board-post", s.handleRunnerDelegateBoardPost)
 		rr.Post("/delegate/bus-say", s.handleRunnerDelegateBusSay)
 		rr.Post("/delegate/bus-read", s.handleRunnerDelegateBusRead)
 		rr.Post("/delegate/bus-news", s.handleRunnerDelegateBusNews)
@@ -691,8 +689,6 @@ func (s *Server) buildRouter() http.Handler {
 
 		api.Post("/tasks/{taskId}/dispatch-annotations", s.handleDispatchAnnotations)
 
-		api.Get("/tasks/{taskId}/board", s.handleGetTaskBoard)
-		api.Post("/tasks/{taskId}/board/messages", s.handlePostBoardMessage)
 		api.Get("/tasks/{taskId}/workers/{workerName}/stream", s.handleGetWorkerStream)
 
 		api.Get("/tasks/{taskId}/sources", s.handleListTaskSources)
