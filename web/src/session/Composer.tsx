@@ -1969,6 +1969,8 @@ function SessionComposer({
     targetProjectId = task.projectId,
   ) => {
     void qc.invalidateQueries({ queryKey: ['task-timeline', targetTaskId] });
+    void qc.invalidateQueries({ queryKey: ['task-review', targetTaskId] });
+    void qc.invalidateQueries({ queryKey: ['task-review-diff', targetTaskId] });
     if (targetParentId) {
       void qc.invalidateQueries({ queryKey: ['task-timeline', targetParentId] });
       void qc.invalidateQueries({ queryKey: ['task-children', targetParentId] });

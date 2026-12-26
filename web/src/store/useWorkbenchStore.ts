@@ -24,13 +24,15 @@ export const ORBIT_LOCALE_KEY = 'orbit.locale.v1';
 export const ORBIT_DESKTOP_NOTIFICATIONS_KEY = 'orbit.desktopNotifications.v1';
 export type WSConnectionStatus = 'connecting' | 'live' | 'reconnecting';
 export type ReviewTab = 'code' | 'art';
+export type ReviewCodeScope = 'step' | 'total';
 
 export interface ReviewState {
   taskId: string;
-  deliveryId: string;
+  deliveryId?: string;
   tab: ReviewTab;
   /** Optional specific artifact locator/id (e.g. 'ryugi:<bindingId>' or 'blob:<sha>:<path>') when tab === 'art'. */
   artifactId?: string;
+  codeScope?: ReviewCodeScope;
 }
 
 export interface FilePreviewState {
@@ -206,12 +208,18 @@ interface WorkbenchState {
   setMobileNavOpen: (open: boolean) => void;
   setCmdkOpen: (open: boolean) => void;
   setMachinesOpen: (open: boolean) => void;
-  openReview: (tab: ReviewTab, taskId: string, deliveryId: string, artifactId?: string) => void;
+  openReview: (
+    tab: ReviewTab,
+    taskId: string,
+    deliveryId?: string,
+    artifactId?: string,
+    codeScope?: ReviewCodeScope,
+  ) => void;
   closeReview: () => void;
   openFilePreview: (preview: FilePreviewState) => void;
   closeFilePreview: () => void;
   setReviewTab: (tab: ReviewTab, artifactId?: string) => void;
-  setReviewDelivery: (deliveryId: string, artifactId?: string) => void;
+  setReviewCodeScope: (codeScope: ReviewCodeScope) => void;
   setReviewRatio: (tab: ReviewTab, ratio: number) => void;
   setReviewSessionHidden: (hidden: boolean) => void;
   setWSStatus: (status: WSConnectionStatus) => void;
@@ -362,9 +370,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ cmdkOpen: open, machinesOpen: false, ...(open ? { mobileNavOpen: false } : {}) });
   },
   setMachinesOpen: (open) => set({ machinesOpen: open }),
-  openReview: (tab, taskId, deliveryId, artifactId) =>
+  openReview: (tab, taskId, deliveryId, artifactId, codeScope) =>
     set({
-      review: { taskId, deliveryId, tab, artifactId },
+      review: {
+        taskId,
+        tab,
+        ...(deliveryId ? { deliveryId } : {}),
+        ...(artifactId ? { artifactId } : {}),
+        ...(codeScope ? { codeScope } : {}),
+      },
       cmdkOpen: false,
       machinesOpen: false,
       mobileNavOpen: false,
@@ -374,8 +388,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeFilePreview: () => set({ filePreview: null }),
   setReviewTab: (tab, artifactId) =>
     set((s) => (s.review ? { review: { ...s.review, tab, artifactId } } : s)),
-  setReviewDelivery: (deliveryId, artifactId) =>
-    set((s) => (s.review ? { review: { ...s.review, deliveryId, artifactId: artifactId ?? s.review.artifactId } } : s)),
+  setReviewCodeScope: (codeScope) =>
+    set((s) => (s.review ? { review: { ...s.review, codeScope } } : s)),
   setReviewRatio: (tab, ratio) => {
     const clamped = Math.min(REVIEW_RATIO_MAX, Math.max(REVIEW_RATIO_MIN, Math.round(ratio)));
     writeLS(`orbit.reviewRatio.${tab}`, String(clamped));

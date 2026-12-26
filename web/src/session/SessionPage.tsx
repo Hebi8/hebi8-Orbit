@@ -558,11 +558,10 @@ export function SessionPage({
 
   const formalDeliveries = tl.deliveries.filter((d) => !d.lateArrival);
   const formalCodeAll = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind));
-  const formalCodeDeliveries = formalCodeAll.filter((d) => d.manifest.filesChanged > 0);
   const latestCode =
-    formalCodeDeliveries.find((d) => d.deliveryId === task.latestDeliveryId) ??
-    formalCodeDeliveries[formalCodeDeliveries.length - 1] ??
+    formalCodeAll.find((d) => d.deliveryId === task.latestDeliveryId) ??
     formalCodeAll[formalCodeAll.length - 1];
+  const hasCodeReview = tl.codeReview ? tl.codeReview.available : !!latestCode;
 
   const mark = sessionMark(task, inboxByTask.get(task.taskId) ?? [], seenTasks);
   const lastAttempt = tl.attempts[tl.attempts.length - 1];
@@ -588,12 +587,12 @@ export function SessionPage({
     (!!project?.repoIdentity && project.repoIdentity.startsWith('folder:'));
   const gitMeta = isPlainFolderTask
     ? ''
-    : latestCode?.headSha
-      ? shortSha(latestCode.headSha)
+    : tl.codeReview?.headSha || latestCode?.headSha
+      ? shortSha(tl.codeReview?.headSha || latestCode?.headSha)
       : project?.defaultBranch || '';
 
   const hasCardContent =
-    !!latestCode ||
+    hasCodeReview ||
     sessionArtifacts.length > 0 ||
     (!isChildSession && (childrenList.length > 0 || hasSwarm)) ||
     tl.sources.length > 0 ||
@@ -956,7 +955,7 @@ export function SessionPage({
             onOpenChild={openChildDrawer}
             onOpenNativeMember={isChildSession ? undefined : openNativeMemberDrawer}
             onOpenReview={() => {
-              if (latestCode) openReview('code', taskId, latestCode.deliveryId);
+              if (hasCodeReview) openReview('code', taskId, undefined, undefined, isChildSession ? 'total' : 'step');
               else if (sessionArtifacts[0]) openReview('art', taskId, sessionArtifacts[0].deliveryId, sessionArtifacts[0].artifactId);
             }}
           />

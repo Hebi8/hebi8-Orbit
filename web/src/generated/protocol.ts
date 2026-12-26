@@ -1132,6 +1132,7 @@ export interface TaskTimelineResponse {
   siblingChildren?: ChildTaskView[];
   attempts: AttemptView[];
   deliveries: DeliveryView[];
+  codeReview?: TaskCodeReviewSummary | null;
   annotations: AnnotationView[];
   pendingInputs: PendingInput[];
   approvals: ApprovalView[];
@@ -1158,9 +1159,6 @@ export interface DeliveryDetailResponse {
   annotations: AnnotationView[];
   diffFiles: DiffFileStat[];
   project: ProjectView;
-  reviewState?: InboxState;
-  reviewResolvedAt?: number | null;
-  canUndoReview?: boolean;
 }
 
 export interface DeliveryDiffResponse {
@@ -1199,11 +1197,51 @@ export interface ManualImportResponse {
   ryugiError?: string;
 }
 
-export interface CompleteReviewResponse {
-  deliveryId: string;
-  inboxId: string;
-  inboxState: InboxState;
-  resolvedAt: number;
+export interface TaskCodeReviewSummary {
+  available: boolean;
+  source?: string;
+  totalBaseSha?: string;
+  stepBaseSha?: string;
+  headSha?: string;
+  dirty?: boolean;
+  hasPriorCheckpoint?: boolean;
+  isCheckpointed?: boolean;
+  canUndoCheckpoint?: boolean;
+  stepFilesChanged: number;
+  stepInsertions: number;
+  stepDeletions: number;
+  totalFilesChanged: number;
+  totalInsertions: number;
+  totalDeletions: number;
+}
+
+export interface TaskCodeReviewResponse {
+  taskId: string;
+  scope: string;
+  baseSha: string;
+  headSha: string;
+  dirty?: boolean;
+  summary: TaskCodeReviewSummary;
+  diffFiles: DiffFileStat[];
+  annotations: AnnotationView[];
+}
+
+export interface TaskCodeDiffResponse {
+  taskId: string;
+  scope: string;
+  baseSha: string;
+  headSha: string;
+  file?: string;
+  files: DiffFileStat[];
+  diffText: string;
+}
+
+export interface TaskCheckpointResponse {
+  taskId: string;
+  checkpointSha?: string;
+  isCheckpointed: boolean;
+  canUndoCheckpoint: boolean;
+  summary: TaskCodeReviewSummary;
 }
 
 export interface CreateAnnotationRequest {

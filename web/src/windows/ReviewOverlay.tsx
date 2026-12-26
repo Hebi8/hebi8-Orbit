@@ -31,7 +31,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   const setWide = useWorkbenchStore((s) => s.setReviewSessionHidden);
   const close = useWorkbenchStore((s) => s.closeReview);
   const openReview = useWorkbenchStore((s) => s.openReview);
-  const setDelivery = useWorkbenchStore((s) => s.setReviewDelivery);
+  const setCodeScope = useWorkbenchStore((s) => s.setReviewCodeScope);
   const seenTasks = useWorkbenchStore((s) => s.seenTasks);
   const markTaskSeen = useWorkbenchStore((s) => s.markTaskSeen);
 
@@ -143,12 +143,17 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   if (!review) return null;
 
   const task = tl?.task;
+  const isChildSession = !!task?.parentTaskId;
   const taskMark = task ? sessionMark(task, inboxByTask.get(task.taskId) ?? [], seenTasks) : null;
   const deliveries = tl?.deliveries ?? [];
   const formalCode = deliveries.filter((d) => !d.lateArrival && CODE_KINDS.has(d.kind));
   const latestCode =
     formalCode.find((d) => d.deliveryId === task?.latestDeliveryId) ??
     formalCode[formalCode.length - 1];
+  const cr = tl?.codeReview ?? undefined;
+  const hasCodeReview = cr ? cr.available : !!latestCode;
+  const codeIns = cr ? (isChildSession ? cr.totalInsertions : cr.stepInsertions) : (latestCode?.manifest.insertions ?? 0);
+  const codeDel = cr ? (isChildSession ? cr.totalDeletions : cr.stepDeletions) : (latestCode?.manifest.deletions ?? 0);
 
   const openDiffComments = (tl?.annotations ?? []).filter((a) => a.status === 'open' && a.source !== 'ryugi').length;
 
@@ -160,7 +165,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
   };
 
   const currentTitle = review.tab === 'code' ? 'Source Review' : activeArtifact?.title ?? 'Artifacts';
-  const canSwitch = (latestCode ? 1 : 0) + sessionArtifacts.length > 1 || (review.tab === 'art' && !!latestCode);
+  const canSwitch = (hasCodeReview ? 1 : 0) + sessionArtifacts.length > 1 || (review.tab === 'art' && hasCodeReview);
 
   const titleSwitcher = (
     <div className="ov-switcher-wrap">
@@ -183,7 +188,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
         switcherStyle &&
         createPortal(
           <div ref={switcherMenuRef} className="ov-switcher-menu ov-switcher-portal" style={switcherStyle} role="menu">
-            {latestCode && (
+            {hasCodeReview && (
               <>
                 <div className="ov-menu-sec">代码</div>
                 <button
@@ -192,14 +197,14 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
                   className={`ov-menu-item ${review.tab === 'code' ? 'active' : ''}`}
                   onClick={() => {
                     closeSwitcher();
-                    openReview('code', review.taskId, latestCode.deliveryId);
+                    openReview('code', review.taskId, undefined, undefined, isChildSession ? 'total' : 'step');
                   }}
                 >
                   <DiffIcon size={13} />
                   <span className="ell grow">Source Review</span>
                   <span className="mono" style={{ fontSize: 11 }}>
-                    <span className="add">+{latestCode.manifest.insertions}</span>{' '}
-                    <span className="del">−{latestCode.manifest.deletions}</span>
+                    <span className="add">+{codeIns}</span>{' '}
+                    <span className="del">−{codeDel}</span>
                   </span>
                   {openDiffComments > 0 && (
                     <span className="ov-menu-badge">
@@ -288,8 +293,8 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
               <CodeReviewPane
                 taskId={review.taskId}
                 displayOnly={tlq.isPlaceholderData}
-                deliveryId={review.deliveryId}
-                onSelectDelivery={setDelivery}
+                codeScope={review.codeScope}
+                onChangeCodeScope={setCodeScope}
                 tl={tl}
                 boot={boot}
                 onClose={close}
@@ -311,7 +316,7 @@ export function ReviewOverlay({ boot }: { boot: BootstrapResponse }) {
                 <ArtifactsPane
                   taskId={review.taskId}
                   displayOnly={tlq.isPlaceholderData}
-                  deliveryId={review.deliveryId}
+                  deliveryId={activeArtifact?.deliveryId ?? review.deliveryId ?? ''}
                   artifactId={activeArtifact?.artifactId ?? review.artifactId}
                   artifacts={sessionArtifacts}
                   tl={tl}

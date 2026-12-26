@@ -137,8 +137,12 @@ func prepareWorktree(ctx context.Context, dispatch protocol.AttemptDispatchFrame
 			return "", "", err
 		}
 		if !frozen {
-			if continuesWorktree(dispatch, absWorktree) && shouldRebaseUnpinnedBase(ctx, absWorktree, gitSource, baseSHA, wtHEAD, dispatch) {
-				baseSHA = wtHEAD
+			if continuesWorktree(dispatch, absWorktree) {
+				if shouldRebaseUnpinnedBase(ctx, absWorktree, gitSource, baseSHA, wtHEAD, dispatch) {
+					baseSHA = wtHEAD
+				} else if upstreamTip := resolveRepoUpstreamTip(ctx, dispatch); upstreamTip != "" {
+					baseSHA = gitops.AdvanceBasePastUpstream(ctx, absWorktree, baseSHA, upstreamTip, wtHEAD)
+				}
 			}
 			return absWorktree, baseSHA, nil
 		}
@@ -336,6 +340,28 @@ func shouldRebaseUnpinnedBase(ctx context.Context, absWorktree, gitSource, baseS
 func isCommitAncestor(ctx context.Context, dir, ancestor, descendant string) bool {
 	_, err := runGitCmd(ctx, dir, "merge-base", "--is-ancestor", ancestor, descendant)
 	return err == nil
+}
+
+// resolveRepoUpstreamTip resolves the source repo's default branch tip (falling back to HEAD)
+// before a turn runs so upstream fast-forwards/rebases don't pollute diffs while preserving
+// same-turn ff-merges into RepoPath.
+func resolveRepoUpstreamTip(ctx context.Context, dispatch protocol.AttemptDispatchFrame) string {
+	repoPath := protocol.ExpandPath(strings.TrimSpace(dispatch.RepoPath))
+	if repoPath == "" {
+		return ""
+	}
+	if branch := strings.TrimSpace(dispatch.DefaultBranch); branch != "" && !strings.HasPrefix(branch, "-") {
+		if tip, err := runGitCmdTrim(ctx, repoPath, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}"); err == nil && tip != "" {
+			return tip
+		}
+		if tip, err := runGitCmdTrim(ctx, repoPath, "rev-parse", "--verify", "refs/remotes/origin/"+branch+"^{commit}"); err == nil && tip != "" {
+			return tip
+		}
+	}
+	if tip, err := runGitCmdTrim(ctx, repoPath, "rev-parse", "--verify", "HEAD^{commit}"); err == nil {
+		return tip
+	}
+	return ""
 }
 
 func canonicalPath(p string) string {

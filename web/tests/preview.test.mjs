@@ -8,7 +8,7 @@ import { previewEnabled } from '../src/preview/mode';
 import { createPreviewApi, installPreviewApi } from '../src/preview/api';
 import { previewPhase, previewReview, routes } from '../src/preview/routes';
 import { media } from '../src/preview/media';
-import { deliveryId, mainId } from '../src/preview/timelines';
+import { mainId } from '../src/preview/timelines';
 import { forbidNetwork } from './support/noNetwork.mjs';
 
 forbidNetwork();
@@ -84,11 +84,13 @@ test('content digests, inline artwork, both document routes and diff counts agre
     expect((await mock.fetchBlob(artifacts[i].blobSha256)).size).toBe(artifacts[i].sizeBytes);
   }
   const code = previewReview('#/t/lunar?review=code');
-  expect(code).toEqual({ tab: 'code', taskId: mainId, deliveryId });
-  const diff = await mock.getDeliveryDiff(deliveryId);
+  expect(code).toEqual({ tab: 'code', taskId: mainId, codeScope: 'step' });
+  const review = await mock.getTaskReview(mainId, 'step');
+  expect(review.summary).toMatchObject({ available: true, stepInsertions: 42, stepDeletions: 11 });
+  expect(review.diffFiles[0]).toMatchObject({ insertions: 42, deletions: 11 });
+  const diff = await mock.getTaskReviewDiff(mainId, review.diffFiles[0].path, 'step');
   expect(diff.diffText.match(/^\+(?!\+)/gm)).toHaveLength(42);
   expect(diff.diffText.match(/^-(?!-)/gm)).toHaveLength(11);
-  expect((await mock.getDelivery(deliveryId)).diffFiles[0]).toMatchObject({ insertions: 42, deletions: 11 });
 });
 
 test('mock writes update later immutable snapshots and stay local to one workspace', async () => {
@@ -102,35 +104,38 @@ test('mock writes update later immutable snapshots and stay local to one workspa
   const home = await mock.listMachineDirs('mac-node', '~');
   expect(home.path).toBe('/home/orbit');
   expect((await mock.listMachineDirs('mac-node', '~/Projects')).entries[0].isGitRepo).toBe(true);
-  await mock.completeDeliveryReview(deliveryId);
-  expect((await mock.getDelivery(deliveryId)).canUndoReview).toBe(true);
-  await mock.reopenDeliveryReview(deliveryId);
-  expect((await mock.getDelivery(deliveryId)).reviewState).toBe('open');
-  await mock.completeDeliveryReview(deliveryId);
+  const cp1 = await mock.checkpointTaskReview(mainId);
+  expect(cp1).toMatchObject({ isCheckpointed: true, canUndoCheckpoint: true });
+  expect((await mock.getTaskTimeline(mainId)).codeReview).toMatchObject({ isCheckpointed: true, canUndoCheckpoint: true });
+  const uncp = await mock.uncheckpointTaskReview(mainId);
+  expect(uncp).toMatchObject({ isCheckpointed: false, canUndoCheckpoint: false });
+  expect((await mock.getTaskReview(mainId)).summary.isCheckpointed).toBe(false);
+  await mock.checkpointTaskReview(mainId);
   await mock.followup(mainId, { message: 'Continue' });
-  expect((await mock.getDelivery(deliveryId)).canUndoReview).toBe(false);
+  expect((await mock.getTaskReview(mainId)).summary).toMatchObject({ isCheckpointed: true, canUndoCheckpoint: false });
+  await expect(mock.uncheckpointTaskReview(mainId)).rejects.toMatchObject({ status: 409, code: 'ERR_CHECKPOINT_LOCKED' });
   await mock.archiveTask('field');
   expect((await mock.listAllTasks({ archived: 'only' })).map((t) => t.taskId)).toContain('field');
 });
 
-test('comments on a late diff stay separate from the current checkpoint', async () => {
+test('task review annotations and checkpoint availability stay scoped to tasks with code changes', async () => {
   const mock = createPreviewApi(now);
-  const late = previewReview('#/t/lunar?review=late').deliveryId;
-  const { delivery, reviewState } = await mock.getDelivery(late);
-  expect(delivery.lateArrival).toBe(true);
-  expect(reviewState).toBeUndefined();
-  await expect(mock.completeDeliveryReview(late)).rejects.toMatchObject({ status: 404 });
-  expect((await mock.getDelivery(deliveryId)).reviewState).toBe('open');
-  await mock.completeDeliveryReview(deliveryId);
-  await expect(mock.reopenDeliveryReview(late)).rejects.toMatchObject({ status: 404 });
-  expect((await mock.getDelivery(deliveryId)).reviewState).toBe('resolved');
-  const diff = await mock.getDeliveryDiff(late);
-  expect(diff.headSha).toBe(delivery.headSha);
-  const { annotation } = await mock.createAnnotation(late, { anchor: { path: diff.files[0].path, startLine: 1 }, body: 'Check the timeout' });
-  expect((await mock.getDelivery(late)).annotations).toEqual([annotation]);
-  expect((await mock.getDelivery(deliveryId)).annotations).toEqual([]);
-  expect((await mock.getTaskTimeline(mainId)).task.latestDeliveryId).toBe(deliveryId);
-  expect((await mock.deleteAnnotation(annotation.annotationId)).deliveryId).toBe(late);
+  await expect(mock.checkpointTaskReview('field')).rejects.toMatchObject({ status: 404 });
+  expect((await mock.getTaskReview('field')).summary.available).toBe(false);
+  const review = await mock.getTaskReview(mainId, 'step');
+  const { annotation } = await mock.createTaskReviewAnnotation(
+    mainId,
+    {
+      source: 'diff_drawer',
+      anchor: { path: review.diffFiles[0].path, side: 'new', startLine: 1, baseSha: review.baseSha, headSha: review.headSha },
+      body: 'Check the timeout',
+    },
+    'idem-preview-1',
+  );
+  expect((await mock.getTaskReview(mainId, 'step')).annotations).toEqual([annotation]);
+  expect((await mock.getTaskReview(mainId, 'total')).annotations).toEqual([annotation]);
+  expect((await mock.deleteAnnotation(annotation.annotationId)).deleted).toBe(true);
+  expect((await mock.getTaskReview(mainId, 'step')).annotations).toEqual([]);
 });
 
 test('even unsupported preview methods cannot call a live Hub or desktop helper', async () => {

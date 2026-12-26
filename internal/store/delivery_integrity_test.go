@@ -80,9 +80,9 @@ func TestMirrorAndBlobVerificationAndDuplicateIdempotency(t *testing.T) {
 		t.Fatalf("expected blob ref_count=1, got %+v err=%v", blobRec, err)
 	}
 
-	// 4. B13: Resolve inbox card, then send DUPLICATE delivery_published with same (delivery_id, head_sha) ->
+	// 4. B13: Resolve inbox card via task checkpoint, then send DUPLICATE delivery_published with same (delivery_id, head_sha) ->
 	// MUST be idempotent: NO duplicate event, inbox stays resolved, ref_count stays 1!
-	if _, _, err := s.CompleteDeliveryReview(ctx, "dlv_b12_ok", "human"); err != nil {
+	if _, _, err := s.MarkTaskReviewCheckpoint(ctx, cr.Task.TaskID, "human"); err != nil {
 		t.Fatal(err)
 	}
 	resDup, err := s.IngestOutboxBatch(ctx, "hub-node", "run_b12", protocol.AttemptOutboxBatchFrame{

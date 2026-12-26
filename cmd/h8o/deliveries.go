@@ -81,9 +81,6 @@ func runDeliveriesShow(ctx context.Context, args []string, stdout, stderr io.Wri
 	fmt.Fprintln(stdout, header)
 
 	rangeLine := fmt.Sprintf("  Range:   %s..%s", shortSHA(dlv.BaseSHA), shortSHA(dlv.HeadSHA))
-	if detail.ReviewState != "" {
-		rangeLine += fmt.Sprintf(" (review=%s)", detail.ReviewState)
-	}
 	fmt.Fprintln(stdout, rangeLine)
 
 	if s := strings.TrimSpace(dlv.Summary); s != "" {

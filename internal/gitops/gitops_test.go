@@ -1,6 +1,7 @@
 package gitops_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/testutil"
@@ -593,5 +595,286 @@ func TestBrowseNativeHomePathsAndParentBoundary(t *testing.T) {
 	}
 	if _, _, err := gitops.ResolveAllowedPath("~", roots); !errors.Is(err, gitops.ErrPathOutsideRoot) {
 		t.Fatalf("restricted roots silently allowed home: %v", err)
+	}
+}
+
+func TestWorktreeDiffModesAndCheckpointSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo, baseSHA := initTestRepo(t)
+	env := testGitEnv()
+
+	// Add a tracked file in an initial commit so we can test renames and tracked-dirty paths cleanly.
+	if err := os.WriteFile(filepath.Join(repo, "alpha.txt"), []byte("one\ntwo\nthree\nfour\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, repo, env, "git", "add", "alpha.txt")
+	runCmd(t, repo, env, "git", "commit", "-m", "add alpha")
+	c1 := runCmd(t, repo, env, "git", "rev-parse", "HEAD")
+
+	indexPath := filepath.Join(repo, ".git", "index")
+	bumpMtimeAndReadIndex := func(t *testing.T, rel string) []byte {
+		t.Helper()
+		future := time.Now().Add(10 * time.Second)
+		if err := os.Chtimes(filepath.Join(repo, rel), future, future); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(indexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	assertIndexUnchanged := func(t *testing.T, label string, before []byte) {
+		t.Helper()
+		after, err := os.ReadFile(indexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatalf("%s modified real .git/index bytes!", label)
+		}
+	}
+
+	// Table-driven check across clean, tracked-dirty, and untracked-dirty states (including mtime bump index-immutability).
+	t.Run("clean_fast_path", func(t *testing.T) {
+		idxBefore := bumpMtimeAndReadIndex(t, "alpha.txt")
+		files, diffText, head, dirty, err := gitops.ComputeWorktreeDiff(ctx, repo, baseSHA, "alpha.txt")
+		assertIndexUnchanged(t, "clean ComputeWorktreeDiff", idxBefore)
+		if err != nil || dirty || head != c1 || len(files) != 1 || files[0].Path != "alpha.txt" || !strings.Contains(diffText, "+one") {
+			t.Fatalf("clean fast path mismatch: files=%+v head=%s dirty=%v err=%v diff=%s", files, head, dirty, err, diffText)
+		}
+		emptyFiles, _, dirtyEmpty, err := gitops.ComputeWorktreeDiffStats(ctx, repo, c1)
+		assertIndexUnchanged(t, "clean ComputeWorktreeDiffStats", idxBefore)
+		if err != nil || dirtyEmpty || len(emptyFiles) != 0 {
+			t.Fatalf("expected empty clean diff for c1..c1, got files=%+v dirty=%v err=%v", emptyFiles, dirtyEmpty, err)
+		}
+		snapClean, err := gitops.SnapshotWorktreeCheckpointCommit(ctx, repo, "tsk_clean_1")
+		assertIndexUnchanged(t, "clean SnapshotWorktreeCheckpointCommit", idxBefore)
+		if err != nil || snapClean != c1 {
+			t.Fatalf("clean checkpoint must reuse HEAD %s, got %s err=%v", c1, snapClean, err)
+		}
+		if gotRef := gitops.ResolveRefCommit(ctx, repo, false, "refs/orbit/checkpoints/tsk_clean_1"); gotRef != c1 {
+			t.Fatalf("expected pinned ref %s, got %s", c1, gotRef)
+		}
+	})
+
+	t.Run("tracked_dirty_fast_path", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Demo\nline 1\ntracked dirty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		statusBefore := runCmd(t, repo, nil, "git", "status", "--porcelain")
+		idxBefore := bumpMtimeAndReadIndex(t, "alpha.txt")
+		files, diffText, head, dirty, err := gitops.ComputeWorktreeDiff(ctx, repo, c1, "README.md")
+		assertIndexUnchanged(t, "tracked-dirty ComputeWorktreeDiff", idxBefore)
+		statusAfter := runCmd(t, repo, append(os.Environ(), "GIT_OPTIONAL_LOCKS=0"), "git", "status", "--porcelain")
+		if statusBefore != statusAfter {
+			t.Fatalf("tracked-dirty diff polluted git status: before=%q after=%q", statusBefore, statusAfter)
+		}
+		if err != nil || !dirty || head != c1 || len(files) != 1 || files[0].Path != "README.md" || !strings.Contains(diffText, "+tracked dirty") {
+			t.Fatalf("tracked-dirty mismatch: files=%+v dirty=%v err=%v diff=%s", files, dirty, err, diffText)
+		}
+	})
+
+	t.Run("untracked_dirty_and_rename_zero_pollution", func(t *testing.T) {
+		if err := os.Rename(filepath.Join(repo, "alpha.txt"), filepath.Join(repo, "beta 改名.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "beta 改名.txt"), []byte("one\ntwo edited\nthree\nfour\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "untracked.go"), []byte("package demo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "ignored.log"), []byte("ignored\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		statusBefore := runCmd(t, repo, nil, "git", "status", "--porcelain")
+		idxBefore := bumpMtimeAndReadIndex(t, ".gitignore")
+		files, diffText, head, dirty, err := gitops.ComputeWorktreeDiff(ctx, repo, c1, "beta 改名.txt")
+		assertIndexUnchanged(t, "untracked-dirty ComputeWorktreeDiff", idxBefore)
+		statusAfter := runCmd(t, repo, append(os.Environ(), "GIT_OPTIONAL_LOCKS=0"), "git", "status", "--porcelain")
+		if statusBefore != statusAfter {
+			t.Fatalf("untracked-dirty diff polluted git status:\nbefore:\n%s\nafter:\n%s", statusBefore, statusAfter)
+		}
+		if err != nil || !dirty || head != c1 || len(files) != 3 {
+			t.Fatalf("unexpected untracked-dirty diff: files=%+v head=%s dirty=%v err=%v", files, head, dirty, err)
+		}
+		if !strings.Contains(diffText, "rename from alpha.txt") || !strings.Contains(diffText, "+two edited") || strings.Contains(diffText, "package demo") {
+			t.Fatalf("unexpected filtered rename patch:\n%s", diffText)
+		}
+		if _, _, _, _, err := gitops.ComputeWorktreeDiff(ctx, repo, c1, "../escape.txt"); !errors.Is(err, gitops.ErrInvalidPath) {
+			t.Fatalf("expected ErrInvalidPath for traversal, got %v", err)
+		}
+
+		// Snapshot dirty tree twice -> zero index mutation + deterministic reuse when unchanged
+		cp1, err := gitops.SnapshotWorktreeCheckpointCommit(ctx, repo, "tsk_dirty_1")
+		assertIndexUnchanged(t, "dirty SnapshotWorktreeCheckpointCommit #1", idxBefore)
+		if err != nil || cp1 == "" || cp1 == c1 {
+			t.Fatalf("expected synthetic dirty checkpoint != HEAD %s, got %s err=%v", c1, cp1, err)
+		}
+		cp2, err := gitops.SnapshotWorktreeCheckpointCommit(ctx, repo, "tsk_dirty_1")
+		assertIndexUnchanged(t, "dirty SnapshotWorktreeCheckpointCommit #2", idxBefore)
+		if err != nil || cp2 != cp1 {
+			t.Fatalf("expected idempotent dirty checkpoint reuse %s, got %s err=%v", cp1, cp2, err)
+		}
+		if runCmd(t, repo, append(os.Environ(), "GIT_OPTIONAL_LOCKS=0"), "git", "status", "--porcelain") != statusBefore {
+			t.Fatalf("SnapshotWorktreeCheckpointCommit polluted working tree status")
+		}
+		if gitops.CommitParentSHA(ctx, repo, false, cp1) != c1 {
+			t.Fatalf("expected dirty checkpoint parent=%s, got %s", c1, gitops.CommitParentSHA(ctx, repo, false, cp1))
+		}
+		// Diff against synthetic dirty checkpoint must be empty (0 files) while tree unchanged.
+		postFiles, _, _, err := gitops.ComputeWorktreeDiffStats(ctx, repo, cp1)
+		assertIndexUnchanged(t, "post-checkpoint ComputeWorktreeDiffStats", idxBefore)
+		if err != nil || len(postFiles) != 0 {
+			t.Fatalf("expected 0 diff against matching dirty checkpoint, got %+v err=%v", postFiles, err)
+		}
+	})
+}
+
+func TestResolveWorktreeTotalBaseAndAdvanceBasePastUpstream(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := testGitEnv()
+
+	mainRepo, m0 := initTestRepo(t)
+	// Create a linked worktree branching from m0.
+	wtDir := filepath.Join(t.TempDir(), "wt-task")
+	runCmd(t, mainRepo, env, "git", "worktree", "add", "--detach", wtDir, m0)
+
+	// Advance main branch upstream: m0 -> m1 -> m2.
+	if err := os.WriteFile(filepath.Join(mainRepo, "upstream.txt"), []byte("u1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, mainRepo, env, "git", "add", "upstream.txt")
+	runCmd(t, mainRepo, env, "git", "commit", "-m", "upstream 1")
+	m1 := runCmd(t, mainRepo, env, "git", "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(mainRepo, "upstream.txt"), []byte("u1\nu2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, mainRepo, env, "git", "add", "upstream.txt")
+	runCmd(t, mainRepo, env, "git", "commit", "-m", "upstream 2")
+	m2 := runCmd(t, mainRepo, env, "git", "rev-parse", "HEAD")
+
+	// Task commits c1 on top of m0.
+	if err := os.WriteFile(filepath.Join(wtDir, "task.go"), []byte("package task\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, wtDir, env, "git", "add", "task.go")
+	runCmd(t, wtDir, env, "git", "commit", "-m", "task c1")
+	c1 := runCmd(t, wtDir, env, "git", "rev-parse", "HEAD")
+
+	// Rebase task worktree onto m2 -> c1Rebased (parent = m2).
+	runCmd(t, wtDir, env, "git", "rebase", m2)
+	c1Rebased := runCmd(t, wtDir, env, "git", "rev-parse", "HEAD")
+
+	// Also build an empty ff-only branch at m2 and a same-turn ff-merge commit on a second worktree.
+	ffRepo, f0 := initTestRepo(t)
+	ffWT := filepath.Join(t.TempDir(), "wt-ff")
+	runCmd(t, ffRepo, env, "git", "worktree", "add", "--detach", ffWT, f0)
+	if err := os.WriteFile(filepath.Join(ffWT, "feat.go"), []byte("package feat\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, ffWT, env, "git", "add", "feat.go")
+	runCmd(t, ffWT, env, "git", "commit", "-m", "feat commit")
+	featCommit := runCmd(t, ffWT, env, "git", "rev-parse", "HEAD")
+	// Simulate ff-merging task's own commit into defaultBranch main.
+	runCmd(t, ffRepo, env, "git", "merge", "--ff-only", featCommit)
+
+	// Rebase onto upstream U, produce confirmed delivery base U, then ff-merge A' into defaultBranch main.
+	rbRepo, rbM0 := initTestRepo(t)
+	rbWT := filepath.Join(t.TempDir(), "wt-rb-ff")
+	runCmd(t, rbRepo, env, "git", "worktree", "add", "--detach", rbWT, rbM0)
+	if err := os.WriteFile(filepath.Join(rbRepo, "upstream_rb.txt"), []byte("u\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, rbRepo, env, "git", "add", "upstream_rb.txt")
+	runCmd(t, rbRepo, env, "git", "commit", "-m", "upstream U")
+	rbU := runCmd(t, rbRepo, env, "git", "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(rbWT, "task_rb.go"), []byte("package rb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, rbWT, env, "git", "add", "task_rb.go")
+	runCmd(t, rbWT, env, "git", "commit", "-m", "task A")
+	runCmd(t, rbWT, env, "git", "rebase", rbU)
+	rbAPrime := runCmd(t, rbWT, env, "git", "rev-parse", "HEAD")
+	runCmd(t, rbRepo, env, "git", "merge", "--ff-only", rbAPrime)
+	// Dirty snapshot on top of rbAPrime (simulating PackageCheckpoint while dirty files remain after ff-merge)
+	if err := os.WriteFile(filepath.Join(rbWT, "dirty_after_ff.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rbDirtySnap, err := gitops.SnapshotWorktreeRefCommit(ctx, rbWT, "refs/orbit/local/dlv_dirty_ff", "orbit checkpoint: delivery=dlv_dirty_ff task=tsk_rb")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{
+			name: "ResolveTotalBase_advances_past_upstream_rebase",
+			got:  gitops.ResolveWorktreeTotalBaseSHA(ctx, wtDir, "main", m0, nil),
+			want: m2,
+		},
+		{
+			name: "ResolveTotalBase_empty_initial_uses_merge_base",
+			got:  gitops.ResolveWorktreeTotalBaseSHA(ctx, wtDir, "main", "", nil),
+			want: m2,
+		},
+		{
+			name: "ResolveTotalBase_preserves_diff_when_own_commit_ff_merged_to_main",
+			got:  gitops.ResolveWorktreeTotalBaseSHA(ctx, ffWT, "main", f0, map[string]bool{featCommit: true}),
+			want: f0,
+		},
+		{
+			name: "ResolveTotalBase_rebase_then_ff_merge_keeps_confirmed_upstream_base_U",
+			got:  gitops.ResolveWorktreeTotalBaseSHA(ctx, rbWT, "main", rbM0, map[string]bool{rbAPrime: true}, rbM0, rbU),
+			want: rbU,
+		},
+		{
+			name: "ResolveTotalBase_dirty_snapshot_after_ff_merge_preserves_committed_parent_diff",
+			got:  gitops.ResolveWorktreeTotalBaseSHA(ctx, rbWT, "main", rbM0, map[string]bool{rbDirtySnap: true}, rbM0, rbU),
+			want: rbU,
+		},
+		{
+			name: "AdvanceBasePastUpstream_rebase_onto_m2",
+			got:  gitops.AdvanceBasePastUpstream(ctx, wtDir, m0, m2, c1Rebased),
+			want: m2,
+		},
+		{
+			name: "AdvanceBasePastUpstream_empty_ff_onto_m2",
+			got:  gitops.AdvanceBasePastUpstream(ctx, wtDir, m0, m2, m2),
+			want: m2,
+		},
+		{
+			name: "AdvanceBasePastUpstream_same_turn_ff_merge_preserved_with_pre_turn_tip",
+			got:  gitops.AdvanceBasePastUpstream(ctx, ffWT, f0, f0, featCommit),
+			want: f0,
+		},
+		{
+			name: "AdvanceBasePastUpstream_no_upstream_advance_keeps_base",
+			got:  gitops.AdvanceBasePastUpstream(ctx, wtDir, m0, m0, c1),
+			want: m0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got != tc.want {
+				t.Fatalf("%s: got %s, want %s", tc.name, tc.got, tc.want)
+			}
+		})
+	}
+
+	if !gitops.IsCommitAncestor(ctx, wtDir, false, m0, m1) || !gitops.IsCommitAncestor(ctx, wtDir, false, m2, c1Rebased) {
+		t.Fatalf("expected IsCommitAncestor true for m0->m1 and m2->c1Rebased")
+	}
+	if gitops.IsCommitAncestor(ctx, wtDir, false, c1Rebased, m2) {
+		t.Fatalf("expected IsCommitAncestor false for descendant->ancestor")
 	}
 }

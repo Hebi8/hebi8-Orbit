@@ -47,7 +47,6 @@ import type {
   ClientDeviceView,
   CompleteOnboardingRequest,
   CompleteOnboardingResponse,
-  CompleteReviewResponse,
   ContextDecision,
   CreateAnnotationRequest,
   CreateAnnotationResponse,
@@ -66,7 +65,6 @@ import type {
   DeleteAnnotationResponse,
   DeleteTaskResponse,
   DeliveryDetailResponse,
-  DeliveryDiffResponse,
   DismissSuggestionRequest,
   DispatchAnnotationsRequest,
   DispatchAnnotationsResponse,
@@ -135,6 +133,9 @@ import type {
   TailscaleDisableResponse,
   TailscaleEnableRequest,
   TailscaleEnableResponse,
+  TaskCheckpointResponse,
+  TaskCodeDiffResponse,
+  TaskCodeReviewResponse,
   TaskContextDecisionsResponse,
   TaskContextInputsResponse,
   TaskHumanNotifyStateResponse,
@@ -922,9 +923,41 @@ export const api = {
     return apiFetch<DeliveryDetailResponse>(`/api/deliveries/${enc(deliveryId)}`);
   },
 
-  getDeliveryDiff(deliveryId: string, file?: string): Promise<DeliveryDiffResponse> {
-    const q = file ? `?file=${enc(file)}` : '';
-    return apiFetch<DeliveryDiffResponse>(`/api/deliveries/${enc(deliveryId)}/diff${q}`);
+  getTaskReview(taskId: string, scope?: 'step' | 'total'): Promise<TaskCodeReviewResponse> {
+    const q = scope ? `?scope=${enc(scope)}` : '';
+    return apiFetch<TaskCodeReviewResponse>(`/api/tasks/${enc(taskId)}/review${q}`);
+  },
+
+  getTaskReviewDiff(taskId: string, file?: string, scope?: 'step' | 'total'): Promise<TaskCodeDiffResponse> {
+    const q = new URLSearchParams();
+    if (file) q.set('file', file);
+    if (scope) q.set('scope', scope);
+    const qs = q.toString();
+    return apiFetch<TaskCodeDiffResponse>(`/api/tasks/${enc(taskId)}/review/diff${qs ? `?${qs}` : ''}`);
+  },
+
+  checkpointTaskReview(taskId: string): Promise<TaskCheckpointResponse> {
+    return apiFetch<TaskCheckpointResponse>(`/api/tasks/${enc(taskId)}/review/checkpoint`, {
+      method: 'POST',
+    });
+  },
+
+  uncheckpointTaskReview(taskId: string): Promise<TaskCheckpointResponse> {
+    return apiFetch<TaskCheckpointResponse>(`/api/tasks/${enc(taskId)}/review/uncheckpoint`, {
+      method: 'POST',
+    });
+  },
+
+  createTaskReviewAnnotation(
+    taskId: string,
+    req: CreateAnnotationRequest,
+    idempotencyKey: string,
+  ): Promise<CreateAnnotationResponse> {
+    return apiFetch<CreateAnnotationResponse>(`/api/tasks/${enc(taskId)}/review/annotations`, {
+      method: 'POST',
+      json: req,
+      idempotencyKey,
+    });
   },
 
   createAnnotation(
@@ -957,18 +990,6 @@ export const api = {
     return apiFetch<RyugiArtifactContentResponse>(
       `/api/deliveries/${enc(deliveryId)}/ryugi/${enc(bindingId)}/content`,
     );
-  },
-
-  completeDeliveryReview(deliveryId: string): Promise<CompleteReviewResponse> {
-    return apiFetch<CompleteReviewResponse>(`/api/deliveries/${enc(deliveryId)}/complete-review`, {
-      method: 'POST',
-    });
-  },
-
-  reopenDeliveryReview(deliveryId: string): Promise<CompleteReviewResponse> {
-    return apiFetch<CompleteReviewResponse>(`/api/deliveries/${enc(deliveryId)}/reopen-review`, {
-      method: 'POST',
-    });
   },
 
   deleteAnnotation(annotationId: string): Promise<DeleteAnnotationResponse> {

@@ -18,17 +18,14 @@ import {
 import { Check, ChevronUp, MessageSquare, PanelLeft, Trash2 } from 'lucide-react';
 import type { AnnotationView, BootstrapResponse, DiffFileStat, TaskTimelineResponse } from '../generated/protocol';
 import { IdeOpenButton } from '../components/IdeOpenButton';
-import { useDelivery } from '../hooks/queries';
 import { ApiError, api, errMsg, makeIdempotencyKey } from '../lib/api';
-import { shortSha } from '../lib/format';
+import { resolveSessionFileContext } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { tokenizeHunksWithShiki } from '../lib/shikiDiff';
-import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore';
-
-const CODE_KINDS = new Set(['code_diff', 'mixed', 'workspace_snapshot']);
+import { useResting, toast, useWorkbenchStore, type ReviewCodeScope } from '../store/useWorkbenchStore';
 
 interface LineDraft {
-  deliveryId: string;
+  taskId: string;
   anchorChangeKey: string;
   endChangeKey: string;
   path: string;
@@ -38,6 +35,8 @@ interface LineDraft {
   quote?: string;
   contextBefore: string;
   contextAfter: string;
+  baseSha?: string;
+  headSha?: string;
   idempotencyKey: string;
 }
 
@@ -79,6 +78,33 @@ function isDiffAnnotation(a: AnnotationView) {
   return a.source !== 'ryugi';
 }
 
+function isSideAnchorMismatch(
+  side: 'old' | 'new',
+  anchorBaseSha: string | undefined,
+  anchorHeadSha: string | undefined,
+  displayedBaseSha: string | undefined,
+  displayedHeadSha: string | undefined,
+): boolean {
+  if (side === 'old') {
+    return Boolean(anchorBaseSha) && displayedBaseSha !== anchorBaseSha;
+  }
+  return Boolean(anchorHeadSha) && displayedHeadSha !== anchorHeadSha;
+}
+
+function isInlineAnchorMismatch(
+  a: AnnotationView,
+  displayedBaseSha: string | undefined,
+  displayedHeadSha: string | undefined,
+): boolean {
+  return isSideAnchorMismatch(
+    a.anchor.side === 'old' ? 'old' : 'new',
+    a.anchor.baseSha,
+    a.anchor.headSha,
+    displayedBaseSha,
+    displayedHeadSha,
+  );
+}
+
 function formatLineAnchor(a: AnnotationView): string {
   const path = a.anchor.path?.split('/').pop() || a.anchor.path || '';
   const sideLabel = a.anchor.side === 'old' ? '左侧' : '右侧';
@@ -91,8 +117,8 @@ function formatLineAnchor(a: AnnotationView): string {
 export function CodeReviewPane({
   taskId,
   displayOnly = false,
-  deliveryId,
-  onSelectDelivery,
+  codeScope,
+  onChangeCodeScope,
   tl,
   boot,
   onClose,
@@ -101,8 +127,8 @@ export function CodeReviewPane({
 }: {
   taskId: string;
   displayOnly?: boolean;
-  deliveryId: string;
-  onSelectDelivery: (id: string) => void;
+  codeScope?: ReviewCodeScope;
+  onChangeCodeScope: (scope: ReviewCodeScope) => void;
   tl?: TaskTimelineResponse;
   boot: BootstrapResponse;
   onClose: () => void;
@@ -124,41 +150,47 @@ export function CodeReviewPane({
   const diffPaneRef = useRef<HTMLDivElement | null>(null);
   const ime = useImeGuard();
 
+  const isChildSession = !!tl?.task.parentTaskId;
+  const effectiveScope: ReviewCodeScope = isChildSession ? 'total' : (codeScope ?? 'step');
+
   useEffect(() => {
     setFile('');
+    setTreeOverride(null);
+    setLastLine(null);
+    setRailPopOpen(false);
+  }, [taskId]);
+
+  useEffect(() => {
     setDraft(null);
     setBody('');
-    setTreeOverride(null);
     setTextSel(null);
-    setRailPopOpen(false);
-  }, [deliveryId]);
+  }, [taskId, effectiveScope]);
 
-  const allCodeVersions = (tl?.deliveries ?? []).filter((d) => CODE_KINDS.has(d.kind));
-  const formalVersions = allCodeVersions.filter((d) => !d.lateArrival);
-  const explicitMatch = allCodeVersions.find((v) => v.deliveryId === deliveryId);
-  const effectiveDeliveryId =
-    explicitMatch
-      ? deliveryId
-      : formalVersions[formalVersions.length - 1]?.deliveryId ?? deliveryId;
-  const versions = explicitMatch?.lateArrival
-    ? [...formalVersions, explicitMatch]
-    : formalVersions;
-
-  const dq = useDelivery(effectiveDeliveryId);
-  const detail = dq.data;
-  const isLateDelivery = !!detail?.delivery.lateArrival || !!explicitMatch?.lateArrival;
-  const files = detail?.diffFiles ?? [];
+  const reviewQ = useQuery({
+    queryKey: ['task-review', taskId, effectiveScope],
+    queryFn: () => api.getTaskReview(taskId, effectiveScope),
+    enabled: !!taskId,
+  });
+  const review = reviewQ.data;
+  const summary = review?.summary ?? tl?.codeReview ?? undefined;
+  const files = review?.diffFiles ?? [];
   const activeFile = (file && files.some((f) => f.path === file) ? file : files[0]?.path) || '';
+  const annotations = useMemo(() => (review?.annotations ?? []).filter(isDiffAnnotation), [review?.annotations]);
+  const openAnnotations = useMemo(() => annotations.filter((a) => a.status === 'open'), [annotations]);
+  const fileAnns = useMemo(() => annotations.filter((a) => a.anchor.path === activeFile), [annotations, activeFile]);
+  const hasLeftRail = files.length > 0 || openAnnotations.length > 0;
   const isNarrow = typeof window !== 'undefined' && window.innerWidth < 768;
-  const defaultTreeOpen = !isNarrow && files.length > 1;
-  const treeOpen = treeOverride ?? defaultTreeOpen;
+  const defaultTreeOpen = !isNarrow && (files.length > 1 || (files.length === 0 && openAnnotations.length > 0));
+  const treeOpen = hasLeftRail && (treeOverride ?? defaultTreeOpen);
   const effectiveViewType: ViewType = viewType;
 
   const diffQ = useQuery({
-    queryKey: ['delivery-diff', effectiveDeliveryId, activeFile],
-    queryFn: () => api.getDeliveryDiff(effectiveDeliveryId, activeFile || undefined),
-    enabled: !!effectiveDeliveryId && !!activeFile,
+    queryKey: ['task-review-diff', taskId, effectiveScope, activeFile],
+    queryFn: () => api.getTaskReviewDiff(taskId, activeFile || undefined, effectiveScope),
+    enabled: !!taskId && !!activeFile,
   });
+  const displayedBaseSha = diffQ.data?.baseSha;
+  const displayedHeadSha = diffQ.data?.headSha;
   const parsed = useMemo<FileData | null>(() => {
     const text = diffQ.data?.diffText ?? '';
     if (!text.trim()) return null;
@@ -181,12 +213,9 @@ export function CodeReviewPane({
     };
   }, [parsed, activeFile, theme]);
 
-  const annotations = useMemo(() => (detail?.annotations ?? []).filter(isDiffAnnotation), [detail?.annotations]);
-  const openAnnotations = useMemo(() => annotations.filter((a) => a.status === 'open'), [annotations]);
-  const fileAnns = useMemo(() => annotations.filter((a) => a.anchor.path === activeFile), [annotations, activeFile]);
-
   const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ['delivery'] });
+    void qc.invalidateQueries({ queryKey: ['task-review', taskId] });
+    void qc.invalidateQueries({ queryKey: ['task-review-diff', taskId] });
     void qc.invalidateQueries({ queryKey: ['task-timeline', taskId] });
     void qc.invalidateQueries({ queryKey: ['project-tasks'] });
     void qc.invalidateQueries({ queryKey: ['all-tasks'] });
@@ -195,8 +224,8 @@ export function CodeReviewPane({
 
   const create = useMutation({
     mutationFn: (v: { d: LineDraft; body: string }) =>
-      api.createAnnotation(
-        v.d.deliveryId,
+      api.createTaskReviewAnnotation(
+        v.d.taskId,
         {
           source: 'diff_drawer',
           anchor: {
@@ -207,8 +236,8 @@ export function CodeReviewPane({
             quote: v.d.quote,
             contextBefore: v.d.contextBefore,
             contextAfter: v.d.contextAfter,
-            baseSha: detail?.delivery.baseSha,
-            headSha: detail?.delivery.headSha,
+            baseSha: v.d.baseSha || undefined,
+            headSha: v.d.headSha || undefined,
           },
           body: v.body,
         },
@@ -232,7 +261,7 @@ export function CodeReviewPane({
   });
 
   const checkpoint = useMutation({
-    mutationFn: () => api.completeDeliveryReview(effectiveDeliveryId),
+    mutationFn: () => api.checkpointTaskReview(taskId),
     onSuccess: () => {
       toast('已标记 Checkpoint（发送消息前可再次点击撤销）');
       refresh();
@@ -241,7 +270,7 @@ export function CodeReviewPane({
   });
 
   const undoCheckpoint = useMutation({
-    mutationFn: () => api.reopenDeliveryReview(effectiveDeliveryId),
+    mutationFn: () => api.uncheckpointTaskReview(taskId),
     onSuccess: () => {
       toast('已撤销 Checkpoint 标记');
       refresh();
@@ -280,7 +309,7 @@ export function CodeReviewPane({
   }, [parsed]);
 
   const openComposer = (change: ChangeData, clicked: 'old' | 'new', extendRange: boolean, quote?: string) => {
-    if (resting || !parsed || !detail) return;
+    if (resting || !parsed || !diffQ.data) return;
     const oldLn = computeOldLineNumber(change);
     const newLn = computeNewLineNumber(change);
     let side = clicked;
@@ -294,8 +323,18 @@ export function CodeReviewPane({
     setLastLine({ path: activeFile, line: newLn > 0 ? newLn : undefined });
     setTextSel(null);
 
-    // Shift+click extends current draft line range on the same file & side
-    if (extendRange && draft && draft.path === activeFile && draft.side === side && draft.deliveryId === detail.delivery.deliveryId) {
+    const anchorBaseSha = diffQ.data.baseSha || undefined;
+    const anchorHeadSha = diffQ.data.headSha || undefined;
+
+    // Shift+click extends current draft line range on the same file, side, and side-relevant diff SHA
+    if (
+      extendRange &&
+      draft &&
+      draft.path === activeFile &&
+      draft.side === side &&
+      draft.taskId === taskId &&
+      !isSideAnchorMismatch(side, draft.baseSha, draft.headSha, anchorBaseSha, anchorHeadSha)
+    ) {
       const startLine = Math.min(draft.startLine, line);
       const endLine = Math.max(draft.startLine, line);
       const endChange = lineIndex.changeBySideLine.get(`${side}:${endLine}`) ?? change;
@@ -316,7 +355,7 @@ export function CodeReviewPane({
     const ctx = sameHunkSideContext(parsed.hunks, change, side);
     const ck = getChangeKey(change);
     setDraft({
-      deliveryId: detail.delivery.deliveryId,
+      taskId,
       anchorChangeKey: ck,
       endChangeKey: ck,
       path: activeFile,
@@ -325,10 +364,18 @@ export function CodeReviewPane({
       endLine: line,
       quote,
       ...ctx,
+      baseSha: anchorBaseSha,
+      headSha: anchorHeadSha,
       idempotencyKey: makeIdempotencyKey(),
     });
     setBody('');
   };
+
+  const draftMatchesDisplayed =
+    !!draft &&
+    draft.taskId === taskId &&
+    draft.path === activeFile &&
+    !isSideAnchorMismatch(draft.side, draft.baseSha, draft.headSha, displayedBaseSha, displayedHeadSha);
 
   // Highlight selected line range for active draft AND for open range comments (works across Unified and Split views)
   const selectedChanges = useMemo<string[]>(() => {
@@ -340,18 +387,18 @@ export function CodeReviewPane({
         if (ck) keys.add(ck);
       }
     };
-    if (!resting && draft && draft.deliveryId === effectiveDeliveryId && draft.path === activeFile) {
+    if (!resting && draft && draftMatchesDisplayed) {
       addRange(draft.side, draft.startLine, draft.endLine);
     }
     for (const a of fileAnns) {
-      if (a.status !== 'open') continue;
+      if (a.status !== 'open' || isInlineAnchorMismatch(a, displayedBaseSha, displayedHeadSha)) continue;
       const side = a.anchor.side === 'old' ? 'old' : 'new';
       const s = a.anchor.startLine ?? 0;
       const e = a.anchor.endLine ?? s;
       if (s > 0) addRange(side, s, Math.max(s, e));
     }
     return [...keys];
-  }, [resting, parsed, draft, effectiveDeliveryId, activeFile, fileAnns, lineIndex]);
+  }, [resting, parsed, draft, draftMatchesDisplayed, fileAnns, displayedBaseSha, displayedHeadSha, lineIndex]);
 
   // Handle mouseup text selection inside code cells for inline quote commenting (Split & Unified aware)
   const handleCodeMouseUp = () => {
@@ -399,6 +446,7 @@ export function CodeReviewPane({
     if (!parsed) return {};
     const map: Record<string, ReactNode[]> = {};
     for (const a of fileAnns) {
+      if (isInlineAnchorMismatch(a, displayedBaseSha, displayedHeadSha)) continue;
       const side = a.anchor.side === 'old' ? 'old' : 'new';
       const anchorLine = a.anchor.endLine && a.anchor.endLine > 0 ? a.anchor.endLine : a.anchor.startLine ?? 0;
       const ck =
@@ -435,13 +483,14 @@ export function CodeReviewPane({
       );
     }
 
-    if (!resting && draft && draft.deliveryId === effectiveDeliveryId && draft.path === activeFile) {
+    if (!resting && draft && draftMatchesDisplayed) {
       const sideLabel = draft.side === 'old' ? '左侧' : '右侧';
       const locLabel =
         draft.endLine > draft.startLine
           ? `${draft.path.split('/').pop()} · ${sideLabel} L${draft.startLine}–L${draft.endLine}`
           : `${draft.path.split('/').pop()} · ${sideLabel} L${draft.startLine}`;
-      (map[draft.endChangeKey] ??= []).push(
+      const draftKey = lineIndex.keyBySideLine.get(`${draft.side}:${draft.endLine}`) ?? draft.endChangeKey;
+      (map[draftKey] ??= []).push(
         <div className="gh-comment-wrap gh-comment-draft" key="__draft">
           <div className="gh-comment-hd">
             <span className="gh-comment-anchor">{locLabel}</span>
@@ -525,7 +574,7 @@ export function CodeReviewPane({
       for (const [k, nodes] of Object.entries(map)) out[k] = <div className="cmrow">{nodes}</div>;
     }
     return out;
-  }, [resting, parsed, fileAnns, draft, body, effectiveDeliveryId, activeFile, create, removeAnn, lineIndex, effectiveViewType, ime.compositionProps, ime.isImeEnter]);
+  }, [resting, parsed, fileAnns, displayedBaseSha, displayedHeadSha, draft, draftMatchesDisplayed, body, create, removeAnn, lineIndex, effectiveViewType, ime.compositionProps, ime.isImeEnter]);
 
   // For pure-insert / pure-delete lines in Split Diff mode, react-diff-view renders two colSpan=2 cells
   // (one empty, one with widget content). Promote the populated cell to full-width colSpan=4 without
@@ -591,20 +640,39 @@ export function CodeReviewPane({
     return defaultRender(token, i);
   };
 
-  const project = boot.projects.find((p) => p.projectId === detail?.delivery.projectId) ?? detail?.project;
-  const d = detail?.delivery;
+  const project = useMemo(
+    () => boot.projects.find((p) => p.projectId === tl?.task.projectId),
+    [boot.projects, tl?.task.projectId],
+  );
+  const fileCtx = useMemo(
+    () =>
+      resolveSessionFileContext({
+        task: tl?.task,
+        attempts: tl?.attempts,
+        deliveries: tl?.deliveries,
+        project,
+        machines: boot.machines,
+        runtimeConfig: tl?.runtimeConfig,
+        activeDutyMachineId: boot.setup?.activeDutyMachineId,
+      }),
+    [tl?.task, tl?.attempts, tl?.deliveries, tl?.runtimeConfig, project, boot.machines, boot.setup?.activeDutyMachineId],
+  );
   const openCountForFile = (p: string) => openAnnotations.filter((a) => a.anchor.path === p).length;
 
-  const isCheckpointed = detail?.reviewState === 'resolved';
-  const canUndoCheckpoint = isCheckpointed && !!detail?.canUndoReview;
-  const isCheckpointLocked = isCheckpointed && !detail?.canUndoReview;
-  const isReviewUnavailable = isLateDelivery || !detail?.reviewState || detail.reviewState === 'dismissed';
+  const isCheckpointed = !!summary?.isCheckpointed;
+  const canUndoCheckpoint = isCheckpointed && !!summary?.canUndoCheckpoint;
+  const isCheckpointLocked = isCheckpointed && !summary?.canUndoCheckpoint;
   const checkpointBusy = checkpoint.isPending || undoCheckpoint.isPending;
+  const checkpointDisabled =
+    resting || !!tl?.task.archivedAt || !summary?.available || isCheckpointLocked || checkpointBusy;
+
+  const statInsertions = effectiveScope === 'step' ? (summary?.stepInsertions ?? 0) : (summary?.totalInsertions ?? 0);
+  const statDeletions = effectiveScope === 'step' ? (summary?.stepDeletions ?? 0) : (summary?.totalDeletions ?? 0);
 
   return (
     <>
       <div className="rev-h">
-        {files.length > 0 && (
+        {hasLeftRail && (
           <button
             type="button"
             className={`ib ${treeOpen ? 'on' : ''}`}
@@ -615,23 +683,29 @@ export function CodeReviewPane({
           </button>
         )}
         {titleSwitcher}
-        {versions.length >= 2 && (
-          <select
-            className="rev-ver mono"
-            value={effectiveDeliveryId}
-            onChange={(e) => onSelectDelivery(e.target.value)}
-            aria-label="版本"
-          >
-            {versions.map((v, i) => (
-              <option key={v.deliveryId} value={v.deliveryId}>
-                v{i + 1} · {shortSha(v.headSha)}
-              </option>
-            ))}
-          </select>
+        {!isChildSession && summary?.hasPriorCheckpoint && (
+          <div className="seg rev-scope-seg" role="group" aria-label="代码变动范围">
+            <button
+              type="button"
+              className={effectiveScope === 'step' ? 'on' : ''}
+              aria-pressed={effectiveScope === 'step'}
+              onClick={() => onChangeCodeScope('step')}
+            >
+              本步改动
+            </button>
+            <button
+              type="button"
+              className={effectiveScope === 'total' ? 'on' : ''}
+              aria-pressed={effectiveScope === 'total'}
+              onClick={() => onChangeCodeScope('total')}
+            >
+              全部累计
+            </button>
+          </div>
         )}
-        {d && (
+        {summary?.available && (
           <span className="rev-stat mono no-mobile">
-            <span className="add">+{d.manifest.insertions}</span> <span className="del">−{d.manifest.deletions}</span>
+            <span className="add">+{statInsertions}</span> <span className="del">−{statDeletions}</span>
           </span>
         )}
         <div className="rev-h-acts">
@@ -651,11 +725,12 @@ export function CodeReviewPane({
               分栏
             </button>
           </div>
-          {project && d && (
+          {project && (
             <div className="rev-ide-slot">
               <IdeOpenButton
                 project={project}
-                delivery={d}
+                worktreePath={fileCtx.worktreePath}
+                worktreeMachineId={fileCtx.machineId}
                 machines={boot.machines}
                 hubCurrentMachineId={boot.setup?.currentMachineId}
                 file={lastLine?.path ?? activeFile}
@@ -663,42 +738,32 @@ export function CodeReviewPane({
               />
             </div>
           )}
-          {d && (
-            <button
-              type="button"
-              className={`btn-checkpoint ${isCheckpointed ? 'is-checked' : ''} ${isCheckpointLocked || isReviewUnavailable ? 'is-locked' : ''}`}
-              disabled={resting || checkpointBusy || isCheckpointLocked || isReviewUnavailable}
-              title={
-                isLateDelivery
-                  ? '迟到交付可批注，不能标记为 Checkpoint'
-                  : detail?.reviewState === 'dismissed'
-                    ? '该交付审阅已关闭（任务已归档或已忽略）'
-                    : !detail?.reviewState
-                      ? '当前交付无可审阅状态'
-                      : canUndoCheckpoint
-                        ? '已标记 Checkpoint（发送消息前再次点击可撤销）'
-                        : isCheckpointLocked
-                          ? '已发送新消息，该 Checkpoint 已确认锁定不可撤销'
-                          : '确认无误并记为 Checkpoint（发送消息前可再次点击撤销）'
-              }
-              onClick={() => {
-                if (isReviewUnavailable || resting) return;
-                if (canUndoCheckpoint) undoCheckpoint.mutate();
-                else if (!isCheckpointed) checkpoint.mutate();
-              }}
-            >
-              <Check size={12} strokeWidth={2.2} />
-              <span>
-                {detail?.reviewState === 'dismissed'
-                  ? '已关闭'
+          <button
+            type="button"
+            className={`btn-checkpoint ${isCheckpointed ? 'is-checked' : ''} ${isCheckpointLocked || !summary?.available ? 'is-locked' : ''}`}
+            disabled={checkpointDisabled}
+            title={
+              tl?.task.archivedAt
+                ? '该会话已归档，不可标记 Checkpoint'
+                : !summary?.available
+                  ? '当前无可用代码改动'
                   : canUndoCheckpoint
-                    ? '已 Check · 撤销'
+                    ? '已标记 Checkpoint（发送消息前再次点击可撤销）'
                     : isCheckpointLocked
-                      ? '已 Checkpoint'
-                      : 'Checkpoint'}
-              </span>
-            </button>
-          )}
+                      ? '已发送新消息，该 Checkpoint 已确认锁定不可撤销'
+                      : '确认无误并记为 Checkpoint（发送消息前可再次点击撤销）'
+            }
+            onClick={() => {
+              if (checkpointDisabled) return;
+              if (canUndoCheckpoint) undoCheckpoint.mutate();
+              else if (!isCheckpointed) checkpoint.mutate();
+            }}
+          >
+            <Check size={12} strokeWidth={2.2} />
+            <span>
+              {canUndoCheckpoint ? '已 Check · 撤销' : isCheckpointLocked ? '已 Checkpoint' : 'Checkpoint'}
+            </span>
+          </button>
           {headerEnd}
         </div>
       </div>
@@ -707,7 +772,8 @@ export function CodeReviewPane({
         {treeOpen && (
           <div className="ftree">
             <div className="ftree-scroll">
-              {dq.isLoading && <div className="fdir">载入文件…</div>}
+              {reviewQ.isLoading && <div className="fdir">载入文件…</div>}
+              {!reviewQ.isLoading && files.length === 0 && <div className="fdir">本步暂无文件改动</div>}
               {groupByDir(files).map(([dir, fs]) => (
                 <div key={dir || '/'}>
                   {dir && <div className="fdir mono">{dir}/</div>}
@@ -760,7 +826,17 @@ export function CodeReviewPane({
                         key={a.annotationId}
                         className="rail-cmt-item"
                         onClick={() => {
-                          if (a.anchor.path) setFile(a.anchor.path);
+                          if (a.anchor.path) {
+                            setFile(a.anchor.path);
+                            if (
+                              !isChildSession &&
+                              effectiveScope === 'step' &&
+                              summary?.hasPriorCheckpoint &&
+                              !files.some((f) => f.path === a.anchor.path)
+                            ) {
+                              onChangeCodeScope('total');
+                            }
+                          }
                           setRailPopOpen(false);
                         }}
                       >
@@ -800,15 +876,19 @@ export function CodeReviewPane({
             </button>
           )}
 
-          {dq.isLoadingError ? (
+          {reviewQ.isLoadingError ? (
             <div className="empty bad-t">
-              载入交付失败：{errMsg(dq.error)}{' '}
+              载入代码审阅失败：{errMsg(reviewQ.error)}{' '}
               <button type="button" className="btn ghost" onClick={onClose}>
                 关闭
               </button>
             </div>
-          ) : files.length === 0 && !dq.isLoading ? (
-            <div className="empty">没有文本差异</div>
+          ) : files.length === 0 && !reviewQ.isLoading ? (
+            <div className="empty">
+              {effectiveScope === 'step' && summary?.hasPriorCheckpoint && summary.totalFilesChanged > 0
+                ? '本步暂无新改动，可切换「全部累计」查看'
+                : '没有文本差异'}
+            </div>
           ) : (
             <>
               <div className="dhead">
@@ -835,6 +915,8 @@ export function CodeReviewPane({
               </div>
               {diffQ.isLoading ? (
                 <div className="empty">载入 Diff…</div>
+              ) : diffQ.isLoadingError ? (
+                <div className="empty bad-t">载入 Diff 失败：{errMsg(diffQ.error)}</div>
               ) : !parsed ? (
                 <div className="empty">该文件为二进制或无文本差异</div>
               ) : (

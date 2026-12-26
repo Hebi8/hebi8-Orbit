@@ -570,7 +570,16 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		}
 		return nil
 	})
-	return resp, err
+	if err != nil {
+		return resp, err
+	}
+	if reviewData, rErr := s.ComputeTaskCodeReview(ctx, taskID, false); rErr == nil && (reviewData.Summary.Available || reviewData.Source != "") {
+		sum := reviewData.Summary
+		resp.CodeReview = &sum
+	}
+	s.enrichChildTasksLiveStats(ctx, resp.Children)
+	s.enrichChildTasksLiveStats(ctx, resp.SiblingChildren)
+	return resp, nil
 }
 
 func extractRolloverRunIDFromTriggerPayload(triggerPayloadJSON string) string {

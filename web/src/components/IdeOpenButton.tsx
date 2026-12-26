@@ -110,6 +110,8 @@ export function IdeOpenButton({
               scheme,
               worktreePath,
               worktreeMachineId,
+              file,
+              line,
             })
           : null,
     [delivery, scheme, effectiveLocalId, hubCurrentMachineId, project, machines, file, line, worktreePath, worktreeMachineId],
@@ -158,6 +160,8 @@ export function IdeOpenButton({
               scheme,
               worktreePath,
               worktreeMachineId,
+              file,
+              line,
               recommendedSshHost: recommendedAlias,
               customSshHost: customAlias,
             })

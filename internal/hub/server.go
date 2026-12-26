@@ -685,6 +685,12 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/tasks/{taskId}/folder-file", s.handleDownloadTaskFolderFile)
 		api.Post("/tasks/{taskId}/folder-changes/promote", s.handlePromoteFolderChanges)
 
+		api.Get("/tasks/{taskId}/review", s.handleGetTaskReview)
+		api.Get("/tasks/{taskId}/review/diff", s.handleGetTaskReviewDiff)
+		api.Post("/tasks/{taskId}/review/checkpoint", s.handleCheckpointTaskReview)
+		api.Post("/tasks/{taskId}/review/uncheckpoint", s.handleUncheckpointTaskReview)
+		api.Post("/tasks/{taskId}/review/annotations", s.handleCreateTaskReviewAnnotation)
+
 		api.Get("/tasks/{taskId}/queue", s.handleListQueue)
 		api.Get("/tasks/{taskId}/queue/{inputId}", s.handleGetQueueInput)
 		api.Post("/tasks/{taskId}/queue", s.handleEnqueueInput)
@@ -740,8 +746,6 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/deliveries/{deliveryId}/ryugi/sync", s.handleSyncDeliveryRyugi)
 		api.Post("/deliveries/{deliveryId}/ryugi/open", s.handleOpenDeliveryRyugi)
 		api.Get("/deliveries/{deliveryId}/ryugi/{bindingId}/content", s.handleGetDeliveryRyugiContent)
-		api.Post("/deliveries/{deliveryId}/complete-review", s.handleCompleteDeliveryReview)
-		api.Post("/deliveries/{deliveryId}/reopen-review", s.handleReopenDeliveryReview)
 
 		api.Post("/admin/reload-config", s.handleReloadConfig)
 		api.Post("/admin/gc-pause", s.handleGCPause)
@@ -1120,17 +1124,13 @@ func (s *Server) handleGetDelivery(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		diffFiles = []protocol.DiffFileStat{}
 	}
-	reviewState, reviewResolvedAt, canUndoReview, _ := s.store.GetDeliveryReviewState(r.Context(), deliveryID)
 
 	writeJSON(w, http.StatusOK, protocol.DeliveryDetailResponse{
-		Delivery:         dlv,
-		RyugiBindings:    bindings,
-		Annotations:      annotations,
-		DiffFiles:        diffFiles,
-		Project:          proj,
-		ReviewState:      reviewState,
-		ReviewResolvedAt: reviewResolvedAt,
-		CanUndoReview:    canUndoReview,
+		Delivery:      dlv,
+		RyugiBindings: bindings,
+		Annotations:   annotations,
+		DiffFiles:     diffFiles,
+		Project:       proj,
 	})
 }
 
@@ -1304,56 +1304,6 @@ func (s *Server) handleGetDeliveryRyugiContent(w http.ResponseWriter, r *http.Re
 		return
 	}
 	writeJSON(w, http.StatusOK, content)
-}
-
-func (s *Server) handleCompleteDeliveryReview(w http.ResponseWriter, r *http.Request) {
-	deliveryID := chi.URLParam(r, "deliveryId")
-	resp, ev, err := s.store.CompleteDeliveryReview(r.Context(), deliveryID, actorFromContext(r.Context()))
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_DELIVERY_NOT_FOUND", err.Error())
-		return
-	}
-	if errors.Is(err, store.ErrConflict) {
-		writeAPIError(w, http.StatusConflict, "ERR_REVIEW_NOT_OPEN", err.Error())
-		return
-	}
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_COMPLETE_REVIEW", err.Error())
-		return
-	}
-	if ev != nil {
-		s.broker.Broadcast(*ev)
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleReopenDeliveryReview(w http.ResponseWriter, r *http.Request) {
-	deliveryID := chi.URLParam(r, "deliveryId")
-	resp, ev, err := s.store.ReopenDeliveryReview(r.Context(), deliveryID, actorFromContext(r.Context()))
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_DELIVERY_NOT_FOUND", "delivery not found")
-		return
-	}
-	if errors.Is(err, store.ErrTaskArchived) {
-		writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", err.Error())
-		return
-	}
-	if errors.Is(err, store.ErrCheckpointLocked) {
-		writeAPIError(w, http.StatusConflict, "ERR_CHECKPOINT_LOCKED", err.Error())
-		return
-	}
-	if errors.Is(err, store.ErrConflict) {
-		writeAPIError(w, http.StatusConflict, "ERR_REOPEN_REVIEW_CONFLICT", err.Error())
-		return
-	}
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_REOPEN_REVIEW", err.Error())
-		return
-	}
-	if ev != nil {
-		s.broker.Broadcast(*ev)
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePutBlob(w http.ResponseWriter, r *http.Request) {

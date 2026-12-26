@@ -3,6 +3,7 @@ import { StatusMark } from '../components/StatusMark';
 import { useMessagePeek } from '../hooks/useMessagePeek';
 import { formatTokenUsage, mergeSessionMarks, taskTitle, type SessionMark } from '../lib/format';
 import { paths } from '../lib/router';
+import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 function ChildPeek({ mailboxId, label, msgId, summary }: {
   mailboxId: string; label: string; msgId?: string; summary?: string;
@@ -46,7 +47,10 @@ export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
   mark: SessionMark;
   onOpen: () => void;
 }) {
+  const openReview = useWorkbenchStore((s) => s.openReview);
   const { taskId, parentTaskId, afterTaskId, settlePolicy, barrierGroup } = child;
+  const hasCodeDiff =
+    (child.filesChanged ?? 0) > 0 || (child.insertions ?? 0) > 0 || (child.deletions ?? 0) > 0;
   const title = (id: string) => {
     const sibling = siblings.find((s) => s.taskId === id);
     return sibling ? taskTitle(sibling) : sample?.mailboxes.find((m) => m.mailboxId === 'task:' + id)?.title || id;
@@ -77,6 +81,22 @@ export function ChildSessionRow({ child, siblings, sample, mark, onOpen }: {
       <StatusMark mark={mergeSessionMarks(mark, attention ? 'needs-you' : null)} reserveSlot />
     </button>
     <div className="child-relations">
+      {hasCodeDiff && (
+        <button
+          type="button"
+          className="lk mono"
+          data-child-code-diff={child.taskId}
+          title={
+            (child.filesChanged ?? 0) > 0
+              ? `查看子会话净改动（${child.filesChanged} 个文件）`
+              : '查看子会话净改动'
+          }
+          onClick={() => openReview('code', child.taskId, undefined, undefined, 'total')}
+        >
+          <span className="add">+{child.insertions ?? 0}</span>{' '}
+          <span className="del">−{child.deletions ?? 0}</span>
+        </button>
+      )}
       {barrier && <details>
         <summary>Barrier {barrier.totalCount - barrier.inFlightCount}/{barrier.totalCount}{barrier.shortCircuit && ' · 短路'}</summary>
         <div>批次 · {barrier.barrierGroup}</div>

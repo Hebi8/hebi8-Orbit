@@ -345,11 +345,10 @@ export function ChildSessionDrawer({
   const task = childTl?.task ?? childSummary ?? cachedTaskSummary(qc, childTaskId, boot);
   const formalDeliveries = (childTl?.deliveries ?? []).filter((d) => !d.lateArrival);
   const formalCodeAll = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind));
-  const formalCodeDeliveries = formalCodeAll.filter((d) => d.manifest.filesChanged > 0);
   const latestCode =
-    formalCodeDeliveries.find((d) => d.deliveryId === task?.latestDeliveryId) ??
-    formalCodeDeliveries[formalCodeDeliveries.length - 1] ??
+    formalCodeAll.find((d) => d.deliveryId === task?.latestDeliveryId) ??
     formalCodeAll[formalCodeAll.length - 1];
+  const hasCodeReview = childTl?.codeReview ? childTl.codeReview.available : !!latestCode;
 
   const openApprovals =
     childTl?.approvals.filter((a) => a.state === 'pending').length ?? (task && 'openApprovalCount' in task ? task.openApprovalCount : 0);
@@ -439,7 +438,7 @@ export function ChildSessionDrawer({
             siblingChildren={childrenList}
             onOpenChild={onSelectChild}
             onOpenReview={() => {
-              if (latestCode) openReview('code', childTaskId, latestCode.deliveryId);
+              if (hasCodeReview) openReview('code', childTaskId, undefined, undefined, 'total');
               else if (childArtifacts[0]) {
                 openReview('art', childTaskId, childArtifacts[0].deliveryId, childArtifacts[0].artifactId);
               }

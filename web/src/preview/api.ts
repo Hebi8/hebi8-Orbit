@@ -1,4 +1,4 @@
-import type { CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest } from '../generated/protocol';
+import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -295,10 +295,29 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     });
   }
 
-  function review(id: string, resolved: boolean) {
-    if (id !== delivery.deliveryId) throw new ApiError(404, 'ERR_DELIVERY_NOT_FOUND', '没有对应的审阅记录');
-    checkpoint = resolved;
-    return { deliveryId: id, inboxId: 'review', inboxState: resolved ? 'resolved' as const : 'open' as const, resolvedAt: resolved ? now : 0 };
+  const reviewRange = (id: string, scope: 'step' | 'total' = 'step') => {
+    const summary: TaskCodeReviewSummary = id === mainId ? {
+      available: true, source: 'worktree', totalBaseSha: delivery.baseSha, stepBaseSha: delivery.baseSha,
+      headSha: delivery.headSha, isCheckpointed: checkpoint, canUndoCheckpoint: checkpoint && !locked,
+      stepFilesChanged: 1, stepInsertions: diffFile.insertions, stepDeletions: diffFile.deletions,
+      totalFilesChanged: 1, totalInsertions: diffFile.insertions, totalDeletions: diffFile.deletions,
+    } : { available: false, stepFilesChanged: 0, stepInsertions: 0, stepDeletions: 0, totalFilesChanged: 0, totalInsertions: 0, totalDeletions: 0 };
+    return { summary, baseSha: scope === 'total' ? (summary.totalBaseSha ?? '') : (summary.stepBaseSha ?? ''), headSha: summary.headSha ?? '', files: summary.available ? [diffFile] : [] };
+  };
+  function setCheckpoint(taskId: string, on: boolean) {
+    assertWorkWrite(false);
+    if (taskId !== mainId) throw new ApiError(404, 'ERR_REVIEW_UNAVAILABLE', '没有可用的代码改动');
+    if (!on && locked) throw new ApiError(409, 'ERR_CHECKPOINT_LOCKED', '已发送新消息，该 Checkpoint 已锁定不可撤销');
+    checkpoint = on;
+    if (on) locked = false;
+    const { summary } = reviewRange(taskId);
+    return structuredClone({ taskId, checkpointSha: on ? summary.headSha : undefined, isCheckpointed: on, canUndoCheckpoint: on, summary });
+  }
+  function addAnnotation(tl: TaskTimelineResponse, deliveryId: string, req: CreateAnnotationRequest) {
+    const annotation = { ...req, source: req.source ?? 'diff_drawer', annotationId: `note-${++nextId}`, deliveryId,
+      projectId: tl.task.projectId, taskId: tl.task.taskId, status: 'open' as const, createdAt: now };
+    tl.annotations.push(annotation);
+    return structuredClone({ annotation, created: true });
   }
 
   return {
@@ -346,8 +365,10 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         }
       }
       const liveTokenUsage = tokenUsage(id);
+      const codeReview = id === mainId ? reviewRange(id).summary : undefined;
       return structuredClone({
         ...tl,
+        ...(codeReview ? { codeReview } : {}),
         ...(liveTokenUsage ? { tokenUsage: liveTokenUsage } : { tokenUsage: undefined }),
         snapshotSeq: boot.snapshotSeq,
         ...(inline ? { recentAttemptRaw, attemptRawComplete } : {}),
@@ -564,23 +585,28 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       return structuredClone({
         delivery: current, ryugiBindings: [], annotations: tl.annotations.filter((a) => a.deliveryId === id),
         diffFiles: current.manifest.filesChanged ? [diffFile] : [], project: getProject(current.projectId),
-        ...(id === delivery.deliveryId && {
-          reviewState: checkpoint ? 'resolved' as const : 'open' as const, canUndoReview: checkpoint && !locked,
-        }),
       });
     },
-    async getDeliveryDiff(deliveryId, file) {
-      const { baseSha, headSha } = deliveries.get(deliveryId)!;
-      return { deliveryId, file, baseSha, headSha, files: [diffFile], diffText };
+    async getTaskReview(taskId, scope = 'step') {
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      const { summary, baseSha, headSha, files } = reviewRange(taskId, scope);
+      return structuredClone({ taskId, scope, baseSha, headSha, summary, diffFiles: files, annotations: tl.annotations.filter((a) => a.source !== 'ryugi') });
     },
-    async completeDeliveryReview(id) { return review(id, true); },
-    async reopenDeliveryReview(id) { return review(id, false); },
+    async getTaskReviewDiff(taskId, file, scope = 'step') {
+      const { baseSha, headSha, files } = reviewRange(taskId, scope);
+      return structuredClone({ taskId, scope, baseSha, headSha, file, files, diffText: files.length ? diffText : '' });
+    },
+    async checkpointTaskReview(taskId) { return setCheckpoint(taskId, true); },
+    async uncheckpointTaskReview(taskId) { return setCheckpoint(taskId, false); },
+    async createTaskReviewAnnotation(taskId, req) {
+      assertWorkWrite(false);
+      const tl = timelines.get(taskId);
+      if (!tl) throw new ApiError(404, 'ERR_TASK_NOT_FOUND', '会话不存在');
+      return addAnnotation(tl, tl.task.latestDeliveryId ?? '', req);
+    },
     async createAnnotation(deliveryId, req) {
-      const tl = timelines.get(deliveries.get(deliveryId)!.taskId)!;
-      const annotation = { ...req, source: req.source ?? 'diff_drawer', annotationId: `note-${++nextId}`, deliveryId,
-        projectId: tl.task.projectId, taskId: tl.task.taskId, status: 'open' as const, createdAt: now };
-      tl.annotations.push(annotation);
-      return { annotation, created: true };
+      return addAnnotation(timelines.get(deliveries.get(deliveryId)!.taskId)!, deliveryId, req);
     },
     async deleteAnnotation(annotationId) {
       const tl = Array.from(timelines.values()).find((t) => t.annotations.some((a) => a.annotationId === annotationId))!;

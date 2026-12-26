@@ -90,6 +90,9 @@ CREATE TABLE tasks (
   waiting_reason      TEXT,                       -- 人可读的等待或待核对原因
   active_attempt_id   TEXT,                       -- 冗余指针，加速列表页读取
   latest_delivery_id  TEXT,                       -- 最近一次已核验的交付物 ID
+  review_checkpoint_sha      TEXT NOT NULL DEFAULT '', -- 任务级代码审阅当前 Checkpoint SHA（主会话 Step 分界锚点）
+  review_prev_checkpoint_sha TEXT NOT NULL DEFAULT '', -- 上一 Checkpoint SHA，供发送追问前撤回恢复
+  review_checkpoint_seq      INTEGER NOT NULL DEFAULT 0, -- Checkpoint 事件序号，用于判定是否已被后续消息锁定
   created_by          TEXT NOT NULL CHECK (created_by IN ('human', 'pa', 'annotation', 'template', 'cli')),
   idempotency_key     TEXT UNIQUE,                -- 防 PA/客户端/重试重复建单
   version             INTEGER NOT NULL DEFAULT 1, -- 乐观锁
@@ -620,9 +623,14 @@ projects:
 | | `POST /api/tasks/:taskId/followup` | 追加指令或切能力继续；若当前 Attempt 仍在 `running`/`swarm_monitoring`，可选 `mode: 'queue' \| 'fork_new_session'`，绝不往活跃旧 session 硬塞 |
 | | `POST /api/tasks/:taskId/cancel` | 向对应 Runner 发 `attempt.cancel`（转 ACP `session/cancel`） |
 | | `POST /api/tasks/:taskId/retry` | 重试上一轮。若最近一次业务尝试为 `needs_verification`，重试、空闲追问及发送批注均需 `verifiedSite: true`。可省略 `verifiedAttemptId`，去空白后非空时必须匹配该次尝试，否则返回 409。 |
-| **交付与审阅** | `GET /api/deliveries/:deliveryId` | 交付元数据、`ryugiBindings`（含实测转换后的完整 URL）、变更文件列表、IDE 跳转 URI |
+| **交付与审阅** | `GET /api/tasks/:taskId/review?scope=step\|total` | 任务级实时代码审阅：优先直读本地隔离 worktree（含未提交/未跟踪改动，零 `.git/index` 污染），无本地 worktree 时回退 bare mirror；返回 `summary`（`totalBaseSha` / `stepBaseSha` / `headSha` / Checkpoint 状态）、当前范围 `diffFiles` 与非 Ryugi 批注（子会话默认 `total` 净改动，主会话默认 `step` 本步增量） |
+| | `GET /api/tasks/:taskId/review/diff?scope=step\|total&file=` | 读取任务当前 `step` 或 `total` 范围的统一 diff（直读 worktree 或回退 bare mirror；`file` 按字面路径校验） |
+| | `POST /api/tasks/:taskId/review/checkpoint` | 取代旧 `/api/deliveries/:deliveryId/complete-review`：对实时 worktree 做零污染快照并固定 `refs/orbit/checkpoints/<taskId>`（或回退最新正式交付 head），原子推进 `tasks.review_checkpoint_*`、关闭任务下打开的 `delivery_review` 收件箱卡并广播 `delivery.review_completed` |
+| | `POST /api/tasks/:taskId/review/uncheckpoint` | 取代旧 `/api/deliveries/:deliveryId/reopen-review`：仅在 Checkpoint 之后尚未发出追问/注入/新 Attempt 时恢复上一锚点，否则返回 `409 ERR_CHECKPOINT_LOCKED` |
+| | `POST /api/tasks/:taskId/review/annotations` | 在任务实时审阅中创建 `diff_drawer` 批注；若尚无正式交付则在本地 worktree 快照并创建锚点 `code_diff` 交付行以保持复合外键完整 |
+| | `GET /api/deliveries/:deliveryId` | 不可变交付元数据、`ryugiBindings`（含实测转换后的完整 URL）、变更文件列表（供 ArtifactsPane / Ryugi / `h8o deliveries` CLI 使用） |
 | | `GET /api/deliveries/:deliveryId/diff?file=` | 从冻结 bare mirror 直接读取 `git diff base_sha..head_sha`（`base_sha` 固定为本轮审阅基线） |
-| | `POST /api/deliveries/:deliveryId/annotations` | 由 `deliveryId` 反查推导 `project_id`/`task_id`（忽略或拒绝矛盾字段）；新增 Diff 行评（带锚点与上下文哈希） |
+| | `POST /api/deliveries/:deliveryId/annotations` | 由 `deliveryId` 反查推导 `project_id`/`task_id`（忽略或拒绝矛盾字段）；新增指定交付的 Diff/Ryugi 批注 |
 | | `POST /api/tasks/:taskId/dispatch-annotations` | 事务内原子将所选批注 `open -> queued` 并建新 Attempt（或若当前轮活跃则入 `task_pending_inputs` 排队）；Attempt 失败/取消后释放未解决批注回 `open` |
 | **审批** | `POST /api/approvals/:approvalId/decide` | 必填 `{ optionId, expectedAttemptId, expectedPayloadSha256, note? }`；校验 `optionId` 属原 `options_json` 且仅人类身份可调用（PA 返回 `403`）；不符或已过期返回 **`409 Conflict`** |
 | **全局 PA** | `POST /api/pa/chat` | 每 PA 严格串行处理回合：先锁定 `H = MAX(seq)`，仅读 `(last_read_event_seq, H]` 增量并成功后仅推进到 `H` |

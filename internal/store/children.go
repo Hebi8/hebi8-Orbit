@@ -85,7 +85,11 @@ func (s *Store) ListChildTasks(ctx context.Context, parentTaskID string, include
 		out, err = listChildTasksTx(ctx, tx, parentTaskID, includeArchived)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	s.enrichChildTasksLiveStats(ctx, out)
+	return out, nil
 }
 
 func listChildTasksTx(ctx context.Context, tx *sql.Tx, parentTaskID string, includeArchived bool) ([]protocol.ChildTaskView, error) {

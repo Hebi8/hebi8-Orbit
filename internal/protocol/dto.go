@@ -600,6 +600,7 @@ type TaskTimelineResponse struct {
 	SiblingChildren    []ChildTaskView          `json:"siblingChildren,omitempty"`
 	Attempts           []AttemptView            `json:"attempts"`
 	Deliveries         []DeliveryView           `json:"deliveries"`
+	CodeReview         *TaskCodeReviewSummary   `json:"codeReview,omitempty"`
 	Annotations        []AnnotationView         `json:"annotations"`
 	PendingInputs      []PendingInput           `json:"pendingInputs"`
 	Approvals          []ApprovalView           `json:"approvals"`
@@ -623,14 +624,11 @@ type DiffFileStat struct {
 
 // DeliveryDetailResponse is returned by GET /api/deliveries/:deliveryId.
 type DeliveryDetailResponse struct {
-	Delivery         DeliveryView       `json:"delivery"`
-	RyugiBindings    []RyugiBindingView `json:"ryugiBindings"`
-	Annotations      []AnnotationView   `json:"annotations"`
-	DiffFiles        []DiffFileStat     `json:"diffFiles"`
-	Project          ProjectView        `json:"project"`
-	ReviewState      InboxState         `json:"reviewState,omitempty"`
-	ReviewResolvedAt *int64             `json:"reviewResolvedAt,omitempty"`
-	CanUndoReview    bool               `json:"canUndoReview,omitempty"`
+	Delivery      DeliveryView       `json:"delivery"`
+	RyugiBindings []RyugiBindingView `json:"ryugiBindings"`
+	Annotations   []AnnotationView   `json:"annotations"`
+	DiffFiles     []DiffFileStat     `json:"diffFiles"`
+	Project       ProjectView        `json:"project"`
 }
 
 // DeliveryDiffResponse is returned by GET /api/deliveries/:deliveryId/diff.
@@ -672,12 +670,55 @@ type ManualImportResponse struct {
 	RyugiError    string             `json:"ryugiError,omitempty"`
 }
 
-// CompleteReviewResponse is returned by POST /api/deliveries/:deliveryId/complete-review.
-type CompleteReviewResponse struct {
-	DeliveryID string     `json:"deliveryId"`
-	InboxID    string     `json:"inboxId"`
-	InboxState InboxState `json:"inboxState"`
-	ResolvedAt int64      `json:"resolvedAt"`
+// TaskCodeReviewSummary summarizes live worktree (or fallback mirror) code changes for RightCard and Timeline.
+type TaskCodeReviewSummary struct {
+	Available          bool   `json:"available"`
+	Source             string `json:"source,omitempty"`
+	TotalBaseSHA       string `json:"totalBaseSha,omitempty"`
+	StepBaseSHA        string `json:"stepBaseSha,omitempty"`
+	HeadSHA            string `json:"headSha,omitempty"`
+	Dirty              bool   `json:"dirty,omitempty"`
+	HasPriorCheckpoint bool   `json:"hasPriorCheckpoint,omitempty"`
+	IsCheckpointed     bool   `json:"isCheckpointed,omitempty"`
+	CanUndoCheckpoint  bool   `json:"canUndoCheckpoint,omitempty"`
+	StepFilesChanged   int    `json:"stepFilesChanged"`
+	StepInsertions     int    `json:"stepInsertions"`
+	StepDeletions      int    `json:"stepDeletions"`
+	TotalFilesChanged  int    `json:"totalFilesChanged"`
+	TotalInsertions    int    `json:"totalInsertions"`
+	TotalDeletions     int    `json:"totalDeletions"`
+}
+
+// TaskCodeReviewResponse is returned by GET /api/tasks/:taskId/review.
+type TaskCodeReviewResponse struct {
+	TaskID      string                `json:"taskId"`
+	Scope       string                `json:"scope"`
+	BaseSHA     string                `json:"baseSha"`
+	HeadSHA     string                `json:"headSha"`
+	Dirty       bool                  `json:"dirty,omitempty"`
+	Summary     TaskCodeReviewSummary `json:"summary"`
+	DiffFiles   []DiffFileStat        `json:"diffFiles"`
+	Annotations []AnnotationView      `json:"annotations"`
+}
+
+// TaskCodeDiffResponse is returned by GET /api/tasks/:taskId/review/diff.
+type TaskCodeDiffResponse struct {
+	TaskID   string         `json:"taskId"`
+	Scope    string         `json:"scope"`
+	BaseSHA  string         `json:"baseSha"`
+	HeadSHA  string         `json:"headSha"`
+	File     string         `json:"file,omitempty"`
+	Files    []DiffFileStat `json:"files"`
+	DiffText string         `json:"diffText"`
+}
+
+// TaskCheckpointResponse is returned by POST /api/tasks/:taskId/review/checkpoint and /uncheckpoint.
+type TaskCheckpointResponse struct {
+	TaskID            string                `json:"taskId"`
+	CheckpointSHA     string                `json:"checkpointSha,omitempty"`
+	IsCheckpointed    bool                  `json:"isCheckpointed"`
+	CanUndoCheckpoint bool                  `json:"canUndoCheckpoint"`
+	Summary           TaskCodeReviewSummary `json:"summary"`
 }
 
 // CreateAnnotationRequest creates a review annotation anchored on a delivery.

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement as h } from 'react';
+import { act, createElement as h, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -11,8 +11,10 @@ import { ArtifactsPage } from '../src/pages/ArtifactsPage';
 import { NewThreadPage } from '../src/pages/NewThreadPage';
 import { SettingsMachinesSection } from '../src/pages/settings/SettingsMachinesSection';
 import { createPreviewApi } from '../src/preview/api';
+import { ChildSessionRow } from '../src/session/ChildSessionRow';
 import { RightCard } from '../src/session/RightCard';
 import { useWorkbenchStore as store } from '../src/store/useWorkbenchStore';
+import { CodeReviewPane } from '../src/windows/CodeReviewPane';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const live = { ...api };
@@ -257,4 +259,242 @@ test('a late successful create does not clear a replacement draft', async () => 
   await act(async () => pending.resolve({ task: { taskId: 'first' }, created: true }));
   await tick();
   expect(composerDrafts.get('new-thread')).toEqual(replacement);
+});
+
+test('main RightCard & CodeReviewPane switch step/total, guard old-side cross-base comments, and toggle Checkpoint', async () => {
+  const tl = await api.getTaskTimeline('lunar');
+  const summary = {
+    available: true, source: 'worktree', totalBaseSha: 'base_total', stepBaseSha: 'base_step', headSha: 'head_now',
+    hasPriorCheckpoint: true, isCheckpointed: false, canUndoCheckpoint: false,
+    stepFilesChanged: 1, stepInsertions: 3, stepDeletions: 1,
+    totalFilesChanged: 2, totalInsertions: 12, totalDeletions: 4,
+  };
+  tl.codeReview = summary;
+  await render(h(RightCard, { tl, boot }));
+  expect(get('[data-diff-scope="step"]').textContent).toContain('本步 · 1 个文件');
+  expect(get('[data-diff-scope="step"]').textContent).toContain('+3 −1');
+  expect(get('[data-diff-scope="total"]').textContent).toContain('累计 · 2 个文件');
+  expect(get('[data-diff-scope="total"]').textContent).toContain('+12 −4');
+  await click('[data-diff-scope="total"]');
+  expect(store.getState().review).toEqual({ tab: 'code', taskId: 'lunar', codeScope: 'total' });
+  await click('[data-diff-scope="step"]');
+  expect(store.getState().review).toEqual({ tab: 'code', taskId: 'lunar', codeScope: 'step' });
+
+  const fileA = { path: 'notes/a.txt', status: 'M', insertions: 3, deletions: 1, binary: false };
+  const fileB = { path: 'notes/b.txt', status: 'A', insertions: 9, deletions: 3, binary: false };
+  const diffText = 'diff --git a/notes/a.txt b/notes/a.txt\n--- a/notes/a.txt\n+++ b/notes/a.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n';
+  const annotations = [
+    {
+      annotationId: 'ann-old', projectId: 'orbit', taskId: 'lunar', deliveryId: '', source: 'diff_drawer',
+      status: 'open', createdAt: 1, body: 'Old-side step note',
+      anchor: { path: 'notes/a.txt', side: 'old', startLine: 1, endLine: 1, baseSha: 'base_step', headSha: 'head_now' },
+    },
+    {
+      annotationId: 'ann-new', projectId: 'orbit', taskId: 'lunar', deliveryId: '', source: 'diff_drawer',
+      status: 'open', createdAt: 2, body: 'New-side shared note',
+      anchor: { path: 'notes/a.txt', side: 'new', startLine: 1, endLine: 1, baseSha: 'base_step', headSha: 'head_now' },
+    },
+  ];
+  const getReview = vi.spyOn(api, 'getTaskReview').mockImplementation(async (_id, scope = 'step') => ({
+    taskId: 'lunar', scope, baseSha: scope === 'total' ? 'base_total' : 'base_step', headSha: 'head_now',
+    summary: { ...summary }, diffFiles: scope === 'total' ? [fileA, fileB] : [fileA], annotations,
+  }));
+  const getDiff = vi.spyOn(api, 'getTaskReviewDiff').mockImplementation(async (_id, file, scope = 'step') => ({
+    taskId: 'lunar', scope, baseSha: scope === 'total' ? 'base_total' : 'base_step', headSha: 'head_now',
+    file, files: scope === 'total' ? [fileA, fileB] : [fileA], diffText,
+  }));
+  const cpSpy = vi.spyOn(api, 'checkpointTaskReview').mockImplementation(async () => {
+    summary.isCheckpointed = true;
+    summary.canUndoCheckpoint = true;
+    return { taskId: 'lunar', checkpointSha: 'head_now', isCheckpointed: true, canUndoCheckpoint: true, summary: { ...summary } };
+  });
+  const uncpSpy = vi.spyOn(api, 'uncheckpointTaskReview').mockImplementation(async () => {
+    summary.isCheckpointed = false;
+    summary.canUndoCheckpoint = false;
+    return { taskId: 'lunar', isCheckpointed: false, canUndoCheckpoint: false, summary: { ...summary } };
+  });
+
+  function Harness() {
+    const [scope, setScope] = useState('step');
+    return h(CodeReviewPane, { taskId: 'lunar', codeScope: scope, onChangeCodeScope: setScope, tl, boot, onClose: () => {} });
+  }
+  await render(h(Harness));
+  expect(get('.rev-ver')).toBeNull();
+  expect(get('.rev-stat').textContent).toContain('+3 −1');
+  expect(all('.gh-comment-wrap').map((el) => el.textContent)).toEqual([
+    expect.stringContaining('Old-side step note'),
+    expect.stringContaining('New-side shared note'),
+  ]);
+
+  await click(all('.rev-scope-seg button')[1]);
+  await tick();
+  expect(getReview).toHaveBeenLastCalledWith('lunar', 'total');
+  expect(getDiff).toHaveBeenLastCalledWith('lunar', 'notes/a.txt', 'total');
+  expect(get('.rev-stat').textContent).toContain('+12 −4');
+  expect(all('.gh-comment-wrap').map((el) => el.textContent)).toEqual([expect.stringContaining('New-side shared note')]);
+  await click('.rail-cmt-toggle');
+  expect(all('.rail-cmt-item')).toHaveLength(2);
+  expect(get('.rail-cmt-pop').textContent).toContain('Old-side step note');
+
+  await click('.btn-checkpoint');
+  await tick();
+  expect(cpSpy).toHaveBeenCalledWith('lunar');
+  expect(get('.btn-checkpoint').textContent).toContain('已 Check · 撤销');
+  await click('.btn-checkpoint');
+  await tick();
+  expect(uncpSpy).toHaveBeenCalledWith('lunar');
+  expect(get('.btn-checkpoint').textContent).toContain('Checkpoint');
+});
+
+test('ChildSessionRow keeps single trailing StatusMark in .frow and opens child net total review', async () => {
+  const parentTl = await api.getTaskTimeline('lunar');
+  const child = { ...parentTl.children.find((c) => c.taskId === 'cache'), filesChanged: 2, insertions: 18, deletions: 5 };
+  await render(h(ChildSessionRow, { child, siblings: parentTl.children, mark: 'ready', onOpen: () => {} }));
+  const rowBtn = get('.child-row .frow');
+  expect(rowBtn.children).toHaveLength(2);
+  expect(rowBtn.lastElementChild.classList.contains('smark')).toBe(true);
+  const diffBtn = get('.child-relations [data-child-code-diff="cache"]');
+  expect(diffBtn.textContent).toContain('+18 −5');
+  await click(diffBtn);
+  expect(store.getState().review).toEqual({ tab: 'code', taskId: 'cache', codeScope: 'total' });
+
+  const childTl = await api.getTaskTimeline('cache');
+  childTl.codeReview = {
+    available: true, source: 'worktree', totalBaseSha: 'c_base', stepBaseSha: 'c_base', headSha: 'c_head',
+    hasPriorCheckpoint: true, stepFilesChanged: 1, stepInsertions: 4, stepDeletions: 1,
+    totalFilesChanged: 2, totalInsertions: 18, totalDeletions: 5,
+  };
+  await render(h(RightCard, { tl: childTl, boot }));
+  expect(get('[data-diff-scope="step"]')).toBeNull();
+  expect(get('[data-diff-scope="total"]').textContent).toContain('2 个文件');
+  expect(get('[data-diff-scope="total"]').textContent).toContain('+18 −5');
+  const getReview = vi.spyOn(api, 'getTaskReview').mockResolvedValue({
+    taskId: 'cache', scope: 'total', baseSha: 'c_base', headSha: 'c_head',
+    summary: childTl.codeReview, diffFiles: [], annotations: [],
+  });
+  await render(h(CodeReviewPane, { taskId: 'cache', codeScope: 'step', onChangeCodeScope: () => {}, tl: childTl, boot, onClose: () => {} }));
+  expect(get('.rev-scope-seg')).toBeNull();
+  expect(getReview).toHaveBeenCalledWith('cache', 'total');
+});
+
+test('CodeReviewPane pins draft/inline SHAs against displayed diff, keeps pending comments drawer on empty step, and shows diff fetch errors', async () => {
+  const tl = await api.getTaskTimeline('lunar');
+  const fileA = { path: 'notes/a.txt', status: 'M', insertions: 1, deletions: 1, binary: false };
+  const diffA = 'diff --git a/notes/a.txt b/notes/a.txt\n--- a/notes/a.txt\n+++ b/notes/a.txt\n@@ -1,1 +1,1 @@\n-oldA\n+newA\n';
+  const diffB = 'diff --git a/notes/a.txt b/notes/a.txt\n--- a/notes/a.txt\n+++ b/notes/a.txt\n@@ -1,1 +1,1 @@\n-oldB\n+newB\n';
+  let reviewResp = {
+    taskId: 'lunar', scope: 'step', baseSha: 'baseA', headSha: 'headA',
+    summary: {
+      available: true, source: 'worktree', totalBaseSha: 'base0', stepBaseSha: 'baseA', headSha: 'headA',
+      hasPriorCheckpoint: true, stepFilesChanged: 1, stepInsertions: 1, stepDeletions: 1,
+      totalFilesChanged: 1, totalInsertions: 1, totalDeletions: 1,
+    },
+    diffFiles: [fileA],
+    annotations: [
+      {
+        annotationId: 'ann-headA', projectId: 'orbit', taskId: 'lunar', deliveryId: '', source: 'diff_drawer',
+        status: 'open', createdAt: 1, body: 'New-side headA note',
+        anchor: { path: 'notes/a.txt', side: 'new', startLine: 1, endLine: 1, baseSha: 'baseA', headSha: 'headA' },
+      },
+    ],
+  };
+  let nextDiff = null;
+  let diffResp = { taskId: 'lunar', scope: 'step', baseSha: 'baseA', headSha: 'headA', file: 'notes/a.txt', files: [fileA], diffText: diffA };
+  vi.spyOn(api, 'getTaskReview').mockImplementation(async () => structuredClone(reviewResp));
+  vi.spyOn(api, 'getTaskReviewDiff').mockImplementation(async () => (nextDiff ? nextDiff.promise : structuredClone(diffResp)));
+  const createAnn = vi.spyOn(api, 'createTaskReviewAnnotation').mockImplementation(async (_id, req) => ({
+    annotation: {
+      annotationId: 'ann-created', projectId: 'orbit', taskId: 'lunar', deliveryId: '', source: 'diff_drawer',
+      status: 'open', createdAt: 3, body: req.body, anchor: req.anchor,
+    },
+    created: true,
+  }));
+
+  await render(h(CodeReviewPane, { taskId: 'lunar', codeScope: 'step', onChangeCodeScope: () => {}, tl, boot, onClose: () => {} }));
+  expect(get('.gh-comment-wrap').textContent).toContain('New-side headA note');
+
+  // Open draft on oldA (baseA/headA), then let summary advance to baseB/headB while diffQ is still pending on oldA.
+  await click('button[data-diff-side="old"][data-diff-line="1"]');
+  const ta = get('.gh-draft-inner textarea');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'Pin to oldA');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  nextDiff = Promise.withResolvers();
+  reviewResp = {
+    ...reviewResp, baseSha: 'baseB', headSha: 'headB',
+    summary: { ...reviewResp.summary, stepBaseSha: 'baseB', headSha: 'headB' },
+    annotations: [
+      ...reviewResp.annotations,
+      {
+        annotationId: 'ann-headB', projectId: 'orbit', taskId: 'lunar', deliveryId: '', source: 'diff_drawer',
+        status: 'open', createdAt: 2, body: 'New-side headB note',
+        anchor: { path: 'notes/a.txt', side: 'new', startLine: 1, endLine: 1, baseSha: 'baseB', headSha: 'headB' },
+      },
+    ],
+  };
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['task-review', 'lunar'] });
+    void client.invalidateQueries({ queryKey: ['task-review-diff', 'lunar'] });
+  });
+  await tick();
+  // Stale diff still displays headA, so headB note must not mount inline yet, and draft submits pinned baseA/headA.
+  expect(all('.gh-comment-wrap:not(.gh-comment-draft)').map((el) => el.textContent)).toEqual([
+    expect.stringContaining('New-side headA note'),
+  ]);
+  await click('.gh-draft-foot .pri');
+  await tick();
+  expect(createAnn.mock.calls[0][1].anchor).toMatchObject({ side: 'old', baseSha: 'baseA', headSha: 'headA' });
+
+  // Once diff refreshes to baseB/headB, headA right-side note is guarded off inline while headB note mounts.
+  diffResp = { taskId: 'lunar', scope: 'step', baseSha: 'baseB', headSha: 'headB', file: 'notes/a.txt', files: [fileA], diffText: diffB };
+  const pendingDiff = nextDiff;
+  nextDiff = null;
+  await act(async () => pendingDiff.resolve(structuredClone(diffResp)));
+  await tick();
+  expect(all('.gh-comment-wrap').map((el) => el.textContent)).toEqual([expect.stringContaining('New-side headB note')]);
+
+  // Open an uncommitted old-side draft on baseB/headB; advancing only headSha -> headC (baseB unchanged)
+  // MUST keep the open old-side draft editor and typed body intact while pinning original headB on submit!
+  await click('button[data-diff-side="old"][data-diff-line="1"]');
+  const oldDraftTa = get('.gh-draft-inner textarea');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(oldDraftTa, 'Keep old-side draft alive');
+    oldDraftTa.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  reviewResp = {
+    ...reviewResp, baseSha: 'baseB', headSha: 'headC',
+    summary: { ...reviewResp.summary, stepBaseSha: 'baseB', headSha: 'headC' },
+  };
+  diffResp = { taskId: 'lunar', scope: 'step', baseSha: 'baseB', headSha: 'headC', file: 'notes/a.txt', files: [fileA], diffText: diffB };
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['task-review', 'lunar'] });
+    await client.invalidateQueries({ queryKey: ['task-review-diff', 'lunar'] });
+  });
+  await tick();
+  expect(get('.gh-draft-inner textarea')?.value).toBe('Keep old-side draft alive');
+  await click('.gh-draft-foot .pri');
+  await tick();
+  expect(createAnn.mock.calls[1][1].anchor).toMatchObject({ side: 'old', baseSha: 'baseB', headSha: 'headB' });
+
+  // Empty step after Checkpoint still exposes pending comments rail drawer & toggle.
+  reviewResp = {
+    ...reviewResp, diffFiles: [],
+    summary: { ...reviewResp.summary, isCheckpointed: true, stepFilesChanged: 0, stepInsertions: 0, stepDeletions: 0 },
+  };
+  await act(async () => { await client.invalidateQueries({ queryKey: ['task-review', 'lunar'] }); });
+  await tick();
+  expect(get('.rail-cmt-toggle')).not.toBeNull();
+  await click('.rail-cmt-toggle');
+  expect(all('.rail-cmt-item')).toHaveLength(2);
+
+  // File diff fetch failure renders an explicit error instead of claiming binary/no diff.
+  reviewResp = { ...reviewResp, diffFiles: [fileA] };
+  vi.spyOn(api, 'getTaskReviewDiff').mockRejectedValueOnce(new Error('git diff failed'));
+  await act(async () => {
+    client.removeQueries({ queryKey: ['task-review-diff', 'lunar'] });
+    await client.invalidateQueries({ queryKey: ['task-review', 'lunar'] });
+  });
+  await tick();
+  expect(get('.diffpane .bad-t').textContent).toContain('载入 Diff 失败：git diff failed');
 });

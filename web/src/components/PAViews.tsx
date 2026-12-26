@@ -217,7 +217,7 @@ export function BriefView({ brief, projects }: { brief: PABriefResponse; project
           <ul>
             {brief.recentDeliveries.slice(0, 5).map((d) => (
               <li key={d.deliveryId}>
-                <button type="button" className="lk" onClick={() => openReview('code', d.taskId, d.deliveryId)}>
+                <button type="button" className="lk" onClick={() => openReview('code', d.taskId)}>
                   {d.summary || shortSha(d.headSha)}
                 </button>
                 <span className="faint" style={{ marginLeft: 'auto', flex: 'none' }}>

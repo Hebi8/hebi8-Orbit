@@ -1256,7 +1256,11 @@ export const Turn = memo(function Turn({
           <span className="mono">
             <span className="add">+{delivery.manifest.insertions}</span> <span className="del">−{delivery.manifest.deletions}</span>
           </span>
-          <button type="button" className="lk" onClick={() => openReview('code', delivery.taskId, delivery.deliveryId)}>
+          <button
+            type="button"
+            className="lk"
+            onClick={() => openReview('code', delivery.taskId, undefined, undefined, tl.task.parentTaskId ? 'total' : 'step')}
+          >
             Source Review
           </button>
         </div>

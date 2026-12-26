@@ -197,7 +197,7 @@ test('a rejected review chunk closes only the overlay and a later open retries t
   const stage = host.querySelector('.app-stage');
   expect(stage).not.toBeNull();
   const open = async () => {
-    await act(async () => store.getState().openReview('code', 'task', 'delivery'));
+    await act(async () => store.getState().openReview('code', 'task', undefined, undefined, 'step'));
     await act(async () => vi.dynamicImportSettled());
     await tick();
   };

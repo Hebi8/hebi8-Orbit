@@ -469,6 +469,8 @@ export function collectInvalidations(
     }
     if (kind.startsWith('attempt.')) {
       add('task-timeline', tid);
+      add('task-review', tid);
+      add('task-review-diff', tid);
       add('task-children', tid);
       add('attempt-raw', aid);
       add('project-tasks', pid);
@@ -506,6 +508,8 @@ export function collectInvalidations(
       if (deliveryId) add('delivery', deliveryId);
       else add('delivery');
       add('task-timeline', tid);
+      add('task-review', tid);
+      add('task-review-diff', tid);
       if (parentTaskId) {
         add('task-timeline', parentTaskId);
         add('task-children', parentTaskId);
@@ -518,8 +522,9 @@ export function collectInvalidations(
     }
     if (kind.startsWith('delivery.')) {
       add('delivery', deliveryId);
-      add('delivery-diff', deliveryId);
       add('task-timeline', tid);
+      add('task-review', tid);
+      add('task-review-diff', tid);
       if (parentTaskId) {
         add('task-timeline', parentTaskId);
         add('task-children', parentTaskId);
@@ -561,6 +566,8 @@ export function collectInvalidations(
       add('delivery', strField(p, 'resolutionDeliveryId'));
       for (const did of strListField(p, 'deliveryIds')) add('delivery', did);
       add('task-timeline', tid);
+      add('task-review', tid);
+      add('task-review-diff', tid);
       add('project-tasks', pid);
       add('global-artifacts');
       add('bootstrap');
@@ -591,6 +598,7 @@ export function collectInvalidations(
     }
     if (kind === 'queue.updated') {
       add('task-timeline', tid);
+      add('task-review', tid);
       add('project-tasks', pid);
       add('bootstrap');
       const action = strField(p, 'action');

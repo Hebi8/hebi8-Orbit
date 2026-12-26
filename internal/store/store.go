@@ -32,6 +32,7 @@ var (
 	ErrDeliveryCleanupPending = errors.New("delivery snapshot cleanup pending")
 	ErrMaxSubsessionDepth     = errors.New("maximum sub-session depth exceeded")
 	ErrCheckpointLocked       = errors.New("delivery review checkpoint is locked after a subsequent message")
+	ErrNoCodeChanges          = errors.New("no code changes or worktree available for review checkpoint")
 	ErrRepoIdentityConflict   = errors.New("repo identity conflict")
 	ErrRolloverPendingSwitch  = errors.New("task has staged rollover pending switch awaiting renew")
 )
@@ -599,6 +600,15 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "tasks", "seen_ready_version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "review_checkpoint_sha", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "review_prev_checkpoint_sha", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "tasks", "review_checkpoint_seq", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "child_parent_notifications", "receipt_batch_key", "TEXT NOT NULL DEFAULT ''"); err != nil {

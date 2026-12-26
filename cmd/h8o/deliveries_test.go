@@ -49,7 +49,6 @@ func TestCLIDeliveriesShowAndDiff(t *testing.T) {
 					Deletions:    3,
 				},
 			},
-			ReviewState: protocol.InboxOpen,
 			DiffFiles: []protocol.DiffFileStat{
 				{Path: "internal/mcpserver/server.go", Status: "M", Insertions: 12, Deletions: 3},
 				{Path: "cmd/h8o/deliveries.go", Status: "A", Insertions: 2, Deletions: 0},
@@ -103,7 +102,6 @@ func TestCLIDeliveriesShowAndDiff(t *testing.T) {
 	for _, want := range []string{
 		"Delivery dlv_abc123 project=hebi8-orbit task=tsk_1 attempt=att_1",
 		"1111111..aaaaaaa",
-		"review=open",
 		"Implement P0-P3 MCP fixes",
 		"+12/-3",
 		"internal/mcpserver/server.go",

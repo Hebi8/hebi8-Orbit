@@ -362,7 +362,7 @@ export function buildIDEJump(params: {
   };
 }
 
-/** IDE jump to a project's main checkout (default-capability anchor), used where no delivery exists yet. */
+/** IDE jump to a project's main checkout or live task worktree (optionally anchored at a file and line). */
 export function buildProjectIDEJump(params: {
   project: ProjectView;
   machines: MachineView[];
@@ -371,6 +371,8 @@ export function buildProjectIDEJump(params: {
   scheme?: IDEScheme;
   worktreePath?: string;
   worktreeMachineId?: string;
+  file?: string;
+  line?: number;
   recommendedSshHost?: string;
   customSshHost?: string;
 }): IDEJumpResult | null {
@@ -382,6 +384,8 @@ export function buildProjectIDEJump(params: {
     scheme,
     worktreePath,
     worktreeMachineId,
+    file,
+    line,
     recommendedSshHost,
     customSshHost,
   } = params;
@@ -397,11 +401,23 @@ export function buildProjectIDEJump(params: {
     targetMachine = anchor.machine;
   }
   const proto = scheme || project.ideScheme || 'vscode';
-  const fullPath = basePath.replace(/\/+$/, '');
+  const normalizedBase = basePath.replace(/\/+$/, '');
+  const fullPath = file ? `${normalizedBase}/${file.replace(/^\/+/, '')}` : normalizedBase;
   const encodedPath = encodeURIPathSegments(fullPath);
+  const validLine = file && line && line > 0 ? line : undefined;
+  const lineSuffix = validLine ? `:${validLine}` : '';
   const effectiveLocal = resolveEffectiveLocalMachineId(machines, localMachineId, hubCurrentMachineId);
   if (effectiveLocal && effectiveLocal === targetMachine) {
-    return { uri: `${proto}://file${encodedPath}`, scheme: proto, mode: 'local', targetMachine, targetLabel: '工作目录', resolvedPath: fullPath, workspaceRoot: fullPath };
+    return {
+      uri: `${proto}://file${encodedPath}${lineSuffix}`,
+      scheme: proto,
+      mode: 'local',
+      targetMachine,
+      targetLabel: '工作目录',
+      resolvedPath: fullPath,
+      workspaceRoot: normalizedBase,
+      line: validLine,
+    };
   }
   const machineObj = machines.find((m) => m.machineId === targetMachine);
   const resolved = resolveEffectiveSshHost({
@@ -411,7 +427,7 @@ export function buildProjectIDEJump(params: {
     customSshHost,
   });
   return {
-    uri: buildRemoteUri(proto, resolved.host, encodedPath, ''),
+    uri: buildRemoteUri(proto, resolved.host, encodedPath, lineSuffix),
     scheme: proto,
     mode: 'ssh',
     targetMachine,
@@ -420,7 +436,8 @@ export function buildProjectIDEJump(params: {
     sshSource: resolved.source,
     targetLabel: '工作目录',
     resolvedPath: fullPath,
-    workspaceRoot: fullPath,
+    workspaceRoot: normalizedBase,
+    line: validLine,
   };
 }
 

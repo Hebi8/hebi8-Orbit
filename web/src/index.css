@@ -773,12 +773,19 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .rev-grid.session-hidden :is(.rev-div, .rev-right) { display: none; }
 }
 .rev-pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.rev-left { container-type: inline-size; }
 .rev-right { background: var(--bg); }
 .rev-h { height: 40px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; background: var(--filament) bottom / 100% 1px no-repeat; min-width: 0; }
-.rev-ver { height: 24px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 11.5px; cursor: pointer; outline: none; }
-.rev-ver:hover { border-color: var(--line2); color: var(--fg); }
 .rev-stat { font-size: 11.5px; white-space: nowrap; flex: none; }
 .rev-h-acts { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+@container (max-width: 640px) {
+  .rev-h { height: auto; min-height: 40px; flex-wrap: wrap; padding: 6px 8px; gap: 5px; }
+  .rev-h-acts { gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .rev-h .seg button { padding: 0 6px; font-size: 11px; }
+  .rev-h .ide-main { padding: 0 6px; font-size: 11px; gap: 4px; height: 24px; }
+  .rev-h .ide-drop-btn { width: 19px; height: 24px; }
+  .rev-h .btn-checkpoint { height: 24px; padding: 0 7px; font-size: 11px; }
+}
 .rev-sttl-wrap { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; }
 .rev-sttl { font-weight: 600; font-size: 12.5px; color: var(--fg); min-width: 0; }
 .rev-div { position: relative; width: 1px; background: var(--line); }
@@ -5380,7 +5387,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .child-choice .arch-drop-menu { min-width: 140px; max-width: 204px; max-height: min(230px, 40dvh); }
 .child-choice .arch-drop-item .ell { white-space: normal; overflow-wrap: anywhere; }
 .child-relations:not(:empty) { padding: 0 12px 6px 7px; margin-top: -2px; font-size: 10.5px; color: var(--muted); }
-.child-relations a, .child-relations > span { display: block; width: fit-content; }
+.child-relations a, .child-relations > span, .child-relations > button.lk { display: block; width: fit-content; }
 .child-relations details[open] { padding-bottom: 3px; }
 .child-relations details a { padding-left: 9px; }
 .child-peek { max-height: 220px; overflow-y: auto; font-size: 11.5px; color: var(--fg2); }

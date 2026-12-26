@@ -444,6 +444,11 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	var preTurn worktreeSnapshot
 	var promptResp acp.PromptResponse
 	var promptErr error
+	frozenWorktree := dispatch.InputDelivery != nil && !dispatch.InputDelivery.AllowWorktreeDrift
+	var upstreamTipBeforeTurn string
+	if autoDeliver && !frozenWorktree {
+		upstreamTipBeforeTurn = resolveRepoUpstreamTip(ctx, dispatch)
+	}
 	explicitCompact := !isInternalRollover && isExplicitCompactPrompt(dispatch.Prompt)
 	r.mu.Lock()
 	usedBefore, hasUsedBefore := r.usageBySession[sid]
@@ -456,12 +461,20 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		var snapshotErr error
 		if autoDeliver && continuesWorktree(dispatch, worktreePath) {
 			preTurn, snapshotErr = snapshotWorktree(ctx, worktreePath)
-			frozen := dispatch.InputDelivery != nil && !dispatch.InputDelivery.AllowWorktreeDrift
-			if !frozen && snapshotErr == nil && shouldRebaseUnpinnedBase(ctx, worktreePath, worktreePath, baseSHA, preTurn.head, dispatch) {
-				baseSHA = preTurn.head
-				att.mu.Lock()
-				att.baseSHA = preTurn.head
-				att.mu.Unlock()
+			if !frozenWorktree && snapshotErr == nil {
+				if shouldRebaseUnpinnedBase(ctx, worktreePath, worktreePath, baseSHA, preTurn.head, dispatch) {
+					baseSHA = preTurn.head
+					att.mu.Lock()
+					att.baseSHA = preTurn.head
+					att.mu.Unlock()
+				} else if upstreamTipBeforeTurn != "" {
+					if adv := gitops.AdvanceBasePastUpstream(ctx, worktreePath, baseSHA, upstreamTipBeforeTurn, preTurn.head); adv != baseSHA {
+						baseSHA = adv
+						att.mu.Lock()
+						att.baseSHA = adv
+						att.mu.Unlock()
+					}
+				}
 			}
 		}
 		snap := r.snapshotHubClockSync()
@@ -736,6 +749,16 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		if hasPendingFinal, err := r.outbox.HasUnemittedFinalDelivery(ctx, dispatch.AttemptID); err == nil && hasPendingFinal {
 			r.waitPendingDeliveryOrSettleLeaseLoss(ctx, att, slot, sid)
 			return
+		}
+		if !frozenWorktree && upstreamTipBeforeTurn != "" {
+			if curHead, hErr := runGitCmdTrim(ctx, worktreePath, "rev-parse", "--verify", "HEAD^{commit}"); hErr == nil && curHead != "" {
+				if adv := gitops.AdvanceBasePastUpstream(ctx, worktreePath, baseSHA, upstreamTipBeforeTurn, curHead); adv != baseSHA {
+					baseSHA = adv
+					att.mu.Lock()
+					att.baseSHA = adv
+					att.mu.Unlock()
+				}
+			}
 		}
 		att.mu.Lock()
 		lastDeliveredFP := att.lastDeliveredFingerprint

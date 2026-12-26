@@ -20,7 +20,6 @@ import {
   refreshBus,
   updateTaskMCPsSerialized,
   useBusBackplane,
-  useDelivery,
   useTaskMCPsPending,
   useWorkReadOnly,
 } from '../hooks/queries';
@@ -145,17 +144,27 @@ export function RightCard({
 
   const formalDeliveries = tl.deliveries.filter((d) => !d.lateArrival);
   const formalCodeAll = formalDeliveries.filter((d) => CODE_KINDS.has(d.kind));
-  const formalCodeDeliveries = formalCodeAll.filter((d) => d.manifest.filesChanged > 0);
   const latestCode =
-    formalCodeDeliveries.find((d) => d.deliveryId === tl.task.latestDeliveryId) ??
-    formalCodeDeliveries[formalCodeDeliveries.length - 1] ??
+    formalCodeAll.find((d) => d.deliveryId === tl.task.latestDeliveryId) ??
     formalCodeAll[formalCodeAll.length - 1];
 
-  const deliveryQ = useDelivery(latestCode?.deliveryId);
-  const isCheckpointed = deliveryQ.data?.reviewState === 'resolved';
-  const hasCodeDiff =
-    !!latestCode &&
-    (latestCode.manifest.insertions > 0 || latestCode.manifest.deletions > 0 || latestCode.manifest.filesChanged > 0);
+  const cr = tl.codeReview ?? undefined;
+  const codeSummary =
+    cr ??
+    (latestCode
+      ? {
+          available: true,
+          hasPriorCheckpoint: false,
+          isCheckpointed: false,
+          canUndoCheckpoint: false,
+          stepFilesChanged: latestCode.manifest.filesChanged,
+          stepInsertions: latestCode.manifest.insertions,
+          stepDeletions: latestCode.manifest.deletions,
+          totalFilesChanged: latestCode.manifest.filesChanged,
+          totalInsertions: latestCode.manifest.insertions,
+          totalDeletions: latestCode.manifest.deletions,
+        }
+      : undefined);
   const openDiffComments = tl.annotations.filter((a) => a.status === 'open' && a.source !== 'ryugi').length;
 
   const sessionArtifacts = collectSessionArtifacts(tl);
@@ -244,48 +253,92 @@ export function RightCard({
 
   return (
     <aside className="fcard" aria-label={isChildSession ? '子会话上下文浮卡' : '会话上下文'}>
-      {latestCode && (
+      {codeSummary?.available && (
         <ContextSection
           secKey="diff"
           title="代码变动"
           collapsed={!!collapsedMap.diff}
           onToggle={toggleSec}
         >
-          <button
-            type="button"
-            className={`frow ${isCheckpointed || !hasCodeDiff ? 'is-clean' : ''}`}
-            onClick={() => openReview('code', taskId, latestCode.deliveryId)}
-            title={isCheckpointed ? '已标记 Checkpoint · 点击打开 Source Review' : '打开 Source Review'}
-          >
-            {isCheckpointed || !hasCodeDiff ? (
-              <Check size={12.5} strokeWidth={2} className="ok-t" />
-            ) : (
-              <DiffIcon size={12.5} />
-            )}
-            <span className="ell grow">
-              {isCheckpointed
-                ? '已标记 Checkpoint'
-                : hasCodeDiff
-                  ? latestCode.manifest.filesChanged > 0
-                    ? `${latestCode.manifest.filesChanged} 个文件`
-                    : 'Source Review'
-                  : 'Checkpoint'}
-            </span>
-            {openDiffComments > 0 && (
-              <span className="comment-count-badge" title={`${openDiffComments} 条待发批注`}>
-                <MessageSquare size={10} strokeWidth={1.8} />
-                {openDiffComments}
+          {isChildSession ? (
+            <button
+              type="button"
+              className={`frow ${codeSummary.isCheckpointed ? 'is-clean' : ''}`}
+              data-diff-scope="total"
+              onClick={() => openReview('code', taskId, undefined, undefined, 'total')}
+              title={codeSummary.isCheckpointed ? '已标记 Checkpoint · 点击打开 Source Review' : '打开子会话代码变动 Source Review'}
+            >
+              {codeSummary.isCheckpointed ? (
+                <Check size={12.5} strokeWidth={2} className="ok-t" />
+              ) : (
+                <DiffIcon size={12.5} />
+              )}
+              <span className="ell grow">
+                {codeSummary.isCheckpointed
+                  ? '已标记 Checkpoint'
+                  : codeSummary.totalFilesChanged > 0
+                    ? `${codeSummary.totalFilesChanged} 个文件`
+                    : 'Source Review'}
               </span>
-            )}
-            {hasCodeDiff ? (
+              {openDiffComments > 0 && (
+                <span className="comment-count-badge" title={`${openDiffComments} 条待发批注`}>
+                  <MessageSquare size={10} strokeWidth={1.8} />
+                  {openDiffComments}
+                </span>
+              )}
               <span className="fx mono">
-                <span className="add">+{latestCode.manifest.insertions}</span>{' '}
-                <span className="del">−{latestCode.manifest.deletions}</span>
+                <span className="add">+{codeSummary.totalInsertions}</span>{' '}
+                <span className="del">−{codeSummary.totalDeletions}</span>
               </span>
-            ) : isCheckpointed ? (
-              <span className="fx mono ok-t">✓</span>
-            ) : null}
-          </button>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`frow ${codeSummary.isCheckpointed ? 'is-clean' : ''}`}
+                data-diff-scope="step"
+                onClick={() => openReview('code', taskId, undefined, undefined, 'step')}
+                title={codeSummary.isCheckpointed ? '已标记 Checkpoint · 点击打开 Source Review' : '打开本步代码变动 Source Review'}
+              >
+                {codeSummary.isCheckpointed ? (
+                  <Check size={12.5} strokeWidth={2} className="ok-t" />
+                ) : (
+                  <DiffIcon size={12.5} />
+                )}
+                <span className="ell grow">
+                  {codeSummary.isCheckpointed
+                    ? '已标记 Checkpoint'
+                    : `${codeSummary.hasPriorCheckpoint ? '本步 · ' : ''}${codeSummary.stepFilesChanged} 个文件`}
+                </span>
+                {openDiffComments > 0 && (
+                  <span className="comment-count-badge" title={`${openDiffComments} 条待发批注`}>
+                    <MessageSquare size={10} strokeWidth={1.8} />
+                    {openDiffComments}
+                  </span>
+                )}
+                <span className="fx mono">
+                  <span className="add">+{codeSummary.stepInsertions}</span>{' '}
+                  <span className="del">−{codeSummary.stepDeletions}</span>
+                </span>
+              </button>
+              {codeSummary.hasPriorCheckpoint && (
+                <button
+                  type="button"
+                  className="frow"
+                  data-diff-scope="total"
+                  onClick={() => openReview('code', taskId, undefined, undefined, 'total')}
+                  title="打开全部累计改动 Source Review"
+                >
+                  <DiffIcon size={12.5} />
+                  <span className="ell grow">累计 · {codeSummary.totalFilesChanged} 个文件</span>
+                  <span className="fx mono">
+                    <span className="add">+{codeSummary.totalInsertions}</span>{' '}
+                    <span className="del">−{codeSummary.totalDeletions}</span>
+                  </span>
+                </button>
+              )}
+            </>
+          )}
         </ContextSection>
       )}
 

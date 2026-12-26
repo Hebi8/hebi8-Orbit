@@ -1036,7 +1036,7 @@ export function ProjectPage({ boot, projectId, tab }: { boot: BootstrapResponse;
                           type="button"
                           className="ib"
                           title="审阅代码"
-                          onClick={() => openReview('code', d.taskId, d.deliveryId)}
+                          onClick={() => openReview('code', d.taskId, undefined, undefined, task.parentTaskId ? 'total' : 'step')}
                         >
                           <DiffIcon size={13} />
                         </button>
