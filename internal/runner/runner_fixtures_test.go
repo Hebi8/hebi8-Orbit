@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -308,23 +307,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	_ = os.MkdirAll(cfgDir, 0o755)
 	_ = os.MkdirAll(repoDir, 0o755)
 
-	// Initialize real git repo with an initial commit
-	gitEnv := append(os.Environ(),
-		"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=tester@example.com",
-		"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=tester@example.com",
-	)
-	runG := func(args ...string) {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = gitEnv
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-	}
-	runG("init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\n\nfunc main() {}\n"), 0o644)
-	runG("add", ".")
-	runG("commit", "-m", "initial")
+	// Copy once-initialized seed git repo instead of spawning 3 git subprocesses per test.
+	copySeedGitRepo(t, repoDir)
 
 	hubToken := "secret-hub-test-token-456"
 	hubSum := sha256.Sum256([]byte(hubToken))

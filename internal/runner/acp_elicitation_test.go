@@ -77,6 +77,7 @@ func (a *wireElicitationTestAgent) Prompt(ctx context.Context, req acp.PromptReq
 }
 
 func TestElicitationAdvertisedOnInitializeAndNeverBypassedInFullMode(t *testing.T) {
+	t.Parallel()
 	c2aR, c2aW := io.Pipe()
 	a2cR, a2cW := io.Pipe()
 	defer c2aR.Close()

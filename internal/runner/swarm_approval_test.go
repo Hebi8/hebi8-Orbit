@@ -16,6 +16,7 @@ import (
 // B7: Swarm idle timer pauses during waiting_approval & re-arms after resume
 // ============================================================================
 func TestSwarmIdleTimerRearmsAfterWaitingApproval(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 

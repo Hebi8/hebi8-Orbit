@@ -8,6 +8,7 @@ import (
 )
 
 func TestNormalizePromptUsage(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   *acp.Usage

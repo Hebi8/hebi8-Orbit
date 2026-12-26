@@ -28,11 +28,13 @@ func (a *cancellingPipeAgent) Cancel(context.Context, acp.CancelNotification) er
 }
 
 func TestPromptCancelGraceAndUsage(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		expire bool
 	}{{"returns usage", false}, {"grace expires", true}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			env := newTestEnv(t)
 			agentIn, runnerOut := io.Pipe()
 			runnerIn, agentOut := io.Pipe()
@@ -101,6 +103,7 @@ func TestPromptCancelGraceAndUsage(t *testing.T) {
 }
 
 func TestPromptCancelBackgroundDrainPreservesSessionAndBackfillsUsage(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	agentIn, runnerOut := io.Pipe()
 	runnerIn, agentOut := io.Pipe()
@@ -184,6 +187,7 @@ func TestPromptCancelBackgroundDrainPreservesSessionAndBackfillsUsage(t *testing
 }
 
 func TestPromptCancelExpiredDrainUnlocksOnReplacementFollowup(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	agentIn, runnerOut := io.Pipe()
 	runnerIn, agentOut := io.Pipe()

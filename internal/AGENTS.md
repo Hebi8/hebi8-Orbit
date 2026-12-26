@@ -22,3 +22,9 @@ Pure-Go (`CGO_ENABLED=0`) backend core (`cmd/h8o-hub`, `cmd/h8o-runner`, `cmd/h8
 - **Session Bus & Polling Boundaries (`internal/hub/`, `busd/`)**:
   - `busd/` (`github.com/Hebi8/hebi8-Orbit/busd`) owns its own `busd/go.mod` and MUST maintain zero Go import dependency on `github.com/Hebi8/hebi8-Orbit/internal/...` (verify with `make test-bus`; see [session-bus-daemon.md](../docs/active/architecture/session-bus-daemon.md)).
   - Multi-endpoint ETag pollers (such as GitHub ETag feeds) must preserve newly established ETag baselines across partial endpoint failures and advance feed cursors with zero empty wakeups unless wake filters explicitly match.
+
+## Test Harness Tiers
+
+- **L0 — Pure Functions**: Deterministic, zero-I/O unit tests for parsers, token normalization, budget/trimming invariants, and policy matchers. Always call `t.Parallel()`.
+- **L1 — In-Process SQLite / HTTP Hub & Runner**: Default integration tier. Use in-process `store.Store` and non-daemon `hub.Server` fixtures (without spawning `h8o-busd`) together with in-memory `FakeAcpDriver` and copied seed Git repos. Call `t.Parallel()` on every isolated `TempDir` test that does not call `t.Setenv`/`os.Setenv`/`os.Chdir` or mutate package globals.
+- **L2 — Cross-Process `h8o-busd` & Git E2E**: Reserved strictly for real `h8o-busd` IPC, `WakeGate`, wakeup-edge routing, process handover boundaries, and real Git worktree/checkpoint plumbing. Keep serial tests limited to `t.Setenv` or process-global fixtures, and keep `make check-test-health` green.

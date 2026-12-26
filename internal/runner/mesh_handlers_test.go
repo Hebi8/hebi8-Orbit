@@ -43,6 +43,7 @@ func newMeshConnPair() (client *protocol.MeshConn, server *protocol.MeshConn) {
 }
 
 func TestMeshExecHandler_ArgvEnvCwdBinaryAndExit(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell script test")
 	}
@@ -129,6 +130,7 @@ func TestMeshExecHandler_ArgvEnvCwdBinaryAndExit(t *testing.T) {
 }
 
 func TestMeshExecHandler_RejectsEmptyArgvAndBadEnv(t *testing.T) {
+	t.Parallel()
 	r := &Runner{}
 	ctx := context.Background()
 
@@ -160,6 +162,7 @@ func TestMeshExecHandler_RejectsEmptyArgvAndBadEnv(t *testing.T) {
 }
 
 func TestMeshPTYHandler_SessionAndResize(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux PTY ioctl test")
 	}
@@ -221,6 +224,7 @@ func TestMeshPTYHandler_SessionAndResize(t *testing.T) {
 }
 
 func TestMeshExecHandler_BlockedStdinKilledOnDisconnect(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell test")
 	}
@@ -254,6 +258,7 @@ func TestMeshExecHandler_BlockedStdinKilledOnDisconnect(t *testing.T) {
 }
 
 func TestMeshPTYHandler_PipedEOFExitsCleanly(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux PTY ioctl test")
 	}
@@ -310,6 +315,7 @@ func TestMeshPTYHandler_PipedEOFExitsCleanly(t *testing.T) {
 }
 
 func TestMeshCPHandler_TruncatedPushAndMaliciousTar(t *testing.T) {
+	t.Parallel()
 	r := &Runner{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -363,6 +369,7 @@ func TestMeshCPHandler_TruncatedPushAndMaliciousTar(t *testing.T) {
 }
 
 func TestMeshTCPHandler_RejectsNonLoopbackAndBridgesLoopback(t *testing.T) {
+	t.Parallel()
 	r := &Runner{}
 	ctx := context.Background()
 

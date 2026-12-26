@@ -21,6 +21,7 @@ import (
 // B1: Runner StopReason adjudication & _scratch vs project delivery enforcement
 // ============================================================================
 func TestStopReasonsAndScratchVsProjectDelivery(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 
@@ -135,7 +136,9 @@ func TestStopReasonsAndScratchVsProjectDelivery(t *testing.T) {
 // B2: `deliver --final` during in-flight Prompt() & active workers isolation
 // ============================================================================
 func TestFinalDeliverDuringInFlightPromptAndActiveWorkersIsolation(t *testing.T) {
+	t.Parallel()
 	t.Run("DeferFinalUntilInFlightPromptReturns", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -212,6 +215,7 @@ func TestFinalDeliverDuringInFlightPromptAndActiveWorkersIsolation(t *testing.T)
 	})
 
 	t.Run("FinalDeliverOrCancelWithActiveSwarmWorkersIsolatesOldSession", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -278,6 +282,7 @@ func TestFinalDeliverDuringInFlightPromptAndActiveWorkersIsolation(t *testing.T)
 }
 
 func TestInFlightFinalCannotOverrideRefusalStopReason(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 	var runRef *runner.Runner

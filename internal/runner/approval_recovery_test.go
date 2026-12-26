@@ -20,7 +20,9 @@ import (
 // R3: Approval disconnect redelivery + decisionId idempotency + reject preserved + crash windows
 // ============================================================================
 func TestApprovalDisconnectRedeliverAndCrashWindows(t *testing.T) {
+	t.Parallel()
 	t.Run("TransientDisconnectRedeliverIdempotentAndRejectPreserved", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -189,6 +191,7 @@ func TestApprovalDisconnectRedeliverAndCrashWindows(t *testing.T) {
 	})
 
 	t.Run("CrashBeforeDecisionMarksExpiredAndAllowsSafeRetry", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv1 := NewFakeAcpDriver()
 		drv1.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
@@ -244,6 +247,7 @@ func TestApprovalDisconnectRedeliverAndCrashWindows(t *testing.T) {
 	})
 
 	t.Run("CrashAfterApprovalSentMarksUncertainAndNeedsVerification", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv1 := NewFakeAcpDriver()
 		acpWroteAllow := make(chan struct{}, 1)

@@ -16,12 +16,14 @@ Read **[FOCUS.md](FOCUS.md)** first for current **Local-first** priorities (`Now
 make gen-types          # REQUIRED after editing internal/protocol; updates web/src/generated/protocol.ts
 pnpm --dir web test     # frontend unit and component tests
 pnpm --dir web build    # tsc -b && vite build (TypeScript check + embedded SPA bundle)
-make test               # go vet + go test -race ./... (core + CLI)
+make test               # go vet + go test -race -count=1 ./... (core + CLI)
+make test-fast          # go test -count=1 ./... across root, busd/, and desktop/ (no -race)
 make test-bus           # go vet + go test -race ./... inside busd/
 make test-desktop       # go vet + go test -race ./... inside desktop/
 make build              # gen-types + build-web + CGO_ENABLED=0 h8o-hub / h8o-runner / h8o / h8o-busd
 make build-desktop      # CGO_ENABLED=0 h8o-client
 make check-privacy      # REQUIRED before commit; scans index blobs & untracked files
+make check-test-health  # REQUIRED before commit; enforces test harness & anti-cement ceilings
 make check-attribution  # checks origin/master..HEAD (or BASE / TIP) for clean human git attribution
 ```
 
@@ -29,6 +31,9 @@ make check-attribution  # checks origin/master..HEAD (or BASE / TIP) for clean h
 
 - **Pure Go (`CGO_ENABLED=0`) & Single Protocol Source**: All Go targets across root, `busd/`, and `desktop/` build with `CGO_ENABLED=0`. Edit shared DTOs/enums exclusively in `internal/protocol/` and run `make gen-types` immediately (`web/src/generated/protocol.ts` is generated — never edit by hand).
 - **Public Repo Hygiene (Apache-2.0)**: Every commit MUST pass `make check-privacy` and `make check-attribution`. Never commit real usernames, personal paths, Tailscale CGNAT IPs or real `*.ts.net` domains, personal hostnames, emails, secrets, or runtime state (`~/.config/hebi8-orbit/`, `~/.local/share/hebi8-orbit/`). Use sanitized placeholders (`hub-node`, `mac-node`, `aux-node`, `deploy-vps`, `orbit.example.ts.net`, `user@example.com`, `/home/orbit`, RFC 5737 IPs). Use the configured Git identity with zero assistant names in authorship or `Co-authored-by` trailers.
-- **Code & Test Discipline**: Follow Conventional Commits. Do not write speculative defensive fallbacks or compatibility shims for retired assumptions; resolve stale tests or hints in touched modules toward [FOCUS.md](FOCUS.md). Name test files and cases after observable behavior (leave roadmap phases, review rounds, and reviewer names to git history) and mock network calls in component tests.
+- **Code & Test Discipline**: Follow Conventional Commits. Do not write speculative defensive fallbacks or compatibility shims for retired assumptions; resolve stale tests or hints in touched modules toward [FOCUS.md](FOCUS.md).
+  - **Test Pyramid & File Consolidation**: Prefer L0 pure-function tests and L1 in-process Store/Handler tests; extend table-driven cases in existing domain `*_test.go` / `*.test.*` files instead of adding per-fix fragment files. Name test files and cases after observable behavior (leave roadmap phases, review rounds, and reviewer names to git history) and mock network calls in component tests.
+  - **Behavioral Invariants over Implementation Cement**: Assert contracts, budget caps, balanced structural tags, and state transitions — never assert LLM prompt prose literals, transitional magic numbers, or application source text.
+  - **Pre-Commit Test Health Gate**: Run `make check-test-health` alongside `make check-privacy` before commit.
 - **Branch, CI & Release Gate** (keywords: release, verify, tag, CI, `[ci]`, `[test]`, `[verify]`, 发版, 发布, 打 tag, 跑 CI): Never push, tag, or publish a release without explicit user instruction. Docs-only diffs (`docs/`, root `*.md`, `**/AGENTS.md`, `**/CLAUDE.md`) skip `Build, Test & Cross-Compile` unless `[ci]`, `[test]`, or `[verify]` appears in the head commit message; all CI test steps run deterministically with zero automatic retries. See [ci-and-release.md](docs/active/architecture/ci-and-release.md) and [fleet-update.md](docs/active/architecture/fleet-update.md).
 - **Documentation Lifecycle**: Keep all Orbit specs in `docs/` under `active/`, `parked/`, or `archive/` with English ASCII filenames, registered in [docs/README.md](docs/README.md). Update matching `docs/active/` specs whenever changing protocol contracts, state machines, or UI/UX structure.

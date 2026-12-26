@@ -107,7 +107,8 @@ func buildFakeACPScript(t *testing.T, opts fakeACPScriptOpts) string {
 	script := fmt.Sprintf(`#!/bin/sh
 seq=0
 while IFS= read -r line; do
-  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  rest=${line#*\"id\":}
+  id=${rest%%%%[!0-9]*}
   case "$line" in
     *'"initialize"'*)
       %s
@@ -1218,6 +1219,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	staleErr := errors.New("rpc error -32603: starting worker: fork/exec /tmp/agy.abc123.old: no such file or directory")
 
 	t.Run("NewSession_RetriesOnceAndRevokesFailedDelegateToken", func(t *testing.T) {
+		t.Parallel()
 		tmp := testutil.TempDir(t)
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "new_retry.log")
@@ -1324,6 +1326,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	t.Run("ResumeSession_RetriesBeforeNewSessionFallback", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "resume_retry.log")
@@ -1413,6 +1416,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	// and MUST proceed cleanly to LoadSession (both regular turns and TriggerRolloverSeal), and a fresh
 	// driver after a real stale rebuild MUST also try LoadSession if ResumeSession fails.
 	t.Run("UnrelatedForkExecErrorProceedsToLoadSessionAndFreshDriverTriesLoad", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "unrelated_fork.log")
@@ -1546,6 +1550,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	// non-stale errors and hits stale binary during fallback NewSession, rebuilding the driver MUST
 	// loop back and try ResumeSession/LoadSession for expectedSID on the fresh driver FIRST!
 	t.Run("ColdRecoveryFallbackNewSessionRebuildRetriesResumeBeforeNewSession", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "cold_fallback_rebuild.log")
@@ -1621,6 +1626,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	t.Run("WarmRolloverSeal_RetriesResumeAndNeverFallsBackToNewSession", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "seal_retry.log")
@@ -1700,6 +1706,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	t.Run("WarmRolloverSeal_SucceedsWhenFreshDriverResumes", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "seal_retry_ok.log")
@@ -1765,6 +1772,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	t.Run("PersistentFailure_StrictlyCappedAtOneRetry", func(t *testing.T) {
+		t.Parallel()
 		tmp := testutil.TempDir(t)
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "persist_fail.log")
@@ -1878,6 +1886,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	t.Run("YoloAndScoped_RaceWindowRetryPreservesModeAndEnv", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		binPath := filepath.Join(tmp, "agy")
 		logFile := filepath.Join(tmp, "yolo_scoped_retry.log")

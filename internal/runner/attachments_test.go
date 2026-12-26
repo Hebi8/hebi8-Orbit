@@ -60,6 +60,7 @@ func (a *wireImageCapAgent) Prompt(_ context.Context, req acp.PromptRequest) (ac
 }
 
 func TestAgyAcpDriverCapturesImageCapabilityAndSendsContentBlocks(t *testing.T) {
+	t.Parallel()
 	for _, imageCap := range []bool{true, false} {
 		c2aR, c2aW := io.Pipe()
 		a2cR, a2cW := io.Pipe()
@@ -102,6 +103,7 @@ func TestAgyAcpDriverCapturesImageCapabilityAndSendsContentBlocks(t *testing.T) 
 }
 
 func TestRunnerStagesPromptAttachmentsOutsideWorktreeAndVerifiesIntegrity(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dataDir := t.TempDir()
 	wtDir := filepath.Join(t.TempDir(), "wt-clean")

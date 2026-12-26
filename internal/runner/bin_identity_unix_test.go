@@ -51,6 +51,7 @@ func TestAgyAcpDriverStartReapsChildWhenInitializeFails(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("ErrorReplyAndLingeringChildIsKilledAndReaped", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		pidFile := filepath.Join(tmp, "child.pid")
 		binPath := filepath.Join(tmp, "fake-agy-init-err")
@@ -91,6 +92,7 @@ sleep 30
 	})
 
 	t.Run("ImmediateCrashChildIsReapedWithoutZombie", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		pidFile := filepath.Join(tmp, "crash.pid")
 		binPath := filepath.Join(tmp, "fake-agy-init-crash")
@@ -132,6 +134,7 @@ exit 1
 	})
 
 	t.Run("DetachedGrandchildHoldingStderrDoesNotBlockStart", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		childPIDFile := filepath.Join(tmp, "child.pid")
 		grandPIDFile := filepath.Join(tmp, "grand.pid")

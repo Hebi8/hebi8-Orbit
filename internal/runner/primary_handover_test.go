@@ -22,6 +22,7 @@ import (
 )
 
 func TestPrimaryHandoverTwoNodes(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	post := func(dry bool) (int, protocol.HubHandoverResponse, string) {
 		res, body := env.apiReq("POST", "/api/network/handover", protocol.HubHandoverRequest{TargetMachineID: "mac-node", DryRun: dry}, nil)

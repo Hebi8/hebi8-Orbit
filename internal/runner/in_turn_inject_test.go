@@ -106,6 +106,7 @@ func (a *steeringTestAgent) HandleExtensionMethod(ctx context.Context, method st
 }
 
 func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -229,6 +230,7 @@ func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
 }
 
 func TestEnsureAgyBridgeDirAndSingleStageDrain(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	bridgeDir, err := EnsureAgyBridgeDir(tmp, "/usr/local/bin/h8o")
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 // B3: Short disconnect during which attempt finishes locally in Outbox
 // ============================================================================
 func TestShortDisconnectLocalFinalizeDrainsFormally(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t)
 	drv := NewFakeAcpDriver()
 

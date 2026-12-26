@@ -69,8 +69,10 @@ func (d *cancelledSessionDriver) NewSession(ctx context.Context, _, _ string) (a
 }
 
 func TestCancelDuringPreparationEmitsOneTerminal(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"worktree", "session"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			drv := &cancelledSessionDriver{preparing: make(chan struct{})}
 			r := newDeliveryRunner(t, drv, "")
 			frame := protocol.AttemptDispatchFrame{AttemptID: "att", TaskID: "task", ProjectID: protocol.ScratchProjectID, LeaseToken: "lease", Adapter: protocol.AdapterAgy}
@@ -102,6 +104,7 @@ func TestCancelDuringPreparationEmitsOneTerminal(t *testing.T) {
 }
 
 func TestOutboxTerminalSurvivesAckAndDeliveryRetry(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "outbox.db")
 	o, err := OpenLocalOutbox(ctx, path)
@@ -145,6 +148,7 @@ func TestOutboxTerminalSurvivesAckAndDeliveryRetry(t *testing.T) {
 }
 
 func TestDeliveryRetryAfterCancellationPreservesCheckpoint(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, _, base := initTestGitRepoAndMirror(t)
 	var online atomic.Bool
@@ -196,6 +200,7 @@ func TestDeliveryRetryAfterCancellationPreservesCheckpoint(t *testing.T) {
 }
 
 func TestPendingDeliveryUsageWithoutLiveAttempt(t *testing.T) {
+	t.Parallel()
 	r := newDeliveryRunner(t, &stubAdapterDriver{}, "")
 	ctx := t.Context()
 	for _, state := range []string{"failed", "succeeded"} {
@@ -224,6 +229,7 @@ func TestPendingDeliveryUsageWithoutLiveAttempt(t *testing.T) {
 }
 
 func TestOutboxUpgradePreservesUnackedTerminal(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "outbox.db")
 	o, err := OpenLocalOutbox(ctx, path)
@@ -257,6 +263,7 @@ func TestOutboxUpgradePreservesUnackedTerminal(t *testing.T) {
 }
 
 func TestFinalizeAttemptCleansMemoryWhenOutboxAlreadyTerminal(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	r := newDeliveryRunner(t, &stubAdapterDriver{}, "")
 	att := &attemptContext{

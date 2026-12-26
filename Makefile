@@ -1,7 +1,9 @@
 SHELL := /usr/bin/env bash
-.PHONY: all gen-types build-web build build-desktop build-bus build-all test test-desktop test-bus check-privacy check-attribution clean
+.PHONY: all gen-types build-web build build-desktop build-bus build-all test test-fast test-desktop test-bus check-privacy check-test-health check-attribution clean
 
 GO ?= go
+GO_RACE_FLAGS ?= -parallel=4
+GO_TEST_FLAGS ?=
 PNPM ?= pnpm
 BIN_DIR := bin
 
@@ -51,7 +53,12 @@ build-all: build-web
 
 test:
 	$(GO) vet ./...
-	$(GO) test -race -parallel=3 -count=1 ./...
+	$(GO) test -race -count=1 $(GO_RACE_FLAGS) $(GO_TEST_FLAGS) ./...
+
+test-fast:
+	$(GO) test -count=1 $(GO_TEST_FLAGS) ./...
+	cd busd && $(GO) test -count=1 $(GO_TEST_FLAGS) ./...
+	cd desktop && $(GO) test -count=1 $(GO_TEST_FLAGS) ./...
 
 test-desktop:
 	cd desktop && $(GO) vet ./... && $(GO) test -race -count=1 ./...
@@ -61,6 +68,9 @@ test-bus:
 
 check-privacy:
 	@bash scripts/check-privacy.sh
+
+check-test-health:
+	@bash scripts/check-test-health.sh
 
 BASE ?= origin/master
 TIP ?= HEAD

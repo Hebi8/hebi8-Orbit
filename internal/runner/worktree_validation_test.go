@@ -95,6 +95,7 @@ func TestPrepareWorktreeStrictValidation(t *testing.T) {
 }
 
 func TestWorktreeFrozenCheckpointWithIgnoredTrackedFile(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, _, _ := initTestGitRepoAndMirror(t)
 	git := func(args ...string) string {
@@ -156,6 +157,7 @@ func TestWorktreeFrozenCheckpointWithIgnoredTrackedFile(t *testing.T) {
 }
 
 func TestWorktreeFrozenReviewSwitchesDivergentCheckpoints(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, _, base := initTestGitRepoAndMirror(t)
 	git := func(args ...string) string {
@@ -201,6 +203,7 @@ func TestWorktreeFrozenReviewSwitchesDivergentCheckpoints(t *testing.T) {
 }
 
 func TestWorktreeSnapshotUnbornAndCorruptHEAD(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	if _, err := runGitCmd(ctx, dir, "init", "-b", "main"); err != nil {
@@ -218,6 +221,7 @@ func TestWorktreeSnapshotUnbornAndCorruptHEAD(t *testing.T) {
 }
 
 func TestWorktreeAutoDeliverIgnoresWritesWhileWaitingForSlot(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	repo, mirror, base := initTestGitRepoAndMirror(t)

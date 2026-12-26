@@ -23,6 +23,7 @@ import (
 func TestBoardForwardUnsupportedAdapterAndMaxWorkers(t *testing.T) {
 	t.Parallel()
 	t.Run("LiveSwarmBoardMessageForwardedAndAcked", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -90,6 +91,7 @@ func TestBoardForwardUnsupportedAdapterAndMaxWorkers(t *testing.T) {
 	})
 
 	t.Run("RunnerRejectsUnsupportedAdapter", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 		r := env.startRunner("hub-node", "", "", drv, nil)
@@ -114,6 +116,7 @@ func TestBoardForwardUnsupportedAdapterAndMaxWorkers(t *testing.T) {
 	})
 
 	t.Run("MaxLiveWorkersEvictsIdleSession", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 		r := env.startRunner("hub-node", "", "", drv, func(c *runner.Config) {

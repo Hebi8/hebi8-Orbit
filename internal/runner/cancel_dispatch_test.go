@@ -21,6 +21,7 @@ import (
 func TestSteerVsHumanCancelAndLeasedCancel(t *testing.T) {
 	t.Parallel()
 	t.Run("SteerAutoConsumesWhileHumanStopKeepsQueuePaused", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -83,6 +84,7 @@ func TestSteerVsHumanCancelAndLeasedCancel(t *testing.T) {
 	})
 
 	t.Run("LeasedCancelPersistsAcrossDisconnectAndAbortsOnHello", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		ctx := context.Background()
 

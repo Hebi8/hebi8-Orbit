@@ -17,6 +17,7 @@ import (
 )
 
 func TestBundleTransferTimeoutAndDownloadRetries(t *testing.T) {
+	t.Parallel()
 	var gets, puts atomic.Int32
 	have := strings.Repeat("a", 40)
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -78,6 +79,7 @@ func TestDownloadBundleRetryLimits(t *testing.T) {
 	t.Parallel()
 	for _, status := range []int{400, 401, 403, 404, 409, 413, 503, 200} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
 			var calls atomic.Int32
 			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				calls.Add(1)

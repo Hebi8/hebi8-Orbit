@@ -24,6 +24,7 @@ import (
 func TestCloseVsDispatchCwdAndConfigCalibration(t *testing.T) {
 	t.Parallel()
 	t.Run("CloseSessionClosingSerializesWithDispatchAndReverifiesConfig", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -140,6 +141,7 @@ func TestCloseVsDispatchCwdAndConfigCalibration(t *testing.T) {
 	})
 
 	t.Run("ChangedCwdForcesNewSession", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 		r := env.startRunner("hub-node", "", "", drv, func(c *runner.Config) {
@@ -193,6 +195,7 @@ func TestCloseVsDispatchCwdAndConfigCalibration(t *testing.T) {
 	})
 
 	t.Run("ConfigApplyFailureCleansUpAndReleasesExclusiveResource", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 		// Force SetConfigOption mismatch on thought_level=low (returns currentValue=high)

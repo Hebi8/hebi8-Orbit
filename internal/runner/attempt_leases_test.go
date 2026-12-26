@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -61,22 +60,7 @@ func setupLeaseEnv(t *testing.T, transport protocol.TransportMode, hbInterval, l
 	_ = os.MkdirAll(cfgDir, 0o755)
 	_ = os.MkdirAll(repoDir, 0o755)
 
-	gitEnv := append(os.Environ(),
-		"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=tester@example.com",
-		"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=tester@example.com",
-	)
-	runGit := func(args ...string) {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = gitEnv
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-	}
-	runGit("init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\n\nfunc main() {}\n"), 0o644)
-	runGit("add", ".")
-	runGit("commit", "-m", "initial")
+	copySeedGitRepo(t, repoDir)
 
 	hubToken := "runner-token-lease"
 	sum := sha256.Sum256([]byte(hubToken))
@@ -207,7 +191,8 @@ func (e *runnerLeaseEnv) mailboxPresence(taskID string) string {
 //   - Short disconnect (< leaseTTL) reconnects and renews leases cleanly, recording dispatched_at / runner_received_at / last_renewed_at / reconciled_at
 //   - Stopping the Runner leaves its attempt to expire and the busd mailbox to return to idle.
 func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
-	env := setupLeaseEnv(t, protocol.TransportLocalWS, 120*time.Millisecond, 900*time.Millisecond, 100*time.Millisecond)
+	t.Parallel()
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 100*time.Millisecond, 650*time.Millisecond, 50*time.Millisecond)
 	ctx := context.Background()
 
 	drv := NewFakeAcpDriver()
@@ -326,7 +311,7 @@ func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
 			env.mailboxPresence(crB.Task.TaskID) == "running"
 	}, "dual sessions recorded dispatch/receive/renew timestamps and running busd presence")
 
-	// Short disconnect (< 900ms leaseTTL): Runner reconnects within ~100ms, reconciles & renews leases!
+	// Short disconnect (< leaseTTL): Runner reconnects within ~100ms, reconciles & renews leases!
 	rn.SimulateAbruptDisconnect()
 	eventually(t, 3*time.Second, func() bool {
 		recA, err := env.st.GetAttemptRecord(ctx, crA.Attempt.AttemptID)
@@ -376,6 +361,7 @@ func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
 //   - Late succeeded result after expiry records late_completed for lookback without overwriting successor turn, readyVersion, deliveries, or parent receipts
 //   - Hidden rollover :seal downgrade to cold fallback happens strictly ONCE across repeated Runner restarts/reconciles
 func TestLeaseExpiryRejectsStaleStartAndIsolatesLateSuccess(t *testing.T) {
+	t.Parallel()
 	env := setupLeaseEnv(t, protocol.TransportLocalWS, 5*time.Second, 30*time.Second, 30*time.Second)
 	ctx := context.Background()
 
@@ -827,6 +813,7 @@ func startLeaseRunner(t *testing.T, wsURL, token string, drv *FakeAcpDriver) *ru
 }
 
 func TestSameRunnerRecoversAfterLeaseScan(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		transport     protocol.TransportMode
@@ -837,9 +824,10 @@ func TestSameRunnerRecoversAfterLeaseScan(t *testing.T) {
 		{"RemoteDeliveryPending", protocol.TransportRemoteWS, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
-			const ttl = 900 * time.Millisecond
-			env := setupLeaseEnv(t, tc.transport, 120*time.Millisecond, ttl, 50*time.Millisecond)
+			const ttl = 650 * time.Millisecond
+			env := setupLeaseEnv(t, tc.transport, 100*time.Millisecond, ttl, 40*time.Millisecond)
 			var offline, blockedUpload atomic.Bool
 			var uploads atomic.Int32
 			hubHandler := env.srv.Handler()
@@ -1002,6 +990,7 @@ func TestSameRunnerRecoversAfterLeaseScan(t *testing.T) {
 }
 
 func TestRunnerReconnectsWhenHubStopsAcknowledgingHeartbeats(t *testing.T) {
+	t.Parallel()
 	const period = 120 * time.Millisecond
 	const ttl = 900 * time.Millisecond
 	var connections atomic.Int32
@@ -1079,8 +1068,9 @@ func TestRunnerReconnectsWhenHubStopsAcknowledgingHeartbeats(t *testing.T) {
 }
 
 func TestHeartbeatReleasesExpiredPermissionWithoutStoppingPrompt(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	env := setupLeaseEnv(t, protocol.TransportLocalWS, 150*time.Millisecond, 3*time.Second, 30*time.Second)
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 100*time.Millisecond, 3*time.Second, 30*time.Second)
 	drv := NewFakeAcpDriver()
 	released := make(chan bool, 1)
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
@@ -1130,6 +1120,7 @@ func TestHeartbeatReleasesExpiredPermissionWithoutStoppingPrompt(t *testing.T) {
 }
 
 func TestOutboxPumpHoldsPastLocalDeadlineUntilHeartbeatRenews(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	// Use a short lease TTL (400ms) and a longer heartbeat interval (1200ms) so local leaseDeadline
 	// expires while the WS socket stays open, forcing outboxPumpLoop to wake an immediate heartbeat first.

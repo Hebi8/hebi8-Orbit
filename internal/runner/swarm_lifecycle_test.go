@@ -24,6 +24,7 @@ import (
 func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
 	t.Parallel()
 	t.Run("SwarmMonitoringUnsolicitedFramesQueueAndExplicitDeliver", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -198,6 +199,7 @@ func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
 	})
 
 	t.Run("SwarmActiveForkNewSessionIsolation", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 
@@ -264,6 +266,7 @@ func TestSwarmOwnershipQueueForkAndTimeout(t *testing.T) {
 	})
 
 	t.Run("SwarmIdleTimeoutNeedsVerificationAndLocksSession", func(t *testing.T) {
+		t.Parallel()
 		env := newTestEnv(t)
 		drv := NewFakeAcpDriver()
 

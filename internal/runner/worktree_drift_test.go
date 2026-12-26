@@ -112,6 +112,7 @@ func TestReturningToStaleWorktreeAfterRemoteDelivery(t *testing.T) {
 		failInit bool
 	}{{"prompt failure retains prepared directory", false}, {"session failure preserves prior binding", true}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			env := newTestEnv(t)
 			local, remote := NewFakeAcpDriver(), NewFakeAcpDriver()
 			local.OnPrompt, remote.OnPrompt = editOnPrompt, editOnPrompt
