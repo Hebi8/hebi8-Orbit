@@ -2,7 +2,7 @@ SHELL := /usr/bin/env bash
 .PHONY: all gen-types build-web build build-desktop build-bus build-all test test-fast test-desktop test-bus check-privacy check-test-health check-attribution clean
 
 GO ?= go
-GO_RACE_FLAGS ?= -parallel=4
+GO_RACE_FLAGS ?= -p 2 -parallel=3
 GO_TEST_FLAGS ?=
 PNPM ?= pnpm
 BIN_DIR := bin

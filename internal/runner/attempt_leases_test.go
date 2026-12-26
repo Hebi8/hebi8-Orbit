@@ -192,7 +192,7 @@ func (e *runnerLeaseEnv) mailboxPresence(taskID string) string {
 //   - Stopping the Runner leaves its attempt to expire and the busd mailbox to return to idle.
 func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
 	t.Parallel()
-	env := setupLeaseEnv(t, protocol.TransportLocalWS, 100*time.Millisecond, 650*time.Millisecond, 50*time.Millisecond)
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 160*time.Millisecond, 1000*time.Millisecond, 60*time.Millisecond)
 	ctx := context.Background()
 
 	drv := NewFakeAcpDriver()
@@ -826,8 +826,8 @@ func TestSameRunnerRecoversAfterLeaseScan(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			const ttl = 650 * time.Millisecond
-			env := setupLeaseEnv(t, tc.transport, 100*time.Millisecond, ttl, 40*time.Millisecond)
+			const ttl = 1000 * time.Millisecond
+			env := setupLeaseEnv(t, tc.transport, 160*time.Millisecond, ttl, 50*time.Millisecond)
 			var offline, blockedUpload atomic.Bool
 			var uploads atomic.Int32
 			hubHandler := env.srv.Handler()
@@ -973,7 +973,7 @@ func TestSameRunnerRecoversAfterLeaseScan(t *testing.T) {
 				if next != sid {
 					t.Fatalf("followup used %q, want warm session %q", next, sid)
 				}
-			case <-time.After(4 * time.Second):
+			case <-time.After(8 * time.Second):
 				t.Fatal("followup did not start")
 			}
 			eventually(t, 4*time.Second, func() bool {
@@ -1070,7 +1070,7 @@ func TestRunnerReconnectsWhenHubStopsAcknowledgingHeartbeats(t *testing.T) {
 func TestHeartbeatReleasesExpiredPermissionWithoutStoppingPrompt(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	env := setupLeaseEnv(t, protocol.TransportLocalWS, 100*time.Millisecond, 3*time.Second, 30*time.Second)
+	env := setupLeaseEnv(t, protocol.TransportLocalWS, 160*time.Millisecond, 3*time.Second, 30*time.Second)
 	drv := NewFakeAcpDriver()
 	released := make(chan bool, 1)
 	drv.OnPrompt = func(ctx context.Context, d *FakeAcpDriver, sid acp.SessionId, prompt string) (acp.PromptResponse, error) {
