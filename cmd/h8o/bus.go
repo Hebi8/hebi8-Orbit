@@ -66,7 +66,7 @@ func printBusUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
   h8o bus status [--hub <url>] [--json]
   h8o bus presence [online|sleeping|away|focus] [--note "..."] [--hub <url>] [--json]
-  h8o bus say [--end] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
+  h8o bus say [--end] [--edit-of <eventId>] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> --body "..." [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
   h8o bus read [--mailbox <id>] [--msg-id <msgId>] [--limit 20] [--include-read] [--json]
   h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
   h8o bus subscribe <list|subscribe|unsubscribe|add_rss|post_topic> [flags]
@@ -163,6 +163,7 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	from := fs.String("from", "", "optional sender mailbox (Hub REST mode only)")
 	body := fs.String("body", "", "message body (or pass as positional args)")
 	end := fs.Bool("end", false, "mark the final reply to the user inside a session")
+	editOf := fs.String("edit-of", "", "optional event_id (evt_...) of an earlier to=user bus_say bubble in this session to edit in place")
 	replyTo := fs.String("reply-to", "", "optional msg_id being replied to")
 	priority := fs.String("priority", "", "normal|urgent")
 	idem := fs.String("idempotency-key", "", "optional deduplication key")
@@ -204,6 +205,12 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			}
 			payload["end"] = true
 		}
+		if v := strings.TrimSpace(*editOf); v != "" {
+			if target != "user" {
+				return errors.New("--edit-of requires --to user")
+			}
+			payload["edit_of"] = v
+		}
 		if v := strings.TrimSpace(*replyTo); v != "" {
 			payload["reply_to"] = v
 		}
@@ -222,6 +229,8 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-say", payload)
 	} else if *end {
 		return errors.New("--end requires a live session")
+	} else if strings.TrimSpace(*editOf) != "" {
+		return errors.New("--edit-of requires a live session")
 	} else {
 		payload := map[string]any{
 			"to":   target,

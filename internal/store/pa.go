@@ -584,26 +584,31 @@ func (s *Store) BuildPABrief(
 		)
 	)`
 
+	const excludePAChildSQL = `AND NOT EXISTS (SELECT 1 FROM tasks pt WHERE pt.task_id = t.parent_task_id AND pt.project_id = ?)`
+
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events`).Scan(&resp.SnapshotSeq); err != nil {
 			return err
 		}
 
-		// S4: Exact totals independent of display LIMIT
+		// S4: Exact totals independent of display LIMIT (excluding hidden Hebi8 background children)
 		if projectID != "" {
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE state = 'open' AND project_id = ?`, projectID).Scan(&resp.OpenInboxCount); err != nil {
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM inbox_items i
+				LEFT JOIN tasks t ON t.task_id = i.task_id
+				WHERE i.state = 'open' AND i.project_id = ? `+excludePAChildSQL, projectID, protocol.PAProjectID).Scan(&resp.OpenInboxCount); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM tasks t
 				WHERE t.project_id = ? AND t.archived_at IS NULL
 				  AND t.state IN ('queued', 'running', 'waiting_resource', 'waiting_approval')
-			`, projectID).Scan(&resp.TotalActiveTaskCount); err != nil {
+				  `+excludePAChildSQL, projectID, protocol.PAProjectID).Scan(&resp.TotalActiveTaskCount); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM tasks t
-				WHERE t.project_id = ? AND t.archived_at IS NULL AND `+blockedConditionSQL, projectID).Scan(&resp.TotalBlockedTaskCount); err != nil {
+				WHERE t.project_id = ? AND t.archived_at IS NULL AND `+blockedConditionSQL+` `+excludePAChildSQL, projectID, protocol.PAProjectID).Scan(&resp.TotalBlockedTaskCount); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `
@@ -613,19 +618,22 @@ func (s *Store) BuildPABrief(
 				return err
 			}
 		} else {
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE state = 'open'`).Scan(&resp.OpenInboxCount); err != nil {
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM inbox_items i
+				LEFT JOIN tasks t ON t.task_id = i.task_id
+				WHERE i.state = 'open' `+excludePAChildSQL, protocol.PAProjectID).Scan(&resp.OpenInboxCount); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM tasks t
 				WHERE t.archived_at IS NULL
 				  AND t.state IN ('queued', 'running', 'waiting_resource', 'waiting_approval')
-			`).Scan(&resp.TotalActiveTaskCount); err != nil {
+				  `+excludePAChildSQL, protocol.PAProjectID).Scan(&resp.TotalActiveTaskCount); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM tasks t
-				WHERE t.archived_at IS NULL AND `+blockedConditionSQL).Scan(&resp.TotalBlockedTaskCount); err != nil {
+				WHERE t.archived_at IS NULL AND `+blockedConditionSQL+` `+excludePAChildSQL, protocol.PAProjectID).Scan(&resp.TotalBlockedTaskCount); err != nil {
 				return err
 			}
 			if err := tx.QueryRowContext(ctx, `
@@ -636,7 +644,7 @@ func (s *Store) BuildPABrief(
 			}
 		}
 
-		// Open inbox items (top 50)
+		// Open inbox items (top 50, excluding hidden Hebi8 child branches)
 		var iRows *sql.Rows
 		var err error
 		if projectID != "" {
@@ -646,9 +654,9 @@ func (s *Store) BuildPABrief(
 				       COALESCE(t.ready_version, 0), COALESCE(MIN(t.seen_ready_version, t.ready_version), 0)
 				FROM inbox_items i
 				LEFT JOIN tasks t ON t.task_id = i.task_id
-				WHERE i.state = 'open' AND i.project_id = ?
+				WHERE i.state = 'open' AND i.project_id = ? `+excludePAChildSQL+`
 				ORDER BY i.priority ASC, i.updated_at DESC LIMIT 50
-			`, projectID)
+			`, projectID, protocol.PAProjectID)
 		} else {
 			iRows, err = tx.QueryContext(ctx, `
 				SELECT i.inbox_id, i.project_id, i.task_id, i.category, i.ref_id, i.title, i.summary,
@@ -656,9 +664,9 @@ func (s *Store) BuildPABrief(
 				       COALESCE(t.ready_version, 0), COALESCE(MIN(t.seen_ready_version, t.ready_version), 0)
 				FROM inbox_items i
 				LEFT JOIN tasks t ON t.task_id = i.task_id
-				WHERE i.state = 'open'
+				WHERE i.state = 'open' `+excludePAChildSQL+`
 				ORDER BY i.priority ASC, i.updated_at DESC LIMIT 50
-			`)
+			`, protocol.PAProjectID)
 		}
 		if err != nil {
 			return err
@@ -681,14 +689,16 @@ func (s *Store) BuildPABrief(
 			aRows, err = tx.QueryContext(ctx, taskSummarySelectSQL+`
 				WHERE t.project_id = ? AND t.archived_at IS NULL
 				  AND t.state IN ('queued', 'running', 'waiting_resource', 'waiting_approval')
+				  `+excludePAChildSQL+`
 				ORDER BY t.updated_at DESC LIMIT 50
-			`, projectID)
+			`, projectID, protocol.PAProjectID)
 		} else {
 			aRows, err = tx.QueryContext(ctx, taskSummarySelectSQL+`
 				WHERE t.archived_at IS NULL
 				  AND t.state IN ('queued', 'running', 'waiting_resource', 'waiting_approval')
+				  `+excludePAChildSQL+`
 				ORDER BY t.updated_at DESC LIMIT 50
-			`)
+			`, protocol.PAProjectID)
 		}
 		if err != nil {
 			return err
@@ -709,14 +719,14 @@ func (s *Store) BuildPABrief(
 		var bRows *sql.Rows
 		if projectID != "" {
 			bRows, err = tx.QueryContext(ctx, taskSummarySelectSQL+`
-				WHERE t.project_id = ? AND t.archived_at IS NULL AND `+blockedConditionSQL+`
+				WHERE t.project_id = ? AND t.archived_at IS NULL AND `+blockedConditionSQL+` `+excludePAChildSQL+`
 				ORDER BY t.updated_at DESC LIMIT 50
-			`, projectID)
+			`, projectID, protocol.PAProjectID)
 		} else {
 			bRows, err = tx.QueryContext(ctx, taskSummarySelectSQL+`
-				WHERE t.archived_at IS NULL AND `+blockedConditionSQL+`
+				WHERE t.archived_at IS NULL AND `+blockedConditionSQL+` `+excludePAChildSQL+`
 				ORDER BY t.updated_at DESC LIMIT 50
-			`)
+			`, protocol.PAProjectID)
 		}
 		if err != nil {
 			return err

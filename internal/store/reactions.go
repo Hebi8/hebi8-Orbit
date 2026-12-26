@@ -154,6 +154,213 @@ func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 	return ev, notifyEv, err
 }
 
+// RecordBusSayToUserEditAndNotify appends an append-only EventACPMessageBatch edit revision onto
+// the target bus_say event's attempt_id, normalizing chained edit_of targets to the root origEventId.
+func (s *Store) RecordBusSayToUserEditAndNotify(
+	ctx context.Context,
+	taskID, callerAttemptID, actorID, editOf, body, replyTo, idempotencyKey string, end bool,
+) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
+	var ev protocol.EventRecord
+	var origEventID string
+	var targetAttemptID string
+	var notifyEv *protocol.EventRecord
+
+	trimmedBody := strings.TrimSpace(body)
+	if trimmedBody == "" {
+		return ev, "", "", nil, fmt.Errorf("%w: body is required", ErrInvalidInput)
+	}
+	taskID = strings.TrimSpace(taskID)
+	callerAttemptID = strings.TrimSpace(callerAttemptID)
+	actorID = strings.TrimSpace(actorID)
+	editOf = strings.TrimSpace(editOf)
+	replyTo = strings.TrimSpace(replyTo)
+	if taskID == "" || editOf == "" {
+		return ev, "", "", nil, fmt.Errorf("%w: taskId and edit_of are required", ErrInvalidInput)
+	}
+	if actorID == "" {
+		actorID = "agent"
+	}
+	actorKind := protocol.ActorAgent
+	if actorID == "system" {
+		actorKind = protocol.ActorSystem
+	}
+
+	var eventID string
+	if idem := strings.TrimSpace(idempotencyKey); idem != "" {
+		sum := sha256.Sum256([]byte("edit\x00" + taskID + "\x00" + callerAttemptID + "\x00" + idem))
+		eventID = "evt_bussay_" + hex.EncodeToString(sum[:12])
+	}
+
+	now := time.Now().UnixMilli()
+
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var projectID string
+		var archivedAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, archived_at FROM tasks WHERE task_id = ?`, taskID).Scan(&projectID, &archivedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+			}
+			return err
+		}
+		if archivedAt.Valid {
+			return fmt.Errorf("%w: task %s", ErrTaskArchived, taskID)
+		}
+		if callerAttemptID != "" {
+			var ownerTaskID string
+			if err := tx.QueryRowContext(ctx, `SELECT task_id FROM attempts WHERE attempt_id = ?`, callerAttemptID).Scan(&ownerTaskID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("%w: attempt %s", ErrNotFound, callerAttemptID)
+				}
+				return err
+			}
+			if ownerTaskID != taskID {
+				return fmt.Errorf("%w: attempt %s does not belong to task %s", ErrInvalidInput, callerAttemptID, taskID)
+			}
+		}
+
+		// Idempotent replay by deterministic event_id.
+		if eventID != "" {
+			row := tx.QueryRowContext(ctx, `
+				SELECT seq, event_id, stream_id, project_id, task_id, attempt_id,
+				       actor_kind, actor_id, kind, visibility, payload_json, created_at
+				FROM events WHERE event_id = ?
+			`, eventID)
+			existing, scanErr := scanEventRecord(row)
+			if scanErr == nil {
+				ev = existing
+				targetAttemptID = existing.AttemptID
+				if root, _ := existing.Payload["editOf"].(string); strings.TrimSpace(root) != "" {
+					origEventID = strings.TrimSpace(root)
+				} else {
+					origEventID = editOf
+				}
+				return nil
+			}
+			if !errors.Is(scanErr, sql.ErrNoRows) {
+				return scanErr
+			}
+		}
+
+		resolveBusSayTarget := func(targetID string) (attID, nestedEditOf string, err error) {
+			var evTaskID, evAttemptID sql.NullString
+			var evKind, payloadJSON string
+			qErr := tx.QueryRowContext(ctx, `
+				SELECT task_id, attempt_id, kind, payload_json
+				FROM events WHERE event_id = ?
+			`, targetID).Scan(&evTaskID, &evAttemptID, &evKind, &payloadJSON)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return "", "", fmt.Errorf("%w: target event %s not found", ErrNotFound, targetID)
+			}
+			if qErr != nil {
+				return "", "", qErr
+			}
+			if !evTaskID.Valid || strings.TrimSpace(evTaskID.String) != taskID {
+				return "", "", fmt.Errorf("%w: target event %s does not belong to task %s", ErrInvalidInput, targetID, taskID)
+			}
+			if evKind != string(protocol.EventACPMessageBatch) {
+				return "", "", fmt.Errorf("%w: target event %s is not a bus_say bubble", ErrInvalidInput, targetID)
+			}
+			var parsed struct {
+				Source string `json:"source"`
+				EditOf string `json:"editOf"`
+			}
+			if json.Unmarshal([]byte(payloadJSON), &parsed) != nil || strings.TrimSpace(parsed.Source) != "bus_say" {
+				return "", "", fmt.Errorf("%w: target event %s is not a bus_say bubble", ErrInvalidInput, targetID)
+			}
+			return strings.TrimSpace(evAttemptID.String), strings.TrimSpace(parsed.EditOf), nil
+		}
+
+		// Every persisted edit normalizes editOf to the root bus_say event, so at most one hop resolves the root.
+		tAttID, nestedEditOf, tErr := resolveBusSayTarget(editOf)
+		if tErr != nil {
+			return tErr
+		}
+		origEventID = editOf
+		targetAttemptID = tAttID
+		if nestedEditOf != "" {
+			rootAttID, _, rErr := resolveBusSayTarget(nestedEditOf)
+			if rErr != nil {
+				return rErr
+			}
+			origEventID = nestedEditOf
+			if rootAttID != "" {
+				targetAttemptID = rootAttID
+			}
+		}
+		if targetAttemptID == "" {
+			targetAttemptID = callerAttemptID
+		}
+
+		payload := protocol.SayPayload(trimmedBody, replyTo, end)
+		payload["editOf"] = origEventID
+		if callerAttemptID != "" && callerAttemptID != targetAttemptID {
+			payload["editedByAttemptId"] = callerAttemptID
+		}
+
+		rec, err := insertEventTx(ctx, tx, eventInsert{
+			EventID:    eventID,
+			StreamID:   "task:" + taskID,
+			ProjectID:  projectID,
+			TaskID:     taskID,
+			AttemptID:  targetAttemptID,
+			ActorKind:  actorKind,
+			ActorID:    actorID,
+			Kind:       protocol.EventACPMessageBatch,
+			Visibility: protocol.VisibilityRawACP,
+			Payload:    payload,
+			CreatedAt:  now,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE task_id = ?`, now, taskID); err != nil {
+			return err
+		}
+		if nEv, nErr := advanceHumanNotifyTx(ctx, tx, taskID, rec.Seq, "reply", trimmedBody); nErr != nil {
+			return nErr
+		} else if nEv != nil {
+			notifyEv = nEv
+		}
+		ev = rec
+		return nil
+	})
+	return ev, origEventID, targetAttemptID, notifyEv, err
+}
+
+// ResolveHumanInboundAnchor checks whether anchorID matches a verified human input_id
+// (in task_context_inputs) or a non-rollover attempt_id owned by taskID.
+func (s *Store) ResolveHumanInboundAnchor(ctx context.Context, taskID, anchorID string) (bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	anchorID = strings.TrimSpace(anchorID)
+	if taskID == "" || anchorID == "" {
+		return false, nil
+	}
+	var matched bool
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var ownerTaskID string
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT task_id FROM task_context_inputs
+			WHERE input_id = ? AND has_verified_human = 1
+		`, anchorID).Scan(&ownerTaskID); qErr == nil {
+			matched = ownerTaskID == taskID
+			return nil
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if qErr := tx.QueryRowContext(ctx, `
+			SELECT task_id FROM attempts
+			WHERE attempt_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		`, anchorID).Scan(&ownerTaskID); qErr == nil {
+			matched = ownerTaskID == taskID
+			return nil
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		return nil
+	})
+	return matched, err
+}
+
 // FindHumanTaskReactionEventByAction returns an existing deduplicated reaction event for (taskID, actionID) if present.
 func (s *Store) FindHumanTaskReactionEventByAction(ctx context.Context, taskID, actionID string) (*protocol.EventRecord, error) {
 	taskID = strings.TrimSpace(taskID)
@@ -209,6 +416,7 @@ func (s *Store) ValidateTaskReactionTarget(ctx context.Context, taskID, targetID
           SELECT e.task_id, e.kind, COALESCE(json_extract(e.payload_json, '$.phase')='commentary',0)
             OR COALESCE(json_extract(e.payload_json,'$.unsolicited'),0)=1
             OR COALESCE(json_extract(e.payload_json,'$.late_arrival'),0)=1
+            OR COALESCE(json_extract(e.payload_json,'$.editOf'),'')<>''
             OR (COALESCE(json_extract(e.payload_json,'$.source'),'')<>'bus_say' AND EXISTS (
               SELECT 1 FROM events f WHERE f.attempt_id=e.attempt_id AND f.kind='attempt.finished'
                 AND json_extract(f.payload_json,'$.replyEventId')<>e.event_id))
@@ -226,6 +434,30 @@ func (s *Store) ValidateTaskReactionTarget(ctx context.Context, taskID, targetID
 		}
 		if !errors.Is(qErr, sql.ErrNoRows) {
 			return qErr
+		}
+
+		// Also accept verified human context_inputs input_id or non-rollover attempt_id owned by taskID.
+		var ownerTaskID string
+		if iErr := tx.QueryRowContext(ctx, `SELECT task_id FROM task_context_inputs WHERE input_id = ?`, targetID).Scan(&ownerTaskID); iErr == nil {
+			if strings.TrimSpace(ownerTaskID) != taskID {
+				return fmt.Errorf("%w: targetId %s does not belong to task %s", ErrInvalidInput, targetID, taskID)
+			}
+			matchedLocalEvent = true
+			return nil
+		} else if !errors.Is(iErr, sql.ErrNoRows) {
+			return iErr
+		}
+		if aErr := tx.QueryRowContext(ctx, `
+			SELECT task_id FROM attempts
+			WHERE attempt_id = ? AND trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+		`, targetID).Scan(&ownerTaskID); aErr == nil {
+			if strings.TrimSpace(ownerTaskID) != taskID {
+				return fmt.Errorf("%w: targetId %s does not belong to task %s", ErrInvalidInput, targetID, taskID)
+			}
+			matchedLocalEvent = true
+			return nil
+		} else if !errors.Is(aErr, sql.ErrNoRows) {
+			return aErr
 		}
 		return nil
 	})

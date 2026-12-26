@@ -191,13 +191,12 @@ func TestSchedulerPromptByRole(t *testing.T) {
 		}
 	}
 
-	// 3. Hebi8 / PA session must NOT inject orbit_spawn_child and keeps cross-directory coordination guidance
+	// 3. Hebi8 / PA session exposes hidden background child spawning and SNS conversational guidance
 	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, "att_3", false, "", "", "", true)
-	if strings.Contains(paPrompt, "orbit_spawn_child") {
-		t.Fatalf("PA/Hebi8 prompt must NOT include orbit_spawn_child, got: %s", paPrompt)
-	}
-	if !strings.Contains(paPrompt, "Cross-Directory") {
-		t.Fatalf("expected PA/Hebi8 prompt to preserve cross-directory guidance, got: %s", paPrompt)
+	for _, want := range []string{"bus_say", "orbit_spawn_child", "edit_of", "h8o tasks new"} {
+		if !strings.Contains(paPrompt, want) {
+			t.Fatalf("expected PA/Hebi8 prompt to include %q, got: %s", want, paPrompt)
+		}
 	}
 }
 

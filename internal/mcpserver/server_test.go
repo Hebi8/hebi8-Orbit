@@ -186,8 +186,8 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 			t.Fatalf("tool %s must omit _meta so it stays lazy in agy, got %+v", w, rawMeta)
 		}
 	}
-	if !strings.Contains(listResp.Result.Tools[0].Description, "max depth = 1") || !strings.Contains(listResp.Result.Tools[0].Description, "PA/Hebi8") {
-		t.Fatalf("expected orbit_spawn_child description to document max depth = 1 and PA/Hebi8 restriction, got: %q", listResp.Result.Tools[0].Description)
+	if !strings.Contains(listResp.Result.Tools[0].Description, "max depth = 1") || !strings.Contains(listResp.Result.Tools[0].Description, "grandchildren") {
+		t.Fatalf("expected orbit_spawn_child description to document max depth = 1 and grandchild restriction, got: %q", listResp.Result.Tools[0].Description)
 	}
 	for _, idx := range []int{1, 2, 3} {
 		if !strings.Contains(strings.ToLower(listResp.Result.Tools[idx].Description), "sibling") {
@@ -478,9 +478,12 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			disallowed: []string{"orbit_spawn_child", "orbit_send_child", "orbit_cancel_child", "bus_news", "bus_subscribe", "bus_schedule"},
 		},
 		{
-			profile:    ProfilePA,
-			wantNames:  []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"},
-			disallowed: []string{"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child", "orbit_cancel_child", "orbit_board_read", "orbit_board_post"},
+			profile: ProfilePA,
+			wantNames: []string{
+				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child", "orbit_cancel_child",
+				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
+			},
+			disallowed: []string{"orbit_board_read", "orbit_board_post"},
 		},
 	}
 
@@ -558,5 +561,55 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				t.Fatalf("profile %s out-of-profile calls must not hit backend, got %+v", tc.profile, cb.calls)
 			}
 		})
+	}
+}
+
+func TestMCPServer_BusSayEditOfSchemaAndValidation(t *testing.T) {
+	t.Parallel()
+	cb := &captureBackend{}
+	srv := NewWithProfile(cb, ProfilePA, &bytes.Buffer{})
+
+	// Verify bus_say schema exposes edit_of.
+	var foundEditOf bool
+	for _, def := range ToolDefinitionsForProfile(ProfilePA) {
+		if def.Name == "bus_say" {
+			props, _ := def.InputSchema["properties"].(map[string]any)
+			if _, ok := props["edit_of"]; ok {
+				foundEditOf = true
+			}
+		}
+	}
+	if !foundEditOf {
+		t.Fatal("expected bus_say schema in ProfilePA to declare edit_of")
+	}
+
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"Updated answer","edit_of":"evt_orig_1","end":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"@parent","body":"Invalid edit","edit_of":"evt_orig_1"}}}`,
+	}
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(strings.Join(reqs, "\n")+"\n"), &out); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d responses, want 2: %s", len(lines), out.String())
+	}
+	if len(cb.calls) != 1 || cb.calls[0].Action != "bus-say" || cb.calls[0].Payload["edit_of"] != "evt_orig_1" || cb.calls[0].Payload["end"] != true {
+		t.Fatalf("unexpected backend calls: %+v", cb.calls)
+	}
+	var errResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &errResp); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if !errResp.Result.IsError || len(errResp.Result.Content) == 0 || !strings.Contains(errResp.Result.Content[0].Text, "edit_of requires to=user") {
+		t.Fatalf("expected edit_of non-user rejection, got %s", lines[1])
 	}
 }

@@ -63,8 +63,10 @@ func (s *Store) ListEventsPage(ctx context.Context, afterSeq, upToSeq int64, lim
 }
 
 // ListEventsPageWithWatched returns one ascending page of committed events with seq > afterSeq
-// (and seq <= upToSeq when upToSeq > 0): all non-raw events, acp.usage, plus live raw_acp
-// streaming frames for any attemptId explicitly listed in watchedAttemptIDs.
+// (and seq <= upToSeq when upToSeq > 0): all non-raw events, acp.usage, acp.commands_update,
+// in-place bus_say editOf revisions (so cross-attempt edits on completed turns reach WS live/replay
+// without watching full attempt history), plus live raw_acp streaming frames for any attemptId
+// explicitly listed in watchedAttemptIDs.
 func (s *Store) ListEventsPageWithWatched(
 	ctx context.Context,
 	afterSeq, upToSeq int64,
@@ -74,6 +76,8 @@ func (s *Store) ListEventsPageWithWatched(
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
+
+	const busSayEditPredicate = `(kind = 'acp.message_batch' AND json_extract(payload_json, '$.source') = 'bus_say' AND COALESCE(json_extract(payload_json, '$.editOf'), '') != '')`
 
 	var b strings.Builder
 	b.WriteString(`
@@ -88,14 +92,14 @@ func (s *Store) ListEventsPageWithWatched(
 		args = append(args, upToSeq)
 	}
 	if len(watchedAttemptIDs) == 0 {
-		b.WriteString(` AND (visibility != 'raw_acp' OR kind IN ('acp.usage', 'acp.commands_update'))`)
+		b.WriteString(` AND (visibility != 'raw_acp' OR kind IN ('acp.usage', 'acp.commands_update') OR ` + busSayEditPredicate + `)`)
 	} else {
 		placeholders := make([]string, len(watchedAttemptIDs))
 		for i, aid := range watchedAttemptIDs {
 			placeholders[i] = "?"
 			args = append(args, aid)
 		}
-		b.WriteString(` AND (visibility != 'raw_acp' OR kind IN ('acp.usage', 'acp.commands_update') OR (visibility = 'raw_acp' AND attempt_id IN (`)
+		b.WriteString(` AND (visibility != 'raw_acp' OR kind IN ('acp.usage', 'acp.commands_update') OR ` + busSayEditPredicate + ` OR (visibility = 'raw_acp' AND attempt_id IN (`)
 		b.WriteString(strings.Join(placeholders, ","))
 		b.WriteString(`) AND kind IN ('acp.message_batch', 'acp.thought_batch', 'acp.tool_call', 'acp.tool_call_update')))`)
 	}

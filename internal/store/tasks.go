@@ -317,9 +317,6 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 			if parentArchived.Valid {
 				return fmt.Errorf("%w: parent task %s is archived", ErrTaskArchived, p.ParentTaskID)
 			}
-			if parentProjectID == protocol.PAProjectID {
-				return fmt.Errorf("%w: parent task %s belongs to %s", ErrPANoSubsessions, p.ParentTaskID, protocol.PAProjectID)
-			}
 			if parentOfParent.Valid && strings.TrimSpace(parentOfParent.String) != "" {
 				return fmt.Errorf("%w: child session %s cannot spawn grandchild sessions (max depth %d)", ErrMaxSubsessionDepth, p.ParentTaskID, maxDelegationDepth)
 			}

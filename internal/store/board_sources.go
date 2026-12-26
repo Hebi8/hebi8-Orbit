@@ -975,9 +975,6 @@ func resolveDelegateBoardScopeTx(ctx context.Context, tx *sql.Tx, callerTaskID, 
 		if strings.TrimSpace(grandParentNull.String) != "" {
 			return "", "", "", fmt.Errorf("%w: shared board access is limited to max depth = 1", ErrForbidden)
 		}
-		if parentProj == protocol.PAProjectID {
-			return "", "", "", fmt.Errorf("%w: PA/Hebi8 sessions do not share child boards", ErrForbidden)
-		}
 		boardTaskID = parentID
 		boardProjectID = parentProj
 		authorName = strings.TrimSpace(callerTitle)

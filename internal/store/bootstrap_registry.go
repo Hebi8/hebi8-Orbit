@@ -144,7 +144,8 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			return fmt.Errorf("query snapshotSeq: %w", err)
 		}
 
-		// Projects with live active & blocked counts (real projects first, _scratch last)
+		// Projects with live active & blocked counts (real projects first, _scratch last).
+		// Exclude hidden Hebi8 (_pa) child tasks so background legwork never inflates project counts.
 		rows, err := tx.QueryContext(ctx, `
 			SELECT p.project_id, p.display_name, p.repo_identity, p.default_branch,
 			       p.mirror_bare_path, p.config_json, p.system_prompt, p.shared_env_json,
@@ -152,11 +153,13 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			       COALESCE(SUM(CASE WHEN t.state IN ('queued','running','waiting_approval','in_review') THEN 1 ELSE 0 END), 0) AS active_count,
 			       COALESCE(SUM(CASE WHEN t.state IN ('waiting_resource','failed') THEN 1 ELSE 0 END), 0) AS blocked_count
 			FROM projects p
-			LEFT JOIN tasks t ON t.project_id = p.project_id AND t.archived_at IS NULL
+			LEFT JOIN tasks t ON t.project_id = p.project_id
+			  AND t.archived_at IS NULL
+			  AND NOT EXISTS (SELECT 1 FROM tasks pt WHERE pt.task_id = t.parent_task_id AND pt.project_id = ?)
 			WHERE p.archived = 0
 			GROUP BY p.project_id
 			ORDER BY CASE WHEN p.project_id = '_scratch' THEN 1 ELSE 0 END, p.display_name ASC
-		`)
+		`, protocol.PAProjectID)
 		if err != nil {
 			return fmt.Errorf("query projects: %w", err)
 		}
@@ -358,7 +361,7 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			return err
 		}
 
-		// Open Inbox Items
+		// Open Inbox Items (exclude hidden Hebi8 child branches; underlying approvals/receipts remain intact)
 		iRows, err := tx.QueryContext(ctx, `
 			SELECT i.inbox_id, i.project_id, i.task_id, i.category, i.ref_id, i.title, i.summary,
 			       i.priority, i.state, i.created_at, i.updated_at, i.resolved_at,
@@ -366,8 +369,9 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			FROM inbox_items i
 			LEFT JOIN tasks t ON t.task_id = i.task_id
 			WHERE i.state = 'open'
+			  AND NOT EXISTS (SELECT 1 FROM tasks pt WHERE pt.task_id = t.parent_task_id AND pt.project_id = ?)
 			ORDER BY i.priority ASC, i.updated_at DESC
-		`)
+		`, protocol.PAProjectID)
 		if err != nil {
 			return fmt.Errorf("query inbox_items: %w", err)
 		}
@@ -384,12 +388,13 @@ func (s *Store) Bootstrap(ctx context.Context, machineMeta map[string]protocol.M
 			return err
 		}
 
-		// Active Tasks across all projects (for Home overview)
+		// Active Tasks across all projects (for Home overview; exclude hidden Hebi8 child branches)
 		tRows, err := tx.QueryContext(ctx, taskSummarySelectSQL+`
 			WHERE t.archived_at IS NULL AND t.state NOT IN ('done', 'cancelled')
+			  AND NOT EXISTS (SELECT 1 FROM tasks pt WHERE pt.task_id = t.parent_task_id AND pt.project_id = ?)
 			ORDER BY t.updated_at DESC
 			LIMIT 100
-		`)
+		`, protocol.PAProjectID)
 		if err != nil {
 			return fmt.Errorf("query active tasks: %w", err)
 		}

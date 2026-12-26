@@ -141,6 +141,7 @@ type localDelegateBusSayInput struct {
 	End            bool            `json:"end,omitempty"`
 	To             string          `json:"to"`
 	Body           string          `json:"body"`
+	EditOf         string          `json:"edit_of,omitempty"`
 	ReplyTo        string          `json:"reply_to,omitempty"`
 	Priority       string          `json:"priority,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
@@ -155,6 +156,7 @@ type hubDelegateBusSayPayload struct {
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
 	Body            string          `json:"body"`
+	EditOf          string          `json:"edit_of,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
 	Priority        string          `json:"priority,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
@@ -556,8 +558,12 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-say JSON: %w", err)
 		}
 		trimmedTo := strings.TrimSpace(in.To)
+		trimmedEditOf := strings.TrimSpace(in.EditOf)
 		if in.End && trimmedTo != "user" {
 			return http.StatusBadRequest, nil, errors.New("end requires to=user")
+		}
+		if trimmedEditOf != "" && trimmedTo != "user" {
+			return http.StatusBadRequest, nil, errors.New("edit_of requires to=user")
 		}
 		trimmedBody := strings.TrimSpace(in.Body)
 		idemKey := strings.TrimSpace(in.IdempotencyKey)
@@ -565,9 +571,15 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			if idemKey == "" && trimmedBody != "" {
 				idemKey = "bussay:" + ulid.Make().String()
 			}
-			isBusSayToUser = trimmedBody != ""
-			busSayUserBody = trimmedBody
-			busSayUserIdem = idemKey
+			if trimmedEditOf == "" {
+				isBusSayToUser = trimmedBody != ""
+				busSayUserBody = trimmedBody
+				busSayUserIdem = idemKey
+			} else {
+				// Edits must be validated by Hub against the target event; never blindly enqueue
+				// into offline local outbox without Hub validation.
+				delegateIdempKey = idemKey
+			}
 		} else if trimmedTo != "" && trimmedBody != "" {
 			isSpoolable = true
 			spoolID = "spl_" + ulid.Make().String()
@@ -584,6 +596,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			CallerAttemptID: snap.AttemptID,
 			To:              in.To,
 			Body:            in.Body,
+			EditOf:          trimmedEditOf,
 			ReplyTo:         in.ReplyTo,
 			Priority:        in.Priority,
 			IdempotencyKey:  idemKey,

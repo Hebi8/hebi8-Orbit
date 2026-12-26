@@ -31,7 +31,6 @@ var (
 	ErrTaskArchived           = errors.New("task is archived")
 	ErrDeliveryCleanupPending = errors.New("delivery snapshot cleanup pending")
 	ErrMaxSubsessionDepth     = errors.New("maximum sub-session depth exceeded")
-	ErrPANoSubsessions        = errors.New("PA/Hebi8 sessions cannot spawn sub-sessions")
 	ErrCheckpointLocked       = errors.New("delivery review checkpoint is locked after a subsequent message")
 	ErrRepoIdentityConflict   = errors.New("repo identity conflict")
 	ErrRolloverPendingSwitch  = errors.New("task has staged rollover pending switch awaiting renew")

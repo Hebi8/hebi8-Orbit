@@ -59,16 +59,17 @@ func (s *Server) createChildTaskInternalWithGuard(
 	if parent.ArchivedAt != nil {
 		return resp, http.StatusConflict, "ERR_TASK_ARCHIVED", fmt.Errorf("parent task %s is archived", parentTaskID)
 	}
-	if parent.ProjectID == protocol.PAProjectID {
-		return resp, http.StatusConflict, "ERR_PA_NO_SUBSESSIONS", fmt.Errorf("PA/Hebi8 session %s cannot attach child sessions", parentTaskID)
-	}
 	if parent.ParentTaskID != "" {
 		return resp, http.StatusConflict, "ERR_MAX_SUBSESSION_DEPTH", fmt.Errorf("child session %s cannot spawn grandchild sessions (maximum depth is 1)", parentTaskID)
 	}
 
 	targetProjectID := strings.TrimSpace(req.ProjectID)
 	if targetProjectID == "" {
-		targetProjectID = parent.ProjectID
+		if parent.ProjectID == protocol.PAProjectID {
+			targetProjectID = protocol.ScratchProjectID
+		} else {
+			targetProjectID = parent.ProjectID
+		}
 	}
 
 	// Unconditionally reject routes resolving to ssh_deploy / ssh_outbound for child sessions,
@@ -416,7 +417,7 @@ func (s *Server) handleRunnerDelegateList(w http.ResponseWriter, r *http.Request
 		Scope:        "children",
 		Children:     children,
 	}
-	if req.IncludeTargets && callerTask.ProjectID != protocol.PAProjectID {
+	if req.IncludeTargets {
 		yamlMachines := s.effectiveYAMLMachines()
 		if boot, bErr := s.store.Bootstrap(r.Context(), yamlMachines); bErr == nil {
 			machines := s.enrichMachineViews(r.Context(), boot.Machines)

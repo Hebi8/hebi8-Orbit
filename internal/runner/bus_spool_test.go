@@ -173,6 +173,17 @@ func TestRunner_BusSpoolOfflineReplay4xxDropAndHubUnreachable503(t *testing.T) {
 		t.Fatalf("expected idempotent retry for bus-say(user), got %d %+v", st, respUser2)
 	}
 
+	// 1b. bus-say(to="user", edit_of=...) MUST NOT blindly enqueue to offline local outbox without Hub validation.
+	stEdit, respEdit := postSock("bus-say", `{"to":"user","edit_of":"evt_orig_1","body":"Edited while offline","idempotency_key":"k-edit-1"}`)
+	if stEdit != http.StatusServiceUnavailable || respEdit["queued_local_outbox"] == true {
+		t.Fatalf("expected 503 (never queued_local_outbox) for offline bus-say edit_of, got %d %+v", stEdit, respEdit)
+	}
+	// edit_of with non-user target must be rejected immediately with 400.
+	stEditBad, _ := postSock("bus-say", `{"to":"@parent","edit_of":"evt_orig_1","body":"Invalid edit"}`)
+	if stEditBad != http.StatusBadRequest {
+		t.Fatalf("expected 400 for edit_of with non-user target, got %d", stEditBad)
+	}
+
 	// Verify outbox persisted the acp.message_batch with source="bus_say".
 	ob, err := runner.OpenLocalOutbox(ctx, outboxPath)
 	if err != nil {

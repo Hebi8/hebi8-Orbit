@@ -101,7 +101,7 @@ func checkTaskTreeProtectedTx(ctx context.Context, tx *sql.Tx, taskID, projectID
 		idArgs := toAnySlice(allIDs)
 		var otherActivePA int
 		if err := tx.QueryRowContext(ctx,
-			fmt.Sprintf(`SELECT COUNT(*) FROM tasks WHERE project_id = ? AND archived_at IS NULL AND task_id NOT IN (%s)`, ph),
+			fmt.Sprintf(`SELECT COUNT(*) FROM tasks WHERE project_id = ? AND archived_at IS NULL AND (parent_task_id IS NULL OR parent_task_id = '') AND task_id NOT IN (%s)`, ph),
 			append([]any{protocol.PAProjectID}, idArgs...)...,
 		).Scan(&otherActivePA); err != nil {
 			return err
@@ -272,7 +272,7 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		if projectID == protocol.PAProjectID {
 			var otherActivePA int
 			if err := tx.QueryRowContext(ctx,
-				fmt.Sprintf(`SELECT COUNT(*) FROM tasks WHERE project_id = ? AND archived_at IS NULL AND task_id NOT IN (%s)`, ph),
+				fmt.Sprintf(`SELECT COUNT(*) FROM tasks WHERE project_id = ? AND archived_at IS NULL AND (parent_task_id IS NULL OR parent_task_id = '') AND task_id NOT IN (%s)`, ph),
 				append([]any{protocol.PAProjectID}, idArgs...)...,
 			).Scan(&otherActivePA); err != nil {
 				return err
@@ -590,7 +590,7 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 		if projectID == protocol.PAProjectID {
 			var otherPA int
 			if err := tx.QueryRowContext(ctx,
-				fmt.Sprintf(`SELECT COUNT(*) FROM tasks WHERE project_id = ? AND task_id NOT IN (%s)`, ph),
+				fmt.Sprintf(`SELECT COUNT(*) FROM tasks WHERE project_id = ? AND (parent_task_id IS NULL OR parent_task_id = '') AND task_id NOT IN (%s)`, ph),
 				append([]any{protocol.PAProjectID}, idArgs...)...,
 			).Scan(&otherPA); err != nil {
 				return err

@@ -666,9 +666,6 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 	if errors.Is(err, store.ErrTaskArchived) {
 		return resp, nil, http.StatusConflict, "ERR_TASK_ARCHIVED", err
 	}
-	if errors.Is(err, store.ErrPANoSubsessions) {
-		return resp, nil, http.StatusConflict, "ERR_PA_NO_SUBSESSIONS", err
-	}
 	if errors.Is(err, store.ErrMaxSubsessionDepth) {
 		return resp, nil, http.StatusConflict, "ERR_MAX_SUBSESSION_DEPTH", err
 	}
@@ -1103,9 +1100,6 @@ func (s *Server) followupTaskInternalWithFastReturn(
 	// seeded from task.LatestDeliveryID so the active session remains undisturbed.
 	// S2: Inherit parent task's effective DesiredConfig, RequiredResources, location, isolation, and refs.
 	if mode == protocol.FollowupModeForkNewSession && task.ActiveAttemptID != "" {
-		if task.ProjectID == protocol.PAProjectID {
-			return resp, nil, http.StatusConflict, "ERR_PA_NO_SUBSESSIONS", fmt.Errorf("PA/Hebi8 session %s cannot spawn sub-sessions", task.TaskID)
-		}
 		if task.ParentTaskID != "" {
 			return resp, nil, http.StatusConflict, "ERR_MAX_SUBSESSION_DEPTH", fmt.Errorf("child session %s cannot fork grandchild sessions (maximum depth is 1)", task.TaskID)
 		}
@@ -1175,8 +1169,12 @@ func (s *Server) followupTaskInternalWithFastReturn(
 			actorKind, actorID, protocol.TriggerFollowup, forkTriggerPayload,
 			runnerGuard != nil, childNotif != nil, reviewGateClear != nil, false,
 		)
+		forkTargetProjectID := task.ProjectID
+		if forkTargetProjectID == protocol.PAProjectID {
+			forkTargetProjectID = protocol.ScratchProjectID
+		}
 		forkRes, err := s.store.CreateTask(ctx, store.CreateTaskParams{
-			ProjectID:          task.ProjectID,
+			ProjectID:          forkTargetProjectID,
 			ParentTaskID:       task.TaskID,
 			Title:              task.Title + " (分支)",
 			Goal:               req.Message,
@@ -1203,9 +1201,6 @@ func (s *Server) followupTaskInternalWithFastReturn(
 			InputProvenance:    forkProv,
 			PAIdempotency:      paIdemp,
 		})
-		if errors.Is(err, store.ErrPANoSubsessions) {
-			return resp, nil, http.StatusConflict, "ERR_PA_NO_SUBSESSIONS", err
-		}
 		if errors.Is(err, store.ErrMaxSubsessionDepth) {
 			return resp, nil, http.StatusConflict, "ERR_MAX_SUBSESSION_DEPTH", err
 		}
@@ -1226,7 +1221,7 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		if forkRes.Attempt != nil {
 			dec, decErr := s.decorateAttemptPromptWithMeta(ctx, *forkRes.Attempt, req.Message, refMetas)
 			if decErr != nil {
-				dec.prompt = s.decorateAttemptPrompt(ctx, task.ProjectID, req.Message, refMetas, task.ProjectID == protocol.PAProjectID)
+				dec.prompt = s.decorateAttemptPrompt(ctx, forkTargetProjectID, req.Message, refMetas, false)
 			}
 			meta := attemptDispatchMeta{
 				promptOverride:      dec.prompt,

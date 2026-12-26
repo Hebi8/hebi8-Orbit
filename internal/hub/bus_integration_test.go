@@ -243,7 +243,7 @@ func TestBusIntegration_MidTurnUserReplyCrossSessionPiggybackAndHookCheck(t *tes
 		t.Fatalf("expected unread_direct cleared after bus_read, got: %s", string(raw))
 	}
 
-	// 6. Verify Hebi8/PA session can use bus_say while still strictly blocked from orbit_spawn_child!
+	// 6. Verify Hebi8/PA session can use bus_say AND spawn hidden background children (depth 1).
 	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
@@ -272,10 +272,25 @@ func TestBusIntegration_MidTurnUserReplyCrossSessionPiggybackAndHookCheck(t *tes
 	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
 		"parentTaskId":    hebiMain.Task.TaskID,
 		"parentAttemptId": dfPA.AttemptID,
-		"goal":            "Should be forbidden on PA",
+		"projectId":       "demo-app",
+		"goal":            "Hidden background legwork for PA",
 	})
-	if code != http.StatusConflict {
-		t.Fatalf("expected PA/Hebi8 spawn to remain strictly 409 ERR_PA_NO_SUBSESSIONS, got %d: %s", code, string(raw))
+	if code != http.StatusCreated {
+		t.Fatalf("expected PA/Hebi8 hidden child spawn to succeed, got %d: %s", code, string(raw))
+	}
+	var paSpawned protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &paSpawned)
+	if paSpawned.Task.ParentTaskID != hebiMain.Task.TaskID || paSpawned.Task.ProjectID != "demo-app" {
+		t.Fatalf("unexpected PA child task: %+v", paSpawned.Task)
+	}
+	// Verify orbit_list_children(include_targets=true) returns targets for PA parent.
+	code, raw = env.doRunnerDelegate(t, "list", map[string]any{
+		"parentTaskId":    hebiMain.Task.TaskID,
+		"parentAttemptId": dfPA.AttemptID,
+		"includeTargets":  true,
+	})
+	if code != http.StatusOK || !strings.Contains(string(raw), `"demo-app"`) {
+		t.Fatalf("expected PA delegate list(includeTargets=true) to return demo-app, got %d: %s", code, string(raw))
 	}
 }
 
@@ -1677,4 +1692,354 @@ func TestBusIntegration_HookEvictsOver100WithdrawnMirrorsAndSurfacesRealMessage(
 	}
 
 	env.finishAttempt(t, df1, protocol.AttemptSucceeded)
+}
+
+func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
+	t.Parallel()
+	env := setupLightMultiProjectHub(t)
+	ctx := context.Background()
+
+	// 1. Create a normal task in demo-app (so demo-app starts with active_count=1) and ensure Hebi8 main task.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Demo Root",
+		Goal:  "Baseline demo task",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create demo task = %d: %s", code, string(raw))
+	}
+	var demoTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &demoTask)
+	dfDemo := env.waitDispatchForTask(t, demoTask.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var hebiMain struct {
+		Task protocol.TaskSummary `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &hebiMain)
+	hebiID := hebiMain.Task.TaskID
+
+	// 2. Human followup on Hebi8 injects <inbound_message id="inp_..." /> ONLY into dispatched Prompt,
+	//    never mutating persisted attempt.PromptText.
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+hebiID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Check demo-app status for me",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("hebi8 followup = %d: %s", code, string(raw))
+	}
+	dfPA1 := env.waitDispatchForTask(t, hebiID, 5*time.Second)
+
+	const marker = `<inbound_message id="`
+	mIdx := strings.Index(dfPA1.Prompt, marker)
+	if mIdx < 0 {
+		t.Fatalf("expected <inbound_message id=...> in Hebi8 dispatched prompt, got:\n%s", dfPA1.Prompt)
+	}
+	rest := dfPA1.Prompt[mIdx+len(marker):]
+	endQuote := strings.IndexByte(rest, '"')
+	if endQuote <= 0 {
+		t.Fatalf("malformed inbound_message header in prompt:\n%s", dfPA1.Prompt)
+	}
+	inboundID := rest[:endQuote]
+	if !strings.HasPrefix(inboundID, "inp_") {
+		t.Fatalf("expected inp_* inbound message ID, got %q", inboundID)
+	}
+	tlPA0, err := env.st.GetTaskTimeline(ctx, hebiID, 0, false)
+	if err != nil || len(tlPA0.Attempts) == 0 {
+		t.Fatalf("GetTaskTimeline(hebi8): %v", err)
+	}
+	if strings.Contains(tlPA0.Attempts[len(tlPA0.Attempts)-1].PromptText, "<inbound_message") {
+		t.Fatalf("attempt.PromptText must stay clean for UI bubbles, got %q", tlPA0.Attempts[len(tlPA0.Attempts)-1].PromptText)
+	}
+
+	// 3. Single-emoji reaction referencing inboundID records user_reaction; ordinary text reply records bus_say.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              "user",
+		"reply_to":        inboundID,
+		"body":            "👀",
+		"idempotency_key": "hebi-react-1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("single-emoji reaction on inbound_message = %d: %s", code, string(raw))
+	}
+	var reactOut map[string]any
+	_ = json.Unmarshal(raw, &reactOut)
+	if reactOut["delivered"] != "user_reaction" || reactOut["target_id"] != inboundID {
+		t.Fatalf("expected user_reaction anchored on %s, got %+v", inboundID, reactOut)
+	}
+
+	// 4. Send initial bus_say bubble, then edit in-place, then chain-edit by revision_event_id with end=true.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              "user",
+		"reply_to":        inboundID,
+		"body":            "Checking demo-app...",
+		"idempotency_key": "hebi-say-orig",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("initial bus-say = %d: %s", code, string(raw))
+	}
+	var sayOrig map[string]any
+	_ = json.Unmarshal(raw, &sayOrig)
+	origEventID, _ := sayOrig["event_id"].(string)
+	if origEventID == "" {
+		t.Fatalf("missing orig event_id: %+v", sayOrig)
+	}
+
+	// Pairing edit_of with single-emoji reverse reaction correlation must return 400 ERR_INVALID_INPUT.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              "user",
+		"edit_of":         origEventID,
+		"reply_to":        inboundID,
+		"body":            "👀",
+	})
+	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") {
+		t.Fatalf("expected 400 ERR_INVALID_INPUT when pairing edit_of with single-emoji reaction, got %d: %s", code, string(raw))
+	}
+
+	// Non-user target with edit_of -> 400 ERR_INVALID_INPUT.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              demoTask.Task.TaskID,
+		"edit_of":         origEventID,
+		"body":            "invalid target",
+	})
+	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") {
+		t.Fatalf("expected 400 ERR_INVALID_INPUT for non-user edit_of, got %d: %s", code, string(raw))
+	}
+
+	// Cross-task edit_of from demoTask -> 400 ERR_INVALID_INPUT.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    demoTask.Task.TaskID,
+		"callerAttemptId": dfDemo.AttemptID,
+		"to":              "user",
+		"edit_of":         origEventID,
+		"body":            "cross-task attempt",
+	})
+	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") {
+		t.Fatalf("expected 400 ERR_INVALID_INPUT for cross-task edit_of, got %d: %s", code, string(raw))
+	}
+
+	// Missing event -> 404 ERR_NOT_FOUND.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              "user",
+		"edit_of":         "evt_does_not_exist",
+		"body":            "missing target",
+	})
+	if code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing edit_of target, got %d: %s", code, string(raw))
+	}
+
+	// In-turn edit #1 targeting origEventID.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              "user",
+		"edit_of":         origEventID,
+		"body":            "Spawning background check for demo-app...",
+		"idempotency_key": "hebi-edit-1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("first edit_of = %d: %s", code, string(raw))
+	}
+	var edit1 map[string]any
+	_ = json.Unmarshal(raw, &edit1)
+	rev1ID, _ := edit1["revision_event_id"].(string)
+	if edit1["delivered"] != "user" || edit1["event_id"] != origEventID || edit1["edit_of"] != origEventID || rev1ID == "" || rev1ID == origEventID || edit1["attempt_id"] != dfPA1.AttemptID {
+		t.Fatalf("unexpected edit1 response: %+v", edit1)
+	}
+
+	// Chained edit #2 targeting rev1ID with end=true normalizes anchor back to origEventID.
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA1.AttemptID,
+		"to":              "user",
+		"edit_of":         rev1ID,
+		"end":             true,
+		"body":            "Dispatched a hidden helper on demo-app; I'll ping you once it reports back.",
+		"idempotency_key": "hebi-edit-2",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("chained edit_of = %d: %s", code, string(raw))
+	}
+	var edit2 map[string]any
+	_ = json.Unmarshal(raw, &edit2)
+	if edit2["event_id"] != origEventID || edit2["edit_of"] != origEventID {
+		t.Fatalf("chained edit must normalize event_id/edit_of to %s, got %+v", origEventID, edit2)
+	}
+
+	// 5. Spawn hidden background child targeting demo-app, verify demo-app project active_count stays 1 (not 2!).
+	code, raw = env.doRunnerDelegate(t, "spawn", map[string]any{
+		"parentTaskId":    hebiID,
+		"parentAttemptId": dfPA1.AttemptID,
+		"projectId":       "demo-app",
+		"title":           "Check demo-app logs",
+		"role":            "researcher",
+		"goal":            "Inspect demo-app status silently",
+		"notifyParent":    true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("spawn hidden PA child = %d: %s", code, string(raw))
+	}
+	var paChild protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &paChild)
+	dfChild := env.waitDispatchForTask(t, paChild.Task.TaskID, 5*time.Second)
+
+	boot, err := env.st.Bootstrap(ctx, nil)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	for _, p := range boot.Projects {
+		if p.ProjectID == "demo-app" && p.ActiveTaskCount != 1 {
+			t.Fatalf("expected demo-app active_count=1 (excluding hidden Hebi8 child), got %d", p.ActiveTaskCount)
+		}
+	}
+
+	// Finish Hebi8 Attempt #1 with trailing Done. -> replyEventId must remain origEventID with final edited text!
+	finishChildWithSummary(t, env, dfPA1, "Done.", protocol.AttemptSucceeded)
+	tlPA1, err := env.st.GetTaskTimeline(ctx, hebiID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline after PA1: %v", err)
+	}
+	if tlPA1.ReplyEventIDs[dfPA1.AttemptID] != origEventID {
+		t.Fatalf("expected replyEventId=%s, got %+v", origEventID, tlPA1.ReplyEventIDs)
+	}
+	if ok, err := env.st.ValidateTaskReactionTarget(ctx, hebiID, origEventID); !ok || err != nil {
+		t.Fatalf("expected origEventID valid reaction target, got ok=%v err=%v", ok, err)
+	}
+	tr1, err := env.st.GetTaskTranscript(ctx, hebiID, 5)
+	if err != nil || len(tr1.Turns) == 0 || tr1.Turns[len(tr1.Turns)-1].Reply != "Dispatched a hidden helper on demo-app; I'll ping you once it reports back." {
+		t.Fatalf("unexpected PA1 transcript reply: %+v err=%v", tr1.Turns, err)
+	}
+
+	// 6. Hidden child completes -> child_result wakes Hebi8; in Attempt #2, cross-attempt edit of origEventID
+	//    persists on dfPA1.AttemptID with editedByAttemptId=dfPA2.AttemptID, wakes a client WS watching ONLY
+	//    dfPA2.AttemptID (NOT dfPA1.AttemptID!), replays cleanly for reconnecting clients, and updates Attempt #1's reply in place!
+	finishChildWithSummary(t, env, dfChild, "demo-app is healthy with zero errors.", protocol.AttemptSucceeded)
+	dfPA2 := env.waitDispatchForTask(t, hebiID, 8*time.Second)
+	if strings.Contains(dfPA2.Prompt, "<inbound_message") {
+		t.Fatalf("child_result wakeup on Hebi8 must not inject <inbound_message>, got:\n%s", dfPA2.Prompt)
+	}
+	seqBeforeCrossEdit, err := env.st.MaxEventSeq(ctx)
+	if err != nil {
+		t.Fatalf("MaxEventSeq: %v", err)
+	}
+	liveWS := dialClientWSAtSeq(t, ctx, env.ts.URL, seqBeforeCrossEdit)
+	defer liveWS.CloseNow()
+	sendClientWSControl(t, ctx, liveWS, protocol.WSClientMessage{
+		Type:       protocol.WSClientWatchAttempts,
+		AttemptIDs: []string{dfPA2.AttemptID},
+	})
+	readUntilWatchAck(t, ctx, liveWS, []string{dfPA2.AttemptID})
+
+	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
+		"callerTaskId":    hebiID,
+		"callerAttemptId": dfPA2.AttemptID,
+		"to":              "user",
+		"edit_of":         origEventID,
+		"end":             true,
+		"body":            "Update: demo-app is healthy with zero errors.",
+		"idempotency_key": "hebi-cross-att-edit",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("cross-attempt edit_of = %d: %s", code, string(raw))
+	}
+	var editCross map[string]any
+	_ = json.Unmarshal(raw, &editCross)
+	crossRevID, _ := editCross["revision_event_id"].(string)
+	if editCross["event_id"] != origEventID || editCross["attempt_id"] != dfPA1.AttemptID || crossRevID == "" {
+		t.Fatalf("cross-attempt edit must stay anchored on attempt1 (%s) and origEventID (%s), got %+v", dfPA1.AttemptID, origEventID, editCross)
+	}
+
+	// Verify live WS (watching ONLY dfPA2) receives the cross-attempt editOf event for dfPA1.
+	gotLiveCrossEdit := false
+	liveDeadline := time.Now().Add(5 * time.Second)
+	for !gotLiveCrossEdit && time.Now().Before(liveDeadline) {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, data, rErr := liveWS.Read(rctx)
+		cancel()
+		if rErr != nil {
+			t.Fatalf("reading live WS for cross-attempt editOf failed: %v", rErr)
+		}
+		var msg protocol.WSServerMessage
+		if json.Unmarshal(data, &msg) == nil && msg.Type == protocol.WSMessageEvent && msg.Event != nil && msg.Event.EventID == crossRevID {
+			if msg.Event.AttemptID != dfPA1.AttemptID || msg.Event.Payload["editOf"] != origEventID || msg.Event.Payload["editedByAttemptId"] != dfPA2.AttemptID {
+				t.Fatalf("unexpected live cross-attempt edit event: %+v", msg.Event)
+			}
+			gotLiveCrossEdit = true
+		}
+	}
+	if !gotLiveCrossEdit {
+		t.Fatalf("live WS watching only %s did not receive cross-attempt editOf event %s", dfPA2.AttemptID, crossRevID)
+	}
+
+	// Verify WS replay (with zero watched attempts) also delivers the cross-attempt editOf event.
+	replayURL := fmt.Sprintf("ws%s/ws/client?sinceSeq=%d", strings.TrimPrefix(env.ts.URL, "http"), seqBeforeCrossEdit)
+	replayWS, _, err := websocket.Dial(ctx, replayURL, nil)
+	if err != nil {
+		t.Fatalf("dial replay WS: %v", err)
+	}
+	defer replayWS.CloseNow()
+	gotReplayCrossEdit := false
+	for {
+		rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_, data, rErr := replayWS.Read(rctx)
+		cancel()
+		if rErr != nil {
+			t.Fatalf("read replay WS: %v", rErr)
+		}
+		var msg protocol.WSServerMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type == protocol.WSMessageReplay {
+			for _, ev := range msg.Events {
+				if ev.EventID == crossRevID && ev.AttemptID == dfPA1.AttemptID && ev.Payload["editOf"] == origEventID {
+					gotReplayCrossEdit = true
+				}
+			}
+		}
+		if msg.Type == protocol.WSMessageReplayEnd {
+			break
+		}
+	}
+	if !gotReplayCrossEdit {
+		t.Fatalf("WS replay from seq %d missed cross-attempt editOf event %s", seqBeforeCrossEdit, crossRevID)
+	}
+
+	rawAtt1 := fetchAttemptRawEvents(t, env, dfPA1.AttemptID)
+	foundCrossEdit := false
+	for _, ev := range rawAtt1 {
+		if ev.Payload["editOf"] == origEventID && ev.Payload["editedByAttemptId"] == dfPA2.AttemptID {
+			foundCrossEdit = true
+		}
+	}
+	if !foundCrossEdit {
+		t.Fatalf("expected cross-attempt edit event on attempt1 with editedByAttemptId=%s, got %+v", dfPA2.AttemptID, rawAtt1)
+	}
+	trAfterCross, err := env.st.GetTaskTranscript(ctx, hebiID, 5)
+	if err != nil {
+		t.Fatalf("GetTaskTranscript after cross-attempt edit: %v", err)
+	}
+	matchedUpdatedTurn := false
+	for _, turn := range trAfterCross.Turns {
+		if turn.AttemptID == dfPA1.AttemptID && turn.Reply == "Update: demo-app is healthy with zero errors." {
+			matchedUpdatedTurn = true
+		}
+	}
+	if !matchedUpdatedTurn {
+		t.Fatalf("expected Attempt #1 transcript reply updated in place, got %+v", trAfterCross.Turns)
+	}
+
+	env.finishAttempt(t, dfPA2, protocol.AttemptSucceeded)
+	env.finishAttempt(t, dfDemo, protocol.AttemptSucceeded)
 }

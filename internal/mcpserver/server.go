@@ -208,11 +208,16 @@ var profileAllowedTools = map[string]map[string]bool{
 		"bus_read":            true,
 	},
 	ProfilePA: {
-		"bus_say":       true,
-		"bus_read":      true,
-		"bus_news":      true,
-		"bus_subscribe": true,
-		"bus_schedule":  true,
+		"orbit_spawn_child":   true,
+		"orbit_list_children": true,
+		"orbit_send_child":    true,
+		"orbit_read_child":    true,
+		"orbit_cancel_child":  true,
+		"bus_say":             true,
+		"bus_read":            true,
+		"bus_news":            true,
+		"bus_subscribe":       true,
+		"bus_schedule":        true,
 	},
 }
 
@@ -260,7 +265,7 @@ func allToolDefinitions() []mcpToolDef {
 	return []mcpToolDef{
 		{
 			Name:        "orbit_spawn_child",
-			Description: "Spawn an observable Orbit child session (max depth = 1; children and PA/Hebi8 cannot spawn). Results auto-deliver to parent.",
+			Description: "Spawn an observable Orbit child session (max depth = 1; child sessions cannot spawn grandchildren). Results auto-deliver to parent.",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
@@ -398,6 +403,7 @@ func allToolDefinitions() []mcpToolDef {
 					"to":              map[string]any{"type": "string", "description": "Target: user, @parent, @root, taskId, or fanout selector"},
 					"end":             map[string]any{"type": "boolean", "description": "Mark to=user bubble as final answer (omit for progress)"},
 					"body":            map[string]any{"type": "string", "description": "Message body"},
+					"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say bubble in this session to edit in place"},
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
 					"idempotency_key": map[string]any{"type": "string", "description": "Deduplication key"},
@@ -833,6 +839,12 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 				return "end requires to=user", true
 			}
 			payload["end"] = true
+		}
+		if v := strArg(args, "edit_of", "editOf"); v != "" {
+			if to != "user" {
+				return "edit_of requires to=user", true
+			}
+			payload["edit_of"] = v
 		}
 		if v := strArg(args, "reply_to", "replyTo"); v != "" {
 			payload["reply_to"] = v

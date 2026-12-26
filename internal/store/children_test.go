@@ -141,18 +141,118 @@ func TestSubsession_DepthAndActiveChildLimits(t *testing.T) {
 		t.Fatalf("expected ErrMaxSubsessionDepth for depth 2, got: %v", err)
 	}
 
-	// PA/Hebi8 parent must be rejected with ErrPANoSubsessions
+	// PA/Hebi8 parent can spawn hidden background children (depth 1), while grandchildren stay blocked (depth 2)
+	// and project active/blocked counters + BuildPABrief stay uninflated by _pa children.
 	hebi8Task, _, err := st.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
 	if err != nil {
 		t.Fatal(err)
 	}
+	paChild, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "demo-app",
+		ParentTaskID:  hebi8Task.TaskID,
+		DelegatedRole: "researcher",
+		Title:         "PA Background Legwork",
+		Goal:          "Check logs silently",
+		MachineID:     "hub-node",
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatalf("expected _pa parent child creation to succeed, got: %v", err)
+	}
+	if paChild.Task.ParentTaskID != hebi8Task.TaskID || paChild.Task.RootTaskID != hebi8Task.TaskID {
+		t.Fatalf("unexpected PA child lineage: %+v", paChild.Task)
+	}
 	if _, err := st.CreateTask(ctx, store.CreateTaskParams{
-		ProjectID:    protocol.ScratchProjectID,
-		ParentTaskID: hebi8Task.TaskID,
-		Title:        "PA Child Blocked",
-		Goal:         "Should fail",
-	}); !errors.Is(err, store.ErrPANoSubsessions) {
-		t.Fatalf("expected ErrPANoSubsessions for _pa parent, got: %v", err)
+		ProjectID:    "demo-app",
+		ParentTaskID: paChild.Task.TaskID,
+		Title:        "PA Grandchild Blocked",
+		Goal:         "Should fail max depth",
+	}); !errors.Is(err, store.ErrMaxSubsessionDepth) {
+		t.Fatalf("expected ErrMaxSubsessionDepth for grandchild under _pa child, got: %v", err)
+	}
+	bootAfterPA, err := st.Bootstrap(ctx, nil)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	foundDemo := false
+	for _, p := range bootAfterPA.Projects {
+		if p.ProjectID == "demo-app" {
+			foundDemo = true
+			// rootRes and child1Res were created without CreateAttempt -> state='queued' -> 2 tasks on demo-app,
+			// while paChild must NOT inflate demo-app's active_count to 3!
+			if p.ActiveTaskCount != 2 {
+				t.Fatalf("expected demo-app active_count=2 (excluding hidden PA child), got %d", p.ActiveTaskCount)
+			}
+		}
+	}
+	if !foundDemo {
+		t.Fatal("expected demo-app in Bootstrap.Projects")
+	}
+	for _, at := range bootAfterPA.ActiveTasks {
+		if at.TaskID == paChild.Task.TaskID {
+			t.Fatalf("hidden PA child %s must not appear in Bootstrap.ActiveTasks", paChild.Task.TaskID)
+		}
+	}
+	brief, err := st.BuildPABrief(ctx, 24, "demo-app", nil)
+	if err != nil {
+		t.Fatalf("BuildPABrief: %v", err)
+	}
+	if brief.TotalActiveTaskCount != 2 {
+		t.Fatalf("expected BuildPABrief(demo-app) TotalActiveTaskCount=2 (excluding hidden PA child), got %d", brief.TotalActiveTaskCount)
+	}
+	for _, at := range brief.ActiveTasks {
+		if at.TaskID == paChild.Task.TaskID {
+			t.Fatalf("hidden PA child %s must not appear in BuildPABrief.ActiveTasks", paChild.Task.TaskID)
+		}
+	}
+
+	// Failing a hidden PA child creates an underlying task_blocked inbox row, which MUST remain hidden
+	// from Bootstrap.OpenInboxItems, BuildPABrief.OpenInboxItems, and demo-app's BlockedTaskCount.
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "run_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  paChild.Attempt.AttemptID,
+		LeaseToken: paChild.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{{
+			OutboxSeq: 1,
+			EventID:   "evt_pa_child_fail",
+			FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{
+				"state":       string(protocol.AttemptFailed),
+				"errorCode":   "ERR_TEST",
+				"errorDetail": "hidden child failed",
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("IngestOutboxBatch(paChild failed): %v", err)
+	}
+	var rawInboxCount int
+	if err := st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_items WHERE task_id = ? AND state = 'open'`, paChild.Task.TaskID).Scan(&rawInboxCount); err != nil || rawInboxCount == 0 {
+		t.Fatalf("expected underlying inbox_items row to remain persisted for hidden PA child, got count=%d err=%v", rawInboxCount, err)
+	}
+	bootAfterFail, err := st.Bootstrap(ctx, nil)
+	if err != nil {
+		t.Fatalf("Bootstrap after PA child failure: %v", err)
+	}
+	for _, p := range bootAfterFail.Projects {
+		if p.ProjectID == "demo-app" && p.BlockedTaskCount != 0 {
+			t.Fatalf("expected demo-app blocked_count=0 (excluding failed hidden PA child), got %d", p.BlockedTaskCount)
+		}
+	}
+	for _, item := range bootAfterFail.OpenInboxItems {
+		if item.TaskID == paChild.Task.TaskID {
+			t.Fatalf("failed hidden PA child %s must not leak into Bootstrap.OpenInboxItems: %+v", paChild.Task.TaskID, item)
+		}
+	}
+	briefAfterFail, err := st.BuildPABrief(ctx, 24, "demo-app", nil)
+	if err != nil {
+		t.Fatalf("BuildPABrief after PA child failure: %v", err)
+	}
+	if briefAfterFail.OpenInboxCount != 0 || briefAfterFail.TotalBlockedTaskCount != 0 {
+		t.Fatalf("expected BuildPABrief(demo-app) OpenInboxCount=0 and TotalBlockedTaskCount=0, got %+v", briefAfterFail)
+	}
+	for _, item := range briefAfterFail.OpenInboxItems {
+		if item.TaskID == paChild.Task.TaskID {
+			t.Fatalf("failed hidden PA child %s must not leak into BuildPABrief.OpenInboxItems: %+v", paChild.Task.TaskID, item)
+		}
 	}
 
 	// Sibling child under same root succeeds; verify IsDescendantTask & IsSiblingTask

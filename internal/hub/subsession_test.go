@@ -195,7 +195,8 @@ func TestSubsession_HubAPIAndRunnerDelegateScopeGuards(t *testing.T) {
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 
-	// 1. Ensure Hebi8 main task and verify _pa CANNOT attach child sessions (409 ERR_PA_NO_SUBSESSIONS)
+	// 1. Ensure Hebi8 main task and verify _pa CAN attach hidden background child sessions
+	// (defaulting omitted project_id to _scratch), while grandchildren stay rejected at depth 2.
 	hebi8Task, _, err := st.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
 	if err != nil {
 		t.Fatal(err)
@@ -206,13 +207,20 @@ func TestSubsession_HubAPIAndRunnerDelegateScopeGuards(t *testing.T) {
 		Role:  "researcher",
 		Goal:  "Check architecture options",
 	}, nil)
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 rejecting child under _pa, got %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating hidden child under _pa, got %d: %s", resp.StatusCode, string(body))
 	}
-	var paErr protocol.APIError
-	_ = json.Unmarshal(body, &paErr)
-	if paErr.Code != "ERR_PA_NO_SUBSESSIONS" {
-		t.Fatalf("expected ERR_PA_NO_SUBSESSIONS, got %+v", paErr)
+	var paChildCreated protocol.CreateTaskResponse
+	_ = json.Unmarshal(body, &paChildCreated)
+	if paChildCreated.Task.ParentTaskID != hebi8Task.TaskID || paChildCreated.Task.ProjectID != protocol.ScratchProjectID {
+		t.Fatalf("unexpected _pa child summary (want parent=%s project=%s): %+v", hebi8Task.TaskID, protocol.ScratchProjectID, paChildCreated.Task)
+	}
+	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+paChildCreated.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title: "Hebi8 Grandchild",
+		Goal:  "Must fail max depth",
+	}, nil)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "ERR_MAX_SUBSESSION_DEPTH") {
+		t.Fatalf("expected 409 ERR_MAX_SUBSESSION_DEPTH for grandchild under _pa child, got %d: %s", resp.StatusCode, string(body))
 	}
 
 	// Create a normal top-level root task to spawn children under
@@ -1460,7 +1468,8 @@ func TestSubsession_SingleLayerPANoSubsessionsAndSiblingCollaboration(t *testing
 		"Authorization":      "Bearer " + runnerToken,
 	}
 
-	// 1. PA/Hebi8 cannot spawn children via client API, runner delegate API, or fork_new_session
+	// 1. PA/Hebi8 can spawn hidden background children via runner delegate API and fork_new_session,
+	// while ssh_deploy and grandchildren remain strictly forbidden.
 	hebi8Task, _, err := st.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
 	if err != nil {
 		t.Fatal(err)
@@ -1479,17 +1488,26 @@ func TestSubsession_SingleLayerPANoSubsessionsAndSiblingCollaboration(t *testing
 	resp, body := doJSONReq(t, http.MethodPost, ts.URL+"/api/runner/delegate/spawn", map[string]any{
 		"parentTaskId":    hebi8Task.TaskID,
 		"parentAttemptId": hebi8Att.AttemptID,
-		"goal":            "blocked pa child",
+		"goal":            "background pa child",
 	}, runnerHeaders)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "ERR_PA_NO_SUBSESSIONS") {
-		t.Fatalf("expected 409 ERR_PA_NO_SUBSESSIONS on runner delegate spawn from _pa, got %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on runner delegate spawn from _pa, got %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/runner/delegate/spawn", map[string]any{
+		"parentTaskId":    hebi8Task.TaskID,
+		"parentAttemptId": hebi8Att.AttemptID,
+		"goal":            "blocked deploy child",
+		"adapter":         protocol.AdapterSSHDeploy,
+	}, runnerHeaders)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "ERR_DEPLOY_FORBIDDEN") {
+		t.Fatalf("expected 403 ERR_DEPLOY_FORBIDDEN on ssh_deploy child from _pa, got %d: %s", resp.StatusCode, string(body))
 	}
 	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+hebi8Task.TaskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "fork from hebi8",
 		Mode:    protocol.FollowupModeForkNewSession,
 	}, nil)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "ERR_PA_NO_SUBSESSIONS") {
-		t.Fatalf("expected 409 ERR_PA_NO_SUBSESSIONS on fork_new_session from _pa, got %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on fork_new_session from _pa, got %d: %s", resp.StatusCode, string(body))
 	}
 
 	// 2. Setup two parents (rootA with childA1 & childA2, rootB with childB1)

@@ -307,7 +307,7 @@ func (s *Server) checkDelegateBusPathAllowed(ctx context.Context, callerTask, ta
 	if callerTask.TaskID == targetTask.TaskID {
 		return true, nil
 	}
-	if callerTask.ProjectID == protocol.PAProjectID {
+	if callerTask.ProjectID == protocol.PAProjectID && strings.TrimSpace(callerTask.ParentTaskID) == "" {
 		return true, nil
 	}
 	if callerTask.ParentTaskID != "" && callerTask.ParentTaskID == targetTask.TaskID {
@@ -637,6 +637,7 @@ type runnerDelegateBusSayRequest struct {
 	CallerAttemptID string          `json:"callerAttemptId"`
 	To              string          `json:"to"`
 	Body            string          `json:"body"`
+	EditOf          string          `json:"edit_of,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
 	Priority        string          `json:"priority,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
@@ -661,6 +662,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	}
 	req.To = strings.TrimSpace(req.To)
 	req.Body = strings.TrimSpace(req.Body)
+	req.EditOf = strings.TrimSpace(req.EditOf)
 	if req.To == "" || req.Body == "" {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to and body are required")
 		return
@@ -670,10 +672,71 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "end requires to=user")
 		return
 	}
-	// Case 1: Live mid-turn message to user -> either correlate a reverse single-emoji reaction reply
-	// when reply_to references a human reaction feedback msg_id, or append EventACPMessageBatch (busReply).
+	if req.EditOf != "" && req.To != "user" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "edit_of requires to=user")
+		return
+	}
+	// Case 1: Live mid-turn message to user -> either edit an earlier to="user" bus_say bubble in place,
+	// correlate a reverse single-emoji reaction reply, or append EventACPMessageBatch (busReply).
 	if req.To == "user" {
 		replyTo := strings.TrimSpace(req.ReplyTo)
+		if req.EditOf != "" {
+			if replyTo != "" && !req.End {
+				if _, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
+					origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
+					if upErr != nil {
+						writeBusUpstreamError(w, upErr)
+						return
+					}
+					if matched && origTargetID != "" {
+						writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "edit_of cannot be paired with single-emoji reverse reaction correlation")
+						return
+					}
+				}
+			}
+			ev, origEventID, targetAttemptID, notifyEv, err := s.store.RecordBusSayToUserEditAndNotify(
+				r.Context(),
+				req.CallerTaskID,
+				req.CallerAttemptID,
+				"agent:"+runnerMachineID,
+				req.EditOf,
+				req.Body,
+				replyTo,
+				req.IdempotencyKey,
+				req.End,
+			)
+			if errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
+				return
+			}
+			if errors.Is(err, store.ErrTaskArchived) {
+				writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", err.Error())
+				return
+			}
+			if errors.Is(err, store.ErrInvalidInput) {
+				writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+				return
+			}
+			if err != nil {
+				writeAPIError(w, http.StatusInternalServerError, "ERR_BUS_SAY_USER_EDIT", err.Error())
+				return
+			}
+			if notifyEv != nil {
+				s.broker.Broadcast(ev, *notifyEv)
+			} else {
+				s.broker.Broadcast(ev)
+			}
+			s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, map[string]any{
+				"delivered":         "user",
+				"event_id":          origEventID,
+				"edit_of":           origEventID,
+				"revision_event_id": ev.EventID,
+				"seq":               ev.Seq,
+				"task_id":           req.CallerTaskID,
+				"attempt_id":        targetAttemptID,
+			})
+			return
+		}
 		if replyTo != "" && !req.End {
 			if emoji, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
 				origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
@@ -781,7 +844,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 
 	// Case 2: Hierarchical fanout selectors (@all, @alls, @proj:*, @tag:*).
 	if isFanoutBusSelector(req.To) {
-		isHebi8 := callerTask.ProjectID == protocol.PAProjectID
+		isHebi8 := callerTask.ProjectID == protocol.PAProjectID && strings.TrimSpace(callerTask.ParentTaskID) == ""
 		if !isHebi8 {
 			// Ordinary project/child sessions cannot broadcast globally (@all, @alls, @tag:*) or cross-project.
 			if req.To == "@all" || req.To == "@alls" || strings.HasPrefix(req.To, "@tag:") || strings.TrimSpace(callerTask.ParentTaskID) != "" {

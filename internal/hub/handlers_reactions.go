@@ -206,6 +206,9 @@ func (s *Server) resolveReactionTargetForAgentReply(
 	if orig, ok, rErr := s.store.ResolveReactionTargetByFeedbackMsgID(ctx, callerTaskID, replyToMsgID); rErr == nil && ok && orig != "" {
 		return orig, true, nil
 	}
+	if ok, aErr := s.store.ResolveHumanInboundAnchor(ctx, callerTaskID, replyToMsgID); aErr == nil && ok {
+		return replyToMsgID, true, nil
+	}
 	if !s.bus.Enabled() {
 		if hasUnsettled, _ := s.store.HasUnsettledTaskReactionActionsWithoutMsgID(ctx, callerTaskID); hasUnsettled {
 			return "", false, errBusUnavailable

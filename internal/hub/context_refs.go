@@ -134,6 +134,7 @@ func (s *Server) decorateAttemptPromptWithMeta(
 			}
 		}
 	}
+	var inboundHeader string
 	if att.ProjectID == protocol.PAProjectID && !isSlashCmd {
 		presenceUnits := 0
 		for _, p := range parts {
@@ -143,6 +144,12 @@ func (s *Server) decorateAttemptPromptWithMeta(
 			presenceUnits += maxTurnPresenceReserveUnits()
 		}
 		isHumanHebi8 := isHumanInitiatedHebi8Attempt(att, rawPrompt)
+		if isHumanHebi8 {
+			if inboundID := s.resolveInboundHumanMessageID(ctx, att); inboundID != "" {
+				inboundHeader = fmt.Sprintf(`<inbound_message id="%s" />`, inboundID)
+				presenceUnits += EstimateContextUnits(inboundHeader) + 1
+			}
+		}
 		hasUnreadInbox := false
 		if isHumanHebi8 {
 			if inboxProbe, iErr := s.store.ListHebi8Inbox(ctx, true); iErr == nil && len(inboxProbe.Items) > 0 {
@@ -203,6 +210,9 @@ func (s *Server) decorateAttemptPromptWithMeta(
 			parts = append(parts, refBlock)
 		}
 	}
+	if inboundHeader != "" {
+		parts = append(parts, inboundHeader)
+	}
 	if len(parts) == 0 {
 		res.prompt = rawPrompt
 		return res, nil
@@ -210,6 +220,28 @@ func (s *Server) decorateAttemptPromptWithMeta(
 	parts = append(parts, rawPrompt)
 	res.prompt = strings.Join(parts, "\n\n")
 	return res, nil
+}
+
+func (s *Server) resolveInboundHumanMessageID(ctx context.Context, att store.AttemptRecord) string {
+	if strings.TrimSpace(att.TriggerPayloadJSON) != "" {
+		var tp map[string]any
+		if json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp) == nil && tp != nil {
+			for _, key := range []string{"inputId", "input_id", "msgId", "msg_id"} {
+				if v, _ := tp[key].(string); strings.TrimSpace(v) != "" {
+					return strings.ReplaceAll(strings.TrimSpace(v), `"`, "")
+				}
+			}
+		}
+	}
+	if s.store != nil {
+		if id, err := s.store.LookupAttemptHumanInputID(ctx, att.TaskID, att.AttemptID); err == nil && id != "" {
+			return strings.ReplaceAll(id, `"`, "")
+		}
+	}
+	if id := strings.TrimSpace(att.AttemptID); id != "" {
+		return strings.ReplaceAll(id, `"`, "")
+	}
+	return ""
 }
 
 // isHumanInitiatedHebi8Attempt reports whether att is a genuine human-initiated Hebi8 turn
@@ -395,7 +427,7 @@ func (s *Server) buildPAWorkspaceSnapshot(ctx context.Context) string {
 	}
 	var nonPA []protocol.TaskSummary
 	for _, t := range recent {
-		if t.ProjectID == protocol.PAProjectID {
+		if t.ProjectID == protocol.PAProjectID || t.ParentTaskID != "" {
 			continue
 		}
 		nonPA = append(nonPA, t)
