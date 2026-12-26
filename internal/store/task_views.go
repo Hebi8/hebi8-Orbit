@@ -961,6 +961,9 @@ func projectAttemptInitiator(a *protocol.AttemptView, triggerPayloadJSON string)
 	if strings.TrimSpace(triggerPayloadJSON) != "" {
 		_ = json.Unmarshal([]byte(triggerPayloadJSON), &tp)
 	}
+	if boolField(tp, "voiceMode") {
+		a.VoiceMode = true
+	}
 	reason, ticketID, hasBusPrefix := extractBusWakeMeta(tp, a.PromptText)
 	a.BusWakeReason = reason
 	a.BusWakeTicketID = ticketID

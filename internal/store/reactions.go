@@ -41,12 +41,12 @@ type PendingTaskReactionAction struct {
 }
 
 // RecordBusSayToUserWithReply appends a live mid-turn assistant message batch onto the task's
-// active attempt timeline without queuing it in busd, preserving optional replyTo anchor metadata.
+// active attempt timeline without queuing it in busd, preserving optional replyTo and spoken metadata.
 func (s *Store) RecordBusSayToUserWithReply(
 	ctx context.Context,
-	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool,
+	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, error) {
-	ev, _, err := s.RecordBusSayToUserWithReplyAndNotify(ctx, taskID, attemptID, actorID, body, replyTo, idempotencyKey, end)
+	ev, _, err := s.RecordBusSayToUserWithReplyAndNotify(ctx, taskID, attemptID, actorID, body, replyTo, idempotencyKey, end, spoken...)
 	return ev, err
 }
 
@@ -54,7 +54,7 @@ func (s *Store) RecordBusSayToUserWithReply(
 // task's active attempt timeline and advances human_notify_seq (kind="reply") for enrolled tasks.
 func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 	ctx context.Context,
-	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool,
+	taskID, attemptID, actorID, body, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, *protocol.EventRecord, error) {
 	var ev protocol.EventRecord
 	var notifyEv *protocol.EventRecord
@@ -123,7 +123,7 @@ func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 			}
 		}
 
-		payload := protocol.SayPayload(trimmedBody, replyTo, end)
+		payload := protocol.SayPayload(trimmedBody, replyTo, end, spoken...)
 		rec, err := insertEventTx(ctx, tx, eventInsert{
 			EventID:    eventID,
 			StreamID:   "task:" + taskID,
@@ -158,7 +158,7 @@ func (s *Store) RecordBusSayToUserWithReplyAndNotify(
 // the target bus_say event's attempt_id, normalizing chained edit_of targets to the root origEventId.
 func (s *Store) RecordBusSayToUserEditAndNotify(
 	ctx context.Context,
-	taskID, callerAttemptID, actorID, editOf, body, replyTo, idempotencyKey string, end bool,
+	taskID, callerAttemptID, actorID, editOf, body, replyTo, idempotencyKey string, end bool, spoken ...string,
 ) (protocol.EventRecord, string, string, *protocol.EventRecord, error) {
 	var ev protocol.EventRecord
 	var origEventID string
@@ -291,7 +291,7 @@ func (s *Store) RecordBusSayToUserEditAndNotify(
 			targetAttemptID = callerAttemptID
 		}
 
-		payload := protocol.SayPayload(trimmedBody, replyTo, end)
+		payload := protocol.SayPayload(trimmedBody, replyTo, end, spoken...)
 		payload["editOf"] = origEventID
 		if callerAttemptID != "" && callerAttemptID != targetAttemptID {
 			payload["editedByAttemptId"] = callerAttemptID

@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 import { act, createElement, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { Composer } from '../src/session/Composer';
 import {
   VoiceInputButton,
   insertTranscriptAtSelection,
@@ -10,6 +12,17 @@ import {
   mergeWebkitResultSegments,
   voiceDictationController,
 } from '../src/lib/voiceDictation';
+import {
+  VoiceVadEngine,
+  canUseExternalTts,
+  classifyVoiceUtterance,
+  splitSpokenSentences,
+  stripSpeakableMarkdown,
+  voiceCallController,
+} from '../src/lib/voiceCall';
+import { buildSegments } from '../src/lib/segments';
+import { Segments } from '../src/session/Segments';
+import { VoiceCallBar, VoiceCallButton } from '../src/session/VoiceCallControls';
 import { composerDrafts } from '../src/lib/drafts';
 import { api } from '../src/lib/api';
 import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
@@ -24,6 +37,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 beforeEach(() => {
   localStorage.clear();
   voiceDictationController.resetForTests();
+  voiceCallController.resetForTests();
   composerDrafts.clear('task-a');
   composerDrafts.clear('task-b');
   host = document.createElement('div');
@@ -35,6 +49,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   voiceDictationController.resetForTests();
+  voiceCallController.resetForTests();
   await act(async () => root.unmount());
   host.remove();
   delete window.SpeechRecognition;
@@ -802,4 +817,711 @@ test('manual edits made while WAV transcription is pending are preserved alongsi
     await Promise.resolve();
   });
   expect(ta.value).toBe('原文补充Hebi8完成');
+});
+
+test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/PTT utterances, and detect TTS routing', () => {
+  const md = '先看结论。\n```ts\nconst secret = 123;\n```\n第二句在这里！\n| a | b |\n| - | - |\n详情见 [文档](https://example.com)。';
+  const cleaned = stripSpeakableMarkdown(md);
+  expect(cleaned).not.toContain('const secret');
+  expect(cleaned).not.toContain('https://example.com');
+  expect(cleaned).toContain('先看结论');
+  expect(cleaned).toContain('文档');
+  expect(splitSpokenSentences(md)).toEqual(['先看结论。', '第二句在这里！', '详情见 文档。']);
+
+  // Table-driven utterance classification (VAD misfire filter vs stop keywords vs PTT pass-through)
+  const cases = [
+    { raw: '嗯', mode: 'vad', want: 'ignore' },
+    { raw: '好的', mode: 'vad', want: 'ignore' },
+    { raw: 'ok hi', mode: 'vad', want: 'ignore' },
+    { raw: '停', mode: 'vad', want: 'stop_tts' },
+    { raw: '别说了！', mode: 'vad', want: 'stop_tts' },
+    { raw: 'Stop.', mode: 'vad', want: 'stop_tts' },
+    { raw: '止めて', mode: 'vad', want: 'stop_tts' },
+    { raw: '帮我查一下日志', mode: 'vad', want: 'send' },
+    { raw: 'check the build now', mode: 'vad', want: 'send' },
+    { raw: '好的', mode: 'ptt', want: 'send' },
+    { raw: 'stop', mode: 'ptt', want: 'stop_tts' },
+  ];
+  for (const tc of cases) {
+    expect(classifyVoiceUtterance(tc.raw, tc.mode).action).toBe(tc.want);
+  }
+
+  expect(canUseExternalTts(null)).toBe(false);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: true })).toBe(false);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: true, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(true);
+  expect(canUseExternalTts({ provider: 'external', hubNativeAvailable: false, endpointUrl: 'http://127.0.0.1:8000', hasApiKey: false, polishEnabled: false, ttsEnabled: true })).toBe(true);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: false, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(false);
+});
+
+test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and triggers >=240ms barge-in', () => {
+  const vad = new VoiceVadEngine();
+  const makeTone = (amp, ms) => {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+    return buf;
+  };
+  const quiet = makeTone(0.0005, 80);
+  const voice = makeTone(0.25, 80);
+
+  // Prime pre-roll with quiet frames
+  for (let i = 0; i < 4; i++) {
+    expect(vad.pushFrame({ samples16k: quiet, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
+  }
+  // 320ms speech onset
+  for (let i = 0; i < 4; i++) {
+    vad.pushFrame({ samples16k: voice, isSpeaking: false, mode: 'vad', pttPressed: false });
+  }
+  // Silence until commit (~820ms => 11 frames of 80ms)
+  let committed = null;
+  for (let i = 0; i < 12; i++) {
+    const r = vad.pushFrame({ samples16k: quiet, isSpeaking: false, mode: 'vad', pttPressed: false });
+    if (r.utterance) {
+      committed = r.utterance;
+      break;
+    }
+  }
+  expect(committed).not.toBeNull();
+  expect(committed.length).toBeGreaterThan(16000 * 0.5);
+
+  // While speaking, >=240ms continuous voice triggers immediate barge-in
+  let barged = false;
+  for (let i = 0; i < 5; i++) {
+    const r = vad.pushFrame({ samples16k: voice, isSpeaking: true, mode: 'vad', pttPressed: false });
+    if (r.bargeIn) {
+      barged = true;
+      break;
+    }
+  }
+  expect(barged).toBe(true);
+});
+
+test('Claude Duet bilingual Say bubble renders inline waveform play button, collapsed-by-default spoken toggle, and voice-origin injected bubble', async () => {
+  voiceCallController.setTestHooks({ previewMode: true, previewSpeakMs: 5000 });
+  const segs = buildSegments(
+    [
+      {
+        seq: 10,
+        eventId: 'evt_duet_1',
+        streamId: 'task:t1',
+        taskId: 't1',
+        attemptId: 'att1',
+        projectId: 'orbit',
+        actorKind: 'agent',
+        actorId: 'agent:hub-node',
+        kind: 'acp.message_batch',
+        visibility: 'raw_acp',
+        createdAt: 1700000000000,
+        payload: {
+          source: 'bus_say',
+          phase: 'final_answer',
+          text: '已经核对完配置，可以直接启动服务。',
+          spoken: '設定の確認が終わりました。このまま起動して大丈夫ですよ。',
+        },
+      },
+    ],
+    [
+      {
+        inputId: 'inp_voice_1',
+        attemptId: 'att1',
+        body: '帮我确认一下服务配置',
+        seq: 5,
+        createdAt: 1700000000000,
+        voiceMode: true,
+      },
+    ],
+  );
+
+  await act(async () => {
+    root.render(createElement(Segments, { segs, voiceMode: true }));
+  });
+
+  // Injected user bubble carries data-voice-origin="true" and inline waveform glyph.
+  const injected = host.querySelector('.it.u.u-injected');
+  expect(injected?.getAttribute('data-voice-origin')).toBe('true');
+  expect(injected?.querySelector('.voice-origin-ico')).not.toBeNull();
+
+  // Bilingual Say bubble renders play button + primary text + collapsed subtitle disclosure by default.
+  expect(host.querySelector('.say-spoken-sub')).toBeNull();
+  const toggleBtn = host.querySelector('button.say-spoken-toggle');
+  expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+
+  await act(async () => toggleBtn.click());
+  expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+  expect(host.querySelector('.say-spoken-sub')?.textContent).toBe('設定の確認が終わりました。このまま起動して大丈夫ですよ。');
+
+  // Clicking inline play toggles .is-speaking and clicking again stops immediately.
+  const playBtn = host.querySelector('button.say-voice-play');
+  await act(async () => playBtn.click());
+  expect(playBtn?.classList.contains('is-speaking')).toBe(true);
+  await act(async () => playBtn.click());
+  expect(playBtn?.classList.contains('is-speaking')).toBe(false);
+});
+
+test('VoiceCallController enforces active-session bus_say auto-speak, TTS fallback, <100ms barge-in, preview purity, and mic mutual exclusion', async () => {
+  const synthCalls = [];
+  const browserCalls = [];
+  let abortedPlayback = false;
+  let releasePlayback;
+
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
+    createAudioContext: () => ({
+      sampleRate: 16000,
+      state: 'running',
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+      close: vi.fn(),
+    }),
+    synthesizeSpeech: async (req) => {
+      synthCalls.push(req.input);
+      return new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/wav' });
+    },
+    playAudioBlob: (_blob, signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          abortedPlayback = true;
+          resolve();
+        });
+        releasePlayback = resolve;
+      }),
+    speakBrowser: async (text, lang) => {
+      browserCalls.push({ text, lang });
+    },
+  });
+
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: false,
+      ttsEnabled: true,
+      ttsEndpointUrl: 'http://127.0.0.1:8766',
+      ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16',
+      ttsVoice: 'assistant-ja',
+      ttsSpokenLang: 'ja-JP',
+    },
+  });
+
+  const submitted = [];
+  const CallHarness = () =>
+    createElement(
+      'div',
+      null,
+      createElement(VoiceCallBar, { scopeKey: 'call:t1' }),
+      createElement(VoiceCallButton, {
+        scopeKey: 'call:t1',
+        taskId: 't1',
+        getInitialReplies: () => [{ eventId: 'old_1', seq: 1, text: '历史消息不重播' }],
+        onSubmitUtterance: (t) => {
+          submitted.push(t);
+        },
+      }),
+    );
+
+  await act(async () => {
+    root.render(createElement(CallHarness));
+  });
+
+  const callBtn = host.querySelector('button.voice-call-btn');
+  await act(async () => callBtn.click());
+  expect(host.querySelector('.voice-call-bar')).not.toBeNull();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  // Historical reply & background task reply MUST NOT be spoken.
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [{ eventId: 'old_1', seq: 1, text: '历史消息不重播' }]);
+    voiceCallController.observeBusReplies('other_task', [{ eventId: 'bg_1', seq: 20, text: '后台会话消息' }]);
+    await Promise.resolve();
+  });
+  expect(synthCalls).toEqual([]);
+
+  // New bus_say(to="user") in active task auto-speaks spoken script via /api/audio/speech!
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [
+      { eventId: 'new_1', seq: 2, text: '中文正文', spoken: '最初の文です。次の文です。' },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(synthCalls).toEqual(['最初の文です。', '次の文です。']);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('new_1');
+
+  // Barge-in during playback via sustained >=240ms user voice (300 Hz AC tone passing 80 Hz HPF) aborts immediately.
+  const loud = new Float32Array(1280);
+  for (let i = 0; i < loud.length; i++) {
+    loud[i] = 0.35 * Math.sin((2 * Math.PI * 300 * i) / 16000);
+  }
+  await act(async () => {
+    for (let i = 0; i < 4; i++) voiceCallController.feedTestPcmFrame(loud);
+    await Promise.resolve();
+  });
+  expect(abortedPlayback).toBe(true);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  releasePlayback?.();
+
+  // Unconfigured TTS falls back cleanly to browser speechSynthesis.
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: false,
+      ttsEnabled: false,
+    },
+  });
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [
+      { eventId: 'new_2', seq: 3, text: '浏览器兜底朗读测试。' },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(browserCalls).toEqual([{ text: '浏览器兜底朗读测试。', lang: 'zh-CN' }]);
+
+  // Starting manual dictation cleanly stops active Voice Call (mic mutual exclusion).
+  const rec = createFakeRecognition();
+  const unreg = voiceDictationController.registerTarget({
+    scopeKey: 'dict:t1',
+    getValue: () => '',
+    setValue: () => {},
+    getSelection: () => ({ start: 0, end: 0 }),
+    focusCursor: () => {},
+    recognitionFactory: () => rec,
+  });
+  await act(async () => {
+    await voiceDictationController.start('dict:t1');
+  });
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(voiceDictationController.getSnapshot().phase).toBe('listening');
+  unreg();
+});
+
+test('SettingsGeneralSection saves TTS endpoint, model, voice, and spoken language', async () => {
+  const updateSpy = vi.spyOn(api, 'updateVoiceSettings').mockImplementation(async (patch) => ({
+    provider: 'native',
+    hubNativeAvailable: true,
+    hasApiKey: false,
+    polishEnabled: false,
+    ttsEnabled: patch.ttsEnabled ?? true,
+    ttsEndpointUrl: patch.ttsEndpointUrl ?? 'http://127.0.0.1:8766',
+    ttsModel: patch.ttsModel ?? 'Irodori-TTS-v4.1-Small-MF-fp16',
+    ttsVoice: patch.ttsVoice ?? 'assistant-ja',
+    ttsSpokenLang: patch.ttsSpokenLang ?? 'ja-JP',
+  }));
+
+  await act(async () => {
+    root.render(
+      createElement(SettingsGeneralSection, {
+        workspaceName: 'Test Hub',
+        discoveryId: 'disc-1',
+        inDesktop: false,
+        hasCurrentClient: false,
+        voiceSettings: {
+          provider: 'native',
+          hubNativeAvailable: true,
+          hasApiKey: false,
+          polishEnabled: false,
+          ttsEnabled: true,
+          ttsEndpointUrl: '',
+          ttsModel: '',
+          ttsVoice: '',
+          ttsSpokenLang: '',
+        },
+        onRefreshAll: vi.fn(),
+        onCopyValue: vi.fn(),
+      }),
+    );
+  });
+
+  // Switch spoken language to Japanese
+  const langGroup = host.querySelector('[role="group"][aria-label="口语播报语言"]');
+  const jaBtn = Array.from(langGroup.querySelectorAll('button')).find((b) => b.textContent === '日本語');
+  await act(async () => jaBtn.click());
+  expect(updateSpy).toHaveBeenCalledWith({ ttsSpokenLang: 'ja-JP' });
+
+  // Fill TTS card inputs and save
+  const ttsCard = host.querySelector('[aria-label="语音播报与纯语音模式配置"]');
+  const inputs = ttsCard.querySelectorAll('input');
+  const setInput = (el, val) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(el, val);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  await act(async () => {
+    setInput(inputs[0], 'http://127.0.0.1:8766');
+    setInput(inputs[1], 'Irodori-TTS-v4.1-Small-MF-fp16');
+    setInput(inputs[2], 'assistant-ja');
+  });
+  const saveBtn = Array.from(ttsCard.querySelectorAll('button')).find((b) => b.textContent.includes('保存语音播报配置'));
+  await act(async () => saveBtn.click());
+  expect(updateSpy).toHaveBeenCalledWith({
+    ttsEnabled: true,
+    ttsEndpointUrl: 'http://127.0.0.1:8766',
+    ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16',
+    ttsVoice: 'assistant-ja',
+  });
+});
+
+test('VoiceCallController guards stale polish failures, mic async races, and ready-only handoff with baselineSeq preservation', async () => {
+  const makeTone = (amp, ms) => {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+    return buf;
+  };
+  const quiet = makeTone(0.0005, 80);
+  const voice = makeTone(0.25, 80);
+
+  // 1. Stale polish failure after hangup MUST NOT submit utterance or enter phase='thinking'.
+  let rejectPolish;
+  const submitted = [];
+  store.setState({
+    voiceSettings: {
+      provider: 'external',
+      endpointUrl: 'http://127.0.0.1:8765',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: true,
+      polishEndpointUrl: 'http://127.0.0.1:8765',
+      ttsEnabled: false,
+    },
+  });
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
+    createAudioContext: () => ({
+      sampleRate: 16000,
+      state: 'running',
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+      close: vi.fn(),
+    }),
+    transcribeAudio: async () => ({ text: '请帮我检查最新提交记录' }),
+    polishAudioText: () =>
+      new Promise((_res, rej) => {
+        rejectPolish = rej;
+      }),
+  });
+
+  const unreg1 = voiceCallController.registerTarget({
+    scopeKey: 'call:stale-polish',
+    taskId: 't_old',
+    isBusy: () => true,
+    onSubmitUtterance: (text) => {
+      submitted.push(text);
+    },
+  });
+  await voiceCallController.start('call:stale-polish');
+  for (let i = 0; i < 4; i++) voiceCallController.feedTestPcmFrame(voice);
+  for (let i = 0; i < 12; i++) voiceCallController.feedTestPcmFrame(quiet);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(typeof rejectPolish).toBe('function');
+
+  // Hang up while polish is still in-flight, then fail the stale polish request.
+  voiceCallController.stop();
+  rejectPolish(new Error('network reset'));
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(submitted).toEqual([]);
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(voiceCallController.getSnapshot().phase).toBe('idle');
+  unreg1();
+
+  // 2a. Unmounting target while start() awaits manual dictation finish() MUST NOT open mic or activate.
+  let resolveDictFinish;
+  const finishSpy = vi.spyOn(voiceDictationController, 'finish').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolveDictFinish = () => {
+          vi.spyOn(voiceDictationController, 'getSnapshot').mockReturnValue({
+            phase: 'idle',
+            engine: null,
+            scopeKey: null,
+            locale: 'zh-CN',
+            level: 0,
+            partialText: '',
+            notice: '',
+          });
+          resolve();
+        };
+      }),
+  );
+  const dictSnapSpy = vi.spyOn(voiceDictationController, 'getSnapshot').mockReturnValue({
+    phase: 'listening',
+    engine: 'webkit',
+    scopeKey: 'dict:t2',
+    locale: 'zh-CN',
+    level: 0.2,
+    partialText: '',
+    notice: '',
+  });
+  const gumSpy = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+  voiceCallController.setTestHooks({ previewMode: false, hasMicSupport: () => true, getUserMedia: gumSpy });
+
+  const unregUnmount = voiceCallController.registerTarget({
+    scopeKey: 'call:unmount-race',
+    taskId: 't2',
+    isBusy: () => false,
+    onSubmitUtterance: () => {},
+  });
+  const startPromise = voiceCallController.start('call:unmount-race');
+  unregUnmount(); // Target unmounts while awaiting dictation finish
+  resolveDictFinish();
+  await startPromise;
+  expect(gumSpy).not.toHaveBeenCalled();
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  finishSpy.mockRestore();
+  dictSnapSpy.mockRestore();
+
+  // 2b. Late ctx.resume() from Session 1 MUST NOT stop/close Session 2's active mic resources.
+  let resolveResume1;
+  const stop1 = vi.fn();
+  const stop2 = vi.fn();
+  const close1 = vi.fn();
+  const close2 = vi.fn();
+  let sessionCount = 0;
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => {
+      sessionCount += 1;
+      const trackStop = sessionCount === 1 ? stop1 : stop2;
+      return { getTracks: () => [{ stop: trackStop }] };
+    },
+    createAudioContext: () => {
+      if (sessionCount === 1) {
+        return {
+          sampleRate: 16000,
+          state: 'suspended',
+          resume: () => new Promise((r) => { resolveResume1 = r; }),
+          createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+          createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+          createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+          close: close1,
+        };
+      }
+      return {
+        sampleRate: 16000,
+        state: 'running',
+        createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+        createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+        createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+        close: close2,
+      };
+    },
+  });
+  const unregA = voiceCallController.registerTarget({ scopeKey: 'call:s1', taskId: 's1', isBusy: () => false, onSubmitUtterance: () => {} });
+  const unregB = voiceCallController.registerTarget({ scopeKey: 'call:s2', taskId: 's2', isBusy: () => false, onSubmitUtterance: () => {} });
+  const p1 = voiceCallController.start('call:s1');
+  await Promise.resolve();
+  await Promise.resolve();
+  voiceCallController.stop();
+  await voiceCallController.start('call:s2');
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:s2');
+
+  // Late resume from s1 resolves now — s2's track and AudioContext MUST remain open.
+  resolveResume1?.();
+  await p1;
+  expect(stop2).not.toHaveBeenCalled();
+  expect(close2).not.toHaveBeenCalled();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  voiceCallController.stop();
+  expect(stop2).toHaveBeenCalledTimes(1);
+  expect(close2).toHaveBeenCalledTimes(1);
+  unregA();
+  unregB();
+
+  // 3. Handoff skips disabled loading composer and preserves pre-send baselineSeq for existing tasks (no history replay).
+  const spokenTexts = [];
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
+    createAudioContext: () => ({
+      sampleRate: 16000,
+      state: 'running',
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+      close: vi.fn(),
+    }),
+    speakBrowser: async (text) => {
+      spokenTexts.push(text);
+    },
+  });
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: false,
+      ttsEnabled: false,
+    },
+  });
+
+  const unregNew = voiceCallController.registerTarget({
+    scopeKey: 'call:new-thread',
+    taskId: null,
+    isBusy: () => false,
+    onSubmitUtterance: () => ({ taskId: 'hebi8', baselineSeq: 200 }),
+  });
+  await voiceCallController.start('call:new-thread');
+  voiceCallController.prepareHandoff('hebi8', 200);
+  unregNew(); // NewThreadPage unmounts during navigation
+
+  // Disabled loading-state Composer mounts and unmounts — MUST NOT hijack handoff or hang up.
+  const unregLoading = voiceCallController.registerTarget({
+    scopeKey: 'call:hebi8:loading',
+    taskId: 'hebi8',
+    disabled: true,
+    isBusy: () => false,
+    onSubmitUtterance: () => {},
+  });
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:new-thread');
+  unregLoading();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  // Ready destination SessionConversation Composer mounts and accepts handoff with baselineSeq=200 intact.
+  const unregReady = voiceCallController.registerTarget({
+    scopeKey: 'call:hebi8:draft',
+    taskId: 'hebi8',
+    disabled: false,
+    isBusy: () => false,
+    onSubmitUtterance: () => {},
+  });
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+  expect(voiceCallController.getSnapshot().scopeKey).toBe('call:hebi8:draft');
+  expect(voiceCallController.getSnapshot().taskId).toBe('hebi8');
+
+  // Historical Hebi8 Say bubbles (seq <= 200) MUST NOT replay; only new reply (seq > 200) is spoken.
+  voiceCallController.observeBusReplies('hebi8', [
+    { eventId: 'h1', seq: 10, text: '历史播报一' },
+    { eventId: 'h2', seq: 20, text: '历史播报二' },
+    { eventId: 'h3', seq: 30, text: '历史播报三' },
+    { eventId: 'h_new', seq: 205, text: '新回复正常播报。' },
+  ]);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(spokenTexts).toEqual(['新回复正常播报。']);
+  unregReady();
+});
+
+test('prepareHandoff and isCallGenActive reject stale call generations across hangup and restart', async () => {
+  voiceCallController.setTestHooks({ previewMode: true });
+  let capturedGen = -1;
+  const unreg = voiceCallController.registerTarget({
+    scopeKey: 'call:new-thread',
+    taskId: null,
+    isBusy: () => false,
+    onSubmitUtterance: (_text, callGen) => {
+      capturedGen = callGen;
+    },
+  });
+
+  await voiceCallController.start('call:new-thread');
+  const gen1 = voiceCallController.getCallGen();
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(true);
+
+  // Hang up call 1 and start call 2 on the same page.
+  voiceCallController.stop();
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(false);
+
+  await voiceCallController.start('call:new-thread');
+  const gen2 = voiceCallController.getCallGen();
+  expect(gen2).toBeGreaterThan(gen1);
+  expect(voiceCallController.isCallGenActive(gen1)).toBe(false);
+  expect(voiceCallController.isCallGenActive(gen2)).toBe(true);
+
+  // A late callback from call 1 MUST NOT hijack call 2 via prepareHandoff.
+  voiceCallController.prepareHandoff('old-chat', 0, gen1);
+  expect(voiceCallController.getSnapshot().taskId).toBe(null);
+
+  // Active call 2 handoff succeeds cleanly.
+  voiceCallController.prepareHandoff('fresh-chat', 12, gen2);
+  expect(voiceCallController.getSnapshot().taskId).toBe('fresh-chat');
+  expect(capturedGen).toBe(-1);
+  unreg();
+});
+
+test('Composer blocks voice auto-submit when needsVerifyAttemptId requires human site verification', async () => {
+  const followupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
+    mode: 'queue',
+    task: { taskId: 'verify-1' },
+    dispatched: true,
+  });
+
+  voiceCallController.setTestHooks({
+    previewMode: true,
+    transcribeAudio: async () => ({ text: '继续帮我跑一下测试' }),
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const task = {
+    taskId: 'verify-1',
+    projectId: 'orbit',
+    title: 'Interrupted task',
+    goal: 'Check verify gate',
+    requiredCapability: 'code',
+    preferredAdapter: 'agy',
+    state: 'needs_verification',
+    openAnnotationCount: 0,
+    deliveryCount: 0,
+    queuedInputCount: 0,
+    workerCount: 0,
+    version: 1,
+    readyVersion: 1,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+
+  await act(async () => {
+    root.render(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(Composer, {
+          task,
+          members: [],
+          editing: null,
+          needsVerifyAttemptId: 'att-interrupted-1',
+          onEditDone: () => {},
+          machines: [],
+          projects: [],
+        }),
+      ),
+    );
+  });
+
+  const callBtn = host.querySelector('button.voice-call-btn');
+  await act(async () => callBtn.click());
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  const makeTone = (amp, ms) => {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+    return buf;
+  };
+  const quiet = makeTone(0.0005, 80);
+  const voice = makeTone(0.25, 80);
+  await act(async () => {
+    for (let i = 0; i < 4; i++) voiceCallController.feedTestPcmFrame(voice);
+    for (let i = 0; i < 12; i++) voiceCallController.feedTestPcmFrame(quiet);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(followupSpy).not.toHaveBeenCalled();
+  followupSpy.mockRestore();
 });

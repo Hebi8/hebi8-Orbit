@@ -146,6 +146,11 @@ export function previewWorkspace(now: number, pureHub = false) {
       hasApiKey: false,
       customVocabulary: 'hebi8-Orbit, Hebi8, Ryugi, Spine',
       polishEnabled: false,
+      ttsEnabled: true,
+      ttsEndpointUrl: 'http://127.0.0.1:8766',
+      ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16',
+      ttsVoice: 'assistant-ja',
+      ttsSpokenLang: 'ja-JP',
     },
     paThreads: [], paState: { paId: 'hebi8', focusPointers: [], lastReadEventSeq: 0, updatedAt: now },
   };

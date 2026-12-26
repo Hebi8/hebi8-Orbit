@@ -68,6 +68,8 @@ func printSpeechUsage(w io.Writer) {
   h8o speech config [--provider native|external] [--endpoint <url>] [--model <name>]
                     [--api-key <key>|--clear-api-key] [--vocab <terms>]
                     [--polish on|off] [--polish-endpoint <url>] [--polish-model <name>]
+                    [--tts on|off] [--tts-endpoint <url>] [--tts-model <name>]
+                    [--tts-voice <name>] [--tts-lang <""|ja-JP|zh-CN|en-US>]
                     [--hub <url>] [--json]
       View or update Hub /api/settings/voice configuration.`)
 }
@@ -155,6 +157,19 @@ func printVoiceSettingsSummary(w io.Writer, v protocol.VoiceSettingsView) {
 	}
 	if v.PolishModel != "" {
 		fmt.Fprintf(w, "  polishModel:         %s\n", v.PolishModel)
+	}
+	fmt.Fprintf(w, "  ttsEnabled:          %v\n", v.TTSEnabled)
+	if v.TTSEndpointURL != "" {
+		fmt.Fprintf(w, "  ttsEndpointUrl:      %s\n", v.TTSEndpointURL)
+	}
+	if v.TTSModel != "" {
+		fmt.Fprintf(w, "  ttsModel:            %s\n", v.TTSModel)
+	}
+	if v.TTSVoice != "" {
+		fmt.Fprintf(w, "  ttsVoice:            %s\n", v.TTSVoice)
+	}
+	if v.TTSSpokenLang != "" {
+		fmt.Fprintf(w, "  ttsSpokenLang:       %s\n", v.TTSSpokenLang)
 	}
 }
 
@@ -623,6 +638,11 @@ func runSpeechConfig(ctx context.Context, args []string, stdout, stderr io.Write
 	polish := fs.String("polish", "", "enable or disable post-dictation polish (on | off)")
 	polishEndpoint := fs.String("polish-endpoint", "", "optional OpenAI-compatible chat endpoint URL for polish")
 	polishModel := fs.String("polish-model", "", "optional model name for polish")
+	tts := fs.String("tts", "", "enable or disable external TTS playback (on | off)")
+	ttsEndpoint := fs.String("tts-endpoint", "", "OpenAI-compatible TTS endpoint URL (e.g. http://127.0.0.1:8766)")
+	ttsModel := fs.String("tts-model", "", "TTS model name")
+	ttsVoice := fs.String("tts-voice", "", "TTS voice identifier")
+	ttsLang := fs.String("tts-lang", "", "TTS spoken language (empty for written language, or ja-JP, zh-CN, en-US)")
 	configDir := fs.String("config-dir", "", "config directory")
 	hubURLFlag := fs.String("hub", "", "Hub base URL")
 	tokenFlag := fs.String("token", "", "Hub auth token")
@@ -643,7 +663,9 @@ func runSpeechConfig(ctx context.Context, args []string, stdout, stderr io.Write
 
 	hasMutation := visited["provider"] || visited["endpoint"] || visited["model"] ||
 		visited["api-key"] || *clearAPIKey || visited["vocab"] ||
-		visited["polish"] || visited["polish-endpoint"] || visited["polish-model"]
+		visited["polish"] || visited["polish-endpoint"] || visited["polish-model"] ||
+		visited["tts"] || visited["tts-endpoint"] || visited["tts-model"] ||
+		visited["tts-voice"] || visited["tts-lang"]
 
 	cli := newHubClient(*configDir, "", *hubURLFlag, *tokenFlag)
 
@@ -693,6 +715,29 @@ func runSpeechConfig(ctx context.Context, args []string, stdout, stderr io.Write
 		if visited["polish-model"] {
 			v := strings.TrimSpace(*polishModel)
 			req.PolishModel = &v
+		}
+		if visited["tts"] {
+			b, bErr := parseOnOffBool(*tts)
+			if bErr != nil {
+				return bErr
+			}
+			req.TTSEnabled = &b
+		}
+		if visited["tts-endpoint"] {
+			v := strings.TrimSpace(*ttsEndpoint)
+			req.TTSEndpointURL = &v
+		}
+		if visited["tts-model"] {
+			v := strings.TrimSpace(*ttsModel)
+			req.TTSModel = &v
+		}
+		if visited["tts-voice"] {
+			v := strings.TrimSpace(*ttsVoice)
+			req.TTSVoice = &v
+		}
+		if visited["tts-lang"] {
+			v := strings.TrimSpace(*ttsLang)
+			req.TTSSpokenLang = &v
 		}
 		raw, err = cli.doJSON(ctx, http.MethodPatch, "/api/settings/voice", req)
 	}

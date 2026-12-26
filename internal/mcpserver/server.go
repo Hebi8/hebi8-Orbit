@@ -372,6 +372,7 @@ func allToolDefinitions() []mcpToolDef {
 					"end":             map[string]any{"type": "boolean", "description": "Mark to=user bubble as final answer (omit for progress)"},
 					"body":            map[string]any{"type": "string", "description": "Message body"},
 					"edit_of":         map[string]any{"type": "string", "description": "Optional event_id (evt_...) of an earlier to=\"user\" bus_say bubble in this session to edit in place"},
+					"spoken":          map[string]any{"type": "string", "description": "Optional TTS spoken script (to=user only; set in Voice Mode when spoken language differs from written body, e.g. Japanese spoken line with Chinese body)"},
 					"reply_to":        map[string]any{"type": "string", "description": "Optional msg_id being replied to"},
 					"priority":        map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
 					"idempotency_key": map[string]any{"type": "string", "description": "Deduplication key"},
@@ -787,6 +788,9 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 				return "edit_of requires to=user", true
 			}
 			payload["edit_of"] = v
+		}
+		if v := strArg(args, "spoken"); v != "" && to == "user" {
+			payload["spoken"] = v
 		}
 		if v := strArg(args, "reply_to", "replyTo"); v != "" {
 			payload["reply_to"] = v

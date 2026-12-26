@@ -83,4 +83,31 @@ This document specifies the cleanroom voice dictation architecture across `hebi8
   - Starting the mic in another session never preempts or rolls back a dictation that is already `stopping` / `transcribing` / `polishing`, and gracefully finishes an active `listening` session before starting the new one.
   - Manually editing the draft while an async WAV transcription is pending preserves manual edits and inserts the completed transcript safely rather than dropping it.
   - Loading-state `disabled` transitions do not cancel active background dictation.
-  - `Settings -> 常规 -> 语言与语音` exposes language selection, engine switch (`系统原生` / `外置兼容服务`), external endpoint/model/API key form, custom vocabulary, and one real global `听写文本纠偏 (Polish)` toggle with optional endpoint/model fields.
+  - `Settings -> 常规 -> 语言与语音` exposes language selection, engine switch (`系统原生` / `外置兼容服务`), external endpoint/model/API key form, custom vocabulary, one global `听写文本纠偏 (Polish)` toggle with optional endpoint/model fields, and a flat `语音播报与纯语音模式 (TTS)` section (enable toggle, spoken language selector, external TTS endpoint URL, model, and voice identifier).
+
+## 6. Claude Duet Pure Voice Mode & External TTS Proxy
+
+### 6.1 Zero-Schema Bilingual Protocol & `bus_say.spoken`
+
+- **Zero new SQLite tables, columns, or MCP tools**:
+  - The existing `bus_say` MCP tool accepts an optional `spoken` string (valid only for `to="user"`, trimmed and capped at `4000` runes). When provided, `protocol.SayPayload` persists `"spoken"` inside `events.payload_json` across both live Hub ingestion and Category A Runner local SQLite outbox fallback. A non-empty `spoken` value prevents `handleRunnerDelegateBusSay` from taking the single-emoji reverse-reaction shortcut.
+  - Voice-initiated turns carry `voiceMode: true` on `CreateTaskRequest` and `FollowupTaskRequest`, stored inside existing `attempts.trigger_payload_json` and `task_pending_inputs.payload_json`, and projected onto `AttemptView.voiceMode` and `InTurnInput.voiceMode`.
+  - When an attempt is a human-present turn (`human_present` or `hebi8_human`) with `voiceMode == true`, the scheduler appends concise spoken guidance to `<turn_presence>` and `SystemPromptAppend` (short `bus_say` ack before tools, pure spoken `bus_say` sentences free of code blocks/tables, and bilingual `body` + `spoken` instructions when `ttsSpokenLang` differs from the written language), covered by `maxTurnPresenceReserveUnits()`.
+
+### 6.2 Hub `POST /api/audio/speech` Thin Proxy & CLI
+
+- `VoiceSettingsView` / `UpdateVoiceSettingsRequest` / `hub_settings.key='voice_settings'` extend with `ttsEnabled`, `ttsEndpointUrl`, `ttsModel`, `ttsVoice`, and `ttsSpokenLang` (`""` follow written language, `"ja-JP"`, `"zh-CN"`, `"en-US"`).
+- `POST /api/audio/speech` accepts `AudioSpeechRequest` (`input` `1..4000` runes, optional `voice`, `model`, `instructions`, `speed` in `0.25..4.0`), resolves `ttsEndpointUrl` (normalizing `/v1/audio/speech` or deriving same-origin `/v1/audio/speech` from `endpointUrl` when `provider == "external"`, else returning `400 ERR_TTS_NOT_CONFIGURED`), enforces `shouldSendAPIKeyToOrigin`, `resolveBoundAPIKeyOrigin`, cross-origin redirect `Authorization` stripping, `redactSecret`, `25 MiB` audio cap, and worker `ock_` token denial (`403 ERR_WORKER_RESTRICTED`).
+- `h8o speech status` and `h8o speech config` support `--tts on|off`, `--tts-endpoint`, `--tts-model`, `--tts-voice`, and `--tts-lang`.
+
+### 6.3 Frontend Claude Duet Bubbles & Pure Voice Controller (`voiceCall.ts`)
+
+- **Bilingual `Say` & User Voice Bubbles**:
+  - Assistant `Say` bubbles carrying `spoken`, belonging to a `voiceMode` attempt, or currently speaking render an inline leading `AudioLines` (`·|·`) playback toggle (subtle `.is-speaking` pulse when active). When `spoken` differs from written `body`, a trailing circular `⌄ / ⌃` disclosure (`aria-expanded`, collapsed by default) expands a `1px` hairline divider and muted spoken subtitle (`.say-spoken-sub`) inside the same bubble.
+  - User `.it.u`, `.u-injected`, and queued `.qb` bubbles originated from Voice Mode render an inline `·|·` waveform glyph (`data-voice-origin="true"`).
+- **Pure Voice / Duet Mode (`web/src/lib/voiceCall.ts`)**:
+  - Exposed via a matching `AudioLines` icon button beside `VoiceInputButton` in `.cfoot-acts` — zero idle DOM overhead so main session and split child drawer `Composer` maintain `Δtop=0px / Δheight=0px`. Mutually exclusive with `voiceDictationController` microphone ownership.
+  - Active call bar (`.voice-call-bar`) renders real-time level metering, phase label (`倾听中` / `识别中` / `思考中` / `播报中`), `免手按 (VAD)` / `按住空格 (PTT)` toggle, mute, and hangup (`Esc` or route/unmount teardown).
+  - Local `16 kHz` `VoiceVadEngine` (with `echoCancellation: true`, `240ms` pre-roll, `~820ms` silence endpointing, and `>=240ms` speech barge-in) feeds `/api/audio/transcribe` (+ optional Polish). In VAD mode, short non-control fragments (`<4` CJK chars and `<3` English words) are ignored; stop keywords (`停` / `别说了` / `stop` / `止めて`) halt active TTS without dispatching a turn. Valid utterances dispatch with `voiceMode: true` (idle/new thread start vs running `inject`/`steer`).
+  - Only newly arriving `bus_say(to="user")` bubbles in the active Voice Mode session are auto-spoken (sentence-by-sentence via `POST /api/audio/speech` with next-sentence prefetch, falling back to browser `window.speechSynthesis` when external TTS is unconfigured; `.turn-response-card`, fenced code blocks, and background sessions are never auto-read aloud). Barge-in aborts fetches and stops playback in `<100ms`.
+  - `?preview=1` runs 100% in-memory with zero microphone, network, or `speechSynthesis` calls, and ships a bilingual Duet `Say` example in `web/src/preview/timelines.ts`.

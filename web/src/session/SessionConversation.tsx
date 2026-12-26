@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ChevronRight, Clock } from 'lucide-react';
 import { WorkbenchIcon } from '../components/WorkbenchIcon';
@@ -37,6 +37,8 @@ import { ChildReceiptCommRail, InboundCommRail, Turn, WakeupRail } from './Turn'
 import { WorkerStream } from './WorkerStream';
 import { ScrollToBottomPill } from './ScrollToBottomPill';
 import { useSessionScrollMemory } from './useSessionScrollMemory';
+import { extractBusReplyCandidates } from './VoiceCallControls';
+import { voiceCallController, type VoiceReplyCandidate } from '../lib/voiceCall';
 
 interface FoldDividerInfo {
   eventId: string;
@@ -571,6 +573,58 @@ export function SessionConversation({
   );
   const effectiveContextUsage = useMemo(() => resolveActiveGenerationContextUsage(tl), [tl]);
   const [jumpFallbacks, setJumpFallbacks] = useState<Record<string, string>>({});
+
+  const voiceCallSnap = useSyncExternalStore(
+    voiceCallController.subscribe,
+    voiceCallController.getSnapshot,
+  );
+  const voiceCallActiveHere = voiceCallSnap.active && voiceCallSnap.taskId === taskId;
+  const tlRefLatest = useRef(tl);
+  tlRefLatest.current = tl;
+
+  const collectCurrentBusReplies = useCallback((): VoiceReplyCandidate[] => {
+    const cur = tlRefLatest.current;
+    const allEvents: EventRecord[] = [...cur.events];
+    for (const att of cur.attempts) {
+      const cached =
+        qc.getQueryData<EventRecord[]>(['attempt-raw', att.attemptId]) ??
+        cur.recentAttemptRaw?.[att.attemptId];
+      if (cached && cached.length > 0) {
+        allEvents.push(...cached);
+      }
+    }
+    return extractBusReplyCandidates(allEvents);
+  }, [qc]);
+
+  const getCurrentVoiceBaselineSeq = useCallback((): number => {
+    const cur = tlRefLatest.current;
+    let maxSeq = cur.snapshotSeq ?? 0;
+    for (const ev of cur.events) {
+      if (ev.seq > maxSeq) maxSeq = ev.seq;
+    }
+    for (const r of collectCurrentBusReplies()) {
+      if (r.seq > maxSeq) maxSeq = r.seq;
+    }
+    return maxSeq;
+  }, [collectCurrentBusReplies]);
+
+  useEffect(() => {
+    if (!voiceCallActiveHere || displayOnly) return;
+    const emitNow = () => {
+      voiceCallController.observeBusReplies(taskId, collectCurrentBusReplies());
+    };
+    emitNow();
+    const unsub = qc.getQueryCache().subscribe((ev) => {
+      const key = ev.query?.queryKey;
+      if (!Array.isArray(key) || key[0] !== 'attempt-raw') return;
+      const aid = typeof key[1] === 'string' ? key[1] : '';
+      if (!aid) return;
+      if (tlRefLatest.current.attempts.some((a) => a.attemptId === aid)) {
+        emitNow();
+      }
+    });
+    return unsub;
+  }, [voiceCallActiveHere, displayOnly, taskId, tl.events, tl.attempts, tl.recentAttemptRaw, qc, collectCurrentBusReplies]);
 
   useEffect(() => {
     setJumpFallbacks({});
@@ -1212,6 +1266,8 @@ export function SessionConversation({
           inDrawer={inDrawer}
           topSlot={composerTopSlot}
           onOpenReview={onOpenReview}
+          getInitialVoiceReplies={collectCurrentBusReplies}
+          getVoiceBaselineSeq={getCurrentVoiceBaselineSeq}
           changedPaths={tl.attempts
             .slice(-3)
             .flatMap((a) => (a.folderChanges?.files ?? []).map((f) => f.path))

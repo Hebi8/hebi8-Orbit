@@ -71,7 +71,8 @@ func reserveQueuePositionTx(ctx context.Context, tx *sql.Tx, taskID string, huma
 func listInTurnInputsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]protocol.InTurnInput, error) {
 	rows, err := tx.QueryContext(ctx, `
   SELECT i.input_id, i.dispatched_attempt_id, i.body, e.seq, i.created_at,
-         COALESCE(json_extract(e.payload_json, '$.mechanism'), CASE WHEN e.actor_id='bus_read' THEN 'bus_read' ELSE '' END)
+         COALESCE(json_extract(e.payload_json, '$.mechanism'), CASE WHEN e.actor_id='bus_read' THEN 'bus_read' ELSE '' END),
+         COALESCE(json_extract(i.payload_json, '$.voiceMode'), 0)
   FROM events e JOIN task_pending_inputs i ON i.input_id=json_extract(e.payload_json,'$.inputId')
     AND i.task_id=e.task_id AND i.dispatched_attempt_id=e.attempt_id
   WHERE e.task_id=? AND (
@@ -89,9 +90,11 @@ func listInTurnInputsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]proto
 	seen := make(map[string]bool)
 	for rows.Next() {
 		var i protocol.InTurnInput
-		if err := rows.Scan(&i.InputID, &i.AttemptID, &i.Body, &i.Seq, &i.CreatedAt, &i.Mechanism); err != nil {
+		var voiceModeInt int
+		if err := rows.Scan(&i.InputID, &i.AttemptID, &i.Body, &i.Seq, &i.CreatedAt, &i.Mechanism, &voiceModeInt); err != nil {
 			return nil, err
 		}
+		i.VoiceMode = voiceModeInt != 0
 		if seen[i.InputID] {
 			continue
 		}
@@ -140,6 +143,9 @@ func consumeHumanInputInTurnTx(
 		"dispatchedAttemptId": att.AttemptID,
 		"consumedInTurn":      true,
 		"createdAt":           pi.CreatedAt,
+	}
+	if boolField(pi.Payload, "voiceMode") {
+		evPayload["voiceMode"] = true
 	}
 	ev, inserted, err := insertEventIdempotentTx(ctx, tx, eventInsert{
 		EventID:    eventID,

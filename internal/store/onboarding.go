@@ -1841,7 +1841,7 @@ func (s *Store) DeleteDynamicProject(ctx context.Context, projectID, actorID str
 	return ev, err
 }
 
-// VoiceSettings persists Hub-managed voice dictation and polish configuration in hub_settings.
+// VoiceSettings persists Hub-managed voice dictation, polish, and TTS configuration in hub_settings.
 type VoiceSettings struct {
 	Provider          protocol.VoiceProviderMode `json:"provider,omitempty"`
 	EndpointURL       string                     `json:"endpointUrl,omitempty"`
@@ -1852,10 +1852,36 @@ type VoiceSettings struct {
 	PolishEnabled     bool                       `json:"polishEnabled,omitempty"`
 	PolishEndpointURL string                     `json:"polishEndpointUrl,omitempty"`
 	PolishModel       string                     `json:"polishModel,omitempty"`
+	TTSEnabled        bool                       `json:"ttsEnabled,omitempty"`
+	TTSEndpointURL    string                     `json:"ttsEndpointUrl,omitempty"`
+	TTSModel          string                     `json:"ttsModel,omitempty"`
+	TTSVoice          string                     `json:"ttsVoice,omitempty"`
+	TTSSpokenLang     string                     `json:"ttsSpokenLang,omitempty"`
+}
+
+// NormalizeTTSSpokenLang validates and canonicalizes ttsSpokenLang ("" = follow written language,
+// or one of "ja-JP", "zh-CN", "en-US").
+func NormalizeTTSSpokenLang(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto", "same", "follow":
+		return "", true
+	case "ja", "ja-jp", "ja_jp":
+		return "ja-JP", true
+	case "zh", "zh-cn", "zh_cn", "zh-hans":
+		return "zh-CN", true
+	case "en", "en-us", "en_us":
+		return "en-US", true
+	default:
+		return "", false
+	}
 }
 
 // Normalized trims string fields and defaults missing/invalid Provider to native.
 func (vs VoiceSettings) Normalized() VoiceSettings {
+	spokenLang, ok := NormalizeTTSSpokenLang(vs.TTSSpokenLang)
+	if !ok {
+		spokenLang = ""
+	}
 	out := VoiceSettings{
 		Provider:          vs.Provider,
 		EndpointURL:       strings.TrimSpace(vs.EndpointURL),
@@ -1866,6 +1892,11 @@ func (vs VoiceSettings) Normalized() VoiceSettings {
 		PolishEnabled:     vs.PolishEnabled,
 		PolishEndpointURL: strings.TrimSpace(vs.PolishEndpointURL),
 		PolishModel:       strings.TrimSpace(vs.PolishModel),
+		TTSEnabled:        vs.TTSEnabled,
+		TTSEndpointURL:    strings.TrimSpace(vs.TTSEndpointURL),
+		TTSModel:          strings.TrimSpace(vs.TTSModel),
+		TTSVoice:          strings.TrimSpace(vs.TTSVoice),
+		TTSSpokenLang:     spokenLang,
 	}
 	if out.APIKey == "" {
 		out.APIKeyOrigin = ""
@@ -1889,6 +1920,11 @@ func (vs VoiceSettings) ToView(hubNativeAvailable bool) protocol.VoiceSettingsVi
 		PolishEnabled:      n.PolishEnabled,
 		PolishEndpointURL:  n.PolishEndpointURL,
 		PolishModel:        n.PolishModel,
+		TTSEnabled:         n.TTSEnabled,
+		TTSEndpointURL:     n.TTSEndpointURL,
+		TTSModel:           n.TTSModel,
+		TTSVoice:           n.TTSVoice,
+		TTSSpokenLang:      n.TTSSpokenLang,
 	}
 }
 
@@ -1968,6 +2004,7 @@ func (s *Store) UpdateVoiceSettings(
 				"provider":      cur.Provider,
 				"hasApiKey":     cur.APIKey != "",
 				"polishEnabled": cur.PolishEnabled,
+				"ttsEnabled":    cur.TTSEnabled,
 			},
 			CreatedAt: now,
 		})

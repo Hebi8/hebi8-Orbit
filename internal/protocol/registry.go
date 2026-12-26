@@ -381,11 +381,12 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(ArmDisarmRequest{}),
 		reflect.TypeOf(ArmDisarmResponse{}),
 		reflect.TypeOf(ArmSetupLinkResponse{}),
-		// Voice dictation & ASR plugin DTOs
+		// Voice dictation, ASR & TTS plugin DTOs
 		reflect.TypeOf(VoiceSettingsView{}),
 		reflect.TypeOf(UpdateVoiceSettingsRequest{}),
 		reflect.TypeOf(AudioTranscribeResponse{}),
 		reflect.TypeOf(AudioPolishRequest{}),
 		reflect.TypeOf(AudioPolishResponse{}),
+		reflect.TypeOf(AudioSpeechRequest{}),
 	}
 }

@@ -197,6 +197,11 @@ func TestCLISpeechConfigPatchAndClearKey(t *testing.T) {
 			Model:         "whisper-1",
 			HasAPIKey:     lastReq.APIKey != nil && *lastReq.APIKey != "",
 			PolishEnabled: true,
+			TTSEnabled:    true,
+			TTSEndpointURL: "http://127.0.0.1:8766",
+			TTSModel:      "Irodori-TTS-v4.1-Small-MF-fp16",
+			TTSVoice:      "assistant-ja",
+			TTSSpokenLang: "ja-JP",
 		})
 	}))
 	defer hubSrv.Close()
@@ -213,6 +218,11 @@ func TestCLISpeechConfigPatchAndClearKey(t *testing.T) {
 		"--polish", "on",
 		"--polish-endpoint", "http://127.0.0.1:11434",
 		"--polish-model", "qwen2.5:7b",
+		"--tts", "on",
+		"--tts-endpoint", "http://127.0.0.1:8766",
+		"--tts-model", "Irodori-TTS-v4.1-Small-MF-fp16",
+		"--tts-voice", "assistant-ja",
+		"--tts-lang", "ja-JP",
 		"--json",
 	}, nil, &stdout, &stderr)
 	if err != nil {
@@ -220,7 +230,12 @@ func TestCLISpeechConfigPatchAndClearKey(t *testing.T) {
 	}
 	if lastReq.Provider == nil || *lastReq.Provider != protocol.VoiceProviderExternal ||
 		lastReq.APIKey == nil || *lastReq.APIKey != "sk-test-123" ||
-		lastReq.PolishEnabled == nil || !*lastReq.PolishEnabled {
+		lastReq.PolishEnabled == nil || !*lastReq.PolishEnabled ||
+		lastReq.TTSEnabled == nil || !*lastReq.TTSEnabled ||
+		lastReq.TTSEndpointURL == nil || *lastReq.TTSEndpointURL != "http://127.0.0.1:8766" ||
+		lastReq.TTSModel == nil || *lastReq.TTSModel != "Irodori-TTS-v4.1-Small-MF-fp16" ||
+		lastReq.TTSVoice == nil || *lastReq.TTSVoice != "assistant-ja" ||
+		lastReq.TTSSpokenLang == nil || *lastReq.TTSSpokenLang != "ja-JP" {
 		t.Fatalf("unexpected PATCH payload: %+v", lastReq)
 	}
 

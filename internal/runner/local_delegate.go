@@ -112,6 +112,7 @@ type localDelegateBusSayInput struct {
 	To             string          `json:"to"`
 	Body           string          `json:"body"`
 	EditOf         string          `json:"edit_of,omitempty"`
+	Spoken         string          `json:"spoken,omitempty"`
 	ReplyTo        string          `json:"reply_to,omitempty"`
 	Priority       string          `json:"priority,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
@@ -127,6 +128,7 @@ type hubDelegateBusSayPayload struct {
 	To              string          `json:"to"`
 	Body            string          `json:"body"`
 	EditOf          string          `json:"edit_of,omitempty"`
+	Spoken          string          `json:"spoken,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
 	Priority        string          `json:"priority,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
@@ -534,6 +536,10 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			spoolTarget = normalizeBusSpoolMailboxTarget(trimmedTo)
 			spoolRowKey = buildBusSpoolDedupKey("bus-say", spoolTarget, snap.TaskID, idemKey)
 		}
+		spokenText := ""
+		if strings.EqualFold(trimmedTo, "user") {
+			spokenText = strings.TrimSpace(in.Spoken)
+		}
 		upstreamPayload = hubDelegateBusSayPayload{
 			End:             in.End,
 			CallerTaskID:    snap.TaskID,
@@ -541,6 +547,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			To:              in.To,
 			Body:            in.Body,
 			EditOf:          trimmedEditOf,
+			Spoken:          spokenText,
 			ReplyTo:         in.ReplyTo,
 			Priority:        in.Priority,
 			IdempotencyKey:  idemKey,
@@ -750,7 +757,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 					"visibility": string(protocol.VisibilityRawACP),
 					"actorKind":  string(protocol.ActorAgent),
 					"actorId":    "agent:" + r.cfg.MachineID,
-					"payload":    protocol.SayPayload(busSayUserBody, say.ReplyTo, say.End),
+					"payload":    protocol.SayPayload(busSayUserBody, say.ReplyTo, say.End, say.Spoken),
 				},
 			); oErr == nil {
 				r.wakeOutboxPump()

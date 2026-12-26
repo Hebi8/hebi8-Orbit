@@ -638,6 +638,7 @@ type runnerDelegateBusSayRequest struct {
 	To              string          `json:"to"`
 	Body            string          `json:"body"`
 	EditOf          string          `json:"edit_of,omitempty"`
+	Spoken          string          `json:"spoken,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
 	Priority        string          `json:"priority,omitempty"`
 	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
@@ -680,6 +681,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 	// correlate a reverse single-emoji reaction reply, or append EventACPMessageBatch (busReply).
 	if req.To == "user" {
 		replyTo := strings.TrimSpace(req.ReplyTo)
+		trimmedSpoken := strings.TrimSpace(req.Spoken)
 		if req.EditOf != "" {
 			if replyTo != "" && !req.End {
 				if _, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
@@ -704,6 +706,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 				replyTo,
 				req.IdempotencyKey,
 				req.End,
+				trimmedSpoken,
 			)
 			if errors.Is(err, store.ErrNotFound) {
 				writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
@@ -737,7 +740,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			})
 			return
 		}
-		if replyTo != "" && !req.End {
+		if replyTo != "" && !req.End && trimmedSpoken == "" {
 			if emoji, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
 				origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
 				if upErr != nil {
@@ -785,7 +788,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 			}
 		}
 
-		ev, notifyEv, err := s.store.RecordBusSayToUserWithReplyAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey, req.End)
+		ev, notifyEv, err := s.store.RecordBusSayToUserWithReplyAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, replyTo, req.IdempotencyKey, req.End, trimmedSpoken)
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
 			return

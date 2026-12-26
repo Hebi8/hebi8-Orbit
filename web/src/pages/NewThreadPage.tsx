@@ -18,6 +18,7 @@ import type {
   ProjectPartView,
   PromptAttachment,
   SessionAdapter,
+  TaskTimelineResponse,
 } from '../generated/protocol';
 import { DeviceRoleIcon } from '../components/DeviceRoleIcon';
 import { GitZshBadge } from '../components/GitZshBadge';
@@ -46,6 +47,7 @@ import { useImeGuard } from '../lib/ime';
 import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
 import { navigate, paths, type NewMode } from '../lib/router';
 import { Composer } from '../session/Composer';
+import { voiceCallController } from '../lib/voiceCall';
 import { composerDrafts, restoreSourceFields } from '../lib/drafts';
 import { SourceCopy, SourceKindMenu } from '../components/TaskSources';
 import { sourcePlaceholder, validTaskSource, type WritableSourceKind } from '../lib/taskSources';
@@ -389,14 +391,21 @@ export function NewThreadPage({
     setPrefs((prev) => updateComposerPrefs(prev, activeAdapterId, { mode: next }));
 
   const submit = useMutation({
-    onMutate: () => composerDrafts.get('new-thread'),
-    mutationFn: async () => {
-      const goal = text.trim();
+    onMutate: (vars?: { voiceMessage?: string; voiceMode?: boolean; voiceCallGen?: number }) =>
+      vars?.voiceMode ? null : composerDrafts.get('new-thread'),
+    mutationFn: async (vars?: { voiceMessage?: string; voiceMode?: boolean; voiceCallGen?: number }) => {
+      const goal = (vars?.voiceMessage ?? text).trim();
+      const isVoice = Boolean(vars?.voiceMode);
+      const voiceCallGen = vars?.voiceCallGen;
+      if (isVoice && !voiceCallController.isCallGenActive(voiceCallGen)) {
+        return { kind: 'cancelled' as const };
+      }
       if (!machineHasReadyAgent || !activeAdapterId) {
         throw new Error('当前设备没有可用的 Agent，请先到设置或引导页接入本地 Agent');
       }
       const effectiveAdapter = activeAdapterId;
       const req: CreateTaskRequest = { goal };
+      if (isVoice) req.voiceMode = true;
       if (selectedMachine?.machineId) req.machineId = selectedMachine.machineId;
       if (effectiveAdapter) req.adapter = effectiveAdapter;
       const cfg: Record<string, string> = {};
@@ -409,7 +418,7 @@ export function NewThreadPage({
       }
       if (permMode && isFullBypassMode(permMode)) req.explicitFullPermission = true;
       if (Object.keys(cfg).length > 0) req.config = cfg;
-      if (attachments.length > 0) req.attachments = attachments;
+      if (!isVoice && attachments.length > 0) req.attachments = attachments;
       if (refIds.length > 0) req.referencedTaskIds = refIds;
 
       setPrefs((prev) => updateComposerPrefs(prev, effectiveAdapter, { model, effort, mode: permMode }));
@@ -424,14 +433,36 @@ export function NewThreadPage({
 
       if (m === 'pa') {
         const taskId = cachedHebi8Task(qc)?.taskId ?? (await api.getHebi8Main()).task.taskId;
+        if (isVoice && !voiceCallController.isCallGenActive(voiceCallGen)) {
+          return { kind: 'cancelled' as const };
+        }
+        let preSendBaselineSeq = boot.snapshotSeq ?? 0;
+        if (isVoice) {
+          const cachedTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
+          let freshTl: TaskTimelineResponse;
+          try {
+            freshTl = await api.getTaskTimeline(taskId);
+          } catch {
+            throw new Error('无法同步当前会话状态，已暂停语音自动发送，请重试');
+          }
+          if (!voiceCallController.isCallGenActive(voiceCallGen)) {
+            return { kind: 'cancelled' as const };
+          }
+          preSendBaselineSeq = Math.max(
+            preSendBaselineSeq,
+            cachedTl?.snapshotSeq ?? 0,
+            freshTl.snapshotSeq ?? 0,
+          );
+        }
         const res = await api.followup(taskId, {
           message: goal,
           mode: 'queue',
+          voiceMode: isVoice ? true : undefined,
           machineId: selectedMachine?.machineId,
           adapter: effectiveAdapter,
           config: Object.keys(cfg).length > 0 ? cfg : undefined,
           explicitFullPermission: req.explicitFullPermission,
-          attachments: attachments.length > 0 ? attachments : undefined,
+          attachments: !isVoice && attachments.length > 0 ? attachments : undefined,
           referencedTaskIds: refIds.length > 0 ? refIds : undefined,
         });
         return {
@@ -439,12 +470,19 @@ export function NewThreadPage({
           id: taskId,
           pid: PA_PROJECT_ID,
           dispatched: res?.pendingInput ? true : res?.dispatched,
+          voiceBaselineSeq: preSendBaselineSeq,
         };
       }
 
       if (m === 'chat') {
         const res = await api.createTask(SCRATCH_PROJECT_ID, req);
-        return { kind: 'task' as const, id: res.task.taskId, pid: SCRATCH_PROJECT_ID, dispatched: res.dispatched };
+        return {
+          kind: 'task' as const,
+          id: res.task.taskId,
+          pid: SCRATCH_PROJECT_ID,
+          dispatched: res.dispatched,
+          voiceBaselineSeq: 0,
+        };
       }
 
       if (!pid) throw new Error('请选择项目');
@@ -462,10 +500,17 @@ export function NewThreadPage({
       }));
       if (srcs.length) req.sources = srcs;
       const res = await api.createTask(pid, req);
-      return { kind: 'task' as const, id: res.task.taskId, pid, dispatched: res.dispatched };
+      return {
+        kind: 'task' as const,
+        id: res.task.taskId,
+        pid,
+        dispatched: res.dispatched,
+        voiceBaselineSeq: 0,
+      };
     },
-    onSuccess: (r, _, submitted) => {
-      if (composerDrafts.clearSubmitted('new-thread', submitted)) {
+    onSuccess: (r, vars, submitted) => {
+      if (r.kind === 'cancelled') return;
+      if (submitted && composerDrafts.clearSubmitted('new-thread', submitted)) {
         setText('');
         setRefIds([]);
         setMcps([]);
@@ -476,15 +521,27 @@ export function NewThreadPage({
         setSrcLabel('');
       }
       setOpenMenu(null);
-      if ('dispatched' in r && r.dispatched === false) {
-        toast('Hub 已入账 · 等待送达 Runner…');
-      }
       void qc.invalidateQueries({ queryKey: ['bootstrap'] });
       void qc.invalidateQueries({ queryKey: ['all-tasks'] });
       void qc.invalidateQueries({ queryKey: ['project-tasks', r.pid] });
       if (r.kind === 'pa') {
         void qc.invalidateQueries({ queryKey: ['hebi8-main'] });
         void qc.invalidateQueries({ queryKey: ['task-timeline', r.id] });
+      }
+      if (vars?.voiceMode) {
+        if (!voiceCallController.isCallGenActive(vars.voiceCallGen)) {
+          return;
+        }
+        if ('dispatched' in r && r.dispatched === false) {
+          toast('Hub 已入账 · 等待送达 Runner…');
+        }
+        if (r.id) {
+          voiceCallController.prepareHandoff(r.id, r.voiceBaselineSeq ?? 0, vars.voiceCallGen);
+        }
+      } else if ('dispatched' in r && r.dispatched === false) {
+        toast('Hub 已入账 · 等待送达 Runner…');
+      }
+      if (r.kind === 'pa') {
         navigate(paths.hebi8());
       } else {
         navigate(paths.session(r.id));
@@ -500,7 +557,15 @@ export function NewThreadPage({
     (m !== 'project' || !!pid) &&
     machineHasReadyAgent;
   const send = () => {
-    if (canSend) submit.mutate();
+    if (canSend) submit.mutate(undefined);
+  };
+  const sendVoice = async (utterance: string, callGen: number): Promise<void> => {
+    const clean = utterance.trim();
+    if (!clean || !ready || resting || hasLegacy || submit.isPending || !machineHasReadyAgent || (m === 'project' && !pid)) {
+      return;
+    }
+    if (!voiceCallController.isCallGenActive(callGen)) return;
+    await submit.mutateAsync({ voiceMessage: clean, voiceMode: true, voiceCallGen: callGen });
   };
   const copy = MODE_COPY[m];
 
@@ -893,6 +958,7 @@ export function NewThreadPage({
               voiceScopeKey="new-thread"
               voiceDraftKey="new-thread"
               voiceProject={project ?? null}
+              onVoiceSubmit={sendVoice}
               value={text}
               onChange={setText}
               onSubmit={send}

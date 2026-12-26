@@ -19,6 +19,7 @@ import type {
   ArmVerifyResponse,
   AudioPolishRequest,
   AudioPolishResponse,
+  AudioSpeechRequest,
   AudioTranscribeResponse,
   CreateArmRequestBody,
   CreateArmRequestResponse,
@@ -1486,6 +1487,40 @@ export const api = {
       method: 'POST',
       json: req,
     });
+  },
+
+  async synthesizeSpeech(req: AudioSpeechRequest, signal?: AbortSignal): Promise<Blob> {
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'X-Orbit-Request': '1',
+    });
+    const clientToken = getStoredClientToken();
+    const devToken = getStoredDevToken();
+    if (clientToken) {
+      headers.set('Authorization', `Bearer ${clientToken}`);
+    } else if (devToken) {
+      headers.set('X-Orbit-Dev-Token', devToken);
+    }
+    const resp = await fetch('/api/audio/speech', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(req),
+      credentials: apiCredentials(),
+      signal,
+    });
+    if (!resp.ok) {
+      let code = '';
+      let message = `语音合成失败 (HTTP ${resp.status})`;
+      try {
+        const body = (await resp.json()) as { code?: string; message?: string };
+        if (body.code) code = body.code;
+        if (body.message) message = body.message;
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new ApiError(resp.status, code, message);
+    }
+    return resp.blob();
   },
 
   enableTailscaleShare(req: TailscaleEnableRequest = {}): Promise<TailscaleEnableResponse> {

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, CornerDownLeft, Pencil, Undo2, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, AudioLines, CornerDownLeft, Pencil, Undo2, Zap } from 'lucide-react';
 import type { PendingInput } from '../generated/protocol';
 import { SteerIcon } from '../components/Icons';
 import { PromptAttachmentList } from '../components/MediaAttachments';
@@ -103,11 +103,13 @@ export function QueueBubbles({
                   : isInjectPending
                     ? '待并入…'
                     : '下一轮发出';
+        const isVoiceOrigin = it.payload?.voiceMode === true;
         return (
           <div
             key={it.inputId}
             data-pending-input-id={it.inputId}
             data-pending-mode={isInjectPending ? 'inject' : 'queue'}
+            data-voice-origin={isVoiceOrigin ? 'true' : undefined}
             className={`qb ${delegatedFromId ? 'is-delegated' : ''} ${isInjectPending ? 'is-inject-pending' : ''} ${editingId === it.inputId ? 'editing' : ''}`}
           >
             {delegatedFromId ? (
@@ -137,7 +139,14 @@ export function QueueBubbles({
                     <PromptAttachmentList attachments={pendingAttachments} align="end" />
                   )}
                   {(editingId === it.inputId || it.body.trim() || pendingAttachments.length === 0) && (
-                    <div className="bub">{editingId === it.inputId ? '正在下方编辑…' : it.body}</div>
+                    <div className="bub">
+                      {isVoiceOrigin && editingId !== it.inputId && (
+                        <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
+                          <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
+                        </span>
+                      )}
+                      {editingId === it.inputId ? '正在下方编辑…' : it.body}
+                    </div>
                   )}
                 </>
               );

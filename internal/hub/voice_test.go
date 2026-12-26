@@ -568,3 +568,413 @@ func TestAudioPolishKeyIsolationSuccessRedactionAndDefaultModel(t *testing.T) {
 		t.Fatalf("expected Authorization stripped across same-host cross-port 307 redirect, got %q", redirectedAuth)
 	}
 }
+
+func TestAudioSpeechProxyOriginIsolationRedactionAndWorkerRestriction(t *testing.T) {
+	t.Parallel()
+	s := newVoiceTestHub(t)
+
+	// 1. Unconfigured TTS returns 400 ERR_TTS_NOT_CONFIGURED.
+	unconfReq := httptest.NewRequest(http.MethodPost, "/api/audio/speech", strings.NewReader(`{"input":"hello"}`))
+	unconfReq.RemoteAddr = "127.0.0.1:4310"
+	unconfReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	unconfReq.Header.Set("X-Orbit-Request", "1")
+	unconfW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(unconfW, unconfReq)
+	if unconfW.Code != http.StatusBadRequest || !strings.Contains(unconfW.Body.String(), "ERR_TTS_NOT_CONFIGURED") {
+		t.Fatalf("expected 400 ERR_TTS_NOT_CONFIGURED, got %d %s", unconfW.Code, unconfW.Body.String())
+	}
+
+	// 2. Table-driven validation on TTS settings & /api/audio/speech inputs.
+	for _, tc := range []struct {
+		name     string
+		method   string
+		path     string
+		body     string
+		wantCode int
+		wantErr  string
+	}{
+		{"invalid tts endpoint scheme", http.MethodPatch, "/api/settings/voice", `{"ttsEndpointUrl":"file:///tmp/tts"}`, http.StatusBadRequest, "ERR_INVALID_TTS_ENDPOINT_URL"},
+		{"invalid tts spoken lang", http.MethodPatch, "/api/settings/voice", `{"ttsSpokenLang":"xx-ZZ"}`, http.StatusBadRequest, "ERR_INVALID_TTS_LANG"},
+		{"empty speech input", http.MethodPost, "/api/audio/speech", `{"input":"   "}`, http.StatusBadRequest, "ERR_EMPTY_TEXT"},
+		{"too long speech input", http.MethodPost, "/api/audio/speech", `{"input":"` + strings.Repeat("あ", maxVoiceSpeechRunes+1) + `"}`, http.StatusBadRequest, "ERR_TEXT_TOO_LONG"},
+		{"out of range speed", http.MethodPost, "/api/audio/speech", `{"input":"hi","speed":9.5}`, http.StatusBadRequest, "ERR_INVALID_SPEED"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.RemoteAddr = "127.0.0.1:4310"
+		req.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+		req.Header.Set("X-Orbit-Request", "1")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), tc.wantErr) {
+			t.Fatalf("%s: expected %d %s, got %d %s", tc.name, tc.wantCode, tc.wantErr, w.Code, w.Body.String())
+		}
+	}
+
+	// 3. Origin-bound key isolation: ASR key on origin A must NOT leak to distinct TTS origin B,
+	//    while explicit ttsEndpointUrl + apiKey binds origin to TTS B, strips auth across redirects,
+	//    and redacts secret in upstream errors.
+	asrKey := "sk-asr-origin-only-111"
+	ttsKey := "sk-tts-origin-only-222"
+	var (
+		ttsAuthSeen  string
+		ttsPathSeen  string
+		ttsModelSeen string
+		ttsVoiceSeen string
+		failTTS      bool
+	)
+	ttsSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		ttsAuthSeen = r.Header.Get("Authorization")
+		ttsPathSeen = r.URL.Path
+		var body struct {
+			Model string `json:"model"`
+			Voice string `json:"voice"`
+			Input string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		ttsModelSeen = body.Model
+		ttsVoiceSeen = body.Voice
+		if failTTS {
+			rw.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(rw, "bad key "+ttsKey)
+			return
+		}
+		rw.Header().Set("Content-Type", "audio/wav")
+		_, _ = rw.Write([]byte("RIFFfakewavpayload"))
+	}))
+	defer ttsSrv.Close()
+
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/audio/speech" {
+			rw.Header().Set("Content-Type", "audio/wav")
+			_, _ = rw.Write([]byte("RIFFsameorigintts"))
+			return
+		}
+		rw.WriteHeader(http.StatusOK)
+	}))
+	defer asrSrv.Close()
+
+	s.SetVoiceHooksForTest(nil, nil, ttsSrv.Client())
+
+	// Bind API key to ASR origin A while pointing TTS to distinct origin B.
+	patch := func(body string) protocol.VoiceSettingsView {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPatch, "/api/settings/voice", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4310"
+		req.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+		req.Header.Set("X-Orbit-Request", "1")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("PATCH /api/settings/voice failed: %d %s", w.Code, w.Body.String())
+		}
+		var v protocol.VoiceSettingsView
+		_ = json.Unmarshal(w.Body.Bytes(), &v)
+		return v
+	}
+
+	view := patch(`{"provider":"external","endpointUrl":"` + asrSrv.URL + `","apiKey":"` + asrKey + `","ttsEnabled":true,"ttsEndpointUrl":"` + ttsSrv.URL + `","ttsModel":"Irodori-TTS-v4.1-Small-MF-fp16","ttsVoice":"assistant-ja","ttsSpokenLang":"ja-JP"}`)
+	if !view.TTSEnabled || view.TTSModel != "Irodori-TTS-v4.1-Small-MF-fp16" || view.TTSVoice != "assistant-ja" || view.TTSSpokenLang != "ja-JP" {
+		t.Fatalf("unexpected saved TTS voice settings: %+v", view)
+	}
+
+	postSpeech := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/audio/speech", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4310"
+		req.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+		req.Header.Set("X-Orbit-Request", "1")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	w1 := postSpeech(`{"input":"確認が終わりました。"}`)
+	if w1.Code != http.StatusOK || w1.Header().Get("Content-Type") != "audio/wav" || w1.Body.String() != "RIFFfakewavpayload" {
+		t.Fatalf("expected 200 audio/wav from TTS proxy, got %d ct=%q body=%q", w1.Code, w1.Header().Get("Content-Type"), w1.Body.String())
+	}
+	if ttsPathSeen != "/v1/audio/speech" || ttsModelSeen != "Irodori-TTS-v4.1-Small-MF-fp16" || ttsVoiceSeen != "assistant-ja" {
+		t.Fatalf("unexpected TTS upstream request: path=%q model=%q voice=%q", ttsPathSeen, ttsModelSeen, ttsVoiceSeen)
+	}
+	if ttsAuthSeen != "" {
+		t.Fatalf("ASR API key leaked cross-origin to distinct TTS server: %q", ttsAuthSeen)
+	}
+
+	// Clearing ttsEndpointUrl while provider=external falls back same-origin to ASR endpointUrl/v1/audio/speech.
+	patch(`{"ttsEndpointUrl":""}`)
+	wFallback := postSpeech(`{"input":"same origin fallback"}`)
+	if wFallback.Code != http.StatusOK || wFallback.Body.String() != "RIFFsameorigintts" {
+		t.Fatalf("expected same-origin external TTS fallback, got %d %q", wFallback.Code, wFallback.Body.String())
+	}
+
+	// Native mode + explicit ttsEndpointUrl + apiKey binds origin to TTS server and redacts errors.
+	patch(`{"provider":"native","endpointUrl":"","ttsEndpointUrl":"` + ttsSrv.URL + `","apiKey":"` + ttsKey + `"}`)
+	ttsAuthSeen = ""
+	w2 := postSpeech(`{"input":"bound key test"}`)
+	if w2.Code != http.StatusOK || ttsAuthSeen != "Bearer "+ttsKey {
+		t.Fatalf("expected bound TTS API key sent, code=%d auth=%q", w2.Code, ttsAuthSeen)
+	}
+
+	failTTS = true
+	wErr := postSpeech(`{"input":"redact error"}`)
+	if wErr.Code != http.StatusBadGateway || strings.Contains(wErr.Body.String(), ttsKey) || !strings.Contains(wErr.Body.String(), "[REDACTED]") {
+		t.Fatalf("expected 502 with redacted apiKey, got %d %s", wErr.Code, wErr.Body.String())
+	}
+	failTTS = false
+
+	// Cross-port redirect must strip Authorization.
+	var redirectAuth string
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		redirectAuth = r.Header.Get("Authorization")
+		rw.Header().Set("Content-Type", "audio/wav")
+		_, _ = rw.Write([]byte("RIFFredirected"))
+	}))
+	defer redirectTarget.Close()
+	redirectHop := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		http.Redirect(rw, r, redirectTarget.URL+"/v1/audio/speech", http.StatusTemporaryRedirect)
+	}))
+	defer redirectHop.Close()
+
+	patch(`{"provider":"native","endpointUrl":"","ttsEndpointUrl":"` + redirectHop.URL + `","apiKey":"` + ttsKey + `"}`)
+	wRedir := postSpeech(`{"input":"redirect test"}`)
+	if wRedir.Code != http.StatusOK || redirectAuth != "" {
+		t.Fatalf("expected Authorization stripped across redirect, code=%d auth=%q", wRedir.Code, redirectAuth)
+	}
+
+	// Legacy row (APIKey set, APIKeyOrigin empty, EndpointURL on origin A): PATCHing only ttsEndpointUrl
+	// on origin B MUST freeze APIKeyOrigin to origin A and NEVER send the old ASR key to origin B.
+	legacyKey := "sk-legacy-asr-secret-key"
+	var legacyTTSAuth string
+	legacyTTSSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		legacyTTSAuth = r.Header.Get("Authorization")
+		rw.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = rw.Write([]byte("RIFFmockwav"))
+	}))
+	defer legacyTTSSrv.Close()
+	if _, _, err := s.store.UpdateVoiceSettings(t.Context(), "owner", func(cur *store.VoiceSettings) error {
+		cur.Provider = protocol.VoiceProviderExternal
+		cur.EndpointURL = "http://127.0.0.1:8765/v1/audio/transcriptions"
+		cur.APIKey = legacyKey
+		cur.APIKeyOrigin = ""
+		cur.TTSEndpointURL = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	patch(`{"ttsEnabled":true,"ttsEndpointUrl":"` + legacyTTSSrv.URL + `"}`)
+	wLegacy := postSpeech(`{"input":"legacy origin check"}`)
+	if wLegacy.Code != http.StatusOK || wLegacy.Header().Get("Content-Type") != "audio/wav" {
+		t.Fatalf("expected 200 audio/wav fallback for octet-stream, got %d ct=%q body=%s", wLegacy.Code, wLegacy.Header().Get("Content-Type"), wLegacy.Body.String())
+	}
+	if legacyTTSAuth != "" {
+		t.Fatalf("legacy ASR key leaked to cross-origin TTS endpoint: Authorization=%q", legacyTTSAuth)
+	}
+	vsAfterLegacy, err := s.store.GetVoiceSettings(t.Context())
+	if err != nil || vsAfterLegacy.APIKeyOrigin != "http://127.0.0.1:8765" {
+		t.Fatalf("expected legacy APIKeyOrigin frozen to pre-PATCH ASR origin, got %q (err=%v)", vsAfterLegacy.APIKeyOrigin, err)
+	}
+
+	// HTTP 200 responses that echo the API key (body or header) or return non-audio error payloads
+	// MUST be rejected with 502 and zero secret leakage.
+	leakKey := "sk-tts-200-leak-secret"
+	var badMode string
+	bad200Srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		switch badMode {
+		case "json_with_secret":
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(rw, `{"error":"invalid key `+leakKey+`"}`)
+		case "audio_body_with_secret":
+			rw.Header().Set("Content-Type", "audio/wav")
+			_, _ = io.WriteString(rw, "RIFF"+leakKey)
+		case "header_with_secret":
+			rw.Header().Set("Content-Type", "audio/wav")
+			rw.Header().Set("X-Upstream-Debug", "token="+leakKey)
+			_, _ = rw.Write([]byte("RIFFmockwav"))
+		case "plain_text_error":
+			rw.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(rw, "model warming up")
+		case "json_mislabeled_audio":
+			rw.Header().Set("Content-Type", "audio/wav")
+			_, _ = io.WriteString(rw, `{"error":"bad request"}`)
+		case "empty_ct_valid_audio":
+			rw.Header()["Content-Type"] = nil
+			_, _ = rw.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		}
+	}))
+	defer bad200Srv.Close()
+	patch(`{"provider":"native","endpointUrl":"","ttsEndpointUrl":"` + bad200Srv.URL + `","apiKey":"` + leakKey + `"}`)
+
+	for _, tc := range []struct {
+		mode     string
+		wantCode int
+	}{
+		{"json_with_secret", http.StatusBadGateway},
+		{"audio_body_with_secret", http.StatusBadGateway},
+		{"header_with_secret", http.StatusBadGateway},
+		{"plain_text_error", http.StatusBadGateway},
+		{"json_mislabeled_audio", http.StatusBadGateway},
+		{"empty_ct_valid_audio", http.StatusOK},
+	} {
+		badMode = tc.mode
+		rec := postSpeech(`{"input":"probe"}`)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("mode=%s expected status %d, got %d body=%s", tc.mode, tc.wantCode, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), leakKey) {
+			t.Fatalf("mode=%s leaked secret in response body: %s", tc.mode, rec.Body.String())
+		}
+		if tc.wantCode == http.StatusOK && rec.Header().Get("Content-Type") != "audio/wav" {
+			t.Fatalf("mode=%s expected audio/wav fallback, got %q", tc.mode, rec.Header().Get("Content-Type"))
+		}
+	}
+
+	// Worker-bound ock_ token MUST receive 403 ERR_WORKER_RESTRICTED on POST /api/audio/speech.
+	now := time.Now().UnixMilli()
+	if _, err := s.store.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, role, capabilities_json, resources_json, updated_at)
+		VALUES ('worker-tts-node', 'remote_ws', 'online', 'worker', '["aux"]', '{}', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	workerToken, _, err := s.store.CreateClientToken(t.Context(), "worker-cli", "cli", "worker-tts-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wReq := httptest.NewRequest(http.MethodPost, "/api/audio/speech", strings.NewReader(`{"input":"hi"}`))
+	wReq.RemoteAddr = "127.0.0.1:5000"
+	wReq.Header.Set("Authorization", "Bearer "+workerToken)
+	wRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(wRec, wReq)
+	if wRec.Code != http.StatusForbidden || !strings.Contains(wRec.Body.String(), "ERR_WORKER_RESTRICTED") {
+		t.Fatalf("worker POST /api/audio/speech expected 403 ERR_WORKER_RESTRICTED, got %d %s", wRec.Code, wRec.Body.String())
+	}
+}
+
+func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := newVoiceTestHub(t)
+
+	// 1. SayPayload trims spoken and enforces 4000-rune cap cleanly.
+	pOk := protocol.SayPayload("中文正文", "", true, "  日本語テスト  ")
+	if pOk["spoken"] != "日本語テスト" {
+		t.Fatalf("expected trimmed spoken in SayPayload, got %+v", pOk)
+	}
+	pTooLong := protocol.SayPayload("中文正文", "", false, strings.Repeat("あ", protocol.MaxVoiceSpokenRunes+1))
+	if _, exists := pTooLong["spoken"]; exists {
+		t.Fatalf("expected >4000 rune spoken omitted from SayPayload, got %+v", pTooLong)
+	}
+
+	// 2. Seed machine + voice settings with ja-JP spoken language.
+	now := time.Now().UnixMilli()
+	if _, err := s.store.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, capabilities_json, resources_json, adapters_json, updated_at)
+		VALUES ('hub-node', 'local_ws', 'online', '["primary-dev"]', '{}', '["agy"]', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.store.UpdateVoiceSettings(ctx, "owner", func(cur *store.VoiceSettings) error {
+		cur.TTSEnabled = true
+		cur.TTSSpokenLang = "ja-JP"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. CreateTask with voiceMode=true persists in trigger_payload_json (zero new columns) and projects onto AttemptView.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/projects/_scratch/tasks", strings.NewReader(`{"goal":"检查语音模式配置","voiceMode":true}`))
+	createReq.RemoteAddr = "127.0.0.1:4310"
+	createReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	createReq.Header.Set("X-Orbit-Request", "1")
+	createW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(createW, createReq)
+	if createW.Code != http.StatusCreated {
+		t.Fatalf("CreateTask voiceMode status=%d body=%s", createW.Code, createW.Body.String())
+	}
+	var created protocol.CreateTaskResponse
+	if err := json.Unmarshal(createW.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Attempt == nil || !created.Attempt.VoiceMode {
+		t.Fatalf("expected Attempt.VoiceMode=true on CreateTask response, got %+v", created.Attempt)
+	}
+
+	// Verify dispatch frame injects balanced <turn_presence> voice contract with ja-JP and fits reserve budget.
+	attRec, err := s.store.GetAttemptRecord(ctx, created.Attempt.AttemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchProj, err := s.store.GetProject(ctx, protocol.ScratchProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	df, err := s.buildAttemptDispatchFrame(ctx, attRec, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(df.Prompt, `<turn_presence mode="human_present">`) || !strings.Contains(df.Prompt, "ja-JP") || !strings.Contains(df.Prompt, "</turn_presence>") {
+		t.Fatalf("expected voice-mode <turn_presence> with ja-JP in dispatch Prompt, got:\n%s", df.Prompt)
+	}
+	if !strings.Contains(df.SystemPromptAppend, "ja-JP") || !strings.Contains(df.SystemPromptAppend, "spoken") {
+		t.Fatalf("expected voice spoken guidance in SystemPromptAppend, got:\n%s", df.SystemPromptAppend)
+	}
+	reserve := maxTurnPresenceReserveUnits()
+	for _, mode := range []string{protocol.TurnPresenceHumanPresent, protocol.TurnPresenceHebi8Human} {
+		need := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP")+"\n\n") + 1
+		if reserve < need {
+			t.Fatalf("maxTurnPresenceReserveUnits()=%d < voice mode %q need=%d", reserve, mode, need)
+		}
+	}
+
+	// 4. Followup while busy with voiceMode=true persists in task_pending_inputs.payload_json and projects into InTurnInput.
+	fReq := httptest.NewRequest(http.MethodPost, "/api/tasks/"+created.Task.TaskID+"/followup", strings.NewReader(`{"message":"顺便查下超时日志","mode":"inject","voiceMode":true}`))
+	fReq.RemoteAddr = "127.0.0.1:4310"
+	fReq.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+	fReq.Header.Set("X-Orbit-Request", "1")
+	fW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(fW, fReq)
+	if fW.Code != http.StatusAccepted {
+		t.Fatalf("busy followup voiceMode status=%d body=%s", fW.Code, fW.Body.String())
+	}
+	var fResp protocol.FollowupTaskResponse
+	_ = json.Unmarshal(fW.Body.Bytes(), &fResp)
+	if fResp.PendingInput == nil || fResp.PendingInput.Payload["voiceMode"] != true {
+		t.Fatalf("expected pendingInput.payload.voiceMode=true, got %+v", fResp.PendingInput)
+	}
+	drained, _, _, err := s.store.DrainInTurnHumanInputs(ctx, created.Task.TaskID, created.Attempt.AttemptID, "agy_hook", 0)
+	if err != nil || len(drained) != 1 {
+		t.Fatalf("DrainInTurnHumanInputs err=%v drained=%+v", err, drained)
+	}
+	tl, err := s.store.GetTaskTimeline(ctx, created.Task.TaskID, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tl.Attempts) != 1 || !tl.Attempts[0].VoiceMode {
+		t.Fatalf("expected timeline attempt VoiceMode=true, got %+v", tl.Attempts)
+	}
+	if len(tl.InTurnInputs) != 1 || !tl.InTurnInputs[0].VoiceMode {
+		t.Fatalf("expected timeline inTurnInput VoiceMode=true, got %+v", tl.InTurnInputs)
+	}
+
+	// 5. handleRunnerDelegateBusSay with single-emoji body + reply_to + non-empty spoken MUST NOT
+	//    take the single-emoji reverse-reaction shortcut (writes normal bus_say acp.message_batch with spoken).
+	sayBody := `{"callerTaskId":"` + created.Task.TaskID + `","callerAttemptId":"` + created.Attempt.AttemptID + `","to":"user","body":"👍","reply_to":"msg_react_1","spoken":"はい、承知しました。"}`
+	sayReq := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-say", strings.NewReader(sayBody))
+	sayReq.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	sayW := httptest.NewRecorder()
+	s.handleRunnerDelegateBusSay(sayW, sayReq)
+	if sayW.Code != http.StatusOK || !strings.Contains(sayW.Body.String(), `"delivered":"user"`) {
+		t.Fatalf("expected delivered=user (not user_reaction) when spoken is non-empty, got %d %s", sayW.Code, sayW.Body.String())
+	}
+	rawEvs, err := s.store.ListAttemptRawEvents(ctx, created.Attempt.AttemptID, 0, 50)
+	if err != nil {
+		t.Fatalf("ListAttemptRawEvents: %v", err)
+	}
+	foundSpoken := false
+	for _, ev := range rawEvs {
+		if ev.Kind == protocol.EventACPMessageBatch && ev.Payload["source"] == "bus_say" && ev.Payload["spoken"] == "はい、承知しました。" {
+			foundSpoken = true
+		}
+	}
+	if !foundSpoken {
+		t.Fatalf("expected bus_say event with spoken persisted, got %+v", rawEvs)
+	}
+}
