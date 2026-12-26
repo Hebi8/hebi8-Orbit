@@ -3,7 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { api } from '../src/lib/api';
+import { api, ApiError } from '../src/lib/api';
+import { formatMCPArgsInput, isValidMCPHttpUrl, parseMCPArgsInput } from '../src/lib/mcp';
 import { createPreviewApi } from '../src/preview/api';
 import { SettingsMachinesSection } from '../src/pages/settings/SettingsMachinesSection';
 
@@ -521,5 +522,438 @@ describe('SettingsMachinesSection Passkey elevation UI', () => {
       window.mygo = origMygo;
       Object.defineProperty(window, 'location', { configurable: true, value: origLoc });
     }
+  });
+});
+
+describe('SettingsMachinesSection MachineMcpBlock UI', () => {
+  let container;
+  let root;
+  const origFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    globalThis.fetch = origFetch;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it('parses and formats MCP stdio arguments with spaces and quotes cleanly and rejects hostless URLs', () => {
+    const parsed = parseMCPArgsInput('-y "blender mcp" --flag=\'a b\' plain');
+    expect(parsed).toEqual(['-y', 'blender mcp', '--flag=a b', 'plain']);
+    expect(parseMCPArgsInput(formatMCPArgsInput(parsed))).toEqual(parsed);
+    expect(isValidMCPHttpUrl('https://mcp.example.com/rpc')).toBe(true);
+    expect(isValidMCPHttpUrl('http://127.0.0.1:8090/mcp')).toBe(true);
+    expect(isValidMCPHttpUrl('https://:443/mcp')).toBe(false);
+    expect(isValidMCPHttpUrl('javascript:alert(1)')).toBe(false);
+  });
+
+  it('renders read-only MCP chips on worker cards and makes zero /mcps API calls', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Unexpected live fetch in offline test');
+    });
+    globalThis.fetch = fetchSpy;
+
+    const getCatalogSpy = vi.spyOn(api, 'getMachineMCPCatalog');
+    const machines = [
+      {
+        machineId: 'worker-1',
+        displayName: 'Worker Node',
+        role: 'worker',
+        transportMode: 'remote_ws',
+        status: 'online',
+        hasCredentials: true,
+        capabilities: [],
+        runnerCapabilities: ['mcp_catalog_v1'],
+        availableMcps: ['postgres-ro'],
+        resources: {},
+        updatedAt: Date.now(),
+      },
+    ];
+    vi.spyOn(api, 'listMachines').mockResolvedValue(machines);
+    vi.spyOn(api, 'getArmStatus').mockResolvedValue({ passkeyEnrolled: false, rpId: 'localhost' });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsMachinesSection, {
+            machines,
+            actualHubMachineId: 'hub-node',
+            effectiveLocalId: 'hub-node',
+            expandedMachine: 'worker-1',
+            onToggleMachine: () => {},
+            onClearExpanded: () => {},
+            onOpenPair: () => {},
+            onRefreshAll: vi.fn(),
+          }),
+        ),
+      );
+      await flush(15);
+    });
+
+    expect(container.textContent).toContain('按需 MCP（@mcp:）');
+    expect(container.textContent).toContain('受限节点仅只读展示本机已启用项');
+    expect(container.textContent).toContain('postgres-ro');
+    expect(container.textContent).not.toContain('添加 / 粘贴 JSON');
+    expect(getCatalogSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('supports toggle, JSON snippet import, masked secret edit, and 2-step delete without persisting secrets or calling window.confirm', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Unexpected live fetch in offline test');
+    });
+    globalThis.fetch = fetchSpy;
+    const origConfirm = window.confirm;
+    const confirmSpy = vi.fn(() => {
+      throw new Error('window.confirm must never be used');
+    });
+    window.confirm = confirmSpy;
+
+    try {
+      const preview = createPreviewApi(Date.now(), false);
+      const boot = await preview.bootstrap();
+      const machines = boot.machines;
+
+      vi.spyOn(api, 'listMachines').mockImplementation(async () => (await preview.bootstrap()).machines);
+      vi.spyOn(api, 'getArmStatus').mockImplementation(preview.getArmStatus);
+      vi.spyOn(api, 'getMachineMCPCatalog').mockImplementation(preview.getMachineMCPCatalog);
+      vi.spyOn(api, 'upsertMachineMCP').mockImplementation(preview.upsertMachineMCP);
+      vi.spyOn(api, 'importMachineMCPs').mockImplementation(preview.importMachineMCPs);
+      vi.spyOn(api, 'deleteMachineMCP').mockImplementation(preview.deleteMachineMCP);
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(['bootstrap'], boot);
+      qc.setQueryData(['machines'], machines);
+
+      await act(async () => {
+        root.render(
+          createElement(
+            QueryClientProvider,
+            { client: qc },
+            createElement(SettingsMachinesSection, {
+              machines,
+              actualHubMachineId: 'hub-node',
+              effectiveLocalId: 'hub-node',
+              expandedMachine: 'hub-node',
+              onToggleMachine: () => {},
+              onClearExpanded: () => {},
+              onOpenPair: () => {},
+              onRefreshAll: vi.fn(),
+            }),
+          ),
+        );
+        await flush(25);
+      });
+
+      // Loaded catalog displays both enabled and disabled entries, key counts, and zero secret values.
+      expect(container.textContent).toContain('chrome-devtools');
+      expect(container.textContent).toContain('postgres-ro');
+      expect(container.textContent).toContain('docs-http');
+      expect(container.textContent).toContain('ENV ×1');
+      expect(container.textContent).toContain('HEADER ×1');
+      expect(container.textContent).not.toContain('preview-placeholder-secret');
+      expect(container.textContent).not.toContain('preview-token');
+
+      // 1. Toggle disabled docs-http switch -> becomes enabled and updates bootstrap/machines cache immediately.
+      const docsSwitch = container.querySelector('button[role="switch"][aria-label="启用 docs-http"]');
+      expect(docsSwitch).toBeTruthy();
+      expect(docsSwitch.getAttribute('aria-checked')).toBe('false');
+      await act(async () => {
+        docsSwitch.click();
+        await flush(25);
+      });
+      expect(container.querySelector('button[role="switch"][aria-label="启用 docs-http"]')?.getAttribute('aria-checked')).toBe('true');
+      const updatedBoot = qc.getQueryData(['bootstrap']);
+      expect(updatedBoot.machines.find((m) => m.machineId === 'hub-node')?.availableMcps).toContain('docs-http');
+
+      // 2. Open "+ 添加 / 粘贴 JSON" and import a README snippet containing a secret env value.
+      const addBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 / 粘贴 JSON'));
+      expect(addBtn).toBeTruthy();
+      await act(async () => {
+        addBtn.click();
+        await flush(10);
+      });
+      const ta = container.querySelector('textarea[aria-label="粘贴 MCP JSON"]');
+      expect(ta).toBeTruthy();
+      const secretVal = 'canary-ui-secret-999';
+      const nativeTaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      await act(async () => {
+        nativeTaSetter.call(ta, `"blender": { "command": "uvx", "args": ["blender-mcp"], "env": { "BLENDER_TOKEN": "${secretVal}" } },`);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        await flush(10);
+      });
+      const importBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('导入并保存'));
+      expect(importBtn).toBeTruthy();
+      await act(async () => {
+        importBtn.click();
+        await flush(25);
+      });
+      expect(container.textContent).toContain('blender');
+      expect(container.textContent).not.toContain(secretVal);
+      expect(JSON.stringify(window.localStorage)).not.toContain(secretVal);
+      expect(container.querySelector('textarea[aria-label="粘贴 MCP JSON"]')).toBeNull();
+
+      // 3. Edit postgres-ro via form: row switch is disabled while editing (preventing stale re-enable),
+      // existing DATABASE_URL masked pill shown, add a password env var, preserve unchanged secret.
+      const pgRow = container.querySelector('[data-mcp-server="postgres-ro"]');
+      expect(pgRow).toBeTruthy();
+      const editBtn = [...pgRow.querySelectorAll('button')].find((b) => b.textContent?.includes('编辑'));
+      expect(editBtn).toBeTruthy();
+      await act(async () => {
+        editBtn.click();
+        await flush(10);
+      });
+      const pgRowSwitch = container.querySelector('button[role="switch"][aria-label="启用 postgres-ro"]');
+      expect(pgRowSwitch?.disabled).toBe(true);
+      expect(container.textContent).toContain('DATABASE_URL');
+      expect(container.textContent).toContain('••••••');
+      const addVarBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('添加变量'));
+      expect(addVarBtn).toBeTruthy();
+      await act(async () => {
+        addVarBtn.click();
+        await flush(10);
+      });
+      const keyInput = container.querySelector('input[aria-label="环境变量名"]');
+      const valInput = container.querySelector('input[aria-label="环境变量值"]');
+      expect(keyInput).toBeTruthy();
+      expect(valInput?.getAttribute('type')).toBe('password');
+      const nativeInputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const formSecret = 'canary-form-secret-888';
+      await act(async () => {
+        nativeInputSetter.call(keyInput, 'EXTRA_TOKEN');
+        keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+        nativeInputSetter.call(valInput, formSecret);
+        valInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await flush(10);
+      });
+      const editorEl = container.querySelector('[data-mcp-editor="edit"]');
+      const saveBtn = [...editorEl.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+      expect(saveBtn).toBeTruthy();
+      await act(async () => {
+        saveBtn.click();
+        await flush(25);
+      });
+      expect(container.querySelector('[data-mcp-server="postgres-ro"]')?.textContent).toContain('ENV ×2');
+      expect(container.textContent).not.toContain(formSecret);
+      expect(JSON.stringify(window.localStorage)).not.toContain(formSecret);
+
+      // 4. Inline 2-step delete (first click shows 确认移除, second click deletes, zero window.confirm).
+      const delBtn = container.querySelector('button[aria-label="移除 chrome-devtools"]');
+      expect(delBtn).toBeTruthy();
+      await act(async () => {
+        delBtn.click();
+        await flush(10);
+      });
+      const confirmBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('确认移除'));
+      expect(confirmBtn).toBeTruthy();
+      await act(async () => {
+        confirmBtn.click();
+        await flush(25);
+      });
+      expect(container.querySelector('[data-mcp-server="chrome-devtools"]')).toBeNull();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      window.confirm = origConfirm;
+    }
+  });
+
+  it('falls back gracefully to read-only availableMcps when runner lacks mcp_catalog_v1 (501)', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Unexpected live fetch in offline test');
+    });
+    globalThis.fetch = fetchSpy;
+
+    const machines = [
+      {
+        machineId: 'legacy-full',
+        displayName: 'Legacy Full',
+        role: 'full',
+        transportMode: 'remote_ws',
+        status: 'online',
+        hasCredentials: true,
+        capabilities: [],
+        availableMcps: ['postgres-ro'],
+        resources: {},
+        updatedAt: Date.now(),
+      },
+    ];
+    vi.spyOn(api, 'listMachines').mockResolvedValue(machines);
+    vi.spyOn(api, 'getArmStatus').mockResolvedValue({ passkeyEnrolled: false, rpId: 'localhost' });
+    vi.spyOn(api, 'getMachineMCPCatalog').mockRejectedValue(
+      new ApiError(501, 'ERR_CAPABILITY_UNSUPPORTED', 'unsupported'),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsMachinesSection, {
+            machines,
+            actualHubMachineId: 'hub-node',
+            effectiveLocalId: 'hub-node',
+            expandedMachine: 'legacy-full',
+            onToggleMachine: () => {},
+            onClearExpanded: () => {},
+            onOpenPair: () => {},
+            onRefreshAll: vi.fn(),
+          }),
+        ),
+      );
+      await flush(25);
+    });
+
+    expect(container.textContent).toContain('暂不支持远程管理 mcp.json');
+    expect(container.textContent).toContain('postgres-ro');
+    expect(container.textContent).not.toContain('添加 / 粘贴 JSON');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('clears stdio secret draft rows when switching transport to HTTP/SSE and enforces strict preview import validation', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Unexpected live fetch in offline test');
+    });
+    globalThis.fetch = fetchSpy;
+
+    const preview = createPreviewApi(Date.now(), false);
+    const boot = await preview.bootstrap();
+    const machines = boot.machines;
+
+    // Preview import matches Runner atomic strict validation (rejects hostless URL, non-string args/env).
+    await expect(
+      preview.importMachineMCPs('hub-node', { rawJson: '{"no-host":{"type":"http","url":"https://:443/mcp"}}' }),
+    ).rejects.toThrow();
+    await expect(
+      preview.importMachineMCPs('hub-node', { rawJson: '{"bad-args":{"command":"uvx","args":[123]}}' }),
+    ).rejects.toThrow();
+    await expect(
+      preview.importMachineMCPs('hub-node', { rawJson: '{"bad-env":{"command":"uvx","env":{"PORT":8080}}}' }),
+    ).rejects.toThrow();
+
+    vi.spyOn(api, 'listMachines').mockImplementation(async () => (await preview.bootstrap()).machines);
+    vi.spyOn(api, 'getArmStatus').mockImplementation(preview.getArmStatus);
+    vi.spyOn(api, 'getMachineMCPCatalog').mockImplementation(preview.getMachineMCPCatalog);
+    const upsertSpy = vi.spyOn(api, 'upsertMachineMCP').mockImplementation(preview.upsertMachineMCP);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(SettingsMachinesSection, {
+            machines,
+            actualHubMachineId: 'hub-node',
+            effectiveLocalId: 'hub-node',
+            expandedMachine: 'hub-node',
+            onToggleMachine: () => {},
+            onClearExpanded: () => {},
+            onOpenPair: () => {},
+            onRefreshAll: vi.fn(),
+          }),
+        ),
+      );
+      await flush(25);
+    });
+
+    const addBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 / 粘贴 JSON'));
+    await act(async () => {
+      addBtn.click();
+      await flush(10);
+    });
+    const formTab = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '表单添加');
+    await act(async () => {
+      formTab.click();
+      await flush(10);
+    });
+
+    const nativeInputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const nameInput = container.querySelector('input[aria-label="MCP 名称"]');
+    await act(async () => {
+      nativeInputSetter.call(nameInput, 'remote-api');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flush(5);
+    });
+
+    // Add a stdio env secret draft, then switch transport to http -> draft MUST be cleared and NOT sent as setHeaders.
+    const addVarBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('添加变量'));
+    await act(async () => {
+      addVarBtn.click();
+      await flush(5);
+    });
+    const envKeyInput = container.querySelector('input[aria-label="环境变量名"]');
+    const envValInput = container.querySelector('input[aria-label="环境变量值"]');
+    await act(async () => {
+      nativeInputSetter.call(envKeyInput, 'LOCAL_DB_PASSWORD');
+      envKeyInput.dispatchEvent(new Event('input', { bubbles: true }));
+      nativeInputSetter.call(envValInput, 'never-send-over-http');
+      envValInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flush(5);
+    });
+
+    const editor = container.querySelector('[data-mcp-editor="add"]');
+    const httpBtn = [...editor.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'http');
+    await act(async () => {
+      httpBtn.click();
+      await flush(10);
+    });
+    expect(container.querySelector('input[aria-label="Header 名"]')).toBeNull();
+
+    const urlInput = container.querySelector('input[aria-label="服务 URL"]');
+    await act(async () => {
+      nativeInputSetter.call(urlInput, 'https://mcp.example.com/remote');
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flush(5);
+    });
+
+    // Verify http -> sse preserves header drafts (same transport family).
+    const addHdrBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 Header'));
+    await act(async () => {
+      addHdrBtn.click();
+      await flush(5);
+    });
+    const hdrKeyInput = container.querySelector('input[aria-label="Header 名"]');
+    const hdrValInput = container.querySelector('input[aria-label="Header 值"]');
+    await act(async () => {
+      nativeInputSetter.call(hdrKeyInput, 'X-API-Key');
+      hdrKeyInput.dispatchEvent(new Event('input', { bubbles: true }));
+      nativeInputSetter.call(hdrValInput, 'sse-hdr-token');
+      hdrValInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flush(5);
+    });
+    const sseBtn = [...editor.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'sse');
+    await act(async () => {
+      sseBtn.click();
+      await flush(5);
+    });
+    expect(container.querySelector('input[aria-label="Header 名"]')?.value).toBe('X-API-Key');
+
+    const saveBtn = [...editor.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    await act(async () => {
+      saveBtn.click();
+      await flush(25);
+    });
+
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    const [, savedName, savedReq] = upsertSpy.mock.calls[0];
+    expect(savedName).toBe('remote-api');
+    expect(savedReq.type).toBe('sse');
+    expect(savedReq.setHeaders).toEqual({ 'X-API-Key': 'sse-hdr-token' });
+    expect(savedReq.setHeaders).not.toHaveProperty('LOCAL_DB_PASSWORD');
+    expect(savedReq.setEnv).toBeUndefined();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

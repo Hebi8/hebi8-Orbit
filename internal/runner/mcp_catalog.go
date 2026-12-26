@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,10 +29,6 @@ type mcpPrecheckError struct {
 
 func (e *mcpPrecheckError) Error() string { return e.err.Error() }
 func (e *mcpPrecheckError) Unwrap() error { return e.err }
-
-type mcpJSONFile struct {
-	MCPServers map[string]mcpJSONEntry `json:"mcpServers"`
-}
 
 type mcpJSONEntry struct {
 	Type     string            `json:"type,omitempty"`
@@ -72,6 +69,701 @@ func (r *Runner) effectiveMergedPATH() string {
 		}
 	}
 	return os.Getenv("PATH")
+}
+
+// mcpCatalogError marks a structured local MCP catalog validation or I/O error
+// with a stable API error code and a secret-free message.
+type mcpCatalogError struct {
+	code string
+	msg  string
+}
+
+func (e *mcpCatalogError) Error() string { return e.msg }
+
+// mcpCatalogRPCError maps catalog errors to wire-safe RPC error codes and messages,
+// ensuring raw OS filesystem paths or home directories never cross the Runner->Hub boundary.
+func mcpCatalogRPCError(err error) (code, msg string) {
+	var ce *mcpCatalogError
+	if errors.As(err, &ce) && ce != nil && ce.code != "" {
+		return ce.code, ce.msg
+	}
+	slog.Warn("runner: local MCP catalog RPC failed", "err", err)
+	return "ERR_MCP_CATALOG", "failed to access local mcp.json"
+}
+
+func replyMCPCatalogRPC(res *protocol.RunnerRPCResultFrame, out protocol.MachineMCPCatalogResponse, err error) {
+	if err != nil {
+		code, msg := mcpCatalogRPCError(err)
+		res.Error = msg
+		res.Data = map[string]any{"errorCode": code}
+		return
+	}
+	res.OK = true
+	raw, _ := json.Marshal(out)
+	_ = json.Unmarshal(raw, &res.Data)
+}
+
+func sanitizeMCPConfigPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	cleanPath := filepath.Clean(path)
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cleanHome := filepath.Clean(home)
+		if cleanPath == cleanHome {
+			return "~"
+		}
+		if rel, rErr := filepath.Rel(cleanHome, cleanPath); rErr == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "~/" + filepath.ToSlash(rel)
+		}
+		// Fallback when symlink resolution differs (e.g. /var -> /private/var on macOS).
+		if evalHome, hErr := filepath.EvalSymlinks(cleanHome); hErr == nil && evalHome != "" {
+			evalDir, dErr := filepath.EvalSymlinks(filepath.Dir(cleanPath))
+			if dErr == nil && evalDir != "" {
+				evalPath := filepath.Join(evalDir, filepath.Base(cleanPath))
+				if evalPath == evalHome {
+					return "~"
+				}
+				if rel, rErr := filepath.Rel(evalHome, evalPath); rErr == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return "~/" + filepath.ToSlash(rel)
+				}
+			}
+		}
+	}
+	return filepath.ToSlash(cleanPath)
+}
+
+func sanitizeMCPJSONError(err error) string {
+	var synErr *json.SyntaxError
+	if errors.As(err, &synErr) {
+		return fmt.Sprintf("invalid JSON syntax at byte %d", synErr.Offset)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) && typeErr.Field != "" {
+		return fmt.Sprintf("invalid JSON field %q", typeErr.Field)
+	}
+	return "invalid JSON format"
+}
+
+func sortedMapKeys(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func validateMCPHTTPURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: "url is required for http/sse MCP server"}
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return "", &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: "invalid MCP server URL"}
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(parsed.Hostname()) == "" {
+		return "", &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: "MCP server URL must use http:// or https:// with a non-empty hostname"}
+	}
+	return u, nil
+}
+
+func mergeMCPSecretMap(existing map[string]string, deleteKeys []string, setMap map[string]string, label string) (map[string]string, error) {
+	out := make(map[string]string, len(existing)+len(setMap))
+	for k, v := range existing {
+		out[k] = v
+	}
+	for _, rawKey := range deleteKeys {
+		delete(out, rawKey)
+		if trimmed := strings.TrimSpace(rawKey); trimmed != "" {
+			delete(out, trimmed)
+		}
+	}
+	for rawKey, v := range setMap {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			return nil, &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: fmt.Sprintf("%s key must not be empty", label)}
+		}
+		if key != rawKey {
+			delete(out, rawKey)
+		}
+		out[key] = v
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func normalizeImportedSecretMap(raw map[string]string, label string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for rawKey, v := range raw {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			return nil, &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: fmt.Sprintf("%s key must not be empty", label)}
+		}
+		out[key] = v
+	}
+	return out, nil
+}
+
+func classifyMCPTransport(entry mcpJSONEntry) (protocol.MachineMCPTransport, bool) {
+	typ := strings.ToLower(strings.TrimSpace(entry.Type))
+	cmd := strings.TrimSpace(entry.Command)
+	u := strings.TrimSpace(entry.URL)
+	switch {
+	case typ == "sse":
+		return protocol.MachineMCPTransportSSE, true
+	case typ == "http" || typ == "streamable-http" || typ == "streamable_http" || (typ == "" && cmd == "" && u != ""):
+		return protocol.MachineMCPTransportHTTP, true
+	case typ == "" || typ == "stdio":
+		return protocol.MachineMCPTransportStdio, true
+	default:
+		return "", false
+	}
+}
+
+func isMCPEntryEnabled(entry mcpJSONEntry) bool {
+	return !entry.Disabled && (entry.Enabled == nil || *entry.Enabled)
+}
+
+func entryToServerView(name string, entry mcpJSONEntry) (protocol.MachineMCPServerView, bool) {
+	if !protocol.IsValidMCPName(name) {
+		return protocol.MachineMCPServerView{}, false
+	}
+	transport, ok := classifyMCPTransport(entry)
+	if !ok {
+		return protocol.MachineMCPServerView{}, false
+	}
+	enabled := isMCPEntryEnabled(entry)
+	switch transport {
+	case protocol.MachineMCPTransportStdio:
+		cmd := strings.TrimSpace(entry.Command)
+		if cmd == "" {
+			return protocol.MachineMCPServerView{}, false
+		}
+		var args []string
+		if len(entry.Args) > 0 {
+			args = append([]string(nil), entry.Args...)
+		}
+		return protocol.MachineMCPServerView{
+			Name:    name,
+			Type:    protocol.MachineMCPTransportStdio,
+			Enabled: enabled,
+			Command: cmd,
+			Args:    args,
+			EnvKeys: sortedMapKeys(entry.Env),
+		}, true
+	case protocol.MachineMCPTransportHTTP, protocol.MachineMCPTransportSSE:
+		u, err := validateMCPHTTPURL(entry.URL)
+		if err != nil {
+			return protocol.MachineMCPServerView{}, false
+		}
+		return protocol.MachineMCPServerView{
+			Name:       name,
+			Type:       transport,
+			Enabled:    enabled,
+			URL:        u,
+			HeaderKeys: sortedMapKeys(entry.Headers),
+		}, true
+	default:
+		return protocol.MachineMCPServerView{}, false
+	}
+}
+
+func buildCatalogViewsAndACP(rawServers map[string]json.RawMessage, mergedPATH string) (map[string]acp.McpServer, []string, []protocol.MachineMCPServerView) {
+	acpServers := make(map[string]acp.McpServer, len(rawServers))
+	availNames := make([]string, 0, len(rawServers))
+	views := make([]protocol.MachineMCPServerView, 0, len(rawServers))
+
+	for name, rawEntry := range rawServers {
+		if !protocol.IsValidMCPName(name) {
+			continue
+		}
+		var entry mcpJSONEntry
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			continue
+		}
+		view, ok := entryToServerView(name, entry)
+		if !ok {
+			continue
+		}
+		views = append(views, view)
+		if view.Enabled {
+			if srv, ok := buildExternalACPMCPServer(name, entry, mergedPATH); ok {
+				acpServers[name] = srv
+				availNames = append(availNames, name)
+			}
+		}
+	}
+	sort.Strings(availNames)
+	sort.Slice(views, func(i, j int) bool { return views[i].Name < views[j].Name })
+	return acpServers, availNames, views
+}
+
+func readRawMCPDocLocked(path string) (map[string]json.RawMessage, map[string]json.RawMessage, os.FileInfo, bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]json.RawMessage{}, map[string]json.RawMessage{}, nil, false, nil
+		}
+		return nil, nil, nil, false, err
+	}
+	if fi.IsDir() {
+		return nil, nil, nil, false, &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: "mcp.json path is a directory"}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]json.RawMessage{}, map[string]json.RawMessage{}, nil, false, nil
+		}
+		return nil, nil, nil, false, err
+	}
+	top := map[string]json.RawMessage{}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &top); err != nil {
+			return nil, nil, nil, false, &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: sanitizeMCPJSONError(err)}
+		}
+	}
+	servers := map[string]json.RawMessage{}
+	if rawServers, ok := top["mcpServers"]; ok && len(strings.TrimSpace(string(rawServers))) > 0 && strings.TrimSpace(string(rawServers)) != "null" {
+		if err := json.Unmarshal(rawServers, &servers); err != nil {
+			return nil, nil, nil, false, &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: sanitizeMCPJSONError(err)}
+		}
+	}
+	return top, servers, fi, true, nil
+}
+
+func writeRawMCPDocAtomicLocked(path string, top, servers map[string]json.RawMessage) (os.FileInfo, error) {
+	if top == nil {
+		top = map[string]json.RawMessage{}
+	}
+	if servers == nil {
+		servers = map[string]json.RawMessage{}
+	}
+	rawServers, err := json.Marshal(servers)
+	if err != nil {
+		return nil, err
+	}
+	top["mcpServers"] = rawServers
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(dir, ".mcp.json.tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return nil, err
+	}
+	cleanupTmp = false
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	return fi, nil
+}
+
+func (c *mcpCatalog) updateCacheLocked(path, mergedPATH string, fi os.FileInfo, servers map[string]acp.McpServer, names []string) {
+	c.cachedPath = path
+	c.cachedMergedPATH = mergedPATH
+	if fi != nil {
+		c.hasStat = true
+		c.mtimeNano = fi.ModTime().UnixNano()
+		c.size = fi.Size()
+		c.servers = servers
+		c.names = append([]string(nil), names...)
+	} else {
+		c.hasStat = false
+		c.mtimeNano = 0
+		c.size = 0
+		c.servers = nil
+		c.names = nil
+	}
+}
+
+// GetMCPCatalog reads the Runner's local <configDir>/mcp.json and returns sanitized server views
+// (both enabled and disabled valid entries) plus sorted enabled names, with zero secret values.
+func (r *Runner) GetMCPCatalog() (protocol.MachineMCPCatalogResponse, error) {
+	path := r.mcpCatalogPath()
+	if path == "" {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{code: "ERR_MCP_CATALOG_UNAVAILABLE", msg: "no configDir configured for mcp.json"}
+	}
+	mergedPATH := r.effectiveMergedPATH()
+
+	r.mcpCatalog.mu.Lock()
+	defer r.mcpCatalog.mu.Unlock()
+
+	_, rawServers, fi, exists, err := readRawMCPDocLocked(path)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	acpServers, availNames, views := buildCatalogViewsAndACP(rawServers, mergedPATH)
+	if exists {
+		r.mcpCatalog.updateCacheLocked(path, mergedPATH, fi, acpServers, availNames)
+	} else {
+		r.mcpCatalog.updateCacheLocked(path, mergedPATH, nil, nil, nil)
+	}
+	return protocol.MachineMCPCatalogResponse{
+		MachineID:     r.cfg.MachineID,
+		ConfigPath:    sanitizeMCPConfigPath(path),
+		Servers:       views,
+		AvailableMCPs: availNames,
+	}, nil
+}
+
+// UpsertMCPServer creates or updates a single server entry in <configDir>/mcp.json atomically,
+// preserving untouched sibling entries and unchanged secrets on disk.
+func (r *Runner) UpsertMCPServer(name string, req protocol.UpsertMachineMCPRequest) (protocol.MachineMCPCatalogResponse, error) {
+	if !protocol.IsValidMCPName(name) {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_NAME",
+			msg:  "invalid or reserved MCP server name",
+		}
+	}
+	transport := protocol.MachineMCPTransport(strings.ToLower(strings.TrimSpace(string(req.Type))))
+	if !transport.IsValid() {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_CONFIG",
+			msg:  "transport type must be stdio, http, or sse",
+		}
+	}
+	path := r.mcpCatalogPath()
+	if path == "" {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{code: "ERR_MCP_CATALOG_UNAVAILABLE", msg: "no configDir configured for mcp.json"}
+	}
+	mergedPATH := r.effectiveMergedPATH()
+
+	r.mcpCatalog.mu.Lock()
+	defer r.mcpCatalog.mu.Unlock()
+
+	top, rawServers, _, _, err := readRawMCPDocLocked(path)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+
+	var existing mcpJSONEntry
+	if prevRaw, ok := rawServers[name]; ok {
+		_ = json.Unmarshal(prevRaw, &existing)
+	}
+	existingTransport, _ := classifyMCPTransport(existing)
+
+	nextEntry := mcpJSONEntry{
+		Type:     string(transport),
+		Disabled: !req.Enabled,
+		Enabled:  nil,
+	}
+
+	switch transport {
+	case protocol.MachineMCPTransportStdio:
+		cmd := strings.TrimSpace(req.Command)
+		if cmd == "" {
+			return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{
+				code: "ERR_INVALID_MCP_CONFIG",
+				msg:  "command is required for stdio MCP server",
+			}
+		}
+		var baseEnv map[string]string
+		if existingTransport == protocol.MachineMCPTransportStdio {
+			baseEnv = existing.Env
+		}
+		mergedEnv, err := mergeMCPSecretMap(baseEnv, req.DeleteEnvKeys, req.SetEnv, "env")
+		if err != nil {
+			return protocol.MachineMCPCatalogResponse{}, err
+		}
+		nextEntry.Command = cmd
+		if len(req.Args) > 0 {
+			nextEntry.Args = append([]string(nil), req.Args...)
+		}
+		nextEntry.Env = mergedEnv
+
+	case protocol.MachineMCPTransportHTTP, protocol.MachineMCPTransportSSE:
+		cleanURL, err := validateMCPHTTPURL(req.URL)
+		if err != nil {
+			return protocol.MachineMCPCatalogResponse{}, err
+		}
+		var baseHeaders map[string]string
+		if existingTransport == protocol.MachineMCPTransportHTTP || existingTransport == protocol.MachineMCPTransportSSE {
+			baseHeaders = existing.Headers
+		}
+		mergedHeaders, err := mergeMCPSecretMap(baseHeaders, req.DeleteHeaderKeys, req.SetHeaders, "header")
+		if err != nil {
+			return protocol.MachineMCPCatalogResponse{}, err
+		}
+		nextEntry.URL = cleanURL
+		nextEntry.Headers = mergedHeaders
+	}
+
+	encoded, err := json.Marshal(nextEntry)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	rawServers[name] = encoded
+
+	fi, err := writeRawMCPDocAtomicLocked(path, top, rawServers)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	acpServers, availNames, views := buildCatalogViewsAndACP(rawServers, mergedPATH)
+	r.mcpCatalog.updateCacheLocked(path, mergedPATH, fi, acpServers, availNames)
+	return protocol.MachineMCPCatalogResponse{
+		MachineID:     r.cfg.MachineID,
+		ConfigPath:    sanitizeMCPConfigPath(path),
+		Servers:       views,
+		AvailableMCPs: availNames,
+	}, nil
+}
+
+func parseImportMCPJSON(rawJSON string) (map[string]mcpJSONEntry, error) {
+	if len(rawJSON) > protocol.MaxImportMCPJSONBytes {
+		return nil, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_CONFIG",
+			msg:  fmt.Sprintf("JSON payload exceeds %d bytes", protocol.MaxImportMCPJSONBytes),
+		}
+	}
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return nil, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_CONFIG",
+			msg:  "JSON payload is empty",
+		}
+	}
+	candidate := trimmed
+	if !strings.HasPrefix(candidate, "{") {
+		// Convenience wrapper for pasted README snippets like `"blender": { "command": "uvx", ... },`
+		candidate = "{" + strings.TrimRight(candidate, " \t\r\n,") + "}"
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(candidate), &top); err != nil {
+		return nil, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_CONFIG",
+			msg:  sanitizeMCPJSONError(err),
+		}
+	}
+	if len(top) == 0 {
+		return nil, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_CONFIG",
+			msg:  "no MCP servers found in JSON",
+		}
+	}
+
+	entriesRaw := top
+	if nested, hasContainer := top["mcpServers"]; hasContainer {
+		var container map[string]json.RawMessage
+		if err := json.Unmarshal(nested, &container); err != nil {
+			return nil, &mcpCatalogError{
+				code: "ERR_INVALID_MCP_CONFIG",
+				msg:  "mcpServers must be a JSON object",
+			}
+		}
+		entriesRaw = container
+	}
+	if len(entriesRaw) == 0 {
+		return nil, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_CONFIG",
+			msg:  "no MCP servers found in JSON",
+		}
+	}
+
+	// Validate all imported entries atomically before mutating anything on disk.
+	names := make([]string, 0, len(entriesRaw))
+	for name := range entriesRaw {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	validated := make(map[string]mcpJSONEntry, len(entriesRaw))
+	for _, name := range names {
+		if !protocol.IsValidMCPName(name) {
+			return nil, &mcpCatalogError{
+				code: "ERR_INVALID_MCP_NAME",
+				msg:  fmt.Sprintf("invalid or reserved MCP server name %q", name),
+			}
+		}
+		rawEntry := strings.TrimSpace(string(entriesRaw[name]))
+		if !strings.HasPrefix(rawEntry, "{") {
+			return nil, &mcpCatalogError{
+				code: "ERR_INVALID_MCP_CONFIG",
+				msg:  fmt.Sprintf("MCP server %q must be a JSON object", name),
+			}
+		}
+		var entry mcpJSONEntry
+		if err := json.Unmarshal(entriesRaw[name], &entry); err != nil {
+			return nil, &mcpCatalogError{
+				code: "ERR_INVALID_MCP_CONFIG",
+				msg:  fmt.Sprintf("MCP server %q: %s", name, sanitizeMCPJSONError(err)),
+			}
+		}
+		transport, ok := classifyMCPTransport(entry)
+		if !ok {
+			return nil, &mcpCatalogError{
+				code: "ERR_INVALID_MCP_CONFIG",
+				msg:  fmt.Sprintf("MCP server %q has unsupported transport type", name),
+			}
+		}
+		canonical := mcpJSONEntry{
+			Type:     string(transport),
+			Disabled: !isMCPEntryEnabled(entry),
+			Enabled:  nil,
+		}
+		switch transport {
+		case protocol.MachineMCPTransportStdio:
+			cmd := strings.TrimSpace(entry.Command)
+			if cmd == "" {
+				return nil, &mcpCatalogError{
+					code: "ERR_INVALID_MCP_CONFIG",
+					msg:  fmt.Sprintf("MCP server %q requires a non-empty command", name),
+				}
+			}
+			envMap, err := normalizeImportedSecretMap(entry.Env, "env")
+			if err != nil {
+				return nil, err
+			}
+			canonical.Command = cmd
+			if len(entry.Args) > 0 {
+				canonical.Args = append([]string(nil), entry.Args...)
+			}
+			canonical.Env = envMap
+		case protocol.MachineMCPTransportHTTP, protocol.MachineMCPTransportSSE:
+			cleanURL, err := validateMCPHTTPURL(entry.URL)
+			if err != nil {
+				return nil, err
+			}
+			headerMap, err := normalizeImportedSecretMap(entry.Headers, "header")
+			if err != nil {
+				return nil, err
+			}
+			canonical.URL = cleanURL
+			canonical.Headers = headerMap
+		}
+		validated[name] = canonical
+	}
+	return validated, nil
+}
+
+// ImportMCPServers parses and validates all servers in rawJSON atomically, merges them into
+// <configDir>/mcp.json while preserving untouched sibling entries, and returns the updated catalog view.
+func (r *Runner) ImportMCPServers(rawJSON string) (protocol.MachineMCPCatalogResponse, error) {
+	imported, err := parseImportMCPJSON(rawJSON)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	path := r.mcpCatalogPath()
+	if path == "" {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{code: "ERR_MCP_CATALOG_UNAVAILABLE", msg: "no configDir configured for mcp.json"}
+	}
+	mergedPATH := r.effectiveMergedPATH()
+
+	r.mcpCatalog.mu.Lock()
+	defer r.mcpCatalog.mu.Unlock()
+
+	top, rawServers, _, _, err := readRawMCPDocLocked(path)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	for name, entry := range imported {
+		encoded, mErr := json.Marshal(entry)
+		if mErr != nil {
+			return protocol.MachineMCPCatalogResponse{}, mErr
+		}
+		rawServers[name] = encoded
+	}
+
+	fi, err := writeRawMCPDocAtomicLocked(path, top, rawServers)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	acpServers, availNames, views := buildCatalogViewsAndACP(rawServers, mergedPATH)
+	r.mcpCatalog.updateCacheLocked(path, mergedPATH, fi, acpServers, availNames)
+	return protocol.MachineMCPCatalogResponse{
+		MachineID:     r.cfg.MachineID,
+		ConfigPath:    sanitizeMCPConfigPath(path),
+		Servers:       views,
+		AvailableMCPs: availNames,
+	}, nil
+}
+
+// DeleteMCPServer removes a single server entry from <configDir>/mcp.json atomically,
+// preserving all other sibling entries on disk.
+func (r *Runner) DeleteMCPServer(name string) (protocol.MachineMCPCatalogResponse, error) {
+	if !protocol.IsValidMCPName(name) {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{
+			code: "ERR_INVALID_MCP_NAME",
+			msg:  "invalid or reserved MCP server name",
+		}
+	}
+	path := r.mcpCatalogPath()
+	if path == "" {
+		return protocol.MachineMCPCatalogResponse{}, &mcpCatalogError{code: "ERR_MCP_CATALOG_UNAVAILABLE", msg: "no configDir configured for mcp.json"}
+	}
+	mergedPATH := r.effectiveMergedPATH()
+
+	r.mcpCatalog.mu.Lock()
+	defer r.mcpCatalog.mu.Unlock()
+
+	top, rawServers, fi, exists, err := readRawMCPDocLocked(path)
+	if err != nil {
+		return protocol.MachineMCPCatalogResponse{}, err
+	}
+	if _, found := rawServers[name]; found {
+		delete(rawServers, name)
+		fi, err = writeRawMCPDocAtomicLocked(path, top, rawServers)
+		if err != nil {
+			return protocol.MachineMCPCatalogResponse{}, err
+		}
+		exists = true
+	}
+	acpServers, availNames, views := buildCatalogViewsAndACP(rawServers, mergedPATH)
+	if exists {
+		r.mcpCatalog.updateCacheLocked(path, mergedPATH, fi, acpServers, availNames)
+	} else {
+		r.mcpCatalog.updateCacheLocked(path, mergedPATH, nil, nil, nil)
+	}
+	return protocol.MachineMCPCatalogResponse{
+		MachineID:     r.cfg.MachineID,
+		ConfigPath:    sanitizeMCPConfigPath(path),
+		Servers:       views,
+		AvailableMCPs: availNames,
+	}, nil
 }
 
 // AvailableMCPNames returns the sorted list of enabled external MCP server names from
@@ -128,19 +820,13 @@ func (c *mcpCatalog) load(path, mergedPATH string) (map[string]acp.McpServer, []
 	fi, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			c.cachedPath = path
-			c.cachedMergedPATH = mergedPATH
-			c.hasStat = false
-			c.mtimeNano = 0
-			c.size = 0
-			c.servers = nil
-			c.names = nil
+			c.updateCacheLocked(path, mergedPATH, nil, nil, nil)
 			return nil, nil, nil
 		}
 		return nil, nil, err
 	}
 	if fi.IsDir() {
-		return nil, nil, fmt.Errorf("%s is a directory", path)
+		return nil, nil, &mcpCatalogError{code: "ERR_INVALID_MCP_CONFIG", msg: "mcp.json path is a directory"}
 	}
 	mtime := fi.ModTime().UnixNano()
 	size := fi.Size()
@@ -148,72 +834,30 @@ func (c *mcpCatalog) load(path, mergedPATH string) (map[string]acp.McpServer, []
 		return c.servers, append([]string(nil), c.names...), nil
 	}
 
-	raw, err := os.ReadFile(path)
+	_, rawServers, fi, exists, err := readRawMCPDocLocked(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			c.cachedPath = path
-			c.cachedMergedPATH = mergedPATH
-			c.hasStat = false
-			c.mtimeNano = 0
-			c.size = 0
-			c.servers = nil
-			c.names = nil
-			return nil, nil, nil
-		}
 		return nil, nil, err
 	}
-
-	var parsed mcpJSONFile
-	if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &parsed); err != nil {
-			var synErr *json.SyntaxError
-			if errors.As(err, &synErr) {
-				return nil, nil, fmt.Errorf("invalid JSON syntax at byte %d", synErr.Offset)
-			}
-			var typeErr *json.UnmarshalTypeError
-			if errors.As(err, &typeErr) && typeErr.Field != "" {
-				return nil, nil, fmt.Errorf("invalid JSON field %q", typeErr.Field)
-			}
-			return nil, nil, errors.New("invalid JSON format")
-		}
+	if !exists {
+		c.updateCacheLocked(path, mergedPATH, nil, nil, nil)
+		return nil, nil, nil
 	}
 
-	servers := make(map[string]acp.McpServer, len(parsed.MCPServers))
-	names := make([]string, 0, len(parsed.MCPServers))
-	for name, entry := range parsed.MCPServers {
-		if !protocol.IsValidMCPName(name) {
-			continue
-		}
-		if entry.Disabled || (entry.Enabled != nil && !*entry.Enabled) {
-			continue
-		}
-		srv, ok := buildExternalACPMCPServer(name, entry, mergedPATH)
-		if !ok {
-			continue
-		}
-		servers[name] = srv
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	c.cachedPath = path
-	c.cachedMergedPATH = mergedPATH
-	c.hasStat = true
-	c.mtimeNano = mtime
-	c.size = size
-	c.servers = servers
-	c.names = names
+	servers, names, _ := buildCatalogViewsAndACP(rawServers, mergedPATH)
+	c.updateCacheLocked(path, mergedPATH, fi, servers, names)
 	return c.servers, append([]string(nil), c.names...), nil
 }
 
 func buildExternalACPMCPServer(name string, entry mcpJSONEntry, mergedPATH string) (acp.McpServer, bool) {
-	typ := strings.ToLower(strings.TrimSpace(entry.Type))
-	cmd := strings.TrimSpace(entry.Command)
-	u := strings.TrimSpace(entry.URL)
+	transport, ok := classifyMCPTransport(entry)
+	if !ok {
+		return acp.McpServer{}, false
+	}
 
-	switch {
-	case typ == "sse":
-		if u == "" {
+	switch transport {
+	case protocol.MachineMCPTransportSSE:
+		u, err := validateMCPHTTPURL(entry.URL)
+		if err != nil {
 			return acp.McpServer{}, false
 		}
 		return acp.McpServer{
@@ -225,8 +869,9 @@ func buildExternalACPMCPServer(name string, entry mcpJSONEntry, mergedPATH strin
 			},
 		}, true
 
-	case typ == "http" || typ == "streamable-http" || typ == "streamable_http" || (typ == "" && cmd == "" && u != ""):
-		if u == "" {
+	case protocol.MachineMCPTransportHTTP:
+		u, err := validateMCPHTTPURL(entry.URL)
+		if err != nil {
 			return acp.McpServer{}, false
 		}
 		return acp.McpServer{
@@ -238,7 +883,8 @@ func buildExternalACPMCPServer(name string, entry mcpJSONEntry, mergedPATH strin
 			},
 		}, true
 
-	case typ == "" || typ == "stdio":
+	case protocol.MachineMCPTransportStdio:
+		cmd := strings.TrimSpace(entry.Command)
 		if cmd == "" {
 			return acp.McpServer{}, false
 		}

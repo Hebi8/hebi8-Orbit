@@ -21,6 +21,7 @@ import { navigate, paths } from '../../lib/router';
 import { resolveMachineLatency } from '../../lib/v41';
 import { toast, useResting } from '../../store/useWorkbenchStore';
 import { HubHostRow } from './HubHostRow';
+import { MachineMcpBlock } from './MachineMcpBlock';
 
 function openSystemBrowserBlank(url: string) {
   const a = document.createElement('a');
@@ -662,6 +663,7 @@ export function SettingsMachinesSection({
                     )}
 
                     {isExec && <AgentList machine={m} showAdvanced />}
+                    {isExec && <MachineMcpBlock machine={m} isWorker={isWorker} />}
 
                     <div className="roots-block">
                       <div className="ag-block-lbl">

@@ -637,6 +637,10 @@ func (s *Server) buildRouter() http.Handler {
 		api.Get("/machines/{machineId}/dirs", s.handleListMachineDirs)
 		api.Get("/machines/{machineId}/file", s.handleReadMachineFile)
 		api.Get("/machines/{machineId}/ssh-candidates", s.handleGetMachineSSHCandidates)
+		api.Get("/machines/{machineId}/mcps", s.handleGetMachineMCPCatalog)
+		api.Put("/machines/{machineId}/mcps/{mcpName}", s.handleUpsertMachineMCP)
+		api.Post("/machines/{machineId}/mcps/import", s.handleImportMachineMCPs)
+		api.Delete("/machines/{machineId}/mcps/{mcpName}", s.handleDeleteMachineMCP)
 
 		api.Post("/projects", s.handleCreateProject)
 		api.Patch("/projects/{projectId}", s.handleUpdateProjectSettings)

@@ -3,6 +3,8 @@ package hub_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,8 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/Hebi8/hebi8-Orbit/internal/hub"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
+	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
@@ -402,5 +407,333 @@ machines:
 	}
 	if !strings.Contains(brief.Summary, "在线节点 1/1") {
 		t.Fatalf("expected PA brief summary denominator 1/1 (excluding removed machines), got %q", brief.Summary)
+	}
+}
+
+func TestHub_MachineMCPCatalogEndpointsSecurityGateAndHotBroadcast(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "hub-cfg")
+	dataDir := filepath.Join(tmp, "hub-data")
+	runnerCfgDir := filepath.Join(tmp, "runner-cfg")
+	runnerDataDir := filepath.Join(tmp, "runner-data")
+	_ = os.MkdirAll(cfgDir, 0o755)
+	_ = os.MkdirAll(dataDir, 0o755)
+	_ = os.MkdirAll(runnerCfgDir, 0o700)
+	_ = os.MkdirAll(runnerDataDir, 0o755)
+
+	tokFull := "tok_full_mcp_1"
+	tokWorker := "tok_worker_mcp_1"
+	tokLegacy := "tok_legacy_mcp_1"
+	hashTok := func(raw string) string {
+		sum := sha256.Sum256([]byte(raw))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+
+	machinesYAML := fmt.Sprintf(`schemaVersion: 1
+machines:
+  hub-node:
+    displayName: "Local Hub"
+    transport: local_ws
+    tokenHash: %q
+    capabilities: ["primary-dev"]
+  worker-node:
+    displayName: "Restricted Worker"
+    transport: remote_ws
+    tokenHash: %q
+    capabilities: ["worker-dev"]
+  legacy-node:
+    displayName: "Legacy Runner"
+    transport: remote_ws
+    tokenHash: %q
+    capabilities: ["linux-dev"]
+  offline-node:
+    displayName: "Offline Node"
+    transport: remote_ws
+    capabilities: ["linux-dev"]
+  deploy-vps:
+    displayName: "Deploy VPS"
+    transport: ssh_outbound
+    capabilities: ["deploy-node"]
+`, hashTok(tokFull), hashTok(tokWorker), hashTok(tokLegacy))
+	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv, err := hub.NewServer(ctx, hub.ServerOptions{
+		HubConfig: protocol.HubConfig{
+			SchemaVersion: 1,
+			ListenAddr:    "127.0.0.1:0",
+			DataDir:       dataDir,
+			ConfigDir:     cfgDir,
+			DevOpen:       true,
+		},
+		Store:             st,
+		RyugiRunner:       &fakeRyugiRunner{},
+		HeartbeatInterval: 30 * time.Second, // Long heartbeat ensures immediate hot refresh is NOT waiting on heartbeats.
+		LeaseTTL:          60 * time.Second,
+		DisableAutoBus:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rd = bytes.NewReader(b)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Orbit-Request", "1")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// Mark worker-node role=worker via PATCH /api/machines/worker-node.
+	workerRole := protocol.MachineRoleWorker
+	if status, raw := doReq(http.MethodPatch, "/api/machines/worker-node", protocol.UpdateMachineRequest{Role: &workerRole}); status != http.StatusOK {
+		t.Fatalf("PATCH worker-node role failed: %d %s", status, raw)
+	}
+
+	// Connect real Runner on hub-node (advertises mcp_catalog_v1).
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
+	r, err := runner.New(ctx, runner.Config{
+		MachineID:             "hub-node",
+		HubHTTPURL:            ts.URL,
+		HubWSURL:              wsURL,
+		BearerToken:           tokFull,
+		DataDir:               runnerDataDir,
+		ConfigDir:             runnerCfgDir,
+		SocketPath:            "none",
+		Driver:                noopMeshDriver{},
+		ReconnectInitialDelay: 50 * time.Millisecond,
+		ReconnectMaxDelay:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	// Connect mock WS runner for worker-node (EVEN WITH mcp_catalog_v1) and legacy-node (WITHOUT mcp_catalog_v1).
+	dialMock := func(machineID, token string, caps []string) *websocket.Conn {
+		t.Helper()
+		hdr := http.Header{}
+		hdr.Set("X-Orbit-Machine-Id", machineID)
+		hdr.Set("Authorization", "Bearer "+token)
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+		if err != nil {
+			t.Fatalf("dial %s: %v", machineID, err)
+		}
+		sendRunnerJSON(t, ctx, c, protocol.RunnerHelloFrame{
+			Type:             protocol.RunnerMsgHello,
+			ProtocolVersion:  1,
+			MachineID:        machineID,
+			RunnerInstanceID: "run_" + machineID,
+			RunnerVersion:    "0.3.7-test",
+			Capabilities:     caps,
+		})
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		defer rcancel()
+		if _, _, err := c.Read(rctx); err != nil {
+			t.Fatalf("read welcome for %s: %v", machineID, err)
+		}
+		return c
+	}
+	workerConn := dialMock("worker-node", tokWorker, []string{protocol.RunnerCapMCPCatalogV1})
+	defer workerConn.CloseNow()
+	legacyConn := dialMock("legacy-node", tokLegacy, []string{protocol.RunnerCapAgentsV1})
+	defer legacyConn.CloseNow()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.RunnerGateway().HasCapability("hub-node", protocol.RunnerCapMCPCatalogV1) &&
+			srv.RunnerGateway().IsConnected("worker-node") &&
+			srv.RunnerGateway().IsConnected("legacy-node") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !srv.RunnerGateway().HasCapability("hub-node", protocol.RunnerCapMCPCatalogV1) {
+		t.Fatal("real hub-node runner did not connect with mcp_catalog_v1")
+	}
+
+	// 1. Security & availability gate across all 4 routes.
+	gateCases := []struct {
+		method   string
+		path     string
+		body     any
+		wantCode int
+		wantErr  string
+	}{
+		{http.MethodGet, "/api/machines/no-such-machine/mcps", nil, http.StatusNotFound, "ERR_MACHINE_NOT_FOUND"},
+		{http.MethodGet, "/api/machines/worker-node/mcps", nil, http.StatusForbidden, "ERR_WORKER_MCP_FORBIDDEN"},
+		{http.MethodPut, "/api/machines/worker-node/mcps/blender", protocol.UpsertMachineMCPRequest{Type: protocol.MachineMCPTransportStdio, Enabled: true, Command: "uvx"}, http.StatusForbidden, "ERR_WORKER_MCP_FORBIDDEN"},
+		{http.MethodPost, "/api/machines/worker-node/mcps/import", protocol.ImportMachineMCPsRequest{RawJSON: `{"blender":{"command":"uvx"}}`}, http.StatusForbidden, "ERR_WORKER_MCP_FORBIDDEN"},
+		{http.MethodDelete, "/api/machines/worker-node/mcps/blender", nil, http.StatusForbidden, "ERR_WORKER_MCP_FORBIDDEN"},
+		{http.MethodGet, "/api/machines/deploy-vps/mcps", nil, http.StatusForbidden, "ERR_WORKER_MCP_FORBIDDEN"},
+		{http.MethodGet, "/api/machines/offline-node/mcps", nil, http.StatusServiceUnavailable, "ERR_MACHINE_OFFLINE"},
+		{http.MethodGet, "/api/machines/legacy-node/mcps", nil, http.StatusNotImplemented, "ERR_CAPABILITY_UNSUPPORTED"},
+		{http.MethodPut, "/api/machines/hub-node/mcps/orbit", protocol.UpsertMachineMCPRequest{Type: protocol.MachineMCPTransportStdio, Enabled: true, Command: "uvx"}, http.StatusBadRequest, "ERR_INVALID_MCP_NAME"},
+		{http.MethodPut, "/api/machines/hub-node/mcps/no-host", protocol.UpsertMachineMCPRequest{Type: protocol.MachineMCPTransportHTTP, Enabled: true, URL: "https://:443/mcp"}, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG"},
+		{http.MethodPost, "/api/machines/hub-node/mcps/import", protocol.ImportMachineMCPsRequest{RawJSON: `{"no-host":{"type":"http","url":"https://:443/mcp"}}`}, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG"},
+		{http.MethodPost, "/api/machines/hub-node/mcps/import", protocol.ImportMachineMCPsRequest{RawJSON: `{}`}, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG"},
+	}
+	for _, tc := range gateCases {
+		status, raw := doReq(tc.method, tc.path, tc.body)
+		if status != tc.wantCode {
+			t.Errorf("%s %s status=%d want=%d body=%s", tc.method, tc.path, status, tc.wantCode, raw)
+			continue
+		}
+		var apiErr protocol.APIError
+		_ = json.Unmarshal(raw, &apiErr)
+		if apiErr.Code != tc.wantErr {
+			t.Errorf("%s %s code=%q want=%q body=%s", tc.method, tc.path, apiErr.Code, tc.wantErr, raw)
+		}
+	}
+
+	// 2. End-to-end PUT, GET, POST /import, DELETE on real hub-node runner + immediate availableMcps refresh & WS broadcast.
+	wakeCh, unsub := srv.EventBroker().Subscribe()
+	defer unsub()
+
+	status, raw := doReq(http.MethodPut, "/api/machines/hub-node/mcps/blender", protocol.UpsertMachineMCPRequest{
+		Type:    protocol.MachineMCPTransportStdio,
+		Enabled: true,
+		Command: "uvx",
+		Args:    []string{"blender-mcp"},
+		SetEnv:  map[string]string{"BLENDER_TOKEN": "hub-secret-canary-42"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PUT blender failed: %d %s", status, raw)
+	}
+	if strings.Contains(string(raw), "hub-secret-canary-42") {
+		t.Fatalf("HTTP response leaked secret: %s", raw)
+	}
+	var putResp protocol.MachineMCPCatalogResponse
+	if err := json.Unmarshal(raw, &putResp); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(putResp.AvailableMCPs, []string{"blender"}) {
+		t.Fatalf("PUT availableMcps = %v, want [blender]", putResp.AvailableMCPs)
+	}
+
+	// Verify broker wakeup fired immediately and GET /api/machines reflects availableMcps without waiting for heartbeat.
+	select {
+	case <-wakeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate EventBroker broadcast after PUT /mcps")
+	}
+
+	status, raw = doReq(http.MethodGet, "/api/machines", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/machines failed: %d %s", status, raw)
+	}
+	var listResp protocol.ListMachinesResponse
+	if err := json.Unmarshal(raw, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	var hubMV *protocol.MachineView
+	for i := range listResp.Machines {
+		if listResp.Machines[i].MachineID == "hub-node" {
+			hubMV = &listResp.Machines[i]
+		}
+	}
+	if hubMV == nil || !slices.Equal(hubMV.AvailableMCPs, []string{"blender"}) {
+		t.Fatalf("GET /api/machines hub-node.availableMcps = %v, want [blender]", hubMV)
+	}
+
+	// Import README snippet -> verify both servers present and immediately refreshed in RunnerGateway.
+	status, raw = doReq(http.MethodPost, "/api/machines/hub-node/mcps/import", protocol.ImportMachineMCPsRequest{
+		RawJSON: `"csp": { "command": "npx", "args": ["-y", "csp-mcp"] },`,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /mcps/import failed: %d %s", status, raw)
+	}
+	if !slices.Equal(srv.RunnerGateway().AvailableMCPs("hub-node"), []string{"blender", "csp"}) {
+		t.Fatalf("RunnerGateway.AvailableMCPs after import = %v, want [blender csp]", srv.RunnerGateway().AvailableMCPs("hub-node"))
+	}
+
+	// Delete blender -> verify only csp remains in RunnerGateway.
+	status, raw = doReq(http.MethodDelete, "/api/machines/hub-node/mcps/blender", nil)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE /mcps/blender failed: %d %s", status, raw)
+	}
+	if !slices.Equal(srv.RunnerGateway().AvailableMCPs("hub-node"), []string{"csp"}) {
+		t.Fatalf("RunnerGateway.AvailableMCPs after delete = %v, want [csp]", srv.RunnerGateway().AvailableMCPs("hub-node"))
+	}
+
+	// Verify SQLite events table recorded machine.agents_updated and zero secrets.
+	evs, err := st.ListEventsPageWithWatched(ctx, 0, 0, 200, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawMachineUpdated := false
+	for _, ev := range evs {
+		b, _ := json.Marshal(ev)
+		if strings.Contains(string(b), "hub-secret-canary-42") {
+			t.Fatalf("SQLite events table leaked MCP secret: %s", b)
+		}
+		if ev.Kind == protocol.EventMachineAgentsUpdated {
+			if mid, _ := ev.Payload["machineId"].(string); mid == "hub-node" {
+				sawMachineUpdated = true
+			}
+		}
+	}
+	if !sawMachineUpdated {
+		t.Fatal("expected machine.agents_updated event for hub-node after MCP catalog mutation")
+	}
+
+	// 3. Filesystem I/O errors during Runner RPC must NOT leak raw filesystem or HOME paths in HTTP responses.
+	if os.Geteuid() != 0 {
+		mcpPath := filepath.Join(runnerCfgDir, "mcp.json")
+		if err := os.Chmod(mcpPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(mcpPath, 0o600) }()
+		status, raw := doReq(http.MethodGet, "/api/machines/hub-node/mcps", nil)
+		if status != http.StatusBadGateway {
+			t.Fatalf("unreadable mcp.json status=%d want=502 body=%s", status, raw)
+		}
+		var apiErr protocol.APIError
+		_ = json.Unmarshal(raw, &apiErr)
+		if apiErr.Code != "ERR_MCP_CATALOG" {
+			t.Fatalf("unreadable mcp.json code=%q want ERR_MCP_CATALOG body=%s", apiErr.Code, raw)
+		}
+		if strings.Contains(string(raw), runnerCfgDir) || strings.Contains(string(raw), tmp) {
+			t.Fatalf("I/O error response leaked local filesystem path: %s", raw)
+		}
+		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" && strings.Contains(string(raw), home) {
+			t.Fatalf("I/O error response leaked HOME directory: %s", raw)
+		}
 	}
 }

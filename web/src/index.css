@@ -2143,6 +2143,72 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .root-chip button { color: var(--muted); font-size: 13px; line-height: 1; }
 .root-chip button:hover { color: var(--bad); }
 
+/* Settings -> Machine on-demand MCP catalog */
+.mcp-block {
+  display: flex; flex-direction: column; gap: 6px; padding-top: 8px;
+  background: var(--filament) top / 100% 1px no-repeat;
+}
+.mcp-ro-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 2px 0; }
+.mcp-ro-chip {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 7px;
+  border-radius: 6px; background: var(--panel); border: 1px solid var(--line);
+  font-size: 11.5px; color: var(--fg2);
+}
+.mcp-err-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 2px;
+}
+.mcp-list { display: flex; flex-direction: column; }
+.mcp-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 2px; background: var(--filament) bottom / 100% 1px no-repeat;
+}
+.mcp-row:last-child { background-image: none; }
+.mcp-row.is-disabled .mcp-row-name,
+.mcp-row.is-disabled .mcp-row-sub { color: var(--muted); }
+.mcp-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.mcp-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.mcp-row-name { font-size: 12.5px; font-weight: 550; color: var(--fg); max-width: 240px; }
+.mcp-tag {
+  font-size: 10.5px; color: var(--muted); padding: 1px 5px; border-radius: 4px;
+  background: var(--raised); flex: none;
+}
+.mcp-row-sub { font-size: 11.5px; color: var(--muted); min-width: 0; }
+.mcp-row-acts { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.mcp-del-btn { color: var(--muted); }
+.mcp-del-btn:hover:not(:disabled) { color: var(--bad); }
+.mcp-editor {
+  margin-top: 4px; padding: 10px 11px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--bg);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.mcp-editor-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mcp-editor-title { font-size: 12px; font-weight: 550; color: var(--fg); }
+.mcp-editor-body { display: flex; flex-direction: column; gap: 8px; }
+.mcp-json-ta {
+  width: 100%; min-height: 108px; resize: vertical; padding: 8px 9px;
+  font-size: 11.5px; line-height: 1.5;
+}
+.mcp-form-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-form-row .field { flex: 1 1 200px; }
+.mcp-field-lbl { width: 34px; flex: none; font-size: 11.5px; }
+.mcp-secrets-sec {
+  display: flex; flex-direction: column; gap: 6px; padding-top: 6px;
+  background: var(--filament) top / 100% 1px no-repeat;
+}
+.mcp-secrets-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mcp-secret-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.mcp-secret-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
+  border-radius: 6px; background: var(--panel); border: 1px solid var(--line); font-size: 11.5px;
+}
+.mcp-secret-pill button { color: var(--muted); font-size: 13px; line-height: 1; }
+.mcp-secret-pill button:hover { color: var(--bad); }
+.mcp-secret-input-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-editor-ft { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
+.mcp-enable-check {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; cursor: pointer;
+}
+
 /* PairDialog Role Picker & Fingerprint */
 .pair-role-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .pair-role-opt {

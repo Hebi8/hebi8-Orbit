@@ -90,6 +90,7 @@ func ExportedEnums() []EnumDef {
 		{Name: "GoalState", Values: toStrings(AllGoalStates)},
 		{Name: "GoalAction", Values: toStrings(AllGoalActions)},
 		{Name: "VoiceProviderMode", Values: toStrings(AllVoiceProviderModes)},
+		{Name: "MachineMCPTransport", Values: toStrings(AllMachineMCPTransports)},
 	}
 }
 
@@ -193,6 +194,10 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(FollowupTaskResponse{}),
 		reflect.TypeOf(UpdateTaskMCPsRequest{}),
 		reflect.TypeOf(UpdateTaskMCPsResponse{}),
+		reflect.TypeOf(MachineMCPServerView{}),
+		reflect.TypeOf(MachineMCPCatalogResponse{}),
+		reflect.TypeOf(UpsertMachineMCPRequest{}),
+		reflect.TypeOf(ImportMachineMCPsRequest{}),
 		reflect.TypeOf(RetryTaskRequest{}),
 		reflect.TypeOf(RetryTaskResponse{}),
 		reflect.TypeOf(CancelTaskRequest{}),

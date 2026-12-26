@@ -91,6 +91,7 @@ import type {
   HubHandoverRequest,
   HubHandoverResponse,
   IDEScheme,
+  ImportMachineMCPsRequest,
   ListArtifactsResponse,
   ListChildrenResponse,
   ListClientsResponse,
@@ -99,6 +100,7 @@ import type {
   ListTasksResponse,
   LogoutClientResponse,
   MachineAgentActionResponse,
+  MachineMCPCatalogResponse,
   MachineQuotasResponse,
   MachineView,
   RefreshMachineQuotasRequest,
@@ -148,6 +150,7 @@ import type {
   UpdateProjectSettingsRequest,
   UpdateTaskMCPsRequest,
   UpdateTaskMCPsResponse,
+  UpsertMachineMCPRequest,
   WSTicketResponse,
   WorkerStreamResponse,
   WorkingViewResponse,
@@ -1203,6 +1206,38 @@ export const api = {
   listMachineDirs(machineId: string, path?: string): Promise<ListDirsResponse> {
     const q = path ? `?path=${enc(path)}` : '';
     return apiFetch<ListDirsResponse>(`/api/machines/${enc(machineId)}/dirs${q}`);
+  },
+
+  getMachineMCPCatalog(machineId: string): Promise<MachineMCPCatalogResponse> {
+    return apiFetch<MachineMCPCatalogResponse>(`/api/machines/${enc(machineId)}/mcps`);
+  },
+
+  upsertMachineMCP(
+    machineId: string,
+    mcpName: string,
+    req: UpsertMachineMCPRequest,
+  ): Promise<MachineMCPCatalogResponse> {
+    return apiFetch<MachineMCPCatalogResponse>(
+      `/api/machines/${enc(machineId)}/mcps/${enc(mcpName)}`,
+      { method: 'PUT', json: req },
+    );
+  },
+
+  importMachineMCPs(
+    machineId: string,
+    req: ImportMachineMCPsRequest,
+  ): Promise<MachineMCPCatalogResponse> {
+    return apiFetch<MachineMCPCatalogResponse>(
+      `/api/machines/${enc(machineId)}/mcps/import`,
+      { method: 'POST', json: req },
+    );
+  },
+
+  deleteMachineMCP(machineId: string, mcpName: string): Promise<MachineMCPCatalogResponse> {
+    return apiFetch<MachineMCPCatalogResponse>(
+      `/api/machines/${enc(machineId)}/mcps/${enc(mcpName)}`,
+      { method: 'DELETE' },
+    );
   },
 
   async getMachineSSHCandidates(

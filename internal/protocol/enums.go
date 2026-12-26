@@ -1219,15 +1219,16 @@ func (v LocationIsolation) IsValid() bool { return slices.Contains(AllLocationIs
 
 // Runner control-plane capability flags negotiated in runner.hello / hub.welcome.
 const (
-	RunnerCapAgentsV1    = "agents.v1"
-	RunnerCapFSV1        = "fs.v1"
-	RunnerCapBundleV1    = "bundle.v1"
-	RunnerCapFSPlainV1   = "fs.plain.v1"
-	RunnerCapQuotasV1    = "quotas.v1"
-	RunnerCapAgentAuthV1 = "agent_auth.v1"
-	RunnerCapLeaseV2     = "lease.v2"
-	RunnerCapInjectV1    = "inject.v1"
-	RunnerCapAppBundle   = "app_bundle"
+	RunnerCapAgentsV1     = "agents.v1"
+	RunnerCapFSV1         = "fs.v1"
+	RunnerCapBundleV1     = "bundle.v1"
+	RunnerCapFSPlainV1    = "fs.plain.v1"
+	RunnerCapQuotasV1     = "quotas.v1"
+	RunnerCapAgentAuthV1  = "agent_auth.v1"
+	RunnerCapLeaseV2      = "lease.v2"
+	RunnerCapInjectV1     = "inject.v1"
+	RunnerCapAppBundle    = "app_bundle"
+	RunnerCapMCPCatalogV1 = "mcp_catalog_v1"
 )
 
 // PinnedBridgePackages defines the exact whitelisted npm packages installed into <dataDir>/acp-adapters.

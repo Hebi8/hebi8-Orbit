@@ -1,8 +1,8 @@
-import type { CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest } from '../generated/protocol';
+import type { CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
-import { formatMCPNamesCSV, isValidMCPName, parseMCPNamesCSV } from '../lib/mcp';
+import { MAX_IMPORT_MCP_JSON_BYTES, formatMCPNamesCSV, isValidMCPHttpUrl, isValidMCPName, parseMCPNamesCSV } from '../lib/mcp';
 import { collectSessionArtifacts } from '../lib/artifacts';
 import { saveBlob } from '../lib/blobCache';
 import { diffFile, diffText } from './diff';
@@ -44,6 +44,145 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
   let previewPasskeyEnrolled = false;
   const previewPendingArm: { requestId: string; machineId: string; machineName: string; state: string; expiresAt: number; passkeyEnrolled: boolean; rpId?: string }[] = [];
+
+  interface PreviewMCPRecord {
+    name: string;
+    type: MachineMCPTransport;
+    enabled: boolean;
+    command?: string;
+    args?: string[];
+    url?: string;
+    envKeys?: string[];
+    headerKeys?: string[];
+  }
+  const previewMcpsByMachine = new Map<string, Map<string, PreviewMCPRecord>>([
+    [
+      'hub-node',
+      new Map<string, PreviewMCPRecord>([
+        [
+          'chrome-devtools',
+          {
+            name: 'chrome-devtools',
+            type: 'stdio',
+            enabled: true,
+            command: 'npx',
+            args: ['-y', 'chrome-devtools-mcp@latest'],
+          },
+        ],
+        [
+          'postgres-ro',
+          {
+            name: 'postgres-ro',
+            type: 'stdio',
+            enabled: true,
+            command: 'uvx',
+            args: ['postgres-mcp', '--read-only'],
+            envKeys: ['DATABASE_URL'],
+          },
+        ],
+        [
+          'docs-http',
+          {
+            name: 'docs-http',
+            type: 'http',
+            enabled: false,
+            url: 'https://mcp.example.com/docs',
+            headerKeys: ['Authorization'],
+          },
+        ],
+      ]),
+    ],
+    ['mac-node', new Map<string, PreviewMCPRecord>()],
+  ]);
+
+  function requirePreviewMCPMachine(machineId: string) {
+    const m = boot.machines.find((item) => item.machineId === machineId);
+    if (!m) throw new ApiError(404, 'ERR_MACHINE_NOT_FOUND', 'machine not found');
+    if (m.role === 'worker' || m.transportMode === 'ssh_outbound') {
+      throw new ApiError(403, 'ERR_WORKER_MCP_FORBIDDEN', 'restricted worker nodes do not allow remote MCP catalog management');
+    }
+    if (m.status !== 'online') {
+      throw new ApiError(503, 'ERR_MACHINE_OFFLINE', 'machine runner is not connected');
+    }
+    return m;
+  }
+
+  function previewMCPCatalog(machineId: string): MachineMCPCatalogResponse {
+    const m = requirePreviewMCPMachine(machineId);
+    let table = previewMcpsByMachine.get(machineId);
+    if (!table) {
+      table = new Map<string, PreviewMCPRecord>();
+      previewMcpsByMachine.set(machineId, table);
+    }
+    const servers: MachineMCPServerView[] = Array.from(table.values())
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((entry): MachineMCPServerView => ({
+        name: entry.name,
+        type: entry.type,
+        enabled: entry.enabled,
+        ...(entry.type === 'stdio'
+          ? {
+              command: entry.command,
+              ...(entry.args && entry.args.length > 0 ? { args: [...entry.args] } : {}),
+              ...(entry.envKeys && entry.envKeys.length > 0 ? { envKeys: [...entry.envKeys] } : {}),
+            }
+          : {
+              url: entry.url,
+              ...(entry.headerKeys && entry.headerKeys.length > 0 ? { headerKeys: [...entry.headerKeys] } : {}),
+            }),
+      }));
+    const availableMcps = servers.filter((s) => s.enabled).map((s) => s.name);
+    m.availableMcps = availableMcps;
+    return structuredClone({
+      machineId,
+      configPath: '~/.config/hebi8-orbit/mcp.json',
+      servers,
+      availableMcps,
+    });
+  }
+
+  function validatePreviewHttpUrl(raw?: string): string {
+    const u = (raw ?? '').trim();
+    if (!u) throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'url is required for http/sse MCP server');
+    if (!isValidMCPHttpUrl(u)) {
+      throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'MCP server URL must use http:// or https:// with a non-empty hostname');
+    }
+    return u;
+  }
+
+  function validatePreviewSecretKeys(raw: unknown, label: string): string[] | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `${label} must be a JSON object of string values`);
+    }
+    const keys = new Set<string>();
+    for (const [rawKey, val] of Object.entries(raw as Record<string, unknown>)) {
+      const key = rawKey.trim();
+      if (!key) throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `${label} key must not be empty`);
+      if (typeof val !== 'string') {
+        throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `${label} values must be strings`);
+      }
+      keys.add(key);
+    }
+    return keys.size > 0 ? Array.from(keys).sort() : undefined;
+  }
+
+  function mergePreviewSecretKeys(
+    existing: string[] | undefined,
+    deleteKeys: string[] | undefined,
+    setMap: unknown,
+    label: string,
+  ): string[] | undefined {
+    const keys = new Set<string>(existing ?? []);
+    for (const k of deleteKeys ?? []) {
+      keys.delete(k);
+      if (k.trim()) keys.delete(k.trim());
+    }
+    for (const k of validatePreviewSecretKeys(setMap, label) ?? []) {
+      keys.add(k);
+    }
+    return keys.size > 0 ? Array.from(keys).sort() : undefined;
+  }
 
   function filterTasks(opts: TaskFilters = {}) {
     const projectCounts: Record<string, number> = {};
@@ -492,6 +631,156 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
 
     async listMachineDirs(id, path) { return listDirs(getMachine(id), path); },
+    async getMachineMCPCatalog(machineId) {
+      return previewMCPCatalog(machineId);
+    },
+    async upsertMachineMCP(machineId, mcpName, req: UpsertMachineMCPRequest) {
+      requirePreviewMCPMachine(machineId);
+      if (!isValidMCPName(mcpName)) {
+        throw new ApiError(400, 'ERR_INVALID_MCP_NAME', 'invalid or reserved MCP server name');
+      }
+      let table = previewMcpsByMachine.get(machineId);
+      if (!table) {
+        table = new Map<string, PreviewMCPRecord>();
+        previewMcpsByMachine.set(machineId, table);
+      }
+      const existing = table.get(mcpName);
+      if (req.type === 'stdio') {
+        const cmd = (req.command ?? '').trim();
+        if (!cmd) throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'command is required for stdio MCP server');
+        if (req.args !== undefined && (!Array.isArray(req.args) || req.args.some((a) => typeof a !== 'string'))) {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'args must be an array of strings');
+        }
+        const envKeys = mergePreviewSecretKeys(
+          existing?.type === 'stdio' ? existing.envKeys : undefined,
+          req.deleteEnvKeys,
+          req.setEnv,
+          'env',
+        );
+        table.set(mcpName, {
+          name: mcpName,
+          type: 'stdio',
+          enabled: Boolean(req.enabled),
+          command: cmd,
+          args: req.args ? [...req.args] : undefined,
+          envKeys,
+        });
+      } else if (req.type === 'http' || req.type === 'sse') {
+        const url = validatePreviewHttpUrl(req.url);
+        const headerKeys = mergePreviewSecretKeys(
+          existing && (existing.type === 'http' || existing.type === 'sse') ? existing.headerKeys : undefined,
+          req.deleteHeaderKeys,
+          req.setHeaders,
+          'header',
+        );
+        table.set(mcpName, {
+          name: mcpName,
+          type: req.type,
+          enabled: Boolean(req.enabled),
+          url,
+          headerKeys,
+        });
+      } else {
+        throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'unsupported MCP transport type');
+      }
+      return previewMCPCatalog(machineId);
+    },
+    async importMachineMCPs(machineId, req) {
+      requirePreviewMCPMachine(machineId);
+      const raw = req.rawJson ?? '';
+      if (new TextEncoder().encode(raw).length > MAX_IMPORT_MCP_JSON_BYTES) {
+        throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'JSON payload exceeds 64 KiB');
+      }
+      const trimmed = raw.trim();
+      if (!trimmed) throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'JSON payload is empty');
+      const candidate = trimmed.startsWith('{') ? trimmed : `{${trimmed.replace(/[,\s]+$/, '')}}`;
+      let parsed: Record<string, unknown>;
+      try {
+        const obj = JSON.parse(candidate);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('not object');
+        parsed = obj as Record<string, unknown>;
+      } catch {
+        throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'invalid JSON format');
+      }
+      let rawServers = parsed;
+      if (Object.hasOwn(parsed, 'mcpServers')) {
+        if (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers)) {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'mcpServers must be a JSON object');
+        }
+        rawServers = parsed.mcpServers as Record<string, unknown>;
+      }
+      const entries = Object.entries(rawServers);
+      if (entries.length === 0) throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', 'no MCP servers found in JSON');
+
+      const validated: PreviewMCPRecord[] = [];
+      for (const [name, val] of entries) {
+        if (!isValidMCPName(name)) {
+          throw new ApiError(400, 'ERR_INVALID_MCP_NAME', `invalid or reserved MCP server name "${name}"`);
+        }
+        if (!val || typeof val !== 'object' || Array.isArray(val)) {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" must be an object`);
+        }
+        const entry = val as Record<string, unknown>;
+        if (entry.type !== undefined && typeof entry.type !== 'string') {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" type must be a string`);
+        }
+        if (entry.command !== undefined && typeof entry.command !== 'string') {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" command must be a string`);
+        }
+        if (entry.url !== undefined && typeof entry.url !== 'string') {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" url must be a string`);
+        }
+        if (entry.disabled !== undefined && typeof entry.disabled !== 'boolean') {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" disabled must be a boolean`);
+        }
+        if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') {
+          throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" enabled must be a boolean`);
+        }
+        const typRaw = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+        const cmd = typeof entry.command === 'string' ? entry.command.trim() : '';
+        const urlRaw = typeof entry.url === 'string' ? entry.url.trim() : '';
+        const enabled = entry.disabled !== true && entry.enabled !== false;
+        const transport: MachineMCPTransport =
+          typRaw === 'sse'
+            ? 'sse'
+            : typRaw === 'http' || typRaw === 'streamable-http' || typRaw === 'streamable_http' || (!typRaw && !cmd && !!urlRaw)
+              ? 'http'
+              : !typRaw || typRaw === 'stdio'
+                ? 'stdio'
+                : (() => {
+                    throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `unsupported transport type for "${name}"`);
+                  })();
+        if (transport === 'stdio') {
+          if (!cmd) throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" requires command`);
+          if (entry.args !== undefined && (!Array.isArray(entry.args) || entry.args.some((a) => typeof a !== 'string'))) {
+            throw new ApiError(400, 'ERR_INVALID_MCP_CONFIG', `MCP server "${name}" args must be an array of strings`);
+          }
+          const args = Array.isArray(entry.args) ? [...(entry.args as string[])] : undefined;
+          const envKeys = validatePreviewSecretKeys(entry.env, 'env');
+          validated.push({ name, type: 'stdio', enabled, command: cmd, args, envKeys });
+        } else {
+          const url = validatePreviewHttpUrl(urlRaw);
+          const headerKeys = validatePreviewSecretKeys(entry.headers, 'header');
+          validated.push({ name, type: transport, enabled, url, headerKeys });
+        }
+      }
+
+      let table = previewMcpsByMachine.get(machineId);
+      if (!table) {
+        table = new Map<string, PreviewMCPRecord>();
+        previewMcpsByMachine.set(machineId, table);
+      }
+      for (const rec of validated) table.set(rec.name, rec);
+      return previewMCPCatalog(machineId);
+    },
+    async deleteMachineMCP(machineId, mcpName) {
+      requirePreviewMCPMachine(machineId);
+      if (!isValidMCPName(mcpName)) {
+        throw new ApiError(400, 'ERR_INVALID_MCP_NAME', 'invalid or reserved MCP server name');
+      }
+      previewMcpsByMachine.get(machineId)?.delete(mcpName);
+      return previewMCPCatalog(machineId);
+    },
     async getMachineSSHCandidates(m) {
       return { localConfigAvailable: true, recommended: m.machineId, allHosts: ['mac-node', 'aux-node'],
         candidates: [{ alias: m.machineId, hostName: '192.0.2.18', score: 100, reachable: true, latencyMs: 24 }] };

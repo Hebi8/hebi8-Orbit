@@ -539,6 +539,10 @@ export function collectInvalidations(
     ) {
       add('bootstrap');
       add('machines');
+      if (kind === 'machine.agents_updated') {
+        const mid = strField(p, 'machineId');
+        if (mid) add('machine-mcps', mid);
+      }
       if (kind === 'machine.state_changed') add('fleet-updates');
       continue;
     }

@@ -2,9 +2,77 @@ package protocol
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
+
+// Runner RPC operations for per-machine local MCP catalog (<configDir>/mcp.json) management.
+const (
+	RPCGetMCPCatalog    = "get_mcp_catalog"
+	RPCUpsertMCPServer  = "upsert_mcp_server"
+	RPCImportMCPServers = "import_mcp_servers"
+	RPCDeleteMCPServer  = "delete_mcp_server"
+
+	MaxImportMCPJSONBytes = 64 * 1024
+)
+
+// MachineMCPTransport defines supported transport modes for per-machine external MCP entries.
+type MachineMCPTransport string
+
+const (
+	MachineMCPTransportStdio MachineMCPTransport = "stdio"
+	MachineMCPTransportHTTP  MachineMCPTransport = "http"
+	MachineMCPTransportSSE   MachineMCPTransport = "sse"
+)
+
+var AllMachineMCPTransports = []MachineMCPTransport{
+	MachineMCPTransportStdio,
+	MachineMCPTransportHTTP,
+	MachineMCPTransportSSE,
+}
+
+func (v MachineMCPTransport) IsValid() bool { return slices.Contains(AllMachineMCPTransports, v) }
+
+// MachineMCPServerView exposes sanitized metadata for one configured external MCP server on a machine.
+// Secret values in env/headers NEVER leave the Runner; only sorted key names cross the wire.
+type MachineMCPServerView struct {
+	Name       string              `json:"name"`
+	Type       MachineMCPTransport `json:"type"`
+	Enabled    bool                `json:"enabled"`
+	Command    string              `json:"command,omitempty"`
+	Args       []string            `json:"args,omitempty"`
+	URL        string              `json:"url,omitempty"`
+	EnvKeys    []string            `json:"envKeys,omitempty"`
+	HeaderKeys []string            `json:"headerKeys,omitempty"`
+}
+
+// MachineMCPCatalogResponse returns a machine's local mcp.json catalog view without secret values.
+type MachineMCPCatalogResponse struct {
+	MachineID     string                 `json:"machineId"`
+	ConfigPath    string                 `json:"configPath,omitempty"`
+	Servers       []MachineMCPServerView `json:"servers"`
+	AvailableMCPs []string               `json:"availableMcps"`
+}
+
+// UpsertMachineMCPRequest creates or updates one external MCP server entry in a machine's local mcp.json.
+// SetEnv / SetHeaders are write-only overlays merged onto preserved on-disk secrets after applying deletions.
+type UpsertMachineMCPRequest struct {
+	Type             MachineMCPTransport `json:"type"`
+	Enabled          bool                `json:"enabled"`
+	Command          string              `json:"command,omitempty"`
+	Args             []string            `json:"args,omitempty"`
+	URL              string              `json:"url,omitempty"`
+	SetEnv           map[string]string   `json:"setEnv,omitempty"`
+	DeleteEnvKeys    []string            `json:"deleteEnvKeys,omitempty"`
+	SetHeaders       map[string]string   `json:"setHeaders,omitempty"`
+	DeleteHeaderKeys []string            `json:"deleteHeaderKeys,omitempty"`
+}
+
+// ImportMachineMCPsRequest imports one or more MCP server entries from a pasted JSON snippet.
+type ImportMachineMCPsRequest struct {
+	RawJSON string `json:"rawJson"`
+}
 
 var (
 	validMCPNameRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)

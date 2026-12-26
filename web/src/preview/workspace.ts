@@ -75,11 +75,13 @@ export function previewWorkspace(now: number, pureHub = false) {
   const machines = [
     machine('hub-node', {
       transportMode: pureHub ? 'remote_ws' : 'local_ws', latencyMs: 2, source: 'yaml', allowedRoots: ['~', '/data'],
+      runnerCapabilities: ['agents.v1', 'fs.v1', 'fs.plain.v1', 'quotas.v1', 'agent_auth.v1', 'lease.v2', 'inject.v1', 'mcp_catalog_v1'],
       availableMcps: ['chrome-devtools', 'postgres-ro'],
       spool: { machineId: 'hub-node', connected: true, sampledAt: now, outboxPending: 0, busSpoolPending: 0, uncertainApprovalCount: 0 },
     }),
     machine('mac-node', {
       os: 'darwin', sshAlias: 'mac-node', latencyMs: 24, allowedRoots: [],
+      runnerCapabilities: ['agents.v1', 'fs.v1', 'fs.plain.v1', 'quotas.v1', 'agent_auth.v1', 'lease.v2', 'inject.v1', 'mcp_catalog_v1'],
       spool: { machineId: 'mac-node', connected: true, sampledAt: now, outboxPending: 3, busSpoolPending: 2, uncertainApprovalCount: 0 },
     }),
     machine('aux-node', {

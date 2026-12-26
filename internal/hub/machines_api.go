@@ -783,6 +783,198 @@ func (s *Server) handleUpdateMachineAgent(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) requireMachineMCPAccess(w http.ResponseWriter, r *http.Request) (string, bool) {
+	machineID := strings.TrimSpace(chi.URLParam(r, "machineId"))
+	if machineID == "" {
+		writeAPIError(w, http.StatusNotFound, "ERR_MACHINE_NOT_FOUND", "machine not found")
+		return "", false
+	}
+	role, err := s.lookupMachineRole(r.Context(), machineID)
+	if err != nil {
+		if errors.Is(err, errMeshMachineUnknown) {
+			writeAPIError(w, http.StatusNotFound, "ERR_MACHINE_NOT_FOUND", "machine not found")
+			return "", false
+		}
+		writeAPIError(w, http.StatusInternalServerError, "ERR_MACHINE_LOOKUP", "failed to resolve machine role")
+		return "", false
+	}
+	s.mu.RLock()
+	mCfg, inMem := s.machines.Machines[machineID]
+	s.mu.RUnlock()
+	if role == protocol.MachineRoleWorker || (inMem && mCfg.Transport == protocol.TransportSSHOutbound) {
+		writeAPIError(w, http.StatusForbidden, "ERR_WORKER_MCP_FORBIDDEN", "restricted worker nodes do not allow remote MCP catalog management")
+		return "", false
+	}
+	if !s.runners.IsConnected(machineID) {
+		writeAPIError(w, http.StatusServiceUnavailable, "ERR_MACHINE_OFFLINE", "machine runner is not connected")
+		return "", false
+	}
+	if !s.runners.HasCapability(machineID, protocol.RunnerCapMCPCatalogV1) {
+		writeAPIError(w, http.StatusNotImplemented, "ERR_CAPABILITY_UNSUPPORTED", "runner version does not support remote MCP catalog management")
+		return "", false
+	}
+	return machineID, true
+}
+
+func decodeMCPCatalogFromRPC(machineID string, data map[string]any) protocol.MachineMCPCatalogResponse {
+	var out protocol.MachineMCPCatalogResponse
+	if data != nil {
+		if raw, err := json.Marshal(data); err == nil {
+			_ = json.Unmarshal(raw, &out)
+		}
+	}
+	out.MachineID = machineID
+	if out.Servers == nil {
+		out.Servers = []protocol.MachineMCPServerView{}
+	}
+	norm := protocol.NormalizeMCPNames(out.AvailableMCPs)
+	if norm == nil {
+		norm = []string{}
+	}
+	out.AvailableMCPs = norm
+	return out
+}
+
+func mcpCatalogErrorFromRPCResult(res protocol.RunnerRPCResultFrame) (code string, status int, msg string) {
+	errMsg := strings.TrimSpace(res.Error)
+	if rawCode, ok := res.Data["errorCode"].(string); ok {
+		switch strings.TrimSpace(rawCode) {
+		case "ERR_INVALID_MCP_NAME":
+			if errMsg == "" {
+				errMsg = "invalid or reserved MCP server name"
+			}
+			return "ERR_INVALID_MCP_NAME", http.StatusBadRequest, errMsg
+		case "ERR_INVALID_MCP_CONFIG":
+			if errMsg == "" {
+				errMsg = "invalid MCP server configuration"
+			}
+			return "ERR_INVALID_MCP_CONFIG", http.StatusBadRequest, errMsg
+		case "ERR_MCP_CATALOG_UNAVAILABLE":
+			if errMsg == "" {
+				errMsg = "local MCP catalog is unavailable"
+			}
+			return "ERR_MCP_CATALOG_UNAVAILABLE", http.StatusServiceUnavailable, errMsg
+		}
+	}
+	return "ERR_MCP_CATALOG", http.StatusBadGateway, "failed to access local mcp.json"
+}
+
+func (s *Server) syncMachineAvailableMCPs(ctx context.Context, machineID string, availableMCPs []string, forceBroadcast bool) {
+	changed := s.runners.SetAvailableMCPs(machineID, availableMCPs)
+	if !changed && !forceBroadcast {
+		return
+	}
+	if s.store != nil && !s.fenced.Load() {
+		evCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		ev, err := s.store.AppendGlobalEvent(evCtx, protocol.EventMachineAgentsUpdated, actorKindFromContext(ctx), actorFromContext(ctx), map[string]any{
+			"machineId": machineID,
+		})
+		cancel()
+		if err == nil {
+			s.broker.Broadcast(ev)
+			return
+		}
+	}
+	s.broker.Notify()
+}
+
+func (s *Server) proxyMachineMCPRPC(
+	w http.ResponseWriter,
+	r *http.Request,
+	machineID, op string,
+	args map[string]any,
+	forceBroadcast bool,
+) {
+	res, err := s.runners.CallRPC(r.Context(), machineID, op, args, 15*time.Second)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_RPC", err.Error())
+		return
+	}
+	if !res.OK {
+		code, status, msg := mcpCatalogErrorFromRPCResult(res)
+		writeAPIError(w, status, code, msg)
+		return
+	}
+	out := decodeMCPCatalogFromRPC(machineID, res.Data)
+	s.syncMachineAvailableMCPs(r.Context(), machineID, out.AvailableMCPs, forceBroadcast)
+	writeJSON(w, http.StatusOK, out)
+}
+
+func decodeMCPNameParam(r *http.Request) string {
+	raw := chi.URLParam(r, "mcpName")
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		return unescaped
+	}
+	return raw
+}
+
+func (s *Server) handleGetMachineMCPCatalog(w http.ResponseWriter, r *http.Request) {
+	machineID, ok := s.requireMachineMCPAccess(w, r)
+	if !ok {
+		return
+	}
+	s.proxyMachineMCPRPC(w, r, machineID, protocol.RPCGetMCPCatalog, nil, false)
+}
+
+func (s *Server) handleUpsertMachineMCP(w http.ResponseWriter, r *http.Request) {
+	machineID, ok := s.requireMachineMCPAccess(w, r)
+	if !ok {
+		return
+	}
+	mcpName := decodeMCPNameParam(r)
+	if !protocol.IsValidMCPName(mcpName) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MCP_NAME", "invalid or reserved MCP server name")
+		return
+	}
+	var req protocol.UpsertMachineMCPRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG", "invalid request body")
+		return
+	}
+	s.proxyMachineMCPRPC(w, r, machineID, protocol.RPCUpsertMCPServer, map[string]any{
+		"name":    mcpName,
+		"request": req,
+	}, true)
+}
+
+func (s *Server) handleImportMachineMCPs(w http.ResponseWriter, r *http.Request) {
+	machineID, ok := s.requireMachineMCPAccess(w, r)
+	if !ok {
+		return
+	}
+	var req protocol.ImportMachineMCPsRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG", "invalid request body")
+		return
+	}
+	if len(req.RawJSON) > protocol.MaxImportMCPJSONBytes {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG", fmt.Sprintf("JSON payload exceeds %d bytes", protocol.MaxImportMCPJSONBytes))
+		return
+	}
+	if strings.TrimSpace(req.RawJSON) == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MCP_CONFIG", "JSON payload is empty")
+		return
+	}
+	s.proxyMachineMCPRPC(w, r, machineID, protocol.RPCImportMCPServers, map[string]any{
+		"rawJson": req.RawJSON,
+	}, true)
+}
+
+func (s *Server) handleDeleteMachineMCP(w http.ResponseWriter, r *http.Request) {
+	machineID, ok := s.requireMachineMCPAccess(w, r)
+	if !ok {
+		return
+	}
+	mcpName := decodeMCPNameParam(r)
+	if !protocol.IsValidMCPName(mcpName) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_MCP_NAME", "invalid or reserved MCP server name")
+		return
+	}
+	s.proxyMachineMCPRPC(w, r, machineID, protocol.RPCDeleteMCPServer, map[string]any{
+		"name": mcpName,
+	}, true)
+}
+
 func (s *Server) handleListMachineDirs(w http.ResponseWriter, r *http.Request) {
 	machineID := chi.URLParam(r, "machineId")
 	reqPath := strings.TrimSpace(r.URL.Query().Get("path"))

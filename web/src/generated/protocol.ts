@@ -213,6 +213,9 @@ export type GoalAction = (typeof GoalActionValues)[number];
 export const VoiceProviderModeValues = ["native", "external"] as const;
 export type VoiceProviderMode = (typeof VoiceProviderModeValues)[number];
 
+export const MachineMCPTransportValues = ["stdio", "http", "sse"] as const;
+export type MachineMCPTransport = (typeof MachineMCPTransportValues)[number];
+
 export interface APIError {
   code: string;
   message: string;
@@ -1480,6 +1483,40 @@ export interface UpdateTaskMCPsRequest {
 export interface UpdateTaskMCPsResponse {
   task: TaskSummary;
   runtimeConfig?: Record<string, string>;
+}
+
+export interface MachineMCPServerView {
+  name: string;
+  type: MachineMCPTransport;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  envKeys?: string[];
+  headerKeys?: string[];
+}
+
+export interface MachineMCPCatalogResponse {
+  machineId: string;
+  configPath?: string;
+  servers: MachineMCPServerView[];
+  availableMcps: string[];
+}
+
+export interface UpsertMachineMCPRequest {
+  type: MachineMCPTransport;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  url?: string;
+  setEnv?: Record<string, string>;
+  deleteEnvKeys?: string[];
+  setHeaders?: Record<string, string>;
+  deleteHeaderKeys?: string[];
+}
+
+export interface ImportMachineMCPsRequest {
+  rawJson: string;
 }
 
 export interface RetryTaskRequest {

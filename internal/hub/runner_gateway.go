@@ -115,11 +115,13 @@ func (rc *runnerConn) getCapabilities() []string {
 	return append([]string(nil), rc.capabilities...)
 }
 
-func (rc *runnerConn) setAvailableMCPs(mcps []string) {
+func (rc *runnerConn) setAvailableMCPs(mcps []string) bool {
 	norm := protocol.NormalizeMCPNames(mcps)
 	rc.metaMu.Lock()
+	changed := !slices.Equal(rc.availableMCPs, norm)
 	rc.availableMCPs = norm
 	rc.metaMu.Unlock()
+	return changed
 }
 
 func (rc *runnerConn) getAvailableMCPs() []string {
@@ -401,6 +403,16 @@ func (g *RunnerGateway) AvailableMCPs(machineID string) []string {
 		return nil
 	}
 	return rc.getAvailableMCPs()
+}
+
+// SetAvailableMCPs updates the live external MCP server names cached for machineID
+// and reports whether the canonical sorted list changed.
+func (g *RunnerGateway) SetAvailableMCPs(machineID string, mcps []string) bool {
+	rc := g.get(machineID)
+	if rc == nil {
+		return false
+	}
+	return rc.setAvailableMCPs(mcps)
 }
 
 // HasCapability reports whether machineID is connected and advertises capName.
@@ -813,7 +825,7 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		ServerTime:          time.Now().UnixMilli(),
 		HeartbeatIntervalMs: s.heartbeatInterval.Milliseconds(),
 		LeaseTtlMs:          s.leaseTTL.Milliseconds(),
-		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapLeaseV2, protocol.RunnerCapInjectV1},
+		Capabilities:        []string{protocol.RunnerCapAgentsV1, protocol.RunnerCapFSV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapQuotasV1, protocol.RunnerCapAgentAuthV1, protocol.RunnerCapLeaseV2, protocol.RunnerCapInjectV1, protocol.RunnerCapMCPCatalogV1},
 		Config:              cfgPayload,
 		Reconcile:           recRes.Reconcile,
 	}

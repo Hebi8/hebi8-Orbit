@@ -270,6 +270,16 @@ export function useVisibleMachines(initial: MachineView[]) {
   return useMachines(true, 15_000).data ?? initial;
 }
 
+export function useMachineMCPCatalog(machineId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ['machine-mcps', machineId],
+    queryFn: () => api.getMachineMCPCatalog(machineId!),
+    enabled: !!machineId && enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
 export function useNetworkSettings(enabled = true) {
   return useQuery({
     queryKey: ['network-settings'],

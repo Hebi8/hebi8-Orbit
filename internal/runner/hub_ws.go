@@ -657,7 +657,14 @@ func (r *Runner) buildRunnerHello(ctx context.Context) protocol.RunnerHelloFrame
 	var agentProbes []protocol.AgentProbe
 	var agentQuotas []protocol.AgentQuotaSnapshot
 	var configRev int64
-	caps := []string{protocol.RunnerCapFSV1, protocol.RunnerCapBundleV1, protocol.RunnerCapFSPlainV1, protocol.RunnerCapLeaseV2, protocol.RunnerCapInjectV1}
+	caps := []string{
+		protocol.RunnerCapFSV1,
+		protocol.RunnerCapBundleV1,
+		protocol.RunnerCapFSPlainV1,
+		protocol.RunnerCapLeaseV2,
+		protocol.RunnerCapInjectV1,
+		protocol.RunnerCapMCPCatalogV1,
+	}
 	if r.inAppBundle() {
 		caps = append(caps, protocol.RunnerCapAppBundle)
 	}
@@ -1089,6 +1096,38 @@ func (r *Runner) handleRunnerRPC(ctx context.Context, req protocol.RunnerRPCFram
 				"sizeBytes":     len(data),
 			}
 		}
+
+	case protocol.RPCGetMCPCatalog:
+		out, err := r.GetMCPCatalog()
+		replyMCPCatalogRPC(&res, out, err)
+
+	case protocol.RPCUpsertMCPServer:
+		name, _ := req.Args["name"].(string)
+		var upsertReq protocol.UpsertMachineMCPRequest
+		rawReq, hasReq := req.Args["request"]
+		if !hasReq {
+			res.Error = "missing MCP server request payload"
+			res.Data = map[string]any{"errorCode": "ERR_INVALID_MCP_CONFIG"}
+			break
+		}
+		b, mErr := json.Marshal(rawReq)
+		if mErr != nil || json.Unmarshal(b, &upsertReq) != nil {
+			res.Error = "invalid MCP server request payload"
+			res.Data = map[string]any{"errorCode": "ERR_INVALID_MCP_CONFIG"}
+			break
+		}
+		out, err := r.UpsertMCPServer(name, upsertReq)
+		replyMCPCatalogRPC(&res, out, err)
+
+	case protocol.RPCImportMCPServers:
+		rawJSON, _ := req.Args["rawJson"].(string)
+		out, err := r.ImportMCPServers(rawJSON)
+		replyMCPCatalogRPC(&res, out, err)
+
+	case protocol.RPCDeleteMCPServer:
+		name, _ := req.Args["name"].(string)
+		out, err := r.DeleteMCPServer(name)
+		replyMCPCatalogRPC(&res, out, err)
 
 	default:
 		res.Error = fmt.Sprintf("unknown rpc op %q", req.Op)
