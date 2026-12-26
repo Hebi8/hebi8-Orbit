@@ -1366,6 +1366,87 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .voice-settings-grid { display: flex; flex-direction: column; gap: 8px; }
 .voice-settings-polish { display: flex; flex-direction: column; gap: 8px; }
+.voice-settings-tts { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; border-top: 1px solid var(--line); }
+
+/* Pure Voice / Duet Call Mode Controls */
+.voice-call-btn.is-calling {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.voice-call-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--raised) 84%, var(--panel));
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.voice-call-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.voice-call-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex: none;
+  background: var(--accent);
+  animation: voiceRecPulse 1.6s ease-in-out infinite;
+}
+.voice-call-dot.is-speaking {
+  background: var(--ok, var(--accent));
+}
+.voice-call-dot.is-muted {
+  background: var(--faint);
+  animation: none;
+}
+.voice-call-lbl {
+  font-size: 12px;
+  color: var(--fg2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.voice-call-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.voice-bar-btn.is-mute {
+  color: var(--fg2);
+  background: transparent;
+  border: 1px solid var(--line);
+  padding: 0 7px;
+}
+.voice-bar-btn.is-mute:hover { color: var(--fg); background: var(--hover); border-color: var(--line2); }
+.voice-bar-btn.is-mute.is-muted { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 38%, var(--line)); }
+.voice-bar-btn.is-ptt-hold {
+  color: var(--fg2);
+  background: var(--raised);
+  border: 1px solid var(--line2);
+}
+.voice-bar-btn.is-ptt-hold.is-pressed {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+.voice-bar-btn.is-hangup {
+  color: var(--bad);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--bad) 30%, var(--line));
+}
+.voice-bar-btn.is-hangup:hover {
+  background: color-mix(in srgb, var(--bad) 10%, transparent);
+  border-color: color-mix(in srgb, var(--bad) 48%, var(--line));
+}
 
 /* Review Overlay v2: Single-Title Switcher + Checkpoint + GH Inline Comment Cards */
 .ov-switcher-wrap { position: relative; display: flex; align-items: center; min-width: 0; }
@@ -2939,6 +3020,91 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .say-msg-body > .md > :last-child { margin-bottom: 0; }
 .say-msg-body pre,
 .say-msg-body table { max-width: 100%; overflow-x: auto; }
+.say-msg-body.is-duet {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.say-duet-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+.say-duet-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.say-duet-text > .md { min-width: 0; max-width: 100%; }
+.say-duet-text > .md > :first-child { margin-top: 0; }
+.say-duet-text > .md > :last-child { margin-bottom: 0; }
+.say-voice-play {
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  border-radius: 99px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+.say-voice-play:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+.say-voice-play.is-speaking {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  animation: duetWavePulse 1.3s ease-in-out infinite;
+}
+@keyframes duetWavePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.52; }
+}
+.say-spoken-toggle {
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+  border-radius: 99px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--hover) 70%, transparent);
+  border: 1px solid var(--line);
+  transition: background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
+}
+.say-spoken-toggle:hover,
+.say-spoken-toggle.is-open {
+  color: var(--fg);
+  background: var(--hover2);
+  border-color: var(--line2);
+}
+.say-spoken-sub {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.voice-origin-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: -2px;
+  margin-right: 5px;
+  color: var(--muted);
+  opacity: 0.86;
+}
 @media (max-width: 767px) {
   .say-msg-body { max-width: 92%; }
 }
@@ -5690,7 +5856,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .md-local-img-btn { display: inline-block; margin-block: 6px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .tryment-stage, .tryment-ring, .tryment-date, .tl, .drill-banner, .composer, .h8-prompt-wrap, .rest-rail, .react-bar, .react-chip, .is-anchor-flash, .voice-rec-dot {
+  .tryment-stage, .tryment-ring, .tryment-date, .tl, .drill-banner, .composer, .h8-prompt-wrap, .rest-rail, .react-bar, .react-chip, .is-anchor-flash, .voice-rec-dot, .voice-call-dot, .say-voice-play.is-speaking {
     transition: none;
     animation: none;
   }

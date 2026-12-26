@@ -582,6 +582,7 @@ func (s *Server) buildRouter() http.Handler {
 		api.Patch("/settings/voice", s.handleUpdateVoiceSettings)
 		api.Post("/audio/transcribe", s.handleAudioTranscribe)
 		api.Post("/audio/polish", s.handleAudioPolish)
+		api.Post("/audio/speech", s.handleAudioSpeech)
 
 		api.Get("/v1/bus/status", s.handleBusStatus)
 		api.Get("/v1/bus/backplane", s.handleBusBackplane)

@@ -621,3 +621,43 @@ func TestMCPServer_BusSayEditOfSchemaAndValidation(t *testing.T) {
 		t.Fatalf("expected edit_of non-user rejection, got %s", lines[1])
 	}
 }
+
+func TestBusSaySpokenFieldForwarding(t *testing.T) {
+	t.Parallel()
+	// Verify bus_say exposes optional spoken property without increasing total tool count.
+	defs := ToolDefinitions()
+	var busSayDef *mcpToolDef
+	for i := range defs {
+		if defs[i].Name == "bus_say" {
+			busSayDef = &defs[i]
+			break
+		}
+	}
+	if busSayDef == nil {
+		t.Fatal("missing bus_say definition")
+	}
+	props, _ := busSayDef.InputSchema["properties"].(map[string]any)
+	if _, ok := props["spoken"]; !ok {
+		t.Fatalf("bus_say inputSchema missing optional spoken property: %+v", props)
+	}
+
+	cb := &captureBackend{}
+	srv := New(cb, &bytes.Buffer{})
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"user","body":"检查完成","spoken":"確認が終わりました。","end":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_say","arguments":{"to":"tsk_peer","body":"ping","spoken":"ignored for peer"}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	if len(cb.calls) != 2 {
+		t.Fatalf("expected 2 delegate calls, got %d", len(cb.calls))
+	}
+	if cb.calls[0].Payload["spoken"] != "確認が終わりました。" || cb.calls[0].Payload["end"] != true {
+		t.Fatalf("expected spoken+end forwarded for to=user, got %+v", cb.calls[0].Payload)
+	}
+	if _, exists := cb.calls[1].Payload["spoken"]; exists {
+		t.Fatalf("spoken must be omitted for non-user target, got %+v", cb.calls[1].Payload)
+	}
+}

@@ -301,6 +301,7 @@ function shouldRunPolish(vs: VoiceSettingsView | null, previewMode: boolean): bo
 
 class VoiceDictationController {
   private listeners = new Set<() => void>();
+  private beforeStartHooks = new Set<() => Promise<void> | void>();
   private targets = new Map<string, VoiceTargetBinding>();
   private targetOrder: string[] = [];
 
@@ -373,6 +374,13 @@ class VoiceDictationController {
       this.listeners.delete(listener);
     };
   };
+
+  registerBeforeStartHook(hook: () => Promise<void> | void): () => void {
+    this.beforeStartHooks.add(hook);
+    return () => {
+      this.beforeStartHooks.delete(hook);
+    };
+  }
 
   getSnapshot = (): VoiceDictationSnapshot => this.snapshot;
 
@@ -680,6 +688,15 @@ class VoiceDictationController {
   async start(scopeKey: string): Promise<void> {
     const target = this.targets.get(scopeKey);
     if (!target || target.disabled) return;
+
+    // Coordinate microphone ownership with peer voice controllers (e.g. Pure Voice Mode).
+    for (const hook of [...this.beforeStartHooks]) {
+      try {
+        await hook();
+      } catch {
+        // ignore peer teardown errors
+      }
+    }
 
     // Never preempt or roll back a completed recording that is finalizing, transcribing, or polishing.
     const initialPhase = this.snapshot.phase;

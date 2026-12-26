@@ -348,13 +348,14 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
     },
   );
 
-  // 4. Human follow-up closed purely via Say(end=true) with a trailing provider epilogue folded into process (no duplicate Response card)
+  // 4. Human voice follow-up closed purely via bilingual Duet Say(end=true) with trailing epilogue folded into process (no duplicate Response card)
   customTurn(
     parent,
     '深浅两套色板下，细边和对话节奏都确认过了吗？',
     {
       triggerKind: 'followup',
       initiatorActorKind: 'human',
+      voiceMode: true,
       startedAt: now - 65_000,
       finishedAt: now - 51_000,
       tokenUsage: { input: 1_800, cachedRead: 12_800, output: 190 },
@@ -364,6 +365,7 @@ export function previewTimelines(boot: BootstrapResponse, now: number) {
       event('acp.tool_call', { toolCallId: `step-${attempt.attemptId}-1`, name: 'read', title: 'web/src/index.css', status: 'completed' });
       const sayEv = event('acp.message_batch', {
         text: '都核对过了：暗色与浅色下的 `1px` 细边与微底色卡片已经对齐，Say 对话流不再带多余标签框，直接审阅就行。',
+        spoken: 'はい、両方とも確認済みです。ダークもライトも細い枠線とカードのトーンがきれいに揃っているので、そのままレビューできますよ。',
         source: 'bus_say',
         phase: 'final_answer',
       });

@@ -727,6 +727,37 @@ func buildTurnPresenceDirectiveForMode(mode string) string {
 	}
 }
 
+func buildVoiceModeDirectiveClause(spokenLang string) string {
+	base := " Voice Mode is active: (1) before calling tools or reading files, send one ultra-short bus_say(to=\"user\", ...) ack; (2) keep bus_say pure natural spoken sentences (no code blocks, Markdown tables, or long file paths; put core conclusions and decisions in bus_say(..., end=true), adding a non-duplicate Response card only when structured tables or long analysis truly help)."
+	if lang := strings.TrimSpace(spokenLang); lang != "" {
+		base += fmt.Sprintf(" (3) TTS spoken language is %s: when it differs from the written language, write concise screen text in body and natural spoken %s in spoken; omit spoken when written and spoken languages match.", lang, lang)
+	}
+	return base
+}
+
+func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenLang string) string {
+	dir := buildTurnPresenceDirectiveForMode(mode)
+	if !voiceMode || dir == "" || (mode != protocol.TurnPresenceHumanPresent && mode != protocol.TurnPresenceHebi8Human) {
+		return dir
+	}
+	const closeTag = "</turn_presence>"
+	if !strings.HasSuffix(dir, closeTag) {
+		return dir
+	}
+	return strings.TrimSuffix(dir, closeTag) + buildVoiceModeDirectiveClause(spokenLang) + closeTag
+}
+
+func buildVoiceModeSystemPromptAppend(spokenLang string) string {
+	var b strings.Builder
+	b.WriteString("Voice Mode Spoken Contract (Pure Voice / Duet):\n")
+	b.WriteString("- If this turn requires reading files or running tools, first send one ultra-short natural `bus_say(to=\"user\", ...)` acknowledgement.\n")
+	b.WriteString("- Keep `bus_say` pure natural spoken sentences: avoid fenced code blocks, Markdown tables, and long file paths; put the core conclusion and any open decision in `bus_say(..., end=true)` and only add a non-duplicate `Response` card when structured tables or long analysis truly help.")
+	if lang := strings.TrimSpace(spokenLang); lang != "" {
+		fmt.Fprintf(&b, "\n- Spoken TTS language is `%s`: when `%s` differs from the user's written language, keep `body` concise for reading and provide the natural spoken script in `%s` via the optional `spoken` parameter on `bus_say(to=\"user\", ...)`; omit `spoken` when both languages match.", lang, lang, lang)
+	}
+	return b.String()
+}
+
 func buildTurnPresenceDirective(projectID string, isHumanTurn bool) string {
 	if projectID == protocol.PAProjectID {
 		if isHumanTurn {
@@ -750,6 +781,9 @@ func maxTurnPresenceReserveUnits() int {
 		protocol.TurnPresenceHebi8Patrol,
 	} {
 		if u := EstimateContextUnits(buildTurnPresenceDirectiveForMode(mode) + "\n\n"); u > maxUnits {
+			maxUnits = u
+		}
+		if u := EstimateContextUnits(buildTurnPresenceDirectiveForVoiceMode(mode, true, "ja-JP") + "\n\n"); u > maxUnits {
 			maxUnits = u
 		}
 	}
@@ -985,9 +1019,16 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 	}
 	turnMode := store.ResolveTurnPresenceMode(att.AttemptView, att.TriggerPayloadJSON, parentTaskID, humanSubscribed, rawUserPrompt)
+	voiceHumanTurn := att.VoiceMode && (turnMode == protocol.TurnPresenceHumanPresent || turnMode == protocol.TurnPresenceHebi8Human)
+	voiceSpokenLang := ""
+	if voiceHumanTurn {
+		if vs, vsErr := s.store.GetVoiceSettings(ctx); vsErr == nil {
+			voiceSpokenLang = vs.TTSSpokenLang
+		}
+	}
 	turnPresence := ""
 	if !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
-		turnPresence = buildTurnPresenceDirectiveForMode(turnMode)
+		turnPresence = buildTurnPresenceDirectiveForVoiceMode(turnMode, voiceHumanTurn, voiceSpokenLang)
 		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(prompt), "<turn_presence") {
 			prompt = turnPresence + "\n\n" + prompt
 		}
@@ -1174,6 +1215,9 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 
 	sysPromptAppend := buildOrbitSystemPromptAppendForMode(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, turnMode)
+	if voiceHumanTurn && !att.TriggerKind.IsInternalRollover() {
+		sysPromptAppend += "\n\n" + buildVoiceModeSystemPromptAppend(voiceSpokenLang)
+	}
 	if !att.TriggerKind.IsInternalRollover() {
 		if strings.TrimSpace(parentTaskID) != "" {
 			if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {

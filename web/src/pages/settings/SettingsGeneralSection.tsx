@@ -24,6 +24,13 @@ const VOICE_PROVIDER_OPTIONS: ReadonlyArray<{ value: VoiceProviderMode; label: s
   { value: 'external', label: '外置兼容服务' },
 ];
 
+const TTS_SPOKEN_LANG_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: '跟随书面语' },
+  { value: 'ja-JP', label: '日本語' },
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'en-US', label: 'English' },
+];
+
 export interface SettingsGeneralSectionProps {
   workspaceName: string;
   discoveryId: string;
@@ -58,6 +65,7 @@ export function SettingsGeneralSection({
     hubNativeAvailable: false,
     hasApiKey: false,
     polishEnabled: false,
+    ttsEnabled: false,
   };
 
   useEffect(() => {
@@ -72,6 +80,9 @@ export function SettingsGeneralSection({
   const [vocabDraft, setVocabDraft] = useState(effectiveVoice.customVocabulary ?? '');
   const [polishEndpointDraft, setPolishEndpointDraft] = useState(effectiveVoice.polishEndpointUrl ?? '');
   const [polishModelDraft, setPolishModelDraft] = useState(effectiveVoice.polishModel ?? '');
+  const [ttsEndpointDraft, setTtsEndpointDraft] = useState(effectiveVoice.ttsEndpointUrl ?? '');
+  const [ttsModelDraft, setTtsModelDraft] = useState(effectiveVoice.ttsModel ?? '');
+  const [ttsVoiceDraft, setTtsVoiceDraft] = useState(effectiveVoice.ttsVoice ?? '');
   const [savingVoice, setSavingVoice] = useState(false);
 
   useEffect(() => {
@@ -80,12 +91,18 @@ export function SettingsGeneralSection({
     setVocabDraft(effectiveVoice.customVocabulary ?? '');
     setPolishEndpointDraft(effectiveVoice.polishEndpointUrl ?? '');
     setPolishModelDraft(effectiveVoice.polishModel ?? '');
+    setTtsEndpointDraft(effectiveVoice.ttsEndpointUrl ?? '');
+    setTtsModelDraft(effectiveVoice.ttsModel ?? '');
+    setTtsVoiceDraft(effectiveVoice.ttsVoice ?? '');
   }, [
     effectiveVoice.endpointUrl,
     effectiveVoice.model,
     effectiveVoice.customVocabulary,
     effectiveVoice.polishEndpointUrl,
     effectiveVoice.polishModel,
+    effectiveVoice.ttsEndpointUrl,
+    effectiveVoice.ttsModel,
+    effectiveVoice.ttsVoice,
   ]);
 
   const saveVoicePatch = async (patch: UpdateVoiceSettingsRequest, successMsg: string) => {
@@ -518,6 +535,118 @@ export function SettingsGeneralSection({
                         }}
                       >
                         保存纠偏配置
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="voice-settings-tts">
+                <div className="set-inline">
+                  <button
+                    type="button"
+                    className={`set-switch ${effectiveVoice.ttsEnabled ? 'on' : ''}`}
+                    role="switch"
+                    aria-labelledby="voice-tts-label"
+                    aria-checked={effectiveVoice.ttsEnabled}
+                    disabled={savingVoice}
+                    onClick={() =>
+                      void saveVoicePatch(
+                        { ttsEnabled: !effectiveVoice.ttsEnabled },
+                        !effectiveVoice.ttsEnabled ? '已开启外置语音播报 (TTS)' : '已切换为浏览器内置朗读兜底',
+                      )
+                    }
+                  >
+                    <span className="set-switch-thumb" />
+                  </button>
+                  <span id="voice-tts-label" style={{ fontSize: 12.5 }}>
+                    语音播报与纯语音模式 (TTS)
+                  </span>
+                  <span className="faint" style={{ fontSize: 11.5 }}>
+                    未配置外置 TTS 时自动回退浏览器朗读
+                  </span>
+                </div>
+
+                <div className="voice-settings-line">
+                  <span className="voice-settings-lbl">口语播报语言</span>
+                  <div className="seg set-seg" role="group" aria-label="口语播报语言">
+                    {TTS_SPOKEN_LANG_OPTIONS.map((opt) => {
+                      const active = (effectiveVoice.ttsSpokenLang ?? '') === opt.value;
+                      return (
+                        <button
+                          key={opt.value || 'auto'}
+                          type="button"
+                          disabled={savingVoice}
+                          className={active ? 'on' : ''}
+                          aria-pressed={active}
+                          onClick={() => {
+                            if (!active) {
+                              void saveVoicePatch(
+                                { ttsSpokenLang: opt.value },
+                                `已切换口语播报语言：${opt.label}`,
+                              );
+                            }
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {effectiveVoice.ttsEnabled && (
+                  <div className="voice-settings-card" aria-label="语音播报与纯语音模式配置">
+                    <div className="voice-settings-grid">
+                      <label className="voice-settings-field">
+                        <span className="voice-settings-lbl">TTS 服务地址（OpenAI 兼容 /v1/audio/speech）</span>
+                        <input
+                          className="field"
+                          type="url"
+                          placeholder="http://127.0.0.1:8766"
+                          value={ttsEndpointDraft}
+                          onChange={(e) => setTtsEndpointDraft(e.target.value)}
+                        />
+                      </label>
+                      <label className="voice-settings-field">
+                        <span className="voice-settings-lbl">TTS Model</span>
+                        <input
+                          className="field"
+                          type="text"
+                          placeholder="Irodori-TTS-v4.1-Small-MF-fp16"
+                          value={ttsModelDraft}
+                          onChange={(e) => setTtsModelDraft(e.target.value)}
+                        />
+                      </label>
+                      <label className="voice-settings-field">
+                        <span className="voice-settings-lbl">音色标识 (Voice)</span>
+                        <input
+                          className="field"
+                          type="text"
+                          placeholder="assistant-ja"
+                          value={ttsVoiceDraft}
+                          onChange={(e) => setTtsVoiceDraft(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="set-inline">
+                      <button
+                        type="button"
+                        className="btn pri sm"
+                        disabled={savingVoice}
+                        onClick={() =>
+                          void saveVoicePatch(
+                            {
+                              ttsEnabled: true,
+                              ttsEndpointUrl: ttsEndpointDraft.trim(),
+                              ttsModel: ttsModelDraft.trim(),
+                              ttsVoice: ttsVoiceDraft.trim(),
+                            },
+                            '已保存语音播报配置',
+                          )
+                        }
+                      >
+                        保存语音播报配置
                       </button>
                     </div>
                   </div>

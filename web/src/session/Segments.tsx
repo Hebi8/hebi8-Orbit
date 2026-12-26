@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ChevronRight, CornerUpLeft } from 'lucide-react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { AudioLines, ChevronDown, ChevronRight, ChevronUp, CornerUpLeft } from 'lucide-react';
 import { Md } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
 import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep, type WorkItem } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
+import { voiceCallController } from '../lib/voiceCall';
 
 function elapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -214,16 +215,94 @@ function ProcessGroup({
   );
 }
 
+function DuetSayBubbleBody({
+  eventId,
+  text,
+  spoken,
+  voiceMode,
+  bodyClass,
+}: {
+  eventId: string;
+  text: string;
+  spoken?: string;
+  voiceMode?: boolean;
+  bodyClass: string;
+}) {
+  const [spokenOpen, setSpokenOpen] = useState(false);
+  const callSnap = useSyncExternalStore(
+    voiceCallController.subscribe,
+    voiceCallController.getSnapshot,
+  );
+  const isSpeaking = Boolean(eventId) && callSnap.speakingEventId === eventId;
+  const trimmedSpoken = spoken?.trim() ?? '';
+  const hasDistinctSpoken = Boolean(trimmedSpoken && trimmedSpoken !== text.trim());
+  const showVoiceChrome = Boolean(trimmedSpoken) || Boolean(voiceMode) || isSpeaking;
+
+  if (!showVoiceChrome) {
+    return (
+      <div className={bodyClass}>
+        <Md text={text} />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`${bodyClass} is-duet`}
+      data-has-spoken={hasDistinctSpoken ? 'true' : undefined}
+    >
+      <div className="say-duet-main">
+        <button
+          type="button"
+          className={`say-voice-play ${isSpeaking ? 'is-speaking' : ''}`}
+          aria-label={isSpeaking ? '停止语音播报' : '播放语音'}
+          aria-pressed={isSpeaking}
+          title={isSpeaking ? '停止语音播报' : '播放语音'}
+          onClick={() => voiceCallController.toggleSpeakMessage({ eventId, text: trimmedSpoken || text })}
+        >
+          <AudioLines size={13} strokeWidth={1.85} aria-hidden="true" />
+        </button>
+        <div className="say-duet-text">
+          <Md text={text} />
+        </div>
+        {hasDistinctSpoken && (
+          <button
+            type="button"
+            className={`say-spoken-toggle ${spokenOpen ? 'is-open' : ''}`}
+            aria-expanded={spokenOpen}
+            aria-label={spokenOpen ? '收起语音台词' : '展开语音台词'}
+            title={spokenOpen ? '收起语音台词' : '查看语音台词'}
+            onClick={() => setSpokenOpen((v) => !v)}
+          >
+            {spokenOpen ? (
+              <ChevronUp size={12} strokeWidth={1.9} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={12} strokeWidth={1.9} aria-hidden="true" />
+            )}
+          </button>
+        )}
+      </div>
+      {hasDistinctSpoken && spokenOpen && (
+        <div className="say-spoken-sub" data-spoken-subtitle="true">
+          {trimmedSpoken}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MsgSegmentRow({
   segment,
   answer,
   isPA,
+  voiceMode,
   attemptFinishedAt,
   runTrigger,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
   isPA: boolean;
+  voiceMode?: boolean;
   attemptFinishedAt?: number | null;
   runTrigger?: ReactNode;
 }) {
@@ -246,9 +325,13 @@ function MsgSegmentRow({
             <span className="say-late-tag">迟到记录</span>
           </div>
         )}
-        <div className="say-msg-body">
-          <Md text={segment.text} />
-        </div>
+        <DuetSayBubbleBody
+          eventId={targetId || segment.key}
+          text={segment.text}
+          spoken={segment.spoken}
+          voiceMode={voiceMode}
+          bodyClass="say-msg-body"
+        />
         {runTrigger ? (
           <div className="say-msg-foot">
             {timeEl}
@@ -290,12 +373,14 @@ function MsgSegmentRow({
 function BusReplyRow({
   segment,
   answer,
+  voiceMode,
   onJumpToAnchor,
   fallbackSummary,
   runTrigger,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
   answer: boolean;
+  voiceMode?: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   fallbackSummary?: string;
   runTrigger?: ReactNode;
@@ -341,9 +426,13 @@ function BusReplyRow({
           引用摘要：{fallbackSummary}
         </div>
       )}
-      <div className="say-msg-body bus-reply-body">
-        <Md text={segment.text} />
-      </div>
+      <DuetSayBubbleBody
+        eventId={segment.eventId}
+        text={segment.text}
+        spoken={segment.spoken}
+        voiceMode={voiceMode}
+        bodyClass="say-msg-body bus-reply-body"
+      />
       {runTrigger ? (
         <div className="say-msg-foot">
           {timeEl}
@@ -364,6 +453,7 @@ export function Segments({
   segs,
   live = false,
   isPA = false,
+  voiceMode = false,
   isNonHumanWakeup = false,
   isSubscribedWakeup = false,
   attemptFinishedAt,
@@ -376,6 +466,7 @@ export function Segments({
   segs: Segment[];
   live?: boolean;
   isPA?: boolean;
+  voiceMode?: boolean;
   isNonHumanWakeup?: boolean;
   isSubscribedWakeup?: boolean;
   attemptFinishedAt?: number | null;
@@ -466,8 +557,16 @@ export function Segments({
                 data-input-id={s.input.inputId}
                 data-injected-state="injected"
                 data-inject-mechanism={s.input.mechanism || undefined}
+                data-voice-origin={s.input.voiceMode ? 'true' : undefined}
               >
-                <div className="ub">{s.input.body}</div>
+                <div className="ub">
+                  {s.input.voiceMode && (
+                    <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
+                      <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
+                    </span>
+                  )}
+                  {s.input.body}
+                </div>
                 <div className="umeta umeta-injected">
                   <span className="umeta-time mono">{hhmm(s.input.createdAt)}</span>
                   <span className="umeta-sep" aria-hidden="true">·</span>
@@ -482,6 +581,7 @@ export function Segments({
                 segment={s}
                 answer={s === reply}
                 isPA={isPA}
+                voiceMode={voiceMode}
                 attemptFinishedAt={attemptFinishedAt}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
               />
@@ -492,6 +592,7 @@ export function Segments({
                 key={s.key}
                 answer={s === reply}
                 segment={s}
+                voiceMode={voiceMode}
                 onJumpToAnchor={onJumpToAnchor}
                 fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
                 runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}

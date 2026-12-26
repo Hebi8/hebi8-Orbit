@@ -483,6 +483,7 @@ type AttemptView struct {
 	TriggerKind          TriggerKind                 `json:"triggerKind"`
 	InitiatorActorKind   ActorKind                   `json:"initiatorActorKind,omitempty"`
 	TurnPresenceMode     string                      `json:"turnPresenceMode,omitempty"`
+	VoiceMode            bool                        `json:"voiceMode,omitempty"`
 	BusWakeReason        string                      `json:"busWakeReason,omitempty"`
 	BusWakeTicketID      string                      `json:"busWakeTicketId,omitempty"`
 	PromptText           string                      `json:"promptText,omitempty"`
@@ -1033,6 +1034,7 @@ type CreateTaskRequest struct {
 	Sources                []CreateTaskSourceInput `json:"sources,omitempty"`
 	IdempotencyKey         string                  `json:"idempotencyKey,omitempty"`
 	SwarmIdleTimeoutMs     int64                   `json:"swarmIdleTimeoutMs,omitempty"`
+	VoiceMode              bool                    `json:"voiceMode,omitempty"`
 }
 
 // CreateChildTaskRequest spawns a delegated child task under a parent session.
@@ -1128,6 +1130,7 @@ type FollowupTaskRequest struct {
 	ExplicitFullPermission bool              `json:"explicitFullPermission,omitempty"`
 	VerifiedSite           bool              `json:"verifiedSite,omitempty"`
 	VerifiedAttemptID      string            `json:"verifiedAttemptId,omitempty"`
+	VoiceMode              bool              `json:"voiceMode,omitempty"`
 }
 
 // FollowupTaskResponse reports whether the follow-up was queued, steered, dispatched, or forked.
@@ -2237,7 +2240,7 @@ type TaskHumanNotifyStateResponse struct {
 	HumanNotifySummary string `json:"humanNotifySummary,omitempty"`
 }
 
-// VoiceSettingsView describes sanitized Hub-level voice dictation and polish settings.
+// VoiceSettingsView describes sanitized Hub-level voice dictation, polish, and TTS settings.
 // Plaintext API keys are never exposed in responses.
 type VoiceSettingsView struct {
 	Provider           VoiceProviderMode `json:"provider"`
@@ -2249,6 +2252,11 @@ type VoiceSettingsView struct {
 	PolishEnabled      bool              `json:"polishEnabled"`
 	PolishEndpointURL  string            `json:"polishEndpointUrl,omitempty"`
 	PolishModel        string            `json:"polishModel,omitempty"`
+	TTSEnabled         bool              `json:"ttsEnabled"`
+	TTSEndpointURL     string            `json:"ttsEndpointUrl,omitempty"`
+	TTSModel           string            `json:"ttsModel,omitempty"`
+	TTSVoice           string            `json:"ttsVoice,omitempty"`
+	TTSSpokenLang      string            `json:"ttsSpokenLang,omitempty"`
 }
 
 // UpdateVoiceSettingsRequest partially updates persisted Hub voice settings.
@@ -2262,6 +2270,11 @@ type UpdateVoiceSettingsRequest struct {
 	PolishEnabled     *bool              `json:"polishEnabled,omitempty"`
 	PolishEndpointURL *string            `json:"polishEndpointUrl,omitempty"`
 	PolishModel       *string            `json:"polishModel,omitempty"`
+	TTSEnabled        *bool              `json:"ttsEnabled,omitempty"`
+	TTSEndpointURL    *string            `json:"ttsEndpointUrl,omitempty"`
+	TTSModel          *string            `json:"ttsModel,omitempty"`
+	TTSVoice          *string            `json:"ttsVoice,omitempty"`
+	TTSSpokenLang     *string            `json:"ttsSpokenLang,omitempty"`
 }
 
 // AudioTranscribeResponse returns plain transcribed text from POST /api/audio/transcribe.
@@ -2278,6 +2291,15 @@ type AudioPolishRequest struct {
 // AudioPolishResponse returns cleaned text from POST /api/audio/polish.
 type AudioPolishResponse struct {
 	Text string `json:"text"`
+}
+
+// AudioSpeechRequest synthesizes natural speech audio via POST /api/audio/speech.
+type AudioSpeechRequest struct {
+	Input        string   `json:"input"`
+	Voice        string   `json:"voice,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	Instructions string   `json:"instructions,omitempty"`
+	Speed        *float64 `json:"speed,omitempty"`
 }
 
 

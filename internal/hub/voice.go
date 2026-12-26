@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -21,13 +22,16 @@ import (
 )
 
 const (
-	maxVoiceAudioBytes     = 25 << 20 // 25 MiB
-	maxVoiceMultipartBytes = maxVoiceAudioBytes + (1 << 20)
-	maxVoicePolishRunes    = 8000
-	maxVoiceContextRunes   = 4000
-	maxVoiceVocabRunes     = 8000
-	maxVoiceModelRunes     = 256
-	defaultVoicePolishModel = "gpt-4o-mini"
+	maxVoiceAudioBytes        = 25 << 20 // 25 MiB
+	maxVoiceMultipartBytes    = maxVoiceAudioBytes + (1 << 20)
+	maxVoicePolishRunes       = 8000
+	maxVoiceSpeechRunes       = protocol.MaxVoiceSpokenRunes
+	maxVoiceInstructionsRunes = 1000
+	maxVoiceContextRunes      = 4000
+	maxVoiceVocabRunes        = 8000
+	maxVoiceModelRunes        = 256
+	defaultVoicePolishModel   = "gpt-4o-mini"
+	defaultVoiceTTSModel      = "tts-1"
 )
 
 func (s *Server) probeNativeSpeech() speech.Status {
@@ -156,6 +160,35 @@ func resolvePolishEndpointURL(polishEndpoint, asrEndpoint string) string {
 	return u.Scheme + "://" + u.Host + prefix + "/v1/chat/completions"
 }
 
+func resolveTTSEndpointURL(ttsEndpoint, asrEndpoint string, provider protocol.VoiceProviderMode) string {
+	if p := strings.TrimRight(strings.TrimSpace(ttsEndpoint), "/"); p != "" {
+		lower := strings.ToLower(p)
+		if strings.HasSuffix(lower, "/audio/speech") {
+			return p
+		}
+		if strings.HasSuffix(lower, "/v1") {
+			return p + "/audio/speech"
+		}
+		return p + "/v1/audio/speech"
+	}
+	if provider != protocol.VoiceProviderExternal {
+		return ""
+	}
+	rawASR := strings.TrimSpace(asrEndpoint)
+	if rawASR == "" {
+		return ""
+	}
+	u, err := url.Parse(rawASR)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	prefix := ""
+	if idx := strings.Index(strings.ToLower(u.Path), "/v1"); idx >= 0 {
+		prefix = strings.TrimRight(u.Path[:idx], "/")
+	}
+	return u.Scheme + "://" + u.Host + prefix + "/v1/audio/speech"
+}
+
 func normalizedURLOrigin(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -205,11 +238,17 @@ func resolveBoundAPIKeyOrigin(cur store.VoiceSettings, req protocol.UpdateVoiceS
 	if req.PolishEndpointURL != nil && req.EndpointURL == nil && strings.TrimSpace(cur.PolishEndpointURL) != "" && cur.Provider == protocol.VoiceProviderNative {
 		return normalizedURLOrigin(cur.PolishEndpointURL)
 	}
+	if req.TTSEndpointURL != nil && req.EndpointURL == nil && req.PolishEndpointURL == nil && strings.TrimSpace(cur.TTSEndpointURL) != "" {
+		return normalizedURLOrigin(cur.TTSEndpointURL)
+	}
 	if cur.Provider == protocol.VoiceProviderExternal && strings.TrimSpace(cur.EndpointURL) != "" {
 		return normalizedURLOrigin(cur.EndpointURL)
 	}
 	if strings.TrimSpace(cur.PolishEndpointURL) != "" {
 		return normalizedURLOrigin(cur.PolishEndpointURL)
+	}
+	if strings.TrimSpace(cur.TTSEndpointURL) != "" {
+		return normalizedURLOrigin(cur.TTSEndpointURL)
 	}
 	return normalizedURLOrigin(cur.EndpointURL)
 }
@@ -287,6 +326,24 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	var cleanTTSEndpoint string
+	if req.TTSEndpointURL != nil {
+		var err error
+		cleanTTSEndpoint, err = validateVoiceEndpointURL(*req.TTSEndpointURL)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_TTS_ENDPOINT_URL", err.Error())
+			return
+		}
+	}
+	var cleanTTSSpokenLang string
+	if req.TTSSpokenLang != nil {
+		var ok bool
+		cleanTTSSpokenLang, ok = store.NormalizeTTSSpokenLang(*req.TTSSpokenLang)
+		if !ok {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_TTS_LANG", fmt.Sprintf("invalid ttsSpokenLang %q (use empty, ja-JP, zh-CN, or en-US)", *req.TTSSpokenLang))
+			return
+		}
+	}
 	if req.CustomVocabulary != nil && utf8.RuneCountInString(*req.CustomVocabulary) > maxVoiceVocabRunes {
 		writeAPIError(w, http.StatusBadRequest, "ERR_VOCABULARY_TOO_LONG", fmt.Sprintf("customVocabulary exceeds %d characters", maxVoiceVocabRunes))
 		return
@@ -297,6 +354,14 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 	}
 	if req.PolishModel != nil && utf8.RuneCountInString(*req.PolishModel) > maxVoiceModelRunes {
 		writeAPIError(w, http.StatusBadRequest, "ERR_MODEL_TOO_LONG", "polishModel name too long")
+		return
+	}
+	if req.TTSModel != nil && utf8.RuneCountInString(*req.TTSModel) > maxVoiceModelRunes {
+		writeAPIError(w, http.StatusBadRequest, "ERR_MODEL_TOO_LONG", "ttsModel name too long")
+		return
+	}
+	if req.TTSVoice != nil && utf8.RuneCountInString(*req.TTSVoice) > maxVoiceModelRunes {
+		writeAPIError(w, http.StatusBadRequest, "ERR_VOICE_TOO_LONG", "ttsVoice name too long")
 		return
 	}
 
@@ -321,6 +386,21 @@ func (s *Server) handleUpdateVoiceSettings(w http.ResponseWriter, r *http.Reques
 		}
 		if req.PolishModel != nil {
 			cur.PolishModel = strings.TrimSpace(*req.PolishModel)
+		}
+		if req.TTSEnabled != nil {
+			cur.TTSEnabled = *req.TTSEnabled
+		}
+		if req.TTSEndpointURL != nil {
+			cur.TTSEndpointURL = cleanTTSEndpoint
+		}
+		if req.TTSModel != nil {
+			cur.TTSModel = strings.TrimSpace(*req.TTSModel)
+		}
+		if req.TTSVoice != nil {
+			cur.TTSVoice = strings.TrimSpace(*req.TTSVoice)
+		}
+		if req.TTSSpokenLang != nil {
+			cur.TTSSpokenLang = cleanTTSSpokenLang
 		}
 		if req.APIKey != nil {
 			cur.APIKey = strings.TrimSpace(*req.APIKey)
@@ -650,4 +730,141 @@ func (s *Server) handleAudioPolish(w http.ResponseWriter, r *http.Request) {
 		cleaned = rawText
 	}
 	writeJSON(w, http.StatusOK, protocol.AudioPolishResponse{Text: cleaned})
+}
+
+func sanitizeTTSContentType(raw string) string {
+	ct := strings.TrimSpace(raw)
+	if idx := strings.Index(ct, ";"); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	lower := strings.ToLower(ct)
+	if strings.HasPrefix(lower, "audio/") && !strings.ContainsAny(lower, "\r\n") {
+		return lower
+	}
+	return "audio/wav"
+}
+
+func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AudioSpeechRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	input := strings.TrimSpace(req.Input)
+	if input == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_EMPTY_TEXT", "input is required")
+		return
+	}
+	if utf8.RuneCountInString(input) > maxVoiceSpeechRunes {
+		writeAPIError(w, http.StatusBadRequest, "ERR_TEXT_TOO_LONG", fmt.Sprintf("input exceeds %d character limit", maxVoiceSpeechRunes))
+		return
+	}
+	if req.Speed != nil && (math.IsNaN(*req.Speed) || math.IsInf(*req.Speed, 0) || *req.Speed < 0.25 || *req.Speed > 4.0) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_SPEED", "speed must be between 0.25 and 4.0")
+		return
+	}
+
+	vs, err := s.store.GetVoiceSettings(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_VOICE_SETTINGS_LOAD", err.Error())
+		return
+	}
+	targetURL := resolveTTSEndpointURL(vs.TTSEndpointURL, vs.EndpointURL, vs.Provider)
+	if targetURL == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_TTS_NOT_CONFIGURED", "ttsEndpointUrl is not configured")
+		return
+	}
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(vs.TTSModel)
+	}
+	if model == "" {
+		model = defaultVoiceTTSModel
+	}
+	if utf8.RuneCountInString(model) > maxVoiceModelRunes {
+		writeAPIError(w, http.StatusBadRequest, "ERR_MODEL_TOO_LONG", "model name too long")
+		return
+	}
+	voice := strings.TrimSpace(req.Voice)
+	if voice == "" {
+		voice = strings.TrimSpace(vs.TTSVoice)
+	}
+	if utf8.RuneCountInString(voice) > maxVoiceModelRunes {
+		writeAPIError(w, http.StatusBadRequest, "ERR_VOICE_TOO_LONG", "voice name too long")
+		return
+	}
+	instructions := strings.TrimSpace(req.Instructions)
+	if utf8.RuneCountInString(instructions) > maxVoiceInstructionsRunes {
+		instructions = string([]rune(instructions)[:maxVoiceInstructionsRunes])
+	}
+
+	payload := map[string]any{
+		"model":           model,
+		"input":           input,
+		"response_format": "wav",
+	}
+	if voice != "" {
+		payload["voice"] = voice
+	}
+	if instructions != "" {
+		payload["instructions"] = instructions
+	}
+	if req.Speed != nil {
+		payload["speed"] = *req.Speed
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_TTS_ENCODE", err.Error())
+		return
+	}
+
+	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", redactSecret(err.Error(), vs.APIKey))
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if shouldSendAPIKeyToOrigin(vs, targetURL) {
+		httpReq.Header.Set("Authorization", "Bearer "+vs.APIKey)
+	}
+
+	resp, err := s.voiceHTTPClient().Do(httpReq)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", fmt.Sprintf("TTS upstream failed: %s", redactSecret(err.Error(), vs.APIKey)))
+		return
+	}
+	defer resp.Body.Close()
+
+	audioBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxVoiceAudioBytes+1))
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", fmt.Sprintf("read TTS response failed: %s", redactSecret(err.Error(), vs.APIKey)))
+		return
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(redactSecret(string(audioBytes), vs.APIKey))
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		msg := fmt.Sprintf("TTS upstream returned HTTP %d", resp.StatusCode)
+		if snippet != "" {
+			msg += ": " + snippet
+		}
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", msg)
+		return
+	}
+	if len(audioBytes) == 0 {
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_UPSTREAM", "TTS upstream returned empty audio")
+		return
+	}
+	if len(audioBytes) > maxVoiceAudioBytes {
+		writeAPIError(w, http.StatusBadGateway, "ERR_TTS_AUDIO_TOO_LARGE", "TTS upstream audio exceeds 25 MiB limit")
+		return
+	}
+
+	w.Header().Set("Content-Type", sanitizeTTSContentType(resp.Header.Get("Content-Type")))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(audioBytes)
 }

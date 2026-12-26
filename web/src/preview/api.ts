@@ -92,7 +92,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     tl.task.updatedAt = now;
   }
 
-  function send(id: string, body: string, machineId?: string, attachments?: PromptAttachment[]) {
+  function send(id: string, body: string, machineId?: string, attachments?: PromptAttachment[], voiceMode?: boolean) {
     const tl = timelines.get(id)!;
     if (id === mainId && checkpoint) locked = true;
     if (id === pa.task.taskId) {
@@ -105,13 +105,45 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     const attempt = turn(
       tl,
       body,
-      '已记录在当前预览会话中。可以继续查看上面的交付和批注。',
+      voiceMode ? '' : '已记录在当前预览会话中。可以继续查看上面的交付和批注。',
       {
         ...(machineId ? { machineId } : {}),
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(mcps.length > 0 ? { mcps } : {}),
+        ...(voiceMode ? { voiceMode: true } : {}),
       },
     );
+    if (voiceMode) {
+      const spokenLang = boot.voiceSettings?.ttsSpokenLang ?? '';
+      const spoken = spokenLang === 'ja-JP'
+        ? '了解しました。今の内容を受け取りました。このまま続けて確認しますね。'
+        : spokenLang === 'en-US'
+          ? 'Got it. I received your message and will continue right away.'
+          : undefined;
+      const ev: EventRecord = {
+        seq: now + (++nextId),
+        eventId: `event-voice-${nextId}`,
+        streamId: attempt.attemptId,
+        taskId: id,
+        attemptId: attempt.attemptId,
+        projectId: tl.task.projectId,
+        kind: 'acp.message_batch',
+        actorId: 'mac-node',
+        actorKind: 'runner',
+        visibility: 'raw_acp',
+        payload: {
+          text: '收到，已经记下刚才的语音内容，这边继续帮你推进。\n\n',
+          source: 'bus_say',
+          phase: 'final_answer',
+          ...(spoken ? { spoken } : {}),
+        },
+        createdAt: attempt.startedAt + 1200,
+      };
+      const existing = raw.get(attempt.attemptId) ?? [];
+      existing.push(ev);
+      raw.set(attempt.attemptId, existing);
+      (tl.replyEventIds ??= {})[attempt.attemptId] = ev.eventId;
+    }
     finish(tl);
     return structuredClone({ task: tl.task, attempt, dispatched: true });
   }
@@ -296,7 +328,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         tl.runtimeConfig = undefined;
       }
       tl.sources = sources;
-      return { ...send(taskId, req.goal, req.machineId, req.attachments), sources: structuredClone(sources), created: true };
+      return { ...send(taskId, req.goal, req.machineId, req.attachments, req.voiceMode), sources: structuredClone(sources), created: true };
     },
     async followup(id, req) {
       const tl = timelines.get(id);
@@ -313,7 +345,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         }
         tl.runtimeConfig = Object.keys(nextCfg).length > 0 ? nextCfg : undefined;
       }
-      return { ...send(id, req.message, req.machineId, req.attachments), mode: req.mode ?? 'queue' };
+      return { ...send(id, req.message, req.machineId, req.attachments, req.voiceMode), mode: req.mode ?? 'queue' };
     },
     async updateTaskMCPs(taskId, req) {
       assertWorkWrite(false);
@@ -545,6 +577,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
           hubNativeAvailable: true,
           hasApiKey: false,
           polishEnabled: false,
+          ttsEnabled: false,
         },
       );
     },
@@ -554,6 +587,7 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         hubNativeAvailable: true,
         hasApiKey: false,
         polishEnabled: false,
+        ttsEnabled: false,
       };
       const next = {
         ...cur,
@@ -567,6 +601,13 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         polishEndpointUrl:
           input.polishEndpointUrl != null ? input.polishEndpointUrl.trim() || undefined : cur.polishEndpointUrl,
         polishModel: input.polishModel != null ? input.polishModel.trim() || undefined : cur.polishModel,
+        ttsEnabled: input.ttsEnabled != null ? input.ttsEnabled : cur.ttsEnabled,
+        ttsEndpointUrl:
+          input.ttsEndpointUrl != null ? input.ttsEndpointUrl.trim() || undefined : cur.ttsEndpointUrl,
+        ttsModel: input.ttsModel != null ? input.ttsModel.trim() || undefined : cur.ttsModel,
+        ttsVoice: input.ttsVoice != null ? input.ttsVoice.trim() || undefined : cur.ttsVoice,
+        ttsSpokenLang:
+          input.ttsSpokenLang != null ? input.ttsSpokenLang.trim() || undefined : cur.ttsSpokenLang,
       };
       boot.voiceSettings = next;
       return structuredClone(next);
@@ -579,6 +620,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     },
     async polishAudioText(req) {
       return { text: req.text.trim() };
+    },
+    async synthesizeSpeech() {
+      return new Blob([new Uint8Array(44)], { type: 'audio/wav' });
     },
     async discoverNetworks() {
       return { tailscaleAvailable: false, tailscaleOnline: false, durationMs: 20, scannedPeers: 0, hubs: [] };

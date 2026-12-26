@@ -19,9 +19,9 @@ export type WorkItem =
 export type Segment =
   | { kind: 'work'; key: string; items: WorkItem[]; startedAt: number; endedAt: number }
   | { kind: 'input'; key: string; input: InTurnInput }
-  | { kind: 'msg'; key: string; text: string; targetId?: string; eventIds?: string[];
+  | { kind: 'msg'; key: string; text: string; spoken?: string; targetId?: string; eventIds?: string[];
       messageId?: string; phase?: AssistantPhase; createdAt?: number; unsolicited?: boolean; late?: boolean }
-  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; createdAt: number; editedAt?: number; replyTo?: string; phase?: AssistantPhase; late?: boolean }
+  | { kind: 'busReply'; key: string; eventId: string; seq: number; text: string; spoken?: string; createdAt: number; editedAt?: number; replyTo?: string; phase?: AssistantPhase; late?: boolean }
   | { kind: 'compact'; key: string; status: string; summary: string; usedBefore?: number; usedAfter?: number }
   | { kind: 'rollover'; key: string; generation?: number; usedBefore?: number; usedAfter?: number }
   | { kind: 'board'; key: string; author: string; mention: string; body: string; seq: number }
@@ -193,6 +193,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             seenBusReplyIds.add(evId);
           }
           const replyTo = str(p.replyTo).trim() || undefined;
+          const spoken = str(p.spoken).trim() || undefined;
           const editOf = str(p.editOf).trim();
           if (editOf) {
             const existing = segs.find(
@@ -201,6 +202,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             if (existing) {
               existing.text = trimmed;
               existing.editedAt = ev.createdAt;
+              if (spoken) existing.spoken = spoken;
               if (replyTo) existing.replyTo = replyTo;
               if (phase) existing.phase = phase;
             } else {
@@ -210,6 +212,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
                 eventId: editOf,
                 seq: ev.seq,
                 text: trimmed,
+                ...(spoken ? { spoken } : {}),
                 createdAt: ev.createdAt,
                 editedAt: ev.createdAt,
                 replyTo,
@@ -225,6 +228,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
             eventId: evId || `br-${ev.seq}`,
             seq: ev.seq,
             text: trimmed,
+            ...(spoken ? { spoken } : {}),
             createdAt: ev.createdAt,
             replyTo, phase, late,
           });
@@ -232,10 +236,12 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
         }
         const chunkId = (ev.eventId ?? '').trim();
         const messageId = str(p.messageId) || undefined;
+        const spoken = str(p.spoken).trim() || undefined;
         const unsolicited = p.unsolicited === true;
         if (last?.kind === 'msg' && last.unsolicited === unsolicited && last.late === late &&
             (!messageId || last.messageId === messageId) && (!phase || last.phase === phase)) {
           last.text += t;
+          if (spoken && !last.spoken) last.spoken = spoken;
           if (!last.targetId && chunkId) last.targetId = chunkId;
           if (chunkId) {
             if (!last.eventIds) last.eventIds = [chunkId];
@@ -245,7 +251,7 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
           segs.push({
             kind: 'msg',
             key: `m${ev.seq}`,
-            text: t, messageId, phase, unsolicited, late, createdAt: ev.createdAt,
+            text: t, ...(spoken ? { spoken } : {}), messageId, phase, unsolicited, late, createdAt: ev.createdAt,
             targetId: chunkId || undefined,
             eventIds: chunkId ? [chunkId] : undefined,
           });

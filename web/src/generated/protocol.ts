@@ -910,6 +910,7 @@ export interface AttemptView {
   triggerKind: TriggerKind;
   initiatorActorKind?: ActorKind;
   turnPresenceMode?: string;
+  voiceMode?: boolean;
   busWakeReason?: string;
   busWakeTicketId?: string;
   promptText?: string;
@@ -1103,6 +1104,7 @@ export interface InTurnInput {
   seq: number;
   createdAt: number;
   mechanism?: string;
+  voiceMode?: boolean;
 }
 
 export interface BusInputReceipt {
@@ -1369,6 +1371,7 @@ export interface CreateTaskRequest {
   sources?: CreateTaskSourceInput[];
   idempotencyKey?: string;
   swarmIdleTimeoutMs?: number;
+  voiceMode?: boolean;
 }
 
 export interface CreateChildTaskRequest {
@@ -1456,6 +1459,7 @@ export interface FollowupTaskRequest {
   explicitFullPermission?: boolean;
   verifiedSite?: boolean;
   verifiedAttemptId?: string;
+  voiceMode?: boolean;
 }
 
 export interface FollowupTaskResponse {
@@ -3015,6 +3019,11 @@ export interface VoiceSettingsView {
   polishEnabled: boolean;
   polishEndpointUrl?: string;
   polishModel?: string;
+  ttsEnabled: boolean;
+  ttsEndpointUrl?: string;
+  ttsModel?: string;
+  ttsVoice?: string;
+  ttsSpokenLang?: string;
 }
 
 export interface UpdateVoiceSettingsRequest {
@@ -3026,6 +3035,11 @@ export interface UpdateVoiceSettingsRequest {
   polishEnabled?: boolean | null;
   polishEndpointUrl?: string | null;
   polishModel?: string | null;
+  ttsEnabled?: boolean | null;
+  ttsEndpointUrl?: string | null;
+  ttsModel?: string | null;
+  ttsVoice?: string | null;
+  ttsSpokenLang?: string | null;
 }
 
 export interface AudioTranscribeResponse {
@@ -3039,5 +3053,13 @@ export interface AudioPolishRequest {
 
 export interface AudioPolishResponse {
   text: string;
+}
+
+export interface AudioSpeechRequest {
+  input: string;
+  voice?: string;
+  model?: string;
+  instructions?: string;
+  speed?: number | null;
 }
 

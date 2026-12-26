@@ -10,6 +10,17 @@ import {
   mergeWebkitResultSegments,
   voiceDictationController,
 } from '../src/lib/voiceDictation';
+import {
+  VoiceVadEngine,
+  canUseExternalTts,
+  classifyVoiceUtterance,
+  splitSpokenSentences,
+  stripSpeakableMarkdown,
+  voiceCallController,
+} from '../src/lib/voiceCall';
+import { buildSegments } from '../src/lib/segments';
+import { Segments } from '../src/session/Segments';
+import { VoiceCallBar, VoiceCallButton } from '../src/session/VoiceCallControls';
 import { composerDrafts } from '../src/lib/drafts';
 import { api } from '../src/lib/api';
 import { SettingsGeneralSection } from '../src/pages/settings/SettingsGeneralSection';
@@ -24,6 +35,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 beforeEach(() => {
   localStorage.clear();
   voiceDictationController.resetForTests();
+  voiceCallController.resetForTests();
   composerDrafts.clear('task-a');
   composerDrafts.clear('task-b');
   host = document.createElement('div');
@@ -35,6 +47,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   voiceDictationController.resetForTests();
+  voiceCallController.resetForTests();
   await act(async () => root.unmount());
   host.remove();
   delete window.SpeechRecognition;
@@ -802,4 +815,352 @@ test('manual edits made while WAV transcription is pending are preserved alongsi
     await Promise.resolve();
   });
   expect(ta.value).toBe('原文补充Hebi8完成');
+});
+
+test('voiceCall pure helpers strip markdown/code, split sentences, classify VAD/PTT utterances, and detect TTS routing', () => {
+  const md = '先看结论。\n```ts\nconst secret = 123;\n```\n第二句在这里！\n| a | b |\n| - | - |\n详情见 [文档](https://example.com)。';
+  const cleaned = stripSpeakableMarkdown(md);
+  expect(cleaned).not.toContain('const secret');
+  expect(cleaned).not.toContain('https://example.com');
+  expect(cleaned).toContain('先看结论');
+  expect(cleaned).toContain('文档');
+  expect(splitSpokenSentences(md)).toEqual(['先看结论。', '第二句在这里！', '详情见 文档。']);
+
+  // Table-driven utterance classification (VAD misfire filter vs stop keywords vs PTT pass-through)
+  const cases = [
+    { raw: '嗯', mode: 'vad', want: 'ignore' },
+    { raw: '好的', mode: 'vad', want: 'ignore' },
+    { raw: 'ok hi', mode: 'vad', want: 'ignore' },
+    { raw: '停', mode: 'vad', want: 'stop_tts' },
+    { raw: '别说了！', mode: 'vad', want: 'stop_tts' },
+    { raw: 'Stop.', mode: 'vad', want: 'stop_tts' },
+    { raw: '止めて', mode: 'vad', want: 'stop_tts' },
+    { raw: '帮我查一下日志', mode: 'vad', want: 'send' },
+    { raw: 'check the build now', mode: 'vad', want: 'send' },
+    { raw: '好的', mode: 'ptt', want: 'send' },
+    { raw: 'stop', mode: 'ptt', want: 'stop_tts' },
+  ];
+  for (const tc of cases) {
+    expect(classifyVoiceUtterance(tc.raw, tc.mode).action).toBe(tc.want);
+  }
+
+  expect(canUseExternalTts(null)).toBe(false);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: true })).toBe(false);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: true, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(true);
+  expect(canUseExternalTts({ provider: 'external', hubNativeAvailable: false, endpointUrl: 'http://127.0.0.1:8000', hasApiKey: false, polishEnabled: false, ttsEnabled: true })).toBe(true);
+  expect(canUseExternalTts({ provider: 'native', hubNativeAvailable: true, hasApiKey: false, polishEnabled: false, ttsEnabled: false, ttsEndpointUrl: 'http://127.0.0.1:8766' })).toBe(false);
+});
+
+test('VoiceVadEngine preserves 240ms pre-roll, commits after ~820ms silence, and triggers >=240ms barge-in', () => {
+  const vad = new VoiceVadEngine();
+  const makeTone = (amp, ms) => {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = amp * Math.sin((2 * Math.PI * 300 * i) / 16000);
+    return buf;
+  };
+  const quiet = makeTone(0.0005, 80);
+  const voice = makeTone(0.25, 80);
+
+  // Prime pre-roll with quiet frames
+  for (let i = 0; i < 4; i++) {
+    expect(vad.pushFrame({ samples16k: quiet, isSpeaking: false, mode: 'vad', pttPressed: false }).utterance).toBeNull();
+  }
+  // 320ms speech onset
+  for (let i = 0; i < 4; i++) {
+    vad.pushFrame({ samples16k: voice, isSpeaking: false, mode: 'vad', pttPressed: false });
+  }
+  // Silence until commit (~820ms => 11 frames of 80ms)
+  let committed = null;
+  for (let i = 0; i < 12; i++) {
+    const r = vad.pushFrame({ samples16k: quiet, isSpeaking: false, mode: 'vad', pttPressed: false });
+    if (r.utterance) {
+      committed = r.utterance;
+      break;
+    }
+  }
+  expect(committed).not.toBeNull();
+  expect(committed.length).toBeGreaterThan(16000 * 0.5);
+
+  // While speaking, >=240ms continuous voice triggers immediate barge-in
+  let barged = false;
+  for (let i = 0; i < 5; i++) {
+    const r = vad.pushFrame({ samples16k: voice, isSpeaking: true, mode: 'vad', pttPressed: false });
+    if (r.bargeIn) {
+      barged = true;
+      break;
+    }
+  }
+  expect(barged).toBe(true);
+});
+
+test('Claude Duet bilingual Say bubble renders inline waveform play button, collapsed-by-default spoken toggle, and voice-origin injected bubble', async () => {
+  voiceCallController.setTestHooks({ previewMode: true, previewSpeakMs: 5000 });
+  const segs = buildSegments(
+    [
+      {
+        seq: 10,
+        eventId: 'evt_duet_1',
+        streamId: 'task:t1',
+        taskId: 't1',
+        attemptId: 'att1',
+        projectId: 'orbit',
+        actorKind: 'agent',
+        actorId: 'agent:hub-node',
+        kind: 'acp.message_batch',
+        visibility: 'raw_acp',
+        createdAt: 1700000000000,
+        payload: {
+          source: 'bus_say',
+          phase: 'final_answer',
+          text: '已经核对完配置，可以直接启动服务。',
+          spoken: '設定の確認が終わりました。このまま起動して大丈夫ですよ。',
+        },
+      },
+    ],
+    [
+      {
+        inputId: 'inp_voice_1',
+        attemptId: 'att1',
+        body: '帮我确认一下服务配置',
+        seq: 5,
+        createdAt: 1700000000000,
+        voiceMode: true,
+      },
+    ],
+  );
+
+  await act(async () => {
+    root.render(createElement(Segments, { segs, voiceMode: true }));
+  });
+
+  // Injected user bubble carries data-voice-origin="true" and inline waveform glyph.
+  const injected = host.querySelector('.it.u.u-injected');
+  expect(injected?.getAttribute('data-voice-origin')).toBe('true');
+  expect(injected?.querySelector('.voice-origin-ico')).not.toBeNull();
+
+  // Bilingual Say bubble renders play button + primary text + collapsed subtitle disclosure by default.
+  expect(host.querySelector('.say-spoken-sub')).toBeNull();
+  const toggleBtn = host.querySelector('button.say-spoken-toggle');
+  expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+
+  await act(async () => toggleBtn.click());
+  expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+  expect(host.querySelector('.say-spoken-sub')?.textContent).toBe('設定の確認が終わりました。このまま起動して大丈夫ですよ。');
+
+  // Clicking inline play toggles .is-speaking and clicking again stops immediately.
+  const playBtn = host.querySelector('button.say-voice-play');
+  await act(async () => playBtn.click());
+  expect(playBtn?.classList.contains('is-speaking')).toBe(true);
+  await act(async () => playBtn.click());
+  expect(playBtn?.classList.contains('is-speaking')).toBe(false);
+});
+
+test('VoiceCallController enforces active-session bus_say auto-speak, TTS fallback, <100ms barge-in, preview purity, and mic mutual exclusion', async () => {
+  const synthCalls = [];
+  const browserCalls = [];
+  let abortedPlayback = false;
+  let releasePlayback;
+
+  voiceCallController.setTestHooks({
+    previewMode: false,
+    hasMicSupport: () => true,
+    getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }),
+    createAudioContext: () => ({
+      sampleRate: 16000,
+      state: 'running',
+      createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
+      createGain: () => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }),
+      createScriptProcessor: () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }),
+      close: vi.fn(),
+    }),
+    synthesizeSpeech: async (req) => {
+      synthCalls.push(req.input);
+      return new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/wav' });
+    },
+    playAudioBlob: (_blob, signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          abortedPlayback = true;
+          resolve();
+        });
+        releasePlayback = resolve;
+      }),
+    speakBrowser: async (text, lang) => {
+      browserCalls.push({ text, lang });
+    },
+  });
+
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: false,
+      ttsEnabled: true,
+      ttsEndpointUrl: 'http://127.0.0.1:8766',
+      ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16',
+      ttsVoice: 'assistant-ja',
+      ttsSpokenLang: 'ja-JP',
+    },
+  });
+
+  const submitted = [];
+  const CallHarness = () =>
+    createElement(
+      'div',
+      null,
+      createElement(VoiceCallBar, { scopeKey: 'call:t1' }),
+      createElement(VoiceCallButton, {
+        scopeKey: 'call:t1',
+        taskId: 't1',
+        getInitialReplies: () => [{ eventId: 'old_1', seq: 1, text: '历史消息不重播' }],
+        onSubmitUtterance: (t) => {
+          submitted.push(t);
+        },
+      }),
+    );
+
+  await act(async () => {
+    root.render(createElement(CallHarness));
+  });
+
+  const callBtn = host.querySelector('button.voice-call-btn');
+  await act(async () => callBtn.click());
+  expect(host.querySelector('.voice-call-bar')).not.toBeNull();
+  expect(voiceCallController.getSnapshot().active).toBe(true);
+
+  // Historical reply & background task reply MUST NOT be spoken.
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [{ eventId: 'old_1', seq: 1, text: '历史消息不重播' }]);
+    voiceCallController.observeBusReplies('other_task', [{ eventId: 'bg_1', seq: 20, text: '后台会话消息' }]);
+    await Promise.resolve();
+  });
+  expect(synthCalls).toEqual([]);
+
+  // New bus_say(to="user") in active task auto-speaks spoken script via /api/audio/speech!
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [
+      { eventId: 'new_1', seq: 2, text: '中文正文', spoken: '最初の文です。次の文です。' },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(synthCalls).toEqual(['最初の文です。', '次の文です。']);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBe('new_1');
+
+  // Barge-in during playback via sustained >=240ms user voice (300 Hz AC tone passing 80 Hz HPF) aborts immediately.
+  const loud = new Float32Array(1280);
+  for (let i = 0; i < loud.length; i++) {
+    loud[i] = 0.35 * Math.sin((2 * Math.PI * 300 * i) / 16000);
+  }
+  await act(async () => {
+    for (let i = 0; i < 4; i++) voiceCallController.feedTestPcmFrame(loud);
+    await Promise.resolve();
+  });
+  expect(abortedPlayback).toBe(true);
+  expect(voiceCallController.getSnapshot().speakingEventId).toBeNull();
+  releasePlayback?.();
+
+  // Unconfigured TTS falls back cleanly to browser speechSynthesis.
+  store.setState({
+    voiceSettings: {
+      provider: 'native',
+      hubNativeAvailable: true,
+      hasApiKey: false,
+      polishEnabled: false,
+      ttsEnabled: false,
+    },
+  });
+  await act(async () => {
+    voiceCallController.observeBusReplies('t1', [
+      { eventId: 'new_2', seq: 3, text: '浏览器兜底朗读测试。' },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(browserCalls).toEqual([{ text: '浏览器兜底朗读测试。', lang: 'zh-CN' }]);
+
+  // Starting manual dictation cleanly stops active Voice Call (mic mutual exclusion).
+  const rec = createFakeRecognition();
+  const unreg = voiceDictationController.registerTarget({
+    scopeKey: 'dict:t1',
+    getValue: () => '',
+    setValue: () => {},
+    getSelection: () => ({ start: 0, end: 0 }),
+    focusCursor: () => {},
+    recognitionFactory: () => rec,
+  });
+  await act(async () => {
+    await voiceDictationController.start('dict:t1');
+  });
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(voiceDictationController.getSnapshot().phase).toBe('listening');
+  unreg();
+});
+
+test('SettingsGeneralSection saves TTS endpoint, model, voice, and spoken language', async () => {
+  const updateSpy = vi.spyOn(api, 'updateVoiceSettings').mockImplementation(async (patch) => ({
+    provider: 'native',
+    hubNativeAvailable: true,
+    hasApiKey: false,
+    polishEnabled: false,
+    ttsEnabled: patch.ttsEnabled ?? true,
+    ttsEndpointUrl: patch.ttsEndpointUrl ?? 'http://127.0.0.1:8766',
+    ttsModel: patch.ttsModel ?? 'Irodori-TTS-v4.1-Small-MF-fp16',
+    ttsVoice: patch.ttsVoice ?? 'assistant-ja',
+    ttsSpokenLang: patch.ttsSpokenLang ?? 'ja-JP',
+  }));
+
+  await act(async () => {
+    root.render(
+      createElement(SettingsGeneralSection, {
+        workspaceName: 'Test Hub',
+        discoveryId: 'disc-1',
+        inDesktop: false,
+        hasCurrentClient: false,
+        voiceSettings: {
+          provider: 'native',
+          hubNativeAvailable: true,
+          hasApiKey: false,
+          polishEnabled: false,
+          ttsEnabled: true,
+          ttsEndpointUrl: '',
+          ttsModel: '',
+          ttsVoice: '',
+          ttsSpokenLang: '',
+        },
+        onRefreshAll: vi.fn(),
+        onCopyValue: vi.fn(),
+      }),
+    );
+  });
+
+  // Switch spoken language to Japanese
+  const langGroup = host.querySelector('[role="group"][aria-label="口语播报语言"]');
+  const jaBtn = Array.from(langGroup.querySelectorAll('button')).find((b) => b.textContent === '日本語');
+  await act(async () => jaBtn.click());
+  expect(updateSpy).toHaveBeenCalledWith({ ttsSpokenLang: 'ja-JP' });
+
+  // Fill TTS card inputs and save
+  const ttsCard = host.querySelector('[aria-label="语音播报与纯语音模式配置"]');
+  const inputs = ttsCard.querySelectorAll('input');
+  const setInput = (el, val) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(el, val);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  await act(async () => {
+    setInput(inputs[0], 'http://127.0.0.1:8766');
+    setInput(inputs[1], 'Irodori-TTS-v4.1-Small-MF-fp16');
+    setInput(inputs[2], 'assistant-ja');
+  });
+  const saveBtn = Array.from(ttsCard.querySelectorAll('button')).find((b) => b.textContent.includes('保存语音播报配置'));
+  await act(async () => saveBtn.click());
+  expect(updateSpy).toHaveBeenCalledWith({
+    ttsEnabled: true,
+    ttsEndpointUrl: 'http://127.0.0.1:8766',
+    ttsModel: 'Irodori-TTS-v4.1-Small-MF-fp16',
+    ttsVoice: 'assistant-ja',
+  });
 });

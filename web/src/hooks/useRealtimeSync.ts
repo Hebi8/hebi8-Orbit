@@ -233,6 +233,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
                 typeof p.createdAt === 'number' && p.createdAt > 0
                   ? p.createdAt
                   : pendingItem?.createdAt || ev.createdAt;
+              const voiceMode = p.voiceMode === true || pendingItem?.payload?.voiceMode === true;
               const nextInTurn = alreadyInTurn
                 ? existingInTurn
                 : [
@@ -244,6 +245,7 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
                       createdAt: submittedAt,
                       body: resolvedBody,
                       ...(mechanism ? { mechanism } : {}),
+                      ...(voiceMode ? { voiceMode: true } : {}),
                     },
                   ];
               const hasEv = prev.events.some((x) => (ev.eventId && x.eventId === ev.eventId) || x.seq === ev.seq);

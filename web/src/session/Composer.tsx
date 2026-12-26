@@ -84,7 +84,9 @@ import {
   type RunningSendMode,
 } from './RunningActionControls';
 import { shouldHideRolloverCommand } from './rolloverHelpers';
+import { VoiceCallBar, VoiceCallButton } from './VoiceCallControls';
 import { VoiceInputButton } from './VoiceInputButton';
+import type { VoiceReplyCandidate } from '../lib/voiceCall';
 
 export type ComposerIndicatorMode = 'context' | 'quota';
 
@@ -114,6 +116,8 @@ export interface SessionComposerProps {
   topSlot?: (appendDraft?: (text: string) => void) => ReactNode;
   onOpenReview?: () => void;
   changedPaths?: readonly string[];
+  getInitialVoiceReplies?: () => VoiceReplyCandidate[];
+  getVoiceBaselineSeq?: () => number;
 }
 
 export interface StandaloneComposerProps {
@@ -159,6 +163,7 @@ export interface StandaloneComposerProps {
   voiceScopeKey?: string;
   voiceDraftKey?: string;
   voiceProject?: ProjectView | null;
+  onVoiceSubmit?: (text: string) => Promise<string | void> | void;
 }
 
 export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
@@ -676,6 +681,11 @@ interface ComposerViewProps {
   voiceProject?: ProjectView | null;
   voiceTask?: Pick<TaskSummary, 'projectId' | 'title'> | Pick<ChildTaskView, 'projectId' | 'title'> | null;
   voiceChangedPaths?: readonly string[];
+  voiceCallTaskId?: string | null;
+  voiceCallBusy?: boolean;
+  getInitialVoiceReplies?: () => VoiceReplyCandidate[];
+  getVoiceBaselineSeq?: () => number;
+  onVoiceSubmit?: (text: string) => Promise<string | void> | void;
 }
 
 /**
@@ -746,6 +756,11 @@ function ComposerView({
   voiceProject,
   voiceTask,
   voiceChangedPaths,
+  voiceCallTaskId,
+  voiceCallBusy,
+  getInitialVoiceReplies,
+  getVoiceBaselineSeq,
+  onVoiceSubmit,
 }: ComposerViewProps) {
   const resting = useResting();
   const qc = useQueryClient();
@@ -1099,6 +1114,12 @@ function ComposerView({
     );
   };
 
+  const effectiveVoiceScopeKey =
+    voiceScopeKey ??
+    `${currentTaskId ?? 'standalone'}:${editingScopeKey ?? 'draft'}`;
+  const effectiveVoiceCallScopeKey =
+    !editing && onVoiceSubmit ? `call:${effectiveVoiceScopeKey}` : undefined;
+
   const box = (
     <div
       className={`composer ${standalone ? 'is-standalone' : ''} ${editing ? 'editing' : ''} ${inDrawer ? 'in-drawer' : ''} ${compact ? 'is-compact' : ''} ${dragOver ? 'is-drag-over' : ''}`}
@@ -1107,6 +1128,7 @@ function ComposerView({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      <VoiceCallBar scopeKey={effectiveVoiceCallScopeKey} />
       {banners}
       {attachRow}
       {!hideMedia && (attachments.length > 0 || uploadingNames.length > 0) && onRemoveAttachment && (
@@ -1286,10 +1308,7 @@ function ComposerView({
             />
           )}
           <VoiceInputButton
-            scopeKey={
-              voiceScopeKey ??
-              `${currentTaskId ?? 'standalone'}:${editingScopeKey ?? 'draft'}`
-            }
+            scopeKey={effectiveVoiceScopeKey}
             persistentDraftKey={voiceDraftKey}
             inDrawer={inDrawer}
             project={voiceProject}
@@ -1300,6 +1319,21 @@ function ComposerView({
             textareaRef={textareaRef}
             disabled={controlsDisabled}
           />
+          {effectiveVoiceCallScopeKey && onVoiceSubmit && (
+            <VoiceCallButton
+              scopeKey={effectiveVoiceCallScopeKey}
+              taskId={voiceCallTaskId ?? null}
+              inDrawer={inDrawer}
+              disabled={controlsDisabled || resting}
+              busy={Boolean(voiceCallBusy)}
+              project={voiceProject}
+              task={voiceTask}
+              changedPaths={voiceChangedPaths}
+              getInitialReplies={getInitialVoiceReplies}
+              getBaselineSeq={getVoiceBaselineSeq}
+              onSubmitUtterance={onVoiceSubmit}
+            />
+          )}
           <span className="cfoot-send-slot">{actionSlot}</span>
         </div>
       </div>
@@ -1686,6 +1720,9 @@ function StandaloneComposer(props: StandaloneComposerProps) {
       voiceScopeKey={props.voiceScopeKey}
       voiceDraftKey={props.voiceDraftKey}
       voiceProject={props.voiceProject}
+      voiceCallTaskId={null}
+      voiceCallBusy={Boolean(props.submitting)}
+      onVoiceSubmit={props.onVoiceSubmit}
     />
   );
 }
@@ -1714,6 +1751,8 @@ function SessionComposer({
   topSlot,
   onOpenReview,
   changedPaths,
+  getInitialVoiceReplies,
+  getVoiceBaselineSeq,
 }: SessionComposerProps) {
   const qc = useQueryClient();
   const ime = useImeGuard();
@@ -2000,6 +2039,7 @@ function SessionComposer({
       message: string;
       mode: FollowupMode;
       deferToNextTurn?: boolean;
+      voiceMode?: boolean;
       runtime: ReturnType<typeof buildRuntimePayload>;
       attachments?: PromptAttachment[];
       referencedTaskIds?: string[];
@@ -2010,6 +2050,7 @@ function SessionComposer({
         message: v.message,
         mode: v.mode,
         deferToNextTurn: v.deferToNextTurn,
+        voiceMode: v.voiceMode,
         ...v.runtime,
         attachments: v.attachments && v.attachments.length > 0 ? v.attachments : undefined,
         referencedTaskIds: v.referencedTaskIds && v.referencedTaskIds.length > 0 ? v.referencedTaskIds : undefined,
@@ -2018,8 +2059,10 @@ function SessionComposer({
       });
     },
     onMutate: (v) => {
-      const submitted = composerDrafts.get(v.submittedTaskId);
-      composerDrafts.clear(v.submittedTaskId);
+      const submitted = v.voiceMode ? null : composerDrafts.get(v.submittedTaskId);
+      if (!v.voiceMode) {
+        composerDrafts.clear(v.submittedTaskId);
+      }
       if (activeTaskIdRef.current === v.submittedTaskId) {
         setModeOverride((cur) => nextModeOverrideAfterSend(cur, effectiveAdapter));
       }
@@ -2030,6 +2073,9 @@ function SessionComposer({
       qc.setQueryData<TaskTimelineResponse>(key, (tl) => {
         if (!tl) return;
         const payload: Record<string, unknown> = { mode: v.mode };
+        if (v.voiceMode) {
+          payload.voiceMode = true;
+        }
         if (v.attachments && v.attachments.length > 0) {
           payload.attachments = v.attachments;
         }
@@ -2082,7 +2128,7 @@ function SessionComposer({
           ...tl, pendingInputs: tl.pendingInputs.filter((input) => input.inputId !== optimistic.inputId),
         }));
         const draft = composerDrafts.get(v.submittedTaskId);
-        if (!draft.text && !draft.refIds.length && !(draft.attachments?.length)) {
+        if (optimistic.submitted && !draft.text && !draft.refIds.length && !(draft.attachments?.length)) {
           composerDrafts.set(v.submittedTaskId, optimistic.submitted);
         }
       }
@@ -2224,6 +2270,50 @@ function SessionComposer({
       referencedTaskIds: refIds.length > 0 ? refIds : undefined,
     });
   };
+
+  const submitVoiceUtterance = useCallback(
+    (utterance: string) => {
+      const msg = utterance.trim();
+      if (!msg || resting || waitingForTimeline || editing) return;
+      const mode: FollowupMode = busy
+        ? (runningSendMode === 'steer' ? 'steer' : canInjectInTurn ? 'inject' : 'steer')
+        : 'queue';
+      const runtime = buildRuntimePayload();
+      followup.mutate({
+        submittedTaskId: task.taskId,
+        submittedParentId: task.parentTaskId,
+        submittedProjectId: task.projectId,
+        message: msg,
+        mode,
+        voiceMode: true,
+        verifiedSite: needsVerifyGate ? true : undefined,
+        verifiedAttemptId: needsVerifyGate ? needsVerifyAttemptId : undefined,
+        runtime,
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      resting,
+      waitingForTimeline,
+      editing,
+      busy,
+      runningSendMode,
+      canInjectInTurn,
+      task.taskId,
+      task.parentTaskId,
+      task.projectId,
+      needsVerifyGate,
+      needsVerifyAttemptId,
+      hasAdapterChange,
+      hasModelChange,
+      hasEffortChange,
+      hasModeChange,
+      adapterOverride,
+      modelOverride,
+      effortOverride,
+      modeOverride,
+    ],
+  );
 
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
@@ -2422,6 +2512,11 @@ function SessionComposer({
       voiceProject={projects.find((p) => p.projectId === task.projectId) ?? null}
       voiceTask={task}
       voiceChangedPaths={changedPaths}
+      voiceCallTaskId={task.taskId}
+      voiceCallBusy={busy}
+      getInitialVoiceReplies={getInitialVoiceReplies}
+      getVoiceBaselineSeq={getVoiceBaselineSeq}
+      onVoiceSubmit={!editing ? submitVoiceUtterance : undefined}
       refProminent={isPA}
       availableAdapters={availableAdapters}
       effectiveAdapter={effectiveAdapter}

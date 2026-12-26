@@ -4,6 +4,7 @@ import { isApprovalTerminal } from '../lib/approvalCache';
 import { isAttemptQueuedUndispatched, STAGE2_LABELS } from '../lib/commandReceipts';
 import {
   ArrowUpRight,
+  AudioLines,
   Bell,
   ChevronRight,
   Clock,
@@ -1001,7 +1002,7 @@ export const Turn = memo(function Turn({
           openLinkLabel={tl.parentSummary ? '打开父会话' : undefined}
         />
       ) : (
-        <div className="it u">
+        <div className="it u" data-voice-origin={attempt.voiceMode ? 'true' : undefined}>
           {attempt.refTasks && attempt.refTasks.length > 0 && (
             <div className="turn-refs" aria-label="引用的对话">
               {attempt.refTasks.map((ref) => (
@@ -1025,7 +1026,14 @@ export const Turn = memo(function Turn({
             <PromptAttachmentList attachments={attempt.attachments} align="end" />
           )}
           {(effectivePromptText || !(attempt.attachments && attempt.attachments.length > 0)) && (
-            <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>{effectivePromptText}</div>
+            <div className={`ub ${prompt.placeholder ? 'phd' : ''}`}>
+              {attempt.voiceMode && (
+                <span className="voice-origin-ico" title="语音输入" aria-label="语音输入">
+                  <AudioLines size={12.5} strokeWidth={1.85} aria-hidden="true" />
+                </span>
+              )}
+              {effectivePromptText}
+            </div>
           )}
           {prompt.detail.length > 0 && (
             <div className="udetail">
@@ -1062,6 +1070,7 @@ export const Turn = memo(function Turn({
             segs={segs}
             live={live}
             isPA={isPA}
+            voiceMode={attempt.voiceMode}
             isNonHumanWakeup={isNonHumanWakeup}
             isSubscribedWakeup={attempt.turnPresenceMode === 'subscribed_wakeup'}
             attemptFinishedAt={attempt.finishedAt}

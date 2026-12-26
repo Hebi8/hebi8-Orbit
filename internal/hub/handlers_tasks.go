@@ -572,6 +572,9 @@ func (s *Server) createTaskInternalWithReviewGateFastReturn(
 	if req.SwarmIdleTimeoutMs > 0 {
 		triggerPayload["swarmIdleTimeoutMs"] = req.SwarmIdleTimeoutMs
 	}
+	if req.VoiceMode {
+		triggerPayload["voiceMode"] = true
+	}
 
 	createAttempt := route.Adapter != protocol.AdapterSSHDeploy && route.Adapter != protocol.AdapterManual
 
@@ -979,7 +982,7 @@ func (s *Server) followupTaskInternalWithFastReturn(
 
 	refMetas := s.resolveReferencedTaskMetas(ctx, req.ReferencedTaskIDs, taskID)
 	effPayloadExtra := payloadExtra
-	if len(refMetas) > 0 || len(validAttachments) > 0 {
+	if len(refMetas) > 0 || len(validAttachments) > 0 || req.VoiceMode {
 		cloned := map[string]any{}
 		for k, v := range payloadExtra {
 			cloned[k] = v
@@ -989,6 +992,9 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		}
 		if len(validAttachments) > 0 {
 			cloned["attachments"] = validAttachments
+		}
+		if req.VoiceMode {
+			cloned["voiceMode"] = true
 		}
 		effPayloadExtra = cloned
 	}
@@ -1164,6 +1170,9 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		}
 		if len(validAttachments) > 0 {
 			forkTriggerPayload["attachments"] = validAttachments
+		}
+		if req.VoiceMode {
+			forkTriggerPayload["voiceMode"] = true
 		}
 		forkProv := store.InferInputProvenance(
 			actorKind, actorID, protocol.TriggerFollowup, forkTriggerPayload,
