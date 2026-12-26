@@ -182,7 +182,7 @@ h8o-busd hook-check --format claude-hook  # Claude/兼容 Hook JSON：无未读�
 
 ### 5.1 ADE Wave 2 administration
 
-The [backplane contract](../ux/ade-roadmap-and-pipeline-spec.md#api) is available through the authenticated Hub API. The browser never connects to the daemon. The Runner delegate and MCP catalogs remain unchanged at 12 tools for Orbit and 5 for standalone busd.
+The [backplane contract](../ux/ade-roadmap-and-pipeline-spec.md#api) is available through the authenticated Hub API. The browser never connects to the daemon. The Runner delegate and MCP catalogs remain at 10 tools for Orbit (5 `orbit_*` child tools + 5 `bus_*` tools) and 5 for standalone busd.
 
 | Hub request under `/api/v1/bus` | Daemon operations and guarantees |
 |---|---|

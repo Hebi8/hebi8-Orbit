@@ -604,3 +604,16 @@ test('a saved session preserves source reading and composer drafts but cannot mu
   expect(get('.composer .send-icon-btn').disabled).toBe(false);
   expect(get('.fsec-add-btn')).not.toBeNull();
 });
+
+test('native worker route stays read-only while timeline is loading and never exposes parent composer draft', async () => {
+  const tl = await api.getTaskTimeline('lunar');
+  composerDrafts.set('lunar', { text: 'Parent private draft', refIds: [] });
+  const read = delay('getTaskTimeline');
+  await draw(h(SessionPage, { boot, taskId: 'lunar', worker: 'native-helper' }));
+  expect(get('.composer')).toBeNull();
+  expect(get('textarea')).toBeNull();
+  expect(get('[aria-label="原生子代理只读提示"]').textContent).toContain('@native-helper');
+  expect(composerDrafts.get('lunar').text).toBe('Parent private draft');
+  read.resolve(tl);
+  await tick();
+});

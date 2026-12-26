@@ -469,7 +469,7 @@ export function SessionPage({
         <main className="main">
           <PageHeader breadcrumb={breadcrumb} titleTrail={<StatusMark mark={mark} />} />
           <div className="sess"><div className="session-main-col">
-            <LoadingConversation task={summary} boot={boot} />
+            <LoadingConversation task={summary} boot={boot} worker={effectiveWorker} />
           </div></div>
         </main>
       );

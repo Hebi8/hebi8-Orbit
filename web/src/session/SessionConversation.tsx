@@ -152,18 +152,25 @@ function SilentPatrolGroup({
   );
 }
 
-export function LoadingConversation({ task, boot, inDrawer = false }: {
+export function LoadingConversation({ task, boot, worker, inDrawer = false }: {
   task: TaskSummary | ChildTaskView;
   boot: BootstrapResponse;
+  worker?: string;
   inDrawer?: boolean;
 }) {
   return (
     <div className={`sess-body ${inDrawer ? 'in-drawer' : ''}`} aria-busy="true">
       <div className="stage"><div className="empty">载入对话…</div></div>
-      {!task.archivedAt && (
+      {worker ? (
+        <div className="arch-readonly-bar" role="status" aria-label="原生子代理只读提示">
+          <span className="arch-readonly-msg">
+            正在只读查看底层内置成员 @{worker}，如需继续交互请返回主会话或打开 Orbit 子会话
+          </span>
+        </div>
+      ) : !task.archivedAt ? (
         <Composer task={task} editing={null} onEditDone={() => {}}
           machines={boot.machines} projects={boot.projects} inDrawer={inDrawer} waitingForTimeline />
-      )}
+      ) : null}
     </div>
   );
 }
