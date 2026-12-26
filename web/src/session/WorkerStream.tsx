@@ -32,7 +32,7 @@ export function WorkerStream({
             <span className={`sd ${live ? 'run' : 'done'}`} />
             正在查看 <b>@{worker}</b> {hasPrivateStream ? '的完整思考与工具流' : '的投影记录'}
             <span className="r">
-              {m ? `${memberStateLabel(m.state)} · 消费游标 #${m.lastConsumedSeq}${m.machineId ? ` · ${m.machineId}` : ''}` : ''}
+              {m ? `${memberStateLabel(m.state)}${m.machineId ? ` · ${m.machineId}` : ''}` : ''}
             </span>
           </div>
         </div>

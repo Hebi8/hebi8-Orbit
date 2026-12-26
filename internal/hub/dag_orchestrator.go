@@ -151,16 +151,8 @@ func isTerminalReviewGateState(state string) bool {
 	return state == "approved" || state == "escalated" || state == "cancelled"
 }
 
-func (s *Server) idleCloseTaskAgentSessions(ctx context.Context, taskIDs ...string) {
-	if s == nil || s.store == nil || len(taskIDs) == 0 {
-		return
-	}
-	sessions, err := s.store.IdleCloseTaskAgentSessions(ctx, taskIDs...)
-	if err != nil {
-		log.Printf("hub dag: IdleCloseTaskAgentSessions(%v) failed: %v", taskIDs, err)
-		return
-	}
-	if s.runners == nil {
+func (s *Server) broadcastIdleClosedSessions(sessions []store.AgentSessionRecord) {
+	if s == nil || s.runners == nil || len(sessions) == 0 {
 		return
 	}
 	for _, rec := range sessions {
@@ -173,6 +165,32 @@ func (s *Server) idleCloseTaskAgentSessions(ctx context.Context, taskIDs ...stri
 			ProviderSessionID: rec.ProviderSessionID,
 		})
 	}
+}
+
+func (s *Server) idleCloseTaskAgentSessions(ctx context.Context, taskIDs ...string) {
+	if s == nil || s.store == nil || len(taskIDs) == 0 {
+		return
+	}
+	sessions, err := s.store.IdleCloseTaskAgentSessions(ctx, taskIDs...)
+	if err != nil {
+		log.Printf("hub dag: IdleCloseTaskAgentSessions(%v) failed: %v", taskIDs, err)
+		return
+	}
+	s.broadcastIdleClosedSessions(sessions)
+}
+
+func (s *Server) sweepSettledReviewGateHelperSessions(ctx context.Context) {
+	if s == nil || s.store == nil {
+		return
+	}
+	sessions, err := s.store.IdleCloseSettledReviewGateHelperSessions(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("hub dag: IdleCloseSettledReviewGateHelperSessions failed: %v", err)
+		}
+		return
+	}
+	s.broadcastIdleClosedSessions(sessions)
 }
 
 // idleCloseReviewGateHelperSessions immediately idle-closes warm ACP sessions belonging to
@@ -1432,6 +1450,7 @@ func (s *Server) RecoverPendingOrchestration(ctx context.Context) {
 	s.recoverUnsettledAttempts(ctx)
 	s.recoverPendingPipelineEdges(ctx)
 	s.recoverPendingReviewGates(ctx)
+	s.sweepSettledReviewGateHelperSessions(ctx)
 	s.recoverQuietDelegationEdges(ctx)
 	s.retryUndeliveredDelegationEdges(ctx)
 	s.retryUndeliveredWakeGates(ctx)

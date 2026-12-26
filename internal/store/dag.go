@@ -2435,6 +2435,65 @@ func (s *Store) transitionReviewGate(
 	return out, transitioned, err
 }
 
+func idleCloseAgentSessionsWhereTx(ctx context.Context, tx *sql.Tx, now int64, whereSQL string, whereArgs ...any) ([]AgentSessionRecord, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		SELECT s.wb_session_id, s.task_id, s.project_id, s.machine_id, s.adapter,
+		       COALESCE(s.provider_session_id, ''), s.cwd, s.desired_config_json,
+		       s.runtime_state, s.locked, s.last_activity_at, s.created_at
+		FROM agent_sessions s
+		JOIN tasks t ON t.task_id = s.task_id
+		WHERE s.locked = 0
+		  AND s.runtime_state = 'live'
+		  AND (t.active_attempt_id IS NULL OR t.active_attempt_id = '')
+		  AND (%s)
+	`, whereSQL), whereArgs...)
+	if err != nil {
+		return nil, err
+	}
+	var closed []AgentSessionRecord
+	var wbIDs []string
+	for rows.Next() {
+		var rec AgentSessionRecord
+		var adp, rstate string
+		var locked int
+		if err := rows.Scan(
+			&rec.WBSessionID, &rec.TaskID, &rec.ProjectID, &rec.MachineID, &adp,
+			&rec.ProviderSessionID, &rec.CWD, &rec.DesiredConfigJSON,
+			&rstate, &locked, &rec.LastActivityAt, &rec.CreatedAt,
+		); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rec.Adapter = protocol.SessionAdapter(adp)
+		rec.RuntimeState = protocol.SessionIdleClosed
+		rec.Locked = locked != 0
+		rec.LastActivityAt = now
+		closed = append(closed, rec)
+		wbIDs = append(wbIDs, rec.WBSessionID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(wbIDs) == 0 {
+		return nil, nil
+	}
+	wbPh := sqlPlaceholders(len(wbIDs))
+	updArgs := make([]any, 0, len(wbIDs)+1)
+	updArgs = append(updArgs, now)
+	updArgs = append(updArgs, toAnySlice(wbIDs)...)
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		UPDATE agent_sessions
+		SET runtime_state = 'idle_closed', last_activity_at = ?
+		WHERE wb_session_id IN (%s) AND locked = 0 AND runtime_state = 'live'
+	`, wbPh), updArgs...); err != nil {
+		return nil, fmt.Errorf("idle-close agent_sessions %v: %w", wbIDs, err)
+	}
+	return closed, nil
+}
+
 // IdleCloseTaskAgentSessions transitions unlocked live agent_sessions belonging to idle tasks
 // (empty tasks.active_attempt_id) from 'live' to 'idle_closed' WITHOUT locking or clearing
 // provider_session_id, so manual follow-ups can still resume via LoadSession if needed.
@@ -2447,63 +2506,39 @@ func (s *Store) IdleCloseTaskAgentSessions(ctx context.Context, taskIDs ...strin
 	now := time.Now().UnixMilli()
 	var closed []AgentSessionRecord
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		ph := sqlPlaceholders(len(ids))
-		idArgs := toAnySlice(ids)
-		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
-			SELECT s.wb_session_id, s.task_id, s.project_id, s.machine_id, s.adapter,
-			       COALESCE(s.provider_session_id, ''), s.cwd, s.desired_config_json,
-			       s.runtime_state, s.locked, s.last_activity_at, s.created_at
-			FROM agent_sessions s
-			JOIN tasks t ON t.task_id = s.task_id
-			WHERE s.task_id IN (%s)
-			  AND s.locked = 0
-			  AND s.runtime_state = 'live'
-			  AND (t.active_attempt_id IS NULL OR t.active_attempt_id = '')
-		`, ph), idArgs...)
-		if err != nil {
-			return err
-		}
-		var wbIDs []string
-		for rows.Next() {
-			var rec AgentSessionRecord
-			var adp, rstate string
-			var locked int
-			if err := rows.Scan(
-				&rec.WBSessionID, &rec.TaskID, &rec.ProjectID, &rec.MachineID, &adp,
-				&rec.ProviderSessionID, &rec.CWD, &rec.DesiredConfigJSON,
-				&rstate, &locked, &rec.LastActivityAt, &rec.CreatedAt,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			rec.Adapter = protocol.SessionAdapter(adp)
-			rec.RuntimeState = protocol.SessionIdleClosed
-			rec.Locked = locked != 0
-			rec.LastActivityAt = now
-			closed = append(closed, rec)
-			wbIDs = append(wbIDs, rec.WBSessionID)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
+		var txErr error
+		closed, txErr = idleCloseAgentSessionsWhereTx(
+			ctx,
+			tx,
+			now,
+			fmt.Sprintf("s.task_id IN (%s)", sqlPlaceholders(len(ids))),
+			toAnySlice(ids)...,
+		)
+		return txErr
+	})
+	return closed, err
+}
 
-		if len(wbIDs) == 0 {
-			return nil
-		}
-		wbPh := sqlPlaceholders(len(wbIDs))
-		updArgs := make([]any, 0, len(wbIDs)+1)
-		updArgs = append(updArgs, now)
-		updArgs = append(updArgs, toAnySlice(wbIDs)...)
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-			UPDATE agent_sessions
-			SET runtime_state = 'idle_closed', last_activity_at = ?
-			WHERE wb_session_id IN (%s) AND locked = 0 AND runtime_state = 'live'
-		`, wbPh), updArgs...); err != nil {
-			return fmt.Errorf("idle-close agent_sessions %v: %w", wbIDs, err)
-		}
-		return nil
+// IdleCloseSettledReviewGateHelperSessions sweeps any unlocked live agent_sessions on idle
+// Reviewer/Arbiter helper tasks whose ReviewGate has already settled ('approved', 'escalated',
+// or 'cancelled') or whose 1-shot child Arbiter turn has finished/expired (including after
+// lease-expiry cancellation where ScanExpiredAttempts ran ahead of Runner cancel receipts).
+// Never touches Worker sessions.
+func (s *Store) IdleCloseSettledReviewGateHelperSessions(ctx context.Context) ([]AgentSessionRecord, error) {
+	now := time.Now().UnixMilli()
+	var closed []AgentSessionRecord
+	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var txErr error
+		closed, txErr = idleCloseAgentSessionsWhereTx(ctx, tx, now, `
+			EXISTS (
+				SELECT 1 FROM task_review_gates g
+				WHERE g.state IN ('approved', 'escalated', 'cancelled')
+				  AND (g.reviewer_task_id = s.task_id OR g.arbiter_task_id = s.task_id)
+				  AND g.worker_task_id != s.task_id
+			)
+			OR (t.delegated_role = 'arbiter' AND COALESCE(t.parent_task_id, '') != '')
+		`)
+		return txErr
 	})
 	return closed, err
 }

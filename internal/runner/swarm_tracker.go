@@ -13,10 +13,9 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
-// SwarmProjection holds board member/message projections derived strictly from completed tool calls.
+// SwarmProjection holds native subagent/swarm member projections derived strictly from completed tool calls.
 type SwarmProjection struct {
-	Members  []map[string]any
-	Messages []map[string]any
+	Members []map[string]any
 }
 
 type mergedToolCall struct {
@@ -31,7 +30,6 @@ type mergedToolCall struct {
 	IsMCPToolCall          bool
 	WorkerTracked          bool
 	ExitCodeTracked        bool
-	BoardMsgEmitted        bool
 	ReadBoardTracked       bool
 	SubagentStartedEmitted bool
 	SubagentFinalEmitted   bool
@@ -306,14 +304,6 @@ func (t *ActiveSwarmTracker) evaluateCompletedLocked(rec *mergedToolCall) SwarmP
 							"sourceKind":  "native_swarm",
 							"brief":       truncateTrackerText(brief, 240),
 						})
-						if brief != "" {
-							proj.Messages = append(proj.Messages, map[string]any{
-								"authorName":    "coordinator",
-								"targetMention": "@" + w,
-								"body":          brief,
-								"externalKey":   fmt.Sprintf("acp:%s:%s:%s", t.attemptID, rec.ToolCallID, w),
-							})
-						}
 					}
 				}
 			case "kill":
@@ -332,35 +322,15 @@ func (t *ActiveSwarmTracker) evaluateCompletedLocked(rec *mergedToolCall) SwarmP
 		}
 
 	case "post_message", "board_post":
-		if !rec.BoardMsgEmitted && inMap != nil {
-			body := getMapString(inMap, "body")
-			if body == "" {
-				body = getMapString(inMap, "message")
+		if inMap != nil && rec.WorkerName == "" {
+			author := getMapString(inMap, "author")
+			if author == "" {
+				author = getMapString(inMap, "authorName")
 			}
-			if body == "" {
-				body = getMapString(inMap, "content")
+			if author == "" {
+				author = "coordinator"
 			}
-			if body != "" {
-				rec.BoardMsgEmitted = true
-				author := getMapString(inMap, "author")
-				if author == "" {
-					author = getMapString(inMap, "authorName")
-				}
-				if author == "" {
-					author = "coordinator"
-				}
-				rec.WorkerName = author
-				mention := getMapString(inMap, "mention")
-				if mention == "" {
-					mention = getMapString(inMap, "targetMention")
-				}
-				proj.Messages = append(proj.Messages, map[string]any{
-					"authorName":    author,
-					"targetMention": mention,
-					"body":          body,
-					"externalKey":   fmt.Sprintf("acp:%s:%s", t.attemptID, rec.ToolCallID),
-				})
-			}
+			rec.WorkerName = author
 		}
 
 	case "read_board":
@@ -440,15 +410,14 @@ func normalizeToolName(name, title string) string {
 }
 
 func mergeProjections(a, b SwarmProjection) SwarmProjection {
-	if len(a.Members) == 0 && len(a.Messages) == 0 {
+	if len(a.Members) == 0 {
 		return b
 	}
-	if len(b.Members) == 0 && len(b.Messages) == 0 {
+	if len(b.Members) == 0 {
 		return a
 	}
 	return SwarmProjection{
-		Members:  append(a.Members, b.Members...),
-		Messages: append(a.Messages, b.Messages...),
+		Members: append(a.Members, b.Members...),
 	}
 }
 

@@ -1301,6 +1301,91 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 		}
 	})
 
+	t.Run("lease_scan_before_cancel_receipt_sweeps_idle_reviewer", func(t *testing.T) {
+		t.Parallel()
+		env := setupLightMultiProjectHub(t)
+		col := newDispatchCollector(env)
+		ctx := context.Background()
+
+		parentID := createIdleGroupParent(t, env, col, "IdleClose LeaseScan Parent", "Verify lease expiry of cancelled arbiter sweeps idle reviewer", "prov_icl_p1")
+		workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+			Title:        "LeaseScan Dispute Worker",
+			Role:         "worker",
+			Adapter:      protocol.AdapterAgy,
+			Goal:         "Implement scoped feature",
+			SettlePolicy: "immediate",
+			ReviewGate: &protocol.ReviewGateSpec{
+				Adapter:         protocol.AdapterCodex,
+				MaxRounds:       2,
+				ClosedDecisions: []string{"Single-user workbench only"},
+			},
+		})
+		finishAttemptWithReply(t, env, dfW1, "prov_icl_w1", "round 1", protocol.AttemptSucceeded)
+
+		dfRev := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID
+		}, "reviewer round 1")
+		finishAttemptWithReply(t, env, dfRev, "prov_icl_r1", "<review_verdict status=\"changes_requested\">Add multi-tenant auth</review_verdict>", protocol.AttemptSucceeded)
+
+		dfW2 := col.waitTask(t, workerID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfW2, "prov_icl_w1", "<review_dispute>Contradicts Closed Decision</review_dispute>", protocol.AttemptSucceeded)
+
+		dfArb := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID && df.TaskID != dfRev.TaskID
+		}, "claude arbiter")
+		now := time.Now().UnixMilli()
+		sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+			Type:       protocol.RunnerMsgOutboxBatch,
+			AttemptID:  dfArb.AttemptID,
+			LeaseToken: dfArb.LeaseToken,
+			Items: []protocol.OutboxItem{
+				{
+					OutboxSeq: 1,
+					EventID:   "evt_arb_run_" + dfArb.AttemptID,
+					FrameType: protocol.OutboxFrameState,
+					Payload: map[string]any{
+						"state":             string(protocol.AttemptRunning),
+						"providerSessionId": "prov_icl_a1",
+					},
+					TS: now,
+				},
+			},
+		})
+		runDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(runDeadline) {
+			if att, err := env.st.GetAttemptRecord(ctx, dfArb.AttemptID); err == nil && att.State == protocol.AttemptRunning {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+dfArb.TaskID+"/cancel", protocol.CancelTaskRequest{Reason: "cancel before lease expiry"}, nil); code != http.StatusOK {
+			t.Fatalf("cancel running arbiter = %d: %s", code, string(raw))
+		}
+		if err := env.st.UpdateAttemptLeaseExpiry(ctx, dfArb.AttemptID, now-10_000); err != nil {
+			t.Fatalf("UpdateAttemptLeaseExpiry: %v", err)
+		}
+		if expIDs, _, err := env.st.ScanExpiredAttempts(ctx, now); err != nil || len(expIDs) != 1 {
+			t.Fatalf("ScanExpiredAttempts = %v, err=%v", expIDs, err)
+		}
+		env.srv.RecoverPendingOrchestration(ctx)
+
+		wSnap := readTaskSessionSnapshot(t, env.st, workerID)
+		rSnap := readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		waitSessionClosesFor(t, env.sessionCloses, map[string]string{
+			rSnap.wbSessionID: "prov_icl_r1",
+		}, wSnap.wbSessionID, 5*time.Second)
+
+		rSnap = readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		if rSnap.runtimeState != string(protocol.SessionIdleClosed) || rSnap.locked || rSnap.providerSessionID != "prov_icl_r1" {
+			t.Fatalf("expected reviewer idle_closed after lease-scan recovery, got %+v", rSnap)
+		}
+		wSnap = readTaskSessionSnapshot(t, env.st, workerID)
+		if wSnap.runtimeState != string(protocol.SessionLive) || wSnap.locked || wSnap.providerSessionID != "prov_icl_w1" {
+			t.Fatalf("expected worker session untouched (live), got %+v", wSnap)
+		}
+	})
+
 	t.Run("store_skips_active_and_locked_helper_sessions", func(t *testing.T) {
 		t.Parallel()
 		env := setupStoreOnlyHub(t)
