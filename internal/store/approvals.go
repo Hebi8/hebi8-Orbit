@@ -543,10 +543,11 @@ type SteerConsumeNotice struct {
 
 // ReconcileRunnerHelloResult holds the hub.welcome reconcile payload and any events emitted.
 type ReconcileRunnerHelloResult struct {
-	Reconcile             protocol.HubWelcomeReconcile
-	Events                []protocol.EventRecord
-	SteerTasksToConsume   []SteerConsumeNotice
-	FinalizedExpiredCount int
+	Reconcile                  protocol.HubWelcomeReconcile
+	Events                     []protocol.EventRecord
+	SteerTasksToConsume        []SteerConsumeNotice
+	EscalatedReviewGateWorkers []string
+	FinalizedExpiredCount      int
 }
 
 // ReconcileRunnerHello performs liveness reconciliation when orbit-runner connects or reconnects:
@@ -721,8 +722,12 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 
 			if att.State == protocol.AttemptLeased && att.RunnerInstanceID == "" && !runnerHasLive {
 				if att.CancelRequested {
-					if err := cancelAttemptTx(ctx, tx, att, "runner-reconcile", "取消请求在派发前生效", now, &res.Events); err != nil {
+					_, escalated, err := cancelAttemptWithAffectedTx(ctx, tx, att, "runner-reconcile", "取消请求在派发前生效", now, &res.Events)
+					if err != nil {
 						return err
+					}
+					if len(escalated) > 0 {
+						res.EscalatedReviewGateWorkers = dedupeStrings(append(res.EscalatedReviewGateWorkers, escalated...))
 					}
 					if att.CancelReasonKind == "steer" {
 						if _, err := tx.ExecContext(ctx, `
@@ -739,7 +744,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					continue
 				}
 				if !leaseValid {
-					if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events); err != nil {
+					if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events, &res.EscalatedReviewGateWorkers); err != nil {
 						return err
 					}
 					_, _ = tx.ExecContext(ctx, `UPDATE attempts SET reconciled_at = ? WHERE attempt_id = ?`, now, aid)
@@ -910,7 +915,7 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				continue
 			}
 			if !leaseValid {
-				if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events); err != nil {
+				if err := expireAttemptInTx(ctx, tx, &att, now, "runner-reconcile", &res.Events, &res.EscalatedReviewGateWorkers); err != nil {
 					return err
 				}
 				_, _ = tx.ExecContext(ctx, `UPDATE attempts SET reconciled_at = ? WHERE attempt_id = ?`, now, aid)
@@ -931,8 +936,12 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					strings.TrimSpace(att.RunnerInstanceID) == "" &&
 					att.DispatchedAt == 0 &&
 					att.LastAckedOutbox == 0
-				if err := cancelAttemptTx(ctx, tx, att, "runner-reconcile", "已请求取消且 Runner 未继续持有该尝试", now, &res.Events); err != nil {
+				_, escalated, err := cancelAttemptWithAffectedTx(ctx, tx, att, "runner-reconcile", "已请求取消且 Runner 未继续持有该尝试", now, &res.Events)
+				if err != nil {
 					return err
+				}
+				if len(escalated) > 0 {
+					res.EscalatedReviewGateWorkers = dedupeStrings(append(res.EscalatedReviewGateWorkers, escalated...))
 				}
 				if !unstarted && strings.TrimSpace(att.WBSessionID) != "" {
 					if _, err := tx.ExecContext(ctx, `

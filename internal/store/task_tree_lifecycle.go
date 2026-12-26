@@ -195,7 +195,7 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 			att.CancelReasonKind = "human"
 			att.SteerInputID = ""
 			res.Attempt = att
-			affected, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
+			affected, _, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
 			if err != nil {
 				return err
 			}

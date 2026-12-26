@@ -1190,6 +1190,117 @@ func TestReviewGateTerminalIdleClosesHelperSessions(t *testing.T) {
 		}
 	})
 
+	t.Run("cancelled_running_arbiter_closes_idle_reviewer_preserves_worker", func(t *testing.T) {
+		t.Parallel()
+		env := setupLightMultiProjectHub(t)
+		col := newDispatchCollector(env)
+		ctx := context.Background()
+
+		parentID := createIdleGroupParent(t, env, col, "IdleClose CancelArbiter Parent", "Verify runner-confirmed cancel of running arbiter closes idle reviewer", "prov_ica2_p1")
+		workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+			Title:        "CancelArbiter Worker",
+			Role:         "worker",
+			Adapter:      protocol.AdapterAgy,
+			Goal:         "Trigger arbitration then cancel running arbiter",
+			SettlePolicy: "immediate",
+			ReviewGate: &protocol.ReviewGateSpec{
+				Adapter:         protocol.AdapterCodex,
+				MaxRounds:       2,
+				ClosedDecisions: []string{"Single-user workbench only"},
+			},
+		})
+		finishAttemptWithReply(t, env, dfW1, "prov_ica2_w1", "round 1", protocol.AttemptSucceeded)
+
+		dfRev := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID
+		}, "reviewer before cancelled arbiter")
+		finishAttemptWithReply(t, env, dfRev, "prov_ica2_r1", "<review_verdict status=\"changes_requested\">Add multi-tenant auth</review_verdict>", protocol.AttemptSucceeded)
+
+		dfW2 := col.waitTask(t, workerID, 5*time.Second)
+		finishAttemptWithReply(t, env, dfW2, "prov_ica2_w1", "<review_dispute>Contradicts Closed Decision</review_dispute>", protocol.AttemptSucceeded)
+
+		dfArb := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+			return df.TaskID != parentID && df.TaskID != workerID && df.TaskID != dfRev.TaskID
+		}, "running claude arbiter")
+
+		// Transition arbiter attempt to running so POST /cancel takes the connected-runner async cancel path.
+		now := time.Now().UnixMilli()
+		sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+			Type:       protocol.RunnerMsgOutboxBatch,
+			AttemptID:  dfArb.AttemptID,
+			LeaseToken: dfArb.LeaseToken,
+			Items: []protocol.OutboxItem{
+				{
+					OutboxSeq: 1,
+					EventID:   "evt_arb_run_" + dfArb.AttemptID,
+					FrameType: protocol.OutboxFrameState,
+					Payload: map[string]any{
+						"state":             string(protocol.AttemptRunning),
+						"providerSessionId": "prov_ica2_a1",
+					},
+					TS: now,
+				},
+			},
+		})
+		runDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(runDeadline) {
+			if att, err := env.st.GetAttemptRecord(ctx, dfArb.AttemptID); err == nil && att.State == protocol.AttemptRunning {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// Request cancellation while arbiter is running (must NOT cancel immediately in SQLite).
+		code, raw := env.doAPI(t, http.MethodPost, "/api/tasks/"+dfArb.TaskID+"/cancel", protocol.CancelTaskRequest{Reason: "stop running arbiter"}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("cancel running arbiter = %d: %s", code, string(raw))
+		}
+		var cancelResp protocol.CancelTaskResponse
+		if err := json.Unmarshal(raw, &cancelResp); err != nil || !cancelResp.CancelSent || cancelResp.ImmediateState != "" {
+			t.Fatalf("expected runner-forwarded cancel (cancelSent=true, immediateState=''), got %+v err=%v", cancelResp, err)
+		}
+
+		// Runner confirms cancellation via outbox batch -> closeReviewGatesOnTasksRemovedTx escalates gate and clears arbiter_task_id.
+		sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
+			Type:       protocol.RunnerMsgOutboxBatch,
+			AttemptID:  dfArb.AttemptID,
+			LeaseToken: dfArb.LeaseToken,
+			Items: []protocol.OutboxItem{
+				{
+					OutboxSeq: 2,
+					EventID:   "evt_arb_cancel_" + dfArb.AttemptID,
+					FrameType: protocol.OutboxFrameState,
+					Payload: map[string]any{
+						"state":            string(protocol.AttemptCancelled),
+						"stopReason":       "cancelled",
+						"completionSource": "cancel",
+					},
+					TS: now + 10,
+				},
+			},
+		})
+
+		gate := waitReviewGateState(t, env.st, workerID, "escalated", 5*time.Second)
+		if gate.ArbiterRuling != "unavailable" || gate.ArbiterTaskID != "" {
+			t.Fatalf("expected escalated gate with cleared arbiter_task_id and unavailable ruling, got %+v", gate)
+		}
+
+		wSnap := readTaskSessionSnapshot(t, env.st, workerID)
+		rSnap := readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		waitSessionClosesFor(t, env.sessionCloses, map[string]string{
+			rSnap.wbSessionID: "prov_ica2_r1",
+		}, wSnap.wbSessionID, 5*time.Second)
+
+		rSnap = readTaskSessionSnapshot(t, env.st, dfRev.TaskID)
+		if rSnap.runtimeState != string(protocol.SessionIdleClosed) || rSnap.locked || rSnap.providerSessionID != "prov_ica2_r1" {
+			t.Fatalf("expected idle reviewer idle_closed with locked=false and provider_session_id preserved, got %+v", rSnap)
+		}
+		wSnap = readTaskSessionSnapshot(t, env.st, workerID)
+		if wSnap.runtimeState != string(protocol.SessionLive) || wSnap.locked || wSnap.providerSessionID != "prov_ica2_w1" {
+			t.Fatalf("expected worker session untouched (live), got %+v", wSnap)
+		}
+	})
+
 	t.Run("store_skips_active_and_locked_helper_sessions", func(t *testing.T) {
 		t.Parallel()
 		env := setupStoreOnlyHub(t)

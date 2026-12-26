@@ -151,27 +151,13 @@ func isTerminalReviewGateState(state string) bool {
 	return state == "approved" || state == "escalated" || state == "cancelled"
 }
 
-// idleCloseReviewGateHelperSessions immediately idle-closes warm ACP sessions belonging to
-// terminal ReviewGate helper tasks (Reviewer and Arbiter) while leaving the Worker's session
-// untouched and preserving provider_session_id so manual human follow-ups can still LoadSession.
-func (s *Server) idleCloseReviewGateHelperSessions(ctx context.Context, gate store.TaskReviewGateRecord) {
-	if s == nil || s.store == nil {
+func (s *Server) idleCloseTaskAgentSessions(ctx context.Context, taskIDs ...string) {
+	if s == nil || s.store == nil || len(taskIDs) == 0 {
 		return
 	}
-	workerID := strings.TrimSpace(gate.WorkerTaskID)
-	ids := make([]string, 0, 2)
-	if revID := strings.TrimSpace(gate.ReviewerTaskID); revID != "" && revID != workerID {
-		ids = append(ids, revID)
-	}
-	if arbID := strings.TrimSpace(gate.ArbiterTaskID); arbID != "" && arbID != workerID {
-		ids = append(ids, arbID)
-	}
-	if len(ids) == 0 {
-		return
-	}
-	sessions, err := s.store.IdleCloseTaskAgentSessions(ctx, ids...)
+	sessions, err := s.store.IdleCloseTaskAgentSessions(ctx, taskIDs...)
 	if err != nil {
-		log.Printf("hub dag: IdleCloseTaskAgentSessions(%v) failed: %v", ids, err)
+		log.Printf("hub dag: IdleCloseTaskAgentSessions(%v) failed: %v", taskIDs, err)
 		return
 	}
 	if s.runners == nil {
@@ -187,6 +173,21 @@ func (s *Server) idleCloseReviewGateHelperSessions(ctx context.Context, gate sto
 			ProviderSessionID: rec.ProviderSessionID,
 		})
 	}
+}
+
+// idleCloseReviewGateHelperSessions immediately idle-closes warm ACP sessions belonging to
+// terminal ReviewGate helper tasks (Reviewer and Arbiter) while leaving the Worker's session
+// untouched and preserving provider_session_id so manual human follow-ups can still LoadSession.
+func (s *Server) idleCloseReviewGateHelperSessions(ctx context.Context, gate store.TaskReviewGateRecord) {
+	workerID := strings.TrimSpace(gate.WorkerTaskID)
+	ids := make([]string, 0, 2)
+	if revID := strings.TrimSpace(gate.ReviewerTaskID); revID != "" && revID != workerID {
+		ids = append(ids, revID)
+	}
+	if arbID := strings.TrimSpace(gate.ArbiterTaskID); arbID != "" && arbID != workerID {
+		ids = append(ids, arbID)
+	}
+	s.idleCloseTaskAgentSessions(ctx, ids...)
 }
 
 func (s *Server) idleCloseSettledReviewGateHelpersForTask(ctx context.Context, taskID string) {

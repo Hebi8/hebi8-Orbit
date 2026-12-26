@@ -332,7 +332,7 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 			att.CancelReasonKind = "human"
 			att.SteerInputID = ""
 			res.Attempt = att
-			affected, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
+			affected, _, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, &res.Events)
 			if err != nil {
 				return err
 			}
@@ -361,11 +361,11 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 }
 
 func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) error {
-	_, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, events)
+	_, _, err := cancelAttemptWithAffectedTx(ctx, tx, att, actorID, reason, now, events)
 	return err
 }
 
-func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, error) {
+func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, []string, error) {
 	settledValue := 0
 	if att.TriggerKind.IsInternalRollover() || att.CancelReasonKind == "steer" {
 		settledValue = 1
@@ -375,7 +375,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		SET state = 'cancelled', error_code = 'CANCELLED', error_detail = ?, finished_at = ?, wave2_settled = ?
 		WHERE attempt_id = ?
 	`, reason, now, settledValue, att.AttemptID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if att.PromptDispatched && att.WBSessionID != "" {
 		if _, err := tx.ExecContext(ctx, `
@@ -384,7 +384,7 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 			    last_synced_decision_seq = MAX(last_synced_decision_seq, ?)
 			WHERE wb_session_id = ?
 		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if att.TriggerKind.IsInternalRollover() {
@@ -393,21 +393,21 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 				UPDATE tasks SET active_attempt_id = NULL
 				WHERE task_id = ? AND active_attempt_id = ?
 			`, att.TaskID, att.AttemptID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
 				WHERE task_id = ? AND active_attempt_id = ?
 			`, att.TaskID, att.AttemptID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptCancelled, "CANCELLED", reason, now); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now, nil); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		ev1, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + att.TaskID,
@@ -425,10 +425,10 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 			CreatedAt: now,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		*events = append(*events, ev1)
-		return []string{att.TaskID}, nil
+		return []string{att.TaskID}, nil, nil
 	}
 
 	isSteer := att.CancelReasonKind == "steer"
@@ -445,16 +445,16 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		    version = version + 1, updated_at = ?
 		WHERE task_id = ? AND active_attempt_id = ?
 	`, drainFlag, steerVal, now, att.TaskID, att.AttemptID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Release any queued annotations tied to this attempt back to 'open' and report affected deliveries (S6)
 	revertedDeliveryIDs, _ := lookupQueuedAnnotationDeliveryIDsTx(ctx, tx, att.AttemptID)
 	if err := releaseQueuedAnnotationsTx(ctx, tx, att.AttemptID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Expire any pending approvals on this attempt & resolve their inbox cards
 	if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now, events); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_, _ = tx.ExecContext(ctx, `
 		UPDATE inbox_items SET state = 'resolved', resolved_at = ?, updated_at = ?
@@ -485,28 +485,28 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		CreatedAt:  now,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	*events = append(*events, ev1)
 
 	if isSteer {
-		return []string{att.TaskID}, nil
+		return []string{att.TaskID}, nil, nil
 	}
 
 	if err := skipChildParentNotificationsForTasksTx(ctx, tx, []string{att.TaskID}, att.AttemptID, "superseded by cancellation", now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := enqueueChildParentNotificationTx(ctx, tx, att.TaskID, att.AttemptID, protocol.AttemptCancelled, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{att.TaskID}, false, reason, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	seeds := append([]string{att.TaskID}, escalatedWorkers...)
 	cascadedIDs, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, reason, now, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ev2, err := insertEventTx(ctx, tx, eventInsert{
@@ -524,20 +524,20 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		CreatedAt: now,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	*events = append(*events, ev2)
 	*events = append(*events, cascadeEvs...)
 	if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev2.Seq, buildAttemptFinishedParticipatedSummaryTx(ctx, tx, att, protocol.AttemptCancelled, reason, "")); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return dedupeStrings(append(seeds, cascadedIDs...)), nil
+	return dedupeStrings(append(seeds, cascadedIDs...)), escalatedWorkers, nil
 }
 
 // expireAttemptInTx transitions an active attempt whose lease has expired inside an existing write tx.
 // Used by ScanExpiredAttempts, IngestOutboxBatch (B4), and ReconcileRunnerHello (B4).
-func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowMs int64, actorID string, events *[]protocol.EventRecord) error {
-	return expireAttemptWithDispositionInTx(ctx, tx, att, nowMs, actorID, "", "", "", events)
+func expireAttemptInTx(ctx context.Context, tx *sql.Tx, att *AttemptRecord, nowMs int64, actorID string, events *[]protocol.EventRecord, escalatedOut *[]string) error {
+	return expireAttemptWithDispositionInTx(ctx, tx, att, nowMs, actorID, "", "", "", events, escalatedOut)
 }
 
 func expireAttemptWithDispositionInTx(
@@ -549,6 +549,7 @@ func expireAttemptWithDispositionInTx(
 	runnerDisp protocol.AttemptExecutionDisposition,
 	runnerErrCode, runnerErrDetail string,
 	events *[]protocol.EventRecord,
+	escalatedOut *[]string,
 ) error {
 	if actorID == "" {
 		actorID = "lease-scanner"
@@ -563,8 +564,12 @@ func expireAttemptWithDispositionInTx(
 			strings.TrimSpace(att.RunnerInstanceID) == "" &&
 			att.DispatchedAt == 0 &&
 			att.LastAckedOutbox == 0
-		if err := cancelAttemptTx(ctx, tx, *att, actorID, "已请求取消且租约超时，归档为已取消", nowMs, events); err != nil {
+		_, escalated, err := cancelAttemptWithAffectedTx(ctx, tx, *att, actorID, "已请求取消且租约超时，归档为已取消", nowMs, events)
+		if err != nil {
 			return err
+		}
+		if escalatedOut != nil && len(escalated) > 0 {
+			*escalatedOut = dedupeStrings(append(*escalatedOut, escalated...))
 		}
 		if !unstarted && strings.TrimSpace(att.WBSessionID) != "" {
 			if _, err := tx.ExecContext(ctx, `
@@ -839,7 +844,7 @@ func (s *Store) ScanExpiredAttempts(ctx context.Context, nowMs int64) ([]string,
 			if err != nil {
 				return err
 			}
-			if err := expireAttemptInTx(ctx, tx, &att, nowMs, "lease-scanner", &events); err != nil {
+			if err := expireAttemptInTx(ctx, tx, &att, nowMs, "lease-scanner", &events, nil); err != nil {
 				return err
 			}
 			expiredIDs = append(expiredIDs, att.AttemptID)

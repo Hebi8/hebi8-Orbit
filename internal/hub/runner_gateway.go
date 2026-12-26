@@ -751,6 +751,9 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	if len(reconciledTaskIDs) > 0 {
 		s.syncBusTaskTreeFromStore(r.Context(), reconciledTaskIDs)
 	}
+	for _, wid := range recRes.EscalatedReviewGateWorkers {
+		s.idleCloseSettledReviewGateHelpersForTask(r.Context(), wid)
+	}
 
 	// 3. Send hub.welcome as the very first frame BEFORE starting dispatch of pending leased attempts.
 	// B6: Mark non-expired redelivered approvals as delivery_attempted right before writing hub.welcome.
@@ -1161,6 +1164,15 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 					defer cancelReg()
 					_, _ = s.ryugi.RegisterDelivery(regCtx, dlvID)
 				})
+			}
+		}
+
+		if len(ingestRes.EscalatedReviewGateWorkers) > 0 {
+			for _, wid := range ingestRes.EscalatedReviewGateWorkers {
+				s.idleCloseSettledReviewGateHelpersForTask(ctx, wid)
+			}
+			if ingestRes.TaskID != "" && !slices.Contains(ingestRes.EscalatedReviewGateWorkers, ingestRes.TaskID) {
+				s.idleCloseTaskAgentSessions(ctx, ingestRes.TaskID)
 			}
 		}
 

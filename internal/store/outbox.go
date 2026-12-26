@@ -26,24 +26,25 @@ type PublishedDeliveryNotice struct {
 
 // IngestOutboxResult reports the strictly contiguous watermark and side-effects for Hub dispatch.
 type IngestOutboxResult struct {
-	AckedOutboxSeq         int64
-	AcceptedMode           protocol.OutboxAcceptedMode
-	TaskID                 string
-	EnteredRunning         bool
-	ExpiredDuringIngest    bool
-	FinalizedExpired       bool
-	AttemptSucceeded       bool
-	TerminalAttemptID      string
-	TerminalState          protocol.AttemptState
-	TerminalAttemptTrigger protocol.TriggerKind
-	AutoConsumeQueue       bool
-	SteerInputID           string
-	CancelRequested        bool
-	Hebi8InboxAckedBusSeq  int64
-	InjectedHumanInputIDs  []string
-	InjectedBusReceipts    []InjectedBusReceipt
-	PublishedDeliveries    []PublishedDeliveryNotice
-	Events                 []protocol.EventRecord
+	AckedOutboxSeq             int64
+	AcceptedMode               protocol.OutboxAcceptedMode
+	TaskID                     string
+	EnteredRunning             bool
+	ExpiredDuringIngest        bool
+	FinalizedExpired           bool
+	AttemptSucceeded           bool
+	TerminalAttemptID          string
+	TerminalState              protocol.AttemptState
+	TerminalAttemptTrigger     protocol.TriggerKind
+	AutoConsumeQueue           bool
+	SteerInputID               string
+	CancelRequested            bool
+	Hebi8InboxAckedBusSeq      int64
+	InjectedHumanInputIDs      []string
+	InjectedBusReceipts        []InjectedBusReceipt
+	PublishedDeliveries        []PublishedDeliveryNotice
+	EscalatedReviewGateWorkers []string
+	Events                     []protocol.EventRecord
 }
 
 // IngestOutboxBatch processes an ordered attempt.outbox_batch inside a single BEGIN IMMEDIATE transaction.
@@ -88,7 +89,7 @@ func (s *Store) IngestOutboxBatch(
 		// B4 + Wave 3C: Enforce lease expiration inside the SAME BEGIN IMMEDIATE transaction even if scanner hasn't run yet,
 		// and record terminal metadata so Hub immediately syncs mailbox presence, child progress, and hidden rollover settlement.
 		if protocol.IsActiveAttemptState(att.State) && att.LeaseExpiresAt < now {
-			if err := expireAttemptInTx(ctx, tx, &att, now, "outbox-lease-check", &res.Events); err != nil {
+			if err := expireAttemptInTx(ctx, tx, &att, now, "outbox-lease-check", &res.Events, &res.EscalatedReviewGateWorkers); err != nil {
 				return err
 			}
 			res.ExpiredDuringIngest = true
@@ -1113,7 +1114,7 @@ func applyStateFrameTx(
 		if baseSHA != "" {
 			att.BaseSHA = baseSHA
 		}
-		if err := expireAttemptWithDispositionInTx(ctx, tx, att, ts, "runner:"+att.MachineID, execDisp, errCode, errDetail, &res.Events); err != nil {
+		if err := expireAttemptWithDispositionInTx(ctx, tx, att, ts, "runner:"+att.MachineID, execDisp, errCode, errDetail, &res.Events, &res.EscalatedReviewGateWorkers); err != nil {
 			return err
 		}
 		res.TerminalAttemptID = att.AttemptID
@@ -1408,6 +1409,9 @@ func applyStateFrameTx(
 				escalatedWorkers, err := closeReviewGatesOnTasksRemovedTx(ctx, tx, []string{att.TaskID}, false, cancelReason, ts)
 				if err != nil {
 					return err
+				}
+				if len(escalatedWorkers) > 0 {
+					res.EscalatedReviewGateWorkers = dedupeStrings(append(res.EscalatedReviewGateWorkers, escalatedWorkers...))
 				}
 				seeds := append([]string{att.TaskID}, escalatedWorkers...)
 				_, cascadeEvs, err := cancelDownstreamPipelineTasksTx(ctx, tx, seeds, att.TaskID, cancelReason, ts, true)
