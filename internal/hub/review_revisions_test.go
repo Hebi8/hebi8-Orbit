@@ -602,3 +602,84 @@ func TestWithdrawRevisionEscalatesReviewAndCancelsDownstream(t *testing.T) {
 	finishAttemptWithReply(t, env, dfParentWake, "prov_r2_p1", "handled", protocol.AttemptSucceeded)
 	finishRunningAttemptWithReply(t, env, dfWHuman, 2, "human turn done", protocol.AttemptSucceeded)
 }
+
+func TestStaleReviewerAttemptReplayDoesNotConsumeSubsequentReviewRound(t *testing.T) {
+	t.Parallel()
+	env := setupLightMultiProjectHub(t)
+	col := newDispatchCollector(env)
+	ctx := context.Background()
+
+	parentID := createIdleGroupParent(t, env, col, "Stale Reviewer Replay Parent", "Guard round 2 in_review against round 1 unsettled replay", "prov_srr_p1")
+	workerID, dfW1 := spawnGroupChild(t, env, col, parentID, protocol.CreateChildTaskRequest{
+		Title:        "Stale Reviewer Replay Worker",
+		Role:         "worker",
+		Adapter:      protocol.AdapterAgy,
+		Goal:         "Implement feature",
+		SettlePolicy: "immediate",
+		ReviewGate: &protocol.ReviewGateSpec{
+			Adapter:   protocol.AdapterCodex,
+			Rubric:    "Verify invariants",
+			MaxRounds: 2,
+		},
+	})
+
+	finishAttemptWithReply(t, env, dfW1, "prov_srr_w1", "round 1 impl", protocol.AttemptSucceeded)
+	dfRev1 := col.waitFor(t, 5*time.Second, func(df protocol.AttemptDispatchFrame) bool {
+		return df.TaskID != parentID && df.TaskID != workerID
+	}, "reviewer round 1")
+	finishAttemptWithReply(t, env, dfRev1, "prov_srr_rev1", "<review_verdict status=\"changes_requested\">Fix edge case A</review_verdict>", protocol.AttemptSucceeded)
+
+	dfW2 := col.waitTask(t, workerID, 5*time.Second)
+
+	// Simulate the race where StartMaintenance runs recoverUnsettledAttempts for Round 1's dfRev1
+	// (wave2_settled still 0) right after Worker Round 2 entered in_review (both before and after
+	// Round 2 Reviewer wakeup clears pending_step).
+	// Phase A: Gate is in_review round=2 with pending_step='spawn_or_wake_reviewer' before dfRev2 is woken.
+	now := time.Now().UnixMilli()
+	mustExecSQL(t, env.st, `UPDATE attempts SET state = 'succeeded', finished_at = ?, wave2_settled = 1 WHERE attempt_id = ?`, now, dfW2.AttemptID)
+	mustExecSQL(t, env.st, `UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, updated_at = ? WHERE task_id = ?`, now, workerID)
+	mustExecSQL(t, env.st, `
+		UPDATE task_review_gates
+		SET state = 'in_review', current_round = 2, pending_step = 'spawn_or_wake_reviewer',
+		    revise_input_id = '', revise_attempt_id = '', updated_at = ?
+		WHERE worker_task_id = ?
+	`, now, workerID)
+	mustExecSQL(t, env.st, `UPDATE attempts SET wave2_settled = 0 WHERE attempt_id = ?`, dfRev1.AttemptID)
+
+	// Store-level guards MUST reject stale Round 1 Reviewer attempt ID in Phase A.
+	if _, tr, err := env.st.BeginReviewGateArbitration(ctx, workerID, "in_review", dfRev1.AttemptID, "", "stale r1"); err != nil || tr {
+		t.Fatalf("expected BeginReviewGateArbitration to reject stale r1 reviewer attempt in Phase A, tr=%v err=%v", tr, err)
+	}
+	if _, tr, _, _, err := env.st.MarkReviewGateApprovedForReviewerAttemptWithEvent(ctx, workerID, dfRev1.AttemptID, "stale r1"); err != nil || tr {
+		t.Fatalf("expected MarkReviewGateApprovedForReviewerAttemptWithEvent to reject stale r1 in Phase A, tr=%v err=%v", tr, err)
+	}
+	if _, tr, err := env.st.MarkReviewGateEscalatedForReviewerAttempt(ctx, workerID, dfRev1.AttemptID, "stale r1"); err != nil || tr {
+		t.Fatalf("expected MarkReviewGateEscalatedForReviewerAttempt to reject stale r1 in Phase A, tr=%v err=%v", tr, err)
+	}
+
+	// RecoverPendingOrchestration runs recoverUnsettledAttempts(dfRev1) BEFORE recoverPendingReviewGates:
+	// dfRev1 MUST NOT prematurely trigger arbitration; instead Round 2 Reviewer (dfRev2) MUST dispatch!
+	env.srv.RecoverPendingOrchestration(ctx)
+
+	dfRev2 := col.waitTask(t, dfRev1.TaskID, 5*time.Second)
+	gRound2, ok, err := env.st.GetReviewGateByWorker(ctx, workerID)
+	if err != nil || !ok || gRound2.State != "in_review" || gRound2.CurrentRound != 2 || gRound2.ArbiterTaskID != "" {
+		t.Fatalf("expected gate still in_review round 2 without premature arbiter, got %+v ok=%v err=%v", gRound2, ok, err)
+	}
+
+	// Phase B: Even while dfRev2 is active (pending_step == ''), replaying dfRev1 MUST STILL be rejected.
+	mustExecSQL(t, env.st, `UPDATE attempts SET wave2_settled = 0 WHERE attempt_id = ?`, dfRev1.AttemptID)
+	env.srv.RecoverPendingOrchestration(ctx)
+
+	gStillR2, ok, err := env.st.GetReviewGateByWorker(ctx, workerID)
+	if err != nil || !ok || gStillR2.State != "in_review" || gStillR2.CurrentRound != 2 || gStillR2.ArbiterTaskID != "" {
+		t.Fatalf("expected Phase B stale replay of dfRev1 not to consume round 2, got %+v ok=%v err=%v", gStillR2, ok, err)
+	}
+
+	// Now legitimate Round 2 Reviewer finishes with approved -> gate transitions cleanly to approved!
+	finishAttemptWithReply(t, env, dfRev2, "prov_srr_rev1", "<review_verdict status=\"approved\">LGTM round 2</review_verdict>", protocol.AttemptSucceeded)
+	waitForCondition(t, 5*time.Second, "gate approved by legitimate round 2 reviewer", func() bool {
+		g, found, _ := env.st.GetReviewGateByWorker(ctx, workerID)
+		return found && g.State == "approved" && g.CurrentRound == 2
+	})
+}

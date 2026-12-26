@@ -331,16 +331,15 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 
 		if ev.State != protocol.AttemptSucceeded {
 			reason := fmt.Sprintf("reviewer %s attempt %s ended with %s", gate.ReviewerTaskID, ev.AttemptID, ev.State)
-			updatedGate, transitioned, mErr := s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, reason)
+			updatedGate, transitioned, mErr := s.store.MarkReviewGateEscalatedForReviewerAttempt(ctx, gate.WorkerTaskID, ev.AttemptID, reason)
 			if mErr != nil {
-				log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
+				log.Printf("hub dag: MarkReviewGateEscalatedForReviewerAttempt(%s, %s) failed: %v", gate.WorkerTaskID, ev.AttemptID, mErr)
 				return false
 			}
-			if transitioned {
-				s.idleCloseReviewGateHelperSessions(ctx, updatedGate)
-			} else {
-				s.idleCloseReviewGateHelperSessions(ctx, gate)
+			if !transitioned {
+				return true
 			}
+			s.idleCloseReviewGateHelperSessions(ctx, updatedGate)
 			s.cancelDownstreamPipeline(ctx, gate.WorkerTaskID, reason)
 			s.triggerChildNotificationDrainAsync()
 			return true
@@ -359,7 +358,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		}
 
 		if verdict == "approved" {
-			updatedGate, transitioned, triggeredGates, busEv, mErr := s.store.MarkReviewGateApprovedWithEvent(ctx, gate.WorkerTaskID, detail)
+			updatedGate, transitioned, triggeredGates, busEv, mErr := s.store.MarkReviewGateApprovedForReviewerAttemptWithEvent(ctx, gate.WorkerTaskID, ev.AttemptID, detail)
 			if mErr != nil {
 				log.Printf("hub dag: MarkReviewGateApproved(%s) failed: %v", gate.WorkerTaskID, mErr)
 				return false
@@ -391,7 +390,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 
 		// Verdict is changes_requested: loop back to Worker if below max_rounds, else arbitrate (1-shot) or escalate.
 		if gate.CurrentRound < gate.MaxRounds {
-			updatedGate, transitioned, mErr := s.store.MarkReviewGateRevising(ctx, gate.WorkerTaskID, detail)
+			updatedGate, transitioned, mErr := s.store.MarkReviewGateRevisingForReviewerAttempt(ctx, gate.WorkerTaskID, ev.AttemptID, detail)
 			if mErr != nil {
 				log.Printf("hub dag: MarkReviewGateRevising(%s) failed: %v", gate.WorkerTaskID, mErr)
 				return false
@@ -404,7 +403,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		}
 
 		if !gate.ArbiterConfig.Disabled && strings.TrimSpace(gate.ArbiterTaskID) == "" {
-			updatedGate, transitioned, aErr := s.store.BeginReviewGateArbitration(ctx, gate.WorkerTaskID, "in_review", "", "", detail)
+			updatedGate, transitioned, aErr := s.store.BeginReviewGateArbitration(ctx, gate.WorkerTaskID, "in_review", ev.AttemptID, "", detail)
 			if aErr != nil {
 				log.Printf("hub dag: BeginReviewGateArbitration(%s) failed: %v", gate.WorkerTaskID, aErr)
 				return false
@@ -417,7 +416,7 @@ func (s *Server) handleReviewGateOnAttemptFinished(ctx context.Context, ev termi
 		}
 
 		// Circuit breaker: reached max_rounds with changes_requested -> escalate to Parent.
-		updatedGate, transitioned, mErr := s.store.MarkReviewGateEscalated(ctx, gate.WorkerTaskID, detail)
+		updatedGate, transitioned, mErr := s.store.MarkReviewGateEscalatedForReviewerAttempt(ctx, gate.WorkerTaskID, ev.AttemptID, detail)
 		if mErr != nil {
 			log.Printf("hub dag: MarkReviewGateEscalated(%s) failed: %v", gate.WorkerTaskID, mErr)
 			return false
