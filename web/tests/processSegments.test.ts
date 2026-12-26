@@ -229,3 +229,44 @@ test('cleanWakeupPrompt strips real Hub Subscribed feed alerts header and Direct
   assert.equal(dm.summary, 'Review migration script');
   assert.equal(dm.bodyMd.includes('msg_id='), false);
 });
+
+test('bus_say editOf updates an existing bubble in place, deduplicates replays, and anchors orphan edits on editOf', () => {
+  const rev2 = ev(4, 'acp.message_batch', {
+    source: 'bus_say',
+    editOf: 'e1',
+    text: 'Revised answer with details\n\n',
+    replyTo: 'inp_9',
+    phase: 'final_answer',
+  });
+  const segs = buildSegments([
+    ev(1, 'acp.message_batch', { source: 'bus_say', text: 'Checking now...' }),
+    ev(2, 'acp.tool_call', { toolCallId: 'tc_1', name: 'read', title: 'status.json', status: 'completed' }),
+    rev2,
+    { ...rev2, seq: 5 }, // exact eventId replay must be deduplicated
+    ev(6, 'acp.message_batch', { source: 'bus_say', editOf: 'e1', text: 'Final polished answer' }),
+  ]);
+
+  assert.deepEqual(segs.map((s) => s.kind), ['busReply', 'work']);
+  const first = segs[0];
+  if (first.kind !== 'busReply') throw Error('expected busReply');
+  assert.equal(first.eventId, 'e1');
+  assert.equal(first.key, 'br-e1');
+  assert.equal(first.createdAt, 1000);
+  assert.equal(first.editedAt, 6000);
+  assert.equal(first.text, 'Final polished answer');
+  assert.equal(first.replyTo, 'inp_9');
+  assert.equal(first.phase, 'final_answer');
+  assert.equal(selectTurnReply(segs, false, 'e1'), first);
+
+  // Orphan editOf (original event absent) anchors on editOf and chained edits update it in place.
+  const orphanSegs = buildSegments([
+    ev(10, 'acp.message_batch', { source: 'bus_say', editOf: 'evt_orig_missing', text: 'First orphan edit' }),
+    ev(11, 'acp.message_batch', { source: 'bus_say', editOf: 'evt_orig_missing', text: 'Second chained edit' }),
+  ]);
+  assert.equal(orphanSegs.length, 1);
+  if (orphanSegs[0].kind !== 'busReply') throw Error('expected busReply');
+  assert.equal(orphanSegs[0].eventId, 'evt_orig_missing');
+  assert.equal(orphanSegs[0].text, 'Second chained edit');
+  assert.equal(orphanSegs[0].createdAt, 10000);
+  assert.equal(orphanSegs[0].editedAt, 11000);
+});

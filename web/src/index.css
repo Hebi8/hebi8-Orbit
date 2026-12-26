@@ -2323,20 +2323,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 .h8-suggest-pill:hover:not(:disabled) {
   border-color: var(--accent);
 }
-.h8-suggest-fold-btn {
-  height: 24px;
-  padding: 0 9px;
-  margin-right: 4px;
-  font-size: 11.5px;
-  color: var(--fg2);
-  background: color-mix(in srgb, var(--fg) 4%, transparent);
-  border: 1px solid var(--line);
-}
-.h8-suggest-fold-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--fg) 7%, transparent);
-  border-color: var(--line2);
-  color: var(--fg);
-}
 .h8-hdr-btn {
   display: inline-flex; align-items: center; gap: 5px; height: 27px; padding: 0 9px;
   border-radius: 7px; border: 1px solid var(--line); background: transparent;
@@ -2989,6 +2975,165 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   padding-left: 2px;
 }
 .say-msg:hover .say-msg-time { opacity: 1; }
+.say-msg-foot {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.say-msg-edited {
+  color: var(--faint);
+}
+.say-msg.is-typing .say-typing-body {
+  padding: 10px 14px;
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+}
+.say-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 12px;
+}
+.say-typing-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--muted);
+  opacity: 0.35;
+  animation: say-typing-pulse 1.2s ease-in-out infinite;
+}
+.say-typing-dots > span:nth-child(2) { animation-delay: 0.18s; }
+.say-typing-dots > span:nth-child(3) { animation-delay: 0.36s; }
+@keyframes say-typing-pulse {
+  0%, 80%, 100% { opacity: 0.28; transform: translateY(0); }
+  40% { opacity: 0.85; transform: translateY(-1.5px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .say-typing-dots > span { animation: none; opacity: 0.6; }
+}
+.pa-run-meta {
+  display: flex;
+  align-items: center;
+  margin: -4px 0 8px;
+  padding-left: 2px;
+}
+.pa-run-btn {
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--motion-fast), color var(--motion-fast), background var(--motion-fast);
+}
+.turn:hover .pa-run-btn,
+.turn:focus-within .pa-run-btn,
+.pa-run-btn:focus-visible,
+.pa-run-btn.is-active {
+  opacity: 1;
+}
+.pa-run-btn:hover {
+  color: var(--fg2);
+  background: var(--hover);
+}
+.pa-run-btn.is-active {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+@media (hover: none), (max-width: 767px) {
+  .pa-run-btn {
+    opacity: 0.78;
+  }
+}
+.h8-run-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.h8-run-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.h8-run-sec-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.h8-run-children {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.h8-run-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--raised) 45%, transparent);
+  min-width: 0;
+}
+.h8-run-child-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.h8-run-child-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.h8-run-child-ttl {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+  min-width: 0;
+}
+.h8-run-child-meta {
+  font-size: 11px;
+  color: var(--faint);
+}
+.h8-run-receipt {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--raised) 36%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.h8-run-receipt-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.h8-run-receipt-body {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg2);
+}
 
 .proc-thought-full { color: var(--muted); padding: 3px 8px 8px 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .proc-read-files { padding: 2px 8px 6px 50px; color: var(--faint); overflow-wrap: anywhere; }

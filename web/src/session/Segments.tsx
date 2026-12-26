@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ChevronRight, CornerUpLeft } from 'lucide-react';
 import { Md } from '../components/Md';
 import { hhmm, type TurnTokenMeta } from '../lib/format';
-import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep } from '../lib/segments';
+import { groupReadSteps, selectTurnReply, projectTurnMessages, type Segment, type TargetReactionSummary, type ToolStep, type WorkItem } from '../lib/segments';
 import { latestThoughtParagraph, thoughtExcerpt } from '../lib/thoughtPreview';
 
 function elapsed(ms: number): string {
@@ -19,6 +19,118 @@ function toolCounts(steps: ToolStep[]): string {
   }).filter(Boolean).join(' · ');
 }
 
+export function ProcessStepsList({
+  items,
+  tokenMeta,
+  resetKey,
+  open = true,
+  className,
+}: {
+  items: readonly WorkItem[];
+  tokenMeta?: TurnTokenMeta | null;
+  resetKey?: string;
+  open?: boolean;
+  className?: string;
+}) {
+  const [openThoughts, setOpenThoughts] = useState<string[]>([]);
+  const [openReads, setOpenReads] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (resetKey === undefined) return;
+    setOpenThoughts([]);
+    setOpenReads([]);
+  }, [resetKey]);
+
+  const thoughts = useMemo(() => (open ? items.filter((item) => item.kind === 'thought') : []), [open, items]);
+  const allThoughtsOpen = thoughts.length > 1 && thoughts.every((item) => openThoughts.includes(item.key));
+  const rows = useMemo(() => (open ? groupReadSteps([...items]) : []), [open, items]);
+
+  if (!open) return null;
+
+  const content = (
+    <>
+      {thoughts.length > 1 && (
+        <div className="proc-directory-head">
+          <button type="button" onClick={() => setOpenThoughts(allThoughtsOpen ? [] : thoughts.map((item) => item.key))}>
+            {allThoughtsOpen ? '收起全部思考' : '展开全部思考'}
+          </button>
+        </div>
+      )}
+      <ul className="proc-steps">
+        {rows.map((row) => {
+          if (row.kind === 'read_group') {
+            const expanded = openReads.includes(row.key);
+            return (
+              <li key={row.key} className="proc-read-group">
+                <button
+                  type="button"
+                  className="proc-step proc-step-button"
+                  aria-expanded={expanded}
+                  onClick={() => setOpenReads((old) => (expanded ? old.filter((key) => key !== row.key) : [...old, row.key]))}
+                >
+                  <ChevronRight size={11} className={expanded ? 'proc-row-open' : ''} aria-hidden="true" />
+                  <span className="proc-step-k">读取</span>
+                  <span className="proc-step-tg ell">{row.steps.length} 个文件</span>
+                </button>
+                {expanded && (
+                  <ul className="proc-read-files">
+                    {row.steps.map((step) => (
+                      <li key={step.id} title={step.title}>{step.title}</li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            );
+          }
+          if (row.kind === 'progress') {
+            return (
+              <li key={row.key} className="proc-progress" data-event-id={row.eventIds?.[0]} data-event-ids={row.eventIds?.join(' ')}>
+                <span className="proc-step-k">进展</span>
+                <span>{row.text}</span>
+              </li>
+            );
+          }
+          if (row.kind === 'thought') {
+            const expanded = allThoughtsOpen || openThoughts.includes(row.key);
+            return (
+              <li key={row.key}>
+                <button
+                  type="button"
+                  className="proc-step proc-step-button"
+                  aria-expanded={expanded}
+                  onClick={() => setOpenThoughts((old) => (old.includes(row.key) ? old.filter((key) => key !== row.key) : [...old, row.key]))}
+                >
+                  <span className="proc-step-k">思考</span>
+                  <span className="proc-step-tg ell">{thoughtExcerpt(row.text)}</span>
+                </button>
+                {expanded && <div className="proc-thought-full">{row.text}</div>}
+              </li>
+            );
+          }
+          return (
+            <li key={row.key} className="proc-step" title={row.step.title}>
+              <span className="proc-step-k">{row.step.verb}</span>
+              <span className="proc-step-tg ell">{row.step.title}</span>
+              {row.step.status === 'in_progress' && <span className="spin" aria-label="运行中" />}
+            </li>
+          );
+        })}
+      </ul>
+      {tokenMeta && (
+        <div
+          className={`proc-token-meta mono${tokenMeta.isAnomaly ? ' is-anomaly' : ''}`}
+          data-token-usage=""
+          title={tokenMeta.title}
+        >
+          {tokenMeta.text}
+        </div>
+      )}
+    </>
+  );
+
+  return className ? <div className={className}>{content}</div> : content;
+}
+
 function ProcessGroup({
   segment,
   live,
@@ -29,8 +141,6 @@ function ProcessGroup({
   tokenMeta?: TurnTokenMeta | null;
 }) {
   const [open, setOpen] = useState(false);
-  const [openThoughts, setOpenThoughts] = useState<string[]>([]);
-  const [openReads, setOpenReads] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!live) return;
@@ -39,7 +149,6 @@ function ProcessGroup({
   }, [live]);
 
   const thoughts = segment.items.filter((item) => item.kind === 'thought');
-  const allThoughtsOpen = thoughts.length > 1 && thoughts.every((item) => openThoughts.includes(item.key));
   const steps = segment.items.filter((item): item is Extract<(typeof segment.items)[number], { kind: 'tool' }> => item.kind === 'tool').map((item) => item.step);
   const preview = useMemo(() => {
     for (let i = thoughts.length - 1; i >= 0; i--) {
@@ -51,7 +160,6 @@ function ProcessGroup({
   const activeStep = [...steps].reverse().find((step) => step.status === 'in_progress' || step.status === 'pending');
   const summary = thoughts.length && steps.length ? `思考与 ${steps.length} 步调用`
     : steps.length ? `${steps.length} 步调用` : thoughts.length ? '思考' : '进展';
-  const rows = groupReadSteps(segment.items);
   const duration = elapsed((live ? now : segment.endedAt) - segment.startedAt);
   const showCollapsedAnomaly = Boolean(tokenMeta?.isAnomaly && !open);
   return (
@@ -101,60 +209,7 @@ function ProcessGroup({
         </span>
         {live && !open && preview && <span className="proc-preview">{preview}</span>}
       </button>
-      {open && (
-        <div className="proc-body">
-          {thoughts.length > 1 && (
-            <div className="proc-directory-head">
-              <button type="button" onClick={() => setOpenThoughts(allThoughtsOpen ? [] : thoughts.map((item) => item.key))}>
-                {allThoughtsOpen ? '收起全部思考' : '展开全部思考'}
-              </button>
-            </div>
-          )}
-          <ul className="proc-steps">
-            {rows.map((row) => {
-              if (row.kind === 'read_group') {
-                const expanded = openReads.includes(row.key);
-                return <li key={row.key} className="proc-read-group">
-                  <button type="button" className="proc-step proc-step-button" aria-expanded={expanded} onClick={() => setOpenReads((old) => expanded ? old.filter((key) => key !== row.key) : [...old, row.key])}>
-                    <ChevronRight size={11} className={expanded ? 'proc-row-open' : ''} aria-hidden="true" />
-                    <span className="proc-step-k">读取</span><span className="proc-step-tg ell">{row.steps.length} 个文件</span>
-                  </button>
-                  {expanded && <ul className="proc-read-files">{row.steps.map((step) => <li key={step.id} title={step.title}>{step.title}</li>)}</ul>}
-                </li>;
-              }
-              if (row.kind === 'progress') return (
-                <li key={row.key} className="proc-progress" data-event-id={row.eventIds?.[0]} data-event-ids={row.eventIds?.join(' ')}>
-                  <span className="proc-step-k">进展</span>
-                  <span>{row.text}</span>
-                </li>
-              );
-              if (row.kind === 'thought') {
-                const expanded = allThoughtsOpen || openThoughts.includes(row.key);
-                return <li key={row.key}>
-                  <button type="button" className="proc-step proc-step-button" aria-expanded={expanded} onClick={() => setOpenThoughts((old) => old.includes(row.key) ? old.filter((key) => key !== row.key) : [...old, row.key])}>
-                    <span className="proc-step-k">思考</span><span className="proc-step-tg ell">{thoughtExcerpt(row.text)}</span>
-                  </button>
-                  {expanded && <div className="proc-thought-full">{row.text}</div>}
-                </li>;
-              }
-              return <li key={row.key} className="proc-step" title={row.step.title}>
-                <span className="proc-step-k">{row.step.verb}</span>
-                <span className="proc-step-tg ell">{row.step.title}</span>
-                {row.step.status === 'in_progress' && <span className="spin" aria-label="运行中" />}
-              </li>;
-            })}
-          </ul>
-          {tokenMeta && (
-            <div
-              className={`proc-token-meta mono${tokenMeta.isAnomaly ? ' is-anomaly' : ''}`}
-              data-token-usage=""
-              title={tokenMeta.title}
-            >
-              {tokenMeta.text}
-            </div>
-          )}
-        </div>
-      )}
+      <ProcessStepsList items={segment.items} tokenMeta={tokenMeta} open={open} className="proc-body" />
     </div>
   );
 }
@@ -164,15 +219,21 @@ function MsgSegmentRow({
   answer,
   isPA,
   attemptFinishedAt,
+  runTrigger,
 }: {
   segment: Extract<Segment, { kind: 'msg' }>;
   answer: boolean;
   isPA: boolean;
   attemptFinishedAt?: number | null;
+  runTrigger?: ReactNode;
 }) {
   const targetId = segment.targetId;
   const eventIdsAttr = segment.eventIds && segment.eventIds.length > 1 ? segment.eventIds.join(' ') : undefined;
   if (isPA) {
+    const timeEl =
+      segment.createdAt !== undefined && segment.createdAt > 0 ? (
+        <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
+      ) : null;
     return (
       <div
         className={`it say-msg${answer ? ' turn-answer' : segment.late ? ' is-late' : ' turn-draft'}`}
@@ -188,8 +249,13 @@ function MsgSegmentRow({
         <div className="say-msg-body">
           <Md text={segment.text} />
         </div>
-        {segment.createdAt !== undefined && segment.createdAt > 0 && (
-          <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
+        {runTrigger ? (
+          <div className="say-msg-foot">
+            {timeEl}
+            {runTrigger}
+          </div>
+        ) : (
+          timeEl
         )}
       </div>
     );
@@ -226,13 +292,25 @@ function BusReplyRow({
   answer,
   onJumpToAnchor,
   fallbackSummary,
+  runTrigger,
 }: {
   segment: Extract<Segment, { kind: 'busReply' }>;
   answer: boolean;
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   fallbackSummary?: string;
+  runTrigger?: ReactNode;
 }) {
   const spokenRail = !answer && !segment.late;
+  const editedTime = segment.editedAt !== undefined ? hhmm(segment.editedAt) : '';
+  const timeEl = (
+    <div
+      className="say-msg-time mono"
+      title={segment.editedAt !== undefined ? (editedTime ? `已编辑于 ${editedTime}` : '已编辑') : undefined}
+    >
+      {hhmm(segment.createdAt)}
+      {segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>}
+    </div>
+  );
   return (
     <div
       className={`it say-msg bus-reply-seg${answer ? ' turn-answer' : ''}${spokenRail ? ' is-spoken-rail' : ''}${segment.late ? ' is-late' : ''}`}
@@ -266,7 +344,14 @@ function BusReplyRow({
       <div className="say-msg-body bus-reply-body">
         <Md text={segment.text} />
       </div>
-      <div className="say-msg-time mono">{hhmm(segment.createdAt)}</div>
+      {runTrigger ? (
+        <div className="say-msg-foot">
+          {timeEl}
+          {runTrigger}
+        </div>
+      ) : (
+        timeEl
+      )}
     </div>
   );
 }
@@ -286,6 +371,7 @@ export function Segments({
   onJumpToAnchor,
   jumpFallbackByEventId,
   turnTokenMeta,
+  runInspectorTrigger,
 }: {
   segs: Segment[];
   live?: boolean;
@@ -301,12 +387,21 @@ export function Segments({
   onJumpToAnchor?: (targetRef: string, fromEventId: string) => void;
   jumpFallbackByEventId?: Readonly<Record<string, string>>;
   turnTokenMeta?: TurnTokenMeta | null;
+  runInspectorTrigger?: ReactNode;
 }) {
   const reply = useMemo(() => selectTurnReply(segs, live, replyEventId), [segs, live, replyEventId]);
   const visible = useMemo(
     () => projectTurnMessages(segs, reply, live, { isPA, isNonHumanWakeup, isSubscribedWakeup }),
     [segs, reply, live, isPA, isNonHumanWakeup, isSubscribedWakeup],
   );
+  const lastBubbleKey = useMemo(() => {
+    if (!isPA || !runInspectorTrigger) return '';
+    for (let i = visible.length - 1; i >= 0; i--) {
+      const s = visible[i];
+      if (s.kind === 'busReply' || s.kind === 'msg') return s.key;
+    }
+    return '';
+  }, [isPA, runInspectorTrigger, visible]);
   const { workByKey, lastWorkKey } = useMemo(() => {
     const byKey = new Map<string, Extract<Segment, { kind: 'work' }>>();
     let current: Extract<Segment, { kind: 'work' }> | null = null;
@@ -346,6 +441,7 @@ export function Segments({
       {visible.map((s) => {
         switch (s.kind) {
           case 'work': {
+            if (isPA) return null;
             const group = workByKey.get(s.key);
             if (!group || (group.items.length === 0 && !live)) return null;
             const isLastGroup = s.key === lastWorkKey;
@@ -387,6 +483,7 @@ export function Segments({
                 answer={s === reply}
                 isPA={isPA}
                 attemptFinishedAt={attemptFinishedAt}
+                runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
               />
             );
           case 'busReply':
@@ -397,6 +494,7 @@ export function Segments({
                 segment={s}
                 onJumpToAnchor={onJumpToAnchor}
                 fallbackSummary={jumpFallbackByEventId?.[s.eventId]}
+                runTrigger={s.key === lastBubbleKey ? runInspectorTrigger : undefined}
               />
             );
           case 'compact':

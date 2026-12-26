@@ -3,8 +3,9 @@ import { createElement as h, act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { api } from '../src/lib/api';
 import { PAPage } from '../src/pages/PAPage';
+import { SessionConversation } from '../src/session/SessionConversation';
 import { useWorkbenchStore } from '../src/store/useWorkbenchStore';
-import { makeTask } from './support/sessionFixtures.ts';
+import { makeChild, makeTask } from './support/sessionFixtures.ts';
 import { streamView, streamTimeline, streamAttempt, streamMessage } from './support/attemptStream.mjs';
 
 function hebi8Boot(overrides) {
@@ -106,10 +107,9 @@ test('Hebi8 shows a startup error if it cannot resolve the main task', async () 
   }
 });
 
-test('Hebi8 header triggers 1-click fold suggestion when idle and hides while busy or read-only', async () => {
+test('Hebi8 header omits the fold-suggestion nag button while manual fold stays available in the tree drawer', async () => {
   const { client, host, root } = streamView();
   const foldDeferred = Promise.withResolvers();
-  const taskState = { state: 'succeeded', activeAttemptId: '' };
   const mainData = {
     task: makeTask({ taskId: 'tsk-pa-main', projectId: '_pa', title: 'Hebi8', state: 'succeeded', updatedAt: 2000 }),
     nodes: [],
@@ -125,11 +125,16 @@ test('Hebi8 header triggers 1-click fold suggestion when idle and hides while bu
 
   vi.spyOn(api, 'getHebi8Main').mockImplementation(async () => structuredClone(mainData));
   vi.spyOn(api, 'getHebi8Inbox').mockResolvedValue({ unreadCount: 0, maxEventSeq: 0, items: [] });
+  vi.spyOn(api, 'getHebi8Decisions').mockResolvedValue({
+    tier: 'hebi8', active: [], pending: [], history: [],
+  });
+  vi.spyOn(api, 'getTaskGoals').mockResolvedValue({ goalTrail: [] });
+  vi.spyOn(api, 'getTaskWorkingView').mockResolvedValue({ adapter: 'agy', sections: [], totalChars: 0 });
   vi.spyOn(api, 'getTaskTimeline').mockImplementation(async () => streamTimeline({
     snapshotSeq: 50,
     task: makeTask({
       taskId: 'tsk-pa-main', projectId: '_pa', title: 'Hebi8',
-      state: taskState.state, activeAttemptId: taskState.activeAttemptId, updatedAt: 2000,
+      state: 'succeeded', activeAttemptId: '', updatedAt: 2000,
     }),
     attempts: [],
   }));
@@ -147,11 +152,15 @@ test('Hebi8 header triggers 1-click fold suggestion when idle and hides while bu
 
   try {
     await act(async () => root.render(h(QueryClientProvider, { client }, h(PAPage, { boot }))));
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')).not.toBeNull());
+    await vi.waitFor(() => expect(host.querySelector('button[aria-label="上下文节点树"]')).not.toBeNull());
+    // Header stays clean with no automatic fold suggestion button even when shouldSuggestFold=true.
+    expect(host.querySelector('.h8-suggest-fold-btn')).toBeNull();
 
-    await act(async () => host.querySelector('.h8-suggest-fold-btn').click());
+    // Explicit manual fold remains accessible inside the tree drawer.
+    await act(async () => host.querySelector('button[aria-label="上下文节点树"]').click());
+    await vi.waitFor(() => expect(host.querySelector('.h8-drawer-fold-btn')).not.toBeNull());
+    await act(async () => host.querySelector('.h8-drawer-fold-btn').click());
     expect(foldSpy).toHaveBeenCalledExactlyOnceWith({});
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')?.disabled).toBe(true));
 
     mainData.lineSummary = { ...mainData.lineSummary, totalNodes: 3, segmentCount: 3, pendingTurns: 0, shouldSuggestFold: false };
     mainData.pendingTurnsSinceLastFold = 0;
@@ -162,27 +171,204 @@ test('Hebi8 header triggers 1-click fold suggestion when idle and hides while bu
       pendingTurnsSinceLastFold: 0, pendingCharsSinceLastFold: 0,
     });
     await act(async () => { await foldDeferred.promise; });
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')).toBeNull());
-
-    mainData.lineSummary = { ...mainData.lineSummary, pendingTurns: 14, shouldSuggestFold: true };
-    await act(async () => client.invalidateQueries({ queryKey: ['hebi8-main'] }));
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')).not.toBeNull());
-
-    taskState.state = 'running';
-    taskState.activeAttemptId = 'att-pa-live';
-    await act(async () => client.invalidateQueries({ queryKey: ['task-timeline', 'tsk-pa-main'] }));
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')).toBeNull());
-
-    taskState.state = 'succeeded';
-    taskState.activeAttemptId = '';
-    await act(async () => client.invalidateQueries({ queryKey: ['task-timeline', 'tsk-pa-main'] }));
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')).not.toBeNull());
-
-    await act(async () => useWorkbenchStore.setState({ previewPhase: 'umbra' }));
-    await vi.waitFor(() => expect(host.querySelector('.h8-suggest-fold-btn')).toBeNull());
+    await vi.waitFor(() => expect(host.querySelector('.h8-drawer-fold-btn')?.disabled).toBe(true));
   } finally {
     useWorkbenchStore.setState({ previewPhase: null });
     await act(async () => root.unmount());
     client.clear();
+  }
+});
+
+test('Hebi8 keeps a pure C2C stream with explicit-link jump cards, hidden child_result rails, typing pill, and truthful Run Inspector stop', async () => {
+  const { client, host, root } = streamView();
+  document.body.appendChild(host);
+  const linkedTop = makeTask({ taskId: 'tsk-top-orbit', projectId: 'orbit', title: 'Orbit 主线重构', state: 'in_review', updatedAt: 5000 });
+  const bareIdTop = makeTask({ taskId: 'tsk-bare-ref', projectId: 'orbit', title: '仅裸 ID 提及的会话', state: 'in_review', updatedAt: 4900 });
+  const msgOnlyTop = makeTask({ taskId: 'tsk-msg-only', projectId: 'orbit', title: '普通正文提及的会话', state: 'in_review', updatedAt: 4800 });
+  const hiddenBgChild = makeChild({
+    taskId: 'tsk-pa-bg-1', parentTaskId: 'tsk-pa-main', delegatedByAttemptId: 'pa-att-1',
+    projectId: 'orbit', projectName: 'hebi8-orbit', title: '后台日志巡检分支',
+    state: 'running', preferredAdapter: 'agy', machineId: 'hub-node', currentStep: '读取测试日志', createdAt: 1200, updatedAt: 1500,
+  });
+  const paTask = makeTask({ taskId: 'tsk-pa-main', projectId: '_pa', title: 'Hebi8', state: 'running', activeAttemptId: 'pa-att-5', updatedAt: 6000 });
+
+  const tl = streamTimeline({
+    snapshotSeq: 100,
+    task: paTask,
+    children: [hiddenBgChild],
+    attempts: [
+      streamAttempt({ attemptId: 'pa-att-1', taskId: 'tsk-pa-main', projectId: '_pa', attemptNo: 1, triggerKind: 'followup', initiatorActorKind: 'human', promptText: '帮我查一下主线进展', state: 'succeeded', startedAt: 1000, finishedAt: 2000 }),
+      streamAttempt({
+        attemptId: 'pa-att-2', taskId: 'tsk-pa-main', projectId: '_pa', attemptNo: 2, triggerKind: 'child_result', initiatorActorKind: 'system',
+        promptText: '[Bus Wakeup · direct_message]\n- [子会话回执] 后台日志巡检分支 (tsk-pa-bg-1)',
+        childResult: { childTaskId: 'tsk-pa-bg-1', childAttemptId: 'att-bg-1', msgId: 'msg_bg1', childTitle: '后台日志巡检分支', childProjectId: 'orbit', childState: 'succeeded', summary: 'CI 通过' },
+        state: 'succeeded', startedAt: 2500, finishedAt: 3000,
+      }),
+      streamAttempt({
+        attemptId: 'pa-att-3', taskId: 'tsk-pa-main', projectId: '_pa', attemptNo: 3, triggerKind: 'child_result', initiatorActorKind: 'system',
+        promptText: '[Bus Wakeup · direct_message]\n- [子会话回执] 静默巡检 (tsk-pa-bg-2)',
+        childResult: { childTaskId: 'tsk-pa-bg-2', childAttemptId: 'att-bg-2', msgId: 'msg_bg2', childTitle: '静默巡检', childProjectId: 'orbit', childState: 'succeeded', summary: '无异常' },
+        state: 'succeeded', startedAt: 3500, finishedAt: 3800,
+      }),
+      streamAttempt({ attemptId: 'pa-att-4', taskId: 'tsk-pa-main', projectId: '_pa', attemptNo: 4, triggerKind: 'followup', initiatorActorKind: 'human', promptText: '顺便看下普通回落', state: 'succeeded', startedAt: 4000, finishedAt: 4200 }),
+      streamAttempt({ attemptId: 'pa-att-5', taskId: 'tsk-pa-main', projectId: '_pa', attemptNo: 5, triggerKind: 'followup', initiatorActorKind: 'human', promptText: '再顺便看一下构建状态', state: 'running', startedAt: 4500, finishedAt: undefined }),
+    ],
+    events: [
+      { seq: 40, eventId: 'ev_rc_bg1', streamId: 'task:tsk-pa-main', projectId: '_pa', taskId: 'tsk-pa-main', actorKind: 'system', actorId: 'child:tsk-pa-bg-1', kind: 'task.child_receipt', visibility: 'timeline', createdAt: 2450, payload: { msgId: 'msg_bg1', childAttemptId: 'att-bg-1', body: '详细回传：48 个测试文件全部通过，无回归。' } },
+    ],
+    recentAttemptRaw: {
+      'pa-att-1': [
+        { seq: 11, eventId: 'ev-th-1', streamId: 'pa-att-1', taskId: 'tsk-pa-main', attemptId: 'pa-att-1', projectId: '_pa', actorKind: 'agent', actorId: 'agy', kind: 'acp.thought_batch', visibility: 'raw_acp', payload: { text: '先检查后台分支再同步主线会话链接' }, createdAt: 1100 },
+        { seq: 12, eventId: 'ev-tc-1', streamId: 'pa-att-1', taskId: 'tsk-pa-main', attemptId: 'pa-att-1', projectId: '_pa', actorKind: 'agent', actorId: 'agy', kind: 'acp.tool_call', visibility: 'raw_acp', payload: { toolCallId: 'tc_pa_1', name: 'shell', title: 'git status -sb', status: 'completed' }, createdAt: 1200 },
+        streamMessage({
+          seq: 13, eventId: 'ev-say-1', taskId: 'tsk-pa-main', attemptId: 'pa-att-1', projectId: '_pa', createdAt: 1800,
+          payload: { source: 'bus_say', phase: 'final_answer', text: '主线请看 [Orbit 主线重构](#/t/tsk-top-orbit)；顺便提一句裸 ID tsk-bare-ref 不应自动变卡片。' },
+        }),
+      ],
+      'pa-att-2': [
+        streamMessage({ seq: 21, eventId: 'ev-say-2', taskId: 'tsk-pa-main', attemptId: 'pa-att-2', projectId: '_pa', payload: { source: 'bus_say', phase: 'final_answer', text: '刚收到后台检查结果，48 个单测全绿。' }, createdAt: 2800 }),
+      ],
+      'pa-att-3': [],
+      'pa-att-4': [
+        streamMessage({ seq: 31, eventId: 'ev-msg-4', taskId: 'tsk-pa-main', attemptId: 'pa-att-4', projectId: '_pa', payload: { text: '普通回复提到 [普通正文提及的会话](#/t/tsk-msg-only)' }, createdAt: 4100 }),
+      ],
+      'pa-att-5': [
+        { seq: 41, eventId: 'ev-th-5', streamId: 'pa-att-5', taskId: 'tsk-pa-main', attemptId: 'pa-att-5', projectId: '_pa', actorKind: 'agent', actorId: 'agy', kind: 'acp.thought_batch', visibility: 'raw_acp', payload: { text: '正在拉取最新构建日志' }, createdAt: 4600 },
+      ],
+    },
+    attemptRawComplete: { 'pa-att-1': true, 'pa-att-2': true, 'pa-att-3': true, 'pa-att-4': true, 'pa-att-5': false },
+  });
+
+  vi.spyOn(api, 'getHebi8Main').mockResolvedValue({
+    task: paTask, nodes: [], pins: [],
+    lineSummary: { totalNodes: 0, segmentCount: 0, foldCount: 0, pinnedCount: 0, maxLevel: 0 },
+    pendingTurnsSinceLastFold: 5, pendingCharsSinceLastFold: 400, updatedTopLevelTaskCount: 0,
+  });
+  vi.spyOn(api, 'getHebi8Inbox').mockResolvedValue({ unreadCount: 0, maxEventSeq: 0, items: [] });
+  vi.spyOn(api, 'getTaskTimeline').mockResolvedValue(tl);
+  vi.spyOn(api, 'getAttemptRaw').mockImplementation(async (aid) => ({ events: tl.recentAttemptRaw[aid] ?? [] }));
+  vi.spyOn(api, 'listAllTasks').mockResolvedValue([linkedTop, bareIdTop, msgOnlyTop]);
+  const cancelSpy = vi.spyOn(api, 'cancelTask')
+    .mockResolvedValueOnce({ immediateState: 'running' })
+    .mockResolvedValueOnce({ immediateState: 'cancelled' });
+
+  const boot = hebi8Boot({
+    hebi8MainTaskId: 'tsk-pa-main',
+    projects: [
+      { projectId: '_pa', displayName: 'Hebi8', repoIdentity: '_pa', defaultBranch: 'master', mirrorBarePath: '', defaultCapability: 'primary-dev', defaultAdapter: 'agy', ideScheme: 'cursor', anchors: {}, activeTaskCount: 0, blockedTaskCount: 0, archived: false, updatedAt: 1000 },
+      { projectId: 'orbit', displayName: 'hebi8-orbit', repoIdentity: 'github.com/example/orbit', defaultBranch: 'master', mirrorBarePath: '', defaultCapability: 'primary-dev', defaultAdapter: 'agy', ideScheme: 'cursor', anchors: {}, activeTaskCount: 1, blockedTaskCount: 0, archived: false, updatedAt: 1000 },
+    ],
+    machines: [{
+      machineId: 'hub-node', displayName: 'hub-node', transportMode: 'local_ws',
+      status: 'online', capabilities: ['primary-dev'], adapters: ['agy'],
+      agents: [{ adapter: 'agy', state: 'ready', enabled: true, defaultModel: 'gemini-test' }],
+      resources: {}, updatedAt: 1000,
+    }],
+    activeTasks: [paTask, linkedTop, bareIdTop, msgOnlyTop],
+    snapshotSeq: 100,
+  });
+
+  try {
+    await act(async () => root.render(h(QueryClientProvider, { client }, h(PAPage, { boot }))));
+    await vi.waitFor(() => expect(host.querySelector('#turn-pa-att-1')).not.toBeNull());
+
+    expect(host.querySelectorAll('.proc-summary')).toHaveLength(0);
+    expect(host.querySelectorAll('.it.running')).toHaveLength(0);
+
+    // Turn 1: only explicitly linked #/t/tsk-top-orbit in busReply renders a card; bare ID & hidden child are excluded.
+    const t1 = host.querySelector('#turn-pa-att-1');
+    const crossCards = [...t1.querySelectorAll('.h8-cross-card')];
+    expect(crossCards).toHaveLength(1);
+    expect(crossCards[0].textContent).toContain('Orbit 主线重构');
+    expect(t1.textContent).not.toContain('仅裸 ID 提及的会话');
+    expect(t1.textContent).not.toContain('后台日志巡检分支');
+
+    // Turn 4 (plain msg, not busReply): zero paCrossDirCards even with #/t/...
+    expect(host.querySelector('#turn-pa-att-4')?.querySelectorAll('.h8-cross-card')).toHaveLength(0);
+
+    // Turn 2 (child_result with bus_say): zero .it.u, zero WakeupRail.
+    const t2 = host.querySelector('#turn-pa-att-2');
+    expect(t2.querySelectorAll('.it.u')).toHaveLength(0);
+    expect(t2.querySelectorAll('details.wakeup-rail')).toHaveLength(0);
+
+    // Turn 3 (silent child_result): folded into SilentPatrolGroup.
+    expect(host.querySelector('#turn-pa-att-3')).toBeNull();
+    expect(host.querySelector('.silent-patrol-group')?.getAttribute('data-silent-patrol-count')).toBe('1');
+
+    // Turn 5 (live): left typing pill instead of .running.
+    const typingBubble = host.querySelector('#turn-pa-att-5 .it.say-msg.is-typing');
+    expect(typingBubble?.getAttribute('aria-label')).toBe('正在输入');
+
+    // Run Inspector on Turn 1: shows steps, live bg child, and truthful async vs immediate cancel toast.
+    await act(async () => t1.querySelector('button.pa-run-btn').click());
+    const inspector = host.querySelector('.h8-dock .h8-run-inspector');
+    expect(inspector?.textContent).toContain('git status -sb');
+    expect(inspector?.textContent).toContain('先检查后台分支再同步主线会话链接');
+    expect(inspector?.textContent).toContain('后台日志巡检分支');
+
+    const stopChildBtn = inspector.querySelector('button[aria-label="停止后台任务 后台日志巡检分支"]');
+    await act(async () => stopChildBtn.click());
+    expect(cancelSpy).toHaveBeenNthCalledWith(1, 'tsk-pa-bg-1', 'stopped from run inspector');
+    expect(useWorkbenchStore.getState().toast?.text).toBe('已请求停止');
+
+    await act(async () => stopChildBtn.click());
+    expect(useWorkbenchStore.getState().toast?.text).toBe('已停止后台任务');
+
+    // Run Inspector on Turn 2: exposes hidden child_result receipt body.
+    await act(async () => t2.querySelector('button.pa-run-btn').click());
+    expect(host.querySelector('.h8-run-inspector')?.textContent).toContain('详细回传：48 个测试文件全部通过，无回归。');
+  } finally {
+    useWorkbenchStore.setState({ toast: null, previewPhase: null });
+    await act(async () => root.unmount());
+    client.clear();
+    host.remove();
+  }
+});
+
+test('Hebi8 resolves replyTo anchors directly against existing data-input-id and data-attempt-id bubbles without network pagination', async () => {
+  const { client, host, root } = streamView();
+  document.body.appendChild(host);
+  const tl = streamTimeline({
+    task: makeTask({ taskId: 'tsk-anchor', projectId: '_pa', title: 'Hebi8' }),
+    attempts: [
+      streamAttempt({ attemptId: 'att-anchor-1', taskId: 'tsk-anchor', projectId: '_pa', attemptNo: 1, promptText: '第一条人类消息', state: 'succeeded', startedAt: 1000, finishedAt: 3000 }),
+    ],
+    inTurnInputs: [
+      { inputId: 'inp-mid-1', attemptId: 'att-anchor-1', seq: 2, createdAt: 1500, body: '中途补充一句' },
+    ],
+    recentAttemptRaw: {
+      'att-anchor-1': [
+        streamMessage({ seq: 1, eventId: 'ev-say-att', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'att-anchor-1', text: '回应首条' }, createdAt: 1200 }),
+        streamMessage({ seq: 3, eventId: 'ev-say-inp', taskId: 'tsk-anchor', attemptId: 'att-anchor-1', projectId: '_pa', payload: { source: 'bus_say', replyTo: 'inp-mid-1', phase: 'final_answer', text: '回应插话' }, createdAt: 2000 }),
+      ],
+    },
+    attemptRawComplete: { 'att-anchor-1': true },
+  });
+  client.setQueryData(['attempt-raw', 'att-anchor-1'], tl.recentAttemptRaw['att-anchor-1']);
+
+  const rawSpy = vi.spyOn(api, 'getAttemptRaw');
+  const peekSpy = vi.spyOn(api, 'peekBusMessages');
+  const scrolled = [];
+  const origScroll = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function () { scrolled.push(this); };
+
+  try {
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client }, h(SessionConversation, { taskId: 'tsk-anchor', tl, boot: hebi8Boot({ snapshotSeq: 100 }), displayOnly: true })));
+    });
+    const anchors = [...host.querySelectorAll('.bus-reply-anchor')];
+    expect(anchors).toHaveLength(2);
+    await act(async () => anchors[0].click());
+    await act(async () => anchors[1].click());
+    expect(rawSpy).not.toHaveBeenCalled();
+    expect(peekSpy).not.toHaveBeenCalled();
+    expect(scrolled).toHaveLength(2);
+    expect(scrolled[0].classList.contains('u')).toBe(true);
+    expect(scrolled[1].getAttribute('data-input-id')).toBe('inp-mid-1');
+  } finally {
+    Element.prototype.scrollIntoView = origScroll;
+    await act(async () => root.unmount());
+    client.clear();
+    host.remove();
   }
 });
