@@ -134,7 +134,7 @@
 - **视觉主次反转与暂时撤下内嵌表情栏**：
   - **`Say` 左对齐柔和对话气泡**：彻底去掉 `"实时"` 与 `"答复"` 标签及厚重强调底色框（仅迟到补录保留 `"迟到记录"`），`.say-msg-body` 采用左对齐 `fit-content` 柔和气泡（`14px 14px 14px 4px` 与右侧用户 `.ub` 对称呼应、`color-mix(in srgb, var(--raised) 78%, var(--panel))`、`1px solid var(--line2)`、零发光阴影；桌面主列 `max-width: 68%`、常规 `82%`、移动端 `92%`，内部代码块/表格横向滚动不撑破气泡）+ 左对齐弱化 `HH:MM` 时间戳，仅存在 `replyTo` 时显示轻量 `查看引用` 胶囊，支持同轮与下方全宽 `.turn-response-card` 自然并存。
   - **`Detail` 共享全宽表面（`TurnDetailBlock`）**：`bus_say.detail`（普通会话与 `Hebi8` 均默认全宽展开）与非 PA 无人值守/回退标准回复共用同一全宽低刺激 `TurnDetailBlock`（`.turn-response-card.turn-detail-card`，`1px solid var(--line)` 细边、`color-mix(in srgb, var(--raised) 52%, transparent)` 微底色、`10px` 圆角、`14px 16px` 内边距、零发光阴影、零折叠开关）。
-  - **内嵌 `ReactionBar` 暂撤**：消息流内暂时撤下悬停表情栏，后端 `/reactions` 接口与聚合工具保留待主形态稳定后再议。
+  - **Inline `ReactionBar` retired**: Hover reaction capsules, `POST /api/tasks/{taskId}/reactions`, and the two-phase reaction outbox are retired full-stack (historical `bus.reaction` event rows remain parse-safe in timeline projections).
 - **唤醒彻底退出真人 `.u` 气泡（全站统一）**：`.u` / `.u-injected` 严格只渲染真人原话；一切总线/系统唤醒（`timer`、`direct_message`、`feed_alert`、`wake_gate` 等）统一渲染为低刺激单行可展开 **`WakeupRail`**（`1.5px` 细左轨 `<details>`，按类型显示 `定时唤醒` / `消息唤醒` / `订阅唤醒` / `门闩唤醒` / `事件唤醒` + 清洗掉样板头后的单行摘要与时间）；子会话及非人类创建的委派首轮渲染为委派入站轨。
 - **单块过程折叠与回复选择一致性**：
   - 每回合只保留一个过程入口（遇到回合中途人类 `.u-injected` 插话则分段）。思考、工具、过程文字和收尾短句按时间顺序合并，回合结束自动收起，重开后刷新保持选择。历史正式答复永久可见。

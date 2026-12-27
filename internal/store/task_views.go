@@ -543,9 +543,6 @@ func (s *Store) GetTaskTimelineWithOptions(ctx context.Context, taskID string, o
 		if cu, cuErr := loadTaskLatestContextUsageTx(ctx, tx, taskID); cuErr == nil && cu != nil {
 			resp.ContextUsage = cu
 		}
-		if reacts, rErr := loadTaskLatestReactionEventsTx(ctx, tx, taskID); rErr == nil && len(reacts) > 0 {
-			resp.ReactionEvents = reacts
-		}
 		// Command discovery must survive timeline pagination and raw-event filtering.
 		var commandsRaw string
 		commandAdapter := resp.Task.PreferredAdapter

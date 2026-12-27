@@ -285,7 +285,7 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 		t.Fatalf("fallback editOf should update fallback text in place, got %+v", got)
 	}
 
-	// 2. Store-level RecordBusSayToUserEditAndNotify + ValidateTaskReactionTarget + cross-attempt edit.
+	// 2. Store-level RecordBusSayToUserEditAndNotify + cross-attempt edit.
 	ctx := context.Background()
 	st, err := Open(ctx, filepath.Join(t.TempDir(), "edit.db"))
 	if err != nil {
@@ -343,14 +343,6 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	// Cross-task edit MUST fail with ErrInvalidInput
 	if _, _, _, _, err := st.RecordBusSayToUserEditAndNotify(ctx, res2.Task.TaskID, res2.Attempt.AttemptID, "agent:hub", origEv.EventID, "Hijack", "", "k4", false); err == nil {
 		t.Fatal("expected cross-task edit_of to fail")
-	}
-
-	// ValidateTaskReactionTarget accepts origEv.EventID and rejects revision events
-	if ok, err := st.ValidateTaskReactionTarget(ctx, res1.Task.TaskID, origEv.EventID); !ok || err != nil {
-		t.Fatalf("expected origEv.EventID to remain a valid reaction target, got ok=%v err=%v", ok, err)
-	}
-	if _, err := st.ValidateTaskReactionTarget(ctx, res1.Task.TaskID, rev1.EventID); err == nil {
-		t.Fatal("expected revision event to be rejected as direct reaction target")
 	}
 
 	// selectAttemptReplyTx projects final edited text under origEv.EventID

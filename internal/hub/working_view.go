@@ -1382,14 +1382,11 @@ func trimStringToUnits(s string, maxUnits int, preservePolarity bool) string {
 
 // --- Fast Local Read-Only Git Probe ---
 
-var gitAheadRe = regexp.MustCompile(`ahead (\d+)`)
-var gitBehindRe = regexp.MustCompile(`behind (\d+)`)
-
 func probeLocalGitStatusFast(ctx context.Context, dir string) (branch, headSHA string, dirty bool, ahead, behind int, dirtyFiles []string, ok bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, gitStatusTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(probeCtx, "git", "--no-optional-locks", "status", "--porcelain=v1", "--branch")
+	cmd := exec.CommandContext(probeCtx, "git", "--no-optional-locks", "status", "--porcelain=v2", "--branch")
 	cmd.Dir = dir
 	cmd.WaitDelay = 10 * time.Millisecond
 	var stdout bytes.Buffer
@@ -1397,48 +1394,70 @@ func probeLocalGitStatusFast(ctx context.Context, dir string) (branch, headSHA s
 	if err := cmd.Run(); err != nil {
 		return "", "", false, 0, 0, nil, false
 	}
-	lines := strings.Split(strings.TrimRight(stdout.String(), "\r\n"), "\n")
-	for _, ln := range lines {
-		if strings.HasPrefix(ln, "## ") {
-			head := strings.TrimPrefix(ln, "## ")
-			if m := gitAheadRe.FindStringSubmatch(head); len(m) == 2 {
-				ahead, _ = strconv.Atoi(m[1])
-			}
-			if m := gitBehindRe.FindStringSubmatch(head); len(m) == 2 {
-				behind, _ = strconv.Atoi(m[1])
-			}
-			if idx := strings.Index(head, "..."); idx > 0 {
-				head = head[:idx]
-			} else if idx := strings.Index(head, " ["); idx > 0 {
-				head = head[:idx]
-			}
-			head = strings.TrimSpace(head)
-			if head != "" && !strings.HasPrefix(head, "HEAD (no branch)") && !strings.HasPrefix(head, "No commits yet on ") {
-				branch = head
-			} else if strings.HasPrefix(head, "No commits yet on ") {
-				branch = strings.TrimSpace(strings.TrimPrefix(head, "No commits yet on "))
+	for _, ln := range strings.Split(strings.TrimRight(stdout.String(), "\r\n"), "\n") {
+		if ln == "" || strings.HasPrefix(ln, "! ") {
+			continue
+		}
+		if strings.HasPrefix(ln, "# ") {
+			switch {
+			case strings.HasPrefix(ln, "# branch.oid "):
+				oid := strings.TrimSpace(strings.TrimPrefix(ln, "# branch.oid "))
+				if oid != "" && oid != "(initial)" {
+					if len(oid) > 12 {
+						oid = oid[:12]
+					}
+					headSHA = oid
+				}
+			case strings.HasPrefix(ln, "# branch.head "):
+				if h := strings.TrimSpace(strings.TrimPrefix(ln, "# branch.head ")); h != "" && h != "(detached)" {
+					branch = h
+				}
+			case strings.HasPrefix(ln, "# branch.ab "):
+				if ab := strings.Fields(strings.TrimPrefix(ln, "# branch.ab ")); len(ab) >= 2 {
+					ahead, _ = strconv.Atoi(strings.TrimPrefix(ab[0], "+"))
+					behind, _ = strconv.Atoi(strings.TrimPrefix(ab[1], "-"))
+				}
 			}
 			continue
 		}
-		if len(ln) >= 4 {
+		if strings.HasPrefix(ln, "? ") {
 			dirty = true
 			if len(dirtyFiles) < 6 {
-				code := strings.TrimSpace(ln[:2])
-				path := strings.TrimSpace(ln[3:])
-				if path != "" {
-					dirtyFiles = append(dirtyFiles, code+":"+path)
+				if p := strings.TrimSpace(ln[2:]); p != "" {
+					dirtyFiles = append(dirtyFiles, "??:"+p)
+				}
+			}
+			continue
+		}
+		nFields := 0
+		switch {
+		case strings.HasPrefix(ln, "1 "):
+			nFields = 9
+		case strings.HasPrefix(ln, "2 "):
+			nFields = 10
+		case strings.HasPrefix(ln, "u "):
+			nFields = 11
+		}
+		if nFields > 0 {
+			dirty = true
+			if len(dirtyFiles) < 6 {
+				if parts := strings.SplitN(ln, " ", nFields); len(parts) == nFields {
+					code := strings.ReplaceAll(parts[1], ".", "")
+					if code == "" {
+						code = parts[1]
+					}
+					p := parts[nFields-1]
+					if nFields == 10 {
+						if tab := strings.IndexByte(p, '\t'); tab >= 0 {
+							p = p[:tab]
+						}
+					}
+					if p = strings.TrimSpace(p); p != "" {
+						dirtyFiles = append(dirtyFiles, code+":"+p)
+					}
 				}
 			}
 		}
-	}
-
-	revCmd := exec.CommandContext(probeCtx, "git", "--no-optional-locks", "rev-parse", "--short=12", "HEAD")
-	revCmd.Dir = dir
-	revCmd.WaitDelay = 10 * time.Millisecond
-	var revOut bytes.Buffer
-	revCmd.Stdout = &revOut
-	if revCmd.Run() == nil {
-		headSHA = strings.TrimSpace(revOut.String())
 	}
 	return branch, headSHA, dirty, ahead, behind, dirtyFiles, true
 }

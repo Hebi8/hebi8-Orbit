@@ -123,7 +123,7 @@ Role-specific perspective guidance is appended alongside `Delegated Child Contex
 
 ## 6. HTTP API 与 CLI 契约
 
-不改变内置 10 个子会话/Bus MCP 工具数量；上下文连续性通过以下 Hub REST API 与 `h8o` CLI 暴露：
+Without expanding the 9 built-in child/Bus MCP tools, context continuity is exposed via the following Hub REST APIs and `h8o` CLI commands:
 
 - `GET /api/tasks/{taskId}/context/decisions`：读取任务分层状态、`activeDecisions`、`unverifiedGaps`、`supersededIds` 与追加 `history`。
 - `POST /api/tasks/{taskId}/context/decisions`：记录一条 `context.decision`（Hub 侧权威校验）。
@@ -132,5 +132,4 @@ Role-specific perspective guidance is appended alongside `Delegated Child Contex
 - `GET/POST /api/hebi8/decisions`：查看或记录 Hebi8 主会话的上下文决策。
 - `POST /api/runner/delegate/context-decision`：运行中 Agent 通过 Runner 鉴权提交决策提案（`ExplicitHumanAction = false`，无已校验人类原话引用时强制 `candidate_unverified`）。
 - `GET/POST /api/tasks/{taskId}/context/goals`：顶层会话多目标链（`GoalTrailView`）只读查询与人类显式流转（`start` / `park` / `resume` / `finish` / `pivot`），底层持久化为 `context.goal` 事件按 `seq` 回放；同一事务至多 1 个 `active` 目标（无则省略 `activeGoalId`），无显式目标事件时回退为创建会话时的初始任务目标。`AssembleWorkingView` 仅将当前 `active` 目标注入 Section 1（严格受既有 `300` units 上限与 `<= 5,000` units 总预算约束），折叠换代不会自动把活跃目标标为完成。
-- `POST /api/tasks/{taskId}/reactions`：对话消息与 `busReply` 气泡双向轻量表态（`👍` / `👀` / `❌`），按 `actionId` 幂等去重，向当前会话 `busd` 邮箱投递 `no_wake: true` 结构化反馈并写入 `bus.reaction` 时间线事件（零追问、零自动审批、零决策确认）；Agent 通过 `bus_say(to="user", reply_to=<feedback_msg_id>)` 回复单个表态 emoji 时由 Hub 反向关联回原 `targetId`。
 - CLI 命令：`h8o context [decisions|decide|goals|goal|inputs|view] <taskId> ...`、`h8o hebi8 decisions`。

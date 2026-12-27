@@ -195,9 +195,6 @@ export type ContextDecisionChange = (typeof ContextDecisionChangeValues)[number]
 export const ContextDecisionAuthorityValues = ["confirmed_human", "candidate_unverified"] as const;
 export type ContextDecisionAuthority = (typeof ContextDecisionAuthorityValues)[number];
 
-export const ReactionEmojiValues = ["👍", "👀", "❌"] as const;
-export type ReactionEmoji = (typeof ReactionEmojiValues)[number];
-
 export const GoalStateValues = ["active", "parked", "done", "pivoted"] as const;
 export type GoalState = (typeof GoalStateValues)[number];
 
@@ -1061,7 +1058,6 @@ export interface TaskTimelineResponse {
   runtimeConfig?: Record<string, string>;
   contextUsage?: ContextUsage | null;
   tokenUsage?: TaskTokenUsageSummary | null;
-  reactionEvents?: EventRecord[];
   commands?: AgentSlashCommand[] | null;
   parentSummary?: ParentTaskRef | null;
   children?: ChildTaskView[];
@@ -2529,29 +2525,6 @@ export interface WorkingViewResponse {
   subjectSkippedReason?: string;
   sections: WorkingViewSectionMetric[];
   rendered: string;
-}
-
-export interface TaskReactionRequest {
-  targetId: string;
-  emoji: ReactionEmoji;
-  active: boolean;
-  actionId: string;
-}
-
-export interface BusReactionPayload {
-  targetId: string;
-  emoji: ReactionEmoji;
-  active: boolean;
-  actionId?: string;
-  sender: string;
-  msgId?: string;
-  replyToMsgId?: string;
-}
-
-export interface TaskReactionResponse {
-  event: EventRecord;
-  msgId?: string;
-  deduplicated?: boolean;
 }
 
 export interface GoalActiveInterval {

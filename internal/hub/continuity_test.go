@@ -1274,16 +1274,11 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	}
 	waitAttemptTerminalLocal(t, env.st, df1.AttemptID)
 
-	// Record an IDLE pre-reset decision (attempt_id == '') AND seed a pre-reset rollover StateCard.
+	// Record an IDLE pre-reset decision (attempt_id == '').
 	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
 		RuleID: "rule-idle-pre-reset", Scope: protocol.ContextDecisionScope{Artifact: "api"},
 		Change: protocol.DecisionRestrict, Effect: protocol.ContextDecisionEffect{Summary: "IDLE_PRE_RESET_RULE_MUST_NOT_LEAK"},
 	}, http.StatusCreated)
-	mustExecSQL(t, env.st, `
-		INSERT INTO task_rollover_state (task_id, generation, state_card_json, last_sealed_attempt_no, updated_at)
-		VALUES (?, 1, '{"goalAndPlan":"PRE_RESET_STATE_CARD_PLAN","lockedInvariants":["PRE_RESET_STATE_CARD_INV"],"oneLiner":"PRE_RESET_ONE_LINER"}', 1, ?)
-		ON CONFLICT(task_id) DO UPDATE SET state_card_json = excluded.state_card_json, last_sealed_attempt_no = excluded.last_sealed_attempt_no, updated_at = excluded.updated_at
-	`, taskID, time.Now().UnixMilli())
 
 	// Explicit reset (fork_new_session): reset turn ITSELF MUST NOT carry pre-reset <active_decisions>.
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
@@ -1656,8 +1651,21 @@ func TestHistoricalRolloverDBCompatibility(t *testing.T) {
 	}
 	waitAttemptTerminalLocal(t, env.st, df1.AttemptID)
 
-	// 2. Seed historical rollover DB rows: stale task_rollover_state with populated pending_switch_json
-	//    + historical rollover_seal & rollover_renew attempts (with token_usage_json) + session.rollover events.
+	// 2. Seed historical rollover DB rows (including legacy task_rollover_state table present on pre-v0.3.27 DBs):
+	//    stale task_rollover_state with populated pending_switch_json + historical rollover_seal & rollover_renew
+	//    attempts (with token_usage_json) + session.rollover events.
+	mustExecSQL(t, env.st, `
+		CREATE TABLE IF NOT EXISTS task_rollover_state (
+			task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+			generation INTEGER NOT NULL DEFAULT 1,
+			active_node_id TEXT NOT NULL DEFAULT '',
+			active_run_id TEXT NOT NULL DEFAULT '',
+			active_phase TEXT NOT NULL DEFAULT '',
+			pending_switch_json TEXT NOT NULL DEFAULT '',
+			cancel_intent_kind TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		)
+	`)
 	mustExecSQL(t, env.st, `
 		INSERT INTO task_rollover_state (
 			task_id, generation, active_node_id, active_run_id, active_phase,

@@ -11,7 +11,7 @@ Single-user personal Agent Development Environment (ADE) delivery and review wor
 ## `Keep` — Preserved Seams (Maintain, Do Not Over-Engineer)
 
 - **`Project → Part → Location` & plain-folder execution**: Keep the 3-layer workspace abstraction and zero-shadow-Git folder execution intact so auxiliary LAN machines connect cleanly without extra ceremony.
-- **Clean runtime & bus boundaries**: Keep standard ACP runner serialization/outbox (`h8o-runner`) decoupled from the standalone Session Bus (`busd/` `bus_say` / `bus_read` / `bus_news` / `bus_subscribe` / `bus_schedule`).
+- **Clean runtime & bus boundaries**: Keep standard ACP runner serialization/outbox (`h8o-runner`) decoupled from the standalone Session Bus (`busd/` `bus_say` / `bus_read` / `bus_news` / `bus_subscribe`, retaining `bus_schedule` only as a hidden execution alias).
 - **Low-friction multi-machine extensions**: Auxiliary LAN machines act as outbound compute Runners; public VPS nodes act strictly as stateless relays or human-approved outbound SSH deploy targets; external triggers favor zero-config outbound polling (such as GitHub ETag polling).
 
 ## `Parked` — Frozen Design Reserves (`docs/parked/`)

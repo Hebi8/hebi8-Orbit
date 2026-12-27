@@ -656,32 +656,6 @@ CREATE TABLE IF NOT EXISTS project_dismissed_suggestions (
 	)
 }
 
-// BuildRolloverSchemaDDL constructs the additive linear session rollover state table.
-func BuildRolloverSchemaDDL() string {
-	return `
-CREATE TABLE IF NOT EXISTS task_rollover_state (
-  task_id                    TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
-  generation                 INTEGER NOT NULL DEFAULT 1,
-  active_node_id             TEXT NOT NULL DEFAULT '',
-  last_rollover_used_tokens  INTEGER NOT NULL DEFAULT 0,
-  peak_used_tokens           INTEGER NOT NULL DEFAULT 0,
-  peak_usage_session_key     TEXT NOT NULL DEFAULT '',
-  degraded_by_native_compact INTEGER NOT NULL DEFAULT 0,
-  active_run_id              TEXT NOT NULL DEFAULT '',
-  active_phase               TEXT NOT NULL DEFAULT '',
-  active_attempt_id          TEXT NOT NULL DEFAULT '',
-  pending_settlement_json    TEXT NOT NULL DEFAULT '',
-  cancel_intent_kind         TEXT NOT NULL DEFAULT '',
-  cancel_steer_input_id      TEXT NOT NULL DEFAULT '',
-  pending_switch_json        TEXT NOT NULL DEFAULT '',
-  state_card_json            TEXT NOT NULL DEFAULT '',
-  spine_json                 TEXT NOT NULL DEFAULT '[]',
-  last_sealed_attempt_no     INTEGER NOT NULL DEFAULT 0,
-  updated_at                 INTEGER NOT NULL DEFAULT 0
-);
-`
-}
-
 // BuildWorkspacePresenceSchemaDDL constructs the retained global owner presence table.
 func BuildWorkspacePresenceSchemaDDL() string {
 	return fmt.Sprintf(`
@@ -830,25 +804,6 @@ CREATE TABLE IF NOT EXISTS human_participated_tasks (
 
 CREATE INDEX IF NOT EXISTS idx_human_participated_unread
   ON human_participated_tasks(active, last_event_seq, hebi8_ack_seq);
-
-CREATE TABLE IF NOT EXISTS task_reaction_actions (
-  task_id            TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
-  action_id          TEXT NOT NULL,
-  actor_id           TEXT NOT NULL,
-  target_id          TEXT NOT NULL,
-  emoji              TEXT NOT NULL,
-  active             INTEGER NOT NULL,
-  msg_id             TEXT NOT NULL DEFAULT '',
-  event_id           TEXT NOT NULL DEFAULT '',
-  delivery_attempted INTEGER NOT NULL DEFAULT 0,
-  created_at         INTEGER NOT NULL,
-  updated_at         INTEGER NOT NULL,
-  PRIMARY KEY (task_id, action_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_events_task_bus_reaction
-  ON events(task_id, kind, seq)
-  WHERE kind = 'bus.reaction';
 `
 }
 

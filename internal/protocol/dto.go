@@ -591,7 +591,6 @@ type TaskTimelineResponse struct {
 	RuntimeConfig      map[string]string        `json:"runtimeConfig,omitempty"`
 	ContextUsage       *ContextUsage          `json:"contextUsage,omitempty"`
 	TokenUsage         *TaskTokenUsageSummary `json:"tokenUsage,omitempty"`
-	ReactionEvents     []EventRecord          `json:"reactionEvents,omitempty"`
 	Commands           *[]AgentSlashCommand     `json:"commands,omitempty"`
 	ParentSummary      *ParentTaskRef           `json:"parentSummary,omitempty"`
 	Children           []ChildTaskView          `json:"children,omitempty"`

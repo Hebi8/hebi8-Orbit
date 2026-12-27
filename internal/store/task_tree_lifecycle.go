@@ -325,9 +325,6 @@ func (s *Store) ArchiveTaskWithTree(ctx context.Context, taskID, actorID string)
 		if err := skipChildParentNotificationsForArchivedTasksTx(ctx, tx, allIDs, "task archived", now); err != nil {
 			return fmt.Errorf("skip child_parent_notifications on archive: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_reaction_actions WHERE task_id IN (%s) AND event_id = ''`, ph), idArgs...); err != nil {
-			return fmt.Errorf("purge unsettled task_reaction_actions on archive: %w", err)
-		}
 
 		affectedIDs = dedupeStrings(append(cascadeSeeds, cascadedIDs...))
 
@@ -793,12 +790,17 @@ func (s *Store) DeleteTaskWithTree(ctx context.Context, taskID, actorID string) 
 			}
 		}
 
-		// task_reaction_actions, task_rollover_state, wakeup_edges, task_review_gates
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_reaction_actions WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
-			return fmt.Errorf("delete task_reaction_actions: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM task_rollover_state WHERE task_id IN (%s)`, ph), idArgs...); err != nil {
-			return fmt.Errorf("delete task_rollover_state: %w", err)
+		// Clean up retired legacy child tables if present on older databases, plus wakeup_edges & task_review_gates.
+		for _, legacyTbl := range []string{"task_reaction_actions", "task_rollover_state"} {
+			var tblCount int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, legacyTbl).Scan(&tblCount); err != nil {
+				return fmt.Errorf("check legacy table %s: %w", legacyTbl, err)
+			}
+			if tblCount > 0 {
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE task_id IN (%s)`, legacyTbl, ph), idArgs...); err != nil {
+					return fmt.Errorf("delete %s: %w", legacyTbl, err)
+				}
+			}
 		}
 		if err := decrementActivePipelineEdgeRefsTx(ctx, tx, fmt.Sprintf(`from_task_id IN (%s) OR to_task_id IN (%s)`, ph, ph), append(append([]any(nil), idArgs...), idArgs...)...); err != nil {
 			return fmt.Errorf("decrement pipeline attachment refs on delete: %w", err)

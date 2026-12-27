@@ -84,7 +84,6 @@ func ExportedEnums() []EnumDef {
 		{Name: "InputProvenanceKind", Values: toStrings(AllInputProvenanceKinds)},
 		{Name: "ContextDecisionChange", Values: toStrings(AllContextDecisionChanges)},
 		{Name: "ContextDecisionAuthority", Values: toStrings(AllContextDecisionAuthorities)},
-		{Name: "ReactionEmoji", Values: toStrings(AllReactionEmojis)},
 		{Name: "GoalState", Values: toStrings(AllGoalStates)},
 		{Name: "GoalAction", Values: toStrings(AllGoalActions)},
 		{Name: "VoiceProviderMode", Values: toStrings(AllVoiceProviderModes)},
@@ -323,10 +322,7 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(TaskContextInputsResponse{}),
 		reflect.TypeOf(WorkingViewSectionMetric{}),
 		reflect.TypeOf(WorkingViewResponse{}),
-		// Wave 3B Reactions & GoalTrail DTOs
-		reflect.TypeOf(TaskReactionRequest{}),
-		reflect.TypeOf(BusReactionPayload{}),
-		reflect.TypeOf(TaskReactionResponse{}),
+		// GoalTrail DTOs
 		reflect.TypeOf(GoalActiveInterval{}),
 		reflect.TypeOf(GoalEntry{}),
 		reflect.TypeOf(GoalTrailView{}),

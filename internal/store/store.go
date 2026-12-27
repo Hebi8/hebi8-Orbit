@@ -495,35 +495,6 @@ func applySchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
-	// Idempotently ensure task_rollover_state exists on both fresh and existing DBs.
-	if _, err := tx.ExecContext(ctx, BuildRolloverSchemaDDL()); err != nil {
-		return fmt.Errorf("ensure task_rollover_state table: %w", err)
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "state_card_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "spine_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "last_sealed_attempt_no", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "active_phase", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "active_attempt_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "pending_settlement_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "cancel_intent_kind", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "cancel_steer_input_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-
 	// Idempotently ensure the built-in virtual _scratch project exists on every startup.
 	if err := ensureScratchProjectTx(ctx, tx, now); err != nil {
 		return err
@@ -643,9 +614,6 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 	if err := ensureColumnTx(ctx, tx, "attempts", "turn_presence_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
-	if err := ensureColumnTx(ctx, tx, "task_rollover_state", "peak_usage_session_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, BuildWorkspacePresenceSchemaDDL()); err != nil {
 		return fmt.Errorf("ensure workspace_presence table: %w", err)
 	}
@@ -686,9 +654,6 @@ func applyPostV7Schema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "wake_gates", "covered_attempts_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
-		return err
-	}
-	if err := ensureColumnTx(ctx, tx, "task_reaction_actions", "delivery_attempted", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "webhook_sources", "meta_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
