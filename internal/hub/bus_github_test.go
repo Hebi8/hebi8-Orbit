@@ -29,6 +29,32 @@ func signTestWebhook(secret string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+func attachFakeGitHubAPI(t *testing.T, s *Server, token string, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	ghAPI := httptest.NewServer(handler)
+	t.Cleanup(ghAPI.Close)
+	s.githubAPIBaseURL = ghAPI.URL
+	s.githubHTTPClient = ghAPI.Client()
+	s.githubTokenResolver = func(context.Context) string { return token }
+	return ghAPI
+}
+
+func callDelegateBusSubscribe(t *testing.T, s *Server, taskID, attemptID string, body map[string]any, wantStatus int) string {
+	t.Helper()
+	body["callerTaskId"] = taskID
+	body["callerAttemptId"] = attemptID
+	rawBody, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-subscribe", bytes.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	w := httptest.NewRecorder()
+	s.handleRunnerDelegateBusSubscribe(w, req)
+	if w.Code != wantStatus {
+		t.Fatalf("delegate bus-subscribe(%v) status=%d want=%d body=%s", body["action"], w.Code, wantStatus, w.Body.String())
+	}
+	return w.Body.String()
+}
+
 func TestGitHubWebhookFormattingAndGenericCompatibility(t *testing.T) {
 	t.Parallel()
 	s := newTransportHub(t)
@@ -1125,18 +1151,7 @@ func TestBusSubscribeListSourcesAndGitHubAutoEnsure(t *testing.T) {
 	}
 	callDelegate := func(body map[string]any, wantStatus int) string {
 		t.Helper()
-		body["callerTaskId"] = createdTask.Task.TaskID
-		body["callerAttemptId"] = createdTask.Attempt.AttemptID
-		rawBody, _ := json.Marshal(body)
-		req := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-subscribe", bytes.NewReader(rawBody))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Orbit-Machine-Id", "hub-node")
-		w := httptest.NewRecorder()
-		s.handleRunnerDelegateBusSubscribe(w, req)
-		if w.Code != wantStatus {
-			t.Fatalf("delegate bus-subscribe(%v) status=%d want=%d body=%s", body["action"], w.Code, wantStatus, w.Body.String())
-		}
-		return w.Body.String()
+		return callDelegateBusSubscribe(t, s, createdTask.Task.TaskID, createdTask.Attempt.AttemptID, body, wantStatus)
 	}
 
 	dlgListRaw := callDelegate(map[string]any{"action": "list"}, http.StatusOK)
@@ -1169,17 +1184,13 @@ func TestBusSubscribeGitHubGuardsConcurrencyAndUnsubscribe(t *testing.T) {
 	ctx := t.Context()
 	s := newTransportHub(t)
 
-	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	attachFakeGitHubAPI(t, s, "", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/actions/runs") {
 			fmt.Fprint(w, `{"workflow_runs":[]}`)
 			return
 		}
 		fmt.Fprint(w, `[]`)
-	}))
-	t.Cleanup(ghAPI.Close)
-	s.githubAPIBaseURL = ghAPI.URL
-	s.githubHTTPClient = ghAPI.Client()
-	s.githubTokenResolver = func(context.Context) string { return "" }
+	})
 
 	if err := s.store.SyncRegistry(ctx, s.hubConfigSnapshot().DataDir, protocol.ProjectsConfig{
 		Projects: map[string]protocol.ProjectConfig{
@@ -1259,18 +1270,7 @@ func TestBusSubscribeGitHubGuardsConcurrencyAndUnsubscribe(t *testing.T) {
 	}
 	callDelegate := func(body map[string]any, wantStatus int) string {
 		t.Helper()
-		body["callerTaskId"] = createdTask.Task.TaskID
-		body["callerAttemptId"] = createdTask.Attempt.AttemptID
-		rawBody, _ := json.Marshal(body)
-		req := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-subscribe", bytes.NewReader(rawBody))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Orbit-Machine-Id", "hub-node")
-		w := httptest.NewRecorder()
-		s.handleRunnerDelegateBusSubscribe(w, req)
-		if w.Code != wantStatus {
-			t.Fatalf("delegate bus-subscribe(%v) status=%d want=%d body=%s", body["action"], w.Code, wantStatus, w.Body.String())
-		}
-		return w.Body.String()
+		return callDelegateBusSubscribe(t, s, createdTask.Task.TaskID, createdTask.Attempt.AttemptID, body, wantStatus)
 	}
 
 	assertNoGitHubSources := func(label string) {
@@ -1400,5 +1400,68 @@ func TestBusSubscribeGitHubGuardsConcurrencyAndUnsubscribe(t *testing.T) {
 		if !have[store.GitHubEventWorkflowRuns] || !have[store.GitHubEventPulls] || !have[store.GitHubEventReleases] {
 			t.Fatalf("round %d: concurrent add_github lost events; got %v", round, got.Events)
 		}
+	}
+}
+
+func TestBusSubscribeSessionlessListPostTopicFieldsAndLongGitHubID(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. Long 100+100 char GitHub repo must always allocate a valid <= 100-char source_id across collisions.
+	longOwner := strings.Repeat("o", 100)
+	longRepoName := strings.Repeat("r", 100)
+	longRepo := longOwner + "/" + longRepoName
+	id1 := allocateInboxGitHubSourceID(nil, longRepo)
+	if len(id1) > maxGitHubSourceIDLen {
+		t.Fatalf("expected <= %d chars for long repo source_id, got len=%d (%q)", maxGitHubSourceIDLen, len(id1), id1)
+	}
+	id2 := allocateInboxGitHubSourceID([]store.GitHubSourceRecord{{SourceID: id1}}, longRepo)
+	if len(id2) > maxGitHubSourceIDLen || id2 == id1 {
+		t.Fatalf("expected distinct <= %d-char suffix collision id, got len=%d (%q)", maxGitHubSourceIDLen, len(id2), id2)
+	}
+	id3 := allocateInboxGitHubSourceID([]store.GitHubSourceRecord{{SourceID: id1}, {SourceID: id2}}, longRepo)
+	if len(id3) > maxGitHubSourceIDLen || id3 == id1 || id3 == id2 {
+		t.Fatalf("expected distinct <= %d-char numbered collision id, got len=%d (%q)", maxGitHubSourceIDLen, len(id3), id3)
+	}
+
+	// Verify store accepts the allocated long source_id end-to-end.
+	s := newTransportHub(t)
+	if _, _, err := s.store.UpsertGitHubSourceWithEvent(ctx, store.UpsertGitHubSourceParams{
+		SourceID: id1,
+		Repo:     longRepo,
+		Mode:     "inbox",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubSourceWithEvent rejected allocated long source_id %q: %v", id1, err)
+	}
+
+	// 2. Sessionless list (empty mailbox_id) skips /v1/subscriptions/list & /v1/schedules/list and returns all sources.
+	// 3. REST post_topic forwards url and severity to /v1/events/ingest.
+	var lastIngest busIngestEventRequest
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/subscriptions/list", "/v1/schedules/list":
+			http.Error(w, "must not be called without mailbox_id", http.StatusBadRequest)
+		case "/v1/rss/list":
+			fmt.Fprint(w, `{"sources":[{"source_id":"rss-1","topic_id":"rss:1","feed_url":"https://example.com/feed.xml","enabled":true}]}`)
+		case "/v1/events/ingest":
+			_ = json.NewDecoder(r.Body).Decode(&lastIngest)
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	var listResp busSubscribeListResponse
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"list"}`, http.StatusOK, &listResp)
+	if len(listResp.Subscriptions) != 0 || len(listResp.Schedules) != 0 {
+		t.Fatalf("expected empty subscriptions/schedules for sessionless list, got subs=%d scheds=%d", len(listResp.Subscriptions), len(listResp.Schedules))
+	}
+	if len(listResp.Sources.GitHub) != 1 || len(listResp.Sources.RSS) != 1 {
+		t.Fatalf("expected sources populated in sessionless list, got %+v", listResp.Sources)
+	}
+
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"post_topic","topic_id":"board:alerts","title":"Deploy done","summary":"v1.2 live","url":"https://example.com/release/1.2","severity":"important"}`, http.StatusOK, nil)
+	if lastIngest.URL != "https://example.com/release/1.2" || lastIngest.Severity != "important" || lastIngest.TopicID != "board:alerts" {
+		t.Fatalf("expected REST post_topic to forward url & severity, got %+v", lastIngest)
 	}
 }

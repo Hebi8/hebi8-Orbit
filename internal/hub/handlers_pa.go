@@ -258,13 +258,18 @@ func (s *Server) handlePAChat(w http.ResponseWriter, r *http.Request) {
 			if pid == "" {
 				pid = protocol.ScratchProjectID
 			}
-			createResp, replayedReceipt, status, code, err := s.createTaskInternalWithPA(ctx, pid, protocol.CreateTaskRequest{
+			createResp, replayedReceipt, status, code, err := s.createTaskInternal(ctx, pid, protocol.CreateTaskRequest{
 				Goal:               act.Goal,
 				RequiredCapability: act.RequiredCapability,
 				Adapter:            act.Adapter,
 				Config:             act.Config,
 				IdempotencyKey:     idempKey,
-			}, protocol.ActorPA, "pa:default", idempKey, paIdemp)
+			}, createTaskOptions{
+				ActorKind:   protocol.ActorPA,
+				ActorID:     "pa:default",
+				IdempHeader: idempKey,
+				PAIdemp:     paIdemp,
+			})
 			if err != nil {
 				writeAPIError(w, status, code, err.Error())
 				return
@@ -288,13 +293,17 @@ func (s *Server) handlePAChat(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "send_task_followup":
-			fResp, replayedReceipt, status, code, err := s.followupTaskInternalWithPA(ctx, act.TaskID, protocol.FollowupTaskRequest{
+			fResp, replayedReceipt, status, code, err := s.followupTaskInternal(ctx, act.TaskID, protocol.FollowupTaskRequest{
 				Message:            act.Message,
 				Mode:               act.Mode,
 				RequiredCapability: act.RequiredCapability,
 				Adapter:            act.Adapter,
 				Config:             act.Config,
-			}, protocol.ActorPA, "pa:default", nil, paIdemp)
+			}, followupTaskOptions{
+				ActorKind: protocol.ActorPA,
+				ActorID:   "pa:default",
+				PAIdemp:   paIdemp,
+			})
 			if err != nil {
 				writeAPIError(w, status, code, err.Error())
 				return

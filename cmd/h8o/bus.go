@@ -459,26 +459,7 @@ func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 
 	if action == "unsubscribe" && strings.TrimSpace(*scheduleID) != "" && strings.TrimSpace(*topic) == "" {
-		cancelArgs := []string{"cancel", "--id", strings.TrimSpace(*scheduleID)}
-		if mb != "" {
-			cancelArgs = append(cancelArgs, "--owner", mb)
-		}
-		if v := strings.TrimSpace(*cf.hubURL); v != "" {
-			cancelArgs = append(cancelArgs, "--hub", v)
-		}
-		if v := strings.TrimSpace(*cf.token); v != "" {
-			cancelArgs = append(cancelArgs, "--token", v)
-		}
-		if v := strings.TrimSpace(*cf.configDir); v != "" {
-			cancelArgs = append(cancelArgs, "--config-dir", v)
-		}
-		if v := strings.TrimSpace(*cf.dataDir); v != "" {
-			cancelArgs = append(cancelArgs, "--data-dir", v)
-		}
-		if *cf.jsonOut {
-			cancelArgs = append(cancelArgs, "--json")
-		}
-		return runBusSchedule(ctx, cancelArgs, stdout, stderr)
+		return cancelBusSchedule(ctx, cf, *scheduleID, mb, stdout)
 	}
 
 	payload := map[string]any{
@@ -1048,34 +1029,40 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		if schedID == "" && fs.NArg() > 0 {
 			schedID = strings.TrimSpace(fs.Arg(0))
 		}
-		if schedID == "" {
-			return errors.New("--id <scheduleId> is required")
-		}
-		var raw []byte
-		var err error
-		if sock, tok, ok := cf.canUseSocket(); ok && strings.TrimSpace(*owner) == "" {
-			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-schedule", map[string]any{
-				"action":      "cancel",
-				"schedule_id": schedID,
-			})
-		} else {
-			payload := map[string]any{
-				"action":      "cancel",
-				"schedule_id": schedID,
-			}
-			if v := strings.TrimSpace(*owner); v != "" {
-				payload["owner_mailbox_id"] = v
-			}
-			raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/schedule", payload)
-		}
-		if err != nil {
-			return err
-		}
-		return writeRawJSON(stdout, raw)
+		return cancelBusSchedule(ctx, cf, schedID, *owner, stdout)
 
 	default:
 		return fmt.Errorf("unknown schedule subcommand %q (expected create|list|cancel)", sub)
 	}
+}
+
+func cancelBusSchedule(ctx context.Context, cf busCommonFlags, schedID, owner string, stdout io.Writer) error {
+	schedID = strings.TrimSpace(schedID)
+	if schedID == "" {
+		return errors.New("--id <scheduleId> is required")
+	}
+	owner = strings.TrimSpace(owner)
+	var raw []byte
+	var err error
+	if sock, tok, ok := cf.canUseSocket(); ok && owner == "" {
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "bus-schedule", map[string]any{
+			"action":      "cancel",
+			"schedule_id": schedID,
+		})
+	} else {
+		payload := map[string]any{
+			"action":      "cancel",
+			"schedule_id": schedID,
+		}
+		if owner != "" {
+			payload["owner_mailbox_id"] = owner
+		}
+		raw, err = cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/schedule", payload)
+	}
+	if err != nil {
+		return err
+	}
+	return writeRawJSON(stdout, raw)
 }
 
 func runBusGate(ctx context.Context, args []string, stdout, stderr io.Writer) error {

@@ -100,36 +100,7 @@ func TestTrimMetadataSnippetAndFoldFullChild(t *testing.T) {
 func TestFailUndispatchedAttemptDetachedSucceedsWithCanceledRequestContext(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tmpDir := t.TempDir()
-	dataDir := filepath.Join(tmpDir, "data")
-	cfgDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(`schemaVersion: 1
-machines:
-  hub-node:
-    displayName: Hub Node
-    transport: local_ws
-    capabilities: [primary-dev]
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = dataDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-	srv, err := NewServer(ctx, ServerOptions{HubConfig: hubCfg, Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newLocalHubForTest(t, nil)
 
 	cr, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:          protocol.ScratchProjectID,
@@ -227,48 +198,16 @@ func initInternalGitRepo(t *testing.T, dir, originURL string) {
 func TestRebindLocationDispatchFrameMatchesPrepareWorktree(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tmp := t.TempDir()
+	srv, st, tmp := newLocalHubForTest(t, func(opts *ServerOptions) {
+		opts.HubConfig.DevOpen = false
+		opts.HubConfig.DevToken = "test-dev-token"
+	})
 	workRoot := filepath.Join(tmp, "work")
 	repoA := filepath.Join(workRoot, "repo-a")
 	repoB := filepath.Join(workRoot, "repo-b")
 	initInternalGitRepo(t, repoA, "https://github.com/example/repo-a.git")
 	initInternalGitRepo(t, repoB, "https://github.com/example/repo-b.git")
-
-	cfgDir := filepath.Join(tmp, "config")
-	dataDir := filepath.Join(tmp, "data")
 	wtDataDir := filepath.Join(tmp, "runner-data")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(`schemaVersion: 1
-machines:
-  hub-node:
-    displayName: "Hub Node"
-    transport: "local_ws"
-    capabilities: ["primary-dev"]
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(tmp, "hub.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	srv, err := NewServer(ctx, ServerOptions{
-		Store: st,
-		HubConfig: protocol.HubConfig{
-			ListenAddr: "127.0.0.1:0",
-			DataDir:    dataDir,
-			ConfigDir:  cfgDir,
-			DevToken:   "test-dev-token",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
 
 	if _, err := st.UpdateMachineMetadata(ctx, "hub-node", protocol.UpdateMachineRequest{
 		AllowedRoots: []string{workRoot},

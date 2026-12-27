@@ -466,6 +466,26 @@ func (s *Store) ClaimWakeTickets(ctx context.Context, req model.ClaimWakeRequest
 	return claimed, nil
 }
 
+func getLeasedWakeTicketTx(ctx context.Context, tx *sql.Tx, ticketID, owner string, leaseSeq int64) (model.WakeTicket, error) {
+	t, found, err := getWakeTicketTx(ctx, tx, ticketID)
+	if err != nil {
+		return model.WakeTicket{}, err
+	}
+	if !found {
+		return model.WakeTicket{}, fmt.Errorf("%w: wake ticket %q", ErrNotFound, ticketID)
+	}
+	if t.State != model.WakeStateLeased {
+		return model.WakeTicket{}, fmt.Errorf("%w: wake ticket %q is in state %q, expected leased", ErrConflict, ticketID, t.State)
+	}
+	if t.LeaseSeq != leaseSeq {
+		return model.WakeTicket{}, fmt.Errorf("%w: wake ticket %q lease_seq mismatch (got %d, current %d)", ErrConflict, ticketID, leaseSeq, t.LeaseSeq)
+	}
+	if t.LeaseOwner != "" && owner != t.LeaseOwner {
+		return model.WakeTicket{}, fmt.Errorf("%w: wake ticket %q leased by %q, not %q", ErrConflict, ticketID, t.LeaseOwner, owner)
+	}
+	return t, nil
+}
+
 // InspectWakeTicket performs a strictly read-only inspection of a leased wake ticket,
 // validating state='leased', lease_seq equality, and lease_owner match, and returning
 // ONLY the ticket's still-unread direct messages (msg_ids_json) and still-unconsumed
@@ -486,21 +506,9 @@ func (s *Store) InspectWakeTicket(ctx context.Context, req model.InspectWakeRequ
 	}
 
 	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
-		t, found, err := getWakeTicketTx(ctx, tx, ticketID)
+		t, err := getLeasedWakeTicketTx(ctx, tx, ticketID, owner, req.LeaseSeq)
 		if err != nil {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: wake ticket %q", ErrNotFound, ticketID)
-		}
-		if t.State != model.WakeStateLeased {
-			return fmt.Errorf("%w: wake ticket %q is in state %q, expected leased", ErrConflict, ticketID, t.State)
-		}
-		if t.LeaseSeq != req.LeaseSeq {
-			return fmt.Errorf("%w: wake ticket %q lease_seq mismatch (got %d, current %d)", ErrConflict, ticketID, req.LeaseSeq, t.LeaseSeq)
-		}
-		if t.LeaseOwner != "" && owner != t.LeaseOwner {
-			return fmt.Errorf("%w: wake ticket %q leased by %q, not %q", ErrConflict, ticketID, t.LeaseOwner, owner)
 		}
 		resp.Ticket = t
 
@@ -597,21 +605,9 @@ func (s *Store) AckWakeTicket(ctx context.Context, req model.AckWakeRequest) (mo
 	now := s.nowMs()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		t, found, err := getWakeTicketTx(ctx, tx, ticketID)
+		t, err := getLeasedWakeTicketTx(ctx, tx, ticketID, owner, req.LeaseSeq)
 		if err != nil {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: wake ticket %q", ErrNotFound, ticketID)
-		}
-		if t.State != model.WakeStateLeased {
-			return fmt.Errorf("%w: wake ticket %q is in state %q, expected leased", ErrConflict, ticketID, t.State)
-		}
-		if t.LeaseSeq != req.LeaseSeq {
-			return fmt.Errorf("%w: wake ticket %q lease_seq mismatch (got %d, current %d)", ErrConflict, ticketID, req.LeaseSeq, t.LeaseSeq)
-		}
-		if t.LeaseOwner != "" && owner != t.LeaseOwner {
-			return fmt.Errorf("%w: wake ticket %q leased by %q, not %q", ErrConflict, ticketID, t.LeaseOwner, owner)
 		}
 
 		var msgIDsToConsume []string
@@ -871,21 +867,9 @@ func (s *Store) NackWakeTicket(ctx context.Context, req model.NackWakeRequest) (
 	now := s.nowMs()
 
 	err := s.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		t, found, err := getWakeTicketTx(ctx, tx, ticketID)
+		t, err := getLeasedWakeTicketTx(ctx, tx, ticketID, owner, req.LeaseSeq)
 		if err != nil {
 			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: wake ticket %q", ErrNotFound, ticketID)
-		}
-		if t.State != model.WakeStateLeased {
-			return fmt.Errorf("%w: wake ticket %q is in state %q, expected leased", ErrConflict, ticketID, t.State)
-		}
-		if t.LeaseSeq != req.LeaseSeq {
-			return fmt.Errorf("%w: wake ticket %q lease_seq mismatch (got %d, current %d)", ErrConflict, ticketID, req.LeaseSeq, t.LeaseSeq)
-		}
-		if t.LeaseOwner != "" && owner != t.LeaseOwner {
-			return fmt.Errorf("%w: wake ticket %q leased by %q, not %q", ErrConflict, ticketID, t.LeaseOwner, owner)
 		}
 
 		consumed, err := isTicketConsumedTx(ctx, tx, t)

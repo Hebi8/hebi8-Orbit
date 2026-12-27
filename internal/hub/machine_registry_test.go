@@ -26,15 +26,51 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func TestHub_NetworkSettingsPatchAtomicWithConcurrentMachineDelete(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
+func startMachineRegistryTestHub(t *testing.T, machinesYAML string, optsFn func(*hub.ServerOptions)) (*hub.Server, *store.Store, *httptest.Server, protocol.HubConfig, string) {
+	t.Helper()
+	ctx := t.Context()
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "config")
 	dataDir := filepath.Join(tmp, "data")
 	_ = os.MkdirAll(cfgDir, 0o755)
 	_ = os.MkdirAll(dataDir, 0o755)
+	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, filepath.Join(dataDir, "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := protocol.HubConfig{
+		SchemaVersion: 1,
+		ListenAddr:    "127.0.0.1:0",
+		DataDir:       dataDir,
+		ConfigDir:     cfgDir,
+		DevOpen:       true,
+	}
+	opts := hub.ServerOptions{
+		HubConfig:      cfg,
+		Store:          st,
+		RyugiRunner:    &fakeRyugiRunner{},
+		DisableAutoBus: true,
+	}
+	if optsFn != nil {
+		optsFn(&opts)
+	}
+	srv, err := hub.NewServer(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Shutdown)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, st, ts, cfg, tmp
+}
 
+func TestHub_NetworkSettingsPatchAtomicWithConcurrentMachineDelete(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
 	machinesYAML := `schemaVersion: 1
 machines:
   hub-node:
@@ -46,34 +82,7 @@ machines:
     transport: remote_ws
     capabilities: ["linux-dev"]
 `
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "hub.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfg := protocol.HubConfig{
-		SchemaVersion: 1,
-		ListenAddr:    "127.0.0.1:0",
-		DataDir:       dataDir,
-		ConfigDir:     cfgDir,
-		DevOpen:       true,
-	}
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig:   cfg,
-		Store:       st,
-		RyugiRunner: &fakeRyugiRunner{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
+	_, st, ts, _, _ := startMachineRegistryTestHub(t, machinesYAML, nil)
 
 	// Concurrently fire PATCH /api/network/settings (including aux-node in dutyPriority)
 	// alongside DELETE /api/machines/aux-node.
@@ -156,12 +165,6 @@ machines:
 func TestHub_RepairSameIDPreservesRemoteWSOverStaleYAMLOnReloadAndBootstrap(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tmp := t.TempDir()
-	cfgDir := filepath.Join(tmp, "config")
-	dataDir := filepath.Join(tmp, "data")
-	_ = os.MkdirAll(cfgDir, 0o755)
-	_ = os.MkdirAll(dataDir, 0o755)
-
 	machinesYAML := `schemaVersion: 1
 machines:
   hub-node:
@@ -174,35 +177,8 @@ machines:
     sshAlias: old-vps
     capabilities: ["deploy-node"]
 `
-	machPath := filepath.Join(cfgDir, "machines.yaml")
-	if err := os.WriteFile(machPath, []byte(machinesYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "hub.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfg := protocol.HubConfig{
-		SchemaVersion: 1,
-		ListenAddr:    "127.0.0.1:0",
-		DataDir:       dataDir,
-		ConfigDir:     cfgDir,
-		DevOpen:       true,
-	}
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig:   cfg,
-		Store:       st,
-		RyugiRunner: &fakeRyugiRunner{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
+	srv, st, ts, cfg, _ := startMachineRegistryTestHub(t, machinesYAML, nil)
+	machPath := filepath.Join(cfg.ConfigDir, "machines.yaml")
 
 	// 1. Delete YAML ssh_outbound machine deploy-vps.
 	rDel, bDel := doJSONReq(t, http.MethodDelete, ts.URL+"/api/machines/deploy-vps", nil, nil)
@@ -288,12 +264,6 @@ machines:
 func TestHub_PABriefExcludesRemovedMachinesAndConcurrentYAMLDeleteSafe(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tmp := t.TempDir()
-	cfgDir := filepath.Join(tmp, "config")
-	dataDir := filepath.Join(tmp, "data")
-	_ = os.MkdirAll(cfgDir, 0o755)
-	_ = os.MkdirAll(dataDir, 0o755)
-
 	machinesYAML := `schemaVersion: 1
 machines:
   hub-node:
@@ -313,35 +283,9 @@ machines:
     transport: ssh_outbound
     capabilities: ["deploy-node"]
 `
+	_, st, ts, cfg, _ := startMachineRegistryTestHub(t, machinesYAML, nil)
+	cfgDir := cfg.ConfigDir
 	machPath := filepath.Join(cfgDir, "machines.yaml")
-	if err := os.WriteFile(machPath, []byte(machinesYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "hub.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfg := protocol.HubConfig{
-		SchemaVersion: 1,
-		ListenAddr:    "127.0.0.1:0",
-		DataDir:       dataDir,
-		ConfigDir:     cfgDir,
-		DevOpen:       true,
-	}
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig:   cfg,
-		Store:       st,
-		RyugiRunner: &fakeRyugiRunner{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
 	// Concurrently delete 3 YAML machines -> serialized YAML write-back with unique temp files must stay intact.
 	targets := []string{"aux-node", "mac-node", "deploy-vps"}
@@ -415,16 +359,6 @@ func TestHub_MachineMCPCatalogEndpointsSecurityGateAndHotBroadcast(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	tmp := t.TempDir()
-	cfgDir := filepath.Join(tmp, "hub-cfg")
-	dataDir := filepath.Join(tmp, "hub-data")
-	runnerCfgDir := filepath.Join(tmp, "runner-cfg")
-	runnerDataDir := filepath.Join(tmp, "runner-data")
-	_ = os.MkdirAll(cfgDir, 0o755)
-	_ = os.MkdirAll(dataDir, 0o755)
-	_ = os.MkdirAll(runnerCfgDir, 0o700)
-	_ = os.MkdirAll(runnerDataDir, 0o755)
-
 	tokFull := "tok_full_mcp_1"
 	tokWorker := "tok_worker_mcp_1"
 	tokLegacy := "tok_legacy_mcp_1"
@@ -459,36 +393,14 @@ machines:
     transport: ssh_outbound
     capabilities: ["deploy-node"]
 `, hashTok(tokFull), hashTok(tokWorker), hashTok(tokLegacy))
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "hub.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig: protocol.HubConfig{
-			SchemaVersion: 1,
-			ListenAddr:    "127.0.0.1:0",
-			DataDir:       dataDir,
-			ConfigDir:     cfgDir,
-			DevOpen:       true,
-		},
-		Store:             st,
-		RyugiRunner:       &fakeRyugiRunner{},
-		HeartbeatInterval: 30 * time.Second, // Long heartbeat ensures immediate hot refresh is NOT waiting on heartbeats.
-		LeaseTTL:          60 * time.Second,
-		DisableAutoBus:    true,
+	srv, st, ts, _, tmp := startMachineRegistryTestHub(t, machinesYAML, func(o *hub.ServerOptions) {
+		o.HeartbeatInterval = 30 * time.Second // Long heartbeat ensures immediate hot refresh is NOT waiting on heartbeats.
+		o.LeaseTTL = 60 * time.Second
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
+	runnerCfgDir := filepath.Join(tmp, "runner-cfg")
+	runnerDataDir := filepath.Join(tmp, "runner-data")
+	_ = os.MkdirAll(runnerCfgDir, 0o700)
+	_ = os.MkdirAll(runnerDataDir, 0o755)
 
 	doReq := func(method, path string, body any) (int, []byte) {
 		t.Helper()
@@ -736,4 +648,70 @@ machines:
 			t.Fatalf("I/O error response leaked HOME directory: %s", raw)
 		}
 	}
+}
+
+func TestBootstrapOmitsCommandsButMachinesRetainsCatalog(t *testing.T) {
+	t.Parallel()
+	_, st, ts, _ := setupSubsessionHub(t)
+	probe := protocol.AgentProbe{
+		Adapter: protocol.AdapterAgy, State: protocol.AgentStateReady, Enabled: true,
+		Commands: []protocol.AgentSlashCommand{{Name: "review", Description: "Review changes"}},
+	}
+	if _, err := st.SaveMachineAgentProbes(t.Context(), "hub-node", []protocol.AgentProbe{probe}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/bootstrap", "/api/machines"} {
+		resp, body := doJSONReq(t, http.MethodGet, ts.URL+path, nil, nil)
+		var view protocol.ListMachinesResponse
+		if resp.StatusCode != 200 || json.Unmarshal(body, &view) != nil {
+			t.Fatalf("invalid %s: %s", path, body)
+		}
+		var found bool
+		for _, m := range view.Machines {
+			for _, a := range m.Agents {
+				if m.MachineID == "hub-node" && a.Adapter == probe.Adapter {
+					found = a.State == probe.State
+					if path == "/api/bootstrap" && a.Commands != nil {
+						t.Fatal("bootstrap included a command catalog")
+					}
+					if path == "/api/machines" && (len(a.Commands) != 1 || a.Commands[0] != probe.Commands[0]) {
+						t.Fatal("missing full command catalog")
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("missing agent in %s", path)
+		}
+	}
+}
+
+func TestRunnerRoundTripOnMachinesAndBootstrap(t *testing.T) {
+	t.Parallel()
+	_, _, ts, token := setupSubsessionHub(t)
+	check := func(path string, online bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, raw := doJSONReq(t, http.MethodGet, ts.URL+path, nil, nil)
+			var view struct{ Machines []protocol.MachineView }
+			if resp.StatusCode != 200 || json.Unmarshal(raw, &view) != nil {
+				t.Fatalf("invalid %s: %s", path, raw)
+			}
+			for _, m := range view.Machines {
+				if m.MachineID == "hub-node" && (m.LatencyMs > 0) == online {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("latency on %s did not reflect online=%v", path, online)
+	}
+	check("/api/machines", false)
+	conn := dialTestRunnerWS(t, t.Context(), "ws"+strings.TrimPrefix(ts.URL, "http")+"/ws/runner", "hub-node", "rtt-test", token)
+	defer conn.CloseNow()
+	check("/api/machines", true)
+	check("/api/bootstrap", true)
+	_ = conn.CloseNow()
+	check("/api/bootstrap", false)
 }

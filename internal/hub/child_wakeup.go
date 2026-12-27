@@ -649,22 +649,24 @@ func (s *Server) deliverSingleChildNotification(
 	}
 
 	// Fallback ONLY when busd is disabled (--disable-bus).
-	_, _, code, fErr := s.followupTaskWithTrigger(
+	_, _, _, code, fErr := s.followupTaskInternal(
 		ctx,
 		item.ParentTaskID,
 		protocol.FollowupTaskRequest{
 			Message: promptMsg,
 			Mode:    protocol.FollowupModeQueue,
 		},
-		protocol.TriggerChildResult,
-		protocol.ActorSystem,
-		"child:"+item.ChildTaskID,
-		map[string]any{
-			"childResult": meta,
-		},
-		&store.ChildNotificationDelivery{
-			ChildAttemptID:    item.ChildAttemptID,
-			NotifSeqByAttempt: map[string]int64{item.ChildAttemptID: item.NotifSeq},
+		followupTaskOptions{
+			TriggerKind: protocol.TriggerChildResult,
+			ActorKind:   protocol.ActorSystem,
+			ActorID:     "child:" + item.ChildTaskID,
+			PayloadExtra: map[string]any{
+				"childResult": meta,
+			},
+			ChildNotif: &store.ChildNotificationDelivery{
+				ChildAttemptID:    item.ChildAttemptID,
+				NotifSeqByAttempt: map[string]int64{item.ChildAttemptID: item.NotifSeq},
+			},
 		},
 	)
 	if fErr != nil {
@@ -975,20 +977,22 @@ func (s *Server) deliverBarrierBatchNotificationWithKey(
 		"childResult":  metas[len(metas)-1],
 	}
 
-	_, _, code, fErr := s.followupTaskWithTrigger(
+	_, _, _, code, fErr := s.followupTaskInternal(
 		ctx,
 		parentTaskID,
 		protocol.FollowupTaskRequest{
 			Message: promptMsg,
 			Mode:    protocol.FollowupModeQueue,
 		},
-		protocol.TriggerChildResult,
-		protocol.ActorSystem,
-		"barrier:"+barrierGroup,
-		payloadExtra,
-		&store.ChildNotificationDelivery{
-			ChildAttemptIDs:   attemptIDs,
-			NotifSeqByAttempt: notifSeqByAttempt,
+		followupTaskOptions{
+			TriggerKind:  protocol.TriggerChildResult,
+			ActorKind:    protocol.ActorSystem,
+			ActorID:      "barrier:" + barrierGroup,
+			PayloadExtra: payloadExtra,
+			ChildNotif: &store.ChildNotificationDelivery{
+				ChildAttemptIDs:   attemptIDs,
+				NotifSeqByAttempt: notifSeqByAttempt,
+			},
 		},
 	)
 	if fErr != nil {

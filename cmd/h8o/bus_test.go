@@ -748,14 +748,16 @@ func TestCLI_BusGitHubAndUnifiedSubscribeCommands(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. h8o bus github (and gh alias): list / upsert / poll-now / delete against Hub REST.
+	// 2. h8o bus github (and gh alias): list / upsert / poll-now / delete + sessionless bus sub list against Hub REST.
 	t.Setenv("ORBIT_RUNNER_SOCK", "")
 	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	t.Setenv("ORBIT_TASK_ID", "")
 	for _, args := range [][]string{
 		{"bus", "github", "list", "--hub", hubSrv.URL},
 		{"bus", "gh", "upsert", "--hub", hubSrv.URL, "--source", "orbit-ci", "--repo", "example-org/orbit-app", "--events", "workflow_runs,releases", "--branch-filter", "master", "--workflow-filter", "CI", "--poll-interval-sec", "45", "--disabled"},
 		{"bus", "github", "poll-now", "--hub", hubSrv.URL, "--source", "orbit-ci"},
 		{"bus", "gh", "delete", "--hub", hubSrv.URL, "--source", "orbit-ci"},
+		{"bus", "sub", "list", "--hub", hubSrv.URL},
 	} {
 		out.Reset()
 		errBuf.Reset()
@@ -766,8 +768,8 @@ func TestCLI_BusGitHubAndUnifiedSubscribeCommands(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(hubCalls) != 4 {
-		t.Fatalf("expected 4 hub calls, got %d: %+v", len(hubCalls), hubCalls)
+	if len(hubCalls) != 5 {
+		t.Fatalf("expected 5 hub calls, got %d: %+v", len(hubCalls), hubCalls)
 	}
 	if hubCalls[0].Method != http.MethodGet || hubCalls[0].Path != "/api/v1/bus/github" {
 		t.Fatalf("unexpected github list call: %+v", hubCalls[0])
@@ -785,5 +787,9 @@ func TestCLI_BusGitHubAndUnifiedSubscribeCommands(t *testing.T) {
 	}
 	if hubCalls[3].Method != http.MethodDelete || hubCalls[3].Path != "/api/v1/bus/github/orbit-ci" {
 		t.Fatalf("unexpected github delete call: %+v", hubCalls[3])
+	}
+	if hubCalls[4].Method != http.MethodPost || hubCalls[4].Path != "/api/v1/bus/subscribe" ||
+		hubCalls[4].Body["action"] != "list" || hubCalls[4].Body["mailbox_id"] != nil {
+		t.Fatalf("unexpected sessionless bus sub list call: %+v", hubCalls[4])
 	}
 }

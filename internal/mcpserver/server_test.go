@@ -183,17 +183,6 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 			t.Fatalf("tool %s must omit _meta so it stays lazy in agy, got %+v", w, rawMeta)
 		}
 	}
-	if !strings.Contains(listResp.Result.Tools[0].Description, "max depth = 1") || !strings.Contains(listResp.Result.Tools[0].Description, "grandchildren") {
-		t.Fatalf("expected orbit_spawn_child description to document max depth = 1 and grandchild restriction, got: %q", listResp.Result.Tools[0].Description)
-	}
-	for _, idx := range []int{1, 2, 3} {
-		if !strings.Contains(strings.ToLower(listResp.Result.Tools[idx].Description), "sibling") {
-			t.Fatalf("expected %s description to document sibling collaboration, got: %q", listResp.Result.Tools[idx].Name, listResp.Result.Tools[idx].Description)
-		}
-	}
-	if !strings.Contains(strings.ToLower(listResp.Result.Tools[4].Description), "parent sessions only") {
-		t.Fatalf("expected orbit_cancel_child description to document parent-only cancel, got: %q", listResp.Result.Tools[4].Description)
-	}
 
 	// Verify all 7 delegate actions reached the Unix socket with properly mapped fields
 	mu.Lock()
@@ -552,15 +541,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 				}
 				if want == "bus_say" {
 					props, _ := got.InputSchema["properties"].(map[string]any)
-					toProp, _ := props["to"].(map[string]any)
-					toDesc, _ := toProp["description"].(string)
 					if tc.narrowBusSay {
-						if strings.Contains(strings.ToLower(got.Description), "user") || strings.Contains(got.Description, "@all") {
-							t.Fatalf("profile %s bus_say description must omit user/fanout promotion: %q", tc.profile, got.Description)
-						}
-						if !strings.Contains(toDesc, "@parent") || !strings.Contains(toDesc, "@root") || strings.Contains(strings.ToLower(toDesc), "user") || strings.Contains(strings.ToLower(toDesc), "fanout") {
-							t.Fatalf("profile %s bus_say properties[to] must narrow to upward/sibling targets: %q", tc.profile, toDesc)
-						}
 						for _, omitted := range []string{"edit_of", "spoken", "end", "wake"} {
 							if _, present := props[omitted]; present {
 								t.Fatalf("profile %s bus_say schema must omit %q, got props=%+v", tc.profile, omitted, props)

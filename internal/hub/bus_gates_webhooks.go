@@ -910,11 +910,6 @@ func renderWebhookFactTemplateWithParsed(tmpl, sourceID string, payload map[stri
 	return strings.TrimSpace(replacer.Replace(tmpl))
 }
 
-func renderWebhookFactTemplate(tmpl, sourceID string, payload map[string]any, r *http.Request) string {
-	gh := parseGitHubWebhookEvent(r.Header.Get("X-GitHub-Event"), payload)
-	return renderWebhookFactTemplateWithParsed(tmpl, sourceID, payload, r, gh)
-}
-
 func (s *Server) handleIncomingWebhook(w http.ResponseWriter, r *http.Request) {
 	sourceID := strings.TrimSpace(chi.URLParam(r, "source"))
 	if sourceID == "" {

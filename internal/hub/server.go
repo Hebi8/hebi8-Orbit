@@ -101,7 +101,6 @@ type Server struct {
 	childNotifMu                 sync.Mutex
 	dagMu                        sync.Mutex
 	deliveryLocks                *deliveryLocker
-	reactionLocks                *deliveryLocker
 	childReceiptLocks            *deliveryLocker
 	testHookMu                   sync.Mutex
 	removeFrozenDirFn            func(string) error
@@ -239,7 +238,6 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		meshPending:         newMeshPendingRegistry(),
 		armBroker:           newArmBroker(),
 		deliveryLocks:       newDeliveryLocker(),
-		reactionLocks:       newDeliveryLocker(),
 		childReceiptLocks:   newDeliveryLocker(),
 		store:               opts.Store,
 		broker:              broker,
@@ -711,7 +709,6 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/tasks/{taskId}/context/goals", s.handleUpdateTaskContextGoals)
 		api.Get("/tasks/{taskId}/context/inputs", s.handleListTaskContextInputs)
 		api.Get("/tasks/{taskId}/context/working-view", s.handleGetTaskWorkingView)
-		api.Post("/tasks/{taskId}/reactions", s.handlePostTaskReaction)
 
 		api.Get("/attempts/{attemptId}/raw", s.handleGetAttemptRaw)
 

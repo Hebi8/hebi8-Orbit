@@ -275,6 +275,19 @@ func (e *busHubTestEnv) doAPI(t *testing.T, method, path string, body any, heade
 	return resp.StatusCode, data
 }
 
+func fetchAttemptRawEvents(t *testing.T, env *busHubTestEnv, attemptID string) []protocol.EventRecord {
+	t.Helper()
+	code, raw := env.doAPI(t, http.MethodGet, "/api/attempts/"+attemptID+"/raw?afterSeq=0&limit=100", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/attempts/%s/raw = %d: %s", attemptID, code, string(raw))
+	}
+	var page protocol.AttemptRawEventsResponse
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatalf("decode AttemptRawEventsResponse: %v", err)
+	}
+	return page.Events
+}
+
 func (e *busHubTestEnv) doRunnerDelegate(t *testing.T, action string, body any) (int, []byte) {
 	t.Helper()
 	return e.doAPI(t, http.MethodPost, "/api/runner/delegate/"+action, body, map[string]string{

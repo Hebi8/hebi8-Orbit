@@ -938,18 +938,6 @@ func runApprovalDecide(ctx context.Context, allow bool, args []string, stdout, s
 	return nil
 }
 
-type repeatedStringFlag []string
-
-func (f *repeatedStringFlag) String() string { return strings.Join(*f, ",") }
-func (f *repeatedStringFlag) Set(v string) error {
-	for _, part := range strings.Split(v, ",") {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			*f = append(*f, trimmed)
-		}
-	}
-	return nil
-}
-
 func isTerminalAttemptState(st protocol.AttemptState) bool {
 	switch st {
 	case protocol.AttemptSucceeded,
@@ -1193,7 +1181,7 @@ func runHebi8Inbox(ctx context.Context, args []string, stdout, stderr io.Writer)
 		configDir  = fs.String("config-dir", "", "orbit config directory")
 		dataDirFlg = fs.String("data-dir", "", "orbit data directory")
 		jsonOut    = fs.Bool("json", false, "output JSON")
-		taskFlags  repeatedStringFlag
+		taskFlags  repeatableStringFlag
 	)
 	fs.Var(&taskFlags, "task", "specific taskId(s) to acknowledge with --ack (repeatable or comma-separated)")
 	if err := parseFlagsPermuted(fs, args); err != nil {
@@ -1341,7 +1329,7 @@ func runPA(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		configDir   = fs.String("config-dir", "", "orbit config directory")
 		dataDirFlg  = fs.String("data-dir", "", "orbit data directory")
 		jsonOut     = fs.Bool("json", false, "output JSON")
-		refFlags    repeatedStringFlag
+		refFlags    repeatableStringFlag
 	)
 	fs.Var(&refFlags, "ref", "referenced conversation taskId (repeatable or comma-separated)")
 	if err := parseFlagsPermuted(fs, args); err != nil {

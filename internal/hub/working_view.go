@@ -1064,12 +1064,7 @@ func collapseOneLine(s string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 }
 
-// --- Polarity-Safe Sentence-Boundary Trimming ---
-
-var polarityClauseMarkers = []string{
-	"但是", "不过", "然而", "除非", "除了", "不要", "禁止", "不能", "不得", "严禁", "千万别", "别改", "别删", "必须保留", "必须",
-	"but ", "however", "unless", "except", "never", "do not", "don't", "must not", "cannot", "can't", "only if", "not ",
-}
+// --- Sentence-Boundary Trimming ---
 
 var sentenceEndRunes = map[rune]bool{
 	'。':  true,
@@ -1077,48 +1072,6 @@ var sentenceEndRunes = map[rune]bool{
 	'？':  true,
 	'；':  true,
 	'\n': true,
-}
-
-func splitCompleteSentences(s string) []string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	var out []string
-	start := 0
-	for i, r := range s {
-		sz := utf8.RuneLen(r)
-		end := i + sz
-		isEnd := sentenceEndRunes[r]
-		if !isEnd && (r == '.' || r == '!' || r == '?' || r == ';') {
-			if end >= len(s) || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r' {
-				isEnd = true
-			}
-		}
-		if isEnd {
-			seg := strings.TrimSpace(s[start:end])
-			if seg != "" {
-				out = append(out, seg)
-			}
-			start = end
-		}
-	}
-	if start < len(s) {
-		if tail := strings.TrimSpace(s[start:]); tail != "" {
-			out = append(out, tail)
-		}
-	}
-	return out
-}
-
-func containsPolarityMarker(s string) bool {
-	low := strings.ToLower(s)
-	for _, m := range polarityClauseMarkers {
-		if strings.Contains(low, m) {
-			return true
-		}
-	}
-	return false
 }
 
 type sentenceSpan struct {

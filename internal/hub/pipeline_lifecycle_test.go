@@ -219,7 +219,7 @@ func TestQueuedPipelineFollowupCancelArchiveDeleteAndFastPath(t *testing.T) {
 
 func TestCrossProjectPipelineCheckpointIsolation(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
@@ -335,9 +335,30 @@ func seedPipelineDelivery(t *testing.T, env *busHubTestEnv) string {
 
 func TestPipelineQueuedChildKeepsExplicitDelivery(t *testing.T) {
 	t.Parallel()
-	env, col, parent, predecessor := setupParentAndChild(t)
-	target := seedPipelineDelivery(t, env)
+	env := setupLightMultiProjectHub(t)
+	col := newDispatchCollector(env)
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title: "Parent", Goal: "Initial parent turn", Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create parent: %d %s", code, raw)
+	}
+	var parentTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &parentTask)
+	parent := col.waitTask(t, parentTask.Task.TaskID, 5*time.Second)
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+parent.TaskID+"/children", protocol.CreateChildTaskRequest{
+		Title: "Child", Goal: "Child work", SettlePolicy: "immediate",
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create predecessor: %d %s", code, raw)
+	}
+	var predTask protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &predTask)
+	predecessor := col.waitTask(t, predTask.Task.TaskID, 5*time.Second)
+
+	target := seedPipelineDelivery(t, env)
+	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
 		Goal: "review frozen delivery", ParentTaskID: parent.TaskID, AfterTaskID: predecessor.TaskID, InputDeliveryID: target,
 	}, nil)
 	var child protocol.CreateTaskResponse

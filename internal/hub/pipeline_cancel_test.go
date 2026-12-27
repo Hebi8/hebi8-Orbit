@@ -17,7 +17,7 @@ import (
 // CancelDownstreamPipelineTasks falsely cancels downstream queued task B.
 func TestSteerWindowDoesNotCascadeCancelDownstream(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 
@@ -129,7 +129,7 @@ func TestSteerWindowDoesNotCascadeCancelDownstream(t *testing.T) {
 // Unarchive of B cannot leave a zombie queued task blocking the parent's Fan-in Barrier.
 func TestArchiveUnarchiveUnstartedQueuedPipelineChildDoesNotWedgeBarrier(t *testing.T) {
 	t.Parallel()
-	env := setupMultiProjectBus(t)
+	env := setupLightMultiProjectHub(t)
 	col := newDispatchCollector(env)
 	ctx := context.Background()
 

@@ -54,14 +54,6 @@ func TestInboxAndTranscriptUseSameAnswerAsTimeline(t *testing.T) {
 			if err != nil || tl.ReplyEventIDs[df.AttemptID] != wantID {
 				t.Fatalf("anchor: %+v %v", tl.ReplyEventIDs, err)
 			}
-			if explicit {
-				if _, err := env.st.ValidateTaskReactionTarget(t.Context(), id, "evt_raw_"+df.AttemptID); err == nil {
-					t.Fatal("provider epilogue accepted a reaction")
-				}
-			}
-			if ok, err := env.st.ValidateTaskReactionTarget(t.Context(), id, wantID); !ok || err != nil {
-				t.Fatalf("answer rejected: %v", err)
-			}
 			tr, err := env.st.GetTaskTranscript(t.Context(), id, 1)
 			if err != nil || len(tr.Turns) != 1 || tr.Turns[0].Reply != result {
 				t.Fatalf("transcript %+v %v", tr.Turns, err)

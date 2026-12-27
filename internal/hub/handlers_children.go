@@ -125,7 +125,12 @@ func (s *Server) createChildTaskInternalWithGuard(
 		ExplicitFullPermission: req.ExplicitFullPermission,
 		IdempotencyKey:         strings.TrimSpace(req.IdempotencyKey),
 	}
-	out, _, status, code, err := s.createTaskInternalWithGuards(ctx, targetProjectID, createReq, actorKind, actorID, idempHeader, nil, runnerGuard)
+	out, _, status, code, err := s.createTaskInternal(ctx, targetProjectID, createReq, createTaskOptions{
+		ActorKind:   actorKind,
+		ActorID:     actorID,
+		IdempHeader: idempHeader,
+		RunnerGuard: runnerGuard,
+	})
 	return out, status, code, err
 }
 
@@ -627,29 +632,31 @@ func (s *Server) handleRunnerDelegateSend(w http.ResponseWriter, r *http.Request
 				ParamHash: hex.EncodeToString(paramSum[:]),
 			}
 		}
-		resp, replayed, status, code, err := s.followupTaskWithRunnerGuard(
+		resp, replayed, status, code, err := s.followupTaskInternal(
 			r.Context(),
 			childTaskID,
 			protocol.FollowupTaskRequest{
 				Message: req.Message,
 				Mode:    mode,
 			},
-			protocol.ActorAgent,
-			actorID,
-			map[string]any{
-				"delegatedFromTaskId": strings.TrimSpace(req.ParentTaskID),
-				"delegatedRelation":   relation,
-			},
-			sendIdemp,
-			guard,
-			&store.RecordDelegationSentParams{
-				SenderTaskID:    strings.TrimSpace(req.ParentTaskID),
-				SenderAttemptID: strings.TrimSpace(req.ParentAttemptID),
-				TargetTaskID:    childTaskID,
-				Relation:        relation,
-				Mode:            mode,
-				Summary:         strings.TrimSpace(req.Message),
-				ActorID:         actorID,
+			followupTaskOptions{
+				ActorKind: protocol.ActorAgent,
+				ActorID:   actorID,
+				PayloadExtra: map[string]any{
+					"delegatedFromTaskId": strings.TrimSpace(req.ParentTaskID),
+					"delegatedRelation":   relation,
+				},
+				PAIdemp:     sendIdemp,
+				RunnerGuard: guard,
+				DelegationSent: &store.RecordDelegationSentParams{
+					SenderTaskID:    strings.TrimSpace(req.ParentTaskID),
+					SenderAttemptID: strings.TrimSpace(req.ParentAttemptID),
+					TargetTaskID:    childTaskID,
+					Relation:        relation,
+					Mode:            mode,
+					Summary:         strings.TrimSpace(req.Message),
+					ActorID:         actorID,
+				},
 			},
 		)
 		if err != nil {

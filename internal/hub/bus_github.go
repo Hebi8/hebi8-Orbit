@@ -215,6 +215,7 @@ func (s *Server) handleBusGitHubPost(w http.ResponseWriter, r *http.Request) {
 			}
 			targetMB = resolved
 		}
+		s.githubEnsureMu.Lock()
 		src, ev, err := s.store.UpsertGitHubSourceWithEvent(r.Context(), store.UpsertGitHubSourceParams{
 			SourceID:        req.SourceID,
 			Repo:            req.Repo,
@@ -229,6 +230,7 @@ func (s *Server) handleBusGitHubPost(w http.ResponseWriter, r *http.Request) {
 			PollIntervalSec: req.PollIntervalSec,
 			Enabled:         req.Enabled,
 		})
+		s.githubEnsureMu.Unlock()
 		if errors.Is(err, store.ErrInvalidInput) {
 			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
 			return
@@ -249,7 +251,9 @@ func (s *Server) handleBusGitHubPost(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBusDeleteGitHubSource(w http.ResponseWriter, r *http.Request) {
 	sourceID := chi.URLParam(r, "sourceId")
+	s.githubEnsureMu.Lock()
 	ev, err := s.store.DeleteGitHubSourceWithEvent(r.Context(), sourceID)
+	s.githubEnsureMu.Unlock()
 	if errors.Is(err, store.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "ERR_GITHUB_NOT_FOUND", err.Error())
 		return

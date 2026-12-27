@@ -290,112 +290,33 @@ func (s *Server) dispatchAttemptFastReturnStatus(ctx context.Context, att store.
 	}
 }
 
+type createTaskOptions struct {
+	ActorKind      protocol.ActorKind
+	ActorID        string
+	IdempHeader    string
+	PAIdemp        *store.PAActionIdempotencySpec
+	RunnerGuard    *store.RunnerParentControlGuard
+	BusWakeReceipt *store.BusWakeReceipt
+	ReviewGateBind *store.ReviewGateBindSpec
+	ArbiterBind    *store.ReviewGateArbiterBindSpec
+	FastReturn     bool
+}
+
 func (s *Server) createTaskInternal(
 	ctx context.Context,
 	projectID string,
 	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-) (protocol.CreateTaskResponse, int, string, error) {
-	resp, _, status, code, err := s.createTaskInternalWithGuardsFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, nil, nil, true)
-	return resp, status, code, err
-}
-
-func (s *Server) createTaskInternalWithPA(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	paIdemp *store.PAActionIdempotencySpec,
+	opts createTaskOptions,
 ) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithGuardsFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, nil, false)
-}
-
-func (s *Server) createTaskInternalWithGuards(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	paIdemp *store.PAActionIdempotencySpec,
-	runnerGuard *store.RunnerParentControlGuard,
-) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithGuardsFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, false)
-}
-
-func (s *Server) createTaskInternalWithGuardsFastReturn(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	paIdemp *store.PAActionIdempotencySpec,
-	runnerGuard *store.RunnerParentControlGuard,
-	fastReturn bool,
-) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, nil, nil, nil, fastReturn)
-}
-
-func (s *Server) createTaskInternalFull(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	paIdemp *store.PAActionIdempotencySpec,
-	runnerGuard *store.RunnerParentControlGuard,
-	busWakeReceipt *store.BusWakeReceipt,
-) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, nil, nil, false)
-}
-
-func (s *Server) createTaskInternalWithReviewGate(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	paIdemp *store.PAActionIdempotencySpec,
-	runnerGuard *store.RunnerParentControlGuard,
-	busWakeReceipt *store.BusWakeReceipt,
-	reviewGateBind *store.ReviewGateBindSpec,
-) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, paIdemp, runnerGuard, busWakeReceipt, reviewGateBind, nil, false)
-}
-
-func (s *Server) createTaskInternalWithReviewGateArbiter(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	arbiterBind *store.ReviewGateArbiterBindSpec,
-) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.createTaskInternalWithReviewGateFastReturn(ctx, projectID, req, actorKind, actorID, idempHeader, nil, nil, nil, nil, arbiterBind, false)
-}
-
-func (s *Server) createTaskInternalWithReviewGateFastReturn(
-	ctx context.Context,
-	projectID string,
-	req protocol.CreateTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	idempHeader string,
-	paIdemp *store.PAActionIdempotencySpec,
-	runnerGuard *store.RunnerParentControlGuard,
-	busWakeReceipt *store.BusWakeReceipt,
-	reviewGateBind *store.ReviewGateBindSpec,
-	arbiterBind *store.ReviewGateArbiterBindSpec,
-	fastReturn bool,
-) (protocol.CreateTaskResponse, *protocol.PAActionResult, int, string, error) {
+	actorKind := opts.ActorKind
+	actorID := opts.ActorID
+	idempHeader := opts.IdempHeader
+	paIdemp := opts.PAIdemp
+	runnerGuard := opts.RunnerGuard
+	busWakeReceipt := opts.BusWakeReceipt
+	reviewGateBind := opts.ReviewGateBind
+	arbiterBind := opts.ArbiterBind
+	fastReturn := opts.FastReturn
 	var resp protocol.CreateTaskResponse
 	req.Goal = strings.TrimSpace(req.Goal)
 	validAttachments, attStatus, attCode, attErr := s.validatePromptAttachments(ctx, req.Attachments)
@@ -753,14 +674,12 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
-	resp, status, code, err := s.createTaskInternal(
-		r.Context(),
-		projectID,
-		req,
-		actorKindFromContext(r.Context()),
-		actorFromContext(r.Context()),
-		r.Header.Get("Idempotency-Key"),
-	)
+	resp, _, status, code, err := s.createTaskInternal(r.Context(), projectID, req, createTaskOptions{
+		ActorKind:   actorKindFromContext(r.Context()),
+		ActorID:     actorFromContext(r.Context()),
+		IdempHeader: r.Header.Get("Idempotency-Key"),
+		FastReturn:  true,
+	})
 	if err != nil {
 		writeAPIError(w, status, code, err.Error())
 		return
@@ -834,116 +753,38 @@ func (s *Server) handleGetAttemptRaw(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type followupTaskOptions struct {
+	TriggerKind     protocol.TriggerKind
+	ActorKind       protocol.ActorKind
+	ActorID         string
+	PayloadExtra    map[string]any
+	PAIdemp         *store.PAActionIdempotencySpec
+	ChildNotif      *store.ChildNotificationDelivery
+	RunnerGuard     *store.RunnerParentControlGuard
+	DelegationSent  *store.RecordDelegationSentParams
+	ReviewGateClear *store.ReviewGateStepClearSpec
+	FastReturn      bool
+}
+
 func (s *Server) followupTaskInternal(
 	ctx context.Context,
 	taskID string,
 	req protocol.FollowupTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-) (protocol.FollowupTaskResponse, int, string, error) {
-	return s.followupTaskWithExtra(ctx, taskID, req, actorKind, actorID, nil)
-}
-
-func (s *Server) followupTaskWithExtra(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-) (protocol.FollowupTaskResponse, int, string, error) {
-	resp, _, status, code, err := s.followupTaskInternalWithTrigger(ctx, taskID, req, protocol.TriggerFollowup, actorKind, actorID, payloadExtra, nil, nil, nil, nil)
-	return resp, status, code, err
-}
-
-func (s *Server) followupTaskWithRunnerGuard(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-	idemp *store.PAActionIdempotencySpec,
-	runnerGuard *store.RunnerParentControlGuard,
-	delegationSent *store.RecordDelegationSentParams,
+	opts followupTaskOptions,
 ) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.followupTaskInternalWithTrigger(ctx, taskID, req, protocol.TriggerFollowup, actorKind, actorID, payloadExtra, idemp, nil, runnerGuard, delegationSent)
-}
-
-func (s *Server) followupTaskWithTrigger(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	triggerKind protocol.TriggerKind,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-	childNotif *store.ChildNotificationDelivery,
-) (protocol.FollowupTaskResponse, int, string, error) {
-	resp, _, status, code, err := s.followupTaskInternalWithTrigger(ctx, taskID, req, triggerKind, actorKind, actorID, payloadExtra, nil, childNotif, nil, nil)
-	return resp, status, code, err
-}
-
-func (s *Server) followupTaskInternalWithPA(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-	paIdemp *store.PAActionIdempotencySpec,
-) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.followupTaskInternalWithTrigger(ctx, taskID, req, protocol.TriggerFollowup, actorKind, actorID, payloadExtra, paIdemp, nil, nil, nil)
-}
-
-func (s *Server) followupTaskInternalWithTrigger(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	triggerKind protocol.TriggerKind,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-	paIdemp *store.PAActionIdempotencySpec,
-	childNotif *store.ChildNotificationDelivery,
-	runnerGuard *store.RunnerParentControlGuard,
-	delegationSent *store.RecordDelegationSentParams,
-) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.followupTaskInternalWithReviewGate(ctx, taskID, req, triggerKind, actorKind, actorID, payloadExtra, paIdemp, childNotif, runnerGuard, delegationSent, nil)
-}
-
-func (s *Server) followupTaskInternalWithReviewGate(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	triggerKind protocol.TriggerKind,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-	paIdemp *store.PAActionIdempotencySpec,
-	childNotif *store.ChildNotificationDelivery,
-	runnerGuard *store.RunnerParentControlGuard,
-	delegationSent *store.RecordDelegationSentParams,
-	reviewGateClear *store.ReviewGateStepClearSpec,
-) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
-	return s.followupTaskInternalWithFastReturn(ctx, taskID, req, triggerKind, actorKind, actorID, payloadExtra, paIdemp, childNotif, runnerGuard, delegationSent, reviewGateClear, false)
-}
-
-func (s *Server) followupTaskInternalWithFastReturn(
-	ctx context.Context,
-	taskID string,
-	req protocol.FollowupTaskRequest,
-	triggerKind protocol.TriggerKind,
-	actorKind protocol.ActorKind,
-	actorID string,
-	payloadExtra map[string]any,
-	paIdemp *store.PAActionIdempotencySpec,
-	childNotif *store.ChildNotificationDelivery,
-	runnerGuard *store.RunnerParentControlGuard,
-	delegationSent *store.RecordDelegationSentParams,
-	reviewGateClear *store.ReviewGateStepClearSpec,
-	fastReturn bool,
-) (protocol.FollowupTaskResponse, *protocol.PAActionResult, int, string, error) {
+	triggerKind := opts.TriggerKind
+	if triggerKind == "" {
+		triggerKind = protocol.TriggerFollowup
+	}
+	actorKind := opts.ActorKind
+	actorID := opts.ActorID
+	payloadExtra := opts.PayloadExtra
+	paIdemp := opts.PAIdemp
+	childNotif := opts.ChildNotif
+	runnerGuard := opts.RunnerGuard
+	delegationSent := opts.DelegationSent
+	reviewGateClear := opts.ReviewGateClear
+	fastReturn := opts.FastReturn
 	var resp protocol.FollowupTaskResponse
 	req.Message = strings.TrimSpace(req.Message)
 	validAttachments, attStatus, attCode, attErr := s.validatePromptAttachments(ctx, req.Attachments)
@@ -1534,7 +1375,11 @@ func (s *Server) handleFollowupTask(w http.ResponseWriter, r *http.Request) {
 	} else if idemp := strings.TrimSpace(r.Header.Get("X-Idempotency-Key")); idemp != "" {
 		ctx = withVoiceInterruptIdempKey(ctx, idemp)
 	}
-	resp, _, status, code, err := s.followupTaskInternalWithFastReturn(ctx, taskID, req, protocol.TriggerFollowup, actorKindFromContext(ctx), actorFromContext(ctx), nil, nil, nil, nil, nil, nil, true)
+	resp, _, status, code, err := s.followupTaskInternal(ctx, taskID, req, followupTaskOptions{
+		ActorKind:  actorKindFromContext(ctx),
+		ActorID:    actorFromContext(ctx),
+		FastReturn: true,
+	})
 	if err != nil {
 		writeAPIError(w, status, code, err.Error())
 		return
@@ -1656,6 +1501,36 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, resp)
 }
 
+func (s *Server) resolveTaskDispatchRoute(ctx context.Context, taskID string) (resolvedRoute, *protocol.ProjectAnchorConfig, int, string, error) {
+	task, err := s.store.GetTask(ctx, taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return resolvedRoute{}, nil, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err
+	}
+	if err != nil {
+		return resolvedRoute{}, nil, http.StatusInternalServerError, "ERR_TASK_LOOKUP", err
+	}
+	proj, err := s.store.GetProject(ctx, task.ProjectID)
+	if err != nil {
+		return resolvedRoute{}, nil, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err
+	}
+	route, err := s.resolveExecutionRoute(proj, task.RequiredCapability, task.PreferredAdapter)
+	if err != nil {
+		return resolvedRoute{}, nil, http.StatusBadRequest, "ERR_ROUTE_FAILED", err
+	}
+	if err := enforcePostRouteGuard(actorKindFromContext(ctx), route); err != nil {
+		return resolvedRoute{}, nil, http.StatusForbidden, "ERR_DEPLOY_FORBIDDEN", err
+	}
+	if st, code, err := s.validateAdapterSupport(route); err != nil {
+		return resolvedRoute{}, nil, st, code, err
+	}
+	var anchorPtr *protocol.ProjectAnchorConfig
+	if route.HasAnchor {
+		a := route.Anchor
+		anchorPtr = &a
+	}
+	return route, anchorPtr, http.StatusOK, "", nil
+}
+
 func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 	taskID := chi.URLParam(r, "taskId")
 	var req protocol.RetryTaskRequest
@@ -1666,38 +1541,10 @@ func (s *Server) handleRetryTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	task, err := s.store.GetTask(r.Context(), taskID)
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
-		return
-	}
+	route, anchorPtr, st, code, err := s.resolveTaskDispatchRoute(r.Context(), taskID)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_TASK_LOOKUP", err.Error())
-		return
-	}
-	proj, err := s.store.GetProject(r.Context(), task.ProjectID)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err.Error())
-		return
-	}
-	route, err := s.resolveExecutionRoute(proj, task.RequiredCapability, task.PreferredAdapter)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, "ERR_ROUTE_FAILED", err.Error())
-		return
-	}
-	if err := enforcePostRouteGuard(actorKindFromContext(r.Context()), route); err != nil {
-		writeAPIError(w, http.StatusForbidden, "ERR_DEPLOY_FORBIDDEN", err.Error())
-		return
-	}
-	if st, code, err := s.validateAdapterSupport(route); err != nil {
 		writeAPIError(w, st, code, err.Error())
 		return
-	}
-
-	var anchorPtr *protocol.ProjectAnchorConfig
-	if route.HasAnchor {
-		a := route.Anchor
-		anchorPtr = &a
 	}
 
 	// B11: Pass empty Prompt so CreateNextAttempt preserves the original trigger prompt (e.g. annotation batch)
@@ -1945,38 +1792,10 @@ func (s *Server) handleDispatchAnnotations(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	task, err := s.store.GetTask(r.Context(), taskID)
-	if errors.Is(err, store.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
-		return
-	}
+	route, anchorPtr, st, code, err := s.resolveTaskDispatchRoute(r.Context(), taskID)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_TASK_LOOKUP", err.Error())
-		return
-	}
-	proj, err := s.store.GetProject(r.Context(), task.ProjectID)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err.Error())
-		return
-	}
-	route, err := s.resolveExecutionRoute(proj, task.RequiredCapability, task.PreferredAdapter)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, "ERR_ROUTE_FAILED", err.Error())
-		return
-	}
-	if err := enforcePostRouteGuard(actorKindFromContext(r.Context()), route); err != nil {
-		writeAPIError(w, http.StatusForbidden, "ERR_DEPLOY_FORBIDDEN", err.Error())
-		return
-	}
-	if st, code, err := s.validateAdapterSupport(route); err != nil {
 		writeAPIError(w, st, code, err.Error())
 		return
-	}
-
-	var anchorPtr *protocol.ProjectAnchorConfig
-	if route.HasAnchor {
-		a := route.Anchor
-		anchorPtr = &a
 	}
 
 	dispParams := store.DispatchAnnotationsParams{

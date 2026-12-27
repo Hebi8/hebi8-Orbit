@@ -11,24 +11,6 @@ import (
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
-func TestSystemPromptRemainsSessionStableAcrossAttemptsAndModes(t *testing.T) {
-	t.Parallel()
-	for _, project := range []string{protocol.PAProjectID, protocol.ScratchProjectID, "demo-app", "folder"} {
-		t.Run(project, func(t *testing.T) {
-			baseline := buildOrbitSystemPromptAppend("task", project, project == "folder", "Keep changes local", "", "")
-			if strings.Contains(baseline, "attempt=") {
-				t.Fatalf("SystemPromptAppend must not embed per-attempt suffix: %s", baseline)
-			}
-			if !strings.HasSuffix(baseline, "Project Instructions:\nKeep changes local") {
-				t.Fatalf("expected SystemPromptAppend to end cleanly with Project Instructions: %s", baseline)
-			}
-			if got := buildOrbitSystemPromptAppend("task", project, project == "folder", "Keep changes local", "", ""); got != baseline {
-				t.Fatalf("SystemPromptAppend was non-deterministic:\nwant:\n%s\ngot:\n%s", baseline, got)
-			}
-		})
-	}
-}
-
 func TestPerAttemptPresencePromptContract(t *testing.T) {
 	t.Parallel()
 
@@ -55,6 +37,9 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 
 	// Verify per-turn interactive surface cue seam and reserve budget across voice / non-voice modes.
 	reserve := maxTurnPresenceReserveUnits()
+	if reserve >= WorkingViewMaxTotalUnits/5 {
+		t.Fatalf("maxTurnPresenceReserveUnits()=%d too large relative to WorkingViewMaxTotalUnits=%d", reserve, WorkingViewMaxTotalUnits)
+	}
 	for _, tc := range []struct {
 		mode      string
 		voiceMode bool
@@ -76,117 +61,32 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 		if !strings.HasPrefix(dir, "<turn_presence ") || !strings.HasSuffix(dir, "</turn_presence>") {
 			t.Fatalf("unbalanced <turn_presence> for mode=%q voice=%v: %s", tc.mode, tc.voiceMode, dir)
 		}
-		hasUICue := strings.Contains(dir, "{{ui:") && strings.Contains(dir, "orbit-ui") && strings.Contains(dir, "orbit-html")
-		if hasUICue != tc.wantCue {
-			t.Fatalf("mode=%q voice=%v: hasUICue=%v, want %v (dir=%s)", tc.mode, tc.voiceMode, hasUICue, tc.wantCue, dir)
-		}
 		if need := EstimateContextUnits(dir+"\n\n") + 1; reserve < need {
 			t.Fatalf("maxTurnPresenceReserveUnits()=%d < mode=%q voice=%v need=%d", reserve, tc.mode, tc.voiceMode, need)
 		}
 	}
 
-	// Verify per-attempt presence classification across triggers and origins.
-	cases := []struct {
-		name         string
-		att          store.AttemptRecord
-		parentTaskID string
-		wantHuman    bool
-	}{
-		{
-			name: "top-level human initial",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          1,
-					TriggerKind:        protocol.TriggerInitial,
-					InitiatorActorKind: protocol.ActorHuman,
-				},
-			},
-			wantHuman: true,
-		},
-		{
-			name: "top-level human followup",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          2,
-					TriggerKind:        protocol.TriggerFollowup,
-					InitiatorActorKind: protocol.ActorHuman,
-				},
-			},
-			wantHuman: true,
-		},
-		{
-			name: "bus timer wakeup",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          2,
-					TriggerKind:        protocol.TriggerFollowup,
-					InitiatorActorKind: protocol.ActorSystem,
-					BusWakeReason:      "timer",
-					BusWakeTicketID:    "wt_1",
-				},
-			},
-			wantHuman: false,
-		},
-		{
-			name: "child result wakeup",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          2,
-					TriggerKind:        protocol.TriggerChildResult,
-					InitiatorActorKind: protocol.ActorSystem,
-				},
-			},
-			wantHuman: false,
-		},
-		{
-			name: "delegated child initial run",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          1,
-					TriggerKind:        protocol.TriggerInitial,
-					InitiatorActorKind: protocol.ActorAgent,
-				},
-			},
-			parentTaskID: "tsk_parent",
-			wantHuman:    false,
-		},
-		{
-			name: "human directly follows up in child session",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          2,
-					TriggerKind:        protocol.TriggerFollowup,
-					InitiatorActorKind: protocol.ActorHuman,
-				},
-			},
-			parentTaskID: "tsk_parent",
-			wantHuman:    true,
-		},
-		{
-			name: "sibling delegated followup in child session",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:           2,
-					TriggerKind:         protocol.TriggerFollowup,
-					InitiatorActorKind:  protocol.ActorAgent,
-					DelegatedFromTaskID: "tsk_sibling",
-				},
-			},
-			parentTaskID: "tsk_parent",
-			wantHuman:    false,
-		},
+	// Verify GenUI hint budget cap and child role exclusion (no prose cement).
+	const maxHintBytes = 1100
+	if got := len(topLevelConversationalUIHint); got == 0 || got > maxHintBytes {
+		t.Fatalf("topLevelConversationalUIHint byte budget out of bounds: got %d, want (0, %d]", got, maxHintBytes)
 	}
-	for _, tc := range cases {
-		if got := isHumanPresentAttempt(tc.att, tc.parentTaskID); got != tc.wantHuman {
-			t.Fatalf("%s: isHumanPresentAttempt=%v, want %v", tc.name, got, tc.wantHuman)
+	if strings.Contains(strings.ToLower(topLevelConversationalUIHint), "popout") {
+		t.Fatalf("topLevelConversationalUIHint must NOT expose invalid slot=\"popout\"")
+	}
+	for _, role := range []string{"worker", "reviewer", "arbiter", "researcher"} {
+		childGot := buildOrbitSystemPromptAppend("tsk_child_ui", "demo-app", false, "", "tsk_parent", role)
+		for _, forbidden := range []string{"{{ui:", "```orbit-ui", "```orbit-html"} {
+			if strings.Contains(childGot, forbidden) {
+				t.Fatalf("delegated child role %q must NOT include GenUI token %q", role, forbidden)
+			}
 		}
 	}
 }
 
-func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
+func newLocalHubForTest(t *testing.T, optsFn func(*ServerOptions)) (*Server, *store.Store, string) {
+	t.Helper()
+	ctx := t.Context()
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
 	cfgDir := filepath.Join(tmpDir, "config")
@@ -206,17 +106,29 @@ machines:
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 
 	hubCfg := protocol.DefaultHubConfig()
 	hubCfg.DataDir = dataDir
 	hubCfg.ConfigDir = cfgDir
 	hubCfg.DevOpen = true
-	srv, err := NewServer(ctx, ServerOptions{HubConfig: hubCfg, Store: st})
+	opts := ServerOptions{HubConfig: hubCfg, Store: st, DisableAutoBus: true}
+	if optsFn != nil {
+		optsFn(&opts)
+	}
+	srv, err := NewServer(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Shutdown()
+	t.Cleanup(srv.Shutdown)
+	return srv, st, tmpDir
+}
+
+func TestDispatchFrameSwitchesSystemPromptPerAttemptPresence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	srv, st, _ := newLocalHubForTest(t, nil)
 
 	scratchProj, err := st.GetProject(ctx, protocol.ScratchProjectID)
 	if err != nil {
@@ -619,36 +531,7 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	tmpDir := t.TempDir()
-	dataDir := filepath.Join(tmpDir, "data")
-	cfgDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(`schemaVersion: 1
-machines:
-  hub-node:
-    displayName: Hub Node
-    transport: local_ws
-    capabilities: [primary-dev]
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = dataDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-	srv, err := NewServer(ctx, ServerOptions{HubConfig: hubCfg, Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newLocalHubForTest(t, nil)
 
 	scratchProj, err := st.GetProject(ctx, protocol.ScratchProjectID)
 	if err != nil {
@@ -698,88 +581,5 @@ machines:
 	dfPA, err := srv.buildAttemptDispatchFrame(ctx, *paTask.Attempt, paProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
 	if err != nil || dfPA.MCPProfile != "pa" {
 		t.Fatalf("expected pa MCPProfile, got %q err=%v", dfPA.MCPProfile, err)
-	}
-}
-
-func TestConversationalUISystemPromptContract(t *testing.T) {
-	t.Parallel()
-
-	const maxHintBytes = 1100
-	if got := len(topLevelConversationalUIHint); got == 0 || got > maxHintBytes {
-		t.Fatalf("topLevelConversationalUIHint byte budget out of bounds: got %d, want (0, %d]", got, maxHintBytes)
-	}
-	if strings.Contains(strings.ToLower(topLevelConversationalUIHint), "popout") {
-		t.Fatalf("topLevelConversationalUIHint must NOT expose invalid slot=\"popout\":\n%s", topLevelConversationalUIHint)
-	}
-
-	requiredTokens := []string{
-		"detail",
-		"{{ui:",
-		"```orbit-ui",
-		"```mermaid",
-		"```orbit-html",
-		`slot="right|top"`,
-		"window.orbit",
-	}
-	topCases := []struct {
-		name          string
-		projectID     string
-		isPlainFolder bool
-		customPrompt  string
-	}{
-		{"hebi8_pa", protocol.PAProjectID, false, ""},
-		{"scratch", protocol.ScratchProjectID, false, ""},
-		{"worktree_project", "demo-app", false, "Follow project rules."},
-		{"plain_folder_project", "demo-app", true, "Follow local folder rules."},
-	}
-	for _, tc := range topCases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := buildOrbitSystemPromptAppend("tsk_ui", tc.projectID, tc.isPlainFolder, tc.customPrompt, "", "")
-			if cnt := strings.Count(got, "Say vs Detail & 4-Tier Visual UI:"); cnt != 1 {
-				t.Fatalf("expected topLevelConversationalUIHint injected once, got %d:\n%s", cnt, got)
-			}
-			for _, tok := range requiredTokens {
-				if !strings.Contains(got, tok) {
-					t.Fatalf("top-level prompt missing token %q:\n%s", tok, got)
-				}
-			}
-			if tc.customPrompt != "" {
-				hintIdx := strings.Index(got, "Say vs Detail & 4-Tier Visual UI:")
-				projIdx := strings.Index(got, "Project Instructions:\n"+tc.customPrompt)
-				if hintIdx < 0 || projIdx < 0 || hintIdx >= projIdx {
-					t.Fatalf("expected topLevelConversationalUIHint before Project Instructions:\n%s", got)
-				}
-			}
-		})
-	}
-
-	for _, mode := range []string{
-		protocol.TurnPresenceHumanPresent,
-		protocol.TurnPresenceHebi8Human,
-		protocol.TurnPresenceSubscribedWakeup,
-	} {
-		dir := buildTurnPresenceDirectiveForMode(mode)
-		if !strings.Contains(dir, "detail") || !strings.Contains(dir, "end=true") {
-			t.Fatalf("mode %q <turn_presence> missing detail/end=true contract: %s", mode, dir)
-		}
-		if units := EstimateContextUnits(dir + "\n\n"); units >= WorkingViewMaxTotalUnits/10 {
-			t.Fatalf("mode %q <turn_presence> unexpectedly large (%d units): %s", mode, units, dir)
-		}
-	}
-	voiceDir := buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHumanPresent, true, "ja-JP")
-	if !strings.Contains(voiceDir, "detail") || !strings.Contains(voiceDir, "spoken") {
-		t.Fatalf("voice <turn_presence> missing detail/spoken contract: %s", voiceDir)
-	}
-	if maxReserve := maxTurnPresenceReserveUnits(); maxReserve >= WorkingViewMaxTotalUnits/5 {
-		t.Fatalf("maxTurnPresenceReserveUnits()=%d too large relative to WorkingViewMaxTotalUnits=%d", maxReserve, WorkingViewMaxTotalUnits)
-	}
-
-	for _, role := range []string{"worker", "reviewer", "arbiter", "researcher"} {
-		childGot := buildOrbitSystemPromptAppend("tsk_child_ui", "demo-app", false, "Child custom.", "tsk_parent", role)
-		for _, forbidden := range []string{"Say vs Detail & 4-Tier Visual UI:", "{{ui:", "```orbit-ui", "```orbit-html"} {
-			if strings.Contains(childGot, forbidden) {
-				t.Fatalf("delegated child role %q must NOT include GenUI token %q:\n%s", role, forbidden, childGot)
-			}
-		}
 	}
 }

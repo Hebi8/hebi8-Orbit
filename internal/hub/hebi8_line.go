@@ -822,38 +822,53 @@ func (s *Server) hydrateRolloverStateCommittedIDs(
 	return state, nil
 }
 
-func (s *Server) handleHebi8Main(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+type hebi8CommittedSnapshot struct {
+	task    protocol.TaskSummary
+	dbState store.Hebi8RolloverState
+	line    *hebi8LineStore
+	nodes   []protocol.Hebi8LineNode
+	pins    []string
+}
+
+func (s *Server) loadHebi8CommittedSnapshot(ctx context.Context) (hebi8CommittedSnapshot, string, error) {
 	s.hebi8Mu.Lock()
+	defer s.hebi8Mu.Unlock()
+
 	task, err := s.ensureHebi8MainTask(ctx)
 	if err != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_MAIN", err.Error())
-		return
+		return hebi8CommittedSnapshot{}, "ERR_HEBI8_MAIN", err
 	}
-	dbState, stErr := s.store.GetHebi8RolloverState(ctx)
-	if stErr != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_STATE", stErr.Error())
-		return
+	dbState, err := s.store.GetHebi8RolloverState(ctx)
+	if err != nil {
+		return hebi8CommittedSnapshot{}, "ERR_HEBI8_STATE", err
 	}
 	line := s.hebi8Line()
-	dbState, stErr = s.hydrateRolloverStateCommittedIDs(ctx, task.TaskID, dbState, line)
-	if stErr != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", stErr.Error())
-		return
+	dbState, err = s.hydrateRolloverStateCommittedIDs(ctx, task.TaskID, dbState, line)
+	if err != nil {
+		return hebi8CommittedSnapshot{}, "ERR_HEBI8_LINE_LOAD", err
 	}
 	nodes, pins, err := line.LoadCommitted(dbState)
-	s.hebi8Mu.Unlock()
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err.Error())
+		return hebi8CommittedSnapshot{}, "ERR_HEBI8_LINE_LOAD", err
+	}
+	return hebi8CommittedSnapshot{
+		task:    task,
+		dbState: dbState,
+		line:    line,
+		nodes:   nodes,
+		pins:    pins,
+	}, "", nil
+}
+
+func (s *Server) handleHebi8Main(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	snap, errCode, err := s.loadHebi8CommittedSnapshot(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, errCode, err.Error())
 		return
 	}
 
-	lastEndNo := dbState.LastFoldedAttemptNo
-
-	pendingTurns, err := s.collectTaskRawTurns(ctx, task.TaskID, lastEndNo+1, 0)
+	pendingTurns, err := s.collectTaskRawTurns(ctx, snap.task.TaskID, snap.dbState.LastFoldedAttemptNo+1, 0)
 	if err != nil {
 		pendingTurns = nil
 	}
@@ -861,14 +876,14 @@ func (s *Server) handleHebi8Main(w http.ResponseWriter, r *http.Request) {
 	for _, t := range pendingTurns {
 		pendingChars += runeLen(t.UserPrompt) + runeLen(t.AssistantReply)
 	}
-	lineSummary := summarizeLineState(nodes, pins, len(pendingTurns), pendingChars)
-	lastTurnAt, updatedTopLevelCount, _ := s.store.GetHebi8ActivitySummary(ctx, task.TaskID)
+	lineSummary := summarizeLineState(snap.nodes, snap.pins, len(pendingTurns), pendingChars)
+	lastTurnAt, updatedTopLevelCount, _ := s.store.GetHebi8ActivitySummary(ctx, snap.task.TaskID)
 
 	writeJSON(w, http.StatusOK, protocol.Hebi8MainResponse{
-		Task:                      task,
+		Task:                      snap.task,
 		LineSummary:               lineSummary,
-		Nodes:                     nodes,
-		Pins:                      pins,
+		Nodes:                     snap.nodes,
+		Pins:                      snap.pins,
 		PendingTurnsSinceLastFold: len(pendingTurns),
 		PendingCharsSinceLastFold: pendingChars,
 		LastHebi8TurnAt:           lastTurnAt,
@@ -878,45 +893,23 @@ func (s *Server) handleHebi8Main(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHebi8Line(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	s.hebi8Mu.Lock()
-	task, err := s.ensureHebi8MainTask(ctx)
+	snap, errCode, err := s.loadHebi8CommittedSnapshot(ctx)
 	if err != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_MAIN", err.Error())
-		return
-	}
-	dbState, stErr := s.store.GetHebi8RolloverState(ctx)
-	if stErr != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_STATE", stErr.Error())
-		return
-	}
-	line := s.hebi8Line()
-	dbState, stErr = s.hydrateRolloverStateCommittedIDs(ctx, task.TaskID, dbState, line)
-	if stErr != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", stErr.Error())
-		return
-	}
-	nodes, pins, err := line.LoadCommitted(dbState)
-	s.hebi8Mu.Unlock()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err.Error())
+		writeAPIError(w, http.StatusInternalServerError, errCode, err.Error())
 		return
 	}
 
-	lastEndNo := dbState.LastFoldedAttemptNo
-	pendingTurns, _ := s.collectTaskRawTurns(ctx, task.TaskID, lastEndNo+1, 0)
+	pendingTurns, _ := s.collectTaskRawTurns(ctx, snap.task.TaskID, snap.dbState.LastFoldedAttemptNo+1, 0)
 	pendingChars := 0
 	for _, t := range pendingTurns {
 		pendingChars += runeLen(t.UserPrompt) + runeLen(t.AssistantReply)
 	}
 
 	writeJSON(w, http.StatusOK, protocol.Hebi8LineResponse{
-		TaskID:                    task.TaskID,
-		Nodes:                     nodes,
-		Pins:                      pins,
-		LineSummary:               summarizeLineState(nodes, pins, len(pendingTurns), pendingChars),
+		TaskID:                    snap.task.TaskID,
+		Nodes:                     snap.nodes,
+		Pins:                      snap.pins,
+		LineSummary:               summarizeLineState(snap.nodes, snap.pins, len(pendingTurns), pendingChars),
 		PendingTurnsSinceLastFold: len(pendingTurns),
 		PendingCharsSinceLastFold: pendingChars,
 	})
@@ -1187,32 +1180,14 @@ func (s *Server) handleHebi8Expand(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	s.hebi8Mu.Lock()
-	task, err := s.ensureHebi8MainTask(ctx)
+	snap, errCode, err := s.loadHebi8CommittedSnapshot(ctx)
 	if err != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_MAIN", err.Error())
+		writeAPIError(w, http.StatusInternalServerError, errCode, err.Error())
 		return
 	}
-	dbState, stErr := s.store.GetHebi8RolloverState(ctx)
-	if stErr != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_STATE", stErr.Error())
-		return
-	}
-	line := s.hebi8Line()
-	dbState, stErr = s.hydrateRolloverStateCommittedIDs(ctx, task.TaskID, dbState, line)
-	if stErr != nil {
-		s.hebi8Mu.Unlock()
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", stErr.Error())
-		return
-	}
-	nodes, _, err := line.LoadCommitted(dbState)
-	s.hebi8Mu.Unlock()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "ERR_HEBI8_LINE_LOAD", err.Error())
-		return
-	}
+	task := snap.task
+	line := snap.line
+	nodes := snap.nodes
 
 	nodeMap := make(map[string]protocol.Hebi8LineNode, len(nodes))
 	for _, n := range nodes {
@@ -1623,15 +1598,11 @@ func (s *Server) mirrorHebi8ParticipatedEventsToBus(ctx context.Context, events 
 	}
 }
 
-// buildHebi8FoldOpeningForAttempt builds the deterministic 6-part Fold-Rollover opening when
+// buildHebi8FoldOpeningForAttemptWithBudget builds the deterministic 6-part Fold-Rollover opening when
 // the Hebi8 main task starts its fresh ACP session turn after a fold.
 // Returns ("", false, nil) if no fold opening should be injected for this attempt.
 // Propagates errors when required committed node summaries or historical turns cannot be read,
 // so a mutilated opening is never silently dispatched.
-func (s *Server) buildHebi8FoldOpeningForAttempt(ctx context.Context, att store.AttemptRecord) (string, bool, error) {
-	return s.buildHebi8FoldOpeningForAttemptWithBudget(ctx, att, WorkingViewMaxTotalUnits)
-}
-
 func (s *Server) buildHebi8FoldOpeningForAttemptWithBudget(ctx context.Context, att store.AttemptRecord, maxEnvelopeUnits int) (string, bool, error) {
 	if att.ProjectID != protocol.PAProjectID {
 		return "", false, nil

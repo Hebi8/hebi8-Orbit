@@ -220,13 +220,6 @@ func isUpToDate(current string, latest *protocol.ReleaseInfo) bool {
 	return ok && cmp >= 0
 }
 
-func isUpdateAvailable(current string, latest *protocol.ReleaseInfo) bool {
-	if latest == nil || latest.Tag == "" {
-		return false
-	}
-	return !isUpToDate(current, latest)
-}
-
 func applyStoredNodeState(n *protocol.NodeUpdateStatus, old protocol.NodeUpdateStatus, tag string) bool {
 	if tag != "" && old.TargetVersion != "" && old.TargetVersion != tag {
 		return false

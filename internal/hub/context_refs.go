@@ -96,21 +96,11 @@ func (s *Server) decorateAttemptPrompt(
 	return strings.Join(parts, "\n\n")
 }
 
-// decorateAttemptPromptForAttempt decorates the prompt for an attempt, injecting:
+// decorateAttemptPromptWithMeta decorates the prompt for an attempt, injecting:
 // - A compact single-line Owner Presence notice when non-online and not yet seen by this session;
 // - The deterministic 6-section Hebi8 Fold-Rollover opening on the first fresh-session turn after a fold;
 // - Otherwise the standard workspace snapshot on the very first Hebi8 turn (attemptNo == 1);
 // - Plus any explicitly referenced conversations.
-func (s *Server) decorateAttemptPromptForAttempt(
-	ctx context.Context,
-	att store.AttemptRecord,
-	rawPrompt string,
-	refs []protocol.ReferencedTaskMeta,
-) (string, error) {
-	dec, err := s.decorateAttemptPromptWithMeta(ctx, att, rawPrompt, refs)
-	return dec.prompt, err
-}
-
 func (s *Server) decorateAttemptPromptWithMeta(
 	ctx context.Context,
 	att store.AttemptRecord,
@@ -285,10 +275,6 @@ func isHumanInitiatedHebi8Attempt(att store.AttemptRecord, rawPrompt string) boo
 			att.TriggerKind == protocol.TriggerRetry
 	}
 	return actorKind == string(protocol.ActorHuman)
-}
-
-func (s *Server) buildHebi8ParticipatedInboxBlock(ctx context.Context) (string, map[string]int64) {
-	return s.buildHebi8ParticipatedInboxBlockWithMaxUnits(ctx, 0)
 }
 
 // buildHebi8ParticipatedInboxBlockWithMaxUnits formats <hebi8_participated_inbox> bounded by BOTH
@@ -663,18 +649,13 @@ func buildActiveDecisionsDeltaBlock(
 	return "", latestSeq
 }
 
-// buildCrossAdapterDeltaBlock formats missed terminal turns produced by other ACP sessions
+// buildCrossAdapterDeltaBlockWithMeta formats missed terminal turns produced by other ACP sessions
 // on the same task into a compact <cross_adapter_delta> block strictly bounded to <= 6000 runes,
 // AND independently syncs same-adapter <active_decisions> deltas (including explicit release-to-empty
 // markers) whenever confirmed decisions changed since this session's last_synced_decision_seq watermark.
 // When starting a brand-new underlying ACP session on a switched adapter (ProviderSessionID == ""
 // and SessionLastSyncedAttemptNo == 0), it renders the Unified Compact Fresh-Instance Working View
 // (<= 5,000 units) inside <cross_adapter_delta ... view="working_view_v1">.
-func (s *Server) buildCrossAdapterDeltaBlock(ctx context.Context, att store.AttemptRecord, existingPromptText string) string {
-	delta, _, _ := s.buildCrossAdapterDeltaBlockWithMeta(ctx, att, existingPromptText)
-	return delta
-}
-
 // The final result indicates that this delta already contains a complete fresh-session Working View.
 func (s *Server) buildCrossAdapterDeltaBlockWithMeta(ctx context.Context, att store.AttemptRecord, existingPromptText string) (string, int64, bool) {
 	turns, watermark, err := s.store.ListCrossAdapterDeltaTurns(ctx, att)

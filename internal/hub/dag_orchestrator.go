@@ -577,22 +577,15 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			}
 			// Bind reviewer_task_id and clear pending_step atomically INSIDE store.CreateTask BEFORE
 			// attempt.dispatch is sent to the Runner, eliminating the fast-finishing reviewer race.
-			_, _, _, _, cErr := s.createTaskInternalWithReviewGate(
-				ctx,
-				workerTask.ProjectID,
-				revReq,
-				protocol.ActorSystem,
-				"review_gate:"+gate.WorkerTaskID,
-				"",
-				nil,
-				nil,
-				nil,
-				&store.ReviewGateBindSpec{
+			_, _, _, _, cErr := s.createTaskInternal(ctx, workerTask.ProjectID, revReq, createTaskOptions{
+				ActorKind: protocol.ActorSystem,
+				ActorID:   "review_gate:" + gate.WorkerTaskID,
+				ReviewGateBind: &store.ReviewGateBindSpec{
 					WorkerTaskID:         gate.WorkerTaskID,
 					ExpectedRound:        gate.CurrentRound,
 					ParentFullPermission: gateParentFull,
 				},
-			)
+			})
 			if cErr != nil {
 				reason := fmt.Sprintf("failed to spawn reviewer: %v", cErr)
 				log.Printf("hub dag: review gate %s spawn reviewer failed: %v", gate.WorkerTaskID, cErr)
@@ -602,30 +595,27 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 		}
 
 		// Round 2+: reuse the existing live sibling Reviewer session and clear pending_step atomically.
-		_, _, _, _, fErr := s.followupTaskInternalWithReviewGate(
+		_, _, _, _, fErr := s.followupTaskInternal(
 			ctx,
 			reviewerID,
 			protocol.FollowupTaskRequest{
 				Message: reviewPrompt,
 				Mode:    protocol.FollowupModeQueue,
 			},
-			protocol.TriggerFollowup,
-			protocol.ActorSystem,
-			"review_gate:"+gate.WorkerTaskID,
-			map[string]any{
-				"reviewInputDeliveryId":  resCtx.DeliveryID,
-				"reviewGateWorkerTaskId": gate.WorkerTaskID,
-				"reviewGateRound":        gate.CurrentRound,
-			},
-			nil,
-			nil,
-			nil,
-			nil,
-			&store.ReviewGateStepClearSpec{
-				WorkerTaskID:        gate.WorkerTaskID,
-				ExpectedState:       "in_review",
-				ExpectedRound:       gate.CurrentRound,
-				ExpectedPendingStep: "spawn_or_wake_reviewer",
+			followupTaskOptions{
+				ActorKind: protocol.ActorSystem,
+				ActorID:   "review_gate:" + gate.WorkerTaskID,
+				PayloadExtra: map[string]any{
+					"reviewInputDeliveryId":  resCtx.DeliveryID,
+					"reviewGateWorkerTaskId": gate.WorkerTaskID,
+					"reviewGateRound":        gate.CurrentRound,
+				},
+				ReviewGateClear: &store.ReviewGateStepClearSpec{
+					WorkerTaskID:        gate.WorkerTaskID,
+					ExpectedState:       "in_review",
+					ExpectedRound:       gate.CurrentRound,
+					ExpectedPendingStep: "spawn_or_wake_reviewer",
+				},
 			},
 		)
 		if fErr != nil {
@@ -637,30 +627,27 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 	case gate.State == "revising" && gate.PendingStep == "wake_worker_revise":
 		prevWorkerAttID, _, _, _ := s.store.GetLatestSucceededAttemptForTask(ctx, gate.WorkerTaskID)
 		revisionPrompt := buildReviewGateRevisionPrompt(gate, gate.LastVerdictSummary)
-		_, _, _, _, fErr := s.followupTaskInternalWithReviewGate(
+		_, _, _, _, fErr := s.followupTaskInternal(
 			ctx,
 			gate.WorkerTaskID,
 			protocol.FollowupTaskRequest{
 				Message: revisionPrompt,
 				Mode:    protocol.FollowupModeQueue,
 			},
-			protocol.TriggerFollowup,
-			protocol.ActorSystem,
-			"review_gate:"+gate.ReviewerTaskID,
-			map[string]any{
-				"reviewGateReviewerTaskId": gate.ReviewerTaskID,
-				"reviewGateRound":          gate.CurrentRound,
-			},
-			nil,
-			nil,
-			nil,
-			nil,
-			&store.ReviewGateStepClearSpec{
-				WorkerTaskID:           gate.WorkerTaskID,
-				ExpectedState:          "revising",
-				ExpectedRound:          gate.CurrentRound,
-				ExpectedPendingStep:    "wake_worker_revise",
-				SkipWorkerAttemptNotif: prevWorkerAttID,
+			followupTaskOptions{
+				ActorKind: protocol.ActorSystem,
+				ActorID:   "review_gate:" + gate.ReviewerTaskID,
+				PayloadExtra: map[string]any{
+					"reviewGateReviewerTaskId": gate.ReviewerTaskID,
+					"reviewGateRound":          gate.CurrentRound,
+				},
+				ReviewGateClear: &store.ReviewGateStepClearSpec{
+					WorkerTaskID:           gate.WorkerTaskID,
+					ExpectedState:          "revising",
+					ExpectedRound:          gate.CurrentRound,
+					ExpectedPendingStep:    "wake_worker_revise",
+					SkipWorkerAttemptNotif: prevWorkerAttID,
+				},
 			},
 		)
 		if fErr != nil {
@@ -763,18 +750,14 @@ func (s *Server) executeReviewGatePendingStep(ctx context.Context, initial store
 			InputDeliveryID:      resCtx.DeliveryID,
 			IdempotencyKey:       fmt.Sprintf("revgate:%s:arbiter", gate.WorkerTaskID),
 		}
-		_, _, _, _, cErr := s.createTaskInternalWithReviewGateArbiter(
-			ctx,
-			workerTask.ProjectID,
-			arbReq,
-			protocol.ActorSystem,
-			"review_gate:"+gate.WorkerTaskID,
-			"",
-			&store.ReviewGateArbiterBindSpec{
+		_, _, _, _, cErr := s.createTaskInternal(ctx, workerTask.ProjectID, arbReq, createTaskOptions{
+			ActorKind: protocol.ActorSystem,
+			ActorID:   "review_gate:" + gate.WorkerTaskID,
+			ArbiterBind: &store.ReviewGateArbiterBindSpec{
 				WorkerTaskID:         gate.WorkerTaskID,
 				ParentFullPermission: gateParentFull,
 			},
-		)
+		})
 		if cErr != nil {
 			failOpenEscalation(fmt.Sprintf("failed to spawn arbiter: %v", cErr))
 		}
@@ -865,6 +848,36 @@ func appendContractBoundsSection(b *strings.Builder, closedDecisions, allowedFil
 	}
 }
 
+func appendReviewContextSections(
+	b *strings.Builder,
+	workerTask protocol.TaskSummary,
+	resCtx store.ChildResultContext,
+	gate store.TaskReviewGateRecord,
+	anatomy string,
+	violations []string,
+) {
+	fmt.Fprintf(b, "## Worker 目标\n%s\n\n", strings.TrimSpace(workerTask.Goal))
+	appendContractBoundsSection(b, gate.ClosedDecisions, gate.AllowedFiles)
+	if strings.TrimSpace(gate.Rubric) != "" {
+		fmt.Fprintf(b, "## 审查标准（Rubric）\n%s\n\n", strings.TrimSpace(gate.Rubric))
+	}
+	if resCtx.DeliveryID != "" || resCtx.FilesChanged > 0 || strings.TrimSpace(anatomy) != "" {
+		b.WriteString("## 客观变更骨架（Delivery Anatomy）\n")
+		if resCtx.DeliveryID != "" {
+			fmt.Fprintf(b, "- Delivery ID: `%s` (%d files, +%d -%d)\n", resCtx.DeliveryID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
+		} else if resCtx.FilesChanged > 0 {
+			fmt.Fprintf(b, "- 变更统计: %d files (+%d -%d)\n", resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
+		}
+		if strings.TrimSpace(anatomy) != "" {
+			b.WriteString(strings.TrimSpace(anatomy) + "\n")
+		}
+		if len(violations) > 0 && !strings.Contains(anatomy, "Boundary violations") {
+			fmt.Fprintf(b, "- ⚠️ 越界文件警告 (outside allowed_files): %s\n", strings.Join(violations, ", "))
+		}
+		b.WriteString("\n")
+	}
+}
+
 func buildReviewGateReviewerPrompt(
 	workerTask protocol.TaskSummary,
 	resCtx store.ChildResultContext,
@@ -875,26 +888,7 @@ func buildReviewGateReviewerPrompt(
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Orbit Review Gate · Round %d/%d]\n", gate.CurrentRound, gate.MaxRounds)
 	fmt.Fprintf(&b, "请只读审查同级 Worker 会话 `%s`（%s）的第 %d 轮产出。\n\n", workerTask.TaskID, workerTask.Title, gate.CurrentRound)
-	fmt.Fprintf(&b, "## Worker 目标\n%s\n\n", strings.TrimSpace(workerTask.Goal))
-	appendContractBoundsSection(&b, gate.ClosedDecisions, gate.AllowedFiles)
-	if strings.TrimSpace(gate.Rubric) != "" {
-		fmt.Fprintf(&b, "## 审查标准（Rubric）\n%s\n\n", strings.TrimSpace(gate.Rubric))
-	}
-	if resCtx.DeliveryID != "" || resCtx.FilesChanged > 0 || strings.TrimSpace(anatomy) != "" {
-		b.WriteString("## 客观变更骨架（Delivery Anatomy）\n")
-		if resCtx.DeliveryID != "" {
-			fmt.Fprintf(&b, "- Delivery ID: `%s` (%d files, +%d -%d)\n", resCtx.DeliveryID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
-		} else if resCtx.FilesChanged > 0 {
-			fmt.Fprintf(&b, "- 变更统计: %d files (+%d -%d)\n", resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
-		}
-		if strings.TrimSpace(anatomy) != "" {
-			b.WriteString(strings.TrimSpace(anatomy) + "\n")
-		}
-		if len(violations) > 0 && !strings.Contains(anatomy, "Boundary violations") {
-			fmt.Fprintf(&b, "- ⚠️ 越界文件警告 (outside allowed_files): %s\n", strings.Join(violations, ", "))
-		}
-		b.WriteString("\n")
-	}
+	appendReviewContextSections(&b, workerTask, resCtx, gate, anatomy, violations)
 	summary := strings.TrimSpace(resCtx.Reply)
 	if summary == "" {
 		summary = strings.TrimSpace(resCtx.DeliverySummary)
@@ -942,26 +936,7 @@ func buildReviewGateArbiterPrompt(
 	fmt.Fprintf(&b, "[Orbit Review Gate · 第三方异构仲裁（1-Shot Read-Only Arbiter）]\n")
 	fmt.Fprintf(&b, "Worker `%s`（%s）与 Reviewer `%s`（%s）在第 %d/%d 轮审查中存在分歧。你是独立第三方只读仲裁者，仅运行本 1 轮，严禁修改仓库文件；请严格对照共通契约与客观变更骨架给出清晰裁决，供主线程一次性终验拍板。\n\n",
 		workerTask.TaskID, workerTask.Title, gate.ReviewerTaskID, gate.Adapter, gate.CurrentRound, gate.MaxRounds)
-	fmt.Fprintf(&b, "## Worker 目标\n%s\n\n", strings.TrimSpace(workerTask.Goal))
-	appendContractBoundsSection(&b, gate.ClosedDecisions, gate.AllowedFiles)
-	if strings.TrimSpace(gate.Rubric) != "" {
-		fmt.Fprintf(&b, "## 审查标准（Rubric）\n%s\n\n", strings.TrimSpace(gate.Rubric))
-	}
-	if resCtx.DeliveryID != "" || resCtx.FilesChanged > 0 || strings.TrimSpace(anatomy) != "" {
-		b.WriteString("## 客观变更骨架（Delivery Anatomy）\n")
-		if resCtx.DeliveryID != "" {
-			fmt.Fprintf(&b, "- Delivery ID: `%s` (%d files, +%d -%d)\n", resCtx.DeliveryID, resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
-		} else if resCtx.FilesChanged > 0 {
-			fmt.Fprintf(&b, "- 变更统计: %d files (+%d -%d)\n", resCtx.FilesChanged, resCtx.Insertions, resCtx.Deletions)
-		}
-		if strings.TrimSpace(anatomy) != "" {
-			b.WriteString(strings.TrimSpace(anatomy) + "\n")
-		}
-		if len(violations) > 0 && !strings.Contains(anatomy, "Boundary violations") {
-			fmt.Fprintf(&b, "- ⚠️ 越界文件警告 (outside allowed_files): %s\n", strings.Join(violations, ", "))
-		}
-		b.WriteString("\n")
-	}
+	appendReviewContextSections(&b, workerTask, resCtx, gate, anatomy, violations)
 	if strings.TrimSpace(gate.LastVerdictSummary) != "" {
 		fmt.Fprintf(&b, "## Reviewer 阻断意见（`%s`）\n%s\n\n", gate.ReviewerTaskID, strings.TrimSpace(gate.LastVerdictSummary))
 	}
@@ -1470,7 +1445,6 @@ func (s *Server) RecoverPendingOrchestration(ctx context.Context) {
 	s.recoverQuietDelegationEdges(ctx)
 	s.retryUndeliveredDelegationEdges(ctx)
 	s.retryUndeliveredWakeGates(ctx)
-	s.reconcilePendingTaskReactions(ctx)
 }
 
 func (s *Server) recoverQuietDelegationEdges(ctx context.Context) {

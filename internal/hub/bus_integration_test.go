@@ -1703,7 +1703,7 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 		t.Fatalf("attempt.PromptText must stay clean for UI bubbles, got %q", tlPA0.Attempts[len(tlPA0.Attempts)-1].PromptText)
 	}
 
-	// 3. Single-emoji reaction referencing inboundID records user_reaction; ordinary text reply records bus_say.
+	// 3. Single-emoji bus_say referencing inboundID delivers a normal bus_say bubble (reactions retired).
 	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
 		"callerTaskId":    hebiID,
 		"callerAttemptId": dfPA1.AttemptID,
@@ -1713,12 +1713,12 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 		"idempotency_key": "hebi-react-1",
 	})
 	if code != http.StatusOK {
-		t.Fatalf("single-emoji reaction on inbound_message = %d: %s", code, string(raw))
+		t.Fatalf("single-emoji bus-say on inbound_message = %d: %s", code, string(raw))
 	}
 	var reactOut map[string]any
 	_ = json.Unmarshal(raw, &reactOut)
-	if reactOut["delivered"] != "user_reaction" || reactOut["target_id"] != inboundID {
-		t.Fatalf("expected user_reaction anchored on %s, got %+v", inboundID, reactOut)
+	if reactOut["delivered"] != "user" {
+		t.Fatalf("expected normal bus_say delivery (delivered=user), got %+v", reactOut)
 	}
 
 	// 4. Send initial bus_say bubble, then edit in-place, then chain-edit by revision_event_id with end=true.
@@ -1738,19 +1738,6 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	origEventID, _ := sayOrig["event_id"].(string)
 	if origEventID == "" {
 		t.Fatalf("missing orig event_id: %+v", sayOrig)
-	}
-
-	// Pairing edit_of with single-emoji reverse reaction correlation must return 400 ERR_INVALID_INPUT.
-	code, raw = env.doRunnerDelegate(t, "bus-say", map[string]any{
-		"callerTaskId":    hebiID,
-		"callerAttemptId": dfPA1.AttemptID,
-		"to":              "user",
-		"edit_of":         origEventID,
-		"reply_to":        inboundID,
-		"body":            "👀",
-	})
-	if code != http.StatusBadRequest || !strings.Contains(string(raw), "ERR_INVALID_INPUT") {
-		t.Fatalf("expected 400 ERR_INVALID_INPUT when pairing edit_of with single-emoji reaction, got %d: %s", code, string(raw))
 	}
 
 	// Non-user target with edit_of -> 400 ERR_INVALID_INPUT.
@@ -1862,9 +1849,6 @@ func TestBusSayEditOfInboundMessageAndHebi8HiddenChild(t *testing.T) {
 	}
 	if tlPA1.ReplyEventIDs[dfPA1.AttemptID] != origEventID {
 		t.Fatalf("expected replyEventId=%s, got %+v", origEventID, tlPA1.ReplyEventIDs)
-	}
-	if ok, err := env.st.ValidateTaskReactionTarget(ctx, hebiID, origEventID); !ok || err != nil {
-		t.Fatalf("expected origEventID valid reaction target, got ok=%v err=%v", ok, err)
 	}
 	tr1, err := env.st.GetTaskTranscript(ctx, hebiID, 5)
 	if err != nil || len(tr1.Turns) == 0 || tr1.Turns[len(tr1.Turns)-1].Reply != "Dispatched a hidden helper on demo-app; I'll ping you once it reports back." {

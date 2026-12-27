@@ -32,6 +32,52 @@ func (f funcRyugiRunner) Run(ctx context.Context, args ...string) ([]byte, error
 	return f.fn(ctx, args...)
 }
 
+func newSSHRyugiTestHub(t *testing.T, dataDir, cfgDir, machinesYAML, projectsYAML string, optsFn func(*hub.ServerOptions)) (*hub.Server, *store.Store, protocol.HubConfig) {
+	t.Helper()
+	ctx := t.Context()
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if cfgDir != "" {
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if machinesYAML != "" {
+			if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if projectsYAML != "" {
+			if err := os.WriteFile(filepath.Join(cfgDir, "projects.yaml"), []byte(projectsYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	hubCfg := protocol.DefaultHubConfig()
+	hubCfg.DataDir = dataDir
+	hubCfg.ConfigDir = cfgDir
+	hubCfg.DevOpen = true
+	opts := hub.ServerOptions{
+		HubConfig:      hubCfg,
+		Store:          st,
+		DisableAutoBus: true,
+	}
+	if optsFn != nil {
+		optsFn(&opts)
+	}
+	srv, err := hub.NewServer(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Shutdown)
+	return srv, st, hubCfg
+}
+
 func TestDefaultRyugiPortIsolated(t *testing.T) {
 	t.Parallel()
 	cfg := protocol.DefaultHubConfig()
@@ -44,16 +90,6 @@ func TestHubSSHCandidatesLoopbackVsRemote(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	st, err := store.Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfgDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	machinesYAML := `schemaVersion: 1
 machines:
   gpu-box:
@@ -62,10 +98,6 @@ machines:
     tailscaleHost: gpu-box.example.ts.net
     capabilities: [gpu]
 `
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	sshDir := filepath.Join(tmpDir, "ssh")
 	if err := os.MkdirAll(sshDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -74,20 +106,7 @@ machines:
 	if err := os.WriteFile(sshCfgPath, []byte("Host gpu-alias\n  HostName gpu-box.example.ts.net\n  User dev\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = tmpDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig: hubCfg,
-		Store:     st,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newSSHRyugiTestHub(t, tmpDir, filepath.Join(tmpDir, "config"), machinesYAML, "", nil)
 	srv.SetSSHConfigOptions(sshcfg.MatchOptions{
 		ConfigPath:     sshCfgPath,
 		SSHDir:         sshDir,
@@ -139,24 +158,7 @@ func TestHubTaskArchiveCancelActiveAndDeleteAPI(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	st, err := store.Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = tmpDir
-	hubCfg.DevOpen = true
-
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{
-		HubConfig: hubCfg,
-		Store:     st,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newSSHRyugiTestHub(t, tmpDir, "", "", "", nil)
 
 	// Create an active _scratch task
 	created, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -631,25 +633,11 @@ func TestHubDeleteTaskIgnoresForgedExternalFrozenDir(t *testing.T) {
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
 	outsideDir := filepath.Join(tmpDir, "outside-secret")
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	secretFile := filepath.Join(outsideDir, "important.txt")
 	if err := os.WriteFile(secretFile, []byte("DO_NOT_DELETE"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfgDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	machinesYAML := `schemaVersion: 1
@@ -659,18 +647,8 @@ machines:
     transport: local_ws
     capabilities: [primary-dev]
 `
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = dataDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{HubConfig: hubCfg, Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	cfgDir := filepath.Join(tmpDir, "config")
+	srv, st, hubCfg := newSSHRyugiTestHub(t, dataDir, cfgDir, machinesYAML, "", nil)
 
 	cr, err := st.CreateTask(ctx, store.CreateTaskParams{
 		ProjectID:          protocol.ScratchProjectID,
@@ -962,28 +940,7 @@ projects:
         machine: dev-node
         repoPath: %s
 `, workRepo)
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "projects.yaml"), []byte(projectsYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = dataDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{HubConfig: hubCfg, Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newSSHRyugiTestHub(t, dataDir, cfgDir, machinesYAML, projectsYAML, nil)
 
 	// 1. Seed task 1 with delivery dlv_reuse_outbox and delete it while disk removal fails -> remains in pending_delivery_cleanups.
 	t1, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -1183,28 +1140,7 @@ projects:
         machine: dev-node
         repoPath: %s
 `, workRepo)
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "projects.yaml"), []byte(projectsYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := store.Open(ctx, filepath.Join(dataDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = dataDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{HubConfig: hubCfg, Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newSSHRyugiTestHub(t, dataDir, cfgDir, machinesYAML, projectsYAML, nil)
 
 	// Seed existing task owning dlv_race_gap + old frozen dir (NOT deleted yet -> pending_delivery_cleanups is empty during precheck!).
 	tOld, err := st.CreateTask(ctx, store.CreateTaskParams{
@@ -1609,16 +1545,6 @@ func TestHubArchiveProtectsActiveHebi8MainAndDispatchedAttempts(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	st, err := store.Open(ctx, filepath.Join(tmpDir, "orbit.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfgDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	machinesYAML := `schemaVersion: 1
 machines:
   dev-node:
@@ -1626,18 +1552,7 @@ machines:
     transport: local_ws
     capabilities: [primary-dev]
 `
-	if err := os.WriteFile(filepath.Join(cfgDir, "machines.yaml"), []byte(machinesYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hubCfg := protocol.DefaultHubConfig()
-	hubCfg.DataDir = tmpDir
-	hubCfg.ConfigDir = cfgDir
-	hubCfg.DevOpen = true
-	srv, err := hub.NewServer(ctx, hub.ServerOptions{HubConfig: hubCfg, Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Shutdown()
+	srv, st, _ := newSSHRyugiTestHub(t, tmpDir, filepath.Join(tmpDir, "config"), machinesYAML, "", nil)
 
 	// 1. Hebi8 main task with an active attempt MUST return 409 ERR_FORBIDDEN on archive(cancelActive:true)
 	//    AND must NOT cancel its active attempt!

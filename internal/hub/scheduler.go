@@ -525,27 +525,6 @@ func (s *Server) resolveWorktreeRoot(proj protocol.ProjectView, anchor protocol.
 	return filepath.Join(cfg.DataDir, "worktrees", proj.ProjectID)
 }
 
-func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
-	if att.TriggerKind == protocol.TriggerChildResult {
-		return false
-	}
-	if strings.TrimSpace(att.BusWakeReason) != "" || strings.TrimSpace(att.BusWakeTicketID) != "" {
-		return false
-	}
-	if strings.TrimSpace(parentTaskID) != "" && (att.AttemptNo <= 1 || att.TriggerKind == protocol.TriggerInitial) {
-		return false
-	}
-	if att.InitiatorActorKind != "" {
-		return att.InitiatorActorKind == protocol.ActorHuman
-	}
-	view := att.AttemptView
-	store.ProjectAttemptInitiatorForView(&view, att.TriggerPayloadJSON, parentTaskID, "", "", "")
-	if view.BusWakeReason != "" || view.BusWakeTicketID != "" {
-		return false
-	}
-	return view.InitiatorActorKind == protocol.ActorHuman
-}
-
 const topLevelConversationalUIHint = "\n\nSay vs Detail & 4-Tier Visual UI:\n" +
 	"- bus_say(to=\"user\"): keep body short (1-3 sentences; spoken by TTS in Voice Mode); put tables, code, breakdowns, diagrams, or UI in repeatable full-width detail (skip orbit-ui/orbit-html in Voice Mode).\n" +
 	"- 1) Inline choice (body/detail): {{ui:seg id=m options=\"A|B*\" label=M}}, {{ui:toggle id=f label=F value=true}}, {{ui:num id=n min=1 max=9 step=1 value=4 unit=x}}, {{ui:action id=go label=Go mode=sync}} (async=stage,sync=followup,inbox=no-wake).\n" +
@@ -591,7 +570,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 	case isPA:
 		base += "\n\nHebi8 Conversational Hub Contract (SNS Bubbles, Detail & Three-Way Routing):\n" +
 			"- Communicate with the user via `bus_say(to=\"user\", body=..., detail=...)` (zero user-facing prose outside `bus_say`): keep `body` as a crisp 1-3 sentence conversational bubble and put structured tables, code, multi-section breakdowns, `mermaid` diagrams, or UI blocks in full-width `detail` (repeatable mid-turn, with or without `body`). Mark the concluding `bus_say` with `end=true` and close the model turn with a single brief non-empty status token (e.g. `Done.`, which Orbit folds silently without notifying the user; if `bus_say` is unavailable, answer in your final response).\n" +
-			"- Bubble editing & replies: pass `edit_of` with an earlier `bus_say` `event_id` to update that message in place after `bus_read` follow-ups or quick checks instead of leaving stale bubbles; pass `reply_to` referencing `<inbound_message id=\"...\" />` or a mailbox `msg_id` (including single-emoji 👍/👀/❌ reactions).\n" +
+			"- Bubble editing & replies: pass `edit_of` with an earlier `bus_say` `event_id` to update that message in place after `bus_read` follow-ups or quick checks instead of leaving stale bubbles; pass `reply_to` referencing `<inbound_message id=\"...\" />` or a mailbox `msg_id`.\n" +
 			"- Action-before-promise: execute write/spawn tools and confirm they succeed BEFORE promising or reporting completion in `bus_say`.\n" +
 			"- Three-way routing:\n" +
 			"  1. Everyday chat, quick answers, and lightweight lookups: reply directly in `bus_say(to=\"user\", ..., end=true)` bubbles.\n" +
@@ -742,19 +721,6 @@ func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenL
 		return dir
 	}
 	return strings.TrimSuffix(dir, closeTag) + clause + closeTag
-}
-
-func buildTurnPresenceDirective(projectID string, isHumanTurn bool) string {
-	if projectID == protocol.PAProjectID {
-		if isHumanTurn {
-			return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHebi8Human)
-		}
-		return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHebi8Patrol)
-	}
-	if isHumanTurn {
-		return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceHumanPresent)
-	}
-	return buildTurnPresenceDirectiveForMode(protocol.TurnPresenceUnattended)
 }
 
 // splitTrailingTurnPresence splits a complete trailing <turn_presence mode="...">...</turn_presence>

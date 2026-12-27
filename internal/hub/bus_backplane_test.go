@@ -370,13 +370,16 @@ func TestBusAdminReadRequestsAreStrictlyPassive(t *testing.T) {
 	}
 }
 
-func TestBackplaneStatusMissingHealthAndReactionUpstreamError(t *testing.T) {
+func TestBackplaneStatusMissingHealth(t *testing.T) {
 	t.Parallel()
 	st := backplaneStatus(map[string]any{"enabled": true, "healthy": true})
 	if !st.Enabled || !st.Healthy || st.Fenced != nil {
 		t.Fatalf("unexpected status on missing health struct: %+v", st)
 	}
+}
 
+func TestBusOfflineArchiveDeleteDirtySyncAndTombstoneClear(t *testing.T) {
+	t.Parallel()
 	s := newTransportHub(t)
 	ctx := t.Context()
 	if err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -385,47 +388,129 @@ func TestBackplaneStatusMissingHealthAndReactionUpstreamError(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cr, err := s.store.CreateTask(ctx, store.CreateTaskParams{
-		ProjectID: "orbit", Goal: "Reaction upstream test",
+
+	// 1. Permanently disabled bus (DisableAutoBus=true, not configured): must not enqueue dirty tasks.
+	s.bus.cfg.DisableAutoBus = true
+	disabledTask, err := s.store.CreateTask(ctx, store.CreateTaskParams{ProjectID: "orbit", Goal: "Disabled bus archive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/tasks/"+disabledTask.Task.TaskID+"/archive", strings.NewReader(`{}`))
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Orbit-Request", "1")
+	r.Header.Set("X-Orbit-Dev-Token", "test")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive disabled-bus task: %d %s", w.Code, w.Body.String())
+	}
+	if len(s.bus.dirtySyncTasks) != 0 {
+		t.Fatalf("disabled bus must not record dirty sync tasks, got %v", s.bus.dirtySyncTasks)
+	}
+
+	// 2. Configured bus temporarily offline: archive tree + permanent delete both enqueue dirty syncs.
+	s.bus.configured = true
+	s.bus.enabled = false
+
+	parentRes, err := s.store.CreateTask(ctx, store.CreateTaskParams{ProjectID: "orbit", Goal: "Parent offline archive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childRes, err := s.store.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID: "orbit", ParentTaskID: parentRes.Task.TaskID, Goal: "Child offline archive",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var readCode atomic.Int32
-	readCode.Store(http.StatusServiceUnavailable)
+	deletedRes, err := s.store.CreateTask(ctx, store.CreateTaskParams{ProjectID: "orbit", Goal: "Offline delete"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, call := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/tasks/" + parentRes.Task.TaskID + "/archive", `{}`},
+		{http.MethodDelete, "/api/tasks/" + deletedRes.Task.TaskID, ""},
+	} {
+		req := httptest.NewRequest(call.method, call.path, strings.NewReader(call.body))
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Orbit-Request", "1")
+		req.Header.Set("X-Orbit-Dev-Token", "test")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: got %d: %s", call.method, call.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, id := range []string{parentRes.Task.TaskID, childRes.Task.TaskID, deletedRes.Task.TaskID} {
+		if _, ok := s.bus.dirtySyncTasks[id]; !ok {
+			t.Fatalf("expected task %s in dirtySyncTasks while busd offline, got %v", id, s.bus.dirtySyncTasks)
+		}
+	}
+
+	// 3. Reconnect busd: transient error on deleted tombstone keeps it dirty, retry succeeds and clears dirty marker.
+	var failDeletedOnce atomic.Bool
+	failDeletedOnce.Store(true)
+	upserts := map[string]int{}
+	var upsertMu atomic.Int32
+	deletedMB := taskMailboxID(deletedRes.Task.TaskID)
+	upsertsCh := make(chan busUpsertMailboxRequest, 16)
 	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/healthz" {
-			fmt.Fprint(w, `{"status":"ok","pid":11,"instance_id":"rx","fenced":false}`)
+		if r.URL.Path != "/v1/mailboxes/upsert" {
+			http.Error(w, "unexpected path", http.StatusNotFound)
 			return
 		}
-		if r.URL.Path == "/v1/messages/read" {
-			code := int(readCode.Load())
-			http.Error(w, `{"error":{"code":"ERR_UPSTREAM","message":"upstream check"}}`, code)
+		var req busUpsertMailboxRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		http.Error(w, "unexpected path", http.StatusInternalServerError)
+		if req.MailboxID == deletedMB && failDeletedOnce.CompareAndSwap(true, false) {
+			http.Error(w, "transient busd error", http.StatusServiceUnavailable)
+			return
+		}
+		upsertMu.Add(1)
+		upsertsCh <- req
+		fmt.Fprint(w, `{"mailbox":{"mailbox_id":"`+req.MailboxID+`"}}`)
 	})
 
-	postReaction := func(actionID string) *httptest.ResponseRecorder {
-		body := fmt.Sprintf(`{"targetId":"msg_missing","emoji":"👍","active":true,"actionId":%q}`, actionID)
-		r := httptest.NewRequest(http.MethodPost, "/api/tasks/"+cr.Task.TaskID+"/reactions", strings.NewReader(body))
-		r.RemoteAddr = "127.0.0.1:5000"
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Orbit-Request", "1")
-		r.Header.Set("X-Orbit-Dev-Token", "test")
-		w := httptest.NewRecorder()
-		s.Handler().ServeHTTP(w, r)
-		return w
+	s.bus.FlushDirtyTaskSyncs(ctx)
+	if _, stillDirty := s.bus.dirtySyncTasks[deletedRes.Task.TaskID]; !stillDirty {
+		t.Fatalf("expected deleted task to remain dirty after transient upsert failure")
+	}
+	if _, stillDirty := s.bus.dirtySyncTasks[parentRes.Task.TaskID]; stillDirty {
+		t.Fatalf("expected archived parent to clear dirty after successful flush")
+	}
+	if _, stillDirty := s.bus.dirtySyncTasks[childRes.Task.TaskID]; stillDirty {
+		t.Fatalf("expected archived child to clear dirty after successful flush")
 	}
 
-	w503 := postReaction("act_upstream_503")
-	if w503.Code != http.StatusBadGateway && w503.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 502/503 on busd failure, got %d: %s", w503.Code, w503.Body.String())
+	// Second flush retries only the deleted tombstone and clears it permanently.
+	s.bus.FlushDirtyTaskSyncs(ctx)
+	if len(s.bus.dirtySyncTasks) != 0 {
+		t.Fatalf("expected all dirty tasks cleared after retry, remaining: %v", s.bus.dirtySyncTasks)
 	}
 
-	readCode.Store(http.StatusNotFound)
-	w404 := postReaction("act_definite_404")
-	if w404.Code != http.StatusBadRequest || !strings.Contains(w404.Body.String(), "ERR_INVALID_INPUT") {
-		t.Fatalf("expected 400 ERR_INVALID_INPUT on definite 4xx miss, got %d: %s", w404.Code, w404.Body.String())
+	// Third flush must be a complete no-op (no re-upsert of deleted tombstone).
+	beforeNoop := upsertMu.Load()
+	s.bus.FlushDirtyTaskSyncs(ctx)
+	if afterNoop := upsertMu.Load(); afterNoop != beforeNoop {
+		t.Fatalf("expected 0 upserts on subsequent flush after tombstone cleared, got +%d", afterNoop-beforeNoop)
+	}
+
+	close(upsertsCh)
+	for req := range upsertsCh {
+		upserts[req.MailboxID]++
+		if req.Lifecycle == nil || *req.Lifecycle != "archived" || req.Presence == nil || *req.Presence != "idle" {
+			t.Fatalf("expected archived/idle tombstone for %s, got lifecycle=%v presence=%v", req.MailboxID, req.Lifecycle, req.Presence)
+		}
+	}
+	for _, id := range []string{parentRes.Task.TaskID, childRes.Task.TaskID, deletedRes.Task.TaskID} {
+		mb := taskMailboxID(id)
+		if upserts[mb] != 1 {
+			t.Fatalf("expected exactly 1 archived upsert for %s, got %d", mb, upserts[mb])
+		}
 	}
 }

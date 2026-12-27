@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -692,25 +691,12 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "to and body are required")
 		return
 	}
-	// Case 1: Live mid-turn message to user -> either edit an earlier to="user" bus_say bubble in place,
-	// correlate a reverse single-emoji reaction reply, or append EventACPMessageBatch (busReply).
+	// Case 1: Live mid-turn message to user -> either edit an earlier to="user" bus_say bubble in place
+	// or append EventACPMessageBatch (busReply).
 	if req.To == "user" {
 		replyTo := strings.TrimSpace(req.ReplyTo)
 		trimmedSpoken := strings.TrimSpace(req.Spoken)
 		if req.EditOf != "" {
-			if replyTo != "" && !req.End && trimmedSpoken == "" && req.Detail == "" {
-				if _, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
-					origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
-					if upErr != nil {
-						writeBusUpstreamError(w, upErr)
-						return
-					}
-					if matched && origTargetID != "" {
-						writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "edit_of cannot be paired with single-emoji reverse reaction correlation")
-						return
-					}
-				}
-			}
 			ev, origEventID, targetAttemptID, notifyEv, err := s.store.RecordBusSayToUserEditDetailAndNotify(
 				r.Context(),
 				req.CallerTaskID,
@@ -755,53 +741,6 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 				"attempt_id":        targetAttemptID,
 			})
 			return
-		}
-		if replyTo != "" && !req.End && trimmedSpoken == "" && req.Detail == "" {
-			if emoji, isSingleEmoji := protocol.ParseSingleReactionEmoji(req.Body); isSingleEmoji {
-				origTargetID, matched, upErr := s.resolveReactionTargetForAgentReply(r.Context(), req.CallerTaskID, replyTo)
-				if upErr != nil {
-					writeBusUpstreamError(w, upErr)
-					return
-				}
-				if matched && origTargetID != "" {
-					ev, err := s.store.RecordAgentReactionReply(
-						r.Context(),
-						req.CallerTaskID,
-						req.CallerAttemptID,
-						"agent:"+runnerMachineID,
-						origTargetID,
-						replyTo,
-						emoji,
-						req.IdempotencyKey,
-					)
-					if errors.Is(err, store.ErrNotFound) {
-						writeAPIError(w, http.StatusNotFound, "ERR_TASK_NOT_FOUND", err.Error())
-						return
-					}
-					if errors.Is(err, store.ErrTaskArchived) {
-						writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", err.Error())
-						return
-					}
-					if errors.Is(err, store.ErrInvalidInput) {
-						writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
-						return
-					}
-					if err != nil {
-						writeAPIError(w, http.StatusInternalServerError, "ERR_BUS_REACTION_REPLY", err.Error())
-						return
-					}
-					s.broker.Broadcast(ev)
-					s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, map[string]any{
-						"delivered":  "user_reaction",
-						"event_id":   ev.EventID,
-						"seq":        ev.Seq,
-						"target_id":  origTargetID,
-						"task_id":    req.CallerTaskID,
-						"attempt_id": req.CallerAttemptID,
-					})
-					return
-				}
-			}
 		}
 
 		ev, notifyEv, err := s.store.RecordBusSayToUserDetailAndNotify(r.Context(), req.CallerTaskID, req.CallerAttemptID, "agent:"+runnerMachineID, req.Body, req.Detail, replyTo, req.IdempotencyKey, req.End, trimmedSpoken)
@@ -1024,547 +963,6 @@ func (s *Server) handleRunnerDelegateBusNews(w http.ResponseWriter, r *http.Requ
 	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, resp)
 }
 
-var defaultAutoGitHubEvents = []string{
-	store.GitHubEventWorkflowRuns,
-	store.GitHubEventPulls,
-	store.GitHubEventReleases,
-}
-
-type busSubscribeWebhookSourceSummary struct {
-	SourceID      string `json:"source_id"`
-	TopicID       string `json:"topic_id,omitempty"`
-	Mode          string `json:"mode"`
-	TargetMailbox string `json:"target_mailbox,omitempty"`
-	Enabled       bool   `json:"enabled"`
-}
-
-type busSubscribeRSSSourceSummary struct {
-	SourceID        string `json:"source_id"`
-	TopicID         string `json:"topic_id"`
-	FeedURL         string `json:"feed_url"`
-	Title           string `json:"title,omitempty"`
-	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
-	Enabled         bool   `json:"enabled"`
-}
-
-type busSubscribeGitHubSourceSummary struct {
-	SourceID        string   `json:"source_id"`
-	Repo            string   `json:"repo"`
-	TopicID         string   `json:"topic_id,omitempty"`
-	Events          []string `json:"events"`
-	BranchFilter    string   `json:"branch_filter,omitempty"`
-	WorkflowFilter  string   `json:"workflow_filter,omitempty"`
-	Mode            string   `json:"mode"`
-	PollIntervalSec int      `json:"poll_interval_sec,omitempty"`
-	Enabled         bool     `json:"enabled"`
-}
-
-type busSubscribeAvailableSources struct {
-	Webhooks []busSubscribeWebhookSourceSummary `json:"webhooks"`
-	RSS      []busSubscribeRSSSourceSummary     `json:"rss"`
-	GitHub   []busSubscribeGitHubSourceSummary  `json:"github"`
-}
-
-type busSubscribeListResponse struct {
-	Sources       busSubscribeAvailableSources `json:"sources"`
-	Subscriptions []busSubscription            `json:"subscriptions"`
-	Schedules     []json.RawMessage            `json:"schedules"`
-}
-
-func normalizeWorkspaceGitHubRepo(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "", false
-	}
-	lower := strings.ToLower(s)
-	for _, prefix := range []string{"https://", "http://", "ssh://"} {
-		if strings.HasPrefix(lower, prefix) {
-			s = s[len(prefix):]
-			lower = lower[len(prefix):]
-			break
-		}
-	}
-	if strings.HasPrefix(lower, "git@") {
-		s = s[len("git@"):]
-		lower = lower[len("git@"):]
-	}
-	switch {
-	case strings.HasPrefix(lower, "github.com/"):
-		s = s[len("github.com/"):]
-	case strings.HasPrefix(lower, "github.com:22/"):
-		s = s[len("github.com:22/"):]
-	case strings.HasPrefix(lower, "github.com:"):
-		s = s[len("github.com:"):]
-	default:
-		return "", false
-	}
-	for {
-		trimmed := strings.TrimRight(s, "/")
-		if strings.HasSuffix(strings.ToLower(trimmed), ".git") {
-			trimmed = trimmed[:len(trimmed)-4]
-		}
-		if trimmed == s {
-			break
-		}
-		s = trimmed
-	}
-	valid, err := store.ValidateGitHubRepo(s)
-	if err != nil {
-		return "", false
-	}
-	return valid, true
-}
-
-func (s *Server) isRegisteredWorkspaceGitHubRepo(ctx context.Context, repo string) (bool, error) {
-	boot, err := s.store.Bootstrap(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	for _, proj := range boot.Projects {
-		if proj.Archived || protocol.IsVirtualProjectID(proj.ProjectID) {
-			continue
-		}
-		if cand, ok := normalizeWorkspaceGitHubRepo(proj.RepoIdentity); ok && strings.EqualFold(cand, repo) {
-			return true, nil
-		}
-		for _, part := range proj.Parts {
-			if cand, ok := normalizeWorkspaceGitHubRepo(part.RepoIdentity); ok && strings.EqualFold(cand, repo) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-func allocateInboxGitHubSourceID(sources []store.GitHubSourceRecord, repo string) string {
-	base := strings.ReplaceAll(strings.ToLower(repo), "/", "-")
-	used := make(map[string]bool, len(sources))
-	for _, src := range sources {
-		used[strings.ToLower(strings.TrimSpace(src.SourceID))] = true
-	}
-	if !used[base] {
-		return base
-	}
-	cand := base + "-inbox"
-	if !used[cand] {
-		return cand
-	}
-	for i := 2; i < 100; i++ {
-		c := fmt.Sprintf("%s-inbox-%d", base, i)
-		if !used[c] {
-			return c
-		}
-	}
-	return base
-}
-
-func findMatchingInboxGitHubSource(sources []store.GitHubSourceRecord, repo, requestedTopic string) *store.GitHubSourceRecord {
-	var disabledFallback *store.GitHubSourceRecord
-	for i := range sources {
-		src := &sources[i]
-		if src.Mode != "inbox" || !strings.EqualFold(strings.TrimSpace(src.Repo), repo) {
-			continue
-		}
-		srcTopic := strings.TrimSpace(src.TopicID)
-		defaultTopic := "github:" + strings.TrimSpace(src.Repo)
-		topicMatches := srcTopic == "" || strings.EqualFold(srcTopic, defaultTopic)
-		if !topicMatches && requestedTopic != "" && strings.EqualFold(srcTopic, requestedTopic) {
-			topicMatches = true
-		}
-		if !topicMatches {
-			continue
-		}
-		if src.Enabled {
-			return src
-		}
-		if disabledFallback == nil {
-			disabledFallback = src
-		}
-	}
-	return disabledFallback
-}
-
-func validateRequestedGitHubEvents(raw []string) ([]string, error) {
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		v := strings.ToLower(strings.TrimSpace(item))
-		if v == "" {
-			continue
-		}
-		if v != store.GitHubEventWorkflowRuns && v != store.GitHubEventPulls && v != store.GitHubEventReleases {
-			return nil, fmt.Errorf("%w: unsupported github event %q", store.ErrInvalidInput, item)
-		}
-		if !slices.Contains(out, v) {
-			out = append(out, v)
-		}
-	}
-	return out, nil
-}
-
-func unionGitHubEvents(existing, add []string) []string {
-	out := make([]string, 0, len(existing)+len(add))
-	for _, list := range [][]string{existing, add} {
-		for _, item := range list {
-			v := strings.ToLower(strings.TrimSpace(item))
-			if v == "" || slices.Contains(out, v) {
-				continue
-			}
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-func (s *Server) buildBusSubscribeList(ctx context.Context, mailboxID string, includeInactive bool) (busSubscribeListResponse, error) {
-	q := url.Values{}
-	if mailboxID != "" {
-		q.Set("mailbox_id", mailboxID)
-	}
-	if includeInactive {
-		q.Set("include_inactive", "1")
-	}
-	var subsResp busSubscriptionsResponse
-	if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/subscriptions/list?"+q.Encode(), nil, &subsResp); err != nil {
-		return busSubscribeListResponse{}, err
-	}
-	subs := subsResp.Subscriptions
-	if subs == nil {
-		subs = []busSubscription{}
-	}
-
-	webhooks := []busSubscribeWebhookSourceSummary{}
-	if whList, err := s.store.ListWebhookSources(ctx); err == nil {
-		for _, wh := range whList {
-			webhooks = append(webhooks, busSubscribeWebhookSourceSummary{
-				SourceID:      wh.SourceID,
-				TopicID:       wh.TopicID,
-				Mode:          wh.Mode,
-				TargetMailbox: wh.TargetMailbox,
-				Enabled:       wh.Enabled,
-			})
-		}
-	}
-
-	rssSources := []busSubscribeRSSSourceSummary{}
-	var rssResp struct {
-		Sources []busSubscribeRSSSourceSummary `json:"sources"`
-	}
-	if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/rss/list", nil, &rssResp); err == nil && rssResp.Sources != nil {
-		rssSources = rssResp.Sources
-	}
-
-	ghSources := []busSubscribeGitHubSourceSummary{}
-	if ghList, err := s.store.ListGitHubSources(ctx); err == nil {
-		for _, gh := range ghList {
-			evs := gh.Events
-			if evs == nil {
-				evs = []string{}
-			}
-			ghSources = append(ghSources, busSubscribeGitHubSourceSummary{
-				SourceID:        gh.SourceID,
-				Repo:            gh.Repo,
-				TopicID:         gh.TopicID,
-				Events:          evs,
-				BranchFilter:    gh.BranchFilter,
-				WorkflowFilter:  gh.WorkflowFilter,
-				Mode:            gh.Mode,
-				PollIntervalSec: gh.PollIntervalSec,
-				Enabled:         gh.Enabled,
-			})
-		}
-	}
-
-	schedules := []json.RawMessage{}
-	sq := url.Values{}
-	sq.Set("state", "active")
-	if mailboxID != "" {
-		sq.Set("owner_mailbox_id", mailboxID)
-	}
-	var schedResp struct {
-		Schedules []json.RawMessage `json:"schedules"`
-	}
-	if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/schedules/list?"+sq.Encode(), nil, &schedResp); err == nil && schedResp.Schedules != nil {
-		schedules = schedResp.Schedules
-	}
-
-	return busSubscribeListResponse{
-		Sources: busSubscribeAvailableSources{
-			Webhooks: webhooks,
-			RSS:      rssSources,
-			GitHub:   ghSources,
-		},
-		Subscriptions: subs,
-		Schedules:     schedules,
-	}, nil
-}
-
-func hasGitHubTopicPrefix(topicID string) bool {
-	return len(topicID) > len("github:") && strings.EqualFold(topicID[:len("github:")], "github:")
-}
-
-func isSpawnMailboxTarget(raw string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "spawn:")
-}
-
-func canonicalGitHubSourceTopic(src store.GitHubSourceRecord) string {
-	if t := strings.TrimSpace(src.TopicID); t != "" {
-		return t
-	}
-	return "github:" + strings.TrimSpace(src.Repo)
-}
-
-func validateBusSubscribeParams(wakeMode, topicKind string) error {
-	wm := strings.TrimSpace(wakeMode)
-	if wm != "" && wm != "never" && wm != "match" && wm != "always" {
-		return fmt.Errorf("invalid wake_mode %q (expected never, match, or always)", wm)
-	}
-	tk := strings.TrimSpace(topicKind)
-	if tk != "" && tk != "rss" && tk != "board" && tk != "webhook" && tk != "timer" && tk != "custom" {
-		return fmt.Errorf("invalid topic_kind %q (expected rss, board, webhook, timer, or custom)", tk)
-	}
-	return nil
-}
-
-type ensureGitHubSourceOptions struct {
-	RawRepo        string
-	RequestedTopic string
-	Events         []string
-	AllowEnsure    bool
-	MergeEvents    bool
-	RequireSource  bool
-}
-
-type ensureGitHubSourceResult struct {
-	IsGitHubTopic  bool
-	CanonicalTopic string
-	SourceActive   bool
-	Source         *store.GitHubSourceRecord
-	Warning        string
-}
-
-// ensureGitHubSourceForBusSubscribe is the single consolidated GitHub ETag inbox source resolver
-// shared by action="add_github" and action="subscribe" across Runner delegate and REST handlers.
-// Source reads, event merges, and upserts are serialized by s.githubEnsureMu to prevent lost updates.
-func (s *Server) ensureGitHubSourceForBusSubscribe(ctx context.Context, opts ensureGitHubSourceOptions) (ensureGitHubSourceResult, int, string, error) {
-	var (
-		repo           string
-		canonicalTopic string
-		targetEvents   []string
-	)
-	if opts.RequireSource {
-		rawRepo := strings.TrimSpace(opts.RawRepo)
-		reqTopic := strings.TrimSpace(opts.RequestedTopic)
-		if rawRepo == "" && hasGitHubTopicPrefix(reqTopic) {
-			rawRepo = strings.TrimSpace(reqTopic[len("github:"):])
-		}
-		var err error
-		repo, err = store.ValidateGitHubRepo(rawRepo)
-		if err != nil {
-			return ensureGitHubSourceResult{}, http.StatusBadRequest, "ERR_INVALID_INPUT", err
-		}
-		validEvents, err := validateRequestedGitHubEvents(opts.Events)
-		if err != nil {
-			return ensureGitHubSourceResult{}, http.StatusBadRequest, "ERR_INVALID_INPUT", err
-		}
-		targetEvents = validEvents
-		if len(targetEvents) == 0 {
-			targetEvents = defaultAutoGitHubEvents
-		}
-		canonicalTopic = "github:" + repo
-	} else {
-		trimmed := strings.TrimSpace(opts.RequestedTopic)
-		if !hasGitHubTopicPrefix(trimmed) {
-			return ensureGitHubSourceResult{CanonicalTopic: trimmed}, http.StatusOK, "", nil
-		}
-		var err error
-		repo, err = store.ValidateGitHubRepo(trimmed[len("github:"):])
-		if err != nil {
-			return ensureGitHubSourceResult{CanonicalTopic: trimmed}, http.StatusOK, "", nil
-		}
-		targetEvents = defaultAutoGitHubEvents
-		canonicalTopic = "github:" + repo
-	}
-
-	inactiveResult := func(topic string) ensureGitHubSourceResult {
-		return ensureGitHubSourceResult{
-			IsGitHubTopic:  true,
-			CanonicalTopic: topic,
-			SourceActive:   false,
-			Warning: fmt.Sprintf(
-				"No enabled GitHub ETag source is currently polling %s; events will not arrive until an inbox github_sources poller is enabled for %s (or subscribe with wake_mode=\"match\"|\"always\" on a workspace-registered repo).",
-				topic, repo,
-			),
-		}
-	}
-
-	var (
-		upsertedSrc store.GitHubSourceRecord
-		upsertedEv  *protocol.EventRecord
-		didUpsert   bool
-	)
-
-	s.githubEnsureMu.Lock()
-	sources, lErr := s.store.ListGitHubSources(ctx)
-	if lErr != nil {
-		s.githubEnsureMu.Unlock()
-		if opts.RequireSource {
-			return ensureGitHubSourceResult{}, http.StatusInternalServerError, "ERR_GITHUB_LIST", lErr
-		}
-		return inactiveResult(canonicalTopic), http.StatusOK, "", nil
-	}
-
-	existing := findMatchingInboxGitHubSource(sources, repo, strings.TrimSpace(opts.RequestedTopic))
-	if existing != nil && existing.Enabled {
-		if !opts.MergeEvents || len(unionGitHubEvents(existing.Events, targetEvents)) == len(existing.Events) {
-			src := *existing
-			s.githubEnsureMu.Unlock()
-			return ensureGitHubSourceResult{
-				IsGitHubTopic:  true,
-				CanonicalTopic: canonicalGitHubSourceTopic(src),
-				SourceActive:   true,
-				Source:         &src,
-			}, http.StatusOK, "", nil
-		}
-	}
-
-	if opts.AllowEnsure {
-		canEnsure := existing != nil
-		if !canEnsure {
-			registered, rErr := s.isRegisteredWorkspaceGitHubRepo(ctx, repo)
-			if rErr != nil {
-				s.githubEnsureMu.Unlock()
-				if opts.RequireSource {
-					return ensureGitHubSourceResult{}, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", rErr
-				}
-				return inactiveResult(canonicalTopic), http.StatusOK, "", nil
-			}
-			canEnsure = registered
-		}
-		if !canEnsure {
-			if opts.RequireSource {
-				s.githubEnsureMu.Unlock()
-				return ensureGitHubSourceResult{}, http.StatusForbidden, "ERR_GITHUB_REPO_UNREGISTERED", fmt.Errorf(
-					"GitHub repo %q is not a registered Orbit workspace project and has no existing inbox github_sources entry", repo,
-				)
-			}
-		} else {
-			enabledTrue := true
-			var params store.UpsertGitHubSourceParams
-			if existing != nil {
-				params = store.UpsertGitHubSourceParams{
-					SourceID:        existing.SourceID,
-					Repo:            existing.Repo,
-					Events:          unionGitHubEvents(existing.Events, targetEvents),
-					BranchFilter:    existing.BranchFilter,
-					WorkflowFilter:  existing.WorkflowFilter,
-					Mode:            "inbox",
-					TopicID:         existing.TopicID,
-					FactTemplate:    existing.FactTemplate,
-					PollIntervalSec: existing.PollIntervalSec,
-					Enabled:         &enabledTrue,
-				}
-			} else {
-				params = store.UpsertGitHubSourceParams{
-					SourceID: allocateInboxGitHubSourceID(sources, repo),
-					Repo:     repo,
-					Events:   targetEvents,
-					Mode:     "inbox",
-					Enabled:  &enabledTrue,
-				}
-			}
-			src, ev, uErr := s.store.UpsertGitHubSourceWithEvent(ctx, params)
-			if uErr != nil {
-				s.githubEnsureMu.Unlock()
-				if opts.RequireSource {
-					if errors.Is(uErr, store.ErrInvalidInput) {
-						return ensureGitHubSourceResult{}, http.StatusBadRequest, "ERR_INVALID_INPUT", uErr
-					}
-					return ensureGitHubSourceResult{}, http.StatusInternalServerError, "ERR_GITHUB_UPSERT", uErr
-				}
-				return inactiveResult(canonicalTopic), http.StatusOK, "", nil
-			}
-			upsertedSrc = src
-			upsertedEv = ev
-			didUpsert = true
-		}
-	}
-
-	if !didUpsert {
-		// Read-only fallback: check if any enabled inbox poller matches the canonical topic_id.
-		for i := range sources {
-			if sources[i].Mode == "inbox" && sources[i].Enabled && strings.EqualFold(strings.TrimSpace(sources[i].TopicID), canonicalTopic) {
-				src := sources[i]
-				s.githubEnsureMu.Unlock()
-				return ensureGitHubSourceResult{
-					IsGitHubTopic:  true,
-					CanonicalTopic: canonicalGitHubSourceTopic(src),
-					SourceActive:   true,
-					Source:         &src,
-				}, http.StatusOK, "", nil
-			}
-		}
-	}
-	s.githubEnsureMu.Unlock()
-
-	if didUpsert {
-		if upsertedEv != nil {
-			s.broker.Broadcast(*upsertedEv)
-		}
-		s.pollDueGitHubSourcesAsync(s.lifeCtx)
-		return ensureGitHubSourceResult{
-			IsGitHubTopic:  true,
-			CanonicalTopic: canonicalGitHubSourceTopic(upsertedSrc),
-			SourceActive:   true,
-			Source:         &upsertedSrc,
-		}, http.StatusOK, "", nil
-	}
-	return inactiveResult(canonicalTopic), http.StatusOK, "", nil
-}
-
-// resolveGitHubTopicForUnsubscribe resolves a github:<owner>/<repo> topic to the canonical topic_id
-// used at subscribe time strictly read-only (never creates or enables any github_sources row).
-func (s *Server) resolveGitHubTopicForUnsubscribe(ctx context.Context, mailboxID, rawTopicID string) string {
-	trimmed := strings.TrimSpace(rawTopicID)
-	if !hasGitHubTopicPrefix(trimmed) {
-		return trimmed
-	}
-	repo, err := store.ValidateGitHubRepo(trimmed[len("github:"):])
-	if err != nil {
-		return trimmed
-	}
-	canonical := "github:" + repo
-	if mailboxID != "" {
-		q := url.Values{}
-		q.Set("mailbox_id", mailboxID)
-		var subsResp busSubscriptionsResponse
-		if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/subscriptions/list?"+q.Encode(), nil, &subsResp); err == nil {
-			var ciMatch string
-			for _, sub := range subsResp.Subscriptions {
-				if sub.TopicID == canonical {
-					return sub.TopicID
-				}
-				if ciMatch == "" && strings.EqualFold(sub.TopicID, canonical) {
-					ciMatch = sub.TopicID
-				}
-			}
-			if ciMatch != "" {
-				return ciMatch
-			}
-		}
-	}
-	if sources, err := s.store.ListGitHubSources(ctx); err == nil {
-		if existing := findMatchingInboxGitHubSource(sources, repo, trimmed); existing != nil {
-			return canonicalGitHubSourceTopic(*existing)
-		}
-		for _, src := range sources {
-			if src.Mode == "inbox" && strings.EqualFold(strings.TrimSpace(src.TopicID), canonical) {
-				return canonicalGitHubSourceTopic(src)
-			}
-		}
-	}
-	return canonical
-}
-
 type runnerDelegateBusSubscribeRequest struct {
 	CallerTaskID    string   `json:"callerTaskId"`
 	CallerAttemptID string   `json:"callerAttemptId"`
@@ -1609,188 +1007,36 @@ func (s *Server) handleRunnerDelegateBusSubscribe(w http.ResponseWriter, r *http
 		return
 	}
 	mailboxID := taskMailboxID(req.CallerTaskID)
-	action := strings.ToLower(strings.TrimSpace(req.Action))
-
-	var out any
-	switch action {
-	case "list":
-		resp, err := s.buildBusSubscribeList(r.Context(), mailboxID, false)
-		if err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		out = resp
-
-	case "subscribe":
-		if strings.TrimSpace(req.TopicID) == "" {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "topic_id is required for action=subscribe")
-			return
-		}
-		if err := validateBusSubscribeParams(req.WakeMode, req.TopicKind); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
-			return
-		}
-		if err := s.bus.SyncTaskFromStoreErr(r.Context(), callerTask.TaskID); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		wm := strings.TrimSpace(req.WakeMode)
-		ghRes, st, code, gErr := s.ensureGitHubSourceForBusSubscribe(r.Context(), ensureGitHubSourceOptions{
-			RequestedTopic: req.TopicID,
-			AllowEnsure:    wm == "match" || wm == "always",
-		})
-		if gErr != nil {
-			writeAPIError(w, st, code, gErr.Error())
-			return
-		}
-		active := true
-		var resp map[string]any
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-			MailboxID:  mailboxID,
-			TopicID:    ghRes.CanonicalTopic,
-			TopicKind:  strings.TrimSpace(req.TopicKind),
-			TopicTitle: strings.TrimSpace(req.Title),
-			WakeMode:   wm,
-			WakeFilter: strings.TrimSpace(req.WakeFilter),
-			Active:     &active,
-		}, &resp); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		if ghRes.IsGitHubTopic {
-			if resp == nil {
-				resp = map[string]any{}
+	out, st, code, err := s.executeBusSubscribeAction(r.Context(), busSubscribeActionParams{
+		Action:          strings.ToLower(strings.TrimSpace(req.Action)),
+		MailboxID:       mailboxID,
+		TopicID:         req.TopicID,
+		TopicKind:       req.TopicKind,
+		Title:           req.Title,
+		FeedURL:         req.FeedURL,
+		Repo:            req.Repo,
+		Events:          req.Events,
+		PollIntervalSec: req.PollIntervalSec,
+		WakeMode:        req.WakeMode,
+		WakeFilter:      req.WakeFilter,
+		Summary:         req.Summary,
+		URL:             req.URL,
+		Severity:        req.Severity,
+		DedupKey:        req.DedupKey,
+		IsDelegate:      true,
+		EnsureMailbox: func(ctx context.Context) (string, int, string, error) {
+			if err := s.bus.SyncTaskFromStoreErr(ctx, callerTask.TaskID); err != nil {
+				return "", 0, "", err
 			}
-			resp["source_active"] = ghRes.SourceActive
-			if ghRes.Source != nil {
-				resp["github_source"] = *ghRes.Source
-			}
-			if !ghRes.SourceActive && ghRes.Warning != "" {
-				resp["warning"] = ghRes.Warning
-			}
-		}
-		out = resp
-
-	case "add_github":
-		if err := validateBusSubscribeParams(req.WakeMode, req.TopicKind); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
-			return
-		}
-		if err := s.bus.SyncTaskFromStoreErr(r.Context(), callerTask.TaskID); err != nil {
+			return mailboxID, http.StatusOK, "", nil
+		},
+	})
+	if err != nil {
+		if st != 0 {
+			writeAPIError(w, st, code, err.Error())
+		} else {
 			writeBusUpstreamError(w, err)
-			return
 		}
-		ghRes, st, code, gErr := s.ensureGitHubSourceForBusSubscribe(r.Context(), ensureGitHubSourceOptions{
-			RawRepo:        req.Repo,
-			RequestedTopic: req.TopicID,
-			Events:         req.Events,
-			AllowEnsure:    true,
-			MergeEvents:    true,
-			RequireSource:  true,
-		})
-		if gErr != nil {
-			writeAPIError(w, st, code, gErr.Error())
-			return
-		}
-		src := *ghRes.Source
-		wakeMode := strings.TrimSpace(req.WakeMode)
-		if wakeMode == "" {
-			wakeMode = "always"
-		}
-		topicKind := strings.TrimSpace(req.TopicKind)
-		if topicKind == "" {
-			topicKind = "custom"
-		}
-		title := strings.TrimSpace(req.Title)
-		if title == "" {
-			title = "GitHub · " + src.Repo
-		}
-		active := true
-		var subResp map[string]any
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-			MailboxID:  mailboxID,
-			TopicID:    ghRes.CanonicalTopic,
-			TopicKind:  topicKind,
-			TopicTitle: title,
-			WakeMode:   wakeMode,
-			WakeFilter: strings.TrimSpace(req.WakeFilter),
-			Active:     &active,
-		}, &subResp); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		out = map[string]any{
-			"subscription":  subResp["subscription"],
-			"github_source": src,
-			"source_active": true,
-		}
-
-	case "unsubscribe":
-		if strings.TrimSpace(req.TopicID) == "" {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "topic_id is required for action=unsubscribe")
-			return
-		}
-		topicID := s.resolveGitHubTopicForUnsubscribe(r.Context(), mailboxID, req.TopicID)
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/delete", busDeleteSubscriptionRequest{
-			MailboxID: mailboxID,
-			TopicID:   topicID,
-		}, nil); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		out = map[string]any{"ok": true, "topic_id": topicID}
-
-	case "add_rss":
-		if strings.TrimSpace(req.FeedURL) == "" {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "feed_url is required for action=add_rss")
-			return
-		}
-		if err := s.bus.SyncTaskFromStoreErr(r.Context(), callerTask.TaskID); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		var resp map[string]any
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/rss/upsert", busUpsertRSSSourceRequest{
-			FeedURL:            strings.TrimSpace(req.FeedURL),
-			Title:              strings.TrimSpace(req.Title),
-			PollIntervalSec:    req.PollIntervalSec,
-			SubscribeMailboxID: mailboxID,
-			WakeMode:           strings.TrimSpace(req.WakeMode),
-			WakeFilter:         strings.TrimSpace(req.WakeFilter),
-		}, &resp); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		out = resp
-
-	case "post_topic":
-		if strings.TrimSpace(req.TopicID) == "" {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "topic_id is required for action=post_topic")
-			return
-		}
-		if strings.TrimSpace(req.Title) == "" && strings.TrimSpace(req.Summary) == "" {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "title or summary is required for action=post_topic")
-			return
-		}
-		payloadRaw, _ := json.Marshal(map[string]any{"author_mailbox_id": mailboxID})
-		var resp map[string]any
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
-			TopicID:   strings.TrimSpace(req.TopicID),
-			TopicKind: strings.TrimSpace(req.TopicKind),
-			DedupKey:  strings.TrimSpace(req.DedupKey),
-			Title:     strings.TrimSpace(req.Title),
-			Summary:   strings.TrimSpace(req.Summary),
-			URL:       strings.TrimSpace(req.URL),
-			Severity:  strings.TrimSpace(req.Severity),
-			Payload:   payloadRaw,
-		}, &resp); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		out = resp
-
-	default:
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ACTION", fmt.Sprintf("invalid bus_subscribe action %q", action))
 		return
 	}
 
@@ -2292,6 +1538,8 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 		Events          []string `json:"events"`
 		PollIntervalSec int      `json:"poll_interval_sec"`
 		Summary         string   `json:"summary"`
+		URL             string   `json:"url"`
+		Severity        string   `json:"severity"`
 		DedupKey        string   `json:"dedup_key"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
@@ -2302,198 +1550,53 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 	if mbRaw == "" && strings.TrimSpace(req.TaskID) != "" {
 		mbRaw = taskMailboxID(req.TaskID)
 	}
+	mbNorm := mbRaw
+	if tid, isTask := parseTaskMailboxID(mbNorm); isTask {
+		mbNorm = taskMailboxID(tid)
+	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "" {
-		action = "subscribe"
-	}
-
 	switch action {
-	case "list":
-		mb := mbRaw
-		if tid, isTask := parseTaskMailboxID(mb); isTask {
-			mb = taskMailboxID(tid)
-		}
-		resp, err := s.buildBusSubscribeList(r.Context(), mb, req.IncludeInactive)
-		if err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
-
-	case "unsubscribe", "delete":
-		mb := mbRaw
-		if tid, isTask := parseTaskMailboxID(mb); isTask {
-			mb = taskMailboxID(tid)
-		}
-		topicID := s.resolveGitHubTopicForUnsubscribe(r.Context(), mb, req.TopicID)
-		status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/subscriptions/delete", busDeleteSubscriptionRequest{
-			MailboxID: mb,
-			TopicID:   topicID,
-		})
-		s.proxyBusRawResponse(w, status, data, err)
-
-	case "subscribe", "upsert":
-		if err := validateBusSubscribeParams(req.WakeMode, req.TopicKind); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
-			return
-		}
-		mbResolved, st, code, err := s.ensureRestBusMailboxIfTask(r.Context(), mbRaw)
-		if err != nil {
-			writeAPIError(w, st, code, err.Error())
-			return
-		}
-		title := strings.TrimSpace(req.TopicTitle)
-		if title == "" {
-			title = strings.TrimSpace(req.Title)
-		}
-		wm := strings.TrimSpace(req.WakeMode)
-		isSpawn := isSpawnMailboxTarget(mbRaw) || isSpawnMailboxTarget(req.TaskID) || isSpawnMailboxTarget(mbResolved)
-		ghRes := ensureGitHubSourceResult{CanonicalTopic: strings.TrimSpace(req.TopicID)}
-		if mbResolved != "" {
-			var gErr error
-			ghRes, st, code, gErr = s.ensureGitHubSourceForBusSubscribe(r.Context(), ensureGitHubSourceOptions{
-				RequestedTopic: req.TopicID,
-				AllowEnsure:    (wm == "match" || wm == "always") && !isSpawn,
-			})
-			if gErr != nil {
-				writeAPIError(w, st, code, gErr.Error())
-				return
-			}
-		}
-		active := true
-		if ghRes.IsGitHubTopic {
-			var resp map[string]any
-			if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-				MailboxID:  mbResolved,
-				TopicID:    ghRes.CanonicalTopic,
-				TopicKind:  strings.TrimSpace(req.TopicKind),
-				TopicTitle: title,
-				WakeMode:   wm,
-				WakeFilter: strings.TrimSpace(req.WakeFilter),
-				Active:     &active,
-			}, &resp); err != nil {
-				writeBusUpstreamError(w, err)
-				return
-			}
-			if resp == nil {
-				resp = map[string]any{}
-			}
-			resp["source_active"] = ghRes.SourceActive
-			if ghRes.Source != nil {
-				resp["github_source"] = *ghRes.Source
-			}
-			if !ghRes.SourceActive && ghRes.Warning != "" {
-				resp["warning"] = ghRes.Warning
-			}
-			writeJSON(w, http.StatusOK, resp)
-			return
-		}
-		status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-			MailboxID:  mbResolved,
-			TopicID:    ghRes.CanonicalTopic,
-			TopicKind:  strings.TrimSpace(req.TopicKind),
-			TopicTitle: title,
-			WakeMode:   wm,
-			WakeFilter: strings.TrimSpace(req.WakeFilter),
-			Active:     &active,
-		})
-		s.proxyBusRawResponse(w, status, data, err)
-
-	case "add_github":
-		if isSpawnMailboxTarget(mbRaw) || isSpawnMailboxTarget(req.TaskID) {
-			writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", "action=add_github is forbidden for spawn:<projectId> targets")
-			return
-		}
-		if err := validateBusSubscribeParams(req.WakeMode, req.TopicKind); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
-			return
-		}
-		mbResolved, st, code, err := s.ensureRestBusMailboxIfTask(r.Context(), mbRaw)
-		if err != nil {
-			writeAPIError(w, st, code, err.Error())
-			return
-		}
-		if mbResolved == "" {
-			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "mailbox_id (or task_id) is required for action=add_github")
-			return
-		}
-		ghRes, st, code, gErr := s.ensureGitHubSourceForBusSubscribe(r.Context(), ensureGitHubSourceOptions{
-			RawRepo:        req.Repo,
-			RequestedTopic: req.TopicID,
-			Events:         req.Events,
-			AllowEnsure:    true,
-			MergeEvents:    true,
-			RequireSource:  true,
-		})
-		if gErr != nil {
-			writeAPIError(w, st, code, gErr.Error())
-			return
-		}
-		src := *ghRes.Source
-		wakeMode := strings.TrimSpace(req.WakeMode)
-		if wakeMode == "" {
-			wakeMode = "always"
-		}
-		topicKind := strings.TrimSpace(req.TopicKind)
-		if topicKind == "" {
-			topicKind = "custom"
-		}
-		title := strings.TrimSpace(req.TopicTitle)
-		if title == "" {
-			title = strings.TrimSpace(req.Title)
-		}
-		if title == "" {
-			title = "GitHub · " + src.Repo
-		}
-		active := true
-		var subResp map[string]any
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
-			MailboxID:  mbResolved,
-			TopicID:    ghRes.CanonicalTopic,
-			TopicKind:  topicKind,
-			TopicTitle: title,
-			WakeMode:   wakeMode,
-			WakeFilter: strings.TrimSpace(req.WakeFilter),
-			Active:     &active,
-		}, &subResp); err != nil {
-			writeBusUpstreamError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"subscription":  subResp["subscription"],
-			"github_source": src,
-			"source_active": true,
-		})
-
-	case "add_rss":
-		mbResolved, st, code, err := s.ensureRestBusMailboxIfTask(r.Context(), mbRaw)
-		if err != nil {
-			writeAPIError(w, st, code, err.Error())
-			return
-		}
-		status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/rss/upsert", busUpsertRSSSourceRequest{
-			FeedURL:            strings.TrimSpace(req.FeedURL),
-			Title:              strings.TrimSpace(req.Title),
-			PollIntervalSec:    req.PollIntervalSec,
-			SubscribeMailboxID: mbResolved,
-			WakeMode:           strings.TrimSpace(req.WakeMode),
-			WakeFilter:         strings.TrimSpace(req.WakeFilter),
-		})
-		s.proxyBusRawResponse(w, status, data, err)
-
-	case "post_topic":
-		status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/events/ingest", busIngestEventRequest{
-			TopicID:   strings.TrimSpace(req.TopicID),
-			TopicKind: strings.TrimSpace(req.TopicKind),
-			DedupKey:  strings.TrimSpace(req.DedupKey),
-			Title:     strings.TrimSpace(req.Title),
-			Summary:   strings.TrimSpace(req.Summary),
-		})
-		s.proxyBusRawResponse(w, status, data, err)
-
-	default:
-		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_ACTION", fmt.Sprintf("invalid subscribe action %q", action))
+	case "", "upsert":
+		action = "subscribe"
+	case "delete":
+		action = "unsubscribe"
 	}
+	title := strings.TrimSpace(req.TopicTitle)
+	if title == "" {
+		title = strings.TrimSpace(req.Title)
+	}
+
+	out, st, code, err := s.executeBusSubscribeAction(r.Context(), busSubscribeActionParams{
+		Action:          action,
+		MailboxID:       mbNorm,
+		IsSpawnTarget:   isSpawnMailboxTarget(mbRaw) || isSpawnMailboxTarget(req.TaskID),
+		TopicID:         req.TopicID,
+		TopicKind:       req.TopicKind,
+		Title:           title,
+		FeedURL:         req.FeedURL,
+		Repo:            req.Repo,
+		Events:          req.Events,
+		PollIntervalSec: req.PollIntervalSec,
+		WakeMode:        req.WakeMode,
+		WakeFilter:      req.WakeFilter,
+		Summary:         req.Summary,
+		URL:             req.URL,
+		Severity:        req.Severity,
+		DedupKey:        req.DedupKey,
+		IncludeInactive: req.IncludeInactive,
+		EnsureMailbox: func(ctx context.Context) (string, int, string, error) {
+			return s.ensureRestBusMailboxIfTask(ctx, mbRaw)
+		},
+	})
+	if err != nil {
+		if st != 0 {
+			writeAPIError(w, st, code, err.Error())
+		} else {
+			writeBusUpstreamError(w, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleBusIngest(w http.ResponseWriter, r *http.Request) {

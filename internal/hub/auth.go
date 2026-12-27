@@ -295,12 +295,6 @@ func hasReverseProxyHeaders(r *http.Request) bool {
 	return false
 }
 
-func (s *Server) isTailscaleSharingActive() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.dynNet.TailscaleShared && strings.TrimSpace(s.dynNet.TailscaleOrigin) != ""
-}
-
 func (s *Server) isAllowedTailscaleLogin(tsLogin string) bool {
 	tsLogin = strings.TrimSpace(tsLogin)
 	if tsLogin == "" {

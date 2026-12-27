@@ -535,13 +535,13 @@ func (s *Server) handleProbeMachineAgents(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_PROBE", res.Error)
 		return
 	}
-	probes := decodeProbesFromRPC(res.Data)
+	probes := decodeRPCField[[]protocol.AgentProbe](res.Data, "agents")
 	if len(probes) > 0 {
 		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
 		}
 	}
-	quotas := decodeQuotasFromRPC(res.Data)
+	quotas := decodeRPCField[[]protocol.AgentQuotaSnapshot](res.Data, "agentQuotas")
 	if len(quotas) > 0 {
 		if merged, ev, err := s.store.SaveMachineAgentQuotas(r.Context(), machineID, quotas); err == nil {
 			quotas = merged
@@ -603,7 +603,7 @@ func (s *Server) handleRefreshMachineQuotas(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_QUOTAS", res.Error)
 		return
 	}
-	quotas := decodeQuotasFromRPC(res.Data)
+	quotas := decodeRPCField[[]protocol.AgentQuotaSnapshot](res.Data, "agentQuotas")
 	if quotas == nil {
 		quotas = []protocol.AgentQuotaSnapshot{}
 	}
@@ -639,8 +639,8 @@ func (s *Server) handleTestMachineAgent(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_RPC", err.Error())
 		return
 	}
-	probes := decodeProbesFromRPC(res.Data)
-	probe := decodeSingleProbeFromRPC(res.Data)
+	probes := decodeRPCField[[]protocol.AgentProbe](res.Data, "agents")
+	probe := decodeRPCField[*protocol.AgentProbe](res.Data, "probe")
 	if len(probes) > 0 {
 		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
@@ -678,8 +678,8 @@ func (s *Server) handleInstallMachineAgent(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, http.StatusBadGateway, "ERR_RUNNER_RPC", err.Error())
 		return
 	}
-	probes := decodeProbesFromRPC(res.Data)
-	probe := decodeSingleProbeFromRPC(res.Data)
+	probes := decodeRPCField[[]protocol.AgentProbe](res.Data, "agents")
+	probe := decodeRPCField[*protocol.AgentProbe](res.Data, "probe")
 	if len(probes) > 0 {
 		if ev, err := s.store.SaveMachineAgentProbes(r.Context(), machineID, probes, nil); err == nil && ev != nil {
 			s.broker.Broadcast(*ev)
@@ -1584,61 +1584,24 @@ func (s *Server) handleCompleteOnboarding(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func decodeQuotasFromRPC(data map[string]any) []protocol.AgentQuotaSnapshot {
+func decodeRPCField[T any](data map[string]any, key string) T {
+	var zero T
 	if data == nil {
-		return nil
+		return zero
 	}
-	raw, ok := data["agentQuotas"]
+	raw, ok := data[key]
 	if !ok {
-		return nil
+		return zero
 	}
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return nil
+		return zero
 	}
-	var quotas []protocol.AgentQuotaSnapshot
-	if json.Unmarshal(b, &quotas) != nil {
-		return nil
+	var out T
+	if json.Unmarshal(b, &out) != nil {
+		return zero
 	}
-	return quotas
-}
-
-func decodeProbesFromRPC(data map[string]any) []protocol.AgentProbe {
-	if data == nil {
-		return nil
-	}
-	raw, ok := data["agents"]
-	if !ok {
-		return nil
-	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil
-	}
-	var probes []protocol.AgentProbe
-	if json.Unmarshal(b, &probes) != nil {
-		return nil
-	}
-	return probes
-}
-
-func decodeSingleProbeFromRPC(data map[string]any) *protocol.AgentProbe {
-	if data == nil {
-		return nil
-	}
-	raw, ok := data["probe"]
-	if !ok {
-		return nil
-	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil
-	}
-	var p protocol.AgentProbe
-	if json.Unmarshal(b, &p) != nil {
-		return nil
-	}
-	return &p
+	return out
 }
 
 func findTailscaleBin() string {
@@ -1840,26 +1803,4 @@ func queryTailscaleSelfDNSName(ctx context.Context, tsBin string) string {
 		return ""
 	}
 	return strings.TrimRight(strings.TrimSpace(doc.Self.DNSName), ".")
-}
-
-func queryTailscaleSelfLogin(ctx context.Context, tsBin string) string {
-	raw, err := exec.CommandContext(ctx, tsBin, "status", "--json").Output()
-	if err != nil {
-		return ""
-	}
-	var doc struct {
-		Self struct {
-			UserID int64 `json:"UserID"`
-		} `json:"Self"`
-		User map[string]struct {
-			LoginName string `json:"LoginName"`
-		} `json:"User"`
-	}
-	if json.Unmarshal(raw, &doc) != nil {
-		return ""
-	}
-	if u, ok := doc.User[strconv.FormatInt(doc.Self.UserID, 10)]; ok {
-		return strings.TrimSpace(u.LoginName)
-	}
-	return ""
 }
