@@ -24,6 +24,8 @@ import type {
   CreateArmRequestBody,
   CreateArmRequestResponse,
   UpdateVoiceSettingsRequest,
+  VoiceInterruptRequest,
+  VoiceInterruptResponse,
   VoiceProviderMode,
   VoiceSettingsView,
   BusBackplaneResponse,
@@ -766,6 +768,15 @@ export const api = {
       method: 'POST',
       json: req,
       idempotencyKey: makeIdempotencyKey(),
+    });
+  },
+
+  interruptVoiceSay(taskId: string, req: VoiceInterruptRequest): Promise<VoiceInterruptResponse> {
+    const key = req.idempotencyKey || makeIdempotencyKey();
+    return apiFetch<VoiceInterruptResponse>(`/api/tasks/${enc(taskId)}/voice-interrupt`, {
+      method: 'POST',
+      json: { ...req, idempotencyKey: key },
+      idempotencyKey: key,
     });
   },
 

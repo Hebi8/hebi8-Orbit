@@ -140,6 +140,143 @@ func TestRunnerForceNewProviderSessionAndTemporaryThoughtLevel(t *testing.T) {
 	}
 }
 
+func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	catEffort := acp.SessionConfigOptionCategoryThoughtLevel
+
+	// Case 1: Adapter advertises [low, medium, high] with current=high -> clamps to medium and restores high.
+	drvMed := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("thought_level", catEffort, "high", "low", "medium", "high"),
+			},
+		},
+	}
+	r1, err := New(ctx, Config{
+		MachineID: "hub-node",
+		DataDir:   t.TempDir(),
+		SocketPath: "none",
+		Drivers:   map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvMed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r1.Close(context.Background()) }()
+
+	desired := map[string]string{"thought_level": "high"}
+	r1.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_med",
+		TaskID:                "tsk_voice_med",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_med",
+		LeaseToken:            "tok_med",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn",
+		DesiredConfig:         desired,
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r1.WaitAttemptDone(ctx, "att_voice_med"); err != nil {
+		t.Fatalf("medium voice turn: %v", err)
+	}
+	if desired["thought_level"] != "high" {
+		t.Fatalf("DesiredConfig mutated: %+v", desired)
+	}
+	sawMed, sawRestore := false, false
+	for _, c := range drvMed.setConfigCalls {
+		if c.id == "thought_level" && c.val == "medium" {
+			sawMed = true
+		} else if sawMed && c.id == "thought_level" && c.val == "high" {
+			sawRestore = true
+		}
+	}
+	if !sawMed || !sawRestore {
+		t.Fatalf("expected medium -> restore high sequence, got %+v", drvMed.setConfigCalls)
+	}
+
+	// Case 2: Adapter advertises [low, high] (no medium) with current=low & empty DesiredConfig -> NEVER raises low!
+	drvLow := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("thought_level", catEffort, "low", "low", "high"),
+			},
+		},
+	}
+	r2, err := New(ctx, Config{
+		MachineID: "hub-node",
+		DataDir:   t.TempDir(),
+		SocketPath: "none",
+		Drivers:   map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvLow},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r2.Close(context.Background()) }()
+
+	r2.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_low_stay",
+		TaskID:                "tsk_voice_low_stay",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_low_stay",
+		LeaseToken:            "tok_low",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn on low default",
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r2.WaitAttemptDone(ctx, "att_voice_low_stay"); err != nil {
+		t.Fatalf("low default voice turn: %v", err)
+	}
+	if len(drvLow.setConfigCalls) != 0 {
+		t.Fatalf("expected zero SetConfigOption calls when session is already low, got %+v", drvLow.setConfigCalls)
+	}
+
+	// Case 3: Adapter advertises ONLY higher levels [xhigh, max] with current=xhigh and TemporaryThoughtLevel="medium" ->
+	// must NOT fall back to allowed[0] or raise effort; leaves current value untouched.
+	drvHighOnly := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("thought_level", catEffort, "xhigh", "xhigh", "max"),
+			},
+		},
+	}
+	r3, err := New(ctx, Config{
+		MachineID:  "hub-node",
+		DataDir:    t.TempDir(),
+		SocketPath: "none",
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvHighOnly},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r3.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r3.Close(context.Background()) }()
+
+	r3.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_high_only",
+		TaskID:                "tsk_voice_high_only",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_high_only",
+		LeaseToken:            "tok_high_only",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn on high-only adapter",
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r3.WaitAttemptDone(ctx, "att_voice_high_only"); err != nil {
+		t.Fatalf("high-only voice turn: %v", err)
+	}
+	if len(drvHighOnly.setConfigCalls) != 0 {
+		t.Fatalf("expected zero SetConfigOption calls when adapter has no <=medium option, got %+v", drvHighOnly.setConfigCalls)
+	}
+}
+
 func TestRunnerTemporaryThoughtLevelUnsupportedAdapterAndAgyYoloRollover(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

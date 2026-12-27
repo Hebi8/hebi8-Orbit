@@ -451,3 +451,69 @@ func TestAgyDrainByteBudgetSplitsLargeQueue(t *testing.T) {
 		t.Fatalf("expected second drain to return remaining 350KiB item cleanly, got count=%d", len(second))
 	}
 }
+
+func TestVoiceBargeInNativeSteeringPromptBody(t *testing.T) {
+	t.Parallel()
+	env := setupLightMultiProjectHub(t)
+	ctx := context.Background()
+
+	// Native steering Runner (inject.v1 on Codex) receives clean Body + BodySHA256
+	// alongside formatted PromptBody carrying [Voice Mode active:] & [Voice barge-in:].
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/ws/runner"
+	conn, dispatches, injects := dialTestRunnerWSWithInject(t, ctx, wsURL, "hub-node", "run_codex_voice", env.runnerToken, protocol.AdapterCodex)
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
+	env.runnerConn = conn
+	env.dispatches = dispatches
+
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:     "Codex Voice Steering",
+		Goal:      "Analyze latency",
+		Adapter:   protocol.AdapterCodex,
+		VoiceMode: true,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, raw)
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	df := env.waitDispatchForTask(t, created.Task.TaskID, 5*time.Second)
+
+	sayEv, _, err := env.st.RecordBusSayToUserWithReplyAndNotify(
+		ctx, created.Task.TaskID, df.AttemptID, "agent:hub",
+		"第一句背景说明，第二句展开细节分析。", "", "codex_say_1", false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+created.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
+		Message:   "直接看结论就好",
+		Mode:      protocol.FollowupModeInject,
+		VoiceMode: true,
+		VoiceInterrupt: &protocol.VoiceInterruptNote{
+			EventID:   sayEv.EventID,
+			HeardBody: "第一句背景说明…",
+		},
+	}, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("followup inject = %d %s", code, raw)
+	}
+	var pushed protocol.AttemptInjectFrame
+	select {
+	case pushed = <-injects:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for AttemptInjectFrame")
+	}
+	if pushed.Body != "直接看结论就好" {
+		t.Fatalf("expected clean AttemptInjectFrame.Body, got %q", pushed.Body)
+	}
+	if pushed.BodySHA256 != store.InputBodyHash("直接看结论就好") {
+		t.Fatalf("BodySHA256 must match clean raw body, got %q", pushed.BodySHA256)
+	}
+	if !strings.Contains(pushed.PromptBody, "[Voice Mode active:") ||
+		!strings.Contains(pushed.PromptBody, "[Voice barge-in:") ||
+		!strings.Contains(pushed.PromptBody, "第一句背景说明…") ||
+		!strings.HasSuffix(pushed.PromptBody, "直接看结论就好") {
+		t.Fatalf("expected voice mode + barge-in context in PromptBody, got:\n%s", pushed.PromptBody)
+	}
+}

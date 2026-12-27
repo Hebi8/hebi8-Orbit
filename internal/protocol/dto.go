@@ -1158,20 +1158,21 @@ type BindScratchTaskResponse struct {
 
 // FollowupTaskRequest appends an instruction or switches capability/session for a task.
 type FollowupTaskRequest struct {
-	Message                string            `json:"message"`
-	Mode                   FollowupMode      `json:"mode,omitempty"`
-	DeferToNextTurn        bool              `json:"deferToNextTurn,omitempty"`
-	MachineID              string             `json:"machineId,omitempty"`
-	Attachments            []PromptAttachment `json:"attachments,omitempty"`
-	ReferencedTaskIDs      []string           `json:"referencedTaskIds,omitempty"`
-	RequiredCapability     string            `json:"requiredCapability,omitempty"`
-	RequiredResources      []string          `json:"requiredResources,omitempty"`
-	Adapter                Adapter           `json:"adapter,omitempty"`
-	Config                 map[string]string `json:"config,omitempty"`
-	ExplicitFullPermission bool              `json:"explicitFullPermission,omitempty"`
-	VerifiedSite           bool              `json:"verifiedSite,omitempty"`
-	VerifiedAttemptID      string            `json:"verifiedAttemptId,omitempty"`
-	VoiceMode              bool              `json:"voiceMode,omitempty"`
+	Message                string              `json:"message"`
+	Mode                   FollowupMode        `json:"mode,omitempty"`
+	DeferToNextTurn        bool                `json:"deferToNextTurn,omitempty"`
+	MachineID              string              `json:"machineId,omitempty"`
+	Attachments            []PromptAttachment  `json:"attachments,omitempty"`
+	ReferencedTaskIDs      []string            `json:"referencedTaskIds,omitempty"`
+	RequiredCapability     string              `json:"requiredCapability,omitempty"`
+	RequiredResources      []string            `json:"requiredResources,omitempty"`
+	Adapter                Adapter             `json:"adapter,omitempty"`
+	Config                 map[string]string   `json:"config,omitempty"`
+	ExplicitFullPermission bool                `json:"explicitFullPermission,omitempty"`
+	VerifiedSite           bool                `json:"verifiedSite,omitempty"`
+	VerifiedAttemptID      string              `json:"verifiedAttemptId,omitempty"`
+	VoiceMode              bool                `json:"voiceMode,omitempty"`
+	VoiceInterrupt         *VoiceInterruptNote `json:"voiceInterrupt,omitempty"`
 }
 
 // FollowupTaskResponse reports whether the follow-up was queued, steered, dispatched, or forked.
@@ -2341,6 +2342,30 @@ type AudioSpeechRequest struct {
 	Model        string   `json:"model,omitempty"`
 	Instructions string   `json:"instructions,omitempty"`
 	Speed        *float64 `json:"speed,omitempty"`
+}
+
+// VoiceInterruptNote records where a user interrupted a spoken bus_say bubble so Hub
+// can truncate the bubble in place and inform the model what prefix was actually heard.
+type VoiceInterruptNote struct {
+	EventID     string `json:"eventId"`
+	HeardBody   string `json:"heardBody"`
+	HeardSpoken string `json:"heardSpoken,omitempty"`
+}
+
+// VoiceInterruptRequest truncates a spoken bus_say bubble in place via POST /api/tasks/{taskId}/voice-interrupt.
+type VoiceInterruptRequest struct {
+	EventID        string `json:"eventId"`
+	HeardBody      string `json:"heardBody"`
+	HeardSpoken    string `json:"heardSpoken,omitempty"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+}
+
+// VoiceInterruptResponse confirms in-place truncation of a spoken bus_say bubble.
+type VoiceInterruptResponse struct {
+	OK              bool   `json:"ok"`
+	EventID         string `json:"eventId"`
+	RevisionEventID string `json:"revisionEventId"`
+	Seq             int64  `json:"seq"`
 }
 
 

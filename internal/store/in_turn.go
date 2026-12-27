@@ -29,8 +29,52 @@ type InjectedBusReceipt struct {
 
 // DrainedHumanInput is a queued human follow-up atomically consumed for single-stage AGY in-turn injection.
 type DrainedHumanInput struct {
-	InputID string
-	Body    string
+	InputID        string
+	Body           string
+	FormattedBody  string
+	VoiceMode      bool
+	VoiceInterrupt *protocol.VoiceInterruptNote
+}
+
+// ExtractVoiceInterruptNote extracts an optional VoiceInterruptNote from a persisted payload map.
+func ExtractVoiceInterruptNote(payload map[string]any) *protocol.VoiceInterruptNote {
+	if len(payload) == 0 {
+		return nil
+	}
+	raw, ok := payload["voiceInterrupt"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *protocol.VoiceInterruptNote:
+		if v == nil {
+			return nil
+		}
+		evID := strings.TrimSpace(v.EventID)
+		hb := strings.TrimSpace(v.HeardBody)
+		hs := strings.TrimSpace(v.HeardSpoken)
+		if evID == "" || hb == "" {
+			return nil
+		}
+		return &protocol.VoiceInterruptNote{EventID: evID, HeardBody: hb, HeardSpoken: hs}
+	case protocol.VoiceInterruptNote:
+		evID := strings.TrimSpace(v.EventID)
+		hb := strings.TrimSpace(v.HeardBody)
+		hs := strings.TrimSpace(v.HeardSpoken)
+		if evID == "" || hb == "" {
+			return nil
+		}
+		return &protocol.VoiceInterruptNote{EventID: evID, HeardBody: hb, HeardSpoken: hs}
+	case map[string]any:
+		evID := strings.TrimSpace(stringField(v, "eventId"))
+		hb := strings.TrimSpace(stringField(v, "heardBody"))
+		hs := strings.TrimSpace(stringField(v, "heardSpoken"))
+		if evID == "" || hb == "" {
+			return nil
+		}
+		return &protocol.VoiceInterruptNote{EventID: evID, HeardBody: hb, HeardSpoken: hs}
+	}
+	return nil
 }
 
 // InTurnBusInjectionRecord describes a cross-session bus message drained directly for AGY in-turn injection.
@@ -346,6 +390,18 @@ func EstimateInTurnDrainItemBytes(source, body string) int {
 // DrainInTurnHumanInputs atomically pops eligible human mode='inject' pending inputs from Hub SQLite
 // for an active attempt up to maxBytes of encoded JSON (leaving any remaining inputs queued).
 func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, mechanism string, maxBytes int) ([]DrainedHumanInput, []protocol.EventRecord, int, error) {
+	return s.DrainInTurnHumanInputsWithFormatter(ctx, taskID, attemptID, mechanism, maxBytes, nil)
+}
+
+// DrainInTurnHumanInputsWithFormatter performs the same atomic drain as DrainInTurnHumanInputs,
+// using formatBody (when non-nil) to compute the exact formatted LLM body and JSON byte budget
+// before consuming each input while keeping UI attempt.input_injected events strictly on pi.Body.
+func (s *Store) DrainInTurnHumanInputsWithFormatter(
+	ctx context.Context,
+	taskID, attemptID, mechanism string,
+	maxBytes int,
+	formatBody func(DrainedHumanInput) string,
+) ([]DrainedHumanInput, []protocol.EventRecord, int, error) {
 	taskID = strings.TrimSpace(taskID)
 	attemptID = strings.TrimSpace(attemptID)
 	if taskID == "" || attemptID == "" {
@@ -407,7 +463,17 @@ func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, m
 			if protocol.FollowupMode(modeStr) != protocol.FollowupModeInject {
 				continue
 			}
-			itemBytes := EstimateInTurnDrainItemBytes("human", pi.Body)
+			candidate := DrainedHumanInput{
+				InputID:        pi.InputID,
+				Body:           pi.Body,
+				FormattedBody:  pi.Body,
+				VoiceMode:      boolField(pi.Payload, "voiceMode"),
+				VoiceInterrupt: ExtractVoiceInterruptNote(pi.Payload),
+			}
+			if formatBody != nil {
+				candidate.FormattedBody = formatBody(candidate)
+			}
+			itemBytes := EstimateInTurnDrainItemBytes("human", candidate.FormattedBody)
 			if len(drained) > 0 && usedBytes+itemBytes > maxBytes {
 				break
 			}
@@ -420,7 +486,7 @@ func (s *Store) DrainInTurnHumanInputs(ctx context.Context, taskID, attemptID, m
 			if cErr != nil {
 				return cErr
 			}
-			drained = append(drained, DrainedHumanInput{InputID: pi.InputID, Body: pi.Body})
+			drained = append(drained, candidate)
 			usedBytes += itemBytes
 			if inserted {
 				events = append(events, ev)

@@ -980,9 +980,39 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		return resp, nil, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", err
 	}
 
+	var cleanVoiceInterrupt *protocol.VoiceInterruptNote
+	if req.VoiceInterrupt != nil {
+		evID := strings.TrimSpace(req.VoiceInterrupt.EventID)
+		hb := truncateVoiceRunes(req.VoiceInterrupt.HeardBody, protocol.MaxVoiceSpokenRunes)
+		hs := truncateVoiceRunes(req.VoiceInterrupt.HeardSpoken, protocol.MaxVoiceSpokenRunes)
+		if evID != "" && hb != "" {
+			cleanVoiceInterrupt = &protocol.VoiceInterruptNote{
+				EventID:     evID,
+				HeardBody:   hb,
+				HeardSpoken: hs,
+			}
+			reqIdemp := voiceInterruptIdempKeyFromContext(ctx)
+			if reqIdemp == "" && paIdemp != nil {
+				reqIdemp = paIdemp.Key
+			}
+			idemKey := voiceInterruptFollowupIdempotencyKey(taskID, reqIdemp, cleanVoiceInterrupt, req.Message)
+			intEv, origEvID, _, intErr := s.store.RecordBusSayToUserInterrupt(
+				ctx, taskID, cleanVoiceInterrupt.EventID, cleanVoiceInterrupt.HeardBody, cleanVoiceInterrupt.HeardSpoken, idemKey,
+			)
+			if intErr == nil {
+				s.broker.Broadcast(intEv)
+				if origEvID != "" {
+					cleanVoiceInterrupt.EventID = origEvID
+				}
+			} else if !errors.Is(intErr, store.ErrNotFound) && !errors.Is(intErr, store.ErrInvalidInput) {
+				log.Printf("hub: best-effort voice interrupt truncation on %s failed: %v", taskID, intErr)
+			}
+		}
+	}
+
 	refMetas := s.resolveReferencedTaskMetas(ctx, req.ReferencedTaskIDs, taskID)
 	effPayloadExtra := payloadExtra
-	if len(refMetas) > 0 || len(validAttachments) > 0 || req.VoiceMode {
+	if len(refMetas) > 0 || len(validAttachments) > 0 || req.VoiceMode || cleanVoiceInterrupt != nil {
 		cloned := map[string]any{}
 		for k, v := range payloadExtra {
 			cloned[k] = v
@@ -995,6 +1025,9 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		}
 		if req.VoiceMode {
 			cloned["voiceMode"] = true
+		}
+		if cleanVoiceInterrupt != nil {
+			cloned["voiceInterrupt"] = cleanVoiceInterrupt
 		}
 		effPayloadExtra = cloned
 	}
@@ -1173,6 +1206,9 @@ func (s *Server) followupTaskInternalWithFastReturn(
 		}
 		if req.VoiceMode {
 			forkTriggerPayload["voiceMode"] = true
+		}
+		if cleanVoiceInterrupt != nil {
+			forkTriggerPayload["voiceInterrupt"] = cleanVoiceInterrupt
 		}
 		forkProv := store.InferInputProvenance(
 			actorKind, actorID, protocol.TriggerFollowup, forkTriggerPayload,
@@ -1532,7 +1568,13 @@ func (s *Server) handleFollowupTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
 		return
 	}
-	resp, _, status, code, err := s.followupTaskInternalWithFastReturn(r.Context(), taskID, req, protocol.TriggerFollowup, actorKindFromContext(r.Context()), actorFromContext(r.Context()), nil, nil, nil, nil, nil, nil, true)
+	ctx := r.Context()
+	if idemp := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemp != "" {
+		ctx = withVoiceInterruptIdempKey(ctx, idemp)
+	} else if idemp := strings.TrimSpace(r.Header.Get("X-Idempotency-Key")); idemp != "" {
+		ctx = withVoiceInterruptIdempKey(ctx, idemp)
+	}
+	resp, _, status, code, err := s.followupTaskInternalWithFastReturn(ctx, taskID, req, protocol.TriggerFollowup, actorKindFromContext(ctx), actorFromContext(ctx), nil, nil, nil, nil, nil, nil, true)
 	if err != nil {
 		writeAPIError(w, status, code, err.Error())
 		return

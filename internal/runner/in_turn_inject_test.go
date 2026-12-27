@@ -164,7 +164,7 @@ func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
 	r.sessionOwner["sess_steer_1"] = att.dispatch.AttemptID
 	r.mu.Unlock()
 
-	// 1. Injected outcome records OutboxFrameInputInjected and suppresses echoed user_message_chunk.
+	// 1. Injected outcome records OutboxFrameInputInjected with clean Body while steering the model with PromptBody.
 	r.HandleInject(protocol.AttemptInjectFrame{
 		InjectID:   "inp_1",
 		AttemptID:  att.dispatch.AttemptID,
@@ -172,9 +172,17 @@ func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
 		Source:     "human",
 		InputID:    "inp_1",
 		Body:       "switch to SQLite WAL",
+		PromptBody: "[Voice barge-in: user interrupted your previous Say after hearing: \"Checking…\"]\n\nswitch to SQLite WAL",
 		BodySHA256: "sha_1",
 	})
 	r.waitInFlightSteering(att)
+
+	agent.mu.Lock()
+	gotSteerCalls := append([]string(nil), agent.steerCalls...)
+	agent.mu.Unlock()
+	if len(gotSteerCalls) != 1 || !strings.Contains(gotSteerCalls[0], "[Voice barge-in:") || !strings.HasSuffix(gotSteerCalls[0], "switch to SQLite WAL") {
+		t.Fatalf("expected PromptBody sent to _session/steering, got %+v", gotSteerCalls)
+	}
 
 	_, items, err := r.outbox.ReadUnacked(ctx, att.dispatch.AttemptID, 0, 20)
 	if err != nil {
@@ -184,8 +192,8 @@ func TestSteeringDriverWireOutcomeAndUserEchoSuppression(t *testing.T) {
 	for _, it := range items {
 		if it.FrameType == protocol.OutboxFrameInputInjected {
 			foundInjected++
-			if it.Payload["inputId"] != "inp_1" || it.Payload["mechanism"] != "steering" {
-				t.Fatalf("unexpected outbox payload: %+v", it.Payload)
+			if it.Payload["inputId"] != "inp_1" || it.Payload["mechanism"] != "steering" || it.Payload["body"] != "switch to SQLite WAL" || it.Payload["bodySha256"] != "sha_1" {
+				t.Fatalf("unexpected outbox payload (must keep clean Body & BodySHA256): %+v", it.Payload)
 			}
 		}
 		if text, _ := it.Payload["text"].(string); strings.Contains(text, "echoed steering text") {

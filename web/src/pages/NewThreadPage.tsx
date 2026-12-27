@@ -14,6 +14,7 @@ import type {
   BootstrapResponse,
   CreateTaskRequest,
   CreateTaskSourceInput,
+  FollowupMode,
   ProjectLocationView,
   ProjectPartView,
   PromptAttachment,
@@ -41,7 +42,7 @@ import {
 } from '../lib/composerPrefs';
 import { api, errMsg } from '../lib/api';
 import { WorkspaceReady, cachedHebi8Task } from '../hooks/queries';
-import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isVirtualProject } from '../lib/format';
+import { PA_PROJECT_ID, SCRATCH_PROJECT_ID, cleanMachineName, isTaskBusy, isVirtualProject } from '../lib/format';
 import { resolveEffectiveLocalMachineId, resolveStoredOrServerLocalMachineId } from '../lib/ide';
 import { useImeGuard } from '../lib/ime';
 import { formatMCPNamesCSV, normalizeMCPNames, toggleMCPName } from '../lib/mcp';
@@ -437,6 +438,8 @@ export function NewThreadPage({
           return { kind: 'cancelled' as const };
         }
         let preSendBaselineSeq = boot.snapshotSeq ?? 0;
+        let paMode: FollowupMode = 'queue';
+        let omitUnchangedRuntime = false;
         if (isVoice) {
           const cachedTl = qc.getQueryData<TaskTimelineResponse>(['task-timeline', taskId]);
           let freshTl: TaskTimelineResponse;
@@ -453,15 +456,54 @@ export function NewThreadPage({
             cachedTl?.snapshotSeq ?? 0,
             freshTl.snapshotSeq ?? 0,
           );
+          if (isTaskBusy(freshTl.task)) {
+            const activeAtt = freshTl.task.activeAttemptId
+              ? freshTl.attempts.find((a) => a.attemptId === freshTl.task.activeAttemptId)
+              : freshTl.attempts.at(-1);
+            const runningMachine = activeAtt?.machineId ?? '';
+            const runningAdapter = activeAtt?.adapter || freshTl.task.preferredAdapter || '';
+            const curModel = (freshTl.runtimeConfig?.model ?? '').trim();
+            const curEffort = (freshTl.runtimeConfig?.thought_level ?? freshTl.runtimeConfig?.effort ?? '').trim();
+            const curMode = (freshTl.runtimeConfig?.mode ?? '').trim();
+            const selectedMachineId = selectedMachine?.machineId ?? '';
+            const wantModel = model.trim();
+            const defaultModel = (activeProbe?.defaultModel ?? '').trim();
+            const wantEffort = effort.trim();
+            const defaultEffort = (activeProbe?.defaultEffort ?? '').trim();
+            const defaultMode = defaultModeFor(activeProbe, effectiveAdapter, true);
+
+            const machineChanged = Boolean(selectedMachineId && runningMachine && selectedMachineId !== runningMachine);
+            const adapterChanged = Boolean(effectiveAdapter && runningAdapter && effectiveAdapter !== runningAdapter);
+            const modelChanged = wantModel !== '' && wantModel !== curModel && !(curModel === '' && wantModel === defaultModel);
+            const effortChanged = wantEffort !== '' && wantEffort !== curEffort && !(curEffort === '' && wantEffort === defaultEffort);
+            const modeChanged =
+              Boolean(effectivePermMode) &&
+              effectivePermMode !== curMode &&
+              !(curMode === '' && (!permMode || effectivePermMode === defaultMode));
+
+            const canInjectPA =
+              refIds.length === 0 &&
+              !machineChanged &&
+              !adapterChanged &&
+              !modelChanged &&
+              !effortChanged &&
+              !modeChanged;
+            if (canInjectPA) {
+              paMode = 'inject';
+              omitUnchangedRuntime = true;
+            } else {
+              paMode = 'steer';
+            }
+          }
         }
         const res = await api.followup(taskId, {
           message: goal,
-          mode: 'queue',
+          mode: paMode,
           voiceMode: isVoice ? true : undefined,
-          machineId: selectedMachine?.machineId,
-          adapter: effectiveAdapter,
-          config: Object.keys(cfg).length > 0 ? cfg : undefined,
-          explicitFullPermission: req.explicitFullPermission,
+          machineId: omitUnchangedRuntime ? undefined : selectedMachine?.machineId,
+          adapter: omitUnchangedRuntime ? undefined : effectiveAdapter,
+          config: omitUnchangedRuntime ? undefined : (Object.keys(cfg).length > 0 ? cfg : undefined),
+          explicitFullPermission: omitUnchangedRuntime ? undefined : req.explicitFullPermission,
           attachments: !isVoice && attachments.length > 0 ? attachments : undefined,
           referencedTaskIds: refIds.length > 0 ? refIds : undefined,
         });

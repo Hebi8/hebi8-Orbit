@@ -268,6 +268,7 @@ type AttemptInjectFrame struct {
 	BusAutoHopCount int                 `json:"busAutoHopCount,omitempty"`
 	BusTraceID      string              `json:"busTraceId,omitempty"`
 	Body            string              `json:"body,omitempty"`
+	PromptBody      string              `json:"promptBody,omitempty"`
 	BodySHA256      string              `json:"bodySha256,omitempty"`
 	CreatedAt       int64               `json:"createdAt,omitempty"`
 }

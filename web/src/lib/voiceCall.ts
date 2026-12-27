@@ -2,6 +2,9 @@ import type {
   AudioPolishResponse,
   AudioSpeechRequest,
   AudioTranscribeResponse,
+  VoiceInterruptNote,
+  VoiceInterruptRequest,
+  VoiceInterruptResponse,
   VoiceProviderMode,
   VoiceSettingsView,
 } from '../generated/protocol';
@@ -51,8 +54,14 @@ export interface VoiceCallTargetBinding {
   inDrawer?: boolean;
   disabled?: boolean;
   isBusy: () => boolean;
+  getBaselineSeq?: () => number;
   getContextInput?: () => DictationContextInput;
-  onSubmitUtterance: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onVoiceInterrupted?: () => void;
+  onSubmitUtterance: (
+    text: string,
+    callGen: number,
+    voiceInterrupt?: VoiceInterruptNote,
+  ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 export interface VoiceReplyCandidate {
@@ -60,6 +69,9 @@ export interface VoiceReplyCandidate {
   seq: number;
   text: string;
   spoken?: string;
+  phase?: 'commentary' | 'final_answer';
+  edited?: boolean;
+  interrupted?: boolean;
   late?: boolean;
 }
 
@@ -68,9 +80,17 @@ export interface VoiceUtteranceClassification {
   text: string;
 }
 
+export interface InterruptedSayPrefix {
+  heardBody: string;
+  heardSpoken?: string;
+  wasTruncated: boolean;
+}
+
 export interface VoiceCallTestHooks {
   previewMode?: boolean | null;
   previewSpeakMs?: number;
+  thinkingPulseInitialMs?: number;
+  thinkingPulseRepeatMs?: number;
   hasMicSupport?: (() => boolean) | null;
   getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | null;
   createAudioContext?: (() => AudioContext) | null;
@@ -79,6 +99,9 @@ export interface VoiceCallTestHooks {
   synthesizeSpeech?: ((req: AudioSpeechRequest, signal?: AbortSignal) => Promise<Blob>) | null;
   playAudioBlob?: ((blob: Blob, signal: AbortSignal) => Promise<void>) | null;
   speakBrowser?: ((text: string, lang: string, signal: AbortSignal) => Promise<void>) | null;
+  interruptVoiceSay?: ((taskId: string, req: VoiceInterruptRequest) => Promise<VoiceInterruptResponse | void>) | null;
+  playEarcon?: ((kind: 'commit' | 'thinking_pulse') => void) | null;
+  getPlaybackProgress?: (() => number) | null;
 }
 
 const TARGET_SAMPLE_RATE = 16000;
@@ -90,6 +113,11 @@ const MAX_UTTERANCE_MS = 30_000;
 const MIN_UTTERANCE_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.16);
 const PRE_ROLL_SAMPLES = Math.round((TARGET_SAMPLE_RATE * PRE_ROLL_MS) / 1000);
 const MAX_UTTERANCE_SAMPLES = Math.round((TARGET_SAMPLE_RATE * MAX_UTTERANCE_MS) / 1000);
+const LEAD_IN_MAX_CHUNK_LEN = 36;
+const LEAD_IN_CLAUSE_MIN_LEN = 10;
+const DEFAULT_MAX_CHUNK_LEN = 64;
+const THINKING_PULSE_INITIAL_MS = 2200;
+const THINKING_PULSE_REPEAT_MS = 4000;
 
 const STOP_TTS_EXACT = new Set([
   '停',
@@ -135,8 +163,38 @@ export function stripSpeakableMarkdown(raw: string): string {
   return text;
 }
 
-/** Splits clean spoken text into natural TTS chunks for low-latency sentence prefetching. */
-export function splitSpokenSentences(raw: string, maxChunkLen = 220): string[] {
+function findLeadInClauseCut(piece: string): number {
+  const scanLimit = Math.min(piece.length - 1, LEAD_IN_MAX_CHUNK_LEN - 1);
+  for (let i = LEAD_IN_CLAUSE_MIN_LEN - 1; i <= scanLimit; i++) {
+    const ch = piece[i];
+    const next = piece[i + 1];
+    const isCjkClause = ch === '、' || ch === '，' || ch === '：';
+    const isAsciiClause =
+      (ch === ',' || ch === ':') &&
+      (next === undefined || /\s/.test(next) || CJK_IDEOGRAPH_RE.test(next) || JAPANESE_KANA_RE.test(next));
+    if (isCjkClause || isAsciiClause) {
+      const rem = piece.slice(i + 1).trim();
+      if (rem.length >= 4 || piece.length > LEAD_IN_MAX_CHUNK_LEN) {
+        return i + 1;
+      }
+    }
+  }
+  if (piece.length <= LEAD_IN_MAX_CHUNK_LEN) return -1;
+  for (let i = LEAD_IN_MAX_CHUNK_LEN - 1; i >= Math.floor(LEAD_IN_MAX_CHUNK_LEN * 0.45); i--) {
+    if ('，、,：: '.includes(piece[i])) {
+      return i + 1;
+    }
+  }
+  return LEAD_IN_MAX_CHUNK_LEN;
+}
+
+/**
+ * Splits clean spoken text into natural TTS chunks for low-latency prefetching.
+ * When maxChunkLen is omitted (default Voice Mode), applies asymmetric clause-first chunking:
+ * Chunk 0 breaks at the first sentence end or natural clause boundary (>=10 chars) capped at 36 chars
+ * for fast opening synthesis, and subsequent chunks cap at 64 chars.
+ */
+export function splitSpokenSentences(raw: string, maxChunkLen?: number): string[] {
   const cleaned = stripSpeakableMarkdown(raw);
   if (!cleaned) return [];
 
@@ -162,19 +220,19 @@ export function splitSpokenSentences(raw: string, maxChunkLen = 220): string[] {
     if (tail) rawPieces.push(tail);
   }
 
-  const splitLong = (piece: string): string[] => {
-    if (piece.length <= maxChunkLen) return [piece];
+  const splitLong = (piece: string, limit: number): string[] => {
+    if (piece.length <= limit) return [piece];
     const parts: string[] = [];
     let rest = piece;
-    while (rest.length > maxChunkLen) {
+    while (rest.length > limit) {
       let cut = -1;
-      for (let i = maxChunkLen; i >= Math.floor(maxChunkLen * 0.45); i--) {
+      for (let i = limit - 1; i >= Math.floor(limit * 0.45); i--) {
         if ('，、,：: '.includes(rest[i])) {
           cut = i + 1;
           break;
         }
       }
-      if (cut <= 0) cut = maxChunkLen;
+      if (cut <= 0) cut = limit;
       parts.push(rest.slice(0, cut).trim());
       rest = rest.slice(cut).trim();
     }
@@ -182,16 +240,167 @@ export function splitSpokenSentences(raw: string, maxChunkLen = 220): string[] {
     return parts.filter(Boolean);
   };
 
-  const expanded = rawPieces.flatMap(splitLong);
+  const explicitCap = typeof maxChunkLen === 'number' && maxChunkLen > 0 ? maxChunkLen : undefined;
+  const restCap = explicitCap ?? DEFAULT_MAX_CHUNK_LEN;
+
+  const expanded: string[] = [];
+  for (let idx = 0; idx < rawPieces.length; idx++) {
+    const piece = rawPieces[idx];
+    if (idx === 0 && explicitCap === undefined) {
+      const leadCut = findLeadInClauseCut(piece);
+      if (leadCut > 0 && leadCut < piece.length) {
+        const head = piece.slice(0, leadCut).trim();
+        const tail = piece.slice(leadCut).trim();
+        if (head) expanded.push(head);
+        if (tail) expanded.push(...splitLong(tail, restCap));
+        continue;
+      }
+    }
+    expanded.push(...splitLong(piece, restCap));
+  }
+
   const merged: string[] = [];
   for (const piece of expanded) {
-    if (merged.length > 0 && piece.length < 4 && merged[merged.length - 1].length + piece.length <= maxChunkLen) {
-      merged[merged.length - 1] = `${merged[merged.length - 1]}${piece}`;
+    const prevIdx = merged.length - 1;
+    const prevCap = prevIdx === 0 && explicitCap === undefined ? LEAD_IN_MAX_CHUNK_LEN : restCap;
+    if (prevIdx >= 0 && piece.length < 4 && merged[prevIdx].length + piece.length <= prevCap) {
+      merged[prevIdx] = `${merged[prevIdx]}${piece}`;
     } else {
       merged.push(piece);
     }
   }
   return merged;
+}
+
+function joinSpokenPieces(pieces: readonly string[]): string {
+  let out = '';
+  for (const raw of pieces) {
+    const p = raw.trim();
+    if (!p) continue;
+    if (!out) {
+      out = p;
+      continue;
+    }
+    const prevChar = out[out.length - 1];
+    const nextChar = p[0];
+    const needsSpace = /[A-Za-z0-9.,!?;:)]/.test(prevChar) && /[A-Za-z0-9("']/.test(nextChar);
+    out += (needsSpace ? ' ' : '') + p;
+  }
+  return out;
+}
+
+function trimTrailingPartialPunct(s: string): string {
+  const trimmed = s.trim();
+  const stripped = trimmed.replace(/[，,、；;：:。！？.!?\-—~·…\s]+$/u, '').trim();
+  return stripped || trimmed;
+}
+
+function sliceSentencePrefix(
+  sentences: readonly string[],
+  chunkIndex: number,
+  chunkRatio: number,
+): { text: string; takenRunes: number; totalRunes: number } {
+  const totalRunes = sentences.reduce((sum, s) => sum + Array.from(s).length, 0);
+  const priorPieces = sentences.slice(0, chunkIndex);
+  const priorRunes = priorPieces.reduce((sum, s) => sum + Array.from(s).length, 0);
+  const curRunes = Array.from(sentences[chunkIndex] ?? '');
+  const isLast = chunkIndex >= sentences.length - 1;
+  let take = Math.round(curRunes.length * chunkRatio);
+  if (priorRunes === 0) {
+    take = Math.max(2, take);
+  }
+  if (isLast && curRunes.length > 2 && take >= curRunes.length) {
+    take = curRunes.length - 1;
+  }
+  take = Math.max(0, Math.min(curRunes.length, take));
+  const curPart = curRunes.slice(0, take).join('');
+  const combined = joinSpokenPieces(curPart ? [...priorPieces, curPart] : priorPieces);
+  return {
+    text: combined,
+    takenRunes: priorRunes + take,
+    totalRunes,
+  };
+}
+
+/**
+ * Computes the actually heard prefix (with trailing "…") for a Say bubble interrupted mid-playback.
+ * Avoids truncating essentially completed bubbles (>=96% of final chunk) and maps bilingual spoken
+ * progress proportionally (or sentence-aligned when sentence counts match) onto written body text.
+ */
+export function computeInterruptedSayPrefix(
+  bodyText: string,
+  spokenText: string | undefined,
+  sentences: readonly string[],
+  chunkIndex: number,
+  chunkRatio: number,
+): InterruptedSayPrefix {
+  const cleanBody = bodyText.trim();
+  const cleanSpoken = spokenText?.trim() || '';
+  const hasDistinctSpoken = Boolean(cleanSpoken && cleanSpoken !== cleanBody);
+  const clampedRatio = Number.isFinite(chunkRatio) ? Math.max(0, Math.min(1, chunkRatio)) : 0.35;
+
+  if (!cleanBody || sentences.length === 0) {
+    return {
+      heardBody: cleanBody,
+      ...(hasDistinctSpoken ? { heardSpoken: cleanSpoken } : {}),
+      wasTruncated: false,
+    };
+  }
+
+  const idx = Math.max(0, Math.min(sentences.length - 1, Math.floor(chunkIndex)));
+  if (idx === 0 && clampedRatio <= 0) {
+    return {
+      heardBody: cleanBody,
+      ...(hasDistinctSpoken ? { heardSpoken: cleanSpoken } : {}),
+      wasTruncated: false,
+    };
+  }
+  if (idx >= sentences.length - 1 && clampedRatio >= 0.96) {
+    return {
+      heardBody: cleanBody,
+      ...(hasDistinctSpoken ? { heardSpoken: cleanSpoken } : {}),
+      wasTruncated: false,
+    };
+  }
+
+  const spokenSlice = sliceSentencePrefix(sentences, idx, clampedRatio);
+  const bodyClean = stripSpeakableMarkdown(cleanBody) || cleanBody;
+
+  if (!hasDistinctSpoken) {
+    const base = trimTrailingPartialPunct(spokenSlice.text) || Array.from(bodyClean).slice(0, 2).join('');
+    return {
+      heardBody: `${base}…`,
+      wasTruncated: true,
+    };
+  }
+
+  const spokenBase =
+    trimTrailingPartialPunct(spokenSlice.text) || Array.from(cleanSpoken).slice(0, 2).join('');
+  const heardSpoken = `${spokenBase}…`;
+
+  const bodySentences = splitSpokenSentences(bodyClean);
+  let bodyPrefixRaw = '';
+  if (bodySentences.length === sentences.length && bodySentences.length > 0) {
+    bodyPrefixRaw = sliceSentencePrefix(bodySentences, idx, clampedRatio).text;
+  } else {
+    const overallRatio =
+      spokenSlice.totalRunes > 0
+        ? Math.max(0, Math.min(1, spokenSlice.takenRunes / spokenSlice.totalRunes))
+        : clampedRatio;
+    const bodyRunes = Array.from(bodyClean);
+    let takeBody = Math.max(2, Math.round(bodyRunes.length * overallRatio));
+    if (bodyRunes.length > 2 && takeBody >= bodyRunes.length) {
+      takeBody = bodyRunes.length - 1;
+    }
+    bodyPrefixRaw = bodyRunes.slice(0, Math.min(bodyRunes.length, takeBody)).join('');
+  }
+  const bodyBase =
+    trimTrailingPartialPunct(bodyPrefixRaw) || Array.from(bodyClean).slice(0, 2).join('');
+  return {
+    heardBody: `${bodyBase}…`,
+    heardSpoken,
+    wasTruncated: true,
+  };
 }
 
 /**
@@ -313,6 +522,10 @@ export class VoiceVadEngine {
     this.pttWasPressed = false;
     this.utteranceChunks = [];
     this.utteranceSamples = 0;
+  }
+
+  isCapturing(): boolean {
+    return this.inSpeech || this.pttWasPressed;
   }
 
   private pushPreRoll(samples: Float32Array): void {
@@ -491,8 +704,44 @@ export class VoiceVadEngine {
 
 interface QueuedSpeechItem {
   eventId: string;
+  taskId?: string | null;
+  bodyText: string;
+  spokenText?: string;
   text: string;
+  phase?: 'commentary' | 'final_answer';
   lang?: string;
+}
+
+interface ActivePlaybackCursor {
+  taskId: string | null;
+  eventId: string;
+  bodyText: string;
+  spokenText?: string;
+  phase?: 'commentary' | 'final_answer';
+  sentences: string[];
+  currentChunkIndex: number;
+  chunkStartedAt: number;
+  chunkEstimatedMs: number;
+  audioStarted: boolean;
+  currentChunkStarted: boolean;
+  skipRemainingSentences: boolean;
+  abortCtrl: AbortController;
+}
+
+interface CapturedUtteranceInterrupt extends VoiceInterruptNote {
+  taskId: string;
+}
+
+interface QueuedUtterance {
+  pcm16k: Float32Array;
+  inputMode: VoiceCallInputMode;
+  interrupt: CapturedUtteranceInterrupt | null;
+}
+
+function estimateChunkDurationMs(sentence: string): number {
+  const cjk = (sentence.match(CJK_KANA_RE) ?? []).length;
+  const nonCjk = Math.max(0, sentence.length - cjk);
+  return Math.max(700, cjk * 190 + nonCjk * 70);
 }
 
 const CALL_WORKLET_PROCESSOR_SOURCE = `
@@ -563,16 +812,22 @@ class VoiceCallController {
 
   // Speech playback resources
   private speechQueue: QueuedSpeechItem[] = [];
+  private deferredReplies: QueuedSpeechItem[] = [];
   private speechRunning = false;
   private playbackAbort: AbortController | null = null;
   private activeAudio: HTMLAudioElement | null = null;
   private activeAudioUrl: string | null = null;
   private previewSpeakTimer: ReturnType<typeof setTimeout> | null = null;
+  private activePlayback: ActivePlaybackCursor | null = null;
+  private userSpeaking = false;
+  private activeCaptureInterrupt: CapturedUtteranceInterrupt | null = null;
+  private activeCaptureMode: VoiceCallInputMode | null = null;
+  private thinkingPulseTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Bus reply deduplication for active Voice Call session
   private seenReplyIds = new Set<string>();
   private baselineReplySeq = 0;
-  private utteranceQueue: Float32Array[] = [];
+  private utteranceQueue: QueuedUtterance[] = [];
   private processingUtterance = false;
   private handoffTaskId: string | null = null;
   private handoffBaselineSeq = 0;
@@ -758,7 +1013,11 @@ class VoiceCallController {
   setInputMode(mode: VoiceCallInputMode): void {
     if (this.snapshot.inputMode === mode) return;
     this.vad.reset();
+    this.userSpeaking = false;
+    this.activeCaptureInterrupt = null;
+    this.activeCaptureMode = null;
     this.setSnapshot({ inputMode: mode, pttPressed: false });
+    this.flushDeferredReplies();
   }
 
   toggleMute(): void {
@@ -766,18 +1025,104 @@ class VoiceCallController {
     const nextMuted = !this.snapshot.muted;
     if (nextMuted) {
       this.vad.reset();
+      this.userSpeaking = false;
+      this.activeCaptureInterrupt = null;
+      this.activeCaptureMode = null;
     }
     this.setSnapshot({ muted: nextMuted, level: nextMuted ? 0 : this.snapshot.level, pttPressed: false });
+    if (nextMuted) {
+      this.flushDeferredReplies();
+    }
   }
 
   setPttPressed(pressed: boolean): void {
     if (!this.snapshot.active || this.snapshot.inputMode !== 'ptt' || this.snapshot.muted) return;
     if (this.snapshot.pttPressed === pressed) return;
-    if (pressed && this.snapshot.speakingEventId !== null) {
-      // <100ms immediate barge-in when PTT is pressed during TTS playback.
-      this.stopPlayback();
+    if (pressed) {
+      this.clearThinkingPulseTimer();
+      this.userSpeaking = true;
+      this.activeCaptureMode = 'ptt';
+      if (this.activePlayback !== null) {
+        // Snapshot playback cursor ONLY if audio has actually started; abort pending/active playback immediately.
+        this.activeCaptureInterrupt = this.captureInterruptSnapshot();
+        this.stopPlayback();
+      } else {
+        this.activeCaptureInterrupt = null;
+        if (this.snapshot.phase === 'thinking') {
+          this.setSnapshot({ phase: 'listening' });
+        }
+      }
+      this.setSnapshot({ pttPressed: true });
+      return;
     }
-    this.setSnapshot({ pttPressed: pressed });
+    this.setSnapshot({ pttPressed: false });
+    if (!this.vad.isCapturing()) {
+      this.userSpeaking = false;
+      this.activeCaptureInterrupt = null;
+      this.activeCaptureMode = null;
+      this.flushDeferredReplies();
+    }
+  }
+
+  private isUserCaptureOrTranscribeActive(): boolean {
+    return (
+      this.userSpeaking ||
+      this.snapshot.pttPressed ||
+      this.processingUtterance ||
+      this.utteranceQueue.length > 0 ||
+      this.snapshot.phase === 'transcribing'
+    );
+  }
+
+  private enqueueIncomingReply(item: QueuedSpeechItem): void {
+    if (this.isUserCaptureOrTranscribeActive()) {
+      this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+      this.deferredReplies.push(item);
+      return;
+    }
+    // Intra-turn progress preemption: drop waiting non-final progress bubbles. For an active
+    // non-final progress bubble, cancel immediately if the current sentence is still awaiting synthesis
+    // (not audibly playing yet), or finish only the current audible clause if audio is already playing.
+    if (this.speechRunning || this.speechQueue.length > 0) {
+      this.speechQueue = this.speechQueue.filter((q) => q.phase === 'final_answer');
+      if (this.speechRunning && this.activePlayback && this.activePlayback.phase !== 'final_answer') {
+        this.activePlayback.skipRemainingSentences = true;
+        if (!this.activePlayback.currentChunkStarted) {
+          this.activePlayback.abortCtrl.abort();
+        }
+      }
+    }
+    this.enqueueSpeech(item);
+  }
+
+  private flushDeferredReplies(): void {
+    if (
+      this.deferredReplies.length === 0 ||
+      !this.snapshot.active ||
+      this.isUserCaptureOrTranscribeActive()
+    ) {
+      return;
+    }
+    const pending = this.deferredReplies;
+    this.deferredReplies = [];
+    for (const item of pending) {
+      this.enqueueIncomingReply(item);
+    }
+  }
+
+  /** Transitions phase from thinking back to listening when the bound task becomes idle without speaking. */
+  notifyTaskIdle(taskId: string): void {
+    if (
+      !this.snapshot.active ||
+      !taskId ||
+      this.snapshot.taskId !== taskId ||
+      this.snapshot.speakingEventId !== null ||
+      this.snapshot.phase !== 'thinking'
+    ) {
+      return;
+    }
+    this.clearThinkingPulseTimer();
+    this.setSnapshot({ phase: 'listening' });
   }
 
   /** Seeds already-visible bus_say replies and timeline seq watermark when entering Voice Mode so history is never auto-spoken. */
@@ -793,7 +1138,8 @@ class VoiceCallController {
 
   /**
    * Observes bus_say(to="user") bubbles on a session timeline.
-   * Only newly arriving non-late bubbles in the ACTIVE Voice Mode session are auto-spoken.
+   * Only newly arriving non-late, non-interrupted bubbles in the ACTIVE Voice Mode session are auto-spoken.
+   * Newer bubbles preempt unplayed non-final progress items (letting only the active short clause finish).
    * Long Response cards, fenced code blocks, and background sessions are never spoken.
    */
   observeBusReplies(taskId: string, replies: readonly VoiceReplyCandidate[]): void {
@@ -802,18 +1148,36 @@ class VoiceCallController {
     const locale = useWorkbenchStore.getState().orbitLocale ?? 'zh-CN';
 
     const fresh = [...replies]
-      .filter((r) => !r.late && r.eventId && !this.seenReplyIds.has(r.eventId) && r.seq > this.baselineReplySeq)
+      .filter(
+        (r) =>
+          !r.late &&
+          !r.interrupted &&
+          r.eventId &&
+          !this.seenReplyIds.has(r.eventId) &&
+          r.seq > this.baselineReplySeq,
+      )
       .sort((a, b) => a.seq - b.seq);
 
     for (const r of fresh) {
       this.seenReplyIds.add(r.eventId);
       if (r.seq > this.baselineReplySeq) this.baselineReplySeq = r.seq;
-      const script = (r.spoken?.trim() || r.text.trim());
+      const spokenText = r.spoken?.trim() || undefined;
+      const bodyText = r.text.trim();
+      const script = spokenText || bodyText;
       if (!stripSpeakableMarkdown(script)) continue;
-      const lang = r.spoken?.trim()
-        ? detectSpeechLang(r.spoken, locale, vs?.ttsSpokenLang)
-        : detectSpeechLang(r.text, locale);
-      this.enqueueSpeech({ eventId: r.eventId, text: script, lang });
+      const lang = spokenText
+        ? detectSpeechLang(spokenText, locale, vs?.ttsSpokenLang)
+        : detectSpeechLang(bodyText, locale);
+
+      this.enqueueIncomingReply({
+        eventId: r.eventId,
+        taskId,
+        bodyText,
+        spokenText,
+        text: script,
+        phase: r.phase,
+        lang,
+      });
     }
   }
 
@@ -850,6 +1214,10 @@ class VoiceCallController {
     if (voiceDictationController.getSnapshot().phase !== 'idle') return;
 
     this.vad.reset();
+    this.userSpeaking = false;
+    this.activeCaptureInterrupt = null;
+    this.activeCaptureMode = null;
+    this.deferredReplies = [];
     this.utteranceQueue = [];
     this.processingUtterance = false;
     this.seedExistingReplies(initialReplies, baselineSeq);
@@ -890,6 +1258,11 @@ class VoiceCallController {
     }
     this.handoffTaskId = null;
     this.handoffBaselineSeq = 0;
+    this.clearThinkingPulseTimer();
+    this.userSpeaking = false;
+    this.activeCaptureInterrupt = null;
+    this.activeCaptureMode = null;
+    this.deferredReplies = [];
     this.teardownMicPipeline();
     this.stopPlayback();
     this.removeKeyListeners();
@@ -914,16 +1287,34 @@ class VoiceCallController {
   }
 
   /** Plays or stops a single Say bubble on demand (usable both inside and outside Voice Mode). */
-  toggleSpeakMessage(item: { eventId: string; text: string; lang?: string }): void {
+  toggleSpeakMessage(item: {
+    eventId: string;
+    text: string;
+    spoken?: string;
+    taskId?: string | null;
+    phase?: 'commentary' | 'final_answer';
+    lang?: string;
+  }): void {
     if (!item.eventId) return;
     if (this.snapshot.speakingEventId === item.eventId) {
       this.stopPlayback();
       return;
     }
+    this.deferredReplies = [];
     this.stopPlayback();
-    const cleaned = stripSpeakableMarkdown(item.text);
-    if (!cleaned) return;
-    this.enqueueSpeech({ eventId: item.eventId, text: item.text, lang: item.lang });
+    const bodyText = item.text.trim();
+    const spokenText = item.spoken?.trim() || undefined;
+    const script = spokenText || bodyText;
+    if (!stripSpeakableMarkdown(script)) return;
+    this.enqueueSpeech({
+      eventId: item.eventId,
+      taskId: item.taskId ?? this.snapshot.taskId,
+      bodyText,
+      spokenText,
+      text: script,
+      phase: item.phase,
+      lang: item.lang,
+    });
   }
 
   /** Immediately interrupts active TTS audio, aborts prefetches, and clears queued speech (<100ms). */
@@ -931,6 +1322,7 @@ class VoiceCallController {
     this.playbackGen += 1;
     this.speechQueue = [];
     this.speechRunning = false;
+    this.activePlayback = null;
     if (this.previewSpeakTimer !== null) {
       clearTimeout(this.previewSpeakTimer);
       this.previewSpeakTimer = null;
@@ -972,6 +1364,159 @@ class VoiceCallController {
         phase: this.snapshot.active ? 'listening' : 'idle',
       });
     }
+  }
+
+  private currentChunkRatio(): number {
+    const ap = this.activePlayback;
+    if (!ap || !ap.audioStarted || !ap.currentChunkStarted) {
+      return 0;
+    }
+    if (this.hooks.getPlaybackProgress) {
+      const v = this.hooks.getPlaybackProgress();
+      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+    }
+    if (this.activeAudio) {
+      if (Number.isFinite(this.activeAudio.duration) && this.activeAudio.duration > 0) {
+        return Math.max(0, Math.min(1, this.activeAudio.currentTime / this.activeAudio.duration));
+      }
+      if (this.activeAudio.currentTime > 0) {
+        return Math.max(
+          0,
+          Math.min(0.95, (this.activeAudio.currentTime * 1000) / Math.max(250, ap.chunkEstimatedMs)),
+        );
+      }
+      return 0;
+    }
+    if (ap.chunkStartedAt > 0) {
+      const elapsed = Date.now() - ap.chunkStartedAt;
+      if (elapsed < 40) return this.hooks.playAudioBlob ? 0.35 : 0.08;
+      return Math.max(0.05, Math.min(0.95, elapsed / Math.max(250, ap.chunkEstimatedMs)));
+    }
+    return 0;
+  }
+
+  private captureInterruptSnapshot(): CapturedUtteranceInterrupt | null {
+    const ap = this.activePlayback;
+    if (!this.snapshot.active || !ap || !ap.taskId || !ap.audioStarted) {
+      return null;
+    }
+    if (
+      this.activeAudio &&
+      !this.hooks.getPlaybackProgress &&
+      ap.currentChunkIndex === 0 &&
+      this.activeAudio.currentTime <= 0
+    ) {
+      return null;
+    }
+    const ratio = ap.currentChunkStarted ? this.currentChunkRatio() : 0;
+    const prefix = computeInterruptedSayPrefix(
+      ap.bodyText,
+      ap.spokenText,
+      ap.sentences,
+      ap.currentChunkIndex,
+      ratio,
+    );
+    if (!prefix.wasTruncated || !prefix.heardBody) {
+      return null;
+    }
+    return {
+      taskId: ap.taskId,
+      eventId: ap.eventId,
+      heardBody: prefix.heardBody,
+      ...(prefix.heardSpoken ? { heardSpoken: prefix.heardSpoken } : {}),
+    };
+  }
+
+  private playEarcon(kind: 'commit' | 'thinking_pulse'): void {
+    if (this.hooks.playEarcon) {
+      try {
+        this.hooks.playEarcon(kind);
+      } catch {
+        // ignore test hook errors
+      }
+      return;
+    }
+    if (this.isPreviewMode()) return;
+    const ctx = this.audioCtx;
+    if (!ctx || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function') {
+      return;
+    }
+    try {
+      const now = ctx.currentTime;
+      if (kind === 'commit') {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(523.25, now);
+        osc.frequency.setValueAtTime(659.25, now + 0.036);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.032, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.onended = () => {
+          try {
+            osc.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+        osc.start(now);
+        osc.stop(now + 0.08);
+      } else {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(240, now);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.018, now + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.onended = () => {
+          try {
+            osc.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+        osc.start(now);
+        osc.stop(now + 0.065);
+      }
+    } catch {
+      // Never disrupt voice flow if AudioContext is closed or mocked.
+    }
+  }
+
+  private clearThinkingPulseTimer(): void {
+    if (this.thinkingPulseTimer !== null) {
+      clearTimeout(this.thinkingPulseTimer);
+      this.thinkingPulseTimer = null;
+    }
+  }
+
+  private startThinkingPulseTimer(myGen: number): void {
+    this.clearThinkingPulseTimer();
+    const initialMs = this.hooks.thinkingPulseInitialMs ?? THINKING_PULSE_INITIAL_MS;
+    const repeatMs = this.hooks.thinkingPulseRepeatMs ?? THINKING_PULSE_REPEAT_MS;
+    const schedule = (delayMs: number) => {
+      this.thinkingPulseTimer = setTimeout(() => {
+        this.thinkingPulseTimer = null;
+        if (
+          this.callGen !== myGen ||
+          !this.snapshot.active ||
+          this.snapshot.phase !== 'thinking' ||
+          this.snapshot.speakingEventId !== null
+        ) {
+          return;
+        }
+        this.playEarcon('thinking_pulse');
+        schedule(repeatMs);
+      }, delayMs);
+    };
+    schedule(initialMs);
   }
 
   /** Feeds a synthetic 16 kHz PCM frame into the active Voice Call VAD pipeline (for tests or preview). */
@@ -1218,7 +1763,8 @@ class VoiceCallController {
 
   private handleResampled16kFrame(myGen: number, samples16k: Float32Array): void {
     if (this.callGen !== myGen || !this.snapshot.active) return;
-    const isSpeaking = this.snapshot.speakingEventId !== null;
+    const wasUserSpeaking = this.userSpeaking;
+    const isSpeaking = !wasUserSpeaking && this.snapshot.speakingEventId !== null;
     const res = this.vad.pushFrame({
       samples16k,
       isSpeaking,
@@ -1228,16 +1774,50 @@ class VoiceCallController {
     });
 
     if (res.bargeIn) {
+      this.clearThinkingPulseTimer();
+      this.activeCaptureInterrupt = this.captureInterruptSnapshot();
+      this.activeCaptureMode = this.snapshot.inputMode;
+      this.userSpeaking = true;
       this.stopPlayback();
+    } else {
+      if (!wasUserSpeaking && res.speechActive) {
+        this.clearThinkingPulseTimer();
+        this.activeCaptureMode = this.snapshot.inputMode;
+        if (this.activePlayback !== null) {
+          this.activeCaptureInterrupt = this.captureInterruptSnapshot();
+          this.stopPlayback();
+        } else {
+          this.activeCaptureInterrupt = null;
+          if (this.snapshot.phase === 'thinking') {
+            this.setSnapshot({ phase: 'listening' });
+          }
+        }
+      }
+      this.userSpeaking = res.speechActive;
     }
 
     if (Math.abs(res.level - this.snapshot.level) >= 0.025) {
       this.setSnapshot({ level: res.level });
     }
 
-    if (res.utterance && res.utterance.length >= MIN_UTTERANCE_SAMPLES) {
-      this.utteranceQueue.push(res.utterance);
-      void this.drainUtteranceQueue(myGen);
+    if (res.utterance) {
+      const interrupt = this.activeCaptureInterrupt;
+      const inputMode = this.activeCaptureMode ?? this.snapshot.inputMode;
+      this.activeCaptureInterrupt = null;
+      this.activeCaptureMode = null;
+      this.userSpeaking = false;
+      if (res.utterance.length >= MIN_UTTERANCE_SAMPLES) {
+        this.utteranceQueue.push({ pcm16k: res.utterance, inputMode, interrupt });
+        void this.drainUtteranceQueue(myGen);
+      } else {
+        this.flushDeferredReplies();
+      }
+    } else if (wasUserSpeaking && !res.speechActive) {
+      // Recording cancelled or shorter than MIN_UTTERANCE_SAMPLES: drop captured interrupt cleanly.
+      this.activeCaptureInterrupt = null;
+      this.activeCaptureMode = null;
+      this.userSpeaking = false;
+      this.flushDeferredReplies();
     }
   }
 
@@ -1246,17 +1826,18 @@ class VoiceCallController {
     this.processingUtterance = true;
     try {
       while (this.utteranceQueue.length > 0 && this.callGen === myGen && this.snapshot.active) {
-        const pcm = this.utteranceQueue.shift()!;
-        await this.processCommittedUtterance(myGen, pcm);
+        const queued = this.utteranceQueue.shift()!;
+        await this.processCommittedUtterance(myGen, queued);
       }
     } finally {
       if (this.callGen === myGen) {
         this.processingUtterance = false;
+        this.flushDeferredReplies();
       }
     }
   }
 
-  private async processCommittedUtterance(myGen: number, pcm16k: Float32Array): Promise<void> {
+  private async processCommittedUtterance(myGen: number, queued: QueuedUtterance): Promise<void> {
     const scopeKey = this.snapshot.scopeKey;
     const target = scopeKey ? this.targets.get(scopeKey) : undefined;
     if (!target || target.disabled) return;
@@ -1269,9 +1850,10 @@ class VoiceCallController {
       customVocabulary: ctxInput.customVocabulary ?? vs?.customVocabulary,
     });
 
+    this.clearThinkingPulseTimer();
     this.setSnapshot({ phase: 'transcribing', level: 0 });
 
-    const blob = encodeWav16kMonoBlob(pcm16k);
+    const blob = encodeWav16kMonoBlob(queued.pcm16k);
     const transcribeFn =
       this.hooks.transcribeAudio ?? ((b, opts) => api.transcribeAudio(b, opts));
 
@@ -1307,15 +1889,38 @@ class VoiceCallController {
 
     if (this.callGen !== myGen || !this.snapshot.active) return;
 
-    const classified = classifyVoiceUtterance(transcript, this.snapshot.inputMode);
+    const classified = classifyVoiceUtterance(transcript, queued.inputMode);
     if (classified.action === 'stop_tts') {
+      this.playEarcon('commit');
+      const activeTarget = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
+      const effectiveInterrupt = queued.interrupt ?? this.captureInterruptSnapshot();
+      this.deferredReplies = [];
       this.stopPlayback();
+      if (activeTarget?.getBaselineSeq) {
+        const nextSeq = Math.max(0, activeTarget.getBaselineSeq());
+        if (nextSeq > this.baselineReplySeq) this.baselineReplySeq = nextSeq;
+      }
+      if (effectiveInterrupt && activeTarget?.taskId && effectiveInterrupt.taskId === activeTarget.taskId) {
+        const interruptFn =
+          this.hooks.interruptVoiceSay ?? ((tid, req) => api.interruptVoiceSay(tid, req));
+        try {
+          await interruptFn(effectiveInterrupt.taskId, {
+            eventId: effectiveInterrupt.eventId,
+            heardBody: effectiveInterrupt.heardBody,
+            ...(effectiveInterrupt.heardSpoken ? { heardSpoken: effectiveInterrupt.heardSpoken } : {}),
+          });
+          activeTarget.onVoiceInterrupted?.();
+        } catch {
+          // Best-effort truncation; local audio is already stopped.
+        }
+      }
       if (this.callGen === myGen && this.snapshot.active) {
         this.setSnapshot({ phase: 'listening' });
       }
       return;
     }
     if (classified.action === 'ignore') {
+      // Ambient cough / <4-char noise MUST NOT truncate bubble text on screen.
       if (this.callGen === myGen && this.snapshot.active) {
         this.setSnapshot({ phase: this.snapshot.speakingEventId ? 'speaking' : 'listening' });
       }
@@ -1323,11 +1928,33 @@ class VoiceCallController {
     }
 
     const activeTarget = this.snapshot.scopeKey ? this.targets.get(this.snapshot.scopeKey) : undefined;
-    if (!activeTarget || activeTarget !== target || activeTarget.disabled) return;
+    if (!activeTarget || activeTarget !== target || activeTarget.disabled) {
+      return;
+    }
+
+    this.playEarcon('commit');
+    const effectiveInterrupt = queued.interrupt ?? this.captureInterruptSnapshot();
+    // User-speech fence: drop any deferred/queued pre-utterance replies and advance baseline seq.
+    this.deferredReplies = [];
+    this.stopPlayback();
+    if (activeTarget.getBaselineSeq) {
+      const nextSeq = Math.max(0, activeTarget.getBaselineSeq());
+      if (nextSeq > this.baselineReplySeq) this.baselineReplySeq = nextSeq;
+    }
+    const voiceInterrupt: VoiceInterruptNote | undefined =
+      effectiveInterrupt && activeTarget.taskId && effectiveInterrupt.taskId === activeTarget.taskId
+        ? {
+            eventId: effectiveInterrupt.eventId,
+            heardBody: effectiveInterrupt.heardBody,
+            ...(effectiveInterrupt.heardSpoken ? { heardSpoken: effectiveInterrupt.heardSpoken } : {}),
+          }
+        : undefined;
 
     this.setSnapshot({ phase: 'thinking' });
+    this.startThinkingPulseTimer(myGen);
+    let submitFailed = false;
     try {
-      const submitRes = await activeTarget.onSubmitUtterance(classified.text, myGen);
+      const submitRes = await activeTarget.onSubmitUtterance(classified.text, myGen, voiceInterrupt);
       if (this.callGen !== myGen || !this.snapshot.active) return;
       const nextTaskId =
         typeof submitRes === 'string'
@@ -1341,11 +1968,13 @@ class VoiceCallController {
         this.prepareHandoff(nextTaskId, nextBaselineSeq, myGen);
       }
     } catch (err) {
+      submitFailed = true;
       if (this.callGen !== myGen) return;
+      this.clearThinkingPulseTimer();
       toast(err instanceof Error ? err.message : '语音发送失败', 'err');
     }
 
-    if (this.callGen === myGen && this.snapshot.active && !this.snapshot.speakingEventId) {
+    if (submitFailed && this.callGen === myGen && this.snapshot.active && !this.snapshot.speakingEventId) {
       this.setSnapshot({ phase: 'listening' });
     }
   }
@@ -1368,10 +1997,12 @@ class VoiceCallController {
     } finally {
       if (this.playbackGen === myPlayGen) {
         this.speechRunning = false;
-        this.setSnapshot({
-          speakingEventId: null,
-          phase: this.snapshot.active ? 'listening' : 'idle',
-        });
+        if (this.snapshot.speakingEventId !== null || this.snapshot.phase === 'speaking') {
+          this.setSnapshot({
+            speakingEventId: null,
+            phase: this.snapshot.active ? 'listening' : 'idle',
+          });
+        }
       }
     }
   }
@@ -1380,91 +2011,181 @@ class VoiceCallController {
     const sentences = splitSpokenSentences(item.text);
     if (sentences.length === 0) return;
 
-    const abortCtrl = new AbortController();
-    this.playbackAbort = abortCtrl;
-    this.setSnapshot({
-      speakingEventId: item.eventId,
-      ...(this.snapshot.active ? { phase: 'speaking' } : {}),
-    });
-
-    // ?preview=1: 100% pure in-memory simulation (zero network, zero speechSynthesis).
-    if (this.isPreviewMode()) {
-      const ms = this.hooks.previewSpeakMs ?? 900;
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          this.previewSpeakTimer = null;
-          abortCtrl.signal.removeEventListener('abort', onAbort);
-          resolve();
-        };
-        const onAbort = () => {
-          if (this.previewSpeakTimer !== null) {
-            clearTimeout(this.previewSpeakTimer);
-            this.previewSpeakTimer = null;
-          }
-          resolve();
-        };
-        abortCtrl.signal.addEventListener('abort', onAbort, { once: true });
-        this.previewSpeakTimer = setTimeout(done, ms);
-      });
+    if (this.snapshot.active && this.isUserCaptureOrTranscribeActive()) {
+      this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+      this.deferredReplies.push(item);
       return;
     }
 
-    const vs = useWorkbenchStore.getState().voiceSettings;
-    const locale = useWorkbenchStore.getState().orbitLocale ?? 'zh-CN';
-    const lang = item.lang || detectSpeechLang(item.text, locale, vs?.ttsSpokenLang);
-    let useHubSpeech = canUseExternalTts(vs);
-    const synthFn =
-      this.hooks.synthesizeSpeech ?? ((req, sig) => api.synthesizeSpeech(req, sig));
+    const abortCtrl = new AbortController();
+    this.playbackAbort = abortCtrl;
+    const cursor: ActivePlaybackCursor = {
+      taskId: item.taskId ?? this.snapshot.taskId,
+      eventId: item.eventId,
+      bodyText: item.bodyText,
+      spokenText: item.spokenText,
+      phase: item.phase,
+      sentences,
+      currentChunkIndex: 0,
+      chunkStartedAt: 0,
+      chunkEstimatedMs: this.isPreviewMode()
+        ? (this.hooks.previewSpeakMs ?? 900)
+        : estimateChunkDurationMs(sentences[0]),
+      audioStarted: false,
+      currentChunkStarted: false,
+      skipRemainingSentences: false,
+      abortCtrl,
+    };
+    this.activePlayback = cursor;
 
-    const fetchSentence = (sentence: string): Promise<Blob | null> => {
-      if (!useHubSpeech) return Promise.resolve(null);
-      return synthFn(
-        {
-          input: sentence,
-          model: vs?.ttsModel || undefined,
-          voice: vs?.ttsVoice || undefined,
-        },
-        abortCtrl.signal,
-      ).catch((err) => {
-        if (abortCtrl.signal.aborted) return null;
-        if (err instanceof ApiError && err.code === 'ERR_TTS_NOT_CONFIGURED') {
-          useHubSpeech = false;
-          return null;
-        }
-        useHubSpeech = false;
-        return null;
-      });
+    const markPlaybackStarted = () => {
+      if (this.playbackGen !== myPlayGen || abortCtrl.signal.aborted) return;
+      cursor.audioStarted = true;
+      cursor.currentChunkStarted = true;
+      cursor.chunkStartedAt = Date.now();
     };
 
-    let prefetched: Promise<Blob | null> | null = useHubSpeech ? fetchSentence(sentences[0]) : null;
-
-    for (let i = 0; i < sentences.length; i++) {
-      if (this.playbackGen !== myPlayGen || abortCtrl.signal.aborted) return;
-      const sentence = sentences[i];
-      let blob: Blob | null = null;
-      if (prefetched) {
-        blob = await prefetched;
+    try {
+      // ?preview=1: 100% pure in-memory simulation (zero network, zero speechSynthesis).
+      if (this.isPreviewMode()) {
+        const ms = this.hooks.previewSpeakMs ?? 900;
+        for (let i = 0; i < sentences.length; i++) {
+          if (this.playbackGen !== myPlayGen || abortCtrl.signal.aborted) return;
+          if (cursor.skipRemainingSentences && (i > 0 || !cursor.audioStarted)) return;
+          if (i === 0) {
+            if (this.snapshot.active && this.isUserCaptureOrTranscribeActive()) {
+              this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+              this.deferredReplies.push(item);
+              return;
+            }
+            this.clearThinkingPulseTimer();
+            this.setSnapshot({
+              speakingEventId: item.eventId,
+              ...(this.snapshot.active ? { phase: 'speaking' } : {}),
+            });
+          }
+          cursor.currentChunkIndex = i;
+          cursor.chunkEstimatedMs = ms;
+          markPlaybackStarted();
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              this.previewSpeakTimer = null;
+              abortCtrl.signal.removeEventListener('abort', onAbort);
+              resolve();
+            };
+            const onAbort = () => {
+              if (this.previewSpeakTimer !== null) {
+                clearTimeout(this.previewSpeakTimer);
+                this.previewSpeakTimer = null;
+              }
+              resolve();
+            };
+            abortCtrl.signal.addEventListener('abort', onAbort, { once: true });
+            this.previewSpeakTimer = setTimeout(done, ms);
+          });
+        }
+        return;
       }
-      if (this.playbackGen !== myPlayGen || abortCtrl.signal.aborted) return;
 
-      // Prefetch next sentence while playing current sentence.
-      if (useHubSpeech && i + 1 < sentences.length) {
-        prefetched = fetchSentence(sentences[i + 1]);
-      } else {
-        prefetched = null;
+      const vs = useWorkbenchStore.getState().voiceSettings;
+      const locale = useWorkbenchStore.getState().orbitLocale ?? 'zh-CN';
+      const lang = item.lang || detectSpeechLang(item.text, locale, vs?.ttsSpokenLang);
+      let useHubSpeech = canUseExternalTts(vs);
+      const synthFn =
+        this.hooks.synthesizeSpeech ?? ((req, sig) => api.synthesizeSpeech(req, sig));
+
+      const fetchSentence = (sentence: string): Promise<Blob | null> => {
+        if (!useHubSpeech || abortCtrl.signal.aborted) return Promise.resolve(null);
+        return new Promise<Blob | null>((resolve) => {
+          const onAbort = () => resolve(null);
+          abortCtrl.signal.addEventListener('abort', onAbort, { once: true });
+          synthFn(
+            {
+              input: sentence,
+              model: vs?.ttsModel || undefined,
+              voice: vs?.ttsVoice || undefined,
+            },
+            abortCtrl.signal,
+          )
+            .then((blob) => {
+              abortCtrl.signal.removeEventListener('abort', onAbort);
+              resolve(abortCtrl.signal.aborted ? null : blob);
+            })
+            .catch((err) => {
+              abortCtrl.signal.removeEventListener('abort', onAbort);
+              if (abortCtrl.signal.aborted) {
+                resolve(null);
+                return;
+              }
+              if (err instanceof ApiError && err.code === 'ERR_TTS_NOT_CONFIGURED') {
+                useHubSpeech = false;
+                resolve(null);
+                return;
+              }
+              useHubSpeech = false;
+              resolve(null);
+            });
+        });
+      };
+
+      let prefetched: Promise<Blob | null> | null = useHubSpeech ? fetchSentence(sentences[0]) : null;
+
+      for (let i = 0; i < sentences.length; i++) {
+        if (this.playbackGen !== myPlayGen || abortCtrl.signal.aborted) return;
+        if (cursor.skipRemainingSentences && (i > 0 || !cursor.audioStarted)) return;
+
+        cursor.currentChunkIndex = i;
+        cursor.currentChunkStarted = false;
+        const sentence = sentences[i];
+        let blob: Blob | null = null;
+        if (prefetched) {
+          blob = await prefetched;
+        }
+        if (this.playbackGen !== myPlayGen || abortCtrl.signal.aborted) return;
+        if (cursor.skipRemainingSentences && (i > 0 || !cursor.audioStarted)) return;
+
+        if (i === 0 && this.snapshot.active && this.isUserCaptureOrTranscribeActive()) {
+          this.deferredReplies = this.deferredReplies.filter((q) => q.phase === 'final_answer');
+          this.deferredReplies.push(item);
+          return;
+        }
+
+        // Prefetch next sentence while playing current sentence (unless already preempted).
+        if (useHubSpeech && i + 1 < sentences.length && !cursor.skipRemainingSentences) {
+          prefetched = fetchSentence(sentences[i + 1]);
+        } else {
+          prefetched = null;
+        }
+
+        if (i === 0) {
+          this.clearThinkingPulseTimer();
+          this.setSnapshot({
+            speakingEventId: item.eventId,
+            ...(this.snapshot.active ? { phase: 'speaking' } : {}),
+          });
+        }
+        cursor.chunkEstimatedMs = estimateChunkDurationMs(sentence);
+        if (blob && blob.size > 0) {
+          await this.playAudioBlob(blob, abortCtrl.signal, markPlaybackStarted);
+        } else {
+          await this.speakWithBrowserSynthesis(sentence, lang, abortCtrl.signal, markPlaybackStarted);
+        }
       }
-
-      if (blob && blob.size > 0) {
-        await this.playAudioBlob(blob, abortCtrl.signal);
-      } else {
-        await this.speakWithBrowserSynthesis(sentence, lang, abortCtrl.signal);
+    } finally {
+      abortCtrl.abort();
+      if (this.playbackAbort === abortCtrl) {
+        this.playbackAbort = null;
+      }
+      if (this.activePlayback === cursor) {
+        this.activePlayback = null;
       }
     }
   }
 
-  private async playAudioBlob(blob: Blob, signal: AbortSignal): Promise<void> {
+  private async playAudioBlob(blob: Blob, signal: AbortSignal, onStarted?: () => void): Promise<void> {
     if (signal.aborted) return;
     if (this.hooks.playAudioBlob) {
+      onStarted?.();
       await this.hooks.playAudioBlob(blob, signal);
       return;
     }
@@ -1477,8 +2198,15 @@ class VoiceCallController {
     this.activeAudio = audio;
 
     await new Promise<void>((resolve) => {
+      let started = false;
+      const fireStarted = () => {
+        if (started || signal.aborted) return;
+        started = true;
+        onStarted?.();
+      };
       const cleanup = () => {
         signal.removeEventListener('abort', onAbort);
+        audio.onplaying = null;
         audio.onended = null;
         audio.onerror = null;
         if (this.activeAudio === audio) this.activeAudio = null;
@@ -1502,6 +2230,7 @@ class VoiceCallController {
         resolve();
       };
       signal.addEventListener('abort', onAbort, { once: true });
+      audio.onplaying = fireStarted;
       audio.onended = () => {
         cleanup();
         resolve();
@@ -1511,18 +2240,26 @@ class VoiceCallController {
         resolve();
       };
       const p = audio.play();
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {
+      if (p && typeof p.then === 'function') {
+        p.then(fireStarted, () => {
           cleanup();
           resolve();
         });
+      } else {
+        fireStarted();
       }
     });
   }
 
-  private async speakWithBrowserSynthesis(text: string, lang: string, signal: AbortSignal): Promise<void> {
+  private async speakWithBrowserSynthesis(
+    text: string,
+    lang: string,
+    signal: AbortSignal,
+    onStarted?: () => void,
+  ): Promise<void> {
     if (signal.aborted || this.isPreviewMode()) return;
     if (this.hooks.speakBrowser) {
+      onStarted?.();
       await this.hooks.speakBrowser(text, lang, signal);
       return;
     }
@@ -1538,6 +2275,7 @@ class VoiceCallController {
       utter.lang = lang;
       const done = () => {
         signal.removeEventListener('abort', onAbort);
+        utter.onstart = null;
         utter.onend = null;
         utter.onerror = null;
         resolve();
@@ -1551,6 +2289,7 @@ class VoiceCallController {
         done();
       };
       signal.addEventListener('abort', onAbort, { once: true });
+      utter.onstart = () => onStarted?.();
       utter.onend = done;
       utter.onerror = done;
       try {

@@ -965,8 +965,15 @@ func (r *Runner) applyTemporaryThoughtLevel(
 	prevVal := ""
 	if matched != nil {
 		prevVal = strings.TrimSpace(string(matched.CurrentValue))
+		if strings.EqualFold(tempLevel, "medium") && savedDesiredVal == "" {
+			switch strings.ToLower(prevVal) {
+			case "medium", "low", "minimal", "none", "off", "fast":
+				return currentOpts, "", ""
+			}
+		}
 		allowed := collectSelectOptionValues(matched.Options)
 		if len(allowed) > 0 && !slices.Contains(allowed, resolvedVal) {
+			isMediumClamp := strings.EqualFold(tempLevel, "medium")
 			candidates := []string{tempLevel, "low", "minimal", "none", "off", "fast"}
 			picked := ""
 			for _, cand := range candidates {
@@ -981,6 +988,10 @@ func (r *Runner) applyTemporaryThoughtLevel(
 				}
 			}
 			if picked == "" {
+				if isMediumClamp {
+					// Voice effort clamp must never raise effort by falling back to an arbitrary allowed[0].
+					return currentOpts, "", ""
+				}
 				picked = allowed[0]
 			}
 			resolvedVal = picked

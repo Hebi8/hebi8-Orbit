@@ -274,7 +274,11 @@ func (r *Runner) drainSteeringQueue(att *attemptContext) {
 			return
 		}
 		sctx, cancel := context.WithTimeout(r.runCtx, 5*time.Second)
-		outcome, err := sdrv.Steer(sctx, sid, item.Body)
+		textToModel := item.PromptBody
+		if strings.TrimSpace(textToModel) == "" {
+			textToModel = item.Body
+		}
+		outcome, err := sdrv.Steer(sctx, sid, textToModel)
 		cancel()
 		if err != nil {
 			slog.Warn("acp steering failed; keeping input queued for next turn", "attempt", attemptID, "injectId", item.InjectID, "err", err)

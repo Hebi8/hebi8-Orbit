@@ -978,3 +978,459 @@ func TestVoiceModePersistenceBusSaySpokenAndTurnPresenceBudget(t *testing.T) {
 		t.Fatalf("expected bus_say event with spoken persisted, got %+v", rawEvs)
 	}
 }
+
+func TestVoiceInterruptEndpointBundledFollowupAndEffortClamp(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := newVoiceTestHub(t)
+
+	now := time.Now().UnixMilli()
+	if _, err := s.store.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, capabilities_json, resources_json, adapters_json, updated_at)
+		VALUES ('hub-node', 'local_ws', 'online', '["primary-dev"]', '{}', '["agy","codex"]', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.store.UpdateVoiceSettings(ctx, "owner", func(cur *store.VoiceSettings) error {
+		cur.TTSEnabled = true
+		cur.TTSSpokenLang = "ja-JP"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	doJSON := func(method, path, body string, extraHdr map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4312"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Orbit-Request", "1")
+		if _, hasAuth := extraHdr["Authorization"]; !hasAuth {
+			req.Header.Set("X-Orbit-Dev-Token", "dev-secret")
+		}
+		for k, v := range extraHdr {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Create a subscribed voice task and emit a final bus_say bubble.
+	cw := doJSON(http.MethodPost, "/api/projects/_scratch/tasks", `{"goal":"帮我分析语音链路延迟","voiceMode":true}`, nil)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("create task status=%d body=%s", cw.Code, cw.Body.String())
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(cw.Body.Bytes(), &created)
+	taskID := created.Task.TaskID
+	attID := created.Attempt.AttemptID
+
+	if _, _, err := s.store.SetTaskHumanSubscription(ctx, taskID, true, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	origSay, _, err := s.store.RecordBusSayToUserWithReplyAndNotify(
+		ctx, taskID, attID, "agent:hub",
+		"我已经看完前后端代码，接下来准备调整三个模块，最后再跑一遍全量测试。", "", "say_int_1", true,
+		"前後のコードを確認しました。次に三つのモジュールを修正します。",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.store.AckTaskHumanNotify(ctx, taskID, origSay.Seq, "owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Standalone POST /api/tasks/{taskId}/voice-interrupt: validation, success, idempotency, zero human notify, worker denial.
+	badW := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/voice-interrupt", `{"eventId":"","heardBody":""}`, nil)
+	if badW.Code != http.StatusBadRequest || !strings.Contains(badW.Body.String(), "ERR_INVALID_INPUT") {
+		t.Fatalf("expected 400 ERR_INVALID_INPUT, got %d %s", badW.Code, badW.Body.String())
+	}
+	missingW := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/voice-interrupt", `{"eventId":"evt_unknown","heardBody":"截断…"}`, nil)
+	if missingW.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown event, got %d %s", missingW.Code, missingW.Body.String())
+	}
+
+	intBody := `{"eventId":"` + origSay.EventID + `","heardBody":"我已经看完前后端代码…","heardSpoken":"前後のコードを…","idempotencyKey":"stop_tts_1"}`
+	okW := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/voice-interrupt", intBody, nil)
+	if okW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on voice-interrupt, got %d %s", okW.Code, okW.Body.String())
+	}
+	var intResp protocol.VoiceInterruptResponse
+	if err := json.Unmarshal(okW.Body.Bytes(), &intResp); err != nil || !intResp.OK || intResp.EventID != origSay.EventID || intResp.RevisionEventID == "" || intResp.Seq <= origSay.Seq {
+		t.Fatalf("unexpected voice-interrupt response: %+v", intResp)
+	}
+	// Idempotent replay returns exact same revision & seq.
+	okReplay := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/voice-interrupt", intBody, nil)
+	var intReplay protocol.VoiceInterruptResponse
+	_ = json.Unmarshal(okReplay.Body.Bytes(), &intReplay)
+	if intReplay.RevisionEventID != intResp.RevisionEventID || intReplay.Seq != intResp.Seq {
+		t.Fatalf("expected idempotent replay %+v, got %+v", intResp, intReplay)
+	}
+	// Task must remain read (zero unread OS notification triggered by human interrupt).
+	tAfterInt, err := s.store.GetTask(ctx, taskID)
+	if err != nil || tAfterInt.HumanUnread {
+		t.Fatalf("voice-interrupt must not mark task unread: task=%+v err=%v", tAfterInt, err)
+	}
+
+	// Worker-bound token MUST be rejected with 403 ERR_WORKER_RESTRICTED.
+	if _, err := s.store.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, role, capabilities_json, resources_json, updated_at)
+		VALUES ('worker-int-node', 'remote_ws', 'online', 'worker', '["aux"]', '{}', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	workerTok, _, err := s.store.CreateClientToken(ctx, "worker-cli", "cli", "worker-int-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDeny := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/voice-interrupt", intBody, map[string]string{
+		"Authorization": "Bearer " + workerTok,
+	})
+	if wDeny.Code != http.StatusForbidden || !strings.Contains(wDeny.Body.String(), "ERR_WORKER_RESTRICTED") {
+		t.Fatalf("expected 403 ERR_WORKER_RESTRICTED for worker token, got %d %s", wDeny.Code, wDeny.Body.String())
+	}
+
+	// 3. AGY /api/runner/in-turn/drain formats [Voice Mode active:] + [Voice barge-in:] while keeping InTurnInputs clean.
+	say2, _, err := s.store.RecordBusSayToUserWithReplyAndNotify(
+		ctx, taskID, attID, "agent:hub",
+		"第二轮播报正在解释为什么选择方案A以及如何处理降级路径。", "", "say_int_2", false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fBusy := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"直接讲降级路径",
+		"mode":"inject",
+		"voiceMode":true,
+		"voiceInterrupt":{"eventId":"`+say2.EventID+`","heardBody":"第二轮播报正在解释…"}
+	}`, nil)
+	if fBusy.Code != http.StatusAccepted {
+		t.Fatalf("busy voice followup status=%d body=%s", fBusy.Code, fBusy.Body.String())
+	}
+	attRec, err := s.store.GetAttemptRecord(ctx, attID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainReq := httptest.NewRequest(http.MethodPost, "/api/runner/in-turn/drain", strings.NewReader(
+		`{"taskId":"`+taskID+`","attemptId":"`+attID+`","leaseToken":"`+attRec.LeaseToken+`"}`,
+	))
+	drainReq.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	drainW := httptest.NewRecorder()
+	s.handleRunnerInTurnDrain(drainW, drainReq)
+	if drainW.Code != http.StatusOK {
+		t.Fatalf("handleRunnerInTurnDrain status=%d body=%s", drainW.Code, drainW.Body.String())
+	}
+	var drainOut struct {
+		Items []struct {
+			Source string `json:"source"`
+			Body   string `json:"body"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(drainW.Body.Bytes(), &drainOut); err != nil || len(drainOut.Items) != 1 {
+		t.Fatalf("unexpected drain output: %s", drainW.Body.String())
+	}
+	if !strings.Contains(drainOut.Items[0].Body, "[Voice Mode active:") ||
+		!strings.Contains(drainOut.Items[0].Body, "[Voice barge-in:") ||
+		!strings.Contains(drainOut.Items[0].Body, "第二轮播报正在解释…") ||
+		!strings.HasSuffix(drainOut.Items[0].Body, "直接讲降级路径") {
+		t.Fatalf("expected voice mode + barge-in context in AGY drain body, got:\n%s", drainOut.Items[0].Body)
+	}
+	tlBusy, err := s.store.GetTaskTimeline(ctx, taskID, 0, false)
+	if err != nil || len(tlBusy.InTurnInputs) != 1 || tlBusy.InTurnInputs[0].Body != "直接讲降级路径" {
+		t.Fatalf("expected clean UI InTurnInputs body without barge-in wrapper, got %+v err=%v", tlBusy.InTurnInputs, err)
+	}
+
+	// 4. Mark attempt 1 finished -> idle followup with voiceInterrupt truncates bubble, keeps PromptText clean,
+	//    and injects [Voice barge-in:] into next-turn AttemptDispatchFrame.Prompt.
+	if _, err := s.store.WriteDB().Exec(`UPDATE attempts SET state = 'succeeded' WHERE attempt_id = ?`, attID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.WriteDB().Exec(`UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	fIdle := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"改用方案 B 试试",
+		"voiceMode":true,
+		"voiceInterrupt":{"eventId":"`+origSay.EventID+`","heardBody":"我已经看完…"}
+	}`, nil)
+	if fIdle.Code != http.StatusCreated {
+		t.Fatalf("idle voice followup status=%d body=%s", fIdle.Code, fIdle.Body.String())
+	}
+	var idleResp protocol.FollowupTaskResponse
+	_ = json.Unmarshal(fIdle.Body.Bytes(), &idleResp)
+	if idleResp.Attempt == nil || idleResp.Attempt.PromptText != "改用方案 B 试试" {
+		t.Fatalf("expected clean Attempt.PromptText on UI, got %+v", idleResp.Attempt)
+	}
+	att2, err := s.store.GetAttemptRecord(ctx, idleResp.Attempt.AttemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchProj, err := s.store.GetProject(ctx, protocol.ScratchProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	df2, err := s.buildAttemptDispatchFrame(ctx, att2, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(df2.Prompt, "[Voice barge-in:") || !strings.Contains(df2.Prompt, "我已经看完…") || !strings.HasSuffix(df2.Prompt, "改用方案 B 试试") {
+		t.Fatalf("expected barge-in note in idle dispatch prompt, got:\n%s", df2.Prompt)
+	}
+
+	// Best-effort: followup with unknown voiceInterrupt.eventId MUST still succeed cleanly.
+	if _, err := s.store.WriteDB().Exec(`UPDATE attempts SET state = 'succeeded' WHERE attempt_id = ?`, att2.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.WriteDB().Exec(`UPDATE tasks SET state = 'in_review', active_attempt_id = NULL WHERE task_id = ?`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	fBestEffort := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/followup", `{
+		"message":"继续推进",
+		"voiceMode":true,
+		"voiceInterrupt":{"eventId":"evt_does_not_exist","heardBody":"忽略缺失…"}
+	}`, nil)
+	if fBestEffort.Code != http.StatusCreated {
+		t.Fatalf("expected followup with missing voiceInterrupt target to succeed, got %d %s", fBestEffort.Code, fBestEffort.Body.String())
+	}
+
+	// 5. Downward-only TemporaryThoughtLevel = "medium" clamp on voiceMode=true human turns.
+	for _, tc := range []struct {
+		name      string
+		voiceMode bool
+		cfg       map[string]string
+		wantTemp  string
+	}{
+		{"voice_default_empty", true, map[string]string{}, "medium"},
+		{"voice_high", true, map[string]string{"effort": "high"}, "medium"},
+		{"voice_xhigh", true, map[string]string{"thought_level": "xhigh"}, "medium"},
+		{"voice_max", true, map[string]string{"reasoning_effort": "max"}, "medium"},
+		{"voice_medium_unchanged", true, map[string]string{"effort": "medium"}, ""},
+		{"voice_low_not_raised", true, map[string]string{"effort": "low"}, ""},
+		{"voice_minimal_not_raised", true, map[string]string{"thought_level": "minimal"}, ""},
+		{"voice_none_not_raised", true, map[string]string{"effort": "none"}, ""},
+		{"voice_fast_not_raised", true, map[string]string{"effort": "fast"}, ""},
+		{"text_high_untouched", false, map[string]string{"effort": "high"}, ""},
+	} {
+		rec := att2
+		rec.AttemptView.VoiceMode = tc.voiceMode
+		rec.DesiredConfig = map[string]string{}
+		for k, v := range tc.cfg {
+			rec.DesiredConfig[k] = v
+		}
+		origEffort := rec.DesiredConfig["effort"]
+		origThought := rec.DesiredConfig["thought_level"]
+		df, err := s.buildAttemptDispatchFrame(ctx, rec, scratchProj, protocol.ProjectAnchorConfig{}, "", 0, "", "")
+		if err != nil {
+			t.Fatalf("%s: buildAttemptDispatchFrame: %v", tc.name, err)
+		}
+		if df.TemporaryThoughtLevel != tc.wantTemp {
+			t.Fatalf("%s: expected TemporaryThoughtLevel=%q, got %q", tc.name, tc.wantTemp, df.TemporaryThoughtLevel)
+		}
+		if df.DesiredConfig["effort"] != origEffort || df.DesiredConfig["thought_level"] != origThought {
+			t.Fatalf("%s: DesiredConfig was mutated: %+v", tc.name, df.DesiredConfig)
+		}
+	}
+
+	// 6. Archived task rejects POST /voice-interrupt with 409 ERR_TASK_ARCHIVED.
+	if _, err := s.store.WriteDB().Exec(`UPDATE tasks SET archived_at = ? WHERE task_id = ?`, now, taskID); err != nil {
+		t.Fatal(err)
+	}
+	archW := doJSON(http.MethodPost, "/api/tasks/"+taskID+"/voice-interrupt", intBody, nil)
+	if archW.Code != http.StatusConflict || !strings.Contains(archW.Body.String(), "ERR_TASK_ARCHIVED") {
+		t.Fatalf("expected 409 ERR_TASK_ARCHIVED on archived task, got %d %s", archW.Code, archW.Body.String())
+	}
+}
+
+func TestVoiceBargeInBusReadMirrorFormatsPromptAndHashesRawBody(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Lightweight in-process fake busd HTTP handler (L1, zero h8o-busd daemon spawned).
+	var pendingID string
+	var ackedIDs []string
+	fakeBus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/healthz":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","db_rw":"ok","db_ro":"ok","instance_id":"fake_bus_voice"}`))
+		case "/v1/wake/claim":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tickets":[]}`))
+		case "/v1/messages/read":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(busReadMessagesResponse{
+				Messages: []busDirectMessage{
+					{
+						MsgSeq:         1,
+						MsgID:          "msg_mirror_voice_1",
+						FromMailboxID:  "user",
+						Priority:       "urgent",
+						Body:           "stale mirror body",
+						Meta:           json.RawMessage(`{"pending_input_id":"` + pendingID + `","no_wake":true}`),
+						IdempotencyKey: "pending_input:" + pendingID,
+						State:          "unread",
+					},
+				},
+				RemainingUnread: 1,
+			})
+		case "/v1/messages/ack":
+			var req struct {
+				MsgIDs []string `json:"msg_ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			ackedIDs = append(ackedIDs, req.MsgIDs...)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"acked":1}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(fakeBus.Close)
+
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, tmp+"/orbit.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := protocol.DefaultHubConfig()
+	cfg.ListenAddr = "127.0.0.1:4310"
+	cfg.DataDir = tmp + "/data"
+	cfg.ConfigDir = tmp + "/cfg"
+	cfg.DevToken = "dev-secret"
+	cfg.DisableAutoBus = true
+	s, err := NewServer(ctx, ServerOptions{
+		HubConfig:      cfg,
+		Store:          st,
+		BusHTTPURL:     fakeBus.URL,
+		DisableAutoBus: true,
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := s.bus.Start(ctx); err != nil {
+		s.Shutdown()
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.Shutdown()
+		_ = st.Close()
+	})
+
+	now := time.Now().UnixMilli()
+	if _, err := st.WriteDB().Exec(`
+		INSERT INTO machines (machine_id, transport_mode, status, capabilities_json, resources_json, adapters_json, updated_at)
+		VALUES ('hub-node', 'local_ws', 'online', '["primary-dev"]', '{}', '["agy"]', ?)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Check bus_read barge-in mirror",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sayEv, _, err := st.RecordBusSayToUserWithReplyAndNotify(
+		ctx, res.Task.TaskID, res.Attempt.AttemptID, "agent:hub",
+		"正在播报旧版镜射测试的长消息内容。", "", "busread_say_1", false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, _, err := st.EnqueuePendingInput(
+		ctx, res.Task.TaskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman,
+		"直接跳过这一段",
+		map[string]any{
+			"mode":      string(protocol.FollowupModeInject),
+			"voiceMode": true,
+			"voiceInterrupt": map[string]any{
+				"eventId":   sayEv.EventID,
+				"heardBody": "正在播报旧版镜射…",
+			},
+		},
+		"owner",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingID = pi.InputID
+
+	readReq := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-read", strings.NewReader(
+		`{"callerTaskId":"`+res.Task.TaskID+`","callerAttemptId":"`+res.Attempt.AttemptID+`","defer_ack":true}`,
+	))
+	readReq.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	readW := httptest.NewRecorder()
+	s.handleRunnerDelegateBusRead(readW, readReq)
+	if readW.Code != http.StatusOK {
+		t.Fatalf("bus-read status=%d body=%s", readW.Code, readW.Body.String())
+	}
+	var readResp struct {
+		Messages []struct {
+			MsgID string `json:"msg_id"`
+			Body  string `json:"body"`
+		} `json:"messages"`
+		Receipts []protocol.BusInputReceipt `json:"input_receipts"`
+	}
+	if err := json.Unmarshal(readW.Body.Bytes(), &readResp); err != nil || len(readResp.Messages) != 1 || len(readResp.Receipts) != 1 {
+		t.Fatalf("unexpected bus-read response: %s", readW.Body.String())
+	}
+	if !strings.Contains(readResp.Messages[0].Body, "[Voice Mode active:") ||
+		!strings.Contains(readResp.Messages[0].Body, "[Voice barge-in:") ||
+		!strings.Contains(readResp.Messages[0].Body, "正在播报旧版镜射…") ||
+		!strings.HasSuffix(readResp.Messages[0].Body, "直接跳过这一段") {
+		t.Fatalf("expected voice mode + barge-in note in bus-read msg.Body, got:\n%s", readResp.Messages[0].Body)
+	}
+	if readResp.Receipts[0].BodySHA256 != store.InputBodyHash("直接跳过这一段") {
+		t.Fatalf("expected BodySHA256 hashed from raw body, got %+v", readResp.Receipts[0])
+	}
+
+	ackPayload, _ := json.Marshal(map[string]any{
+		"callerTaskId":    res.Task.TaskID,
+		"callerAttemptId": res.Attempt.AttemptID,
+		"ack":             readResp.Receipts,
+	})
+	ackReq := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-read", bytes.NewReader(ackPayload))
+	ackReq.Header.Set("X-Orbit-Machine-Id", "hub-node")
+	ackW := httptest.NewRecorder()
+	s.handleRunnerDelegateBusRead(ackW, ackReq)
+	if ackW.Code != http.StatusOK {
+		t.Fatalf("bus-read ack status=%d body=%s", ackW.Code, ackW.Body.String())
+	}
+	if len(ackedIDs) != 1 || ackedIDs[0] != "msg_mirror_voice_1" {
+		t.Fatalf("expected fake busd ack for msg_mirror_voice_1, got %v", ackedIDs)
+	}
+	tl, err := st.GetTaskTimeline(ctx, res.Task.TaskID, 0, false)
+	if err != nil || len(tl.InTurnInputs) != 1 || tl.InTurnInputs[0].Body != "直接跳过这一段" {
+		t.Fatalf("expected clean InTurnInputs body after bus_read ack, got %+v err=%v", tl.InTurnInputs, err)
+	}
+
+	// Low-budget buildSessionRecoveryPrompt fallback preserves both <inbound_message> anchor and barge-in line.
+	turnPresence := buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHebi8Human, true, "ja-JP")
+	bargeIn := formatVoiceBargeInPrefix(&protocol.VoiceInterruptNote{
+		EventID:   sayEv.EventID,
+		HeardBody: "正在播报旧版镜射…",
+	})
+	rawPrompt := "直接讲结论"
+	hugeRefBlock := strings.Repeat("ref context line for budget pressure\n", 900)
+	decoratedOversized := turnPresence + "\n\n" + hugeRefBlock + "\n\n" + `<inbound_message id="inp_barge_1" />` + "\n\n" + bargeIn + "\n\n" + rawPrompt
+	recovered, recErr := s.buildSessionRecoveryPrompt(
+		ctx, *res.Attempt, "", decoratedOversized, rawPrompt, turnPresence, bargeIn, "resume_fallback", store.SessionRecovery{},
+	)
+	if recErr != nil {
+		t.Fatalf("buildSessionRecoveryPrompt: %v", recErr)
+	}
+	idxInbound := strings.Index(recovered, `<inbound_message id="inp_barge_1" />`)
+	idxBarge := strings.Index(recovered, "[Voice barge-in:")
+	idxRaw := strings.LastIndex(recovered, rawPrompt)
+	if idxInbound < 0 || idxBarge < 0 || !(idxInbound < idxBarge && idxBarge < idxRaw) {
+		t.Fatalf("expected <inbound_message> before [Voice barge-in:] before raw prompt in low-budget recovery:\n%s", recovered)
+	}
+}

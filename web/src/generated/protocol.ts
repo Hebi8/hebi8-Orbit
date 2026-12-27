@@ -1501,6 +1501,7 @@ export interface FollowupTaskRequest {
   verifiedSite?: boolean;
   verifiedAttemptId?: string;
   voiceMode?: boolean;
+  voiceInterrupt?: VoiceInterruptNote | null;
 }
 
 export interface FollowupTaskResponse {
@@ -2903,6 +2904,7 @@ export interface AttemptInjectFrame {
   busAutoHopCount?: number;
   busTraceId?: string;
   body?: string;
+  promptBody?: string;
   bodySha256?: string;
   createdAt?: number;
 }
@@ -3136,5 +3138,25 @@ export interface AudioSpeechRequest {
   model?: string;
   instructions?: string;
   speed?: number | null;
+}
+
+export interface VoiceInterruptNote {
+  eventId: string;
+  heardBody: string;
+  heardSpoken?: string;
+}
+
+export interface VoiceInterruptRequest {
+  eventId: string;
+  heardBody: string;
+  heardSpoken?: string;
+  idempotencyKey?: string;
+}
+
+export interface VoiceInterruptResponse {
+  ok: boolean;
+  eventId: string;
+  revisionEventId: string;
+  seq: number;
 }
 

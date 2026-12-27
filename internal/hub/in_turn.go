@@ -89,7 +89,7 @@ func hasExplicitClaimCheckMeta(rawMeta json.RawMessage) bool {
 	return false
 }
 
-func (s *Server) pushHumanPendingInputInject(_ context.Context, att *store.AttemptRecord, pi protocol.PendingInput) bool {
+func (s *Server) pushHumanPendingInputInject(ctx context.Context, att *store.AttemptRecord, pi protocol.PendingInput) bool {
 	if att == nil || att.Adapter == protocol.AdapterAgy || strings.TrimSpace(att.MachineID) == "" || strings.TrimSpace(att.AttemptID) == "" {
 		return false
 	}
@@ -99,6 +99,19 @@ func (s *Server) pushHumanPendingInputInject(_ context.Context, att *store.Attem
 	if !s.runners.HasCapability(att.MachineID, protocol.RunnerCapInjectV1) {
 		return false
 	}
+	spokenLang := ""
+	if pi.Payload != nil {
+		if vm, ok := pi.Payload["voiceMode"].(bool); ok && vm {
+			if vs, vsErr := s.store.GetVoiceSettings(ctx); vsErr == nil {
+				spokenLang = vs.TTSSpokenLang
+			}
+		}
+	}
+	formatted := formatVoiceInTurnPrompt(pi.Body, pi.Payload, spokenLang)
+	promptBody := ""
+	if formatted != pi.Body {
+		promptBody = formatted
+	}
 	err := s.runners.InjectAttempt(att.MachineID, protocol.AttemptInjectFrame{
 		Type:       protocol.RunnerMsgAttemptInject,
 		InjectID:   pi.InputID,
@@ -107,6 +120,7 @@ func (s *Server) pushHumanPendingInputInject(_ context.Context, att *store.Attem
 		Source:     "human",
 		InputID:    pi.InputID,
 		Body:       pi.Body,
+		PromptBody: promptBody,
 		BodySHA256: store.InputBodyHash(pi.Body),
 		CreatedAt:  pi.CreatedAt,
 	})
@@ -320,8 +334,17 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 
 	items := make([]runnerInTurnDrainItem, 0, len(candidateBus)+4)
 
-	// 2. Atomically pop eligible human mode='inject' inputs from Hub SQLite within the JSON byte budget.
-	humanDrained, humanEvents, usedBytes, err := s.store.DrainInTurnHumanInputs(r.Context(), req.TaskID, req.AttemptID, "agy_hook", store.MaxInTurnDrainJSONBytes)
+	// 2. Atomically pop eligible human mode='inject' inputs from Hub SQLite within the exact formatted JSON byte budget.
+	voiceSpokenLang := ""
+	if vs, vsErr := s.store.GetVoiceSettings(r.Context()); vsErr == nil {
+		voiceSpokenLang = vs.TTSSpokenLang
+	}
+	humanDrained, humanEvents, usedBytes, err := s.store.DrainInTurnHumanInputsWithFormatter(
+		r.Context(), req.TaskID, req.AttemptID, "agy_hook", store.MaxInTurnDrainJSONBytes,
+		func(h store.DrainedHumanInput) string {
+			return formatVoiceInTurnPromptFields(h.Body, h.VoiceMode, h.VoiceInterrupt, voiceSpokenLang)
+		},
+	)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "ERR_IN_TURN_DRAIN", err.Error())
 		return
@@ -330,7 +353,7 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 		s.broker.Broadcast(humanEvents...)
 	}
 	for _, h := range humanDrained {
-		items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.Body})
+		items = append(items, runnerInTurnDrainItem{Source: "human", Body: h.FormattedBody})
 	}
 
 	// 3. Record durable bus injection events for bus items that fit in the remaining byte budget.
@@ -458,6 +481,8 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 	seenInputs := make(map[string]bool)
 	var staleIDs []string
 	var receipts []protocol.BusInputReceipt
+	voiceSpokenLang := ""
+	voiceSettingsLoaded := false
 	for _, msg := range resp.Messages {
 		pendingID := extractPendingInputIDFromMeta(msg.Meta)
 		if pendingID == "" {
@@ -497,7 +522,19 @@ func (s *Server) handleRunnerDelegateBusRead(w http.ResponseWriter, r *http.Requ
 				continue
 			}
 			seenInputs[pendingID] = true
-			msg.Body = body
+			var payload map[string]any
+			if pi, gErr := s.store.GetPendingInput(r.Context(), req.CallerTaskID, pendingID); gErr == nil {
+				payload = pi.Payload
+			}
+			if payload != nil {
+				if vm, ok := payload["voiceMode"].(bool); ok && vm && !voiceSettingsLoaded {
+					voiceSettingsLoaded = true
+					if vs, vsErr := s.store.GetVoiceSettings(r.Context()); vsErr == nil {
+						voiceSpokenLang = vs.TTSSpokenLang
+					}
+				}
+			}
+			msg.Body = formatVoiceInTurnPrompt(body, payload, voiceSpokenLang)
 			filtered = append(filtered, msg)
 			receipts = append(receipts, protocol.BusInputReceipt{
 				MessageID: msg.MsgID, AttemptID: req.CallerAttemptID, BodySHA256: store.InputBodyHash(body),

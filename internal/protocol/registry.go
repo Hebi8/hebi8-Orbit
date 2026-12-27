@@ -396,5 +396,8 @@ func ExportedDTOTypes() []reflect.Type {
 		reflect.TypeOf(AudioPolishRequest{}),
 		reflect.TypeOf(AudioPolishResponse{}),
 		reflect.TypeOf(AudioSpeechRequest{}),
+		reflect.TypeOf(VoiceInterruptNote{}),
+		reflect.TypeOf(VoiceInterruptRequest{}),
+		reflect.TypeOf(VoiceInterruptResponse{}),
 	}
 }

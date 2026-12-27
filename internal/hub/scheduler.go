@@ -737,7 +737,7 @@ func buildTurnPresenceDirectiveForMode(mode string) string {
 }
 
 func buildVoiceModeDirectiveClause(spokenLang string) string {
-	base := " Voice Mode is active: (1) before calling tools or reading files, send one ultra-short bus_say(to=\"user\", ...) ack; (2) keep bus_say pure natural spoken sentences (no code blocks, Markdown tables, or long file paths; put core conclusions and decisions in bus_say(..., end=true), adding a non-duplicate Response card only when structured tables or long analysis truly help)."
+	base := " Voice Mode is active (full-duplex micro-beats): (1) if you need to think, read files, or call tools, first emit one ultra-short (<=15 chars) spoken reflex bus_say(to=\"user\", ...) before tool calls; (2) keep every bus_say to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short bus_say beats rather than one long monologue, free of code blocks, Markdown tables, or long file paths) and close with bus_say(..., end=true) + Done. (add a non-duplicate Response card only when structured tables or long analysis truly help)."
 	if lang := strings.TrimSpace(spokenLang); lang != "" {
 		base += fmt.Sprintf(" (3) TTS spoken language is %s: when it differs from the written language, write concise screen text in body and natural spoken %s in spoken; omit spoken when written and spoken languages match.", lang, lang)
 	}
@@ -758,9 +758,10 @@ func buildTurnPresenceDirectiveForVoiceMode(mode string, voiceMode bool, spokenL
 
 func buildVoiceModeSystemPromptAppend(spokenLang string) string {
 	var b strings.Builder
-	b.WriteString("Voice Mode Spoken Contract (Pure Voice / Duet):\n")
-	b.WriteString("- If this turn requires reading files or running tools, first send one ultra-short natural `bus_say(to=\"user\", ...)` acknowledgement.\n")
-	b.WriteString("- Keep `bus_say` pure natural spoken sentences: avoid fenced code blocks, Markdown tables, and long file paths; put the core conclusion and any open decision in `bus_say(..., end=true)` and only add a non-duplicate `Response` card when structured tables or long analysis truly help.")
+	b.WriteString("Voice Mode Spoken Contract (Full-Duplex Micro-Beats / Duet):\n")
+	b.WriteString("- Respond in short conversational micro-beats: if thinking, reading files, or running tools is needed, emit an ultra-short (<=15-char) spoken reflex `bus_say(to=\"user\", ...)` FIRST before calling tools.\n")
+	b.WriteString("- Even on pure chat turns, keep each `bus_say` to 1-2 short natural spoken sentences (target <=45 spoken CJK/Japanese chars or <=25 English words per bubble; split multi-part answers into 2 short `bus_say` beats rather than one 20-second monologue).\n")
+	b.WriteString("- Keep `bus_say` free of fenced code blocks, Markdown tables, and long file paths; close with `bus_say(..., end=true)` and `Done.`, adding a non-duplicate `Response` card only when structured tables or long analysis truly help.")
 	if lang := strings.TrimSpace(spokenLang); lang != "" {
 		fmt.Fprintf(&b, "\n- Spoken TTS language is `%s`: when `%s` differs from the user's written language, keep `body` concise for reading and provide the natural spoken script in `%s` via the optional `spoken` parameter on `bus_say(to=\"user\", ...)`; omit `spoken` when both languages match.", lang, lang, lang)
 	}
@@ -822,7 +823,7 @@ func extractTrailingInboundMessageHeader(prefix string) string {
 
 // Budget the entire opening, including existing decorations, without trimming user text or XML.
 func (s *Server) buildSessionRecoveryPrompt(
-	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, turnPresence, reason string, rec store.SessionRecovery,
+	ctx context.Context, att store.AttemptRecord, systemPrompt, decorated, raw, turnPresence, bargeInLine, reason string, rec store.SessionRecovery,
 ) (string, error) {
 	open := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"%s\" view=\"working_view_v1\">\n", att.TaskID, reason)
 	closeTag := "\n</session_recovery_opening>\n\n"
@@ -837,7 +838,15 @@ func (s *Server) buildSessionRecoveryPrompt(
 	prefixUnits := EstimateContextUnits(prefix)
 	if budget-prefixUnits < 600 {
 		decorated = raw
-		if inbound := extractTrailingInboundMessageHeader(prefix); inbound != "" {
+		prefixForInbound := strings.TrimSpace(prefix)
+		if bargeInLine != "" {
+			if strings.HasSuffix(prefixForInbound, bargeInLine) {
+				prefixForInbound = strings.TrimSpace(strings.TrimSuffix(prefixForInbound, bargeInLine))
+			}
+			decorated = bargeInLine + "\n\n" + decorated
+			budget -= EstimateContextUnits(bargeInLine+"\n\n") + 1
+		}
+		if inbound := extractTrailingInboundMessageHeader(prefixForInbound); inbound != "" {
 			decorated = inbound + "\n\n" + decorated
 			budget -= EstimateContextUnits(inbound+"\n\n") + 1
 		}
@@ -1034,9 +1043,42 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		if vs, vsErr := s.store.GetVoiceSettings(ctx); vsErr == nil {
 			voiceSpokenLang = vs.TTSSpokenLang
 		}
+		// Downward-only temporary medium effort clamp for voice turns to cut first-sound TTFT
+		// without ever raising an explicit low/minimal effort or mutating DesiredConfig.
+		if temporaryThoughtLevel == "" && !att.TriggerKind.IsInternalRollover() {
+			eff := strings.ToLower(strings.TrimSpace(att.DesiredConfig["effort"]))
+			if eff == "" {
+				eff = strings.ToLower(strings.TrimSpace(att.DesiredConfig["thought_level"]))
+			}
+			if eff == "" {
+				eff = strings.ToLower(strings.TrimSpace(att.DesiredConfig["reasoning_effort"]))
+			}
+			switch eff {
+			case "", "high", "xhigh", "max":
+				temporaryThoughtLevel = "medium"
+			}
+		}
 	}
 	turnPresence := ""
+	bargeInLine := ""
 	if !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
+		if strings.TrimSpace(att.TriggerPayloadJSON) != "" {
+			var tp map[string]any
+			if json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp) == nil {
+				if line := formatVoiceBargeInPrefix(store.ExtractVoiceInterruptNote(tp)); line != "" {
+					bargeInLine = line
+					if rawUserPrompt != "" && strings.HasSuffix(prompt, rawUserPrompt) {
+						prefix := strings.TrimSuffix(prompt, rawUserPrompt)
+						if prefix != "" && !strings.HasSuffix(prefix, "\n\n") {
+							prefix = strings.TrimRight(prefix, "\n") + "\n\n"
+						}
+						prompt = prefix + bargeInLine + "\n\n" + rawUserPrompt
+					} else {
+						prompt = bargeInLine + "\n\n" + prompt
+					}
+				}
+			}
+		}
 		turnPresence = buildTurnPresenceDirectiveForVoiceMode(turnMode, voiceHumanTurn, voiceSpokenLang)
 		if turnPresence != "" && !strings.HasPrefix(strings.TrimSpace(prompt), "<turn_presence") {
 			prompt = turnPresence + "\n\n" + prompt
@@ -1075,7 +1117,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	liveFallback := strings.Contains(rolloverFallbackHeader, `view="working_view_v1"`) && !att.TriggerKind.IsInternalRollover()
 	if canSync && att.AttemptNo > 1 && provSID != "" {
 		// The Runner uses this alternate prompt only when resuming the provider fails.
-		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, "resume_fallback", store.SessionRecovery{})
+		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "resume_fallback", store.SessionRecovery{})
 	} else if liveFallback || (canSync && att.AttemptNo > 1 && provSID == "" && !hasHandover) {
 		// A preparing failure can consume the held input without opening ACP. Rebuild
 		// the view directly on the next prompt, replacing any standalone decision delta.
@@ -1086,7 +1128,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		decisions, latestSeq := loadPostResetDecisions()
 		hasHistory := rec.HasPriorTurn || rec.Card != nil || len(rec.Spine) > 0 || len(decisions.History) > 0
 		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && hasHistory {
-			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, "uninitialized_session_recovery", rec)
+			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "uninitialized_session_recovery", rec)
 			if err != nil {
 				return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", err
 			}

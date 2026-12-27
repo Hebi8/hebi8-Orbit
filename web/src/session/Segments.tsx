@@ -220,6 +220,8 @@ function DuetSayBubbleBody({
   eventId,
   text,
   spoken,
+  taskId,
+  phase,
   voiceMode,
   bodyClass,
   surfaceContext,
@@ -227,6 +229,8 @@ function DuetSayBubbleBody({
   eventId: string;
   text: string;
   spoken?: string;
+  taskId?: string;
+  phase?: 'commentary' | 'final_answer';
   voiceMode?: boolean;
   bodyClass: string;
   surfaceContext?: MdSurfaceContext;
@@ -261,7 +265,15 @@ function DuetSayBubbleBody({
           aria-label={isSpeaking ? '停止语音播报' : '播放语音'}
           aria-pressed={isSpeaking}
           title={isSpeaking ? '停止语音播报' : '播放语音'}
-          onClick={() => voiceCallController.toggleSpeakMessage({ eventId, text: trimmedSpoken || text })}
+          onClick={() =>
+            voiceCallController.toggleSpeakMessage({
+              eventId,
+              text,
+              spoken: trimmedSpoken || undefined,
+              taskId,
+              phase,
+            })
+          }
         >
           <AudioLines size={13} strokeWidth={1.85} aria-hidden="true" />
         </button>
@@ -357,6 +369,8 @@ function MsgSegmentRow({
           eventId={targetId || segment.key}
           text={segment.text}
           spoken={segment.spoken}
+          taskId={taskId}
+          phase={segment.phase}
           voiceMode={voiceMode}
           bodyClass="say-msg-body"
           surfaceContext={surfaceContext}
@@ -439,14 +453,21 @@ function BusReplyRow({
         : undefined,
     [taskId, segment.eventId, streaming, isLatestTurn, isEdited, segment.seq, segment.createdAt],
   );
+  const isInterrupted = segment.interrupted === true;
   const editedTime = segment.editedAt !== undefined ? hhmm(segment.editedAt) : '';
+  const timeTitle = isInterrupted
+    ? (editedTime ? `已打断于 ${editedTime}` : '已打断')
+    : segment.editedAt !== undefined
+      ? (editedTime ? `已编辑于 ${editedTime}` : '已编辑')
+      : undefined;
   const timeEl = (
-    <div
-      className="say-msg-time mono"
-      title={segment.editedAt !== undefined ? (editedTime ? `已编辑于 ${editedTime}` : '已编辑') : undefined}
-    >
+    <div className="say-msg-time mono" title={timeTitle}>
       {hhmm(segment.createdAt)}
-      {segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>}
+      {isInterrupted ? (
+        <span className="say-msg-edited"> · 已打断</span>
+      ) : (
+        segment.editedAt !== undefined && <span className="say-msg-edited"> · 已编辑</span>
+      )}
     </div>
   );
   return (
@@ -455,6 +476,7 @@ function BusReplyRow({
       aria-label={segment.late ? '迟到记录' : answer ? '最终答复' : '会话消息'}
       data-event-id={segment.eventId}
       data-bus-reply-seq={segment.seq}
+      data-interrupted={isInterrupted ? 'true' : undefined}
       data-duplex-rail={spokenRail ? 'spoken' : undefined}
       data-spoken-seq={spokenRail ? segment.seq : undefined}
     >
@@ -483,6 +505,8 @@ function BusReplyRow({
         eventId={segment.eventId}
         text={segment.text}
         spoken={segment.spoken}
+        taskId={taskId}
+        phase={segment.phase}
         voiceMode={voiceMode}
         bodyClass="say-msg-body bus-reply-body"
         surfaceContext={surfaceContext}

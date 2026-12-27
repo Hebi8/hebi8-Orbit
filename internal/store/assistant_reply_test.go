@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
@@ -500,5 +501,215 @@ func TestBusSayEditOfProjectionAndAnchorPreservation(t *testing.T) {
 	}
 	if tlAfterFail.ReplyEventIDs[attA] != origNonFinal.EventID {
 		t.Fatalf("succeeded Attempt A anchor must remain %s, got %+v", origNonFinal.EventID, tlAfterFail.ReplyEventIDs)
+	}
+}
+
+func TestBusSayVoiceInterruptPreservesPhaseReplyToAndZeroNotify(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "voice_interrupt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	res1, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Voice barge-in task",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := st.CreateTask(ctx, CreateTaskParams{
+		ProjectID:     protocol.ScratchProjectID,
+		Goal:          "Other task",
+		Adapter:       protocol.AdapterAgy,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enroll task 1 for human OS notifications so we can assert zero notification side effects on interrupt.
+	if _, _, err := st.SetTaskHumanSubscription(ctx, res1.Task.TaskID, true, "owner"); err != nil {
+		t.Fatalf("SetTaskHumanSubscription: %v", err)
+	}
+	origEv, _, err := st.RecordBusSayToUserWithReplyAndNotify(
+		ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub",
+		"第一句已经播完，第二句正在讲，第三句还没读到。", "msg_anchor_1", "k_say_1", true,
+		"最初の文です。二番目の文です。三番目の文です。",
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserWithReplyAndNotify: %v", err)
+	}
+	// Edit once to verify chained 1-hop editOf normalization on interrupt.
+	editEv, _, _, _, err := st.RecordBusSayToUserEditAndNotify(
+		ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agent:hub",
+		origEv.EventID, "第一句已经播完，第二句修订后正在讲，第三句还没读到。", "msg_anchor_1", "k_edit_1", true,
+		"最初の文です。修正した二番目の文です。三番目の文です。",
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserEditAndNotify: %v", err)
+	}
+
+	// Acknowledge current human notifications and snapshot human_notify_seq before interrupting.
+	if _, _, err := st.AckTaskHumanNotify(ctx, res1.Task.TaskID, editEv.Seq, "owner"); err != nil {
+		t.Fatalf("AckTaskHumanNotify: %v", err)
+	}
+	taskBefore, err := st.GetTask(ctx, res1.Task.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notifyEventsBefore int
+	if err := st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = ?`, res1.Task.TaskID, protocol.EventTaskHumanNotifyUpdated).Scan(&notifyEventsBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Interrupt targeting the edit revision -> normalizes to root origEv.EventID, preserves final_answer & replyTo.
+	intEv, rootID, targetAttID, err := st.RecordBusSayToUserInterrupt(
+		ctx, res1.Task.TaskID, editEv.EventID,
+		"第一句已经播完，第二句…",
+		"最初の文です。修正した…",
+		"idem_int_1",
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserInterrupt: %v", err)
+	}
+	if rootID != origEv.EventID || targetAttID != res1.Attempt.AttemptID || intEv.AttemptID != res1.Attempt.AttemptID {
+		t.Fatalf("unexpected interrupt anchors: root=%s targetAtt=%s evAtt=%s", rootID, targetAttID, intEv.AttemptID)
+	}
+	if intEv.ActorKind != protocol.ActorHuman || intEv.ActorID != "voice_interrupt" {
+		t.Fatalf("expected human/voice_interrupt actor, got %s/%s", intEv.ActorKind, intEv.ActorID)
+	}
+	if intEv.Payload["editOf"] != origEv.EventID || intEv.Payload["interrupted"] != true {
+		t.Fatalf("expected editOf=%s & interrupted=true, got %+v", origEv.EventID, intEv.Payload)
+	}
+	if intEv.Payload["phase"] != string(protocol.PhaseFinalAnswer) || intEv.Payload["replyTo"] != "msg_anchor_1" {
+		t.Fatalf("expected preserved final_answer & replyTo, got %+v", intEv.Payload)
+	}
+	if intEv.Payload["spoken"] != "最初の文です。修正した…" {
+		t.Fatalf("expected preserved heardSpoken, got %+v", intEv.Payload)
+	}
+
+	// Human notification watermark and unread state MUST remain untouched!
+	taskAfter, err := st.GetTask(ctx, res1.Task.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskAfter.HumanNotifySeq != taskBefore.HumanNotifySeq || taskAfter.HumanUnread {
+		t.Fatalf("voice interrupt must NOT advance human notify: before=%d after=%d unread=%v",
+			taskBefore.HumanNotifySeq, taskAfter.HumanNotifySeq, taskAfter.HumanUnread)
+	}
+	var notifyEventsAfter int
+	if err := st.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = ?`, res1.Task.TaskID, protocol.EventTaskHumanNotifyUpdated).Scan(&notifyEventsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if notifyEventsAfter != notifyEventsBefore {
+		t.Fatalf("expected zero new human_notify_updated events, before=%d after=%d", notifyEventsBefore, notifyEventsAfter)
+	}
+
+	// Deterministic idempotent replay returns exact same eventId & seq.
+	replayEv, replayRoot, _, err := st.RecordBusSayToUserInterrupt(
+		ctx, res1.Task.TaskID, editEv.EventID,
+		"第一句已经播完，第二句…",
+		"最初の文です。修正した…",
+		"idem_int_1",
+	)
+	if err != nil {
+		t.Fatalf("idempotent replay: %v", err)
+	}
+	if replayEv.EventID != intEv.EventID || replayEv.Seq != intEv.Seq || replayRoot != origEv.EventID {
+		t.Fatalf("idempotent replay mismatch: got (%s,%d,%s) want (%s,%d,%s)",
+			replayEv.EventID, replayEv.Seq, replayRoot, intEv.EventID, intEv.Seq, origEv.EventID)
+	}
+
+	// Cross-task interrupt fails with ErrInvalidInput; unknown event fails with ErrNotFound.
+	if _, _, _, err := st.RecordBusSayToUserInterrupt(ctx, res2.Task.TaskID, origEv.EventID, "截断…", "", "cross_1"); err == nil {
+		t.Fatal("expected cross-task voice interrupt to fail")
+	}
+	if _, _, _, err := st.RecordBusSayToUserInterrupt(ctx, res1.Task.TaskID, "evt_missing", "截断…", "", "missing_1"); err == nil {
+		t.Fatal("expected missing event voice interrupt to fail")
+	}
+
+	// Over-limit heardBody & heardSpoken (>4000 runes) are cleanly capped at 4000 runes.
+	longRunes := make([]rune, 4050)
+	for i := range longRunes {
+		longRunes[i] = '字'
+	}
+	longBody := string(longRunes)
+	cappedEv, _, _, err := st.RecordBusSayToUserInterrupt(ctx, res1.Task.TaskID, origEv.EventID, longBody, longBody, "idem_cap_1")
+	if err != nil {
+		t.Fatalf("capped interrupt: %v", err)
+	}
+	if gotRunes := len([]rune(cappedEv.Payload["spoken"].(string))); gotRunes != protocol.MaxVoiceSpokenRunes {
+		t.Fatalf("expected heardSpoken capped at %d runes, got %d", protocol.MaxVoiceSpokenRunes, gotRunes)
+	}
+
+	// DrainInTurnHumanInputs exposes VoiceMode + VoiceInterrupt while keeping attempt.input_injected body pure clean text.
+	_, _, err = st.EnqueuePendingInput(
+		ctx, res1.Task.TaskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman,
+		"直接跳过第二步改第三步",
+		map[string]any{
+			"mode":      string(protocol.FollowupModeInject),
+			"voiceMode": true,
+			"voiceInterrupt": map[string]any{
+				"eventId":     origEv.EventID,
+				"heardBody":   "第一句已经播完，第二句…",
+				"heardSpoken": "最初の文です。修正した…",
+			},
+		},
+		"owner",
+	)
+	if err != nil {
+		t.Fatalf("EnqueuePendingInput: %v", err)
+	}
+	drained, drainEvs, _, err := st.DrainInTurnHumanInputs(ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agy_hook", 0)
+	if err != nil || len(drained) != 1 {
+		t.Fatalf("DrainInTurnHumanInputs err=%v drained=%+v", err, drained)
+	}
+	if !drained[0].VoiceMode || drained[0].VoiceInterrupt == nil || drained[0].VoiceInterrupt.EventID != origEv.EventID || drained[0].VoiceInterrupt.HeardBody != "第一句已经播完，第二句…" {
+		t.Fatalf("unexpected drained voice metadata: %+v", drained[0])
+	}
+	if drained[0].Body != "直接跳过第二步改第三步" {
+		t.Fatalf("expected clean drained body, got %q", drained[0].Body)
+	}
+	if len(drainEvs) != 1 || drainEvs[0].Payload["body"] != "直接跳过第二步改第三步" {
+		t.Fatalf("expected clean UI attempt.input_injected body, got %+v", drainEvs)
+	}
+
+	// DrainInTurnHumanInputsWithFormatter enforces maxBytes strictly against the formatted LLM payload
+	// while keeping raw Body and attempt.input_injected.payload.body unmodified.
+	for _, msg := range []string{"第一条短消息", "第二条短消息"} {
+		if _, _, err := st.EnqueuePendingInput(
+			ctx, res1.Task.TaskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman,
+			msg, map[string]any{"mode": string(protocol.FollowupModeInject), "voiceMode": true}, "owner",
+		); err != nil {
+			t.Fatalf("EnqueuePendingInput(%q): %v", msg, err)
+		}
+	}
+	expand := func(item DrainedHumanInput) string {
+		return "[Voice Mode active: " + strings.Repeat("x", 180) + "]\n\n" + item.Body
+	}
+	// Each formatted item is ~250 JSON bytes; a 350-byte cap fits item #1 but forces item #2 into the next drain.
+	batch1, evs1, _, err := st.DrainInTurnHumanInputsWithFormatter(ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agy_hook", 350, expand)
+	if err != nil {
+		t.Fatalf("DrainInTurnHumanInputsWithFormatter batch1: %v", err)
+	}
+	if len(batch1) != 1 || batch1[0].Body != "第一条短消息" || !strings.HasPrefix(batch1[0].FormattedBody, "[Voice Mode active:") {
+		t.Fatalf("expected exactly 1 formatted item in batch1, got %+v", batch1)
+	}
+	if len(evs1) != 1 || evs1[0].Payload["body"] != "第一条短消息" {
+		t.Fatalf("expected clean raw UI body in evs1, got %+v", evs1)
+	}
+	batch2, _, _, err := st.DrainInTurnHumanInputsWithFormatter(ctx, res1.Task.TaskID, res1.Attempt.AttemptID, "agy_hook", 350, expand)
+	if err != nil {
+		t.Fatalf("DrainInTurnHumanInputsWithFormatter batch2: %v", err)
+	}
+	if len(batch2) != 1 || batch2[0].Body != "第二条短消息" {
+		t.Fatalf("expected remaining item in batch2, got %+v", batch2)
 	}
 }

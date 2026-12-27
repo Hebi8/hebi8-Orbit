@@ -3,6 +3,8 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/speech"
@@ -930,4 +934,135 @@ func (s *Server) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(audioBytes)
+}
+
+type voiceInterruptIdempCtxKey struct{}
+
+func withVoiceInterruptIdempKey(ctx context.Context, key string) context.Context {
+	if strings.TrimSpace(key) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, voiceInterruptIdempCtxKey{}, strings.TrimSpace(key))
+}
+
+func voiceInterruptIdempKeyFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(voiceInterruptIdempCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+func truncateVoiceRunes(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || maxRunes <= 0 {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
+
+func voiceInterruptFollowupIdempotencyKey(taskID, reqIdemp string, vi *protocol.VoiceInterruptNote, msg string) string {
+	if k := strings.TrimSpace(reqIdemp); k != "" {
+		return "followup:" + k
+	}
+	if vi == nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(taskID) + "\x00" + strings.TrimSpace(vi.EventID) + "\x00" + strings.TrimSpace(vi.HeardBody) + "\x00" + strings.TrimSpace(msg)))
+	return "followup:" + hex.EncodeToString(sum[:12])
+}
+
+func formatVoiceBargeInPrefix(vi *protocol.VoiceInterruptNote) string {
+	if vi == nil {
+		return ""
+	}
+	heard := strings.Join(strings.Fields(strings.TrimSpace(vi.HeardBody)), " ")
+	if heard == "" {
+		return ""
+	}
+	heard = truncateVoiceRunes(heard, 1200)
+	return fmt.Sprintf(
+		"[Voice barge-in: user interrupted your previous Say after hearing: %q — unread remainder was cut off on screen. Continue directly from their new utterance without repeating the heard prefix.]",
+		heard,
+	)
+}
+
+func formatVoiceInTurnPromptFields(body string, voiceMode bool, vi *protocol.VoiceInterruptNote, spokenLang string) string {
+	var prefixes []string
+	if voiceMode {
+		cue := "[Voice Mode active: reply in 1-2 short spoken bus_say sentences (<=45 chars / <=25 words per beat; send a <=15-char spoken ack before calling tools; no code blocks or tables in bus_say)"
+		if lang := strings.TrimSpace(spokenLang); lang != "" {
+			cue += fmt.Sprintf("; write concise screen text in body and natural spoken %s in spoken when languages differ", lang)
+		}
+		cue += ".]"
+		prefixes = append(prefixes, cue)
+	}
+	if bargeIn := formatVoiceBargeInPrefix(vi); bargeIn != "" {
+		prefixes = append(prefixes, bargeIn)
+	}
+	if len(prefixes) == 0 {
+		return body
+	}
+	return strings.Join(prefixes, "\n") + "\n\n" + body
+}
+
+func formatVoiceInTurnPrompt(body string, payload map[string]any, spokenLang string) string {
+	voiceMode := false
+	if payload != nil {
+		if b, ok := payload["voiceMode"].(bool); ok && b {
+			voiceMode = true
+		}
+	}
+	vi := store.ExtractVoiceInterruptNote(payload)
+	return formatVoiceInTurnPromptFields(body, voiceMode, vi, spokenLang)
+}
+
+func (s *Server) handleVoiceInterruptTask(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(chi.URLParam(r, "taskId"))
+	var req protocol.VoiceInterruptRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
+		return
+	}
+	req.EventID = strings.TrimSpace(req.EventID)
+	req.HeardBody = strings.TrimSpace(req.HeardBody)
+	req.HeardSpoken = strings.TrimSpace(req.HeardSpoken)
+	if taskID == "" || req.EventID == "" || req.HeardBody == "" {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "eventId and heardBody are required")
+		return
+	}
+	idem := strings.TrimSpace(req.IdempotencyKey)
+	if idem == "" {
+		idem = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	if idem == "" {
+		idem = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	}
+	ev, origEventID, _, err := s.store.RecordBusSayToUserInterrupt(
+		r.Context(), taskID, req.EventID, req.HeardBody, req.HeardSpoken, idem,
+	)
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "ERR_NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrTaskArchived) {
+		writeAPIError(w, http.StatusConflict, "ERR_TASK_ARCHIVED", err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "ERR_VOICE_INTERRUPT", err.Error())
+		return
+	}
+	s.broker.Broadcast(ev)
+	writeJSON(w, http.StatusOK, protocol.VoiceInterruptResponse{
+		OK:              true,
+		EventID:         origEventID,
+		RevisionEventID: ev.EventID,
+		Seq:             ev.Seq,
+	})
 }

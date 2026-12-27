@@ -1,4 +1,4 @@
-import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest } from '../generated/protocol';
+import type { CreateAnnotationRequest, CreateTaskSourceInput, EventRecord, GoalEntry, GoalTrailView, MachineMCPCatalogResponse, MachineMCPServerView, MachineMCPTransport, MarkTasksSeenRequest, PromptAttachment, SeenTaskSyncEntry, TaskCodeReviewSummary, TaskReactionRequest, TaskSummary, TaskTimelineResponse, UpdateTaskGoalRequest, UpsertMachineMCPRequest, VoiceInterruptNote, VoiceInterruptRequest, VoiceInterruptResponse } from '../generated/protocol';
 import { api, ApiError, assertWorkWrite } from '../lib/api';
 import { ATTEMPT_RAW_PAGE_SIZE, TIMELINE_INLINE_RECENT_TURNS } from '../lib/attemptStream';
 import { validTaskSource } from '../lib/taskSources';
@@ -229,6 +229,88 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
     tl.task.activeAttemptId = undefined;
     tl.task.activeAttemptState = null;
     tl.task.updatedAt = now;
+  }
+
+  function applyPreviewVoiceInterrupt(
+    taskId: string,
+    req: VoiceInterruptRequest | VoiceInterruptNote,
+  ): VoiceInterruptResponse {
+    const tl = timelines.get(taskId);
+    if (!tl) throw new ApiError(404, 'ERR_NOT_FOUND', `task ${taskId} not found`);
+    if (tl.task.archivedAt) throw new ApiError(409, 'ERR_TASK_ARCHIVED', `task ${taskId} archived`);
+    const targetId = req.eventId?.trim() ?? '';
+    const heardBody = req.heardBody?.trim() ?? '';
+    const heardSpoken = req.heardSpoken?.trim() ?? '';
+    if (!targetId || !heardBody) {
+      throw new ApiError(400, 'ERR_INVALID_INPUT', 'eventId and heardBody are required');
+    }
+    const allEvs: EventRecord[] = [...tl.events];
+    for (const att of tl.attempts) {
+      const list = raw.get(att.attemptId);
+      if (list && list.length > 0) allEvs.push(...list);
+    }
+    const findSay = (id: string) =>
+      allEvs.find(
+        (ev) =>
+          ev.kind === 'acp.message_batch' &&
+          ev.payload?.source === 'bus_say' &&
+          ev.eventId === id,
+      );
+    const targetEv = findSay(targetId);
+    if (!targetEv) throw new ApiError(404, 'ERR_NOT_FOUND', `target event ${targetId} not found`);
+    const nestedEditOf = typeof targetEv.payload?.editOf === 'string' ? targetEv.payload.editOf.trim() : '';
+    const rootEv = nestedEditOf ? findSay(nestedEditOf) ?? targetEv : targetEv;
+    const origEventId = rootEv.eventId;
+    const targetAttemptId = rootEv.attemptId || targetEv.attemptId || '';
+    const revisions = allEvs
+      .filter(
+        (ev) =>
+          ev.kind === 'acp.message_batch' &&
+          ev.payload?.source === 'bus_say' &&
+          (ev.eventId === origEventId || ev.payload?.editOf === origEventId),
+      )
+      .sort((a, b) => a.seq - b.seq);
+    const latest = revisions.at(-1) ?? rootEv;
+    const preserveEnd = latest.payload?.phase === 'final_answer';
+    const preservedReplyTo = typeof latest.payload?.replyTo === 'string' ? latest.payload.replyTo.trim() : '';
+
+    const seq = now + (++nextId);
+    const revEv: EventRecord = {
+      seq,
+      eventId: `evt_bussay_int_${nextId}`,
+      streamId: `task:${taskId}`,
+      projectId: tl.task.projectId,
+      taskId,
+      attemptId: targetAttemptId || undefined,
+      actorKind: 'human',
+      actorId: 'voice_interrupt',
+      kind: 'acp.message_batch',
+      visibility: 'raw_acp',
+      payload: {
+        source: 'bus_say',
+        text: `${heardBody}\n\n`,
+        ...(heardSpoken ? { spoken: heardSpoken } : {}),
+        ...(preservedReplyTo ? { replyTo: preservedReplyTo } : {}),
+        ...(preserveEnd ? { phase: 'final_answer' } : {}),
+        editOf: origEventId,
+        interrupted: true,
+      },
+      createdAt: Date.now(),
+    };
+    if (targetAttemptId) {
+      const list = raw.get(targetAttemptId) ?? [];
+      list.push(revEv);
+      raw.set(targetAttemptId, list);
+    } else {
+      tl.events.push(revEv);
+    }
+    tl.task.updatedAt = now;
+    return {
+      ok: true,
+      eventId: origEventId,
+      revisionEventId: revEv.eventId,
+      seq: revEv.seq,
+    };
   }
 
   function send(id: string, body: string, machineId?: string, attachments?: PromptAttachment[], voiceMode?: boolean) {
@@ -491,6 +573,13 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       return { ...send(taskId, req.goal, req.machineId, req.attachments, req.voiceMode), sources: structuredClone(sources), created: true };
     },
     async followup(id, req) {
+      if (req.voiceInterrupt?.eventId && req.voiceInterrupt?.heardBody) {
+        try {
+          applyPreviewVoiceInterrupt(id, req.voiceInterrupt);
+        } catch {
+          // Best-effort truncation in preview, mirroring Hub followup behavior.
+        }
+      }
       const tl = timelines.get(id);
       if (tl && req.config) {
         const nextCfg = { ...(tl.runtimeConfig ?? {}) };
@@ -506,6 +595,9 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
         tl.runtimeConfig = Object.keys(nextCfg).length > 0 ? nextCfg : undefined;
       }
       return { ...send(id, req.message, req.machineId, req.attachments, req.voiceMode), mode: req.mode ?? 'queue' };
+    },
+    async interruptVoiceSay(taskId, req) {
+      return structuredClone(applyPreviewVoiceInterrupt(taskId, req));
     },
     async updateTaskMCPs(taskId, req) {
       assertWorkWrite(false);

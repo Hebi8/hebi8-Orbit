@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import { AudioLines, Loader2, Mic, MicOff, PhoneOff } from 'lucide-react';
-import type { ChildTaskView, EventRecord, ProjectView, TaskSummary } from '../generated/protocol';
+import type { ChildTaskView, EventRecord, ProjectView, TaskSummary, VoiceInterruptNote } from '../generated/protocol';
 import {
   voiceCallController,
   type VoiceCallPhase,
@@ -8,24 +8,79 @@ import {
   type VoiceReplyCandidate,
 } from '../lib/voiceCall';
 
-/** Extracts bus_say(to="user") message candidates from timeline/raw event streams. */
+/**
+ * Extracts bus_say(to="user") message candidates from timeline/raw event streams,
+ * folding editOf revisions in-place onto the root origEventId so VoiceCallController
+ * never re-speaks edited or truncated Say bubbles.
+ */
 export function extractBusReplyCandidates(
   events: readonly EventRecord[],
 ): VoiceReplyCandidate[] {
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const out: VoiceReplyCandidate[] = [];
-  const seen = new Set<string>();
-  for (const ev of events) {
+  const byRootId = new Map<string, VoiceReplyCandidate>();
+  const revToRoot = new Map<string, string>();
+  const seenEventIds = new Set<string>();
+
+  for (const ev of sorted) {
     if (ev.kind !== 'acp.message_batch') continue;
     const p = ev.payload ?? {};
     if (p.source !== 'bus_say') continue;
     const text = typeof p.text === 'string' ? p.text.trim() : '';
     if (!text) continue;
-    const eventId = (ev.eventId ?? '').trim() || `br-${ev.seq}`;
-    if (seen.has(eventId)) continue;
-    seen.add(eventId);
+    const evId = (ev.eventId ?? '').trim() || `br-${ev.seq}`;
+    if (seenEventIds.has(evId)) continue;
+    seenEventIds.add(evId);
+
     const spoken = typeof p.spoken === 'string' ? p.spoken.trim() || undefined : undefined;
+    const phase = p.phase === 'final_answer' || p.phase === 'commentary' ? p.phase : undefined;
     const late = p.late_arrival === true;
-    out.push({ eventId, seq: ev.seq, text, spoken, late });
+    const interrupted = p.interrupted === true;
+    const rawEditOf = typeof p.editOf === 'string' ? p.editOf.trim() : '';
+
+    if (rawEditOf) {
+      const rootId = revToRoot.get(rawEditOf) ?? rawEditOf;
+      revToRoot.set(evId, rootId);
+      const existing = byRootId.get(rootId);
+      if (existing) {
+        existing.text = text;
+        if (spoken) existing.spoken = spoken;
+        if (phase) existing.phase = phase;
+        existing.edited = true;
+        existing.interrupted = interrupted;
+      } else {
+        const entry: VoiceReplyCandidate = {
+          eventId: rootId,
+          seq: ev.seq,
+          text,
+          ...(spoken ? { spoken } : {}),
+          ...(phase ? { phase } : {}),
+          edited: true,
+          ...(interrupted ? { interrupted: true } : {}),
+          late,
+        };
+        byRootId.set(rootId, entry);
+        out.push(entry);
+      }
+      continue;
+    }
+
+    const existing = byRootId.get(evId);
+    if (existing) {
+      if (ev.seq < existing.seq) existing.seq = ev.seq;
+      continue;
+    }
+    const entry: VoiceReplyCandidate = {
+      eventId: evId,
+      seq: ev.seq,
+      text,
+      ...(spoken ? { spoken } : {}),
+      ...(phase ? { phase } : {}),
+      ...(interrupted ? { interrupted: true } : {}),
+      late,
+    };
+    byRootId.set(evId, entry);
+    out.push(entry);
   }
   return out;
 }
@@ -63,7 +118,12 @@ export interface VoiceCallButtonProps {
   changedPaths?: readonly string[];
   getInitialReplies?: () => VoiceReplyCandidate[];
   getBaselineSeq?: () => number;
-  onSubmitUtterance: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onVoiceInterrupted?: () => void;
+  onSubmitUtterance: (
+    text: string,
+    callGen: number,
+    voiceInterrupt?: VoiceInterruptNote,
+  ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 /**
@@ -82,6 +142,7 @@ export function VoiceCallButton({
   changedPaths,
   getInitialReplies,
   getBaselineSeq,
+  onVoiceInterrupted,
   onSubmitUtterance,
 }: VoiceCallButtonProps) {
   const fallbackId = useId();
@@ -100,6 +161,7 @@ export function VoiceCallButton({
     changedPaths,
     getInitialReplies,
     getBaselineSeq,
+    onVoiceInterrupted,
     onSubmitUtterance,
   });
   latestRef.current = {
@@ -110,8 +172,18 @@ export function VoiceCallButton({
     changedPaths,
     getInitialReplies,
     getBaselineSeq,
+    onVoiceInterrupted,
     onSubmitUtterance,
   };
+
+  const prevBusyRef = useRef(busy);
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = busy;
+    if (wasBusy && !busy && taskId) {
+      voiceCallController.notifyTaskIdle(taskId);
+    }
+  }, [busy, taskId]);
 
   useEffect(() => {
     if (!ready) return;
@@ -123,13 +195,15 @@ export function VoiceCallButton({
         return latestRef.current.disabled;
       },
       isBusy: () => latestRef.current.busy,
+      getBaselineSeq: () => latestRef.current.getBaselineSeq?.() ?? 0,
       getContextInput: () => ({
         project: latestRef.current.project,
         task: latestRef.current.task,
         changedPaths: latestRef.current.changedPaths,
       }),
-      onSubmitUtterance: (text: string, callGen: number) =>
-        latestRef.current.onSubmitUtterance(text, callGen),
+      onVoiceInterrupted: () => latestRef.current.onVoiceInterrupted?.(),
+      onSubmitUtterance: (text: string, callGen: number, voiceInterrupt?: VoiceInterruptNote) =>
+        latestRef.current.onSubmitUtterance(text, callGen, voiceInterrupt),
     });
   }, [ready, effectiveScopeKey, taskId, inDrawer]);
 

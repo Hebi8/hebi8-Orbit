@@ -20,6 +20,7 @@ import type {
   TaskSummary,
   TaskTimelineResponse,
   TaskTokenUsageSummary,
+  VoiceInterruptNote,
 } from '../generated/protocol';
 import { SessionAdapterValues } from '../generated/protocol';
 import { updateTaskMCPsSerialized, useAllTasks, useMachines, useTaskMCPsPending } from '../hooks/queries';
@@ -170,7 +171,11 @@ export interface StandaloneComposerProps {
   voiceScopeKey?: string;
   voiceDraftKey?: string;
   voiceProject?: ProjectView | null;
-  onVoiceSubmit?: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onVoiceSubmit?: (
+    text: string,
+    callGen: number,
+    voiceInterrupt?: VoiceInterruptNote,
+  ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 export type ComposerProps = SessionComposerProps | StandaloneComposerProps;
@@ -692,7 +697,12 @@ interface ComposerViewProps {
   voiceCallBusy?: boolean;
   getInitialVoiceReplies?: () => VoiceReplyCandidate[];
   getVoiceBaselineSeq?: () => number;
-  onVoiceSubmit?: (text: string, callGen: number) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
+  onVoiceInterrupted?: () => void;
+  onVoiceSubmit?: (
+    text: string,
+    callGen: number,
+    voiceInterrupt?: VoiceInterruptNote,
+  ) => Promise<VoiceCallSubmitResult> | VoiceCallSubmitResult;
 }
 
 /**
@@ -767,6 +777,7 @@ function ComposerView({
   voiceCallBusy,
   getInitialVoiceReplies,
   getVoiceBaselineSeq,
+  onVoiceInterrupted,
   onVoiceSubmit,
 }: ComposerViewProps) {
   const resting = useResting();
@@ -1339,6 +1350,7 @@ function ComposerView({
               changedPaths={voiceChangedPaths}
               getInitialReplies={getInitialVoiceReplies}
               getBaselineSeq={getVoiceBaselineSeq}
+              onVoiceInterrupted={onVoiceInterrupted}
               onSubmitUtterance={onVoiceSubmit}
             />
           )}
@@ -2051,6 +2063,7 @@ function SessionComposer({
       mode: FollowupMode;
       deferToNextTurn?: boolean;
       voiceMode?: boolean;
+      voiceInterrupt?: VoiceInterruptNote;
       runtime: ReturnType<typeof buildRuntimePayload>;
       attachments?: PromptAttachment[];
       referencedTaskIds?: string[];
@@ -2063,6 +2076,7 @@ function SessionComposer({
         mode: v.mode,
         deferToNextTurn: v.deferToNextTurn,
         voiceMode: v.voiceMode,
+        voiceInterrupt: v.voiceInterrupt,
         ...v.runtime,
         attachments: v.attachments && v.attachments.length > 0 ? v.attachments : undefined,
         referencedTaskIds: v.referencedTaskIds && v.referencedTaskIds.length > 0 ? v.referencedTaskIds : undefined,
@@ -2311,16 +2325,16 @@ function SessionComposer({
   };
 
   const submitVoiceUtterance = useCallback(
-    (utterance: string) => {
+    (utterance: string, _callGen?: number, voiceInterrupt?: VoiceInterruptNote) => {
       const msg = utterance.trim();
       if (!msg || resting || waitingForTimeline || editing) return;
       if (needsVerifyGate) {
         toast('上一轮中途断了，请先手动查看工作区后再继续发送', 'err');
         return;
       }
-      const mode: FollowupMode = busy
-        ? (runningSendMode === 'steer' ? 'steer' : canInjectInTurn ? 'inject' : 'steer')
-        : 'queue';
+      // Option 2A: when busy in Voice Mode, prefer lossless in-turn inject whenever supported,
+      // falling back to steer only when in-turn inject is unavailable.
+      const mode: FollowupMode = busy ? (canInjectInTurn ? 'inject' : 'steer') : 'queue';
       const runtime = buildRuntimePayload();
       followup.mutate({
         submittedTaskId: task.taskId,
@@ -2329,6 +2343,7 @@ function SessionComposer({
         message: msg,
         mode,
         voiceMode: true,
+        voiceInterrupt,
         runtime,
       });
     },
@@ -2338,7 +2353,6 @@ function SessionComposer({
       waitingForTimeline,
       editing,
       busy,
-      runningSendMode,
       canInjectInTurn,
       task.taskId,
       task.parentTaskId,
@@ -2354,6 +2368,12 @@ function SessionComposer({
       modeOverride,
     ],
   );
+
+  const handleVoiceInterrupted = useCallback(() => {
+    void qc.invalidateQueries({ queryKey: ['attempt-raw'] });
+    refresh(task.taskId, task.parentTaskId, task.projectId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qc, task.taskId, task.parentTaskId, task.projectId]);
 
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
@@ -2581,6 +2601,7 @@ function SessionComposer({
       voiceCallBusy={busy}
       getInitialVoiceReplies={getInitialVoiceReplies}
       getVoiceBaselineSeq={getVoiceBaselineSeq}
+      onVoiceInterrupted={!editing ? handleVoiceInterrupted : undefined}
       onVoiceSubmit={!editing ? submitVoiceUtterance : undefined}
       refProminent={isPA}
       availableAdapters={availableAdapters}
