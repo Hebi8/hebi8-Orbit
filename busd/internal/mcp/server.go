@@ -25,7 +25,7 @@ const (
 )
 
 // Server implements a lightweight JSON-RPC 2.0 stdio MCP server exposing strictly
-// 5 busd tools bound to a single caller mailbox_id.
+// 4 busd tools bound to a single caller mailbox_id (`bus_schedule` remains a hidden alias).
 type Server struct {
 	client    *client.Client
 	mailboxID string
@@ -86,8 +86,9 @@ type ToolDef struct {
 	Meta        map[string]any   `json:"_meta,omitempty"`
 }
 
-// ToolDefinitions returns the strict 5-tool catalog specified in
+// ToolDefinitions returns the strict 4-tool catalog specified in
 // docs/active/architecture/session-bus-daemon.md Section 4.2.
+// `bus_schedule` remains supported in tools/call as a hidden execution alias.
 func ToolDefinitions() []ToolDef {
 	readOnly := func() *ToolAnnotations {
 		return &ToolAnnotations{ReadOnlyHint: true, DestructiveHint: false, OpenWorldHint: false}
@@ -144,44 +145,32 @@ func ToolDefinitions() []ToolDef {
 		},
 		{
 			Name:        "bus_subscribe",
-			Description: "Manage this mailbox's topic subscriptions, register an RSS/Atom feed source, or publish an item to a shared topic. Defaults to wake_mode=\"never\" (accumulate into bus_news without empty wakes).",
+			Description: "Subscribe to wakeup events, inspect available sources, or set fallback cron/timers in priority order: (1) Webhook topics (topic_id=\"webhook:<source>\"), (2) RSS/Atom feeds (action=\"add_rss\" or topic_id=\"rss:<id>\"), (3) shared topics (e.g. group:<id>), or (4) fallback wall-clock schedules (action=\"cron\", alias \"schedule\" / tool bus_schedule, only when no event stream applies). Defaults to wake_mode=\"never\" (set \"match\" or \"always\" to wake).",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "unsubscribe", "add_rss", "post_topic"}, "description": "Subscription or topic operation"},
-					"topic_id":          map[string]any{"type": "string", "description": "Topic ID (e.g. board:group1, webhook:ci)"},
+					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "add_rss", "post_topic", "unsubscribe", "cron"}, "description": "Subscription, topic, or fallback schedule operation"},
+					"topic_id":          map[string]any{"type": "string", "description": "Topic ID (e.g. webhook:<source>, rss:<id>, board:group1)"},
 					"feed_url":          map[string]any{"type": "string", "description": "RSS 2.0 or Atom 1.0 URL (for add_rss)"},
 					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS polling interval in seconds (>= 60, default 900)"},
 					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior on new items (default never)"},
 					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important filter when wake_mode=match"},
-					"title":             map[string]any{"type": "string", "description": "Item or source title"},
+					"title":             map[string]any{"type": "string", "description": "Item, source, or reminder title"},
 					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
 					"dedup_key":         map[string]any{"type": "string", "description": "Optional deduplication key (for post_topic)"},
-				},
-				"required": []string{"action"},
-			},
-		},
-		{
-			Name:        "bus_schedule",
-			Description: "Create, list, or cancel scheduled reminders bound to this mailbox's lifecycle. One-shot timers self-complete atomically on fire; active schedules auto-cancel when this mailbox closes.",
-			Annotations: coord(),
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Schedule operation"},
-					"schedule_id":  map[string]any{"type": "string", "description": "Schedule ID (for cancel)"},
-					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Delivery target kind (default direct)"},
-					"target_id":    map[string]any{"type": "string", "description": "Target mailbox_id or topic_id (defaults to current mailbox for direct)"},
-					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (for create)"},
-					"delay_sec":    map[string]any{"type": "integer", "description": "Relative delay in seconds (for once)"},
-					"run_at":       map[string]any{"type": "string", "description": "Absolute RFC3339 timestamp (for once)"},
-					"interval_sec": map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval)"},
-					"cron_expr":    map[string]any{"type": "string", "description": "5-field cron expression: min hour dom month dow (for cron)"},
-					"timezone":     map[string]any{"type": "string", "description": "IANA timezone name (default UTC)"},
-					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
-					"title":        map[string]any{"type": "string", "description": "Optional reminder title"},
-					"body":         map[string]any{"type": "string", "description": "Reminder message body"},
+					"schedule_id":       map[string]any{"type": "string", "description": "Schedule ID (for unsubscribe/cancel_cron)"},
+					"target_kind":       map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Schedule target kind (default direct)"},
+					"target_id":         map[string]any{"type": "string", "description": "Target mailbox_id or topic_id (defaults to current mailbox for direct)"},
+					"rule_kind":         map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (auto-inferred if omitted)"},
+					"delay_sec":         map[string]any{"type": "integer", "description": "Relative delay in seconds (for once schedule)"},
+					"run_at":            map[string]any{"type": "string", "description": "Absolute RFC3339 timestamp (for once schedule)"},
+					"interval_sec":      map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval schedule)"},
+					"cron_expr":         map[string]any{"type": "string", "description": "5-field cron expression: min hour dom month dow"},
+					"timezone":          map[string]any{"type": "string", "description": "IANA timezone name (default UTC)"},
+					"priority":          map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Message priority (default normal)"},
+					"body":              map[string]any{"type": "string", "description": "Schedule reminder message body (for action=cron)"},
+					"max_runs":          map[string]any{"type": "integer", "description": "Max runs for recurring schedules"},
 				},
 				"required": []string{"action"},
 			},
@@ -455,10 +444,38 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 }
 
 func (s *Server) execSubscribe(ctx context.Context, args map[string]any) (any, error) {
-	action := strArg(args, "action")
+	action := strings.ToLower(strArg(args, "action"))
 	switch action {
 	case "list":
-		return s.client.ListSubscriptions(ctx, s.mailboxID, false)
+		subs, err := s.client.ListSubscriptions(ctx, s.mailboxID, false)
+		if err != nil {
+			return nil, err
+		}
+		subList := subs.Subscriptions
+		if subList == nil {
+			subList = []model.Subscription{}
+		}
+		rssSources := []model.RSSSource{}
+		if rssResp, rErr := s.client.ListRSSSources(ctx, false); rErr == nil && rssResp.Sources != nil {
+			rssSources = rssResp.Sources
+		}
+		schedules := []model.Schedule{}
+		if schedResp, sErr := s.client.ListSchedules(ctx, s.mailboxID, "", model.ScheduleStateActive); sErr == nil && schedResp.Schedules != nil {
+			schedules = schedResp.Schedules
+		}
+		return struct {
+			Sources struct {
+				RSS []model.RSSSource `json:"rss"`
+			} `json:"sources"`
+			Subscriptions []model.Subscription `json:"subscriptions"`
+			Schedules     []model.Schedule     `json:"schedules"`
+		}{
+			Sources: struct {
+				RSS []model.RSSSource `json:"rss"`
+			}{RSS: rssSources},
+			Subscriptions: subList,
+			Schedules:     schedules,
+		}, nil
 
 	case "subscribe":
 		topicID := strArg(args, "topic_id")
@@ -477,6 +494,12 @@ func (s *Server) execSubscribe(ctx context.Context, args map[string]any) (any, e
 
 	case "unsubscribe":
 		topicID := strArg(args, "topic_id")
+		if schedID := strArg(args, "schedule_id"); schedID != "" && topicID == "" {
+			return s.execSchedule(ctx, map[string]any{
+				"action":      "cancel",
+				"schedule_id": schedID,
+			})
+		}
 		if topicID == "" {
 			return nil, errors.New("topic_id is required for action=unsubscribe")
 		}
@@ -487,6 +510,30 @@ func (s *Server) execSubscribe(ctx context.Context, args map[string]any) (any, e
 			return nil, err
 		}
 		return map[string]any{"ok": true, "topic_id": topicID}, nil
+
+	case "cron", "schedule", "timer":
+		schedArgs := make(map[string]any, len(args)+2)
+		for k, v := range args {
+			schedArgs[k] = v
+		}
+		schedArgs["action"] = "create"
+		if strArg(schedArgs, "rule_kind") == "" {
+			switch {
+			case strArg(schedArgs, "cron_expr") != "":
+				schedArgs["rule_kind"] = model.RuleKindCron
+			case func() bool { n, ok := intArg(schedArgs, "interval_sec"); return ok && n > 0 }():
+				schedArgs["rule_kind"] = model.RuleKindInterval
+			default:
+				schedArgs["rule_kind"] = model.RuleKindOnce
+			}
+		}
+		return s.execSchedule(ctx, schedArgs)
+
+	case "cancel_cron", "cancel_schedule", "cancel":
+		return s.execSchedule(ctx, map[string]any{
+			"action":      "cancel",
+			"schedule_id": strArg(args, "schedule_id"),
+		})
 
 	case "add_rss":
 		feedURL := strArg(args, "feed_url")
@@ -553,6 +600,7 @@ func (s *Server) execSchedule(ctx context.Context, args map[string]any) (any, er
 			targetID = s.mailboxID
 		}
 		req := model.CreateScheduleRequest{
+			IdempotencyKey: strArg(args, "idempotency_key"),
 			OwnerMailboxID: s.mailboxID,
 			TargetKind:     targetKind,
 			TargetID:       targetID,
@@ -569,6 +617,9 @@ func (s *Server) execSchedule(ctx context.Context, args map[string]any) (any, er
 		}
 		if v, ok := intArg(args, "interval_sec"); ok {
 			req.IntervalSec = &v
+		}
+		if v, ok := intArg(args, "max_runs"); ok && v > 0 {
+			req.MaxRuns = v
 		}
 		return s.client.CreateSchedule(ctx, req)
 

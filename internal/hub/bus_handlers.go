@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -1023,21 +1024,459 @@ func (s *Server) handleRunnerDelegateBusNews(w http.ResponseWriter, r *http.Requ
 	s.writeDelegateJSONWithBusPiggyback(r.Context(), w, http.StatusOK, req.CallerTaskID, req.CallerAttemptID, resp)
 }
 
-type runnerDelegateBusSubscribeRequest struct {
-	CallerTaskID    string `json:"callerTaskId"`
-	CallerAttemptID string `json:"callerAttemptId"`
-	Action          string `json:"action"`
-	TopicID         string `json:"topic_id,omitempty"`
-	TopicKind       string `json:"topic_kind,omitempty"`
-	FeedURL         string `json:"feed_url,omitempty"`
-	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
-	WakeMode        string `json:"wake_mode,omitempty"`
-	WakeFilter      string `json:"wake_filter,omitempty"`
+var defaultAutoGitHubEvents = []string{
+	store.GitHubEventWorkflowRuns,
+	store.GitHubEventPulls,
+	store.GitHubEventReleases,
+}
+
+type busSubscribeWebhookSourceSummary struct {
+	SourceID      string `json:"source_id"`
+	TopicID       string `json:"topic_id,omitempty"`
+	Mode          string `json:"mode"`
+	TargetMailbox string `json:"target_mailbox,omitempty"`
+	Enabled       bool   `json:"enabled"`
+}
+
+type busSubscribeRSSSourceSummary struct {
+	SourceID        string `json:"source_id"`
+	TopicID         string `json:"topic_id"`
+	FeedURL         string `json:"feed_url"`
 	Title           string `json:"title,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	URL             string `json:"url,omitempty"`
-	Severity        string `json:"severity,omitempty"`
-	DedupKey        string `json:"dedup_key,omitempty"`
+	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
+	Enabled         bool   `json:"enabled"`
+}
+
+type busSubscribeGitHubSourceSummary struct {
+	SourceID        string   `json:"source_id"`
+	Repo            string   `json:"repo"`
+	TopicID         string   `json:"topic_id,omitempty"`
+	Events          []string `json:"events"`
+	BranchFilter    string   `json:"branch_filter,omitempty"`
+	WorkflowFilter  string   `json:"workflow_filter,omitempty"`
+	Mode            string   `json:"mode"`
+	PollIntervalSec int      `json:"poll_interval_sec,omitempty"`
+	Enabled         bool     `json:"enabled"`
+}
+
+type busSubscribeAvailableSources struct {
+	Webhooks []busSubscribeWebhookSourceSummary `json:"webhooks"`
+	RSS      []busSubscribeRSSSourceSummary     `json:"rss"`
+	GitHub   []busSubscribeGitHubSourceSummary  `json:"github"`
+}
+
+type busSubscribeListResponse struct {
+	Sources       busSubscribeAvailableSources `json:"sources"`
+	Subscriptions []busSubscription            `json:"subscriptions"`
+	Schedules     []json.RawMessage            `json:"schedules"`
+}
+
+func normalizeWorkspaceGitHubRepo(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{"https://", "http://", "ssh://"} {
+		if strings.HasPrefix(lower, prefix) {
+			s = s[len(prefix):]
+			lower = lower[len(prefix):]
+			break
+		}
+	}
+	if strings.HasPrefix(lower, "git@") {
+		s = s[len("git@"):]
+		lower = lower[len("git@"):]
+	}
+	switch {
+	case strings.HasPrefix(lower, "github.com/"):
+		s = s[len("github.com/"):]
+	case strings.HasPrefix(lower, "github.com:22/"):
+		s = s[len("github.com:22/"):]
+	case strings.HasPrefix(lower, "github.com:"):
+		s = s[len("github.com:"):]
+	default:
+		return "", false
+	}
+	for {
+		trimmed := strings.TrimRight(s, "/")
+		if strings.HasSuffix(strings.ToLower(trimmed), ".git") {
+			trimmed = trimmed[:len(trimmed)-4]
+		}
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	valid, err := store.ValidateGitHubRepo(s)
+	if err != nil {
+		return "", false
+	}
+	return valid, true
+}
+
+func (s *Server) isRegisteredWorkspaceGitHubRepo(ctx context.Context, repo string) (bool, error) {
+	boot, err := s.store.Bootstrap(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	for _, proj := range boot.Projects {
+		if proj.Archived || protocol.IsVirtualProjectID(proj.ProjectID) {
+			continue
+		}
+		if cand, ok := normalizeWorkspaceGitHubRepo(proj.RepoIdentity); ok && strings.EqualFold(cand, repo) {
+			return true, nil
+		}
+		for _, part := range proj.Parts {
+			if cand, ok := normalizeWorkspaceGitHubRepo(part.RepoIdentity); ok && strings.EqualFold(cand, repo) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func allocateInboxGitHubSourceID(sources []store.GitHubSourceRecord, repo string) string {
+	base := strings.ReplaceAll(strings.ToLower(repo), "/", "-")
+	used := make(map[string]bool, len(sources))
+	for _, src := range sources {
+		used[strings.ToLower(strings.TrimSpace(src.SourceID))] = true
+	}
+	if !used[base] {
+		return base
+	}
+	cand := base + "-inbox"
+	if !used[cand] {
+		return cand
+	}
+	for i := 2; i < 100; i++ {
+		c := fmt.Sprintf("%s-inbox-%d", base, i)
+		if !used[c] {
+			return c
+		}
+	}
+	return base
+}
+
+func findMatchingInboxGitHubSource(sources []store.GitHubSourceRecord, repo, requestedTopic string) *store.GitHubSourceRecord {
+	var disabledFallback *store.GitHubSourceRecord
+	for i := range sources {
+		src := &sources[i]
+		if src.Mode != "inbox" || !strings.EqualFold(strings.TrimSpace(src.Repo), repo) {
+			continue
+		}
+		srcTopic := strings.TrimSpace(src.TopicID)
+		defaultTopic := "github:" + strings.TrimSpace(src.Repo)
+		topicMatches := srcTopic == "" || strings.EqualFold(srcTopic, defaultTopic)
+		if !topicMatches && requestedTopic != "" && strings.EqualFold(srcTopic, requestedTopic) {
+			topicMatches = true
+		}
+		if !topicMatches {
+			continue
+		}
+		if src.Enabled {
+			return src
+		}
+		if disabledFallback == nil {
+			disabledFallback = src
+		}
+	}
+	return disabledFallback
+}
+
+func validateRequestedGitHubEvents(raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		v := strings.ToLower(strings.TrimSpace(item))
+		if v == "" {
+			continue
+		}
+		if v != store.GitHubEventWorkflowRuns && v != store.GitHubEventPulls && v != store.GitHubEventReleases {
+			return nil, fmt.Errorf("%w: unsupported github event %q", store.ErrInvalidInput, item)
+		}
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
+func unionGitHubEvents(existing, add []string) []string {
+	out := make([]string, 0, len(existing)+len(add))
+	for _, list := range [][]string{existing, add} {
+		for _, item := range list {
+			v := strings.ToLower(strings.TrimSpace(item))
+			if v == "" || slices.Contains(out, v) {
+				continue
+			}
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (s *Server) buildBusSubscribeList(ctx context.Context, mailboxID string, includeInactive bool) (busSubscribeListResponse, error) {
+	q := url.Values{}
+	if mailboxID != "" {
+		q.Set("mailbox_id", mailboxID)
+	}
+	if includeInactive {
+		q.Set("include_inactive", "1")
+	}
+	var subsResp busSubscriptionsResponse
+	if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/subscriptions/list?"+q.Encode(), nil, &subsResp); err != nil {
+		return busSubscribeListResponse{}, err
+	}
+	subs := subsResp.Subscriptions
+	if subs == nil {
+		subs = []busSubscription{}
+	}
+
+	webhooks := []busSubscribeWebhookSourceSummary{}
+	if whList, err := s.store.ListWebhookSources(ctx); err == nil {
+		for _, wh := range whList {
+			webhooks = append(webhooks, busSubscribeWebhookSourceSummary{
+				SourceID:      wh.SourceID,
+				TopicID:       wh.TopicID,
+				Mode:          wh.Mode,
+				TargetMailbox: wh.TargetMailbox,
+				Enabled:       wh.Enabled,
+			})
+		}
+	}
+
+	rssSources := []busSubscribeRSSSourceSummary{}
+	var rssResp struct {
+		Sources []busSubscribeRSSSourceSummary `json:"sources"`
+	}
+	if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/rss/list", nil, &rssResp); err == nil && rssResp.Sources != nil {
+		rssSources = rssResp.Sources
+	}
+
+	ghSources := []busSubscribeGitHubSourceSummary{}
+	if ghList, err := s.store.ListGitHubSources(ctx); err == nil {
+		for _, gh := range ghList {
+			evs := gh.Events
+			if evs == nil {
+				evs = []string{}
+			}
+			ghSources = append(ghSources, busSubscribeGitHubSourceSummary{
+				SourceID:        gh.SourceID,
+				Repo:            gh.Repo,
+				TopicID:         gh.TopicID,
+				Events:          evs,
+				BranchFilter:    gh.BranchFilter,
+				WorkflowFilter:  gh.WorkflowFilter,
+				Mode:            gh.Mode,
+				PollIntervalSec: gh.PollIntervalSec,
+				Enabled:         gh.Enabled,
+			})
+		}
+	}
+
+	schedules := []json.RawMessage{}
+	sq := url.Values{}
+	sq.Set("state", "active")
+	if mailboxID != "" {
+		sq.Set("owner_mailbox_id", mailboxID)
+	}
+	var schedResp struct {
+		Schedules []json.RawMessage `json:"schedules"`
+	}
+	if err := s.bus.doJSON(ctx, nil, http.MethodGet, "/v1/schedules/list?"+sq.Encode(), nil, &schedResp); err == nil && schedResp.Schedules != nil {
+		schedules = schedResp.Schedules
+	}
+
+	return busSubscribeListResponse{
+		Sources: busSubscribeAvailableSources{
+			Webhooks: webhooks,
+			RSS:      rssSources,
+			GitHub:   ghSources,
+		},
+		Subscriptions: subs,
+		Schedules:     schedules,
+	}, nil
+}
+
+func (s *Server) ensureInboxGitHubSourceForAdd(ctx context.Context, rawRepo, requestedTopic string, reqEvents []string) (store.GitHubSourceRecord, int, string, error) {
+	if rawRepo == "" && len(requestedTopic) > len("github:") && strings.EqualFold(requestedTopic[:len("github:")], "github:") {
+		rawRepo = strings.TrimSpace(requestedTopic[len("github:"):])
+	}
+	repo, err := store.ValidateGitHubRepo(rawRepo)
+	if err != nil {
+		return store.GitHubSourceRecord{}, http.StatusBadRequest, "ERR_INVALID_INPUT", err
+	}
+	validEvents, err := validateRequestedGitHubEvents(reqEvents)
+	if err != nil {
+		return store.GitHubSourceRecord{}, http.StatusBadRequest, "ERR_INVALID_INPUT", err
+	}
+	targetEvents := validEvents
+	if len(targetEvents) == 0 {
+		targetEvents = defaultAutoGitHubEvents
+	}
+
+	sources, err := s.store.ListGitHubSources(ctx)
+	if err != nil {
+		return store.GitHubSourceRecord{}, http.StatusInternalServerError, "ERR_GITHUB_LIST", err
+	}
+	existing := findMatchingInboxGitHubSource(sources, repo, requestedTopic)
+	if existing == nil {
+		registered, rErr := s.isRegisteredWorkspaceGitHubRepo(ctx, repo)
+		if rErr != nil {
+			return store.GitHubSourceRecord{}, http.StatusInternalServerError, "ERR_PROJECT_LOOKUP", rErr
+		}
+		if !registered {
+			return store.GitHubSourceRecord{}, http.StatusForbidden, "ERR_GITHUB_REPO_UNREGISTERED", fmt.Errorf(
+				"GitHub repo %q is not a registered Orbit workspace project and has no existing inbox github_sources entry", repo,
+			)
+		}
+	}
+
+	enabledTrue := true
+	var params store.UpsertGitHubSourceParams
+	if existing != nil {
+		merged := unionGitHubEvents(existing.Events, targetEvents)
+		if existing.Enabled && len(merged) == len(existing.Events) {
+			src := *existing
+			if strings.TrimSpace(src.TopicID) == "" {
+				src.TopicID = "github:" + src.Repo
+			}
+			return src, http.StatusOK, "", nil
+		}
+		params = store.UpsertGitHubSourceParams{
+			SourceID:        existing.SourceID,
+			Repo:            existing.Repo,
+			Events:          merged,
+			BranchFilter:    existing.BranchFilter,
+			WorkflowFilter:  existing.WorkflowFilter,
+			Mode:            "inbox",
+			TopicID:         existing.TopicID,
+			FactTemplate:    existing.FactTemplate,
+			PollIntervalSec: existing.PollIntervalSec,
+			Enabled:         &enabledTrue,
+		}
+	} else {
+		params = store.UpsertGitHubSourceParams{
+			SourceID: allocateInboxGitHubSourceID(sources, repo),
+			Repo:     repo,
+			Events:   targetEvents,
+			Mode:     "inbox",
+			Enabled:  &enabledTrue,
+		}
+	}
+
+	src, ev, err := s.store.UpsertGitHubSourceWithEvent(ctx, params)
+	if errors.Is(err, store.ErrInvalidInput) {
+		return store.GitHubSourceRecord{}, http.StatusBadRequest, "ERR_INVALID_INPUT", err
+	}
+	if err != nil {
+		return store.GitHubSourceRecord{}, http.StatusInternalServerError, "ERR_GITHUB_UPSERT", err
+	}
+	if ev != nil {
+		s.broker.Broadcast(*ev)
+	}
+	s.pollDueGitHubSourcesAsync(s.lifeCtx)
+	return src, http.StatusOK, "", nil
+}
+
+func (s *Server) resolveGitHubTopicForSubscribe(ctx context.Context, topicID, wakeMode string) (canonicalTopic string, isGitHubTopic bool, sourceActive bool, activeSrc *store.GitHubSourceRecord, warning string) {
+	canonicalTopic = strings.TrimSpace(topicID)
+	if len(canonicalTopic) <= len("github:") || !strings.EqualFold(canonicalTopic[:len("github:")], "github:") {
+		return canonicalTopic, false, false, nil, ""
+	}
+	repo, err := store.ValidateGitHubRepo(canonicalTopic[len("github:"):])
+	if err != nil {
+		return canonicalTopic, false, false, nil, ""
+	}
+	isGitHubTopic = true
+
+	sources, lErr := s.store.ListGitHubSources(ctx)
+	if lErr == nil {
+		existing := findMatchingInboxGitHubSource(sources, repo, canonicalTopic)
+		if existing != nil && existing.Enabled {
+			src := *existing
+			if strings.TrimSpace(src.TopicID) == "" {
+				src.TopicID = "github:" + src.Repo
+			}
+			return src.TopicID, true, true, &src, ""
+		}
+
+		wm := strings.ToLower(strings.TrimSpace(wakeMode))
+		wantsWake := wm != "" && wm != "never"
+		if wantsWake {
+			canEnsure := existing != nil
+			if !canEnsure {
+				if registered, rErr := s.isRegisteredWorkspaceGitHubRepo(ctx, repo); rErr == nil && registered {
+					canEnsure = true
+				}
+			}
+			if canEnsure {
+				enabledTrue := true
+				var params store.UpsertGitHubSourceParams
+				if existing != nil {
+					params = store.UpsertGitHubSourceParams{
+						SourceID:        existing.SourceID,
+						Repo:            existing.Repo,
+						Events:          unionGitHubEvents(existing.Events, defaultAutoGitHubEvents),
+						BranchFilter:    existing.BranchFilter,
+						WorkflowFilter:  existing.WorkflowFilter,
+						Mode:            "inbox",
+						TopicID:         existing.TopicID,
+						FactTemplate:    existing.FactTemplate,
+						PollIntervalSec: existing.PollIntervalSec,
+						Enabled:         &enabledTrue,
+					}
+				} else {
+					params = store.UpsertGitHubSourceParams{
+						SourceID: allocateInboxGitHubSourceID(sources, repo),
+						Repo:     repo,
+						Events:   defaultAutoGitHubEvents,
+						Mode:     "inbox",
+						Enabled:  &enabledTrue,
+					}
+				}
+				if src, ev, uErr := s.store.UpsertGitHubSourceWithEvent(ctx, params); uErr == nil {
+					if ev != nil {
+						s.broker.Broadcast(*ev)
+					}
+					s.pollDueGitHubSourcesAsync(s.lifeCtx)
+					return src.TopicID, true, true, &src, ""
+				}
+			}
+		}
+
+		// Check if any enabled inbox github_sources poller already matches this exact topic_id.
+		for i := range sources {
+			if sources[i].Mode == "inbox" && sources[i].Enabled && strings.EqualFold(strings.TrimSpace(sources[i].TopicID), canonicalTopic) {
+				src := sources[i]
+				return src.TopicID, true, true, &src, ""
+			}
+		}
+	}
+
+	return canonicalTopic, true, false, nil, fmt.Sprintf(
+		"No enabled GitHub ETag source is currently polling %s; events will not arrive until an inbox github_sources poller is enabled for %s (or subscribe with wake_mode=\"match\"|\"always\" on a workspace-registered repo).",
+		canonicalTopic, repo,
+	)
+}
+
+type runnerDelegateBusSubscribeRequest struct {
+	CallerTaskID    string   `json:"callerTaskId"`
+	CallerAttemptID string   `json:"callerAttemptId"`
+	Action          string   `json:"action"`
+	TopicID         string   `json:"topic_id,omitempty"`
+	TopicKind       string   `json:"topic_kind,omitempty"`
+	FeedURL         string   `json:"feed_url,omitempty"`
+	Repo            string   `json:"repo,omitempty"`
+	Events          []string `json:"events,omitempty"`
+	PollIntervalSec int      `json:"poll_interval_sec,omitempty"`
+	WakeMode        string   `json:"wake_mode,omitempty"`
+	WakeFilter      string   `json:"wake_filter,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	Severity        string   `json:"severity,omitempty"`
+	DedupKey        string   `json:"dedup_key,omitempty"`
 }
 
 func (s *Server) handleRunnerDelegateBusSubscribe(w http.ResponseWriter, r *http.Request) {
@@ -1065,15 +1504,13 @@ func (s *Server) handleRunnerDelegateBusSubscribe(w http.ResponseWriter, r *http
 		return
 	}
 	mailboxID := taskMailboxID(req.CallerTaskID)
-	action := strings.TrimSpace(req.Action)
+	action := strings.ToLower(strings.TrimSpace(req.Action))
 
 	var out any
 	switch action {
 	case "list":
-		q := url.Values{}
-		q.Set("mailbox_id", mailboxID)
-		var resp map[string]any
-		if err := s.bus.doJSON(r.Context(), nil, http.MethodGet, "/v1/subscriptions/list?"+q.Encode(), nil, &resp); err != nil {
+		resp, err := s.buildBusSubscribeList(r.Context(), mailboxID, false)
+		if err != nil {
 			writeBusUpstreamError(w, err)
 			return
 		}
@@ -1088,11 +1525,12 @@ func (s *Server) handleRunnerDelegateBusSubscribe(w http.ResponseWriter, r *http
 			writeBusUpstreamError(w, err)
 			return
 		}
+		topicID, isGitHubTopic, sourceActive, activeSrc, warning := s.resolveGitHubTopicForSubscribe(r.Context(), req.TopicID, req.WakeMode)
 		active := true
 		var resp map[string]any
 		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
 			MailboxID:  mailboxID,
-			TopicID:    strings.TrimSpace(req.TopicID),
+			TopicID:    topicID,
 			TopicKind:  strings.TrimSpace(req.TopicKind),
 			TopicTitle: strings.TrimSpace(req.Title),
 			WakeMode:   strings.TrimSpace(req.WakeMode),
@@ -1102,7 +1540,61 @@ func (s *Server) handleRunnerDelegateBusSubscribe(w http.ResponseWriter, r *http
 			writeBusUpstreamError(w, err)
 			return
 		}
+		if isGitHubTopic {
+			if resp == nil {
+				resp = map[string]any{}
+			}
+			resp["source_active"] = sourceActive
+			if activeSrc != nil {
+				resp["github_source"] = *activeSrc
+			}
+			if !sourceActive && warning != "" {
+				resp["warning"] = warning
+			}
+		}
 		out = resp
+
+	case "add_github":
+		if err := s.bus.SyncTaskFromStoreErr(r.Context(), callerTask.TaskID); err != nil {
+			writeBusUpstreamError(w, err)
+			return
+		}
+		src, st, code, gErr := s.ensureInboxGitHubSourceForAdd(r.Context(), strings.TrimSpace(req.Repo), strings.TrimSpace(req.TopicID), req.Events)
+		if gErr != nil {
+			writeAPIError(w, st, code, gErr.Error())
+			return
+		}
+		wakeMode := strings.TrimSpace(req.WakeMode)
+		if wakeMode == "" {
+			wakeMode = "always"
+		}
+		topicKind := strings.TrimSpace(req.TopicKind)
+		if topicKind == "" {
+			topicKind = "custom"
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = "GitHub · " + src.Repo
+		}
+		active := true
+		var subResp map[string]any
+		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
+			MailboxID:  mailboxID,
+			TopicID:    src.TopicID,
+			TopicKind:  topicKind,
+			TopicTitle: title,
+			WakeMode:   wakeMode,
+			WakeFilter: strings.TrimSpace(req.WakeFilter),
+			Active:     &active,
+		}, &subResp); err != nil {
+			writeBusUpstreamError(w, err)
+			return
+		}
+		out = map[string]any{
+			"subscription":  subResp["subscription"],
+			"github_source": src,
+			"source_active": true,
+		}
 
 	case "unsubscribe":
 		if strings.TrimSpace(req.TopicID) == "" {
@@ -1655,20 +2147,22 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action          string `json:"action"`
-		MailboxID       string `json:"mailbox_id"`
-		TaskID          string `json:"task_id"`
-		TopicID         string `json:"topic_id"`
-		TopicKind       string `json:"topic_kind"`
-		TopicTitle      string `json:"topic_title"`
-		Title           string `json:"title"`
-		WakeMode        string `json:"wake_mode"`
-		WakeFilter      string `json:"wake_filter"`
-		IncludeInactive bool   `json:"include_inactive"`
-		FeedURL         string `json:"feed_url"`
-		PollIntervalSec int    `json:"poll_interval_sec"`
-		Summary         string `json:"summary"`
-		DedupKey        string `json:"dedup_key"`
+		Action          string   `json:"action"`
+		MailboxID       string   `json:"mailbox_id"`
+		TaskID          string   `json:"task_id"`
+		TopicID         string   `json:"topic_id"`
+		TopicKind       string   `json:"topic_kind"`
+		TopicTitle      string   `json:"topic_title"`
+		Title           string   `json:"title"`
+		WakeMode        string   `json:"wake_mode"`
+		WakeFilter      string   `json:"wake_filter"`
+		IncludeInactive bool     `json:"include_inactive"`
+		FeedURL         string   `json:"feed_url"`
+		Repo            string   `json:"repo"`
+		Events          []string `json:"events"`
+		PollIntervalSec int      `json:"poll_interval_sec"`
+		Summary         string   `json:"summary"`
+		DedupKey        string   `json:"dedup_key"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_JSON", "invalid request body")
@@ -1678,7 +2172,7 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 	if mbRaw == "" && strings.TrimSpace(req.TaskID) != "" {
 		mbRaw = taskMailboxID(req.TaskID)
 	}
-	action := strings.TrimSpace(req.Action)
+	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
 		action = "subscribe"
 	}
@@ -1689,15 +2183,12 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 		if tid, isTask := parseTaskMailboxID(mb); isTask {
 			mb = taskMailboxID(tid)
 		}
-		q := url.Values{}
-		if mb != "" {
-			q.Set("mailbox_id", mb)
+		resp, err := s.buildBusSubscribeList(r.Context(), mb, req.IncludeInactive)
+		if err != nil {
+			writeBusUpstreamError(w, err)
+			return
 		}
-		if req.IncludeInactive {
-			q.Set("include_inactive", "1")
-		}
-		status, data, err := s.bus.doRawJSON(r.Context(), http.MethodGet, "/v1/subscriptions/list?"+q.Encode(), nil)
-		s.proxyBusRawResponse(w, status, data, err)
+		writeJSON(w, http.StatusOK, resp)
 
 	case "unsubscribe", "delete":
 		mb := mbRaw
@@ -1720,10 +2211,44 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 		if title == "" {
 			title = strings.TrimSpace(req.Title)
 		}
+		topicID := strings.TrimSpace(req.TopicID)
+		var isGitHubTopic, sourceActive bool
+		var activeSrc *store.GitHubSourceRecord
+		var warning string
+		if mbResolved != "" {
+			topicID, isGitHubTopic, sourceActive, activeSrc, warning = s.resolveGitHubTopicForSubscribe(r.Context(), req.TopicID, req.WakeMode)
+		}
 		active := true
+		if isGitHubTopic {
+			var resp map[string]any
+			if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
+				MailboxID:  mbResolved,
+				TopicID:    topicID,
+				TopicKind:  strings.TrimSpace(req.TopicKind),
+				TopicTitle: title,
+				WakeMode:   strings.TrimSpace(req.WakeMode),
+				WakeFilter: strings.TrimSpace(req.WakeFilter),
+				Active:     &active,
+			}, &resp); err != nil {
+				writeBusUpstreamError(w, err)
+				return
+			}
+			if resp == nil {
+				resp = map[string]any{}
+			}
+			resp["source_active"] = sourceActive
+			if activeSrc != nil {
+				resp["github_source"] = *activeSrc
+			}
+			if !sourceActive && warning != "" {
+				resp["warning"] = warning
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		status, data, err := s.bus.doRawJSON(r.Context(), http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
 			MailboxID:  mbResolved,
-			TopicID:    strings.TrimSpace(req.TopicID),
+			TopicID:    topicID,
 			TopicKind:  strings.TrimSpace(req.TopicKind),
 			TopicTitle: title,
 			WakeMode:   strings.TrimSpace(req.WakeMode),
@@ -1731,6 +2256,56 @@ func (s *Server) handleBusSubscribe(w http.ResponseWriter, r *http.Request) {
 			Active:     &active,
 		})
 		s.proxyBusRawResponse(w, status, data, err)
+
+	case "add_github":
+		mbResolved, st, code, err := s.ensureRestBusMailboxIfTask(r.Context(), mbRaw)
+		if err != nil {
+			writeAPIError(w, st, code, err.Error())
+			return
+		}
+		if mbResolved == "" {
+			writeAPIError(w, http.StatusBadRequest, "ERR_INVALID_INPUT", "mailbox_id (or task_id) is required for action=add_github")
+			return
+		}
+		src, st, code, gErr := s.ensureInboxGitHubSourceForAdd(r.Context(), strings.TrimSpace(req.Repo), strings.TrimSpace(req.TopicID), req.Events)
+		if gErr != nil {
+			writeAPIError(w, st, code, gErr.Error())
+			return
+		}
+		wakeMode := strings.TrimSpace(req.WakeMode)
+		if wakeMode == "" {
+			wakeMode = "always"
+		}
+		topicKind := strings.TrimSpace(req.TopicKind)
+		if topicKind == "" {
+			topicKind = "custom"
+		}
+		title := strings.TrimSpace(req.TopicTitle)
+		if title == "" {
+			title = strings.TrimSpace(req.Title)
+		}
+		if title == "" {
+			title = "GitHub · " + src.Repo
+		}
+		active := true
+		var subResp map[string]any
+		if err := s.bus.doJSON(r.Context(), nil, http.MethodPost, "/v1/subscriptions/upsert", busUpsertSubscriptionRequest{
+			MailboxID:  mbResolved,
+			TopicID:    src.TopicID,
+			TopicKind:  topicKind,
+			TopicTitle: title,
+			WakeMode:   wakeMode,
+			WakeFilter: strings.TrimSpace(req.WakeFilter),
+			Active:     &active,
+		}, &subResp); err != nil {
+			writeBusUpstreamError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"subscription":  subResp["subscription"],
+			"github_source": src,
+			"source_active": true,
+		})
 
 	case "add_rss":
 		mbResolved, st, code, err := s.ensureRestBusMailboxIfTask(r.Context(), mbRaw)

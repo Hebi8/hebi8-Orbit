@@ -45,6 +45,8 @@ func runBus(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runBusIngest(ctx, args[1:], stdout, stderr)
 	case "rss":
 		return runBusRSS(ctx, args[1:], stdout, stderr)
+	case "github", "gh":
+		return runBusGitHub(ctx, args[1:], stdout, stderr)
 	case "schedule", "sched":
 		return runBusSchedule(ctx, args[1:], stdout, stderr)
 	case "gate", "gates":
@@ -70,9 +72,10 @@ func printBusUsage(w io.Writer) {
   h8o bus say [--end] [--edit-of <eventId>] --to <user|@parent|taskId|@all|@alls|@proj:<id>|@tag:<tag>> [--body "..."] [--detail "..."] [--reply-to <msgId>] [--priority normal|urgent] [--wake] [--claim-check <json-or-ref>] [--idempotency-key <k>] [--json]
   h8o bus read [--mailbox <id>] [--msg-id <msgId>] [--limit 20] [--include-read] [--json]
   h8o bus news [--mailbox <id>] [--topic <id>] [--limit 30] [--peek] [--json]
-  h8o bus subscribe <list|subscribe|unsubscribe|add_rss|post_topic> [flags]
+  h8o bus subscribe <list|subscribe|unsubscribe|add_rss|add_github|post_topic|cron> [flags]
   h8o bus ingest (--topic <id> --title "..." [--summary "..."] | --to <taskId> --body "...") [flags]
   h8o bus rss <upsert|list|poll-now> [flags]
+  h8o bus github <list|upsert|poll-now|delete> [flags]
   h8o bus schedule <create|list|cancel> [flags]
   h8o bus gate <create|list|signal|cancel> [flags]
   h8o bus webhook <upsert|list|delete> [flags]
@@ -407,6 +410,7 @@ func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Write
 		action = strings.TrimSpace(args[0])
 		rest = args[1:]
 	}
+	action = strings.ToLower(action)
 	switch action {
 	case "upsert":
 		action = "subscribe"
@@ -414,8 +418,14 @@ func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Write
 		action = "unsubscribe"
 	case "add-rss":
 		action = "add_rss"
+	case "add-github":
+		action = "add_github"
 	case "post-topic":
 		action = "post_topic"
+	case "cron", "schedule", "timer":
+		return runBusSchedule(ctx, append([]string{"create"}, rest...), stdout, stderr)
+	case "cancel-cron", "cancel_cron", "cancel-schedule", "cancel_schedule", "cancel":
+		return runBusSchedule(ctx, append([]string{"cancel"}, rest...), stdout, stderr)
 	}
 
 	fs := flag.NewFlagSet("bus subscribe", flag.ContinueOnError)
@@ -426,6 +436,10 @@ func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Write
 	topic := fs.String("topic", "", "topic_id")
 	topicKind := fs.String("topic-kind", "", "rss|board|webhook|timer|custom")
 	feedURL := fs.String("feed-url", "", "RSS/Atom feed URL (for add_rss)")
+	repo := fs.String("repo", "", "GitHub owner/repo (for add_github)")
+	var events repeatableStringFlag
+	fs.Var(&events, "events", "GitHub events: workflow_runs,pulls,releases (comma-separated or repeatable, for add_github)")
+	scheduleID := fs.String("schedule-id", "", "schedule_id to cancel (for unsubscribe)")
 	pollSec := fs.Int("poll-interval-sec", 0, "RSS poll interval seconds (>= 60)")
 	wakeMode := fs.String("wake-mode", "", "never|match|always")
 	wakeFilter := fs.String("wake-filter", "", "keyword or severity:urgent|important")
@@ -444,6 +458,29 @@ func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Write
 		mb = strings.TrimSpace(*taskID)
 	}
 
+	if action == "unsubscribe" && strings.TrimSpace(*scheduleID) != "" && strings.TrimSpace(*topic) == "" {
+		cancelArgs := []string{"cancel", "--id", strings.TrimSpace(*scheduleID)}
+		if mb != "" {
+			cancelArgs = append(cancelArgs, "--owner", mb)
+		}
+		if v := strings.TrimSpace(*cf.hubURL); v != "" {
+			cancelArgs = append(cancelArgs, "--hub", v)
+		}
+		if v := strings.TrimSpace(*cf.token); v != "" {
+			cancelArgs = append(cancelArgs, "--token", v)
+		}
+		if v := strings.TrimSpace(*cf.configDir); v != "" {
+			cancelArgs = append(cancelArgs, "--config-dir", v)
+		}
+		if v := strings.TrimSpace(*cf.dataDir); v != "" {
+			cancelArgs = append(cancelArgs, "--data-dir", v)
+		}
+		if *cf.jsonOut {
+			cancelArgs = append(cancelArgs, "--json")
+		}
+		return runBusSchedule(ctx, cancelArgs, stdout, stderr)
+	}
+
 	payload := map[string]any{
 		"action": action,
 	}
@@ -455,6 +492,12 @@ func runBusSubscribe(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	if v := strings.TrimSpace(*feedURL); v != "" {
 		payload["feed_url"] = v
+	}
+	if v := strings.TrimSpace(*repo); v != "" {
+		payload["repo"] = v
+	}
+	if len(events) > 0 {
+		payload["events"] = []string(events)
 	}
 	if *pollSec > 0 {
 		payload["poll_interval_sec"] = *pollSec
@@ -716,6 +759,137 @@ func runBusRSS(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 }
 
+func runBusGitHub(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("bus github list", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodGet, "/api/v1/bus/github", nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "upsert", "add":
+		fs := flag.NewFlagSet("bus github upsert", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source", "", "optional source_id (defaults to owner-repo)")
+		repo := fs.String("repo", "", "GitHub repository in owner/repo format")
+		var events repeatableStringFlag
+		fs.Var(&events, "events", "GitHub events: workflow_runs,pulls,releases (comma-separated or repeatable)")
+		branchFilter := fs.String("branch-filter", "", "optional branch filter for workflow_runs")
+		workflowFilter := fs.String("workflow-filter", "", "optional workflow name/path filter for workflow_runs")
+		mode := fs.String("mode", "inbox", "inbox | immediate")
+		topic := fs.String("topic", "", "topic_id for mode=inbox (default github:<owner>/<repo>)")
+		target := fs.String("target", "", "target_mailbox (required for mode=immediate; supports task:<id> or spawn:<projectId>)")
+		factTmpl := fs.String("fact-template", "", "optional WakeGate fact template")
+		pollSec := fs.Int("poll-interval-sec", 0, "ETag poll interval seconds (>= 15, default 30)")
+		disabled := fs.Bool("disabled", false, "create/update GitHub source in disabled state")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*repo) == "" {
+			return errors.New("--repo is required")
+		}
+		enabled := !*disabled
+		payload := map[string]any{
+			"action":  "upsert",
+			"repo":    strings.TrimSpace(*repo),
+			"mode":    strings.TrimSpace(*mode),
+			"enabled": enabled,
+		}
+		if v := strings.TrimSpace(*sourceID); v != "" {
+			payload["source_id"] = v
+		}
+		if len(events) > 0 {
+			payload["events"] = []string(events)
+		}
+		if v := strings.TrimSpace(*branchFilter); v != "" {
+			payload["branch_filter"] = v
+		}
+		if v := strings.TrimSpace(*workflowFilter); v != "" {
+			payload["workflow_filter"] = v
+		}
+		if v := strings.TrimSpace(*topic); v != "" {
+			payload["topic_id"] = v
+		}
+		if v := strings.TrimSpace(*target); v != "" {
+			payload["target_mailbox"] = v
+		}
+		if v := strings.TrimSpace(*factTmpl); v != "" {
+			payload["fact_template"] = v
+		}
+		if *pollSec > 0 {
+			payload["poll_interval_sec"] = *pollSec
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/github", payload)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "poll-now", "poll_now":
+		fs := flag.NewFlagSet("bus github poll-now", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source", "", "GitHub source_id")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		sid := strings.TrimSpace(*sourceID)
+		if sid == "" && fs.NArg() > 0 {
+			sid = strings.TrimSpace(fs.Arg(0))
+		}
+		if sid == "" {
+			return errors.New("--source <sourceId> is required")
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodPost, "/api/v1/bus/github", map[string]any{
+			"action":    "poll_now",
+			"source_id": sid,
+		})
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	case "delete", "rm":
+		fs := flag.NewFlagSet("bus github delete", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		cf := registerBusCommonFlags(fs)
+		sourceID := fs.String("source", "", "GitHub source_id")
+		if err := parseFlagsPermuted(fs, rest); err != nil {
+			return err
+		}
+		sid := strings.TrimSpace(*sourceID)
+		if sid == "" && fs.NArg() > 0 {
+			sid = strings.TrimSpace(fs.Arg(0))
+		}
+		if sid == "" {
+			return errors.New("--source <sourceId> is required")
+		}
+		raw, err := cf.hubClient().doJSON(ctx, http.MethodDelete, "/api/v1/bus/github/"+url.PathEscape(sid), nil)
+		if err != nil {
+			return err
+		}
+		return writeRawJSON(stdout, raw)
+
+	default:
+		return fmt.Errorf("unknown github subcommand %q (expected list|upsert|poll-now|delete)", sub)
+	}
+}
+
 func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	sub := "list"
 	rest := args
@@ -770,11 +944,12 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		owner := fs.String("owner", "", "owner mailbox_id or taskId (Hub REST mode)")
 		targetKind := fs.String("target-kind", "direct", "direct|topic")
 		targetID := fs.String("target-id", "", "target mailbox_id, taskId, @parent, or topic_id")
-		ruleKind := fs.String("rule-kind", "once", "once|interval|cron")
+		ruleKind := fs.String("rule-kind", "", "once|interval|cron (auto-inferred if omitted)")
 		delaySec := fs.Int("delay-sec", -1, "delay seconds (for once)")
 		runAt := fs.String("run-at", "", "RFC3339 timestamp (for once)")
 		intervalSec := fs.Int("interval-sec", 0, "repeat seconds (for interval)")
 		cronExpr := fs.String("cron", "", "5-field cron expression")
+		cronExprAlt := fs.String("cron-expr", "", "alias for --cron")
 		tz := fs.String("timezone", "UTC", "IANA timezone")
 		priority := fs.String("priority", "", "normal|urgent")
 		title := fs.String("title", "", "reminder title")
@@ -784,10 +959,25 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		if err := parseFlagsPermuted(fs, rest); err != nil {
 			return err
 		}
+		effectiveCron := strings.TrimSpace(*cronExpr)
+		if effectiveCron == "" {
+			effectiveCron = strings.TrimSpace(*cronExprAlt)
+		}
+		rk := strings.TrimSpace(*ruleKind)
+		if rk == "" {
+			switch {
+			case effectiveCron != "":
+				rk = "cron"
+			case *intervalSec > 0:
+				rk = "interval"
+			default:
+				rk = "once"
+			}
+		}
 		payload := map[string]any{
 			"action":      "create",
 			"target_kind": strings.TrimSpace(*targetKind),
-			"rule_kind":   strings.TrimSpace(*ruleKind),
+			"rule_kind":   rk,
 			"timezone":    strings.TrimSpace(*tz),
 		}
 		if v := strings.TrimSpace(*targetID); v != "" {
@@ -802,8 +992,8 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		if *intervalSec > 0 {
 			payload["interval_sec"] = *intervalSec
 		}
-		if v := strings.TrimSpace(*cronExpr); v != "" {
-			payload["cron_expr"] = v
+		if effectiveCron != "" {
+			payload["cron_expr"] = effectiveCron
 		}
 		if v := strings.TrimSpace(*priority); v != "" {
 			payload["priority"] = v
@@ -846,11 +1036,15 @@ func runBusSchedule(ctx context.Context, args []string, stdout, stderr io.Writer
 		fs.SetOutput(stderr)
 		cf := registerBusCommonFlags(fs)
 		id := fs.String("id", "", "schedule_id")
+		scheduleIDFlag := fs.String("schedule-id", "", "alias for --id")
 		owner := fs.String("owner", "", "optional owner_mailbox_id")
 		if err := parseFlagsPermuted(fs, rest); err != nil {
 			return err
 		}
 		schedID := strings.TrimSpace(*id)
+		if schedID == "" {
+			schedID = strings.TrimSpace(*scheduleIDFlag)
+		}
 		if schedID == "" && fs.NArg() > 0 {
 			schedID = strings.TrimSpace(fs.Arg(0))
 		}
@@ -1192,7 +1386,7 @@ func agyPreToolUseRedirectReason(toolName string) string {
 	case "invoke_subagent", "define_subagent", "swarm":
 		return "In an active Orbit session, use Orbit's orbit_spawn_child MCP tool (and orbit_list_children / orbit_read_child / orbit_send_child) instead of hidden host subagent/swarm tools so child sessions stay observable in Orbit."
 	case "schedule":
-		return "In an active Orbit session, use Orbit's bus_schedule MCP tool instead of the host schedule tool so reminders stay observable and lifecycle-managed by Orbit."
+		return `In an active Orbit session, use Orbit's bus_subscribe MCP tool instead of the host schedule tool: prefer event wakeups (webhook:<source>, add_rss, or github:<owner>/<repo> with wake_mode="match"|"always") for external status/CI/PR/releases, and use action="cron" (alias bus_schedule) only for pure wall-clock schedules.`
 	default:
 		return ""
 	}

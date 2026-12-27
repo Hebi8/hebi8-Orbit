@@ -573,10 +573,13 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 	if !strings.Contains(topPrompt, "h8o deliveries diff <deliveryId>") {
 		t.Fatalf("expected top-level prompt to mention `h8o deliveries diff <deliveryId>`, got:\n%s", topPrompt)
 	}
-	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"} {
+	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "webhook:", "add_rss", "github:", "cron"} {
 		if !strings.Contains(topPrompt, want) {
 			t.Fatalf("expected top-level prompt to mention %s, got:\n%s", want, topPrompt)
 		}
+	}
+	if strings.Contains(topPrompt, "`bus_subscribe`, and `bus_schedule`") {
+		t.Fatalf("top-level prompt must not promote bus_schedule as a peer primary tool alongside bus_subscribe:\n%s", topPrompt)
 	}
 
 	childPrompt := buildOrbitSystemPromptAppend("tsk_c", "demo-app", false, "", "tsk_p", "worker")
@@ -606,10 +609,13 @@ func TestResolveOrbitMCPProfileAndDispatchFrame(t *testing.T) {
 	}
 
 	paPrompt := buildOrbitSystemPromptAppend("tsk_pa", protocol.PAProjectID, false, "", "", "")
-	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"} {
+	for _, want := range []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "webhook:", "add_rss", "github:", "cron"} {
 		if !strings.Contains(paPrompt, want) {
 			t.Fatalf("expected PA prompt to mention %s, got:\n%s", want, paPrompt)
 		}
+	}
+	if strings.Contains(paPrompt, "`bus_subscribe`, and `bus_schedule`") {
+		t.Fatalf("PA prompt must not promote bus_schedule as a peer primary tool alongside bus_subscribe:\n%s", paPrompt)
 	}
 
 	ctx := context.Background()

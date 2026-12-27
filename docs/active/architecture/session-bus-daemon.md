@@ -39,7 +39,7 @@ flowchart LR
 
     subgraph ActiveSessions["运行态会话（任意 ACP / CLI Agent）"]
         Hook["h8o-busd hook-check\n无未读 0 输出 (<1ms)\n有未读注入 1 行提醒"]
-        MCP["h8o-busd mcp-serve\n严格 5 工具 stdio MCP"]
+        MCP["h8o-busd mcp-serve\n严格 4 工具 stdio MCP"]
     end
 
     subgraph Hosts["休眠唤醒宿主（正向出站拉取，兼容单向隔离）"]
@@ -59,7 +59,7 @@ flowchart LR
     FeedQ -->|"仅 wake_mode=always/match"| WakeQ
 
     Hook <-->|"Unix Socket / HTTP\n(150ms fail-open)"| DirectQ
-    MCP <-->|"say / read / news\nsubscribe / schedule"| Ingress
+    MCP <-->|"say / read / news\nsubscribe (含 cron 兜底)"| Ingress
 
     OrbitHub <-->|"正向出站 claim / ack / nack"| WakeQ
     OtherHost <-->|"正向出站 claim / ack / nack"| WakeQ
@@ -71,7 +71,7 @@ flowchart LR
 2. **兼容单向网络隔离（Outbound Claim First）**：
    - 在含公网单向隔离节点（如 `deploy-vps` 禁止反连家庭内网机器）或跨 NAT 拓扑下，`busd` **绝不假设能反向直连宿主或远端机器**；
    - 唤醒投递以 **`wake_tickets` 正向出站长轮询认领（`POST /v1/wake/claim` + `ack` / `nack`）** 为唯一权威投递机制；同机共部署时可选用 loopback 本地通知加速唤醒，但底层仍经同一租约状态机确认。
-3. **保护上游 Agent 工具预算**：`h8o-busd mcp-serve` 严格锁定 **5 个工具**（`bus_say`、`bus_read`、`bus_news`、`bus_subscribe`、`bus_schedule`），Schema 紧凑无冗余字段，保护 `agy` 20k eager 工具上下文预算。
+3. **保护上游 Agent 工具预算**：`h8o-busd mcp-serve` 严格锁定 **4 个工具**（`bus_say`、`bus_read`、`bus_news`、`bus_subscribe`，其中 `bus_subscribe` 统一承载事件订阅与 `action="cron"` 定时兜底，`bus_schedule` 仅保留隐藏执行别名），Schema 紧凑无冗余字段，保护 `agy` 20k eager 工具上下文预算。
 4. **Hook 绝对零阻塞（Fail-Open & Zero-Noise）**：
    - 无未读直达消息（或处于提醒冷却窗口 `remind_cooldown_ms` 内）时，`h8o-busd hook-check` 必须以退出码 `0`、**`0` 字节标准输出**立即返回，产生 `0` token 开销；
    - 本机 Unix Socket IPC 往返 `<1ms`（含 CLI 进程冷启动总耗时约数毫秒）；硬超时严格钳制在 `(0, 150ms]` 内，若 Daemon 未启动、Unix Socket 不存在或请求超时，`hook-check` 一律静默退出 `0`（Fail-Open），绝不卡死或中断底层 Agent 的正常工具执行。
@@ -116,7 +116,7 @@ flowchart LR
 
 ---
 
-## 4. Agent 侧接口：5 工具 stdio MCP 与极速 Hook 探针
+## 4. Agent 侧接口：4 工具 stdio MCP 与极速 Hook 探针
 
 ### 4.1 调用者身份强绑定（防跨会话伪造）
 
@@ -128,19 +128,18 @@ flowchart LR
 
 MCP 工具 Schema **不暴露 `from_mailbox_id` 参数**；阶段一由 `h8o-busd mcp-serve` 启动时强制绑定 `ORBIT_BUS_MAILBOX` 写入发送方与定时归属身份（配合 TCP 侧 Daemon Bearer 鉴权），阶段二接入 Orbit Runner 代理后再叠加会话级受限凭证校验。
 
-### 4.2 严格 5 工具 MCP 目录（`h8o-busd mcp-serve`）
+### 4.2 严格 4 工具 MCP 目录（`h8o-busd mcp-serve`）
 
-同时支持标准换行分隔 JSON-RPC 2.0 与 `Content-Length` 帧封装：
+同时支持标准换行分隔 JSON-RPC 2.0 与 `Content-Length` 帧封装（`bus_schedule` 不再列于 `tools/list`，仅在 `tools/call` 中保留为隐藏执行别名）：
 
 | 工具名 | 参数概览 | 行为与语义 |
 |---|---|---|
 | `bus_say` | `to` (`string`, required, target `mailbox_id` or `"user"`), `body` (`string`, required), `edit_of` (`string?`, built-in Orbit MCP / Runner delegate only: `evt_...` of an earlier `to="user"` `bus_say` bubble in the same task to edit in place), `reply_to` (`string?`, referenced `msg_id` / inbound human anchor), `end` (`bool?`, built-in Orbit MCP `to="user"` final bubble marker), `priority` (`"normal"`\|`"urgent"`), `idempotency_key` (`string?`) | Send a direct message to a target session or `"user"` mid-turn without ending the attempt. When `edit_of` is set (`to="user"`), Hub normalizes chained edits to the root `origEventId`, appends an immutable `acp.message_batch` revision on the target attempt, updates reply projection in place, and broadcasts/replays cross-attempt revisions over WS. Keep `reply_to` omitted on linear replies; set it when answering an older message or disambiguating multi-message bursts (human `_pa` turns inject `<inbound_message id="..." />` into `promptOverride`). |
 | `bus_read` | `limit` (`int?`, 默认 `20`, 上限 `100`), `include_read` (`bool?`, 默认 `false`) | 读取当前信箱的未读（或最近）直达消息，原子将本次返回的未读消息标为 `read` 并消解仅关联这些消息的待发唤醒票据。 |
 | `bus_news` | `topic_id` (`string?`, 留空聚合全部已订阅主题), `limit` (`int?`, 默认 `30`, 上限 `100`), `peek` (`bool?`, 默认 `false`) | 按当前信箱的 `cursor_seq` 拉取增量环境流条目（RSS、共享看板、Webhook 事件、周期简报）。`peek=false` 时原子推进各主题游标。 |
-| `bus_subscribe` | `action` (`"list"`\|`"subscribe"`\|`"unsubscribe"`\|`"add_rss"`\|`"post_topic"`), `topic_id` (`string?`), `feed_url` (`string?`), `poll_interval_sec` (`int?`), `wake_mode` (`"never"`\|`"match"`\|`"always"`), `wake_filter` (`string?`), `title` (`string?`), `summary` (`string?`), `dedup_key` (`string?`) | 管理当前信箱的订阅流、动态登记 RSS/Atom 源，或向共享主题（如 `group:<group_id>`）发布一条带去重键的事件。默认 `wake_mode="never"`（只攒 `news` 不唤醒）。 |
-| `bus_schedule` | `action` (`"create"`\|`"list"`\|`"cancel"`), `schedule_id` (`string?`), `target_kind` (`"direct"`\|`"topic"`), `target_id` (`string?`, 默认当前信箱), `rule_kind` (`"once"`\|`"interval"`\|`"cron"`), `delay_sec` (`int?`), `run_at` (`string?`, RFC3339), `interval_sec` (`int?`), `cron_expr` (`string?`), `timezone` (`string?`, IANA 时区，默认 `"UTC"`), `priority` (`"normal"`\|`"urgent"`), `title` (`string?`), `body` (`string?`) | 创建、查看或取消绑定当前信箱生命周期的定时提醒。`once` 到期投递后自动标记 `completed`；当前会话归档或取消时名下活跃定时自动清理。 |
+| `bus_subscribe` | `action` (`"list"`\|`"subscribe"`\|`"add_rss"`\|`"post_topic"`\|`"unsubscribe"`\|`"cron"`；内置 Orbit MCP 另含 `"add_github"`；支持别名 `"schedule"`/`"timer"`/`"cancel_cron"`/`"cancel_schedule"`/`"cancel"`), `topic_id` (`string?`), `feed_url` (`string?`), `repo` (`string?`, Orbit `add_github`), `events` (`string[]?`, Orbit `add_github`), `poll_interval_sec` (`int?`), `wake_mode` (`"never"`\|`"match"`\|`"always"`), `wake_filter` (`string?`), `title` (`string?`), `summary` (`string?`), `dedup_key` (`string?`), `schedule_id` (`string?`), `target_kind` (`"direct"`\|`"topic"`), `target_id` (`string?`), `rule_kind` (`"once"`\|`"interval"`\|`"cron"`, 缺省自动推断), `delay_sec` (`int?`), `run_at` (`string?`, RFC3339), `interval_sec` (`int?`), `cron_expr` (`string?`), `timezone` (`string?`, IANA 时区，默认 `"UTC"`), `priority` (`"normal"`\|`"urgent"`), `body` (`string?`), `max_runs` (`int?`) | 唯一唤醒与订阅入口，按 **`webhook -> rss -> github (Orbit) -> cron (兜底)`** 优先级管理订阅、事件源与绑定当前信箱生命周期的定时提醒。`action="list"` 同步返回可用源（`sources`）、当前订阅（`subscriptions`）与活跃定时（`schedules`）；`action="unsubscribe"` 仅传 `schedule_id` 时取消对应定时；`once` 到期投递后自动标记 `completed`，当前会话归档或取消时名下活跃定时自动清理。 |
 
-**MCP 回包捎带（Unread Piggyback）**：除 `bus_read` 外，其余 4 个工具成功返回时，若当前信箱存在 `unread > 0` 的直达消息，均在 MCP `result.content[0].text` 所编码的 JSON 对象顶层附加 `"unread_direct": N` 与一行 `"unread_hint": "You have N unread direct message(s); call bus_read to inspect."`。
+**MCP 回包捎带（Unread Piggyback）**：除 `bus_read` 外，其余 3 个工具（及隐藏别名 `bus_schedule`）成功返回时，若当前信箱存在 `unread > 0` 的直达消息，均在 MCP `result.content[0].text` 所编码的 JSON 对象顶层附加 `"unread_direct": N` 与一行 `"unread_hint": "You have N unread direct message(s); call bus_read to inspect."`。
 
 ### 4.3 Hook 未读探针契约（`h8o-busd hook-check`）
 
@@ -182,7 +181,7 @@ h8o-busd hook-check --format claude-hook  # Claude/兼容 Hook JSON：无未读�
 
 ### 5.1 ADE Wave 2 administration
 
-The [backplane contract](../ux/ade-roadmap-and-pipeline-spec.md#api) is available through the authenticated Hub API. The browser never connects to the daemon. The Runner delegate and MCP catalogs remain at 10 tools for Orbit (5 `orbit_*` child tools + 5 `bus_*` tools) and 5 for standalone busd.
+The [backplane contract](../ux/ade-roadmap-and-pipeline-spec.md#api) is available through the authenticated Hub API. The browser never connects to the daemon. The MCP `tools/list` catalog exposes 9 tools for Orbit (5 `orbit_*` child tools + 4 `bus_*` tools, unifying cron/timers inside `bus_subscribe`) and 4 for standalone `h8o-busd`, while retaining `bus_schedule` as a hidden `tools/call` execution alias routed through the existing `bus-schedule` Runner delegate.
 
 | Hub request under `/api/v1/bus` | Daemon operations and guarantees |
 |---|---|
@@ -203,7 +202,7 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
 
 ### 5.2 Zero-config GitHub ETag polling sources & `subscribed_wakeup` notifications
 
-- **Built-in GitHub ETag sources (`github_sources`)**: Managed via authenticated Hub endpoints `GET /api/v1/bus/github`, `POST /api/v1/bus/github` (upsert and `action="poll_now"`), and `DELETE /api/v1/bus/github/{sourceId}` (subject to default-deny worker token restrictions like `/api/v1/bus/webhooks`). The Hub polls selected endpoints (`workflow_runs`, `releases`, `pulls`) with `If-None-Match` conditional requests (`304 Not Modified` consumes zero GitHub API quota). Authentication discovers local `GITHUB_TOKEN` -> `GH_TOKEN` -> cached `gh auth token` in memory (never written to SQLite), silently falling back to anonymous public access. First polls establish baseline cursors with zero historical flooding; Actions runs key both cursor and dedup state by `(run_id, run_attempt)` so re-runs notify cleanly; subsequent new events route to `inbox` (`/v1/events/ingest`, `topic_kind="custom"`) or `immediate` (`bus.Say`) and signal matching `wake_gates`. Partial multi-endpoint or delivery failures preserve prior ETags and cursors until all endpoints succeed, and polls whose source row was concurrently edited or deleted discard stale results atomically without overwriting updated cursors. Sources with `>= 3` consecutive failures surface in `BusBackplaneResponse.Counts.GitHubFailing` and the Pipelines `待处理` view.
+- **Built-in GitHub ETag sources (`github_sources`)**: Managed via authenticated Hub endpoints `GET /api/v1/bus/github`, `POST /api/v1/bus/github` (upsert and `action="poll_now"`), `DELETE /api/v1/bus/github/{sourceId}` (subject to default-deny worker token restrictions like `/api/v1/bus/webhooks`), and CLI `h8o bus github` (`gh`). Within `bus_subscribe`, `action="add_github"` (and `action="subscribe"` on `github:<owner>/<repo>` with `wake_mode="match"|"always"`) auto-ensures an enabled `inbox` `github_sources` row strictly for workspace-registered Orbit project repos or pre-existing `inbox` sources (rejecting arbitrary unregistered repos with `403 ERR_GITHUB_REPO_UNREGISTERED` on `add_github`, and attaching `source_active: false` + `warning` on `subscribe` when no poller covers the topic). The Hub polls selected endpoints (`workflow_runs`, `releases`, `pulls`) with `If-None-Match` conditional requests (`304 Not Modified` consumes zero GitHub API quota). Authentication discovers local `GITHUB_TOKEN` -> `GH_TOKEN` -> cached `gh auth token` in memory (never written to SQLite), silently falling back to anonymous public access. First polls establish baseline cursors with zero historical flooding; Actions runs key both cursor and dedup state by `(run_id, run_attempt)` so re-runs notify cleanly; subsequent new events route to `inbox` (`/v1/events/ingest`, `topic_kind="custom"`) or `immediate` (`bus.Say`) and signal matching `wake_gates`. Partial multi-endpoint or delivery failures preserve prior ETags and cursors until all endpoints succeed, and polls whose source row was concurrently edited or deleted discard stale results atomically without overwriting updated cursors. Sources with `>= 3` consecutive failures surface in `BusBackplaneResponse.Counts.GitHubFailing` and the Pipelines `待处理` view.
 - **Per-attempt `subscribed_wakeup` presence & on-demand human notifications**: Each attempt persists `turn_presence_mode` (`human_present` | `subscribed_wakeup` | `unattended` | `hebi8_human` | `hebi8_patrol`) at creation/dispatch so toggling the UI subscription bell never mutates historical turns. Non-PA background wakeups on subscribed tasks (excluding child initial attempts, `review_gate:*` turns, and explicit delegated sibling/parent turns) run in `subscribed_wakeup` mode with a compact `<turn_presence>` directive (`<= 280` chars; budget reserve uses the max across all presence modes to stay strictly within `WorkingViewMaxTotalUnits = 5,000`). Silent `subscribed_wakeup` / `hebi8_patrol` completions (0 `bus_say(to="user")` and 0 mid-turn human inputs) suppress `"completed"` human notifications and skip dirtying Hebi8's unread inbox; `bus_say(to="user")`, `approval.requested`, and terminal failure states always notify immediately.
 
 ---
@@ -221,7 +220,7 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
    - **跨机零端口暴露接入（`Runner Socket <-> Hub <-> busd`）**：
      - `h8o-runner` 本机 Unix Socket 暴露 `/delegate/bus-{say,read,news,subscribe,schedule,hook-check}` 及只读别名 `/bus/hook-check`（请求上限 `4 MiB`，响应读取上限 `32 MiB`）：有 `X-Orbit-Delegate-Token` 时复用活跃 Attempt 强校验并注入权威 `callerTaskId`/`callerAttemptId`；真实 Agent `PostToolUse` Hook 子进程仅继承 `ORBIT_RUNNER_SOCK` 无 `ORBIT_DELEGATE_TOKEN` 时，`h8o bus hook-check` 自动携带 `cwd`（及可选 `ORBIT_TASK_ID`），由 Runner 在内存中按工作目录最长前缀严格匹配唯一活跃 Attempt（无匹配或歧义静默返空）；
      - `plan` 等只读模式下放行 `bus-read`、`bus-news`、`bus-hook-check` 以及 `bus-subscribe`/`bus-schedule` 的 `action="list"`，拒绝其余写操作（`403`）；
-     - `h8o mcp-serve`（[internal/mcpserver](../../../internal/mcpserver/server.go)）收敛至 **10 个工具**（5 个 `orbit_*` 子会话工具 + 5 个 `bus_*` 会话总线工具），并在 Runner 的 `orbitBuiltinMCPTools` 中自动免弹窗放行（`bus_read` / `bus_news` 标为只读）；
+     - `h8o mcp-serve`（[internal/mcpserver](../../../internal/mcpserver/server.go)）收敛至 **9 个工具**（5 个 `orbit_*` 子会话工具 + 4 个 `bus_*` 会话总线工具，将定时/Cron 合入 `bus_subscribe` 并保留 `bus_schedule` 为隐藏执行别名），并在 Runner 的 `orbitBuiltinMCPTools` 中自动免弹窗放行（`bus_read` / `bus_news` 标为只读）；
      - 除 `bus_read` 外，会话经 `/api/runner/delegate/*` 调用任何 `orbit_*` 或 `bus_*` 工具成功返回时，若调用方信箱经 Orbit Store 核对后存在有效未读直达消息，Hub 自动在顶层 JSON 附带 `"unread_direct"` 与 `"unread_hint"`；Hook 预览与提醒跨页扫描（`after_seq`）并立即精确标读清理已撤回/已派发的陈旧 `pending_input:*` 镜像（防超过 100 条撤回镜像遮蔽后续真实消息），同时实时取用编辑后的最新正文；
      - Hub 认证路由暴露 `/api/v1/bus/{status,say,read,news,subscribe,ingest,rss,schedule}`，终端 CLI 新增 `h8o bus` 子命令组（会话内自动走本机 Runner Socket，会话外自动走 Hub REST；`h8o bus hook-check` 硬钳制 `<= 150ms` Fail-Open，`exit 0` + `0` 字节 stdout）。
    - **会话生命周期同步、中途发言与排队去重闭环**：
@@ -255,7 +254,7 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
 
 ### 6.4 Wave 1–3 生产能力全景（已全量落地）
 
-在阶段二基础桥接之上，Orbit 已完成 Wave 1–3 全链路生产化收口（纯 Go `CGO_ENABLED=0`，SQLite 单写者 WAL + `BEGIN IMMEDIATE`，保持 `h8o mcp-serve` 严格 **10 个内置工具** 与 v4 前端布局零退化）：
+在阶段二基础桥接之上，Orbit 已完成 Wave 1–3 全链路生产化收口（纯 Go `CGO_ENABLED=0`，SQLite 单写者 WAL + `BEGIN IMMEDIATE`，保持 `h8o mcp-serve` 严格 **9 个内置工具** [含 `bus_schedule` 隐藏别名] 与 v4 前端布局零退化）：
 
 #### Wave 1：防环、信封、跨适配器增量上下文与断网补传
 - **不可伪造信封与 Hop-TTL 熔断**：所有经 Hub 代理进入 `busd` 的消息均由 Hub 权威注入 `meta.orbit_envelope`（`tier`、`role`、`project_id`、`trace_id`、`auto_hop_count`），Agent 无法伪造；`WakeClaimLoop` 在 `auto_hop_count >= 5` 时熔断拦截并将消息标记 `no_wake=true`（保留 `unread` 供人工核查，写入 `bus.alert` 事件），人类直发操作重置跳数为 `0`；单票反复 `nack` 超限后进入死信（`state='failed'`）解除队头阻塞。

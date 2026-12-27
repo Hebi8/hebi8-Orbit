@@ -269,16 +269,18 @@ func (s *Server) handleBusDeleteGitHubSource(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) pollDueGitHubSourcesAsync(ctx context.Context) {
-	if s.fenced.Load() || s.bus == nil || !s.bus.Enabled() {
+	if ctx == nil || s.fenced.Load() || s.bus == nil || !s.bus.Enabled() {
 		return
 	}
 	if !s.githubPollRunning.CompareAndSwap(false, true) {
 		return
 	}
-	s.startBG(func() {
+	if !s.startBG(func() {
 		defer s.githubPollRunning.Store(false)
 		s.pollDueGitHubSources(ctx)
-	})
+	}) {
+		s.githubPollRunning.Store(false)
+	}
 }
 
 func (s *Server) pollDueGitHubSources(ctx context.Context) {

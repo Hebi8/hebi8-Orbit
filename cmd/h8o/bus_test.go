@@ -573,13 +573,13 @@ func TestCLI_BusAgyHook(t *testing.T) {
 
 	// 5. PreToolUse denies hidden host subagent/swarm/schedule tools strictly when /delegate/whoami matches.
 	for _, tc := range []struct {
-		tool      string
-		wantGuide string
+		tool       string
+		wantGuides []string
 	}{
-		{"invoke_subagent", "orbit_spawn_child"},
-		{"define_subagent", "orbit_spawn_child"},
-		{"swarm", "orbit_spawn_child"},
-		{"schedule", "bus_schedule"},
+		{"invoke_subagent", []string{"orbit_spawn_child"}},
+		{"define_subagent", []string{"orbit_spawn_child"}},
+		{"swarm", []string{"orbit_spawn_child"}},
+		{"schedule", []string{"bus_subscribe", "webhook:", "add_rss", "github:", `action="cron"`, "bus_schedule"}},
 	} {
 		out.Reset()
 		in := `{"hookEventName":"PreToolUse","cwd":"/home/orbit/wt/demo","toolCall":{"id":"tc_1","name":"` + tc.tool + `"}}`
@@ -590,8 +590,13 @@ func TestCLI_BusAgyHook(t *testing.T) {
 			Decision string `json:"decision"`
 			Reason   string `json:"reason"`
 		}
-		if err := json.Unmarshal(out.Bytes(), &denyOut); err != nil || denyOut.Decision != "deny" || !strings.Contains(denyOut.Reason, tc.wantGuide) {
-			t.Fatalf("PreToolUse %s expected deny redirecting to %s, got %q err=%v", tc.tool, tc.wantGuide, out.String(), err)
+		if err := json.Unmarshal(out.Bytes(), &denyOut); err != nil || denyOut.Decision != "deny" {
+			t.Fatalf("PreToolUse %s expected deny, got %q err=%v", tc.tool, out.String(), err)
+		}
+		for _, wantGuide := range tc.wantGuides {
+			if !strings.Contains(denyOut.Reason, wantGuide) {
+				t.Fatalf("PreToolUse %s expected reason to contain %q, got %q", tc.tool, wantGuide, denyOut.Reason)
+			}
 		}
 		mu.Lock()
 		gotCWD := lastWhoamiCWD
@@ -646,5 +651,139 @@ func TestCLI_BusAgyHook(t *testing.T) {
 		if strings.TrimSpace(out.String()) != "{}" {
 			t.Fatalf("PreToolUse sock=%q must fail open with {}, got %q", badSock, out.String())
 		}
+	}
+}
+
+func TestCLI_BusGitHubAndUnifiedSubscribeCommands(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "h8oghcli*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
+
+	type reqRec struct {
+		Method string
+		Path   string
+		Body   map[string]any
+	}
+	var mu sync.Mutex
+	var sockCalls []reqRec
+	var hubCalls []reqRec
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	})
+	sockMux := http.NewServeMux()
+	for _, act := range []string{"bus-subscribe", "bus-schedule"} {
+		a := act
+		sockMux.HandleFunc("/delegate/"+a, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			sockCalls = append(sockCalls, reqRec{Method: r.Method, Path: "/delegate/" + a, Body: body})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"via": "socket", "action": a})
+		})
+	}
+	sockSrv := &http.Server{Handler: sockMux}
+	go func() { _ = sockSrv.Serve(ln) }()
+	t.Cleanup(func() { _ = sockSrv.Close() })
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		hubCalls = append(hubCalls, reqRec{Method: r.Method, Path: r.URL.Path, Body: body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "path": r.URL.Path})
+	}))
+	defer hubSrv.Close()
+
+	// 1. Inside Runner session: h8o bus sub add-github / cron / unsubscribe --schedule-id / cancel-cron / sched.
+	t.Setenv("ORBIT_RUNNER_SOCK", sockPath)
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "tok-gh-cli")
+
+	var out, errBuf bytes.Buffer
+	for _, args := range [][]string{
+		{"bus", "sub", "add-github", "--repo", "example-org/orbit-app", "--events", "workflow_runs,pulls", "--wake-mode", "always"},
+		{"bus", "sub", "cron", "--cron", "0 9 * * *", "--body", "morning patrol"},
+		{"bus", "sub", "unsubscribe", "--schedule-id", "sch_101"},
+		{"bus", "sub", "cancel-cron", "--schedule-id", "sch_102"},
+		{"bus", "sched", "create", "--delay-sec", "60", "--body", "legacy alias"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if err := run(context.Background(), args, &out, &errBuf); err != nil {
+			t.Fatalf("h8o %v failed: %v stderr=%s", args, err, errBuf.String())
+		}
+	}
+
+	mu.Lock()
+	if len(sockCalls) != 5 {
+		t.Fatalf("expected 5 socket calls, got %d: %+v", len(sockCalls), sockCalls)
+	}
+	evs, _ := sockCalls[0].Body["events"].([]any)
+	if sockCalls[0].Path != "/delegate/bus-subscribe" || sockCalls[0].Body["action"] != "add_github" || sockCalls[0].Body["repo"] != "example-org/orbit-app" || len(evs) != 2 {
+		t.Fatalf("unexpected sub add-github call: %+v", sockCalls[0])
+	}
+	if sockCalls[1].Path != "/delegate/bus-schedule" || sockCalls[1].Body["action"] != "create" || sockCalls[1].Body["rule_kind"] != "cron" || sockCalls[1].Body["cron_expr"] != "0 9 * * *" {
+		t.Fatalf("unexpected sub cron call: %+v", sockCalls[1])
+	}
+	if sockCalls[2].Path != "/delegate/bus-schedule" || sockCalls[2].Body["action"] != "cancel" || sockCalls[2].Body["schedule_id"] != "sch_101" {
+		t.Fatalf("unexpected sub unsubscribe --schedule-id call: %+v", sockCalls[2])
+	}
+	if sockCalls[3].Path != "/delegate/bus-schedule" || sockCalls[3].Body["action"] != "cancel" || sockCalls[3].Body["schedule_id"] != "sch_102" {
+		t.Fatalf("unexpected sub cancel-cron call: %+v", sockCalls[3])
+	}
+	if sockCalls[4].Path != "/delegate/bus-schedule" || sockCalls[4].Body["action"] != "create" || sockCalls[4].Body["rule_kind"] != "once" {
+		t.Fatalf("unexpected sched alias call: %+v", sockCalls[4])
+	}
+	mu.Unlock()
+
+	// 2. h8o bus github (and gh alias): list / upsert / poll-now / delete against Hub REST.
+	t.Setenv("ORBIT_RUNNER_SOCK", "")
+	t.Setenv("ORBIT_DELEGATE_TOKEN", "")
+	for _, args := range [][]string{
+		{"bus", "github", "list", "--hub", hubSrv.URL},
+		{"bus", "gh", "upsert", "--hub", hubSrv.URL, "--source", "orbit-ci", "--repo", "example-org/orbit-app", "--events", "workflow_runs,releases", "--branch-filter", "master", "--workflow-filter", "CI", "--poll-interval-sec", "45", "--disabled"},
+		{"bus", "github", "poll-now", "--hub", hubSrv.URL, "--source", "orbit-ci"},
+		{"bus", "gh", "delete", "--hub", hubSrv.URL, "--source", "orbit-ci"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if err := run(context.Background(), args, &out, &errBuf); err != nil {
+			t.Fatalf("h8o %v failed: %v stderr=%s", args, err, errBuf.String())
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hubCalls) != 4 {
+		t.Fatalf("expected 4 hub calls, got %d: %+v", len(hubCalls), hubCalls)
+	}
+	if hubCalls[0].Method != http.MethodGet || hubCalls[0].Path != "/api/v1/bus/github" {
+		t.Fatalf("unexpected github list call: %+v", hubCalls[0])
+	}
+	ghEvs, _ := hubCalls[1].Body["events"].([]any)
+	if hubCalls[1].Method != http.MethodPost || hubCalls[1].Path != "/api/v1/bus/github" ||
+		hubCalls[1].Body["source_id"] != "orbit-ci" || hubCalls[1].Body["repo"] != "example-org/orbit-app" ||
+		hubCalls[1].Body["branch_filter"] != "master" || hubCalls[1].Body["workflow_filter"] != "CI" ||
+		hubCalls[1].Body["enabled"] != false || len(ghEvs) != 2 {
+		t.Fatalf("unexpected github upsert call: %+v", hubCalls[1])
+	}
+	if hubCalls[2].Method != http.MethodPost || hubCalls[2].Path != "/api/v1/bus/github" ||
+		hubCalls[2].Body["action"] != "poll_now" || hubCalls[2].Body["source_id"] != "orbit-ci" {
+		t.Fatalf("unexpected github poll-now call: %+v", hubCalls[2])
+	}
+	if hubCalls[3].Method != http.MethodDelete || hubCalls[3].Path != "/api/v1/bus/github/orbit-ci" {
+		t.Fatalf("unexpected github delete call: %+v", hubCalls[3])
 	}
 }

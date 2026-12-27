@@ -107,7 +107,7 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		t.Fatalf("bad initialize response: %s", lines[0])
 	}
 
-	// Verify tools/list (id=3) has 10 tools (5 Orbit sub-session + 5 Session Bus tools)
+	// Verify tools/list (id=3) has 9 tools (5 Orbit sub-session + 4 Session Bus tools; bus_schedule is a hidden alias)
 	var listResp struct {
 		ID     int `json:"id"`
 		Result struct {
@@ -117,8 +117,8 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[2]), &listResp); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 10 {
-		t.Fatalf("expected 10 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 9 {
+		t.Fatalf("expected 9 tools, got %d", len(listResp.Result.Tools))
 	}
 	wantNames := []string{
 		"orbit_spawn_child",
@@ -130,7 +130,6 @@ func TestMCPServer_EndToEnd5ToolsAndSocketRoundtrip(t *testing.T) {
 		"bus_read",
 		"bus_news",
 		"bus_subscribe",
-		"bus_schedule",
 	}
 	wantReadOnly := map[string]bool{
 		"orbit_list_children": true,
@@ -352,8 +351,8 @@ func (c *captureBackend) CallDelegate(_ context.Context, action string, payload 
 }
 
 func TestMCPServer_QueueControlsAndBusSayExtensions(t *testing.T) {
-	if got := len(ToolDefinitions()); got != 10 {
-		t.Fatalf("MCP tool budget invariant violated: got %d tools, want strictly 10", got)
+	if got := len(ToolDefinitions()); got != 9 {
+		t.Fatalf("MCP tool budget invariant violated: got %d tools, want strictly 9", got)
 	}
 	cb := &captureBackend{}
 	srv := New(cb, &bytes.Buffer{})
@@ -452,7 +451,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			wantNames: []string{
 				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child",
 				"orbit_cancel_child",
-				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
+				"bus_say", "bus_read", "bus_news", "bus_subscribe",
 			},
 			wantAlwaysLoad: map[string]bool{
 				"orbit_spawn_child":   true,
@@ -492,7 +491,7 @@ func TestMCPServer_ProfilesAndSelectiveAlwaysLoadMeta(t *testing.T) {
 			profile: ProfilePA,
 			wantNames: []string{
 				"orbit_spawn_child", "orbit_list_children", "orbit_send_child", "orbit_read_child", "orbit_cancel_child",
-				"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule",
+				"bus_say", "bus_read", "bus_news", "bus_subscribe",
 			},
 			wantAlwaysLoad: map[string]bool{
 				"orbit_spawn_child":   true,
@@ -785,5 +784,192 @@ func TestBusSaySpokenFieldForwarding(t *testing.T) {
 		if err := json.Unmarshal([]byte(lines2[idx]), &errResp); err != nil || !errResp.Result.IsError || len(errResp.Result.Content) == 0 || !strings.Contains(errResp.Result.Content[0].Text, wantSubstr) {
 			t.Fatalf("case[%d] expected isError containing %q, got %s", idx, wantSubstr, lines2[idx])
 		}
+	}
+}
+
+func TestMCPServer_UnifiedBusSubscribeSchemaAndRouting(t *testing.T) {
+	t.Parallel()
+
+	defs := ToolDefinitions()
+	var subDef *mcpToolDef
+	for i := range defs {
+		if defs[i].Name == "bus_schedule" {
+			t.Fatal("bus_schedule must be hidden from tools/list")
+		}
+		if defs[i].Name == "bus_subscribe" {
+			subDef = &defs[i]
+		}
+	}
+	if subDef == nil {
+		t.Fatal("missing bus_subscribe tool definition")
+	}
+	// Verify webhook -> rss -> github -> cron priority ordering in description.
+	desc := strings.ToLower(subDef.Description)
+	whIdx := strings.Index(desc, "webhook:")
+	rssIdx := strings.Index(desc, "add_rss")
+	ghIdx := strings.Index(desc, "add_github")
+	cronIdx := strings.Index(desc, `action="cron"`)
+	if !(whIdx >= 0 && whIdx < rssIdx && rssIdx < ghIdx && ghIdx < cronIdx) {
+		t.Fatalf("expected webhook -> rss -> github -> cron order in bus_subscribe description, got: %q", subDef.Description)
+	}
+	props, _ := subDef.InputSchema["properties"].(map[string]any)
+	for _, key := range []string{"repo", "events", "schedule_id", "rule_kind", "delay_sec", "run_at", "interval_sec", "cron_expr", "timezone", "body", "meta", "max_runs"} {
+		if _, ok := props[key]; !ok {
+			t.Fatalf("bus_subscribe schema missing property %q", key)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		profile    string
+		tool       string
+		argsJSON   string
+		wantAction string
+		wantErr    string
+		check      func(t *testing.T, payload map[string]any)
+	}{
+		{
+			name:       "cron_infers_cron_rule_kind",
+			profile:    ProfileTop,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"cron","cron_expr":"0 9 * * *","timezone":"Asia/Tokyo","body":"Daily check","max_runs":5}`,
+			wantAction: "bus-schedule",
+			check: func(t *testing.T, p map[string]any) {
+				if p["action"] != "create" || p["rule_kind"] != "cron" || p["cron_expr"] != "0 9 * * *" || p["timezone"] != "Asia/Tokyo" || p["max_runs"] != 5 {
+					t.Fatalf("unexpected cron payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "schedule_alias_infers_interval",
+			profile:    ProfilePA,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"schedule","interval_sec":300,"body":"Check metrics"}`,
+			wantAction: "bus-schedule",
+			check: func(t *testing.T, p map[string]any) {
+				if p["action"] != "create" || p["rule_kind"] != "interval" || p["interval_sec"] != 300 {
+					t.Fatalf("unexpected schedule alias payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "timer_alias_infers_once",
+			profile:    ProfileTop,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"timer","delay_sec":120,"body":"Follow up","target_id":"spawn:demo-app","meta":{"adapter":"codex"}}`,
+			wantAction: "bus-schedule",
+			check: func(t *testing.T, p map[string]any) {
+				meta, _ := p["meta"].(map[string]any)
+				if p["action"] != "create" || p["rule_kind"] != "once" || p["delay_sec"] != 120 || p["target_id"] != "spawn:demo-app" || meta["adapter"] != "codex" {
+					t.Fatalf("unexpected timer alias payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "unsubscribe_schedule_id_routes_cancel",
+			profile:    ProfileTop,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"unsubscribe","schedule_id":"sch_42"}`,
+			wantAction: "bus-schedule",
+			check: func(t *testing.T, p map[string]any) {
+				if p["action"] != "cancel" || p["schedule_id"] != "sch_42" {
+					t.Fatalf("unexpected unsubscribe schedule cancel payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "cancel_cron_alias_routes_cancel",
+			profile:    ProfileTop,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"cancel_cron","schedule_id":"sch_99"}`,
+			wantAction: "bus-schedule",
+			check: func(t *testing.T, p map[string]any) {
+				if p["action"] != "cancel" || p["schedule_id"] != "sch_99" {
+					t.Fatalf("unexpected cancel_cron payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "unsubscribe_topic_routes_bus_subscribe",
+			profile:    ProfileTop,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"unsubscribe","topic_id":"github:example-org/orbit-app"}`,
+			wantAction: "bus-subscribe",
+			check: func(t *testing.T, p map[string]any) {
+				if p["action"] != "unsubscribe" || p["topic_id"] != "github:example-org/orbit-app" {
+					t.Fatalf("unexpected unsubscribe topic payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "add_github_forwards_repo_and_events",
+			profile:    ProfileTop,
+			tool:       "bus_subscribe",
+			argsJSON:   `{"action":"add_github","repo":"example-org/orbit-app","events":["workflow_runs","pulls"],"wake_mode":"match","wake_filter":"failure"}`,
+			wantAction: "bus-subscribe",
+			check: func(t *testing.T, p map[string]any) {
+				evs, _ := p["events"].([]string)
+				if p["action"] != "add_github" || p["repo"] != "example-org/orbit-app" || len(evs) != 2 || evs[0] != "workflow_runs" || evs[1] != "pulls" {
+					t.Fatalf("unexpected add_github payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:       "hidden_bus_schedule_alias_works_in_pa",
+			profile:    ProfilePA,
+			tool:       "bus_schedule",
+			argsJSON:   `{"action":"list"}`,
+			wantAction: "bus-schedule",
+			check: func(t *testing.T, p map[string]any) {
+				if p["action"] != "list" {
+					t.Fatalf("unexpected hidden bus_schedule payload: %+v", p)
+				}
+			},
+		},
+		{
+			name:     "hidden_bus_schedule_blocked_in_child",
+			profile:  ProfileChild,
+			tool:     "bus_schedule",
+			argsJSON: `{"action":"list"}`,
+			wantErr:  "not available in MCP profile",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cb := &captureBackend{}
+			srv := NewWithProfile(cb, tc.profile, &bytes.Buffer{})
+			req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`+"\n", tc.tool, tc.argsJSON)
+			var out bytes.Buffer
+			if err := srv.ServeStdio(context.Background(), strings.NewReader(req), &out); err != nil {
+				t.Fatalf("ServeStdio: %v", err)
+			}
+			var resp struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v (%s)", err, out.String())
+			}
+			if tc.wantErr != "" {
+				if !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %s", tc.wantErr, out.String())
+				}
+				if len(cb.calls) != 0 {
+					t.Fatalf("expected 0 backend calls on error, got %+v", cb.calls)
+				}
+				return
+			}
+			if resp.Result.IsError || len(cb.calls) != 1 || cb.calls[0].Action != tc.wantAction {
+				t.Fatalf("expected 1 call to %q, got isErr=%v calls=%+v resp=%s", tc.wantAction, resp.Result.IsError, cb.calls, out.String())
+			}
+			if tc.check != nil {
+				tc.check(t, cb.calls[0].Payload)
+			}
+		})
 	}
 }

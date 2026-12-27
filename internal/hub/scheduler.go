@@ -627,7 +627,7 @@ func buildOrbitSystemPromptAppend(taskID, projectID string, isPlainFolder bool, 
 	if mcpProfile == "child" || mcpProfile == "reviewer" {
 		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`) and `bus_read` for live mid-turn replies and async mail."
 	} else {
-		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, `bus_subscribe`, and `bus_schedule` for live mid-turn replies, async mail, feeds, and timers."
+		base += "\n\nSession Bus: Use `bus_say` (to `user`, `@parent`, or `taskId`), `bus_read`, `bus_news`, and `bus_subscribe` for live mid-turn replies, async mail, and wakeups—prefer event wakeups (`webhook:<source>`, RSS `add_rss`, or `github:<owner>/<repo>`) over fallback `cron`/timers (alias `bus_schedule` / `h8o bus sched`)."
 	}
 	base += "\nCall `bus_read` only when notified of unread messages or at mid-run checkpoints during long multi-step work (adapt without cancelling and drain remaining unread pages as needed); do not blindly poll `bus_read` on short turns or right before finishing."
 	if strings.TrimSpace(parentTaskID) == "" && projectID != protocol.PAProjectID {

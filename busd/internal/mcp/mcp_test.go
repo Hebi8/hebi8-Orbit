@@ -134,10 +134,10 @@ func TestMCPStrictFiveToolsAndBothFramings(t *testing.T) {
 		if err := json.Unmarshal(raw, &listRes); err != nil {
 			t.Fatalf("decode tools/list: %v", err)
 		}
-		if len(listRes.Tools) != 5 {
-			t.Fatalf("expected strictly 5 tools, got %d", len(listRes.Tools))
+		if len(listRes.Tools) != 4 {
+			t.Fatalf("expected strictly 4 tools, got %d", len(listRes.Tools))
 		}
-		wantNames := []string{"bus_say", "bus_read", "bus_news", "bus_subscribe", "bus_schedule"}
+		wantNames := []string{"bus_say", "bus_read", "bus_news", "bus_subscribe"}
 		wantReadOnly := map[string]bool{
 			"bus_read": true,
 			"bus_news": true,
@@ -190,6 +190,10 @@ func TestMCPStrictFiveToolsAndBothFramings(t *testing.T) {
 				t.Fatalf("tool %s must NOT expose from_mailbox_id parameter", want)
 			}
 		}
+		subDesc := strings.ToLower(listRes.Tools[3].Description)
+		if !(strings.Index(subDesc, "webhook:") < strings.Index(subDesc, "add_rss") && strings.Index(subDesc, "add_rss") < strings.Index(subDesc, `action="cron"`)) {
+			t.Fatalf("expected webhook -> rss -> cron priority in bus_subscribe description, got: %q", listRes.Tools[3].Description)
+		}
 	}
 }
 
@@ -241,19 +245,20 @@ func TestMCPFiveToolsIdentityEnforcementAndUnreadPiggyback(t *testing.T) {
 	rssReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bus_subscribe","arguments":{"action":"add_rss","feed_url":"%s/feed.xml","poll_interval_sec":60}}}`, feedSrv.URL)
 	// 3. bus_news: pulls posted item and piggybacks unread_direct=1.
 	newsReq := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"board:g1"}}}`
-	// 4. bus_schedule: create owned schedule (piggybacks unread_direct=1) & fail cancelling beta's schedule.
-	schedCreateReq := `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bus_schedule","arguments":{"action":"create","rule_kind":"once","delay_sec":30,"body":"alpha self reminder"}}}`
-	schedCancelBeta := fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bus_schedule","arguments":{"action":"cancel","schedule_id":"%s"}}}`, betaSched.ScheduleID)
+	// 4. bus_subscribe(action="cron") creates owned schedule (inferring rule_kind="once") and hidden bus_schedule alias still works & forbids cancelling beta's schedule.
+	subCronReq := `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bus_subscribe","arguments":{"action":"cron","delay_sec":30,"body":"alpha unified reminder"}}}`
+	subListReq := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bus_subscribe","arguments":{"action":"list"}}}`
+	schedCancelBeta := fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bus_schedule","arguments":{"action":"cancel","schedule_id":"%s"}}}`, betaSched.ScheduleID)
 	// 5. bus_read: reads unread direct message, marks read, and MUST NOT include unread_direct/unread_hint.
-	readReq := `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":10}}}`
+	readReq := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"bus_read","arguments":{"limit":10}}}`
 	// 6. Subsequent bus_news after bus_read -> MUST NOT have unread_direct!
-	newsAfterRead := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"board:g1"}}}`
+	newsAfterRead := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"bus_news","arguments":{"topic_id":"board:g1"}}}`
 
 	resps := runMCPSequence(t, srv, []string{
-		sayReq, subReq, postReq, rssReq, newsReq, schedCreateReq, schedCancelBeta,
+		sayReq, subReq, postReq, rssReq, newsReq, subCronReq, subListReq, schedCancelBeta,
 	}, false)
-	if len(resps) != 7 {
-		t.Fatalf("expected 7 responses in phase 1, got %d", len(resps))
+	if len(resps) != 8 {
+		t.Fatalf("expected 8 responses in phase 1, got %d", len(resps))
 	}
 
 	// Verify bus_say identity & piggyback.
@@ -279,8 +284,8 @@ func TestMCPFiveToolsIdentityEnforcementAndUnreadPiggyback(t *testing.T) {
 		t.Fatalf("expected piggyback peek to leave new_unread_count=1, got %+v err=%v", hk, err)
 	}
 
-	// Verify bus_subscribe, bus_news, bus_schedule all succeeded and piggybacked unread_direct=1.
-	for _, idx := range []int{1, 2, 3, 4, 5} {
+	// Verify bus_subscribe (including cron & list) and bus_news all succeeded and piggybacked unread_direct=1.
+	for _, idx := range []int{1, 2, 3, 4, 5, 6} {
 		txt, isErr := extractToolText(t, resps[idx])
 		if isErr {
 			t.Fatalf("tool call #%d failed: %s", idx+1, txt)
@@ -294,26 +299,56 @@ func TestMCPFiveToolsIdentityEnforcementAndUnreadPiggyback(t *testing.T) {
 		}
 	}
 
+	// Verify bus_subscribe(action="cron") inferred rule_kind="once" and returned schedule_id.
+	cronText, _ := extractToolText(t, resps[5])
+	var cronObj struct {
+		Schedule model.Schedule `json:"schedule"`
+	}
+	if err := json.Unmarshal([]byte(cronText), &cronObj); err != nil || cronObj.Schedule.ScheduleID == "" || cronObj.Schedule.RuleKind != model.RuleKindOnce {
+		t.Fatalf("unexpected bus_subscribe(cron) result: %s", cronText)
+	}
+
+	// Verify bus_subscribe(action="list") exposes sources.rss, subscriptions, and active schedules.
+	listText, _ := extractToolText(t, resps[6])
+	var listObj struct {
+		Sources struct {
+			RSS []model.RSSSource `json:"rss"`
+		} `json:"sources"`
+		Subscriptions []model.Subscription `json:"subscriptions"`
+		Schedules     []model.Schedule     `json:"schedules"`
+	}
+	if err := json.Unmarshal([]byte(listText), &listObj); err != nil {
+		t.Fatalf("unmarshal bus_subscribe(list): %v (%s)", err, listText)
+	}
+	if len(listObj.Sources.RSS) != 1 || len(listObj.Subscriptions) < 2 || len(listObj.Schedules) != 1 || listObj.Schedules[0].ScheduleID != cronObj.Schedule.ScheduleID {
+		t.Fatalf("expected sources.rss=1, subscriptions>=2, schedules=1 in list output, got: %s", listText)
+	}
+
 	// Verify bus_news returned the posted board item.
 	newsText, _ := extractToolText(t, resps[4])
 	if !strings.Contains(newsText, "All tests green") {
 		t.Fatalf("expected board item in bus_news output: %s", newsText)
 	}
 
-	// Verify cancelling beta's schedule is forbidden.
-	cancelBetaText, isErr := extractToolText(t, resps[6])
+	// Verify cancelling beta's schedule via hidden bus_schedule alias is forbidden.
+	cancelBetaText, isErr := extractToolText(t, resps[7])
 	if !isErr || !strings.Contains(cancelBetaText, "403") {
 		t.Fatalf("expected 403 forbidden cancelling another mailbox's schedule, got isErr=%v text=%s", isErr, cancelBetaText)
 	}
 
-	// Phase 2: bus_read clears inbox (no piggyback), and subsequent bus_news has no piggyback.
-	resps2 := runMCPSequence(t, srv, []string{readReq, newsAfterRead}, false)
-	if len(resps2) != 2 {
-		t.Fatalf("expected 2 responses in phase 2, got %d", len(resps2))
+	// Phase 2: cancel owned schedule via bus_subscribe(action="unsubscribe", schedule_id=...), read inbox, and verify bus_news has no piggyback.
+	cancelOwnedReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bus_subscribe","arguments":{"action":"unsubscribe","schedule_id":"%s"}}}`, cronObj.Schedule.ScheduleID)
+	resps2 := runMCPSequence(t, srv, []string{cancelOwnedReq, readReq, newsAfterRead}, false)
+	if len(resps2) != 3 {
+		t.Fatalf("expected 3 responses in phase 2, got %d", len(resps2))
+	}
+	cancelOwnedText, isErr := extractToolText(t, resps2[0])
+	if isErr || !strings.Contains(cancelOwnedText, `"cancelled"`) {
+		t.Fatalf("expected bus_subscribe(unsubscribe, schedule_id) to cancel owned schedule, got isErr=%v text=%s", isErr, cancelOwnedText)
 	}
 
 	// Verify bus_read returned the message and did NOT attach unread_direct/unread_hint.
-	readText, isErr := extractToolText(t, resps2[0])
+	readText, isErr := extractToolText(t, resps2[1])
 	if isErr {
 		t.Fatalf("bus_read failed: %s", readText)
 	}
@@ -327,7 +362,7 @@ func TestMCPFiveToolsIdentityEnforcementAndUnreadPiggyback(t *testing.T) {
 	}
 
 	// Verify subsequent bus_news has NO unread_direct once read.
-	newsAfterText, isErr := extractToolText(t, resps2[1])
+	newsAfterText, isErr := extractToolText(t, resps2[2])
 	if isErr {
 		t.Fatalf("bus_news after read failed: %s", newsAfterText)
 	}

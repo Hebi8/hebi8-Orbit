@@ -829,3 +829,337 @@ func TestGitHubETagPollerFirstPollPartialFailurePreservesBaseline(t *testing.T) 
 		t.Fatalf("expected single ingested event for run 201, got %+v", ingested)
 	}
 }
+
+func TestNormalizeWorkspaceGitHubRepo(t *testing.T) {
+	t.Parallel()
+	const sshGitUser = "git@"
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"github.com/Example-Org/Orbit-App", "Example-Org/Orbit-App", true},
+		{"https://github.com/example-org/orbit-app.git", "example-org/orbit-app", true},
+		{"http://github.com/example-org/orbit-app/", "example-org/orbit-app", true},
+		{"ssh://" + sshGitUser + "github.com/example-org/orbit-app.git", "example-org/orbit-app", true},
+		{"ssh://" + sshGitUser + "github.com:22/example-org/orbit-app.git", "example-org/orbit-app", true},
+		{sshGitUser + "github.com:Example-Org/Orbit-App.git", "Example-Org/Orbit-App", true},
+		{"github.com:example-org/orbit-app", "example-org/orbit-app", true},
+		{"HTTPS://GITHUB.COM/Owner/Repo.GIT/", "Owner/Repo", true},
+		{"gitlab.com/example-org/orbit-app", "", false},
+		{"folder:demo", "", false},
+		{"scratch:local", "", false},
+		{"pa:local", "", false},
+		{"github.com/only-owner", "", false},
+		{"github.com/owner/repo/extra", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := normalizeWorkspaceGitHubRepo(tc.raw)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("normalizeWorkspaceGitHubRepo(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestBusSubscribeListSourcesAndGitHubAutoEnsure(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := newTransportHub(t)
+
+	// Local stub GitHub API so background poll triggers never touch the network.
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/actions/runs"):
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(ghAPI.Close)
+	s.githubAPIBaseURL = ghAPI.URL
+	s.githubHTTPClient = ghAPI.Client()
+	s.githubTokenResolver = func(context.Context) string { return "" }
+
+	// Register a workspace project with a primary GitHub RepoIdentity AND a second part GitHub RepoIdentity.
+	if err := s.store.SyncRegistry(ctx, s.hubConfigSnapshot().DataDir, protocol.ProjectsConfig{
+		Projects: map[string]protocol.ProjectConfig{
+			"orbit-proj": {
+				DisplayName:  "Orbit Project",
+				RepoIdentity: "https://github.com/Example-Org/Primary-Repo.git",
+			},
+		},
+	}, protocol.MachinesConfig{
+		Machines: map[string]protocol.MachineConfig{
+			"hub-node": {DisplayName: "Hub", Transport: protocol.TransportLocalWS, Capabilities: []string{"primary-dev"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.store.CreateProjectPart(ctx, "orbit-proj", "companion", protocol.ProjectPartGit,
+		"git@"+"github.com:example-org/part-repo.git", "hub-node", filepath.Join(t.TempDir(), "part-repo"),
+		&protocol.LocationRuntimeState{Exists: true, IsGit: true}, "human",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a webhook (with secret that must NEVER leak) and a disabled existing inbox GitHub source with ETag/cursor.
+	if _, _, err := s.store.UpsertWebhookSourceWithEvent(ctx, store.UpsertWebhookSourceParams{
+		SourceID:   "ci-hook",
+		SecretHMAC: "super-secret-hmac-value",
+		Mode:       "inbox",
+		TopicID:    "webhook:ci-hook",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	disabled := false
+	existingGH, _, err := s.store.UpsertGitHubSourceWithEvent(ctx, store.UpsertGitHubSourceParams{
+		SourceID:        "custom-disabled-gh",
+		Repo:            "external-org/approved-repo",
+		Events:          []string{store.GitHubEventWorkflowRuns},
+		BranchFilter:    "release",
+		WorkflowFilter:  "Deploy",
+		Mode:            "inbox",
+		PollIntervalSec: 45,
+		Enabled:         &disabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.WriteDB().Exec(
+		`UPDATE github_sources SET etags_json = '{"workflow_runs":"\"saved-etag\""}', cursors_json = '{"workflow_runs":"{\"initialized\":true,\"maxId\":77}"}' WHERE source_id = ?`,
+		existingGH.SourceID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var failOptionalReads bool
+	var lastSubUpsert busUpsertSubscriptionRequest
+	attachTestDaemon(t, s, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		degrade := failOptionalReads
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/healthz":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/mailboxes/upsert":
+			fmt.Fprint(w, `{"mailbox":{"mailbox_id":"task:tsk_sub"}}`)
+		case "/v1/subscriptions/list":
+			fmt.Fprint(w, `{"subscriptions":[{"mailbox_id":"task:tsk_sub","topic_id":"webhook:ci-hook","wake_mode":"match","active":true}]}`)
+		case "/v1/subscriptions/upsert":
+			var req busUpsertSubscriptionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastSubUpsert = req
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subscription": map[string]any{
+					"mailbox_id": req.MailboxID,
+					"topic_id":   req.TopicID,
+					"wake_mode":  req.WakeMode,
+					"active":     true,
+				},
+			})
+		case "/v1/rss/list":
+			if degrade {
+				http.Error(w, "rss busy", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprint(w, `{"sources":[{"source_id":"rss1","topic_id":"rss:rss1","feed_url":"https://example.com/feed.xml","title":"Blog","poll_interval_sec":900,"enabled":true}]}`)
+		case "/v1/schedules/list":
+			if degrade {
+				http.Error(w, "schedules busy", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprint(w, `{"schedules":[{"schedule_id":"sch_1","owner_mailbox_id":"task:tsk_sub","rule_kind":"cron","cron_expr":"0 9 * * *","state":"active"}]}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})
+
+	// 1. action="list" exposes sources (webhooks without secret_hmac, rss, github), subscriptions, and schedules.
+	var listResp busSubscribeListResponse
+	rawList := callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"list","mailbox_id":"custom:demo"}`, http.StatusOK, &listResp)
+	if strings.Contains(rawList, "super-secret-hmac-value") {
+		t.Fatalf("SECURITY VIOLATION: list response leaked webhook secret_hmac: %s", rawList)
+	}
+	if len(listResp.Sources.Webhooks) != 1 || listResp.Sources.Webhooks[0].SourceID != "ci-hook" ||
+		len(listResp.Sources.RSS) != 1 || listResp.Sources.RSS[0].TopicID != "rss:rss1" ||
+		len(listResp.Sources.GitHub) != 1 || listResp.Sources.GitHub[0].Repo != "external-org/approved-repo" ||
+		len(listResp.Subscriptions) != 1 || len(listResp.Schedules) != 1 {
+		t.Fatalf("unexpected bus_subscribe(list) response: %s", rawList)
+	}
+
+	// 1b. Graceful degradation when rss/schedules fail: still returns 200 with non-nil empty arrays.
+	mu.Lock()
+	failOptionalReads = true
+	mu.Unlock()
+	var degraded busSubscribeListResponse
+	rawDegraded := callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"list","mailbox_id":"custom:demo"}`, http.StatusOK, &degraded)
+	if degraded.Sources.RSS == nil || len(degraded.Sources.RSS) != 0 || degraded.Schedules == nil || len(degraded.Schedules) != 0 || len(degraded.Subscriptions) != 1 {
+		t.Fatalf("expected graceful empty slices on optional lookup failure, got: %s", rawDegraded)
+	}
+	mu.Lock()
+	failOptionalReads = false
+	mu.Unlock()
+
+	// 2. action="add_github" on unregistered external repo -> 403 ERR_GITHUB_REPO_UNREGISTERED, no source created.
+	rawDeny := callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"add_github","mailbox_id":"custom:demo","repo":"random-org/unregistered"}`, http.StatusForbidden, nil)
+	if !strings.Contains(rawDeny, "ERR_GITHUB_REPO_UNREGISTERED") {
+		t.Fatalf("expected ERR_GITHUB_REPO_UNREGISTERED, got: %s", rawDeny)
+	}
+
+	// 3. action="add_github" on workspace-registered project repo (case-insensitive) -> creates inbox source & subscribes with default wake_mode="always".
+	var addPrimary struct {
+		Subscription map[string]any           `json:"subscription"`
+		GitHubSource store.GitHubSourceRecord `json:"github_source"`
+		SourceActive bool                     `json:"source_active"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"add_github","mailbox_id":"custom:demo","repo":"example-org/primary-repo"}`, http.StatusOK, &addPrimary)
+	if !addPrimary.SourceActive || addPrimary.GitHubSource.Mode != "inbox" || !addPrimary.GitHubSource.Enabled ||
+		addPrimary.GitHubSource.TopicID != "github:example-org/primary-repo" || len(addPrimary.GitHubSource.Events) != 3 {
+		t.Fatalf("unexpected add_github primary response: %+v", addPrimary)
+	}
+	mu.Lock()
+	if lastSubUpsert.TopicID != "github:example-org/primary-repo" || lastSubUpsert.WakeMode != "always" {
+		t.Fatalf("expected add_github subscription default wake_mode=always, got %+v", lastSubUpsert)
+	}
+	mu.Unlock()
+
+	// 4. action="add_github" on pre-existing disabled inbox source -> re-enables, preserves SourceID/filters/ETags/cursors, and unions events.
+	var addExisting struct {
+		GitHubSource store.GitHubSourceRecord `json:"github_source"`
+		SourceActive bool                     `json:"source_active"`
+	}
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"add_github","mailbox_id":"custom:demo","topic_id":"github:EXTERNAL-ORG/APPROVED-REPO","events":["pulls"],"wake_mode":"match"}`, http.StatusOK, &addExisting)
+	if !addExisting.SourceActive || addExisting.GitHubSource.SourceID != "custom-disabled-gh" || !addExisting.GitHubSource.Enabled ||
+		addExisting.GitHubSource.BranchFilter != "release" || addExisting.GitHubSource.WorkflowFilter != "Deploy" ||
+		addExisting.GitHubSource.PollIntervalSec != 45 {
+		t.Fatalf("expected existing inbox row preserved on add_github, got %+v", addExisting.GitHubSource)
+	}
+	reloaded, err := s.store.GetGitHubSource(ctx, "custom-disabled-gh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ETags["workflow_runs"] != `"saved-etag"` || !strings.Contains(reloaded.Cursors["workflow_runs"], "77") || len(reloaded.Events) != 2 {
+		t.Fatalf("expected preserved ETags/cursors and unioned events [workflow_runs,pulls], got etags=%v cursors=%v events=%v", reloaded.ETags, reloaded.Cursors, reloaded.Events)
+	}
+
+	// 5. action="subscribe" on github:<part-repo> with wake_mode="match" -> auto-ensures inbox source for part RepoIdentity
+	//    without overwriting a pre-existing mode="immediate" source occupying the default owner-repo source_id!
+	if _, _, err := s.store.UpsertGitHubSourceWithEvent(ctx, store.UpsertGitHubSourceParams{
+		SourceID:      "example-org-part-repo",
+		Repo:          "example-org/part-repo",
+		Mode:          "immediate",
+		TargetMailbox: "user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var subPart map[string]any
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"subscribe","mailbox_id":"custom:demo","topic_id":"GITHUB:Example-Org/Part-Repo","wake_mode":"match","wake_filter":"failure"}`, http.StatusOK, &subPart)
+	if subPart["source_active"] != true {
+		t.Fatalf("expected source_active=true for registered part repo, got %+v", subPart)
+	}
+	immRow, err := s.store.GetGitHubSource(ctx, "example-org-part-repo")
+	if err != nil || immRow.Mode != "immediate" || immRow.TargetMailbox != "user" {
+		t.Fatalf("auto-ensure inbox must never overwrite pre-existing mode=immediate source, got %+v err=%v", immRow, err)
+	}
+	inboxRow, err := s.store.GetGitHubSource(ctx, "example-org-part-repo-inbox")
+	if err != nil || inboxRow.Mode != "inbox" || !inboxRow.Enabled {
+		t.Fatalf("expected non-colliding inbox source_id example-org-part-repo-inbox, got %+v err=%v", inboxRow, err)
+	}
+	mu.Lock()
+	if lastSubUpsert.TopicID != "github:Example-Org/Part-Repo" {
+		t.Fatalf("expected canonicalized github: topic_id, got %+v", lastSubUpsert)
+	}
+	mu.Unlock()
+
+	// 6. action="subscribe" on unregistered github repo -> creates subscription with source_active=false + warning and zero github_sources rows created.
+	var subUnreg map[string]any
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"subscribe","mailbox_id":"custom:demo","topic_id":"github:stranger/unwatched","wake_mode":"always"}`, http.StatusOK, &subUnreg)
+	if subUnreg["source_active"] != false || strings.TrimSpace(fmt.Sprint(subUnreg["warning"])) == "" {
+		t.Fatalf("expected source_active=false and warning for unregistered github topic, got %+v", subUnreg)
+	}
+	allGH, err := s.store.ListGitHubSources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gh := range allGH {
+		if strings.EqualFold(gh.Repo, "stranger/unwatched") {
+			t.Fatalf("SECURITY VIOLATION: subscribe auto-created github_sources row for unregistered repo: %+v", gh)
+		}
+	}
+
+	// 7. action="subscribe" with wake_mode="never" on a second disabled inbox source does NOT auto-enable it (source_active=false + warning).
+	if _, _, err := s.store.UpsertGitHubSourceWithEvent(ctx, store.UpsertGitHubSourceParams{
+		SourceID: "still-disabled",
+		Repo:     "external-org/disabled-only",
+		Mode:     "inbox",
+		Enabled:  &disabled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var subNever map[string]any
+	callBusAdmin(t, s, http.MethodPost, "subscribe", `{"action":"subscribe","mailbox_id":"custom:demo","topic_id":"github:external-org/disabled-only","wake_mode":"never"}`, http.StatusOK, &subNever)
+	if subNever["source_active"] != false || strings.TrimSpace(fmt.Sprint(subNever["warning"])) == "" {
+		t.Fatalf("expected source_active=false + warning when wake_mode=never on disabled source, got %+v", subNever)
+	}
+	stillOff, err := s.store.GetGitHubSource(ctx, "still-disabled")
+	if err != nil || stillOff.Enabled {
+		t.Fatalf("wake_mode=never must not auto-enable disabled github source, got enabled=%v err=%v", stillOff.Enabled, err)
+	}
+
+	// 8. Runner delegate /delegate/bus-subscribe parity: list sources, add_github (registered & 403 unregistered), and subscribe(github:*).
+	createdTask, err := s.store.CreateTask(ctx, store.CreateTaskParams{
+		ProjectID:     "orbit-proj",
+		Goal:          "watch repo CI",
+		MachineID:     "hub-node",
+		Adapter:       protocol.AdapterAgy,
+		CreatedBy:     protocol.TaskCreatedByHuman,
+		ActorKind:     protocol.ActorHuman,
+		CreateAttempt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callDelegate := func(body map[string]any, wantStatus int) string {
+		t.Helper()
+		body["callerTaskId"] = createdTask.Task.TaskID
+		body["callerAttemptId"] = createdTask.Attempt.AttemptID
+		rawBody, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/runner/delegate/bus-subscribe", bytes.NewReader(rawBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Orbit-Machine-Id", "hub-node")
+		w := httptest.NewRecorder()
+		s.handleRunnerDelegateBusSubscribe(w, req)
+		if w.Code != wantStatus {
+			t.Fatalf("delegate bus-subscribe(%v) status=%d want=%d body=%s", body["action"], w.Code, wantStatus, w.Body.String())
+		}
+		return w.Body.String()
+	}
+
+	dlgListRaw := callDelegate(map[string]any{"action": "list"}, http.StatusOK)
+	if strings.Contains(dlgListRaw, "super-secret-hmac-value") {
+		t.Fatalf("SECURITY VIOLATION: delegate list leaked webhook secret: %s", dlgListRaw)
+	}
+	var dlgList busSubscribeListResponse
+	if err := json.Unmarshal([]byte(dlgListRaw), &dlgList); err != nil || len(dlgList.Sources.Webhooks) != 1 || len(dlgList.Sources.GitHub) < 3 {
+		t.Fatalf("unexpected delegate bus-subscribe(list): %s err=%v", dlgListRaw, err)
+	}
+
+	dlgDenyRaw := callDelegate(map[string]any{"action": "add_github", "repo": "unknown-org/foreign"}, http.StatusForbidden)
+	if !strings.Contains(dlgDenyRaw, "ERR_GITHUB_REPO_UNREGISTERED") {
+		t.Fatalf("expected delegate add_github 403 ERR_GITHUB_REPO_UNREGISTERED, got %s", dlgDenyRaw)
+	}
+
+	dlgAddRaw := callDelegate(map[string]any{"action": "add_github", "repo": "example-org/primary-repo", "events": []string{"workflow_runs"}}, http.StatusOK)
+	if !strings.Contains(dlgAddRaw, `"source_active":true`) {
+		t.Fatalf("expected delegate add_github source_active=true, got %s", dlgAddRaw)
+	}
+
+	dlgSubWarnRaw := callDelegate(map[string]any{"action": "subscribe", "topic_id": "github:unknown-org/foreign", "wake_mode": "always"}, http.StatusOK)
+	if !strings.Contains(dlgSubWarnRaw, `"source_active":false`) || !strings.Contains(dlgSubWarnRaw, `"warning"`) {
+		t.Fatalf("expected delegate subscribe unregistered warning, got %s", dlgSubWarnRaw)
+	}
+}

@@ -230,8 +230,8 @@ func isToolAllowedInProfile(profile, name string) bool {
 	return profileAllowedTools[NormalizeProfile(profile)][name]
 }
 
-// ToolDefinitions returns the built-in 10-tool catalog exposed by h8o mcp-serve
-// (5 Orbit sub-session tools + 5 Session Bus tools).
+// ToolDefinitions returns the built-in 9-tool catalog exposed by h8o mcp-serve
+// (5 Orbit sub-session tools + 4 Session Bus tools). `bus_schedule` remains a hidden execution alias.
 func ToolDefinitions() []mcpToolDef {
 	return ToolDefinitionsForProfile(ProfileTop)
 }
@@ -450,46 +450,35 @@ func allToolDefinitions(profile string) []mcpToolDef {
 		},
 		{
 			Name:        "bus_subscribe",
-			Description: "Manage topic subscriptions, register RSS/Atom feeds, or publish topic items (default wake_mode=never).",
+			Description: "Subscribe to wakeup events, inspect available sources, or set fallback cron/timers in priority order: (1) Webhook topics (topic_id=\"webhook:<source>\"), (2) RSS/Atom feeds (action=\"add_rss\" or topic_id=\"rss:<id>\"), (3) GitHub repo ETag events (action=\"add_github\" or topic_id=\"github:<owner>/<repo>\" for CI/PR/release), or (4) fallback wall-clock schedules (action=\"cron\", alias \"schedule\" / tool bus_schedule, only when no event stream applies). Set wake_mode=\"match\" or \"always\" to wake this session.",
 			Annotations: coord(),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "unsubscribe", "add_rss", "post_topic"}, "description": "Operation"},
-					"topic_id":          map[string]any{"type": "string", "description": "Topic ID"},
+					"action":            map[string]any{"type": "string", "enum": []string{"list", "subscribe", "add_rss", "add_github", "post_topic", "unsubscribe", "cron"}, "description": "Operation"},
+					"topic_id":          map[string]any{"type": "string", "description": "Topic ID (e.g. webhook:<source>, rss:<id>, github:<owner>/<repo>, group:<id>)"},
 					"feed_url":          map[string]any{"type": "string", "description": "RSS/Atom URL (for add_rss)"},
+					"repo":              map[string]any{"type": "string", "description": "GitHub owner/repo (for add_github)"},
+					"events":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "GitHub events: workflow_runs, pulls, releases (for add_github)"},
 					"poll_interval_sec": map[string]any{"type": "integer", "description": "RSS poll interval in seconds (>=60, default 900)"},
-					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior (default never)"},
+					"wake_mode":         map[string]any{"type": "string", "enum": []string{"never", "match", "always"}, "description": "Wake behavior (default never; add_github defaults to always)"},
 					"wake_filter":       map[string]any{"type": "string", "description": "Keyword or severity:urgent|important (for wake_mode=match)"},
-					"title":             map[string]any{"type": "string", "description": "Item or source title"},
+					"title":             map[string]any{"type": "string", "description": "Item, source, or reminder title"},
 					"summary":           map[string]any{"type": "string", "description": "Item summary (for post_topic)"},
 					"dedup_key":         map[string]any{"type": "string", "description": "Deduplication key (for post_topic)"},
-				},
-				"required": []string{"action"},
-			},
-		},
-		{
-			Name:        "bus_schedule",
-			Description: "Create, list, or cancel session-scoped scheduled reminders (auto-cancel on session archive/cancel).",
-			Annotations: coord(),
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"create", "list", "cancel"}, "description": "Operation"},
-					"schedule_id":  map[string]any{"type": "string", "description": "Schedule ID (for cancel)"},
-					"target_kind":  map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Target kind (default direct)"},
-					"target_id":    map[string]any{"type": "string", "description": "Target taskId, @parent, spawn:<projectId>, or topic_id"},
-					"rule_kind":    map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Rule kind (for create)"},
-					"delay_sec":    map[string]any{"type": "integer", "description": "Delay in seconds (for once)"},
-					"run_at":       map[string]any{"type": "string", "description": "RFC3339 timestamp (for once)"},
-					"interval_sec": map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval)"},
-					"cron_expr":    map[string]any{"type": "string", "description": "5-field cron: min hour dom month dow"},
-					"timezone":     map[string]any{"type": "string", "description": "IANA timezone (default UTC)"},
-					"priority":     map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Priority (default normal)"},
-					"title":        map[string]any{"type": "string", "description": "Reminder title"},
-					"body":         map[string]any{"type": "string", "description": "Reminder body"},
-					"meta":         map[string]any{"type": "object", "description": "Metadata (e.g. adapter/model/title/tags/machine_id for spawn:<projectId>)"},
-					"max_runs":     map[string]any{"type": "integer", "description": "Max runs for recurring schedules"},
+					"schedule_id":       map[string]any{"type": "string", "description": "Schedule ID (for unsubscribe/cancel_cron)"},
+					"target_kind":       map[string]any{"type": "string", "enum": []string{"direct", "topic"}, "description": "Schedule target kind (default direct)"},
+					"target_id":         map[string]any{"type": "string", "description": "Schedule target taskId, @parent, spawn:<projectId>, or topic_id"},
+					"rule_kind":         map[string]any{"type": "string", "enum": []string{"once", "interval", "cron"}, "description": "Schedule rule kind (auto-inferred if omitted)"},
+					"delay_sec":         map[string]any{"type": "integer", "description": "Delay in seconds (for once schedule)"},
+					"run_at":            map[string]any{"type": "string", "description": "RFC3339 timestamp (for once schedule)"},
+					"interval_sec":      map[string]any{"type": "integer", "description": "Repeat interval in seconds (for interval schedule)"},
+					"cron_expr":         map[string]any{"type": "string", "description": "5-field cron: min hour dom month dow"},
+					"timezone":          map[string]any{"type": "string", "description": "IANA timezone (default UTC)"},
+					"priority":          map[string]any{"type": "string", "enum": []string{"normal", "urgent"}, "description": "Schedule priority (default normal)"},
+					"body":              map[string]any{"type": "string", "description": "Schedule reminder body (for action=cron)"},
+					"meta":              map[string]any{"type": "object", "description": "Schedule metadata (e.g. adapter/model/title/tags/machine_id for spawn:<projectId>)"},
+					"max_runs":          map[string]any{"type": "integer", "description": "Max runs for recurring schedules"},
 				},
 				"required": []string{"action"},
 			},
@@ -890,44 +879,67 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 
 	case "bus_subscribe":
-		act := strArg(args, "action")
+		act := strings.ToLower(strArg(args, "action"))
 		if act == "" {
 			return "action is required", true
 		}
-		action = "bus-subscribe"
-		payload = map[string]any{"action": act}
-		if v := strArg(args, "topic_id", "topicId"); v != "" {
-			payload["topic_id"] = v
-		}
-		if v := strArg(args, "topic_kind", "topicKind"); v != "" {
-			payload["topic_kind"] = v
-		}
-		if v := strArg(args, "feed_url", "feedUrl"); v != "" {
-			payload["feed_url"] = v
-		}
-		if n, ok := intArg(args, "poll_interval_sec", "pollIntervalSec"); ok && n > 0 {
-			payload["poll_interval_sec"] = n
-		}
-		if v := strArg(args, "wake_mode", "wakeMode"); v != "" {
-			payload["wake_mode"] = v
-		}
-		if v := strArg(args, "wake_filter", "wakeFilter"); v != "" {
-			payload["wake_filter"] = v
-		}
-		if v := strArg(args, "title"); v != "" {
-			payload["title"] = v
-		}
-		if v := strArg(args, "summary"); v != "" {
-			payload["summary"] = v
-		}
-		if v := strArg(args, "url"); v != "" {
-			payload["url"] = v
-		}
-		if v := strArg(args, "severity"); v != "" {
-			payload["severity"] = v
-		}
-		if v := strArg(args, "dedup_key", "dedupKey"); v != "" {
-			payload["dedup_key"] = v
+		scheduleID := strArg(args, "schedule_id", "scheduleId")
+		topicID := strArg(args, "topic_id", "topicId")
+		switch {
+		case act == "cron" || act == "schedule" || act == "timer":
+			action = "bus-schedule"
+			payload = buildBusSchedulePayload("create", args, true)
+		case act == "cancel_cron" || act == "cancel_schedule" || act == "cancel" || (act == "unsubscribe" && scheduleID != "" && topicID == ""):
+			if scheduleID == "" {
+				return "schedule_id is required", true
+			}
+			action = "bus-schedule"
+			payload = map[string]any{
+				"action":      "cancel",
+				"schedule_id": scheduleID,
+			}
+		default:
+			action = "bus-subscribe"
+			payload = map[string]any{"action": act}
+			if topicID != "" {
+				payload["topic_id"] = topicID
+			}
+			if v := strArg(args, "topic_kind", "topicKind"); v != "" {
+				payload["topic_kind"] = v
+			}
+			if v := strArg(args, "feed_url", "feedUrl"); v != "" {
+				payload["feed_url"] = v
+			}
+			if v := strArg(args, "repo"); v != "" {
+				payload["repo"] = v
+			}
+			if evs := strSliceArg(args, "events"); len(evs) > 0 {
+				payload["events"] = evs
+			}
+			if n, ok := intArg(args, "poll_interval_sec", "pollIntervalSec"); ok && n > 0 {
+				payload["poll_interval_sec"] = n
+			}
+			if v := strArg(args, "wake_mode", "wakeMode"); v != "" {
+				payload["wake_mode"] = v
+			}
+			if v := strArg(args, "wake_filter", "wakeFilter"); v != "" {
+				payload["wake_filter"] = v
+			}
+			if v := strArg(args, "title"); v != "" {
+				payload["title"] = v
+			}
+			if v := strArg(args, "summary"); v != "" {
+				payload["summary"] = v
+			}
+			if v := strArg(args, "url"); v != "" {
+				payload["url"] = v
+			}
+			if v := strArg(args, "severity"); v != "" {
+				payload["severity"] = v
+			}
+			if v := strArg(args, "dedup_key", "dedupKey"); v != "" {
+				payload["dedup_key"] = v
+			}
 		}
 
 	case "bus_schedule":
@@ -936,52 +948,7 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 			return "action is required", true
 		}
 		action = "bus-schedule"
-		payload = map[string]any{"action": act}
-		if v := strArg(args, "schedule_id", "scheduleId"); v != "" {
-			payload["schedule_id"] = v
-		}
-		if v := strArg(args, "target_kind", "targetKind"); v != "" {
-			payload["target_kind"] = v
-		}
-		if v := strArg(args, "target_id", "targetId"); v != "" {
-			payload["target_id"] = v
-		}
-		if v := strArg(args, "rule_kind", "ruleKind"); v != "" {
-			payload["rule_kind"] = v
-		}
-		if n, ok := intArg(args, "delay_sec", "delaySec"); ok {
-			payload["delay_sec"] = n
-		}
-		if v := strArg(args, "run_at", "runAt"); v != "" {
-			payload["run_at"] = v
-		}
-		if n, ok := intArg(args, "interval_sec", "intervalSec"); ok && n > 0 {
-			payload["interval_sec"] = n
-		}
-		if v := strArg(args, "cron_expr", "cronExpr"); v != "" {
-			payload["cron_expr"] = v
-		}
-		if v := strArg(args, "timezone"); v != "" {
-			payload["timezone"] = v
-		}
-		if v := strArg(args, "priority"); v != "" {
-			payload["priority"] = v
-		}
-		if v := strArg(args, "title"); v != "" {
-			payload["title"] = v
-		}
-		if v := strArg(args, "body"); v != "" {
-			payload["body"] = v
-		}
-		if metaObj, ok := args["meta"].(map[string]any); ok && len(metaObj) > 0 {
-			payload["meta"] = metaObj
-		}
-		if n, ok := intArg(args, "max_runs", "maxRuns"); ok && n > 0 {
-			payload["max_runs"] = n
-		}
-		if v := strArg(args, "idempotency_key", "idempotencyKey"); v != "" {
-			payload["idempotency_key"] = v
-		}
+		payload = buildBusSchedulePayload(act, args, false)
 
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
@@ -993,6 +960,73 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		return err.Error(), true
 	}
 	return string(bytes.TrimSpace(raw)), false
+}
+
+func buildBusSchedulePayload(act string, args map[string]any, inferRuleKind bool) map[string]any {
+	payload := map[string]any{"action": act}
+	if v := strArg(args, "schedule_id", "scheduleId"); v != "" {
+		payload["schedule_id"] = v
+	}
+	if v := strArg(args, "target_kind", "targetKind"); v != "" {
+		payload["target_kind"] = v
+	}
+	if v := strArg(args, "target_id", "targetId"); v != "" {
+		payload["target_id"] = v
+	}
+	ruleKind := strArg(args, "rule_kind", "ruleKind")
+	delaySec, hasDelay := intArg(args, "delay_sec", "delaySec")
+	runAt := strArg(args, "run_at", "runAt")
+	intervalSec, hasInterval := intArg(args, "interval_sec", "intervalSec")
+	cronExpr := strArg(args, "cron_expr", "cronExpr")
+	if inferRuleKind && ruleKind == "" {
+		switch {
+		case cronExpr != "":
+			ruleKind = "cron"
+		case hasInterval && intervalSec > 0:
+			ruleKind = "interval"
+		case hasDelay || runAt != "":
+			ruleKind = "once"
+		default:
+			ruleKind = "once"
+		}
+	}
+	if ruleKind != "" {
+		payload["rule_kind"] = ruleKind
+	}
+	if hasDelay {
+		payload["delay_sec"] = delaySec
+	}
+	if runAt != "" {
+		payload["run_at"] = runAt
+	}
+	if hasInterval && intervalSec > 0 {
+		payload["interval_sec"] = intervalSec
+	}
+	if cronExpr != "" {
+		payload["cron_expr"] = cronExpr
+	}
+	if v := strArg(args, "timezone"); v != "" {
+		payload["timezone"] = v
+	}
+	if v := strArg(args, "priority"); v != "" {
+		payload["priority"] = v
+	}
+	if v := strArg(args, "title"); v != "" {
+		payload["title"] = v
+	}
+	if v := strArg(args, "body"); v != "" {
+		payload["body"] = v
+	}
+	if metaObj, ok := args["meta"].(map[string]any); ok && len(metaObj) > 0 {
+		payload["meta"] = metaObj
+	}
+	if n, ok := intArg(args, "max_runs", "maxRuns"); ok && n > 0 {
+		payload["max_runs"] = n
+	}
+	if v := strArg(args, "idempotency_key", "idempotencyKey"); v != "" {
+		payload["idempotency_key"] = v
+	}
+	return payload
 }
 
 func strArg(m map[string]any, keys ...string) string {

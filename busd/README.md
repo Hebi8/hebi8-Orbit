@@ -19,7 +19,7 @@ It has zero Go import dependency on `github.com/Hebi8/hebi8-Orbit/internal/...` 
   - Active RW/RO `SELECT 1` `/v1/healthz` (HTTP `503` on DB failure), non-busy-waiting long-poll `/v1/wake/claim` (`wait_ms <= 30000`), and read-only query routes (`GET /v1/mailboxes/list`, `GET /v1/subscriptions/list`, `GET /v1/wake/list`).
   - Stage 1 lifecycle: resolves `os.Executable()` + `filepath.EvalSymlinks` once at startup; graceful shutdown cancels root request contexts, closes listeners (`UnixListener.Close()` unlinks once), drains background loops and all active HTTP handlers before closing SQLite. (Fleet self-update restart exit-code `75` integration belongs to Stage 2.)
 - **Agent interfaces**:
-  - `h8o-busd mcp-serve`: strict 5-tool stdio MCP server (`bus_say`, `bus_read`, `bus_news`, `bus_subscribe`, `bus_schedule` with `timezone`), bound `ORBIT_BUS_MAILBOX` identity (Stage 1; per-session HMAC/Delegate tokens belong to Stage 2), and unread piggybacking (`unread_direct` / `unread_hint` at top level of the JSON encoded inside `result.content[0].text`). Exits cleanly on `SIGINT`/`SIGTERM` even when stdin stays open.
+  - `h8o-busd mcp-serve`: strict 4-tool stdio MCP server (`bus_say`, `bus_read`, `bus_news`, `bus_subscribe` unifying `webhook -> rss -> topic -> cron` with `timezone`; `bus_schedule` remains a hidden `tools/call` execution alias), bound `ORBIT_BUS_MAILBOX` identity (Stage 1; per-session HMAC/Delegate tokens belong to Stage 2), and unread piggybacking (`unread_direct` / `unread_hint` at top level of the JSON encoded inside `result.content[0].text`). Exits cleanly on `SIGINT`/`SIGTERM` even when stdin stays open.
   - `h8o-busd hook-check`: zero-noise fail-open unread probe (`--format text|claude-hook`). Local Unix Socket IPC round-trip is `<1ms` (total cold-start CLI invocation is a few milliseconds); `--timeout` is strictly clamped to `(0, 150ms]`.
 
 ## Quick Start
@@ -35,7 +35,7 @@ make build-bus
 # Or start with authenticated TCP HTTP (e.g., on Windows or hub-node)
 ./bin/h8o-busd up --socket="" --http-listen 127.0.0.1:4320 --http-token "example-secret-token"
 
-# Run strict 5-tool stdio MCP server for a session mailbox
+# Run strict 4-tool stdio MCP server for a session mailbox
 ORBIT_BUS_MAILBOX=task:01JEXAMPLE ./bin/h8o-busd mcp-serve
 
 # Run PostToolUse hook probe (0-byte stdout when silent or on failure)

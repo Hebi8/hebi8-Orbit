@@ -172,6 +172,9 @@ func TestRunner_BusDelegateSocketPlanGuardAndAntiSpoofing(t *testing.T) {
 	if st := postSock("bus-subscribe", `{"action":"subscribe","topic_id":"webhook:ci"}`); st != http.StatusForbidden {
 		t.Fatalf("expected 403 for bus-subscribe(subscribe) in plan mode, got %d", st)
 	}
+	if st := postSock("bus-subscribe", `{"action":"add_github","repo":"example-org/orbit-app","events":["workflow_runs"]}`); st != http.StatusForbidden {
+		t.Fatalf("expected 403 for bus-subscribe(add_github) in plan mode, got %d", st)
+	}
 	if st := postSock("bus-schedule", `{"action":"create","rule_kind":"once","delay_sec":10,"body":"hi"}`); st != http.StatusForbidden {
 		t.Fatalf("expected 403 for bus-schedule(create) in plan mode, got %d", st)
 	}
@@ -760,5 +763,113 @@ func TestRunner_BusSaySpokenOnlineAndOfflineOutboxFallback(t *testing.T) {
 	}
 	if !foundSpoken {
 		t.Fatalf("expected spoken preserved in offline SQLite outbox items, got %+v", items)
+	}
+}
+
+func TestRunner_BusSubscribeForwardsGitHubRepoAndEvents(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	var mu sync.Mutex
+	var capturedPath string
+	var capturedBody map[string]any
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		capturedPath = r.URL.Path
+		capturedBody = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"source_active": true})
+	}))
+	defer hubSrv.Close()
+
+	fakeOrbitBin := filepath.Join(tmp, "h8o")
+	if err := os.WriteFile(fakeOrbitBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptStarted := make(chan struct{})
+	releasePrompt := make(chan struct{})
+	drv := NewFakeAcpDriver()
+	drv.OnPrompt = func(pctx context.Context, d *FakeAcpDriver, sid acp.SessionId, promptText string) (acp.PromptResponse, error) {
+		close(promptStarted)
+		<-releasePrompt
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+
+	sockDir, err := os.MkdirTemp("", "h8oghsub*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
+	r, err := runner.New(ctx, runner.Config{
+		MachineID:    "hub-node",
+		HubHTTPURL:   hubSrv.URL,
+		BearerToken:  "runner-tok-gh",
+		DataDir:      tmp,
+		SocketPath:   sockPath,
+		OrbitBinPath: fakeOrbitBin,
+		Driver:       drv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		close(releasePrompt)
+		_ = r.Close(context.Background())
+	}()
+
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:     "att_gh_1",
+		TaskID:        "tsk_gh_1",
+		ProjectID:     protocol.ScratchProjectID,
+		LeaseToken:    "lease_gh_1",
+		Adapter:       protocol.AdapterAgy,
+		WBSessionID:   "ses_gh_1",
+		DesiredConfig: map[string]string{"mode": "auto"},
+		Prompt:        "watch github",
+	})
+	select {
+	case <-promptStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for prompt to start")
+	}
+
+	tok := r.DelegateTokenForSession("ses_gh_1")
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://orbit-runner/delegate/bus-subscribe",
+		strings.NewReader(`{"action":"add_github","repo":"example-org/orbit-app","events":["workflow_runs","pulls"],"wake_mode":"always"}`))
+	req.Header.Set("X-Orbit-Delegate-Token", tok)
+	resp, err := unixClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST bus-subscribe add_github: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for add_github, got %d", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	evs, _ := capturedBody["events"].([]any)
+	if capturedPath != "/api/runner/delegate/bus-subscribe" ||
+		capturedBody["callerTaskId"] != "tsk_gh_1" ||
+		capturedBody["action"] != "add_github" ||
+		capturedBody["repo"] != "example-org/orbit-app" ||
+		len(evs) != 2 || evs[0] != "workflow_runs" || evs[1] != "pulls" {
+		t.Fatalf("unexpected forwarded bus-subscribe add_github: path=%q body=%+v", capturedPath, capturedBody)
 	}
 }

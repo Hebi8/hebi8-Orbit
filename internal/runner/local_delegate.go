@@ -172,35 +172,39 @@ type hubDelegateBusNewsPayload struct {
 }
 
 type localDelegateBusSubscribeInput struct {
-	Action          string `json:"action"`
-	TopicID         string `json:"topic_id,omitempty"`
-	TopicKind       string `json:"topic_kind,omitempty"`
-	FeedURL         string `json:"feed_url,omitempty"`
-	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
-	WakeMode        string `json:"wake_mode,omitempty"`
-	WakeFilter      string `json:"wake_filter,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	URL             string `json:"url,omitempty"`
-	Severity        string `json:"severity,omitempty"`
-	DedupKey        string `json:"dedup_key,omitempty"`
+	Action          string   `json:"action"`
+	TopicID         string   `json:"topic_id,omitempty"`
+	TopicKind       string   `json:"topic_kind,omitempty"`
+	FeedURL         string   `json:"feed_url,omitempty"`
+	Repo            string   `json:"repo,omitempty"`
+	Events          []string `json:"events,omitempty"`
+	PollIntervalSec int      `json:"poll_interval_sec,omitempty"`
+	WakeMode        string   `json:"wake_mode,omitempty"`
+	WakeFilter      string   `json:"wake_filter,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	Severity        string   `json:"severity,omitempty"`
+	DedupKey        string   `json:"dedup_key,omitempty"`
 }
 
 type hubDelegateBusSubscribePayload struct {
-	CallerTaskID    string `json:"callerTaskId"`
-	CallerAttemptID string `json:"callerAttemptId"`
-	Action          string `json:"action"`
-	TopicID         string `json:"topic_id,omitempty"`
-	TopicKind       string `json:"topic_kind,omitempty"`
-	FeedURL         string `json:"feed_url,omitempty"`
-	PollIntervalSec int    `json:"poll_interval_sec,omitempty"`
-	WakeMode        string `json:"wake_mode,omitempty"`
-	WakeFilter      string `json:"wake_filter,omitempty"`
-	Title           string `json:"title,omitempty"`
-	Summary         string `json:"summary,omitempty"`
-	URL             string `json:"url,omitempty"`
-	Severity        string `json:"severity,omitempty"`
-	DedupKey        string `json:"dedup_key,omitempty"`
+	CallerTaskID    string   `json:"callerTaskId"`
+	CallerAttemptID string   `json:"callerAttemptId"`
+	Action          string   `json:"action"`
+	TopicID         string   `json:"topic_id,omitempty"`
+	TopicKind       string   `json:"topic_kind,omitempty"`
+	FeedURL         string   `json:"feed_url,omitempty"`
+	Repo            string   `json:"repo,omitempty"`
+	Events          []string `json:"events,omitempty"`
+	PollIntervalSec int      `json:"poll_interval_sec,omitempty"`
+	WakeMode        string   `json:"wake_mode,omitempty"`
+	WakeFilter      string   `json:"wake_filter,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	Summary         string   `json:"summary,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	Severity        string   `json:"severity,omitempty"`
+	DedupKey        string   `json:"dedup_key,omitempty"`
 }
 
 type localDelegateBusScheduleInput struct {
@@ -642,6 +646,9 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 				if spoolTarget == "" {
 					spoolTarget = strings.TrimSpace(in.FeedURL)
 				}
+				if spoolTarget == "" {
+					spoolTarget = strings.TrimSpace(in.Repo)
+				}
 				spoolRowKey = buildBusSpoolDedupKey("bus-subscribe:"+subAct, spoolTarget, snap.TaskID, spoolID)
 			}
 		}
@@ -652,6 +659,8 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 			TopicID:         in.TopicID,
 			TopicKind:       in.TopicKind,
 			FeedURL:         in.FeedURL,
+			Repo:            in.Repo,
+			Events:          in.Events,
 			PollIntervalSec: in.PollIntervalSec,
 			WakeMode:        in.WakeMode,
 			WakeFilter:      in.WakeFilter,
