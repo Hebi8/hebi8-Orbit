@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { GoalEntry, Hebi8LineNode, SessionRolloverRunView } from '../src/generated/protocol.ts';
+import type { EventRecord, GoalEntry, Hebi8LineNode } from '../src/generated/protocol.ts';
 import {
   buildMilestoneWakeGateFacts,
   buildSiblingMilestoneBatchPreset,
@@ -8,7 +8,7 @@ import {
   correlateSegmentsForGoal,
 } from '../src/session/milestonePreset.ts';
 
-test('correlateSegmentsForGoal matches exact active intervals across Hebi8 segments and linear rollover covered work', () => {
+test('correlateSegmentsForGoal matches exact active intervals across Hebi8 segments and historical session.rollover events', () => {
   const mkSeg = (id: string, seq: number, fromMs: number, toMs: number): Hebi8LineNode => ({
     v: 1,
     id,
@@ -66,49 +66,36 @@ test('correlateSegmentsForGoal matches exact active intervals across Hebi8 segme
   };
   assert.deepEqual(correlateSegmentsForGoal(resumedGoal, segs, []), ['seg_1', 'seg_4']);
 
-  const runs: SessionRolloverRunView[] = [
-    {
-      runId: 'rov_1',
-      trigger: 'auto',
-      status: 'done',
-      generation: 2,
-      nodeId: 'n_0002',
-      anchorCreatedAt: 2200,
-      updatedAt: 2300,
-      firstSeq: 25,
-      lastSeq: 27,
-    },
-    {
-      runId: 'rov_2',
-      trigger: 'auto',
-      status: 'done',
-      generation: 3,
-      nodeId: 'n_0003',
-      anchorCreatedAt: 5200,
-      updatedAt: 5300,
-      firstSeq: 55,
-      lastSeq: 57,
-    },
-    {
-      runId: 'rov_3',
-      trigger: 'manual',
-      status: 'done',
-      generation: 4,
-      nodeId: 'n_0004',
-      anchorCreatedAt: 6800,
-      updatedAt: 6900,
-      firstSeq: 85,
-      lastSeq: 87,
-    },
-  ];
-  assert.deepEqual(correlateSegmentsForGoal(lateActiveGoal, [], runs), []);
-  assert.deepEqual(correlateSegmentsForGoal(resumedGoal, [], runs), ['n_0002', 'n_0004']);
+  const mkRolloverEvent = (
+    seq: number,
+    createdAt: number,
+    payload: Record<string, unknown>,
+  ): EventRecord => ({
+    seq,
+    eventId: `evt_${seq}`,
+    streamId: 'task:tsk_1',
+    actorKind: 'system',
+    actorId: 'hub',
+    kind: 'session.rollover',
+    visibility: 'timeline',
+    payload,
+    createdAt,
+  });
 
-  // Intervening explicit session reset (/reset) between n_0002 (lastSeq 27) and n_0003 (coveredFromSeq 42..54):
+  const historicalEvents: EventRecord[] = [
+    mkRolloverEvent(25, 2200, { status: 'sealing', generation: 2, nodeId: 'n_0002' }),
+    mkRolloverEvent(27, 2300, { status: 'done', generation: 2, nodeId: 'n_0002' }),
+    mkRolloverEvent(57, 5300, { status: 'done', generation: 3, nodeId: 'n_0003' }),
+    mkRolloverEvent(87, 6900, { status: 'done', generation: 4, nodeId: 'n_0004' }),
+  ];
+  assert.deepEqual(correlateSegmentsForGoal(lateActiveGoal, [], historicalEvents), []);
+  assert.deepEqual(correlateSegmentsForGoal(resumedGoal, [], historicalEvents), ['n_0002', 'n_0004']);
+
+  // Intervening explicit session reset between n_0002 (seq 27) and n_0003 (coveredFromSeq 42..54):
   // pre-reset goal active only during seq 30..38 MUST NOT correlate with post-reset rollover n_0003!
   const preResetOnlyGoal: GoalEntry = {
     id: 'goal_pre_reset',
-    title: 'Before /reset',
+    title: 'Before reset',
     state: 'parked',
     updatedAt: 3600,
     startSeq: 30,
@@ -117,42 +104,30 @@ test('correlateSegmentsForGoal matches exact active intervals across Hebi8 segme
   };
   const postResetGoal: GoalEntry = {
     id: 'goal_post_reset',
-    title: 'After /reset',
+    title: 'After reset',
     state: 'active',
     updatedAt: 4500,
     startSeq: 44,
     activeIntervals: [{ fromSeq: 44, fromMs: 4500 }],
   };
-  const runsWithReset: SessionRolloverRunView[] = [
-    {
-      runId: 'rov_before_reset',
-      trigger: 'auto',
+  const eventsWithReset: EventRecord[] = [
+    mkRolloverEvent(27, 2300, {
       status: 'done',
       generation: 2,
       nodeId: 'n_0002',
-      anchorCreatedAt: 2200,
-      updatedAt: 2300,
-      firstSeq: 25,
-      lastSeq: 27,
       coveredFromSeq: 1,
       coveredToSeq: 24,
-    },
-    {
-      runId: 'rov_after_reset',
-      trigger: 'manual',
+    }),
+    mkRolloverEvent(57, 5300, {
       status: 'done',
       generation: 3,
       nodeId: 'n_0003',
-      anchorCreatedAt: 5200,
-      updatedAt: 5300,
-      firstSeq: 55,
-      lastSeq: 57,
       coveredFromSeq: 42,
       coveredToSeq: 54,
-    },
+    }),
   ];
-  assert.deepEqual(correlateSegmentsForGoal(preResetOnlyGoal, [], runsWithReset), []);
-  assert.deepEqual(correlateSegmentsForGoal(postResetGoal, [], runsWithReset), ['n_0003']);
+  assert.deepEqual(correlateSegmentsForGoal(preResetOnlyGoal, [], eventsWithReset), []);
+  assert.deepEqual(correlateSegmentsForGoal(postResetGoal, [], eventsWithReset), ['n_0003']);
 });
 
 test('clampNodeTags and milestone presets enforce <= 6 deduplicated tags and non-polling barrier/gate contracts', () => {

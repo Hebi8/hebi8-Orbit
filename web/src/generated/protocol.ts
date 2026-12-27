@@ -177,12 +177,6 @@ export type Hebi8SummaryQuality = (typeof Hebi8SummaryQualityValues)[number];
 export const AgentAuthStatusValues = ["starting", "auth_methods", "authorization", "input_required", "authenticated", "cancelled", "error"] as const;
 export type AgentAuthStatus = (typeof AgentAuthStatusValues)[number];
 
-export const SessionRolloverTriggerValues = ["manual", "auto", "recovery"] as const;
-export type SessionRolloverTrigger = (typeof SessionRolloverTriggerValues)[number];
-
-export const SessionRolloverStatusValues = ["sealing", "sealed", "switching", "done", "failed", "interrupted"] as const;
-export type SessionRolloverStatus = (typeof SessionRolloverStatusValues)[number];
-
 export const WorkspacePresenceStatusValues = ["online", "sleeping", "away", "focus"] as const;
 export type WorkspacePresenceStatus = (typeof WorkspacePresenceStatusValues)[number];
 
@@ -844,62 +838,6 @@ export interface ContextUsage {
   updatedAt: number;
 }
 
-export interface SessionRolloverConfig {
-  enabled: boolean;
-  minTokens: number;
-  maxTokens: number;
-  windowRatio: number;
-  maxWindowRatio: number;
-  minDeltaTokens: number;
-}
-
-export interface SessionRolloverEventPayload {
-  runId: string;
-  trigger: SessionRolloverTrigger;
-  status: SessionRolloverStatus;
-  generation: number;
-  nodeId?: string;
-  title?: string;
-  tags?: string[];
-  summary?: string;
-  usedBefore?: number | null;
-  usedAfter?: number | null;
-  reason?: string;
-  coveredFromSeq?: number;
-  coveredToSeq?: number;
-  coveredFromMs?: number;
-  coveredToMs?: number;
-}
-
-export interface TaskRolloverSummary {
-  generation: number;
-  pendingSwitch: boolean;
-  status?: SessionRolloverStatus;
-  activeRunId?: string;
-}
-
-export interface SessionRolloverRunView {
-  runId: string;
-  trigger: SessionRolloverTrigger;
-  status: SessionRolloverStatus;
-  generation: number;
-  nodeId?: string;
-  title?: string;
-  tags?: string[];
-  summary?: string;
-  usedBefore?: number | null;
-  usedAfter?: number | null;
-  reason?: string;
-  anchorCreatedAt: number;
-  updatedAt: number;
-  firstSeq: number;
-  lastSeq: number;
-  coveredFromSeq?: number;
-  coveredToSeq?: number;
-  coveredFromMs?: number;
-  coveredToMs?: number;
-}
-
 export interface AttemptView {
   attemptId: string;
   taskId: string;
@@ -1123,8 +1061,6 @@ export interface TaskTimelineResponse {
   runtimeConfig?: Record<string, string>;
   contextUsage?: ContextUsage | null;
   tokenUsage?: TaskTokenUsageSummary | null;
-  rollover?: TaskRolloverSummary | null;
-  rolloverRuns?: SessionRolloverRunView[];
   reactionEvents?: EventRecord[];
   commands?: AgentSlashCommand[] | null;
   parentSummary?: ParentTaskRef | null;
@@ -1510,7 +1446,6 @@ export interface FollowupTaskResponse {
   attempt?: AttemptView | null;
   pendingInput?: PendingInput | null;
   pendingInputId?: string;
-  rollover?: TaskRolloverSummary | null;
   forkedTaskId?: string;
   dispatched: boolean;
 }

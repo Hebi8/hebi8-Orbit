@@ -155,7 +155,7 @@ hebi8-Orbit/
 │   └── gen-ts/                     # Go 协议类型 -> web/src/generated/protocol.ts 代码生成器
 ├── internal/
 │   ├── protocol/                   # 唯一状态机枚举、DTO、WS/API 帧与配置定义（go generate 入口）
-│   ├── store/                      # ncruces/go-sqlite3 WAL、schema 迁移、tasks/attempts/children/bus/hebi8/project_composition/onboarding/outbox/pending_inputs/rollover/continuity/approvals
+│   ├── store/                      # ncruces/go-sqlite3 WAL、schema 迁移、tasks/attempts/children/bus/hebi8/project_composition/onboarding/outbox/pending_inputs/continuity/approvals
 │   ├── hub/                        # HTTP/WS 网关、调度器、子会话唤醒 (child_wakeup)、BusBridge (托管 h8o-busd + WakeClaimLoop)、Hebi8 Fold-Rollover 线、配对认证、Git Smart HTTP、RyugiBridge、SSH 配置与部署
 │   ├── runner/                     # ACP 驱动 (agy/claude/codex)、每会话串行锁、Swarm 观测、本地 Outbox、Worktree、Agent 自动探测/装桥、Unix Socket 代理
 │   ├── mcpserver/                  # 内置 10 工具 stdio MCP Server（5 orbit_* + 5 bus_*，转发至本地 Runner Unix Socket）

@@ -4,15 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 
+	"github.com/Hebi8/hebi8-Orbit/internal/gitops"
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
@@ -186,5 +191,153 @@ func TestWorktreeFirstSessionFailurePreservesCheckoutForRetry(t *testing.T) {
 	next := worktreeTurn(t, env, first.TaskID, "", "read")
 	if next.State != protocol.AttemptSucceeded || next.WorktreePath != first.WorktreePath || next.ProviderSessionID == "" || next.OutputDeliveryID != "" {
 		t.Fatalf("retry lost prepared checkout: %+v", next)
+	}
+}
+
+func deliveryGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "user.name=Orbit Test", "-c", "user.email=user@example.com"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestWorktreeContinuationAfterUnpublishedCommit(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	frame := protocol.AttemptDispatchFrame{ProjectID: "demo-app", TaskID: "tsk_local", AttemptID: "att_initial", RepoPath: env.repoDir}
+	wt, base, err := runner.PrepareWorktree(t.Context(), frame, env.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliveryGit(t, wt, "commit", "--allow-empty", "-m", "Unpublished work")
+	head := deliveryGit(t, wt, "rev-parse", "HEAD")
+	frame.AttemptID, frame.WorktreePath, frame.ExpectedSessionCWD, frame.BaseSHA = "att_next", wt, wt, base
+	if _, _, err := runner.PrepareWorktree(t.Context(), frame, env.dataDir); err == nil || !strings.Contains(err.Error(), "ERR_WORKTREE_SHA_MISMATCH") {
+		t.Fatalf("fresh attempt accepted unpublished work: %v", err)
+	}
+	for _, sid := range []string{"prov_live", ""} {
+		frame.ProviderSessionID, frame.ReuseWorktree = sid, sid == ""
+		got, gotBase, err := runner.PrepareWorktree(t.Context(), frame, env.dataDir)
+		if err != nil || got != wt || gotBase != base || deliveryGit(t, wt, "rev-parse", "HEAD") != head {
+			t.Fatalf("continuation with provider=%q: path=%s base=%s err=%v", sid, got, gotBase, err)
+		}
+	}
+}
+
+func TestInputDeliveryIncrementalDownloadAndLocalReuse(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	ctx := t.Context()
+	repo := env.repoDir
+	initial := deliveryGit(t, repo, "rev-parse", "HEAD")
+	// The large, incompressible file belongs to the shared history only.
+	history := make([]byte, 256<<10)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(history)
+	if err := os.WriteFile(filepath.Join(repo, "history.bin"), history, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deliveryGit(t, repo, "add", "history.bin")
+	deliveryGit(t, repo, "commit", "-m", "Shared history")
+	base := deliveryGit(t, repo, "rev-parse", "HEAD")
+	publisher := filepath.Join(env.tmpDir, "publisher")
+	deliveryGit(t, repo, "clone", "--no-local", repo, publisher)
+	deliveryGit(t, publisher, "rm", "history.bin")
+	deliveryGit(t, publisher, "commit", "-m", "Remove historical file")
+	head := deliveryGit(t, publisher, "rev-parse", "HEAD")
+	deliveryGit(t, repo, "commit", "--allow-empty", "-m", "Divergent local branch")
+	localHead := deliveryGit(t, repo, "rev-parse", "HEAD")
+	proj, err := env.st.GetProject(ctx, "demo-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gitops.PushDeliveryRef(ctx, publisher, proj.MirrorBarePath, "dlv_target", head); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitops.PushDeliveryRef(ctx, repo, proj.MirrorBarePath, "dlv_other", localHead); err != nil {
+		t.Fatal(err)
+	}
+
+	const endpoint = "/api/runner/projects/demo-app/deliveries/dlv_target/bundle"
+	headers := map[string]string{"X-Orbit-Machine-Id": "mac-node", "Authorization": "Bearer " + env.remoteTok}
+	fullSize := 0
+	for _, query := range []string{
+		"", "?have=" + head, "?have=" + localHead + "&have=--all&have=" + strings.Repeat("f", 40),
+		"?have=" + strings.Repeat(head+"&have=", 16) + base,
+	} {
+		resp, body := env.apiReq(http.MethodGet, endpoint+query, nil, headers)
+		if resp.StatusCode != http.StatusOK || len(body) < len(history) {
+			t.Fatalf("expected full bundle for %q: status=%d bytes=%d", query, resp.StatusCode, len(body))
+		}
+		fullSize = len(body)
+	}
+
+	type transfer struct {
+		have []string
+		size int
+	}
+	transfers := make(chan transfer, 4)
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		rec := httptest.NewRecorder()
+		env.srv.Handler().ServeHTTP(rec, req)
+		transfers <- transfer{req.URL.Query()["have"], rec.Body.Len()}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	t.Cleanup(h.Close)
+	r, err := runner.New(ctx, runner.Config{
+		MachineID: "mac-node", DataDir: env.dataDir, SocketPath: "none", Driver: NewFakeAcpDriver(),
+		HubHTTPURL: h.URL, BearerToken: env.remoteTok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	frame := protocol.AttemptDispatchFrame{
+		TaskID: "tsk_review", AttemptID: "att_review", ProjectID: proj.ProjectID, LeaseToken: "lease_review",
+		Adapter: protocol.AdapterAgy, WBSessionID: "ses_review", Prompt: "Review delivery",
+		RepoPath: repo, BaseSHA: initial, DefaultBranch: proj.DefaultBranch, MirrorBarePath: "orbit-hub://demo-app",
+		InputDelivery: &protocol.InputDeliveryRef{
+			DeliveryID: "dlv_target", GitRef: "refs/orbit/deliveries/dlv_target", HeadSHA: head, ReviewBaseSHA: base,
+		},
+	}
+	dispatch := func() string {
+		t.Helper()
+		r.HandleDispatch(frame)
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := r.WaitAttemptDone(wait, frame.AttemptID); err != nil {
+			t.Fatal(err)
+		}
+		_, _, cwd, _ := r.SessionStateSnapshot(frame.WBSessionID)
+		if cwd == "" || deliveryGit(t, cwd, "rev-parse", "HEAD") != head {
+			_, items, _ := r.Outbox().ReadUnacked(ctx, frame.AttemptID, 0, 10)
+			t.Fatalf("expected checkout at delivery HEAD: %v", items)
+		}
+		return cwd
+	}
+	wt := dispatch()
+	if len(transfers) != 1 {
+		t.Fatalf("expected one bundle download, got %d", len(transfers))
+	}
+	got := <-transfers
+	t.Logf("full=%d bytes, incremental=%d bytes", fullSize, got.size)
+	if len(got.have) != 3 || !slices.Contains(got.have, localHead) || !slices.Contains(got.have, base) ||
+		!slices.Contains(got.have, initial) || got.size >= fullSize/10 {
+		t.Fatalf("unexpected incremental transfer: %+v", got)
+	}
+	if ref := deliveryGit(t, repo, "rev-parse", "refs/orbit/remote/dlv_target"); ref != head {
+		t.Fatalf("fetched ref=%s, want %s", ref, head)
+	}
+
+	frame.AttemptID, frame.WBSessionID = "att_cached", "ses_cached"
+	frame.RepoPath, frame.WorktreePath, frame.ExpectedSessionCWD, frame.ReuseWorktree = "", wt, wt, true
+	if dispatch() != wt || len(transfers) != 0 {
+		t.Fatal("cached worktree should be reused without any bundle request")
 	}
 }

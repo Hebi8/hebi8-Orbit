@@ -41,7 +41,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
   const goalsByTask = new Map<string, GoalEntry[]>();
   const reactionActions = new Map<string, { event: EventRecord; msgId: string }>();
   const seenByTask: Record<string, number> = {};
-  const rollover = { enabled: true, minTokens: 300_000, maxTokens: 350_000, windowRatio: .4, maxWindowRatio: .75, minDeltaTokens: 80_000 };
   let previewPasskeyEnrolled = false;
   const previewPendingArm: { requestId: string; machineId: string; machineName: string; state: string; expiresAt: number; passkeyEnrolled: boolean; rpId?: string }[] = [];
 
@@ -1209,8 +1208,6 @@ export function createPreviewApi(now = Date.now(), pureHub = false) {
       }
       return structuredClone({ seenTasks: out, ...(updated.length > 0 && { updated }) });
     },
-    async getRolloverSettings() { return { ...rollover }; },
-    async updateRolloverSettings(input) { Object.assign(rollover, input); return { ...rollover }; },
     async getFleetUpdateStatus() { return structuredClone(fleet); },
     async checkFleetUpdate() {
       fleet.latest = {

@@ -35,7 +35,6 @@ import { useResting, toast, useWorkbenchStore } from '../store/useWorkbenchStore
 import { Composer, type SessionComposerProps } from './Composer';
 import { Minimap } from './Minimap';
 import { QueueBubbles } from './QueueBubbles';
-import { resolveSessionRolloverDividers, RolloverDivider, type RolloverDividerItem } from './RolloverDivider';
 import { ChildReceiptCommRail, InboundCommRail, Turn, WakeupRail } from './Turn';
 import { WorkerStream } from './WorkerStream';
 import { ScrollToBottomPill } from './ScrollToBottomPill';
@@ -928,23 +927,6 @@ export function SessionConversation({
     return { standaloneReceiptsBeforeAttemptId: before, tailStandaloneReceipts: tail };
   }, [task.projectId, tl.attempts, tl.events]);
 
-  const { rolloverBeforeAttemptId, tailRollovers } = useMemo(() => {
-    const items = resolveSessionRolloverDividers(tl.rolloverRuns, tl.events);
-    const before = new Map<string, RolloverDividerItem[]>();
-    const tail: RolloverDividerItem[] = [];
-    for (const item of items) {
-      const nextAtt = tl.attempts.find((a) => a.startedAt > item.anchorCreatedAt);
-      if (nextAtt) {
-        const list = before.get(nextAtt.attemptId) ?? [];
-        list.push(item);
-        before.set(nextAtt.attemptId, list);
-      } else {
-        tail.push(item);
-      }
-    }
-    return { rolloverBeforeAttemptId: before, tailRollovers: tail };
-  }, [tl.rolloverRuns, tl.events, tl.attempts]);
-
   const isPA = task.projectId === PA_PROJECT_ID;
   const hasFoldableWakeups = useMemo(
     () => isPA || tl.attempts.some((a) => a.turnPresenceMode === 'subscribed_wakeup'),
@@ -998,7 +980,6 @@ export function SessionConversation({
           attempt: AttemptView;
           index: number;
           beforeReceipts: ReceiptItem[];
-          beforeRollovers: RolloverDividerItem[];
           afterDividers: FoldDividerInfo[];
         }
       | {
@@ -1006,7 +987,6 @@ export function SessionConversation({
           key: string;
           items: { attempt: AttemptView; index: number }[];
           beforeReceipts: ReceiptItem[];
-          beforeRollovers: RolloverDividerItem[];
           afterDividers: FoldDividerInfo[];
         };
 
@@ -1043,9 +1023,8 @@ export function SessionConversation({
     for (let i = 0; i < tl.attempts.length; i++) {
       const a = tl.attempts[i];
       const beforeReceipts = standaloneReceiptsBeforeAttemptId.get(a.attemptId) ?? [];
-      const beforeRollovers = rolloverBeforeAttemptId.get(a.attemptId) ?? [];
       const afterDividers = foldDividersByAttemptId.get(a.attemptId) ?? [];
-      const hasBeforeBarrier = beforeReceipts.length > 0 || beforeRollovers.length > 0;
+      const hasBeforeBarrier = beforeReceipts.length > 0;
       const canFoldSilent = isPA || a.turnPresenceMode === 'subscribed_wakeup';
       const cachedRaw = canFoldSilent
         ? qc.getQueryData<EventRecord[]>(['attempt-raw', a.attemptId]) ?? tl.recentAttemptRaw?.[a.attemptId]
@@ -1063,7 +1042,6 @@ export function SessionConversation({
             key: `patrol-${a.attemptId}`,
             items: [{ attempt: a, index: i }],
             beforeReceipts,
-            beforeRollovers,
             afterDividers: [],
           };
         } else {
@@ -1083,7 +1061,6 @@ export function SessionConversation({
         attempt: a,
         index: i,
         beforeReceipts,
-        beforeRollovers,
         afterDividers,
       });
     }
@@ -1095,7 +1072,6 @@ export function SessionConversation({
     qc,
     tl,
     standaloneReceiptsBeforeAttemptId,
-    rolloverBeforeAttemptId,
     foldDividersByAttemptId,
   ]);
 
@@ -1242,7 +1218,7 @@ export function SessionConversation({
             )}
             <div className="tl" ref={tlRef}>
               {!task.parentTaskId && task.projectId !== PA_PROJECT_ID && !compact && !inDrawer && (
-                <GoalTrailPanel taskId={taskId} rolloverRuns={tl.rolloverRuns} displayOnly={displayOnly || !!task.archivedAt} />
+                <GoalTrailPanel taskId={taskId} events={tl.events} displayOnly={displayOnly || !!task.archivedAt} />
               )}
               {tl.attempts.length === 0 && (
                 emptySlot ? (
@@ -1289,9 +1265,6 @@ export function SessionConversation({
                       onOpenChild={onOpenChild}
                     />
                   ))}
-                  {entry.beforeRollovers.map((item) => (
-                    <RolloverDivider key={item.runId} item={item} />
-                  ))}
                   {entry.kind === 'silentPatrol' ? (
                     <SilentPatrolGroup
                       groupId={entry.key}
@@ -1327,9 +1300,6 @@ export function SessionConversation({
                   machines={boot?.machines}
                   onOpenChild={onOpenChild}
                 />
-              ))}
-              {tailRollovers.map((item) => (
-                <RolloverDivider key={item.runId} item={item} />
               ))}
               <QueueBubbles
                 taskId={taskId}

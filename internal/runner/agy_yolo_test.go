@@ -2,7 +2,9 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -375,5 +377,348 @@ func TestSweepRetiredDriversDoesNotCloseSessionBeforeSwarmMonitoringOrFinalize(t
 	r.completeInMemoryFinalize(att, protocol.AttemptSucceeded)
 	if yolo1.closedSessions == 0 || yolo1.closedDriver == 0 {
 		t.Fatalf("retired yolo1 did not close after completeInMemoryFinalize: sessions=%d driver=%d", yolo1.closedSessions, yolo1.closedDriver)
+	}
+}
+
+func TestRunnerForceNewProviderSessionRespectsWorkerCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+
+	var promptSessions []acp.SessionId
+	drv := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("mode", catMode, "default", "default", "auto"),
+			},
+			onPrompt: func(_ context.Context, sid acp.SessionId, _, _ string) (acp.PromptResponse, error) {
+				promptSessions = append(promptSessions, sid)
+				return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+			},
+		},
+		skip: false,
+	}
+
+	// Enforce MaxLiveWorkers=1 to prove ForceNewProviderSession closes the existing slot BEFORE
+	// reserving a worker slot and never deadlocks.
+	r, err := New(ctx, Config{
+		MachineID:      "hub-node",
+		DataDir:        t.TempDir(),
+		SocketPath:     "none",
+		MaxLiveWorkers: 1,
+		Drivers:        map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drv},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:     "att_force_1",
+		TaskID:        "tsk_force_1",
+		ProjectID:     protocol.ScratchProjectID,
+		WBSessionID:   "ses_force_1",
+		LeaseToken:    "tok_1",
+		Adapter:       protocol.AdapterAgy,
+		Prompt:        "first turn",
+		DesiredConfig: map[string]string{"mode": "default"},
+	})
+	if err := r.WaitAttemptDone(ctx, "att_force_1"); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if len(promptSessions) != 1 || drv.newSessions != 1 {
+		t.Fatalf("expected 1 session after turn 1, got prompts=%v newSessions=%d", promptSessions, drv.newSessions)
+	}
+	firstSID := promptSessions[0]
+	slotCWD := r.getOrCreateSessionSlot("ses_force_1").cwd
+
+	// Turn 2: ForceNewProviderSession=true even if stale ProviderSessionID is passed ->
+	// must close old session and open a fresh NewSession without deadlocking MaxLiveWorkers=1!
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:               "att_force_2",
+		TaskID:                  "tsk_force_1",
+		ProjectID:               protocol.ScratchProjectID,
+		WBSessionID:             "ses_force_1",
+		ProviderSessionID:       string(firstSID),
+		WorktreePath:            slotCWD,
+		ForceNewProviderSession: true,
+		LeaseToken:              "tok_2",
+		Adapter:                 protocol.AdapterAgy,
+		Prompt:                  "second turn fresh session",
+		DesiredConfig:           map[string]string{"mode": "default"},
+	})
+	if err := r.WaitAttemptDone(ctx, "att_force_2"); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if len(promptSessions) != 2 || promptSessions[1] == firstSID {
+		t.Fatalf("ForceNewProviderSession must open a new ACP session distinct from %q, got %v", firstSID, promptSessions)
+	}
+	if drv.newSessions != 2 || drv.closedSessions == 0 {
+		t.Fatalf("expected 2 NewSession calls and >=1 CloseSession call, got new=%d closed=%d", drv.newSessions, drv.closedSessions)
+	}
+}
+
+type failingLoadStubDriver struct {
+	*agyYoloStubDriver
+	resumeCalls int
+	loadCalls   int
+}
+
+func (f *failingLoadStubDriver) SupportsResume() bool { return true }
+func (f *failingLoadStubDriver) SupportsLoad() bool   { return true }
+
+func (f *failingLoadStubDriver) ResumeSession(_ context.Context, _ acp.SessionId, _ string) (acp.ResumeSessionResponse, error) {
+	f.resumeCalls++
+	return acp.ResumeSessionResponse{}, errors.New("provider session resume expired")
+}
+
+func (f *failingLoadStubDriver) LoadSession(_ context.Context, _ acp.SessionId, _ string) (acp.LoadSessionResponse, error) {
+	f.loadCalls++
+	return acp.LoadSessionResponse{}, errors.New("provider session evicted")
+}
+
+// When LoadSession fails and Runner falls back to NewSession, it MUST send
+// FallbackFreshPrompt (the bundled fresh Working View opening) instead of the bare incremental prompt.
+func TestRunnerLoadSessionFallbackUsesFallbackFreshPrompt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+
+	var gotPrompts []string
+	base := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("mode", catMode, "default", "default", "auto"),
+			},
+			onPrompt: func(_ context.Context, _ acp.SessionId, _, prompt string) (acp.PromptResponse, error) {
+				gotPrompts = append(gotPrompts, prompt)
+				return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+			},
+		},
+	}
+	drv := &failingLoadStubDriver{agyYoloStubDriver: base}
+
+	r, err := New(ctx, Config{
+		MachineID:      "hub-node",
+		DataDir:        t.TempDir(),
+		SocketPath:     "none",
+		MaxLiveWorkers: 2,
+		Drivers:        map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drv},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(context.Background()) }()
+
+	workDir := t.TempDir()
+	fallbackPrompt := "<session_recovery_opening task_id=\"tsk_fb\" reason=\"resume_fallback\" view=\"working_view_v1\">\n## 2. Confirmed Active Boundaries & Overrides\n- [restrict · nav] Keep sidebar\n</session_recovery_opening>\n\ncontinue"
+	r.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:           "att_fb_load",
+		TaskID:              "tsk_fb",
+		ProjectID:           "demo-folder",
+		WBSessionID:         "ses_fb_load",
+		ProviderSessionID:   "prov_evicted_1",
+		ExpectedSessionCWD:  workDir,
+		IsPlainFolder:       true,
+		Isolation:           protocol.IsolationInPlace,
+		WorktreePath:        workDir,
+		LeaseToken:          "tok_fb_1",
+		Adapter:             protocol.AdapterAgy,
+		Prompt:              "continue",
+		FallbackFreshPrompt: fallbackPrompt,
+		DesiredConfig:       map[string]string{"mode": "default"},
+	})
+	if err := r.WaitAttemptDone(ctx, "att_fb_load"); err != nil {
+		t.Fatalf("WaitAttemptDone: %v", err)
+	}
+	if drv.loadCalls != 1 {
+		t.Fatalf("expected 1 LoadSession attempt before fallback, got %d", drv.loadCalls)
+	}
+	if drv.newSessions != 1 {
+		t.Fatalf("expected 1 fallback NewSession, got %d", drv.newSessions)
+	}
+	if len(gotPrompts) != 1 || !strings.Contains(gotPrompts[0], "<session_recovery_opening") || !strings.Contains(gotPrompts[0], "Keep sidebar") {
+		t.Fatalf("expected LoadSession -> NewSession fallback to send FallbackFreshPrompt, got %+v", gotPrompts)
+	}
+}
+
+func TestRunnerTemporaryMediumThoughtLevelClampAndFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	catMode := acp.SessionConfigOptionCategoryMode
+	catEffort := acp.SessionConfigOptionCategoryThoughtLevel
+
+	// Case 1: Adapter advertises [low, medium, high] with current=high -> clamps to medium and restores high.
+	drvMed := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("thought_level", catEffort, "high", "low", "medium", "high"),
+			},
+		},
+	}
+	r1, err := New(ctx, Config{
+		MachineID:  "hub-node",
+		DataDir:    t.TempDir(),
+		SocketPath: "none",
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvMed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r1.Close(context.Background()) }()
+
+	desired := map[string]string{"thought_level": "high"}
+	r1.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_med",
+		TaskID:                "tsk_voice_med",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_med",
+		LeaseToken:            "tok_med",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn",
+		DesiredConfig:         desired,
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r1.WaitAttemptDone(ctx, "att_voice_med"); err != nil {
+		t.Fatalf("medium voice turn: %v", err)
+	}
+	if desired["thought_level"] != "high" {
+		t.Fatalf("DesiredConfig mutated: %+v", desired)
+	}
+	sawMed, sawRestore := false, false
+	for _, c := range drvMed.setConfigCalls {
+		if c.id == "thought_level" && c.val == "medium" {
+			sawMed = true
+		} else if sawMed && c.id == "thought_level" && c.val == "high" {
+			sawRestore = true
+		}
+	}
+	if !sawMed || !sawRestore {
+		t.Fatalf("expected medium -> restore high sequence, got %+v", drvMed.setConfigCalls)
+	}
+
+	// Case 2: Adapter advertises [low, high] (no medium) with current=low & empty DesiredConfig -> NEVER raises low!
+	drvLow := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("thought_level", catEffort, "low", "low", "high"),
+			},
+		},
+	}
+	r2, err := New(ctx, Config{
+		MachineID:  "hub-node",
+		DataDir:    t.TempDir(),
+		SocketPath: "none",
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvLow},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r2.Close(context.Background()) }()
+
+	r2.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_low_stay",
+		TaskID:                "tsk_voice_low_stay",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_low_stay",
+		LeaseToken:            "tok_low",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn on low default",
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r2.WaitAttemptDone(ctx, "att_voice_low_stay"); err != nil {
+		t.Fatalf("low default voice turn: %v", err)
+	}
+	if len(drvLow.setConfigCalls) != 0 {
+		t.Fatalf("expected zero SetConfigOption calls when session is already low, got %+v", drvLow.setConfigCalls)
+	}
+
+	// Case 3: Adapter advertises ONLY higher levels [xhigh, max] with current=xhigh and TemporaryThoughtLevel="medium" ->
+	// must NOT fall back to allowed[0] or raise effort; leaves current value untouched.
+	drvHighOnly := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("thought_level", catEffort, "xhigh", "xhigh", "max"),
+			},
+		},
+	}
+	r3, err := New(ctx, Config{
+		MachineID:  "hub-node",
+		DataDir:    t.TempDir(),
+		SocketPath: "none",
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvHighOnly},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r3.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r3.Close(context.Background()) }()
+
+	r3.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_high_only",
+		TaskID:                "tsk_voice_high_only",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_high_only",
+		LeaseToken:            "tok_high_only",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn on high-only adapter",
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r3.WaitAttemptDone(ctx, "att_voice_high_only"); err != nil {
+		t.Fatalf("high-only voice turn: %v", err)
+	}
+	if len(drvHighOnly.setConfigCalls) != 0 {
+		t.Fatalf("expected zero SetConfigOption calls when adapter has no <=medium option, got %+v", drvHighOnly.setConfigCalls)
+	}
+
+	// Case 4: Adapter advertises ONLY mode (no thought_level / effort option) -> TemporaryThoughtLevel skips cleanly.
+	drvNoEffort := &agyYoloStubDriver{
+		stubAdapterDriver: &stubAdapterDriver{
+			sessionOpts: []acp.SessionConfigOption{
+				makeSelectOpt("mode", catMode, "default", "default", "auto"),
+			},
+		},
+	}
+	r4, err := New(ctx, Config{
+		MachineID:  "hub-node",
+		DataDir:    t.TempDir(),
+		SocketPath: "none",
+		Drivers:    map[protocol.Adapter]AcpAdapterDriver{protocol.AdapterAgy: drvNoEffort},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r4.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r4.Close(context.Background()) }()
+
+	r4.HandleDispatch(protocol.AttemptDispatchFrame{
+		AttemptID:             "att_voice_no_effort",
+		TaskID:                "tsk_voice_no_effort",
+		ProjectID:             protocol.ScratchProjectID,
+		WBSessionID:           "ses_voice_no_effort",
+		LeaseToken:            "tok_no_effort",
+		Adapter:               protocol.AdapterAgy,
+		Prompt:                "voice turn on adapter without effort option",
+		DesiredConfig:         map[string]string{"mode": "default"},
+		TemporaryThoughtLevel: "medium",
+	})
+	if err := r4.WaitAttemptDone(ctx, "att_voice_no_effort"); err != nil {
+		t.Fatalf("no-effort adapter voice turn: %v", err)
 	}
 }

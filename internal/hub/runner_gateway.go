@@ -779,14 +779,13 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.UpdateMachineOS(r.Context(), hello.MachineID, hello.OS)
 	}
 	reconciledTaskIDs := s.publishRunnerReconcileEvents(recRes.Events)
-	// Synchronize busd presence & orphaned rollover runs IMMEDIATELY after SQLite reconciliation commits,
+	// Synchronize busd presence IMMEDIATELY after SQLite reconciliation commits,
 	// before any fallible approval marking or hub.welcome write can return early and leave presence stale.
 	for _, notice := range recRes.SteerTasksToConsume {
 		if notice.TaskID != "" {
 			reconciledTaskIDs = append(reconciledTaskIDs, notice.TaskID)
 		}
 	}
-	s.recoverOrphanedRolloverRuns(r.Context())
 	if len(reconciledTaskIDs) > 0 {
 		s.syncBusTaskTreeFromStore(r.Context(), reconciledTaskIDs)
 	}
@@ -951,7 +950,6 @@ func (s *Server) handleRunnerWS(w http.ResponseWriter, r *http.Request) {
 	s.dispatchPendingLeasedForMachine(ctx, hello.MachineID)
 
 	// Re-sync busd presence after queue drain / pending leased dispatch on reconnect.
-	s.recoverOrphanedRolloverRuns(ctx)
 	if recRes.FinalizedExpiredCount > 0 {
 		s.triggerDeferredOrchestrationRecoveryAsync()
 	}
@@ -1164,7 +1162,7 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 		} else if ingestRes.ExpiredDuringIngest {
 			// Wave 3C-1: Frame receipt detected lease expiry inside IngestOutboxBatch.
 			// Even though frames routed to late_history, the expiry transition itself MUST
-			// clean staged reminders, notify child progress, and sync mailbox presence (via rollover hooks below)!
+			// clean staged reminders, notify child progress, and sync mailbox presence via post-ingest hooks!
 			if s.bus != nil && ingestRes.TerminalAttemptID != "" {
 				s.bus.discardStagedPresenceReminder(ingestRes.TerminalAttemptID)
 			}
@@ -1216,9 +1214,16 @@ func (s *Server) handleRunnerFrame(ctx context.Context, rc *runnerConn, kind pro
 			}
 		}
 
-		// Linear session rollover hooks (usage/compact tracking, hidden :seal/:renew completion,
-		// B9 auto queue drain, and proactive end-of-turn auto-rollover).
-		s.onOutboxBatchRolloverHooks(ctx, batch.AttemptID, ingestRes)
+		// Normal attempt finished: pop queued inputs FIRST (B9), then sync mailbox presence if idle.
+		if ingestRes.TaskID != "" {
+			consumed := false
+			if ingestRes.AutoConsumeQueue {
+				consumed = s.consumeAndDispatchNextPendingInput(ctx, ingestRes.TaskID, ingestRes.SteerInputID)
+			}
+			if !consumed && ingestRes.TerminalAttemptID != "" {
+				s.syncBusTaskPresenceFromStore(ctx, ingestRes.TaskID)
+			}
+		}
 
 	case protocol.RunnerMsgAgentsReport:
 		var rep protocol.RunnerAgentsReportFrame

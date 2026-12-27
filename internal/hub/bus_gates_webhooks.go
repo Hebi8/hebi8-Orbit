@@ -344,6 +344,27 @@ func (s *Server) webhookSpawnProject(ctx context.Context, projectID string, meta
 	return proj, nil
 }
 
+func dedupeNonEmptyStrings(items []string, limit int) []string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, v)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 func (s *Server) handleBusUpsertWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SourceID      string                `json:"source_id"`

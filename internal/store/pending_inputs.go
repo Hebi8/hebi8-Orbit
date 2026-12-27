@@ -205,7 +205,6 @@ type PendingInputRoute struct {
 	Anchor                 *protocol.ProjectAnchorConfig `json:"anchor,omitempty"`
 	ForceNewSession        bool                          `json:"forceNewSession,omitempty"`
 	PreserveWorktree       bool                          `json:"preserveWorktree,omitempty"`
-	RolloverFallbackHeader string                        `json:"rolloverFallbackHeader,omitempty"`
 	DisableBusMirror       bool                          `json:"disableBusMirror,omitempty"`
 	TriggerKind            protocol.TriggerKind          `json:"triggerKind,omitempty"`
 	ActorKind              protocol.ActorKind            `json:"actorKind,omitempty"`
@@ -231,7 +230,6 @@ var reservedQueuePayloadKeys = map[string]bool{
 	"anchor":                 true,
 	"forceNewSession":        true,
 	"preserveWorktree":       true,
-	"rolloverFallbackHeader": true,
 	"actorKind":              true,
 	"actorId":                true,
 	"initiatorActorKind":     true,

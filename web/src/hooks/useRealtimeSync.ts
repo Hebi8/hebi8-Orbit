@@ -10,7 +10,7 @@ import type {
   WSServerMessage,
 } from '../generated/protocol';
 import { api, getStoredClientToken, getStoredDevToken, isDesktopShell } from '../lib/api';
-import { applyHebi8FoldToTimelineCache, applyRolloverEventToTimelineCache } from '../lib/contextUsage';
+import { applyHebi8FoldToTimelineCache } from '../lib/contextUsage';
 import { attemptWatchRegistry, isStreamableRawACPEvent, mergeAttemptRawEvents } from '../lib/attemptStream';
 import { PA_PROJECT_ID } from '../lib/format';
 import { getLastReadHubSeq, getSnapshotSummary } from '../lib/freshness';
@@ -178,17 +178,6 @@ export function useRealtimeSync(snapshotSeq: number | undefined) {
             void queryClient.cancelQueries({ queryKey: ['task-timeline', ev.taskId] });
             queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) =>
               applyHebi8FoldToTimelineCache(prev, ev),
-            );
-          }
-        } else if (ev.taskId && ev.kind === 'session.rollover') {
-          const curTl = queryClient.getQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId]);
-          const coveredBySnapshot = typeof curTl?.snapshotSeq === 'number' && curTl.snapshotSeq >= ev.seq;
-          if (!coveredBySnapshot) {
-            if (ev.payload?.status === 'done') {
-              void queryClient.cancelQueries({ queryKey: ['task-timeline', ev.taskId] });
-            }
-            queryClient.setQueryData<TaskTimelineResponse>(['task-timeline', ev.taskId], (prev) =>
-              applyRolloverEventToTimelineCache(prev, ev).next,
             );
           }
         } else if (ev.taskId && ev.kind === 'task.renamed') {

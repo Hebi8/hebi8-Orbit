@@ -525,7 +525,7 @@ func (s *Server) resolveWorktreeRoot(proj protocol.ProjectView, anchor protocol.
 }
 
 func isHumanPresentAttempt(att store.AttemptRecord, parentTaskID string) bool {
-	if att.TriggerKind.IsInternalRollover() || att.TriggerKind == protocol.TriggerChildResult {
+	if att.TriggerKind == protocol.TriggerChildResult {
 		return false
 	}
 	if strings.TrimSpace(att.BusWakeReason) != "" || strings.TrimSpace(att.BusWakeTicketID) != "" {
@@ -827,11 +827,6 @@ func (s *Server) buildSessionRecoveryPrompt(
 ) (string, error) {
 	open := fmt.Sprintf("<session_recovery_opening task_id=\"%s\" reason=\"%s\" view=\"working_view_v1\">\n", att.TaskID, reason)
 	closeTag := "\n</session_recovery_opening>\n\n"
-	if rec.Generation > 0 {
-		open = fmt.Sprintf("<session_rollover_fallback generation=\"%d\" view=\"working_view_v1\">\n", rec.Generation) +
-			"Previous session context rolled over into this fresh ACP session (fallback mode). Continue seamlessly with the user's request below.\n\n"
-		closeTag = "\n</session_rollover_fallback>\n\n"
-	}
 
 	budget := WorkingViewMaxTotalUnits - EstimateContextUnits(open+closeTag)
 	prefix := strings.TrimSuffix(decorated, raw)
@@ -858,17 +853,13 @@ func (s *Server) buildSessionRecoveryPrompt(
 		budget -= prefixUnits
 	}
 	wv, err := s.AssembleWorkingView(ctx, WorkingViewRequest{
-		TaskID:                att.TaskID,
-		TargetAdapter:         att.Adapter,
-		Purpose:               "session_fallback",
-		ExcludeAttemptID:      att.AttemptID,
-		ExistingPromptText:    decorated + "\n" + systemPrompt,
-		MinAttemptNo:          rec.DeltaFloorAttemptNo,
-		UserHint:              rec.UserHint,
-		RolloverCard:          rec.Card,
-		RolloverCardPostReset: rec.DeltaFloorAttemptNo > 0 && rec.Card != nil,
-		RolloverSpine:         rec.Spine,
-		MaxTotalUnits:         budget,
+		TaskID:             att.TaskID,
+		TargetAdapter:      att.Adapter,
+		Purpose:            "session_fallback",
+		ExcludeAttemptID:   att.AttemptID,
+		ExistingPromptText: decorated + "\n" + systemPrompt,
+		MinAttemptNo:       rec.DeltaFloorAttemptNo,
+		MaxTotalUnits:      budget,
 	})
 	if err != nil {
 		return "", err
@@ -890,15 +881,14 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	undecoratedPrompt := strings.TrimSpace(meta.rawPrompt)
 	swarmIdleTimeoutMs := meta.swarmIdleTimeoutMs
 	explicitFullPermission := false
-	forceNewProviderSession := att.TriggerKind == protocol.TriggerRolloverRenew
-	preserveWorktree := att.TriggerKind == protocol.TriggerRolloverRenew
+	forceNewProviderSession := false
+	preserveWorktree := false
 	temporaryThoughtLevel := ""
-	rolloverFallbackHeader := ""
 	hasHebi8Opening := meta.hasHebi8Opening
 	seenPresenceAt := meta.presenceSeenAt
 	hebi8InboxShownSeqs := meta.hebi8InboxShownSeqs
 	// Only advance dispatchedDecisionSeq when this prompt ACTUALLY displays active decisions
-	// (never on leading '/' slash turns or internal :seal turns!).
+	// (never on leading '/' slash turns!).
 	var dispatchedDecisionSeq int64
 	var postResetDecResp protocol.TaskContextDecisionsResponse
 	postResetDecLoaded := false
@@ -941,12 +931,6 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			if pw, ok := tp["preserveWorktree"].(bool); ok && pw {
 				preserveWorktree = true
 			}
-			if tl, ok := tp["temporaryThoughtLevel"].(string); ok && strings.TrimSpace(tl) != "" {
-				temporaryThoughtLevel = strings.TrimSpace(tl)
-			}
-			if fh, ok := tp["rolloverFallbackHeader"].(string); ok && strings.TrimSpace(fh) != "" {
-				rolloverFallbackHeader = strings.TrimSpace(fh)
-			}
 			if gen, ok := tp["hebi8OpeningGeneration"].(float64); ok && gen > 0 {
 				hasHebi8Opening = true
 			}
@@ -974,26 +958,12 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 			}
 		}
 	}
-	// Live Working View rebuild at :renew dispatch time so fresh SQLite decisions, live Git/Bus state,
-	// reset floor, and target adapter native <spine_context> hook dedup are ALWAYS up to date.
-	if att.TriggerKind == protocol.TriggerRolloverRenew && strings.Contains(prompt, `view="working_view_v1"`) {
-		if roSt, rErr := s.store.GetTaskRolloverState(ctx, att.TaskID); rErr == nil && roSt.PendingSwitch != nil && isWorkingViewRolloverSwitch(roSt.PendingSwitch) {
-			if liveHandoff, _, ok := s.buildLiveRolloverPrompts(ctx, att.TaskID, roSt, *roSt.PendingSwitch, att.Adapter); ok {
-				prompt = liveHandoff
-			}
-		}
-	}
-	if att.TriggerKind == protocol.TriggerRolloverRenew {
-		if _, latestSeq := loadPostResetDecisions(); latestSeq > dispatchedDecisionSeq {
-			dispatchedDecisionSeq = latestSeq
-		}
-	}
 	rawUserPrompt := prompt
 	if (meta.promptPreDecorated || usedOverride) && undecoratedPrompt != "" && strings.HasSuffix(prompt, undecoratedPrompt) {
 		rawUserPrompt = undecoratedPrompt
 	}
 	isSlashPrompt := strings.HasPrefix(strings.TrimSpace(rawUserPrompt), "/")
-	if !att.TriggerKind.IsInternalRollover() && !meta.promptPreDecorated && !usedOverride {
+	if !meta.promptPreDecorated && !usedOverride {
 		dec, decErr := s.decorateAttemptPromptWithMeta(ctx, att, prompt, att.RefTasks)
 		if decErr != nil {
 			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", decErr
@@ -1018,7 +988,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	provSID := strings.TrimSpace(att.ProviderSessionID)
 	reuseWorktree := false
 	if att.SessionLocked || forceNewProviderSession {
-		// Never reuse a session locked after needs_verification / swarm_idle_timeout or forced rollover switch
+		// Never reuse a session locked after needs_verification / swarm_idle_timeout or explicit fresh session
 		provSID = ""
 		expectedCWD = ""
 	}
@@ -1045,7 +1015,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 		}
 		// Downward-only temporary medium effort clamp for voice turns to cut first-sound TTFT
 		// without ever raising an explicit low/minimal effort or mutating DesiredConfig.
-		if temporaryThoughtLevel == "" && !att.TriggerKind.IsInternalRollover() {
+		if temporaryThoughtLevel == "" {
 			eff := strings.ToLower(strings.TrimSpace(att.DesiredConfig["effort"]))
 			if eff == "" {
 				eff = strings.ToLower(strings.TrimSpace(att.DesiredConfig["thought_level"]))
@@ -1061,7 +1031,7 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 	turnPresence := ""
 	bargeInLine := ""
-	if !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
+	if !isSlashPrompt && !strings.HasPrefix(strings.TrimSpace(prompt), "/") {
 		if strings.TrimSpace(att.TriggerPayloadJSON) != "" {
 			var tp map[string]any
 			if json.Unmarshal([]byte(att.TriggerPayloadJSON), &tp) == nil {
@@ -1086,9 +1056,9 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 
 	baseDecoratedPrompt := prompt
-	canSync := !att.TriggerKind.IsInternalRollover() && !isSlashPrompt && !hasHebi8Opening &&
+	canSync := !isSlashPrompt && !hasHebi8Opening &&
 		!strings.HasPrefix(strings.TrimSpace(prompt), "/") && !forceNewProviderSession &&
-		rolloverFallbackHeader == "" && att.WBSessionID != ""
+		att.WBSessionID != ""
 	hasHandover := false
 	if canSync {
 		if att.AttemptNo > 1 {
@@ -1110,23 +1080,18 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 
 	fallbackFreshPrompt := ""
-	if rolloverFallbackHeader != "" && !att.TriggerKind.IsInternalRollover() {
-		prompt = rolloverFallbackHeader + "\n\n" + baseDecoratedPrompt
-		_, dispatchedDecisionSeq = loadPostResetDecisions()
-	}
-	liveFallback := strings.Contains(rolloverFallbackHeader, `view="working_view_v1"`) && !att.TriggerKind.IsInternalRollover()
 	if canSync && att.AttemptNo > 1 && provSID != "" {
 		// The Runner uses this alternate prompt only when resuming the provider fails.
 		fallbackFreshPrompt, _ = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "resume_fallback", store.SessionRecovery{})
-	} else if liveFallback || (canSync && att.AttemptNo > 1 && provSID == "" && !hasHandover) {
-		// A preparing failure can consume the held input without opening ACP. Rebuild
-		// the view directly on the next prompt, replacing any standalone decision delta.
+	} else if canSync && att.AttemptNo > 1 && provSID == "" && !hasHandover {
+		// A preparing failure can leave the workbench session without an initialized provider.
+		// Rebuild the working view directly on the next prompt, replacing any standalone decision delta.
 		rec, err := s.store.LoadSessionRecovery(ctx, att)
 		if err != nil {
 			return protocol.AttemptDispatchFrame{}, 0, nil, 0, "", err
 		}
 		decisions, latestSeq := loadPostResetDecisions()
-		hasHistory := rec.HasPriorTurn || rec.Card != nil || len(rec.Spine) > 0 || len(decisions.History) > 0
+		hasHistory := rec.HasPriorTurn || len(decisions.History) > 0
 		if att.AttemptNo > rec.DeltaFloorAttemptNo+1 && hasHistory {
 			prompt, err = s.buildSessionRecoveryPrompt(ctx, att, proj.SystemPrompt, baseDecoratedPrompt, rawUserPrompt, turnPresence, bargeInLine, "uninitialized_session_recovery", rec)
 			if err != nil {
@@ -1266,19 +1231,17 @@ func (s *Server) buildAttemptDispatchFrameWithMeta(
 	}
 
 	sysPromptAppend := buildOrbitSystemPromptAppendForMode(att.TaskID, att.ProjectID, att.AttemptID, isInPlace, proj.SystemPrompt, parentTaskID, delegatedRole, turnMode)
-	if voiceHumanTurn && !att.TriggerKind.IsInternalRollover() {
+	if voiceHumanTurn {
 		sysPromptAppend += "\n\n" + buildVoiceModeSystemPromptAppend(voiceSpokenLang)
 	}
-	if !att.TriggerKind.IsInternalRollover() {
-		if strings.TrimSpace(parentTaskID) != "" {
-			if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {
-				sysPromptAppend += "\n\n" + groupCtx
-			}
+	if strings.TrimSpace(parentTaskID) != "" {
+		if groupCtx := s.buildGroupSharedContext(ctx, parentTaskID, att.TaskID); groupCtx != "" {
+			sysPromptAppend += "\n\n" + groupCtx
 		}
-		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
-			if line := formatWorkspacePresenceLine(presence); line != "" {
-				sysPromptAppend += "\n\n" + line
-			}
+	}
+	if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
+		if line := formatWorkspacePresenceLine(presence); line != "" {
+			sysPromptAppend += "\n\n" + line
 		}
 	}
 
@@ -1461,7 +1424,6 @@ func (s *Server) reconcileTaskQueueAfterEdit(ctx context.Context, taskID string)
 }
 
 func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID, preferredInputID string) bool {
-	s.settlePendingRolloverForTask(ctx, taskID)
 	task, err := s.store.GetTask(ctx, taskID)
 	if err != nil {
 		return false
@@ -1549,11 +1511,6 @@ func (s *Server) consumeAndDispatchNextPendingInput(ctx context.Context, taskID,
 	if route.HasAnchor {
 		a := route.Anchor
 		anchorPtr = &a
-	}
-
-	// Form B lazy :renew before consuming queued user input if a pendingSwitch is staged on this idle task.
-	if s.maybeStartLazyRolloverRenewForQueue(ctx, task, route, effectiveIsolation, anchorPtr, headPI, headRoute) {
-		return true
 	}
 
 	_, att, events, err := s.store.ConsumeNextPendingInput(ctx, store.ConsumeNextPendingInputParams{
@@ -1664,8 +1621,6 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 						}
 					}
 				}
-				// Recover any orphaned rollover :seal/:renew runs left behind after lease expiry or restart.
-				s.recoverOrphanedRolloverRuns(ctx)
 				// B7: Proactively expire timed-out pending approvals even without human click; send WS frames outside writeGate.
 				var expiredNotices []store.ExpiredApprovalNotice
 				if notices, events, err := s.store.ScanExpiredApprovals(ctx, now); err == nil {

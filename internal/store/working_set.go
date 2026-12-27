@@ -88,7 +88,6 @@ type WorkingSetSnapshot struct {
 	DeltaFloorAttemptNo    int
 	DeltaFloorEventSeq     int64
 	Continuity             protocol.TaskContinuityView
-	RolloverState          TaskRolloverState
 	Children               []WorkingSetChildItem
 	ReviewGates            []WorkingSetReviewGate
 	WakeupEdges            []WorkingSetWakeupEdge
@@ -125,12 +124,6 @@ func (s *Store) LoadWorkingSetSnapshot(ctx context.Context, taskID string, exclu
 			return err
 		}
 		snap.Continuity = cont
-
-		ro, err := loadTaskRolloverStateTx(ctx, tx, taskID)
-		if err != nil {
-			return err
-		}
-		snap.RolloverState = ro
 
 		// 1. Active / recent direct children (capped)
 		cRows, err := tx.QueryContext(ctx, `
@@ -564,4 +557,30 @@ func (s *Store) CollectHebi8WindowMetadata(ctx context.Context, taskID string, m
 		return nil
 	})
 	return linkedTaskIDs, linkedDeliveryIDs, humanInputIDs, decisionIDs
+}
+
+// SessionRecovery contains only prior work that can be shown to an uninitialized
+// provider. The active attempt and pre-reset history are never evidence of prior work.
+type SessionRecovery struct {
+	DeltaFloorAttemptNo int
+	HasPriorTurn        bool
+}
+
+// LoadSessionRecovery inspects whether a task has dispatched prior work after its
+// explicit reset floor so Hub can inject a bounded working-view recovery opening.
+func (s *Store) LoadSessionRecovery(ctx context.Context, att AttemptRecord) (SessionRecovery, error) {
+	var rec SessionRecovery
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `
+			SELECT t.delta_floor_attempt_no, EXISTS (
+				SELECT 1 FROM attempts a
+				WHERE a.task_id = t.task_id AND a.attempt_no > t.delta_floor_attempt_no AND a.attempt_no < ?
+				  AND a.trigger_kind NOT IN ('rollover_seal', 'rollover_renew')
+				  AND (a.prompt_dispatched = 1 OR a.output_delivery_id IS NOT NULL)
+			)
+			FROM tasks t
+			WHERE t.task_id = ?
+		`, att.AttemptNo, att.TaskID).Scan(&rec.DeltaFloorAttemptNo, &rec.HasPriorTurn)
+	})
+	return rec, err
 }

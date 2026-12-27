@@ -164,7 +164,6 @@ type attemptContext struct {
 	explicitFinalDeliveryID  string
 	finalizing               bool
 	finalized                bool
-	rolloverPermDenied       bool
 	heldResources            []string
 	reservedWorker           bool
 	reservedWorkerAdapter    protocol.Adapter

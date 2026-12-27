@@ -32,54 +32,162 @@ func openLightStore(t *testing.T, dbPath string) *store.Store {
 	return st
 }
 
-func TestWarmSealTemporaryThoughtLevelByAdapter(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	st := openLightStore(t, filepath.Join(t.TempDir(), "orbit.sqlite"))
+type capturedRunnerFrames struct {
+	dispatches chan protocol.AttemptDispatchFrame
+	cancels    chan protocol.AttemptCancelFrame
+	closes     chan protocol.SessionCloseFrame
+}
 
-	for _, tc := range []struct {
-		adapter protocol.Adapter
-		want    string
-	}{
-		{adapter: protocol.AdapterAgy, want: ""},
-		{adapter: protocol.AdapterCodex, want: "low"},
-		{adapter: protocol.AdapterClaude, want: "low"},
-	} {
-		created, err := st.CreateTask(ctx, store.CreateTaskParams{
-			ProjectID:     protocol.ScratchProjectID,
-			Title:         "Seal " + string(tc.adapter),
-			Goal:          "Verify warm seal temporaryThoughtLevel",
-			MachineID:     "hub-node",
-			Adapter:       tc.adapter,
-			CreateAttempt: false,
-		})
-		if err != nil {
-			t.Fatalf("CreateTask(%s): %v", tc.adapter, err)
-		}
-		res, err := st.BeginRolloverSeal(ctx, store.BeginRolloverSealParams{
-			TaskID:                    created.Task.TaskID,
-			RunID:                     "ro_" + string(tc.adapter),
-			Trigger:                   protocol.RolloverTriggerManual,
-			TargetGeneration:          2,
-			TargetNodeID:              "n_0002",
-			ExpectedProviderSessionID: "prov_" + string(tc.adapter),
-			CreateWarmAttempt:         true,
-			MachineID:                 "hub-node",
-			Adapter:                   tc.adapter,
-			SealPrompt:                "seal",
-		})
-		if err != nil || res.Attempt == nil {
-			t.Fatalf("BeginRolloverSeal(%s): attempt=%v err=%v", tc.adapter, res.Attempt, err)
-		}
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(res.Attempt.TriggerPayloadJSON), &payload); err != nil {
-			t.Fatalf("decode trigger payload(%s): %v", tc.adapter, err)
-		}
-		got, _ := payload["temporaryThoughtLevel"].(string)
-		if got != tc.want {
-			t.Fatalf("adapter %s warm seal temporaryThoughtLevel=%q, want %q", tc.adapter, got, tc.want)
-		}
+func dialCapturedTestRunner(t *testing.T, ctx context.Context, wsURL, machineID, instanceID, token string) (*websocket.Conn, *capturedRunnerFrames) {
+	t.Helper()
+	hdr := http.Header{}
+	hdr.Set("X-Orbit-Machine-Id", machineID)
+	hdr.Set("Authorization", "Bearer "+token)
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("dial runner ws: %v", err)
 	}
+	sendRunnerJSON(t, ctx, conn, protocol.RunnerHelloFrame{
+		Type:             protocol.RunnerMsgHello,
+		ProtocolVersion:  1,
+		MachineID:        machineID,
+		RunnerInstanceID: instanceID,
+		RunnerVersion:    "0.3.2-test",
+		Adapters:         []protocol.Adapter{protocol.AdapterAgy},
+	})
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, _, err := conn.Read(readCtx); err != nil {
+		t.Fatalf("read hub.welcome: %v", err)
+	}
+	frames := &capturedRunnerFrames{
+		dispatches: make(chan protocol.AttemptDispatchFrame, 32),
+		cancels:    make(chan protocol.AttemptCancelFrame, 16),
+		closes:     make(chan protocol.SessionCloseFrame, 16),
+	}
+	go func() {
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var h protocol.RunnerFrameHeader
+			if json.Unmarshal(data, &h) != nil {
+				continue
+			}
+			switch h.Type {
+			case protocol.RunnerMsgAttemptDispatch:
+				var f protocol.AttemptDispatchFrame
+				if json.Unmarshal(data, &f) == nil {
+					frames.dispatches <- f
+				}
+			case protocol.RunnerMsgAttemptCancel:
+				var f protocol.AttemptCancelFrame
+				if json.Unmarshal(data, &f) == nil {
+					frames.cancels <- f
+				}
+			case protocol.RunnerMsgSessionClose:
+				var f protocol.SessionCloseFrame
+				if json.Unmarshal(data, &f) == nil {
+					frames.closes <- f
+				}
+			}
+		}
+	}()
+	return conn, frames
+}
+
+func waitDispatch(t *testing.T, ch <-chan protocol.AttemptDispatchFrame) protocol.AttemptDispatchFrame {
+	t.Helper()
+	select {
+	case df := <-ch:
+		return df
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for attempt.dispatch")
+		return protocol.AttemptDispatchFrame{}
+	}
+}
+
+func sendOutboxTurnResult(
+	t *testing.T,
+	ctx context.Context,
+	conn *websocket.Conn,
+	df protocol.AttemptDispatchFrame,
+	provSID string,
+	worktree string,
+	replyText string,
+	usageUsed int64,
+	usageSize int64,
+	finalState protocol.AttemptState,
+) {
+	t.Helper()
+	seq := int64(1)
+	items := []protocol.OutboxItem{
+		{
+			OutboxSeq: seq,
+			EventID:   df.AttemptID + ":run",
+			FrameType: protocol.OutboxFrameState,
+			Payload: map[string]any{
+				"state":             string(protocol.AttemptRunning),
+				"providerSessionId": provSID,
+				"worktreePath":      worktree,
+			},
+		},
+	}
+	seq++
+	if replyText != "" {
+		items = append(items, protocol.OutboxItem{
+			OutboxSeq: seq,
+			EventID:   df.AttemptID + ":msg",
+			FrameType: protocol.OutboxFrameEvents,
+			Payload: map[string]any{
+				"kind":       string(protocol.EventACPMessageBatch),
+				"visibility": string(protocol.VisibilityRawACP),
+				"actorKind":  string(protocol.ActorAgent),
+				"actorId":    string(df.Adapter),
+				"payload":    map[string]any{"text": replyText},
+			},
+		})
+		seq++
+	}
+	if usageUsed > 0 || usageSize > 0 {
+		items = append(items, protocol.OutboxItem{
+			OutboxSeq: seq,
+			EventID:   df.AttemptID + ":usage",
+			FrameType: protocol.OutboxFrameEvents,
+			Payload: map[string]any{
+				"kind":       string(protocol.EventACPUsage),
+				"visibility": string(protocol.VisibilityRawACP),
+				"actorKind":  string(protocol.ActorAgent),
+				"actorId":    string(df.Adapter),
+				"payload":    map[string]any{"used": usageUsed, "size": usageSize},
+			},
+		})
+		seq++
+	}
+	finPayload := map[string]any{
+		"state":             string(finalState),
+		"providerSessionId": provSID,
+		"worktreePath":      worktree,
+	}
+	if finalState == protocol.AttemptSucceeded {
+		finPayload["stopReason"] = "end_turn"
+	} else {
+		finPayload["errorCode"] = "TEST_ERR"
+		finPayload["errorDetail"] = "simulated failure"
+	}
+	items = append(items, protocol.OutboxItem{
+		OutboxSeq: seq,
+		EventID:   df.AttemptID + ":fin",
+		FrameType: protocol.OutboxFrameState,
+		Payload:   finPayload,
+	})
+	sendRunnerJSON(t, ctx, conn, protocol.AttemptOutboxBatchFrame{
+		Type:       protocol.RunnerMsgOutboxBatch,
+		AttemptID:  df.AttemptID,
+		LeaseToken: df.LeaseToken,
+		Items:      items,
+	})
 }
 
 func TestHebi8AutoFoldOnIdleWatermark(t *testing.T) {
@@ -87,7 +195,7 @@ func TestHebi8AutoFoldOnIdleWatermark(t *testing.T) {
 	ctx := context.Background()
 	_, st, ts, runnerToken := setupSubsessionHub(t)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
-	conn, frames := dialRolloverTestRunner(t, ctx, wsURL, "hub-node", "inst_hebi8_autofold", runnerToken)
+	conn, frames := dialCapturedTestRunner(t, ctx, wsURL, "hub-node", "inst_hebi8_autofold", runnerToken)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
 	resp, body := doJSONReq(t, http.MethodGet, ts.URL+"/api/hebi8/main", nil, nil)

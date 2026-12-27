@@ -20,8 +20,8 @@ from pathlib import Path
 # Non-increasing ratchet ceilings (lower these as legacy fixtures are retired).
 MAX_WEB_SRC_READFILESYNC = 6
 MAX_HUB_BUSD_FIXTURES = 71
-# Justified serial runner tests: 10 using t.Setenv + 1 redirecting global log/slog output.
-MAX_RUNNER_SERIAL_TESTS = 11
+# Justified serial runner tests: 8 using t.Setenv (directly or via helpers) + 1 redirecting global log/slog output.
+MAX_RUNNER_SERIAL_TESTS = 9
 
 WEB_SRC_ROOT = Path("web/src").resolve()
 WEB_STATIC_ASSET_ALLOWLIST = (

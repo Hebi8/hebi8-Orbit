@@ -7,9 +7,9 @@
 | 支柱 | 核心职责 | 存储与协议真源 |
 |---|---|---|
 | **1. 可信输入归属与双向混排拆分** | 对每条入站输入在 Hub 侧写入不可伪造来源（`InputProvenanceKind`）并按精确 UTF-8 字节区间 `[startByte, endByte)` + `sha256` 拆分为 `human` 与机器/回执/增量分片 | `task_context_inputs` 表、`ContextInputRecord` / `ContextInputPart` |
-| **2. 角色分层与人类接管原子晋升** | 基于 Hub 可信创建来源将任务分为 `hebi8` / `interactive` / `worker`；`worker` 信任原厂压缩（禁无条件回合末自动 `:seal` 与用量骤降冷切换），人类直接追问/批注/切模型时在入队事务内原子晋升为 `interactive` | `task_continuity_state` 表、`ContinuityTier`、`acp.compact_detected` 事件 |
+| **2. 角色分层与人类接管原子晋升** | Classifies tasks as `hebi8` / `interactive` / `worker` from trusted creation provenance; ordinary sessions rely on native adapter compaction + `hebi8-spine` hooks (global linear rollover is retired), and direct human followup/annotation/config takeover atomically promotes `worker` to `interactive` | `task_continuity_state` 表、`ContinuityTier` |
 | **3. 最小追加式 `context.decision` 账本** | 在既有 `events` 表内追加记录五类语义决策变更（`set_focus` / `preserve` / `restrict` / `replace` / `release`），由 Hub 强制校验 `confirmed_human` 原话引用与作用域级 `replaces` 净生效集合 | `events` 表（`kind = 'context.decision'` + 部分索引 `idx_events_task_context_decision`） |
-| **4. 统一紧致新实例工作视图（`<= 5,000` units）** | 用同一套确定性拼装器服务 **Hebi8 折叠换代**、**Interactive `:renew` 换代** 与 **跨适配器/模型新会话交接**；按「三速衰减」拼装六段任务视图（`<= 3,200` units）与可选 `h8s` 主体快照（`<= 1,800` / `<= 550` units） | `AssembleWorkingView`、`GET /api/tasks/{taskId}/context/working-view` |
+| **4. 统一紧致新实例工作视图（`<= 5,000` units）** | Deterministic assembler shared by **Hebi8 manual Fold**, **cross-adapter/new-session handoff**, and **uninitialized session recovery**; builds 6 task sections (`<= 3,200` units) plus optional `h8s` snapshot (`<= 1,800` / `<= 550` units) | `AssembleWorkingView`、`GET /api/tasks/{taskId}/context/working-view` |
 
 ---
 
@@ -17,7 +17,7 @@
 
 ### 2.1 来源归属（`InputProvenanceKind`）
 
-Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`DispatchAnnotations`、`StartRolloverRenew` 等所有入站写事务中写入服务端推导的 `provenance`（绝不依赖用户可编辑负载或历史 `tasks.created_by == "human"`）：
+Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`DispatchAnnotations` 等所有入站写事务中写入服务端推导的 `provenance`（绝不依赖用户可编辑负载或历史 `tasks.created_by == "human"`）：
 
 - 可信人类来源：`human_direct`、`human_annotation`；
 - 非人类/机器来源：`agent_delegation`、`child_result`、`bus_wake`、`bus_spawn`、`schedule_trigger`、`review_gate`、`pa_dispatch`、`system`。
@@ -38,15 +38,14 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 ### 3.1 初始分层规则
 
-- `hebi8`：`project_id == "_pa"`（采用 Git-Tree 折叠换代，不走线状自动 `:seal`）。
+- `hebi8`：`project_id == "_pa"` (retains explicit manual Git-Tree Fold via `POST /api/hebi8/fold`).
 - `worker`：所有子会话（`parent_task_id != ""`）、委派任务（`delegated_by_attempt_id != ""`）、Bus 唤醒派生（`bus_spawn`）、定时/事件触发（`schedule_trigger`）、Review Gate（`review_gate`）、PA 非 `_pa` 派发（`pa_dispatch`）或任意非人类创建的任务。
 - `interactive`：顶层人类直接创建的任务，或由人类接管晋升后的原 `worker` 任务。
 
-### 3.2 Worker 策略与原厂压缩观测
+### 3.2 Native Adapter Compaction & Retired Linear Rollover
 
-- **禁用无条件自动封存**：`maybeTriggerAutoRollover` 仅对 `tier == "interactive"` 生效；`worker` 任务在回合末达到 350K/40% 等用量阈值时**不会**触发后台自动 `:seal`。
-- **压缩观测不触发自动冷切换**：按底层运行实例（`peak_usage_session_key`）独立跟踪峰值用量；当 `acp.usage` 在同实例内出现陡降（下降 `> 35%` 且 `> 40,000` tokens）时，`RecordTaskUsageSamplesForContinuity` 仅更新 `degraded_by_native_compact = 1` 并向 `events` 写入一条 `acp.compact_detected` 审计观测事件，**绝不**因此自动触发冷封存或重置底层 ACP 会话，且切换全新会话实例不会误报压缩。
-- **手动控制保留**：显式 `/rollover [hint]` 与 Git Checkpoint 在 `interactive` 与 `worker` 上均保持可用。
+- **Global Linear Session Rollover retired**: Ordinary `interactive` and `worker` sessions rely on upstream ACP adapter native compaction (`agy`, `claude-agent-acp`, `codex-acp`) paired with `hebi8-spine` (`h8s hook`) `SessionStart` / post-compaction re-injection. Orbit does not run background `:seal`/`:renew` linear rollovers or intercept `/rollover`.
+- **Manual controls retained**: Explicit Git Checkpoints, explicit new-session reset, native `/compact`, and `Hebi8` (`_pa`) manual Git-Tree Fold (`POST /api/hebi8/fold`) remain available.
 
 ### 3.3 人类接管原子晋升（`worker → interactive`）
 
@@ -97,22 +96,21 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 | 2. `Confirmed Active Boundaries & Overrides` | `<= 500` | 慢衰减：仅投影 Hub 确认的 `ResolveContextDecisions` 净生效规则（最新优先装包、内联展示短版已校验人类原话 `— [inputId]: "..."` 与 `[replaces=<ids>]` 溯源，超限时显式提示 `+N omitted active decisions`；绝不混入模型自撰的 `StateCard.LockedInvariants`） |
 | 3. `Pure Human Verbatim` | `<= 700`（空闲借用最高 `1,100`） | 中速衰减：仅从 `task_context_inputs` 读取已派发的 `trusted=true` 人类分片（严格排除未消费队列项）；基线配额 `700` units，当第 2 节实际占用 `< 500` units 时可动态借用第 2 节未用完的配额（最多借 `+400` units，上限 `1,100` units，整体仍严守任务小计 `<= 3,200` units）；按新→旧装包、按时间正序渲染 `[inputId]`；零机器回执；超长单条优先保留结尾限定/纠偏完整句并附显式 `[...bytes X..Y omitted from <inputId>...]` 省略标记 |
 | 4. `Live Working Set` | `<= 750` | 快衰减（旧工具输出归零）：只读重算 SQLite 实时状态（子任务、Review Gate、Wakeup Edge、WakeGate、待审批、Worktree）、优先探测任务实际隔离 Worktree 目录的 50ms 只读 `git --no-optional-locks status`、以及**严格只读 Bus Peek**（`HookCheck(peek=true)` / `PeekUnreadMessages` / `PullNews(Peek=true)`，**零游标推进**） |
-| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | 中速衰减：近期 Delivery 与助手结论、标明 `[Prior segment summary (unverified note)]` 的前段 `StateCard` 备注、Hebi8 紧凑节点索引、`[UNVERIFIED GAP]` 未确认候选缺口、以及 `h8o hebi8 expand` / `h8o context decisions` / `h8o context inputs` / `h8c` 寻址指针 |
+| 5. `Recent Outcomes & Evidence Gaps` | `<= 550` | Medium decay: recent deliveries and assistant conclusions, compact Hebi8 node index, `[UNVERIFIED GAP]` unverified candidate gaps, and `h8o hebi8 expand` / `h8o context decisions` / `h8o context inputs` / `h8c` addressing pointers |
 | 6. `Entrypoints & Conditions` | `<= 400` | 按角色过滤的高风险边界与入口提示（预算吃紧时最先收缩） |
 | **任务视图小计** | **`<= 3,200`** | 硬上限（按 Sec6→Sec4→Sec5→Sec2→Sec1→Sec3 顺序兜底裁剪，最后保护人类原话） |
-| **可选 `h8s` 主体快照** | **`<= 1,800`**（Interactive/Hebi8）<br>**`<= 550`**（Worker） | 仅在目标适配器未配置原生 SessionStart `h8s` Hook 且原 Prompt 不含 `<spine_context` 时注入；本地热快照优先，CLI 兜底严格 `< 15ms` fail-open；XML 裁剪保证闭合 `</spine_context>` 标签完整 |
+| **可选 `h8s` 主体快照** | **`<= 1,800`**（Interactive/Hebi8）<br>**`<= 550`**（Worker） | Injected only when the target adapter does not have a native SessionStart `h8s` hook enabled (for `agy`, checked via `~/.gemini/config/config.json` `plugins["hebi8-spine"]` and `~/.gemini/config/plugins/hebi8-spine/hooks.json` in addition to legacy settings) and the prompt does not already contain `<spine_context`; local warm snapshot preferred, CLI fallback strictly `< 15ms` fail-open; XML trim preserves closing `</spine_context>` |
 | **总计硬上限** | **`<= 5,000`** | 全场景永不突破 |
 
 ### 5.2 新实例路径共享同一底座
 
 1. **Hebi8 折叠换代**：`buildHebi8FoldOpeningForAttemptWithBudget` 直接调用 `AssembleWorkingView` 产出 `<hebi8_fold_opening>`，并将前置 `<hebi8_participated_inbox>` 一并纳入 `<= 5,000` units 整体预算（仅在驱动实际观测到 Prompt 输出/终态后按实际展示条目 ACK，排除预热 `acp.usage`）；前导 `/` 斜杠命令自动跳过且保留待投递折叠开场给下一条真实消息，显式 `/reset`（`fork_new_session`）则清空待投递折叠开场并推进 `delta_floor_attempt_no` / `delta_floor_event_seq`；`POST /api/hebi8/fold` 确定性写入 `linkedTaskIds` / `linkedDeliveryIds` / `humanInputIds` / `decisionIds`。
-2. **Interactive 会话 `:renew` 与兜底**：在 `:renew` 启动与派发时刻按当前 SQLite 决策与**目标适配器**原生 Hook 去重能力**实时重建** `<session_rollover_handoff ... view="working_view_v1">` 与 `<session_rollover_fallback ... view="working_view_v1">`，全程遵守 `delta_floor_attempt_no` / `delta_floor_event_seq`（含空闲期预置决策隔离）且不做裸字符 XML 截断。
-3. **跨适配器/模型新会话交接与同适配器决策增量**：`buildCrossAdapterDeltaBlockWithMeta` 在首次开新底层 ACP 会话时调用 `AssembleWorkingView`（严格传递 `/reset` 隔离线）；在复用既有活会话（含同适配器延续）时独立跟踪 `last_synced_decision_seq` 水位（仅在实际展示决策的回合推进，跳过 `/` 斜杠命令与内部 `:seal`）、预留独立预算同步 `<active_decisions>`（全部 `release` 时输出显式 `status="empty"` 标记），同时在可恢复派发帧上附带含前置装饰块总预算 `<= 5,000` units 的 `fallbackFreshPrompt` 以兜底 Runner `LoadSession -> NewSession` 冷回退。
-4. **未初始化的会话**　在没有 provider ID 的后续普通回合，仅当隔离线后已有执行、交付、决策或有效封卷时，才直接在用户消息前加入工作视图。有封卷时使用 `session_rollover_fallback`，否则使用 `session_recovery_opening` 并标记 `reason="uninitialized_session_recovery"`。完整开场含前置装饰合计不超过 5,000 units。已有跨适配器工作视图或 Hebi8 开场时不重复添加。显式重置、仅准备失败的历史和斜杠命令均不触发此开场。
+2. **Cross-adapter / new-session handoff & same-adapter decision delta**: `buildCrossAdapterDeltaBlockWithMeta` calls `AssembleWorkingView` when opening a fresh underlying ACP session (honoring the `/reset` delta floor); when reusing an existing live session, it independently tracks `last_synced_decision_seq` (advancing only on turns where decisions are actually presented, skipping `/` slash commands), reserves dedicated budget for `<active_decisions>` (emitting explicit `status="empty"` when all decisions are released), and attaches `fallbackFreshPrompt` within the `<= 5,000`-unit total budget for Runner `LoadSession -> NewSession` cold fallback.
+3. **Uninitialized session recovery**: On a follow-up turn without a provider session ID, when post-floor execution, delivery, or decision history exists, Hub prepends `<session_recovery_opening task_id="..." reason="uninitialized_session_recovery" view="working_view_v1">` within the `<= 5,000`-unit total budget (skipped when cross-adapter or Hebi8 opening is already present, on explicit reset, prepare-only failure history, or slash commands).
 
 ### 5.3 Session-Group Shared Context Projection (`<group_shared_context>`)
 
-To prevent delegated children (`researcher`, `worker`, `reviewer`, `arbiter`) from drifting away from the parent task's intent or triggering complexity ratchets, Hub deterministically projects a strictly read-only `<group_shared_context parent_task_id="...">...</group_shared_context>` block (`<= 800` context units via `EstimateContextUnits`) onto every child attempt's `SystemPromptAppend` (non-internal-rollover attempts), leaving `task_context_inputs` and the `<= 5,000`-unit `df.Prompt` Working View budget untouched:
+To prevent delegated children (`researcher`, `worker`, `reviewer`, `arbiter`) from drifting away from the parent task's intent or triggering complexity ratchets, Hub deterministically projects a strictly read-only `<group_shared_context parent_task_id="...">...</group_shared_context>` block (`<= 800` context units via `EstimateContextUnits`) onto every child attempt's `SystemPromptAppend`, leaving `task_context_inputs` and the `<= 5,000`-unit `df.Prompt` Working View budget untouched:
 
 1. **Parent Motivation & Human Verbatim**: Parent's active `context.goal` (or cleaned `parentTask.Goal`) plus newest verified `trusted=true` human slices from `ListTaskVerifiedHumanSlices` (honoring parent's `delta_floor_attempt_no`, polarity-safe trimmed, zero machine receipts).
 2. **Confirmed Active Boundaries**: Parent's `confirmed_human` `ActiveDecisions` from `GetTaskContextDecisionsAfterResetFloor` (`candidate_unverified` proposals are never projected).

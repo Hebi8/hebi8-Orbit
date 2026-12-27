@@ -602,10 +602,10 @@ export const Turn = memo(function Turn({
   const [savedProse] = useState(() => tl.events.filter((e) => e.attemptId === attempt.attemptId && e.kind === 'acp.message_batch'));
   const segs = useMemo(
     () => buildSegments(
-      mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId),
+      mergeTurnSegmentEvents(raw.data ?? savedProse, tl.events, attempt.attemptId, tl.attempts),
       tl.inTurnInputs?.filter((input) => input.attemptId === attempt.attemptId),
     ),
-    [raw.data, savedProse, tl.events, tl.inTurnInputs, attempt.attemptId],
+    [raw.data, savedProse, tl.events, tl.inTurnInputs, tl.attempts, attempt.attemptId],
   );
   const prompt = usePromptFor(attempt, tl);
   const openReview = useWorkbenchStore((s) => s.openReview);

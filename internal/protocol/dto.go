@@ -589,11 +589,9 @@ type TaskTimelineResponse struct {
 	InTurnInputs       []InTurnInput            `json:"inTurnInputs,omitempty"`
 	Task               TaskSummary              `json:"task"`
 	RuntimeConfig      map[string]string        `json:"runtimeConfig,omitempty"`
-	ContextUsage       *ContextUsage            `json:"contextUsage,omitempty"`
-	TokenUsage         *TaskTokenUsageSummary   `json:"tokenUsage,omitempty"`
-	Rollover           *TaskRolloverSummary     `json:"rollover,omitempty"`
-	RolloverRuns       []SessionRolloverRunView `json:"rolloverRuns,omitempty"`
-	ReactionEvents     []EventRecord            `json:"reactionEvents,omitempty"`
+	ContextUsage       *ContextUsage          `json:"contextUsage,omitempty"`
+	TokenUsage         *TaskTokenUsageSummary `json:"tokenUsage,omitempty"`
+	ReactionEvents     []EventRecord          `json:"reactionEvents,omitempty"`
 	Commands           *[]AgentSlashCommand     `json:"commands,omitempty"`
 	ParentSummary      *ParentTaskRef           `json:"parentSummary,omitempty"`
 	Children           []ChildTaskView          `json:"children,omitempty"`
@@ -1180,10 +1178,9 @@ type FollowupTaskResponse struct {
 	Mode           FollowupMode         `json:"mode"`
 	Task           TaskSummary          `json:"task"`
 	Attempt        *AttemptView         `json:"attempt,omitempty"`
-	PendingInput   *PendingInput        `json:"pendingInput,omitempty"`
-	PendingInputID string               `json:"pendingInputId,omitempty"`
-	Rollover       *TaskRolloverSummary `json:"rollover,omitempty"`
-	ForkedTaskID   string               `json:"forkedTaskId,omitempty"`
+	PendingInput   *PendingInput `json:"pendingInput,omitempty"`
+	PendingInputID string        `json:"pendingInputId,omitempty"`
+	ForkedTaskID   string        `json:"forkedTaskId,omitempty"`
 	Dispatched     bool                 `json:"dispatched"`
 }
 

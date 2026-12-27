@@ -3,7 +3,6 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Cpu,
   Download,
-  MessageSquareText,
   Network,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -30,7 +29,6 @@ import { toast, useWorkbenchStore } from '../store/useWorkbenchStore';
 import { SettingsGeneralSection } from './settings/SettingsGeneralSection';
 import { SettingsMachinesSection } from './settings/SettingsMachinesSection';
 import { SettingsNetworkSection } from './settings/SettingsNetworkSection';
-import { SettingsSessionSection } from './settings/SettingsSessionSection';
 import { SettingsUpdatesSection } from './settings/SettingsUpdatesSection';
 import {
   SETTINGS_SECTIONS,
@@ -50,8 +48,6 @@ function sectionIcon(id: SettingsSectionId) {
       return <Network size={13.5} strokeWidth={1.7} />;
     case 'machines':
       return <Cpu size={13.5} strokeWidth={1.7} />;
-    case 'session':
-      return <MessageSquareText size={13.5} strokeWidth={1.7} />;
     case 'updates':
       return <Download size={13.5} strokeWidth={1.7} />;
   }
@@ -313,8 +309,6 @@ export function SettingsPage({
                 onRefreshAll={refreshAll}
               />
             )}
-
-            {activeSection === 'session' && <SettingsSessionSection />}
 
             {activeSection === 'updates' && (
               <SettingsUpdatesSection

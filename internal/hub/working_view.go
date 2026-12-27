@@ -51,29 +51,26 @@ func EstimateContextUnits(s string) int {
 
 // WorkingViewRequest configures one unified compact fresh-instance Working View assembly.
 type WorkingViewRequest struct {
-	TaskID                string
-	TargetAdapter         protocol.Adapter
-	Purpose               string // "hebi8_fold" | "session_renew" | "session_fallback" | "cross_adapter_handover" | "inspect"
-	ExcludeAttemptID      string
-	MinAttemptNo          int
-	MaxAttemptNo          int
-	ExistingPromptText    string
-	UserHint              string
-	RolloverCard          *store.SessionRolloverStateCard
-	RolloverCardPostReset bool
-	RolloverSpine         []store.SessionRolloverSpineItem
-	Hebi8Nodes            []protocol.Hebi8LineNode
-	Hebi8Summaries        map[string]string
-	Hebi8Pins             []string
-	CrossAdapterTurns     []store.CrossAdapterDeltaTurn
-	MaxTotalUnits         int
-	Now                   time.Time
-	DisableLocalGitProbe  bool
+	TaskID               string
+	TargetAdapter        protocol.Adapter
+	Purpose              string // "hebi8_fold" | "session_fallback" | "cross_adapter_handover" | "inspect"
+	ExcludeAttemptID     string
+	MinAttemptNo         int
+	MaxAttemptNo         int
+	ExistingPromptText   string
+	UserHint             string
+	Hebi8Nodes           []protocol.Hebi8LineNode
+	Hebi8Summaries       map[string]string
+	Hebi8Pins            []string
+	CrossAdapterTurns    []store.CrossAdapterDeltaTurn
+	MaxTotalUnits        int
+	Now                  time.Time
+	DisableLocalGitProbe bool
 }
 
 // AssembleWorkingView builds the single unified compact fresh-instance Working View (<= 5,000 units:
 // <= 3,200 task subtotal + optional <= 1,800 / <= 550 h8s Subject Snapshot) shared across Hebi8
-// Fold-Rollover, Interactive Session :renew, and Cross-Adapter/Model Handover.
+// manual Fold, session recovery fallback, and Cross-Adapter/Model Handover.
 //
 // Invariants:
 //   - Strictly read-only (never advances Bus, Hebi8 inbox, or SQLite cursors).
@@ -110,13 +107,8 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 		return resp, err
 	}
 
-	effCard := req.RolloverCard
-	if effMinAttemptNo > 0 && effCard != nil && !req.RolloverCardPostReset && snap.RolloverState.LastSealedAttemptNo <= effMinAttemptNo {
-		effCard = nil
-	}
 	effReq := req
 	effReq.MinAttemptNo = effMinAttemptNo
-	effReq.RolloverCard = effCard
 
 	targetAdapter := req.TargetAdapter
 	if targetAdapter == "" {
@@ -176,7 +168,7 @@ func (s *Server) AssembleWorkingView(ctx context.Context, req WorkingViewRequest
 	}
 
 	// Build each of the 6 sections within its strict unit budget.
-	sec1Body := buildWorkingViewSec1Focus(snap, activeGoal, hasExplicitGoals, activeFocus, effCard, humanSlices, req.UserHint, effMinAttemptNo)
+	sec1Body := buildWorkingViewSec1Focus(snap, activeGoal, hasExplicitGoals, activeFocus, humanSlices, req.UserHint, effMinAttemptNo)
 	sec1 := formatCappedSection("## 1. Current Focus & Immediate Why", sec1Body, WorkingViewSec1FocusCap)
 
 	const sec2Header = "## 2. Confirmed Active Boundaries & Overrides"
@@ -362,7 +354,6 @@ func buildWorkingViewSec1Focus(
 	activeGoal *protocol.GoalEntry,
 	hasExplicitGoals bool,
 	activeFocus *protocol.ContextDecision,
-	card *store.SessionRolloverStateCard,
 	humanSlices []store.VerifiedHumanSlice,
 	userHint string,
 	minAttemptNo int,
@@ -390,9 +381,6 @@ func buildWorkingViewSec1Focus(
 			}
 			lines = append(lines, line)
 		}
-	}
-	if card != nil && strings.TrimSpace(card.GoalAndPlan) != "" {
-		lines = append(lines, "Plan: "+collapseOneLine(card.GoalAndPlan))
 	}
 	if minAttemptNo > 0 {
 		// Strict post-reset isolation: NEVER fall back to pre-reset task.Goal or auto-derived task.Title.
@@ -814,9 +802,9 @@ func (s *Server) peekTaskBusReadOnly(ctx context.Context, taskID string) busRead
 func buildWorkingViewSec4WorkingSet(snap store.WorkingSetSnapshot, bus busReadOnlySummary) string {
 	var lines []string
 	lines = append(lines, fmt.Sprintf(
-		"- Task: id=%s project=%s state=%s tier=%s epoch=%d gen=%d",
+		"- Task: id=%s project=%s state=%s tier=%s epoch=%d",
 		snap.Task.TaskID, snap.Task.ProjectID, snap.Task.State,
-		snap.Continuity.Tier, snap.Continuity.RuntimeEpoch, snap.RolloverState.Generation,
+		snap.Continuity.Tier, snap.Continuity.RuntimeEpoch,
 	))
 	if snap.Worktree.WorktreePath != "" || snap.Worktree.Branch != "" || snap.Worktree.HeadSHA != "" {
 		var wtParts []string
@@ -971,39 +959,7 @@ func buildWorkingViewSec5OutcomesAndGaps(
 		}
 	}
 
-	// 2. Rollover warm-seal prior segment summary (clearly labeled as unverified model note,
-	//    NEVER promoted into Section 2 Confirmed Active Boundaries).
-	if req.RolloverCard != nil {
-		if strings.TrimSpace(req.RolloverCard.OpenAndNext) != "" {
-			lines = append(lines, "- [Prior segment summary] Next: "+collapseOneLine(trimStringToUnits(req.RolloverCard.OpenAndNext, 110, false)))
-		}
-		if len(req.RolloverCard.LockedInvariants) > 0 {
-			for i, inv := range req.RolloverCard.LockedInvariants {
-				if i >= 3 {
-					break
-				}
-				inv = collapseOneLine(trimStringToUnits(inv, 65, false))
-				if inv != "" {
-					lines = append(lines, "- [Prior segment summary (unverified note)] "+inv)
-				}
-			}
-		}
-		if len(req.RolloverCard.DecisionsAndDeadEnds) > 0 {
-			for i, d := range req.RolloverCard.DecisionsAndDeadEnds {
-				if i >= 3 {
-					break
-				}
-				lines = append(lines, "- [Prior segment summary] Note: "+collapseOneLine(trimStringToUnits(d, 70, false)))
-			}
-		}
-	}
-	if len(req.RolloverSpine) > 0 {
-		last := req.RolloverSpine[len(req.RolloverSpine)-1]
-		lines = append(lines, fmt.Sprintf("- Generation spine: Gen %d (%s, %s): %s",
-			last.Gen, last.NodeID, last.Window, collapseOneLine(trimStringToUnits(last.OneLiner, 60, false))))
-	}
-
-	// 3. Hebi8 compact Git-Tree archive index (zero recursive LLM rewriting; expand on demand via h8o hebi8 expand).
+	// 2. Hebi8 compact Git-Tree archive index (zero recursive LLM rewriting; expand on demand via h8o hebi8 expand).
 	if len(req.Hebi8Nodes) > 0 {
 		pinSet := map[string]bool{}
 		for _, id := range req.Hebi8Pins {
@@ -1624,24 +1580,90 @@ func adapterHasNativeSpineHook(adapter protocol.Adapter) bool {
 	if err != nil || strings.TrimSpace(home) == "" {
 		return false
 	}
+	return HasNativeSpineHookInHome(adapter, home)
+}
+
+func containsSpineHookMarker(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(data))
+	return strings.Contains(low, "hebi8-spine") || strings.Contains(low, "h8s hook") || strings.Contains(low, "h8s open")
+}
+
+func parseAgySpinePluginState(data []byte) int {
+	// Returns: +1 explicitly enabled, -1 explicitly disabled, 2 listed without enabled flag, 0 not in plugins.
+	var cfg struct {
+		Plugins map[string]struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"plugins"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		return 0
+	}
+	for name, plugin := range cfg.Plugins {
+		if !strings.EqualFold(strings.TrimSpace(name), "hebi8-spine") {
+			continue
+		}
+		if plugin.Enabled != nil {
+			if *plugin.Enabled {
+				return 1
+			}
+			return -1
+		}
+		return 2
+	}
+	return 0
+}
+
+// HasNativeSpineHookInHome checks local adapter config files under homeDir to determine whether
+// the adapter's native SessionStart hook already injects <spine_context>.
+func HasNativeSpineHookInHome(adapter protocol.Adapter, homeDir string) bool {
+	homeDir = strings.TrimSpace(homeDir)
+	if homeDir == "" {
+		return false
+	}
 
 	var candidates []string
 	switch adapter {
 	case protocol.AdapterAgy:
+		agyConfigs := []struct {
+			path            string
+			allowRawFallback bool
+		}{
+			{filepath.Join(homeDir, ".gemini", "config", "config.json"), false},
+			{filepath.Join(homeDir, ".gemini", "settings.json"), true},
+			{filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json"), true},
+			{filepath.Join(homeDir, ".gemini", "config", "settings.json"), true},
+		}
+		for _, entry := range agyConfigs {
+			data, rErr := readBoundedFile(entry.path, 256*1024)
+			if rErr != nil || len(data) == 0 {
+				continue
+			}
+			switch parseAgySpinePluginState(data) {
+			case -1:
+				return false
+			case 1:
+				return true
+			case 0:
+				if entry.allowRawFallback && containsSpineHookMarker(data) {
+					return true
+				}
+			}
+		}
 		candidates = []string{
-			filepath.Join(home, ".gemini", "settings.json"),
-			filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"),
-			filepath.Join(home, ".gemini", "config", "settings.json"),
+			filepath.Join(homeDir, ".gemini", "config", "plugins", "hebi8-spine", "hooks.json"),
 		}
 	case protocol.AdapterClaude:
 		candidates = []string{
-			filepath.Join(home, ".claude", "settings.json"),
-			filepath.Join(home, ".claude", "settings.local.json"),
+			filepath.Join(homeDir, ".claude", "settings.json"),
+			filepath.Join(homeDir, ".claude", "settings.local.json"),
 		}
 	case protocol.AdapterCodex:
 		candidates = []string{
-			filepath.Join(home, ".codex", "hooks.json"),
-			filepath.Join(home, ".codex", "config.toml"),
+			filepath.Join(homeDir, ".codex", "hooks.json"),
+			filepath.Join(homeDir, ".codex", "config.toml"),
 		}
 	default:
 		return false
@@ -1652,8 +1674,7 @@ func adapterHasNativeSpineHook(adapter protocol.Adapter) bool {
 		if rErr != nil || len(data) == 0 {
 			continue
 		}
-		low := strings.ToLower(string(data))
-		if strings.Contains(low, "hebi8-spine") || strings.Contains(low, "h8s hook") || strings.Contains(low, "h8s open") {
+		if containsSpineHookMarker(data) {
 			return true
 		}
 	}

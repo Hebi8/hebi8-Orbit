@@ -479,8 +479,6 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	// Capture explicit user session reset (fork_new_session) BEFORE checking Hebi8 pending fold opening,
 	// so an explicit reset never inherits a stale pending fold opening and advances both attempt & event reset floors.
 	wasExplicitReset := p.ForceNewSession &&
-		p.TriggerKind != protocol.TriggerRolloverRenew &&
-		strings.TrimSpace(stringField(p.TriggerPayload, "rolloverFallbackHeader")) == "" &&
 		int64Field(p.TriggerPayload, "hebi8OpeningGeneration") == 0
 
 	// Atomically consult Hebi8 Fold-Rollover generation state inside this SAME BEGIN IMMEDIATE tx:
@@ -602,12 +600,12 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		}
 	}
 
-	// When forcing a new provider session (e.g. rollover :renew or fallback), preserve the prior
+	// When forcing a new provider session (e.g. explicit reset or Hebi8 fold), preserve the prior
 	// worktree/CWD strictly within the same (machine, location, part) when requested and atomically
 	// lock & clear provider_session_id on all prior agent_sessions for this task so stale resume IDs
 	// can never pull back to an old ACP session (Lody Hard Trap #1).
 	if p.ForceNewSession {
-		if p.TriggerKind == protocol.TriggerRolloverRenew || boolField(p.TriggerPayload, "preserveWorktree") {
+		if boolField(p.TriggerPayload, "preserveWorktree") {
 			if strings.TrimSpace(p.WorktreePath) == "" {
 				wt, base := lookupTaskWorktreeForRouteTx(ctx, tx, p.TaskID, machineID, p.LocationID, p.PartID, p.Isolation)
 				p.WorktreePath = wt
@@ -630,8 +628,8 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("lock prior agent_sessions for force new session: %w", err)
 		}
 		// Advance tasks.delta_floor_attempt_no & delta_floor_event_seq ONLY on an explicit user session reset
-		// (fork_new_session), NOT on continuity-preserving fresh-session transitions (:renew, Hebi8 fold opening,
-		// or rollover fallback). Covers idle task-level decisions recorded between attempts!
+		// (fork_new_session), NOT on continuity-preserving fresh-session transitions (Hebi8 fold opening).
+		// Covers idle task-level decisions recorded between attempts!
 		if wasExplicitReset {
 			p.TriggerPayload["forceNewProviderSession"] = true
 			var maxPrevAttemptNo int
@@ -779,13 +777,11 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 			}
 		}
 		if hadPriorSessionTurn {
-			isRollover := p.TriggerKind == protocol.TriggerRolloverRenew ||
-				int64Field(p.TriggerPayload, "hebi8OpeningGeneration") > 0 ||
-				strings.TrimSpace(stringField(p.TriggerPayload, "rolloverFallbackHeader")) != ""
+			isHebi8Fold := int64Field(p.TriggerPayload, "hebi8OpeningGeneration") > 0
 			switch {
 			case wasExplicitReset:
 				sessionResetReason = protocol.SessionResetNewSession
-			case isRollover:
+			case isHebi8Fold:
 				sessionResetReason = protocol.SessionResetRollover
 			case !reused || strings.TrimSpace(providerSessionID) == "":
 				routeSwitched := (strings.TrimSpace(p.PartID) != "" && prevPart != "" && strings.TrimSpace(p.PartID) != prevPart) ||
@@ -887,26 +883,11 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("insert attempt: %w", err)
 	}
 
-	if p.TriggerKind == protocol.TriggerRolloverSeal {
-		// Background :seal must stay visually quiet (keep task state and updated_at untouched).
-		_, err = tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET active_attempt_id = ?
-			WHERE task_id = ?
-		`, attemptID, p.TaskID)
-	} else if p.TriggerKind == protocol.TriggerRolloverRenew {
-		_, err = tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = 'running', active_attempt_id = ?, waiting_reason = NULL, version = version + 1, updated_at = ?
-			WHERE task_id = ?
-		`, attemptID, p.Now, p.TaskID)
-	} else {
-		_, err = tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = 'queued', active_attempt_id = ?, waiting_reason = NULL, version = version + 1, updated_at = ?
-			WHERE task_id = ?
-		`, attemptID, p.Now, p.TaskID)
-	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET state = 'queued', active_attempt_id = ?, waiting_reason = NULL, version = version + 1, updated_at = ?
+		WHERE task_id = ?
+	`, attemptID, p.Now, p.TaskID)
 	if err != nil {
 		return AttemptRecord{}, protocol.EventRecord{}, fmt.Errorf("update task active_attempt_id: %w", err)
 	}
@@ -924,10 +905,6 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 	if rel, ok := p.TriggerPayload["delegatedRelation"].(string); ok && strings.TrimSpace(rel) != "" {
 		attStartedPayload["delegatedRelation"] = strings.TrimSpace(rel)
 	}
-	evVis := protocol.VisibilityTimeline
-	if p.TriggerKind.IsInternalRollover() {
-		evVis = protocol.VisibilityAudit
-	}
 	ev, err := insertEventTx(ctx, tx, eventInsert{
 		StreamID:   "task:" + p.TaskID,
 		ProjectID:  p.ProjectID,
@@ -936,7 +913,7 @@ func createAttemptInTx(ctx context.Context, tx *sql.Tx, p createAttemptTxParams)
 		ActorKind:  p.ActorKind,
 		ActorID:    p.ActorID,
 		Kind:       protocol.EventAttemptStarted,
-		Visibility: evVis,
+		Visibility: protocol.VisibilityTimeline,
 		Payload:    attStartedPayload,
 		CreatedAt:  p.Now,
 	})
@@ -1538,4 +1515,123 @@ func isTaskLatestAcceptedFullPermissionTx(ctx context.Context, tx *sql.Tx, taskI
 	mode := strings.TrimSpace(cfg["mode"])
 	isFull := protocol.IsFullBypassMode(mode) && (explicitFull || protocol.IsAgyYoloMode(adp, mode))
 	return adp, mode, isFull, nil
+}
+
+// lookupWorktreeBaseSHATx returns the most recent verified non-empty base_sha recorded on taskID
+// for the exact (machineID, worktreePath), ignoring failed/internal attempts with empty base_sha.
+func lookupWorktreeBaseSHATx(ctx context.Context, tx *sql.Tx, taskID, machineID, worktreePath string) string {
+	worktreePath = strings.TrimSpace(worktreePath)
+	machineID = strings.TrimSpace(machineID)
+	if worktreePath == "" || machineID == "" {
+		return ""
+	}
+	var base sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT base_sha FROM attempts
+		WHERE task_id = ? AND machine_id = ? AND worktree_path = ?
+		  AND base_sha IS NOT NULL AND TRIM(base_sha) != ''
+		ORDER BY attempt_no DESC LIMIT 1
+	`, taskID, machineID, worktreePath).Scan(&base); err == nil && base.Valid && strings.TrimSpace(base.String) != "" {
+		return strings.TrimSpace(base.String)
+	}
+	return ""
+}
+
+// lookupTaskWorktreeForRouteTx resolves the prior worktree_path + verified base_sha strictly scoped
+// to the target (machineID, locationID, partID). It NEVER falls back across machines so a Machine B
+// followup cannot inherit Machine A's absolute path, and ALWAYS backfills verified non-empty base_sha
+// matching the resolved worktree path even if a newer failed attempt had empty base_sha.
+func lookupTaskWorktreeForRouteTx(ctx context.Context, tx *sql.Tx, taskID, machineID, locationID, partID string, isolation protocol.LocationIsolation) (string, string) {
+	machineID = strings.TrimSpace(machineID)
+	locationID = strings.TrimSpace(locationID)
+	partID = strings.TrimSpace(partID)
+	if machineID == "" {
+		return "", ""
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT worktree_path, COALESCE(base_sha, ''), COALESCE(location_id, ''), COALESCE(part_id, '')
+		FROM attempts
+		WHERE task_id = ? AND machine_id = ? AND worktree_path IS NOT NULL AND TRIM(worktree_path) != ''
+		AND (? = '' OR COALESCE(isolation, '') IN ('', ?))
+		ORDER BY attempt_no DESC
+		LIMIT 20
+	`, taskID, machineID, isolation, isolation)
+	if err == nil {
+		defer rows.Close()
+		var chosenWT, chosenBase string
+		var fallbackWT, fallbackBase string
+		sawAnyAttemptOnMachine := false
+		for rows.Next() {
+			var wt, base, attLoc, attPart string
+			if scanErr := rows.Scan(&wt, &base, &attLoc, &attPart); scanErr != nil {
+				break
+			}
+			wt = strings.TrimSpace(wt)
+			base = strings.TrimSpace(base)
+			attLoc = strings.TrimSpace(attLoc)
+			attPart = strings.TrimSpace(attPart)
+			if wt == "" {
+				continue
+			}
+			sawAnyAttemptOnMachine = true
+			locConflict := locationID != "" && attLoc != "" && attLoc != locationID
+			partConflict := partID != "" && attPart != "" && attPart != partID
+			if locConflict || partConflict {
+				continue
+			}
+			exactLoc := locationID == "" || attLoc == locationID
+			exactPart := partID == "" || attPart == partID
+			if exactLoc && exactPart {
+				chosenWT = wt
+				chosenBase = base
+				break
+			}
+			if fallbackWT == "" {
+				fallbackWT = wt
+				fallbackBase = base
+			}
+		}
+		rows.Close()
+		if chosenWT == "" {
+			chosenWT = fallbackWT
+			chosenBase = fallbackBase
+		}
+		if chosenWT != "" {
+			if chosenBase == "" {
+				chosenBase = lookupWorktreeBaseSHATx(ctx, tx, taskID, machineID, chosenWT)
+			}
+			return chosenWT, chosenBase
+		}
+		if sawAnyAttemptOnMachine && (locationID != "" || partID != "") {
+			// Attempts exist on this machine but strictly for a different location/part; do not reuse them.
+			return "", ""
+		}
+	}
+
+	if locationID == "" && partID == "" && isolation == "" {
+		var cwd sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT cwd FROM agent_sessions
+			WHERE task_id = ? AND machine_id = ? AND cwd IS NOT NULL AND TRIM(cwd) != ''
+			ORDER BY created_at DESC, rowid DESC LIMIT 1
+		`, taskID, machineID).Scan(&cwd); err == nil && cwd.Valid && strings.TrimSpace(cwd.String) != "" {
+			wt := strings.TrimSpace(cwd.String)
+			return wt, lookupWorktreeBaseSHATx(ctx, tx, taskID, machineID, wt)
+		}
+	}
+	return "", ""
+}
+
+// lookupAnyTaskWorktreeDisplayTx returns the latest recorded worktree path across attempts for
+// informational display in handoff briefs only (never for execution routing).
+func lookupAnyTaskWorktreeDisplayTx(ctx context.Context, tx *sql.Tx, taskID string) string {
+	var wt sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT worktree_path FROM attempts
+		WHERE task_id = ? AND worktree_path IS NOT NULL AND TRIM(worktree_path) != ''
+		ORDER BY attempt_no DESC LIMIT 1
+	`, taskID).Scan(&wt); err == nil && wt.Valid && strings.TrimSpace(wt.String) != "" {
+		return strings.TrimSpace(wt.String)
+	}
+	return ""
 }

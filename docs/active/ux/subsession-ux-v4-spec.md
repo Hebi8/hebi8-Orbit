@@ -138,7 +138,7 @@
 - **单块过程折叠与回复选择一致性**：
   - 每回合只保留一个过程入口（遇到回合中途人类 `.u-injected` 插话则分段）。思考、工具、过程文字和收尾短句按时间顺序合并，回合结束自动收起，重开后刷新保持选择。历史正式答复永久可见。
   - 前后端严格保持同一回复选择契约：出现 `bus_say` 时清空其前方的未分类普通正文（仅其后的正式正文或无 `finalSay` 时显式 `phase="final_answer"` 正文可成为 `Response`）；出现回合中途人类输入时开启新候选纪元，仅在输入后无任何新回复时回退到输入前候选；存在 `replyEventIds[attemptId]` 时严格按锚点匹配，不提前把分页前缀标成结果。
-  - **流式过程组与降噪**：末尾活动组保持固定首排状态、工具计数和耗时，第二排展示最新完整有效思考段落（跳过 agy 占位句与未闭合标题）；连续已完成读取合并为一行；`acp.compact_done` 和会话 rollover 显示中性反馈；工具失败不显示红色错误标记；已处理审批不附在回答末尾。
+  - **流式过程组与降噪**：末尾活动组保持固定首排状态、工具计数和耗时，第二排展示最新完整有效思考段落（跳过 agy 占位句与未闭合标题）；连续已完成读取合并为一行；`acp.compact_done` and historical completed `session.rollover` (`status === "done"`) events show quiet chronological markers; 工具失败不显示红色错误标记；已处理审批不附在回答末尾。
 
 ---
 
@@ -184,7 +184,7 @@
 
 ### 1. 纯 `Say` 对话流、静默巡检自动折叠与跨目录跳转卡片
 - **Pure C2C `Say` Bubble Stream & On-Demand Run Inspector**: `Hebi8` (`_pa`) renders strictly as a conversational `Say` bubble stream (with in-place `bus_say` `editOf` updates and ` · 已编辑` timestamps, zero `.turn-response-card`, and zero inline `ProcessGroup` or `.running` rows in the main stream; a subtle left typing pill shows while live, and tool/thought steps plus hidden background branch receipts open on demand in the right-dock `查看运行` `Hebi8RunInspector`; busy `Composer` keeps direct `Enter` send via `inject`/`queue` with empty-input quiet Stop).
-- **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检或 `child_result` 轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` / `RolloverDivider` 打断的连续 1 次或多次静默轮次自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
+- **连续静默后台巡检自动折叠**：非人类唤醒且全程 `0` 条 `bus_say(to="user")`、无人类插话、无待处理审批/表单/交付物的已完成后台巡检或 `child_result` 轮次，其内部收尾文本自动归入过程块，且不被 `FoldDividerBar` 打断的连续 1 次或多次静默轮次自动聚合为单行低刺激折叠块（`后台巡检 · N 次无新动态` + 时间范围，点击展开查看内部各轮唤醒轨与过程）。
 - **Hidden Background Branches (`orbit_spawn_child`) vs Explicit Cross-Directory Jump Cards**: `Hebi8` (`_pa`) can dispatch depth-1 hidden background child sessions (`orbit_spawn_child`) that stay invisible across `Sidebar`, `HomePage`, `ProjectPage`, `ArchivedPage`, project `active_count`/`blocked_count`, `OpenInboxItems`, and jump cards; cross-directory jump cards render strictly for top-level non-PA sessions explicitly linked (`#/t/<taskId>`) in visible `bus_say` bubbles. Automatic Hebi8 turn/token fold and top-bar fold-suggestion nag are disabled (manual `POST /api/hebi8/fold` remains in the tree drawer).
 
 ### 2. 顶栏与「快速汇总」位置收敛
@@ -300,28 +300,22 @@
 A1 defines current spacing, orbital phase glyphs, ghost-pill control treatments and desktop insets. See the [acceptance checklist](./ade-a1-visual-and-preview-spec.md#verification).
 
 ### ACP 斜杠命令、行内 `@` / `/ref` 引用与显式压缩反馈
-- Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令（含 `/ref` 与 `/rollover`），按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。
-- 选中 `/ref`（或输入 `/ref <关键词>` / 句首或空白后输入 `@<关键词>`）在输入框上方弹出无遮罩检索菜单，列出可检索对话用于切换 `refIds`（上限 6 个）并自动剥离触发词。
-- `rollover` 仅在可切换的既有普通会话中展示（新建线程、Hebi8/PA、`ssh_deploy`、已归档会话自动隐藏）；浮动命令与引用菜单不改变既有 Composer 底栏与分屏等高规则。
+- Composer 输入以 `/` 开头时在输入框上方显示 ACP 当前会话命令与 Orbit 内置命令（`/ref`），按名称去重；方向键、Tab、Enter 与鼠标选择均插入 `/名称 `，Esc 关闭，输入法选字不触发选择。
+- 选中 `/ref`（或输入 `/ref <关键词>` / 句首或空白后输入 `@<关键词>`）在输入框上方弹出无遮罩检索菜单，列出可检索对话用于切换 `refIds`（上限 6 个）并自动剥离触发词；浮动命令与引用菜单不改变既有 Composer 底栏与分屏等高规则。
 - 用户显式发送 `/compact` 且 ACP 正常结束时，即使没有正文，也显示一条简短完成反馈；失败则显示失败反馈。仅 `agy` 的纯 `/compact` 附加默认保留重点指令。
 
-### 线状会话节点切换分隔线（RolloverDivider）
-- 会话时间线按 `runId` 合并同一切换周期的状态更新，在对应回合位置展示一条低刺激细线分隔行（`sealing` / `sealed` / `switching` / `done` 含 `第 N 代` 与 `A → B` token 变化 / `failed`）；被用户新消息抢占的自动封存（`interrupted`）完全静默不留噪音。
-- 历史分隔线通过 `TaskTimelineResponse.RolloverRuns` 独立返回，不受普通时间线 500 条事件分页影响。
-
-### 设置页五区结构与全网更新面板（v4.2）
-- 设置页（`设置`）采用桌面端左侧二级导航（`>= 780px`）+ 移动端顶部横向标签（`< 780px`），划分为 5 个清晰分区：
-  1. **常规与外观**：工作区名称、网络 ID 复制、深/浅色主题、桌面端切换网络与登出；
-  2. **网络与主控**：主控顺位拖拽与九态交接面板、Tailscale 外部接入、网络发现、已登录客户端设备；
-  3. **机器与 Agent**：支持 `?machine=` 深链定位展开（离开时清参数不回弹）、显示名/角色/SSH 别名、`AgentList`、目录白名单与两步移除；
-  4. **会话与连续性**：自动节点切换（Linear Session Rollover）开关与 6 项精确阈值配置（与后端边界一致），以及推理过程展示概览；
-  5. **版本与更新**：GitHub Releases 自动检查设置、发行说明、统一设备版本列表（本机桌面端 `.app`/`h8o-client` + 主控 Hub + 全网 Runner）、单机更新与两步确认全网一键更新（先非主控 Runner、后主控 Hub），以及桌面端底部的「本机核心与 CLI」。
+### Settings Workbench Four-Section Layout & Fleet Updates (v4.2+)
+- Settings (`设置`) uses a desktop left rail (`>= 780px`) and mobile top sticky tabs (`< 780px`) organized into 4 sections (`general | network | machines | updates`; global linear session rollover and `SettingsSessionSection` are retired):
+  1. **常规与外观** (`general`): workspace name, network ID copy, theme, default IDE, voice settings, desktop network switch & logout;
+  2. **网络与主控** (`network`): duty priority drag ordering & handover panel, Tailscale external access, LAN discovery, logged-in client devices;
+  3. **机器与 Agent** (`machines`): `?machine=` deep link expand (cleared on exit without bounce), alias/role/SSH alias, `AgentList`, MCP catalog, directory allowlist, and two-step removal;
+  4. **版本与更新** (`updates`): GitHub Releases auto-check, release notes, unified fleet version table (local desktop `.app`/`h8o-client` + Hub + Runners), per-node & coordinated two-step fleet update, and desktop `本机核心与 CLI`.
 
 ### Serving host and update navigation
 
 The workspace menu, Network and Machines use one controller identity. A pure Hub has a separate orbital row with alias editing and a direct handover link. The network view also shows its platform, version and copyable origin. Other online full nodes remain eligible for handover even when no local Runner exists. The confirmation explains that the old pure Hub will stop writing.
 
-Settings accepts `section=general|network|machines|session|updates` in the hash. A native update check uses the one-shot `check=1` flag. The two-step fleet confirmation includes the local application when an eligible desktop asset exists and completes across page changes. See [fleet updates](../architecture/fleet-update.md#coordinated-desktop-updates).
+Settings accepts `section=general|network|machines|updates` in the hash. A native update check uses the one-shot `check=1` flag. The two-step fleet confirmation includes the local application when an eligible desktop asset exists and completes across page changes. See [fleet updates](../architecture/fleet-update.md#coordinated-desktop-updates).
 
 ### Local-first presence adaptation, OS notifications & local IDE handoff (v0.3.21–v0.3.22+)
 

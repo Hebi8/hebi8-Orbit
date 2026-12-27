@@ -1,6 +1,8 @@
+> **Archived**: Global Linear Session Rollover (`:seal`/`:renew`, `/rollover`, `GET/PUT /api/v1/settings/rollover`, and `SettingsSessionSection`) has been retired. Upstream ACP adapters (`agy`, `claude-agent-acp`, `codex-acp`) perform native context compaction and `hebi8-spine` (`h8s hook`) re-injects `<spine_context>` across compaction boundaries, while **Hebi8 (`_pa`)** retains explicit manual Git-Tree Fold (`POST /api/hebi8/fold`). Only minimal read-only historical SQLite/event compatibility remains (ignoring legacy `task_rollover_state` rows, hiding historical `rollover_seal`/`rollover_renew` internal attempts from visible turns while preserving token totals, and correlating historical `session.rollover` `status === "done"` events).
+
 # 线状会话节点切换（Linear Session Rollover）架构契约
 
-本文档记录 `hebi8-Orbit` 普通主会话与子会话（不含已采用 Git-Tree 折叠模型的 Hebi8/PA 及 `ssh_deploy`）的底层 ACP 多会话无缝衔接机制。关于角色分层（`hebi8` / `interactive` / `worker`）、Worker 原厂压缩信任、人类接管原子晋升以及 `<= 5,000` units 统一新实例工作视图，详见 [context-continuity.md](context-continuity.md)。
+本文档记录 `hebi8-Orbit` 普通主会话与子会话（不含已采用 Git-Tree 折叠模型的 Hebi8/PA 及 `ssh_deploy`）的底层 ACP 多会话无缝衔接机制。关于角色分层（`hebi8` / `interactive` / `worker`）、Worker 原厂压缩信任、人类接管原子晋升以及 `<= 5,000` units 统一新实例工作视图，详见 [context-continuity.md](../active/architecture/context-continuity.md)。
 
 ## 1. 核心目标
 

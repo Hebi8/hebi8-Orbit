@@ -7,9 +7,8 @@ import type {
   NodeUpdateStatus,
   ReleaseInfo,
 } from '../../generated/protocol';
-import type { SessionRolloverConfig } from '../../lib/api';
 
-export type SettingsSectionId = 'general' | 'network' | 'machines' | 'session' | 'updates';
+export type SettingsSectionId = 'general' | 'network' | 'machines' | 'updates';
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -22,7 +21,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   { id: 'general', label: '常规与外观', shortLabel: '常规', description: '工作区名称、外观主题与登录状态' },
   { id: 'network', label: '网络与主控', shortLabel: '网络', description: '主控顺位、外部接入、发现网络与客户端设备' },
   { id: 'machines', label: '机器与 Agent', shortLabel: '机器', description: '执行主机、Agent 配置与目录白名单' },
-  { id: 'session', label: '会话与连续性', shortLabel: '会话', description: '自动节点切换与推理过程展示' },
   { id: 'updates', label: '版本与更新', shortLabel: '更新', description: '全网设备版本、桌面端更新与本机核心' },
 ];
 
@@ -671,131 +669,3 @@ export const UPDATE_CHECK_INTERVAL_OPTIONS: readonly { minutes: number; label: s
   { minutes: 60, label: '每 1 小时' },
   { minutes: 360, label: '每 6 小时' },
 ];
-
-// ---------- Session Rollover Settings helpers ----------
-
-export const DEFAULT_ROLLOVER_CONFIG: SessionRolloverConfig = {
-  enabled: true,
-  minTokens: 300_000,
-  maxTokens: 350_000,
-  windowRatio: 0.4,
-  maxWindowRatio: 0.75,
-  minDeltaTokens: 80_000,
-};
-
-export interface RolloverFormDraft {
-  enabled: boolean;
-  minTokensK: string;
-  maxTokensK: string;
-  windowRatioPct: string;
-  maxWindowRatioPct: string;
-  minDeltaTokensK: string;
-}
-
-/** Lossless decimal string for token counts displayed in K (up to 3 decimals = exact integer tokens). */
-function formatExactTokensKInput(tokens: number): string {
-  if (!Number.isFinite(tokens)) return '';
-  return String(Number((tokens / 1000).toFixed(3)));
-}
-
-/** Lossless decimal string for ratios displayed in % without IEEE-754 float noise. */
-function formatExactPercentInput(ratio: number): string {
-  if (!Number.isFinite(ratio)) return '';
-  return String(Number((ratio * 100).toPrecision(12)));
-}
-
-function formatAbbrevNumber(n: number, maxDecimals = 1): string {
-  return String(Number(n.toFixed(maxDecimals)));
-}
-
-/** Read-only compact hint label (e.g. `300K`). Never used to serialize editable draft state. */
-export function formatTokensK(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return '0K';
-  return `${formatAbbrevNumber(tokens / 1000, 1)}K`;
-}
-
-/** Read-only compact hint label (e.g. `40%`). Never used to serialize editable draft state. */
-export function formatRatioPct(ratio: number): string {
-  if (!Number.isFinite(ratio) || ratio <= 0) return '0%';
-  return `${formatAbbrevNumber(ratio * 100, 1)}%`;
-}
-
-export function rolloverConfigToDraft(cfg: SessionRolloverConfig): RolloverFormDraft {
-  return {
-    enabled: Boolean(cfg.enabled),
-    minTokensK: formatExactTokensKInput(cfg.minTokens),
-    maxTokensK: formatExactTokensKInput(cfg.maxTokens),
-    windowRatioPct: formatExactPercentInput(cfg.windowRatio),
-    maxWindowRatioPct: formatExactPercentInput(cfg.maxWindowRatio),
-    minDeltaTokensK: formatExactTokensKInput(cfg.minDeltaTokens),
-  };
-}
-
-export type RolloverParseResult =
-  | { ok: true; value: SessionRolloverConfig }
-  | { ok: false; error: string };
-
-function parsePositiveField(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  if (!Number.isFinite(n)) return null;
-  return n;
-}
-
-export function parseAndValidateRolloverDraft(draft: RolloverFormDraft): RolloverParseResult {
-  const minK = parsePositiveField(draft.minTokensK);
-  const maxK = parsePositiveField(draft.maxTokensK);
-  const minRatioPct = parsePositiveField(draft.windowRatioPct);
-  const maxRatioPct = parsePositiveField(draft.maxWindowRatioPct);
-  const deltaK = parsePositiveField(draft.minDeltaTokensK);
-
-  if (minK === null || minK < 0 || minK > 5000) {
-    return { ok: false, error: '最小切换阈值需在 0K – 5000K 之间' };
-  }
-  if (maxK === null || maxK < 0 || maxK > 5000) {
-    return { ok: false, error: '强制切换上限需在 0K – 5000K 之间' };
-  }
-  if (maxK < minK) {
-    return { ok: false, error: '强制切换上限不能小于最小切换阈值' };
-  }
-  if (minRatioPct === null || minRatioPct < 5 || minRatioPct > 95) {
-    return { ok: false, error: '最小窗口占比需在 5% – 95% 之间' };
-  }
-  if (maxRatioPct === null || maxRatioPct < 5 || maxRatioPct > 98) {
-    return { ok: false, error: '强制窗口占比需在 5% – 98% 之间' };
-  }
-  if (maxRatioPct < minRatioPct) {
-    return { ok: false, error: '强制窗口占比不能小于最小窗口占比' };
-  }
-  if (deltaK === null || deltaK < 0 || deltaK > 5000) {
-    return { ok: false, error: '最小增量间隔需在 0K – 5000K 之间' };
-  }
-
-  return {
-    ok: true,
-    value: {
-      enabled: Boolean(draft.enabled),
-      minTokens: Math.round(minK * 1000),
-      maxTokens: Math.round(maxK * 1000),
-      windowRatio: Number((minRatioPct / 100).toPrecision(12)),
-      maxWindowRatio: Number((maxRatioPct / 100).toPrecision(12)),
-      minDeltaTokens: Math.round(deltaK * 1000),
-    },
-  };
-}
-
-export function isRolloverConfigEqual(a: SessionRolloverConfig, b: SessionRolloverConfig): boolean {
-  return (
-    a.enabled === b.enabled &&
-    a.minTokens === b.minTokens &&
-    a.maxTokens === b.maxTokens &&
-    Math.abs(a.windowRatio - b.windowRatio) < 1e-9 &&
-    Math.abs(a.maxWindowRatio - b.maxWindowRatio) < 1e-9 &&
-    a.minDeltaTokens === b.minDeltaTokens
-  );
-}
-
-export function isRolloverDefault(cfg: SessionRolloverConfig): boolean {
-  return isRolloverConfigEqual(cfg, DEFAULT_ROLLOVER_CONFIG);
-}

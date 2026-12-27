@@ -250,7 +250,7 @@ func (s *Store) IsPendingInputBusMirrorEligible(ctx context.Context, taskID, inp
 
 // pendingInputConsumableByAttemptTx verifies that inputID is still queued and that
 // callerAttemptID is the live, non-cancelling active attempt on taskID and neither
-// tasks, attempts, nor task_rollover_state has bound inputID or callerAttemptID to a Steer/cancel,
+// tasks nor attempts has bound inputID or callerAttemptID to a Steer/cancel,
 // nor does inputID carry route/adapter/config/refTasks overrides incompatible with callerAttemptID.
 func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, inputID, callerAttemptID string) (protocol.PendingInput, bool, error) {
 	if taskID == "" || inputID == "" || callerAttemptID == "" {
@@ -279,19 +279,6 @@ func pendingInputConsumableByAttemptTx(ctx context.Context, tx *sql.Tx, taskID, 
 		return protocol.PendingInput{}, false, err
 	}
 	if actRec.TaskID != taskID || !slices.Contains(protocol.ActiveAttemptStates, actRec.State) || actRec.CancelRequested || actRec.SteerInputID != "" || actRec.TriggerKind.IsInternalRollover() {
-		return protocol.PendingInput{}, false, nil
-	}
-
-	var cancelIntentKind, cancelSteerInputID string
-	rErr := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(cancel_intent_kind, ''), COALESCE(cancel_steer_input_id, '')
-		FROM task_rollover_state
-		WHERE task_id = ?
-	`, taskID).Scan(&cancelIntentKind, &cancelSteerInputID)
-	if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
-		return protocol.PendingInput{}, false, rErr
-	}
-	if rErr == nil && (cancelIntentKind != "" || cancelSteerInputID == inputID) {
 		return protocol.PendingInput{}, false, nil
 	}
 
@@ -363,7 +350,7 @@ func (s *Store) InspectPendingInputForHook(ctx context.Context, taskID, inputID,
 			return nil
 		}
 		// Without an explicit callerAttemptID (e.g., piggyback check), still suppress inputs
-		// bound as a pending steer target on the task or rollover state.
+		// bound as a pending steer target on the task.
 		var pendingSteerID string
 		if qErr := tx.QueryRowContext(ctx, `SELECT COALESCE(pending_steer_input_id, '') FROM tasks WHERE task_id = ?`, taskID).Scan(&pendingSteerID); qErr == nil && pendingSteerID == inputID {
 			return nil
@@ -385,7 +372,7 @@ func InputBodyHash(body string) string {
 // to dispatched (tagged with the currently running attemptID) when the active turn reads it
 // mid-flight via bus_read. Refuses consumption if the input was deleted/dispatched, if
 // callerAttemptID is no longer the active attempt, if cancel_requested is set, or if the
-// input is bound as a Steer target on tasks, attempts, or task_rollover_state.
+// input is bound as a Steer target on tasks or attempts.
 func (s *Store) ConsumePendingInputInTurn(ctx context.Context, taskID, inputID, attemptID, bodyHash string) (consumed bool, latestBody string, ev *protocol.EventRecord, err error) {
 	taskID = strings.TrimSpace(taskID)
 	inputID = strings.TrimSpace(inputID)

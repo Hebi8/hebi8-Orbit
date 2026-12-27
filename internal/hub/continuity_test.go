@@ -432,7 +432,7 @@ func TestWorkingView_SpineDedupNativeHookAndFailOpenUnder15ms(t *testing.T) {
 	}
 }
 
-func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *testing.T) {
+func TestWorkerTiering_AtomicHumanTakeoverPromotionE2E(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	srv, st, ts, runnerToken := setupSubsessionHub(t)
@@ -441,7 +441,7 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 	})
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/runner"
-	conn, frames := dialRolloverTestRunner(t, ctx, wsURL, "hub-node", "inst_cont_tier", runnerToken)
+	conn, frames := dialCapturedTestRunner(t, ctx, wsURL, "hub-node", "inst_cont_tier", runnerToken)
 	defer conn.CloseNow()
 
 	resp, body := doJSONReq(t, http.MethodPost, ts.URL+"/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
@@ -489,16 +489,16 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 		}
 	}
 
-	// Worker Turn 1 at 360K/1M MUST NOT trigger proactive auto-seal.
+	// Worker Turn 1 at 360K/1M stays idle after completion with zero automatic rollover.
 	dfW1 := waitDispatchForTarget(workerID)
 	sendOutboxTurnResult(t, ctx, conn, dfW1, "prov_w1", "/tmp/wt_w1", "Worker turn 1 done.", 360_000, 1_000_000, protocol.AttemptSucceeded)
 	waitAttemptTerminalLocal(t, st, dfW1.AttemptID)
-	time.Sleep(150 * time.Millisecond)
-	if roW1, err := st.GetTaskRolloverState(ctx, workerID); err != nil || roW1.ActiveRunID != "" || roW1.PendingSwitch != nil {
-		t.Fatalf("worker task MUST NOT trigger proactive auto-seal at 360K/1M: %+v err=%v", roW1, err)
+	time.Sleep(100 * time.Millisecond)
+	if tk, err := st.GetTask(ctx, workerID); err != nil || tk.ActiveAttemptID != "" {
+		t.Fatalf("worker task MUST remain idle at 360K/1M without rollover: task=%+v err=%v", tk, err)
 	}
 
-	// Sharp usage drop (360K -> 100K) marks degraded_by_native_compact + acp.compact_detected without cold-seal.
+	// Machine followup keeps worker tier unchanged.
 	if _, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
 		TaskID: workerID, Body: "[Bus Wake] continue worker step 2", Mode: protocol.FollowupModeQueue,
 		Source: protocol.PendingSourceSystem, MachineID: "hub-node", Adapter: protocol.AdapterAgy,
@@ -511,41 +511,11 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 	sendOutboxTurnResult(t, ctx, conn, protocol.AttemptDispatchFrame{AttemptID: w2Rec.AttemptID, LeaseToken: w2Rec.LeaseToken},
 		"prov_w1", "/tmp/wt_w1", "Native compact finished smoothly.", 100_000, 1_000_000, protocol.AttemptSucceeded)
 	waitAttemptTerminalLocal(t, st, w2Rec.AttemptID)
-
-	var roW2 store.TaskRolloverState
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(8 * time.Millisecond) {
-		roW2, _ = st.GetTaskRolloverState(ctx, workerID)
-		if roW2.DegradedByNativeCompact {
-			break
-		}
-	}
-	if !roW2.DegradedByNativeCompact || roW2.ActiveRunID != "" || roW2.PendingSwitch != nil {
-		t.Fatalf("expected degraded_by_native_compact=true without automatic cold-seal, got %+v", roW2)
-	}
-	tlAfterDrop, _ := st.GetTaskTimeline(ctx, workerID, 0, true)
-	foundCompact := false
-	for _, ev := range tlAfterDrop.Events {
-		if ev.Kind == protocol.EventACPCompactDetected {
-			foundCompact = true
-			break
-		}
-	}
-	if !foundCompact {
-		t.Fatalf("expected acp.compact_detected telemetry event after sharp usage drop")
+	if cont1, err := st.GetTaskContinuityState(ctx, workerID); err != nil || cont1.Tier != protocol.ContinuityTierWorker {
+		t.Fatalf("machine followup must keep worker tier, got %+v err=%v", cont1, err)
 	}
 
-	// Explicit manual /rollover still works on worker task.
-	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+workerID+"/followup", protocol.FollowupTaskRequest{
-		Message: "/rollover keep migration notes", Mode: protocol.FollowupModeQueue,
-	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("manual /rollover on worker (%d): %s", resp.StatusCode, string(body))
-	}
-	if roManual, _ := st.GetTaskRolloverState(ctx, workerID); roManual.PendingSwitch == nil {
-		t.Fatalf("expected manual /rollover to stage PendingSwitch")
-	}
-
-	// Second worker: direct human follow-up atomically promotes worker -> interactive & enables auto-rollover!
+	// Second worker: direct human follow-up atomically promotes worker -> interactive and remains free of auto-rollover!
 	resp, body = doJSONReq(t, http.MethodPost, ts.URL+"/api/tasks/"+parentResp.Task.TaskID+"/children", protocol.CreateChildTaskRequest{
 		Title: "Promotable Worker 2", Goal: "Initial worker task", Role: "implementer", Adapter: protocol.AdapterAgy,
 	}, nil)
@@ -572,14 +542,15 @@ func TestWorkerTiering_NoAutoSealNoColdResetOnUsageDropAndAtomicPromotionE2E(t *
 
 	dfW2Turn2 := waitDispatchForTarget(worker2ID)
 	sendOutboxTurnResult(t, ctx, conn, dfW2Turn2, "prov_w2", "/tmp/wt_w2", "Takeover turn done.", 360_000, 1_000_000, protocol.AttemptSucceeded)
-	if dfAutoSeal := waitDispatchForTarget(worker2ID); dfAutoSeal.TaskID != worker2ID || dfAutoSeal.TriggerKind != protocol.TriggerRolloverSeal {
-		t.Fatalf("expected promoted interactive task to trigger rollover_seal, got task=%s trigger=%s", dfAutoSeal.TaskID, dfAutoSeal.TriggerKind)
+	waitAttemptTerminalLocal(t, st, dfW2Turn2.AttemptID)
+	time.Sleep(100 * time.Millisecond)
+	if tk2, err := st.GetTask(ctx, worker2ID); err != nil || tk2.ActiveAttemptID != "" {
+		t.Fatalf("interactive task MUST remain idle at 360K/1M now that global linear rollover is retired: task=%+v err=%v", tk2, err)
 	}
 }
 
 func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCursorAdvance(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	env := setupMultiProjectBus(t)
 	env.srv.SetSpineSnapshotHookForTest(func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool) {
 		if adapter == protocol.AdapterAgy {
@@ -753,41 +724,7 @@ func TestContextDecisionAPI_UnifiedWorkingViewAcrossAllThreePathsAndZeroBusCurso
 	}
 	finishAttemptWithReply(t, env, dfCodex, "prov_codex_u1", "Codex reply: tests green", protocol.AttemptSucceeded)
 
-	// 4. Path B: /rollover -> :renew on native-hook agy skips <spine_context>.
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "/rollover keep nav v2 constraints", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("manual rollover = %d: %s", code, string(raw))
-	}
-	if roSt, _ := env.st.GetTaskRolloverState(ctx, taskID); roSt.ActiveRunID != "" {
-		dfSeal := env.waitDispatchForTask(t, taskID, 5*time.Second)
-		finishAttemptWithReply(t, env, dfSeal, "prov_codex_u1", `{"goalAndPlan":"Nav v2","lockedInvariants":["Keep review entry"],"oneLiner":"Nav v2 sealed"}`, protocol.AttemptSucceeded)
-		waitRolloverStatuses(t, env.ts.URL, taskID, []string{"sealing", "sealed"})
-	}
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "Continue after rollover", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, nil); code != http.StatusAccepted {
-		t.Fatalf("lazy renew trigger = %d: %s", code, string(raw))
-	}
-	dfRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	handoffBlk := extractXMLBlock(dfRenew.Prompt, "<session_rollover_handoff", "</session_rollover_handoff>")
-	if dfRenew.TriggerKind != protocol.TriggerRolloverRenew || handoffBlk == "" {
-		t.Fatalf("expected balanced <session_rollover_handoff> on renew (trigger=%s):\n%s", dfRenew.TriggerKind, dfRenew.Prompt)
-	}
-	renewSecs := splitMarkdownSections(handoffBlk)
-	renewConfIdx := findSectionIndex(renewSecs, "NEW_ACTIVE_DESKTOP_LAYOUT_V2")
-	renewGapIdx := findSectionIndex(renewSecs, "Maybe hide desktop sidebar")
-	if renewConfIdx < 0 || renewGapIdx <= renewConfIdx || !strings.Contains(renewSecs[renewConfIdx], "Keep review entry intact") || strings.Contains(renewSecs[renewConfIdx], "Maybe hide desktop sidebar") || !strings.Contains(renewSecs[renewGapIdx], "Codex reply: tests green") {
-		t.Fatalf("session :renew violated confirmed vs unverified section isolation (conf=%d gap=%d):\n%s", renewConfIdx, renewGapIdx, handoffBlk)
-	}
-	if strings.Contains(dfRenew.Prompt, "OLD_SUPERSEDED_DESKTOP_LAYOUT_V1") || strings.Contains(dfRenew.Prompt, "<spine_context") || hub.EstimateContextUnits(dfRenew.Prompt) > hub.WorkingViewMaxTotalUnits+60 {
-		t.Fatalf("session :renew violated supersession/dedup/budget:\n%s", dfRenew.Prompt)
-	}
-	finishAttemptWithReply(t, env, dfRenew, "prov_agy_gen2", "Ready.", protocol.AttemptSucceeded)
-	dfPostRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	finishAttemptWithReply(t, env, dfPostRenew, "prov_agy_gen2", "Done after renew.", protocol.AttemptSucceeded)
-
-	// 5. Path A: Hebi8 Fold-Rollover populates HumanInputIDs/DecisionIDs & skips duplicate <spine_context> on agy.
+	// 4. Path A: Hebi8 manual Fold populates HumanInputIDs/DecisionIDs & skips duplicate <spine_context> on agy.
 	raw = mustDoAPI(t, env, http.MethodGet, "/api/hebi8/main", nil, http.StatusOK)
 	var hebi8Main protocol.Hebi8MainResponse
 	_ = json.Unmarshal(raw, &hebi8Main)
@@ -1185,7 +1122,7 @@ func TestAuthenticatedNonHumanActorOnQueueAndAnnotations(t *testing.T) {
 	}
 }
 
-func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
+func TestLiveWorkingViewRebuildOnCrossAdapterHandover(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	env := setupLightMultiProjectHub(t)
@@ -1202,7 +1139,7 @@ func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 
 	humanGoal := "保留底部导航栏。"
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
-		Title: "Live Renew Rebuild", Goal: humanGoal, Adapter: protocol.AdapterCodex,
+		Title: "Live Handover Rebuild", Goal: humanGoal, Adapter: protocol.AdapterCodex,
 	}, nil)
 	if code != http.StatusCreated {
 		t.Fatalf("create task = %d: %s", code, string(raw))
@@ -1222,7 +1159,7 @@ func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 		"taskId": taskID, "attemptId": df1.AttemptID,
 		"decision": protocol.RecordContextDecisionRequest{
 			InputID: inp0.InputID, RuleID: "bottom-nav", Scope: protocol.ContextDecisionScope{Artifact: "nav"},
-			Change: protocol.DecisionPreserve, Effect: protocol.ContextDecisionEffect{Summary: "STALE_V2_RULE_BEFORE_SEAL"},
+			Change: protocol.DecisionPreserve, Effect: protocol.ContextDecisionEffect{Summary: "STALE_V2_RULE_BEFORE_HANDOVER"},
 			Quote: &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(humanGoal)}, SHA256: sha256HexStr(humanGoal)},
 		},
 	}, map[string]string{"X-Orbit-Machine-Id": "hub-node", "Authorization": "Bearer " + env.runnerToken})
@@ -1232,29 +1169,16 @@ func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 	}
 	finishAttemptWithReply(t, env, df1, "prov_codex_1", "Turn 1 on codex done.", protocol.AttemptSucceeded)
 
-	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "/rollover", Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("/rollover = %d: %s", code, string(raw))
-	}
-	if roSt, _ := env.st.GetTaskRolloverState(ctx, taskID); roSt.ActiveRunID != "" {
-		dfSeal := env.waitDispatchForTask(t, taskID, 5*time.Second)
-		finishAttemptWithReply(t, env, dfSeal, "prov_codex_1",
-			`{"goalAndPlan":"Continue nav work","lockedInvariants":["MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2"],"oneLiner":"Sealed on codex"}`,
-			protocol.AttemptSucceeded)
-		waitRolloverStatuses(t, env.ts.URL, taskID, []string{"sealing", "sealed"})
-	}
-
 	// Codex Working View keeps balanced </spine_context> + V2 + <= 5,000 units.
-	wvCodex, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{TaskID: taskID, TargetAdapter: protocol.AdapterCodex, Purpose: "session_rollover"})
-	if err != nil || wvCodex.TotalUnits > hub.WorkingViewMaxTotalUnits || extractXMLBlock(wvCodex.Rendered, "<spine_context", "</spine_context>") == "" || !strings.Contains(wvCodex.Rendered, "STALE_V2_RULE_BEFORE_SEAL") {
+	wvCodex, err := env.srv.AssembleWorkingView(ctx, hub.WorkingViewRequest{TaskID: taskID, TargetAdapter: protocol.AdapterCodex, Purpose: "inspect"})
+	if err != nil || wvCodex.TotalUnits > hub.WorkingViewMaxTotalUnits || extractXMLBlock(wvCodex.Rendered, "<spine_context", "</spine_context>") == "" || !strings.Contains(wvCodex.Rendered, "STALE_V2_RULE_BEFORE_HANDOVER") {
 		t.Fatalf("codex Working View failed budget/XML/V2 invariants: total=%d err=%v", wvCodex.TotalUnits, err)
 	}
 
-	// Record V3 replacing V2 AFTER seal, BEFORE :renew.
+	// Record V3 replacing V2 before cross-adapter handover to agy.
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/context/decisions", protocol.RecordContextDecisionRequest{
 		InputID: inp0.InputID, RuleID: "bottom-nav", Scope: protocol.ContextDecisionScope{Artifact: "nav"},
-		Change: protocol.DecisionReplace, Effect: protocol.ContextDecisionEffect{Summary: "LIVE_V3_RULE_AFTER_SEAL"},
+		Change: protocol.DecisionReplace, Effect: protocol.ContextDecisionEffect{Summary: "LIVE_V3_RULE_AFTER_HANDOVER"},
 		Replaces: []string{decV2.ID},
 		Quote:    &protocol.ContextDecisionQuote{Ref: "turn/" + inp0.InputID, RangeBytes: []int{0, len(humanGoal)}, SHA256: sha256HexStr(humanGoal)},
 	}, nil); code != http.StatusCreated {
@@ -1262,49 +1186,29 @@ func TestLiveWorkingViewRebuildAtRenewAndStateCardSeparation(t *testing.T) {
 	}
 
 	if code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "Continue on agy after seal", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, nil); code != http.StatusAccepted {
-		t.Fatalf("lazy renew on agy = %d: %s", code, string(raw))
+		Message: "Continue on agy", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
+	}, nil); code != http.StatusCreated {
+		t.Fatalf("handover to agy = %d: %s", code, string(raw))
 	}
-	dfRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if dfRenew.TriggerKind != protocol.TriggerRolloverRenew {
-		t.Fatalf("expected TriggerRolloverRenew, got %s", dfRenew.TriggerKind)
+	dfAgy := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if !strings.Contains(dfAgy.Prompt, "LIVE_V3_RULE_AFTER_HANDOVER") || strings.Contains(dfAgy.Prompt, "STALE_V2_RULE_BEFORE_HANDOVER") {
+		t.Fatalf("handover did not live-rebuild V3 replacing V2:\n%s", dfAgy.Prompt)
 	}
-	if !strings.Contains(dfRenew.Prompt, "LIVE_V3_RULE_AFTER_SEAL") || strings.Contains(dfRenew.Prompt, "STALE_V2_RULE_BEFORE_SEAL") {
-		t.Fatalf(":renew did not live-rebuild V3 replacing V2:\n%s", dfRenew.Prompt)
+	if strings.Contains(dfAgy.Prompt, "<spine_context") {
+		t.Fatalf("native-hook agy handover MUST NOT inject <spine_context>")
 	}
-	if strings.Contains(dfRenew.Prompt, "<spine_context") {
-		t.Fatalf("native-hook agy :renew MUST NOT inject <spine_context>")
+	deltaBlk := extractXMLBlock(dfAgy.Prompt, "<cross_adapter_delta", "</cross_adapter_delta>")
+	if deltaBlk == "" {
+		t.Fatalf("missing balanced <cross_adapter_delta> in cross-adapter handover:\n%s", dfAgy.Prompt)
 	}
-	// Inline verified human quote survives in confirmed boundaries; model-authored StateCard invariant is
-	// excluded from confirmed decisions (DB + rendered boundaries section) and isolated in the outcomes/gaps section.
-	handoffBlk := extractXMLBlock(dfRenew.Prompt, "<session_rollover_handoff", "</session_rollover_handoff>")
-	if handoffBlk == "" {
-		t.Fatalf("missing balanced <session_rollover_handoff> in :renew:\n%s", dfRenew.Prompt)
-	}
-	secs := splitMarkdownSections(handoffBlk)
-	confIdx := findSectionIndex(secs, "LIVE_V3_RULE_AFTER_SEAL")
-	modelIdx := findSectionIndex(secs, "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2")
-	if confIdx < 0 || modelIdx <= confIdx {
-		t.Fatalf("expected confirmed boundaries (%d) before isolated StateCard note (%d):\n%s", confIdx, modelIdx, handoffBlk)
+	secs := splitMarkdownSections(deltaBlk)
+	confIdx := findSectionIndex(secs, "LIVE_V3_RULE_AFTER_HANDOVER")
+	outIdx := findSectionIndex(secs, "Turn 1 on codex done.")
+	if confIdx < 0 || outIdx <= confIdx {
+		t.Fatalf("expected confirmed boundaries (%d) before outcomes (%d):\n%s", confIdx, outIdx, deltaBlk)
 	}
 	if !strings.Contains(secs[confIdx], fmt.Sprintf("[%s]: %q", inp0.InputID, humanGoal)) {
 		t.Fatalf("confirmed boundaries section missing inline verified quote excerpt:\n%s", secs[confIdx])
-	}
-	if strings.Contains(secs[confIdx], "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2") {
-		t.Fatalf("model StateCard invariant leaked into confirmed boundaries section:\n%s", secs[confIdx])
-	}
-	if !strings.Contains(secs[modelIdx], "Turn 1 on codex done.") {
-		t.Fatalf("expected prior StateCard invariant isolated in outcomes/gaps section:\n%s", secs[modelIdx])
-	}
-	decs, err := env.st.GetTaskContextDecisions(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskContextDecisions: %v", err)
-	}
-	for _, d := range decs.ActiveDecisions {
-		if strings.Contains(d.Effect.Summary, "MODEL_INVARIANT_DO_NOT_PUT_IN_SEC2") {
-			t.Fatalf("model StateCard invariant polluted confirmed decisions table: %+v", d)
-		}
 	}
 }
 
@@ -1432,7 +1336,7 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 	}
 	finishAttemptWithReply(t, env, dfPostRule, "prov_post_2", "Turn 4 done.", protocol.AttemptSucceeded)
 
-	// 3. Cross-adapter Codex handover & /rollover -> :renew post-reset: zero pre-reset leak.
+	// 3. Cross-adapter Codex handover post-reset: zero pre-reset leak.
 	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
 		Message: "Continue post-reset on codex", Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
 	}, http.StatusCreated)
@@ -1443,27 +1347,6 @@ func TestResetFloorIsolationAndRealWorktreeGitProbe(t *testing.T) {
 		}
 	}
 	finishAttemptWithReply(t, env, dfCodex, "prov_codex_post", "Post-reset codex done.", protocol.AttemptSucceeded)
-
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "/rollover", Adapter: protocol.AdapterCodex, Mode: protocol.FollowupModeQueue,
-	}, http.StatusOK)
-	if roSt, _ := env.st.GetTaskRolloverState(ctx, taskID); roSt.ActiveRunID != "" {
-		dfSeal := env.waitDispatchForTask(t, taskID, 5*time.Second)
-		finishAttemptWithReply(t, env, dfSeal, "prov_codex_post", `{"goalAndPlan":"Post-reset clean plan","oneLiner":"Post-reset sealed"}`, protocol.AttemptSucceeded)
-		waitRolloverStatuses(t, env.ts.URL, taskID, []string{"sealing", "sealed"})
-	}
-	mustDoAPI(t, env, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
-		Message: "After post-reset renew", Adapter: protocol.AdapterAgy, Mode: protocol.FollowupModeQueue,
-	}, http.StatusAccepted)
-	dfRenew := env.waitDispatchForTask(t, taskID, 5*time.Second)
-	if dfRenew.TriggerKind != protocol.TriggerRolloverRenew || extractXMLBlock(dfRenew.Prompt, "<session_rollover_handoff", "</session_rollover_handoff>") == "" {
-		t.Fatalf("expected post-reset TriggerRolloverRenew with balanced handoff (got trigger=%s):\n%s", dfRenew.TriggerKind, dfRenew.Prompt)
-	}
-	for _, f := range preResetForbidden {
-		if strings.Contains(dfRenew.Prompt, f) {
-			t.Fatalf("pre-reset artifact %q leaked into post-reset :renew", f)
-		}
-	}
 }
 
 func TestHebi8FoldSlashAndExplicitResetBoundary(t *testing.T) {
@@ -1605,5 +1488,246 @@ func TestFallbackFreshPromptBudgetIncludesHebi8InboxPrefix(t *testing.T) {
 	dfSlash := env.waitDispatchForTask(t, hebi8ID, 5*time.Second)
 	if dfSlash.FallbackFreshPrompt != "" || strings.Contains(dfSlash.Prompt, "<active_decisions") {
 		t.Fatalf("expected empty FallbackFreshPrompt and no <active_decisions> on /compact")
+	}
+}
+
+func TestHasNativeSpineHookInHome(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		adapter protocol.Adapter
+		files   map[string]string
+		want    bool
+	}{
+		{
+			name:    "agy_empty_home",
+			adapter: protocol.AdapterAgy,
+			want:    false,
+		},
+		{
+			name:    "agy_config_json_plugin_enabled_true",
+			adapter: protocol.AdapterAgy,
+			files: map[string]string{
+				".gemini/config/config.json": `{"plugins":{"hebi8-spine":{"enabled":true}}}`,
+			},
+			want: true,
+		},
+		{
+			name:    "agy_config_json_plugin_disabled_overrides_hooks_json",
+			adapter: protocol.AdapterAgy,
+			files: map[string]string{
+				".gemini/config/config.json":                      `{"plugins":{"hebi8-spine":{"enabled":false}}}`,
+				".gemini/config/plugins/hebi8-spine/hooks.json":   `{"hebi8-spine-hooks":{"SessionStart":[{"type":"command","command":"h8s hook antigravity"}]}}`,
+				".gemini/settings.json":                           `{"hooks":{"SessionStart":"h8s hook antigravity"}}`,
+			},
+			want: false,
+		},
+		{
+			name:    "agy_plugin_hooks_json_without_explicit_disable",
+			adapter: protocol.AdapterAgy,
+			files: map[string]string{
+				".gemini/config/config.json":                    `{"plugins":{"hebi8-spine":{}}}`,
+				".gemini/config/plugins/hebi8-spine/hooks.json": `{"hebi8-spine-hooks":{"SessionStart":[{"type":"command","command":"h8s hook antigravity"}]}}`,
+			},
+			want: true,
+		},
+		{
+			name:    "agy_config_json_permission_grant_only_not_plugin",
+			adapter: protocol.AdapterAgy,
+			files: map[string]string{
+				".gemini/config/config.json": `{"plugins":{"other":{"enabled":true}},"userSettings":{"globalPermissionGrants":{"allow":["mcp(hebi8-spine/h8s_recall)"]}}}`,
+			},
+			want: false,
+		},
+		{
+			name:    "agy_legacy_settings_json",
+			adapter: protocol.AdapterAgy,
+			files: map[string]string{
+				".gemini/settings.json": `{"hooks":{"SessionStart":[{"command":"h8s hook antigravity"}]}}`,
+			},
+			want: true,
+		},
+		{
+			name:    "agy_legacy_settings_json_explicit_disabled",
+			adapter: protocol.AdapterAgy,
+			files: map[string]string{
+				".gemini/settings.json": `{"plugins":{"hebi8-spine":{"enabled":false}}}`,
+			},
+			want: false,
+		},
+		{
+			name:    "claude_settings_json",
+			adapter: protocol.AdapterClaude,
+			files: map[string]string{
+				".claude/settings.json": `{"hooks":{"SessionStart":[{"command":"h8s hook claude"}]}}`,
+			},
+			want: true,
+		},
+		{
+			name:    "codex_hooks_json",
+			adapter: protocol.AdapterCodex,
+			files: map[string]string{
+				".codex/hooks.json": `{"SessionStart":[{"command":"h8s hook codex"}]}`,
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			for rel, content := range tc.files {
+				full := filepath.Join(home, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := hub.HasNativeSpineHookInHome(tc.adapter, home); got != tc.want {
+				t.Fatalf("HasNativeSpineHookInHome(%s) = %v, want %v", tc.adapter, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHistoricalRolloverDBCompatibility(t *testing.T) {
+	t.Parallel()
+	env := setupLightMultiProjectHub(t)
+	ctx := context.Background()
+
+	// 1. Create a normal task and complete Turn 1.
+	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
+		Title:   "Historical Rollover Task",
+		Goal:    "Initial historical turn",
+		Adapter: protocol.AdapterAgy,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", code, string(raw))
+	}
+	var created protocol.CreateTaskResponse
+	_ = json.Unmarshal(raw, &created)
+	taskID := created.Task.TaskID
+	df1 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+
+	now := time.Now().UnixMilli()
+	if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "inst_light", protocol.AttemptOutboxBatchFrame{
+		AttemptID:  df1.AttemptID,
+		LeaseToken: df1.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "evt_hist_run1", FrameType: protocol.OutboxFrameState, Payload: map[string]any{"state": string(protocol.AttemptRunning), "providerSessionId": "prov_hist_1"}, TS: now},
+			{OutboxSeq: 2, EventID: "evt_hist_usage1", FrameType: protocol.OutboxFrameEvents, Payload: map[string]any{
+				"kind": string(protocol.EventACPUsage), "visibility": string(protocol.VisibilityRawACP),
+				"actorKind": string(protocol.ActorAgent), "actorId": "agy",
+				"payload": map[string]any{"used": 42000, "size": 1000000},
+			}, TS: now + 1},
+			{OutboxSeq: 3, EventID: "evt_hist_fin1", FrameType: protocol.OutboxFrameState, Payload: map[string]any{
+				"state": string(protocol.AttemptSucceeded), "stopReason": "end_turn", "promptObserved": true,
+				"tokenUsage": map[string]any{"input": 1000, "output": 200},
+			}, TS: now + 2},
+		},
+	}); err != nil {
+		t.Fatalf("finish turn 1: %v", err)
+	}
+	waitAttemptTerminalLocal(t, env.st, df1.AttemptID)
+
+	// 2. Seed historical rollover DB rows: stale task_rollover_state with populated pending_switch_json
+	//    + historical rollover_seal & rollover_renew attempts (with token_usage_json) + session.rollover events.
+	mustExecSQL(t, env.st, `
+		INSERT INTO task_rollover_state (
+			task_id, generation, active_node_id, active_run_id, active_phase,
+			pending_switch_json, cancel_intent_kind, updated_at
+		) VALUES (?, 2, 'n_0002', 'rov_stale_1', 'sealing', '{"runId":"rov_stale_1","targetGeneration":3}', 'steer', ?)
+	`, taskID, now+10)
+	mustExecSQL(t, env.st, `
+		INSERT INTO attempts (
+			attempt_id, task_id, project_id, attempt_no, machine_id, adapter,
+			trigger_kind, state, lease_token, lease_expires_at, started_at, finished_at,
+			wb_session_id, token_usage_json, session_reset_reason
+		) VALUES
+			('att_hist_seal', ?, 'demo-app', 2, 'hub-node', 'agy', 'rollover_seal', 'succeeded', 'tok_s', ?, ?, ?, ?, '{"input":500,"output":100}', ''),
+			('att_hist_renew', ?, 'demo-app', 3, 'hub-node', 'agy', 'rollover_renew', 'succeeded', 'tok_r', ?, ?, ?, ?, '{"input":700,"output":150}', 'rollover')
+	`, taskID, now+1000, now+11, now+12, df1.WBSessionID, taskID, now+1000, now+13, now+14, df1.WBSessionID)
+	mustExecSQL(t, env.st, `
+		INSERT INTO events (
+			event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at
+		) VALUES
+			('evt_hist_ro_seal', ?, 'demo-app', ?, 'system', 'rollover', 'session.rollover', 'timeline', '{"runId":"rov_1","status":"sealing","generation":2,"nodeId":"n_0002"}', ?),
+			('evt_hist_ro_done', ?, 'demo-app', ?, 'system', 'rollover', 'session.rollover', 'timeline', '{"runId":"rov_1","status":"done","generation":2,"nodeId":"n_0002","title":"Gen 2"}', ?)
+	`, "task:"+taskID, taskID, now+15, "task:"+taskID, taskID, now+16)
+
+	// 3. Timeline loads cleanly, hides internal rollover attempts, sums tokens across ALL attempts (1200+600+850=2650),
+	//    and exposes live ContextUsage cleanly.
+	code, raw = env.doAPI(t, http.MethodGet, "/api/tasks/"+taskID+"/timeline", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET timeline = %d: %s", code, string(raw))
+	}
+	var tl protocol.TaskTimelineResponse
+	if err := json.Unmarshal(raw, &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if len(tl.Attempts) != 1 || tl.Attempts[0].AttemptID != df1.AttemptID {
+		t.Fatalf("expected only 1 visible attempt (hiding rollover_seal/rollover_renew), got %+v", tl.Attempts)
+	}
+	if tl.TokenUsage == nil || tl.TokenUsage.Self == nil || tl.TokenUsage.Self.Input != 2200 || tl.TokenUsage.Self.Output != 450 {
+		t.Fatalf("expected TokenUsage.Self=(2200, 450) including hidden historical rollover attempts, got %+v", tl.TokenUsage)
+	}
+	if tl.ContextUsage == nil || tl.ContextUsage.Used != 42000 || tl.ContextUsage.Size != 1000000 {
+		t.Fatalf("expected live ContextUsage 42000/1000000, got %+v", tl.ContextUsage)
+	}
+
+	// 3b. Seed 510 newer timeline events past the 500-event primary page cap: completed historical
+	//     session.rollover (status=done) MUST remain retained while intermediate sealing stays excluded.
+	for i := 0; i < 510; i++ {
+		mustExecSQL(t, env.st, `
+			INSERT INTO events (
+				event_id, stream_id, project_id, task_id, actor_kind, actor_id, kind, visibility, payload_json, created_at
+			) VALUES (?, ?, 'demo-app', ?, 'system', 'hub', 'task.updated', 'timeline', '{}', ?)
+		`, fmt.Sprintf("evt_hist_pad_%03d", i), "task:"+taskID, taskID, now+100+int64(i))
+	}
+	code, raw = env.doAPI(t, http.MethodGet, "/api/tasks/"+taskID+"/timeline", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET timeline past 500 events = %d: %s", code, string(raw))
+	}
+	var tlPaged protocol.TaskTimelineResponse
+	if err := json.Unmarshal(raw, &tlPaged); err != nil {
+		t.Fatalf("decode paged timeline: %v", err)
+	}
+	foundDone, foundSeal := false, false
+	for i, ev := range tlPaged.Events {
+		if i > 0 && ev.Seq < tlPaged.Events[i-1].Seq {
+			t.Fatalf("expected ascending timeline events, got seq %d after %d", ev.Seq, tlPaged.Events[i-1].Seq)
+		}
+		if ev.EventID == "evt_hist_ro_done" {
+			foundDone = true
+		}
+		if ev.EventID == "evt_hist_ro_seal" {
+			foundSeal = true
+		}
+	}
+	if !foundDone {
+		t.Fatalf("expected historical completed session.rollover event evt_hist_ro_done to survive >500-event pagination")
+	}
+	if foundSeal {
+		t.Fatalf("expected intermediate sealing event evt_hist_ro_seal to remain excluded past 500-event pagination")
+	}
+
+	// 4. Normal followup ignores stale pending_switch_json / active_run_id and dispatches directly as TriggerFollowup!
+	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskID+"/followup", protocol.FollowupTaskRequest{
+		Message: "Continue directly without rollover interception",
+		Adapter: protocol.AdapterAgy,
+		Mode:    protocol.FollowupModeQueue,
+	}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("followup on historical rollover task = %d: %s", code, string(raw))
+	}
+	df2 := env.waitDispatchForTask(t, taskID, 5*time.Second)
+	if df2.TriggerKind != protocol.TriggerFollowup {
+		t.Fatalf("expected direct TriggerFollowup (no rollover :renew interception), got %s", df2.TriggerKind)
+	}
+	if !strings.Contains(df2.Prompt, "Continue directly without rollover interception") {
+		t.Fatalf("unexpected followup prompt: %s", df2.Prompt)
 	}
 }

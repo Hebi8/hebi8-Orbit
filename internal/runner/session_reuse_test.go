@@ -419,7 +419,7 @@ func TestReusedAndRecoveredSessionDeliversPerAttemptTurnPresenceDirective(t *tes
 	}
 }
 
-func TestExternalMCPMidSessionReattachAndRollover(t *testing.T) {
+func TestExternalMCPMidSessionReattachAndFreshSession(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t)
 	cfgDir := t.TempDir()
@@ -557,58 +557,40 @@ func TestExternalMCPMidSessionReattachAndRollover(t *testing.T) {
 		Prompt:             "turn 3 same mcp",
 	})
 
-	// Turn 4: TriggerRolloverSeal with different DesiredConfig["mcps"] -> MUST NOT tear down warm live session!
-	dispatch(protocol.AttemptDispatchFrame{
-		AttemptID:          "att_mcp_4_seal",
-		TaskID:             "tsk_mcp",
-		ProjectID:          "demo-app",
-		LeaseToken:         "tok_mcp_4",
-		Adapter:            protocol.AdapterAgy,
-		WBSessionID:        "ses_mcp_1",
-		ProviderSessionID:  string(sid1),
-		ExpectedSessionCWD: wt,
-		RepoPath:           env.repoDir,
-		WorktreePath:       wt,
-		MirrorBarePath:     mirror,
-		TriggerKind:        protocol.TriggerRolloverSeal,
-		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "chrome-devtools,postgres-ro"},
-		Prompt:             "seal warm session",
-	})
-
 	drv.mu.Lock()
-	closesAfterSeal := len(drv.closeCalls)
-	resumesAfterSeal := len(drv.resumeCalls)
+	closesBeforeFresh := len(drv.closeCalls)
+	resumesBeforeFresh := len(drv.resumeCalls)
 	drv.mu.Unlock()
-	if closesAfterSeal != 1 || resumesAfterSeal != 1 {
-		t.Fatalf("expected exactly 1 close & 1 resume through turn 4 warm seal, got closes=%d resumes=%d", closesAfterSeal, resumesAfterSeal)
+	if closesBeforeFresh != 1 || resumesBeforeFresh != 1 {
+		t.Fatalf("expected exactly 1 close & 1 resume through turn 3, got closes=%d resumes=%d", closesBeforeFresh, resumesBeforeFresh)
 	}
 
-	// Turn 5: TriggerRolloverRenew opens fresh NewSession attaching postgres-ro; Turn 6 stays warm on it.
+	// Turn 4: ForceNewProviderSession opens fresh NewSession attaching postgres-ro; Turn 5 stays warm on it.
 	dispatch(protocol.AttemptDispatchFrame{
-		AttemptID:               "att_mcp_5_renew",
+		AttemptID:               "att_mcp_4_fresh",
 		TaskID:                  "tsk_mcp",
 		ProjectID:               "demo-app",
-		LeaseToken:              "tok_mcp_5",
+		LeaseToken:              "tok_mcp_4",
 		Adapter:                 protocol.AdapterAgy,
 		WBSessionID:             "ses_mcp_1",
 		RepoPath:                env.repoDir,
 		WorktreePath:            wt,
 		MirrorBarePath:          mirror,
-		TriggerKind:             protocol.TriggerRolloverRenew,
+		TriggerKind:             protocol.TriggerFollowup,
 		ForceNewProviderSession: true,
 		ReuseWorktree:           true,
 		DesiredConfig:           map[string]string{"mode": "auto", "mcps": "postgres-ro"},
-		Prompt:                  "renew handoff",
+		Prompt:                  "fresh session with postgres-ro",
 	})
 	_, sid2, _, _ := r.SessionStateSnapshot("ses_mcp_1")
 	if sid2 == "" || sid2 == sid1 {
-		t.Fatalf("expected fresh provider session on renew, got sid2=%q (sid1=%q)", sid2, sid1)
+		t.Fatalf("expected fresh provider session on ForceNewProviderSession, got sid2=%q (sid1=%q)", sid2, sid1)
 	}
 	dispatch(protocol.AttemptDispatchFrame{
-		AttemptID:          "att_mcp_6_post_renew",
+		AttemptID:          "att_mcp_5_post_fresh",
 		TaskID:             "tsk_mcp",
 		ProjectID:          "demo-app",
-		LeaseToken:         "tok_mcp_6",
+		LeaseToken:         "tok_mcp_5",
 		Adapter:            protocol.AdapterAgy,
 		WBSessionID:        "ses_mcp_1",
 		ProviderSessionID:  string(sid2),
@@ -617,7 +599,7 @@ func TestExternalMCPMidSessionReattachAndRollover(t *testing.T) {
 		WorktreePath:       wt,
 		MirrorBarePath:     mirror,
 		DesiredConfig:      map[string]string{"mode": "auto", "mcps": "postgres-ro"},
-		Prompt:             "turn 6 warm after renew",
+		Prompt:             "turn 5 warm after fresh session",
 	})
 
 	// Turn 7: detach external MCPs -> closes warm session + resumes without external MCPs.

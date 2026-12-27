@@ -174,7 +174,6 @@ describe('Child receipt timeline and read state', () => {
       annotations: [],
       sources: [],
       pendingInputs: [],
-      rolloverRuns: [],
       recentAttemptRaw: { att_p_1: [], att_p_2: [] },
       attemptRawComplete: { att_p_1: true, att_p_2: true },
       events: [
@@ -365,7 +364,6 @@ describe('Child receipt timeline and read state', () => {
       annotations: [],
       sources: [],
       pendingInputs: [],
-      rolloverRuns: [],
       recentAttemptRaw: { att_mixed_1: [] },
       attemptRawComplete: { att_mixed_1: true },
       events: [
@@ -512,7 +510,6 @@ describe('Child receipt timeline and read state', () => {
       annotations: [],
       sources: [],
       pendingInputs: [],
-      rolloverRuns: [],
       recentAttemptRaw: { att_legacy_1: [], att_new_2: [] },
       attemptRawComplete: { att_legacy_1: true, att_new_2: true },
       events: [

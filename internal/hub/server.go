@@ -102,7 +102,6 @@ type Server struct {
 	dagMu                        sync.Mutex
 	deliveryLocks                *deliveryLocker
 	reactionLocks                *deliveryLocker
-	rolloverLocks                *deliveryLocker
 	childReceiptLocks            *deliveryLocker
 	testHookMu                   sync.Mutex
 	removeFrozenDirFn            func(string) error
@@ -240,7 +239,6 @@ func NewServer(ctx context.Context, opts ServerOptions) (*Server, error) {
 		armBroker:           newArmBroker(),
 		deliveryLocks:       newDeliveryLocker(),
 		reactionLocks:       newDeliveryLocker(),
-		rolloverLocks:       newDeliveryLocker(),
 		childReceiptLocks:   newDeliveryLocker(),
 		store:               opts.Store,
 		broker:              broker,
@@ -576,8 +574,6 @@ func (s *Server) buildRouter() http.Handler {
 		api.Post("/v1/updates/check", s.handleUpdateCheck)
 		api.Put("/v1/updates/config", s.handleUpdateConfig)
 		api.Post("/v1/updates/apply", s.handleUpdateApply)
-		api.Get("/v1/settings/rollover", s.handleGetRolloverSettings)
-		api.Put("/v1/settings/rollover", s.handleUpdateRolloverSettings)
 		api.Get("/settings/voice", s.handleGetVoiceSettings)
 		api.Patch("/settings/voice", s.handleUpdateVoiceSettings)
 		api.Post("/audio/transcribe", s.handleAudioTranscribe)

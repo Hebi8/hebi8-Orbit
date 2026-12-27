@@ -359,7 +359,6 @@ func TestLeaseRenewalUnderBacklogAndDisconnect(t *testing.T) {
 //   - Pre-start expired dispatch does NOT invoke ACP Prompt and settles as confirmed_unstarted
 //   - Both periodic scan expiry AND frame-ingest expiry synchronize task state and busd mailbox presence, quarantining warm providerSessionId while preserving worktreePath
 //   - Late succeeded result after expiry records late_completed for lookback without overwriting successor turn, readyVersion, deliveries, or parent receipts
-//   - Hidden rollover :seal downgrade to cold fallback happens strictly ONCE across repeated Runner restarts/reconciles
 func TestLeaseExpiryRejectsStaleStartAndIsolatesLateSuccess(t *testing.T) {
 	t.Parallel()
 	env := setupLeaseEnv(t, protocol.TransportLocalWS, 5*time.Second, 30*time.Second, 30*time.Second)
@@ -697,97 +696,6 @@ func TestLeaseExpiryRejectsStaleStartAndIsolatesLateSuccess(t *testing.T) {
 		t.Fatalf("late_completed MUST NOT trigger duplicate parent wakeup: before=%d after=%d",
 			len(parentTLBeforeLate.Attempts), len(parentTLAfterLate.Attempts))
 	}
-
-	// 3. One-shot hidden rollover :seal cold downgrade across repeated Runner restarts!
-	codeR, rawR := env.doAPI(http.MethodPost, "/api/tasks/"+crParent.Task.TaskID+"/followup", protocol.FollowupTaskRequest{Message: "/rollover", Mode: protocol.FollowupModeQueue})
-	if codeR != http.StatusOK && codeR != http.StatusAccepted && codeR != http.StatusCreated {
-		t.Fatalf("trigger manual rollover = %d: %s", codeR, string(rawR))
-	}
-	var dispSeal protocol.AttemptDispatchFrame
-	_ = json.Unmarshal(readWS(), &dispSeal)
-	if dispSeal.TriggerKind != protocol.TriggerRolloverSeal {
-		t.Fatalf("expected rollover_seal dispatch, got %+v", dispSeal)
-	}
-
-	// Close raw WS #1 and reconnect as a NEW runnerInstanceId ("run_3c_raw_2") with 0 liveAttempts (Runner restarted mid-seal!).
-	wsConn.CloseNow()
-	wsConn2, _, err := websocket.Dial(ctx, env.hubWSURL, &websocket.DialOptions{HTTPHeader: hdr})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wsConn2.CloseNow()
-	bHello2, _ := json.Marshal(protocol.RunnerHelloFrame{
-		Type:             protocol.RunnerMsgHello,
-		ProtocolVersion:  1,
-		MachineID:        "hub-node",
-		RunnerInstanceID: "run_3c_raw_2",
-		RunnerVersion:    "0.3.16",
-		Capabilities:     []string{protocol.RunnerCapLeaseV2},
-		Adapters:         []protocol.Adapter{protocol.AdapterAgy},
-	})
-	_ = wsConn2.Write(ctx, websocket.MessageText, bHello2)
-	_, _, _ = wsConn2.Read(ctx) // hub.welcome
-
-	eventually(t, 4*time.Second, func() bool {
-		tl, err := env.st.GetTaskTimeline(ctx, crParent.Task.TaskID, 0, false)
-		if err != nil || len(tl.RolloverRuns) == 0 {
-			return false
-		}
-		run := tl.RolloverRuns[len(tl.RolloverRuns)-1]
-		return strings.HasPrefix(run.Reason, "cold_fallback_") &&
-			(run.Status == protocol.RolloverStatusSealed || run.Status == protocol.RolloverStatusSwitching || run.Status == protocol.RolloverStatusDone)
-	}, "hidden :seal downgraded to cold_fallback_* on Runner restart")
-
-	tlAfterFirstRestart, _ := env.st.GetTaskTimeline(ctx, crParent.Task.TaskID, 0, false)
-	coldEventCount := 0
-	for _, ev := range tlAfterFirstRestart.Events {
-		if ev.Kind == protocol.EventSessionRollover {
-			if rsn, _ := ev.Payload["reason"].(string); strings.HasPrefix(rsn, "cold_fallback_") {
-				coldEventCount++
-			}
-		}
-	}
-	if coldEventCount == 0 {
-		t.Fatalf("expected cold_fallback_* session.rollover event after first restart")
-	}
-
-	// Reconnect a THIRD time ("run_3c_raw_3") -> hidden :seal MUST NOT downgrade a second time!
-	wsConn2.CloseNow()
-	wsConn3, _, err := websocket.Dial(ctx, env.hubWSURL, &websocket.DialOptions{HTTPHeader: hdr})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wsConn3.CloseNow()
-	bHello3, _ := json.Marshal(protocol.RunnerHelloFrame{
-		Type:             protocol.RunnerMsgHello,
-		ProtocolVersion:  1,
-		MachineID:        "hub-node",
-		RunnerInstanceID: "run_3c_raw_3",
-		RunnerVersion:    "0.3.16",
-		Capabilities:     []string{protocol.RunnerCapLeaseV2},
-		Adapters:         []protocol.Adapter{protocol.AdapterAgy},
-	})
-	_ = wsConn3.Write(ctx, websocket.MessageText, bHello3)
-	_, _, _ = wsConn3.Read(ctx)
-	time.Sleep(250 * time.Millisecond)
-
-	tlAfterSecondRestart, _ := env.st.GetTaskTimeline(ctx, crParent.Task.TaskID, 0, false)
-	coldEventCountAfterSecond := 0
-	for _, ev := range tlAfterSecondRestart.Events {
-		if ev.Kind == protocol.EventSessionRollover {
-			if rsn, _ := ev.Payload["reason"].(string); strings.HasPrefix(rsn, "cold_fallback_") {
-				coldEventCountAfterSecond++
-			}
-		}
-	}
-	if coldEventCountAfterSecond != coldEventCount || len(tlAfterSecondRestart.RolloverRuns) != len(tlAfterFirstRestart.RolloverRuns) {
-		t.Fatalf("expected strictly one-shot cold downgrade across repeated Runner restarts, coldEvents %d->%d runs %d->%d",
-			coldEventCount, coldEventCountAfterSecond, len(tlAfterFirstRestart.RolloverRuns), len(tlAfterSecondRestart.RolloverRuns))
-	}
-	eventually(t, 3*time.Second, func() bool {
-		pt, err := env.st.GetTask(ctx, crParent.Task.TaskID)
-		return err == nil && pt.ActiveAttemptID == "" && env.mailboxPresence(crParent.Task.TaskID) == "idle"
-	}, "parent task & busd mailbox settled to idle after cold rollover recovery")
 }
 
 func startLeaseRunner(t *testing.T, wsURL, token string, drv *FakeAcpDriver) *runner.Runner {

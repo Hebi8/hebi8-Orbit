@@ -93,7 +93,7 @@ func (s *Server) pushHumanPendingInputInject(ctx context.Context, att *store.Att
 	if att == nil || att.Adapter == protocol.AdapterAgy || strings.TrimSpace(att.MachineID) == "" || strings.TrimSpace(att.AttemptID) == "" {
 		return false
 	}
-	if !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.TriggerKind.IsInternalRollover() {
+	if !protocol.IsActiveAttemptState(att.State) || att.CancelRequested {
 		return false
 	}
 	if !s.runners.HasCapability(att.MachineID, protocol.RunnerCapInjectV1) {
@@ -153,7 +153,7 @@ func (s *Server) maybeInjectBusMessageToRunningTask(
 		return false
 	}
 	att, err := s.store.GetAttemptRecord(ctx, task.ActiveAttemptID)
-	if err != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.TriggerKind.IsInternalRollover() || strings.TrimSpace(att.MachineID) == "" {
+	if err != nil || !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || strings.TrimSpace(att.MachineID) == "" {
 		return false
 	}
 	// AGY drains directly from Hub SQLite + busd on PreInvocation/Stop hooks; never push into a Runner mirror queue.
@@ -255,7 +255,7 @@ func (s *Server) handleRunnerInTurnDrain(w http.ResponseWriter, r *http.Request)
 		writeAPIError(w, http.StatusForbidden, "ERR_FORBIDDEN", "attempt ownership or leaseToken mismatch")
 		return
 	}
-	if !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" || att.TriggerKind.IsInternalRollover() {
+	if !protocol.IsActiveAttemptState(att.State) || att.CancelRequested || att.SteerInputID != "" {
 		writeJSON(w, http.StatusOK, runnerInTurnDrainResponse{Items: []runnerInTurnDrainItem{}})
 		return
 	}

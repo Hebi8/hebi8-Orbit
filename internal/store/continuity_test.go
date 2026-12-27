@@ -1326,22 +1326,6 @@ func TestOutboxDecisionBypassQuoteCoordsOrderingAndPerInstanceUsage(t *testing.T
 	if gotTheme != dNewerU10.Effect.Summary {
 		t.Fatalf("R1 #10b: late decision citing older input u09 overwrote newer u10! got %q want %q", gotTheme, dNewerU10.Effect.Summary)
 	}
-
-	// Cleanup E: Per-runtime-instance peak usage tracking.
-	// Session 1 (att1) reaches 220K -> fresh Session 2 (sub2.Attempt) reports 30K -> MUST NOT false-trigger compact_detected!
-	if degraded, evs, err := st.RecordTaskUsageSamplesForContinuity(ctx, taskID, att1.AttemptID, []UsageSample{{Used: 220_000, Size: 1_000_000}}); err != nil || degraded || len(evs) != 0 {
-		t.Fatalf("att1 peak 220K: degraded=%v evs=%d err=%v", degraded, len(evs), err)
-	}
-	if degraded, evs, err := st.RecordTaskUsageSamplesForContinuity(ctx, taskID, sub2.Attempt.AttemptID, []UsageSample{{Used: 30_000, Size: 1_000_000}}); err != nil || degraded || len(evs) != 0 {
-		t.Fatalf("Cleanup E: fresh session 30K after old session 220K MUST NOT false-trigger compact_detected! degraded=%v evs=%d err=%v", degraded, len(evs), err)
-	}
-	// Now within SAME Session 2: climb to 180K then drop to 50K -> MUST detect native compact!
-	if degraded, evs, err := st.RecordTaskUsageSamplesForContinuity(ctx, taskID, sub2.Attempt.AttemptID, []UsageSample{
-		{Used: 180_000, Size: 1_000_000},
-		{Used: 50_000, Size: 1_000_000},
-	}); err != nil || !degraded || len(evs) != 1 {
-		t.Fatalf("same-instance drop 180K->50K should detect compact: degraded=%v evs=%d err=%v", degraded, len(evs), err)
-	}
 }
 
 // & #4:

@@ -11,7 +11,7 @@ import { matchingSlashCommands, SlashCommandMenu } from '../src/session/SlashCom
 const acp = [
   { name: 'compact', description: 'Compress context', source: 'acp' },
   { name: 'rollback', source: 'acp' },
-  { name: 'rollover', description: 'Provider duplicate', source: 'acp' },
+  { name: 'ref', description: 'Provider duplicate', source: 'acp' },
 ];
 
 const baseTask = {
@@ -56,17 +56,15 @@ const agyMachine = {
 describe('slash command matching', () => {
   it('shows ACP and Orbit commands, deduplicating Orbit-owned names', () => {
     const commands = matchingSlashCommands('/', acp);
-    expect(commands.map((command) => command.name)).toEqual(['compact', 'ref', 'rollback', 'rollover']);
-    expect(commands.find((command) => command.name === 'rollover')?.source).toBe('orbit');
+    expect(commands.map((command) => command.name)).toEqual(['compact', 'ref', 'rollback']);
     expect(commands.find((command) => command.name === 'ref')?.source).toBe('orbit');
     expect(matchingSlashCommands('/', acp, { hideRef: true }).map((c) => c.name)).toEqual([
       'compact',
       'rollback',
-      'rollover',
     ]);
   });
   it('filters prefix before substring and stops after arguments', () => {
-    expect(matchingSlashCommands('/ro', acp).map((command) => command.name)).toEqual(['rollback', 'rollover']);
+    expect(matchingSlashCommands('/ro', acp).map((command) => command.name)).toEqual(['rollback']);
     expect(matchingSlashCommands('/re', acp).map((command) => command.name)).toEqual(['ref']);
     expect(matchingSlashCommands('/pa', acp).map((command) => command.name)).toEqual(['compact']);
     expect(matchingSlashCommands('/compact ', acp)).toEqual([]);
@@ -140,7 +138,7 @@ describe('Composer slash clamping and persisted agy YOLO exit', () => {
       await act(async () => menuItems[0].click());
       expect(host.querySelector('.perm-icon-btn').classList.contains('is-yolo')).toBe(false);
 
-      // 2. Open slash menu with 8 commands, arrow down 5 times, then shrink list asynchronously to 2 (+2 orbit builtins ref & rollover = 4).
+      // 2. Open slash menu with 8 commands, arrow down 5 times, then shrink list asynchronously to 2 (+1 orbit builtin ref = 3).
       const ta = host.querySelector('textarea');
       await act(async () => {
         const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
@@ -153,13 +151,13 @@ describe('Composer slash clamping and persisted agy YOLO exit', () => {
         });
       }
       await act(async () => root.render(renderComposer(few)));
-      // Clamped to last item (index 3 out of 4: alpha0, alpha1, ref, rollover); pressing ArrowUp must move to index 2 (NOT no-op!).
+      // Clamped to last item (index 2 out of 3: alpha0, alpha1, ref); pressing ArrowUp must move to index 1 (NOT no-op!).
       await act(async () => {
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
       });
       const options = [...host.querySelectorAll('.slash-command-item')];
-      expect(options.length).toBe(4);
-      expect(options[2].classList.contains('is-selected')).toBe(true);
+      expect(options.length).toBe(3);
+      expect(options[1].classList.contains('is-selected')).toBe(true);
     } finally {
       await act(async () => root.unmount());
       host.remove();

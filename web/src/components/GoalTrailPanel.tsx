@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Compass, Plus } from 'lucide-react';
 import type {
+  EventRecord,
   GoalState,
   GoalTrailView,
   Hebi8LineNode,
-  SessionRolloverRunView,
   UpdateTaskGoalRequest,
 } from '../generated/protocol';
 import { useTaskGoals, useWorkReadOnly } from '../hooks/queries';
@@ -26,13 +26,13 @@ const GOAL_STATE_LABELS: Record<GoalState, string> = {
 export function GoalTrailPanel({
   taskId,
   lineNodes,
-  rolloverRuns,
+  events,
   displayOnly = false,
   defaultOpen = false,
 }: {
   taskId: string | undefined;
   lineNodes?: readonly Hebi8LineNode[];
-  rolloverRuns?: readonly SessionRolloverRunView[];
+  events?: readonly EventRecord[];
   displayOnly?: boolean;
   defaultOpen?: boolean;
 }) {
@@ -224,7 +224,7 @@ export function GoalTrailPanel({
             <ul className="goal-trail-list">
               {trail.map((g) => {
                 const prev = g.previousGoalId ? byId.get(g.previousGoalId) : undefined;
-                const segRefs = correlateSegmentsForGoal(g, lineNodes, rolloverRuns);
+                const segRefs = correlateSegmentsForGoal(g, lineNodes, events);
                 const shownRefs = segRefs.length > 6 ? [...segRefs.slice(0, 6), `+${segRefs.length - 6}`] : segRefs;
                 const isAct = g.state === 'active';
                 return (

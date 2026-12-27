@@ -535,11 +535,6 @@ func TestLeaseScanDiscardsUnsafeProviderSession(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, protocol.AttemptCancelled},
-		{"HiddenRollover", func(t *testing.T, s *store.Store, att store.AttemptRecord) {
-			if _, err := s.WriteDB().ExecContext(t.Context(), "UPDATE attempts SET trigger_kind = 'rollover_seal' WHERE attempt_id = ?", att.AttemptID); err != nil {
-				t.Fatal(err)
-			}
-		}, protocol.AttemptExpired},
 		{"UnconfirmedApproval", func(t *testing.T, s *store.Store, att store.AttemptRecord) {
 			ctx := t.Context()
 			_, err := s.IngestOutboxBatch(ctx, att.MachineID, att.RunnerInstanceID, protocol.AttemptOutboxBatchFrame{

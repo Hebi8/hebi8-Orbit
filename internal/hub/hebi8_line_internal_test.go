@@ -53,23 +53,16 @@ func TestHebi8LineStore_WriteImmutableNodeRefusesOverwrite(t *testing.T) {
 	}
 }
 
-func TestTrimAtSentenceBoundaryAndFoldFullChild(t *testing.T) {
+func TestTrimMetadataSnippetAndFoldFullChild(t *testing.T) {
 	t.Parallel()
-	// P2-11: Even when the sentence terminator is in the first 35% of the window, cut at sentence boundary (never mid-sentence).
+	// Sentence boundary trimming prefers complete sentence before maxRunes.
 	text := "第一句很短。第二句超级无敌长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长没有结束。"
-	got := trimAtSentenceBoundary(text, 30)
+	got := trimMetadataSnippet(text, 30)
 	if got != "第一句很短。" {
 		t.Fatalf("expected cut at first sentence boundary, got %q", got)
 	}
 
-	// P2-11: When even the first sentence does not fit in budget, return explicit omission marker instead of cutting mid-sentence.
-	noPunct := strings.Repeat("字", 80)
-	gotOmit := trimAtSentenceBoundary(noPunct, 20)
-	if gotOmit != "[已省略]" {
-		t.Fatalf("expected [已省略] when no sentence boundary fits, got %q", gotOmit)
-	}
-
-	// P2-10: synthesizeFoldSummary must NOT truncate child .md originals at 1400 chars
+	// synthesizeFoldSummary must NOT truncate child .md originals at 1400 chars
 	longChild := "子摘要头部。" + strings.Repeat("详情内容。", 400) + "UNIQUE_CHILD_END_MARKER。"
 	batch := []protocol.Hebi8LineNode{
 		{ID: "seg_00000001", Title: "长子段", CoversFrom: "2026-11-26T00:00:00Z", CoversTo: "2026-11-26T01:00:00Z"},
@@ -79,17 +72,19 @@ func TestTrimAtSentenceBoundaryAndFoldFullChild(t *testing.T) {
 		t.Fatalf("P2-10 REGRESSION: synthesizeFoldSummary truncated child summary (len=%d)", len(foldMD))
 	}
 
-	// Item 8: Version numbers (v2.10) and decimals (3.14) must NOT be treated as sentence terminators!
-	verText := "升级到 v2.10 并核对 3.14 阈值且没有句末标点继续很长很长很长"
-	if gotVer := trimAtSentenceBoundary(verText, 18); gotVer != "[已省略]" {
-		t.Fatalf("Item 8 REGRESSION: version/decimal dot was treated as sentence boundary, got %q", gotVer)
+	// Version numbers (v2.10) and decimals (3.14) must NOT be treated as sentence terminators!
+	verRunes := []rune("升级到 v2.10 并核对 3.14 阈值")
+	for i, r := range verRunes {
+		if r == '.' && isSentenceBoundaryAt(verRunes, i) {
+			t.Fatalf("version/decimal dot at index %d was treated as sentence boundary", i)
+		}
 	}
 	verWithPeriod := "已完成 v2.10 发布。第二句讨论 3.14 参数调整且非常非常长没有结束"
-	if gotVer2 := trimAtSentenceBoundary(verWithPeriod, 24); gotVer2 != "已完成 v2.10 发布。" {
-		t.Fatalf("Item 8 REGRESSION: expected full first sentence including v2.10, got %q", gotVer2)
+	if gotVer2 := trimMetadataSnippet(verWithPeriod, 24); gotVer2 != "已完成 v2.10 发布。" {
+		t.Fatalf("expected full first sentence including v2.10, got %q", gotVer2)
 	}
 
-	// Item 6 / Final-3: isSafeDeliveryID allows _release and release.1 while blocking traversal/leading dots
+	// isSafeDeliveryID allows _release and release.1 while blocking traversal/leading dots
 	for _, good := range []string{"dlv_01ABC", "release.1", "_release", "-dash_1.2", "v2.0-rc_1"} {
 		if !isSafeDeliveryID(good) {
 			t.Fatalf("expected isSafeDeliveryID(%q) == true", good)
@@ -400,4 +395,16 @@ machines:
 	if wtPath2 == "" || sha2 == "" {
 		t.Fatalf("expected non-empty worktree path & sha for repoA, got path=%q sha=%q", wtPath2, sha2)
 	}
+}
+
+// SetSpineSnapshotHookForTest installs a deterministic test hook for h8s Subject Snapshot resolution.
+func (s *Server) SetSpineSnapshotHookForTest(fn func(ctx context.Context, adapter protocol.Adapter, mode string, cwd string) (string, bool, bool)) {
+	s.testHookMu.Lock()
+	s.spineSnapshotHook = fn
+	s.testHookMu.Unlock()
+}
+
+// TrimPreservingPolarityForTest exposes trimPreservingPolarity for unit testing in package hub_test.
+func TrimPreservingPolarityForTest(s string, maxUnits int) string {
+	return trimPreservingPolarity(s, maxUnits)
 }

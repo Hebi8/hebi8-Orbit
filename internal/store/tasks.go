@@ -953,12 +953,6 @@ func (s *Store) BindScratchTaskToProject(ctx context.Context, taskID, targetProj
 		`, nextCapability, now, taskID); err != nil {
 			return err
 		}
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE task_rollover_state
-			SET pending_switch_json = '', active_run_id = '', active_phase = '', active_attempt_id = '',
-			    pending_settlement_json = '', cancel_intent_kind = '', cancel_steer_input_id = '', updated_at = ?
-			WHERE task_id = ?
-		`, now, taskID)
 
 		ev, err := insertEventTx(ctx, tx, eventInsert{
 			StreamID:   "task:" + taskID,

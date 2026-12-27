@@ -119,7 +119,6 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	})
 
 	// 2. Acquire explicitly configured exclusive machine resources atomically in lexicographical order
-	isInternalRollover := dispatch.TriggerKind.IsInternalRollover()
 	isInPlace := dispatch.IsPlainFolder || dispatch.Isolation == protocol.IsolationInPlace
 	reqResources := append([]string(nil), dispatch.RequiredResources...)
 	if len(reqResources) > 0 {
@@ -189,9 +188,9 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		})
 		return
 	}
-	autoDeliver := !isInternalRollover && !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != ""
+	autoDeliver := !protocol.IsVirtualProjectID(dispatch.ProjectID) && !isInPlace && strings.TrimSpace(dispatch.MirrorBarePath) != ""
 	var beforeSnap *gitops.FolderSnapshot
-	if isInPlace && !isInternalRollover {
+	if isInPlace {
 		r.registerInPlaceAttempt(att, worktreePath)
 		defer r.unregisterInPlaceAttempt(att)
 		if snap, snapErr := gitops.CaptureFolderSnapshot(worktreePath); snapErr == nil {
@@ -368,12 +367,10 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		delete(r.pendingTitles, sid)
 	}
 	r.sessionOwner[sid] = dispatch.AttemptID
-	if !dispatch.TriggerKind.IsInternalRollover() {
-		r.sessionTask[sid] = sessionTitleTarget{
-			TaskID:      dispatch.TaskID,
-			WBSessionID: wbSessionID,
-			Adapter:     slot.adapter,
-		}
+	r.sessionTask[sid] = sessionTitleTarget{
+		TaskID:      dispatch.TaskID,
+		WBSessionID: wbSessionID,
+		Adapter:     slot.adapter,
 	}
 	r.slotMeta[wbSessionID] = liveSlotMeta{
 		adapter:    slot.adapter,
@@ -449,7 +446,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if autoDeliver && !frozenWorktree {
 		upstreamTipBeforeTurn = resolveRepoUpstreamTip(ctx, dispatch)
 	}
-	explicitCompact := !isInternalRollover && isExplicitCompactPrompt(dispatch.Prompt)
+	explicitCompact := isExplicitCompactPrompt(dispatch.Prompt)
 	r.mu.Lock()
 	usedBefore, hasUsedBefore := r.usageBySession[sid]
 	r.mu.Unlock()
@@ -580,25 +577,6 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 		return
 	}
 
-	// P1 #8: Hidden internal rollover turns MUST fail cleanly if they attempted to request tool permission,
-	// even if the ACP driver swallowed cancellation and returned end_turn.
-	att.mu.Lock()
-	rolloverPermDenied := att.rolloverPermDenied
-	att.mu.Unlock()
-	if rolloverPermDenied {
-		sessionLocked := errors.Is(promptErr, errPromptCancelGraceExpired)
-		if sessionLocked {
-			att.cancelIsolation.Do(func() { r.isolateAndCloseSession(slot, sid) })
-		}
-		r.finalizeAttemptDurable(att, protocol.AttemptFailed, map[string]any{
-			"sessionLocked": sessionLocked,
-			"state":         string(protocol.AttemptFailed),
-			"errorCode":     "ROLLOVER_PERMISSION_DENIED",
-			"errorDetail":   "internal rollover turn requested tool permission; aborted for safe fallback",
-		})
-		return
-	}
-
 	// B1: ALWAYS adjudicate promptErr and ACP StopReason FIRST — an earlier in-flight `orbit deliver --final`
 	// MUST NEVER promote an errored, cancelled, refused, or truncated prompt into `succeeded`!
 	att.mu.Lock()
@@ -708,7 +686,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	}
 
 	// 6. Spike Boundary #1: Check if native Swarm workers are still active after end_turn
-	if !isInternalRollover && att.tracker.HasActiveWorkers() {
+	if att.tracker.HasActiveWorkers() {
 		r.setAttemptState(att, protocol.AttemptSwarmMonitoring, map[string]any{
 			"state":          string(protocol.AttemptSwarmMonitoring),
 			"promptObserved": true,
@@ -887,7 +865,7 @@ func (r *Runner) executeAttempt(ctx context.Context, att *attemptContext) {
 	if autoDeliveryID != "" {
 		payload["deliveryId"] = autoDeliveryID
 	}
-	if !isInternalRollover && isInPlace {
+	if isInPlace {
 		att.mu.Lock()
 		bSnap := att.beforeFolderSnap
 		wt := att.worktreePath
@@ -1303,7 +1281,6 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	sessionTitle := att.sessionTitle
 	sessionTitleAt := att.sessionTitleAt
 	provSID := att.providerSessionID
-	isInternalRollover := att.dispatch.TriggerKind.IsInternalRollover()
 	// A newly prepared checkout is not the previous provider session's CWD.
 	if att.providerSessionID == "" && switchingSessionDirectory(att.dispatch, att.worktreePath) {
 		delete(payload, "worktreePath")
@@ -1312,7 +1289,7 @@ func (r *Runner) finalizeAttempt(att *attemptContext, terminalState protocol.Att
 	promptNeverSent := !att.promptSent && !att.receivedOutputFrame && !att.hasDelivery
 	att.mu.Unlock()
 
-	if !isInternalRollover && terminalState == protocol.AttemptSucceeded && sessionTitle != "" {
+	if terminalState == protocol.AttemptSucceeded && sessionTitle != "" {
 		payload["sessionTitle"] = sessionTitle
 		if sessionTitleAt > 0 {
 			payload["sessionTitleAt"] = sessionTitleAt

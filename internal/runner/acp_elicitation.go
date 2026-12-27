@@ -49,7 +49,7 @@ func (r *Runner) handleElicitationRequest(ctx context.Context, req acp.CreateEli
 	}
 
 	att.mu.Lock()
-	if att.cancelRequested || att.finalized || att.finalizing || att.dispatch.TriggerKind.IsInternalRollover() {
+	if att.cancelRequested || att.finalized || att.finalizing {
 		att.mu.Unlock()
 		return cancelElicitationResponse(), nil
 	}

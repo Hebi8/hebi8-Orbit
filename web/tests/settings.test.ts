@@ -16,7 +16,7 @@ const machines = [
 test('settings sections keep the navigation order', () => {
   assert.deepEqual(
     SETTINGS_SECTIONS.map((s) => s.id),
-    ['general', 'network', 'machines', 'session', 'updates'],
+    ['general', 'network', 'machines', 'updates'],
   );
 });
 

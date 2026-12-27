@@ -1413,8 +1413,8 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 	})
 
 	// P1 #1 regression: unrelated fork/exec error on ResumeSession MUST NOT trigger a stale rebuild
-	// and MUST proceed cleanly to LoadSession (both regular turns and TriggerRolloverSeal), and a fresh
-	// driver after a real stale rebuild MUST also try LoadSession if ResumeSession fails.
+	// and MUST proceed cleanly to LoadSession, and a fresh driver after a real stale rebuild MUST
+	// also try LoadSession if ResumeSession fails.
 	t.Run("UnrelatedForkExecErrorProceedsToLoadSessionAndFreshDriverTriesLoad", func(t *testing.T) {
 		t.Parallel()
 		tmp := t.TempDir()
@@ -1450,7 +1450,7 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 			t.Fatal("starting worker + unrelated restore-hook fork/exec error must NOT match isStaleExecutableSessionError")
 		}
 
-		// 1. Regular resume & TriggerRolloverSeal with unrelated fork/exec error (both with and without
+		// 1. Regular resume with unrelated fork/exec error (both with and without
 		// "starting worker:" prefix): no rebuild, LoadSession succeeds!
 		for _, tc := range []struct {
 			name    string
@@ -1461,7 +1461,6 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 			resErr  error
 		}{
 			{"regular", "att_unrel_reg", "ses_unrel_reg", "sid_unrel_1", "", unrelatedErr},
-			{"warm_seal", "att_unrel_seal", "ses_unrel_seal", "sid_unrel_2", protocol.TriggerRolloverSeal, unrelatedErr},
 			{"starting_worker_unrelated", "att_unrel_sw", "ses_unrel_sw", "sid_unrel_3", "", unrelatedWorkerErr},
 		} {
 			drv := &hookableStubDriver{
@@ -1524,8 +1523,8 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 			AttemptID: "att_stale_then_load", TaskID: "tsk_stl", ProjectID: protocol.ScratchProjectID,
 			WBSessionID: "ses_stl", WorktreePath: workDir,
 			ProviderSessionID: "sid_legacy_55", ExpectedSessionCWD: workDir,
-			TriggerKind: protocol.TriggerRolloverSeal,
-			LeaseToken:  "tok_stl", Adapter: protocol.AdapterAgy, Prompt: "seal",
+			TriggerKind: protocol.TriggerFollowup,
+			LeaseToken:  "tok_stl", Adapter: protocol.AdapterAgy, Prompt: "continue",
 		})
 		if err := r.WaitAttemptDone(ctx, "att_stale_then_load"); err != nil {
 			t.Fatal(err)
@@ -1622,152 +1621,6 @@ func TestRaceWindowRetryOnNewSessionResumeSessionAndCapAtOne(t *testing.T) {
 		}
 		if strings.Contains(logText, "fresh|session/new|") {
 			t.Fatalf("fresh driver must NOT skip session/resume and jump straight to session/new, log:\n%s", logText)
-		}
-	})
-
-	t.Run("WarmRolloverSeal_RetriesResumeAndNeverFallsBackToNewSession", func(t *testing.T) {
-		t.Parallel()
-		tmp := t.TempDir()
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "seal_retry.log")
-		// Fresh binary rejects resume & load (e.g. session missing on disk), so warm seal MUST fail with WARM_SEAL_RESUME_FAILED.
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
-			Tag:        "fresh",
-			LogFile:    logFile,
-			FailResume: "session not found",
-			FailLoad:   "session not found",
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		r, err := New(ctx, Config{
-			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", AgentManager: mgr,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
-		_ = os.Truncate(logFile, 0)
-
-		staleDrv := &hookableStubDriver{
-			stubAdapterDriver: &stubAdapterDriver{},
-			onResume: func(_ context.Context, _ acp.SessionId, _ string) (acp.ResumeSessionResponse, error) {
-				return acp.ResumeSessionResponse{}, staleErr
-			},
-		}
-		_ = staleDrv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = staleDrv
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverStarted[protocol.AdapterAgy] = true
-		r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-		r.driverMu.Unlock()
-
-		workDir := t.TempDir()
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
-			AttemptID: "att_seal_retry", TaskID: "tsk_seal", ProjectID: protocol.ScratchProjectID,
-			WBSessionID: "ses_seal", WorktreePath: workDir,
-			ProviderSessionID: "sid_seal_1", ExpectedSessionCWD: workDir,
-			TriggerKind: protocol.TriggerRolloverSeal,
-			LeaseToken:  "tok_seal", Adapter: protocol.AdapterAgy, Prompt: "seal",
-		})
-		if err := r.WaitAttemptDone(ctx, "att_seal_retry"); err != nil {
-			t.Fatal(err)
-		}
-
-		_, items, err := r.Outbox().ReadUnacked(ctx, "att_seal_retry", 0, 100)
-		if err != nil {
-			t.Fatal(err)
-		}
-		foundWarmSealErr := false
-		for _, it := range items {
-			if it.FrameType == protocol.OutboxFrameState && it.Payload["state"] == string(protocol.AttemptFailed) {
-				detail, _ := it.Payload["errorDetail"].(string)
-				if strings.Contains(detail, "WARM_SEAL_RESUME_FAILED") {
-					foundWarmSealErr = true
-				}
-			}
-		}
-		if !foundWarmSealErr {
-			t.Fatalf("expected WARM_SEAL_RESUME_FAILED state frame, items=%+v", items)
-		}
-		logBytes, err := os.ReadFile(logFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		logText := string(logBytes)
-		if !strings.Contains(logText, "fresh|session/resume|") || strings.Contains(logText, "fresh|session/new|") {
-			t.Fatalf("warm seal must retry session/resume on fresh driver and NEVER call session/new, log:\n%s", logText)
-		}
-	})
-
-	t.Run("WarmRolloverSeal_SucceedsWhenFreshDriverResumes", func(t *testing.T) {
-		t.Parallel()
-		tmp := t.TempDir()
-		binPath := filepath.Join(tmp, "agy")
-		logFile := filepath.Join(tmp, "seal_retry_ok.log")
-		if err := os.WriteFile(binPath, []byte(buildFakeACPScript(t, fakeACPScriptOpts{
-			Tag:     "fresh",
-			LogFile: logFile,
-		})), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mgr := newIsolatedAgyAgentManager(tmp, binPath)
-		sig, _ := mgr.DriverSignatureFor(protocol.AdapterAgy)
-		r, err := New(ctx, Config{
-			MachineID: "hub-node", DataDir: t.TempDir(), SocketPath: "none", AgentManager: mgr,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = r.Close(context.Background()) }()
-		_ = os.Truncate(logFile, 0)
-
-		staleDrv := &hookableStubDriver{
-			stubAdapterDriver: &stubAdapterDriver{},
-			onResume: func(_ context.Context, _ acp.SessionId, _ string) (acp.ResumeSessionResponse, error) {
-				return acp.ResumeSessionResponse{}, staleErr
-			},
-		}
-		_ = staleDrv.Start(ctx, r.handleSessionUpdate, r.handlePermissionRequest)
-		r.driverMu.Lock()
-		r.drivers[protocol.AdapterAgy] = staleDrv
-		r.driverBins[protocol.AdapterAgy] = sig
-		r.driverStarted[protocol.AdapterAgy] = true
-		r.supportedAdps = []protocol.Adapter{protocol.AdapterAgy}
-		r.driverMu.Unlock()
-
-		workDir := t.TempDir()
-		r.HandleDispatch(protocol.AttemptDispatchFrame{
-			AttemptID: "att_seal_ok", TaskID: "tsk_seal_ok", ProjectID: protocol.ScratchProjectID,
-			WBSessionID: "ses_seal_ok", WorktreePath: workDir,
-			ProviderSessionID: "sid_seal_ok_1", ExpectedSessionCWD: workDir,
-			TriggerKind: protocol.TriggerRolloverSeal,
-			LeaseToken:  "tok_seal_ok", Adapter: protocol.AdapterAgy, Prompt: "seal",
-		})
-		if err := r.WaitAttemptDone(ctx, "att_seal_ok"); err != nil {
-			t.Fatal(err)
-		}
-		r.mu.Lock()
-		att := r.attempts["att_seal_ok"]
-		r.mu.Unlock()
-		att.mu.Lock()
-		st, sid := att.state, att.providerSessionID
-		att.mu.Unlock()
-		if st != protocol.AttemptSucceeded || sid != "sid_seal_ok_1" {
-			t.Fatalf("expected warm seal retry to succeed on sid_seal_ok_1, got state=%q sid=%q", st, sid)
-		}
-		logBytes, _ := os.ReadFile(logFile)
-		logText := string(logBytes)
-		if !strings.Contains(logText, "fresh|session/resume|") || strings.Contains(logText, "fresh|session/new|") {
-			t.Fatalf("expected warm seal retry to run session/resume without session/new, log:\n%s", logText)
 		}
 	})
 

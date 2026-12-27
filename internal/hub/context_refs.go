@@ -120,7 +120,7 @@ func (s *Server) decorateAttemptPromptWithMeta(
 	var res attemptDecorationResult
 	var parts []string
 	isSlashCmd := strings.HasPrefix(strings.TrimSpace(rawPrompt), "/")
-	if !att.TriggerKind.IsInternalRollover() && !isSlashCmd {
+	if !isSlashCmd {
 		if presence, pErr := s.store.GetWorkspacePresence(ctx); pErr == nil && presence.Status != protocol.WorkspacePresenceOnline {
 			if line := formatWorkspacePresenceLine(presence); line != "" {
 				wm := presence.UpdatedAt
@@ -140,9 +140,7 @@ func (s *Server) decorateAttemptPromptWithMeta(
 		for _, p := range parts {
 			presenceUnits += EstimateContextUnits(p) + 1
 		}
-		if !att.TriggerKind.IsInternalRollover() {
-			presenceUnits += maxTurnPresenceReserveUnits()
-		}
+		presenceUnits += maxTurnPresenceReserveUnits()
 		isHumanHebi8 := isHumanInitiatedHebi8Attempt(att, rawPrompt)
 		if isHumanHebi8 {
 			if inboundID := s.resolveInboundHumanMessageID(ctx, att); inboundID != "" {
@@ -247,12 +245,12 @@ func (s *Server) resolveInboundHumanMessageID(ctx context.Context, att store.Att
 // isHumanInitiatedHebi8Attempt reports whether att is a genuine human-initiated Hebi8 turn
 // eligible for automatic <hebi8_participated_inbox> injection and auto-acknowledgement.
 // Excludes bus:/system wakeups (timers, schedules, wake gates, agent mail), child_result,
-// internal rollover turns (:seal/:renew), and leading '/' slash commands.
+// and leading '/' slash commands.
 func isHumanInitiatedHebi8Attempt(att store.AttemptRecord, rawPrompt string) bool {
 	if att.ProjectID != protocol.PAProjectID {
 		return false
 	}
-	if att.TriggerKind.IsInternalRollover() || att.TriggerKind == protocol.TriggerChildResult {
+	if att.TriggerKind == protocol.TriggerChildResult {
 		return false
 	}
 	if strings.HasPrefix(strings.TrimSpace(rawPrompt), "/") {

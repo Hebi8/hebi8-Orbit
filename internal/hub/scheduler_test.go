@@ -154,17 +154,6 @@ func TestPerAttemptPresencePromptContract(t *testing.T) {
 			parentTaskID: "tsk_parent",
 			wantHuman:    false,
 		},
-		{
-			name: "internal rollover renew",
-			att: store.AttemptRecord{
-				AttemptView: protocol.AttemptView{
-					AttemptNo:          3,
-					TriggerKind:        protocol.TriggerRolloverRenew,
-					InitiatorActorKind: protocol.ActorHuman,
-				},
-			},
-			wantHuman: false,
-		},
 	}
 	for _, tc := range cases {
 		if got := isHumanPresentAttempt(tc.att, tc.parentTaskID); got != tc.wantHuman {

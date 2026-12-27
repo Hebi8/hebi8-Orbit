@@ -408,7 +408,7 @@ export function collectInvalidations(
       add('context-inputs', tid);
       if (kind === 'attempt.started') add('task-goals', tid);
     }
-    if (/^(task|attempt|approval|delivery|queue)\./.test(kind) || kind === 'hebi8.folded' || kind === 'session.rollover') {
+    if (/^(task|attempt|approval|delivery|queue)\./.test(kind) || kind === 'hebi8.folded') {
       add('working-view', tid);
       if (parentTaskId) add('working-view', parentTaskId);
     }
@@ -590,10 +590,6 @@ export function collectInvalidations(
     if (kind.startsWith('deploy.')) {
       add('task-timeline', tid);
       add('bootstrap');
-      continue;
-    }
-    if (kind === 'session.rollover' || (kind as string) === 'session_context_rollover') {
-      add('task-timeline', tid);
       continue;
     }
     if (kind === 'queue.updated') {

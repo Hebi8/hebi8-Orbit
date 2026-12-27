@@ -174,9 +174,6 @@ func (s *Store) CancelActiveAttemptIfArchivable(ctx context.Context, taskID, act
 			`, att.AttemptID); err != nil {
 				return err
 			}
-			if err := recordRolloverCancelIntentTx(ctx, tx, taskID, att, "human", "", now); err != nil {
-				return err
-			}
 			res.Attempt.CancelRequested = true
 			res.Attempt.CancelReasonKind = "human"
 			res.Attempt.SteerInputID = ""

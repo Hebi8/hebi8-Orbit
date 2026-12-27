@@ -90,7 +90,6 @@ import {
   runningComposerPlaceholder,
   type RunningSendMode,
 } from './RunningActionControls';
-import { shouldHideRolloverCommand } from './rolloverHelpers';
 import { VoiceCallBar, VoiceCallButton } from './VoiceCallControls';
 import type { VoiceCallSubmitResult } from '../lib/voiceCall';
 import { VoiceInputButton } from './VoiceInputButton';
@@ -674,7 +673,6 @@ interface ComposerViewProps {
   onAdapterChange: (adapter: SessionAdapter) => void;
   activeProbe?: AgentProbe;
   commands?: AgentSlashCommand[];
-  hideRolloverCommand?: boolean;
   effectiveModel: string;
   modelChoices: readonly string[];
   onModelChange: (model: string) => void;
@@ -754,7 +752,6 @@ function ComposerView({
   onAdapterChange,
   activeProbe,
   commands,
-  hideRolloverCommand = false,
   effectiveModel,
   modelChoices,
   onModelChange,
@@ -799,7 +796,6 @@ function ComposerView({
     ? activeProbe.commands
     : findAgentProbe(catalog.data, machineId, effectiveAdapter)?.commands;
   const slashMatches = matchingSlashCommands(value, commands ?? probeCommands ?? [], {
-    hideRollover: hideRolloverCommand,
     hideRef,
   });
   const showSlash = slashDismissed !== value && slashMatches.length > 0;
@@ -1674,7 +1670,6 @@ function StandaloneComposer(props: StandaloneComposerProps) {
   return (
     <ComposerView
       standalone
-      hideRolloverCommand
       topSlot={props.topSlot}
       chipsRow={
         <>
@@ -2140,13 +2135,12 @@ function SessionComposer({
       if (activeTaskIdRef.current === v.submittedTaskId) {
         setRunningSendMode('inject');
       }
-      const isRolloverSwitch = res.rollover?.status === 'switching';
       const isPASubmission = v.submittedProjectId === PA_PROJECT_ID;
-      if (res.dispatched === false && !res.pendingInput && !isRolloverSwitch) {
+      if (res.dispatched === false && !res.pendingInput) {
         toast(STAGE2_LABELS.queuedUndispatched);
-      } else if (res.pendingInput && v.mode === 'queue' && !isRolloverSwitch && !isPASubmission) {
+      } else if (res.pendingInput && v.mode === 'queue' && !isPASubmission) {
         toast('已留到下轮，本轮结束后发出');
-      } else if (v.mode === 'steer' && !res.rollover) {
+      } else if (v.mode === 'steer') {
         toast(STAGE2_LABELS.steerQueued);
       }
       refresh(v.submittedTaskId, v.submittedParentId, v.submittedProjectId);
@@ -2279,10 +2273,6 @@ function SessionComposer({
     if (!hasPayload) return;
     if (hasAnnotations && hasMediaAttachments) {
       toast('Review 批注暂不支持与媒体附件一起发送，请先移除附件或先发出批注', 'err');
-      return;
-    }
-    if (hasMediaAttachments && /^\/rollover(?:\s|$)/i.test(msg)) {
-      toast('/rollover 暂不支持同时携带媒体附件，请先移除附件或单独执行', 'err');
       return;
     }
     const stagedUiSnapshot = orbitUiStore.getStaged(submittedTaskId);
@@ -2626,13 +2616,6 @@ function SessionComposer({
       }}
       activeProbe={activeProbe}
       commands={effectiveAdapter === (commandsAdapter || taskAdapter) ? commands : undefined}
-      hideRolloverCommand={shouldHideRolloverCommand({
-        isPA,
-        projectId: task.projectId,
-        preferredAdapter: task.preferredAdapter,
-        effectiveAdapter,
-        archivedAt: task.archivedAt,
-      })}
       effectiveModel={effectiveModel}
       modelChoices={modelChoices}
       onModelChange={setModelOverride}

@@ -507,7 +507,7 @@ func TestSlashCommandsTimelineLatestAttemptAdapterAndWSEventFilter(t *testing.T)
 	}
 }
 
-func TestMCPConfigContinuityRolloverAndUpdate(t *testing.T) {
+func TestMCPConfigContinuityAndUpdate(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	s := openTestStore(t)
@@ -626,67 +626,23 @@ func TestMCPConfigContinuityRolloverAndUpdate(t *testing.T) {
 		t.Fatalf("expected EventTaskUpdated, got %+v", updEv)
 	}
 
-	// 5. Rollover :renew carries desired_config_json["mcps"] forward into both :renew attempt and held user input.
-	sealRes, err := s.BeginRolloverSeal(ctx, store.BeginRolloverSealParams{
-		TaskID:            taskID,
-		RunID:             "rov_mcp_1",
-		Trigger:           protocol.RolloverTriggerManual,
-		TargetGeneration:  2,
-		TargetNodeID:      "gen2",
-		CreateWarmAttempt: true,
-		MachineID:         "hub-node",
-		Adapter:           protocol.AdapterCodex,
-		WorktreePath:      "/tmp/wt-mcp",
-		SealPrompt:        "seal",
-	})
-	if err != nil || sealRes.Attempt == nil {
-		t.Fatalf("BeginRolloverSeal: res=%+v err=%v", sealRes, err)
-	}
-	finishAtt(sealRes.Attempt, "prov_mcp_codex", "/tmp/wt-mcp")
-	if _, err := s.CommitRolloverSeal(ctx, taskID, store.TaskRolloverPendingSwitch{
-		RunID:            "rov_mcp_1",
-		Trigger:          protocol.RolloverTriggerManual,
-		TargetGeneration: 2,
-		TargetNodeID:     "gen2",
-		HandoffPrompt:    "handoff",
-	}, sealRes.Attempt.AttemptID, ""); err != nil {
-		t.Fatalf("CommitRolloverSeal: %v", err)
-	}
-	renewRes, err := s.StartRolloverRenew(ctx, store.StartRolloverRenewParams{
+	// 5. Fresh-session followup (fork_new_session) carries desired_config_json["mcps"] forward.
+	freshRes, err := s.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
 		TaskID:    taskID,
+		Body:      "turn on fresh session",
 		MachineID: "hub-node",
 		Adapter:   protocol.AdapterCodex,
-		HoldFollowup: &store.SubmitFollowupParams{
-			TaskID:    taskID,
-			Body:      "turn after renew",
-			MachineID: "hub-node",
-			Adapter:   protocol.AdapterCodex,
-			Mode:      protocol.FollowupModeQueue,
-		},
+		Mode:      protocol.FollowupModeForkNewSession,
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "human",
 	})
-	if err != nil || !renewRes.Started || renewRes.RenewAttempt == nil {
-		t.Fatalf("StartRolloverRenew: res=%+v err=%v", renewRes, err)
+	if err != nil || freshRes.Attempt == nil {
+		t.Fatalf("SubmitFollowup fork_new_session: res=%+v err=%v", freshRes, err)
 	}
-	if renewRes.RenewAttempt.DesiredConfig["mcps"] != "chrome-devtools,postgres-ro" {
-		t.Fatalf("rollover :renew attempt lost mcps: %v", renewRes.RenewAttempt.DesiredConfig)
+	if freshRes.Attempt.DesiredConfig["mcps"] != "chrome-devtools,postgres-ro" {
+		t.Fatalf("fresh-session followup lost mcps: %v", freshRes.Attempt.DesiredConfig)
 	}
-	finishAtt(renewRes.RenewAttempt, "prov_mcp_gen2", "/tmp/wt-mcp")
-	if _, err := s.CommitRolloverRenewSuccess(ctx, taskID, "rov_mcp_1", renewRes.RenewAttempt.AttemptID, renewRes.HeldInput.InputID, nil); err != nil {
-		t.Fatalf("CommitRolloverRenewSuccess: %v", err)
-	}
-	_, heldAtt, _, err := s.ConsumeNextPendingInput(ctx, store.ConsumeNextPendingInputParams{
-		TaskID:           taskID,
-		PreferredInputID: renewRes.HeldInput.InputID,
-		MachineID:        "hub-node",
-		Adapter:          protocol.AdapterCodex,
-	})
-	if err != nil || heldAtt == nil {
-		t.Fatalf("ConsumeNextPendingInput after renew: att=%v err=%v", heldAtt, err)
-	}
-	if heldAtt.DesiredConfig["mcps"] != "chrome-devtools,postgres-ro" {
-		t.Fatalf("held user turn after :renew lost mcps: %v", heldAtt.DesiredConfig)
-	}
-	finishAtt(heldAtt, "prov_mcp_gen2", "/tmp/wt-mcp")
+	finishAtt(freshRes.Attempt, "prov_mcp_gen2", "/tmp/wt-mcp")
 
 	// 6. UpdateTaskMCPs rejects archived tasks cleanly.
 	if _, _, err := s.ArchiveTask(ctx, taskID, "human"); err != nil {

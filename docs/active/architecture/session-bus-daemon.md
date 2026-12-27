@@ -225,7 +225,7 @@ Webhook administration stores [typed spawn options](data-model-and-contracts.md#
      - 除 `bus_read` 外，会话经 `/api/runner/delegate/*` 调用任何 `orbit_*` 或 `bus_*` 工具成功返回时，若调用方信箱经 Orbit Store 核对后存在有效未读直达消息，Hub 自动在顶层 JSON 附带 `"unread_direct"` 与 `"unread_hint"`；Hook 预览与提醒跨页扫描（`after_seq`）并立即精确标读清理已撤回/已派发的陈旧 `pending_input:*` 镜像（防超过 100 条撤回镜像遮蔽后续真实消息），同时实时取用编辑后的最新正文；
      - Hub 认证路由暴露 `/api/v1/bus/{status,say,read,news,subscribe,ingest,rss,schedule}`，终端 CLI 新增 `h8o bus` 子命令组（会话内自动走本机 Runner Socket，会话外自动走 Hub REST；`h8o bus hook-check` 硬钳制 `<= 150ms` Fail-Open，`exit 0` + `0` 字节 stdout）。
    - **会话生命周期同步、中途发言与排队去重闭环**：
-     - Orbit Task `tsk_...` 统一映射 `busd` 信箱 `task:<taskID>`（`host_kind="orbit"`, `host_id="orbit-hub"`），所有状态跃迁出口（含派发、终态、`ReconcileRunnerHello` 重连对账、Rollover `:seal`/`:renew` 全结算路径）统一通过按 `taskID` 串行化的 `BusBridge.SyncTaskFromStore` 从 SQLite 权威同步，彻底杜绝快速结束 Attempt 竞态回写卡死；父会话归档/恢复/删除同步级联整棵子会话树所有信箱；
+     - Orbit Task `tsk_...` 统一映射 `busd` 信箱 `task:<taskID>`（`host_kind="orbit"`, `host_id="orbit-hub"`），所有状态跃迁出口（含派发、终态、`ReconcileRunnerHello` 重连对账）统一通过按 `taskID` 串行化的 `BusBridge.SyncTaskFromStore` 从 SQLite 权威同步，彻底杜绝快速结束 Attempt 竞态回写卡死；父会话归档/恢复/删除同步级联整棵子会话树所有信箱；
      - 在当前会话中，MCP 的 `bus_say(to="user", body=..., end=true)` 和 CLI 的 `h8o bus say --to user --body ... --end` 标记正式答复，仍由 ACP 结束当前回合。该标志仅供用户目标使用，回复引用与阶段经本地 Outbox 断线重放后保持不变。
      - `bus_say(to="user")` 不进 `busd` 队列，直接向当前活跃 Attempt 写入 `EventACPMessageBatch`（`visibility="raw_acp"`, `source="bus_say"`）并广播；`bus_say(to="@parent" | "tsk_...")` 校验目标存在且未归档后投递 `busd` 并在发送方时间线写入 `EventDelegationSent`；
      - 运行中的普通会话和 Hebi8 共享人工追问通道。无路由、模型、批注、引用或 Steer 覆写的追问先在 Orbit 排队，再镜像到当前信箱。人工追问使用 `urgent` 和 `no_wake`，同类按发送顺序排在自动消息前面。未读取时由原生队列处理下一轮。显式打断仍走 Steer。排队镜像不触发额外唤醒。
@@ -296,7 +296,7 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
   - `GetHebi8ActivitySummary` merges undigested `human_participated_tasks` counts seamlessly to drive the auto-hiding "快速汇总" suggestion bar, while hidden background child sessions spawned by `Hebi8` (`parent.project_id == "_pa"`) stay strictly excluded from project `active_count`/`blocked_count`, `ActiveTasks`, `OpenInboxItems`, and `BuildPABrief`.
   - 提供认证接口 `GET /api/hebi8/inbox`（`?all=1` 可含已确认项，按需审批 > 阻塞/失败 > 待核对 > 运行中 > 待评审排序）、`POST /api/hebi8/inbox/ack`（支持 `upToSeq` / `taskIds`）与终端命令 `h8o hebi8 inbox [--ack] [--all] [--up-to-seq <seq>] [--task <id>] [--json]`。
   - 手动已阅按行提交 `{taskIds:[taskId],upToSeq:lastEventSeq}`，整批提交 `{upToSeq:maxEventSeq}`。主库在写事务内按任务推进至 `MIN(last_event_seq, H)`，保留并发的 H+1。跳转、预览与已阅均不发送汇总或唤醒会话。
-  - 人类在 `Hebi8` 发起非 rollover / 非斜杠对话时，`decorateAttemptPromptWithMeta` 注入上限 2400 runes 的 `<hebi8_participated_inbox>` 摘要。仅在驱动实际观测到提示词输出、审批或对应终态后确认已展示条目。裸 `running`、预热用量、预算省略和派发前失败均不算已阅。
+  - 人类在 `Hebi8` 发起非斜杠对话时，`decorateAttemptPromptWithMeta` 注入上限 2400 runes 的 `<hebi8_participated_inbox>` 摘要。仅在驱动实际观测到提示词输出、审批或对应终态后确认已展示条目。裸 `running`、预热用量、预算省略和派发前失败均不算已阅。
   - 两条路径共用镜像游标规则。Hub 以 `peek=true` 按 `item_seq` 升序分页，扫描范围覆盖此前已确认的最高水位。对范围内仍在参与信箱的任务，逐条比对 `payload.event_seq` 与该任务的 `hebi8_ack_seq`，包括水位为 0 的任务。首条未确认消息阻断后续推进。例如 A101、B102、A103、B104 交错到达时，只确认 A103 仍须保留 B102 及后续条目。再整批确认到 102 时，镜像可越过已确认的 A103，停在 B104 前。
   - 已归档、已删除或退出参与信箱的任务，其旧镜像条目不再阻断连续前缀。跳过这些条目不修改任务本身的已阅水位。恢复归档后主库仍可显示原未读项，镜像游标不倒退，订阅保持 `wake_mode=never`。
 - **全表无损主备交接核验（`internal/handover`）**：

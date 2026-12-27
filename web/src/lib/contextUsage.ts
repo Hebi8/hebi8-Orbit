@@ -1,7 +1,6 @@
 import type {
   ContextUsage,
   EventRecord,
-  SessionRolloverStatus,
   TaskTimelineResponse,
 } from '../generated/protocol.ts';
 
@@ -39,7 +38,6 @@ export function resolveActiveGenerationContextUsage(tl: TaskTimelineResponse | u
   let latestFoldSeq = 0;
   let latestFoldMs = 0;
   let latestDoneRolloverAnchorMs = 0;
-  let latestDoneRolloverSeq = 0;
 
   for (const ev of tl.events) {
     if (ev.kind === 'hebi8.folded') {
@@ -49,17 +47,9 @@ export function resolveActiveGenerationContextUsage(tl: TaskTimelineResponse | u
       if (ev.createdAt > latestFoldMs) latestFoldMs = ev.createdAt;
     } else if (ev.kind === 'session.rollover') {
       const st = typeof ev.payload?.status === 'string' ? ev.payload.status : '';
-      if (st === 'done') {
-        if (ev.createdAt > latestDoneRolloverAnchorMs) latestDoneRolloverAnchorMs = ev.createdAt;
-        if (ev.seq > latestDoneRolloverSeq) latestDoneRolloverSeq = ev.seq;
+      if (st === 'done' && ev.createdAt > latestDoneRolloverAnchorMs) {
+        latestDoneRolloverAnchorMs = ev.createdAt;
       }
-    }
-  }
-
-  for (const run of tl.rolloverRuns ?? []) {
-    if (run.status === 'done') {
-      if (run.updatedAt > latestDoneRolloverAnchorMs) latestDoneRolloverAnchorMs = run.updatedAt;
-      if (run.lastSeq > latestDoneRolloverSeq) latestDoneRolloverSeq = run.lastSeq;
     }
   }
 
@@ -107,65 +97,5 @@ export function applyHebi8FoldToTimelineCache(
     ...prev,
     contextUsage: null,
     events: nextEvents,
-  };
-}
-
-/**
- * Synchronously updates cached timeline generation & contextUsage ONLY when a linear session
- * rollover completes `:renew` (`status === 'done'`) and is newer than `prev.snapshotSeq`.
- * Failed/interrupted rollovers, `:seal`-only (`sealing` / `sealed` / `switching`), and replayed
- * events already covered by `prev.snapshotSeq` NEVER clear newer usage.
- */
-export function applyRolloverEventToTimelineCache(
-  prev: TaskTimelineResponse | undefined,
-  ev: EventRecord,
-): { next: TaskTimelineResponse | undefined; switchedGeneration: boolean } {
-  if (!prev || ev.kind !== 'session.rollover') {
-    return { next: prev, switchedGeneration: false };
-  }
-  if (typeof prev.snapshotSeq === 'number' && prev.snapshotSeq >= ev.seq) {
-    return { next: prev, switchedGeneration: false };
-  }
-  const p = ev.payload ?? {};
-  const status = (typeof p.status === 'string' ? p.status.trim() : '') as SessionRolloverStatus;
-  const runId = typeof p.runId === 'string' ? p.runId.trim() : '';
-  const generation =
-    typeof p.generation === 'number' && Number.isFinite(p.generation) && p.generation > 0
-      ? Math.floor(p.generation)
-      : prev.rollover?.generation ?? 1;
-
-  const hasEvent = prev.events.some((e) => (ev.eventId && e.eventId === ev.eventId) || e.seq === ev.seq);
-  const nextEvents = hasEvent ? prev.events : [...prev.events, ev];
-
-  if (status !== 'done') {
-    return {
-      next: {
-        ...prev,
-        events: nextEvents,
-        rollover: prev.rollover
-          ? {
-              ...prev.rollover,
-              status: status || prev.rollover.status,
-              pendingSwitch: status === 'sealed' ? true : status === 'failed' || status === 'interrupted' ? false : prev.rollover.pendingSwitch,
-              activeRunId: status === 'sealing' || status === 'switching' ? runId || prev.rollover.activeRunId : undefined,
-            }
-          : prev.rollover,
-      },
-      switchedGeneration: false,
-    };
-  }
-
-  return {
-    next: {
-      ...prev,
-      contextUsage: null,
-      events: nextEvents,
-      rollover: {
-        generation,
-        pendingSwitch: false,
-        status: 'done',
-      },
-    },
-    switchedGeneration: true,
   };
 }

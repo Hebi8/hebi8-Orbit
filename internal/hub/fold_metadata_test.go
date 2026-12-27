@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
-	"github.com/Hebi8/hebi8-Orbit/internal/store"
 )
 
 func TestHebi8Line_SameDayL1ThrottleAndTagClamp(t *testing.T) {
@@ -180,30 +179,5 @@ func TestHebi8Line_SameDayL1ThrottleAndTagClamp(t *testing.T) {
 	}
 	if len(createdDay2) != 1 || createdDay2[0].Level != 1 {
 		t.Fatalf("expected 1 L1 fold on next calendar day, got %+v", createdDay2)
-	}
-}
-
-func TestDeriveRolloverSpineMeta_DedupTagsAndFallback(t *testing.T) {
-	t.Parallel()
-	data := store.TaskRolloverContextData{
-		Task: protocol.TaskSummary{
-			TaskID: "tsk_roll_1",
-			Title:  "换代测试任务",
-			Tags:   []string{"Orbit", "orbit", "ADE", "Reactions", "Bus", "Context", "Goals", "OverflowTag"},
-		},
-	}
-	card := store.SessionRolloverStateCard{
-		GoalAndPlan: "推进上下文圆环与双向表态",
-		OpenAndNext: "完成前端单测与审查收敛",
-	}
-	title, tags, summary := deriveRolloverSpineMeta(data, card, "换代完成摘要", "用户附加提示", 1, 4, protocol.AdapterAgy)
-	if title == "" {
-		t.Fatalf("expected non-empty derived rollover title")
-	}
-	if len(tags) != protocol.MaxRolloverNodeTags {
-		t.Fatalf("expected deduplicated tags clamped to %d, got %d (%v)", protocol.MaxRolloverNodeTags, len(tags), tags)
-	}
-	if summary == "" {
-		t.Fatalf("expected non-empty derived rollover summary")
 	}
 }

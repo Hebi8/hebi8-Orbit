@@ -2542,32 +2542,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   border: 1px dashed var(--line2); background: var(--panel);
   font-size: 11.5px; color: var(--muted);
 }
-
-/* Low-stimulus linear session rollover hairline divider (Orbit v4) */
-.rollover-divider {
-  display: flex; align-items: center; gap: 10px;
-  margin: 16px 0 18px; width: 100%;
-}
-.rollover-line {
-  flex: 1; height: 0; border-top: 1px solid var(--line2);
-}
-.rollover-label {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 11.5px; line-height: 1.4; color: var(--muted);
-  white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
-}
-.rollover-sep {
-  color: var(--faint);
-}
-.rollover-meta {
-  font-size: 11px; color: var(--fg2);
-}
-.rollover-spin {
-  width: 10px; height: 10px; border-width: 1.4px; flex-shrink: 0;
-}
-.rollover-divider.is-failed .rollover-label {
-  color: var(--warn);
-}
 .h8-fold-btn {
   border: 0; background: transparent; padding: 0 2px;
   font-size: 11.5px; color: var(--muted); cursor: pointer;
@@ -4537,7 +4511,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 
 /* =====================================================================
    Sectioned Settings Workbench (Desktop Left Rail + Mobile Sticky Tabs,
-   Session Rollover Settings, Unified Fleet & Desktop Updates)
+   Unified Fleet & Desktop Updates)
    ===================================================================== */
 .set-layout {
   flex: 1;
@@ -4704,47 +4678,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
 }
 .set-switch.sm.on .set-switch-thumb {
   transform: translateX(12px);
-}
-.set-rollover-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px 16px;
-  padding: 12px 14px 14px;
-  background: var(--filament) top / 100% 1px no-repeat;
-}
-.set-rollover-grid.is-muted {
-  opacity: 0.6;
-}
-.set-num-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
-.set-num-lbl {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg2);
-}
-.set-num-input-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.set-num-input-wrap .field {
-  padding-right: 32px;
-}
-.set-num-unit {
-  position: absolute;
-  right: 10px;
-  font-size: 11px;
-  color: var(--faint);
-  pointer-events: none;
-}
-.set-num-hint {
-  font-size: 11px;
-  color: var(--faint);
-  line-height: 1.4;
 }
 .set-panel-foot {
   display: flex;
@@ -5038,9 +4971,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .set-wrap {
     padding: 16px 14px 48px;
   }
-  .set-rollover-grid {
-    grid-template-columns: minmax(0, 1fr);
-}
   .upd-row {
     grid-template-columns: minmax(0, 1fr) auto;
     row-gap: 6px;
@@ -5500,7 +5430,7 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   .working-view-scroll { padding: 16px 16px 40px; }
 }
 
-/* Wave 3B: Mid-turn busReply, Bidirectional Reactions, GoalTrail & Rollover Node Details */
+/* Wave 3B: Mid-turn busReply, Bidirectional Reactions & GoalTrail */
 .react-host {
   position: relative;
 }
@@ -5836,42 +5766,6 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
-}
-
-.rollover-divider-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.rollover-label.is-clickable {
-  cursor: pointer;
-}
-.rollover-label.is-clickable:hover {
-  color: var(--fg);
-}
-.rollover-title {
-  max-width: 220px;
-}
-.rollover-detail {
-  margin: 0 auto 8px;
-  max-width: 560px;
-  width: 100%;
-  padding: 7px 11px;
-  border-left: 1.5px solid var(--line2);
-  background: color-mix(in srgb, var(--side) 55%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 11.5px;
-}
-.rollover-detail-title {
-  font-weight: 500;
-  color: var(--fg);
-}
-.rollover-detail-summary {
-  color: var(--muted);
-  white-space: pre-wrap;
-  line-height: 1.5;
 }
 
 /* ACP Elicitation interactive prompt dock & collapsed summary */

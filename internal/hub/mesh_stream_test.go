@@ -550,7 +550,7 @@ func TestMesh_ReviewFixesP1(t *testing.T) {
 		t.Fatal("expected ClaimPairingCode to reject worker pairing code with WantRunner=false")
 	}
 
-	// P1 #3: Default-deny blocks /api/v1/bus/webhooks and /api/v1/settings/rollover for armed worker ock_.
+	// P1 #3: Default-deny blocks /api/v1/bus/webhooks and /api/settings/voice for armed worker ock_.
 	env.srv.MeshElevationGate().ArmMachine("vps-worker", 5*time.Minute, 5*time.Minute)
 	for _, tc := range []struct {
 		method string
@@ -558,7 +558,7 @@ func TestMesh_ReviewFixesP1(t *testing.T) {
 		body   any
 	}{
 		{http.MethodPost, "/api/v1/bus/webhooks", map[string]any{"sourceId": "evil", "projectId": "p"}},
-		{http.MethodPut, "/api/v1/settings/rollover", map[string]any{"enabled": false}},
+		{http.MethodPatch, "/api/settings/voice", map[string]any{"provider": "local"}},
 	} {
 		st, body := doJSONReqWithHeaders(t, tc.method, env.ts.URL+tc.path, tc.body, map[string]string{
 			"Authorization": "Bearer " + env.workClient,

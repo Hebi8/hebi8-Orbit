@@ -129,7 +129,6 @@ import type {
   RyugiOpenResponse,
   RyugiSyncResponse,
   SSHCandidatesResponse,
-  SessionRolloverConfig,
   StartAgentAuthRequest,
   SubmitAgentAuthInputRequest,
   TailscaleDisableResponse,
@@ -1723,17 +1722,6 @@ export const api = {
     return desktopRequest('InstallCLI', [], '/api/install-cli', {}).then(parseLocalCoreHelperResponse);
   },
 
-  getRolloverSettings(): Promise<SessionRolloverConfig> {
-    return apiFetch<SessionRolloverConfig>('/api/v1/settings/rollover');
-  },
-
-  updateRolloverSettings(req: Partial<SessionRolloverConfig>): Promise<SessionRolloverConfig> {
-    return apiFetch<SessionRolloverConfig>('/api/v1/settings/rollover', {
-      method: 'PUT',
-      json: req,
-    });
-  },
-
   getTaskGoals(taskId: string): Promise<GoalTrailView> {
     return apiFetch<GoalTrailView>(`/api/tasks/${enc(taskId)}/context/goals`);
   },
@@ -1883,8 +1871,6 @@ function base64UrlToBytes(raw: string): Uint8Array<ArrayBuffer> {
 registerSeenSyncTransport((entries, flushOpts) =>
   api.markTasksSeen({ entries }, flushOpts).then((r) => r.seenTasks ?? {}),
 );
-
-export type { SessionRolloverConfig };
 
 export function makeIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {

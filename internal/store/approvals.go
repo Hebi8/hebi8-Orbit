@@ -969,15 +969,11 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 
 			if hasUncertain {
 				reason := "批准期间 Runner 重启，工具可能已执行，请核对现场后再决定是否重跑"
-				settledValue := 0
-				if att.TriggerKind.IsInternalRollover() {
-					settledValue = 1
-				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, execution_disposition = 'possibly_executed', reconciled_at = ?, finished_at = ?, wave2_settled = ?
+					SET state = 'needs_verification', error_code = 'APPROVAL_CRASH_WINDOW', error_detail = ?, execution_disposition = 'possibly_executed', reconciled_at = ?, finished_at = ?, wave2_settled = 0
 					WHERE attempt_id = ?
-				`, reason, now, now, settledValue, aid); err != nil {
+				`, reason, now, now, aid); err != nil {
 					return err
 				}
 				if att.WBSessionID != "" {
@@ -1016,11 +1012,9 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					return err
 				}
 				res.Events = append(res.Events, ev)
-				if !att.TriggerKind.IsInternalRollover() {
-					sum := "待核对现场: " + reason
-					if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, sum); err != nil {
-						return err
-					}
+				sum := "待核对现场: " + reason
+				if err := touchHumanParticipatedEventTx(ctx, tx, att.TaskID, ev.Seq, sum); err != nil {
+					return err
 				}
 			} else {
 				confirmedUnstarted := att.State == protocol.AttemptLeased &&
@@ -1037,15 +1031,11 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 					reason = "Runner 进程重启，该尝试尚未派发开工，已确认未启动执行"
 					inboxTitle = "Runner 重启 · 未启动执行"
 				}
-				settledValue := 0
-				if att.TriggerKind.IsInternalRollover() {
-					settledValue = 1
-				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE attempts
-					SET state = 'expired', error_code = ?, error_detail = ?, execution_disposition = ?, reconciled_at = ?, finished_at = ?, wave2_settled = ?
+					SET state = 'expired', error_code = ?, error_detail = ?, execution_disposition = ?, reconciled_at = ?, finished_at = ?, wave2_settled = 0
 					WHERE attempt_id = ?
-				`, errCode, reason, string(execDisp), now, now, settledValue, aid); err != nil {
+				`, errCode, reason, string(execDisp), now, now, aid); err != nil {
 					return err
 				}
 				if execDisp == protocol.ExecutionPossiblyExecuted && att.WBSessionID != "" {
@@ -1055,48 +1045,6 @@ func (s *Store) ReconcileRunnerHello(ctx context.Context, hello protocol.RunnerH
 				att.ErrorCode = errCode
 				att.ErrorDetail = reason
 				att.ExecutionDisposition = execDisp
-				if att.TriggerKind.IsInternalRollover() {
-					if att.TriggerKind == protocol.TriggerRolloverSeal {
-						if _, err := tx.ExecContext(ctx, `
-							UPDATE tasks SET active_attempt_id = NULL
-							WHERE task_id = ? AND active_attempt_id = ?
-						`, att.TaskID, aid); err != nil {
-							return err
-						}
-					} else {
-						if _, err := tx.ExecContext(ctx, `
-							UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
-							WHERE task_id = ? AND active_attempt_id = ?
-						`, att.TaskID, aid); err != nil {
-							return err
-						}
-					}
-					if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptExpired, errCode, reason, now); err != nil {
-						return err
-					}
-					ev, err := insertEventTx(ctx, tx, eventInsert{
-						StreamID:   "task:" + att.TaskID,
-						ProjectID:  att.ProjectID,
-						TaskID:     att.TaskID,
-						AttemptID:  aid,
-						ActorKind:  protocol.ActorSystem,
-						ActorID:    "runner-reconcile",
-						Kind:       protocol.EventAttemptFinished,
-						Visibility: protocol.VisibilityAudit,
-						Payload: map[string]any{
-							"state":                protocol.AttemptExpired,
-							"errorCode":            errCode,
-							"reason":               reason,
-							"executionDisposition": execDisp,
-						},
-						CreatedAt: now,
-					})
-					if err != nil {
-						return err
-					}
-					res.Events = append(res.Events, ev)
-					continue
-				}
 				if err := releaseQueuedAnnotationsTx(ctx, tx, aid); err != nil {
 					return err
 				}

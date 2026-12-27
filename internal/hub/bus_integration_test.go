@@ -896,14 +896,14 @@ func TestBusIntegration_SteerGuardsCancellingAttemptBusReadAndHook(t *testing.T)
 	env.finishAttempt(t, df2, protocol.AttemptSucceeded)
 }
 
-func TestBusIntegration_PresenceSyncRolloverSealEmptyQueueAndReconcileHello(t *testing.T) {
+func TestBusIntegration_PresenceSyncIdleAndReconcileHello(t *testing.T) {
 	t.Parallel()
 	env := setupBusHubEnv(t)
 	ctx := context.Background()
 
-	// --- Subcase A: Warm Rollover :seal finishes with EMPTY queue -> mailbox must transition back to idle! ---
+	// --- Subcase A: Normal attempt finishes with EMPTY queue -> mailbox must transition back to idle! ---
 	code, raw := env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
-		Title: "Rollover Seal Presence",
+		Title: "Empty Queue Presence",
 		Goal:  "Turn 1",
 	}, nil)
 	if code != http.StatusCreated {
@@ -913,69 +913,19 @@ func TestBusIntegration_PresenceSyncRolloverSealEmptyQueueAndReconcileHello(t *t
 	_ = json.Unmarshal(raw, &createdA)
 	taskA := createdA.Task.TaskID
 	dfA1 := env.waitDispatchForTask(t, taskA, 5*time.Second)
-	// Attach provider_session_id so manual /rollover triggers a warm :seal attempt.
-	now := time.Now().UnixMilli()
-	sendRunnerJSON(t, ctx, env.runnerConn, protocol.AttemptOutboxBatchFrame{
-		Type:       protocol.RunnerMsgOutboxBatch,
-		AttemptID:  dfA1.AttemptID,
-		LeaseToken: dfA1.LeaseToken,
-		Items: []protocol.OutboxItem{
-			{
-				OutboxSeq: 1,
-				EventID:   "evt_sid_" + dfA1.AttemptID,
-				FrameType: protocol.OutboxFrameState,
-				Payload: map[string]any{
-					"state":             string(protocol.AttemptRunning),
-					"providerSessionId": "prov_sid_seal_1",
-				},
-				TS: now,
-			},
-			{
-				OutboxSeq: 2,
-				EventID:   "evt_done_" + dfA1.AttemptID,
-				FrameType: protocol.OutboxFrameState,
-				Payload: map[string]any{
-					"state":            string(protocol.AttemptSucceeded),
-					"stopReason":       "end_turn",
-					"completionSource": string(protocol.CompletionPromptEndTurn),
-				},
-				TS: now + 1,
-			},
-		},
-	})
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		att, err := env.st.GetAttemptRecord(ctx, dfA1.AttemptID)
-		if err == nil && att.State == protocol.AttemptSucceeded {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	env.finishAttempt(t, dfA1, protocol.AttemptSucceeded)
 
-	// Trigger manual /rollover -> starts warm :seal attempt with EMPTY queue.
-	code, raw = env.doAPI(t, http.MethodPost, "/api/tasks/"+taskA+"/followup", protocol.FollowupTaskRequest{
-		Message: "/rollover",
-	}, nil)
-	if code != http.StatusAccepted && code != http.StatusOK {
-		t.Fatalf("manual /rollover = %d: %s", code, string(raw))
-	}
-	dfSeal := env.waitDispatchForTask(t, taskA, 5*time.Second)
-	env.finishAttempt(t, dfSeal, protocol.AttemptSucceeded)
-
-	// Because queue is empty, rollover.go returns early after settlePendingRolloverForTask:
-	// mailbox MUST be synced back to "idle" so an incoming urgent bus_say wakes Task A!
 	code, raw = env.doAPI(t, http.MethodPost, "/api/v1/bus/say", map[string]any{
 		"to":       taskA,
-		"from":     "peer-after-seal",
+		"from":     "peer-after-idle",
 		"priority": "urgent",
-		"body":     "wake after empty-queue seal",
+		"body":     "wake after empty-queue turn",
 	}, nil)
 	if code != http.StatusOK {
-		t.Fatalf("bus say after seal = %d: %s", code, string(raw))
+		t.Fatalf("bus say after idle = %d: %s", code, string(raw))
 	}
-	// Because pendingSwitch is staged, waking Task A triggers lazy :renew first, then the held bus wake!
-	dfAfterSeal := env.waitDispatchForTask(t, taskA, 6*time.Second)
-	env.finishAttempt(t, dfAfterSeal, protocol.AttemptSucceeded)
+	dfAfterIdle := env.waitDispatchForTask(t, taskA, 6*time.Second)
+	env.finishAttempt(t, dfAfterIdle, protocol.AttemptSucceeded)
 
 	// --- Subcase B: ReconcileRunnerHello terminates orphaned active Attempt -> mailbox must transition to idle! ---
 	code, raw = env.doAPI(t, http.MethodPost, "/api/projects/demo-app/tasks", protocol.CreateTaskRequest{
@@ -999,7 +949,7 @@ func TestBusIntegration_PresenceSyncRolloverSealEmptyQueueAndReconcileHello(t *t
 	t.Cleanup(func() { _ = conn2.Close(websocket.StatusNormalClosure, "done") })
 
 	// Wait until Task B's active attempt is cleared by ReconcileRunnerHello.
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		tk, err := env.st.GetTask(ctx, taskB)
 		if err == nil && tk.ActiveAttemptID == "" {

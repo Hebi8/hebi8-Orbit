@@ -263,10 +263,6 @@ func (r *Runner) reportSessionTitle(sid acp.SessionId, rawTitle string, att *att
 
 	if att != nil {
 		att.mu.Lock()
-		if att.dispatch.TriggerKind.IsInternalRollover() {
-			att.mu.Unlock()
-			return "", 0
-		}
 		if target.TaskID == "" {
 			target = sessionTitleTarget{
 				TaskID:      att.dispatch.TaskID,
@@ -372,34 +368,7 @@ func (r *Runner) handlePermissionRequest(ctx context.Context, req acp.RequestPer
 	leaseToken := att.dispatch.LeaseToken
 	baseSHA := att.baseSHA
 	slot := att.slot
-	isInternalRollover := att.dispatch.TriggerKind.IsInternalRollover()
-	cancelFn := att.cancelFn
-	if isInternalRollover {
-		att.rolloverPermDenied = true
-	}
 	att.mu.Unlock()
-
-	// P1 #8: Hidden internal rollover turns (:seal / :renew) must NEVER invoke tools requiring permission,
-	// NEVER auto-allow writes, and NEVER emit OutboxFrameApprovalRequest / user inbox cards.
-	if isInternalRollover {
-		r.coalescer.FlushAttempt(attemptID)
-		_, _ = r.enqueueOutbox(r.runCtx, attemptID, leaseToken, protocol.OutboxFrameEvents, map[string]any{
-			"kind":       string(protocol.EventApprovalConsumed),
-			"visibility": string(protocol.VisibilityAudit),
-			"actorKind":  string(protocol.ActorRunner),
-			"actorId":    r.cfg.MachineID,
-			"payload": map[string]any{
-				"rolloverPermissionDenied": true,
-				"toolCallId":               string(req.ToolCall.ToolCallId),
-			},
-		})
-		if cancelFn != nil {
-			cancelFn()
-		}
-		return acp.RequestPermissionResponse{
-			Outcome: acp.NewRequestPermissionOutcomeCancelled(),
-		}, nil
-	}
 
 	orbitMCPServerName, hasOrbitMCP := activeOrbitMCPServerForSlot(slot)
 	matchedOrbitMCPTool := ""

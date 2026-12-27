@@ -21,7 +21,6 @@ All architecture contracts, UX specifications, parked design reserves, and histo
 | [overview-and-stack.md](active/architecture/overview-and-stack.md) | System overview, Local-first co-located primary topology + auxiliary LAN Runners, four single-source-of-truth domains (4A), pure-Go (`CGO_ENABLED=0`) + `mygo` desktop stack, and built-in 10-tool stdio MCP/CLI |
 | [data-model-and-contracts.md](active/architecture/data-model-and-contracts.md) | SQLite single-writer WAL schema (three lifecycle table tiers, composite foreign keys, partial unique indexes), YAML registries, REST/WS frames, and ordered Outbox contract |
 | [acp-runner-and-cross-machine.md](active/architecture/acp-runner-and-cross-machine.md) | Thin ACP Runner state machine, 5 ACP hard boundaries, adapter isolation (`agy` / `claude-agent-acp` / `codex-acp`), zero-pollution Git Checkpoints, Ryugi Sidecar bridge, resource gates, and outbound SSH deploy |
-| [session-rollover.md](active/architecture/session-rollover.md) | Linear Session Rollover: Form B lazy switch (`:seal`/`:renew`), cold fallback, thresholds, preemption, worktree continuity, and `GET/PUT /api/v1/settings/rollover` |
 | [context-continuity.md](active/architecture/context-continuity.md) | Context Continuity v1: trusted input provenance, `worker` / `interactive` / `hebi8` tiers with human takeover promotion, append-only `context.decision` ledger, and `<= 5,000`-unit fresh-instance Working View |
 | [session-bus-daemon.md](active/architecture/session-bus-daemon.md) | Standalone `busd/` (`h8o-busd`) module & Wave 1–3 orchestration: `say / read` pseudo-full-duplex, `news` cursor feeds, `<1ms` Hook probe, directed `wakeup_edges` / Fan-in Barrier / `@root` loop, Hub-managed `Worker ⇄ Reviewer` gates, `WakeGate` / `spawn:<projectId>`, and zero-empty-wake `Hebi8` inbox |
 | [onboarding-and-machine-setup.md](active/architecture/onboarding-and-machine-setup.md) | Zero-input local startup, one-time pairing codes, per-machine Agent probing & isolated bridge installation, `h8o` CLI, and `hebi8-Orbit.app` |
@@ -57,6 +56,7 @@ Superseded early specifications and UX audit records preserved for historical pr
 | [ux-subtraction-review.md](archive/ux-subtraction-review.md) | V1.1 de-noising review that established the single-slot `StatusMark` principle |
 | [handoff-2026-11-25-ux-audit.md](archive/handoff-2026-11-25-ux-audit.md) | 2026-11-25 Phase 1 UX audit handoff record |
 | [roadmap-and-mvp-verification.md](archive/roadmap-and-mvp-verification.md) | Initial V1 Phase 0–3 roadmap and MVP verification baseline |
+| [session-rollover.md](archive/session-rollover.md) | Retired Global Linear Session Rollover (`:seal`/`:renew`, `/rollover`, `/api/v1/settings/rollover`); ordinary sessions rely on native adapter compaction + `hebi8-spine` hooks while `Hebi8` retains explicit manual Git-Tree Fold |
 
 ## Live UI Review
 

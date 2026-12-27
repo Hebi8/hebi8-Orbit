@@ -207,7 +207,7 @@ func TestSubscribedWakeupSelectionExclusionsAndBudgetCap(t *testing.T) {
 		t.Fatalf("expected subscribed_wakeup on subscribed parent child_result, got:\n%s", dfCR.Prompt)
 	}
 
-	// Budget check: Heavy rollover fallback + subscribed_wakeup directive MUST stay <= WorkingViewMaxTotalUnits (5000).
+	// Budget check: Heavy session recovery opening + turn_presence directive MUST stay <= WorkingViewMaxTotalUnits (5000).
 	heavyGoal := strings.Repeat("Investigate cross-machine build artifacts and verify deterministic cache signatures. ", 80)
 	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE tasks SET goal = ? WHERE task_id = ?`, heavyGoal, parent.Task.TaskID); err != nil {
 		t.Fatal(err)
@@ -230,31 +230,28 @@ func TestSubscribedWakeupSelectionExclusionsAndBudgetCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	roSt, err := st.GetTaskRolloverState(ctx, parent.Task.TaskID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pending := store.TaskRolloverPendingSwitch{
-		RunID:              "ro_budget_test",
-		TargetGeneration:   2,
-		TargetNodeID:       "seg-002",
-		SealedThroughAttNo: 1,
-		SealMode:           "warm",
-		UserHint:           "Continue monitoring CI",
-	}
-	_, fbHeader, ok := srv.buildLiveRolloverPrompts(ctx, parent.Task.TaskID, roSt, pending, protocol.AdapterAgy)
-	if !ok {
-		t.Fatalf("expected non-empty live rollover fallback header")
-	}
 	for _, mode := range []string{
 		protocol.TurnPresenceHumanPresent,
 		protocol.TurnPresenceSubscribedWakeup,
 		protocol.TurnPresenceUnattended,
 		protocol.TurnPresenceHebi8Patrol,
 	} {
-		envelope := fbHeader + "\n\n" + buildTurnPresenceDirectiveForMode(mode) + "\n\n"
+		tp := buildTurnPresenceDirectiveForMode(mode)
+		rawMsg := "Continue monitoring CI"
+		decorated := tp + "\n\n" + rawMsg
+		prompt, err := srv.buildSessionRecoveryPrompt(ctx, store.AttemptRecord{
+			AttemptView: protocol.AttemptView{
+				AttemptID: "att_budget_check",
+				TaskID:    parent.Task.TaskID,
+				Adapter:   protocol.AdapterAgy,
+			},
+		}, "", decorated, rawMsg, tp, "", "resume_fallback", store.SessionRecovery{})
+		if err != nil {
+			t.Fatalf("buildSessionRecoveryPrompt(%s): %v", mode, err)
+		}
+		envelope := strings.TrimSuffix(prompt, rawMsg)
 		if units := EstimateContextUnits(envelope); units > WorkingViewMaxTotalUnits {
-			t.Fatalf("rollover fallback + %s exceeded WorkingViewMaxTotalUnits (%d): got %d", mode, WorkingViewMaxTotalUnits, units)
+			t.Fatalf("session recovery + %s exceeded WorkingViewMaxTotalUnits (%d): got %d", mode, WorkingViewMaxTotalUnits, units)
 		}
 	}
 }

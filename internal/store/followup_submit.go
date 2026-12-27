@@ -428,11 +428,6 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			if queuedCnt > 0 {
 				return fmt.Errorf("%w: task %s has %d queued input(s)", ErrTaskBusy, p.TaskID, queuedCnt)
 			}
-			if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr == nil {
-				if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
-					return fmt.Errorf("%w: task %s has active rollover run", ErrTaskBusy, p.TaskID)
-				}
-			}
 		}
 
 		// Hop-TTL & causal trace tracking:
@@ -580,26 +575,10 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 				return err
 			}
 
-			// Proactive auto :seal preemption: if a normal user message arrives while a background
-			// auto rollover_seal is in flight, preempt it cleanly so the user never waits behind it.
-			preemptAutoSeal := false
-			var autoSealPayload map[string]any
-			if actRec.TriggerKind == protocol.TriggerRolloverSeal && actRec.TriggerPayloadJSON != "" {
-				if json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &autoSealPayload) == nil {
-					if protocol.SessionRolloverTrigger(stringField(autoSealPayload, "rolloverTrigger")) == protocol.RolloverTriggerAuto {
-						preemptAutoSeal = true
-					}
-				}
-			}
-
-			if p.Mode == protocol.FollowupModeSteer || preemptAutoSeal {
+			if p.Mode == protocol.FollowupModeSteer {
 				// If the active attempt was never dispatched to any runner instance yet, cancel it immediately
 				// and fall through to create the new attempt directly!
 				if actRec.State == protocol.AttemptLeased && actRec.RunnerInstanceID == "" {
-					cancelReason := "steered by user before dispatch"
-					if preemptAutoSeal {
-						cancelReason = "preempted by user message"
-					}
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE attempts
 						SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = NULL
@@ -610,117 +589,8 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					actRec.CancelRequested = true
 					actRec.CancelReasonKind = "steer"
 					actRec.SteerInputID = ""
-					if err := cancelAttemptTx(ctx, tx, actRec, p.ActorID, cancelReason, now, &res.Events); err != nil {
+					if err := cancelAttemptTx(ctx, tx, actRec, p.ActorID, "steered by user before dispatch", now, &res.Events); err != nil {
 						return err
-					}
-					if actRec.TriggerKind == protocol.TriggerRolloverSeal {
-						var sealPayload map[string]any
-						if actRec.TriggerPayloadJSON != "" {
-							_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &sealPayload)
-						}
-						runID := stringField(sealPayload, "rolloverRunId")
-						trig := protocol.SessionRolloverTrigger(stringField(sealPayload, "rolloverTrigger"))
-						if !trig.IsValid() {
-							trig = protocol.RolloverTriggerAuto
-						}
-						targetGen := int(int64Field(sealPayload, "rolloverTargetGen"))
-						targetNodeID := stringField(sealPayload, "rolloverTargetNodeId")
-						var usedBefore *int64
-						if ub := int64Field(sealPayload, "rolloverUsedBefore"); ub > 0 {
-							usedBefore = &ub
-						}
-						if st, stErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); stErr == nil {
-							if st.ActiveRunID == "" || st.ActiveRunID == runID {
-								st.ActiveRunID = ""
-								st.ActivePhase = RolloverPhaseNone
-								st.ActiveAttemptID = ""
-								st.PendingSettlement = nil
-								_ = saveTaskRolloverStateTx(ctx, tx, st, now)
-							}
-						}
-						reason := "steered_by_user"
-						if preemptAutoSeal {
-							reason = "preempted_by_user"
-						}
-						if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
-							RunID:      runID,
-							Trigger:    trig,
-							Status:     protocol.RolloverStatusInterrupted,
-							Generation: targetGen,
-							NodeID:     targetNodeID,
-							UsedBefore: usedBefore,
-							Reason:     reason,
-						}, now); evErr == nil {
-							res.Events = append(res.Events, evInt)
-						}
-					} else if actRec.TriggerKind == protocol.TriggerRolloverRenew {
-						var renewPayload map[string]any
-						if actRec.TriggerPayloadJSON != "" {
-							_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &renewPayload)
-						}
-						runID := stringField(renewPayload, "rolloverRunId")
-						trig := protocol.SessionRolloverTrigger(stringField(renewPayload, "rolloverTrigger"))
-						if !trig.IsValid() {
-							trig = protocol.RolloverTriggerManual
-						}
-						targetGen := int(int64Field(renewPayload, "rolloverTargetGen"))
-						targetNodeID := stringField(renewPayload, "rolloverTargetNodeId")
-						var usedBefore *int64
-						if ub := int64Field(renewPayload, "rolloverUsedBefore"); ub > 0 {
-							usedBefore = &ub
-						}
-						fallbackHeader := ""
-						if st, stErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); stErr == nil {
-							if st.PendingSwitch != nil {
-								fallbackHeader = strings.TrimSpace(st.PendingSwitch.FallbackHeader)
-								if runID == "" {
-									runID = st.PendingSwitch.RunID
-								}
-								if st.PendingSwitch.Trigger.IsValid() {
-									trig = st.PendingSwitch.Trigger
-								}
-								if targetGen <= 0 {
-									targetGen = st.PendingSwitch.TargetGeneration
-								}
-								if targetNodeID == "" {
-									targetNodeID = st.PendingSwitch.TargetNodeID
-								}
-								if usedBefore == nil && st.PendingSwitch.UsedBefore > 0 {
-									v := st.PendingSwitch.UsedBefore
-									usedBefore = &v
-								}
-							}
-							st.ActiveRunID = ""
-							st.ActivePhase = RolloverPhaseNone
-							st.ActiveAttemptID = ""
-							st.PendingSettlement = nil
-							st.PendingSwitch = nil
-							_ = saveTaskRolloverStateTx(ctx, tx, st, now)
-						}
-						_, _ = tx.ExecContext(ctx, `
-							UPDATE agent_sessions
-							SET locked = 1, runtime_state = 'dead', provider_session_id = NULL,
-							    closed_at = COALESCE(closed_at, ?), last_activity_at = ?
-							WHERE task_id = ?
-						`, now, now, p.TaskID)
-						if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, p.TaskID, "", protocol.SessionRolloverEventPayload{
-							RunID:      runID,
-							Trigger:    trig,
-							Status:     protocol.RolloverStatusInterrupted,
-							Generation: targetGen,
-							NodeID:     targetNodeID,
-							UsedBefore: usedBefore,
-							Reason:     "steered_by_user",
-						}, now); evErr == nil {
-							res.Events = append(res.Events, evInt)
-						}
-						// Carry ForceNewSession + preserveWorktree + compact fallback brief onto the steered turn!
-						p.Mode = protocol.FollowupModeForkNewSession
-						userPayload["forceNewProviderSession"] = true
-						userPayload["preserveWorktree"] = true
-						if fallbackHeader != "" {
-							userPayload["rolloverFallbackHeader"] = fallbackHeader
-						}
 					}
 					activeAtt.Valid = false
 					activeAtt.String = ""
@@ -750,15 +620,12 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 					if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
 						return err
 					}
-					// B9: Persist explicit steer cancellation intent on the active attempt (and rollover state if internal).
+					// B9: Persist explicit steer cancellation intent on the active attempt.
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE attempts
 						SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
 						WHERE attempt_id = ?
 					`, inputID, actRec.AttemptID); err != nil {
-						return err
-					}
-					if err := recordRolloverCancelIntentTx(ctx, tx, p.TaskID, actRec, "steer", inputID, now); err != nil {
 						return err
 					}
 					actRec.CancelRequested = true
@@ -1051,136 +918,6 @@ func (s *Store) SubmitFollowupAtomic(ctx context.Context, p SubmitFollowupParams
 			}
 		}
 
-		// P0 #2 Rollover Settlement & PendingSwitch Barrier:
-		// 1. If a rollover run or PendingSettlement is unsettled while active_attempt_id is NULL, enqueue safely.
-		// 2. If PendingSwitch is staged (e.g. seal committed AFTER Hub's pre-check and BEFORE this tx),
-		//    NEVER bypass lazy :renew by creating a direct gen1 attempt:
-		//    - For direct interactive followups, return ErrRolloverPendingSwitch so Hub immediately enters lazy :renew.
-		//    - For non-interactive followups (PA idemp / child notif / delegate), enqueue with pending_queue_drain=1
-		//      so queue drain triggers lazy :renew cleanly.
-		if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
-			return roErr
-		} else {
-			eligibleForPendingSwitch := projectID != protocol.PAProjectID &&
-				protocol.SessionAdapter(adapter).IsValid() &&
-				p.Mode != protocol.FollowupModeForkNewSession &&
-				roSt.PendingSwitch != nil
-			interactiveDirect := p.PAIdempotency == nil && p.ChildNotification == nil && p.RunnerParentGuard == nil && p.DelegationSent == nil && p.ReviewGateStepClear == nil
-			if roSt.ActiveRunID == "" && roSt.PendingSettlement == nil && eligibleForPendingSwitch && interactiveDirect {
-				return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
-			}
-			if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil || eligibleForPendingSwitch {
-				if err := incrementPromptAttachmentBlobRefsTx(ctx, tx, userPayload); err != nil {
-					return err
-				}
-				var pos int
-				if p.Mode == protocol.FollowupModeSteer {
-					if _, err := tx.ExecContext(ctx, `
-						UPDATE task_pending_inputs SET position = position + 1, updated_at = ?
-						WHERE task_id = ? AND state = 'queued'
-					`, now, p.TaskID); err != nil {
-						return err
-					}
-					pos = 1
-				} else {
-					if err := reserveQueuePositionTx(ctx, tx, p.TaskID, IsDirectHumanFollowup(p.ActorKind, p.Source, userPayload), &pos); err != nil {
-						return err
-					}
-				}
-				payloadBytes, err := json.Marshal(userPayload)
-				if err != nil {
-					return err
-				}
-				inputID := newID("inp")
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO task_pending_inputs (
-						input_id, task_id, project_id, kind, source, body, payload_json, route_json, position, state, created_at, updated_at
-					) VALUES (?, ?, ?, 'followup', ?, ?, ?, ?, ?, 'queued', ?, ?)
-				`, inputID, p.TaskID, projectID, string(p.Source), p.Body, string(payloadBytes), routeVal, pos, now, now); err != nil {
-					return err
-				}
-				if err := recordFollowupContextAndPromoteTx(inputID, ""); err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE tasks SET pending_queue_drain = 1
-					WHERE task_id = ? AND active_attempt_id IS NULL
-				`, p.TaskID); err != nil {
-					return err
-				}
-				ev, err := insertEventTx(ctx, tx, eventInsert{
-					StreamID:   "task:" + p.TaskID,
-					ProjectID:  projectID,
-					TaskID:     p.TaskID,
-					ActorKind:  p.ActorKind,
-					ActorID:    p.ActorID,
-					Kind:       protocol.EventQueueUpdated,
-					Visibility: protocol.VisibilityTimeline,
-					Payload: map[string]any{
-						"action":  "enqueued",
-						"inputId": inputID,
-						"kind":    protocol.PendingInputFollowup,
-						"source":  p.Source,
-					},
-					CreatedAt: now,
-				})
-				if err != nil {
-					return err
-				}
-				if isHumanParticipated {
-					if err := advanceHumanAckSeqTx(ctx, tx, p.TaskID, ev.Seq); err != nil {
-						return err
-					}
-				}
-				res.Events = append(res.Events, ev)
-				res.PendingInput = &protocol.PendingInput{
-					InputID:   inputID,
-					TaskID:    p.TaskID,
-					ProjectID: projectID,
-					Kind:      protocol.PendingInputFollowup,
-					Source:    p.Source,
-					Body:      p.Body,
-					Payload:   userPayload,
-					Position:  pos,
-					State:     protocol.PendingInputQueued,
-					CreatedAt: now,
-					UpdatedAt: now,
-				}
-				res.Task, err = loadTaskSummaryTx(ctx, tx, p.TaskID)
-				if err != nil {
-					return err
-				}
-				if err := clearReviewGateStepTx(inputID, ""); err != nil {
-					return err
-				}
-				if err := markChildNotificationDeliveredTx(); err != nil {
-					return err
-				}
-				if err := recordDelegationSentTx(); err != nil {
-					return err
-				}
-				if p.PAIdempotency != nil && strings.TrimSpace(p.PAIdempotency.Key) != "" {
-					receipt := protocol.PAActionResult{
-						Action:  p.PAIdempotency.Action,
-						Status:  "ok",
-						Summary: fmt.Sprintf("已向任务 %s 发送追问（mode=%s）", p.TaskID, p.Mode),
-						Data: map[string]any{
-							"taskId":  p.TaskID,
-							"mode":    p.Mode,
-							"inputId": inputID,
-						},
-					}
-					if err := savePAActionReceiptTx(ctx, tx, p.PAIdempotency, receipt, now); err != nil {
-						return err
-					}
-				}
-				if err := saveBusWakeReceiptTx(ctx, tx, busWakeReceipt, now); err != nil {
-					return err
-				}
-				return nil
-			}
-		}
-
 		// Task is idle -> resolve latest delivery NOW and enforce B11 needs_verification gate before creating Attempt
 		inputDlv := p.InputDeliveryID
 		if inputDlv == "" && latestDlv.Valid {
@@ -1404,105 +1141,6 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 				if err := cancelAttemptTx(ctx, tx, actRec, actorID, "steered before dispatch", now, &events); err != nil {
 					return err
 				}
-				if actRec.TriggerKind == protocol.TriggerRolloverSeal {
-					var sealPayload map[string]any
-					if actRec.TriggerPayloadJSON != "" {
-						_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &sealPayload)
-					}
-					runID := stringField(sealPayload, "rolloverRunId")
-					trig := protocol.SessionRolloverTrigger(stringField(sealPayload, "rolloverTrigger"))
-					if !trig.IsValid() {
-						trig = protocol.RolloverTriggerAuto
-					}
-					targetGen := int(int64Field(sealPayload, "rolloverTargetGen"))
-					targetNodeID := stringField(sealPayload, "rolloverTargetNodeId")
-					var usedBefore *int64
-					if ub := int64Field(sealPayload, "rolloverUsedBefore"); ub > 0 {
-						usedBefore = &ub
-					}
-					if st, stErr := loadTaskRolloverStateTx(ctx, tx, taskID); stErr == nil {
-						if st.ActiveRunID == "" || st.ActiveRunID == runID {
-							st.ActiveRunID = ""
-							st.ActivePhase = RolloverPhaseNone
-							st.ActiveAttemptID = ""
-							st.PendingSettlement = nil
-							_ = saveTaskRolloverStateTx(ctx, tx, st, now)
-						}
-					}
-					if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, taskID, "", protocol.SessionRolloverEventPayload{
-						RunID:      runID,
-						Trigger:    trig,
-						Status:     protocol.RolloverStatusInterrupted,
-						Generation: targetGen,
-						NodeID:     targetNodeID,
-						UsedBefore: usedBefore,
-						Reason:     "steered_by_user",
-					}, now); evErr == nil {
-						events = append(events, evInt)
-					}
-				} else if actRec.TriggerKind == protocol.TriggerRolloverRenew {
-					var renewPayload map[string]any
-					if actRec.TriggerPayloadJSON != "" {
-						_ = json.Unmarshal([]byte(actRec.TriggerPayloadJSON), &renewPayload)
-					}
-					runID := stringField(renewPayload, "rolloverRunId")
-					trig := protocol.SessionRolloverTrigger(stringField(renewPayload, "rolloverTrigger"))
-					if !trig.IsValid() {
-						trig = protocol.RolloverTriggerManual
-					}
-					targetGen := int(int64Field(renewPayload, "rolloverTargetGen"))
-					targetNodeID := stringField(renewPayload, "rolloverTargetNodeId")
-					var usedBefore *int64
-					if ub := int64Field(renewPayload, "rolloverUsedBefore"); ub > 0 {
-						usedBefore = &ub
-					}
-					fallbackHeader := ""
-					if st, stErr := loadTaskRolloverStateTx(ctx, tx, taskID); stErr == nil {
-						if st.PendingSwitch != nil {
-							fallbackHeader = strings.TrimSpace(st.PendingSwitch.FallbackHeader)
-							if runID == "" {
-								runID = st.PendingSwitch.RunID
-							}
-							if st.PendingSwitch.Trigger.IsValid() {
-								trig = st.PendingSwitch.Trigger
-							}
-							if targetGen <= 0 {
-								targetGen = st.PendingSwitch.TargetGeneration
-							}
-							if targetNodeID == "" {
-								targetNodeID = st.PendingSwitch.TargetNodeID
-							}
-							if usedBefore == nil && st.PendingSwitch.UsedBefore > 0 {
-								v := st.PendingSwitch.UsedBefore
-								usedBefore = &v
-							}
-						}
-						st.ActiveRunID = ""
-						st.ActivePhase = RolloverPhaseNone
-						st.ActiveAttemptID = ""
-						st.PendingSettlement = nil
-						st.PendingSwitch = nil
-						_ = saveTaskRolloverStateTx(ctx, tx, st, now)
-					}
-					_, _ = tx.ExecContext(ctx, `
-						UPDATE agent_sessions
-						SET locked = 1, runtime_state = 'dead', provider_session_id = NULL,
-						    closed_at = COALESCE(closed_at, ?), last_activity_at = ?
-						WHERE task_id = ?
-					`, now, now, taskID)
-					attachRolloverFallbackToQueuedInputTx(ctx, tx, taskID, inputID, fallbackHeader, now)
-					if evInt, evErr := emitSessionRolloverEventTx(ctx, tx, projectID, taskID, "", protocol.SessionRolloverEventPayload{
-						RunID:      runID,
-						Trigger:    trig,
-						Status:     protocol.RolloverStatusInterrupted,
-						Generation: targetGen,
-						NodeID:     targetNodeID,
-						UsedBefore: usedBefore,
-						Reason:     "steered_by_user",
-					}, now); evErr == nil {
-						events = append(events, evInt)
-					}
-				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE tasks SET pending_queue_drain = 1, pending_steer_input_id = ?
 					WHERE task_id = ?
@@ -1515,9 +1153,6 @@ func (s *Store) SteerPendingInput(ctx context.Context, taskID, inputID, actorID 
 					SET cancel_requested = 1, cancel_reason_kind = 'steer', steer_input_id = ?
 					WHERE attempt_id = ?
 				`, inputID, actRec.AttemptID); err != nil {
-					return err
-				}
-				if err := recordRolloverCancelIntentTx(ctx, tx, taskID, actRec, "steer", inputID, now); err != nil {
 					return err
 				}
 				actRec.CancelRequested = true

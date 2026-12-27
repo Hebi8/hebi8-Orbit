@@ -155,7 +155,7 @@ func TestPromptAttachmentsLifecycleAndRefCountSymmetry(t *testing.T) {
 	}
 	assertRefs(1, 0, 0)
 
-	// 2. Busy followup with attachment queues cleanly (never in-turn drained or bus-mirrored); fork_new_session & /rollover guard.
+	// 2. Busy followup with attachment queues cleanly (never in-turn drained or bus-mirrored); fork_new_session guard.
 	wQueued := doAuthedJSON(t, srv, http.MethodPost, "/api/tasks/"+createResp.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
 		Mode:        protocol.FollowupModeInject,
 		Attachments: []protocol.PromptAttachment{{SHA256: pdfSHA, Name: "design.pdf", MimeType: "application/pdf"}},
@@ -183,15 +183,6 @@ func TestPromptAttachmentsLifecycleAndRefCountSymmetry(t *testing.T) {
 	}
 	var forkResp protocol.FollowupTaskResponse
 	_ = json.Unmarshal(wFork.Body.Bytes(), &forkResp)
-	assertRefs(2, 1, 0)
-
-	wRollover := doAuthedJSON(t, srv, http.MethodPost, "/api/tasks/"+createResp.Task.TaskID+"/followup", protocol.FollowupTaskRequest{
-		Message:     "/rollover summary",
-		Attachments: []protocol.PromptAttachment{{SHA256: pdfSHA, Name: "design.pdf", MimeType: "application/pdf"}},
-	})
-	if wRollover.Code != http.StatusBadRequest || !strings.Contains(wRollover.Body.String(), "ERR_ROLLOVER_ATTACHMENTS_UNSUPPORTED") {
-		t.Fatalf("expected 400 ERR_ROLLOVER_ATTACHMENTS_UNSUPPORTED, got %d %s", wRollover.Code, wRollover.Body.String())
-	}
 	assertRefs(2, 1, 0)
 
 	// 3. Consume queued followup -> dispatch frame + retry inherit attachments without double-incrementing ref_count.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/store"
@@ -63,10 +62,6 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue 1: %v", err)
 	}
-	pi2, _, err := st.EnqueuePendingInput(ctx, taskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "msg 2", nil, "human")
-	if err != nil {
-		t.Fatalf("enqueue 2: %v", err)
-	}
 	pi3, _, err := st.EnqueuePendingInput(ctx, taskID, protocol.PendingInputFollowup, protocol.PendingSourceHuman, "msg 3", nil, "human")
 	if err != nil {
 		t.Fatalf("enqueue 3: %v", err)
@@ -92,26 +87,7 @@ func TestStore_ConsumePendingInputInTurnSteerAndCancelGuards(t *testing.T) {
 	}
 	_, _ = st.WriteDB().ExecContext(ctx, `UPDATE tasks SET pending_steer_input_id = NULL WHERE task_id = ?`, taskID)
 
-	// Guard 3: task_rollover_state cancel_intent_kind / cancel_steer_input_id MUST block consumption.
-	now := time.Now().UnixMilli()
-	if _, err := st.WriteDB().ExecContext(ctx, `
-		INSERT INTO task_rollover_state (task_id, generation, cancel_intent_kind, cancel_steer_input_id, updated_at)
-		VALUES (?, 1, 'steer', ?, ?)
-	`, taskID, pi2.InputID, now); err != nil {
-		t.Fatal(err)
-	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi2.InputID, attID, store.InputBodyHash(pi2.Body)); err != nil || consumed {
-		t.Fatalf("expected task_rollover_state cancel_intent_kind to block consume, got consumed=%v err=%v", consumed, err)
-	}
-	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE task_rollover_state SET cancel_intent_kind = '' WHERE task_id = ?`, taskID); err != nil {
-		t.Fatal(err)
-	}
-	if consumed, _, _, err := st.ConsumePendingInputInTurn(ctx, taskID, pi2.InputID, attID, store.InputBodyHash(pi2.Body)); err != nil || consumed {
-		t.Fatalf("expected task_rollover_state cancel_steer_input_id to block consume, got consumed=%v err=%v", consumed, err)
-	}
-	_, _ = st.WriteDB().ExecContext(ctx, `DELETE FROM task_rollover_state WHERE task_id = ?`, taskID)
-
-	// Guard 4: attempts.cancel_requested=1 or attempts.steer_input_id != '' MUST block consumption.
+	// Guard 3: attempts.cancel_requested=1 or attempts.steer_input_id != '' MUST block consumption.
 	if _, err := st.WriteDB().ExecContext(ctx, `UPDATE attempts SET cancel_requested = 1, steer_input_id = ? WHERE attempt_id = ?`, pi3.InputID, attID); err != nil {
 		t.Fatal(err)
 	}

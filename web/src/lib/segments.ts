@@ -1,4 +1,4 @@
-import type { AssistantPhase, EventRecord, InTurnInput, ReactionEmoji } from '../generated/protocol.ts';
+import type { AssistantPhase, AttemptView, EventRecord, InTurnInput, ReactionEmoji } from '../generated/protocol.ts';
 import { toolVerb } from './format.ts';
 import { thoughtParagraphs } from './thoughtPreview.ts';
 
@@ -65,19 +65,59 @@ const ATTEMPT_TIMELINE_SEGMENT_KINDS = new Set<string>([
   'session_context_rollover',
 ]);
 
+function isCompletedRolloverEvent(event: EventRecord): boolean {
+  if (event.kind !== 'session.rollover' && (event.kind as string) !== 'session_context_rollover') {
+    return false;
+  }
+  const status = typeof event.payload?.status === 'string' ? event.payload.status.trim() : '';
+  return !status || status === 'done';
+}
+
+function resolveTaskLevelRolloverAnchorAttemptId(
+  event: EventRecord,
+  attempts: readonly Pick<AttemptView, 'attemptId' | 'startedAt'>[],
+): string | undefined {
+  if (attempts.length === 0) return undefined;
+  if (event.createdAt > 0) {
+    let matched: string | undefined;
+    for (const a of attempts) {
+      if (a.startedAt > 0 && a.startedAt < event.createdAt) {
+        matched = a.attemptId;
+      }
+    }
+    if (matched) return matched;
+  }
+  return attempts[0]?.attemptId;
+}
+
 /**
- * Merges attempt-scoped timeline compact/rollover markers with raw ACP frames in O(N) time,
- * with a zero-allocation fast-path when no matching timeline events exist for the attempt.
+ * Merges attempt-scoped timeline compact/rollover markers (plus task-level historical completed
+ * `session.rollover` events anchored by timestamp to the preceding visible attempt) with raw ACP
+ * frames in O(N) time, with a zero-allocation fast-path when no matching timeline events exist.
  */
 export function mergeTurnSegmentEvents(
   rawEvents: readonly EventRecord[] | undefined,
   timelineEvents: readonly EventRecord[],
   attemptId: string,
+  attempts?: readonly Pick<AttemptView, 'attemptId' | 'startedAt'>[],
 ): EventRecord[] {
   const base = rawEvents ?? [];
   let extra: EventRecord[] | null = null;
+  let visibleAttemptIds: Set<string> | null = null;
   for (const event of timelineEvents) {
-    if (event.attemptId === attemptId && ATTEMPT_TIMELINE_SEGMENT_KINDS.has(event.kind)) {
+    if (!ATTEMPT_TIMELINE_SEGMENT_KINDS.has(event.kind)) continue;
+    const isRollover = event.kind === 'session.rollover' || (event.kind as string) === 'session_context_rollover';
+    if (isRollover && !isCompletedRolloverEvent(event)) continue;
+    let matches = event.attemptId === attemptId;
+    if (!matches && isRollover && attempts && attempts.length > 0) {
+      if (event.attemptId) {
+        visibleAttemptIds ??= new Set(attempts.map((a) => a.attemptId));
+      }
+      if (!event.attemptId || !visibleAttemptIds?.has(event.attemptId)) {
+        matches = resolveTaskLevelRolloverAnchorAttemptId(event, attempts) === attemptId;
+      }
+    }
+    if (matches) {
       if (extra === null) extra = [event];
       else extra.push(event);
     }
@@ -283,9 +323,13 @@ export function buildSegments(events: EventRecord[], inputs: readonly InTurnInpu
         segs.push({ kind: 'compact', key: `c${ev.seq}`, status: str(p.status), summary: str(p.summary), usedBefore: num(p.usedBefore), usedAfter: num(p.usedAfter) });
         break;
       case 'session.rollover':
-      case 'session_context_rollover':
-        segs.push({ kind: 'rollover', key: `r${ev.seq}`, generation: num(p.generation) ?? num(p.newGeneration), usedBefore: num(p.usedBefore) ?? num(p.tokensBefore), usedAfter: num(p.usedAfter) ?? num(p.tokensAfter) });
+      case 'session_context_rollover': {
+        const status = str(p.status);
+        if (!status || status === 'done') {
+          segs.push({ kind: 'rollover', key: `r${ev.seq}`, generation: num(p.generation) ?? num(p.newGeneration), usedBefore: num(p.usedBefore) ?? num(p.tokensBefore), usedAfter: num(p.usedAfter) ?? num(p.tokensAfter) });
+        }
         break;
+      }
       case 'board.message_posted':
         segs.push({ kind: 'board', key: `b${ev.seq}`, author: str(p.authorName) || ev.actorId, mention: str(p.targetMention), body: str(p.body), seq: num(p.seq) ?? ev.seq });
         break;

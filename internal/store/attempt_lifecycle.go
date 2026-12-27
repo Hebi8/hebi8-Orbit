@@ -47,60 +47,15 @@ func (s *Store) FailUndispatchedAttempt(ctx context.Context, attemptID, errorCod
 		if att.State != protocol.AttemptLeased || att.RunnerInstanceID != "" {
 			return nil
 		}
-		settledValue := 0
-		if att.TriggerKind.IsInternalRollover() {
-			settledValue = 1
-		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE attempts
-			SET state = 'failed', error_code = ?, error_detail = ?, finished_at = ?, wave2_settled = ?
+			SET state = 'failed', error_code = ?, error_detail = ?, finished_at = ?, wave2_settled = 0
 			WHERE attempt_id = ? AND state = 'leased'
-		`, errorCode, errorDetail, now, settledValue, att.AttemptID); err != nil {
+		`, errorCode, errorDetail, now, att.AttemptID); err != nil {
 			return err
 		}
 		if err := deleteBusWakeReceiptsForAttemptTx(ctx, tx, att.AttemptID); err != nil {
 			return err
-		}
-		if att.TriggerKind.IsInternalRollover() {
-			if att.TriggerKind == protocol.TriggerRolloverSeal {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE tasks SET active_attempt_id = NULL
-					WHERE task_id = ? AND active_attempt_id = ?
-				`, att.TaskID, att.AttemptID); err != nil {
-					return err
-				}
-			} else {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
-					WHERE task_id = ? AND active_attempt_id = ?
-				`, att.TaskID, att.AttemptID); err != nil {
-					return err
-				}
-			}
-			if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptFailed, errorCode, errorDetail, now); err != nil {
-				return err
-			}
-			ev1, err := insertEventTx(ctx, tx, eventInsert{
-				StreamID:   "task:" + att.TaskID,
-				ProjectID:  att.ProjectID,
-				TaskID:     att.TaskID,
-				AttemptID:  att.AttemptID,
-				ActorKind:  protocol.ActorSystem,
-				ActorID:    "hub",
-				Kind:       protocol.EventAttemptFinished,
-				Visibility: protocol.VisibilityAudit,
-				Payload: map[string]any{
-					"state":       protocol.AttemptFailed,
-					"errorCode":   errorCode,
-					"errorDetail": errorDetail,
-				},
-				CreatedAt: now,
-			})
-			if err != nil {
-				return err
-			}
-			events = append(events, ev1)
-			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
@@ -311,9 +266,6 @@ func (s *Store) CancelTaskActiveAttemptWithGuard(ctx context.Context, taskID, ac
 			`, att.AttemptID); err != nil {
 				return err
 			}
-			if err := recordRolloverCancelIntentTx(ctx, tx, taskID, att, "human", "", now); err != nil {
-				return err
-			}
 			res.Attempt.CancelRequested = true
 			res.Attempt.CancelReasonKind = "human"
 			res.Attempt.SteerInputID = ""
@@ -367,7 +319,7 @@ func cancelAttemptTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID
 
 func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRecord, actorID, reason string, now int64, events *[]protocol.EventRecord) ([]string, []string, error) {
 	settledValue := 0
-	if att.TriggerKind.IsInternalRollover() || att.CancelReasonKind == "steer" {
+	if att.CancelReasonKind == "steer" {
 		settledValue = 1
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -386,49 +338,6 @@ func cancelAttemptWithAffectedTx(ctx context.Context, tx *sql.Tx, att AttemptRec
 		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
 			return nil, nil, err
 		}
-	}
-	if att.TriggerKind.IsInternalRollover() {
-		if att.TriggerKind == protocol.TriggerRolloverSeal {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET active_attempt_id = NULL
-				WHERE task_id = ? AND active_attempt_id = ?
-			`, att.TaskID, att.AttemptID); err != nil {
-				return nil, nil, err
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
-				WHERE task_id = ? AND active_attempt_id = ?
-			`, att.TaskID, att.AttemptID); err != nil {
-				return nil, nil, err
-			}
-		}
-		if err := recordRolloverAttemptTerminalTx(ctx, tx, att, protocol.AttemptCancelled, "CANCELLED", reason, now); err != nil {
-			return nil, nil, err
-		}
-		if err := expirePendingApprovalsForAttemptTx(ctx, tx, att.AttemptID, now, nil); err != nil {
-			return nil, nil, err
-		}
-		ev1, err := insertEventTx(ctx, tx, eventInsert{
-			StreamID:   "task:" + att.TaskID,
-			ProjectID:  att.ProjectID,
-			TaskID:     att.TaskID,
-			AttemptID:  att.AttemptID,
-			ActorKind:  protocol.ActorSystem,
-			ActorID:    actorID,
-			Kind:       protocol.EventAttemptFinished,
-			Visibility: protocol.VisibilityAudit,
-			Payload: map[string]any{
-				"state":  protocol.AttemptCancelled,
-				"reason": reason,
-			},
-			CreatedAt: now,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		*events = append(*events, ev1)
-		return []string{att.TaskID}, nil, nil
 	}
 
 	isSteer := att.CancelReasonKind == "steer"
@@ -636,20 +545,17 @@ func expireAttemptWithDispositionInTx(
 	}
 	if execDisp == protocol.ExecutionPossiblyExecuted && att.WBSessionID != "" {
 		// Quarantine the warm session until the same Runner proves ownership.
-		// An uncertain approval or a hidden rollover must always start cold.
+		// An uncertain approval must always start cold.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_sessions SET locked = 1, runtime_state = 'dead',
 			    provider_session_id = CASE WHEN ? THEN NULL ELSE provider_session_id END
 			WHERE wb_session_id = ?
-		`, hasUncertain || att.TriggerKind.IsInternalRollover(), att.WBSessionID); err != nil {
+		`, hasUncertain, att.WBSessionID); err != nil {
 			return err
 		}
 	}
 
 	settledValue := 0
-	if att.TriggerKind.IsInternalRollover() {
-		settledValue = 1
-	}
 	if newAttState == protocol.AttemptExpired && errCode == provisionalExpiredErrorCode {
 		var taskArchived bool
 		_ = tx.QueryRowContext(ctx, `SELECT archived_at IS NOT NULL FROM tasks WHERE task_id = ?`, att.TaskID).Scan(&taskArchived)
@@ -705,48 +611,6 @@ func expireAttemptWithDispositionInTx(
 		`, att.AttemptNo, att.DispatchedDecisionSeq, att.WBSessionID); err != nil {
 			return err
 		}
-	}
-
-	if att.TriggerKind.IsInternalRollover() {
-		if att.TriggerKind == protocol.TriggerRolloverSeal {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET active_attempt_id = NULL
-				WHERE task_id = ? AND active_attempt_id = ?
-			`, att.TaskID, att.AttemptID); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE tasks SET state = 'in_review', active_attempt_id = NULL, waiting_reason = NULL, version = version + 1
-				WHERE task_id = ? AND active_attempt_id = ?
-			`, att.TaskID, att.AttemptID); err != nil {
-				return err
-			}
-		}
-		if err := recordRolloverAttemptTerminalTx(ctx, tx, *att, newAttState, errCode, reason, nowMs); err != nil {
-			return err
-		}
-		ev, err := insertEventTx(ctx, tx, eventInsert{
-			StreamID:   "task:" + att.TaskID,
-			ProjectID:  att.ProjectID,
-			TaskID:     att.TaskID,
-			AttemptID:  att.AttemptID,
-			ActorKind:  protocol.ActorSystem,
-			ActorID:    actorID,
-			Kind:       protocol.EventAttemptFinished,
-			Visibility: protocol.VisibilityAudit,
-			Payload: map[string]any{
-				"state":     newAttState,
-				"errorCode": errCode,
-				"reason":    reason,
-			},
-			CreatedAt: nowMs,
-		})
-		if err != nil {
-			return err
-		}
-		*events = append(*events, ev)
-		return nil
 	}
 
 	var revertedDeliveryIDs []string

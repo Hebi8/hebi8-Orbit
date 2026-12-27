@@ -47,14 +47,20 @@ test('completed adjacent reads cluster; a thought or running read breaks cluster
   assert.deepEqual(groupReadSteps(segs[0].items).map((row) => row.kind), ['read_group', 'thought', 'tool']);
 });
 
-test('compact and rollover events become quiet chronological segments', () => {
+test('compact and completed historical rollover events become quiet chronological segments', () => {
   const segs = buildSegments([
     ev(1, 'acp.message_batch', { text: 'Before' }),
     ev(2, 'acp.compact_done', { status: 'completed', summary: 'Reduced', usedBefore: 120000, usedAfter: 28000 }),
-    ev(3, 'session_context_rollover', { generation: 2, usedBefore: 90000, usedAfter: 12000 }),
+    ev(3, 'session.rollover', { status: 'sealing', generation: 2 }),
+    ev(4, 'session.rollover', { status: 'sealed', generation: 2 }),
+    ev(5, 'session.rollover', { status: 'switching', generation: 2 }),
+    ev(6, 'session.rollover', { status: 'done', generation: 2, usedBefore: 90000, usedAfter: 12000 }),
+    ev(7, 'session_context_rollover', { generation: 3, usedBefore: 95000, usedAfter: 14000 }),
   ]);
-  assert.deepEqual(segs.map((s) => s.kind), ['msg', 'compact', 'rollover']);
+  assert.deepEqual(segs.map((s) => s.kind), ['msg', 'compact', 'rollover', 'rollover']);
   if (segs[1].kind === 'compact') assert.deepEqual([segs[1].status, segs[1].usedBefore, segs[1].usedAfter], ['completed', 120000, 28000]);
+  if (segs[2].kind === 'rollover') assert.equal(segs[2].generation, 2);
+  if (segs[3].kind === 'rollover') assert.equal(segs[3].generation, 3);
 });
 
 test('partial agy starter keeps a stable live work key and whitespace prose does not split it', () => {
@@ -96,6 +102,34 @@ test('mergeTurnSegmentEvents uses O(1) fast-path when empty and Set dedupes time
     [5, 'acp.compact_done'],
     [6, 'session.rollover'],
   ]);
+
+  // Task-level historical session.rollover (empty attemptId or hidden internal attemptId) anchors once
+  // to the preceding visible attempt by createdAt and ignores non-done intermediate statuses.
+  const visibleAttempts = [
+    { attemptId: 'att-1', startedAt: 1000 },
+    { attemptId: 'att-2', startedAt: 5000 },
+  ];
+  const taskLevelTl: EventRecord[] = [
+    { ...ev(7, 'session.rollover', { status: 'sealing', generation: 2 }), visibility: 'timeline', attemptId: '', createdAt: 2500 },
+    { ...ev(8, 'session.rollover', { status: 'done', generation: 2 }), visibility: 'timeline', attemptId: '', createdAt: 3000 },
+    { ...ev(9, 'session.rollover', { status: 'done', generation: 3 }), visibility: 'timeline', attemptId: 'att-hidden-renew', createdAt: 6000 },
+  ];
+  assert.deepEqual(
+    mergeTurnSegmentEvents(raw, taskLevelTl, 'att-1', visibleAttempts).map((e) => [e.seq, e.kind]),
+    [
+      [1, 'acp.message_batch'],
+      [2, 'acp.message_batch'],
+      [8, 'session.rollover'],
+    ],
+  );
+  assert.deepEqual(
+    mergeTurnSegmentEvents(raw, taskLevelTl, 'att-2', visibleAttempts).map((e) => [e.seq, e.kind]),
+    [
+      [1, 'acp.message_batch'],
+      [2, 'acp.message_batch'],
+      [9, 'session.rollover'],
+    ],
+  );
 });
 
 test('in-turn corrections keep their position between streamed assistant chunks', () => {

@@ -359,16 +359,6 @@ export function useDesktopLocalUpdate(enabled = true, forcePoll = false) {
   });
 }
 
-export function useRolloverSettings(enabled = true) {
-  return useQuery({
-    queryKey: ['rollover-settings'],
-    queryFn: api.getRolloverSettings,
-    enabled,
-    staleTime: 15_000,
-    retry: false,
-  });
-}
-
 export function useAllTasks(opts?: {
   limit?: number;
   excludeProject?: string;

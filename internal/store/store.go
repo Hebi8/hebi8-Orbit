@@ -34,7 +34,6 @@ var (
 	ErrCheckpointLocked       = errors.New("delivery review checkpoint is locked after a subsequent message")
 	ErrNoCodeChanges          = errors.New("no code changes or worktree available for review checkpoint")
 	ErrRepoIdentityConflict   = errors.New("repo identity conflict")
-	ErrRolloverPendingSwitch  = errors.New("task has staged rollover pending switch awaiting renew")
 )
 
 // Store manages the single-writer SQLite WAL pool and a separate read-only query pool.

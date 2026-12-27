@@ -280,23 +280,9 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 
 	desiredEnvHash := hashProjectEnv(d.ProjectEnv)
 	requestedMCPNames := protocol.NormalizeMCPNamesCSV(d.DesiredConfig["mcps"])
-	var (
-		externalMCPs   []acp.McpServer
-		desiredMCPHash string
-	)
-	if d.TriggerKind == protocol.TriggerRolloverSeal {
-		// Warm :seal must never tear down a live warm session or fail on MCP catalog diffs.
-		// If :seal cold-resumes, attach local MCPs on a best-effort basis.
-		if resolved, hash, rErr := r.resolveRequestedMCPs(requestedMCPNames); rErr == nil {
-			externalMCPs = resolved
-			desiredMCPHash = hash
-		}
-	} else {
-		var mcpErr error
-		externalMCPs, desiredMCPHash, mcpErr = r.resolveRequestedMCPs(requestedMCPNames)
-		if mcpErr != nil {
-			return "", "", false, "", "", mcpErr
-		}
+	externalMCPs, desiredMCPHash, mcpErr := r.resolveRequestedMCPs(requestedMCPNames)
+	if mcpErr != nil {
+		return "", "", false, "", "", mcpErr
 	}
 	wantsAgyYolo := protocol.IsAgyYoloMode(adapter, d.DesiredConfig["mode"])
 	if wantsAgyYolo && !d.ExplicitFullPermission {
@@ -359,8 +345,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 			needsRetiredSweep = true
 		}
 	}
-	mcpChanged := !d.TriggerKind.IsInternalRollover() &&
-		slot.driver != nil &&
+	mcpChanged := slot.driver != nil &&
 		slot.providerSessionID != "" &&
 		slot.attachedMCPHash != desiredMCPHash
 	if envChanged || adapterChanged || needReplaceScoped || modeChanged || (d.ForceNewProviderSession && (slot.driver != nil || slot.providerSessionID != "")) {
@@ -506,7 +491,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	}
 
 	promptText := d.Prompt
-	if d.Adapter == protocol.AdapterAgy && !d.TriggerKind.IsInternalRollover() {
+	if d.Adapter == protocol.AdapterAgy {
 		promptText = withBareCompactFocus(promptText)
 	}
 	prependContract := false
@@ -522,7 +507,7 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	// prepareFreshSessionMCP mints a brand-new delegateToken and resolves the deterministic
 	// per-wbSessionID MCP server name for a single ACP session open/resume/load attempt,
 	// after revoking any prior token, then appends resolved external MCP servers.
-	externalMCPRequired := len(externalMCPs) > 0 && d.TriggerKind != protocol.TriggerRolloverSeal
+	externalMCPRequired := len(externalMCPs) > 0
 	prepareFreshSessionMCP := func() context.Context {
 		r.revokeSessionDelegateTokenLocked(slot)
 		delegateToken = r.ensureSessionDelegateTokenLocked(slot, d)
@@ -676,12 +661,6 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 	sessionModes := slot.sessionModes
 	openedSession := false
 	var resetReason protocol.SessionResetReason
-	// P1 #6: Warm rollover :seal MUST run against the existing live/resumable providerSessionId;
-	// NEVER silently open a brand-new empty ACP session for a warm seal!
-	if d.TriggerKind == protocol.TriggerRolloverSeal && (!canReuse || expectedSID == "") {
-		cleanupNewScoped()
-		return "", "", needsRetiredSweep, "", "", errors.New("WARM_SEAL_SESSION_UNAVAILABLE: warm rollover seal requires an existing resumable provider session")
-	}
 	switch {
 	case !canReuse:
 		openedSession = true
@@ -734,13 +713,6 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 					if shouldRebuildForStale(err) {
 						if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
 							cleanupNewScoped()
-							if d.TriggerKind == protocol.TriggerRolloverSeal {
-								if len(externalMCPs) > 0 {
-									return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed)",
-										sanitizeExternalMCPSessionError("resume session", adapter, r.cfg.MachineID, requestedMCPNames, err))
-								}
-								return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed: %v)", err, rebuildErr)
-							}
 							return "", "", needsRetiredSweep, "", "", formatSessionRebuildError("resume session", err, rebuildErr)
 						}
 						rebuiltForStale = true
@@ -764,13 +736,6 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 					if shouldRebuildForStale(err) {
 						if rebuildErr := rebuildStaleDriver(); rebuildErr != nil {
 							cleanupNewScoped()
-							if d.TriggerKind == protocol.TriggerRolloverSeal {
-								if len(externalMCPs) > 0 {
-									return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed)",
-										sanitizeExternalMCPSessionError("load session", adapter, r.cfg.MachineID, requestedMCPNames, err))
-								}
-								return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: %w (stale driver rebuild failed: %v)", err, rebuildErr)
-							}
 							return "", "", needsRetiredSweep, "", "", formatSessionRebuildError("load session", err, rebuildErr)
 						}
 						rebuiltForStale = true
@@ -781,11 +746,6 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 				continue
 			}
 
-			if d.TriggerKind == protocol.TriggerRolloverSeal {
-				r.revokeSessionDelegateTokenLocked(slot)
-				cleanupNewScoped()
-				return "", "", needsRetiredSweep, "", "", fmt.Errorf("WARM_SEAL_RESUME_FAILED: failed to resume or load provider session %s for warm rollover seal", expectedSID)
-			}
 			if retriedStaleDriver && isStaleExecutableSessionError(lastResumeErr, driverBinPath(drv, usedSig)) {
 				r.revokeSessionDelegateTokenLocked(slot)
 				cleanupNewScoped()
@@ -938,8 +898,8 @@ func (r *Runner) ensureSessionReadyLocked(ctx context.Context, att *attemptConte
 }
 
 // applyTemporaryThoughtLevel best-effort lowers the thought/effort config option for a single
-// internal attempt (e.g. rollover :seal / :renew) without mutating DesiredConfig or failing
-// adapters that do not advertise a thought-level option.
+// attempt (e.g. Voice Mode downward-only medium effort clamp) without mutating DesiredConfig or
+// failing adapters that do not advertise a thought-level option.
 func (r *Runner) applyTemporaryThoughtLevel(
 	ctx context.Context,
 	drv AcpAdapterDriver,

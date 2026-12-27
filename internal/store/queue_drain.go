@@ -262,7 +262,6 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			return err
 		}
 
-		roUnsettled := false
 		waitingOnPipeline := false
 		if !activeAtt.Valid || activeAtt.String == "" {
 			if protocol.TaskState(taskStateStr) == protocol.TaskStateQueued {
@@ -272,21 +271,10 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 					return wErr
 				}
 			}
-			if !waitingOnPipeline {
-				if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
-					return roErr
-				} else if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
-					roUnsettled = true
-				} else if !p.ForceNewSession && roSt.PendingSwitch != nil && projectID != protocol.PAProjectID && protocol.SessionAdapter(adapter).IsValid() {
-					// P0 #2: Seal committed pendingSwitch right after Hub's pre-check; abort cleanly
-					// (SQLite rolls back open->queued annotation update) so Hub enters lazy :renew!
-					return fmt.Errorf("%w: task %s has staged rollover run %s", ErrRolloverPendingSwitch, p.TaskID, roSt.PendingSwitch.RunID)
-				}
-			}
 		}
 
-		if (activeAtt.Valid && activeAtt.String != "") || roUnsettled || waitingOnPipeline {
-			// Task currently running / swarm_monitoring / unsettled rollover / waiting on pipeline -> queue into task_pending_inputs
+		if (activeAtt.Valid && activeAtt.String != "") || waitingOnPipeline {
+			// Task currently running / swarm_monitoring / waiting on pipeline -> queue into task_pending_inputs
 			var nextPos int
 			if err := reserveQueuePositionTx(ctx, tx, p.TaskID, false, &nextPos); err != nil {
 				return err
@@ -307,14 +295,6 @@ func (s *Store) DispatchAnnotations(ctx context.Context, p DispatchAnnotationsPa
 			`, inputID, p.TaskID, projectID, string(source), bodySummary, string(payloadBytes), annRouteVal, nextPos, now, now)
 			if err != nil {
 				return err
-			}
-			if roUnsettled && !waitingOnPipeline {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE tasks SET pending_queue_drain = 1
-					WHERE task_id = ? AND active_attempt_id IS NULL
-				`, p.TaskID); err != nil {
-					return err
-				}
 			}
 			ev, err := insertEventTx(ctx, tx, eventInsert{
 				StreamID:   "task:" + p.TaskID,
@@ -720,14 +700,6 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 			}
 		}
 
-		// P0 #2 Rollover Settlement Barrier: wait until active rollover / PendingSettlement settles
-		// before consuming queued inputs (leaving pending_queue_drain intact).
-		if roSt, roErr := loadTaskRolloverStateTx(ctx, tx, p.TaskID); roErr != nil {
-			return roErr
-		} else if roSt.ActiveRunID != "" || roSt.PendingSettlement != nil {
-			return nil
-		}
-
 		// B11: NEVER auto-consume pending queue when previous attempt requires human site verification!
 		if _, err := checkNeedsVerificationTx(ctx, tx, p.TaskID, false, ""); err != nil {
 			if errors.Is(err, ErrVerificationRequired) {
@@ -955,11 +927,6 @@ func (s *Store) ConsumeNextPendingInput(ctx context.Context, p ConsumeNextPendin
 		}
 		if rt != nil && rt.PreserveWorktree {
 			triggerPayload["preserveWorktree"] = true
-		}
-		if rt != nil && strings.TrimSpace(rt.RolloverFallbackHeader) != "" {
-			triggerPayload["rolloverFallbackHeader"] = strings.TrimSpace(rt.RolloverFallbackHeader)
-			triggerPayload["forceNewProviderSession"] = true
-			forceNewSession = true
 		}
 
 		att, evAtt, err := createAttemptInTx(ctx, tx, createAttemptTxParams{
