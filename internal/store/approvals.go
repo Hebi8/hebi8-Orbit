@@ -1316,7 +1316,6 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 			WHERE h.active = 1
 			  AND h.human_notify_kind = 'action_required'
 			  AND h.human_notify_seq > h.human_ack_seq
-			  AND t.project_id != ?
 			  AND NOT EXISTS (
 			      SELECT 1 FROM approvals ap
 			      JOIN attempts a ON a.attempt_id = ap.attempt_id
@@ -1325,7 +1324,7 @@ func (s *Store) ScanExpiredApprovals(ctx context.Context, now int64) ([]ExpiredA
 			        AND a.state IN (%s)
 			        AND ap.state = 'pending'
 			  )
-		`, protocol.SQLInClause(protocol.ActiveAttemptStates)), protocol.PAProjectID)
+		`, protocol.SQLInClause(protocol.ActiveAttemptStates)))
 		if sErr != nil {
 			return sErr
 		}

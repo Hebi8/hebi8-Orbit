@@ -40,14 +40,14 @@ Hub 在 `CreateTask`、`SubmitFollowupAtomic`、`EnqueuePendingInput`、`Dispatc
 
 ### 3.1 初始分层规则
 
-- `hebi8`：`project_id == "_pa"` (retains explicit manual Git-Tree Fold via `POST /api/hebi8/fold`).
+- `hebi8`：`project_id == "_pa"` (retains explicit manual Git-Tree Fold via `POST /api/hebi8/fold` plus over-cache-TTL idle auto-fold once completely idle `>= 60m` with active-session usage `>= 200k` tokens).
 - `worker`：所有子会话（`parent_task_id != ""`）、委派任务（`delegated_by_attempt_id != ""`）、Bus 唤醒派生（`bus_spawn`）、定时/事件触发（`schedule_trigger`）、Review Gate（`review_gate`）、PA 非 `_pa` 派发（`pa_dispatch`）或任意非人类创建的任务。
 - `interactive`：顶层人类直接创建的任务，或由人类接管晋升后的原 `worker` 任务。
 
 ### 3.2 Native Adapter Compaction & Retired Linear Rollover
 
 - **Global Linear Session Rollover retired**: Ordinary `interactive` and `worker` sessions rely on upstream ACP adapter native compaction (`agy`, `claude-agent-acp`, `codex-acp`) paired with `hebi8-spine` (`h8s hook`) `SessionStart` / post-compaction re-injection. Orbit does not run background `:seal`/`:renew` linear rollovers or intercept `/rollover`.
-- **Manual controls retained**: Explicit Git Checkpoints, explicit new-session reset, native `/compact`, and `Hebi8` (`_pa`) manual Git-Tree Fold (`POST /api/hebi8/fold`) remain available.
+- **Manual controls & Hebi8 post-cache idle auto-fold**: Explicit Git Checkpoints, explicit new-session reset, native `/compact` (including an inline one-click `/compact` trigger inside `.voice-call-bar` when entering real-time Voice Mode at `>= 250k` tokens), and `Hebi8` (`_pa`) manual Git-Tree Fold (`POST /api/hebi8/fold`) remain available. In addition, `StartMaintenance` (`MaybeAutoFoldIdleHebi8`) deterministically folds `Hebi8` when completely idle for `>= 60m` (past the 1-hour prompt KV cache window) with active-session `acp.usage.used >= 200,000` tokens, zero active/non-terminal/`needs_verification` attempts, zero queued inputs, and zero pending approvals.
 
 ### 3.3 人类接管原子晋升（`worker → interactive`）
 

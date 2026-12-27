@@ -328,7 +328,7 @@ func (s *Store) CreateNextAttempt(ctx context.Context, p CreateNextAttemptParams
 
 		att = createdAtt
 		events = append(events, evAtt)
-		if p.ActorKind == protocol.ActorHuman && projectID != protocol.PAProjectID && !p.TriggerKind.IsInternalRollover() {
+		if p.ActorKind == protocol.ActorHuman && !p.TriggerKind.IsInternalRollover() {
 			if err := upsertHumanParticipatedTaskTx(ctx, tx, p.TaskID, now); err != nil {
 				return err
 			}

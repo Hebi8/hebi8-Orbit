@@ -30,6 +30,10 @@ const (
 	hebi8FoldTriggerCount = 8
 	hebi8FoldBatchSize    = 5
 	hebi8TitleMaxRunes    = 60
+
+	// Hebi8IdleAutoFoldAfter waits until prompt KV caches expire (>= 60m idle) before auto-folding heavy Hebi8 sessions.
+	Hebi8IdleAutoFoldAfter     = 60 * time.Minute
+	Hebi8IdleAutoFoldMinTokens = 200_000
 )
 
 var (
@@ -932,6 +936,39 @@ func (s *Server) handleHebi8Fold(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) performHebi8Fold(ctx context.Context, req protocol.Hebi8FoldRequest) (protocol.Hebi8FoldResponse, int, string, error) {
+	return s.performHebi8FoldWithTrigger(ctx, req, "")
+}
+
+// MaybeAutoFoldIdleHebi8 deterministically folds the Hebi8 main task when it has been completely idle
+// for >= Hebi8IdleAutoFoldAfter (past the 1h prompt KV cache window) with active-session usage >= 200k tokens.
+func (s *Server) MaybeAutoFoldIdleHebi8(ctx context.Context, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	eligible, err := s.store.ShouldAutoFoldIdleHebi8(
+		ctx,
+		now.UnixMilli(),
+		Hebi8IdleAutoFoldAfter.Milliseconds(),
+		Hebi8IdleAutoFoldMinTokens,
+	)
+	if err != nil || !eligible {
+		return false, err
+	}
+	if !s.enterWrite() {
+		return false, nil
+	}
+	defer s.writeGate.RUnlock()
+	_, statusCode, _, foldErr := s.performHebi8FoldWithTrigger(ctx, protocol.Hebi8FoldRequest{}, "idle_auto")
+	if foldErr != nil {
+		if statusCode == http.StatusConflict || statusCode == http.StatusBadRequest {
+			return false, nil
+		}
+		return false, foldErr
+	}
+	return true, nil
+}
+
+func (s *Server) performHebi8FoldWithTrigger(ctx context.Context, req protocol.Hebi8FoldRequest, trigger string) (protocol.Hebi8FoldResponse, int, string, error) {
 	var resp protocol.Hebi8FoldResponse
 
 	s.hebi8Mu.Lock()
@@ -1082,6 +1119,9 @@ func (s *Server) performHebi8Fold(ctx context.Context, req protocol.Hebi8FoldReq
 		"startAttemptNo": firstTurn.AttemptNo,
 		"endAttemptNo":   lastTurn.AttemptNo,
 		"createdAt":      segNode.CreatedAt,
+	}
+	if strings.TrimSpace(trigger) != "" {
+		evPayload["trigger"] = strings.TrimSpace(trigger)
 	}
 	var primaryFold *protocol.Hebi8LineNode
 	if len(createdFolds) > 0 {

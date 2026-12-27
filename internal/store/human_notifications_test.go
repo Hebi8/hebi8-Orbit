@@ -954,3 +954,113 @@ func TestExpiredOrCancelledApprovalRevokesStaleActionRequiredAndPreservesPriorUn
 		t.Fatalf("pre-subscription Say must NEVER become unread after later approval cancel, got %+v", tEAfter)
 	}
 }
+
+func TestHebi8HumanReplyNotifiesWhileExcludingSilentPatrolAndInbox(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openHumanNotifyStore(t)
+	now := time.Now().UnixMilli()
+
+	paTask, _, err := st.EnsureHebi8MainTask(ctx, protocol.AdapterAgy)
+	if err != nil {
+		t.Fatalf("EnsureHebi8MainTask: %v", err)
+	}
+	if !paTask.HumanSubscribed || paTask.HumanUnread {
+		t.Fatalf("expected clean initial _pa subscription state, got %+v", paTask)
+	}
+
+	// 1. Human followup turn on Hebi8 + bus_say(to="user") emits EventTaskHumanNotifyUpdated(reply).
+	subRes, err := st.SubmitFollowupAtomic(ctx, store.SubmitFollowupParams{
+		TaskID:    paTask.TaskID,
+		Body:      "帮我看看部署进度",
+		Mode:      protocol.FollowupModeQueue,
+		MachineID: "hub-node",
+		Adapter:   protocol.AdapterAgy,
+		ActorKind: protocol.ActorHuman,
+		ActorID:   "human",
+	})
+	if err != nil || subRes.Attempt == nil {
+		t.Fatalf("SubmitFollowupAtomic _pa: res=%+v err=%v", subRes, err)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, subRes.Attempt.AttemptID, "ri_pa_1")
+	_, notifyEv, err := st.RecordBusSayToUserWithReplyAndNotify(
+		ctx, paTask.TaskID, subRes.Attempt.AttemptID, "agent:hub-node",
+		"部署已完成，所有健康检查全绿。", "", "idem-pa-say-1", true,
+	)
+	if err != nil {
+		t.Fatalf("RecordBusSayToUserWithReplyAndNotify _pa: %v", err)
+	}
+	if notifyEv == nil || notifyEv.Kind != protocol.EventTaskHumanNotifyUpdated || notifyEv.Payload["humanUnread"] != true {
+		t.Fatalf("expected EventTaskHumanNotifyUpdated(unread=true) for _pa Say reply, got %+v", notifyEv)
+	}
+	if _, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_pa_1", protocol.AttemptOutboxBatchFrame{
+		AttemptID: subRes.Attempt.AttemptID, LeaseToken: subRes.Attempt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "pa_fin_1", FrameType: protocol.OutboxFrameState, TS: now + 10, Payload: map[string]any{"state": string(protocol.AttemptSucceeded)}},
+		},
+	}); err != nil {
+		t.Fatalf("finish _pa human turn: %v", err)
+	}
+	paAfterSay, err := st.GetTask(ctx, paTask.TaskID)
+	if err != nil || !paAfterSay.HumanUnread || paAfterSay.HumanNotifyKind != "reply" {
+		t.Fatalf("expected _pa HumanUnread=true kind=reply, got %+v err=%v", paAfterSay, err)
+	}
+
+	// _pa MUST NEVER appear inside its own ListHebi8Inbox or UpdatedTopLevelTaskCount!
+	ib, err := st.ListHebi8Inbox(ctx, true)
+	if err != nil {
+		t.Fatalf("ListHebi8Inbox: %v", err)
+	}
+	for _, it := range ib.Items {
+		if it.TaskID == paTask.TaskID || it.ProjectID == protocol.PAProjectID {
+			t.Fatalf("_pa task leaked into ListHebi8Inbox: %+v", it)
+		}
+	}
+	if _, updatedCount, err := st.GetHebi8ActivitySummary(ctx, paTask.TaskID); err != nil || updatedCount != 0 {
+		t.Fatalf("expected GetHebi8ActivitySummary updatedCount=0 (excluding _pa), got count=%d err=%v", updatedCount, err)
+	}
+
+	// Acknowledge unread notification on _pa, then run a silent hebi8_patrol check -> MUST NOT notify!
+	if _, _, err := st.AckTaskHumanNotify(ctx, paTask.TaskID, 0, "human"); err != nil {
+		t.Fatalf("AckTaskHumanNotify _pa: %v", err)
+	}
+	_, patrolAtt, _, err := st.CreateNextAttempt(ctx, store.CreateNextAttemptParams{
+		TaskID:      paTask.TaskID,
+		MachineID:   "hub-node",
+		Adapter:     protocol.AdapterAgy,
+		TriggerKind: protocol.TriggerFollowup,
+		Prompt:      "[Bus Wakeup · timer]\npatrol",
+		TriggerPayload: map[string]any{
+			"busWakeReason":   "timer",
+			"busWakeTicketId": "wt_pa_patrol_1",
+		},
+		ActorKind: protocol.ActorSystem,
+		ActorID:   "bus:timer",
+	})
+	if err != nil {
+		t.Fatalf("CreateNextAttempt patrol: %v", err)
+	}
+	if patrolAtt.TurnPresenceMode != protocol.TurnPresenceHebi8Patrol {
+		t.Fatalf("expected turn_presence_mode=hebi8_patrol, got %q", patrolAtt.TurnPresenceMode)
+	}
+	_ = st.BindAttemptRunnerInstance(ctx, patrolAtt.AttemptID, "ri_pa_patrol")
+	ingPatrol, err := st.IngestOutboxBatch(ctx, "hub-node", "ri_pa_patrol", protocol.AttemptOutboxBatchFrame{
+		AttemptID: patrolAtt.AttemptID, LeaseToken: patrolAtt.LeaseToken,
+		Items: []protocol.OutboxItem{
+			{OutboxSeq: 1, EventID: "pa_patrol_msg", FrameType: protocol.OutboxFrameEvents, TS: now + 20, Payload: map[string]any{"kind": string(protocol.EventACPMessageBatch), "visibility": string(protocol.VisibilityRawACP), "payload": map[string]any{"text": "Done."}}},
+			{OutboxSeq: 2, EventID: "pa_patrol_fin", FrameType: protocol.OutboxFrameState, TS: now + 21, Payload: map[string]any{"state": string(protocol.AttemptSucceeded)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("finish silent patrol: %v", err)
+	}
+	for _, ev := range ingPatrol.Events {
+		if ev.Kind == protocol.EventTaskHumanNotifyUpdated {
+			t.Fatalf("silent hebi8_patrol turn must NOT emit EventTaskHumanNotifyUpdated, got %+v", ev)
+		}
+	}
+	paAfterPatrol, _ := st.GetTask(ctx, paTask.TaskID)
+	if paAfterPatrol.HumanUnread {
+		t.Fatalf("silent hebi8_patrol turn must NOT mark _pa HumanUnread, got %+v", paAfterPatrol)
+	}
+}

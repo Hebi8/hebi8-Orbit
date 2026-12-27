@@ -30,6 +30,7 @@ export interface HumanNotificationDeps {
   hasDesktopBridge?: () => boolean;
   showDesktopNotification?: (req: DesktopNotificationRequest) => Promise<boolean> | boolean;
   getActiveTaskIds: () => readonly string[];
+  isViewingProject?: (projectId: string) => boolean;
   isDocumentHidden: () => boolean;
   hasDocumentFocus: () => boolean;
   navigateToTask: (taskId: string, projectId?: string) => void;
@@ -306,7 +307,9 @@ export function createHumanNotificationDispatcher(deps: HumanNotificationDeps) {
     recordSeq(snap.taskId, seq);
 
     const activeIds = deps.getActiveTaskIds();
-    const isViewingTask = activeIds.includes(snap.taskId);
+    const isViewingTask =
+      activeIds.includes(snap.taskId) ||
+      Boolean(snap.projectId && deps.isViewingProject?.(snap.projectId));
     const hidden = deps.isDocumentHidden();
     const focused = deps.hasDocumentFocus();
     const title = snap.title?.trim() || snap.taskId;
@@ -422,10 +425,18 @@ export const humanNotifications = createHumanNotificationDispatcher({
     if (route.name === 'session') {
       return route.childId ? [route.taskId, route.childId] : [route.taskId];
     }
-    if (route.name === 'pa' && route.childId) {
-      return [route.childId];
+    if (route.name === 'pa') {
+      const ids: string[] = [];
+      if (route.threadId) ids.push(route.threadId);
+      if (route.childId) ids.push(route.childId);
+      return ids;
     }
     return [];
+  },
+  isViewingProject: (projectId) => {
+    if (typeof window === 'undefined' || projectId !== PA_PROJECT_ID) return false;
+    const route = parseHash(window.location.hash);
+    return route.name === 'pa' && !route.childId && !route.threadId;
   },
   isDocumentHidden: () => (typeof document !== 'undefined' ? document.hidden : false),
   hasDocumentFocus: () =>

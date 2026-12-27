@@ -112,6 +112,7 @@ export interface ComposerViewProps {
   getInitialVoiceReplies?: () => VoiceReplyCandidate[];
   getVoiceBaselineSeq?: () => number;
   onVoiceInterrupted?: () => void;
+  onVoiceCompactContext?: () => void;
   onVoiceSubmit?: (
     text: string,
     callGen: number,
@@ -191,6 +192,7 @@ export function ComposerView({
   getInitialVoiceReplies,
   getVoiceBaselineSeq,
   onVoiceInterrupted,
+  onVoiceCompactContext,
   onVoiceSubmit,
 }: ComposerViewProps) {
   const resting = useResting();
@@ -519,7 +521,12 @@ export function ComposerView({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <VoiceCallBar scopeKey={effectiveVoiceCallScopeKey} />
+      <VoiceCallBar
+        scopeKey={effectiveVoiceCallScopeKey}
+        contextUsedTokens={contextUsage?.used}
+        compactBusy={Boolean(voiceCallBusy)}
+        onCompactContext={onVoiceCompactContext}
+      />
       {banners}
       {attachRow}
       {!hideMedia && (attachments.length > 0 || uploadingNames.length > 0) && onRemoveAttachment && (

@@ -855,6 +855,46 @@ function SessionComposer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [qc, task.taskId, task.parentTaskId, task.projectId]);
 
+  const [compactingVoice, setCompactingVoice] = useState(false);
+  const handleVoiceCompactContext = useCallback(async () => {
+    if (
+      resting ||
+      waitingForTimeline ||
+      editing ||
+      busy ||
+      pending ||
+      compactingVoice ||
+      needsVerifyGate
+    ) {
+      return;
+    }
+    setCompactingVoice(true);
+    try {
+      await api.followup(task.taskId, {
+        message: '/compact',
+        mode: 'queue',
+      });
+      toast('已触发 /compact 压缩上下文，完成后语音首响将恢复轻快');
+      refresh(task.taskId, task.parentTaskId, task.projectId);
+    } catch (e) {
+      toast(errMsg(e), 'err');
+    } finally {
+      setCompactingVoice(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    resting,
+    waitingForTimeline,
+    editing,
+    busy,
+    pending,
+    compactingVoice,
+    needsVerifyGate,
+    task.taskId,
+    task.parentTaskId,
+    task.projectId,
+  ]);
+
   let placeholder = placeholderProp ?? '发消息继续对话…';
   if (editing) placeholder = '编辑这条…';
   else if (busy && isPA) placeholder = '发消息给 Hebi8…';
@@ -1078,10 +1118,11 @@ function SessionComposer({
       voiceTask={task}
       voiceChangedPaths={changedPaths}
       voiceCallTaskId={task.taskId}
-      voiceCallBusy={busy}
+      voiceCallBusy={busy || compactingVoice}
       getInitialVoiceReplies={getInitialVoiceReplies}
       getVoiceBaselineSeq={getVoiceBaselineSeq}
       onVoiceInterrupted={!editing ? handleVoiceInterrupted : undefined}
+      onVoiceCompactContext={!editing ? handleVoiceCompactContext : undefined}
       onVoiceSubmit={!editing ? submitVoiceUtterance : undefined}
       refProminent={isPA}
       availableAdapters={availableAdapters}

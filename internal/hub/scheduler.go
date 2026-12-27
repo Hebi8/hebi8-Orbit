@@ -1815,6 +1815,9 @@ func (s *Server) StartMaintenance(ctx context.Context, wg *sync.WaitGroup) {
 					})
 				}
 			}
+			if _, err := s.MaybeAutoFoldIdleHebi8(ctx, time.Now()); err != nil {
+				log.Printf("hub maintenance: auto-fold idle hebi8: %v", err)
+			}
 			s.pollDueGitHubSourcesAsync(ctx)
 		}
 		// Run an immediate startup recovery pass

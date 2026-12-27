@@ -877,4 +877,97 @@ test('VoiceCallController review regressions: recording/ASR playback lock, captu
   expect(playedInputs.length).toBe(2);
   unregister6();
   voiceCallController.resetForTests();
+
+  // 7. Route-leave auto-hangup toast, external TTS failure fallback toast, and VoiceCallBar-only high-context /compact action.
+  store.setState({ toast: null });
+  let speakFallbackCalls = 0;
+  createVoiceCallHarness({
+    synthesizeSpeech: async () => {
+      throw new Error('TTS upstream 502');
+    },
+    speakBrowser: async () => {
+      speakFallbackCalls += 1;
+    },
+  });
+  const unreg7 = voiceCallController.registerTarget({
+    scopeKey: 'call:toast-7',
+    taskId: 'tsk_toast_7',
+    isBusy: () => true,
+    onSubmitUtterance: async () => {},
+  });
+  await voiceCallController.start('call:toast-7', [], 1);
+  voiceCallController.observeBusReplies('tsk_toast_7', [
+    { eventId: 'evt_tts_err_1', seq: 2, text: '第一句测试。第二句测试。', phase: 'final_answer' },
+  ]);
+  await new Promise((r) => setTimeout(r, 25));
+  expect(speakFallbackCalls).toBe(2);
+  expect(store.getState().toast?.tone).toBe('err');
+  expect(store.getState().toast?.text).toContain('外部 TTS 合成失败');
+
+  store.setState({ toast: null });
+  unreg7();
+  expect(voiceCallController.getSnapshot().active).toBe(false);
+  expect(store.getState().toast?.text).toContain('实时语音已挂断');
+  expect(store.getState().toast?.text).toContain('系统通知');
+
+  voiceCallController.resetForTests();
+  voiceCallController.setTestHooks({ previewMode: true });
+  const compactFollowupSpy = vi.spyOn(api, 'followup').mockResolvedValue({
+    mode: 'queue',
+    task: { taskId: 'tsk_heavy_ctx' },
+    dispatched: true,
+  });
+  const qc7 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const heavyTask = {
+    taskId: 'tsk_heavy_ctx',
+    projectId: '_pa',
+    title: 'Hebi8',
+    goal: '',
+    requiredCapability: 'primary-dev',
+    preferredAdapter: 'agy',
+    state: 'in_review',
+    openAnnotationCount: 0,
+    deliveryCount: 0,
+    queuedInputCount: 0,
+    workerCount: 0,
+    version: 1,
+    readyVersion: 1,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  await act(async () => {
+    root.render(
+      createElement(
+        QueryClientProvider,
+        { client: qc7 },
+        createElement(Composer, {
+          task: heavyTask,
+          members: [],
+          editing: null,
+          busy: false,
+          contextUsage: { used: 380_000, size: 1_048_576 },
+          onEditDone: () => {},
+          machines: [],
+          projects: [],
+        }),
+      ),
+    );
+  });
+  expect(host.querySelector('.voice-bar-btn.is-compact-hint')).toBeNull();
+  expect(host.querySelector('.voice-call-bar')).toBeNull();
+
+  await act(async () => host.querySelector('button.voice-call-btn').click());
+  const compactBtn = host.querySelector('button.voice-bar-btn.is-compact-hint');
+  expect(compactBtn).not.toBeNull();
+  expect(compactBtn.textContent).toContain('380k · 压缩加速');
+  await act(async () => {
+    compactBtn.click();
+    await Promise.resolve();
+  });
+  expect(compactFollowupSpy).toHaveBeenCalledWith('tsk_heavy_ctx', {
+    message: '/compact',
+    mode: 'queue',
+  });
+  compactFollowupSpy.mockRestore();
+  voiceCallController.resetForTests();
 });

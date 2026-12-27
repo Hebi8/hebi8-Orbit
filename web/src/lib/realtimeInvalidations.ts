@@ -3,6 +3,7 @@ import { ApprovalStateValues } from '../generated/protocol';
 import type {
   BootstrapResponse,
   EventRecord,
+  Hebi8MainResponse,
   ListChildrenResponse,
   TaskSummary,
   TaskTimelineResponse,
@@ -263,6 +264,16 @@ export function patchHumanNotifyAcrossCaches(
       const nextTask = applyFields(tl.task);
       if (nextTask !== tl.task) {
         queryClient.setQueryData<TaskTimelineResponse>(tlKey, { ...tl, task: nextTask });
+      }
+    }
+  }
+
+  if (queryClient.getQueryState(['hebi8-main'])?.status === 'success') {
+    const prev = queryClient.getQueryData<Hebi8MainResponse>(['hebi8-main']);
+    if (prev?.task && prev.task.taskId === patch.taskId) {
+      const nextTask = applyFields(prev.task);
+      if (nextTask !== prev.task) {
+        queryClient.setQueryData<Hebi8MainResponse>(['hebi8-main'], { ...prev, task: nextTask });
       }
     }
   }

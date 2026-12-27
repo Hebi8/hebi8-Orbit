@@ -621,3 +621,125 @@ func TestHebi8ManualFoldResetsHeadAndTracksUpdatedTopLevelTasks(t *testing.T) {
 		t.Fatalf("expected 400 ERR_NOTHING_TO_FOLD on repeat fold, got %d: %s", code, string(raw))
 	}
 }
+
+func TestHebi8IdleAutoFold_Honors60mCacheWindow200kFloorAndBusyGuards(t *testing.T) {
+	t.Parallel()
+	env := setupLightHubEnv(t)
+	ctx := context.Background()
+
+	code, raw := env.doAPI(t, http.MethodGet, "/api/hebi8/main", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/hebi8/main = %d: %s", code, string(raw))
+	}
+	var main protocol.Hebi8MainResponse
+	_ = json.Unmarshal(raw, &main)
+	mainTaskID := main.Task.TaskID
+
+	ingestTurnWithUsage := func(prompt, reply string, usedTokens int64) (protocol.AttemptDispatchFrame, int64) {
+		t.Helper()
+		c, b := env.doAPI(t, http.MethodPost, "/api/tasks/"+mainTaskID+"/followup", protocol.FollowupTaskRequest{
+			Message: prompt,
+			Mode:    protocol.FollowupModeQueue,
+			Adapter: protocol.AdapterAgy,
+		}, nil)
+		if c != http.StatusCreated {
+			t.Fatalf("followup %q = %d: %s", prompt, c, string(b))
+		}
+		frame := env.waitDispatchForTask(t, mainTaskID, 5*time.Second)
+		ts := time.Now().UnixMilli()
+		if _, err := env.st.IngestOutboxBatch(ctx, "hub-node", "run_bus_1", protocol.AttemptOutboxBatchFrame{
+			Type:       protocol.RunnerMsgOutboxBatch,
+			AttemptID:  frame.AttemptID,
+			LeaseToken: frame.LeaseToken,
+			Items: []protocol.OutboxItem{
+				{
+					OutboxSeq: 1, EventID: "ev_s_" + frame.AttemptID, FrameType: protocol.OutboxFrameState, TS: ts,
+					Payload: map[string]any{"state": string(protocol.AttemptRunning), "providerSessionId": "acp_idle_fold_1", "sessionCwd": frame.WorktreePath},
+				},
+				{
+					OutboxSeq: 2, EventID: "ev_u_" + frame.AttemptID, FrameType: protocol.OutboxFrameEvents, TS: ts + 1,
+					Payload: map[string]any{
+						"kind": string(protocol.EventACPUsage), "visibility": string(protocol.VisibilityRawACP),
+						"actorKind": string(protocol.ActorAgent), "actorId": "agy",
+						"payload": map[string]any{"used": usedTokens, "size": int64(1_048_576)},
+					},
+				},
+				{
+					OutboxSeq: 3, EventID: "ev_m_" + frame.AttemptID, FrameType: protocol.OutboxFrameEvents, TS: ts + 2,
+					Payload: map[string]any{
+						"kind": string(protocol.EventACPMessageBatch), "visibility": string(protocol.VisibilityRawACP),
+						"actorKind": string(protocol.ActorAgent), "actorId": "agy",
+						"payload": map[string]any{"text": reply},
+					},
+				},
+				{
+					OutboxSeq: 4, EventID: "ev_f_" + frame.AttemptID, FrameType: protocol.OutboxFrameState, TS: ts + 3,
+					Payload: map[string]any{"state": string(protocol.AttemptSucceeded), "completionSource": string(protocol.CompletionPromptEndTurn)},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("ingest outbox: %v", err)
+		}
+		return frame, ts + 3
+	}
+
+	// 1. Below 200k tokens (180k) even after 65m idle -> MUST NOT auto-fold.
+	_, t1End := ingestTurnWithUsage("先看一下状态", "状态正常", 180_000)
+	if folded, err := env.srv.MaybeAutoFoldIdleHebi8(ctx, time.UnixMilli(t1End).Add(65*time.Minute)); err != nil || folded {
+		t.Fatalf("expected <200k session not to auto-fold, got folded=%v err=%v", folded, err)
+	}
+
+	// 2. Above 200k tokens (245k), but only 59m idle (KV cache still warm!) -> MUST NOT auto-fold.
+	_, t2End := ingestTurnWithUsage("继续深入分析日志", "分析完毕", 245_000)
+	if _, _, err := env.st.AckTaskHumanNotify(ctx, mainTaskID, 0, "human"); err != nil {
+		t.Fatalf("AckTaskHumanNotify before idle window: %v", err)
+	}
+	if folded, err := env.srv.MaybeAutoFoldIdleHebi8(ctx, time.UnixMilli(t2End).Add(59*time.Minute)); err != nil || folded {
+		t.Fatalf("expected <60m warm-cache session not to auto-fold, got folded=%v err=%v", folded, err)
+	}
+
+	// 3. Queued pending input present at 61m -> MUST NOT auto-fold.
+	mustExecSQL(t, env.st, `
+		INSERT INTO task_pending_inputs (input_id, task_id, project_id, kind, payload_json, state, created_at)
+		VALUES ('inp_guard_1', ?, ?, 'followup', '{}', 'queued', ?)
+	`, mainTaskID, protocol.PAProjectID, t2End)
+	if folded, err := env.srv.MaybeAutoFoldIdleHebi8(ctx, time.UnixMilli(t2End).Add(61*time.Minute)); err != nil || folded {
+		t.Fatalf("expected queued input to block auto-fold, got folded=%v err=%v", folded, err)
+	}
+	mustExecSQL(t, env.st, `DELETE FROM task_pending_inputs WHERE input_id = 'inp_guard_1'`)
+
+	// 4. Idle >= 60m (61m) AND >= 200k tokens (245k) with zero queued/pending items -> auto-folds cleanly once!
+	folded, err := env.srv.MaybeAutoFoldIdleHebi8(ctx, time.UnixMilli(t2End).Add(61*time.Minute))
+	if err != nil || !folded {
+		t.Fatalf("expected 61m/245k idle Hebi8 to auto-fold, got folded=%v err=%v", folded, err)
+	}
+
+	// Repeat tick 1 minute later MUST be a clean no-op (zero duplicate folds, zero errors).
+	if foldedAgain, err := env.srv.MaybeAutoFoldIdleHebi8(ctx, time.UnixMilli(t2End).Add(62*time.Minute)); err != nil || foldedAgain {
+		t.Fatalf("expected repeat tick after auto-fold to be no-op, got folded=%v err=%v", foldedAgain, err)
+	}
+
+	// Verify fold committed, contextUsage cleared, Runner received SessionClose, and trigger="idle_auto" recorded.
+	tl, err := env.st.GetTaskTimeline(ctx, mainTaskID, 0, false)
+	if err != nil {
+		t.Fatalf("GetTaskTimeline: %v", err)
+	}
+	if tl.ContextUsage != nil {
+		t.Fatalf("expected ContextUsage cleared after idle auto-fold, got %+v", tl.ContextUsage)
+	}
+	sawAutoFoldEv := false
+	for _, ev := range tl.Events {
+		if ev.Kind == protocol.EventHebi8Folded && ev.Payload["trigger"] == "idle_auto" && ev.Payload["endAttemptNo"] == float64(2) {
+			sawAutoFoldEv = true
+		}
+	}
+	if !sawAutoFoldEv {
+		t.Fatalf("expected hebi8.folded event with trigger=idle_auto endAttemptNo=2, got events=%+v", tl.Events)
+	}
+
+	// Verify human_notify_seq / HumanUnread was NOT dirtied by silent background idle auto-fold!
+	paSnap, err := env.st.GetTask(ctx, mainTaskID)
+	if err != nil || paSnap.HumanUnread {
+		t.Fatalf("idle auto-fold must NOT trigger unread OS notification, got task=%+v err=%v", paSnap, err)
+	}
+}

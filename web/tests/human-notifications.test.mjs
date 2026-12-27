@@ -586,4 +586,83 @@ test('replay filtering suppresses expired action_required alerts, restores prior
   expect(alerts).toEqual([
     { title: 'Concurrent Latest Cancel', body: '等待审批: cmd_alpha（local）', tag: 'orbit-task-tsk_multi_latest' },
   ]);
+
+  // 5. Hebi8 (_pa) notifications: suppressed when actively viewing _pa in focused window,
+  //    delivered when away from _pa, and patched into ['hebi8-main'] query cache.
+  let viewingPA = true;
+  const paAlerts = [];
+  const paDispatcher = createHumanNotificationDispatcher({
+    storage: createMemoryStorage(),
+    storageKey: 'test.paNotify',
+    isDesktopEnabled: () => true,
+    getActiveTaskIds: () => [],
+    isViewingProject: (pid) => viewingPA && pid === '_pa',
+    isDocumentHidden: () => false,
+    hasDocumentFocus: () => true,
+    navigateToTask: () => {},
+    focusWindow: () => {},
+    createNativeNotification: (title, options) => {
+      paAlerts.push({ title, body: options.body, tag: options.tag });
+      return { onclick: null };
+    },
+  });
+  paDispatcher.seedBaseline(200);
+  expect(
+    paDispatcher.observe({
+      taskId: 'tsk_pa_main',
+      projectId: '_pa',
+      title: 'Hebi8',
+      humanSubscribed: true,
+      humanUnread: true,
+      humanNotifySeq: 205,
+      humanNotifyKind: 'reply',
+      humanNotifySummary: '前台可见时不重复弹窗',
+    }),
+  ).toEqual({ notified: false });
+  expect(paAlerts).toHaveLength(0);
+
+  viewingPA = false;
+  expect(
+    paDispatcher.observe({
+      taskId: 'tsk_pa_main',
+      projectId: '_pa',
+      title: 'Hebi8',
+      humanSubscribed: true,
+      humanUnread: true,
+      humanNotifySeq: 210,
+      humanNotifyKind: 'reply',
+      humanNotifySummary: '切到其他页面后收到回复提醒',
+    }),
+  ).toEqual({ notified: true });
+  expect(paAlerts).toEqual([
+    { title: 'Hebi8', body: '切到其他页面后收到回复提醒', tag: 'orbit-task-tsk_pa_main' },
+  ]);
+
+  const paQc = new QueryClient();
+  paQc.setQueryData(['hebi8-main'], {
+    task: {
+      taskId: 'tsk_pa_main',
+      projectId: '_pa',
+      title: 'Hebi8',
+      humanSubscribed: true,
+      humanUnread: false,
+      humanNotifySeq: 200,
+    },
+    nodes: [],
+    pins: [],
+  });
+  patchHumanNotifyAcrossCaches(paQc, {
+    taskId: 'tsk_pa_main',
+    humanSubscribed: true,
+    humanUnread: true,
+    humanNotifySeq: 210,
+    humanNotifyKind: 'reply',
+    humanNotifySummary: '切到其他页面后收到回复提醒',
+  });
+  expect(paQc.getQueryData(['hebi8-main']).task).toMatchObject({
+    humanSubscribed: true,
+    humanUnread: true,
+    humanNotifySeq: 210,
+    humanNotifyKind: 'reply',
+  });
 });

@@ -163,4 +163,37 @@ test('Home filtering excludes Hebi8 (_pa) tasks/inbox, Hebi8 nav mark merges sna
     ),
     'failed',
   );
+
+  // Subscribed humanUnread on Hebi8 lights ready dot away from Hebi8 (even when readyVersion was already seen),
+  // clears while viewing Hebi8, and surfaces needs-you on live action_required.
+  const unreadReplyPA = {
+    ...paTask,
+    humanSubscribed: true,
+    humanUnread: true,
+    humanNotifySeq: 120,
+    humanNotifyKind: 'reply',
+  };
+  assert.equal(
+    resolveHebi8NavMark({ activeTasks: [], openInboxItems: [] }, { tsk_pa_main: 99 }, { hebi8MainTask: unreadReplyPA, isViewingHebi8: false }),
+    'ready',
+  );
+  assert.equal(
+    resolveHebi8NavMark({ activeTasks: [], openInboxItems: [] }, { tsk_pa_main: 99 }, { hebi8MainTask: unreadReplyPA, isViewingHebi8: true }),
+    null,
+  );
+  assert.equal(
+    resolveHebi8NavMark(
+      { activeTasks: [], openInboxItems: [] },
+      { tsk_pa_main: 99 },
+      {
+        hebi8MainTask: {
+          ...unreadReplyPA,
+          state: 'running',
+          humanNotifyKind: 'action_required',
+        },
+        isViewingHebi8: true,
+      },
+    ),
+    'needs-you',
+  );
 });

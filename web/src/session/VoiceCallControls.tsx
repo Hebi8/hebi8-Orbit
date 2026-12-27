@@ -248,10 +248,22 @@ export function VoiceCallButton({
   );
 }
 
+export const VOICE_CALL_HIGH_CONTEXT_TOKENS = 250_000;
+
 /**
  * Compact Lunar Umbra call control bar rendered above the Composer input ONLY while Voice Mode is active.
  */
-export function VoiceCallBar({ scopeKey }: { scopeKey?: string }) {
+export function VoiceCallBar({
+  scopeKey,
+  contextUsedTokens,
+  compactBusy = false,
+  onCompactContext,
+}: {
+  scopeKey?: string;
+  contextUsedTokens?: number | null;
+  compactBusy?: boolean;
+  onCompactContext?: () => void;
+}) {
   const snap = useSyncExternalStore(
     voiceCallController.subscribe,
     voiceCallController.getSnapshot,
@@ -264,6 +276,12 @@ export function VoiceCallBar({ scopeKey }: { scopeKey?: string }) {
   const label = callPhaseLabel(snap.phase, snap.muted, snap.inputMode, snap.pttPressed);
   const isWorking = snap.phase === 'starting' || snap.phase === 'transcribing' || snap.phase === 'thinking';
   const levelPct = snap.muted ? 0 : Math.round(Math.max(8, Math.min(100, snap.level * 100)));
+  const showCompactHint =
+    typeof contextUsedTokens === 'number' &&
+    Number.isFinite(contextUsedTokens) &&
+    contextUsedTokens >= VOICE_CALL_HIGH_CONTEXT_TOKENS &&
+    typeof onCompactContext === 'function';
+  const usedK = showCompactHint ? Math.round(contextUsedTokens / 1000) : 0;
 
   return (
     <div
@@ -291,6 +309,22 @@ export function VoiceCallBar({ scopeKey }: { scopeKey?: string }) {
       </div>
 
       <div className="voice-call-acts">
+        {showCompactHint && (
+          <button
+            type="button"
+            className="voice-bar-btn is-compact-hint"
+            disabled={compactBusy}
+            title={
+              compactBusy
+                ? `上下文已达 ${usedK}k tokens，等待当前轮结束后可压缩`
+                : `当前上下文已达 ${usedK}k tokens，语音首响较慢；点击发送 /compact 压缩加速`
+            }
+            aria-label="压缩上下文加速语音回复"
+            onClick={onCompactContext}
+          >
+            <span>{compactBusy ? `${usedK}k · 待压缩` : `${usedK}k · 压缩加速`}</span>
+          </button>
+        )}
         <button
           type="button"
           className={`voice-bar-btn is-lang ${snap.inputMode === 'ptt' ? 'is-ptt' : ''}`}

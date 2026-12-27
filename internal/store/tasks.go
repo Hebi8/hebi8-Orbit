@@ -690,9 +690,9 @@ func (s *Store) CreateTask(ctx context.Context, p CreateTaskParams) (CreateTaskR
 		}
 		res.Events = append(res.Events, evTask)
 
-		// Implicitly enroll human-created non-_pa top-level sessions (and direct human REST child sessions)
-		// into Hebi8's participated inbox; pure agent-spawned background children stay excluded.
-		if p.ProjectID != protocol.PAProjectID && p.RunnerParentGuard == nil && p.ReviewGateBind == nil && p.ReviewGateArbiterBind == nil && isHumanCreatedBy(p.CreatedBy) {
+		// Implicitly enroll human-created top-level sessions (including _pa for human OS notifications,
+		// plus direct human REST child sessions); pure agent-spawned background children stay excluded.
+		if p.RunnerParentGuard == nil && p.ReviewGateBind == nil && p.ReviewGateArbiterBind == nil && isHumanCreatedBy(p.CreatedBy) {
 			isTopHuman := p.ParentTaskID == "" && (p.ActorKind == "" || p.ActorKind == protocol.ActorHuman)
 			isDirectHumanChild := p.ParentTaskID != "" && p.ActorKind == protocol.ActorHuman
 			if isTopHuman || isDirectHumanChild {

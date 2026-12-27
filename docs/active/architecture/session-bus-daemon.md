@@ -289,7 +289,7 @@ Orbit 后续补齐内嵌 Terminal 时，与 `busd` 保持清晰的双平面正�
 
 #### Wave 3：`Hebi8` 人类隐式参与订阅 Inbox 与全表无损主备交接
 - **隐式参与登记（`human_participated_tasks`）与零空醒原则**：
-  - 凡人类亲自参与过的非 `_pa` 会话——包括① 人类创建的全部顶层会话；② 人类亲自回复 / 排队 / 编辑排队 / Steer / 审批 / 批注过的任意子会话（`parent_task_id != ""`）——在同一写事务内自动幂等登记进 `human_participated_tasks`；由父 Agent 自主派生且人类从未亲自交互过的纯后台子会话不自动塞入，保持高信噪比。
+  - 凡人类亲自参与过的会话——包括① `Hebi8`（`_pa` 主对话，用于人类桌面系统通知与侧栏未读提醒，但严格排除在 `ListHebi8Inbox` 与 `GetHebi8ActivitySummary` 之外）及人类创建的全部顶层会话；② 人类亲自回复 / 排队 / 编辑排队 / Steer / 审批 / 批注过的任意子会话（`parent_task_id != ""`）——在同一写事务内自动幂等登记进 `human_participated_tasks`；由父 Agent 自主派生且人类从未亲自交互过的纯后台子会话不自动塞入，且 `hebi8_patrol` 静默巡检回合不推进人类未读通知，保持高信噪比。
   - 全程严守 **`wake_mode = "never"`**：已登记任务产生关键跃迁（`attempt.finished`、`delivery.published`、`approval.requested`、`task.blocked`、`task.cancelled`）时原子推进 `last_event_seq` 与紧凑 `last_summary`，并在 `BusBridge` 启用时以 `suppress_wake: true` 镜像写入 `busd` 主题 `hebi8:inbox`（自动为 `Hebi8` 主信箱维护 `wake_mode="never"` 订阅），**0 空醒、0 偷跑额度**；任务归档/恢复/删除同步维护 `active` 与行清理。
 - **API、CLI 与低开销 `<hebi8_participated_inbox>` 注入**：
   - `GetHebi8ActivitySummary` merges undigested `human_participated_tasks` counts seamlessly to drive the auto-hiding "快速汇总" suggestion bar, while hidden background child sessions spawned by `Hebi8` (`parent.project_id == "_pa"`) stay strictly excluded from project `active_count`/`blocked_count`, `ActiveTasks`, `OpenInboxItems`, and `BuildPABrief`.

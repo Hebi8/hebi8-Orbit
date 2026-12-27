@@ -207,6 +207,8 @@ class VoiceCallController {
   private activeCaptureInterrupt: CapturedUtteranceInterrupt | null = null;
   private activeCaptureMode: VoiceCallInputMode | null = null;
   private thinkingPulseTimer: ReturnType<typeof setTimeout> | null = null;
+  private ttsFallbackNotified = false;
+  private audioPlayErrorNotified = false;
 
   // Bus reply deduplication for active Voice Call session
   private seenReplyIds = new Set<string>();
@@ -342,7 +344,19 @@ class VoiceCallController {
               }
             }, 5000);
           } else {
+            const awaitingOrSpeaking =
+              this.snapshot.phase === 'thinking' ||
+              this.snapshot.phase === 'speaking' ||
+              this.snapshot.phase === 'transcribing' ||
+              binding.isBusy();
             this.stop();
+            if (!this.isPreviewMode() && typeof window !== 'undefined') {
+              toast(
+                awaitingOrSpeaking
+                  ? '已离开当前会话，实时语音已挂断；新回复将通过系统通知提醒'
+                  : '已离开当前会话，实时语音已自动挂断',
+              );
+            }
           }
         }
       }
@@ -592,6 +606,8 @@ class VoiceCallController {
     this.userSpeaking = false;
     this.activeCaptureInterrupt = null;
     this.activeCaptureMode = null;
+    this.ttsFallbackNotified = false;
+    this.audioPlayErrorNotified = false;
     this.deferredReplies = [];
     this.utteranceQueue = [];
     this.processingUtterance = false;
@@ -701,6 +717,8 @@ class VoiceCallController {
       return;
     }
     this.deferredReplies = [];
+    this.ttsFallbackNotified = false;
+    this.audioPlayErrorNotified = false;
     this.stopPlayback();
     const bodyText = item.text.trim();
     const spokenText = item.spoken?.trim() || undefined;
@@ -1096,6 +1114,8 @@ class VoiceCallController {
     this.playEarcon('commit');
     const effectiveInterrupt = queued.interrupt ?? this.captureInterruptSnapshot();
     this.deferredReplies = [];
+    this.ttsFallbackNotified = false;
+    this.audioPlayErrorNotified = false;
     this.stopPlayback();
     if (activeTarget.getBaselineSeq) {
       const nextSeq = Math.max(0, activeTarget.getBaselineSeq());
@@ -1268,6 +1288,9 @@ class VoiceCallController {
           )
             .then((blob) => {
               abortCtrl.signal.removeEventListener('abort', onAbort);
+              if (!abortCtrl.signal.aborted && blob && blob.size > 0) {
+                this.ttsFallbackNotified = false;
+              }
               resolve(abortCtrl.signal.aborted ? null : blob);
             })
             .catch((err) => {
@@ -1282,6 +1305,11 @@ class VoiceCallController {
                 return;
               }
               useHubSpeech = false;
+              if (!this.ttsFallbackNotified) {
+                this.ttsFallbackNotified = true;
+                const detail = err instanceof Error && err.message.trim() ? `：${err.message.trim()}` : '';
+                toast(`外部 TTS 合成失败，已回退系统语音${detail}`, 'err');
+              }
               resolve(null);
             });
         });
@@ -1399,7 +1427,12 @@ class VoiceCallController {
       };
       const p = audio.play();
       if (p && typeof p.then === 'function') {
-        p.then(fireStarted, () => {
+        p.then(fireStarted, (err) => {
+          if (!signal.aborted && !this.audioPlayErrorNotified) {
+            this.audioPlayErrorNotified = true;
+            const detail = err instanceof Error && err.message.trim() ? `：${err.message.trim()}` : '';
+            toast(`语音音频播放被拦截或失败${detail}`, 'err');
+          }
           cleanup();
           resolve();
         });
@@ -1466,6 +1499,8 @@ class VoiceCallController {
     this.stop();
     this.targets.clear();
     this.hooks = {};
+    this.ttsFallbackNotified = false;
+    this.audioPlayErrorNotified = false;
     this.snapshot = {
       active: false,
       phase: 'idle',

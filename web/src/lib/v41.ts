@@ -13,6 +13,8 @@ import {
   PA_PROJECT_ID,
   inboxItemsMark,
   indexInboxByTask,
+  isAttemptLive,
+  isChildStateLive,
   mergeSessionMarks,
   relTime,
   sessionMark,
@@ -79,6 +81,15 @@ export function resolveHebi8NavMark(
   let best: SessionMark = null;
   for (const t of paTasksById.values()) {
     best = mergeSessionMarks(best, sessionMark(t, inboxByTask.get(t.taskId), seenTasks));
+    if (t.humanSubscribed && t.humanUnread) {
+      if (t.humanNotifyKind === 'action_required') {
+        if (isChildStateLive(t.state) || isAttemptLive(t.activeAttemptState)) {
+          best = mergeSessionMarks(best, 'needs-you');
+        }
+      } else {
+        best = mergeSessionMarks(best, 'ready');
+      }
+    }
   }
 
   const orphanPAInbox: InboxItemView[] = [];

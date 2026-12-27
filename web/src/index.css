@@ -1364,6 +1364,19 @@ button.topbar-crumb-parent:hover { background: var(--hover); color: var(--fg); }
   color: var(--accent-ink);
   border-color: transparent;
 }
+.voice-bar-btn.is-compact-hint {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, var(--line));
+}
+.voice-bar-btn.is-compact-hint:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--line));
+}
+.voice-bar-btn.is-compact-hint:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .voice-bar-btn.is-hangup {
   color: var(--bad);
   background: transparent;

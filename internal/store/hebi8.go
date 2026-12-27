@@ -180,8 +180,8 @@ func compactOneLineSummary(raw string, maxRunes int) string {
 	return truncateRunes(s, maxRunes)
 }
 
-// upsertHumanParticipatedTaskTx idempotently registers any non-_pa task that a human directly
-// created or interacted with (top-level or child session) into human_participated_tasks.
+// upsertHumanParticipatedTaskTx idempotently registers any task (including _pa for human OS
+// reply notifications, while ListHebi8Inbox excludes _pa) that a human directly created or interacted with.
 func upsertHumanParticipatedTaskTx(ctx context.Context, tx *sql.Tx, taskID string, now int64) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
@@ -201,9 +201,6 @@ func upsertHumanParticipatedTaskTx(ctx context.Context, tx *sql.Tx, taskID strin
 			return nil
 		}
 		return err
-	}
-	if projectID == protocol.PAProjectID {
-		return nil
 	}
 	isChild := 0
 	if parentID.Valid && strings.TrimSpace(parentID.String) != "" {
@@ -265,7 +262,7 @@ func advanceHumanAckSeqTx(ctx context.Context, tx *sql.Tx, taskID string, evSeq 
 	}
 	wasUnread := activeInt != 0 && subInt != 0 && notifySeq > prevAckSeq
 	nowUnread := activeInt != 0 && subInt != 0 && notifySeq > evSeq
-	if wasUnread && !nowUnread && projectID != protocol.PAProjectID {
+	if wasUnread && !nowUnread {
 		if _, evErr := emitHumanNotifyUpdatedEventTx(
 			ctx, tx, taskID, projectID, title, true,
 			evSeq, notifySeq, nKind, nSummary,
@@ -359,8 +356,8 @@ func advanceHumanNotifyTx(
 		       h.human_notify_seq, h.human_notify_kind, h.human_notify_summary
 		FROM human_participated_tasks h
 		JOIN tasks t ON t.task_id = h.task_id
-		WHERE h.task_id = ? AND t.project_id != ?
-	`, taskID, protocol.PAProjectID).Scan(&projectID, &title, &subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
+		WHERE h.task_id = ?
+	`, taskID).Scan(&projectID, &title, &subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -421,8 +418,7 @@ func clearStaleActionRequiredNotifyTx(
 		  AND h.active = 1
 		  AND h.human_notify_kind = 'action_required'
 		  AND h.human_notify_seq > h.human_ack_seq
-		  AND t.project_id != ?
-	`, taskID, protocol.PAProjectID).Scan(&projectID, &title, &subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
+	`, taskID).Scan(&projectID, &title, &subInt, &ackSeq, &notifySeq, &nKind, &nSummary)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -661,9 +657,6 @@ func (s *Store) SetTaskHumanSubscription(
 				return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 			}
 			return err
-		}
-		if projectID == protocol.PAProjectID {
-			return fmt.Errorf("%w: subscription is not supported for _pa task", ErrInvalidInput)
 		}
 		isChild := 0
 		if parentID.Valid && strings.TrimSpace(parentID.String) != "" {
@@ -1279,6 +1272,9 @@ func (s *Store) EnsureHebi8MainTask(ctx context.Context, preferredAdapter protoc
 					WHERE task_id = ? AND project_id = ? AND archived_at IS NULL
 				`, strings.TrimSpace(doc.TaskID), protocol.PAProjectID).Scan(&tid)
 				if err == nil {
+					if err := ensureHebi8HumanNotifyRowTx(ctx, tx, tid, now); err != nil {
+						return err
+					}
 					task, loadErr := loadTaskSummaryTx(ctx, tx, tid)
 					if loadErr != nil {
 						return loadErr
@@ -1299,6 +1295,9 @@ func (s *Store) EnsureHebi8MainTask(ctx context.Context, preferredAdapter protoc
 		`, protocol.PAProjectID).Scan(&existingID)
 		if err == nil && existingID != "" {
 			if err := saveHebi8MainTaskIDTx(ctx, tx, existingID, now); err != nil {
+				return err
+			}
+			if err := ensureHebi8HumanNotifyRowTx(ctx, tx, existingID, now); err != nil {
 				return err
 			}
 			task, loadErr := loadTaskSummaryTx(ctx, tx, existingID)
@@ -1351,6 +1350,9 @@ func (s *Store) EnsureHebi8MainTask(ctx context.Context, preferredAdapter protoc
 		}
 		emitted = &ev
 
+		if err := ensureHebi8HumanNotifyRowTx(ctx, tx, taskID, now); err != nil {
+			return err
+		}
 		task, loadErr := loadTaskSummaryTx(ctx, tx, taskID)
 		if loadErr != nil {
 			return loadErr
@@ -1359,6 +1361,152 @@ func (s *Store) EnsureHebi8MainTask(ctx context.Context, preferredAdapter protoc
 		return nil
 	})
 	return out, emitted, err
+}
+
+func ensureHebi8HumanNotifyRowTx(ctx context.Context, tx *sql.Tx, taskID string, now int64) error {
+	var maxSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE task_id = ?`, taskID).Scan(&maxSeq); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO human_participated_tasks (
+			task_id, project_id, is_child, last_human_at, last_event_seq, last_summary, hebi8_ack_seq, active,
+			human_subscribed, human_ack_seq, human_notify_seq, human_notify_kind, human_notify_summary
+		) VALUES (?, ?, 0, ?, ?, '', ?, 1, 1, ?, ?, '', '')
+	`, taskID, protocol.PAProjectID, now, maxSeq, maxSeq, maxSeq, maxSeq)
+	return err
+}
+
+// ShouldAutoFoldIdleHebi8 reports whether the Hebi8 main task has been completely idle for at least
+// idleAfterMs (past prompt KV cache TTL) with active-session context usage >= minUsedTokens,
+// zero active/non-terminal/unverified attempts, zero queued inputs, and zero pending approvals.
+func (s *Store) ShouldAutoFoldIdleHebi8(ctx context.Context, nowMs, idleAfterMs, minUsedTokens int64) (bool, error) {
+	if nowMs <= 0 || idleAfterMs <= 0 || minUsedTokens <= 0 {
+		return false, nil
+	}
+	var eligible bool
+	err := s.WithReadTx(ctx, func(tx *sql.Tx) error {
+		var mainTaskID string
+		var rawSetting string
+		if err := tx.QueryRowContext(ctx, `SELECT value_json FROM hub_settings WHERE key = ?`, hebi8MainTaskSettingKey).Scan(&rawSetting); err == nil {
+			var doc struct {
+				TaskID string `json:"taskId"`
+			}
+			if json.Unmarshal([]byte(rawSetting), &doc) == nil {
+				mainTaskID = strings.TrimSpace(doc.TaskID)
+			}
+		}
+		if mainTaskID == "" {
+			_ = tx.QueryRowContext(ctx, `
+				SELECT task_id FROM tasks
+				WHERE project_id = ? AND archived_at IS NULL AND (parent_task_id IS NULL OR parent_task_id = '')
+				ORDER BY updated_at DESC, created_at DESC
+				LIMIT 1
+			`, protocol.PAProjectID).Scan(&mainTaskID)
+		}
+		if mainTaskID == "" {
+			return nil
+		}
+
+		var state string
+		var activeAtt, pendingSteer sql.NullString
+		var archivedAt sql.NullInt64
+		err := tx.QueryRowContext(ctx, `
+			SELECT state, active_attempt_id, archived_at, pending_steer_input_id
+			FROM tasks
+			WHERE task_id = ? AND project_id = ?
+		`, mainTaskID, protocol.PAProjectID).Scan(&state, &activeAtt, &archivedAt, &pendingSteer)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if archivedAt.Valid ||
+			(activeAtt.Valid && strings.TrimSpace(activeAtt.String) != "") ||
+			(pendingSteer.Valid && strings.TrimSpace(pendingSteer.String) != "") {
+			return nil
+		}
+		switch protocol.TaskState(state) {
+		case protocol.TaskStateQueued, protocol.TaskStateRunning, protocol.TaskStateWaitingApproval, protocol.TaskStateWaitingResource:
+			return nil
+		}
+
+		var queuedInputs int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_pending_inputs WHERE task_id = ? AND state = 'queued'
+		`, mainTaskID).Scan(&queuedInputs); err != nil || queuedInputs > 0 {
+			return err
+		}
+		var pendingApprovals int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM approvals WHERE task_id = ? AND state = 'pending'
+		`, mainTaskID).Scan(&pendingApprovals); err != nil || pendingApprovals > 0 {
+			return err
+		}
+
+		st, err := loadHebi8RolloverStateTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		var latestNo int
+		var latestState string
+		err = tx.QueryRowContext(ctx, `
+			SELECT attempt_no, state
+			FROM attempts
+			WHERE task_id = ?
+			ORDER BY attempt_no DESC
+			LIMIT 1
+		`, mainTaskID).Scan(&latestNo, &latestState)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if latestNo <= st.LastFoldedAttemptNo {
+			return nil
+		}
+		switch protocol.AttemptState(latestState) {
+		case protocol.AttemptSucceeded, protocol.AttemptFailed, protocol.AttemptExpired, protocol.AttemptCancelled:
+			// Terminal and safe to archive (AttemptNeedsVerification is intentionally excluded).
+		default:
+			return nil
+		}
+
+		var nonTerminalCount int
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+			SELECT COUNT(*) FROM attempts WHERE task_id = ? AND state IN (%s)
+		`, protocol.SQLInClause(protocol.ActiveAttemptStates)), mainTaskID).Scan(&nonTerminalCount); err != nil || nonTerminalCount > 0 {
+			return err
+		}
+
+		var maxAttTs, maxInputTs int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(COALESCE(finished_at, started_at)), 0) FROM attempts WHERE task_id = ?
+		`, mainTaskID).Scan(&maxAttTs); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(created_at), 0) FROM task_context_inputs WHERE task_id = ?
+		`, mainTaskID).Scan(&maxInputTs); err != nil {
+			return err
+		}
+
+		cu, err := loadTaskLatestContextUsageTx(ctx, tx, mainTaskID)
+		if err != nil || cu == nil || cu.Used < minUsedTokens {
+			return err
+		}
+
+		lastActiveMs := max(maxAttTs, maxInputTs, st.UpdatedAt, cu.UpdatedAt)
+		if lastActiveMs <= 0 || nowMs-lastActiveMs < idleAfterMs {
+			return nil
+		}
+		eligible = true
+		return nil
+	})
+	return eligible, err
 }
 
 func saveHebi8MainTaskIDTx(ctx context.Context, tx *sql.Tx, taskID string, now int64) error {
