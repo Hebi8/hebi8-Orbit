@@ -235,14 +235,18 @@ func TestQuotaCollector_TTLCacheAndSingleFlight(t *testing.T) {
 	tmp := t.TempDir()
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 
-	// Fake agy CLI that counts invocations and returns /usage JSON.
+	// Fake agy CLI that asserts non-interactive `usage` subcommand args, counts invocations, and returns usage JSON.
 	agyCountFile := filepath.Join(tmp, "agy.count")
 	fakeAgy := filepath.Join(tmp, "agy")
 	agyScript := `#!/bin/sh
+if [ "$*" != "usage --output-format json" ]; then
+  echo "unexpected agy args: $*" >&2
+  exit 2
+fi
 sleep 0.05
 echo x >> "` + agyCountFile + `"
 cat <<'EOF'
-{"status":"SUCCESS","num_turns":0,"command":{"name":"/usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 3 Pro","buckets":[{"id":"g5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-06-15T14:00:00Z"}]}]}}}
+{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 3 Pro","buckets":[{"id":"g5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-06-15T14:00:00Z"}]}]}}}
 EOF
 `
 	if err := os.WriteFile(fakeAgy, []byte(agyScript), 0o755); err != nil {

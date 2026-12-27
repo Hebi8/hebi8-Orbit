@@ -235,7 +235,10 @@ func (c *QuotaCollector) collectAgy(ctx context.Context) protocol.AgentQuotaSnap
 		return empty
 	}
 
-	cmd := exec.Command(binPath, "-p", "/usage", "--output-format", "json")
+	// Use the non-interactive `usage` subcommand instead of `-p /usage` print mode:
+	// `-p` triggers interactive browser OAuth (`consumerOAuth`) whenever silent auth fails
+	// or a process-group SIGTERM interrupts Keychain access, whereas `usage` exits cleanly.
+	cmd := exec.Command(binPath, "usage", "--output-format", "json")
 	setProcessGroup(cmd)
 	cmd.Env = setEnvVar(os.Environ(), "PATH", c.cfg.MergedPATH)
 	cmd.Stdout = outW
@@ -550,7 +553,7 @@ func extractClaudeAccessTokenJSON(raw []byte) string {
 	return strings.TrimSpace(doc.ClaudeAiOauth.AccessToken)
 }
 
-// parseAgyUsageJSON parses the JSON output of `agy -p /usage --output-format json`.
+// parseAgyUsageJSON parses the JSON output of `agy usage --output-format json`.
 func parseAgyUsageJSON(raw []byte, now time.Time) (protocol.AgentQuotaSnapshot, error) {
 	snap := protocol.AgentQuotaSnapshot{
 		Adapter:   protocol.AdapterAgy,

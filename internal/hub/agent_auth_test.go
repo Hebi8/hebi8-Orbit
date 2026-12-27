@@ -622,8 +622,12 @@ exit 0
 		BearerToken:       runnerToken,
 		DataDir:           filepath.Join(tmp, "runner-data"),
 		SupportedAdapters: []protocol.Adapter{protocol.AdapterClaude},
-		AgentManager:      runner.NewAgentManager(runner.AgentManagerConfig{DataDir: filepath.Join(tmp, "runner-data")}),
-		AgentAuth:         authMgr,
+		AgentManager: runner.NewAgentManager(runner.AgentManagerConfig{DataDir: filepath.Join(tmp, "runner-data")}),
+		QuotaCollector: runner.NewQuotaCollector(runner.QuotaCollectorConfig{
+			ResolveMainCLI: func(protocol.Adapter) string { return "" },
+			ClaudeTokenFn:  func(context.Context) string { return "" },
+		}),
+		AgentAuth: authMgr,
 	})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
