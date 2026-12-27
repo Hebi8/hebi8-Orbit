@@ -523,7 +523,7 @@ func (r *Runner) HandleLocalDelegate(ctx context.Context, action, delegateToken 
 		if err := decodeStrictLocalDelegateJSON(rawBody, &in); err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("invalid delegate bus-say JSON: %w", err)
 		}
-		normalizedTo, isReservedTarget := canonicalBusSayReservedTarget(in.To)
+		normalizedTo, isReservedTarget := protocol.CanonicalBusSayReservedTarget(in.To)
 		if isReadOnlySessionMode(effectiveMode) && !isReservedTarget {
 			return http.StatusForbidden, nil, fmt.Errorf("delegate action %q to %q is forbidden in %s mode", action, normalizedTo, effectiveMode)
 		}
@@ -1052,7 +1052,7 @@ func (r *Runner) handleTokenlessBusHookCheck(ctx context.Context, rawBody []byte
 	if strings.TrimSpace(r.currentHubHTTPURL()) == "" {
 		return http.StatusOK, emptyResp, nil
 	}
-	taskID, attemptID, ok := r.findUniqueActiveAttemptForHookCheck(in.CWD, in.TaskID)
+	taskID, attemptID, _, ok := r.findUniqueActiveAttempt(in.CWD, in.TaskID)
 	if !ok {
 		return http.StatusOK, emptyResp, nil
 	}
@@ -1086,23 +1086,6 @@ func (r *Runner) handleTokenlessBusHookCheck(ctx context.Context, rawBody []byte
 	return resp.StatusCode, respBytes, nil
 }
 
-// canonicalBusSayReservedTarget normalizes the three reserved conversational/upward targets
-// ("user", "@parent", "@root") case-insensitively after trimming whitespace, while preserving
-// original case for ordinary task IDs and selectors.
-func canonicalBusSayReservedTarget(to string) (string, bool) {
-	trimmed := strings.TrimSpace(to)
-	switch strings.ToLower(trimmed) {
-	case "user":
-		return "user", true
-	case "@parent":
-		return "@parent", true
-	case "@root":
-		return "@root", true
-	default:
-		return trimmed, false
-	}
-}
-
 // handleTokenlessWhoami serves read-only worktree/attempt identity resolution for hooks and CLI
 // commands running inside an Orbit worktree without X-Orbit-Delegate-Token.
 func (r *Runner) handleTokenlessWhoami(rawBody []byte) (int, []byte, error) {
@@ -1122,11 +1105,6 @@ func (r *Runner) handleTokenlessWhoami(rawBody []byte) (int, []byte, error) {
 		return http.StatusInternalServerError, nil, err
 	}
 	return http.StatusOK, body, nil
-}
-
-func (r *Runner) findUniqueActiveAttemptForHookCheck(rawCWD, rawTaskID string) (taskID, attemptID string, ok bool) {
-	taskID, attemptID, _, ok = r.findUniqueActiveAttempt(rawCWD, rawTaskID)
-	return taskID, attemptID, ok
 }
 
 func (r *Runner) findUniqueActiveAttempt(rawCWD, rawTaskID string) (taskID, attemptID, projectID string, ok bool) {

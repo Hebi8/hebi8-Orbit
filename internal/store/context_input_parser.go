@@ -226,10 +226,10 @@ func SplitContextInputParts(
 	// Isolate any complete trailing <turn_presence mode="...">...</turn_presence> directive FIRST
 	// so it can never leak into structured annotation bodies or cause bare <turn_presence> mentions
 	// inside user prose to swallow intervening text up to the trailing close tag.
-	trailingTP, hasTrailingTP := findTrailingTurnPresenceSpan(rawBody)
+	tpStart, tpEnd, hasTrailingTP := protocol.FindTrailingTurnPresenceBounds(rawBody)
 	effectiveEnd := len(rawBody)
 	if hasTrailingTP {
-		effectiveEnd = trailingTP.start
+		effectiveEnd = tpStart
 	}
 	effectiveBody := rawBody[:effectiveEnd]
 
@@ -238,13 +238,13 @@ func SplitContextInputParts(
 	if provenance == protocol.InputProvenanceHumanAnnotation {
 		if parts, ok := splitAnnotationBatchParts(inputID, effectiveBody); ok {
 			if hasTrailingTP {
-				tpText := rawBody[trailingTP.start:trailingTP.end]
+				tpText := rawBody[tpStart:tpEnd]
 				parts = append(parts, protocol.ContextInputPart{
 					PartID:    fmt.Sprintf("%s/%s/0", inputID, protocol.InputPartSystemDelta),
 					Kind:      protocol.InputPartSystemDelta,
 					Text:      tpText,
-					StartByte: trailingTP.start,
-					EndByte:   trailingTP.end,
+					StartByte: tpStart,
+					EndByte:   tpEnd,
 					SHA256:    sha256Hex(tpText),
 					Trusted:   false,
 				})
@@ -299,7 +299,7 @@ func SplitContextInputParts(
 		allMachine = append(allMachine, scanLineAnchoredMachineSpans(effectiveBody, scanFrom, effectiveEnd, xmlSpans)...)
 	}
 	if hasTrailingTP {
-		allMachine = append(allMachine, trailingTP)
+		allMachine = append(allMachine, byteSpan{start: tpStart, end: tpEnd, kind: protocol.InputPartSystemDelta})
 	}
 
 	// Normalize & merge overlapping spans cleanly in byte order.
@@ -365,18 +365,6 @@ func SplitContextInputParts(
 		}
 	}
 	return parts, hasHuman
-}
-
-func findTrailingTurnPresenceSpan(rawBody string) (byteSpan, bool) {
-	start, end, ok := protocol.FindTrailingTurnPresenceBounds(rawBody)
-	if !ok {
-		return byteSpan{}, false
-	}
-	return byteSpan{
-		start: start,
-		end:   end,
-		kind:  protocol.InputPartSystemDelta,
-	}, true
 }
 
 func matchXMLMachineBlock(s string, start int) (byteSpan, bool) {

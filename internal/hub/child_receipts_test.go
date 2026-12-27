@@ -375,25 +375,21 @@ func TestChildReceiptsCoalesceAndSurviveRestartAndStop(t *testing.T) {
 	}()
 	raceWG.Wait()
 
-	// Wait for any wakeup dispatch on parent (if remaining unread > 0).
+	// Wait for wakeup dispatch on parent when remaining unread > 0.
 	var wokenChildIDs []string
-	select {
-	case dfWake := <-env.dispatches:
-		if dfWake.TaskID == parentID {
-			wIdx := strings.Index(dfWake.Prompt, "[Bus Wakeup")
-			wBlock := dfWake.Prompt
-			if wIdx >= 0 {
-				wBlock = dfWake.Prompt[wIdx:]
-			}
-			for _, cid := range raceChildIDs {
-				if strings.Contains(wBlock, cid) {
-					wokenChildIDs = append(wokenChildIDs, cid)
-				}
-			}
-			env.finishAttempt(t, dfWake, protocol.AttemptSucceeded)
-			waitAttemptTerminalLocal(t, env.st, dfWake.AttemptID)
+	if len(readByToolIDs) < len(raceChildIDs) {
+		dfWake := env.waitDispatchForTask(t, parentID, 5*time.Second)
+		wBlock := dfWake.Prompt
+		if wIdx := strings.Index(dfWake.Prompt, "[Bus Wakeup"); wIdx >= 0 {
+			wBlock = dfWake.Prompt[wIdx:]
 		}
-	case <-time.After(1200 * time.Millisecond):
+		for _, cid := range raceChildIDs {
+			if strings.Contains(wBlock, cid) {
+				wokenChildIDs = append(wokenChildIDs, cid)
+			}
+		}
+		env.finishAttempt(t, dfWake, protocol.AttemptSucceeded)
+		waitAttemptTerminalLocal(t, env.st, dfWake.AttemptID)
 	}
 
 	seenRace := map[string]int{}

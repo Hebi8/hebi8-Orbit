@@ -662,7 +662,7 @@ func (s *Server) handleRunnerDelegateBusSay(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, st, code, err.Error())
 		return
 	}
-	req.To = strings.TrimSpace(req.To)
+	req.To, _ = protocol.CanonicalBusSayReservedTarget(req.To)
 	req.Body = strings.TrimSpace(req.Body)
 	req.Detail = strings.TrimSpace(req.Detail)
 	req.EditOf = strings.TrimSpace(req.EditOf)

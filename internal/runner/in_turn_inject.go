@@ -438,7 +438,7 @@ func (r *Runner) resolveActiveAgyAttemptForHook(conversationID, cwd, taskID stri
 			return att
 		}
 	}
-	_, aid, ok := r.findUniqueActiveAttemptForHookCheck(cwd, taskID)
+	_, aid, _, ok := r.findUniqueActiveAttempt(cwd, taskID)
 	if !ok || aid == "" {
 		return nil
 	}

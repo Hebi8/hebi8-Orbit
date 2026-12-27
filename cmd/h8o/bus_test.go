@@ -103,11 +103,11 @@ func TestBusCLI_SocketAndHubRouting(t *testing.T) {
 	// 1c. h8o bus say --detail supports detail-only and body+detail over Runner Socket, and rejects non-user targets.
 	out.Reset()
 	errBuf.Reset()
-	if err := run(context.Background(), []string{"bus", "say", "--to", "user", "--detail", "| K | V |\n| - | - |", "--end"}, &out, &errBuf); err != nil {
+	if err := run(context.Background(), []string{"bus", "say", "--to", " USER ", "--detail", "| K | V |\n| - | - |", "--end"}, &out, &errBuf); err != nil {
 		t.Fatalf("h8o bus say --detail (detail-only) failed: %v stderr=%s", err, errBuf.String())
 	}
 	mu.Lock()
-	if lastSockAction != "bus-say" || lastSockBody["detail"] != "| K | V |\n| - | - |" || lastSockBody["end"] != true {
+	if lastSockAction != "bus-say" || lastSockBody["to"] != "user" || lastSockBody["detail"] != "| K | V |\n| - | - |" || lastSockBody["end"] != true {
 		t.Fatalf("unexpected socket --detail call: action=%q body=%+v", lastSockAction, lastSockBody)
 	}
 	if _, hasBody := lastSockBody["body"]; hasBody {

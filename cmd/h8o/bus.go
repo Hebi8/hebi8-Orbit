@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-Orbit/internal/mcpserver"
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 	"github.com/Hebi8/hebi8-Orbit/internal/runner"
 )
 
@@ -178,7 +179,7 @@ func runBusSay(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		msgBody = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
 	msgDetail := strings.TrimSpace(*detail)
-	target := strings.TrimSpace(*to)
+	target, _ := protocol.CanonicalBusSayReservedTarget(*to)
 	if target == "" {
 		return errors.New("--to is required")
 	}

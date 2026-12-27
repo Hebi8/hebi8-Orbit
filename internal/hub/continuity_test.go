@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1758,60 +1759,18 @@ func TestSplitContextInputPartsTrailingTurnPresence(t *testing.T) {
 	t.Parallel()
 	const sampleTP = `<turn_presence mode="human_present">Human is active. Sync via bus_say(to="user", body=...).</turn_presence>`
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name       string
 		provenance protocol.InputProvenanceKind
 		raw        string
 		wantHuman  []string
-		wantTP     bool
 	}{
-		{
-			name:       "leading delta plus human plus trailing turn_presence",
-			provenance: protocol.InputProvenanceHumanDirect,
-			raw:        "<network_delta>\nnode hub-node online\n</network_delta>\n\n保留纯 Go 零 CGO 约束，不要引入新状态机。\n\n" + sampleTP,
-			wantHuman:  []string{"保留纯 Go 零 CGO 约束，不要引入新状态机。"},
-			wantTP:     true,
-		},
-		{
-			name:       "human prose mentioning bare turn_presence tag followed by real trailing directive",
-			provenance: protocol.InputProvenanceHumanDirect,
-			raw:        "Explain how <turn_presence> works in Orbit prompts.\n\n" + sampleTP,
-			wantHuman:  []string{"Explain how <turn_presence> works in Orbit prompts."},
-			wantTP:     true,
-		},
-		{
-			name:       "human prose starting with bare turn_presence tag followed by real trailing directive",
-			provenance: protocol.InputProvenanceHumanDirect,
-			raw:        "<turn_presence> 是什么？\n\n" + sampleTP,
-			wantHuman:  []string{"<turn_presence> 是什么？"},
-			wantTP:     true,
-		},
-		{
-			name:       "human prose mentioning open and close tags followed by real trailing directive",
-			provenance: protocol.InputProvenanceHumanDirect,
-			raw:        "Explain <turn_presence> and </turn_presence> tags.\n\n" + sampleTP,
-			wantHuman:  []string{"Explain <turn_presence> and </turn_presence> tags."},
-			wantTP:     true,
-		},
-		{
-			name:       "structured human annotation batch strips trailing turn_presence from last item",
-			provenance: protocol.InputProvenanceHumanAnnotation,
-			raw: "请逐条处理以下审阅批注：\n补充说明: 优先修复边界情况\n\n" +
-				"1. [diff: web/src/App.tsx:10-20]\n   批注: 保留桌面端 review 入口，不要删除快捷键\n\n" +
-				sampleTP,
-			wantHuman: []string{"优先修复边界情况", "保留桌面端 review 入口，不要删除快捷键"},
-			wantTP:    true,
-		},
-		{
-			name:       "legacy leading turn_presence directive remains untrusted system_delta",
-			provenance: protocol.InputProvenanceHumanDirect,
-			raw:        sampleTP + "\n\n继续核对边界条件。",
-			wantHuman:  []string{"继续核对边界条件。"},
-			wantTP:     true,
-		},
-	}
-
-	for _, tc := range cases {
+		{"delta_human_trailing", protocol.InputProvenanceHumanDirect, "<network_delta>\nnode hub-node online\n</network_delta>\n\n保留纯 Go 零 CGO 约束，不要引入新状态机。\n\n" + sampleTP, []string{"保留纯 Go 零 CGO 约束，不要引入新状态机。"}},
+		{"prose_mid_bare_tag", protocol.InputProvenanceHumanDirect, "Explain how <turn_presence> and </turn_presence> work.\n\n" + sampleTP, []string{"Explain how <turn_presence> and </turn_presence> work."}},
+		{"prose_leading_bare_tag", protocol.InputProvenanceHumanDirect, "<turn_presence> 是什么？\n\n" + sampleTP, []string{"<turn_presence> 是什么？"}},
+		{"annotation_batch", protocol.InputProvenanceHumanAnnotation, "请逐条处理以下审阅批注：\n补充说明: 优先修复边界情况\n\n1. [diff: web/src/App.tsx:10-20]\n   批注: 保留桌面端 review 入口，不要删除快捷键\n\n" + sampleTP, []string{"优先修复边界情况", "保留桌面端 review 入口，不要删除快捷键"}},
+		{"legacy_leading_tp", protocol.InputProvenanceHumanDirect, sampleTP + "\n\n继续核对边界条件。", []string{"继续核对边界条件。"}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parts, hasHuman := store.SplitContextInputParts("inp_tp", tc.raw, tc.provenance, protocol.ActorHuman)
 			if !hasHuman {
@@ -1820,11 +1779,8 @@ func TestSplitContextInputPartsTrailingTurnPresence(t *testing.T) {
 			var gotHuman []string
 			foundTP := false
 			for _, pt := range parts {
-				if tc.raw[pt.StartByte:pt.EndByte] != pt.Text {
-					t.Fatalf("part %s byte slice mismatch: %q != %q", pt.PartID, tc.raw[pt.StartByte:pt.EndByte], pt.Text)
-				}
-				if pt.SHA256 != sha256HexStr(pt.Text) {
-					t.Fatalf("part %s sha256 mismatch", pt.PartID)
+				if tc.raw[pt.StartByte:pt.EndByte] != pt.Text || pt.SHA256 != sha256HexStr(pt.Text) {
+					t.Fatalf("part %s slice/sha mismatch: %+v", pt.PartID, pt)
 				}
 				if pt.Text == sampleTP {
 					foundTP = true
@@ -1833,25 +1789,14 @@ func TestSplitContextInputPartsTrailingTurnPresence(t *testing.T) {
 					}
 				}
 				if pt.Kind == protocol.InputPartHuman {
-					if !pt.Trusted {
-						t.Fatalf("human part must be trusted: %+v", pt)
-					}
-					if strings.Contains(pt.Text, sampleTP) {
-						t.Fatalf("trailing turn_presence leaked into trusted human part: %+v", pt)
+					if !pt.Trusted || strings.Contains(pt.Text, sampleTP) {
+						t.Fatalf("invalid trusted human part: %+v", pt)
 					}
 					gotHuman = append(gotHuman, pt.Text)
 				}
 			}
-			if foundTP != tc.wantTP {
-				t.Fatalf("foundTP=%v, want %v (parts=%+v)", foundTP, tc.wantTP, parts)
-			}
-			if len(gotHuman) != len(tc.wantHuman) {
-				t.Fatalf("human parts mismatch: got %q want %q (all parts=%+v)", gotHuman, tc.wantHuman, parts)
-			}
-			for i := range tc.wantHuman {
-				if gotHuman[i] != tc.wantHuman[i] {
-					t.Fatalf("human[%d] = %q, want %q", i, gotHuman[i], tc.wantHuman[i])
-				}
+			if !foundTP || !slices.Equal(gotHuman, tc.wantHuman) {
+				t.Fatalf("foundTP=%v gotHuman=%q wantHuman=%q (parts=%+v)", foundTP, gotHuman, tc.wantHuman, parts)
 			}
 		})
 	}

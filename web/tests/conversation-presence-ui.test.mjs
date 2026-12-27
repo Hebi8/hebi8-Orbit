@@ -521,58 +521,15 @@ it('renders Hebi8 human fallback prose in lightweight Say style without Response
 });
 
 it('renders unified Say + Detail full-width open in both normal sessions and Hebi8, skips empty bubble & TTS on detail-only', () => {
+  const mkEv = (taskId, projectId, attemptId, seq, suffix, payload) => ({
+    seq, eventId: `${attemptId}_${suffix}`, streamId: attemptId, projectId, taskId, attemptId,
+    actorKind: 'agent', actorId: 'agy', kind: 'acp.message_batch', visibility: 'raw_acp',
+    payload, createdAt: 1_700_000_000_000 + seq * 1000,
+  });
   const mkDetailEvents = (taskId, projectId, attemptId) => [
-    {
-      seq: 1,
-      eventId: `${attemptId}_say_both`,
-      streamId: attemptId,
-      projectId,
-      taskId,
-      attemptId,
-      actorKind: 'agent',
-      actorId: 'agy',
-      kind: 'acp.message_batch',
-      visibility: 'raw_acp',
-      payload: {
-        source: 'bus_say',
-        text: 'Quick verdict in bubble.\n\n',
-        detail: '| Col | Val |\n| --- | --- |\n| p95 | 14ms |\n\n',
-      },
-      createdAt: 1_700_000_001_000,
-    },
-    {
-      seq: 2,
-      eventId: `${attemptId}_detail_only`,
-      streamId: attemptId,
-      projectId,
-      taskId,
-      attemptId,
-      actorKind: 'agent',
-      actorId: 'agy',
-      kind: 'acp.message_batch',
-      visibility: 'raw_acp',
-      payload: {
-        source: 'bus_say',
-        text: '',
-        detail: '### Deep Breakdown\n\nLinked session [Audit](#/t/tsk_linked_top)\n\n',
-        phase: 'final_answer',
-      },
-      createdAt: 1_700_000_002_000,
-    },
-    {
-      seq: 3,
-      eventId: `${attemptId}_done`,
-      streamId: attemptId,
-      projectId,
-      taskId,
-      attemptId,
-      actorKind: 'agent',
-      actorId: 'agy',
-      kind: 'acp.message_batch',
-      visibility: 'raw_acp',
-      payload: { text: 'Done.' },
-      createdAt: 1_700_000_003_000,
-    },
+    mkEv(taskId, projectId, attemptId, 1, 'say_both', { source: 'bus_say', text: 'Quick verdict in bubble.\n\n', detail: '| Col | Val |\n| --- | --- |\n| p95 | 14ms |\n\n' }),
+    mkEv(taskId, projectId, attemptId, 2, 'detail_only', { source: 'bus_say', text: '', detail: '### Deep Breakdown\n\nLinked session [Audit](#/t/tsk_linked_top)\n\n', phase: 'final_answer' }),
+    mkEv(taskId, projectId, attemptId, 3, 'done', { text: 'Done.' }),
   ];
 
   // TTS candidate extraction: emits ONLY the bubble with non-empty text (never speaks detail; zero candidate for detail-only).
@@ -584,25 +541,7 @@ it('renders unified Say + Detail full-width open in both normal sessions and Heb
   // Editing an earlier spoken bubble into a detail-only revision MUST clear the stale TTS candidate.
   const editedToDetailOnly = [
     ...mkDetailEvents('tsk_norm', 'orbit', 'att_norm'),
-    {
-      seq: 4,
-      eventId: 'att_norm_say_both_edit_det_only',
-      streamId: 'att_norm',
-      projectId: 'orbit',
-      taskId: 'tsk_norm',
-      attemptId: 'att_norm',
-      actorKind: 'agent',
-      actorId: 'agy',
-      kind: 'acp.message_batch',
-      visibility: 'raw_acp',
-      payload: {
-        source: 'bus_say',
-        editOf: 'att_norm_say_both',
-        text: '',
-        detail: '| Col | Val |\n| --- | --- |\n| p95 | 9ms |\n\n',
-      },
-      createdAt: 1_700_000_004_000,
-    },
+    mkEv('tsk_norm', 'orbit', 'att_norm', 4, 'say_both_edit_det_only', { source: 'bus_say', editOf: 'att_norm_say_both', text: '', detail: '| Col | Val |\n| --- | --- |\n| p95 | 9ms |\n\n' }),
   ];
   expect(extractBusReplyCandidates(editedToDetailOnly)).toHaveLength(0);
 
@@ -614,75 +553,38 @@ it('renders unified Say + Detail full-width open in both normal sessions and Heb
     const rawEvs = mkDetailEvents(cfg.taskId, cfg.projectId, cfg.attemptId);
     const tl = makeBaseTl({
       task: { taskId: cfg.taskId, projectId: cfg.projectId, title: cfg.projectId === '_pa' ? 'Hebi8' : 'Normal' },
-      attempts: [
-        {
-          attemptId: cfg.attemptId,
-          taskId: cfg.taskId,
-          projectId: cfg.projectId,
-          attemptNo: 1,
-          machineId: 'mac-node',
-          adapter: 'agy',
-          triggerKind: 'initial',
-          initiatorActorKind: 'human',
-          promptText: 'Compare metrics and summarize',
-          state: 'succeeded',
-          startedAt: 1_700_000_000_000,
-          finishedAt: 1_700_000_005_000,
-        },
-      ],
+      attempts: [{
+        attemptId: cfg.attemptId, taskId: cfg.taskId, projectId: cfg.projectId, attemptNo: 1,
+        machineId: 'mac-node', adapter: 'agy', triggerKind: 'initial', initiatorActorKind: 'human',
+        promptText: 'Compare metrics and summarize', state: 'succeeded',
+        startedAt: 1_700_000_000_000, finishedAt: 1_700_000_005_000,
+      }],
       replyEventIds: { [cfg.attemptId]: `${cfg.attemptId}_detail_only` },
       recentAttemptRaw: { [cfg.attemptId]: rawEvs },
       attemptRawComplete: { [cfg.attemptId]: true },
     });
     qc.setQueryData(['attempt-raw', cfg.attemptId], rawEvs);
+    const extraTasks = [{
+      taskId: 'tsk_linked_top', projectId: 'orbit', title: 'Audit Session', goal: 'Audit',
+      requiredCapability: 'code', preferredAdapter: 'agy', state: 'done',
+      openAnnotationCount: 0, deliveryCount: 0, queuedInputCount: 0, workerCount: 0,
+      version: 1, readyVersion: 1, createdBy: 'human', createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000,
+    }];
 
-    const extraTasks = [
-      {
-        taskId: 'tsk_linked_top',
-        projectId: 'orbit',
-        title: 'Audit Session',
-        goal: 'Audit',
-        requiredCapability: 'code',
-        preferredAdapter: 'agy',
-        state: 'done',
-        openAnnotationCount: 0,
-        deliveryCount: 0,
-        queuedInputCount: 0,
-        workerCount: 0,
-        version: 1,
-        readyVersion: 1,
-        createdBy: 'human',
-        createdAt: 1_700_000_000_000,
-        updatedAt: 1_700_000_000_000,
-      },
-    ];
-
-    const view = mountWithQuery(
-      createElement(SessionConversation, {
-        taskId: cfg.taskId,
-        tl,
-        extraTasks,
-        displayOnly: true,
-      }),
-      qc,
-    );
+    const view = mountWithQuery(createElement(SessionConversation, { taskId: cfg.taskId, tl, extraTasks, displayOnly: true }), qc);
     try {
       const turn = view.container.querySelector(`#turn-${cfg.attemptId}`);
-      // Exactly 1 Say bubble (for body+detail); detail-only MUST NOT render an empty .say-msg or .say-msg-body!
       const sayBubbles = [...(turn?.querySelectorAll('.say-msg') ?? [])];
       expect(sayBubbles).toHaveLength(1);
       expect(sayBubbles[0].querySelector('.say-msg-body')?.textContent).toContain('Quick verdict in bubble.');
 
-      // Both detail blocks render full-width open by default (zero collapse buttons) in both normal session and Hebi8!
       const details = [...(turn?.querySelectorAll('.turn-detail-card[data-detail-surface="true"]') ?? [])];
       expect(details).toHaveLength(2);
       expect(details[0].getAttribute('data-detail-of')).toBe(`${cfg.attemptId}_say_both`);
       expect(details[0].textContent).toContain('14ms');
       expect(details[1].getAttribute('data-event-id')).toBe(`${cfg.attemptId}_detail_only`);
       expect(details[1].textContent).toContain('Deep Breakdown');
-      // Trailing Done. folded silently, never shown as user-facing prose.
       expect(turn?.textContent).not.toContain('Done.');
-      // In Hebi8, #/t/<taskId> link inside detail also produces a cross-directory jump card.
       if (cfg.projectId === '_pa') {
         expect(turn?.querySelectorAll('.h8-cross-card')).toHaveLength(1);
       }

@@ -1044,76 +1044,41 @@ func isReadOnlyBusSayPermissionRequest(req acp.RequestPermissionRequest, tracked
 	if !ok {
 		return false
 	}
-	_, allowed := canonicalBusSayReservedTarget(target)
+	_, allowed := protocol.CanonicalBusSayReservedTarget(target)
 	return allowed
 }
 
 func extractOrbitBusSayTarget(tc acp.ToolCallUpdate, tracked *trackedToolCallMCP) (string, bool) {
-	effectiveName := ""
+	name, raw := "", json.RawMessage(nil)
 	if v, ok := tc.Name.Value(); ok {
-		effectiveName = strings.TrimSpace(v)
+		name = strings.TrimSpace(v)
 	} else if tracked != nil && tracked.HasName {
-		effectiveName = strings.TrimSpace(tracked.Name)
+		name = strings.TrimSpace(tracked.Name)
 	}
-
-	var effectiveRawInput json.RawMessage
 	if v, ok := tc.RawInput.Value(); ok {
-		effectiveRawInput = v
-	} else if tracked != nil && len(tracked.RawInput) > 0 {
-		effectiveRawInput = tracked.RawInput
+		raw = v
+	} else if tracked != nil {
+		raw = tracked.RawInput
 	}
-	if len(effectiveRawInput) == 0 {
-		return "", false
-	}
-
-	argsRaw := effectiveRawInput
-	lowerName := strings.ToLower(effectiveName)
-	if lowerName == "call_mcp_tool" {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(effectiveRawInput, &fields) != nil || len(fields) == 0 {
+	if lower := strings.ToLower(name); lower == "call_mcp_tool" || lower == "" {
+		if len(raw) == 0 || rejectDuplicateTopLevelJSONKeys(raw) != nil {
 			return "", false
 		}
-		var rawArgs json.RawMessage
-		seen := false
-		for _, k := range []string{"Arguments", "arguments"} {
-			if v, present := fields[k]; present {
-				if seen {
-					return "", false
-				}
-				seen = true
-				rawArgs = v
-			}
-		}
-		if !seen || len(rawArgs) == 0 {
+		var env map[string]json.RawMessage
+		if json.Unmarshal(raw, &env) != nil {
 			return "", false
 		}
-		argsRaw = rawArgs
-	} else if lowerName == "" {
-		// codex-acp nameless MCP form: {server, tool, arguments: {...}}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(effectiveRawInput, &fields) != nil || len(fields) == 0 {
-			return "", false
+		raw = env["arguments"]
+		if lower == "call_mcp_tool" && len(raw) == 0 {
+			raw = env["Arguments"]
 		}
-		rawArgs, present := fields["arguments"]
-		if !present || len(rawArgs) == 0 {
-			return "", false
-		}
-		argsRaw = rawArgs
 	}
-
-	if err := rejectDuplicateTopLevelJSONKeys(argsRaw); err != nil {
-		return "", false
-	}
-	var argsFields map[string]json.RawMessage
-	if json.Unmarshal(argsRaw, &argsFields) != nil || len(argsFields) == 0 {
-		return "", false
-	}
-	rawTo, present := argsFields["to"]
-	if !present || len(rawTo) == 0 {
-		return "", false
-	}
+	var fields map[string]json.RawMessage
 	var target string
-	if json.Unmarshal(rawTo, &target) != nil {
+	if len(raw) == 0 || rejectDuplicateTopLevelJSONKeys(raw) != nil || json.Unmarshal(raw, &fields) != nil {
+		return "", false
+	}
+	if rawTo, ok := fields["to"]; !ok || len(rawTo) == 0 || json.Unmarshal(rawTo, &target) != nil {
 		return "", false
 	}
 	return strings.TrimSpace(target), true

@@ -450,81 +450,52 @@ machines:
 	hugeRefs := "<referenced_conversations>\n" + strings.Repeat("这是一段用于验证恢复提示预算裁剪的中文长对话记录。\n", 260) + "</referenced_conversations>"
 	const wantInbound = `<inbound_message id="inp_pa_fallback_anchor" />`
 	decoratedOversized := hugeRefs + "\n\n" + wantInbound + "\n\n" + paHuman2.PromptText
-	dfPAFallback, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, paHuman2, paProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
-		promptOverride:     decoratedOversized,
-		rawPrompt:          paHuman2.PromptText,
-		promptPreDecorated: true,
-	}, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(dfPAFallback.Prompt, wantInbound) {
-		t.Fatalf("expected normal PA Prompt to retain %s", wantInbound)
-	}
-	assertTrailingTurnPresence(t, "dfPAFallback.Prompt", dfPAFallback.Prompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
-	assertTrailingTurnPresence(t, "dfPAFallback.FallbackFreshPrompt", dfPAFallback.FallbackFreshPrompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
-	if !strings.Contains(dfPAFallback.FallbackFreshPrompt, wantInbound) {
-		t.Fatalf("expected shrunk FallbackFreshPrompt to retain %s, got:\n%s", wantInbound, dfPAFallback.FallbackFreshPrompt)
-	}
-	if strings.Index(dfPAFallback.FallbackFreshPrompt, wantInbound) > strings.Index(dfPAFallback.FallbackFreshPrompt, paHuman2.PromptText) {
-		t.Fatalf("expected %s before user text in FallbackFreshPrompt, got:\n%s", wantInbound, dfPAFallback.FallbackFreshPrompt)
-	}
-	if strings.Contains(dfPAFallback.FallbackFreshPrompt, "<referenced_conversations>") {
-		t.Fatalf("expected oversized referenced_conversations prefix to be dropped in FallbackFreshPrompt")
-	}
-	tpIdx := strings.LastIndex(dfPAFallback.FallbackFreshPrompt, `<turn_presence mode="hebi8_human">`)
-	withoutTP := strings.TrimSuffix(dfPAFallback.FallbackFreshPrompt[:tpIdx], "\n\n")
-	if !strings.HasSuffix(withoutTP, paHuman2.PromptText) {
-		t.Fatalf("expected FallbackFreshPrompt user text right before trailing <turn_presence>, got:\n%s", dfPAFallback.FallbackFreshPrompt)
-	}
-	recoveryOverhead := strings.TrimSuffix(withoutTP, paHuman2.PromptText) + "\n\n" + dfPAFallback.FallbackFreshPrompt[tpIdx:]
-	if units := EstimateContextUnits(recoveryOverhead); units > WorkingViewMaxTotalUnits {
-		t.Fatalf("FallbackFreshPrompt recovery overhead exceeded budget: %d > %d", units, WorkingViewMaxTotalUnits)
-	}
-
-	// 4c. Pre-decorated oversized PA prompt ALREADY carrying a trailing <turn_presence> (same OR
-	//     different directive text) MUST still drop oversized prefixes, keep <inbound_message> before
-	//     user text, keep trailing <turn_presence> after user text, and stay <= WorkingViewMaxTotalUnits.
+	// 4b-c. Pre-decorated oversized PA prompts (with or without an existing trailing <turn_presence>)
+	//       MUST drop oversized prefixes, retain <inbound_message> before user text, keep trailing
+	//       <turn_presence> after user text, and stay <= WorkingViewMaxTotalUnits.
 	for _, tc := range []struct {
-		name      string
-		existing  string
-		rawHasTP  bool
+		name     string
+		existing string
+		rawHasTP bool
 	}{
+		{"plain_predecorated", "", false},
 		{"identical_trailing", buildTurnPresenceDirectiveForVoiceMode(protocol.TurnPresenceHebi8Human, false, ""), false},
 		{"distinct_trailing", `<turn_presence mode="hebi8_human">Pre-decorated trailing directive.</turn_presence>`, false},
 		{"raw_also_carries_trailing", `<turn_presence mode="hebi8_human">Pre-decorated trailing directive.</turn_presence>`, true},
 	} {
 		t.Run("predecorated_oversized/"+tc.name, func(t *testing.T) {
-			decoratedWithTP := decoratedOversized + "\n\n" + tc.existing
+			decorated := decoratedOversized
+			if tc.existing != "" {
+				decorated += "\n\n" + tc.existing
+			}
 			rawArg := paHuman2.PromptText
 			if tc.rawHasTP {
-				rawArg = paHuman2.PromptText + "\n\n" + tc.existing
+				rawArg += "\n\n" + tc.existing
 			}
 			dfPre, _, _, _, _, err := srv.buildAttemptDispatchFrameWithMeta(ctx, paHuman2, paProj, protocol.ProjectAnchorConfig{}, attemptDispatchMeta{
-				promptOverride:     decoratedWithTP,
+				promptOverride:     decorated,
 				rawPrompt:          rawArg,
 				promptPreDecorated: true,
 			}, "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !strings.Contains(dfPre.Prompt, wantInbound) {
+				t.Fatalf("expected normal PA Prompt to retain %s", wantInbound)
+			}
 			assertTrailingTurnPresence(t, "dfPre.Prompt", dfPre.Prompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
 			assertTrailingTurnPresence(t, "dfPre.FallbackFreshPrompt", dfPre.FallbackFreshPrompt, paHuman2.PromptText, protocol.TurnPresenceHebi8Human)
 			if strings.Contains(dfPre.FallbackFreshPrompt, "<referenced_conversations>") {
 				t.Fatalf("oversized referenced_conversations leaked into FallbackFreshPrompt:\n%s", dfPre.FallbackFreshPrompt)
 			}
-			if !strings.Contains(dfPre.FallbackFreshPrompt, wantInbound) {
-				t.Fatalf("FallbackFreshPrompt dropped %s:\n%s", wantInbound, dfPre.FallbackFreshPrompt)
-			}
-			if strings.Index(dfPre.FallbackFreshPrompt, wantInbound) > strings.Index(dfPre.FallbackFreshPrompt, paHuman2.PromptText) {
+			if !strings.Contains(dfPre.FallbackFreshPrompt, wantInbound) || strings.Index(dfPre.FallbackFreshPrompt, wantInbound) > strings.Index(dfPre.FallbackFreshPrompt, paHuman2.PromptText) {
 				t.Fatalf("expected %s before user text in FallbackFreshPrompt:\n%s", wantInbound, dfPre.FallbackFreshPrompt)
 			}
 			bodyPre, trailPre, okPre := splitTrailingTurnPresence(dfPre.FallbackFreshPrompt)
 			if !okPre || !strings.HasSuffix(bodyPre, paHuman2.PromptText) {
 				t.Fatalf("unexpected FallbackFreshPrompt trailing split: ok=%v body=%q trail=%q", okPre, bodyPre, trailPre)
 			}
-			overhead := strings.TrimSuffix(bodyPre, paHuman2.PromptText) + trailPre
-			if units := EstimateContextUnits(overhead); units > WorkingViewMaxTotalUnits {
+			if units := EstimateContextUnits(strings.TrimSuffix(bodyPre, paHuman2.PromptText) + trailPre); units > WorkingViewMaxTotalUnits {
 				t.Fatalf("pre-decorated FallbackFreshPrompt overhead exceeded budget: %d > %d", units, WorkingViewMaxTotalUnits)
 			}
 		})

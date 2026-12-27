@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Hebi8/hebi8-Orbit/internal/protocol"
 )
 
 const (
@@ -60,15 +62,20 @@ func NewSocketBackend(sockPath, delegateToken string) *SocketBackend {
 
 // CallDelegate posts payload to /delegate/<action> on the Runner Unix socket.
 func (b *SocketBackend) CallDelegate(ctx context.Context, action string, payload map[string]any) ([]byte, error) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	return b.CallDelegateJSON(ctx, action, payload)
+}
+
+// CallDelegateJSON posts any JSON-serializable payload to /delegate/<action> on the Runner Unix socket.
+func (b *SocketBackend) CallDelegateJSON(ctx context.Context, action string, payload any) ([]byte, error) {
 	if strings.TrimSpace(b.SockPath) == "" {
 		return nil, errors.New("ORBIT_RUNNER_SOCK is not set")
 	}
 	tok := strings.TrimSpace(b.DelegateToken)
 	if tok == "" && action != "bus-hook-check" && action != "whoami" {
 		return nil, errors.New("ORBIT_DELEGATE_TOKEN is not set")
-	}
-	if payload == nil {
-		payload = map[string]any{}
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -799,15 +806,11 @@ func (s *Server) executeTool(ctx context.Context, name string, args map[string]a
 		}
 
 	case "bus_say":
-		to := strArg(args, "to")
+		to, _ := protocol.CanonicalBusSayReservedTarget(strArg(args, "to"))
 		body := strArg(args, "body")
 		detail := strArg(args, "detail")
 		if to == "" {
 			return "to is required", true
-		}
-		switch strings.ToLower(to) {
-		case "user", "@parent", "@root":
-			to = strings.ToLower(to)
 		}
 		if detail != "" && to != "user" {
 			return "detail requires to=user", true

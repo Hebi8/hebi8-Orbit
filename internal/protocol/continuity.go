@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -258,79 +259,33 @@ type WorkingViewResponse struct {
 	Rendered             string                     `json:"rendered"`
 }
 
-func findLastASCIICaseInsensitive(s, needle string) int {
-	n := len(needle)
-	if n == 0 || len(s) < n {
-		return -1
-	}
-	for i := len(s) - n; i >= 0; i-- {
-		if strings.EqualFold(s[i:i+n], needle) {
-			return i
-		}
-	}
-	return -1
-}
+const turnPresenceCloseTag = "</turn_presence>"
+
+var turnPresenceValidOpenRe = regexp.MustCompile(`(?i)<turn_presence[\t ]+(?:[^\n\r<>]*[\t ])?mode=(?:"[^"\n\r<>]+"|'[^'\n\r<>]+')[^\n\r<>]*>`)
 
 // HasTurnPresenceModeAttr reports whether openTag is a well-formed `<turn_presence ... mode="...">` opening tag.
 func HasTurnPresenceModeAttr(openTag string) bool {
-	const prefix = "<turn_presence"
-	if len(openTag) < len(`<turn_presence mode="a">`) || openTag[0] != '<' || openTag[len(openTag)-1] != '>' {
-		return false
-	}
-	if !strings.EqualFold(openTag[:len(prefix)], prefix) {
-		return false
-	}
-	ch := openTag[len(prefix)]
-	if ch != ' ' && ch != '\t' {
-		return false
-	}
-	inner := openTag[len(prefix)+1 : len(openTag)-1]
-	if strings.ContainsAny(inner, "<\n\r") {
-		return false
-	}
-	for _, quote := range []byte{'"', '\''} {
-		needle := "mode=" + string(quote)
-		idx := findLastASCIICaseInsensitive(inner, needle)
-		if idx < 0 {
-			continue
-		}
-		if idx > 0 && inner[idx-1] != ' ' && inner[idx-1] != '\t' {
-			continue
-		}
-		valStart := idx + len(needle)
-		if valEndRel := strings.IndexByte(inner[valStart:], quote); valEndRel > 0 {
-			return true
-		}
-	}
-	return false
+	loc := turnPresenceValidOpenRe.FindStringIndex(openTag)
+	return loc != nil && loc[0] == 0 && loc[1] == len(openTag)
 }
 
 // FindTrailingTurnPresenceBounds locates a complete trailing `<turn_presence mode="...">...</turn_presence>`
 // block (at start of string or on its own trailing line) and returns its `[start, end)` byte bounds in `s`.
 func FindTrailingTurnPresenceBounds(s string) (start, end int, ok bool) {
-	const closeTag = "</turn_presence>"
-	trimmedRight := strings.TrimRightFunc(s, unicode.IsSpace)
-	trimEnd := len(trimmedRight)
-	if trimEnd < len(closeTag) || !strings.EqualFold(s[trimEnd-len(closeTag):trimEnd], closeTag) {
+	trimEnd := len(strings.TrimRightFunc(s, unicode.IsSpace))
+	if trimEnd < len(turnPresenceCloseTag) || !strings.EqualFold(s[trimEnd-len(turnPresenceCloseTag):trimEnd], turnPresenceCloseTag) {
 		return 0, 0, false
 	}
-	closeStart := trimEnd - len(closeTag)
-	openIdx := findLastASCIICaseInsensitive(s[:closeStart], "<turn_presence")
-	if openIdx < 0 {
+	closeStart := trimEnd - len(turnPresenceCloseTag)
+	locs := turnPresenceValidOpenRe.FindAllStringIndex(s[:closeStart], -1)
+	if len(locs) == 0 {
 		return 0, 0, false
 	}
+	openIdx, openEnd := locs[len(locs)-1][0], locs[len(locs)-1][1]
 	if openIdx > 0 && strings.TrimSpace(s[:openIdx]) != "" && s[openIdx-1] != '\n' {
 		return 0, 0, false
 	}
-	openEndRel := strings.IndexByte(s[openIdx:closeStart], '>')
-	if openEndRel < 0 {
-		return 0, 0, false
-	}
-	openTag := s[openIdx : openIdx+openEndRel+1]
-	if !HasTurnPresenceModeAttr(openTag) {
-		return 0, 0, false
-	}
-	if findLastASCIICaseInsensitive(s[openIdx+openEndRel+1:closeStart], closeTag) >= 0 {
+	if strings.Contains(strings.ToLower(s[openEnd:closeStart]), turnPresenceCloseTag) {
 		return 0, 0, false
 	}
 	return openIdx, trimEnd, true
@@ -338,39 +293,15 @@ func FindTrailingTurnPresenceBounds(s string) (start, end int, ok bool) {
 
 // HasLeadingTurnPresenceDirective reports whether s begins with a complete `<turn_presence mode="...">...</turn_presence>` line/block.
 func HasLeadingTurnPresenceDirective(s string) bool {
-	const closeTag = "</turn_presence>"
-	trimmedLeft := strings.TrimLeftFunc(s, unicode.IsSpace)
-	if len(trimmedLeft) < len(`<turn_presence mode="a"></turn_presence>`) {
+	trimmed := strings.TrimLeftFunc(s, unicode.IsSpace)
+	loc := turnPresenceValidOpenRe.FindStringIndex(trimmed)
+	if loc == nil || loc[0] != 0 {
 		return false
 	}
-	if !strings.EqualFold(trimmedLeft[:len("<turn_presence")], "<turn_presence") {
-		return false
-	}
-	ch := trimmedLeft[len("<turn_presence")]
-	if ch != ' ' && ch != '\t' {
-		return false
-	}
-	openEndRel := strings.IndexByte(trimmedLeft, '>')
-	if openEndRel < 0 || !HasTurnPresenceModeAttr(trimmedLeft[:openEndRel+1]) {
-		return false
-	}
-	closeRel := findLastASCIICaseInsensitiveFirst(trimmedLeft[openEndRel+1:], closeTag)
+	closeRel := strings.Index(strings.ToLower(trimmed[loc[1]:]), turnPresenceCloseTag)
 	if closeRel < 0 {
 		return false
 	}
-	afterClose := trimmedLeft[openEndRel+1+closeRel+len(closeTag):]
-	return strings.TrimSpace(afterClose) == "" || strings.HasPrefix(afterClose, "\n") || strings.HasPrefix(afterClose, "\r\n")
-}
-
-func findLastASCIICaseInsensitiveFirst(s, needle string) int {
-	n := len(needle)
-	if n == 0 || len(s) < n {
-		return -1
-	}
-	for i := 0; i+n <= len(s); i++ {
-		if strings.EqualFold(s[i:i+n], needle) {
-			return i
-		}
-	}
-	return -1
+	after := trimmed[loc[1]+closeRel+len(turnPresenceCloseTag):]
+	return strings.TrimSpace(after) == "" || strings.HasPrefix(after, "\n") || strings.HasPrefix(after, "\r\n")
 }

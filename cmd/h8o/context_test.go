@@ -265,36 +265,24 @@ projects:
 	}
 
 	// 6. Worktree CWD auto-addressing via /delegate/whoami when ORBIT_TASK_ID and positional <taskId> are omitted.
-	whoamiMatched := true
-	var gotWhoamiCWD string
+	whoamiMatched, gotWhoamiCWD := true, ""
 	whoamiSockPath := filepath.Join(testutil.TempDir(t), "whoami.sock")
 	whoamiLn, err := net.Listen("unix", whoamiSockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_ = whoamiLn.Close()
-		_ = os.Remove(whoamiSockPath)
-	}()
-	whoamiMux := http.NewServeMux()
-	whoamiMux.HandleFunc("/delegate/whoami", func(w http.ResponseWriter, r *http.Request) {
+	whoamiSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		gotWhoamiCWD = body["cwd"]
+		resp := map[string]any{"matched": whoamiMatched, "task_id": taskID, "attempt_id": created.Attempt.AttemptID, "project_id": "demo-app"}
 		if !whoamiMatched {
-			_ = json.NewEncoder(w).Encode(map[string]any{"matched": false})
-			return
+			resp = map[string]any{"matched": false}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"matched":    true,
-			"task_id":    taskID,
-			"attempt_id": created.Attempt.AttemptID,
-			"project_id": "demo-app",
-		})
-	})
-	whoamiSrv := &http.Server{Handler: whoamiMux}
+		_ = json.NewEncoder(w).Encode(resp)
+	})}
 	go func() { _ = whoamiSrv.Serve(whoamiLn) }()
-	defer func() { _ = whoamiSrv.Close() }()
+	t.Cleanup(func() { _ = whoamiSrv.Close(); _ = whoamiLn.Close(); _ = os.Remove(whoamiSockPath) })
 
 	t.Setenv("ORBIT_RUNNER_SOCK", whoamiSockPath)
 	t.Setenv("ORBIT_DELEGATE_TOKEN", "")

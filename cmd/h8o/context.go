@@ -248,18 +248,8 @@ func runContextDecide(ctx context.Context, args []string, stdout, stderr io.Writ
 	var raw []byte
 	var err error
 	envTaskID := strings.TrimSpace(os.Getenv("ORBIT_TASK_ID"))
-	if strings.TrimSpace(*hubURLFlag) == "" {
-		if sock, tok, ok := useDelegateSocket(*hubURLFlag); ok && (envTaskID == "" || envTaskID == taskID) {
-			var payload map[string]any
-			b, mErr := json.Marshal(req)
-			if mErr != nil {
-				return mErr
-			}
-			if uErr := json.Unmarshal(b, &payload); uErr != nil {
-				return uErr
-			}
-			raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegate(ctx, "context-decision", payload)
-		}
+	if sock, tok, ok := useDelegateSocket(*hubURLFlag); strings.TrimSpace(*hubURLFlag) == "" && ok && (envTaskID == "" || envTaskID == taskID) {
+		raw, err = mcpserver.NewSocketBackend(sock, tok).CallDelegateJSON(ctx, "context-decision", req)
 	}
 	if raw == nil && err == nil {
 		c := newHubClient(*configDir, *dataDirFlg, *hubURLFlag, *tokenFlag)

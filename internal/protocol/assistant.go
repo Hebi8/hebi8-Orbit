@@ -19,6 +19,23 @@ const (
 
 var AllAssistantPhases = []AssistantPhase{PhaseCommentary, PhaseFinalAnswer}
 
+// CanonicalBusSayReservedTarget normalizes the three reserved conversational/upward
+// bus_say targets ("user", "@parent", "@root") case-insensitively after trimming
+// whitespace, while preserving original case for ordinary task IDs and selectors.
+func CanonicalBusSayReservedTarget(to string) (string, bool) {
+	trimmed := strings.TrimSpace(to)
+	switch strings.ToLower(trimmed) {
+	case "user":
+		return "user", true
+	case "@parent":
+		return "@parent", true
+	case "@root":
+		return "@root", true
+	default:
+		return trimmed, false
+	}
+}
+
 // SayPayload keeps a direct reply identical through live and offline delivery.
 // An end marker selects the answer without terminating the ACP attempt.
 // Optional spoken carries the natural TTS spoken script when it differs from body.

@@ -449,110 +449,44 @@ func TestMidTurnModeDowngradeRevokesAutoApprove(t *testing.T) {
 func TestReadOnlyModeBusSayPermissionAutoAllow(t *testing.T) {
 	t.Parallel()
 	const srv = "orbit88aa11bb"
+	namedReq := func(name, raw string) acp.RequestPermissionRequest {
+		tc := acp.ToolCallUpdate{Name: acp.PatchSet(name)}
+		if raw != "" {
+			tc.RawInput = acp.PatchSet(json.RawMessage(raw))
+		}
+		return acp.RequestPermissionRequest{ToolCall: tc}
+	}
+	codexReq := func(id string) acp.RequestPermissionRequest {
+		return acp.RequestPermissionRequest{
+			Meta:     acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: acp.ToolCallUpdate{ToolCallId: acp.ToolCallId(id), Kind: acp.PatchSet(acp.ToolKindExecute)},
+		}
+	}
+	codexTrk := func(raw string) *trackedToolCallMCP {
+		return &trackedToolCallMCP{Kind: acp.ToolKindExecute, RawInput: json.RawMessage(raw), IsMCPToolCall: true}
+	}
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name    string
 		req     acp.RequestPermissionRequest
 		tracked *trackedToolCallMCP
 		want    bool
 	}{
-		{
-			name: "namespaced_user",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name:     acp.PatchSet("mcp_" + srv + "_bus_say"),
-				RawInput: acp.PatchSet(json.RawMessage(`{"to":"user","body":"draft plan"}`)),
-			}},
-			want: true,
-		},
-		{
-			name: "namespaced_parent_case_trimmed",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name:     acp.PatchSet("mcp__" + srv + "__bus_say"),
-				RawInput: acp.PatchSet(json.RawMessage(`{"to":" @PARENT ","body":"clarify"}`)),
-			}},
-			want: true,
-		},
-		{
-			name: "lazy_call_mcp_tool_root",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name:     acp.PatchSet("call_mcp_tool"),
-				RawInput: acp.PatchSet(json.RawMessage(`{"ServerName":"` + srv + `","ToolName":"bus_say","Arguments":{"to":"@root","body":"escalate"}}`)),
-			}},
-			want: true,
-		},
-		{
-			name: "codex_nameless_tracked_user",
-			req: acp.RequestPermissionRequest{
-				Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
-				ToolCall: acp.ToolCallUpdate{
-					ToolCallId: "tc_codex_say",
-					Kind:       acp.PatchSet(acp.ToolKindExecute),
-				},
-			},
-			tracked: &trackedToolCallMCP{
-				Kind:          acp.ToolKindExecute,
-				RawInput:      json.RawMessage(`{"server":"` + srv + `","tool":"bus_say","arguments":{"to":"user","body":"hello"}}`),
-				IsMCPToolCall: true,
-			},
-			want: true,
-		},
-		{
-			name: "namespaced_cross_task_blocked",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name:     acp.PatchSet("mcp_" + srv + "_bus_say"),
-				RawInput: acp.PatchSet(json.RawMessage(`{"to":"tsk_other","body":"ping"}`)),
-			}},
-			want: false,
-		},
-		{
-			name: "lazy_fanout_blocked",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name:     acp.PatchSet("call_mcp_tool"),
-				RawInput: acp.PatchSet(json.RawMessage(`{"ServerName":"` + srv + `","ToolName":"bus_say","Arguments":{"to":"@all","body":"wake"}}`)),
-			}},
-			want: false,
-		},
-		{
-			name: "codex_nameless_fanout_blocked",
-			req: acp.RequestPermissionRequest{
-				Meta: acp.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
-				ToolCall: acp.ToolCallUpdate{
-					ToolCallId: "tc_codex_fanout",
-					Kind:       acp.PatchSet(acp.ToolKindExecute),
-				},
-			},
-			tracked: &trackedToolCallMCP{
-				Kind:          acp.ToolKindExecute,
-				RawInput:      json.RawMessage(`{"server":"` + srv + `","tool":"bus_say","arguments":{"to":"@proj:demo","body":"hi"}}`),
-				IsMCPToolCall: true,
-			},
-			want: false,
-		},
-		{
-			name: "missing_raw_input_blocked",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name: acp.PatchSet("mcp_" + srv + "_bus_say"),
-			}},
-			want: false,
-		},
-		{
-			name: "duplicate_case_variant_to_blocked",
-			req: acp.RequestPermissionRequest{ToolCall: acp.ToolCallUpdate{
-				Name:     acp.PatchSet("mcp_" + srv + "_bus_say"),
-				RawInput: acp.PatchSet(json.RawMessage(`{"to":"user","To":"@all","body":"spoof"}`)),
-			}},
-			want: false,
-		},
-	}
-
-	for _, tc := range cases {
+		{"namespaced_user", namedReq("mcp_"+srv+"_bus_say", `{"to":"user","body":"draft plan"}`), nil, true},
+		{"namespaced_parent_case_trimmed", namedReq("mcp__"+srv+"__bus_say", `{"to":" @PARENT ","body":"clarify"}`), nil, true},
+		{"lazy_call_mcp_tool_root", namedReq("call_mcp_tool", `{"ServerName":"`+srv+`","ToolName":"bus_say","Arguments":{"to":"@root","body":"escalate"}}`), nil, true},
+		{"codex_nameless_tracked_user", codexReq("tc_codex_say"), codexTrk(`{"server":"` + srv + `","tool":"bus_say","arguments":{"to":"user","body":"hello"}}`), true},
+		{"namespaced_cross_task_blocked", namedReq("mcp_"+srv+"_bus_say", `{"to":"tsk_other","body":"ping"}`), nil, false},
+		{"lazy_fanout_blocked", namedReq("call_mcp_tool", `{"ServerName":"`+srv+`","ToolName":"bus_say","Arguments":{"to":"@all","body":"wake"}}`), nil, false},
+		{"codex_nameless_fanout_blocked", codexReq("tc_codex_fanout"), codexTrk(`{"server":"` + srv + `","tool":"bus_say","arguments":{"to":"@proj:demo","body":"hi"}}`), false},
+		{"missing_raw_input_blocked", namedReq("mcp_"+srv+"_bus_say", ""), nil, false},
+		{"duplicate_case_variant_to_blocked", namedReq("mcp_"+srv+"_bus_say", `{"to":"user","To":"@all","body":"spoof"}`), nil, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			matched, ok := matchOrbitBuiltinMCPTool(tc.req, srv, tc.tracked)
-			if !ok || matched != "bus_say" {
+			if matched, ok := matchOrbitBuiltinMCPTool(tc.req, srv, tc.tracked); !ok || matched != "bus_say" {
 				t.Fatalf("expected matchOrbitBuiltinMCPTool=bus_say, got (%q, %v)", matched, ok)
 			}
-			got := isReadOnlyBusSayPermissionRequest(tc.req, tc.tracked)
-			if got != tc.want {
+			if got := isReadOnlyBusSayPermissionRequest(tc.req, tc.tracked); got != tc.want {
 				t.Fatalf("isReadOnlyBusSayPermissionRequest=%v, want %v", got, tc.want)
 			}
 		})
